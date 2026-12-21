@@ -179,10 +179,13 @@ fn open_plugins(app: &SolveApp) -> std::collections::BTreeSet<String> {
     open
 }
 
-fn completed(app: &mut SolveApp, job: Job, mut state: AppState) {
+fn completed(app: &mut SolveApp, mut job: Job, mut state: AppState) {
     if job.uid != app.session.uid {
         return;
     }
+    // The worker delivered these openings even when its output is stale.
+    // Retry design and link invalidations without invoking an opening twice.
+    job.notification.panels.clear();
     let token = Some(app.session.design_token());
     if job.notification.token != token {
         // A modelling edit also supersedes a links-only result. Carry its links to the
@@ -368,6 +371,41 @@ fn tick_with_spawner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stale_completed_worker_does_not_retry_opening_hooks() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), Default::default());
+        observe(&mut app);
+        let mut notification = app.plugins.events.take_notification(0.2).unwrap();
+        notification.panels.insert(("sample".into(), "jobs".into()));
+        let state = app.session.scratch().plugin_state;
+        let (_, done) = mpsc::channel();
+        let job = Job {
+            uid: app.session.uid,
+            notification,
+            link_snapshot: app.session.plugin_state.link_changes.clone(),
+            panels: app.session.plugin_state.panels.clone(),
+            done,
+        };
+        app.run("document.metadata.set", serde_json::json!({"key":"description","value":"New design"})).unwrap();
+        completed(&mut app, job, state);
+        let retry = app.plugins.events.take_notification(1.0).unwrap();
+        assert!(retry.design_changed, "the design invalidation still retries");
+        assert_eq!(retry.token, Some(app.session.design_token()));
+        assert!(retry.panels.is_empty(), "a completed opening must not be delivered again");
+    }
+
+    #[test]
+    fn unstarted_worker_retains_opening_hooks_on_retry() {
+        let mut state = State::default();
+        let opened = std::collections::BTreeSet::from([("sample".into(), "jobs".into())]);
+        state.observe_panels(opened.clone(), 0.0);
+        let notification = state.take_notification(0.2).unwrap();
+        // A failed spawn returns the undelivered notification to the queue.
+        state.retry(notification, 0.2);
+        assert!(state.take_notification(0.25).is_none());
+        assert_eq!(state.take_notification(0.4).unwrap().panels, opened);
+    }
 
     #[test]
     fn on_show_is_queued_once_per_opening() {

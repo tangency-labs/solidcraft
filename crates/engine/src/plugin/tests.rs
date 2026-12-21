@@ -2288,6 +2288,34 @@ mod native {
     }
 
     #[test]
+    fn removed_panel_opening_hooks_clear_retained_failures() {
+        for remove_panel in [false, true] {
+            let fixture = panel_fixture();
+            let path = fixture.0.join("sample/plugin.json");
+            let mut manifest: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+            manifest["capabilities"] = json!(["commands@0.2", "ui@0.1", "panel-on-show@0.1"]);
+            manifest["runtime"]["ui"]["panels"][0]["on_show"] = json!("make");
+            std::fs::write(&path, manifest.to_string()).unwrap();
+            let mut session = Session::default();
+            fixture.install(&mut session, json!({}));
+            session.plugin_state.listener_entry_failures.insert("sample".into(), BTreeMap::from([("on_show:jobs".into(), "old failure".into())]));
+            session.plugin_state.listener_failures.insert("sample".into(), "on_show:jobs: old failure".into());
+            design_notifications(&mut session, None, false, &[]);
+            assert!(session.plugin_state.listener_entry_failures["sample"].contains_key("on_show:jobs"));
+            assert!(session.plugin_state.listener_failures.contains_key("sample"));
+            if remove_panel {
+                manifest["runtime"]["ui"]["panels"] = json!([]);
+            } else {
+                manifest["runtime"]["ui"]["panels"][0].as_object_mut().unwrap().remove("on_show");
+            }
+            std::fs::write(&path, manifest.to_string()).unwrap();
+            design_notifications(&mut session, None, false, &[]);
+            assert!(!session.plugin_state.listener_entry_failures.contains_key("sample"));
+            assert!(!session.plugin_state.listener_failures.contains_key("sample"));
+        }
+    }
+
+    #[test]
     fn design_listener_updates_only_its_open_panel() {
         let fixture = panel_fixture();
         let path = fixture.0.join("sample/plugin.json");
@@ -2840,6 +2868,16 @@ mod native {
         let mut session = Session::default();
         let error = run_workspace_hook(&mut session, read_package(&f.path()).unwrap(), "manufacture", true).unwrap_err();
         fixed(&error.to_string(), "workspace hook");
+
+        let path = f.0.join("sample/plugin.json");
+        let mut m: Value = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        m["capabilities"].as_array_mut().unwrap().push(json!("panel-on-show@0.1"));
+        m["runtime"]["ui"]["panels"][0]["on_show"] = json!("make");
+        std::fs::write(&path, m.to_string()).unwrap();
+        f.install(&mut session, json!({}));
+        sync_panels(&mut session);
+        panel_shown(&mut session, "sample", "jobs");
+        fixed(&session.plugin_state.listener_failures["sample"], "panel opening hook");
 
         let f = Fixture::new("(loop $forever br $forever)");
         let mut m = manifest();

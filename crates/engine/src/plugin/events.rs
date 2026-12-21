@@ -74,6 +74,23 @@ pub fn design_notifications(session: &mut Session, design: Option<DesignToken>, 
         }
         let manifest = with_installed(session, &folder, || import::read_manifest(&folder));
         let Ok(manifest) = manifest else { continue };
+        if let Some(failures) = session.plugin_state.listener_entry_failures.get_mut(&id) {
+            failures.retain(|entry, _| {
+                let runtime = manifest.runtime.as_ref();
+                if let Some(panel) = entry.strip_prefix("on_show:") {
+                    runtime.and_then(|runtime| runtime.ui.as_ref()).and_then(|ui| ui.panel(panel)).is_some_and(|panel| panel.on_show.is_some())
+                } else {
+                    true
+                }
+            });
+            if failures.is_empty() {
+                session.plugin_state.listener_entry_failures.remove(&id);
+                session.plugin_state.listener_failures.remove(&id);
+            } else {
+                let diagnostic = failures.iter().map(|(entry, error)| format!("{entry}: {error}")).collect::<Vec<_>>().join("\n");
+                retain_failure(session, id.clone(), diagnostic);
+            }
+        }
         if !manifest.runtime.as_ref().is_some_and(|runtime| !runtime.listeners.is_empty()) {
             continue;
         }
@@ -261,7 +278,8 @@ pub fn panel_shown(session: &mut Session, plugin: &str, panel: &str) {
         let mut scratch = session.scratch();
         scratch.plugin_state.listener_design = Some(Some(session.design_token()));
         scratch.plugin_state.on_show_panel = Some(panel.to_owned());
-        let reply = run_package(&mut scratch, package, &entry, &json!({"panel":panel}), None, false)?;
+        let named = messages::named_fixed_budget(&package.manifest.name, package.requested_limits.clone());
+        let reply = run_package(&mut scratch, package, &entry, &json!({"panel":panel}), None, false).map_err(named)?;
         publish_listener(session, &scratch, plugin, &entry, reply.result)?;
         Ok(())
     })();

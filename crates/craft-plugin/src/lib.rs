@@ -1714,7 +1714,9 @@ pub fn parse_manifest_with_layouts(
         return Err(invalid("runtime.listeners", "design listeners require capability design@0.1"));
     }
     if manifest.runtime.as_ref().and_then(|runtime| runtime.ui.as_ref()).is_some_and(|ui| ui.panels.iter().any(|panel| panel.on_show.is_some()))
-        && !granted.iter().any(|capability| capability == "panel-on-show@0.1")
+        && !granted
+            .iter()
+            .any(|capability| parse_capability(capability, "capabilities").is_ok_and(|(name, version)| name == "panel-on-show" && version == (0, 1)))
     {
         return Err(invalid("runtime.ui.panels.on_show", "on_show requires capability panel-on-show@0.1"));
     }
