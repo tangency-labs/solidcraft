@@ -2956,12 +2956,13 @@ pub fn read_stl(bytes: &[u8]) -> Result<Vec<[[f32; 3]; 3]>> {
 }
 
 /// What [`read_stl_counting`] could not read: facets with a coordinate that is missing, not a
-/// number or beyond 1e9 are left out, and so are the triangles a binary file's header counts that
-/// the file does not hold.
+/// number or beyond 1e9 are left out, so are ASCII facets that are not exactly three vertices or that
+/// are never ended, and so are the triangles a binary file's header counts that the file does not hold.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct StlLeftOut {
     /// Triangles read but unusable: a missing, non-finite or out-of-range coordinate (ASCII: also
-    /// a facet that is not exactly three vertices, or that the file ends in the middle of).
+    /// a facet that is not exactly three vertices, or that is never ended: another starts, or the
+    /// file ends, before its `endfacet`).
     pub unusable: usize,
     /// Triangles a binary header counts that the file ends before.
     pub missing: usize,
@@ -2972,7 +2973,10 @@ impl StlLeftOut {
     pub fn warnings(self) -> Vec<String> {
         let mut out = Vec::new();
         if self.unusable > 0 {
-            out.push(format!("{} STL triangle(s) with a missing, non-numeric or out-of-range coordinate were left out", self.unusable));
+            out.push(format!(
+                "{} STL triangle(s) were left out: a coordinate is missing, not a number or out of range, or the facet is not three vertices or is never ended",
+                self.unusable
+            ));
         }
         if self.missing > 0 {
             out.push(format!("the STL ends early: its header counts {} more triangle(s) than the file holds, and they are missing", self.missing));
@@ -2995,6 +2999,8 @@ pub fn read_stl_counting(bytes: &[u8]) -> Result<(Vec<[[f32; 3]; 3]>, StlLeftOut
     if ascii {
         let s = String::from_utf8_lossy(bytes);
         let mut cur: Vec<[f32; 3]> = Vec::new();
+        // A facet has started and its `endfacet` has not come: whether or not its vertices could be read.
+        let mut open = false;
         for l in s.lines() {
             let mut it = l.split_whitespace();
             match it.next() {
@@ -3011,11 +3017,17 @@ pub fn read_stl_counting(bytes: &[u8]) -> Result<(Vec<[[f32; 3]; 3]>, StlLeftOut
                         _ => left_out.unusable += 1,
                     }
                     cur.clear();
+                    open = false;
                 }
                 // A facet that starts again before it ended has lost its end and is left out; its
                 // vertices stay in `cur`, so the facet that follows is left out with it, as the
                 // reader has always read it (no triangle of a saved import changes).
-                Some("facet") if !cur.is_empty() => left_out.unusable += 1,
+                Some("facet") => {
+                    if open {
+                        left_out.unusable += 1;
+                    }
+                    open = true;
+                }
                 _ => {}
             }
             if tris.len() > MAX_STL_TRIANGLES {
@@ -3023,7 +3035,7 @@ pub fn read_stl_counting(bytes: &[u8]) -> Result<(Vec<[[f32; 3]; 3]>, StlLeftOut
             }
         }
         // The file ends inside a facet.
-        if !cur.is_empty() {
+        if open {
             left_out.unusable += 1;
         }
         return Ok((tris, left_out));
@@ -3312,6 +3324,41 @@ mod tests {
         assert_eq!(w.len(), 1, "{w:?}");
         assert!(w[0].starts_with("2 STL triangle(s)"), "{w:?}");
         assert_eq!(read_stl(run_on.as_bytes()).unwrap().len(), 1, "the run-on facets import nothing");
+    }
+
+    /// A facet whose vertex lines cannot be read is still a facet that was started: a file that ends inside
+    /// it, or starts the next one before it ended, left one out, and the warning says so. The facet that
+    /// follows imports as before.
+    #[test]
+    fn an_ascii_facet_with_no_readable_vertex_that_is_never_ended_is_counted() {
+        let warnings = |bytes: &[u8]| mesh_import_feature(bytes, "x.stl").unwrap().warnings;
+        let facet = |last: &str| format!("facet normal 0 0 1\n outer loop\n  vertex 0 0 0\n  vertex 1 0 0\n  vertex {last}\n endloop\nendfacet\n");
+        // The file ends right after `outer loop`.
+        let cut = format!("solid t\n{}facet normal 0 0 1\n outer loop\n", facet("0 1 0"));
+        let w = warnings(cut.as_bytes());
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].starts_with("1 STL triangle(s)"), "{w:?}");
+        assert_eq!(read_stl(cut.as_bytes()).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn an_ascii_facet_whose_vertices_cannot_be_read_is_counted_when_the_next_one_starts() {
+        let warnings = |bytes: &[u8]| mesh_import_feature(bytes, "x.stl").unwrap().warnings;
+        let facet = |last: &str| format!("facet normal 0 0 1\n outer loop\n  vertex 0 0 0\n  vertex 1 0 0\n  vertex {last}\n endloop\nendfacet\n");
+        let unread = format!("solid t\nfacet normal 0 0 1\n outer loop\n  vertex a b c\n{}", facet("0 1 0"));
+        let w = warnings(unread.as_bytes());
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].starts_with("1 STL triangle(s)"), "{w:?}");
+        assert_eq!(read_stl(unread.as_bytes()).unwrap().len(), 1, "the facet after it imports as before");
+    }
+
+    /// The warning names every reason a triangle is left out, not only the coordinates.
+    #[test]
+    fn the_stl_warning_names_a_facet_that_is_not_three_vertices_or_is_never_ended() {
+        let left_out = StlLeftOut { unusable: 2, missing: 0 };
+        let w = left_out.warnings();
+        assert_eq!(w.len(), 1, "{w:?}");
+        assert!(w[0].starts_with("2 STL triangle(s) were left out") && w[0].contains("not three vertices or is never ended"), "{w:?}");
     }
 
     /// An STL holding `triangles` as a binary file.
