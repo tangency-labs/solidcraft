@@ -17505,7 +17505,7 @@ fn tapped_wall_before(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64, r
         let mesh = body.mesh();
         for face in 0..body.body.face_count() {
             read += usize::from(matches!(kernel::face_surface(&body.body, face), Some(kernel::FaceSurface::Cylinder { .. })));
-            let Some(c) = kernel::cylinder_face(&body.body, &mesh, face) else { continue };
+            let Some(c) = tapped_cylinder_from_mesh(&body.body, &mesh, face) else { continue };
             let offset = entry - c.axis_point;
             if !c.internal
                 || (c.radius - radius).abs() > tol
@@ -17525,6 +17525,28 @@ fn tapped_wall_before(st: &ModelState, entry: Vec3, inward: Vec3, radius: f64, r
     }
     walls.sort_by(|a, b| a.0.total_cmp(&b.0));
     (walls, read)
+}
+
+/// Reference for the pre-#28618 measurement. The production cylinder query no longer reads meshes.
+fn tapped_cylinder_from_mesh(body: &kernel::Body, mesh: &solidcraft_geom::Mesh, face: usize) -> Option<kernel::CylinderFace> {
+    let kernel::FaceSurface::Cylinder { origin: axis_point, axis, radius } = kernel::face_surface(body, face)? else { return None };
+    let face = u32::try_from(face).ok()?;
+    let (mut start, mut end) = (f64::INFINITY, f64::NEG_INFINITY);
+    let mut outward = 0.0;
+    for (triangle, &owner) in mesh.triangles.iter().zip(&mesh.tri_face) {
+        if owner != face {
+            continue;
+        }
+        for &vertex in triangle {
+            let (Some(point), Some(normal)) = (mesh.positions.get(vertex as usize), mesh.normals.get(vertex as usize)) else { continue };
+            let offset = *point - axis_point;
+            let along = offset.dot(axis);
+            start = start.min(along);
+            end = end.max(along);
+            outward += normal.dot(offset - axis * along);
+        }
+    }
+    (start.is_finite() && end.is_finite()).then_some(kernel::CylinderFace { axis_point, axis, radius, start, end, internal: outward < 0.0 })
 }
 
 /// The walls' numbers as bits, to compare them exactly.

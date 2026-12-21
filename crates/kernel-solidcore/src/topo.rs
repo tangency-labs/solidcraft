@@ -941,13 +941,20 @@ fn exact_cylinder(b: &Body, faces: &Faces<'_>, face: usize) -> Option<CylinderFa
     Some(CylinderFace { axis_point: origin, axis, radius, start, end, internal })
 }
 
-/// Face `face` of a body as a cylinder: the axis and radius of its own surface, and its extent
-/// along the axis and side read from `mesh` (the body's tessellation, whose faces are the
-/// body's). `None` when the face is not part of a cylinder, or has no triangles.
-pub fn cylinder_face(b: &Body, mesh: &Mesh, face: usize) -> Option<CylinderFace> {
-    let crate::FaceSurface::Cylinder { origin, axis, radius } = crate::face_surface(b, face)? else { return None };
-    let c = cylinder_extent(mesh, u32::try_from(face).ok()?, axis, origin, radius);
-    (c.start.is_finite() && c.end.is_finite()).then_some(c)
+/// Face `face` as a cylinder in its surface frame. The boundary curves give the axial extent
+/// and the face sense gives the side. Returns `None` for a non-cylinder or an unreadable boundary.
+pub fn cylinder_face(b: &Body, face: usize) -> Option<CylinderFace> {
+    let crate::FaceSurface::Cylinder { origin: axis_point, axis, radius } = crate::face_surface(b, face)? else { return None };
+    let internal = !b.face_sense(face)?;
+    let tolerance = b.tolerance();
+    // As with the point pick, keep the geometry-derived range when the boundary query
+    // reaches its subdivision budget.
+    let [start, end] = if let Some(query) = b.held_query() {
+        query.cylinder_axial_extent(face, tolerance)?.range
+    } else {
+        solidcore_ops::query::Query::new(b.record()).cylinder_axial_extent(face, tolerance)?.range
+    };
+    (start.is_finite() && end.is_finite() && start < end).then_some(CylinderFace { axis_point, axis, radius, start, end, internal })
 }
 
 /// Where a thread on `cyl`, the cylinder `b` has at `p` ([`cylinder_face_at`]), starts: round the
@@ -1127,26 +1134,4 @@ pub fn cylinder_end_at(b: &Body, p: Vec3) -> Option<CylinderFace> {
         }
     }
     best.map(|(_, c)| c).filter(|_| !crate::watch::cancelled())
-}
-
-/// The extent along its axis of a cylindrical face of a tessellated body, and its side as the
-/// mesh's normals have it.
-fn cylinder_extent(mesh: &Mesh, face: u32, axis: UnitVec3, ap: Vec3, r: f64) -> CylinderFace {
-    let mut lo = f64::INFINITY;
-    let mut hi = f64::NEG_INFINITY;
-    let mut inward = 0.0;
-    for (t, f) in mesh.triangles.iter().zip(&mesh.tri_face) {
-        if *f != face {
-            continue;
-        }
-        for k in t {
-            let (Some(q), Some(n)) = (mesh.positions.get(*k as usize), mesh.normals.get(*k as usize)) else { continue };
-            let s = (*q - ap).dot(axis);
-            lo = lo.min(s);
-            hi = hi.max(s);
-            let radial = *q - ap - axis * s;
-            inward += n.dot(radial);
-        }
-    }
-    CylinderFace { axis_point: ap, axis, radius: r, start: lo, end: hi, internal: inward < 0.0 }
 }

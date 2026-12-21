@@ -4,7 +4,6 @@
 //! closest point, distance and middle; which side of a split tool the pieces of a split face lie.
 
 use cad_geom::UnitVec3;
-use cad_mesh::Mesh;
 use cad_values::Vec3;
 
 use crate::Backend;
@@ -91,8 +90,8 @@ pub trait FacePicks: Backend {
     fn cylinder_between_rims(&self, body: &Self::Form, face: usize) -> Option<CylinderFace>;
     /// The cylindrical face nearest `p`, when `p` lies on one.
     fn cylinder_face_at(&self, body: &Self::Form, p: Vec3) -> Option<CylinderFace>;
-    /// Face `face` as a cylinder, its extent and side read from `mesh` (the body's tessellation).
-    fn cylinder_face(&self, body: &Self::Form, mesh: &Mesh, face: usize) -> Option<CylinderFace>;
+    /// Face `face` as a cylinder in its surface frame, with its boundary extent and side.
+    fn cylinder_face(&self, body: &Self::Form, face: usize) -> Option<CylinderFace>;
     /// A cylinder from its exact boundary curves and oriented surface.
     fn exact_cylinder_face(&self, body: &Self::Form, face: usize) -> Option<CylinderFace>;
     /// Face `face` as a cone: apex as `axis_point`, axis into the cone, extent, larger-end radius
