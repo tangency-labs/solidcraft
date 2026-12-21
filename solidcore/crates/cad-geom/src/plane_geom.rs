@@ -262,7 +262,15 @@ pub fn gap_to_plane(
         let sides = [((a, ha), (b, hb)), ((b, hb), (c, hc)), ((c, hc), (a, ha))];
         for ((p, hp), (q, hq)) in sides {
             if crossing.is_none() && ((hp < 0.0 && hq > 0.0) || (hp > 0.0 && hq < 0.0)) {
-                crossing = Some(p + (q - p) * (hp / (hp - hq)));
+                // Heights of opposite signs near the largest double can overflow their
+                // difference; halved, it can't.
+                let span = hp - hq;
+                let t = if span.is_finite() {
+                    hp / span
+                } else {
+                    (hp * 0.5) / (hp * 0.5 - hq * 0.5)
+                };
+                crossing = Some(p + (q - p) * t);
             }
         }
     }
@@ -809,6 +817,13 @@ mod gap_to_plane_tests {
         assert_eq!(d, 0.0);
         assert_eq!(a, b);
         assert_eq!(a, Vec3::new(30.0, 40.0, 0.0));
+        // Heights near the largest double whose difference overflows still cross in the
+        // middle, not at a corner.
+        let big = Vec3::new(0.45 * f64::MAX, 0.45 * f64::MAX, 0.0);
+        let tilted = Vec3::new(1.0, 1.0, 0.0).normalized().expect("unit");
+        assert!(!(big.dot(tilted) - (-big).dot(tilted)).is_finite());
+        let (d, a, _) = gap_to_plane(Vec3::ZERO, tilted, [[big, -big, -big]]).expect("gap");
+        assert_eq!((d, a), (0.0, Vec3::ZERO));
         // A corner on the plane and the rest above it: touching.
         let touching = points([Vec3::new(1.0, 1.0, 0.0), Vec3::new(1.0, 1.0, 4.0)]);
         assert_eq!(
