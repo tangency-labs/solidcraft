@@ -141,7 +141,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_untrim")
         .contract(&UNTRIM_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("face: {body, point}; holes?: all|[[x,y,z]] (points on the inner loops to remove; default: all); outer?: bool (restore the outer boundary to the surface's natural bounds: a free-form surface's own, an analytic surface's span of the face); in_place?: bool (untrim a surface body's face where it is; a solid's face is always copied out). A surface body; the face keeps its name", feature_common_doc!())),
+        .params(concat!("face: {body, point}; holes?: all|[[x,y,z]] (points on the inner loops to remove; default: all); outer?: bool|\"full\" (restore the outer boundary to the surface's natural bounds: a free-form surface's own, an analytic surface's span of the face; \"full\": a cylinder, cone, sphere or torus goes on past the face's span to its full turn, and a sphere to its poles, a cylinder or cone keeping its height); in_place?: bool (untrim a surface body's face where it is; a solid's face is always copied out). A surface body; the face keeps its name", feature_common_doc!())),
     CommandSpec::new("surface.unstitch", "Unstitch", crate::checked!("surface.unstitch", unstitch)).begins_edit()
         .at("SURFACE", "MODIFY")
         .icon("surface_unstitch")
@@ -468,7 +468,12 @@ fn untrim(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Some(_) => return Err(bad(cmd, "`holes` must be \"all\" or a list of points [x, y, z] on the inner loops")),
     };
-    let outer = bool_(p, "outer").unwrap_or(false);
+    // `true` or `false`, or "full" (#34053): the span grown to the full turn where it closes
+    let (outer, full) = match p.get("outer") {
+        Some(Value::String(full)) if full == "full" => (true, true),
+        Some(Value::String(_)) => return Err(bad(cmd, "`outer` must be true, false or \"full\"")),
+        _ => (bool_(p, "outer").unwrap_or(false), false),
+    };
     if !outer && holes.as_ref().is_some_and(Vec::is_empty) {
         return Err(bad(cmd, "nothing to untrim: pick holes to remove or restore the outer boundary"));
     }
@@ -488,6 +493,7 @@ fn untrim(s: &mut Session, p: &Value) -> Result<Value> {
         face: FaceAt { body: BodyName(body), point: Position(point) },
         holes: holes.map(|h| h.into_iter().map(Position).collect()),
         outer,
+        full,
         in_place,
         shown_pick: false,
     };
@@ -563,6 +569,17 @@ fn surface_sweep(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.sweep";
     let sketch = feature_sketch(s, p, cmd)?;
     let (profiles, curves) = sheet_inputs(s, p, sketch, cmd)?;
+    // The sweep moves a profile drawn on a plane: a curve of a 3D sketch is refused with what to
+    // do, not later as a curve the sketch does not have (#35740).
+    let sk = super::sketch_store::read(&s.doc, sketch)?;
+    if let Some(wire) = curves.iter().find(|id| sk.wire_index(id).is_some()) {
+        return Err(bad(
+            cmd,
+            format!(
+                "the profile curve `{wire}` is drawn in a 3D sketch, and a surface sweep takes its profile from a sketch on a plane: draw the profile in a sketch on the plane it lies in, then sweep that"
+            ),
+        ));
+    }
     let (path_sketch, path, path_body, path_edges) = super::features::sweep_path(s, p, cmd)?;
     // A surface sweep's path is the curves of one sketch (its own format keeps plain ids);
     // a curve of another sketch is refused.
@@ -4420,6 +4437,28 @@ mod tests {
         assert!(s.execute("surface.sweep", &json!({"sketch": "S", "curves": ["l"], "path_sketch": "P", "path": ["nope"]})).is_err());
     }
 
+    /// A profile drawn in a 3D sketch is refused when the sweep is asked for, naming the curve
+    /// and what to draw instead, not as a curve the sketch does not have (#35740).
+    #[test]
+    fn surface_sweep_refuses_a_3d_sketch_profile_with_what_to_do() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create3d", json!({"name": "Prof"}));
+        let wire = run(&mut s, "sketch.spline3d", json!({"points": [[0, 0, 0], [0, 4, 3], [0, -2, 8], [0, 1, 12]]}))["curves"][0]
+            .as_str()
+            .unwrap()
+            .to_string();
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Path"}));
+        run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [15, 5], [30, 0], [45, -5]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let err = s
+            .execute("surface.sweep", &json!({"sketch": "Prof", "curves": [wire.clone()], "path_sketch": "Path", "path": ["s1"]}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains(&format!("`{wire}` is drawn in a 3D sketch")) && err.contains("sketch on the plane"), "{err}");
+        assert!(s.doc.features.iter().all(|f| !matches!(f.kind, FeatureKind::SurfaceSweep { .. })));
+    }
+
     /// Surface Loft between sketches 5 apart: two lines give a 10 × 5 strip, two rectangles
     /// their four walls; undo, redo and reopening; a mix of open and closed sections, one
     /// section, and a section of two separate curves are refused.
@@ -6317,6 +6356,38 @@ mod tests {
         let bb = solidcraft_kernel::measure(&st.body("Half").unwrap().body).unwrap().bbox;
         assert!(bb.min.z.abs() < 1e-9 && (bb.max.z - 15.0).abs() < 1e-6, "{bb:?}");
         assert_eq!(solidcraft_doc::naming::face_names(s.model.state().body("Half").unwrap()).first(), Some(&name), "the face keeps its name");
+    }
+
+    /// The issue's quarter cylinder (#34053: radius 10, 90°, 20 tall, area 100π) untrimmed in
+    /// place with `outer: "full"`: the whole cylinder, 2π · 10 · 20 = 400π, its face keeping its
+    /// name; the feature says `full`. Any other string is refused, and it builds without a warning.
+    #[test]
+    fn untrim_full_restores_a_quarter_cylinder_to_the_whole_cylinder() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": [10, 0], "end": [0, 10]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["a1"], "distance": 20, "body_name": "QC"}));
+        let pi = std::f64::consts::PI;
+        let name = solidcraft_doc::naming::face_names(s.model.state().body("QC").unwrap()).first().cloned().unwrap();
+        let on = [7.0710678, 7.0710678, 10.0];
+        assert!(s.execute("surface.untrim", &json!({"face": {"body": "QC", "point": on}, "outer": "whole"})).is_err(), "not a mode");
+        let reply = run(&mut s, "surface.untrim", json!({"face": {"body": "QC", "point": on}, "outer": "full", "in_place": true}));
+        assert!(reply["warning"].is_null(), "{reply}");
+        assert!((area(&s, "QC") - 400.0 * pi).abs() < 400.0 * pi * 1e-3, "{}", area(&s, "QC")); // (measured on meshes)
+        assert_eq!(solidcraft_doc::naming::face_names(s.model.state().body("QC").unwrap()).first(), Some(&name), "the face keeps its name");
+        assert!(matches!(s.doc.features.last().map(|f| &f.kind), Some(FeatureKind::SurfaceUntrim { outer: true, full: true, .. })));
+    }
+
+    /// Full on a plane restores its span, the plate's top rectangle with its three holes gone
+    /// (800), and says so: a plane goes round no axis.
+    #[test]
+    fn untrim_full_on_a_plane_restores_its_span_and_says_so() {
+        let mut s = Session::default();
+        plate_with_three_holes(&mut s);
+        let reply = run(&mut s, "surface.untrim", json!({"face": {"body": "Plate", "point": [5.0, 5.0, 2.0]}, "outer": "full", "body_name": "Top"}));
+        assert!(reply["warning"].as_str().is_some_and(|w| w.contains("restored to the face's span")), "{reply}");
+        assert!((area(&s, "Top") - 800.0).abs() < 1e-6, "{}", area(&s, "Top"));
     }
 
     #[cfg(feature = "solidcore")]

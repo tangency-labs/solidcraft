@@ -219,6 +219,13 @@ exactly one plugin `.zip` among the release's files, in a stable, versioned rele
 repository's own release downloads. Missing or ambiguous packages are refused; source archives are not installed.
 GitHub lists a SHA256 digest for each file and the download must match it, as for plugin updates.
 One confirmation screen shows its name, version, summary, requested permissions and entry placements.
+Object entries in `runtime.entries` may include optional `title` (1..80 characters) and
+`description` (at most 240 characters). Both are trimmed plain text; control characters are
+refused. Plugins supply their own translated text, as with other labels. The install review
+shows the title and description, falling back to the entry id when no title is supplied.
+**Details** reveals the ids. Legacy string entries and object entries without these fields
+keep their existing behaviour. These metadata fields add no runtime capability or permissions.
+
 Each command group explains its access in plain words: files, designs, application settings or other plugins.
 Use **Browse…** to choose each requested folder, or type or paste its absolute local path.
 Each folder shows its requested read/write access. When updating an installed plugin, a stored folder
