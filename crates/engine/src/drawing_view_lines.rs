@@ -830,7 +830,7 @@ mod tests {
         };
         let line = |edge, pieces| hlr::Line { placement: 7, source: Source::Edge { edge, tangent: false }, pieces };
         let visible = |t| run(t, Visibility::Visible, false);
-        let lines = vec![
+        let lines = [
             line(0, vec![visible([0.0, 0.2]), run([0.2, 0.8], Visibility::Hidden, false), visible([0.8, 1.0])]),
             line(1, vec![run([0.0, 1.0], Visibility::Uncertain, false)]),
             line(2, vec![run([0.0, 1.0], Visibility::Visible, true)]),
