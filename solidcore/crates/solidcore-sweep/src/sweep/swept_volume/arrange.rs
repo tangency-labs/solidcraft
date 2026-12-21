@@ -10,6 +10,12 @@
 //! largest signed distance into the polygon of the point carried back by the motion, over the
 //! motion's fractions (sampled, then refined by golden section about the best few).
 //!
+//! Two curves may lie along each other over a stretch: corners at one distance from the centre
+//! of a whole turn trace one circle. Each is then cut where the other's ends lie on it, so their
+//! pieces along each other end together and one of them is kept; no crossings are looked for
+//! between them. A piece kept as boundary that no loop takes, longer than a few joining
+//! tolerances, means a loop that did not close: the region is refused, not built without it.
+//!
 //! Upstream: none (not in SMLib).
 //!
 //! Deviations: no upstream counterpart.
@@ -24,6 +30,10 @@ const SAMPLES_PER_INTERVAL: usize = 64;
 const REFINED: usize = 16;
 /// Golden-section steps.
 const GOLDEN: usize = 60;
+/// The longest a kept piece no loop takes may be, in joining tolerances.
+const LOST: f64 = 100.0;
+/// Samples of a Bézier before the point nearest a given one is refined by Newton's steps.
+const NEAREST_SAMPLES: usize = 32;
 /// Subdivisions of two Béziers before their crossing is refined by Newton's steps.
 const DEEPEST: usize = 48;
 
@@ -73,6 +83,91 @@ fn derivative(c: &[P2; 4], u: f64) -> P2 {
         w[0] * a[0] + w[1] * b[0] + w[2] * e[0],
         w[0] * a[1] + w[1] * b[1] + w[2] * e[1],
     ]
+}
+
+fn second(c: &[P2; 4], u: f64) -> P2 {
+    let [c0, c1, c2, c3] = *c;
+    let (a, b) = (
+        [c2[0] - 2.0 * c1[0] + c0[0], c2[1] - 2.0 * c1[1] + c0[1]],
+        [c3[0] - 2.0 * c2[0] + c1[0], c3[1] - 2.0 * c2[1] + c1[1]],
+    );
+    let v = 1.0 - u;
+    [6.0 * (v * a[0] + u * b[0]), 6.0 * (v * a[1] + u * b[1])]
+}
+
+/// The parameter of `c` nearest `p` and the distance there: sampled, then Newton's steps on
+/// `(c(u) − p) · c′(u) = 0` within `[0, 1]`.
+fn nearest(c: &[P2; 4], p: P2) -> (f64, f64) {
+    let mut best = (0.0, f64::INFINITY);
+    for k in 0..=NEAREST_SAMPLES {
+        #[allow(clippy::cast_precision_loss)]
+        let u = k as f64 / NEAREST_SAMPLES as f64;
+        let d = len2(sub2(eval(c, u), p));
+        if d < best.1 {
+            best = (u, d);
+        }
+    }
+    let mut u = best.0;
+    for _ in 0..30 {
+        let r = sub2(eval(c, u), p);
+        let (d1, d2) = (derivative(c, u), second(c, u));
+        let f = r[0] * d1[0] + r[1] * d1[1];
+        let fp = d1[0] * d1[0] + d1[1] * d1[1] + r[0] * d2[0] + r[1] * d2[1];
+        if fp.abs() <= 1e-300 {
+            break;
+        }
+        let next = (u - f / fp).clamp(0.0, 1.0);
+        let done = (next - u).abs() <= 1e-15;
+        u = next;
+        if done {
+            break;
+        }
+    }
+    let d = len2(sub2(eval(c, u), p));
+    if d < best.1 {
+        (u, d)
+    } else {
+        best
+    }
+}
+
+/// Where `a` and `b` lie along each other over a stretch (two corners at one distance from a
+/// whole turn's centre trace one circle): the cuts on each where the other's ends lie on it, each
+/// with that end. `None` where they do not (they meet at most at points, or not at all). Every
+/// point of such a stretch is a crossing, so the crossings are not looked for between them.
+fn overlap(a: &[P2; 4], b: &[P2; 4], eps: f64) -> Option<(Vec<(f64, P2)>, Vec<(f64, P2)>)> {
+    let on = |c: &[P2; 4], p: P2| -> Option<f64> {
+        let (u, d) = nearest(c, p);
+        (d <= eps).then_some(u)
+    };
+    // the ends of each that lie on the other, as parameters on both
+    let mut stretch_a: Vec<f64> = Vec::new();
+    let mut cuts_a: Vec<(f64, P2)> = Vec::new();
+    let mut cuts_b: Vec<(f64, P2)> = Vec::new();
+    for (w, e) in [(0.0, b[0]), (1.0, b[3])] {
+        if let Some(u) = on(a, e) {
+            stretch_a.push(u);
+            cuts_a.push((u, e));
+            cuts_b.push((w, e));
+        }
+    }
+    for (u, e) in [(0.0, a[0]), (1.0, a[3])] {
+        if let Some(v) = on(b, e) {
+            stretch_a.push(u);
+            cuts_b.push((v, e));
+            cuts_a.push((u, e));
+        }
+    }
+    let lo = stretch_a.iter().copied().fold(f64::INFINITY, f64::min);
+    let hi = stretch_a.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    if stretch_a.len() < 2 || len2(sub2(eval(a, hi), eval(a, lo))) <= eps {
+        return None;
+    }
+    // along each other over the whole stretch, not crossing at its ends
+    let along = [0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.875]
+        .iter()
+        .all(|&f| on(b, eval(a, lo + (hi - lo) * f)).is_some());
+    along.then_some((cuts_a, cuts_b))
 }
 
 /// The piece of `c` over `[u0, u1]`.
@@ -273,6 +368,23 @@ pub(super) fn loops(
             let (Some(a), Some(b)) = (segs.get(i), segs.get(j)) else {
                 continue;
             };
+            if let Some((on_a, on_b)) = overlap(a, b, eps) {
+                // each cut where the other's ends lie on it, away from its own ends, so that
+                // the pieces along each other end together
+                let away =
+                    |c: &[P2; 4], p: P2| len2(sub2(p, c[0])) > eps && len2(sub2(p, c[3])) > eps;
+                for (u, p) in on_a {
+                    if away(a, p) {
+                        cuts.get_mut(i)?.push((u, p));
+                    }
+                }
+                for (v, p) in on_b {
+                    if away(b, p) {
+                        cuts.get_mut(j)?.push((v, p));
+                    }
+                }
+                continue;
+            }
             for (u, v) in crossings(a, b, eps) {
                 // a crossing within eps of a segment's end is taken at that end (so no piece
                 // shorter than eps is cut off, and both curves are cut at one point); at an end
@@ -377,6 +489,7 @@ pub(super) fn loops(
     // leads nowhere is taken back and the next tried (where a curve leaves another tangentially
     // the side test near the join may keep a piece of both). A piece no loop takes is left out.
     let mut used = vec![false; kept.len()];
+    let mut in_loop = vec![false; kept.len()];
     let mut out = Vec::new();
     let nexts = |at: usize, used: &[bool], start: usize| -> Vec<usize> {
         let Some(c) = kept.get(at) else {
@@ -440,6 +553,11 @@ pub(super) fn loops(
             // left out: its pieces free for no other loop
             continue;
         }
+        for (k, _) in &path {
+            if let Some(l) = in_loop.get_mut(*k) {
+                *l = true;
+            }
+        }
         let mut lp: Vec<Seg> = path
             .iter()
             .filter_map(|(k, _)| kept.get(*k).map(|c| Seg::Cubic(*c)))
@@ -464,5 +582,12 @@ pub(super) fn loops(
             out.push(lp);
         }
     }
-    Some(out)
+    // a piece kept as boundary that no loop takes is short where a side was judged wrongly near
+    // a tangential join; a longer one belongs to a loop that did not close (a hole), and the
+    // region without it would be wrong: none
+    let lost = kept
+        .iter()
+        .zip(&in_loop)
+        .any(|(c, &l)| !l && len2(sub2(c[3], c[0])) > LOST * eps);
+    (!lost).then_some(out)
 }
