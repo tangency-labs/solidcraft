@@ -3700,7 +3700,7 @@ fn dimension_tool_picks_and_dimensions_vertices_on_the_sheet() {
     assert!(matches!(picked_shapes(&h.app)[..], [Shape::Point(_), Shape::Point(_)]), "{:?}", picked_shapes(&h.app));
     click_paper(&mut h, 140.0, 200.0);
     let read = added_dimension(&mut h, &before);
-    assert!((number(&read["value"]) - (100.0_f64.hypot(20.0))).abs() < 1e-6, "aligned vertex-to-vertex: {read}");
+    assert!((number(&read["value"]) - 100.0_f64.det_hypot(20.0)).abs() < 1e-6, "aligned vertex-to-vertex: {read}");
     assert_eq!(read["record"]["kind"]["linear"]["direction"], "aligned", "{read}");
 
     // - pulled up past the right end (167, 205) -> horizontal 100 mm

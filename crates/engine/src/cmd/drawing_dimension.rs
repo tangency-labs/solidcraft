@@ -541,10 +541,9 @@ pub(crate) fn placed(
         && read.first().is_some_and(|r| diameter_by_default(&r.points))
     {
         *diameter = true;
-        if fit_sheet {
-            // The diameter's value and symbol determine the bounds of its text.
-            read = resolve(&dimension)?;
-        }
+        // Always refresh the reading after flipping to diameter so callers that reuse
+        // `placed`'s `Resolved` (such as `preview_scene`) show `Ø` instead of the pre-flip `R`.
+        read = resolve(&dimension)?;
     }
     if let Some(resolved) = read.first()
         && let Err(why) = super::drawing_break::check_dimension_anchors(record, &dimension, resolved, cmd)

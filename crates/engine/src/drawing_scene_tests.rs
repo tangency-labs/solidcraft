@@ -12252,6 +12252,23 @@ fn vertex_corner_pick_handles_touching_bodies_and_cone_apex() {
     let model_pt = s.doc.corner_reference(&s.model, &upper_pick, &[]).unwrap();
     assert!(matches!(model_pt, solidcraft_doc::model_ref::ModelPoint::Body(ref b) if b.body == "Upper"));
 
+    // A stale or cross-configuration vertex index whose world position disagrees with `at` must
+    // never discard `at` and silently select another corner.
+    let other_vertex = {
+        let state = s.model.state();
+        let upper = state.body("Upper").unwrap();
+        (0..upper.body.vertex_count())
+            .find(|&v| upper.body.vertex_point(v).is_some_and(|p| p.dist(Vec3::new(0.0, 0.0, 10.0)) > 1.0))
+            .expect("a distinct vertex on Upper")
+    };
+    let guarded_pick = s.doc.vertex_corner_pick(&s.model, "Upper", &[], Some(other_vertex), Vec3::new(0.0, 0.0, 10.0)).unwrap();
+    let guarded_pt = s.doc.corner_reference(&s.model, &guarded_pick, &[]).unwrap();
+    assert_eq!(guarded_pt, model_pt, "mismatched vertex index falls back to `at`, not `other_vertex`");
+    assert!(
+        s.doc.vertex_corner_pick(&s.model, "Upper", &[], Some(other_vertex), Vec3::new(5.0, 5.0, 15.0)).is_err(),
+        "mismatched vertex index at a non-corner point is refused instead of picking `other_vertex`"
+    );
+
     // Non-existent corner and non-finite coordinates are rejected.
     assert!(s.doc.vertex_corner_pick(&s.model, "Upper", &[], None, Vec3::new(5.0, 5.0, 15.0)).is_err());
     assert!(s.doc.vertex_corner_pick(&s.model, "Upper", &[], None, Vec3::new(f64::NAN, 0.0, 0.0)).is_err());
@@ -12311,4 +12328,26 @@ fn preview_cache_reuses_view_lines_and_centre_strokes_without_redrawing() {
     });
     let scene = crate::cmd::drawing_dimension_preview(&s, &params).unwrap();
     assert!(!scene.groups.is_empty());
+
+    // Hole rim preview with `text_to_mm` (automatic diameter selection with `fit_sheet == false`)
+    // refreshes its reading after flipping to diameter, showing `Ø10.00` instead of `R5.00`.
+    let hole_preview = crate::cmd::drawing_dimension_preview(
+        &s,
+        &json!({
+            "view": view_out["view"],
+            "kind": {"radial": {"edge": {"body": "Plate", "index": rim}}},
+            "text_to_mm": [220, 170]
+        }),
+    )
+    .unwrap();
+    let hole_texts: Vec<&str> = hole_preview
+        .groups
+        .iter()
+        .flat_map(|g| g.items.iter())
+        .filter_map(|item| match item {
+            Item::Text(run) => Some(run.text.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert!(hole_texts.iter().any(|t| t.contains("Ø10.00")), "hole preview must display diameter Ø10.00, got {hole_texts:?}");
 }

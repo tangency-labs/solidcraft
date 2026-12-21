@@ -1041,8 +1041,12 @@ impl Document {
         let (world_at, all_count, incident, open_lone) = {
             let b = picker.state.bodies.get(body_idx).ok_or_else(|| DocError::Invalid("the body picked no longer exists".into()))?;
             let frame = self.body_frame_at(b, path)?;
-            let (local_at, world_at) = match vertex.and_then(|v| b.body.vertex_point(v)) {
-                Some(local) => (local, apply_point(&frame, local)),
+            let (local_at, world_at) = match vertex
+                .and_then(|v| b.body.vertex_point(v))
+                .map(|local| (local, apply_point(&frame, local)))
+                .filter(|(_, world)| world.dist(at) <= point_tolerance(at))
+            {
+                Some(pair) => pair,
                 None => {
                     let back = mat_inverse(&frame).ok_or_else(|| DocError::Invalid(format!("body `{body}` has no inverse placement")))?;
                     (apply_point(&back, at), at)
