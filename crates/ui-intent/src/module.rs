@@ -4,7 +4,18 @@ use std::fmt;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::{IdError, InstanceEpoch, Intent, Node, NodeId, Outcome, Role, RowWindow};
+use crate::{HostInstance, IdError, InstanceEpoch, Intent, Node, NodeId, Outcome, Role, RowWindow};
+
+/// A module can discover stale state or reject the payload after routing.
+#[derive(Debug, PartialEq)]
+pub enum Rejection {
+    Stale(Box<Intent>),
+    /// Reject the input without changing the set of fetched targets.
+    Invalid,
+    /// Reject the input and revoke previously fetched fill or row IDs that
+    /// disappeared from this module. List every removed target, including descendants.
+    Invalidated(Vec<NodeId>),
+}
 
 /// The single path segment shared by the module root and all of its descendants.
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize, JsonSchema)]
@@ -63,6 +74,11 @@ pub trait Module<Cx> {
         std::sync::Arc::new(crate::Described { module: self.id().clone(), role: self.role(), instance: self.instance(), root: self.describe(cx) })
     }
     fn handle(&mut self, cx: &mut Cx, intent: Intent) -> Outcome;
+
+    /// The queue stamps the source. Never infer ownership from a wire payload.
+    fn handle_from(&mut self, cx: &mut Cx, _host: HostInstance, intent: Intent) -> Result<Outcome, Rejection> {
+        Ok(self.handle(cx, intent))
+    }
 
     fn fill(&self, _cx: &Cx, _key: &str) -> Option<Node> {
         None
