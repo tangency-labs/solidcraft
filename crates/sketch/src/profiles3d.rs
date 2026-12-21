@@ -39,7 +39,7 @@ pub struct Profile3D {
 }
 
 /// End points within this (mm) are one node; plane coincidence is tested to it too.
-const MERGE_TOL: f64 = 1e-5;
+pub(crate) const MERGE_TOL: f64 = 1e-5;
 /// Total lifted segments allowed: the most the 2D tracing run on each plane's edges takes, so a
 /// long loop is never cut short here and left with a gap (#19464).
 const MAX_EDGES: usize = crate::profiles::MAX_PROFILE_EDGES;
@@ -57,19 +57,19 @@ struct Edge3 {
 }
 
 /// Node set with end points merged within `MERGE_TOL` (a uniform grid, one node per cell).
-struct Nodes {
+pub(crate) struct Nodes {
     pts: Vec<Vec3>,
     cells: HashMap<(i64, i64, i64), Vec<usize>>,
 }
 
 impl Nodes {
-    fn new() -> Nodes {
+    pub(crate) fn new() -> Nodes {
         Nodes { pts: Vec::new(), cells: HashMap::new() }
     }
     fn cell(v: f64) -> i64 {
         (v / MERGE_TOL).floor() as i64
     }
-    fn add(&mut self, p: Vec3) -> usize {
+    pub(crate) fn add(&mut self, p: Vec3) -> usize {
         let key = (Self::cell(p.x), Self::cell(p.y), Self::cell(p.z));
         for dx in [-1, 0, 1] {
             for dy in [-1, 0, 1] {
