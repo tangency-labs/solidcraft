@@ -3827,4 +3827,14 @@ fn extrude_to_next_from_a_turned_barrels_side_starts_at_its_level() {
     assert!((volume - want).abs() < 1e-3 * want, "volume {volume}, want {want}: {post}");
     let (lo, hi) = (post["bbox"]["min"][0].as_f64().unwrap(), post["bbox"]["max"][0].as_f64().unwrap());
     assert!((lo - 20.0).abs() < 1e-3 && (hi - 40.0).abs() < 1e-3, "{lo}..{hi}: {post}");
+    // A distance extrude From Object there starts at the same level, as on main, with no warning
+    // that a curved face's start was kept at its level: the side was not analytic then.
+    run(&mut s, "solid.extrude", json!({"sketch": "Pin", "from": [20, 0, 0], "distance": 5, "operation": "new", "body_name": "Stub"}));
+    let warning = s.model.results.last().and_then(|r| r.warning.as_deref()).unwrap_or_default();
+    assert!(!warning.contains("From Object starts"), "{warning}");
+    let stub = body(&mut s, "Stub");
+    let (volume, want) = (stub["volume_mm3"].as_f64().unwrap(), PI * 9.0 * 5.0);
+    assert!((volume - want).abs() < 1e-3 * want, "volume {volume}, want {want}: {stub}");
+    let (lo, hi) = (stub["bbox"]["min"][0].as_f64().unwrap(), stub["bbox"]["max"][0].as_f64().unwrap());
+    assert!((lo - 20.0).abs() < 1e-3 && (hi - 25.0).abs() < 1e-3, "{lo}..{hi}: {stub}");
 }

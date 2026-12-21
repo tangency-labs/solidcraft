@@ -106,6 +106,17 @@ impl FaceSurface {
 }
 
 impl FaceSurface {
+    /// Whether this is a lemon: a torus whose ring radius is negative, the side of a turned barrel
+    /// (#34092). Such a face had no analytic surface before it was read as a torus, so a feature
+    /// that takes another path on an analytic face asks this to keep the path it took then: what
+    /// it builds on that face, and what it refuses, stay as they were.
+    #[must_use]
+    pub fn is_lemon(&self) -> bool {
+        matches!(*self, FaceSurface::Torus { major, .. } if major < 0.0)
+    }
+}
+
+impl FaceSurface {
     /// Whether every number of the surface is finite and in range: a radius more than 0 (a torus's
     /// ring radius may be negative, down to more than minus its tube's), a cone's half-angle more
     /// than 0 and less than a right angle.
@@ -142,4 +153,27 @@ pub enum FaceSurfaceKind {
     /// revolved and placed, an analytic face whose outward side or numbers could not be read, a
     /// face of a mesh body, or an index past the body's faces.
     Other,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// #34092: only a torus whose ring radius is negative is a lemon; a torus with a positive ring
+    /// radius and every other surface is not.
+    #[test]
+    fn only_a_torus_with_a_negative_ring_radius_is_a_lemon() {
+        let (Some(z), Some(x)) = (UnitVec3::new(Vec3::new(0.0, 0.0, 1.0)), UnitVec3::new(Vec3::new(1.0, 0.0, 0.0))) else { panic!("unit") };
+        let torus = |major: f64| FaceSurface::Torus { center: Vec3::ZERO, axis: z, major, minor: 24.0 };
+        assert!(torus(-10.0).is_lemon());
+        assert!(!torus(10.0).is_lemon() && !torus(0.0).is_lemon());
+        for s in [
+            FaceSurface::Plane { normal: z, point: Vec3::ZERO },
+            FaceSurface::Cylinder { origin: Vec3::ZERO, axis: z, radius: 5.0 },
+            FaceSurface::Cone { apex: Vec3::ZERO, axis: x, half_angle: 0.3 },
+            FaceSurface::Sphere { center: Vec3::ZERO, radius: 5.0 },
+        ] {
+            assert!(!s.is_lemon(), "{s:?}");
+        }
+    }
 }
