@@ -285,6 +285,17 @@ fn or_mains_route<T>(first: Result<T>, mains_route: impl FnOnce() -> Result<T>) 
     }
 }
 
+/// Where a split Turn's rib is refused, intersect the side face as on the ordinary Turn.
+fn split_turn_rib_or_intersect(
+    rib: Result<SrfSrfCurves>,
+    intersect: impl FnOnce() -> Result<SrfSrfCurves>,
+) -> Result<SrfSrfCurves> {
+    match rib {
+        Err(err) if !err.is_unported_or_cancelled() => intersect(),
+        rib => rib,
+    }
+}
+
 /// A rail-limited pair's ends, their fillets' geometries and surfaces, the ends' points
 /// before the pair is solved, and the fillets' tolerances.
 struct RailLimitedPair<'s> {
@@ -2511,8 +2522,8 @@ impl FilletBrep {
             // Not upstream (#14073): where the split Turn's rib from a tangent seam is
             // refused, the side cut is the fillet's intersection with the side face, as
             // before the Turn's kept end was made a tangent end
-            let intersection = match intersection {
-                Err(err) if split_turn_rib && !err.is_unported_or_cancelled() => {
+            let intersection = if split_turn_rib {
+                split_turn_rib_or_intersect(intersection, || {
                     for fv in [start_fv, end_fv] {
                         self.fillet_vertex_mut(fv)?.set_tangent_end(false);
                     }
@@ -2526,8 +2537,9 @@ impl FilletBrep {
                         target,
                         [approx_tol, ang_tol],
                     )
-                }
-                other => other,
+                })
+            } else {
+                intersection
             };
             match intersection {
                 Err(err) if err.is_unported_or_cancelled() => return Err(err),
@@ -4859,6 +4871,54 @@ mod tests {
             ids.push(v);
         }
         (fb, ids)
+    }
+
+    /// A failed split Turn rib leaves a cut through the two support planes' common segment.
+    #[test]
+    fn a_split_turn_rib_whose_trim_cannot_be_proved_uses_the_side_intersection() {
+        let k = kernel();
+        let [start, end] = [Point3::ZERO, Point3::X];
+        let (mut fb, ends) = fb_with_points(&k, &[start, end]);
+        let domain = Extent2d::from_bounds(-2.0, -2.0, 2.0, 2.0);
+        let plane = |v| {
+            Surface::from(Plane::new(
+                Point3::ZERO,
+                Vec3::X,
+                v,
+                Vec2::new(1.0, 1.0),
+                &domain,
+            ))
+        };
+        let tol = 1e-6;
+        let failed_trim = SolidError::blend(
+            OP_SIDE,
+            BlendFailure::NotCertified {
+                halvings: 0,
+                stations: 2,
+            },
+        );
+        let curves = split_turn_rib_or_intersect(Err(failed_trim), || {
+            fb.side_face_intersection(
+                &k,
+                [ends[0], ends[1]],
+                &mut (end - start),
+                &plane(Vec3::Y),
+                Some(&plane(Vec3::Z)),
+                None,
+                &mut Brep::new(),
+                [tol; 2],
+            )
+        })
+        .unwrap();
+        let curve = curves.curve_3d.unwrap();
+        let span = curve.natural_interval();
+        for (t, want) in [
+            (span.min(), start),
+            (span.min().midpoint(span.max()), Point3::new(0.5, 0.0, 0.0)),
+            (span.max(), end),
+        ] {
+            assert!(curve.evaluate_point(&k, t).unwrap().distance(want) <= tol);
+        }
     }
 
     /// #21226 review: a side curve's pseudo edge use has no loop use, so no face to read a
