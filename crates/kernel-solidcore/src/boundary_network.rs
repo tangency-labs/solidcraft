@@ -447,6 +447,73 @@ fn path_pieces(path: &PointPath) -> Result<Vec<(solidcore_record::brep::Curve, [
     Ok(out)
 }
 
+/// A loft through the sections `u` (in order) along the guides `v`, each guide a curve the
+/// sections cross (a sketch rail, or a surface's edge chain that may carry G1 or G2 with the face
+/// it bounds, #7830): the surface through that network ([`boundary_surface`]). The guides may be
+/// given in any order: they are put in the order the first section crosses them, read from
+/// where each comes nearest to it; where that cannot be read they are taken as given (and a
+/// network out of order is refused by name, as Boundary Surface refuses it).
+pub fn loft_through_guides(u: &[BoundaryCurve], v: Vec<BoundaryCurve>) -> Result<Body> {
+    let Some(order) = u.first().and_then(|first| crossing_order(first, &v)) else {
+        return boundary_surface(u, &v);
+    };
+    let mut slots: Vec<Option<BoundaryCurve>> = v.into_iter().map(Some).collect();
+    let v: Vec<BoundaryCurve> = order.into_iter().filter_map(|k| slots.get_mut(k).and_then(Option::take)).collect();
+    boundary_surface(u, &v)
+}
+
+/// Points along `c`, [`ORDER_SAMPLES`] a piece; `None` where `c` has no exact curves to read.
+fn order_samples(c: &BoundaryCurve) -> Option<Vec<Vec3>> {
+    const ORDER_SAMPLES: usize = 32;
+    let pieces = input_curves(c).ok()??;
+    let mut out = Vec::with_capacity(pieces.len() * (ORDER_SAMPLES + 1));
+    for (curve, [t0, t1]) in pieces {
+        let eval = ExactCurve::read(&curve).ok()?;
+        for k in 0..=ORDER_SAMPLES {
+            out.push(eval.point(t0 + (t1 - t0) * k as f64 / ORDER_SAMPLES as f64)?);
+        }
+    }
+    Some(out)
+}
+
+/// The indices of `v` in the order `first` meets them: each curve's place is the distance along
+/// `first` (as a polyline through its samples) to the sample nearest the curve. `None` where a
+/// curve cannot be sampled or two of them come nearest at one place.
+fn crossing_order(first: &BoundaryCurve, v: &[BoundaryCurve]) -> Option<Vec<usize>> {
+    if v.len() < 2 {
+        return None;
+    }
+    let along = order_samples(first)?;
+    let mut run = Vec::with_capacity(along.len());
+    let mut length = 0.0;
+    for (k, p) in along.iter().enumerate() {
+        if k > 0 {
+            length += along[k - 1].dist(*p);
+        }
+        run.push(length);
+    }
+    let mut places = Vec::with_capacity(v.len());
+    for (k, c) in v.iter().enumerate() {
+        let pts = order_samples(c)?;
+        let (mut best, mut at) = (f64::INFINITY, 0.0);
+        for (p, s) in along.iter().zip(&run) {
+            for q in &pts {
+                let d = p.dist(*q);
+                if d < best {
+                    best = d;
+                    at = *s;
+                }
+            }
+        }
+        places.push((at, k));
+    }
+    places.sort_by(|a, b| a.0.total_cmp(&b.0));
+    if places.windows(2).any(|w| w[0].0 == w[1].0) {
+        return None;
+    }
+    Some(places.into_iter().map(|(_, k)| k).collect())
+}
+
 /// Adapt the guide only at planar supports, as existing saved lofts request.
 pub fn adapt_boundary_guide(path: &PointPath, sections: &[BoundaryCurve<'_>]) -> Result<PointPath> {
     aligned_guide(path, sections, None)

@@ -537,6 +537,7 @@ fn surface_loft_contract_and_reply() {
             "connectors",
             "continuity",
             "crown",
+            "edge_guides",
             "faced",
             "guide_alignment",
             "leave",

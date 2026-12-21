@@ -371,7 +371,7 @@ pub use boundary_network::MAX_TANGENT_STRENGTH;
 pub use boundary_network::MIN_TANGENT_STRENGTH;
 pub use boundary_network::boundary_join;
 pub use boundary_network::boundary_surface;
-pub use boundary_network::{adapt_boundary_guide, align_boundary_guide};
+pub use boundary_network::{adapt_boundary_guide, align_boundary_guide, loft_through_guides};
 pub use bridge::Frame;
 pub use bridge::blend_between;
 pub use bridge::bridge;

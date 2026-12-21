@@ -299,6 +299,55 @@ fn strength(s: &Session, o: &Value, name: &str, curve: &NetworkCurve) -> Result<
     Ok((!(is_bare_number(e.as_str()) && v == 1.0)).then_some(e))
 }
 
+/// A surface loft's `edge_guides` (#7830): each `{body, edges, continuity?, strength?}`, a chain
+/// of a body's edges picked by points on them, with g0 (the default), g1 or g2 with the face the
+/// chain bounds and, with g1 or g2, a tangent strength.
+pub(super) fn loft_edge_guides(s: &Session, p: &Value, cmd: &str) -> Result<Vec<solidcraft_doc::LoftEdgeGuide>> {
+    let list = match p.get("edge_guides") {
+        None | Some(Value::Null) => return Ok(Vec::new()),
+        Some(Value::Array(a)) => a,
+        Some(_) => return Err(bad(cmd, "`edge_guides` must list {body, edges} guides")),
+    };
+    if list.len() > MAX_NETWORK_CURVES {
+        return Err(bad(cmd, format!("`edge_guides` may list at most {MAX_NETWORK_CURVES} guides")));
+    }
+    let mut out = Vec::with_capacity(list.len());
+    for (k, o) in list.iter().enumerate() {
+        let name = format!("edge_guides[{k}]");
+        let body = str_(o, "body").ok_or_else(|| bad(cmd, format!("{name}.body must name a body")))?;
+        if s.model.state().body(body).is_none() {
+            return Err(bad(cmd, format!("no body `{body}`")));
+        }
+        let edges = o.get("edges").and_then(Value::as_array).ok_or_else(|| bad(cmd, format!("{name}.edges must list points on the edges")))?;
+        if edges.is_empty() || edges.len() > MAX_PICKS {
+            return Err(bad(cmd, format!("{name}.edges must list 1 to {MAX_PICKS} points on a chain of edges")));
+        }
+        let edges: Vec<Position> = edges
+            .iter()
+            .map(|e| vec3(e).map(Position).ok_or_else(|| bad(cmd, format!("{name}.edges: a point must be [x, y, z]"))))
+            .collect::<Result<_>>()?;
+        let continuity = match o.get("continuity").filter(|v| !v.is_null()) {
+            Some(g) => crate::params::continuity(cmd, Some(g), &format!("{name}.continuity"), Construction::Network)?,
+            None => Continuity::G0,
+        };
+        let strength = if o.get("strength").is_some_and(|v| !v.is_null()) {
+            if continuity == Continuity::G0 {
+                return Err(bad(cmd, format!("{name}: `strength` applies to a guide with g1 or g2")));
+            }
+            let e = expr(o, "strength").ok_or_else(|| bad(cmd, format!("{name}.strength {}", expr_problem(o.get("strength")))))?;
+            let v = s.doc.eval(&e, Kind::Unitless).map_err(|err| bad(cmd, format!("{name}.strength: {err}")))?;
+            if !(MIN_TANGENT_STRENGTH..=MAX_TANGENT_STRENGTH).contains(&v) {
+                return Err(bad(cmd, format!("{name}.strength must be from {MIN_TANGENT_STRENGTH} to {MAX_TANGENT_STRENGTH}, not {v}")));
+            }
+            (!(is_bare_number(e.as_str()) && v == 1.0)).then_some(e)
+        } else {
+            None
+        };
+        out.push(solidcraft_doc::LoftEdgeGuide { body: BodyName::from(body.to_string()), edges, continuity, strength });
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use serde_json::{Value, json};

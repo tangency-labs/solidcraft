@@ -12921,6 +12921,7 @@ fn planar_surface_loft_rail_in_moved_component_recomputes_and_matches_fresh() {
                 guide_alignment: None,
                 centerline: None,
                 merge_tangent: false,
+                edge_guides: Vec::new(),
                 faced: true,
                 stays_surface: true,
                 connectors: Vec::new(),

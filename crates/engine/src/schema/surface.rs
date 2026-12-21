@@ -854,6 +854,19 @@ fn loft_crown_schema(_: &mut SchemaGenerator) -> Schema {
     })
 }
 
+/// A Surface Loft guide picked as a chain of a surface's open edges: points on the chain, the
+/// continuity with the face it bounds (g0, the default, g1 or g2) and, with g1 or g2, a tangent
+/// strength (a number from 0.1 to 3 or an expression; default 1).
+#[derive(Clone, Debug, Deserialize, JsonSchema)]
+pub struct LoftEdgeGuideParam {
+    pub body: String,
+    pub edges: Vec<Point3>,
+    #[serde(default)]
+    pub continuity: Option<Value>,
+    #[serde(default)]
+    pub strength: Option<Value>,
+}
+
 /// One sketch curve chain that defines the centerline of a loft.
 #[derive(Clone, Debug, Deserialize, JsonSchema)]
 pub struct LoftCenterline {
@@ -1016,6 +1029,10 @@ pub struct SurfaceLoftParams {
     /// Join tangent edges made by separately drawn planar section curves. Requires G0 ends and no guide.
     #[serde(default)]
     pub merge_tangent: Option<bool>,
+    /// Guides picked as chains of a surface's open edges, each with its own continuity
+    /// (g0, g1 or g2) with the face the chain bounds and, with g1 or g2, a tangent strength.
+    #[serde(default)]
+    pub edge_guides: Option<Vec<LoftEdgeGuideParam>>,
     /// Through planar sketch sections, the walls face out of the region closed sections bound,
     /// as `solid.loft`'s faces do, and along an open section's direction crossed with its sketch
     /// normal, as `surface.extrude`'s. Default: true. False keeps each wall along its skinned

@@ -4040,6 +4040,12 @@ pub enum FeatureKind {
         /// Join tangent runs made from separately drawn section curves.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         merge_tangent: bool,
+        /// Guides picked as chains of a surface's open edges (#7830), each with its own
+        /// continuity with the face it bounds. The loft runs along each one and, at G1 or G2,
+        /// meets that face with its tangent plane (and curvature) wherever a section crosses the
+        /// guide and along the guide between sections. Empty for every loft saved before them.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        edge_guides: Vec<LoftEdgeGuide>,
         /// The walls through planar sketch sections (and closed 3D sketch ones, in their mean
         /// planes) face the side Surface Extrude's would at the first section: out of the region
         /// closed sections bound, as a solid loft's faces do,
@@ -5359,6 +5365,24 @@ pub struct LoftSection {
     /// How the loft closes at `point`. Without a point it says nothing.
     #[serde(default, skip_serializing_if = "LoftTip::is_pointed")]
     pub tip: LoftTip,
+}
+
+/// A guide of a surface loft picked as a chain of `body`'s open edges by points on them
+/// (`edges`). The loft runs along the chain; with `continuity` G1 or G2 it leaves the face the
+/// chain bounds tangent to it (G2: with its curvature as well), along the whole guide, and with
+/// G1 or G2 a tangent `strength`: a unit-less expression, a factor on the length of the loft's
+/// tangent across the guide (none: 1). Each section must reach the guide, and where a guide is
+/// G1 or G2 each section must already leave the face tangent to it there (and, at G2, with its
+/// curvature): the loft holds the condition at every section crossing.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct LoftEdgeGuide {
+    pub body: BodyName,
+    pub edges: Vec<Position>,
+    #[serde(default = "patch_g0", skip_serializing_if = "is_g0")]
+    pub continuity: Continuity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[walk(unitless = "Tangent strength")]
+    pub strength: Option<Expr>,
 }
 
 /// A section of a surface loft: one chain from a sketch (one profile's boundary, or curves

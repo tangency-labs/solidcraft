@@ -2058,6 +2058,14 @@ pub fn boundary_surface(_u: &[BoundaryCurve], _v: &[BoundaryCurve]) -> Result<Bo
     refused("boundary surface")
 }
 
+/// A loft through the sections `u` along the guides `v`.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_through_guides(_u: &[BoundaryCurve], _v: Vec<BoundaryCurve>) -> Result<Body> {
+    refused("loft through guides")
+}
+
 /// Per record edge, which of its ends run on into another piece of one edge, as the solidcore
 /// build's `RunningOn`: none known, in the stub build, which reads no geometry. It is never
 /// complete, so a caller keeps none of it and asks again.
