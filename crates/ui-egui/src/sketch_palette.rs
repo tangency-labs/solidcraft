@@ -509,7 +509,12 @@ fn constraint_status(remaining: usize, solved: bool, geometry: bool) -> String {
 pub(crate) fn shared_presentation(app: &SolveApp) -> Option<crate::panel_runtime::PanelPresentation> {
     let _language = solidcraft_ui_text::scope(&app.preferences.language);
     if !editing(app) {
-        return if image_tool(app) { image_tool_presentation(app) } else { crate::assemble_snap::presentation(app) };
+        return if image_tool(app) {
+            image_tool_presentation(app)
+        } else {
+            // An environment's card (Form, Assemble).
+            crate::environment::card_presentation(app)
+        };
     }
     if crate::brush_3d::active(app) {
         return Some(crate::panel_runtime::PanelPresentation {
@@ -548,8 +553,8 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
     if !editing(app) {
         if image_tool(app) {
             image_tool_body(app, ui);
-        } else if crate::assemble_snap::bar_shown(app) {
-            crate::assemble_snap::bar(app, ui);
+        } else {
+            crate::environment::show_card(app, ui);
         }
         return;
     }
@@ -800,7 +805,7 @@ pub(crate) fn shared_body(app: &mut SolveApp, ui: &mut egui::Ui) {
             let segments = LINE_TYPES.map(|(key, icon, name)| {
                 let name = app.tr_label(name);
                 let tip = if has_curves { tr!("sketch.make_selection", linetype = name) } else { tr!("sketch.draw_curves", linetype = name) };
-                crate::ui_kit::IconSegment { key, icon, tip }
+                crate::ui_kit::IconSegment { key, icon, tip, enabled: true }
             });
             let mut selected = row_types.iter().position(|on| *on).unwrap_or(usize::MAX);
             if crate::ui_kit::segmented_icons(ui, &mut selected, &segments, &row_types) {

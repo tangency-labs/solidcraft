@@ -1,0 +1,1 @@
+offset: an extended edge lifted onto its offset surface is fitted in pieces broken at the edge's own ends, so a loft cut along its sides thickens faster and with tighter tolerances (#33282)
