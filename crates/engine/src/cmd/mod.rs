@@ -126,6 +126,7 @@ mod features;
 pub(crate) use features::with_welded;
 mod features_more;
 mod help_text;
+mod hole_series;
 mod hole_stacks;
 mod holes;
 mod join_pieces;
@@ -969,6 +970,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(cell_grid::COMMANDS.iter());
     v.extend(living_hinge::COMMANDS.iter());
     v.extend(tab_slot::COMMANDS.iter());
+    v.extend(hole_series::COMMANDS.iter());
     v.extend(mesh::COMMANDS.iter());
     v.extend(construct_auto::COMMANDS.iter());
     v.extend(control_net::COMMANDS.iter());
