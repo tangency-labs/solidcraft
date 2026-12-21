@@ -389,5 +389,44 @@ mod tests {
             ),
             Ok(MatchSide::U1)
         );
+
+        // Curved targets standing on / running along side y = 0 (V0) must keep V0, never
+        // twisting to U0/U1 or refusing as NoAlignedSide/Ambiguous:
+        let n = 32;
+        // 1. Semicircle arch (r = 10) standing in XZ on side y = 0.
+        let arch_xz: Vec<Vec3> = (0..=n)
+            .map(|i| {
+                let a = std::f64::consts::PI * (i as f64) / (n as f64);
+                Vec3::new(10.0 - 10.0 * a.cos(), 0.0, 10.0 * a.sin())
+            })
+            .collect();
+        assert_eq!(surf.match_side(ranges, &arch_xz), Ok(MatchSide::V0));
+
+        // 2. Semicircle arc (r = 10) lying in the plate's XY plane (bulging into the plate).
+        let arc_xy: Vec<Vec3> = (0..=n)
+            .map(|i| {
+                let a = std::f64::consts::PI * (i as f64) / (n as f64);
+                Vec3::new(10.0 - 10.0 * a.cos(), 10.0 * a.sin(), 0.0)
+            })
+            .collect();
+        assert_eq!(surf.match_side(ranges, &arc_xy), Ok(MatchSide::V0));
+
+        // 3. Semicircle arc offset below/above the plate at z = 5 (both in XZ and in XY).
+        let arc_z5_xy: Vec<Vec3> = arc_xy.iter().map(|&p| Vec3::new(p.x, p.y, 5.0)).collect();
+        let arc_z5_xz: Vec<Vec3> = arch_xz
+            .iter()
+            .map(|&p| Vec3::new(p.x, p.y, p.z + 5.0))
+            .collect();
+        assert_eq!(surf.match_side(ranges, &arc_z5_xy), Ok(MatchSide::V0));
+        assert_eq!(surf.match_side(ranges, &arc_z5_xz), Ok(MatchSide::V0));
+
+        // 4. S-wave (amplitude 6) along side y = 0.
+        let s_wave: Vec<Vec3> = (0..=n)
+            .map(|i| {
+                let t = (i as f64) / (n as f64);
+                Vec3::new(20.0 * t, 6.0 * (2.0 * std::f64::consts::PI * t).sin(), 0.0)
+            })
+            .collect();
+        assert_eq!(surf.match_side(ranges, &s_wave), Ok(MatchSide::V0));
     }
 }

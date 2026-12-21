@@ -960,22 +960,40 @@ impl SurfaceEval {
     /// Which parameter-rectangle side of this surface should move to meet `target_poly` in a
     /// surface match (#34799).
     ///
-    /// Samples each non-degenerate side with its exact surface derivative tangent, disqualifies
-    /// sides whose mean tangent alignment with the nearest target segments is below `0.5`
-    /// (`> 60°` off the target, which would twist the rebuilt surface against the kept opposite
-    /// side), ranks aligned sides by `mean_distance / mean_alignment`, and refuses when the best
-    /// and runner-up aligned sides sit within `1%` of the runner-up's score of each other.
+    /// Pairs each non-degenerate side with `target_poly` by arc-length fraction in both
+    /// orientations (and across cyclic shifts when the target is closed), comparing positions,
+    /// endpoint-to-corner proximity, exact surface tangents and end-to-end chord direction.
+    /// Sides whose signed alignment (max of mean tangent alignment and chord alignment) stays
+    /// below `0.5` are excluded so a perpendicular side is never twisted onto the target,
+    /// aligned sides are ranked by `paired_distance / signed_alignment`, and ties within `1%`
+    /// of the runner-up's score return [`MatchSideError::Ambiguous`].
     pub fn match_side(
         &self,
         ranges: [(f64, f64); 2],
         target_poly: &[Vec3],
     ) -> Result<MatchSide, MatchSideError> {
-        const SAMPLES: u32 = 17;
+        const SAMPLES: usize = 17;
+        const CLOSED_SHIFTS: usize = 16;
         const MIN_ALIGNMENT: f64 = 0.5;
         const AMBIGUITY_REL: f64 = 1e-2;
         const DEGENERATE_LEN: f64 = 1e-9;
 
-        let mut segs: Vec<(Vec3, Vec3, f64, Vec3)> = Vec::new();
+        let unit_dir = |v: Vec3| -> Option<Vec3> {
+            let max_c = v.x.abs().max(v.y.abs()).max(v.z.abs());
+            if !(max_c.is_finite() && max_c > 0.0) {
+                return None;
+            }
+            let scaled = v * (1.0 / max_c);
+            let n2 = scaled.dot(scaled);
+            if !(n2.is_finite() && n2 > 0.0) {
+                return None;
+            }
+            let u = scaled * (1.0 / det::sqrt(n2));
+            (u.x.is_finite() && u.y.is_finite() && u.z.is_finite()).then_some(u)
+        };
+
+        let mut segs: Vec<(Vec3, Vec3, f64, f64)> = Vec::new();
+        let mut total_len = 0.0_f64;
         for (&a, &b) in target_poly.iter().zip(target_poly.iter().skip(1)) {
             let ab = b - a;
             let len_sq = ab.dot(ab);
@@ -984,11 +1002,41 @@ impl SurfaceEval {
             }
             let len = det::sqrt(len_sq);
             let unit = ab * (1.0 / len);
-            segs.push((a, ab, len_sq, unit));
+            let start = total_len;
+            total_len += len;
+            segs.push((a, unit, start, total_len));
         }
-        if segs.is_empty() {
+        if segs.is_empty() || !(total_len.is_finite() && total_len > DEGENERATE_LEN) {
             return Err(MatchSideError::DegenerateTarget);
         }
+
+        let Some(&(t_start, _, _, _)) = segs.first() else {
+            return Err(MatchSideError::DegenerateTarget);
+        };
+        let Some(&(last_a, last_u, last_s0, last_s1)) = segs.last() else {
+            return Err(MatchSideError::DegenerateTarget);
+        };
+        let t_end = last_a + last_u * (last_s1 - last_s0);
+        let t_chord = t_end - t_start;
+        let t_chord_len = det::sqrt(t_chord.dot(t_chord));
+        let target_closed = t_chord_len <= 1e-6 * total_len;
+        let t_chord_unit = if target_closed {
+            None
+        } else {
+            unit_dir(t_chord)
+        };
+
+        let sample_target = |frac: f64| -> (Vec3, Vec3) {
+            let s = frac.clamp(0.0, 1.0) * total_len;
+            let idx = segs
+                .partition_point(|&(_, _, _, end)| end < s)
+                .min(segs.len().saturating_sub(1));
+            let Some(&(a, unit, start, end)) = segs.get(idx).or_else(|| segs.last()) else {
+                return (t_start, Vec3::ZERO);
+            };
+            let local = (s - start).clamp(0.0, (end - start).max(0.0));
+            (a + unit * local, unit)
+        };
 
         let [(u0, u1), (v0, v1)] = ranges;
         let sides = [
@@ -1001,72 +1049,119 @@ impl SurfaceEval {
         let mut candidates: Vec<(f64, MatchSide)> = Vec::new();
 
         for (side, is_u, fixed, (a0, a1)) in sides {
-            let mut total_dist = 0.0_f64;
-            let mut total_align = 0.0_f64;
-            let mut align_samples = 0_u32;
+            let mut side_samples: Vec<(Vec3, Option<Vec3>, f64)> = Vec::with_capacity(SAMPLES);
+            let mut align_samples = 0_usize;
             let mut side_len = 0.0_f64;
-            let mut prev: Option<Vec3> = None;
+            let mut prev_pt: Option<Vec3> = None;
+            let dir_sign = if a1 >= a0 { 1.0 } else { -1.0 };
 
             for k in 0..SAMPLES {
-                let frac = f64::from(k) / f64::from(SAMPLES - 1);
+                let frac = (k as f64) / ((SAMPLES - 1) as f64);
                 let along = a0 + (a1 - a0) * frac;
                 let (u, v) = if is_u { (fixed, along) } else { (along, fixed) };
                 let Some((p, du, dv)) = self.derivs(u, v) else {
                     return Err(MatchSideError::Eval);
                 };
-                if let Some(q) = prev {
-                    let dp = p - q;
+                if !(p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+                    return Err(MatchSideError::Eval);
+                }
+                if let Some(prev) = prev_pt {
+                    let dp = p - prev;
                     let d2 = dp.dot(dp);
                     if d2.is_finite() && d2 > 0.0 {
                         side_len += det::sqrt(d2);
                     }
                 }
-                prev = Some(p);
-
-                let mut best_d2 = f64::INFINITY;
-                let mut best_unit = Vec3::ZERO;
-                for &(sa, ab, len_sq, unit) in &segs {
-                    let ap = p - sa;
-                    let t = (ap.dot(ab) / len_sq).clamp(0.0, 1.0);
-                    let diff = ap - ab * t;
-                    let d2 = diff.dot(diff);
-                    if d2 < best_d2 {
-                        best_d2 = d2;
-                        best_unit = unit;
-                    }
+                prev_pt = Some(p);
+                let tang = (if is_u { dv } else { du }) * dir_sign;
+                let unit_tan = unit_dir(tang);
+                if unit_tan.is_some() {
+                    align_samples += 1;
                 }
-                if !best_d2.is_finite() {
-                    return Err(MatchSideError::Eval);
-                }
-                total_dist += det::sqrt(best_d2);
-
-                let tang = if is_u { dv } else { du };
-                let t_max = tang.x.abs().max(tang.y.abs()).max(tang.z.abs());
-                if t_max.is_finite() && t_max > 0.0 {
-                    let scaled = tang * (1.0 / t_max);
-                    let t2 = scaled.dot(scaled);
-                    if t2.is_finite() && t2 > 0.0 {
-                        let inv_t = 1.0 / det::sqrt(t2);
-                        let cos_a = (scaled.dot(best_unit) * inv_t).abs();
-                        if cos_a.is_finite() {
-                            total_align += cos_a;
-                            align_samples += 1;
-                        }
-                    }
-                }
+                side_samples.push((p, unit_tan, side_len));
             }
 
             if !(side_len.is_finite() && side_len > DEGENERATE_LEN) || align_samples == 0 {
                 continue;
             }
-            let mean_align = total_align / f64::from(align_samples);
-            if mean_align < MIN_ALIGNMENT {
+            let (Some(&(side_start, _, _)), Some(&(side_end, _, _))) =
+                (side_samples.first(), side_samples.last())
+            else {
                 continue;
+            };
+            let s_chord = side_end - side_start;
+            let s_chord_len = det::sqrt(s_chord.dot(s_chord));
+            let s_chord_unit = if s_chord_len > 1e-6 * side_len {
+                unit_dir(s_chord)
+            } else {
+                None
+            };
+
+            let shifts = if target_closed { CLOSED_SHIFTS } else { 1 };
+            let mut best_side_score = f64::INFINITY;
+
+            for reversed in [false, true] {
+                for sh in 0..shifts {
+                    let shift = (sh as f64) / (shifts as f64);
+                    let mut sum_dist = 0.0_f64;
+                    let mut sum_tan = 0.0_f64;
+                    for &(pt, tan_opt, cum) in &side_samples {
+                        let f = cum / side_len;
+                        let mut tf = if reversed { 1.0 - f } else { f };
+                        if target_closed {
+                            tf = (tf + shift).rem_euclid(1.0);
+                        }
+                        let (tq, tu) = sample_target(tf);
+                        let diff = pt - tq;
+                        let d2 = diff.dot(diff);
+                        if !d2.is_finite() {
+                            return Err(MatchSideError::Eval);
+                        }
+                        sum_dist += det::sqrt(d2);
+                        if let Some(st) = tan_opt {
+                            let tu_dir = if reversed { tu * -1.0 } else { tu };
+                            let dot = st.dot(tu_dir);
+                            if dot.is_finite() {
+                                sum_tan += dot;
+                            }
+                        }
+                    }
+
+                    let mean_dist = sum_dist / (side_samples.len() as f64);
+                    let mean_tan_align = sum_tan / (align_samples as f64);
+                    let (signed_align, paired_dist) = if target_closed {
+                        (mean_tan_align, mean_dist)
+                    } else {
+                        let chord_align = match (s_chord_unit, t_chord_unit) {
+                            (Some(sc), Some(tc)) => sc.dot(if reversed { tc * -1.0 } else { tc }),
+                            _ => 0.0,
+                        };
+                        let (e0, e1) = if reversed {
+                            (t_end, t_start)
+                        } else {
+                            (t_start, t_end)
+                        };
+                        let d0 = side_start - e0;
+                        let d1 = side_end - e1;
+                        let end_dist = 0.5 * (det::sqrt(d0.dot(d0)) + det::sqrt(d1.dot(d1)));
+                        (
+                            mean_tan_align.max(chord_align),
+                            0.5 * mean_dist + 0.5 * end_dist,
+                        )
+                    };
+
+                    if !(signed_align.is_finite() && signed_align >= MIN_ALIGNMENT) {
+                        continue;
+                    }
+                    let score = paired_dist / signed_align;
+                    if score.is_finite() && score < best_side_score {
+                        best_side_score = score;
+                    }
+                }
             }
-            let mean_dist = total_dist / f64::from(SAMPLES);
-            let score = mean_dist / mean_align;
-            if score.is_finite() {
-                candidates.push((score, side));
+
+            if best_side_score.is_finite() {
+                candidates.push((best_side_score, side));
             }
         }
 

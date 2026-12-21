@@ -276,6 +276,54 @@ fn target_edge_crossing_plate_moves_aligned_side_and_refuses_ambiguous_midpoint(
     let diag_err = match_surface(&plate, &[Vec3::new(10.0, 10.0, 0.0)], &diag, &[Vec3::new(10.0, 10.0, 3.0)], Continuity::G1)
         .expect_err("centred 45-degree diagonal target must be refused as ambiguous");
     assert!(matches!(diag_err, KernelError::Invalid(_)), "expected Invalid refusal, got {diag_err:?}");
+
+    // Curved targets along side y = 0 (arch standing in XZ, in-plane arc in XY, arc offset to
+    // z = 5, and S-wave of amplitude 6) must move y = 0 and keep the opposite side y = 20 fixed.
+    let curved_target = |pts: &[Vec3], extrude_dir: Vec3| -> Body {
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        for &p in pts {
+            a.push(Frame { p, leave: extrude_dir, bend: Vec3::ZERO, bend_change: Vec3::ZERO });
+            b.push(Frame { p: p + extrude_dir * 5.0, leave: extrude_dir * -1.0, bend: Vec3::ZERO, bend_change: Vec3::ZERO });
+        }
+        bridge::bridge(&a, &b, [Continuity::G1, Continuity::G1], [0.0, 0.0]).unwrap()
+    };
+    let n = 16;
+    let arch_xz: Vec<Vec3> = (0..=n)
+        .map(|i| {
+            let a = std::f64::consts::PI * (i as f64) / (n as f64);
+            Vec3::new(10.0 - 10.0 * a.cos(), 0.0, 10.0 * a.sin())
+        })
+        .collect();
+    let arc_xy: Vec<Vec3> = (0..=n)
+        .map(|i| {
+            let a = std::f64::consts::PI * (i as f64) / (n as f64);
+            Vec3::new(10.0 - 10.0 * a.cos(), 10.0 * a.sin(), 0.0)
+        })
+        .collect();
+    let arc_z5: Vec<Vec3> = arc_xy.iter().map(|&p| Vec3::new(p.x, p.y, 5.0)).collect();
+    let s_wave: Vec<Vec3> = (0..=n)
+        .map(|i| {
+            let t = (i as f64) / (n as f64);
+            Vec3::new(20.0 * t, 6.0 * (2.0 * std::f64::consts::PI * t).sin(), 0.0)
+        })
+        .collect();
+
+    for (label, pts, ext_dir, max_gap) in [
+        ("arch_xz", &arch_xz, Vec3::new(0.0, -1.0, 0.0), 1e-4),
+        ("arc_xy", &arc_xy, Vec3::new(0.0, -1.0, 0.0), 1e-4),
+        ("arc_z5", &arc_z5, Vec3::new(0.0, -1.0, 0.0), 1e-4),
+        ("s_wave", &s_wave, Vec3::new(0.0, -1.0, 0.0), 0.05),
+    ] {
+        let tgt = curved_target(pts, ext_dir);
+        let pick = pts[n / 2];
+        let made = match_surface(&plate, &[Vec3::new(10.0, 10.0, 0.0)], &tgt, &[pick], Continuity::G1)
+            .unwrap_or_else(|e| panic!("{label}: expected curved target match to succeed, got {e}"));
+        let kept_drift = far_drift(&made, &plate, Vec3::new(10.0, 20.0, 0.0));
+        assert!(kept_drift < 1e-6, "{label}: opposite side y = 20 must stay fixed (drift={kept_drift})");
+        let (gap, _, _) = seam_continuity(&made, &tgt, &[pick]).unwrap();
+        assert!(gap < max_gap, "{label}: seam gap={gap} > {max_gap}");
+    }
 }
 
 // ---- Holes (#34058) -------------------------------------------------------------------------
