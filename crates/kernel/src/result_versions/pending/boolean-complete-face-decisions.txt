@@ -1,1 +1,1 @@
-boolean: classify every live face from an exact trimmed interior point when edge samples leave it undecided (#25632)
+boolean: complete undecided remaining-face components in solid union, difference and intersection from exact interior points (#25632)

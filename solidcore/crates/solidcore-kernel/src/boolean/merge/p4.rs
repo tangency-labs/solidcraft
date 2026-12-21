@@ -2304,8 +2304,9 @@ fn classify_remaining(
     operation: BooleanOperation,
     marks: (MarkType, MarkType),
     faces: &mut Faces,
-) -> Result<()> {
-    for reverse in [false, true] {
+) -> Result<[Vec<FaceId>; 2]> {
+    let mut candidates: [Vec<FaceId>; 2] = Default::default();
+    for (pending, reverse) in candidates.iter_mut().zip([false, true]) {
         let (source, opposite, source_marks, source_k, opposite_k, mark) = if reverse {
             (
                 &*other,
@@ -2328,7 +2329,15 @@ fn classify_remaining(
         // The pass only reads `opposite`, so one query (and its cache) serves every face;
         // its geometry owners named by `opposite`'s naming scheme and proven owners.
         let query = BrepQuery::of_brep(opposite);
+        // Capture eligibility before this pass floods its traversal marks. A marked
+        // face without a list entry can be intentional (e.g. an offset merge),
+        // whereas an unmarked component is this pass's responsibility.
         for f in bp::faces(source, None)? {
+            if !source_marks.is_marked(source_k, Entity::Face(f), mark) {
+                pending.push(f);
+            }
+        }
+        for &f in pending.iter() {
             if source_marks.is_marked(source_k, Entity::Face(f), mark) {
                 continue;
             }
@@ -2438,28 +2447,27 @@ fn classify_remaining(
             }
         }
     }
-    Ok(())
+    Ok(candidates)
 }
 
-/// Complete the partition independently of traversal marks: boundary-only edge
-/// samples can leave an entire flood component marked but undecided.
+/// Complete only components the remaining-face pass attempted: boundary-only
+/// edge samples can leave its flood component marked but undecided. Faces marked
+/// by earlier construction/classification stages are deliberately excluded.
 fn decide_live_faces(
     kernels: &BooleanKernels<'_>,
     primary: &mut Brep,
     other: &mut Brep,
     operation: BooleanOperation,
     faces: &mut Faces,
+    candidates: &[Vec<FaceId>; 2],
 ) -> Result<()> {
-    if matches!(
+    if !matches!(
         operation,
-        BooleanOperation::ExtractSeparate
-            | BooleanOperation::Imprint
-            | BooleanOperation::ImprintClassify
-            | BooleanOperation::Unknown
+        BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
     ) {
         return Ok(());
     }
-    for reverse in [false, true] {
+    for (pending, reverse) in candidates.iter().zip([false, true]) {
         let (source, opposite, source_k, opposite_k, keep, delete) = if reverse {
             (
                 &mut *other,
@@ -2479,66 +2487,96 @@ fn decide_live_faces(
                 &mut faces.delete,
             )
         };
-        let query = BrepQuery::of_brep(opposite);
-        for f in bp::faces(source, None)? {
-            if keep.contains(&f) || delete.contains(&f) {
-                continue;
-            }
-            let refusal = || {
-                SolidError::boolean(
-                    OP,
-                    BooleanFailure::Defect {
-                        stage: BooleanStage::Classify,
-                        why: "a live face has no provable interior classification",
-                    },
-                )
-            };
-            let point = ignored(face::calculate_an_internal_point_snapshot(
-                source_k, source, f,
-            ))?
-            .ok_or_else(refusal)?;
-            let located = ignored(p1::classify_point_editing_disabled(
-                opposite_k,
-                &query,
-                opposite,
-                point,
-                crate::math::EFF_ZERO,
-                true,
-            ))?
-            .ok_or_else(refusal)?;
-            let decision = match located.object() {
-                Some(EntityRef::Region(r)) => {
-                    region_keep(operation, reverse, void(opposite, r)? != 0, None)
-                }
-                Some(EntityRef::Face(partner)) => {
-                    if !p1::faces_coincide(source_k, source, f, opposite, partner)? {
-                        return Err(refusal());
-                    }
-                    // Align the two pairs of region sides by their oriented normals,
-                    // then use the same coincident-face truth table as radial sectors.
-                    let (a, an) = interior_face_sides(source_k, source, f, point)?;
-                    let (mut b, bn) = interior_face_sides(opposite_k, opposite, partner, point)?;
-                    if an.dot(bn) < 0.0 {
-                        b = (b.1, b.0);
-                    }
-                    let first_equal = void(source, a.0)? == void(opposite, b.0)?;
-                    let second_equal = void(source, a.1)? == void(opposite, b.1)?;
-                    coincident_keep(
-                        operation,
-                        first_equal && second_equal,
-                        first_equal && !second_equal,
-                        None,
-                    )
-                }
-                _ => None,
-            }
-            .ok_or_else(refusal)?;
-            if decision {
-                keep.push(f);
-            } else {
-                delete.push(f);
-            }
+        let pending: Vec<_> = pending
+            .iter()
+            .copied()
+            .filter(|f| !keep.contains(f) && !delete.contains(f))
+            .collect();
+        if pending.is_empty() {
+            continue;
         }
+        // Editing-disabled queries may still populate lazy caches. The extra
+        // classification must leave the opposite operand, including caches,
+        // untouched, even when it supplies no decision.
+        opposite.with_rollback_untouched(
+            |opposite| {
+                let query = BrepQuery::of_brep(opposite);
+                for &f in &pending {
+                    let Some(point) = ignored(face::calculate_an_internal_point_snapshot(
+                        source_k, source, f,
+                    ))?
+                    else {
+                        continue;
+                    };
+                    let Some(located) = ignored(p1::classify_point_editing_disabled(
+                        opposite_k,
+                        &query,
+                        opposite,
+                        point,
+                        crate::math::EFF_ZERO,
+                        true,
+                    ))?
+                    else {
+                        continue;
+                    };
+                    let decision = match located.object() {
+                        Some(EntityRef::Region(r)) => {
+                            decided_void(opposite, r)?
+                                .and_then(|is_void| region_keep(operation, reverse, is_void, None))
+                        }
+                        Some(EntityRef::Face(partner)) => {
+                            if !p1::faces_coincide(source_k, source, f, opposite, partner)? {
+                                continue;
+                            }
+                            // Align the two pairs of region sides by their oriented normals,
+                            // then use the same coincident-face truth table as radial sectors.
+                            let Some((a, an)) =
+                                ignored(interior_face_sides(source_k, source, f, point))?
+                            else {
+                                continue;
+                            };
+                            let Some((mut b, bn)) =
+                                ignored(interior_face_sides(opposite_k, opposite, partner, point))?
+                            else {
+                                continue;
+                            };
+                            if an.dot(bn) < 0.0 {
+                                b = (b.1, b.0);
+                            }
+                            let (Some(a0), Some(a1), Some(b0), Some(b1)) = (
+                                decided_void(source, a.0)?,
+                                decided_void(source, a.1)?,
+                                decided_void(opposite, b.0)?,
+                                decided_void(opposite, b.1)?,
+                            ) else {
+                                continue;
+                            };
+                            let first_equal = a0 == b0;
+                            let second_equal = a1 == b1;
+                            coincident_keep(
+                                operation,
+                                first_equal && second_equal,
+                                first_equal && !second_equal,
+                                None,
+                            )
+                        }
+                        _ => None,
+                    };
+                    // An inconclusive extra query supplies no decision, just as an
+                    // inconclusive edge query did. It is not a new reason to refuse.
+                    let Some(decision) = decision else {
+                        continue;
+                    };
+                    if decision {
+                        keep.push(f);
+                    } else {
+                        delete.push(f);
+                    }
+                }
+                Ok(())
+            },
+            |_| false,
+        )?;
     }
     Ok(())
 }
@@ -3542,8 +3580,10 @@ fn editing_stages(
         open_loop_evidence(kernels, primary, other, state, operation, faces)?
     };
     resolve_tangent_patches(kernels, state, faces, marks);
-    classify_remaining(kernels, primary, other, state, operation, marks, faces)?;
-    decide_live_faces(kernels, primary, other, operation, faces)?;
+    let candidates = classify_remaining(kernels, primary, other, state, operation, marks, faces)?;
+    if solid_operands && manifold && !options.cookie_cutter && !options.imprint_and_classify_faces {
+        decide_live_faces(kernels, primary, other, operation, faces, &candidates)?;
+    }
     if operation != BooleanOperation::ExtractSeparate {
         repair_lists(primary, other, operation, faces)?;
     }
@@ -4096,6 +4136,10 @@ mod tests {
             primary: &mut k,
             other: None,
         };
+        let candidates = [
+            bp::faces(&outer, None).unwrap(),
+            bp::faces(&inner, None).unwrap(),
+        ];
         let mut faces = Faces::default();
         decide_live_faces(
             &kernels,
@@ -4103,6 +4147,7 @@ mod tests {
             &mut inner,
             BooleanOperation::Difference,
             &mut faces,
+            &candidates,
         )
         .unwrap();
         assert_eq!(faces.keep.len(), outer.face_list().len());
@@ -4117,9 +4162,63 @@ mod tests {
             &mut inner,
             BooleanOperation::Difference,
             &mut faces,
+            &candidates,
         )
         .unwrap();
         assert_eq!((faces.keep, faces.other_keep), before);
+    }
+
+    #[test]
+    fn live_face_completion_only_visits_candidates_and_preserves_inconclusive_faces() {
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel::default();
+        let mut outer = create_box(&mut k, Point3::ZERO, 10.0, 10.0, 10.0).unwrap();
+        let mut inner = create_box(&mut k, Point3::new(2.0, 2.0, 2.0), 2.0, 2.0, 2.0).unwrap();
+        let selected = outer.face_list()[0];
+        let inconclusive = outer.face_list()[1];
+        // A face whose interior cannot be computed supplies no additional proof.
+        outer.face_mut(inconclusive).unwrap().surface = None;
+        let kernels = BooleanKernels {
+            primary: &mut k,
+            other: None,
+        };
+        let candidates = [vec![selected, inconclusive], Vec::new()];
+        let mut faces = Faces::default();
+        decide_live_faces(
+            &kernels,
+            &mut outer,
+            &mut inner,
+            BooleanOperation::Difference,
+            &mut faces,
+            &candidates,
+        )
+        .unwrap();
+        assert_eq!(faces.keep, vec![selected]);
+        assert!(faces.delete.is_empty());
+        assert!(faces.other_keep.is_empty());
+        assert!(faces.other_delete.is_empty());
+        // Construction merges keep their existing policy, even with candidates.
+        let mut construction = Faces::default();
+        for operation in [
+            BooleanOperation::Merge,
+            BooleanOperation::PartialMerge,
+            BooleanOperation::Slice,
+            BooleanOperation::ExclusiveOr,
+        ] {
+            decide_live_faces(
+                &kernels,
+                &mut outer,
+                &mut inner,
+                operation,
+                &mut construction,
+                &candidates,
+            )
+            .unwrap();
+        }
+        assert!(construction.keep.is_empty());
+        assert!(construction.delete.is_empty());
+        assert!(construction.other_keep.is_empty());
+        assert!(construction.other_delete.is_empty());
     }
 
     #[test]
