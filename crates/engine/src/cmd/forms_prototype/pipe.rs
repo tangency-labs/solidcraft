@@ -153,6 +153,7 @@ pub(super) fn create(s: &mut Session, p: &Value) -> Result<Value> {
         hierarchy: None,
         symmetry: None,
         frozen: Default::default(),
+        result: None,
     };
     if let Some(current) = &mut s.forms_prototype {
         current.adopt_pipe(definition)?;

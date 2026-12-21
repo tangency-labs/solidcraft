@@ -1666,3 +1666,22 @@ fn the_ribbons_revision_table_goes_on_the_sheet() {
     assert_eq!(s.undo.len(), steps + 1);
     assert_eq!(s.drawing("test").unwrap().tables.len(), 1);
 }
+
+/// A revision table placed with its first row clears the tables already on the sheet with that row
+/// in it: an empty revision table at the bottom left, then the ribbon's Revision Table with a first
+/// row. Both tables list the row, so both are a row taller; the new one stacks a gap above the
+/// first instead of overlapping it by the row it adds.
+#[test]
+fn a_revision_table_with_its_first_row_stacks_clear_of_the_others() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    let first = id_of(&run(&mut s, ADD, json!({"sheet": sheet, "kind": "revision"})));
+    let row = json!({"description": "First Issue", "date": "16/12/2026", "designer": "R. Brown"});
+    let second = id_of(&run(&mut s, REVISION_TABLE, json!({"sheet": sheet, "first": row})));
+    assert_eq!(s.drawing("test").unwrap().revisions.rows().len(), 1, "the first row is added");
+    let a = on_sheet(&s, first).1.expect("first table bounds");
+    let b = on_sheet(&s, second).1.expect("second table bounds");
+    let shared = a.intersection(&b).size();
+    assert!(shared.x <= 1e-6 || shared.y <= 1e-6, "tables must not overlap: {a:?} vs {b:?}");
+    assert!((b.min.y - a.max.y - TABLE_GAP_MM).abs() < 1e-6, "the second stacks a gap above the first: {a:?} vs {b:?}");
+}
