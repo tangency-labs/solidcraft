@@ -49,6 +49,12 @@ pub const DEFAULT_MAX_PAIR_TESTS: usize = 512;
 /// phase, so pathological inputs cannot grow memory without bound.
 const MAX_CANDIDATE_PAIRS: usize = 65_536;
 
+/// Bound the sweep even when nearly every face overlaps on its chosen axis and few pairs
+/// make it into either bucket.
+const MAX_SWEEP_VISITS: usize = 16 * MAX_CANDIDATE_PAIRS;
+
+const MAX_FOCUS_BOXES: usize = 64;
+
 /// Minimum multiple of the local boundary tolerance that a crossing point must stand clear of
 /// every boundary edge of both faces, so shared vertices and boundary touches never read as
 /// interior self-intersections.
@@ -101,7 +107,7 @@ impl SelfIntersectionProbeOptions {
         self
     }
 
-    /// Sets the boxes whose overlapping pairs get priority.
+    /// Sets the boxes whose overlapping pairs get priority. Uses the first 64 boxes.
     #[must_use]
     pub fn with_focus_boxes(mut self, focus_boxes: Vec<Extent3d>) -> Self {
         self.focus_boxes = focus_boxes;
@@ -306,7 +312,10 @@ fn collect_candidate_pairs(
         };
         let max_i = axis_max(&ei.bbox, axis);
         for &j in order.iter().skip(pos + 1) {
-            inner_steps = inner_steps.wrapping_add(1);
+            if inner_steps == MAX_SWEEP_VISITS {
+                break 'outer;
+            }
+            inner_steps += 1;
             if inner_steps.trailing_zeros() >= 8 {
                 k.check_cancelled(OP)?;
             }
@@ -319,7 +328,7 @@ fn collect_candidate_pairs(
             if ei.bbox.are_disjoint(&ej.bbox, 0.0) {
                 continue;
             }
-            if shares_edge(&ei.edges, &ej.edges) {
+            if shares_edge(k, &ei.edges, &ej.edges)? {
                 continue;
             }
             let pair = if ei.face < ej.face { (i, j) } else { (j, i) };
@@ -328,6 +337,7 @@ fn collect_candidate_pairs(
                     options
                         .focus_boxes
                         .iter()
+                        .take(MAX_FOCUS_BOXES)
                         .any(|fb| !joint.are_disjoint(fb, 0.0))
                 });
             if in_focus {
@@ -666,16 +676,20 @@ fn clear_of_boundary_edges(
 }
 
 /// Two-pointer check whether two sorted edge lists share any edge.
-fn shares_edge(a: &[EdgeId], b: &[EdgeId]) -> bool {
+fn shares_edge(k: &Kernel, a: &[EdgeId], b: &[EdgeId]) -> Result<bool> {
     let (mut i, mut j) = (0usize, 0usize);
     while let (Some(&ea), Some(&eb)) = (a.get(i), b.get(j)) {
+        let steps = i.wrapping_add(j);
+        if steps != 0 && steps.trailing_zeros() >= 8 {
+            k.check_cancelled(OP)?;
+        }
         match ea.cmp(&eb) {
-            core::cmp::Ordering::Equal => return true,
+            core::cmp::Ordering::Equal => return Ok(true),
             core::cmp::Ordering::Less => i = i.saturating_add(1),
             core::cmp::Ordering::Greater => j = j.saturating_add(1),
         }
     }
-    false
+    Ok(false)
 }
 
 /// Chooses the coordinate axis (0 = X, 1 = Y, 2 = Z) with the widest spread of box midpoints.
@@ -762,6 +776,31 @@ mod tests {
     use crate::topology::brep::p8::{create_face_from_surface, FaceBuildEnv};
     use crate::topology::brep_cache::{arena_identity, CacheObject};
     use crate::topology::topology_traverser::Marks;
+
+    #[test]
+    fn focused_broad_phase_stays_within_its_sweep_budget() {
+        let bbox = Extent3d::from_points(Point3::new(0.0, 0.0, 0.0), Point3::new(1.0, 1.0, 1.0));
+        let entries: Vec<_> = (0..2048)
+            .map(|face| FaceEntry {
+                face: FaceId::from_index(face),
+                bbox,
+                edges: Vec::new(),
+            })
+            .collect();
+        let options = SelfIntersectionProbeOptions::default()
+            .with_focus_boxes(vec![bbox])
+            .with_max_pair_tests(1);
+        // Every pair is focused. An unbounded scan would keep going because the other bucket is empty.
+        let polls = u64::try_from((MAX_SWEEP_VISITS + entries.len()) / 256 + 2).unwrap();
+        let mut kernel = Kernel::default();
+        kernel.set_cancel_token(crate::kernel::CancelToken::after_polls(polls));
+        assert_eq!(
+            collect_candidate_pairs(&kernel, &entries, &options)
+                .unwrap()
+                .len(),
+            1
+        );
+    }
 
     #[test]
     fn clean_block_and_cylinder_have_no_self_intersection() {
