@@ -398,7 +398,8 @@ fn a_face_leaning_back_toward_the_parting_plane_is_refused_as_an_undercut() {
     run(&mut s, "solid.draft", json!({"faces": [[20, 0, 10]], "angle": 5, "neutral": "XY"}));
     let features = s.doc.features.len();
     let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused").to_string();
-    assert!(e.contains("undercut") && e.contains("keep them undrafted, or check the parting plane"), "{e}");
+    // C55 (#35612) reworded this advice; it read "keep them undrafted, or check the parting plane"
+    assert!(e.contains("undercut") && e.contains("keep them undrafted if the mold won't lock the pattern, or check the parting plane"), "{e}");
     assert_eq!(s.doc.features.len(), features, "nothing was added");
 }
 
@@ -1745,7 +1746,13 @@ fn a_freeform_face_leaning_back_past_a_hundredth_of_a_degree_is_an_undercut() {
     for lean in [0.02, 0.011] {
         let mut s = block_and_loft_leaning_back(lean);
         let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 2})).expect_err("refused").to_string();
-        assert!(e.contains("undercut") && e.contains("Loft1") && e.contains("keep them undrafted, or check the parting plane"), "{lean}°: {e}");
+        assert!(
+            e.contains("undercut")
+                && e.contains("Loft1")
+                && e.contains("negative draft")
+                && e.contains("keep them undrafted if the mold won't lock the pattern, or check the parting plane"),
+            "{lean}°: {e}"
+        );
     }
 }
 

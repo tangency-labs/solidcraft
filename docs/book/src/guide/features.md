@@ -492,8 +492,8 @@ sides, and the round sides of bosses and holes whose axis runs along the pull. T
 which face along the pull, are left alone, and so are rounds the parting plane cuts through their
 axis, which have natural draft. A hole whose axis lies in the parting plane has natural draft too,
 since each half is open at the parting line; a long or small one is often cored when cast.
-Certain shapes are refused, including a face that leans back
-toward the parting plane (an undercut), a hole or inside round not square to the parting plane,
+Certain shapes are refused, including a face with negative draft
+(an undercut: it widens away from the parting plane, so the mold half can't pull off), a hole or inside round not square to the parting plane,
 and a round that can't follow the drafted walls. The refusal, shown in the dialog, names the faces
 and says how to deal with them. **Keep undrafted** leaves a face exactly
 as drawn, which suits a cored bore or a machined face.

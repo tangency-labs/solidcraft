@@ -36,7 +36,7 @@ pub static COMMANDS: &[CommandSpec] =
             "body? (default: the only body). ",
             "Walls are planes along the plane's normal and cylinders and cones around it; tops and bottoms (planes facing along it), rounds cut through ",
             "their axis by the plane (natural draft), and faces that already lean away by the angle (and rounds tangent to two of them) are left alone; faces that ",
-            "lean back toward the plane by more than 0.01° (undercuts), holes and inside rounds not square to the plane, and faces with less than the angle ",
+            "have negative draft, leaning back toward the plane by more than 0.01° (undercuts), holes and inside rounds not square to the plane, and faces with less than the angle ",
             "are refused, grouped by why and by the feature that made them, with what to do (a Fillet's rounds go after the draft). ",
             "Pieces of walls the plane cuts are named `<face>#[F<n>:split:pos]` and `…:split:neg`; with split, each side's ",
             "parting face is `F<n>:parting`. ",

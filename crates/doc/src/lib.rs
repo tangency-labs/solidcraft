@@ -485,7 +485,7 @@ pub enum RefusedWhy {
     NotManifold,
     /// The kernel refused the face for a reason it doesn't name.
     Other,
-    /// Part of the face leans back toward the parting plane (an undercut).
+    /// Part of the face has negative draft: it leans back toward the parting plane (an undercut).
     Undercut,
     /// Kept undrafted, but tangent to a drafted wall: it can't stay as drawn.
     KeptTangent,

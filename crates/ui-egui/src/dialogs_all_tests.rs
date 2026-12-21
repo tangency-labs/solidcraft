@@ -6733,7 +6733,8 @@ fn parting_draft_s_advice_names_the_features_to_move_it_before() {
     let plain = |why| RefusedGroup { why, faces: Vec::new(), move_before: Vec::new(), draw_square: Vec::new(), cannot_follow: None };
     let advice = |g: RefusedGroup| crate::dialogs::refused_advice(&g, &head);
     assert_eq!(advice(plain(RefusedWhy::HoleAcross)), "Keep them undrafted.");
-    assert_eq!(advice(plain(RefusedWhy::Undercut)), "Keep them undrafted, or check the parting plane.");
+    // C55 (#35612) reworded this advice; it read "Keep them undrafted, or check the parting plane."
+    assert_eq!(advice(plain(RefusedWhy::Undercut)), "Keep them undrafted if the mold won't lock the pattern, or check the parting plane.");
     assert_eq!(advice(plain(RefusedWhy::DraftedLess)), "Give them at least 3° where they're made: their sketch or an earlier draft.");
     assert_eq!(advice(rounds(&["Fillet1"], &[], None)), "Move Parting Draft before Fillet1 in the History, so the rounds come after it.");
     assert_eq!(

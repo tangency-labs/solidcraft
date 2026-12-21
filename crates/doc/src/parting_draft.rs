@@ -13,8 +13,9 @@
 //!   proved range of the face's normals; a wall cone that already has the angle keeps its taper;
 //!   a round across the pull tangent to two planes that already have the angle (a full-round
 //!   end that followed an earlier draft, or a round added after one) is left alone with them;
-//! - refused, grouped by why and by the feature that made them: faces that lean back toward the
-//!   parting plane by more than 0.01° (undercuts; less is taken as a drawing artefact), holes and inside rounds across the pull or at a slant to it, planes and wall cones
+//! - refused, grouped by why and by the feature that made them: faces with negative draft, leaning
+//!   back toward the parting plane by more than 0.01° (undercuts; less is taken as a drawing
+//!   artefact), holes and inside rounds across the pull or at a slant to it, planes and wall cones
 //!   that lean away by less than the angle (drafted before at a smaller angle), and faces with
 //!   less than the angle that can't follow a drafted wall yet, such as a round along a top edge.
 //! - a freeform face (a loft's, a sweep's or a Form's side) whose proved range of normals can't
@@ -81,7 +82,7 @@ const LEANS_AWAY: f64 = 1e-6;
 /// Why a face is refused, the worst first.
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Why {
-    /// Part of it leans back toward the parting plane.
+    /// Part of it has negative draft: it leans back toward the parting plane (an undercut).
     Undercut,
     /// Kept undrafted, but tangent to a wall that is drafted: it can't stay as drawn.
     KeptTangent,
@@ -501,7 +502,7 @@ fn advice(doc: &Document, mb: &ModelBody, why: Why, faces: &[(String, bool)], an
     let names: Vec<String> = faces.iter().map(|(n, _)| n.clone()).collect();
     let rounds = names.iter().all(|n| crate::naming::blend_sides(n).is_some());
     match why {
-        Why::Undercut => "keep them undrafted, or check the parting plane".into(),
+        Why::Undercut => "keep them undrafted if the mold won't lock the pattern, or check the parting plane".into(),
         Why::KeptTangent => {
             let listed = if faces.len() == 1 { "the listed face" } else { "the listed faces" };
             format!("remove {listed} from Keep undrafted, or add the walls next to {listed} to Keep undrafted")
@@ -716,9 +717,9 @@ fn refusal_message(doc: &Document, mb: &ModelBody, refused: &[(usize, Why)], ang
         let what = match why {
             Why::Undercut => {
                 if one {
-                    "leans back toward the parting plane (an undercut)"
+                    "has negative draft (an undercut)"
                 } else {
-                    "lean back toward the parting plane (undercuts)"
+                    "have negative draft (undercuts)"
                 }
             }
             Why::HoleAcross => {
