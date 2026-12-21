@@ -1,5 +1,5 @@
-//! `inspect.interference`: the mesh pre-filter, the bodies it must not clear, the budget, and the
-//! pairs it keeps from one call to the next.
+//! `inspect.interference`: the contact pre-filter, the bodies it must not clear, the budget, and
+//! the pairs it keeps from one call to the next.
 
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
@@ -30,8 +30,8 @@ fn f(v: &Value) -> f64 {
     v.as_f64().unwrap_or(f64::NAN)
 }
 
-/// Curved bodies whose boxes overlap but which stay apart are answered from their meshes: no
-/// boolean runs. Two cylinders on a diagonal (centres 12.7 mm apart, radii 5), and a torus
+/// Curved bodies whose boxes overlap but which stay apart are cleared by their exact contact
+/// test: no boolean runs. Two cylinders on a diagonal (centres 12.7 mm apart, radii 5), and a torus
 /// beside a sphere that sits in the corner of its box.
 #[test]
 fn separated_curved_bodies_are_cleared_without_a_boolean() {
@@ -60,8 +60,8 @@ fn separated_curved_bodies_are_cleared_without_a_boolean() {
     assert!((got - 10.0 * lens).abs() < 1e-3 * 10.0 * lens, "{got} against {}: {i}", 10.0 * lens);
 }
 
-/// A body wholly inside another has meshes that never meet: it is still intersected, and its
-/// whole volume is the overlap.
+/// A body wholly inside another has a boundary that never meets the other's: it is still
+/// intersected, and its whole volume is the overlap.
 #[test]
 fn a_body_inside_another_is_still_found() {
     let mut s = Session::default();
@@ -76,7 +76,7 @@ fn a_body_inside_another_is_still_found() {
 }
 
 /// A body in two pieces, one of them wholly inside a block and the other outside it: the boxes
-/// are not nested and the meshes never meet, but a point of the inner piece's faces is inside
+/// are not nested and the boundaries never meet, but a point of the inner piece's faces is inside
 /// the block, so the pair is intersected. The whole bodies' boolean comes out empty there, so
 /// the pieces are intersected one by one.
 #[test]
@@ -1629,8 +1629,8 @@ fn old_interference(s: &mut Session, p: &Value) -> Result<Value> {
 
     // Then prune by contact: pairs whose boundaries stay apart and neither encloses the other
     // are clear without a boolean.
-    // Solids whose meshes nearly touch go to the boolean, as the handler sends them.
-    let near = super::NearMeshes::new(bodies.len());
+    // Solids whose faces come near go to the boolean, as the handler sends them.
+    let near = super::NearFaces::new(bodies.len());
     let need_exact = solidcraft_kernel::map_with_local_pools(&pairs, usize::MAX, |&(i, j)| match near.contact(&bodies, i, j) {
         super::Contact::Apart => Ok(false),
         super::Contact::Meets | super::Contact::Near => Ok(true),
@@ -2148,7 +2148,7 @@ fn pinned_plates(n: u32) -> Session {
 }
 
 /// Pins through two plates, each plate in a pair with every pin: answered as the old handler
-/// answers. A pin 0.3 mm clear of its bore is near on the meshes, so each pair goes to the
+/// answers. A pin 0.3 mm clear of its bore is near on the exact faces, so each pair goes to the
 /// boolean, which finds nothing shared, rather than to the exact contact test.
 #[test]
 fn pins_through_plates_answer_as_the_old_handler_does() {
@@ -2163,8 +2163,9 @@ fn pins_through_plates_answer_as_the_old_handler_does() {
     );
 }
 
-/// The same pins with bores of Ø12 (3 mm clear, about a tenth of a pin's size): far apart on
-/// the meshes, so the exact contact test clears every pair without a boolean.
+/// The same pins with bores of Ø12 (3 mm clear, about a tenth of a pin's size): their face boxes
+/// meet, but the exact faces stay further apart than the near reach, so the exact contact test
+/// clears every pair without a boolean.
 #[test]
 fn pins_well_clear_of_their_bores_are_cleared_by_the_contact_test() {
     let mut s = Session::default();

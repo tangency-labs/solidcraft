@@ -2,9 +2,9 @@
 //!
 //! Pairs are pruned by exact boxes first (sort and sweep), then by certified contact:
 //! bodies whose boundaries stay apart and neither encloses the other are
-//! clear without a boolean. Two solids whose meshes cross or nearly touch skip that test and go
-//! straight to the boolean, which answers them exactly for far less than certifying a narrow gap
-//! costs ([`near_meshes`]): a mesh never clears a pair. The pairs left are intersected exactly
+//! clear without a boolean. Two solids whose exact faces cross or nearly touch skip that test and
+//! go straight to the boolean, which answers them exactly for far less than certifying a narrow
+//! gap costs ([`NearFaces`]). The pairs left are intersected exactly
 //! and measured, in parallel on desktop (one after another in the browser), the slowest first,
 //! under a time budget: pairs not finished when it runs out are listed as not checked rather
 //! than holding the call. The shared part is measured as `solidcraft_kernel::measure` measures
@@ -17,7 +17,6 @@ use std::sync::{Arc, OnceLock};
 
 use serde_json::Value;
 use solidcraft_geom::Aabb3;
-use solidcraft_geom::mesh_distance::TriangleSet;
 use solidcraft_kernel::profile::KernelTimes;
 use solidcraft_kernel::{Body, KernelFormMask};
 
@@ -86,36 +85,42 @@ pub(super) enum Contact {
     Apart,
     /// The exact contact test says the two meet.
     Meets,
-    /// Two solids whose meshes come within [`near_meshes`]'s reach: intersected without the
-    /// exact contact test, whose certificate costs most there and which the boolean replaces.
+    /// Two solids whose exact faces come within [`NEAR_FRACTION`] of each other ([`NearFaces`]):
+    /// intersected without the exact contact test, whose certificate costs most there and which
+    /// the boolean replaces.
     Near,
     Undecided,
     TimedOut,
 }
 
 /// A pair of solids closer than this fraction of the smaller one's size goes to the boolean
-/// without the exact contact test ([`near_meshes`]). Certifying a narrow gap means refining both
+/// without the exact contact test ([`NearFaces`]). Certifying a narrow gap means refining both
 /// boundaries down to it: on a real assembly a pin 0.1 mm clear of its bore took 95 to 135 s, a
 /// washer 0.5 mm clear of a flange 20 to 60 s, a block 1.1 mm (2.4% of its size) clear of a
 /// plate 11 s, each where the boolean answers in about a second. Gaps of 5% and more were
 /// cleared in milliseconds to a second.
 const NEAR_FRACTION: f64 = 0.05;
 
-/// Each body's mesh, placed and indexed once for all the pairs it is in ([`near_meshes`]), made
-/// when a pair first needs it.
-pub(super) struct NearMeshes(Vec<OnceLock<Option<TriangleSet>>>);
+/// Each body's exact face boxes ([`Body::face_boxes`]), fetched once for all the pairs it is in,
+/// when a pair first needs them; none for a body the kernel cannot box (a mesh) or that gives a
+/// box that is empty or not finite.
+pub(super) struct NearFaces(Vec<OnceLock<Option<Vec<Aabb3>>>>);
 
-impl NearMeshes {
+impl NearFaces {
     pub(super) fn new(bodies: usize) -> Self {
-        NearMeshes((0..bodies).map(|_| OnceLock::new()).collect())
+        NearFaces((0..bodies).map(|_| OnceLock::new()).collect())
     }
 
-    fn set(&self, bodies: &[&solidcraft_doc::ModelBody], k: usize) -> Option<&TriangleSet> {
-        self.0.get(k)?.get_or_init(|| bodies.get(k).and_then(|b| near_set_of(b))).as_ref()
+    fn boxes<'a>(&'a self, bodies: &[&solidcraft_doc::ModelBody], k: usize) -> Option<&'a [Aabb3]> {
+        let boxes = self.0.get(k)?.get_or_init(|| {
+            let all = bodies.get(k)?.body.face_boxes()?;
+            all.iter().all(|x| !x.is_empty() && x.min.is_finite() && x.max.is_finite()).then_some(all)
+        });
+        boxes.as_deref()
     }
 
-    /// The contact phase of bodies `i` and `j`: their boxes, then for two solids their meshes,
-    /// then the exact contact test.
+    /// The contact phase of bodies `i` and `j`: their boxes, then for two solids whether their
+    /// faces come near ([`near_faces`]), then the exact contact test.
     pub(super) fn contact(&self, bodies: &[&solidcraft_doc::ModelBody], i: usize, j: usize) -> Contact {
         let (Some(a), Some(b)) = (bodies.get(i), bodies.get(j)) else {
             return Contact::Undecided;
@@ -125,8 +130,8 @@ impl NearMeshes {
         }
         if !a.is_surface()
             && !b.is_surface()
-            && let (Some(sa), Some(sb)) = (self.set(bodies, i), self.set(bodies, j))
-            && near_meshes(a, sa, b, sb)
+            && let (Some(fa), Some(fb)) = (self.boxes(bodies, i), self.boxes(bodies, j))
+            && near_faces((&a.body, fa), (&b.body, fb))
         {
             return Contact::Near;
         }
@@ -138,27 +143,46 @@ impl NearMeshes {
     }
 }
 
-/// Most triangles of a body's mesh [`near_set_of`] indexes; a larger body has no mesh test.
-const MAX_NEAR_TRIANGLES: usize = 500_000;
-
-/// The body's mesh ([`solidcraft_doc::ModelBody::mesh_in_place`], made once for the body and
-/// kept with it) in place, indexed for [`near_meshes`]; none when it is too large or cannot be
-/// indexed.
-fn near_set_of(b: &solidcraft_doc::ModelBody) -> Option<TriangleSet> {
-    let (mesh, placement) = b.mesh_in_place();
-    if mesh.triangles.len() > MAX_NEAR_TRIANGLES {
-        return None;
+/// Whether two solids' exact faces come within their reach: [`NEAR_FRACTION`] of the smaller
+/// one's size plus both tolerances. Only the faces whose boxes come within the reach of a face
+/// box of the other body can (a face further than that from a box holding the other face is
+/// further from that face), and those are measured on their trimmed faces in one
+/// [`solidcraft_kernel::faces_closest`]. Only routes the pair: near, it is intersected without
+/// the exact contact test; otherwise, or when the faces cannot be measured, that test decides.
+/// Neither way clears a pair.
+fn near_faces((a, boxes_a): (&Body, &[Aabb3]), (b, boxes_b): (&Body, &[Aabb3])) -> bool {
+    let reach = NEAR_FRACTION * a.size().min(b.size()) + a.tolerance() + b.tolerance();
+    if !reach.is_finite() {
+        return false;
     }
-    let placement = (!solidcraft_doc::is_identity(&placement)).then_some(placement);
-    TriangleSet::try_from_indexed(&mesh.positions, &mesh.triangles, &mesh.tri_face, placement.as_ref()).ok().filter(|set| !set.is_empty())
-}
-
-/// Whether two solids' meshes cross or come within [`NEAR_FRACTION`] of the smaller one's
-/// size, plus both meshes' chords. Only routes the pair: near, it is intersected without the
-/// exact contact test; otherwise that test decides. Neither way clears a pair on a mesh.
-fn near_meshes(a: &solidcraft_doc::ModelBody, sa: &TriangleSet, b: &solidcraft_doc::ModelBody, sb: &TriangleSet) -> bool {
-    let reach = NEAR_FRACTION * a.body.size().min(b.body.size()) + a.display_tol() + b.display_tol();
-    reach.is_finite() && sa.closest(sb, reach).is_some()
+    // The faces of each body within reach of the other body's faces' box, then of one of its
+    // faces.
+    let all = |boxes: &[Aabb3]| boxes.iter().fold(Aabb3::EMPTY, |held, x| held.union(x)).inflated(reach);
+    let (all_a, all_b) = (all(boxes_a), all(boxes_b));
+    let candidates =
+        |mine: &[Aabb3], theirs: &Aabb3| -> Vec<usize> { mine.iter().enumerate().filter(|(_, x)| x.meets(theirs)).map(|(f, _)| f).collect() };
+    let (cand_a, cand_b) = (candidates(boxes_a, &all_b), candidates(boxes_b, &all_a));
+    let (mut faces_a, mut taken_b) = (Vec::new(), vec![false; cand_b.len()]);
+    for &fa in &cand_a {
+        let Some(grown) = boxes_a.get(fa).map(|x| x.inflated(reach)) else { continue };
+        let mut hit = false;
+        for (k, &fb) in cand_b.iter().enumerate() {
+            if boxes_b.get(fb).is_some_and(|y| grown.meets(y)) {
+                hit = true;
+                if let Some(t) = taken_b.get_mut(k) {
+                    *t = true;
+                }
+            }
+        }
+        if hit {
+            faces_a.push(fa);
+        }
+    }
+    let faces_b: Vec<usize> = cand_b.iter().zip(&taken_b).filter(|&(_, &t)| t).map(|(&fb, _)| fb).collect();
+    if faces_a.is_empty() || faces_b.is_empty() {
+        return false;
+    }
+    matches!(solidcraft_kernel::faces_closest(a, &faces_a, b, &faces_b), Ok(Some(d)) if d.distance <= reach)
 }
 
 /// Most pairs [`PairCache`] keeps; it starts over when full.
@@ -367,11 +391,11 @@ pub(super) fn interference(s: &mut Session, p: &Value) -> Result<Value> {
     };
 
     // Then prune by contact: pairs whose boundaries stay apart and neither encloses the other
-    // are clear without a boolean. Solids whose meshes nearly touch are left to the boolean.
+    // are clear without a boolean. Solids whose faces come near are left to the boolean.
     let unknown: Vec<(usize, usize)> = pairs.iter().zip(&known).filter(|(_, cached)| cached.is_none()).map(|(&pair, _)| pair).collect();
     #[cfg(test)]
     let contact_tests = unknown.len();
-    let near = NearMeshes::new(bodies.len());
+    let near = NearFaces::new(bodies.len());
     let contacts = if unknown.is_empty() {
         Vec::new()
     } else {
