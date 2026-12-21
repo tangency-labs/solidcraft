@@ -1,1 +1,0 @@
-split: Surface Trim's up-to extension of a B-spline edge in Curvature mode builds where its rounding bound, counted once a row of the net, ran past a millionth of the distance and it was refused as not exact (#32920)
