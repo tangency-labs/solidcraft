@@ -942,6 +942,58 @@ fn unequal_rounds_build_with_a_refined_incident_edge() {
 }
 
 #[test]
+fn unequal_rounds_keep_a_certified_cylindrical_setback() {
+    use solidcore::blend::blend_setback::{spring_curve, Face, FaceKind};
+
+    let (mut k, mut body, edges, case) = d_prism_case();
+    let asked = 4.0;
+    let radii = [2.5, 2.5, 2.75];
+    let rounded = round_asked(&mut k, &mut body, &edges, &radii, case.v, Some(asked));
+    assert_eq!(rounded.event, Some(BlendCornerEvent::Setback));
+    assert!(rounded.ok, "{}", rounded.reason);
+    assert_eq!(rounded.setbacks, vec![asked; 3]);
+
+    let cylinder = Face {
+        kind: FaceKind::Cylinder,
+        axis: Vec3::Z,
+        radius: 10.0,
+        ..Face::default()
+    };
+    let upright = det::acos((4.0 - radii[1]) / (10.0 - radii[1]));
+    let top = det::acos(4.0 / 10.0) + asked / 10.0;
+    let on_cylinder = |angle, z| Point3::new(10.0 * det::cos(angle), 10.0 * det::sin(angle), z);
+    let original = spring_curve(
+        &cylinder,
+        on_cylinder(upright, 10.0 - asked),
+        Vec3::Z,
+        on_cylinder(top, 10.0 - radii[2]),
+        Vec3::new(-det::sin(top), det::cos(top), 0.0),
+    )
+    .unwrap();
+    let spring = rounded
+        .springs
+        .iter()
+        .find(|spring| spring.from_p.curve.len() == 5)
+        .expect("the cylindrical face has a quartic spring");
+    let point = |[x, y, z, w]: [f64; 4]| Point3::new(x, y, z) / w;
+    let drift = point(spring.from_p.curve[4]).distance(point(original.from_p.curve[4]));
+    assert!(
+        drift < 1e-10,
+        "the cylindrical spring midpoint moved by {drift}"
+    );
+
+    assert_eq!(brep1::shells(&mut k, &body, None).unwrap().len(), 2);
+    assert_eq!(get_faces(&body).unwrap().len(), case.faces_want);
+    assert_eq!(get_edges(&body).unwrap().len(), 30);
+    assert_eq!(brep1::vertices(&body, None).unwrap().len(), 19);
+    let issues = check_brep(&mut k, &mut body, CheckLevel::Level2)
+        .unwrap()
+        .lines();
+    assert!(issues.is_empty(), "{issues:?}");
+    springs_are_the_fills(&k, &body, &rounded, case.name, 3);
+}
+
+#[test]
 fn a_symmetric_cylindrical_spring_keeps_its_reflection_plane() {
     use solidcore::blend::blend_setback::{spring_curve, Face, FaceKind};
 
