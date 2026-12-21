@@ -185,20 +185,29 @@ mod weld_tests {
     fn a_weld_sized_by_a_parameter_follows_it() {
         let mut s = Session::default();
         s.execute("parameters.add", &json!({"name": "plate", "expression": "10 mm"})).unwrap();
-        let weld = json!({"weld_type":"fillet","size":{"a":"plate * 0.3"},"overlap":"plate / 5",
-            "spans":{"count":3,"length_mm":"plate","pitch_mm":"plate * 3"}});
+        let extra = json!({"size":{"a":"plate * 0.3"},"spans":{"count":3,"length_mm":"plate","pitch_mm":"plate * 3"}});
+        let weld = crate::tests::tee_weld(&mut s, 0, extra);
         s.execute("weld.create", &weld).unwrap();
+        // an overlap is blended toes' (or a surfacing's), on a weld of its own
+        let blended = json!({"size":{"a":3},"face":"convex","blend_toes":true,"overlap":"plate / 5"});
+        let blended = crate::tests::tee_weld(&mut s, 1, blended);
+        s.execute("weld.create", &blended).unwrap();
+        assert_eq!(s.doc.welds[1].settings.expressions.get("overlap").map(String::as_str), Some("plate / 5"));
+        // a pass height too: kept like the other lengths
+        let passes = crate::cmd::weld::settings_of(&s, &json!({"weld_type":"butt","pass_height":"plate / 5"})).unwrap();
+        assert_eq!((passes.pass_height, passes.expressions.get("pass_height").map(String::as_str)), (Some(2.0), Some("plate / 5")));
         let settings = |s: &Session| s.doc.welds[0].settings.clone();
         let throat = |s: &Session| s.doc.welds[0].symbol.as_ref().and_then(|w| w.arrow_side.as_ref()).and_then(|side| side.size);
         let kept: Vec<_> = settings(&s).expressions.into_iter().collect();
-        let expected = [("overlap", "plate / 5"), ("size.a", "plate * 0.3"), ("spans.length_mm", "plate"), ("spans.pitch_mm", "plate * 3")];
+        let expected = [("size.a", "plate * 0.3"), ("spans.length_mm", "plate"), ("spans.pitch_mm", "plate * 3")];
         assert_eq!(kept, expected.map(|(f, e)| (f.to_owned(), e.to_owned())));
         assert_eq!(throat(&s), Some(solidcraft_feature_weld::symbol_drawing::Size::Throat(3.0)));
         s.execute("parameters.change", &json!({"name": "plate", "expression": "20 mm"})).unwrap();
         let now = settings(&s);
         assert!((now.size["a"] - 6.0).abs() < 1e-9, "{:?}", now.size);
         let spans = now.spans.clone().unwrap();
-        assert_eq!((spans.count, spans.length_mm, spans.pitch_mm, now.overlap), (3, 20.0, 60.0, Some(4.0)));
+        assert_eq!((spans.count, spans.length_mm, spans.pitch_mm), (3, 20.0, 60.0));
+        assert_eq!(s.doc.welds[1].settings.overlap, Some(4.0));
         assert!(matches!(throat(&s), Some(solidcraft_feature_weld::symbol_drawing::Size::Throat(a)) if (a - 6.0).abs() < 1e-9));
         s.execute("parameters.change", &json!({"name": "plate", "expression": "0 mm"})).unwrap();
         assert_eq!(settings(&s), now, "a size of 0 is not taken");
@@ -207,8 +216,9 @@ mod weld_tests {
         s.execute("edit.undo", &json!({})).unwrap();
         s.execute("edit.undo", &json!({})).unwrap();
         assert!((settings(&s).size["a"] - 3.0).abs() < 1e-9, "{:?}", settings(&s).size);
-        s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":"1.5 * 2"}})).unwrap();
-        assert!(s.doc.welds[1].settings.expressions.is_empty());
+        let plain = crate::tests::tee_weld(&mut s, 2, json!({"size":{"a":"1.5 * 2"}}));
+        s.execute("weld.create", &plain).unwrap();
+        assert!(s.doc.welds[2].settings.expressions.is_empty());
     }
     #[test]
     fn weld_create_hostile_params_leave_document_unchanged() {

@@ -432,8 +432,9 @@ pub struct WeldSettings {
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub tolerances: BTreeMap<String, f64>,
     /// The expressions fields were given that name a parameter (#24180 W35), by field: `size.<key>`,
-    /// `spans.length_mm`, `spans.pitch_mm`, `density`, `overlap` or `root_gap`. The field holds
-    /// what its expression came to when last evaluated, and follows the parameters it names
+    /// `spans.length_mm`, `spans.pitch_mm`, `density`, `overlap`, `root_gap`, `root_face`,
+    /// `root_radius` or `pass_height`. The field holds what its expression came to when last
+    /// evaluated, and follows the parameters it names
     /// ([`WeldSettings::followed`]). Left out of the file when empty.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub expressions: BTreeMap<String, String>,
@@ -527,7 +528,8 @@ pub struct WeldSettings {
 }
 /// The fields of [`WeldSettings`] other than sizes that keep an expression (#24180 W35); a size
 /// keeps one as `size.<key>`.
-pub const EXPRESSED: [&str; 6] = ["size.<key>", "spans.length_mm", "spans.pitch_mm", "density", "overlap", "root_gap"];
+pub const EXPRESSED: [&str; 9] =
+    ["size.<key>", "spans.length_mm", "spans.pitch_mm", "density", "overlap", "root_gap", "root_face", "root_radius", "pass_height"];
 /// The longest expression a weld keeps, in bytes.
 pub const MAX_EXPRESSION_LEN: usize = 1000;
 
@@ -550,7 +552,7 @@ fn expressed_kind(field: &str) -> Option<ExpressedKind> {
         Some(("size", key)) => SIZE_KEYS.contains(&key).then_some(Length),
         Some(("spans", "length_mm" | "pitch_mm")) => Some(Length),
         None if field == "density" => Some(Number),
-        None if matches!(field, "overlap" | "root_gap") => Some(Length),
+        None if matches!(field, "overlap" | "root_gap" | "root_face" | "root_radius" | "pass_height") => Some(Length),
         _ => None,
     }
 }
@@ -1166,6 +1168,9 @@ impl WeldSettings {
                 None if field == "density" => next.density.as_mut()?,
                 None if field == "overlap" => next.overlap.as_mut()?,
                 None if field == "root_gap" => next.root_gap.as_mut()?,
+                None if field == "root_face" => next.root_face.as_mut()?,
+                None if field == "root_radius" => next.root_radius.as_mut()?,
+                None if field == "pass_height" => next.pass_height.as_mut()?,
                 _ => return None,
             };
             *slot = value;
