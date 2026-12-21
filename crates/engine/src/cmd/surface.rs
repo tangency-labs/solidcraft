@@ -2158,7 +2158,9 @@ mod tests {
 
     /// The issue's own repro (#32028) puts the L on a floor larger than it (x and y -5..30): the
     /// L's legs end inside the floor without cutting it through, which the trim refuses before
-    /// any round, as it does for a wall of one face; the floor and the L are as they were.
+    /// any round (a wall of one face cuts the floor along its plane, continued:
+    /// `surface_fillet_rounds_a_wall_ending_inside_a_larger_floor`); the floor and the L are as
+    /// they were.
     #[test]
     fn surface_fillet_refuses_an_l_ending_inside_a_larger_floor() {
         let mut s = Session::default();
@@ -2169,6 +2171,39 @@ mod tests {
         assert!(!err.contains("more than one face"), "{err}");
         one_surface(&s, "L", 2, 400.0, "refused");
         one_surface(&s, "Floor", 1, 1225.0, "refused");
+    }
+
+    /// A wall of one face standing on a floor larger than it (#32433): the wall (0, 0) to (20, 0),
+    /// 10 high, on a floor x and y -5..30. The wall's plane, continued, cuts the floor, which keeps
+    /// y > 0 (35 x 35 less 35 x 5 = 1050), and the round of radius 2 (a quarter cylinder 20 long,
+    /// 20 pi) runs along the wall's foot and ends square at its free ends, x = 0 and 20, as a
+    /// solid's round ends at an open edge. The wall keeps 20 x 8 above the round, the floor 1050
+    /// less the 20 x 2 strip under it, still one face. With `none` the round alone is a new body
+    /// and both surfaces are as they were; a cold reopen builds it again.
+    #[test]
+    fn surface_fillet_rounds_a_wall_ending_inside_a_larger_floor() {
+        let pi = std::f64::consts::PI;
+        let wall_on_floor = || {
+            let mut s = Session::default();
+            polyline_wall(&mut s, "Wall", &[[0.0, 0.0], [20.0, 0.0]], 0.0, 10.0);
+            sheet(&mut s, "XY", "Floor", [-5.0, -5.0], [30.0, 30.0]);
+            s
+        };
+        let p =
+            |trim: &str| json!({"a": {"body": "Wall", "point": [10, 0, 5]}, "b": {"body": "Floor", "point": [10, 10, 0]}, "radius": 2, "trim": trim});
+        let mut s = wall_on_floor();
+        run(&mut s, "surface.fillet", p("both"));
+        assert!(s.world_state().unwrap().body("Floor").is_none());
+        one_surface(&s, "Wall", 3, 160.0 + 1010.0 + 20.0 * pi, "both");
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        one_surface(&cold, "Wall", 3, 160.0 + 1010.0 + 20.0 * pi, "reopened");
+        let mut s = wall_on_floor();
+        run(&mut s, "surface.fillet", p("none"));
+        one_surface(&s, "Wall", 1, 200.0, "none");
+        one_surface(&s, "Floor", 1, 1225.0, "none");
+        let made = made_beside(&s, &["Wall", "Floor"]);
+        assert_eq!(made.len(), 1, "{made:?}");
+        one_surface(&s, &made[0], 1, 20.0 * pi, "none");
     }
 
     /// Surface Fillet's `trim`: `first` cuts back and sews only the first surface, `none` leaves
@@ -2632,14 +2667,12 @@ mod tests {
     }
 
     /// Between a surface and a solid face, what can't be built is refused with a message and the
-    /// design is unchanged: two solids, a ball too big for the face or the sheet, a sheet
-    /// narrower than the face it stands on (its round would end partway along the seam), and a
-    /// sheet that stops short of the face.
+    /// design is unchanged: two solids, a ball too big for the face or the sheet, and a sheet
+    /// that stops short of the face.
     #[test]
     fn surface_fillet_to_a_solid_face_refuses_what_it_cannot_round() {
         let mut s = box_and_standing_sheet(-5.0);
         run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": 4, "corner": [20, 0, 0], "body_name": "Other"}));
-        sheet(&mut s, "YZ", "Narrow", [2.0, -5.0], [8.0, 10.0]);
         sheet(&mut s, "YZ", "Short", [0.0, 3.0], [10.0, 10.0]);
         let before = s.doc.features.len();
         let top = json!({"body": "Box", "point": [5, 5, 0]});
@@ -2649,13 +2682,85 @@ mod tests {
         };
         refused(&mut s, json!({"a": top, "b": {"body": "Other", "point": [22, 2, 4]}, "radius": 1}), "both solids");
         refused(&mut s, json!({"a": {"body": "S", "point": [0, 5, 9]}, "b": top, "radius": 30}), "");
-        refused(&mut s, json!({"a": {"body": "Narrow", "point": [0, 5, 6]}, "b": top, "radius": 2}), "along whole edges");
         refused(&mut s, json!({"a": {"body": "Short", "point": [0, 5, 6]}, "b": top, "radius": 2}), "");
         let e = s.execute("surface.chamfer", &json!({"a": top, "b": {"body": "Other", "point": [22, 2, 4]}, "distance": 1})).unwrap_err().to_string();
         assert!(e.contains("both solids"), "{e}");
         assert_eq!(s.doc.features.len(), before);
         box_unchanged(&s);
         assert!((area(&s, "S") - 150.0).abs() < 1e-9);
+    }
+
+    /// `surface-fillet-wall-on-larger-floor-0.69.0.sc`: the design of
+    /// `surface_fillet_rounds_a_wall_ending_inside_a_larger_floor` (the floor's x extent set by
+    /// the parameters `floor_x0` = -5 and `floor_x1` = 30), saved by SolidCraft 0.69.0, whose
+    /// Surface Fillet failed there: the wall (20 x 10 = 200) and the floor (35 x 35 = 1225) as
+    /// they were. It opens showing what it saved, and the rebuild beside the window, where the
+    /// fillet builds, says that the wall came out differently; Undo shows the rebuilt wall, one
+    /// body of 3 faces, 160 + 1010 + 20 pi, the floor sewn into it.
+    #[test]
+    fn a_surface_fillet_saved_failing_by_0_69_on_a_larger_floor_builds_when_opened() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-fillet-wall-on-larger-floor-0.69.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        one_surface(&s, "wall", 1, 200.0, "shown as saved");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("wall came out differently") && said.contains("1 faces saved, 3 rebuilt"), "{said}");
+        one_surface(&s, "wall", 1, 200.0, "kept as saved");
+        run(&mut s, "edit.undo", json!({}));
+        one_surface(&s, "wall", 3, 160.0 + 1010.0 + 20.0 * std::f64::consts::PI, "rebuilt");
+        assert!(s.world_state().unwrap().body("floor").is_none(), "{said}");
+    }
+
+    /// `surface-fillet-narrow-sheet-on-a-box-0.69.0.sc`: a sheet standing on a box's top
+    /// (y 0..10), its start along y set by the parameter `s0`: made as wide as the top (s0 = 0), then
+    /// narrowed (s0 = 2) and saved by SolidCraft 0.69.0, whose Surface Fillet refused it before any
+    /// blend (the sheet y 2..10, z -5..10: 120). The rebuilt sheet keeps 8 x 8 above a round 8 long.
+    /// It opens showing what it saved, and the rebuild beside the
+    /// window, where the fillet builds, says that the sheet came out differently; Undo shows it
+    /// rebuilt, the sheet and one round.
+    #[test]
+    fn a_surface_fillet_saved_failing_by_0_69_on_a_narrow_sheet_builds_when_opened() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-fillet-narrow-sheet-on-a-box-0.69.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        let sheet = |s: &Session| (s.world_state().unwrap().body("S").unwrap().body.face_count(), area(s, "S"));
+        let (faces, shown) = sheet(&s);
+        assert!(faces == 1 && (shown - 120.0).abs() < 1e-6, "shown as saved: {faces} faces, {shown}");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("S came out differently") && said.contains("1 faces saved, 2 rebuilt"), "{said}");
+        run(&mut s, "edit.undo", json!({}));
+        let (faces, rebuilt) = sheet(&s);
+        let want = 64.0 + 8.0 * std::f64::consts::PI;
+        assert!(faces == 2 && (rebuilt - want).abs() < 1e-3, "rebuilt: {faces} faces, {rebuilt} vs {want}");
+        assert!((volume(&s, "Box") - 2000.0).abs() < 1e-9, "the box is not changed");
+    }
+
+    /// A sheet narrower or wider than the solid's face it stands on (#32433): the seam ends partway
+    /// along the longer cut edge, and the round (radius 2, rolling on +x) ends square there. The
+    /// narrow sheet (y 2..8, from z = -5) keeps 6 x 8 above a round 6 long (6 pi); the wide one (y
+    /// -5..15, standing on the top from z = 0) keeps 20 x 10 less the 10 x 2 strip over the top's
+    /// width, beside a round 10 long (10 pi). The box is as it was.
+    #[test]
+    fn surface_fillet_rounds_a_sheet_narrower_or_wider_than_the_solid_face() {
+        let pi = std::f64::consts::PI;
+        for (y0, y1, z0, faces, want) in [(2.0, 8.0, -5.0, 2, 48.0 + 6.0 * pi), (-5.0, 15.0, 0.0, 2, 180.0 + 10.0 * pi)] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 10, "corner": [-10, 0, -10], "body_name": "Box"}));
+            sheet(&mut s, "YZ", "S", [y0, z0], [y1, 10.0]);
+            run(&mut s, "surface.fillet", json!({"a": {"body": "S", "point": [0, 5, 6]}, "b": {"body": "Box", "point": [5, 5, 0]}, "radius": 2}));
+            one_surface(&s, "S", faces, want, &format!("y {y0}..{y1}"));
+            box_unchanged(&s);
+        }
+        // A sheet hanging from the edge of a box's top, wider than it: the box x, y and z 0..10,
+        // the sheet in y = 0, x and z -10..10, its top edge on the top's edge (x 0..10). The round
+        // of radius 1 runs 10 along that edge (5 pi), and the sheet keeps 20 x 20 less the 10 x 1
+        // strip beside the round.
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "Solid"}));
+        sheet(&mut s, "XZ", "B", [-10.0, -10.0], [10.0, 10.0]);
+        run(&mut s, "surface.fillet", json!({"a": {"body": "Solid", "point": [5, 5, 10]}, "b": {"body": "B", "point": [0, 0, 5]}, "radius": 1}));
+        one_surface(&s, "B", 2, 390.0 + 5.0 * pi, "hanging from the top's edge");
+        assert!((volume(&s, "Solid") - 1000.0).abs() < 1e-9);
     }
 
     /// An arch standing on a box's top (#24347): a half-round wall of radius 5 round the y axis
@@ -2725,7 +2830,6 @@ mod tests {
             json!({"a": face("A", [0.0, 5.0, 0.0]), "b": face("B", [0.0, 0.0, 5.0]), "radius": -1}),
             json!({"a": face("A", [0.0, 5.0, 0.0]), "b": face("A", [0.0, 5.0, 0.0]), "radius": 1}),
             json!({"a": face("A", [0.0, 5.0, 0.0]), "b": face("Nope", [0.0, 0.0, 5.0]), "radius": 1}),
-            json!({"a": face("Solid", [5.0, 5.0, 10.0]), "b": face("B", [0.0, 0.0, 5.0]), "radius": 1}),
             json!({"a": {"body": "A"}, "b": face("B", [0.0, 0.0, 5.0]), "radius": 1}),
             json!({"a": face("A", [0.0, 5.0, 0.0]), "radius": 1}),
             json!({"a": face("A", [0.0, 5.0, 0.0]), "b": face("Far", [0.0, 0.0, 0.0]), "radius": 1}),

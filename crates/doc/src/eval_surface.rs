@@ -2055,12 +2055,49 @@ fn round_the_seam(sewn: &Traced, round: SeamBlend<'_>) -> Result<Traced> {
     }
     let rounded = match round(&sewn.body, &picks) {
         Ok(rounded) => rounded,
-        Err(together) if picks.len() > 1 && does_not_fit(&together) => return Err(seam_that_does_not_fit(&sewn.body, round, &picks, together)),
-        Err(e) => return Err(e),
+        Err(e) if stopped(&e) => return Err(e),
+        Err(e) => {
+            // The code of the blend as it is, before the try below fails with its own.
+            let code = match &e {
+                DocError::Kernel(k) => kernel::failure::code_for(k),
+                _ => None,
+            };
+            let e = match with_seam_ends_apart(&sewn.body, round, &picks) {
+                Ok(Some(rounded)) => return Ok(sewn.then(rounded.with_preserved_planar_sources(&sewn.body)?)),
+                Err(e) if stopped(&e) => return Err(e),
+                Ok(None) => e,
+                // The failure that stands is the blend's as it is, with its own code.
+                Err(_) => match e {
+                    DocError::Kernel(k) => {
+                        if code.is_none() {
+                            kernel::failure::clear();
+                        }
+                        DocError::Kernel(kernel::failure::with_code(k, code))
+                    }
+                    other => other,
+                },
+            };
+            return Err(match e {
+                together if picks.len() > 1 && does_not_fit(&together) => seam_that_does_not_fit(&sewn.body, round, &picks, together),
+                e => e,
+            });
+        }
     };
     // The round blends an edge this feature made (the seam), so the sewn body is a stage of the
     // feature: its faces and edges are named first, and the round is named after the faces beside it.
     Ok(sewn.then(rounded.with_preserved_planar_sources(&sewn.body)?))
+}
+
+/// The blend `round` of `picks` on `sewn` where a seam ends partway along an edge of one of the
+/// surfaces (a wall standing on a larger floor, #32433), which the blend refuses as it is: the
+/// faces that run on past the seam's ends split there and set aside, the rest blended, and the
+/// pieces sewn back and joined again ([`kernel::seam_ends_set_apart`]). `None` where no face runs
+/// on past a seam's end. Tried only once the blend of `sewn` as it is has failed, so a seam that
+/// blends as it is keeps its result.
+fn with_seam_ends_apart(sewn: &kernel::Body, round: SeamBlend<'_>, picks: &[Vec<Vec3>]) -> Result<Option<kernel::Body>> {
+    let Some(apart) = kernel::seam_ends_set_apart(sewn)? else { return Ok(None) };
+    let blended = round(&apart.kept, picks)?;
+    Ok(Some(kernel::seam_ends_rejoined(&apart, &blended)?))
 }
 
 /// Whether `e` says a blend does not build (too large, or failed in the kernel), as opposed to a
@@ -2200,22 +2237,37 @@ fn round_to_solid_face(
         kernel::copy_faces(&solid_shown.body, &[solid.point.0])?
     };
     let face = Traced::step(face, &[&solid_shown]);
-    let (ts, tf) = kernel::mutual_trim(&sb.body, &face.body, kernel::TrimKeep::Side(sheet.point.0), kernel::TrimKeep::Side(solid.point.0), extend)?;
-    let (ts, tf) = (Traced::step(ts, &[&sb.traced()]), Traced::step(tf, &[&face]));
-    // Sewn along whole edges, every cut edge is sewn to the other's along all its length. A
-    // surface narrower or wider than the face leaves part of the longer cut edge free (the
-    // stitch split it where the other's ends lie), where the round would have to end partway
-    // along an edge; no seam at all is two that don't meet.
-    let sewn = kernel::stitch(&[&ts.body, &tf.body], 0.0)?;
-    if kernel::sewn_seams(&sewn)?.is_empty() || !kernel::sewn_along_whole_edges(&sewn)? {
-        return Err(DocError::Invalid(format!(
-            "Surface Fillet and Chamfer: `{}` doesn't meet the face of `{}` along whole edges: the surface must reach across the face \
-             where they meet, each cut ending where the face's does (trim the surface to the face first; a surface narrower or wider than the face is not supported yet)",
+    let refused = |why: &str| {
+        DocError::Invalid(format!(
+            "Surface Fillet and Chamfer: `{}` doesn't meet the face of `{}` along whole edges{why}: the surface must reach across the \
+             face where they meet, each cut ending where the face's does (trim the surface to the face first)",
             sheet.body, solid.body
-        )));
-    }
-    let sewn = Traced::step(sewn, &[&ts, &tf]);
-    let rounded = round_the_seam(&sewn, round)?;
+        ))
+    };
+    // The surface and `faces` (of the solid) cut by each other and sewn, and whether they were
+    // sewn along whole edges: every cut edge sewn to the other's along all its length. A surface
+    // narrower or wider than the faces leaves part of the longer cut edge free (the stitch split it
+    // where the other's ends lie). No seam at all is two that don't meet.
+    let sew = |faces: &Traced| -> Result<(Traced, bool)> {
+        let (ts, tf) =
+            kernel::mutual_trim(&sb.body, &faces.body, kernel::TrimKeep::Side(sheet.point.0), kernel::TrimKeep::Side(solid.point.0), extend)?;
+        let (ts, tf) = (Traced::step(ts, &[&sb.traced()]), Traced::step(tf, &[faces]));
+        let sewn = kernel::stitch(&[&ts.body, &tf.body], 0.0)?;
+        if kernel::sewn_seams(&sewn)?.is_empty() {
+            return Err(refused(""));
+        }
+        let whole = kernel::sewn_along_whole_edges(&sewn)?;
+        Ok((Traced::step(sewn, &[&ts, &tf]), whole))
+    };
+    let (sewn, whole) = sew(&face)?;
+    // Where the surface runs on past the face, the round ends partway along the seam, as on a
+    // larger floor ([`round_the_seam`]); where that round does not build, the refusal says the
+    // surface does not meet the face along whole edges.
+    let rounded = match round_the_seam(&sewn, round) {
+        Ok(rounded) => rounded,
+        Err(e) if whole || stopped(&e) => return Err(e),
+        Err(_) => return Err(refused(", and its round can't end partway along the seam there")),
+    };
     let (piece, blends) = kernel::rounded_parts(&rounded.body, sheet.point.0, solid.point.0)?;
     let piece = rounded.then(piece);
     if trim == FilletTrim::None {
@@ -2624,15 +2676,22 @@ pub(super) fn planar_loft_section_in(doc: &Document, raw: &SolvedSketch, compone
     Ok((ss, chain))
 }
 
+/// Whether `e` is work that was stopped (a cancel, out of fuel) rather than an answer about the
+/// input: it is passed on, never tried another way.
+fn stopped(e: &DocError) -> bool {
+    matches!(e, DocError::Kernel(kernel::KernelError::Stopped(_)))
+        || kernel::stop_token().is_some_and(|token| token.is_cancelled())
+        || kernel::watch::cancelled()
+        || crate::progress::cancelled()
+}
+
 /// Why a Surface Loft through 3D sketch sections without guide rails is blended after all, as
 /// its warning says it, from the error `e` of the loft through the sections' own curves (#32055).
 /// Main blended every such loft, so any refusal of the exact loft falls back to the blend; work
 /// that was stopped (a cancel, out of fuel) is no answer about the sections and is passed on.
 fn space_loft_blend_note(e: DocError) -> Result<String> {
-    let cancelled = kernel::stop_token().is_some_and(|token| token.is_cancelled()) || kernel::watch::cancelled() || crate::progress::cancelled();
     match e {
-        e @ DocError::Kernel(kernel::KernelError::Stopped(_)) => Err(e),
-        e if cancelled => Err(e),
+        e if stopped(&e) => Err(e),
         // Past its size limits: a section of more than 4096 pieces, or more curves in all than
         // the skin takes.
         DocError::Kernel(kernel::KernelError::TooLarge(why)) => Ok(format!("the sections are too large to loft through their own curves ({why})")),

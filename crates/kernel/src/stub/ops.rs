@@ -2384,6 +2384,30 @@ pub fn half_planes_about(_origin: Vec3, _axis: Vec3, _plane: &Plane) -> Result<[
     refused("the half planes about an axis")
 }
 
+/// A sewn body with the faces that run on past a seam's ends set apart, as the solidcore build
+/// names it; the stub build makes none.
+#[derive(Clone, Debug)]
+pub struct SeamEndsSetApart {
+    /// The pieces along the seams.
+    pub kept: Body,
+}
+
+/// A sewn body's faces that run on past a seam's ends split there and set apart.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn seam_ends_set_apart(_sewn: &Body) -> Result<Option<SeamEndsSetApart>> {
+    refused("setting a seam's ends apart")
+}
+
+/// What [`seam_ends_set_apart`] kept, blended, sewn back to the pieces set aside.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn seam_ends_rejoined(_apart: &SeamEndsSetApart, _blended: &Body) -> Result<Body> {
+    refused("rejoining a seam's ends")
+}
+
 /// Whether two surface bodies sewn into `sewn` were sewn along whole edges.
 ///
 /// # Errors
