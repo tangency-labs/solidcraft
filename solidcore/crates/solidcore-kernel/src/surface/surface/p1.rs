@@ -307,7 +307,7 @@ pub fn evaluate_1st_derivatives<S: SurfaceEvaluate + ?Sized>(
     u_side: Side,
     v_side: Side,
 ) -> Result<(Point3, Vec3, Vec3)> {
-    if let Some([point, du, dv]) = surface.first_partials(k, uv)? {
+    if let Some([point, du, dv]) = surface.first_partials(k, uv, u_side, v_side)? {
         return Ok((point, du, dv));
     }
     let mut out = [[Vec3::ZERO; 4]; 4];
@@ -353,15 +353,16 @@ pub fn evaluate_2nd_derivatives<S: SurfaceEvaluate + ?Sized>(
     u_side: Side,
     v_side: Side,
 ) -> Result<SecondDerivatives> {
-    let mut out = [[Vec3::ZERO; 4]; 4];
-    if surface.evaluate_upper_into(k, uv, 2, side_flags(u_side, v_side, true), &mut out)? {
+    let mut fast = [[Vec3::ZERO; 3]; 3];
+    if surface.second_partials_into(k, uv, u_side, v_side, true, &mut fast)? {
+        let [[point, dv, dvv], [du, duv, _], [duu, _, _]] = fast;
         return Ok(SecondDerivatives {
-            point: out[0][0],
-            du: out[1][0],
-            dv: out[0][1],
-            duv: out[1][1],
-            duu: out[2][0],
-            dvv: out[0][2],
+            point,
+            du,
+            dv,
+            duv,
+            duu,
+            dvv,
         });
     }
     let m = surface.evaluate(k, uv, 2, 2, side_flags(u_side, v_side, true))?;

@@ -2497,6 +2497,41 @@ fn a_fillet_just_past_a_side_names_the_largest_radius() {
     }
 }
 
+/// A radius refused for a square 25.4 mm (1 in) on a side, in a design of `units`: by a rounded rectangle on a copy of
+/// it, or by a fillet of its corner.
+fn radius_refused(units: &str, rounded: bool, radius: &str) -> String {
+    let mut s = Session::default();
+    s.doc_mut().units = units.into();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let square = json!({"p0": ["0 mm", "0 mm"], "p1": ["25.4 mm", "25.4 mm"]});
+    let l = ids(&run(&mut s, "sketch.rectangle.two_point", square)["curves"]);
+    let corner = shared_corner(&sketch(&s), &l[0], &l[1]);
+    let (id, params) = if rounded {
+        ("sketch.rectangle.rounded", json!({"p0": ["0 mm", "30 mm"], "p1": ["25.4 mm", "55.4 mm"], "radius": radius}))
+    } else {
+        ("sketch.fillet", json!({"points": [corner], "radius": radius}))
+    };
+    s.execute(id, &params).expect_err("a radius past the side is refused").to_string()
+}
+
+/// A rounded rectangle refuses a radius past half its shorter side in the design's length unit: half of 25.4 mm is
+/// 12.7 mm in a millimetre design and 0.5 in in an inch design.
+#[test]
+fn a_rounded_rectangles_refused_radius_names_half_its_side_in_the_designs_unit() {
+    let (mm, inch) = (radius_refused("mm", true, "13 mm"), radius_refused("in", true, "13 mm"));
+    assert!(mm.contains("(12.700 mm)"), "{mm}");
+    assert!(inch.contains("(0.5 in)") && !inch.contains("mm"), "{inch}");
+}
+
+/// A fillet refuses a radius too large for its corner in the design's length unit: 25.5 mm needs 25.5 mm of each line,
+/// which an inch design says as 1.00393701 in, of a largest radius of 25.4 mm, which it says as 1 in.
+#[test]
+fn a_fillets_refused_radius_names_the_lengths_in_the_designs_unit() {
+    let (mm, inch) = (radius_refused("mm", false, "25.5 mm"), radius_refused("in", false, "25.5 mm"));
+    assert!(mm.contains("needs 25.500 mm of each line") && mm.contains("largest radius is 25.4 mm"), "{mm}");
+    assert!(inch.contains("needs 1.00393701 in of each line") && inch.contains("largest radius is 1 in") && !inch.contains("mm"), "{inch}");
+}
+
 /// A rectangle drawn as four separate lines (each its own points, the corners held by
 /// coincident constraints) offsets as one closed shape, every side the same way. Its lines used
 /// to be offset one by one, each to the left of the way it was drawn: both horizontals moved up
