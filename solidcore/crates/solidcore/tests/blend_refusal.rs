@@ -45,6 +45,7 @@ use solidcore::primitive::api_primitives::{create_box, create_cylinder};
 use solidcore::query::api_queries::edge_closest_point;
 use solidcore::sweep::api_brep::create_linear_sweep;
 use solidcore::topology::{edge, Brep, EdgeId, VertexId};
+use solidcore::EntityRef;
 use std::f64::consts::PI;
 
 /// A point on the plate's R2 corner arc at x > 0.
@@ -522,6 +523,76 @@ fn a_setback_asked_that_does_not_fit_or_stops_short_is_refused() {
         "{err:?}"
     );
     run(8.0).0.unwrap();
+}
+
+/// The top corner of a `size` box, its three edges rounded at `radii` (along x, y and z) and,
+/// where `asked`, set back that far: the filleting's result, the setback it names and the
+/// corner's vertex.
+fn box_corner_rounded(
+    size: [f64; 3],
+    radii: [f64; 3],
+    asked: Option<f64>,
+) -> (Result<(), SolidError>, f64, VertexId) {
+    let [x, y, z] = size;
+    let mut k = kernel(|_| {});
+    let mut b = create_box(&mut k, Point3::new(0.0, 0.0, 0.0), x, y, z).unwrap();
+    let edges: Vec<EdgeId> = [[0.5 * x, y, z], [x, 0.5 * y, z], [x, y, 0.5 * z]]
+        .iter()
+        .map(|&p| pick(&k, &b, p))
+        .collect();
+    let corner = Point3::new(x, y, z);
+    let v = b
+        .vertices()
+        .ids()
+        .find(|&v| b.vertex(v).unwrap().point.distance(corner) < 1e-9)
+        .unwrap();
+    let xs = vec![FilletSurfaceGeneratorType::Circular; 3];
+    let mut s = FilletSession::new(&mut k, &mut b).unwrap();
+    s.prepare_per_edge_constant_radius(&mut k, &edges, &radii, &xs, 1, 1.0)
+        .unwrap();
+    if let Some(asked) = asked {
+        s.set_set_back_fill(v, asked, 0.0, false);
+    }
+    s.create_corners(&k, None).unwrap();
+    let result = s.do_filleting(&mut k, None);
+    (result, s.fit_setback(), v)
+}
+
+/// Rounds of 2, 3 and 4 at a box corner: the rule's setbacks, max(1.5 r, crossing + r / 4),
+/// are 4.5, 4.75 and 6, and their fill is convex only from 1.056 times them (`certified_scale`'s
+/// own test). The box's edges there are 4.8, 5.2 and 6.6 long: each holds the rule's setback and
+/// none has room to grow one, a quarter radius kept free. No setback is certified: refused at
+/// the corner's vertex, naming none.
+#[test]
+fn a_box_corner_with_no_room_for_a_convex_fill_is_refused_at_its_vertex() {
+    let (result, fit, v) = box_corner_rounded([4.8, 5.2, 6.6], [2.0, 3.0, 4.0], None);
+    let err = result.unwrap_err();
+    assert_eq!(err.sm_status(), Some(SM_ERR));
+    assert_eq!(fit, 0.0);
+    match err {
+        SolidError::BlendRefused { refusal, .. } => {
+            assert_eq!(refusal.entity(), EntityRef::Vertex(v));
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+/// Rounds of 3 at a box corner asked a setback of 3.5: the fill is convex only from 3.5595
+/// (1.017 times it, `issue_2365_nxn_setback_corners`), and the upright edge is 3.55 long. The
+/// setback asked fits there, the one that builds does not: refused at the corner's vertex,
+/// naming none.
+#[test]
+fn a_setback_that_builds_only_past_its_edge_is_refused_at_its_vertex() {
+    let (result, fit, v) = box_corner_rounded([40.0, 30.0, 3.55], [3.0; 3], Some(3.5));
+    let err = result.unwrap_err();
+    assert_eq!(err.sm_status(), Some(SM_ERR));
+    assert_eq!(fit, 0.0);
+    match err {
+        SolidError::BlendRefused { refusal, .. } => {
+            assert_eq!(refusal.entity(), EntityRef::Vertex(v));
+        }
+        other => panic!("{other:?}"),
+    }
 }
 
 /// A setback asked with an ease past where a far corner cuts a round (#2835). The box's top
