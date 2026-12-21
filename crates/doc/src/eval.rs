@@ -6707,6 +6707,11 @@ fn cache_key(f: &Feature, chain_fp: u64, local: u64, ctx: u64, state: u64) -> u6
     if replays || f.kind.has_feature_body_inputs() {
         chain_fp.hash(&mut h);
     }
+    // Its pieces are ranked by the exact face now (#33079): a state another build saved, whose
+    // names the display mesh ranked, is not this evaluation's, so Undo builds it anew.
+    if f.shell_piece_order {
+        legacy_piece_order_salt().hash(&mut h);
+    }
     h.finish()
 }
 

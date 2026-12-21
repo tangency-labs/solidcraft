@@ -12885,24 +12885,24 @@ Shape { geometry Box { size 2 2 2 } }",
         // 2*pi * (R*r²*(1-pi/4) - r³*(5/6-pi/4)), with R=10. Each piece is 10 mm high.
         let pi = std::f64::consts::PI;
         let rounded_volume = |r: f64| 1000.0 * pi - 2.0 * pi * (10.0 * r * r * (1.0 - pi / 4.0) - r * r * r * (5.0 / 6.0 - pi / 4.0));
-        let check = |s: &Session, name: &str, low: f64, high: f64, radius: f64| {
+        let check = |what: &str, s: &Session, name: &str, low: f64, high: f64, radius: f64| {
             let (min, max, volume) = identity(s, name);
-            assert!((min - low).abs() < 1e-6 && (max - high).abs() < 1e-6, "{name}: z={min}..{max}");
-            assert!((volume - rounded_volume(radius)).abs() < 1e-5, "{name}: volume {volume}, radius {radius}");
+            assert!((min - low).abs() < 1e-6 && (max - high).abs() < 1e-6, "{what}, {name}: z={min}..{max}");
+            assert!((volume - rounded_volume(radius)).abs() < 1e-5, "{what}, {name}: volume {volume}, radius {radius}");
         };
         let said = opened.settle_recheck(true).join(" ");
         assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
         assert!(reply.contains("came out differently") && reply.contains("Undo shows the rebuilt one"), "{reply}");
         // An open keeps the release's pieces, beside a window or not; Undo shows the rebuilt ones, as the note says.
-        for s in [&mut opened, &mut scripted] {
-            check(s, "First", 15.0, 25.0, 1.0);
-            check(s, "Second", 0.0, 10.0, 0.5);
+        for (what, s) in [("window kept", &mut opened), ("script kept", &mut scripted)] {
+            check(what, s, "First", 15.0, 25.0, 1.0);
+            check(what, s, "Second", 0.0, 10.0, 0.5);
             s.execute("edit.undo", &json!({})).unwrap();
         }
         for (name, low, high, radius) in [("First", 0.0, 10.0, 1.0), ("Second", 15.0, 25.0, 0.5)] {
-            check(&opened, name, low, high, radius);
-            check(&fresh, name, low, high, radius);
-            check(&scripted, name, low, high, radius);
+            check("window rebuilt", &opened, name, low, high, radius);
+            check("fresh", &fresh, name, low, high, radius);
+            check("script rebuilt", &scripted, name, low, high, radius);
             let rebuilt = identity(&opened, name);
             let evaluated = identity(&fresh, name);
             assert!((rebuilt.0 - evaluated.0).abs() < 1e-6 && (rebuilt.1 - evaluated.1).abs() < 1e-6);
