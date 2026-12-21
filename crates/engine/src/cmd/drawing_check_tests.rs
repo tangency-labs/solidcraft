@@ -1448,3 +1448,18 @@ fn a_note_is_checked_where_its_alignment_puts_it() {
     let reply = checked(&mut s, json!({}));
     assert_eq!(of_kind(&reply, "outside_sheet"), [named("note", &note)], "{reply}");
 }
+
+#[test]
+fn unnumbered_balloon_with_two_lists_clears_when_one_is_named() {
+    let (mut s, view, table, at) = assembly();
+    let edge = json!({"point": [5, 0, 0], "path": [at]});
+    let balloon = run(&mut s, "drawing.balloon.add", json!({"view": view, "edge": edge, "at": [80, 20]}))["balloon"].clone();
+    let missing = |s: &mut Session| of_kind(&checked(s, json!({})), "unnumbered_balloon");
+    assert!(missing(&mut s).is_empty());
+    run(&mut s, "drawing.table.add", json!({"sheet": "Sheet 1", "kind": "parts_list"}));
+    let before = s.undo.len();
+    assert_eq!(missing(&mut s), [named("balloon", &balloon)]);
+    assert_eq!(s.undo.len(), before);
+    run(&mut s, "drawing.balloon.edit", json!({"balloon": balloon, "set": {"parts_list": table}}));
+    assert!(missing(&mut s).is_empty());
+}

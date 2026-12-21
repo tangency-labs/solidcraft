@@ -39,6 +39,8 @@ pub enum FindingKind {
     EmptyField,
     /// A parts list row no balloon points at.
     NotBallooned,
+    /// A balloon has competing lists or cannot read a row from its list.
+    UnnumberedBalloon,
     /// A view outside its sheet's drawing space or over its title block, or another object off the
     /// paper.
     OutsideSheet,
@@ -65,6 +67,7 @@ impl FindingKind {
         FindingKind::NothingShown,
         FindingKind::EmptyField,
         FindingKind::NotBallooned,
+        FindingKind::UnnumberedBalloon,
         FindingKind::OutsideSheet,
         FindingKind::OverlappingViews,
         FindingKind::MissingDatum,
