@@ -810,7 +810,7 @@ fn second_reach(s: &Session, p: &Value, st: &solidcraft_doc::ModelState, base: V
     let away = if first < 0.0 { 1.0 } else { -1.0 };
     let reach = if let Some(to2) = p.get("to2") {
         match object_target(s, to2, base, n, frame)? {
-            ObjectTarget::Point(t) => (t - base).dot(n),
+            ObjectTarget::Point(t) => solidcraft_kernel::affine::distance_along(base.into(), n.into(), t.into()),
             ObjectTarget::Level(h) => h,
         }
     } else if bool_(p, "through_all2").unwrap_or(false) {
