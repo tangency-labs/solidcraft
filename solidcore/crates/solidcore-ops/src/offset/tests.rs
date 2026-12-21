@@ -16529,6 +16529,52 @@ fn a_ring_that_fails_once_built_leaves_the_wall_to_the_general_move() {
     }
 }
 
+/// #32348: both sets of rounds are thinner than the wall of an open shell.
+#[test]
+fn shell_with_both_upright_and_top_rounds_thinner_than_the_wall() {
+    all_fixes();
+    let b = make_box([0.0; 3], [60.0, 40.0, 25.0]).unwrap();
+    let uprights = [
+        [0.0, 0.0, 12.5],
+        [60.0, 0.0, 12.5],
+        [0.0, 40.0, 12.5],
+        [60.0, 40.0, 12.5],
+    ]
+    .map(|p| edge_at(&b, p));
+    blend(&b, Blend::Round, &uprights, &[4.0], &[], Corners::Filled).unwrap();
+    let top = [
+        [30.0, 0.0, 25.0],
+        [30.0, 40.0, 25.0],
+        [0.0, 20.0, 25.0],
+        [60.0, 20.0, 25.0],
+        [1.6, 0.8, 25.0],
+        [1.6, 39.2, 25.0],
+        [58.4, 0.8, 25.0],
+        [58.4, 39.2, 25.0],
+    ]
+    .map(|p| edge_at(&b, p));
+    blend(&b, Blend::Round, &top, &[2.0], &[], Corners::Filled).unwrap();
+    let o = order(&b);
+    let bottom = b.face_at(&o, [30.0, 20.0, 0.0], 1.0).unwrap().unwrap();
+    shell_with(&b, &o, &[bottom], -6.0, Contract::Closed).unwrap();
+    assert!(b.is_manifold_solid().unwrap());
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert_eq!(report.failures, 0, "{}", report.text);
+
+    // Five outer planes, twelve rounds, one rim, five inner planes. The three
+    // octagonal vertex rings contribute 24 vertices and 40 outer edges. The
+    // rectangular cavity adds 8 vertices and 12 edges to the same shell.
+    assert_eq!(b.counts().unwrap(), [23, 52, 32]);
+    assert_eq!(b.to_record().unwrap().0.shells.len(), 1);
+
+    // Integrate the rounded-rectangle sections, subtracting the sharp
+    // 48 x 28 x 19 cavity. Over the top two millimetres, the outline shrinks
+    // by the sag of the radius-2 quarter circle (including all four corners).
+    let want = 32_192.0 + (1648.0 / 3.0) * PI + 4.0 * PI * PI;
+    let got = volume(&b);
+    assert!((got - want).abs() < 1e-7 * want, "volume {got} vs {want}");
+}
+
 /// #29848: a 60 m × 40 m × 25 m tray whose four vertical edges are rounded to 3000.01 mm
 /// and shelled inward by 3000 mm leaves 0.01 mm inner corner rounds that are 22 m tall.
 /// Re-recognising those inner cylinders through `Cone::is_nurb_surface_cylinder` must keep

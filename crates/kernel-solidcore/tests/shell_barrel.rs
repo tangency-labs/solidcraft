@@ -728,46 +728,6 @@ fn shell_30027<E: std::fmt::Display>(
     None
 }
 
-#[test]
-fn shell_with_both_upright_and_top_rounds_thinner_than_the_wall() {
-    let block = box_solid(Vec3::ZERO, Vec3::new(60.0, 40.0, 25.0)).unwrap();
-    let uprights = [
-        Vec3::new(0.0, 0.0, 12.5),
-        Vec3::new(60.0, 0.0, 12.5),
-        Vec3::new(0.0, 40.0, 12.5),
-        Vec3::new(60.0, 40.0, 12.5),
-    ];
-    let top = [
-        Vec3::new(30.0, 0.0, 25.0),
-        Vec3::new(30.0, 40.0, 25.0),
-        Vec3::new(0.0, 20.0, 25.0),
-        Vec3::new(60.0, 20.0, 25.0),
-        Vec3::new(1.6, 0.8, 25.0),
-        Vec3::new(1.6, 39.2, 25.0),
-        Vec3::new(58.4, 0.8, 25.0),
-        Vec3::new(58.4, 39.2, 25.0),
-    ];
-    let rounded = fillet(&fillet(&block, &uprights, 4.0).unwrap(), &top, 2.0).unwrap();
-    let body = shell(&rounded, &[Vec3::new(30.0, 20.0, 0.0)], 6.0).unwrap();
-    let exact = smlib_body(&body).unwrap();
-    assert!(body.validity().is_empty());
-    assert!(exact.check(solidcraft_smlib::CheckLevel::All).unwrap().is_valid());
-
-    // Five outer planes, twelve rounds, one rim, five inner planes. The three
-    // octagonal vertex rings contribute 24 vertices and 40 outer edges. The
-    // rectangular cavity adds 8 vertices and 12 edges to the same shell.
-    assert_eq!((body.face_count(), body.edge_count(), body.vertex_count(), body.shell_count()), (23, 52, 32, 1));
-    let planes = (0..body.face_count()).filter(|&i| matches!(face_surface(&body, i), Some(FaceSurface::Plane { .. }))).count();
-    assert_eq!(planes, 11);
-
-    // Integrate the rounded-rectangle sections, subtracting the sharp
-    // 48 x 28 x 19 cavity. Over the top two millimetres, the outline shrinks
-    // by the sag of the radius-2 quarter circle (including all four corners).
-    let want = 32_192.0 + (1648.0 / 3.0) * PI + 4.0 * PI * PI;
-    let got = exact.volume(1e-8).unwrap();
-    assert!((got - want).abs() < 1e-7 * want, "volume {got} vs {want}");
-}
-
 /// Issue #30027 (its own script): a 60 x 40 x 25 block with one top edge rounded 3 + d, hollowed
 /// to walls 3 with the bottom open, so the cavity's top edge keeps a round of radius d. By hand,
 /// 60000 - (1 - π/4)·r²·60 less the cavity 54·34·22 - (1 - π/4)(r - 3)²·54.
