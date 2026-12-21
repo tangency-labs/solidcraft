@@ -238,7 +238,8 @@ pub struct ExtrudeParams {
     pub to_body_apart: Option<bool>,
     /// True with no `targets`: a Join or Cut takes every body it touches each time the model
     /// rebuilds, hidden or not, without the default a Join from a body's face stores or the
-    /// shown bodies kept as its participants.
+    /// shown bodies kept as its participants. A Cut or Intersect from a profile on the face of a
+    /// body in a component inside the active one still changes only the bodies of that component.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub all_bodies_touched: Option<bool>,
@@ -270,7 +271,8 @@ pub struct ExtrudeParams {
     /// Upstream features whose live created bodies take part in a join, cut or intersect.
     #[serde(default)]
     pub target_features: Option<super::types::FeatureRefList>,
-    /// What a join makes of pieces that share no face. Default: separate.
+    /// For new profile bodies, one_body unites all profiles under body_name; separate
+    /// keeps one body per profile. For joins, controls pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,
     /// A cut only: each body the cut takes material from also gives a new body of that
@@ -411,11 +413,14 @@ pub struct RevolveParams {
     #[serde(default)]
     pub target_features: Option<super::types::FeatureRefList>,
     /// True with no `targets`: a Join, Cut or Intersect takes every body it touches each time
-    /// the model rebuilds, hidden or not, without a default of its own: the window's All.
+    /// the model rebuilds, hidden or not, without a default of its own: the window's All. A Cut
+    /// or Intersect from a profile on the face of a body in a component inside the active one
+    /// still changes only the bodies of that component.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub all_bodies_touched: Option<bool>,
-    /// What a join makes of pieces that share no face. Default: separate.
+    /// For new profile bodies, one_body unites all profiles under body_name; separate
+    /// keeps one body per profile. For joins, controls pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,
     /// A cut only: each body the cut takes material from also gives a new body of that
@@ -431,8 +436,8 @@ pub struct RevolveParams {
 pub struct FeatureNotice {
     /// The text to show.
     pub message: String,
-    /// How the bodies split off touched the others: `along_edge`, `at_point` or `touching` (along
-    /// a line or at a point their boundaries don't hold).
+    /// How the bodies split off touched the others: `along_edge`, `along_line`, `at_point` or
+    /// `touching` (along a line or at a point their boundaries don't hold).
     pub contact: String,
     /// The command that changes the feature as the notice offers.
     pub action: NoticeAction,
@@ -649,13 +654,15 @@ pub struct TorusParams {
     pub common: FeatureCommon,
 }
 
-/// Add a cone or truncated cone: the base circle and, `height` along `axis`, the top circle (a
-/// point when its radius is 1e-6 mm or less). Its radii, height and base are within 1e7 mm.
+/// Add a cone or truncated cone: the base circle and, `height` along `axis`, the top circle
+/// (either is a point when its radius is 1e-6 mm or less, not both). Its radii, height and base
+/// are within 1e7 mm.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ConeParams {
-    /// The base circle's radius, above 1e-6 mm. Give it or `diameter`; when both are given,
-    /// `radius` is used.
+    /// The base circle's radius, 0 or more; up to 1e-6 mm makes a cone pointed at its base (the
+    /// top radius is then above 1e-6 mm). Give it or `diameter`; when both are given, `radius`
+    /// is used.
     #[serde(default)]
     pub radius: Option<LengthExpr>,
     /// The base circle's diameter, instead of `radius`.
@@ -849,7 +856,8 @@ pub struct SweepParams {
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "bool")]
     pub all_bodies_touched: Option<bool>,
-    /// What a join makes of pieces that share no face. Default: separate.
+    /// For new profile bodies, one_body unites all profiles under body_name; separate
+    /// keeps one body per profile. For joins, controls pieces that share no face. Default: separate.
     #[serde(default)]
     pub touching: Option<TouchingParam>,
     /// A cut only: each body the cut takes material from also gives a new body of that

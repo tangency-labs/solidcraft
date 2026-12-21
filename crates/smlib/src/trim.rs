@@ -3,6 +3,10 @@
 //! chosen by points, as [`crate::ops`] chooses them.
 
 use serde_json::json;
+pub use solidcore_ops::extend::{ExtendNote, Measure};
+/// What [`Brep::untrim_face`] does with the face's outer boundary (`true` and `false` convert:
+/// back on the surface's box, kept).
+pub use solidcore_ops::untrim::Outer;
 
 use crate::sweeps::Curve;
 use crate::trace;
@@ -17,6 +21,9 @@ pub enum Continuation {
     Tangent,
     /// A run-off that also keeps the surface's curvature across the side (G2).
     Curvature,
+    /// A flat run-off tangent to the surface across the side (G1): straight along the surface's
+    /// tangent there, not bending.
+    Ruled,
 }
 
 /// The inner loops [`Brep::untrim_face`] takes away.
@@ -25,6 +32,15 @@ pub enum Holes<'a> {
     All,
     /// The inner loop nearest each point (within the tolerance, else [`crate::Error::NoMatch`]).
     At(&'a [[f64; 3]]),
+}
+
+/// `outer` as a trace records it: `true` or `false` as before [`Outer::Full`], which is `"full"`.
+fn trace_outer(outer: Outer) -> serde_json::Value {
+    match outer {
+        Outer::Kept => json!(false),
+        Outer::Span => json!(true),
+        Outer::Full => json!("full"),
+    }
 }
 
 impl Brep {
@@ -57,11 +73,14 @@ impl Brep {
     }
 
     /// The face nearest `point` (within `tolerance`) restored towards its surface: the holes
-    /// `holes` names taken away and, with `outer`, its outer boundary back on the surface's
-    /// parameter box (a free-form surface's own, an analytic one's the box of the face's span; one
-    /// all the way round closes on the surface's seam). The face alone, or
+    /// `holes` names taken away and its outer boundary as `outer` says ([`Outer`]): kept, or back
+    /// on the surface's parameter box (a free-form surface's own, an analytic one's the box of the
+    /// face's span; one all the way round closes on the surface's seam), or with
+    /// [`Outer::Full`] a surface of revolution grown past the span to its full turn and its poles
+    /// where it closes. The face alone, or
     /// with `in_place` the whole body with it replaced. Tags follow the face and its edges.
-    pub fn untrim_face(&self, point: [f64; 3], tolerance: f64, holes: Holes, outer: bool, in_place: bool) -> Result<Brep> {
+    pub fn untrim_face(&self, point: [f64; 3], tolerance: f64, holes: Holes, outer: impl Into<Outer>, in_place: bool) -> Result<Brep> {
+        let outer = outer.into();
         let holes = match holes {
             Holes::All => None,
             Holes::At(at) => Some(at),
@@ -71,7 +90,7 @@ impl Brep {
             "untrim_face",
             &[self],
             &r,
-            || json!({"face": trace::picks(self, trace::PickKind::NearestFace, &[point], tolerance), "holes": holes, "outer": outer, "in_place": in_place}),
+            || json!({"face": trace::picks(self, trace::PickKind::NearestFace, &[point], tolerance), "holes": holes, "outer": trace_outer(outer), "in_place": in_place}),
         );
         r
     }
@@ -80,17 +99,44 @@ impl Brep {
     /// `distance` past the side its edge nearest `point` (within `tolerance`) runs along, as
     /// `how` says: SMLib's extended surface over the grown box, the face and its sides carrying
     /// the tags of those they continue. A sheet of another shape is [`crate::Error::Unsupported`].
+    /// A distance too far for the surface (a pole, an apex or a full turn reached; a trimmed
+    /// face's offset folding or leaving its surface) is [`crate::Error::ExtendTooFar`], with the
+    /// kernel's reason and the longest distance that works when it names one.
     pub fn extend_sheet(&self, point: [f64; 3], tolerance: f64, distance: f64, how: Continuation) -> Result<Brep> {
-        let r = core::trim::extend_sheet(self.core(), point, tolerance, distance, how).map(Brep::made_core);
+        self.extend_sheet_measured(point, tolerance, distance, how, Measure::AllAlong).map(|(b, _)| b)
+    }
+
+    /// [`Brep::extend_sheet`] with the distance met where `measure` says: all along the edge
+    /// (what [`Brep::extend_sheet`] asks), or at the middle of the side it runs along, for a
+    /// caller that grows a sheet's faces one by one and sews them. With solidcore-ops' note on
+    /// the extension, where it has one ([`ExtendNote::MiddleOnly`]: asked all along, the
+    /// distance is met at the side's middle only).
+    pub fn extend_sheet_measured(
+        &self,
+        point: [f64; 3],
+        tolerance: f64,
+        distance: f64,
+        how: Continuation,
+        measure: Measure,
+    ) -> Result<(Brep, Option<ExtendNote>)> {
+        let (r, note) = match core::trim::extend_sheet_measured(self.core(), point, tolerance, distance, how, measure) {
+            Ok((b, note)) => (Ok(Brep::made_core(b)), note),
+            Err(e) => (Err(e), None),
+        };
         trace::made("extend_sheet", &[self], &r, || {
             let how = match how {
                 Continuation::Natural => "natural",
                 Continuation::Tangent => "tangent",
                 Continuation::Curvature => "curvature",
+                Continuation::Ruled => "ruled",
             };
-            json!({"edge": trace::picks(self, trace::PickKind::NearestEdge, &[point], tolerance), "distance": distance, "how": how})
+            let edge = trace::picks(self, trace::PickKind::NearestEdge, &[point], tolerance);
+            match measure {
+                Measure::AllAlong => json!({"edge": edge, "distance": distance, "how": how}),
+                Measure::AtMiddle => json!({"edge": edge, "distance": distance, "how": how, "measure": "middle"}),
+            }
         });
-        r
+        r.map(|b| (b, note))
     }
 
     /// How far each edge of `self` nearest one of `points` (within `tolerance`) moves across its
@@ -101,7 +147,8 @@ impl Brep {
     /// solve does not take (unsupported geometry, faces that part) is [`crate::Error::Unported`]
     /// with the reason; one it takes but does not settle within the kernel's tolerance (the
     /// secant rule not converging, an offset not met to the kernel's stop) is
-    /// [`crate::Error::NotExact`]; bad picks are [`crate::Error::NoMatch`] or
+    /// [`crate::Error::NotExact`]; a distance too far for a face's surface is
+    /// [`crate::Error::ExtendTooFar`]; bad picks are [`crate::Error::NoMatch`] or
     /// [`crate::Error::Argument`].
     pub fn extend_distances_at_corners(&self, points: &[[f64; 3]], tolerance: f64, distance: f64, how: Continuation) -> Result<Vec<f64>> {
         core::trim::extend_distances_at_corners(self.core(), points, tolerance, distance, how)

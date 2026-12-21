@@ -217,18 +217,19 @@ pub(crate) fn tools(
     vals: &BTreeMap<String, Value>,
     f: &Feature,
     st: &ModelState,
+    resolved_targets: &[String],
     warning: &mut Option<String>,
 ) -> Result<(Vec<Traced>, HingeReport)> {
-    let FeatureKind::LivingHinge { targets, .. } = &f.kind else {
+    if !matches!(f.kind, FeatureKind::LivingHinge { .. }) {
         return Err(DocError::Invalid("not a living hinge".into()));
-    };
+    }
     // Sheet metal cuts become cut-outs of the flat pattern, which slots cut through a solid are not.
-    let (_, scope) = boolean_scope(st, f, &crate::plain(targets));
+    let (_, scope) = boolean_scope(st, f, resolved_targets);
     if st.surface_sheets.iter().any(|sheet| scope.contains(&sheet.body)) {
         return Err(DocError::Invalid("not supported yet: a living hinge cannot cut sheet metal".into()));
     }
     let inputs = spec_and_field(doc, vals, f, st)?;
-    let shown = targets_as_shown(st, f, &crate::plain(targets))?;
+    let shown = targets_as_shown(st, f, resolved_targets)?;
     let plane = inputs.sketch.plane;
     let outline = plate(&shown, &plane, &scope, warning)?;
     let plan = plan(&inputs, &outline, warning)?;
