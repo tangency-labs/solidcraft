@@ -188,7 +188,7 @@ enum WallAnchor {
 
 pub(super) fn check(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "route.check";
-    let params: RouteCheckParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    let params: RouteCheckParams = crate::schema::read(cmd, p)?;
     if params.current_pose
         && let Some(key) = MOTION_KEYS.into_iter().find(|key| p.get(*key).is_some())
     {

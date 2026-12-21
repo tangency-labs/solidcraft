@@ -458,7 +458,7 @@ fn list(s: &mut Session, _p: &Value) -> Result<Value> {
 }
 
 fn import(s: &mut Session, p: &Value) -> Result<Value> {
-    let p: ImportParams = serde_json::from_value(p.clone()).map_err(|e| bad("file.import", e.to_string()))?;
+    let p: ImportParams = crate::schema::read("file.import", p)?;
     let path = p.path.0;
     let importer = plugin::importer_for(s, &path, p.format.as_deref())?
         .ok_or_else(|| bad("file.import", "no installed, enabled importer plugin reads this file"))?;
