@@ -92,11 +92,11 @@ fn origin(app: &SolveApp, response: &egui::Response, at: OnScreen, objects: &[Sh
     Some((view_at(objects, pointer, at)?, pointer))
 }
 
-// A mapped left drag has the same precedence as the Pan and Zoom tools. Orbit
-// can stay latched after leaving Design and must not suppress sheet edits.
+// As in navigation::handle, a latched tool takes precedence over a mapped left
+// drag. Orbit can stay latched after leaving Design and permits sheet edits.
 fn camera_drag(app: &SolveApp) -> bool {
     use crate::viewport::NavMode;
-    [app.viewport.nav, app.viewport.primary_nav].into_iter().any(|mode| matches!(mode, Some(NavMode::Pan | NavMode::Zoom)))
+    matches!(app.viewport.nav.or(app.viewport.primary_nav), Some(NavMode::Pan | NavMode::Zoom))
 }
 
 pub(super) fn owns_drag(
