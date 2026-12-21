@@ -849,14 +849,7 @@ impl Document {
             if current != normalized {
                 changed.insert(name.clone());
             }
-            // two names for one value (`FeatureKind::paired_input`) given two values: refused
-            if let Some(pair) = feature.kind.paired_input(k)
-                && let Some(other) = written.get(&(i, pair))
-                && *other != normalized
-            {
-                let partner = feature.param_names.get(pair).map_or("", String::as_str);
-                return Err(DocError::Invalid(format!("`{name}` and `{partner}` are one distance of `{}`: give it one value", feature.name)));
-            }
+            refuse_two_values(feature, (i, k), &normalized, &written, name)?;
             feature.kind.set_input(k, &normalized);
             written.insert((i, k), normalized);
         }
@@ -1192,9 +1185,11 @@ impl Document {
         // order. Existing parameters retain their positions; new ones follow first appearance.
         let mut next = self.clone();
         let (mut vals, _) = next.param_values();
+        // the feature inputs written so far, by (feature index, input index), as in `change_params_atomic`
+        let mut written = BTreeMap::new();
         for index in ordered_rows {
             let (n, e, u, c, _) = &rows[index];
-            next.import_row(n, e, u.as_deref(), c.as_deref(), &mut vals)?;
+            next.import_row(n, e, u.as_deref(), c.as_deref(), &mut vals, &mut written)?;
         }
         for (name, .., favorite) in &rows {
             if let Some(on) = favorite {
@@ -1236,8 +1231,19 @@ impl Document {
 
     /// One imported row: the checks and change of `change_param` (a feature's parameter) or
     /// `set_param` (a user parameter, a new one taking the unit of its value) without evaluating
-    /// every parameter. `vals` are the values so far, for the units of the rows after it.
-    fn import_row(&mut self, name: &str, expr_s: &str, unit: Option<&str>, comment: Option<&str>, vals: &mut BTreeMap<String, Value>) -> Result<()> {
+    /// every parameter. `vals` are the values so far, for the units of the rows after it;
+    /// `written` the feature inputs the rows before it wrote, by (feature index, input index), so
+    /// that two names for one value ([`FeatureKind::paired_input`]) given two values are refused
+    /// whichever row comes first.
+    fn import_row(
+        &mut self,
+        name: &str,
+        expr_s: &str,
+        unit: Option<&str>,
+        comment: Option<&str>,
+        vals: &mut BTreeMap<String, Value>,
+        written: &mut BTreeMap<(usize, usize), String>,
+    ) -> Result<()> {
         if expr_s.len() > 4096 {
             return Err(DocError::Expr("expression too long".into()));
         }
@@ -1249,8 +1255,10 @@ impl Document {
             let kind = self.features.get(i).and_then(|f| f.kind.inputs().get(k).map(|x| x.2)).unwrap_or(Kind::Unitless);
             let expr_s = self.with_design_unit(expr_s, kind);
             if let Some(f) = self.features.get_mut(i) {
+                refuse_two_values(f, (i, k), &expr_s, written, name)?;
                 f.kind.set_input(k, &expr_s);
             }
+            written.insert((i, k), expr_s);
             if let Some(c) = comment {
                 self.param_comments.insert(name.to_string(), c.to_string());
             }
@@ -1307,6 +1315,26 @@ impl Document {
         };
         Ok(())
     }
+}
+
+/// Two names for one value ([`FeatureKind::paired_input`]) given two values in one change: input
+/// `k` of feature `i` (named `name`) about to take `value`, `written` the inputs the change has
+/// written before it, by (feature index, input index).
+fn refuse_two_values(
+    feature: &crate::Feature,
+    (i, k): (usize, usize),
+    value: &str,
+    written: &BTreeMap<(usize, usize), String>,
+    name: &str,
+) -> Result<()> {
+    if let Some(pair) = feature.kind.paired_input(k)
+        && let Some(other) = written.get(&(i, pair))
+        && other != value
+    {
+        let partner = feature.param_names.get(pair).map_or("", String::as_str);
+        return Err(DocError::Invalid(format!("`{name}` and `{partner}` are one distance of `{}`: give it one value", feature.name)));
+    }
+    Ok(())
 }
 
 /// A named group in the Parameters window, in creation order.

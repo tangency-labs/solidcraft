@@ -1245,7 +1245,9 @@ mod tests {
     /// `Thicken { d1: 0, d2: d }`, sheet for sheet (each face's two sheets at `max(0, d)` and
     /// `min(0, d)`, in the same order), so the joined offset at one distance is what it was. Each
     /// face's own distance gives its sheets its own; a list of another length, a 0 or two signs
-    /// are refused, and the side is the sign every distance has.
+    /// are refused, and the side is the sign every distance has. A body with no faces, and a
+    /// per-face thicken missing a face, are refused as the caller's input, the latter naming
+    /// the face.
     #[test]
     fn a_distance_per_face_is_the_one_sided_thicken_of_each_face() {
         use super::super::mitres::sheets::build_offset_sheets;
@@ -1333,5 +1335,35 @@ mod tests {
         mixed[0] = 0.0;
         assert!(unfit(SheetDistances::of(&block, &mixed), faces.len()));
         assert!(unfit(SheetDistances::of(&block, &[]), 0));
+
+        // the caller's other input that does not fit, each named and invalid input, never a
+        // defect (tangency-labs/solidcraft#35565 review): a body with no faces (with one
+        // distance or none), and a per-face thicken that lists no distance for a face of the
+        // body (the last face left out), which names that face
+        let refused = |e: Option<SolidError>, want: OffsetFailure, entity: Option<EntityRef>| {
+            let e = e.expect("refused");
+            assert_eq!(e.offset_failure(), Some(&want), "{e}");
+            assert_eq!(
+                e.kind(),
+                solidcore_kernel::error::ErrorKind::InvalidInput,
+                "{e}"
+            );
+            assert!(!e.is_defect(), "{e}");
+            assert_eq!(e.entity(), entity, "{e}");
+        };
+        for given in [&[1.0][..], &[][..]] {
+            let e = SheetDistances::of(&Brep::new(), given).err();
+            refused(e, OffsetFailure::SheetWithoutFaces, None);
+        }
+        let last = *faces.last().unwrap();
+        let mut to: BTreeMap<FaceId, f64> = faces.iter().map(|f| (*f, 1.0)).collect();
+        to.remove(&last);
+        let spec = OffsetSpec::ThickenEach { to };
+        let e = build_offset_sheets(&k, &mut block, &spec, &MitreOptions::default()).err();
+        refused(
+            e,
+            OffsetFailure::SheetFaceWithoutDistance { face: last },
+            Some(EntityRef::Face(last)),
+        );
     }
 }

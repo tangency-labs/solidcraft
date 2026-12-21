@@ -189,9 +189,7 @@ fn face_displacements(
         OffsetSpec::ThickenEach { to } => {
             for &f in faces {
                 let d = to.get(&f).copied().ok_or_else(|| {
-                    failed(OffsetFailure::Defect {
-                        why: "a per-face thicken lists no displacement for a face of the body",
-                    })
+                    super::invalid_input(OffsetFailure::SheetFaceWithoutDistance { face: f })
                 })?;
                 if !d.is_finite() {
                     return Err(failed(OffsetFailure::DistanceUnresolved {

@@ -6051,7 +6051,8 @@ mod tests {
     /// one value: changing either moves face 1 and keeps them equal ([2, 4] → 460; `Distance` 5
     /// → [5, 4], 490; first face distance 1 → [1, 4], 450); the second moves face 2 alone ([1, 6],
     /// 470). Both in one change agree (3: [3, 6], 490) or are refused. A `timeline.edit` of the
-    /// list alone takes `distance` with it ([5, 6]: 510); one naming both must agree.
+    /// list alone takes `distance` with it ([5, 6]: 510); one naming both must agree. A parameter
+    /// import naming both takes one value (4: [4, 6], 500) and refuses two in either row order.
     #[test]
     fn offset_surface_distances_per_face_follow_their_parameters() {
         let mut s = Session::default();
@@ -6099,6 +6100,17 @@ mod tests {
         assert!(err.contains("`distance` is the first of `face_distances`"), "{err}");
         run(&mut s, "timeline.edit", json!({"feature": "Off", "set": {"distance": 2, "face_distances": [2, 6]}}));
         at(&s, 2.0, 6.0);
+
+        // an import naming both: one value is taken ([4, 6]), two are refused whichever row comes
+        // first, the design left as it was
+        let rows = |a: (&str, &str), b: (&str, &str)| json!([{"name": a.0, "expression": a.1}, {"name": b.0, "expression": b.1}]).to_string();
+        run(&mut s, "parameters.import", json!({"text": rows((distance.as_str(), "4 mm"), (first.as_str(), "4 mm"))}));
+        at(&s, 4.0, 6.0);
+        for text in [rows((distance.as_str(), "1 mm"), (first.as_str(), "7 mm")), rows((first.as_str(), "7 mm"), (distance.as_str(), "1 mm"))] {
+            let err = s.execute("parameters.import", &json!({"text": text})).unwrap_err().to_string();
+            assert!(err.contains("are one distance of `Off`"), "{text}: {err}");
+            at(&s, 4.0, 6.0);
+        }
     }
 
     /// A positive Offset Surface distance goes outward from the solid on a mirrored body too

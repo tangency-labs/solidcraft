@@ -156,9 +156,12 @@ impl SheetDistances {
     /// [`OffsetFailure::SheetDistancesUnfit`] (invalid input) for a list neither one long nor
     /// one per face, or for distances not all non-zero and of one sign (the caller's
     /// precondition: such faces are not joined as one sheet);
-    /// [`OffsetFailure::Defect`] for a body with no faces.
+    /// [`OffsetFailure::SheetWithoutFaces`] (invalid input) for a body with no faces.
     pub fn of(brep: &Brep, distances: &[f64]) -> Result<Self> {
         let faces = bp1::faces(brep, None)?;
+        if faces.is_empty() {
+            return Err(invalid_input(OffsetFailure::SheetWithoutFaces));
+        }
         let each = |i: usize| match distances {
             [one] => Some(*one),
             _ if distances.len() == faces.len() => distances.get(i).copied(),
@@ -181,11 +184,6 @@ impl SheetDistances {
                 side = d;
             }
             to.insert(*f, d);
-        }
-        if to.is_empty() {
-            return Err(failed(OffsetFailure::Defect {
-                why: "a joined sheet offset of a body with no faces",
-            }));
         }
         Ok(Self { to, side })
     }
@@ -466,7 +464,13 @@ fn failed(reason: OffsetFailure) -> SolidError {
 /// [`OffsetFailure::SheetDistancesUnfit`]: the caller's distances for a joined sheet offset,
 /// invalid input under its own status.
 fn unfit(faces: usize, given: usize) -> SolidError {
-    Failure::new(OP, OffsetFailure::SheetDistancesUnfit { faces, given }).into_error()
+    invalid_input(OffsetFailure::SheetDistancesUnfit { faces, given })
+}
+
+/// The caller's input to a joined sheet offset refused as `reason` (#34044), under the
+/// cause's own status (`SM_ERR_INVALID_INPUT` for the joined offset's invalid-input causes).
+fn invalid_input(reason: OffsetFailure) -> SolidError {
+    Failure::new(OP, reason).into_error()
 }
 
 /// Extends exact analytic [`CurveKind::Line`] segments by `reach` at both ends and promotes
