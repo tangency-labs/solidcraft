@@ -2430,7 +2430,6 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             stitch,
             extend,
         } => {
-            let faces = |pts: &mut dyn Iterator<Item = &Position>| -> Vec<Sel> { pts.filter_map(|p| crate::dialogs::face_sel(s, p.0)).collect() };
             // The frame the trimmed sheet is shown in, with the moves not captured yet: Surface
             // Trim saves its fixed plane and its points to keep in the sheet's own frame (#32940),
             // and `surface.trim` takes what the dialog sends back out of this frame again.
@@ -2438,6 +2437,14 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 let frames = s.placed_document().body_frames_with_source(&s.model.state());
                 let sheet = frames.iter().find(|(world, ..)| world == body).or_else(|| frames.iter().find(|(_, source, ..)| source == body));
                 sheet.map_or(*frame, |(.., m)| *m)
+            };
+            // The points to keep, of the trimmed sheet and of a mutual trim's other sheets, are
+            // saved in the trimmed sheet's frame: they are looked up where that frame shows them,
+            // a move not captured yet included. Placed by each body's saved frame instead, a point
+            // on a sheet a pending move took off its own plane would miss it.
+            let shown_faces = |pts: &mut dyn Iterator<Item = &Position>| -> Vec<Sel> {
+                let placed = sheet_frame();
+                pts.filter_map(|p| crate::dialogs::face_sel_shown(s, solidcraft_engine::doc::apply_point(&placed, p.0))).collect()
             };
             // A trim of three or more surfaces (#34049): the dialog shows the first other surface;
             // the rest, with what to keep of each, are kept and sent back with it, where they are
@@ -2499,9 +2506,9 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 vec![
                     vec![Sel::Body { name: body.to_string() }],
                     tools,
-                    faces(&mut std::iter::once(keep).chain(keep_more)),
+                    shown_faces(&mut std::iter::once(keep).chain(keep_more)),
                     with.iter().map(|n| Sel::Body { name: n.to_string() }).collect(),
-                    faces(&mut keep_with.iter()),
+                    shown_faces(&mut keep_with.iter()),
                 ],
             )
         }
