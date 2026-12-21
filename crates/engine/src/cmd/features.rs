@@ -4716,7 +4716,47 @@ fn finger_joint(s: &mut Session, p: &Value) -> Result<Value> {
     add_feature(s, p, FeatureKind::FingerJoint { bodies: bodies.into_iter().map(BodyName).collect(), count, clearance, inverted, edge_offset })
 }
 
+/// `solid.move`. Welded parts move as one (#24180): a move of bodies that are not copied takes
+/// every body welded to them along, in the same feature, and its reply's `note` names them.
 fn move_bodies(s: &mut Session, p: &Value) -> Result<Value> {
+    let Some((p, note)) = with_welded(s, p, "moved") else { return move_bodies_as_given(s, p) };
+    let mut reply = move_bodies_as_given(s, &p)?;
+    add_note(&mut reply, &note);
+    Ok(reply)
+}
+
+/// `p` (a `solid.move` or `solid.align`) with the bodies welded to its `bodies` added, and the
+/// note that says so (`done`: what happened to them); none when it copies or nothing is welded
+/// to them. Only bodies of the model as shown are added: a weld's lost part is not.
+pub(crate) fn with_welded(s: &Session, p: &Value, done: &str) -> Option<(Value, String)> {
+    if s.doc.welds.is_empty() || p.get("copy").and_then(Value::as_bool) == Some(true) {
+        return None;
+    }
+    let bodies: Vec<String> = p.get("bodies")?.as_array()?.iter().filter_map(Value::as_str).map(str::to_owned).collect();
+    let world = s.world_state().ok()?;
+    let welded: Vec<(String, u64)> = s.doc.welded_to(&bodies).into_iter().filter(|(b, _)| world.body(b).is_some()).collect();
+    if welded.is_empty() {
+        return None;
+    }
+    let mut p = p.clone();
+    let list = p.get_mut("bodies")?.as_array_mut()?;
+    list.extend(welded.iter().map(|(b, _)| Value::from(b.as_str())));
+    let weld = |id: u64| s.doc.welds.iter().find(|w| w.id == id).map(|w| w.name()).unwrap_or_default();
+    let named: Vec<String> = welded.iter().map(|(b, id)| format!("`{b}` ({})", weld(*id))).collect();
+    Some((p, format!("welded parts {done} with them, as one: {}", named.join(", "))))
+}
+
+/// Adds `note` to a feature reply's `note`, after any it has.
+pub(super) fn add_note(reply: &mut Value, note: &str) {
+    let Some(out) = reply.as_object_mut() else { return };
+    let note = match out.get("note").and_then(Value::as_str) {
+        Some(had) if !had.is_empty() => format!("{had}; {note}"),
+        _ => note.to_owned(),
+    };
+    out.insert("note".into(), Value::from(note));
+}
+
+fn move_bodies_as_given(s: &mut Session, p: &Value) -> Result<Value> {
     let normalized = move_matrix_params(p)?;
     let p = normalized.as_ref().unwrap_or(p);
     let cmd = "solid.move";
