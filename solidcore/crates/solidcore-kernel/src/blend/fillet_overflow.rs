@@ -444,8 +444,8 @@ impl ContinuedWall {
 }
 
 /// Measures the angular sector covered by a cone or cylinder face over its UV domain `domain`.
-/// Returns `None` if the face wraps a full `2π` revolution (within `1e-4` rad) or if its radial
-/// basis is degenerate.
+/// Returns `None` if the face wraps a full `2π` revolution (within [`EFF_ZERO`] rad) or if its
+/// radial basis is degenerate.
 fn cone_angular_sector(
     k: &Kernel,
     surface: &Surface,
@@ -522,7 +522,7 @@ fn cone_angular_sector(
         return Ok(None);
     };
     let span = max_angle - min_angle;
-    if !(span.is_finite() && span > EFF_ZERO) || span >= core::f64::consts::TAU - 1e-4 {
+    if !(span.is_finite() && span > EFF_ZERO) || span >= core::f64::consts::TAU - EFF_ZERO {
         return Ok(None);
     }
     Ok(Some(ConeSector {
@@ -2891,7 +2891,71 @@ mod tests {
             .filter_map(|f| ContinuedWall::of(&kernel, &full, f).ok().flatten())
             .find(|w| matches!(w, ContinuedWall::Cone { .. }))
             .expect("full cylindrical wall");
+        assert!(matches!(
+            full_wall,
+            ContinuedWall::Cone { sector: None, .. }
+        ));
         assert!(full_wall.is_beyond(Point3::new(9.0, -2.0, 5.0), tol));
+
+        // Large-radius near-full sector (R = 1000, span = TAU - 5e-5 rad -> ~0.05 mm arc gap):
+        // must retain its angular sector so the resolvable gap midpoint is excluded at tol = 1e-4.
+        let full_large = crate::primitive::api_primitives::create_cylinder(
+            &mut kernel,
+            Point3::ZERO,
+            1000.0,
+            10.0,
+        )?;
+        let cyl_face = full_large
+            .faces()
+            .ids()
+            .find(|&f| {
+                matches!(
+                    ContinuedWall::of(&kernel, &full_large, f).ok().flatten(),
+                    Some(ContinuedWall::Cone { .. })
+                )
+            })
+            .expect("large full cylindrical face");
+        let surface = face::p2::surface(&full_large, cyl_face)?.expect("cylinder surface");
+        let full_dom = face::p2::uv_domain(&full_large, cyl_face)?;
+        let gap_rad = 5.0e-5_f64;
+        let keep_frac = 1.0 - gap_rad / core::f64::consts::TAU;
+        // Trim the angular parameter (whichever of u/v varies radially) to TAU - 5e-5 rad.
+        let p_u0 = surface.evaluate_point(&kernel, full_dom.evaluate(0.0, 0.5))?;
+        let p_u1 = surface.evaluate_point(&kernel, full_dom.evaluate(0.25, 0.5))?;
+        let u_is_angle = crate::math::det::hypot(p_u1.x - p_u0.x, p_u1.y - p_u0.y) > 1.0;
+        let mut trimmed_dom = full_dom;
+        if u_is_angle {
+            trimmed_dom.max.x = full_dom.min.x + (full_dom.max.x - full_dom.min.x) * keep_frac;
+        } else {
+            trimmed_dom.max.y = full_dom.min.y + (full_dom.max.y - full_dom.min.y) * keep_frac;
+        }
+        let p_mid = surface.evaluate_point(&kernel, trimmed_dom.evaluate(0.5, 0.5))?;
+        let mid_radial = Vec3::new(p_mid.x, p_mid.y, 0.0);
+        let sector = cone_angular_sector(
+            &kernel,
+            surface,
+            &trimmed_dom,
+            Point3::ZERO,
+            Vec3::Z,
+            mid_radial,
+        )?
+        .expect("near-full sector at R=1000 with 5e-5 rad gap must stay bounded");
+        let near_full_wall = ContinuedWall::Cone {
+            origin: Point3::ZERO,
+            axis: Vec3::Z,
+            radius: 1000.0,
+            tan_angle: 0.0,
+            material_inside: true,
+            sector: Some(sector),
+        };
+        // Opposite the UV midpoint lies the midpoint of the omitted 5e-5 rad gap (~0.025 mm from
+        // either boundary), which must be excluded at tol = 1e-4.
+        let opp_dir = -sector.ref_dir;
+        let gap_probe = Point3::ZERO + opp_dir * 1001.0 + Vec3::Z * 5.0;
+        let in_probe = Point3::ZERO + sector.ref_dir * 1001.0 + Vec3::Z * 5.0;
+        assert!(!near_full_wall.in_angular_sector(gap_probe, tol));
+        assert!(!near_full_wall.is_beyond(gap_probe, tol));
+        assert!(near_full_wall.is_beyond(in_probe, tol));
         Ok(())
     }
 }
