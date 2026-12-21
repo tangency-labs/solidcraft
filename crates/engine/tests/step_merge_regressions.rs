@@ -80,3 +80,30 @@ fn shelled_thin_wide_tube_keeps_its_volume() {
         assert!((a.area - b.area).abs() < 1e-3 * a.area, "{turn} deg area {} -> {}", a.area, b.area);
     }
 }
+
+/// `step-folded-spline-offset-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI after
+/// importing a STEP `OFFSET_SURFACE` of a parabolic B-spline arch (`R = 2.0`) offset past its
+/// curvature (`d = -2.5`), which 0.69.0 imported as a folded 1-face sheet `P` (`1.13556 mm²`,
+/// #33611). Opened now, the exchange pending version re-imports the embedded STEP blob, refuses
+/// the folded offset, reports `P came out differently` while keeping the saved body, and records
+/// the fold refusal on the import feature.
+#[test]
+fn a_folded_spline_offset_step_saved_by_0_69_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/step-folded-spline-offset-0.69.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    opened.execute("doc.open", &json!({"path": path})).unwrap();
+    let area = |s: &Session| {
+        let body = &s.model.state().bodies[0].body;
+        measure(body).unwrap().area
+    };
+    let saved = area(&opened);
+    assert!((saved - 1.1355609533725548).abs() < 1e-5, "shown as 0.69.0 saved it at first: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("P came out differently"), "{said}");
+    assert_eq!(opened.model.state().bodies.len(), 1, "kept as saved");
+    assert!((area(&opened) - saved).abs() < 1e-6, "kept area matches saved");
+    let import_id = opened.doc.features.iter().find(|f| f.name == "P").unwrap().id;
+    let err = opened.model.result(import_id).and_then(|r| r.error.as_deref()).unwrap_or("");
+    assert!(err.contains("fold") || err.contains("curvature"), "expected fold refusal on re-import, got: {err:?}");
+}

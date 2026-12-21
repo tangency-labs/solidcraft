@@ -10428,6 +10428,21 @@ fn issue_33611_offset_of_spline_past_curvature_is_refused() {
         let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
         let err_trimmed_sharp = swept::map_surface(&s, &swept::Extent::default(), TOL, false).unwrap_err();
         assert!(err_trimmed_sharp.contains("fold") || err_trimmed_sharp.contains("curvature"), "trimmed sharp bend: {err_trimmed_sharp}");
+
+        // Two-point Extent along one u line inside the gentle span (as `curve_from_faces` passes
+        // for an iso-parametric edge): the inverted UV box is flat in u, so the region is unknown
+        // and the import keeps main's certified-offset path rather than checking the whole spline.
+        let bare = format!("{header}{two_bend}#10=OFFSET_SURFACE('',#11,{},.F.);\n", real(d_mid));
+        let exch = parse(&bare);
+        let s = crate::read::Reader::new(&exch, crate::read::Units::default()).surface(10).unwrap();
+        let flat_ext = swept::Extent {
+            points: vec![v3(s.point(0.5, 0.1).unwrap()), v3(s.point(0.5, 0.9).unwrap())],
+            seam: Vec::new(),
+            walks: Vec::new(),
+            curves: Vec::new(),
+        };
+        let mapped = swept::map_surface(&s, &flat_ext, TOL, false).unwrap().0;
+        assert!(matches!(mapped, BSurface::Spline { .. } | BSurface::RationalSpline { .. }), "flat u-line extent: {mapped:?}");
     }
 }
 
