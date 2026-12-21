@@ -777,7 +777,11 @@ fn inward_face_joins_preserve_the_existing_box() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.extrude", json!({"distance": 10, "body_name": "Body1"}));
     run(&mut s, "solid.extrude", json!({"distance": -1, "operation": "join", "faces": [[3, 3, 10], [3, -10, 5], [-10, 3, 5]], "face_body": "Body1"}));
-    assert!(s.model.results.iter().all(|r| r.error.is_none() && r.warning.is_none()));
+    assert!(s.model.results.iter().all(|r| r.error.is_none()));
+    // Each slab adds nothing, and its join says so instead of passing in silence.
+    let said: Vec<_> = s.model.results.iter().filter_map(|r| r.warning.as_deref()).collect();
+    let note = "the join adds no material: what it builds lies inside `Body1` already; check where its profile lies, the direction and the distance";
+    assert_eq!(said, [note; 3]);
     let state = s.model.state();
     assert_eq!(state.bodies.len(), 1);
     let body = &state.body("Body1").unwrap().body;
