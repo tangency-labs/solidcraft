@@ -30,9 +30,9 @@ use std::f64::consts::{FRAC_PI_2, PI, TAU};
 use solidcore_ops::sweep::{
     arcs_on_one_circle, curve_sweep, curves_meet, extrude, face_section, join_arcs,
     join_profile_arcs, loft, loft_sheet, loft_to_point, loft_to_point_tangent,
-    loft_to_point_through, planar_faces, project_curves, revolve, screw_sweep, sweep_placed,
-    sweep_stations, Affine, CornerRefusal, Curve, DraftCorner, Ends, Join, PathCheck, SweepFrame,
-    SweepRoute, Verdict,
+    loft_to_point_through, planar_faces, project_curves, project_curves_past_face, revolve,
+    screw_sweep, sweep_placed, sweep_stations, Affine, CornerRefusal, Curve, DraftCorner, Ends,
+    Join, PathCheck, SweepFrame, SweepRoute, Verdict,
 };
 use solidcore_ops::sweep::{
     loft_end_frames, loft_leaving, loft_sheet_with_ends, loft_with_ends, screw_sweep_faces_with,
@@ -2116,6 +2116,182 @@ fn a_segment_projects_onto_a_box_s_record_face_at_its_index() {
         Err(Error::Argument),
         "a direction of no length"
     );
+}
+
+/// The control points of a NURBS curve, made cartesian (the record keeps them weighted).
+fn cartesian(c: &Curve) -> Vec<[f64; 3]> {
+    let Curve::Nurbs { points, .. } = c else {
+        panic!("expected a NURBS curve, got {c:?}")
+    };
+    points
+        .iter()
+        .map(|p| [p[0] / p[3], p[1] / p[3], p[2] / p[3]])
+        .collect()
+}
+
+/// The ends of a clamped NURBS curve: its first and last control points.
+fn curve_ends(c: &Curve) -> [[f64; 3]; 2] {
+    let p = cartesian(c);
+    [p[0], p[p.len() - 1]]
+}
+
+/// The z range of a clamped NURBS curve's ends, lower first.
+fn ends_z(c: &Curve) -> [f64; 2] {
+    let [a, b] = curve_ends(c);
+    [a[2].min(b[2]), a[2].max(b[2])]
+}
+
+/// The round wall of radius 20 about z from z = 0 to 50 (a sheet, face 0), revolved through
+/// `angle` from +x toward +y.
+fn round_wall(angle: f64) -> (Body, solidcore_convert::brep::Order) {
+    let b = revolve(
+        &[line([20.0, 0.0, 0.0], [20.0, 0.0, 50.0])],
+        [0.0; 3],
+        Z,
+        angle,
+        false,
+    )
+    .unwrap();
+    let (_, order) = b.to_record().unwrap();
+    (b, order)
+}
+
+/// A line at x = 0, y = 40 from z = 40 up to z = 60 projected along -y onto a round wall of
+/// radius 20 up to z = 50 meets the wall where x² + y² = 400 with x = 0: y = 20 in front (and
+/// y = -20 behind). On the face it stops at the wall's top edge, z = 50; continued on the wall's
+/// cylinder it runs on to the line's own end, z = 60, along the generator x = 0, y = 20, and is
+/// not cut. The piece behind is continued the same way, at y = -20 (the near side is the
+/// caller's to judge).
+#[test]
+fn a_line_past_a_round_wall_s_top_goes_on_along_its_cylinder() {
+    let (b, order) = round_wall(TAU);
+    let seg = [line([0.0, 40.0, 40.0], [0.0, 40.0, 60.0])];
+    let pieces = project_curves_past_face(&b, &order, 0, &seg, [0.0, -1.0, 0.0], 1e-6).unwrap();
+    assert_eq!(pieces.len(), 2, "in front and behind: {pieces:?}");
+    for side in [20.0, -20.0] {
+        let p = pieces
+            .iter()
+            .find(|p| (curve_ends(&p.on_face[0].0)[0][1] - side).abs() < 1e-6)
+            .unwrap_or_else(|| panic!("no piece at y = {side}: {pieces:?}"));
+        assert_eq!(p.on_face.len(), 1);
+        let on = ends_z(&p.on_face[0].0);
+        assert!(
+            (on[0] - 40.0).abs() < 1e-6 && (on[1] - 50.0).abs() < 1e-6,
+            "on the face: {on:?}"
+        );
+        let whole = &p.whole.as_ref().expect("continued").0;
+        let z = ends_z(whole);
+        assert!(
+            (z[0] - 40.0).abs() < 1e-6 && (z[1] - 60.0).abs() < 1e-6,
+            "continued: {z:?}"
+        );
+        for q in cartesian(whole) {
+            assert!(
+                q[0].abs() < 1e-6 && (q[1] - side).abs() < 1e-6,
+                "on the generator: {q:?}"
+            );
+        }
+        assert!(!p.cut, "it reaches the line's end");
+    }
+    // a line wholly on the face is continued to the same ends
+    let seg = [line([0.0, 40.0, 10.0], [0.0, 40.0, 30.0])];
+    let pieces = project_curves_past_face(&b, &order, 0, &seg, [0.0, -1.0, 0.0], 1e-6).unwrap();
+    for p in &pieces {
+        let z = ends_z(&p.whole.as_ref().expect("continued").0);
+        assert!(
+            (z[0] - 10.0).abs() < 1e-6 && (z[1] - 30.0).abs() < 1e-6,
+            "{z:?}"
+        );
+        assert!(!p.cut);
+    }
+    // what the projection onto the face alone refuses, this refuses too
+    assert_eq!(
+        project_curves_past_face(&b, &order, 1, &seg, [0.0, -1.0, 0.0], 1e-6),
+        Err(Error::Argument),
+        "an index past the faces"
+    );
+    assert_eq!(
+        project_curves_past_face(&b, &order, 0, &seg, [0.0; 3], 1e-6),
+        Err(Error::Argument),
+        "a direction of no length"
+    );
+}
+
+/// A line at y = 40, z = 25 from x = -30 to 30 projected along -y onto the half wall of radius
+/// 20 on the +y side meets it in the half circle x² + y² = 400, y >= 0, at z = 25. Its ends,
+/// (±20, 0, 25), are where the wall turns away seen along y (its outline): continued on the
+/// cylinder past them, the projection would turn back onto the far side, so it stops there,
+/// at a fold and not cut, though the line runs on to x = ±30.
+///
+/// A fold is found to its conditioning only: the curves are within ε = 1e-6 of the true
+/// projection, and near the outline a move ε square to the wall moves the grazing point
+/// √(2Rε) = √(4e-5) ≈ 6.3e-3 round the circle (R = 20). So each end is within 6.4e-3 of y = 0,
+/// and, as y²/(2R) ≤ 1e-6, within 1e-6 of x = ±20.
+#[test]
+fn a_projection_past_a_round_wall_s_edge_stops_where_the_wall_turns_away() {
+    let (b, order) = round_wall(PI);
+    let seg = [line([-30.0, 40.0, 25.0], [30.0, 40.0, 25.0])];
+    let pieces = project_curves_past_face(&b, &order, 0, &seg, [0.0, -1.0, 0.0], 1e-6).unwrap();
+    assert_eq!(pieces.len(), 1, "{pieces:?}");
+    let p = &pieces[0];
+    let whole = &p.whole.as_ref().expect("continued").0;
+    let mut xs: Vec<f64> = curve_ends(whole)
+        .iter()
+        .map(|q| {
+            assert!(
+                q[1].abs() < 6.4e-3 && (q[2] - 25.0).abs() < 1e-6,
+                "an end at the outline: {q:?}"
+            );
+            q[0]
+        })
+        .collect();
+    xs.sort_by(f64::total_cmp);
+    assert!(
+        (xs[0] + 20.0).abs() < 1e-6 && (xs[1] - 20.0).abs() < 1e-6,
+        "{xs:?}"
+    );
+    assert!(!p.cut, "a fold is no cut");
+}
+
+/// A line at x = 0, y = 40 from z = 5 up to z = 30 projected along -y onto the cone wall from
+/// radius 20 at z = 0 to radius 10 at z = 10 (apex at z = 20) meets it where y = 20 - z. Past the
+/// wall's top it goes on along the cone, but a cone is never continued past its apex: it stops
+/// there, short of the line's end, and is cut.
+#[test]
+fn a_projection_past_a_cone_s_edge_is_cut_at_its_apex() {
+    let b = revolve(
+        &[line([20.0, 0.0, 0.0], [10.0, 0.0, 10.0])],
+        [0.0; 3],
+        Z,
+        TAU,
+        false,
+    )
+    .unwrap();
+    let (_, order) = b.to_record().unwrap();
+    let seg = [line([0.0, 40.0, 5.0], [0.0, 40.0, 30.0])];
+    let pieces = project_curves_past_face(&b, &order, 0, &seg, [0.0, -1.0, 0.0], 1e-6).unwrap();
+    let p = pieces
+        .iter()
+        .find(|p| curve_ends(&p.on_face[0].0)[0][1] > 0.0)
+        .unwrap_or_else(|| panic!("no piece in front: {pieces:?}"));
+    let on = ends_z(&p.on_face[0].0);
+    assert!(
+        (on[0] - 5.0).abs() < 1e-6 && (on[1] - 10.0).abs() < 1e-6,
+        "on the face: {on:?}"
+    );
+    let whole = &p.whole.as_ref().expect("continued").0;
+    let z = ends_z(whole);
+    assert!(
+        (z[0] - 5.0).abs() < 1e-6 && z[1] > 10.0 + 1e-3 && z[1] <= 20.0 + 1e-6,
+        "{z:?}"
+    );
+    for q in cartesian(whole) {
+        assert!(
+            q[0].abs() < 1e-6 && (q[1] - (20.0 - q[2])).abs() < 1e-6,
+            "on the cone: {q:?}"
+        );
+    }
+    assert!(p.cut, "short of the line's end at z = 30");
 }
 
 /// The x range of record face `face`'s corners.

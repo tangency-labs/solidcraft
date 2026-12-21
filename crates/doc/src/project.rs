@@ -248,6 +248,9 @@ pub struct Resolved {
     /// one for edges. The link records them ([`Link::curve_edges`]) and is matched by them when
     /// it is read again (#18711).
     pub edge_names: Vec<String>,
+    /// A projection onto a face continued past the face's edge stopped short of the curve's end
+    /// where the face's surface could not be continued further. Computed metadata only.
+    pub cut_at_edge: bool,
 }
 
 impl Default for Resolved {
@@ -263,6 +266,7 @@ impl Default for Resolved {
             edge_index: None,
             vertex_index: None,
             edge_names: Vec::new(),
+            cut_at_edge: false,
         }
     }
 }
@@ -1025,6 +1029,7 @@ fn resolve_uncached(
     let mut edge_index = None;
     let mut vertex_index = None;
     let mut edge_names = Vec::new();
+    let mut cut_at_edge = false;
     let mut source = src.clone();
     let mut wires: Vec<Vec<Vec3>> = Vec::new();
     let mut exact: Vec<Vec<WireCurve>> = Vec::new();
@@ -1204,7 +1209,7 @@ fn resolve_uncached(
                 return Err(lost(&format!("sketch curve {curve}")));
             }
         }
-        LinkSource::OnSurface { sketch, curve, body, at, direction } => {
+        LinkSource::OnSurface { sketch, curve, body, at, direction, past_edge } => {
             let ss = st.sketch(*sketch).ok_or_else(|| lost(&format!("sketch {sketch}")))?;
             let ci = ss.sketch.curve_index(curve).ok_or_else(|| lost(&format!("sketch curve {curve}")))?;
             let pts: Vec<Vec3> = ss.sketch.polyline(ci).iter().map(|p| ss.plane.to_world(*p)).collect();
@@ -1215,7 +1220,7 @@ fn resolve_uncached(
                 return Err(lost("the face"));
             }
             let name = st.bodies.get(bi).map(|b| b.name.clone()).unwrap_or_else(|| body.clone());
-            source = LinkSource::OnSurface { sketch: *sketch, curve: curve.clone(), body: name, at: q, direction: *direction };
+            source = LinkSource::OnSurface { sketch: *sketch, curve: curve.clone(), body: name, at: q, direction: *direction, past_edge: *past_edge };
             // Along the normal of the sketch holding the link, or of the curve's own sketch.
             let along = match direction {
                 SurfaceDirection::Sketch => plane.normal(),
@@ -1225,7 +1230,7 @@ fn resolve_uncached(
                 // A solid's face: SMLib's projection of the sketch curve itself.
                 Some(target) => {
                     let segs = ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci));
-                    (wires, exact) = projected_wires(target, f, q, ss, &segs, along, size)?;
+                    (wires, exact, cut_at_edge) = projected_wires(target, f, q, ss, &segs, along, size, *past_edge)?;
                 }
                 // A mesh body has only its triangles: the curve projected onto them.
                 None => {
@@ -1397,6 +1402,7 @@ fn resolve_uncached(
         edge_index,
         vertex_index,
         edge_names,
+        cut_at_edge,
     })
 }
 
@@ -1588,6 +1594,13 @@ fn edge_section(body: &crate::ModelBody, e: usize, plane: &Plane) -> Result<Edge
 /// the face) onto the face of `target` at `at` (face `face` of its mesh): SMLib's projection, the side of the face the
 /// projection meets first ([`first_hits`]), the pieces that meet end to end joined into one wire
 /// each, every wire its points (for display) and its exact curves.
+///
+/// With `past_edge` (#34823), each curve that runs past the face's edge is continued on the face's
+/// surface beyond it until the curve ends (`crate::kernel::project_past_face`): the pieces on the
+/// face are judged as without it, and where one is kept, the continuation that holds it stands for
+/// it. The last value says whether a continuation stopped short of its curve's end, where the
+/// surface could not be continued further (always false without `past_edge`).
+#[allow(clippy::too_many_arguments)]
 fn projected_wires(
     target: &crate::ModelBody,
     face: u32,
@@ -1596,16 +1609,37 @@ fn projected_wires(
     segs: &[Seg2],
     normal: Vec3,
     size: f64,
-) -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>)> {
+    past_edge: bool,
+) -> Result<(Vec<Vec<Vec3>>, Vec<Vec<WireCurve>>, bool)> {
     let from = segs.first().map(|s| ss.plane.to_world(s.start())).unwrap_or(at);
     let toward = if (at - from).dot(normal) < 0.0 { normal * -1.0 } else { normal };
-    let curves = crate::kernel::project_onto_face(&target.body, at, &ss.plane, segs, toward)?;
     // Each curve without the joints it runs through smoothly: the same curve on fewer control
     // points (the projection gives its rational pieces in Bézier form), the moves within rounding
     // of the body's size, as an intersection curve's pieces are.
     let tolerance = 1e-9 * size.max(1.0);
-    let curves = curves.into_iter().map(|(c, interval)| (crate::project3d::without_smooth_joints(&c, tolerance), interval)).collect();
-    joined_wires(first_hits(target, face, curves, toward, &ss.plane)?, size * 1e-6)
+    let smooth =
+        |(c, interval): (solidcraft_kernel::api::record::brep::Curve, [f64; 2])| (crate::project3d::without_smooth_joints(&c, tolerance), interval);
+    if !past_edge {
+        let curves = crate::kernel::project_onto_face(&target.body, at, &ss.plane, segs, toward)?;
+        let curves = curves.into_iter().map(&smooth).collect();
+        let (wires, exact) = joined_wires(first_hits(target, face, curves, toward, &ss.plane)?, size * 1e-6)?;
+        return Ok((wires, exact, false));
+    }
+    let mut curves = Vec::new();
+    let mut cut = false;
+    for piece in crate::kernel::project_past_face(&target.body, at, &ss.plane, segs, toward)? {
+        let kept = first_hits(target, face, piece.on_face.into_iter().map(&smooth).collect(), toward, &ss.plane)?;
+        if kept.is_empty() {
+            continue;
+        }
+        cut |= piece.cut;
+        match piece.whole {
+            Some(whole) => curves.push(smooth(whole)),
+            None => curves.extend(kept),
+        }
+    }
+    let (wires, exact) = joined_wires(curves, size * 1e-6)?;
+    Ok((wires, exact, cut))
 }
 
 /// Of the curves a parallel projection along `toward` made on a face of `target`, the ones the
@@ -2997,6 +3031,7 @@ pub fn resolve_face_indices(
         edge_index: None,
         vertex_index: None,
         edge_names,
+        cut_at_edge: false,
     };
     if let Some(lookup) = &lookup {
         cache_insert(lookup, resolved.clone());

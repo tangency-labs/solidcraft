@@ -164,7 +164,9 @@ pub enum LinkSource {
     ConstructionPlane { feature: u64 },
     /// A curve of a sketch projected onto a body face (through `at`): a 3D curve. It is projected
     /// along the normal of the sketch that holds the link, or along the normal of the curve's
-    /// own sketch (`direction`, #6994).
+    /// own sketch (`direction`, #6994). With `past_edge`, a curve that runs past the face's edge
+    /// goes on along the face's surface continued until the curve ends (#34823); without, it
+    /// stops at the edge.
     OnSurface {
         sketch: u64,
         curve: String,
@@ -172,6 +174,8 @@ pub enum LinkSource {
         at: Vec3,
         #[serde(default, skip_serializing_if = "SurfaceDirection::is_sketch")]
         direction: SurfaceDirection,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        past_edge: bool,
     },
     /// Where two bodies or faces (`Body` / `Face` sources) meet: 3D curves.
     Intersection { a: Box<LinkSource>, b: Box<LinkSource> },

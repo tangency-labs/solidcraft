@@ -1093,6 +1093,26 @@ pub fn project_onto_face(
     refused("project onto face")
 }
 
+/// One piece of a projection onto a face and its continuation past the face's edges, as the
+/// solidcore build's `PastFace`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PastFace {
+    /// The projection onto the face, cut at its edges.
+    pub on_face: Vec<(solidcraft_kernel_api::record::brep::Curve, [f64; 2])>,
+    /// Its continuation past the face's edges, where there is one.
+    pub whole: Option<(solidcraft_kernel_api::record::brep::Curve, [f64; 2])>,
+    /// The continuation stops short of the curve's end.
+    pub cut: bool,
+}
+
+/// [`project_onto_face`] with each piece continued past the face's edges.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn project_past_face(_body: &Body, _face_at: Vec3, _plane: &Plane, _segs: &[Seg2], _direction: Vec3) -> Result<Vec<PastFace>> {
+    refused("project past face")
+}
+
 /// A tool grown for a cut's clearance: the faces of the closed solid `b` (every face, or the
 /// faces at the points `faces`) moved `distance` along their outward normals (negative: in), the
 /// faces around them extended or trimmed to meet them. With `round`, each edge between two moved

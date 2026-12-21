@@ -187,6 +187,29 @@ pub fn project_onto_face(
     crate::smlib_sweeps::project_onto_face(body, face_at, plane, segs, direction)
 }
 
+/// One piece of a projection onto a face ([`project_past_face`]) and its continuation past the
+/// face's edges.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PastFace {
+    /// The projection onto the face, cut at its edges, as [`project_onto_face`] gives it.
+    pub on_face: Vec<(brep::Curve, [f64; 2])>,
+    /// The same projection continued past the face's edges on the face's surface extended,
+    /// holding every curve of [`PastFace::on_face`]; `None` where it cannot be continued.
+    pub whole: Option<(brep::Curve, [f64; 2])>,
+    /// The continuation stops short of the curve's end, where the surface's extension ends.
+    pub cut: bool,
+}
+
+/// [`project_onto_face`] with each piece on the face continued past the face's edges on the
+/// face's surface extended, untrimmed, until the curve ends or the projection turns round the
+/// surface's outline seen along `direction` (solidcore's `sweep::past_face`).
+pub fn project_past_face(body: &Body, face_at: Vec3, plane: &Plane, segs: &[solidcore_record::Seg2], direction: Vec3) -> Result<Vec<PastFace>> {
+    if !(face_at.is_finite() && direction.is_finite() && direction.len() > 1e-12) || segs.is_empty() || segs.len() > 4096 {
+        return Err(KernelError::Invalid("curve projection: a point, a direction and 1…4096 curves".into()));
+    }
+    crate::smlib_sweeps::project_past_face(body, face_at, plane, segs, direction)
+}
+
 /// The face `face` of `body` through `at` cut along `along` by the plane through `at` that holds
 /// the face's normal there (its exact normal from the record) and `along`: SMLib's section curves
 /// on that face, as record curves on their intervals.

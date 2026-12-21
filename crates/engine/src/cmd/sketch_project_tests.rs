@@ -3071,6 +3071,70 @@ fn project_to_surface_along_the_curves_sketch() {
     assert!(found[0].get("direction").is_none(), "{found:?}");
 }
 
+/// Project to Surface past the face's edge (#34823): a line at x = 0, y = 40 from z = 40 up to
+/// z = 60 projected along -y onto a cylinder of radius 20 up to z = 50 meets its wall where
+/// x² + y² = 400, x = 0: y = 20. Without `past_edge` it stops at the top edge, z = 50, as before;
+/// with it, it goes on along the cylinder to the line's end, z = 60, and is not cut. The far
+/// side's piece (y = -20) stays hidden behind the near wall. The design saves `past_edge` and
+/// reopens to the same curve; one made without it saves none.
+#[test]
+fn project_to_surface_past_the_face_s_edge_goes_on_along_its_surface() {
+    fn on_surface_links(v: &Value, out: &mut Vec<Value>) {
+        match v {
+            Value::Object(o) => {
+                if o.get("type").and_then(Value::as_str) == Some("on_surface") {
+                    out.push(v.clone());
+                }
+                o.values().for_each(|x| on_surface_links(x, out));
+            }
+            Value::Array(a) => a.iter().for_each(|x| on_surface_links(x, out)),
+            _ => {}
+        }
+    }
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 50}));
+    // On XZ the sketch's y runs along world -Z: this line is x = 0, z 40..60, at y = 40.
+    let src = run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 40}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[0, -40], [0, -60]], "ids": ["l"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    // SMLib makes projected curves to a millionth of the body's size; a few times that.
+    let tol = 4.0 * 70.0 * 1e-6;
+    let curves = json!([{"sketch": src, "curve": "l"}]);
+    for (past_edge, top) in [(false, 50.0), (true, 60.0)] {
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 60}));
+        let r = run(&mut s, "sketch.project_to_surface", json!({"curves": curves, "face": [0, 20, 20], "past_edge": past_edge}));
+        assert!(r.get("cut_at_edge").is_none(), "{r}");
+        let sketch = s.active_sketch.unwrap();
+        let check = |s: &Session| {
+            let st = s.model.state();
+            let sk = &st.sketch(sketch).unwrap().sketch;
+            assert_eq!(sk.wires.len(), 1, "past_edge {past_edge}");
+            let w = &sk.wires[0];
+            for p in &w.pts {
+                assert!(p.x.abs() < tol && (p.y - 20.0).abs() < tol, "past_edge {past_edge}: {p:?}");
+            }
+            let mut z = [w.pts.first().unwrap().z, w.pts.last().unwrap().z];
+            z.sort_by(f64::total_cmp);
+            assert!((z[0] - 40.0).abs() < tol && (z[1] - top).abs() < tol, "past_edge {past_edge}: {z:?}");
+        };
+        check(&s);
+        run(&mut s, "sketch.finish", json!({}));
+        let json = s.doc.to_json();
+        let saved: Value = serde_json::from_str(&json).unwrap();
+        let mut found = Vec::new();
+        on_surface_links(&saved, &mut found);
+        let last = found.last().unwrap();
+        assert_eq!(last.get("past_edge").and_then(Value::as_bool), past_edge.then_some(true), "{last}");
+        check(&Session::new(solidcraft_doc::Document::from_json(&json).unwrap()));
+    }
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 60}));
+    let error = s.execute("sketch.project_to_surface", &json!({"curves": curves, "face": [0, 20, 20], "past_edge": "yes"})).unwrap_err().to_string();
+    assert!(error.contains("past_edge"), "{error}");
+}
+
 /// Project to Surface from a sketch inside the body: a circle drawn on the XZ plane through the
 /// middle of a vertical cylinder lands on the side of the wall that was picked. The projecting
 /// lines cross the wall on both sides; the first hit is counted from the circle, not from outside

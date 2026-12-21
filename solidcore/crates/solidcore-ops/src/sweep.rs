@@ -59,6 +59,7 @@ use solidcore::sweep::api_surfaces::{
 };
 use solidcore::sweep::directed;
 use solidcore::sweep::extrude::{self as kextrude, Draft, ExtrudeTolerances};
+use solidcore::sweep::past_face;
 use solidcore::sweep::point_dome::dome_wall_net;
 use solidcore::sweep::screw;
 use solidcore::sweep::segments::{
@@ -4049,6 +4050,87 @@ pub fn project_curves(
                     Ok(x) => out.push(x),
                     Err(e) => return Ok(Err(e)),
                 }
+            }
+        }
+        Ok(if out.is_empty() {
+            Err(Error::Empty)
+        } else {
+            Ok(out)
+        })
+    })?
+}
+
+/// One piece of [`project_curves_past_face`]: the projection onto the face and its continuation
+/// past the face's edges.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PastFace {
+    /// The projection onto the face, cut at its edges (one or more pieces, as
+    /// [`project_curves`] gives them).
+    pub on_face: Vec<(Curve, [f64; 2])>,
+    /// The same projection continued past the face's edges on the face's surface extended,
+    /// holding every piece of [`PastFace::on_face`]; `None` where it could not be continued.
+    pub whole: Option<(Curve, [f64; 2])>,
+    /// It stops short of the source's end at a limit of the surface's extension (not at a
+    /// fold, where the surface turns away seen along the projection).
+    pub cut: bool,
+}
+
+/// [`project_curves`] with each piece on the face continued past the face's edges on the face's
+/// surface extended, untrimmed, until the curve ends or the projection reaches a fold
+/// (`solidcore::sweep::past_face`). A piece that cannot be continued is given as the face cuts
+/// it, never refused.
+///
+/// # Errors
+/// As [`project_curves`].
+pub fn project_curves_past_face(
+    body: &Body,
+    order: &Order,
+    face: usize,
+    curves: &[Curve],
+    direction: [f64; 3],
+    tolerance: f64,
+) -> Result<Vec<PastFace>> {
+    if !direction.iter().all(|x| x.is_finite()) || !tolerance_ok(tolerance) {
+        return Err(Error::Argument);
+    }
+    with_body("project_curves_past_face", body, |k, b| {
+        let given = parsed!(parse(k, curves));
+        let face = parsed!(face_of(b, order, face));
+        let mut out = Vec::new();
+        for c in &given.curves {
+            if !matches!(
+                c.kind(),
+                CurveKind::BSpline(_) | CurveKind::Line(_) | CurveKind::Ellipse(_)
+            ) {
+                return Ok(Err(Error::Argument));
+            }
+            let pieces = match past_face::project_past_face(k, b, face, c, v3(direction), tolerance)
+            {
+                Ok(p) => p,
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(SolidError::InvalidInput { operation, .. }) if operation == past_face::OP => {
+                    return Ok(Err(Error::Argument))
+                }
+                Err(e) => return Ok(Err(status(e))),
+            };
+            for p in pieces {
+                let mut on_face = Vec::with_capacity(p.on_face.len());
+                for m in &p.on_face {
+                    match put_curve(m)? {
+                        Ok(x) => on_face.push(x),
+                        Err(e) => return Ok(Err(e)),
+                    }
+                }
+                // a continuation the record cannot hold leaves the face's pieces
+                let whole = match p.whole.as_ref().map(put_curve).transpose()? {
+                    Some(Ok(x)) => Some(x),
+                    Some(Err(_)) | None => None,
+                };
+                out.push(PastFace {
+                    on_face,
+                    whole,
+                    cut: p.cut,
+                });
             }
         }
         Ok(if out.is_empty() {
