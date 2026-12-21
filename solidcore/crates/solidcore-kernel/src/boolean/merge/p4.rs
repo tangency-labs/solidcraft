@@ -3205,18 +3205,13 @@ fn delete_stale_caches(primary: &mut Brep) -> Result<()> {
     crate::topology::brep::p2::delete_stale_caches::<()>(primary, &mut BTreeMap::new())
 }
 
-/// A non-separating cone patch in the outside region is removable only when its
-/// interior lies in open void after omitting the patch. Imprinting has already
-/// split faces at boundary crossings, so this class applies to the whole patch.
-/// The exact trimmed-surface query checks the remaining boundary too: an on-face,
-/// edge or vertex answer is not proof of void on both sides. No offset is needed.
-fn void_sided_cone(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
-    use crate::surface::implicit::{AnalyticSupport, Implicit};
-    let cone = b.face(f)?.surface.as_ref().and_then(AnalyticSupport::of);
-    if !matches!(cone.map(|s| s.implicit()), Some(Implicit::Cone { tan_angle, .. }) if tan_angle != 0.0)
-    {
-        return Ok(false);
-    }
+/// A non-separating patch in the outside region (the infinite region on both sides) is
+/// removable only when its interior lies in open void after omitting the patch. Imprinting
+/// has already split faces at boundary crossings, so this class applies to the whole patch.
+/// The exact trimmed-surface query checks the remaining boundary too: an on-face, edge or
+/// vertex answer is not proof of void on both sides. No offset is needed. Neither proof
+/// reads the patch's surface kind: a cone (#2963) and a plane (#35742) are removed alike.
+fn void_sided_sheet(k: &mut Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
     let sides = face::face_side_regions(b, f)?;
     let Some(infinite) = b.infinite_region() else {
         return Ok(false);
@@ -3454,9 +3449,17 @@ fn editing_stages(
     }
     put_outer_shells_first(kernels, primary, operation)?;
     intersector.propagate_regions(kernels, primary, other, attributes, operation)?;
-    // #2963: remove only an extraneous cone sheet in an otherwise solid result.
-    // Region flags alone are provisional during extrusion and cannot prove this.
+    // #2963, #35742: remove only an extraneous sheet (the outside region on both sides,
+    // proved by an exact classification without it) in an otherwise solid result. Region
+    // flags alone are provisional during extrusion and cannot prove this. A union in which
+    // a solid leaked into the outside is left as it is: the faces of the leaked solid have
+    // the outside on both sides too, and the leak guard below refuses that result by them.
+    let mut leaked = false;
+    for leak in &leaks {
+        leaked |= !leak_stays_solid(primary, leak)?;
+    }
     if solid_operands
+        && !leaked
         && matches!(
             operation,
             BooleanOperation::Union | BooleanOperation::Difference | BooleanOperation::Intersection
@@ -3467,7 +3470,7 @@ fn editing_stages(
     {
         let mut sheets = Vec::new();
         for f in bp::faces(primary, None)? {
-            if ignored(void_sided_cone(kernels.primary, primary, f))? == Some(true) {
+            if ignored(void_sided_sheet(kernels.primary, primary, f))? == Some(true) {
                 sheets.push(f);
             }
         }

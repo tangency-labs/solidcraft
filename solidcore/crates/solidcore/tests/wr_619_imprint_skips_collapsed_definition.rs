@@ -588,4 +588,36 @@ mod issue_35136_corner_grazing_the_face_the_cut_ends_in {
             "{e:?}"
         );
     }
+
+    /// tangency-labs/solidcraft#35742: the 5.48e-6 case above with A a plane, at the default
+    /// tolerance. A crosses P at y = `YC - h / A_SLOPE`, about 0.159; the strip rule takes no
+    /// pair of them (P lies 7.9e-5 off A's plane at y = 0), and W and P are one pair as above.
+    /// The merge built the right solid but kept the tool's top above P, the A piece from its
+    /// crossing with P to C and the W strip from C on, as two faces with the outside on both
+    /// sides, hanging off the solid's edges: one solid, not manifold, returned as success. A
+    /// face with the outside on both sides whose interior lies in open void without it bounds
+    /// no solid of the regularized result and is removed, as a cone sheet is (#2963). So were
+    /// C 1e-5 above P and the tool run through the part.
+    #[test]
+    fn a_planar_cut_whose_corner_grazes_the_face_it_ends_in_leaves_no_sheet() {
+        for (what, h, x1) in [
+            ("C 5.48e-6 above P", 5.48e-6, TOOL_X1),
+            ("C 1e-5 above P", 1e-5, TOOL_X1),
+            (
+                "C 5.48e-6 above P, the tool through the part",
+                5.48e-6,
+                20.0,
+            ),
+        ] {
+            let (solids, manifold, failures, v) = cut_with(None, h, x1, false)
+                .unwrap_or_else(|e| panic!("{what}: the cut is refused: {e}"));
+            assert_eq!((solids, manifold, failures), (1, true, 0), "{what}");
+            let want = expected_volume(h, x1, false);
+            let b = bound(x1.min(PART_X));
+            assert!(
+                (v - want).abs() <= b,
+                "{what}: volume {v}, closed form {want} +- {b}"
+            );
+        }
+    }
 }
