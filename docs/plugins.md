@@ -1462,7 +1462,10 @@ Starting with SolidCraft 0.45.0, manifests may also declare:
   required and running host versions. Omit it to keep the existing behaviour with no minimum.
 - `optional_capabilities`: capabilities the plugin can do without. The host grants each requested
   capability whose version it supports and leaves unknown or incompatible optional capabilities unavailable.
-  Missing optional interface calls return the typed `unsupported` error, allowing a fallback.
+  Missing optional interface calls return the typed `unsupported` error only for interfaces mapped
+  by the host to that capability, allowing a fallback. Unknown capability names have no interface
+  mapping; their static imports remain unresolved and cannot load. Live screens still import only
+  `log` and `source`, including when optional capabilities are declared.
   Such calls must return a result with the `unsupported(string)` error variant. The install
   confirmation distinguishes supported optional grants from unavailable requests in plain words.
   Malformed requests still fail validation. Both capability lists accept `name@major.minor` or

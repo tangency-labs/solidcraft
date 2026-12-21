@@ -89,7 +89,12 @@ const MAX_EXPORT_CALLS: u64 = 1 << 20;
 
 /// Missing optional interfaces have no authority. Only the published typed error shape
 /// can be stubbed; arbitrary imports and signatures still fail component validation.
-fn link_optional<T: 'static>(linker: &mut Linker<T>, engine: &Engine, component: &Component, optional: &[String]) -> wasmtime::Result<()> {
+fn link_optional<H: PluginHost + 'static>(
+    linker: &mut Linker<State<H>>,
+    engine: &Engine,
+    component: &Component,
+    optional: &[String],
+) -> wasmtime::Result<()> {
     use wasmtime::component::{
         Val,
         types::{ComponentItem, Type},
@@ -104,29 +109,43 @@ fn link_optional<T: 'static>(linker: &mut Linker<T>, engine: &Engine, component:
             if !path.strip_prefix("craft:plugin/").or_else(|| path.strip_prefix("craft:host/")).is_some_and(|name| interfaces.contains(&name)) {
                 continue;
             }
-            let ComponentItem::ComponentInstance(instance) = item.ty else { continue };
-            let mut target = linker.instance(interface)?;
-            for (function, item) in instance.exports(engine) {
-                let ComponentItem::ComponentFunc(function_type) = item.ty else { continue };
-                let results: Vec<_> = function_type.results().collect();
-                let [Type::Result(result)] = results.as_slice() else {
-                    return Err(wasmtime::Error::msg("optional host calls must return a typed result"));
-                };
-                let Some(Type::Variant(error)) = result.err() else {
-                    return Err(wasmtime::Error::msg("optional host calls must return plugin-error"));
-                };
-                if !error.cases().any(|case| case.name == "unsupported" && matches!(case.ty, Some(Type::String))) {
-                    return Err(wasmtime::Error::msg("optional host calls must support the unsupported error"));
-                }
-                let reason = format!("{capability} is not supported by this app");
-                target.func_new(function, move |_, _, _, results| {
-                    let Some(output) = results.first_mut() else {
-                        return Err(wasmtime::Error::msg("optional host call has no result"));
-                    };
-                    *output = Val::Result(Err(Some(Box::new(Val::Variant("unsupported".into(), Some(Box::new(Val::String(reason.clone()))))))));
-                    Ok(())
-                })?;
+            // The importer world already supplies source without an optional grant.
+            if path == "craft:plugin/source" && component.component_type().exports(engine).any(|(name, _)| name.starts_with("craft:plugin/importer@"))
+            {
+                continue;
             }
+            let ComponentItem::ComponentInstance(instance) = item.ty else { continue };
+            // Replace only this unavailable interface, including permission-denying world
+            // bindings. Restore duplicate detection before linking anything else.
+            linker.allow_shadowing(true);
+            let linked = (|| -> wasmtime::Result<()> {
+                let mut target = linker.instance(interface)?;
+                for (function, item) in instance.exports(engine) {
+                    let ComponentItem::ComponentFunc(function_type) = item.ty else { continue };
+                    let results: Vec<_> = function_type.results().collect();
+                    let [Type::Result(result)] = results.as_slice() else {
+                        return Err(wasmtime::Error::msg("optional host calls must return a typed result"));
+                    };
+                    let Some(Type::Variant(error)) = result.err() else {
+                        return Err(wasmtime::Error::msg("optional host calls must return plugin-error"));
+                    };
+                    if !error.cases().any(|case| case.name == "unsupported" && matches!(case.ty, Some(Type::String))) {
+                        return Err(wasmtime::Error::msg("optional host calls must support the unsupported error"));
+                    }
+                    let reason = format!("{capability} is not supported by this app");
+                    target.func_new(function, move |mut context, _, _, results| {
+                        context.data_mut().check().map_err(|error| wasmtime::Error::msg(host_error(error).to_string()))?;
+                        let Some(output) = results.first_mut() else {
+                            return Err(wasmtime::Error::msg("optional host call has no result"));
+                        };
+                        *output = Val::Result(Err(Some(Box::new(Val::Variant("unsupported".into(), Some(Box::new(Val::String(reason.clone()))))))));
+                        Ok(())
+                    })?;
+                }
+                Ok(())
+            })();
+            linker.allow_shadowing(false);
+            linked?;
         }
     }
     Ok(())
@@ -1398,7 +1417,7 @@ fn execute<H: PluginHost + 'static>(
     let outcome = (|| {
         prepare_store(&mut store, limits)?;
         let wit = check_imports(&engine, &component)?;
-        ui::check_imports(&engine, &component, runtime)?;
+        ui::check_imports(&engine, &component, runtime, &store.data().optional_capabilities)?;
         if wit == Wit::V0_1 && ui::enabled(runtime) {
             return Err(component_error("ui requires the current WIT version"));
         }
@@ -1699,7 +1718,7 @@ pub(super) fn check_component(manifest: &Manifest, bytes: &[u8], options: Runtim
     let importer = runtime.is_importer();
     let (engine, component, _) = compile_fresh(bytes, stack_bytes(&runtime.limits, options, importer || runtime.is_exporter())?, cache().disk())?;
     let wit = check_imports(&engine, &component)?;
-    ui::check_imports(&engine, &component, runtime)?;
+    ui::check_imports(&engine, &component, runtime, &manifest.optional_capabilities)?;
     let link = |e: wasmtime::Error| component_error(format!("{e:#}"));
     let hook = check_dialog_export(manifest, &engine, &component)?;
     if wit == Wit::V0_1 {
@@ -2384,7 +2403,7 @@ fn run_import_or_dialog<H: PluginHost + 'static>(
         if dialog && wit != Wit::Current {
             return Err(component_error("dialog@0.1 needs the current WIT package"));
         }
-        ui::check_imports(&engine, &component, runtime)?;
+        ui::check_imports(&engine, &component, runtime, &manifest.optional_capabilities)?;
         let response = with_interrupts(&engine, || match wit {
             Wit::V0_1 => v0_1::call_import(&engine, &mut store, &component, &entry.name, &file, &options),
             Wit::Current if dialog => {

@@ -322,6 +322,54 @@ fn panel_table_updates_and_actions_share_the_ordinary_entry_transaction() {
     assert_eq!(app.panel_data.get("/jobs/0/state"), Some(&craft_plugin::ui::UiValue::Text("posted".into())));
     assert_eq!((app.value, app.begins, app.commits, app.rollbacks), (2, 2, 2, 0));
 }
+#[test]
+fn panel_host_queries_link_alongside_missing_optional_interfaces() {
+    let mut manifest = panel_manifest();
+    manifest.optional_capabilities = vec!["host@0.1".into(), "formats@0.3".into()];
+    let source = include_str!("../ui_fixture.wat")
+        .replace("__COMMAND__", "app.write")
+        .replace("__COMMAND_LEN__", "9")
+        .replace("__ARGS__", "{}")
+        .replace("__ARGS_LEN__", "2");
+    let end = source.rfind(')').unwrap();
+    let source = format!(
+        r#"{} (import "craft:plugin/formats-provider@0.2.0" (instance
+          (alias outer 1 $plugin-error (type $error))
+          (export "plugin-error" (type $export-error (eq $error)))
+          (export "probe" (func (result (result (error $export-error))))))) )"#,
+        &source[..end]
+    );
+    let guest = with_capability_query(&source, &["commands@0.1", "ui@0.1", "host@0.1"]);
+    crate::check_component(&manifest, &guest).unwrap();
+    let (_, declarations) = crate::describe_ui(App::default(), &manifest, &guest);
+    assert_eq!(declarations.unwrap(), manifest.runtime.as_ref().unwrap().ui.clone().unwrap());
+    let mut app = App::default();
+    run(&mut app, &manifest, &guest, "make", &json!({})).unwrap();
+    assert_eq!(app.commits, 1);
+}
+
+#[test]
+fn unavailable_optional_ui_imports_are_inert_without_panel_approval() {
+    let mut manifest = manifest();
+    manifest.optional_capabilities = vec!["ui@0.3".into()];
+    let source = include_str!("../fixture.wat")
+        .replace("__PACKAGE__", "craft:plugin")
+        .replace("__VERSION__", "0.2.0")
+        .replace("craft:plugin/commands@", "craft:plugin/ui@");
+    let code = "call $box i32.const 0 i32.load i32.const 1 i32.ne if unreachable end \
+                i32.const 4 i32.load i32.const 7 i32.ne if unreachable end \
+                i32.const 0 i32.const 0 i32.store \
+                i32.const 4 i32.const 1024 i32.store \
+                i32.const 8 i32.const 33 i32.store";
+    let guest = wat::parse_str(source.replace("      call $box\n      call $box\n", code)).unwrap();
+    crate::check_component(&manifest, &guest).unwrap();
+    let mut app = App::default();
+    run(&mut app, &manifest, &guest, "make", &json!({})).unwrap();
+    assert_eq!(app.value, 0);
+    manifest.optional_capabilities = vec!["ui@0.1".into()];
+    assert!(crate::check_component(&manifest, &guest).is_err());
+}
+
 // A panel run keeps the command world's user-storage rules: it needs the granted capability and,
 // like any run, stages settings in the entry's transaction.
 fn panel_user_storage_component() -> Vec<u8> {
@@ -3721,4 +3769,58 @@ fn frozen_optional_interface_without_unsupported_is_refused() {
         .replace("craft:plugin/commands@", "craft:plugin/formats-provider@")
         .replace(r#" (case "unsupported" string)"#, "");
     assert!(crate::check_component(&manifest, &wat::parse_str(source).unwrap()).is_err());
+}
+
+#[test]
+fn unavailable_optional_world_bindings_return_unsupported_and_spend_host_calls() {
+    for (capability, interface, function) in [
+        ("forms@0.2", "forms", "open"),
+        ("user-storage@0.2", "user-storage", "get"),
+        ("folders@0.2", "folders", "list"),
+        ("formats@0.3", "formats-provider", "run"),
+    ] {
+        let mut manifest = manifest();
+        manifest.capabilities = vec!["commands@0.2".into()];
+        manifest.optional_capabilities = vec![capability.into()];
+        let source = include_str!("../fixture.wat")
+            .replace("__PACKAGE__", "craft:plugin")
+            .replace("__VERSION__", "0.2.0")
+            .replace("craft:plugin/commands@", &format!("craft:plugin/{interface}@"))
+            .replace("\"run\"", &format!("\"{function}\""));
+        let call = "call $box i32.const 0 i32.load i32.const 1 i32.ne if unreachable end \
+                    i32.const 4 i32.load i32.const 7 i32.ne if unreachable end ";
+        let reply = "i32.const 0 i32.const 0 i32.store i32.const 4 i32.const 1024 i32.store \
+                     i32.const 8 i32.const 33 i32.store";
+        let guest = wat::parse_str(source.replace("      call $box\n      call $box\n", &format!("{call}{call}{reply}"))).unwrap();
+        crate::check_component(&manifest, &guest).unwrap();
+        run(&mut App::default(), &manifest, &guest, "make", &json!({})).unwrap();
+        manifest.runtime.as_mut().unwrap().limits.host_calls = 1;
+        let error = run(&mut App::default(), &manifest, &guest, "make", &json!({})).unwrap_err();
+        assert!(matches!(error, HostError::Exhausted { ref limit, allowed: 1 } if limit == "host_calls"), "{error}");
+    }
+}
+
+#[test]
+fn importer_source_binding_survives_an_unavailable_optional_formats_request() {
+    let mut manifest = importer_manifest(false);
+    manifest.optional_capabilities = vec!["formats@0.3".into()];
+    crate::check_component(&manifest, &importer_component()).unwrap();
+}
+
+#[test]
+fn screens_refuse_even_inert_optional_interfaces() {
+    let mut manifest = screen_manifest(1_000_000);
+    manifest.optional_capabilities = vec!["formats@0.3".into()];
+    let source = include_str!("../screen_fixture.wat").replace("__TICK__", "");
+    let end = source.rfind(')').unwrap();
+    let guest = wat::parse_str(format!(
+        r#"{} (import "craft:plugin/formats-provider@0.2.0" (instance
+          (alias outer 1 $error (type $e))
+          (export "plugin-error" (type $export-error (eq $e)))
+          (export "probe" (func (result (result (error $export-error))))))) )"#,
+        &source[..end]
+    ))
+    .unwrap();
+    assert!(crate::check_component(&manifest, &guest).is_err());
+    assert!(crate::ScreenSession::start(&manifest, &guest, None, RuntimeOptions::default()).is_err());
 }

@@ -370,6 +370,16 @@ fn validate_manifest(manifest: Manifest) -> Result<Manifest> {
         }
         let storage = manifest.granted_capabilities().iter().any(|capability| capability.starts_with("storage@"));
         for command in &runtime.commands {
+            // Keep declarations for unavailable optional interfaces inert. The runtime returns
+            // Unsupported for these calls before consulting its granted command catalog.
+            if let Some((interface, _)) = command.split_once('.')
+                && manifest.optional_capabilities.iter().any(|capability| {
+                    craft_plugin::capability_interfaces(capability).contains(&interface)
+                        && craft_plugin::check_capabilities(std::slice::from_ref(capability), "the host").is_err()
+                })
+            {
+                continue;
+            }
             if command.starts_with("storage.") && !storage {
                 return Err(refuse("runtime.commands", format!("`{command}` needs the storage capability: add \"storage@0.1\" to capabilities")));
             }

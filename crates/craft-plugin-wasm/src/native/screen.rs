@@ -162,7 +162,6 @@ impl ScreenSession {
         let mut linker = Linker::new(&engine);
         bindings::ScreenPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s).map_err(|e| trap(e.to_string()))?;
         store.set_fuel(limits.fuel).map_err(|e| trap(e.to_string()))?;
-        super::link_optional(&mut linker, &engine, &compiled, &manifest.optional_capabilities).map_err(|e| trap(e.to_string()))?;
         // Undeclared imports remain unlinked.
         let guest = bindings::ScreenPlugin::instantiate(&mut store, &compiled, &linker).map_err(|e| HostError::PermissionDenied {
             permission: format!("a screen component imports only craft:plugin log and source: {}", e.root_cause()),
@@ -247,7 +246,6 @@ pub(super) fn check(manifest: &Manifest, bytes: &[u8], options: RuntimeOptions) 
     let mut linker = Linker::<ScreenState>::new(&engine);
     let link = |e: wasmtime::Error| HostError::InvalidInput { field: "component".into(), reason: format!("{e:#}") };
     bindings::ScreenPlugin::add_to_linker::<_, HasSelf<_>>(&mut linker, |s| s).map_err(link)?;
-    super::link_optional(&mut linker, &engine, &component, &manifest.optional_capabilities).map_err(link)?;
     bindings::ScreenPluginPre::new(linker.instantiate_pre(&component).map_err(link)?).map_err(link)?;
     Ok(())
 }
