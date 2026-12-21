@@ -60,7 +60,7 @@ use solidcore::blend::blend_refusal::{
 };
 use solidcore::blend::chain_seams::{
     seam_turns_for_open_round, seam_turns_off_chain, seams_back, sphere_seam_turns_off_chain,
-    turn_seams, TurnedSeam,
+    sphere_seam_turns_off_corners, turn_seams, TurnedSeam,
 };
 use solidcore::blend::chamfer_side::{
     faces_along, sides_kept_along_chains, sides_kept_along_chains_tied, wedge_at_middle,
@@ -108,6 +108,7 @@ use crate::{Error, FitKind, Result, RoomReason, Unblendable};
 
 mod apex_cone;
 mod attempt_features;
+mod band_features;
 mod bore_cone;
 mod carry_on;
 mod exact_round;
@@ -117,6 +118,7 @@ mod rim_cone;
 mod room;
 mod round_into_wall;
 mod wall_carried_down;
+pub use band_features::BandFeatureKind;
 pub use carry_on::{
     carry_on, carry_on_loop, fill_past_rim, Carried, CarryOnBool, CarryOnOps, StepCause,
     StepFailure,
@@ -1342,6 +1344,22 @@ struct ConcaveTrim {
 }
 
 impl ConcaveTrim {
+    /// What the blend's sessions have noted so far: taken, auto turn asked, met a turn.
+    fn noted(&self) -> [bool; 3] {
+        [
+            self.taken.get(),
+            self.auto_turn_asked.get(),
+            self.met_a_turn.get(),
+        ]
+    }
+
+    /// Puts back what [`Self::noted`] gave, after a pass whose result was discarded.
+    fn note_back(&self, [taken, auto_turn_asked, met_a_turn]: [bool; 3]) {
+        self.taken.set(taken);
+        self.auto_turn_asked.set(auto_turn_asked);
+        self.met_a_turn.set(met_a_turn);
+    }
+
     /// The trim on (every blend but [`blend_session`]'s retry), not taken yet.
     fn on() -> Self {
         Self::with(true)
@@ -1430,12 +1448,37 @@ struct Made {
 /// across its seam, after the first pass fails so ([`side_face_across_seam`], #25576), and that
 /// pass is kept only where its result is as sound as the body it was given
 /// ([`pass_turning_seams_sound`]); else the first pass's refusal is given.
+///
+/// Before all that (T-7759), a round whose chain has a corner on a sphere's seam (a box set
+/// into it on the seam's meridian) is built with the sphere turned about its axis so the seam
+/// leaves the corner ([`sphere_seam_turns_off_corners`], [`pass_turning_corner_seams`]): on the
+/// seam, the corner is built lopsided. That pass is kept only where its result is as sound as
+/// the body it was given; otherwise the pass runs as below on `b` as it was.
 fn pass(
     k: &mut Kernel,
     b: &mut Brep,
     p: Pass<'_>,
     stopped: &mut Stopped,
 ) -> solidcore::Result<std::result::Result<Made, Refused>> {
+    let one_size_an_edge =
+        matches!(p.section, Section::Round(sizes) if sizes.len() == p.edges.len());
+    let corners = if one_size_an_edge && p.laws.is_empty() {
+        sphere_seam_turns_off_corners(k, b, p.edges)?
+    } else {
+        Vec::new()
+    };
+    if !corners.is_empty() && turned_corner_test() != TurnedCornerTest::NotTried {
+        let trim = p.trim;
+        let kept = kept_or_put_back(k, stopped, trim, |k, stopped| {
+            crate::attempts::run_nested("ops.pass.turning_corner_sphere_seams", || {
+                pass_turning_corner_seams(k, b, p.clone(), stopped, corners)
+            })
+        })?;
+        if let Some(made) = kept {
+            return Ok(Ok(made));
+        }
+        // the turned pass refused or failed: the pass as below, on `b` as it was
+    }
     if let [selected] = p.edges {
         if matches!(p.section, Section::Round(_))
             && p.overflow.is_none()
@@ -1502,6 +1545,140 @@ fn pass(
     *stopped = given;
     crate::session::note_back(note);
     Ok(Err(Refused::Error(failed)))
+}
+
+/// (T-7759) The pass with the spheres `turns` turned about their own axes so their seams leave
+/// a chain's corner ([`sphere_seam_turns_off_corners`]): the turned seam crosses chain edges
+/// between their vertices and splits them ([`turn_seams`]); each piece split off joins the
+/// chain at its edge's size. Kept only where the result is as sound as the body it was given,
+/// as [`pass_turning_seams_sound`]; refused (`SM_ERR`) for a section without one round size an
+/// edge, which the caller does not turn.
+#[allow(deprecated)] // an unsound pass is the kernel's bare `SM_ERR`
+fn pass_turning_corner_seams(
+    k: &mut Kernel,
+    b: &mut Brep,
+    p: Pass<'_>,
+    stopped: &mut Stopped,
+    turns: Vec<(FaceId, TurnedSeam)>,
+) -> solidcore::Result<std::result::Result<Made, Refused>> {
+    use solidcore::topology::brep::validation;
+    let Section::Round(sizes) = p.section else {
+        return Ok(Err(Refused::Error(Error::Status(1001))));
+    };
+    if sizes.len() != p.edges.len() || !p.laws.is_empty() {
+        return Ok(Err(Refused::Error(Error::Status(1001))));
+    }
+    let input = validation::standing(k, &mut b.clone_standing_for_self()?)?;
+    let edges = b.edge_list().to_vec();
+    let vertices = b.vertex_list().to_vec();
+    let names = Names {
+        edges: &edges,
+        vertices: &vertices,
+    };
+    b.with_rollback(
+        |b| {
+            let mut pairs = Vec::with_capacity(p.edges.len());
+            for &e in p.edges {
+                let mut f = edge::faces(b, e, None)?;
+                f.sort();
+                pairs.push(f);
+            }
+            let turned = turn_seams(k, b, turns)?;
+            let (mut chain, mut chain_sizes) = (p.edges.to_vec(), sizes.to_vec());
+            for e in b.edge_list().to_vec() {
+                if edges.contains(&e) {
+                    continue;
+                }
+                let mut f = edge::faces(b, e, None)?;
+                f.sort();
+                if f.len() != 2 {
+                    continue;
+                }
+                if let Some(&size) = pairs
+                    .iter()
+                    .zip(sizes)
+                    .find_map(|(q, s)| (*q == f).then_some(s))
+                {
+                    chain.push(e);
+                    chain_sizes.push(size);
+                }
+            }
+            let q = Pass {
+                edges: &chain,
+                section: Section::Round(&chain_sizes),
+                ..p
+            };
+            let made = pass_on(k, b, q, stopped, &turned, Some(names))?;
+            if made.is_ok() && turned_corner_test() == TurnedCornerTest::Discarded {
+                return Ok(Err(Refused::Error(Error::Status(1001))));
+            }
+            if made.is_ok() {
+                let now = validation::standing(k, &mut b.clone_standing_for_self()?)?;
+                if !now.check.failures_beyond(&input.check).is_empty()
+                    || (input.manifold && !now.manifold)
+                {
+                    return Ok(Err(Refused::Error(Error::Status(1001))));
+                }
+            }
+            Ok(made)
+        },
+        |r| matches!(r, Ok(Ok(_))),
+    )
+}
+
+/// (T-7759) `attempt`'s result where it built; otherwise (it refused or failed, other than by
+/// cancellation) `None`, with everything an attempt may leave behind besides the body (which it
+/// rolls back itself) put back as it was before it: what stopped, the session note, the faces
+/// the kernel logged as made ([`with_made_faces`] reads them) and the trim's notes (a discarded
+/// `taken` would send a later failure to the untrimmed retry). A discarded attempt leaves none of
+/// it to the pass after it.
+fn kept_or_put_back<T, R>(
+    k: &mut Kernel,
+    stopped: &mut Stopped,
+    trim: &ConcaveTrim,
+    attempt: impl FnOnce(&mut Kernel, &mut Stopped) -> solidcore::Result<std::result::Result<T, R>>,
+) -> solidcore::Result<Option<T>> {
+    let (given, note) = (stopped.clone(), crate::session::note());
+    let (log, noted) = (k.blend_face_log.clone(), trim.noted());
+    match attempt(k, stopped) {
+        Ok(Ok(made)) => return Ok(Some(made)),
+        Err(e) if e.is_cancelled() => return Err(e),
+        Ok(Err(_)) | Err(_) => {}
+    }
+    *stopped = given;
+    crate::session::note_back(note);
+    k.blend_face_log = log;
+    trim.note_back(noted);
+    Ok(None)
+}
+
+/// How this crate's unit tests run [`pass_turning_corner_seams`]: as it is, discarded after it
+/// built (as an unsound result is), or not tried at all (the pass as before T-7759).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))] // set by the unit tests only
+enum TurnedCornerTest {
+    AsItIs,
+    Discarded,
+    NotTried,
+}
+
+#[cfg(test)]
+thread_local! {
+    /// [`TurnedCornerTest`] on this thread (unit tests only).
+    static TURNED_CORNER_TEST: std::cell::Cell<TurnedCornerTest> =
+        const { std::cell::Cell::new(TurnedCornerTest::AsItIs) };
+}
+
+/// [`TurnedCornerTest`] on this thread: always [`TurnedCornerTest::AsItIs`] outside unit tests.
+fn turned_corner_test() -> TurnedCornerTest {
+    #[cfg(test)]
+    {
+        TURNED_CORNER_TEST.with(std::cell::Cell::get)
+    }
+    #[cfg(not(test))]
+    {
+        TurnedCornerTest::AsItIs
+    }
 }
 
 /// (solidcraft#25576) [`pass_turning_seams`] with the spheres `turns` (a round ending on one
@@ -3150,20 +3327,48 @@ fn blend_impl_tried(
         input_checked: false,
         ..options
     };
-    let made = held_or_one_offset(body, || {
-        blend_impl_in(
-            body,
-            order,
-            kind,
-            edges,
-            sizes,
-            edge_turns,
-            setbacks,
-            corners,
-            options,
-            InTurn::No,
-        )
-    });
+    // a constant round over a hole or boss inside its band: refused where it would lose it
+    // ([`band_features`], solidcraft#33635-#33637)
+    let over = if kind == Blend::Round
+        && setbacks.is_empty()
+        && edge_turns.is_empty()
+        && sizes.iter().all(|&s| s.is_finite() && s > 0.0)
+    {
+        band_features::round_over(body, order, edges, sizes, |copy, copy_order| {
+            blend_impl_in(
+                copy,
+                Some(copy_order),
+                kind,
+                edges,
+                sizes,
+                &[],
+                &[],
+                corners,
+                options,
+                InTurn::No,
+            )
+        })
+    } else {
+        Ok(None)
+    };
+    let made = match over {
+        Ok(Some(made)) => Ok(made),
+        Err(e) => Err(e),
+        Ok(None) => held_or_one_offset(body, || {
+            blend_impl_in(
+                body,
+                order,
+                kind,
+                edges,
+                sizes,
+                edge_turns,
+                setbacks,
+                corners,
+                options,
+                InTurn::No,
+            )
+        }),
+    };
     let made = match made {
         // a round of one radius whose corner could not be built: refused as too large, naming
         // no size, so a caller that fits the size (a fillet's `fit: reduce`) looks for one that
@@ -8863,3 +9068,6 @@ mod tests;
 
 #[cfg(test)]
 mod overflow_contract_tests;
+
+#[cfg(test)]
+mod turned_corner_tests;

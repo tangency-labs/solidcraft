@@ -1056,6 +1056,7 @@ fn part_design(s: &Session, sc: &Scope, stem: &str, cmd: &str) -> Result<(Sessio
     keep_component_looks(&mut part, &sc.owners, &BTreeSet::from([comp]));
     part.materials.retain(|b, _| property_bodies.contains(b));
     part.collision_shapes.retain(|b, _| property_bodies.contains(b));
+    part.massless_bodies.retain(|b| property_bodies.contains(b));
     part.appearances.bodies.retain(|b, _| property_bodies.contains(b));
     part.appearances.faces.retain(|f| property_bodies.contains(&f.body));
     // A later body can reuse the name and have its own look. Discard that override before
