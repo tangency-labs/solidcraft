@@ -319,6 +319,42 @@ fn cone_takes_any_axis_base_and_a_negative_height() {
     assert!(near(bbox(&s, "Lifted").0, [-2.0, 0.0, 15.0]), "{:?}", bbox(&s, "Lifted"));
 }
 
+/// #34610: a cone pointed at its base (base radius 0, top radius 5) is the cone of base 5 and top
+/// 0 turned over, and builds like it: 100π mm³, a flat face (named `top`) and a side. It was
+/// refused ("the cone's radius must be positive"): only the base radius had to be positive.
+#[test]
+fn cone_with_its_apex_at_the_base_builds_like_the_cone_turned_over() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cone", json!({"radius": 0, "top_radius": 5, "height": 12, "operation": "new_body", "body_name": "A"}));
+    run(&mut s, "solid.cone", json!({"radius": 5, "top_radius": 0, "height": 12, "base": [20, 0, 0], "operation": "new_body", "body_name": "B"}));
+    // Pointed down a slanted axis from a lifted base, and down by a negative height.
+    run(
+        &mut s,
+        "solid.cone",
+        json!({"radius": 0, "top_diameter": 8, "height": 10, "base": [0, 40, 3], "axis": [1, 1, 1], "operation": "new_body", "body_name": "Slanted"}),
+    );
+    run(&mut s, "solid.cone", json!({"radius": 0, "top_radius": 3, "height": -6, "base": [0, -40, 0], "operation": "new_body", "body_name": "Down"}));
+    for body in ["A", "B"] {
+        let m = measured(&s, body);
+        assert!(rel(m.volume, 100.0 * std::f64::consts::PI) < 2e-3, "{body}: volume {}", m.volume);
+        assert!(rel(m.area, cone_area(5.0, 0.0, 12.0)) < 2e-3, "{body}: area {}", m.area);
+        assert_eq!(m.merged.faces, 2, "{body}");
+    }
+    let (lo, hi) = bbox(&s, "A");
+    assert!(near(lo, [-5.0, -5.0, 0.0]) && near(hi, [5.0, 5.0, 12.0]), "{lo:?} {hi:?}");
+    // The flat face, at the wide end 12 mm up, is named `top`; no face is named `bottom`.
+    let names = solidcraft_doc::naming::face_names(s.model.state().body("A").unwrap());
+    assert!(names.iter().any(|n| n.ends_with("top")) && !names.iter().any(|n| n.contains("bottom")), "{names:?}");
+    let m = measured(&s, "Slanted");
+    assert!(rel(m.volume, cone_volume(0.0, 4.0, 10.0)) < 2e-3 && rel(m.area, cone_area(0.0, 4.0, 10.0)) < 2e-3, "{m:?}");
+    // The apex stays at the base, the wide end 10 mm along the axis from it.
+    let (lo, _) = bbox(&s, "Slanted");
+    assert!(lo.iter().zip([0.0, 40.0, 3.0]).all(|(l, b)| *l >= b - 1e-3), "the apex is the lowest point: {lo:?}");
+    let (lo, hi) = bbox(&s, "Down");
+    assert!(near(lo, [-3.0, -43.0, -6.0]) && near(hi, [3.0, -37.0, 0.0]), "{lo:?} {hi:?}");
+    assert!(rel(measured(&s, "Down").volume, cone_volume(0.0, 3.0, 6.0)) < 2e-3);
+}
+
 #[test]
 fn cone_joins_cuts_and_intersects_like_the_other_primitives() {
     // A 5 mm block with the cone standing on its bottom: the lower half of the cone (radius 6 to
