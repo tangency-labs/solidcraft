@@ -2475,6 +2475,35 @@ fn a_lost_outline_is_repaired_onto_another_face_and_keeps_its_side() {
     assert_ne!(after["face"], before["face"]);
 }
 
+/// An angle's outline line attached to the face of another cylinder stays an outline line, on the
+/// side it faced, now of the new face and its axis. The cone's upper line (r6 to r3 over 100) against
+/// the turned bar's edge reads what `cone_angle` gives; the Ø10 rod's horizontal line against the
+/// bar's edge, 30° from the horizontal, reads 30. An edge for it is refused in the outline's words.
+#[test]
+fn attach_moves_an_outline_line_onto_another_cylinder_and_keeps_its_side() {
+    let (mut s, view, ends, cone, edge) = cone_and_slant();
+    run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 100, "base": [0, 40, -30], "axis": "X", "operation": "new", "body_name": "Rod"}));
+    let added = add(&mut s, view, json!({"angle": {"a": outline_line(cone, "left"), "b": edge.clone()}}));
+    reads_angle(&added, cone_angle(6.0, 100.0, "left", ends), "the cone's upper line");
+    let before = s.drawing("test").unwrap().to_json().unwrap();
+    let e = s.execute(ATTACH, &json!({"dimension": added["dimension"], "slot": "a", "pick": {"edge": edge}})).err().map(|e| e.to_string());
+    assert!(e.is_some_and(|e| e.contains("this reference is an outline line")), "an edge is refused in the outline's words");
+    assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
+    let steps = s.undo.len();
+    let attached = run(&mut s, ATTACH, json!({"dimension": added["dimension"], "slot": "a", "pick": {"face": [50, 45, -30]}}));
+    reads_angle(&attached, 30.0, "the rod's line, 30 degrees from the bar's edge");
+    assert_eq!(s.undo.len(), steps + 1, "one undo step");
+    let (was, now) = (&added["record"]["kind"]["angle"], &attached["record"]["kind"]["angle"]);
+    assert!(now["a"]["outline"].is_object(), "still an outline line: {attached}");
+    assert_eq!(now["a"]["outline"]["face"]["body"], "Rod", "{attached}");
+    assert_eq!(was["a"]["outline"]["face"]["body"], "Cone", "{added}");
+    assert_ne!(now["a"]["outline"]["face"], was["a"]["outline"]["face"]);
+    assert_eq!(now["a"]["outline"]["toward"], was["a"]["outline"]["toward"], "the side it faces stays");
+    let axis: Vec<f64> = now["a"]["outline"]["axis"].as_array().unwrap().iter().map(|c| c.as_f64().unwrap()).collect();
+    assert!((axis[0].abs() - 1.0).abs() < 1e-9 && axis[1].abs() < 1e-9 && axis[2].abs() < 1e-9, "the rod's axis: {attached}");
+    assert_eq!(was["b"], now["b"], "the bar's edge stays");
+}
+
 /// An outline dimension saved and opened again reads as it did and is saved as it was, byte for
 /// byte; a design whose angle dimensions are between edges saves them as it always did, a bare
 /// edge each, and the same bytes again after it is opened.
