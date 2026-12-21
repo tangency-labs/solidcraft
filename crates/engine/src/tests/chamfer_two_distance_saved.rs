@@ -110,6 +110,30 @@ fn chamfered_hole_cones_saved_by_0_67_1_open_and_recheck_as_saved() {
     assert!((volume(&mut opened) - saved_volume).abs() < 1e-6 * saved_volume, "kept: {}", volume(&mut opened));
 }
 
+/// A radius-100, height-20 cylinder, a separate 20 x 20 x 0.01 plate, and a 2 x 1
+/// rectangle extruded radially from radius 90. The unnamed To point is at radius 100.4,
+/// angle 0.4, z=10; the plate's top is 0.4000001 below it. In 0.67.1 the display
+/// cylinder is farther away than the plate, so the parallel plate supplies no ray hit
+/// and the extrusion ends at the point's radial level: volume 2 * (100.4 - 90).
+/// The exact wall is only 0.4 away and wins here. Integrating its radial coordinate
+/// across the rectangle gives sqrt(10000-1) + 10000*asin(1/100) - 180.
+#[test]
+fn an_unnamed_cylinder_limit_saved_by_0_67_1_says_it_came_out_differently() {
+    let cylinder = std::f64::consts::PI * 100.0 * 100.0 * 20.0;
+    let plate = 20.0 * 20.0 * 0.01;
+    let saved = cylinder + plate + 2.0 * (100.4 - 90.0);
+    let rebuilt = cylinder + plate + 9999.0_f64.sqrt() + 10000.0 * cad_geom::det::asin(0.01) - 180.0;
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extrude-unnamed-cylinder-limit-0.67.1.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "shown as 0.67.1 saved it");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((volume(&mut opened) - rebuilt).abs() < 1e-6, "exact cylinder limit: {} vs {rebuilt}", volume(&mut opened));
+}
+
 /// The design of `root-round-conic-outline-run-out-0.67.1.sc` (#7794): a 60 x 60 x 4 plate with an
 /// upright 6 high on its top, the outline a straight wall from (-10, 0) to (10, 0), a short
 /// straight wall of 1 (narrower than the round) up to (10, 1), a conic arc (a parabola, apex
