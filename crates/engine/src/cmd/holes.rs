@@ -66,7 +66,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("inspect.holes", "Inspe
     .contract(&CONTRACT)
     .output(output_schema_for::<Holes>)
     .params(
-        "body?: name (default every solid body); angle_tolerance_deg?: degrees (default 0.001: a hole whose axis leans more than this from its face's normal is off_normal) \
+        "body?: name (default every solid body); within?: {min:[x,y,z], max:[x,y,z]} (world mm, as inspect.measure: only the holes whose entry point lies in the box, its boundary included; groups and quantity count those only; outside_within says how many were left out); angle_tolerance_deg?: degrees (default 0.001: a hole whose axis leans more than this from its face's normal is off_normal) \
          → holes: [{body, center (the entry point), axis (unit, into the material), diameter, depth (from the entry, counterbore and countersink included, a drill point's cone not), through, \
          thread?: {designation, hand, class?, modeled} (from a tapped hole or a modeled thread), counterbore?: {diameter, depth}, countersink?: {diameter, angle_deg}, \
          source_feature?: {id, name} (the feature the hole's wall traces to), normal_deviation_deg? (axis against the inward normal of the planar face it starts on), off_normal}]; \
@@ -181,6 +181,8 @@ fn holes(s: &mut Session, p: &Value) -> Result<Value> {
         None | Some(Value::Null) => None,
         Some(_) => Some(str_(p, "body").ok_or_else(|| bad(cmd, "`body` must be a body name"))?),
     };
+    // The box is read before anything is measured: a malformed one must not become no filter.
+    let within = super::inspect::measure_region(p, cmd)?.map(|(bounds, _)| bounds);
     let st = s.world_state()?;
     if let Some(name) = only
         && st.body(name).is_none()
@@ -217,7 +219,12 @@ fn holes(s: &mut Session, p: &Value) -> Result<Value> {
     let mut holes: Vec<Hole> = Vec::new();
     let mut groups: Vec<HoleGroup> = Vec::new();
     let mut at: HashMap<String, usize> = HashMap::new();
+    let mut outside = 0;
     for f in found {
+        if within.is_some_and(|b| !b.contains(Vec3::new(f.hole.center[0], f.hole.center[1], f.hole.center[2]))) {
+            outside += 1;
+            continue;
+        }
         let i = holes.len();
         match at.get(&f.key).and_then(|g| groups.get_mut(*g)) {
             Some(g) => {
@@ -240,7 +247,8 @@ fn holes(s: &mut Session, p: &Value) -> Result<Value> {
         }
         holes.push(f.hole);
     }
-    serde_json::to_value(Holes { holes, groups, angle_tolerance_deg: tolerance, unchecked }).map_err(|e| crate::EngineError::Other(e.to_string()))
+    serde_json::to_value(Holes { holes, groups, angle_tolerance_deg: tolerance, unchecked, outside_within: within.map(|_| outside) })
+        .map_err(|e| crate::EngineError::Other(e.to_string()))
 }
 
 /// The holes of one body, in coordinate order; the reason when the kernel can't read it.

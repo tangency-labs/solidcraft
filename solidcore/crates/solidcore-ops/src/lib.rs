@@ -284,6 +284,7 @@ pub use measure::EdgeCurve;
 pub use measure::EdgePoint;
 pub use measure::EdgeRayPoint;
 pub use measure::FaceCentroid;
+pub use measure::FaceIn;
 pub use measure::FaceRayHit;
 pub use measure::GapSample;
 pub use measure::MassPropertiesEstimate;
