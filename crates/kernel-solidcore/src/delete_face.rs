@@ -675,15 +675,8 @@ pub fn knowing_earlier_bodies<R>(before: Vec<Option<(usize, Body)>>, run: impl F
 
 pub use solidcraft_kernel_api::op_values::Growth;
 
-/// A Delete Face that may delete more than the pick: the healed body (history over `[body]`) and
-/// the faces of the input deleted beyond the pick, with why. `added` is empty when the pick
-/// healed on its own.
-#[derive(Clone, Debug)]
-pub struct Grown {
-    pub body: Body,
-    pub added: Vec<usize>,
-    pub growth: Option<Growth>,
-}
+/// A Delete Face that may delete more than the pick, over solidcore's body: the interface's.
+pub type Grown = solidcraft_kernel_api::op_values::Grown<Body>;
 
 /// [`delete_faces`], and where it refuses, the pick grown by the first rule whose larger
 /// selection heals. The plain pick always runs first and its result is the answer, so no
@@ -1844,8 +1837,11 @@ fn heal(gap: Gap, rec: &Brep, del: &BTreeSet<usize>, size: f64, body: &Body) -> 
         face.natural_out = outward;
         for u in face.loops.iter_mut().flatten() {
             let e = asm.edges.get(u.edge as usize).ok_or_else(|| fail("edge"))?;
-            let pcurve = cone::fitted_pcurve(&on, e.nurbs.as_ref().unwrap_or(&e.curve), e.interval, size * 1e-6)
-                .ok_or_else(|| fail(format!("face {fi} ({}): an edge on it has no pcurve", surface_kind(rec, fi))))?;
+            // every point of the pcurve proved within the tolerance the edge stores (the one a
+            // checker reads it at), never a looser one
+            let pcurve = solidcore_ops::cone_gap::proved_pcurve(&nurbs, domain, e.nurbs.as_ref().unwrap_or(&e.curve), e.interval, e.tolerance)
+                .map_err(|e| fail(format!("face {fi} ({}): {e}", surface_kind(rec, fi))))?
+                .ok_or_else(|| fail(format!("face {fi} ({}): an edge on it has no pcurve proved on it", surface_kind(rec, fi))))?;
             u.given = Some(pcurve);
         }
         face.nurbs = Some(nurbs);
@@ -1863,6 +1859,7 @@ fn heal(gap: Gap, rec: &Brep, del: &BTreeSet<usize>, size: f64, body: &Body) -> 
     }
     let fallback = del.first().copied().unwrap_or(0);
     fill_on_planes(&mut asm, &planes, size * 1e-6, &mut history, &closed_by, fallback)?;
+    hold_end_vertices(&mut asm);
     history.sort_by_key(|(fi, _)| *fi);
     let finished = asm.finish().map_err(|e| {
         log::debug!("delete_faces assembly finish failed: {e}");
@@ -1871,6 +1868,20 @@ fn heal(gap: Gap, rec: &Brep, del: &BTreeSet<usize>, size: f64, body: &Body) -> 
     let healed = crate::assemble::body_with_history(finished, &asm, body, history.into_iter().map(|(_, h)| h).collect())?;
     let walls = neighbours.iter().all(|f| planes.contains_key(f)).then_some(&planes);
     Ok(confirm_planar_heal(body, rec, del, walls, healed))
+}
+
+/// Give each edge the heal made (a stretched edge, a closing edge) the tolerance of its end
+/// vertices where theirs is the looser: the record's tolerance model, as a patch's
+/// (`fill::hold_gap`). A kept vertex of faces that meet within their tolerance, not exactly (a
+/// part joined 2e-5 mm off a box's side, its vertices and edges holding that gap, #34472), lies
+/// off the planes beside it by up to that gap; an edge the heal draws from it starts there, and
+/// at the assembly's tolerance alone it would not lie on those planes (its pcurve refused, the
+/// gap left open). An edge never holds more than its vertices do, so it takes theirs.
+fn hold_end_vertices(asm: &mut Assembly) {
+    let Assembly { edges, vertices, .. } = asm;
+    for e in edges.iter_mut().filter(|e| e.source.is_none()) {
+        e.tolerance = e.vertices.iter().filter_map(|v| vertices.get(*v as usize)).map(|v| v.tolerance).fold(e.tolerance, f64::max);
+    }
 }
 
 /// Where gap vertex `v` (at `p`) of planar neighbour `f` goes when it ends a free straight edge
