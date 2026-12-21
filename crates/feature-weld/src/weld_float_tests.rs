@@ -7,8 +7,10 @@
 //! whole; a 3D sketch's corner turning up (united) and down (wrapped), each with its notice; a
 //! U-turn split into two welds; along a sketch's conic that is a circle (Pappus) and an S-shaped
 //! cubic (its proved arcs' Pappus), a long, wiggly spline of some 320 arcs as one body, a tangent
-//! run of lines and an arc swept as one, a spline too tight refused as its own piece, and a 3D sketch's
-//! spline refused as not built yet (W16); pieces that do not join and an up direction along the
+//! run of lines and an arc swept as one, a spline too tight refused as its own piece, flat or in
+//! space (W16); a 3D sketch's curves: an arc in a tilted plane (Pappus), a flat spline the same weld as
+//! the sketch's own (W82), a helix's spline one valid weld on the helix, its shaped ends and its parts
+//! standing as the whole weld does there; pieces that do not join and an up direction along the
 //! path refused; a concave face too deep refused with the depth that builds, which builds; the weld
 //! moved and turned with its path (T216); and a spot built from a sketch point and normal, the same
 //! spot wherever it is placed.
@@ -29,7 +31,7 @@ const LEG: f64 = 6.0;
 const AREA: f64 = 18.0;
 
 fn flat() -> FillOptions {
-    FillOptions { face: Contour::Flat, second_face: None, depth: None }
+    FillOptions { run_out: None, face: Contour::Flat, second_face: None, depth: None }
 }
 
 fn fillet() -> FloatSection {
@@ -61,6 +63,11 @@ fn check(b: &Body, what: &str) {
 
 fn close(got: f64, want: f64, what: &str) {
     assert!((got - want).abs() <= 1e-6 * want.abs(), "{what}: volume {got} != {want}");
+}
+
+/// As [`close`], for a run of many pieces, swept smoothly within [`SMOOTH_TOL`] of them.
+fn near(got: f64, want: f64, what: &str) {
+    assert!((got - want).abs() <= 1e-3 * want.abs(), "{what}: volume {got} is not near {want}");
 }
 
 /// The one weld of a path that does not double back, checked.
@@ -117,22 +124,22 @@ fn legs_at_120_degrees_and_unequal_legs_have_their_triangle_s_area() {
 fn convex_and_concave_faces_add_and_take_their_segment() {
     let path = lines(&[v(0.0, 0.0, 0.0), v(100.0, 0.0, 0.0)]);
     let c = LEG * 2f64.sqrt();
-    let convex = FillOptions { face: Contour::Convex { height: 1.0 }, ..flat() };
+    let convex = FillOptions { run_out: None, face: Contour::Convex { height: 1.0 }, ..flat() };
     close(volume(&one(&path, &fillet(), &convex).0), (AREA + segment(c, 1.0)) * 100.0, "convex 1.0");
-    let concave = FillOptions { face: Contour::Concave { depth: 1.0 }, ..flat() };
+    let concave = FillOptions { run_out: None, face: Contour::Concave { depth: 1.0 }, ..flat() };
     close(volume(&one(&path, &fillet(), &concave).0), (AREA - segment(c, 1.0)) * 100.0, "concave 1.0");
 }
 
 #[test]
 fn a_concave_face_too_deep_is_refused_with_the_depth_that_builds() {
     let path = lines(&[v(0.0, 0.0, 0.0), v(100.0, 0.0, 0.0)]);
-    let deep = FillOptions { face: Contour::Concave { depth: 2.0 }, ..flat() };
+    let deep = FillOptions { run_out: None, face: Contour::Concave { depth: 2.0 }, ..flat() };
     let got = float_weld(&path, UP, &fillet(), &deep).unwrap_err();
     let FloatRefusal::Fill { fit: Some(fit), .. } = got else { panic!("{got:?}") };
     // the arc tangent to the legs at the toes: (c / 2) tan(45° / 2)
     let touch = LEG * 2f64.sqrt() / 2.0 * (PI / 8.0).det_tan();
     assert!(fit < touch && fit > touch - 0.01, "fit {fit} against {touch}");
-    let fits = FillOptions { face: Contour::Concave { depth: fit }, ..flat() };
+    let fits = FillOptions { run_out: None, face: Contour::Concave { depth: fit }, ..flat() };
     one(&path, &fillet(), &fits);
 }
 
@@ -146,6 +153,180 @@ fn a_groove_between_two_sketched_walls_fills_them() {
     let section = FloatSection::Groove { walls, depth_normal: Some(Vec2::new(0.0, 1.0)) };
     let (body, _) = one(&lines(&[v(0.0, 0.0, 0.0), v(100.0, 0.0, 0.0)]), &section, &flat());
     close(volume(&body), (6.0 + 1.0) / 2.0 * 6.0 * 100.0, "groove");
+}
+
+/// The grooves of ISO 9692-1:2004 Table 1 in plates 6 thick along a 100 mm line, at the middle of
+/// the table's ranges: a V (α 50°, b 2, c 1) is 2 · 1 below the root face's top and a trapezoid
+/// 5 high from 2 wide to 2 + 10 tan 25° above it; a bevel (β 47.5°, b 3, c 1.5) is 3 · 6 and a
+/// triangle 4.5 high, 4.5 tan 47.5° wide. Each flip mirrors the section, the same volume. Table
+/// 2's, prepared from both faces of plates 20 thick, two bodies, one per face: an X (α 50°, b 2,
+/// c 1) each half 2 · 0.5 and a trapezoid 9.5 high from 2 to 2 + 19 tan 25°; a K (β 47.5°, b 2.5,
+/// c 1) each half 2.5 · 10 and a triangle 9.5 high. Flare grooves between rounds 10 across:
+/// two rounds 2r² - πr²/2, a round and a plate r² - πr²/4. A U, a J, a double U and a double J
+/// build valid; an unknown groove and a U too shallow for its radius are refused.
+#[test]
+fn a_groove_prepared_as_iso_9692_1_fills_its_plates() {
+    let path = lines(&[v(0.0, 0.0, 0.0), v(100.0, 0.0, 0.0)]);
+    // every section of a groove filled along the path, checked, and their volume
+    let filled = |groove: &str, depth: f64, gap: Option<f64>, angle: Option<f64>, flips: (bool, bool)| -> f64 {
+        let asked = GrooveAsked { gap, angle, ..GrooveAsked::default() };
+        let sections = groove_sections(groove, depth, &asked, flips.0, flips.1).unwrap();
+        sections.iter().map(|section| volume(&one(&path, section, &flat()).0)).sum()
+    };
+    let tan = |deg: f64| deg.to_radians().det_tan();
+    let v_area = 2.0 + (2.0 + 2.0 + 10.0 * tan(25.0)) / 2.0 * 5.0;
+    let bevel_area = 18.0 + 4.5 * 4.5 * tan(47.5) / 2.0;
+    let x_area = 2.0 * (1.0 + (4.0 + 19.0 * tan(25.0)) / 2.0 * 9.5);
+    let k_area = 2.0 * (25.0 + 9.5 * 9.5 * tan(47.5) / 2.0);
+    let r: f64 = 5.0;
+    let flare_v = r * r * (2.0 - PI / 2.0);
+    let flare_bevel = r * r * (1.0 - PI / 4.0);
+    let grooves = [
+        ("v", 6.0, v_area),
+        ("bevel", 6.0, bevel_area),
+        ("x", 20.0, x_area),
+        ("k", 20.0, k_area),
+        ("flare_v", 10.0, flare_v),
+        ("flare_bevel", 10.0, flare_bevel),
+    ];
+    for (groove, depth, area) in grooves {
+        for flips in [(false, false), (true, false), (false, true), (true, true)] {
+            close(filled(groove, depth, None, None, flips), area * 100.0, &format!("{groove} {flips:?}"));
+        }
+    }
+    let own = GrooveAsked::default();
+    assert_eq!(groove_sections("x", 20.0, &own, false, false).unwrap().len(), 2, "an X: one section per face");
+    // an angle typed: a V's α is its whole opening, 60° here
+    close(filled("v", 6.0, Some(0.0), Some(60.0), (false, false)), 25.0 * tan(30.0) * 100.0, "a V opened 60° with no gap");
+    for groove in ["u", "j", "uu", "jj"] {
+        filled(groove, 40.0, None, None, (false, false));
+    }
+    assert!(matches!(groove_sections("w", 6.0, &own, false, false), Err(FloatRefusal::Invalid(_))), "unknown");
+    assert!(groove_sections("u", 3.0, &own, false, false).is_err(), "too shallow for its radius");
+}
+
+/// FW18: a V groove in plates 6 thick opens on the sketch and runs its depth up off it, as a
+/// fillet's second leg; Below the sketch (`flip_up`) hangs it under the sketch.
+#[test]
+fn a_groove_hangs_under_the_sketch_only_when_asked_groovebelow() {
+    let path = lines(&[v(0.0, 0.0, 0.0), v(100.0, 0.0, 0.0)]);
+    for (below, sign) in [(false, 1.0), (true, -1.0)] {
+        let sections = groove_sections("v", 6.0, &GrooveAsked::default(), false, below).unwrap();
+        let bb = one(&path, &sections[0], &flat()).0.exact_bounds().unwrap();
+        let (low, high) = if sign > 0.0 { (bb.min.z, bb.max.z) } else { (-bb.max.z, -bb.min.z) };
+        assert!(low > -1e-6 && (high - 6.0).abs() < 1e-6, "below {below}: {bb:?}");
+    }
+}
+
+/// A groove's dimensions with what is not asked filled in, the whole angle its symbol writes (a
+/// U's both flanks), its width at the top, and the angle back from that width; a root face and a
+/// radius of one's own. Every groove of the list builds at the depth it opens with. A flare's and a
+/// square groove's width is no angle's to set.
+#[test]
+fn a_groove_s_width_and_angle_set_each_other() {
+    let own = GrooveAsked::default();
+    let v = groove_dims("v", 6.0, &own).unwrap();
+    assert_eq!((v.gap, v.angle, v.included, v.root_face, v.radius), (2.0, Some(50.0), Some(50.0), Some(1.0), None));
+    assert!((v.width - (2.0 + 10.0 * 25f64.to_radians().det_tan())).abs() < 1e-12, "{v:?}");
+    let u = groove_dims("u", 15.0, &own).unwrap();
+    assert_eq!((u.angle, u.included, u.radius), (Some(10.0), Some(20.0), Some(6.0)));
+    for (groove, angle) in [("v", 50.0), ("x", 50.0), ("bevel", 47.5), ("u", 10.0), ("jj", 15.0)] {
+        let depth = basic_depth(groove);
+        let width = groove_dims(groove, depth, &own).unwrap().width;
+        let back = angle_for_width(groove, depth, &own, width).unwrap();
+        assert!((back - angle).abs() < 1e-6, "{groove}: {back}");
+        assert!(angle_for_width(groove, depth, &own, 0.5).is_err(), "{groove}: narrower than its gap");
+    }
+    let asked = GrooveAsked { root_face: Some(0.0), gap: Some(0.0), angle: Some(90.0), radius: None };
+    assert!((groove_dims("v", 6.0, &asked).unwrap().width - 12.0).abs() < 1e-9, "flanks at 45 degrees from the root");
+    for &groove in crate::weld::ALL_GROOVES {
+        let dims = groove_dims(groove, basic_depth(groove), &own).unwrap_or_else(|e| panic!("{groove}: {e}"));
+        assert!(dims.width > dims.gap || groove == "square", "{groove}: {dims:?}");
+    }
+    let flare = groove_dims("flare_v", 10.0, &GrooveAsked { gap: Some(1.0), ..own }).unwrap();
+    assert_eq!((flare.width, flare.angle), (11.0, None));
+    assert!(angle_for_width("flare_v", 10.0, &own, 12.0).is_err() && angle_for_width("square", 6.0, &own, 12.0).is_err());
+}
+
+/// Part of a path over its corner, and a fillet's end shapes as on parts: a taper's 45-degree ramp
+/// takes `A · c` off an end, `c = 2√2` the section's centroid out from the root; a round end takes
+/// more off than nothing and less than its whole reach; on an arc too, and a weld shorter than its
+/// two ends still builds. A closed path has none.
+#[test]
+fn a_length_of_a_path_and_shaped_ends_build_as_on_parts() {
+    let bent = exact_path(&lines(&[v(0.0, 0.0, 0.0), v(40.0, 0.0, 0.0), v(40.0, 30.0, 0.0)])).unwrap();
+    let part = sub_path(&bent, [30.0, 50.0]).unwrap();
+    assert_eq!(part, lines(&[v(30.0, 0.0, 0.0), v(40.0, 0.0, 0.0), v(40.0, 10.0, 0.0)]));
+    assert_eq!(sub_path(&bent, [0.0, 70.0]).unwrap(), bent);
+    assert!(sub_path(&bent, [80.0, 90.0]).is_err());
+    // what the From/To arrows slide on: on the path all along, its corner among the points
+    let round = [bent[0], PathSeg::Arc { a: v(40.0, 0.0, 0.0), center: v(40.0, 30.0, 0.0), axis: v(0.0, 0.0, 1.0), angle: PI }];
+    for (path, total) in [(&bent[..], 70.0), (&round[..], 40.0 + 30.0 * PI)] {
+        let course = path_course(path).unwrap();
+        let (first, last) = (course[0], course[course.len() - 1]);
+        assert!(first.0 == 0.0 && (last.0 - total).abs() < 1e-9, "{first:?} to {last:?}");
+        assert!(course.iter().any(|(s, p)| (s - 40.0).abs() < 1e-9 && len(Vec3::from(*p) - v(40.0, 0.0, 0.0)) < 1e-9), "{course:?}");
+        for w in course.windows(2) {
+            assert!(w[1].0 > w[0].0 && w[1].0 - w[0].0 <= total / 64.0 + 1e-9, "{w:?}");
+        }
+        for (s, p) in course {
+            assert!(len(Vec3::from(p) - station(path, s).unwrap().0) < 1e-9, "{s}: {p:?}");
+        }
+    }
+
+    let shaped = |path: &[PathSeg], ends: [End; 2]| -> f64 {
+        let got = float_weld_ended(path, UP, &fillet(), &flat(), ends).unwrap();
+        assert_eq!(got.welds.len(), 1, "{ends:?}");
+        check(&got.welds[0], &format!("{ends:?}"));
+        volume(&got.welds[0])
+    };
+    let straight = lines(&[v(0.0, 0.0, 0.0), v(40.0, 0.0, 0.0)]);
+    let ramp = AREA * 2.0 * 2f64.sqrt();
+    close(shaped(&straight, [End::Taper, End::Square]), AREA * 40.0 - ramp, "tapered start");
+    close(shaped(&straight, [End::Taper, End::Taper]), AREA * 40.0 - 2.0 * ramp, "both tapered");
+    let round = shaped(&straight, [End::Square, End::Round]);
+    assert!(round < AREA * 40.0 && round > AREA * (40.0 - LEG), "rounded end: {round}");
+    let arc = [PathSeg::Arc { a: v(50.0, 0.0, 0.0), center: Vec3::ZERO, axis: v(0.0, 0.0, 1.0), angle: FRAC_PI_2 }];
+    let whole = shaped(&arc, [End::Square; 2]);
+    for ends in [[End::Taper; 2], [End::Round; 2]] {
+        let got = shaped(&arc, ends);
+        assert!(got < whole && got > 0.8 * whole, "{ends:?} on an arc: {got} of {whole}");
+        let short = shaped(&lines(&[v(0.0, 0.0, 0.0), v(5.0, 0.0, 0.0)]), ends);
+        assert!(short > 0.0 && short < 5.0 * AREA, "{ends:?} on a short weld: {short}");
+    }
+    let square = lines(&[v(0.0, 0.0, 0.0), v(20.0, 0.0, 0.0), v(20.0, 20.0, 0.0), v(0.0, 20.0, 0.0), v(0.0, 0.0, 0.0)]);
+    let (ends, none) = (shaped(&square, [End::Round; 2]), shaped(&square, [End::Square; 2]));
+    assert!((ends - none).abs() < 1e-9, "a closed path has no ends");
+}
+
+/// A floating edge weld's cap 6 wide melted 2 into the edges, flat: 12 mm² along 100. Tacks 10
+/// long at 10..20 and 50..60: half ellipsoids ½ · 4/3 π · 5 · r² with r a tack's radius, each valid,
+/// standing on the sketch (none of them below it). A layer 2 thick on a 10 mm square, run either
+/// way round: 200; an open profile is refused.
+#[test]
+fn an_edge_cap_tacks_and_a_layer_float_on_a_sketch() {
+    let path = lines(&[v(0.0, 0.0, 0.0), v(100.0, 0.0, 0.0)]);
+    let (cap, _) = one(&path, &edge_section(6.0, 2.0, false).unwrap(), &flat());
+    close(volume(&cap), 1200.0, "edge cap");
+    let r = crate::weld_tack::RADIUS;
+    let tacks = float_tacks(&path, UP, &[[10.0, 20.0], [50.0, 60.0]], r).unwrap();
+    assert_eq!(tacks.len(), 2);
+    for tack in &tacks {
+        check(tack, "tack");
+        close(volume(tack), 0.5 * 4.0 / 3.0 * PI * 5.0 * r * r, "tack");
+        let bounds = tack.exact_bounds().unwrap();
+        assert!(bounds.min.z > -1e-9, "standing on the sketch: {bounds:?}");
+    }
+    assert!((path_length(&path).unwrap() - 100.0).abs() < 1e-12);
+    let square = [v(0.0, 0.0, 0.0), v(10.0, 0.0, 0.0), v(10.0, 10.0, 0.0), v(0.0, 10.0, 0.0), v(0.0, 0.0, 0.0)];
+    let mut backwards = square;
+    backwards.reverse();
+    for points in [square, backwards] {
+        let layer = float_layer(&lines(&points), UP, 2.0).unwrap();
+        check(&layer, "layer");
+        close(volume(&layer), 200.0, "layer");
+    }
+    assert!(float_layer(&lines(&square[..4]), UP, 2.0).is_err(), "an open profile");
 }
 
 #[test]
@@ -206,6 +387,26 @@ fn an_arc_tighter_than_the_weld_is_refused() {
     let got = float_weld(&path, UP, &fillet(), &flat()).unwrap_err();
     let FloatRefusal::ArcTighterThanSection { piece: 0, radius, reach } = got else { panic!("{got:?}") };
     assert!((radius - 5.0).abs() < 1e-9 && (reach - LEG).abs() < 1e-9, "{radius} {reach}");
+}
+
+/// FP09, FP31, FP32, FP01: a convex face's reach is its arc's, not its whole circle's. Legs 6
+/// with a face 1 high (its circle of radius 9.5 about (-3.01, -3.01)) reach 6 toward a bend's
+/// centre, where the circle would say 6.49: an arc of radius 6.3 builds. Tapered both ends along a
+/// line 40 long, the bead runs from end to end, each ramp as long as the section is high (5.24),
+/// where the circle would put the ramps' foot 13.8 behind the root and cut 19 mm off each end.
+#[test]
+fn a_convex_face_reaches_as_far_as_its_arc_convexreach() {
+    let convex = FillOptions { face: Contour::Convex { height: 1.0 }, ..flat() };
+    let bend = [PathSeg::Arc { a: v(6.3, 0.0, 0.0), center: Vec3::ZERO, axis: v(0.0, 0.0, 1.0), angle: FRAC_PI_2 }];
+    one(&bend, &fillet(), &convex);
+    let straight = lines(&[v(0.0, 0.0, 0.0), v(40.0, 0.0, 0.0)]);
+    let got = float_weld_ended(&straight, UP, &fillet(), &convex, [End::Taper; 2]).unwrap();
+    let [body] = &got.welds[..] else { panic!("one weld: {}", got.welds.len()) };
+    check(body, "tapered convex");
+    let bb = body.exact_bounds().unwrap();
+    assert!(bb.min.x.abs() < 1e-6 && (bb.max.x - 40.0).abs() < 1e-6, "end to end: {bb:?}");
+    let section = AREA + segment(LEG * 2f64.sqrt(), 1.0);
+    assert!(volume(body) > section * (40.0 - 2.0 * 5.3), "ramps as long as the section is high: {}", volume(body));
 }
 
 #[test]
@@ -277,15 +478,16 @@ fn along_a_sketch_spline_the_weld_follows_its_proved_arcs() {
     assert!((length - curve).abs() < 1e-3 * curve, "{length} against {curve}");
     let (body, notes) = one(&[PathSeg::Curve { plane: Plane::XY, seg: S_CUBIC }], &fillet(), &flat());
     assert!(notes.is_empty(), "{notes:?}");
-    close(volume(&body), AREA * length, "along the cubic's arcs");
+    near(volume(&body), AREA * length, "along the cubic's arcs");
 }
 
 /// W16: refusals and notes name the piece of the path as given, not of its fitted arcs: a line, then
 /// a cubic too tight for the weld (it turns left within about 1 at its end, the legs reach 6)
 /// refused as piece 1; a line then the S cubic builds; the S cubic then a line starting 1 off its
-/// end is refused at joint 1; a 3D sketch's spline is refused as not built yet.
+/// end is refused at joint 1; a 3D sketch's spline too tight is refused as its own piece too, and one
+/// of no length as a curve nothing follows.
 #[test]
-fn a_spline_too_tight_is_refused_as_its_own_piece_and_a_3d_spline_as_not_built() {
+fn a_spline_too_tight_is_refused_as_its_own_piece() {
     let tight = Seg2::Cubic { p0: Vec2::new(0.0, 0.0), p1: Vec2::new(1.0, 1.0), p2: Vec2::new(2.0, -1.0), p3: Vec2::new(3.0, 0.0) };
     let path = [line(v(-10.0, 0.0, 0.0), v(0.0, 0.0, 0.0)), PathSeg::Curve { plane: Plane::XY, seg: tight }];
     let got = float_weld(&path, UP, &fillet(), &flat());
@@ -295,8 +497,290 @@ fn a_spline_too_tight_is_refused_as_its_own_piece_and_a_3d_spline_as_not_built()
     assert!(notes.is_empty(), "{notes:?}");
     let apart = [PathSeg::Curve { plane: Plane::XY, seg: S_CUBIC }, line(v(31.0, 0.0, 0.0), v(40.0, 0.0, 0.0))];
     assert_eq!(float_weld(&apart, UP, &fillet(), &flat()).unwrap_err(), FloatRefusal::NotJoined { joint: 1 });
-    let spline = cad_geom::bezier::SpaceBezier::cubic([v(0.0, 0.0, 0.0), v(10.0, 10.0, 5.0), v(20.0, -10.0, 5.0), v(30.0, 0.0, 0.0)]).unwrap();
-    assert_eq!(float_weld(&[PathSeg::Bezier(spline)], UP, &fillet(), &flat()).unwrap_err(), FloatRefusal::FreeCurve { piece: 0 });
+    let tight = cubic([v(0.0, 0.0, 0.0), v(1.0, 1.0, 0.5), v(2.0, -1.0, 0.5), v(3.0, 0.0, 0.0)]);
+    let got = float_weld(&[line(v(-10.0, -10.0, 0.0), v(0.0, 0.0, 0.0)), tight], UP, &fillet(), &flat());
+    assert!(matches!(got, Err(FloatRefusal::ArcTighterThanSection { piece: 1, .. })), "{got:?}");
+    let point = cubic([v(1.0, 0.0, 0.0); 4]);
+    assert_eq!(float_weld(&[point], UP, &fillet(), &flat()).unwrap_err(), FloatRefusal::FreeCurve { piece: 0 });
+}
+
+/// The cubic over `p` as a 3D sketch's path piece.
+fn cubic(p: [Vec3; 4]) -> PathSeg {
+    PathSeg::Bezier(cad_geom::bezier::SpaceBezier::cubic(p).unwrap())
+}
+
+/// A 3D sketch's arc in a tilted plane, a quarter turn of radius 50: the weld is exact, its section
+/// turned about the arc's axis (Pappus), its centroid wherever the sketch's up puts it.
+#[test]
+fn along_a_3d_arc_in_a_tilted_plane_the_weld_is_its_section_turned() {
+    let (center, axis) = (v(5.0, 6.0, 7.0), v(0.6, 0.0, 0.8));
+    // from a start along y the arc runs across y, and its weld's left is toward the centre
+    let arc = PathSeg::Arc { a: center + v(0.0, 50.0, 0.0), center, axis, angle: FRAC_PI_2 };
+    let (body, notes) = one(&[arc], &fillet(), &flat());
+    assert!(notes.is_empty(), "{notes:?}");
+    // the direction at the start is axis × y = (-0.8, 0, 0.6): the sketch's up square to it is
+    // (0.6, 0, 0.8), the axis itself, so the first leg points at the centre, its centroid 2 nearer
+    close(volume(&body), AREA * 48.0 * FRAC_PI_2, "a tilted arc");
+}
+
+/// W82: a 3D sketch's spline that lies in a plane is the weld of the same spline drawn on it, on the
+/// sketch's plane and on a tilted one.
+#[test]
+fn along_a_flat_3d_spline_the_weld_is_the_sketch_spline_s() {
+    let Seg2::Cubic { p0, p1, p2, p3 } = S_CUBIC else { panic!("a cubic") };
+    let tilted = Plane::from_normal(v(3.0, -4.0, 5.0), v(1.0, 2.0, 5.0)).unwrap();
+    for plane in [Plane::XY, tilted] {
+        let drawn = PathSeg::Curve { plane, seg: S_CUBIC };
+        let in_space = cubic([p0, p1, p2, p3].map(|p| plane.to_world(p)));
+        let up: [f64; 3] = plane.normal().into();
+        let weld = |piece: PathSeg| float_weld(&[piece], up, &fillet(), &flat()).unwrap();
+        let (want, got) = (weld(drawn), weld(in_space));
+        assert!(got.notes.is_empty() && got.welds.len() == 1, "{:?}", got.notes);
+        check(&got.welds[0], "a flat 3D spline");
+        near(volume(&got.welds[0]), volume(&want.welds[0]), "a flat 3D spline");
+        let (p, q) = (got.welds[0].exact_bounds().unwrap(), want.welds[0].exact_bounds().unwrap());
+        assert!(len(p.min - q.min) < 0.02 && len(p.max - q.max) < 0.02, "{p:?} against {q:?}");
+    }
+}
+
+/// A helix of radius 50 rising 80 a turn, half a turn of it, as four cubics tangent end to end: a
+/// spline in no plane.
+fn helix() -> Vec<PathSeg> {
+    let rise = 80.0 / (2.0 * PI);
+    let at = |s: f64| v(50.0 * s.det_cos(), 50.0 * s.det_sin(), rise * s);
+    let third = |s: f64| v(-50.0 * s.det_sin(), 50.0 * s.det_cos(), rise) * (PI / 12.0);
+    (0..4)
+        .map(|i| {
+            let (s, e) = (f64::from(i) * PI / 4.0, f64::from(i + 1) * PI / 4.0);
+            cubic([at(s), at(s) + third(s), at(e) - third(e), at(e)])
+        })
+        .collect()
+}
+
+/// Along a helix's spline the weld is one valid body with no notice, swept along arcs proved within
+/// [`FREE_CURVE_TOL`] of it, so as long as it, and its volume is those arcs' by Pappus to a
+/// thousandth, its faces one for each side along all of them. The From/To
+/// arrows' points lie on the helix.
+#[test]
+fn along_a_helix_s_spline_the_weld_is_one_body_on_it() {
+    let path = helix();
+    let arcs = exact_path(&path).unwrap();
+    assert!(arcs.len() > path.len() && arcs.iter().all(|p| matches!(p, PathSeg::Arc { .. } | PathSeg::Line { .. })), "{} pieces", arcs.len());
+    let want: f64 = path.iter().map(|p| p.length().unwrap()).sum();
+    let length = path_length(&arcs).unwrap();
+    assert!((length - want).abs() < 1e-3 * want, "{length} against {want}");
+    let (body, notes) = one(&path, &fillet(), &flat());
+    assert!(notes.is_empty(), "{notes:?}");
+    // the weld swept as one is its pieces' sections turned, each by Pappus, added up
+    let (mut up, mut pappus) = (UP, 0.0);
+    for piece in &arcs {
+        let (_, along) = station(&[*piece], 0.0).unwrap();
+        let [t, n] = affine::orthonormal_axes(along.into(), up).unwrap();
+        pappus += match *piece {
+            PathSeg::Arc { a, center, angle, .. } => {
+                let centroid = a + left_of(t.into(), n.into()).unwrap() * 2.0 + Vec3::from(n) * 2.0;
+                // how far the centroid stands from the arc's axis: along its radius alone
+                let out = (a - center) * (1.0 / len(a - center));
+                let from_center = centroid - center;
+                AREA * angle * (from_center.x * out.x + from_center.y * out.y + from_center.z * out.z)
+            }
+            _ => AREA * piece_length(piece).unwrap(),
+        };
+        up = up_at(&[*piece], n, piece_length(piece).unwrap(), false).unwrap();
+    }
+    near(volume(&body), pappus, "the helix's arcs");
+    assert_eq!(body.record().faces.len(), 5, "a face a side and one at each end, no line across the bead");
+    let rise = 80.0 / (2.0 * PI);
+    for (_, p) in path_course(&arcs).unwrap() {
+        let on = v(50.0 * (p[2] / rise).det_cos(), 50.0 * (p[2] / rise).det_sin(), p[2]);
+        // (the four cubics keep to the helix within 0.05)
+        assert!(len(Vec3::from(p) - on) < 0.06, "{p:?} off the helix");
+    }
+}
+
+/// A 3D spline as drawn by hand: through twelve points some 60 apart, up and down and from side to
+/// side, about 700 long, its arcs some hundreds.
+fn drawn_spline() -> Vec<PathSeg> {
+    let points: Vec<Vec3> = [
+        [0.0, 0.0, 0.0],
+        [55.0, -24.0, -20.0],
+        [110.0, -10.0, 5.0],
+        [165.0, 30.0, -4.0],
+        [220.0, 14.0, 18.0],
+        [275.0, -28.0, 30.0],
+        [330.0, -40.0, 8.0],
+        [385.0, -6.0, -12.0],
+        [440.0, 22.0, 6.0],
+        [495.0, -14.0, 24.0],
+        [550.0, -30.0, 2.0],
+        [605.0, 10.0, -14.0],
+    ]
+    .map(Vec3::from)
+    .to_vec();
+    solidcraft_geom::catmull_rom::beziers(&points).unwrap().into_iter().map(cubic).collect()
+}
+
+/// Along a long 3D spline the weld is one valid body of five faces, and so is each From/To of it and
+/// each with a round face; a closed flat spline contour's is a ring with two faces a side.
+#[test]
+fn along_a_long_drawn_3d_spline_the_weld_has_a_face_a_side() {
+    let arcs = exact_path(&drawn_spline()).unwrap();
+    let length = path_length(&arcs).unwrap();
+    assert!(arcs.len() > 100, "{} arcs", arcs.len());
+    let round = FillOptions { run_out: None, face: Contour::Convex { height: 1.0 }, ..flat() };
+    for (span, options) in [([0.0, length], flat()), ([0.0, length], round), ([123.4, 567.8], flat())] {
+        let up = up_at(&arcs, UP, span[0], true).unwrap();
+        let got = float_weld(&sub_path(&arcs, span).unwrap(), up, &fillet(), &options).unwrap();
+        assert!(got.welds.len() == 1 && got.notes.is_empty(), "{:?}", got.notes);
+        check(&got.welds[0], "a long 3D spline");
+        assert_eq!(got.welds[0].record().faces.len(), 5);
+        let bare = (volume(&got.welds[0]) / (span[1] - span[0]) / AREA - 1.0).abs();
+        assert!(bare < 0.5, "{bare}");
+    }
+    // its ends shaped, the weld is still one solid: less off a rounded end than a straight one
+    let whole = AREA * length;
+    let mut left = Vec::new();
+    for (ends, faces) in [([End::Taper; 2], 11), ([End::Round; 2], 5), ([End::Square, End::Taper], 8)] {
+        let got = float_weld_ended(&arcs, UP, &fillet(), &flat(), ends).unwrap();
+        check(&got.welds[0], &format!("{ends:?}"));
+        assert_eq!(got.welds[0].record().faces.len(), faces, "{ends:?}");
+        left.push(volume(&got.welds[0]));
+    }
+    assert!(left[0] < left[2] && left[1] < whole * 1.01 && left.iter().all(|v| *v > 0.9 * whole), "{left:?} of {whole}");
+    // a wavy ring of eight spans round a circle of radius 60, the weld on its inside
+    let at = |k: i32| f64::from(k) * PI / 4.0;
+    let on = |a: f64| v((60.0 + 6.0 * (4.0 * a).det_cos()) * a.det_cos(), (60.0 + 6.0 * (4.0 * a).det_cos()) * a.det_sin(), 0.0);
+    let way = |a: f64| {
+        let (r, dr) = (60.0 + 6.0 * (4.0 * a).det_cos(), -24.0 * (4.0 * a).det_sin());
+        v(dr * a.det_cos() - r * a.det_sin(), dr * a.det_sin() + r * a.det_cos(), 0.0) * (PI / 12.0)
+    };
+    let ring: Vec<PathSeg> =
+        (0..8).map(|k| cubic([on(at(k)), on(at(k)) + way(at(k)), on(at((k + 1) % 8)) - way(at(k + 1)), on(at((k + 1) % 8))])).collect();
+    let (body, notes) = one(&ring, &fillet(), &flat());
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(body.record().faces.len(), 6, "two faces a side and no ends");
+}
+
+/// What a weld along a long drawn 3D spline costs, step by step, against the sweep arc by arc it was
+/// built with before, and against the least any bead can cost here: the kernel's plainest solid of
+/// the same section (one straight extrusion), and checking and meshing the finished weld. A report,
+/// run by name on its own.
+#[test]
+#[ignore = "a timing, run on its own"]
+fn time_a_weld_along_a_long_3d_spline() {
+    use std::time::Instant;
+    let ms = |from: Instant| from.elapsed().as_secs_f64() * 1e3;
+    let median = |work: &dyn Fn()| {
+        let mut times: Vec<f64> = (0..21)
+            .map(|_| {
+                let from = Instant::now();
+                work();
+                ms(from)
+            })
+            .collect();
+        times.sort_by(f64::total_cmp);
+        times[10]
+    };
+    let path = drawn_spline();
+    let arcs = exact_path(&path).unwrap();
+    let length = path_length(&arcs).unwrap();
+    eprintln!("TIME spline: {} arcs, {length:.0} mm", arcs.len());
+    let region = fill_section(&fillet(), &flat()).unwrap().region;
+    let (start, along) = station(&arcs, 0.0).unwrap();
+    let [t, n] = affine::orthonormal_axes(along.into(), UP).unwrap();
+    let plane = Plane { origin: start, x: left_of(t.into(), n.into()).unwrap(), y: n.into() };
+    let display = |body: &Body| {
+        // (a new body each time, so no mesh kept on it is counted)
+        let shown = Body::from_record(body.record().clone()).unwrap();
+        shown.mesh(&solidcraft_kernel::MeshTolerance::chord(0.02)).unwrap().triangles.len()
+    };
+
+    let fit = median(&|| drop(exact_path(&path).unwrap()));
+    let section = median(&|| drop(fill_section(&fillet(), &flat()).unwrap()));
+    let weld = float_weld(&arcs, UP, &fillet(), &flat()).unwrap().welds.remove(0);
+    let solid = median(&|| drop(sweep_smooth(&plane, &region, &arcs, SMOOTH_TOL, [PathEnd::Square; 2]).unwrap().unwrap()));
+    let whole = median(&|| drop(float_weld(&exact_path(&path).unwrap(), UP, &fillet(), &flat()).unwrap()));
+    let part = sub_path(&arcs, [100.0, length - 100.0]).unwrap();
+    let up = up_at(&arcs, UP, 100.0, true).unwrap();
+    let dragged = median(&|| drop(float_weld(&part, up, &fillet(), &flat()).unwrap()));
+    let checked = median(&|| drop(Body::from_record(weld.record().clone()).unwrap()));
+    let drawn = median(&|| assert!(display(&weld) > 0));
+    let plainest = median(&|| drop(extrude_planar_regions(&plane, std::slice::from_ref(&region), 0.0, length).unwrap()));
+    eprintln!("TIME new: whole weld {whole:.2} ms (arcs with their proof {fit:.2}, section {section:.2}, solid {solid:.2})");
+    eprintln!("TIME new: a From/To step {dragged:.2} ms, its picture {drawn:.2} ms ({} triangles)", display(&weld));
+    let ended = |ends: [End; 2]| median(&|| drop(float_weld_ended(&arcs, UP, &fillet(), &flat(), ends).unwrap()));
+    eprintln!(
+        "TIME ends: square {:.2} ms, tapered {:.2} ms, rounded {:.2} ms",
+        ended([End::Square; 2]),
+        ended([End::Taper; 2]),
+        ended([End::Round; 2])
+    );
+    // as before: the ends cut on their own and united with the rest
+    let from = Instant::now();
+    let l = 4.0_f64.min(piece_length(&arcs[0]).unwrap());
+    let first = sub_path(&arcs, [0.0, l]).unwrap();
+    let shape = EndShape::of(&fillet(), &region).unwrap();
+    let cut = end_body(first[0], l, UP, &fillet(), &flat(), &shape, End::Round, true);
+    let joined = cut.and_then(|tip| united(&[weld.clone(), tip]));
+    eprintln!("TIME ends before: one rounded end cut and united {:.0} ms ({})", ms(from), if joined.is_ok() { "built" } else { "refused" });
+    eprintln!("TIME limit: the kernel's plainest solid (a straight bar of this section) {plainest:.2} ms, checking a finished weld {checked:.2} ms");
+
+    // the sweep arc by arc, as before: its solid, then its picture
+    let mut run = Vec::new();
+    let mut up = UP;
+    for piece in &arcs {
+        let (a, along) = station(&[*piece], 0.0).unwrap();
+        let [t, n] = affine::orthonormal_axes(along.into(), up).unwrap();
+        run.push((*piece, Plane { origin: a, x: left_of(t.into(), n.into()).unwrap(), y: n.into() }));
+        up = up_at(&[*piece], n, piece_length(piece).unwrap(), false).unwrap();
+    }
+    let from = Instant::now();
+    let bodies = exact_bodies(&region, &run);
+    let pieces = bodies.as_ref().map_or(0, Vec::len);
+    let before = bodies.and_then(|b| united(&b));
+    let built = ms(from);
+    match before {
+        Ok(body) => {
+            let from = Instant::now();
+            let triangles = display(&body);
+            let faces = body.record().faces.len();
+            eprintln!("TIME before: {built:.0} ms in {pieces} sweep(s), {faces} faces, its picture {:.0} ms ({triangles} triangles)", ms(from));
+        }
+        Err(why) => eprintln!("TIME before: {built:.0} ms in {pieces} sweep(s), then refused: {why}"),
+    }
+    eprintln!("TIME gain: the weld {:.0} times faster", built / whole);
+}
+
+/// A part of a path that has turned out of its first plane stands as the whole weld does there: the
+/// helix welded from its start to 60 and from 60 on fill what the whole does, with nothing twice;
+/// its shaped ends take off no more than a line's do; and up the side of a frame (a corner out of
+/// the plane) the section is the corner's.
+#[test]
+fn a_part_of_a_3d_path_stands_as_the_whole_weld_does() {
+    let arcs = exact_path(&helix()).unwrap();
+    let length = path_length(&arcs).unwrap();
+    let whole = one(&arcs, &fillet(), &flat()).0;
+    let part = |span: [f64; 2]| {
+        let up = up_at(&arcs, UP, span[0], true).unwrap();
+        let got = float_weld(&sub_path(&arcs, span).unwrap(), up, &fillet(), &flat()).unwrap();
+        check(&got.welds[0], "a part");
+        got.welds[0].clone()
+    };
+    let (before, after) = (part([0.0, 60.0]), part([60.0, length]));
+    near(volume(&before) + volume(&after), volume(&whole), "two parts");
+    near(volume(&united(&[before, after]).unwrap()), volume(&whole), "two parts as one");
+    let ended = float_weld_ended(&arcs, UP, &fillet(), &flat(), [End::Taper; 2]).unwrap();
+    check(&ended.welds[0], "tapered ends");
+    let off = volume(&whole) - volume(&ended.welds[0]);
+    let ramps = 2.0 * AREA * 2.0 * 2f64.sqrt();
+    assert!((off / ramps - 1.0).abs() < 0.1, "the ends take off {off}, {ramps} on a line");
+    assert_eq!(ended.welds[0].record().faces.len(), 11, "each side creased where an end starts, and no more");
+    // along x, then up z: the sketch's up has turned to -x
+    let corner = lines(&[v(0.0, 0.0, 0.0), v(30.0, 0.0, 0.0), v(30.0, 0.0, 20.0)]);
+    for (s, ahead, want) in [(10.0, true, UP), (30.0, false, UP), (30.0, true, [-1.0, 0.0, 0.0]), (45.0, false, [-1.0, 0.0, 0.0])] {
+        let got = up_at(&corner, UP, s, ahead).unwrap();
+        assert!(len(Vec3::from(got) - Vec3::from(want)) < 1e-12, "{s}: {got:?}");
+    }
 }
 
 /// W16: a spline dragged nearly straight (a sag of 1e-5 over 100, its radius near 5e7) builds as
@@ -394,5 +878,6 @@ fn along_a_long_wiggly_spline_the_weld_is_one_body() {
     }
     let (body, notes) = one(&path, &fillet(), &flat());
     assert!(notes.is_empty(), "{notes:?}");
-    close(volume(&body), AREA * length, "along a long, wiggly spline");
+    near(volume(&body), AREA * length, "along a long, wiggly spline");
+    assert_eq!(body.record().faces.len(), 5, "a face a side and one at each end");
 }
