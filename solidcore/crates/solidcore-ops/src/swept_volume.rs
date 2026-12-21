@@ -116,7 +116,7 @@ fn envelope_embeds(cut: &Body, s: &Sorted, motion: &Motion) -> Result<bool> {
 }
 
 /// Whether the cut body is certified convex: one lump of one shell, every face bulging out
-/// ([`kernel::bulges_out`]), and every edge between two faces convex at its middle and turning
+/// ([`kernel::face_bulges_out`]), and every edge between two faces convex at its middle and turning
 /// the same all along ([`kernel::edge_turn_constant`], [`kernel::edge_convex`]). A closed,
 /// connected set that is locally convex everywhere is convex.
 fn convex(cut: &Body, s: &Sorted) -> Result<bool> {
@@ -126,7 +126,8 @@ fn convex(cut: &Body, s: &Sorted) -> Result<bool> {
     }
     for (face, &(p, n)) in record.faces.iter().zip(&s.inside) {
         let surface = surface_of(&face.surface)?;
-        if !kernel::bulges_out(&surface, p, n) {
+        let carrier = face.nurbs.as_ref().map(surface_of).transpose()?;
+        if !kernel::face_bulges_out(&surface, carrier.as_ref(), face.domain, p, n) {
             return Ok(false);
         }
     }
@@ -589,11 +590,14 @@ fn assemble(
             .map_err(invalid)?;
         let t = source.interval;
         let unit = [0.0, 1.0];
-        // a slide's wall whose corner runs along the slide is built on its curve carried on
-        // past that end, so the surface's corner is not a flat one; the face keeps the edge
+        // a wall whose corner runs along the motion is built on its curve continued past the
+        // edge, so the corner of its surface is not that one (the face stays the edge's); a
+        // slide's curve is carried on by its own construction, which also takes a corner that
+        // runs almost along the slide
         let along = match motion {
-            Motion::Slide { by } => kernel::slide_wall_curve(*by, &along, t).unwrap_or(along),
-            _ => along,
+            Motion::Slide { by } => kernel::slide_wall_curve(*by, &along, t)
+                .unwrap_or_else(|| kernel::wall_carrier(motion, &along, t)),
+            _ => kernel::wall_carrier(motion, &along, t),
         };
         let wall = kernel::wall(motion, &along, t, record.tolerance).map_err(refused)?;
         // a flat wall is the plane it lies in, its trims the kernel's
