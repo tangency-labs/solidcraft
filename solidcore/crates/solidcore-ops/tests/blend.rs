@@ -15959,6 +15959,45 @@ fn a_variable_round_with_a_small_corner_in_its_law_is_split_there() {
     }
 }
 
+/// A law corner too slight for the angle test on the round's curves is a corner too: 1.5 -> m
+/// -> 3 at 0, 0.5 and 1 along a 40 edge of a 60 x 40 x 25 box, where m = 2.25 is the straight
+/// line. With d = m - 2.25 the slope jumps by d/10 per mm and the centre line turns by about
+/// sqrt(2) d/10: 0.48 degrees at m = 2.31, under the half degree the test asks, so the round
+/// was built smoothly across the corner as one face, up to 0.108 mm3 off its balls (and m =
+/// 2.26 was refused by the check of the result).
+///
+/// The box less what the balls leave outside, the least depth over the balls touching both
+/// faces integrated over the edge and the rail (Gauss, 24 points a span, by a separate
+/// program): the volumes below. On the straight line the round keeps its one face; a peak has
+/// one face a side, a dip the corner ball's zone between them.
+#[test]
+fn a_variable_round_with_a_slight_corner_in_its_law_is_split_there() {
+    all_fixes();
+    let knots = [0.0, 0.0, 0.5, 1.0, 1.0];
+    // the middle radius, the volume, the faces
+    let cases: [(f64, f64, usize); 7] = [
+        (2.25, 59954.95491, 7),
+        (2.255, 59954.85824, 8),
+        (2.26, 59954.76142, 8),
+        (2.31, 59953.78539, 8),
+        (2.245, 59955.05147, 9),
+        (2.24, 59955.14787, 9),
+        (2.19, 59956.10411, 9),
+    ];
+    for (middle, want, faces) in cases {
+        let b = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 25.0]).unwrap();
+        let e = edge_at(&b, [-30.0, 0.0, 25.0]);
+        let start = vertex_at(&b, [-30.0, -20.0, 25.0]);
+        fillet_variable(&b, e, start, 1, &knots, &[1.5, middle, 3.0])
+            .unwrap_or_else(|e| panic!("{middle}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{middle}:\n{}", report.text);
+        let got = volume(&b);
+        assert!((got - want).abs() <= 2e-3, "{middle}: {got}, want {want}");
+        assert_eq!(b.counts().unwrap()[0], faces, "{middle}");
+    }
+}
+
 /// A single round on a 20 mm cube's edge is taken off by `delete_fillet_chain` like a chain:
 /// the cube comes back. A plane of the cube is no fillet: `None`, no error.
 #[test]
