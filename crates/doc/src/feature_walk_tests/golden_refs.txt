@@ -150,7 +150,7 @@ cable_body
 solid_sweep
   sketches: [1]
   remap_refs: path_sketch, target_features[0]
-  remap_bodies: targets[0]
+  remap_bodies: tool, targets[0]
 frame_member
   sketches: [1]
   remap_refs: pairs[0].a.feature, path_sketch
