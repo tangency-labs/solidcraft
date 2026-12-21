@@ -4864,6 +4864,30 @@ mod tests {
         run(&mut s, "parts.resize", json!({"component": screw, "size": "M8", "length": 20}));
         assert!(near(z(&s), want8), "{:?} {want8:?}", z(&s));
 
+        // A DIN 7997 wood screw has a rim above its cone and is seated the same way: in a 90°
+        // countersink Ø9 over a Ø4.5 bore, a 4 resized to 3.5 sits as a 3.5 inserted there, its
+        // head top at 9.18, not at the 4's 9.70.
+        let wood = json!({"position": [20, 15, 10], "type": "countersink", "diameter": 4.5, "cs_diameter": 9, "cs_angle": "90 deg", "depth": 10});
+        let screwed = |size: &str| {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "body_name": "Board"}));
+            run(&mut s, "solid.hole", wood.clone());
+            let r = run(&mut s, "parts.fastener", json!({"family": "wood_screw", "size": size, "length": 30, "at": [23.5, 15, 9]}));
+            assert!(r["joint"].as_u64().is_some(), "{r}");
+            (s, r["component"].clone())
+        };
+        let wood_z = |s: &Session| {
+            let (lo, hi) = bbox(s, "Wood Screw");
+            [lo.z, hi.z]
+        };
+        let (want4, want35) = (wood_z(&screwed("4").0), wood_z(&screwed("3.5").0));
+        assert!((want4[1] - 9.70).abs() < 0.02 && (want35[1] - 9.18).abs() < 0.02, "{want4:?} {want35:?}");
+        let (mut s, screw) = screwed("4");
+        run(&mut s, "parts.resize", json!({"component": screw, "size": "3.5", "length": 30}));
+        assert!(near(wood_z(&s), want35), "{:?} {want35:?}", wood_z(&s));
+        run(&mut s, "parts.resize", json!({"component": screw, "size": "4", "length": 30}));
+        assert!(near(wood_z(&s), want4), "{:?} {want4:?}", wood_z(&s));
+
         // A bore widened since by a later hole is not the one the screw was seated in (its joint no
         // longer finds the face): its seat stays at the point it had, though the resize rebuilds the
         // screw in the timeline before that hole, where the bore is still the old one.
