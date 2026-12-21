@@ -2071,6 +2071,62 @@ fn join_touching_along_an_edge_keeps_a_separate_body() {
     assert_eq!(s.model.state().bodies.len(), 2);
 }
 
+/// #34911: two parallel cylinders overlapping by one tolerance (0.00001 mm) or tangent over a
+/// shorter span meet along a line, not at a point; both the join result and `document.inspect`
+/// (which `solidcraft-cli eval` reports) carry the line-contact notice, while a true point contact
+/// between two spheres still says `at_point`.
+#[test]
+fn join_touching_along_a_line_reports_along_line_and_inspect_shows_notice() {
+    let inv_sqrt2 = 1.0 / 2.0_f64.sqrt();
+    let tilted_tan = 10.0 * inv_sqrt2;
+    let tilted_ov = 9.99999 * inv_sqrt2;
+    let axial_shift = 0.5 * inv_sqrt2;
+    for (label, base1, height1, base2, height2, axis) in [
+        ("origin 0.00001 mm overlap", [0.0, 0.0, -30.0], 60.0, [9.99999, 0.0, -30.0], 60.0, [0.0, 0.0, 1.0]),
+        ("same height 0.00001 mm overlap", [26.0, 0.0, -30.0], 60.0, [35.99999, 0.0, -30.0], 60.0, [0.0, 0.0, 1.0]),
+        ("shorter height 0.00001 mm overlap", [26.0, 0.0, -30.0], 60.0, [35.99999, 0.0, -10.0], 20.0, [0.0, 0.0, 1.0]),
+        ("shorter height exact tangent", [26.0, 0.0, -30.0], 60.0, [36.0, 0.0, -10.0], 20.0, [0.0, 0.0, 1.0]),
+        ("tilted short discs 0.00001 mm overlap (height < radius)", [0.0, 0.0, 0.0], 2.0, [tilted_ov, 0.0, -tilted_ov], 2.0, [1.0, 0.0, 1.0]),
+        (
+            "tilted short discs staggered exact tangent (height < radius)",
+            [0.0, 0.0, 0.0],
+            3.0,
+            [tilted_tan + axial_shift, 0.0, -tilted_tan + axial_shift],
+            2.0,
+            [1.0, 0.0, 1.0],
+        ),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": height1, "base": base1, "axis": axis, "operation": "new", "body_name": "Cyl"}));
+        let r = run(
+            &mut s,
+            "solid.cylinder",
+            json!({"radius": 5, "height": height2, "base": base2, "axis": axis, "operation": "join", "targets": ["Cyl"]}),
+        );
+        assert_eq!(r["notice"]["contact"], "along_line", "{label}: {r}");
+        assert_eq!(r["notice"]["message"], "These bodies only touch along a line, so they were kept as separate bodies.", "{label}: {r}");
+        assert_eq!(r["notice"]["action"]["params"]["set"], json!({"touching": "one_body"}), "{label}: {r}");
+        assert_eq!(s.model.state().bodies.len(), 2, "{label}");
+
+        for detail in [json!({}), json!({"timeline": "summary"})] {
+            let insp = run(&mut s, "document.inspect", detail);
+            let row = &insp["timeline"][1];
+            assert_eq!(row["notice"]["contact"], "along_line", "{label}: {row}");
+            assert_eq!(row["notice"]["message"], "These bodies only touch along a line, so they were kept as separate bodies.", "{label}: {row}");
+            assert_eq!(row["notice"]["action"]["params"]["set"], json!({"touching": "one_body"}), "{label}: {row}");
+            assert!(insp["timeline"][0].get("notice").is_none(), "{label}: first feature has no notice");
+        }
+    }
+
+    // Two spheres tangent at one point still report a point contact.
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 5, "center": [0, 0, 0], "operation": "new", "body_name": "S"}));
+    let r = run(&mut s, "solid.sphere", json!({"radius": 5, "center": [10, 0, 0], "operation": "join", "targets": ["S"]}));
+    assert_eq!(r["notice"]["contact"], "at_point", "{r}");
+    let insp = run(&mut s, "document.inspect", json!({}));
+    assert_eq!(insp["timeline"][1]["notice"]["contact"], "at_point", "{insp}");
+}
+
 /// A 1 mm floor extruded into a through hole, from the sketch the plate was extruded from: the
 /// disc's wall lies on the hole's and its foot in the plate's bottom face. A wedge extruded
 /// sideways on top keeps the plate from being a prism along Z (the 2D route would take it
@@ -13594,7 +13650,8 @@ fn params_docs_list_working_parameters() {
 }
 
 /// Every body-creating feature documents the keys `add_feature` reads for all of them (`name`,
-/// `body_name`), and those that take `targets` say so (#271).
+/// `body_name`), and those that take `targets` say so (#271). Every feature command whose contract
+/// takes `body_names` or `all_bodies_touched` names it in its note (`feature_common_doc!`).
 #[test]
 fn feature_params_docs_list_shared_keys() {
     let mut s = Session::default();
@@ -13610,6 +13667,49 @@ fn feature_params_docs_list_shared_keys() {
     for id in with_targets {
         assert!(params(id).contains("targets?"), "{id}: {}", params(id));
     }
+
+    // The options the shared contract types give many feature commands. `participants` is left
+    // out on purpose: the engine writes it itself when a feature is redefined, and a description
+    // would invite programs to set it.
+    const SHARED: [&str; 2] = ["body_names", "all_bodies_touched"];
+    // Only these six families for now; commands of other families that take the same options
+    // (body, mesh, parts…) are not checked yet.
+    const FAMILIES: [&str; 6] = ["solid.", "surface.", "sheet.", "construct.", "frame.", "plastic."];
+    // `key?:` or `key:`, not part of a longer word.
+    let names = |doc: &str, key: &str| {
+        doc.match_indices(key).any(|(i, _)| {
+            let before = doc[..i].chars().next_back();
+            let after = doc[i + key.len()..].chars().next();
+            !before.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_') && matches!(after, Some('?' | ':'))
+        })
+    };
+    let (mut missing, mut extra) = (Vec::new(), Vec::new());
+    for c in crate::cmd::command_specs() {
+        if !FAMILIES.iter().any(|f| c.id.starts_with(f)) {
+            continue;
+        }
+        let Some(contract) = c.contract else { continue };
+        let keys = contract.allowed_keys();
+        for key in SHARED {
+            if keys.contains(key) && !names(c.params, key) {
+                missing.push(format!("{} ({key})", c.id));
+            }
+        }
+        // The shared text describes `name` and `body_name` too: a note names none of these four
+        // unless the contract takes it.
+        for key in SHARED.iter().chain(&["name", "body_name"]) {
+            if !keys.contains(*key) && names(c.params, key) {
+                extra.push(format!("{} ({key})", c.id));
+            }
+        }
+    }
+    assert!(
+        missing.is_empty(),
+        "{} note(s) do not name an option the contract takes (add `feature_common_doc!()`): {}",
+        missing.len(),
+        missing.join(", ")
+    );
+    assert!(extra.is_empty(), "{} note(s) name an option the contract does not take: {}", extra.len(), extra.join(", "));
 }
 
 #[test]
