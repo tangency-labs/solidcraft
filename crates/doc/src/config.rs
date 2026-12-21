@@ -931,7 +931,7 @@ impl Document {
             Column::SuppressFolder(id) => expected.as_ref().is_some_and(|expected| self.folder_matches(expected, *id)),
             Column::Param(name) if self.text_param(name).is_some() => self.text_param(name).is_some_and(|p| {
                 // Read as applying the row reads it: a text built from parameters, or a text as typed.
-                let built = crate::text_params::is_built(v);
+                let built = self.builds_text(v);
                 p.built == built && p.text == if built { v.trim().to_string() } else { crate::text_params::unquote(v) }
             }),
             Column::Param(name) => {
@@ -958,7 +958,22 @@ impl Document {
         if self.configs.columns.len() >= MAX_COLUMNS {
             return Err(DocError::Invalid("too many columns".into()));
         }
-        let previous = self.config_current(column).ok_or_else(|| DocError::Unknown(format!("configuration target `{}`", self.config_key(column))))?;
+        if let Column::SuppressFolder(id) = column {
+            let (features, joints) = self.timeline_group_contents(*id);
+            let overlaps = self.configs.columns.iter().any(|c| match c {
+                Column::Suppress(fid) => features.contains(fid),
+                Column::SuppressJoint(jid) => joints.contains(jid),
+                _ => false,
+            });
+            if overlaps {
+                return Err(DocError::Invalid(
+                    "cannot add folder suppression column while member features or joints already have suppression columns".into(),
+                ));
+            }
+        }
+        let previous = self
+            .config_current(column)
+            .ok_or_else(|| DocError::Unknown(format!("configuration target `{}`", self.config_key(column))))?;
         let idx = self.configs.columns.len();
         self.configs.columns.push(column.clone());
         for row in &mut self.configs.rows {
@@ -1059,6 +1074,26 @@ impl Document {
             }
         }
 
+        // Reject feature/joint suppression edits that a later folder column would override on reactivation.
+        if let Some(col_idx) = next.configs.columns.iter().position(|c| c == &column) {
+            let later_folder = match &edit {
+                ScopedConfigEdit::SuppressFeature { id, .. } => next.configs.columns[col_idx + 1..].iter().any(|c| match c {
+                    Column::SuppressFolder(gid) => next.timeline_group_contents(*gid).0.contains(id),
+                    _ => false,
+                }),
+                ScopedConfigEdit::SuppressJoint { id, .. } => next.configs.columns[col_idx + 1..].iter().any(|c| match c {
+                    Column::SuppressFolder(gid) => next.timeline_group_contents(*gid).1.contains(id),
+                    _ => false,
+                }),
+                _ => false,
+            };
+            if later_folder {
+                return Err(DocError::Invalid(
+                    "a later folder suppression column overrides this target; edit the folder instead".into(),
+                ));
+            }
+        }
+
         let mut trace = Vec::new();
         if apply_to_design {
             next.apply_scoped_edit_to_design(&edit)?;
@@ -1066,18 +1101,23 @@ impl Document {
                 trace = next.evaluate_configuration_rules()?;
             }
             next.restore_active_configuration_body_names(None);
-        } else if matches!(edit, ScopedConfigEdit::Param { .. }) {
-            // Validate inactive parameter edits immediately so syntax errors or cycles roll back.
-            for &row_idx in &target_indices {
-                let row_id = next.configs.rows[row_idx].id;
-                let mut trial = next.clone();
-                trial.apply_configuration(row_id)?;
-            }
         }
 
+        if matches!(edit, ScopedConfigEdit::Param { .. }) {
+            // Validate every affected inactive row immediately so syntax errors or cycles roll back.
+            let active_name = next.configs.active.as_deref();
+            for &row_idx in &target_indices {
+                let row = &next.configs.rows[row_idx];
+                if apply_to_design && Some(row.name.as_str()) == active_name {
+                    continue;
+                }
+                let mut trial = next.clone();
+                trial.apply_configuration(row.id)?;
+            }
+        }
         *self = next;
         Ok(trace)
-    }
+    }    
     /// Snapshot the design's current appearances for a Display State.
     pub fn capture_display_appearances(&self) -> DisplayAppearanceSnapshot {
         DisplayAppearanceSnapshot {
@@ -1086,11 +1126,11 @@ impl Document {
             faces: self.appearances.faces.clone(),
         }
     }
-
+    
     /// Apply a Display State's appearance snapshot onto the design. When `preserve_table_columns`
     /// is true (during configuration switching), appearances explicitly driven by configuration
     /// table columns take precedence over the display state.
-    pub fn apply_display_appearances(&mut self, snap: &DisplayAppearanceSnapshot, preserve_table_columns: bool) {
+        pub fn apply_display_appearances(&mut self, snap: &DisplayAppearanceSnapshot, preserve_table_columns: bool) {
         let driven_bodies: BTreeSet<&str> = if preserve_table_columns {
             self.configs
                 .columns
@@ -1115,6 +1155,18 @@ impl Document {
         } else {
             BTreeSet::new()
         };
+        let driven_faces: Vec<_> = if preserve_table_columns {
+            self.configs
+                .columns
+                .iter()
+                .filter_map(|c| match c {
+                    Column::FaceAppearance(target) => Some(target),
+                    _ => None,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         self.appearances.bodies.retain(|body, _| driven_bodies.contains(body.as_str()));
         for (body, look) in &snap.bodies {
@@ -1128,9 +1180,15 @@ impl Document {
                 self.appearances.components.insert(*id, look.clone());
             }
         }
-        if !preserve_table_columns || !self.configs.columns.iter().any(|c| matches!(c, Column::FaceAppearance(_))) {
-            self.appearances.faces = snap.faces.clone();
-        }
+        self.appearances
+            .faces
+            .retain(|face| driven_faces.iter().any(|target| target.matches(face)));
+        self.appearances.faces.extend(
+            snap.faces
+                .iter()
+                .filter(|&face| !driven_faces.iter().any(|target| target.matches(face)))
+                .cloned(),
+        );
     }
 
     /// Add a new Display State capturing `visibility` and the design's current appearances.

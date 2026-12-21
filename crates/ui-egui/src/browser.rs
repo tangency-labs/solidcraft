@@ -2285,135 +2285,139 @@ fn configurations_sidebar(app: &mut SolveApp, ui: &mut egui::Ui) {
     }
 
     let mut acts = Actions { session: Some(app.session.uid), ..Default::default() };
-    present(app, ui, &mut acts, (true, false), |app, rows, _acts| {
-        let root_key = "cfg:root";
-        let root_open = is_open(app, root_key, true);
-        let root_hit = node_row(
-            rows,
-            Spec { key: root_key, ..Default::default() },
-            Row {
-                depth: 0,
-                fold: Some(root_open),
-                icon: "configuration_table",
-                label: &doc_name,
-                name: true,
-                secondary: active_name.as_deref().unwrap_or(""),
-                ..Default::default()
-            },
-        );
-        if root_hit.fold || root_hit.clicked {
-            toggle(app, root_key, true);
-        }
-        if !root_open {
-            return;
-        }
-
-        for (row_id, row_name, cells) in &cfg_rows {
-            let is_active = active_name.as_deref() == Some(row_name.as_str());
-            let row_key = format!("cfg:row:{row_id}");
-            let has_children = !col_labels.is_empty();
-            let row_open = has_children && is_open(app, &row_key, false);
-
-            // Inline rename box if this row is currently being renamed.
-            if let Some((renaming_id, draft)) = app.tree.config_sidebar.renaming.as_mut()
-                && *renaming_id == *row_id
-            {
-                let mut commit: Option<String> = None;
-                let mut cancel = false;
-                rows.ui().horizontal(|ui| {
-                    ui.add_space(INDENT);
-                    let edit_id = ui.make_persistent_id(("cfg_sidebar_rename", *row_id));
-                    let focused = ui.memory(|m| m.has_focus(edit_id) || m.had_focus_last_frame(edit_id));
-                    let resp = crate::ui_kit::cell_editor(ui, edit_id, draft, "Name", false);
-                    if !resp.has_focus() {
-                        resp.request_focus();
-                    }
-                    if focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
-                        cancel = true;
-                    } else if resp.lost_focus() || (focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))) {
-                        commit = Some(draft.trim().to_owned());
-                    }
-                });
-                if cancel {
-                    app.tree.config_sidebar.renaming = None;
-                } else if let Some(new_name) = commit {
-                    app.tree.config_sidebar.renaming = None;
-                    if !new_name.is_empty() && new_name != *row_name {
-                        app.tree.config_sidebar.error = app.run("config.row", json!({ "name": row_id, "rename": new_name })).err();
-                    }
-                }
-                continue;
-            }
-
-            let update_target = format!("{row_key}:update");
-            let dup_target = format!("{row_key}:dup");
-            let del_target = format!("{row_key}:del");
-            let mut actions = Vec::new();
-            if is_active && !matches {
-                actions.push(crate::ui_kit::TreeAction {
-                    icon: "refresh",
-                    hover_only: false,
-                    label: "Update from Design",
-                    reason: None,
-                    target: &update_target,
-                });
-            }
-            actions.push(crate::ui_kit::TreeAction { icon: "copy", hover_only: true, label: "Duplicate", reason: None, target: &dup_target });
-            actions.push(crate::ui_kit::TreeAction { icon: "delete", hover_only: true, label: "Delete", reason: None, target: &del_target });
-
-            let status_hint = if is_active && !matches { "Modified" } else { "" };
-            let hit = node_row(
+    let tree_max_h = (ui.available_height() - 160.0).max(80.0);
+    ui.scope(|ui| {
+        ui.set_max_height(tree_max_h);
+        present(app, ui, &mut acts, (true, true), |app, rows, _acts| {
+            let root_key = "cfg:root";
+            let root_open = is_open(app, root_key, true);
+            let root_hit = node_row(
                 rows,
-                Spec { key: &row_key, item: true, ..Default::default() },
+                Spec { key: root_key, ..Default::default() },
                 Row {
-                    depth: 1,
-                    fold: has_children.then_some(row_open),
+                    depth: 0,
+                    fold: Some(root_open),
                     icon: "configuration_table",
-                    label: row_name,
+                    label: &doc_name,
                     name: true,
-                    rename: true,
-                    selected: is_active,
-                    radio: Some(is_active),
-                    secondary: status_hint,
-                    actions: &actions,
+                    secondary: active_name.as_deref().unwrap_or(""),
                     ..Default::default()
                 },
             );
-
-            if hit.fold {
-                toggle(app, &row_key, false);
+            if root_hit.fold || root_hit.clicked {
+                toggle(app, root_key, true);
             }
-            if hit.radio || hit.double {
-                app.tree.config_sidebar.error = app.run_heavy("config.activate", json!({ "row": row_id })).err();
-            } else if hit.slow_rename {
-                app.tree.config_sidebar.renaming = Some((*row_id, row_name.clone()));
-            }
-            if hit.actions.contains(&update_target) {
-                app.tree.config_sidebar.error = app.run("config.update_from_design", json!({ "row": row_id })).err();
-            } else if hit.actions.contains(&dup_target) {
-                let copy_name = (2..)
-                    .map(|k| format!("{row_name} ({k})"))
-                    .find(|n| !cfg_rows.iter().any(|(_, existing, _)| existing == n))
-                    .unwrap_or_else(|| format!("{row_name} Copy"));
-                app.tree.config_sidebar.error = app.run("config.row", json!({ "name": copy_name, "from": row_id })).err();
-            } else if hit.actions.contains(&del_target) {
-                app.tree.config_sidebar.error = app.run("config.row", json!({ "name": row_id, "delete": true })).err();
+            if !root_open {
+                return;
             }
 
-            // Expandable preview of this configuration's overrides.
-            if row_open {
-                for (col_idx, (col_key, cell_val)) in col_labels.iter().zip(cells.iter()).enumerate() {
-                    let cell_key = format!("{row_key}:c{col_idx}");
-                    let icon = if col_key.starts_with("suppress") { "suppress" } else { "params" };
-                    let summary = format!("{col_key} = {cell_val}");
-                    node_row(
-                        rows,
-                        Spec { key: &cell_key, ..Default::default() },
-                        Row { depth: 2, icon, label: &summary, name: true, dim: !is_active, ..Default::default() },
-                    );
+            for (row_id, row_name, cells) in &cfg_rows {
+                let is_active = active_name.as_deref() == Some(row_name.as_str());
+                let row_key = format!("cfg:row:{row_id}");
+                let has_children = !col_labels.is_empty();
+                let row_open = has_children && is_open(app, &row_key, false);
+
+                // Inline rename box if this row is currently being renamed.
+                if let Some((renaming_id, draft)) = app.tree.config_sidebar.renaming.as_mut()
+                    && *renaming_id == *row_id
+                {
+                    let mut commit: Option<String> = None;
+                    let mut cancel = false;
+                    rows.ui().horizontal(|ui| {
+                        ui.add_space(INDENT);
+                        let edit_id = ui.make_persistent_id(("cfg_sidebar_rename", *row_id));
+                        let focused = ui.memory(|m| m.has_focus(edit_id) || m.had_focus_last_frame(edit_id));
+                        let resp = crate::ui_kit::cell_editor(ui, edit_id, draft, "Name", false);
+                        if !resp.has_focus() {
+                            resp.request_focus();
+                        }
+                        if focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape)) {
+                            cancel = true;
+                        } else if resp.lost_focus() || (focused && ui.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Enter))) {
+                            commit = Some(draft.trim().to_owned());
+                        }
+                    });
+                    if cancel {
+                        app.tree.config_sidebar.renaming = None;
+                    } else if let Some(new_name) = commit {
+                        app.tree.config_sidebar.renaming = None;
+                        if !new_name.is_empty() && new_name != *row_name {
+                            app.tree.config_sidebar.error = app.run("config.row", json!({ "name": row_id, "rename": new_name })).err();
+                        }
+                    }
+                    continue;
+                }
+
+                let update_target = format!("{row_key}:update");
+                let dup_target = format!("{row_key}:dup");
+                let del_target = format!("{row_key}:del");
+                let mut actions = Vec::new();
+                if is_active && !matches {
+                    actions.push(crate::ui_kit::TreeAction {
+                        icon: "refresh",
+                        hover_only: false,
+                        label: "Update from Design",
+                        reason: None,
+                        target: &update_target,
+                    });
+                }
+                actions.push(crate::ui_kit::TreeAction { icon: "copy", hover_only: true, label: "Duplicate", reason: None, target: &dup_target });
+                actions.push(crate::ui_kit::TreeAction { icon: "delete", hover_only: true, label: "Delete", reason: None, target: &del_target });
+
+                let status_hint = if is_active && !matches { "Modified" } else { "" };
+                let hit = node_row(
+                    rows,
+                    Spec { key: &row_key, item: true, ..Default::default() },
+                    Row {
+                        depth: 1,
+                        fold: has_children.then_some(row_open),
+                        icon: "configuration_table",
+                        label: row_name,
+                        name: true,
+                        rename: true,
+                        selected: is_active,
+                        radio: Some(is_active),
+                        secondary: status_hint,
+                        actions: &actions,
+                        ..Default::default()
+                    },
+                );
+
+                if hit.fold {
+                    toggle(app, &row_key, false);
+                }
+                if hit.radio || hit.double {
+                    app.tree.config_sidebar.error = app.run_heavy("config.activate", json!({ "row": row_id })).err();
+                } else if hit.slow_rename {
+                    app.tree.config_sidebar.renaming = Some((*row_id, row_name.clone()));
+                }
+                if hit.actions.contains(&update_target) {
+                    app.tree.config_sidebar.error = app.run("config.update_from_design", json!({ "row": row_id })).err();
+                } else if hit.actions.contains(&dup_target) {
+                    let copy_name = (2..)
+                        .map(|k| format!("{row_name} ({k})"))
+                        .find(|n| !cfg_rows.iter().any(|(_, existing, _)| existing == n))
+                        .unwrap_or_else(|| format!("{row_name} Copy"));
+                    app.tree.config_sidebar.error = app.run("config.row", json!({ "name": copy_name, "from": row_id })).err();
+                } else if hit.actions.contains(&del_target) {
+                    app.tree.config_sidebar.error = app.run("config.row", json!({ "name": row_id, "delete": true })).err();
+                }
+
+                // Expandable preview of this configuration's overrides.
+                if row_open {
+                    for (col_idx, (col_key, cell_val)) in col_labels.iter().zip(cells.iter()).enumerate() {
+                        let cell_key = format!("{row_key}:c{col_idx}");
+                        let icon = if col_key.starts_with("suppress") { "suppress" } else { "params" };
+                        let summary = format!("{col_key} = {cell_val}");
+                        node_row(
+                            rows,
+                            Spec { key: &cell_key, ..Default::default() },
+                            Row { depth: 2, icon, label: &summary, name: true, dim: !is_active, ..Default::default() },
+                        );
+                    }
                 }
             }
-        }
+        });
     });
 
     // --- Display States section ---

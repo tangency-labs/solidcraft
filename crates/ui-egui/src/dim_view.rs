@@ -1554,9 +1554,11 @@ fn dimension_value_or_definition(
     let name = typed.trim();
     let definition = format!("{name} = 1");
     if solidcraft_engine::doc::expr::definition(&definition).is_none_or(|(n, _)| n != name)
-        || solidcraft_engine::doc::Document::param_name_problem(name).is_some()
-        || doc.all_param_exprs().iter().any(|(n, _, _)| n == name)
+        || doc.user_parameter_namespace(name).ok().flatten().is_some()
+        || doc.param(name).is_some()
         || doc.text_param(name).is_some()
+        || doc.is_driven_param(name)
+        || doc.features.iter().any(|f| f.param_names.iter().any(|n| n == name))
         || source.param(name).is_some()
     {
         return typed.to_string();
@@ -1648,11 +1650,9 @@ fn scoped_value_command(
     typed: &str,
     scope: &solidcraft_engine::doc::config::ConfigEditScope,
 ) -> (&'static str, serde_json::Value) {
-    use solidcraft_engine::doc::config::{Column, ConfigEditScope};
+    use solidcraft_engine::doc::config::ConfigEditScope;
     let is_rename = solidcraft_engine::doc::expr::definition(typed).is_some();
-    let use_scoped = !is_rename
-        && !app.session.doc.configs.rows.is_empty()
-        && (!matches!(scope, ConfigEditScope::AllConfigurations) || app.session.doc.configs.columns.contains(&Column::Param(param.to_string())));
+    let use_scoped = !is_rename && !app.session.doc.configs.rows.is_empty() && !matches!(scope, ConfigEditScope::AllConfigurations);
     if use_scoped {
         let change = value_change(app, param, typed);
         ("config.scoped_edit", json!({ "param": param, "expression": change["expression"], "scope": scope }))

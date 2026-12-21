@@ -759,9 +759,10 @@ fn edit_box(app: &mut SolveApp, ui: &egui::Ui, feature: u64) {
     }
     if apply && edit.text.trim() != edit.opened.trim() {
         let text = typed(app, &edit.input, &edit.text);
-        let use_scoped = !app.session.doc.configs.rows.is_empty()
-            && (!matches!(edit.scope, solidcraft_engine::doc::config::ConfigEditScope::AllConfigurations)
-                || app.session.doc.configs.columns.contains(&solidcraft_engine::doc::config::Column::Param(edit.input.name.clone())));
+        let is_rename = solidcraft_engine::doc::expr::definition(&text).is_some();
+        let use_scoped = !is_rename
+            && !app.session.doc.configs.rows.is_empty()
+            && !matches!(edit.scope, solidcraft_engine::doc::config::ConfigEditScope::AllConfigurations);
         let res = if use_scoped {
             app.run("config.scoped_edit", json!({ "param": edit.input.name, "expression": text, "scope": edit.scope }))
         } else {

@@ -438,7 +438,7 @@ fn change_param(s: &mut Session, p: &Value) -> Result<Value> {
 /// A negative value on a sided distance dimension flips the free side to the opposite side of its
 /// reference and stores the positive magnitude (or `-(expr)` for parametric expressions), matching
 /// `sketch.dimension`.
-fn normalize_negative_dimension(s: &mut Session, name: &str, expr_text: &str) -> Option<String> {
+pub(super) fn normalize_negative_dimension(s: &mut Session, name: &str, expr_text: &str) -> Option<String> {
     let (vals, _) = s.doc.param_values();
     let w = vals.get(name)?.to_kind(expr::Kind::Length).ok()?;
     if w >= 0.0 {

@@ -1034,7 +1034,7 @@ fn activation(s: &mut Session, p: &Value, failures: Failures) -> Result<ConfigAc
     s.model.unprime_after(offered);
     settled?;
     if s.doc.configs.link_display_states
-        && let Some(cfg_id) = s.doc.configs.active_row().map(|r| r.id)
+    && let Some(cfg_id) = s.doc.configs.active_row().map(|r| r.id)
     {
         let ds_id = s
             .doc
@@ -1049,8 +1049,11 @@ fn activation(s: &mut Session, p: &Value, failures: Failures) -> Result<ConfigAc
             s.doc_mut().apply_display_appearances(&ds.appearances, true);
             s.doc_mut().configs.active_display_state = Some(ds.id);
             s.refresh_display();
+        } else {
+            s.doc_mut().configs.active_display_state = None;
         }
     }
+
 
     s.config_baseline = Some((s.document_id.clone(), s.doc.clone()));
     // The row now active is built in the model itself; the one left is kept, with the one before.
@@ -1227,6 +1230,7 @@ fn scoped_edit(s: &mut Session, p: &Value) -> Result<Value> {
             Some(Value::Number(n)) => n.to_string(),
             _ => return Err(bad(cmd, "`expression` is required when targeting `param`")),
         };
+        super::sketch_group::refuse_held_parameters(&s.doc, &[name], cmd)?;
         ScopedConfigEdit::Param { name: name.to_string(), expr }
     } else {
         let suppressed = bool_(p, "suppressed").ok_or_else(|| bad(cmd, "`suppressed` (true/false) is required"))?;
@@ -1246,9 +1250,27 @@ fn scoped_edit(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
 
+    let touches_live = !matches!(
+        &scope,
+        solidcraft_doc::config::ConfigEditScope::Specify { rows }
+            if s.doc.configs.active_row().is_none_or(|r| !rows.contains(&r.id))
+    );
+    let param_edit = match &edit {
+        ScopedConfigEdit::Param { name, expr } => Some((name.clone(), expr.clone())),
+        _ => None,
+    };
     let solved = s.solved_sketches();
     let before = s.doc.clone();
     s.doc_mut().apply_scoped_config_edit(edit, scope).map_err(|e| bad(cmd, e.to_string()))?;
+    if touches_live
+        && let Some((name, expr)) = &param_edit
+        && let Some(flipped) = super::parameters::normalize_negative_dimension(s, name, expr)
+    {
+        let _ = s.doc_mut().apply_scoped_config_edit(
+            ScopedConfigEdit::Param { name: name.clone(), expr: flipped },
+            solidcraft_doc::config::ConfigEditScope::ThisConfiguration,
+        );
+    }
     if let Err(err) = s.settle_value_edit(&solved) {
         s.doc = before;
         s.refresh();
@@ -1261,7 +1283,9 @@ fn scoped_edit(s: &mut Session, p: &Value) -> Result<Value> {
         s.refresh();
         return Err(err);
     }
-    s.config_baseline = Some((s.document_id.clone(), s.doc.clone()));
+    if touches_live {
+        s.config_baseline = Some((s.document_id.clone(), s.doc.clone()));
+    }
     if let Some(id) = s.doc.configs.active_row().map(|r| r.id) {
         remember(s, id, problems_now(s));
     }
@@ -1430,8 +1454,18 @@ fn display_state(s: &mut Session, p: &Value) -> Result<Value> {
                     .get(&cfg_id)
                     .copied()
                     .or_else(|| doc.configs.display_states.iter().find(|ds| ds.config_id == Some(cfg_id)).map(|ds| ds.id));
-                doc.configs.active_display_state = target;
+                let snapshot = target.and_then(|id| doc.configs.display_state(id).cloned());
+                if let Some(ds) = snapshot {
+                    doc.configs.active_display_state = Some(ds.id);
+                    s.visibility = ds.visibility;
+                    s.visibility.before_isolate = None;
+                    s.doc_mut().apply_display_appearances(&ds.appearances, true);
+                    s.refresh_display();
+                } else {
+                    doc.configs.active_display_state = None;
+                }
             }
+
         }
         if p.get("name").is_none() {
             return display_state_reply(s, cmd);
@@ -1454,7 +1488,7 @@ fn display_state(s: &mut Session, p: &Value) -> Result<Value> {
         cfg.display_states.retain(|d| d.id != id);
         cfg.config_display_states.retain(|_, v| *v != id);
         if cfg.active_display_state == Some(id) {
-            cfg.active_display_state = cfg.visible_display_states().first().map(|d| d.id);
+            cfg.active_display_state = None;
         }
         return display_state_reply(s, cmd);
     }
@@ -1505,9 +1539,17 @@ fn display_state(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         (s.visibility.clone(), s.doc.capture_display_appearances())
     };
-    let id = s.doc_mut().add_display_state(name.to_string(), owner, vis).map_err(|e| bad(cmd, e.to_string()))?;
+    let copied = p.get("from").is_some_and(|v| !v.is_null());
+    let id = s.doc_mut().add_display_state(name.to_string(), owner, vis.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     if let Some(ds) = s.doc_mut().configs.display_states.iter_mut().find(|d| d.id == id) {
-        ds.appearances = app_snap;
+        ds.appearances = app_snap.clone();
+    }
+    if copied {
+        s.visibility = vis;
+        s.visibility.before_isolate = None;
+        let linked = s.doc.configs.link_display_states;
+        s.doc_mut().apply_display_appearances(&app_snap, linked);
+        s.refresh_display();
     }
     s.doc_mut().configs.active_display_state = Some(id);
     if let Some(cfg_id) = owner {
