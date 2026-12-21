@@ -2206,6 +2206,14 @@ fn face_from_file(b: &ModelBody, face: usize) -> bool {
         .is_some_and(|source| matches!(source, Some(solidcraft_kernel::FaceSource::Imported { .. })))
 }
 
+/// Whether feature `stem` (`F6`) of a numbered face name is a rib, or a pattern or mirror
+/// that reaches one: such a number is read by the rib's own rule ([`renumbered_rib_face`]),
+/// which replaces it only when the face at the saved pick has a different shape, so another
+/// copy moved onto the old pick does not take it (#33935).
+fn numbered_face_is_a_rib(b: &ModelBody, name: &str) -> bool {
+    numbered_face_feature(name).is_some_and(|fid| !rib_face_makers(b, fid).is_empty())
+}
+
 /// Whether feature `stem`'s faces were renumbered since `name` (`F2:face:41`) was saved: the
 /// count of faces named `stem:…` on `b` differs from the count saved with the name. `true` when
 /// no count was saved (a design before it had only the saved pick to go by).
@@ -3204,6 +3212,7 @@ fn locate_in<'a>(bodies: impl Iterator<Item = (usize, &'a ModelBody)> + Clone, n
             && !face_from_file(one.1, one.2)
             && let Some(stem) = numbered_face_name(name)
             && let Some(p) = pick.filter(|p| p.is_finite())
+            && !numbered_face_is_a_rib(one.1, name)
             && numbered_face_renumbered(one.1, name, stem)
             && let Some(hit) = numbered_face_at(bodies.clone(), stem, p)
         {
