@@ -1276,6 +1276,7 @@ fn maybe_operand_self_intersects(
         face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions,
         DEFAULT_MAX_PAIR_TESTS,
     };
+    const MAX_FOCUS_BOXES: usize = 64;
 
     if err.is_cancelled()
         || err.is_port_failure()
@@ -1291,15 +1292,22 @@ fn maybe_operand_self_intersects(
         return err;
     }
 
-    const MAX_FOCUS_BOXES: usize = 64;
-    let focus_primary = other
+    let focus_primary = match other
         .as_deref()
-        .and_then(|b| face_boxes(k, b, Some(other_orig_slots), MAX_FOCUS_BOXES).ok())
-        .unwrap_or_default();
-    let focus_other = primary
+        .map(|b| face_boxes(k, b, Some(other_orig_slots), MAX_FOCUS_BOXES))
+    {
+        Some(Ok(boxes)) => boxes,
+        Some(Err(cancel)) if cancel.is_cancelled() => return cancel,
+        None | Some(Err(_)) => Vec::new(),
+    };
+    let focus_other = match primary
         .as_deref()
-        .and_then(|b| face_boxes(k, b, Some(primary_orig_slots), MAX_FOCUS_BOXES).ok())
-        .unwrap_or_default();
+        .map(|b| face_boxes(k, b, Some(primary_orig_slots), MAX_FOCUS_BOXES))
+    {
+        Some(Ok(boxes)) => boxes,
+        Some(Err(cancel)) if cancel.is_cancelled() => return cancel,
+        None | Some(Err(_)) => Vec::new(),
+    };
 
     for (brep, max_slot, focus, in_other) in [
         (primary, primary_orig_slots, focus_primary, false),

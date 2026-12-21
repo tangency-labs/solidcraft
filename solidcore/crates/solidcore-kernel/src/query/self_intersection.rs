@@ -216,9 +216,8 @@ pub fn find_non_adjacent_crossing(
                     at,
                 }));
             }
-            Ok(None) => {}
             Err(e) if e.is_cancelled() => return Err(e),
-            Err(_) => {}
+            Ok(None) | Err(_) => {}
         }
     }
 
@@ -249,7 +248,7 @@ fn collect_candidate_pairs(
     let has_focus = !options.focus_boxes.is_empty();
 
     for (pos, &i) in order.iter().enumerate() {
-        if pos & 0xff == 0 {
+        if pos.trailing_zeros() >= 8 {
             k.check_cancelled(OP)?;
         }
         let Some(ei) = entries.get(i) else {
@@ -581,9 +580,8 @@ fn clear_of_boundary_edges(
                     return Ok(false);
                 }
             }
-            Ok(None) => return Ok(false),
             Err(e) if e.is_cancelled() => return Err(e),
-            Err(_) => return Ok(false),
+            Ok(None) | Err(_) => return Ok(false),
         }
     }
     Ok(true)

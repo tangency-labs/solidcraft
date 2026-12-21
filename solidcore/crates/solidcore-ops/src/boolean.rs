@@ -478,11 +478,15 @@ fn probe_not_solid_operands(
     witnesses: &mut Witnesses,
 ) -> KernelResult<Option<BooleanFailure>> {
     const MAX_FOCUS_BOXES: usize = 64;
-    let focus_primary = witnesses
+    let focus_primary = match witnesses
         .0
         .first()
-        .and_then(|w| face_boxes(k, &w.against, None, MAX_FOCUS_BOXES).ok())
-        .unwrap_or_default();
+        .map(|w| face_boxes(k, &w.against, None, MAX_FOCUS_BOXES))
+    {
+        Some(Ok(boxes)) => boxes,
+        Some(Err(cancel)) if cancel.is_cancelled() => return Err(cancel),
+        None | Some(Err(_)) => Vec::new(),
+    };
     let opts = SelfIntersectionProbeOptions {
         max_pair_tests: DEFAULT_MAX_PAIR_TESTS,
         max_face_slot: Some(primary_orig_slots),

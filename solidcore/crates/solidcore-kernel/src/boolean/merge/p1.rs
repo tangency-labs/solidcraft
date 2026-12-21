@@ -1791,7 +1791,7 @@ impl TemporaryBrepTransform {
     /// caller's model frame, if a shift was applied.
     #[must_use]
     pub(crate) fn inverse_placement(&self) -> Option<Axis2Placement> {
-        self.inverse.clone()
+        self.inverse
     }
 
     /// Explicit destructor for a completed scope with borrowed operands. `false`
