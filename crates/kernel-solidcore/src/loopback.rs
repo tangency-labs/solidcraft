@@ -441,6 +441,10 @@ impl solidcraft_kernel_api::HeldKernel for LoopbackKernel {
         Self::held(crate::held_kernel::bypassed(|| crate::loft_sheet_with_rails(sections, rails, fit)))
     }
 
+    fn as_surface(&self, body: &dyn HeldBody) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
+        Self::held(crate::as_surface(Self::own(body)?))
+    }
+
     fn copy_faces(&self, body: &dyn HeldBody, at: &[solidcore_record::Vec3]) -> Option<Result<Arc<dyn HeldBody>, BackendError>> {
         Self::held(crate::copy_faces(Self::own(body)?, at))
     }
@@ -1836,6 +1840,21 @@ mod tests {
             assert_eq!(given.record(), want.record(), "{what}");
             assert_eq!(given.history(), want.history(), "{what}: the same history over the body");
         }
+    }
+
+    /// #32339: a body adopted from a held kernel's result keeps the lines the body it was made from
+    /// was split along on purpose, as solidcore's own operations keep them.
+    #[test]
+    fn a_body_adopted_from_a_held_result_keeps_the_split_lines_of_its_source() {
+        let line = vec![Vec3::new(0.0, 0.0, 15.0), Vec3::new(10.0, 0.0, 15.0)];
+        let split = boxed().with_split_lines(Some(Arc::new(vec![line.clone()])));
+        let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let held = hold(boxed());
+        let made = held.held_body().unwrap().transformed(identity).unwrap().unwrap();
+        let from_one = crate::adopt::made_from(made.clone(), &split).unwrap();
+        assert_eq!(from_one.split_keep(), &[line.clone()][..], "made_from");
+        let from_many = crate::adopt::made_of(made, &[&split]).unwrap();
+        assert_eq!(from_many.split_keep(), &[line][..], "made_of");
     }
 
     /// A held body's face areas are its kernel's integration ([`HeldBody::face_area`]), the same

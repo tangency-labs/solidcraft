@@ -231,6 +231,16 @@ fn euclid_points(h: &[Bernstein2; 4]) -> Vec<[f64; 3]> {
         .collect()
 }
 
+/// How far a computed quotient `v / w` of coefficients within `err` may be from the exact one, the
+/// least weight `w_min` and the largest quotient `size`; `None` for weights not proved positive.
+pub fn quotient_error(err: f64, w_min: f64, size: f64) -> Option<f64> {
+    // |(v + dv) / (w + dw) - v / w| <= err (1 + |v / w|) / (w - err), and the quotient's
+    // own rounding. The formula's own seven operations round as well, each by a share of a
+    // term no larger than the whole: it is taken up by gamma_8.
+    above(w_min - err, 0.0)
+        .then(|| (err * (1.0 + size) / (w_min - err) + gamma(2) * size) * (1.0 + gamma(8)))
+}
+
 /// The box of the Euclidean control points of `h`, and how far each coordinate is to be
 /// widened for coefficients within `err` (and the quotients' own rounding): `(lo, hi,
 /// widen)`.
@@ -242,13 +252,6 @@ fn euclid_box(h: &[Bernstein2; 4], err: f64) -> Result<([f64; 3], [f64; 3], f64)
         z.coefficients(),
         w.coefficients(),
     );
-    let w_min = ws.iter().copied().fold(f64::INFINITY, f64::min);
-    if !above(w_min - err, 0.0) {
-        return Err(SolidError::Unsupported {
-            operation: OP,
-            reason: "a patch's weights are not proved positive",
-        });
-    }
     let mut lo = [f64::INFINITY; 3];
     let mut hi = [f64::NEG_INFINITY; 3];
     let mut size = 0.0_f64;
@@ -262,9 +265,11 @@ fn euclid_box(h: &[Bernstein2; 4], err: f64) -> Result<([f64; 3], [f64; 3], f64)
             }
         }
     }
-    // |(v + dv) / (w + dw) - v / w| <= err (1 + |v / w|) / (w - err), and the quotient's
-    // own rounding
-    let widen = err * (1.0 + size) / (w_min - err) + gamma(2) * size;
+    let w_min = ws.iter().copied().fold(f64::INFINITY, f64::min);
+    let widen = quotient_error(err, w_min, size).ok_or(SolidError::Unsupported {
+        operation: OP,
+        reason: "a patch's weights are not proved positive",
+    })?;
     if !(widen.is_finite() && lo.iter().chain(&hi).all(|v| v.is_finite())) {
         return Err(SolidError::Unsupported {
             operation: OP,
@@ -2412,5 +2417,19 @@ mod tests {
         let d = surface_distance_lower_bound(&k, &s, Some(&tiny), p, 0.0).unwrap();
         // the surface over the tiny box is within its size of `at`: no nearer than 1e-3 less it
         assert!(d <= 1e-3 + 1e-12, "{d}");
+    }
+
+    /// Coefficients 0 and 4 within 1 can be 1 and 3: the quotient is off by a third, exactly.
+    /// The nearest number to a third is below it, so the bound is above that one. Weights
+    /// within their error of 0 have no bound.
+    #[test]
+    fn a_quotients_error_bound_is_not_below_the_error() {
+        let bound = quotient_error(1.0, 4.0, 0.0).unwrap();
+        assert!(bound > 1.0 / 3.0 && bound < 1.0 / 3.0 + 1e-12, "{bound:e}");
+        // 2 and 4 within 1, the quotient 0.5 at most: 3 / 3 against 2 / 4 is off by a half
+        let bound = quotient_error(1.0, 4.0, 0.5).unwrap();
+        assert!((0.5..0.5 + 1e-12).contains(&bound), "{bound:e}");
+        assert!(quotient_error(1.0, 1.0, 0.0).is_none());
+        assert!(quotient_error(2.0, 1.0, 0.0).is_none());
     }
 }
