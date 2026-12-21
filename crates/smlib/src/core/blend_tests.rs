@@ -521,16 +521,15 @@ fn a_setback_short_of_where_the_rails_cross_names_the_least() {
 }
 
 /// A knife edge (the cusp of `knife_edge_chamfers`' profile: an arc of radius 21 running out
-/// tangent into the top line) chamfered 200: refused naming the distance at which the chord
-/// takes the whole part, TIP² / R = 184.033 (its far bottom corner, the chord pivoting about
-/// the point opposite the tip), less the fit margin (a thousand edge tolerances). A knife
-/// edge's chamfer has no wedge, so its solver keeps no chamfer definition; its offsets are its
-/// distance (the chord between the contacts of the ball of that radius), so the radius that
-/// fits is the distance that fits (`FilletSession::chamfer_fit`). The named distance builds
-/// the closed form's chamfer: the sliver at the far bottom corner that the chord through
-/// (0, -2R) and the flat contact (-2 sqrt(R d), 0), from the tip, cuts off (#15250).
+/// tangent into the top line) chamfered past its arc: the arc is a quarter circle, so its far
+/// end, `(TIP - R, -R)`, is `R sqrt 2 = 29.70` from the tip in a straight line, and no distance
+/// round it reaches farther (200 is past the circle's diameter too). Refused as a blend with no
+/// room on its faces; no other size is built in its place. 29 builds the closed form of
+/// `knife_edge_chamfers`: the triangle tip, top foot, arc foot (`d^3 / 4R`) less the arc's
+/// circular segment, `R^2 / 2 (phi - sin phi)`, `phi = 2 asin(d / 2R)`, over the height. (The
+/// ball's convention built 200 short of the whole part, naming 184.03, #15250.)
 #[test]
-fn a_knife_edge_chamfer_too_large_names_its_distance() {
+fn a_knife_edge_chamfer_past_its_arc_is_refused() {
     use super::sweep::extrude;
     use crate::sweeps::{Curve, DraftCorner};
     const R: f64 = 21.0;
@@ -543,66 +542,20 @@ fn a_knife_edge_chamfer_too_large_names_its_distance() {
         Curve::Arc { center: [TIP, -R, 0.0], axis: [0.0, 0.0, -1.0], reference: [1.0, 0.0, 0.0], radius: R, start: PI, end: 1.5 * PI },
         line([TIP, 0.0], [0.0, 0.0]),
     ];
-    let part = extrude(&profile, [0.0, 0.0, 1.0], H, 0.0, DraftCorner::Curvature, true).unwrap();
-    let again = extrude(&profile, [0.0, 0.0, 1.0], H, 0.0, DraftCorner::Curvature, true).unwrap();
     let tip = [TIP, 0.0, H / 2.0];
-    let e = timed("knife_fit", move || blend(&again, Blend::Chamfer, &[tip], &[200.0], TOL, &[], &[], Corners::Filled).map(|_| ()).unwrap_err());
-    let Error::TooLarge { size: d, kind: crate::FitKind::Distance, at: Some(at), .. } = e else { panic!("{e:?}") };
-    let closed = TIP * TIP / R - 0.01;
-    assert!((d - closed).abs() < 1e-9, "{d}");
-    assert!((0..3).all(|i| (at[i] - tip[i]).abs() < 1e-9), "{at:?}");
-    let cut = timed("knife_fit_builds", move || blend(&part, Blend::Chamfer, &[tip], &[d], TOL, &[], &[], Corners::Filled).unwrap());
-    let s = (R * d).sqrt();
-    let kept = 0.5 * (R * TIP / s - R) * (TIP - s) * H;
-    let v = volume(&cut, 1e-8).unwrap();
-    // the sliver's bound is the contact solve's, as in solidcore's
-    // `the_distance_named_builds_the_sliver_the_chord_keeps`: its legs lie on exact faces, so
-    // the error is in the chord; each station's Newton stops at `1e-9 * max(1, |m|)`
-    // (`fillet_section/section.rs`, `solve_tol`), m the ball's centre (TIP - 2s, -d, z), so the
-    // volume moves by at most `solve_tol * hypotenuse * H` (3.5e-9 absolute, 7e-4 of the sliver)
-    let hypotenuse = ((TIP - s).det_powi(2) + (R * TIP / s - R).det_powi(2)).sqrt();
-    let centre = ((TIP - 2.0 * s).det_powi(2) + d * d + H * H).sqrt();
-    let solve_tol = 1.0e-9 * centre.max(1.0);
-    assert!((v - kept).abs() <= solve_tol * hypotenuse * H, "{v} vs {kept}");
-    // the sliver's volume goes as the square of what the named distance falls short of
-    // TIP² / R, so its check is ill-conditioned; d = 100 keeps 611.83, well conditioned
-    let third = extrude(&profile, [0.0, 0.0, 1.0], H, 0.0, DraftCorner::Curvature, true).unwrap();
-    let cut = timed("knife_100_builds", move || blend(&third, Blend::Chamfer, &[tip], &[100.0], TOL, &[], &[], Corners::Filled).unwrap());
-    let s = (R * 100.0_f64).sqrt();
-    let kept = 0.5 * (R * TIP / s - R) * (TIP - s) * H;
-    let v = volume(&cut, 1e-8).unwrap();
-    assert!((v - kept).abs() < 1e-9 * v, "{v} vs {kept}");
-}
-
-/// The knife edge of `a_knife_edge_chamfer_too_large_names_its_distance` chamfered 200: the
-/// reason is an overflow that keeps nothing, not corners that take the whole edge (the knife
-/// edge's ends have no corners), and the distance named is where the chord takes all the
-/// part, `TIP² / R` (its far bottom corner, at x = -TIP, y = -R from the tip, the chord
-/// pivoting about the point opposite the tip, so `d = R (TIP / (2R - R))²`), less the fit
-/// margin (#15250).
-#[test]
-fn a_knife_edge_chamfer_wider_than_the_part_keeps_nothing() {
-    use super::sweep::extrude;
-    use crate::sweeps::{Curve, DraftCorner};
-    const R: f64 = 21.0;
-    const TIP: f64 = 62.0 + 1.0 / 6.0;
-    const H: f64 = 10.0;
-    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [a[0], a[1], 0.0], end: [b[0], b[1], 0.0] };
-    let profile = [
-        line([0.0, 0.0], [0.0, -R]),
-        line([0.0, -R], [TIP - R, -R]),
-        Curve::Arc { center: [TIP, -R, 0.0], axis: [0.0, 0.0, -1.0], reference: [1.0, 0.0, 0.0], radius: R, start: PI, end: 1.5 * PI },
-        line([TIP, 0.0], [0.0, 0.0]),
-    ];
+    for d in [200.0, 30.0] {
+        let part = extrude(&profile, [0.0, 0.0, 1.0], H, 0.0, DraftCorner::Curvature, true).unwrap();
+        let e = timed("knife_past_arc", move || blend(&part, Blend::Chamfer, &[tip], &[d], TOL, &[], &[], Corners::Filled).map(|_| ()).unwrap_err());
+        assert!(matches!(e, Error::NoRoom), "d {d}: {e:?}");
+    }
     let part = extrude(&profile, [0.0, 0.0, 1.0], H, 0.0, DraftCorner::Curvature, true).unwrap();
-    let tip = [TIP, 0.0, H / 2.0];
-    let e =
-        timed("knife_keeps_nothing", move || blend(&part, Blend::Chamfer, &[tip], &[200.0], TOL, &[], &[], Corners::Filled).map(|_| ()).unwrap_err());
-    let Error::TooLarge { size: d, kind: crate::FitKind::Distance, at: Some(_), why, .. } = e else { panic!("{e:?}") };
-    assert_eq!(why, Some(crate::RoomReason::OverflowKeepsNothing));
-    assert_ne!(why, Some(crate::RoomReason::CornersTakeWholeEdge));
-    let closed = TIP * TIP / R - 0.01;
-    assert!((d - closed).abs() < 1e-9, "{d} vs {closed}");
+    let cut = timed("knife_29_builds", move || blend(&part, Blend::Chamfer, &[tip], &[29.0], TOL, &[], &[], Corners::Filled).unwrap());
+    let d = 29.0_f64;
+    let phi = 2.0 * (d / (2.0 * R)).det_asin();
+    let before = (TIP - R) * R * H + R * R * (1.0 - PI / 4.0) * H;
+    let want = before - (d * d * d / (4.0 * R) - 0.5 * R * R * (phi - phi.det_sin())) * H;
+    let v = volume(&cut, 1e-8).unwrap();
+    assert!((v - want).abs() < 1e-9 * want, "{v} vs {want}");
 }
 
 /// A cliff overflow the fork refuses too (solidcore#960): the
@@ -1104,12 +1057,13 @@ fn the_first_distance_goes_on_the_face_along_first() {
 
 /// The capi's `knife_edge_chamfers` (fork e96898d): a 10 high extrusion of the profile whose arc
 /// of radius R = 21 runs out tangent into its top line at the tip x = 62 1/6 (a knife edge, a
-/// cusp), chamfered d at the tip. No ball lies d back along both faces there; the chamfer is the
-/// chord between the contacts of the ball of radius d, sqrt(4 R d) back on the flat face and where
-/// the line from the arc's axis to the ball's centre meets the wall. It takes the triangle flat
-/// contact, tip, wall contact less the wall's circular segment R²/2 (b - sin b),
-/// b = acos((R - d)/(R + d)): at d = 2 the chord is 3.822 wide and takes 159.23645 (each to
-/// 1e-12). Mirrored in x too.
+/// cusp), chamfered d at the tip. Each distance is the straight line from the tip to its foot on
+/// its face, as on any other edge: d back along the top line, and the chord d round the arc,
+/// `phi = 2 asin(d / 2R)` round its axis, `d^2 / 2R` below the top. The chamfer is the line
+/// between the feet; it takes the triangle tip, top foot, arc foot (`d^3 / 4R`) less the arc's
+/// circular segment R²/2 (phi - sin phi): at d = 2 it is 0.0953 wide and takes 0.0634704 (each
+/// to 1e-12). (The capi took the contacts of the ball of radius d, 13 back along the top at 2,
+/// 250 times as much.) Mirrored in x too.
 #[test]
 fn knife_edge_chamfers() {
     use super::sweep::extrude;
@@ -1130,14 +1084,12 @@ fn knife_edge_chamfers() {
     let before = (TIP - R) * R * H + R * R * (1.0 - PI / 4.0) * H;
     assert!((volume(&part, 1e-8).unwrap() - before).abs() < 1e-9 * before);
     for d in [1.0, 2.0, 5.0] {
-        let flat = TIP - (4.0 * R * d).sqrt();
-        let (wx, wy) = (TIP - (4.0 * R * d).sqrt() * R / (R + d), -R + (R - d) * R / (R + d));
-        let triangle = 0.5 * ((TIP - flat) * wy).abs();
-        let b = ((R - d) / (R + d)).det_acos();
-        let removed = (triangle - 0.5 * R * R * (b - b.det_sin())) * H;
+        let phi = 2.0 * (d / (2.0 * R)).det_asin();
+        let (fx, fy) = (TIP - d * (1.0 - (d / (2.0 * R)).det_powi(2)).sqrt(), -d * d / (2.0 * R));
+        let removed = (d * d * d / (4.0 * R) - 0.5 * R * R * (phi - phi.det_sin())) * H;
         if d == 2.0 {
-            assert!((removed - 159.236_450_742_901_18).abs() < 1e-12 * 159.24);
-            assert!(((wx - flat).det_hypot(wy) - 3.822_132_343_623_634_7).abs() < 1e-12 * 3.83);
+            assert!((removed - 0.634_704_412_793_465_8).abs() < 1e-12 * 0.64);
+            assert!(((fx - (TIP - d)).det_hypot(fy) - 0.095_265_116_979_569_55).abs() < 1e-12 * 0.1);
         }
         for mirrored in [false, true] {
             let sx = if mirrored { -1.0 } else { 1.0 };
@@ -1377,4 +1329,162 @@ fn a_fillet_keeps_its_geometric_limit_when_the_corner_does_not_build() {
     assert!(text.contains("geometry limits the radius to 0.5"), "{text}");
     assert!(text.contains("a smaller size may still fail at corners"), "{text}");
     assert!(!text.contains("it builds at"), "{text}");
+    // A curvature bound alone proves no successful trial radius.
+    assert!(!text.contains("largest radius that fits"), "{text}");
+}
+
+/// [`timed`] with the chamfers on its worker thread made by the ball
+/// (`solidcore_ops::chamfers_as_before`), as designs saved before a knife edge's distances
+/// were measured along its faces were built.
+fn timed_by_ball<T: Send + 'static>(name: &str, f: impl FnOnce() -> T + Send + 'static) -> T {
+    timed(name, move || {
+        let _by_ball = solidcore_ops::chamfers_as_before(true);
+        f()
+    })
+}
+
+/// By the ball, as main built it before the distances were measured along the faces (main's test,
+/// unchanged but for the setting):
+/// A knife edge (the cusp of `knife_edge_chamfers`' profile: an arc of radius 21 running out
+/// tangent into the top line) chamfered 200: refused naming the distance at which the chord
+/// takes the whole part, TIP² / R = 184.033 (its far bottom corner, the chord pivoting about
+/// the point opposite the tip), less the fit margin (a thousand edge tolerances). A knife
+/// edge's chamfer has no wedge, so its solver keeps no chamfer definition; its offsets are its
+/// distance (the chord between the contacts of the ball of that radius), so the radius that
+/// fits is the distance that fits (`FilletSession::chamfer_fit`). The named distance builds
+/// the closed form's chamfer: the sliver at the far bottom corner that the chord through
+/// (0, -2R) and the flat contact (-2 sqrt(R d), 0), from the tip, cuts off (#15250).
+#[test]
+fn a_knife_edge_chamfer_too_large_names_its_distance_by_the_ball() {
+    use super::sweep::extrude;
+    use crate::sweeps::{Curve, DraftCorner};
+    const R: f64 = 21.0;
+    const TIP: f64 = 62.0 + 1.0 / 6.0;
+    const H: f64 = 10.0;
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [a[0], a[1], 0.0], end: [b[0], b[1], 0.0] };
+    let profile = [
+        line([0.0, 0.0], [0.0, -R]),
+        line([0.0, -R], [TIP - R, -R]),
+        Curve::Arc { center: [TIP, -R, 0.0], axis: [0.0, 0.0, -1.0], reference: [1.0, 0.0, 0.0], radius: R, start: PI, end: 1.5 * PI },
+        line([TIP, 0.0], [0.0, 0.0]),
+    ];
+    let part = extrude(&profile, [0.0, 0.0, 1.0], H, 0.0, DraftCorner::Curvature, true).unwrap();
+    let again = extrude(&profile, [0.0, 0.0, 1.0], H, 0.0, DraftCorner::Curvature, true).unwrap();
+    let tip = [TIP, 0.0, H / 2.0];
+    let e =
+        timed_by_ball("knife_fit", move || blend(&again, Blend::Chamfer, &[tip], &[200.0], TOL, &[], &[], Corners::Filled).map(|_| ()).unwrap_err());
+    let Error::TooLarge { size: d, kind: crate::FitKind::Distance, at: Some(at), .. } = e else { panic!("{e:?}") };
+    let closed = TIP * TIP / R - 0.01;
+    assert!((d - closed).abs() < 1e-9, "{d}");
+    assert!((0..3).all(|i| (at[i] - tip[i]).abs() < 1e-9), "{at:?}");
+    let cut = timed_by_ball("knife_fit_builds", move || blend(&part, Blend::Chamfer, &[tip], &[d], TOL, &[], &[], Corners::Filled).unwrap());
+    let s = (R * d).sqrt();
+    let kept = 0.5 * (R * TIP / s - R) * (TIP - s) * H;
+    let v = volume(&cut, 1e-8).unwrap();
+    // the sliver's bound is the contact solve's, as in solidcore's
+    // `the_distance_named_builds_the_sliver_the_chord_keeps`: its legs lie on exact faces, so
+    // the error is in the chord; each station's Newton stops at `1e-9 * max(1, |m|)`
+    // (`fillet_section/section.rs`, `solve_tol`), m the ball's centre (TIP - 2s, -d, z), so the
+    // volume moves by at most `solve_tol * hypotenuse * H` (3.5e-9 absolute, 7e-4 of the sliver)
+    let hypotenuse = ((TIP - s).det_powi(2) + (R * TIP / s - R).det_powi(2)).sqrt();
+    let centre = ((TIP - 2.0 * s).det_powi(2) + d * d + H * H).sqrt();
+    let solve_tol = 1.0e-9 * centre.max(1.0);
+    assert!((v - kept).abs() <= solve_tol * hypotenuse * H, "{v} vs {kept}");
+    // the sliver's volume goes as the square of what the named distance falls short of
+    // TIP² / R, so its check is ill-conditioned; d = 100 keeps 611.83, well conditioned
+    let third = extrude(&profile, [0.0, 0.0, 1.0], H, 0.0, DraftCorner::Curvature, true).unwrap();
+    let cut = timed_by_ball("knife_100_builds", move || blend(&third, Blend::Chamfer, &[tip], &[100.0], TOL, &[], &[], Corners::Filled).unwrap());
+    let s = (R * 100.0_f64).sqrt();
+    let kept = 0.5 * (R * TIP / s - R) * (TIP - s) * H;
+    let v = volume(&cut, 1e-8).unwrap();
+    assert!((v - kept).abs() < 1e-9 * v, "{v} vs {kept}");
+}
+
+/// By the ball, as main built it before the distances were measured along the faces (main's test,
+/// unchanged but for the setting):
+/// The knife edge of `a_knife_edge_chamfer_too_large_names_its_distance` chamfered 200: the
+/// reason is an overflow that keeps nothing, not corners that take the whole edge (the knife
+/// edge's ends have no corners), and the distance named is where the chord takes all the
+/// part, `TIP² / R` (its far bottom corner, at x = -TIP, y = -R from the tip, the chord
+/// pivoting about the point opposite the tip, so `d = R (TIP / (2R - R))²`), less the fit
+/// margin (#15250).
+#[test]
+fn a_knife_edge_chamfer_wider_than_the_part_keeps_nothing_by_the_ball() {
+    use super::sweep::extrude;
+    use crate::sweeps::{Curve, DraftCorner};
+    const R: f64 = 21.0;
+    const TIP: f64 = 62.0 + 1.0 / 6.0;
+    const H: f64 = 10.0;
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [a[0], a[1], 0.0], end: [b[0], b[1], 0.0] };
+    let profile = [
+        line([0.0, 0.0], [0.0, -R]),
+        line([0.0, -R], [TIP - R, -R]),
+        Curve::Arc { center: [TIP, -R, 0.0], axis: [0.0, 0.0, -1.0], reference: [1.0, 0.0, 0.0], radius: R, start: PI, end: 1.5 * PI },
+        line([TIP, 0.0], [0.0, 0.0]),
+    ];
+    let part = extrude(&profile, [0.0, 0.0, 1.0], H, 0.0, DraftCorner::Curvature, true).unwrap();
+    let tip = [TIP, 0.0, H / 2.0];
+    let e = timed_by_ball("knife_keeps_nothing", move || {
+        blend(&part, Blend::Chamfer, &[tip], &[200.0], TOL, &[], &[], Corners::Filled).map(|_| ()).unwrap_err()
+    });
+    let Error::TooLarge { size: d, kind: crate::FitKind::Distance, at: Some(_), why, .. } = e else { panic!("{e:?}") };
+    assert_eq!(why, Some(crate::RoomReason::OverflowKeepsNothing));
+    assert_ne!(why, Some(crate::RoomReason::CornersTakeWholeEdge));
+    let closed = TIP * TIP / R - 0.01;
+    assert!((d - closed).abs() < 1e-9, "{d} vs {closed}");
+}
+
+/// By the ball, as main built it before the distances were measured along the faces (main's test,
+/// unchanged but for the setting):
+/// The capi's `knife_edge_chamfers` (fork e96898d): a 10 high extrusion of the profile whose arc
+/// of radius R = 21 runs out tangent into its top line at the tip x = 62 1/6 (a knife edge, a
+/// cusp), chamfered d at the tip. No ball lies d back along both faces there; the chamfer is the
+/// chord between the contacts of the ball of radius d, sqrt(4 R d) back on the flat face and where
+/// the line from the arc's axis to the ball's centre meets the wall. It takes the triangle flat
+/// contact, tip, wall contact less the wall's circular segment R²/2 (b - sin b),
+/// b = acos((R - d)/(R + d)): at d = 2 the chord is 3.822 wide and takes 159.23645 (each to
+/// 1e-12). Mirrored in x too.
+#[test]
+fn knife_edge_chamfers_by_the_ball() {
+    // as designs saved before a knife edge's distances were measured along its faces
+    let _by_ball = solidcore_ops::chamfers_as_before(true);
+    use super::sweep::extrude;
+    use super::transform::transform;
+    use crate::sweeps::{Curve, DraftCorner};
+
+    const R: f64 = 21.0;
+    const TIP: f64 = 62.0 + 1.0 / 6.0;
+    const H: f64 = 10.0;
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line { start: [a[0], a[1], 0.0], end: [b[0], b[1], 0.0] };
+    let profile = [
+        line([0.0, 0.0], [0.0, -R]),
+        line([0.0, -R], [TIP - R, -R]),
+        Curve::Arc { center: [TIP, -R, 0.0], axis: [0.0, 0.0, -1.0], reference: [1.0, 0.0, 0.0], radius: R, start: PI, end: 1.5 * PI },
+        line([TIP, 0.0], [0.0, 0.0]),
+    ];
+    let part = extrude(&profile, [0.0, 0.0, 1.0], H, 0.0, DraftCorner::Curvature, true).unwrap();
+    let before = (TIP - R) * R * H + R * R * (1.0 - PI / 4.0) * H;
+    assert!((volume(&part, 1e-8).unwrap() - before).abs() < 1e-9 * before);
+    for d in [1.0, 2.0, 5.0] {
+        let flat = TIP - (4.0 * R * d).sqrt();
+        let (wx, wy) = (TIP - (4.0 * R * d).sqrt() * R / (R + d), -R + (R - d) * R / (R + d));
+        let triangle = 0.5 * ((TIP - flat) * wy).abs();
+        let b = ((R - d) / (R + d)).det_acos();
+        let removed = (triangle - 0.5 * R * R * (b - b.det_sin())) * H;
+        if d == 2.0 {
+            assert!((removed - 159.236_450_742_901_18).abs() < 1e-12 * 159.24);
+            assert!(((wx - flat).det_hypot(wy) - 3.822_132_343_623_634_7).abs() < 1e-12 * 3.83);
+        }
+        for mirrored in [false, true] {
+            let sx = if mirrored { -1.0 } else { 1.0 };
+            let m = [[sx, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+            let body = transform(&part, &m).unwrap();
+            let tip = [sx * TIP, 0.0, H / 2.0];
+            let cut = blend(&body, Blend::Chamfer, &[tip], &[d], TOL, &[], &[], Corners::Filled).unwrap();
+            let v = volume(&cut, 1e-8).unwrap();
+            let want = before - removed;
+            assert!((v - want).abs() < 1e-9 * want, "d {d} mirrored {mirrored}: {v} vs {want}");
+            native(&to_arrays(&cut).unwrap()).unwrap();
+        }
+    }
 }
