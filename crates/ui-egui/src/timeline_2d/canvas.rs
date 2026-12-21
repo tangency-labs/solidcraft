@@ -6,6 +6,7 @@ use crate::SolveApp;
 use crate::ui_kit::Menu;
 use egui::{FontId, Rect, Sense, Stroke, StrokeKind, Ui, pos2, vec2};
 use solidcraft_engine::Session;
+use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::{Document, Feature, FeatureKind, Model, ModelBody, ModelState};
 use solidcraft_engine::geom::Vec3Geom;
 use solidcraft_theme::Tokens;
@@ -147,9 +148,9 @@ impl TimelineAnalysis {
 #[derive(Clone, Debug)]
 pub enum VisualColumn {
     /// A single feature column (or multiple features in multi-component step).
-    Features { step_number: usize, features: Vec<u64>, open_group: Option<u64> },
+    Features { step_number: usize, features: Vec<u64>, open_group: Option<ObjectId> },
     /// A folded group column collapsing member features into a single virtual chip.
-    FoldedGroup { group_id: u64, features: Vec<u64> },
+    FoldedGroup { group_id: ObjectId, features: Vec<u64> },
 }
 
 impl VisualColumn {
@@ -702,11 +703,21 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                             };
                             let is_adjacent = state.is_selection_adjacent(&dep_graph.features);
                             let sel_count = state.selected_features.len();
-                            let items = chip_menu_items(is_suppressed, is_adjacent, sel_count, &targets);
+                            let mut items = chip_menu_items(is_suppressed, is_adjacent, sel_count, &targets);
+                            if targets.as_slice() == [fid]
+                                && let Some(feature) = app.session.doc.feature(fid)
+                            {
+                                let extra = crate::timeline::convert_blend_items(&feature.kind, fid);
+                                if !extra.is_empty()
+                                    && let Some(pos) = items.iter().position(|item| item.id == "ui.findBrowser")
+                                {
+                                    items.splice(pos + 1..pos + 1, extra);
+                                }
+                            }
                             if let Some(picked) = Menu::context_items(&resp, &items) {
                                 match picked.id.as_str() {
-                                    // The History menu's command: what the features made, found in the Browser.
-                                    "ui.findBrowser" => {
+                                    // The History menu's commands: Find in Browser and in-place Fillet <-> Chamfer conversion.
+                                    "ui.findBrowser" | "solid.convert_blend" => {
                                         crate::context_menu::run_item(app, &picked, chip_rect.left_top());
                                     }
                                     "edit" => {
@@ -1239,7 +1250,7 @@ fn push_feature_selection(app: &mut SolveApp, features: &BTreeSet<u64>, keep_oth
 }
 
 /// Helper: constructs visual columns respecting folded group states.
-fn build_visual_columns(doc: &Document, folded_groups: &BTreeSet<u64>) -> Vec<VisualColumn> {
+fn build_visual_columns(doc: &Document, folded_groups: &BTreeSet<ObjectId>) -> Vec<VisualColumn> {
     let mut columns = Vec::new();
     let mut i = 0;
     let n = doc.features.len();
@@ -2387,7 +2398,7 @@ mod tests {
 
     #[test]
     fn a_folded_column_keeps_dots_clear_until_all_its_tracks_are_known() {
-        let col = VisualColumn::FoldedGroup { group_id: 1, features: vec![2, 3] };
+        let col = VisualColumn::FoldedGroup { group_id: ObjectId::numbered(1), features: vec![2, 3] };
         let rows = [0, 10, 20, 30];
         assert_eq!(occupied_rows(&col, |&id| (id == 2).then_some(&[10][..]), &rows), Some(0..=3));
         assert_eq!(occupied_rows(&col, |&id| Some(if id == 2 { &[10] } else { &[30] }), &rows), Some(1..=3));

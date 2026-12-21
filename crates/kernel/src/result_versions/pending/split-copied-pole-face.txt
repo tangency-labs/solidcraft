@@ -1,1 +1,0 @@
-split: copying a spline splitting face with a pole preserves its trim chart (solidcore#3706)

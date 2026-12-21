@@ -128,6 +128,7 @@ use crate::nurbs::b_spline_surface::{
 use crate::nurbs::nurbs_crv::to_euclid;
 use crate::nurbs::nurbs_srf::copy_nurb_surface;
 use crate::surface::implicit;
+use crate::surface::surf_of_revolution::p1::circle_direction_is_lost;
 
 const OP_OFFSET: &str = "surface::cone::p2::Cone::create_offset_surface";
 const OP_NURB_CYLINDER: &str = "surface::cone::p2::Cone::is_nurb_surface_cylinder";
@@ -166,12 +167,22 @@ fn linear_iso_param(s: &BSplineSurface) -> SurfParamType {
 
 /// `pIsoCrv->IsArc(5, dScaledZero, ..)` of a plain B-spline iso curve.
 fn iso_arc(k: &Kernel, curve: &BSplineCurve, scaled_zero: f64) -> Result<Option<IsoArc>> {
+    iso_arc_within(k, curve, scaled_zero, scaled_zero)
+}
+
+/// Like [`iso_arc`], checking degeneracy at `degen_tol` while fitting the arc within `fit_tol`.
+fn iso_arc_within(
+    k: &Kernel,
+    curve: &BSplineCurve,
+    degen_tol: f64,
+    fit_tol: f64,
+) -> Result<Option<IsoArc>> {
     let arc = crate::curve::curve::p5::is_arc_base(
         k,
         curve,
-        |c, tol| c.is_degenerate(k, tol, None),
+        |c, _| c.is_degenerate(k, degen_tol, None),
         5,
-        scaled_zero,
+        fit_tol,
     )?;
     Ok(arc.map(|(frame, radius, start_ang, end_ang)| IsoArc {
         frame,
@@ -565,19 +576,32 @@ fn end_circles(
         Err(e) => return Ok(EndCircles::IsoFailed(e)),
     };
 
-    // classify IsoparamCurves
-    let top_degenerate = top_iso.is_degenerate(k, scaled_zero, None)?;
-    let bot_degenerate = bot_iso.is_degenerate(k, scaled_zero, None)?;
+    // Classify IsoparamCurves. Use the unscaled `EFF_ZERO` floor (`scaled_zero /
+    // ANALYTIC_TOL_SCALE`) for degeneracy so a real small-radius end circle far from the
+    // origin is not collapsed into a zero-radius cone apex while keeping `scaled_zero` as the
+    // arc fit tolerance.
+    let degen_tol = scaled_zero / ANALYTIC_TOL_SCALE;
+    let mut top_degenerate = top_iso.is_degenerate(k, degen_tol, None)?;
+    let mut bot_degenerate = bot_iso.is_degenerate(k, degen_tol, None)?;
     let top_arc = if top_degenerate {
         None
     } else {
-        iso_arc(k, &top_iso, scaled_zero)?
+        iso_arc_within(k, &top_iso, degen_tol, scaled_zero)?
     };
     let bot_arc = if bot_degenerate {
         None
     } else {
-        iso_arc(k, &bot_iso, scaled_zero)?
+        iso_arc_within(k, &bot_iso, degen_tol, scaled_zero)?
     };
+    // If an end iso curve sits in the narrow window between `degen_tol` and `scaled_zero`
+    // and is too small to fit as an arc, keep treating it as a degenerate apex as before so
+    // the tighter floor only adds tiny-circle recognitions and loses none.
+    if !top_degenerate && top_arc.is_none() {
+        top_degenerate = top_iso.is_degenerate(k, scaled_zero, None)?;
+    }
+    if !bot_degenerate && bot_arc.is_none() {
+        bot_degenerate = bot_iso.is_degenerate(k, scaled_zero, None)?;
+    }
 
     //  2 Arcs                       = were good, continue
     //  1 Arc and a degenerate curve = cone has a vertex, set zero radius arc parameters
@@ -1461,11 +1485,28 @@ impl Cone {
         let inside_out = nurb_z_axis.dot(bot.frame.z_axis()) < 0.0;
 
         // For the x-axis, use the one (top or bottom) at the beginning of the param
-        // range in that direction.
-        let x_axis = if inside_out {
-            top.frame.x_axis()
+        // range in that direction. Not upstream: where that circle is so narrow that its
+        // rounding would carry the cone's far end past the analytic check's tolerance
+        // ([`circle_direction_is_lost`]), the far circle's, which points the same way
+        // (`twisted` holds the two within the angle tolerance). A circle's x-axis is its
+        // start point less its centre over its radius, so it carries the coordinates'
+        // rounding over that radius: 3.8e-6 in radius, 100 mm from the origin, it is turned
+        // 4e-9 out of the circle's plane, and the cone's far end, 3.2 in radius, 1.3e-8 off
+        // its form.
+        let (start, far) = if inside_out {
+            (&top, &bot)
         } else {
-            bot.frame.x_axis()
+            (&bot, &top)
+        };
+        let coordinate = start
+            .frame
+            .origin()
+            .max_dimension()
+            .max(far.frame.origin().max_dimension());
+        let x_axis = if circle_direction_is_lost(start.radius, far.radius, coordinate) {
+            far.frame.x_axis()
+        } else {
+            start.frame.x_axis()
         };
 
         // get STEP YAxis from XAxis and StepZAxis. Keep `step_z_axis` as the frame's
@@ -3072,6 +3113,90 @@ mod tests {
         }
     }
 
+    /// A cone whose narrow end is 3.8e-6 from its apex (radius 3.76e-6, then 3.175 at 1.9077
+    /// up: a half-angle of 59 degrees), recognised from its own NURB at the origin, 100 mm and
+    /// 1,000 mm from it, with its axis along y and its x-axis along z. Its frame and the
+    /// angles of its parameters are taken where they keep their digits (the larger end
+    /// circle's x-axis; the larger end circle's sweep angles), so the recognised cone's
+    /// formula agrees with its own NURB at the converted parameters (test 8 of the surface
+    /// check) and with the input net, within that test's tolerance, wherever it sits. Taken
+    /// from the narrow end circle, whose x-axis and angles carry the coordinates' rounding
+    /// over 3.76e-6, the formula was 7.2e-9 from its own NURB at 100 mm (gate 1.05e-9).
+    #[test]
+    fn a_cone_ending_near_its_apex_is_recognised_wherever_it_sits() {
+        use crate::surface::surface::{Surface, SurfaceKind};
+        let k = kernel();
+        let (bot, top, height) = (3.760_021e-6, 3.175, 1.907_730_211);
+        // each orientation of the net, its parameters as made and stretched to [0, 1e9]
+        let forms = [false, true].into_iter().flat_map(|swap| {
+            [false, true]
+                .into_iter()
+                .flat_map(move |inside| [false, true].map(|stretched| (swap, inside, stretched)))
+        });
+        for (at, (swap, inside, stretched)) in [0.0, 100.0, 1000.0]
+            .into_iter()
+            .flat_map(|at| forms.clone().map(move |form| (at, form)))
+        {
+            let place = Axis2Placement::new(
+                Point3::new(-at, -1.05 * at, 0.76 * at),
+                Vec3::new(0.0, 0.0, 1.0),
+                Vec3::new(1.0, 0.0, 0.0),
+            );
+            let mut cone =
+                Cone::create_canonical(&k, &place, bot, top, height, swap, inside).unwrap();
+            if stretched {
+                cone.reparameterize(&k, &Extent2d::from_bounds(0.0, 0.0, 1.0e9, 1.0e9))
+                    .unwrap();
+            }
+            let net = cone.rev().base();
+            let found = Cone::is_nurb_surface_cone(&k, net, 1.0).unwrap().unwrap();
+            let s = Surface::new(SurfaceKind::Cone(Box::new(found)));
+            let SurfaceKind::Cone(c) = s.kind() else {
+                unreachable!()
+            };
+            let anal = c.rev().step_uv_domain();
+            for (fu, fv) in [(0.4567, 0.7654), (0.1, 0.05), (0.9, 0.95), (0.5, 0.5)] {
+                let step_uv = anal.evaluate(fu, fv);
+                let nurb_uv = s.convert_uv_from_step_to_nurbs(&k, step_uv).unwrap();
+                let p = s.evaluate_step_point(&k, step_uv).unwrap();
+                let gate = EFF_ZERO * 10.0 * (1.0 + p.max_dimension());
+                let own = p.distance(s.evaluate_point(&k, nurb_uv).unwrap());
+                let form = p.distance(net.evaluate_point(nurb_uv).unwrap());
+                let case = format!("{at} mm {swap} {inside} {stretched} ({fu}, {fv})");
+                assert!(own <= gate, "{case}: {own:e} from its NURB, gate {gate:e}");
+                assert!(
+                    form <= gate,
+                    "{case}: {form:e} from the input, gate {gate:e}"
+                );
+            }
+        }
+    }
+
+    /// A line through the axis sweeps a double cone: its end circles start half a turn apart,
+    /// which `twisted` refuses before either one's x-axis is taken, however narrow the near one.
+    #[test]
+    fn a_double_cone_through_its_apex_is_not_recognised_as_a_cone() {
+        use crate::curve::line::Line;
+        use crate::surface::surf_of_revolution::SurfOfRevolution;
+        let k = kernel();
+        let origin = Vec3::new(128.0, 0.0, 0.0);
+        for near in [1.0 / 262_144.0, 1.0] {
+            let mut l = Line::from_points(
+                origin + Vec3::new(near, 0.0, 0.0),
+                origin + Vec3::new(-4.0, 0.0, 2.0),
+                3,
+            );
+            l.make_nurb().unwrap();
+            let domain = Extent2d::from_bounds(0.0, 0.0, 360.0, 1.0);
+            let mut s =
+                SurfOfRevolution::new(&k, Curve::from(l), origin, Vec3::X, Vec3::Y, domain, false)
+                    .unwrap();
+            s.make_nurb(&k).unwrap();
+            let found = Cone::is_nurb_surface_cone(&k, s.base(), 1.0).unwrap();
+            assert!(found.is_none(), "near radius {near}");
+        }
+    }
+
     #[test]
     fn nearly_flat_cone_keeps_its_analytic_parametrisation() {
         use crate::surface::implicit::AnalyticSupport;
@@ -4613,5 +4738,53 @@ mod tests {
             valid && failed.is_empty(),
             "cone assert_valid failed: {failed:?}"
         );
+    }
+
+    /// A near-apex cone whose end radius sits in the window between `scaled_zero / 100`
+    /// and `scaled_zero` (too small to fit as an arc, yet longer than the tighter
+    /// degeneracy tolerance) must still be recognised as an apex cone, while a real tiny
+    /// end circle far from the origin keeps its nonzero radius.
+    #[test]
+    fn near_apex_cone_within_scaled_zero_stays_recognised() {
+        let k = Kernel::default();
+        let pos = Axis2Placement::IDENTITY;
+        for t in [0.0, 3e-13, 3e-12, 3e-11] {
+            let top_tiny = Cone::create_canonical(&k, &pos, 2.0, t, 3.0, false, false).unwrap();
+            let got = Cone::is_nurb_surface_cone(&k, top_tiny.rev().base(), 1.0)
+                .unwrap()
+                .unwrap_or_else(|| panic!("cone with top radius {t:e} must be recognised"));
+            assert!(
+                (got.bot_radius() - 2.0).abs() < 1e-6 && got.top_radius() <= 1e-9,
+                "top t={t:e}: bot={} top={}",
+                got.bot_radius(),
+                got.top_radius()
+            );
+
+            let bot_tiny = Cone::create_canonical(&k, &pos, t, 2.0, 3.0, false, false).unwrap();
+            let got_bot = Cone::is_nurb_surface_cone(&k, bot_tiny.rev().base(), 1.0)
+                .unwrap()
+                .unwrap_or_else(|| panic!("cone with bot radius {t:e} must be recognised"));
+            assert!(
+                (got_bot.top_radius() - 2.0).abs() < 1e-6 && got_bot.bot_radius() <= 1e-9,
+                "bot t={t:e}: bot={} top={}",
+                got_bot.bot_radius(),
+                got_bot.top_radius()
+            );
+        }
+
+        // A real tiny-tip cone far from the origin whose tip radius sits below `scaled_zero`
+        // (|y| = 400_000 -> scaled_zero ~ 8e-5, r_top = 2e-5) must never be collapsed into a
+        // zero-radius apex cone.
+        let far_pos = Axis2Placement::new(Point3::new(0.0, 400_000.0, 0.0), Vec3::X, Vec3::Y);
+        let far = Cone::create_canonical(&k, &far_pos, 15.0, 2e-5, 20.0, false, false).unwrap();
+        if let Some(got_far) = Cone::is_nurb_surface_cone(&k, far.rev().base(), 1.0).unwrap() {
+            assert!(
+                (got_far.bot_radius() - 15.0).abs() < 1e-6
+                    && (got_far.top_radius() - 2e-5).abs() < 1e-9,
+                "far cone must keep its tip radius, not collapse to an apex: bot={} top={}",
+                got_far.bot_radius(),
+                got_far.top_radius()
+            );
+        }
     }
 }

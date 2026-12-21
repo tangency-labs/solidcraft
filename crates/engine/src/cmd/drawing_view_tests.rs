@@ -869,6 +869,61 @@ fn a_base_view_fits_its_sheet_and_saves_the_scale() {
     assert_box(&placeholder, [200.0, 138.5], [220.0, 158.5]);
 }
 
+/// On a sheet with a scale, a base view given none follows it, saved without one of its own, and
+/// changes with it; a scale of its own holds until it is taken away again, which a sheet with no
+/// scale refuses.
+#[test]
+fn a_base_view_follows_its_sheets_scale() {
+    let mut s = block_drawing();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "scale": "1:2"}));
+    let (made, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1"}));
+    assert_eq!((made["scale"]["text"].as_str(), made["scale"]["fitted"].as_bool()), (Some("1:2"), Some(false)));
+    assert_box(&made, [185.0, 143.5], [235.0, 153.5]);
+    assert_eq!(saved(&s, front).settings, ViewOverrides::default());
+    assert_eq!(inspect_view(&mut s, front)["settings"]["scale"], json!({"value": "1:2", "from": "sheet", "set": null}));
+    let scale = |s: &mut Session| inspect_view(s, front)["settings"]["scale"]["value"].as_str().unwrap().to_string();
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "scale": "1:1"}));
+    assert_eq!(scale(&mut s), "1:1");
+    edit_view(&mut s, front, json!({"scale": "1:5"}));
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "scale": "2:1"}));
+    assert_eq!(scale(&mut s), "1:5", "its own holds");
+    edit_view(&mut s, front, json!({"scale": null}));
+    assert_eq!(scale(&mut s), "2:1", "it follows again");
+    // Saved and opened again, it still follows.
+    let drawing = json!({"drawing": ids::encode(s.open_drawing.unwrap())});
+    let dir = std::env::temp_dir().join(format!("solidcraft-sheet-scale-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(format!("part.{}", solidcraft_io::DESIGN_EXT));
+    run(&mut s, "file.save_as", json!({"path": path}));
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    run(&mut opened, "drawing.open", drawing);
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(inspect_view(&mut opened, front)["settings"]["scale"], json!({"value": "2:1", "from": "sheet", "set": null}));
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "scale": null}));
+    assert_eq!(inspect_view(&mut s, front)["settings"]["scale"], json!({"value": "2:1", "from": "this", "set": "2:1"}));
+    let why = edit_refused(&mut s, front, json!({"scale": null}));
+    assert!(why.contains("its sheet has no scale: it keeps a scale"), "{why}");
+}
+
+/// A view at its sheet's scale keeps its size on another sheet, moved or copied there, and follows
+/// on in a copy on its own sheet.
+#[test]
+fn a_view_at_its_sheets_scale_keeps_its_size_on_another_sheet() {
+    let mut s = block_drawing();
+    let second = second_sheet(&mut s);
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "scale": "1:2"}));
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 2", "scale": "1:10"}));
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1"}));
+    let own = |s: &Session, id: u64| saved(s, id).settings.scale.map(|scale| scale.to_string());
+    let beside = listed(&to_sheet(&mut s, COPY, json!({"view": ids::encode(front), "sheet": "Sheet 1"})))[0];
+    assert_eq!(own(&s, beside), None);
+    let copied = listed(&to_sheet(&mut s, COPY, json!({"view": ids::encode(front), "sheet": ids::encode(second)})))[0];
+    assert_eq!((own(&s, copied).as_deref(), own(&s, front)), (Some("1:2"), None));
+    to_sheet(&mut s, MOVE, json!({"view": ids::encode(front), "sheet": ids::encode(second)}));
+    assert_eq!((own(&s, front).as_deref(), saved(&s, front).sheet), (Some("1:2"), second));
+}
+
 /// A projected view is lined up with its parent, its boundary 20 mm past the parent's on its side,
 /// and follows its parent's scale and settings: right of the 50 x 10 front view at 1:2 (185..235 x
 /// 143.5..153.5) the 25 x 10 right view goes to 255..280, left of it to 140..165, the 50 x 25 views
@@ -1602,8 +1657,7 @@ fn a_cylinder_in_iso_has_bounded_rims_and_exact_sides() {
 /// tangent point in one view or another: each side ends where a visible piece of its bottom rim ends
 /// (to 1e-6), and both its ends lie on a rim (within `chord_mm`). With hidden lines, the bottom rim's
 /// hidden half starts at a side's end too. Every view is checked before the test fails, so its
-/// message lists each side that misses. Listed in tests/KNOWN_FAILING_TESTS until `hlr` splits a rim
-/// where a side line touches it (#2455).
+/// message lists each side that misses. `hlr` cuts a rim where a side line touches it (#2455).
 #[test]
 fn a_cylinders_sides_meet_its_rims_from_every_corner() {
     let mut s = Session::default();
@@ -1745,6 +1799,60 @@ fn a_mirrored_body_is_drawn_exact() {
         (centres[0] + centres[1] - 2.0 * point(&v["boundary_mm"]["min"]).x.midpoint(point(&v["boundary_mm"]["max"]).x)).abs() < 1e-9,
         "{centres:?}: {v}"
     );
+}
+
+/// A quarter bend (a circle of diameter 24 whose centre is 40 from the Z axis, revolved a quarter
+/// turn about it) and its mirror image in the plane x = -30 are both drawn by exact hidden lines:
+/// the copy's tube is a torus as the bend's is, not a face only the mesh can draw (#26246). Asked
+/// to certify, the view draws nothing from the mesh.
+#[test]
+fn a_mirrored_bend_is_drawn_exact() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Tube"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [40, 0], "radius": 12}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Tube", "axis": "Z", "angle": "90 deg", "operation": "new", "body_name": "Bend"}));
+    run(&mut s, "solid.mirror", json!({"bodies": ["Bend"], "plane": {"origin": [-30, 0, 0], "normal": [1, 0, 0]}, "combine": false}));
+    let v = snap(&mut s, json!({"view": "front", "scale": "1:1", "visual_style": "visible_hidden"}));
+    assert_eq!(v["source"]["bodies"], 2, "{v}");
+    assert_eq!((&v["status"]["lines"], &v["status"]["provenance"]), (&json!("exact"), &json!("hidden_lines")), "{v}");
+    snap(&mut s, json!({"view": "front", "scale": "1:1", "visual_style": "visible_hidden", "max_error_mm": 1e-7}));
+}
+
+/// `mirrored-bend-0.64.0.sc` was saved by the released SolidCraft 0.64.0 (`solidcraft-cli run`,
+/// headless) from the design of the test above: the bend's mirror was then a surface of
+/// revolution, not a torus, and the file keeps that result (0.64.0 itself draws it approximate).
+/// Opened now, it is evaluated again and the view is drawn exact (#26246). This does not need the
+/// Mirror's torus salt: the model cache of a build with another evaluation source (any change
+/// under `solidcore/` or the evaluation crates) is `CacheStanding::Stale`, never adopted as the
+/// model, so the whole design is evaluated; `native_cache.rs` `standing`.
+#[test]
+fn a_mirrored_bend_saved_by_0_64_0_is_drawn_exact_once_opened() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/mirrored-bend-0.64.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(s.model.state().bodies.len(), 2);
+    let v = snap(&mut s, json!({"view": "front", "scale": "1:1", "visual_style": "visible_hidden"}));
+    assert_eq!(v["source"]["bodies"], 2, "{v}");
+    assert_eq!((&v["status"]["lines"], &v["status"]["provenance"]), (&json!("exact"), &json!("hidden_lines")), "{v}");
+    snap(&mut s, json!({"view": "front", "scale": "1:1", "visual_style": "visible_hidden", "max_error_mm": 1e-7}));
+}
+
+/// `bent-arms-hidden-lines-26246.sc` is the design #26246 was reported on (a swept pipe along a
+/// line and an arc, mirrored and joined, then shelled; saved by 0.54.1): its front and top views
+/// with hidden lines are drawn by hidden lines alone, none from the mesh projection that printed
+/// the hidden edges along the bends solid. The lines are still `approximate` (the shell's
+/// extents come from the display mesh, and some pieces are sampled), so only the provenance is
+/// asserted.
+#[test]
+fn the_reported_bent_arms_draw_no_hidden_edge_from_the_mesh() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/bent-arms-hidden-lines-26246.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    for view in ["front", "top"] {
+        let v = snap(&mut s, json!({"view": view, "scale": "1:1", "visual_style": "visible_hidden"}));
+        assert_eq!(v["status"]["provenance"], "hidden_lines", "{view}: {}", v["status"]);
+    }
 }
 
 /// A cylinder split round its middle keeps its exact lines and draws only the split from the mesh,
@@ -4941,6 +5049,170 @@ fn off_lines<'a>(p: Vec2, segs: impl Iterator<Item = &'a cad_values::Seg2>) -> f
     segs.filter_map(|seg| if let cad_values::Seg2::Line { a, b } = seg { Some(from(*a, *b)) } else { None }).fold(f64::INFINITY, f64::min)
 }
 
+/// The alignment controls: a 120 x 20 blank whose long edge is `degrees` CCW from X, with
+/// an optional 15 mm flange on that edge. The exact flat reply uses the same XY orientation.
+fn alignment_strip(degrees: f64, bend: bool) -> Session {
+    let mut s = Session::default();
+    let (sin, cos) = degrees.to_radians().det_sin_cos();
+    let end = [120.0 * cos, 120.0 * sin];
+    let side = [-20.0 * sin, 20.0 * cos];
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Strip"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], end, [end[0] + side[0], end[1] + side[1]], side, [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Strip", "body_name": "StripBody"}));
+    if bend {
+        run(&mut s, "sheet.flange", json!({"edges": [[end[0] / 2.0, end[1] / 2.0, 2.5]], "height": "15 mm", "angle": "90 deg"}));
+    }
+    run(&mut s, "drawing.create", json!({}));
+    s
+}
+
+/// The exact 120 x 20 rectangle at 30 degrees has raw box (120 cos30 + 20 sin30,
+/// 120 sin30 + 20 cos30). Resolving its longest line once saves 330 degrees and draws 120 x 20,
+/// or 60 x 10 on paper at 1:2, without changing the model reply or the other view.
+#[test]
+fn flat_alignment_longest_edge_fits_the_exact_blank_and_survives_reopen() {
+    let mut s = alignment_strip(30.0, false);
+    let raw = flat_pattern(&mut s);
+    let expected = Vec2::new(120.0 * 30f64.to_radians().det_cos() + 10.0, 60.0 + 20.0 * 30f64.to_radians().det_cos());
+    assert!((point(&raw["flat_size_mm"]) - expected).len() < 1e-6);
+    let (ordinary, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [80, 80]}));
+    let original = s.drawing("test").unwrap().view(ordinary).unwrap().clone();
+    for (scale, factor) in [("1:1", 1.0), ("1:2", 0.5)] {
+        let before = s.undo.len();
+        let reads = crate::cmd::flats_worked_out();
+        let (id, reply) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": scale, "position_mm": [250, 150], "align": "longest_edge"}));
+        assert_eq!(crate::cmd::flats_worked_out() - reads, 1, "alignment and creation share one flat reply");
+        assert_eq!(s.undo.len(), before + 1);
+        assert_eq!(inspect_view(&mut s, id)["rotation"], 330.0);
+        let (size, centre) = boundary(&reply);
+        assert!((size - Vec2::new(120.0, 20.0) * factor).len() < 1e-6, "{reply}");
+        assert!((centre - Vec2::new(250.0, 150.0)).len() < 1e-6);
+        assert_eq!(s.drawing("test").unwrap().view(ordinary).unwrap(), &original);
+        let before = flat_strokes(&s, id);
+        let drawing = s.open_drawing.unwrap();
+        let opened = crate::drawing_scene::tests::reopened(&mut s, drawing, "flat-alignment.sc");
+        let kept = opened.drawing("test").unwrap().view(id).unwrap();
+        assert_eq!(kept.rotation, 330.0);
+        assert_eq!(flat_strokes(&opened, id), before);
+        assert_eq!(flat_pattern(&mut s), raw);
+    }
+}
+
+/// The 100 x 60 right triangle's longest straight edge is its hypotenuse, not the horizontal
+/// raw-box axis: atan(60/100) gives the nearest horizontal turn, rounded to 30.96 degrees.
+#[test]
+fn flat_alignment_longest_edge_uses_the_hypotenuse_instead_of_the_blank_axes() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Triangle"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [100, 0], [0, 60], [0, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Triangle"}));
+    run(&mut s, "drawing.create", json!({}));
+    let (id, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": "1:1", "align": "longest_edge"}));
+    assert_eq!(inspect_view(&mut s, id)["rotation"], 30.96);
+    let (strokes, status) = flat_strokes(&s, id);
+    assert_eq!(status.name(), "drawn");
+    let (_, a, b) = strokes
+        .iter()
+        .filter(|(_, pattern)| pattern.is_none())
+        .flat_map(|(path, _)| path)
+        .filter_map(|seg| if let solidcraft_kernel::api::record::Seg2::Line { a, b } = seg { Some((a.dist(*b), a, b)) } else { None })
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        .unwrap();
+    // Saved angles have 0.01-degree precision: at most half a step of endpoint displacement.
+    let bound = 116.62 * 0.005_f64.to_radians().det_sin();
+    assert!((a.y - b.y).abs() <= bound);
+}
+
+/// Number 1 is the 120 mm developed line at 14.63 degrees. Horizontal needs 345.37 degrees,
+/// vertical 75.37 degrees. Both save ordinary rotation and turn the actual dashed line on paper.
+#[test]
+fn flat_alignment_numbered_bend_draws_horizontal_and_vertical() {
+    let mut s = alignment_strip(14.63, true);
+    let (edited, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": "1:2"}));
+    for (to, rotation) in [("horizontal", 345.37), ("vertical", 75.37)] {
+        let (id, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [200, 150], "align": {"bend": 1, "to": to}}));
+        assert_eq!(inspect_view(&mut s, id)["rotation"], rotation);
+        edit_view(&mut s, edited, json!({"rotation": 0}));
+        edit_view(&mut s, edited, json!({"align": {"bend": 1, "to": to}}));
+        assert_eq!(inspect_view(&mut s, edited)["rotation"], rotation);
+        let (strokes, status) = flat_strokes(&s, id);
+        assert_eq!(status.name(), "drawn");
+        let bends: Vec<_> = strokes.iter().filter(|(_, pattern)| pattern.is_some()).flat_map(|(path, _)| path).collect();
+        assert!(!bends.is_empty());
+        let mut length = 0.0;
+        for seg in bends {
+            let solidcraft_kernel::api::record::Seg2::Line { a, b } = seg else { panic!("a bend is a line") };
+            assert!(if to == "horizontal" { (a.y - b.y).abs() < 1e-6 } else { (a.x - b.x).abs() < 1e-6 });
+            length += a.dist(*b);
+        }
+        assert!((length - 60.0).abs() < 1e-6);
+    }
+}
+
+/// A legacy 90-degree turn stays saved: a 30-degree line is at 120 degrees, so its closest
+/// horizontal pose is 180, an additional 60 degrees. At an existing 200-degree rotation the
+/// same raw line chooses additional 150, not 330. Each edit is one ordinary undoable rotation.
+#[test]
+fn flat_alignment_edit_keeps_legacy_turn_and_the_nearer_half_turn() {
+    let mut s = alignment_strip(30.0, false);
+    let (id, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "turn": 90, "scale": "1:1", "position_mm": [200, 150]}));
+    let saved_place = s.drawing("test").unwrap().view(id).unwrap().place;
+    edit_view(&mut s, id, json!({"align": "longest_edge"}));
+    let view = s.drawing("test").unwrap().view(id).unwrap();
+    assert_eq!(view.rotation, 60.0);
+    assert!(matches!(view.kind, ViewKind::Flat { turn: QuarterTurn::Quarter, .. }));
+    assert_eq!(view.place, saved_place);
+    let (id, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "scale": "1:1"}));
+    edit_view(&mut s, id, json!({"rotation": 200}));
+    let before = s.undo.len();
+    edit_view(&mut s, id, json!({"align": "longest_edge"}));
+    assert_eq!(s.undo.len(), before + 1);
+    assert_eq!(inspect_view(&mut s, id)["rotation"], 150.0);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(inspect_view(&mut s, id)["rotation"], 200.0);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(inspect_view(&mut s, id)["rotation"], 150.0);
+}
+
+/// No invalid selection changes a view, drawing, undo history or revision. A round outline
+/// is not replaced with a chord when asked for its longest straight edge.
+#[test]
+fn flat_alignment_refuses_bad_picks_and_conflicting_turns_atomically() {
+    let mut s = alignment_strip(30.0, false);
+    let (id, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "turn": 90}));
+    let (_, base) = create(&mut s, BASE, json!({"sheet": "Sheet 1", "view": "top"}));
+    let params = json!({"sheet": "Missing sheet", "body": "Missing body"});
+    let ordinary_error = s.execute(FLAT, &params).unwrap_err().to_string();
+    let aligned_error = s.execute(FLAT, &json!({"sheet": "Missing sheet", "body": "Missing body", "align": "longest_edge"})).unwrap_err().to_string();
+    assert_eq!(aligned_error, ordinary_error, "resolve the drawing and sheet before reading the body's flat");
+    let asks = [
+        (FLAT, json!({"sheet": "Sheet 1", "align": {"bend": 1, "to": "horizontal"}})),
+        (FLAT, json!({"sheet": "Sheet 1", "align": "longest_edge", "turn": 90})),
+        (EDIT, json!({"view": ids::encode(id), "set": {"align": "longest_edge", "rotation": 30}})),
+        (EDIT, json!({"view": ids::encode(id), "set": {"align": {"bend": 0, "to": "vertical"}, "scale": "1:2"}})),
+        (EDIT, json!({"view": ids::encode(base), "set": {"align": "longest_edge"}})),
+    ];
+    for (cmd, params) in asks {
+        let (record, undo, revision) = (s.drawing("test").unwrap().clone(), s.undo.len(), s.revision);
+        assert!(s.execute(cmd, &params).is_err(), "{cmd} {params}");
+        assert_eq!(s.drawing("test").unwrap().as_ref(), record.as_ref());
+        assert_eq!((s.undo.len(), s.revision), (undo, revision));
+    }
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Round"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 30}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"type": "base", "sketch": "Round"}));
+    run(&mut s, "drawing.create", json!({}));
+    let (record, undo, revision) = (s.drawing("test").unwrap().clone(), s.undo.len(), s.revision);
+    let why = s.execute(FLAT, &json!({"sheet": "Sheet 1", "align": "longest_edge"})).unwrap_err().to_string();
+    assert!(why.contains("no straight outer edge"), "{why}");
+    assert_eq!(s.drawing("test").unwrap().as_ref(), record.as_ref());
+    assert_eq!((s.undo.len(), s.revision), (undo, revision));
+}
+
 /// The issue's plate: a flat view's boundary, and its outline on the sheet, measure the flat size
 /// `sheet.flat_pattern` reports, to 1e-6 mm, at 1:1 and at 1:2, centred where it was placed.
 #[test]
@@ -7185,6 +7457,22 @@ fn a_detail_view_and_a_turned_view_are_kept_apart() {
     assert_eq!(s.drawing("test").unwrap().to_json().unwrap(), before);
 }
 
+/// #33774: a detail view with no scale is twice its parent's, as an exact pair: 4:3 of a 2:3 view
+/// and 3:2 of a 3:4 one, not 1.3333333333333333:1 and 1.5:1; 2:1 of a 1:1 view as before. The
+/// text is the view's saved scale too.
+#[test]
+fn a_detail_view_doubles_its_parents_scale_as_a_pair() {
+    let (mut s, [_, _, top]) = three_views();
+    for (parent, expected) in [("2:3", "4:3"), ("3:4", "3:2"), ("1:1", "2:1")] {
+        run(&mut s, EDIT, json!({"view": ids::encode(top), "set": {"scale": parent}}));
+        let p = json!({"parent": ids::encode(top), "boundary": {"circle": {"centre": [0.0, 0.0], "radius": 10.0}}, "place": {"at": [60.0, 60.0]}});
+        let made = run(&mut s, "drawing.view.detail", p);
+        assert_eq!(made["scale"]["text"].as_str(), Some(expected), "{parent}: {made}");
+        let detail = ids::decode(made["view"].as_str().unwrap()).unwrap();
+        assert_eq!(saved(&s, detail).settings.scale.map(|v| v.to_string()).as_deref(), Some(expected), "{parent}");
+    }
+}
+
 /// #20733: a section the mesh projection draws (a modelled thread) shows its cut body: the bore's
 /// cut edges are drawn visible.
 #[test]
@@ -7552,4 +7840,20 @@ fn the_assembly_sheets_views_keep_what_they_show_through_the_model() {
     let mut opened = crate::drawing_scene::tests::reopened(&mut s, drawing, "assembly.solidcraft");
     assert_eq!(opened.drawing("test").unwrap().to_json().unwrap(), authored, "opened again");
     expect(&mut opened, "opened again", as_made);
+}
+
+/// #32894: `place.aligned` is a place on the sheet; a view it puts on the wrong side says so.
+#[test]
+fn a_projected_view_placed_on_the_wrong_side_of_its_parent_warns() {
+    let mut s = block_drawing();
+    let (_, front) = create(&mut s, BASE, json!({"sheet": "Sheet 1"}));
+    let parent = ids::encode(front);
+    for (side, along, warns) in
+        [("right", 30.0, true), ("right", 380.0, false), ("left", 380.0, true), ("above", 260.0, false), ("below", 260.0, true)]
+    {
+        let (made, _) = create(&mut s, "drawing.view.projected", json!({"parent": parent, "side": side, "place": {"aligned": along}}));
+        assert_eq!(made.get("warnings").is_some(), warns, "{side} {along}: {made}");
+    }
+    let (made, _) = create(&mut s, "drawing.view.projected", json!({"parent": parent, "side": "above"}));
+    assert!(made.get("warnings").is_none() && made["boundary_mm"]["min"][1].as_f64().unwrap() > 148.5, "{made}");
 }

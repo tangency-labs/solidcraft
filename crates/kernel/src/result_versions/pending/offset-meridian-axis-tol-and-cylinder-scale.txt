@@ -1,1 +1,0 @@
-offset: scale coaxial meridian axis tolerance by face reach and normalize rebuilt cylinder generator line scale far from origin (#32347)

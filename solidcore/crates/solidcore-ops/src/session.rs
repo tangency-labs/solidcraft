@@ -283,6 +283,95 @@ fn most_idle() -> usize {
     *MOST.get_or_init(|| std::thread::available_parallelism().map_or(1, NonZeroUsize::get))
 }
 
+/// `work` on each of `items` (ops calls of its own, on bodies), the answers in the items' order:
+/// on up to [`most_idle`] threads, each running its calls as this thread's run (its fixes, its
+/// "Certify geometry", its fuel and its stop token). On one item, in the browser build (no
+/// threads), while a call profile is being collected ([`profiled`] reads this thread's) or when
+/// the system refuses a thread, the items run here in turn. On an error the items not yet
+/// started are skipped and the first error in the items' order is returned.
+///
+/// # Errors
+/// The first of `work`'s, in the items' order; [`Error::Internal`] for an item whose work
+/// panicked.
+pub(crate) fn map_parallel<T, R, F>(items: Vec<T>, work: F) -> Result<Vec<R>>
+where
+    T: Send,
+    R: Send,
+    F: Fn(T) -> Result<R> + Sync,
+{
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    let n = items.len();
+    let workers = n.min(most_idle());
+    #[cfg(feature = "profile")]
+    let force_serial = PROFILES.with(|p| p.borrow().is_some());
+    #[cfg(not(feature = "profile"))]
+    let force_serial = false;
+    // a panic in `work` is the item's Error::Internal here as on the workers
+    let guarded = |item: T| {
+        catch_unwind(AssertUnwindSafe(|| work(item))).unwrap_or_else(|p| {
+            Err(Error::Internal(format!(
+                "map_parallel: {}",
+                message(p.as_ref())
+            )))
+        })
+    };
+    if cfg!(target_arch = "wasm32") || workers <= 1 || force_serial {
+        return items.into_iter().map(guarded).collect();
+    }
+    let inputs: Vec<Mutex<Option<T>>> = items.into_iter().map(|i| Mutex::new(Some(i))).collect();
+    let outputs: Vec<Mutex<Option<Result<R>>>> = (0..n).map(|_| Mutex::new(None)).collect();
+    let next = AtomicUsize::new(0);
+    let stop = AtomicBool::new(false);
+    let (fixes, certify) = (current_fixes(), certifies());
+    let (fuel, token) = (crate::fuel::current(), crate::cancel::current());
+    let run_loop = || loop {
+        if stop.load(Ordering::Acquire) {
+            break;
+        }
+        let idx = next.fetch_add(1, Ordering::AcqRel);
+        let Some(slot) = inputs.get(idx) else {
+            break;
+        };
+        let Some(item) = slot.lock().unwrap_or_else(PoisonError::into_inner).take() else {
+            continue;
+        };
+        let res = guarded(item);
+        if res.is_err() {
+            stop.store(true, Ordering::Release);
+        }
+        if let Some(out) = outputs.get(idx) {
+            *out.lock().unwrap_or_else(PoisonError::into_inner) = Some(res);
+        }
+    };
+    let as_caller = || {
+        with_thread_fixes(fixes, || {
+            certifying(certify, || {
+                crate::fuel::within(fuel, || match &token {
+                    Some(t) => crate::cancel::within(t, run_loop),
+                    None => run_loop(),
+                });
+            });
+        });
+    };
+    std::thread::scope(|scope| {
+        for _ in 1..workers {
+            // a thread the system refuses leaves its share to the others and this one
+            let _ = std::thread::Builder::new().spawn_scoped(scope, as_caller);
+        }
+        // this thread already runs under its own fixes, fuel and stop token: it takes its share
+        // as it is (joining its token again would count each poll of a counted token twice)
+        run_loop();
+    });
+    outputs
+        .into_iter()
+        .map(|o| {
+            o.into_inner()
+                .unwrap_or_else(PoisonError::into_inner)
+                .unwrap_or(Err(Error::Exception))
+        })
+        .collect()
+}
+
 /// The memos the calls this thread makes share, when the application named none
 /// ([`set_shared_memos`]): every kernel a call or its workers run on shares them for the call
 /// ([`run_with`], [`run_parallel`]), so what one of this thread's calls worked out serves its
@@ -610,6 +699,25 @@ pub(crate) fn note() -> Note {
 /// Puts back a note taken with [`note`], forgetting what was noted since.
 pub(crate) fn note_back(n: Note) {
     let _ = NOTED.try_with(|c| c.set(n));
+}
+
+/// The failure code and the kernel's words the last failed call on this thread left
+/// ([`take_failure_code`], [`take_failure_detail`]), for work that tries a call and gives it up
+/// to put back ([`failure_back`]): a refusal it returns reports as the one before the try.
+pub(crate) type Failed = (Option<FailureCode>, Option<String>);
+
+/// The failure code and words to put back with [`failure_back`], left in place.
+pub(crate) fn failed_so_far() -> Failed {
+    (
+        CODE.try_with(Cell::get).ok().flatten(),
+        DETAIL.try_with(|d| d.borrow().clone()).ok().flatten(),
+    )
+}
+
+/// Puts back what [`failed_so_far`] took, forgetting what failed since.
+pub(crate) fn failure_back((code, detail): Failed) {
+    let _ = CODE.try_with(|c| c.set(code));
+    let _ = DETAIL.try_with(|d| d.replace(detail));
 }
 
 /// [`noted`] for a kernel error already taken apart: its kind's code, its operation and its
@@ -1104,8 +1212,13 @@ pub fn with_body<T: Answer>(
     if body.is_poisoned() {
         return Err(unfinished(call));
     }
-    run_on(call, &[("brep", body)], |k| {
+    let mut stale = false;
+    let r = run_on(call, &[("brep", body)], |k| {
         let mut b = body.lock();
+        // (not upstream) a retry that must find the body as its failed attempt left it
+        // ([`crate::body::expecting_unchanged`]) keeps nothing on a body changed since
+        let edits = b.edits();
+        stale = crate::body::changed_since_expected(body, edits);
         // the kernel puts the body back on a refusal or a panic; the panic is caught again
         // here only to release the body before it goes on
         let log_before = k.blend_face_log.clone();
@@ -1114,17 +1227,25 @@ pub fn with_body<T: Answer>(
             b.with_rollback(
                 |br| f(k, br),
                 |result| {
-                    committed = kept(result);
+                    committed = kept(result) && !stale;
                     committed
                 },
             )
         }));
         if !committed || r.is_err() {
             k.blend_face_log = log_before;
+            // put back as it was: as it was counted
+            b.reset_edits(edits);
+        } else {
+            crate::body::expected_change_kept(body);
         }
         drop(b);
         r.unwrap_or_else(|p| resume_unwind(p))
-    })
+    });
+    if stale {
+        return Err(Error::ChangedMeanwhile);
+    }
+    r
 }
 
 /// [`with_body`] for an edit that proves its input and its result (a [`crate::Contract::Proved`]
@@ -1152,8 +1273,12 @@ pub(crate) fn with_body_proof<T: Answer>(
     if body.is_poisoned() {
         return Err(unfinished(call));
     }
-    run_on(call, &[("brep", body)], |k| {
+    let mut stale = false;
+    let r = run_on(call, &[("brep", body)], |k| {
         let mut b = body.lock();
+        // (not upstream) as [`with_body`]: a retry keeps nothing on a body changed since its attempt
+        let edits = b.edits();
+        stale = crate::body::changed_since_expected(body, edits);
         let (brep, proof) = b.take_proof();
         let mut made = crate::body::Proof::default();
         let log_before = k.blend_face_log.clone();
@@ -1164,7 +1289,7 @@ pub(crate) fn with_body_proof<T: Answer>(
             brep.with_rollback(
                 |br| f(k, br, proof, &mut made),
                 |result| {
-                    committed = kept(result);
+                    committed = kept(result) && !stale;
                     committed
                 },
             )
@@ -1172,12 +1297,18 @@ pub(crate) fn with_body_proof<T: Answer>(
         if !committed || r.is_err() {
             k.blend_face_log = log_before;
             k.work_counters.set_cylinder_rings(rings_before);
+            b.reset_edits(edits);
         } else {
             b.keep_proof(made);
+            crate::body::expected_change_kept(body);
         }
         drop(b);
         r.unwrap_or_else(|p| resume_unwind(p))
-    })
+    });
+    if stale {
+        return Err(Error::ChangedMeanwhile);
+    }
+    r
 }
 
 /// [`with_body`] for a ray fire (#24499): `f` gets, beside the B-rep, the slot of the search
@@ -1324,6 +1455,33 @@ pub fn measure_body<T: Answer>(
         let mut copy = copy.unwrap_or_else(|p| resume_unwind(p))?;
         f(k, &mut copy)
     })
+}
+
+/// [`measure_body`] of a body nobody else reads, which it takes: `f` runs on the body's own
+/// B-rep, not on a copy of it, since nothing reads the body after `f` (what `f` leaves on it, a
+/// cache, a trim, a panic part way, is dropped with it). For a caller that already made the copy
+/// it measures (SolidCraft's check of a body it copied to own), which [`measure_body`] would copy
+/// again.
+///
+/// # Errors
+/// As [`with_body`].
+pub(crate) fn measure_body_taken<T: Answer>(
+    call: &'static str,
+    body: Body,
+    f: impl FnOnce(&mut Kernel, &mut Brep) -> solidcore::Result<T>,
+) -> Result<T> {
+    if body.is_poisoned() {
+        return Err(unfinished(call));
+    }
+    let r = run_on(call, &[("brep", &body)], |k| {
+        let mut b = body.lock();
+        let r = catch_unwind(AssertUnwindSafe(|| f(k, &mut b)));
+        drop(b);
+        r.unwrap_or_else(|p| resume_unwind(p))
+    });
+    // the body goes with the call: nothing reads what the measure left on it
+    drop(body);
+    r
 }
 
 /// [`measure_body`] on a copy that maps the body's entities to their copies
