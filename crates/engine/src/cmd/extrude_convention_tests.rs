@@ -800,6 +800,43 @@ fn extrude_to_next_ends_each_region_on_its_own_cone() {
     assert!((volume_of(&s, "Steps") - want).abs() < 1e-6 * want, "{} {want}", volume_of(&s, "Steps"));
 }
 
+/// Extrude To Next stops on a revolved hemispherical dome (a `SurfOfRevolution` face) both
+/// straight down across the north pole and sideways onto the dome wall.
+/// Dome: cylinder r = 10, z in [0, 10] (1000 pi) + hemisphere R = 10 (2000 pi / 3) = 5000 pi / 3.
+/// Top boss r = 6 down from z = 30 to the dome: int_0^6 2 pi r (20 - sqrt(100 - r^2)) dr
+/// = 720 pi - (2 pi / 3)(1000 - 512) = 1184 pi / 3; joined total = 6184 pi / 3.
+#[test]
+fn extrude_to_next_stops_on_a_revolved_dome() {
+    use std::f64::consts::PI;
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,0,0],"x_dir":[1,0,0],"y_dir":[0,0,1]},"name":"DomeProfile"}));
+    run(&mut s, "sketch.line", json!({"points":[[0,0],[10,0],[10,10]]}));
+    run(&mut s, "sketch.arc.center_point", json!({"center":[0,10],"start":[10,10],"end":[0,20]}));
+    run(&mut s, "sketch.line", json!({"points":[[0,20],[0,0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch":"DomeProfile","axis":"y","angle":"360 deg","operation":"new","body_name":"Dome"}));
+    let dome_vol = 5000.0 * PI / 3.0;
+    assert!((volume_of(&s, "Dome") - dome_vol).abs() < 1e-5 * dome_vol, "{}", volume_of(&s, "Dome"));
+
+    // Side boss extruded +X onto the revolved dome wall away from the pole.
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[-20,0,0],"x_dir":[0,1,0],"y_dir":[0,0,1]},"name":"SideSketch"}));
+    run(&mut s, "sketch.circle.center", json!({"center":[0,14],"radius":2.5}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"SideSketch","to_next":true,"direction":"positive","operation":"new","body_name":"SideBoss"}));
+    let side_vol = volume_of(&s, "SideBoss");
+    // Hit points lie at x in [-sqrt(100 - 1.5^2), -sqrt(100 - 6.5^2 - 2.5^2)] (~ [-9.89, -7.18]),
+    // so length along +X is in [10.11, 12.82] over area pi * 2.5^2 (~ 19.635) -> [198, 252].
+    assert!((198.0..=252.0).contains(&side_vol), "side boss volume {side_vol}");
+
+    // Top boss extruded -Z straight down across the dome's north pole, joining Dome.
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,0,30],"x_dir":[1,0,0],"y_dir":[0,1,0]},"name":"TopSketch"}));
+    run(&mut s, "sketch.circle.center", json!({"center":[0,0],"radius":6}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":"TopSketch","to_next":true,"direction":"negative","operation":"join","targets":["Dome"]}));
+    let want = 6184.0 * PI / 3.0;
+    assert!((volume_of(&s, "Dome") - want).abs() < 1e-5 * want, "{} vs {want}", volume_of(&s, "Dome"));
+}
+
 /// Refs #6750: replay the reported command workflow with hand-checkable dimensions.
 #[test]
 fn negative_distance_cut_from_cube_face_makes_a_through_hole() {

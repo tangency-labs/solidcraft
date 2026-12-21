@@ -1726,4 +1726,110 @@ mod tests {
             Error::Argument
         );
     }
+
+    /// Extrude To Next stops on surfaces of revolution: a revolved hemispherical dome (both on
+    /// its side away from the pole and straight down across the north pole) and a non-analytic
+    /// revolved B-spline vase, while refusing a boss that runs past the vase's silhouette.
+    #[test]
+    fn a_prism_to_next_stops_on_surfaces_of_revolution() {
+        use crate::sweep::{revolve, Curve};
+        use std::f64::consts::{FRAC_PI_2, PI};
+        all_fixes();
+        let close = |a: f64, b: f64| (a - b).abs() <= 1e-5 * b.abs().max(1.0);
+
+        // Cylinder R = 10, z in [0, 10] topped by a quarter-circle dome R = 10 centered at
+        // (0, 0, 10), revolved 360° about Z (dome face is SurfaceKind::SurfOfRevolution).
+        let dome_profile = vec![
+            Curve::Line {
+                start: [0.0, 0.0, 0.0],
+                end: [10.0, 0.0, 0.0],
+            },
+            Curve::Line {
+                start: [10.0, 0.0, 0.0],
+                end: [10.0, 0.0, 10.0],
+            },
+            Curve::Arc {
+                center: [0.0, 0.0, 10.0],
+                axis: [0.0, -1.0, 0.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 10.0,
+                start: 0.0,
+                end: FRAC_PI_2,
+            },
+            Curve::Line {
+                start: [0.0, 0.0, 20.0],
+                end: [0.0, 0.0, 0.0],
+            },
+        ];
+        let dome = revolve(&dome_profile, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap();
+
+        // 1) Circular boss r = 6 down (-Z) from z = 30 right onto the dome's north pole:
+        //    V = int_0^6 2 pi r (20 - sqrt(100 - r^2)) dr = 720 pi - (2 pi / 3)(1000 - 512)
+        //      = 1184 pi / 3.
+        let top_boss = make_cylinder([0.0, 0.0, 0.0], 6.0, 30.0).unwrap();
+        let (v, hit, inside) = kept(next_of(&top_boss, &[&dome], [0.0, 0.0, -1.0]));
+        assert!(
+            close(v, 1184.0 * PI / 3.0) && hit == [0] && !inside,
+            "polar dome boss: {v} vs {}",
+            1184.0 * PI / 3.0
+        );
+
+        // 2) Side boss (+X) from x = -20 onto the dome side (z in [11, 15], y in [-3, 3]),
+        //    strictly on the revolved dome away from the pole.
+        let side_boss = make_box([-20.0, -3.0, 11.0], [40.0, 6.0, 4.0]).unwrap();
+        let (v, hit, inside) = kept(next_of(&side_boss, &[&dome], [1.0, 0.0, 0.0]));
+        // Every hit point has x in [-sqrt(100 - 1), -sqrt(100 - 25 - 9)] = [-9.95, -8.12],
+        // so length along +X is in [10.05, 11.88], area = 24 -> volume in [241, 286].
+        assert!(
+            (241.0..=286.0).contains(&v) && hit == [0] && !inside,
+            "side dome boss: {v}"
+        );
+
+        // 3) Non-analytic revolved B-spline vase: quadratic Bezier r(t) from 10 at z = 0,
+        //    peaking at r = 12 at z = 10, back to 10 at z = 20.
+        let vase_profile = vec![
+            Curve::Line {
+                start: [0.0, 0.0, 0.0],
+                end: [10.0, 0.0, 0.0],
+            },
+            Curve::Nurbs {
+                degree: 2,
+                points: vec![
+                    [10.0, 0.0, 0.0, 1.0],
+                    [14.0, 0.0, 10.0, 1.0],
+                    [10.0, 0.0, 20.0, 1.0],
+                ],
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            },
+            Curve::Line {
+                start: [10.0, 0.0, 20.0],
+                end: [0.0, 0.0, 20.0],
+            },
+            Curve::Line {
+                start: [0.0, 0.0, 20.0],
+                end: [0.0, 0.0, 0.0],
+            },
+        ];
+        let vase = revolve(&vase_profile, [0.0; 3], [0.0, 0.0, 1.0], 2.0 * PI, true).unwrap();
+        let vase_boss = make_box([-20.0, -3.0, 6.0], [40.0, 6.0, 8.0]).unwrap();
+        let (v, hit, inside) = kept(next_of(&vase_boss, &[&vase], [1.0, 0.0, 0.0]));
+        // On z in [6, 14], r in [11.68, 12.0]; on y in [-3, 3], x in [-12.0, -sqrt(11.68^2 - 9)]
+        // (~ -11.29), so length in [8.0, 8.71], area = 48 -> volume in [384, 419].
+        assert!(
+            (384.0..=419.0).contains(&v) && hit == [0] && !inside,
+            "vase side boss: {v}"
+        );
+
+        // 4) A boss running past the vase's silhouette to a backstop slab is refused as
+        //    RunsOnPast (the revolved wall turns past 90°).
+        let backstop = make_box([16.0, -20.0, 0.0], [4.0, 40.0, 20.0]).unwrap();
+        let past_boss = make_box([-20.0, 8.0, 7.0], [50.0, 6.0, 6.0]).unwrap();
+        assert!(
+            matches!(
+                next_of(&past_boss, &[&vase, &backstop], [1.0, 0.0, 0.0]),
+                ToNext::RunsOnPast { body: 0, .. }
+            ),
+            "boss grazing past vase silhouette should be refused as RunsOnPast"
+        );
+    }
 }
