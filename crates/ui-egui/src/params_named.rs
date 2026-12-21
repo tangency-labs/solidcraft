@@ -27,6 +27,8 @@ pub(super) struct State {
     pub selected_group: Option<String>,
     ordered_group: Option<String>,
     pub reveal_group: bool,
+    /// Only the parameters nothing reads are listed (#34311).
+    pub unused_only: bool,
     nudge_dismissed: bool,
     prefix: String,
     /// Original key expressions while the compact editor is open.
@@ -47,6 +49,19 @@ pub(super) fn remembered_view(ctx: &egui::Context) -> View {
 
 pub(super) fn named(r: &Row) -> bool {
     r.unnamed.is_none() && (r.source == "user" || !auto_name(&r.name))
+}
+
+/// A user parameter nothing reads: the "Used by" column shows 0 for it (#34311).
+pub(super) fn unused(r: &Row) -> bool {
+    r.source == "user" && r.unnamed.is_none() && !r.read_only && r.readers.is_empty()
+}
+
+impl ParamsDialog {
+    /// Whether the row is listed: the Filter box's text matches, and with "Only unused
+    /// parameters" on, nothing reads it (#34311).
+    pub(super) fn lists(&self, r: &Row, filter: &str) -> bool {
+        r.matches(filter) && (!self.redesign.unused_only || unused(r))
+    }
 }
 
 fn auto_name(name: &str) -> bool {
@@ -198,12 +213,12 @@ pub(super) fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialo
         d.redesign.restored = true;
     }
     let filter = d.filter.to_ascii_lowercase();
-    let counts = all.iter().filter(|r| r.matches(&filter)).fold([0usize; 2], |mut counts, r| {
+    let counts = all.iter().filter(|r| d.lists(r, &filter)).fold([0usize; 2], |mut counts, r| {
         counts[usize::from(!named(r))] += 1;
         counts
     });
     let mut selected = usize::from(d.redesign.view == View::Dimensions);
-    let changed = header(app, ui, d, all, &counts, &mut selected);
+    let changed = pinned(ui, |ui| header(app, ui, d, all, &counts, &mut selected));
     if changed && finish_view_edit(app, ui.ctx(), d, all) {
         d.redesign.view = if selected == 0 { View::Named } else { View::Dimensions };
         d.reset_scroll = true;
@@ -242,6 +257,40 @@ pub(super) fn toolbar(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialo
     }
 }
 
+/// Draws the dialog's bar where it belongs, or at the top of the body once that has scrolled past
+/// it, and clips what follows to below the bar (#28574). A body too short for the bar and two rows
+/// scrolls the bar away instead, so the rows can still be reached.
+fn pinned<R>(ui: &mut egui::Ui, add: impl FnOnce(&mut egui::Ui) -> R) -> R {
+    let view = ui.clip_rect();
+    let natural = ui.cursor().min;
+    let width = ui.available_width();
+    let (last, _) = ui.data(|d| d.get_temp::<(f32, f32)>(bar_id())).unwrap_or_default();
+    let pin = view.height() >= last + 2.0 * ui.spacing().interact_size.y;
+    let at = egui::pos2(natural.x, if pin { natural.y.max(view.top()) } else { natural.y });
+    let space = egui::Rect::from_min_size(at, egui::vec2(width, ui.available_height()));
+    let mut bar = ui.new_child(egui::UiBuilder::new().max_rect(space));
+    let result = add(&mut bar);
+    let height = bar.min_rect().height();
+    ui.allocate_space(egui::vec2(width, height));
+    ui.data_mut(|d| d.insert_temp(bar_id(), (height, if pin { height } else { 0.0 })));
+    if at.y > natural.y {
+        let mut below = view;
+        below.min.y = (at.y + height).min(view.max.y);
+        ui.set_clip_rect(below);
+    }
+    result
+}
+
+/// Holds the bar's height, and how much of the top of the body it covers.
+fn bar_id() -> egui::Id {
+    egui::Id::unique("params_pinned_bar")
+}
+
+/// How much of the top of the body the pinned bar covers.
+pub(super) fn bar_cover(ui: &egui::Ui) -> f32 {
+    ui.data(|d| d.get_temp::<(f32, f32)>(bar_id())).unwrap_or_default().1
+}
+
 fn header(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Row], counts: &[usize], selected: &mut usize) -> bool {
     let labels = [tr!("parameters.redesign.named"), tr!("parameters.redesign.dimensions")];
     ui.horizontal(|ui| {
@@ -277,6 +326,7 @@ fn header(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Ro
                     d.forget_grids(ui.ctx());
                 }
                 group_checkbox(app, ui);
+                only_unused(app, ui, d, all);
                 if d.redesign.selected.len() >= 2 {
                     ui_kit::divider(ui, "bulk_naming");
                     let selected: Vec<_> = all.iter().filter(|r| d.redesign.selected.contains(&r.name)).collect();
@@ -1042,7 +1092,7 @@ pub(super) fn select_row(ui: &egui::Ui, d: &mut ParamsDialog, rows: &[&Row], row
 fn selection_order(d: &ParamsDialog) -> Vec<String> {
     let Some((_, all)) = &d.listed else { return Vec::new() };
     let filter = d.filter.to_ascii_lowercase();
-    let visible: Vec<_> = all.iter().filter(|r| r.matches(&filter)).collect();
+    let visible: Vec<_> = all.iter().filter(|r| d.lists(r, &filter)).collect();
     let mut sections = sections(&visible, d.sort);
     if d.redesign.view == View::Named {
         return visible_bands(d, &sections)
@@ -1107,6 +1157,34 @@ pub(super) fn bulk(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, 
     }
 }
 
+/// "Only unused parameters" and, while it is on, the step that deletes the rows it lists as one
+/// undo step (#34311). A parameter another one reads is never listed, so a chain of unused
+/// parameters goes one link at a time.
+fn only_unused(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Row]) {
+    let only = ui_kit::checkbox(ui, tr!("parameters.redesign.only_unused"), &mut d.redesign.unused_only);
+    crate::scenario::publish_target("params:only_unused", only.rect);
+    if only.changed() {
+        d.redesign.selected.clear();
+        d.forget_grids(ui.ctx());
+    }
+    if !d.redesign.unused_only {
+        return;
+    }
+    let filter = d.filter.to_ascii_lowercase();
+    let listed: Vec<_> = all.iter().filter(|r| d.lists(r, &filter)).collect();
+    let label = tr!("parameters.redesign.delete_unused", count = &listed.len().to_string());
+    let delete = ui_kit::button(ui, &label, ui_kit::Button::Enabled(!listed.is_empty()));
+    crate::scenario::publish_target("params:delete_unused", delete.rect);
+    if delete.clicked() {
+        let steps: Vec<_> = listed.iter().rev().map(|r| ("parameters.delete", json!({"name":r.name}))).collect();
+        d.error = app.run_as_one(&steps).err();
+        if d.error.is_none() {
+            d.redesign.selected.clear();
+            ui.close();
+        }
+    }
+}
+
 fn name_prefix(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, selected: &[&Row]) {
     let id = ui.make_persistent_id("name_prefix");
     let field = ui_kit::cell_editor(ui, id, &mut d.redesign.prefix, tr!("parameters.redesign.prefix"), false);
@@ -1146,7 +1224,7 @@ fn name_prefix(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, sele
 pub(super) fn states(app: &mut SolveApp, ui: &mut egui::Ui, d: &mut ParamsDialog, all: &[Row], filtered: &[&Row]) {
     let visible = filtered.iter().any(|r| named(r) == (d.redesign.view == View::Named));
     if !visible {
-        let key = match (d.redesign.view, d.filter.is_empty()) {
+        let key = match (d.redesign.view, d.filter.is_empty() && !d.redesign.unused_only) {
             (View::Named, true) => "parameters.redesign.empty_named",
             (View::Dimensions, true) => "parameters.redesign.empty_dimensions",
             _ => "parameters.redesign.no_matches",
