@@ -3468,6 +3468,13 @@ impl Dialog {
     /// single picks and ordinary multi selections are left for the next Esc, as everywhere else.
     /// True when it emptied something, which is how the two callers above let the press stop here.
     pub(crate) fn cancel_pending_places(&mut self) -> bool {
+        // the Weld panel's picked length or Instances to skip: back to the whole row (6d)
+        if let Kind::Weld(state) = &mut self.kind
+            && (state.panel.section_picked.is_some() || state.panel.skipping)
+        {
+            (state.panel.section_picked, state.panel.skipping) = (None, false);
+            return true;
+        }
         let mut cleared = false;
         for input in &mut self.inputs {
             if input.multi && input.places && !input.items.is_empty() {
@@ -3934,6 +3941,8 @@ impl Dialog {
     /// adds nothing, and holds nothing gone while the earlier pick stays. Such a pick is walked
     /// only once the earlier pick goes, so a marquee over a smooth loop of N edges walks once.
     pub fn sync_input_chains(&mut self, s: &Session) {
+        // a weld's chain is the sketch's it floats on: the edges of parts its builder follows
+        let weld = matches!(self.kind, Kind::Weld(_));
         for inp in &mut self.inputs {
             if inp.chain != Some(true) || inp.items == inp.chain_written {
                 continue;
@@ -3960,6 +3969,7 @@ impl Dialog {
                         inp.chain_seeds.push((x, None));
                         continue;
                     }
+                    None if weld => crate::dialogs_weld::tangent_curves(s, &x),
                     None => curve_edges(s, &x),
                 };
                 if old && chain.iter().any(|y| gone.contains(y)) {
@@ -4132,7 +4142,7 @@ fn fillet_edges(s: &Session, sel: &Sel, chain: bool) -> Vec<Sel> {
 /// What a pick into an input with Tangent Chain on stands for: an edge with every edge that
 /// continues it smoothly as a curve, from the model's exact edges
 /// ([`solidcraft_engine::doc::ModelBody::curve_chain`]), the pick first; anything else alone.
-fn curve_edges(s: &Session, sel: &Sel) -> Vec<Sel> {
+pub(crate) fn curve_edges(s: &Session, sel: &Sel) -> Vec<Sel> {
     let mut out = vec![sel.clone()];
     if let Sel::Edge { body, index, .. } = sel
         && let Some(b) = crate::open_meshing::session_world(s).body(body)
@@ -6287,6 +6297,7 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
                 lit,
                 turn: Some(&turn_at),
             }),
+            colour: None,
         };
         let id = format!("pick_{i}");
         let field = crate::tool_form::Field::accessory(&id, crate::tool_form::Accessory::GeometryPick(&pick, &mut outcome));
@@ -6343,6 +6354,7 @@ impl PickSlot {
                 lit: None,
                 turn: Some(&*self.list_turn),
             }),
+            colour: None,
         }
     }
 
@@ -8112,8 +8124,13 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             } else {
                 host.show(ui, manager.then_some(&mut collapsed), |ui| body(ui, &mut d))
             };
+            // the pinned symbol's Reset position button (W17); a click on the drawing itself opens
+            // the symbol editor through the panel
             if symbol_clicked {
-                crate::dialogs_weld::event(app, &mut d, crate::weld_panel::WeldPanelEvent::DefineSymbol);
+                crate::dialogs_weld::event(app, &mut d, crate::weld_panel::WeldPanelEvent::SymbolPlaceReset);
+            }
+            if weld {
+                crate::dialogs_weld::symbol_window(app, &mut d, &ui.ctx().clone());
             }
             if let Some(size) = &sized
                 && !collapsed
@@ -12533,7 +12550,8 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::Frame(k) => return crate::dialogs_frame::commands(app, k, &d.inputs, &d.extra),
         Kind::EndCap(k) => return crate::dialogs_end_cap::commands(app, k, &d.inputs, &d.extra),
         Kind::EndPlate(k) => return crate::dialogs_end_plate::commands(app, k, &d.inputs, &d.extra),
-        Kind::Weld(k) => return crate::dialogs_weld::params(k).map(|p| vec![("weld.create".into(), p)]),
+        // with the picks in the view and the weld it replaces: OK places what the preview shows
+        Kind::Weld(_) => return crate::dialogs_weld::request(d).map(|p| vec![("weld.create".into(), p)]),
         Kind::Dogbone(k) => return crate::dialogs_dogbone::commands(app, k, &d.inputs, &d.extra),
         Kind::TabSlot(k) => return crate::dialogs_tab_slot::commands(app, k, &d.inputs, &d.extra),
         Kind::CellGrid(k) => return crate::dialogs_cell_grid::commands(app, k, &d.inputs, &d.extra),
