@@ -825,6 +825,25 @@ pub fn copy_faces(body: &Body, at: &[Vec3]) -> Result<Body> {
     taken(body, r, &chosen.into_iter().map(|f| (f, false)).collect::<Vec<_>>())
 }
 
+/// A body's faces as a surface body: the same faces, edges, vertices, shells and regions in the
+/// same order, every bounded region empty space (void) instead of material. A closed solid
+/// becomes a closed surface, which [`Body::is_surface`] reads by its regions (no material
+/// region); a surface body comes back as it is. Its history is over `[body]`: each face and edge
+/// the body's, kept.
+pub fn as_surface(body: &Body) -> Result<Body> {
+    body.require_brep("as surface")?;
+    let r = body.record();
+    let mut out = r.clone();
+    // A closed shell bounds a region on each side, so the regions stay; the one inside is empty.
+    for region in out.regions.iter_mut().skip(1) {
+        region.void = true;
+    }
+    let faces = (0..out.faces.len()).map(|f| record::from_face(0, f, Change::Kept)).collect();
+    let h = record_history(&out, 1, faces, |e, _, _| vec![EdgeOrigin::Edge { operand: 0, edge: e }]);
+    let (result, same) = record_body(&out)?;
+    with_history(result, same, h, &record::counts(&[body]))
+}
+
 /// Face `face` of a body alone, as a surface body of one face (its edges and vertices only).
 pub(crate) fn face_sheet(body: &Body, face: usize) -> Result<Body> {
     body.require_brep("face sheet")?;
