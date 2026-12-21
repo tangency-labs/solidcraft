@@ -192,6 +192,7 @@ impl Tokens {
             sel_profile_edge: Color32::from_rgb(47, 109, 198),
             hover_profile: Color32::from_rgba_unmultiplied_const(75, 129, 253, 48),
             hover_profile_edge: Color32::from_rgb(75, 129, 253),
+            weld_lit: Color32::from_rgba_unmultiplied_const(255, 214, 10, 150),
             sel_vertex: Color32::from_rgb(70, 110, 170),
             origin_plane: Color32::from_rgba_unmultiplied_const(249, 184, 134, 94),
             origin_plane_edge: Color32::from_rgba_unmultiplied_const(214, 140, 84, 200),
