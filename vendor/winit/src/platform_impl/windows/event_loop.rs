@@ -2965,6 +2965,16 @@ fn get_pointer_move_kind(
     }
 }
 
+/// SolidCraft: select the monitor to clamp a maximized undecorated window's `WM_NCCALCSIZE`
+/// rect against. Keeps `from_rect` when it matched an intersecting monitor, and otherwise falls
+/// back to `nearest`.
+fn maximized_nccalcsize_monitor(
+    from_rect: HMONITOR,
+    nearest: impl FnOnce() -> HMONITOR,
+) -> HMONITOR {
+    if from_rect != 0 { from_rect } else { nearest() }
+}
+
 /// `WM_DPICHANGED` applies the rect Windows suggests, as is, from Windows 11 on (the first build
 /// is 22000; `None` is a Windows whose version isn't 10.0, or a failed version query).
 ///
@@ -2979,16 +2989,6 @@ fn get_pointer_move_kind(
 /// already scaled gets scaled again.
 ///
 /// A maximized or fullscreen window (`allow_resize` false) keeps its existing path.
-/// SolidCraft: select the monitor to clamp a maximized undecorated window's `WM_NCCALCSIZE`
-/// rect against. Keeps `from_rect` when it matched an intersecting monitor, and otherwise falls
-/// back to `nearest`.
-fn maximized_nccalcsize_monitor(
-    from_rect: HMONITOR,
-    nearest: impl FnOnce() -> HMONITOR,
-) -> HMONITOR {
-    if from_rect != 0 { from_rect } else { nearest() }
-}
-
 fn takes_suggested_rect(win10_build: Option<u32>, allow_resize: bool) -> bool {
     allow_resize && win10_build.map_or(true, |build| build >= 22000)
 }
