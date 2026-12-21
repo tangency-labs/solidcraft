@@ -1390,3 +1390,72 @@ fn loft_sheet_space_without_rails_follows_the_sections_exactly() {
     let refused = loft_sheet_space_with_rails(&[zigzag(0.0), zigzag(10.0)], &[], RailFit::Scale).unwrap_err();
     assert!(matches!(refused, KernelError::TooLarge(_)), "{refused:?}");
 }
+
+/// Closed sections drawn in space (#32025) are paired as a planar loft pairs closed sections, each
+/// in its mean plane, and lofted through their own curves: the issue's quad, its corners
+/// alternately 4 up, to the same quad 30 higher is four flat strips of 20 by 30 (2400), every
+/// corner line on the sections' corners, also with the second quad started at another corner and
+/// drawn the other way round. A half circle closed by two lines dipping 4 below its plane (the
+/// arc leaning to the section's mean plane) to the same 30 higher is the cylinder over its
+/// outline, 30 · (10π + 2√125). Open and closed together, a closed section with rails, and a
+/// closed section with no area are refused.
+#[test]
+fn loft_sheet_space_through_closed_sections_follows_them_exactly() {
+    use crate::{PathSeg, PointPath, PointPiece, SpaceLoftSection, loft_sheet_space_with_rails};
+
+    let quad = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 0.0, 4.0), Vec3::new(20.0, 20.0, 0.0), Vec3::new(0.0, 20.0, 4.0)];
+    let ring = |order: &[usize], z: f64| {
+        let mut pts: Vec<Vec3> = order.iter().map(|i| quad[*i] + Vec3::new(0.0, 0.0, z)).collect();
+        pts.push(pts[0]);
+        SpaceLoftSection::Space(PointPath { pieces: vec![PointPiece::Polyline(pts)] })
+    };
+    for (what, second) in [("as drawn", ring(&[0, 1, 2, 3], 30.0)), ("started at another corner, the other way", ring(&[2, 1, 0, 3], 30.0))] {
+        let b = loft_sheet_space_with_rails(&[ring(&[0, 1, 2, 3], 0.0), second], &[], RailFit::Scale).unwrap();
+        assert!(b.is_surface(), "{what}");
+        let m = measure(&b).unwrap();
+        assert!(close(m.area, 2400.0, 1e-9), "{what}: area {}", m.area);
+        assert!(m.bbox.min.x.abs() < 1e-9 && (m.bbox.max.x - 20.0).abs() < 1e-9 && (m.bbox.max.z - 34.0).abs() < 1e-9, "{what}: {:?}", m.bbox);
+        for c in quad {
+            for z in [0.0, 12.5, 30.0] {
+                assert!(off(&b, c + Vec3::new(0.0, 0.0, z)) < 1e-9, "{what}: corner {c:?} at z + {z}");
+            }
+        }
+    }
+
+    // The half circle of radius 10 in z = 0 from (10, 0) round through (0, 10), back through
+    // (0, -5, -4).
+    let d = |z: f64| {
+        let at = |x: f64, y: f64, h: f64| Vec3::new(x, y, h + z);
+        SpaceLoftSection::Space(PointPath {
+            pieces: vec![
+                PointPiece::Spans(vec![PathSeg::Arc {
+                    a: at(10.0, 0.0, 0.0),
+                    center: at(0.0, 0.0, 0.0),
+                    axis: Vec3::new(0.0, 0.0, 1.0),
+                    angle: std::f64::consts::PI,
+                }]),
+                PointPiece::Polyline(vec![at(-10.0, 0.0, 0.0), at(0.0, -5.0, -4.0), at(10.0, 0.0, 0.0)]),
+            ],
+        })
+    };
+    let b = loft_sheet_space_with_rails(&[d(0.0), d(30.0)], &[], RailFit::Scale).unwrap();
+    let m = measure(&b).unwrap();
+    let want = 30.0 * (10.0 * std::f64::consts::PI + 2.0 * 125f64.sqrt());
+    assert!(close(m.area, want, 1e-9), "area {} vs {want}", m.area);
+    assert!((m.bbox.min.y + 5.0).abs() < 1e-9 && (m.bbox.max.y - 10.0).abs() < 1e-9 && (m.bbox.max.z - 30.0).abs() < 1e-9, "{:?}", m.bbox);
+    for z in [0.0, 15.0, 30.0] {
+        assert!(off(&b, Vec3::new(0.0, 10.0, z)) < 1e-9 && off(&b, Vec3::new(0.0, -5.0, z - 4.0)) < 1e-9, "at z = {z}");
+    }
+
+    let open = SpaceLoftSection::Space(PointPath { pieces: vec![PointPiece::Polyline(vec![Vec3::new(0.0, 0.0, 40.0), Vec3::new(20.0, 0.0, 40.0)])] });
+    let mixed = loft_sheet_space_with_rails(&[ring(&[0, 1, 2, 3], 0.0), open], &[], RailFit::Scale).unwrap_err();
+    assert!(matches!(&mixed, KernelError::Invalid(m) if m.contains("all open or all closed")), "{mixed:?}");
+    let rail = vec![Vec3::new(0.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 30.0)];
+    let railed = loft_sheet_space_with_rails(&[ring(&[0, 1, 2, 3], 0.0), ring(&[0, 1, 2, 3], 30.0)], &[rail], RailFit::Scale).unwrap_err();
+    assert!(matches!(&railed, KernelError::Failed(m) if m.contains("not supported yet") && m.contains("guide rails")), "{railed:?}");
+    let flat = SpaceLoftSection::Space(PointPath {
+        pieces: vec![PointPiece::Polyline(vec![Vec3::new(0.0, 0.0, 30.0), Vec3::new(10.0, 0.0, 30.0), Vec3::new(0.0, 0.0, 30.0)])],
+    });
+    let none = loft_sheet_space_with_rails(&[ring(&[0, 1, 2, 3], 0.0), flat], &[], RailFit::Scale).unwrap_err();
+    assert!(matches!(&none, KernelError::Invalid(m) if m.contains("encloses no area")), "{none:?}");
+}
