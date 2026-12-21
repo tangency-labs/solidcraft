@@ -4410,14 +4410,13 @@ fn c6_compute_point_values(
         * curve_trace_direction;
 
     // :3571 surfaces tangent to within tolerance. Not upstream (#31466): with a previous
-    // point, normals parallel to within the NURBS G1 tangency band (`100 * EFF_ZERO_RAD`,
-    // 0.01 deg) count too. Their cross product there is rounding or NURBS fitting noise,
-    // not the tangent: at a node, such as the start of a trace on a vertex where two faces
-    // touch (including across a NURBS blend), its direction is any between the crossing
+    // point, normals parallel to within `EFF_ZERO_RAD` (1e-4 deg) count too. Their cross
+    // product there is rounding noise, not the tangent: at a node, such as the start of a
+    // trace on a vertex where two faces touch, its direction is any between the crossing
     // branches. The previous point's tangent and the finite differences along it pick the
     // branch.
     let tangent_within_tolerance = point.crv_deriv().length_squared() < 10000.0 * EFF_ZERO_SQ
-        || (previous.is_some() && point.tangent_plane_angle_rad < 100.0 * EFF_ZERO_RAD);
+        || (previous.is_some() && point.tangent_plane_angle_rad < EFF_ZERO_RAD);
     if tangent_within_tolerance {
         point.point_type = IntersectionPointType::TangentPoint;
         match previous {
