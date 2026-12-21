@@ -2128,8 +2128,16 @@ pub(crate) fn boxes_shown(ctx: &egui::Context) -> bool {
 /// Whether the command's value box takes the keyboard this frame: as the window opens, and after
 /// a pick. Without boxes in the view, it is left for the command window's value field (#9479).
 /// Only the window that shows the command has value boxes (see [`ToolWindow`]). A required pick
-/// still missing keeps the keyboard from every value box (#25925).
+/// still missing keeps the keyboard from every value box (#25925). While the pointer is still
+/// pressing or letting go (the double-click on a face that opened the window to edit it), the box
+/// waits for it to be idle: the click being handled would take the keyboard straight back, and the
+/// value would open unselected (T-7754).
 fn take_focus(ctx: &egui::Context, d: &mut Dialog) -> bool {
+    let pointer_busy = ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
+    if d.focus && pointer_busy {
+        ctx.request_repaint();
+        return false;
+    }
     boxes_shown(ctx) && TOOL_WINDOW.get() && !d.awaits_required_pick() && std::mem::take(&mut d.focus)
 }
 

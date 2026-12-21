@@ -43,7 +43,7 @@ use crate::{BomType, Component, DocError, Document, MAX_PLACEMENT_DEPTH, MAX_PLA
 mod numbers;
 mod quantity;
 
-pub use numbers::{ItemNumber, ItemNumbers, MAX_ITEM, Numbering, Order, number, record};
+pub use numbers::{ItemNumber, ItemNumbers, MAX_ITEM, Numbering, Order, number, put_back, record, renumbered_views};
 pub(crate) use quantity::amount_in as amount_with;
 pub use quantity::{Amount, Quantity, Uncounted, amount};
 
@@ -1160,6 +1160,10 @@ impl<'a> Tree<'a> {
     /// body does not have, come off it, as the physical properties take them off; holes that
     /// can't be worked out leave the mass unknown.
     fn measure(&self, body: &ModelBody) -> Weighed {
+        // A body left out of the mass (`body.mass`) weighs nothing, as far as is known.
+        if !self.doc.adds_mass(&body.name) {
+            return Some((0.0, 1));
+        }
         let scale = self.doc.model_body_offset(body).map_or(1.0, crate::mat_volume_scale);
         let holes: f64 = match self.sheets.iter().find(|sheet| sheet.body == body.name && !sheet.perforations.is_empty()) {
             Some(sheet) => crate::sheet_surface_perforation::hole_masses(sheet).ok()?.iter().map(|hole| hole.volume).sum(),
