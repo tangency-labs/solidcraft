@@ -203,6 +203,8 @@ pub struct Connection {
     next_id: u64,
     /// Stable per-client owner key sent with requests so a side-channel can cancel its own request.
     owner: String,
+    /// Optional client label reported with requests so connection-limit refusals can name it (#32652).
+    client_name: Option<String>,
     /// The token given, when one was. Otherwise each request looks the token up again, since
     /// every launch of the app makes a new one.
     explicit_token: Option<String>,
@@ -239,6 +241,7 @@ impl Connection {
             serial: 0,
             next_id: 1,
             owner,
+            client_name: None,
             explicit_token: token.map(str::to_string),
             outstanding: None,
             settled: None,
@@ -254,6 +257,14 @@ impl Connection {
     /// Stable owner identifier for this [`Connection`].
     pub fn owner(&self) -> &str {
         &self.owner
+    }
+
+    /// Name this client in requests so connection-limit refusals identify which process holds the
+    /// slot (#32652).
+    #[must_use]
+    pub fn with_client_name(mut self, name: impl Into<String>) -> Self {
+        self.client_name = Some(name.into());
+        self
     }
 
     /// What the app calls its document in messages ("design", the default).
@@ -400,7 +411,11 @@ impl Connection {
     pub fn request_line(&mut self, method: &str, params: Value) -> String {
         let id = self.next_id;
         self.next_id += 1;
-        let mut msg = json!({"id": id, "method": method, "params": params, "owner": self.owner});
+        let mut client = json!({"pid": std::process::id()});
+        if let Some(name) = &self.client_name {
+            client["name"] = json!(name);
+        }
+        let mut msg = json!({"id": id, "method": method, "params": params, "owner": self.owner, "client": client});
         if let Some(t) = self.app.client_token(self.port, self.explicit_token.as_deref()) {
             msg["token"] = json!(t.token);
         }

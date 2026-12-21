@@ -134,6 +134,20 @@ struct OnPanel {
     countersinks: Vec<(Countersink, Vec<usize>)>,
 }
 
+/// Whether a panel's faces show in `after` what they showed in `before`, to `tol`: the same
+/// regions on each face, the same floors as deep, and as many countersinks.
+fn untouched(before: &OnPanel, after: &OnPanel, tol: f64) -> bool {
+    let floors = |a: &[(f64, Region2)], b: &[(f64, Region2)]| {
+        a.len() == b.len()
+            && a.iter().zip(b).all(|(x, y)| (x.0 - y.0).abs() <= tol && same_regions(std::slice::from_ref(&x.1), std::slice::from_ref(&y.1), tol))
+    };
+    same_regions(&before.near, &after.near, tol)
+        && same_regions(&before.far, &after.far, tol)
+        && floors(&before.near_floors, &after.near_floors)
+        && floors(&before.far_floors, &after.far_floors)
+        && before.countersinks.len() == after.countersinks.len()
+}
+
 /// An extrude as it was drawn: its sketch plane and the interval along the plane's normal it ran
 /// over (see `ModelState::cut_extents`).
 pub(crate) type Drawn = (Plane, (f64, f64));
@@ -1823,7 +1837,7 @@ fn outline_edge(body: &str, f: &Feature) -> Option<String> {
 /// What [`absorb`] made of a sheet: the sheet read with its body built again, or why the sheet
 /// can't hold the change.
 pub(crate) enum Absorbed {
-    Read(Box<SurfaceSheet>, Body),
+    Read(Box<(SurfaceSheet, Body)>),
     Refused(String),
 }
 
@@ -1871,7 +1885,7 @@ pub(crate) fn absorb(before: &ModelState, after: &ModelState, f: &Feature, weigh
                 if drilled_tip {
                     out.push((i, Absorbed::Refused(format!("`{}`: what {} cut {NOT_SQUARE}: not supported yet (a drill point)", sk.body, f.name))));
                 } else {
-                    out.push((i, Absorbed::Read(Box::new(cut), built)));
+                    out.push((i, Absorbed::Read(Box::new((cut, built)))));
                 }
             }
             Err(e) => {
@@ -2119,13 +2133,37 @@ fn left(
     let holder = |p: Vec2| (0..left.len()).min_by(|&i, &j| gap(&left[i], p).total_cmp(&gap(&left[j], p)));
     let held: BTreeSet<usize> = holders.iter().filter_map(|p| holder(*p)).collect();
     let keep = match held.len() {
-        0 => (0..left.len()).max_by(|&i, &j| left[i].area().total_cmp(&left[j].area())).unwrap_or(0),
+        0 => largest(&left, tol),
         1 => held.first().copied().unwrap_or(0),
         _ => return Ok(Left::Apart),
     };
     let kept = left.swap_remove(keep);
     let origin = origins.swap_remove(keep);
     Ok(Left::Kept(kept, origin, left))
+}
+
+/// The index of the largest of `pieces`. Of pieces as large to rounding (the halves a cut parts a
+/// panel into down its middle), the one with the lowest left edge, then the lowest bottom edge,
+/// then the first: what the cut leaves must not turn on the order the pieces come in, or on the
+/// rounding of where the panel lies.
+fn largest(pieces: &[Region2], tol: f64) -> usize {
+    let areas: Vec<f64> = pieces.iter().map(Region2::area).collect();
+    let corners: Vec<Vec2> = pieces.iter().map(|r| loop_box(&r.outer).min).collect();
+    pick_largest(&areas, &corners, tol)
+}
+
+/// [`largest`] of pieces with these areas and lower left corners. Each tie is measured from the
+/// largest area or the lowest edge still left, not from one piece to the next, so near ties in a
+/// row can't carry the choice away from them.
+fn pick_largest(areas: &[f64], corners: &[Vec2], tol: f64) -> usize {
+    let top = areas.iter().copied().max_by(f64::total_cmp).unwrap_or(0.0);
+    let mut left: Vec<(usize, Vec2)> =
+        areas.iter().zip(corners).enumerate().filter(|(_, (a, _))| top - **a <= 1e-9 * top).map(|(i, (_, c))| (i, *c)).collect();
+    for axis in [|c: Vec2| c.x, |c: Vec2| c.y] {
+        let low = left.iter().map(|(_, c)| axis(*c)).min_by(f64::total_cmp).unwrap_or(0.0);
+        left.retain(|(_, c)| axis(*c) - low <= tol);
+    }
+    left.first().map_or(0, |(i, _)| *i)
 }
 
 /// What is left of panel `p` of `sk` without `through` (in the panel's chart): the piece that
@@ -2339,6 +2377,13 @@ fn onto_panels(
         let (bands, bored) = lying(now, &qb, frame, t, &here, &panel.name, tol)?;
         let read = |b: &Body, q: &Query| on_panel(b, q, frame, t, std::slice::from_ref(&region), tol, level, drawn).map_err(|e| e.to_string());
         let (before, after) = (read(was, &qa)?, read(now, &qb)?);
+        // A panel the cut left as it was, none of its walls here and each of its faces showing
+        // what it showed before, stays as it is (#32780): whatever its faces show unevenly was
+        // there before the cut (the end of a flange beside it standing in its slab, say), and is
+        // not the cut's to answer for.
+        if strict && here.is_empty() && bands.is_empty() && untouched(&before, &after, tol) {
+            continue;
+        }
         let cs_faces: BTreeSet<usize> = after.countersinks.iter().flat_map(|(_, faces)| faces.iter().copied()).collect();
         let others: Vec<usize> = here.iter().copied().filter(|f| !bored.contains(f) && !cs_faces.contains(f)).collect();
         // A wall that leans by so little that it moves no farther across the thickness than the
@@ -2796,7 +2841,7 @@ mod tests {
     use cad_values::{Loop2, Region2, Seg2, Vec2, Vec3};
     use solidcraft_geom::prelude::*;
 
-    use super::{holds, loop_box_in, ray_crossings, reaches, seg_box};
+    use super::{Left, holds, left, loop_box_in, pick_largest, ray_crossings, reaches, seg_box};
 
     /// How near points are one, as a body reads them.
     const NEAR: f64 = 1e-6;
@@ -3006,6 +3051,46 @@ mod tests {
                     let p = Vec2::new(x, y);
                     assert_eq!(ray_crossings(&s, end, p), ref_arc_crossings(&s, end, p), "arc={s:?} p={p:?}");
                 }
+            }
+        }
+    }
+
+    /// Which half of a lone 20 by 10 panel a slot across its middle leaves, as the left edge of
+    /// the kept piece from the panel's own: the panel at `dx`, its outline starting at corner `turn`.
+    fn kept_half(dx: f64, turn: usize) -> f64 {
+        let corners = [(0.0, 0.0), (20.0, 0.0), (20.0, 10.0), (0.0, 10.0)];
+        let pts: Vec<(f64, f64)> = (0..4).map(|k| (corners[(k + turn) % 4].0 + dx, corners[(k + turn) % 4].1)).collect();
+        let panel = polygon(&pts);
+        let slot = polygon(&[(9.9 + dx, -1.0), (10.1 + dx, -1.0), (10.1 + dx, 11.0), (9.9 + dx, 11.0)]);
+        let origins = crate::sheet_surface::RegionOrigins::unknown(&panel);
+        match left(&panel, origins, &[slot], &[], 1e-7) {
+            Ok(Left::Kept(kept, _, _)) => loop_box_in(&kept.outer, |p| Vec3::new(p.x, p.y, 0.0)).min.x - dx,
+            _ => panic!("the cut left no piece"),
+        }
+    }
+
+    /// Areas each within rounding of the next, the ends not: the largest and the one as large as
+    /// it are tied, the third is not, in any order.
+    #[test]
+    fn near_ties_in_a_row_do_not_carry_the_choice_away_from_the_largest() {
+        let pieces = [(1_000_000.0, 0.0), (1_000_000.000_75, 2000.0), (1_000_000.001_5, 4000.0)];
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let areas: Vec<f64> = order.iter().map(|&i| pieces[i].0).collect();
+            let corners: Vec<Vec2> = order.iter().map(|&i| Vec2::new(pieces[i].1, 0.0)).collect();
+            assert_eq!(order[pick_largest(&areas, &corners, 1e-7)], 1, "{order:?}");
+        }
+    }
+
+    /// A slot across the middle of a lone panel leaves two equal halves, and the panel keeps one.
+    /// Which it keeps used to follow where the panel lay (on main, the right half with the panel
+    /// at x = 0, 0.1 and 1234.567, the left at 1/3 and 7.7): the kept half is now the left one,
+    /// wherever the panel is and whichever corner its outline begins at.
+    #[test]
+    fn of_two_equal_halves_a_lone_panel_keeps_the_left_one_wherever_it_lies() {
+        for dx in [0.0, 0.1, 1.0 / 3.0, 7.7, 1234.567] {
+            for turn in 0..4 {
+                let edge = kept_half(dx, turn);
+                assert!(edge.abs() < 1e-6, "panel at {dx}, outline from corner {turn}: kept the half from {edge}");
             }
         }
     }

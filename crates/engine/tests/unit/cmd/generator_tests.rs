@@ -287,3 +287,78 @@ fn insertion_keeps_catalogue_provenance_in_component_metadata() {
     let saved = serde_json::to_value(&c.metadata).unwrap().to_string();
     assert!(saved.contains("fixture table") && saved.contains("verified"), "{saved}");
 }
+
+fn write_rail_package(folder: &std::path::Path, id: &str, name: &str, pattern: &str) {
+    std::fs::create_dir_all(folder).unwrap();
+    let mut part = crate::session();
+    run(&mut part, "parameters.add", json!({"name": "length", "expression": "100 mm"}));
+    run(&mut part, "solid.box", json!({"length": "length", "width": 12, "height": 8, "body_name": "Rail"}));
+    run(&mut part, "file.save", json!({"path": folder.join("rail.sc")}));
+    std::fs::write(
+        folder.join("generator.toml"),
+        format!(
+            "format = \"solidcraft-generator/2\"\nid = \"{id}\"\nname = \"{name}\"\nmodel = \"rail.sc\"\n\
+             [parameters]\nsize = {{ type = \"choice\", values = [\"12\", \"15\"] }}\n\
+             length = {{ type = \"int\", min = 40, max = 500, step = 10, unit = \"mm\" }}\n\
+             [[template]]\npattern = \"{pattern}\"\n"
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn insert_without_generator_picks_installed_package_by_code_prefix() {
+    let root = tempfile::tempdir().unwrap();
+    // Install two distinct packages under one generators directory.
+    let nut_src = nut_package(None);
+    let nut_dst = root.path().join("metric-t-nut");
+    std::fs::create_dir_all(&nut_dst).unwrap();
+    for entry in std::fs::read_dir(nut_src.path()).unwrap() {
+        let entry = entry.unwrap();
+        std::fs::copy(entry.path(), nut_dst.join(entry.file_name())).unwrap();
+    }
+    write_rail_package(&root.path().join("hiwin-mgn"), "hiwin-mgn", "HIWIN MGN", "MGN{size}R{length}");
+
+    let mut s = crate::session();
+    s.generators_dir = Some(root.path().to_path_buf());
+
+    // A code matching the second package's prefix resolves to it without passing `generator`.
+    let r = run(&mut s, "generator.insert", json!({"code": "MGN12R100"}));
+    assert_eq!(r["generator"], "hiwin-mgn");
+    assert_eq!(r["code"], "MGN12R100");
+    assert_eq!(body_count(&mut s), 1);
+
+    // Case- and separator-insensitive matching resolves the first package too (1 rail + 3 nut bodies).
+    let r2 = run(&mut s, "generator.insert", json!({"code": "tn m4 40"}));
+    assert_eq!(r2["generator"], "metric-t-nut");
+    assert_eq!(r2["code"], "TN-M4-40");
+    assert_eq!(body_count(&mut s), 4);
+
+    // A code whose prefix matches no installed package returns a typed error naming the code.
+    let err = s.execute("generator.insert", &json!({"code": "ZZ-999"})).unwrap_err();
+    match &err {
+        crate::EngineError::BadParams { cmd, msg } => {
+            assert_eq!(cmd, "generator.insert");
+            assert!(msg.contains("ZZ-999"), "{msg}");
+            assert!(msg.contains("no installed generator"), "{msg}");
+        }
+        other => panic!("expected BadParams, got {other:?}"),
+    }
+    assert_eq!(body_count(&mut s), 4);
+
+    // When two installed packages share a prefix, omitting `generator` returns a typed error
+    // listing both, while passing `generator` explicitly still inserts.
+    write_rail_package(&root.path().join("alt-mgn"), "alt-mgn", "Alt MGN", "MGN{size}R{length}");
+    let amb = s.execute("generator.insert", &json!({"code": "MGN12R120"})).unwrap_err();
+    match &amb {
+        crate::EngineError::BadParams { cmd, msg } => {
+            assert_eq!(cmd, "generator.insert");
+            assert!(msg.contains("MGN12R120"), "{msg}");
+            assert!(msg.contains("alt-mgn") && msg.contains("hiwin-mgn"), "{msg}");
+        }
+        other => panic!("expected BadParams, got {other:?}"),
+    }
+    let explicit = run(&mut s, "generator.insert", json!({"generator": "hiwin-mgn", "code": "MGN12R120"}));
+    assert_eq!(explicit["generator"], "hiwin-mgn");
+    assert_eq!(body_count(&mut s), 5);
+}

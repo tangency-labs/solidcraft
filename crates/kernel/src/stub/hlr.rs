@@ -14,16 +14,62 @@ pub use solidcraft_kernel_api::hlr::{
 
 use super::{NO_KERNEL, Never, unanswered};
 
-/// A body prepared for drawing: only a kernel prepares one, so none exists in the stub build.
+/// A body prepared for drawing: only a kernel prepares one, so none exists in the stub build. Its
+/// report is a field, as in the solidcore build, so its readers compile in both.
 #[derive(Debug)]
-pub enum Prepared {}
+pub struct Prepared {
+    /// What preparing found.
+    pub report: PrepareReport,
+    never: Never,
+}
+
+/// What preparing a body for drawing found, with the solidcore build's fields.
+#[derive(Clone, Debug, Default, serde::Serialize)]
+pub struct PrepareReport {
+    /// Its faces.
+    pub faces: usize,
+    /// Its edges.
+    pub edges: usize,
+    /// Face counts by recognised surface: plane, cylinder, cone, sphere, torus, other.
+    pub surfaces: std::collections::BTreeMap<String, usize>,
+    /// Edge counts by record kind and recognition, e.g. `rational_spline/circle`.
+    pub curves: std::collections::BTreeMap<String, usize>,
+    /// Edges between faces that meet tangentially.
+    pub tangent_edges: usize,
+    /// Seam edges.
+    pub seam_edges: usize,
+    /// Faces whose trim could not be classified, with the reason.
+    pub unsupported_trims: Vec<(usize, String)>,
+    /// Largest distance between a boundary curve and the chords used for trimming (mm).
+    pub max_trim_chord: f64,
+    /// Faces outside the supported subset.
+    pub freeform_faces: Vec<usize>,
+}
 
 impl Prepared {
     /// The heap it holds.
     #[must_use]
     pub fn heap_bytes(&self) -> usize {
-        match *self {}
+        match self.never {}
     }
+
+    /// Leave the named record edges out of the drawing.
+    pub fn omit_edges(&mut self, edges: impl IntoIterator<Item = usize>) {
+        let _ = edges.into_iter();
+        match self.never {}
+    }
+
+    /// Draw only the given intervals of a straight edge; `false` where it can't.
+    pub fn restrict_line_edge(&mut self, index: usize, ranges: &[[f64; 2]]) -> bool {
+        match self.never {}
+    }
+}
+
+/// The same accuracy for a curve scaled by `factor`: unanswered in the stub build, which draws no
+/// curve, so a deviation no caller takes for one (NaN).
+#[must_use]
+pub fn scaled(accuracy: CurveAccuracy, factor: f64) -> CurveAccuracy {
+    unanswered("hlr::scaled", CurveAccuracy::Sampled { max_sample_deviation_mm: f64::NAN })
 }
 
 /// A coplanar strip in which a straight silhouette is suppressed: none in the stub build, which
@@ -100,7 +146,7 @@ pub fn prepare_body_unless_freeform(body: &crate::Body, opts: &Options, cancel: 
 
 /// Apply the clips: no prepared body exists to clip.
 pub fn clip_silhouettes(prepared: &mut Prepared, clips: &[SilhouetteClip]) {
-    match *prepared {}
+    match prepared.never {}
 }
 
 /// The hidden-line drawing of the scene: refused.
@@ -132,12 +178,43 @@ pub fn hidden_lines_on(
     Err(REFUSED)
 }
 
+/// [`hidden_lines`] drawing the lines of only the placements `lines_of` marks: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn hidden_lines_of(
+    defs: &[Prepared],
+    scene: &[Placement],
+    lines_of: &[bool],
+    view: &View,
+    opts: &Options,
+    cancel: &(dyn Fn() -> bool + Sync),
+) -> Result<Drawing, HlrError> {
+    Err(REFUSED)
+}
+
+/// [`hidden_lines_of`] on `workers`: refused.
+///
+/// # Errors
+/// Always: no kernel.
+pub fn hidden_lines_of_on(
+    defs: &[Prepared],
+    scene: &[Placement],
+    lines_of: &[bool],
+    view: &View,
+    opts: &Options,
+    cancel: &(dyn Fn() -> bool + Sync),
+    workers: &dyn Workers,
+) -> Result<Drawing, HlrError> {
+    Err(REFUSED)
+}
+
 /// The silhouettes of `def`'s curved faces: no prepared body exists to draw.
 ///
 /// # Errors
 /// None: no prepared body exists.
 pub fn silhouettes(def: &Prepared, p: &Placement, view: &View, opts: &Options) -> Result<Vec<Silhouette>, HlrError> {
-    match *def {}
+    match def.never {}
 }
 
 /// [`silhouettes`] on `workers`: no prepared body exists to draw.
@@ -145,5 +222,5 @@ pub fn silhouettes(def: &Prepared, p: &Placement, view: &View, opts: &Options) -
 /// # Errors
 /// None: no prepared body exists.
 pub fn silhouettes_on(def: &Prepared, p: &Placement, view: &View, opts: &Options, workers: &dyn Workers) -> Result<Vec<Silhouette>, HlrError> {
-    match *def {}
+    match def.never {}
 }

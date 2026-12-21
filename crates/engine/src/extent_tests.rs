@@ -95,6 +95,28 @@ fn extrude_to_a_cylinder_follows_it() {
     assert!((b["volume_mm3"].as_f64().unwrap_or(0.0) - want).abs() < want * 2e-3, "{} vs {want}", b["volume_mm3"]);
 }
 
+/// A post extruded up to a spline sheet that is lower than the post (#15508, #32917; Werner1303's
+/// test from #28034, credited): the sheet, one cubic Bézier with poles (−10, 10) (10, 25) (30, 0)
+/// (50, 20) extruded over z 5…15, is continued past its top edge, straight up as the extrusion
+/// runs, and the post (x 15…25, z 10…20, from y = −10) ends on it. Its x is linear in t
+/// (x = −10 + 60 t), so the volume is exact: 10 ∫ (y + 10) dx over x 15…25 = 166625/72 mm³.
+#[test]
+fn extrude_to_a_spline_sheet_shorter_than_the_profile_follows_it_continued() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points": [[-10, 10], [10, 25], [30, 0], [50, 20]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["s1"], "distance": 10, "start_offset": 5, "body_name": "Sheet"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, -10, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "P"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [15, 10], "p1": [25, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "P", "to": [20, 13.125, 10], "body_name": "Post"}));
+    let b = body(&mut s, "Post");
+    let want = 166625.0 / 72.0;
+    assert!(b["closed"].as_bool().unwrap_or(false), "{b}");
+    assert!((b["volume_mm3"].as_f64().unwrap_or(0.0) - want).abs() < want * 1e-9, "{} vs {want}", b["volume_mm3"]);
+}
+
 /// A round post extruded up to a sphere (r 15 at z 40): it stops on the sphere's underside.
 #[test]
 fn extrude_to_a_sphere_follows_it() {
@@ -1360,6 +1382,7 @@ fn extrude_to_a_round_along_a_curved_edge_ends_on_it_shelled_or_not() {
     assert!((got - want).abs() < want * EXACT, "post {got}, want {want}");
 }
 
+#[cfg(feature = "solidcore")]
 /// #17707: two cylinders of radius 15 whose axes cross at 60°, joined. The tilted one's end face
 /// lies 5 mm from where the axes cross, so the other cylinder cuts it and leaves two crescents
 /// outside. Each crescent, extruded as a Join To Object up to the first cylinder's wall, adds the
@@ -3181,6 +3204,7 @@ fn to_on_the_edge_of_a_wall_along_the_extrusion_ends_on_the_face_that_ends_the_c
     }
 }
 
+#[cfg(feature = "solidcore")]
 /// An edge pick's reach is the body's own tolerance `t` (its record's, no less than 1e-7), once: on the cone-and-wall
 /// part above, a plain To on the wall r = 6 at z = -4 - d lies d from the edge where the cone meets the wall
 /// (the edge is the circle r 6 at z = -4, the pick on the wall's surface right under it). At d = 0.99 t it is on
@@ -3695,4 +3719,83 @@ fn revolve_to_the_cut_face_of_a_split_turns_to_it() {
     run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": "Z", "to": [10, 10, 5], "operation": "new", "body_name": "Arc"}));
     let volume = volume_of(&mut s, "Arc");
     assert!((volume - expected).abs() < 1e-3 * expected, "volume {volume}, expected {expected}");
+}
+
+/// Three 1 × 0.5 × 0.2 mm pads have volume 0.3 mm³, whether named together or apart.
+#[test]
+fn new_profile_one_body_keeps_all_terminals_through_history_and_reload() {
+    for together in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pads"}));
+        for x in [0.0, 2.0, 4.0] {
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 1.0, 0.5]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let mut params = json!({"distance": 0.2, "operation": "new", "body_name": "Terminals"});
+        if together {
+            params["touching"] = json!("one_body");
+        }
+        run(&mut s, "solid.extrude", params);
+        let check = |s: &Session| {
+            let bodies = &s.model.state().bodies;
+            assert_eq!(bodies.len(), if together { 1 } else { 3 });
+            assert_eq!(bodies[0].name, "Terminals");
+            assert!(bodies.iter().all(|b| b.is_closed()));
+            let volume: f64 = bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().volume).sum();
+            assert!((volume - 0.3).abs() < 1e-9, "{volume}");
+            if together {
+                assert_eq!(bodies[0].body.lumps().unwrap().len(), 3);
+            } else {
+                assert_eq!(bodies[1].name, "Terminals (2)");
+                assert_eq!(bodies[2].name, "Terminals (3)");
+            }
+        };
+        check(&s);
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.model.state().bodies.is_empty());
+        run(&mut s, "edit.redo", json!({}));
+        check(&s);
+        let doc = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+        check(&Session::new(doc));
+        run(&mut s, "appearance.assign", json!({"bodies": ["Terminals"], "color": "#c0c0c0"}));
+        check(&s);
+        if together {
+            let terminals = &s.model.state().bodies[0];
+            for face in 0..terminals.body.face_count() {
+                assert_eq!(s.doc.model_face_look(terminals, face).unwrap().hex(), "#c0c0c0");
+            }
+        }
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        check(&reopened);
+        assert_eq!(reopened.doc.appearances, s.doc.appearances);
+    }
+}
+
+/// Two 1 × 0.5 × 0.2 mm pads made as one body are copied as one body each time, 0.2 mm³, named
+/// after the source, by a rectangular pattern whose copies stay apart. Named apart, each pad is
+/// copied as a body of its own.
+#[test]
+fn a_pattern_copies_a_new_one_body_feature_as_one_body_each() {
+    for (touching, pieces) in [("one_body", 2), ("separate", 1)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Pads"}));
+        for x in [0.0, 2.0] {
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 1.0, 0.5]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 0.2, "operation": "new", "body_name": "Pad", "name": "Pads up", "touching": touching}));
+        run(&mut s, "solid.pattern.rectangular", json!({"features": ["Pads up"], "dir1": [0, 1, 0], "count1": 3, "spacing1": 5, "join": false}));
+        let check = |s: &Session| {
+            let bodies = &s.model.state().bodies;
+            assert_eq!(bodies.len(), 3 * 2 / pieces, "{touching}");
+            for b in bodies {
+                assert!(b.name.starts_with("Pad"), "{touching}: {}", b.name);
+                assert_eq!(b.body.lumps().unwrap().len(), pieces, "{touching}: {}", b.name);
+                let volume = solidcraft_kernel::measure(&b.body).unwrap().volume;
+                assert!((volume - 0.1 * pieces as f64).abs() < 1e-9, "{touching}: {} is {volume}", b.name);
+            }
+        };
+        check(&s);
+        check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+    }
 }

@@ -7,7 +7,7 @@
     "scan_align.flip_direction_tip": "Invierte la dirección, cuando el escaneo quedaría mirando hacia atrás a lo largo de X.",
     "scan_align.flip_normal_tip": "Invierte la normal del plano principal, cuando el escaneo quedaría boca abajo.",
     "scan_align.mesh_occurrences_tip": "Las piezas escaneadas que se moverán: haz clic en una o más piezas de malla en la vista o en el Navegador. Se mueven juntas, como una sola pieza rígida.",
-    "scan_align.origin_tip": "El punto del escaneo que cae sobre el origen del marco de destino. Elige un punto; antes se proyecta sobre el plano principal.",
+    "scan_align.origin_tip": "El punto del escaneo que cae sobre el origen del marco de destino. Elige un punto, o varios para usar su posición media; los puntos repartidos de forma uniforme alrededor de un agujero o un anillo dan su centro. Antes se proyecta sobre el plano principal.",
     "scan_align.primary_plane_tip": "La referencia plana del escaneo, que cae sobre el plano XY del marco de destino; su normal pasa a ser Z. Elige un plano o una cara plana, o al menos 3 puntos que no estén en una misma línea (con más puntos se ajusta un plano que pase por ellos).",
     "scan_align.target_frame_tip": "Adónde va el escaneo: el marco sobre el que se mueven el plano principal, la dirección y el origen. Origen mundial es el plano XY del diseño en el origen; XZ, YZ o un plano de construcción colocan el plano principal sobre ese plano.",
     "scan_align.target_tip": "Qué alinear: una nube de puntos del diseño o piezas de malla que elijas.",

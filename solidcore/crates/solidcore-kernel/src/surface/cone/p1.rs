@@ -1077,6 +1077,35 @@ impl Cone {
         swap_uv: bool,
         inside_out: bool,
     ) -> Result<Self> {
+        Self::create_canonical_over(
+            k,
+            origin,
+            bot_radius,
+            top_radius,
+            height,
+            (0.0, 360.0),
+            swap_uv,
+            inside_out,
+        )
+    }
+
+    /// [`Self::create_canonical`] over the sweep `sweep` (start and end angle, in degrees)
+    /// instead of `[0, 360]`; the infinite cone (`height` not above 0) is a full turn.
+    ///
+    /// # Errors
+    ///
+    /// Those of [`Self::create_canonical`].
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn create_canonical_over(
+        k: &Kernel,
+        origin: &Axis2Placement,
+        bot_radius: f64,
+        top_radius: f64,
+        height: f64,
+        sweep: (f64, f64),
+        swap_uv: bool,
+        inside_out: bool,
+    ) -> Result<Self> {
         // construct parameterized cone: a height not above 0 asks for the infinite cone,
         // `top_radius` then being its semi-angle in degrees (upstream's documented form)
         let cone = if height <= 0.0 {
@@ -1097,8 +1126,8 @@ impl Cone {
                 origin.y_axis(),
                 bot_radius,
                 top_radius,
-                0.0,
-                360.0,
+                sweep.0,
+                sweep.1,
                 height,
                 swap_uv,
                 inside_out,
@@ -1317,6 +1346,43 @@ impl Cone {
         let size = 1.0 + (point - self.rev.position.origin()).length() + self.base_radius.abs();
         self.distance_lower_bound(point)
             .is_some_and(|bound| bound > tolerance + 1.0e-9 * size)
+    }
+
+    /// Where the line through `origin` along unit `direction` crosses this cylinder, in closed
+    /// form, as distances along it, nearest first: `Some(vec![])` when the line passes farther
+    /// than `reach` from the whole cylinder, `Some([s, t])` when it crosses its side at two clearly
+    /// apart points. `None` (decide by a solve) for a cone that is not a cylinder or has no
+    /// square axes, a line within about 3° of the axis, one passing within `reach` of tangency
+    /// (grazing the side), and anything not finite.
+    #[must_use]
+    pub fn line_crossings(&self, origin: Point3, direction: Vec3, reach: f64) -> Option<Vec<f64>> {
+        if !self.is_cylinder() {
+            return None;
+        }
+        let (x, y, _) = self.orthonormal_axes()?;
+        let r = self.radius(0.0).abs();
+        let p = origin - self.rev.position.origin();
+        let (px, py, dx, dy) = (p.dot(x), p.dot(y), direction.dot(x), direction.dot(y));
+        // the square of the sine of the angle to the axis
+        let a = dx * dx + dy * dy;
+        if a.is_nan() || a < 0.003 {
+            return None;
+        }
+        // the line's nearest distance from the axis, and where along it
+        let at = -(px * dx + py * dy) / a;
+        let (qx, qy) = (px + at * dx, py + at * dy);
+        let nearest = det::hypot(qx, qy);
+        if !(nearest.is_finite() && r.is_finite() && at.is_finite()) {
+            return None;
+        }
+        if nearest > r + reach {
+            return Some(Vec::new());
+        }
+        if nearest > r - reach {
+            return None;
+        }
+        let half = (r * r - nearest * nearest).sqrt() / a.sqrt();
+        Some(vec![at - half, at + half])
     }
 
     /// Not upstream: whether every point of the segment from `a` to `b` lies farther than

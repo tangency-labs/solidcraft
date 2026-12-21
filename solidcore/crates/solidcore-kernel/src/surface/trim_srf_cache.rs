@@ -1694,12 +1694,13 @@ impl<O: Copy + PartialEq> TrimSrfCache<O> {
 // ---- shared construction and geometry operations ------------------------------------
 
 /// `SmSurfaceCache::BuildTree(&sBezierBlock)` (base class tree construction for a derived
-/// cache, which finishes it).
+/// cache, which finishes it), or the tree it would build, kept on the surface
+/// ([`SurfaceCache::build_tree_for_derived_cache`]).
 fn surface_cache_build_tree<O: Copy + PartialEq>(
     cache: &mut SurfaceCache<O>,
     k: &Kernel,
 ) -> Result<()> {
-    cache.build_tree(k, true)
+    cache.build_tree_for_derived_cache(k)
 }
 
 /// `SmSurfaceCache::FindUVNodes`.

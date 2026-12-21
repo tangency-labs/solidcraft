@@ -261,7 +261,6 @@ fn render_results_shared_divider_clamps_hostile_positions_and_uses_bounded_chrom
 }
 
 fn draw_frame(ctx: &egui::Context, events: Vec<egui::Event>, mut add: impl FnMut(&mut Ui)) -> egui::FullOutput {
-    registry::clear_handles();
     raw_frame(
         ctx,
         egui::RawInput {
@@ -271,6 +270,9 @@ fn draw_frame(ctx: &egui::Context, events: Vec<egui::Event>, mut add: impl FnMut
             ..Default::default()
         },
         |ui| {
+            // Each pass, as the app clears them: a pass run again (a form's label column grew)
+            // publishes its rows anew.
+            registry::clear_handles();
             ui.set_width(280.0);
             scope(ui, &mut add);
         },

@@ -7,7 +7,7 @@ use solidcraft_geom::Aabb3;
 use solidcraft_geom::prelude::*;
 
 use super::CommandSpec;
-use crate::params::{bad, bool_, num, string_list, vec3};
+use crate::params::{bad, bool_, num, num_any, string_list, vec3};
 use crate::schema::sketch_inspect::{
     AnalysisCleared, BodyCenter, CenterOfMassParams, CentersOfMass, Comb, CurvatureCombParams, CurvatureCombReply, CurvatureCombs, IsoFace,
     IsocurveParams, IsocurveReply, Isocurves, MAX_ISO_FACES, MinimumRadii, MinimumRadiusParams, RadiusItem, SkippedBody,
@@ -180,7 +180,7 @@ fn curvature_comb(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let add = bool_(p, "add").unwrap_or(false);
     let shown = if add { s.comb.clone() } else { None };
-    let density = num(p, "density")
+    let density = num_any(p, "density")
         .filter(|d| d.is_finite())
         .map(|d| d.clamp(crate::kernel::MIN_COMB_TEETH as f64, crate::kernel::MAX_COMB_TEETH as f64) as usize)
         .unwrap_or(shown.as_ref().map_or(40, |v| v.density));
@@ -190,7 +190,7 @@ fn curvature_comb(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let fixed_scale = match p.get("scale") {
         None | Some(Value::Null) => shown.as_ref().and_then(|v| v.fixed_scale),
-        Some(_) => num(p, "scale").filter(|x| x.is_finite() && *x > 0.0),
+        Some(_) => num_any(p, "scale").filter(|x| x.is_finite() && *x > 0.0),
     };
     let mut picks: Vec<CombPick> = Vec::new();
     let curves = string_list(cmd, p, "curves")?;
@@ -274,22 +274,21 @@ fn min_of(teeth: &[(Vec3, f64, Vec3)]) -> Option<(f64, Vec3)> {
     teeth.iter().filter(|t| t.1.abs() > 1e-9).max_by(|a, b| a.1.abs().total_cmp(&b.1.abs())).map(|t| (1.0 / t.1.abs(), t.0))
 }
 
-/// The face at `at` (nearest triangle) of a body `shown` takes: (body index, face index).
-fn face_at(st: &solidcraft_doc::ModelState, at: Vec3, shown: impl Fn(&solidcraft_doc::ModelBody) -> bool) -> Option<(usize, u32)> {
+/// The facet nearest `at` of a mesh body `shown` takes, within 1 mm: (body index, facet). A mesh
+/// body has no exact faces, so its facets answer ([`super::mesh::nearest_facet`]); a B-rep body is
+/// never taken here, its faces are found exactly.
+fn mesh_facet_at(st: &solidcraft_doc::ModelState, at: Vec3, shown: impl Fn(&solidcraft_doc::ModelBody) -> bool) -> Option<(usize, u32)> {
     let mut best: Option<(f64, usize, u32)> = None;
     for (bi, b) in st.bodies.iter().enumerate().filter(|(_, b)| shown(b)) {
-        let m = b.mesh();
-        for (ti, t) in m.triangles.iter().enumerate() {
-            let [a, bb, c] = t.map(|i| m.positions.get(i as usize).copied().unwrap_or_default());
-            let d = at.dist(closest_on_triangle(at, a, bb, c));
-            if best.is_none_or(|x| d < x.0) {
-                best = Some((d, bi, m.tri_face.get(ti).copied().unwrap_or(0)));
-            }
+        let Some((f, d)) = super::mesh::nearest_facet(b, at) else { continue };
+        if best.is_none_or(|x| d < x.0) {
+            best = Some((d, bi, f));
         }
     }
     best.filter(|b| b.0 < 1.0).map(|b| (b.1, b.2))
 }
 
+#[cfg(test)]
 fn closest_on_triangle(p: Vec3, a: Vec3, b: Vec3, c: Vec3) -> Vec3 {
     // Project onto the plane, then clamp to the edges if outside.
     let n = (b - a).cross(c - a);
@@ -389,7 +388,7 @@ fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
             items.push((item, exact_or_mesh(crate::kernel::face_min_radius(&body.body, f), || mesh_face_radius(&body.mesh(), f))));
             continue;
         }
-        let (bi, f) = face_at(&world, *at, |b| s.body_visible(&b.name) && b.body.is_mesh()).ok_or_else(|| bad(cmd, "no face there"))?;
+        let (bi, f) = mesh_facet_at(&world, *at, |b| s.body_visible(&b.name) && b.body.is_mesh()).ok_or_else(|| bad(cmd, "no face there"))?;
         let m = world.bodies.get(bi).map(|b| b.mesh()).ok_or_else(|| bad(cmd, "body"))?;
         items.push((item, face_min_radius(&m, f, 1).into_iter().next().flatten()));
     }
@@ -407,7 +406,7 @@ fn minimum_radius(s: &mut Session, p: &Value) -> Result<Value> {
                 // A face the exact reading refuses keeps its mesh reading, so one face never ends
                 // the listing; the mesh is read only for such a face, once per body.
                 let mut mesh = None;
-                for f in 0..b.body.record().faces.len().min(100_000) {
+                for f in 0..b.body.face_count().min(100_000) {
                     let found =
                         exact_or_mesh(crate::kernel::face_min_radius(&b.body, f), || mesh_face_radius(mesh.get_or_insert_with(|| b.mesh()), f));
                     items.push((format!("{}:face{f}", b.name), found));
@@ -449,7 +448,9 @@ fn face_within<'a>(s: &Session, st: &'a solidcraft_doc::ModelState, at: Vec3, fl
         .iter()
         .filter(|b| s.body_visible(&b.name))
         .filter_map(|b| {
-            let (d, f) = solidcraft_doc::appearance::nearest_face(b, at)?;
+            // A B-rep body's face is found by exact distance: a curved face's display mesh lies
+            // inside its surface, so another body's mesh can lie nearer a point on the face.
+            let (d, f) = if b.body.is_mesh() { solidcraft_doc::appearance::nearest_face(b, at)? } else { b.body.nearest_face(at)? };
             (d <= solidcraft_doc::appearance::pick_tolerance(b).max(floor)).then_some((d, b, f))
         })
         .min_by(|a, b| a.0.total_cmp(&b.0))
@@ -549,6 +550,10 @@ fn center_of_mass(s: &mut Session, p: &Value) -> Result<Value> {
             skipped.push(SkippedBody { body: b.name.clone(), reason: "it encloses no volume".into() });
             continue;
         }
+        if !s.doc.adds_mass(b.definition_name()) {
+            skipped.push(SkippedBody { body: b.name.clone(), reason: "it is left out of the mass (body.mass)".into() });
+            continue;
+        }
         // Volume and centre alone: the topology counts a full measure adds are not wanted here,
         // and on curved faces counting them can take as long as the integration (#24991). A
         // full measure already worked out is read back.
@@ -602,6 +607,26 @@ mod tests {
     use solidcraft_geom::prelude::*;
 
     use crate::Session;
+
+    /// A comb density of 1e9 or more is brought inside the range, as 5000 is, not replaced by the
+    /// default of 40; a fixed scale of any size is used.
+    #[test]
+    fn a_huge_comb_density_is_brought_inside_the_range_and_a_huge_scale_is_used() {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        let c = s.execute("sketch.circle.center", &json!({"center": [0, 0], "radius": 5})).unwrap()["curves"][0].clone();
+        let teeth = |s: &mut Session, density: Value| {
+            s.execute("inspect.curvature_comb", &json!({"curves": [c], "density": density})).unwrap()["combs"][0]["teeth"].as_array().map(Vec::len)
+        };
+        let (most, fewest) = (teeth(&mut s, json!(5000)), teeth(&mut s, json!(-5)));
+        assert_ne!(most, fewest);
+        for huge in [json!(1e9), json!(1e12), json!(1e300)] {
+            assert_eq!(teeth(&mut s, huge.clone()), most, "density {huge}");
+        }
+        assert_eq!(teeth(&mut s, json!(-1e12)), fewest, "density -1e12");
+        let r = s.execute("inspect.curvature_comb", &json!({"curves": [c], "scale": 1e12})).unwrap();
+        assert_eq!(r["scale"], 1e12, "{r}");
+    }
 
     #[test]
     fn curvature_combs() {

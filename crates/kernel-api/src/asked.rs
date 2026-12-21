@@ -414,6 +414,14 @@ pub fn fallbacks() -> Vec<(String, u64)> {
     FALLBACKS.lock().unwrap_or_else(PoisonError::into_inner).iter().map(|(k, &n)| (k.clone(), n)).collect()
 }
 
+/// Held by every test in this crate that reads or installs the program's route: the route is the
+/// process's, and tests run side by side on other threads.
+#[cfg(test)]
+pub(crate) fn routing() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: Mutex<()> = Mutex::new(());
+    LOCK.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,12 +438,6 @@ mod tests {
 
     fn active_name() -> Option<&'static str> {
         active().map(|k| k.backend().0)
-    }
-
-    /// Held by every test that reads or installs the program's route: it is the process's.
-    fn routing() -> std::sync::MutexGuard<'static, ()> {
-        static LOCK: Mutex<()> = Mutex::new(());
-        LOCK.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// A scoped kernel is asked on its thread only while `with` runs, and `bypassed` asks none,

@@ -2,6 +2,7 @@
 //! the steps that matter, and a fixed set of seeds that must keep running clean.
 
 use cad_geom::det::DetMath;
+#[cfg(feature = "solidcore")]
 use solidcraft_geom::MeshGeom;
 use std::f64::consts::PI;
 
@@ -111,6 +112,7 @@ fn hinge_barrel_joins_a_filleted_lid() {
     assert!((added - want).abs() < want * 1e-3, "the barrel added {added} mm³, not {want}");
 }
 
+#[cfg(feature = "solidcore")]
 /// #871: the fillet from the report (its feature as saved) on a plate with a block on top and
 /// a window through both. Radius 1 on the window's edges and on the block's sides overlaps in
 /// the 1.26 mm wall between them; the result had openings in its end faces and was accepted.
@@ -460,6 +462,7 @@ fn knife_edge_part() -> Session {
     ]))
 }
 
+#[cfg(feature = "solidcore")]
 /// The volume of the session's bodies through the display plan.
 fn planned_volume(s: &Session) -> f64 {
     s.model
@@ -475,6 +478,7 @@ fn planned_volume(s: &Session) -> f64 {
         .sum()
 }
 
+#[cfg(feature = "solidcore")]
 /// #851: the arc's top edge runs out tangent to the back face at the knife edge's top. The blend
 /// is cut by that face along a curve that touches the wall's contact at the tip.
 #[test]

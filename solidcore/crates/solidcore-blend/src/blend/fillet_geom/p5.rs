@@ -145,6 +145,7 @@
 //! - **Arguments.** Out-params become return values; `iDebugLevel` and debug drawing
 //!   are dropped. No recursion.
 
+use super::p1::SplitHints;
 use crate::blend::fillet_corner::p3::{ExecutiveErrorObject, FilletCorner};
 use crate::blend::fillet_executive::p3::ErrorInfo;
 use crate::blend::fillet_solver::p1::{FilletSolver, FilletSolverOps, FilletSurfaceGenerator};
@@ -155,7 +156,6 @@ use crate::error::blend::BlendFailure;
 use crate::error::{EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
-use crate::geom::extent3d::Extent3d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::vector2d::{Point2, Vec2};
 use crate::kernel::Kernel;
@@ -174,9 +174,9 @@ use crate::topology::{
 };
 
 use super::p1::{
-    clean_up_noise, BoundaryTrimmingType, CornerLookup, CurveObjectHandle, FilStatus, FilletBrep,
-    FilletCornerId, FilletCornerType, FilletEdgeType, FilletErrorType, FilletGeom, FilletGeomId,
-    FilletGeomType, FilletSolverId, FilletVertex, FilletVertexType, FilletVertexuse,
+    clean_up_noise, BoundaryTrimmingType, CornerLookup, CurveObjectHandle, EndRibKnee, FilStatus,
+    FilletBrep, FilletCornerId, FilletCornerType, FilletEdgeType, FilletErrorType, FilletGeom,
+    FilletGeomId, FilletGeomType, FilletSolverId, FilletVertex, FilletVertexType, FilletVertexuse,
 };
 use super::p4::{srf_srf_intersection, srf_srf_intersection_with_context, SrfSrfCurves};
 use crate::query::brep::BrepFaceServices;
@@ -855,10 +855,10 @@ fn fillet_edge_update_split_face(
     new_face: Option<FaceId>,
     target: &mut Brep,
     corners: &[FilletCorner],
-    new_face_box: Option<&Extent3d>,
+    split: SplitHints<'_>,
 ) -> Result<()> {
     // fork 9b7cd48 passes this on (SER)
-    fb.update_edge_split_face_apart_from(k, e, orig_face, new_face, target, corners, new_face_box)
+    fb.update_edge_split_face_apart_from(k, e, orig_face, new_face, target, corners, split)
 }
 
 /// Actual solver records and extended surfaces used by a corner edge calculation.
@@ -1963,6 +1963,8 @@ impl FilletBrep {
         // get tolerance
         let approx_tol = fs1.approx_tol_3d;
         let mut new_curves: Option<SrfSrfCurves> = None;
+        // (not upstream) the knee of the end rib built here, if it has one
+        let mut rib_knee: Option<EndRibKnee> = None;
 
         // when filletEdge does not yet have a 3DCurve
         if !has_curve {
@@ -2185,10 +2187,25 @@ impl FilletBrep {
                         standoff_tol,
                         continued_seam,
                     )
-                    .map(|rib| SrfSrfCurves {
-                        curve_3d: Some(Curve::from(rib.curve_3d)),
-                        uv_curve1: Some(Curve::from(rib.fillet_uv)),
-                        uv_curve2: Some(Curve::from(rib.end_uv)),
+                    .and_then(|rib| {
+                        // Not upstream: a rib that leaves the tangent end through a knee
+                        // (`TangentEndRib::knee`) is noted with the point where the knee
+                        // ends, for its edge to be cut there once it is in the target
+                        // (a knee whose point cannot be evaluated is not noted: the rib
+                        // is kept uncut, as it was built before the cut)
+                        rib_knee = match rib.knee.map(|t| rib.curve_3d.evaluate_point(t)) {
+                            Some(Ok(at)) => Some(EndRibKnee {
+                                tangent_end: tangent_point,
+                                at,
+                            }),
+                            Some(Err(e)) if e.is_cancelled() => return Err(e),
+                            Some(Err(_)) | None => None,
+                        };
+                        Ok(SrfSrfCurves {
+                            curve_3d: Some(Curve::from(rib.curve_3d)),
+                            uv_curve1: Some(Curve::from(rib.fillet_uv)),
+                            uv_curve2: Some(Curve::from(rib.end_uv)),
+                        })
                     }),
                     // NER(pEnd)
                     None => Err(broken_link(OP_SIDE, END_FACE_NO_SURFACE)),
@@ -2277,6 +2294,9 @@ impl FilletBrep {
             set_edge_curve(self.brep_mut(), e, c.curve_3d)?;
             self.set_uv(prim, c.uv_curve1)?;
             self.set_uv(mate, c.uv_curve2)?;
+            if let Some(knee) = rib_knee {
+                self.note_end_rib_knee(knee);
+            }
         }
 
         // connect the sideFilletEdge to the FilletSurfaceFace
@@ -3962,7 +3982,15 @@ impl FilletBrep {
         target: &mut Brep,
         corners: &[FilletCorner],
     ) -> Result<()> {
-        self.update_geom_split_face_apart_from(k, g, orig_face, new_face, target, corners, None)
+        self.update_geom_split_face_apart_from(
+            k,
+            g,
+            orig_face,
+            new_face,
+            target,
+            corners,
+            SplitHints::default(),
+        )
     }
 
     /// [`Self::update_geom_split_face`] with a proved box holding the split-off face: a
@@ -3976,7 +4004,7 @@ impl FilletBrep {
         new_face: Option<FaceId>,
         target: &mut Brep,
         corners: &[FilletCorner],
-        new_face_box: Option<&Extent3d>,
+        split: SplitHints<'_>,
     ) -> Result<()> {
         // For both rails:
         for ii in 0..2 {
@@ -3992,14 +4020,7 @@ impl FilletBrep {
             });
             for rail in all_rails {
                 fillet_edge_update_split_face(
-                    self,
-                    k,
-                    rail,
-                    orig_face,
-                    new_face,
-                    target,
-                    corners,
-                    new_face_box,
+                    self, k, rail, orig_face, new_face, target, corners, split,
                 )?;
             }
         }
@@ -4009,14 +4030,7 @@ impl FilletBrep {
             if let Some(fe) = self.brep().edgeuse(feu)?.edge {
                 if self.fillet_edge(fe).is_ok() {
                     fillet_edge_update_split_face(
-                        self,
-                        k,
-                        fe,
-                        orig_face,
-                        new_face,
-                        target,
-                        corners,
-                        new_face_box,
+                        self, k, fe, orig_face, new_face, target, corners, split,
                     )?;
                 }
             }

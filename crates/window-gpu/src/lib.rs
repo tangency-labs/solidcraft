@@ -18,6 +18,48 @@ pub mod recovery;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod runner;
 
+/// Optional platform-provided presentation target for a native window's [`wgpu::Surface`].
+///
+/// On Windows with OpenGL, hosting the WGL surface inside a borderless child `HWND` prevents
+/// drivers that ignore `WM_NCCALCSIZE` on `WS_CAPTION` windows from offsetting the image by a
+/// system title bar's height. Returning `None` attaches the surface directly to the window.
+pub trait SurfaceHost: Send + Sync {
+    /// Returns the [`wgpu::SurfaceTarget`] to attach a [`wgpu::Surface`] to for `window` on
+    /// `backend`, or `None` to present directly on `window`.
+    fn create_target(
+        &self,
+        viewport_id: egui::ViewportId,
+        window: &std::sync::Arc<winit::window::Window>,
+        backend: wgpu::Backend,
+    ) -> Option<wgpu::SurfaceTarget<'static>>;
+
+    /// Synchronises the host target's geometry after `window` resized to `width` x `height` physical pixels.
+    fn resize(&self, _viewport_id: egui::ViewportId, _width: u32, _height: u32) {}
+
+    /// Releases any host target for `viewport_id` after its [`wgpu::Surface`] has been dropped.
+    fn release(&self, _viewport_id: egui::ViewportId) {}
+
+    /// Releases every host target after all [`wgpu::Surface`]s have been dropped.
+    /// `surfaces_released` is `false` when dropping a lost device's surfaces timed out, so the
+    /// host must not destroy native handles that the background release thread may still touch.
+    fn release_all(&self, _surfaces_released: bool) {}
+
+    /// Whether this host currently owns any active hosted surface target.
+    /// Used so non-hosted paths keep [`painter::Painter::destroy`] and surface recreation order
+    /// identical to `SurfaceHost`-free builds.
+    fn has_targets(&self) -> bool {
+        false
+    }
+
+    /// Called when [`painter::Painter`] falls back to presenting directly on `window` for
+    /// `backend` because no hosted target could be created or attached, before configuring or
+    /// presenting the fallback surface. Returns `true` if the host changed window chrome and the
+    /// viewport should repaint.
+    fn on_direct_fallback(&self, _viewport_id: egui::ViewportId, _window: &std::sync::Arc<winit::window::Window>, _backend: wgpu::Backend) -> bool {
+        false
+    }
+}
+
 /// The [`FrameCompositor`] the painter hands whole frames to, kept in egui's renderer's callback
 /// resources by whatever composes them (`renderer.callback_resources.insert(Compositor(..))`, and
 /// `remove` to take frames back).
@@ -395,5 +437,50 @@ mod tests {
         assert!(visible_delta.free.contains(&temp), "visible viewport defers frees until after render submit");
         visible_delta.clear();
         capture_delta.clear();
+    }
+
+    /// A device that refuses a part of egui's renderer is an error the app can fall back from, not
+    /// wgpu's panic (#26819: Direct3D 12 on an Intel Arc refused the pipeline 3 ms after the start).
+    /// Three samples per pixel is a count no device has, so any adapter refuses the same pipeline.
+    #[test]
+    fn a_device_that_refuses_the_interfaces_pipeline_is_an_error_and_not_a_crash() {
+        use crate::painter::{OpenError, open_render_state};
+        use crate::{egui_wgpu, wgpu};
+        use std::sync::Arc;
+
+        let pick_first: egui_wgpu::NativeAdapterSelectorMethod =
+            Arc::new(|adapters, _| adapters.first().cloned().ok_or_else(|| "no graphics adapter".to_owned()));
+        // With Graphics on Automatic wgpu picks the adapter; a chosen one goes through a selector.
+        for selector in [None, Some(pick_first)] {
+            let route = if selector.is_some() { "chosen" } else { "automatic" };
+            let mut setup = egui_wgpu::WgpuSetupCreateNew::without_display_handle();
+            setup.native_adapter_selector = selector;
+            setup.device_descriptor = Arc::new(|adapter| wgpu::DeviceDescriptor {
+                required_limits: wgpu::Limits { max_texture_dimension_2d: 2048, ..wgpu::Limits::downlevel_webgl2_defaults() }
+                    .using_alignment(adapter.limits()),
+                ..Default::default()
+            });
+            let config = egui_wgpu::WgpuConfiguration { wgpu_setup: setup.into(), ..Default::default() };
+            let instance = pollster::block_on(config.wgpu_setup.new_instance());
+            let open = |msaa_samples| {
+                let options = egui_wgpu::RendererOptions { msaa_samples, ..Default::default() };
+                pollster::block_on(open_render_state(&config, &instance, None, options))
+            };
+            let made = match open(1) {
+                Ok(made) => made,
+                Err(OpenError::Wgpu(error)) if std::env::var_os("SOLIDCRAFT_REQUIRE_GPU").is_none() => {
+                    eprintln!("{route}: no graphics device: skipped ({error})");
+                    continue;
+                }
+                Err(error) => panic!("{route}: a renderer every device can make: {error}"),
+            };
+            eprintln!("{route}: {:?}", made.adapter.get_info());
+            assert_eq!(made.device.limits().max_texture_dimension_2d, 2048, "{route}: the device the configuration asks for");
+            match open(3) {
+                Err(OpenError::Renderer(error)) => assert!(error.to_string().contains("egui_pipeline"), "{route}: {error}"),
+                Err(error) => panic!("{route}: another error: {error}"),
+                Ok(_) => panic!("{route}: three samples per pixel were accepted"),
+            }
+        }
     }
 }
