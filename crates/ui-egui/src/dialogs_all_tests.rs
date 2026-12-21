@@ -2865,6 +2865,63 @@ fn trim_editor_keeps_a_fixed_plane_on_a_sheet_in_another_component() {
     }
 }
 
+/// Edit Feature, from the root, of a trim of three sheets (#34049) that sit in a moved part:
+/// the third sheet's point to keep is saved in the trimmed sheet's frame, as the first other
+/// sheet's is, and the window sends it back where it is shown. OK without a change keeps the
+/// same corner: X0 and Y0 keep their 20 x 20 quarter each, 400.
+#[test]
+fn trim_editor_keeps_the_further_sheets_points_in_a_moved_part() {
+    use solidcraft_engine::doc::apply_point;
+
+    for (turned, nudged) in [(false, false), (true, false), (false, true), (true, true)] {
+        let mut h = Harness::new();
+        h.app.run("component.create", json!({"name": "Part", "grounded": false})).unwrap();
+        for (plane, name) in [("XY", "Z0"), ("YZ", "X0"), ("XZ", "Y0")] {
+            let sketch = format!("{name} sketch");
+            h.app.run("sketch.create", json!({"plane": plane, "name": sketch})).unwrap();
+            h.app.run("sketch.rectangle.two_point", json!({"p0": [-20, -20], "p1": [20, 20]})).unwrap();
+            h.app.run("sketch.finish", json!({})).unwrap();
+            h.app.run("surface.patch", json!({"sketch": sketch, "body_name": name})).unwrap();
+        }
+        h.app.run("occurrence.move", json!({"occurrence": "Part:1", "translate": [50, 0, 0], "capture": true})).unwrap();
+        if turned {
+            h.app.run("occurrence.move", json!({"occurrence": "Part:1", "axis": [0, 0, 1], "angle": "90 deg", "capture": true})).unwrap();
+        }
+        if nudged {
+            h.app.run("occurrence.move", json!({"occurrence": "Part:1", "translate": [4, 4, 0], "capture": false})).unwrap();
+        }
+        let frame = h.app.session.active_component_frame();
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        let shown = |x: f64, y: f64, z: f64| pt(apply_point(&frame, Vec3::new(x, y, z)));
+        let trim = json!({
+            "body": "Z0",
+            "keep": shown(5.0, 5.0, 0.0),
+            "with": ["X0", "Y0"],
+            "keep_with": [shown(0.0, 5.0, 5.0), shown(5.0, 0.0, 5.0)],
+        });
+        let id = h.app.run("surface.trim", trim).unwrap()["feature"].as_u64().unwrap();
+        let areas = |h: &mut Harness| {
+            let measured = h.app.run("inspect.measure", json!({})).unwrap();
+            ["Z0", "X0", "Y0"].map(|name| {
+                let body = measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == name);
+                body.and_then(|b| b["area_mm2"].as_f64()).unwrap_or(f64::NAN)
+            })
+        };
+        let quarters = |a: [f64; 3]| a.iter().all(|x| (x - 400.0).abs() < 1e-6);
+        let before = areas(&mut h);
+        assert!(quarters(before), "new trim: turned {turned}, nudged {nudged}: {before:?}");
+        h.app.edit_feature(id);
+        let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_or_else(|e| panic!("turned {turned}, nudged {nudged}: {e}"));
+        crate::dialogs::roll_marker(&mut h.app, None).unwrap();
+        for (name, sent) in commands {
+            h.app.run(&name, sent.clone()).unwrap_or_else(|e| panic!("turned {turned}, nudged {nudged}: {name} {sent}: {e:?}"));
+        }
+        assert!(h.app.session.model.results.iter().all(|r| r.error.is_none()), "turned {turned}, nudged {nudged}: a feature failed");
+        let after = areas(&mut h);
+        assert!(quarters(after), "turned {turned}, nudged {nudged}: {after:?} after OK");
+    }
+}
+
 /// Trim's kept fixed plane is dropped when another tool is picked, by a click or a box, so
 /// deselecting the replacement does not bring the old plane back.
 #[test]
