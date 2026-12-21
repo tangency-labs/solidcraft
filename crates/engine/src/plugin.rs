@@ -802,6 +802,7 @@ fn update_dialog_with_schema(
             transaction: None,
             sketch_exits: Vec::new(),
             view: None,
+            drawing_steps: Vec::new(),
             groups: BTreeSet::new(),
             file_folders: Vec::new(),
             file_read_folders: Vec::new(),
@@ -914,6 +915,7 @@ pub fn run_workspace_hook(
                     result: json!({}),
                     sketch_exits: vec![],
                     view: None,
+                    drawing_steps: vec![],
                     param_warnings: vec![],
                     messages: vec![],
                     usage: None,
@@ -946,12 +948,13 @@ pub fn run_workspace_hook(
                 }
             }
         }
-        // A hook is observational: it adopts no form, sketch exit or camera move.
+        // A hook is observational: it adopts no form, sketch exit, camera move or sheet.
         let mut result = result;
         result.forms.clear();
         result.form_validation = None;
         result.sketch_exits.clear();
         result.view = None;
+        result.drawing_steps.clear();
         Ok((result, updates))
     })();
     result.map_err(messages::named_fixed_budget(&name, requested_limits))
@@ -1055,6 +1058,7 @@ fn run_package(
             transaction: None,
             sketch_exits: Vec::new(),
             view: None,
+            drawing_steps: Vec::new(),
             groups,
             file_folders: Vec::new(),
             file_read_folders: Vec::new(),
@@ -1087,6 +1091,7 @@ fn run_package(
             form_validation: None,
             sketch_exits: host.sketch_exits,
             view: host.view,
+            drawing_steps: host.drawing_steps,
             param_warnings: vec![],
             messages: host.messages,
             usage: host.usage,
@@ -1145,6 +1150,9 @@ pub struct SolidCraftHost {
     /// The last view command in this run. Cleared on rollback, like `sketch_exits`.
     /// `accept_computed` does not copy `session.camera`, so the window applies this beside that.
     view: Option<crate::schema::plugin::PluginView>,
+    /// The drawing commands in this run that change which sheets the window shows, in call
+    /// order. Cleared on rollback, like `sketch_exits`.
+    drawing_steps: Vec<crate::schema::plugin::PluginDrawingStep>,
     /// Granted sensitive command groups, for this call's manifest.
     groups: BTreeSet<String>,
     /// The file scope of a granted `file` command; every other command has none.
@@ -1425,6 +1433,25 @@ impl PluginHost for SolidCraftHost {
         if matches!(name, "sketch.finish" | "sketch.cancel") {
             self.sketch_exits.push(reply.get("sketch").and_then(Value::as_u64));
         }
+        // The window shows the sheet a drawing command opens, as it does for the command sent to
+        // it directly (#35874); the run's reply carries the ids there. A plugin run this one
+        // called passes its own on.
+        let text = |v: Option<&Value>| v.and_then(Value::as_str).map(str::to_owned);
+        let step =
+            |drawing: Option<String>, sheet: Option<String>| crate::schema::plugin::PluginDrawingStep { command: name.to_owned(), drawing, sheet };
+        match name {
+            "drawing.open" | "drawing.create" => {
+                self.drawing_steps.push(step(text(reply.get("id")), text(reply.pointer("/sheets/0/id"))));
+            }
+            "drawing.sheet.add" => self.drawing_steps.push(step(s.open_drawing.map(crate::doc::ids::encode), text(reply.get("sheet")))),
+            "drawing.close" => self.drawing_steps.push(step(text(reply.get("closed")), None)),
+            "plugin.run" => {
+                if let Some(inner) = reply.get("drawing_steps").cloned().and_then(|v| serde_json::from_value::<Vec<_>>(v).ok()) {
+                    self.drawing_steps.extend(inner);
+                }
+            }
+            _ => {}
+        }
         self.note_view(name, &reply, camera_before, camera_after);
         Ok(reply)
     }
@@ -1500,6 +1527,7 @@ impl PluginHost for SolidCraftHost {
         self.transaction = None;
         self.user_data = None;
         self.sketch_exits.clear();
+        self.drawing_steps.clear();
         self.forms.clear();
         self.view = None;
         Ok(())
