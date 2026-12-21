@@ -571,6 +571,7 @@ impl ExecutiveAccess<Handle> for Access {
         adjusted: &mut Vec<Handle>,
         _: &mut FilletExecutive<Handle>,
     ) -> Result<()> {
+        self.stage("rollover")?;
         let corner = self
             .rollover_adjusts
             .ok_or_else(|| invalid("test handle has no geometry"))?;
@@ -817,6 +818,7 @@ fn state() -> FilletExecutive<Handle> {
         roll_over_pass: false,
         concave_overflow_trim: true,
         keep_edges: true,
+        split_ends_at_notches: false,
         took_concave_overflow_trim: false,
         overflow_edges: Vec::new(),
         mitred_edges: Vec::new(),
@@ -1738,6 +1740,73 @@ fn the_stitch_into_the_target_keeps_its_error() {
             "Fillet Stitching Failure: Error Stitching Fillets To Original Brep"
         );
     }
+}
+
+/// A rollover stopped by an End with a proved fit keeps that refusal. A
+/// previous note alone cannot turn another failure into the End's refusal.
+#[test]
+fn the_rollover_keeps_only_its_own_end_face_refusal() {
+    let refusal = SolidError::blend(
+        "test::rollover",
+        BlendFailure::NoRoom(NoRoomReason::EndPassesOverEndFace),
+    );
+    for cause in [refusal.clone(), SolidError::sm_err("test::rollover")] {
+        let mut executive = state();
+        executive.solvers.push(Handle(3));
+        executive.options.classification = true;
+        executive.error.executive = Some(Handle(1));
+        executive.error.vertex = Some(Handle(6));
+        executive.error.location = Some(Point3::ZERO);
+        executive.error.code = FilletErrorType::NoRoom as i32;
+        executive.error.no_room = Some(NoRoomReason::EndPassesOverEndFace);
+        executive.note_fit_radius(0.5, Some(Handle(5)), FitKind::Radius);
+        let mut access = Access {
+            stage_errors: BTreeMap::from([("rollover", cause.clone())]),
+            ..Access::default()
+        };
+        let error = executive
+            .classify_solver_rails(&mut Kernel::default(), &mut access)
+            .unwrap_err();
+        assert_failure_keeps(&error, &cause);
+        assert_eq!(executive.error.executive, Some(Handle(1)));
+        if cause == refusal {
+            assert_eq!(
+                executive.error.no_room_reason(),
+                Some(NoRoomReason::EndPassesOverEndFace)
+            );
+            assert_eq!(executive.fit_edge, Some(Handle(5)));
+            assert_eq!(executive.fit_radius, 0.5);
+            assert_eq!(executive.error.vertex, Some(Handle(6)));
+        } else {
+            assert_eq!(executive.error.code, FilletErrorType::EdgeProblem as i32);
+            assert_eq!(executive.error.status, 7);
+            assert!(executive.fit_size().is_none());
+            assert!(executive.error.no_room.is_none());
+            assert!(executive.error.vertex.is_none());
+            assert!(executive.error.location.is_none());
+        }
+    }
+}
+
+/// Trimming crossed rail ends can supply its own fit even though the
+/// executive reports the failure at the edge, with the same status 7.
+#[test]
+fn crossed_rail_ends_keep_their_fit() {
+    let mut executive = state();
+    executive.solvers.push(Handle(3));
+    executive.note_fit_radius(0.5, Some(Handle(5)), FitKind::Radius);
+    let cause = SolidError::blend("test::trim", BlendFailure::RailEndsCross { overlap: 0.1 });
+    let mut access = Access {
+        stage_errors: BTreeMap::from([("trim", cause.clone())]),
+        ..Access::default()
+    };
+    let error = executive
+        .trim_solver_rails(&mut Kernel::default(), &mut access)
+        .unwrap_err();
+    assert_failure_keeps(&error, &cause);
+    assert_eq!(executive.error.code, FilletErrorType::EdgeProblem as i32);
+    assert_eq!(executive.error.status, 7);
+    assert_eq!(executive.fit_size().map(|fit| fit.size), Some(0.5));
 }
 
 /// The edges of a corner the rollover adjusted keep their error: as the corner's failure,

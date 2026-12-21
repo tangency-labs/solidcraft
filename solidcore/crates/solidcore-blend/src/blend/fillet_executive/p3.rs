@@ -728,6 +728,11 @@ pub struct FilletExecutive<O> {
     /// default, so a session nobody asks rolls past, as designs saved before the option do):
     /// rolls past (`FilletSession::set_keep_edges`).
     pub keep_edges: bool,
+    /// Not upstream (tangency-labs/solidcraft#34108): an Nx1 End whose two side edges lie on
+    /// two faces meeting at the vertex along a straight notch edge is built split along the
+    /// notch's line, each part of its cap on its own face
+    /// (`FilletSession::set_split_ends_at_notches`).
+    pub split_ends_at_notches: bool,
     /// Not upstream (`false` from the constructor): set by `choose_cliff_overflow`
     /// when a blend's rails took the trim of [`Self::concave_overflow_trim`]
     /// (`FilletSession::took_concave_overflow_trim`).
@@ -3204,6 +3209,15 @@ impl Default for StitchSettings {
 }
 
 impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
+    /// An End's fit belongs to its refusal. Leaving the radius alone
+    /// would turn the next solver failure into a refusal at that size.
+    pub(super) fn clear_end_face_refusal(&mut self) {
+        if self.error.no_room_reason() == Some(NoRoomReason::EndPassesOverEndFace) {
+            self.error = ErrorInfo::new(self.error.executive);
+            self.note_fit_radius(-1.0, None, FitKind::Radius);
+        }
+    }
+
     /// Execute edge filleting after parameter setup, with the upstream initialized
     /// check and default null error-info argument to `CreateFilletCorners`.
     pub fn do_fillet(
@@ -3217,6 +3231,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             self.error.comment = "ERROR: fillet parameters not set up.".into();
             return Err(invalid("fillet parameters not set up"));
         }
+        self.clear_end_face_refusal();
         access.create_corners(k, self, None)?;
         self.do_filleting(k, access, None)
     }
@@ -4772,6 +4787,17 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             while let Some(solver) = self.solvers.get(index).copied() {
                 k.check_cancelled(OP)?;
                 if let Err(stage) = caught(access.rails_classify(k, solver, &mut adjusted, self))? {
+                    // An End can already prove its fit where the rollover would
+                    // split a rail past its end. Keep that refusal and the fit.
+                    if self.error.no_room_reason() == Some(NoRoomReason::EndPassesOverEndFace)
+                        && matches!(
+                            stage.blend_failure(),
+                            Some(BlendFailure::NoRoom(NoRoomReason::EndPassesOverEndFace))
+                        )
+                    {
+                        return Err(failure_after(stage));
+                    }
+                    self.clear_end_face_refusal();
                     self.record_solver_failure(
                         access.geometry_edge(solver)?,
                         7,
@@ -5714,6 +5740,8 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         crate::profile::profile_scope!(k, "blend::executive::create_fillet_brep");
         // NER: upstream returns SM_ERR_NULL_POINTER, not invalid input.
         self.target.ok_or_else(no_target)?;
+        // A caller building in stages can bypass DoFillet.
+        self.clear_end_face_refusal();
         ignore(access.creation_smooth(k, self))?;
 
         // Opt-in, not upstream (`fixes.fillet_trace_reaches_rails`, WR-609/WR-610; the

@@ -105,6 +105,7 @@ mod concave_nxn;
 mod corner_marks;
 mod ease;
 mod edge_refusals;
+mod end_rib_knees;
 pub(crate) mod finish;
 pub mod fit_size;
 mod keep_features;
@@ -1464,7 +1465,17 @@ fn live_corner_vert_geom(
     }
 }
 
-/// Not the fork's (SolidCraft #19454): the vertices, the edges or a face of the blend of
+/// The rollover would put the mate of one rail's split past the other rail's end.
+fn split_past_other_rail_end(error: &SolidError) -> bool {
+    matches!(
+        error.blend_failure(),
+        Some(crate::error::blend::BlendFailure::Solver(
+            crate::error::blend::SolverFailure::RolloverPastOtherRailEnd { .. }
+        ))
+    )
+}
+
+/// Not the fork's (SolidCraft #19454): the vertices, edges, rollover or face of
 /// corner `failed` failed with `error`. Where that corner is an End on its end face whose
 /// contact line passes over that face
 /// ([`crate::blend::blend_corner::end::largest_ball_ending_on_end_face`]: the largest ball
@@ -1604,6 +1615,10 @@ fn end_passing_over_end_face(
     ));
     if let Some(v) = vertex {
         failure = failure.at(EntityRef::Vertex(v));
+    }
+    // Keep the solver's stations under the fit that explains this rollover.
+    if split_past_other_rail_end(&error) {
+        failure = failure.caused_by(error);
     }
     Ok(failure.into_error())
 }
@@ -2925,6 +2940,7 @@ impl<'target> FilletSession<'target> {
         let set_back_vertices = &*set_back_vertices;
         let set_back_fills = &*set_back_fills;
         let expected_corners = self.executive.filleted_vertices.len();
+        let split_ends_at_notches = self.executive.split_ends_at_notches;
         let mut completed_corners = 0;
         let mut unclassified_roll_over = false;
         let mut roll_over_refusal = None;
@@ -3164,6 +3180,8 @@ impl<'target> FilletSession<'target> {
                 // chain meets the cliff, looks for rail ends across the cliff's tangent seam;
                 // its other corners are made as in any pass
                 corner.roll_over = roll_over_ends.contains(&vertex);
+                // (#34108) the End split along a notch's line, as the session's caller asked
+                corner.split_at_notch = split_ends_at_notches;
                 // #22151: the Mixed corner of a round is a Coons fill, no rolling ball's
                 // surface: refused at its vertex, and noted as the Roll-over's cusp, which the
                 // caller builds in two passes, B1 first (`rollover::classify_cusp`). Two
@@ -4062,6 +4080,16 @@ impl<'target> FilletSession<'target> {
     /// [`Self::create_corners`], which decides it.
     pub fn set_keep_edges(&mut self, keep: bool) {
         self.executive.keep_edges = keep;
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#34108): whether an Nx1 End whose two side edges
+    /// lie on two faces meeting at the vertex along a straight notch edge is built split along
+    /// the notch's line, each part of its cap on its own face. Off (the default): the End keeps
+    /// its cap on one face, as every round that builds so is built. A caller turns it on to
+    /// build again a round whose first construction left no valid body (the ops blend, after
+    /// its pointer check failed). Set it before [`Self::create_corners`], which reads it.
+    pub fn set_split_ends_at_notches(&mut self, split: bool) {
+        self.executive.split_ends_at_notches = split;
     }
 
     /// Whether chamfers are made as designs saved before their sizes were measured exactly were
@@ -7381,16 +7409,31 @@ impl FaceConstructionAccess<FilletObject> for SessionObjects<'_> {
             Err(e) if !e.is_unported_or_cancelled() => e,
             made => return made,
         };
-        // an End of this blend whose contact line passes over its end face takes all of the
-        // blend at the size where its rail only just ends on that face: the face then has no
-        // extent. Refused as too large, naming the radius that fits (noted, so the executive
-        // keeps it)
-        // (a lookup that fails, or a geometry without a live solver, shows no such End: the
-        // face's failure stands)
+        let solver = match self.pseudo.geom(id) {
+            Ok(geom) => geom.fillet_solver(),
+            Err(e) if e.is_unported_or_cancelled() => return Err(e),
+            Err(_) => None,
+        };
+        let Some(sid) = solver else {
+            return Err(error);
+        };
+        self.check_solver_ends(k, sid, executive, error)
+    }
+}
+
+impl SessionObjects<'_> {
+    /// An End whose contact line passes over its end face takes all of the blend at
+    /// the size where its rail only just ends on that face. Its face has no extent,
+    /// or the split of one rail would have its mate past the other rail's end. Keep
+    /// the failed step's error unless the End itself establishes a smaller fit.
+    fn check_solver_ends(
+        &mut self,
+        k: &Kernel,
+        sid: FilletSolverId,
+        executive: &mut FilletExecutive<FilletObject>,
+        error: SolidError,
+    ) -> Result<()> {
         let ends = || -> Result<[Option<VertexId>; 2]> {
-            let Some(sid) = self.pseudo.geom(id)?.fillet_solver() else {
-                return Ok([None, None]);
-            };
             let Some(solver) = self.solvers.get(sid.0 as usize).and_then(Option::as_ref) else {
                 return Ok([None, None]);
             };
@@ -7435,17 +7478,18 @@ impl FaceConstructionAccess<FilletObject> for SessionObjects<'_> {
                 executive,
                 error,
             )?;
-            if executive.error.no_room_reason()
-                == Some(crate::blend::fillet_executive::NoRoomReason::EndPassesOverEndFace)
-            {
+            if matches!(
+                error.blend_failure(),
+                Some(crate::error::blend::BlendFailure::NoRoom(
+                    crate::blend::fillet_executive::NoRoomReason::EndPassesOverEndFace
+                ))
+            ) {
                 break;
             }
         }
         Err(error)
     }
-}
 
-impl SessionObjects<'_> {
     /// The face of fillet geometry `id` in the intermediate body
     /// (`SmFilletGeom::MakeFaceBrep`), with its solver.
     fn make_solver_face(
@@ -7669,7 +7713,15 @@ impl RailClassificationAccess<FilletObject> for SessionObjects<'_> {
         );
         // Retain append-only adjusted-corner output even if a later rail fails.
         adjusted.extend(actual_adjusted.into_iter().map(FilletObject::Corner));
-        result
+        // A split past the other rail's end can now stop the walk before the
+        // face is built. Only the same end-face check as at a failed face can
+        // establish the fit: the two stations alone do not measure it.
+        match result {
+            Err(error) if split_past_other_rail_end(&error) => {
+                self.check_solver_ends(k, id, executive, error)
+            }
+            result => result,
+        }
     }
     fn rails_reinitialize_corner(
         &mut self,
@@ -13058,15 +13110,14 @@ mod tests {
         assert_eq!(error.location, Some(apex_point));
     }
 
-    /// A missing-corner note left on the session before `do_fillet` is not this call's:
-    /// a later failure of a fillet with no unsupported corner reports exactly the error
-    /// info it reports without the stale note. The case's failure is not a no-room
-    /// refusal, so the snapshot of the note (not the no-room guard) is what keeps the
-    /// stale note out: a constant-distance blend, which rolls no ball, so a trace with no
-    /// point to start from is not judged as a round off its faces (#18506).
+    /// A constant-distance blend rolls no ball. A trace with no starting
+    /// point fails without a suggested radius (#18506). An earlier End's
+    /// fit or unsupported corner must leave that failure unchanged through
+    /// both `do_fillet` and the separate steps used by ops.
     #[test]
     fn do_fillet_does_not_keep_a_stale_missing_corner_note() {
-        let run = |stale: bool| {
+        use crate::blend::fillet_executive::{FitKind, NoRoomReason};
+        let run = |stale: Option<FilletErrorType>, stepped: bool| {
             let mut k = Kernel::default();
             let mut body =
                 crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0)
@@ -13083,21 +13134,40 @@ mod tests {
                     1.0,
                 )
                 .unwrap();
-            if stale {
-                session.executive.error.code = FilletErrorType::CornerUnsupported as i32;
+            if let Some(code) = stale {
+                session.executive.error.code = code as i32;
                 session.executive.error.comment = "a stale note".into();
+                if code == FilletErrorType::NoRoom {
+                    session.executive.error.no_room = Some(NoRoomReason::EndPassesOverEndFace);
+                    let on = FilletObject::Topology(FilletBody::Target, EntityRef::Edge(edge));
+                    session
+                        .executive
+                        .note_fit_radius(0.5, Some(on), FitKind::Radius);
+                }
             }
-            let result = session.do_fillet(&mut k);
-            assert!(result.is_err(), "stale {stale}: {result:?}");
+            let err = if stepped {
+                session.create_corners(&k, None).unwrap();
+                session.do_filleting(&mut k, None)
+            } else {
+                session.do_fillet(&mut k)
+            }
+            .unwrap_err();
+            assert!(!matches!(err, SolidError::FilletRefused { .. }), "{err:?}");
+            assert!(session.fit_size().is_none(), "stepped {stepped}: {err:?}");
             let e = session.error_info();
-            (e.code, e.comment.clone(), e.no_room, e.vertex)
+            (e.code, e.comment.clone(), e.no_room, e.vertex, err)
         };
-        let baseline = run(false);
-        // the fillet surface computation failure (code 4): neither a no-room refusal nor
-        // an unsupported corner
-        assert_eq!(baseline.0, 4, "{baseline:?}");
-        assert_eq!(baseline.2, None, "{baseline:?}");
-        assert_eq!(run(true), baseline);
+        for stepped in [false, true] {
+            let baseline = run(None, stepped);
+            // The fillet surface computation fails (code 4).
+            assert_eq!(baseline.0, 4, "{baseline:?}");
+            assert_eq!(baseline.2, None, "{baseline:?}");
+            assert_eq!(
+                run(Some(FilletErrorType::CornerUnsupported), stepped),
+                baseline
+            );
+            assert_eq!(run(Some(FilletErrorType::NoRoom), stepped), baseline);
+        }
     }
 
     /// The distance of [`do_fillet_does_not_keep_a_stale_missing_corner_note`]'s blend on one

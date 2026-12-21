@@ -1587,20 +1587,31 @@ fn shared_grid_point(
     Ok(ends_in_grid_zone(grid, ends, target.tolerance()).then_some(grid))
 }
 
-/// The contact of a grid Join's second rail, of geometry `g`, solved at `tsect`: its point on
-/// the base of the geometry's offset surface `rail`.
-fn continuation_contact(
+/// The rail's point of `tsect`, the section where geometry `g`'s rail `rail_index` ends, on the
+/// rail's base surface.
+///
+/// Not upstream (WR-630; the fork's tangency-labs/smlib@3f22e97): on the base surface
+/// continued, as the solve found it (over the surface's extended domain). Clamped to the
+/// surface's own domain, a rail meeting a side edge's line just past the edge's end (a cliff
+/// overflow) was placed on the edge's end vertex instead.
+///
+/// # Errors
+///
+/// Without the rail's offset surface; those of the evaluation.
+fn rail_surface_point(
     fb: &FilletBrep,
     k: &Kernel,
     solvers: &RailSolvers<'_>,
-    (g, rail): (FilletGeomId, usize),
+    g: FilletGeomId,
+    rail_index: usize,
     tsect: &TsectPnt,
 ) -> Result<Point3> {
+    let uv = tsect.uv_pos(srf(rail_index, OP_RAIL_EU)?);
     let base = solvers
-        .offset_surface(fb, g, rail)?
+        .offset_surface(fb, g, rail_index)?
         .ok_or_else(|| missing_set_up(OP_RAIL_EU, FilletSetUp::RailOffsetSurface))?
         .base_surface();
-    base.evaluate_point(k, tsect.uv_pos(srf(rail, OP_RAIL_EU)?))
+    with_out_of_bounds_enabled_in_place(base, || base.evaluate_point(k, uv))
 }
 
 /// Where the rolling ball in the normal section at the vertex touches one support.
@@ -4616,16 +4627,32 @@ impl FilletBrep {
             // vertex stays as any pass takes it.
             // Not upstream (#23834): nor is one found there where the end face runs on
             // tangentially past that far end into a face H (a rib's side into the fillet at its
-            // foot): it is looked for on the edge between the rail's face and H (below).
+            // foot): it is looked for on the edge between the rail's face and H (below). A
+            // side edge with no line to continue on holds the solve at that far end, which it
+            // takes within its tolerance: a rail that misses the end by more than the corner's
+            // runs past it there too.
             if found && !is_closed {
                 let slack = EFF_ZERO * (1.0 + ivl.length());
                 let far_is_max = edge::start_vertex(target, side_edge)? == cp_vertex;
-                let past_far = if far_is_max {
-                    edgeuse_parameter > ivl.max() + slack
+                let (past_far, at_far) = if far_is_max {
+                    (
+                        edgeuse_parameter > ivl.max() + slack,
+                        edgeuse_parameter >= ivl.max() - slack,
+                    )
                 } else {
-                    edgeuse_parameter < ivl.min() - slack
+                    (
+                        edgeuse_parameter < ivl.min() - slack,
+                        edgeuse_parameter <= ivl.min() + slack,
+                    )
                 };
-                if past_far {
+                let misses_far = !past_far && at_far && {
+                    let on_rail = rail_surface_point(self, k, solvers, g1, rail_index, &tsect1)?;
+                    let end = edge::curve(target, side_edge)?
+                        .ok_or_else(|| edge_without_curve(OP, side_edge))?
+                        .evaluate_point(k, if far_is_max { ivl.max() } else { ivl.min() })?;
+                    on_rail.distance(end) > corners.corner(corner)?.approx_tol_3d
+                };
+                if past_far || misses_far {
                     let far = if far_is_max {
                         edge::end_vertex(target, side_edge)?
                     } else {
@@ -4645,7 +4672,7 @@ impl FilletBrep {
                         }
                         _ => false,
                     };
-                    if corners.corner(corner)?.roll_over || runs_on {
+                    if (past_far && corners.corner(corner)?.roll_over) || runs_on {
                         found = false;
                     }
                 }
@@ -4771,17 +4798,7 @@ impl FilletBrep {
             }
 
             // force solution to lie on SideEdge->Curve: the rail/base surface point
-            let uv = tsect1.uv_pos(srf(rail_index, OP)?);
-            let base = solvers
-                .offset_surface(self, g1, rail_index)?
-                .ok_or_else(|| missing_set_up(OP, FilletSetUp::RailOffsetSurface))?
-                .base_surface();
-            // Not upstream (WR-630;
-            // the fork's tangency-labs/smlib@3f22e97): on the base surface continued, as
-            // the solve found it (over the surface's extended domain). Clamped to the
-            // surface's own domain, a rail meeting a side edge's line just past the
-            // edge's end (a cliff overflow) was placed on the edge's end vertex instead.
-            let pnt = with_out_of_bounds_enabled_in_place(base, || base.evaluate_point(k, uv))?;
+            let pnt = rail_surface_point(self, k, solvers, g1, rail_index, &tsect1)?;
 
             // project it onto the side edge's curve
             let side_e =
@@ -4942,11 +4959,12 @@ impl FilletBrep {
                             if extension.as_ref().is_none_or(|kept| !kept.2) {
                                 let at_grid = match grid_side.filter(|join| join.shared) {
                                     Some(join) => {
-                                        let contact = continuation_contact(
+                                        let contact = rail_surface_point(
                                             self,
                                             k,
                                             solvers,
-                                            (g2, other_rail_index),
+                                            g2,
+                                            other_rail_index,
                                             &candidate,
                                         )?;
                                         shared_grid_point(
@@ -5063,8 +5081,7 @@ impl FilletBrep {
             // vertex on the side edge, where a retry detects the grid Join again.
             let mut placed = None;
             if let Some(join) = grid_side {
-                let contact =
-                    continuation_contact(self, k, solvers, (g2, other_rail_index), &tsect2)?;
+                let contact = rail_surface_point(self, k, solvers, g2, other_rail_index, &tsect2)?;
                 let e = side_edge2.ok_or_else(|| edge_use_without_edge(OP, side_eu2))?;
                 let ivl = edge::interval(target, e)?;
                 // At the shared vertex the two rail ends already meet.
@@ -5081,14 +5098,14 @@ impl FilletBrep {
                     };
                 }
                 if !ivl.contains_value(edgeuse_parameter2, 0.) {
-                    return Err(Failure::new(
+                    return Err(SolidError::blend_at(
                         OP,
-                        BlendFailure::OutsideDomain(
-                            "grid contact lies beyond the continuation edge",
-                        ),
-                    )
-                    .at(EntityRef::Edge(e))
-                    .into_error());
+                        BlendFailure::GridContactOutsideEdge {
+                            parameter: edgeuse_parameter2,
+                            interval: [ivl.min(), ivl.max()],
+                        },
+                        EntityRef::Edge(e),
+                    ));
                 }
                 let on_neighbour = eu1::radial(target, side_eu2)?
                     .ok_or_else(|| missing_set_up(OP, FilletSetUp::RadialEdgeUse))?;
@@ -7927,10 +7944,14 @@ mod tests {
         case.stubs[1].continuation = Some(ivl.max() + 0.5 * ivl.length());
         for _ in 0..2 {
             let err = case.solve().unwrap_err();
-            assert!(
-                matches!(err.blend_failure(), Some(BlendFailure::OutsideDomain(_))),
-                "{err:?}"
+            assert_eq!(
+                err.blend_failure(),
+                Some(&BlendFailure::GridContactOutsideEdge {
+                    parameter: ivl.max() + 0.5 * ivl.length(),
+                    interval: [ivl.min(), ivl.max()],
+                })
             );
+            assert_eq!(err.entity(), Some(EntityRef::Edge(case.continuation)));
             case.assert_unfinished();
         }
 
@@ -7967,9 +7988,12 @@ mod tests {
             let solved = case.solve();
             if !later_at_grid {
                 let err = solved.unwrap_err();
-                assert!(
-                    matches!(err.blend_failure(), Some(BlendFailure::OutsideDomain(_))),
-                    "{err:?}"
+                assert_eq!(
+                    err.blend_failure(),
+                    Some(&BlendFailure::GridContactOutsideEdge {
+                        parameter: ivl.max() + 0.5 * ivl.length(),
+                        interval: [ivl.min(), ivl.max()],
+                    })
                 );
                 case.assert_unfinished();
                 continue;
