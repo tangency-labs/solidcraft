@@ -260,6 +260,15 @@ impl<'a> Query<'a> {
         }
     }
 
+    /// Partial wall-segment answer with certified enclosures where available.
+    #[must_use]
+    pub fn ray_known_in_segment(&self, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        match &self.form {
+            Form::Record { form, .. } => kernel().query_ray_known_in_segment(form, o, d, accept, reach),
+            Form::Held { held, .. } => held.ray_known(o, d, accept, reach),
+        }
+    }
+
     /// Whether cylinder face `f`'s parameterisation puts the angle round its axis in `v` and its
     /// axial coordinate in `u`. `None` when `f` is out of range, not a cylinder, or cannot be
     /// read.
