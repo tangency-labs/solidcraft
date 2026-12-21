@@ -5415,7 +5415,7 @@ fn command_effects_are_explicit_and_independent_of_undo() {
         user_data: None,
     };
     let catalog = host.command_catalog();
-    for command in ["sketch.edit", "sketch.finish", "sketch.cancel", "solid.box", "sketch.export_dxf"] {
+    for command in ["sketch.edit", "sketch.finish", "sketch.cancel", "solid.box", "sketch.export_dxf", "inspect.interference"] {
         assert_eq!(catalog.iter().find(|c| c.name == command).unwrap().effect, Effect::Edit, "{command}");
     }
     for command in [
@@ -5423,6 +5423,8 @@ fn command_effects_are_explicit_and_independent_of_undo() {
         "model.faces",
         "model.edges",
         "document.inspect",
+        "drawing.list",
+        "drawing.inspect",
         "timeline.inspect",
         "inspect.classify_points",
         "inspect.measure",
@@ -5452,6 +5454,8 @@ fn command_effects_are_explicit_and_independent_of_undo() {
     host.session.plugin_state.listener_design = Some(Some(host.session.design_token()));
     let before = host.session.doc.clone();
     host.begin_transaction().unwrap();
+    assert_eq!(host.run_command("drawing.list", &json!({})).unwrap(), json!({"drawings": []}));
+    assert_eq!(host.run_command("drawing.inspect", &json!({})).unwrap(), json!({"open": false}));
     let queried = host.run_command("inspect.classify_points", &json!({"body":"Block", "points":[[1,1,1], [0,1,1]]})).unwrap();
     assert_eq!(queried["results"][0]["class"], "inside");
     assert_eq!(queried["results"][1]["class"], "on");
