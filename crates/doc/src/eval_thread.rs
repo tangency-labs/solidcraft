@@ -850,6 +850,16 @@ pub(super) fn thread_on_in(st: &ModelState, feature: u64, component: Option<u64>
 /// are not bridged (#29561). Each piece's extent is read from its exact outline and mapped onto
 /// `cyl`'s axis by the kernel.
 fn pieces_span(body: &kernel::Body, cyl: &kernel::CylinderFace) -> Option<(f64, f64)> {
+    wall_cut_through_with_extent(body, cyl, root, along, |q, f| q.cylinder_axial_extent(f, body.tolerance()))
+}
+
+fn wall_cut_through_with_extent(
+    body: &kernel::Body,
+    cyl: &kernel::CylinderFace,
+    root: f64,
+    along: (f64, f64),
+    mut extent: impl FnMut(&kernel::query::Query<'_>, usize) -> Option<kernel::query::AxialExtent>,
+) -> Result<Option<f64>> {
     use kernel::midsurface::{CylinderFace, axial_range_in};
     if body.is_mesh() {
         return None;
@@ -963,8 +973,19 @@ fn pieces_span(body: &kernel::Body, cyl: &kernel::CylinderFace) -> Option<(f64, 
 /// (#29912), a tube's bore wider than a shaft's groove reaches in to. The deepest cut one when
 /// several are; `None` when the wall stands clear of the groove wherever it runs. Only faces round
 /// the thread's own axis count: a cross hole or a slot the groove opens into leaves the wall round
-/// it standing. An uncertified candidate wall extent is refused: it cannot prove clearance.
+/// it standing. When the exact extent is unavailable, the chart outline supplies the axial run;
+/// an unreadable wall is refused rather than treated as clear.
 fn wall_cut_through(body: &kernel::Body, cyl: &kernel::CylinderFace, root: f64, along: (f64, f64)) -> Result<Option<f64>> {
+    wall_cut_through_with_extent(body, cyl, root, along, |q, f| q.cylinder_axial_extent(f, body.tolerance()))
+}
+
+fn wall_cut_through_with_extent(
+    body: &kernel::Body,
+    cyl: &kernel::CylinderFace,
+    root: f64,
+    along: (f64, f64),
+    mut extent: impl FnMut(&kernel::query::Query<'_>, usize) -> Option<kernel::query::AxialExtent>,
+) -> Result<Option<f64>> {
     use kernel::midsurface::{CylinderFace, axial_range_in};
     if body.is_mesh() {
         return Ok(None);
@@ -990,16 +1011,26 @@ fn wall_cut_through(body: &kernel::Body, cyl: &kernel::CylinderFace, root: f64, 
         // The far side of the wall: a hole's outside holds its material toward the axis, a
         // shaft's bore away from it.
         let query = q.get_or_insert_with(|| solidcraft_feature_sheet_metal::Query::of(body));
-        let Some((_, material_inward)) = crate::sheet_surface_convert::cylinder_chart_with_side(body, query, f, tol) else { continue };
+        let unreadable = || DocError::Invalid(format!("cannot measure wall face {} to check whether the groove would cut through it", f + 1));
+        let (chart, material_inward) = crate::sheet_surface_convert::cylinder_chart_with_side(body, query, f, tol).ok_or_else(unreadable)?;
         if material_inward != cyl.internal {
             continue;
         }
-        // The same exact boundary query as the picked face: sampling the chart can miss
-        // an extremum between its vertices and change whether the wall overlaps the groove.
-        let Some(extent) = query.cylinder_axial_extent(f, body.tolerance()) else { continue };
-        let [a, b] = extent.range;
+        // Prefer the same exact boundary query as the picked face: chart sampling can miss
+        // extrema. If it cannot read an edge, retain the chart measurement rather than
+        // silently treating this wall as clear.
+        let [a, b] = if let Some(extent) = extent(query, f) {
+            extent.range
+        } else {
+            let points = chart.outer.polyline(tol);
+            let (a, b) = points.iter().fold((f64::INFINITY, f64::NEG_INFINITY), |(a, b), p| (a.min(p.x), b.max(p.x)));
+            if !a.is_finite() || !b.is_finite() || a >= b {
+                return Err(unreadable());
+            }
+            [a, b]
+        };
         let own = CylinderFace { axis_point: arr(origin), axis: arr(*axis), radius, material_toward_axis: material_inward };
-        let Ok([x0, x1]) = axial_range_in(&host, &own, [a, b]) else { continue };
+        let [x0, x1] = axial_range_in(&host, &own, [a, b]).map_err(|_| unreadable())?;
         if x1.min(along.1) - x0.max(along.0) <= gap_tol {
             continue;
         }
@@ -2525,6 +2556,36 @@ mod tests {
         // And a modelled one cuts there as well.
         let on = thread_on(&st, 1, Vec3::new(22.5, 0.0, 10.0), &ask).unwrap();
         assert!(cut_with_flanks(&mut st, on, (ThreadTip::None, None, None), false, false).is_ok());
+    }
+
+    /// A sleeve's outer radius is 2.9 mm and the groove reaches 3 mm. Losing the
+    /// exact edge curve must still find that wall using its readable chart outline.
+    #[test]
+    fn wall_cut_through_finds_wall_without_an_exact_extent() {
+        let z = Vec3::new(0.0, 0.0, 1.0);
+        let outer = kernel::cylinder(Vec3::ZERO, z, 2.9, 10.0).unwrap();
+        let bore = kernel::cylinder(Vec3::new(0.0, 0.0, -1.0), z, 2.46, 12.0).unwrap();
+        let body = kernel::boolean(&outer, &bore, BoolOp::Cut).unwrap().unwrap();
+        let cyl = kernel::cylinder_face_at(&body, Vec3::new(2.46, 0.0, 5.0)).unwrap();
+        // An empty spline cannot be converted to an exact query curve (None),
+        // while the body's chart retains the boundary available to the fallback.
+        let mut record = kernel::query::Query::of(&body).record().clone();
+        for edge in &mut record.edges {
+            edge.curve = cad_values::brep::Curve::Spline { knots: Vec::new(), points: Vec::new() };
+            edge.nurbs = None;
+        }
+        let unreadable = kernel::query::Query::new(&record);
+        let mut checked = false;
+        let wall = wall_cut_through_with_extent(&body, &cyl, 3.0, (1.0, 9.0), |_, f| {
+            let extent = unreadable.cylinder_axial_extent(f, body.tolerance());
+            assert!(extent.is_none());
+            checked = true;
+            extent
+        })
+        .unwrap();
+        assert!(checked, "the coaxial wall must be measured");
+        assert_eq!(wall, Some(2.9));
+        assert_eq!(wall_cut_through(&body, &cyl, 3.0, (1.0, 9.0)).unwrap(), wall);
     }
 
     /// A modelled thread whose groove reaches through the wall it is cut into is refused, with the
