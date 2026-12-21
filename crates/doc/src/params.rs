@@ -64,6 +64,37 @@ impl FeatureKind {
         v
     }
 
+    /// The input that holds the same value as input `k`, so that a change to either is a change
+    /// to both: a Surface Offset's `distance` is the first of its `face_distances` when it has
+    /// them (#34044), so its `Distance` input and its first `Face distance` are one distance.
+    pub(crate) fn paired_input(&self, k: usize) -> Option<usize> {
+        let FeatureKind::SurfaceOffset { face_distances, .. } = self else { return None };
+        if face_distances.is_empty() {
+            return None;
+        }
+        let labels: Vec<&str> = self.inputs().into_iter().map(|(label, _, _)| label).collect();
+        let distance = labels.iter().position(|l| *l == "Distance")?;
+        let first = labels.iter().position(|l| *l == "Face distance")?;
+        match k {
+            _ if k == distance => Some(first),
+            _ if k == first => Some(distance),
+            _ => None,
+        }
+    }
+
+    /// Write input `k` (as [`FeatureKind::inputs_mut`] numbers them) and the input paired with
+    /// it ([`FeatureKind::paired_input`]); false when there is no input `k`.
+    pub(crate) fn set_input(&mut self, k: usize, e: &str) -> bool {
+        let pair = self.paired_input(k);
+        let mut inputs = self.inputs_mut();
+        let Some((_, target, _)) = inputs.get_mut(k) else { return false };
+        **target = e.into();
+        if let Some((_, partner, _)) = pair.and_then(|p| inputs.get_mut(p)) {
+            **partner = e.into();
+        }
+        true
+    }
+
     /// Read-only view of [`FeatureKind::inputs_mut`]: (label, expression, kind).
     pub fn inputs(&self) -> Vec<(&'static str, String, Kind)> {
         let mut v = Vec::new();
@@ -753,10 +784,8 @@ impl Document {
         let mut next = self.clone();
         let kind = self.features.get(i).and_then(|f| f.kind.inputs().get(k).map(|x| x.2)).unwrap_or(Kind::Unitless);
         let expr_s = self.with_design_unit(expr_s, kind);
-        if let Some(f) = next.features.get_mut(i)
-            && let Some((_, e, _)) = f.kind.inputs_mut().into_iter().nth(k)
-        {
-            *e = expr_s.clone().into();
+        if let Some(f) = next.features.get_mut(i) {
+            f.kind.set_input(k, &expr_s);
         }
         if let Some(c) = comment {
             next.param_comments.insert(name.to_string(), c.to_string());
@@ -778,6 +807,8 @@ impl Document {
         }
         let mut names = BTreeSet::new();
         let mut changed = BTreeSet::new();
+        // the feature inputs written so far, by (feature index, input index)
+        let mut written: BTreeMap<(usize, usize), String> = BTreeMap::new();
         let (_, before_errors) = self.param_values();
         let mut next = self.clone();
         for (name, expression) in changes {
@@ -812,13 +843,22 @@ impl Document {
             let kind = next.features.get(i).and_then(|f| f.kind.inputs().get(k).map(|x| x.2)).unwrap_or(Kind::Unitless);
             let normalized = next.with_design_unit(expression, kind);
             let Some(feature) = next.features.get_mut(i) else { return Err(DocError::Unknown(format!("parameter `{name}`"))) };
-            let Some((_, target, _)) = feature.kind.inputs_mut().into_iter().nth(k) else {
+            let Some((_, current, _)) = feature.kind.inputs().into_iter().nth(k) else {
                 return Err(DocError::Unknown(format!("parameter `{name}`")));
             };
-            if *target != normalized {
+            if current != normalized {
                 changed.insert(name.clone());
             }
-            *target = normalized.into();
+            // two names for one value (`FeatureKind::paired_input`) given two values: refused
+            if let Some(pair) = feature.kind.paired_input(k)
+                && let Some(other) = written.get(&(i, pair))
+                && *other != normalized
+            {
+                let partner = feature.param_names.get(pair).map_or("", String::as_str);
+                return Err(DocError::Invalid(format!("`{name}` and `{partner}` are one distance of `{}`: give it one value", feature.name)));
+            }
+            feature.kind.set_input(k, &normalized);
+            written.insert((i, k), normalized);
         }
         let (vals, errors) = next.param_values();
         for (name, error) in errors {
@@ -1208,10 +1248,8 @@ impl Document {
         if let Some((i, k)) = hit {
             let kind = self.features.get(i).and_then(|f| f.kind.inputs().get(k).map(|x| x.2)).unwrap_or(Kind::Unitless);
             let expr_s = self.with_design_unit(expr_s, kind);
-            if let Some(f) = self.features.get_mut(i)
-                && let Some((_, e, _)) = f.kind.inputs_mut().into_iter().nth(k)
-            {
-                *e = expr_s.into();
+            if let Some(f) = self.features.get_mut(i) {
+                f.kind.set_input(k, &expr_s);
             }
             if let Some(c) = comment {
                 self.param_comments.insert(name.to_string(), c.to_string());

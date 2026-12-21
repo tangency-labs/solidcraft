@@ -6043,6 +6043,64 @@ mod tests {
         assert!((area(&c, "O") - 420.0).abs() < 1e-9 && (b.min.y + 1.0).abs() < 1e-9 && (b.max.x - 21.0).abs() < 1e-9, "{b:?}");
     }
 
+    /// A Surface Offset's distances per face as parameters (#34044, #35565 review), on the L of
+    /// `offset_surface_takes_a_distance_per_face`: face 1 at d1 lies on y = -d1 and runs to
+    /// x = 20 + d2, face 2 at d2 on x = 20 + d2 from y = -d1, so the joined sheet has area
+    /// 10 · ((20 + d2) + (20 + d1)) = 10 · (40 + d1 + d2). `distance` is the first of
+    /// `face_distances`, so the feature's `Distance` parameter and its first `Face distance` are
+    /// one value: changing either moves face 1 and keeps them equal ([2, 4] → 460; `Distance` 5
+    /// → [5, 4], 490; first face distance 1 → [1, 4], 450); the second moves face 2 alone ([1, 6],
+    /// 470). Both in one change agree (3: [3, 6], 490) or are refused. A `timeline.edit` of the
+    /// list alone takes `distance` with it ([5, 6]: 510); one naming both must agree.
+    #[test]
+    fn offset_surface_distances_per_face_follow_their_parameters() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 20]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1", "l2"], "distance": 10, "body_name": "L"}));
+        let faces = json!([[10, 0, 5], [20, 10, 5]]);
+        run(&mut s, "surface.offset", json!({"body": "L", "faces": faces, "distance": [2, 4], "body_name": "O", "name": "Off"}));
+        let bbox = |s: &Session| solidcraft_kernel::measure(&s.world_state().unwrap().body("O").unwrap().body).unwrap().bbox;
+        // the sheet at [d1, d2], and `distance` still the first of the list
+        let at = |s: &Session, d1: f64, d2: f64| {
+            let want = 10.0 * (40.0 + d1 + d2);
+            assert!((area(s, "O") - want).abs() < 1e-9, "[{d1}, {d2}]: area {} for {want}", area(s, "O"));
+            let b = bbox(s);
+            assert!((b.min.y + d1).abs() < 1e-9 && (b.max.x - 20.0 - d2).abs() < 1e-9, "[{d1}, {d2}]: {b:?}");
+            let f = s.doc.features.iter().find(|f| f.name == "Off").unwrap();
+            let solidcraft_doc::FeatureKind::SurfaceOffset { distance, face_distances, .. } = &f.kind else { panic!("an offset") };
+            assert_eq!(face_distances.len(), 2);
+            assert_eq!(Some(distance), face_distances.first(), "`distance` is the first of the list");
+        };
+        at(&s, 2.0, 4.0);
+        let names = s.doc.features.iter().find(|f| f.name == "Off").unwrap().param_names.clone();
+        let [distance, first, second] = [0, 1, 2].map(|k| names[k].clone());
+        assert!(!distance.is_empty() && !first.is_empty() && !second.is_empty(), "{names:?}");
+        run(&mut s, "parameters.change", json!({"name": distance, "expression": "5 mm"}));
+        at(&s, 5.0, 4.0);
+        run(&mut s, "parameters.change", json!({"name": first, "expression": "1 mm"}));
+        at(&s, 1.0, 4.0);
+        run(&mut s, "parameters.change", json!({"name": second, "expression": "6 mm"}));
+        at(&s, 1.0, 6.0);
+        run(&mut s, "parameters.change", json!({"changes": {distance.clone(): "3 mm", first.clone(): "3 mm"}}));
+        at(&s, 3.0, 6.0);
+        let err = s.execute("parameters.change", &json!({"changes": {distance.clone(): "2 mm", first.clone(): "7 mm"}})).unwrap_err().to_string();
+        assert!(err.contains("are one distance of `Off`"), "{err}");
+        at(&s, 3.0, 6.0);
+        // undo takes a parameter change back with its pair
+        run(&mut s, "edit.undo", json!({}));
+        at(&s, 1.0, 6.0);
+
+        // `timeline.edit` of the list alone: `distance` follows its first entry
+        run(&mut s, "timeline.edit", json!({"feature": "Off", "set": {"face_distances": [5, 6]}}));
+        at(&s, 5.0, 6.0);
+        let err = s.execute("timeline.edit", &json!({"feature": "Off", "set": {"distance": 1, "face_distances": [2, 6]}})).unwrap_err().to_string();
+        assert!(err.contains("`distance` is the first of `face_distances`"), "{err}");
+        run(&mut s, "timeline.edit", json!({"feature": "Off", "set": {"distance": 2, "face_distances": [2, 6]}}));
+        at(&s, 2.0, 6.0);
+    }
+
     /// A positive Offset Surface distance goes outward from the solid on a mirrored body too
     /// (#20236), picked as the issue picks them (no body named): a 10 mm cube on x = 5..15
     /// mirrored in YZ, its copy on x = -15..-5. The mirror uses the copy's faces from their

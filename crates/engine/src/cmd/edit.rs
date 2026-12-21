@@ -2381,6 +2381,20 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     {
         m.insert("face_distances".into(), Value::Array(Vec::new()));
     }
+    // A new list of distances per face: `distance` is its first entry, as `surface.offset` saves
+    // it, so an edit naming only the list moves `distance` with it and one naming both agrees.
+    if matches!(&f.kind, FeatureKind::SurfaceOffset { .. })
+        && let Some(first) = set.get("face_distances").and_then(Value::as_array).and_then(|list| list.first()).cloned()
+        && let Some(m) = set.as_object_mut()
+    {
+        match m.get("distance") {
+            None => {
+                m.insert("distance".into(), first);
+            }
+            Some(given) if *given == first => {}
+            Some(_) => return Err(bad(cmd, "`distance` is the first of `face_distances`: give the same expression, or only the list")),
+        }
+    }
     // An Align's `from`, `to` and faces are picks; they, its planes and frames and `flip` decide the stored ways again.
     let align = matches!(f.kind, FeatureKind::Align { .. });
     let align_picks = if align { super::features_more::take_align_picks(&mut set)? } else { [None, None] };

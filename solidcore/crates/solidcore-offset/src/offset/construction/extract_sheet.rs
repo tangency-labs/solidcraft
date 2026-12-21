@@ -183,8 +183,8 @@ fn closed_beside_open(k: &Kernel, brep: &Brep) -> Result<Option<FaceId>> {
 /// [`OffsetFailure::DistanceUnresolved`] for a distance that is not finite or shorter than
 /// the model tolerance (the two sides of the thicken would not part; the tolerance itself is
 /// resolved, as the offset executive and ops' remedy take it);
-/// [`OffsetFailure::Defect`] for distances [`SheetDistances::of`] does not take (a list of
-/// another length, a 0, two signs);
+/// [`OffsetFailure::SheetDistancesUnfit`] (invalid input) for distances
+/// [`SheetDistances::of`] does not take (a list of another length, a 0, two signs);
 /// [`OffsetFailure::SheetNonManifold`] for an edge three or more faces share;
 /// [`OffsetFailure::SheetClosedBesideOpen`] for a closed set of the faces beside an open sheet;
 /// [`OffsetFailure::SheetNotJoined`] where S2 cannot close the boundary the offset is cut from,
@@ -1312,18 +1312,26 @@ mod tests {
                 "face {i}: forward at its own, reversed at 0"
             );
         }
-        let defect = |r: Result<SheetDistances>| {
-            matches!(
-                r.as_ref().err().and_then(SolidError::offset_failure),
-                Some(OffsetFailure::Defect { .. })
-            )
+        // the caller's distances that do not fit: invalid input naming the counts, never a
+        // defect of the kernel (tangency-labs/solidcraft#35565 review)
+        let unfit = |r: Result<SheetDistances>, given: usize| {
+            let e = r.err();
+            let failure = e.as_ref().and_then(SolidError::offset_failure);
+            failure
+                == Some(&OffsetFailure::SheetDistancesUnfit {
+                    faces: faces.len(),
+                    given,
+                })
+                && failure.is_some_and(|f| {
+                    f.kind() == solidcore_kernel::error::ErrorKind::InvalidInput && !f.is_defect()
+                })
         };
-        assert!(defect(SheetDistances::of(&block, &[1.0, 2.0])));
+        assert!(unfit(SheetDistances::of(&block, &[1.0, 2.0]), 2));
         let mut mixed = own.clone();
         mixed[0] = -1.0;
-        assert!(defect(SheetDistances::of(&block, &mixed)));
+        assert!(unfit(SheetDistances::of(&block, &mixed), faces.len()));
         mixed[0] = 0.0;
-        assert!(defect(SheetDistances::of(&block, &mixed)));
-        assert!(defect(SheetDistances::of(&block, &[])));
+        assert!(unfit(SheetDistances::of(&block, &mixed), faces.len()));
+        assert!(unfit(SheetDistances::of(&block, &[]), 0));
     }
 }

@@ -36,6 +36,7 @@
 //! | [`OffsetFailure::ReachUncertified`]    | `SM_ERR` (solidcore-native)               |
 //! | [`OffsetFailure::SeamOpened`]          | `SM_ERR` (solidcore-native)               |
 //! | [`OffsetFailure::SheetFaceVanishes`], [`OffsetFailure::SheetOffsetEmpty`], [`OffsetFailure::SheetNonManifold`], [`OffsetFailure::SheetClosedBesideOpen`], [`OffsetFailure::SheetNotJoined`] | `SM_ERR` (#32027, solidcore-native) |
+//! | [`OffsetFailure::SheetDistancesUnfit`] | `SM_ERR_INVALID_INPUT` (#34044, solidcore-native) |
 //! | [`OffsetFailure::SideMissesFace`]      | `SM_ERR` (#18252, solidcore-native)       |
 //! | [`OffsetFailure::SplitAtEdgeEnd`]      | `SM_ERR`                                  |
 //! | [`OffsetFailure::StageFailed`]         | the site's (`SM_ERR`, or `SM_ERR_NULL_POINTER` for an `NER`) |
@@ -662,6 +663,17 @@ pub enum OffsetFailure {
         /// The offset distance asked for (signed, along the faces' normals).
         distance: f64,
     },
+    /// A sheet's faces offset joined (tangency-labs/solidcraft#34044) were given distances
+    /// that do not fit them: `given` distances for `faces` faces, where it takes one, or one
+    /// per face; or, where `given` is one of those, distances not all non-zero and of one
+    /// sign (the joined offset moves every face to one side). The caller's input; refused
+    /// before anything is built.
+    SheetDistancesUnfit {
+        /// The faces of the sheet.
+        faces: usize,
+        /// The distances given.
+        given: usize,
+    },
     /// A sheet's faces offset joined across their sharp edges (#32027): `edge` bounds three
     /// or more of the faces, so which offsets meet across it is not decided. Not built.
     SheetNonManifold {
@@ -1099,6 +1111,7 @@ impl OffsetFailure {
             | Self::Defect { .. }
             | Self::BrepNotGiven
             | Self::SheetOffsetEmpty { .. }
+            | Self::SheetDistancesUnfit { .. }
             | Self::ShellLeavesNoCavity { .. }
             | Self::ShellFeatureOverhangsRound { .. }
             | Self::ShellVoidsTouch { .. }
@@ -1292,6 +1305,7 @@ impl OffsetFailure {
             | Self::WallsMeetAcross { .. }
             | Self::SheetFaceVanishes { .. }
             | Self::SheetOffsetEmpty { .. }
+            | Self::SheetDistancesUnfit { .. }
             | Self::SheetNonManifold { .. }
             | Self::SheetClosedBesideOpen { .. }
             | Self::SheetNotJoined { .. }
@@ -1400,6 +1414,7 @@ impl OffsetFailure {
             | Self::WallsMeetAcross { .. }
             | Self::SheetFaceVanishes { .. }
             | Self::SheetOffsetEmpty { .. }
+            | Self::SheetDistancesUnfit { .. }
             | Self::SheetNonManifold { .. }
             | Self::SheetClosedBesideOpen { .. }
             | Self::SheetNotJoined { .. }
@@ -1506,6 +1521,7 @@ impl OffsetFailure {
             | Self::FaceMoveSurfacesUnmatched { .. }
             | Self::InvalidValue(_)
             | Self::ShellFaceNotOfBody { .. }
+            | Self::SheetDistancesUnfit { .. }
             | Self::ShellFeatureOverhangsRound { .. }
             | Self::ShellVoidsTouch { .. }
             | Self::ShellLeavesNoCavity { .. }
@@ -1597,6 +1613,7 @@ impl OffsetFailure {
             | Self::InvalidValue(_)
             | Self::LocalFaceNotListed
             | Self::ShellFaceNotOfBody { .. }
+            | Self::SheetDistancesUnfit { .. }
             | Self::ShellHasNoRegion { .. }
             | Self::ShellWallUnresolved { .. }
             | Self::ToleranceUnresolved { .. }
@@ -2202,6 +2219,16 @@ impl core::fmt::Display for OffsetFailure {
                 f,
                 "the offset by {distance} leaves nothing: every face's offset is trimmed away \
                  by its neighbours'; use a smaller distance"
+            ),
+            Self::SheetDistancesUnfit { faces, given } if *given == 1 || given == faces => write!(
+                f,
+                "invalid input: a joined sheet offset moves every face to one side, but its \
+                 distances are not all non-zero and of one sign"
+            ),
+            Self::SheetDistancesUnfit { faces, given } => write!(
+                f,
+                "invalid input: a joined sheet offset of {faces} faces was given {given} \
+                 distances: it takes one, or one for each face"
             ),
             Self::SheetNonManifold { edge } => write!(
                 f,
@@ -3121,6 +3148,13 @@ mod tests {
                 false,
             ),
             (
+                O::SheetDistancesUnfit { faces: 2, given: 3 },
+                ErrorKind::InvalidInput,
+                false,
+                false,
+                false,
+            ),
+            (
                 O::ShellFaceNotOfBody { index: 1 },
                 ErrorKind::InvalidInput,
                 false,
@@ -3421,6 +3455,7 @@ mod tests {
                 O::SheetFaceVanishes { .. } => "SheetFaceVanishes",
                 O::SheetNonManifold { .. } => "SheetNonManifold",
                 O::SheetOffsetEmpty { .. } => "SheetOffsetEmpty",
+                O::SheetDistancesUnfit { .. } => "SheetDistancesUnfit",
                 O::SelfIntersectionWithoutUvCurve { .. } => "SelfIntersectionWithoutUvCurve",
                 O::ShellFaceNotOfBody { .. } => "ShellFaceNotOfBody",
                 O::ShellFeatureOverhangsRound { .. } => "ShellFeatureOverhangsRound",
@@ -3667,6 +3702,11 @@ mod tests {
             ),
             (
                 OffsetFailure::ShellFaceNotOfBody { index: 1 },
+                SM_ERR_INVALID_INPUT,
+                None,
+            ),
+            (
+                OffsetFailure::SheetDistancesUnfit { faces: 2, given: 3 },
                 SM_ERR_INVALID_INPUT,
                 None,
             ),

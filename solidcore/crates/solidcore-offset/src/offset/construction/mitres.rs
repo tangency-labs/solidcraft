@@ -153,9 +153,10 @@ impl SheetDistances {
     /// # Errors
     ///
     /// [`OffsetFailure::DistanceUnresolved`] for a distance not finite;
-    /// [`OffsetFailure::Defect`] for a list neither one long nor one per face, or for distances
-    /// not all non-zero and of one sign (the caller's precondition: such faces are not joined
-    /// as one sheet).
+    /// [`OffsetFailure::SheetDistancesUnfit`] (invalid input) for a list neither one long nor
+    /// one per face, or for distances not all non-zero and of one sign (the caller's
+    /// precondition: such faces are not joined as one sheet);
+    /// [`OffsetFailure::Defect`] for a body with no faces.
     pub fn of(brep: &Brep, distances: &[f64]) -> Result<Self> {
         let faces = bp1::faces(brep, None)?;
         let each = |i: usize| match distances {
@@ -166,11 +167,7 @@ impl SheetDistances {
         let mut to = BTreeMap::new();
         let mut side = 0.0_f64;
         for (i, f) in faces.iter().enumerate() {
-            let d = each(i).ok_or_else(|| {
-                failed(OffsetFailure::Defect {
-                    why: "a joined sheet offset takes one distance, or one for each face",
-                })
-            })?;
+            let d = each(i).ok_or_else(|| unfit(faces.len(), distances.len()))?;
             if !d.is_finite() {
                 return Err(failed(OffsetFailure::DistanceUnresolved {
                     distance: d,
@@ -178,9 +175,7 @@ impl SheetDistances {
                 }));
             }
             if d == 0.0 || (side != 0.0 && (d > 0.0) != (side > 0.0)) {
-                return Err(failed(OffsetFailure::Defect {
-                    why: "a joined sheet offset moves every face to one side: its distances are non-zero and of one sign",
-                }));
+                return Err(unfit(faces.len(), distances.len()));
             }
             if d.abs() > side.abs() {
                 side = d;
@@ -466,6 +461,12 @@ pub(super) const OP: &str = "offset::construction::mitres";
 
 fn failed(reason: OffsetFailure) -> SolidError {
     Failure::new(OP, reason).with_status(SM_ERR).into_error()
+}
+
+/// [`OffsetFailure::SheetDistancesUnfit`]: the caller's distances for a joined sheet offset,
+/// invalid input under its own status.
+fn unfit(faces: usize, given: usize) -> SolidError {
+    Failure::new(OP, OffsetFailure::SheetDistancesUnfit { faces, given }).into_error()
 }
 
 /// Extends exact analytic [`CurveKind::Line`] segments by `reach` at both ends and promotes
