@@ -1,0 +1,1 @@
+make: a cusped spline edge whose projection degenerates to a near-straight line is read as planar (planar_edges), so a weld groove can now join sections along such edges (#35557)
