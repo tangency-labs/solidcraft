@@ -1,5 +1,20 @@
 {
   "en": {
     "cmd.solid_solid_sweep": "Solid Sweep"
+  },
+  "ar": {
+    "cmd.solid_solid_sweep": "كنس صلب"
+  },
+  "he": {
+    "cmd.solid_solid_sweep": "סחיפת גוף מוצק"
+  },
+  "ja": {
+    "cmd.solid_solid_sweep": "ソリッドスイープ"
+  },
+  "vi": {
+    "cmd.solid_solid_sweep": "Quét khối đặc"
+  },
+  "zh": {
+    "cmd.solid_solid_sweep": "实体扫掠"
   }
 }
