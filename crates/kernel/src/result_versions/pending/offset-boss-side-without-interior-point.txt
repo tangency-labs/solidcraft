@@ -1,1 +1,0 @@
-offset: a round put back by Move or Offset Faces on a face with a boss whose wall is a small face on a plane with a far larger stored UV domain builds where it was refused with status 1001 for finding no point inside that wall (solidcore#3741)
