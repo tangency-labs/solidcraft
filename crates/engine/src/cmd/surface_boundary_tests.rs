@@ -660,3 +660,16 @@ fn a_network_of_drawn_3d_splines_states_its_distance_from_the_splines() {
     let sag = (20.0_f64 / 24.0).det_powi(2) * 12.0 * (PI / 100.0).det_powi(2) / 8.0;
     assert!(tolerances.iter().all(|t| *t < sag), "a side's tolerance is under one sag ({sag}): {tolerances:?}");
 }
+
+/// #34253 (#32443): two sections crossed by a short S-shaped guide spline whose fit points at
+/// the crossings are linked to the sections. The fit of the network's spline space fails inside
+/// the kernel, and that failure was reported only as "solidcore failed (status 1001)": no curve,
+/// no cause. The refusal keeps what failed and why.
+#[test]
+fn a_failed_spline_fit_keeps_its_cause() {
+    let script: Value = serde_json::from_str(include_str!("../../../../tests/fixtures/boundary-s-guide/script.json")).unwrap();
+    let mut s = Session::default();
+    s.run_script(&script).unwrap();
+    let errors: Vec<String> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.iter().all(|e| e.starts_with("boundary surface: the fit of") && !e.contains("status")), "{errors:?}");
+}
