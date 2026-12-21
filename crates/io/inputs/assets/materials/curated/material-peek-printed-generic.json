@@ -1,0 +1,91 @@
+{
+  "id": "material-peek-printed-generic",
+  "look": "appearance-abs-molded-pbr",
+  "card": {
+    "schema_version": 2,
+    "designation": "PEEK (printed, generic)",
+    "family": "polymer",
+    "description": "Victrex VICTREX AM™ 450 FIL. Column heading \"Nominal Value\", so the basis is nominal. Its notes say the values are examples, not a product specification, and that few were measured on extruded filament, so they come from technical literature. The density, hardness, heat deflection and conductivity rows name no product form (moulded or printed).\nEvery printed-orientation modulus, yield and strain value on the sheet is a range, so none is on the card; the injection-moulded reference values are not on the card either. The sheet prints two conductivities, \"Average\" and \"Along flow\"; the card keeps the average. Extrusion notes: \"Chamber/Build-Space Temperature: Not less than 150°C\", \"Bed Temperature: >150°C\", \"Results vary widely from machine to machine.\"",
+    "designations": [
+      "VICTREX AM™ 450 FIL"
+    ],
+    "sources": [
+      {
+        "id": "NEW-8",
+        "title": "Victrex plc, \"VICTREX AM™ 450 FIL\" datasheet, Revision Date: February 2024",
+        "kind": "public_reference",
+        "license": "Facts cited from Victrex plc's public page; the page is not copied or redistributed.",
+        "reference": "https://www.victrex.com/-/media/downloads/datasheets/tds-am-450-fil.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 1300
+        },
+        "source_id": "NEW-8",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Density (Crystalline)\"; ISO 1183; product form not stated on the sheet",
+          "method": "ISO 1183"
+        },
+        "basis": "nominal"
+      },
+      {
+        "data": {
+          "kind": "thermal_conductivity",
+          "w_m_k": [
+            0.29,
+            0.29,
+            0.29
+          ],
+          "axes": "material123"
+        },
+        "source_id": "NEW-8",
+        "conditions": {
+          "temperature_k": 296.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "note 1 \"Average\"; 23°C; ISO 22007-4; product form not stated",
+          "method": "ISO 22007-4"
+        },
+        "basis": "nominal"
+      },
+      {
+        "data": {
+          "kind": "hardness",
+          "scale": "shore_d",
+          "value": 84.5
+        },
+        "source_id": "NEW-8",
+        "conditions": {
+          "temperature_k": 296.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"Shore Hardness (Shore D, 23°C)\"; ISO 868; product form not stated",
+          "method": "ISO 868"
+        },
+        "basis": "nominal"
+      },
+      {
+        "data": {
+          "kind": "heat_deflection",
+          "k": 425.15,
+          "load_pa": 1800000
+        },
+        "source_id": "NEW-8",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"1.8 MPa, Unannealed\"; ISO 75-2/Af; product form not stated",
+          "method": "ISO 75-2/Af"
+        },
+        "basis": "nominal"
+      }
+    ]
+  }
+}
