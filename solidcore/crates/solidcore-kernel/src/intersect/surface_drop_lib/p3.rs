@@ -191,7 +191,8 @@ use crate::topology::ObjectHandle;
 
 use super::boundary_moves::{uneven_widening, MoveBound};
 use super::clamped_sliver::{
-    gap_bound, is_clamped_sliver, is_knot_line_pole_sliver, restored_pole, Span,
+    gap_bound, is_clamped_sliver, is_knot_line_pole_sliver, refine_boundary_span, restored_pole,
+    span_exceeds_budget, stays_at_corner, Span,
 };
 use super::knot_lines::{derivative_jumps, KnotLine, KnotLines};
 use super::p1::{remove_duplicate_drop_point_solutions, DropFailRecord, DropPt};
@@ -218,8 +219,9 @@ pub const MAX_SPAN_DEPTH: usize = 64;
 /// whatever its samples say (upstream), unless [`span_proved_off`] proves it off the curve.
 const SHORT_SPAN_DIVISOR: f64 = 8000.0;
 
-/// Most spans shorter than `1/SHORT_SPAN_DIVISOR` of the interval one trace adds: as many
-/// as would cover the whole interval at that length (not upstream, #30139).
+/// Most short steps the trace may add through subdivision or by accepting a
+/// failed accuracy test at the floor: as many as would cover the interval
+/// at the floor's length (not upstream, #30139).
 const MAX_SHORT_SPANS: usize = 8000;
 
 /// The operation of a drop the boundary fix-up refused (`boundary_moves`).
@@ -1701,6 +1703,8 @@ pub(in crate::intersect) fn trace_gap(
     if net.degree() != 3
         || net.is_rational()
         || net.cpts().len() < 4
+        || net.knots().first() != net.knots().get(3)
+        || net.knots().last() != net.knots().get(net.cpts().len())
         || net.n() % 3 != 0
         || net.knots().len() != net.cpts().len() + 4
     {
@@ -1741,7 +1745,7 @@ fn contained_span_gap(
     if !polygon.iter().all(|&p| domain.contains_point(p, 0.0)) {
         return Ok(None);
     }
-    gap_bound(k, surface, curve, domain, polygon, from, to, tol)
+    Ok(gap_bound(k, surface, curve, domain, polygon, from, to, tol)?.upper())
 }
 
 /// Whether a straightened pole `polygon` for the span from `start` to `end` can be emitted
@@ -2868,7 +2872,8 @@ impl Surface {
                 if folded_through.is_some_and(|f| jj <= f) {
                     continue;
                 }
-                let mut ivl = *cache.span(jj)?.interval();
+                let cached_span = *cache.span(jj)?.interval();
+                let mut ivl = cached_span;
 
                 // skip spans before the start
                 if ivl.max() <= start.t {
@@ -3449,8 +3454,10 @@ impl Surface {
                         // proof, and leave the remainder of the tolerance for the flush.
                         let pole_polygon = if !preserve_uv
                             && move_bound.is_some()
-                            && matches!(this.kind(), SurfaceKind::BSpline(_))
-                        {
+                            && matches!(
+                                this.kind(),
+                                SurfaceKind::BSpline(_) | SurfaceKind::SurfOfRevolution(_)
+                            ) {
                             // The straightened end moves along the side in UV, so it may
                             // only be an end of the curve: a moved start must begin a new
                             // curve, a moved end must be the interval's end. Elsewhere the
@@ -3469,6 +3476,7 @@ impl Surface {
                         } else {
                             None
                         };
+                        let mut used_floor = false;
                         let (span_passes, drop_to_surf, approx_dev) =
                             if let Some(polygon) = pole_polygon {
                                 match contained_span_gap(
@@ -3504,6 +3512,25 @@ impl Surface {
                                         || normal >= approx_tol_3d
                                         || projection_gap(normal, acc.max_approx_dev)
                                             .is_some_and(|g| g <= approx_tol_3d));
+                                // An ordinary projection can have a large normal
+                                // offset. Splitting its clamped part cannot remove
+                                // that offset. Only pursue a closer trace where
+                                // its measured gap fits the spatial tolerance.
+                                if span_passes
+                                    && move_bound.is_some()
+                                    && (combined_error
+                                        || projection_gap(acc.max_drop_to_surf, acc.max_approx_dev)
+                                            .is_some_and(|g| g <= approx_tol_3d))
+                                    && refine_boundary_span(
+                                        &start,
+                                        &end,
+                                        &s_uv_domain,
+                                        Vec2::new(uv_tol_x, uv_tol_y),
+                                        combined_error,
+                                    )
+                                {
+                                    span_passes = false;
+                                }
                                 let drop_to_surf = acc.max_drop_to_surf;
                                 let approx_dev = acc.max_approx_dev;
 
@@ -3521,10 +3548,26 @@ impl Surface {
                                     && (end.t - start.t).abs()
                                         < s_interval.length() / SHORT_SPAN_DIVISOR
                                 {
+                                    used_floor = true;
                                     span_passes = true;
                                 }
                                 // (not upstream: a span whose image is proved off the curve fails,
                                 // however short, see `span_proved_off`)
+                                if span_passes
+                                    && combined_error
+                                    && normal <= approx_tol_3d
+                                    && span_exceeds_budget(
+                                        k,
+                                        this,
+                                        curve,
+                                        &s_uv_domain,
+                                        &start,
+                                        &end,
+                                        approx_tol_3d,
+                                    )?
+                                {
+                                    span_passes = false;
+                                }
                                 if span_passes
                                     && span_proved_off(k, this, curve, &start, &end, approx_tol_3d)?
                                 {
@@ -3695,7 +3738,28 @@ impl Surface {
                                     }
                                     None => vec![this_span],
                                 };
-                                for span in spans {
+                                for mut span in spans {
+                                    // At an interior corner the constrained foot can be
+                                    // constant even when the infinite plane's tangent
+                                    // would fold the trace back into the domain. Do this
+                                    // only on the emitted span. A terminal sliver may be
+                                    // absorbed, and its neighbour still needs its own jet.
+                                    if !preserve_uv
+                                        && !knots.is_empty()
+                                        && span.end.t < s_interval.max()
+                                        && !span.stretched
+                                        && stays_at_corner(
+                                            k,
+                                            this,
+                                            curve,
+                                            &s_uv_domain,
+                                            &span.start,
+                                            &span.end,
+                                        )
+                                    {
+                                        span.start.uv_pd[1] = Vec2::ZERO;
+                                        span.end.uv_pd[1] = Vec2::ZERO;
+                                    }
                                     // add the span to the curve (status ignored, SE)
                                     // (not upstream: on a B-spline surface or an offset of one, the
                                     // boundary fix-up of a curve it flushes keeps the curve in the
@@ -3773,10 +3837,16 @@ impl Surface {
                             // failing below the floor is walked in spans far shorter than it,
                             // each only passing once too short to prove anything: a grazing
                             // sphere's drop moved 4e-9 of its interval a span, hours of spans.
-                            // More spans under the floor than the floor's own count in one trace
-                            // cannot cover the interval in reasonable time, so the trace stops,
-                            // with an error no fallback may skip (`is_drop_work_limit`)
-                            if (end.t - start.t).abs() < s_interval.length() / SHORT_SPAN_DIVISOR {
+                            // A complete, accurate span of the input cache can itself be
+                            // shorter than the floor (8192 equal spans cover a parabola).
+                            // It advances the outer loop without any extra work. Exempt
+                            // only that step, at most once per cache span. Every split,
+                            // seam step or use of the short-span escape still counts.
+                            if (end.t - start.t).abs() < s_interval.length() / SHORT_SPAN_DIVISOR
+                                && (used_floor
+                                    || start.t != cached_span.min()
+                                    || end.t != cached_span.max())
+                            {
                                 short_spans += 1;
                                 if short_spans > MAX_SHORT_SPANS {
                                     return Err(SolidError::NotConverged {
@@ -4190,6 +4260,48 @@ mod tests {
             Vec2::new(1.0, 1.0),
             &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
         ))
+    }
+
+    /// A parabola on a flat patch. Its edge cache is finer than the
+    /// short-span floor before the drop takes even one step. The trace
+    /// can use the cache as it stands, without any subdivision.
+    #[test]
+    fn a_fine_curve_cache_does_not_spend_the_drops_subdivision_budget() {
+        use crate::curve::hermite_curve::HermiteCurve;
+
+        let k = Kernel::default();
+        let size = 1_048_576.;
+        let pt = |u, v| CPoint::new(size * u, size * v, 0., 1.);
+        let net = [vec![pt(0., 0.), pt(0., 1.)], vec![pt(1., 0.), pt(1., 1.)]];
+        let knots = [0., 0., 1., 1.];
+        let surface = Surface::from(
+            BSplineSurface::from_data(1, 1, 1, 1, 3, 3, &net, &knots, &knots).unwrap(),
+        );
+        let mut curve = Curve::from(HermiteCurve::new(
+            Vec3::new(0.25, 0.5, 0.) * size,
+            Vec3::new(0.5, 0.5, 0.) * size,
+            Vec3::new(0.75, 0.5, 0.) * size,
+            Vec3::new(0.5, -0.5, 0.) * size,
+            3,
+        ));
+        curve.set_owner_zone_tol_3d(Some(1e-10));
+        let cache = make_curve_cache::<()>(&k, &curve, None).unwrap();
+        assert!(cache.span_count() > MAX_SHORT_SPANS);
+        let domain = Extent2d::from_bounds(0., 0., 1., 1.);
+        let interval = Extent1d::from_min_max(0., 1.);
+        let tol = 1e-8;
+        let drop = surface
+            .drop_curve::<NoObject>(&k, &domain, &curve, &interval, tol, false, None, true)
+            .unwrap();
+        assert_eq!(drop.uv_curves.len(), 1);
+        let uv = drop.uv_curves.first().unwrap();
+        assert!(drop.max_drop_to_surf <= tol && drop.max_approx_dev <= tol);
+        // x(t) = 1/4 + t/2 and y(t) = 1/2 + t(1-t)/2, including both ends.
+        for t in [0., 0.25, 0.5, 0.75, 1.] {
+            let at = uv.evaluate_point(&k, t).unwrap();
+            let expected = Vec3::new(0.25 + 0.5 * t, 0.5 + 0.5 * t * (1. - t), 0.);
+            assert!(at.distance(expected) * size <= tol);
+        }
     }
 
     /// A discontinuity flushes the pending polygon. A previously finished
@@ -5822,6 +5934,39 @@ mod tests {
             })
             .unwrap(),
         )
+    }
+
+    #[test]
+    fn equal_corner_drops_do_not_prove_a_constant_foot() {
+        let k = Kernel::default();
+        let domain = Extent2d::from_bounds(0., 0., 1., 1.);
+        for upper in [false, true] {
+            let corner = if upper { domain.max() } else { domain.min() };
+            let at = |t| {
+                let mut p = DropPt::new(t, Some(false));
+                p.uv_pd[0] = corner;
+                p
+            };
+            let behind = |middle: f64| {
+                let point = |x: f64, y: f64| {
+                    if upper {
+                        Point3::new(1. - x, 1. - y, 0.)
+                    } else {
+                        Point3::new(x, y, 0.)
+                    }
+                };
+                let c = bezier_pieces(
+                    2,
+                    &[point(-1., -2.), point(middle, -1.5), point(-1., -1.)],
+                    &[0., 1.],
+                );
+                stays_at_corner(&k, &plane(), &c, &domain, &at(0.), &at(1.))
+            };
+            assert!(behind(-1.));
+            // x(.5) = 1 for the lower corner. The foot leaves the
+            // corner and runs along the edge before coming back.
+            assert!(!behind(3.));
+        }
     }
 
     /// A span leaving a knot where the curve slows down. The polyline `(0, 0.5, 0)`,

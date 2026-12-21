@@ -100,6 +100,7 @@ use std::collections::BTreeMap;
 use crate::boolean::merge::p3::BooleanDriver;
 use crate::curve::curve::Curve;
 use crate::error::blend::BlendFailure;
+use crate::error::boolean::BooleanFailure;
 use crate::error::defeature::DefeatureFailure;
 use crate::error::{
     ignore_status, EntityRef, Failure, Reason, Result, SolidError, SM_ERR, SM_ERR_ASSERT_FAILURE,
@@ -1804,6 +1805,7 @@ fn build_patch(
                     side_brep(base, feature, target)?,
                     SmallTopoType::default(),
                 ),
+                None,
                 e,
             )?),
             ok => ok,
@@ -1833,8 +1835,9 @@ fn build_patch(
 /// summed with the patch's, `patch_zone`), is refused as
 /// [`DefeatureFailure::ExtensionWithinTolerance`] naming that radius, keeping `error` as the
 /// cause. Within it, a vertex of the extended boundary and the loop's vertex are one point,
-/// so the extension cannot be resolved (the merged vertex's tolerance covers it). Any other
-/// error is returned as it is.
+/// so the extension cannot be resolved. The vertex check when merging
+/// the extended faces can detect it before the patch reaches validation.
+/// Any other error is returned as it is.
 ///
 /// # Errors
 ///
@@ -1844,12 +1847,26 @@ fn extension_within_tolerance(
     src: &Brep,
     edges: &[EdgeId],
     patch_zone: f64,
+    merging_extension: Option<f64>,
     error: SolidError,
 ) -> Result<SolidError> {
-    let Some(DefeatureFailure::NotEnclosed {
+    let d = if let Some(distance) = merging_extension {
+        // An unknown gap uses a nonfinite required tolerance. It
+        // does not show that the short extension caused the refusal.
+        let Some(BooleanFailure::MergedVertexReaches { needed, .. }) = error.boolean_failure()
+        else {
+            return Ok(error);
+        };
+        if !needed.is_finite() {
+            return Ok(error);
+        }
+        distance
+    } else if let Some(DefeatureFailure::NotEnclosed {
         extended_by: Some(d),
     }) = limit_of(&error)
-    else {
+    {
+        d
+    } else {
         return Ok(error);
     };
     let mut widest: Option<f64> = None;
@@ -2696,6 +2713,7 @@ fn ext_surface_rebuild(
     // the first loop edge each face uses, in `loop_edges`' order
     let mut face_loop_edge: Vec<EdgeId> = Vec::new();
     let mut test_merge_at_end = false;
+    let mut extended = false;
     let mut temp_patch = new_brep(k)?;
 
     // Get all faces that use rLoopEdges
@@ -2805,6 +2823,7 @@ fn ext_surface_rebuild(
                     }
                 })?;
 
+            extended = true;
             // Make a face from pSurface
             keep_unported(
                 crate::blend::fillet_executive::api::create_face_from_surface(
@@ -2832,9 +2851,25 @@ fn ext_surface_rebuild(
     }
 
     if test_merge_at_end {
+        let patch_zone = patch.tolerance();
         let taken = std::mem::replace(patch, Brep::new());
         let (merged, _temp, stat) = piecewise_merge(k, taken, temp_patch, tol)?;
-        stat?;
+        if let Err(e) = stat {
+            // Caps and copies of faces with inner loops may be the
+            // only operands. Only name a distance we actually extended.
+            if !extended {
+                return Err(e);
+            }
+            // Neither operand is usable after an interrupted merge.
+            return Err(extension_within_tolerance(
+                k,
+                source,
+                loop_edges,
+                patch_zone,
+                Some(ext),
+                e,
+            )?);
+        }
         *patch = merged;
     }
 
@@ -3902,6 +3937,30 @@ mod tests {
         {
             assert!(!is_open_base_refusal(&other), "{other:?}");
         }
+    }
+
+    #[test]
+    fn a_short_extension_does_not_explain_an_uncertified_gap() {
+        let mut k = Kernel::default();
+        let body = create_box(&mut k, Point3::ZERO, 1., 1., 1.).unwrap();
+        let edges = bp1::edges(&body, None).unwrap();
+        let why = |needed, fits_below| {
+            let error = SolidError::boolean(
+                OP,
+                BooleanFailure::MergedVertexReaches { needed, fits_below },
+            );
+            extension_within_tolerance(&k, &body, &edges, 0.01, Some(0.001), error).unwrap()
+        };
+        // certified_vertex_gaps uses NaN when no bound could be computed.
+        assert!(matches!(why(f64::NAN, None).boolean_failure(),
+            Some(BooleanFailure::MergedVertexReaches { needed, .. }) if needed.is_nan()));
+        assert!(matches!(
+            limit_of(&why(0.00125, Some(0.00099))),
+            Some(DefeatureFailure::ExtensionWithinTolerance {
+                extended_by: 0.001,
+                ..
+            })
+        ));
     }
 
     /// The refusal of a kept feature whose base patch failed without a limit keeps that

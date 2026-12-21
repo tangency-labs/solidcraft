@@ -113,6 +113,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::geom::vector3d::Point3;
 use crate::kernel::Kernel;
 use crate::mass::enclosure::partials_over;
+use crate::surface::surface::exact_pieces::exact_nurbs_surface_data;
 use crate::surface::surface::p2::SurfaceKind;
 use crate::surface::surface::Surface;
 
@@ -120,6 +121,19 @@ use super::p1::propose_boundary_curves;
 use core::cell::Cell;
 
 const OP: &str = "intersect::surface_drop_lib::fix_boundary_curves_bounded";
+
+/// A repair replaces the whole polygon. Reject a mismatch before writing
+/// even the common prefix, including when restoring an earlier proposal.
+pub(super) fn copy_polygon(output: &mut [Point3], input: &[Point3]) -> Result<()> {
+    if output.len() != input.len() {
+        return Err(SolidError::intersect(
+            "intersect::surface_drop_lib::copy_polygon",
+            IntersectFailure::PointCountNotTaken { given: input.len() },
+        ));
+    }
+    output.copy_from_slice(input);
+    Ok(())
+}
 
 /// The bounded fix could not certify a move, including invalid input at
 /// the last flush. Neither a seam split nor a fallback may discard it.
@@ -208,7 +222,7 @@ fn norm_up(v: IV3) -> f64 {
 
 /// A lower bound of `|v|`, rounding included (0 where a component's enclosure holds 0
 /// in every component).
-fn norm_down(v: IV3) -> f64 {
+pub(super) fn norm_down(v: IV3) -> f64 {
     let sq = |c: Ivl| {
         if c.lo > 0.0 {
             round_down(c.lo * c.lo)
@@ -298,7 +312,7 @@ impl MoveBound {
             return None;
         }
         let plain = |b: &crate::nurbs::b_spline_surface::BSplineSurface| {
-            Nurbs::of(b).ok().map(|net| Self {
+            exact_nurbs_surface_data(b).ok().map(|net| Self {
                 net,
                 offset: None,
                 budget,
@@ -327,7 +341,7 @@ impl MoveBound {
                 let d = o.offset_distance();
                 let domain = o.base_surface().natural_uv_domain_with_nurb(k).ok()?;
                 (d.is_finite())
-                    .then(|| Nurbs::of(b).ok())
+                    .then(|| exact_nurbs_surface_data(b).ok())
                     .flatten()
                     .map(|net| Self {
                         net,
@@ -359,7 +373,7 @@ impl MoveBound {
         // the definition `S + d n` is only kept beside it (for its certified bound), so the
         // net's own bound holds for what a refit moves on it
         if let (Some(_), SurfaceKind::BSpline(b)) = (surface.offset_definition(), surface.kind()) {
-            return Nurbs::of(b).ok().map(|net| Self {
+            return exact_nurbs_surface_data(b).ok().map(|net| Self {
                 net,
                 offset: None,
                 budget: 0.0,
@@ -447,7 +461,7 @@ impl MoveBound {
                 return None;
             };
             let domain = ext.natural_uv_domain_with_nurb(k).ok()?;
-            let net = Nurbs::of(b).ok()?;
+            let net = exact_nurbs_surface_data(b).ok()?;
             Some((
                 Self {
                     net,
@@ -1228,7 +1242,7 @@ pub fn fix_boundary_curves_bounded(
     let proposal_valid = match proposal {
         Some(edited) if valid(&upstream)? => {
             if let Some(spent) = polygon_bound(k, bound, &traced, &upstream, uv_domain, limit)? {
-                ctrl_poly.copy_from_slice(&upstream);
+                copy_polygon(ctrl_poly, &upstream)?;
                 bound.spent.set(bound.spent.get().max(spent));
                 return Ok(edited.changed);
             }
@@ -1240,7 +1254,7 @@ pub fn fix_boundary_curves_bounded(
     // Reuse the rejected proposal's storage. No partial edits may escape
     // on refusal or cancellation, even when the caller retries in place.
     let output = ctrl_poly;
-    upstream.copy_from_slice(&traced);
+    copy_polygon(&mut upstream, &traced)?;
     let ctrl_poly = upstream.as_mut_slice();
     let mut changed = false;
 
@@ -1321,7 +1335,7 @@ pub fn fix_boundary_curves_bounded(
         preserves && check_flattenings(ctrl_poly, &traced, uv_domain, uv_tol) && valid(ctrl_poly)?;
     if repair_valid {
         if let Some(spent) = polygon_bound(k, bound, &traced, ctrl_poly, uv_domain, bound.budget)? {
-            output.copy_from_slice(ctrl_poly);
+            copy_polygon(output, ctrl_poly)?;
             bound.spent.set(bound.spent.get().max(spent));
             return Ok(changed);
         }
@@ -1741,10 +1755,60 @@ fn fix_interior(
         out
     };
 
+    // Apply step 5 to the far handle before choosing a handle edit.
+    // Interior handles shorten towards their knot before the clamp.
+    let bends = |[start, outer, inner, join]: [Point3; 4],
+                 [far, handle, moved]: [Point3; 3],
+                 terminal: bool| {
+        let handle = if terminal {
+            handle
+        } else {
+            handle_into_domain(handle, far, dom).0
+        };
+        let clipped = Point3::new(
+            dom.u_interval().clamp_value(handle.x),
+            dom.v_interval().clamp_value(handle.y),
+            handle.z,
+        );
+        // A spacing edit can restore a shallow arrival that already
+        // bends tightly. Only the across coordinate changes.
+        let shorter =
+            (coord(moved, axis) - kc).abs() < (coord(inner, axis) - coord(join, axis)).abs();
+        invalid_end(
+            [join, inner, outer],
+            [k_pt, moved, clipped],
+            shorter,
+            dom,
+            uv_tol,
+        ) || invalid_end(
+            [start, outer, inner],
+            [far, clipped, moved],
+            terminal,
+            dom,
+            uv_tol,
+        )
+    };
     // 2. upstream's move: both neighbours onto the knot's coordinate, except where doing so
     // would bend a strictly monotone in-domain crossing into a cusp-scale curve
     let cusp = flattening_would_cusp([p_prev, a_pt, k_pt, b_pt, p_next], axis, dom, uv_tol);
-    if !cusp && (kc == l || kc == h || runs_along([a_pt, k_pt, b_pt], axis)) {
+    // Just inside the boundary one handle can already run parallel
+    // to it. Flattening the other can introduce a cusp. In that case
+    // continue the crossing tangent with the knot spacing instead.
+    // A knot on the boundary still needs both handles on its line.
+    let one_parallel = (a == kc) != (b == kc);
+    let would_bend = one_parallel
+        && kc > l
+        && kc < h
+        && (bends(
+            old_prev,
+            [k_prev, p_prev, with_coord(a_pt, axis, kc)],
+            ii == 1,
+        ) || bends(
+            [old_next[3], old_next[2], old_next[1], old_next[0]],
+            [k_next, p_next, with_coord(b_pt, axis, kc)],
+            ii + 1 == ctrl_poly.len() / 3,
+        ));
+    if !cusp && !would_bend && (kc == l || kc == h || runs_along([a_pt, k_pt, b_pt], axis)) {
         let flat_a = fits(old_prev, with(prev_span, 2, kc))?;
         let flat_b = fits(old_next, with(next_span, 1, kc))?;
         if flat_a.is_some() && flat_b.is_some() {
@@ -1788,39 +1852,6 @@ fn fix_interior(
     // make it turn more through the knot than it does is not one towards collinearity; nor
     // may a move leave a span no derivative at the knot or introduce a cusp at either end
     let now = turn_through(a_pt, k_pt, b_pt);
-    // Apply step 5 to the far handle before choosing a spacing edit.
-    // Interior handles shorten towards their knot before the clamp.
-    let bends = |[start, outer, inner, join]: [Point3; 4],
-                 [far, handle, moved]: [Point3; 3],
-                 terminal: bool| {
-        let handle = if terminal {
-            handle
-        } else {
-            handle_into_domain(handle, far, dom).0
-        };
-        let clipped = Point3::new(
-            dom.u_interval().clamp_value(handle.x),
-            dom.v_interval().clamp_value(handle.y),
-            handle.z,
-        );
-        // A spacing edit can restore a shallow arrival that already
-        // bends tightly. Only the across coordinate changes.
-        let shorter =
-            (coord(moved, axis) - kc).abs() < (coord(inner, axis) - coord(join, axis)).abs();
-        invalid_end(
-            [join, inner, outer],
-            [k_pt, moved, clipped],
-            shorter,
-            dom,
-            uv_tol,
-        ) || invalid_end(
-            [start, outer, inner],
-            [far, clipped, moved],
-            terminal,
-            dom,
-            uv_tol,
-        )
-    };
     let move_b = if inside(new_b)
         && inside(a)
         && !turns_more(turn_through(a_pt, k_pt, with_coord(b_pt, axis, new_b)), now)
@@ -1866,6 +1897,22 @@ mod tests {
     use crate::math::det;
     use crate::nurbs::b_spline_surface::p1::BSplineSurface;
     use crate::nurbs::math::CPoint;
+
+    #[test]
+    fn copying_a_different_number_of_controls_leaves_the_polygon_intact() {
+        let p = Point3::new(1., 2., 0.);
+        let mut output = [Point3::ZERO; 4];
+        for n in [3, 5] {
+            let error = copy_polygon(&mut output, &vec![p; n]).unwrap_err();
+            assert!(matches!(
+                error.intersect_failure(),
+                Some(IntersectFailure::PointCountNotTaken { given }) if *given == n
+            ));
+            assert_eq!(output, [Point3::ZERO; 4]);
+        }
+        copy_polygon(&mut output, &[p; 4]).unwrap();
+        assert_eq!(output, [p; 4]);
+    }
 
     /// The plane `S(u, v) = (su u, sv v, 0)` over `[0, 1]^2` as a bilinear B-spline: its
     /// partials are `(su, 0, 0)` and `(0, sv, 0)` everywhere.
