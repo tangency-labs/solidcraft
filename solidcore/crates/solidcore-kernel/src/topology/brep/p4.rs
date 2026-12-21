@@ -99,7 +99,6 @@
 //! - **Bounds.** No recursion; every loop is bounded by a record list. The edge-use
 //!   walks are those of the ported `CollectEdgeuses` (bounded there).
 
-use crate::curve::curve::CurveKind;
 use crate::error::topology::TopologyFailure;
 use crate::error::{
     ignore_status, ignored, EntityRef, Failure, Result, SolidError, SM_ERR_NULL_POINTER,
@@ -110,13 +109,11 @@ use crate::geom::context::{Context, MarkLock, ALL_MARKS};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::object::{NotifyOperation, ObjectRef};
-use crate::geom::tol::{
-    is_degenerate_curve, xsect_tol_3d_from_zones, zone_tol_3d, zone_tol_3d_of_curve, SmallTopoType,
-};
+use crate::geom::tol::{xsect_tol_3d_from_zones, zone_tol_3d, SmallTopoType};
 use crate::heal::stitch::p1::{DefaultStitchCallback, Stitch, StitchCallback};
 use crate::heal::stitch::p2::{ClosedGap, MinGapRequest};
 use crate::kernel::Kernel;
-use crate::math::{Point2, Vec3, EFF_ZERO};
+use crate::math::{Point2, Vec3, EFF_ZERO, EFF_ZERO_PARAM};
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
@@ -2574,13 +2571,10 @@ fn cone_strip_bounds_kept(
     min: &mut Point2,
     max: &mut Point2,
 ) -> Result<()> {
-    let Some(gen) = cone.rev().gen_curve() else {
-        return Ok(());
-    };
-    let CurveKind::Line(line) = gen.kind() else {
-        return Ok(());
-    };
     let domain = surf_domain.intersect(&Extent2d::from_points(*min, *max))?;
+    if surf_domain.is_contained_by(&domain, EFF_ZERO_PARAM) {
+        return Ok(());
+    }
     let (natural, axial) = if cone.rev().swap_uv() {
         (surf_domain.u_interval(), domain.u_interval())
     } else {
@@ -2590,24 +2584,11 @@ fn cone_strip_bounds_kept(
         return Ok(());
     }
 
-    // The affine map gives the physical length of the proposed meridian. Test the
-    // rebuilt generator only near the limit, including rounding at the mapped ends.
-    let lo = cone.convert_uv_from_nurbs_to_step(k, domain.min())?.y;
-    let hi = cone.convert_uv_from_nurbs_to_step(k, domain.max())?.y;
-    let zone = zone_tol_3d_of_curve(k, gen)?;
-    let limit = xsect_tol_3d_from_zones(k, zone, zone).max(EFF_ZERO);
-    let rounding = f64::EPSILON * (lo.abs() + hi.abs());
-    if line.line_scale() * ((hi - lo).abs() - rounding) > limit
-        || is_degenerate_curve(k, Some(gen), &gen.natural_interval(), None)?
+    let step = cone.step_height_interval(&axial)?;
+    if cone
+        .rev()
+        .straight_generator_trim_degenerates(k, &step, &axial)?
     {
-        return Ok(());
-    }
-    let mut trimmed = cone.clone();
-    trimmed.trim_with_domain(k, &domain)?;
-    let Some(trimmed_gen) = trimmed.rev().gen_curve() else {
-        return Ok(());
-    };
-    if is_degenerate_curve(k, Some(trimmed_gen), &trimmed_gen.natural_interval(), None)? {
         if cone.rev().swap_uv() {
             (min.x, max.x) = (natural.min(), natural.max());
         } else {
