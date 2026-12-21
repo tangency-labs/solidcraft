@@ -1,1 +1,0 @@
-blend: a fillet or chamfer whose surfaces meet in many separate curves (an intersection loop of more than 50 start points) was refused when their traces together passed 50,000 steps; the bound now grows with the start points (#32635)
