@@ -1818,6 +1818,9 @@ pub struct Session {
     opacity_base: Arc<solidcraft_doc::display_opacity::DisplayOpacity>,
     /// The bodies of disabled placements ([`Session::body_disabled`]).
     disabled_cache: std::sync::Mutex<Option<occurrences::DisabledCache>>,
+    /// The view before the last Swap Shown and Hidden and the one it left
+    /// (`browser.swap_visibility`), for a second swap to put back exactly. Not saved.
+    pub(crate) swap_memory: Option<Box<cmd::browser::SwapMemory>>,
     /// [`Session::design_hidden`]'s last answer (#22107).
     design_hidden_cache: std::sync::Mutex<Option<occurrences::DesignHiddenCache>>,
     /// The hidden joints, folders and bodies of the view, as sets: the browser asks about every
@@ -2849,6 +2852,7 @@ impl Session {
             opacity_cache: Default::default(),
             opacity_base: Default::default(),
             disabled_cache: Default::default(),
+            swap_memory: None,
             design_hidden_cache: Default::default(),
             visibility_index_cache: Default::default(),
             consumed_sketches_cache: Default::default(),
@@ -6648,6 +6652,7 @@ impl Session {
             opacity_cache: Default::default(),
             opacity_base: self.visibility.opacity.clone(),
             disabled_cache: Default::default(),
+            swap_memory: None,
             design_hidden_cache: Default::default(),
             visibility_index_cache: Default::default(),
             consumed_sketches_cache: Default::default(),
@@ -6896,6 +6901,7 @@ impl Session {
             opacity_cache: Default::default(),
             opacity_base: Default::default(),
             disabled_cache: Default::default(),
+            swap_memory: None,
             design_hidden_cache: Default::default(),
             visibility_index_cache: Default::default(),
             consumed_sketches_cache: Default::default(),
