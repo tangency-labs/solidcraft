@@ -6833,6 +6833,90 @@ fn fillet_releases_an_offset_with_an_arc() {
     assert!((source - 8.0).abs() < 1e-7 && ((source - output).abs() - 2.0).abs() < 1e-7, "{source} {output}");
 }
 
+/// #35955: a fillet at the end of an offset arc that a line is joined to left the arc's ends fixed
+/// where they were, so no other offset distance could be given any more ("its constraints would
+/// conflict"). The arcs keep one centre, so each radius is the source's less the distances.
+#[test]
+fn fillet_at_an_offset_arcs_joined_end_keeps_the_offset_distances_editable() {
+    let mut s = new_sketch();
+    let (cx, x, r1) = (-17.5837781_f64, -20.101077_f64, (2.5172989_f64 * 2.5172989 + 9.0).sqrt());
+    let arc = json!({"center": [cx, 3], "start": [x, 6], "end": [x, 0], "construction": true});
+    let a1 = ids(&run(&mut s, "sketch.arc.center_point", arc)["curves"])[0].clone();
+    run(&mut s, "sketch.constraint.fix", json!({"entities": [a1, format!("{a1}.center")]}));
+    let inside = [cx, 3.0];
+    let a2 =
+        ids(&run(&mut s, "sketch.offset", json!({"curves": [a1], "distance": "0.3 mm", "side": inside, "param": "clearance"}))["curves"])[0].clone();
+    let a3 = ids(&run(&mut s, "sketch.offset", json!({"curves": [a2], "distance": "1.2 mm", "side": inside, "param": "gap"}))["curves"])[0].clone();
+    let at = |s: &Session, p: &str| {
+        let sk = sketch(s);
+        sk.point(sk.resolve_point(p).unwrap()).unwrap()
+    };
+    // A 5 mm horizontal line from each arc's end, joined at the far side, and one between the starts.
+    let (end2, end3) = (at(&s, &format!("{a2}.end")), at(&s, &format!("{a3}.end")));
+    let infer = |points: Value, id: &str| json!({"points": points, "ids": [id], "infer": true});
+    run(&mut s, "sketch.line", infer(json!([format!("{a2}.end"), [end2.x + 5.0, end2.y]]), "low"));
+    run(&mut s, "sketch.dimension", json!({"entities": ["low"], "type": "length", "value": "5 mm"}));
+    run(&mut s, "sketch.line", infer(json!([format!("{a3}.end"), [end2.x + 5.0, end3.y]]), "high"));
+    run(&mut s, "sketch.line", infer(json!(["low.end", "high.end"]), "side"));
+    run(&mut s, "sketch.line", json!({"points": [format!("{a2}.start"), format!("{a3}.start")], "ids": ["cap"]}));
+    let f = run(&mut s, "sketch.fillet", json!({"point": format!("{a3}.start"), "radius": "0.8 mm"}));
+    assert_eq!(f["sketch"]["solved"], json!(true), "{f}");
+    assert_eq!(ids(&f["offset_released"]), std::slice::from_ref(&a3), "{f}");
+    let round = ids(&f["curves"])[0].clone();
+    let check = |s: &Session, clearance: f64, gap: f64, r: f64| {
+        let sk = sketch(s);
+        let radius = |id: &str| sk.radius(sk.curve_index(id).unwrap()).unwrap();
+        let what = format!("clearance {clearance}, gap {gap}");
+        assert!((radius(&a2) - (r1 - clearance)).abs() < 1e-6, "{what}: {}", radius(&a2));
+        assert!((radius(&a3) - (r1 - clearance - gap)).abs() < 1e-6, "{what}: {}", radius(&a3));
+        assert!((radius(&round) - r).abs() < 1e-6, "{what}: {}", radius(&round));
+        // The round still runs from the arc to the line, and the outline is still closed.
+        let area = profiles(s);
+        assert!(area.len() == 1 && area[0] > 0.0, "{what}: {area:?}");
+        assert!((at(s, "low.end").x - at(s, "low.start").x - 5.0).abs() < 1e-6, "{what}: the 5 mm line");
+        assert!((at(s, "high.start").y - at(s, "high.end").y).abs() < 1e-6, "{what}: the upper line is horizontal");
+    };
+    check(&s, 0.3, 1.2, 0.8);
+    let set = |s: &mut Session, name: &str, value: &str| run(s, "parameters.change", json!({"name": name, "expression": value}));
+    for (value, gap) in [("1.19 mm", 1.19), ("1.3 mm", 1.3), ("2 mm", 2.0), ("1.2 mm", 1.2)] {
+        set(&mut s, "gap", value);
+        check(&s, 0.3, gap, 0.8);
+    }
+    set(&mut s, "clearance", "0.4 mm");
+    check(&s, 0.4, 1.2, 0.8);
+}
+
+/// #35955 with lines: a strip between an L and its offset, closed by a line at each end. Rounding
+/// the offset's corner frees its ends where the closing lines meet them, so its distance still
+/// moves both lines.
+#[test]
+fn fillet_at_the_corner_of_a_closed_strip_keeps_the_offset_distance_editable() {
+    for cut in ["sketch.fillet", "sketch.chamfer.equal_distance"] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 20]], "ids": ["l1", "l2"]}));
+        run(&mut s, "sketch.constraint.fix", json!({"entities": ["l1", "l2"]}));
+        let offset = run(&mut s, "sketch.offset", json!({"curves": ["l1", "l2"], "distance": "3 mm", "side": [10, 10], "param": "strip"}));
+        assert_eq!(ids(&offset["curves"]), ["l3", "l4"], "{offset}");
+        run(&mut s, "sketch.line", json!({"points": ["l1.start", "l3.start"], "ids": ["c1"]}));
+        run(&mut s, "sketch.line", json!({"points": ["l2.end", "l4.end"], "ids": ["c2"]}));
+        let size = if cut == "sketch.fillet" { "radius" } else { "distance" };
+        let f = run(&mut s, cut, json!({"point": "l3.end", size: 2}));
+        assert_eq!(f["sketch"]["solved"], json!(true), "{cut}: {f}");
+        for (value, d) in [("4 mm", 4.0), ("1 mm", 1.0)] {
+            run(&mut s, "parameters.change", json!({"name": "strip", "expression": value}));
+            let sk = sketch(&s);
+            let ends = |id: &str| match sk.shape(sk.curve_index(id).unwrap()).unwrap() {
+                solidcraft_sketch::Shape::Line { a, b } => (a, b),
+                other => panic!("{cut} {id}: {other:?}"),
+            };
+            let ((a, b), (c, e)) = (ends("l3"), ends("l4"));
+            assert!((a.y - d).abs() < 1e-6 && (b.y - d).abs() < 1e-6, "{cut} {value}: l3 along y = {d}: {a:?} {b:?}");
+            assert!((c.x - 20.0 + d).abs() < 1e-6 && (e.x - 20.0 + d).abs() < 1e-6, "{cut} {value}: l4 along x = {}: {c:?} {e:?}", 20.0 - d);
+            assert_eq!(profiles(&s).len(), 1, "{cut} {value}: the strip stays closed");
+        }
+    }
+}
+
 /// #34674: an outline with rounded corners, offset inward by more than its corner radius, has
 /// sharp corners: the rounds are used up (retired roles of the offset's topology). Such an offset
 /// of a smooth convex outline keeps a topology, and `release_corner_offsets` released only

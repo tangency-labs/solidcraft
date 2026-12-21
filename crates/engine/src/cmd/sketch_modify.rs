@@ -1278,12 +1278,23 @@ fn release_offsets(sk: &mut Sketch, doc: &solidcraft_doc::Document, mut affected
         };
         let kept_param = dimension.as_ref().filter(|c| c.kind.value().is_none_or(|v| v >= 0.0)).and_then(|c| c.param.clone());
         sk.constraints.retain(|c| !matches!(&c.kind, ConstraintKind::OffsetDistance { output, .. } if record.owns_output(output)));
+        // The offset alone held its curves' ends, so they come free also where other geometry is
+        // joined to them: left fixed, they would contradict the distance once it changes (#35955).
+        // An arc's centre is its source's too, and stays as the source has it.
+        let mut pinned = vec![false; sk.points.len()];
+        sk.mark_offset_pinned_points(&mut pinned);
         for output in &record.outputs {
             let target = sk.curve_index(output).ok_or_else(|| bad(cmd, "missing offset line"))?;
-            let points = sk.curves.get(target).map(|c| c.kind.point_ids()).unwrap_or_default();
-            for i in points {
+            let Some(kind) = sk.curves.get(target).map(|c| c.kind.clone()) else { continue };
+            for i in kind.point_ids() {
+                let an_end = kind.ends().is_some_and(|(a, b)| i == a || i == b);
+                let free = if an_end {
+                    !pinned.get(i).copied().unwrap_or(false) && sk.points.get(i).is_some_and(|p| p.link.is_none() && p.exprs.is_none())
+                } else {
+                    sk.curves.iter().all(|c| !c.kind.uses(i) || record.outputs.contains(&c.id))
+                };
                 if i != 0
-                    && sk.curves.iter().all(|c| !c.kind.uses(i) || record.outputs.contains(&c.id))
+                    && free
                     && let Some(point) = sk.points.get_mut(i)
                 {
                     point.fixed = false;
