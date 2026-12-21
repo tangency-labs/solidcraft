@@ -9875,7 +9875,7 @@ mod glass_tests {
         frame.clouds[0].style.trim = Some([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 3.0], [0.0, 0.0, 1.0, 0.0]]);
         let about_bead = render_frame(&mut renderer, &device, &queue, &frame, true);
         assert!(!has(&about_bead, &blue) && has(&about_bead, &green), "the box about the bead's middle keeps the bead there");
-        let count = |img: &[u8]| img.as_chunks::<4>().0.iter().filter(|p| green(*p)).count();
+        let count = |img: &[u8]| img.as_chunks::<4>().0.iter().filter(|p| green(p)).count();
         assert!(count(&about_bead) < count(&own), "and cuts its ends off: {} of {} pixels", count(&about_bead), count(&own));
         frame.clouds[0].style.trim = None;
         frame.clouds.clear();
