@@ -906,11 +906,22 @@ fn heights(b: &kernel::Body, plane: &Plane) -> Result<(f64, f64)> {
 /// Whether `plane` only touches `b`, on one side of it (a flat-back pattern): it neither crosses
 /// the body nor misses it.
 pub fn lies_on_a_face(b: &kernel::Body, plane: &Plane) -> bool {
-    let on_plane = (b.size() * 1e-9).max(1e-9);
+    let on_plane = stands_within(b);
     let Ok((lo, hi)) = heights(b, plane) else { return false };
     let reaches = lo <= on_plane && hi >= -on_plane;
     let crosses = lo < -on_plane && hi > on_plane;
     reaches && !crosses
+}
+
+/// How far (mm) a body may reach past the parting plane and still stand on it (a flat back): the
+/// plane's own tolerance (1e-9 of the body's size), or twice the body's tolerance where that is
+/// more. A sliver thinner than that (a plane a few hundredths of a micrometre into a flat face, a
+/// part tilted by a rounding) is no side of its own: the kernel's cut leaves nothing of it
+/// (#35612 QA).
+fn stands_within(b: &kernel::Body) -> f64 {
+    let t = b.tolerance();
+    let own = (b.size() * 1e-9).max(1e-9);
+    if t.is_finite() { own.max(2.0 * t) } else { own }
 }
 
 /// `plane` turned to face `side` (+1 its own way, −1 the other).
@@ -1168,7 +1179,8 @@ pub(crate) fn evaluate(
     }
 
     let (lo, hi) = heights(&mb.body, &pl)?;
-    if lo > on_plane || hi < -on_plane {
+    // a body a sliver off the plane stands on it too (`stands_within`)
+    if lo > stands_within(&mb.body) || hi < -stands_within(&mb.body) {
         return Err(DocError::Invalid("the parting plane doesn't reach the body: pick a plane through it, or on one of its faces".into()));
     }
     let taller = hi.max(-lo);
@@ -1218,7 +1230,8 @@ pub(crate) fn evaluate(
     let input = mb.traced();
 
     // A flat-back pattern: the plane lies on a face; the whole body is drafted away from it.
-    let mut flat = (lo >= -on_plane || hi <= on_plane).then(|| if hi > on_plane { 1.0 } else { -1.0 });
+    let stands = stands_within(&mb.body);
+    let mut flat = (lo >= -stands || hi <= stands).then(|| if hi > stands { 1.0 } else { -1.0 });
     let mut halves = None;
     if flat.is_none() {
         let cut = |positive: bool| -> Result<Option<Traced>> { half(&input, &pl, positive) };
@@ -1231,17 +1244,18 @@ pub(crate) fn evaluate(
                 .map_or_else(|| Err(DocError::Kernel(kernel::KernelError::Internal("cutting the body at the parting plane panicked".into()))), landed)
         };
 
-        // A side the cut leaves nothing of holds only a sliver thinner than the kernel's
-        // tolerance (a plane a few hundredths of a micrometre into a flat face, a part tilted by a
-        // rounding): the body stands on the plane, as when it lies exactly on it (#35612 QA).
+        // A side the cut leaves nothing of, though the body reaches past the plane there: a
+        // sliver the kernel's cut takes as nothing, a little past `stands`, stands on the plane
+        // too; anything deeper is the cut failing, refused as before (#35612 QA)
+        let sliver = |depth: f64| depth <= 10.0 * stands;
         flat = match (next_cut()?, next_cut()?) {
             (Some(pos), Some(neg)) => {
                 halves = Some((pos, neg));
                 None
             }
-            (Some(_), None) => Some(1.0),
-            (None, Some(_)) => Some(-1.0),
-            (None, None) => return Err(DocError::Invalid("the parting plane left nothing on one side".into())),
+            (Some(_), None) if sliver(-lo) => Some(1.0),
+            (None, Some(_)) if sliver(hi) => Some(-1.0),
+            _ => return Err(DocError::Invalid("the parting plane left nothing on one side".into())),
         };
     }
     if let Some(side) = flat {

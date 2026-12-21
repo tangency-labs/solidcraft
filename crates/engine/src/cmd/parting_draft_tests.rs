@@ -1870,14 +1870,19 @@ fn a_kept_freeform_face_leaves_a_drafted_body_refused_as_drafted_before() {
     assert!(listed(&r, "drafted").is_empty(), "{r}");
 }
 
-/// #35612 (QA, 12-21): a 40 × 30 × 10 box whose bottom lies 0.01 µm below the parting plane (XY)
-/// stands on it, as one lying exactly on it does: the cut would leave nothing on the lower side
-/// (a sliver under the kernel's tolerance), and was refused as "left nothing on one side". Both
-/// build, to the same volume.
+/// #35612 (QA, 12-21): a 40 × 30 × 10 box whose bottom lies 0.01 µm below the parting plane (XY),
+/// or 0.01 µm above it, stands on it, as one lying exactly on it does: below, the cut would leave
+/// nothing on the lower side (a sliver under the kernel's tolerance), and was refused as "left
+/// nothing on one side"; above, the plane was said not to reach the body. All three build, to
+/// the same volume. 0.01 mm below, a side of its own, it is cut in two and builds too.
 #[test]
 fn a_box_a_sliver_below_the_parting_plane_stands_on_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": [0, 0, -0.01], "body_name": "B"}));
+    let r = run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": 1}));
+    assert_eq!(listed(&r, "drafted").len(), 4, "0.01 mm below: {r}");
     let mut volumes = Vec::new();
-    for z in [0.0, -1e-5] {
+    for z in [0.0, -1e-5, 1e-5] {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": [0, 0, z], "body_name": "B"}));
         let r = run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": 1}));
