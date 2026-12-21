@@ -3296,6 +3296,60 @@ fn a_cavity_chamfers_by_sides_alike_however_it_was_built() {
     }
 }
 
+/// The one-cut cavity of [`a_cavity_chamfers_by_sides_alike_however_it_was_built`] with its
+/// region marked as one the kernel is unsure of: its faces' outward normals then come from the
+/// side each face was built with, as before solidcore#3715, so the chamfer and the round build
+/// as they do with the region known, to the same closed-form volumes, instead of being refused.
+#[test]
+#[allow(clippy::disallowed_methods)] // the closed form the test checks against
+fn a_cavity_whose_region_is_unsure_still_chamfers_and_rounds() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+    let unsure_cut = || {
+        let block = make_box([0.0; 3], [100.0, 60.0, 60.0]).unwrap();
+        let pocket = make_box([20.0, 15.0, 10.0], [60.0, 30.0, 40.0]).unwrap();
+        let b = boolean(block, pocket, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        {
+            let mut brep = b.kernel();
+            let infinite = brep.infinite_region();
+            let regions = solidcore::topology::brep::p1::regions(&brep, None).unwrap();
+            let void = regions
+                .into_iter()
+                .find(|&r| Some(r) != infinite && brep.region(r).unwrap().is_void() == 1)
+                .expect("the cavity's region");
+            brep.region_mut(void).unwrap().set_is_void(2);
+        }
+        b
+    };
+    let (d, angle) = (5.0, 20.0_f64.to_radians());
+    let leg = d * det::tan(angle);
+    let b = unsure_cut();
+    let e = edge_at(&b, [50.0, 45.0, 50.0]);
+    chamfer_sides_facing(&b, &[e], d, ChamferSecond::Angle(angle), [0.0, 0.0, 1.0])
+        .unwrap_or_else(|e| panic!("chamfer: {e:?}"));
+    let want = 100.0 * 60.0 * 60.0 - 60.0 * 30.0 * 40.0 + d * leg / 2.0 * 60.0;
+    assert!(
+        rel(volume(&b), want) < 1e-9,
+        "chamfer: {} vs {want}",
+        volume(&b)
+    );
+    let r = 3.0;
+    let b = unsure_cut();
+    let e = edge_at(&b, [50.0, 45.0, 50.0]);
+    blend(&b, Blend::Round, &[e], &[r], &[], Corners::Filled)
+        .unwrap_or_else(|e| panic!("round: {e:?}"));
+    let want = 100.0 * 60.0 * 60.0 - 60.0 * 30.0 * 40.0 + r * r * (1.0 - PI / 4.0) * 60.0;
+    assert!(
+        rel(volume(&b), want) < 1e-9,
+        "round: {} vs {want}",
+        volume(&b)
+    );
+}
+
 /// The slot bar with a post on its rounded end of the kernel case
 /// `24060-chamfer-slot-rim-running-into-post-foot` (its operand body `b8`), and its four top
 /// edges: the rims y = 10 and y = -10, the left arc and the post's foot (the half circle

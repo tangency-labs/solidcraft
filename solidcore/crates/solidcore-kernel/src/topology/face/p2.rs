@@ -395,27 +395,18 @@ pub fn void_side_faceuse(b: &Brep, f: FaceId) -> Result<Option<FaceuseId>> {
 
 /// The use of face `f` whose orientation signs its outward normal: [`void_side_faceuse`], and
 /// [`outer_faceuse`] where the materials do not tell (a sheet, a partition, a side without use
-/// or region). Where a side's region is one the kernel is unsure of, the outer use only when
-/// one side is the infinite region, which tells the outside by itself; a cavity's face there is
-/// refused, as [`outer_faceuse`] would give it whichever side the face was built with
-/// (solidcore#3715). Not upstream. `None` without face use.
+/// or region) and where a side's region is one the kernel is unsure of. There a cavity's face
+/// (neither side the infinite region) gets [`outer_faceuse`]'s use, the side it was built with,
+/// as before solidcore#3715: its sign is then the built one, never a refusal of a result that
+/// built. Not upstream. `None` without face use.
 ///
 /// # Errors
 ///
-/// [`SolidError::UnsureRegion`] for a face with neither side the infinite region and a side's
-/// region the kernel is unsure of; [`SolidError::NotFound`] for a dangling id.
+/// [`SolidError::NotFound`] for a dangling id.
 pub fn outward_faceuse(b: &Brep, f: FaceId) -> Result<Option<FaceuseId>> {
     match void_side_faceuse(b, f) {
         Ok(Some(fu)) => Ok(Some(fu)),
-        Ok(None) => outer_faceuse(b, f),
-        Err(e @ SolidError::UnsureRegion { .. }) => {
-            let infinite = b.infinite_region();
-            if infinite.is_some() && face_side_regions(b, f)?.contains(&infinite) {
-                outer_faceuse(b, f)
-            } else {
-                Err(e)
-            }
-        }
+        Ok(None) | Err(SolidError::UnsureRegion { .. }) => outer_faceuse(b, f),
         Err(e) => Err(e),
     }
 }
@@ -4319,10 +4310,11 @@ mod tests {
 
     /// A 20 mm block less a 10 mm cube inside it: 6 outer faces, 6 of the cavity. Every face's
     /// outward use is on its void side, the cavity's faces too (solidcore#3715). With the
-    /// cavity's region unsure, a cavity face is refused (neither side is the infinite region, so
-    /// nothing tells its outside) and an outer face still has its outer use.
+    /// cavity's region unsure, a cavity face gets [`outer_faceuse`]'s use, the side it was built
+    /// with (nothing else tells its outside, and a built result is not refused), and an outer
+    /// face still has its outer use.
     #[test]
-    fn outward_faceuse_faces_the_void_on_a_cavity_and_refuses_where_unsure() {
+    fn outward_faceuse_faces_the_void_on_a_cavity_and_keeps_the_built_side_where_unsure() {
         use crate::boolean::api_brep::boolean_difference;
         use crate::math::Point3;
         use crate::primitive::api_primitives::create_box;
@@ -4352,8 +4344,9 @@ mod tests {
         b.region_mut(void).unwrap().set_is_void(2);
         for &f in &faces {
             if on_cavity(&b, f) {
-                assert!(
-                    matches!(outward_faceuse(&b, f), Err(SolidError::UnsureRegion { .. })),
+                assert_eq!(
+                    outward_faceuse(&b, f).unwrap(),
+                    outer_faceuse(&b, f).unwrap(),
                     "face {f:?}"
                 );
             } else {
