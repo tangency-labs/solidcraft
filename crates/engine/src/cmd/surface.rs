@@ -10018,6 +10018,34 @@ mod tests {
         }
     }
 
+    /// `blend-surface-corner-chains-0.69.0.sc` was saved by SolidCraft 0.69.0 from #30968's script:
+    /// two rounded corners, one patch 10 above the other, each a line-arc-line chain, blended G2.
+    /// 0.69.0 built the blend with the warning "the blend's boundary lies up to 0.0571 mm from the
+    /// edges it was built on". Opened beside a window it shows that; the rebuild (the square
+    /// pairing's make pending file) refines the stations until the boundary lies within 0.001 mm
+    /// of the edges, so BlendChain is said to have come out differently and is kept as saved.
+    /// Undo shows the rebuilt blend, and Stitch sews it to both patches, leaving only their 6
+    /// outer edges open.
+    #[test]
+    fn a_blend_between_corner_chains_saved_by_0_69_0_rebuilds_on_its_edges() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/blend-surface-corner-chains-0.69.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        let blend = |s: &Session| s.model.results.iter().find(|r| r.name == "Blend1").map(|r| (r.error.clone(), r.warning.clone()));
+        let saved = blend(&s).and_then(|(_, w)| w).unwrap_or_default();
+        assert!(saved.contains("0.0571 mm"), "shown as saved: {saved}");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("BlendChain came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+        run(&mut s, "edit.undo", json!({}));
+        let (error, warning) = blend(&s).unwrap_or_default();
+        assert_eq!(error, None);
+        let off = warning.as_deref().map(|w| w.split("up to ").nth(1).and_then(|r| r.split(' ').next()).and_then(|mm| mm.parse::<f64>().ok()));
+        assert!(off.is_none_or(|mm| mm.is_some_and(|mm| mm <= 0.001)), "the rebuilt blend lies on its edges: {warning:?}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+        let sewn = run(&mut s, "surface.stitch", json!({"bodies": ["PatchA", "PatchB", "BlendChain"]}));
+        assert_eq!(sewn["warning"], json!("Stitch result `PatchA` remains open (boundary edges: 6)."), "{sewn}");
+    }
+
     /// Crowning a blend with `bulge` shapes its middle and leaves its boundary on the rims: the
     /// blend's own boundary rows are the Hermite rows the `g1` condition set, and only the
     /// interior is shaped, so the seam's continuity cannot change. Measured here by the sewn
