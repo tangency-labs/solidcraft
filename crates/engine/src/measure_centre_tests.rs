@@ -914,6 +914,52 @@ fn volume_totals_skip_open_surfaces_and_keep_closed_box_properties() {
     }
 }
 
+/// #35999: a closed surface body in a part is still a surface once the part is moved: no
+/// volume, no mass, the same area (the can's 600π: its bottom 100π, its side 400π, its top 100π).
+/// A solid in a moved part still measures as a solid (2000π).
+#[test]
+fn a_closed_surface_in_a_moved_part_stays_a_surface() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "S"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0], [10, 20], [0, 20]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.revolve", json!({"sketch": "S", "axis": "Z", "curves": ["l1", "l2", "l3"], "body_name": "Can"}));
+    run(&mut s, "solid.cylinder", json!({"base": [50, 0, 0], "radius": 10, "height": 20, "body_name": "Rod"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let check = |s: &mut Session| {
+        let r = run(s, "inspect.measure", json!({"bodies": ["Can"]}));
+        let can = &r["bodies"][0];
+        assert_eq!(can["closed"], false, "{r}");
+        for key in ["volume_mm3", "mass_g", "center_of_mass"] {
+            assert!(can[key].is_null(), "{key}: {r}");
+        }
+        assert!(close(&can["area_mm2"], 600.0 * PI, 1e-6), "{r}");
+        assert_eq!(r["total"]["open_bodies_skipped"], 1, "{r}");
+        assert_eq!(r["total"]["mass_g"], 0.0, "{r}");
+        let rod = run(s, "inspect.measure", json!({"bodies": ["Rod"]}));
+        assert_eq!(rod["bodies"][0]["closed"], true, "{rod}");
+        assert!(close(&rod["bodies"][0]["volume_mm3"], 2000.0 * PI, 1e-6), "{rod}");
+        assert!(rod["bodies"][0]["mass_g"].as_f64().is_some_and(|m| m > 0.0), "{rod}");
+        let props = run(s, "component.properties", json!({"component": "root"}));
+        assert_eq!(props["total"]["open_bodies_skipped"], 1, "{props}");
+        assert!(close(&props["total"]["volume_mm3"], 2000.0 * PI, 1e-6), "{props}");
+    };
+    check(&mut s);
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [40, 0, 0]}));
+    check(&mut s);
+    // Interference reads the same placed body: a block through the moved can's wall (x = 50) is
+    // an open-body pair, not checked, as for a can that was never moved; no volume is counted.
+    run(&mut s, "solid.box", json!({"corner": [45, -5, -15], "length": 10, "width": 10, "height": 5, "body_name": "Block"}));
+    let i = run(&mut s, "inspect.interference", json!({}));
+    assert_eq!(i["count"], 0, "{i}");
+    let unchecked = i["unchecked"].as_array().cloned().unwrap_or_default();
+    assert!(
+        unchecked.iter().any(|u| u["reason"].as_str().is_some_and(|r| r.starts_with("open body")) && (u["a"] == "Can" || u["b"] == "Can")),
+        "{i}"
+    );
+}
+
 /// #6173: Center of Mass reports the volume and centre Measure does. It measured the display
 /// mesh, whose flat facets cut curved faces short: a sphere of radius 10 came out 0.13 % small.
 #[test]
