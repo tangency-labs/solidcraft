@@ -96,8 +96,9 @@ pub enum Lie {
     Along,
     /// A plane square to the pull.
     Across,
-    /// A cylinder, cone or torus whose axis lies in the plane, or a sphere centred on it: the
-    /// plane cuts it through its axis or centre, so its two halves pull apart freely.
+    /// A cylinder, cone or torus whose axis lies in the plane, a torus about an axis along the
+    /// pull centred on the plane (cut along its tube's core circle), or a sphere centred on it:
+    /// the plane cuts it through its axis or centre, so its two halves pull apart freely.
     CutThroughAxis,
     /// A cylinder whose axis is square to the pull, off the plane.
     RoundAcross,
@@ -243,6 +244,13 @@ pub fn lie(surface: Option<&Analytic>, pull: &Pull) -> Lie {
             Lie::CutThroughAxis
         }
         Some(&Analytic::Torus { centre, axis, .. }) if across(axis, n) && pull.on(centre) => {
+            Lie::CutThroughAxis
+        }
+        // a torus about an axis along the pull, centred on the plane: the plane cuts its tube
+        // along its core circle (a revolved bend parted through its middle), so each half's
+        // normals turn from square to the pull at the cut to along it, as a cylinder's do cut
+        // through its axis
+        Some(&Analytic::Torus { centre, axis, .. }) if along(axis, n) && pull.on(centre) => {
             Lie::CutThroughAxis
         }
         Some(&Analytic::Sphere { centre, .. }) if pull.on(centre) => Lie::CutThroughAxis,
@@ -995,6 +1003,32 @@ mod tests {
         });
         assert_eq!(lie(ball), Lie::CutThroughAxis);
         assert_eq!(lie(None), Lie::Other);
+    }
+
+    /// #35612 (QA, 12-21): a torus about an axis along the pull, centred on the plane (a bend
+    /// revolved about z, parted on XY through its middle), is cut along its tube's core circle,
+    /// so it lies cut through its axis; centred off the plane, or about an axis at a slant, it
+    /// is another face.
+    #[test]
+    fn a_torus_about_the_pull_centred_on_the_plane_is_cut_through_its_axis() {
+        let pull = xy();
+        let torus = |centre: [f64; 3], axis: [f64; 3]| Analytic::Torus {
+            centre: Vec3::new(centre[0], centre[1], centre[2]),
+            axis: Vec3::new(axis[0], axis[1], axis[2]),
+            major: 40.0,
+            minor: 12.0,
+        };
+        let lie = |s: Analytic| lie(Some(&s), &pull);
+        assert_eq!(
+            lie(torus([0.0, 0.0, 0.0], [0.0, 0.0, 1.0])),
+            Lie::CutThroughAxis
+        );
+        assert_eq!(
+            lie(torus([0.0, 0.0, 0.0], [0.0, 0.0, -1.0])),
+            Lie::CutThroughAxis
+        );
+        assert_eq!(lie(torus([0.0, 0.0, 5.0], [0.0, 0.0, 1.0])), Lie::Other);
+        assert_eq!(lie(torus([0.0, 0.0, 0.0], [0.0, 1.0, 1.0])), Lie::Other);
     }
 
     /// A cylinder tangent to two parallel planes on opposite sides of its axis is a full-round

@@ -28,8 +28,9 @@ pub enum Lie {
     Along,
     /// A plane square to the pull.
     Across,
-    /// A cylinder, cone or torus whose axis lies in the plane, or a sphere centred on it: the
-    /// plane cuts it through its axis or centre, so its two halves pull apart freely.
+    /// A cylinder, cone or torus whose axis lies in the plane, a torus about an axis along the
+    /// pull centred on the plane (cut along its tube's core circle), or a sphere centred on it:
+    /// the plane cuts it through its axis or centre, so its two halves pull apart freely.
     CutThroughAxis,
     /// A cylinder whose axis is square to the pull, off the plane.
     RoundAcross,
