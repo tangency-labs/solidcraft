@@ -666,7 +666,10 @@ fn rational_radius_error(points: &[crate::nurbs::math::CPoint], rounds: usize) -
     for c in points {
         let w = if c.w == NOW { 1.0 } else { c.w };
         if !(w > 0.0 && w.is_finite()) {
-            return Err(SolidError::invalid_input(OP, "the law's weights are positive"));
+            return Err(SolidError::invalid_input(
+                OP,
+                "the law's weights are positive",
+            ));
         }
         most_h = most_h.max(c.x.abs());
         most_r = most_r.max((c.x / w).abs() * (1.0 + gamma(1)));
