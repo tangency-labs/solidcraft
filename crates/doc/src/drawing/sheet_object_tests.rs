@@ -16,7 +16,7 @@ fn added_ids_go_to_their_own_kind_sorted_once() {
 #[test]
 fn every_kind_adds_to_a_list_of_its_own() {
     let mut on = OnSheet::default();
-    for (id, kind) in (1..).zip(SheetKind::ALL) {
+    for (id, kind) in (1..).zip(SheetKind::ALL.iter().copied()) {
         on.add(kind, [id]);
     }
     let lists = [
