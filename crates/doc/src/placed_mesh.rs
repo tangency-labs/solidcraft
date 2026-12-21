@@ -279,6 +279,9 @@ pub(super) enum DisplayUnit {
         mesh: Arc<OnceLock<Arc<Mesh>>>,
         plan: Arc<[OnceLock<Option<Arc<TessPlan>>>; 4]>,
         plan_mesh: Arc<[OnceLock<Option<Arc<Mesh>>>; 4]>,
+        /// The body's opposite hand, which may be made after the unit is held
+        /// ([`DisplayUnit::hand_units`]).
+        hand: Arc<OnceLock<OppositeHand>>,
     },
     /// A body's edge polylines: their own unit, since a body that keeps another's meshes
     /// ([`ModelBody::keep_meshes_of`]) draws its edges again.
@@ -300,10 +303,34 @@ impl DisplayUnit {
     /// The bytes its filled cells hold.
     pub(super) fn filled_bytes(&self) -> usize {
         match self {
-            DisplayUnit::Own { mesh, plan, plan_mesh } => filled_bytes(mesh, plan, plan_mesh),
+            DisplayUnit::Own { mesh, plan, plan_mesh, .. } => filled_bytes(mesh, plan, plan_mesh),
             DisplayUnit::Lines(lines) => lines.get().map_or(0, kernel::EdgeLines::heap_bytes),
             DisplayUnit::Placed(placed) => filled_bytes(&placed.mesh, &placed.plans, &placed.plan_meshes),
         }
+    }
+
+    /// Calls `f` with the units of the opposite hands made so far for the body or definition
+    /// whose cells these are ([`OppositeHand`]): they live as long as these cells' holders do. A
+    /// hand is made when a copy is first mirrored from the body, which may be after a holder took
+    /// this unit, so a holder takes them when the unit is looked at again.
+    pub(super) fn hand_units(&self, mut f: impl FnMut(DisplayUnit)) {
+        let cell = match self {
+            DisplayUnit::Own { hand, .. } => hand,
+            DisplayUnit::Placed(placed) => &placed.opposite_hand,
+            DisplayUnit::Lines(_) => return,
+        };
+        each_hand_unit(cell, &mut |unit| f(unit.held()));
+    }
+}
+
+/// Calls `f` with the units of the opposite hand in `cell` and of those made from it in turn: a
+/// definition's own opposite hand is that of the copies mirrored from its copies.
+fn each_hand_unit<'a>(cell: &'a OnceLock<OppositeHand>, f: &mut impl FnMut(UnitOf<'a>)) {
+    let mut hand = cell.get();
+    while let Some(h) = hand {
+        f(UnitOf::Own(&h.definition));
+        f(UnitOf::Lines(&h.definition.edge_lines));
+        hand = h.definition.opposite_hand.get();
     }
 }
 
@@ -325,7 +352,9 @@ impl UnitOf<'_> {
 
     fn held(&self) -> DisplayUnit {
         match self {
-            UnitOf::Own(b) => DisplayUnit::Own { mesh: b.mesh.clone(), plan: b.plan.clone(), plan_mesh: b.plan_mesh.clone() },
+            UnitOf::Own(b) => {
+                DisplayUnit::Own { mesh: b.mesh.clone(), plan: b.plan.clone(), plan_mesh: b.plan_mesh.clone(), hand: b.opposite_hand.clone() }
+            }
             UnitOf::Lines(lines) => DisplayUnit::Lines(Arc::clone(lines)),
             UnitOf::Placed(placed) => DisplayUnit::Placed(Arc::clone(placed)),
         }
@@ -365,13 +394,7 @@ impl ModelBody {
             f(UnitOf::Placed(p));
         }
         for cell in std::iter::once(&self.opposite_hand).chain(placed.map(|p| &p.opposite_hand)) {
-            // A definition's own opposite hand is that of the copies mirrored from its copies.
-            let mut hand = cell.get();
-            while let Some(h) = hand {
-                f(UnitOf::Own(&h.definition));
-                f(UnitOf::Lines(&h.definition.edge_lines));
-                hand = h.definition.opposite_hand.get();
-            }
+            each_hand_unit(cell, f);
         }
     }
 

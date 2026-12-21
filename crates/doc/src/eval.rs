@@ -3598,7 +3598,7 @@ struct Stored<V> {
     worth: f64,
     /// The display units of the bodies it holds ([`placed_mesh::DisplayUnit::id`]), and the
     /// bytes of them it is charged, counted in `bytes` ([`Store::charge_display`]).
-    units: Box<[usize]>,
+    units: Vec<usize>,
     display_bytes: usize,
 }
 
@@ -3717,6 +3717,29 @@ impl<V: Clone> Store<V> {
         }
     }
 
+    /// The values holding display unit `id` hold the opposite hands made for its body since
+    /// ([`placed_mesh::DisplayUnit::hand_units`]): a hand made after a value was put stays alive
+    /// with that value's bodies, and is charged to it once no other value holds it.
+    fn hold_hands(&mut self, id: usize) {
+        let Some(held) = self.units.get(&id) else { return };
+        let mut hands = Vec::new();
+        held.unit.hand_units(|unit| hands.push(unit));
+        if hands.is_empty() {
+            return;
+        }
+        for key in held.holders.clone() {
+            for unit in &hands {
+                let Some(e) = self.map.get_mut(&key) else { break };
+                let hand = self.units.entry(unit.id()).or_insert_with(|| HeldUnit { unit: unit.clone(), holders: Vec::new(), payer: None, bytes: 0 });
+                if !hand.holders.contains(&key) {
+                    hand.holders.push(key);
+                    e.units.push(unit.id());
+                    self.dirty.insert(unit.id());
+                }
+            }
+        }
+    }
+
     /// Charges the values for the display units that changed: `moved` (by id) joined or left
     /// the states the design holds (`live`), and units marked when a value was put or let go
     /// of one. A unit is charged for its filled cells (meshes, display plans, edge polylines)
@@ -3728,7 +3751,9 @@ impl<V: Clone> Store<V> {
     ///
     /// Only the units that changed are looked at, so an edit or an undo costs what it moved,
     /// not what the store holds. A unit filled while no state of the design holds it is charged
-    /// once it changes again.
+    /// once it changes again; so is an opposite hand made for a body ([`Store::hold_hands`])
+    /// after its values were put: the values holding the body take the hand when the body's
+    /// unit changes (another value holding it is put, or it leaves the design).
     fn charge_display(&mut self, live: impl Fn(usize) -> bool, moved: impl IntoIterator<Item = usize>) {
         for id in moved {
             if self.units.contains_key(&id) {
@@ -3736,9 +3761,14 @@ impl<V: Clone> Store<V> {
             }
         }
         while !self.dirty.is_empty() {
+            let dirty = std::mem::take(&mut self.dirty);
+            // The hands it takes are charged with it, or on the next pass.
+            for id in &dirty {
+                self.hold_hands(*id);
+            }
             // Per value: bytes charged on, and bytes charged off.
             let mut owed: std::collections::HashMap<u64, (usize, usize)> = std::collections::HashMap::new();
-            for id in std::mem::take(&mut self.dirty) {
+            for id in dirty {
                 let Some(h) = self.units.get_mut(&id) else { continue };
                 let bytes = if live(id) { 0 } else { h.unit.filled_bytes() };
                 let payer = (bytes > 0).then(|| h.payer.filter(|k| h.holders.contains(k)).or_else(|| h.holders.first().copied())).flatten();
@@ -40543,6 +40573,131 @@ mod cache_retention_tests {
         assert_eq!(store.map[&1].units.len(), 2, "each unit once: {:?}", store.map[&1].units);
         store.charge_display(|_| false, []);
         assert_eq!(store.bytes, 200 + mesh + lines, "the mesh once, both bodies' edge polylines");
+    }
+
+    /// The filled display units the kept results hold (read again now) that no state of `model`
+    /// holds and that their store charges to none: (store, key, unit, bytes).
+    fn uncharged_units(model: &Model) -> std::collections::BTreeSet<(&'static str, u64, usize, usize)> {
+        let live: std::collections::HashSet<usize> = model.results.iter().flat_map(|r| r.state.display_units()).map(|u| u.id()).collect();
+        let cache = model.cache.lock().unwrap();
+        let mut out = std::collections::BTreeSet::new();
+        let mut look = |store: &'static str, key: u64, units: Vec<placed_mesh::DisplayUnit>, charged: &std::collections::HashMap<usize, HeldUnit>| {
+            for u in units {
+                let bytes = u.filled_bytes();
+                if bytes > 0 && !live.contains(&u.id()) && !charged.get(&u.id()).is_some_and(|h| h.payer.is_some() && h.bytes > 0) {
+                    out.insert((store, key, u.id(), bytes));
+                }
+            }
+        };
+        for (k, s) in &cache.states.map {
+            look("states", *k, s.value.state.display_units(), &cache.states.units);
+        }
+        for (k, s) in &cache.changes.map {
+            look("changes", *k, s.value.state.display_units(), &cache.changes.units);
+        }
+        out
+    }
+
+    /// A body's opposite hand is made when a copy is first mirrored from it, after the result
+    /// holding the body may already be kept. That result keeps the hand's mesh alive with the
+    /// body, so once the results holding the copy go and the body leaves the design, it pays for
+    /// that mesh too.
+    #[test]
+    fn a_result_kept_before_its_bodys_opposite_hand_pays_for_it_once_the_copies_go() {
+        let mut doc = Document::new("hands");
+        let block = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: crate::point_expr(Vec3::new(10.0, 0.0, 0.0)),
+                    length: "30".into(),
+                    width: "30".into(),
+                    height: "10".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                None,
+            )
+            .unwrap();
+        doc.feature_mut(block).unwrap().body_names = vec!["Block".into()];
+        let part = doc.add_component(Some("Source"), 0).unwrap();
+        doc.feature_mut(block).unwrap().component = part;
+        let occurrence = doc.occurrences.iter().find(|o| o.component == part).unwrap().id;
+        let mut model = Model::new();
+        // What the window does: evaluate, draw the design and its placed parts, then charge.
+        let shown = |model: &mut Model, doc: &Document| {
+            model.evaluate(doc);
+            assert!(model.results.iter().all(|r| r.error.is_none()), "{:?}", model.results);
+            let state = model.state();
+            let world = world_state(doc, &state).unwrap();
+            for b in state.bodies.iter().chain(world.bodies.iter()) {
+                let _ = b.mesh();
+            }
+            model.release_left();
+        };
+        // The block's result is kept, and charged, before any copy is mirrored from it.
+        shown(&mut model, &doc);
+        doc.add_feature(
+            FeatureKind::Mirror {
+                features: Vec::new(),
+                plane: PlaneRef::Origin { name: "YZ".into() },
+                bodies: vec!["Block".into()],
+                combine: false,
+                placements: vec![vec![occurrence]],
+            },
+            None,
+        )
+        .unwrap();
+        shown(&mut model, &doc);
+        let hand = {
+            let state = model.state();
+            let copy = state.bodies.iter().find_map(|b| b.mirrored_mesh.clone()).expect("the copy is drawn from the block's opposite hand");
+            copy.definition_id()
+        };
+        assert!(
+            units_of(&model.state().bodies[0]).iter().any(|u| u.id() == hand && u.filled_bytes() > 0),
+            "drawing the copy meshed the block's opposite hand"
+        );
+        // A new size moves the design off the block and its hand.
+        let FeatureKind::Box { length, .. } = &mut doc.feature_mut(block).unwrap().kind else { panic!("box") };
+        *length = "35".into();
+        shown(&mut model, &doc);
+        // The results holding the copy go (the budgets would drop them first): the block's own
+        // results are left keeping the hand's mesh alive.
+        {
+            let mut c = model.cache.lock().unwrap();
+            let states: Vec<u64> =
+                c.states.map.iter().filter(|(_, s)| s.value.state.bodies.iter().any(|b| b.mirrored_mesh.is_some())).map(|(k, _)| *k).collect();
+            let changes: Vec<u64> = c
+                .changes
+                .map
+                .iter()
+                .filter(|(_, s)| {
+                    let mut any = false;
+                    s.value.state.each_body(|b| any |= b.mirrored_mesh.is_some());
+                    any
+                })
+                .map(|(k, _)| *k)
+                .collect();
+            assert!(!states.is_empty(), "the mirror's whole results are kept");
+            states.into_iter().for_each(|k| drop(c.states.remove(k)));
+            changes.into_iter().for_each(|k| drop(c.changes.remove(k)));
+            let holds_hand = |b: &ModelBody| {
+                let mut ids = Vec::new();
+                b.display_unit_ids(|id| ids.push(id));
+                ids.contains(&hand)
+            };
+            assert!(
+                c.states.map.values().any(|s| s.value.state.bodies.iter().any(holds_hand)),
+                "a result kept before the mirror still holds the block"
+            );
+        }
+        model.release_left();
+        let uncharged = uncharged_units(&model);
+        assert!(uncharged.is_empty(), "meshes kept alive by the cache alone and charged to none (hand {hand}): {uncharged:?}");
+        let c = model.cache.lock().unwrap();
+        assert_eq!(c.states.map.values().map(|e| e.bytes).sum::<usize>(), c.states.bytes);
+        assert_eq!(c.changes.map.values().map(|e| e.bytes).sum::<usize>(), c.changes.bytes);
     }
 }
 
