@@ -49,6 +49,7 @@ fn filled(b: &Bridge) -> f64 {
         face: Contour::Flat,
         second_face: None,
         depth: None,
+        run_out: None,
     };
     let f = fill(&Kernel::default(), &channel, &options).unwrap();
     f.region.signed_area().unwrap().value

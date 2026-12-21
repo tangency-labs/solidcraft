@@ -78,6 +78,13 @@ pub struct RouteAnchorParam {
     /// spans can slide. Read only for a route with `lengths`. Default: tied.
     #[serde(default)]
     pub slides: bool,
+    /// A flat cable's face normal at this anchor, as a world direction where the anchor's point
+    /// is read, any length above 0 and not along the route there. It turns with the part. Read
+    /// only on a saved route with a ribbon `section`: the ribbon's face looks this way here, and
+    /// twists evenly to the next anchor that holds it. Default: held elsewhere (a rounded corner
+    /// without one lies flat around its bend).
+    #[serde(default)]
+    pub normal: Option<[f64; 3]>,
 }
 
 /// A planar wall the cable leans on, anchored to a part.
@@ -111,11 +118,14 @@ fn wall_occurrence_and_plane(schema: &mut Schema) {
     require(schema, "normal");
 }
 
-/// Check a cable, hose or wire route along a motion, on a copy: the design is not changed.
+/// The motion inputs that cannot accompany a single sample in the current pose.
+pub(crate) const MOTION_KEYS: [&str; 6] = ["study", "joint", "from", "to", "index", "samples"];
+
+/// Check a cable, hose or wire route in its current pose or along a motion, without changing the design.
 /// The route is either `anchors` given here, or a saved `route` by id or name — exactly one
 /// of the two.
 #[derive(Debug, Deserialize, JsonSchema)]
-#[schemars(deny_unknown_fields, transform = anchors_or_route)]
+#[schemars(deny_unknown_fields, transform = route_and_sampling)]
 pub struct RouteCheckParams {
     /// The route's anchors, in order along it: 2 to 64. Give these, or a saved `route` —
     /// not both, and not neither.
@@ -158,7 +168,9 @@ pub struct RouteCheckParams {
     /// the route's `lengths` and an `od`, and cannot be given with `against` (call twice to
     /// compare the sketch clearance with the solved cable's overlap). Poses the motion never
     /// reached, shapes that did not solve and bodies that did not build are reported as not
-    /// checked, never as clear. Leave `solved_against` out to skip the check.
+    /// checked, never as clear. Every body under the parts listed is checked, up to 256 bodies
+    /// in all; a body whose exact box stays apart from the cable's at a pose is cleared without
+    /// a kernel query. Leave `solved_against` out to skip the check.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "Vec<PartRef>")]
     pub solved_against: Option<Vec<PartRef>>,
@@ -175,17 +187,31 @@ pub struct RouteCheckParams {
     /// lengths takes at every pose and reports its bends (`shape`). A saved route uses its own.
     #[serde(default)]
     pub lengths: Option<Vec<f64>>,
+    /// Take one sample where the parts are placed, ignoring uncaptured moves and exploded views.
+    /// Leave out `study`, `joint`, `from`, `to`, `index` and `samples`. Otherwise give a study
+    /// or a joint with both endpoints.
+    #[serde(default)]
+    pub current_pose: bool,
     #[serde(flatten)]
     pub motion: TraceMotionParams,
 }
 
-fn anchors_or_route(schema: &mut Schema) {
+fn route_and_sampling(schema: &mut Schema) {
     // `anchors: null` is treated as omitted for compatibility with existing callers.
     schema.insert(
         "oneOf".into(),
         json!([
             {"required": ["anchors"], "properties": {"anchors": {"type": "array"}}},
             {"required": ["route"]}
+        ]),
+    );
+    let motion = MOTION_KEYS.map(|key| json!({"required": [key]}));
+    schema.insert(
+        "anyOf".into(),
+        json!([
+            {"required": ["current_pose"], "properties": {"current_pose": {"enum": [true]}}, "not": {"anyOf": motion}},
+            {"required": ["study"], "properties": {"current_pose": {"enum": [false]}}, "not": {"required": ["joint"]}},
+            {"required": ["joint", "from", "to"], "properties": {"current_pose": {"enum": [false]}}, "not": {"required": ["study"]}}
         ]),
     );
 }
@@ -372,7 +398,7 @@ pub struct RouteClearance {
 pub struct RouteChecked {
     /// How many anchors the route lists.
     pub anchors: usize,
-    /// How many samples were taken.
+    /// How many samples were taken. One for `current_pose`, at sample 0.
     pub samples: usize,
     /// The straight polyline's length through the anchors at every sample, in mm: the anchors'
     /// reach, not the cable along its bends (`routed_mm` is that). `length`, `worst`,
@@ -423,9 +449,82 @@ pub struct RouteChecked {
     /// reported as not checked, never as clear.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub solved_interference: Option<RouteSolvedInterference>,
+    /// With a saved route whose `section` is a ribbon: how the flat cable lies along the route
+    /// as laid along its anchors at every pose the motion reached: each rounded corner's bend
+    /// (edgewise or over its face) and the twist between the anchors that hold its face.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ribbon: Option<RouteRibbon>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// A flat cable along its route over the motion. Its face is held at the anchors with a
+/// `normal`, and at each rounded corner along the whole bend (flat around it without a normal);
+/// between those it twists evenly, the shorter way round.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteRibbon {
+    /// The ribbon's width, mm.
+    pub width_mm: f64,
+    /// The ribbon's thickness, mm.
+    pub thickness_mm: f64,
+    /// Each rounded corner's bend, at the pose it leans most from a flat bend.
+    pub bends: Vec<RouteRibbonBend>,
+    /// The twist between each two neighbouring anchors that hold the face, at the pose it
+    /// twists fastest.
+    pub twists: Vec<RouteRibbonTwist>,
+    /// Whether any corner bends the ribbon edgewise at any pose laid.
+    pub edgewise: bool,
+    /// The fastest twist anywhere at any pose laid, degrees a mm, or `null`: no pose was laid.
+    pub max_deg_per_mm: Option<f64>,
+    /// The poses where the ribbon could not be laid, with why: not checked, never clear.
+    pub unlaid: Vec<RouteRibbonUnlaid>,
+}
+
+/// How one rounded corner bends a flat cable.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteRibbonBend {
+    /// The corner's anchor (0 first).
+    pub anchor: usize,
+    /// The bend's radius, mm.
+    pub radius_mm: f64,
+    /// How far the ribbon's face leans from a flat bend, degrees: 0 bends it over its face (about
+    /// its width), 90 wholly in its own plane.
+    pub edgewise_deg: f64,
+    /// Whether the bend is edgewise: the face leans more than 1 degree from a flat bend, which a
+    /// flat cable takes only by creasing.
+    pub edgewise: bool,
+    /// Whether the radius is under half the ribbon's thickness, which folds it.
+    pub folds: bool,
+    /// The pose where it leans most.
+    pub at_sample: usize,
+}
+
+/// A flat cable's twist between two anchors that hold its face.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteRibbonTwist {
+    /// The anchor it twists from (0 first).
+    pub from_anchor: usize,
+    /// The anchor it twists to.
+    pub to_anchor: usize,
+    /// The twist, degrees, right hand about the direction of travel (from the first anchor to the
+    /// last), in (-180, 180].
+    pub twist_deg: f64,
+    /// The ribbon's length between them, mm.
+    pub length_mm: f64,
+    /// The twist over that length, degrees a mm, unsigned.
+    pub deg_per_mm: f64,
+    /// The pose where it twists fastest.
+    pub at_sample: usize,
+}
+
+/// A pose where a flat cable could not be laid along its route.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct RouteRibbonUnlaid {
+    /// The pose.
+    pub sample: usize,
+    /// Why.
+    pub reason: String,
 }
 
 /// The shape a cable of set lengths takes along the motion: the curve of least bending through

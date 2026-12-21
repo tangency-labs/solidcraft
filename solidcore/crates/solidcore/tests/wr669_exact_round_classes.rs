@@ -845,3 +845,38 @@ fn a_round_on_a_short_rib_s_cone_reads_back_from_its_record() {
         assert_eq!(rounds, 2, "{sweep} degrees");
     }
 }
+
+/// The r3 boss's r1 concave foot has a circular spine of radius 4. An inward
+/// wall of 3 consumes the cylindrical support, but the foot's ball grows to r4:
+/// its exact parallel surface still exists. At 3.25 the same holds past collapse.
+/// At 2.75 the support survives and the round keeps its definition.
+#[test]
+fn an_analytic_round_offsets_when_its_support_collapses() {
+    use solidcore::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
+    let (k, b) = plate_and_boss_body(true);
+    let (f, _) = exact_rounds(&b)
+        .into_iter()
+        .find(|(_, c)| *c == ExactClass::Circle)
+        .unwrap();
+    let s = face::surface(&b, f).unwrap().unwrap();
+    let dom = s.natural_uv_domain_with_nurb(&k).unwrap();
+    // The material's outward normal at a concave foot points towards its ball.
+    for wall in [2.75, 3.0, 3.25] {
+        let d = -wall;
+        let off = create_offset_surface(&k, s, d).unwrap();
+        assert_eq!(off.procedural_blend().is_some(), wall < 3.0);
+        for i in 1..8 {
+            for j in 1..8 {
+                let uv = dom.evaluate(f64::from(i) / 8.0, f64::from(j) / 8.0);
+                let e = s.evaluate(&k, uv, 1, 1, EvaluateFlags::default()).unwrap();
+                let n = e[1][0].cross(e[0][1]).unitize().unwrap();
+                let want = e[0][0] + n * d;
+                let got = off.evaluate_point(&k, uv).unwrap();
+                assert!(
+                    got.distance(want) < 1e-11,
+                    "wall {wall}: {got:?} != {want:?}"
+                );
+            }
+        }
+    }
+}

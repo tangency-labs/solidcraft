@@ -4,11 +4,13 @@
   <description>Settings an organization sets for the people who use SolidCraft on its computers.</description>
   <resources>
     <stringTable>
+      <string id="Recommended">Recommended defaults (users can change)</string>
       <string id="SolidCraft">SolidCraft</string>
       <string id="SUPPORTED_SolidCraft_0_44">SolidCraft 0.44 or later</string>
       <string id="SUPPORTED_SolidCraft_0_46">SolidCraft 0.46 or later</string>
       <string id="SUPPORTED_SolidCraft_0_51">SolidCraft 0.51 or later</string>
       <string id="SUPPORTED_SolidCraft_0_54">SolidCraft 0.54 or later</string>
+      <string id="SUPPORTED_SolidCraft_0_70">SolidCraft 0.70 or later</string>
       <string id="CheckForUpdates">Check for updates</string>
       <string id="CheckForUpdates_Explain">Controls whether SolidCraft asks GitHub for the latest release at start and once a day.
 
@@ -55,6 +57,13 @@ Enabled: new designs start in the units chosen here, and people cannot change th
 Disabled or Not configured: each person chooses in Preferences.
 
 In Preferences the setting shows as set by the organization. The person's own choice is kept and comes back when the policy is removed. The change applies the next time SolidCraft starts.</string>
+      <string id="RecommendedDefaultUnits_Explain">The units a new design starts in (Preferences, Design, Units of new designs). Designs that already exist keep their own units.
+
+Enabled: the value chosen here is the starting value. People can still change it in Preferences, and a choice someone has saved comes before this recommendation.
+
+Disabled or Not configured: SolidCraft's own default applies.
+
+The change applies the next time SolidCraft starts.</string>
       <string id="DefaultUnits_mm">Millimeters (mm)</string>
       <string id="DefaultUnits_cm">Centimeters (cm)</string>
       <string id="DefaultUnits_m">Meters (m)</string>
@@ -68,6 +77,13 @@ Enabled: SolidCraft shows its interface in this language, and people cannot chan
 Disabled or Not configured: each person chooses in Preferences.
 
 In Preferences the setting shows as set by the organization. The person's own choice is kept and comes back when the policy is removed. The change applies the next time SolidCraft starts.</string>
+      <string id="RecommendedLanguage_Explain">The language of SolidCraft's interface (Preferences, General, Language).
+
+Enabled: the value chosen here is the starting value. People can still change it in Preferences, and a choice someone has saved comes before this recommendation.
+
+Disabled or Not configured: SolidCraft's own default applies.
+
+The change applies the next time SolidCraft starts.</string>
       <string id="ReopenDesigns">Reopen designs at start</string>
       <string id="ReopenDesigns_Explain">Whether SolidCraft reopens the designs that were open when it was last closed (Preferences, General, Saving).
 
@@ -78,6 +94,13 @@ Disabled: SolidCraft starts without reopening them, for example on computers sev
 Not configured: each person chooses in Preferences.
 
 In Preferences the setting shows as set by the organization. The person's own choice is kept and comes back when the policy is removed. The change applies the next time SolidCraft starts.</string>
+      <string id="RecommendedReopenDesigns_Explain">Whether SolidCraft reopens the designs that were open when it was last closed (Preferences, General, Saving).
+
+Enabled: the value chosen here is the starting value. People can still change it in Preferences, and a choice someone has saved comes before this recommendation.
+
+Disabled or Not configured: SolidCraft's own default applies.
+
+The change applies the next time SolidCraft starts.</string>
       <string id="ShowDiscordButton">Show the Discord button</string>
       <string id="ShowDiscordButton_Explain">Whether the application bar shows the button that opens SolidCraft's Discord community (Preferences, General, Community). The Help menu keeps the link.
 
@@ -88,6 +111,13 @@ Disabled: the button is hidden.
 Not configured: each person chooses in Preferences.
 
 In Preferences the setting shows as set by the organization. The person's own choice is kept and comes back when the policy is removed. The change applies the next time SolidCraft starts.</string>
+      <string id="RecommendedShowDiscordButton_Explain">Whether the application bar shows the button that opens SolidCraft's Discord community (Preferences, General, Community). The Help menu keeps the link.
+
+Enabled: the value chosen here is the starting value. People can still change it in Preferences, and a choice someone has saved comes before this recommendation.
+
+Disabled or Not configured: SolidCraft's own default applies.
+
+The change applies the next time SolidCraft starts.</string>
       <string id="ShowDonateButton">Show the Donate button</string>
       <string id="ShowDonateButton_Explain">Whether the application bar shows the button that opens SolidCraft's donation page (Preferences, General, Community). The Help menu keeps the link.
 
@@ -98,6 +128,13 @@ Disabled: the button is hidden.
 Not configured: each person chooses in Preferences.
 
 In Preferences the setting shows as set by the organization. The person's own choice is kept and comes back when the policy is removed. The change applies the next time SolidCraft starts.</string>
+      <string id="RecommendedShowDonateButton_Explain">Whether the application bar shows the button that opens SolidCraft's donation page (Preferences, General, Community). The Help menu keeps the link.
+
+Enabled: the value chosen here is the starting value. People can still change it in Preferences, and a choice someone has saved comes before this recommendation.
+
+Disabled or Not configured: SolidCraft's own default applies.
+
+The change applies the next time SolidCraft starts.</string>
       <string id="AgentControl">Let AI agents connect</string>
       <string id="AgentControl_Explain">Whether AI agents may connect to SolidCraft through its control channel (MCP), which listens on a port of this computer only (Preferences, Assistant, Let AI agents connect).
 
@@ -161,6 +198,8 @@ Disabled: SolidCraft adds itself to no AI app and takes out the entries it added
 Not configured: each person chooses in Preferences.
 
 In Preferences the setting shows as set by the organization. The person's own choice is kept and comes back when the policy is removed. The change applies the next time SolidCraft starts.</string>
+      <string id="UpdateMaxVersion">Newest approved update</string>
+      <string id="UpdateMaxVersion_Explain">The newest semantic version we allow SolidCraft to offer or install. Invalid text counts as not set.</string>
       <string id="UpdateFeedUrl">Update feed</string>
       <string id="UpdateFeedUrl_Explain">An https address that SolidCraft asks for the latest release instead of GitHub, for networks that cannot reach api.github.com or organizations that host the packages they approve.
 
@@ -181,6 +220,13 @@ If the file is missing or is not a theme file, the last theme that loaded stays 
 Disabled or Not configured: each person chooses in Preferences.
 
 In Preferences the setting shows as set by the organization. The person's own choice is kept and comes back when the policy is removed. The change applies the next time SolidCraft starts.</string>
+      <string id="RecommendedThemeFile_Explain">A SolidCraft theme file (.json) that sets the starting colours, for example your organization's colours (Preferences, Interface, Theme, Follow a theme file).
+
+Enabled: the value chosen here is the starting value. People can still change it in Preferences, and a choice someone has saved comes before this recommendation.
+
+Disabled or Not configured: SolidCraft's own default applies.
+
+The change applies the next time SolidCraft starts.</string>
       <string id="AllowCrashReports">Allow crash reports</string>
       <string id="AllowCrashReports_Explain">When SolidCraft crashes or hits an internal error, it writes a crash report in its crashes folder on this computer. A report often holds the design and the commands that led to the error. Reports are never sent anywhere unless a person sends one with Report a problem.
 
@@ -223,6 +269,13 @@ Disabled: hidden edges are left out.
 Not configured: each person chooses in the export dialog.
 
 In the export dialog the choice shows as set by the organization. The person's own choice is kept and comes back when the policy is removed. The change applies the next time SolidCraft starts.</string>
+      <string id="RecommendedDxfDashedHiddenLines_Explain">Whether File, Export Current View as DXF writes the edges hidden behind the model as dashed lines.
+
+Enabled: the value chosen here is the starting value. People can still change it in Preferences, and a choice someone has saved comes before this recommendation.
+
+Disabled or Not configured: SolidCraft's own default applies.
+
+The change applies the next time SolidCraft starts.</string>
       <string id="RibbonLabels">Show labels on the toolbar</string>
       <string id="RibbonLabels_Explain">Whether the toolbar shows a label under each button or icons only (Preferences, Layout, Window, Toolbar).
 
@@ -233,6 +286,13 @@ Disabled: the toolbar shows icons only.
 Not configured: each person chooses in Preferences.
 
 In Preferences the setting shows as set by the organization. The person's own choice is kept and comes back when the policy is removed. The change applies the next time SolidCraft starts.</string>
+      <string id="RecommendedRibbonLabels_Explain">Whether the toolbar shows a label under each button or icons only (Preferences, Layout, Window, Toolbar).
+
+Enabled: the value chosen here is the starting value. People can still change it in Preferences, and a choice someone has saved comes before this recommendation.
+
+Disabled or Not configured: SolidCraft's own default applies.
+
+The change applies the next time SolidCraft starts.</string>
       <string id="StatusBar">Show the status bar</string>
       <string id="StatusBar_Explain">Whether the status bar shows along the bottom of the window (Preferences, Layout, Window, Status bar).
 
@@ -243,6 +303,13 @@ Disabled: the status bar is hidden.
 Not configured: each person chooses in Preferences.
 
 In Preferences the setting shows as set by the organization. The person's own choice is kept and comes back when the policy is removed. The change applies the next time SolidCraft starts.</string>
+      <string id="RecommendedStatusBar_Explain">Whether the status bar shows along the bottom of the window (Preferences, Layout, Window, Status bar).
+
+Enabled: the value chosen here is the starting value. People can still change it in Preferences, and a choice someone has saved comes before this recommendation.
+
+Disabled or Not configured: SolidCraft's own default applies.
+
+The change applies the next time SolidCraft starts.</string>
       <string id="MeshExportFormat">Mesh export format</string>
       <string id="MeshExportFormat_Explain">The format File, Save As Mesh writes, and the format a design is sent to a slicer in.
 
@@ -251,6 +318,13 @@ Enabled: every mesh is saved in the format chosen here, and people cannot change
 Disabled or Not configured: each person chooses in the Save As Mesh dialog.
 
 In the Save As Mesh dialog the setting shows as set by the organization. The person's own choice is kept and comes back when the policy is removed. The change applies the next time SolidCraft starts.</string>
+      <string id="RecommendedMeshExportFormat_Explain">The format File, Save As Mesh writes, and the format a design is sent to a slicer in.
+
+Enabled: the value chosen here is the starting value. People can still change it in Preferences, and a choice someone has saved comes before this recommendation.
+
+Disabled or Not configured: SolidCraft's own default applies.
+
+The change applies the next time SolidCraft starts.</string>
       <string id="MeshExportFormat_stl">STL</string>
       <string id="MeshExportFormat_3mf">3MF</string>
       <string id="MeshExportFormat_3mf_tagged">3MF with face tags</string>
@@ -262,6 +336,13 @@ Enabled: every mesh is saved at the quality chosen here, and people cannot chang
 Disabled or Not configured: each person chooses in the Save As Mesh dialog.
 
 In the Save As Mesh dialog the setting shows as set by the organization. The person's own choice is kept and comes back when the policy is removed. The change applies the next time SolidCraft starts.</string>
+      <string id="RecommendedMeshExportQuality_Explain">How closely a mesh saved with File, Save As Mesh follows curved faces.
+
+Enabled: the value chosen here is the starting value. People can still change it in Preferences, and a choice someone has saved comes before this recommendation.
+
+Disabled or Not configured: SolidCraft's own default applies.
+
+The change applies the next time SolidCraft starts.</string>
       <string id="MeshExportQuality_standard">Standard</string>
       <string id="MeshExportQuality_fine">Fine</string>
       <string id="MeshExportQuality_finest">Finest</string>
@@ -273,6 +354,13 @@ Enabled: saves from the window use the choice made here, and people cannot chang
 Disabled or Not configured: each person chooses in Preferences, General, Files.
 
 In Preferences the setting shows as set by the organization. The person's own choice is kept and comes back when the policy is removed. The change applies the next time SolidCraft starts.</string>
+      <string id="RecommendedSavedModelCompression_Explain">How hard a save compresses the saved model, the part of a design file that lets it open without rebuilding. A design opens the same at every choice; only the file's size and the time a save takes change.
+
+Enabled: the value chosen here is the starting value. People can still change it in Preferences, and a choice someone has saved comes before this recommendation.
+
+Disabled or Not configured: SolidCraft's own default applies.
+
+The change applies the next time SolidCraft starts.</string>
       <string id="SavedModelCompression_fastest">Fastest</string>
       <string id="SavedModelCompression_balanced">Balanced</string>
       <string id="SavedModelCompression_smallest">Smallest</string>
@@ -284,6 +372,13 @@ Enabled: every export uses the zero point chosen here, and people cannot change 
 Disabled or Not configured: each person chooses in the export dialog.
 
 In the export dialog the setting shows as set by the organization. The person's own choice is kept and comes back when the policy is removed. The change applies the next time SolidCraft starts.</string>
+      <string id="RecommendedDxfOrigin_Explain">Where File, Export Current View as DXF puts the drawing's 0,0: the point the camera looks at, or the model's origin as seen from the camera.
+
+Enabled: the value chosen here is the starting value. People can still change it in Preferences, and a choice someone has saved comes before this recommendation.
+
+Disabled or Not configured: SolidCraft's own default applies.
+
+The change applies the next time SolidCraft starts.</string>
       <string id="DxfOrigin_target">Camera target</string>
       <string id="DxfOrigin_origin">Model origin</string>
       <string id="Layout">Workspace layout</string>
@@ -294,6 +389,13 @@ Enabled: the workspace uses the layout chosen here, and people cannot change it.
 Disabled or Not configured: each person chooses in Preferences.
 
 In Preferences the setting shows as set by the organization. The person's own choice is kept and comes back when the policy is removed. The change applies the next time SolidCraft starts.</string>
+      <string id="RecommendedLayout_Explain">Whether the panels float over the model or are docked around it (Preferences, Layout, Window, Panel style).
+
+Enabled: the value chosen here is the starting value. People can still change it in Preferences, and a choice someone has saved comes before this recommendation.
+
+Disabled or Not configured: SolidCraft's own default applies.
+
+The change applies the next time SolidCraft starts.</string>
       <string id="Layout_floating">Floating</string>
       <string id="Layout_compact">Compact</string>
       <string id="Slicer">Slicer</string>
@@ -304,6 +406,13 @@ Enabled: Send to Slicer uses the slicer chosen here, and people cannot choose an
 Disabled or Not configured: each person chooses in the Send to Slicer dialog.
 
 In the Send to Slicer dialog the setting shows as set by the organization. The person's own choice is kept and comes back when the policy is removed. The change applies the next time SolidCraft starts.</string>
+      <string id="RecommendedSlicer_Explain">The slicer File, Send to Slicer sends a design to.
+
+Enabled: the value chosen here is the starting value. People can still change it in Preferences, and a choice someone has saved comes before this recommendation.
+
+Disabled or Not configured: SolidCraft's own default applies.
+
+The change applies the next time SolidCraft starts.</string>
       <string id="Slicer_prusa">PrusaSlicer</string>
       <string id="Slicer_bambu">Bambu Studio</string>
       <string id="Slicer_orca">OrcaSlicer</string>
@@ -327,6 +436,13 @@ Enabled: SolidCraft uses the theme chosen here, and people cannot choose, import
 Disabled or Not configured: each person chooses.
 
 In Preferences the setting shows as set by the organization. The person's own choice is kept and comes back when the policy is removed. The change applies the next time SolidCraft starts.</string>
+      <string id="RecommendedTheme_Explain">The colour theme of the interface (Preferences, Appearance, Theme).
+
+Enabled: the value chosen here is the starting value. People can still change it in Preferences, and a choice someone has saved comes before this recommendation.
+
+Disabled or Not configured: SolidCraft's own default applies.
+
+The change applies the next time SolidCraft starts.</string>
       <string id="Theme_dark">Dark</string>
       <string id="Theme_light">Light</string>
       <string id="InterfaceFont">Interface font</string>
@@ -337,6 +453,13 @@ Enabled: SolidCraft draws its interface in this font family, and people cannot c
 Disabled or Not configured: each person chooses in Preferences.
 
 In Preferences the setting shows as set by the organization. The person's own choice is kept and comes back when the policy is removed. The change applies the next time SolidCraft starts.</string>
+      <string id="RecommendedInterfaceFont_Explain">The font of SolidCraft's interface (Preferences, Appearance, Font).
+
+Enabled: the value chosen here is the starting value. People can still change it in Preferences, and a choice someone has saved comes before this recommendation.
+
+Disabled or Not configured: SolidCraft's own default applies.
+
+The change applies the next time SolidCraft starts.</string>
       <string id="DxfTolerance">Curve tolerance of DXF view exports</string>
       <string id="DxfTolerance_Explain">How far, in millimetres, the straight segments File, Export Current View as DXF writes for a curve may stray from it. A smaller tolerance gives finer curves and takes more time and memory.
 
@@ -345,6 +468,13 @@ Enabled: every export uses this tolerance, and people cannot change it. Enter a 
 Disabled or Not configured: each person chooses in the export dialog.
 
 In the export dialog the setting shows as set by the organization. The person's own choice is kept and comes back when the policy is removed. The change applies the next time SolidCraft starts.</string>
+      <string id="RecommendedDxfTolerance_Explain">How far, in millimetres, the straight segments File, Export Current View as DXF writes for a curve may stray from it. A smaller tolerance gives finer curves and takes more time and memory.
+
+Enabled: the value chosen here is the starting value. People can still change it in Preferences, and a choice someone has saved comes before this recommendation.
+
+Disabled or Not configured: SolidCraft's own default applies.
+
+The change applies the next time SolidCraft starts.</string>
       <string id="Theme_1-bit-dark">1-bit Dark</string>
       <string id="Theme_1-bit">1-bit</string>
       <string id="Theme_akari">Akari</string>
@@ -416,6 +546,11 @@ The change applies the next time SolidCraft starts.</string>
       <presentation id="UpdateFeedUrl">
         <textBox refId="UpdateFeedUrl">
           <label>Update feed address:</label>
+        </textBox>
+      </presentation>
+      <presentation id="UpdateMaxVersion">
+        <textBox refId="UpdateMaxVersion">
+          <label>Newest approved version:</label>
         </textBox>
       </presentation>
       <presentation id="ThemeFile">
