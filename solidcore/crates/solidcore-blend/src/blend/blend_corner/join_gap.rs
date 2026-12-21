@@ -191,6 +191,17 @@ fn up(x: f64, n: usize) -> f64 {
     x * (1.0 + gamma(n))
 }
 
+/// `x` rounded down past `n` roundings, for a non-negative `x`.
+fn down(x: f64, n: usize) -> f64 {
+    x * (1.0 - gamma(n))
+}
+
+/// At least `num / den^2`, for a non-negative `num` and a positive `den`: the square rounded
+/// down (its own rounding and this one), so the quotient, rounded up, is not shrunk by it.
+fn over_square(num: f64, den: f64) -> f64 {
+    up(num / down(den * den, 2), 1)
+}
+
 /// At least the curvature of a rail offset `reach` in the plane from an edge whose
 /// curvature is at most `curvature`: `curvature / (1 - reach curvature)`, rounded up. `None`
 /// where `reach curvature >= 1` (the offset may fold: no bound), or for a non-finite or
@@ -408,7 +419,7 @@ fn spline_curvature(
         most = most.max(up(r.length(), 5) + e);
     }
     let far = if at_start { hi } else { lo };
-    Ok(Some((up(most / up(lead * lead, 1), 1), far)))
+    Ok(Some((over_square(most, lead), far)))
 }
 
 /// The edge `curve`'s [`EdgeBend`] next to its end at `param` (`at_start`: its interval's
@@ -430,7 +441,7 @@ fn edge_bend(
             if !above(small, EFF_ZERO) {
                 return Ok(None);
             }
-            (up(big / up(small * small, 1), 1), other)
+            (over_square(big, small), other)
         }
         CurveKind::BSpline(c) => {
             let Some((curvature, end)) = spline_curvature(c, param, at_start, tangent)? else {
@@ -806,6 +817,23 @@ mod tests {
 
     fn close(got: f64, want: f64) -> bool {
         (got - want).abs() <= 1e-14 * want.abs()
+    }
+
+    #[test]
+    fn a_bound_over_a_square_is_above_the_rounded_quotient() {
+        // Rounding the square up before dividing, then the quotient up, gave back about the
+        // rounded quotient itself, at times below num / den^2 (#35678): it fails each of these.
+        // The bound must clear the rounded quotient by more than its rounding.
+        for (num, den) in [(1.0, 3.0), (2.0, 0.1), (5.0, 7.0), (0.3, 1e-3), (1e3, 0.7), (1.0, 1.0), (65.16278134254907, 78.87444788003997)] {
+            let quotient = num / (den * den);
+            let bound = over_square(num, den);
+            assert!(bound >= quotient * (1.0 + f64::EPSILON), "{num} / {den}^2: {bound} vs {quotient}");
+            assert!(bound <= quotient * (1.0 + 8.0 * f64::EPSILON), "{num} / {den}^2: {bound} vs {quotient}");
+        }
+        for x in [1.0, 0.1, 3.0, 1e-300, 1e300] {
+            assert!(down(x, 2) < x);
+        }
+        assert_eq!(over_square(0.0, 2.0), 0.0);
     }
 
     // These check that the code computes the formulas of the module docs, rounded up: the
