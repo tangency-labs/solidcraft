@@ -1000,7 +1000,7 @@ fn a_held_mating_body_whose_kernel_refuses_the_scan_is_a_refusal_not_no_wall() {
     let (report, _) = report_of(&doc, fid);
     let src = &report.sources[0];
     let q = WallQuery { points: vec![[0.0, 30.0], [50.0, 30.0]], lines: Vec::new(), ..src.query.clone() };
-    let held = kernel::Body::held(std::sync::Arc::new(Loopback(src.body.record().clone())));
+    let held = kernel::Body::held(std::sync::Arc::new(Loopback(src.body.try_record().unwrap().clone())));
     assert!(copy_of(&held).is_none(), "a held body was copied out as a record");
     for copy in [false, true] {
         let e = scan_wall(&held, &q, copy).unwrap_err().to_string();
