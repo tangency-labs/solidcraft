@@ -1296,6 +1296,8 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
 fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
     let Document {
         load_warnings: _,
+        // Which parts the built beads touch: read from the beads, never an input.
+        weld_touches: _,
         body_name_log: _,
         newer_file: _,
         render,
@@ -1382,6 +1384,8 @@ fn same_geometry_inputs(a: &Document, b: &Document) -> bool {
         // Weld graphics and their sequence do not feed feature evaluation.
         weld_sequence: _,
         welds: _,
+        weld_bodies: _,
+        weld_symbol_look: _,
         weld_execution_class: _,
         bend_notes: _,
         // The names of deleted features only label error messages.
