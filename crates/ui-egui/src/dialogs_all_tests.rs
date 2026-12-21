@@ -4573,6 +4573,49 @@ fn coil_keeps_face_placement_until_the_user_picks_an_axis() {
     assert_eq!(apply_commands(&h.app, &d).unwrap()[0].1["base"], pt(origin));
 }
 
+/// The owner's hand test (#33676): two clicks in the view, From on the Nozzle's top face (inside
+/// Extruder inside Toolhead) and To on the loose body's top. The From chip names the face that was
+/// clicked, and only the Extruder turns over: the Nozzle ends Z 10..30, the Mount stays.
+#[test]
+fn align_from_a_clicked_top_face_keeps_that_face_and_turns_the_extruder_over() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    let head = h.app.run("component.create", json!({"name": "Toolhead", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 30, "width": 30, "height": 5, "body_name": "Mount"})).unwrap();
+    let ext = h.app.run("component.create", json!({"name": "Extruder", "grounded": false})).unwrap()["occurrence"].as_u64().unwrap();
+    h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 20, "body_name": "Nozzle"})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [60, 0, 0], "body_name": "Loose"})).unwrap();
+    let (nozzle, mount) = (world_name(&h, "Nozzle"), world_name(&h, "Mount"));
+    let top = cad_values::Vec3::new(3.0, 4.0, 20.0);
+    let Some(Sel::Face { index: top_index, .. }) = crate::dialogs::face_sel(&h.app.session, top) else { panic!("no face at the Nozzle's top") };
+    h.app.cam.distance = 200.0;
+    h.settle();
+    h.app.start("solid.align");
+    h.frames(2);
+    h.step(&json!({"click": {"world": [top.x, top.y, top.z]}})).unwrap();
+    let d = h.app.dialog.as_ref().unwrap();
+    let from = d.inputs[1].items.clone();
+    let [Sel::Face { body, index, point }] = from.as_slice() else { panic!("From holds the clicked face: {from:?}") };
+    assert_eq!((body, *index), (&nozzle, top_index), "the chip names the top face, not face 0: {from:?}");
+    assert!((point.z - 20.0).abs() < 1e-6, "the pick is on the top: {point:?}");
+    assert!(matches!(d.kind, Kind::Align { components: true, .. }), "the From pick turns Object Type to Components");
+    h.step(&json!({"click": {"world": [65.0, 5.0, 10.0]}})).unwrap();
+    let (cmd, p) = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap().remove(0);
+    assert_eq!((cmd, &p["paths"]), ("occurrence.align", &json!([[head, ext]])), "{p}");
+    assert!((p["from_face"][2].as_f64().unwrap() - 20.0).abs() < 1e-6, "from the Nozzle's top: {p}");
+    h.app.run(&cmd, p).unwrap();
+    let st = crate::open_meshing::session_world(&h.app.session);
+    let z = |name: &str| {
+        let b = st.body(name).unwrap().mesh().bounds();
+        (b[0].z, b[1].z)
+    };
+    let (lo, hi) = z(&nozzle);
+    assert!((lo - 10.0).abs() < 1e-6 && (hi - 30.0).abs() < 1e-6, "the Nozzle turned over onto the Loose top: {lo}..{hi}");
+    let (lo, hi) = z(&mount);
+    assert!(lo.abs() < 1e-6 && (hi - 5.0).abs() < 1e-6, "the Mount stays: {lo}..{hi}");
+}
+
 /// Coil from an end face: with the Axis field active, a click on a shaft's flat top takes the face
 /// itself (not a placement on it), fills Diameter with its round edge's, and the coil cut from
 /// there grooves the shaft's wall with the triangle section.
