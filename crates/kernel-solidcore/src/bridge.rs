@@ -200,12 +200,14 @@ impl ChainLine {
     fn at(&self, s: f64) -> Result<Station> {
         let total = self.length();
         let s = if self.closed { s.rem_euclid(total) } else { s.clamp(0.0, total) };
-        let hi = self.samples.partition_point(|x| x.s < s).clamp(1, self.samples.len().saturating_sub(1));
+        let hi_at = self.samples.partition_point(|x| x.s < s).clamp(1, self.samples.len().saturating_sub(1));
         let fail = || KernelError::Failed("bridge: sample".into());
-        let (lo, hi) = (self.samples.get(hi - 1).ok_or_else(fail)?, self.samples.get(hi).ok_or_else(fail)?);
+        let (lo, hi) = (self.samples.get(hi_at - 1).ok_or_else(fail)?, self.samples.get(hi_at).ok_or_else(fail)?);
         let span = hi.s - lo.s;
-        // The zero-length join between two edges: the end of the edge it belongs to.
-        let t = if span > 1e-12 { lo.t + (hi.t - lo.t) * ((s - lo.s) / span).clamp(0.0, 1.0) } else { lo.t };
+        // On the join between two edges, however far apart their ends lie: the end of the edge it
+        // leaves. A parameter between the two edges' own belongs to neither curve.
+        let join = lo.edge != hi.edge || (self.closed && hi_at + 1 == self.samples.len());
+        let t = if span > 1e-12 && !join { lo.t + (hi.t - lo.t) * ((s - lo.s) / span).clamp(0.0, 1.0) } else { lo.t };
         Ok(Station { p: self.point(lo.edge, t)?, edge: lo.edge, t })
     }
 

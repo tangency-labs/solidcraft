@@ -394,6 +394,35 @@ fn breaks_become_stations_with_room_either_side() {
 }
 
 #[test]
+fn a_station_on_a_joint_whose_edges_leave_a_gap_lies_at_the_joint() {
+    // Two 10 mm lines, the second starting 1e-7 past the first's end, as an imported chain's
+    // edges can. A station on the joint, or in the gap, lies at the first line's end: the second
+    // line's start parameter read on the first line is that line's start, 10 mm away.
+    let gap = 1e-7;
+    let line = |start: [f64; 3], end: [f64; 3]| ExactCurve::read(&solidcore_record::brep::Curve::Line { start, end }).unwrap();
+    let sample = |x: f64, y: f64, s: f64, edge: usize, t: f64| Sample { p: Vec3::new(x, y, 0.0), s, edge, t };
+    let chain = ChainLine {
+        curves: vec![(line([0.0; 3], [10.0, 0.0, 0.0]), [0.0, 1.0]), (line([10.0 + gap, 0.0, 0.0], [10.0 + gap, 10.0, 0.0]), [0.0, 1.0])],
+        samples: vec![
+            sample(0.0, 0.0, 0.0, 0, 0.0),
+            sample(10.0, 0.0, 10.0, 0, 1.0),
+            sample(10.0 + gap, 0.0, 10.0 + gap, 1, 0.0),
+            sample(10.0 + gap, 10.0, 20.0 + gap, 1, 1.0),
+        ],
+        closed: false,
+    };
+    let joints = chain.joints(false);
+    assert_eq!(joints.len(), 1);
+    let joint = Vec3::new(10.0, 0.0, 0.0);
+    let on_joint = chain.stations_at(&joints, false).unwrap();
+    for (s, station) in
+        [(10.0 + gap / 2.0, chain.at(10.0 + gap / 2.0).unwrap()), (10.0 + gap, chain.at(10.0 + gap).unwrap()), (joints[0], on_joint[0])]
+    {
+        assert!(station.p.dist(joint) <= 2.0 * gap, "at {s}: {:?} on edge {}", station.p, station.edge);
+    }
+}
+
+#[test]
 fn a_cubic_free_to_change_its_bend_at_joints_follows_a_path_through_them() {
     // 10 mm straight, a quarter circle of radius 1, 10 mm straight: the bend jumps at both joints.
     let quarter = std::f64::consts::FRAC_PI_2;
