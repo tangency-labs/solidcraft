@@ -658,13 +658,11 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let ss = sketch_in_feature_frame(doc, super::require_sketch(doc, st, sketch.0, "sketch")?, f.component)?;
             // Two curves are the two sides of a bridge. Three or four run round a loop: the Coons
             // patch of the loop, which lies in the sketch's plane with them, so every order holds.
+            // A crown raises its middle as Patch's crown raises a fitted patch's, on the same edges
+            // and flat along them, so every order still holds (#34060).
             let body = if curves.len() >= 3 {
-                if *crown != 0.0 {
-                    return Err(DocError::Invalid(
-                        "not supported yet: crown on a patch through three or four curves (it is the flat patch of its sides)".into(),
-                    ));
-                }
-                loop_patch(&ss, curves)?
+                let flat = loop_patch(&ss, curves)?;
+                if *crown == 0.0 { flat } else { kernel::crown_loop_sheet(&flat, *crown)? }
             } else {
                 let boundaries = boundary_frames(&ss, curves, orders, *samples)?;
                 kernel::boundary_patch(&boundaries, *crown, *samples)?
