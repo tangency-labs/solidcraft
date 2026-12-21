@@ -12032,6 +12032,9 @@ impl Model {
         // A feature index whose check was stopped: the results from there on must be checked
         // again, as a refusal's are (without a refusal to carry).
         let mut cancelled_from: Option<usize> = None;
+        // Whether opening was cancelled (a row skipped by the Cancel): such a pass keeps no
+        // tail, as its skipped rows were never built (`an_evaluation_cancelled_while_opening_keeps_no_tail`).
+        let mut opening_cancelled = false;
         // The forms let go below while a feature's check still ran beside the features after it.
         // A step's check makes its body's SMLib form when its thread gets to it
         // ([`kernel::detach_kept`]): when that is after the feature after it let the form go, the
@@ -12168,6 +12171,7 @@ impl Model {
                 };
                 // Opening was cancelled: the rest is skipped and the result discarded.
                 let cancelled = watched.step(i);
+                opening_cancelled |= cancelled;
                 let mut fp =
                     chain_fingerprint(eval_doc, vals, f, prev_fp, rolled_back, &self.import_digests, Some(&state), &constructions, &components);
                 prev_fp = fp;
@@ -12177,7 +12181,15 @@ impl Model {
                 }
                 let posed = pose.is_none_or(|pose| self.poses.get(&f.id) == Some(&pose));
                 let current = |old: &&FeatureResult| {
-                    old.id == f.id && old.fingerprint == fp && !old.stale && posed && !(old.unretried && self.preview != PreviewRigor::FastOnly)
+                    old.id == f.id
+                        && old.fingerprint == fp
+                        && !old.stale
+                        // A row skipped by a Cancel was never built: only a row skipped because the
+                        // feature is suppressed or rolled back is what this pass would make
+                        // (`an_evaluation_cancelled_while_opening_keeps_no_tail`).
+                        && (!old.skipped || f.suppressed || rolled_back)
+                        && posed
+                        && !(old.unretried && self.preview != PreviewRigor::FastOnly)
                 };
                 // A state the saved model did not keep is evaluated again from the one before it; the
                 // results after it that the model did keep still stand (#3220).
@@ -12244,10 +12256,12 @@ impl Model {
                         lost_projections: None,
                         ms: 0.0,
                         skipped: true,
-                        // A row a Cancel skipped was never built: stale, so neither the next
-                        // evaluation's reuse nor a resumed tail takes it as current. Suppressed and
-                        // rolled-back rows stay reusable.
-                        stale: cancelled,
+                        // Not stale after a Cancel either: a skipped row is never reused (it is
+                        // skipped), and a cancelled pass keeps no tail (`cancelled_from`, pinned by
+                        // `an_evaluation_cancelled_while_opening_keeps_no_tail`). A stale row would
+                        // make the next command that reads the model rebuild the design, a Save after
+                        // Cancel included (`watched_open_reports_progress_and_stops_when_cancelled`).
+                        stale: false,
                         fingerprint: fp,
                         results: Some(kernel::result_versions::Used::default()),
                         unkept: false,
@@ -13180,6 +13194,7 @@ impl Model {
             && moved.is_empty()
             && failed.is_empty()
             && cancelled_from.is_none()
+            && !opening_cancelled
             && out.iter().all(|r| r.error.is_none() && !r.stale && !r.unkept);
         self.tail = resumable.then(|| {
             // The features of the start resumed after are kept; only the ones after are copied.

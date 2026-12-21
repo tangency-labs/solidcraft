@@ -185,7 +185,7 @@ pub fn follow_document(doc: &mut Document, state: &ModelState) -> Vec<DocumentWe
 /// none is converted to a body while flat). `None` where none of its parts is flat.
 // shortcut: an Unfold or Refold that names no body (the design's one sheet) is not followed; name
 // the body if such a design is welded
-pub fn hidden_in_flat(settings: &WeldSettings, features: &[Feature], marker: Option<usize>) -> Option<String> {
+pub fn hidden_in_flat(settings: &WeldSettings, features: &crate::feature_list::FeatureSlice, marker: Option<usize>) -> Option<String> {
     let mut flat: BTreeMap<&str, &str> = BTreeMap::new();
     for (i, f) in features.iter().enumerate() {
         if f.suppressed || marker.is_some_and(|m| i >= m) {
