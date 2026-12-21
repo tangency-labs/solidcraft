@@ -739,13 +739,23 @@ fn copy_boundary_match_allows_different_vertex_tolerances() {
 #[test]
 fn boundary_material_proof_requires_resolvable_stock_and_void() {
     use cad_values::Vec3;
+    use solidcraft_kernel::PointClass::{Inside, OnBoundary, Outside};
     let a = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 10.)).unwrap();
     let b = solidcraft_kernel::box_solid(Vec3::new(1e-5, 0., 0.), Vec3::new(10.00001, 10., 10.)).unwrap();
     let p = Vec3::new(5e-6, 5., 5.);
-    assert_ne!(a.classify_point(p).unwrap(), b.classify_point(p).unwrap());
+    // Both walls are 5 µm from p, within the kernel's boundary classification band.
+    assert_eq!(a.classify_point(p).unwrap(), OnBoundary);
+    assert_eq!(b.classify_point(p).unwrap(), OnBoundary);
     assert!((super::closest_boundary(&a, p).unwrap().unwrap().distance - 5e-6).abs() < 1e-12);
     assert!((super::closest_boundary(&b, p).unwrap().unwrap().distance - 5e-6).abs() < 1e-12);
     assert!(super::material_probes_match(&a, &b, &[p], 1e-3).unwrap());
+    // The walls are 0.0001 mm from the midpoint, within the 0.001 mm comparison reach.
+    // The midpoint is far enough from each wall to have opposite material classes.
+    let farther = solidcraft_kernel::box_solid(Vec3::new(2e-4, 0., 0.), Vec3::new(10.0002, 10., 10.)).unwrap();
+    let between = Vec3::new(1e-4, 5., 5.);
+    assert_eq!(a.classify_point(between).unwrap(), Inside);
+    assert_eq!(farther.classify_point(between).unwrap(), Outside);
+    assert!(super::material_probes_match(&a, &farther, &[between], 1e-3).unwrap());
     let shifted = solidcraft_kernel::box_solid(Vec3::new(1., 0., 0.), Vec3::new(11., 10., 10.)).unwrap();
     assert!(!super::material_probes_match(&a, &shifted, &[p], 1e-3).unwrap());
     let thin = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10., 10., 1e-4)).unwrap();
