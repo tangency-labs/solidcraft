@@ -178,9 +178,11 @@ fn linked_face_at(old: &ModelBody, new: &ModelBody, name: &str, point: Vec3) -> 
     let surface = old.body.face_exact(old_index)?;
     let region = new.body.exact_bounds().ok()?;
     let tolerance = 1e-6;
-    let analytic = solidcraft_kernel::face_surface(&old.body, old_index);
+    // A lemon (a turned barrel's side, #34092) is compared by its exact surface, as before it was
+    // read as a torus.
+    let analytic = solidcraft_kernel::face_surface(&old.body, old_index).filter(|s| !s.is_lemon());
     let mut candidates = (0..new.body.face_count()).filter(|&index| {
-        let same = match (analytic.as_ref(), solidcraft_kernel::face_surface(&new.body, index)) {
+        let same = match (analytic.as_ref(), solidcraft_kernel::face_surface(&new.body, index).filter(|s| !s.is_lemon())) {
             (Some(a), Some(b)) => solidcraft_kernel::same_surface(a, &b, tolerance, &region),
             _ => new.body.face_exact(index).is_some_and(|b| solidcraft_kernel::same_exact_surface(&surface, &b, tolerance)),
         };
