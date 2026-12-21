@@ -1,1 +1,0 @@
-sketch: a profile from one self-crossing loop keeps its twice-covered corners as material (nonzero winding) instead of dropping them (#31336)
