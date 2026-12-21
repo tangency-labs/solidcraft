@@ -127,7 +127,7 @@ pub fn host() -> Result<ImageHost> {
 /// Open an independent job device on the viewport's selected adapter. In particular,
 /// software fallback and safe mode must not rediscover a failing hardware driver.
 /// An explicit incompatible SOLIDCRAFT_GPU policy leaves this executor unavailable.
-/// The path tracer runs on Vulkan, or Metal on macOS. On Windows it must keep the viewport's
+/// The path tracer runs on Vulkan, Metal on macOS, or D3D12 with DXC on Windows. On Windows it must keep the viewport's
 /// backend: opening Vulkan drivers that startup avoided can crash inside native driver code.
 /// Elsewhere a viewport on another backend is reopened on the same GPU through one of them.
 /// Without a usable adapter the executor is unavailable; CPU image methods remain usable.
