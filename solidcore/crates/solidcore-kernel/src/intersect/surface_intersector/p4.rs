@@ -720,7 +720,10 @@ impl SurfaceIntersector<'_> {
     /// trace is then on a junction of branches, and each further step there gives another
     /// estimate of the junction, so no later span passes an end that this one reaches in
     /// its last 5%: the trace of a cavity edge went on for eight such steps, 1e-4 away
-    /// from the junction that its edge ends at.
+    /// from the junction that its edge ends at. An end ahead of a singular `to` (`t > 1`)
+    /// within ten tolerances of it, the precision a singular point is solved to, has been
+    /// reached too, as at the span's end (`t = 1`): the singular point is at that end, and
+    /// the next step from there may leave along another branch.
     ///
     /// # Errors
     ///
@@ -769,6 +772,19 @@ impl SurfaceIntersector<'_> {
                     0.95
                 };
                 if !(0.0..=passed).contains(&t) {
+                    // a singular `to` with an end just ahead of it, nearer than the ten
+                    // tolerances a singular point is solved to: the trace is on the junction
+                    // the found curve ended on, short of that end only by the estimate's
+                    // error, and its next step there may leave along another branch, past
+                    // the end without any span passing it (#26766's cabin block at a 3 mm
+                    // wall: 4.3e-6 short, at 1.11 of the span, then off on another branch);
+                    // the trace stops there, on that point, as for an end in its last 5%
+                    if to.point_type == IntersectionPointType::Singularity
+                        && t > 1.0
+                        && end.distance(to.crv_pos()) <= 10.0 * tol
+                    {
+                        return Ok(Some((1.0, end)));
+                    }
                     continue;
                 }
                 let near = from.crv_pos() + t * seg;
@@ -1944,7 +1960,8 @@ const END_STEP_CORRECTIONS: usize = 4;
 /// branches, and its points from the junction on are replaced by a point on the tangent
 /// of its last point before the junction ([`last_before_junction`],
 /// [`end_on_previous_tangent`]); with the found curve's end in the last 5% of the span,
-/// the singular point is at that end, and stays. Elsewhere it is replaced by a point a
+/// or just ahead of it ([`SurfaceIntersector::reaches_found_curve_end`] gives `1` then), the
+/// singular point is at that end, and stays. Elsewhere it is replaced by a point a
 /// shorter step from the previous one.
 fn stop_at_found_curve_end<'s, V: IntersectorVirtuals<'s> + ?Sized>(
     v: &mut V,
@@ -3354,6 +3371,52 @@ mod tests {
         let found = found_curve_ending_on_the_line();
         assert!(stop_at_found_curve_end(&mut v, k, ids[0], ids[3], &found, [1e-9; 2]).unwrap());
         assert_ends_on_the_line(&v, &ids[..2]);
+    }
+
+    /// #26766, the cabin block at a 3 mm wall: a span from `x = 0.5` ends on a singular point
+    /// two tolerances short of the end `(0.6, 0.5, 0)` of a found curve, so the end is ahead
+    /// of the span (`t > 1`) and no span passes it: in the cabin block the next step left the
+    /// junction along another branch and the trace turned back on itself, a cusp. A singular
+    /// point is solved to ten tolerances, so an end that near ahead of one is the junction
+    /// the trace has reached (`t = 1`): the trace stops there, on that singular point, as for
+    /// an end in the last 5% of its span. (Ending it at the foot of the end on the line of
+    /// its last point before the junction instead moved a torus/cylinder tacnode's branch
+    /// ends off the contact.) Where the last point is an ordinary one the end is still
+    /// ahead, and the trace goes on; ten tolerances and more ahead of a singular point, too.
+    #[test]
+    fn a_singular_point_just_short_of_a_found_curve_end_has_reached_it() {
+        let k = &Kernel::default();
+        let (a, b) = planes_half_a_degree_apart();
+        let si = SurfaceIntersector::new(k, &a, &unit(), &b, &unit(), false).unwrap();
+        let tol = si.this_approx_tol_3d;
+        // (eleven tolerances short stays past `x = 0.5`)
+        assert!(tol > 0.0 && tol < 0.005, "{tol}");
+        let mut v = Junction { si };
+        let found = found_curve_ending_on_the_line();
+        let uv_tol = [1e-9; 2];
+        for (short, singular, reached) in [
+            (2.0 * tol, false, false),
+            (2.0 * tol, true, true),
+            (11.0 * tol, true, false),
+        ] {
+            let at = [
+                (0.1, 0.0, false),
+                (0.5, 0.4, false),
+                (0.6 - short, 0.5 - short, singular),
+            ];
+            let ids = trace_along_x(&mut v, k, &at);
+            let (start, prev, last) = (ids[0], ids[1], ids[2]);
+            let found_end = v.si.reaches_found_curve_end(k, start, prev, last, &found);
+            let found_end = found_end.unwrap();
+            assert_eq!(found_end.is_some(), reached, "{short} {singular}");
+            if let Some((t, end)) = found_end {
+                assert_eq!(t, 1.0);
+                assert!(end.distance(Point3::new(0.6, 0.5, 0.0)) < 1e-12, "{end:?}");
+            }
+            let stopped = stop_at_found_curve_end(&mut v, k, start, last, &found, uv_tol).unwrap();
+            assert_eq!(stopped, reached, "{short} {singular}");
+            assert_eq!(v.si.curve_points, ids);
+        }
     }
 
     /// #26766: on the same line, a span from `x = 0.5` that ends half the tolerance past
