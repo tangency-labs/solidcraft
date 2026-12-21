@@ -617,7 +617,9 @@ pub(crate) fn click(app: &mut SolveApp, pos: Pos2) -> bool {
             Kind::Length => crate::length_input::stored(&app.session.doc, &s.input.expression),
             _ => s.input.expression.clone(),
         };
-        EDIT.with(|e| *e.borrow_mut() = Some(Edit { feature, opened: text.clone(), text, input: s.input, at, focused: false, scope: Default::default(),}));
+        EDIT.with(|e| {
+            *e.borrow_mut() = Some(Edit { feature, opened: text.clone(), text, input: s.input, at, focused: false, scope: Default::default() })
+        });
         return true;
     }
     app.viewport.edit_dimensions.is_some() && crate::dim_view::model_text_at(pos) && crate::dim_view::model_double_click(app, pos)
@@ -718,37 +720,36 @@ fn edit_box(app: &mut SolveApp, ui: &egui::Ui, feature: u64) {
         .order(egui::Order::Foreground)
         .show(&ctx, |ui| {
             crate::ui_kit::Container::show_backing(ui, crate::ui_kit::Container::popup_frame(ui.style()), |ui| {
-            // A small box at the value, not one across the view.
-            ui.set_max_width(EDIT_W);
-            let r = ui
-                .horizontal(|ui| {
-                    crate::ui_kit::text(ui, solidcraft_ui_text::tr_label(edit.input.label), crate::ui_kit::Text::Inline);
-                    let r = crate::ui_kit::cell_editor(ui, egui::Id::unique("feature_value_edit_text"), &mut edit.text, "", false);
-                    solidcraft_ui_registry::publish_handle("feature_value_edit", r.rect.center());
-                    if !edit.focused {
-                        r.request_focus();
-                        edit.focused = true;
-                    }
-                    r
-                })
-                .inner;
+                // A small box at the value, not one across the view.
+                ui.set_max_width(EDIT_W);
+                let r = ui
+                    .horizontal(|ui| {
+                        crate::ui_kit::text(ui, solidcraft_ui_text::tr_label(edit.input.label), crate::ui_kit::Text::Inline);
+                        let r = crate::ui_kit::cell_editor(ui, egui::Id::unique("feature_value_edit_text"), &mut edit.text, "", false);
+                        solidcraft_ui_registry::publish_handle("feature_value_edit", r.rect.center());
+                        if !edit.focused {
+                            r.request_focus();
+                            edit.focused = true;
+                        }
+                        r
+                    })
+                    .inner;
 
-            let scope_before = edit.scope.clone();
-            let has_scope = crate::browser::config_scope_selector(app, ui, "feature_dim_config_scope", &mut edit.scope);
-            let scope_popup_open = has_scope && egui::Popup::is_any_open(&ctx);
-            if has_scope && edit.scope != scope_before {
-                r.request_focus();
-            }
+                let scope_before = edit.scope.clone();
+                let has_scope = crate::browser::config_scope_selector(app, ui, "feature_dim_config_scope", &mut edit.scope);
+                let scope_popup_open = has_scope && egui::Popup::is_any_open(&ctx);
+                if has_scope && edit.scope != scope_before {
+                    r.request_focus();
+                }
 
-            if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
-                close = true;
-            } else if r.lost_focus() && !scope_popup_open {
-                // Enter applies; focus going elsewhere (a click outside) leaves it as it was.
-                apply = ui.input(|i| i.key_pressed(egui::Key::Enter));
-                close = true;
-            }
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    close = true;
+                } else if r.lost_focus() && !scope_popup_open {
+                    // Enter applies; focus going elsewhere (a click outside) leaves it as it was.
+                    apply = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    close = true;
+                }
             });
-       
         });
     if close {
         app.esc_handled = true;
@@ -757,18 +758,18 @@ fn edit_box(app: &mut SolveApp, ui: &egui::Ui, feature: u64) {
         EDIT.with(|e| *e.borrow_mut() = Some(edit.clone()));
     }
     if apply && edit.text.trim() != edit.opened.trim() {
-    let text = typed(app, &edit.input, &edit.text);
-    let use_scoped = !app.session.doc.configs.rows.is_empty()
-        && (!matches!(edit.scope, solidcraft_engine::doc::config::ConfigEditScope::AllConfigurations)
-            || app.session.doc.configs.columns.contains(&solidcraft_engine::doc::config::Column::Param(edit.input.name.clone())));
-    let res = if use_scoped {
-        app.run("config.scoped_edit", json!({ "param": edit.input.name, "expression": text, "scope": edit.scope }))
-    } else {
-        app.run("parameters.change", json!({ "name": edit.input.name, "expression": text }))
-    };
-    if let Err(e) = res {
-        app.set_status(e.to_string(), true);
-    }
+        let text = typed(app, &edit.input, &edit.text);
+        let use_scoped = !app.session.doc.configs.rows.is_empty()
+            && (!matches!(edit.scope, solidcraft_engine::doc::config::ConfigEditScope::AllConfigurations)
+                || app.session.doc.configs.columns.contains(&solidcraft_engine::doc::config::Column::Param(edit.input.name.clone())));
+        let res = if use_scoped {
+            app.run("config.scoped_edit", json!({ "param": edit.input.name, "expression": text, "scope": edit.scope }))
+        } else {
+            app.run("parameters.change", json!({ "name": edit.input.name, "expression": text }))
+        };
+        if let Err(e) = res {
+            app.set_status(e.to_string(), true);
+        }
     }
 }
 

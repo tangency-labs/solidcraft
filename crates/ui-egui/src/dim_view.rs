@@ -1652,8 +1652,7 @@ fn scoped_value_command(
     let is_rename = solidcraft_engine::doc::expr::definition(typed).is_some();
     let use_scoped = !is_rename
         && !app.session.doc.configs.rows.is_empty()
-        && (!matches!(scope, ConfigEditScope::AllConfigurations)
-            || app.session.doc.configs.columns.contains(&Column::Param(param.to_string())));
+        && (!matches!(scope, ConfigEditScope::AllConfigurations) || app.session.doc.configs.columns.contains(&Column::Param(param.to_string())));
     if use_scoped {
         let change = value_change(app, param, typed);
         ("config.scoped_edit", json!({ "param": param, "expression": change["expression"], "scope": scope }))
@@ -2951,7 +2950,7 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                         && crate::browser::config_scope_selector(app, ui, "dim_view_config_scope", &mut e.scope);
                     let scope_popup_open = has_scope && egui::Popup::is_any_open(ctx);
                     if has_scope && e.scope != scope_before {
-                    r.request_focus();
+                        r.request_focus();
                     }
 
                     if let Some(live) = e.live.as_mut() {
@@ -3003,11 +3002,10 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                         || (lost_or_outside_press && press_on_reference)
                         || (r.lost_focus() && pointer_pos.is_some_and(over_orientation_control))
                     {
-                    if !scope_popup_open && !r.has_focus() {
-                        r.request_focus();
-                    }
-                    
-                    }else if e.live.is_none() && lost_or_outside_press && left_click_outside {
+                        if !scope_popup_open && !r.has_focus() {
+                            r.request_focus();
+                        }
+                    } else if e.live.is_none() && lost_or_outside_press && left_click_outside {
                         done = Some(true);
                         if !ui.input(|i| i.pointer.primary_clicked()) {
                             CONSUMED_OUTSIDE_PRESS.set(true);

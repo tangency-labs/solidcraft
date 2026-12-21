@@ -119,13 +119,12 @@ impl ScopedConfigEdit {
     fn cell_value(&self) -> String {
         match self {
             Self::Param { expr, .. } => expr.clone(),
-            Self::SuppressFeature { suppressed, .. }
-            | Self::SuppressJoint { suppressed, .. }
-            | Self::SuppressFolder { suppressed, .. } => suppressed.to_string(),
+            Self::SuppressFeature { suppressed, .. } | Self::SuppressJoint { suppressed, .. } | Self::SuppressFolder { suppressed, .. } => {
+                suppressed.to_string()
+            }
         }
     }
 }
-
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct ConfigTable {
@@ -240,11 +239,7 @@ fn identities_empty(map: &std::sync::Arc<BTreeMap<u64, u64>>) -> bool {
 
 impl ConfigTable {
     pub fn is_empty(&self) -> bool {
-        self.columns.is_empty()
-            && self.rows.is_empty()
-            && self.rules.is_empty()
-            && self.display_states.is_empty()
-            && !self.link_display_states
+        self.columns.is_empty() && self.rows.is_empty() && self.rules.is_empty() && self.display_states.is_empty() && !self.link_display_states
     }
     /// The row `key` names: the one with that id, or with that name.
     pub fn row(&self, key: RowKey<'_>) -> Option<&ConfigRow> {
@@ -271,9 +266,7 @@ impl ConfigTable {
     }
 
     pub fn display_state_by_name(&self, name: &str, config_id: Option<u64>) -> Option<&DisplayState> {
-        self.display_states
-            .iter()
-            .find(|ds| ds.name == name && (!self.link_display_states || ds.config_id == config_id))
+        self.display_states.iter().find(|ds| ds.name == name && (!self.link_display_states || ds.config_id == config_id))
     }
 
     /// Display states visible in the sidebar for the active configuration (or all when unlinked).
@@ -965,9 +958,7 @@ impl Document {
         if self.configs.columns.len() >= MAX_COLUMNS {
             return Err(DocError::Invalid("too many columns".into()));
         }
-        let previous = self
-            .config_current(column)
-            .ok_or_else(|| DocError::Unknown(format!("configuration target `{}`", self.config_key(column))))?;
+        let previous = self.config_current(column).ok_or_else(|| DocError::Unknown(format!("configuration target `{}`", self.config_key(column))))?;
         let idx = self.configs.columns.len();
         self.configs.columns.push(column.clone());
         for row in &mut self.configs.rows {
@@ -1024,19 +1015,11 @@ impl Document {
 
         let (target_indices, apply_to_design) = match scope {
             ConfigEditScope::AllConfigurations => {
-                let indices = if next.configs.columns.contains(&column) {
-                    (0..next.configs.rows.len()).collect()
-                } else {
-                    Vec::new()
-                };
+                let indices = if next.configs.columns.contains(&column) { (0..next.configs.rows.len()).collect() } else { Vec::new() };
                 (indices, true)
             }
             ConfigEditScope::ThisConfiguration => {
-                let active_name = next
-                    .configs
-                    .active
-                    .clone()
-                    .ok_or_else(|| DocError::Invalid("no configuration is active".into()))?;
+                let active_name = next.configs.active.clone().ok_or_else(|| DocError::Invalid("no configuration is active".into()))?;
                 let active_idx = next
                     .configs
                     .rows
@@ -1051,21 +1034,12 @@ impl Document {
                 }
                 let mut indices = Vec::with_capacity(rows.len());
                 for id in rows {
-                    let idx = next
-                        .configs
-                        .rows
-                        .iter()
-                        .position(|r| r.id == id)
-                        .ok_or_else(|| DocError::Unknown(format!("configuration `{id}`")))?;
+                    let idx = next.configs.rows.iter().position(|r| r.id == id).ok_or_else(|| DocError::Unknown(format!("configuration `{id}`")))?;
                     if !indices.contains(&idx) {
                         indices.push(idx);
                     }
                 }
-                let active_idx = next
-                    .configs
-                    .active
-                    .as_deref()
-                    .and_then(|name| next.configs.rows.iter().position(|r| r.name == name));
+                let active_idx = next.configs.active.as_deref().and_then(|name| next.configs.rows.iter().position(|r| r.name == name));
                 let touches_active = active_idx.is_some_and(|i| indices.contains(&i));
                 (indices, touches_active)
             }
@@ -1118,18 +1092,26 @@ impl Document {
     /// table columns take precedence over the display state.
     pub fn apply_display_appearances(&mut self, snap: &DisplayAppearanceSnapshot, preserve_table_columns: bool) {
         let driven_bodies: BTreeSet<&str> = if preserve_table_columns {
-            self.configs.columns.iter().filter_map(|c| match c {
-                Column::Appearance(body) => Some(body.as_str()),
-                _ => None,
-            }).collect()
+            self.configs
+                .columns
+                .iter()
+                .filter_map(|c| match c {
+                    Column::Appearance(body) => Some(body.as_str()),
+                    _ => None,
+                })
+                .collect()
         } else {
             BTreeSet::new()
         };
         let driven_components: BTreeSet<u64> = if preserve_table_columns {
-            self.configs.columns.iter().filter_map(|c| match c {
-                Column::ComponentAppearance(id) => Some(*id),
-                _ => None,
-            }).collect()
+            self.configs
+                .columns
+                .iter()
+                .filter_map(|c| match c {
+                    Column::ComponentAppearance(id) => Some(*id),
+                    _ => None,
+                })
+                .collect()
         } else {
             BTreeSet::new()
         };
@@ -1162,7 +1144,6 @@ impl Document {
         self.configs.display_states.push(DisplayState { id, name, config_id, visibility, appearances });
         Ok(id)
     }
-
 }
 
 #[cfg(test)]
@@ -1609,20 +1590,14 @@ mod tests {
         d.configs.active = Some("Default".into());
 
         // "All Configurations" on an unconfigured param edits the base design without adding a column.
-        d.apply_scoped_config_edit(
-            ScopedConfigEdit::Param { name: "width".into(), expr: "15 mm".into() },
-            ConfigEditScope::AllConfigurations,
-        )
-        .unwrap();
+        d.apply_scoped_config_edit(ScopedConfigEdit::Param { name: "width".into(), expr: "15 mm".into() }, ConfigEditScope::AllConfigurations)
+            .unwrap();
         assert!(d.configs.columns.is_empty());
         assert_eq!(d.param_values().0["width"].v, 15.0);
 
         // "This Configuration" auto-adds the column and preserves 15 mm on the inactive "Wide" row.
-        d.apply_scoped_config_edit(
-            ScopedConfigEdit::Param { name: "width".into(), expr: "25 mm".into() },
-            ConfigEditScope::ThisConfiguration,
-        )
-        .unwrap();
+        d.apply_scoped_config_edit(ScopedConfigEdit::Param { name: "width".into(), expr: "25 mm".into() }, ConfigEditScope::ThisConfiguration)
+            .unwrap();
         assert_eq!(d.configs.columns, vec![Column::Param("width".into())]);
         assert_eq!(d.configs.row(RowKey::Id(default_id)).unwrap().cells, vec!["25 mm"]);
         assert_eq!(d.configs.row(RowKey::Id(wide_id)).unwrap().cells, vec!["15 mm"]);

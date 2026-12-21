@@ -407,14 +407,13 @@ pub fn drawn_rows() -> Vec<crate::semantic_content::DrawnRow> {
 pub fn drawn_occurrences() -> Vec<crate::semantic_content::DrawnOccurrence> {
     crate::semantic_content::output(crate::semantic_content::ContentOwner::BROWSER).occurrences
 }
-/// Active sidebar manager tab (SolidWorks-style FeatureManager vs ConfigurationManager).
+/// Manager tab bar at the top of the Browser sidebar (Design vs Configurations)
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum BrowserTab {
     #[default]
     Design,
     Configurations,
 }
-
 /// Ephemeral UI state for the ConfigurationManager sidebar tab.
 #[derive(Default)]
 pub struct ConfigSidebarState {
@@ -428,17 +427,16 @@ pub struct ConfigSidebarState {
     pub new_ds_name: String,
     pub renaming_ds: Option<(u64, String)>,
 }
-
 /// Browser state kept between frames.
 #[derive(Default)]
 pub struct TreeState {
     /// Geometry and assembly queries, independent of the camera, selection and row visibility.
     model: Option<model::Model>,
     /// Rows closed by the user (keys like `c0/bodies`): read for rows that start open.
-    /// Active manager tab in the Browser sidebar (Design Tree vs Configurations).
     pub active_tab: BrowserTab,
-    /// Inline add/rename state for the Configurations sidebar tab.
+    /// Active manager tab in the Browser sidebar (Design Tree vs Configurations).
     pub config_sidebar: ConfigSidebarState,
+    /// Inline add/rename state for the Configurations sidebar tab.
     pub collapsed: BTreeSet<String>,
     /// Rows opened by the user: read for rows that start closed. A row opened or closed by hand
     /// is written to both sets ([`set_open`]), so it keeps its state whichever way it starts.
@@ -1407,12 +1405,13 @@ pub(crate) mod class {
 }
 
 /// What a Browser row is beyond its look: its tree key, whether it is an item of the selection
-/// (in the order a Shift range spans), the kind it drags as, the drops it takes and its rule for
-/// them.
+/// (in the order a Shift range spans) and of which [`class`], the kind it drags as, the drops it
+/// takes and its rule for them. An item is what the arrow keys select (#27402).
 #[derive(Default)]
 pub(crate) struct Spec<'a> {
     pub(crate) key: &'a str,
     pub(crate) item: bool,
+    pub(crate) class: u32,
     pub(crate) drag: Option<u32>,
     pub(crate) drops: panel::Drops,
     pub(crate) accept: Option<&'a dyn Fn(&Dragged, Zone) -> bool>,
@@ -1436,6 +1435,9 @@ pub(crate) struct Hit {
     /// the slower second click that renames.
     pub(crate) clicked: bool,
     pub(crate) how: Option<How>,
+    /// The click is an arrow key's, which moves onto the row: a host whose plain click on a picked
+    /// row unpicks it picks it instead.
+    pub(crate) keyed: bool,
     pub(crate) double: bool,
     pub(crate) slow_rename: bool,
     pub(crate) secondary: Option<Pos2>,
@@ -1489,7 +1491,7 @@ pub(crate) fn node_row(rows: &mut Rows<'_>, spec: Spec<'_>, mut row: Row<'_>) ->
         id: node_id(key),
         key,
         row,
-        select: if item { Selectable::Yes(0) } else { Selectable::No },
+        select: if item { Selectable::Yes(class) } else { Selectable::No },
         rename,
         drag,
         drops,
@@ -1509,6 +1511,7 @@ pub(crate) fn node_row(rows: &mut Rows<'_>, spec: Spec<'_>, mut row: Row<'_>) ->
         eye_at: out.eye_at,
         eye_rect: out.eye_rect,
         radio_at: out.radio_at,
+        keyed: out.keyed,
         ..Default::default()
     };
     for event in out.events {
@@ -1640,6 +1643,9 @@ fn click_select(app: &mut SolveApp, how: Option<&How>, sel: Option<Sel>) {
 }
 
 fn sel_of_key(k: &str) -> Option<Sel> {
+    if let Some(name) = k.strip_prefix("joint-origin:") {
+        return Some(Sel::JointOrigin { name: name.to_string() });
+    }
     if let Some((_, id)) = k.rsplit_once("/s:").or_else(|| k.rsplit_once("/f:")) {
         return id.parse().ok().map(|id| Sel::Feature { id });
     }
@@ -2006,7 +2012,7 @@ impl Lit {
                     }
                     continue;
                 }
-                Sel::Occurrence { .. } | Sel::Drawing { .. } | Sel::PointCloudPoint { .. } => continue,
+                Sel::Occurrence { .. } | Sel::Drawing { .. } | Sel::PointCloudPoint { .. } | Sel::JointOrigin { .. } => continue,
             };
             selected.insert(thing);
         }
@@ -2178,11 +2184,12 @@ pub(crate) fn panel_contents(app: &mut SolveApp, ui: &mut egui::Ui) {
             browser_rows(app, ui, !holds_compact_history(app));
         }
     }
+
     if render {
         ui.ctx().data_mut(|data| data.remove::<bool>(egui::Id::unique("sc_compact_tree")));
     }
 }
-/// SolidWorks-style manager tab bar at the top of the Browser sidebar.
+/// Configuration manager tab bar at the top of the Browser sidebar.
 fn sidebar_tab_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
     let cfg_count = app.session.doc.configs.rows.len();
@@ -2201,7 +2208,7 @@ fn sidebar_tab_bar(app: &mut SolveApp, ui: &mut egui::Ui) {
     ui.separator();
 }
 
-/// SolidWorks-style ConfigurationManager sidebar tree inside the Browser panel.
+/// ConfigurationManager sidebar tree inside the Browser panel.
 fn configurations_sidebar(app: &mut SolveApp, ui: &mut egui::Ui) {
     let t = Tokens::get();
 
@@ -2215,9 +2222,7 @@ fn configurations_sidebar(app: &mut SolveApp, ui: &mut egui::Ui) {
         if crate::ui_kit::button(ui, "Table", crate::ui_kit::Button::Small).clicked() {
             app.start("config.table");
         }
-        if !app.session.doc.configs.rows.is_empty()
-            && crate::ui_kit::button(ui, "Rebuild All", crate::ui_kit::Button::Small).clicked()
-        {
+        if !app.session.doc.configs.rows.is_empty() && crate::ui_kit::button(ui, "Rebuild All", crate::ui_kit::Button::Small).clicked() {
             app.tree.config_sidebar.error = app.run_heavy("config.rebuild_all", json!({})).err();
         }
     });
@@ -2227,22 +2232,8 @@ fn configurations_sidebar(app: &mut SolveApp, ui: &mut egui::Ui) {
     let doc_name = crate::documents::tab_name(app, &app.session);
     let active_name = app.session.doc.configs.active.clone();
     let matches = app.session.doc.configuration_matches();
-    let col_labels: Vec<String> = app
-        .session
-        .doc
-        .configs
-        .columns
-        .iter()
-        .map(|col| app.session.doc.config_key(col))
-        .collect();
-    let cfg_rows: Vec<(u64, String, Vec<String>)> = app
-        .session
-        .doc
-        .configs
-        .rows
-        .iter()
-        .map(|r| (r.id, r.name.clone(), r.cells.clone()))
-        .collect();
+    let col_labels: Vec<String> = app.session.doc.configs.columns.iter().map(|col| app.session.doc.config_key(col)).collect();
+    let cfg_rows: Vec<(u64, String, Vec<String>)> = app.session.doc.configs.rows.iter().map(|r| (r.id, r.name.clone(), r.cells.clone())).collect();
 
     if cfg_rows.is_empty() && !app.tree.config_sidebar.adding {
         crate::ui_kit::text(
@@ -2367,20 +2358,8 @@ fn configurations_sidebar(app: &mut SolveApp, ui: &mut egui::Ui) {
                     target: &update_target,
                 });
             }
-            actions.push(crate::ui_kit::TreeAction {
-                icon: "copy",
-                hover_only: true,
-                label: "Duplicate",
-                reason: None,
-                target: &dup_target,
-            });
-            actions.push(crate::ui_kit::TreeAction {
-                icon: "delete",
-                hover_only: true,
-                label: "Delete",
-                reason: None,
-                target: &del_target,
-            });
+            actions.push(crate::ui_kit::TreeAction { icon: "copy", hover_only: true, label: "Duplicate", reason: None, target: &dup_target });
+            actions.push(crate::ui_kit::TreeAction { icon: "delete", hover_only: true, label: "Delete", reason: None, target: &del_target });
 
             let status_hint = if is_active && !matches { "Modified" } else { "" };
             let hit = node_row(
@@ -2436,7 +2415,8 @@ fn configurations_sidebar(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
         }
     });
-        // --- SolidWorks-style Display States section ---
+
+    // --- Display States section ---
     ui.add_space(t.space_8);
     ui.separator();
     ui.add_space(t.space_4);
@@ -2454,14 +2434,7 @@ fn configurations_sidebar(app: &mut SolveApp, ui: &mut egui::Ui) {
         app.tree.config_sidebar.error = app.run("config.display_state", json!({ "link": linked })).err();
     }
 
-    let ds_list: Vec<(u64, String)> = app
-        .session
-        .doc
-        .configs
-        .visible_display_states()
-        .into_iter()
-        .map(|ds| (ds.id, ds.name.clone()))
-        .collect();
+    let ds_list: Vec<(u64, String)> = app.session.doc.configs.visible_display_states().into_iter().map(|ds| (ds.id, ds.name.clone())).collect();
     let active_ds = app.session.doc.configs.active_display_state;
 
     if app.tree.config_sidebar.adding_ds {
@@ -2524,8 +2497,7 @@ fn configurations_sidebar(app: &mut SolveApp, ui: &mut egui::Ui) {
                 } else if let Some(new_name) = commit {
                     app.tree.config_sidebar.renaming_ds = None;
                     if !new_name.is_empty() && new_name != *ds_name {
-                        app.tree.config_sidebar.error =
-                            app.run("config.display_state", json!({ "name": ds_id, "rename": new_name })).err();
+                        app.tree.config_sidebar.error = app.run("config.display_state", json!({ "name": ds_id, "rename": new_name })).err();
                     }
                 }
                 continue;
@@ -3091,7 +3063,15 @@ fn component_rows_inner(
                     || (d.comp != id && d.folder != "construction" && d.folder != "components" && d.groups.is_empty())
             }) || placement_drag(d).is_some_and(|d| occurrence_can_land(app, d, id) || grouped_children_of(app, d, id).is_some()))
     };
-    let r = node_row(rows, Spec { key, drops: panel::Drops { before: false, into: true }, accept: Some(&accept), ..Default::default() }, row);
+    let spec = Spec {
+        key,
+        item: true,
+        class: class::COMPONENT,
+        drops: panel::Drops { before: false, into: true },
+        accept: Some(&accept),
+        ..Default::default()
+    };
+    let r = node_row(rows, spec, row);
     if let (Some(resp), Some(link)) = (&r.resp, &link) {
         resp.clone().backing_on_hover_ui(|ui| {
             ui.label(link.tooltip());
@@ -3116,12 +3096,14 @@ fn component_rows_inner(
         // The dialog's pick is offered only when it can take bodies: building the component's body
         // list is every body of the design for the design row, which stalled the click on a large
         // assembly (56,100 names, and a world lookup each, for nothing).
-        let took = dialog_takes_bodies(app) && {
+        // An arrow key moves the Browser's selection: it never hands bodies to the dialog.
+        let took = !r.keyed && dialog_takes_bodies(app) && {
             let names = bodies_of_component(app, id);
             offer_bodies(app, &names, Take::Toggle)
         };
         if !took {
-            let ctrl = rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl);
+            // A key picks the row alone, Cmd/Ctrl held or not, as the Browser's selection moves.
+            let ctrl = !r.keyed && rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl);
             if !ctrl {
                 app.tree.picked_components.clear();
                 let _ = app.run("select.clear", json!({}));
@@ -3546,12 +3528,18 @@ fn occurrence_rows_inner(
             || crate::dialogs_move::picked(app, &Sel::Occurrence { path: path.to_vec() }));
     let faded = crate::viewport::outside_work(app, crate::viewport::WorkItem::Placement(path));
     let link = app.tree.links.get(placement.component).cloned();
-    // A placement a linked design made is locked where that design has it.
-    let badges: &[&str] = match (placement.grounded, placement.kept) {
-        (true, true) => &["pin", "lock"],
-        (true, false) => &["pin"],
-        (false, true) => &["lock"],
-        (false, false) => &[],
+    // A placement a linked design made is locked where that design has it. A top-level placement
+    // that can still move shows the free badge where a grounded one shows its pin (#33827).
+    let free =
+        if path.len() == 1 && on_screen { crate::joint_symbols::free_placements(&app.session).get(&placement.occurrence).copied() } else { None };
+    // A kept placement doesn't move on its own either, so it shows only its lock.
+    let free = free.filter(|_| !placement.kept);
+    let badges: &[&str] = match (placement.grounded, placement.kept, free.is_some()) {
+        (true, true, _) => &["pin", "lock"],
+        (true, false, _) => &["pin"],
+        (false, true, _) => &["lock"],
+        (false, false, true) => &["free"],
+        (false, false, false) => &[],
     };
     let emphasis = app.tree.search.hits().filter(|_| matches).and_then(|h| h.span(&placement.label));
     app.tree.remember(key);
@@ -3627,7 +3615,14 @@ fn occurrence_rows_inner(
     };
     let r = node_row(
         rows,
-        Spec { key, item: true, drag: Some(DRAG_PLACEMENTS), drops: panel::Drops { before: true, into: true }, accept: Some(&accept) },
+        Spec {
+            key,
+            item: true,
+            class: class::MODEL,
+            drag: Some(DRAG_PLACEMENTS),
+            drops: panel::Drops { before: true, into: true },
+            accept: Some(&accept),
+        },
         row,
     );
     if occurrence_reveal(app).is_some_and(|target| target == path)
@@ -3653,6 +3648,9 @@ fn occurrence_rows_inner(
             ui.label(&placement.tooltip);
             if let Some(link) = &link {
                 ui.label(link.tooltip());
+            }
+            if let Some(left) = free {
+                ui.label(tr!("browser.placement_free", count = &left.to_string()));
             }
             if !inherited.is_empty() {
                 ui.label(inherited.trim_start());
@@ -4076,11 +4074,54 @@ fn origin_rows_at(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &
         if r.clicked {
             if app.dialog.is_some() {
                 if let Some(x) = sel {
-                    pick_from_browser(app, x);
+                    pick_from_browser(app, x, r.how.as_ref());
                 }
             } else {
                 click_select(app, r.how.as_ref(), sel);
             }
+        }
+    }
+}
+
+/// A named joint origin is selected by name, independently of any body or joint of the same name.
+pub(crate) fn joint_origin_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, names: Vec<String>, hidden: Option<&str>) {
+    for name in names {
+        let key = format!("joint-origin:{name}");
+        app.tree.remember(&key);
+        let visible = app.session.joint_origin_visible(&name);
+        let sel = Sel::JointOrigin { name: name.clone() };
+        let selected = app.session.selection.contains(&sel);
+        let r = node_row(
+            rows,
+            Spec { key: &key, item: true, ..Default::default() },
+            Row {
+                depth,
+                eye: Some(visible),
+                icon: "joint_origin",
+                label: &name,
+                name: true,
+                selected,
+                dim: !visible || hidden.is_some(),
+                eye_note: hidden.filter(|_| visible),
+                emphasis: app.tree.search.hits().and_then(|h| h.span(&name)),
+                ..Default::default()
+            },
+        );
+        if r.eye {
+            let _ = app.run("browser.visibility", json!({"joints":[{"origin":name}], "visible":!visible}));
+        } else if r.clicked || (r.secondary.is_some() && !selected) {
+            if !matches!(r.how, Some(How::Toggle | How::RangeAdd(_))) {
+                app.tree.picked_canvases.clear();
+                app.tree.picked_joints.clear();
+                app.tree.picked_links.clear();
+                app.tree.picked_components.clear();
+                app.tree.picked_timeline_groups.clear();
+                app.tree.timeline_anchor = None;
+            }
+            click_select(app, r.how.as_ref(), Some(sel));
+        }
+        if let Some(at) = r.secondary {
+            crate::context_menu::open_for(app, at, Target::JointOrigin { name });
         }
     }
 }
@@ -4122,7 +4163,7 @@ fn named_view_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: 
         let view_key = format!("view:{name}");
         let r = node_row(
             rows,
-            Spec { key: &view_key, ..Default::default() },
+            Spec { key: &view_key, item: true, class: class::VIEW, ..Default::default() },
             Row { depth: depth + 1, icon: "perspective", label: &name, name: true, rename: true, ..Default::default() },
         );
         if r.slow_rename {
@@ -4186,6 +4227,133 @@ fn named_selection_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, a
             acts.menu = Some((p, Target::NamedSelection { name }));
         }
     }
+}
+
+/// Whether the Browser has the Exploded Views folder: the design has a view, or placements of a
+/// deleted one are still shown. The Exploded View dialog's own preview doesn't count.
+pub fn has_exploded_views_folder(app: &SolveApp) -> bool {
+    !app.session.doc.assembly.exploded.is_empty() || (!app.session.exploded.is_empty() && !motion_preview_open(app))
+}
+
+/// The Exploded Views folder (#26898): an Assembled row and a row per exploded view of the
+/// design, the one shown marked. A click on a row's mark, or a double-click on the row, shows that
+/// view (Assembled shows the design's own placements). A shown view stays until another row is
+/// picked. Drawn only while the design has an exploded view, or a deleted view's placements are
+/// still shown (so Assembled can put the parts back), so designs without any look as they did.
+fn exploded_view_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut Actions) {
+    if !has_exploded_views_folder(app) {
+        return;
+    }
+    let key = "explodedviews";
+    let open = is_open(app, key, true);
+    let r = node_row(
+        rows,
+        Spec { key, ..Default::default() },
+        Row { depth, fold: Some(open), icon: "folder", label: tr!("ui.exploded_views"), ..Default::default() },
+    );
+    if r.fold || r.clicked {
+        toggle(app, key, true);
+    }
+    if let Some(p) = r.secondary {
+        acts.menu = Some((p, Target::ExplodedViews));
+    }
+    if !open {
+        return;
+    }
+    // A dialog's preview is no view of the design's, even with the same placements.
+    let shown = solidcraft_engine::shown_exploded_view(&app.session).filter(|_| !motion_preview_open(app));
+    // A view's placements stay shown after the view is deleted (#30315): Assembled is marked only
+    // once the parts are back where the design places them.
+    let apart = !app.session.exploded.is_empty();
+    let hint = tr!("ui.exploded_views_show");
+    let r = node_row(
+        rows,
+        Spec { key: "explodedview:assembled", ..Default::default() },
+        Row {
+            depth: depth + 1,
+            icon: "component",
+            label: tr!("ui.exploded_views_assembled"),
+            radio: Some(!apart),
+            radio_hint: hint,
+            ..Default::default()
+        },
+    );
+    publish_radio(&r, "explodedview:assembled");
+    if (r.radio || r.double) && apart {
+        show_exploded_view(app, None);
+    }
+    if let Some(p) = r.secondary {
+        acts.menu = Some((p, Target::ExplodedViews));
+    }
+    let views: Vec<(u64, String)> = app.session.doc.assembly.exploded.iter().map(|v| (v.id, v.name.clone())).collect();
+    for (id, name) in views {
+        let row_key = format!("explodedview:{id}");
+        let r = node_row(
+            rows,
+            Spec { key: &row_key, ..Default::default() },
+            Row {
+                depth: depth + 1,
+                icon: "explode",
+                label: &name,
+                name: true,
+                radio: Some(shown == Some(id)),
+                radio_hint: hint,
+                ..Default::default()
+            },
+        );
+        publish_radio(&r, &row_key);
+        if (r.radio || r.double) && shown != Some(id) {
+            show_exploded_view(app, Some(id));
+        }
+        if let Some(p) = r.secondary {
+            acts.menu = Some((p, Target::ExplodedView { id }));
+        }
+    }
+}
+
+/// The scenario handle of a row's radio, `activate:<key>`, as placements publish theirs.
+fn publish_radio(r: &Hit, key: &str) {
+    if let Some(at) = r.radio_at {
+        crate::scenario::publish_handle(&format!("activate:{key}"), at);
+    }
+}
+
+/// Whether a motion dialog (Exploded View or Motion Study) is open: it shows its own preview in
+/// place of the occurrences' placements and puts back what was shown when it is cancelled, so
+/// the Exploded Views folder shows no view meanwhile (#26898).
+fn motion_preview_open(app: &SolveApp) -> bool {
+    use crate::dialogs_motion::Mo;
+    matches!(app.dialog.as_ref().map(|d| &d.kind), Some(crate::dialogs::Kind::Motion(Mo::Explode { .. } | Mo::MotionStudy { .. })))
+}
+
+/// Show exploded view `id`, or the design's own placements (None), as Show Exploded View does.
+pub fn show_exploded_view(app: &mut SolveApp, id: Option<u64>) {
+    if motion_preview_open(app) {
+        return;
+    }
+    if let Err(e) = app.run("explode.show", json!({ "view": id })) {
+        app.set_status(e, true);
+    }
+}
+
+/// The menu of the Exploded Views folder (and its Assembled row): a new view, and back to the
+/// design's own placements while a view is shown.
+pub fn exploded_views_items(app: &SolveApp) -> Vec<Item> {
+    let apart = !app.session.exploded.is_empty();
+    vec![
+        crate::context_menu::cmd(app, "explode.create", "Exploded View"),
+        Item::action("explode.show", "Collapse", "component").with(json!({ "view": null })).on_if(apart && !motion_preview_open(app)),
+    ]
+}
+
+/// The menu of one exploded view in the Exploded Views folder.
+pub fn exploded_view_items(app: &SolveApp, id: u64) -> Vec<Item> {
+    let shown = solidcraft_engine::shown_exploded_view(&app.session) == Some(id);
+    vec![
+        Item::action("explode.show", "Show", "explode").with(json!({ "view": id })).on_if(!shown && !motion_preview_open(app)),
+        Item::sep(),
+        Item::action("explode.delete", "Delete", "delete").with(json!({ "view": id })),
+    ]
 }
 
 /// Select a named selection's items again (#18716).
@@ -5122,7 +5290,7 @@ fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut
         let lost = lost.map(|why| crate::ui_kit::StatusTip { warning: Some(why), ..Default::default() });
         let r = node_row(
             rows,
-            Spec { key: &canvas_key, ..Default::default() },
+            Spec { key: &canvas_key, item: true, class: class::CANVAS, ..Default::default() },
             Row {
                 depth: depth + 1,
                 eye: Some(visible),
@@ -5146,15 +5314,16 @@ fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut
             if r.slow_rename {
                 app.tree.picked_canvases = vec![id];
             } else {
-                if !rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl) {
+                if r.keyed || !rows.ui().input(|i| i.modifiers.command || i.modifiers.ctrl) {
                     app.tree.picked_canvases.clear();
                     app.tree.picked_components.clear();
                     app.tree.picked_joints.clear();
                     let _ = app.run("select.clear", json!({}));
                 }
-                if selected {
+                // A plain click on the picked canvas unpicks it; an arrow key moving onto it picks it.
+                if selected && !r.keyed {
                     app.tree.picked_canvases.retain(|c| *c != id);
-                } else {
+                } else if !app.tree.picked_canvases.contains(&id) {
                     app.tree.picked_canvases.push(id);
                 }
             }
@@ -5177,7 +5346,7 @@ fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut
 }
 
 /// The menu of a point cloud.
-pub fn point_cloud_items(app: &SolveApp, id: u64) -> Vec<Item> {
+pub fn point_cloud_items(app: &SolveApp, id: ObjectId) -> Vec<Item> {
     point_clouds::items(app, id)
 }
 
@@ -5223,6 +5392,29 @@ pub fn canvas_items(app: &SolveApp, id: ObjectId) -> Vec<Item> {
 /// the image and their true distance) or straightening it (two points along an edge of the
 /// image and the direction that edge should have, #11989). Live edits of one opening are one
 /// undo step. Tracing a region (#20798) takes one click on the image and a colour tolerance.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CanvasGripKind {
+    Move,
+    Scale,
+    Rotate,
+    Opacity,
+    FlipH,
+    FlipV,
+    StretchX,
+    StretchY,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct CanvasEditDrag {
+    pub(crate) kind: CanvasGripKind,
+    pub(crate) depth: usize,
+    pub(crate) pointer: [f64; 2],
+    pub(crate) center: [f64; 2],
+    pub(crate) width: f64,
+    pub(crate) height: f64,
+    pub(crate) angle: f64,
+}
+
 #[derive(Clone, Debug)]
 pub struct CanvasPanel {
     pub canvas: ObjectId,
@@ -5249,6 +5441,10 @@ pub struct CanvasPanel {
     pub angle: f64,
     /// Next viewport click sets Point A (`0`) or Point B (`1`) (#9108).
     pub next: u8,
+    /// Calibration marker currently dragged with the primary pointer.
+    pub(crate) dragging: Option<u8>,
+    /// Direct manipulation active while Edit Canvas is open.
+    pub(crate) edit_drag: Option<CanvasEditDrag>,
     /// A click on the image has set Point B: Straighten's hint then asks for the direction and
     /// the Straighten button rather than for Point A again (#11989).
     pub picked_both: bool,
@@ -5280,6 +5476,8 @@ impl CanvasPanel {
             direction: 0,
             angle: 0.0,
             next: 0,
+            dragging: None,
+            edit_drag: None,
             picked_both: false,
         }
     }
@@ -5338,7 +5536,7 @@ pub(crate) fn pick_sketch_into_dialog(app: &mut SolveApp, id: u64) -> bool {
 
 /// Browser picks go only into compatible active dialog inputs. Outside a dialog, planes and
 /// axes become the selection; body rows use the ordinary Ctrl/Shift-aware selection path.
-fn pick_from_browser(app: &mut SolveApp, x: Sel) {
+fn pick_from_browser(app: &mut SolveApp, x: Sel, how: Option<&How>) {
     // The chat's picker takes a body into Bodies whichever list is active (#11318).
     if let (Sel::Body { .. }, Some(d)) = (&x, app.dialog.as_mut()) {
         d.activate_input_taking(crate::selection::BODIES);
@@ -5373,6 +5571,9 @@ fn pick_from_browser(app: &mut SolveApp, x: Sel) {
     };
     if let Some(mut d) = app.dialog.take() {
         if let Some(sel) = d.candidate(&app.session, &hit) {
+            if matches!(how, Some(How::Toggle | How::Range(_) | How::RangeAdd(_))) {
+                d.prepare_add_pick(&app.session, &sel);
+            }
             d.pick(&app.session, sel);
         }
         app.dialog = Some(d);
@@ -5534,6 +5735,7 @@ impl Entry {
             app.session.selection.contains(s)
                 || matches!(s, Sel::Feature { id } if app.session.active_sketch == Some(*id))
                 || crate::dialogs_move::picked(app, s)
+                || (matches!(s, Sel::Feature { .. }) && app.dialog.as_ref().is_some_and(|d| d.items().contains(s)))
         })
     }
 }
@@ -6052,7 +6254,7 @@ fn entry_row(
     .then(|| format!("{}/features", e.row_key));
     let built_open = built_key.as_deref().is_some_and(|key| is_open(app, key, false));
     if !rows.next_visible() && !patterns_open && !revealed && !built_open {
-        rows.skip(node_id(&e.row_key), Selectable::Yes(0));
+        rows.skip(node_id(&e.row_key), depth, Selectable::Yes(0));
         return;
     }
     let built: Vec<u64> = match &built_key {
@@ -6065,7 +6267,10 @@ fn entry_row(
     let built_key = built_key.filter(|_| !built.is_empty());
     let (selected, mark) = acts.lit.row(app, e);
     let visible = e.is_visible(app);
-    let eye_note = (visible && parent_hidden && (comp == 0 || path.is_some()))
+    // The open sketch is drawn even in a hidden folder.
+    let drawn_open =
+        folder == "sketches" && e.key.parse().is_ok_and(|id| solidcraft_engine::view::open_sketch_drawn_at(&app.session, id, path.unwrap_or(&[])));
+    let eye_note = (visible && parent_hidden && !drawn_open && (comp == 0 || path.is_some()))
         .then(|| app.session.item_hiding_folder(&solidcraft_engine::Session::folder_scope(path.unwrap_or(&[])), comp, folder, &e.key))
         .flatten()
         .map(|key| hidden_by_folder(app, &key));
@@ -6111,6 +6316,7 @@ fn entry_row(
         Spec {
             key: &e.row_key,
             item: true,
+            class: class::MODEL,
             drag: unsearched.then_some(DRAG_ITEMS),
             drops: panel::Drops { before: true, into: false },
             accept: Some(&accept),
@@ -6205,7 +6411,7 @@ fn entry_row(
         // asking for the rows between this one and the anchor.
         if folder == "construction" || (folder == "bodies" && !shift && app.dialog.is_some()) {
             if let Some(s) = e.sel.clone() {
-                pick_from_browser(app, s);
+                pick_from_browser(app, s, r.how.as_ref());
             }
         } else if folder == "sketches"
             && !rows.ui().input(|i| i.modifiers.any())
@@ -6282,7 +6488,7 @@ fn entry_row(
     if patterns_open && let Some(Sel::Feature { id }) = &e.sel {
         let dim = !visible || parent_hidden;
         crate::sketch_pattern_tree::browser_rows(app, rows, *id, depth + 1, path.map(|path| (comp, path)), dim);
-        crate::sketch_link_tree::browser_rows(app, rows, *id, depth + 1, dim);
+        crate::sketch_link_tree::browser_rows(app, rows, *id, depth + 1, path.map(|path| (comp, path)), dim);
         crate::sketch_group_tree::browser_rows(app, rows, *id, depth + 1, path.map(|path| (comp, path)), dim);
     }
     if built_open && built_key.is_some() {
@@ -6492,24 +6698,30 @@ pub fn dims_overlay(app: &SolveApp, painter: &egui::Painter, proj: &crate::viewp
     crate::dim_view::set_model_drawn(Vec::new());
     let shown = &app.session.visibility.shown_dimensions;
     // Edit Dimensions' sketch is usually one a feature used up, so hidden: its dimensions show anyway.
-    let edit = app.viewport.edit_dimensions.filter(|id| !shown.contains(id));
+    let edit = app.viewport.edit_dimensions;
     let annotations = !app.session.doc.annotations.planes.is_empty();
     if shown.is_empty() && edit.is_none() && !annotations {
         return;
     }
+    // Show Dimension draws the dimensions of a sketch an Extrude used up, and so hid: that is when
+    // they are asked for. A sketch the user hid with its eye, a hidden part or a hidden Sketches
+    // folder takes them away.
+    let placed = |id: &u64| {
+        !app.session.visibility.hidden_sketches.contains(id)
+            && app.session.feature_placement_visible(*id)
+            && !app.session.feature_folder_hidden(*id, "sketches")
+    };
+    let mut ids: Vec<u64> = shown.iter().copied().filter(placed).collect();
+    // A sketch both shown and under Edit Dimensions is drawn once.
+    ids.extend(edit.filter(|id| !ids.contains(id)));
     let mut drawn = Vec::new();
     let st = crate::open_meshing::still_world(app);
-    for id in shown
-        .iter()
-        .copied()
-        .filter(|id| solidcraft_engine::view::sketch_shown(&app.session, *id))
-        .chain(edit)
-        .filter(|id| app.session.active_sketch != Some(*id))
-    {
+    for id in ids.into_iter().filter(|id| app.session.active_sketch != Some(*id)) {
         let Some(ss) = st.sketch(id) else { continue };
-        // A sketch picked itself (not a feature or its face, whose values show instead), used up
-        // and so hidden: its lines under its dimensions, faint.
-        if Some(id) == edit && app.viewport.edit_feature.is_none() && !sketch_visible(app, id) {
+        // A hidden sketch: its lines under its dimensions, faint. Not under a feature's own values
+        // (Edit Dimensions on a feature or its face), unless the sketch's dimensions are shown too.
+        let feature_values = Some(id) == edit && app.viewport.edit_feature.is_some() && !shown.contains(&id);
+        if !feature_values && !sketch_visible(app, id) {
             sketch_shadow(app, painter, proj, &ss.sketch, &ss.plane);
         }
         sketch_dims(app, painter, proj, id, &ss.sketch, &ss.plane, &ss.report.failing, false, &mut drawn);
@@ -6767,10 +6979,7 @@ pub fn answer_capture(app: &mut SolveApp, action: &str) -> Result<(), String> {
 pub(crate) fn body_rows(app: &SolveApp) -> Vec<String> {
     entries(app, 0, "bodies").into_iter().map(|e| e.key).collect()
 }
-
-/// SolidWorks-style inline scope selector ("This Configuration", "All Configurations",
-/// "Specify Configurations...") rendered next to dimension or feature inputs when the
-/// document has configurations. Returns `false` if the design has no configuration table yet.
+/// Inline scope selector ("This Configuration", "All Configurations", "Specify Configurations...") rendered next to dimension or feature inputs.
 pub(crate) fn config_scope_selector(
     app: &SolveApp,
     ui: &mut egui::Ui,
@@ -6793,41 +7002,39 @@ pub(crate) fn config_scope_selector(
         ConfigEditScope::Specify { rows: picked } => format!("Specify ({} selected)", picked.len()),
     };
 
-    egui::ComboBox::from_id_salt(id_salt)
-        .selected_text(label)
-        .show_ui(ui, |ui| {
-            if active_name.is_some() {
-                let is_this = matches!(scope, ConfigEditScope::ThisConfiguration);
-                if ui.selectable_label(is_this, "This Configuration").clicked() {
-                    *scope = ConfigEditScope::ThisConfiguration;
-                }
+    egui::ComboBox::from_id_salt(id_salt).selected_text(label).show_ui(ui, |ui| {
+        if active_name.is_some() {
+            let is_this = matches!(scope, ConfigEditScope::ThisConfiguration);
+            if ui.selectable_label(is_this, "This Configuration").clicked() {
+                *scope = ConfigEditScope::ThisConfiguration;
             }
-            let is_all = matches!(scope, ConfigEditScope::AllConfigurations);
-            if ui.selectable_label(is_all, "All Configurations").clicked() {
-                *scope = ConfigEditScope::AllConfigurations;
-            }
-            let is_specify = matches!(scope, ConfigEditScope::Specify { .. });
-            if ui.selectable_label(is_specify, "Specify Configurations...").clicked() && !is_specify {
-                let initial = app.session.doc.configs.active_row().map(|r| vec![r.id]).unwrap_or_default();
-                *scope = ConfigEditScope::Specify { rows: initial };
-            }
+        }
+        let is_all = matches!(scope, ConfigEditScope::AllConfigurations);
+        if ui.selectable_label(is_all, "All Configurations").clicked() {
+            *scope = ConfigEditScope::AllConfigurations;
+        }
+        let is_specify = matches!(scope, ConfigEditScope::Specify { .. });
+        if ui.selectable_label(is_specify, "Specify Configurations...").clicked() && !is_specify {
+            let initial = app.session.doc.configs.active_row().map(|r| vec![r.id]).unwrap_or_default();
+            *scope = ConfigEditScope::Specify { rows: initial };
+        }
 
-            if let ConfigEditScope::Specify { rows: picked } = scope {
-                ui.separator();
-                for row in rows {
-                    let mut checked = picked.contains(&row.id);
-                    if ui.checkbox(&mut checked, &row.name).changed() {
-                        if checked {
-                            if !picked.contains(&row.id) {
-                                picked.push(row.id);
-                            }
-                        } else {
-                            picked.retain(|id| *id != row.id);
+        if let ConfigEditScope::Specify { rows: picked } = scope {
+            ui.separator();
+            for row in rows {
+                let mut checked = picked.contains(&row.id);
+                if ui.checkbox(&mut checked, &row.name).changed() {
+                    if checked {
+                        if !picked.contains(&row.id) {
+                            picked.push(row.id);
                         }
+                    } else {
+                        picked.retain(|id| *id != row.id);
                     }
                 }
             }
-        });
+        }
+    });
     true
 }
 

@@ -523,7 +523,7 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
         let t = &mut s.doc_mut().configs;
         let removed = t.rows.remove(i);
         std::sync::Arc::make_mut(&mut t.row_identities).remove(&removed.id);
-        t.display_states.retain(|ds| ds.config_id != Some(removed.id)); 
+        t.display_states.retain(|ds| ds.config_id != Some(removed.id));
         t.config_display_states.remove(&removed.id);
         if t.active.as_deref() == Some(name.as_str()) {
             t.active = None;
@@ -683,7 +683,6 @@ fn row(s: &mut Session, p: &Value) -> Result<Value> {
     let index = s.doc.configs.rows.iter().position(|r| r.name == validated_name).ok_or_else(|| bad(cmd, "saved row missing"))?;
     let id = s.doc.configs.rows.get(index).ok_or_else(|| bad(cmd, "saved row missing"))?.id;
     row_reply(s, p, id, validated_name, Some(index), false)
-
 }
 
 /// `config.row`'s reply: the whole table unless the call asks for `reply: short`.
@@ -986,7 +985,7 @@ impl Failures {
 /// `config.preview` return it.
 fn activation(s: &mut Session, p: &Value, failures: Failures) -> Result<ConfigActivation> {
     if s.doc.configs.link_display_states {
-    save_active_display_state(s);
+        save_active_display_state(s);
     }
     let cmd = "config.activate";
     let key = p.get("row").and_then(RowKey::read).ok_or_else(|| bad(cmd, "`row` is required"))?;
@@ -1035,22 +1034,22 @@ fn activation(s: &mut Session, p: &Value, failures: Failures) -> Result<ConfigAc
     s.model.unprime_after(offered);
     settled?;
     if s.doc.configs.link_display_states
-    && let Some(cfg_id) = s.doc.configs.active_row().map(|r| r.id)
+        && let Some(cfg_id) = s.doc.configs.active_row().map(|r| r.id)
     {
-    let ds_id = s
-        .doc
-        .configs
-        .config_display_states
-        .get(&cfg_id)
-        .copied()
-        .or_else(|| s.doc.configs.display_states.iter().find(|ds| ds.config_id == Some(cfg_id)).map(|ds| ds.id));
-    if let Some(ds) = ds_id.and_then(|id| s.doc.configs.display_state(id).cloned()) {
-        s.visibility = ds.visibility;
-        s.visibility.before_isolate = None;
-        s.doc_mut().apply_display_appearances(&ds.appearances, true);
-        s.doc_mut().configs.active_display_state = Some(ds.id);
-        s.refresh_display();
-    }
+        let ds_id = s
+            .doc
+            .configs
+            .config_display_states
+            .get(&cfg_id)
+            .copied()
+            .or_else(|| s.doc.configs.display_states.iter().find(|ds| ds.config_id == Some(cfg_id)).map(|ds| ds.id));
+        if let Some(ds) = ds_id.and_then(|id| s.doc.configs.display_state(id).cloned()) {
+            s.visibility = ds.visibility;
+            s.visibility.before_isolate = None;
+            s.doc_mut().apply_display_appearances(&ds.appearances, true);
+            s.doc_mut().configs.active_display_state = Some(ds.id);
+            s.refresh_display();
+        }
     }
 
     s.config_baseline = Some((s.document_id.clone(), s.doc.clone()));
@@ -1371,7 +1370,171 @@ fn preview(s: &mut Session, p: &Value) -> Result<Value> {
         Some(trial.doc.param_rows().iter().map(|r| serde_json::to_value(r).map_err(|e| bad(cmd, e.to_string()))).collect::<Result<Vec<_>>>()?);
     to_reply(cmd, out)
 }
+/// Persist current live visibility & appearances into the active display state (if one is active).
+fn save_active_display_state(s: &mut Session) {
+    let Some(active_ds) = s.doc.configs.active_display_state else { return };
+    let mut vis = s.visibility.clone();
+    vis.before_isolate = None;
+    let app_snap = s.doc.capture_display_appearances();
+    if let Some(ds) = s.doc_mut().configs.display_states.iter_mut().find(|d| d.id == active_ds) {
+        ds.visibility = vis;
+        ds.appearances = app_snap;
+    }
+}
 
+fn display_state_reply(s: &Session, cmd: &str) -> Result<Value> {
+    let active = s.doc.configs.active_display_state;
+    let states = s
+        .doc
+        .configs
+        .visible_display_states()
+        .into_iter()
+        .map(|ds| DisplayStateSummary { id: ds.id, name: ds.name.clone(), config_id: ds.config_id, active: active == Some(ds.id) })
+        .collect();
+    to_reply(cmd, DisplayStateListReply { linked: s.doc.configs.link_display_states, active, states, param_warnings: Vec::new() })
+}
+
+fn resolve_display_state_id(s: &Session, key: RowKey<'_>, cmd: &str) -> Result<u64> {
+    let active_cfg = s.doc.configs.active_row().map(|r| r.id);
+    match key {
+        RowKey::Id(id) => s.doc.configs.display_state(id).map(|d| d.id).ok_or_else(|| bad(cmd, format!("no display state {id}"))),
+        RowKey::Name(name) => {
+            s.doc.configs.display_state_by_name(name, active_cfg).map(|d| d.id).ok_or_else(|| bad(cmd, format!("no display state `{name}`")))
+        }
+    }
+}
+
+fn display_state(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "config.display_state";
+
+    if let Some(link) = bool_(p, "link") {
+        save_active_display_state(s);
+        let active_cfg = s.doc.configs.active_row().map(|r| r.id);
+        let current_vis = s.visibility.clone();
+        let doc = s.doc_mut();
+        doc.configs.link_display_states = link;
+        if link {
+            // Ensure every existing configuration row has at least one linked display state.
+            let row_ids: Vec<u64> = doc.configs.rows.iter().map(|r| r.id).collect();
+            for row_id in row_ids {
+                if !doc.configs.display_states.iter().any(|ds| ds.config_id == Some(row_id)) {
+                    let ds_id =
+                        doc.add_display_state("Display State-1".into(), Some(row_id), current_vis.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+                    doc.configs.config_display_states.insert(row_id, ds_id);
+                }
+            }
+            if let Some(cfg_id) = active_cfg {
+                let target = doc
+                    .configs
+                    .config_display_states
+                    .get(&cfg_id)
+                    .copied()
+                    .or_else(|| doc.configs.display_states.iter().find(|ds| ds.config_id == Some(cfg_id)).map(|ds| ds.id));
+                doc.configs.active_display_state = target;
+            }
+        }
+        if p.get("name").is_none() {
+            return display_state_reply(s, cmd);
+        }
+    }
+
+    let Some(key_val) = p.get("name") else {
+        return display_state_reply(s, cmd);
+    };
+    let key = RowKey::read(key_val).ok_or_else(|| bad(cmd, "`name` must be a display state name or id"))?;
+    let active_cfg = s.doc.configs.active_row().map(|r| r.id);
+    let existing_id = match key {
+        RowKey::Id(id) => Some(resolve_display_state_id(s, RowKey::Id(id), cmd)?),
+        RowKey::Name(name) => s.doc.configs.display_state_by_name(name, active_cfg).map(|d| d.id),
+    };
+
+    if bool_(p, "delete").unwrap_or(false) {
+        let id = existing_id.ok_or_else(|| bad(cmd, format!("no display state `{key}`")))?;
+        let cfg = &mut s.doc_mut().configs;
+        cfg.display_states.retain(|d| d.id != id);
+        cfg.config_display_states.retain(|_, v| *v != id);
+        if cfg.active_display_state == Some(id) {
+            cfg.active_display_state = cfg.visible_display_states().first().map(|d| d.id);
+        }
+        return display_state_reply(s, cmd);
+    }
+
+    if let Some(new_name) = str_(p, "rename").map(str::trim) {
+        let id = existing_id.ok_or_else(|| bad(cmd, format!("no display state `{key}`")))?;
+        if new_name.is_empty() || new_name.len() > 128 {
+            return Err(bad(cmd, "rename requires a nonempty name up to 128 bytes"));
+        }
+        if s.doc.configs.display_state_by_name(new_name, active_cfg).is_some_and(|d| d.id != id) {
+            return Err(bad(cmd, format!("display state `{new_name}` already exists")));
+        }
+        if let Some(ds) = s.doc_mut().configs.display_states.iter_mut().find(|d| d.id == id) {
+            ds.name = new_name.to_string();
+        }
+        return display_state_reply(s, cmd);
+    }
+
+    if bool_(p, "capture").unwrap_or(false) {
+        let id = existing_id.ok_or_else(|| bad(cmd, format!("no display state `{key}`")))?;
+        let mut vis = s.visibility.clone();
+        vis.before_isolate = None;
+        let app_snap = s.doc.capture_display_appearances();
+        if let Some(ds) = s.doc_mut().configs.display_states.iter_mut().find(|d| d.id == id) {
+            ds.visibility = vis;
+            ds.appearances = app_snap;
+        }
+        return display_state_reply(s, cmd);
+    }
+
+    // Create a new display state (copying `from` or capturing live session state).
+    let RowKey::Name(name) = key else {
+        return Err(bad(cmd, "pass a new name to create a display state"));
+    };
+    let name = name.trim();
+    if name.is_empty() || name.len() > 128 {
+        return Err(bad(cmd, "`name` must be 1..128 bytes"));
+    }
+    if existing_id.is_some() {
+        return Err(bad(cmd, format!("display state `{name}` already exists")));
+    }
+    let owner = s.doc.configs.link_display_states.then_some(active_cfg).flatten();
+    let (vis, app_snap) = if let Some(from_val) = p.get("from").filter(|v| !v.is_null()) {
+        let from_key = RowKey::read(from_val).ok_or_else(|| bad(cmd, "`from` must be a display state name or id"))?;
+        let from_id = resolve_display_state_id(s, from_key, cmd)?;
+        let src = s.doc.configs.display_state(from_id).ok_or_else(|| bad(cmd, "source display state missing"))?;
+        (src.visibility.clone(), src.appearances.clone())
+    } else {
+        (s.visibility.clone(), s.doc.capture_display_appearances())
+    };
+    let id = s.doc_mut().add_display_state(name.to_string(), owner, vis).map_err(|e| bad(cmd, e.to_string()))?;
+    if let Some(ds) = s.doc_mut().configs.display_states.iter_mut().find(|d| d.id == id) {
+        ds.appearances = app_snap;
+    }
+    s.doc_mut().configs.active_display_state = Some(id);
+    if let Some(cfg_id) = owner {
+        s.doc_mut().configs.config_display_states.insert(cfg_id, id);
+    }
+    display_state_reply(s, cmd)
+}
+
+fn display_state_activate(s: &mut Session, p: &Value) -> Result<Value> {
+    let cmd = "config.display_state.activate";
+    let key = p.get("state").and_then(RowKey::read).ok_or_else(|| bad(cmd, "`state` is required"))?;
+    let target_id = resolve_display_state_id(s, key, cmd)?;
+    save_active_display_state(s);
+
+    let ds = s.doc.configs.display_state(target_id).cloned().ok_or_else(|| bad(cmd, format!("no display state {target_id}")))?;
+    s.visibility = ds.visibility;
+    s.visibility.before_isolate = None;
+    s.doc_mut().apply_display_appearances(&ds.appearances, false);
+    s.doc_mut().configs.active_display_state = Some(target_id);
+    if s.doc.configs.link_display_states
+        && let Some(cfg_id) = s.doc.configs.active_row().map(|r| r.id)
+    {
+        s.doc_mut().configs.config_display_states.insert(cfg_id, target_id);
+    }
+    s.refresh_display();
+    display_state_reply(s, cmd)
+}
 #[cfg(test)]
 mod tests {
     use cad_geom::det::DetMath;
@@ -4007,183 +4170,4 @@ mod tests {
         assert_eq!(s.doc.text_params, before);
         assert_eq!(back["matches"], true, "{back}");
     }
-}
-/// Persist current live visibility & appearances into the active display state (if one is active).
-fn save_active_display_state(s: &mut Session) {
-    let Some(active_ds) = s.doc.configs.active_display_state else { return };
-    let mut vis = s.visibility.clone();
-    vis.before_isolate = None;
-    let app_snap = s.doc.capture_display_appearances();
-    if let Some(ds) = s.doc_mut().configs.display_states.iter_mut().find(|d| d.id == active_ds) {
-        ds.visibility = vis;
-        ds.appearances = app_snap;
-    }
-}
-
-fn display_state_reply(s: &Session, cmd: &str) -> Result<Value> {
-    let active = s.doc.configs.active_display_state;
-    let states = s
-        .doc
-        .configs
-        .visible_display_states()
-        .into_iter()
-        .map(|ds| DisplayStateSummary {
-            id: ds.id,
-            name: ds.name.clone(),
-            config_id: ds.config_id,
-            active: active == Some(ds.id),
-        })
-        .collect();
-    to_reply(cmd, DisplayStateListReply { linked: s.doc.configs.link_display_states, active, states, param_warnings: Vec::new() })
-}
-
-fn resolve_display_state_id(s: &Session, key: RowKey<'_>, cmd: &str) -> Result<u64> {
-    let active_cfg = s.doc.configs.active_row().map(|r| r.id);
-    match key {
-        RowKey::Id(id) => s
-            .doc
-            .configs
-            .display_state(id)
-            .map(|d| d.id)
-            .ok_or_else(|| bad(cmd, format!("no display state {id}"))),
-        RowKey::Name(name) => s
-            .doc
-            .configs
-            .display_state_by_name(name, active_cfg)
-            .map(|d| d.id)
-            .ok_or_else(|| bad(cmd, format!("no display state `{name}`"))),
-    }
-}
-
-fn display_state(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "config.display_state";
-
-    if let Some(link) = bool_(p, "link") {
-        save_active_display_state(s);
-        let active_cfg = s.doc.configs.active_row().map(|r| r.id);
-        let current_vis = s.visibility.clone();
-        let doc = s.doc_mut();
-        doc.configs.link_display_states = link;
-        if link {
-            // Ensure every existing configuration row has at least one linked display state.
-            let row_ids: Vec<u64> = doc.configs.rows.iter().map(|r| r.id).collect();
-            for row_id in row_ids {
-                if !doc.configs.display_states.iter().any(|ds| ds.config_id == Some(row_id)) {
-                    let ds_id = doc
-                        .add_display_state("Display State-1".into(), Some(row_id), current_vis.clone())
-                        .map_err(|e| bad(cmd, e.to_string()))?;
-                    doc.configs.config_display_states.insert(row_id, ds_id);
-                }
-            }
-            if let Some(cfg_id) = active_cfg {
-                let target = doc
-                    .configs
-                    .config_display_states
-                    .get(&cfg_id)
-                    .copied()
-                    .or_else(|| doc.configs.display_states.iter().find(|ds| ds.config_id == Some(cfg_id)).map(|ds| ds.id));
-                doc.configs.active_display_state = target;
-            }
-        }
-        if p.get("name").is_none() {
-            return display_state_reply(s, cmd);
-        }
-    }
-
-    let Some(key_val) = p.get("name") else {
-        return display_state_reply(s, cmd);
-    };
-    let key = RowKey::read(key_val).ok_or_else(|| bad(cmd, "`name` must be a display state name or id"))?;
-    let active_cfg = s.doc.configs.active_row().map(|r| r.id);
-    let existing_id = match key {
-        RowKey::Id(id) => Some(resolve_display_state_id(s, RowKey::Id(id), cmd)?),
-        RowKey::Name(name) => s.doc.configs.display_state_by_name(name, active_cfg).map(|d| d.id),
-    };
-
-    if bool_(p, "delete").unwrap_or(false) {
-        let id = existing_id.ok_or_else(|| bad(cmd, format!("no display state `{key}`")))?;
-        let cfg = &mut s.doc_mut().configs;
-        cfg.display_states.retain(|d| d.id != id);
-        cfg.config_display_states.retain(|_, v| *v != id);
-        if cfg.active_display_state == Some(id) {
-            cfg.active_display_state = cfg.visible_display_states().first().map(|d| d.id);
-        }
-        return display_state_reply(s, cmd);
-    }
-
-    if let Some(new_name) = str_(p, "rename").map(str::trim) {
-        let id = existing_id.ok_or_else(|| bad(cmd, format!("no display state `{key}`")))?;
-        if new_name.is_empty() || new_name.len() > 128 {
-            return Err(bad(cmd, "rename requires a nonempty name up to 128 bytes"));
-        }
-        if s.doc.configs.display_state_by_name(new_name, active_cfg).is_some_and(|d| d.id != id) {
-            return Err(bad(cmd, format!("display state `{new_name}` already exists")));
-        }
-        if let Some(ds) = s.doc_mut().configs.display_states.iter_mut().find(|d| d.id == id) {
-            ds.name = new_name.to_string();
-        }
-        return display_state_reply(s, cmd);
-    }
-
-    if bool_(p, "capture").unwrap_or(false) {
-        let id = existing_id.ok_or_else(|| bad(cmd, format!("no display state `{key}`")))?;
-        let mut vis = s.visibility.clone();
-        vis.before_isolate = None;
-        let app_snap = s.doc.capture_display_appearances();
-        if let Some(ds) = s.doc_mut().configs.display_states.iter_mut().find(|d| d.id == id) {
-            ds.visibility = vis;
-            ds.appearances = app_snap;
-        }
-        return display_state_reply(s, cmd);
-    }
-
-    // Create a new display state (copying `from` or capturing live session state).
-    let RowKey::Name(name) = key else {
-        return Err(bad(cmd, "pass a new name to create a display state"));
-    };
-    let name = name.trim();
-    if name.is_empty() || name.len() > 128 {
-        return Err(bad(cmd, "`name` must be 1..128 bytes"));
-    }
-    if existing_id.is_some() {
-        return Err(bad(cmd, format!("display state `{name}` already exists")));
-    }
-    let owner = s.doc.configs.link_display_states.then_some(active_cfg).flatten();
-    let (vis, app_snap) = if let Some(from_val) = p.get("from").filter(|v| !v.is_null()) {
-        let from_key = RowKey::read(from_val).ok_or_else(|| bad(cmd, "`from` must be a display state name or id"))?;
-        let from_id = resolve_display_state_id(s, from_key, cmd)?;
-        let src = s.doc.configs.display_state(from_id).ok_or_else(|| bad(cmd, "source display state missing"))?;
-        (src.visibility.clone(), src.appearances.clone())
-    } else {
-        (s.visibility.clone(), s.doc.capture_display_appearances())
-    };
-    let id = s.doc_mut().add_display_state(name.to_string(), owner, vis).map_err(|e| bad(cmd, e.to_string()))?;
-    if let Some(ds) = s.doc_mut().configs.display_states.iter_mut().find(|d| d.id == id) {
-        ds.appearances = app_snap;
-    }
-    s.doc_mut().configs.active_display_state = Some(id);
-    if let Some(cfg_id) = owner {
-        s.doc_mut().configs.config_display_states.insert(cfg_id, id);
-    }
-    display_state_reply(s, cmd)
-}
-
-fn display_state_activate(s: &mut Session, p: &Value) -> Result<Value> {
-    let cmd = "config.display_state.activate";
-    let key = p.get("state").and_then(RowKey::read).ok_or_else(|| bad(cmd, "`state` is required"))?;
-    let target_id = resolve_display_state_id(s, key, cmd)?;
-    save_active_display_state(s);
-
-    let ds = s.doc.configs.display_state(target_id).cloned().ok_or_else(|| bad(cmd, format!("no display state {target_id}")))?;
-    s.visibility = ds.visibility;
-    s.visibility.before_isolate = None;
-    s.doc_mut().apply_display_appearances(&ds.appearances, false);
-    s.doc_mut().configs.active_display_state = Some(target_id);
-    if s.doc.configs.link_display_states
-        && let Some(cfg_id) = s.doc.configs.active_row().map(|r| r.id)
-    {
-        s.doc_mut().configs.config_display_states.insert(cfg_id, target_id);
-    }
-    s.refresh_display();
-    display_state_reply(s, cmd)
 }
