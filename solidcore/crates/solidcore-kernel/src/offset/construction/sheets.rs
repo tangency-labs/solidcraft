@@ -83,10 +83,10 @@ use crate::nurbs::nurbs_srf::{decompose_srf, srf_band_bezier};
 use crate::nurbs::srf_basic::{Direction, Surface as Nurb};
 
 use super::bernstein::{
-    add3, add3_bounded, basis_table, cross, cross_bounded, deriv_u3, deriv_u3_bounded, deriv_v3,
+    add3_bounded, basis_table, cross, cross_bounded, deriv_u3, deriv_u3_bounded, deriv_v3,
     deriv_v3_bounded, div_v1_3, div_v1_3_bounded, dot, dot_bounded, eval3, flip_v3, mul3,
-    mul3_bounded, restrict3, rounded_up, scale3, scale3_bounded, sub3, sub3_bounded,
-    transpose_uv3, unbounded3, Bernstein2, Bernstein3, Binomials, Bounded, Bounded3, MAX_DEGREE,
+    mul3_bounded, restrict3, rounded_up, scale3, scale3_bounded, sub3, sub3_bounded, transpose_uv3,
+    unbounded3, Bernstein2, Bernstein3, Binomials, Bounded, Bounded3, MAX_DEGREE,
 };
 
 const OP: &str = "offset::construction::sheets";
@@ -611,7 +611,7 @@ fn recenter_bounded(p: &Bounded3, w: Option<&Bounded>) -> Result<Bounded3> {
         let f = Bernstein2::new(du, dv, coefficients)?;
         let size = f.max_abs_coefficient();
         let err = if size.is_finite() {
-            super::bernstein::rounded_up(c.err + mid.abs() * w_err + gamma(1) * size)
+            rounded_up(c.err + mid.abs() * w_err + gamma(1) * size)
         } else {
             f64::INFINITY
         };
@@ -2950,10 +2950,6 @@ struct ProofJob<'a> {
     mid: (f64, f64),
 }
 
-/// A patch's judgement in [`offset_net`]: the distance from the exact offset its judge states,
-/// and the splits that judge asks for (`[u, v]`).
-type Judged = (f64, [Option<f64>; 2]);
-
 /// [`patch_proof`] of every job, in the jobs' order ([`judge_patches`]).
 ///
 /// # Errors
@@ -3722,7 +3718,7 @@ fn sampled_patch_bound(
 
 /// One patch of a candidate net as [`offset_net`] judges it: its bound, the splits it asks
 /// for, and (proved) its certificates.
-type JudgedPatch = (f64, [Option<f64>; 2], Option<PatchProof>);
+type Judged = (f64, [Option<f64>; 2], Option<PatchProof>);
 
 /// [`certified_offset`] and [`sampled_offset`]: the net refined until every patch is within
 /// `tol`, judged as `judge` says.
@@ -3825,7 +3821,7 @@ fn offset_net(
         // (proved) its certificates. The cancel token is polled before each patch (#28777
         // review, docs/offset-and-shell.md §8.7), so a cancel stops the judging at the next
         // patch, not after the row.
-        let judged = each_beside(k, gp.len(), |wk, iu| -> Result<Vec<JudgedPatch>> {
+        let judged = each_beside(k, gp.len(), |wk, iu| -> Result<Vec<Judged>> {
             let (Some(row), Some(&a), Some(&bb)) = (gp.get(iu), gub.get(iu), gub.get(iu + 1))
             else {
                 return Err(invalid("offset u breakpoint"));
@@ -8652,8 +8648,13 @@ mod tests {
             vk.extend([1.0; 2]);
             turned_on(&profile, &vk, 2.0 * PI, 4)
         };
-        let refused =
-            revolution::revolution_offset_within(&k, &cylinder(6000), 0.5, 1e-6, revolution::Budget::FULL);
+        let refused = revolution::revolution_offset_within(
+            &k,
+            &cylinder(6000),
+            0.5,
+            1e-6,
+            revolution::Budget::FULL,
+        );
         assert!(
             matches!(refused, Err(SolidError::NotConverged { iterations: 0, .. })),
             "{:?}",
@@ -8695,8 +8696,13 @@ mod tests {
             vk.extend([1.0; 2]);
             turned_on(&profile, &vk, 2.0 * PI, 4)
         };
-        let refused =
-            revolution::revolution_offset_within(&k, &cone(6000), 0.5, 1e-6, revolution::Budget::FULL);
+        let refused = revolution::revolution_offset_within(
+            &k,
+            &cone(6000),
+            0.5,
+            1e-6,
+            revolution::Budget::FULL,
+        );
         assert!(
             matches!(refused, Err(SolidError::NotConverged { iterations: 0, .. })),
             "{:?}",
