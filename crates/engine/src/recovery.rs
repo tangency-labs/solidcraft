@@ -832,7 +832,10 @@ impl Snapshot {
         solidcraft_io::write_atomic(&path, &bytes, false).map_err(io)?;
         let drawings = generation_file(&self.dir, &self.id, alternate, DRAWINGS_EXT);
         if self.source.drawing_files.is_empty() {
+            // Only macOS publishes alternating pairs. A stale list must not become
+            // part of the next pair. Elsewhere cleanup stays best effort.
             if let Err(e) = fs::remove_file(&drawings)
+                && cfg!(target_os = "macos")
                 && e.kind() != std::io::ErrorKind::NotFound
             {
                 return Err(io(e));
@@ -1142,7 +1145,8 @@ impl Autosaver {
     pub fn close_for_recovery(mut self, s: &Session) -> Result<()> {
         self.close_deadline = self.close_deadline();
         let mut result = self.save(s);
-        if result.is_err() && !self.caught_up(s) {
+        // Without a deadline the caller already tried save() before close().
+        if self.close_deadline.is_some() && result.is_err() && !self.caught_up(s) {
             result = self.save(s);
         }
         if !self.has_entry && self.writing.is_none() {
@@ -1680,6 +1684,45 @@ mod tests {
         drop(writer);
         assert!(wait_for_writers(&d, pid, Duration::ZERO));
         assert_eq!(orphans(&d).len(), 1);
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[test]
+    fn a_blocked_drawing_list_cleanup_does_not_change_other_platforms_autosaves() {
+        let d = dir("blocked-drawing-list");
+        let mut s = Session::default();
+        s.execute("parameters.add", &json!({"name": "length", "expression": "10 mm"})).unwrap();
+        let mut a = Autosaver::new(&d, Duration::ZERO).unwrap();
+        // A directory in place of the old list makes remove_file fail even as root.
+        let blocked = file(&d, &a.id, DRAWINGS_EXT);
+        fs::create_dir(&blocked).unwrap();
+        let result = a.save(&s);
+        if cfg!(target_os = "macos") {
+            assert!(result.is_err());
+            assert!(!file(&d, &a.id, "json").exists());
+        } else {
+            assert!(result.unwrap());
+            assert_eq!(load(&d, &a.id).unwrap().0, *s.doc);
+        }
+        fs::remove_dir(blocked).unwrap();
+        a.discard();
+        fs::remove_dir_all(d).unwrap();
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_close_without_a_deadline_does_not_add_another_retry() {
+        let d = dir("ordinary-close");
+        let mut s = Session::default();
+        s.execute("parameters.add", &json!({"name": "length", "expression": "10 mm"})).unwrap();
+        let mut a = Autosaver::new(&d, Duration::ZERO).unwrap();
+        let (complete, done) = std::sync::mpsc::channel();
+        a.writing = Some(Writing { source: a.snapshot(&s).source, done });
+        complete.send(Err(EngineError::Other("write failed".into()))).unwrap();
+        // The caller already requested its final save. Only a deadline-bound close
+        // owns the retry itself.
+        let error = a.close_for_recovery(&s).unwrap_err();
+        assert!(error.to_string().contains("write failed"));
         fs::remove_dir_all(d).unwrap();
     }
 

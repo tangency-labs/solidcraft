@@ -168,8 +168,13 @@ impl Autosaves {
 fn save_slot(dir: &Path, slot: &mut Option<Autosaver>, session: &Session, due: bool, ctx: Option<&egui::Context>) -> EngineResult<bool> {
     // Clean tabs need no serialization or entry, even between scheduled saves.
     if !session.is_dirty() {
-        if let Some(a) = slot.take() {
-            a.discard_saved(session);
+        if let Some(mut a) = slot.take() {
+            if cfg!(target_os = "macos") {
+                a.discard_saved(session);
+            } else {
+                a.save(session)?;
+                a.discard();
+            }
         }
         return Ok(false);
     }
@@ -319,9 +324,20 @@ pub fn close(app: &mut SolveApp) -> Vec<String> {
     // A quit asks nothing about an import only looked at: its file holds it all, so no copy of it
     // is kept, as when its tab is closed (#15111). A close the host forces keeps it.
     let quit = app.docs.quit_chosen;
-    let mut close_tab = |slot: Option<Autosaver>, session: &Session| {
+    let mut close_tab = |slot: &mut Option<Autosaver>, session: &Session| {
         let looked_at = quit && session.unchanged_import();
-        let mut saver = match slot {
+        if deadline.is_none() && !looked_at {
+            // Keep the ordinary save then close sequence on other platforms,
+            // including reporting the first error even if close retries it.
+            if let Err(e) = save_slot(&a.dir, slot, session, true, None) {
+                lost(session, e.to_string());
+            }
+            if let Some(saver) = slot.take() {
+                saver.close(session);
+            }
+            return;
+        }
+        let mut saver = match slot.take() {
             Some(saver) => saver,
             None if looked_at || !session.is_dirty() => return,
             None => match Autosaver::new(&a.dir, SHARED_CADENCE) {
@@ -341,9 +357,9 @@ pub fn close(app: &mut SolveApp) -> Vec<String> {
         }
     };
     for slot in app.docs.background_mut() {
-        close_tab(slot.autosave.take(), &slot.session);
+        close_tab(&mut slot.autosave, &slot.session);
     }
-    close_tab(a.active.take(), &app.session);
+    close_tab(&mut a.active, &app.session);
     if a.keep_current {
         // The writer removes the record after anything it still had to write, so nothing brings it
         // back; without one there is nothing it wrote.
@@ -1055,6 +1071,32 @@ mod tests {
         let slot = docs.background_slot_mut(uid).expect("the background slot");
         assert!(autosave.as_mut().expect("autosave").save_background(slot).unwrap(), "it wrote the design");
         assert_eq!(entries(&dir).len(), 1, "the background design has an entry of its own");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn shutdown_before_the_first_autosave_keeps_both_dirty_tabs() {
+        let (mut app, dir) = app("before-first-save", Duration::from_secs(3600));
+        name(&mut app, "Bracket");
+        edit(&mut app);
+        documents::new_tab(&mut app);
+        name(&mut app, "Plate");
+        edit(&mut app);
+        for slot in app.docs.background_mut() {
+            slot.autosave = None;
+        }
+        app.autosave.as_mut().unwrap().active = None;
+        assert!(recovery::orphans(&dir).is_empty());
+
+        assert!(close(&mut app).is_empty());
+        let mut names = Vec::new();
+        for entry in recovery::orphans(&dir) {
+            let (design, _) = recovery::load(&dir, &entry.id).unwrap();
+            assert!(!design.features.is_empty());
+            names.push(design.name);
+        }
+        names.sort();
+        assert_eq!(names, ["Bracket", "Plate"]);
         fs::remove_dir_all(dir).unwrap();
     }
 
