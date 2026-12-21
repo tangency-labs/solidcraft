@@ -196,6 +196,7 @@ pub(super) fn install(
         hierarchy: None,
         symmetry: None,
         frozen: Default::default(),
+        result: None,
     };
     if let Some(current) = &mut s.forms_prototype {
         current.adopt_pipe(definition)?;

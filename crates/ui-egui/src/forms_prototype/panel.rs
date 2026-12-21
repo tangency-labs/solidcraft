@@ -87,6 +87,13 @@ fn body(app: &mut SolveApp, ui: &mut egui::Ui) {
             }
             if !profile {
                 tools::show_switches(app, ui, true);
+                // While Insert Edge or Insert Points is on, the card is that tool's: its options
+                // stay where they were, in view, and Result comes back when it ends. It comes
+                // after the switches, so they never move as it does. Edit Face makes an Edit
+                // Face feature, never a Form, so it has no Result to choose.
+                if !tools::active(app) && !combine_preview::edit_face(app) {
+                    controls::result(app, ui);
+                }
             }
         });
     }
@@ -389,6 +396,11 @@ fn primitive(app: &mut SolveApp, ui: &mut egui::Ui) {
     crate::scenario::publish_handle("forms_create_extrude", r.rect.center());
     if r.clicked() {
         tool_panel::start(app, tool_panel::Mode::Extrude);
+    }
+    let r = crate::ui_kit::button(ui, tr!(app, "forms.revolve.create"), crate::ui_kit::Button::Normal);
+    crate::scenario::publish_handle("forms_create_revolve", r.rect.center());
+    if r.clicked() {
+        tool_panel::start(app, tool_panel::Mode::Revolve);
     }
     let r = crate::ui_kit::button(ui, tr!(app, "forms.loft.create"), crate::ui_kit::Button::Normal);
     crate::scenario::publish_handle("forms_create_loft", r.rect.center());

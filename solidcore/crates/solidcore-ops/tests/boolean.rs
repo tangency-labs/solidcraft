@@ -15939,6 +15939,51 @@ fn a_union_whose_face_loops_would_touch_is_refused_not_returned_invalid() {
     }
 }
 
+/// Two equal balls of radius 5, the second moved 3e-5 along y (#33616): their union is
+/// 2V − lens, their common part the lens π(4r + d)(2r − d)²/12, and each less the other the
+/// crescent V − lens, about 2.4e-3. The circle they meet in runs within the tolerance of both
+/// balls' poles, which lie 3e-5 apart, farther than the 2e-5 that would make them one vertex,
+/// so no piece of the circle was imprinted and every operation gave one ball back unchanged
+/// (the crescent came back as the whole ball). Each answer is now the closed form or a refusal,
+/// never an operand given back as the result.
+#[test]
+fn balls_a_hair_apart_never_give_an_operand_back() {
+    all_fixes();
+    let (r, d) = (5.0, 3e-5);
+    let ball = 4.0 / 3.0 * PI * r * r * r;
+    let lens = PI * (4.0 * r + d) * (2.0 * r - d) * (2.0 * r - d) / 12.0;
+    for first_a in [true, false] {
+        for (op, want) in [
+            (BooleanOp::Union, 2.0 * ball - lens),
+            (BooleanOp::Intersect, lens),
+            (BooleanOp::Subtract, ball - lens),
+        ] {
+            let a = make_sphere([0.0, 0.0, 5.0], r).unwrap();
+            let b = make_sphere([0.0, d, 5.0], r).unwrap();
+            let (x, y) = if first_a { (a, b) } else { (b, a) };
+            match boolean(x, y, op) {
+                // the one refusal this case may give: the intersection, found but not imprinted
+                Err(e) => assert!(
+                    matches!(
+                        e,
+                        Error::Refused { reason, .. }
+                            if reason == solidcore::error::boolean::BooleanFailure::INTERSECTION_NOT_IMPRINTED
+                    ),
+                    "{op:?} (A first {first_a}): {e:?}"
+                ),
+                Ok(None) => panic!("{op:?} (A first {first_a}): empty, the answer is {want}"),
+                Ok(Some(body)) => {
+                    let v = body.volume(1e-10).unwrap();
+                    assert!(
+                        (v - want).abs() <= 1e-9 * ball,
+                        "{op:?} (A first {first_a}): {v} against {want}"
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// The cube (-5,-5,-10)-(5,5,0) less the half-space below the plane z = s·y (a block turned
 /// atan(s) about the x axis): the wedge under the half of the top where y < 0, of volume
 /// 10 · 5 · 5s / 2 = 125 s, 5s thick at its end. The top lies within the tolerance of the
@@ -16027,4 +16072,74 @@ fn a_form_resting_on_a_box_joins_with_trims_that_run_straight_into_its_corner_po
     let (back, _) = Body::from_record(&record, true).unwrap();
     let report = back.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{}", report.text);
+}
+
+/// A cylinder of `radius` along X from x = -20 to 20 with its axis at height `z`.
+fn x_rod(z: f64, radius: f64) -> Body {
+    let c = solidcore_ops::make_cylinder([0.0, 0.0, 0.0], radius, 40.0).unwrap();
+    c.transform(&[
+        [0.0, 0.0, -1.0, 0.0],
+        [0.0, 1.0, 0.0, 0.0],
+        [1.0, 0.0, 0.0, 0.0],
+        [-20.0, 0.0, z, 1.0],
+    ])
+    .unwrap();
+    c
+}
+
+/// The volume a cylinder along X of radius `rho`, its axis at height `z` and longer than the
+/// sphere, takes from a sphere of radius 10 at the origin: over the cylinder's cross-section
+/// (polar about its axis, `y = r sin t`, `Z = z + r cos t`), the sphere's chord along X,
+/// `2 sqrt(100 - y^2 - Z^2)`. For each `t` the integral over `r` is closed:
+/// `100 - y^2 - Z^2 = C - (r + B / 2)^2` with `B = 2 z cos t`, `C = 100 - z^2 + B^2 / 4`, and
+/// `int 2 r sqrt(C - u^2) dr` (`u = r + B / 2`) is
+/// `-2/3 (C - u^2)^(3/2) - B (u/2 sqrt(C - u^2) + C/2 asin(u / sqrt C))`. The integral over `t` is
+/// the midpoint rule on 20,000 points, which agrees with 200,000 to 1e-12 (the integrand is
+/// periodic).
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn sphere_less_x_cylinder(z: f64, rho: f64) -> f64 {
+    let inner = |t: f64| {
+        let b = 2.0 * z * t.cos();
+        let c = 100.0 - z * z + b * b / 4.0;
+        let f = |r: f64| {
+            let u = r + b / 2.0;
+            let q = (c - u * u).max(0.0);
+            let x = (u / c.sqrt()).clamp(-1.0, 1.0);
+            -2.0 / 3.0 * q.powf(1.5) - b * (u / 2.0 * q.sqrt() + c / 2.0 * x.asin())
+        };
+        f(rho) - f(0.0)
+    };
+    let n = 20_000;
+    let h = TAU / f64::from(n);
+    let removed: f64 = (0..n).map(|i| inner((f64::from(i) + 0.5) * h)).sum::<f64>() * h;
+    4.0 / 3.0 * PI * 1000.0 - removed
+}
+
+/// solidcore#3774: a sphere of radius 10 cut by a cylinder along X whose top line touches the
+/// sphere's pole (axis height z = 6, radius 4; z = 8, radius 2). The two surfaces touch at the
+/// pole, where the intersection's two loops cross along x = +-k y (k = sqrt(10 / rho - 1)). The
+/// trace ran into that point in steps of 5e-7 mm, and the sphere's UV curve ended there at a `u`
+/// other than its branch's: the result check refused the cut (coincident control points, cusps).
+/// Each of the four curves now ends at the pole on one span from its last station clear of it.
+/// The cut builds, passes the full check, keeps its topology (3 faces: the sphere in two pieces
+/// either side of the groove, the groove; 6 edges; 4 vertices) and takes off the volume
+/// [`sphere_less_x_cylinder`] gives. The cuts clear of the pole (z = 6, radius 2) are unchanged.
+#[test]
+fn a_sphere_cut_by_a_cylinder_touching_its_pole_passes_the_check() {
+    all_fixes();
+    for (z, rho, faces) in [(6.0, 4.0, 3), (8.0, 2.0, 3), (6.0, 2.0, 2)] {
+        let ball = make_sphere([0.0, 0.0, 0.0], 10.0).unwrap();
+        let cut = boolean(ball, x_rod(z, rho), BooleanOp::Subtract)
+            .unwrap()
+            .unwrap_or_else(|| panic!("z {z} rho {rho}: nothing left"));
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "z {z} rho {rho}: {report}");
+        assert_eq!(cut.counts().unwrap()[0], faces, "z {z} rho {rho}");
+        let want = sphere_less_x_cylinder(z, rho);
+        let got = cut.volume(1e-12).unwrap();
+        assert!(
+            (got - want).abs() < 1e-9 * want,
+            "z {z} rho {rho}: volume {got} vs {want}"
+        );
+    }
 }
