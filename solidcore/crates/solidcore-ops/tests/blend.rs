@@ -29697,6 +29697,21 @@ fn issue_31695_boss_foot_runs_out_over_round_disc_rim() {
     );
 }
 
+/// Meridian integral of the R25 sphere below z=15 after a constant rim round.
+/// The ball centre is (sqrt(400-20r),15-r); subtract the annulus between
+/// sphere and ball from z=25(15-r)/(25-r) to 15.
+fn rounded_sphere_rim_volume(r: f64) -> f64 {
+    let b = 15.0 - r;
+    let a = (400.0 - 20.0 * r).sqrt();
+    let lower = b * r / (25.0 - r);
+    let primitive = |t: f64| {
+        2.0 * r * (25.0 - r) * t
+            - b * t * t
+            - a * (t * (r * r - t * t).max(0.0).sqrt() + r * r * (t / r).asin())
+    };
+    PI * (56000.0 / 3.0 - primitive(r) + primitive(lower))
+}
+
 #[test]
 fn variable_sphere_rim_closed_chain() {
     use solidcore_ops::blend::fillet_variable_chain_from;
@@ -29720,7 +29735,10 @@ fn variable_sphere_rim_closed_chain() {
             .members;
         blend(&b, Blend::Round, &edges, &[radius], &[], Corners::Filled).unwrap();
         b.check_solid().unwrap();
-        volumes.push(b.volume(1e-9).unwrap());
+        let v = b.volume(1e-9).unwrap();
+        let expected = rounded_sphere_rim_volume(radius);
+        assert!((v - expected).abs() < expected * 1e-8, "{v} vs {expected}");
+        volumes.push(expected);
     }
     // The rim is a closed tangent chain, so its law runs along the whole chain through the
     // explicit chain entry point. A single-edge round (`fillet_variable_from`) stays on the
@@ -29746,6 +29764,56 @@ fn variable_sphere_rim_closed_chain() {
             assert!(v > volumes[0].min(volumes[1]) && v < volumes[0].max(volumes[1]));
         }
     }
+}
+
+/// The command's box is an extruded polygon, rather than the box primitive.
+#[test]
+fn variable_sphere_rim_with_extruded_cut_tool() {
+    use solidcore_ops::blend::fillet_variable_chain_from;
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{make_sphere, BooleanOp};
+
+    fn recorded(body: Body) -> Body {
+        let (record, _) = body.to_record().unwrap();
+        Body::from_record(&record, true).unwrap().0
+    }
+
+    all_fixes();
+    let a = [-26.0, -26.0, 15.0];
+    let b = [26.0, -26.0, 15.0];
+    let c = [26.0, 26.0, 15.0];
+    let d = [-26.0, 26.0, 15.0];
+    let profile = [(a, b), (b, c), (c, d), (d, a)].map(|(start, end)| Curve::Line { start, end });
+    let tool = extrude(
+        &profile,
+        [0.0, 0.0, 1.0],
+        25.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let sphere = recorded(
+        boolean(
+            recorded(make_sphere([0.0; 3], 25.0).unwrap()),
+            recorded(tool),
+            BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap(),
+    );
+    fillet_variable_chain_from(
+        &sphere,
+        &[0, 1],
+        [20.0, 0.0, 15.0],
+        1,
+        &[0.0, 0.0, 0.5, 1.0, 1.0],
+        &[1.0, 2.0, 1.0],
+    )
+    .unwrap();
+    sphere.check_solid().unwrap();
+    let v = sphere.volume(1e-9).unwrap();
+    assert!(v > rounded_sphere_rim_volume(2.0) && v < rounded_sphere_rim_volume(1.0));
 }
 
 #[test]

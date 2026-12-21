@@ -3,7 +3,9 @@
 //! Greville abscissae, so its y runs along the edge as the parameter does.
 //!
 //! Not upstream: the fork's C API builds the same curve for its variable fillet
-//! (`law_along`). No recursion.
+//! (`law_along`). Chain shares within parameter rounding of a law knot keep
+//! that knot as their shared boundary, so a joint does not create a sliver corner.
+//! No recursion.
 
 use super::{FilletLaw, FilletLawKind};
 use crate::geom::extent1d::Extent1d;
@@ -180,13 +182,18 @@ impl FilletLaw {
         let mut laws: Vec<Option<Self>> = vec![None; edges.len()];
         let mut run = 0.0;
         for (n, (&(i, reversed), &length)) in path.iter().zip(&lengths).enumerate() {
-            let from = run / total;
+            // Both sides of a joint use its two neighbouring shares. Limit the
+            // snap to a quarter of the smaller share so no short edge collapses.
+            let clearance =
+                |other: Option<&f64>| length.min(other.copied().unwrap_or(length)) / total;
+            let before = n.checked_sub(1).and_then(|i| lengths.get(i));
+            let from = chain_law_boundary(run / total, knots, clearance(before));
             run += length;
             // the chain's far end is 1 exactly
             let to = if n + 1 == path.len() {
                 1.0
             } else {
-                run / total
+                chain_law_boundary(run / total, knots, clearance(lengths.get(n + 1)))
             };
             let mut law = Self::of_radii(degree, knots, radii, reversed)?;
             law.edge_map = chain_law_map(from, to, reversed)?;
@@ -196,6 +203,21 @@ impl FilletLaw {
         }
         Ok(laws.into_iter().collect())
     }
+}
+
+/// A joined-curve share computed from endpoint speeds can land a few roundings
+/// either side of a law knot (two semicircles give 0.5000000000000001). Keep
+/// that joint on the knot: otherwise the law's corner becomes a sliver piece
+/// inside one edge. Use the same 64-ulp parameter bound as face shrink's knot
+/// snapping, on this unit law domain; do not move a resolvable interior corner.
+fn chain_law_boundary(value: f64, knots: &[f64], clearance: f64) -> f64 {
+    let round = (64.0 * f64::EPSILON).min(clearance * 0.25);
+    knots
+        .iter()
+        .copied()
+        .filter(|knot| (value - knot).abs() <= round)
+        .min_by(|a, b| (value - a).abs().total_cmp(&(value - b).abs()))
+        .unwrap_or(value)
 }
 
 /// Normalization and mirroring must both preserve a positive parameter width.
@@ -288,6 +310,33 @@ mod tests {
     use super::*;
     use crate::geom::extent1d::Extent1d;
     use crate::math::det;
+
+    #[test]
+    fn chain_joint_at_a_law_knot_does_not_make_a_sliver_corner() {
+        let knots = [0.0, 0.0, 0.5, 1.0, 1.0];
+        let edge = Extent1d::from_min_max(0.0, 1.0);
+        for joint in [0.5 - f64::EPSILON, 0.5, 0.5 + f64::EPSILON] {
+            let joint = chain_law_boundary(joint, &knots, 0.5);
+            assert_eq!(joint, 0.5);
+            for (from, to) in [(0.0, joint), (joint, 1.0)] {
+                for reversed in [false, true] {
+                    let mut law =
+                        FilletLaw::of_radii(1, &knots, &[1.0, 2.0, 1.0], reversed).unwrap();
+                    law.edge_map = chain_law_map(from, to, reversed).unwrap();
+                    assert!(law.corner_parameters(&edge, false).unwrap().is_empty());
+                }
+            }
+        }
+        // Preserve a real short neighbouring edge, even within the rounding band.
+        let near = 0.5 + f64::EPSILON;
+        assert_eq!(chain_law_boundary(near, &knots, f64::EPSILON), near);
+        // A genuine corner inside the share must remain there.
+        let interior = 0.5 + 1024.0 * f64::EPSILON;
+        assert_eq!(chain_law_boundary(interior, &knots, 0.5), interior);
+        let mut law = FilletLaw::of_radii(1, &knots, &[1.0, 2.0, 1.0], false).unwrap();
+        law.edge_map = chain_law_map(0.0, interior, false).unwrap();
+        assert_eq!(law.corner_parameters(&edge, false).unwrap().len(), 1);
+    }
 
     #[test]
     fn chain_radius_maps_reject_collapsed_normalization() {
