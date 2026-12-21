@@ -1549,6 +1549,10 @@ fn auto_balloon_saved_sheet_keeps_the_same_tips_and_export() {
     let mut reopened = crate::drawing_scene::tests::reopened(&mut s, drawing, "placed.solidcraft");
     assert_eq!(before, tips(&mut reopened));
     assert_eq!(rendered["svg"], export(&mut reopened)["svg"]);
+    let dir = crate::tests::Folder::new("auto-balloon-pdf");
+    let path = dir.path("assembly.pdf");
+    run(&mut reopened, "drawing.export", json!({"sheet": sheet, "format":"pdf", "path":path}));
+    assert!(std::fs::read(path).unwrap().starts_with(b"%PDF-"));
     assert_eq!(auto(&mut reopened, view)["added"], json!([]));
 }
 
