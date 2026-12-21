@@ -16579,20 +16579,20 @@ fn shell_with_both_upright_and_top_rounds_thinner_than_the_wall() {
                     if round.class() == ExactClass::Circle && round.radius().to_bits() == 2.0_f64.to_bits()))
                 .count();
             assert_eq!(corner_rounds, 4, "outer toric rounds at wall {wall}");
-            for (direction, level) in [
-                (Point3::X, wall),
-                (Point3::X, 60.0 - wall),
-                (Point3::Y, wall),
-                (Point3::Y, 40.0 - wall),
-                (Point3::Z, 25.0 - wall),
+            for (axis, level) in [
+                (0, wall),
+                (0, 60.0 - wall),
+                (1, wall),
+                (1, 40.0 - wall),
+                (2, 25.0 - wall),
             ] {
                 assert!(
                     surfaces().map(Surface::kind).any(|s| {
                         matches!(s, SurfaceKind::Plane(p)
-                        if p.evaluate_normal().dot(direction).abs() > 1.0 - 1e-10
-                            && (p.position().origin().dot(direction) - level).abs() < 1e-8)
+                            if p.evaluate_normal().to_array()[axis].abs() > 1.0 - 1e-10
+                                && (p.position().origin().to_array()[axis] - level).abs() < 1e-8)
                     }),
-                    "missing cavity plane at {direction:?}, {level}"
+                    "missing cavity plane at axis {axis}, coordinate {level}"
                 );
             }
         }
