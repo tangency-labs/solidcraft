@@ -56,6 +56,21 @@ impl From<ProductHighlightCallback> for Picture {
 pub struct Painted {
     pub kind: PictureKind,
     pub callback: Arc<dyn CallbackTrait>,
+    /// The same picture as its own type, for [`Painted::get`].
+    typed: Arc<dyn Any + Send + Sync>,
+}
+
+impl Painted {
+    /// The picture as `T` (such as [`ProductHighlightCallback`]), when it is one.
+    pub fn get<T: Any + Send + Sync>(&self) -> Option<Arc<T>> {
+        Arc::clone(&self.typed).downcast::<T>().ok()
+    }
+}
+
+/// `callback` as both a callback and its own type.
+fn shared<T: CallbackTrait + Any>(callback: T) -> (Arc<dyn CallbackTrait>, Arc<dyn Any + Send + Sync>) {
+    let callback = Arc::new(callback);
+    (Arc::clone(&callback) as Arc<dyn CallbackTrait>, callback as Arc<dyn Any + Send + Sync>)
 }
 
 /// The pictures made by [`paint_callback`] whose egui callback still exists. The `Weak` keeps the
@@ -69,21 +84,26 @@ static PAINTED: Mutex<Vec<Entry>> = Mutex::new(Vec::new());
 
 /// `picture` as an egui paint callback over `rect`, which [`picture`] recognises later.
 pub fn paint_callback(rect: egui::Rect, picture: impl Into<Picture>) -> egui::PaintCallback {
-    let (kind, callback): (PictureKind, Arc<dyn CallbackTrait>) = match picture.into() {
-        Picture::Viewport(c) => (PictureKind::Viewport, Arc::new(c)),
-        Picture::Tile(c) => (PictureKind::Tile, Arc::new(c)),
-        Picture::ProductHighlight(c) => (PictureKind::ProductHighlight, Arc::new(c)),
+    let (kind, (callback, typed)) = match picture.into() {
+        Picture::Viewport(c) => (PictureKind::Viewport, shared(c)),
+        Picture::Tile(c) => (PictureKind::Tile, shared(c)),
+        Picture::ProductHighlight(c) => (PictureKind::ProductHighlight, shared(c)),
     };
-    painted_callback(rect, kind, callback)
+    painted_callback(rect, kind, callback, typed)
 }
 
 /// [`paint_callback`] for a picture of `kind` already shared.
-fn painted_callback(rect: egui::Rect, kind: PictureKind, callback: Arc<dyn CallbackTrait>) -> egui::PaintCallback {
+fn painted_callback(
+    rect: egui::Rect,
+    kind: PictureKind,
+    callback: Arc<dyn CallbackTrait>,
+    typed: Arc<dyn Any + Send + Sync>,
+) -> egui::PaintCallback {
     let paint = egui_wgpu::Callback::new_paint_callback(rect, Shared(Arc::clone(&callback)));
     let mut painted = PAINTED.lock().unwrap_or_else(PoisonError::into_inner);
     // Callbacks live a frame or two; forget those egui has dropped.
     painted.retain(|entry| entry.egui.strong_count() > 0);
-    painted.push(Entry { egui: Arc::downgrade(&paint.callback), painted: Painted { kind, callback } });
+    painted.push(Entry { egui: Arc::downgrade(&paint.callback), painted: Painted { kind, callback, typed } });
     paint
 }
 
@@ -129,7 +149,7 @@ impl CallbackTrait for Shared {
 mod tests {
     use std::sync::Arc;
 
-    use super::{PictureKind, painted_callback, picture};
+    use super::{PictureKind, painted_callback, picture, shared};
     use egui::{Rect, pos2, vec2};
 
     struct Dummy;
@@ -142,12 +162,13 @@ mod tests {
     #[test]
     fn a_painted_picture_is_found_by_its_egui_callback() {
         let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(10.0, 10.0));
-        let tile = painted_callback(rect, PictureKind::Tile, Arc::new(Dummy));
-        let highlight = painted_callback(rect, PictureKind::ProductHighlight, Arc::new(Dummy));
-        let view = painted_callback(rect, PictureKind::Viewport, Arc::new(Dummy));
+        let tile = { let (c, t) = shared(Dummy); painted_callback(rect, PictureKind::Tile, c, t) };
+        let highlight = { let (c, t) = shared(Dummy); painted_callback(rect, PictureKind::ProductHighlight, c, t) };
+        let view = { let (c, t) = shared(Dummy); painted_callback(rect, PictureKind::Viewport, c, t) };
         assert_eq!(picture(&tile.callback).map(|p| p.kind), Some(PictureKind::Tile));
         assert_eq!(picture(&highlight.callback).map(|p| p.kind), Some(PictureKind::ProductHighlight));
         assert_eq!(picture(&view.callback).map(|p| p.kind), Some(PictureKind::Viewport));
+        assert!(picture(&view.callback).and_then(|p| p.get::<Dummy>()).is_some(), "found as its own type");
 
         let other = egui_wgpu::Callback::new_paint_callback(rect, Dummy);
         assert!(picture(&other.callback).is_none(), "made without paint_callback");
@@ -156,7 +177,7 @@ mod tests {
         drop(tile);
         assert_eq!(picture(&kept).map(|p| p.kind), Some(PictureKind::Tile), "alive while egui holds it");
         drop(kept);
-        let _next = painted_callback(rect, PictureKind::Viewport, Arc::new(Dummy));
+        let _next = { let (c, t) = shared(Dummy); painted_callback(rect, PictureKind::Viewport, c, t) };
         let listed = super::PAINTED.lock().unwrap().iter().filter(|e| e.painted.kind == PictureKind::Tile && e.egui.strong_count() == 0).count();
         assert_eq!(listed, 0, "a dropped callback is forgotten at the next paint");
     }

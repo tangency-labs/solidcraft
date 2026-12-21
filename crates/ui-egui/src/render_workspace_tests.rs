@@ -9222,7 +9222,7 @@ fn live_navigation_uses_the_shaded_preview_with_custom_environment_lighting() {
     let mut frame = h.ctx.run_ui(egui::RawInput { screen_rect: Some(rect), ..Default::default() }, |ui| show(&mut h.app, ui));
     frame.textures_delta.clear();
     assert!(frame.shapes.iter().any(|shape| matches!(&shape.shape, egui::Shape::Callback(cb)
-        if cb.callback.downcast_ref::<egui_wgpu::Callback>().and_then(|cb| cb.downcast_ref::<solidcraft_viewport_egui::ViewportCallback>()).is_some())));
+        if solidcraft_viewport_egui::picture(&cb.callback).is_some_and(|p| p.kind == solidcraft_viewport_egui::PictureKind::Viewport))));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -9416,10 +9416,10 @@ fn current_live_pixels_use_only_the_depth_correct_feedback_callback_and_stale_pi
         let mut model = 0;
         for shape in shapes {
             if let egui::Shape::Callback(callback) = &shape.shape
-                && let Some(callback) = callback.callback.downcast_ref::<egui_wgpu::Callback>()
+                && let Some(picture) = solidcraft_viewport_egui::picture(&callback.callback)
             {
-                feedback += usize::from(callback.downcast_ref::<solidcraft_viewport_egui::ProductHighlightCallback>().is_some());
-                model += usize::from(callback.downcast_ref::<solidcraft_viewport_egui::ViewportCallback>().is_some());
+                feedback += usize::from(picture.kind == solidcraft_viewport_egui::PictureKind::ProductHighlight);
+                model += usize::from(picture.kind == solidcraft_viewport_egui::PictureKind::Viewport);
             }
         }
         (feedback, model)
@@ -9436,10 +9436,8 @@ fn current_live_pixels_use_only_the_depth_correct_feedback_callback_and_stale_pi
         .iter()
         .find_map(|shape| {
             if let egui::Shape::Callback(callback) = &shape.shape {
-                callback
-                    .callback
-                    .downcast_ref::<egui_wgpu::Callback>()
-                    .and_then(|callback| callback.downcast_ref::<solidcraft_viewport_egui::ProductHighlightCallback>())
+                solidcraft_viewport_egui::picture(&callback.callback)
+                    .and_then(|picture| picture.get::<solidcraft_viewport_egui::ProductHighlightCallback>())
             } else {
                 None
             }
