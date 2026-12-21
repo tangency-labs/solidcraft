@@ -14271,13 +14271,23 @@ mod tests {
             2,
             false,
         ));
+        // The first stitch cover uses the edge tolerance as its target and can leap over
+        // the finer bisection. It can still prove a trim whose gap is above that target.
         let bound = trim_image_gap_bound_within_any(
-            &k, &surface, &edge, &trim, range, 1e-8, [tol; 2], None, false,
+            &k,
+            &surface,
+            &edge,
+            &trim,
+            range,
+            1e-8,
+            [tol, f64::INFINITY],
+            None,
+            true,
         )
         .unwrap()
         .unwrap();
-        assert!((gap..=tol).contains(&bound), "{bound:e}");
         assert_eq!(k.work_counters.fitted_trim_bisections(), 0);
+        assert!((gap..=gap + 1e-12).contains(&bound), "{bound:e}");
     }
 
     #[test]
