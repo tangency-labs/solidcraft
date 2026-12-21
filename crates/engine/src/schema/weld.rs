@@ -212,7 +212,8 @@ mod tests {
         let r = s.execute("weld.standard", &json!({})).unwrap();
         assert_eq!(r["standard"], json!(null), "{r}");
         assert!(conforms(&schema, &schema, &r), "{r}");
-        s.execute("weld.create", &json!({"weld_type":"fillet","size":{"z":"5 mm"}})).unwrap();
+        let p = crate::tests::tee_weld(&mut s, 0, json!({"size":{"z":"5 mm"}}));
+        s.execute("weld.create", &p).unwrap();
         assert_eq!(s.doc.welds[0].settings.symbol_standard, "iso2553_2019_a", "no design standard: as before");
         let r = s.execute("weld.standard", &json!({"standard":"aws_a2_4_2020"})).unwrap();
         assert_eq!(r["standard"], "aws_a2_4_2020", "{r}");
@@ -220,7 +221,8 @@ mod tests {
         assert_eq!(saved(&s)["weld_standard"], "aws_a2_4_2020");
         let back = solidcraft_doc::format::read(&s.doc.to_json()).unwrap();
         assert_eq!(back.weld_standard.as_deref(), Some("aws_a2_4_2020"), "read back");
-        s.execute("weld.create", &json!({"weld_type":"fillet","size":{"z":"4 mm"}})).unwrap();
+        let p = crate::tests::tee_weld(&mut s, 1, json!({"size":{"z":"4 mm"}}));
+        s.execute("weld.create", &p).unwrap();
         // one standard per design (AlexanderMech's review): a weld naming another is refused
         let mixed = s.execute("weld.create", &json!({"weld_type":"fillet","size":{"z":"4 mm"},"symbol_standard":"iso2553_2019_b"}));
         assert!(mixed.as_ref().is_err_and(|e| e.to_string().contains("every weld follows it")), "{mixed:?}");
@@ -259,15 +261,18 @@ mod tests {
         use solidcraft_feature_weld::symbol_drawing::{Convention, Style};
         // a deep penetration throat has no AWS callout: the switch is refused, naming the weld,
         // and nothing changes (AlexanderMech on #29347: every weld updates or none does)
-        s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":"5 mm","s":"7 mm"}})).unwrap();
+        let p = crate::tests::tee_weld(&mut s, 0, json!({"size":{"a":"5 mm","s":"7 mm"}}));
+        s.execute("weld.create", &p).unwrap();
         let undo = s.undo.len();
         let deep = s.execute("weld.standard", &json!({"standard":"aws_a2_4_2020"}));
         assert!(deep.as_ref().is_err_and(|e| e.to_string().contains("W1 has no symbol under aws_a2_4_2020")), "{deep:?}");
         assert_eq!((s.undo.len(), s.doc.weld_standard.clone()), (undo, None), "every weld updates or none does");
         assert_eq!(s.doc.welds[0].settings.symbol_standard, "iso2553_2019_a");
         s.execute("edit.undo", &json!({})).unwrap();
-        s.execute("weld.create", &json!({"weld_type":"fillet","size":{"a":"5 mm"}})).unwrap();
-        s.execute("weld.create", &json!({"weld_type":"fillet","size":{"z":"6 mm"}})).unwrap();
+        let p = crate::tests::tee_weld(&mut s, 1, json!({"size":{"a":"5 mm"}}));
+        s.execute("weld.create", &p).unwrap();
+        let p = crate::tests::tee_weld(&mut s, 2, json!({"size":{"z":"6 mm"}}));
+        s.execute("weld.create", &p).unwrap();
         let symbol_before: Vec<_> = s.doc.welds.iter().map(|w| w.symbol.clone()).collect();
         let sizes = Sizes { a: Some(5.0), ..Sizes::default() };
         let band_before = s.doc.welds[0].settings.tolerance(Joint::Fillet, Deviation::Gap, sizes, Level::default()).unwrap();
