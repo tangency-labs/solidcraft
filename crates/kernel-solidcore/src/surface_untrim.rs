@@ -619,4 +619,27 @@ mod tests {
         let (alone, freed) = untrim_noted(&b, a, UntrimHoles::All, UntrimOuter::Kept, false).unwrap();
         assert!(freed.is_empty() && alone.face_count() == 1);
     }
+
+    /// Two half discs (y ≥ 10 and y ≤ 10) filling the hole, both on the plane, sewn to the square
+    /// and to each other along the diameter: the hole picked by a point on its rim merges both and
+    /// the diameter between them, one face of 400 mm² with no inner loop left (no slit), no face
+    /// named.
+    #[test]
+    fn two_half_discs_filling_the_hole_merge_in() {
+        let half = |start: f64| {
+            let c = Vec2::new(10.0, 10.0);
+            let from = Vec2::new(10.0 + 5.0 * (start + PI).det_cos(), 10.0 + 5.0 * (start + PI).det_sin());
+            let to = Vec2::new(10.0 + 5.0 * start.det_cos(), 10.0 + 5.0 * start.det_sin());
+            let outer = Loop2 { segs: vec![Seg2::Arc { center: c, radius: 5.0, start, sweep: PI }, Seg2::Line { a: from, b: to }] };
+            crate::patch_region(&Plane::XY, &Region2 { outer, holes: vec![] }).unwrap()
+        };
+        let halves = crate::stitch(&[&half(0.0), &half(PI)], 1e-3).unwrap();
+        let b = sewn(&halves);
+        let a = face_at(&b, Vec3::new(2.0, 2.0, 0.0));
+        let (out, freed) = untrim_noted(&b, a, UntrimHoles::At(&[Vec3::new(10.0, 15.0, 0.0)]), UntrimOuter::Kept, true).unwrap();
+        assert_eq!(out.face_count(), 1);
+        assert_eq!(inner_loops(&out), 0, "no slit left");
+        assert!(rel(measure(&out).unwrap().area, 400.0) < 1e-9, "{}", measure(&out).unwrap().area);
+        assert!(freed.is_empty(), "{freed:?}");
+    }
 }

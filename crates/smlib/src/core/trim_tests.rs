@@ -89,8 +89,9 @@ fn case(name: &str) -> (Case, Expect) {
         // The outer boundary back on the plane's box of the face's span, the hole kept.
         "outer_boundary_back_hole_kept" => (c(plate, TOP, Some(&[]), true, false), Expect::Sheet(holed, 1)),
         "outer_boundary_back_holes_gone" => (c(plate, TOP, None, true, false), Expect::Sheet(square, 1)),
-        // In the solid, the hole's edges are the bore's too: no hole of a sheet.
-        "a_hole_of_a_solid_in_place" => (c(plate, TOP, None, false, true), Expect::Fails(Error::Unsupported)),
+        // In the solid, the hole's edges are the bore's too: taking the hole away in place would
+        // open the solid, refused with solidcore-ops' reason (#34054).
+        "a_hole_of_a_solid_in_place" => (c(plate, TOP, None, false, true), Expect::Fails(Error::Unported(solidcore_ops::untrim::SOLID_IN_PLACE))),
         "a_point_near_no_face" => (c(plate, [50.0, 50.0, 50.0], None, false, false), Expect::Fails(Error::NoMatch { point: 0 })),
         // The holed sheet, in place.
         "sheet_every_hole_taken_away" => (c(sheet, SHEET, None, false, true), Expect::Sheet(square, 1)),
@@ -130,7 +131,7 @@ fn judge(name: &str, who: &str, got: Got) -> Got {
 
 fn solidcore_case(name: &str) -> Got {
     let (c, _) = case(name);
-    let got = untrim_face(&c.input.core(), c.point, TOL, c.holes, c.outer, c.in_place).map(|b| {
+    let got = untrim_face(&c.input.core(), c.point, TOL, c.holes, c.outer, c.in_place).map(|(b, _)| {
         let (rec, _) = native(&to_arrays(&b).unwrap()).unwrap_or_else(|e| panic!("{name}: record: {e:?}"));
         solidcore_ops::record_check::validate(&rec).unwrap_or_else(|e| panic!("{name}: record: {e}"));
         Measured { area: area(&b, 1e-8).unwrap(), counts: counts(&b).unwrap() }

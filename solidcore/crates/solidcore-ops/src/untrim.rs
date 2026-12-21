@@ -367,9 +367,12 @@ pub fn untrim_face_noted(
                     None => return Ok(Err(Error::Argument)),
                 },
             };
-            // each record face's copy, to name the faces an untrim in place leaves free
-            let Some(record_faces) = copies_of(&map, &order.faces, EntityRef::Face, face) else {
-                return Ok(Err(Error::Argument));
+            // in place, each record face's copy, to name the faces the untrim leaves free (none
+            // named should a face have no copy)
+            let record_faces = if in_place {
+                copies_of(&map, &order.faces, EntityRef::Face, face).unwrap_or_default()
+            } else {
+                Vec::new()
             };
             (whole, src, along, record_faces)
         };
@@ -450,7 +453,7 @@ pub fn untrim_face_noted(
             .collect();
         // in place, the faces that share an edge with the face, and those edges, before any
         // edit: whichever of them the untrim leaves without the face is named
-        let sharing = if in_place {
+        let mut sharing = if in_place {
             sharing_faces(&w, f)?
         } else {
             Vec::new()
@@ -460,6 +463,13 @@ pub fn untrim_face_noted(
                 Ok(now) => removed = now,
                 Err(e) => return Ok(Err(e)),
             }
+            // and the faces sewn to what the merged faces brought (their holes' edges)
+            for (g, edges) in sharing_faces(&w, f)? {
+                match sharing.iter_mut().find(|(x, _)| *x == g) {
+                    Some((_, had)) => had.extend(edges.into_iter().filter(|e| !had.contains(e))),
+                    None => sharing.push((g, edges)),
+                }
+            }
         }
         let loops = face_p2::loops(&w, f, false, None)?;
         let Some((&outer_loop, inner)) = loops.split_first() else {
@@ -467,7 +477,11 @@ pub fn untrim_face_noted(
         };
         let freed_from = |w: &Brep, now: FaceId| freed_faces(w, now, &sharing, &record_faces);
         if outer == Outer::Kept {
+            let mut kept_for_others = false;
             for &l in &removed {
+                for e in loop_edges(&w, l)?.into_iter().flatten() {
+                    kept_for_others |= !edge::is_lamina(&w, e)?;
+                }
                 // in place, the edges a face sewn into the hole uses stay that face's
                 let deleted = if in_place {
                     face_p1::delete_inner_loop_keeping_shared_edges_with_kernel_callbacks(
@@ -476,12 +490,13 @@ pub fn untrim_face_noted(
                 } else {
                     face_p1::delete_inner_loop_with_kernel_callbacks(k, &mut w, f, l)
                 };
-                if deleted.is_err() {
+                // (a stop passes; the kernel refuses an edge the face uses but through the loop)
+                if native_failure(deleted)?.is_none() {
                     return Ok(Err(Error::Unsupported("a hole edge the face itself uses again")));
                 }
             }
             w.refresh_cached_topology();
-            if in_place {
+            if kept_for_others {
                 // a face the hole alone joined to this one is a shell of its own
                 if let Err(e) = split_disconnected_shells(k, &mut w) {
                     return Ok(Err(status(e)));
@@ -643,6 +658,11 @@ fn freed_faces(
     Ok(out)
 }
 
+/// The refusal of a hole of a solid's face taken away in place where another face (the solid's
+/// wall) uses its edges: it would open the solid.
+pub const SOLID_IN_PLACE: &str =
+    "taking a hole of a solid's face away in place (it would open the solid)";
+
 /// Whether `b` holds material: it has a region besides the infinite one (a solid's inside; a
 /// body of sheets has the infinite region alone, the kernel's `is_sheets`).
 fn holds_material(b: &Brep) -> solidcore::Result<bool> {
@@ -655,14 +675,34 @@ const MAX_MERGE_ROUNDS: usize = 4096;
 
 /// The faces sewn into the holes `removed` of `f` (in place, in `b`) that lie on `f`'s surface,
 /// merged into `f`: the kernel's `remove_topological_joins` on the holes' edges that other
-/// faces use, with their vertices; it removes an edge only where it is a redundant join, and
-/// only where no tolerance grows. `f` keeps its record (`DeleteEdge` keeps the face of the
-/// inner loop of the two). With `every`, the holes the merged faces bring are taken too, round
-/// after round until none merges. Returns the holes of `f` to take away now: those holding an
-/// edge of a hole asked for that is still there (with `every`, all of `f`'s inner loops).
+/// faces use and the edges between those faces, then on their vertices; it removes an edge
+/// only where it is a redundant join, and only where no tolerance grows. `f` keeps its record
+/// (`DeleteEdge` keeps the face of the inner loop of the two). A merge the kernel fails (but for
+/// a stop, which passes), or that leaves `f` on a surface of another kind, is undone: those
+/// faces stay, to be left free. Round after round until none merges; with `every`, the holes the
+/// merged faces bring are taken too. Returns the holes of `f` to take away now: those holding
+/// an edge asked for that is still there (with `every`, all of `f`'s inner loops).
 ///
 /// A solid's face is refused when a hole taken away is sewn to another face: taking it away
 /// in place would open the solid.
+/// The faces other than `f` that use any of `edges`.
+fn faces_of_edges(b: &Brep, edges: &[EdgeId], f: FaceId) -> solidcore::Result<Vec<FaceId>> {
+    let mut out = Vec::new();
+    for &e in edges {
+        for g in edge::faces(b, e, None)? {
+            if g != f && !out.contains(&g) {
+                out.push(g);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The kind of `f`'s surface (none for a face without one).
+fn surface_kind(b: &Brep, f: FaceId) -> solidcore::Result<Option<std::mem::Discriminant<SurfaceKind>>> {
+    Ok(face_p2::surface(b, f)?.map(|s| std::mem::discriminant(s.kind())))
+}
+
 fn merge_sewn_holes(
     k: &mut Kernel,
     b: &mut Brep,
@@ -707,25 +747,60 @@ fn merge_sewn_holes(
             break;
         }
         if holds_material(b)? {
-            return Ok(Err(Error::Unsupported(
-                "taking a hole of a solid's face away in place (it would open the solid)",
-            )));
+            return Ok(Err(Error::Unsupported(SOLID_IN_PLACE)));
         }
+        // the edges between the faces sewn in, which they bring to the face as they merge (two
+        // half discs filling one hole: their diameter)
+        let fillers = faces_of_edges(b, &sewn, f)?;
+        for &g in &fillers {
+            for l in face_p2::loops(b, g, false, None)? {
+                for e in loop_edges(b, l)?.into_iter().flatten() {
+                    if sewn.contains(&e) {
+                        continue;
+                    }
+                    let on = edge::faces(b, e, None)?;
+                    if on.len() > 1 && on.iter().all(|x| *x == f || fillers.contains(x)) {
+                        sewn.push(e);
+                        asked.push(e);
+                        if let (Some(v0), Some(v1)) = edge::start_end_vertices(b, e)? {
+                            for v in [v0, v1] {
+                                if !ends.contains(&v) {
+                                    ends.push(v);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let kind = surface_kind(b, f)?;
+        // the joins first, the vertices they leave after: a vertex that won't join keeps the
+        // faces merged. A merge the kernel fails (not a stop) or that would leave the face on a
+        // surface of another kind (the kernel may keep the sewn face's surface) is undone: those
+        // faces are left free instead.
         let editing = b.editing_enabled();
         b.set_editing_enabled(true);
-        let joined = remove_topological_joins(k, b, &sewn, &ends);
+        let joined = b.with_rollback(
+            |b| {
+                remove_topological_joins(k, b, &sewn, &[])?;
+                b.refresh_cached_topology();
+                Ok(b.face(f).is_ok() && surface_kind(b, f)? == kind)
+            },
+            |r| matches!(r, Ok(true)),
+        );
+        let joined = native_failure(joined);
+        let ends: Vec<VertexId> = ends.into_iter().filter(|&v| b.vertex(v).is_ok()).collect();
+        if matches!(joined, Ok(Some(true))) && !ends.is_empty() {
+            let _ = native_failure(remove_topological_joins(k, b, &[], &ends))?;
+        }
         b.set_editing_enabled(editing);
         b.refresh_cached_topology();
-        if let Err(e) = joined {
-            return Ok(Err(status(e)));
-        }
-        if b.face(f).is_err() {
-            // the kernel keeps the face of the inner loop; a merge that did not is no untrim
-            return Ok(Err(Error::Exception));
-        }
-        let merged = sewn.iter().any(|&e| b.edge(e).is_err());
+        let merged = match joined? {
+            Some(true) => sewn.iter().any(|&e| b.edge(e).is_err()),
+            _ => false,
+        };
         holes = holes_now(b, &asked)?;
-        if !merged || !every {
+        if !merged {
             break;
         }
     }
