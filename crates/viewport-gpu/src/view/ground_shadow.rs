@@ -710,4 +710,22 @@ mod tests {
         }
         assert!(Projection::new(Bounds::EMPTY, 0.0, &Camera::default(), 0.3, Vec::new()).is_none());
     }
+
+    /// A device that refuses buffers (here, a destroyed one) leaves the view without a ground
+    /// shadow, instead of `create_buffer_init`'s panic "Failed to get mapped range" (#11427).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn destroyed_device_leaves_no_ground_shadow_instead_of_panicking() {
+        let (_adapter, device, _queue) = match crate::open_own_headless(crate::test_env::policy()) {
+            Ok(opened) => opened,
+            Err(e @ crate::GpuError::NoAdapter(_)) if crate::test_env::skip_unless_required(crate::test_env::required(), &e) => return,
+            Err(e) => panic!("the test needs a GPU: {e}"),
+        };
+        let target =
+            super::super::GpuTarget { format: wgpu::TextureFormat::Rgba8Unorm, depth: None, samples: 1, tess: false, oit: false, edges: false };
+        let renderer = super::super::Renderer::new(&device, target, None);
+        device.destroy();
+        assert!(crate::buffer_init(&device, "destroyed", &[0; 16], wgpu::BufferUsages::UNIFORM).is_err(), "the helper reports the refused buffer");
+        assert!(Resources::new(&device, &renderer.image_bgl, &renderer.uniform_bgl.layout).is_none());
+    }
 }
