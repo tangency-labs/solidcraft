@@ -29737,6 +29737,14 @@ fn replay_planned(
                 let moved = spots.into_iter().map(|spot| HoleSpot { at: crate::apply_point(&carry, spot.at), ..spot }).collect();
                 (moved, crate::apply_vector(&carry, dir), Some(carry))
             };
+            // A Move between the hole and this copier is folded into the copies' transforms
+            // (`moves_since`), not into `carried_to`: the model before the hole is in the frame
+            // the hole was drawn in, so a copy's spot is carried back there to be probed, and
+            // what it finds is carried forward again. No inverse: no re-probe.
+            let moved_since = match moves_since(doc, st, src, own, doc.feature_index(f.id)) {
+                Some(c) => crate::mat_inverse(&c).map(|back| Some((c, back))),
+                None => Some(None),
+            };
             let prefixes: Vec<_> = spots.iter().map(|spot| spot.point.map(hole_point_role)).collect();
             let shown = if inputs.named_from.is_some() { targets_as_shown(st, src, targets)? } else { from };
             let st: &ModelState = &shown;
@@ -29801,7 +29809,8 @@ fn replay_planned(
             let mut slot_stride: Option<usize> = None;
             // Copies over the hole's own bore are probed again in the model before the hole, which
             // is in the copies' frame only when nothing moved or carried the hole since.
-            let reprobe_own_bore = carried_to.is_none() && carried_frames.is_none();
+            let reprobe_own_bore = carried_to.is_none() && carried_frames.is_none() && moved_since.is_some();
+            let moved_since = moved_since.flatten();
             let own_bore_eps = hole_surface_eps(st);
             let mut frame_and_dir = |placement: &PatternPlacement| -> Result<(Mat, Vec3)> {
                 let base = carried_frames
@@ -29881,10 +29890,20 @@ fn replay_planned(
                             && kernel::affine::distance_along(moved_spot.into(), d.into(), at.into()) > own_bore_eps
                             && starts_on_own_bore(st, src, at, hole_scope(src))
                         {
+                            // The model before the hole is where the hole was drawn: carry the spot back
+                            // there past the Moves since, and the start found there forward again.
+                            let (spot, dir) = match &moved_since {
+                                Some((_, back)) => (crate::apply_point(back, moved_spot), crate::apply_vector(back, d).normalized().unwrap_or(d)),
+                                None => (moved_spot, d),
+                            };
                             inputs
                                 .before(sources, src)
-                                .map(|before| hole_on_surface_hit(before, moved_spot, d, hole_scope(src), from_inside))
+                                .map(|before| hole_on_surface_hit(before, spot, dir, hole_scope(src), from_inside))
                                 .ok()
+                                .map(|(first, on_face)| match &moved_since {
+                                    Some((forward, _)) => (crate::apply_point(forward, first), on_face),
+                                    None => (first, on_face),
+                                })
                                 .filter(|&(first, on_face)| {
                                     on_face || kernel::affine::distance_along(moved_spot.into(), d.into(), first.into()) > own_bore_eps
                                 })
