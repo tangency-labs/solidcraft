@@ -1070,7 +1070,7 @@ mod tests {
     #[test]
     fn distinct_vertex_planes_resolves_sum_band_only_past_coincidence_reach() {
         use crate::geom::axis2_placement::Axis2Placement;
-        use crate::math::Vec3;
+        use crate::math::{det, Vec3};
         use crate::primitive::api_primitives::create_box;
         use crate::topology::brep::p5::transform;
 
@@ -1082,7 +1082,7 @@ mod tests {
             let theta = 3.0_f64.to_radians();
             let frame = Axis2Placement::new(
                 Point3::new(2.0, 2.0, 1.0 + gap),
-                Vec3::new(theta.cos(), 0.0, -theta.sin()),
+                Vec3::new(det::cos(theta), 0.0, -det::sin(theta)),
                 Vec3::new(0.0, 1.0, 0.0),
             );
             transform(k, &mut b, &frame, None, false).unwrap();
