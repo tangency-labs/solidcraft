@@ -4,6 +4,7 @@
 //! builds. An operation refuses with the words "this build has no geometry kernel"; a read that
 //! cannot refuse answers a value no caller takes for an answer ([`super::unanswered`]).
 
+use solidcraft_kernel_api::body_values::Penetration;
 use solidcraft_kernel_api::history::History;
 use solidcraft_kernel_api::op_values::{Boundary, Frame, LoftEndFrame, LoftPoint, LoftShape, LoftShown, RadiusSpline, SpaceLoftSection, Taper};
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
@@ -377,6 +378,17 @@ pub fn sweep(_plane: &Plane, _region: &Region2, _path: &[PathSeg]) -> Result<Bod
     refused("sweep")
 }
 
+/// How a smooth sweep's ends finish, cad-geom's, as the solidcore build names it.
+pub use cad_geom::carried::PathEnd;
+
+/// Sweep a planar region along a smooth path as one solid of few faces, as the solidcore build's.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sweep_smooth(_plane: &Plane, _region: &Region2, _path: &[PathSeg], _tolerance: f64, _ends: [PathEnd; 2]) -> Result<Option<Body>> {
+    refused("smooth sweep")
+}
+
 /// Sweep a planar region's outer loop along a helix about `axis` through `axis_origin`: `turns`
 /// revolutions (right-handed about `axis`), rising `pitch` per turn, the profile keeping its
 /// attitude to the axis as a screw motion does.
@@ -577,6 +589,14 @@ pub fn reverse_faces(_body: &Body, _at: &[Vec3]) -> Result<Body> {
 /// # Errors
 /// Always, in the stub build.
 pub fn stitch(_bodies: &[&Body], _tol: f64) -> Result<Body> {
+    refused("stitch")
+}
+
+/// Sew for the explicit Sew command.
+///
+/// # Errors
+/// This kernel cannot sew bodies.
+pub fn stitch_at_requested_tolerance(_bodies: &[&Body], _tol: f64) -> Result<Body> {
     refused("stitch")
 }
 
@@ -796,6 +816,17 @@ pub fn iso_curves(_body: &Body, _face: usize, _at: Vec3, _along_u: bool) -> Resu
     refused("iso curves")
 }
 
+/// The most turns [`helix_curve`] makes, as in the solidcore build.
+pub const HELIX_CURVE_MAX_TURNS: f64 = 124.0;
+
+/// The helix `placement` describes, as its exact record curve on its knot interval.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn helix_curve(_placement: &cad_geom::helix::HelixPlacement) -> Result<(solidcraft_kernel_api::record::brep::Curve, [f64; 2])> {
+    refused("helix curve")
+}
+
 /// A loft through `sections` (2…50 closed loops, in order) that follows `centerline`, a chain
 /// of lines and arcs meeting tangent that crosses the plane of every section once, in the
 /// sections' order.
@@ -896,6 +927,18 @@ pub fn reduce_mesh_with_cleanup(_body: &Body, _target: usize) -> Result<(Body, u
 /// Always, in the stub build.
 pub fn apart(_a: &Body, _b: &Body) -> Result<bool> {
     refused("apart")
+}
+
+/// Depth of overlap of two placed B-reps. The stub kernel refuses the measurement.
+pub fn penetration_at(
+    _a: &Body,
+    _a_frame: &[[f64; 4]; 4],
+    _b: &Body,
+    _b_frame: &[[f64; 4]; 4],
+    _tol: f64,
+    _remaining: &mut usize,
+) -> Result<Penetration> {
+    refused("penetration")
 }
 
 /// `body` cut by every one of `planes` at once, keeping what lies on the side each normal points away from (the
@@ -1820,6 +1863,14 @@ pub fn piece_spans(_piece: &PointPiece) -> Result<Option<Vec<PathSeg>>> {
 #[must_use]
 pub fn point_path_points(_path: &PointPath) -> Vec<Vec3> {
     unanswered("point_path_points", Vec::new())
+}
+
+/// The path as segments, each spline span exactly.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn path_segs(_path: &PointPath) -> Result<Vec<PathSeg>> {
+    refused("the segments of a path")
 }
 
 /// `loft_sheet_space_with_rails` where the pieces of one drawn curve are one curve for the loft:
