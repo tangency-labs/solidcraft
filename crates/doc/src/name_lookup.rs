@@ -4316,7 +4316,8 @@ mod tests {
         // A STEP part numbers its faces by their place in the file, and Update Links keeps a
         // number meaning the same face as the part changes: a joint on a hole that moved still
         // points at the hole, and the saved pick, which did not move, lies on another face.
-        let solid = solidcraft_kernel::step_import(solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE).unwrap().bodies.remove(0).body;
+        let text = std::fs::read_to_string(solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH).unwrap();
+        let solid = solidcraft_kernel::step_import(&text).unwrap().bodies.remove(0).body;
         let mut body = ModelBody::new("Plate".into(), solid, 7);
         assert!(
             body.body.face_sources().is_some_and(|s| s.iter().flatten().any(|s| matches!(s, solidcraft_kernel::FaceSource::Imported { .. }))),
