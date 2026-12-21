@@ -4711,6 +4711,12 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // face got no tabs, or no holes in the face it bolts to.
         "faces-in-closed-cavity-32517".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::FrameJointPlate { .. }) {
+        // Saved joint plates predating the bolt holes through their members (#21885) rebuild
+        // once: a bolted plate drilled the plate alone and left its members whole, and its inputs
+        // read the same, so a design that comes out differently says so.
+        "joint-plate-member-holes-21885".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::SheetHem { .. }) {
         // Saved hems predating one beside a contour flange's bend stopping where the bend starts
         // (#29606) rebuild once, so a design that comes out differently says so.
