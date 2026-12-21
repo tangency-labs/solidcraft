@@ -464,9 +464,18 @@ pub struct Pending {
     pub quotes: Vec<QuotePill>,
     /// True when queued via the control bridge (`assistant.send`), not typed in the window.
     pub from_control: bool,
+    /// Caller folder scope for a confined `assistant.send` prompt, checked before auto-delivery
+    /// onto another tab after the original tab closes.
+    pub control_scope: Option<solidcraft_engine::io::vfs::PathScope>,
 }
 
 impl Pending {
+    /// Whether this queued message's caller folder scope (if any) permits `path` (unsaved tabs
+    /// with `None` are permitted).
+    pub(crate) fn allows_active_path(&self, path: Option<&str>) -> bool {
+        self.control_scope.as_ref().is_none_or(|scope| path.is_none_or(|p| scope.check(p).is_ok()))
+    }
+
     /// After its text was edited: the marks that still stand for a group are numbered 1, 2, 3 again,
     /// a mark of no group is plain text, and the picks of a mark that was taken out are dropped, as
     /// in the message box. Quote pills follow the same rule.
@@ -663,6 +672,8 @@ pub struct AgentChat {
     queued: Option<(String, bool, Option<usize>, Vec<attach::Attachment>)>,
     /// Whether [`Self::queued`] came from the control bridge (`assistant.send`).
     queued_from_control: bool,
+    /// Caller folder scope carried by [`Self::queued`] for a confined `assistant.send`.
+    queued_control_scope: Option<solidcraft_engine::io::vfs::PathScope>,
     /// Messages typed while the agent works, in order. They go as one prompt when the turn ends
     /// (or at once with Send now); after Stop they wait for Send.
     pub pending: Vec<Pending>,
@@ -915,9 +926,10 @@ impl AgentChat {
     }
 
     /// Whether closing a busy shared tab should deliver the waiting queue once the cancelled turn
-    /// finishes (only when not already stopped and every waiting message came from the control bridge).
+    /// finishes (only when not already stopped, not being edited, and every waiting message came
+    /// from the control bridge).
     pub(crate) fn should_deliver_control_after_close(&self) -> bool {
-        !self.stopped && !self.pending.is_empty() && self.pending.iter().all(|p| p.from_control)
+        !self.stopped && self.pending_edit.is_none() && !self.pending.is_empty() && self.pending.iter().all(|p| p.from_control)
     }
 
     /// Exchange document state, keeping window services and preferences UI in the window.
@@ -1510,6 +1522,7 @@ impl AgentChat {
                 if !self.stopped && self.queued.is_none() {
                     self.queued = self.last.take();
                     self.queued_from_control = false;
+                    self.queued_control_scope = None;
                 }
             }
             Event::AuthStatus(s) => self.auth_status = Some(s),
@@ -1572,11 +1585,13 @@ impl AgentChat {
                         self.state = Some(State::Failed);
                         self.queued = None;
                         self.queued_from_control = false;
+                        self.queued_control_scope = None;
                     }
                     s if !s.running() => {
                         self.state = Some(State::Exited);
                         self.queued = None;
                         self.queued_from_control = false;
+                        self.queued_control_scope = None;
                     }
                     _ => {}
                 }
@@ -1586,6 +1601,7 @@ impl AgentChat {
                 self.state = Some(if matches!(self.state(), State::Starting | State::Failed) { State::Failed } else { State::Exited });
                 self.queued = None;
                 self.queued_from_control = false;
+                self.queued_control_scope = None;
                 self.steering = false;
                 self.deliver_control_after_close = false;
                 for item in &mut self.items {
@@ -2546,11 +2562,12 @@ pub(crate) fn leave_document(app: &mut SolveApp) {
     // with the explicit queue so a late Ready event cannot send it on returning to the tab.
     if let Some((text, image, at, files)) = chat.queued.take() {
         let from_control = std::mem::take(&mut chat.queued_from_control);
+        let control_scope = chat.queued_control_scope.take();
         if let Some(at) = at.filter(|&at| matches!(chat.items.get(at), Some(Item::User { .. }))) {
             chat.remove_item(at);
         }
         // The text already carries the selection and quotes, so there is no context to show again.
-        chat.pending.insert(0, Pending { text, image, context: Context::default(), files, quotes: Vec::new(), from_control });
+        chat.pending.insert(0, Pending { text, image, context: Context::default(), files, quotes: Vec::new(), from_control, control_scope });
     }
     if !chat.pending.is_empty() {
         chat.stopped = true;
@@ -3119,13 +3136,13 @@ pub fn send(app: &mut SolveApp, ctx: &egui::Context, text: String) {
     if app.agent_chat.state() == State::Busy {
         let chat = &mut app.agent_chat;
         let files = std::mem::take(&mut chat.attachments);
-        chat.pending.push(Pending { text, image, context, files, quotes, from_control: false });
+        chat.pending.push(Pending { text, image, context, files, quotes, from_control: false, control_scope: None });
         return;
     }
     let files = std::mem::take(&mut app.agent_chat.attachments);
     // Messages left waiting by Stop go first, in one prompt with this one.
     if !app.agent_chat.pending.is_empty() {
-        app.agent_chat.pending.push(Pending { text, image, context, files, quotes, from_control: false });
+        app.agent_chat.pending.push(Pending { text, image, context, files, quotes, from_control: false, control_scope: None });
         send_queue(app, ctx, false);
         return;
     }
@@ -3174,6 +3191,7 @@ fn submit(
         s => {
             app.agent_chat.queued = Some((text, image, at, files));
             app.agent_chat.queued_from_control = false;
+            app.agent_chat.queued_control_scope = None;
             #[cfg(not(target_arch = "wasm32"))]
             if !s.running() {
                 connect(app, ctx);
@@ -3317,6 +3335,7 @@ pub fn new_chat(app: &mut SolveApp) {
     chat.pending_edit = None;
     chat.queued = None;
     chat.queued_from_control = false;
+    chat.queued_control_scope = None;
     chat.last = None;
     chat.unfinished = None;
     chat.steering = false;
@@ -3375,10 +3394,12 @@ pub fn remove_pending(app: &mut SolveApp, index: usize) {
 /// The turn ended: the queue goes on its own after a normal end, and after a Send now; not after
 /// Stop, a sign-in request or an error. When a shared-session turn ended while the user was viewing
 /// another tab (`ended_on_other_tab`), keep pending follow-ups paused rather than running on that
-/// unrelated tab — unless the original tab closed (`target_closed`) and every waiting message came
-/// from the control bridge (`assistant.send`). Likewise, when closing a busy shared tab cancelled
-/// the turn (`deliver_control_after_close`), deliver control-only waiting messages on the active
-/// open tab once the cancelled turn finishes unless stopped explicitly or ended by auth/error.
+/// unrelated tab — unless the original tab closed (`target_closed`), no queued message is being
+/// edited, every waiting message came from the control bridge (`assistant.send`), and every
+/// confined caller scope permits the active tab's file path. Likewise, when closing a busy shared
+/// tab cancelled the turn (`deliver_control_after_close`), deliver control-only waiting messages
+/// on the active open tab once the cancelled turn finishes unless stopped explicitly, being edited,
+/// outside a waiting message's caller scope, or ended by auth/error.
 fn after_turn(app: &mut SolveApp, ctx: &egui::Context, ended_on_other_tab: bool, target_closed: bool) {
     let reason = app.agent_chat.ended.take().unwrap_or_default();
     let steering = std::mem::take(&mut app.agent_chat.steering);
@@ -3386,12 +3407,18 @@ fn after_turn(app: &mut SolveApp, ctx: &egui::Context, ended_on_other_tab: bool,
     if app.agent_chat.state() != State::Ready || app.agent_chat.pending.is_empty() {
         return;
     }
-    let all_control = app.agent_chat.pending.iter().all(|p| p.from_control);
-    if ended_on_other_tab && !(target_closed && all_control) {
+    let active_path = app.session.path.as_deref();
+    let can_deliver_closed_control =
+        app.agent_chat.pending_edit.is_none() && app.agent_chat.pending.iter().all(|p| p.from_control && p.allows_active_path(active_path));
+    if ended_on_other_tab && !(target_closed && can_deliver_closed_control) {
         app.agent_chat.stopped = true;
         return;
     }
-    let deliver_closed_control = deliver_after_close && all_control && matches!(reason.as_str(), "" | "cancelled");
+    if deliver_after_close && !can_deliver_closed_control {
+        app.agent_chat.stopped = true;
+        return;
+    }
+    let deliver_closed_control = deliver_after_close && can_deliver_closed_control && matches!(reason.as_str(), "" | "cancelled");
     if (steering && !matches!(reason.as_str(), "auth" | "error")) || deliver_closed_control {
         send_queue(app, ctx, reason == "cancelled");
     } else if !app.agent_chat.stopped && reason.is_empty() {
@@ -4630,6 +4657,7 @@ fn poll_background_events(
             && let Some((text, image, at, files)) = chat.queued.take()
         {
             chat.queued_from_control = false;
+            chat.queued_control_scope = None;
             let view_png =
                 image.then(|| crate::control::view_png_for(session, cam, preferences, viewport_dark, show_grid, VIEW_IMAGE.0, VIEW_IMAGE.1));
             start_turn_with_on(chat, session, None, text, image, at, files, None, view_png);
@@ -4935,6 +4963,7 @@ pub fn poll(app: &mut SolveApp, ctx: &egui::Context) {
             && let Some((text, image, at, files)) = app.agent_chat.queued.take()
         {
             app.agent_chat.queued_from_control = false;
+            app.agent_chat.queued_control_scope = None;
             start_turn(app, text, image, at, files);
         }
     }

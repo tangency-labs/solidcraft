@@ -3293,6 +3293,7 @@ fn conversation(chat: &mut AgentChat, view: &PanelView, ui: &mut egui::Ui, room:
         if let (Some(text), Some(p)) = (text.filter(|t| !t.trim().is_empty()), chat.pending.get_mut(n)) {
             p.text = text;
             p.from_control = false;
+            p.control_scope = None;
             p.regroup();
         }
         chat.pending_edit = None;

@@ -6899,7 +6899,15 @@ fn a_full_queue_keeps_the_words_and_their_picks() {
     let sels = box_selection(&mut app);
     app.agent_chat.state = Some(State::Busy);
     app.agent_chat.pending = (0..MAX_PENDING)
-        .map(|_| Pending { text: "x".into(), image: false, context: Context::default(), files: Vec::new(), quotes: Vec::new(), from_control: false })
+        .map(|_| Pending {
+            text: "x".into(),
+            image: false,
+            context: Context::default(),
+            files: Vec::new(),
+            quotes: Vec::new(),
+            from_control: false,
+            control_scope: None,
+        })
         .collect();
     app.agent_chat.input = "see ".into();
     pick_pill(&mut app, 4, &sels[3..]);
@@ -8562,6 +8570,7 @@ fn shared_assistant_header_uses_live_status_and_one_click_starts_one_new_chat() 
         files: Vec::new(),
         quotes: Vec::new(),
         from_control: false,
+        control_scope: None,
     });
     h.app.preferences.agents =
         (0..24).map(|n| agents::AgentConfig { id: format!("review-{n}"), name: format!("Review provider {n}"), ..Default::default() }).collect();
@@ -8717,6 +8726,7 @@ fn editing_a_queued_message_keeps_its_marks_and_groups_together() {
         files: Vec::new(),
         quotes: Vec::new(),
         from_control: false,
+        control_scope: None,
     };
     queued.text = "fit «2: the feature» to «9: typed» now".into();
     queued.regroup();
