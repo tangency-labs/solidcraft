@@ -3821,7 +3821,7 @@
   "the angle must be a number": "vinkeln måste vara ett tal",
   "the curves must be in one sketch": "kurvorna måste ligga i en och samma skiss",
   "the direction must be an axis, a sketch line or a straight edge": "riktningen måste vara en axel, en skisslinje eller en rak kant",
-  "the duration must be a number of seconds, 0.001 or more": "varaktigheten måste vara ett antal sekunder, 0,001 eller mer",
+  "the duration must be a number of seconds, 0.001 or more": "varaktigheten måste vara ett antal sekunder, 0.001 eller mer",
   "the line's sketch is gone": "linjens skiss finns inte längre",
   "the lines must be in one sketch": "linjerna måste ligga i en och samma skiss",
   "the lines must be in one sketch, not the section's": "linjerna måste ligga i en och samma skiss, inte sektionens",
