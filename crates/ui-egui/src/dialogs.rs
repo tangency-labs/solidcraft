@@ -11577,9 +11577,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             crate::dialogs_sweep::rail_params(app, *rail_fit, &rails, &mut p)?;
             if crate::dialogs_sweep::is_centerline(*rail_type) {
                 // A loft along a centerline takes no connectors or end leaves (it refuses them),
-                // and the canvas shows no handles for them: the ones the dialog holds are not
-                // sent. They stay in the dialog for when the type is set back.
+                // and the canvas shows no handles for them: the ones the dialog holds are left
+                // out.
                 crate::dialogs_sweep::rails_as_centerline(&mut p)?;
+                crate::loft_handles::no_shape_params(&d.extra, &mut p);
             } else {
                 // Connectors and end leaves set with the canvas handles (#16528).
                 crate::loft_handles::shape_params(&d.extra, count, &mut p);

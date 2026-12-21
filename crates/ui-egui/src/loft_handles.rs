@@ -296,6 +296,20 @@ pub(crate) fn shape_params(extra: &Map<String, Value>, sections: usize, p: &mut 
     }
 }
 
+/// The command's parameters `p` for a loft along a centerline, which takes no connectors or end
+/// leaves: where the dialog holds some, none are sent in so many words, since an edit that names
+/// none keeps the feature's stored ones. The dialog still holds them, for when the type is set
+/// back.
+pub(crate) fn no_shape_params(extra: &Map<String, Value>, p: &mut Value) {
+    let Value::Object(m) = p else { return };
+    if extra.contains_key(CONNECTORS) {
+        m.insert(CONNECTORS.into(), json!([]));
+    }
+    if extra.contains_key(LEAVE) {
+        m.insert(LEAVE.into(), json!([null, null]));
+    }
+}
+
 /// Keep an edited loft's stored connectors and end leaves in its dialog's `extra`.
 pub(crate) fn restore(extra: &mut Map<String, Value>, connectors: &[LoftConnector], leave: &[Option<LoftEndLeave>; 2]) {
     if !connectors.is_empty() {
