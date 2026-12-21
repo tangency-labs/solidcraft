@@ -1300,6 +1300,11 @@ impl PluginHost for SolidCraftHost {
         {
             return Err(HostError::PermissionDenied { permission: format!("edit command {name} from read entry") });
         }
+        if self.session.plugin_state.listener_design.is_some()
+            && let Some(reason) = catalog_command(name).and_then(|command| command.read_refusal).and_then(|rule| rule(params))
+        {
+            return Err(HostError::PermissionDenied { permission: reason.into() });
+        }
         // A workspace hook may not reach files: only the input readers, which are confined to
         // read-only folders, and no other grouped command, whatever its declared effect.
         if self.session.plugin_state.workspace_hook

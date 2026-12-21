@@ -32,13 +32,69 @@ pub fn describe(session: &Session) -> Vec<ImporterInfo> {
         .collect()
 }
 
-/// The commands an exporter may read the design with: read-only, in no sensitive group. Checked
+/// Explicitly audited design-only reads. A read effect alone does not promise file isolation:
+/// drawing.inspect, for example, resolves installed fonts. New reads require review here.
+fn design_only_read(command: &str) -> bool {
+    matches!(
+        command,
+        "assembly.intended_contact.list"
+            | "bend_note.list"
+            | "body.print_faces"
+            | "component.list"
+            | "component.metadata"
+            | "contact.list"
+            | "document.inspect"
+            | "document.list"
+            | "drawing.list"
+            | "explode.list"
+            | "expr.evaluate"
+            | "frame.end_plate.inspect"
+            | "frame.joint_plate.check"
+            | "inspect.classify_points"
+            | "inspect.control_net_check"
+            | "inspect.face_kernel_info"
+            | "inspect.fastener_rationalize"
+            | "inspect.hole_stacks"
+            | "inspect.holes"
+            | "inspect.machinability"
+            | "inspect.measure"
+            | "inspect.socket_reach"
+            | "joint.list"
+            | "model.control_net"
+            | "model.edges"
+            | "model.faces"
+            | "model.mesh"
+            | "model.select"
+            | "model.threads"
+            | "motion.list"
+            | "named_selection.list"
+            | "note.list"
+            | "parameters.list"
+            | "parts.hole_size"
+            | "parts.seats"
+            | "route.list"
+            | "selection.get"
+            | "sketch.chain"
+            | "sketch.inspect"
+            | "sketch.snap"
+            | "sketch.solve"
+            | "solid.loft.handles"
+            | "surface.loft.handles"
+            | "surface.midsurface_analyze"
+            | "surface.tspline.net"
+            | "timeline.inspect"
+            | "weld.size_up_to"
+            | "weld.status"
+    )
+}
+
+/// The commands an exporter may read the design with: audited design-only reads. Checked
 /// when its manifest is read, so a plugin that asks for more is refused before it is installed.
 pub(super) fn refuse_unreadable(runtime: &RuntimeManifest) -> Result<()> {
     for command in &runtime.commands {
         // An unknown command is refused next, with the message every plugin gets.
         let Some(spec) = catalog_command(command) else { continue };
-        let readable = spec.effect == Effect::Read && command_group(command).is_none();
+        let readable = spec.effect == Effect::Read && command_group(command).is_none() && design_only_read(command);
         if !readable {
             return Err(HostError::InvalidManifest {
                 field: "runtime.commands".into(),

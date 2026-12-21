@@ -23,6 +23,15 @@ use crate::schema::clearance::{Overlap, OverlapBounds, Unchecked};
 use crate::schema::interference::{InterferenceResult, PairTime, PlacedOverlap, PlacedUnchecked};
 use crate::{Result, Session};
 
+/// Exclusions can record session declarations, so read entries may only omit or empty them.
+pub(super) fn read_refusal(params: &Value) -> Option<&'static str> {
+    match params.get("exclude_pairs") {
+        None => None,
+        Some(Value::Array(pairs)) if pairs.is_empty() => None,
+        _ => Some("exclude_pairs records declared overlaps and needs an edit entry"),
+    }
+}
+
 /// Most pairs with overlapping bounding boxes one call intersects.
 pub(crate) const MAX_INTERFERENCE_PAIRS: usize = 20_000;
 /// The time budget when the call gives none (s): under the 300 s an MCP client waits for a tool.
