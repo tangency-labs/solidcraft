@@ -100,7 +100,7 @@ pub fn segment_axis_distances(
         Some(pairwise(v, a, |v, a| v.sub(a.mul(along))))
     };
     let (u, v) = (project(a)?, project(b)?);
-    let delta = pairwise(v, u, |v, u| v.sub(u));
+    let delta = pairwise(v, u, I::sub);
     let norm2 = |v: [I; 3]| v.into_iter().fold(I::ZERO, |sum, x| sum.add(x.square()));
     let q = norm2(delta);
     let numerator = u
