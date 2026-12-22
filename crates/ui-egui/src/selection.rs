@@ -358,6 +358,15 @@ pub(crate) fn is_point(sel: &Sel) -> bool {
     matches!(sel, Sel::Vertex { .. } | Sel::SketchPoint { .. } | Sel::ConstructionPoint { .. })
 }
 
+/// Only visible curve geometry belongs in a path. A 3D point and a brush stroke are also
+/// stored as wires. Included curves follow the sketch's Show Projected and link visibility.
+pub(crate) fn path_wire(sk: &solidcraft_engine::sketch::Sketch, w: &solidcraft_engine::sketch::Wire) -> bool {
+    w.pts.len() >= 2
+        && w.ink_diameter.is_none()
+        && (!w.fit.is_empty() || !sk.view.hide_projected)
+        && !w.link.as_deref().and_then(|id| sk.link(id)).is_some_and(|link| link.hidden)
+}
+
 /// A sketch curve as a dialog's pick. A curve of another sketch than the `active` one names its
 /// sketch: curve ids repeat from one sketch to the next (#3726).
 pub(crate) fn curve_pick(id: &str, sketch: u64, active: Option<u64>) -> Sel {
