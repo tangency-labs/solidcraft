@@ -790,7 +790,7 @@ mod mapped_tests {
     /// Both ends coincide, but the quadratic's middle reaches y = 0.5.
     #[test]
     fn a_trim_overhang_that_leaves_and_returns_is_refused() {
-        let a = 4.0 - 2.0_f64.powi(-20);
+        let a = 4.0 - 1.0 / 1_048_576.0;
         let plane = b::Surface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
         let trim = b::Curve2::Spline {
             knots: vec![a, a, a, 4.0, 4.0, 5.0, 5.0, 5.0],
