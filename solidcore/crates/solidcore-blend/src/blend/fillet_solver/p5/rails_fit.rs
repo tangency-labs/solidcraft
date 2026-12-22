@@ -38,9 +38,12 @@
 //! fork's `IsKnifeEdge` ([`is_knife_edge`], `e418750`, WR-665) is here too, used by
 //! `SmFilletCorner::Create`. The
 //! nearest-edge search of `sm_InsideMaterial` keeps the first of equally near edges, in
-//! the face's edge order, as the fork's strict `<` does. There is no recursion.
+//! the face's edge order, as the fork's strict `<` does. A grid round's rail is judged by
+//! its classification as `TestRollOver` resolves it at the grid (`resolve_grid_crossings`):
+//! a touch of the grid vertex is the crossing of the seam the rollover acts on. There is
+//! no recursion.
 
-use super::{RailClassificationContext, LENT_CLASSIFICATION, OP};
+use super::{resolve_grid_crossings, RailClassificationContext, LENT_CLASSIFICATION, OP};
 use crate::blend::fillet_classification::FilletClassObject;
 use crate::blend::fillet_geom::p1::{CornerLookup, FilletBrep, FilletGeomType};
 use crate::blend::fillet_solver::p1::{
@@ -881,6 +884,118 @@ fn at_end_vertex(
     Ok(None)
 }
 
+/// Whether the off-face interval `j` of a grid round's `rail` (classified as `intervals`)
+/// is only the residue between the rail's closest approach to the grid vertex `grid` and
+/// its solved end. It must be off the face, the first or last interval, next to one on the
+/// face, and its boundary there must be `grid` itself. Another vertex whose zone reaches the grid is
+/// a separate contact. The whole interval is proved within the part tolerance of the grid:
+/// the rail over it lies in the convex hull of its piece's control points
+/// ([`Curve::piece_hull_points`], each exact point within `sqrt(3) e < 2 e` of the given
+/// one), and the distance from the grid is convex, so it is largest at one of them. Every
+/// such point's certified distance, its error and rounding counted, must be within the
+/// tolerance. Ends inside and a short length do not prove it (a rail bowing out between
+/// them leaves the zone), and a rail without such a hull proves nothing: either is left
+/// to the ordinary judgement.
+///
+/// # Errors
+/// Those of the vertex lookup and the rail's length.
+pub(super) fn grid_end_residue(
+    k: &Kernel,
+    target: &Brep,
+    rail: &Curve,
+    intervals: &[crate::intersect::curve_class::p1::CurveInterval<FilletClassObject>],
+    j: usize,
+    grid: crate::topology::VertexId,
+) -> Result<bool> {
+    use crate::geom::certified::{distance, next_up, Bounded};
+    let n = intervals.len();
+    let Some(ivl) = intervals.get(j) else {
+        return Ok(false);
+    };
+    let off_face = |i: usize| {
+        intervals
+            .get(i)
+            .is_some_and(|i| i.mid.point_class() == PointClassType::Unknown)
+    };
+    let at_grid = |point: &PointClassification<FilletClassObject>| {
+        point.point_class() == PointClassType::Vertex
+            && point.object().and_then(|o| o.target_entity().ok()) == Some(EntityRef::Vertex(grid))
+    };
+    let starts = j == 0 && at_grid(&ivl.end) && !off_face(1);
+    let ends = j + 1 == n && j > 0 && at_grid(&ivl.start) && !off_face(j - 1);
+    if n < 2 || !off_face(j) || !(starts || ends) {
+        return Ok(false);
+    }
+    let p = crate::topology::vertex::point(target, grid)?;
+    let tol = target.tolerance();
+    k.check_cancelled(OP)?;
+    let hull = rail.piece_hull_points(&ivl.interval);
+    k.check_cancelled(OP)?;
+    let Some(hull) = hull else {
+        return Ok(false);
+    };
+    // a NaN or negative error bounds nothing; an infinite one leaves the verdict undecided
+    let contained = !hull.is_empty()
+        && hull.iter().all(|&(q, e)| {
+            let d = distance(q, p);
+            e >= 0.0
+                && Bounded {
+                    value: d.value,
+                    bound: next_up(d.bound + 2.0 * e),
+                }
+                .at_most(tol)
+                .is_yes()
+        });
+    // A sum of rounded segment lengths can round down to the limit.
+    // As in seam_pieces, leave uncertain intervals to ordinary judgement.
+    if !contained {
+        return Ok(false);
+    }
+    k.check_cancelled(OP)?;
+    match rail.proved_length_at_most(k, &ivl.interval, tol, 256) {
+        Ok(bound) => Ok(bound == Some(true)),
+        Err(SolidError::Unsupported { .. }) => Ok(false),
+        Err(error) => Err(error),
+    }
+}
+
+/// Whether the first and last intervals of a closed rail of an open edge (`closed_rail`),
+/// classified as `intervals`, are both off its face: one run across the rail's parameter
+/// seam (#17646), judged at its last interval.
+fn runs_across_seam(
+    closed_rail: bool,
+    intervals: &[crate::intersect::curve_class::p1::CurveInterval<FilletClassObject>],
+) -> bool {
+    let off_face = |i: Option<&crate::intersect::curve_class::p1::CurveInterval<_>>| {
+        i.is_some_and(|i| i.mid.point_class() == PointClassType::Unknown)
+    };
+    closed_rail && intervals.len() > 1 && off_face(intervals.first()) && off_face(intervals.last())
+}
+
+/// Whether the fit skips off-face interval `j` of a rail as a grid round's terminal residue
+/// ([`grid_end_residue`]), `grid` the solver's grid vertex. Never in a run across the seam of
+/// a closed rail ([`runs_across_seam`]): its first and last intervals are one run, neither a
+/// terminal piece, and skipping the last, where the run is judged, would leave it unjudged.
+///
+/// # Errors
+/// Those of [`grid_end_residue`].
+pub(super) fn skips_grid_residue(
+    k: &Kernel,
+    target: &Brep,
+    rail: &Curve,
+    intervals: &[crate::intersect::curve_class::p1::CurveInterval<FilletClassObject>],
+    j: usize,
+    grid: Option<crate::topology::VertexId>,
+    closed_rail: bool,
+) -> Result<bool> {
+    match grid {
+        Some(grid) if !runs_across_seam(closed_rail, intervals) => {
+            grid_end_residue(k, target, rail, intervals, j, grid)
+        }
+        _ => Ok(false),
+    }
+}
+
 /// A stretch of an off-face run of a closed rail on an open edge that lies in span, where
 /// the edge point nearest the rail is not an end ([`beyond_end_section`] finds none). Each
 /// bound is the run's own crossing of its face's boundary (`None`) or the cross section of
@@ -991,7 +1106,8 @@ impl FilletSolver {
     /// means the blend is larger than the faces: `false`. Touching or running along the
     /// face's boundary is on the face.
     ///
-    /// The classification is made as `TestRollOver`'s is and is not kept: each rail's
+    /// The classification is made as `TestRollOver`'s is, a grid round's touch of the grid
+    /// vertex resolved to the crossing its rollover acts on, and is not kept: each rail's
     /// attached classification is as it was.
     ///
     /// # Errors
@@ -1131,9 +1247,18 @@ impl FilletSolver {
                     },
                 )?;
                 let attached = fillets.fillet_edge_mut(rail)?.curve_class.replace(cc);
-                let classified = fillets.with_rail_classification(rail, |pseudo, cc| {
-                    context.classify(k, target, pseudo, face, cc)
-                });
+                // a grid round's rail is judged as `TestRollOver` reads it: by the crossing its
+                // rollover acts on, the seam crossing a grid's touch hides restored, not by the
+                // classifier's touch of the grid vertex
+                let grid = solver.solver().grid_end;
+                let classified = fillets
+                    .with_rail_classification(rail, |pseudo, cc| {
+                        context.classify(k, target, pseudo, face, cc)
+                    })
+                    .and_then(|()| match grid {
+                        Some(grid) => resolve_grid_crossings(k, target, fillets, rail, face, grid),
+                        None => Ok(()),
+                    });
                 let intervals = fillets
                     .fillet_edge(rail)?
                     .curve_class()
@@ -1165,7 +1290,7 @@ impl FilletSolver {
                     }
                     None => false,
                 };
-                let across_seam = closed_rail && n > 1 && off_face(0) && off_face(n - 1);
+                let across_seam = runs_across_seam(closed_rail, &intervals);
                 // the last interval of the run off the face at the rail's start
                 let mut seam_first = 0;
                 while across_seam && off_face(seam_first + 1) {
@@ -1180,6 +1305,20 @@ impl FilletSolver {
                     // a point of the face's boundary from outside to outside) leaves the
                     // face once: judged at its first interval, from where it leaves to the
                     // rail's end or start.
+                    // A terminal vertex classification can leave a residual
+                    // interval between the closest approach and the solved
+                    // endpoint. Only coalesce it inside the same grid zone.
+                    if skips_grid_residue(
+                        k,
+                        target,
+                        &curve,
+                        &intervals,
+                        j,
+                        solver.solver().grid_end,
+                        closed_rail,
+                    )? {
+                        continue;
+                    }
                     if j > 0 && off_face(j - 1) {
                         continue;
                     }

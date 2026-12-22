@@ -364,6 +364,18 @@ pub enum SolverFailure {
         /// The interval's index.
         index: usize,
     },
+    /// Rail `side` of the roll-over ends at station `end`, before the other rail crosses a
+    /// side edge at station `station`: a split there has its mate past rail `side`'s end, so
+    /// the piece after it would run that rail backwards. A case the roll-over does not
+    /// handle ([`ErrorKind::Unsupported`]).
+    RolloverPastOtherRailEnd {
+        /// The rail that ends first, 0 or 1.
+        side: usize,
+        /// The station where the other rail crosses its side edge.
+        station: f64,
+        /// The station where rail `side` ends.
+        end: f64,
+    },
     /// `count` short intervals of the rail's classification could not be squeezed out (no
     /// single side edge at both ends, no edge use on the rail's face, no guess on the edge,
     /// or wider than the edge's tolerance): a case the refinement does not handle
@@ -555,6 +567,7 @@ impl SolverFailure {
             Self::RolloverCornerMissing => ErrorKind::InvalidInput,
             Self::RolloverHasNoFaceBeyond { .. } => ErrorKind::Unsupported,
             Self::RolloverIntervalNotAtEdge { .. } => ErrorKind::Unsupported,
+            Self::RolloverPastOtherRailEnd { .. } => ErrorKind::Unsupported,
             Self::ShortIntervalsNotRemoved { .. } => ErrorKind::Unsupported,
             Self::SideEdgeNotOnRailFace => ErrorKind::NotFound,
             Self::SideSurfaceMissesEndPlane => ErrorKind::NotFound,
@@ -645,6 +658,7 @@ impl SolverFailure {
             Self::RolloverCornerMissing => SM_ERR_NULL_POINTER,
             Self::RolloverHasNoFaceBeyond { .. } => SM_ERR_NULL_POINTER,
             Self::RolloverIntervalNotAtEdge { .. } => SM_ERR,
+            Self::RolloverPastOtherRailEnd { .. } => SM_ERR,
             Self::ShortIntervalsNotRemoved { .. } => SM_ERR,
             Self::SideEdgeNotOnRailFace => SM_ERR_NULL_POINTER,
             Self::SideSurfaceMissesEndPlane => SM_ERR_NULL_POINTER,
@@ -899,6 +913,11 @@ impl core::fmt::Display for SolverFailure {
             Self::RolloverIntervalNotAtEdge { index } => write!(
                 f,
                 "interval {index} of the roll-over rail's classification is not bounded by an edge"
+            ),
+            Self::RolloverPastOtherRailEnd { side, station, end } => write!(
+                f,
+                "rail {side} of the roll-over ends at station {end}, before the other rail \
+                 crosses a side edge at station {station}"
             ),
             Self::ShortIntervalsNotRemoved { count } => write!(
                 f,

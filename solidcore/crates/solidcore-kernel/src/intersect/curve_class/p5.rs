@@ -104,6 +104,11 @@ pub trait ClassGeometryMut<O>: ClassGeometry<O> {
     /// [`ClassGeometry::topology_entity`]); `None` for a handle the adapter cannot
     /// resolve (an invalid-input error for the caller).
     fn topology_entity_mut(&mut self, o: O) -> Option<(&mut Brep, EntityRef)>;
+    /// The original corner shared by this round's rails, when present.
+    /// Its location belongs to the target, not to an individual rail.
+    fn filleting_grid_vertex(&self) -> Option<O> {
+        None
+    }
     /// `sm_SetDoFilletingGeometry` replaces an edge's curve at its native setter
     /// position. The default preserves the older direct arena assignment;
     /// retained adapters override it to perform `SetCurve` invalidation and notify.

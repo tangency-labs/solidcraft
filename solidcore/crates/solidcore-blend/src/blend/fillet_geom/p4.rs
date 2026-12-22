@@ -718,6 +718,9 @@ pub trait IntersectionTopologyContext {
     /// The managed edge is no longer live or belongs to another body.
     fn managed_edge_tolerance(&self, edge: EdgeId) -> Result<f64>;
     /// Merge the actual curve into its target face and associated managed edge.
+    /// `rail_grid`
+    /// is the grid of the rail's round (`FilletSolver::grid_end`), the only vertex the
+    /// face query may repair the rail's span at; `None` for any other curve.
     /// # Errors
     /// The native merge fails or lacks a required capability. Deleted edges are
     /// appended even on ordinary failure; the existing list is never cleared.
@@ -727,7 +730,7 @@ pub trait IntersectionTopologyContext {
         pseudo: &mut FilletBrep,
         target: &mut Brep,
         face: FaceId,
-        tolerance: f64,
+        rail_grid: Option<VertexId>,
         pseudo_edge: EdgeId,
         managed_edge: EdgeId,
         deleted_edges: &mut Vec<EdgeId>,
@@ -2929,12 +2932,11 @@ impl FilletBrep {
                         face,
                         IntersectionFaceRole::Rail,
                         |context, target, marker| {
-                            let tolerance = context.managed_edge_tolerance(managed_edge)?;
                             let merged = context.merge_curve(
                                 self,
                                 target,
                                 face,
-                                tolerance,
+                                solver.grid_end,
                                 rail,
                                 managed_edge,
                                 &mut deleted_edges,
@@ -2988,12 +2990,13 @@ impl FilletBrep {
                 face,
                 IntersectionFaceRole::Side,
                 |context, target, marker| {
-                    let tolerance = context.managed_edge_tolerance(managed_edge)?;
+                    // A side edge has no grid vertex: every contact keeps the managed
+                    // edge's tolerance, and no rail span is repaired.
                     context.merge_curve(
                         self,
                         target,
                         face,
-                        tolerance,
+                        None,
                         edge,
                         managed_edge,
                         &mut deleted_edges,

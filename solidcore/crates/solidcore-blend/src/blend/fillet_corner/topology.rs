@@ -259,6 +259,31 @@ pub(crate) fn find_side_edgeuse(
     Ok((filleted_edge == eu1::edge(target, ccw)?).then_some(side))
 }
 
+/// At the free end of a grid rollover the old side can be the
+/// seam onto the new support. The rail then meets the *next* edge
+/// round the vertex. Only contract the seam if this edge and the
+/// opposite side establish a single end face.
+fn rolled_end_use(
+    target: &Brep,
+    filleted: EdgeuseId,
+    seam: EdgeuseId,
+    opposite: EdgeuseId,
+    other: EdgeuseId,
+    rolled: FaceId,
+) -> Result<Option<EdgeuseId>> {
+    if eu1::face(target, radial(target, seam)?)? != Some(rolled) {
+        return Ok(None);
+    }
+    let Some(on) = edge::edgeuse_of_face(target, edge_of(target, opposite)?, Some(rolled))? else {
+        return Ok(None);
+    };
+    let Some(other_use) = find_side_edgeuse(target, filleted, other)? else {
+        return Ok(None);
+    };
+    let end = eu1::face(target, radial(target, on)?)?;
+    Ok((end.is_some() && end == eu1::face(target, radial(target, other_use)?)?).then_some(on))
+}
+
 /// The side edge of an `NByOne` corner that leaves `vertex` along the filleted edge's tangent:
 /// the face between them comes to a point there, so its rail crosses the side edge before the
 /// vertex. A tangent seam is not one (the corner ends on it as a tangent end).
@@ -326,19 +351,16 @@ pub(crate) fn cusp_side_edge(
     Ok(None)
 }
 
-/// The unit tangent of `edge` at `vertex`, pointing away from it.
+/// The unit tangent of `edge` at `vertex`, pointing away from it, taken from inside the edge
+/// ([`crate::query::edge_turn::leaving_tangent`]): where the edge ends on an interior knot at
+/// which its curve kinks (a trimmed edge), the span the edge keeps, never the one past it.
+/// A closed edge is read at its start.
 fn leaving_tangent(k: &Kernel, target: &Brep, e: EdgeId, vertex: VertexId) -> Result<Option<Vec3>> {
-    let Some(curve) = edge::curve(target, e)? else {
-        return Ok(None);
-    };
-    let ivl = edge::interval(target, e)?;
+    use crate::query::edge_turn::{leaving_tangent as from_inside, Leaving};
     let at_start = edge::start_vertex(target, e)? == Some(vertex);
-    let t = if at_start { ivl.min() } else { ivl.max() };
-    let pv = curve.evaluate(k, t, 1, true, true)?;
-    let Some(&d) = pv.get(1) else {
+    let Leaving::Tangent(d) = from_inside(k, target, e, at_start)? else {
         return Ok(None);
     };
-    let d = if at_start { d } else { d * -1.0 };
     let len = d.length();
     if len.is_nan() || len <= EFF_ZERO {
         return Ok(None);
@@ -928,10 +950,10 @@ impl FilletCorner {
         let mut turned_back_past = 0.0_f64;
 
         for rail in 0..2 {
-            let side = *need(sides.get(rail), "side index")?;
+            let mut side = *need(sides.get(rail), "side index")?;
             let fv = new_corner_vertex(k, pseudo, corner)?;
             self.vertices.push(fv);
-            let (side_use, solver_rail) = if closed_side {
+            let (mut side_use, solver_rail) = if closed_side {
                 (find_closed_side_edgeuse(target, solver, side, rail)?, rail)
             } else {
                 let found = need(
@@ -943,6 +965,20 @@ impl FilletCorner {
                     solver.find_index_of_rail_x_side_edgeuse(target, found)?,
                 )
             };
+            if !mixed && total == 4 && corner_total == 4 && solver.grid_join.is_some() {
+                if let Some(rolled) = solver.rolled_faces.get(solver_rail).copied().flatten() {
+                    let opposite = *need(all.get((index + 2) % 4), "opposite edge use")?;
+                    let other = if rail == 0 { side1 } else { side0 };
+                    if let Some(on) =
+                        rolled_end_use(target, filleted, side_use, opposite, other, rolled)?
+                    {
+                        side_use = on;
+                        side = radial(target, on)?;
+                        *need(sides.get_mut(rail), "side index")? = side;
+                        corner_total -= 1;
+                    }
+                }
+            }
             pseudo
                 .fillet_vertex_mut(fv)?
                 .set_point_class(PointClassType::Edgeuse, Some(EntityRef::Edgeuse(side_use)));
@@ -1867,5 +1903,54 @@ mod tests {
             run(FilletCornerKind::NByTwo, 3),
             Err(SolidError::InvalidInput { .. })
         ));
+    }
+
+    /// A unit box's first edge, from P0 to P1, its curve replaced by the polyline P0 - n, P0,
+    /// P1, P1 + n (n square to the edge) with knots 0.25 at P0 and 0.75 at P1, and the edge
+    /// trimmed to [0.25, 0.75]: each end lies on an interior knot where the curve turns a
+    /// right angle, as a seam trimmed out of a longer kinked curve. Each end's leaving tangent
+    /// (the one `seam_pair` and `cusp_sides` compare) is the trim's own span: P0 to P1 at the
+    /// start (control: read inside before as now), P1 to P0 at the end (it was read on the
+    /// span past the trim, along -n).
+    #[test]
+    fn leaving_tangent_reads_the_span_inside_a_trim_at_a_kinked_knot() {
+        use crate::curve::curve::Curve;
+        use crate::geom::extent1d::Extent1d;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::nurbs_crv::allocate_nurb_curve;
+        use crate::primitive::api_primitives::create_box;
+        let mut k = Kernel::default();
+        let mut b = create_box(&mut k, Point3::ZERO, 1.0, 1.0, 1.0).unwrap();
+        let e = b.edges().ids().next().unwrap();
+        let (v0, v1) = edge::start_end_vertices(&b, e).unwrap();
+        let (v0, v1) = (v0.unwrap(), v1.unwrap());
+        let (p0, p1) = (b.vertex(v0).unwrap().point, b.vertex(v1).unwrap().point);
+        let along = (p1 - p0).unitize().unwrap();
+        let n = if along.cross(Vec3::Z).length() > 0.5 {
+            along.cross(Vec3::Z)
+        } else {
+            along.cross(Vec3::X)
+        };
+        let mut cur = allocate_nurb_curve(3, 1, 5).unwrap();
+        let points = [p0 + n * -1.0, p0, p1, p1 + n];
+        for (d, s) in cur.cpts_mut().iter_mut().zip(points) {
+            d.x = s.x;
+            d.y = s.y;
+            d.z = s.z;
+            d.w = -f64::MAX;
+        }
+        let knots = [0.0, 0.0, 0.25, 0.75, 1.0, 1.0];
+        cur.knots_mut().copy_from_slice(&knots);
+        let rec = b.edge_mut(e).unwrap();
+        rec.curve = Some(Curve::from(BSplineCurve::from_nurb(cur, 3, false)));
+        rec.interval = Extent1d::from_min_max(0.25, 0.75);
+        let at_start = leaving_tangent(&k, &b, e, v0).unwrap().unwrap();
+        let at_end = leaving_tangent(&k, &b, e, v1).unwrap().unwrap();
+        assert!((at_start - along).length() < 1e-12, "{at_start:?}");
+        assert!((at_end - along * -1.0).length() < 1e-12, "{at_end:?}");
+        // a vertex the edge does not start at is read at the edge's end, without error
+        let off = b.vertices().ids().find(|&v| v != v0 && v != v1).unwrap();
+        let at_off = leaving_tangent(&k, &b, e, off).unwrap().unwrap();
+        assert!((at_off - at_end).length() < 1e-12, "{at_off:?}");
     }
 }

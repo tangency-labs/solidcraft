@@ -1918,6 +1918,19 @@ impl<O: ClassObject> CurveClassification<O> {
         opt_new_edges: Option<&mut Vec<O>>,
         opt_new_vertices: Option<&mut Vec<O>>,
     ) -> Result<()> {
+        self.merge_point_class_at(a, index, None, opt_new_edges, opt_new_vertices)
+    }
+
+    /// A rail collapsed to one vertex has a shared position for the two
+    /// sections. The contact classifications still describe the two ends.
+    pub(super) fn merge_point_class_at(
+        &mut self,
+        a: &mut impl Imprint<O>,
+        index: usize,
+        shared: Option<Point3>,
+        opt_new_edges: Option<&mut Vec<O>>,
+        opt_new_vertices: Option<&mut Vec<O>>,
+    ) -> Result<()> {
         // get the min point's classification and param value for this interval
         let loc = point_class_loc_by_index(self, index)?;
 
@@ -1927,7 +1940,10 @@ impl<O: ClassObject> CurveClassification<O> {
 
         // evaluate the interval's min-point's position in 3 space using the curve
         // definition (gets SSSPoint when available else the curve point)
-        let vert_pnt = classify_crv_loc_by_index(a.kernel(), a.geometry(), self, index)?;
+        let vert_pnt = match shared {
+            Some(point) => point,
+            None => classify_crv_loc_by_index(a.kernel(), a.geometry(), self, index)?,
+        };
 
         // when the point classifies to an edge - remember that edge
         let (point_class_type, point_class_object) = {
@@ -1943,6 +1959,11 @@ impl<O: ClassObject> CurveClassification<O> {
         // merge the point classification into its m_pObject's topology structure
         let src_zone_tol_3d = self.src_zone_tol_3d();
         let mut pc = *self.pc_at(loc)?;
+        if shared.is_some() {
+            // The start intersection alone no longer defines this vertex.
+            // Do not let a cached snap override its shared position.
+            pc.clear_sss_point();
+        }
         let merged = a.merge_into_object(&mut pc, vert_pnt);
         *self.pc_at_mut(loc)? = pc;
         let merged = merged?;

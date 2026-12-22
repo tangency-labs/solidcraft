@@ -675,7 +675,8 @@ impl IntersectorBrepP2<FilletObject> for InsertionGeometry<'_> {
         same(r, a)?;
         let (a, d) = vid(deleted)?;
         same(r, a)?;
-        self.with_edit(r, |b, env| {
+        let target = r == InsertionBody::Target && self.target.vertices().get(d).is_some();
+        let result = self.with_edit(r, |b, env| {
             let mut edge = None;
             if r == InsertionBody::Intermediate {
                 brep::p5::combine_imprinted_vertices(k, b, s, d, &mut edge, env)?;
@@ -683,7 +684,20 @@ impl IntersectorBrepP2<FilletObject> for InsertionGeometry<'_> {
                 brep::p5::combine_with_notifications(k, b, s, d, &mut edge, Some(env))?;
             }
             Ok(edge.map(|e| Self::handle(r, EntityRef::Edge(e))))
-        })
+        });
+        // Even a failed edit can retain partial writes. Record the
+        // change of identity only if the target actually lost this vertex.
+        if target
+            && self.target.vertices().get(d).is_none()
+            && self.target.vertices().get(s).is_some()
+        {
+            if let (Some(serial), Some(curves)) =
+                (self.target.notify_serial(), self.curves.as_deref_mut())
+            {
+                curves.merged_vertices.insert((serial, d), s);
+            }
+        }
+        result
     }
     fn edge_normalized_evaluate(
         &mut self,

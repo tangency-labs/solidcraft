@@ -48,6 +48,90 @@ use crate::topology::brep::p7::LOOP_GAP_ZONES;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId};
 
+/// A side where the first support comes to a point on the entry seam.
+/// The intermediate face belongs to neither original solver. The far
+/// solver places the common section on the exit seam.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SeamPair {
+    pub(crate) exit_blend: EdgeuseId,
+    pub(crate) passage: crate::blend::fillet_solver::p1::GridJoin,
+}
+
+pub(crate) fn seam_pair(
+    k: &Kernel,
+    b: &mut Brep,
+    vertex: crate::topology::VertexId,
+    blends: [EdgeuseId; 2],
+    ring: &[EdgeuseId],
+    tol_deg: f64,
+    join_deg: f64,
+) -> Result<Option<SeamPair>> {
+    use super::{edge_of, leaving_tangent};
+    if !crate::blend::blend_corner::side_edges_tangent(
+        k, b, vertex, &blends, ring, tol_deg, join_deg,
+    )? {
+        return Ok(None);
+    }
+    let (sides, between) = join_sides(b, &blends, ring)?;
+    // Orient both seams by their adjacent blends, independent of pick order.
+    let [first_blend, second_blend] = blends;
+    let (left, right, other) = match (between[0].as_slice(), between[1].as_slice()) {
+        (&[left, right], other) | (other, &[right, left]) if other.len() <= 1 => {
+            (left, right, other)
+        }
+        _ => return Ok(None),
+    };
+    let tangent = |eu| leaving_tangent(k, b, edge_of(b, eu)?, vertex);
+    let (Some(first_dir), Some(second_dir), Some(dl), Some(dr)) = (
+        tangent(first_blend)?,
+        tangent(second_blend)?,
+        tangent(left)?,
+        tangent(right)?,
+    ) else {
+        return Ok(None);
+    };
+    // Exactly one cusp, using the same angular test as cusp_sides.
+    let cos_tol = det::cos(crate::geom::tol::ANG_TOL_RAD);
+    if let &[single] = other {
+        let Some(ds) = tangent(single)? else {
+            return Ok(None);
+        };
+        if first_dir.dot(ds) > cos_tol || second_dir.dot(ds) > cos_tol {
+            return Ok(None);
+        }
+    }
+    let (entry, first, exit, last) =
+        match (first_dir.dot(dl) > cos_tol, second_dir.dot(dr) > cos_tol) {
+            (true, false) => (first_blend, left, second_blend, right),
+            (false, true) => (second_blend, right, first_blend, left),
+            _ => return Ok(None),
+        };
+    let (Some(start), Some(to)) = (
+        find_side_edgeuse(b, entry, first)?,
+        find_side_edgeuse(b, exit, last)?,
+    ) else {
+        return Ok(None);
+    };
+    let from = radial(b, start)?;
+    let middle = eu1::face(b, from)?;
+    if middle.is_none()
+        || middle != eu1::face(b, radial(b, to)?)?
+        || sides.iter().flatten().any(|f| *f == middle)
+    {
+        return Ok(None);
+    }
+    Ok(Some(SeamPair {
+        exit_blend: exit,
+        passage: crate::blend::fillet_solver::p1::GridJoin {
+            grid: vertex,
+            shared: false,
+            retained: None,
+            from,
+            to,
+        },
+    }))
+}
+
 const OP: &str = "blend::fillet_corner::topology::join";
 
 fn invalid(reason: &'static str) -> SolidError {
@@ -96,10 +180,12 @@ pub struct JoinTopologyEnv<'a> {
 pub enum JoinTopology {
     /// The Join's topology is built.
     Built,
-    /// More than one edge stands between the blends on a side: the fork notes
-    /// `SM_FILERR_NO_ROOM` at the vertex ([`JOIN_ACROSS_EDGES`]) and the fit 0 on the
-    /// first blended edge (41a39ec: no size builds it), and returns `SM_ERR`; the caller
-    /// does these.
+    /// More than one edge stands between the blends on a side of a Join that is neither a
+    /// classified two-seam passage (`seam_pair`, which ends on its entry seam) nor a tangent
+    /// cliff (`CliffJoin`, whose rim side is cleared and whose wall side of two or more
+    /// smooth edges ends through the vertex): the fork notes `SM_FILERR_NO_ROOM` at the
+    /// vertex ([`JOIN_ACROSS_EDGES`]) and the fit 0 on the first blended edge (41a39ec: no
+    /// size builds it), and returns `SM_ERR`; the caller does these.
     RefusedAcrossEdges,
     /// Two constant blends with definitions on, each on its own offsets, whose offsets on a
     /// side differ by more than a loop closes (`unequal_blends`): their rails miss the
@@ -1040,6 +1126,29 @@ fn far_end_on_face(
     Ok(None)
 }
 
+/// Not the fork's: on which of the Join's sides its shared section ends on an edge between
+/// the blends (`SM_FV_RAIL_X_EDGEUSE`) and not through the vertex, `between` being the
+/// edges left on each side after the rolled-over, cusp and short seams are taken out and a
+/// cliff's rim side is cleared. The rails cross one edge. They cross two only as a
+/// classified two-seam passage (`seam_pair`: the end on the entry seam). Any other side,
+/// such as a tangent cliff's wall split at the contact by two or more smooth edges
+/// (`cliff_join`), ends through the vertex, as where nothing stands between the blends.
+/// `None` where a side of a Join that is neither has more than one edge: refused
+/// ([`JoinTopology::RefusedAcrossEdges`]).
+fn section_ends_on_edges(
+    between: &[Vec<EdgeuseId>; 2],
+    cliff_join: bool,
+    seam_pair: bool,
+) -> Option<[bool; 2]> {
+    if !cliff_join && !seam_pair && between.iter().any(|edges| edges.len() > 1) {
+        return None;
+    }
+    let ends = between
+        .each_ref()
+        .map(|side| side.len() == 1 || (side.len() == 2 && seam_pair));
+    Some(ends)
+}
+
 impl FilletCorner {
     /// `SmBlendCorner::MakeJoinTopology`: the blends end on one shared section, one
     /// `SM_FE_CROSS_SECTION` corner edge with the first blend on its primary edge use and
@@ -1052,9 +1161,15 @@ impl FilletCorner {
     /// the rails cross it: not one that ends inside the band, `seams_short_of_rails`)
     /// its end there is where the rails cross that edge (`SM_FV_RAIL_X_EDGEUSE`), where
     /// the first blend's ball is the second's. Its mate is on the other side, or
-    /// with such an edge on both sides where the rails cross the other one too. More
-    /// than one edge on a side is refused ([`JoinTopology::RefusedAcrossEdges`]). The
-    /// corner is blending and tangent (`m_bG1Case`), with no patch of its own.
+    /// with such an edge on both sides where the rails cross the other one too. Not the
+    /// fork's: two edges on a side are crossed only where the corner classified them as a
+    /// two-seam passage (`seam_pair`): the end is on the entry seam, and the far blend
+    /// places the section on the exit seam. At a tangent cliff (`CliffJoin`) the rim's side
+    /// is cleared; one smooth edge on the wall's side is crossed, and a wall split there by
+    /// two or more smooth edges ends through the vertex, as where nothing stands between
+    /// the blends (`section_ends_on_edges`). More than one edge on a side of any other Join
+    /// is refused ([`JoinTopology::RefusedAcrossEdges`]). The corner is blending and
+    /// tangent (`m_bG1Case`), with no patch of its own.
     ///
     /// Allocations and corner-list insertions occur in the fork's order and remain
     /// visible if a later operation fails.
@@ -1126,8 +1241,9 @@ impl FilletCorner {
             // The two rim segments meet here; neither bounds the shared section
             // on the continued support. The face beyond trims the sheet later. Of two
             // blended edges, a smooth edge on the wall's side (its seam, where the wall is
-            // split at the contact) is crossed by the rails there as at any Join; one closed
-            // blended edge's seam is its own, and nothing stands between its ends.
+            // split at the contact) is crossed by the rails there as at any Join; two or more
+            // run through the vertex (`section_ends_on_edges`); one closed blended edge's seam
+            // is its own, and nothing stands between its ends.
             let two = solver_eus.len() == 2;
             for edges in &mut between {
                 let mut on_rim_side = false;
@@ -1140,10 +1256,11 @@ impl FilletCorner {
                     edges.clear();
                 }
             }
-        } else if between.iter().any(|edges| edges.len() > 1) {
-            return Ok(JoinTopology::RefusedAcrossEdges);
         }
-        let on_edge = [between[0].len() == 1, between[1].len() == 1];
+        let Some(on_edge) = section_ends_on_edges(&between, cliff_join, self.seam_pair.is_some())
+        else {
+            return Ok(JoinTopology::RefusedAcrossEdges);
+        };
         // lFirst = (abOnEdge[0] || !abOnEdge[1]) ? 0 : 1
         let first = usize::from(!on_edge[0] && on_edge[1]);
         let other = 1 - first;
@@ -1170,24 +1287,23 @@ impl FilletCorner {
         for (ee, &s) in [first, other].iter().enumerate() {
             let fv = new_corner_vertex(k, pseudo, corner)?;
             if on_edge.get(s).copied().unwrap_or(false) {
-                let side_eu = find_side_edgeuse(
-                    target,
-                    *solver_eus.first().ok_or_else(|| {
-                        defect(
+                let side_eu = match (between.get(s).map(Vec::as_slice), self.seam_pair) {
+                    // Start on the entry seam. Its radial belongs to the
+                    // intervening face, across which the ball must roll.
+                    (Some([_, _]), Some(pair)) => radial(target, pair.passage.from)?,
+                    (Some(&[eu]), _) => find_side_edgeuse(
+                        target,
+                        *solver_eus.first().ok_or_else(|| defect(OP, PER_BLEND))?,
+                        eu,
+                    )?
+                    .ok_or_else(|| shape_not_built(OP, CornerShape::SideEdgeNotBesideBlend))?,
+                    _ => {
+                        return Err(defect(
                             OP,
-                            "the Join has no blended edge use, though it was checked above to \
-                             have one or two",
-                        )
-                    })?,
-                    *between.get(s).and_then(|b| b.first()).ok_or_else(|| {
-                        defect(
-                            OP,
-                            "the side of the Join on an edge has no edge between the blends, \
-                             though it is on an edge where it has exactly one",
-                        )
-                    })?,
-                )?
-                .ok_or_else(|| shape_not_built(OP, CornerShape::SideEdgeNotBesideBlend))?;
+                            "missing or unclassified boundaries on the Join side",
+                        ))
+                    }
+                };
                 let v = pseudo.fillet_vertex_mut(fv)?;
                 v.set_point_class(PointClassType::Edgeuse, Some(EntityRef::Edgeuse(side_eu)));
                 v.set_fillet_vertex_type(FilletVertexType::RailXEdgeuse);
@@ -1443,5 +1559,56 @@ mod tests {
             None
         );
         Ok(())
+    }
+
+    /// Where the Join's section ends, by the edges left between the blends on each side.
+    /// A tangent cliff whose wall is split at the contact by two smooth edges, with no
+    /// classified passage, ends through the vertex on the wall's side, on either side. The
+    /// regression marked that side as ending on an edge, and `make_join_topology` then
+    /// returned a defect ("missing or unclassified boundaries on the Join side"). One smooth
+    /// wall edge is still crossed. A classified two-seam passage ends on its entry seam,
+    /// with or without one edge opposite. An ordinary Join with two edges on a side and no
+    /// passage is refused.
+    #[test]
+    fn a_join_section_ends_on_an_edge_only_where_one_is_crossed_or_a_passage_classified() {
+        let mut b = Brep::new();
+        let [w0, w1, s] = [(); 3].map(|()| {
+            b.add_edgeuse_record(crate::topology::Edgeuse::default())
+                .unwrap()
+        });
+        // the cliff's two-edge wall, the rim's side cleared: through the vertex
+        for between in [[vec![w0, w1], vec![]], [vec![], vec![w0, w1]]] {
+            assert_eq!(
+                section_ends_on_edges(&between, true, false),
+                Some([false, false])
+            );
+        }
+        // the cliff's one-edge wall is crossed, as before
+        assert_eq!(
+            section_ends_on_edges(&[vec![w0], vec![]], true, false),
+            Some([true, false])
+        );
+        // a classified passage across both seams, four and five edges round the vertex
+        assert_eq!(
+            section_ends_on_edges(&[vec![w0, w1], vec![]], false, true),
+            Some([true, false])
+        );
+        assert_eq!(
+            section_ends_on_edges(&[vec![w0, w1], vec![s]], false, true),
+            Some([true, true])
+        );
+        // an ordinary Join: two edges on a side unclassified are refused, one crossed
+        assert_eq!(
+            section_ends_on_edges(&[vec![w0, w1], vec![]], false, false),
+            None
+        );
+        assert_eq!(
+            section_ends_on_edges(&[vec![w0], vec![s]], false, false),
+            Some([true, true])
+        );
+        assert_eq!(
+            section_ends_on_edges(&[vec![], vec![]], false, false),
+            Some([false, false])
+        );
     }
 }

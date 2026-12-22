@@ -5,7 +5,9 @@ use super::super::{
     FilletBody, FilletBrep, FilletCorner, FilletObject, FilletSession, Kernel, Result, SecondBase,
     SessionObjects, SolidError, SolverObject,
 };
-use super::geometry::{InsertionBody, InsertionGeometry, InsertionNotifications, SurfaceBinding};
+use super::geometry::{
+    InsertionBody, InsertionGeometry, InsertionNotifications, RailGrid, SurfaceBinding,
+};
 use super::{
     begin_face_marker, edge_attribute_users, end_face_marker, has_edge_attribute, FaceMarker,
     TargetTopologyChanges,
@@ -18,7 +20,7 @@ use crate::blend::fillet_solver::p1::FilletSolver;
 use crate::blend::fillet_solver::p2::SolverErrorObject;
 use crate::boolean::topology_intersector::{p1::TopologyIntersector, p3::CurveOnSurfaces};
 use crate::geom::{context::Context, object::ObjectRef};
-use crate::topology::{brep::p3::topology_ref, edgeuse, BrepId};
+use crate::topology::{brep::p3::topology_ref, edgeuse, BrepId, VertexId};
 
 /// The fillet surface `SmFilletGeom::GetFilletSurface()` names during insertion: the
 /// surface of the fillet B-rep face that took it over, or, when no face took it over,
@@ -224,18 +226,49 @@ impl LiveGeometryInsertion<'_> {
         self.ti.register_empty_ssi(actual, other);
         Ok(())
     }
+    /// The UV curve the merge of fillet edge `edge` into `face` is given: the edge's
+    /// own, where it is the face's. A side edge cut by a surface other than the face's
+    /// own (an extended copy, a plane through the corner) has its UV curve in that
+    /// surface's parameters, which put it off the face (tangency-labs/solidcraft#23831);
+    /// the merge then makes the face's own, as it does for a corner's curve. The curve
+    /// is the face's within the tolerance of the managed edge it becomes, whatever zone
+    /// the merge holds its contacts to.
+    fn face_uv_curve(
+        &self,
+        pseudo: &FilletBrep,
+        target: &Brep,
+        face: FaceId,
+        edge: EdgeId,
+        managed: EdgeId,
+    ) -> Result<Option<FilletObject>> {
+        let primary = edgeuse::p1::primary_edgeuse(pseudo.brep(), edge)?
+            .ok_or_else(|| built_defect("SmFilletEdge::GetOriginalUVCurve", PSEUDO_EDGE_USES))?;
+        let mate = edgeuse::p1::mate(pseudo.brep(), primary)?
+            .ok_or_else(|| built_defect("SmFilletEdge::GetOriginalUVCurve", PSEUDO_EDGE_USES))?;
+        let own = self.intermediate.edge(managed)?.tolerance;
+        Ok(match pseudo.original_uv_curve(edge)? {
+            Some(uv_curve) if uv_on_face(self.k, pseudo, edge, uv_curve, target, face, own)? => {
+                Some(FilletObject::UvCurve(FilletBody::Pseudo, mate))
+            }
+            _ => None,
+        })
+    }
+    /// `rail_grid` is the grid of the merged rail’s round
+    /// ([`RailGrid`]), the only vertex the face query may repair the rail's span at.
     fn merge_actual_curve(
         &mut self,
         pseudo: &mut FilletBrep,
         target: &mut Brep,
         face: FaceId,
-        tolerance: f64,
+        rail_grid: Option<RailGrid>,
         curve: FilletObject,
         uv: Option<FilletObject>,
         managed: EdgeId,
         deleted: &mut Vec<EdgeId>,
     ) -> Result<()> {
+        let own = self.intermediate.edge(managed)?.tolerance;
         self.with_geometry(pseudo, target, |k, ti, geometry| {
+            geometry.set_rail_grid(rail_grid);
             let input = CurveOnSurfaces {
                 surface: geometry
                     .face_surface(FilletObject::Topology(
@@ -244,7 +277,7 @@ impl LiveGeometryInsertion<'_> {
                     ))
                     .ok_or_else(|| invalid("original target Face missing"))?,
                 other_surface: None,
-                curve_tolerance: tolerance,
+                curve_tolerance: own,
                 curve,
                 uv_curve1: uv,
                 uv_curve2: None,
@@ -298,12 +331,11 @@ impl LiveGeometryInsertion<'_> {
         {
             return Err(invalid("captured corner Curve replaced"));
         }
-        let tolerance = self.intermediate.edge(managed)?.tolerance;
         self.merge_actual_curve(
             pseudo,
             target,
             face,
-            tolerance,
+            None,
             binding.object,
             None,
             managed,
@@ -424,26 +456,14 @@ impl IntersectionTopologyContext for LiveGeometryInsertion<'_> {
         pseudo: &mut FilletBrep,
         target: &mut Brep,
         face: FaceId,
-        tol: f64,
+        rail_grid: Option<VertexId>,
         edge: EdgeId,
         managed: EdgeId,
         deleted: &mut Vec<EdgeId>,
     ) -> Result<()> {
-        let primary = edgeuse::p1::primary_edgeuse(pseudo.brep(), edge)?
-            .ok_or_else(|| built_defect("SmFilletEdge::GetOriginalUVCurve", PSEUDO_EDGE_USES))?;
-        let mate = edgeuse::p1::mate(pseudo.brep(), primary)?
-            .ok_or_else(|| built_defect("SmFilletEdge::GetOriginalUVCurve", PSEUDO_EDGE_USES))?;
-        // The edge's UV curve on the face is passed only where it is the face's: a side
-        // edge cut by a surface other than the face's own (an extended copy, a plane
-        // through the corner) has its UV curve in that surface's parameters, which put it
-        // off the face (tangency-labs/solidcraft#23831). The merge then makes the face's
-        // own, as it does for a corner's curve.
-        let uv = match pseudo.original_uv_curve(edge)? {
-            Some(uv_curve) if uv_on_face(self.k, pseudo, edge, uv_curve, target, face, tol)? => {
-                Some(FilletObject::UvCurve(FilletBody::Pseudo, mate))
-            }
-            _ => None,
-        };
+        let uv = self.face_uv_curve(pseudo, target, face, edge, managed)?;
+        let curve = FilletObject::Curve(FilletBody::Pseudo, edge);
+        let rail_grid = rail_grid.map(|vertex| RailGrid { curve, vertex });
         // A rail's isolated contact with a hole must be imprinted, even though it
         // does not cross the rim. MergeInterval splits the rim there; its first
         // span joins the two loops, and its next span cuts off the removed face.
@@ -462,16 +482,8 @@ impl IntersectionTopologyContext for LiveGeometryInsertion<'_> {
         if rail_on_holed_face {
             self.ti.ignore_tangency = false;
         }
-        let result = self.merge_actual_curve(
-            pseudo,
-            target,
-            face,
-            tol,
-            FilletObject::Curve(FilletBody::Pseudo, edge),
-            uv,
-            managed,
-            deleted,
-        );
+        let result =
+            self.merge_actual_curve(pseudo, target, face, rail_grid, curve, uv, managed, deleted);
         self.ti.ignore_tangency = ignore_tangency;
         result
     }
@@ -730,8 +742,8 @@ fn built_defect(op: &'static str, why: &'static str) -> SolidError {
 
 /// Whether `uv`, the UV curve fillet edge `edge` of `pseudo` carries for face `face` of
 /// `target`, is that face's: at five points along it the face's surface puts it within
-/// `tol` (the merge's tolerance) of the edge's 3D curve. `false` for an edge without a
-/// curve or a face without a surface.
+/// `tol` (the tolerance of the managed edge the curve becomes) of the edge's 3D curve.
+/// `false` for an edge without a curve or a face without a surface.
 ///
 /// # Errors
 /// Those of the curve and surface evaluations.
@@ -1050,5 +1062,148 @@ mod tests {
         session.objects.pseudo.geom_mut(g).unwrap().fillet_surface =
             Some(FilletSurfaceStorage::Owned(Box::new(copy)));
         assert_eq!(session.objects.shrink_geometry_face(geom).unwrap(), own);
+    }
+
+    /// A box with one edge rounded, taken to the point where its rails are merged:
+    /// `body` runs on the live insertion context with the round's first rail, the face
+    /// it is merged into and the managed edge it becomes.
+    fn with_first_rail<T>(
+        body: impl FnOnce(
+            &mut LiveGeometryInsertion<'_>,
+            &mut FilletBrep,
+            &mut Brep,
+            (EdgeId, FaceId, EdgeId),
+        ) -> Result<T>,
+    ) -> T {
+        let mut k = Kernel::default();
+        let mut target = crate::primitive::api_primitives::create_box(
+            &mut k,
+            Point3::new(0.0, 0.0, 0.0),
+            10.0,
+            20.0,
+            30.0,
+        )
+        .unwrap();
+        let edge = target.edges().ids().next().unwrap();
+        let mut session = FilletSession::new(&mut k, &mut target).unwrap();
+        session
+            .prepare_constant_radius_edges(&mut k, &[edge], 0.5, 1, 1, 1.0)
+            .unwrap();
+        session.create_corners(&k, None).unwrap();
+        session
+            .with_filleting_context(&mut k, |session, k| {
+                session.create_fillet_brep(k, None)?;
+                session.shrink_fillet_faces(k)?;
+                let intersector = &mut session.executive.intersector;
+                intersector.set_primary_brep(Some(FilletObject::Body(FilletBody::Target)));
+                intersector.set_other_brep(Some(FilletObject::IntermediateBrep));
+                session.set_fillet_brep_edge_map(k)?;
+                session.objects.target.set_editing_enabled(true);
+                Context::with_notification_context(k, |k, context| {
+                    LiveInsertionAccess {
+                        objects: &mut session.objects,
+                        context,
+                    }
+                    .with_context(
+                        k,
+                        &mut session.executive,
+                        |live, pseudo, target| {
+                            let rail = pseudo.geom(FilletGeomId(0))?.rail(0).unwrap();
+                            let record = pseudo.fillet_edge(rail)?;
+                            let face = record.original_face().unwrap();
+                            let managed = record.fillet_brep_edge().unwrap();
+                            body(live, pseudo, target, (rail, face, managed))
+                        },
+                    )
+                })?
+            })
+            .unwrap()
+    }
+
+    /// A vertex of `face` of `body`, for the grid contact a merge is given.
+    fn face_vertex(body: &Brep, face: FaceId) -> VertexId {
+        crate::topology::face::p4::vertices(body, face, None, false, None).unwrap()[0]
+    }
+
+    fn counts(body: &Brep) -> [usize; 3] {
+        use crate::topology::brep::p1;
+        [
+            p1::vertices(body, None).unwrap().len(),
+            p1::edges(body, None).unwrap().len(),
+            p1::faces(body, None).unwrap().len(),
+        ]
+    }
+
+    /// Downstream control: the grid of the rail's round, named to the merge, changes
+    /// nothing for a rail the face query does not split at that vertex. The whole rail
+    /// merges and leaves the target as the merge that names no grid.
+    #[test]
+    fn naming_the_rounds_grid_leaves_an_unsplit_rail_merge_as_it_was() {
+        let merged = |named: bool| {
+            with_first_rail(|live, pseudo, target, (rail, face, managed)| {
+                let grid = named.then(|| face_vertex(target, face));
+                let before = counts(target);
+                live.merge_curve(pseudo, target, face, grid, rail, managed, &mut Vec::new())?;
+                Ok((before, counts(target)))
+            })
+        };
+        let (before, plain) = merged(false);
+        assert!(
+            plain
+                .iter()
+                .zip(before)
+                .all(|(after, before)| *after > before),
+            "{before:?} -> {plain:?}"
+        );
+        assert_eq!(merged(true), (before, plain));
+    }
+
+    /// A merge can delete the grid vertex a round recorded: the squeeze of
+    /// `MergeCurveClasses` combines it, through the live intersector, into a coincident
+    /// vertex. The round's insertion then merges its rails and builds the same target as
+    /// with its grid live, where it stopped at the deleted vertex with `NotFound`.
+    #[test]
+    fn a_rounds_insertion_runs_on_after_a_merge_deleted_its_grid_vertex() {
+        use crate::boolean::topology_intersector::p2::IntersectorBrepP2;
+        let insert = |delete: bool| {
+            with_first_rail(|live, pseudo, target, (_, face, _)| {
+                let g = FilletGeomId(0);
+                let id = pseudo.geom(g)?.fillet_solver().unwrap();
+                let mut solver = live.solvers[id.0 as usize].as_ref().unwrap().base().clone();
+                // a vertex of the rail's face off the filleted edge, as a grid is
+                let ends = [solver.vertex(target, 0)?, solver.vertex(target, 1)?];
+                let grid = crate::topology::face::p4::vertices(target, face, None, false, None)?
+                    .into_iter()
+                    .find(|&v| !ends.contains(&Some(v)))
+                    .unwrap();
+                solver.grid_end = Some(grid);
+                if delete {
+                    let at = target.vertex(grid)?.point;
+                    let on_target =
+                        |v| FilletObject::Topology(FilletBody::Target, EntityRef::Vertex(v));
+                    live.with_geometry(pseudo, target, |k, _, geometry| {
+                        let survivor = geometry
+                            .with_edit(InsertionBody::Target, |body, _| body.add_vertex(at))?;
+                        geometry.brep_combine_coincident_vertices(
+                            k,
+                            FilletObject::Body(FilletBody::Target),
+                            on_target(survivor),
+                            on_target(grid),
+                        )
+                    })?;
+                    assert!(target.vertices().get(grid).is_none());
+                }
+                let before = counts(target);
+                pseudo.insert_intersection_topology_with_context(g, &solver, target, live)?;
+                Ok((before, counts(target)))
+            })
+        };
+        // control: the grid live
+        let (live_before, live_after) = insert(false);
+        assert_ne!(live_after, live_before);
+        // failure: the grid deleted before the round's first rail
+        let (deleted_before, deleted_after) = insert(true);
+        assert_eq!(deleted_before, live_before);
+        assert_eq!(deleted_after, live_after);
     }
 }

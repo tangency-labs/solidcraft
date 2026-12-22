@@ -305,11 +305,12 @@ impl Curve {
         self.decompose_bez_with_poll(|| Ok(()))
     }
 
-    /// Also spends caller work or stops for cancellation while extracting spans.
-    pub(crate) fn decompose_bez_with_poll(
-        &self,
-        poll: impl Fn() -> Result<()>,
-    ) -> Result<Vec<Curve>> {
+    /// Decomposes like [`Self::decompose_bez`], polling the caller while
+    /// allocating and extracting spans.
+    ///
+    /// # Errors
+    /// Propagates decomposition errors and any error returned by `poll`.
+    pub fn decompose_bez_with_poll(&self, poll: impl Fn() -> Result<()>) -> Result<Vec<Curve>> {
         const OP: &str = "nurbs::crv_tool::p1::Curve::decompose_bez";
         let poll_mask = BEZIER_POLL_MASK as isize;
         let pw = self.cpts();

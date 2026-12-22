@@ -18,7 +18,9 @@
 //! order, bounded by the initial interval count plus three (every restart removes one,
 //! or splits an interval at one of the input's two ends). Not upstream (WR-647): an
 //! E-E-E or F-F-F input that ends inside an interval it spans splits that interval at
-//! its end before it is combined, so it labels only its own extent.
+//! its end before it is combined, so it labels only its own extent. Not upstream:
+//! `FixEndPointClass` leaves a fillet end at its solved surface/surface/surface point on
+//! the edge when that point lies outside the own zone of both of the edge's vertices.
 //! Homogenization's final squeezes must reduce the count. Nonempty boundary lookups
 //! await p2, as does interval splicing/squeezing.
 //!
@@ -50,7 +52,7 @@
 
 use super::p1::{
     compute_face_point_class, compute_face_point_class_in, missing_defect, src_zone_tol_3d_of,
-    MutableParams, PointParams, ReadOnlyParams, EDGE_NO_VERTEX, EVAL_1ST,
+    MutableParams, PointParams, ReadOnlyParams, EDGE_NO_VERTEX, EVAL_1ST, PC_NO_OBJECT,
 };
 use super::p3::{
     are_coincident_maybe, classify_crv_loc_by_index, connect_intervals, point_class_loc_by_index,
@@ -121,6 +123,12 @@ fn combine_in<O: ClassObject>(
         *target = *other;
     }
     Ok(())
+}
+
+enum RailEnds {
+    Ordinary,
+    Separate,
+    Shared(Point3),
 }
 
 /// Refuse only a proved violation of invariant 7. An undecided enclosure is not
@@ -646,7 +654,37 @@ impl<O: ClassObject> CurveClassification<O> {
         if index < self.size() && self.at(index)?.mid.point_class() == Pc::Edge {
             open = false;
         }
-        if open && super::change_edge_point_class_to_near_vertex(k, geometry, index, self, point)? {
+        let grid_rail = self.doing_fillets()
+            && geometry
+                .grid_rail()
+                .is_some_and(|rail| Some(rail) == self.curve());
+        // A fillet rail between two solved surface/surface/surface
+        // contacts already has a split on each edge. Snapping either
+        // to a nearby vertex would lose the span across the face.
+        if grid_rail
+            && matches!(self.intervals(), [span] if span.mid.point_class() == Pc::Face
+                && span.start.point_class() == Pc::Edge
+                && span.end.point_class() == Pc::Edge
+                && span.start.object() != span.end.object()
+                && span.start.sss_point_flag() && span.end.sss_point_flag())
+            && pc.sss_point().distance(point) <= point.scaled_zero()
+        {
+            return Ok(false);
+        }
+        // A fillet end at its solved surface/surface/surface point is a
+        // vertex of the edge only inside that vertex's own zone, the rule
+        // the edge's split applies (`split_at_contact`). The near-vertex
+        // snap sums the curve's zone with the vertex's. Only an open end
+        // can take that snap, so only there are the edge's vertices read.
+        let solved_apart = open
+            && grid_rail
+            && pc.sss_point_flag()
+            && pc.sss_point().distance(point) <= point.scaled_zero()
+            && outside_end_vertices(k, geometry, &pc, point)?;
+        if open
+            && !solved_apart
+            && super::change_edge_point_class_to_near_vertex(k, geometry, index, self, point)?
+        {
             return Ok(true);
         }
         if index > 0 && index < self.size() {
@@ -689,7 +727,7 @@ impl<O: ClassObject> CurveClassification<O> {
     ///
     /// # Errors
     /// Those of [`Self::merge_interval`]; [`SolidError::Unported`] from the fillet
-    /// geometry step (whose other statuses upstream ignores).
+    /// geometry step, or a failed whole-rail endpoint check.
     pub fn merge_interval_with(
         &mut self,
         k: &Kernel,
@@ -785,8 +823,23 @@ impl<O: ClassObject> CurveClassification<O> {
         let closed_xsect_tol_3d =
             xsect_tol_3d_from_zones(a.kernel(), start_obj_zone_tol_3d, end_obj_zone_tol_3d);
 
+        // A rail that cuts off a corner has two independently solved
+        // seam contacts. Combining them would undo the certified split.
+        let cut = self.doing_fillets()
+            && ivl.mid.point_class() == Pc::Face
+            && ivl.start.point_class() == Pc::Edge
+            && ivl.end.point_class() == Pc::Edge
+            && ivl.start.object() != ivl.end.object()
+            && (ivl.start.cuts_corner() || ivl.end.cuts_corner());
+        let near = end_end_dist < closed_xsect_tol_3d && !cut;
+        let rail = if near {
+            self.rail_ends(a, peer, start_pt, end_pt, end_end_dist)?
+        } else {
+            RailEnds::Ordinary
+        };
+        let ends_meet = near && !matches!(rail, RailEnds::Separate);
         let mut closed = false;
-        if end_end_dist < closed_xsect_tol_3d {
+        if ends_meet {
             // find out if interval is closed or degenerate
             closed = !self.is_degenerate_interval(a, index, closed_xsect_tol_3d)?;
         }
@@ -844,7 +897,7 @@ impl<O: ClassObject> CurveClassification<O> {
             // When StartPt and EndPt are close together -
             //  - handle closed curves so that ends share a vertex (use start vertex)
             //  - handle short edges - add only start vertex to topology graph
-            if end_end_dist < closed_xsect_tol_3d {
+            if ends_meet {
                 // find out if interval is closed or degenerate
                 let degenerate = self.is_degenerate_interval(a, index, closed_xsect_tol_3d)?;
                 closed = !degenerate;
@@ -874,9 +927,16 @@ impl<O: ClassObject> CurveClassification<O> {
 
                 // for closed or short curves - create just one vertex (the start vertex)
                 // and insert it into the topology graph
-                self.merge_point_class_in(
+                // A collapsed rail has one point for two sections. Use the
+                // centre of the chord to minimize the larger endpoint gap.
+                let shared = match rail {
+                    RailEnds::Shared(point) if degenerate => Some(point),
+                    _ => None,
+                };
+                self.merge_point_class_at(
                     a,
                     index,
+                    shared,
                     Some(&mut out.new_edges),
                     Some(&mut out.new_vertices),
                 )?;
@@ -919,7 +979,9 @@ impl<O: ClassObject> CurveClassification<O> {
                 }
 
                 // When DoingFillets with FilletData (1: start vertex)
-                self.fillet_geometry(a, index, peer, 1)?;
+                if shared.is_none() {
+                    self.fillet_geometry(a, index, peer, 1)?;
+                }
 
                 // make nextPointClassification = thisPointClassification (cleans up
                 // tolerances)
@@ -1407,7 +1469,7 @@ impl<O: ClassObject> CurveClassification<O> {
     }
 
     /// `sm_SetDoFilletingGeometry(index, *this, todo)` when doing fillets with fillet
-    /// data (its status is ignored).
+    /// data. A whole rail must fit before the merge can succeed.
     fn fillet_geometry(
         &self,
         a: &mut impl Imprint<O>,
@@ -1418,9 +1480,9 @@ impl<O: ClassObject> CurveClassification<O> {
         if !self.doing_fillets() {
             return Ok(());
         }
-        match peer {
+        let result = match peer {
             FilletPeer::Linked(other) => {
-                ignore_status(a.set_do_filleting_geometry_linked(self, index, other, todo))
+                a.set_do_filleting_geometry_linked(self, index, other, todo)
             }
             FilletPeer::Metadata(other) => {
                 if self.other_classification().is_none() {
@@ -1432,9 +1494,84 @@ impl<O: ClassObject> CurveClassification<O> {
                         "intersect.curve_class_p7",
                     ));
                 };
-                ignore_status(a.set_do_filleting_geometry(self, index, Some(other), todo))
+                a.set_do_filleting_geometry(self, index, Some(other), todo)
             }
+        };
+        match result {
+            Err(e) if super::p7::refused_rail(&e) => Err(e),
+            other => ignore_status(other),
         }
+    }
+
+    /// Both ends of a rail can lie inside the same face. Counting its
+    /// tolerance twice can turn an open rail into a single vertex.
+    /// The matching edge on the fillet already
+    /// has two ends. When their zones are disjoint, keep the edge if it
+    /// clears the face and curve zones. Otherwise one vertex must serve
+    /// both sections, without favouring the first in traversal order.
+    fn rail_ends(
+        &self,
+        a: &impl Imprint<O>,
+        peer: FilletPeer<'_, O>,
+        start: Point3,
+        end: Point3,
+        distance: f64,
+    ) -> Result<RailEnds> {
+        let FilletPeer::Linked(other) = peer else {
+            return Ok(RailEnds::Ordinary);
+        };
+        let ([here], [there]) = (self.intervals(), other.intervals()) else {
+            return Ok(RailEnds::Ordinary);
+        };
+        let Some(face) = here.mid.face_object() else {
+            return Ok(RailEnds::Ordinary);
+        };
+        if !self.doing_fillets()
+            || !a
+                .geometry()
+                .grid_rail()
+                .is_some_and(|rail| Some(rail) == self.curve())
+            || other.curve() != self.curve()
+            || here.interval != there.interval
+            || here.start.face_object() != Some(face)
+            || here.end.face_object() != Some(face)
+            || there.mid.edge_object().is_none()
+        {
+            return Ok(RailEnds::Ordinary);
+        }
+        let (Some(first), Some(last)) = (there.start.vertex_object(), there.end.vertex_object())
+        else {
+            return Ok(RailEnds::Ordinary);
+        };
+        let p = vertex_point(a.geometry(), first)?;
+        let q = vertex_point(a.geometry(), last)?;
+        let left = there.start.obj_zone_tol_3d(a.kernel(), a.geometry())?;
+        let right = there.end.obj_zone_tol_3d(a.kernel(), a.geometry())?;
+        let reach = xsect_tol_3d_from_zones(a.kernel(), left, right);
+        // Keep the face and the source curve's own coincidence test.
+        // A shorter edge can disappear on rebuilding the trims.
+        let face_zone = here.mid.obj_zone_tol_3d(a.kernel(), a.geometry())?;
+        let source = src_zone_tol_3d_of(a.kernel(), Some(self));
+        let size = start.max_dimension().max(end.max_dimension());
+        let minimum = crate::geom::tol::coincidence_reach_3d(a.kernel(), face_zone, source, size);
+        let span = p.distance(q);
+        if !(span > reach
+            && distance > reach
+            && p.distance(start) <= left
+            && q.distance(end) <= right)
+        {
+            return Ok(RailEnds::Ordinary);
+        }
+        // A separate edge needs room both at its original contacts
+        // and after the vertices are snapped to the matching rail.
+        if distance.min(span) > minimum {
+            return Ok(RailEnds::Separate);
+        }
+        Ok(RailEnds::Shared(Point3::new(
+            p.x.midpoint(q.x),
+            p.y.midpoint(q.y),
+            p.z.midpoint(q.z),
+        )))
     }
 
     /// `SmTol::IsDegenerate(m_cpCurve, rIvl.m_vInterval, &tol)`.
@@ -2326,6 +2463,26 @@ fn edge_vertices<O: ClassObject>(g: &impl ClassGeometry<O>, e: O) -> Result<(O, 
     }
 }
 
+/// Whether `point` lies outside the own zone of both end vertices of the
+/// edge `pc` classifies to.
+fn outside_end_vertices<O: ClassObject>(
+    k: &Kernel,
+    g: &impl ClassGeometry<O>,
+    pc: &PointClassification<O>,
+    point: Point3,
+) -> Result<bool> {
+    let edge = pc
+        .object()
+        .ok_or_else(|| missing_defect(OP, PC_NO_OBJECT))?;
+    let (first, second) = edge_vertices(g, edge)?;
+    for v in [first, second] {
+        if vertex_point(g, v)?.distance(point) <= object_zone_tol_3d(k, g, Some(v))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn interval_degenerate<O: ClassObject>(
     k: &Kernel,
     geometry: &impl ClassGeometry<O>,
@@ -2598,6 +2755,74 @@ mod tests {
             Err(SolidError::InvalidInput { .. })
         ));
     }
+    /// An edge classification object that no adapter resolves to topology.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    struct Ed;
+    impl ClassObject for Ed {
+        fn class_kind(&self) -> ClassObjectKind {
+            ClassObjectKind::Edge
+        }
+    }
+    struct Ge(Curve);
+    impl ClassGeometry<Ed> for Ge {
+        fn grid_rail(&self) -> Option<Ed> {
+            Some(Ed)
+        }
+        fn curve(&self, _: Ed) -> Option<&Curve> {
+            Some(&self.0)
+        }
+        fn surface(&self, _: Ed) -> Option<&Surface> {
+            None
+        }
+        fn volume(&self, _: Ed) -> Option<&Volume> {
+            None
+        }
+        fn point(&self, _: Ed) -> Option<Point3> {
+            None
+        }
+    }
+
+    /// A fillet end at its solved surface/surface/surface point, beside an interval that
+    /// runs along an edge, is not open: the near-vertex snap never applies there, so the
+    /// end's own edge is not asked for its vertices. Its edge resolves to no topology
+    /// here, so reading them would fail the repair, as it did before the end's own-zone
+    /// rule was limited to open ends.
+    #[test]
+    fn a_solved_fillet_end_beside_an_edge_run_reads_no_vertices() {
+        let k = Kernel::default();
+        let range = Extent1d::from_min_max(0.0, 1.0);
+        let g = Ge(Curve::from(Line::bounded(
+            Vec3::ZERO,
+            Vec3::new(1.0, 0.0, 0.0),
+            &range,
+            &BoundedLineOptions::default(),
+        )));
+        let mut cc = CurveClassification::new(&k);
+        cc.set_curve(Some(Ed), false);
+        cc.set_fillet_data(None, true);
+        cc.set_size(&k, 2).unwrap();
+        cc.at_mut(0)
+            .unwrap()
+            .set_interval(&Extent1d::from_min_max(0.0, 0.5));
+        cc.at_mut(1)
+            .unwrap()
+            .set_interval(&Extent1d::from_min_max(0.5, 1.0));
+        cc.at_mut(0)
+            .unwrap()
+            .mid
+            .set_class_object(Pc::Edge, Some(Ed));
+        let point = Vec3::new(0.5, 0.0, 0.0);
+        let end = &mut cc.at_mut(1).unwrap().start;
+        end.set_class_object(Pc::Edge, Some(Ed));
+        end.set_sss_point(point);
+        assert!(cc.doing_fillets());
+        let fixed = cc.fix_end_point_class(&k, &g, 1, point);
+        assert!(matches!(fixed, Ok(false)));
+        // the classification is as it was
+        assert_eq!(cc.size(), 2);
+        assert_eq!(cc.at(1).unwrap().start.point_class(), Pc::Edge);
+    }
+
     /// A face classification object, for the WR-647 split of an F-F-F input.
     #[derive(Clone, Copy, PartialEq, Debug)]
     enum Fc {

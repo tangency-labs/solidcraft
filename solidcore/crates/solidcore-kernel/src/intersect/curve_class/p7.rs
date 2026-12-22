@@ -40,6 +40,12 @@
 //!   `GetOtherClassification` upstream; here the caller passes the classification the
 //!   handle names. `sm_SetDoFilletingGeometry` reads the target classification only
 //!   (upstream edits the topology it classifies to).
+//! - **A whole edge handed over.** Where both intervals of `sm_SetDoFilletingGeometry` run
+//!   from end vertex to end vertex of their open edges, paired at the same boundaries,
+//!   this edge takes the other's curve whole, not between the drops of its own ends, and
+//!   its end vertices grow over the new ends as after a point merge
+//!   (`vertex::cover_merged_ends`): a fillet rail ending at a solved contact inside a
+//!   vertex's zone keeps that end.
 //! - **`SmCrvOnSurf` in `AreCoincidentMaybe`** is built only where it is evaluated (the
 //!   edge-coincidence branch), not at the top of each pass; it has no other effect.
 //! - **`ClassifyFaceInterval`**: the `SmClassifyProblem` causes are not returned by the
@@ -1718,7 +1724,7 @@ pub fn set_do_filleting_geometry_mut<O: ClassObject>(
     other: Option<&CurveClassification<O>>,
     todo: u64,
 ) -> Result<()> {
-    set_do_filleting_geometry_with(k, &mut Mutable(geometry), index, this, other, todo, false)
+    transfer_geometry(k, geometry, index, this, other, todo, false)
 }
 
 /// The same operation with an explicitly linked, actual local peer.
@@ -1754,15 +1760,98 @@ pub(super) fn set_do_filleting_geometry_mut_linked<O: ClassObject>(
     other: &CurveClassification<O>,
     todo: u64,
 ) -> Result<()> {
-    set_do_filleting_geometry_with(
-        k,
-        &mut Mutable(geometry),
-        index,
-        this,
-        Some(other),
-        todo,
-        true,
-    )
+    transfer_geometry(k, geometry, index, this, Some(other), todo, true)
+}
+
+/// A missing projection leaves the old curve alone. Once the transfer
+/// has a candidate for an entire receiving edge, its ends must fit the
+/// vertices, whether it came from the whole rail or a projected part.
+pub(super) fn refused_rail(e: &SolidError) -> bool {
+    e.operation() == OP_FILLET
+        && (matches!(
+            e.topology_failure(),
+            Some(crate::error::topology::TopologyFailure::EdgeEndOffVertex { .. })
+        ) || matches!(
+            e.blend_failure(),
+            Some(crate::error::blend::BlendFailure::TransferredRailEndUnbounded { .. })
+        ))
+}
+
+/// The combined vertex and edge transfer snaps the vertices first. Keep
+/// their original positions in case the subsequent rail proof refuses
+/// before replacing the curve. A curve-only transfer has no points to undo.
+fn transfer_geometry<O: ClassObject>(
+    k: &Kernel,
+    geometry: &mut impl ClassGeometryMut<O>,
+    index: usize,
+    this: &CurveClassification<O>,
+    other: Option<&CurveClassification<O>>,
+    todo: u64,
+    linked: bool,
+) -> Result<()> {
+    let mut previous = [None; 2];
+    let mut todo = todo;
+    let grid_rail = geometry.grid_rail().is_some_and(|rail| {
+        Some(rail) == this.curve() || other.is_some_and(|peer| Some(rail) == peer.curve())
+    });
+    if grid_rail
+        && this.doing_fillets()
+        && todo & 3 != 0
+        && (linked || this.other_classification().is_some())
+    {
+        let span = this.at(index)?;
+        let peer = other
+            .ok_or(SolidError::invalid_input(
+                OP_FILLET,
+                "no other classification",
+            ))?
+            .at(index)?;
+        let grid = geometry.filleting_grid_vertex();
+        for (i, ((here, there), saved)) in [(&span.start, &peer.start), (&span.end, &peer.end)]
+            .into_iter()
+            .zip(&mut previous)
+            .enumerate()
+        {
+            let bit = 1 << i;
+            if todo & bit == 0 {
+                continue;
+            }
+            let (Some(to), Some(from)) = (here.vertex_object(), there.vertex_object()) else {
+                continue;
+            };
+            // Each rail owns its solved contact. The shared target
+            // corner must not move to one rail's contact on a later pass.
+            if Some(to) == grid {
+                todo &= !bit;
+                continue;
+            }
+            // The other end can cover this contact without the
+            // receiver covering that point. A snap cannot spend the
+            // other vertex's tolerance. Keep the solved contact instead.
+            let point = vertex_point(geometry, to)?;
+            if point.distance(vertex_point(geometry, from)?) > here.obj_zone_tol_3d(k, geometry)? {
+                todo &= !bit;
+                continue;
+            }
+            if todo & 4 != 0 {
+                *saved = Some((to, point));
+            }
+        }
+    }
+    let result =
+        set_do_filleting_geometry_with(k, &mut Mutable(geometry), index, this, other, todo, linked);
+    if result.as_ref().is_err_and(refused_rail) {
+        for (h, point) in previous.into_iter().flatten() {
+            // The curve check does not change topology. Keep its typed
+            // refusal even if an accessor no longer exposes the vertex.
+            if let Some((b, EntityRef::Vertex(v))) = geometry.topology_entity_mut(h) {
+                if let Ok(vertex) = b.vertex_mut(v) {
+                    vertex.point = point;
+                }
+            }
+        }
+    }
+    result
 }
 
 fn set_do_filleting_geometry_with<O: ClassObject>(
@@ -1873,73 +1962,108 @@ fn set_do_filleting_geometry_with<O: ClassObject>(
         let start_end_close = this_start[0].closer_than(xsect_tol_3d, other_end[0]);
         let end_start_close = this_end[0].closer_than(xsect_tol_3d, other_start[0]);
         let end_end_close = this_end[0].closer_than(xsect_tol_3d, other_end[0]);
+        let other_closed = other_start[0].closer_than(xsect_tol_3d, other_end[0]);
 
-        // ThisStartPoint drop to OtherEdge->Curve
-        // At a closed seam the same point has two parameters. Choose the
-        // representative from the direction into this arc, not endpoint order:
-        // reversed traversal starts at the other curve's upper end and ends at
-        // its lower end. Choosing the opposite representative trims the
-        // complementary arc even though both endpoints still agree.
-        // A perpendicular tie (dot exactly zero) tells nothing about direction. It goes to
-        // the end representative because the reversal test below, which also sees such a
-        // tie when both ends sit on the seam, reads `<= 0.0` as reversed: the guess and
-        // the reversal then agree about one and the same arc.
-        let start_guess = if start_start_close && start_end_close {
-            Some(if this_start[1].dot(other_start[1]) <= 0.0 {
-                other_end_guess
-            } else {
-                other_start_guess
-            })
-        } else if start_start_close {
-            Some(other_start_guess)
-        } else if start_end_close {
-            Some(other_end_guess)
+        // Not upstream: where both intervals run from end vertex to end vertex of their
+        // open edges, paired at the same boundaries, this edge takes the other whole. Its
+        // end vertices stand for the other's ends within their zones; dropping them onto
+        // the other curve would cut a fillet rail short of its solved contact.
+        let receiver = if access
+            .geometry()
+            .grid_rail()
+            .is_some_and(|rail| Some(rail) == this.curve() || Some(rail) == other.curve())
+        {
+            whole_edge_reversed(access.geometry(), this_edge, this_ivl)?
         } else {
             None
         };
-        let start_drop = other_edge_curve.drop_point(
-            k,
-            &other_edge_ivl,
-            this_start[0],
-            None,
-            xsect_tol_3d,
-            start_guess,
-            SolverOperation::Minimize,
-        );
+        let whole = receiver
+            .zip(whole_edge_reversed(
+                access.geometry(),
+                other_edge,
+                other_ivl,
+            )?)
+            .map(|(this_reversed, other_reversed)| this_reversed != other_reversed)
+            .filter(|_| !other_closed && !this_start[0].closer_than(xsect_tol_3d, this_end[0]))
+            .filter(|&reversed| {
+                if reversed {
+                    start_end_close && end_start_close && !start_start_close && !end_end_close
+                } else {
+                    start_start_close && end_end_close && !start_end_close && !end_start_close
+                }
+            });
+        let (mut other_start_param, mut other_end_param) = match whole {
+            Some(false) => (other_edge_ivl.min(), other_edge_ivl.max()),
+            Some(true) => (other_edge_ivl.max(), other_edge_ivl.min()),
+            None => {
+                // ThisStartPoint drop to OtherEdge->Curve
+                // At a closed seam the same point has two parameters. Choose the
+                // representative from the direction into this arc, not endpoint order:
+                // reversed traversal starts at the other curve's upper end and ends at
+                // its lower end. Choosing the opposite representative trims the
+                // complementary arc even though both endpoints still agree.
+                // A perpendicular tie (dot exactly zero) tells nothing about direction. It goes to
+                // the end representative because the reversal test below, which also sees such a
+                // tie when both ends sit on the seam, reads `<= 0.0` as reversed: the guess and
+                // the reversal then agree about one and the same arc.
+                let start_guess = if start_start_close && start_end_close {
+                    Some(if this_start[1].dot(other_start[1]) <= 0.0 {
+                        other_end_guess
+                    } else {
+                        other_start_guess
+                    })
+                } else if start_start_close {
+                    Some(other_start_guess)
+                } else if start_end_close {
+                    Some(other_end_guess)
+                } else {
+                    None
+                };
+                let start_drop = other_edge_curve.drop_point(
+                    k,
+                    &other_edge_ivl,
+                    this_start[0],
+                    None,
+                    xsect_tol_3d,
+                    start_guess,
+                    SolverOperation::Minimize,
+                );
 
-        // ThisEndPoint drop to OtherEdge->Curve
-        let end_guess = if end_start_close && end_end_close {
-            Some(if this_end[1].dot(other_end[1]) <= 0.0 {
-                other_start_guess
-            } else {
-                other_end_guess
-            })
-        } else if end_end_close {
-            Some(other_end_guess)
-        } else if end_start_close {
-            Some(other_start_guess)
-        } else {
-            None
-        };
-        let end_drop = other_edge_curve.drop_point(
-            k,
-            &other_edge_ivl,
-            this_end[0],
-            None,
-            xsect_tol_3d,
-            end_guess,
-            SolverOperation::Minimize,
-        );
+                // ThisEndPoint drop to OtherEdge->Curve
+                let end_guess = if end_start_close && end_end_close {
+                    Some(if this_end[1].dot(other_end[1]) <= 0.0 {
+                        other_start_guess
+                    } else {
+                        other_end_guess
+                    })
+                } else if end_end_close {
+                    Some(other_end_guess)
+                } else if end_start_close {
+                    Some(other_start_guess)
+                } else {
+                    None
+                };
+                let end_drop = other_edge_curve.drop_point(
+                    k,
+                    &other_edge_ivl,
+                    this_end[0],
+                    None,
+                    xsect_tol_3d,
+                    end_guess,
+                    SolverOperation::Minimize,
+                );
 
-        // check both drops worked - do no harm
-        let (Some(start_drop), Some(end_drop)) = (ignored(start_drop)?, ignored(end_drop)?) else {
-            return Ok(());
+                // check both drops worked - do no harm
+                let (Some(start_drop), Some(end_drop)) = (ignored(start_drop)?, ignored(end_drop)?)
+                else {
+                    return Ok(());
+                };
+                if !start_drop.success || !end_drop.success {
+                    return Ok(());
+                }
+                (start_drop.parameter, end_drop.parameter)
+            }
         };
-        if !start_drop.success || !end_drop.success {
-            return Ok(());
-        }
-        let mut other_start_param = start_drop.parameter;
-        let mut other_end_param = end_drop.parameter;
 
         // Not upstream (#3683): an end of this edge on a closed other edge's seam (within
         // the tolerance of either of its ends) drops to either end of the other's interval,
@@ -1947,7 +2071,6 @@ fn set_do_filleting_geometry_with<O: ClassObject>(
         // holds its own midpoint: where the midpoint lies on the other edge, within the
         // tolerance, outside the drops' range, the end on the seam is taken at the
         // interval's other end. Elsewhere the drops stand as upstream has them.
-        let other_closed = other_start[0].closer_than(xsect_tol_3d, other_end[0]);
         let start_on_seam = other_closed && (start_start_close || start_end_close);
         let end_on_seam = other_closed && (end_start_close || end_end_close);
         if start_on_seam != end_on_seam {
@@ -2008,11 +2131,79 @@ fn set_do_filleting_geometry_with<O: ClassObject>(
             ignored(copy.reverse_parameterization(k, &this_edge_ivl))?;
         }
 
-        // Set ThisEdge->Curve from OtherEdge->Curve Copy
+        // The edge-pair test only establishes correspondence. Check
+        // both ends of the final copy in the receiving edge's direction.
+        // Do not trim it again to hide a missed contact.
+        if receiver.is_some() {
+            let (body, id) = edge_of(access.geometry(), this_edge, OP_FILLET)?;
+            let (Some(first), Some(last)) = edge::start_end_vertices(body, id)? else {
+                return Err(missing_defect(OP_FILLET, PC_NO_OBJECT));
+            };
+            let vertices = [first, last];
+            for (v, t) in vertices
+                .into_iter()
+                .zip([this_edge_ivl.min(), this_edge_ivl.max()])
+            {
+                let tolerance = vertex::tolerance(body, v)?;
+                let at = vertex::point(body, v)?;
+                let distance =
+                    vertex::certified_end_distance(k, &copy, t, at).ok_or_else(|| {
+                        SolidError::blend_at(
+                            OP_FILLET,
+                            crate::error::blend::BlendFailure::TransferredRailEndUnbounded {
+                                parameter: t,
+                                tolerance,
+                            },
+                            EntityRef::Vertex(v),
+                        )
+                    })?;
+                if distance > tolerance {
+                    return Err(SolidError::topology(
+                        OP_FILLET,
+                        crate::error::topology::TopologyFailure::EdgeEndOffVertex {
+                            distance,
+                            tolerance,
+                        },
+                    ));
+                }
+            }
+        }
         access.set_edge_curve(this_edge, copy)?;
+        // the other's ends now end this edge: its vertices cover them as a merge's do
+        if whole.is_some() {
+            access.cover_edge_ends(k, this_edge)?;
+        }
     }
 
     Ok(())
+}
+
+/// Whether `span` runs from the end vertex to the start vertex of the open edge
+/// `handle`; `None` unless it runs between that edge's two vertices.
+fn whole_edge_reversed<O: ClassObject>(
+    geometry: &impl ClassGeometry<O>,
+    handle: O,
+    span: &CurveInterval<O>,
+) -> Result<Option<bool>> {
+    let (Some(first), Some(last)) = (span.start.vertex_object(), span.end.vertex_object()) else {
+        return Ok(None);
+    };
+    let (body, id) = edge_of(geometry, handle, OP_FILLET)?;
+    let (Some(start), Some(end)) = edge::start_end_vertices(body, id)? else {
+        return Ok(None);
+    };
+    if start == end {
+        return Ok(None);
+    }
+    let start = geometry.topology_handle_in(body, EntityRef::Vertex(start));
+    let end = geometry.topology_handle_in(body, EntityRef::Vertex(end));
+    Ok(if start == Some(first) && end == Some(last) {
+        Some(false)
+    } else if start == Some(last) && end == Some(first) {
+        Some(true)
+    } else {
+        None
+    })
 }
 
 // ---- classify face interval ------------------------------------------------------------
@@ -2894,6 +3085,9 @@ trait FilletAccess<O: ClassObject> {
     fn geometry(&self) -> &Self::Geometry;
     fn set_vertex_point(&mut self, k: &Kernel, vertex: O, point: Point3) -> Result<()>;
     fn set_edge_curve(&mut self, edge: O, curve: Curve) -> Result<()>;
+    /// Grows the end vertices of the edge `handle` over its curve's ends, as after a
+    /// point merge (`vertex::cover_merged_ends`).
+    fn cover_edge_ends(&mut self, k: &Kernel, handle: O) -> Result<()>;
 }
 
 /// A read-only adapter: `EdgeCurveOnClassify` and `Point3DClassify` run on a copy of
@@ -2923,6 +3117,13 @@ impl<O: ClassObject, G: ClassGeometry<O>> FilletAccess<O> for ReadOnly<'_, G> {
         // 0 hits in the green difftest sweep show none met this; Mutable and the B-rep
         // impls resolve it.
         Err(SolidError::unported("SmEdge::SetCurve", "topology.edge"))
+    }
+    fn cover_edge_ends(&mut self, _k: &Kernel, _handle: O) -> Result<()> {
+        // reached only after `set_edge_curve`, which defers on this view first
+        Err(SolidError::unported(
+            "SmVertex::SetTolerance",
+            "topology.vertex",
+        ))
     }
 }
 
@@ -3272,6 +3473,18 @@ impl<O: ClassObject, G: ClassGeometryMut<O>> FilletAccess<O> for Mutable<'_, G> 
     }
     fn set_edge_curve(&mut self, edge: O, curve: Curve) -> Result<()> {
         self.0.set_filleting_edge_curve(edge, curve)
+    }
+    fn cover_edge_ends(&mut self, k: &Kernel, handle: O) -> Result<()> {
+        match self.0.topology_entity_mut(handle) {
+            Some((b, EntityRef::Edge(e))) => {
+                let (first, last) = edge::start_end_vertices(b, e)?;
+                for v in [first, last].into_iter().flatten() {
+                    vertex::cover_merged_ends(k, b, v)?;
+                }
+                Ok(())
+            }
+            _ => ReadOnly(&*self.0).cover_edge_ends(k, handle),
+        }
     }
 }
 
@@ -4505,6 +4718,40 @@ mod tests {
         ))
     }
 
+    impl ClassGeometryMut<H> for Geo {
+        fn curve_mut(&mut self, o: H) -> Option<&mut Curve> {
+            self.curves.get_mut(o.0)
+        }
+        fn topology_entity_mut(&mut self, _: H) -> Option<(&mut Brep, EntityRef)> {
+            None
+        }
+    }
+
+    #[test]
+    fn reprojecting_a_corner_drops_the_old_witness() {
+        let k = Kernel::default();
+        let mut geo = Geo {
+            curves: vec![line([0.; 3], [1., 0., 0.])],
+        };
+        let mut pc = PointClassification::new(1e-5);
+        let corner = H(0, K::Vertex);
+        pc.set_class_object(PointClassType::Curve, Some(H(0, K::Curve)));
+        pc.set_t_param(0.25, false);
+        pc.set_cut_corner(corner);
+        pc.compute_point_parameters(&k, &geo, Vec3::X * 0.75)
+            .unwrap();
+        assert!((pc.t_param() - 0.75).abs() < EFF_ZERO);
+        assert!(!pc.cuts_corner());
+        pc.set_cut_corner(corner);
+        pc.compute_point_parameters_mut(&k, &mut geo, Vec3::X * 0.25)
+            .unwrap();
+        assert!(!pc.cuts_corner());
+        pc.set_cut_corner(corner);
+        geo.curves.clear();
+        assert!(pc.compute_point_parameters(&k, &geo, Vec3::X).is_err());
+        assert!(!pc.cuts_corner());
+    }
+
     fn classification(k: &Kernel, params: &[f64]) -> CurveClassification<H> {
         let mut cc = CurveClassification::new(k);
         cc.set_size(k, params.len() - 1).unwrap();
@@ -4515,6 +4762,201 @@ mod tests {
         }
         cc.set_curve(Some(H(0, K::Curve)), false);
         cc
+    }
+
+    #[test]
+    fn a_whole_grid_rail_must_fit_the_receiving_vertices() {
+        use crate::topology::brep::p5::create_wire_edge_from_curve;
+        struct Rails(Brep, Option<H>);
+        impl ClassGeometry<H> for Rails {
+            fn grid_rail(&self) -> Option<H> {
+                Some(H(0, K::Curve))
+            }
+            fn curve(&self, _: H) -> Option<&Curve> {
+                None
+            }
+            fn point(&self, _: H) -> Option<Point3> {
+                None
+            }
+            fn surface(&self, _: H) -> Option<&Surface> {
+                None
+            }
+            fn volume(&self, _: H) -> Option<&Volume> {
+                None
+            }
+            fn topology_entity(&self, o: H) -> Option<(&Brep, EntityRef)> {
+                Some((&self.0, Self::entity(o)?))
+            }
+            fn topology_handle(&self, e: EntityRef) -> Option<H> {
+                match e {
+                    EntityRef::Vertex(v) => Some(H(v.index() as usize, K::Vertex)),
+                    EntityRef::Edge(e) => Some(H(e.index() as usize, K::Edge)),
+                    _ => None,
+                }
+            }
+        }
+        impl Rails {
+            fn entity(o: H) -> Option<EntityRef> {
+                match o.1 {
+                    K::Edge => Some(EntityRef::Edge(EdgeId::from_index(o.0 as u32))),
+                    K::Vertex => Some(EntityRef::Vertex(VertexId::from_index(o.0 as u32))),
+                    _ => None,
+                }
+            }
+        }
+        impl ClassGeometryMut<H> for Rails {
+            fn filleting_grid_vertex(&self) -> Option<H> {
+                self.1
+            }
+            fn curve_mut(&mut self, _: H) -> Option<&mut Curve> {
+                None
+            }
+            fn topology_entity_mut(&mut self, o: H) -> Option<(&mut Brep, EntityRef)> {
+                Some((&mut self.0, Self::entity(o)?))
+            }
+        }
+        use super::super::p6::{FilletPeer, MergeContext, MergeIntervalBrep, Mutable};
+        impl MergeIntervalBrep<H> for Rails {
+            fn merge_context(&mut self, _: H) -> Option<MergeContext<'_, H>> {
+                None
+            }
+        }
+
+        for reverse in [false, true] {
+            for (start, fits, project) in [
+                (-3e-6, true, false),
+                (-2e-5, false, false),
+                (-2e-5, true, true),
+                (3e-6, true, true),
+                (2e-5, false, true),
+            ] {
+                let mut k = Kernel::default();
+                let mut geo = Rails(Brep::new_with_infinite_region().unwrap(), None);
+                let [mut a, mut b] = [(0., false), (start, reverse)].map(|(x, reversed)| {
+                    let ends = if reversed {
+                        [Vec3::X, Vec3::X * x]
+                    } else {
+                        [Vec3::X * x, Vec3::X]
+                    };
+                    let curve = Curve::from(Line::from_points(ends[0], ends[1], 3));
+                    let interval = curve.natural_interval();
+                    let e =
+                        create_wire_edge_from_curve(&mut k, &mut geo.0, curve, interval).unwrap();
+                    edge::set_tolerance(&mut geo.0, e, 5e-5, false, false).unwrap();
+                    let mut vertices = geo.0.edge(e).unwrap().vertices;
+                    if reversed {
+                        vertices.reverse();
+                    }
+                    if x != 0. {
+                        // Both vertex writes would move the receiving edge before
+                        // the curve is checked. Neither may survive a refusal.
+                        for v in vertices {
+                            let p = geo.0.vertex_mut(v).unwrap();
+                            p.point = Vec3::X * p.point.x.round() + Vec3::Y * 2e-6;
+                        }
+                    }
+                    for v in vertices {
+                        vertex::set_tolerance(&mut geo.0, v, 1e-5, false, false).unwrap();
+                    }
+                    let mut cc = classification(&k, &[0., 1.]);
+                    cc.set_fillet_data(None, true);
+                    let span = cc.at_mut(0).unwrap();
+                    span.start.set_class_object(
+                        PointClassType::Vertex,
+                        geo.topology_handle(EntityRef::Vertex(vertices[0])),
+                    );
+                    span.mid.set_class_object(
+                        PointClassType::Edge,
+                        geo.topology_handle(EntityRef::Edge(e)),
+                    );
+                    span.end.set_class_object(
+                        PointClassType::Vertex,
+                        geo.topology_handle(EntityRef::Vertex(vertices[1])),
+                    );
+                    cc
+                });
+                // A vertex-only pass must not move the named corner,
+                // or pull a receiving contact past its own tolerance.
+                let here = a.at(0).unwrap().start.vertex_object().unwrap();
+                let there = b.at(0).unwrap().start.vertex_object().unwrap();
+                geo.1 = Some(here);
+                set_do_filleting_geometry_mut_linked(&k, &mut geo, 0, &a, &b, 1).unwrap();
+                assert_eq!(vertex_point(&geo, here).unwrap(), Vec3::ZERO);
+                let Some(EntityRef::Vertex(v)) = Rails::entity(there) else {
+                    panic!("fixture")
+                };
+                let old = geo.0.vertex(v).unwrap().point;
+                geo.0.vertex_mut(v).unwrap().point = Vec3::Y * 2e-5;
+                geo.1 = Some(there);
+                set_do_filleting_geometry_mut_linked(&k, &mut geo, 0, &a, &b, 1).unwrap();
+                assert_eq!(vertex_point(&geo, here).unwrap(), Vec3::ZERO);
+                // Follow a skipped vertex move with the separate curve pass.
+                // With a partial donor, projection reaches x = 0 only
+                // when the donor extends beyond the receiving edge.
+                if project {
+                    let span = b.at_mut(0).unwrap();
+                    span.start = span.mid;
+                    let result = set_do_filleting_geometry_mut_linked(&k, &mut geo, 0, &a, &b, 4);
+                    if fits {
+                        result.expect("the projected portion fits");
+                    } else {
+                        assert!(result.as_ref().is_err_and(refused_rail));
+                    }
+                    assert_eq!(vertex_point(&geo, here).unwrap(), Vec3::ZERO);
+                    let edge = geo.0.edge(EdgeId::from_index(0)).unwrap();
+                    let at = edge
+                        .curve
+                        .as_ref()
+                        .unwrap()
+                        .evaluate_point(&k, edge.interval.min())
+                        .unwrap();
+                    let expected = if fits { start.max(0.) } else { 0. };
+                    assert!(at.distance(Vec3::X * expected) < 1e-14);
+                    continue;
+                }
+                geo.0.vertex_mut(v).unwrap().point = old;
+                geo.1 = None;
+                // The curve-only transfer also checks the receiver's current
+                // points, even when the edge zones overlap.
+                if !fits {
+                    let err = set_do_filleting_geometry_mut_linked(&k, &mut geo, 0, &a, &b, 4)
+                        .unwrap_err();
+                    assert!(matches!(
+                        err.topology_failure(),
+                        Some(crate::error::topology::TopologyFailure::EdgeEndOffVertex { .. })
+                    ));
+                }
+                let result = a.merge_interval_using_peer(
+                    &mut Mutable {
+                        k: &mut k,
+                        g: &mut geo,
+                    },
+                    0,
+                    false,
+                    FilletPeer::Linked(&b),
+                );
+                let edge = geo.0.edge(EdgeId::from_index(0)).unwrap();
+                let first = edge
+                    .curve
+                    .as_ref()
+                    .unwrap()
+                    .evaluate_point(&k, edge.interval.min())
+                    .unwrap();
+                if fits {
+                    result.expect("covered rail");
+                    assert!((first.x - start).abs() < 1e-14);
+                } else {
+                    assert!(matches!(
+                        result.err().and_then(|e| e.topology_failure().copied()),
+                        Some(crate::error::topology::TopologyFailure::EdgeEndOffVertex { .. })
+                    ));
+                    assert_eq!(first, Vec3::ZERO);
+                    for v in edge.vertices {
+                        assert_eq!(geo.0.vertex(v).unwrap().point.y, 0.);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

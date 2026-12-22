@@ -23,7 +23,7 @@ use crate::surface::surface::Surface;
 use crate::surface::volume::Volume;
 use crate::topology::brep::p3::topology_ref;
 use crate::topology::proto_topology::p1::{ProtoGeometry, ProtoTopology};
-use crate::topology::{Brep, BrepId, FaceId};
+use crate::topology::{Brep, BrepId, FaceId, VertexId};
 use crate::{EntityRef, Result, SolidError};
 
 const OP: &str = "blend::fillet_executive::insertion_geometry";
@@ -132,6 +132,18 @@ impl SurfaceBinding {
     }
 }
 
+/// The grid a merged rail's round meets at an end of its edge
+/// (`FilletSolver::grid_end`). The face query's repair of a rail split at a
+/// vertex stands on that producer's contract and takes no other corner
+/// (`query::resolve_rail_span`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct RailGrid {
+    /// The merged rail.
+    pub(super) curve: FilletObject,
+    /// The grid vertex of the target.
+    pub(super) vertex: VertexId,
+}
+
 /// Mutable borrows of the three actual bodies; no topology or geometry is copied.
 pub struct InsertionGeometry<'a> {
     target: &'a mut Brep,
@@ -140,6 +152,7 @@ pub struct InsertionGeometry<'a> {
     curves: Option<&'a mut InsertionCurves>,
     notifications: Option<InsertionNotifications<'a>>,
     topology_keys: Option<BodyKeys<'a>>,
+    rail_grid: Option<RailGrid>,
 }
 
 type TopologyKey<'a> = Box<dyn Fn(EntityRef) -> ObjectRef + 'a>;
@@ -183,6 +196,7 @@ impl<'a> InsertionGeometry<'a> {
             curves: None,
             notifications: None,
             topology_keys: None,
+            rail_grid: None,
         };
         let mut identities = Vec::new();
         for role in [
@@ -238,6 +252,10 @@ impl<'a> InsertionGeometry<'a> {
         self.curves = Some(curves);
         self.notifications = Some(notifications);
         Ok(self)
+    }
+    /// Name the grid of the merged rail's round ([`RailGrid`]), or none with `None`.
+    pub(super) fn set_rail_grid(&mut self, grid: Option<RailGrid>) {
+        self.rail_grid = grid;
     }
     /// Retain a real curve copy and return its actual issued operation handle.
     /// # Errors
@@ -842,6 +860,10 @@ fn insertion_role(body: FilletBody) -> Option<InsertionBody> {
 }
 
 impl ClassGeometry<FilletObject> for InsertionGeometry<'_> {
+    fn grid_rail(&self) -> Option<FilletObject> {
+        self.rail_grid.map(|grid| grid.curve)
+    }
+
     fn curve(&self, object: FilletObject) -> Option<&Curve> {
         match object {
             FilletObject::InsertionCurve(binding) => self.curves.as_ref()?.get(binding),
@@ -917,6 +939,26 @@ impl ClassGeometry<FilletObject> for InsertionGeometry<'_> {
     }
 }
 impl ClassGeometryMut<FilletObject> for InsertionGeometry<'_> {
+    fn filleting_grid_vertex(&self) -> Option<FilletObject> {
+        let mut v = self.rail_grid?.vertex;
+        if self.target.vertices().get(v).is_none() {
+            // The solver still names the original grid. Only its actual
+            // survivor inherits its position, never a nearby vertex.
+            let replacements = &self.curves.as_deref()?.merged_vertices;
+            let body = self.target.notify_serial()?;
+            for _ in 0..replacements.len() {
+                v = *replacements.get(&(body, v))?;
+                if self.target.vertices().get(v).is_some() {
+                    break;
+                }
+            }
+            self.target.vertices().get(v)?;
+        }
+        Some(FilletObject::Topology(
+            FilletBody::Target,
+            EntityRef::Vertex(v),
+        ))
+    }
     fn set_filleting_edge_curve(&mut self, object: FilletObject, curve: Curve) -> Result<()> {
         self.replace_filleting_curve(object, curve)
     }

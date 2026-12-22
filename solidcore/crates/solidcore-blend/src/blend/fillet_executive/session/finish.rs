@@ -600,6 +600,12 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
             keys: &keys,
             owner_of: &owner_of,
         };
+        let separate_contacts = self
+            .0
+            .solvers
+            .iter()
+            .flatten()
+            .any(|solver| solver.base().grid_end.is_some());
         let SessionObjects {
             target,
             notification_records,
@@ -639,6 +645,7 @@ impl FilletFinishAccess<FilletObject> for FinishAccess<'_, '_> {
             stitch.ignore_problems = settings.ignore_problems;
             stitch.fast_edge_compare = settings.fast_edge_compare;
             stitch.squeeze_small_edges = settings.squeeze_small_edges;
+            stitch.preserve_joined_vertices(separate_contacts);
             stitch.split_edges_with_vertices = settings.split_edges_with_vertices;
             stitch.making_manifold_solid = settings.making_manifold_solid;
             stitch.remove_laminar_slivers = settings.remove_laminar_slivers;
@@ -998,6 +1005,7 @@ impl FilletSession<'_> {
             self.executive.error.comment = "ERROR: fillet parameters not set up.".into();
             return Err(invalid("fillet parameters not set up"));
         }
+        self.executive.clear_end_face_refusal();
         let noted_before = self.executive.error.clone();
         self.create_corners(k, None)?;
         // The missing-corner note this call's corner stage wrote is the reason the later

@@ -1,0 +1,1 @@
+blend: carry a slot fillet across tangent seams while keeping distinct rail contacts at the corner (#35018)

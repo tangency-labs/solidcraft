@@ -481,21 +481,35 @@ impl FilletSurfaceGenerator {
                 )?;
                 return Ok((Surface::from(s), kept));
             }
-            // Refine a collapsed contact for a radius bound on the extension
-            // used to trim a fitted support. At a cusp the first round can be
-            // the only fitted support, opposite an analytic wall (#3750).
+            // The extension that trims a fitted B-spline support at a collapsed
+            // contact wants a radius bound. Between two such supports take the
+            // full refinement. Opposite an analytic wall a rail need not be the
+            // foot of the ball (WR-698), so there try only a short one. Without
+            // a proof the ordinary skin stands either way (#3750).
             if solver_type == FilletSolverType::ConstRadius && !ball.square_to_edge() {
-                let has_fitted_support = surfaces.iter().any(|s| {
+                let fitted = surfaces.map(|s| {
                     matches!(s.kind(), SurfaceKind::OffsetSurface(offset)
                         if matches!(offset.base_surface().kind(), SurfaceKind::BSpline(_)))
                 });
-                if let Some([r, _]) = ball
-                    .radii
-                    .filter(|[a, b]| has_fitted_support && a == b && *a > approx_tol_3d)
-                {
-                    return g
-                        .create_radius_checked_skin(k, approx_tol_3d, r, center, [rail1, rail2])
-                        .map(|skin| (Surface::from(skin), None));
+                let radius = ball.radii.filter(|[a, b]| a == b && *a > approx_tol_3d);
+                if let Some([r, _]) = radius.filter(|_| fitted.contains(&true)) {
+                    if CircularCrossSectionFsg::has_point_end([rail1, rail2], approx_tol_3d)? {
+                        let rails = [rail1, rail2];
+                        let skin = if fitted == [true; 2] {
+                            let [a, b] = rails;
+                            let ends = [&mut *a, &mut *b];
+                            match g.create_radius_checked_skin(k, approx_tol_3d, r, center, ends) {
+                                Ok(skin) => skin,
+                                Err(e) if e.is_cancelled() => return Err(e),
+                                Err(_) => {
+                                    g.create_surface(k, approx_tol_3d, solver_type, center, a, b)?
+                                }
+                            }
+                        } else {
+                            g.create_radius_preferred_skin(k, approx_tol_3d, r, center, rails)?
+                        };
+                        return Ok((Surface::from(skin), None));
+                    }
                 }
             }
         }
@@ -647,6 +661,25 @@ pub struct RolledEdge {
     pub fan: FanParameter,
 }
 
+/// The side edge at a Join continues across two tangent seams.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct GridJoin {
+    /// Vertex common to the side edge and its continuation.
+    pub(crate) grid: VertexId,
+    /// Proposes a shared vertex. The solved contacts must still fit its zone.
+    pub(crate) shared: bool,
+    /// The grid's vertex zone as `grid_sides` read it, where the vertex survives beside the
+    /// rail and each contact was proved on its own seam within that zone. A contact beyond
+    /// twice the part tolerance requires a short leg and a fit inside both seam zones. `None` for a vertex cut off, a Join shared only by a gap below `EFF_ZERO`, or
+    /// one not shared.
+    pub(crate) retained: Option<f64>,
+    /// Side edge use on the triangular support, or the entry seam's use
+    /// on the intervening face when crossing a pair of seams.
+    pub(crate) from: EdgeuseId,
+    /// Its continuation on the new support.
+    pub(crate) to: EdgeuseId,
+}
+
 /// The fillet solver base (`SmFilletSolver`).
 #[derive(Debug, Clone)]
 #[allow(clippy::struct_excessive_bools)] // upstream's independent SmBoolean members
@@ -762,6 +795,12 @@ pub struct FilletSolver {
     /// surface before the trace ([`crate::blend::fillet_tangent_rollover`]); the rails are made
     /// on it.
     pub rolled_faces: [Option<FaceId>; 2],
+    /// The side edge use at a Join on a triangular support and its continuation
+    /// on the rolled face across a four-edge tangent grid.
+    pub(crate) grid_join: Option<GridJoin>,
+    /// Grid at a rail end. Also present on the adjoining round, and
+    /// before the triangular support has been consumed.
+    pub(crate) grid_end: Option<VertexId>,
     /// The sharp edge each rail rolled onto, where its roll is onto an edge (`rolled_faces`
     /// then names the face beyond it).
     pub rolled_edges: [Option<RolledEdge>; 2],
@@ -945,6 +984,8 @@ impl FilletSolver {
             g1_knots: Vec::new(),
             detached: Vec::new(),
             rolled_faces: [None, None],
+            grid_join: None,
+            grid_end: None,
             rollover_proof: RolloverProof::AfterTrace,
             seam_domain: SeamDomain::Extended,
             rail_end_names: RailEndNames::TrimCurveSide,

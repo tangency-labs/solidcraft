@@ -949,23 +949,36 @@ pub fn proved_face_box(
     Ok(Some(held))
 }
 
-/// Not upstream: a box of face `f`'s UV parameters that provably holds the face, or `None`
-/// when none is proved; for bounds over the face read from its surface's parameters
-/// ([`crate::query::face_normal_angle`]). It is D, the certified box of the face's UV trim
-/// curves ([`crate::topology::face::p1::certified_uv_trim_domain`]; those missing made on
-/// `scratch` as for [`proved_bounding_box`]), grown by a margin far below any face's size and
+/// A UV box proved to contain face `f`, for normal bounds
+/// ([`crate::query::face_normal_angle`]) and distance bounds
+/// ([`crate::query::distance_bound::surface_distance_lower_bound`]).
+/// Start `scratch` at `None` and reuse it only for faces of the same, unchanged
+/// body. Missing trims are made on that copy as for [`proved_bounding_box`].
+///
+/// The box is D, the certified box of the UV trim curves
+/// ([`crate::topology::face::p1::certified_uv_trim_domain`]), grown by a margin and
 /// cut to the surface's natural domain N, when D lies in N (to the margin) and every strip of N
 /// outside it classifies outside the face at its centre: every loop lies in D, so no loop
 /// crosses such a strip and its centre decides it. Neither the face's stored UV domain nor
-/// `CalculateUVDomainFromUVTrimCurves` is read: neither is certified. `None` for a face without
-/// a surface or a loop, a trim without a certified box, a trim that leaves N (a periodic trim
-/// past the seam), a strip that classifies any other way, or a step that fails. Nothing is
-/// written on `b`, but the surface's NURB is made where it is missing.
+/// `CalculateUVDomainFromUVTrimCurves` builds the box: neither is certified. The strips' test
+/// reads the stored domain, though: [`super::p2::point_classify_prepared`] reports a centre
+/// outside it (and outside its images a period away on a closed surface) outside the face
+/// before any trim is read, so the box holds the face as the classification bounds it.
+///
+/// The box is of the net's parameters, and holds the loops of the trims read, nothing within a
+/// tolerance of them. So `None` for a net that only approximates a definition
+/// ([`Surface::net_is_fitted`]: its bound not 0, not a number, or dropped on an evaluation
+/// copy), and for a trim made on the copy that raised a tolerance of an edge or a vertex of the
+/// face (`trims_raised_tolerance`): no margin here in UV is shown to cover a distance in 3D.
+/// `None` too for a face without a surface or a loop, a trim without a certified box, a trim
+/// that leaves N (a periodic trim past the seam), a strip that classifies any other way, or a
+/// step that fails. Missing trims are made on the copy whatever the answer. Nothing is written
+/// on `b`, but the surface's NURB is made where it is missing.
 ///
 /// # Errors
 ///
 /// Cancellation only.
-pub(crate) fn proved_uv_box(
+pub fn proved_uv_box(
     k: &Kernel,
     b: &Brep,
     f: FaceId,
@@ -992,6 +1005,14 @@ pub(crate) fn proved_uv_box(
             None => return Ok(None),
         }
     };
+    // a net within a bound of its definition: the definition's face is not the net's
+    if surface.net_is_fitted() {
+        return Ok(None);
+    }
+    // a trim made on the copy that raised a tolerance: the face reaches past the trims read
+    if !complete && trims_raised_tolerance(b, trims_on, f)? {
+        return Ok(None);
+    }
     let (Some(Some(trims)), Some(natural)) = (
         probe(crate::topology::face::p1::certified_uv_trim_domain(
             k, trims_on, f,
@@ -1010,6 +1031,45 @@ pub(crate) fn proved_uv_box(
         return Ok(None);
     };
     Ok(trim_strips_outside(k, trims_on, f, &natural, &inner)?.then_some(inner))
+}
+
+/// Whether a tolerance of an edge or a vertex of face `f` is higher on `on`, the copy of `b`
+/// its missing trims were made on, than on `b` (a trim made there raised it, with its
+/// vertices: `SetUVTrimCurve`), or is not known on either.
+///
+/// # Errors
+///
+/// Cancellation only.
+fn trims_raised_tolerance(b: &Brep, on: &Brep, f: FaceId) -> Result<bool> {
+    let Some(edges) = probe(topology_traverser::face_edges(on, f))? else {
+        return Ok(true);
+    };
+    for e in edges {
+        let (Some(was), Some(now)) = (
+            probe(edge::tolerance(b, e))?,
+            probe(edge::tolerance(on, e))?,
+        ) else {
+            return Ok(true);
+        };
+        if !(now.is_finite() && now <= was) {
+            return Ok(true);
+        }
+    }
+    let Some(vertices) = probe(super::p2::face_vertices(on, f, false, None))? else {
+        return Ok(true);
+    };
+    for v in vertices {
+        let (Some(was), Some(now)) = (
+            probe(vertex::tolerance(b, v))?,
+            probe(vertex::tolerance(on, v))?,
+        ) else {
+            return Ok(true);
+        };
+        if !(now.is_finite() && now <= was) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The UV trim curve of every edge use of face `f` of `b` that has none (nor its mate), made
@@ -2165,5 +2225,119 @@ mod tests {
         let level = PlaneLevel::new(&flat(), &plane).unwrap();
         assert!(end_across * det::sin(theta) < band);
         assert!(!edge_parts(&c, &quarter, &level, band).unwrap());
+    }
+
+    /// A face over the whole bilinear patch (4, 0, 0), (5, 0, 0), (4, 1, 1), (5, 1, 1), its
+    /// trims made with it.
+    fn patch_face(k: &mut Kernel) -> (Brep, FaceId) {
+        use crate::geom::tol::USE_DEFAULT;
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::topology::brep::p3::new_brep;
+        use crate::topology::brep::sheet::face_on;
+        let surface = Surface::from(
+            BSplineSurface::create_bilinear_surface(
+                Vec3::new(4.0, 0.0, 0.0),
+                Vec3::new(5.0, 0.0, 0.0),
+                Vec3::new(4.0, 1.0, 1.0),
+                Vec3::new(5.0, 1.0, 1.0),
+            )
+            .unwrap(),
+        );
+        let domain = surface.natural_uv_domain_with_nurb(k).unwrap();
+        let mut b = new_brep(k, USE_DEFAULT, USE_DEFAULT).unwrap();
+        let face = face_on(k, &mut b, surface, &domain).unwrap();
+        b.refresh_cached_topology();
+        (b, face)
+    }
+
+    /// Review (`proved_uv_box`): the box is of the net's parameters. The plain patch keeps its
+    /// box (the control). With a swept wall's definition kept (its bound above 0) the face gets
+    /// none, and none on a trial copy either, which drops the definition but keeps that the net
+    /// is fitted (the bound not known there). Its trims cleared, the refusal still leaves them
+    /// made on the caller's copy, and `b` without them.
+    #[test]
+    fn a_uv_box_is_refused_on_a_net_fitted_to_its_definition() {
+        use crate::surface::procedural_sweep::{ProceduralSweep, ScrewMotion};
+        use crate::topology::trimming_tools::{clear_uv_trim_curves, face_uv_curves_present};
+        let mut k = Kernel::default();
+        let (mut b, f) = patch_face(&mut k);
+        assert!(proved_uv_box(&k, &b, f, &mut None).unwrap().is_some());
+        // A caller which bounds normal directions must also distinguish a
+        // certified patch from an approximation, even on a trial copy.
+        let angle = |b: &Brep| {
+            let fu = fp2::faceuses(b, f).unwrap().0.unwrap();
+            crate::query::face_normal_angle::normal_angle_interval(
+                &k,
+                b,
+                f,
+                fu,
+                Vec3::new(0., 0., 1.),
+            )
+            .unwrap()
+        };
+        assert!(angle(&b).is_some());
+        let line = BSplineCurve::create_line_segment(
+            3,
+            Vec3::new(4.0, 0.0, 0.0),
+            Vec3::new(5.0, 0.0, 1.0),
+        )
+        .unwrap();
+        let motion = ScrewMotion::new(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 1.5, None).unwrap();
+        let sweep =
+            ProceduralSweep::create(&line, motion, &[0.0, 0.5, 1.0], &[0.25, 0.25]).unwrap();
+        let surface = b.face_mut(f).unwrap().surface.as_mut().unwrap();
+        surface.set_sweep_definition(sweep);
+        assert!(surface.certified_bound() > 0.0);
+        assert!(proved_uv_box(&k, &b, f, &mut None).unwrap().is_none());
+        let trial = b.clone_for_trial().unwrap();
+        let fitted = fp2::surface(&trial, f).unwrap().unwrap();
+        assert!(fitted.procedural_definition().is_none() && fitted.net_is_fitted());
+        assert!(proved_uv_box(&k, &trial, f, &mut None).unwrap().is_none());
+        assert_eq!(angle(&b), None);
+        assert_eq!(angle(&trial), None);
+        clear_uv_trim_curves(&mut b, f).unwrap();
+        let mut scratch = None;
+        assert!(proved_uv_box(&k, &b, f, &mut scratch).unwrap().is_none());
+        assert!(face_uv_curves_present(scratch.as_ref().unwrap(), f).unwrap());
+        assert!(!face_uv_curves_present(&b, f).unwrap());
+    }
+
+    /// Review (`proved_uv_box`): a trim made on the copy can raise its edge's tolerance, with
+    /// its vertices' (`SetUVTrimCurve`), and the face then reaches past the trims read. The
+    /// patch's trims cleared and made on the copy raise nothing: the box is proved (the
+    /// control). The same copy with one edge's or one vertex's tolerance raised, as such a trim
+    /// raises it, gives none, its trims kept for the caller. A tolerance `b` has itself is no
+    /// raise: proved.
+    #[test]
+    fn a_uv_box_is_refused_where_a_trim_made_on_the_copy_raised_a_tolerance() {
+        use crate::topology::trimming_tools::{clear_uv_trim_curves, face_uv_curves_present};
+        let mut k = Kernel::default();
+        let (mut b, f) = patch_face(&mut k);
+        clear_uv_trim_curves(&mut b, f).unwrap();
+        let mut scratch = None;
+        assert!(proved_uv_box(&k, &b, f, &mut scratch).unwrap().is_some());
+        let made = scratch.unwrap();
+        assert!(face_uv_curves_present(&made, f).unwrap());
+        assert!(!face_uv_curves_present(&b, f).unwrap());
+        let e = topology_traverser::face_edges(&b, f).unwrap()[0];
+        let v = crate::query::face::p2::face_vertices(&b, f, false, None).unwrap()[0];
+        let up = |t: f64| 2.0 * t + 1e-6;
+        // (whether the box is proved, whether the copy keeps the trims)
+        let on = |copy: Brep| {
+            let mut scratch = Some(copy);
+            let proved = proved_uv_box(&k, &b, f, &mut scratch).unwrap().is_some();
+            let kept = face_uv_curves_present(scratch.as_ref().unwrap(), f).unwrap();
+            (proved, kept)
+        };
+        assert_eq!(on(made.clone_for_trial().unwrap()), (true, true));
+        let mut edge_up = made.clone_for_trial().unwrap();
+        edge_up.edge_mut(e).unwrap().tolerance = up(made.edge(e).unwrap().tolerance);
+        assert_eq!(on(edge_up), (false, true));
+        let mut vertex_up = made.clone_for_trial().unwrap();
+        vertex_up.vertex_mut(v).unwrap().tolerance = up(made.vertex(v).unwrap().tolerance);
+        assert_eq!(on(vertex_up), (false, true));
+        let t = b.edge(e).unwrap().tolerance;
+        b.edge_mut(e).unwrap().tolerance = up(t);
+        assert!(proved_uv_box(&k, &b, f, &mut None).unwrap().is_some());
     }
 }
