@@ -870,6 +870,9 @@ fn commit(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let f = s.forms_prototype.as_ref().ok_or_else(|| EngineError::Other("no Form is being edited".into()))?;
     let component = f.authoring_component;
+    if component != 0 && !s.doc.components.iter().any(|c| c.id == component) {
+        return Err(EngineError::Other("the component this Form was started in was deleted: Cancel the Form".into()));
+    }
     let path = f.authoring_path.clone();
     let before = (s.active_component, std::mem::replace(&mut s.active_occurrence_path, path));
     s.active_component = component;
@@ -1661,6 +1664,24 @@ mod tests {
         let undescribed: Vec<&String> = reply.as_object().into_iter().flat_map(|o| o.keys()).filter(|k| !described.contains(k)).collect();
         assert!(undescribed.is_empty(), "{undescribed:?} of {reply} are not in the schema's {described:?}");
         assert!(crate::schema::tests::conforms(schema, schema, &reply), "{reply}");
+    }
+
+    /// A Form started in a component that is deleted before it is finished is refused on Finish
+    /// and stays open to cancel: it had made a feature in a component the design no longer has.
+    #[test]
+    fn finishing_a_form_whose_component_was_deleted_is_refused() {
+        let mut s = Session::default();
+        s.execute("component.create", &json!({"name":"Part"})).unwrap();
+        s.execute("form.prototype.create", &json!({"primitive":"box","segments":[1,1,1],"levels":0})).unwrap();
+        s.execute("component.delete", &json!({"component":"Part"})).unwrap();
+        let features = s.doc.features.len();
+        let error = s.execute("form.prototype.commit", &json!({})).unwrap_err().to_string();
+        assert!(error.contains("was deleted"), "{error}");
+        assert_eq!(s.doc.features.len(), features, "no feature was made");
+        assert!(s.doc.features.iter().all(|f| f.component == 0 || s.doc.components.iter().any(|c| c.id == f.component)));
+        assert!(s.forms_prototype.is_some(), "the Form is still there to cancel");
+        s.execute("form.prototype.close", &json!({})).unwrap();
+        assert!(s.forms_prototype.is_none());
     }
 
     /// Create Form's two doors: `result` solid (the Model tab) and surface (the Surface tab) make

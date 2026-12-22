@@ -1114,6 +1114,104 @@ pub fn sewn_along_whole_edges(sewn: &Body) -> Result<bool> {
     Ok(sewn_inputs.is_disjoint(&free_inputs))
 }
 
+/// The faces of `solid` that a seam with `sheet` runs across, copied out as one surface body: the
+/// face picked at `at` ([`picked_face`]) and every face joined to it by an edge through faces
+/// the sheet cuts through ([`faces_cut`]); a face the sheet only touches (along an edge it ends
+/// on) is not cut. The faces keep `solid`'s order and the history is over `[solid]`, as
+/// [`copy_faces`]'s is. `None` where the sheet cuts the picked face alone, or not even that one.
+/// With `extend`, a sheet that stops short of the picked face is first extended to it, as
+/// [`crate::mutual_trim`] extends it: a face its extension ends on or cuts through is crossed.
+pub fn faces_crossed_from(solid: &Body, sheet: &Body, at: Vec3, extend: bool) -> Result<Option<Body>> {
+    solid.require_brep("faces a seam crosses")?;
+    sheet.require_brep("faces a seam crosses")?;
+    let start = picked_face(solid, at)?;
+    let all: Vec<usize> = (0..solid.face_count()).collect();
+    let rim: Vec<usize> = sheet.record().edges.iter().enumerate().filter(|(_, e)| e.uses.len() == 1).map(|(k, _)| k).collect();
+    let touch = (solid.size() + sheet.size()) * 1e-6 + 1e-9;
+    // Extended, the sheet ends on the picked face, so its own edges as they were are what a cut
+    // must keep clear of, not the ones it grew.
+    let grown = if extend { crate::surface_trim::extended_to_face(sheet, &face_sheet(solid, start)?)? } else { None };
+    let sheet_now = grown.as_ref().unwrap_or(sheet);
+    let clear = Rim { sheet, edges: &rim };
+    let mut cut = vec![false; all.len()];
+    for face in 0..sheet_now.face_count() {
+        let tool = crate::splitface::SplitTool::Face { body: sheet_now, face };
+        match faces_cut(solid, &all, &tool, sheet_now, &clear, touch)? {
+            Some(by_face) => cut.iter_mut().zip(by_face).for_each(|(c, p)| *c |= p),
+            // One face the tool stops inside refuses the split of them all: each face alone.
+            None => {
+                for f in &all {
+                    if let (Some(c), Some(by_face)) = (cut.get_mut(*f), faces_cut(solid, &[*f], &tool, sheet_now, &clear, touch)?) {
+                        *c |= by_face.get(*f).copied().unwrap_or(false);
+                    }
+                }
+            }
+        }
+    }
+    if !cut.get(start).copied().unwrap_or(false) {
+        return Ok(None);
+    }
+    let mut faces = vec![start];
+    let mut next = 0;
+    while let Some(&f) = faces.get(next) {
+        next += 1;
+        for n in crate::surface_kind::face_neighbours(solid, f) {
+            if cut.get(n).copied().unwrap_or(false) && !faces.contains(&n) {
+                faces.push(n);
+            }
+        }
+    }
+    if faces.len() < 2 {
+        return Ok(None);
+    }
+    faces.sort_unstable();
+    let picked: Vec<(usize, bool)> = faces.into_iter().map(|f| (f, false)).collect();
+    taken(solid, solid.record(), &picked).map(Some)
+}
+
+/// The open edges of a sheet a seam's cut must keep clear of ([`faces_cut`]).
+struct Rim<'a> {
+    sheet: &'a Body,
+    edges: &'a [usize],
+}
+
+/// For each face of `body`, whether `sheet` cuts through it: where the exact split of `faces`
+/// by `tool` (a face of `sheet`, as it stands) parts it, the middle of a cut (an edge between two
+/// of its pieces) lies on `sheet` and off `rim` (its open edges), within `touch`. A
+/// planar tool splits along its whole plane, so a cut that runs past the sheet, or along an edge
+/// the sheet only ends on, is no crossing. Every face uncut where the tool misses them all;
+/// `None` where the split is refused as bad input (the tool stops inside a face without parting
+/// any). Any other failure, a cancel among them, is an error.
+fn faces_cut(body: &Body, faces: &[usize], tool: &crate::splitface::SplitTool, sheet: &Body, rim: &Rim<'_>, touch: f64) -> Result<Option<Vec<bool>>> {
+    let mut cut = vec![false; body.face_count()];
+    let (split, map) = match crate::splitface::split_if_crossed_as_it_is(body, faces, tool) {
+        Ok(Some(split)) => split,
+        Ok(None) => return Ok(Some(cut)),
+        Err(KernelError::Invalid(_)) => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    let all: Vec<usize> = (0..sheet.face_count()).collect();
+    for (e, edge) in split.record().edges.iter().enumerate() {
+        let [u, v] = edge.uses.as_slice() else { continue };
+        let (Some(&fu), Some(&fv)) = (map.get(u.face as usize), map.get(v.face as usize)) else { continue };
+        if u.face == v.face || fu != fv || cut.get(fu).copied().unwrap_or(true) {
+            continue;
+        }
+        let Some(p) = crate::curvature_comb::edge_middle(&split, e)? else { continue };
+        let near = |of: &Body, to: crate::distance::Members| -> Result<f64> {
+            crate::distance::point_closest(p, of, to)?
+                .map(|c| c.distance)
+                .ok_or_else(|| KernelError::Failed("faces a seam crosses: the distance to the sheet can't be measured".into()))
+        };
+        let inside = near(sheet, crate::distance::Members::Faces(&all))? <= touch
+            && (rim.edges.is_empty() || near(rim.sheet, crate::distance::Members::Edges(rim.edges))? > touch);
+        if inside && let Some(c) = cut.get_mut(fu) {
+            *c = true;
+        }
+    }
+    Ok(Some(cut))
+}
+
 /// The faces at `a` and `b` of a surface body rounded between two surfaces, refused when either
 /// point is nearer a round (a face the fillet or chamfer made, [`rounds_of`]) than to its own
 /// face, or both are on one piece (faces joined other than through the rounds, [`Pieces`]): the
@@ -1225,7 +1323,7 @@ pub(crate) fn faces_taken_away(body: &Body, faces: &[usize]) -> Result<Body> {
     let r = body.kernel_record();
     let left: Vec<(usize, bool)> = (0..r.faces.len()).filter(|f| !faces.contains(f)).map(|f| (f, false)).collect();
     if left.is_empty() {
-        return Err(invalid("that would delete every face of the body"));
+        return Err(invalid("that would delete every face of the body: to remove the body, select the body itself (not its faces) and delete it"));
     }
     taken(body, r, &left)
 }
@@ -1301,6 +1399,8 @@ fn without_t_junctions_noted(c: Canonical, offsets: &Offsets, tol: f64) -> Resul
         // distance to every sample. Retain the same narrow tests and order.
         let envelope =
             (!samples.is_empty() && samples.iter().all(|p| p.is_finite())).then(|| samples.iter().copied().collect::<solidcraft_geom::Aabb3>());
+        // Each vertex found on the edge: the search's parameter and the knot it is snapped to.
+        let mut found: Vec<(f64, f64)> = Vec::new();
         for (v, kv) in input_of_vertex.iter().enumerate() {
             let Some(p) = point(index(v)?) else { continue };
             if kv == ke
@@ -1311,11 +1411,14 @@ fn without_t_junctions_noted(c: Canonical, offsets: &Offsets, tol: f64) -> Resul
                 continue;
             }
             if let Some(t) = nearest_parameter(&curve, edge.interval, p).filter(|(_, d)| *d <= tol).map(|(t, _)| t) {
-                splits.push((index(e)?, t));
+                found.push((t, on_own_knot(edge, &curve, t, p, tol)));
                 if let Some(x) = r.vertices.get(v) {
                     noted.push((e, x.point));
                 }
             }
+        }
+        for t in cut_parameters(&found) {
+            splits.push((index(e)?, t));
         }
     }
     if splits.is_empty() {
@@ -1328,6 +1431,40 @@ fn without_t_junctions_noted(c: Canonical, offsets: &Offsets, tol: f64) -> Resul
     let edges =
         split.edges.iter().map(|e| c.edges.get(*e as usize).copied().ok_or_else(|| failed("stitch: an edge reference"))).collect::<Result<_>>()?;
     Ok((Canonical { brep: split.brep, faces, edges }, noted))
+}
+
+/// The parameters to cut one edge at, from each vertex found on it: the search's parameter and
+/// the knot [`on_own_knot`] snapped it to. Two vertices apart near one knot would both snap to
+/// it and be cut as one: each keeps its own parameter then, so both junctions are cut; a lone
+/// vertex at a knot snaps to it.
+fn cut_parameters(found: &[(f64, f64)]) -> Vec<f64> {
+    found
+        .iter()
+        .map(|&(t, snapped)| {
+            let shared = snapped != t && found.iter().any(|&(u, s)| s == snapped && u != t);
+            if shared { t } else { snapped }
+        })
+        .collect()
+}
+
+/// `t`, the parameter the search found for `p` on `edge`, as the curve's own knot when one is
+/// as near `p` (within `tol`) and next to `t`: a vertex placed on a knot (a fill's side ending
+/// there) splits the edge exactly there, not a search's rounding off it, which SMLib took for
+/// a curve of unclamped ends (#27981).
+fn on_own_knot(edge: &b::Edge, curve: &ExactCurve, t: f64, p: Vec3, tol: f64) -> f64 {
+    let knots = match edge.parameters() {
+        b::Curve::Spline { knots, .. } | b::Curve::RationalSpline { knots, .. } => knots.as_slice(),
+        _ => return t,
+    };
+    let [a, z] = edge.interval;
+    let near = 1e-6 * (z - a).abs();
+    knots
+        .iter()
+        .copied()
+        .filter(|k| *k > a && *k < z && (k - t).abs() <= near)
+        .min_by(|x, y| (x - t).abs().total_cmp(&(y - t).abs()))
+        .filter(|k| curve.point(*k).is_some_and(|q| q.dist(p) <= tol))
+        .unwrap_or(t)
 }
 
 /// Samples along an edge for finding the points of it near a vertex.
@@ -4308,6 +4445,18 @@ mod tests {
         assert_eq!(api, pinned);
     }
 
+    /// A T-junction vertex at an edge's knot cuts the edge exactly at the knot; two vertices
+    /// apart that both snap to one knot keep their own parameters, so the edge is cut twice and
+    /// both sheets sew there, not once with one junction left open (#27981).
+    #[test]
+    fn t_junctions_snap_to_a_knot_only_when_alone_there() {
+        assert_eq!(cut_parameters(&[(0.4999999, 0.5)]), vec![0.5]);
+        assert_eq!(cut_parameters(&[(0.25, 0.25), (0.4999999, 0.5)]), vec![0.25, 0.5]);
+        assert_eq!(cut_parameters(&[(0.4999999, 0.5), (0.5000001, 0.5)]), vec![0.4999999, 0.5000001]);
+        // A vertex exactly on the knot keeps it, beside another snapped there.
+        assert_eq!(cut_parameters(&[(0.5, 0.5), (0.5000001, 0.5)]), vec![0.5, 0.5000001]);
+    }
+
     /// Morph's kernel call runs under `Contract::Closed`: the result is tested by topology alone
     /// and no proof is made. A block morphed from a square sheet on z = 0 onto the same square at
     /// z = 5 is the body the proved contract gives, record for record.
@@ -5868,6 +6017,47 @@ mod tests {
         let part = stitch(&[&face(&narrow, Vec3::new(5.0, 5.0, 10.0)), &front], 0.0).unwrap();
         assert!(part.record().edges.iter().any(|e| matches!(e.uses.as_slice(), [u, v] if u.face != v.face)));
         assert!(!sewn_along_whole_edges(&part).unwrap());
+    }
+
+    /// The faces a seam runs across (#32434). The box x -10..10, y -5..5, z -10..0. A sheet in
+    /// y = 0 (x -15..15, z -15..5) cuts its top, bottom and both ends and misses its front and back:
+    /// the four faces it cuts, joined round the ring, are taken from a pick on the top (the
+    /// faces' box is the box's). A sheet in x = 0 exactly as wide as the box (y -5..5, z -5..5)
+    /// cuts the top alone, its sides lying on the front and back without cutting them: `None`.
+    #[test]
+    fn faces_crossed_from_takes_the_faces_a_seam_runs_across() {
+        let bx = box_solid(Vec3::new(-10.0, -5.0, -10.0), Vec3::new(10.0, 5.0, 0.0)).unwrap();
+        let top = Vec3::new(0.0, 3.5, 0.0);
+        let slab = box_solid(Vec3::new(-15.0, -1.0, -15.0), Vec3::new(15.0, 0.0, 5.0)).unwrap();
+        let ring = face_sheet(&slab, nearest_face(&slab, Vec3::new(0.0, 0.0, -5.0)).unwrap()).unwrap();
+        let taken = faces_crossed_from(&bx, &ring, top, false).unwrap().expect("four faces");
+        assert!(taken.is_surface() && taken.face_count() == 4, "{}", taken.face_count());
+        let b = taken.outline_bounds();
+        let near = |a: Vec3, w: Vec3| a.dist(w) < 1e-9;
+        assert!(near(b.min, Vec3::new(-10.0, -5.0, -10.0)) && near(b.max, Vec3::new(10.0, 5.0, 0.0)), "{b:?}");
+        let wall = box_solid(Vec3::new(-1.0, -5.0, -5.0), Vec3::new(0.0, 5.0, 5.0)).unwrap();
+        let wall = face_sheet(&wall, nearest_face(&wall, Vec3::new(0.0, 0.0, 0.0)).unwrap()).unwrap();
+        assert!(faces_crossed_from(&bx, &wall, top, false).unwrap().is_none());
+        // Nor with `extend`, which it does not need.
+        assert!(faces_crossed_from(&bx, &wall, top, true).unwrap().is_none());
+    }
+
+    /// A sheet that stops 3 above the top of a box split in two at y = 0 crosses neither half as
+    /// it stands; extended to the top it ends on both, and both are taken (the top's 20 × 10 =
+    /// 200), but not the front and back, which its sides (as wide as the box) end on.
+    #[test]
+    fn faces_crossed_from_extends_a_sheet_that_stops_short() {
+        let bx = box_solid(Vec3::new(-10.0, -5.0, -10.0), Vec3::new(10.0, 5.0, 0.0)).unwrap();
+        let across = crate::splitface::SplitTool::Plane(Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap());
+        let bx = crate::split_faces(&bx, &[nearest_face(&bx, Vec3::ZERO).unwrap()], &across).unwrap();
+        let wall = box_solid(Vec3::new(-1.0, -5.0, 3.0), Vec3::new(0.0, 5.0, 8.0)).unwrap();
+        let wall = face_sheet(&wall, nearest_face(&wall, Vec3::new(0.0, 0.0, 5.0)).unwrap()).unwrap();
+        let pick = Vec3::new(5.0, -3.0, 0.0);
+        assert!(faces_crossed_from(&bx, &wall, pick, false).unwrap().is_none());
+        let taken = faces_crossed_from(&bx, &wall, pick, true).unwrap().expect("both halves of the top");
+        assert_eq!(taken.face_count(), 2);
+        let area = crate::measure(&taken).unwrap().area;
+        assert!((area - 200.0).abs() < 1e-9, "{area}");
     }
 
     /// The faces of a 10 mm box at `points`, each alone, sewn into one surface body.

@@ -1724,6 +1724,10 @@ pub struct ReusedDesign {
     /// True when the tab is read-only. Left out otherwise.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
+    /// True when the tab is read-only because its file is read-only on disk, not because the open
+    /// asked for it. Left out otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only_on_disk: bool,
 }
 
 /// What `doc.open` returns when it loads a design from its file.
@@ -1737,9 +1741,13 @@ pub struct OpenedDesign {
     pub errors: usize,
     /// The design's name.
     pub name: String,
-    /// Only with `read_only`: true.
+    /// Only with `read_only`, or when the file is read-only on disk: true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_only: Option<bool>,
+    /// Only when the design opened read-only because its file is read-only on disk (a file a PDM
+    /// checked in, mode 444, or the read-only attribute on Windows): true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only_on_disk: Option<bool>,
     /// Only when another SolidCraft has the design open (its lock file is fresh).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_elsewhere: Option<OpenElsewhere>,
