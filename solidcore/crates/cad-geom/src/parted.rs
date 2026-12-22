@@ -15,13 +15,12 @@ pub fn parted(p: &[Vec3], q: &[Vec3], ways: &[Vec3], overlap: f64) -> bool {
     }
     ways.iter().any(|way| {
         let reach = |points: &[Vec3]| {
-            points.iter().map(|x| x.dot(*way)).fold(
-                Some((f64::INFINITY, f64::NEG_INFINITY)),
-                |ends, at| {
-                    ends.filter(|_| at.is_finite())
-                        .map(|(lo, hi)| (lo.min(at), hi.max(at)))
-                },
-            )
+            points
+                .iter()
+                .map(|x| x.dot(*way))
+                .try_fold((f64::INFINITY, f64::NEG_INFINITY), |(lo, hi), at| {
+                    at.is_finite().then_some((lo.min(at), hi.max(at)))
+                })
         };
         let (Some((p_lo, p_hi)), Some((q_lo, q_hi))) = (reach(p), reach(q)) else {
             return false;
