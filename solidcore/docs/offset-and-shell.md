@@ -899,7 +899,28 @@ body's tolerance. The faces
 around the selected rounds must admit exact extension (`grows_exactly`). Before the
 offset, `delete_fillet_faces` removes adjoining sections together on a private copy
 for the cavity. Every selected opening must survive. The ordinary offset collapse
-test still handles r ≤ t.
+test still handles individual rounds at r ≤ t.
+
+**A collapsed rim on a collapsing round.** A section of a cap's rim can run
+along a round that also disappears in the inset. The ordinary collapse mating
+then finds no surviving face opposite the cap along that section's rails.
+When the rim is the single loop of a plane cap, its four-sided convex circular
+sections form a closed chain, and each radius is within the wall, the shell can
+remove the chain on its cavity copy. It compares the stored analytic supports
+with the current neighbours and proves the full rail contacts. The chain edit
+joins the cap and its supports along their sharp intersections. If that
+replacement cannot be constructed, the cavity uses the original source.
+After a replacement, the offset mates across the collapsed support rounds as
+usual.
+
+In the section plane, take the rolling circle's centre as the origin. Its two
+support lines have unit outward normals n₀ and n₁ and stand at distance r.
+A unit normal n along the arc is a nonnegative combination αn₀ + βn₁, with
+α + β ≥ 1. The two inset support lines bound n · x by
+(α + β)(r − t) ≤ r − t at t ≥ r, so the inset tangent to the circular
+section cannot cut farther into the cavity. A circular spine turns that same
+section around the common axis. The shell difference still uses the original
+rounded solid as its outer operand.
 
 When a sealed planar inset has a short edge within the combined tolerances of the edge and its
 ends, the piecewise merge can identify two corners on opposite sides of the cavity.

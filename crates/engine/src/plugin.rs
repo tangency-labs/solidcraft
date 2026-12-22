@@ -596,9 +596,21 @@ pub fn command_group(id: &str) -> Option<&'static str> {
         // Markups are a file beside the design, with their pictures.
         "file" | "library" | "markup" => Some("file"),
         "settings" | "ui" | "diagnostics" => Some("app"),
-        _ if FILE_COMMANDS.contains(&id) || id.starts_with("sketch.insert_") => Some("file"),
+        _ if FILE_COMMANDS.contains(&id) => Some("file"),
         _ => None,
     }
+}
+
+/// The sensitive group of a command call given its parameters, or `None` when the call acts on
+/// the open design alone. `sketch.insert_*` commands accept inline `text` in memory without
+/// touching disk and require `file` only when reading a file `path`; `drawing.*` file parameters
+/// follow the same rule.
+pub fn command_group_for(id: &str, params: &Value) -> Option<&'static str> {
+    if id.starts_with("sketch.insert_") {
+        let inline_text = params.get("text").is_some_and(Value::is_string) && params.get("path").is_none_or(Value::is_null);
+        return (!inline_text).then_some("file");
+    }
+    command_group(id).or_else(|| drawing_file_access(id, params).then_some("file"))
 }
 
 /// A command of the MCP catalog: every command that is built, by its exact id.
@@ -1324,8 +1336,9 @@ impl PluginHost for SolidCraftHost {
         if self.session.plugin_state.listener_design.is_some() && name == "pointcloud.deviation" {
             return Err(HostError::PermissionDenied { permission: format!("work command {name} from read entry") });
         }
+        let group = command_group_for(name, params);
         if self.session.plugin_state.listener_design.is_some()
-            && (command_group(name).is_some()
+            && (group.is_some()
                 || name.starts_with("render.")
                 || name.starts_with("jobs.")
                 || catalog_command(name).is_none_or(|command| command.effect != Effect::Read))
@@ -1334,15 +1347,12 @@ impl PluginHost for SolidCraftHost {
         }
         // A workspace hook may not reach files: only the input readers, which are confined to
         // read-only folders, and no other grouped command, whatever its declared effect.
-        if self.session.plugin_state.workspace_hook
-            && command_group(name).is_some_and(|group| !(matches!(group, "file" | "doc") && input_only_command(name)))
-        {
+        if self.session.plugin_state.workspace_hook && group.is_some_and(|group| !(matches!(group, "file" | "doc") && input_only_command(name))) {
             return Err(HostError::PermissionDenied { permission: format!("command {name} from a workspace hook") });
         }
         if catalog_command(name).is_none() {
             return Err(HostError::PermissionDenied { permission: format!("command {name} is not granted") });
         }
-        let group = command_group(name).or_else(|| drawing_file_access(name, params).then_some("file"));
         if let Some(group) = group
             && !self.groups.contains(group)
         {
