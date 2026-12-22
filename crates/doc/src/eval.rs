@@ -15843,8 +15843,8 @@ fn both_shell_refusal(b: &ModelBody, open: &[Vec3], half: f64, error: kernel::Ke
         _ => return kernel::failure::with_code(error, code),
     };
     let said = format!(
-        "direction Both puts half the thickness inside the body, and that half does not fit: {why} \
-         (these are inside walls: the thickness to enter for Both is twice as much)"
+        "direction Both puts half the thickness inside the body, and an inside shell of that half is refused: {why} \
+         (a wall named here is an inside wall: for Both, enter twice as much)"
     );
     kernel::failure::with_code(kernel::KernelError::Invalid(said), code)
 }

@@ -729,7 +729,7 @@ fn a_second_shell_both_ways_builds_or_names_the_wall_that_fits() {
     }
     let error = s.execute("solid.shell", &shell(ring, 2.0, "both")).unwrap_err().to_string();
     assert!(error.contains("a wall there must be thinner than 1 mm"), "{error}");
-    assert!(error.contains("the thickness to enter for Both is twice as much"), "{error}");
+    assert!(error.contains("for Both, enter twice as much"), "{error}");
     assert_eq!(s.doc.to_json(), before, "a refused shell must preserve the design");
 
     for (shelled, at, thickness, want) in [(true, ring, 1.0, 46752.0), (false, mouth, 2.0, 88111.5)] {
