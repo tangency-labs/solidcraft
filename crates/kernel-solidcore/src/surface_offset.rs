@@ -700,4 +700,53 @@ mod tests {
         assert!((lo - 1.0).abs() <= 1e-6 && (hi - 1.0).abs() <= 1e-6, "thickened: {lo} to {hi}");
         eprintln!("offset again and thickened in {:?}", started.elapsed());
     }
+
+    /// #34218: a 100 × 60 × 20 block's top (z = 20, normal +z) and bottom (z = 0, normal −z)
+    /// moved in by 10 both land on z = 10 with the same 100 × 60 outline, exactly on each other.
+    /// Their sources share no edge, so they come out side by side unsewn, as at any other
+    /// distance: 2 faces, 2 shells, 4 + 4 edges, 2 · 100 · 60 = 12000 mm², every point at z = 10,
+    /// each face the offset of its own. The stitch of both at once refused them (SMLib status
+    /// 1001); each alone stitches. Both corner modes give it, and it passes the feature's end
+    /// check. The ends (x = 0 and x = 100, normals ∓x) moved in by 50 both land on x = 50:
+    /// 2 · 60 · 20 = 2400 mm².
+    #[test]
+    fn faces_moved_onto_each_other_come_out_side_by_side() {
+        use crate::history::FaceOrigin;
+        use crate::validation::{Validation, check_kept, validating};
+        let b = box_solid(Vec3::ZERO, Vec3::new(100.0, 60.0, 20.0)).unwrap();
+        let (top, bottom) = (face_at(&b, Vec3::new(50.0, 30.0, 20.0)), face_at(&b, Vec3::new(50.0, 30.0, 0.0)));
+        let sources = |out: &Body| {
+            let mut from: Vec<usize> = out
+                .history()
+                .expect("the offset's history")
+                .faces
+                .iter()
+                .map(|f| match f.origins.as_slice() {
+                    [FaceOrigin::Offset { operand: 0, face }] => *face,
+                    o => panic!("not one offset face: {o:?}"),
+                })
+                .collect();
+            from.sort_unstable();
+            from
+        };
+        let mut want_from = vec![top, bottom];
+        want_from.sort_unstable();
+        for corners in [OffsetCorners::Apart, OffsetCorners::Extended] {
+            let (made, _) = validating(Validation::EachFeature, || offset_surface_with(&b, &[top, bottom], -10.0, 0.01, corners));
+            let (out, notes) = made.unwrap_or_else(|e| panic!("{corners:?}: {e}"));
+            assert!(notes.is_empty(), "{corners:?}: {notes:?}");
+            assert_eq!((out.face_count(), out.shell_count(), edges(&out)), (2, 2, 8), "{corners:?}");
+            assert!(out.is_surface(), "{corners:?}");
+            let m = measure(&out).unwrap();
+            assert!(rel(m.area, 12000.0) < 1e-9, "{corners:?}: {m:?}");
+            assert!((m.bbox.min.z - 10.0).abs() < 1e-9 && (m.bbox.max.z - 10.0).abs() < 1e-9, "{corners:?}: {m:?}");
+            assert_eq!(sources(&out), want_from, "{corners:?}");
+            validating(Validation::EachFeature, || check_kept(&out)).0.unwrap_or_else(|e| panic!("{corners:?}, the kept offset: {e}"));
+        }
+        let ends = [face_at(&b, Vec3::new(0.0, 30.0, 10.0)), face_at(&b, Vec3::new(100.0, 30.0, 10.0))];
+        let out = offset_surface(&b, &ends, -50.0, 0.01).unwrap();
+        let m = measure(&out).unwrap();
+        assert_eq!((out.face_count(), out.shell_count()), (2, 2));
+        assert!(rel(m.area, 2400.0) < 1e-9 && (m.bbox.min.x - 50.0).abs() < 1e-9 && (m.bbox.max.x - 50.0).abs() < 1e-9, "{m:?}");
+    }
 }
