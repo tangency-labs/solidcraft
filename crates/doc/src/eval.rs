@@ -29756,6 +29756,12 @@ thread_local! {
     static PATTERN_EDGE_SOLVES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
+#[cfg(test)]
+thread_local! {
+    /// A test sets it to make the copied-edge check's exact solves fail on this thread.
+    pub(crate) static FAIL_PATTERN_EDGE_SOLVES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// The exact single-edge distance solves the copied-edge check of patterned blends made on this
 /// thread so far.
 pub fn pattern_edge_solves() -> u64 {
@@ -29781,6 +29787,10 @@ fn check_stopped(e: &DocError) -> bool {
 /// next box is farther than the best distance, so it gives what solving every edge gives, without
 /// solving the far ones. `boxes` are the body's `edge_boxes`, made once per body.
 fn nearest_edge_exact(body: &kernel::Body, boxes: &[kernel::EdgeBox], point: Vec3) -> Result<Option<(usize, f64)>> {
+    #[cfg(test)]
+    if FAIL_PATTERN_EDGE_SOLVES.with(std::cell::Cell::get) {
+        return Err(DocError::Invalid("the edge solve failed".into()));
+    }
     let mut solves = 0usize;
     let found = body.nearest_edge_by_boxes(boxes, point.into(), &mut solves);
     count_edge_solves(solves);

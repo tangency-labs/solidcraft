@@ -11053,60 +11053,6 @@ fn a_mirror_placed_before_a_chamfer_picked_off_its_edges_warns_its_copy_was_not_
     assert!((volume(&mut s) - (plate - 2.0 * 4.0)).abs() < 1e-8, "two congruent chamfers");
 }
 
-/// A straight intersection edge with a line leader is valid, but `edge_geometry` refuses it, so
-/// the copy check cannot read the chamfer's own edge: the mirrored chamfer is still blended, with
-/// the warning. Volume: 40 x 20 x 10 = 8000, less two 40 mm chamfers of 1 x 1 / 2 section (20
-/// each), so 7960.
-#[test]
-fn mirrored_chamfer_with_uncheckable_intersection_blends_and_warns() {
-    use solidcraft_kernel::api::record::brep::Curve;
-    use solidcraft_kernel::{NativeRecordBody, records_from_bodies};
-
-    let mut original = Session::default();
-    run(&mut original, "solid.box", json!({"length":40,"width":20,"height":10,"corner":[0,0,0]}));
-    let state = original.model.state();
-    let body = &state.bodies[0].body;
-    let mut record = body.try_record().unwrap().clone();
-    let edge = record
-        .edges
-        .iter()
-        .position(|e| match &e.curve {
-            Curve::Line { start, end } => start[1] == 0.0 && end[1] == 0.0 && start[2] == 10.0 && end[2] == 10.0,
-            _ => false,
-        })
-        .unwrap();
-    let surfaces = record.edges[edge].uses.iter().map(|u| Box::new(record.faces[u.face as usize].surface.clone())).collect::<Vec<_>>();
-    record.edges[edge].curve = Curve::SurfaceIntersection {
-        surfaces: [surfaces[0].clone(), surfaces[1].clone()],
-        leader: Box::new(record.edges[edge].curve.clone()),
-        tolerance: record.tolerance,
-    };
-    let body = solidcraft_kernel::Body::from_record(record).unwrap();
-    let why = solidcraft_kernel::edge_geometry(&body, &[edge]).unwrap_err().to_string();
-    assert!(why.contains("intersection derivatives require"), "{why}");
-    let (records, _) = records_from_bodies("Block", &[NativeRecordBody { name: "Block".into(), body: &body, issues: Vec::new() }]).unwrap();
-    let mut doc = solidcraft_doc::Document::new("Intersection edge");
-    doc.add_feature(
-        solidcraft_doc::FeatureKind::Import {
-            file: "block".into(),
-            step: "".into(),
-            components: Vec::new(),
-            skip: Vec::new(),
-            records: Some(records),
-            body_index: None,
-        },
-        None,
-    )
-    .unwrap();
-    let mut s = Session::new(doc);
-    run(&mut s, "solid.chamfer", json!({"edges":[[20,0,10]],"distance":1,"name":"Lip"}));
-    let result = run(&mut s, "solid.mirror", json!({"features":["Lip"],"plane":{"origin":[0,10,0],"normal":[0,1,0]}}));
-    let warning = result["warning"].as_str().expect("unchecked copy warning");
-    assert!(warning.contains("Lip copy") && warning.contains("its edges could not be checked"), "{warning}");
-    assert!(!warning.contains("skipped"), "{warning}");
-    assert!((volume(&mut s) - 7960.0).abs() < 1e-8, "both 40 mm chamfers are blended");
-}
-
 /// A Mirror of a chamfer has no original of its own to keep: when its mirrored picks land on a slot
 /// whose edges are 1 mm out from the mirrored slot's (a 10 x 10 slot where the 8 x 8 one would be),
 /// it is refused naming the chamfer, and the design is unchanged. Onto a slot that matches it
