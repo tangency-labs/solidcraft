@@ -19,8 +19,8 @@
 use std::collections::BTreeMap;
 
 use solidcore::sweep::swept_volume::{self as kernel, Characteristic, Reach, Refusal, Side};
-use solidcore_record::brep::Budget;
 use solidcore_record::brep::sweep::{SweepDefinition, SweepMap, SweepMotion};
+use solidcore_record::brep::Budget;
 use solidcore_record::brep::{
     Brep as Record, Curve2, Edge, Face, Frame, Loop, OrientedEdge, OrientedFace, Region, Shell,
     Surface,
@@ -28,7 +28,7 @@ use solidcore_record::brep::{
 
 use crate::body::Body;
 use crate::face_surface::{Exact, FaceSurface};
-use crate::split::{Tool, split_faces};
+use crate::split::{split_faces, Tool};
 use crate::{Error, Result};
 
 pub use solidcore::sweep::swept_volume::Motion;
@@ -1580,7 +1580,7 @@ fn ball_along(
     tangent: [f64; 3],
     path: &[crate::sweep::Curve],
 ) -> Result<Body> {
-    use crate::sweep::{Curve, SweepFrame, curve_sweep, revolve};
+    use crate::sweep::{curve_sweep, revolve, Curve, SweepFrame};
     let [x, y] = crate::affine::frame_axes(tangent, [0.0, 0.0, 1.0])
         .or_else(|_| crate::affine::frame_axes(tangent, [1.0, 0.0, 0.0]))?;
     // the profile: the ball's great circle square to the path where it starts
@@ -1720,7 +1720,7 @@ fn upright_along(
     tangent: [f64; 3],
     path: &[crate::sweep::Curve],
 ) -> Result<Body> {
-    use crate::sweep::{Curve, SweepFrame, curve_sweep};
+    use crate::sweep::{curve_sweep, Curve, SweepFrame};
     let mut points = Vec::new();
     let mut arc_axes = Vec::new();
     for c in path {
