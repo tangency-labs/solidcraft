@@ -166,6 +166,10 @@ fn the_camera_and_body_types_read_like_the_handler() {
         assert!(camera(bad.clone()).is_err_and(|e| e.contains("bad camera: ")), "{bad}");
     }
     assert!(camera(json!({"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 0})).is_err_and(|e| e.contains("positive distance")));
+    for fov in [-1.0, 4.0] {
+        let e = camera(json!({"target": [0, 0, 0], "yaw": 0, "pitch": 0, "distance": 5, "fov": fov})).unwrap_err();
+        assert!(e.contains("`fov` must be a number from 0 up to") && !e.contains("positive distance"), "fov {fov}: {e}");
+    }
     let bodies = |v: Value| serde_json::from_value::<BodyNames>(v).ok().map(|b| b.0);
     assert_eq!(bodies(json!("A")), Some(vec!["A".to_string()]));
     assert_eq!(bodies(json!(["A", "B"])), Some(vec!["A".to_string(), "B".to_string()]));

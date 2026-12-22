@@ -1,0 +1,1 @@
+make: a patch on a loop of fewer than three corners is cut in four at quarters of its length whatever its count of edges, a stitch splits an edge on its own knot where a vertex lies there, and a G1 patch asks G1 at its full weight just past a corner whose neighbours' tangent planes disagree, where it is held (#27981)
