@@ -1249,8 +1249,9 @@ impl RotationalSweepGeometry {
             _ => None,
         };
         if let Some(tol) = pole_tol {
-            // Circular meridians retain their analytic label after trimming. Their
-            // rational form needs the same pole as the topology, just like a spline.
+            // Circular meridians keep their label after trimming. Where their surface
+            // is the B-spline one, it needs the same pole as the topology, as a
+            // spline's does.
             // Supply only vertices already classified on-axis; ends_on_axis proves
             // the corrected positive-weight hull stays on one side of the axis.
             // Fixed weights bound the displacement everywhere by the endpoint move.
@@ -1269,6 +1270,23 @@ impl RotationalSweepGeometry {
                 tol,
                 &axis_joints,
             )? {
+                // Not upstream (the whole turn's rule, #17204): an arc whose sphere or
+                // torus is recognised keeps its own ends, as that surface puts its
+                // poles on the axis itself. Moved, the arc would fail the recognition's
+                // fit and leave a spline surface in its place. Asked only when an end
+                // would move.
+                let recognised = self.base.make_analytics
+                    && matches!(copied_orig_edge_curve.kind(), CurveKind::Ellipse(_))
+                    && analytic_revolution(
+                        k,
+                        &copied_orig_edge_curve,
+                        self.base_pt,
+                        self.axis,
+                        self.angle,
+                        eps,
+                        None,
+                    )?
+                    .is_some();
                 let (before, after) = (copied_orig_edge_curve.ends(k)?, moved.ends(k)?);
                 let vertex_at = |p: Point3| {
                     if (p - start_pt).length() <= (p - end_pt).length() {
@@ -1277,9 +1295,10 @@ impl RotationalSweepGeometry {
                         end_pt
                     }
                 };
-                if [(before.start, after.start), (before.end, after.end)]
-                    .into_iter()
-                    .all(|(was, now)| (now - vertex_at(was)).length() <= eps)
+                if !recognised
+                    && [(before.start, after.start), (before.end, after.end)]
+                        .into_iter()
+                        .all(|(was, now)| (now - vertex_at(was)).length() <= eps)
                 {
                     copied_orig_edge_curve = moved;
                 }

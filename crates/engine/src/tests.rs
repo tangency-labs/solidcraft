@@ -2736,6 +2736,49 @@ fn half_revolve_arc_join_refused_by_0_69_0_is_built_on_reopen() {
     assert!(rel(got, want) < 1e-6, "{got} vs {want}");
 }
 
+/// An arc whose ends are 1e-6 mm off the axis sweeps a sphere, and keeps it. Its three points
+/// (d, 2), (2, 0), (d, -2) give the centre (c, 0) with (c - d)² + 4 = (2 - c)², so
+/// c = -d² / (4 - 2d), about -2.5e-13: on the axis, and the radius is 2 - c. A quarter turn of the
+/// half disk is a quarter of the ball, pi r³ / 3 = 8 pi / 3 mm³. The notch between the two lines and
+/// the axis, two cones of radius d and height 2, is about 1e-12 mm³. SolidCraft 0.69.0 saved
+/// `arc-sphere-turn-0.69.0.sc` from the same commands: opened and rebuilt, it keeps its sphere.
+///
+/// The second profile has radius 11.181, its ends 1e-5 mm off an axis 1000 mm from the origin. Its
+/// half turn is half the ball, 2 pi r³ / 3; the notch is about 1e-9 mm³.
+#[test]
+fn part_revolve_arc_beside_the_axis_keeps_its_sphere() {
+    let check = |s: &mut Session, planes: u32, want: f64, when: &str| {
+        let m = run(s, "inspect.measure", json!({}));
+        assert_eq!(m["body_count"], 1, "{when}: {m}");
+        assert_eq!(m["bodies"][0]["face_types"], json!({"plane": planes, "sphere": 1}), "{when}: {m}");
+        let got = m["total"]["volume_mm3"].as_f64().unwrap();
+        assert!(rel(got, want) < 1e-8, "{when}: {got} vs {want}");
+    };
+    let turn = |x: f64, d: f64, r: f64, angle: f64| {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "A"}));
+        run(&mut s, "sketch.line", json!({"points": [[x, -15], [x, 15]], "ids": ["ax"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[x + d, r], [x, 0], [x + d, -r]]}));
+        run(&mut s, "sketch.arc.three_point", json!({"start": [x + d, r], "end": [x + d, -r], "through": [x + r, 0]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.revolve", json!({"sketch": "S", "axis": {"sketch": "A", "curve": "ax"}, "angle": angle, "operation": "new"}));
+        s
+    };
+    let quarter = 8.0 * PI / 3.0;
+    check(&mut turn(0.0, 1e-6, 2.0, 90.0), 2, quarter, "built");
+    check(&mut turn(1000.0, 1e-5, 11.181, 180.0), 1, 2.0 * PI * 11.181 * 11.181 * 11.181 / 3.0, "far from the origin");
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/arc-sphere-turn-0.69.0.sc");
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    check(&mut opened, 2, quarter, "as saved");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    check(&mut opened, 2, quarter, "rebuilt");
+}
+
 #[test]
 fn revolve_and_primitives() {
     let mut s = Session::default();
