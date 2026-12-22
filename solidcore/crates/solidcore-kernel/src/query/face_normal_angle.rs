@@ -1139,7 +1139,7 @@ fn revolved_net_stays_on_one_side(
     let Some((_, w00)) = at(0, 0) else {
         return false;
     };
-    let mut slices: Vec<(Vec<Vec3>, Vec<Vec3>, bool, f64)> = Vec::with_capacity(n_gen);
+    let mut slices: Vec<(Vec<Vec3>, Vec<Vec3>, bool, f64)> = Vec::new();
     let mut ref_idx: Option<usize> = None;
     let mut max_non_collapsed_r = 0.0_f64;
     let mut min_non_collapsed_r = f64::INFINITY;
@@ -1147,8 +1147,8 @@ fn revolved_net_stays_on_one_side(
         let Some((p0, w0j)) = at(0, j) else {
             return false;
         };
-        let mut pts = Vec::with_capacity(n_sweep);
-        let mut rads = Vec::with_capacity(n_sweep);
+        let mut pts = Vec::new();
+        let mut rads = Vec::new();
         let mut collapsed = true;
         let mut max_r = 0.0_f64;
         for i in 0..n_sweep {
@@ -1207,7 +1207,7 @@ fn revolved_net_stays_on_one_side(
     let Some((_, ref_rads, _, _)) = slices.get(ref_idx) else {
         return false;
     };
-    let mut ref_dirs = Vec::with_capacity(n_sweep);
+    let mut ref_dirs = Vec::new();
     for &r in ref_rads {
         let len = r.length();
         if !(len.is_finite() && above(len, 0.0)) {
