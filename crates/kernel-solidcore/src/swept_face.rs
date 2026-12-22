@@ -60,7 +60,8 @@ pub(crate) fn settled(op: &str, body: &Body, faces: &[usize], along: Option<f64>
             Swept::Untold => {}
         }
     }
-    let mut through = false;
+    // A hollow the face passed whole is left standing in the space it emptied as a loose lump.
+    let mut through = moved.material_region_count() > body.material_region_count();
     for (f, plane) in &flat {
         through = through || ran_through(body, *f, plane, moved)? || overlaps(body, *f, plane, &near, moved)?;
     }
