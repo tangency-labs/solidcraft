@@ -549,11 +549,7 @@ impl Reader<'_> {
     /// [`EDGE_ON`] where the hole widens going deeper.
     fn lean(&self, f: usize, p: Vec3) -> Option<f64> {
         let (_, n) = self.onto(f, p, self.tol * 10.0)?;
-        Some(n.dot(self.slab.depth(p)?.deeper) - EDGE_ON)
-    }
-
-    fn widens(&self, f: usize, p: Vec3) -> Result<bool, String> {
-        self.lean(f, p).map(|h| h > 0.0).ok_or_else(|| format!("a wall of the cut on {} can't be read", self.name))
+        Some(n.dot(self.slab.depth(p)?.deeper))
     }
 
     /// Where wall `f`'s leaning changes along `curve` between parameters `a`, where it widens
@@ -562,7 +558,8 @@ impl Reader<'_> {
         for _ in 0..64 {
             let m = 0.5 * (a + b);
             let p = curve.point(m).ok_or_else(|| format!("an edge of the cut on {} can't be read", self.name))?;
-            if self.widens(f, p)? == wa {
+            let h = self.lean(f, p).ok_or_else(|| format!("a wall of the cut on {} can't be read", self.name))?;
+            if (h > 0.0) == wa {
                 a = m;
             } else {
                 b = m;
@@ -575,7 +572,15 @@ impl Reader<'_> {
     fn corners(&self, edge: &mut Edge) -> Result<(), String> {
         let samples = self.q.edge_points(edge.e, self.sag).ok_or_else(|| format!("an edge of the cut on {} can't be read", self.name))?;
         for f in edge.kind.walls() {
-            let wide: Vec<bool> = samples.iter().map(|(_, p)| self.widens(f, *p)).collect::<Result<_, _>>()?;
+            // Edge-on samples are contacts, not a side of a crossing. In particular a
+            // periodic rim may start and end at the same tangent point. Shifting the
+            // zero by EDGE_ON creates two artificial folds beside that point.
+            let signed = samples
+                .iter()
+                .map(|(t, p)| self.lean(f, *p).map(|h| (*t, h)).ok_or_else(|| format!("a wall of the cut on {} can't be read", self.name)))
+                .collect::<Result<Vec<_>, _>>()?;
+            let samples: Vec<_> = signed.into_iter().filter(|(_, h)| h.abs() > EDGE_ON).collect();
+            let wide: Vec<bool> = samples.iter().map(|(_, h)| *h > 0.0).collect();
             let mut found: Vec<f64> = Vec::new();
             for (pair, ts) in wide.windows(2).zip(samples.windows(2)) {
                 if let ([a, b], [(ta, _), (tb, _)]) = (pair, ts)
@@ -766,7 +771,9 @@ impl Reader<'_> {
         let (k, _) = samples.iter().enumerate().min_by(|a, b| a.1.1.dist(x).total_cmp(&b.1.1.dist(x))).ok_or_else(unread)?;
         let (lo, hi) = (k.saturating_sub(3), (k + 3).min(samples.len().saturating_sub(1)));
         let near = samples.get(lo..=hi).ok_or_else(unread)?;
-        let wide: Vec<bool> = near.iter().map(|(_, p)| self.widens(f, *p)).collect::<Result<_, _>>()?;
+        let signed = near.iter().map(|(t, p)| self.lean(f, *p).map(|h| (*t, h)).ok_or_else(unread)).collect::<Result<Vec<_>, _>>()?;
+        let near: Vec<_> = signed.into_iter().filter(|(_, h)| h.abs() > EDGE_ON).collect();
+        let wide: Vec<bool> = near.iter().map(|(_, h)| *h > 0.0).collect();
         let found = wide.windows(2).zip(near.windows(2)).find_map(|pair| match pair {
             ([a, b], [(ta, _), (tb, _)]) if a != b => Some((*a, *ta, *tb)),
             _ => None,
@@ -934,7 +941,23 @@ pub(crate) fn shadow(
         for pair in cuts.windows(2) {
             let &[a, b] = pair else { continue };
             let mid = edge.curve.point(0.5 * (a + b)).ok_or_else(unread)?;
-            let wide: Vec<bool> = edge.kind.walls().iter().map(|f| r.widens(*f, mid)).collect::<Result<_, _>>()?;
+            // Crossings partition the interval into one-sided pieces, but an isolated
+            // contact may still lie inside one. In particular the midpoint can be the
+            // bend/web tangency: its zero lean does not describe the rest of the rim.
+            // Prefer the clearest lean in the interval; a wholly edge-on wall retains
+            // the near-rim convention. Read exact wall normals, never display normals.
+            let wide: Vec<bool> = edge
+                .kind
+                .walls()
+                .iter()
+                .map(|f| {
+                    let leaning = std::iter::once(mid)
+                        .chain(samples.iter().filter(|(t, _)| *t > a && *t < b).map(|(_, p)| *p))
+                        .map(|p| r.lean(*f, p).ok_or_else(unread))
+                        .collect::<Result<Vec<_>, _>>()?;
+                    Ok(leaning.into_iter().max_by(|a, b| a.abs().total_cmp(&b.abs())).is_some_and(|h| h > EDGE_ON))
+                })
+                .collect::<Result<_, String>>()?;
             if !edge.kind.outline(&wide) {
                 continue;
             }

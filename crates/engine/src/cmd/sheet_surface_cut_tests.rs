@@ -2658,3 +2658,48 @@ fn cuts_reaching_sheet_edge_across_bend_succeed_and_refold() {
         assert!((exact_volume(&s) - v1).abs() < 1e-4 * v1, "after refold: {} vs {v1}", exact_volume(&s));
     }
 }
+
+/// A radius 1 circle at y = 4 touches the bend/web line at y = 5.
+/// Tangency must complete just as the neighbouring crossing and disjoint cuts do.
+#[test]
+fn an_extrude_cut_tangent_to_the_bend_line_completes() {
+    for y in [4.0, 3.99, 4.01] {
+        let mut s = session();
+        let volume = |s: &Session| solidcraft_kernel::measure_mass(&s.model.state().bodies.first().unwrap().body).unwrap().volume;
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [60, 30]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({}));
+        run(&mut s, "sheet.flange", json!({"type": "edge", "edges": [[30, 0, 2]], "height": "20 mm", "angle": "90 deg", "position": "inside"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [30, y], "radius": 1}));
+        run(&mut s, "sketch.finish", json!({}));
+        let before = volume(&s);
+        run(&mut s, "solid.extrude", json!({"distance": "9 mm", "operation": "cut"}));
+        // In the bend's yz section the material is the lower half of the annulus
+        // centred at (5, 5), radii 5 and 2.5; beyond y=5 it is a 2.5 mm web.
+        // Slice the unit cutting cylinder at y + sin(a): width 2 cos(a), dy=cos(a) da.
+        // Simpson quadrature of this exact section avoids the circle's endpoint singularity.
+        let n = 8192;
+        let h = PI / n as f64;
+        let mut integral = 0.0;
+        for i in 0..=n {
+            let a = -PI / 2.0 + i as f64 * h;
+            let d = (y + a.det_sin() - 5.0).min(0.0);
+            let thickness = (25.0 - d * d).sqrt() - (6.25 - d * d).sqrt();
+            let weight = if i == 0 || i == n {
+                1.0
+            } else if i % 2 == 0 {
+                2.0
+            } else {
+                4.0
+            };
+            integral += weight * 2.0 * a.det_cos().det_powi(2) * thickness;
+        }
+        let expected = before - integral * h / 3.0;
+        assert!((volume(&s) - expected).abs() < 1e-5, "y={y}: {} vs {expected}", volume(&s));
+        let measure = run(&mut s, "inspect.measure", json!({}));
+        assert_eq!(measure["bodies"][0]["closed"], json!(true), "{measure}");
+        assert!(s.model.results.iter().all(|r| r.error.is_none()), "y={y}: {:?}", s.model.results);
+    }
+}
