@@ -465,7 +465,10 @@ fn toggle_or_reveal(app: &mut SolveApp, only_show: bool) {
         if let Err(reason) = app.dispatch_panel_layout(action) {
             app.agent_chat.open = was_open;
             let _ = crate::panel_runtime::refresh_production(app);
-            app.set_status(solidcraft_engine::panels::commands::error_text(reason), true);
+            let language = solidcraft_ui_text::Locale::for_language(&app.preferences.language);
+            let subject = crate::panel_runtime::PanelSubject::Panel(tr!(language, "ui.assistant"));
+            let message = crate::panel_runtime::panel_error_message(language, subject, &reason);
+            app.set_localized_status(message, true);
         }
         return;
     }
@@ -831,12 +834,12 @@ fn picture_strip(ui: &mut egui::Ui, n: usize, pictures: &[Picture]) -> Option<us
                     continue;
                 }
             };
-            let size = fit(texture.size_vec2(), vec2(THUMB_MAX.0, THUMB_MAX.1));
+            let size = fit(texture.resolution_vec2(), vec2(THUMB_MAX.0, THUMB_MAX.1));
             let thumb = ui.add(egui::Image::new((texture.id(), size)).corner_radius(t.radius_sm).sense(Sense::click()));
             solidcraft_ui_registry::publish_handle(&format!("agent_chat:picture:{n}:{i}"), thumb.rect.center());
             let hover_max = (ui.ctx().content_rect().size() * 0.5).min(vec2(PREVIEW_MAX.0, PREVIEW_MAX.1));
             let thumb = thumb.on_hover_cursor(egui::CursorIcon::PointingHand).backing_on_hover_ui(|ui| {
-                ui.add(egui::Image::new((texture.id(), fit(texture.size_vec2(), hover_max))).corner_radius(t.radius_sm));
+                ui.add(egui::Image::new((texture.id(), fit(texture.resolution_vec2(), hover_max))).corner_radius(t.radius_sm));
                 if !picture.note.is_empty() {
                     ui.label(&picture.note);
                 }
@@ -886,7 +889,7 @@ fn gallery_window(chat: &mut AgentChat, ctx: &egui::Context) {
         if let Some(picture) = gallery.pictures.get(gallery.at) {
             match picture.texture(ui.ctx()) {
                 Shown::Ready(texture) => {
-                    let resp = ui.add(egui::Image::new((texture.id(), fit(texture.size_vec2(), max))).corner_radius(t.radius_sm));
+                    let resp = ui.add(egui::Image::new((texture.id(), fit(texture.resolution_vec2(), max))).corner_radius(t.radius_sm));
                     solidcraft_ui_registry::publish_rect("agent_chat:gallery_picture", resp.rect);
                 }
                 Shown::Loading => {
@@ -3716,7 +3719,7 @@ fn chip(ui: &mut egui::Ui, thumbs: &mut std::collections::HashMap<u64, egui::Tex
                         let tex = thumbs
                             .entry(f.id)
                             .or_insert_with(|| ui.ctx().load_texture(format!("sc_attach_{}", f.id), (**img).clone(), egui::TextureOptions::LINEAR));
-                        let size = tex.size_vec2();
+                        let size = tex.resolution_vec2();
                         ui.image((tex.id(), size * (22.0 / size.x.max(size.y).max(1.0)))).rect.width()
                     }
                     None if matches!(f.content, attach::Content::Folder { .. }) => {
