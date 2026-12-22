@@ -2859,6 +2859,7 @@ fn quadric_net_piece(
 ///
 /// A cancel.
 fn joined_nets_piece(
+    k: &Kernel,
     over: (Dv, Dv),
     mid: (Dv, Dv),
     dt: Ivl,
@@ -2875,7 +2876,7 @@ fn joined_nets_piece(
     let joined = match rows.get() {
         Some(joined) => joined,
         None => {
-            let Some(joined) = net::joined_rows(a, b, at, tolerance)? else {
+            let Some(joined) = net::joined_rows(k, a, b, at, tolerance)? else {
                 return Ok(None);
             };
             rows.set(Some(joined));
@@ -4679,7 +4680,7 @@ pub fn local_extension_reach_across(
                     };
                     let rows = std::cell::Cell::new(None);
                     let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
-                        joined_nets_piece(over, mid, dt, (&**m, &**n), &rows, tolerance)?
+                        joined_nets_piece(k, over, mid, dt, (&**m, &**n), &rows, tolerance)?
                             .ok_or_else(uncertified)
                     };
                     let pair =

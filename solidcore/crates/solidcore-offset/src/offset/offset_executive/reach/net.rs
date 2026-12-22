@@ -1738,7 +1738,14 @@ impl Net {
 /// # Errors
 ///
 /// A cancel.
-fn rows_coincide(a: &Net, sa: usize, b: &Net, sb: usize, tolerance: f64) -> Result<bool> {
+fn rows_coincide(
+    k: &Kernel,
+    a: &Net,
+    sa: usize,
+    b: &Net,
+    sb: usize,
+    tolerance: f64,
+) -> Result<bool> {
     // the difference of the points and of their rates
     let apart = |s: Ivl, reversed: bool| -> Result<Option<(I3, I3)>> {
         Ok(a.row_at(sa, s, false)?
@@ -1749,6 +1756,7 @@ fn rows_coincide(a: &Net, sa: usize, b: &Net, sb: usize, tolerance: f64) -> Resu
         let mut pieces = vec![(0.0_f64, 1.0_f64)];
         let mut seen = 0_usize;
         while let Some((s0, s1)) = pieces.pop() {
+            k.check_cancelled(super::LOCAL_OP)?;
             seen += 1;
             let m = 0.5 * (s0 + s1);
             let (Some((middle, _)), Some((_, rate))) = (
@@ -1784,14 +1792,20 @@ fn rows_coincide(a: &Net, sa: usize, b: &Net, sb: usize, tolerance: f64) -> Resu
 /// # Errors
 ///
 /// A cancel.
-pub(super) fn joined_rows(a: &Net, b: &Net, p: Vec3, tolerance: f64) -> Result<Option<[usize; 2]>> {
+pub(super) fn joined_rows(
+    k: &Kernel,
+    a: &Net,
+    b: &Net,
+    p: Vec3,
+    tolerance: f64,
+) -> Result<Option<[usize; 2]>> {
     let of_b = b.base_rows_at(p, tolerance)?;
     if of_b.is_empty() {
         return Ok(None);
     }
     for sa in a.base_rows_at(p, tolerance)? {
         for &sb in &of_b {
-            if rows_coincide(a, sa, b, sb, tolerance)? {
+            if rows_coincide(k, a, sa, b, sb, tolerance)? {
                 return Ok(Some([sa, sb]));
             }
         }
@@ -3211,8 +3225,8 @@ mod tests {
         assert_eq!(meets(&moved(&a), &b, 12.0), None);
 
         // the last row of `a` (`UMax`) is the first of `b` (`UMin`), offset alike or not
-        assert_eq!(joined_rows(&a, &b, inside, 1e-6).unwrap(), Some([1, 0]));
-        let rows = joined_rows(&moved(&a), &moved(&b), inside, 1e-6)
+        assert_eq!(joined_rows(&k, &a, &b, inside, 1e-6).unwrap(), Some([1, 0]));
+        let rows = joined_rows(&k, &moved(&a), &moved(&b), inside, 1e-6)
             .unwrap()
             .unwrap();
         assert_eq!(rows, [1, 0]);
@@ -3220,7 +3234,18 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!((apart - 0.5).abs() < 1e-9, "{apart}");
-        assert_eq!(joined_rows(&moved(&a), &b, inside, 1e-6).unwrap(), None);
+        assert_eq!(joined_rows(&k, &moved(&a), &b, inside, 1e-6).unwrap(), None);
+    }
+
+    #[test]
+    fn cancelling_joined_rows_stops_the_boundary_certificate() {
+        use crate::kernel::CancelToken;
+
+        let mut k = Kernel::default();
+        let (a, b) = (net(&k, &strip(-1.0, 0.0)), net(&k, &strip(0.0, 1.0)));
+        k.set_cancel_token(CancelToken::after_polls(1));
+        let error = joined_rows(&k, &a, &b, Vec3::new(10.0, 0.0, 0.0), 1e-6).unwrap_err();
+        assert!(error.is_cancelled(), "{error}");
     }
 
     fn net(k: &Kernel, s: &Surface) -> Net {
