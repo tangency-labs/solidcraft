@@ -1,17 +1,18 @@
 //! The router's control nets ([`solidcraft_kernel_api::ControlNets`]), as
 //! `solidcraft_kernel::nets`: the control net of the B-spline surface a face lies on, for a client
-//! to show, the findings on it for a client's hints, and the edits of nets that keep a body's
-//! topology (a face refitted within a certified bound). The stub build reads no face, so it
-//! refuses them all as a body with no exact faces ([`NetRefused::NoRecord`]).
+//! to show, the findings on it for a client's hints, the edits of nets that keep a body's
+//! topology (a face refitted within a certified bound), and a sheet made on a given net. The stub
+//! build reads no face, so it refuses the reads and edits as a body with no exact faces
+//! ([`NetRefused::NoRecord`]) and makes no sheet ([`NetSheetRefused::Unsupported`]).
 
 #[cfg(feature = "solidcore")]
 use solidcraft_kernel_api::ControlNets;
 use solidcraft_kernel_api::OpKind;
 
 pub use solidcraft_kernel_api::nets::{
-    Continuity, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceEdit, FaceEdited, FaceField, FaceNet, FieldLock, FieldLocks, GapLaw, GapOutlier,
-    GapTrend, KnotCheck, KnotSkip, MAX_NET_POINTS, NearPair, NetCheck, NetDirection, NetEdit, NetEditRefused, NetEdited, NetRefused, NetShape,
-    PointMove, RemovedKnot, RunGap,
+    BoxSide, Continuity, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceEdit, FaceEdited, FaceField, FaceNet, FieldLock, FieldLocks, GapLaw,
+    GapOutlier, GapTrend, KnotCheck, KnotSkip, MAX_NET_LINE_POINTS, MAX_NET_POINTS, NearPair, NetCheck, NetCrease, NetDirection, NetEdit,
+    NetEditRefused, NetEdited, NetInput, NetRefused, NetShape, NetSheet, NetSheetRefused, PointMove, RemovedKnot, RunGap,
 };
 
 use crate::{Which, which};
@@ -90,6 +91,26 @@ pub fn edit_nets(body: &crate::Body, edits: &[FaceEdit], limits: &EditLimits) ->
         Which::Stub => {
             let _ = (body, limits);
             Err(NetEditRefused::Net { face: edits.first().map_or(0, |e| e.face), why: NetRefused::NoRecord })
+        }
+    }
+}
+
+/// A sheet body of one face on the B-spline surface `net` gives, over its whole natural box
+/// ([`ControlNets::sheet_from_net`]), with what the sheet is. The result counts in the Make
+/// family, as the other surfaces made from their definitions do.
+///
+/// # Errors
+/// [`NetSheetRefused`]: a net the kernel does not take, a surface of no area, an internal pole, a
+/// sheet that fails the body check otherwise.
+pub fn sheet_from_net(net: &NetInput) -> Result<(crate::Body, NetSheet), NetSheetRefused> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Make);
+    match which(OpKind::ControlNets) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.sheet_from_net(net),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => {
+            let _ = net;
+            Err(NetSheetRefused::Unsupported)
         }
     }
 }

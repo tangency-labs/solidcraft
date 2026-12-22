@@ -3083,6 +3083,62 @@ fn blend_curve3d_needs_a_3d_sketch_and_two_curve_ends_and_changes_nothing_when_r
     run(&mut s, BLEND, json!({"a": format!("{b}.end"), "b": format!("{a}.start")}));
 }
 
+#[test]
+fn midpoint_3d_points_endpoints_and_planar_operands_follow_the_line() {
+    for endpoint in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane":"XY"}));
+        run(&mut s, "sketch.options", json!({"sketch_3d":true}));
+        let l = run(&mut s, "sketch.line3d", json!({"points":[[2,4,6],[10,12,14]]}))["curves"][0].as_str().unwrap().to_string();
+        run(&mut s, "sketch.constraint.fix", json!({"entity":l}));
+        let q = if endpoint {
+            run(&mut s, "sketch.line3d", json!({"points":[[5,7,9],[20,20,20]]}))["curves"][0].as_str().unwrap().to_string()
+        } else {
+            run(&mut s, "sketch.point3d", json!({"point":[5,7,9]}))["point"].as_str().unwrap().to_string()
+        };
+        let point = if endpoint { format!("{q}.start") } else { q.clone() };
+        run(&mut s, "sketch.constraint.midpoint", json!({"point":point,"line":l}));
+        near(fit(&s, &q, 0), Vec3::new(6.0, 8.0, 10.0));
+        run(&mut s, "sketch.constraint.fix", json!({"entity":format!("{l}.end"),"fixed":false}));
+        run(&mut s, "sketch.move3d", json!({"wire":l,"index":1,"to":[14,16,18]}));
+        near(fit(&s, &q, 0), Vec3::new(8.0, 10.0, 12.0));
+    }
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    run(&mut s, "sketch.options", json!({"sketch_3d":true}));
+    let l = run(&mut s, "sketch.line", json!({"points":[[2,4],[10,12]]}))["curves"][0].as_str().unwrap().to_string();
+    let q = run(&mut s, "sketch.point3d", json!({"point":[5,7,9]}))["point"].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.midpoint", json!({"a":q,"b":l}));
+    near(fit(&s, &q, 0), Vec3::new(6.0, 8.0, 0.0));
+    let w = run(&mut s, "sketch.line3d", json!({"points":[[0,0,3],[12,16,3]]}))["curves"][0].as_str().unwrap().to_string();
+    run(&mut s, "sketch.constraint.midpoint", json!({"a":w,"b":"origin"}));
+    let sk = s.doc.sketch(s.active_sketch.unwrap()).unwrap();
+    let p = sk.point_operand("origin").unwrap();
+    assert!(
+        sk.wire_constraints
+            .iter()
+            .any(|c| matches!(&c.kind, solidcraft_sketch::WireConstraintKind::Midpoint { p: held, line } if *held == p && *line == w))
+    );
+    near((fit(&s, &w, 0) + fit(&s, &w, 1)) * 0.5, Vec3::ZERO);
+}
+
+#[test]
+fn midpoint_3d_rejects_own_end_without_collapsing_the_line() {
+    let mut s = Session::default();
+    sketch_3d_on_xy(&mut s);
+    let line = run(&mut s, "sketch.line3d", json!({"points":[[2,4,6],[10,12,14]]}))["curves"][0].as_str().unwrap().to_string();
+    let doc = s.doc.to_json();
+    let history = (s.undo.len(), s.redo.len());
+    for end in ["start", "end"] {
+        for p in [json!({"point":format!("{line}.{end}"),"line":line}), json!({"a":line,"b":format!("{line}.{end}")})] {
+            let e = s.execute("sketch.constraint.midpoint", &p).unwrap_err().to_string();
+            assert!(e.contains("a line's own end can't be its midpoint"), "{p}: {e}");
+            assert_eq!(s.doc.to_json(), doc, "{p}");
+            assert_eq!((s.undo.len(), s.redo.len()), history, "{p}");
+        }
+    }
+}
+
 /// The issue's planar/3D perpendicular pair retains free translation and rotation.
 #[test]
 fn move_copy_3d_perpendicular_uses_free_directions() {

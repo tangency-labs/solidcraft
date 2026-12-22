@@ -300,7 +300,13 @@ fn deliver_via(
     }
     // The file is saved either way; a program that won't start is reported, not fatal.
     match target.open(path, single_instance) {
-        Ok(()) => say(SlicerDelivery { slicer: Some(target.name.clone()), ..Default::default() }),
+        // Asked for the open window, a slicer whose own one-window setting is off opens each file
+        // in a window of its own: say which setting to turn on.
+        Ok(()) => say(SlicerDelivery {
+            slicer: Some(target.name.clone()),
+            one_window_setting: single_instance.then(|| target.one_window_off()).flatten().map(String::from),
+            ..Default::default()
+        }),
         Err(e) => say(SlicerDelivery { slicer_error: Some(e), ..Default::default() }),
     };
 }
