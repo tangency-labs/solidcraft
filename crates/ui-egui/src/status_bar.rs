@@ -148,7 +148,7 @@ pub(crate) fn selection_summary(app: &SolveApp) -> Option<String> {
             Sel::Plane { .. } => ("plane", None),
             Sel::Axis { .. } => ("axis", None),
             Sel::ConstructionPoint { .. } | Sel::PointCloudPoint { .. } => ("point", None),
-            Sel::Drawing { .. } => ("object", None),
+            Sel::Drawing { .. } | Sel::JointOrigin { .. } => ("object", None),
         };
         if let Some((_, count, common)) = groups.iter_mut().find(|g| g.0 == kind) {
             *count += 1;
