@@ -552,6 +552,11 @@ impl Reader<'_> {
         Some(n.dot(self.slab.depth(p)?.deeper))
     }
 
+    /// Whether wall `f` widens the hole at its point `p`; edge-on it does not.
+    fn widens(&self, f: usize, p: Vec3) -> Result<bool, String> {
+        self.lean(f, p).map(|h| h > EDGE_ON).ok_or_else(|| format!("a wall of the cut on {} can't be read", self.name))
+    }
+
     /// Where wall `f`'s leaning changes along `curve` between parameters `a`, where it widens
     /// the hole as `wa` says, and `b`.
     fn corner(&self, curve: &RecordCurve, f: usize, (mut a, wa): (f64, bool), mut b: f64) -> Result<f64, String> {
