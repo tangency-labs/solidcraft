@@ -1513,7 +1513,7 @@ fn the_patterned_copies_of_a_reduced_round_saved_by_0_69_0_keep_its_size() {
 /// `reduced-prism-*-0.69.0.sc`, saved by SolidCraft 0.69.0: a prism of n sides, its corners on a
 /// circle of radius R, 31 high, its uprights rounded with fit reduce (a hexagon on 10 asked 9 and
 /// got 8.66, a pentagon on 7.7 asked 6.3 and got 6.229), then its top moved out 1. This version
-/// builds what was asked, and the pentagon's last step fails on that. Opened, the design is live
+/// builds what was asked. Opened, the design is live
 /// (no saved body stands in for it) and has the saved size; a taller prism has other edges and
 /// faces, so its round is worked out again, and says so; undone, it has the saved size again. The
 /// section is n R^2 sin(2 pi / n) / 2 - r^2 (n tan(pi / n) - pi).

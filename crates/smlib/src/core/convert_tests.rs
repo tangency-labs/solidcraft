@@ -649,6 +649,7 @@ fn an_offset_face_is_written_within_the_tolerance_its_record_states() {
         ],
         1,
         false,
+        Default::default(),
     )
     .unwrap();
     let fin = super::offset::thicken(&sheet, 1.2, true).unwrap();

@@ -24,8 +24,7 @@
 )] // test (the turn's cos and sin)
 use solidcore::math::det;
 
-#[path = "../../solidcore/tests/support/solidcraft_fixes.rs"]
-mod solidcraft_fixes;
+use super::solidcraft_fixes;
 
 use std::fmt::Write as _;
 use std::io::Read as _;

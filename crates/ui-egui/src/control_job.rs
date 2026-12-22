@@ -1561,7 +1561,9 @@ fn batch_runs(p: &Value) -> Vec<Option<(String, Value)>> {
             solidcraft_engine::batch_params::BatchRun::Step(i) => {
                 let step = steps.get(i)?;
                 let command = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str)?;
-                Some((command.to_string(), step.get("params").cloned().filter(|v| !v.is_null()).unwrap_or(json!({}))))
+                // A script's step as the script runs it (`timeline.add` with the script's format, #34235).
+                let params = solidcraft_engine::script_step_params(p, step).ok().filter(|v| !v.is_null()).unwrap_or(json!({}));
+                Some((command.to_string(), params))
             }
             solidcraft_engine::batch_params::BatchRun::Params { changes, .. } => {
                 Some(("parameters.change".to_string(), solidcraft_engine::batch_params::combined_params(&changes)))

@@ -1052,6 +1052,60 @@ fn rib_symmetric_grows_to_both_sides_of_its_curves() {
     }
 }
 
+/// A floor and a wall, and a slanted line above them run on to both (#32930). The line's other
+/// side faces no body, so a symmetric rib grows toward the floor and the wall alone: it is the
+/// one-sided rib, face for face. It had a point of its outline for every sample along the line
+/// instead of the line, and the wall's free side came out as 152 sliver faces (162 faces, 480
+/// edges).
+fn rib_over_a_floor_and_a_wall(symmetric: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "YZ"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 3], [0, 3]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "40", "operation": "new", "sketch": 1, "profiles": [0]}));
+    run(&mut s, "solid.box", json!({"length": 3, "width": 40, "height": 35, "corner": [0, 0, 0], "operation": "join"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 20, "name": "R"}));
+    run(&mut s, "sketch.line", json!({"points": [[5, -25], [30, -5]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.rib", json!({"sketch": "R", "curves": ["l1"], "thickness": "1", "extend": true, "symmetric": symmetric}));
+    s
+}
+
+/// The one body's kernel face and edge counts.
+fn kernel_counts(s: &mut Session) -> (u64, u64) {
+    let m = measure(s);
+    let kernel = &m["bodies"][0]["kernel"];
+    (kernel["faces"].as_u64().unwrap(), kernel["edges"].as_u64().unwrap())
+}
+
+#[test]
+fn rib_symmetric_with_one_open_side_is_the_one_sided_wall() {
+    let mut one = rib_over_a_floor_and_a_wall(false);
+    let mut both = rib_over_a_floor_and_a_wall(true);
+    assert_eq!(kernel_counts(&mut one), (11, 27));
+    assert_eq!(kernel_counts(&mut both), (11, 27));
+    assert!(rel(volume(&mut both), volume(&mut one)) < 1e-12, "{} against {}", volume(&mut both), volume(&mut one));
+    // The option is saved and the reloaded rib is the same.
+    let mut again = Session::new(solidcraft_doc::Document::from_json(&both.doc.to_json()).unwrap());
+    assert_eq!(kernel_counts(&mut again), (11, 27));
+}
+
+/// `rib-symmetric-open-side-0.64.0.sc` was saved by the SolidCraft 0.64.0 release CLI from the
+/// symmetric rib above, its wall's free side 152 sliver faces (#32930). Opened now, the rebuild
+/// says the body came out differently and keeps it as saved; Undo shows it rebuilt, one wall.
+#[test]
+fn a_symmetric_rib_saved_by_0_64_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/rib-symmetric-open-side-0.64.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Default::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(kernel_counts(&mut opened), (162, 480), "shown as 0.64.0 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert_eq!(kernel_counts(&mut opened), (162, 480), "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert_eq!(kernel_counts(&mut opened), (11, 27));
+}
+
 #[test]
 fn rib_along_the_sketch_normal_reaches_the_body() {
     // A 20 x 20 x 10 box; a line along X on a sketch 10 in front of it (y = -10), whose plane
@@ -8982,6 +9036,118 @@ fn a_loft_connector_turns_the_square_to_circle_walls_and_none_change_nothing() {
         assert!(twisted.2.is_empty(), "{cmd}: {:?}", twisted.2);
         assert!((twisted.0 - plain.0).abs() > 1e-3 * plain.0, "{cmd}: {} vs {}", twisted.0, plain.0);
     }
+}
+
+#[cfg(feature = "solidcore")]
+/// One of the four ruled patches of an oloid (#30146): R = 30, circle 1 about (-R/2, 0, 0) in the
+/// XZ plane, circle 2 about (R/2, 0, 0) in the XY plane. The patch is ruled between the arc of
+/// circle 1 from t = 60 to 180 degrees and the arc of circle 2 from s = 0 to 120 degrees; its
+/// rulings pair t and s with cos t = cos s / (1 + cos s). At both ends the ruling is tangent to
+/// one of the arcs (at t = 60 to circle 1, at s = 120 to circle 2), so each end corner of the
+/// patch has its two directions parallel. The loft is asked with no connectors and with seven
+/// connectors on exact rulings (s every 15 degrees); both must give one valid sheet.
+#[test]
+fn an_oloid_patch_ruled_between_two_arcs_with_tangent_end_rulings_builds() {
+    let r = 30.0_f64;
+    let deg = std::f64::consts::PI / 180.0;
+    let on = |a: f64| [r * (a * deg).det_cos(), r * (a * deg).det_sin()];
+    let t_of = |s: f64| {
+        let c = (s * deg).det_cos();
+        (c / (1.0 + c)).det_acos() / deg
+    };
+    let connectors: Vec<Value> = (1..8)
+        .map(|i| {
+            let s = 15.0 * f64::from(i);
+            json!([{"curve": "a1", "at": (t_of(s) - 60.0) / 120.0}, {"curve": "a1", "at": s / 120.0}])
+        })
+        .collect();
+    let mut refused = Vec::new();
+    for given in [json!([]), Value::Array(connectors)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [-r / 2.0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "C1"}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": on(60.0), "end": on(180.0)}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [r / 2.0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "C2"}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": on(0.0), "end": on(120.0)}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut p = json!({"sections": [{"sketch": "C1", "curves": ["a1"]}, {"sketch": "C2", "curves": ["a1"]}], "body_name": "Patch"});
+        if given.as_array().is_some_and(|c| !c.is_empty()) {
+            p["connectors"] = given.clone();
+        }
+        if let Err(e) = s.execute("surface.loft", &p) {
+            refused.push(format!("{} connectors: {e}", given.as_array().map_or(0, Vec::len)));
+        }
+    }
+    assert!(refused.is_empty(), "{}", refused.join("\n"));
+}
+
+/// Saved by the 0.69.0 CLI with --allow-errors after Surface Loft failed with FlatCorner
+/// (#30146). With no connectors the two 120-degree arcs are paired at equal angles from
+/// their starts. This gives one face, unlike the multiple faces of the connected loft below.
+/// In units of R, A(s) = (cos(t) - 1/2, 0, sin(t)), B(s) = (cos(s) + 1/2, sin(s), 0),
+/// t = s + pi/3. For P = (1-u)A + uB, integrating |(B-A) x dP/ds| over 0 <= u <= 1,
+/// 0 <= s <= 2pi/3 gives 2745.06 mm² at R = 30 mm (midpoint rule, 500 by 500).
+#[cfg(feature = "solidcore")]
+#[test]
+fn opening_the_oloid_patch_refused_by_0_69_0_builds_one_sheet() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/oloid-patch-0.69.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    for result in &s.model.results {
+        assert!(result.error.is_none(), "{:?}", result.error);
+    }
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let patch = state.body("Patch").unwrap();
+    assert!(patch.is_surface() && !patch.is_closed_sheet());
+    assert_eq!(patch.body.face_count(), 1);
+    assert_eq!(patch.body.unmeshed_faces(), 0);
+    let area = solidcraft_kernel::measure(&patch.body).unwrap().area;
+    let expected = 2745.06;
+    assert!((area - expected).abs() < 1e-3 * expected, "area {area} vs {expected}");
+}
+
+/// The whole oloid of #30146 (R = 30): its patch lofted between the two arcs with connectors on
+/// exact rulings, mirrored across XZ and XY, and the four stitched. The result is one closed
+/// solid with the oloid's volume, 3.0524184684 R^3 (Dirnböck and Stachel), and area, 4 pi R^2.
+/// The loft pairs the arcs linearly between connectors, so its rulings there are near the exact
+/// ones; with a connector every 5 degrees of s (and two more where t runs fast, near s = 120)
+/// the volume and area are within 0.1 % of the oloid's.
+#[cfg(feature = "solidcore")]
+#[test]
+fn an_oloid_lofted_mirrored_and_stitched_is_one_closed_solid_of_its_volume() {
+    let r = 30.0_f64;
+    let deg = std::f64::consts::PI / 180.0;
+    let on = |a: f64| [r * (a * deg).det_cos(), r * (a * deg).det_sin()];
+    let t_of = |s: f64| {
+        let c = (s * deg).det_cos();
+        (c / (1.0 + c)).det_acos() / deg
+    };
+    let mut at: Vec<f64> = (1..24).map(|i| 5.0 * f64::from(i)).collect();
+    at.extend([117.5, 119.0]);
+    let connectors: Vec<Value> =
+        at.iter().map(|&s| json!([{"curve": "a1", "at": (t_of(s) - 60.0) / 120.0}, {"curve": "a1", "at": s / 120.0}])).collect();
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [-r / 2.0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "C1"}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": on(60.0), "end": on(180.0)}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [r / 2.0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "C2"}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": on(0.0), "end": on(120.0)}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "surface.loft",
+        json!({"sections": [{"sketch": "C1", "curves": ["a1"]}, {"sketch": "C2", "curves": ["a1"]}], "connectors": connectors, "body_name": "P"}),
+    );
+    run(&mut s, "solid.mirror", json!({"bodies": ["P"], "plane": "XZ", "body_names": ["Q"]}));
+    run(&mut s, "solid.mirror", json!({"bodies": ["P", "Q"], "plane": "XY", "body_names": ["R", "S"]}));
+    run(&mut s, "surface.stitch", json!({"bodies": ["P", "Q", "R", "S"], "body_name": "Oloid"}));
+    let m = solidcraft_kernel::measure(&s.model.state().body("Oloid").unwrap().body).unwrap();
+    assert_eq!(m.shells, 1);
+    let volume = 3.052_418_468_4 * r * r * r;
+    let area = 4.0 * std::f64::consts::PI * r * r;
+    assert!((m.volume - volume).abs() < 1e-3 * volume, "volume {} vs {volume}", m.volume);
+    assert!((m.area - area).abs() < 1e-3 * area, "area {} vs {area}", m.area);
 }
 
 #[cfg(feature = "solidcore")]
