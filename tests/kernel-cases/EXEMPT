@@ -765,7 +765,7 @@ sketch.toggle_diameter            2D sketch only (the sketch solver and engine t
 sketch.toggle_driven              2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.transform                  2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.trim                       2D sketch only (the sketch solver and engine tests); no kernel operation
-sketch.trim.construction          2D sketch only (the sketch solver and engine tests); no kernel operation
+sketch.trim.construction          2D sketch only, no kernel operation. Shared input keys checked by schemas_and_the_key_check_agree in crates/engine/tests/unit/schema/sketch_modify_tests.rs. See PR 34144 for desktop click and drag checks.
 sketch.trim.path                  2D sketch only (the sketch solver and engine tests); no kernel operation
 sketch.unlink_curve_group         2D sketch only (crates/engine/src/cmd/sketch_constraints_tests.rs: unlink_curve_group_removes_one_curve_and_relinks_the_rest); no kernel operation
 sketch.update_references          projection links: engine tests in crates/engine/src/cmd/sketch_link_manage_tests.rs
