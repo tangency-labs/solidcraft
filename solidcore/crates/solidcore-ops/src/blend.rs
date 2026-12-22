@@ -3891,6 +3891,43 @@ fn blend_impl_in(
             Ok(None) | Err(_) => {}
         }
     }
+    // (not upstream) a lone chamfer wider than a face beside its edge whose far edge is concave
+    // (a low step's top edge), asked to keep edges: it runs from its distance on the wider face
+    // to that far edge, before the executives carry the narrow face on under it (#27668's
+    // shelf, which a chamfer rolled past keeps)
+    if kind == Blend::Chamfer
+        && edges.len() == 1
+        && options.edge_overflow == EdgeOverflow::KeepEdges
+        && in_turn == InTurn::No
+        && setbacks.is_empty()
+        && corners == Corners::Filled
+    {
+        match crate::attempts::run_opt("ops.blend.chamfer_keeping_far_edge", || {
+            blend_running_out(
+                body,
+                order,
+                kind,
+                edges,
+                &each,
+                options.contract,
+                options.judge,
+                RunOutPlan::PastNarrowSide { keep_edges: true },
+            )
+        }) {
+            Ok(Some(made)) => {
+                EDGES_KEPT.with(|n| n.set(n.get().wrapping_add(1)));
+                return Ok(Blended {
+                    dropped: vec![false; edges.len()],
+                    holes: Vec::new(),
+                    made,
+                });
+            }
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => {
+                return Err(e)
+            }
+            Ok(None) | Err(_) => {}
+        }
+    }
     // (not upstream) a convex chain of straight edges between flat faces whose mitred bands
     // swallow a short edge of it: the corners of a chain do not build the neighbours' bands
     // meeting across it, so the chain's prisms are cut together first ([`blend_running_out`])
@@ -7760,10 +7797,9 @@ fn blend_running_out(
             RunOutPlan::PastNarrowEnds => plan_past_narrow_ends(k, b, &picked, kind, each)?,
             RunOutPlan::PastSwallowedEdges => plan_past_swallowed_edges(k, b, &picked, kind, each)?,
             RunOutPlan::Refused => plan(k, b, &picked, kind, each)?,
-            RunOutPlan::PastNarrowSide { keep_edges } => match kind {
-                RunOutKind::Round => plan_past_narrow_side(k, b, &picked, each, keep_edges)?,
-                RunOutKind::Chamfer => None,
-            },
+            RunOutPlan::PastNarrowSide { keep_edges } => {
+                plan_past_narrow_side(k, b, &picked, kind, each, keep_edges)?
+            }
         };
         let Some(plans) = planned else {
             return Ok(Ok(None));

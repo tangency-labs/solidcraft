@@ -166,7 +166,9 @@ pub enum LinkSource {
     /// along the normal of the sketch that holds the link, or along the normal of the curve's
     /// own sketch (`direction`, #6994). With `past_edge`, a curve that runs past the face's edge
     /// goes on along the face's surface continued until the curve ends (#34823); without, it
-    /// stops at the edge.
+    /// stops at the edge. `whole`: a curve that runs on round the face is kept or left out whole,
+    /// not cut to the side the projection meets first (a design saved by 0.69.0 or before, whose
+    /// line across a whole cylinder is a closed ring and stays one); `past_edge` goes before it.
     OnSurface {
         sketch: u64,
         curve: String,
@@ -176,6 +178,8 @@ pub enum LinkSource {
         direction: SurfaceDirection,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         past_edge: bool,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        whole: bool,
     },
     /// Where two bodies or faces (`Body` / `Face` sources) meet: 3D curves.
     Intersection { a: Box<LinkSource>, b: Box<LinkSource> },

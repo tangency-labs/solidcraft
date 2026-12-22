@@ -2352,11 +2352,20 @@ fn a_circle_over_a_round_wall_s_edge_goes_on_right_round() {
             assert_eq!(near.len(), 1, "{what}: {pieces:?}");
             let mut z = [f64::INFINITY, f64::NEG_INFINITY];
             let mut far_x = f64::NEG_INFINITY;
-            let Curve::Nurbs { knots, .. } = near[0] else {
+            let Curve::Nurbs { knots, points, .. } = near[0] else {
                 panic!("expected a NURBS curve, got {:?}", near[0])
             };
             let (from, to) = (knots[0], knots[knots.len() - 1]);
-            let read = solidcore_ops::eval_curve::ExactCurve::read(near[0]).unwrap();
+            let read = solidcore_ops::eval_curve::ExactCurve::read(
+                &solidcore_record::brep::Curve::RationalSpline {
+                    knots: knots.clone(),
+                    homogeneous: points
+                        .iter()
+                        .map(|p| [p[0] * p[3], p[1] * p[3], p[2] * p[3], p[3]])
+                        .collect(),
+                },
+            )
+            .unwrap();
             for i in 0..=400 {
                 let p = read
                     .point(from + (to - from) * f64::from(i) / 400.0)
