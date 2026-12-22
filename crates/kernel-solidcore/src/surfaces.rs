@@ -1323,7 +1323,7 @@ pub(crate) fn faces_taken_away(body: &Body, faces: &[usize]) -> Result<Body> {
     let r = body.kernel_record();
     let left: Vec<(usize, bool)> = (0..r.faces.len()).filter(|f| !faces.contains(f)).map(|f| (f, false)).collect();
     if left.is_empty() {
-        return Err(invalid("that would delete every face of the body"));
+        return Err(invalid("that would delete every face of the body: to remove the body, select the body itself (not its faces) and delete it"));
     }
     taken(body, r, &left)
 }
@@ -1399,6 +1399,8 @@ fn without_t_junctions_noted(c: Canonical, offsets: &Offsets, tol: f64) -> Resul
         // distance to every sample. Retain the same narrow tests and order.
         let envelope =
             (!samples.is_empty() && samples.iter().all(|p| p.is_finite())).then(|| samples.iter().copied().collect::<solidcraft_geom::Aabb3>());
+        // Each vertex found on the edge: the search's parameter and the knot it is snapped to.
+        let mut found: Vec<(f64, f64)> = Vec::new();
         for (v, kv) in input_of_vertex.iter().enumerate() {
             let Some(p) = point(index(v)?) else { continue };
             if kv == ke
@@ -1409,11 +1411,14 @@ fn without_t_junctions_noted(c: Canonical, offsets: &Offsets, tol: f64) -> Resul
                 continue;
             }
             if let Some(t) = nearest_parameter(&curve, edge.interval, p).filter(|(_, d)| *d <= tol).map(|(t, _)| t) {
-                splits.push((index(e)?, t));
+                found.push((t, on_own_knot(edge, &curve, t, p, tol)));
                 if let Some(x) = r.vertices.get(v) {
                     noted.push((e, x.point));
                 }
             }
+        }
+        for t in cut_parameters(&found) {
+            splits.push((index(e)?, t));
         }
     }
     if splits.is_empty() {
@@ -1426,6 +1431,40 @@ fn without_t_junctions_noted(c: Canonical, offsets: &Offsets, tol: f64) -> Resul
     let edges =
         split.edges.iter().map(|e| c.edges.get(*e as usize).copied().ok_or_else(|| failed("stitch: an edge reference"))).collect::<Result<_>>()?;
     Ok((Canonical { brep: split.brep, faces, edges }, noted))
+}
+
+/// The parameters to cut one edge at, from each vertex found on it: the search's parameter and
+/// the knot [`on_own_knot`] snapped it to. Two vertices apart near one knot would both snap to
+/// it and be cut as one: each keeps its own parameter then, so both junctions are cut; a lone
+/// vertex at a knot snaps to it.
+fn cut_parameters(found: &[(f64, f64)]) -> Vec<f64> {
+    found
+        .iter()
+        .map(|&(t, snapped)| {
+            let shared = snapped != t && found.iter().any(|&(u, s)| s == snapped && u != t);
+            if shared { t } else { snapped }
+        })
+        .collect()
+}
+
+/// `t`, the parameter the search found for `p` on `edge`, as the curve's own knot when one is
+/// as near `p` (within `tol`) and next to `t`: a vertex placed on a knot (a fill's side ending
+/// there) splits the edge exactly there, not a search's rounding off it, which SMLib took for
+/// a curve of unclamped ends (#27981).
+fn on_own_knot(edge: &b::Edge, curve: &ExactCurve, t: f64, p: Vec3, tol: f64) -> f64 {
+    let knots = match edge.parameters() {
+        b::Curve::Spline { knots, .. } | b::Curve::RationalSpline { knots, .. } => knots.as_slice(),
+        _ => return t,
+    };
+    let [a, z] = edge.interval;
+    let near = 1e-6 * (z - a).abs();
+    knots
+        .iter()
+        .copied()
+        .filter(|k| *k > a && *k < z && (k - t).abs() <= near)
+        .min_by(|x, y| (x - t).abs().total_cmp(&(y - t).abs()))
+        .filter(|k| curve.point(*k).is_some_and(|q| q.dist(p) <= tol))
+        .unwrap_or(t)
 }
 
 /// Samples along an edge for finding the points of it near a vertex.
@@ -4404,6 +4443,18 @@ mod tests {
             faces: None,
         };
         assert_eq!(api, pinned);
+    }
+
+    /// A T-junction vertex at an edge's knot cuts the edge exactly at the knot; two vertices
+    /// apart that both snap to one knot keep their own parameters, so the edge is cut twice and
+    /// both sheets sew there, not once with one junction left open (#27981).
+    #[test]
+    fn t_junctions_snap_to_a_knot_only_when_alone_there() {
+        assert_eq!(cut_parameters(&[(0.4999999, 0.5)]), vec![0.5]);
+        assert_eq!(cut_parameters(&[(0.25, 0.25), (0.4999999, 0.5)]), vec![0.25, 0.5]);
+        assert_eq!(cut_parameters(&[(0.4999999, 0.5), (0.5000001, 0.5)]), vec![0.4999999, 0.5000001]);
+        // A vertex exactly on the knot keeps it, beside another snapped there.
+        assert_eq!(cut_parameters(&[(0.5, 0.5), (0.5000001, 0.5)]), vec![0.5, 0.5000001]);
     }
 
     /// Morph's kernel call runs under `Contract::Closed`: the result is tested by topology alone
