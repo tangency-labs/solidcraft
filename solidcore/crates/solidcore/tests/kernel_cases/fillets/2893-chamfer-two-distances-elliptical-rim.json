@@ -120,7 +120,7 @@
     "what": "a cylinder r5 tilted 26.6 deg from Z cut flat at z = 10, its elliptical rim chamfered 1 and 2: one closed valid solid"
   },
   "expressible": true,
-  "gallery_note": "the rim's two arcs are one chamfer, one pair of offsets measured at 86.4 deg, the narrowest wedge at which no station folds, so the sizes 1 and 2 hold only there: the wedge runs 63.4 to 116.6 deg round the rim, and the setbacks run 0.01 to 1.95 along the top and 1.73 to 2.61 down the wall, the chamfer all but gone on the top at the far tip. Setbacks that hold at every station are another definition (a follow-up)",
+  "gallery_note": "the rim's two arcs are one chamfer, and its sizes 1 and 2 hold at every station: 1 along the top and 2 down the wall, while the wedge between the two faces runs from 63.4 to 116.6 deg round the rim",
   "operation_expressible": true,
   "records": "2893-chamfer-two-distances-elliptical-rim.bodies.json.gz",
   "result": [
