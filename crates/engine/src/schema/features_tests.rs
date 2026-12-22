@@ -289,6 +289,7 @@ fn schemas_and_the_key_check_agree() {
             "body",
             "body_name",
             "body_names",
+            "continuity",
             "corner",
             "distance",
             "distance2",
