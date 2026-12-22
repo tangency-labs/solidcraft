@@ -229,6 +229,9 @@ pub mod record;
 mod record_eval_tests;
 pub mod record_geometry;
 mod repair;
+mod seam_ends;
+#[cfg(test)]
+mod seam_ends_tests;
 #[cfg(test)]
 mod seam_faces_tests;
 pub mod services;
@@ -498,7 +501,6 @@ pub use helix::HELIX_CURVE_MAX_TURNS;
 pub use helix::MAX_HELIX_TURNS;
 pub use helix::helix_curve;
 pub use helix::require_unfolded_screw_section;
-pub use helix::sweep_helix_mesh;
 pub use iges_in::MAX_IGES_BYTES;
 pub use iges_in::iges_import;
 pub use iges_in::iges_native_system;
@@ -676,6 +678,7 @@ pub use solidcraft_smlib::write_kernel_profiles;
 
 pub use kernel_case::traced_case;
 pub use rigor::with_rigor;
+pub use seam_ends::{SeamEndsSetApart, seam_ends_rejoined, seam_ends_set_apart};
 pub use solidcraft_kernel_api::OffsetCorners;
 pub use solidcraft_kernel_api::OffsetKeptApart;
 pub use solidcraft_kernel_api::OffsetRecord;
@@ -743,8 +746,10 @@ pub use step_in::set_import_store;
 pub use step_in::step_cache_alive;
 pub use step_in::step_import;
 pub use step_in::step_import_selection_shared;
+pub use step_in::step_import_selection_shared_mode;
 pub use step_in::step_import_shared;
 pub use step_in::step_import_shared_with_workers;
+pub use step_in::step_import_shared_with_workers_mode;
 pub use step_in::step_import_unchecked;
 pub use step_in::step_orientation_errors;
 pub use step_in::step_read_pmi;
@@ -962,7 +967,8 @@ pub(crate) fn call_error(error: &solidcraft_smlib::Error) -> solidcraft_kernel_a
         SmError::Refused(refusal) | SmError::RefusedWithDiagnostic { refusal, .. } => offset_cause(refusal),
         _ => None,
     };
-    solidcraft_kernel_api::CallError { words: error.to_string(), status, offset }
+    // The face is the adapter's to name, in the record's numbering ([`crate::offset_backend`]).
+    solidcraft_kernel_api::CallError { words: error.to_string(), status, offset, face: None }
 }
 
 /// The interface's cause of solidcore's refusal to move faces, for those it names.

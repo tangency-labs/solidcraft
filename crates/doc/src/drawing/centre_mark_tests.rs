@@ -57,6 +57,7 @@ fn with_symbols_and_centres() -> (Drawing, [u64; 3]) {
             centre: true,
             end_of_first: None,
             extreme: None,
+            extreme_along: None,
             path: vec![7],
         })
     };
@@ -189,6 +190,7 @@ fn centre_line_records_round_trip_and_follow_sheet_lifecycle() {
             centre: true,
             end_of_first: None,
             extreme: None,
+            extreme_along: None,
             path: vec![7],
         })
     };
