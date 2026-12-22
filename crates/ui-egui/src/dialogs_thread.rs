@@ -1222,7 +1222,9 @@ pub(crate) fn rows(
     let mut options = vec![Field::toggle("modeled", "Modeled", modeled).with_help(tr!("thread.modeled_tip"))];
     if !custom {
         options.push(
-            Field::toggle("automatic", "Automatic size", &mut automatic).enabled(!designation.trim().is_empty()).with_help(tr!("thread.automatic_tip")),
+            Field::toggle("automatic", "Automatic size", &mut automatic)
+                .enabled(!designation.trim().is_empty())
+                .with_help(tr!("thread.automatic_tip")),
         );
     }
     render(host, [Field::section("thread_options", "Options", true, options)]);
