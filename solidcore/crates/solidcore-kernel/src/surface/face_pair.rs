@@ -4,19 +4,22 @@
 //!
 //! A face's plane is given as a point on it and its outward unit normal, as the face's side of
 //! its shell has it. Two planes face each other across material when their outward normals run
-//! opposite ways (within the kernel's angular tolerance, [`Tolerances::ang_tol_rad`]) and each
-//! lies behind the other: the material is between them, so the outward normals point away from
+//! opposite ways and each lies behind the other: the material is between them, so the outward normals point away from
 //! each other. Planes whose outward normals point toward each other bound air, not a wall, and
 //! two planes at the same place bound nothing between them: neither pairs.
 //!
-//! The thickness is measured along the first plane's normal from its point to where that line
-//! meets the second plane (so any point of the second plane gives it), and the plane halfway
-//! is parallel to it. That is exact when the planes are parallel and stands within the angular
-//! tolerance's error otherwise; a pair tilted past the tolerance (a drafted wall) is not paired
-//! here: [`drafted_planes`] gives its bisector.
+//! The two planes count as parallel when the lean between them moves the far end of the wall by
+//! no more than the kernel's zone tolerance ([`Tolerances::zone_tol_3d`]) over `reach`, how far
+//! the faces' points lie from the planes' points ([`leans_within`]), never within a fixed angle:
+//! half a degree is 8.7 mm on a wall 1 m tall, and a mid-sheet taken parallel to one side of
+//! such a wall would stand that far off its middle at the top. The thickness is measured along
+//! the first plane's normal from its point to where that line meets the second plane (so any
+//! point of the second plane gives it), and the plane halfway is parallel to it: within the zone
+//! tolerance of the true middle all over the reach. A pair that leans more (a drafted wall, by
+//! however little) is not paired here: [`drafted_planes`] gives its exact bisector.
 //!
-//! Drafted planes: two planes whose outward normals point apart but are tilted past the angular
-//! tolerance (a moulded or cast wall, its sides drafted). The plane halfway between them is their
+//! Drafted planes: two planes whose outward normals point apart but lean past that over the reach
+//! (a moulded or cast wall, its sides drafted). The plane halfway between them is their
 //! bisector: the points as far behind one as behind the other, through the line the two planes
 //! meet in. With `da` and `db` how far a point stands in front of each plane (negative behind
 //! it), the bisector is `da = db`, the plane with normal `ua - ub` (the two unit outward normals),
@@ -28,9 +31,11 @@
 //!
 //! Not upstream: no counterpart in SMLib. Deviations: none. No recursion.
 //!
-//! [`Tolerances::ang_tol_rad`]: crate::kernel::Tolerances::ang_tol_rad
+//! [`Tolerances::zone_tol_3d`]: crate::kernel::Tolerances::zone_tol_3d
+//! [`leans_within`]: crate::geom::tol::leans_within
 
 use crate::error::{Result, SolidError};
+use crate::geom::tol::leans_within;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::det;
@@ -62,18 +67,44 @@ fn finite(v: Vec3) -> bool {
     v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
 }
 
-/// Whether `a` and `b` face each other across material, and if so across how much.
-///
-/// `Ok(None)` is an answer, not a failure: the planes are not opposite within the angular
-/// tolerance, or bound air, or are no farther apart than the zone tolerance.
+/// How far the points of two faces lie from `a`'s plane point, the reach over which the lean
+/// between their planes is judged: `reach[0]` from `a.point`, and `reach[1]` from `b.point`
+/// carried to `a.point` by the distance between the two points.
 ///
 /// # Errors
-/// [`SolidError::InvalidInput`] for a point or normal that is not finite, or a normal of zero
-/// length.
+/// [`SolidError::InvalidInput`] for a reach that is negative or not a number.
+fn pair_reach(
+    op: &'static str,
+    a: &OutwardPlane,
+    b: &OutwardPlane,
+    reach: [f64; 2],
+) -> Result<f64> {
+    if reach.iter().any(|r| r.is_nan() || *r < 0.0) {
+        return Err(SolidError::InvalidInput {
+            operation: op,
+            reason: "a face's reach must be a number and not negative",
+        });
+    }
+    Ok(reach[0].max((b.point - a.point).length() + reach[1]))
+}
+
+/// Whether `a` and `b` face each other across material, and if so across how much.
+///
+/// `reach` is how far each face's points lie from its own plane's point (`a`'s, then `b`'s): the
+/// planes count as opposite when the lean between them stays within the zone tolerance over the
+/// farthest of those points from `a`'s ([`pair_reach`], [`leans_within`]).
+///
+/// `Ok(None)` is an answer, not a failure: the planes are not opposite within that, or bound air,
+/// or are no farther apart than the zone tolerance.
+///
+/// # Errors
+/// [`SolidError::InvalidInput`] for a point or normal that is not finite, a normal of zero
+/// length, or a reach that is negative or not a number.
 pub fn facing_planes(
     kernel: &Kernel,
     a: &OutwardPlane,
     b: &OutwardPlane,
+    reach: [f64; 2],
 ) -> Result<Option<FacingPlanes>> {
     if !(finite(a.point) && finite(b.point) && finite(a.outward) && finite(b.outward)) {
         return Err(SolidError::InvalidInput {
@@ -82,17 +113,21 @@ pub fn facing_planes(
         });
     }
     let (ua, ub) = (a.outward.unitize()?, b.outward.unitize()?);
-    // Opposite normals: pointing apart, and the sine of the angle between them within tolerance.
+    // Opposite normals: pointing apart, and leaning apart by less than the zone tolerance over
+    // the faces' reach.
     let tol = kernel.tolerances;
-    if ua.dot(ub) >= 0.0 || ua.cross(ub).length() > det::sin(tol.ang_tol_rad()) {
+    let reach = pair_reach(OP, a, b, reach)?;
+    if ua.dot(ub) >= 0.0 || !leans_within(ua.cross(ub).length(), reach, tol.zone_tol_3d) {
         return Ok(None);
     }
     // How far behind `a.point`, along `ua`, the normal line through it meets `b`'s plane:
     // `(a.point - t ua - b.point) . ub = 0` gives `t = (a.point - b.point) . ub / (ua . ub)`,
     // whichever point represents `b`. Positive when `b` lies behind `a`: the material is between
-    // them. `ua . ub` is below `-cos(ang_tol)` here, so the division is safe.
+    // them. `ua . ub` is below `-cos(asin(zone / reach))` here (at most -cos 90 degrees, for a
+    // reach under the zone tolerance, where the line meets `b` at an angle all the same: the
+    // quotient is checked below), so the division is safe.
     let thickness = a.point.distance_along(b.point, ub) / ua.dot(ub);
-    if thickness <= tol.zone_tol_3d {
+    if !thickness.is_finite() || thickness <= tol.zone_tol_3d {
         return Ok(None);
     }
     Ok(Some(FacingPlanes {
@@ -104,12 +139,12 @@ pub fn facing_planes(
 
 const DRAFT_OP: &str = "surface::face_pair::drafted_planes";
 
-/// Two planes whose outward normals point apart, tilted past the angular tolerance: a drafted
-/// wall's two sides, and the plane halfway between them.
+/// Two planes whose outward normals point apart, leaning apart past the zone tolerance over the
+/// faces' reach: a drafted wall's two sides, and the plane halfway between them.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DraftedPlanes {
-    /// The angle between the two planes (radians), more than the angular tolerance and less than
-    /// a right angle.
+    /// The angle between the two planes (radians), more than the lean [`facing_planes`] takes as
+    /// parallel and less than a right angle.
     pub draft: f64,
     /// The same angle in degrees.
     pub draft_degrees: f64,
@@ -151,29 +186,47 @@ pub(crate) fn unit_normal(op: &'static str, n: Vec3) -> Result<Vec3> {
 }
 
 /// The bisector of `a` and `b` when their outward normals point apart (the angle between the
-/// planes under a right angle) and are tilted past the kernel's angular tolerance.
+/// planes under a right angle) and lean apart past the zone tolerance over the faces' `reach`
+/// (each face's from its own plane's point, as [`facing_planes`] takes it).
 ///
-/// `Ok(None)` is an answer, not a failure: the planes are parallel within the angular tolerance
-/// (see [`facing_planes`]), or their normals do not point apart. Whether material lies between
+/// `Ok(None)` is an answer, not a failure: the planes are parallel within that (see
+/// [`facing_planes`]), or their normals do not point apart. Whether material lies between
 /// them is read with [`drafted_thickness`] at the points where the faces overlap.
 ///
 /// # Errors
-/// [`SolidError::InvalidInput`] for a point or normal that is not finite, or a normal of zero
-/// length.
+/// [`SolidError::InvalidInput`] for a point or normal that is not finite, a normal of zero
+/// length, or a reach that is negative or not a number.
 pub fn drafted_planes(
     kernel: &Kernel,
     a: &OutwardPlane,
     b: &OutwardPlane,
+    reach: [f64; 2],
 ) -> Result<Option<DraftedPlanes>> {
     let (ua, ub) = check_planes(DRAFT_OP, a, b)?;
-    let cross = ua.cross(ub);
-    let sine = cross.length();
-    if ua.dot(ub) >= 0.0 || sine <= det::sin(kernel.tolerances.ang_tol_rad()) {
+    let reach = pair_reach(DRAFT_OP, a, b, reach)?;
+    let sine = ua.cross(ub).length();
+    if ua.dot(ub) >= 0.0 || leans_within(sine, reach, kernel.tolerances.zone_tol_3d) {
         return Ok(None);
     }
+    bisector(a, b, ua, ub)
+}
+
+/// The bisector of `a` and `b` (unit outward normals `ua` and `ub`, pointing apart, not
+/// parallel): [`drafted_planes`] past its test. `Ok(None)` for normals too near parallel for
+/// the line the planes meet in to have a direction.
+fn bisector(
+    a: &OutwardPlane,
+    b: &OutwardPlane,
+    ua: Vec3,
+    ub: Vec3,
+) -> Result<Option<DraftedPlanes>> {
+    let cross = ua.cross(ub);
+    let sine = cross.length();
+    let Ok(x) = cross.unitize() else {
+        return Ok(None);
+    };
     // `ua - ub` is at least sqrt 2 long here (the normals point apart), so both unitize.
     let m = (ua - ub).unitize()?;
-    let x = cross.unitize()?;
     let y = m.cross(x);
     // The bisector `da = db` is `p . (ua - ub) = pa . ua - pb . ub`. Its point nearest `pa`,
     // `pa + t m`, has `t |ua - ub| = (pa - pb) . ub`: read from `pa`, so neither point's distance
@@ -203,11 +256,11 @@ pub fn drafted_planes(
 ///
 /// # Errors
 /// [`SolidError::InvalidInput`] for a plane or point that is not finite, a normal of zero length,
-/// more than [`crate::surface::mid_sheet::MAX_POINTS`] points, planes that are not drafted
-/// ([`drafted_planes`] answers `None`), or a thickness past the representable range (a point far
+/// more than [`crate::surface::mid_sheet::MAX_POINTS`] points, planes whose normals do not
+/// point apart or have no line to meet in (exactly parallel), or a thickness past the representable range (a point far
 /// from planes far from it).
 pub fn drafted_thickness(
-    kernel: &Kernel,
+    _kernel: &Kernel,
     a: &OutwardPlane,
     b: &OutwardPlane,
     points: &[Point3],
@@ -225,13 +278,17 @@ pub fn drafted_thickness(
             reason: "every point must be finite",
         });
     }
-    let Some(d) = drafted_planes(kernel, a, b)? else {
+    let (ua, ub) = check_planes(OP, a, b)?;
+    let Some(d) = (ua.dot(ub) < 0.0)
+        .then(|| bisector(a, b, ua, ub))
+        .transpose()?
+        .flatten()
+    else {
         return Err(SolidError::InvalidInput {
             operation: OP,
             reason: "the two planes are not drafted: parallel, or their normals do not point apart",
         });
     };
-    let (ua, ub) = check_planes(OP, a, b)?;
     // `cos(draft / 2)`: the bisector's normal against the first plane's, above cos 45 degrees.
     let half_cos = d.bisector.outward.dot(ua);
     points
@@ -259,20 +316,24 @@ pub fn drafted_thickness(
 ///
 /// # Errors
 /// [`SolidError::InvalidInput`] for a plane that is not finite, a normal of zero length, or
-/// planes that are not drafted ([`drafted_planes`] answers `None`).
+/// planes whose normals do not point apart or have no line to meet in (exactly parallel).
 pub fn drafted_thickness_gradient(
-    kernel: &Kernel,
+    _kernel: &Kernel,
     a: &OutwardPlane,
     b: &OutwardPlane,
 ) -> Result<Vec3> {
     const OP: &str = "surface::face_pair::drafted_thickness_gradient";
-    let Some(d) = drafted_planes(kernel, a, b)? else {
+    let (ua, ub) = check_planes(OP, a, b)?;
+    let Some(d) = (ua.dot(ub) < 0.0)
+        .then(|| bisector(a, b, ua, ub))
+        .transpose()?
+        .flatten()
+    else {
         return Err(SolidError::InvalidInput {
             operation: OP,
             reason: "the two planes are not drafted: parallel, or their normals do not point apart",
         });
     };
-    let (ua, ub) = check_planes(OP, a, b)?;
     // The thickness is -(p . ua + p . ub) / cos(draft / 2) plus a constant: its gradient is
     // -(ua + ub) / cos(draft / 2), square to the bisector's normal ua - ub.
     let half_cos = d.bisector.outward.dot(ua);
@@ -330,6 +391,9 @@ mod tests {
     use super::*;
     use crate::kernel::KernelOptions;
 
+    /// How far the test faces reach from their planes' points (mm).
+    const REACH: [f64; 2] = [10.0, 10.0];
+
     fn kernel() -> Kernel {
         Kernel::new(&KernelOptions::default())
     }
@@ -347,12 +411,16 @@ mod tests {
         // not be above one another.
         let top = plane([0.0, 0.0, 2.0], [0.0, 0.0, 1.0]);
         let bottom = plane([5.0, -3.0, 0.0], [0.0, 0.0, -1.0]);
-        let pair = facing_planes(&kernel(), &top, &bottom).unwrap().unwrap();
+        let pair = facing_planes(&kernel(), &top, &bottom, REACH)
+            .unwrap()
+            .unwrap();
         assert!((pair.thickness - 2.0).abs() < 1e-12, "{pair:?}");
         assert!((pair.mid_point.z - 1.0).abs() < 1e-12, "{pair:?}");
         assert!((pair.toward_first.z - 1.0).abs() < 1e-12);
         // The other way round: the same wall, the mid plane at the same place.
-        let back = facing_planes(&kernel(), &bottom, &top).unwrap().unwrap();
+        let back = facing_planes(&kernel(), &bottom, &top, REACH)
+            .unwrap()
+            .unwrap();
         assert!((back.thickness - 2.0).abs() < 1e-12);
         assert!((back.mid_point.z - 1.0).abs() < 1e-12);
         assert!((back.toward_first.z + 1.0).abs() < 1e-12);
@@ -364,7 +432,7 @@ mod tests {
         let s = 0.5_f64.sqrt();
         let a = plane([3.0 * s, 3.0 * s, 0.0], [10.0 * s, 10.0 * s, 0.0]);
         let b = plane([0.0, 0.0, 7.0], [-s, -s, 0.0]);
-        let pair = facing_planes(&kernel(), &a, &b).unwrap().unwrap();
+        let pair = facing_planes(&kernel(), &a, &b, REACH).unwrap().unwrap();
         assert!((pair.thickness - 3.0).abs() < 1e-12, "{pair:?}");
         let mid_distance = pair.mid_point.dot(Vec3::new(s, s, 0.0));
         assert!((mid_distance - 1.5).abs() < 1e-12, "{pair:?}");
@@ -376,56 +444,130 @@ mod tests {
         // Normals pointing toward each other: a gap, not a wall.
         let low = plane([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
         let high = plane([0.0, 0.0, 2.0], [0.0, 0.0, -1.0]);
-        assert_eq!(facing_planes(&k, &low, &high).unwrap(), None);
+        assert_eq!(facing_planes(&k, &low, &high, REACH).unwrap(), None);
         // Opposite and at the same place: nothing between them.
         let same_a = plane([0.0, 0.0, 1.0], [0.0, 0.0, 1.0]);
         let same_b = plane([4.0, 4.0, 1.0], [0.0, 0.0, -1.0]);
-        assert_eq!(facing_planes(&k, &same_a, &same_b).unwrap(), None);
+        assert_eq!(facing_planes(&k, &same_a, &same_b, REACH).unwrap(), None);
         // Just past the zone tolerance apart pairs; at it does not.
         let zone = k.tolerances.zone_tol_3d;
         let thin = plane([0.0, 0.0, 2.0 * zone], [0.0, 0.0, 1.0]);
         let floor = plane([0.0, 0.0, 0.0], [0.0, 0.0, -1.0]);
-        assert!(facing_planes(&k, &thin, &floor).unwrap().is_some());
+        assert!(facing_planes(&k, &thin, &floor, REACH).unwrap().is_some());
         let at_zone = plane([0.0, 0.0, zone], [0.0, 0.0, 1.0]);
-        assert_eq!(facing_planes(&k, &at_zone, &floor).unwrap(), None);
+        assert_eq!(facing_planes(&k, &at_zone, &floor, REACH).unwrap(), None);
     }
 
     #[test]
-    fn a_tilt_within_the_angular_tolerance_pairs_and_one_past_it_does_not() {
+    fn a_lean_within_the_zone_tolerance_over_the_reach_pairs_and_one_past_it_does_not() {
+        // Test change: this was `a_tilt_within_the_angular_tolerance_pairs_and_one_past_it_does_not`,
+        // which paired a 0.4 degree tilt at any reach. Over the faces' reach `R` a lean whose sine
+        // is `s` puts the far end of the second face `R s` off the plane parallel to the first:
+        // 0.4 degrees is 0.07 mm over the 12 mm here (the points 2 apart, each face reaching 10
+        // from its point), and 6.98 mm on a wall 1000 tall, where the old window still called the
+        // two sides parallel and took the mid-sheet parallel to one of them. A pair counts as
+        // parallel only when `R s` is within the zone tolerance (1e-5); past it the pair is
+        // drafted and gets its exact bisector.
         let k = kernel();
+        let zone = k.tolerances.zone_tol_3d;
         let top = plane([0.0, 0.0, 2.0], [0.0, 0.0, 1.0]);
-        let tilted = |deg: f64| {
-            let t = deg.to_radians();
-            plane([0.0, 0.0, 0.0], [det::sin(t), 0.0, -det::cos(t)])
-        };
-        // The tolerance is 0.5 degrees.
-        assert!(facing_planes(&k, &top, &tilted(0.4)).unwrap().is_some());
-        assert_eq!(facing_planes(&k, &top, &tilted(0.6)).unwrap(), None);
+        let leaning = |sine: f64| plane([0.0, 0.0, 0.0], [sine, 0.0, -(1.0 - sine * sine).sqrt()]);
+        let reach = 2.0 + 10.0;
+        // 0.4 degrees over 12 mm: 0.0698 mm off, not parallel (drafted instead).
+        let s = det::sin(0.4_f64.to_radians());
+        assert!(reach * s > 1000.0 * zone);
+        assert_eq!(facing_planes(&k, &top, &leaning(s), REACH).unwrap(), None);
+        assert!(drafted_planes(&k, &top, &leaning(s), REACH)
+            .unwrap()
+            .is_some());
+        // a lean moving the far end 0.9 of the zone tolerance pairs; 1.1 of it does not
+        assert!(facing_planes(&k, &top, &leaning(0.9 * zone / reach), REACH)
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            facing_planes(&k, &top, &leaning(1.1 * zone / reach), REACH).unwrap(),
+            None
+        );
+        assert!(
+            drafted_planes(&k, &top, &leaning(1.1 * zone / reach), REACH)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            drafted_planes(&k, &top, &leaning(0.9 * zone / reach), REACH).unwrap(),
+            None
+        );
         // Along the same normals (not opposite) never pairs.
         assert_eq!(
-            facing_planes(&k, &top, &plane([0.0, 0.0, 0.0], [0.0, 0.0, 1.0])).unwrap(),
+            facing_planes(&k, &top, &plane([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]), REACH).unwrap(),
             None
         );
         // Perpendicular walls (a rim and a face) never pair.
         assert_eq!(
-            facing_planes(&k, &top, &plane([0.0, 0.0, 0.0], [1.0, 0.0, 0.0])).unwrap(),
+            facing_planes(&k, &top, &plane([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]), REACH).unwrap(),
             None
         );
+        // A reach that is no number or negative is refused.
+        assert!(facing_planes(&k, &top, &leaning(0.0), [f64::NAN, 1.0]).is_err());
+        assert!(drafted_planes(&k, &top, &leaning(0.0), [1.0, -1.0]).is_err());
+    }
+
+    #[test]
+    fn a_tall_wall_leaning_a_third_of_a_degree_is_drafted_and_its_middle_stays_in_its_middle() {
+        // A wall 1000 tall (along x), 2 thick at its foot x = 0: one side z = 2 facing up, the
+        // other through the origin leaning 0.3 degrees, `z = -x tan t` facing down, so the wall
+        // is 2 + x tan t thick at x (7.236 at the top). Its middle, the points as far from both
+        // sides, is the bisector `2 - z = x sin t + z cos t`: z = (2 - x sin t) / (1 + cos t),
+        // 1 at the foot and -1.618 at the top. The old half-degree window called the sides
+        // parallel and put the mid-sheet at z = 1 all along, 2.618 off at the top. Now the pair
+        // is drafted, and its bisector is that plane.
+        let k = kernel();
+        let t = 0.3_f64.to_radians();
+        let top = plane([0.0, 0.0, 2.0], [0.0, 0.0, 1.0]);
+        let side = plane([0.0, 0.0, 0.0], [-det::sin(t), 0.0, -det::cos(t)]);
+        let reach = [1000.0, 1000.0];
+        assert_eq!(facing_planes(&k, &top, &side, reach).unwrap(), None);
+        let d = drafted_planes(&k, &top, &side, reach).unwrap().unwrap();
+        assert!((d.draft - t).abs() < 1e-12, "{d:?}");
+        for x in [0.0, 500.0, 1000.0] {
+            let middle = Vec3::new(x, 0.0, (2.0 - x * det::sin(t)) / (1.0 + det::cos(t)));
+            assert!(
+                middle
+                    .distance_along(d.bisector.point, d.bisector.outward)
+                    .abs()
+                    < 1e-9
+            );
+        }
+        assert!(1.0 - (2.0 - 1000.0 * det::sin(t)) / (1.0 + det::cos(t)) > 2.6);
+        // the old window held it
+        assert!(det::sin(t) <= det::sin(0.5_f64.to_radians()));
+        // A short wall leaning by the same lateral amount within tolerance (0.9e-5 over its
+        // 1 mm) still pairs, with the mid plane parallel to the first side.
+        let lean = 0.9 * k.tolerances.zone_tol_3d / 3.0;
+        let short = plane([0.0, 0.0, 0.0], [-lean, 0.0, -(1.0 - lean * lean).sqrt()]);
+        let pair = facing_planes(&k, &top, &short, [1.0, 1.0])
+            .unwrap()
+            .unwrap();
+        assert!((pair.thickness - 2.0).abs() < 1e-12, "{pair:?}");
     }
 
     #[test]
     fn a_tilted_second_plane_gives_one_thickness_whichever_point_represents_it() {
-        // `a` is z = 2 facing up; `b` passes through the origin with normal (sin t, 0, -cos t),
-        // t = 0.4 degrees (within the tolerance). The normal line through (0, 0, 2) is the z axis,
-        // which meets `b` at the origin: thickness 2, mid point (0, 0, 1). The point
-        // (1000, 0, 1000 tan t) is on `b` too, (1000 sin t - 1000 tan t cos t = 0), and must give
-        // the same answer.
+        // `a` is z = 2 facing up; `b` passes through the origin with normal (sin t, 0, -cos t).
+        // The normal line through (0, 0, 2) is the z axis, which meets `b` at the origin:
+        // thickness 2, mid point (0, 0, 1). The point (1000, 0, 1000 tan t) is on `b` too,
+        // (1000 sin t - 1000 tan t cos t = 0), and must give the same answer.
+        // Test change: t was 0.4 degrees, which the old half-degree window took as parallel;
+        // over the ~1010 mm this pair reaches that leans 7 mm. t = 5e-9 rad leans 5.1e-6 over
+        // it, within the zone tolerance (1e-5), so the pair is still parallel.
         let k = kernel();
-        let t = 0.4_f64.to_radians();
+        let t = 5.0e-9_f64;
         let top = plane([0.0, 0.0, 2.0], [0.0, 0.0, 1.0]);
         let n = [det::sin(t), 0.0, -det::cos(t)];
         for p in [[0.0, 0.0, 0.0], [1000.0, 0.0, 1000.0 * det::tan(t)]] {
-            let pair = facing_planes(&k, &top, &plane(p, n)).unwrap().unwrap();
+            let pair = facing_planes(&k, &top, &plane(p, n), REACH)
+                .unwrap()
+                .unwrap();
             assert!((pair.thickness - 2.0).abs() < 1e-9, "{p:?}: {pair:?}");
             assert!(
                 (pair.mid_point - Vec3::new(0.0, 0.0, 1.0)).length() < 1e-9,
@@ -444,8 +586,8 @@ mod tests {
             plane([0.0, 0.0, 0.0], [0.0, f64::NAN, -1.0]),
             plane([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
         ] {
-            assert!(facing_planes(&k, &good, &bad).is_err(), "{bad:?}");
-            assert!(facing_planes(&k, &bad, &good).is_err(), "{bad:?}");
+            assert!(facing_planes(&k, &good, &bad, REACH).is_err(), "{bad:?}");
+            assert!(facing_planes(&k, &bad, &good, REACH).is_err(), "{bad:?}");
         }
     }
 
@@ -463,7 +605,7 @@ mod tests {
         let k = kernel();
         let deg = 4.0_f64;
         let (top, bottom) = wedge(deg);
-        let d = drafted_planes(&k, &top, &bottom).unwrap().unwrap();
+        let d = drafted_planes(&k, &top, &bottom, REACH).unwrap().unwrap();
         assert!((d.draft_degrees - deg).abs() < 1e-12, "{d:?}");
         assert!((d.draft - deg.to_radians()).abs() < 1e-12);
         // The bisector is tilted half the draft, its normal toward the top face.
@@ -500,7 +642,7 @@ mod tests {
         let t = drafted_thickness(&k, &top, &bottom, &[p]).unwrap();
         assert!((t[0] + (da + db) / det::cos(half)).abs() < 1e-12, "{t:?}");
         // Either face first: the same bisector, its normal toward the other face.
-        let back = drafted_planes(&k, &bottom, &top).unwrap().unwrap();
+        let back = drafted_planes(&k, &bottom, &top, REACH).unwrap().unwrap();
         assert!((back.bisector.outward + m).length() < 1e-12);
         assert!(line.distance_along(back.bisector.point, m).abs() < 1e-9);
         let t_back = drafted_thickness(&k, &bottom, &top, &points).unwrap();
@@ -523,7 +665,7 @@ mod tests {
         let t = 3.0_f64.to_radians();
         let floor = plane([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
         let roof = plane([0.0, 0.0, 2.0], [det::sin(t), 0.0, -det::cos(t)]);
-        assert!(drafted_planes(&k, &floor, &roof).unwrap().is_some());
+        assert!(drafted_planes(&k, &floor, &roof, REACH).unwrap().is_some());
         let gap = drafted_thickness(&k, &floor, &roof, &[Vec3::new(0.0, 0.0, 1.0)]).unwrap();
         assert!(gap[0] < 0.0, "{gap:?}");
     }
@@ -531,18 +673,28 @@ mod tests {
     #[test]
     fn parallel_or_same_way_planes_are_not_drafted() {
         let k = kernel();
-        // Parallel within the angular tolerance (0.5 degrees): `facing_planes` pairs them.
+        // Parallel within the zone tolerance over the reach: `facing_planes` pairs them. Test
+        // change: this was a 0.4 degree wedge, parallel under the old half-degree window; over
+        // the wedge's reach (its points 7.9 apart, each face 10 from its point: 17.9) 0.4 degrees
+        // leans 0.125 mm, so it is drafted now. 1e-7 degrees leans 3.1e-8.
+        let (top, bottom) = wedge(1.0e-7);
+        assert_eq!(drafted_planes(&k, &top, &bottom, REACH).unwrap(), None);
         let (top, bottom) = wedge(0.4);
-        assert_eq!(drafted_planes(&k, &top, &bottom).unwrap(), None);
+        assert!(drafted_planes(&k, &top, &bottom, REACH).unwrap().is_some());
+        // Test change: the thickness was refused for the 0.4 degree wedge, parallel under the old
+        // window. It answers for any pair whose planes meet in a line (the bisector is exact),
+        // and is refused for planes exactly parallel, which meet in none.
+        assert!(drafted_thickness(&k, &top, &bottom, &[Vec3::new(0.0, 0.0, 1.0)]).is_ok());
+        let (top, bottom) = wedge(0.0);
         assert!(drafted_thickness(&k, &top, &bottom, &[Vec3::new(0.0, 0.0, 1.0)]).is_err());
         let (top, bottom) = wedge(0.6);
-        assert!(drafted_planes(&k, &top, &bottom).unwrap().is_some());
+        assert!(drafted_planes(&k, &top, &bottom, REACH).unwrap().is_some());
         // Normals the same way, or at right angles: no wall between them.
         let up = plane([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
         let tilted_up = plane([0.0, 0.0, 2.0], [0.1, 0.0, 1.0]);
-        assert_eq!(drafted_planes(&k, &up, &tilted_up).unwrap(), None);
+        assert_eq!(drafted_planes(&k, &up, &tilted_up, REACH).unwrap(), None);
         let side = plane([0.0, 0.0, 0.0], [1.0, 0.0, 0.0]);
-        assert_eq!(drafted_planes(&k, &up, &side).unwrap(), None);
+        assert_eq!(drafted_planes(&k, &up, &side, REACH).unwrap(), None);
     }
 
     #[test]
@@ -573,7 +725,7 @@ mod tests {
         let far = [0.0, 0.0, 1e308];
         let a = plane(far, [0.0, 0.0, 1.0]);
         let b = plane(far, [det::sin(t), 0.0, -det::cos(t)]);
-        let d = drafted_planes(&k, &a, &b).unwrap().unwrap();
+        let d = drafted_planes(&k, &a, &b, REACH).unwrap().unwrap();
         assert_eq!(d.bisector.point, Vec3::new(0.0, 0.0, 1e308), "{d:?}");
         // An inset that would carry a plane past the representable range is refused; a finite
         // one either way is not.
@@ -591,14 +743,14 @@ mod tests {
     fn a_normal_of_any_finite_length_gives_its_direction() {
         let k = kernel();
         let (top, bottom) = wedge(3.0);
-        let want = drafted_planes(&k, &top, &bottom).unwrap().unwrap();
+        let want = drafted_planes(&k, &top, &bottom, REACH).unwrap().unwrap();
         // The wedge's normals scaled so that their squared length overflows, or underflows.
         for s in [1e200, 1e-200] {
             let big = |p: &OutwardPlane| OutwardPlane {
                 point: p.point,
                 outward: p.outward * s,
             };
-            let d = drafted_planes(&k, &big(&top), &big(&bottom))
+            let d = drafted_planes(&k, &big(&top), &big(&bottom), REACH)
                 .unwrap()
                 .unwrap();
             assert!(
@@ -620,7 +772,7 @@ mod tests {
         // by its length per mm.
         let k = kernel();
         let (top, bottom) = wedge(3.0);
-        let d = drafted_planes(&k, &top, &bottom).unwrap().unwrap();
+        let d = drafted_planes(&k, &top, &bottom, REACH).unwrap().unwrap();
         let g = drafted_thickness_gradient(&k, &top, &bottom).unwrap();
         let want = 2.0 * det::tan(1.5_f64.to_radians());
         assert!((g.length() - want).abs() < 1e-12, "{g:?}");
@@ -665,8 +817,8 @@ mod tests {
             plane([0.0, 0.0, 0.0], [0.0, f64::INFINITY, -1.0]),
             plane([0.0, 0.0, 0.0], [0.0, 0.0, 0.0]),
         ] {
-            assert!(drafted_planes(&k, &top, &bad).is_err(), "{bad:?}");
-            assert!(drafted_planes(&k, &bad, &top).is_err(), "{bad:?}");
+            assert!(drafted_planes(&k, &top, &bad, REACH).is_err(), "{bad:?}");
+            assert!(drafted_planes(&k, &bad, &top, REACH).is_err(), "{bad:?}");
         }
         assert!(drafted_thickness(&k, &top, &bottom, &[Vec3::new(f64::NAN, 0.0, 0.0)]).is_err());
     }

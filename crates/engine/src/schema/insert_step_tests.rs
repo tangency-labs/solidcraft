@@ -32,6 +32,7 @@ fn schemas_and_the_key_check_agree() {
             "overwrite",
             "parent",
             "path",
+            "pmi",
             "reader",
             "split_folder",
             "split_to_files",
@@ -269,6 +270,8 @@ fn write_step(dir: &Path, name: &str, products: &[ExportProduct<'_>]) -> String 
 fn block_file(dir: &Path) -> String {
     let block = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
     let part = |name: &str, label: &str, body| ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
         name: name.into(),
         bodies: vec![ExportBody { name: label.into(), body, color: None }],
         children: Vec::new(),
@@ -283,12 +286,16 @@ fn frame_file(dir: &Path) -> String {
     let post = box_solid(Vec3::ZERO, Vec3::new(4.0, 30.0, 4.0)).unwrap();
     let at = |x: f64, y: f64, z: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, y, z, 1.0]];
     let part = |name: &str, label: &str, body| ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
         name: name.into(),
         bodies: vec![ExportBody { name: label.into(), body, color: None }],
         children: Vec::new(),
     };
     let products = [
         ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "Frame".into(),
             bodies: Vec::new(),
             children: vec![

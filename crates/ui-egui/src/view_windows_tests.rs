@@ -203,6 +203,25 @@ fn a_shortcut_key_in_the_main_window_with_view_windows_does_not_type_into_the_di
     extrude_key_then_pick(2, |_| None);
 }
 
+/// #29141: the Keep level key is read in a popped-out model view that has the keyboard, as in the
+/// main window (CodeRabbit on #31614).
+#[test]
+fn the_keep_level_key_is_read_in_a_view_window() {
+    let (mut h, children) = windows(1);
+    h.app.preferences.level_key = "K".into();
+    FOCUSED.with(|f| *f.borrow_mut() = Some(children[0]));
+    frame(&mut h, Vec::new());
+    let held = |h: &Harness| crate::prefs::level_key::active(&h.app).held(&h.app, egui::Modifiers::NONE);
+    let key =
+        |pressed| egui::Event::Key { key: egui::Key::K, physical_key: Some(egui::Key::K), pressed, repeat: false, modifiers: egui::Modifiers::NONE };
+    send(children[0], vec![key(true)]);
+    frame(&mut h, Vec::new());
+    assert!(held(&h), "K down in the view window");
+    send(children[0], vec![key(false)]);
+    frame(&mut h, Vec::new());
+    assert!(!held(&h), "and up again");
+}
+
 /// Move a panel into its own window.
 fn pop_out(h: &mut Harness, panel: &str) {
     let window = json!({"type": "window", "host": format!("{panel}-window"), "origin": {"x": 40, "y": 40},
@@ -378,6 +397,95 @@ fn a_click_in_another_popped_out_panel_closes_the_browsers_menu() {
     assert!(h.app.viewport.context_menu.is_none(), "a click in the History window closes the menu");
 }
 
+/// Only the bottom dock can raise History to the 2D Timeline or lower it to the 1D strip. There its
+/// header has the view buttons and they work; History in its own window, or at a side, offers none
+/// of them, and docked at the bottom again it has them back (#36269).
+#[test]
+fn history_offers_the_1d_and_2d_timeline_buttons_only_in_the_bottom_dock() {
+    use crate::panel_runtime::{HostControlTarget, HostPointerTarget, timeline_tall};
+    use egui::accesskit::Role;
+    use solidcraft_engine::panels::{ControlId, InstanceId, Zone};
+    use std::rc::Rc;
+
+    const VIEW_BUTTONS: [&str; 3] = ["settings", "timeline-expand", "timeline-collapse"];
+
+    SEEN.with(|seen| seen.borrow_mut().clear());
+    PENDING.with(|pending| pending.borrow_mut().clear());
+    FOCUSED.with(|focused| *focused.borrow_mut() = None);
+    let mut h = Harness::new();
+    h.ctx.set_embed_viewports(false);
+    h.app.home.open = false;
+    h.app.preferences.language = "en".into();
+    h.app.preferences.history_in_browser = false;
+    h.app.preferences.timeline_2d = false;
+    h.app.ui.show_timeline = true;
+    // The names of the buttons each window drew in its last frame.
+    let buttons: Rc<RefCell<HashMap<egui::ViewportId, Vec<String>>>> = Rc::default();
+    let capture = buttons.clone();
+    install_renderer_with_output(move |id, output| {
+        if let Some(update) = &output.accesskit_update {
+            let named = update.nodes.iter().filter(|(_, node)| node.role() == Role::Button);
+            let names = named.filter_map(|(_, node)| node.label().map(str::to_owned)).collect();
+            capture.borrow_mut().insert(id, names);
+        }
+    });
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 20})).unwrap();
+    let settle = |h: &mut Harness| {
+        for _ in 0..6 {
+            frame(h, Vec::new());
+        }
+    };
+    settle(&mut h);
+
+    let history = InstanceId::new("history").unwrap();
+    let zone = |h: &Harness| h.app.panel_runtime().unwrap().layout().layout().containing(&history).unwrap().location.zone();
+    // What the panel offers: its header buttons, and the rows of its menu for those the header leaves out.
+    let offered = |h: &Harness| -> Vec<&'static str> {
+        let presentation = h.app.panel_runtime().unwrap().instance_presentation(&history).unwrap();
+        VIEW_BUTTONS.into_iter().filter(|id| presentation.actions.iter().any(|action| action.id.0 == *id)).collect()
+    };
+    let in_header = |h: &Harness| -> Vec<&'static str> {
+        let controls = &h.app.universal_panel_frame().unwrap().controls;
+        let target =
+            |id: &str| HostControlTarget::Pointer(HostPointerTarget::HeaderAction { instance: history.clone(), action: ControlId::new(id).unwrap() });
+        VIEW_BUTTONS.into_iter().filter(|id| controls.iter().any(|control| control.target == target(id))).collect()
+    };
+    let press = |h: &mut Harness, id: &str| {
+        h.app.panel_content_action(&history, &ControlId::new(id).unwrap()).unwrap();
+        settle(h);
+    };
+
+    assert_eq!(zone(&h), Zone::Bottom);
+    assert_eq!(in_header(&h), ["timeline-expand"], "the 1D strip has the 2D button");
+    press(&mut h, "timeline-expand");
+    assert!(timeline_tall(&h.app), "which raises the row to the 2D Timeline");
+    assert_eq!(in_header(&h), ["settings", "timeline-collapse"], "the 2D Timeline has its settings and the 1D button");
+    press(&mut h, "timeline-collapse");
+    assert!(!timeline_tall(&h.app), "which lowers the row to the strip");
+
+    pop_out(&mut h, "history");
+    assert_eq!(zone(&h), Zone::Window);
+    let windows = SEEN.with(|seen| seen.borrow().clone());
+    let [window] = windows[..] else { panic!("History has exactly one window: {windows:?}") };
+    let drawn = buttons.borrow().get(&window).cloned().unwrap_or_default();
+    assert!(drawn.iter().any(|name| name == "Go to beginning"), "the window keeps the playback buttons: {drawn:?}");
+    for name in ["Show 1D Timeline", "Show 2D Timeline", "2D Timeline Settings"] {
+        assert!(!drawn.iter().any(|button| button == name), "{name} does nothing in History's own window: {drawn:?}");
+    }
+    assert!(offered(&h).is_empty(), "{:?}", offered(&h));
+
+    // Closing the window docks History at the side `pop_out` names; a side list has no 2D view either.
+    h.app.run("panel.native_close", json!({"target": {"type": "native_host", "id": "history-window"}})).unwrap();
+    settle(&mut h);
+    assert_eq!(zone(&h), Zone::Left);
+    assert!(offered(&h).is_empty(), "{:?}", offered(&h));
+
+    h.app.run("view.history_layout", json!({"dock": "bottom"})).unwrap();
+    settle(&mut h);
+    assert_eq!(zone(&h), Zone::Bottom);
+    assert_eq!(offered(&h), VIEW_BUTTONS, "docked at the bottom, History has them again");
+}
+
 /// Find in Timeline picked in the popped-out Browser's menu brings the History panel to the front
 /// of its tabs, as it does from the docked Browser: the pick runs once the panel layout is back with
 /// the app.
@@ -445,4 +553,47 @@ fn choosing_at_top_edge_in_a_pop_out_window_keeps_it_open_and_its_icons_drawn() 
     });
     assert!(out.shapes.iter().any(|s| matches!(s.shape, egui::Shape::Mesh(_))), "an icon still paints");
     out.textures_delta.clear();
+}
+
+/// The Search commands box in a view window (#26848): with the window's ribbon hidden, the window
+/// draws no box, and revealing its ribbon leaves the main window's stored slot in place.
+#[test]
+fn a_view_window_draws_its_own_search_box_and_leaves_the_main_windows_in_place() {
+    thread_local! {
+        static BOX_SHAPES: RefCell<Vec<usize>> = RefCell::default();
+    }
+    let (mut h, children) = windows(1);
+    let child = children[0];
+    let sbox = egui::LayerId::new(egui::Order::Background, egui::Id::unique("sc_sbox"));
+    egui::Context::set_immediate_viewport_renderer(move |ctx, viewport| {
+        let id = viewport.ids.this;
+        let mut raw = egui::RawInput {
+            viewport_id: id,
+            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))),
+            time: Some(ctx.input(|i| i.time)),
+            events: PENDING.with(|p| p.borrow_mut().remove(&id).unwrap_or_default()),
+            ..Default::default()
+        };
+        raw.viewports.insert(id, info(false));
+        let mut cb = viewport.viewport_ui_cb;
+        let mut out = ctx.run_ui(raw, |ui| {
+            cb(ui);
+            let shapes = ui.ctx().graphics(|g| g.get(sbox).map(|l| l.next_idx().0).unwrap_or(0));
+            BOX_SHAPES.with(|b| b.borrow_mut().push(shapes));
+        });
+        out.textures_delta.clear();
+    });
+    let anchor = egui::Id::unique("sc_ribbon_search");
+    frame(&mut h, Vec::new());
+    let main_slot = h.ctx.data(|d| d.get_temp::<egui::Rect>(anchor));
+    assert!(main_slot.is_some(), "the main window's ribbon has a Search commands slot");
+    BOX_SHAPES.with(|b| b.borrow_mut().clear());
+    frame(&mut h, Vec::new());
+    assert_eq!(BOX_SHAPES.with(|b| b.borrow().clone()), vec![0], "a view window with its ribbon hidden draws no Search commands box");
+    for i in 0..6 {
+        send(child, vec![egui::Event::PointerMoved(egui::pos2(500.0, 20.0 + 4.0 * i as f32))]);
+        frame(&mut h, Vec::new());
+        assert_eq!(h.ctx.data(|d| d.get_temp::<egui::Rect>(anchor)), main_slot, "the view window's ribbon leaves the main window's slot in place");
+    }
+    assert!(BOX_SHAPES.with(|b| b.borrow().last().copied()).unwrap_or(0) > 0, "the revealed ribbon draws the view window's own box");
 }

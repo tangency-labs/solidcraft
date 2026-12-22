@@ -11,7 +11,9 @@ and selected when the active body is a sheet), and builds parts from a sheet of 
 - **Tab** (`sheet.tab`) adds a flat piece of material to a sheet from a closed sketch on one of
   its flat faces.
 - [**Hem**](../reference/commands.md#command-sheet.hem) returns a sheet edge back toward the sheet; no new sketch is required.
-- **Fold** (`sheet.fold`) bends the sheet along a sketch line.
+- **Fold** (`sheet.fold`) bends the sheet along a sketch line, by any angle up to 180°. At 180° the side
+  that moves lies back over the side that stays, parallel to it, twice the bend radius away. A
+  fold of 180° has no mould line, so its `position` is centerline, start or end.
 - **Jog** (`sheet.jog`) steps a flat panel across a line: it bends, runs straight for a short wall
   and bends back, in one feature.
 - **Unfold / Refold** (`sheet.unfold`, `sheet.refold`) for working on the flat part.
@@ -85,6 +87,26 @@ Changing **Unfold** in the dialog keeps the part as it is. Going to Bend Deducti
 Allowance fills the 90° row with the value the rule's K-factor gives, for you to type the chart's
 value over. Going between the two converts the value. Going back to K Factor puts the K-factor
 the 90° value works out to in the K Factor row.
+
+### A bend with its own K-factor
+
+A part's bends are not always made alike: a door flange bent at 45° with another tool, or a part
+converted from a system that applied a bend deduction at each angle. An edge flange can give its
+bends a K-factor of their own, in place of the rule's. From a script or the assistant:
+
+```json
+{"command":"sheet.flange","params":{"type":"edge","edges":[[50,0,2]],"height":"20 mm",
+ "angle":"30 deg","bend_allowance":"2.5 mm"}}
+```
+
+`k_factor` takes a K-factor from 0 to 1. `bend_allowance` takes the flat length of the bend at
+its own angle θ, and the bend unfolds by K = (BA/θ − R)/T, θ in radians: here
+(2.5 / 0.5236 − 2) / 2 = 1.387 for a 2 mm sheet with a 2 mm radius. A measured allowance may give
+a K-factor outside 0 to 1, and it is taken as measured. Give one or the other. The folded part
+does not change, only the flat. The bend table lists each bend's allowance and, in the CSV, the
+K-factor each bend unfolds by; the other bends of the part keep the rule's. The Flange dialog has
+no row for these two values yet: it keeps the ones a flange has when you edit it, and both are
+listed under the feature in Parameters.
 
 Picking a material and gauge from the standard library gives the rule a new thickness, so the
 rule goes back to **K Factor**, with the pick's K-factor. Set **Unfold** again and type the
@@ -339,11 +361,12 @@ thing). Consecutive segments that match in angle, height and side make one bend;
 a bend each, with its own setback, leg and side, so the base's outline steps where their angles
 differ and the flange's far edge steps where their heights differ. A segment's `flip` replaces the
 feature's `flip` outright: `false` is the default direction and `true` the other one, whatever the
-feature's `flip` is, so it is not a turn relative to the feature. No bend relief is cut where two
-segments meet, and
+feature's `flip` is, so it is not a turn relative to the feature. No relief is cut where two segments meet unless the segment before
+the junction asks for one (`relief`, below), and
 where the two stretches bend to opposite sides the blank is cut along their junction, from the inner
 bend line out to the nearer stretch's far edge, in the flat pattern and the DXF: a blank still joined
-there cannot fold one stretch up and the next down, while same-side stretches stay one piece.
+there cannot fold one stretch up and the next down, while same-side stretches stay one piece unless
+that segment asks for a `tear`, which is the junction's own cut.
 Stretches at different angles have different setbacks, so their bend lines are offset: the cut starts
 at the inner of the two, so it covers the strip between the bend lines, over which the folded part
 separates. Its outer end is the nearer far edge: past that only the longer stretch's material
@@ -373,7 +396,38 @@ edge the design already split), removing a stretch keeps the edge whole (the gap
 the stretches beside it, never from the removed row, so a boundary the user did not touch does not
 move, or the whole edge when it was the only one), and editing a feature keeps every
 edge's fractions, angle, height and side, an explicit `flip: false` included. The dialog refuses
-`then` on a split edge by name, rather than dropping the chain.
+`then` on a split edge by name, rather than dropping the chain. Each segment row also has a
+**Relief** choice (`None`, `Notch`, `Straight`, `Rectangular`, `Obround`, `Tear`) with its own
+**Relief width** and **Relief depth**, which the build cuts at the junction after that stretch;
+**Split Edge** moves a relief to the last part, and removing a row moves its relief to the row that
+takes its end, a row asking for none included, so no stale relief is left behind; the last stretch,
+which has no junction after it, keeps none.
+
+A segment's `relief` asks for a bend relief at the junction after it,
+`{"shape":"straight","width":"3 mm","depth":"1 mm"}`, where `width` and `depth` are lengths and take
+the rule's `relief_width` and `relief_depth` (`Thickness` and `Thickness × 0.5`) when left out. The
+shape is `straight`, `rectangular`, `obround`, `tear` or `notch`; `round` is refused, because a
+round hole closes on itself and leaves material joining the two stretches out to the far edge, so
+the part still cannot fold (use `obround` with a depth of half its width). The relief belongs to
+the segment whose `to` is the junction, so the last segment of an edge takes none, and a junction
+the merge closes takes none either. The build cuts the notch out of the parent panel (the base,
+or, when the stretches sit on a flange's edge, that flange's panel) and of both stretches' panels:
+`width` across the junction, centred on it, from `depth` before the deeper of the two bend lines out
+to the nearer far edge. The two stretches are then parted there and joined only through the parent
+panel, `depth` back from the bend line, so each bend forms with a free end at the notch's side. A
+depth that would run past the parent panel into its bend zone refuses, because the notch could not
+be cut that deep.
+Half of the width comes out of each stretch's own length, so it must fit the narrower one.
+`straight` and `rectangular` cut the same footprint, a rectangle in the junction's frame; `obround`
+closes the notch's inner end with a half round of half its width (so its depth must be at least
+half its width, and the rule's defaults give exactly a half round on the inner bend line); `tear`
+cuts nothing and is the junction's own zero-width cut, started `depth` deeper into the parent panel
+and cut whatever the two stretches' sides are; `notch` is no relief, the default. A relief that cannot be cut refuses the feature, naming the
+segment (`edges[i].segments[j].relief ...`): nothing is clamped, because an unrelieved junction is
+the part FR-13 exists to remove. The flat pattern and the DXF carry the notch on `OUTLINE` (an
+`obround` as one `ARC`), the junction's zero-width cut is dropped where a notch parts it, and both
+bends of that junction come out shorter by half the notch width in the bend table; no layer,
+entity or bend-table column is added.
 
 ```json
 {"command":"sheet.flange","params":{"type":"edge","edges":[{"point":[100,0,2],"segments":[
@@ -409,10 +463,12 @@ and each corner a bend. The first line's angle to the sheet sets the first bend,
 turns set which way each later bend goes, so a jog is just a path that turns back. Changing the
 sketch changes the flap. It is one feature in the timeline and part of the same sheet. Lines
 that run straight on from each other count as one; a line that does not turn from the sheet is
-refused, and so is a line too short for its bend. Arcs are not supported yet.
+refused, and so is a line too short for its bend. Arcs are not supported yet. `curves` names the
+lines by their sketch ids: two lines drawn with one `sketch.line` call in an empty sketch are `l1`
+and `l2`.
 
 ```json
-{"command":"sheet.path_flange","params":{"edge":[1,0,20],"sketch":"Path","curves":["p1","p2"]}}
+{"command":"sheet.path_flange","params":{"edge":[1,0,20],"sketch":"Path","curves":["l1","l2"]}}
 ```
 
 **Tab** (`sheet.tab`) adds a flat piece of material to a sheet in its own plane: a mounting ear,
@@ -525,6 +581,15 @@ To keep the body's own sizes, `new_rule` (New Rule in the dialog) first makes a 
 body's thickness and of the inside radius most of its modeled bends have, its K-factor, reliefs
 and gaps the active rule's, and the sheet takes it; `sheet.measure_body` reads those values
 without changing the design.
+
+A rule has one bend radius, so Recognize cannot keep bends of different radii. Take a part 1.5 mm
+thick with three bends of inside radius 1.5 mm and one of 2.6 mm: `new_rule` makes a rule of
+R1.5 (of two radii that as many bends have, the smaller), all four bends of the sheet and of its
+flat pattern are R1.5, and the warning says where the body differs. `sheet.recognize` has no
+option for a radius per bend. `sheet.measure_body` lists the radius of each modeled bend in
+`bend_radii_mm`, so a script can check for a mix before it relies on the flat pattern. It takes no
+`skip`, so the list can include bends on faces that `sheet.recognize` leaves out with `skip`, which
+`new_rule` does not count.
 
 ```json
 {"command":"solid.box","params":{"length":100,"width":60,"height":30,"body_name":"Tray"}}
@@ -710,6 +775,13 @@ exporting a partial outline.
 A Box cut, or a Cylinder cut whose axis is the sheet's normal, machines the sheet like the
 extrude of its footprint: through the sheet it is a cut-out (a cylinder a round one), and
 part way it is a pocket. A primitive cut at any other angle, or across a folded bend, is refused.
+
+A cut through the unfolded sheet may run across a bend zone: it takes the material from every
+panel and bend it reaches, and the part keeps it when it is refolded. An edge flange can stand on
+a straight edge such a cut leaves on a flat panel, where the cuts leave that panel in one piece.
+The cut does not take the new flange's material: the flange lies flat where the cut took the
+panel's material. A flange that would lie flat over what the cut took from another panel or bend
+is refused; make it lower. Hem and Path Flange don't take such edges yet.
 
 Hole machines the sheet the same way from a flat face of any panel, on either side, folded or
 unfolded: square to that panel, a through hole (plain, countersunk or tapped) is a round cut-out

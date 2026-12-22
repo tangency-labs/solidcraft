@@ -149,6 +149,10 @@ pub enum QueryFailure {
     /// into another ring ([`crate::query::poly::PolyBrep::link_radials`] given an edge
     /// that already had radials). [`ErrorKind::InvalidInput`].
     PolyRadialRingNotClosed,
+    /// The ray fired to classify a point reaches the edge it hits in the surface of one of the
+    /// edge's faces: stepping back from the hit runs on the boundary between two of the edge's
+    /// sectors, so neither holds the ray. Class `failed`.
+    RayAlongFace,
     /// No ray fired from the point found the region it lies in (every ray, both ways, failed
     /// or found none). Class `failed`.
     RegionNotFound,
@@ -216,6 +220,7 @@ impl QueryFailure {
             | Self::PolyLoopEmpty
             | Self::PolyLoopNotClosed
             | Self::PolyRadialRingNotClosed
+            | Self::RayAlongFace
             | Self::RegionNotFound
             | Self::RegionWithoutShells
             | Self::SegmentOutsideTree
@@ -267,11 +272,13 @@ impl QueryFailure {
             | Self::NoLoopClassifies
             | Self::NoLoopTouches
             | Self::NoStationDropped
+            | Self::RayAlongFace
             | Self::RegionNotFound
             | Self::RegionWithoutShells
             | Self::SegmentOutsideTree
             | Self::SteppedOffOnFirstStep
-            | Self::TangentAlongEdge => ErrorKind::Failed,
+            | Self::TangentAlongEdge
+            | Self::NoTrimmedCache => ErrorKind::Failed,
             Self::Defect { .. } => ErrorKind::StageFailed,
             Self::EdgeWithoutCurve
             | Self::EdgeuseOrientationUnset
@@ -296,7 +303,7 @@ impl QueryFailure {
             | Self::UvLineNotMade
             | Self::VertexuseWithoutVertex
             | Self::ZeroLengthVector => ErrorKind::InvalidInput,
-            Self::Missing(_) | Self::NoTrimmedCache => ErrorKind::Missing,
+            Self::Missing(_) => ErrorKind::Missing,
             Self::SurfaceWithoutNurbs | Self::UnsupportedObjectKind => ErrorKind::Unsupported,
         }
     }
@@ -358,6 +365,9 @@ impl core::fmt::Display for QueryFailure {
             Self::PolyRadialRingNotClosed => {
                 f.write_str("the poly edge's radial ring does not lead back to it")
             }
+            Self::RayAlongFace => f.write_str(
+                "the ray reaches the edge it hits in the surface of one of the edge's faces",
+            ),
             Self::RegionNotFound => f.write_str("no ray fired from the point found its region"),
             Self::RegionWithoutShells => f.write_str("the region has no shells"),
             Self::SegmentOutsideTree => f.write_str("the segment meets no subdivision tree node"),
@@ -407,6 +417,10 @@ pub(super) mod tests {
     /// recorded with (#21871).
     #[test]
     fn query_causes_have_their_class_whatever_their_status() {
+        crate::error::tests::assert_reviewed_class(&[(
+            QueryFailure::NoTrimmedCache,
+            ErrorKind::Failed,
+        )]);
         crate::error::tests::assert_kind_of_cause(&[
             (QueryFailure::BoundOverflows, ErrorKind::Failed),
             (QueryFailure::BoundaryNotIntersected, ErrorKind::Failed),
@@ -426,7 +440,7 @@ pub(super) mod tests {
             (QueryFailure::NoLoopClassifies, ErrorKind::Failed),
             (QueryFailure::NoLoopTouches, ErrorKind::Failed),
             (QueryFailure::NoStationDropped, ErrorKind::Failed),
-            (QueryFailure::NoTrimmedCache, ErrorKind::Missing),
+            (QueryFailure::RayAlongFace, ErrorKind::Failed),
             (QueryFailure::RegionNotFound, ErrorKind::Failed),
             (QueryFailure::RegionWithoutShells, ErrorKind::Failed),
             (QueryFailure::SegmentOutsideTree, ErrorKind::Failed),
@@ -510,6 +524,7 @@ pub(super) mod tests {
             (F::NoFoot, SM_ERR, K::Failed),
             (F::SteppedOffOnFirstStep, SM_ERR, K::Failed),
             (F::TangentAlongEdge, SM_ERR, K::Failed),
+            (F::RayAlongFace, SM_ERR, K::Failed),
             (F::RegionWithoutShells, SM_ERR, K::Failed),
             (F::NoEdgeGiven, SM_ERR_NULL_POINTER, K::InvalidInput),
             (F::UvLineNotMade, SM_ERR_NULL_POINTER, K::InvalidInput),
@@ -531,7 +546,7 @@ pub(super) mod tests {
             ),
             (F::BoundaryNotIntersected, SM_ERR, K::Failed),
             (F::NoLoopClassifies, SM_ERR, K::Failed),
-            (F::NoTrimmedCache, SM_ERR_NULL_POINTER, K::Missing),
+            (F::NoTrimmedCache, SM_ERR_NULL_POINTER, K::Failed),
             (F::UndefinedScale, SM_ERR_INVALID_INPUT, K::InvalidInput),
             (F::PolyEdgeNotContinuing, SM_ERR, K::InvalidInput),
             (F::PolyLoopEmpty, SM_ERR, K::InvalidInput),

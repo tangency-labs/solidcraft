@@ -25,8 +25,10 @@
 //! reads it again when it changes. That is the same component, with the same link, that opening
 //! the board as a design of its own makes; here it goes into the design you are working in, with
 //! no design of its own to hold it. The board's own options (`thickness`, `components`, `copper`,
-//! `silkscreen`, `holes`, `color`, `representation`) are `doc.open`'s, and only a board reads them.
+//! `solder_mask`, `silkscreen`, `holes`, `color`, `representation`, `component_bodies`) are `doc.open`'s, and only a
+//! board reads them.
 
+use cad_geom::det::DetMath;
 use std::collections::{HashMap, HashSet};
 use std::f64::consts::{FRAC_PI_2, TAU};
 
@@ -56,7 +58,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("file.insert_gerber", "
     .icon("import")
     .contract(&CONTRACT)
     .output(output_schema_for::<PcbInserted>)
-    .params("set?: a board's files as one: a zip, a folder, or any file in the board's folder; each file's layer is found from what it says (Gerber X2, Excellon), the job file (.gbrjob, which also gives thickness and finish) and its name, and outline, drills and layers then name files in the set to use instead; or a KiCad board (.kicad_pcb, or a .kicad_pro standing for its board), inserted as a component linked to the board file, with thickness?, components?, copper?, silkscreen?, holes?, color? and representation? as doc.open reads a board (ignored for a set of files); outline: path of the board outline Gerber (RS-274X) layer | outline_text: its text; drills?: path or [paths] of Excellon drill files (up to 16) and/or drills_text?: text or [texts]; thickness?: mm (default 1.6, more than 0, at most 20 for a set of files or 1000 for a KiCad board); name?: the new component's (default: the outline file's name without its extension, or Board); origin?: file (default: keep the files' coordinates) | corner (the lower-left corner of the box around the outline at the origin); layers?: {top_copper?, bottom_copper?, top_mask?, bottom_mask?, top_silk?, bottom_silk?: path of that Gerber layer} and/or layers_text?: the same keys with the layers' text; finish?: hasl (default) | enig, how bare copper looks → {component, component_name, sketch, feature, body, bodies, holes, slots, skipped, thickness, offset: [x, y] added to the files' coordinates, layer_sketches?: ids, prints?: names, warnings}, or, for a KiCad board, {component, component_name, occurrence, feature, name, bodies, created_bodies, board_path, board_solid?, subcomponents?, rigid_members?, warnings}: a new component in the active one, named after the board, holding a sketch Outline on XY with the outline (closed loops inside it are cut-outs) and every hole and slot wholly inside the board, and one extrude of the board by its thickness as the body Board; its properties pcb.outline, pcb.drills and pcb.thickness name the files and the thickness; a hole or slot outside the board or across its edge is skipped with a warning; gaps in the outline up to 0.05 mm are closed with a line and a warning, a wider gap is refused, naming it; each layer given is kept exactly as hidden sketches in the component (Top copper, Bottom mask...) and the board gets each side's printed look (solder mask, copper, finish, silkscreen) as an image on its face, Top print and Bottom print; component properties pcb.<layer> name the layer files. A sketch being edited is finished first. One undo step"),
+    .params("set?: a board's files as one: a zip, a folder, or any file in the board's folder; each file's layer is found from what it says (Gerber X2, Excellon), the job file (.gbrjob, which also gives thickness and finish) and its name, and outline, drills and layers then name files in the set to use instead; or a KiCad board (.kicad_pcb, or a .kicad_pro standing for its board), inserted as a component linked to the board file, with thickness?, components?, copper?, solder_mask?, silkscreen?, holes?, color?, representation? and component_bodies? as doc.open reads a board (ignored for a set of files); outline: path of the board outline Gerber (RS-274X) layer | outline_text: its text; drills?: path or [paths] of Excellon drill files (up to 16) and/or drills_text?: text or [texts]; thickness?: mm (default 1.6, more than 0, at most 20 for a set of files or 1000 for a KiCad board); name?: the new component's (default: the outline file's name without its extension, or Board); origin?: file (default: keep the files' coordinates) | corner (the lower-left corner of the box around the outline at the origin); layers?: {top_copper?, bottom_copper?, top_mask?, bottom_mask?, top_silk?, bottom_silk?: path of that Gerber layer} and/or layers_text?: the same keys with the layers' text; finish?: hasl (default) | enig, how bare copper looks → {component, component_name, sketch, feature, body, bodies, holes, slots, skipped, thickness, offset: [x, y] added to the files' coordinates, layer_sketches?: ids, prints?: names, warnings}, or, for a KiCad board, {component, component_name, occurrence, feature, name, bodies, created_bodies, board_path, board_solid?, subcomponents?, rigid_members?, warnings}: a new component in the active one, named after the board, holding a sketch Outline on XY with the outline (closed loops inside it are cut-outs) and every hole and slot wholly inside the board, and one extrude of the board by its thickness as the body Board; its properties pcb.outline, pcb.drills and pcb.thickness name the files and the thickness; a hole or slot outside the board or across its edge is skipped with a warning; gaps in the outline up to 0.05 mm are closed with a line and a warning, a wider gap is refused, naming it; each layer given is kept exactly as hidden sketches in the component (Top copper, Bottom mask...) and the board gets each side's printed look (solder mask, copper, finish, silkscreen) as an image on its face, Top print and Bottom print; component properties pcb.<layer> name the layer files. A sketch being edited is finished first. One undo step"),
     CommandSpec::new("file.gerber_files", "PCB Files", crate::checked!("file.gerber_files", gerber_files))
         .icon("import")
         .noundo()
@@ -228,7 +230,19 @@ fn insert_gerber(s: &mut Session, p: &Value) -> Result<Value> {
             outline_path = Some(found.name.as_str());
         }
         if drill_paths.is_empty() && drill_texts.is_empty() && p.get("drills").is_none_or(Value::is_null) {
-            drill_paths = set.files.iter().filter(|f| f.role == SetRole::Drill).take(MAX_DRILL_FILES).map(|f| f.name.clone()).collect();
+            let found: Vec<&str> = set.files.iter().filter(|f| f.role == SetRole::Drill).map(|f| f.name.as_str()).collect();
+            if found.len() > MAX_DRILL_FILES {
+                let shown: Vec<&str> = found[MAX_DRILL_FILES..].iter().take(3).copied().collect();
+                let more = found.len() - MAX_DRILL_FILES - shown.len();
+                let tail = if more > 0 { format!(" and {more} more") } else { String::new() };
+                warnings.push(format!(
+                    "{}: {} drill files were found; only the first {MAX_DRILL_FILES} were read, so the holes of {}{tail} are missing",
+                    set.source,
+                    found.len(),
+                    shown.join(", ")
+                ));
+            }
+            drill_paths = found.into_iter().take(MAX_DRILL_FILES).map(str::to_string).collect();
         }
         if layer_sources.is_empty() && p.get("layers").is_none_or(Value::is_null) && p.get("layers_text").is_none_or(Value::is_null) {
             layer_sources = board_layers::ROLES
@@ -608,6 +622,15 @@ pub(super) fn mm(v: f64) -> String {
     if t == "-0" { "0".to_string() } else { t.to_string() }
 }
 
+/// A length in millimetres for a message, with its unit, in the design's own length unit: `25.4`
+/// reads `1 in` in an inch design. A millimetre design reads as [`mm`] does, `25.4 mm`.
+pub(super) fn design_mm(doc: &solidcraft_doc::Document, v: f64) -> String {
+    match doc.design_length(v) {
+        (unit, text) if unit != "mm" => text,
+        _ => format!("{} mm", mm(v)),
+    }
+}
+
 fn at(p: Vec2) -> String {
     format!("({}, {})", mm(p.x), mm(p.y))
 }
@@ -792,7 +815,7 @@ impl Edge {
                 stops
                     .windows(2)
                     .filter(|w| {
-                        let right = (from + (w[0] + w[1]) / 2.0).cos() > 0.0;
+                        let right = (from + (w[0] + w[1]) / 2.0).det_cos() > 0.0;
                         crosses(p, point(w[0]), point(w[1]), |p| {
                             let dy = p.y - c.y;
                             let h = (r * r - dy * dy).max(0.0).sqrt();
@@ -933,7 +956,7 @@ fn on_arc(pts: &[Vec2]) -> Option<Geom2> {
         if !near(q) || !near((p + q) * 0.5) {
             return None;
         }
-        let turn = (p - c).cross(q - c).atan2((p - c).dot(q - c));
+        let turn = (p - c).cross(q - c).det_atan2((p - c).dot(q - c));
         if sweep != 0.0 && turn * sweep < 0.0 {
             return None;
         }
@@ -1037,7 +1060,7 @@ impl Outline {
             // steps lies within `TRACE` of the arc the other tool draws.
             match (edge, e) {
                 (Edge::Arc { c, r, from, sweep, .. }, Some((i, j))) => {
-                    let mid = c + Vec2::new((from + sweep / 2.0).cos(), (from + sweep / 2.0).sin()) * r;
+                    let mid = c + Vec2::new((from + sweep / 2.0).det_cos(), (from + sweep / 2.0).det_sin()) * r;
                     let kept = arcs.entry((i, j)).or_default();
                     if kept.iter().any(|m| m.dist(mid) <= TRACE) {
                         repeated += 1;

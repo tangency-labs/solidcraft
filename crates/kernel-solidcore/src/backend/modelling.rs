@@ -1,7 +1,9 @@
 //! solidcore's body-making operations ([`Modelling`]): each the call this crate made before the
 //! interface existed.
 
+use solidcore_record::brep::history::FaceProv;
 use solidcore_record::{Loop2, Plane, Region2, Vec3};
+use solidcraft_kernel_api::assembly::Assembly;
 use solidcraft_kernel_api::{Axis2, BoolOp, ChamferSide, ExtrudeSides, FilletTurn, Modelling, Primitive, RevolveSides, Taper, TrimKeep};
 use solidcraft_kernel_api::{Helix, PathSpan, PointPath, RailFit, SweepOptions};
 
@@ -44,7 +46,12 @@ impl Modelling for Solidcore {
             RevolveSides::AsDrawn => crate::build::revolve(plane, regions, o, d, angle),
             RevolveSides::JoinArcs => crate::build::revolve_joining_arcs(plane, regions, o, d, angle),
             RevolveSides::JoinFreeForm(one_curve) => crate::build::revolve_whole_sides(plane, regions, o, d, angle, one_curve),
+            RevolveSides::JoinArcsAndFreeForm(one_curve) => crate::build::revolve_joining_arcs_and_curves(plane, regions, o, d, angle, one_curve),
         }
+    }
+
+    fn mirror_symmetric(&self, parts: &[&Body], origin: Vec3, normal: Vec3) -> Result<Option<bool>> {
+        crate::ops::mirror_symmetric(parts, origin, normal).map(Some)
     }
 
     fn boolean(&self, a: &Body, b: &Body, op: BoolOp) -> Result<Option<Body>> {
@@ -81,6 +88,10 @@ impl Modelling for Solidcore {
 
     fn chamfer_sides(&self, body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Body> {
         crate::blend::chamfer_sides(body, edges, d1, side, flip)
+    }
+
+    fn chamfer_end(&self, body: &Body, end: &solidcraft_kernel_api::EndChamfer) -> Result<Body> {
+        crate::blend::chamfer_end(body, end)
     }
 
     fn shell(&self, body: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
@@ -124,15 +135,15 @@ impl Modelling for Solidcore {
     }
 
     fn sweep(&self, plane: &Plane, region: &Region2, path: &[PathSpan], options: &SweepOptions, sides: ExtrudeSides<'_>) -> Result<Body> {
-        let (path, ctl) = (crate::sweep_api::segs(path)?, crate::sweep_api::control(options));
+        let path = crate::sweep_api::segs(path)?;
         match sides {
-            ExtrudeSides::AsDrawn => crate::build::sweep_with(plane, region, &path, &ctl),
-            ExtrudeSides::Whole(one_curve) => crate::build::sweep_whole_sides(plane, region, &path, &ctl, one_curve),
+            ExtrudeSides::AsDrawn => crate::build::sweep_with(plane, region, &path, options),
+            ExtrudeSides::Whole(one_curve) => crate::build::sweep_whole_sides(plane, region, &path, options, one_curve),
         }
     }
 
     fn sweep_points(&self, plane: &Plane, region: &Region2, path: &PointPath, options: &SweepOptions) -> Result<Body> {
-        crate::point_path::sweep_point_path_with(plane, region, &crate::sweep_api::path_of_points(path)?, &crate::sweep_api::control(options))
+        crate::point_path::sweep_point_path_with(plane, region, &crate::sweep_api::path_of_points(path)?, options)
     }
 
     fn sweep_helix(&self, plane: &Plane, region: &Region2, h: &Helix<'_>) -> Result<Body> {
@@ -144,6 +155,10 @@ impl Modelling for Solidcore {
 
     fn swept_volume(&self, body: &Body, motion: &solidcraft_kernel_api::sweep::SolidMotion) -> Result<Body> {
         crate::swept_volume::swept_volume(body, motion)
+    }
+
+    fn swept_volume_along(&self, body: &Body, path: &[PathSpan]) -> Result<Body> {
+        crate::swept_volume::swept_volume_along(body, path)
     }
 
     fn loft(&self, sections: &[(Plane, Loop2)], rails: &[Vec<Vec3>], fit: RailFit) -> Result<Body> {
@@ -160,5 +175,13 @@ impl Modelling for Solidcore {
 
     fn loft_to_point_tangent(&self, plane: &Plane, section: &Loop2, apex: Vec3) -> Result<Body> {
         crate::helix::loft_to_point_tangent(plane, section, apex)
+    }
+
+    fn assemble(&self, assembly: &Assembly, from: Option<(&Body, Vec<FaceProv>)>) -> Result<Body> {
+        let finished = crate::assemble::Finish::finish(assembly)?;
+        match from {
+            Some((from, faces)) => crate::assemble::body_with_history(finished, assembly, from, faces),
+            None => Body::from_record(finished.record),
+        }
     }
 }

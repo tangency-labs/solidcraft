@@ -27,6 +27,7 @@ use solidcraft_geom::drawing_detail::{Boundary, Shape};
 use solidcraft_geom::drawing_view::{Scale, ViewFrame};
 use solidcraft_geom::paper::line::LineGroup;
 use solidcraft_geom::{Aabb2, EPS};
+use solidcraft_kernel::hlr::Source;
 use solidcraft_render::VisualStyle;
 
 use crate::mesh_lines::EdgeClip;
@@ -38,6 +39,9 @@ use crate::{Result, Session};
 mod exact;
 #[path = "drawing_view_hatch.rs"]
 mod hatch;
+#[cfg(test)]
+pub(crate) use hatch::part_names_made;
+pub(crate) use hatch::polygonal;
 #[path = "drawing_view_lines.rs"]
 mod lines;
 #[path = "drawing_view_threads.rs"]
@@ -46,16 +50,16 @@ mod threads;
 pub(crate) use exact::KeptKind;
 pub use exact::{Fallback, PreparedBodies};
 pub use hatch::{BodyHatch, CutFaces, FLATTEN_MM, Hatching, hatches};
-pub(crate) use lines::chain_line;
 pub use lines::{
     CHORD_MM, CHORD_RANGE, LineRequest, Lines, MIN_MODEL_CHORD_MM, Made, Piece, Stats, ViewLine, lines, paper_group, paper_lines, phantom_items,
 };
+pub(crate) use lines::{centred as centred_dashes, chain_line, flatten_paper_arc, paper_arc_fits};
 pub use threads::ThreadLine;
 
 #[path = "drawing_view_flat.rs"]
 mod flat;
 
-pub use flat::{Flat, bend_dashes_mm, flat, flat_from, flat_group};
+pub use flat::{Flat, bend_dashes_mm, bend_note_items, flat, flat_from, flat_group};
 
 /// The paper millimetres each way of a view's boundary when there's nothing to measure, round its
 /// centre, so it can still be picked, moved and deleted.
@@ -192,6 +196,10 @@ pub struct ShownSet {
     pub cut: BTreeMap<usize, CutFaces>,
     /// Section-specific edge visibility, by body index in the state.
     section_edges: BTreeMap<usize, SectionEdges>,
+    /// In a section view, what each cut body's lines name on the part it was cut from, by body index
+    /// in the state ([`ShownSet::part_source`]). Shared, so a clone of the set copies no map, and one
+    /// pointer wide: a view's job holds a set inside the drawing scene's `Work`, whose variants clippy keeps alike in size.
+    part_names: Arc<BTreeMap<usize, Arc<hatch::PartNames>>>,
 }
 
 /// Edges of a section that draw differently from edges of a plain model view.
@@ -223,6 +231,17 @@ impl ShownSet {
     /// The shown body in place.
     pub fn body(&self, shown: &Shown) -> Option<&ModelBody> {
         self.state.bodies.get(shown.index)
+    }
+
+    /// What a line of shown body `shown` (its index among [`ShownSet::bodies`]) drawing `source` names
+    /// on the part: the part's own edge or face, as a pick names it and every command reads it
+    /// (#33758). A section draws a cut body numbered afresh ([`hatch::PartNames`]); any other body is
+    /// the part itself. `None` for a line of a cut with nothing of the part to name.
+    pub fn part_source(&self, shown: usize, source: Source) -> Option<Source> {
+        match self.bodies.get(shown).and_then(|b| self.part_names.get(&b.index)) {
+            Some(names) => names.of(source),
+            None => Some(source),
+        }
     }
 
     /// The bodies `filter` keeps, in the same order.
@@ -355,6 +374,19 @@ enum Why<'p> {
 pub struct DrawnView {
     pub view: ResolvedView,
     pub design: Option<Arc<DesignHidden>>,
+    /// A flat pattern view's bend notes, with the drawing's lettering ([`FlatNotes`]); none for any
+    /// other view, or a flat whose bends have no notes.
+    pub bend_notes: Option<Arc<FlatNotes>>,
+}
+
+/// What a flat pattern view writes along its bend lines (RFC 0025 §4.6): the text of each bend
+/// that has a shown bend note in the model, by the bend's number, its radius in the drawing's units
+/// ([`solidcraft_doc::Document::flat_bend_notes`]), and the drawing's font and language, so a change to any of them draws the view again.
+#[derive(Clone, Debug, PartialEq)]
+pub struct FlatNotes {
+    pub notes: Vec<(usize, String)>,
+    pub font: String,
+    pub language: String,
 }
 
 impl std::ops::Deref for DrawnView {
@@ -369,19 +401,56 @@ impl DrawnView {
     /// that shows only what the design shows takes what `s`'s browser hides.
     pub fn new(s: &Session, view: ResolvedView) -> DrawnView {
         let design = (view.shows.value == Shows::Design).then(|| s.design_hidden());
-        DrawnView { view, design }
+        DrawnView { view, design, bend_notes: None }
+    }
+
+    /// [`DrawnView::new`] for a view of `d`: a flat pattern view takes the bend notes its body has in
+    /// `s`'s design ([`FlatNotes`]).
+    pub fn of(s: &Session, d: &Drawing, view: ResolvedView) -> DrawnView {
+        let bend_notes = view.flat.as_ref().and_then(|of| {
+            let notes = flat_bend_notes(s, &of.body, s.doc.drawing_units(d));
+            (!notes.is_empty()).then(|| Arc::new(FlatNotes { notes, font: d.font.clone(), language: d.language.clone() }))
+        });
+        DrawnView { bend_notes, ..DrawnView::new(s, view) }
     }
 
     /// `view` with its own choices alone, whatever the design hides: what a view is refused for
     /// leaving nothing to draw by (hiding everything in the browser gives its placeholder instead).
     pub fn own(view: ResolvedView) -> DrawnView {
-        DrawnView { view, design: None }
+        DrawnView { view, design: None, bend_notes: None }
     }
+}
+
+/// [`solidcraft_doc::Document::flat_bend_notes`] of `body` in `s`'s design, in `units`, kept on each
+/// thread for the last few (design, model state) pairs: a sheet asks for it for each flat view every
+/// time it is read, and finding a note's bend folds the sheet. A body without notes asks nothing.
+fn flat_bend_notes(s: &Session, body: &str, units: &str) -> Vec<(usize, String)> {
+    type Kept = (std::sync::Weak<solidcraft_doc::Document>, std::sync::Weak<solidcraft_doc::ModelState>, String, String, Vec<(usize, String)>);
+    thread_local! {
+        static KEPT: std::cell::RefCell<Vec<Kept>> = const { std::cell::RefCell::new(Vec::new()) };
+    }
+    if !s.doc.bend_notes.iter().any(|note| note.face.body == body) {
+        return Vec::new();
+    }
+    let state = s.model.state();
+    // A weak handle keeps its allocation, so an address seen again is the same design and state.
+    let same = |(doc, model, of, unit, _): &Kept| {
+        doc.as_ptr() == Arc::as_ptr(&s.doc) && model.as_ptr() == Arc::as_ptr(&state) && of == body && unit == units
+    };
+    if let Some(notes) = KEPT.with_borrow(|kept| kept.iter().find(|one| same(one)).map(|one| one.4.clone())) {
+        return notes;
+    }
+    let notes = s.doc.flat_bend_notes(&s.model, body, units);
+    KEPT.with_borrow_mut(|kept| {
+        kept.insert(0, (Arc::downgrade(&s.doc), Arc::downgrade(&state), body.to_string(), units.to_string(), notes.clone()));
+        kept.truncate(4);
+    });
+    notes
 }
 
 /// View `id` of `d` as it draws from `s` ([`DrawnView::new`]).
 pub fn drawn_view(s: &Session, d: &Drawing, id: u64) -> solidcraft_doc::Result<DrawnView> {
-    d.resolve_view(id).map(|view| DrawnView::new(s, view))
+    d.resolve_view(id).map(|view| DrawnView::of(s, d, view))
 }
 
 /// Why a saved view doesn't draw a body ([`left_out`]).
@@ -614,7 +683,8 @@ pub fn copy_for(placed: &Session, choice: &Choice) -> std::result::Result<ViewCo
     if let Some(row) = choice.configuration {
         copy.doc.configs.row(RowKey::Id(row)).ok_or(Unmeasured::NoConfiguration)?;
         // Whatever keeps it off is said as `NotConfigured`: the message, and the command it names, are dropped.
-        let put = crate::cmd::put_row(&mut copy, RowKey::Id(row), crate::drawing_scene::CMD).map_err(|_| Unmeasured::NotConfigured)?;
+        let put = crate::cmd::put_row(&mut copy, RowKey::Id(row), crate::drawing_scene::CMD, crate::cmd::Failures::Refuse)
+            .map_err(|_| Unmeasured::NotConfigured)?;
         failing = put.new_errors;
     }
     // A study sets the values it keys, and the joints' other values follow the solve; joint values
@@ -772,7 +842,15 @@ pub fn shown(s: &Session) -> std::result::Result<ShownSet, Unmeasured> {
     if bodies.is_empty() {
         Err(Unmeasured::NoBodies)
     } else {
-        Ok(ShownSet { state, bodies, uncut: None, closed: None, cut: BTreeMap::new(), section_edges: BTreeMap::new() })
+        Ok(ShownSet {
+            state,
+            bodies,
+            uncut: None,
+            closed: None,
+            cut: BTreeMap::new(),
+            section_edges: BTreeMap::new(),
+            part_names: Default::default(),
+        })
     }
 }
 
@@ -825,17 +903,16 @@ pub fn check_centre_view(d: &Drawing, view: u64, what: &str, cmd: &str) -> Resul
     }
 }
 
-/// Why a cutting line of `kind` can't be cut yet, if it can't (#13046): only full and offset
+/// Why a cutting line of `kind` can't be cut yet, if it can't (#13046): full, half and offset
 /// sections are cut so far.
 pub fn not_cut_yet_kind(kind: SectionKind) -> Option<&'static str> {
     match kind {
-        SectionKind::Full | SectionKind::Offset => None,
-        SectionKind::Half => Some("not supported yet: a half section"),
+        SectionKind::Full | SectionKind::Half | SectionKind::Offset => None,
         SectionKind::Aligned => Some("not supported yet: an aligned section"),
     }
 }
 
-/// Why section view `view` can't be drawn yet, if it can't (#13046): only full and offset sections'
+/// Why section view `view` can't be drawn yet, if it can't (#13046): full, half and offset sections'
 /// lines are cut so far, and a shaded part's picture isn't. The sheet scene refuses it; its settings stay
 /// editable. Pictures leave out every section view for now.
 pub fn not_cut_yet(view: &ResolvedView) -> Option<&'static str> {
@@ -844,6 +921,23 @@ pub fn not_cut_yet(view: &ResolvedView) -> Option<&'static str> {
         return Some(why);
     }
     (view.visual_style.value.is_shaded() || view.reference_style.value.is_shaded()).then_some("not supported yet: a shaded section view")
+}
+
+/// Why section view `id` of `drawing` cuts nothing, if it doesn't (#19405): its cutting line, carried
+/// on past its ends, crosses none of the parts its parent shows, so the exact cut ([`measured`])
+/// hatches nothing and keeps each part whole or takes it all away. A section is refused for it as
+/// it is made; a model change that leaves a saved line cutting nothing draws the placeholder. A view
+/// with nothing to measure for another reason, or with a part it can't cut (a mesh, a failed cut),
+/// is not judged here.
+pub fn cuts_nothing(s: &Session, drawing: &Drawing, id: u64) -> Option<&'static str> {
+    let view = drawn_view(s, drawing, id).ok()?;
+    let shown = shown_by(&mut ViewSessions::new(s), &view);
+    let misses = match measured(&shown, &view) {
+        Err(Unmeasured::CutAway) => true,
+        Ok((set, _)) => set.cut.is_empty() && set.uncut.is_none() && set.bodies.iter().any(|b| !b.reference),
+        Err(_) => false,
+    };
+    misses.then_some("the cutting line doesn't cross any part of the parent view: draw it across the view")
 }
 
 /// Why saved view `view` can't be drawn yet, if it can't, as it draws its parts apart (#13048): its
@@ -950,7 +1044,7 @@ pub(crate) fn measured_with_section<'a>(
         return Err(Unmeasured::NothingChosen);
     }
     let set = match &view.cut {
-        Some(cut) if matches!(cut.line.kind(), SectionKind::Full | SectionKind::Offset) => match section {
+        Some(cut) if not_cut_yet_kind(cut.line.kind()).is_none() => match section {
             Some(kept) => retained_section(&set, cut, kept)?,
             None => Cow::Owned(sectioned(&set, cut)?),
         },
@@ -979,7 +1073,7 @@ fn retained_section<'a>(set: &ShownSet, cut: &Cut, kept: &'a mut Option<Measured
 #[derive(Clone)]
 enum SectionCut {
     /// Kept (whole or cut) on the kept side, with how its cut faces are told.
-    Kept(Box<ModelBody>, Option<CutFaces>, SectionEdges),
+    Kept(Box<ModelBody>, Option<CutFaces>, SectionEdges, Arc<hatch::PartNames>),
     /// Nothing of the body lies on the kept side.
     Away,
     /// The cut failed or was cancelled: drawn uncut, with the reason.
@@ -1007,7 +1101,7 @@ fn warm_mesh_in_place(bodies: &[&ModelBody]) {
 }
 
 /// What a section view along `cut` shows of `set`: each model body cut along the line (by its plane
-/// for a full section, by its kept region for an offset one; [`ModelBody::section`] and
+/// for a full section, by its kept region for a half or offset one; [`ModelBody::section`] and
 /// [`ModelBody::offset_section`] remember it), the side its arrows point to kept, and a body with nothing
 /// on that side left out. Reference parts show whole around the cut, as context. Mesh bodies have no
 /// faces to cut, so they show whole, and so does a body whose cut fails: [`ShownSet::uncut`] says
@@ -1019,7 +1113,7 @@ fn sectioned(set: &ShownSet, cut: &Cut) -> std::result::Result<ShownSet, Unmeasu
 /// [`sectioned`], taking the cut of a body `earlier` holds unchanged ([`EarlierCut::of`]) instead of
 /// cutting it again; with what each body's cut came to now, for the next.
 fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::result::Result<(ShownSet, Vec<EarlierCut>), Unmeasured> {
-    let offset = cut.line.kind() == SectionKind::Offset;
+    let offset = cut.line.kind().cuts_by_region();
     let planes = cut.line.planes(&cut.parent).map_err(|e| e.to_string());
     let mut state = ModelState::clone(&set.state);
     let (mut bodies, mut meshes, mut failed, mut why_failed) = (Vec::new(), 0usize, 0usize, None);
@@ -1062,7 +1156,8 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
                 if telling.is_some() {
                     edges.wall_edges = hatch::shared_wall_edges(&section.body, planes);
                 }
-                SectionCut::Kept(Box::new(section), telling, edges)
+                let names = Arc::new(hatch::part_names(&section.body));
+                SectionCut::Kept(Box::new(section), telling, edges, names)
             }
             Ok(None) => SectionCut::Away,
             Err(e) => SectionCut::Failed(e.to_string()),
@@ -1094,6 +1189,7 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
         .collect();
     let mut results = outcomes.into_iter();
     let mut section_edges = BTreeMap::new();
+    let mut part_names = BTreeMap::new();
     let mut closed: Option<String> = None;
     for shown in &set.bodies {
         let Some(body) = set.body(shown) else { continue };
@@ -1111,7 +1207,7 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
             Err(why) => SectionCut::Failed(why.clone()),
         };
         match outcome {
-            SectionCut::Kept(section, telling, edges) => {
+            SectionCut::Kept(section, telling, edges, names) => {
                 if offset && closed.is_none() {
                     closed = body.section_note(&cut.line).ok().flatten();
                 }
@@ -1122,6 +1218,7 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
                     if let Some(telling) = telling {
                         cut_bodies.insert(shown.index, telling);
                     }
+                    part_names.insert(shown.index, names);
                     *slot = *section;
                 }
                 bodies.push(shown.clone());
@@ -1144,7 +1241,7 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
         (Some(meshes), Some(failed)) => Some(format!("{meshes}; {failed}")),
         (meshes, failed) => meshes.or(failed),
     };
-    Ok((ShownSet { state: Arc::new(state), bodies, uncut, closed, cut: cut_bodies, section_edges }, cuts))
+    Ok((ShownSet { state: Arc::new(state), bodies, uncut, closed, cut: cut_bodies, section_edges, part_names: Arc::new(part_names) }, cuts))
 }
 
 /// The extents of the bodies `shown` holds, seen on `basis`, or that they have nothing to measure:
@@ -1211,13 +1308,6 @@ pub fn detail_window(boundary: &Boundary, frame: &ViewFrame) -> Shape {
     }
 }
 
-/// Why detail view `view` can't be drawn yet, if it can't: its region is cut from its lines, and a
-/// shaded part's picture isn't cut yet.
-pub fn not_detailed_yet(view: &ResolvedView) -> Option<&'static str> {
-    let shaded = view.visual_style.value.is_shaded() || view.reference_style.value.is_shaded();
-    (view.detail.is_some() && shaded).then_some("not supported yet: a shaded detail view")
-}
-
 /// Saved view `id` of `drawing`, one of `s`'s design's drawings, on its sheet: the extents of what it
 /// shows on its plane ([`measured`]; a view's source is the design the drawing is in), grown by
 /// [`shows`] and its overlays' [`reach`], at its scale, with the model's middle on its centre ([`Drawing::view_centre`]); with nothing to
@@ -1230,6 +1320,7 @@ pub fn on_sheet(s: &Session, drawing: &Drawing, id: u64, cmd: &str) -> Result<On
 
 /// Where a saved view puts what it draws on its sheet ([`view_on_sheet`]).
 pub(crate) struct ViewOnSheet {
+    pub breaks: Option<solidcraft_geom::drawing_break::BreakMap>,
     /// The frame its records are laid out through, centred on the view.
     pub frame: ViewFrame,
     /// The view's centre, in paper mm from the sheet's lower-left corner.
@@ -1269,7 +1360,8 @@ pub(crate) fn view_on_sheet(s: &Session, d: &Drawing, id: u64, points_at_model: 
     else {
         return Err(NOT_DRAWN);
     };
-    Ok(ViewOnSheet { frame: through, centre, size, line_group: view.line_group.value, rotation: view.rotation })
+    let breaks = d.view(id).ok_or(NOT_DRAWN)?.break_map(view.scale.value).map_err(|_| NOT_DRAWN)?;
+    Ok(ViewOnSheet { frame: through, centre, size, line_group: view.line_group.value, rotation: view.rotation, breaks })
 }
 
 /// [`on_sheet`], drawn from `sessions`: one read of several views makes each copy once.
@@ -1311,6 +1403,23 @@ pub fn flat_measured(flat: &Result<Flat>) -> std::result::Result<(Extents, Aabb2
 /// A view drawing as `view` does on its sheet, from what [`measure`] and [`shows`] said of it, with the
 /// model's middle on `centre`; with nothing to measure, the placeholder.
 pub fn placed(view: &ResolvedView, measured: std::result::Result<(Extents, Aabb2), Unmeasured>, centre: Vec2, cmd: &str) -> Result<OnSheet> {
+    let (mut placed, frame) = unbroken_placement(view, measured, centre, cmd)?;
+    if placed.unmeasured.is_none()
+        && let Some(breaks) = &view.breaks
+    {
+        let map = breaks.map(view.scale.value).map_err(|e| bad(cmd, e.to_string()))?;
+        placed.boundary = solidcraft_feature_drawing::view_break::boundary(&frame, &map, placed.boundary).map_err(|e| bad(cmd, e.to_string()))?;
+    }
+    Ok(placed)
+}
+
+/// The original view on the sheet, before a saved break is applied to its contents.
+pub(crate) fn unbroken_placement(
+    view: &ResolvedView,
+    measured: std::result::Result<(Extents, Aabb2), Unmeasured>,
+    centre: Vec2,
+    cmd: &str,
+) -> Result<(OnSheet, ViewFrame)> {
     let scale = view.scale.value;
     let (extents, shows, unmeasured) = match measured {
         Ok((extents, shows)) => (extents, shows, None),
@@ -1322,8 +1431,9 @@ pub fn placed(view: &ResolvedView, measured: std::result::Result<(Extents, Aabb2
     };
     // A detail view's boundary is its region's: it shows nothing past it.
     let shows = view.detail.map_or(shows, |region| region.shape().bounds());
-    let boundary = view_frame(view, &extents.model, centre, cmd)?.boundary(&shows).map_err(|e| bad(cmd, e.to_string()))?;
-    Ok(OnSheet { boundary, extents, unmeasured })
+    let frame = view_frame(view, &extents.model, centre, cmd)?;
+    let boundary = frame.boundary(&shows).map_err(|e| bad(cmd, e.to_string()))?;
+    Ok((OnSheet { boundary, extents, unmeasured }, frame))
 }
 
 /// Each of `views` of `drawing` (one of `s`'s design's) whose boundary leaves its sheet's drawing
@@ -1334,7 +1444,7 @@ pub fn outside(s: &Session, drawing: &Drawing, views: &[u64], cmd: &str) -> Resu
     for &id in views {
         let view = drawing.view(id).ok_or_else(|| bad(cmd, format!("no view {}", ids::encode(id))))?;
         let placed = on_sheet_from(&mut sessions, drawing, id, cmd)?;
-        if leaves(sheet(drawing, view.sheet, cmd)?, &placed, cmd)? {
+        if leaves(paper(drawing, view.sheet, cmd)?.as_ref(), &placed, cmd)? {
             out.push((id, placed));
         }
     }
@@ -1344,6 +1454,11 @@ pub fn outside(s: &Session, drawing: &Drawing, views: &[u64], cmd: &str) -> Resu
 /// Sheet `id` of `drawing`.
 pub fn sheet<'a>(drawing: &'a Drawing, id: u64, cmd: &str) -> Result<&'a Sheet> {
     drawing.sheets.iter().find(|s| s.id == id).map(|s| &**s).ok_or_else(|| bad(cmd, format!("no sheet {}", ids::encode(id))))
+}
+
+/// The sheet's drawing context with its drafting border resolved for layout.
+pub(crate) fn paper<'a>(drawing: &'a Drawing, id: u64, cmd: &str) -> Result<std::borrow::Cow<'a, Sheet>> {
+    drawing.resolved_sheet(sheet(drawing, id, cmd)?).map_err(|error| bad(cmd, error.to_string()))
 }
 
 /// Where a sheet's views belong: inside `space` and off `block`. One rule for the views [`outside`]
@@ -1545,6 +1660,31 @@ mod tests {
         let result = solidcraft_kernel::watch::watching(Arc::new(Cancelled), || sectioned(&set, &cut)).unwrap();
         assert!(result.cut.is_empty());
         assert!(result.uncut.as_deref().is_some_and(|why| why.contains("cancelled")), "{:?}", result.uncut);
+    }
+
+    /// A half section keeps three quarters (#13046). On the front view (paper x is model X, paper y
+    /// is model Z) the line runs along Z = 10 to X = 20, then turns up, away from its arrows below
+    /// it: the 40 x 20 x 20 box loses its upper left quarter (X < 20, Z > 10), 4 000 of 16 000 mm³.
+    /// Only the first part cuts, so the box's one cut face is hatched, and the whole half still
+    /// reaches the box's far end.
+    #[test]
+    fn a_half_section_keeps_three_quarters() {
+        use solidcraft_doc::drawing::cutting_line::{ArrowSide, CuttingLine};
+        use solidcraft_geom::drawing_view::NamedView;
+
+        let mut s = Session::default();
+        s.execute("solid.box", &serde_json::json!({"length": 40, "width": 20, "height": 20})).unwrap();
+        let set = shown(&s).unwrap();
+        let points = vec![Vec2::new(-10.0, 10.0), Vec2::new(20.0, 10.0), Vec2::new(20.0, 30.0)];
+        let cut = Cut { parent: NamedView::Front.basis(), line: CuttingLine::new(SectionKind::Half, points, ArrowSide::Right).unwrap() };
+        assert_eq!(not_cut_yet_kind(SectionKind::Half), None);
+
+        let half = sectioned(&set, &cut).unwrap();
+        assert_eq!((half.bodies.len(), half.cut.len(), half.uncut.as_deref()), (1, 1, None));
+        let kept = half.body(&half.bodies[0]).unwrap();
+        assert!((kept.volume().unwrap() - 12_000.0).abs() < 1e-6, "{:?}", kept.volume());
+        let bounds = kept.body.exact_bounds().unwrap();
+        assert!((bounds.max.x - 40.0).abs() < 1e-9 && (bounds.max.z - 20.0).abs() < 1e-9, "{bounds:?}");
     }
 
     #[test]

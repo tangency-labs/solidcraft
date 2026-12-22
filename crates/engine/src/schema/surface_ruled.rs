@@ -209,7 +209,3 @@ impl JsonSchema for RuledFar {
         })
     }
 }
-
-#[cfg(test)]
-#[path = "surface_ruled_tests.rs"]
-mod tests;

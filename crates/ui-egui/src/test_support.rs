@@ -1,7 +1,7 @@
 //! Headless test fixtures. Callers retain frame counts, input and command parameters.
 use crate::{Services, SolveApp, scenario::Harness};
 use serde_json::{Value, json};
-use solidcraft_engine::{Sel, Session};
+use solidcraft_engine::Sel;
 
 // The generic frame and event helpers are the kit's; SolidCraft's tests use them under these names.
 pub(crate) use crate::ui_kit::test_support::{each_shape, key, pointer, raw_frame as frame, text_shapes};
@@ -95,7 +95,7 @@ pub(crate) fn host_data() {
 }
 
 pub(crate) fn app_with_script(script: Value) -> SolveApp {
-    let mut session = Session::default();
+    let mut session = solidcraft_engine_app::session();
     session.run_script(&script).unwrap();
     SolveApp::new(session, Services::default())
 }
@@ -108,6 +108,20 @@ pub(crate) fn run_all(app: &mut SolveApp, commands: Vec<(String, Value)>) {
     for (id, params) in commands {
         app.run(&id, params).unwrap();
     }
+}
+
+/// Run `id` for a test fixture. A command Assemble mode refuses (one that builds geometry) runs
+/// with the mode left for it and entered again after, so a fixture can add a part between drags.
+pub(crate) fn run_around_assemble(app: &mut SolveApp, id: &str, params: Value) -> Result<Value, String> {
+    use solidcraft_engine::cmd::mode::{Verdict, verdict};
+    let blocked = solidcraft_engine::find_command(id).is_some_and(|spec| verdict(&app.session, spec) == Verdict::Blocked);
+    if !blocked || !app.session.assembling() {
+        return app.run(id, params);
+    }
+    app.run("assemble.finish", json!({}))?;
+    let reply = app.run(id, params);
+    app.run("assemble.begin", json!({}))?;
+    reply
 }
 
 pub(crate) fn play(h: &mut Harness) {

@@ -103,7 +103,7 @@ fn labels_and_values_sit_by_the_cell_text_rule() {
         assert_eq!(lines.join(" "), cell["text"], "{}", cell["name"]);
         values += lines.len();
     }
-    assert_eq!(drawn.len(), 18 + values, "{:?}", drawn.iter().map(|r| &r.text).collect::<Vec<_>>());
+    assert_eq!(drawn.len(), 19 + values, "{:?}", drawn.iter().map(|r| &r.text).collect::<Vec<_>>());
     let d = s.drawing("test").unwrap().clone();
     let scene = build(&s, &d, sheet).unwrap().scene;
     let group = scene.groups.last().unwrap();
@@ -618,5 +618,92 @@ fn a_word_too_wide_at_2_5_mm_is_clipped_not_shrunk_further() {
 fn the_least_size_is_2_5_mm_or_the_cells_own() {
     for (cap, least) in [(5.0, 2.5), (3.5, 2.5), (2.5, 2.5), (1.8, 1.8), (10.0, 4.0)] {
         assert!((least_cap(cap) - least).abs() < 1e-12, "{cap}: {}", least_cap(cap));
+    }
+}
+
+/// The built-in title block declares the drawing's primary linear dimension units (ASME Y14.5-2018
+/// §1.6 / ISO 129-1) in its `units` cell, following both fixed drawing units and the model's units,
+/// with its label and value fitting inside the cell without warnings.
+#[test]
+fn the_built_in_title_block_declares_the_drawings_primary_units() {
+    let (mut s, sheet) = drawing();
+    // Default model units (mm) with drawing.units = follow_model.
+    let unit_cell = cells(&mut s).into_iter().find(|c| c["name"] == "units").expect("built-in block has a `units` cell");
+    assert_eq!(unit_cell["text"], json!("mm"));
+    assert_eq!(notes(&mut s, "units"), Value::Null);
+    let drawn = runs(&s, sheet);
+    let label = find(&drawn, "Dimensions in");
+    let value = find(&drawn, "mm");
+    let cell_layout = placed(&s, "units");
+    let label_end = label.glyphs.last().map_or(label.origin.x, |g| label.origin.x + g.x + g.advance);
+    assert!(label_end <= cell_layout.value_box.max.x + 1e-6, "label ends at {label_end}, past {}", cell_layout.value_box.max.x);
+    let value_end = value.glyphs.last().map_or(value.origin.x, |g| value.origin.x + g.x + g.advance);
+    assert!(value_end <= cell_layout.value_box.max.x + 1e-6, "value ends at {value_end}, past {}", cell_layout.value_box.max.x);
+
+    // Changing drawing units to inches updates both inspect and the sheet scene.
+    run(&mut s, "drawing.set", json!({"units": "in"}));
+    assert_eq!(cells(&mut s).into_iter().find(|c| c["name"] == "units").unwrap()["text"], json!("in"));
+    assert_eq!(notes(&mut s, "units"), Value::Null);
+    find(&runs(&s, sheet), "in");
+
+    // Following the model reflects the design's units when the design is in inches.
+    run(&mut s, "drawing.set", json!({"units": "follow_model"}));
+    run(&mut s, "drawing.close", json!({}));
+    run(&mut s, "document.units", json!({"units": "in"}));
+    run(&mut s, "drawing.open", json!({"drawing": "Untitled"}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    assert_eq!(cells(&mut s).into_iter().find(|c| c["name"] == "units").unwrap()["text"], json!("in"));
+    find(&runs(&s, sheet), "in");
+}
+
+/// A new drawing from each built-in template (#24621): every label, and every word the template
+/// types over a cell, fits its cell at its own size, so `drawing.inspect` notes no fit on any cell.
+#[test]
+fn every_built_in_word_fits_its_cell() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
+    let mut over = Vec::new();
+    for template in solidcraft_doc::drawing::template::BUILT_INS {
+        run(&mut s, "drawing.create", json!({"template": template}));
+        for cell in cells(&mut s) {
+            let fit: Vec<&Value> = cell["notes"].as_array().into_iter().flatten().filter(|note| note.get("fit").is_some()).collect();
+            if !fit.is_empty() {
+                over.push(format!("{template} {}: {:?} {fit:?}", cell["name"], cell["text"]));
+            }
+        }
+        run(&mut s, "drawing.close", json!({}));
+    }
+    assert!(over.is_empty(), "{over:#?}");
+}
+
+/// A label too wide for its cell (#24621) is set as a value's line is: smaller to fit the width a
+/// value has below it, though never under 2.5 mm (#25953), then clipped with an ellipsis, never
+/// past the cell; `drawing.inspect` notes each.
+#[test]
+fn a_label_too_wide_for_its_cell_stays_inside_it() {
+    let (mut s, sheet) = drawing();
+    let mut block = serde_json::to_value(solidcraft_geom::title_block::default_block()).unwrap();
+    let block_cells = block["cells"].as_array_mut().unwrap();
+    let mut relabel = |name: &str, text: &str, cap_mm: f64| {
+        let cell = block_cells.iter_mut().find(|c| c["name"] == name).unwrap();
+        cell["label"] = json!({"text": text, "cap_mm": cap_mm});
+    };
+    // A 3.5 mm label has room to shrink; the built-in 2.5 mm is the least there is, so it clips.
+    relabel("department", "Department", 3.5);
+    relabel("language", "Language code", 2.5);
+    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": block}));
+    let drawn = runs(&s, sheet);
+    for (name, whole, said) in
+        [("department", Some("Department"), json!([{"fit": "width"}])), ("language", None, json!([{"fit": "width"}, {"fit": "clipped"}]))]
+    {
+        let cell = placed(&s, name);
+        let label = drawn.iter().find(|r| r.origin.dist(cell.label_at.unwrap()) < 1e-9).unwrap_or_else(|| panic!("{name}'s label is drawn"));
+        let end = label.glyphs.last().map_or(label.origin.x, |g| label.origin.x + g.x + g.advance);
+        assert!(end <= cell.value_box.max.x + 1e-6, "{name}'s label `{}` ends at {end}, past {}", label.text, cell.value_box.max.x);
+        match whole {
+            Some(text) => assert_eq!(label.text, text),
+            None => assert!(label.text.starts_with("Lang") && label.text.ends_with(ELLIPSIS), "{}", label.text),
+        }
+        assert_eq!(notes(&mut s, name), said, "{name}");
     }
 }

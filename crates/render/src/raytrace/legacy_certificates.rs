@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     ProductScene,
-    job::{CancelToken, DielectricBoundary, ImageRequest, RaytraceOptions},
+    job::{self, CancelToken, DielectricBoundary, DielectricOptions, ErrorCode, ImageRequest, JobError, RaytraceOptions},
 };
 use cad_values::Vec3;
 use solidcraft_geom::prelude::*;
@@ -34,12 +34,22 @@ pub(crate) struct Task {
     pupil: Option<(Vec3, f64)>,
 }
 
-fn selected_box_capacity(scene: &ProductScene, options: &RaytraceOptions) -> Result<usize> {
-    if options.dielectrics.len() > MAX_OVERRIDES {
-        return Err(TraceError::InvalidInput("too many dielectric overrides"));
+/// A refusal of one body's glass, naming the body, as the overlap refusals do (#30319). Other
+/// errors (limits, cancellation, internal ones) are left as they are.
+pub(crate) fn naming(e: JobError, input: Option<&DielectricOptions>) -> JobError {
+    match input {
+        Some(input) if e.code == ErrorCode::InvalidScene => JobError::new(e.code, format!("{}: {}", e.message, input.body_name)),
+        _ => e,
     }
-    let mut maximum = 0;
-    for input in &options.dielectrics {
+}
+
+fn selected_box_capacity(scene: &ProductScene, options: &RaytraceOptions) -> job::Result<usize> {
+    if options.dielectrics.len() > MAX_OVERRIDES {
+        return Err(super::image::error(TraceError::InvalidInput("too many dielectric overrides")));
+    }
+    // The triangles a closed box of `input` needs room for (0: a thin sheet), or why its glass
+    // is refused.
+    let capacity = |input: &DielectricOptions| -> Result<usize> {
         let body = scene.meshes.get(input.body_index).ok_or(TraceError::InvalidInput("dielectric body ordinal"))?;
         if body.name != input.body_name {
             return Err(TraceError::InvalidInput("dielectric captured body identity mismatch"));
@@ -49,34 +59,40 @@ fn selected_box_capacity(scene: &ProductScene, options: &RaytraceOptions) -> Res
         }
         if input.boundary == DielectricBoundary::ClosedBox {
             BoxTask::required_bytes(body.mesh.triangles.len())?;
-            maximum = maximum.max(body.mesh.triangles.len());
+            Ok(body.mesh.triangles.len())
         } else if !(1..=2).contains(&body.mesh.triangles.len()) || body.mesh.positions.len() > 36 {
-            return Err(TraceError::InvalidInput("unsupported dielectric boundary tessellation"));
+            Err(TraceError::InvalidInput("unsupported dielectric boundary tessellation"))
+        } else {
+            Ok(0)
         }
+    };
+    let mut maximum = 0;
+    for input in &options.dielectrics {
+        maximum = maximum.max(capacity(input).map_err(|e| naming(super::image::error(e), Some(input)))?);
     }
     Ok(maximum)
 }
 
 impl Task {
-    pub(crate) fn required_bytes(scene: &ProductScene, options: &RaytraceOptions) -> Result<u64> {
+    pub(crate) fn required_bytes(scene: &ProductScene, options: &RaytraceOptions) -> job::Result<u64> {
         if options.dielectrics.is_empty() || options.path.is_some() {
             return Ok(0);
         }
         let maximum = selected_box_capacity(scene, options)?;
-        let buffers = if maximum == 0 { 0 } else { BoxTask::required_bytes(maximum)? };
-        buffers.checked_add(size_of::<Self>() as u64).ok_or(TraceError::MemoryLimit)
+        let buffers = if maximum == 0 { 0 } else { BoxTask::required_bytes(maximum).map_err(super::image::error)? };
+        buffers.checked_add(size_of::<Self>() as u64).ok_or_else(|| super::image::error(TraceError::MemoryLimit))
     }
 
-    pub(super) fn new(scene: &ProductScene, request: &ImageRequest, options: &RaytraceOptions) -> Result<Self> {
+    pub(super) fn new(scene: &ProductScene, request: &ImageRequest, options: &RaytraceOptions) -> job::Result<Self> {
         Self::required_bytes(scene, options)?;
         let maximum = selected_box_capacity(scene, options)?;
         let mut boxes = Vec::new();
         if maximum != 0 {
-            boxes.try_reserve_exact(1).map_err(|_| TraceError::AllocationFailed)?;
+            boxes.try_reserve_exact(1).map_err(|_| super::image::error(TraceError::AllocationFailed))?;
             if boxes.capacity() != 1 {
-                return Err(TraceError::MemoryLimit);
+                return Err(super::image::error(TraceError::MemoryLimit));
             }
-            boxes.push(BoxTask::new(maximum)?);
+            boxes.push(BoxTask::new(maximum).map_err(super::image::error)?);
         }
         Ok(Self {
             values: [None; MAX_OVERRIDES],
@@ -91,6 +107,12 @@ impl Task {
 
     pub(super) fn ready(&self) -> bool {
         self.stage == Stage::Done
+    }
+
+    /// The glass binding the current step checks on its own (its shape or its box), for a
+    /// refusal to name; `None` while bindings are compared with each other or the lens.
+    pub(super) fn checking<'a>(&self, options: &'a RaytraceOptions) -> Option<&'a DielectricOptions> {
+        matches!(self.stage, Stage::Shape | Stage::Box | Stage::FinishBox).then(|| options.dielectrics.get(self.i)).flatten()
     }
     pub(super) fn into_proof(self, work_used: u64) -> Result<super::image::CertifiedOptics> {
         if !self.ready() {

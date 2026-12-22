@@ -4,6 +4,7 @@
 //! would overlap are refused, and the body becomes its folded sheet. Shells and bent sections,
 //! sheet metal already, are Recognize's (`recognize`), which reads one side of them.
 
+use cad_geom::det::DetMath;
 use solidcraft_derive::json;
 use std::f64::consts::{FRAC_PI_2, PI, SQRT_2};
 
@@ -290,6 +291,74 @@ fn a_ring_through_the_commands_is_refused_and_picked_faces_skip_none() {
     assert!(bends.len() == 3 && bends.iter().all(|b| (b["angle_deg"].as_f64().unwrap_or(0.0) - 90.0).abs() < 1e-9), "{flat}");
 }
 
+/// #29448: a face that can't be a panel is refused by its name as well as a point on its edge
+/// (which the face beside it shares), and that name passed back as `skip` leaves it out.
+#[test]
+fn a_refused_face_is_named_so_skip_can_leave_it_out() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 10, "body_name": "Body1"}));
+    run(&mut s, "solid.sphere", json!({"center": [20, 20, 10], "diameter": 20, "operation": "join"}));
+    let refused = s.execute("sheet.convert", &json!({"body": "Body1"})).unwrap_err().to_string();
+    assert!(refused.contains("is not developable. Skip it (`"), "{refused}");
+    let name = refused.split("Skip it (`").nth(1).and_then(|r| r.split('`').next()).unwrap_or_default().to_string();
+    assert!(refused.contains(&format!("the face `{name}` at (")), "{refused}");
+    let faces = run(&mut s, "model.faces", json!({"body": "Body1"}));
+    assert!(faces.to_string().contains(&format!("\"{name}\"")), "{name} is no face of model.faces: {faces}");
+    if let Err(again) = s.execute("sheet.convert", &json!({"body": "Body1", "skip": [name]})) {
+        assert!(!again.to_string().contains(&format!("`{name}`")), "skipping `{name}`: {again}");
+    }
+}
+
+/// The faces a refusal tells the user to skip are named as well (#29448's sibling refusals): the
+/// point given for each is on its edge, which the face beside it shares, so given back as `skip`
+/// it may leave out that face instead. The block 20 x 20 x 1:
+/// - whole, under a rule 0.45 thick (gap 0.1), its four sides are left no material (each mitred in
+///   0.45 + 0.1/√2 = 0.520711 from both long edges, 1.041421 > 1): their points are the block's
+///   vertical corner edges, each two sides', and skipping those points skipped one side twice and
+///   left another. Skipped by the names given, the top and the bottom are two panels, 0.45 + 0.45
+///   = 0.9 < 1 apart: no overlap.
+/// - its four sides skipped, under a rule 0.6 thick, the top and the bottom overlap (z 0.4 … 0.6);
+///   the bottom's point (0, 10, 0) is on its edge with the skipped −x side. Skipping either name
+///   given leaves one panel.
+#[test]
+fn the_faces_a_refusal_says_to_skip_are_named_so_skip_leaves_them_out() {
+    let names_in = |e: &str, after: &str| -> Vec<String> {
+        e.split(after)
+            .nth(1)
+            .and_then(|r| r.split(')').next())
+            .map_or_else(Vec::new, |r| r.split(", ").map(|n| n.trim_matches('`').to_string()).collect())
+    };
+    let mut s = Session::default();
+    thin_block(&mut s);
+    rule(&mut s, "Thin", 0.45, TEST.k_factor, 0.45, 0.1);
+    let refused = s.execute("sheet.convert", &json!({"body": "Block"})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(refused.matches("the panel from the face at").count() == 4 && refused.contains("leave it no material"), "{refused}");
+    let sides = names_in(&refused, "skip those faces (");
+    let distinct: std::collections::BTreeSet<&String> = sides.iter().collect();
+    assert!(sides.len() == 4 && distinct.len() == 4, "four sides, each named: {refused}");
+    run(&mut s, "sheet.convert", json!({"body": "Block", "skip": sides}));
+    let st = s.model.state();
+    assert_eq!(st.surface_sheets.first().map(|k| k.sheet.panels.len()), Some(2), "the top and the bottom");
+
+    let mut s = Session::default();
+    thin_block(&mut s);
+    rule(&mut s, "Thick", 0.6, TEST.k_factor, 0.6, 0.6);
+    let sides = json!([[10.0, 0.0, 0.5], [20.0, 10.0, 0.5], [10.0, 20.0, 0.5], [0.0, 10.0, 0.5]]);
+    let refused = s.execute("sheet.convert", &json!({"body": "Block", "skip": sides})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(refused.contains("overlap at (10.000, 10.000, 0.500)"), "{refused}");
+    let panels = names_in(&refused, "Skip one of the faces (");
+    assert_eq!(panels.len(), 2, "both panels named: {refused}");
+    for name in panels {
+        let mut t = Session::default();
+        thin_block(&mut t);
+        rule(&mut t, "Thick", 0.6, TEST.k_factor, 0.6, 0.6);
+        let mut skip = sides.as_array().cloned().unwrap_or_default();
+        skip.push(json!(name));
+        run(&mut t, "sheet.convert", json!({"body": "Block", "skip": skip}));
+        assert_eq!(t.model.state().surface_sheets.first().map(|k| k.sheet.panels.len()), Some(1), "skipping `{name}`");
+    }
+}
+
 /// A block 20 x 20 x 1 on XY, its corner at the origin.
 fn thin_block(s: &mut Session) {
     run(s, "solid.box", json!({"length": 20, "width": 20, "height": 1, "body_name": "Block"}));
@@ -315,7 +384,7 @@ fn a_thin_block_converts_to_six_panels_parted_by_rips() {
     assert_eq!((c.sheet.panels.len(), ripped, c.development.zones.len(), c.development.pieces.len()), (6, 12, 0, 6));
     assert!(c.thickness == t && c.own_thickness.is_none(), "the rule's thickness, none read off the body");
     let cut = t + gap / SQRT_2;
-    let flat = 2.0 * (20.0 - 2.0 * cut).powi(2) + 4.0 * (20.0 - 2.0 * cut) * (1.0 - 2.0 * cut);
+    let flat = 2.0 * (20.0 - 2.0 * cut).det_powi(2) + 4.0 * (20.0 - 2.0 * cut) * (1.0 - 2.0 * cut);
     assert!((flat - 824.706309).abs() < 1e-6, "{flat}");
     assert!((area(&c) - flat).abs() < 1e-9 * flat, "{} vs {flat}", area(&c));
     let (v, _) = folded(&c);
@@ -1102,6 +1171,54 @@ fn picked_corner(s: &Session, picks: [Vec3; 2]) -> solidcraft_doc::Result<[solid
     Ok([sheet.bend_source_edge(first, body)?, sheet.bend_source_edge(second, body)?])
 }
 
+/// A rip is a square cut in the flat pattern, not a bevel through the blank's thickness: no wall
+/// of the joined corner faces along the diagonal, and each panel is cut back the same distance,
+/// t + gap / sqrt(2) at a right angle (gap / sqrt(2) on the other side of the turn), which leaves
+/// the two panels' nearest metal exactly the gap apart. A corner with no kind given, or an
+/// explicit null, is a rip.
+#[test]
+fn a_corner_is_a_rip_with_square_ends_unless_told_otherwise() {
+    let t = TEST.thickness;
+    let gap = 0.1;
+    let joined = |kind: Option<serde_json::Value>| {
+        let mut s = thickened_plate(t);
+        run(&mut s, "sheet.flange", json!({"edges": [[50, 0, t], [100, 30, t]], "height": 20}));
+        let [covering, covered] = picked_corner(&s, [Vec3::new(50.0, 0.0, 12.0), Vec3::new(100.0, 30.0, 12.0)]).unwrap();
+        let mut params = json!({"covering": covering, "covered": covered, "gap": gap});
+        if let Some(kind) = kind {
+            params["kind"] = kind;
+        }
+        run(&mut s, "sheet.corner_join", params);
+        s
+    };
+    let volume = body_volume(&joined(Some(json!("butt"))), "Plate");
+    for kind in [None, Some(serde_json::Value::Null), Some(json!("butt"))] {
+        let s = joined(kind.clone());
+        let state = s.model.state();
+        let (sheet, body) = (state.surface_sheets.first().unwrap(), state.body("Plate").unwrap());
+        let diagonal = |n: Vec3| (n.x.abs() - 1.0 / SQRT_2).abs() < 1e-6 && (n.y.abs() - 1.0 / SQRT_2).abs() < 1e-6 && n.z.abs() < 1e-6;
+        let beveled = (0..body.body.face_count()).filter_map(|face| body.body.planar_face(face)).filter(|plane| diagonal(plane.normal())).count();
+        assert_eq!(beveled, 0, "{kind:?}: the panels' ends stay square to their faces");
+        let rips = sheet
+            .sheet
+            .joints
+            .iter()
+            .filter_map(|joint| match &joint.kind {
+                solidcraft_feature_sheet_metal::JointKind::Rip(rip) => Some(rip),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        let [rip] = rips.as_slice() else { panic!("{kind:?}: one rip: {rips:?}") };
+        assert_eq!(rip.lap, solidcraft_feature_sheet_metal::Lap::Miter { gap }, "{kind:?}");
+        let turn = *rip.turns.first().unwrap();
+        assert!((turn.abs() - FRAC_PI_2).abs() < 1e-9, "{kind:?}: a right-angle corner, not {turn}");
+        let cuts = rip.lap.cuts(turn, t);
+        let want = if turn > 0.0 { t + gap / SQRT_2 } else { gap / SQRT_2 };
+        assert!((cuts.0 - want).abs() < 1e-9 && (cuts.1 - want).abs() < 1e-9, "{kind:?}: flat cut {cuts:?}, not {want}");
+        assert!((body_volume(&s, "Plate") - volume).abs() < 1e-9, "{kind:?}: the same metal as an explicit butt");
+    }
+}
+
 /// Corner Join joins a corner of a box made sheet metal by Convert as it joins the same corner
 /// made by two edge flanges (#25526). The box 100 x 60 x 20 converted from its floor, front and
 /// right side is the same metal as the plate flanged up its front and right edges (see
@@ -1156,4 +1273,45 @@ fn a_converted_corner_joins_as_the_same_flanged_corner_does() {
             }
         }
     }
+}
+
+/// A plate stood on its edge by a turn of 90 degrees has an up of about 6e-17 on one face and
+/// -6e-17 on the other. Recognize chose the start face by which was more up, so the same plate,
+/// turned by -90 or by 270 degrees, was read from its upper face or from its lower: its reference
+/// surface at y = 2 or at y = 0. Equal to rounding, they are alike: the face most along y is the start.
+#[test]
+fn a_plate_turned_up_on_its_edge_has_the_same_reference_surface_however_it_was_turned() {
+    let surface = |angle: &str| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 2, "body_name": "Plate"}));
+        run(&mut s, "solid.move", json!({"bodies": ["Plate"], "axis": [1, 0, 0], "angle": angle}));
+        let c = recognize(&s, "Plate", TEST, &[], &[]).unwrap_or_else(|e| panic!("{angle}: {e}"));
+        let place = c.places.first().copied().unwrap_or_else(|| panic!("{angle}: no panel"));
+        (place.shift.y, place.z.y)
+    };
+    let (up, down) = (surface("-90 deg"), surface("270 deg"));
+    assert!((up.0 - down.0).abs() < 1e-9 && (up.1 - down.1).abs() < 1e-9, "-90 deg: {up:?}, 270 deg: {down:?}");
+}
+
+/// `sheet-recognize-turned-plate-0.62.0.sc` was saved by SolidCraft 0.62.0: a 100 x 60 x 2 `Plate`
+/// turned 270 degrees about x, recognized with the default 2.5 mm rule and flanged 20 mm on a long
+/// edge. 0.62.0 read it from its face at y = 0, so its sheet is y = 0 to 2.5. Now it is read as the
+/// same plate turned -90 degrees: y = -0.5 to 2. Opened, the design says the plate came out
+/// differently and keeps it as saved; Undo shows the rebuilt one.
+#[test]
+fn a_flanged_turned_plate_saved_by_0_62_0_says_it_came_out_differently() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("turned-plate.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-recognize-turned-plate-0.62.0.sc")).unwrap();
+    let mut s = Session::default();
+    let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!(opened.to_string().contains("came out differently"), "{opened}");
+    // In the sheet 0.62.0 made (y = 0 to 2.5), past the one rebuilt now (y = -0.5 to 2).
+    let at = |s: &mut Session, y: f64| {
+        let got = run(s, "inspect.classify_points", json!({"body": "Plate", "points": [[50, y, -30]]}));
+        got["results"][0]["class"].as_str().unwrap_or_default().to_string()
+    };
+    assert_eq!((at(&mut s, 2.25), at(&mut s, -0.25)), ("inside".into(), "outside".into()), "kept as it was saved");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!((at(&mut s, 2.25), at(&mut s, -0.25)), ("outside".into(), "inside".into()), "rebuilt");
 }

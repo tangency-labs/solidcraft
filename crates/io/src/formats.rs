@@ -138,12 +138,19 @@ const UP_Y: OptionSpec = OptionSpec {
     kind: OptionKind::Choice { choices: &[("y", "The file has Y up"), ("z", "Keep the file's axes (Z up)")], default: 0 },
 };
 
-/// What imported bodies are named after (see [`crate::StepNames`]).
+/// What imported bodies are named after (see [`crate::StepNames`]). The first choice is the
+/// command's own default (`auto`), which the dialog shows and, untouched, leaves the command to
+/// use; each other choice is then sent when picked.
 const STEP_NAMES: OptionSpec = OptionSpec {
     param: "names",
     label: "Body names",
     kind: OptionKind::Choice {
-        choices: &[("solid", "The solid's own name"), ("product", "The part that holds it"), ("instance", "The assembly occurrence")],
+        choices: &[
+            ("auto", "Automatic"),
+            ("solid", "The solid's own name"),
+            ("product", "The part that holds it"),
+            ("instance", "The assembly occurrence"),
+        ],
         default: 0,
     },
 };
@@ -215,7 +222,17 @@ const KICAD_IMPORT: &[OptionSpec] = &[
             from_file: Some(crate::kicad_file_thickness),
         },
     },
+    OptionSpec {
+        param: "component_bodies",
+        label: "Component bodies",
+        kind: OptionKind::Choice { choices: &[("mesh", "Mesh"), ("solid", "Solid")], default: 0 },
+    },
     OptionSpec { param: "representation", label: "Board", kind: OptionKind::Choice { choices: &[("brep", "Solid"), ("mesh", "Mesh")], default: 0 } },
+    OptionSpec {
+        param: "solder_mask",
+        label: "Solder mask",
+        kind: OptionKind::Choice { choices: &[("none", "None"), ("mesh", "Modeled")], default: 0 },
+    },
 ];
 
 /// Binary is the `stl` format value, ASCII is `stla` (see `file.export`).

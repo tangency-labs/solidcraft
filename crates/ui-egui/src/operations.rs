@@ -114,6 +114,10 @@ enum Cancel {
     Verify,
     /// A Thickness analysis measuring beside the window.
     Thickness,
+    /// A Motion Study step solving beside the window.
+    MotionStudy,
+    /// Check Drawing checking beside the window.
+    DrawingCheck,
     /// Opening a feature's editor.
     FeatureEdit,
     /// An agent's command.
@@ -207,7 +211,10 @@ fn command_name(id: &str) -> String {
 pub fn current(app: &SolveApp) -> Vec<Row> {
     let mut rows = Vec::new();
     // The bodies of a design just opened, meshed for the view.
-    if let Some((done, total)) = crate::open_meshing::progress(app) {
+    // The live staged preview already has a cancellable file row.
+    if !crate::file_load::browser_preview(app)
+        && let Some((done, total)) = crate::open_meshing::progress(app)
+    {
         rows.push(Row { steps: Some((done, total)), ..Row::new("meshing".into(), tr!("operations.meshing").to_string()) });
     }
     // A drawing being read for the Insert SVG/DXF window before its placement window opens.
@@ -245,6 +252,23 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
             ..Row::new(crate::thickness_job::key(m), command_name("inspect.thickness"))
         });
     }
+    // A Motion Study step solving: the step of how many, once it has taken long enough to show.
+    if let Some(solve) = crate::motion_study_job::solving(app).filter(|s| s.long()) {
+        rows.push(Row {
+            steps: Some((solve.step as usize, solve.total as usize)),
+            completed: true,
+            cancelling: solve.cancelling(),
+            cancel: Some(Cancel::MotionStudy),
+            ..Row::new(crate::motion_study_job::KEY.to_string(), command_name("motion.study"))
+        });
+    }
+    if let Some(check) = &app.drawing_check {
+        rows.push(Row {
+            queued: check.queued(),
+            cancel: Some(Cancel::DrawingCheck),
+            ..Row::new(crate::drawing_check_job::key(check), command_name("drawing.check"))
+        });
+    }
     if let Some(saving) = &app.saving {
         let command = saving.command();
         let (steps, percent) = work_steps(&saving.progress).map_or((None, false), |(steps, percent)| (Some(steps), percent));
@@ -252,7 +276,7 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
             steps,
             percent,
             cancelling: saving.progress.is_cancelled(),
-            cancel: Some(Cancel::Save),
+            cancel: (!saving.progress.is_committing()).then_some(Cancel::Save),
             ..Row::new(format!("save:{command}"), command_name(command))
         });
     }
@@ -262,7 +286,7 @@ pub fn current(app: &SolveApp) -> Vec<Row> {
         let key = format!("file:{}", file.serial);
         let label = if file.name.is_empty() { command_name(file.command) } else { format!("{} {}", command_name(file.command), file.name) };
         let label = match file.importer_status {
-            Some(stage) => format!("{label}: {stage}"),
+            Some(stage) => format!("{label}: {}", stage.text),
             None => label,
         };
         let cancel = if file.waiting {
@@ -473,12 +497,15 @@ pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
         // Dropping the job stops its worker; the dialog stays open with its inputs.
         Cancel::Apply => app.applying = None,
         Cancel::History => {
-            app.deferred = None;
+            if let Some(job) = app.deferred.take() {
+                app.redefine_after_finish.take_if(|(serial, _, _)| *serial == job.serial);
+            }
             app.start_after_roll = None;
         }
         Cancel::HistoryQueued(n) => {
             if n < app.deferred_queue.len() {
-                app.deferred_queue.remove(n);
+                let (_, _, removed) = app.deferred_queue.remove(n);
+                app.redefine_after_finish.take_if(|(serial, _, _)| *serial == removed);
             }
         }
         Cancel::DeleteCheck => {
@@ -511,6 +538,17 @@ pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
                 return Err(format!("no operation `{}` is under way", row.key));
             }
         }
+        // It stops at its next check: the pose that landed last stays shown.
+        Cancel::MotionStudy => {
+            if !crate::motion_study_job::cancel(app) {
+                return Err(format!("no operation `{}` is under way", row.key));
+            }
+        }
+        Cancel::DrawingCheck => {
+            if !crate::drawing_check_job::cancel(app) {
+                return Err(format!("no operation `{}` is under way", row.key));
+            }
+        }
         Cancel::FeatureEdit => {
             if let Some(edit) = app.pending_feature_edit.as_mut() {
                 edit.cancel();
@@ -529,6 +567,9 @@ pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
         Cancel::Save => {
             if let Some(saving) = &app.saving {
                 saving.progress.cancel();
+                if !saving.progress.is_cancelled() {
+                    return Err(tr!("operations.cannot_cancel", name = &row.label));
+                }
             }
             return Ok(());
         }
@@ -760,10 +801,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &egui::Ui, view: Rect) {
     let height = 2.0 * pad + n * ROW + (n - 1.0).max(0.0) * gap;
     let bottom = app.frame_rate.top.filter(|top| top.is_finite() && *top > view.top()).map_or(view.bottom() - MARGIN, |top| top - 6.0);
     let at = Rect::from_min_max(pos2(view.right() - MARGIN - WIDTH, bottom - height), pos2(view.right() - MARGIN, bottom));
-    let mut column = crate::frame_rate::beside_panes(at, view, &crate::shell::covered_rects(app));
-    if let Some(nav) = app.viewport.layout.as_ref().map(|l| l.navigation).filter(|n| n.is_positive() && n.intersects(column.expand(4.0))) {
-        column = column.translate(vec2(0.0, nav.top() - 6.0 - column.bottom()));
-    }
+    let column = crate::frame_rate::clear_corner_controls(app, &ctx, at, view);
     let bottom = column.bottom();
     // Each row slides to its place: the rows above one that went move down into its place.
     let mut target = bottom - pad;
@@ -869,9 +907,44 @@ fn paint_row(ui: &egui::Ui, painter: &egui::Painter, t: &Tokens, row: &Row, alph
         None => {}
     }
     if let Some(status) = row.status() {
-        crate::ui_kit::paint_anchored(painter, bar.center(), Align2::CENTER_CENTER, status, FontId::monospace(t.font_small), fade(t.text));
+        // The text keeps to the bar (#29122): one wider than it would run over the name and the X.
+        let font = FontId::monospace(t.font_small);
+        let room = (bar.width() - 8.0).max(0.0);
+        let fits = |text: &str| painter.layout_no_wrap(text.to_string(), font.clone(), Color32::PLACEHOLDER).size().x <= room;
+        let (shown, cut) = status_over_bar(&status, fits);
+        let job = egui::text::LayoutJob {
+            wrap: egui::text::TextWrapping::truncate_at_width(room),
+            ..egui::text::LayoutJob::simple_singleline(shown, font, fade(t.text))
+        };
+        let galley = painter.layout_job(job);
+        let cut = cut || galley.elided;
+        let rise = egui::galley_cap_ink_rise(painter, &galley);
+        let at = Align2::CENTER_CENTER.anchor_size(bar.center(), galley.size()).translate(vec2(0.0, -rise));
+        painter.galley(at.min, galley, fade(t.text));
+        if cut {
+            let _ = ui.interact(bar, egui::Id::unique(("sc_operation_status", &row.key)), Sense::hover()).backing_on_hover_text(status);
+        }
     }
     row.cancellable() && response.clicked()
+}
+
+/// What a row shows over its bar of `status`, and whether that is less than all of it: all of it
+/// when `fits` says so. Otherwise its parts (`Feature 1 of 1 · Part 1019 of 2025`) go from the
+/// front, behind a "…", until the rest fits: the last part is the one that counts up. A last part
+/// that does not fit either is returned as it is, for the painter to cut at the bar's width.
+fn status_over_bar(status: &str, fits: impl Fn(&str) -> bool) -> (String, bool) {
+    if fits(status) {
+        return (status.to_string(), false);
+    }
+    let mut rest = status;
+    while let Some((_, tail)) = rest.split_once(" · ") {
+        let shown = format!("… {tail}");
+        if fits(&shown) {
+            return (shown, true);
+        }
+        rest = tail;
+    }
+    (rest.to_string(), true)
 }
 
 /// `ui.operations`: list the operations under way (`{}`), or cancel one (`{"cancel": key}`).
@@ -952,6 +1025,22 @@ mod tests {
         assert!(seen[1] > seen[0] && seen[4] < 0.4 && (seen[8] - 1.0).abs() < 1e-9, "{seen:?}");
         assert_eq!(overall_steps((0, 0), None), None);
         assert_eq!(overall_steps((0, 0), Some(("reading", 1, 2))), Some((250, 1000)));
+    }
+
+    /// A text wider than its bar keeps the part that counts up (#29122): the parts before it go,
+    /// behind a "…". One that fits is shown whole, and a single part too wide is left to the
+    /// painter, which cuts it at the bar's width.
+    #[test]
+    fn a_status_wider_than_its_bar_keeps_its_last_part() {
+        let within = |room: usize| move |text: &str| text.chars().count() <= room;
+        let open = "Feature 1 of 1 · Part 1019 of 2025";
+        assert_eq!(status_over_bar(open, within(40)), (open.to_string(), false));
+        assert_eq!(status_over_bar(open, within(20)), ("… Part 1019 of 2025".to_string(), true));
+        assert_eq!(status_over_bar("a · b · Part 3 of 4", within(15)), ("… Part 3 of 4".to_string(), true));
+        assert_eq!(status_over_bar("a · b · Part 3 of 4", within(17)), ("… b · Part 3 of 4".to_string(), true));
+        assert_eq!(status_over_bar(open, within(5)), ("Part 1019 of 2025".to_string(), true));
+        assert_eq!(status_over_bar("3 / 12", within(6)), ("3 / 12".to_string(), false));
+        assert_eq!(status_over_bar("", within(0)), (String::new(), false));
     }
 
     /// An open's count says the feature it is on and how far the file it reads is.
@@ -1187,7 +1276,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("solidcraft-import-check-operation-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("block.step");
-        std::fs::write(&path, solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE).unwrap();
+        std::fs::copy(solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH, &path).unwrap();
         let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
         app.insert_path_with(&path.to_string_lossy(), &Default::default(), false).unwrap();
         let id =

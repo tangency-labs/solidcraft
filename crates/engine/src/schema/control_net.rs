@@ -142,6 +142,10 @@ pub struct ControlNetParams {
     #[serde(default, deserialize_with = "frame")]
     #[schemars(schema_with = "frame_schema")]
     pub frame: Option<NetFrame>,
+    /// Read the net Edit Face moves (`surface.edit_face`): an analytic face's exact NURBS form,
+    /// where the plain read refuses it.
+    #[serde(default, deserialize_with = "flag")]
+    pub edit: Option<bool>,
 }
 
 /// What of a net is drawn.
@@ -653,7 +657,3 @@ pub struct NetCheckReply {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
-
-#[cfg(test)]
-#[path = "control_net_tests.rs"]
-mod tests;

@@ -39,6 +39,11 @@
 
 // the fork's NaN-safe tests (`!(a > b)`) are kept as written
 #![allow(clippy::neg_cmp_op_on_partial_ord)]
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::HashMap;
+
+use crate::blend::fillet_exact::{ball_zone_state, CollapsedBallZone};
 use crate::blend::fillet_executive::session::SolverObject;
 use crate::blend::fillet_solver::p1::{
     FilletSolver, FilletSolverOps, FilletSurfaceGeneratorType, SeamDomain,
@@ -60,7 +65,7 @@ use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::edgeuse::p1 as eu;
-use crate::topology::{edge, Brep};
+use crate::topology::{edge, Brep, EdgeId};
 
 const OP: &str = "blend::fillet_executive::session::ball_regular";
 
@@ -96,6 +101,29 @@ const STEPS: usize = 32;
 
 /// `lBisections`: the bisection (and half the golden-section) steps.
 const BISECTIONS: usize = 40;
+
+/// Not the fork's: how far below a constant ball's least limit found so far (relative) a
+/// section, or the stretch about the least one, is first tried at. A section whose ball of
+/// that radius is regular has its limit bisected only between there and the least (a few
+/// solves); the least itself is bisected in full once per solver. Where the stretch about the
+/// least holds at that radius, that radius is the size named: the largest one shown regular at
+/// every section tried, never a bisection's upper end or a probe that was not tried. Some 450
+/// rounding units: above the noise of a section's solves (a ball a few units over a face's own
+/// radius can read as regular), far below any tolerance a size is read to.
+const LIMIT_SLACK: f64 = 1.0e-13;
+
+/// Not the fork's: the relative width the bisection of a section's limit within
+/// [`LIMIT_SLACK`] of the least stops at, a sixteenth of what the [`BISECTIONS`] halvings of a
+/// whole limit's bracket end at.
+const RESOLUTION: f64 = 1.0 / (1u64 << (BISECTIONS + 4)) as f64;
+
+/// Not the fork's: how closely (relative) the two sections of a regular solver's margin search
+/// agree once that search has found the margin's least to its rounding.
+const MARGIN_SETTLED: f64 = 1.0e-10;
+
+/// Not the fork's: the sections the stretch about the failing section is tried at, a ball of
+/// the least limit less [`LIMIT_SLACK`], before its golden-section search.
+const REFINE_PROBES: usize = 16;
 
 /// `smos_Max` of two doubles.
 fn smos_max(a: f64, b: f64) -> f64 {
@@ -802,6 +830,179 @@ pub(crate) fn ball_section_at(
     guess: Option<&TsectPnt>,
     seam: SeamDomain,
 ) -> Result<Option<TsectPnt>> {
+    ball_section_solved(k, target, solver, edge_curve, t, guess, seam, true, None)
+}
+
+/// [`ball_zone_state`] for the solver's ball (of `radius`, `None`: its own), its faces read
+/// where the ball touches them (solidcraft #23594). Read first at the edge's points, as
+/// before; only where that finds the zone open (the refusal of `refuse_collapsed_offsets`
+/// and the hand-off to it in `refuse_irregular_balls`; the size a ball refused there names
+/// is read at the edge's points alone) are the ball's sections solved
+/// ([`ball_contacts_along_edge`]) and the faces read again at their contacts. A face is as
+/// wide as the ball where the ball touches it, not on the strip beside the edge the round
+/// takes away. The second reading only lifts the first: where it finds the zone open too,
+/// the first reading's answer (its radius named) stands, so a refusal that stays names the
+/// size the edge's points allow, as before; a zone unclassified or closed at the edge's
+/// points stays so without the solves.
+///
+/// [`ball_zone_state`]: crate::blend::fillet_exact::ball_zone_state
+///
+/// # Errors
+/// Those of [`ball_zone_state`] and the section solves.
+pub(crate) fn ball_zone(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &mut SolverObject,
+    radius: Option<f64>,
+    joined: &[EdgeId],
+) -> Result<CollapsedBallZone> {
+    let at_edge = ball_zone_state(ops_of(solver), k, target, radius, joined, &[])?;
+    if !matches!(at_edge, CollapsedBallZone::Open(_)) {
+        return Ok(at_edge);
+    }
+    let contacts = ball_contacts_along_edge(k, target, solver, radius)?;
+    if contacts.iter().all(Option::is_none) {
+        return Ok(at_edge);
+    }
+    Ok(
+        match ball_zone_state(ops_of(solver), k, target, radius, joined, &contacts)? {
+            CollapsedBallZone::Open(_) => at_edge,
+            lifted => lifted,
+        },
+    )
+}
+
+/// Not the fork's (solidcraft #23594): the ball's contacts with its two faces (each face's
+/// uv) at the [`EDGE_STATIONS`]` + 1` equally spaced stations of the solver's edge, with a
+/// ball of `radius` (`None`: the solver's own, which it has again after), each section solved
+/// from the one before ([`ball_section_at`]); `None` at a station without a section or whose
+/// solve fails (an error other than an unported step or a cancel, which are returned). Empty
+/// where both faces are a plane, cone, cylinder, sphere or torus, which
+/// [`ball_zone_open_at_an_end`] reads by their quadric, not at the contacts, or where the
+/// solver has no edge or rolls no constant ball.
+///
+/// [`EDGE_STATIONS`]: crate::blend::fillet_exact::EDGE_STATIONS
+/// [`ball_zone_open_at_an_end`]: crate::blend::fillet_exact::ball_zone_open_at_an_end
+///
+/// # Errors
+/// Those of the section solves.
+pub(crate) fn ball_contacts_along_edge(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &mut SolverObject,
+    radius: Option<f64>,
+) -> Result<Vec<Option<[Point2; 2]>>> {
+    let analytic = |s: &Surface| {
+        matches!(
+            s.kind(),
+            SurfaceKind::Plane(_)
+                | SurfaceKind::Cone(_)
+                | SurfaceKind::Sphere(_)
+                | SurfaceKind::Torus(_)
+        )
+    };
+    let base = solver.base();
+    let (Some(s0), Some(s1)) = (base.surface(0)?, base.surface(1)?) else {
+        return Ok(Vec::new());
+    };
+    if analytic(s0.surface.base_surface()) && analytic(s1.surface.base_surface()) {
+        return Ok(Vec::new());
+    }
+    let Some((curve, ivl, _)) = edge_of(target, solver)? else {
+        return Ok(Vec::new());
+    };
+    let own = match radius {
+        Some(r) => {
+            let own = ball_law(k, solver, &TsectPnt::new())?.r[0];
+            if !set_ball_radius(solver, r)? {
+                return Ok(Vec::new());
+            }
+            Some(own)
+        }
+        None => None,
+    };
+    let stations = crate::blend::fillet_exact::EDGE_STATIONS;
+    let mut contacts = Vec::new();
+    let mut near: Option<TsectPnt> = None;
+    let solved = (|| -> Result<()> {
+        for i in 0..=stations {
+            let t = ivl.evaluate(f64::from(i) / f64::from(stations));
+            // a station whose solve fails has no section: the edge's point reads it
+            let section = match ball_section_at(
+                k,
+                target,
+                solver,
+                &curve,
+                t,
+                near.as_ref(),
+                SeamDomain::Wrapped,
+            ) {
+                Ok(section) => section,
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(_) => None,
+            };
+            contacts.push(section.as_ref().map(|p| {
+                let [[a, _], [b, _]] = p.uv_curve_pv;
+                [Point2::new(a.x, a.y), Point2::new(b.x, b.y)]
+            }));
+            if section.is_some() {
+                near = section;
+            }
+        }
+        Ok(())
+    })();
+    if let Some(own) = own {
+        // the solver's own radius back, whatever the solves did
+        set_ball_radius(solver, own)?;
+    }
+    solved?;
+    Ok(contacts)
+}
+
+/// [`ball_section_at`] solved from `guess`'s contacts alone, not from the edge's point dropped
+/// on each face first: the section the band reaches from a neighbouring section, where the
+/// solve from the edge's point can converge on another section in the same plane (one far
+/// along the faces' extensions, T-4812). `None` without a guess or where it finds none.
+///
+/// # Errors
+/// As [`ball_section_at`].
+pub(crate) fn ball_section_from(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &mut SolverObject,
+    edge_curve: &Curve,
+    t: f64,
+    guess: &TsectPnt,
+    seam: SeamDomain,
+) -> Result<Option<TsectPnt>> {
+    ball_section_solved(
+        k,
+        target,
+        solver,
+        edge_curve,
+        t,
+        Some(guess),
+        seam,
+        false,
+        None,
+    )
+}
+
+/// [`ball_section_at`] (`seeded`: from the edge's point dropped on each face first) or
+/// [`ball_section_from`] (from `guess` alone). `seeds`: the drops of one scan of this solver's
+/// edge ([`Seeds`]), found once for each edge point and pair of domains.
+#[allow(clippy::too_many_arguments)]
+fn ball_section_solved(
+    k: &Kernel,
+    target: &mut Brep,
+    solver: &mut SolverObject,
+    edge_curve: &Curve,
+    t: f64,
+    guess: Option<&TsectPnt>,
+    seam: SeamDomain,
+    seeded: bool,
+    seeds: Option<&Seeds>,
+) -> Result<Option<TsectPnt>> {
     k.work_counters.add_ball_section();
     let ops = ops_of(solver);
     let bases: [Surface; 2] = {
@@ -834,21 +1035,119 @@ pub(crate) fn ball_section_at(
         return Ok(None);
     }
     let normal = tangent.unitize()?;
+    let mut guesses = [Point2::UNDEF; 2];
+    let mut dropped = seeded;
+    if seeded {
+        let key = seeds.map(|_| Seeds::key(point, &domains));
+        if let Some((kept, kept_dropped)) = seeds.zip(key).and_then(|(memo, key)| memo.get(&key)) {
+            guesses = kept;
+            dropped = kept_dropped;
+        } else {
+            seed_guesses(
+                k,
+                target,
+                &mut *ops,
+                &bases,
+                &domains,
+                point,
+                &mut guesses,
+                &mut dropped,
+            )?;
+            if let Some((memo, key)) = seeds.zip(key) {
+                memo.keep(key, guesses, dropped);
+            }
+        }
+    }
+    // the plane solves on the caller's domain (`FilletSolver::seam_domain`): wrapped, a closed
+    // base across its seam, as a contact just past the seam lies on the same surface, where the
+    // domain extended past the seam is no longer it; the solver's own flag back after, whatever
+    // the solves did
+    let saved = ops.solver().seam_domain;
+    ops.solver_mut().seam_domain = seam;
+    let solved = solve_section(
+        ops,
+        k,
+        target,
+        (point, normal),
+        &domains,
+        dropped.then_some(guesses),
+        guess,
+    );
+    ops.solver_mut().seam_domain = saved;
+    solved
+}
+
+/// The seeds of one scan of a solver's edge ([`ball_is_regular_scan`]): [`seed_guesses`]'s
+/// answer for each edge point and pair of domains it was asked for. The scan asks again at one
+/// point for each radius it tries there (a limit's bisection: some 40 radii), and the answer
+/// does not depend on the radius: the edge's point and the faces' base surfaces are the
+/// solver's own whatever its ball's radius, and the domains the drops run on, which may, are
+/// part of the key. A drop on a free-form face is a global solve, most of such a scan's time
+/// (`every-fillet-after-fillet-curvature-front-then-side-r3`: 95% of its seeds asked again).
+/// Kept only for the scan: its solver, target and edge stay the same throughout.
+#[derive(Default)]
+struct Seeds(RefCell<HashMap<SeedKey, ([Point2; 2], bool)>>);
+
+/// [`Seeds`]' key: the bits of the edge point and of the two domains.
+type SeedKey = [u64; 11];
+
+impl Seeds {
+    /// The key of `point` dropped on the two `domains`: their bits.
+    fn key(point: Point3, domains: &[Extent2d; 2]) -> SeedKey {
+        let [d0, d1] = domains;
+        [
+            point.x.to_bits(),
+            point.y.to_bits(),
+            point.z.to_bits(),
+            d0.min.x.to_bits(),
+            d0.min.y.to_bits(),
+            d0.max.x.to_bits(),
+            d0.max.y.to_bits(),
+            d1.min.x.to_bits(),
+            d1.min.y.to_bits(),
+            d1.max.x.to_bits(),
+            d1.max.y.to_bits(),
+        ]
+    }
+
+    fn get(&self, key: &SeedKey) -> Option<([Point2; 2], bool)> {
+        self.0.borrow().get(key).copied()
+    }
+
+    fn keep(&self, key: SeedKey, guesses: [Point2; 2], dropped: bool) {
+        self.0.borrow_mut().insert(key, (guesses, dropped));
+    }
+}
+
+/// [`ball_section_at`]'s guesses: where a ball of radius 0 touches each face, dropped on its
+/// base; `dropped` false where a drop fails.
+///
+/// # Errors
+/// Those of the seeds and the drops.
+#[allow(clippy::too_many_arguments)]
+fn seed_guesses(
+    k: &Kernel,
+    target: &mut Brep,
+    ops: &mut dyn FilletSolverOps,
+    bases: &[Surface; 2],
+    domains: &[Extent2d; 2],
+    point: Point3,
+    guesses: &mut [Point2; 2],
+    dropped: &mut bool,
+) -> Result<()> {
     // where a ball of radius 0 touches each face: the edge's point, or for a rail rolled over a
     // smooth far edge of its face (`fillet_tangent_rollover`) that edge's point nearest it, on
     // the face beyond
     let seeds =
         crate::blend::fillet_tangent_rollover::section_seeds(k, target, ops.solver(), point)?;
-    let mut guesses = [Point2::UNDEF; 2];
-    let mut dropped = true;
     for (rail, (((base, domain), g), seed)) in bases
         .iter()
-        .zip(&domains)
+        .zip(domains)
         .zip(guesses.iter_mut())
         .zip(seeds)
         .enumerate()
     {
-        if !dropped {
+        if !*dropped {
             break;
         }
         let fan = ops
@@ -873,26 +1172,10 @@ pub(crate) fn ball_section_at(
                 ..DropPointOptions::default()
             },
         )?;
-        dropped = drop.success;
+        *dropped = drop.success;
         *g = drop.result_uv;
     }
-    // the plane solves on the caller's domain (`FilletSolver::seam_domain`): wrapped, a closed
-    // base across its seam, as a contact just past the seam lies on the same surface, where the
-    // domain extended past the seam is no longer it; the solver's own flag back after, whatever
-    // the solves did
-    let saved = ops.solver().seam_domain;
-    ops.solver_mut().seam_domain = seam;
-    let solved = solve_section(
-        ops,
-        k,
-        target,
-        (point, normal),
-        &domains,
-        dropped.then_some(guesses),
-        guess,
-    );
-    ops.solver_mut().seam_domain = saved;
-    solved
+    Ok(())
 }
 
 /// [`ball_section_at`]'s plane solves through `plane` (its point and normal) on `domains`: from
@@ -951,7 +1234,8 @@ struct Near(Option<TsectPnt>);
 /// `sm_RegularAt`: whether the solver's ball is regular at the section at the edge's `t`,
 /// with the ball's radius `radius` for a constant ball (0: the solver's own), its
 /// surfaces' offsets back at the solver's own after. `near` is the guess, then this
-/// section if found.
+/// section if found. `seeds`: the scan's drops of the edge's points ([`Seeds`]).
+#[allow(clippy::too_many_arguments)] // the scan's state, as `ball_section_solved` takes it
 fn regular_at(
     k: &Kernel,
     target: &mut Brep,
@@ -960,6 +1244,7 @@ fn regular_at(
     t: f64,
     radius: f64,
     near: &mut Near,
+    seeds: &Seeds,
 ) -> Result<(bool, BallStation)> {
     let mut station = BallStation::default();
     let mut own = 0.0;
@@ -976,7 +1261,7 @@ fn regular_at(
     }
     let mut found = false;
     let result = (|| -> Result<()> {
-        if let Some(pnt) = ball_section_at(
+        if let Some(pnt) = ball_section_solved(
             k,
             target,
             solver,
@@ -984,6 +1269,8 @@ fn regular_at(
             t,
             near.0.as_ref(),
             SeamDomain::Wrapped,
+            true,
+            Some(seeds),
         )? {
             found = true;
             let judged = judge_ball_at(k, solver, &pnt);
@@ -1003,6 +1290,822 @@ fn regular_at(
         !(station.check != BallCheck::Unjudged && station.check != BallCheck::Regular)
     };
     Ok((regular, station))
+}
+
+/// Exact rigid symmetry of a constant-ball blend's sections along its edge (not upstream):
+/// when the edge and both base surfaces are invariant under a 1-parameter rigid group
+/// (translation along a line, or rotation about a circle's axis), every station along the
+/// edge has congruent differential geometry and a rigidly transformed ball section.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum SectionSymmetry {
+    /// Straight edge between two planes parallel to the edge.
+    Translational,
+    /// Circular edge between two surfaces (planes and/or cones/cylinders) invariant under
+    /// rotation about `(center, axis)`.
+    Rotational { center: Point3, axis: Vec3 },
+}
+
+impl SectionSymmetry {
+    /// Maps a section `[centre, rail1, rail2]` solved at edge point `p_ref` onto the station
+    /// at edge point `p_at` by the exact rigid isometry of this symmetry.
+    pub(super) fn transform_section(
+        self,
+        p_ref: Point3,
+        p_at: Point3,
+        pts: [Point3; 3],
+    ) -> Option<[Point3; 3]> {
+        match self {
+            Self::Translational => {
+                let shift = p_at - p_ref;
+                Some([pts[0] + shift, pts[1] + shift, pts[2] + shift])
+            }
+            Self::Rotational { center, axis } => {
+                let u0 = (p_ref - center) - axis * (p_ref - center).dot(axis);
+                let u1 = (p_at - center) - axis * (p_at - center).dot(axis);
+                let (len0, e0) = u0.length_and_unit()?;
+                let (len1, e1) = u1.length_and_unit()?;
+                if (len0 - len1).abs() > EFF_ZERO * (1.0 + len0) {
+                    return None;
+                }
+                let cos_a = e0.dot(e1).clamp(-1.0, 1.0);
+                let sin_a = axis.dot(e0.cross(e1));
+                let rot = |pt: Point3| {
+                    let v = pt - center;
+                    center
+                        + v * cos_a
+                        + axis.cross(v) * sin_a
+                        + axis * (axis.dot(v) * (1.0 - cos_a))
+                };
+                Some([rot(pts[0]), rot(pts[1]), rot(pts[2])])
+            }
+        }
+    }
+}
+
+/// Whether `surface` is globally invariant under rotation about the line through `center`
+/// along unit `axis`: a plane orthogonal to `axis`, or a cone/cylinder coaxial with it.
+fn is_rotationally_invariant(surface: &Surface, center: Point3, axis: Vec3) -> bool {
+    match surface.kind() {
+        SurfaceKind::Plane(pl) => pl
+            .evaluate_normal()
+            .unitize()
+            .is_ok_and(|n| n.cross(axis).length() <= EFF_ZERO),
+        SurfaceKind::Cone(co) => {
+            let can = co.canonical();
+            let Ok(co_axis) = can.origin.z_axis().unitize() else {
+                return false;
+            };
+            if co_axis.cross(axis).length() > EFF_ZERO {
+                return false;
+            }
+            let diff = can.origin.origin() - center;
+            diff.cross(axis).length() <= EFF_ZERO * (1.0 + diff.length())
+        }
+        _ => false,
+    }
+}
+
+/// Extracts the active NURB sub-curve of `curve` restricted to `ivl`, borrowing when `ivl`
+/// already matches the curve's full knot domain. Edges on composite sketches often share a
+/// multi-span B-spline whose individual edge spans are straight lines or circular arcs.
+fn bspline_segment_on<'a>(
+    curve: &'a crate::nurbs::b_spline_curve::BSplineCurve,
+    ivl: &Extent1d,
+) -> Option<Cow<'a, crate::nurbs::crv_basic::Curve>> {
+    let cur = curve.nurb_ref().ok()?;
+    let knots = cur.knots();
+    let p = cur.degree();
+    let u_min = *knots.get(p)?;
+    let u_max = *knots.get(knots.len().checked_sub(p + 1)?)?;
+    let ul = ivl.min();
+    let ur = ivl.max();
+    if !(ul.is_finite() && ur.is_finite() && ul < ur) {
+        return None;
+    }
+    if (ul - u_min).abs() <= EFF_ZERO * (1.0 + u_min.abs())
+        && (ur - u_max).abs() <= EFF_ZERO * (1.0 + u_max.abs())
+    {
+        return Some(Cow::Borrowed(cur));
+    }
+    let ul = ul.max(u_min).min(u_max);
+    let ur = ur.max(u_min).min(u_max);
+    if !(ul < ur) {
+        return None;
+    }
+    cur.extract_seg(ul, ur).ok().map(Cow::Owned)
+}
+
+/// Unit direction of a straight NURB curve of any degree (finite positive weights and all
+/// control points collinear on the line through its ends, so by the convex hull property the
+/// entire curve lies on that line); `None` for any curved or degenerate NURB.
+fn straight_nurb_direction(cur: &crate::nurbs::crv_basic::Curve) -> Option<Vec3> {
+    let cpts = cur.cpts();
+    if cpts.len() < 2 {
+        return None;
+    }
+    let euclid = |i: usize| -> Option<Point3> {
+        let (p, w) = cpts.get(i)?.to_euclid_and_w();
+        let w = if w == crate::nurbs::math::NOW { 1.0 } else { w };
+        (w.is_finite() && w > 0.0 && p.x.is_finite() && p.y.is_finite() && p.z.is_finite())
+            .then_some(p)
+    };
+    let p0 = euclid(0)?;
+    let p_last = euclid(cpts.len() - 1)?;
+    let dir = (p_last - p0).unitize().ok()?;
+    for i in 1..cpts.len() {
+        let p = euclid(i)?;
+        let d = p - p0;
+        let len = d.length();
+        if d.cross(dir).length() > EFF_ZERO * (1.0 + len) {
+            return None;
+        }
+    }
+    Some(dir)
+}
+
+/// Bernstein-enclosed check that a degree-2 clamped rational Bezier-span NURB `cur`
+/// (interior knots all multiplicity 2, as built by `BSplineCurve::create_circle_segment`
+/// and `Ellipse::make_nurb`) is a circular arc coaxial with `(center, axis)` in a plane
+/// orthogonal to unit `axis`.
+///
+/// Because every control weight is positive, the rational Bezier span lies in the convex
+/// hull of its control points, so the maximum axial deviation over the full span is
+/// enclosed by `max_i |(P_i - plane_center) · axis|`. Likewise, the squared radial error
+/// `|C_perp(t)|^2 - R^2 = Q(t) / D(t)^2` is enclosed over the full span by the five
+/// degree-4 Bernstein coefficients of `Q(t)` divided by `min_i(w_i)^2`. Both enclosed
+/// deviations (including outward Higham rounding) must stay within `EFF_ZERO * (1 + R)`.
+fn nurb_is_coaxial_circle(
+    cur: &crate::nurbs::crv_basic::Curve,
+    center: Point3,
+    axis: Vec3,
+) -> bool {
+    use crate::geom::certified::{gamma, next_down, next_up};
+
+    if cur.degree() != 2 {
+        return false;
+    }
+    let knots = cur.knots();
+    let cpts = cur.cpts();
+    // Distinct knots with multiplicities: clamped ends (3), interior Bezier breaks (2).
+    let mut mults: Vec<(f64, usize)> = Vec::new();
+    for &u in knots {
+        if !u.is_finite() {
+            return false;
+        }
+        match mults.last_mut() {
+            Some((v, count)) if *v == u => *count += 1,
+            _ => mults.push((u, 1)),
+        }
+    }
+    let Some(last) = mults.len().checked_sub(1) else {
+        return false;
+    };
+    if last == 0
+        || !mults
+            .iter()
+            .enumerate()
+            .all(|(i, &(_, c))| c == if i == 0 || i == last { 3 } else { 2 })
+        || cpts.len() != 2 * last + 1
+    {
+        return false;
+    }
+    let point = |i: usize| -> Option<(Point3, f64, f64)> {
+        let (p, w) = cpts.get(i)?.to_euclid_and_w();
+        let w = if w == crate::nurbs::math::NOW { 1.0 } else { w };
+        if !(w.is_finite() && w > 0.0 && p.x.is_finite() && p.y.is_finite() && p.z.is_finite()) {
+            return None;
+        }
+        // Coordinate rounding from `to_euclid_and_w` (`1/w` multiply per coordinate).
+        let p_err = next_up(gamma(4) * p.length());
+        p_err.is_finite().then_some((p, w, p_err))
+    };
+    let Some((first_p, _, _)) = point(0) else {
+        return false;
+    };
+    let plane_h = (first_p - center).dot(axis);
+    let plane_center = center + axis * plane_h;
+    let radius = (first_p - plane_center).length();
+    if !(radius.is_finite() && radius > EFF_ZERO) {
+        return false;
+    }
+    let r2 = radius * radius;
+    let limit = EFF_ZERO * (1.0 + radius);
+    if !(r2.is_finite() && limit.is_finite()) {
+        return false;
+    }
+    for s in 0..last {
+        let (Some((p0, w0, e0)), Some((p1, w1, e1)), Some((p2, w2, e2))) =
+            (point(2 * s), point(2 * s + 1), point(2 * s + 2))
+        else {
+            return false;
+        };
+        // Full-span axial enclosure via positive-weight convex hull property.
+        let mut r_perp = [Vec3::ZERO; 3];
+        let mut r_hi = [0.0_f64; 3];
+        let mut r_err = [0.0_f64; 3];
+        for (idx, (p, pe)) in [(p0, e0), (p1, e1), (p2, e2)].into_iter().enumerate() {
+            let diff = p - plane_center;
+            let diff_len = diff.length();
+            let h = diff.dot(axis);
+            let axial_hi = next_up(next_up(h.abs() + next_up(gamma(8) * diff_len)) + pe);
+            if !(axial_hi.is_finite() && axial_hi <= limit) {
+                return false;
+            }
+            let rp = diff - axis * h;
+            let rp_err = next_up(next_up(gamma(8) * diff_len) + pe);
+            let rp_hi = next_up(rp.length() + rp_err);
+            if !(rp_err.is_finite() && rp_hi.is_finite()) {
+                return false;
+            }
+            if let Some(slot) = r_perp.get_mut(idx) {
+                *slot = rp;
+            }
+            if let Some(slot) = r_hi.get_mut(idx) {
+                *slot = rp_hi;
+            }
+            if let Some(slot) = r_err.get_mut(idx) {
+                *slot = rp_err;
+            }
+        }
+        // Require positive-arc orientation (middle control on the same half-space as both ends).
+        if !(r_perp[0].dot(r_perp[1]) > 0.0 && r_perp[2].dot(r_perp[1]) > 0.0) {
+            return false;
+        }
+        let ws = [w0, w1, w2];
+        // Outward error bound on `w_i * w_j * (r_i · r_j - R^2)`.
+        let term = |i: usize, j: usize| -> Option<(f64, f64)> {
+            let wi = *ws.get(i)?;
+            let wj = *ws.get(j)?;
+            let ri = *r_perp.get(i)?;
+            let rj = *r_perp.get(j)?;
+            let hi_i = *r_hi.get(i)?;
+            let hi_j = *r_hi.get(j)?;
+            let er_i = *r_err.get(i)?;
+            let er_j = *r_err.get(j)?;
+            let ww = wi * wj;
+            let val = ww * (ri.dot(rj) - r2);
+            let mag = next_up(next_up(ww) * next_up(next_up(hi_i * hi_j) + r2));
+            let pert = next_up(next_up(ww) * next_up(next_up(er_i * hi_j) + next_up(er_j * hi_i)));
+            let err = next_up(next_up(gamma(24) * mag) + pert);
+            (val.is_finite() && err.is_finite()).then_some((val, err))
+        };
+        let (
+            Some((a00, e00)),
+            Some((a01, e01)),
+            Some((a02, e02)),
+            Some((a11, e11)),
+            Some((a12, e12)),
+            Some((a22, e22)),
+        ) = (
+            term(0, 0),
+            term(0, 1),
+            term(0, 2),
+            term(1, 1),
+            term(1, 2),
+            term(2, 2),
+        )
+        else {
+            return false;
+        };
+        // Degree-4 Bernstein coefficients of Q(t) = |N_perp(t)|^2 - R^2 D(t)^2:
+        // q0 = a00, q1 = a01, q2 = (1/3) a02 + (2/3) a11, q3 = a12, q4 = a22.
+        let q0_hi = next_up(a00.abs() + e00);
+        let q1_hi = next_up(a01.abs() + e01);
+        let q2_val = (a02 + 2.0 * a11) / 3.0;
+        let q2_err = next_up(
+            next_up(next_up(e02 + next_up(2.0 * e11)) / 3.0) + next_up(gamma(4) * q2_val.abs()),
+        );
+        let q2_hi = next_up(q2_val.abs() + q2_err);
+        let q3_hi = next_up(a12.abs() + e12);
+        let q4_hi = next_up(a22.abs() + e22);
+        let q_max_hi = q0_hi.max(q1_hi).max(q2_hi).max(q3_hi).max(q4_hi);
+        let w_min = w0.min(w1).min(w2);
+        let w_min_sq = next_down(w_min * w_min);
+        if !(q_max_hi.is_finite() && w_min_sq > 0.0) {
+            return false;
+        }
+        // | |C_perp(t)| - R | <= | |C_perp(t)|^2 - R^2 | / R <= q_max_hi / (w_min^2 * R).
+        let radial_err = next_up(next_up(q_max_hi / w_min_sq) / radius);
+        if !(radial_err.is_finite() && radial_err <= limit) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Detects exact [`SectionSymmetry`] for a constant equal-radius ball solver without tangent
+/// rollover over the edge interval `ivl`. Returns `Ok(None)` for any solver or geometry that
+/// does not prove exact symmetry.
+pub(super) fn section_symmetry(
+    solver: &SolverObject,
+    edge_curve: &Curve,
+    ivl: &Extent1d,
+) -> Result<Option<SectionSymmetry>> {
+    let (rolls, on_edge) = rolls_a_ball(solver);
+    if !rolls || on_edge {
+        return Ok(None);
+    }
+    let base = solver.base();
+    if base.rolled_faces.iter().any(Option::is_some) {
+        return Ok(None);
+    }
+    let (Some(s0), Some(s1)) = (base.surface(0)?, base.surface(1)?) else {
+        return Ok(None);
+    };
+    let b0 = s0.surface.base_surface();
+    let b1 = s1.surface.base_surface();
+    let bspline_seg = match edge_curve.kind() {
+        CurveKind::BSpline(c) => bspline_segment_on(c, ivl),
+        _ => None,
+    };
+    let straight_dir = match edge_curve.kind() {
+        CurveKind::Line(l) => l.canonical_unit().vector.unitize().ok(),
+        CurveKind::BSpline(_) => bspline_seg.as_deref().and_then(straight_nurb_direction),
+        _ => None,
+    };
+    if let Some(dir) = straight_dir {
+        let (SurfaceKind::Plane(p0), SurfaceKind::Plane(p1)) = (b0.kind(), b1.kind()) else {
+            return Ok(None);
+        };
+        let (Ok(n0), Ok(n1)) = (
+            p0.evaluate_normal().unitize(),
+            p1.evaluate_normal().unitize(),
+        ) else {
+            return Ok(None);
+        };
+        if n0.dot(dir).abs() <= EFF_ZERO && n1.dot(dir).abs() <= EFF_ZERO {
+            return Ok(Some(SectionSymmetry::Translational));
+        }
+        return Ok(None);
+    }
+    match edge_curve.kind() {
+        CurveKind::Ellipse(el) => {
+            let can = el.canonical();
+            let (rx, ry) = (can.radius_x, can.radius_y);
+            if !(rx.is_finite()
+                && ry.is_finite()
+                && rx > EFF_ZERO
+                && (rx - ry).abs() <= EFF_ZERO * (1.0 + rx))
+            {
+                return Ok(None);
+            }
+            let x = can.position.x_axis();
+            let y = can.position.y_axis();
+            if (x.length() - 1.0).abs() > EFF_ZERO
+                || (y.length() - 1.0).abs() > EFF_ZERO
+                || x.dot(y).abs() > EFF_ZERO
+            {
+                return Ok(None);
+            }
+            let Ok(axis) = can.position.z_axis().unitize() else {
+                return Ok(None);
+            };
+            let center = can.position.origin();
+            if is_rotationally_invariant(b0, center, axis)
+                && is_rotationally_invariant(b1, center, axis)
+            {
+                Ok(Some(SectionSymmetry::Rotational { center, axis }))
+            } else {
+                Ok(None)
+            }
+        }
+        CurveKind::BSpline(_) => {
+            let Some(seg) = bspline_seg.as_deref() else {
+                return Ok(None);
+            };
+            // Circular B-spline edge span between a coaxial cone/cylinder and an orthogonal
+            // plane (or two coaxial cones).
+            let ((SurfaceKind::Cone(cone), _) | (_, SurfaceKind::Cone(cone))) =
+                (b0.kind(), b1.kind())
+            else {
+                return Ok(None);
+            };
+            let can = cone.canonical();
+            let Ok(axis) = can.origin.z_axis().unitize() else {
+                return Ok(None);
+            };
+            let center = can.origin.origin();
+            if is_rotationally_invariant(b0, center, axis)
+                && is_rotationally_invariant(b1, center, axis)
+                && nurb_is_coaxial_circle(seg, center, axis)
+            {
+                Ok(Some(SectionSymmetry::Rotational { center, axis }))
+            } else {
+                Ok(None)
+            }
+        }
+        _ => Ok(None),
+    }
+}
+
+/// Fast O(1) containment check verifying that rigidly transformed contacts `[rail1, rail2]`
+/// lie inside the same extended UV domains [`ball_section_at`] solves on.
+pub(super) struct SymmetryDomains {
+    checks: [FaceDomainCheck; 2],
+}
+
+enum FaceDomainCheck {
+    Plane {
+        p_mid: Point3,
+        uv_mid: Point2,
+        du: Vec3,
+        dv: Vec3,
+        e: f64,
+        f: f64,
+        g: f64,
+        inv_det: f64,
+        domain: Extent2d,
+        natural_domain: Extent2d,
+    },
+    /// Coaxial cone/cylinder where `rail_mid` lies in the same meridian half-plane as
+    /// `p_mid`: every rotated contact keeps the exact same height and shares the edge's
+    /// meridian angle, so it stays inside the extended domain automatically.
+    CoaxialCone,
+}
+
+impl SymmetryDomains {
+    /// Builds O(1) domain checks from the solver's base surfaces and the midpoint witness
+    /// `(p_mid, uv_mid, [rail1_mid, rail2_mid])`. Works for any planar parameterization
+    /// (including reparameterized or UV-swapped planes) via its exact affine first derivatives.
+    pub(super) fn try_new(
+        k: &Kernel,
+        solver: &mut SolverObject,
+        sym: SectionSymmetry,
+        p_mid: Point3,
+        uvs_mid: [Point2; 2],
+        rails_mid: [Point3; 2],
+    ) -> Result<Option<Self>> {
+        let ops = ops_of(solver);
+        let bases: [Surface; 2] = {
+            let s0 = ops
+                .solver()
+                .surface(0)?
+                .ok_or_else(offset_surface_missing)?;
+            let s1 = ops
+                .solver()
+                .surface(1)?
+                .ok_or_else(offset_surface_missing)?;
+            [
+                s0.surface.base_surface().clone(),
+                s1.surface.base_surface().clone(),
+            ]
+        };
+        // Keep both the unextended natural UV domain and the solver's extended trace domain:
+        // full-interval regularity is certified strictly inside `domains` (extended), while
+        // requiring every station to stay within `natural_domains` guarantees no station would
+        // have triggered an in-place `OffsetSurface` extension inside `point_on_plane_solve`
+        // (`take_extension_of`) that downstream tracing or corner-ball solves depend on.
+        let natural_domains: [Extent2d; 2] = [
+            bases[0].natural_uv_domain_with_nurb(k)?,
+            bases[1].natural_uv_domain_with_nurb(k)?,
+        ];
+        let mut domains = natural_domains;
+        for (base, domain) in bases.iter().zip(domains.iter_mut()) {
+            ops.setup_offset_extension(k, base, domain)?;
+        }
+        let mut built: [Option<FaceDomainCheck>; 2] = [None, None];
+        for (((((base, domain), natural_domain), &uv_mid), &rail_mid), slot) in bases
+            .iter()
+            .zip(domains)
+            .zip(natural_domains)
+            .zip(&uvs_mid)
+            .zip(&rails_mid)
+            .zip(built.iter_mut())
+        {
+            match base.kind() {
+                SurfaceKind::Plane(_) => {
+                    if !natural_domain.contains_point(uv_mid, 0.0)
+                        || !domain.contains_point(uv_mid, 0.0)
+                    {
+                        return Ok(None);
+                    }
+                    let (eval_p, du, dv) = base.evaluate_1st_derivatives(k, uv_mid, true, true)?;
+                    if eval_p.distance(rail_mid) > 1.0e-9 * (1.0 + rail_mid.length()) {
+                        return Ok(None);
+                    }
+                    let (e, f, g) = (du.dot(du), du.dot(dv), dv.dot(dv));
+                    let det = e * g - f * f;
+                    if !(det.is_finite() && det > EFF_ZERO * e * g) {
+                        return Ok(None);
+                    }
+                    *slot = Some(FaceDomainCheck::Plane {
+                        p_mid: eval_p,
+                        uv_mid,
+                        du,
+                        dv,
+                        e,
+                        f,
+                        g,
+                        inv_det: 1.0 / det,
+                        domain,
+                        natural_domain,
+                    });
+                }
+                SurfaceKind::Cone(_) => {
+                    if !natural_domain.contains_point(uv_mid, 0.0)
+                        || !domain.contains_point(uv_mid, 0.0)
+                    {
+                        return Ok(None);
+                    }
+                    let SectionSymmetry::Rotational { center, axis } = sym else {
+                        return Ok(None);
+                    };
+                    let rp = (p_mid - center) - axis * (p_mid - center).dot(axis);
+                    let rr = (rail_mid - center) - axis * (rail_mid - center).dot(axis);
+                    let rp_len = rp.length();
+                    let rr_len = rr.length();
+                    if !(rp_len > EFF_ZERO
+                        && rr_len > EFF_ZERO
+                        && rp.dot(rr) > EFF_ZERO * rp_len * rr_len
+                        && rp.cross(rr).length() <= 1.0e-9 * rp_len * rr_len)
+                    {
+                        return Ok(None);
+                    }
+                    *slot = Some(FaceDomainCheck::CoaxialCone);
+                }
+                _ => return Ok(None),
+            }
+        }
+        let [Some(c0), Some(c1)] = built else {
+            return Ok(None);
+        };
+        Ok(Some(Self { checks: [c0, c1] }))
+    }
+
+    /// Whether both transformed rail contacts lie inside the solver's natural and extended
+    /// domains (used for interior stations in `band_cuts`, guaranteeing no station triggers
+    /// an unperformed in-place `OffsetSurface` extension).
+    pub(super) fn contains(&self, rails: [Point3; 2]) -> bool {
+        self.checks
+            .iter()
+            .zip(rails)
+            .all(|(check, pt)| match *check {
+                FaceDomainCheck::Plane {
+                    p_mid,
+                    uv_mid,
+                    du,
+                    dv,
+                    e,
+                    f,
+                    g,
+                    inv_det,
+                    domain,
+                    natural_domain,
+                } => {
+                    let w = pt - p_mid;
+                    let (wu, wv) = (w.dot(du), w.dot(dv));
+                    let uv = Point2::new(
+                        uv_mid.x + (g * wu - f * wv) * inv_det,
+                        uv_mid.y + (e * wv - f * wu) * inv_det,
+                    );
+                    if !(uv.x.is_finite() && uv.y.is_finite()) {
+                        return false;
+                    }
+                    let margin = crate::geom::certified::next_up(
+                        crate::geom::certified::gamma(12) * (1.0 + uv.x.abs().max(uv.y.abs())),
+                    );
+                    margin.is_finite()
+                        && domain.contains_point(uv, -margin)
+                        && natural_domain.contains_point(uv, -margin)
+                }
+                FaceDomainCheck::CoaxialCone => true,
+            })
+    }
+
+    /// Certifies over the ENTIRE edge interval `ivl` (with zero sampling) that both
+    /// rigidly transformed rail contacts stay inside their extended UV domains.
+    ///
+    /// Uses `curve.piece_hull_points(ivl)` (certified convex-hull enclosure of `E(t)` over
+    /// all `t in ivl`) together with the fact that for both `Translational` and `Rotational`
+    /// symmetry, the map from edge point `p` to the planar rail contact `r(p)` is affine,
+    /// and a plane's `(u, v)` coordinates are affine functions of `r(p)`. By convexity of
+    /// the UV rectangle `domain`, proving every hull vertex (widened outward by its hull
+    /// slack, circle radial tolerance, and Higham rounding) lies inside `domain` proves
+    /// containment for every `t in ivl`.
+    ///
+    /// Returns `false` whenever the hull cannot be obtained or any widened vertex exits
+    /// `domain`, so the caller falls through to the existing full validation loop.
+    pub(super) fn contains_curve_enclosure(
+        &self,
+        sym: SectionSymmetry,
+        curve: &Curve,
+        ivl: &Extent1d,
+        p_mid: Point3,
+        rails_mid: [Point3; 2],
+    ) -> bool {
+        use crate::geom::certified::{gamma, next_up};
+
+        let Some(hull) = curve.piece_hull_points(ivl) else {
+            return false;
+        };
+        if hull.is_empty() {
+            return false;
+        }
+        for (check, rail_mid) in self.checks.iter().zip(rails_mid) {
+            let FaceDomainCheck::Plane {
+                p_mid: eval_p,
+                uv_mid,
+                du,
+                dv,
+                e,
+                f,
+                g,
+                inv_det,
+                domain,
+                natural_domain,
+            } = *check
+            else {
+                continue;
+            };
+            let au = (du * g - dv * f) * inv_det;
+            let av = (dv * e - du * f) * inv_det;
+            let au_l1 = au.x.abs() + au.y.abs() + au.z.abs();
+            let av_l1 = av.x.abs() + av.y.abs() + av.z.abs();
+            let au_l2 = au.length();
+            let av_l2 = av.length();
+            let eval_err = eval_p.distance(rail_mid);
+            if !(au_l1.is_finite()
+                && av_l1.is_finite()
+                && au_l2.is_finite()
+                && av_l2.is_finite()
+                && eval_err.is_finite())
+            {
+                return false;
+            }
+            let dom_min = domain.min();
+            let dom_max = domain.max();
+            let nat_min = natural_domain.min();
+            let nat_max = natural_domain.max();
+            match sym {
+                SectionSymmetry::Translational => {
+                    for &(h_pt, slack) in &hull {
+                        if !(h_pt.x.is_finite()
+                            && h_pt.y.is_finite()
+                            && h_pt.z.is_finite()
+                            && slack.is_finite()
+                            && slack >= 0.0)
+                        {
+                            return false;
+                        }
+                        let q = rail_mid + (h_pt - p_mid);
+                        let w = q - eval_p;
+                        let uv = Point2::new(uv_mid.x + w.dot(au), uv_mid.y + w.dot(av));
+                        if !(uv.x.is_finite() && uv.y.is_finite()) {
+                            return false;
+                        }
+                        let w_len = w.length();
+                        let pos_scale = next_up(
+                            1.0 + p_mid
+                                .length()
+                                .max(h_pt.length())
+                                .max(rail_mid.length())
+                                .max(w_len),
+                        );
+                        let mu = next_up(
+                            next_up(au_l1 * slack)
+                                + next_up(
+                                    next_up(au_l2 * eval_err)
+                                        + next_up(
+                                            gamma(32)
+                                                * next_up(
+                                                    1.0 + uv.x.abs() + next_up(au_l2 * pos_scale),
+                                                ),
+                                        ),
+                                ),
+                        );
+                        let mv = next_up(
+                            next_up(av_l1 * slack)
+                                + next_up(
+                                    next_up(av_l2 * eval_err)
+                                        + next_up(
+                                            gamma(32)
+                                                * next_up(
+                                                    1.0 + uv.y.abs() + next_up(av_l2 * pos_scale),
+                                                ),
+                                        ),
+                                ),
+                        );
+                        if !(mu.is_finite()
+                            && mv.is_finite()
+                            && uv.x - mu >= dom_min.x
+                            && uv.x + mu <= dom_max.x
+                            && uv.y - mv >= dom_min.y
+                            && uv.y + mv <= dom_max.y
+                            // Hull endpoints may lie on a face's natural boundary (e.g. a
+                            // straight box edge running u in [0, L]), while every interior
+                            // station stays strictly inside; any excursion past the natural
+                            // boundary falls back so `point_on_plane_solve` extends the offset.
+                            && uv.x + mu >= nat_min.x
+                            && uv.x - mu <= nat_max.x
+                            && uv.y + mv >= nat_min.y
+                            && uv.y - mv <= nat_max.y)
+                        {
+                            return false;
+                        }
+                    }
+                }
+                SectionSymmetry::Rotational { center, axis } => {
+                    let u0 = (p_mid - center) - axis * (p_mid - center).dot(axis);
+                    let Some((r_edge, e0)) = u0.length_and_unit() else {
+                        return false;
+                    };
+                    if !(r_edge.is_finite() && r_edge > EFF_ZERO) {
+                        return false;
+                    }
+                    let e1 = axis.cross(e0);
+                    let v0 = (rail_mid - center) - axis * (rail_mid - center).dot(axis);
+                    let h_rail = (rail_mid - center).dot(axis);
+                    let c_rail = center + axis * h_rail;
+                    let lam = v0.dot(e0) / r_edge;
+                    let mu_rot = v0.dot(e1) / r_edge;
+                    let scale_ratio = next_up(v0.length() / r_edge);
+                    // Bounds `|r_true(p) - T_aff(p)|` from the circle's enclosed radial error.
+                    let radial_slack = next_up(scale_ratio * next_up(EFF_ZERO * (1.0 + r_edge)));
+                    if !(lam.is_finite()
+                        && mu_rot.is_finite()
+                        && scale_ratio.is_finite()
+                        && radial_slack.is_finite())
+                    {
+                        return false;
+                    }
+                    for &(h_pt, slack) in &hull {
+                        if !(h_pt.x.is_finite()
+                            && h_pt.y.is_finite()
+                            && h_pt.z.is_finite()
+                            && slack.is_finite()
+                            && slack >= 0.0)
+                        {
+                            return false;
+                        }
+                        let up = (h_pt - center) - axis * (h_pt - center).dot(axis);
+                        let q = c_rail + up * lam + axis.cross(up) * mu_rot;
+                        let w = q - eval_p;
+                        let uv = Point2::new(uv_mid.x + w.dot(au), uv_mid.y + w.dot(av));
+                        if !(uv.x.is_finite() && uv.y.is_finite()) {
+                            return false;
+                        }
+                        // `|delta_i|_2 <= sqrt(3) * slack < 1.75 * slack`, mapped by linear part
+                        // with operator norm `<= scale_ratio`.
+                        let pos_slack = next_up(
+                            next_up(next_up(1.75 * scale_ratio) * slack)
+                                + next_up(radial_slack + eval_err),
+                        );
+                        let pos_scale = next_up(
+                            1.0 + h_pt
+                                .length()
+                                .max(center.length())
+                                .max(q.length())
+                                .max(w.length()),
+                        );
+                        let mu = next_up(
+                            next_up(au_l2 * pos_slack)
+                                + next_up(
+                                    gamma(48)
+                                        * next_up(
+                                            1.0 + uv.x.abs()
+                                                + next_up(
+                                                    au_l2
+                                                        * next_up(pos_scale * (1.0 + scale_ratio)),
+                                                ),
+                                        ),
+                                ),
+                        );
+                        let mv = next_up(
+                            next_up(av_l2 * pos_slack)
+                                + next_up(
+                                    gamma(48)
+                                        * next_up(
+                                            1.0 + uv.y.abs()
+                                                + next_up(
+                                                    av_l2
+                                                        * next_up(pos_scale * (1.0 + scale_ratio)),
+                                                ),
+                                        ),
+                                ),
+                        );
+                        if !(mu.is_finite()
+                            && mv.is_finite()
+                            && uv.x - mu >= dom_min.x
+                            && uv.x + mu <= dom_max.x
+                            && uv.y - mv >= dom_min.y
+                            && uv.y + mv <= dom_max.y
+                            // Hull endpoints may lie on a face's natural boundary (e.g. a
+                            // straight box edge running u in [0, L]), while every interior
+                            // station stays strictly inside; any excursion past the natural
+                            // boundary falls back so `point_on_plane_solve` extends the offset.
+                            && uv.x + mu >= nat_min.x
+                            && uv.x - mu <= nat_max.x
+                            && uv.y + mv >= nat_min.y
+                            && uv.y - mv <= nat_max.y)
+                        {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
 }
 
 /// `SmFilletSolver::BallIsRegular`: whether this solver's rolling ball is regular along
@@ -1089,6 +2192,46 @@ fn ball_is_regular_scan(
     };
     // a solver that rolls no ball (unequal offsets) has only its offsets judged (check 1)
     let (rolls, _) = rolls_a_ball(solver);
+    let seeds = Seeds::default();
+    // Exact translational or rotational symmetry: every station along the edge has the same
+    // principal curvatures and progressiveness up to a rigid isometry, so one regular midpoint
+    // station whose transformed rail contacts are certified over the entire edge interval via
+    // `contains_curve_enclosure` (convex-hull enclosure, zero sampling) to stay inside both
+    // natural UV domains establishes regularity along the whole edge without 32 samples + 84
+    // golden-section solves. If full-interval containment cannot be established (including any
+    // edge whose rails leave a face's natural domain into an offset extension), we fall through
+    // to the full solver loop below.
+    if let Some(sym) = section_symmetry(solver, &curve, &ivl)? {
+        let t_mid = ivl.evaluate(0.5);
+        let mut mid_near = Near::default();
+        let (regular, station) =
+            regular_at(k, target, solver, &curve, t_mid, 0.0, &mut mid_near, &seeds)?;
+        if regular && station.check == BallCheck::Regular {
+            if let Some(pnt_mid) = mid_near.0.as_ref() {
+                let p_mid = curve.evaluate_point(k, t_mid)?;
+                let uvs_mid = [
+                    pnt_mid.uv_pos(SrfIndex::First),
+                    pnt_mid.uv_pos(SrfIndex::Second),
+                ];
+                let rails_mid = {
+                    let b = solver.base();
+                    let s0 = b.surface(0)?.ok_or_else(offset_surface_missing)?;
+                    let s1 = b.surface(1)?.ok_or_else(offset_surface_missing)?;
+                    [
+                        s0.surface.base_surface().evaluate_point(k, uvs_mid[0])?,
+                        s1.surface.base_surface().evaluate_point(k, uvs_mid[1])?,
+                    ]
+                };
+                if let Some(domains) =
+                    SymmetryDomains::try_new(k, solver, sym, p_mid, uvs_mid, rails_mid)?
+                {
+                    if domains.contains_curve_enclosure(sym, &curve, &ivl, p_mid, rails_mid) {
+                        return Ok(first);
+                    }
+                }
+            }
+        }
+    }
     let mut sections: Vec<Near> = vec![Near::default(); STEPS];
 
     // a constant ball's largest regular radius at the section t (judged `at` at the ball's
@@ -1107,7 +2250,7 @@ fn ball_is_regular_scan(
         let mut s_lo = BallStation::default();
         let mut tr = 0.5 * radius;
         while tr > 1.0e-6 * radius {
-            let (ok, st) = regular_at(k, target, solver, &curve, t, tr, near)?;
+            let (ok, st) = regular_at(k, target, solver, &curve, t, tr, near, &seeds)?;
             if ok {
                 lo = tr;
                 s_lo = st;
@@ -1119,7 +2262,7 @@ fn ball_is_regular_scan(
         let mut i = 0;
         while i < BISECTIONS && lo > 0.0 {
             let mid = 0.5 * (lo + hi);
-            let (ok, st) = regular_at(k, target, solver, &curve, t, mid, near)?;
+            let (ok, st) = regular_at(k, target, solver, &curve, t, mid, near, &seeds)?;
             if ok {
                 lo = mid;
                 s_lo = st;
@@ -1128,13 +2271,18 @@ fn ball_is_regular_scan(
             }
             i += 1;
         }
-        if lo > 0.0 && at.check == BallCheck::NotEnclosed && s_lo.fits < BIG_DOUBLE {
+        if at.check == BallCheck::NotEnclosed && lo > 0.0 && s_lo.fits < BIG_DOUBLE {
             lo = s_lo.fits;
         }
         Ok(lo)
     };
     let mut worst_t = 0.0;
     let mut worst_near = Near::default();
+    // the section of the ball of the least limit found last (at a section skipped below, or the
+    // bisected one), the guess for the next section's try at that radius
+    let floor_near = RefCell::new(Near::default());
+    // the least limit as bisected (before any slack is taken off it)
+    let bisected = std::cell::Cell::new(0.0_f64);
 
     // the radius that works at a failing section t (judged `fail`), from a regular one at
     // `pass_t` below it (`pass`) for a law, the solves continuing from `near`
@@ -1156,7 +2304,8 @@ fn ball_is_regular_scan(
                 let (mut lo, mut hi) = (pass_t, t);
                 for _ in 0..BISECTIONS {
                     let mid = 0.5 * (lo + hi);
-                    let (ok, st) = regular_at(k, target, solver, &curve, mid, 0.0, &mut near)?;
+                    let (ok, st) =
+                        regular_at(k, target, solver, &curve, mid, 0.0, &mut near, &seeds)?;
                     if ok {
                         lo = mid;
                     } else {
@@ -1182,11 +2331,51 @@ fn ball_is_regular_scan(
             }
             return Ok(());
         }
+        // the least limit so far, a constant ball's, bisected once: a section whose ball of that
+        // radius is regular has a limit no less, which leaves the least as it is, and one whose
+        // ball of that radius less the slack is regular is bisected within the slack only; its
+        // own whole bisection (some 40 section solves) is not needed
+        if first.check != BallCheck::Regular && first.works > 0.0 {
+            let mut probe = floor_near.borrow().clone();
+            let least = bisected.get();
+            let floor = least * (1.0 - LIMIT_SLACK);
+            // the ball of the least itself regular here: this section's limit is no less
+            if least > 0.0 && regular_at(k, target, solver, &curve, t, least, &mut probe, &seeds)?.0
+            {
+                *floor_near.borrow_mut() = probe;
+                return Ok(());
+            }
+            let mut probe = floor_near.borrow().clone();
+            if floor > 0.0 && regular_at(k, target, solver, &curve, t, floor, &mut probe, &seeds)?.0
+            {
+                // this section's limit lies at or above `floor`: bisected between `floor` and
+                // the least, to the bisection's own resolution, it lowers the least only by
+                // that slack at most (a few solves, not some 40)
+                *floor_near.borrow_mut() = probe.clone();
+                let (mut lo, mut hi) = (floor, bisected.get());
+                let mut i = 0;
+                while i < BISECTIONS && hi - lo > lo * RESOLUTION {
+                    let mid = 0.5 * (lo + hi);
+                    if regular_at(k, target, solver, &curve, t, mid, &mut probe, &seeds)?.0 {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                    i += 1;
+                }
+                if lo < first.works {
+                    first.works = lo;
+                }
+                return Ok(());
+            }
+        }
         let lo = limit_at(solver, target, t, fail, &mut near)?;
         if first.check == BallCheck::Regular || lo < first.works {
             *first = *fail;
             first.works = lo;
             *worst_t = t;
+            *floor_near.borrow_mut() = near.clone();
+            bisected.set(lo);
             *worst_near = near;
         }
         Ok(())
@@ -1215,9 +2404,39 @@ fn ball_is_regular_scan(
         };
         let limit = |solver: &mut SolverObject, target: &mut Brep, t: f64| -> Result<f64> {
             let mut at = worst_near.clone();
-            let (_, station) = regular_at(k, target, solver, &curve, wrap(t), 0.0, &mut at)?;
+            let (_, station) =
+                regular_at(k, target, solver, &curve, wrap(t), 0.0, &mut at, &seeds)?;
             limit_at(solver, target, wrap(t), &station, &mut at)
         };
+        // a cheap test first: where the ball of the least limit (less the slack) is regular at
+        // sections spread over the stretch between the failing section's neighbours, the
+        // limit's least there is the least found, to the slack, and the search is not needed (a
+        // face as tight as the ball along the whole stretch, such as a narrow round: some
+        // 6,000 section solves per solver otherwise), and the size named is that radius, shown
+        // regular at every section tried. Anything else is searched as before.
+        let floor = smos_min(first.works, bisected.get() * (1.0 - LIMIT_SLACK));
+        let spacing = length / STEPS as f64;
+        let mut at = worst_near.clone();
+        let mut holds = floor > 0.0;
+        for i in 1..=REFINE_PROBES {
+            if !holds {
+                break;
+            }
+            let t = worst_t - spacing + 2.0 * spacing * i as f64 / (REFINE_PROBES + 1) as f64;
+            if !closed && (t < ivl.min() || t > ivl.max()) {
+                continue;
+            }
+            if !regular_at(k, target, solver, &curve, wrap(t), floor, &mut at, &seeds)?.0 {
+                holds = false;
+                break;
+            }
+        }
+        if holds {
+            // the radius every section tried is regular at: the bisected least's own section and
+            // those skipped above hold at the least or above, the probes at `floor`
+            first.works = floor;
+            return Ok(());
+        }
         let own = first.radius;
         let (mut da, mut db) = (worst_t, worst_t);
         for side in 0..2 {
@@ -1275,7 +2494,7 @@ fn ball_is_regular_scan(
     let mut near = Near::default();
     for (j, section) in sections.iter_mut().enumerate() {
         let t = ivl.evaluate((j as f64 + 0.5) / STEPS as f64);
-        let (regular, station) = regular_at(k, target, solver, &curve, t, 0.0, &mut near)?;
+        let (regular, station) = regular_at(k, target, solver, &curve, t, 0.0, &mut near, &seeds)?;
         *section = near.clone(); // this step's section, or the last one found before it
         ts.push(t);
         margins[0].push(station.enclosed);
@@ -1399,7 +2618,8 @@ fn ball_is_regular_scan(
         let mut near = sections.get(least_idx).cloned().unwrap_or_default();
         let mut margin =
             |solver: &mut SolverObject, target: &mut Brep, t: f64| -> Result<(f64, BallStation)> {
-                let (regular, station) = regular_at(k, target, solver, &curve, t, 0.0, &mut near)?;
+                let (regular, station) =
+                    regular_at(k, target, solver, &curve, t, 0.0, &mut near, &seeds)?;
                 let mut v = if m == 0 {
                     station.enclosed
                 } else {
@@ -1416,6 +2636,18 @@ fn ball_is_regular_scan(
         let (mut f2, mut s2) = margin(solver, target, x2)?;
         let mut i = 0;
         while i < BISECTIONS && f1 > -BIG_DOUBLE && f2 > -BIG_DOUBLE {
+            // Not the fork's: after half the steps, two regular sections whose margins agree
+            // to [`MARGIN_SETTLED`] have found the margin's least to its rounding; the steps
+            // left would only move the section, some 40 solves per margin of every regular
+            // solver. A dip to a failing section between them is narrower than the bracket
+            // left, some 1e-4 of the spacing between sections (0.618^20 of two spacings).
+            if 2 * i >= BISECTIONS
+                && f1 > 0.0
+                && f2 > 0.0
+                && (f1 - f2).abs() <= MARGIN_SETTLED * smos_max(f1, f2)
+            {
+                break;
+            }
             if f1 < f2 {
                 db = x2;
                 x2 = x1;
@@ -1911,6 +3143,11 @@ fn dips(wedges: &[f64], closed: bool) -> Vec<usize> {
 /// cylinders, cones, spheres and tori about it. Each margin [`ball_is_regular`] judges is then
 /// the same at every section, so no section between its stations is lower.
 ///
+/// An edge whose curve is another kind (a B-spline) between a plane and a cylinder or cone
+/// square to it is an arc of a circle about the cone's axis all the same: the plane meets that
+/// surface of revolution only in circles about its axis, and the edge lies on both. It turns
+/// about that axis like a circular edge ([`circle_axis_of_faces`]).
+///
 /// # Errors
 /// Those of the solver's surfaces.
 fn section_moves_rigidly(solver: &SolverObject, curve: &Curve) -> Result<bool> {
@@ -1932,7 +3169,10 @@ fn section_moves_rigidly(solver: &SolverObject, curve: &Curve) -> Result<bool> {
         CurveKind::Ellipse(e) if e.radius_x == e.radius_y => {
             (e.position.origin(), e.position.z_axis(), true)
         }
-        _ => return Ok(false),
+        _ => match circle_axis_of_faces(solver)? {
+            Some((centre, axis)) => (centre, axis, true),
+            None => return Ok(false),
+        },
     };
     let Ok(dir) = dir.unitize() else {
         return Ok(false);
@@ -1974,6 +3214,30 @@ fn section_moves_rigidly(solver: &SolverObject, curve: &Curve) -> Result<bool> {
     Ok(true)
 }
 
+/// The axis of the circles a plane meets a cylinder or cone square to it in: the cone's axis
+/// (a point on it and its direction), for a solver whose two faces are such a plane and cone
+/// (either way round); `None` for any other pair. [`section_moves_rigidly`] then checks that a
+/// turn about that axis carries both faces onto themselves, as for a circular edge.
+///
+/// # Errors
+/// Those of the solver's surfaces.
+fn circle_axis_of_faces(solver: &SolverObject) -> Result<Option<(Point3, Vec3)>> {
+    let base = solver.base();
+    let (Some(a), Some(b)) = (base.surface(0)?, base.surface(1)?) else {
+        return Ok(None);
+    };
+    let ((SurfaceKind::Plane(_), SurfaceKind::Cone(cone))
+    | (SurfaceKind::Cone(cone), SurfaceKind::Plane(_))) = (
+        a.surface.base_surface().kind(),
+        b.surface.base_surface().kind(),
+    )
+    else {
+        return Ok(None);
+    };
+    let frame = cone.canonical().origin;
+    Ok(Some((frame.origin(), frame.z_axis())))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2012,7 +3276,7 @@ mod tests {
             .unwrap()
             .into();
         let ivl = Extent1d::from_min_max(0.0, 360.0);
-        let e = edge_support(k, &curve, ivl, normals, 0.0, 10.0)
+        let e = edge_support(k, &curve, ivl, normals, 0.0, 10.0, 1e-9)
             .unwrap()
             .unwrap();
         let base = e.surface.clone();
@@ -2247,5 +3511,229 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn section_symmetry_recognizes_translational_and_rotational_spans() {
+        use crate::blend::fillet_custom_solver::{
+            ConstantRadiusAssistedFs, OffsetSurface as SolverOffset, SurfaceId,
+        };
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::math::CPoint;
+        use crate::surface::offset_surface::SS_UNKNOWN;
+        use crate::surface::plane::Plane;
+
+        let mut k = Kernel::default();
+        // Plane z = 0 and plane y = 0 meeting along the x-axis.
+        let p_xy = Surface::from(
+            Plane::create_canonical(&Axis2Placement::new(
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::X,
+                Vec3::Y,
+            ))
+            .unwrap(),
+        );
+        let p_xz = Surface::from(
+            Plane::create_canonical(&Axis2Placement::new(
+                Point3::new(0.0, 0.0, 0.0),
+                Vec3::X,
+                Vec3::Z,
+            ))
+            .unwrap(),
+        );
+        let make_solver = |k: &Kernel, a: Surface, b: Surface| -> SolverObject {
+            let s0 = Some(SolverOffset::new(k, 1.0, a, SurfaceId::Free(0), SS_UNKNOWN).unwrap());
+            let s1 = Some(SolverOffset::new(k, 1.0, b, SurfaceId::Free(1), SS_UNKNOWN).unwrap());
+            SolverObject::ConstantRadius(Box::new(ConstantRadiusAssistedFs::from_parts(
+                1e-6,
+                30.0_f64.to_radians(),
+                2.0_f64.to_radians(),
+                [1.0, 1.0],
+                [s0, s1],
+                [1.0, 1.0],
+                [None, None],
+            )))
+        };
+
+        // Two-span degree-2 rational B-spline:
+        // span [0, 1]: straight line from (-10, 0, 0) to (0, 0, 0)
+        // span [1, 2]: 90-degree circular arc of radius 5 centered at (0, 5, 0) in z = 0
+        let w_arc = std::f64::consts::FRAC_1_SQRT_2;
+        let cpts = vec![
+            CPoint::new(-10.0, 0.0, 0.0, 1.0),
+            CPoint::new(-5.0, 0.0, 0.0, 1.0),
+            CPoint::new(0.0, 0.0, 0.0, 1.0),
+            CPoint::new(5.0 * w_arc, 0.0, 0.0, w_arc),
+            CPoint::new(5.0, 5.0, 0.0, 1.0),
+        ];
+        let knots = vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0];
+        let composite = Curve::from(BSplineCurve::from_data(3, 4, 7, 2, &cpts, &knots).unwrap());
+
+        let plane_solver = make_solver(&k, p_xy.clone(), p_xz);
+        let straight_ivl = Extent1d::from_min_max(0.0, 1.0);
+        let arc_ivl = Extent1d::from_min_max(1.0, 2.0);
+        let full_ivl = Extent1d::from_min_max(0.0, 2.0);
+        assert!(matches!(
+            section_symmetry(&plane_solver, &composite, &straight_ivl).unwrap(),
+            Some(SectionSymmetry::Translational)
+        ));
+        assert!(
+            section_symmetry(&plane_solver, &composite, &full_ivl)
+                .unwrap()
+                .is_none(),
+            "whole multi-span composite curve must not be treated as straight"
+        );
+
+        let (cyl, _) = wall(&mut k, 0.0, 5.0, 5.0, 0.0);
+        let cyl_solver = make_solver(&k, cyl, p_xy);
+        assert!(matches!(
+            section_symmetry(&cyl_solver, &composite, &arc_ivl).unwrap(),
+            Some(SectionSymmetry::Rotational { .. })
+        ));
+        assert!(
+            section_symmetry(&cyl_solver, &composite, &straight_ivl)
+                .unwrap()
+                .is_none(),
+            "straight span against cylinder has no rotational symmetry"
+        );
+    }
+
+    #[test]
+    fn nurb_is_coaxial_circle_accepts_exact_quarter_circle_and_rejects_axial_rise() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::math::CPoint;
+
+        let center = Point3::new(0.0, 0.0, 0.0);
+        let axis = Vec3::Z;
+        let knots = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+
+        // Exact unit quarter circle in z = 0 with standard weights (1, 1/sqrt(2), 1).
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let exact_std = BSplineCurve::from_data(
+            3,
+            2,
+            5,
+            2,
+            &[
+                CPoint::new(1.0, 0.0, 0.0, 1.0),
+                CPoint::new(w, w, 0.0, w),
+                CPoint::new(0.0, 1.0, 0.0, 1.0),
+            ],
+            &knots,
+        )
+        .unwrap();
+        assert!(nurb_is_coaxial_circle(
+            exact_std.nurb_ref().unwrap(),
+            center,
+            axis
+        ));
+
+        // Exact unit quarter circle in z = 0 with Mobius-reparameterized weights (1, 1, 2).
+        let exact_reparam = BSplineCurve::from_data(
+            3,
+            2,
+            5,
+            2,
+            &[
+                CPoint::new(1.0, 0.0, 0.0, 1.0),
+                CPoint::new(1.0, 1.0, 0.0, 1.0),
+                CPoint::new(0.0, 2.0, 0.0, 2.0),
+            ],
+            &knots,
+        )
+        .unwrap();
+        assert!(nurb_is_coaxial_circle(
+            exact_reparam.nurb_ref().unwrap(),
+            center,
+            axis
+        ));
+
+        // Weighted span with controls (1,0,0), (1,1,1e-9), (0,1,0) and weights (1, 1, 2):
+        // rises to z = 4e-10 at its midpoint (400x EFF_ZERO) and must be rejected.
+        let lifted = BSplineCurve::from_data(
+            3,
+            2,
+            5,
+            2,
+            &[
+                CPoint::new(1.0, 0.0, 0.0, 1.0),
+                CPoint::new(1.0, 1.0, 1.0e-9, 1.0),
+                CPoint::new(0.0, 2.0, 0.0, 2.0),
+            ],
+            &knots,
+        )
+        .unwrap();
+        assert!(
+            !nurb_is_coaxial_circle(lifted.nurb_ref().unwrap(), center, axis),
+            "span rising 4e-10 off the section plane must not pass coaxial circle check"
+        );
+    }
+
+    #[test]
+    fn symmetry_domains_enclosure_catches_mid_span_circular_peak_outside_plane_domain() {
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::math::CPoint;
+
+        // Quarter-circle arc of radius 10 centered at origin in z = 0 spanning [-45 deg, +45 deg],
+        // so its x coordinate peaks at x = 10 at the midpoint and its middle Bezier control sits
+        // at (10 * sqrt(2), 0, 0).
+        let s = 10.0 * std::f64::consts::FRAC_1_SQRT_2;
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let arc = Curve::from(
+            BSplineCurve::from_data(
+                3,
+                2,
+                5,
+                2,
+                &[
+                    CPoint::new(s, -s, 0.0, 1.0),
+                    CPoint::new(10.0, 0.0, 0.0, w), // Euclidean (10 * sqrt(2), 0, 0)
+                    CPoint::new(s, s, 0.0, 1.0),
+                ],
+                &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap(),
+        );
+        let ivl = Extent1d::from_min_max(0.0, 1.0);
+        let sym = SectionSymmetry::Rotational {
+            center: Point3::new(0.0, 0.0, 0.0),
+            axis: Vec3::Z,
+        };
+        let p_mid = Point3::new(10.0, 0.0, 0.0);
+        let rail_mid = Point3::new(12.0, 0.0, 0.0);
+
+        let make_domains = |u_max: f64| SymmetryDomains {
+            checks: [
+                FaceDomainCheck::Plane {
+                    p_mid: rail_mid,
+                    uv_mid: Point2::new(12.0, 0.0),
+                    du: Vec3::X,
+                    dv: Vec3::Y,
+                    e: 1.0,
+                    f: 0.0,
+                    g: 1.0,
+                    inv_det: 1.0,
+                    domain: Extent2d::from_bounds(-20.0, -20.0, u_max, 20.0),
+                    natural_domain: Extent2d::from_bounds(-20.0, -20.0, u_max, 20.0),
+                },
+                FaceDomainCheck::CoaxialCone,
+            ],
+        };
+
+        // Tight domain cutting off the peak just below x = 12 (or below the hull control at
+        // 12 * sqrt(2) ~ 16.97) must NOT certify full-interval containment.
+        let cropped = make_domains(11.999);
+        assert!(
+            !cropped.contains_curve_enclosure(sym, &arc, &ivl, p_mid, [rail_mid, p_mid]),
+            "cropped plane domain must fail full-interval enclosure"
+        );
+
+        // Domain enclosing the transformed control polygon certifies containment for all t.
+        let enclosing = make_domains(17.5);
+        assert!(
+            enclosing.contains_curve_enclosure(sym, &arc, &ivl, p_mid, [rail_mid, p_mid]),
+            "enclosing plane domain should certify full-interval containment"
+        );
     }
 }

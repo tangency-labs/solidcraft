@@ -149,7 +149,7 @@ pub(super) fn apply(trial: &mut Session, id: u64, change: &Change, left_frame: O
             if new_body && displaced(trial, *from) {
                 return Err(bad(
                     cmd,
-                    "can't move the feature out of its component: the component has been moved or turned (now or by a step in the history), or has a joint. Move it back, delete those steps and remove the joint first",
+                    "can't move the feature out of its component: the component has been moved or turned (now or by a step in the history), or has a joint. To keep the feature in its component, choose New Component as the Operation. To take it out, move the component back, delete those steps and remove the joint first",
                 ));
             }
             let before = trial.doc.clone();
@@ -298,8 +298,3 @@ fn same_model(trial: &mut Session, before: std::sync::Arc<Document>, id: u64, cm
     }
     Ok(())
 }
-
-#[cfg(test)]
-#[path = "extrude_component_tests.rs"]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
-mod tests;

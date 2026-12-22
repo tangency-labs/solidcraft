@@ -59,7 +59,8 @@ fn methods_per_installation() {
         InstallKind::Flatpak("id".into()),
         InstallKind::Snap { store: true },
         InstallKind::Snap { store: false },
-        InstallKind::Deb,
+        InstallKind::Deb { repo: true },
+        InstallKind::Deb { repo: false },
         InstallKind::Rpm,
         InstallKind::LinuxTarball,
         InstallKind::Other,
@@ -79,6 +80,8 @@ fn release_with(assets: &[(&str, usize)]) -> Release {
         page: "https://github.com/bherbruck/solidcraft/releases/tag/v9.9.9".into(),
         assets: assets.iter().map(|(n, size)| Asset { name: n.to_string(), url: format!("{BASE}{n}"), size: *size as u64 }).collect(),
         from_feed: false,
+        translated_notes: None,
+        notes_retry_after_s: None,
     }
 }
 
@@ -91,6 +94,7 @@ fn net(files: Vec<(String, Vec<u8>)>) -> Net {
     Net {
         feed: None,
         feed_url: None,
+        cap: None,
         get: Arc::new(move |url: &str| find(&files, url).ok_or_else(|| FetchError::Failed(format!("404 {url}")))),
         download: Arc::new(move |url: &str, to: &Path, progress: &dyn Fn(u64, Option<u64>) -> bool| {
             let body = find2(&f2, url).ok_or_else(|| FetchError::Failed(format!("404 {url}")))?;
@@ -152,6 +156,7 @@ fn an_appimage_is_replaced_only_when_it_verifies() {
     let n = Net {
         feed: None,
         feed_url: None,
+        cap: None,
         get: Arc::new(move |url: &str| {
             let body = find(&files, url).ok_or_else(|| FetchError::Failed(format!("404 {url}")))?;
             if url.ends_with(SUMS) {
@@ -312,6 +317,27 @@ fn macos_disk_image_opens_only_after_the_running_process_exits() {
     assert!(!arguments[1].contains(dmg.to_str().unwrap()), "paths are arguments, never shell code");
 }
 
+/// The disk image a verified update opens carries the quarantine mark a browser download would,
+/// so Gatekeeper checks the app in it on its first launch; an image that can't be marked is never
+/// opened.
+#[test]
+fn macos_disk_image_is_quarantined_before_finder_opens_it() {
+    let (_, arguments) = open_dmg_after_exit(Path::new("/var/tmp/update.dmg"), 1);
+    let script = &arguments[1];
+    let mark = script.find("/usr/bin/xattr -w com.apple.quarantine").expect("the image is quarantined");
+    let open = script.find("exec /usr/bin/open").expect("Finder opens the image");
+    let waited = script.find("kill -0").expect("the helper waits for SolidCraft to exit");
+    assert!(waited < mark && mark < open, "{script}");
+    assert!(script[mark..open].contains("\"$2\" || exit 1"), "the image it marks is the one opened, and a failed mark stops: {script}");
+    // The value's format: flags;hex time;agent;
+    assert!(script[mark..open].contains("\"0081;$(printf %x \"$(date +%s)\");SolidCraft;\""), "{script}");
+    #[cfg(unix)]
+    {
+        let parsed = std::process::Command::new("/bin/sh").args(["-n", "-c", script]).status().unwrap();
+        assert!(parsed.success(), "the helper is valid shell: {script}");
+    }
+}
+
 #[test]
 fn windows_installer_is_followed_by_the_new_version() {
     let args =
@@ -403,6 +429,7 @@ fn installation_refreshes_the_release_and_verifies_the_final_package() {
         let n = Net {
             feed: None,
             feed_url: None,
+            cap: None,
             get: Arc::new(move |url| {
                 if url == super::LATEST_API {
                     return answer.clone();
@@ -466,6 +493,7 @@ mod feed {
         let n = Net {
             feed: None,
             feed_url: Some(FEED.into()),
+            cap: None,
             get: Arc::new(move |url| {
                 a.lock().unwrap().push(url.to_string());
                 match url {
@@ -531,6 +559,7 @@ mod feed {
         let n = Net {
             feed: None,
             feed_url: Some(FEED.into()),
+            cap: None,
             get: Arc::new(get),
             download: Arc::new(|_, to, _| std::fs::write(to, b"new").map_err(|e| FetchError::Failed(e.to_string()))),
         };
@@ -585,5 +614,49 @@ mod feed {
         assert!(result.is_err() && downloaded.is_empty());
         assert_eq!(asked, [FEED.to_string()], "GitHub is never asked");
         let _ = std::fs::remove_dir_all(target.parent().unwrap());
+    }
+}
+
+#[test]
+fn update_max_version_blocks_install_before_package_download() {
+    let dir = scratch("update-cap");
+    let target = dir.join("SolidCraft.AppImage");
+    std::fs::write(&target, b"old version").unwrap();
+    let mut network = net(Vec::new());
+    network.cap = Some(semver::Version::new(1, 0, 0));
+    network.download = Arc::new(|_, _, _| panic!("an unapproved release must never be downloaded"));
+    let release = release_with(&[]);
+    let progress = Progress::default();
+    let error =
+        run(&release, &InstallKind::AppImage(target.clone()), &Method::AppImage(target.clone()), "x86_64", &network, &dir, &progress).unwrap_err();
+    // Translation lookup can return the message key before a catalogue is installed.
+    assert_eq!(error, tr!("update.exceeds_approval").to_string());
+    assert!(progress.selection().is_none(), "an unapproved release must never be selected");
+    assert_eq!(std::fs::read(target).unwrap(), b"old version");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn update_max_version_failed_tag_refresh_keeps_approved_selection() {
+    for rate_limited in [false, true] {
+        let mut network = net(Vec::new());
+        network.cap = Some(semver::Version::new(9, 9, 9));
+        network.get = Arc::new(move |url| {
+            if url == super::LATEST_API {
+                Ok(br#"{"tag_name":"v99.0.0","assets":[]}"#.to_vec())
+            } else if rate_limited {
+                Err(FetchError::RateLimited { retry_after_s: 60 })
+            } else {
+                Err(FetchError::Failed("tag unavailable".into()))
+            }
+        });
+        let release = release_with(&[]);
+        let progress = Progress::default();
+        let target = PathBuf::from("unused.AppImage");
+        // No assets: selection is recorded before package lookup fails, without any I/O.
+        let error = run(&release, &InstallKind::AppImage(target.clone()), &Method::AppImage(target), "x86_64", &network, Path::new("."), &progress)
+            .unwrap_err();
+        assert!(error.contains("no package"));
+        assert_eq!(progress.selection().unwrap().0.tag, release.tag);
     }
 }

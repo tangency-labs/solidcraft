@@ -3,15 +3,19 @@
 //! bodies).
 //!
 //! - Holding the left button still (or a finger, on touch screens) for [`HOLD_SECS`], or the
-//!   viewport menu's "Select Other…", opens a list at the cursor of every pickable thing there,
-//!   including hidden geometry in a six-point radius without changing its visibility by default.
-//!   The `select_other_hidden` preference restores the visible-only list. It is
+//!   viewport menu's "Select Other…", opens a list at the cursor of every pickable thing there:
+//!   what the ray under the pointer passes through, and the points and curves a click there could
+//!   pick, never what only lies nearby. By default that includes hidden geometry, without changing
+//!   its visibility; the `select_other_hidden` preference restores the visible-only list. It is
 //!   in the selection filter's and the open dialog's terms, front to back like layers: sketch
 //!   points and curves first (drawn over the model), then what belongs to a body, one body at a
 //!   time and the nearest body first (its vertices, edges, face, then the body itself), then
 //!   profiles, planes and axes. On a dense mesh (a modelled thread, an imported mesh) thousands
 //!   of facets can share one cursor, so at most [`MAX_PER_KIND`] rows are kept per kind, nearest
 //!   first, and the list reports how many things there were in all.
+//! - When everything listed belongs to one component, the list is plain. Only when the things
+//!   under the pointer span components does it group them like the Browser, with category chips
+//!   when there is more than one kind.
 //! - Hovering a row lights its entity up in the viewport; clicking it selects it (Shift/Ctrl add,
 //!   as clicks do, held then or at the click or press that opened the list) or, with a dialog
 //!   open, gives it to the dialog's active selection input.
@@ -22,6 +26,8 @@
 //!   is down: moved on after the hold, it draws a selection box from where it was held instead.
 //!   A pen does this in a tool too, where its plain drags draw; lifted still there, it clicks
 //!   for the tool, since the list doesn't open over a tool.
+//!   A pen whose Hold has a job on the Pen & Touch page does that job instead of the box when it
+//!   moves on (`pen_buttons::hold_moved`).
 //!
 //! The control channel's `ui.selectOther` opens, describes and picks from the list.
 
@@ -88,7 +94,9 @@ impl Category {
             Sel::Edge { .. } => Category::Edges,
             Sel::Vertex { .. } | Sel::PointCloudPoint { .. } => Category::Vertices,
             Sel::Body { .. } | Sel::Occurrence { .. } => Category::Bodies,
-            Sel::Plane { .. } | Sel::Axis { .. } | Sel::ConstructionPoint { .. } | Sel::Drawing { .. } => Category::Construction,
+            Sel::Plane { .. } | Sel::Axis { .. } | Sel::ConstructionPoint { .. } | Sel::Drawing { .. } | Sel::JointOrigin { .. } => {
+                Category::Construction
+            }
         }
     }
 
@@ -228,6 +236,23 @@ impl HoldContext {
     }
 }
 
+/// A running tool that picks sketch geometry (Dimension, the constraints): holding still lists
+/// what is stacked there for it too (#28159).
+fn tool_picks(app: &SolveApp) -> bool {
+    app.tool.as_ref().is_some_and(crate::tools::is_constraint_pick_tool)
+}
+
+/// What such a tool can take from the list: the sketch's own points and curves, and the axes,
+/// less what its command refuses (Parallel takes no point).
+fn for_tool(app: &SolveApp, hit: &Hit) -> bool {
+    let own = match hit {
+        Hit::SketchPoint { sketch, .. } | Hit::SketchCurve { sketch, .. } => Some(*sketch) == app.session.active_sketch,
+        Hit::Axis { .. } => true,
+        _ => false,
+    };
+    own && app.tool.as_ref().is_some_and(|tool| !crate::tools::curve_operands(tool.cmd, vec![hit.clone()]).is_empty())
+}
+
 /// The last plain click, for cycling.
 #[derive(Clone, Debug)]
 struct Cycle {
@@ -251,11 +276,15 @@ pub struct State {
     /// Keep the filter available through the release frame, after `area` is cleared.
     area_chips: bool,
     chip_rects: Vec<(AreaFilter, Rect)>,
-    chip_touch: Option<(egui::TouchDeviceId, egui::TouchId, AreaFilter, egui::InputState)>,
+    chip_touch: Option<(egui::TouchDeviceId, egui::TouchId, Option<AreaFilter>, egui::InputState)>,
     /// The current press belongs to Select Other (it opened or closed the list): the viewport
     /// doesn't also click, drag or box-select with it.
     held: bool,
+    /// A spline insertion consumed this pen or finger press until it lifts.
+    held_spline_point: bool,
     cycle: Option<Cycle>,
+    /// The row being given to a picking tool: the only thing under its click.
+    pub(crate) forced: Option<Hit>,
 }
 
 /// The held box uses the toolbar's modes and category switches, with no separate picker.
@@ -319,24 +348,46 @@ pub(crate) fn area_accept(app: &SolveApp) -> Option<crate::selection::Accept> {
     })
 }
 
+/// No lift follows a lost contact. A new touch must be able to own the next chip.
+pub(crate) fn cancel_area_chip_touch(app: &mut SolveApp, raw: &mut egui::RawInput) {
+    area_chip_input_for_frame(app, raw, true);
+    app.viewport.select_other.chip_touch = None;
+}
+
 /// Reserve a contact that starts on a chip before Pencil mode or camera navigation sees it.
 /// Only a lift on the same chip counts; a slide or cancellation leaves the filter alone.
 pub(crate) fn area_chip_input(app: &mut SolveApp, raw: &mut egui::RawInput) {
+    area_chip_input_for_frame(app, raw, false);
+}
+
+fn area_chip_input_for_frame(app: &mut SolveApp, raw: &mut egui::RawInput, lost: bool) {
     if !app.viewport.select_other.area_chips && app.viewport.select_other.chip_touch.is_none() {
         return;
     }
     let mut picked = None;
-    let mut pointer_rects = Vec::new();
+    let mut pointer_positions = Vec::new();
     let time = raw.time;
+    let mut lost_contacts: Vec<_> = app.viewport.select_other.chip_touch.iter().map(|(device, id, _, _)| (*device, *id)).collect();
     raw.events.retain(|event| {
         let egui::Event::Touch { device_id, id, phase, pos, .. } = event else { return true };
         let s = &mut app.viewport.select_other;
+        if lost {
+            let contact = (*device_id, *id);
+            if *phase == egui::TouchPhase::Start && s.area_chips && s.chip_rects.iter().any(|(_, r)| r.contains(*pos)) {
+                lost_contacts.push(contact);
+            }
+            if lost_contacts.contains(&contact) {
+                pointer_positions.push(*pos);
+                return false;
+            }
+            return true;
+        }
         if *phase == egui::TouchPhase::Start
             && s.area_chips
             && s.chip_touch.is_none()
             && let Some((filter, _)) = s.chip_rects.iter().find(|(_, r)| r.contains(*pos))
         {
-            s.chip_touch = Some((*device_id, *id, *filter, egui::InputState::default()));
+            s.chip_touch = Some((*device_id, *id, Some(*filter), egui::InputState::default()));
         }
         let Some((device, contact, filter, input)) = s.chip_touch.as_mut() else { return true };
         if (*device, *contact) != (*device_id, *id) {
@@ -359,14 +410,15 @@ pub(crate) fn area_chip_input(app: &mut SolveApp, raw: &mut egui::RawInput) {
             1.0,
             egui::InputOptions { max_click_dist: TOUCH_HOLD_SLOP, ..Default::default() },
         );
-        pointer_rects.push(Rect::from_center_size(*pos, vec2(2.0, 2.0)));
+        pointer_positions.push(*pos);
         if *phase == egui::TouchPhase::End
             && s.area_chips
+            && let Some(filter) = *filter
             && input.pointer.could_any_button_be_click()
             && !input.pointer.is_decidedly_dragging()
-            && s.chip_rects.iter().any(|(f, r)| *f == *filter && r.contains(*pos))
+            && s.chip_rects.iter().any(|(f, r)| *f == filter && r.contains(*pos))
         {
-            picked = Some(*filter);
+            picked = Some(filter);
         }
         if matches!(phase, egui::TouchPhase::End | egui::TouchPhase::Cancel) {
             s.chip_touch = None;
@@ -376,8 +428,10 @@ pub(crate) fn area_chip_input(app: &mut SolveApp, raw: &mut egui::RawInput) {
     // Some backends also promote the second contact to pointer events. Keep the first
     // contact's motion and release, which are outside these chip contact positions.
     raw.events.retain(|e| match e {
-        egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, .. } => !pointer_rects.iter().any(|r| r.contains(*pos)),
-        egui::Event::PointerGone => pointer_rects.is_empty(),
+        egui::Event::PointerMoved(pos) | egui::Event::PointerButton { pos, .. } => {
+            !pointer_positions.iter().any(|at| Rect::from_center_size(*at, vec2(2.0, 2.0)).contains(*pos))
+        }
+        egui::Event::PointerGone => pointer_positions.is_empty(),
         _ => true,
     });
     if let Some(filter) = picked {
@@ -389,6 +443,9 @@ pub(crate) fn show_area_chips(app: &mut SolveApp, ctx: &egui::Context) {
     let Some(bx) = app.viewport.boxsel.as_ref().filter(|_| app.viewport.select_other.area_chips) else {
         app.viewport.select_other.area_chips = false;
         app.viewport.select_other.chip_rects.clear();
+        if let Some((_, _, filter, _)) = &mut app.viewport.select_other.chip_touch {
+            *filter = None;
+        }
         return;
     };
     let t = Tokens::get();
@@ -437,7 +494,12 @@ pub fn rows(app: &SolveApp, proj: &Proj, pos: Pos2) -> Vec<Row> {
 
 /// [`rows`], with how many things were under the cursor in all.
 fn rows_capped(app: &SolveApp, proj: &Proj, pos: Pos2, through: bool) -> (Vec<Row>, usize) {
-    let hits = if through { crate::viewport::pick_through(app, proj, pos) } else { crate::viewport::pick_all(app, proj, pos) };
+    let mut hits = if through { crate::viewport::pick_through(app, proj, pos) } else { crate::viewport::pick_all(app, proj, pos) };
+    // a weld's bead is no body of the design: no face, edge or body of it can be selected
+    hits.retain(|hit| match hit {
+        Hit::Face { body, .. } | Hit::Edge { body, .. } | Hit::Vertex { body, .. } => app.session.weld_of_body(body).is_none(),
+        _ => true,
+    });
     let mut found = crate::viewport::candidates(app, &hits);
     let dialog = app.dialog.as_ref().is_some_and(|d| d.wants_picks());
     // A body behind each face (a whole-object selection mode already turns faces into objects).
@@ -458,7 +520,11 @@ fn rows_capped(app: &SolveApp, proj: &Proj, pos: Pos2, through: bool) -> (Vec<Ro
         }
     }
     let sketching = app.session.active_sketch.is_some();
-    let out = order(app, proj, pos, out, sketching);
+    let mut out = order(app, proj, pos, out, sketching);
+    // Before counting and capping, so `total` is of what the tool can take.
+    if tool_picks(app) {
+        out.retain(|(h, _)| for_tool(app, h));
+    }
     let total = out.len();
     // Nearest first within a kind, so capping drops the farther ones.
     let mut per_kind: std::collections::HashMap<u8, usize> = std::collections::HashMap::new();
@@ -574,7 +640,7 @@ fn rank(s: &Sel, sketching: bool) -> (u8, u8) {
         Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } | Sel::ExternalSketchPoint { .. } | Sel::PlacedSketchPoint { .. } => 0,
         Sel::SketchCurve { .. } | Sel::ExternalSketchCurve { .. } => 1,
         Sel::SketchConstraint { .. } => 2,
-        Sel::Vertex { .. } | Sel::ConstructionPoint { .. } | Sel::PointCloudPoint { .. } => 3,
+        Sel::Vertex { .. } | Sel::ConstructionPoint { .. } | Sel::PointCloudPoint { .. } | Sel::JointOrigin { .. } => 3,
         Sel::Edge { .. } => 4,
         Sel::Face { .. } | Sel::Feature { .. } => 5,
         Sel::Body { .. } | Sel::Occurrence { .. } => 6,
@@ -681,13 +747,14 @@ pub fn label(app: &SolveApp, sel: &Sel) -> String {
         Sel::Edge { body, index, .. } => format!("Edge {} · {body}", index + 1),
         Sel::Face { body, index, .. } => format!("Face {} · {body}", index + 1),
         Sel::Body { name } => format!("Body · {name}"),
+        Sel::JointOrigin { name } => name.clone(),
         Sel::Occurrence { path } => format!("Occurrence {path:?}"),
         Sel::Drawing { object, .. } => format!("Drawing object {object}"),
         Sel::Feature { id } => app.session.doc.feature(*id).map(|f| f.name.clone()).unwrap_or_else(|| format!("Feature {id}")),
         Sel::Profile { sketch, index } => format!("Profile {} · {}", index + 1, sketch_name(app, *sketch)),
-        Sel::Plane { name } if matches!(name.as_str(), "XY" | "XZ" | "YZ") => format!("{} Plane", app.preferences.origin_plane_names.label(name)),
-        Sel::Axis { name } if matches!(name.as_str(), "X" | "Y" | "Z") => format!("{name} Axis"),
-        Sel::Plane { name } | Sel::Axis { name } | Sel::ConstructionPoint { name } => {
+        Sel::Plane { name, .. } if matches!(name.as_str(), "XY" | "XZ" | "YZ") => format!("{} Plane", app.preferences.origin_plane_names.label(name)),
+        Sel::Axis { name, .. } if matches!(name.as_str(), "X" | "Y" | "Z") => format!("{name} Axis"),
+        Sel::Plane { name, .. } | Sel::Axis { name, .. } | Sel::ConstructionPoint { name, .. } => {
             crate::dialogs::component_origin_label(&app.session, app.preferences.origin_plane_names, name).unwrap_or_else(|| name.clone())
         }
     }
@@ -720,6 +787,7 @@ fn icon(app: &SolveApp, sel: &Sel) -> &'static str {
         Sel::Edge { .. } => "fillet",
         Sel::Face { .. } | Sel::Feature { .. } => "presspull",
         Sel::Body { .. } => "body",
+        Sel::JointOrigin { .. } => "joint_origin",
         Sel::Occurrence { .. } | Sel::Drawing { .. } => "component",
         Sel::Profile { .. } => "sketch",
         Sel::Plane { .. } => "plane",
@@ -869,7 +937,12 @@ fn hierarchy_for(app: &SolveApp, sel: &Sel) -> Vec<GroupSeg> {
             let comp = app.session.doc.feature(*id).map(|f| f.component).unwrap_or(0);
             component_chain(app, comp)
         }
-        Sel::Plane { .. } | Sel::Axis { .. } | Sel::ConstructionPoint { .. } | Sel::PointCloudPoint { .. } | Sel::Drawing { .. } => Vec::new(),
+        Sel::Plane { .. }
+        | Sel::Axis { .. }
+        | Sel::ConstructionPoint { .. }
+        | Sel::PointCloudPoint { .. }
+        | Sel::Drawing { .. }
+        | Sel::JointOrigin { .. } => Vec::new(),
     }
 }
 
@@ -932,7 +1005,15 @@ pub fn choose(app: &mut SolveApp, i: usize, add: bool, toggle: bool) -> Result<R
     let (opened_add, opened_toggle) = crate::tool_modifiers::selection_click(p.held, app.preferences.selection_shift_add_only);
     let (add, toggle) = (add || opened_add, toggle || opened_toggle);
     let row = p.rows.get(i).cloned().ok_or_else(|| format!("no row {i} (the list has {})", p.rows.len()))?;
+    let shift = p.held.shift;
     close(app);
+    if tool_picks(app) {
+        let proj = projection_now(app).ok_or("the view is not ready")?;
+        app.viewport.select_other.forced = Some(row.hit.clone());
+        crate::tools::on_click(app, &proj, at, shift);
+        app.viewport.select_other.forced = None;
+        return Ok(row);
+    }
     apply(app, &row, add, toggle);
     remember(app, at, if add { None } else { Some(row.sel.clone()) });
     Ok(row)
@@ -953,6 +1034,13 @@ fn choose_occurrence(app: &mut SolveApp, path: Vec<u64>, add: bool, toggle: bool
 /// Select a row's entity: into the dialog's active input, or as a click does.
 fn apply(app: &mut SolveApp, row: &Row, add: bool, toggle: bool) {
     if app.dialog.as_ref().is_some_and(|d| d.wants_picks()) {
+        // Use the same add-key behavior as a click in the view.
+        if add
+            && app.applying.is_none()
+            && let Some(d) = app.dialog.as_mut()
+        {
+            d.prepare_add_pick(&app.session, &row.sel);
+        }
         crate::viewport::dialog_pick(app, &row.hit, row.sel.clone());
     } else {
         crate::viewport::select(app, Some(row.sel.clone()), add, toggle);
@@ -992,8 +1080,9 @@ pub fn describe(app: &SolveApp) -> Value {
                 "at": [p.at.x, p.at.y],
                 "hovered": p.hovered,
                 "total": p.total,
-                "filter": p.filter.map(Category::key),
+                "filter": p.filter.filter(|_| shows_filters(&p.rows)).map(Category::key),
                 "grouped": grouped,
+                "filters": shows_filters(&p.rows),
                 "categories": counts.iter().map(|(c, n)| json!({ "key": c.key(), "count": n })).collect::<Vec<_>>(),
                 "visible_rows": visible_rows,
                 "groups": groups,
@@ -1075,6 +1164,40 @@ pub fn control(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
 // Press and hold, and click cycling (called by the viewport)
 // ---------------------------------------------------------------------------------------------
 
+/// A selected fit spline in the open sketch owns a pen or finger hold on its curve.
+fn insert_held_spline_point(app: &mut SolveApp, proj: &Proj, at: Pos2) -> bool {
+    use crate::input_sources::Source;
+
+    let [contact] = app.pointers.contacts() else { return false };
+    if !matches!(contact.source, Source::Pen | Source::Touch) || !contact.on_canvas || app.dialog.is_some() {
+        return false;
+    }
+    let Some(sid) = app.session.active_sketch else { return false };
+    let state = crate::open_meshing::session_world(&app.session);
+    let Some(sketch) = state.sketch(sid) else { return false };
+    let curve = crate::viewport::pick(app, proj, at).into_iter().find_map(|hit| {
+        let Hit::SketchCurve { sketch: owner, id, .. } = hit else { return None };
+        if owner != sid
+            || !app.session.selection.iter().any(
+                |sel| matches!(sel, Sel::SketchCurve { id: selected, sketch: owner } if selected == &id && owner.is_none_or(|owner| owner == sid)),
+            )
+        {
+            return None;
+        }
+        sketch
+            .sketch
+            .curve_index(&id)
+            .and_then(|index| sketch.sketch.curves.get(index))
+            .filter(|curve| curve.link.is_none() && matches!(curve.kind, CurveKind::Spline { control: false, .. }))
+            .map(|_| id)
+    });
+    let Some(curve) = curve else { return false };
+    let Some(point) = crate::viewport::sketch_plane_cursor(app, proj, at) else { return false };
+    // The normal command keeps insertion undoable and reports any refusal in the status bar.
+    let _ = app.run("sketch.spline.insert_point", json!({"curve": curve, "at": [point.x, point.y]}));
+    true
+}
+
 /// Follow a left press held still in the viewport; open the list when it has been held long
 /// enough (a pen's or a finger's when it lifts). Returns whether the press belongs to Select
 /// Other (the viewport must not also click, drag or draw with it), and whether a held pen or
@@ -1095,7 +1218,7 @@ pub fn track_hold(
     // Only a pen holds in a tool: there a finger without a pen is the tool's pointer, and with one
     // it moves the view.
     let free = |app: &SolveApp, by: By| {
-        (app.tool.is_none() || by == By::Pen)
+        (app.tool.is_none() || by == By::Pen || (by == By::Mouse && tool_picks(app)))
             && app.viewport.context_menu.is_none()
             && !is_open(app)
             && app.dialog.as_ref().is_none_or(|d| d.wants_picks())
@@ -1117,12 +1240,23 @@ pub fn track_hold(
             app.viewport.select_other.hold = None;
         } else if now - t0 >= HOLD_SECS {
             app.viewport.select_other.hold = None;
-            if by == By::Mouse {
-                opened = open_with(app, proj, p0, held);
+            if by == By::Mouse && tool_picks(app) {
+                // With nothing to choose between, the press stays the tool's click.
+                if rows(app, proj, p0).len() > 1 {
+                    opened = open_with(app, proj, p0, held);
+                    app.viewport.select_other.held = opened;
+                }
             } else {
-                app.viewport.select_other.armed = Some((p0, held, by, HoldContext::of(app)));
+                if by == By::Mouse {
+                    opened = open_with(app, proj, p0, held);
+                } else if insert_held_spline_point(app, proj, p0) {
+                    opened = true;
+                    app.viewport.select_other.held_spline_point = true;
+                } else {
+                    app.viewport.select_other.armed = Some((p0, held, by, HoldContext::of(app)));
+                }
+                app.viewport.select_other.held = true;
             }
-            app.viewport.select_other.held = true;
         } else {
             ctx.request_repaint_after(std::time::Duration::from_millis(30));
         }
@@ -1136,12 +1270,19 @@ pub fn track_hold(
             // The cancelled press stays consumed until it lifts, so a new tool cannot click it.
         } else {
             let moved = hover.is_some_and(|p| p.distance(p0) > TOUCH_HOLD_SLOP);
-            if !area && moved {
-                app.viewport.select_other.area_chips = true;
+            if !area && moved && down && by == By::Pen && crate::pen_buttons::hold_moved(app, p0) {
+                // The pen's Hold job takes the press from here; it stays consumed until it lifts.
+                app.viewport.select_other.armed = None;
+            } else {
+                if !area && moved {
+                    app.viewport.select_other.area_chips = true;
+                }
+                area |= moved;
+                app.viewport.select_other.area = area;
             }
-            area |= moved;
-            app.viewport.select_other.area = area;
-            if !down && !area && app.tool.is_some() {
+            if app.viewport.select_other.armed.is_none() {
+                // Handed over to the pen's Hold job.
+            } else if !down && !area && app.tool.is_some() {
                 // The list doesn't open over a running tool: the lift is the tool's click, as a
                 // tap there would be.
                 crate::tools::on_click(app, proj, p0, held.shift);
@@ -1152,14 +1293,14 @@ pub fn track_hold(
     }
     if !down {
         let s = &mut app.viewport.select_other;
-        (s.held, s.armed, s.area) = (false, None, false);
+        (s.held, s.armed, s.area, s.held_spline_point) = (false, None, false, false);
     }
     (consumed || opened || app.viewport.select_other.held, area)
 }
 
 /// An armed hold owns one pointer's motion; a second finger can still start navigation.
 pub(crate) fn holding(app: &SolveApp) -> bool {
-    app.viewport.select_other.armed.is_some()
+    app.viewport.select_other.armed.is_some() || app.viewport.select_other.held_spline_point
 }
 
 /// The popup belongs to the focused modeling view. Other views have their own canvas feedback.
@@ -1171,7 +1312,7 @@ fn active_popup(app: &SolveApp) -> Option<&Popup> {
         p.revision == app.session.revision
             && p.dialog == app.dialog.is_some()
             && p.include_hidden == app.preferences.select_other_hidden
-            && app.tool.is_none()
+            && (app.tool.is_none() || tool_picks(app))
     })
 }
 
@@ -1414,10 +1555,36 @@ fn emit_node(node: &TreeNode, rows: &[Row], collapsed: &HashSet<String>, depth: 
     }
 }
 
+/// The component a row belongs to: its innermost component or occurrence in the Browser tree, or
+/// the design's root. `None` for things of no component (origin planes and axes), which never
+/// make a list span components.
+fn component_of(row: &Row) -> Option<&str> {
+    if row.hierarchy.is_empty() {
+        return None;
+    }
+    Some(row.hierarchy.iter().rev().find(|s| matches!(s.kind, GroupKind::Occurrence | GroupKind::Component)).map_or("root", |s| s.key.as_str()))
+}
+
+/// Whether the things under the pointer belong to more than one component. Only then does the
+/// list group its rows like the Browser and offer category chips; within one component it stays
+/// a plain list.
+fn spans_components(rows: &[Row]) -> bool {
+    let mut owners = rows.iter().filter_map(component_of);
+    owners.next().is_some_and(|first| owners.any(|other| other != first))
+}
+
+/// Whether the category chips show: the rows span components and hold more than one category.
+fn shows_filters(rows: &[Row]) -> bool {
+    spans_components(rows) && category_counts(rows).len() >= 2
+}
+
 /// Whether `filtered` rows benefit from tree grouping: any component/occurrence hierarchy is
 /// present, or there are at least two distinct top-level groups (bodies/sketches) with at least
-/// one group holding multiple items.
+/// one group holding multiple items. Never for rows of one component ([`spans_components`]).
 fn can_group_rows(rows: &[Row], filtered: &[usize]) -> bool {
+    if !spans_components(rows) {
+        return false;
+    }
     let mut top_counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
     for &idx in filtered {
         let Some(row) = rows.get(idx) else { continue };
@@ -1434,6 +1601,8 @@ fn can_group_rows(rows: &[Row], filtered: &[usize]) -> bool {
 /// Build the visible display rows for `rows`, applying `filter` and `collapsed`.
 /// Returns `(display_rows, grouped)`.
 fn build_display_rows(rows: &[Row], filter: Option<Category>, collapsed: &HashSet<String>) -> (Vec<DisplayRow>, bool) {
+    // Without chips there is nothing to clear a filter with, so none applies.
+    let filter = filter.filter(|_| shows_filters(rows));
     let filtered: Vec<usize> = rows.iter().enumerate().filter(|(_, r)| filter.is_none_or(|cat| r.category == cat)).map(|(i, _)| i).collect();
     let grouped = can_group_rows(rows, &filtered);
     if !grouped {
@@ -1549,7 +1718,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     };
     let t = Tokens::get();
     let counts = category_counts(&p.rows);
-    let show_filters = counts.len() >= 2;
+    let show_filters = shows_filters(&p.rows);
     let (display_rows, show_tree) = build_display_rows(&p.rows, p.filter, &p.collapsed);
 
     let chip_font = FontId::proportional(t.font_small);
