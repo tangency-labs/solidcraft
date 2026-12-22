@@ -467,6 +467,28 @@ pub trait ProtoBrep<O>: ProtoGeometry<O> + ProtoTopology<O> {
         tolerance: f64,
         boundary_intersections: bool,
     ) -> Result<PointClassification<O>>;
+    /// Not upstream (#34101): `point` classified on the face or edge `topo` alone: the
+    /// face, one of its edges or vertices, or the edge or one of its ends. Read by
+    /// [`ProtoTopologyManager::edge_definition_split`] when the whole B-rep's
+    /// classification found `found`, an object `topo` is not connected to. `None` unless
+    /// `found` lies on another shell of the B-rep than `topo` (two solids touching
+    /// there), or when the point is not on `topo` within `tolerance`; the default (an
+    /// owner with no B-rep behind its handles) has no such classification.
+    ///
+    /// # Errors
+    ///
+    /// Those of the face classification; [`SolidError::InvalidInput`] for a handle
+    /// that names no face or edge.
+    fn source_point_3d_classify(
+        &mut self,
+        _k: &Kernel,
+        _topo: O,
+        _found: Option<O>,
+        _point: Point3,
+        _tolerance: f64,
+    ) -> Result<Option<PointClassification<O>>> {
+        Ok(None)
+    }
     /// `pBrep->MakeEdgeInFace(pFace, pStartVtx, pEndVtx, pCurve, pTempUV, ivl, eOrient,
     /// dTol, rpNewEdge, rpNewLoop, rpNewFace)` of `SmEdgeDefinition::Imprint` on the
     /// B-rep `brep` (`GetWhichBrep`): the owner of real B-reps runs
@@ -2852,16 +2874,10 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         let c3 = brep
             .insert_curve(copy)
             .ok_or(dangling("curve store is full"))?;
-        let new_ed = self.insert_edge_definition(EdgeDefinition::new(
-            Some(c3),
-            ivl,
-            topo1,
-            topo2,
-            tol,
-            None,
-            None,
-            Some(pe),
-        ))?;
+        let new_ed = self.insert_edge_definition(
+            EdgeDefinition::new(Some(c3), ivl, topo1, topo2, tol, None, None, Some(pe))
+                .cut_from(cc1.curve(), ci1.interval),
+        )?;
         // status ignored upstream; passed on as the fork does (bcc6f01)
         self.add_edge_definition(k, brep, pe, new_ed)?;
         Ok(())
@@ -3912,16 +3928,10 @@ impl<O: ClassObject> ProtoTopologyManager<O> {
         // Create it.
         let new_pe = self.new_proto_edge(k, start, end, domain)?;
         let tol = self.raw_tolerance();
-        let new_ed = self.insert_edge_definition(EdgeDefinition::new(
-            Some(c3),
-            domain,
-            topo1,
-            topo2,
-            tol,
-            u1,
-            u2,
-            Some(new_pe),
-        ))?;
+        let new_ed = self.insert_edge_definition(
+            EdgeDefinition::new(Some(c3), domain, topo1, topo2, tol, u1, u2, Some(new_pe))
+                .cut_from(p3d_curve, ci1.interval),
+        )?;
 
         // Hook up pointers (status ignored upstream, passed on as the fork does).
         self.add_edge_definition(k, brep, new_pe, new_ed)?;

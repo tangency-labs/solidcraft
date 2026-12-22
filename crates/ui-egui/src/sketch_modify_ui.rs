@@ -476,8 +476,13 @@ pub(crate) fn sketch_is_3d(app: &SolveApp) -> bool {
 /// Merge Lines (#20317): the selected lines become one. It has no picks of its own: with fewer
 /// than two lines selected, the status bar says what to select.
 pub fn merge_selected_lines(app: &mut SolveApp) {
-    let curves: Vec<String> =
-        app.session.selection.iter().filter_map(|s| if let Sel::SketchCurve { id, .. } = s { Some(id.clone()) } else { None }).collect();
+    let curves: Vec<String> = app
+        .session
+        .selection
+        .iter()
+        .filter(|s| !from_other_sketch(&app.session, s))
+        .filter_map(|s| if let Sel::SketchCurve { id, .. } = s { Some(id.clone()) } else { None })
+        .collect();
     if curves.len() < 2 {
         let hint = tr!(app, "ui.merge_lines_pick").to_owned();
         app.set_status(hint, false);
@@ -490,7 +495,10 @@ pub fn merge_selected_lines(app: &mut SolveApp) {
 
 /// The equation curve the selection is, when it is one curve that has formulas.
 pub(crate) fn selected_equation(app: &SolveApp) -> Option<String> {
-    let [Sel::SketchCurve { id, .. }] = app.session.selection.as_slice() else { return None };
+    let [sel @ Sel::SketchCurve { id, .. }] = app.session.selection.as_slice() else { return None };
+    if from_other_sketch(&app.session, sel) {
+        return None;
+    }
     let sid = app.session.active_sketch?;
     let state = crate::open_meshing::session_world(&app.session);
     state.sketch(sid)?.sketch.equation_of(id).map(|e| e.curve.clone())
@@ -560,7 +568,7 @@ pub fn candidate(d: &Dialog, session: &solidcraft_engine::Session, hit: &Hit) ->
         Hit::SketchCurve { id, .. } if matches!(d.kind, Kind::SketchModify(Mod::Offset { .. })) => {
             let follow = matches!(d.kind, Kind::SketchModify(Mod::Offset { chain: true, .. }));
             let state = crate::open_meshing::session_world(session);
-            if solidcraft_engine::cmd::offset_leaves_out(&state.sketch(active)?.sketch, &curve_ids(&d.inputs, 0), id, follow) {
+            if solidcraft_engine::cmd::offset_leaves_out(&state.sketch(active)?.sketch, &curve_ids(session, &d.inputs, 0), id, follow) {
                 return None;
             }
             d.active_input()?.accepts(hit, Some(active), |_, _| false)
@@ -705,40 +713,34 @@ pub fn double_click_pattern(app: &mut SolveApp, pos: Pos2) -> bool {
 /// (#8390). The single-curve pick of the double-click's two clicks cancels itself out (each click
 /// toggles the same curve), so the chain toggle lands on the state before the double-click.
 pub fn double_click_entities(app: &mut SolveApp) -> bool {
+    // As for single picks and marquees, hold the submitted inputs until OK finishes.
+    if app.applying.is_some() {
+        return false;
+    }
     let Some(Hit::SketchCurve { sketch, id, .. }) = app.viewport.hover.clone() else {
         return false;
     };
     let Some(dialog) = app.dialog.as_mut() else {
         return false;
     };
-    // Sweep paths accept a chain from a sketch other than the profile sketch.
-    if matches!(dialog.kind, Kind::Sweep { .. } | Kind::Surface(crate::dialogs_surface::Surf::Sweep(_))) {
-        if dialog.active != 1 || app.viewport.hover.as_ref().and_then(|hit| dialog.candidate_on(&app.session, hit, None)).is_none() {
+    // A path, rail or open section can come from a finished sketch. The two clicks
+    // cancel each other, leaving the whole chain to toggle as one pick.
+    if dialog.accepts_sketch_path() {
+        if app.viewport.hover.as_ref().and_then(|hit| dialog.candidate_on(&app.session, hit, None)).is_none() {
             return false;
         }
-        // The sketch is finished, so the editing-only sketch.chain command is
-        // unavailable. Use the same chain traversal on the picked sketch.
-        let Ok(sk) = app.session.doc.sketch(sketch) else {
+        let Some(input) = dialog.inputs.get_mut(dialog.active) else { return false };
+        // Group only eligible curves by their solved endpoints. A construction line must
+        // never bridge two paths, even if the sketch editor would chain through it.
+        let mut curves = crate::dialogs::sketch_path_curves(&app.session, sketch);
+        curves.retain(|s| !input.rejects(s));
+        let Ok(groups) = crate::dialogs_surface::grouped(&app.session, &curves) else { return false };
+        let Some((_, indices)) =
+            groups.into_iter().find(|(chain, _)| matches!(chain, crate::dialogs_surface::Chain::Sketch { ids, .. } if ids.contains(&id)))
+        else {
             return false;
         };
-        let Some(index) = sk.curve_index(&id) else {
-            return false;
-        };
-        let Some(input) = dialog.inputs.get_mut(1) else {
-            return false;
-        };
-        let items: Vec<Sel> = sk
-            .chain(index)
-            .into_iter()
-            .filter_map(|c| sk.curves.get(c))
-            .filter(|c| !c.construction)
-            .map(|c| crate::selection::curve_pick(&c.id, sketch, app.session.active_sketch))
-            .filter(|s| !input.rejects(s))
-            .collect();
-        if items.is_empty() {
-            return false;
-        }
-        input.toggle(items);
+        input.toggle(indices.into_iter().filter_map(|i| curves.get(i)).cloned().collect());
         return true;
     }
     // Project takes the curves of the other sketches, never the one being edited: the chain
@@ -928,7 +930,7 @@ fn pattern_hint<'a>() -> Field<'a> {
 /// Whether the window's picks are exactly two parallel lines of the sketch being edited: only then
 /// does a Fillet join them with a half circle and its "Other end" option mean anything (#16238).
 pub(crate) fn picks_two_parallel_lines(app: &SolveApp, inputs: &[SelInput]) -> bool {
-    let ids = line_ids(inputs, 0);
+    let ids = line_ids(&app.session, inputs, 0);
     let [a, b] = ids.as_slice() else { return false };
     let Some(sid) = app.session.active_sketch else { return false };
     let state = crate::open_meshing::session_world(&app.session);
@@ -963,7 +965,7 @@ pub fn rows(
             let mut fields = vec![
                 Field::control(
                     "direction",
-                    Control::Icons { leading: None, label: "Direction", labels: &OFFSET_MODES, icons: &OFFSET_MODE_ICONS, selected: mode },
+                    Control::Icons { leading: None, label: "Direction", labels: &OFFSET_MODES, icons: &OFFSET_MODE_ICONS, selected: mode, off: None },
                 ),
                 Field::expr("distance", "Distance", distance, ""),
             ];
@@ -1173,7 +1175,14 @@ pub fn rows(
             if *chamfer {
                 fields.push(Field::control(
                     "chamfer_type",
-                    Control::Icons { leading: None, label: "Chamfer Type", selected: ctype, labels: &CHAMFER_TYPES, icons: &CHAMFER_TYPE_ICONS },
+                    Control::Icons {
+                        leading: None,
+                        label: "Chamfer Type",
+                        selected: ctype,
+                        labels: &CHAMFER_TYPES,
+                        icons: &CHAMFER_TYPE_ICONS,
+                        off: None,
+                    },
                 ));
             }
             fields.push(Field::expr(if *chamfer { "first_distance" } else { "radius" }, size_label(*chamfer, mode), size, ""));
@@ -1321,6 +1330,19 @@ pub(crate) fn point_id<'a>(session: &solidcraft_engine::Session, sel: &'a Sel) -
     }
 }
 
+/// Whether `sel` belongs to another sketch than the one being edited, so no sketch-modify
+/// command takes it into an input (preselection, marquee or direct picks; #33394).
+pub(crate) fn from_other_sketch(session: &solidcraft_engine::Session, sel: &Sel) -> bool {
+    let active = session.active_sketch;
+    match sel {
+        Sel::ExternalSketchCurve { sketch, .. } | Sel::ExternalSketchPoint { sketch, .. } | Sel::Profile { sketch, .. } => active != Some(*sketch),
+        Sel::SketchCurve { sketch: Some(sketch), .. } => active != Some(*sketch),
+        Sel::SketchPoint { .. } => point_id(session, sel).is_none(),
+        Sel::PlacedSketchPoint { .. } => true,
+        _ => false,
+    }
+}
+
 /// The curves and lone points picked in input `i`, as the engine's `entities` list. A profile
 /// pick expands to the curves of its outline (#8390): a shape drawn inside it is a region of its
 /// own, picked by a click inside that shape, so a click between two nested rectangles takes the
@@ -1331,6 +1353,9 @@ pub(crate) fn entity_ids(app: &SolveApp, inputs: &[SelInput], i: usize) -> Vec<S
     let holes = app.preferences.region_pick_takes_holes;
     let mut out = Vec::new();
     for x in items(inputs, i) {
+        if from_other_sketch(session, x) {
+            continue;
+        }
         match x {
             Sel::SketchCurve { id, .. } => out.push(id.clone()),
             Sel::Profile { sketch, index } => {
@@ -1352,9 +1377,13 @@ pub(crate) fn entity_ids(app: &SolveApp, inputs: &[SelInput], i: usize) -> Vec<S
     out
 }
 
-/// Sketch curve ids picked in input `i`.
-fn curve_ids(inputs: &[SelInput], i: usize) -> Vec<String> {
-    items(inputs, i).iter().filter_map(|x| if let Sel::SketchCurve { id, .. } = x { Some(id.clone()) } else { None }).collect()
+/// Sketch curve ids of the active sketch picked in input `i`.
+fn curve_ids(session: &solidcraft_engine::Session, inputs: &[SelInput], i: usize) -> Vec<String> {
+    items(inputs, i)
+        .iter()
+        .filter(|x| !from_other_sketch(session, x))
+        .filter_map(|x| if let Sel::SketchCurve { id, .. } = x { Some(id.clone()) } else { None })
+        .collect()
 }
 
 /// A typed scale factor as the command wants it: the field evaluated against the document's
@@ -1427,10 +1456,11 @@ fn length(app: &SolveApp, label: &str, text: &str) -> Result<f64, String> {
     }
     Ok(v)
 }
-/// The curve ids picked in input `i` (a corner's two lines, #1824).
-fn line_ids(inputs: &[SelInput], i: usize) -> Vec<String> {
+/// The curve ids of the active sketch picked in input `i` (a corner's two lines, #1824).
+fn line_ids(session: &solidcraft_engine::Session, inputs: &[SelInput], i: usize) -> Vec<String> {
     items(inputs, i)
         .iter()
+        .filter(|x| !from_other_sketch(session, x))
         .filter_map(|x| match x {
             Sel::SketchCurve { id, .. } => Some(id.clone()),
             _ => None,
@@ -1602,6 +1632,9 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
     if inputs.iter().flat_map(|input| &input.items).any(|sel| matches!(sel, Sel::SketchPoint { .. }) && point_id(&app.session, sel).is_none()) {
         return Err("Select points of the sketch being edited".into());
     }
+    if inputs.iter().flat_map(|input| &input.items).any(|sel| from_other_sketch(&app.session, sel)) {
+        return Err("Select curves of the sketch being edited".into());
+    }
     let (cmd, mut params) = match k {
         Mod::Scale { factor: text } => {
             let entities = entity_ids(app, inputs, 0);
@@ -1628,7 +1661,7 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             ("sketch.transform", json!({"entities": entities, "factor": f, "angle": turn, "center": center, "translate": [dx, dy]}))
         }
         Mod::Offset { distance, distance2, instances, mode, chain, flip } => {
-            let curves = curve_ids(inputs, 0);
+            let curves = curve_ids(&app.session, inputs, 0);
             if curves.is_empty() {
                 return Err("Select the curves to offset first".into());
             }
@@ -1805,7 +1838,7 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             ("sketch.pattern.rectangular", p)
         }
         Mod::Group { name, free, show, editing } => {
-            let curves = curve_ids(inputs, 0);
+            let curves = curve_ids(&app.session, inputs, 0);
             if curves.is_empty() {
                 return Err("Select the sketch curves of the group first".into());
             }
@@ -1838,7 +1871,7 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
             }
         }
         Mod::Divide { count } => {
-            let curves = curve_ids(inputs, 0);
+            let curves = curve_ids(&app.session, inputs, 0);
             if curves.is_empty() {
                 return Err("Select the curves to divide first".into());
             }
@@ -1876,7 +1909,7 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
         }
         Mod::Corner { chamfer: false, size, flip, .. } => {
             let corners = corner_ids(app, inputs, 0);
-            let lines = line_ids(inputs, 0);
+            let lines = line_ids(&app.session, inputs, 0);
             // The engine keeps its millimetre API; bare UI values use the design unit.
             // Keep expressions intact so the radius remains a driving dimension.
             let radius = crate::length_input::expression(&app.session.doc, size, ValueKind::Length);
@@ -1903,7 +1936,7 @@ pub fn commands(app: &SolveApp, k: &Mod, inputs: &[SelInput], extra: &Map<String
         }
         Mod::Corner { ctype, size, distance2, angle, flip, .. } => {
             let flipped = *flip && *ctype > 0;
-            let mut p = match (corner_ids(app, inputs, 0).as_slice(), line_ids(inputs, 0).as_slice()) {
+            let mut p = match (corner_ids(app, inputs, 0).as_slice(), line_ids(&app.session, inputs, 0).as_slice()) {
                 ([point], []) => corner_ref(app, point, flipped)?,
                 // Several corners are cut alike, each flipped as one alone would be.
                 (points, []) if !points.is_empty() => {

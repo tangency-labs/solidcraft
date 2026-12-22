@@ -442,7 +442,9 @@ impl BSplineCurve {
     /// (`CalculateBoundingBox`). The pseudo box takes its basis from the control point
     /// triple of largest triangle area among up to 7 sampled points; the polar box
     /// holds the control polygon legs. A single Bezier span that is a line gives the
-    /// boxes of its end points (evaluated at the ends of `interval`); a quadratic or
+    /// boxes of its end points (evaluated at the ends of `interval`); one of degree 4 or
+    /// more (a rational one of degree 3 or more) only when its control polygon is straight
+    /// between its ends, since `is_line`'s 4 points do not fix it (#33569). A quadratic or
     /// cubic Bezier span is split once for tighter boxes.
     ///
     /// # Errors
@@ -634,7 +636,18 @@ impl BSplineCurve {
             let tol = EFF_ZERO * (1.0 + pnt.max_dimension());
 
             // note: can be a degree 2 or 3 'line'
-            if let Some((is_line_pnt, _)) = self.is_line(4, tol)? {
+            // `is_line` reads a curve whose control points are not evenly spaced at 4 points.
+            // Those fix a cubic (a rational quadratic), so there the curve is the line between
+            // its ends. A higher degree can pass through 4 evenly spaced points and still run
+            // past its ends between them (#33569): it is taken for a line here only when its
+            // control polygon is straight between its ends too, which holds the curve there.
+            let fixed_by_samples = p <= if self.is_rational()? { 2 } else { 3 };
+            let line = if fixed_by_samples || cur.is_line(tol) {
+                self.is_line(4, tol)?
+            } else {
+                None
+            };
+            if let Some((is_line_pnt, _)) = line {
                 // compute line's bboxes and return (EvaluatePoint statuses ignored)
                 let line_pnt = self.evaluate_point(interval.min()).unwrap_or(is_line_pnt);
                 if req.normal {
@@ -2396,6 +2409,44 @@ mod tests {
         ];
         assert!(BSplineCurve::create_by_joining(&mut gap, None).is_err());
         assert!(BSplineCurve::create_by_joining(&mut [], None).is_err());
+    }
+
+    /// #33569: the quartic Bezier x(t) = t - 27 t (t - 1/3)(t - 2/3)(t - 1), with x control
+    /// values 0, 7/4, -2, 9/4, 1, is at 0, 1/3, 2/3, 1 at the four points `is_line` reads, so it
+    /// was boxed by its two ends, x in [0, 1]. It reaches x = 1.2214 near t = 0.9024 and
+    /// x = -0.2214 near t = 0.0976: the box covers both. A degree-elevated line, whose control
+    /// points are evenly spaced, is still boxed by its ends.
+    #[test]
+    fn bounding_box_of_a_quartic_through_evenly_spaced_points_covers_its_overshoot() {
+        let bezier = |xs: [f64; 5]| {
+            let cpts = xs.map(|x| CPoint::new(x, 0.0, 0.0, NOW)).to_vec();
+            let u = vec![0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 1.0];
+            BSplineCurve::from_nurb(Curve::new(cpts, 4, u).unwrap(), 3, false)
+        };
+        let req = BoundingBoxRequest {
+            normal: true,
+            pseudo: true,
+            polar: true,
+        };
+        let c = bezier([0.0, 1.75, -2.0, 2.25, 1.0]);
+        // the curve does pass for a line at four points
+        assert!(c.is_line(4, EFF_ZERO).unwrap().is_some());
+        let at = c.evaluate_point(0.9024).unwrap();
+        assert!((at.x - 1.2214).abs() < 1e-4, "{at:?}");
+        let b = c
+            .calculate_bounding_box(&c.natural_interval(), req)
+            .unwrap();
+        let nb = b.normal.unwrap();
+        assert!(nb.max().x >= 1.2215 && nb.min().x <= -0.2215, "{nb:?}");
+        assert!(b.pseudo.is_some() && b.polar.is_some());
+        // a line of degree 4: its ends
+        let straight = bezier([0.0, 0.25, 0.5, 0.75, 1.0]);
+        let nb = straight
+            .calculate_bounding_box(&straight.natural_interval(), req)
+            .unwrap()
+            .normal
+            .unwrap();
+        assert_eq!((nb.min().x, nb.max().x), (0.0, 1.0));
     }
 
     /// A span whose squared extent overflows sets no basis (`MakeUnitOrthoVectors`

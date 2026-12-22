@@ -16,7 +16,8 @@ use solidcraft_doc::{Document, ModelState};
 use solidcraft_geom::Aabb3;
 
 use super::CommandSpec;
-use crate::params::{bad, bool_, direction3, num, str_, unique_reference, vec3};
+use super::motion::FrameChecks;
+use crate::params::{bad, bool_, direction3, num, num_any, str_, unique_reference, vec3};
 use crate::schema::joints::{
     AsBuiltJointParams, BudgetStop, CamLift, CamParams, CamResult, ConflictJoint, ConflictOccurrence, ConflictOrigin, ContactStop, CouplingResult,
     CreateJointParams, DeleteJointParams, DeleteJointResult, DriveJointParams, DriveJointResult, EditJointResult, FloatingChain, GearParams,
@@ -123,14 +124,14 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&REACH_CONTRACT)
         .output(output_schema_for::<ReachResult>)
         .params(
-        "occurrence: id|name; path?: [occurrence ids from the top of the assembly down to occurrence] (which copy of it, when it is inside a sub-assembly placed more than once: each occurrence of a linked subassembly has its own copy of what is inside it); point: [x,y,z] (where its point goes, world); at?: [x,y,z] (its point, in the world where it is now; default: the centre of          its bodies' box); z?: [x,y,z] (the way its axis then points); axis?: [x,y,z] (that axis, in the world now; default: its own z); joints?: [ids          or names] (only these move toward the point; the other joints of a closed loop they are in follow); scope?: chain|subassembly|joint (default chain: every joint on its chain; subassembly: only those with both ends inside the subassembly that places it; joint: only its own, the nearest one up its chain that moves; with joints, only those given of these); quiet?: bool; continuous?: bool (a frame          of a drag: the answer says continuous, and the app's command line doesn't echo it). Moves the values of the joints          on its chain from where they are to the nearest pose, within their limits, through motion links, keeping closed loops closed as joint.drive does;          with contact sets on, they stop where two parts of a set would pass into each other, and the joints of the chain that leave both of those parts where they are go on toward the point (not with z); from?: [{joint, values}] (the values those joints start from instead of the design's, as joint.list gives them: the pose a drag's last frame showed; with contact sets on, refused unless every value is already the design's) → reached; error_mm (and error_deg with z): how close it got; point: where its point is; values: [{joint, name,          values}] of the joints that moved, as joint.list gives them; moved; stopped_by_limit: [{joint, value, limit: min|max}]: the limits it rests on          short of the point; stopped_by_loop: {joint}: the closed loop that stopped it (its chain alone gets closer); stopped_by_contact: the pair of a contact set that stopped it, as joint.drive says; reason: why nothing can move",
+        "occurrence: id|name; path?: [occurrence ids from the top of the assembly down to occurrence] (which copy of it, when it is inside a sub-assembly placed more than once: each occurrence of a linked subassembly has its own copy of what is inside it); point: [x,y,z] (where its point goes, world); at?: [x,y,z] (its point, in the world where it is now; default: the centre of its bodies' box); z?: [x,y,z] (the way its axis then points); axis?: [x,y,z] (that axis, in the world now; default: its own z); joints?: [ids or names] (only these move toward the point; the other joints of a closed loop they are in follow); scope?: chain|subassembly|joint (default chain: every joint on its chain; subassembly: only those with both ends inside the subassembly that places it; joint: only its own, the nearest one up its chain that moves; with joints, only those given of these); quiet?: bool; continuous?: bool (a frame of a drag: the answer says continuous, and the app's command line doesn't echo it); frame_checks?: int >= 1 (with contact sets on, a frame of a drag: the most positions the step's contact drives sample along the way, all together, once a drive has one clear past its start; the check where each drive starts and closing in on a contact found come on top; it stops at the last one checked clear where they would sample more, stopped_by_budget {budget: frame}). Moves the values of the joints on its chain from where they are to the nearest pose, within their limits, through motion links, keeping closed loops closed as joint.drive does; with contact sets on, they stop where two parts of a set would pass into each other, and the joints of the chain that leave both of those parts where they are go on toward the point (not with z); from?: [{joint, values}] (the values those joints start from instead of the design's, as joint.list gives them: the pose a drag's last frame showed; with contact sets on, refused unless every value is already the design's) → reached; error_mm (and error_deg with z): how close it got; point: where its point is; values: [{joint, name, values}] of the joints that moved, as joint.list gives them; moved; stopped_by_limit: [{joint, value, limit: min|max}]: the limits it rests on short of the point; stopped_by_loop: {joint}: the closed loop that stopped it (its chain alone gets closer); stopped_by_contact: the pair of a contact set that stopped it, as joint.drive says; stopped_by_budget: {budget: samples|work|intersections|frame, fraction}: with contact sets on, a step whose checks need more than one drive may make, or more than frame_checks, goes as far as they allow (reach again to go on); reason: why nothing can move",
     ),
     CommandSpec::new("joint.motion_link", "Motion Link", crate::checked!("joint.motion_link", motion_link)).begins_edit()
         .at("SOLID", "ASSEMBLE")
         .icon("motion_link")
         .contract(&MOTION_LINK_CONTRACT)
         .output(output_schema_for::<MotionLinkResult>)
-        .params("a, b: joints; ratio (b = ratio · a + offset): b's units per a's (mm per deg for an angle driving a distance); offset?: in b's units (deg for an angle, mm for a distance, or an expression); ia?, ib?: value indices (default 0); link?: index (put this link in place of that motion link, as the gear and cam commands do) → link: the link's index, as joint.list numbers them"),
+        .params("a, b: joints; ratio (b = ratio · a + offset): b's units per a's (mm per deg for an angle driving a distance); offset?: in b's units (deg for an angle, mm for a distance, or an expression the offset then follows; joint.list gives it as offset_expr); ia?, ib?: value indices (default 0); link?: index (put this link in place of that motion link, as the gear and cam commands do) → link: the link's index, as joint.list numbers them"),
     CommandSpec::new("joint.gear", "Gear", crate::checked!("joint.gear", gear)).begins_edit()
         .at("SOLID", "ASSEMBLE")
         .icon("gear")
@@ -171,7 +172,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CAM_CONTRACT)
         .output(output_schema_for::<CamResult>)
         .params(
-        "a: the cam's joint (revolute); b: the follower's joint, a slider (a translating follower) or a revolute (an oscillating one),          b driven by a; profile: {sketch: id|name, index?: the profile (default: the largest)} | {edges: [[x,y,z]…] (points on edges of          the cam's bodies forming one closed loop, world), occurrence?}: the cam's outline, in a plane square to its axis, read again          whenever the design changes; follower?: knife|roller|flat (default knife; flat: a face square to a slider's line); radius?: the          roller's radius (mm, an expression or {circle: [x,y,z], occurrence?}: the roller's round face, which is its tip too); tip?: a          joint origin where the follower touches: its knife's point or its roller's centre, such as {circle: [x,y,z]} on the roller          (needed for an oscillating follower; a translating one's line runs through it, by default along its slider's axis); flip?: bool (ride the cam from the other side          than the one the follower is on now); link?: index (replace that motion link; profile, follower, radius and tip left out then keep that cam's definition, picked profile and round face included, and flip left out keeps the side it rides from now) → link, lift: {min, max, rise, unit} (b's travel          over a turn of the cam), reverse (the side it rides from), follower_offset (mm: how far a translating follower's line passes          from the cam's axis); b keeps where it is, also when the link replaces another (at the current pose)",
+        "a: the cam's joint (revolute); b: the follower's joint, a slider (a translating follower) or a revolute (an oscillating one), b driven by a; profile: {sketch: id|name, index?: the profile (default: the largest)} | {edges: [[x,y,z]…] (points on edges of the cam's bodies forming one closed loop, world), occurrence?}: the cam's outline, in a plane square to its axis, read again whenever the design changes; follower?: knife|roller|flat (default knife; flat: a face square to a slider's line); radius?: the roller's radius (mm, an expression or {circle: [x,y,z], occurrence?}: the roller's round face, which is its tip too); tip?: a joint origin where the follower touches: its knife's point or its roller's centre, such as {circle: [x,y,z]} on the roller (needed for an oscillating follower; a translating one's line runs through it, by default along its slider's axis); flip?: bool (ride the cam from the other side than the one the follower is on now); link?: index (replace that motion link; profile, follower, radius and tip left out then keep that cam's definition, picked profile and round face included, and flip left out keeps the side it rides from now) → link, lift: {min, max, rise, unit} (b's travel over a turn of the cam), reverse (the side it rides from), follower_offset (mm: how far a translating follower's line passes from the cam's axis); b keeps where it is, also when the link replaces another (at the current pose)",
     ),
     CommandSpec::new("joint.limits", "Joint Limits", crate::checked!("joint.limits", limits))
         .icon("joint")
@@ -191,9 +192,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<EditJointResult>)
         .params(
             "joint; a?, b?: joint origins as joint.create takes them (a side left out keeps its place; the two must stay on different occurrences); \
-             translate_world?: [dx,dy,dz] mm in world coordinates, shifting b relative to a (plain rigid joint only; not with a, b, type or offsets), \
+             translate_world?: [dx,dy,dz] mm in world coordinates, shifting b relative to a (plain rigid joint only; not with a, b, type or offsets; an offset that follows an expression keeps it, with the shift added), \
              keep_in_place?: bool (default false; true derives flip, offset, offset_x/offset_y, angle and relation values from the current world poses so moving a/b or changing alignment/type keeps the parts in place; refuses if combined with offset/offset_x/offset_y/angle/flip/translate_world, expression-driven offsets/angle, or incompatible origins), \
-             type?, flip?, offset_x?, offset_y? (plain joints only; a number, or an expression the joint then follows), offset?, angle? (a number, or an expression the joint then follows), suppressed?, name?; the joint re-solves, keeping \
+             type?, flip? (left out, the joint keeps its own; when a and b both move to other faces and it keeps flip: true, the reply's warnings say so), offset_x?, offset_y? (plain joints only; a number, or an expression the joint then follows), offset?, angle? (a number, or an expression the joint then follows), suppressed?, name?; the joint re-solves, keeping \
              its limits and expressions (a relation's values start again where its parts are); an edit that places it again (not a rename alone) \
              meets a loop it closes as joint.create does, turning an angle a half turn where only that meets it",
         ),
@@ -243,7 +244,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("interference")
         .noundo()
         .params(
-        "bodies?: [names] (default: all, in world placement, but those in `against`; a name that is no body is refused); against?: [names] | \"*\" (only pairs with one body in `bodies` and the other here; a body named in both pairs with either, never with itself; a name that is no body is refused; \"*\": every body, so `bodies` against the rest of the design); skip_within?: \"occurrence\" (pairs of bodies of one occurrence) | \"component\" (pairs of bodies inside one placed component, its subcomponents included) | null (every pair, as in inspect.clearance); budget_s?: seconds (default 240, at most 86400: pairs not finished by then are listed in unchecked as \"not checked: the time budget … ran out\" and the call returns); exclude_pairs?: [[a, b] | [a, b, reason]] (pairs left out, such as a pin in its hole: each side a body's world name or an occurrence id|name, matching every body under it; pairs_excluded counts them; with a reason the overlap is also declared intended for the rest of the session, and later checks list it with intent \"intended: declared (reason)\"; assembly.intended_contact.add saves such a pair in the design instead, for every session and inspect.clearance too); envelopes?: bool (default false: component envelopes, solid.bounding_solid with `component`, are left out unless named; true: each is checked instead of the bodies inside it, and a body named inside one means it; an envelope and a body inside it are never paired, counted in pairs_excluded); ignore_thread_engagement?: bool (default false: a threaded part of the library seated in a tapped hole of its own thread, same size and pitch on the same axis, is listed in thread_engagements: [{a: the screw, b: the tapped body, designation, engagement_length_mm}] and also stays in interferences; true: it is left out of interferences and count; a screw on the axis of a tapped hole of its size and pitch but of the other hand, such as one in a hole of a mirrored body (a body mirror makes a right-hand thread left-hand), stays in interferences either way and is listed in thread_hand_mismatches: [{a: the screw, b: the tapped body, designation, screw_hand, hole_hand, overlap_length_mm}]) → interferences: pairs that overlap with the overlap volume, area, bounding box and centre, intent (\"unintended\": a mistake to fix by moving, resizing or combining the bodies, or to declare with exclude_pairs [a, b, reason]; or \"intended: \" and why: \"declared (reason)\", \"combined by <feature>\" when a Combine takes both bodies anywhere in the timeline, \"thread engagement (M6)\"), and a_part, b_part: {component, path: [occurrence names], path_ids} where each body sits (also on unchecked pairs); unchecked: [{a, b, reason}], the pairs that could not be checked, with the reason, and each mesh body (STL, 3MF or OBJ import: not intersected) as {a: name, b: null, reason: \"mesh body: not checked\"}, and each pair with an open body (surface body or open shell) that touches or lies inside the other with reason \"open body: not checked ...\", so count: 0 is not read as no overlap (checked counts the solid bodies; with against, those of bodies). Bodies are pruned by bounding box first, then by their display meshes (pairs whose meshes stay apart by more than their chord tolerances, neither inside the other, are clear without a boolean), so any number of bodies is fine; the pairs left are intersected exactly, in parallel on desktop, the slowest first; at most 20000 pairs whose boxes overlap are intersected per call (truncated: true and skipped_pairs: n say when more were left out). Also: pairs_candidate (the pairs in scope, by bodies, against and skip_within, whose boxes overlap), pairs_cleared (by the meshes), pairs_intersected, pairs_below_threshold (pairs sharing a positive volume at or below 1e-9 × max(size, 1 mm)³, left out of count and interferences; size is the first body's bounding box diagonal; envelope pairs use the smaller diagonal and go in unchecked instead), pairs_not_checked, pairs_excluded, budget_exceeded, threads (worker threads; 0: on the calling thread), boolean_ms and tessellate_ms (kernel time summed over the pairs), slowest: [{a, b, ms, boolean_ms, tessellate_ms}] and ms",
+        "bodies?: [names] (default: all, in world placement, but those in `against`; a name that is no body is refused); against?: [names] | \"*\" (only pairs with one body in `bodies` and the other here; a body named in both pairs with either, never with itself; a name that is no body is refused; \"*\": every body, so `bodies` against the rest of the design); skip_within?: \"occurrence\" (pairs of bodies of one occurrence) | \"component\" (pairs of bodies inside one placed component, its subcomponents included) | null (every pair, as in inspect.clearance); budget_s?: seconds (default 240, at most 86400: pairs not finished by then are listed in unchecked as \"not checked: the time budget … ran out\" and the call returns); exclude_pairs?: [[a, b] | [a, b, reason]] (pairs left out, such as a pin in its hole: each side a body's world name or an occurrence id|name, matching every body under it; pairs_excluded counts them; with a reason the overlap is also declared intended for the rest of the session, and later checks list it with intent \"intended: declared (reason)\"; assembly.intended_contact.add saves such a pair in the design instead, for every session and inspect.clearance too); envelopes?: bool (default false: component envelopes, solid.bounding_solid with `component`, are left out unless named; true: each is checked instead of the bodies inside it, and a body named inside one means it; an envelope and a body inside it are never paired, counted in pairs_excluded); ignore_thread_engagement?: bool (default false: a threaded part of the library seated in a tapped hole of its own thread, same size and pitch on the same axis, is listed in thread_engagements: [{a: the screw, b: the tapped body, designation, engagement_length_mm}] and also stays in interferences; true: it is left out of interferences and count; a screw on the axis of a tapped hole of its size and pitch but of the other hand, such as one in a hole of a mirrored body (a body mirror makes a right-hand thread left-hand), stays in interferences either way and is listed in thread_hand_mismatches: [{a: the screw, b: the tapped body, designation, screw_hand, hole_hand, overlap_length_mm}]) → interferences: pairs that overlap with the overlap volume, area, bounding box and centre, intent (\"unintended\": a mistake to fix by moving, resizing or combining the bodies, or to declare with exclude_pairs [a, b, reason]; or \"intended: \" and why: \"declared (reason)\", \"combined by <feature>\" when a Combine takes both bodies anywhere in the timeline, \"thread engagement (M6)\"), and a_part, b_part: {component, path: [occurrence names], path_ids} where each body sits (also on unchecked pairs); unchecked: [{a, b, reason}], the pairs that could not be checked, with the reason, and each mesh body (STL, 3MF or OBJ import: not intersected) as {a: name, b: null, reason: \"mesh body: not checked\"}, and each pair with an open body (surface body or open shell) that touches or lies inside the other with reason \"open body: not checked ...\", so count: 0 is not read as no overlap (checked counts the solid bodies; with against, those of bodies). Bodies are pruned by bounding box first, then by their display meshes (pairs whose meshes stay apart by more than their chord tolerances, neither inside the other, are clear without a boolean), so any number of bodies is fine; the pairs left are intersected exactly, in parallel on desktop, the slowest first; at most 20000 pairs whose boxes overlap are intersected per call (truncated: true and skipped_pairs: n say when more were left out). Also: pairs_candidate (the pairs in scope, by bodies, against and skip_within, whose boxes overlap), pairs_cleared (by the meshes), pairs_intersected, pairs_below_threshold (pairs sharing a positive volume at or below 1e-9 × max(size, 1 mm)³, left out of count and interferences; size is the first body's bounding box diagonal; envelope pairs use the smaller diagonal and go in unchecked instead), pairs_not_checked, pairs_excluded, budget_exceeded, threads (worker threads; 0: on the calling thread), boolean_ms and tessellate_ms (kernel time summed over the pairs), slowest: [{a, b, ms, boolean_ms, tessellate_ms}], ms, limit?: whole number of 0 or more (list only the largest this many overlaps in interferences, largest volume first; 0 lists none; count stays the number of all of them, and total_volume_mm3, what they all share, and omitted, how many the list leaves out, are added; without limit nothing changes), and note?: string (when the call makes no pair of solid bodies, such as one body in `bodies` and no `against`: nothing was checked, count: 0 is not \"clear\")",
     ),
 ];
 
@@ -397,6 +398,39 @@ fn recouple(s: &mut Session) {
     if !changed.is_empty() {
         set_recoupled(s.doc_mut(), changed);
     }
+    let offsets = relinked_offsets(&s.doc);
+    if !offsets.is_empty() {
+        let doc = s.doc_mut();
+        for (i, o) in offsets {
+            if let Some(l) = doc.assembly.links.get_mut(i) {
+                l.offset = o;
+            }
+        }
+    }
+}
+
+/// The plain motion links whose offset expression now gives another offset than the one stored:
+/// (index, new offset, in b's stored units). One that can't be worked out (its parameter gone)
+/// keeps its offset; `joint.list` says why.
+fn relinked_offsets(doc: &Document) -> Vec<(usize, f64)> {
+    if doc.assembly.links.iter().all(|l| l.offset_expr.is_none()) {
+        return Vec::new();
+    }
+    let params = joints::Params::new(doc);
+    doc.assembly.links.iter().enumerate().filter_map(|(i, l)| link_offset(doc, &params, l)?.ok().filter(|o| *o != l.offset).map(|o| (i, o))).collect()
+}
+
+/// What link `l`'s offset expression gives now (radians for an angle, mm for a length), or why it
+/// can't be worked out; `None` when it has no expression.
+fn link_offset(doc: &Document, params: &joints::Params, l: &MotionLink) -> Option<std::result::Result<f64, String>> {
+    let e = l.offset_expr.as_deref()?;
+    let angle = doc.assembly.joints.iter().find(|j| j.id == l.b).is_some_and(|j| j.kind.is_angle(l.ib));
+    let kind = if angle { Kind::Angle } else { Kind::Length };
+    Some(match params.eval(e, kind) {
+        Ok(v) if v.is_finite() && v.abs() < solidcraft_doc::format::MAX_REAL => Ok(v),
+        Ok(v) => Err(format!("offset `{e}` gives {v}")),
+        Err(err) => Err(format!("offset `{e}`: {err}")),
+    })
 }
 
 /// The coupled motion links whose ratio or cam table came out otherwise: (index, new ones).
@@ -443,6 +477,34 @@ pub(super) fn drive_solution(s: &Session, held: &joints::Held) -> joints::Soluti
     solution(s, held, joints::Analysis::Placement).grounded_placements()
 }
 
+/// [`drive_solution`] for a session whose design is the one `prepared` was laid out on with
+/// `stored` as the values of those joints: solved on that layout ([`joints::Prepared`]), not laid
+/// out again. Where the layout does not serve these values the design is solved as before.
+pub(super) fn drive_solution_on(s: &Session, held: &joints::Held, prepared: &mut joints::Prepared, stored: &[(u64, Vec<f64>)]) -> joints::Solution {
+    let Some(sol) = prepared.solve_stored(stored, held) else { return drive_solution(s, held) };
+    #[cfg(test)]
+    {
+        solve_counts::record(joints::Analysis::Placement);
+        solve_counts::solved_on_layout();
+        same_as_a_solve_of_its_own(s, held, &sol);
+    }
+    sol.grounded_placements()
+}
+
+/// Every test that drives with contact sets on checks that each solve on a laid-out design is the
+/// one a solve of the session's design gives, to the last bit.
+#[cfg(test)]
+fn same_as_a_solve_of_its_own(s: &Session, held: &joints::Held, sol: &joints::Solution) {
+    let own = joints::solve_holding_with_analysis(&s.doc, &s.model.state(), held, joints::Analysis::Placement);
+    assert_eq!(sol.world, own.world, "placements");
+    assert_eq!(sol.values, own.values, "values");
+    assert_eq!((&sol.conflicts, &sol.errors, &sol.fixed, &sol.ungrounded), (&own.conflicts, &own.errors, &own.fixed, &own.ungrounded));
+    assert_eq!(
+        (sol.dof.len(), sol.pair_dof.len(), sol.placed.len(), sol.conflict_details.len()),
+        (own.dof.len(), own.pair_dof.len(), own.placed.len(), own.conflict_details.len())
+    );
+}
+
 /// Re-solve after an uncaptured reach or revert without shifting captured occurrence baselines.
 fn resolve_uncaptured(s: &mut Session, analysis: joints::Analysis) -> joints::Solution {
     reexpress(s);
@@ -477,43 +539,84 @@ pub(super) fn apply_solution(s: &mut Session, sol: &joints::Solution, adjust_bas
         if let Some(mut next) = s.doc.with_joint_solution(sol) {
             #[cfg(test)]
             solve_counts::copied();
-            let mut moved = BTreeSet::new();
-            // A part an exploded view shows apart that the joints move keeps being shown apart:
-            // the view's own shift, its shown placement over the design's in the parent's frame,
-            // carries onto the part's new placement (#25873). Both maps move together, so the
-            // entry still reads as the view's display-only one (#9736).
-            let mut follow = Vec::new();
-            for (n, o) in next.occurrences.iter_mut().zip(&s.doc.occurrences) {
-                if n.id == o.id && n.transform != o.transform {
-                    if adjust_base {
-                        let next_transform = n.transform;
-                        n.adjust_base_for_direct_move(&o.transform, &next_transform);
-                    }
-                    moved.insert(n.id);
-                    if let Some(m) = s.exploded.get(&n.id).filter(|m| s.pending_moves.get(&n.id) == Some(m)) {
-                        follow.push((n.id, *m, o.transform, n.transform));
-                    }
-                } else if n.id != o.id {
-                    moved.insert(n.id);
-                }
-            }
+            let before = s.doc.occurrences.iter().map(|o| (o.id, o.transform));
+            let (moved, follow) = moved_by_solution(&mut next.occurrences, before, adjust_base, s);
             // Stored as is: `doc_mut` would first copy the shared design (its undo step holds it) to overwrite the copy.
             s.set_doc(next);
-            s.revision += 1;
-            for (id, shown, before, after) in follow {
-                let placed = solidcraft_doc::mat_inverse(&before)
-                    .map(|inv| solidcraft_doc::mat_mul(&solidcraft_doc::mat_mul(&shown, &inv), &after))
-                    .filter(solidcraft_doc::is_placement);
-                if let Some(placed) = placed {
-                    s.pending_moves.insert(id, placed);
-                    s.exploded.insert(id, placed);
-                }
-            }
-            let exploded = &s.exploded;
-            s.pending_moves.retain(|id, m| !moved.contains(id) || exploded.get(id) == Some(m));
-            s.pending_move_records.retain(|r| !moved.contains(&r.occurrence));
+            after_solution_moved(s, &moved, follow);
         }
     }
+}
+
+/// [`apply_solution`] (without moving bases) to a design the session alone holds, in place: the
+/// design is not copied first. One another holds too is copied, as `apply_solution` copies it.
+pub(super) fn apply_solution_in_place(s: &mut Session, sol: &joints::Solution) {
+    if sol.world.is_empty() && sol.placed.is_empty() {
+        return;
+    }
+    let before: Vec<(u64, solidcraft_doc::Mat)> = s.doc.occurrences.iter().map(|o| (o.id, o.transform)).collect();
+    let Some(doc) = std::sync::Arc::get_mut(&mut s.doc) else { return apply_solution(s, sol, false) };
+    if !doc.apply_joint_solution(sol) {
+        return;
+    }
+    let mut occurrences = std::mem::take(&mut doc.occurrences);
+    let (moved, follow) = moved_by_solution(&mut occurrences, before.into_iter(), false, s);
+    // Held by the session alone: no copy, and the design's caches are let go as `apply_solution`
+    // lets them go.
+    s.doc_mut().occurrences = occurrences;
+    after_solution_moved(s, &moved, follow);
+}
+
+/// A move of an exploded view that follows a part the joints moved: the part, its shown placement,
+/// and its placement before and after.
+type Follow = (u64, solidcraft_doc::Mat, solidcraft_doc::Mat, solidcraft_doc::Mat);
+
+/// The occurrences a solution moved (`next`, against where they were `before`), and the moves of
+/// an exploded view that follow them.
+fn moved_by_solution(
+    next: &mut [solidcraft_doc::Occurrence],
+    before: impl Iterator<Item = (u64, solidcraft_doc::Mat)>,
+    adjust_base: bool,
+    s: &Session,
+) -> (BTreeSet<u64>, Vec<Follow>) {
+    let mut moved = BTreeSet::new();
+    // A part an exploded view shows apart that the joints move keeps being shown apart:
+    // the view's own shift, its shown placement over the design's in the parent's frame,
+    // carries onto the part's new placement (#25873). Both maps move together, so the
+    // entry still reads as the view's display-only one (#9736).
+    let mut follow = Vec::new();
+    for (n, (id, transform)) in next.iter_mut().zip(before) {
+        if n.id == id && n.transform != transform {
+            if adjust_base {
+                let next_transform = n.transform;
+                n.adjust_base_for_direct_move(&transform, &next_transform);
+            }
+            moved.insert(n.id);
+            if let Some(m) = s.exploded.get(&n.id).filter(|m| s.pending_moves.get(&n.id) == Some(m)) {
+                follow.push((n.id, *m, transform, n.transform));
+            }
+        } else if n.id != id {
+            moved.insert(n.id);
+        }
+    }
+    (moved, follow)
+}
+
+/// What the session keeps of the parts a solution moved, once its design is moved.
+fn after_solution_moved(s: &mut Session, moved: &BTreeSet<u64>, follow: Vec<Follow>) {
+    s.revision += 1;
+    for (id, shown, before, after) in follow {
+        let placed = solidcraft_doc::mat_inverse(&before)
+            .map(|inv| solidcraft_doc::mat_mul(&solidcraft_doc::mat_mul(&shown, &inv), &after))
+            .filter(solidcraft_doc::is_placement);
+        if let Some(placed) = placed {
+            s.pending_moves.insert(id, placed);
+            s.exploded.insert(id, placed);
+        }
+    }
+    let exploded = &s.exploded;
+    s.pending_moves.retain(|id, m| !moved.contains(id) || exploded.get(id) == Some(m));
+    s.pending_move_records.retain(|r| !moved.contains(&r.occurrence));
 }
 
 /// A quiet drive/reach does not publish DOF, so it needs only placement and constraint checks.
@@ -693,7 +796,7 @@ fn floating_chains(s: &Session, sol: &joints::Solution) -> Vec<(BTreeSet<u64>, F
     let errors: BTreeSet<u64> = sol.errors.iter().map(|e| e.0).collect();
     // A rigid group's parts join the chains through them, as its joints do in the solve; only
     // the design's own joints and the parts at their ends are listed.
-    let held = s.doc.rigid_group_joints();
+    let held = s.doc.held_joints(&s.model.state());
     let held_ids: BTreeSet<u64> = held.iter().map(|h| h.id).collect();
     let own = |j: &Joint| !held_ids.contains(&j.id);
     let mut next: BTreeMap<u64, Vec<(u64, &Joint)>> = BTreeMap::new();
@@ -801,6 +904,179 @@ fn occurrence_on_path(s: &Session, key: &str, cmd: &str) -> Result<Option<u64>> 
         ));
     }
     Ok(Some(id))
+}
+
+/// Parent-scoped active occurrence lookup for path resolution (`Frame:1/Stop:1`).
+struct PathLookup<'a> {
+    by_id: HashMap<(u64, u64), (usize, &'a solidcraft_doc::Occurrence)>,
+    by_name: HashMap<(u64, &'a str), (usize, &'a solidcraft_doc::Occurrence)>,
+}
+
+/// Indexed occurrence resolver matching [`occurrence_id`] for batch commands such as
+/// `joint.rigid_group`, avoiding a linear scan of occurrences and components per entry.
+struct OccurrenceLookup<'a> {
+    session: &'a Session,
+    doc: &'a Document,
+    inactive: BTreeSet<u64>,
+    active_by_id: HashMap<u64, (usize, u64)>,
+    active_by_name: HashMap<&'a str, (usize, u64)>,
+    comp_ids: std::collections::HashSet<u64>,
+    comp_by_name: HashMap<&'a str, Vec<u64>>,
+    first_occ_of_comp: HashMap<u64, &'a solidcraft_doc::Occurrence>,
+    all_by_id: HashMap<u64, &'a solidcraft_doc::Occurrence>,
+    path_lookup: std::cell::OnceCell<PathLookup<'a>>,
+}
+
+impl<'a> OccurrenceLookup<'a> {
+    fn of(session: &'a Session) -> Self {
+        let doc = &session.doc;
+        let inactive = doc.inactive_pattern_occurrences();
+        let mut active_by_id = HashMap::new();
+        let mut active_by_name = HashMap::new();
+        let mut first_occ_of_comp = HashMap::new();
+        let mut all_by_id = HashMap::new();
+        for (idx, o) in doc.occurrences.iter().enumerate() {
+            all_by_id.entry(o.id).or_insert(o);
+            first_occ_of_comp.entry(o.component).or_insert(o);
+            if !inactive.contains(&o.id) {
+                active_by_id.entry(o.id).or_insert((idx, o.id));
+                active_by_name.entry(o.name.as_str()).or_insert((idx, o.id));
+            }
+        }
+        let mut comp_ids = std::collections::HashSet::with_capacity(doc.components.len());
+        let mut comp_by_name: HashMap<&'a str, Vec<u64>> = HashMap::new();
+        for c in &doc.components {
+            comp_ids.insert(c.id);
+            comp_by_name.entry(c.name.as_str()).or_default().push(c.id);
+        }
+        Self {
+            session,
+            doc,
+            inactive,
+            active_by_id,
+            active_by_name,
+            comp_ids,
+            comp_by_name,
+            first_occ_of_comp,
+            all_by_id,
+            path_lookup: std::cell::OnceCell::new(),
+        }
+    }
+
+    fn resolve_value(&self, v: &Value, cmd: &str) -> Result<u64> {
+        let key = match v {
+            Value::Number(n) => n.to_string(),
+            Value::String(x) => x.clone(),
+            _ => return Err(bad(cmd, "an occurrence must be an id or a name")),
+        };
+        self.resolve_key(&key, cmd)
+    }
+
+    fn resolve_u64(&self, id: u64, cmd: &str) -> Result<u64> {
+        if id == 0 {
+            return Ok(0);
+        }
+        let key = id.to_string();
+        let by_name = self.active_by_name.get(key.as_str()).copied();
+        let by_id = self.active_by_id.get(&id).copied();
+        if let Some((_, found)) = match (by_name, by_id) {
+            (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+            (a, b) => a.or(b),
+        } {
+            return Ok(found);
+        }
+        self.resolve_key(&key, cmd)
+    }
+
+    fn resolve_key(&self, key: &str, cmd: &str) -> Result<u64> {
+        if key == "0" || key.eq_ignore_ascii_case("root") {
+            return Ok(0);
+        }
+        let parsed_id = key.parse::<u64>().ok().filter(|id| id.to_string() == key);
+        let by_name = self.active_by_name.get(key).copied();
+        let by_id = parsed_id.and_then(|id| self.active_by_id.get(&id).copied());
+        if let Some((_, id)) = match (by_name, by_id) {
+            (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+            (a, b) => a.or(b),
+        } {
+            return Ok(id);
+        }
+        let comp = if let Some(id) = parsed_id.filter(|id| self.comp_ids.contains(id)) {
+            Some(id)
+        } else if let Some(ids) = self.comp_by_name.get(key) {
+            if ids.len() > 1 {
+                let mut sorted = ids.clone();
+                sorted.sort_unstable();
+                let list = sorted.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+                return Err(bad(cmd, format!("ambiguous component `{key}`; matching IDs: {list}; use a numeric component ID")));
+            }
+            ids.first().copied()
+        } else {
+            (key == self.doc.name).then_some(0)
+        };
+        if let Some(id) = comp.and_then(|c| self.first_occ_of_comp.get(&c).map(|o| o.id)) {
+            return Ok(id);
+        }
+        self.occurrence_on_path(key, cmd)?.ok_or_else(|| bad(cmd, no_occurrence(self.session, key)))
+    }
+
+    fn occurrence_on_path(&self, key: &str, cmd: &str) -> Result<Option<u64>> {
+        if !key.contains('/') {
+            return Ok(None);
+        }
+        let table = self.path_lookup.get_or_init(|| {
+            let mut by_id = HashMap::new();
+            let mut by_name = HashMap::new();
+            for (idx, o) in self.doc.occurrences.iter().enumerate() {
+                if !self.inactive.contains(&o.id) {
+                    by_id.entry((o.parent, o.id)).or_insert((idx, o));
+                    by_name.entry((o.parent, o.name.as_str())).or_insert((idx, o));
+                }
+            }
+            PathLookup { by_id, by_name }
+        });
+        let (mut component, mut path) = (0, Vec::new());
+        for step in key.split('/').map(str::trim) {
+            if path.len() >= solidcraft_doc::MAX_PLACEMENT_DEPTH {
+                return Ok(None);
+            }
+            let by_name = table.by_name.get(&(component, step)).copied();
+            let by_id = step.parse::<u64>().ok().filter(|id| id.to_string() == step).and_then(|id| table.by_id.get(&(component, id)).copied());
+            let Some((_, o)) = (match (by_name, by_id) {
+                (Some(a), Some(b)) => Some(if a.0 <= b.0 { a } else { b }),
+                (a, b) => a.or(b),
+            }) else {
+                return Ok(None);
+            };
+            component = o.component;
+            path.push(o.id);
+        }
+        let Some(&id) = path.last() else { return Ok(None) };
+        if self.occurrence_path(id).as_ref() != Some(&path) {
+            return Err(bad(
+                cmd,
+                format!("`{key}` is inside another copy of its sub-assembly: name the part by its first placement, or the copy itself"),
+            ));
+        }
+        Ok(Some(id))
+    }
+
+    fn occurrence_path(&self, occurrence: u64) -> Option<Vec<u64>> {
+        let mut path = Vec::new();
+        let mut cur = occurrence;
+        while let Some(o) = self.all_by_id.get(&cur).copied() {
+            if path.len() >= 64 {
+                return None;
+            }
+            path.push(o.id);
+            if o.parent == 0 {
+                path.reverse();
+                return Some(path);
+            }
+            cur = self.first_occ_of_comp.get(&o.parent)?.id;
+        }
+        None
+    }
 }
 
 /// The occurrence whose bodies are nearest a world point (0 = root bodies).
@@ -1243,8 +1519,8 @@ fn plane_origin(s: &Session, v: &Value, cmd: &str) -> Result<JointOrigin> {
 fn datum_placement(s: &Session, v: &Value, occurrence: u64, key: Option<Vec<u64>>, cmd: &str) -> Result<(Option<Vec<u64>>, solidcraft_doc::Mat)> {
     let first = occurrence_path(s, occurrence);
     let given = given_path(s, v, cmd)?;
-    if given.as_ref().is_some_and(|path| path.last() != Some(&occurrence)) {
-        return Err(bad(cmd, "path and occurrence disagree"));
+    if let Some(path) = given.as_ref().filter(|path| path.last() != Some(&occurrence)) {
+        return Err(super::component::path_disagrees(cmd, path));
     }
     let path = given.or(key.filter(|path| path.last() == Some(&occurrence))).filter(|path| *path != first);
     let world = match &path {
@@ -1480,7 +1756,22 @@ fn read_origin_param(s: &Session, v: Option<&Value>, cmd: &str, allow_opposite_c
     // A between-faces origin is placed by its first face's point.
     let world = world.or_else(|| faces.map(|[at, _]| at));
     let Some(PickedPlacement { path, source_body }) = picked_placement(s, v, world, cmd)? else {
-        return origin_on_part(s, v, cmd, allow_opposite_circle_axis);
+        // A part given by its occurrence alone, with a pick on a later copy of the sub-assembly
+        // it is in (#31387): the pick is read where the part's first placement has it, and the
+        // origin is kept with the copy's path.
+        if let (Some(named), Some(world)) = (v.get("occurrence"), world) {
+            let id = occurrence_id(s, Some(named), cmd)?;
+            let later = |path: &Vec<u64>| path.last() == Some(&id) && !joints::origin_anchor(&s.doc, path).1.is_empty();
+            if let Some(path) = placement_at(s, world).filter(later) {
+                let on_part = in_first_placement(s, v, &path, cmd)?;
+                let o = origin_on_part(s, &on_part, cmd, allow_opposite_circle_axis)?;
+                // Kept with the copy's path, as a pick that names its placement is, so it resolves
+                // on the copy picked, not on the part's first placement.
+                let (occurrence, inside) = joints::origin_anchor(&s.doc, &path);
+                return Ok(JointOrigin { occurrence, inside, snap: o.snap });
+            }
+        }
+        return origin_on_part(s, v, cmd, allow_opposite_circle_axis).map_err(|e| nested_pick_hint(s, v, world, e, cmd, allow_opposite_circle_axis));
     };
     let (occurrence, inside) = joints::origin_anchor(&s.doc, &path);
     // Validate and resolve any `snap` on a between-faces origin whose placement is a repeated
@@ -1536,6 +1827,40 @@ fn read_origin_param(s: &Session, v: Option<&Value>, cmd: &str, allow_opposite_c
         joints::resolve_origin(&s.doc, &s.model.state(), &o).map_err(|e| bad(cmd, e.to_string()))?;
     }
     Ok(if inside.is_empty() { o } else { JointOrigin { occurrence, inside, snap: o.snap } })
+}
+
+/// An origin refused on the `occurrence` it names, picked on a part placed inside that
+/// occurrence (a sub-assembly's part): the refusal names that part and the `occurrence` and
+/// `path` it is found by, once that origin is checked to be read there. Nothing else changes: the
+/// origin is still refused, not put on the part inside.
+fn nested_pick_hint(s: &Session, v: &Value, world: Option<Vec3>, e: EngineError, cmd: &str, allow_opposite_circle_axis: bool) -> EngineError {
+    let EngineError::BadParams { msg, .. } = &e else { return e };
+    let (Some(world), Some(given)) = (world, v.get("occurrence")) else { return e };
+    let Ok(given) = occurrence_id(s, Some(given), cmd) else { return e };
+    let Some(path) = placement_at(s, world) else { return e };
+    let (Some(at), Some(&inner)) = (path.iter().position(|id| *id == given), path.last()) else { return e };
+    if at + 1 >= path.len() {
+        return e;
+    }
+    let mut on_inner = v.clone();
+    if let Some(m) = on_inner.as_object_mut() {
+        m.insert("occurrence".into(), json!(inner));
+        m.insert("path".into(), json!(path));
+    }
+    if origin_param_with_options(s, Some(&on_inner), cmd, allow_opposite_circle_axis).is_err() {
+        return e;
+    }
+    let ids = path.iter().map(u64::to_string).collect::<Vec<_>>().join(", ");
+    bad(
+        cmd,
+        format!(
+            "{msg}; the pick [{}, {}, {}] is on occurrence {inner} ({}), placed inside occurrence {given}: pass `occurrence: {inner}, path: [{ids}]`",
+            world.x,
+            world.y,
+            world.z,
+            occurrence_name(s, inner),
+        ),
+    )
 }
 
 /// Resolve the optional inner `snap` of a between-faces origin on `occurrence`, forbidding
@@ -2010,17 +2335,22 @@ pub(crate) fn joint_id(s: &Session, v: Option<&Value>, cmd: &str) -> Result<u64>
         Some(Value::String(x)) => x.clone(),
         _ => return Err(bad(cmd, "`joint` must be an id or a name")),
     };
-    let joint = if let Some(Value::Number(number)) = v {
-        number.as_u64().and_then(|id| s.doc.assembly.joints.iter().find(|joint| joint.id == id))
+    let id = if let Some(Value::Number(number)) = v {
+        number.as_u64().filter(|id| s.doc.assembly.joints.iter().any(|joint| joint.id == *id))
     } else {
-        unique_reference(
-            cmd,
-            "joint",
-            &key,
-            s.doc.assembly.joints.iter().filter(|joint| joint.id.to_string() == key || joint.name == key).map(|joint| (joint.id, joint)),
-        )?
+        joint_id_by_text(s, &key, cmd)?
     };
-    joint.map(|joint| joint.id).ok_or_else(|| bad(cmd, format!("no joint `{key}`")))
+    id.ok_or_else(|| bad(cmd, format!("no joint `{key}`")))
+}
+
+/// Only a missing joint lets the Browser try a joint origin of the same name. An ambiguous reference stays an error.
+pub(super) fn joint_id_by_text(s: &Session, key: &str, cmd: &str) -> Result<Option<u64>> {
+    unique_reference(
+        cmd,
+        "joint",
+        key,
+        s.doc.assembly.joints.iter().filter(|joint| joint.id.to_string() == key || joint.name == key).map(|joint| (joint.id, joint.id)),
+    )
 }
 
 /// A joint value: numbers are degrees for angles and mm for distances; text is an expression.
@@ -2152,10 +2482,15 @@ fn not_placed_by_mirror(s: &Session, side: &JointOrigin, cmd: &str) -> Result<()
 /// bodies of one component (a multi-body STEP import, #1239) say how to get two components.
 fn check_sides(s: &Session, a: &JointOrigin, b: &JointOrigin, cmd: &str) -> Result<()> {
     use joints::Inside;
-    let named = |occurrence: u64| s.doc.occurrences.iter().find(|o| o.id == occurrence).map(|o| o.name.clone()).unwrap_or_default();
     // Where each side is in a linked subassembly, as the solver takes it.
     let inside = if s.doc.links.is_empty() { Vec::new() } else { s.doc.sides_inside(&[a, b]) };
     let (on_a, on_b) = (inside.first().copied().unwrap_or(Inside::Outside), inside.get(1).copied().unwrap_or(Inside::Outside));
+    check_sides_inside(&s.doc, a, b, on_a, on_b, cmd)
+}
+
+fn check_sides_inside(doc: &Document, a: &JointOrigin, b: &JointOrigin, on_a: joints::Inside, on_b: joints::Inside, cmd: &str) -> Result<()> {
+    use joints::Inside;
+    let named = |occurrence: u64| doc.occurrences.iter().find(|o| o.id == occurrence).map(|o| o.name.clone()).unwrap_or_default();
     if let Some(top) = [on_a, on_b].into_iter().find_map(|on| match on {
         Inside::Elsewhere { top } => Some(top),
         _ => None,
@@ -2182,7 +2517,7 @@ fn check_sides(s: &Session, a: &JointOrigin, b: &JointOrigin, cmd: &str) -> Resu
                 ));
             }
             (Inside::With { top }, Inside::With { .. }) => {
-                let flexible = s.doc.links.values().filter_map(|link| link.tree.as_ref()).any(|tree| tree.flexible.contains_key(&top));
+                let flexible = doc.links.values().filter_map(|link| link.tree.as_ref()).any(|tree| tree.flexible.contains_key(&top));
                 return Err(bad(
                     cmd,
                     if flexible {
@@ -2239,7 +2574,7 @@ fn datum_sided(j: &Joint) -> bool {
 /// Adds joint `j` to the design and solves, for `joint.create` and the other commands that make
 /// a joint. Its sides and its starting values are settled here, and the reply is
 /// `joint.create`'s whichever command made it.
-fn add_joint(s: &mut Session, mut j: Joint, p: &Value) -> Result<Value> {
+fn add_joint(s: &mut Session, mut j: Joint, p: &Value, cmd: &str) -> Result<Value> {
     if s.doc.assembly.joints.len() >= 10_000 {
         return Err(EngineError::Other("too many joints".into()));
     }
@@ -2247,10 +2582,10 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value) -> Result<Value> {
     // occurrence: the occurrence inside is every occurrence's of the subassembly.
     j.a = s.doc.through_subassembly(&j.a);
     j.b = s.doc.through_subassembly(&j.b);
-    check_sides(s, &j.a, &j.b, "joint.create")?;
+    check_sides(s, &j.a, &j.b, cmd)?;
     // A mirror places its occurrence after the joints are solved, so a joint to one would not hold.
     for side in [&j.a, &j.b] {
-        not_placed_by_mirror(s, side, "joint.create")?;
+        not_placed_by_mirror(s, side, cmd)?;
     }
     // Relations, constraints and loop-closing typed joints start where their parts are. A typed joint in
     // an open chain keeps its usual initial values; explicitly supplied values also keep theirs.
@@ -2305,6 +2640,13 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value) -> Result<Value> {
     if sol.conflicts.iter().any(|(c, ..)| *c == id) && close_by_half_turn(s, id, &sol) {
         sol = resolve(s);
     }
+    // Welded parts are fixed to each other: a joint whose loop through a weld can't close would
+    // pull them apart, and is refused (the design goes back as after any failed command).
+    if let Some(weld) = pulled_apart_weld(s, &sol, id) {
+        return Err(EngineError::Other(format!(
+            "{name} would pull apart the parts {weld} welds, which are fixed to each other: suppress or delete {weld} first"
+        )));
+    }
     // Between two grounded parts it can't hold unless they already meet: say so, and how to let
     // it place one of them (#12867). Parts that already meet where it puts them list nothing.
     if sol.conflicts.iter().any(|(c, ..)| *c == id)
@@ -2325,7 +2667,33 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value) -> Result<Value> {
         .collect();
     let marker =
         if !moved.is_empty() && bool_(p, "capture").unwrap_or(false) { super::component::capture_now(s, &moved, &[id], &[id])? } else { None };
-    reply("joint.create", JointAddedResult { solved: solve_report(&sol, p), joint: id, name, marker, warnings, param_warnings: Vec::new() })
+    reply(cmd, JointAddedResult { solved: solve_report(&sol, p), joint: id, name, marker, warnings, param_warnings: Vec::new() })
+}
+
+/// The weld (`W1`, from its joint's name `W1 weld`) on a loop through joint `id` that does not close, if
+/// any. Either may close the loop, whichever the solve reaches last: the weld's joint conflicting
+/// with `id` on its loop, or `id` conflicting on a loop that steps across a weld (the loop's
+/// details list the design's own joints only, so the weld is found by the two parts it joins
+/// standing side by side on the loop).
+fn pulled_apart_weld(s: &Session, sol: &joints::Solution, id: u64) -> Option<String> {
+    if s.doc.welds.is_empty() || sol.conflicts.is_empty() {
+        return None;
+    }
+    let welds = s.doc.weld_joints(&s.model.state(), &s.doc.rigid_group_joints());
+    let weld = |w: &joints::Joint| w.name.strip_suffix(" weld").unwrap_or(&w.name).to_owned();
+    for d in sol.conflict_details.iter().filter(|d| d.joint == id || d.joints.iter().any(|(j, _)| *j == id)) {
+        if let Some(w) = welds.iter().find(|w| w.id == d.joint) {
+            return Some(weld(w));
+        }
+        let ring = d.occurrences.iter().map(|(o, _)| *o);
+        let steps: Vec<(u64, u64)> = ring.clone().zip(ring.cycle().skip(1)).collect();
+        let crosses =
+            |w: &&joints::Joint| steps.iter().any(|&(x, y)| (x, y) == (w.a.occurrence, w.b.occurrence) || (y, x) == (w.a.occurrence, w.b.occurrence));
+        if let Some(w) = welds.iter().find(crosses) {
+            return Some(weld(w));
+        }
+    }
+    None
 }
 
 /// Sets of angle values a new loop-closing joint tries a half turn round, at most.
@@ -2433,6 +2801,8 @@ fn joint_origin(s: &mut Session, p: &Value) -> Result<Value> {
     if s.doc.assembly.origins.iter().any(|o| o.name == name) {
         return Err(bad(cmd, format!("there is already a joint origin `{name}`")));
     }
+    // An earlier placement may have taken its origin with it, leaving the name free again.
+    s.visibility.hidden_joint_origins.retain(|hidden| *hidden != name);
     s.doc_mut().assembly.origins.push(NamedOrigin { name: name.clone(), origin, export_frame });
     reply(cmd, MakeJointOriginResult { origin: name, param_warnings: Vec::new() })
 }
@@ -2578,7 +2948,7 @@ fn joint(s: &mut Session, p: &Value) -> Result<Value> {
     let a = alignment_param(s, origin_param(s, p.get("a"), cmd)?, p.get("a_alignment"), cmd)?;
     let b = alignment_param(s, origin_param(s, p.get("b"), cmd)?, p.get("b_alignment"), cmd)?;
     let j = new_joint(s, p, kind, a, b, cmd)?;
-    add_joint(s, j, p)
+    add_joint(s, j, p, cmd)
 }
 
 /// A joint of `kind` between origins `a` and `b`, with the values, limits, flip, offset, angle and
@@ -2700,7 +3070,7 @@ fn as_built(s: &mut Session, p: &Value) -> Result<Value> {
         constraint: None,
         dynamics: Vec::new(),
     };
-    add_joint(s, j, p)
+    add_joint(s, j, p, cmd)
 }
 
 /// For an as-built joint whose round origin, at world frame `w`, is on the other side: the round
@@ -2740,12 +3110,123 @@ fn rigid_group(s: &mut Session, p: &Value) -> Result<Value> {
     if list.len() < 2 || list.len() > 1000 {
         return Err(bad(cmd, "`occurrences` must list 2…1000 occurrences"));
     }
-    let ids: Vec<u64> = list.iter().map(|v| occurrence_id(s, Some(v), cmd)).collect::<Result<_>>()?;
+    let lookup = OccurrenceLookup::of(s);
+    let ids: Vec<u64> = list.iter().map(|v| lookup.resolve_value(v, cmd)).collect::<Result<_>>()?;
     let first = ids.first().copied().unwrap_or(0);
-    let mut made = Vec::new();
-    for other in ids.iter().skip(1) {
-        let r = as_built(s, &json!({"type": "rigid", "a": first, "b": other, "name": format!("Rigid Group {first}:{other}")}))?;
-        made.push(r["joint"].as_u64().ok_or_else(|| bad(cmd, "the joint made has no id"))?);
+
+    // Precompute every occurrence's world transform once so building the N - 1 as-built rigid
+    // joints stays linear in the assembly size instead of scanning occurrences and solving per pair.
+    let mut worlds = HashMap::with_capacity(s.doc.occurrences.len());
+    for (o, world) in s.doc.occurrences.iter().zip(joints::occurrence_worlds(&s.doc)) {
+        worlds.entry(o.id).or_insert(world);
+    }
+    let world_of = |occ: u64| if occ == 0 { solidcraft_doc::IDENTITY } else { worlds.get(&occ).copied().unwrap_or(solidcraft_doc::IDENTITY) };
+
+    let count = ids.len().saturating_sub(1);
+    let mut names: Vec<String> = Vec::with_capacity(count);
+    let mut sides: Vec<JointOrigin> = Vec::with_capacity(count * 2);
+    let mut inv_a_cached: Option<(u64, solidcraft_doc::Mat)> = None;
+    for &other in ids.iter().skip(1) {
+        let oa = lookup.resolve_u64(first, "joint.as_built")?;
+        let ob = lookup.resolve_u64(other, "joint.as_built")?;
+        let w = world_of(ob);
+        let inv_a = match inv_a_cached {
+            Some((id, inv)) if id == oa => inv,
+            _ => {
+                let ta = world_of(oa);
+                let inv = solidcraft_doc::mat_inverse(&ta).ok_or_else(|| bad("joint.as_built", "occurrence transform"))?;
+                inv_a_cached = Some((oa, inv));
+                inv
+            }
+        };
+        let inv_b = solidcraft_doc::mat_inverse(&w).ok_or_else(|| bad("joint.as_built", "occurrence transform"))?;
+        let a = JointOrigin::new(oa, joints::frame_snap(&solidcraft_doc::mat_mul(&inv_a, &w)));
+        let b = JointOrigin::new(ob, joints::frame_snap(&solidcraft_doc::mat_mul(&inv_b, &w)));
+        names.push(format!("Rigid Group {first}:{other}"));
+        sides.push(a);
+        sides.push(b);
+    }
+    drop(lookup);
+
+    s.doc.through_subassemblies(&mut sides);
+    let inside = if s.doc.links.is_empty() {
+        Vec::new()
+    } else {
+        let refs: Vec<&JointOrigin> = sides.iter().collect();
+        s.doc.sides_inside(&refs)
+    };
+    let mirrored: std::collections::HashSet<u64> = s.doc.assembly.mirrors.iter().map(|m| m.occurrence).collect();
+    let existing = s.doc.assembly.joints.len();
+    for (k, [a, b]) in sides.as_chunks::<2>().0.iter().enumerate() {
+        if existing + k >= 10_000 {
+            return Err(EngineError::Other("too many joints".into()));
+        }
+        let on_a = inside.get(2 * k).copied().unwrap_or(joints::Inside::Outside);
+        let on_b = inside.get(2 * k + 1).copied().unwrap_or(joints::Inside::Outside);
+        check_sides_inside(&s.doc, a, b, on_a, on_b, "joint.create")?;
+        if !mirrored.is_empty() {
+            for side in [a, b] {
+                for id in std::iter::once(side.occurrence).chain(side.inside.iter().copied()) {
+                    if mirrored.contains(&id) {
+                        super::component::mirror::placed_by_mirror(s, id, "joint.create")?;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut made = Vec::with_capacity(count);
+    {
+        let doc = s.doc_mut();
+        let first_id = doc.allocate_ids(count)?;
+        doc.assembly.joints.reserve(count);
+        let mut side_iter = sides.into_iter();
+        for (k, name) in names.into_iter().enumerate() {
+            let Some(a) = side_iter.next() else { break };
+            let Some(b) = side_iter.next() else { break };
+            let id = first_id + k as u64;
+            made.push(id);
+            doc.assembly.joints.push(Joint {
+                id,
+                name,
+                kind: JointKind::Rigid,
+                a,
+                b,
+                values: Vec::new(),
+                limits: Vec::new(),
+                flip: true,
+                offset: 0.0,
+                angle: 0.0,
+                suppressed: false,
+                exprs: JointExprs::default(),
+                offset_xy: [0.0; 2],
+                captured: None,
+                base_values: None,
+                base_exprs: Vec::new(),
+                starts_at: None,
+                constraint: None,
+                dynamics: Vec::new(),
+            });
+        }
+    }
+    if !s.visibility.hidden_joints.is_empty() {
+        let made_set: std::collections::HashSet<u64> = made.iter().copied().collect();
+        s.visibility.hidden_joints.retain(|h| !made_set.contains(h));
+    }
+
+    reexpress(s);
+    recouple(s);
+    let rev = s.revision;
+    let mut sol = resolve_with_analysis(s, &BTreeMap::new(), joints::Analysis::Placement, true);
+    if !sol.conflicts.is_empty() {
+        for &id in &made {
+            if sol.conflicts.iter().any(|(c, ..)| *c == id) && close_by_half_turn(s, id, &sol) {
+                sol = resolve_with_analysis(s, &BTreeMap::new(), joints::Analysis::Placement, true);
+            }
+        }
+    }
+    if s.revision == rev {
+        s.record_joints_placed(&sol);
     }
     reply(cmd, RigidGroupResult { joints: made, param_warnings: Vec::new() })
 }
@@ -2761,7 +3242,10 @@ fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
     let id = joint_id(s, p.get("joint"), cmd)?;
     let joint = s.doc.assembly.joints.iter().find(|j| j.id == id).ok_or_else(|| bad(cmd, "joint"))?;
     if joint.uses_any_occurrence(&s.doc.inactive_pattern_occurrences()) {
-        return Err(bad(cmd, "the joint refers to an inactive pattern occurrence"));
+        return Err(bad(
+            cmd,
+            "the joint refers to an occurrence that is not placed now (a suppressed or rolled-back pattern's copy, or one the active configuration suppresses)",
+        ));
     }
     let active = s.doc.active_assembly();
     let kind = joint.kind;
@@ -3037,6 +3521,25 @@ pub fn reach_scope(name: Option<&str>) -> Option<joints::ReachScope> {
 /// Joints `joint.reach` takes at most in `joints`.
 pub const MAX_REACH_JOINTS: usize = 1000;
 
+/// The budget `joint.reach`'s `stopped_by_budget` names where its `frame_checks` stopped it short.
+pub const FRAME_BUDGET: &str = super::motion::FRAME;
+
+/// A reach's values driven to with contact sets on, as joint.drive moves them: where it stopped on a
+/// contact, if it did, and where a contact check ran out of its budget, if one did (the drive then
+/// stops at the last position checked clear, as `joint.drive` with `stop_at_budget` does). `frame`:
+/// what is left of the reach's `frame_checks`.
+fn drive_rest(s: &mut Session, x: &joints::Reached, cmd: &str, frame: &FrameChecks) -> Result<(Option<ContactStop>, Option<BudgetStop>)> {
+    let want: Vec<(u64, Vec<f64>)> = x.values.iter().map(|(id, q)| (*id, q.clone())).collect();
+    let (out, _) = super::motion::drive_with_contact_to_budget(s, &want, &BTreeSet::new(), frame)?;
+    Ok((stop_in(&out, "stopped_by_contact", cmd)?, stop_in(&out, "stopped_by_budget", cmd)?))
+}
+
+/// How a drive stopped, as `motion::drive_with_contact` says under `key`: an object, or left out or
+/// null.
+fn stop_in<T: serde::de::DeserializeOwned>(out: &Value, key: &str, cmd: &str) -> Result<Option<T>> {
+    out.get(key).filter(|v| v.is_object()).cloned().map(serde_json::from_value::<T>).transpose().map_err(|e| bad(cmd, e.to_string()))
+}
+
 /// `joint.reach`: moves the joints on an occurrence's chain so that a point of it comes as near
 /// as it can to a point in the world, with `z` its axis turned that way too, and says how near it
 /// got and what stopped it. A reach that can move nothing is a reply with its `reason`, not an
@@ -3087,6 +3590,15 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
         Some(Value::Array(a)) if a.len() <= MAX_REACH_JOINTS => a.iter().map(|v| start_values(s, v, cmd)).collect::<Result<Vec<_>>>()?,
         Some(_) => return Err(bad(cmd, format!("`from` must be a list of {{joint, values}}, at most {MAX_REACH_JOINTS}"))),
     };
+    // A drag's frame: the most positions the step's contact drives check, all together. One past
+    // what a `usize` holds (on wasm32) is as good as no limit, not cut short.
+    let frame = FrameChecks::new(match p.get("frame_checks").filter(|v| !v.is_null()) {
+        None => None,
+        Some(v) => {
+            let n = v.as_u64().filter(|n| *n >= 1).ok_or_else(|| bad(cmd, "`frame_checks` must be a whole number, at least 1"))?;
+            Some(usize::try_from(n).unwrap_or(usize::MAX))
+        }
+    });
     let before_vals: Vec<(u64, Vec<f64>, Vec<Option<String>>)> = s
         .doc
         .assembly
@@ -3118,6 +3630,8 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
     let asked = joints::Reach { occurrence: occ, point: at, to, axis, joints: only, path: path.clone(), scope };
     let r = joints::reach(&s.doc, &st, &asked);
     let mut stopped_by_contact = None;
+    // Where a contact check ran out of its budget: the step stops at the last position checked clear.
+    let mut stopped_by_budget = None;
     let reached = match &r {
         // Only a reach that moves something touches the design (and so adds an undo step).
         Ok(x) if !x.values.is_empty() && s.doc.assembly.contact_enabled => {
@@ -3125,15 +3639,7 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
             // them, stopping where two parts of a set would pass into each other (#14682). No
             // value is held on the way: the loops close from each step, so a loop the values
             // close at both ends doesn't stop the drag in between.
-            let want: Vec<(u64, Vec<f64>)> = x.values.iter().map(|(id, q)| (*id, q.clone())).collect();
-            let (out, _) = super::motion::drive_with_contact(s, &want, &BTreeSet::new())?;
-            stopped_by_contact = out
-                .get("stopped_by_contact")
-                .filter(|v| v.is_object())
-                .cloned()
-                .map(serde_json::from_value::<ContactStop>)
-                .transpose()
-                .map_err(|e| bad(cmd, e.to_string()))?;
+            (stopped_by_contact, stopped_by_budget) = drive_rest(s, x, cmd, &frame)?;
             x.clone()
         }
         Ok(x) => {
@@ -3151,7 +3657,9 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // (Not while an axis is turned as well: each joint would trade the point against the turn.)
     if let Some(stop) = stopped_by_contact.as_ref().filter(|_| axis.is_none()) {
-        seeded.extend(reach_on_past_a_contact(s, &asked, stop, &reached, bool_(p, "continuous") == Some(true)));
+        let (went, ran) = reach_on_past_a_contact(s, &asked, stop, &reached, bool_(p, "continuous") == Some(true), &frame);
+        seeded.extend(went);
+        stopped_by_budget = ran.or(stopped_by_budget);
     }
     // Loops closed again from there, and where it ended up.
     let sol = resolve_uncaptured(s, response_analysis(p));
@@ -3195,10 +3703,10 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
         .filter_map(name)
         .map(|j| ReachedJoint { joint: j.id, name: j.name.clone(), values: named_value_list(j, effective.get(&j.id).unwrap_or(&j.values)) })
         .collect();
-    // A contact that stopped it came first: the limits and loop the reach found further on are
-    // not where it rests.
-    let contact_stopped = stopped_by_contact.is_some();
-    let stopped_by_limit = (!contact_stopped && !reached.limits.is_empty()).then(|| {
+    // A contact or a check's budget that stopped it came first: the limits and loop the reach found
+    // further on are not where it rests.
+    let stopped_first = stopped_by_contact.is_some() || stopped_by_budget.is_some();
+    let stopped_by_limit = (!stopped_first && !reached.limits.is_empty()).then(|| {
         reached
             .limits
             .iter()
@@ -3222,8 +3730,9 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
         values,
         moved: super::motion::moved(&before, &super::motion::positions(s)).next().is_some(),
         stopped_by_limit,
-        stopped_by_loop: reached.stopped_by_loop.filter(|_| !contact_stopped).and_then(name).map(|j| ReachLoopStop { joint: j.name.clone() }),
+        stopped_by_loop: reached.stopped_by_loop.filter(|_| !stopped_first).and_then(name).map(|j| ReachLoopStop { joint: j.name.clone() }),
         stopped_by_contact,
+        stopped_by_budget,
         reason: r.err(),
         continuous: (bool_(p, "continuous") == Some(true)).then_some(true),
         param_warnings: Vec::new(),
@@ -3236,9 +3745,17 @@ fn reach(s: &mut Session, p: &Value) -> Result<Value> {
 /// contact stopped them all, so a part beyond the contact froze with it: a slide carried by a slide
 /// that a block stops, a handle on a linkage that has reached its stop. They are driven with contact
 /// as the first reach was, and a move that leaves the point further away, or that cannot be checked
-/// for contact, is not taken. `frame`: a frame of a drag, solved at a frame's effort. Returns the
-/// joints that went on.
-fn reach_on_past_a_contact(s: &mut Session, asked: &joints::Reach, stop: &ContactStop, reached: &joints::Reached, frame: bool) -> Vec<u64> {
+/// for contact, is not taken; past a contact check's budget they go as far as it allows. `frame`: a
+/// frame of a drag, solved at a frame's effort; `checks`: what is left of the reach's `frame_checks`.
+/// Returns the joints that went on, and the budget that stopped them short, if one did.
+fn reach_on_past_a_contact(
+    s: &mut Session,
+    asked: &joints::Reach,
+    stop: &ContactStop,
+    reached: &joints::Reached,
+    frame: bool,
+    checks: &FrameChecks,
+) -> (Vec<u64>, Option<BudgetStop>) {
     let miss = |s: &Session| {
         let placed = if asked.path.is_empty() { None } else { s.doc.path_placement(&asked.path).map(|(_, m)| m) };
         solidcraft_doc::apply_point(&placed.unwrap_or_else(|| joints::occurrence_world(&s.doc, asked.occurrence)), asked.point).dist(asked.to)
@@ -3287,22 +3804,23 @@ fn reach_on_past_a_contact(s: &mut Session, asked: &joints::Reach, stop: &Contac
         }
     }
     if free.is_empty() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let want: Vec<(u64, Vec<f64>)> = reach(s, free, frame).into_iter().collect();
     if want.is_empty() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     let (from, was) = (miss(s), s.doc.clone());
-    let driven = super::motion::drive_with_contact(s, &want, &BTreeSet::new());
+    let driven = super::motion::drive_with_contact_to_budget(s, &want, &BTreeSet::new(), checks);
     resolve_uncaptured(s, joints::Analysis::Placement);
+    let ran = driven.as_ref().ok().and_then(|(out, _)| stop_in::<BudgetStop>(out, "stopped_by_budget", "joint.reach").ok().flatten());
     if driven.is_err() || miss(s) > from + joints::REACH_TOL {
         // Back to the whole design as it was, which the drive before found clear.
         s.doc = was;
         s.doc_mut();
-        return Vec::new();
+        return (Vec::new(), None);
     }
-    want.into_iter().map(|(joint, _)| joint).collect()
+    (want.into_iter().map(|(joint, _)| joint).collect(), ran)
 }
 
 /// Stores `values` in the joints they are of, unsolved.
@@ -3492,7 +4010,7 @@ fn body_centre(s: &Session, occ: u64) -> Vec3 {
 /// `key` as the index of a value or a motion link, counted from zero: left out or negative, 0.
 /// A fraction names nothing, so it is refused rather than cut to the whole number below it.
 fn whole_index(p: &Value, key: &str, cmd: &str) -> Result<usize> {
-    let n = num(p, key).unwrap_or(0.0);
+    let n = num_any(p, key).unwrap_or(0.0);
     if n > 0.0 && n.fract() != 0.0 {
         return Err(bad(cmd, format!("`{key}` must be a whole number")));
     }
@@ -3516,12 +4034,14 @@ fn motion_link(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "the linked joints need moving values at those indices"));
     }
     // In b's units, like its values and limits (stored in radians for an angle).
+    // An expression is kept with it, so the offset follows the parameters it names (#34095).
     let offset = match p.get("offset") {
         Some(v) => value(s, v, is_angle(s, b, ib), cmd)?,
         None => 0.0,
     };
+    let offset_expr = typed(p.get("offset"));
     let ratio = ratio * ratio_scale(s, a, ia, b, ib);
-    let l = MotionLink { a, ia, b, ib, ratio, offset, coupling: None, lift: Vec::new(), carried_cam: false };
+    let l = MotionLink { a, ia, b, ib, ratio, offset, coupling: None, lift: Vec::new(), carried_cam: false, offset_expr };
     let replace = validate_motion_link_slot(s, p, cmd, &l)?;
     // Add the link, or put it in place of link `link`, as the coupling commands do. The offset is
     // the one typed, for a plain link keeps exactly what it was given, new or replacing.
@@ -3619,7 +4139,15 @@ fn gear(s: &mut Session, p: &Value) -> Result<Value> {
         internal: bool_(p, "internal").unwrap_or(false),
         reverse: reverse(p),
     };
-    reply(cmd, couple(s, p, cmd, MotionLink { a, ia, b, ib, ratio: 1.0, offset: 0.0, coupling: Some(c), lift: Vec::new(), carried_cam: false })?)
+    reply(
+        cmd,
+        couple(
+            s,
+            p,
+            cmd,
+            MotionLink { a, ia, b, ib, ratio: 1.0, offset: 0.0, coupling: Some(c), lift: Vec::new(), carried_cam: false, offset_expr: None },
+        )?,
+    )
 }
 
 /// `joint.rack_pinion`: a joint that turns and a joint that slides, given in either order, move
@@ -3633,7 +4161,15 @@ fn rack_pinion(s: &mut Session, p: &Value) -> Result<Value> {
         _ => None,
     };
     let c = Coupling::RackPinion { radius: size_param_or(s, p, "radius", cmd, old.as_ref())?, reverse: reverse(p) };
-    reply(cmd, couple(s, p, cmd, MotionLink { a, ia, b, ib, ratio: 1.0, offset: 0.0, coupling: Some(c), lift: Vec::new(), carried_cam: false })?)
+    reply(
+        cmd,
+        couple(
+            s,
+            p,
+            cmd,
+            MotionLink { a, ia, b, ib, ratio: 1.0, offset: 0.0, coupling: Some(c), lift: Vec::new(), carried_cam: false, offset_expr: None },
+        )?,
+    )
 }
 
 /// `joint.screw`: a turn drives a travel of `pitch` for each turn, between a joint that turns
@@ -3659,7 +4195,15 @@ fn screw(s: &mut Session, p: &Value) -> Result<Value> {
         _ => None,
     };
     let c = Coupling::Screw { pitch: size_param_or(s, p, "pitch", cmd, old.as_ref())?, reverse: reverse(p) };
-    reply(cmd, couple(s, p, cmd, MotionLink { a, ia, b, ib, ratio: 1.0, offset: 0.0, coupling: Some(c), lift: Vec::new(), carried_cam: false })?)
+    reply(
+        cmd,
+        couple(
+            s,
+            p,
+            cmd,
+            MotionLink { a, ia, b, ib, ratio: 1.0, offset: 0.0, coupling: Some(c), lift: Vec::new(), carried_cam: false, offset_expr: None },
+        )?,
+    )
 }
 
 /// `joint.cam`: the follower's joint `b`, a slider or a revolute, follows the outline of a cam
@@ -3715,7 +4259,7 @@ fn cam_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         None => cam_profile(s, p, cmd)?,
     };
     let mut c = Cam { profile, follower, tip, reverse: false };
-    let probe = MotionLink { a, ia: 0, b, ib: 0, ratio: 1.0, offset: 0.0, coupling: None, lift: Vec::new(), carried_cam: false };
+    let probe = MotionLink { a, ia: 0, b, ib: 0, ratio: 1.0, offset: 0.0, coupling: None, lift: Vec::new(), carried_cam: false, offset_expr: None };
     let st = s.model.state();
     let side = cam::default_reverse(&s.doc, &st, &probe, &c).map_err(|e| bad(cmd, e.to_string()))?;
     // `flip` left out when replacing a cam link: it keeps riding from the side it rides from now.
@@ -4021,23 +4565,69 @@ fn local_shift(s: &Session, j: &Joint, world: Vec3, cmd: &str) -> Result<Vec3> {
     Ok(local)
 }
 
-/// Adds `local` (from [`local_shift`]) to the joint's relative pose. A number that followed an
-/// expression becomes the number, or the expression would put the joint back; a part of the shift
-/// below 1e-9 mm is the rounding of the frame, and changes nothing.
+/// The expression and the shift in `(expression) + 5 mm` (or `- 5 mm`), the form [`shifted_expression`]
+/// writes: `None` for an expression written any other way, which is never read as one.
+fn split_shift(expr: &str) -> Option<(&str, f64)> {
+    let rest = expr.strip_suffix(" mm")?;
+    let (head, number) = rest.rsplit_once(' ')?;
+    let (inner, sign) = head.rsplit_once(' ')?;
+    if number.is_empty() || !number.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        return None;
+    }
+    let magnitude: f64 = number.parse().ok().filter(|m: &f64| m.is_finite())?;
+    let inner = inner.strip_prefix('(')?.strip_suffix(')')?;
+    // The first bracket closes at the last one: `(a) + (b)` is not `(…)` around one expression.
+    let mut depth = 0_i64;
+    for c in inner.chars() {
+        depth += i64::from(c == '(') - i64::from(c == ')');
+        if depth < 0 {
+            return None;
+        }
+    }
+    (depth == 0).then_some(())?;
+    match sign {
+        "+" => Some((inner, magnitude)),
+        "-" => Some((inner, -magnitude)),
+        _ => None,
+    }
+}
+
+/// `expr` with `shift` mm added: the expression a number follows keeps its parameters and gains
+/// the shift, so the joint holds the part where it went and still follows them when they change.
+/// A shift this function wrote before is added to, not wrapped again (the parser stops at 64
+/// brackets deep), and a total of nothing gives the expression back as it was.
+fn shifted_expression(expr: &str, shift: f64) -> String {
+    let expr = solidcraft_doc::expr::without_formula_marker(expr).trim();
+    let (base, total) = match split_shift(expr) {
+        Some((base, before)) => (base.trim(), before + shift),
+        None => (expr, shift),
+    };
+    if total.abs() < 1e-9 && base != expr {
+        return base.to_string();
+    }
+    let sign = if total < 0.0 { '-' } else { '+' };
+    format!("({base}) {sign} {} mm", total.abs())
+}
+
+/// Adds `by` mm to one number of a joint's pose and to the expression it follows, if any. A part
+/// of the shift below 1e-9 mm is the rounding of the frame, and changes nothing.
+fn add_to(number: &mut f64, expr: &mut Option<String>, by: f64) {
+    if by.abs() < 1e-9 {
+        return;
+    }
+    *number += by;
+    if let Some(e) = expr {
+        *e = shifted_expression(e, by);
+    }
+}
+
+/// Adds `local` (from [`local_shift`]) to the joint's relative pose. A number that follows an
+/// expression keeps it, with the shift added to it.
 fn add_shift(j: &mut Joint, local: Vec3) {
-    let real = |x: f64| x.abs() >= 1e-9;
-    if real(local.x) {
-        j.offset_xy[0] += local.x;
-        j.exprs.offset_x = None;
-    }
-    if real(local.y) {
-        j.offset_xy[1] += local.y;
-        j.exprs.offset_y = None;
-    }
-    if real(local.z) {
-        j.offset += local.z;
-        j.exprs.offset = None;
-    }
+    let [x, y] = &mut j.offset_xy;
+    add_to(x, &mut j.exprs.offset_x, local.x);
+    add_to(y, &mut j.exprs.offset_y, local.y);
+    add_to(&mut j.offset, &mut j.exprs.offset, local.z);
 }
 
 /// `occurrence.move`'s `keep_joints` (#24112): the joints that hold `occurrence` to the fixed
@@ -4454,6 +5044,15 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
     {
         return Err(bad(cmd, "lateral offsets require a plain joint; assembly constraints keep their reference geometry"));
     }
+    // Both sides moved to other faces with `flip` left out: the joint keeps the flip it was given
+    // for its old faces, which may turn b over on the new ones. The reply says so; the flip is not
+    // changed. A kept `false` is joint.create's default, so it reads as a new joint would.
+    let flip_kept = bool_(p, "flip").is_none()
+        && saved.flip
+        && p.get("a").is_some_and(|v| !v.is_null())
+        && p.get("b").is_some_and(|v| !v.is_null())
+        && a.as_ref().is_some_and(|a| *a != saved.a)
+        && b.as_ref().is_some_and(|b| *b != saved.b);
     let doc = s.doc_mut();
     let Some(j) = doc.assembly.joints.iter_mut().find(|j| j.id == id) else { return Err(bad(cmd, "joint")) };
     // As they were: Edit Joint sends the type, offset and flip with every edit, changed or not.
@@ -4569,6 +5168,14 @@ pub(super) fn edit_joint(s: &mut Session, p: &Value, plain: bool) -> Result<Valu
     let mut reply = sol_json(&sol, p);
     if let Some(o) = reply.as_object_mut() {
         o.insert("joint".into(), json!(id));
+        if flip_kept {
+            let name = s.doc.assembly.joints.iter().find(|j| j.id == id).map_or_else(|| id.to_string(), |j| j.name.clone());
+            let warning = format!(
+                "{name}: flip: true is kept from the joint as it was, set for its old faces; with the new faces a and b, b may now face the \
+                 other way: pass flip: false to turn it back, or flip: true to keep it"
+            );
+            o.insert("warnings".into(), json!([warning]));
+        }
     }
     Ok(reply)
 }
@@ -4611,24 +5218,37 @@ pub(super) fn delete_joints(doc: &mut solidcraft_doc::Document, ids: &[u64]) {
     doc.remove_configuration_joints(ids);
 }
 
+/// Delete named origins together. A joint keeps the snap it took from an origin when it was made.
+pub(super) fn delete_origins(s: &mut Session, names: &BTreeSet<&str>, cmd: &str) -> Result<()> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    let mut missing = names.clone();
+    for origin in &s.doc.assembly.origins {
+        missing.remove(origin.name.as_str());
+    }
+    if let Some(name) = missing.first() {
+        return Err(bad(cmd, format!("no joint origin `{name}`")));
+    }
+    s.doc_mut().assembly.origins.retain(|o| !names.contains(o.name.as_str()));
+    s.visibility.hidden_joint_origins.retain(|hidden| !names.contains(hidden.as_str()));
+    s.selection.retain(|item| !matches!(item, crate::Sel::JointOrigin { name } if names.contains(name.as_str())));
+    Ok(())
+}
+
 /// `joint.delete`: deletes a joint with the motion links on it, or with `origin` a named joint
 /// origin, or with `link` one motion link.
 fn delete(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "joint.delete";
     if let Some(name) = str_(p, "origin") {
         let used = s.doc.assembly.joints.len();
-        let doc = s.doc_mut();
-        let before = doc.assembly.origins.len();
-        doc.assembly.origins.retain(|o| o.name != name);
-        if doc.assembly.origins.len() == before {
-            return Err(bad(cmd, format!("no joint origin `{name}`")));
-        }
+        delete_origins(s, &BTreeSet::from([name]), cmd)?;
         return reply(
             cmd,
             DeleteJointResult { deleted: JointDeleted::Origin { deleted_origin: name.to_string(), joints: used }, param_warnings: Vec::new() },
         );
     }
-    if num(p, "link").is_some() {
+    if num_any(p, "link").is_some() {
         let i = whole_index(p, "link", cmd)?;
         let Some((a, b)) = s.doc.assembly.links.get(i).map(|link| (link.a, link.b)) else { return Err(bad(cmd, "no such motion link")) };
         if let Some(why) = super::component_link::linked_coupling_refusal(s, a, b) {
@@ -4739,8 +5359,9 @@ fn list(s: &mut Session, p: &Value) -> Result<Value> {
 /// units, a coupling's definition (and why it can't be worked out), a cam's lift in place of a ratio.
 fn link_info(s: &Session, st: &solidcraft_doc::ModelState, l: &MotionLink) -> LinkInfo {
     let angle = is_angle(s, l.b, l.ib);
-    let offset = if angle { l.offset.to_degrees() } else { l.offset };
-    let ratio = l.ratio / ratio_scale(s, l.a, l.ia, l.b, l.ib);
+    // Rounded for reading, as the joints' values are: a 30 degree offset reads 30.
+    let offset = expr::round_reported(if angle { l.offset.to_degrees() } else { l.offset });
+    let ratio = expr::round_reported(l.ratio / ratio_scale(s, l.a, l.ia, l.b, l.ib));
     // A cam's follower follows its table, not a ratio: its travel instead.
     let cam = l.is_cam();
     LinkInfo {
@@ -4752,9 +5373,10 @@ fn link_info(s: &Session, st: &solidcraft_doc::ModelState, l: &MotionLink) -> Li
         offset,
         unit: if angle { ValueUnit::Deg } else { ValueUnit::Mm },
         coupling: l.coupling.clone(),
+        offset_expr: l.offset_expr.clone(),
         error: match &l.coupling {
             Some(_) => joints::coupling_values(&s.doc, st, l).and_then(|r| r.err()).map(|e| e.to_string()),
-            None => None,
+            None => link_offset(&s.doc, &joints::Params::new(&s.doc), l).and_then(|r| r.err()),
         },
         lift: cam.then(|| lift_info(l, angle)),
         carried_cam: l.carried_cam,
@@ -4945,5 +5567,26 @@ pub(super) mod solve_counts {
 
     pub fn take() -> (usize, usize) {
         COUNTS.with(|c| c.replace((0, 0)))
+    }
+
+    thread_local! {
+        static LAID: Cell<(usize, usize)> = const { Cell::new((0, 0)) };
+    }
+
+    /// A drive laid its placement solve out once for its positions ([`joints::Prepared`]).
+    ///
+    /// [`joints::Prepared`]: solidcraft_doc::joints::Prepared
+    pub fn laid_out() {
+        LAID.with(|c| c.set((c.get().0 + 1, c.get().1)));
+    }
+
+    /// A position was solved on such a layout.
+    pub fn solved_on_layout() {
+        LAID.with(|c| c.set((c.get().0, c.get().1 + 1)));
+    }
+
+    /// The layouts made and the positions solved on them since the last call.
+    pub fn take_laid() -> (usize, usize) {
+        LAID.with(|c| c.replace((0, 0)))
     }
 }
