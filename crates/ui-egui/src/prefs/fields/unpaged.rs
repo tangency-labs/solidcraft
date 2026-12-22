@@ -226,6 +226,9 @@ macro_rules! unpaged_preferences {
             space_mouse_offered: std::collections::BTreeSet<String> = Default::default();
             /// Oldest-first bounded file answers; resetting settings preserves user history.
             stand_up_answers: crate::stand_up::Answers = Default::default();
+            /// Saved custom thread sizes, offered under the Custom series of the Thread and Hole dialogs
+            /// of every design in this profile (#6134). No page reset discards this user-authored library.
+            thread_sizes: crate::thread_sizes::Library = crate::thread_sizes::Library::default();
             /// The user has set touchscreen navigation themselves (in Preferences, or another way
             /// that changed it). Until they have, the first pen turns it on (`pencil::pen_turns_on_touch`),
             /// so fingers move the view on a device with a pen; once they have, their choice stays.
