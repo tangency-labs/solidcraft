@@ -26,6 +26,8 @@ use solidcraft_doc::{MeshData, ModelBody, ModelState};
 use solidcraft_geom::compare::TriangleTree;
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb3, Mesh};
+use solidcraft_kernel::FaceSurface;
+use solidcraft_kernel::api::record::brep::Loop;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -190,10 +192,112 @@ fn longest_edge(t: &Tri) -> f64 {
     t[0].dist(t[1]).max(t[1].dist(t[2])).max(t[2].dist(t[0]))
 }
 
+/// One B-rep's exact faces, made ready for many points.
+struct Faces<'a> {
+    body: &'a solidcraft_kernel::Body,
+    query: solidcraft_kernel::query::Query<'a>,
+    /// Each face's surface, where it is a plane, cylinder, cone, sphere or torus, and whether the
+    /// face is all of it (a whole ball or ring has no edge to tell its inside by).
+    surfaces: Vec<Option<(FaceSurface, bool)>>,
+    /// Each face's box, grown by the tolerance; `None` when the kernel gives none.
+    boxes: Option<Vec<Aabb3>>,
+}
+
+impl<'a> Faces<'a> {
+    fn of(body: &'a solidcraft_kernel::Body, tol: f64) -> Faces<'a> {
+        let query = solidcraft_kernel::query::Query::of(body);
+        let r = query.record();
+        let surface = |f: usize| {
+            let surface = solidcraft_kernel::face_surface(body, f)?;
+            let whole = !r.faces.get(f)?.loops.iter().any(|l| matches!(l, Loop::Edges { .. }));
+            (!whole || matches!(surface, FaceSurface::Sphere { .. } | FaceSurface::Torus { .. })).then_some((surface, whole))
+        };
+        let surfaces = (0..query.face_count()).map(surface).collect();
+        // A face takes a point within its vertices' and edges' own tolerances too, which may lie
+        // that far outside its box.
+        let band = r.vertices.iter().map(|v| v.tolerance).chain(r.edges.iter().map(|e| e.tolerance)).fold(query.tolerance(), f64::max);
+        let boxes = body.face_boxes().map(|b| b.into_iter().map(|b| b.inflated(tol + band)).collect());
+        Faces { body, query, surfaces, boxes }
+    }
+
+    /// `p`'s nearest point on the whole surface face `f` lies on, where that has a closed form.
+    fn foot(&self, f: usize, p: Vec3) -> Option<Vec3> {
+        self.surfaces.get(f)?.as_ref()?.0.nearest(p)
+    }
+
+    /// Whether `p` lies within `accept` of face `f`, one with a [`Faces::foot`].
+    fn holds(&self, f: usize, p: Vec3, accept: f64) -> bool {
+        matches!(self.surfaces.get(f), Some(Some((_, true)))) || self.query.face_contains(f, p, accept)
+    }
+
+    /// `points`, drawn for face `f`, each moved to the nearest point of that face as it is trimmed.
+    /// The kernel's own solve is slow, so it is asked only where the closed form's answer is off
+    /// the face (beside a round rim) or there is none (a spline).
+    fn on_face(&self, f: usize, mut points: Vec<Vec3>, tol: f64) -> Result<Vec<Vec3>, String> {
+        let accept = self.query.tolerance().min(tol);
+        let mut open = Vec::new();
+        for p in &mut points {
+            match self.foot(f, *p).filter(|q| self.holds(f, *q, accept)) {
+                Some(q) => *p = q,
+                None => open.push(p),
+            }
+        }
+        let asked: Vec<[f64; 3]> = open.iter().map(|p| (**p).into()).collect();
+        let found = if asked.is_empty() { Vec::new() } else { self.body.closest_to_points(&[f], &asked).map_err(|e| e.to_string())? };
+        for (p, at) in open.into_iter().zip(found) {
+            // A point the kernel finds no nearest for is measured where it is drawn.
+            if let Some(at) = at {
+                *p = Vec3::from(at.to);
+            }
+        }
+        Ok(points)
+    }
+
+    /// Sets `near` for each of `points` that lies within `tol` of a face; the ones set already are
+    /// not asked again.
+    fn mark_near(&self, points: &[Vec3], tol: f64, near: &mut [bool]) -> Result<(), String> {
+        // What the closed forms leave open: the points to ask the kernel's solve about, by face.
+        let mut open: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+        for (i, (p, near)) in points.iter().zip(near.iter_mut()).enumerate().filter(|(_, (_, near))| !**near) {
+            let mut unsure = Vec::new();
+            for f in 0..self.surfaces.len() {
+                if self.boxes.as_ref().and_then(|b| b.get(f)).is_some_and(|b| !b.contains(*p)) {
+                    continue;
+                }
+                match self.foot(f, *p) {
+                    // Within the tolerance of the surface, and over the face or as near to its rim.
+                    Some(q) => *near = q.dist(*p) <= tol && self.holds(f, *p, tol),
+                    None => unsure.push(f),
+                }
+                if *near {
+                    break;
+                }
+            }
+            if !*near {
+                unsure.into_iter().for_each(|f| open.entry(f).or_default().push(i));
+            }
+        }
+        for (f, at) in open {
+            let (at, asked): (Vec<usize>, Vec<[f64; 3]>) =
+                at.into_iter().filter(|i| near.get(*i) == Some(&false)).filter_map(|i| Some((i, <[f64; 3]>::from(*points.get(i)?)))).unzip();
+            if asked.is_empty() {
+                continue;
+            }
+            let found = self.body.closest_to_points(&[f], &asked).map_err(|e| e.to_string())?;
+            for (i, hit) in at.into_iter().zip(found) {
+                if let Some(slot) = near.get_mut(i) {
+                    *slot = hit.is_some_and(|c| c.distance <= tol);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// The surface the other version's triangles are measured against.
 enum Surface<'a> {
-    /// The B-reps of the group, whose exact faces are asked, and their box grown by the tolerance.
-    Exact(Vec<&'a solidcraft_kernel::Body>, Aabb3),
+    /// The faces of each B-rep of the group, and their box grown by the tolerance.
+    Exact(Vec<Faces<'a>>, Aabb3),
     /// A mesh body, whose triangles are its surface.
     Mesh(TriangleTree),
 }
@@ -203,27 +307,25 @@ impl<'a> Surface<'a> {
         if body.models.iter().any(|m| m.body.is_mesh()) {
             return Surface::Mesh(tree(&corners(&body.tris)));
         }
-        Surface::Exact(body.models.iter().map(|m| &m.body).collect(), body.bbox.inflated(tol))
+        Surface::Exact(body.models.iter().map(|m| Faces::of(&m.body, tol)).collect(), body.bbox.inflated(tol))
     }
 
     /// Whether each of `points` lies within `tol` of the surface. Many points in one call: the
-    /// kernel makes each face ready once a call, which costs far more than one point's answer.
+    /// kernel makes a face ready once a call, which costs far more than one point's answer.
     fn near(&self, points: &[Vec3], tol: f64) -> Result<Vec<bool>, String> {
         let (bodies, reach) = match self {
             Surface::Exact(bodies, reach) => (bodies, reach),
             Surface::Mesh(tree) => return Ok(points.iter().map(|p| matches!(tree.nearest(*p), Some((d, _)) if d <= tol)).collect()),
         };
-        let mut near = vec![false; points.len()];
+        let (at, inside): (Vec<usize>, Vec<Vec3>) = points.iter().copied().enumerate().filter(|(_, p)| reach.contains(*p)).unzip();
+        let mut found = vec![false; inside.len()];
         for body in bodies {
-            // Only what no body before this one answered, and only where this group's box reaches.
-            let open: Vec<(usize, Vec3)> =
-                points.iter().copied().enumerate().filter(|(i, p)| near.get(*i) == Some(&false) && reach.contains(*p)).collect();
-            let asked: Vec<Vec3> = open.iter().map(|(_, p)| *p).collect();
-            let found = body.points_within_faces(&asked, tol).map_err(|e| e.to_string())?;
-            for ((i, _), hit) in open.into_iter().zip(found) {
-                if let Some(slot) = near.get_mut(i) {
-                    *slot = hit;
-                }
+            body.mark_near(&inside, tol, &mut found)?;
+        }
+        let mut near = vec![false; points.len()];
+        for (i, hit) in at.into_iter().zip(found) {
+            if let Some(slot) = near.get_mut(i) {
+                *slot = hit;
             }
         }
         Ok(near)
@@ -233,8 +335,8 @@ impl<'a> Surface<'a> {
 /// Sorts one side's triangles into unchanged and changed by how far their body's own surface there
 /// is from `other`.
 struct Classifier<'a, 'b> {
-    /// The side's own B-reps, as [`FaceOf`] numbers them.
-    own: &'a [&'b ModelBody],
+    /// The side's own surface, its B-reps as [`FaceOf`] numbers them.
+    own: &'a Surface<'b>,
     other: &'a Surface<'b>,
     tol: f64,
     /// Triangles with no edge longer than this are not split.
@@ -274,15 +376,14 @@ impl Classifier<'_, '_> {
                 return Err(STOPPED.into());
             }
             keys.extend(drawn.iter().map(|p| ((k, face), key(*p))));
-            match self.own.get(k).filter(|m| !m.body.is_mesh()) {
-                Some(m) => {
-                    let asked: Vec<[f64; 3]> = drawn.iter().map(|p| (*p).into()).collect();
-                    let found = m.body.closest_to_points(&[face], &asked).map_err(|e| e.to_string())?;
-                    // A point the kernel finds no nearest for is measured where it is drawn.
-                    points.extend(drawn.into_iter().zip(found).map(|(p, at)| at.map_or(p, |at| Vec3::from(at.to))));
-                }
-                None => points.extend(drawn),
-            }
+            let faces = match self.own {
+                Surface::Exact(bodies, _) => bodies.get(k),
+                Surface::Mesh(_) => None,
+            };
+            points.extend(match faces {
+                Some(faces) => faces.on_face(face, drawn, self.tol)?,
+                None => drawn,
+            });
         }
         let near = self.other.near(&points, self.tol)?;
         self.seen.extend(keys.into_iter().zip(near).map(|(k, near)| (k, !near)));
@@ -489,11 +590,11 @@ pub fn compare_versions(a: &[ModelBody], b: &[ModelBody], tolerance: Option<f64>
         } else {
             let (surface_a, surface_b) = (Surface::of(x, tol), Surface::of(y, tol));
             let finest = (2.0 * tol).max(FINEST * x.bbox.diagonal().max(y.bbox.diagonal()));
-            for (side, other, subdivide, budget, same, changed) in [
-                (x, &surface_b, sub_a, &mut budget_a, &mut same_a, &mut changed_a),
-                (y, &surface_a, sub_b, &mut budget_b, &mut same_b, &mut changed_b),
+            for (side, own, other, subdivide, budget, same, changed) in [
+                (x, &surface_a, &surface_b, sub_a, &mut budget_a, &mut same_a, &mut changed_a),
+                (y, &surface_b, &surface_a, sub_b, &mut budget_b, &mut same_b, &mut changed_b),
             ] {
-                let mut c = Classifier { own: &side.models, other, tol, finest, subdivide, budget, limited: &mut limited, seen: HashMap::new() };
+                let mut c = Classifier { own, other, tol, finest, subdivide, budget, limited: &mut limited, seen: HashMap::new() };
                 c.run(&side.tris, same, changed)?;
             }
         }

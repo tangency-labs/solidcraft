@@ -275,7 +275,7 @@ fn against_itself(s: &Session, tol: f64) -> (usize, usize, usize) {
     let (mut budget, mut same, mut changed) = (MAX_OUTPUT, Vec::new(), Vec::new());
     let other = Surface::of(body, tol);
     let mut c = Classifier {
-        own: &body.models,
+        own: &other,
         other: &other,
         tol,
         finest: 2.0 * tol,
