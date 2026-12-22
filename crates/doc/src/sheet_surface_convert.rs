@@ -1451,7 +1451,6 @@ fn read_surfaces(
     // other's face too, and the other still joins the larger face to its own.
     let (mut stepped, mut unjoined): (BTreeMap<usize, (usize, usize, usize)>, BTreeSet<usize>) = (BTreeMap::new(), BTreeSet::new());
     let mut partial: BTreeSet<usize> = BTreeSet::new();
-    let mut step_faces = BTreeSet::new();
     if recognizing && !surface {
         let mut around: Vec<Vec<(usize, usize)>> = vec![Vec::new(); count];
         for e in 0..edge_count {
@@ -1494,7 +1493,6 @@ fn read_surfaces(
             if meets.iter().filter(|(_, g)| g == g1 || g == g2).count() != 2 {
                 continue;
             }
-            step_faces.insert(r);
             stepped.insert(*e1, (*g1, *g2, *e2));
             unjoined.extend(meets.iter().map(|(e, _)| *e).filter(|e| e != e1));
         }
@@ -1807,19 +1805,8 @@ fn read_surfaces(
     // side, and the outside (one face with the base's edge strips beside the wall) a rim from
     // there. A face whose face behind is the sheet's is the sheet's other side.
     let thick = |g: usize| sheet.is_some_and(|d| behind(g).is_some_and(|(e, _, back)| back && (e - d).abs() <= tol * 10.0));
-    // Index step groups and the groups met by each face once. A rim lookup must not scan
-    // every face for each edge of a perforated sheet.
-    let mut groups: BTreeMap<usize, BTreeSet<usize>> = BTreeMap::new();
-    for (f, &group) in one_face.iter().enumerate() {
-        groups.entry(group).or_default().insert(f);
-    }
-    let mut met_groups: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); count];
-    for &(f, g) in &meeting {
-        if let (Some(met), Some(&group)) = (met_groups.get_mut(f), one_face.get(g)) {
-            met.insert(group);
-        }
-    }
-    let touches_across = |g: usize, h: usize| one_face.get(h).is_some_and(|group| met_groups.get(g).is_some_and(|met| met.contains(group)));
+    let touches_across =
+        |g: usize, h: usize| touches(g, h) || one_face.iter().enumerate().any(|(k, &o)| k != h && Some(&o) == one_face.get(h) && touches(g, k));
     let rim = |f: usize, g: usize| -> bool {
         let Some((_, h, _)) = behind(f) else { return false };
         touches_across(g, h) && (!thick(g) || behind(g).is_some_and(|(_, inside, _)| touches_across(f, inside)))
@@ -1989,12 +1976,13 @@ fn read_surfaces(
         }
     }
 
-    // Account for the whole solid before measuring or applying a rule. The walk alone is
-    // insufficient: it cannot cross an unsupported surface and used to silently lose a fold
-    // following a bend (#36249). Rims need an adjacency to BOTH faces across the thickness;
-    // adjacency to just one sheet face does not make an unsupported surface an edge face.
+    // The walk can't cross a surface that is no panel, bend or roll, so a fold running on from
+    // the sheet through one (a hem round a bend is a torus) was dropped without a word (#36249).
+    // Only such a face is refused: one the sheet runs on into smoothly, that is one side of a
+    // wall of the sheet's thickness, and no part of a recess or a boss. What else the walk
+    // leaves (an island in a pocket, walls standing on a plate) is read, or refused, below.
     let mut coverage_notes = Vec::new();
-    if recognizing && !surface {
+    if let (true, Some(d)) = (recognizing && !surface, sheet) {
         let mut skins = side.clone();
         for &f in &side {
             if let Some((_, back, true)) = behind(f)
@@ -2003,32 +1991,19 @@ fn read_surfaces(
                 skins.extend(walk(back));
             }
         }
-        let mut accounted = skins.clone();
-        accounted.extend(&step_faces);
-        for &f in &skins {
-            let candidates: BTreeSet<usize> = around
-                .get(f)
-                .into_iter()
-                .flatten()
-                .filter_map(|g| one_face.get(*g))
-                .filter_map(|group| groups.get(group))
-                .flatten()
-                .copied()
-                .collect();
-            for g in candidates {
-                if rim(f, g) {
-                    accounted.insert(g);
-                }
-            }
-            for (_, opening) in openings.get(f).into_iter().flatten() {
-                if let Opening::Recess(faces) | Opening::Raised(_, faces) = opening {
-                    accounted.extend(faces);
-                }
-            }
-        }
-        // Skip is intentional. Missing components only beyond a skipped skin (or its
-        // opposite) are outside the requested sheet. A component still meeting a kept
-        // skin must be checked, even if it also meets a skipped face.
+        let opened: BTreeSet<usize> = skins
+            .iter()
+            .filter_map(|f| openings.get(*f))
+            .flatten()
+            .filter_map(|(_, what)| match what {
+                Opening::Recess(faces) | Opening::Raised(_, faces) => Some(faces),
+                Opening::Through | Opening::Open => None,
+            })
+            .flatten()
+            .copied()
+            .collect();
+        // Skip is intentional: a face met only by skipped skins (or their opposites), or by
+        // what lies beyond them, is outside the requested sheet.
         let mut omitted = skipped.clone();
         for &f in &skipped {
             if let Some((_, back, true)) = behind(f) {
@@ -2037,8 +2012,8 @@ fn read_surfaces(
         }
         if !omitted.is_empty() {
             // Keep the two skins connected to the starting panel without crossing a skip.
-            // A supported panel beyond a skipped flange must not pull an unsupported fold
-            // farther beyond that flange back into the accounting requirement.
+            // A panel beyond a skipped flange must not bring a fold farther out back into
+            // the check.
             let root = (!omitted.contains(&start)).then_some(start).or_else(|| side.iter().copied().find(|f| !omitted.contains(f)));
             let mut kept = BTreeSet::new();
             let mut queue: VecDeque<usize> = root.into_iter().collect();
@@ -2053,27 +2028,33 @@ fn read_surfaces(
             }
             omitted.extend(skins.difference(&kept).copied());
         }
-        let mut remaining: BTreeSet<usize> = (0..count).filter(|f| !accounted.contains(f) && !omitted.contains(f)).collect();
-        let mut missing = Vec::new();
-        while let Some(root) = remaining.pop_first() {
-            let mut component = vec![root];
-            let mut queue = VecDeque::from([root]);
-            let (mut meets_skip, mut meets_kept) = (false, false);
-            while let Some(f) = queue.pop_front() {
-                for &g in around.get(f).into_iter().flatten() {
-                    meets_skip |= omitted.contains(&g);
-                    meets_kept |= skins.contains(&g) && !omitted.contains(&g);
-                    if remaining.remove(&g) {
-                        component.push(g);
-                        queue.push_back(g);
-                    }
+        let normal = |f: usize, p: Vec3| q.face_uv(f, p, near).and_then(|uv| q.face_normal(f, uv));
+        let opposed = |a: Vec3, b: Vec3| a.dot(-b).clamp(-1.0, 1.0).det_acos() <= SMOOTH;
+        // The face across a wall `d` thick from face `g`: `d` into the material from a point
+        // inside `g`, facing the other way. Points inside, as a rounded edge's tangent line
+        // lies `d` from the plate's other side without being a wall.
+        let across_wall = |g: usize| -> Option<usize> {
+            const AT: [f64; 3] = [0.5, 0.25, 0.75];
+            let [[u0, u1], [v0, v1]] = q.record().faces.get(g)?.domain;
+            AT.iter().flat_map(|a| AT.iter().map(move |b| [u0 + a * (u1 - u0), v0 + b * (v1 - v0)])).find_map(|uv| {
+                let p = q.face_point(g, uv).filter(|p| q.face_contains(g, *p, tol * 10.0))?;
+                let n = q.face_normal(g, uv)?;
+                let back = p - n * d;
+                q.faces_at(back, tol * 10.0).into_iter().map(|(_, h)| h).find(|&h| h != g && normal(h, back).is_some_and(|m| opposed(n, m)))
+            })
+        };
+        let mut missing = BTreeSet::new();
+        for &f in skins.difference(&omitted) {
+            for &(e, g) in edges_of(f) {
+                if shape(g).is_ok() || omitted.contains(&g) || opened.contains(&g) || missing.contains(&g) {
+                    continue;
+                }
+                let smooth_on = middle_of(e).is_some_and(|m| normal(f, m).zip(normal(g, m)).is_some_and(|(a, b)| opposed(a, -b)));
+                if smooth_on && across_wall(g).is_some_and(|h| !omitted.contains(&h)) {
+                    missing.insert(g);
                 }
             }
-            if !meets_skip || meets_kept {
-                missing.extend(component);
-            }
         }
-        missing.sort_unstable();
         // Name the doubly curved fold first, rather than a returning panel beyond it.
         let torus = missing.iter().copied().find(|f| matches!(face_surface(b, *f), Some(FaceSurface::Torus { .. })));
         if let Some(f) = torus.or_else(|| missing.first().copied()) {

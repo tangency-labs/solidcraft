@@ -1134,6 +1134,21 @@ fn a_bend_without_a_hem_and_a_flat_hem_still_recognize() {
     }
 }
 
+/// A disc of radius 20, 2 thick, its top edge rounded to radius 1. The round is a torus the top
+/// face runs on into, but no wall 2 thick: 2 into the material from inside it lies no face. It is
+/// an edge of the plate, not a fold, so the disc is still recognised, from its larger face, the
+/// bottom: volume pi * 20^2 * 2 = 800 pi.
+#[test]
+fn a_disc_with_a_rounded_edge_still_recognizes() {
+    let mut s = Session::default();
+    rule(&mut s, "Two", 2.0, 0.44, 2.0, 0.5);
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 2, "body_name": "Disc"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 0, 2]], "radius": 1, "body": "Disc"}));
+    run(&mut s, "sheet.recognize", json!({"body": "Disc", "rule": "Two"}));
+    assert_eq!(s.model.state().surface_sheets.len(), 1);
+    assert!((volume(&mut s) - 800.0 * std::f64::consts::PI).abs() < 1e-3, "{}", volume(&mut s));
+}
+
 /// A loft with planar sides is still a sheet: the parallel faces y = 0 and y = 1
 /// enclose a trapezium of height 20 and widths 40 and 20. Volume = (40+20)/2*20*1.
 #[test]
