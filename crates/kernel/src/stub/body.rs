@@ -285,6 +285,15 @@ impl Body {
         self.held.is_sheet().unwrap_or_else(|| unanswered("Body::is_surface", false))
     }
 
+    /// A copy of a closed body whose non-infinite regions are marked void: refused in the stub
+    /// build, or a shallow clone when already a surface.
+    pub fn as_closed_surface(&self) -> Result<Body> {
+        if self.is_surface() {
+            return Ok(self.clone());
+        }
+        Err(KernelError::Failed(format!("closed surface copy: {NO_KERNEL}")))
+    }
+
     /// How far a piece of a planar edge read as a line or an arc may lie from the edge's curve
     /// (mm), as its kernel gives it; 0 where it gives none (no piece is taken as on the edge past
     /// rounding).
@@ -316,6 +325,21 @@ impl Body {
             Some([lo, hi]) => Ok(cad_geom::Aabb3 { min: Vec3::from(lo), max: Vec3::from(hi) }),
             None => refused("the exact box of the body"),
         }
+    }
+
+    /// Bounds guaranteed to contain every point of `self`, paired with whether they are exact.
+    ///
+    /// # Errors
+    /// As [`Body::exact_bounds`].
+    pub fn conservative_bounds(&self) -> Result<(cad_geom::Aabb3, bool)> {
+        self.exact_bounds().map(|bb| (bb, true))
+    }
+
+    /// Identity of the bounds cell that would be measured if [`Body::conservative_bounds`] ran
+    /// now, or `None` when bounds are already available without calling the kernel.
+    #[must_use]
+    pub fn cold_bounds_key(&self) -> Option<usize> {
+        None
     }
 
     /// The box its kernel gives, to frame a view; empty (counted) where it gives none.
@@ -379,10 +403,25 @@ impl Body {
         refused("the faces of the body")
     }
 
+    /// Each face's centre on the mesh at chord `tol`, which numbers the pieces of one face.
+    ///
+    /// # Errors
+    /// The stub's refusal: no kernel meshes its faces.
+    pub fn mesh_face_centres(&self, _tol: f64) -> Result<Vec<Vec3>> {
+        refused("the centres of the faces' meshes")
+    }
+
     /// The face nearest `p` and how far it is; none (counted) in the stub build.
     #[must_use]
     pub fn nearest_face(&self, _p: Vec3) -> Option<(f64, usize)> {
         unanswered("Body::nearest_face", None)
+    }
+
+    /// [`Body::nearest_face`]'s distance for each of `points`: infinite (counted) in the stub
+    /// build, as the solidcore build's where none is answered.
+    #[must_use]
+    pub fn nearest_distances(&self, points: &[Vec3]) -> Vec<f64> {
+        unanswered("Body::nearest_distances", vec![f64::INFINITY; points.len()])
     }
 
     /// The face's plane, when it is planar; none (counted) in the stub build.
@@ -1273,10 +1312,21 @@ impl Body {
         unanswered("Body::face_and_dist_at", None)
     }
 
+    /// Batched face picks are unavailable in the stub build.
+    #[must_use]
+    pub fn try_faces_at(&self, _points: &[Vec3], _tol: f64) -> Option<Vec<Option<usize>>> {
+        unanswered("Body::try_faces_at", None)
+    }
+
     /// Each face's box: none in the stub build.
     #[must_use]
     pub fn face_boxes(&self) -> Option<Vec<cad_geom::Aabb3>> {
         unanswered("Body::face_boxes", None)
+    }
+
+    /// No exact face boxes are available without a kernel.
+    pub fn touches_within(&self, _other: &Body, _tol: f64) -> Result<Option<bool>> {
+        unanswered("Body::touches_within", Ok(None))
     }
 
     /// Which faces' boxes lie within `tol` of `p`: none in the stub build.
@@ -1329,6 +1379,14 @@ impl Body {
     /// Always, in the stub build: it measures no face.
     pub fn face_within(&self, _p: Vec3, _reach: f64) -> Result<Option<usize>> {
         refused("the face within reach of a point")
+    }
+
+    /// Whether each of `points` has a face within `reach`.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it measures no face.
+    pub fn points_within_faces(&self, _points: &[Vec3], _reach: f64) -> Result<Vec<bool>> {
+        refused("the faces within reach of points")
     }
 
     /// The direction from edge `edge` into face `face`.

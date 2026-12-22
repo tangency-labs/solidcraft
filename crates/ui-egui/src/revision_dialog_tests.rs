@@ -62,7 +62,7 @@ fn add_revision_adds_the_row_and_remembers_drawn() {
 }
 
 /// Revision Table on Drawing Parts puts the drawing's revision table on the sheet shown, at its
-/// bottom left, in one click; Esc closes Add Drawing Revision with nothing added.
+/// bottom left, with its first row, in one click; Esc closes Add Drawing Revision with nothing added.
 #[test]
 fn revision_table_goes_on_the_sheet_and_esc_closes_the_window() {
     let mut h = drawing();
@@ -77,7 +77,68 @@ fn revision_table_goes_on_the_sheet_and_esc_closes_the_window() {
     h.step(&json!({"key": "Escape"})).unwrap();
     h.frames(2);
     assert!(h.app.revision_dialog.is_none(), "Esc closes the window");
-    assert_eq!(rows(&mut h).as_array().map(Vec::len), Some(0));
+    assert_eq!(rows(&mut h).as_array().map(Vec::len), Some(1), "the table's first row, and none from the window");
+}
+
+/// A date typed as the region writes dates is read back in that region's order, whatever separates
+/// its numbers; text that isn't a date, or a day the month hasn't, reads as none.
+#[test]
+fn a_typed_date_is_read_in_the_regions_order() {
+    for locale in ["en-AU", "en-US", "de-DE", "ja-JP", "hu-HU", "sv-SE", "nl-NL"] {
+        assert_eq!(date_from(Some(locale), &date_for(Some(locale), DAY)), Some(DAY), "{locale}");
+    }
+    assert_eq!(date_from(Some("en-AU"), "2-12-2026"), Some(DAY));
+    assert_eq!(date_from(Some("en-US"), "12/2/2026"), Some(DAY));
+    assert_eq!(date_from(None, "2026-12-02"), Some(DAY));
+    for text in ["", "today", "31/02/2026", "02/13/2026", "1/2"] {
+        assert_eq!(date_from(Some("en-AU"), text), None, "{text}");
+    }
+}
+
+/// With the Date's calendar open, Esc closes the calendar and leaves the window and what was typed in
+/// it; a second Esc closes the window. A date typed while the calendar is open moves it to that month.
+#[test]
+fn esc_closes_the_calendar_first_and_a_typed_date_moves_its_month() {
+    let mut h = drawing();
+    open_on(&mut h.app, DAY);
+    h.frames(3);
+    let at = crate::scenario::handles("").into_iter().find(|(name, _)| name.contains("Date")).map(|(_, at)| at).expect("the Date field");
+    h.step(&json!({"click": [at.x, at.y]})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::handle_at("calendar:revision_date:day:31").is_some(), "open on December 2026");
+    let locale = solidcraft_ui_text::system_locale();
+    if let Some(w) = h.app.revision_dialog.as_mut() {
+        w.date = date_for(locale.as_deref(), Date { year: 2027, month: 2, day: 14 });
+    }
+    h.frames(3);
+    assert!(crate::scenario::handle_at("calendar:revision_date:day:28").is_some(), "now on February 2027");
+    assert!(crate::scenario::handle_at("calendar:revision_date:day:29").is_none(), "February 2027 has 28 days");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(3);
+    assert!(crate::scenario::handle_at("calendar:revision_date:day:28").is_none(), "Esc closes the calendar");
+    assert!(h.app.revision_dialog.is_some(), "and leaves the window open");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(3);
+    assert!(h.app.revision_dialog.is_none(), "a second Esc closes the window");
+}
+
+/// The window's Date opens a calendar on the month of the date it reads: a day picked there is
+/// written as the region writes dates, and the window stays open with it.
+#[test]
+fn the_windows_date_is_picked_from_a_calendar() {
+    let mut h = drawing();
+    open_on(&mut h.app, DAY);
+    h.frames(3);
+    let field = crate::scenario::handles("").into_iter().find(|(name, _)| name.contains("Date")).map(|(_, at)| at);
+    let at = field.expect("the Date field's handle");
+    h.step(&json!({"click": [at.x, at.y]})).unwrap();
+    h.frames(3);
+    let day = crate::scenario::handle_at("calendar:revision_date:day:24").expect("the calendar is open on December 2026");
+    h.step(&json!({"click": [day.x, day.y]})).unwrap();
+    h.frames(3);
+    let want = date_for(solidcraft_ui_text::system_locale().as_deref(), Date { year: 2026, month: 12, day: 24 });
+    assert_eq!(h.app.revision_dialog.as_ref().map(|w| w.date.clone()), Some(want));
+    assert!(crate::scenario::handle_at("calendar:revision_date:day:24").is_none(), "the pick closes the calendar");
 }
 
 /// The window belongs to the drawing it was opened on: while another design or drawing is shown it

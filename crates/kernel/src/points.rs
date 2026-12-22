@@ -194,6 +194,21 @@ pub fn flush_contact_points(target: &Body, tool: &Body) -> Option<Vec<[f64; 3]>>
     }
 }
 
+/// Whether `a` and `b` touch along a tangent generator line on analytic faces (parallel cylinders,
+/// or a cylinder and a plane) within `tol`; `None` where either record doesn't convert or the
+/// kernel fails, and in the stub build.
+pub fn bodies_touch_along_line(a: &Body, b: &Body, tol: f64) -> Option<bool> {
+    match which(OpKind::Points) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.bodies_touch_along_line(a.record(), b.record(), tol),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => {
+            let _ = (a, b, tol);
+            unanswered("points::bodies_touch_along_line", None)
+        }
+    }
+}
+
 /// `direction` made unit, however short it is: only a direction that is exactly zero or not finite
 /// has none.
 #[must_use]
