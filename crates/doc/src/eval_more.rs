@@ -303,10 +303,11 @@ pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Fea
         let p = ss.plane;
         ss.plane = Plane::new(apply_point(m, p.origin), crate::apply_vector(m, p.x), crate::apply_vector(m, p.y))
             .ok_or_else(|| DocError::Invalid("the rib's sketch plane at the copy".into()))?;
-        // A mirror turns the copy's plane over: its normal points away from the mirrored normal,
-        // and the sides of an in-plane rib's wall are measured along it. A normal rib's sides lie
-        // in the plane, where the mirrored curves already carry them.
-        if !*normal && ss.plane.normal().dot(crate::apply_vector(m, p.normal())) < 0.0 {
+        // A mirror (a map of negative determinant) turns the copy's plane over: its normal points
+        // away from the mirrored normal, and the sides of an in-plane rib's wall are measured
+        // along it. A normal rib's sides lie in the plane, where the mirrored curves already
+        // carry them.
+        if !*normal && kernel::affine::linear_determinant(m) < 0.0 {
             thickness_side = match thickness_side {
                 crate::RibThicknessSide::Center => crate::RibThicknessSide::Center,
                 crate::RibThicknessSide::Side1 => crate::RibThicknessSide::Side2,
