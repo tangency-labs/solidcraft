@@ -16249,3 +16249,56 @@ fn issue_33627_pins_beside_block_union_order_and_frame_invariant() {
         failures.join("\n")
     );
 }
+
+/// #33627 / PR #33858 review: a part at tolerance 1e-7 (as many STEP files state) joined to a
+/// default-tolerance box sitting 2e-6 mm from its side must still join into one valid solid with
+/// one shell in both operand orders. Eagerly tightening the box down to 1e-7 before the first
+/// attempt leaves the 2e-6 mm gap open as two shells; retrying at the finer tolerance only on
+/// `FaceLoopsTouch` keeps ordinary joins identical to main.
+#[test]
+fn issue_33627_fine_part_and_box_2e_6_apart_join_as_one_shell() {
+    all_fixes();
+
+    let (mut fine_rec, _) = make_box([0.0, 0.0, 0.0], [60.0, 40.0, 10.0])
+        .unwrap()
+        .to_record()
+        .unwrap();
+    fine_rec.tolerance = 1e-7;
+    for edge in &mut fine_rec.edges {
+        edge.tolerance = 1e-7;
+    }
+    for vertex in &mut fine_rec.vertices {
+        vertex.tolerance = 1e-7;
+    }
+    let (fine, _) = Body::from_record(&fine_rec, true).unwrap();
+    assert!(fine.check(CheckLevel::All).unwrap().is_valid());
+
+    let gap = 2e-6;
+    let beside = make_box([60.0 + gap, 0.0, 0.0], [20.0, 40.0, 10.0]).unwrap();
+    let want_vol = (60.0 + 20.0) * 40.0 * 10.0;
+
+    for (label, a, b) in [
+        ("fine,beside", fine.copy().unwrap(), beside.copy().unwrap()),
+        ("beside,fine", beside, fine),
+    ] {
+        let joined = boolean(a, b, BooleanOp::Union)
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"))
+            .unwrap();
+        let report = joined.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: {}", report.text);
+        assert_eq!(joined.solid_count().unwrap(), 1, "{label}");
+        let (rec, _) = joined.to_record().unwrap();
+        assert_eq!(
+            rec.shells.len(),
+            1,
+            "{label}: shells = {}",
+            rec.shells.len()
+        );
+        let got_vol = joined.volume(1e-7).unwrap();
+        // The 2e-6 gap over the 40x10 contact face shifts volume by at most ~8e-4 mm^3.
+        assert!(
+            (got_vol - want_vol).abs() < 1e-2,
+            "{label}: vol {got_vol} vs {want_vol}"
+        );
+    }
+}

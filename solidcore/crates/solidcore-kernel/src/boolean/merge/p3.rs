@@ -114,6 +114,18 @@ pub struct DependencyMerge {
     constrain_mated_regions: bool,
 }
 
+impl DependencyMerge {
+    /// A fresh, unconstructed copy of this driver's configuration flags, used when a boolean
+    /// retries with tightened operand tolerances after [`crate::error::boolean::BooleanFailure::FaceLoopsTouch`].
+    pub(crate) fn fresh_copy(&self) -> Self {
+        Self {
+            engine: None,
+            carry_attributes: self.carry_attributes,
+            constrain_mated_regions: self.constrain_mated_regions,
+        }
+    }
+}
+
 /// The `SmMerge` members that `ManifoldBoolean` reads and writes. Their owner
 /// reads results (such as `ExtractSeparate`'s component arrays) through
 /// [`DependencyMerge::engine`] or takes them back with [`DependencyMerge::into_engine`].
