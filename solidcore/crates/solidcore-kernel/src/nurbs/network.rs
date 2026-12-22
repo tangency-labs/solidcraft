@@ -1372,6 +1372,7 @@ fn closest(a: &mut Track, b: &mut Track, tol: f64) -> Step<Crossing> {
         let seg = d.get(m).map_or(0, |x| x.1);
         let (sa, rb) = (a.sample_s(m), (b.sample_s(seg) + b.sample_s(seg + 1)) / 2.0);
         let c = refine(a, b, sa, rb)?;
+        let c = round_the_end(a, b, c)?;
         let gap = a.point(c.s)?.distance(b.point(c.r)?);
         if gap <= tol {
             // on a closed curve its two ends are one point: a crossing found from either is one
@@ -1407,6 +1408,37 @@ fn closest(a: &mut Track, b: &mut Track, tol: f64) -> Step<Crossing> {
         }
         _ => refuse(NetworkSurfaceRefusal::CrossTwice { a: a.id, b: b.id }),
     }
+}
+
+/// The crossing `c`, found with a closed curve's parameter held at an end ([`refine`]), looked
+/// for from that curve's other end too: the two ends are one point, and the curves may cross
+/// just round it. A ring whose start is a hair from the line crossing it has samples near the
+/// line at both its ends, and the search from the end the crossing is not beside stops at that
+/// end, within the tolerance of the line: the same crossing was read as two, and the network
+/// refused ([`NetworkSurfaceRefusal::CrossTwice`]; tangency-labs/solidcraft#35147 review). The
+/// nearer of the two is the crossing; one found at the same place stays as it is.
+fn round_the_end(a: &mut Track, b: &mut Track, mut c: Crossing) -> Step<Crossing> {
+    let held = |x: f64| x <= 0.0 || x >= 1.0;
+    let gap = |a: &mut Track, b: &mut Track, c: &Crossing| -> Step<f64> {
+        Ok(a.point(c.s)?.distance(b.point(c.r)?))
+    };
+    let apart = |x: f64, y: f64| {
+        let d = (x - y).abs();
+        d.min(1.0 - d)
+    };
+    if a.closed && held(c.s) {
+        let round = refine(a, b, 1.0 - c.s, c.r)?;
+        if apart(round.s, c.s) > BREAK_GAP && gap(a, b, &round)? < gap(a, b, &c)? {
+            c = round;
+        }
+    }
+    if b.closed && held(c.r) {
+        let round = refine(a, b, c.s, 1.0 - c.r)?;
+        if apart(round.r, c.r) > BREAK_GAP && gap(a, b, &round)? < gap(a, b, &c)? {
+            c = round;
+        }
+    }
+    Ok(c)
 }
 
 /// The closest points of `a` and `b` near `(s, r)`: Gauss–Newton on `|a(s) − b(r)|²`, the
@@ -5916,6 +5948,38 @@ mod tests {
                 area(&s, 128)
             );
             closes_round_in_u(&s);
+        }
+    }
+
+    /// tangency-labs/solidcraft#35147 review: rings whose starts are a hair apart, at the app's
+    /// tolerances. The first starts at 0°, the second `d` mm of arc round from it either way,
+    /// with a line across at 0° alone and four at 0°, 90°, 180° and 270°. The 0° line crosses
+    /// the second ring once, `d` from its start, though points at both of the ring's ends are
+    /// within the 0.01 mm of it (for `d` up to that): it was refused as crossing it twice. Each
+    /// is the cylinder r = 10, h = 20, closed round, to the fit.
+    #[test]
+    fn a_line_crossing_a_ring_a_hair_from_its_start_crosses_it_once() {
+        let app = Tolerances {
+            cross: 0.01,
+            fit: 1e-4,
+        };
+        for across in [&[0.0][..], &[0.0, 90.0, 180.0, 270.0][..]] {
+            for d in [1e-9, 1e-7, 3e-5, 9e-5, 1e-4, 6e-4, 6e-3, 1e-2, 0.1] {
+                for d in [d, -d] {
+                    let s = network_surface(
+                        &Kernel::default(),
+                        vec![ring(10.0, 0.0, 0.0, 1.0), ring(10.0, 20.0, d / 10.0, 1.0)],
+                        generators(10.0, 10.0, 20.0, across),
+                        app,
+                    )
+                    .unwrap()
+                    .unwrap_or_else(|e| panic!("{} across, {d:e}: {e:?}", across.len()));
+                    let s = s.nurb.as_ref().unwrap().clone();
+                    let off = off_frustum(&s, 10.0, 10.0, 20.0);
+                    assert!(off < 2e-4, "{} across, {d:e}: {off:e}", across.len());
+                    closes_round_in_u(&s);
+                }
+            }
         }
     }
 

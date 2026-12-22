@@ -437,6 +437,9 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
             // (a record's tolerance is twice SMLib's: the import halves it into the zone
             // tolerance the validity check holds a gap to)
             if let Some((ends, gap)) = input_gap(c, &made, tolerance / 2.0, ring)? {
+                if placed.closed {
+                    within_crossing(&c.label, gap)?;
+                }
                 inputs.push((ends, 2.0 * gap));
             }
         }
@@ -567,9 +570,10 @@ fn input_gap(c: &BoundaryCurve, made: &Body, zone: f64, ring: bool) -> Result<Op
     let smlib = made.smlib()?;
     let ends = if ring { Vec::new() } else { free_ends(&c.label, &curves)? };
     // An end ring is proved in pieces between the face's vertices on it: the seam vertex at its
-    // end lies on it, and across the seam its nearest points on the face would jump from one
-    // end of the face's parameters to the other, which no bound over a piece encloses. That
-    // holds however near the seam is to the ring's own start ([`RING_PROOF_MARGIN`]).
+    // end lies on it, and across the seam its nearest points on the face jump from one end of
+    // the face's parameters to the other. However near the cut comes to the seam, the kernel
+    // reads each piece on one side of it, so one that runs a hair past it is bounded by that
+    // hair more, not by the tube's width ([`RING_PROOF_MARGIN`]).
     let vertices: Vec<Vec3> =
         if ring { made.record().vertices.iter().map(|v| Vec3::new(v.point[0], v.point[1], v.point[2])).collect() } else { Vec::new() };
     let mut gap = 0.0_f64;
@@ -577,7 +581,7 @@ fn input_gap(c: &BoundaryCurve, made: &Body, zone: f64, ring: bool) -> Result<Op
         let mut cuts = vec![interval[0]];
         if !vertices.is_empty() {
             let eval = ExactCurve::read(curve).map_err(|e| KernelError::Failed(format!("boundary surface: {e}")))?;
-            cuts.extend(cuts_on(&eval, *interval, &vertices, RING_PROOF_MARGIN).into_iter().map(|(t, _)| t));
+            cuts.extend(cuts_on(&eval, *interval, &vertices, RING_PROOF_MARGIN, true).into_iter().map(|(t, _)| t));
         }
         cuts.push(interval[1]);
         for w in cuts.windows(2) {
@@ -727,6 +731,24 @@ fn proved_or_refused(label: &str, bound: Option<f64>) -> Result<f64> {
     bound.ok_or_else(|| unproved(label, "the surface's gap is not enclosed"))
 }
 
+/// A tube's side `label`, `gap` from the surface at most, refused by name where that is past
+/// [`CROSS_TOLERANCE`] (#35147 review). The network takes curves that miss each other by up to
+/// that, and the surface is fitted within [`FIT_TOLERANCE`] of the curves as it read them, so a
+/// larger bound says that the proof failed or that the curve was read as another one, and it
+/// is no tolerance to give an edge: a ring proved across the seam came back as 20 mm, its edge
+/// as 40 mm, and SMLib refuses to load a body with an edge tolerance over 1 mm.
+///
+/// An open network's sides are not held to it: a drawn path's lines and arcs are read as the
+/// curve through their points, which can bow from them by tenths of a millimetre, and such a
+/// surface has always been built with its sides' real distance as their tolerance
+/// (`a_path_of_an_arc_a_line_and_a_spline_is_proved_on_each`).
+fn within_crossing(label: &str, gap: f64) -> Result<()> {
+    if gap <= CROSS_TOLERANCE {
+        return Ok(());
+    }
+    Err(unproved(label, &format!("the bound found, {gap:.3} mm, is past the {CROSS_TOLERANCE} mm the curves may miss each other by")))
+}
+
 /// The refusal of a non-point side whose distance from the surface is not proved.
 fn unproved(label: &str, why: &str) -> KernelError {
     KernelError::Failed(format!("boundary surface: {label}: its distance from the surface can't be proved ({why})"))
@@ -859,7 +881,7 @@ fn face_of(s: &NurbsSurface, corners: &[Vec3], inputs: &[(Option<[Vec3; 2]>, f64
         let tolerance = side_tolerance.get(k).copied().unwrap_or(base);
         let (curve, [t0, t1]) = spline_curve(&ctrl, knots)?;
         let eval = ExactCurve::read(&curve).map_err(|e| fail(&e.to_string()))?;
-        let cuts = cuts_on(&eval, [t0, t1], corners, SIDE_CUT_MARGIN);
+        let cuts = cuts_on(&eval, [t0, t1], corners, SIDE_CUT_MARGIN, false);
         let mut breaks = vec![t0];
         breaks.extend(cuts.iter().map(|(t, _)| *t));
         breaks.push(t1);
@@ -898,8 +920,13 @@ fn face_of(s: &NurbsSurface, corners: &[Vec3], inputs: &[(Option<[Vec3; 2]>, f64
 
 /// The points of `corners` on a side's curve (within [`CROSS_TOLERANCE`]) strictly between its
 /// ends, more than `margin` of its interval from either, with their parameters, in order: each
-/// found from its nearest of 256 samples by golden-section search.
-fn cuts_on(c: &ExactCurve, [t0, t1]: [f64; 2], corners: &[Vec3], margin: f64) -> Vec<(f64, Vec3)> {
+/// found from its nearest of 256 samples by golden-section search. On a `ring` the first and
+/// last samples are one point, and rounding alone says which is the nearer to a corner beside
+/// it: the search then runs from both, since the one on the far side of the ring's start from the
+/// corner only finds that start (#35147 review: no cut was found at the seam of a tube whose
+/// second ring starts a hair from it, for about half the distances tried, and the ring was proved
+/// as one piece across the seam).
+fn cuts_on(c: &ExactCurve, [t0, t1]: [f64; 2], corners: &[Vec3], margin: f64, ring: bool) -> Vec<(f64, Vec3)> {
     const SAMPLES: usize = 256;
     let margin = (t1 - t0) * margin;
     let mut cuts: Vec<(f64, Vec3)> = corners
@@ -907,19 +934,23 @@ fn cuts_on(c: &ExactCurve, [t0, t1]: [f64; 2], corners: &[Vec3], margin: f64) ->
         .filter_map(|p| {
             let d = |t: f64| c.point(t).map_or(f64::INFINITY, |q| q.dist(*p));
             let at = |i: usize| t0 + (t1 - t0) * i as f64 / SAMPLES as f64;
-            let i = (0..=SAMPLES).min_by(|a, b| d(at(*a)).total_cmp(&d(at(*b))))?;
-            let (mut lo, mut hi) = (at(i.saturating_sub(1)), at((i + 1).min(SAMPLES)));
-            let g = 0.5 * (5f64.sqrt() - 1.0);
-            for _ in 0..80 {
-                let (x, y) = (hi - g * (hi - lo), lo + g * (hi - lo));
-                if d(x) < d(y) {
-                    hi = y;
-                } else {
-                    lo = x;
+            let nearest = |i: usize| {
+                let (mut lo, mut hi) = (at(i.saturating_sub(1)), at((i + 1).min(SAMPLES)));
+                let g = 0.5 * (5f64.sqrt() - 1.0);
+                for _ in 0..80 {
+                    let (x, y) = (hi - g * (hi - lo), lo + g * (hi - lo));
+                    if d(x) < d(y) {
+                        hi = y;
+                    } else {
+                        lo = x;
+                    }
                 }
-            }
-            let t = 0.5 * (lo + hi);
-            (t > t0 + margin && t < t1 - margin && d(t) <= CROSS_TOLERANCE).then(|| (t, c.point(t).unwrap_or(*p)))
+                let t = 0.5 * (lo + hi);
+                (t > t0 + margin && t < t1 - margin && d(t) <= CROSS_TOLERANCE).then(|| (t, c.point(t).unwrap_or(*p)))
+            };
+            let i = (0..=SAMPLES).min_by(|a, b| d(at(*a)).total_cmp(&d(at(*b))))?;
+            let other = if i == 0 { SAMPLES } else { 0 };
+            nearest(i).or_else(|| (ring && (i == 0 || i == SAMPLES)).then(|| nearest(other)).flatten())
         })
         .collect();
     cuts.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -932,12 +963,12 @@ fn cuts_on(c: &ExactCurve, [t0, t1]: [f64; 2], corners: &[Vec3], margin: f64) ->
 const SIDE_CUT_MARGIN: f64 = 1e-6;
 
 /// How near an end of a ring's curve (a fraction of its interval) the seam vertex may be and not
-/// cut the ring's proof there. A piece across the seam, however short, has no bound (#35147
-/// review: a seam about 3e-7 of the ring from its start, inside [`SIDE_CUT_MARGIN`], left an edge
-/// tolerance over 1 mm); a seam within this of the start (a few 1e-11 mm round a ring of
-/// radius 10) is the ring's start to rounding, as where the first curve across meets the ring
-/// at its start, and the proof takes the ring whole.
-const RING_PROOF_MARGIN: f64 = 1e-12;
+/// cut the ring's proof there. Nearer, the ring is proved whole, and the part of it past the seam
+/// is bounded from the seam: that adds at most this fraction of the ring's length to the bound
+/// (6e-8 mm on a ring of radius 10, against a fit of [`FIT_TOLERANCE`]). A piece cut much shorter
+/// has too few parameters between its ends for the bound's points, and had no bound (#35147
+/// review: 1e-9 mm of a ring of radius 10).
+const RING_PROOF_MARGIN: f64 = 1e-9;
 
 fn index(i: usize) -> Result<u32> {
     u32::try_from(i).map_err(|_| KernelError::TooLarge("boundary surface: too many edges".into()))
@@ -1990,6 +2021,48 @@ mod tests {
         assert!(widest(&body) <= 20.0 * FIT_TOLERANCE, "{}", widest(&body));
     }
 
+    /// Rings whose starts are a hair apart (#35147 kernel review): two circles r = 10 at z = 0
+    /// and 20, the second's start moved round from the first's by `d` mm of arc (`d / 10` rad),
+    /// `d` from 1e-9 to 1 mm (the review's seven failing offsets among them), with no lines
+    /// across, one at 0° (the seam) and four at 0°, 90°, 180° and 270°. Each is the cylinder
+    /// r = 10, h = 20 to the fit, a valid body that loads again from its record in SMLib, and
+    /// its widest edge tolerance is the fit's: a record's tolerance is twice the proved
+    /// distance, and the rings lie on the face within the fit, so twice [`FIT_TOLERANCE`], held
+    /// here to three times for what a bound is over the distance it bounds. (No cut was found at
+    /// the seam for some of the offsets, and the second ring, proved as one piece across it, came
+    /// back as its width: an edge tolerance of 40 mm. With lines across, offsets from 9e-5 to
+    /// 1e-2 were refused: the first line was read as crossing the second ring at both its ends.)
+    #[test]
+    fn rings_whose_starts_are_a_hair_apart_build_a_valid_tight_cylinder() {
+        use std::f64::consts::PI;
+        let at = |deg: f64, z: f64| Vec3::new(10.0 * deg.to_radians().det_cos(), 10.0 * deg.to_radians().det_sin(), z);
+        let offsets = [1e-9, 1e-8, 1e-7, 1e-6, 1e-5, 3e-5, 9e-5, 1e-4, 1.5e-4, 2.1e-4, 6e-4, 1e-3, 6e-3, 1e-2, 2.1e-2, 0.1, 1.0];
+        for across in [&[][..], &[0.0][..], &[0.0, 90.0, 180.0, 270.0][..]] {
+            let lines: Vec<BoundaryCurve> =
+                across.iter().enumerate().map(|(k, d)| line3(&format!("w{}", k + 1), at(*d, 0.0), at(*d, 20.0))).collect();
+            for d in offsets {
+                let ring = |z: f64, start: f64| {
+                    sketch(
+                        &format!("R{z}"),
+                        Plane::XY.offset(z),
+                        vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start, sweep: 2.0 * PI }],
+                    )
+                };
+                let case = format!("{} across, offset {d:e}", lines.len());
+                let body = boundary_surface(&[ring(0.0, 0.0), ring(20.0, d / 10.0)], &lines).unwrap_or_else(|e| panic!("{case}: {e}"));
+                let check = body.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
+                assert!(check.is_valid(), "{case}: {check}");
+                let loaded = Body::from_record(body.record().clone()).unwrap_or_else(|e| panic!("{case}: {e}"));
+                loaded.smlib().unwrap_or_else(|e| panic!("{case}: {e}"));
+                let (points, _, _) = tube_points(&body, 24);
+                for p in points {
+                    assert!((p.x.det_hypot(p.y) - 10.0).abs() < FIT_TOLERANCE, "{case}: {p:?}");
+                }
+                assert!(widest(&body) <= 3.0 * FIT_TOLERANCE, "{case}: {}", widest(&body));
+            }
+        }
+    }
+
     /// A chain of edges whose ends are distinct vertices closer than the crossing tolerance is a
     /// ring here exactly where the kernel takes it as one: whether a curve is a ring is the
     /// kernel's word ([`ops_net::NetworkSides`]), not read again from the chain's topology. The
@@ -2241,5 +2314,18 @@ mod tests {
         let e = proved_or_refused("rim", None).unwrap_err();
         assert!(e.to_string().contains("rim") && e.to_string().contains("can't be proved"), "{e}");
         assert_eq!(proved_or_refused("rim", Some(0.25)).unwrap(), 0.25);
+    }
+
+    /// A tube's side whose bound is past the crossing tolerance is refused by name (#35147
+    /// review: a ring's bound of 20 mm was written as its edges' tolerance, 40 mm); one up to it
+    /// passes.
+    #[test]
+    fn a_tubes_side_past_the_crossing_tolerance_is_refused_by_name() {
+        for past in [20.0, CROSS_TOLERANCE * (1.0 + 1e-9), f64::NAN, f64::INFINITY] {
+            let e = within_crossing("rim", past).unwrap_err();
+            assert!(e.to_string().contains("rim") && e.to_string().contains("past the 0.01 mm"), "{past}: {e}");
+        }
+        within_crossing("rim", 0.0025).unwrap();
+        within_crossing("rim", CROSS_TOLERANCE).unwrap();
     }
 }
