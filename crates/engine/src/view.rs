@@ -2234,12 +2234,14 @@ pub fn construction_points(s: &Session) -> Vec<(u64, String, Vec3)> {
 fn constructs(s: &Session) -> Vec<(u64, String, solidcraft_doc::construct::ConstructGeom)> {
     use solidcraft_doc::construct::ConstructGeom;
     let st = s.model.state();
+    // Each component's frame once: finding it reads the whole design.
+    let mut frames = std::collections::HashMap::new();
     st.construct
         .iter()
         .filter_map(|c| {
             let f = s.doc.feature(c.feature).filter(|f| !f.suppressed)?;
             // With a joint drag's shown frame, so it follows its part while that is dragged.
-            let m = s.shown_component_transform(f.component);
+            let m = *frames.entry(f.component).or_insert_with(|| s.shown_component_transform(f.component));
             if solidcraft_doc::is_identity(&m) {
                 return Some((c.feature, c.name.clone(), c.geom.clone()));
             }
