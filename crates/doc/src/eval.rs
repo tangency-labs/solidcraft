@@ -24460,7 +24460,7 @@ fn path_points_from(curves: &[PathCurve], start: Vec3) -> Result<Option<(kernel:
     // Pieces are put end to end from the end nearest `start`, whatever order they were picked
     // in (#16168); they must meet within the sketches' tolerance (projected curves are only
     // that close).
-    let tol = 1e-3;
+    let tol = kernel::PATH_JOIN;
     let ends = |p: &kernel::PointPiece| {
         let pts = kernel::piece_points(p);
         (pts.first().copied().unwrap_or_default(), pts.last().copied().unwrap_or_default())

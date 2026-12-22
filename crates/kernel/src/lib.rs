@@ -286,7 +286,7 @@ pub use solidcraft_kernel_api::{
 /// An import kept as records, its bodies and the cache of its digest, as values, in every build.
 pub use solidcraft_kernel_api::{ImportRecords, RecordBody, RecordMesh, RecordsDigest, SharedRecords};
 /// A sweep path through 3D sketch curves and its pieces, kernel-api's, in every build.
-pub use solidcraft_kernel_api::{PointPath, PointPiece};
+pub use solidcraft_kernel_api::{PATH_JOIN, PointPath, PointPiece};
 /// What an import made of the file's parts, over this build's check of them.
 pub type ImportReport = solidcraft_kernel_api::import::ImportReport<ImportChecks>;
 /// What a STEP import read, over this build's body and check of the parts.

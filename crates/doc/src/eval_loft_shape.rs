@@ -214,7 +214,7 @@ fn resolved_connector(c: usize, connector: &LoftConnector, sections: &[ShapeSect
 /// Connector `c`'s point `point` on section `s`, `sec`, as the kernel takes it: the segment the
 /// curve's point lies on, and the fraction of that segment's own parameter there (solidcore's
 /// [`kernel::loft_section_point`]).
-fn resolved(c: usize, s: usize, point: &LoftConnectorPoint, sec: &ShapeSection) -> Result<kernel::LoftPoint> {
+pub(super) fn resolved(c: usize, s: usize, point: &LoftConnectorPoint, sec: &ShapeSection) -> Result<kernel::LoftPoint> {
     let id = &point.curve;
     if !(point.at.is_finite() && (0.0..=1.0).contains(&point.at)) {
         return Err(DocError::Invalid(format!("loft connector {}'s point on section {} must be at a fraction from 0 to 1", c + 1, s + 1)));
@@ -854,12 +854,11 @@ fn space_handles(
     // A loft that does not match its sections with these connectors still shows them, as stored.
     // One without any builds all the same (blended where the exact loft cannot), so it only
     // shows no pairs.
-    let at_points: Vec<Vec<Vec3>> = kept.iter().map(|points| points.iter().map(|p| p.at).collect()).collect();
-    let shown = kernel::loft_space_shown(&secs, &joins, &at_points).unwrap_or_else(|e| {
+    let shown = kernel::loft_space_shown(&secs, &joins, &kept).unwrap_or_else(|e| {
         if !kept.is_empty() {
             problems.push(e.to_string());
         }
-        kept.into_iter().enumerate().map(|(i, points)| (Some(i), points)).collect()
+        kept.iter().cloned().enumerate().map(|(i, points)| (Some(i), points)).collect()
     });
     let connector = |stored: Option<usize>, points: Vec<kernel::SpaceLoftPoint>| LoftHandleConnector {
         stored,
@@ -871,7 +870,7 @@ fn space_handles(
         points: points.iter().zip(sections).map(|(p, s)| s.label(*p)).collect(),
     };
     let connectors = shown.into_iter().map(|(stored, points)| connector(stored.and_then(|i| places.get(i).copied()), points)).collect();
-    let proposed = at.and_then(|at| match space_proposed(sections, &secs, &joins, &at_points, at) {
+    let proposed = at.and_then(|at| match space_proposed(sections, &secs, &joins, &kept, at) {
         Ok(points) => Some(connector(None, points)),
         Err(why) => {
             problems.push(format!("a new connector: {why}"));
@@ -922,7 +921,7 @@ fn space_proposed(
     sections: &[SpaceShown],
     secs: &[kernel::SpaceLoftSection],
     joins: &[Vec<bool>],
-    connectors: &[Vec<Vec3>],
+    connectors: &[Vec<kernel::SpaceLoftPoint>],
     at: &LoftHandleAt,
 ) -> std::result::Result<Vec<kernel::SpaceLoftPoint>, String> {
     let k = at.section;
