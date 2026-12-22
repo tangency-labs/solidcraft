@@ -6152,6 +6152,48 @@ fn a_refusal_to_move_faces_keeps_its_cause() {
     assert_eq!(call_error(&refused(Why::EdgeVanishes)).words, refused(Why::EdgeVanishes).to_string());
 }
 
+/// A face SMLib's refusal names, by its index among the faces of the copy it was given, is told
+/// as a face of the body's record: the same index for a copy in the record's own order, the
+/// record face the copy's numbering gives otherwise, and none where the numbering isn't known or
+/// the face isn't the record's. The error keeps its words and its failure code.
+#[test]
+fn a_refusal_names_its_face_in_the_record_s_numbering() {
+    use crate::offset_backend::{on_face, record_face, refused_face};
+    use solidcore_ops::error::OffsetRefusal as Why;
+    use solidcraft_smlib::history::Order;
+    let refused = |face| solidcraft_smlib::Error::Refused(solidcore_ops::Error::OffsetRefused { face, why: Why::EdgeVanishes });
+    assert_eq!(refused_face(&refused(Some(4))), Some(4));
+    assert_eq!(refused_face(&refused(None)), None);
+    let diagnosed = solidcraft_smlib::Error::RefusedWithDiagnostic {
+        refusal: solidcore_ops::Error::OffsetRefused { face: Some(2), why: Why::EdgeVanishes },
+        diagnostic: "a diagnostic".into(),
+    };
+    assert_eq!(refused_face(&diagnosed), Some(2));
+    assert_eq!(refused_face(&solidcraft_smlib::Error::Refused(solidcore_ops::Error::Argument)), None);
+    // numbering: identity, mapped, unknown, past the record
+    let identity = Order::default();
+    let mapped = Order { faces: vec![5, 3, 0, 1, 2, 4], ..Order::default() };
+    assert_eq!(record_face(Some(&identity), 4, 6), Some(4));
+    assert_eq!(record_face(Some(&mapped), 0, 6), Some(5));
+    assert_eq!(record_face(Some(&mapped), 1, 6), Some(3));
+    assert_eq!(record_face(None, 1, 6), None);
+    assert_eq!(record_face(Some(&identity), 6, 6), None);
+    assert_eq!(record_face(Some(&mapped), 6, 6), None);
+    assert_eq!(record_face(Some(&Order { faces: vec![9], ..Order::default() }), 0, 6), None);
+    // the call's error names the face, in its own words and with its code
+    let code = solidcraft_kernel_api::ErrorCode { call: "draft".into(), kind: 3, operation: "offset::draft".into(), class: "refusal".into() };
+    let error = crate::failure::with_code(crate::smlib_error("SMLib draft: operation", refused(Some(1))), Some(code.clone()));
+    let words = error.to_string();
+    let named = on_face(error, Some(3));
+    let KernelError::Wrapper { error: call, .. } = &named else { panic!("{named:?}") };
+    assert_eq!(call.face, Some(3));
+    assert_eq!(named.to_string(), words);
+    assert_eq!(crate::failure::code_for(&named), Some(code));
+    // no face, and any other error, as it was
+    let plain = KernelError::Invalid("no".into());
+    assert_eq!(on_face(plain.clone(), Some(3)), plain);
+}
+
 /// #28696: a body revolved from one Bézier that leaves the axis square to it (a smooth nose)
 /// and comes back to it at a sharp tip, so its one face has a pole at each end, shelled closed.
 /// The inward offset of the profile meets the axis short of the tip (at y = 173.494068 for

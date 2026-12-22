@@ -10062,6 +10062,147 @@ fn the_tip_a_block_leaves_of_a_cone_is_measured() {
     }
 }
 
+/// A draft the kernel refuses at a face says which: the four walls of a post 10 × 10 × 50
+/// drafted 20° about its bottom meet before the top, and the kernel names the -X wall, whose
+/// edge closes to nothing. The error lists it (body, face, name, the feature that made it, its
+/// kind and why) and keeps the kernel call's failure code; nothing changes.
+#[test]
+fn a_draft_refused_at_a_face_lists_the_face_and_keeps_its_code() {
+    use solidcraft_doc::{RefusedHead, RefusedKind, RefusedWhy};
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"}));
+    let (features, volume) = (s.doc.features.len(), body_volume(&s, "Post"));
+    let draft = json!({"faces": [[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]], "angle": "20 deg", "neutral": "XY", "body": "Post"});
+    let e = s.execute("solid.draft", &draft).unwrap_err();
+    let refused = e.refused_faces().unwrap_or_else(|| panic!("no faces listed: {e}"));
+    assert_eq!(refused.body, "Post");
+    let [group] = refused.groups.as_slice() else { panic!("{refused:?}") };
+    assert_eq!(group.why, RefusedWhy::EdgeVanishes);
+    let [face] = group.faces.as_slice() else { panic!("{refused:?}") };
+    assert_eq!((face.name.as_str(), face.feature.as_deref(), face.kind), ("F1:-x", Some("Box1"), RefusedKind::Wall));
+    let RefusedHead::Draft { degrees } = refused.head else { panic!("{:?}", refused.head) };
+    assert!((degrees - 20.0).abs() < 1e-9, "{degrees}");
+    let state = s.model.state();
+    let names = solidcraft_doc::naming::face_names(state.body("Post").unwrap());
+    assert_eq!(names.get(face.face).map(String::as_str), Some("F1:-x"), "the face index is the record's");
+    assert!(e.error_code().is_some_and(|c| c.class == "refusal"), "{:?}", e.error_code());
+    assert_eq!((s.doc.features.len(), body_volume(&s, "Post")), (features, volume), "nothing changes");
+}
+
+/// The same refusal reached by redefining a built draft (`timeline.redefine`, the marker at the
+/// end, as a script or an agent edits it): the post drafted 5° builds, and redefined to 20° the
+/// error lists the -X wall with its code, as the draft's own command does (the redefine runs the
+/// constructor in the draft's place, which refuses it there); the 5° draft stays.
+#[test]
+fn a_draft_redefined_to_a_refused_angle_lists_the_face() {
+    use solidcraft_doc::RefusedWhy;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"}));
+    let faces = json!([[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]]);
+    run(&mut s, "solid.draft", json!({"faces": faces, "angle": "5 deg", "neutral": "XY", "body": "Post", "name": "Taper"}));
+    let (features, volume) = (s.doc.features.len(), body_volume(&s, "Post"));
+    let redefine =
+        json!({"feature": "Taper", "command": "solid.draft", "params": {"faces": faces, "angle": "20 deg", "neutral": "XY", "body": "Post"}});
+    let e = s.execute("timeline.redefine", &redefine).unwrap_err();
+    let refused = e.refused_faces().unwrap_or_else(|| panic!("no faces listed: {e}"));
+    let [group] = refused.groups.as_slice() else { panic!("{refused:?}") };
+    assert_eq!(group.why, RefusedWhy::EdgeVanishes);
+    let [face] = group.faces.as_slice() else { panic!("{refused:?}") };
+    assert_eq!((face.name.as_str(), face.feature.as_deref()), ("F1:-x", Some("Box1")));
+    assert!(e.error_code().is_some_and(|c| c.class == "refusal"), "{:?}", e.error_code());
+    assert_eq!((s.doc.features.len(), body_volume(&s, "Post")), (features, volume), "the 5° draft stays");
+}
+
+/// #29568 with a refusal that names its faces: with "Certify geometry" off, the live preview's
+/// fast pass refuses the post's 20° draft with its list and marks it unretried (a draft's refusal
+/// is not one the proofs can't change); the certified pass refuses it again, settled, with the
+/// same list and code.
+#[test]
+fn a_fast_preview_draft_refusal_keeps_its_faces_and_is_retried_certified() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        let mut s = Session::default();
+        assert!(!s.doc.certify_geometry);
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"}));
+        let draft = json!({"faces": [[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]], "angle": "20 deg", "neutral": "XY", "body": "Post"});
+        let cmds = vec![("solid.draft".to_string(), draft)];
+        let Err(fast) = s.preview_world_evaluated(&cmds) else { panic!("the fast preview refuses the draft") };
+        assert!(fast.is_unretried(), "{fast}");
+        let listed = fast.refused_faces().cloned().unwrap_or_else(|| panic!("no faces listed: {fast}"));
+        let mut certified = s.scratch();
+        certified.model.set_preview_certified(true);
+        let Err(again) = certified.preview_world_evaluated(&cmds) else { panic!("the certified preview refuses it too") };
+        assert!(!again.is_unretried(), "{again}");
+        assert_eq!(again.refused_faces(), Some(&listed), "the same faces, listed again");
+        assert_eq!(again.error_code(), fast.error_code());
+    });
+}
+
+/// A refused face is listed by the feature that made it under that feature's name now: the post's
+/// draft, refused once its angle parameter goes to 20°, lists the -X wall under Box1, and after
+/// Box1 is renamed Base, under Base (a rename that changes no error's words still evaluates again
+/// where a list names the renamed feature).
+#[test]
+fn a_refused_face_is_listed_under_the_new_name_of_the_feature_that_made_it() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "A", "expression": "5 deg"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"}));
+    let faces = json!([[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]]);
+    run(&mut s, "solid.draft", json!({"faces": faces, "angle": "A", "neutral": "XY", "body": "Post", "name": "Taper"}));
+    let _ = s.execute("parameters.change", &json!({"name": "A", "expression": "20 deg"}));
+    let made_by = |s: &Session| {
+        let id = s.doc.features.iter().find(|f| f.name == "Taper").map(|f| f.id).expect("the draft");
+        let listed = s.model.result(id).and_then(|r| r.refused_faces.clone()).unwrap_or_else(|| panic!("the 20° draft lists no face"));
+        listed.groups.iter().flat_map(|g| &g.faces).map(|f| f.feature.clone()).collect::<Vec<_>>()
+    };
+    let before = made_by(&s);
+    assert!(!before.is_empty() && before.iter().all(|f| f.as_deref() == Some("Box1")), "{before:?}");
+    run(&mut s, "timeline.rename", json!({"feature": "Box1", "name": "Base"}));
+    let after = made_by(&s);
+    assert!(!after.is_empty() && after.iter().all(|f| f.as_deref() == Some("Base")), "{after:?}");
+}
+
+/// A saved design keeps a refused face's list: the model cache leaves a failure that lists faces
+/// out, so opening runs that feature again (as it does a repair's), and the post's 20° draft
+/// lists the -X wall again, with the same error, where a saved failure would have come back bare.
+#[test]
+fn a_reopened_design_lists_the_faces_its_refused_draft_refused() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "A", "expression": "5 deg"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"}));
+    let faces = json!([[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]]);
+    run(&mut s, "solid.draft", json!({"faces": faces, "angle": "A", "neutral": "XY", "body": "Post", "name": "Taper"}));
+    let _ = s.execute("parameters.change", &json!({"name": "A", "expression": "20 deg"}));
+    let id = s.doc.features.iter().find(|f| f.name == "Taper").map(|f| f.id).expect("the draft");
+    let before = s.model.result(id).cloned().expect("the draft's result");
+    let listed = before.refused_faces.clone().unwrap_or_else(|| panic!("the 20° draft lists no face: {:?}", before.error));
+    assert!(!before.failure_saved(), "a failure that lists faces is not kept as a failure");
+    let saved = s.model.saved(&s.doc).expect("the design keeps a model cache");
+    let opened = solidcraft_doc::Model::adopt(&s.doc, &saved).expect("the model cache is adopted");
+    let after = opened.result(id).expect("the draft's result on opening");
+    assert_eq!(after.error, before.error, "the same error");
+    assert_eq!(after.refused_faces.as_deref(), Some(listed.as_ref()), "the same faces, listed again");
+}
+
+/// A refused face's list names the body its faces are on under that body's name now: the post's
+/// draft, refused at 20°, lists its face on Post, and after Post is renamed Column, on Column (the
+/// draft's error doesn't quote the body, so the rename evaluates again for the list).
+#[test]
+fn a_refused_face_is_listed_on_the_new_name_of_its_body() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "A", "expression": "5 deg"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"}));
+    let faces = json!([[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]]);
+    run(&mut s, "solid.draft", json!({"faces": faces, "angle": "A", "neutral": "XY", "body": "Post", "name": "Taper"}));
+    let _ = s.execute("parameters.change", &json!({"name": "A", "expression": "20 deg"}));
+    let on = |s: &Session| {
+        let id = s.doc.features.iter().find(|f| f.name == "Taper").map(|f| f.id).expect("the draft");
+        s.model.result(id).and_then(|r| r.refused_faces.as_ref().map(|l| l.body.clone())).unwrap_or_else(|| panic!("the 20° draft lists no face"))
+    };
+    assert_eq!(on(&s), "Post");
+    run(&mut s, "body.rename", json!({"body": "Post", "name": "Column"}));
+    assert_eq!(on(&s), "Column");
+}
+
 /// A wedge whose top face slopes across the axis of a Ø4.2 x 15 hole at the origin, the hole
 /// naming the wedge alone, and `Block`, another body, inside the wedge beside the entry point:
 /// from y = -1 out and up to 0.5 mm over the entry face's plane.
@@ -10551,6 +10692,53 @@ fn a_rib_reads_its_chain_however_its_curves_were_drawn_and_listed() {
         let v = rib(&three, &curves, along.clone());
         assert!((v - 1760.).abs() < 1e-3, "{curves:?}: {v}");
     }
+}
+
+/// #34691: a triangle whose sides are 40, 70 and 30 lies flat. The extrude is warned, as the
+/// sliver it makes is only what the solver's tolerance leaves, at any size and however the profile
+/// is chosen; a real triangle (40, 69, 30) and a plain rectangle give no such warning.
+#[test]
+fn extruding_a_profile_with_no_area_warns() {
+    let extrude_with = |sides: [f64; 3], profiles: Option<Value>| {
+        // The triangle is drawn near its size.
+        let k = sides[0] / 40.0;
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "sk0"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [38.0 * k, 2.0 * k], [k, 28.0 * k]], "closed": true, "ids": ["c0", "c1", "c2"]}));
+        for (id, v) in ["c0", "c1", "c2"].into_iter().zip(sides) {
+            run(&mut s, "sketch.dimension", json!({"entities": [id], "type": "length", "value": format!("{v} mm")}));
+        }
+        run(&mut s, "sketch.solve", json!({}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut p = json!({"sketch": "sk0", "distance": 10.0, "operation": "new", "body_name": "A"});
+        if let Some(profiles) = profiles {
+            p["profiles"] = profiles;
+        }
+        run(&mut s, "solid.extrude", p)
+    };
+    let extrude = |side: f64| extrude_with([40.0, side, 30.0], None);
+    let flat = extrude(70.0);
+    let warning = flat["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("next to no area"), "{flat}");
+    let real = extrude(69.0);
+    assert!(real["warning"].as_str().is_none_or(|w| !w.contains("next to no area")), "{real}");
+    // Choosing every profile by hand does not hide it; a thin strip is no flat profile.
+    // The app's own Extrude dialog sends the picked profile by its number.
+    for profiles in [json!("all"), json!([0])] {
+        let by_hand = extrude_with([40.0, 70.0, 30.0], Some(profiles));
+        assert!(by_hand["warning"].as_str().is_some_and(|w| w.contains("next to no area")), "{by_hand}");
+    }
+    // Smaller flat triangles leave a wider sliver for their size.
+    for sides in [[20.0, 35.0, 15.0], [4.0, 7.0, 3.0]] {
+        let small = extrude_with(sides, None);
+        assert!(small["warning"].as_str().is_some_and(|w| w.contains("next to no area")), "{sides:?}: {small}");
+    }
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "sk0"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [1000, 0.01]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let strip = run(&mut s, "solid.extrude", json!({"sketch": "sk0", "distance": 10.0, "operation": "new", "profiles": "all"}));
+    assert!(strip["warning"].as_str().is_none_or(|w| !w.contains("next to no area")), "{strip}");
 }
 
 /// #33607: `shell-half-sphere-0.67.1.sc` was saved by pre-fix 0.67.1 from `shell/1972` (a 10 mm
