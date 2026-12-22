@@ -961,10 +961,15 @@ const TEE_NUT: &[(&str, f64, f64, f64, &[f64])] = &[
     ("M10", 12.0, 25.5, 1.5, &[14.5]),
 ];
 
-/// A size written as a plain number (`4`, `3.5`, with or without a leading `d` or `Ø`), as the
-/// table lists it, or None.
+/// Parse an unthreaded catalogue size, including a diameter copied from a measurement.
+/// Older drawings and part configurations used the letter Ø.
+pub fn part_diameter_mm(size: &str) -> Option<f64> {
+    size.trim().trim_start_matches(['d', 'D', '⌀', 'Ø']).trim().parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+/// A size written as a plain number, as the table lists it.
 fn numbered<'a, T>(table: &'a [T], size: &str, key: impl Fn(&T) -> f64) -> Option<&'a T> {
-    let v: f64 = size.trim().trim_start_matches(['d', 'D', 'Ø']).trim().parse().ok()?;
+    let v = part_diameter_mm(size)?;
     table.iter().find(|r| (key(r) - v).abs() < 1e-9)
 }
 
@@ -1174,13 +1179,7 @@ fn canonical_size(family: &str, size: &str) -> String {
         "hex_cap_screw_inch" | "hex_nut_inch" => unified(size).and_then(|_| kernel_threads::find(size.trim()).ok()).map(|t| t.designation),
         // A size written as a plain number is the row it matches: `4.0` and `d4` are `4`.
         "wood_screw" => numbered(WOOD_SCREW, size, |r| r.1).map(|r| r.0.to_string()),
-        "parallel_pin_unhardened" => size
-            .trim()
-            .trim_start_matches(['d', 'D', 'Ø'])
-            .trim()
-            .parse::<f64>()
-            .ok()
-            .and_then(|d| ISO_PIN.iter().find(|r| r.0 == d).map(|r| format!("{}", r.0))),
+        "parallel_pin_unhardened" => part_diameter_mm(size).and_then(|d| ISO_PIN.iter().find(|r| r.0 == d).map(|r| format!("{}", r.0))),
         "bearing" => BEARINGS.iter().find(|r| r.0.eq_ignore_ascii_case(size.trim())).map(|r| r.0.to_string()),
         _ => metric_listed(size),
     };
@@ -1497,7 +1496,7 @@ fn shape(family: &str, size: &str, length: Option<f64>) -> std::result::Result<S
             Shape::SpringWasher { inner, outer, width, thickness, free_height }
         }
         "shoulder_screw" => {
-            let shoulder: f64 = size.trim_start_matches(['d', 'D', 'Ø']).trim().parse().map_err(|_| need("shoulder screw"))?;
+            let shoulder = part_diameter_mm(size).ok_or_else(|| need("shoulder screw"))?;
             let r = SHOULDER.iter().find(|r| r.shoulder == shoulder).copied().ok_or_else(|| need("ISO 7379"))?;
             Shape::Shoulder {
                 shoulder: r.shoulder,
@@ -1554,7 +1553,7 @@ fn shape(family: &str, size: &str, length: Option<f64>) -> std::result::Result<S
             Shape::Ring { d_in: d1, d_out: d2, h }
         }
         "dowel_pin_gost" => {
-            let d: f64 = size.trim_start_matches(['d', 'D', 'Ø']).trim().parse().map_err(|_| need("dowel pin"))?;
+            let d = part_diameter_mm(size).ok_or_else(|| need("dowel pin"))?;
             let Some((_, crown)) = GOST_PIN.iter().find(|r| r.0 == d).copied() else {
                 return Err(need("GOST 3128-70"));
             };
@@ -1611,14 +1610,14 @@ fn shape(family: &str, size: &str, length: Option<f64>) -> std::result::Result<S
             }
         }
         "dowel_pin" => {
-            let d: f64 = size.trim_start_matches(['d', 'D', 'Ø']).trim().parse().map_err(|_| need("dowel pin"))?;
+            let d = part_diameter_mm(size).ok_or_else(|| need("dowel pin"))?;
             let Some((_, crown)) = DOWEL.iter().find(|r| r.0 == d).copied() else {
                 return Err(need("ISO 8734"));
             };
             Shape::Rod { d, pitch: None, len: len(d * 1.6), socket: None, foot: Foot::Crowned { crown } }
         }
         "parallel_pin_unhardened" => {
-            let d: f64 = size.trim_start_matches(['d', 'D', 'Ø']).trim().parse().map_err(|_| need("parallel pin"))?;
+            let d = part_diameter_mm(size).ok_or_else(|| need("parallel pin"))?;
             let Some((_, crown)) = ISO_PIN.iter().find(|r| r.0 == d).copied() else {
                 return Err(need("ISO 2338"));
             };

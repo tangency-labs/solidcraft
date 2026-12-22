@@ -76,7 +76,7 @@ it on or off and `inspect.face_kernel_info` for the same data.
 
 **Quick measurement** (off by default; turn it on under Preferences › Interface): with edges,
 faces, sketch curves or points selected, the view's bottom right corner, above History, shows
-what they measure: an edge's length (Ø and R for a round one), a face's area and perimeter, a point's
+what they measure: an edge's length (⌀ and R for a round one), a face's area and perimeter, a point's
 position, two items' distance and angle, several edges' or faces' total. A click copies it. The Measure tool
 (I) does more. With its **Spacing of several holes** option ticked, three or more round edges or
 holes measure together: the gap between each neighbouring pair in order along the row, the span,
@@ -382,12 +382,12 @@ opens it as a Simple hole of that diameter.
 
 With **Hole Type** Counterbore and Clearance, **Screw head** sizes the counterbore for a cap
 screw: a socket head (ISO 4762) or a button head (ISO 7380-1) of the bolt's size. It fills
-**Counterbore Ø** and **Counterbore depth** with the head's diameter and height plus 0.5 mm each
+**Counterbore ⌀** and **Counterbore depth** with the head's diameter and height plus 0.5 mm each
 side and below; change either to use your own. Scripts use `head: "ISO 4762"` with `clearance`
 on `solid.hole`.
 
 With **Hole Type** Countersink and Clearance, **Screw head** offers a countersunk socket head
-(ISO 10642). It fills **Countersink Ø** with the head's diameter plus 0.5 mm each side and
+(ISO 10642). It fills **Countersink ⌀** with the head's diameter plus 0.5 mm each side and
 **Countersink angle** with 90°, so the head sits 0.5 mm below the face; change either to use your
 own. Scripts use `head: "ISO 10642"` with `clearance` on `solid.hole`: the hole type then
 defaults to countersink.
@@ -401,8 +401,8 @@ copy, as they do to a picked point. A plane the hole runs along gives no end, so
 
 A hole that comes out of the part (**Extents** All or To Object, or a depth that ends on the far
 face) can also have a seat on the far side. **Far Side** is None, Counterbore or Countersink; the
-section picture shows the seat at the bottom of the hole, with its **Far counterbore Ø** and
-**Far counterbore depth**, or **Far countersink Ø** and **Far countersink angle**. The seat is cut
+section picture shows the seat at the bottom of the hole, with its **Far counterbore ⌀** and
+**Far counterbore depth**, or **Far countersink ⌀** and **Far countersink angle**. The seat is cut
 back into the part from the face where the hole comes out of the bodies it cuts for the last time:
 through two plates with a gap, it is on the second plate's far face. Each copy of a patterned hole
 has its seat on its own far face, and a copy that misses the part is only a miss. Scripts use

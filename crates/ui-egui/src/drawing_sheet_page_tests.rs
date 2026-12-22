@@ -1869,7 +1869,7 @@ fn dimension_tool_measures_a_nested_component_hole() {
     click_paper(&mut h, 143.0, 180.0);
     click_paper(&mut h, 150.0, 192.0);
     let read = added_dimension(&mut h, &[]);
-    assert_eq!(read["text"], "Ø12.00", "{read}");
+    assert_eq!(read["text"], "⌀12.00", "{read}");
     assert!((number(&read["value"]) - 12.0).abs() < 1e-6, "{read}");
     assert_eq!(read["record"]["kind"]["radial"]["edge"]["path"], path, "{read}");
 }
@@ -1912,7 +1912,7 @@ fn dimension_tool_measures_a_nested_component_cylinder_outline() {
     let read = added_dimension(&mut h, &[]);
     assert_eq!(read["status"], "ok", "{read}");
     assert!((number(&read["value"]) - 12.0).abs() < 1e-6, "{read}");
-    assert_eq!(read["text"], "Ø12.00", "{read}");
+    assert_eq!(read["text"], "⌀12.00", "{read}");
     assert_eq!(read["record"]["kind"]["cylinder"]["face"]["path"], json!([assembly, part]), "{read}");
 }
 
@@ -2105,7 +2105,7 @@ fn dimension_tool_dimensions_a_flat_pattern() {
     assert!(matches!(picked_shapes(&h.app)[..], [Shape::Round(_)]), "{:?}", picked_shapes(&h.app));
     click_paper(&mut h, 200.0, 180.0);
     let read = added_dimension(&mut h, &before);
-    assert_eq!(read["text"], "Ø10.00", "{read}");
+    assert_eq!(read["text"], "⌀10.00", "{read}");
 }
 
 /// One round edge dimensions its size: the hole's rim, a whole circle, reads Ø12, its text where
@@ -2120,7 +2120,7 @@ fn dimension_tool_dimensions_a_holes_diameter() {
     click_paper(&mut h, 150.0, 192.0);
     let read = added_dimension(&mut h, &before);
     assert!(read["record"]["kind"]["radial"].is_object(), "{read}");
-    assert_eq!(read["text"], "Ø12.00", "{read}");
+    assert_eq!(read["text"], "⌀12.00", "{read}");
 }
 
 /// A 30×20×10 box whose front and left top edges are filleted 2 mm, so that the fillets meet at
@@ -2199,7 +2199,7 @@ fn dimension_tool_dimensions_where_a_countersink_meets_its_bore() {
     click_paper(&mut h, 135.0, 190.0);
     let read = added_dimension(&mut h, &before);
     assert!(read["record"]["kind"]["radial"].is_object(), "{read}");
-    assert_eq!(read["text"], "Ø4.50", "{read}");
+    assert_eq!(read["text"], "⌀4.50", "{read}");
 
     let before: Vec<u64> = h.app.session.drawing("drawing.inspect").unwrap().dimensions.iter().map(|d| d.id).collect();
     click_paper(&mut h, 123.409, 178.409);
@@ -2354,7 +2354,7 @@ fn dimension_tool_dimensions_a_cylinders_diameter_from_one_outline() {
     click_paper(&mut h, 100.0, 180.0);
     let read = added_dimension(&mut h, &before);
     assert!(read["record"]["kind"]["cylinder"].is_object(), "{read}");
-    assert_eq!(read["text"], "Ø12.00", "{read}");
+    assert_eq!(read["text"], "⌀12.00", "{read}");
 }
 
 /// A cone seen side on is dimensioned by its outline too: one of its outline lines, or both, gives
@@ -2517,7 +2517,7 @@ fn dimension_tool_dimensions_a_sphere_from_its_outline() {
         ("solid.sphere", json!({"radius": 10, "center": [0, 0, 0], "operation": "join", "targets": ["Rod"]})),
     ];
     for (whole_or_part, make, outline, text) in
-        [("a whole ball", &ball[..], (135.0, 180.0), "SØ20.00"), ("a dome", &dome[..], (130.0, 180.0), "SR10.00")]
+        [("a whole ball", &ball[..], (135.0, 180.0), "S⌀20.00"), ("a dome", &dome[..], (130.0, 180.0), "SR10.00")]
     {
         for place in [(100.0f32, 200.0f32), (110.0, 160.0), (140.0, 215.0)] {
             let mut h = side_on_dimensioning(make, &[outline]);
@@ -2553,7 +2553,7 @@ fn dimension_tool_dimensions_a_cylinders_diameter_from_its_two_outlines() {
     click_paper(&mut h, 100.0, 180.0);
     let read = added_dimension(&mut h, &before);
     assert!(read["record"]["kind"]["cylinder"].is_object(), "{read}");
-    assert_eq!(read["text"], "Ø12.00", "{read}");
+    assert_eq!(read["text"], "⌀12.00", "{read}");
 }
 
 /// An outline line and an edge measure nothing the drawing has a dimension for: the second pick is
@@ -2570,7 +2570,7 @@ fn dimension_tool_refuses_an_outline_and_an_edge_saying_why() {
     let status = h.app.status.as_ref().map(|(text, _, _)| text.clone()).unwrap_or_default();
     assert_eq!(status, tr!("ui.drawing_dimension_tool.measures_nothing"));
     click_paper(&mut h, 100.0, 180.0);
-    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), before + 1, "the outline alone still places its Ø");
+    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), before + 1, "the outline alone still places its ⌀");
 }
 
 /// A Ø between a cylinder's outline lines goes past one of its ends: with both picked and the

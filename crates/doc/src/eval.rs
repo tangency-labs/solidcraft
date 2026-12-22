@@ -32315,7 +32315,7 @@ fn hole_threads(
         let on_wall = |st: &ModelState, wall: Vec3, ask: &thread::ThreadAsk| {
             thread_on(st, id, wall, ask).map_err(|e| match e {
                 DocError::Invalid(why) if guessed && why == thread::NO_CYLINDER => DocError::Invalid(format!(
-                    "the hole leaves no wall to thread: no Ø{} mm cylindrical wall is left around it, as when the part is narrower than the drill there",
+                    "the hole leaves no wall to thread: no ⌀{} mm cylindrical wall is left around it, as when the part is narrower than the drill there",
                     show_mm(2.0 * drill)
                 )),
                 other => other,

@@ -5,7 +5,7 @@ use crate::tool_form::Field;
 use std::sync::Arc;
 
 use serde_json::{Value, json};
-use solidcraft_engine::{Sel, doc::Document};
+use solidcraft_engine::{Sel, cmd::part_diameter_mm, doc::Document};
 
 use crate::SolveApp;
 use crate::dialogs::Kind;
@@ -130,19 +130,9 @@ impl Resize {
             }
         }
         let size = family.sizes.iter().position(|(s, row)| match family.id.as_str() {
-            "dowel_pin" => part
-                .size
-                .trim_start_matches(['d', 'D', 'Ø'])
-                .trim()
-                .parse::<f64>()
-                .ok()
-                .is_some_and(|d| row.get("d").and_then(Value::as_f64) == Some(d)),
+            "dowel_pin" => part_diameter_mm(&part.size).is_some_and(|d| row.get("d").and_then(Value::as_f64) == Some(d)),
             "bearing" => s == part.size.trim(),
-            // Sizes that are plain numbers, read as the engine reads them: `4.0` is the row `4`.
-            "wood_screw" => {
-                let number = |x: &str| x.trim().trim_start_matches(['d', 'D', 'Ø']).trim().parse::<f64>().ok();
-                number(&part.size).is_some_and(|v| number(s) == Some(v))
-            }
+            "wood_screw" => part_diameter_mm(&part.size).is_some_and(|v| part_diameter_mm(s) == Some(v)),
             _ => s.eq_ignore_ascii_case(&part.size),
         })?;
         let modeled = part.thread.as_deref() == Some("modeled");
@@ -652,6 +642,7 @@ mod tests {
         for (family, size, canonical, length) in [
             ("dowel_pin", "D6", "6", Some(20.0)),
             ("dowel_pin", "Ø6", "6", Some(20.0)),
+            ("dowel_pin", "⌀6", "6", Some(20.0)),
             ("dowel_pin", "6.0", "6", Some(20.0)),
             ("bearing", " 608 ", "608", None),
             ("wood_screw", "4.0", "4", Some(30.0)),

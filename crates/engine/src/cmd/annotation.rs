@@ -802,7 +802,7 @@ fn link_reference(link: &solidcraft_sketch::Link) -> Option<ReferenceResult> {
     Some(ReferenceResult { kind: kind.into(), body: body.clone(), name, path: Vec::new() }).filter(|r| !r.name.is_empty())
 }
 
-/// A plane dimension's text: its measured number (mm, or degrees for an angle; Ø for a diameter,
+/// A plane dimension's text: its measured number (mm, or degrees for an angle; ⌀ for a diameter,
 /// R for a radius), then its tolerance as the view shows it.
 fn dimension_text(c: &solidcraft_sketch::Constraint, value: f64) -> String {
     use solidcraft_sketch::ConstraintKind;
@@ -810,7 +810,7 @@ fn dimension_text(c: &solidcraft_sketch::Constraint, value: f64) -> String {
     let deg = move |v: f64| if angle { v.to_degrees() } else { v };
     let number = format!("{}", (deg(value) * 1e4).round() / 1e4);
     let prefix = match c.kind {
-        ConstraintKind::Diameter { .. } => "Ø",
+        ConstraintKind::Diameter { .. } | ConstraintKind::LinearDiameter { .. } => solidcraft_doc::tolerance::DIAMETER_SIGN,
         ConstraintKind::Radius { .. } => "R",
         _ => "",
     };
