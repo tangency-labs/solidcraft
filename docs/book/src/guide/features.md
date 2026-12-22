@@ -444,15 +444,16 @@ with a flat face through the ends of the chamfers. A chamfered corner is made fo
 chamfers only, so the row is greyed out for a chamfer with two distances or an angle.
 
 To round only the edge where two faces meet, pick those two faces in **Fillet** and turn on
-**Between faces**. Pick both faces on one solid. By default Fillet rounds the
-boundaries of both faces. **Between faces** keeps only the shared edges and stops at their
+**Between faces**. Pick both faces on one solid. By default Fillet rounds eligible
+boundary edges on both faces. It skips smooth joins, so a plate with rounded outer edges
+can still have its hole rim rounded on its own. **Between faces** keeps only the shared edges and stops at their
 ends, even when a tangent edge continues beyond them. Editing the fillet shows the saved edges.
-For a variable or spline radius, pick an edge directly so you can choose the start end.
+For a variable or spline radius, turn off **Between faces** and pick an edge to set the start point.
 
 For example, on a 40 × 30 × 10 mm box at the origin, the top and front faces share a 40 mm edge.
 
 ```json
-{"command":"solid.fillet","params":{"faces":[[20,15,10],[20,0,5]],"between_faces":true,"radius":2}}
+{"command":"solid.fillet","params":{"between_faces":[[20,15,10],[20,0,5]],"radius":2}}
 ```
 
 If a straight chamfer separates the two flat faces, the same picks replace that bevel
@@ -462,7 +463,7 @@ of the same size, bevel the top front edge first and then round between the same
 ```json
 [
   {"command":"solid.chamfer","params":{"edges":[[20,0,10]],"distance":1}},
-  {"command":"solid.fillet","params":{"faces":[[20,15,10],[20,0,5]],"between_faces":true,"radius":2}}
+  {"command":"solid.fillet","params":{"between_faces":[[20,15,10],[20,0,5]],"radius":2}}
 ]
 ```
 

@@ -3604,6 +3604,9 @@ fn plugin_dialog_reopen_remembers_dragged_window_position() {
     h.app.plugin_menu.listed = vec![listed("gears", vec![entry("spur", "edit", json!([])), entry("hex", "edit", json!([]))])];
     h.app.plugin_menu.loaded = true;
     open_entry(&mut h.app, 0, 0);
+    // No preview: its answer (a refusal, the test's package has no folder) puts a status row over
+    // the fields on whichever frame it lands, on a loaded machine under the click on Cancel.
+    h.app.plugin_menu.dialogs.last_mut().unwrap().preview = false;
     h.frames(4);
     let dialog = h.app.plugin_menu.dialog().unwrap();
     let (first_serial, first_id) = (dialog.id, dialog_window_id(dialog, true));

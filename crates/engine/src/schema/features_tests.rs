@@ -1157,6 +1157,7 @@ fn fillet_replies_match_its_output_schema() {
         assert!(r.get("param_warnings").is_none(), "{p}: {r}");
         r
     };
+    run(json!({"between_faces":[[5,15,10],[20,0,5]],"radius":2}));
     let boss = json!([[20, 10, 10], [25, 15, 10], [20, 20, 10], [15, 15, 10]]);
     run(
         json!({"edges": boss, "radius": 1, "turn": "mitre", "type": "constant", "fit": "exact", "corner": "rolling", "tangent_chain": true, "body": "B", "name": "Round"}),
