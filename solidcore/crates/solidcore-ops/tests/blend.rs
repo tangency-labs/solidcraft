@@ -31275,6 +31275,104 @@ fn a_concave_round_that_would_fill_a_hole_in_its_band_is_refused() {
     );
 }
 
+/// #36692: chord-length and curvature-continuous rounds of the step's foot of [`stepped_block`]
+/// over a boss, or over a blind hole, inside their band are refused as the constant round of the
+/// same width is (the two tests above), naming what would be lost, and leave the body as it was.
+/// Both dropped the boss and filled the hole with no error. The chord is the constant round's of
+/// radius 3 at a square corner, `3 sqrt(2)`; the curvature-continuous round has its rails.
+#[test]
+fn chord_and_curvature_rounds_that_would_lose_a_boss_or_a_hole_are_refused() {
+    all_fixes();
+    let at = [20.0, 12.0, 20.0];
+    for (kind, size) in [
+        (Blend::Chord, 3.0 * 2.0_f64.sqrt()),
+        (Blend::Curvature, 3.0),
+        (Blend::Round, 3.0),
+    ] {
+        for (what, from, height, op) in [
+            (
+                blend::BandFeatureKind::Boss,
+                20.0,
+                2.0,
+                solidcore_ops::BooleanOp::Union,
+            ),
+            (
+                blend::BandFeatureKind::Hole,
+                18.0,
+                5.0,
+                solidcore_ops::BooleanOp::Subtract,
+            ),
+        ] {
+            let b = solidcore_ops::boolean::boolean(
+                stepped_block(),
+                make_cylinder([20.0, 12.0, from], 0.5, height).unwrap(),
+                op,
+            )
+            .unwrap()
+            .unwrap();
+            let before = volume(&b);
+            let foot = edge_at(&b, [5.0, 10.0, 20.0]);
+            match blend(&b, kind, &[foot], &[size], &[], Corners::Filled) {
+                Err(Error::BandFeatureLost { kind: k, at: p }) => {
+                    assert_eq!(k, what, "{kind:?}");
+                    let d = (0..3).map(|i| (p[i] - at[i]).powi(2)).sum::<f64>().sqrt();
+                    assert!(d < 1e-6, "{kind:?} {what:?}: {p:?}");
+                }
+                other => panic!("{kind:?} {what:?}: {other:?}"),
+            }
+            assert_eq!(volume(&b).to_bits(), before.to_bits(), "{kind:?} {what:?}");
+        }
+    }
+}
+
+/// #36692: a boss and a hole clear of the band are left to the chord-length and
+/// curvature-continuous rounds as before: the step's foot of [`stepped_block`] (40 long, its
+/// band 3 wide, out to y 13) with a boss or a blind hole of radius 0.5 at y 13.6 takes the
+/// round's whole fill, `(1 - pi/4) 9 * 40`, whichever the section (the curvature-continuous
+/// one's area is the circle's). So does a boss lower than the round all over it (0.25 high at y
+/// 11, where the circle is at least `3 - sqrt(6.75)` = 0.402 high), less its volume: it is inside the fill, not lost.
+#[test]
+fn chord_and_curvature_rounds_keep_what_they_do_not_lose() {
+    all_fixes();
+    let fill = (1.0 - PI / 4.0) * 9.0 * 40.0;
+    for (kind, size) in [
+        (Blend::Chord, 3.0 * 2.0_f64.sqrt()),
+        (Blend::Curvature, 3.0),
+    ] {
+        for (y, from, height, op, inside) in [
+            (13.6, 20.0, 2.0, solidcore_ops::BooleanOp::Union, 0.0),
+            (13.6, 18.0, 5.0, solidcore_ops::BooleanOp::Subtract, 0.0),
+            (
+                11.0,
+                20.0,
+                0.25,
+                solidcore_ops::BooleanOp::Union,
+                PI * 0.25 * 0.25,
+            ),
+        ] {
+            let what = format!("{kind:?}, y {y}, from {from}");
+            let b = solidcore_ops::boolean::boolean(
+                stepped_block(),
+                make_cylinder([20.0, y, from], 0.5, height).unwrap(),
+                op,
+            )
+            .unwrap()
+            .unwrap();
+            let before = volume(&b);
+            let foot = edge_at(&b, [5.0, 10.0, 20.0]);
+            blend(&b, kind, &[foot], &[size], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+            let added = volume(&b) - before;
+            assert!(
+                (added - (fill - inside)).abs() < 1e-6,
+                "{what}: {added} for {}",
+                fill - inside
+            );
+        }
+    }
+}
+
 /// A radial hole drilled into a cylinder's side inside its top rim's round band (#33618's
 /// body before its draft): a cylinder of radius 20 and height 60 with a hole of radius 0.5
 /// along x from (10, 0, 59) out through the side, the top rim rounded 2 (its band on the side
