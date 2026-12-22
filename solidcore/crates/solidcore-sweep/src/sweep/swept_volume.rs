@@ -127,6 +127,9 @@ pub enum Refusal {
     PathCorner,
     /// A motion that turns further than the most intervals it is cut into can follow.
     TurnsTooMuch,
+    /// A section, its motion or its plane so far from the origin that rounding hides what is no
+    /// smaller than the tolerance.
+    FarFromOrigin,
     /// The caller's stop, asked while the region a section sweeps is built.
     Cancelled,
     /// The region a section sweeps takes more work to build and show right than is done for one.
@@ -173,6 +176,9 @@ impl Refusal {
             }
             Refusal::TurnsTooMuch => {
                 "swept volume: the motion turns further than is followed yet (some 170 turns)"
+            }
+            Refusal::FarFromOrigin => {
+                "swept volume: the section or its motion is too far from the origin for its numbers to hold the tolerance"
             }
             Refusal::Cancelled => "swept volume: stopped by the caller",
             Refusal::TooMuchWork => {

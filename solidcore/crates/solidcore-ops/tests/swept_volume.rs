@@ -2154,7 +2154,7 @@ fn a_bar_turned_very_close_to_its_axis_is_built_or_refused_by_name() {
     }
 }
 
-/// A motion of two hundred turns, cancelled while its region is built, stops soon after.
+/// A motion of a hundred and fifty turns, cancelled while its region is built, stops soon after.
 #[test]
 fn a_motion_of_many_turns_is_cancelled_part_way() {
     use solidcore_ops::cancel::{within, CancelToken};
@@ -2164,7 +2164,7 @@ fn a_motion_of_many_turns_is_cancelled_part_way() {
             Motion::Turn {
                 point: [0.0; 3],
                 axis: [0.0, 0.0, 1.0],
-                angle: 200.0 * TAU,
+                angle: 150.0 * TAU,
             },
             Motion::Slide {
                 by: [30.0, 0.0, 0.0],
@@ -2277,6 +2277,69 @@ fn a_key_carried_along_an_arc_is_turned_about_its_centre() {
         4.0 * area,
         2.0 * area + 4.0 * perimeter,
     );
+}
+
+/// A block wholly ahead of its frame and to one side of it, carried along the same spline: where
+/// the path's bend changes hand, all of a side runs along itself at once and bounds what is
+/// swept. And an L along a hairpin, whose way back just touches its way out along a line where it
+/// started. Each volume is three times the area swept, counted apart from the kernel: along
+/// 20 000 lines aslant, the union of what the hulls of 8000 pairs of neighbouring places of the
+/// tool's convex parts cut from each, good to some 2e-5 of the area.
+#[test]
+fn tools_off_their_frame_are_carried_along_splines() {
+    let prism = |corners: &[[f64; 2]]| {
+        let n = corners.len();
+        let side = |i: usize| {
+            let ([a, b], [c, d]) = (corners[i], corners[(i + 1) % n]);
+            Curve::Line {
+                start: [a, b, -1.0],
+                end: [c, d, -1.0],
+            }
+        };
+        let sides: Vec<Curve> = (0..n).map(side).collect();
+        extrude(
+            &sides,
+            [0.0, 0.0, 1.0],
+            3.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    let block = prism(&[[4.0, 3.0], [6.0, 3.0], [6.0, 4.0], [4.0, 4.0]]);
+    let ell = prism(&[
+        [0.0, 0.0],
+        [3.0, 0.0],
+        [3.0, 1.0],
+        [1.0, 1.0],
+        [1.0, 2.5],
+        [0.0, 2.5],
+    ]);
+    for (name, tool, points, swept_area) in [
+        (
+            "a block off its frame along a spline",
+            block,
+            [[0.0, 0.0], [10.0, 0.0], [20.0, 20.0], [30.0, 20.0]],
+            54.601_546,
+        ),
+        (
+            "an L along a hairpin",
+            ell,
+            [[0.0, 0.0], [14.0, 0.0], [14.0, 5.0], [0.0, 5.0]],
+            60.637_167,
+        ),
+    ] {
+        let path = Curve::Nurbs {
+            degree: 3,
+            points: points.iter().map(|p| [p[0], p[1], 0.0, 1.0]).collect(),
+            knots: vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        };
+        let swept = swept_volume_framed(&tool, &path, [0.0, 0.0, 1.0]).unwrap();
+        let v = swept.volume(1e-10).unwrap();
+        assert!((v / (3.0 * swept_area) - 1.0).abs() <= 1e-6, "{name}: {v}");
+        swept.check_solid().unwrap();
+    }
 }
 
 /// A path with a corner, with a cusp or climbing out of the plane is refused as that.
