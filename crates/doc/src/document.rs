@@ -7892,6 +7892,9 @@ pub struct Document {
     /// Appearance colour per body (by body name, sRGB); it overrides the material's look.
     #[serde(default, skip_serializing_if = "crate::appearance::Appearances::is_empty")]
     pub appearances: crate::appearance::Appearances,
+    /// Separate section so an older writer can keep the marks even after removing the last finish.
+    #[serde(default, skip_serializing_if = "crate::component_color::IdentificationColors::is_empty")]
+    pub identification: crate::component_color::IdentificationColors,
     /// Bodies moved into another component than their feature's (by body name).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub body_components: std::collections::BTreeMap<String, u64>,
@@ -8520,6 +8523,7 @@ impl Document {
             plugin_screens: Default::default(),
             user_materials: Vec::new(),
             appearances: Default::default(),
+            identification: Default::default(),
             favorites: Default::default(),
             canvases: Vec::new(),
             point_clouds: Vec::new(),
@@ -8637,7 +8641,7 @@ impl Document {
         }
         remap_body_map(&mut self.plastic.assigned, pairs);
         remap_body_map(&mut self.appearances.bodies, pairs);
-        remap_body_map(&mut self.appearances.identification.bodies, pairs);
+        remap_body_map(&mut self.identification.bodies, pairs);
         remap_body_map(&mut self.body_offsets, pairs);
         remap_body_map(&mut self.body_components, pairs);
         let renames: std::collections::HashMap<&str, &str> = pairs.iter().copied().collect();
@@ -9005,6 +9009,7 @@ impl Document {
             massless_bodies,
             user_materials,
             appearances,
+            identification,
             body_components,
             body_offsets,
             browser_groups,
@@ -9037,7 +9042,7 @@ impl Document {
             || drawings.len() == other.drawings.len() && drawings.iter().zip(&other.drawings).all(|(a, b)| std::sync::Arc::ptr_eq(a, b) || a == b);
         (leave(DesignPart::Drawings) || same_drawings())
             && (leave(DesignPart::Render) || std::sync::Arc::ptr_eq(render, &other.render) || *render == other.render)
-            && (leave(DesignPart::Appearances) || *appearances == other.appearances)
+            && (leave(DesignPart::Appearances) || (*appearances == other.appearances && *identification == other.identification))
             && (leave(DesignPart::Browser)
                 || (*browser_groups == other.browser_groups && *browser_order == other.browser_order && *next_id == other.next_id))
             && *visibility == other.visibility
@@ -9160,7 +9165,7 @@ impl Document {
     /// the model and its placed world stay valid. The same whole-Document proof as
     /// [`Document::differs_only_in_render`].
     pub fn differs_only_in_appearance(&self, previous: &Document) -> bool {
-        if self.appearances == previous.appearances {
+        if self.appearances == previous.appearances && self.identification == previous.identification {
             return false;
         }
         self.same_apart_from(previous, &[DesignPart::Appearances])
@@ -9796,6 +9801,7 @@ impl Document {
             return Err(why);
         }
         let mut d = crate::format::read(s)?;
+        d.restore_identification_names();
         d.plugin_data.read_omissions(std::mem::take(&mut d.plugin_data_omissions));
         if d.features.len() > MAX_FEATURES || d.params.len() > MAX_PARAMS {
             return Err(DocError::Invalid("document too large".into()));
@@ -9851,8 +9857,9 @@ impl Document {
     pub fn to_json_checked(&self) -> Result<String> {
         let error = |why: serde_json::Error| DocError::Invalid(format!("design not saved: {why}"));
         let opaque_drawings = self.drawings.iter().any(|drawing| drawing.newer_file.is_some());
-        let compact = if self.newer_file.is_some() || self.plugin_data.save_error().is_some() {
+        let compact = if self.newer_file.is_some() || self.plugin_data.save_error().is_some() || !self.identification.bodies.is_empty() {
             let mut value = serde_json::to_value(self).map_err(error)?;
+            self.write_identification_slots(&mut value).map_err(error)?;
             crate::newer_file::restore(self, &mut value);
             self.plugin_data.write_omissions(&mut value);
             if opaque_drawings && let Some(fields) = value.as_object() {
@@ -10324,7 +10331,7 @@ impl Document {
         }
         // A deleted plane's size goes with it: a plane added later under its id is not drawn at it.
         self.plane_extents.retain(|id, _| !gone.contains(id));
-        self.appearances.identification.features.retain(|id, _| !gone.contains(id));
+        self.identification.features.retain(|id, _| !gone.contains(id));
         // Configuration columns of deleted features go with them.
         let keep: Vec<bool> = self
             .configs

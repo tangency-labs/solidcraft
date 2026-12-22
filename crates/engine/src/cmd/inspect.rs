@@ -2040,7 +2040,7 @@ fn set_identification_color(s: &mut Session, p: &Value) -> Result<Value> {
             let state = s.world_state()?;
             let body = state.body(&name).ok_or_else(|| bad(CMD, format!("no body `{name}`")))?;
             let name = body.definition_name();
-            let bodies = &mut s.doc_mut().appearances.identification.bodies;
+            let bodies = &mut s.doc_mut().identification.bodies;
             if let Some(tint) = tint {
                 bodies.insert(name.to_string(), tint);
             } else {
@@ -2051,19 +2051,19 @@ fn set_identification_color(s: &mut Session, p: &Value) -> Result<Value> {
             if !s.doc.feature(id).is_some_and(|f| f.kind.can_supply_bodies()) {
                 return Err(bad(CMD, "choose a feature that creates or changes a body"));
             }
-            let features = &mut s.doc_mut().appearances.identification.features;
+            let features = &mut s.doc_mut().identification.features;
             if let Some(color) = color {
                 features.insert(id, color);
             } else {
                 features.remove(&id);
             }
         }
-        (None, None, Some(0)) => s.doc_mut().appearances.identification.root = tint,
+        (None, None, Some(0)) => s.doc_mut().identification.root = tint,
         (None, None, Some(id)) => {
             let doc = s.doc_mut();
             let component = doc.components.iter_mut().find(|c| c.id == id).ok_or_else(|| bad(CMD, "unknown component"))?;
             component.identification_color = color;
-            let assemblies = &mut doc.appearances.identification.assemblies;
+            let assemblies = &mut doc.identification.assemblies;
             if color.is_some() {
                 assemblies.insert(id, uniform);
             } else {

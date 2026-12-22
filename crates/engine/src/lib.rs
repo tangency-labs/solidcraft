@@ -5413,7 +5413,7 @@ impl Session {
                 if self.doc.identification_body(&copy).is_none()
                     && let Some(tint) = self.doc.identification_body(&source)
                 {
-                    self.doc_mut().appearances.identification.bodies.insert(copy.clone(), tint);
+                    self.doc_mut().identification.bodies.insert(copy.clone(), tint);
                     changed = true;
                 }
                 if !self.doc.edgeless_bodies.contains(&copy) && self.doc.edgeless_bodies.contains(&source) {
@@ -8659,6 +8659,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         massless_bodies,
         user_materials,
         appearances,
+        identification,
         body_components,
         body_offsets,
         browser_groups,
@@ -8734,6 +8735,7 @@ fn same_but_features(a: &Document, b: &Document) -> bool {
         && *massless_bodies == b.massless_bodies
         && *user_materials == b.user_materials
         && *appearances == b.appearances
+        && *identification == b.identification
         && *body_components == b.body_components
         && *body_offsets == b.body_offsets
         && *browser_groups == b.browser_groups

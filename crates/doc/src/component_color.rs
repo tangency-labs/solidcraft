@@ -14,11 +14,27 @@ pub struct Tint {
     pub uniform: bool,
 }
 
+/// Which name on a feature owns the body. An older editor updates these names on rename
+/// even though it cannot update the identification section.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Output {
+    Body(usize),
+    Kept(usize),
+    Split(usize),
+    Member(String),
+}
+
+type BodySlot = (u64, Output);
+
 /// Saved choices for Component Colors. Only a modelling view reads these.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IdentificationColors {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bodies: BTreeMap<String, Tint>,
+    /// Read once on open. The writer derives fresh slots from the current pins.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    slots: BTreeMap<String, BodySlot>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub features: BTreeMap<u64, [u8; 3]>,
     /// Components whose own identification colour extends to their children, and whether
@@ -58,16 +74,79 @@ impl Document {
         )
     }
 
+    /// Record the owner only for coloured bodies, in one pass over the pinned names.
+    pub fn write_identification_slots(&self, value: &mut serde_json::Value) -> serde_json::Result<()> {
+        let colors = &self.identification.bodies;
+        if colors.is_empty() {
+            return Ok(());
+        }
+        let mut slots = BTreeMap::new();
+        for f in &self.features {
+            if let crate::FeatureKind::FrameMember { names, .. } = &f.kind {
+                for (line, name) in names {
+                    if colors.contains_key(name) {
+                        slots.insert(name, (f.id, Output::Member(line.clone())));
+                    }
+                }
+            }
+            for (names, output) in
+                [(&f.body_names, Output::Body as fn(usize) -> Output), (&f.kept_names, Output::Kept), (&f.split_names, Output::Split)]
+            {
+                for (i, name) in names.iter().enumerate() {
+                    if colors.contains_key(name) {
+                        slots.entry(name).or_insert_with(|| (f.id, output(i)));
+                    }
+                }
+            }
+        }
+        if !slots.is_empty()
+            && let Some(section) = value.get_mut("identification").and_then(serde_json::Value::as_object_mut)
+        {
+            section.insert("slots".into(), serde_json::to_value(slots)?);
+        }
+        Ok(())
+    }
+
+    /// Rebuild the map simultaneously, so renaming A to B and reusing A cannot move
+    /// the mark to the wrong body. A deleted output has no successor.
+    pub(crate) fn restore_identification_names(&mut self) {
+        let slots = std::mem::take(&mut self.identification.slots);
+        if slots.is_empty() {
+            return;
+        }
+        let features: BTreeMap<_, _> = self.features.iter().map(|f| (f.id, f)).collect();
+        let colors = std::mem::take(&mut self.identification.bodies);
+        for (old, tint) in colors {
+            let Some((id, output)) = slots.get(&old) else {
+                self.identification.bodies.insert(old, tint);
+                continue;
+            };
+            let Some(f) = features.get(id) else { continue };
+            let name = match output {
+                Output::Body(i) => f.body_names.get(*i),
+                Output::Kept(i) => f.kept_names.get(*i),
+                Output::Split(i) => f.split_names.get(*i),
+                Output::Member(line) => match &f.kind {
+                    crate::FeatureKind::FrameMember { names, .. } => names.get(line),
+                    _ => None,
+                },
+            };
+            if let Some(name) = name.filter(|n| !n.is_empty()) {
+                self.identification.bodies.insert(name.clone(), tint);
+            }
+        }
+    }
+
     pub fn identification_body(&self, name: &str) -> Option<Tint> {
-        self.appearances.identification.bodies.get(name).copied()
+        self.identification.bodies.get(name).copied()
     }
 
     pub fn identification_feature(&self, id: u64) -> Option<Tint> {
-        self.appearances.identification.features.get(&id).map(|&color| Tint { color, uniform: false })
+        self.identification.features.get(&id).map(|&color| Tint { color, uniform: false })
     }
 
     pub fn identification_component(&self, id: u64) -> Option<Tint> {
-        let colors = &self.appearances.identification;
+        let colors = &self.identification;
         if id == 0 {
             return colors.root;
         }
@@ -78,7 +157,7 @@ impl Document {
     /// The nearest explicit colour wins unless an ancestor requests a uniform colour.
     /// A component definition shares the choice across all its placements.
     pub fn identification_tint(&self, body: &ModelBody) -> Tint {
-        let colors = &self.appearances.identification;
+        let colors = &self.identification;
         let mut tint = self.identification_body(body.definition_name());
         if colors.assemblies.is_empty() && colors.root.is_none() {
             return tint.unwrap_or_else(|| Tint { color: self.component_identification_color(body.component), uniform: false });
@@ -113,7 +192,7 @@ impl Document {
     /// Follow the exact maker of each B-rep face through trims and splits. A pattern or
     /// mirror can colour its copies explicitly, otherwise they keep their source colour.
     pub fn identification_faces(&self, body: &ModelBody) -> Vec<(usize, [u8; 3])> {
-        let features = &self.appearances.identification.features;
+        let features = &self.identification.features;
         if features.is_empty() || body.body.is_mesh() || self.identification_tint(body).uniform {
             return Vec::new();
         }
@@ -129,10 +208,16 @@ impl Document {
                 let color = |name: &str| {
                     if name.contains("@F")
                         && let Ok(parsed) = crate::persistent_name::FaceName::parse(name)
-                        && let Some(id) = parsed.feature()
-                        && let Some(color) = features.get(&id.0)
                     {
-                        return Some(*color);
+                        // Walk from the outermost copy back to its seed. A split's
+                        // neighbouring faces are not part of this chain.
+                        for suffix in parsed.suffixes.iter().rev() {
+                            if let crate::persistent_name::Suffix::Copy { feature, .. } = suffix
+                                && let Some(color) = features.get(&feature.0)
+                            {
+                                return Some(*color);
+                            }
+                        }
                     }
                     features.get(&crate::persistent_name::made_by(name)?).copied()
                 };
@@ -170,6 +255,51 @@ impl Document {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_copies_inherit_the_nearest_coloured_copy_before_the_source() {
+        use cad_values::Vec3;
+
+        let mut doc = Document::default();
+        let solid = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(1., 1., 1.)).unwrap();
+        let mut body = ModelBody::new("Copy".into(), solid, 3);
+        // A copy of a copy, then a split. The neighbouring copy identifies the piece only.
+        let mut names: Vec<_> = (0..body.body.face_count()).map(|i| format!("F6:face:{i}")).collect();
+        names[0] = "F1:top@F2.1@F3.1#[F4:side@F5.1]".into();
+        body.names = crate::naming::NameCell::known(names.into());
+        let (source, inner, outer) = ([100, 100, 100], [200, 0, 0], [0, 0, 200]);
+        doc.identification.features = BTreeMap::from([(1, source), (2, inner), (3, outer), (5, [0, 200, 0])]);
+        assert_eq!(doc.identification_faces(&body), [(0, outer)]);
+        doc.identification.features.remove(&3);
+        assert_eq!(doc.identification_faces(&body), [(0, inner)]);
+        doc.identification.features.remove(&2);
+        assert_eq!(doc.identification_faces(&body), [(0, source)]);
+        doc.identification.features.remove(&1);
+        assert!(doc.identification_faces(&body).is_empty());
+    }
+
+    #[test]
+    fn refused_component_removal_keeps_its_uniform_colour() {
+        let mut doc = Document::default();
+        let source = doc.add_component(Some("Source"), 0).unwrap();
+        doc.components[0].identification_color = Some([70, 80, 90]);
+        doc.identification.assemblies.insert(source, true);
+        let sphere = crate::FeatureKind::Sphere {
+            center: crate::point_expr(cad_values::Vec3::ZERO),
+            radius: "5".into(),
+            operation: crate::Operation::NewBody,
+        };
+        let ball = doc.add_feature_in(sphere, None, source).unwrap();
+        doc.feature_mut(ball).unwrap().body_names = vec!["Ball".into()];
+        let transfer = crate::FeatureKind::BodyTransfer { bodies: vec!["Ball".into()], from: source, to: 0, transform: crate::IDENTITY };
+        let moved = doc.add_feature(transfer, None).unwrap();
+        let before = doc.to_json();
+        assert!(doc.remove_component_tree(source).is_err());
+        assert_eq!(doc.to_json(), before);
+        doc.delete_feature(moved).unwrap();
+        doc.remove_component_tree(source).unwrap();
+        assert!(!doc.identification.assemblies.contains_key(&source));
+    }
 
     #[test]
     fn old_components_default_to_stable_colors_and_overrides_round_trip() {

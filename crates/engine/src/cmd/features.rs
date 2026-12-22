@@ -1978,7 +1978,7 @@ fn carry_looks(s: &mut Session, pieces: &[(String, String)]) {
             doc.materials.insert(piece.clone(), material);
         }
         if let Some(tint) = doc.identification_body(from) {
-            doc.appearances.identification.bodies.entry(piece.clone()).or_insert(tint);
+            doc.identification.bodies.entry(piece.clone()).or_insert(tint);
         }
         if !doc.appearances.bodies.contains_key(piece)
             && let Some(look) = doc.appearances.bodies.get(from).cloned()
@@ -5239,9 +5239,9 @@ pub(super) fn copy_keeps_appearance_for(
         let same_source = previous_sources.and_then(|prev| prev.get(&copy)).is_some_and(|old| old == &source);
         if !same_source {
             if let Some(tint) = s.doc.identification_body(&source) {
-                s.doc_mut().appearances.identification.bodies.insert(copy.clone(), tint);
+                s.doc_mut().identification.bodies.insert(copy.clone(), tint);
             } else if s.doc.identification_body(&copy).is_some() {
-                s.doc_mut().appearances.identification.bodies.remove(&copy);
+                s.doc_mut().identification.bodies.remove(&copy);
             }
             let previous_look = s.doc.appearances.bodies.get(&copy).cloned();
             let next_look = s.doc.appearances.bodies.get(&source).cloned();
@@ -6654,7 +6654,7 @@ fn copies_keep_looks(s: &mut Session, reply: &Value, sources: &[String]) -> Resu
     let doc = s.doc_mut();
     for (copy, from) in pairs {
         if let Some(tint) = doc.identification_body(&from) {
-            doc.appearances.identification.bodies.entry(copy.clone()).or_insert(tint);
+            doc.identification.bodies.entry(copy.clone()).or_insert(tint);
         }
         if !doc.appearances.bodies.contains_key(&copy)
             && let Some(look) = doc.appearances.bodies.get(&from).cloned()

@@ -896,8 +896,8 @@ fn build_to(
             added.physical_override = c.physical_override;
             added.history_hidden = c.history_hidden;
         }
-        if let Some(&uniform) = source.appearances.identification.assemblies.get(old) {
-            scratch.doc_mut().appearances.identification.assemblies.insert(new, uniform);
+        if let Some(&uniform) = source.identification.assemblies.get(old) {
+            scratch.doc_mut().identification.assemblies.insert(new, uniform);
         }
         components.insert(*old, new);
         if *old != component {
@@ -1524,13 +1524,13 @@ fn build_to(
     // A cloned Endplate Connector is a type of its own: a mark another has goes to the next free one.
     solidcraft_doc::end_plate::fresh_marks(scratch.doc_mut(), &features.values().copied().collect::<Vec<_>>());
     for (old, new) in &features {
-        if let Some(&color) = source.appearances.identification.features.get(old) {
-            scratch.doc_mut().appearances.identification.features.insert(*new, color);
+        if let Some(&color) = source.identification.features.get(old) {
+            scratch.doc_mut().identification.features.insert(*new, color);
         }
     }
     for (old, new) in &bodies {
         if let Some(tint) = source.identification_body(old) {
-            scratch.doc_mut().appearances.identification.bodies.insert(new.clone(), tint);
+            scratch.doc_mut().identification.bodies.insert(new.clone(), tint);
         }
         if let Some(mat) = source.materials.get(old) {
             scratch.doc_mut().materials.insert(new.clone(), mat.clone());

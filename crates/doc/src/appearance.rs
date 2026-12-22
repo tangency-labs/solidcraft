@@ -168,9 +168,6 @@ impl ImportedLook {
 /// The design's appearances.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Appearances {
-    /// Display annotations, excluded from the product appearance chain.
-    #[serde(default, skip_serializing_if = "crate::component_color::IdentificationColors::is_empty")]
-    pub identification: crate::component_color::IdentificationColors,
     /// By body name.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub bodies: BTreeMap<String, Look>,
@@ -183,7 +180,7 @@ pub struct Appearances {
 
 impl Appearances {
     pub fn is_empty(&self) -> bool {
-        self.identification.is_empty() && self.bodies.is_empty() && self.faces.is_empty() && self.components.is_empty()
+        self.bodies.is_empty() && self.faces.is_empty() && self.components.is_empty()
     }
 
     /// Bound bulk appearance operations, including designs read from untrusted files.
