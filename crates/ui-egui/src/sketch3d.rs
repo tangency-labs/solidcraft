@@ -70,7 +70,8 @@ const LINE3D: &str = "sketch.line3d";
 /// the last point.
 const ALONG: f64 = 1.0 - 0.5e-12;
 
-/// A plane the 3D Line tool draws in: parallel to two of the X, Y and Z axes.
+/// A plane the 3D Line tool draws in: parallel to two of the active component's X, Y and Z axes
+/// ([`sketch_axes`]), the ones the axis snap follows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DrawPlane {
     Xy,
@@ -97,21 +98,24 @@ impl DrawPlane {
         }
     }
 
-    /// The two axes it is parallel to.
-    fn axes(self) -> (Vec3, Vec3) {
-        match self {
-            Self::Xy => (Vec3::X, Vec3::Y),
-            Self::Yz => (Vec3::Y, Vec3::Z),
-            Self::Zx => (Vec3::Z, Vec3::X),
-        }
+    /// The world directions of the two axes it is parallel to.
+    fn axes(self, app: &SolveApp) -> Option<(Vec3, Vec3)> {
+        let (x, y) = match self {
+            Self::Xy => ("X", "Y"),
+            Self::Yz => ("Y", "Z"),
+            Self::Zx => ("Z", "X"),
+        };
+        Some((axis_dir(app, x)?, axis_dir(app, y)?))
     }
 
     /// The one a plane with unit normal `n` is parallel to, if it is parallel to any: the kernel
     /// says whether the normal runs along the plane's own axis, either way round.
-    fn parallel_to(n: Vec3) -> Option<Self> {
-        [(Self::Xy, [0.0, 0.0, 1.0]), (Self::Yz, [1.0, 0.0, 0.0]), (Self::Zx, [0.0, 1.0, 0.0])]
+    fn parallel_to(app: &SolveApp, n: Vec3) -> Option<Self> {
+        [(Self::Xy, "Z"), (Self::Yz, "X"), (Self::Zx, "Y")]
             .into_iter()
-            .find(|(_, axis)| solidcraft_kernel::directions_aligned([n.x, n.y, n.z], *axis, ALONG, true))
+            .find(|(_, axis)| {
+                axis_dir(app, axis).is_some_and(|a| solidcraft_kernel::directions_aligned([n.x, n.y, n.z], [a.x, a.y, a.z], ALONG, true))
+            })
             .map(|(plane, _)| plane)
     }
 }
@@ -119,8 +123,8 @@ impl DrawPlane {
 /// The drawing plane of `cmd`'s tool in a sketch whose plane has the unit normal `normal`: Tab's
 /// choice, or else the one the sketch plane is parallel to. None for every tool but 3D Line, and
 /// for a tilted sketch plane until Tab is pressed: clicks then land parallel to the sketch plane.
-fn plane_choice(cmd: &str, normal: Vec3) -> Option<DrawPlane> {
-    (cmd == LINE3D).then(|| PLANE.get().or_else(|| DrawPlane::parallel_to(normal))).flatten()
+fn plane_choice(app: &SolveApp, cmd: &str, normal: Vec3) -> Option<DrawPlane> {
+    (cmd == LINE3D).then(|| PLANE.get().or_else(|| DrawPlane::parallel_to(app, normal))).flatten()
 }
 
 /// The drawing plane the 3D Line tool shows, while that tool is active in a 3D sketch.
@@ -132,7 +136,7 @@ pub(crate) fn draw_plane(app: &SolveApp) -> Option<DrawPlane> {
 fn draw_plane_of(app: &SolveApp, cmd: &str) -> Option<DrawPlane> {
     let st = crate::open_meshing::session_world(&app.session);
     let ss = app.session.active_sketch.and_then(|s| st.sketch(s)).filter(|ss| ss.sketch.view.three_d)?;
-    plane_choice(cmd, ss.plane.normal())
+    plane_choice(app, cmd, ss.plane.normal())
 }
 
 /// What the status bar says of the 3D Line tool's drawing plane.
@@ -342,8 +346,8 @@ fn tool_point(app: &SolveApp, cmd: &str, proj: &Proj, pos: Pos2) -> Option<(Vec3
     let ss = app.session.active_sketch.and_then(|s| st.sketch(s))?;
     let mut plane = ss.plane;
     plane.origin = last.unwrap_or(plane.origin);
-    if let Some(choice) = plane_choice(LINE3D, ss.plane.normal()) {
-        (plane.x, plane.y) = choice.axes();
+    if let Some(axes) = plane_choice(app, LINE3D, ss.plane.normal()).and_then(|choice| choice.axes(app)) {
+        (plane.x, plane.y) = axes;
     }
     let (o, d) = proj.ray(pos);
     plane.intersect_ray(o, d).map(|w| (w, "Plane"))

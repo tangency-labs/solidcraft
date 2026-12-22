@@ -3176,6 +3176,95 @@ fn project_to_surface_leaves_out_curves_that_miss_and_keeps_only_the_near_side()
     assert_eq!(s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.wires.len(), before);
 }
 
+/// A drum (radius 20, z 0..50) and, when `hook`, a bar standing out of its wall at z 30..35 that
+/// hangs down in front of it to z = 5, 4 thick and 6 wide. A line at z = 10, y = 40, wider than
+/// the drum, is projected onto its wall, and a pipe of 2 mm diameter (Rib) runs along what lands.
+fn line_projected_onto_a_drum(s: &mut Session, hook: bool) {
+    run(s, "sketch.create", json!({"plane": "XY"}));
+    run(s, "sketch.circle.center", json!({"center": [0, 0], "diameter": 40}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.extrude", json!({"distance": 50, "body_name": "Drum"}));
+    if hook {
+        run(s, "solid.box", json!({"corner": [-3, 18, 30], "length": 6, "width": 12, "height": 5, "operation": "join"}));
+        run(s, "solid.box", json!({"corner": [-3, 26, 5], "length": 6, "width": 4, "height": 27, "operation": "join"}));
+    }
+    let src = run(s, "sketch.create", json!({"plane": "XZ", "offset": 40}))["sketch"].as_u64().unwrap();
+    run(s, "sketch.line", json!({"points": [[-30, -10], [30, -10]], "ids": ["l0"]}));
+    run(s, "sketch.finish", json!({}));
+    let on = run(s, "sketch.create", json!({"plane": "XZ", "offset": 60}))["sketch"].as_u64().unwrap();
+    run(s, "sketch.project_to_surface", json!({"curves": [{"sketch": src, "curve": "l0"}], "face": [0, 20, 40]}));
+    run(s, "sketch.finish", json!({}));
+    run(s, "solid.pipe", json!({"path_sketch": on, "path": ["w1"], "diameter": 2, "operation": "new", "body_name": "Rib"}));
+}
+
+/// The volume of the pipe `line_projected_onto_a_drum` makes.
+fn rib(s: &mut Session) -> f64 {
+    let m = run(s, "inspect.measure", json!({}));
+    let bodies = m["bodies"].as_array().unwrap();
+    bodies.iter().find(|b| b["name"] == "Rib").unwrap_or_else(|| panic!("no Rib: {m}"))["volume_mm3"].as_f64().unwrap()
+}
+
+/// A tube of radius 1 all the way round the drum's wall, by Pappus: `pi 1^2 * 2 pi 20`.
+const RING: f64 = std::f64::consts::PI * std::f64::consts::PI * 40.0;
+
+/// Project to Surface of a line across a drum with a hook hanging in front of the wall: the hook
+/// hides the middle of the near half, and the far half lies behind the drum, so neither half of
+/// the circle is met first at its middle. That refused the line as projecting to nothing (#34822);
+/// it is kept whole instead, the closed ring 0.69.0 made of it. With no hook the same line keeps
+/// the near half alone.
+#[test]
+fn project_to_surface_past_a_hook_in_front_of_the_wall_still_lands() {
+    let mut s = Session::default();
+    line_projected_onto_a_drum(&mut s, true);
+    let got = rib(&mut s);
+    assert!((got / RING - 1.0).abs() < 1e-3, "the whole ring: {got} against {RING}");
+
+    let mut s = Session::default();
+    line_projected_onto_a_drum(&mut s, false);
+    let got = rib(&mut s);
+    assert!((got / (RING / 2.0) - 1.0).abs() < 1e-3, "the near half: {got} against {}", RING / 2.0);
+}
+
+/// `projected-ring-pipe-0.69.0.sc` was saved by SolidCraft 0.69.0 from `line_projected_onto_a_drum`
+/// without the hook. 0.69.0 kept the whole circle, so its pipe is a closed ring. The design still
+/// opens and rebuilds as that ring, though the same line projected now keeps the near half, and
+/// it stays the ring when it is changed, saved by this build and opened again. The projected curve
+/// itself is read, not only the pipe: a pipe that came out as a half ring is kept as saved on
+/// open, as a saved copy of its body after the pipe, so its volume alone does not tell.
+#[test]
+fn a_ring_projected_onto_a_drum_saved_by_0_69_0_stays_a_ring() {
+    let ring = |s: &mut Session, what: &str| {
+        let got = rib(s);
+        assert!((got / RING - 1.0).abs() < 1e-3, "{what}: {got} against {RING}");
+        let features: Vec<&str> = s.doc.features.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(features, ["Sketch1", "Extrude1", "Sketch2", "Sketch3", "Pipe1"], "{what}: no saved copy stands in for the pipe");
+        let st = s.model.state();
+        let wires = &st.sketches.iter().find(|k| k.name == "Sketch3").unwrap().sketch.wires;
+        assert_eq!(wires.len(), 1, "{what}");
+        let (a, b) = (*wires[0].pts.first().unwrap(), *wires[0].pts.last().unwrap());
+        assert!(a.dist(b) < 1e-3, "{what}: the projected curve is closed, from {a:?} to {b:?}");
+        assert!(wires[0].pts.iter().any(|p| p.y < -19.0), "{what}: it runs round behind the drum");
+    };
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/projected-ring-pipe-0.69.0.sc");
+    let mut opened = Session::default();
+    run(&mut opened, "doc.open", json!({"path": path}));
+    ring(&mut opened, "opened");
+    let said = opened.settle_recheck(true);
+    assert!(said.is_empty(), "nothing came out differently: {said:?}");
+    ring(&mut opened, "rebuilt");
+    // The drum made taller projects the line again.
+    run(&mut opened, "timeline.edit", json!({"feature": "Extrude1", "set": {"extent": {"distance": "60"}}}));
+    ring(&mut opened, "projected again");
+
+    let dir = tempfile::tempdir().unwrap();
+    let again = dir.path().join("again.sc");
+    run(&mut opened, "file.save", json!({"path": again}));
+    let mut reopened = Session::default();
+    run(&mut reopened, "doc.open", json!({"path": again}));
+    run(&mut reopened, "timeline.edit", json!({"feature": "Extrude1", "set": {"extent": {"distance": "55"}}}));
+    ring(&mut reopened, "saved by this build");
+}
+
 /// Project to Surface of a fitted spline across a sphere's top: SMLib gives its projection as a
 /// fitted curve of many knot spans, whose part across the projection is fit noise, not the zero
 /// an exact circle's is. The search for where it turns back (it never does: it stays on the

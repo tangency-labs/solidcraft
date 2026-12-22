@@ -178,10 +178,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("group: id, name (renames the folder holding features and joints)"),
     CommandSpec::new("timeline.move_to_group", "Move Features to Folder", crate::checked!("timeline.move_to_group", move_to_group))
         .icon("folder")
-        .doc_only()
         .contract(&MOVE_TO_GROUP_CONTRACT)
         .output(output_schema_for::<TimelineMovedToGroup>)
-        .params("features?: [id|name], joints?: [id|name], groups?: [ids], group?: id (omit or null to move to the timeline root)"),
+        .params("features?: [id|name], joints?: [id|name], groups?: [ids], group?: id (omit or null to move to the timeline root; features from the middle of a folder then go right after that folder, refused when a feature that worked would fail, or when an active feature would end up behind the history marker)"),
     CommandSpec::new("timeline.move_many", "Move Timeline Items", crate::checked!("timeline.move_many", move_many))
         .icon("reorder")
         .contract(&MOVE_MANY_CONTRACT)
@@ -1286,24 +1285,89 @@ fn move_to_group(s: &mut Session, p: &Value) -> Result<Value> {
     {
         return Err(bad(cmd, "a folder cannot be moved into itself or one of its descendants"));
     }
-    let mut next = (*s.doc).clone();
-    for group in &mut next.timeline_groups {
-        group.joints.retain(|joint| !joints.contains(joint));
-        group.features.retain(|feature| !features.contains(feature));
-        if Some(group.id) == target {
-            group.joints.extend(joints.iter().copied());
-            group.features.extend(features.iter().copied());
+    let regrouped = |doc: &Document| {
+        let mut next = doc.clone();
+        for group in &mut next.timeline_groups {
+            group.joints.retain(|joint| !joints.contains(joint));
+            group.features.retain(|feature| !features.contains(feature));
+            if Some(group.id) == target {
+                group.joints.extend(joints.iter().copied());
+                group.features.extend(features.iter().copied());
+            }
+        }
+        for group in &mut next.timeline_groups {
+            if groups.contains(&group.id) {
+                group.parent = target;
+            }
+        }
+        sort_group_features(&mut next);
+        next
+    };
+    let mut next = regrouped(&s.doc);
+    if target.is_none() && solidcraft_doc::non_contiguous_timeline_group(&next.features, &next.timeline_groups).is_some() {
+        // Left where they are, the features would split the folder: they go right after it (#36205).
+        s.pin_timeline_body_names();
+        next = regrouped(&s.doc);
+        let mut leaving = group_feature_ids(&s.doc, &groups);
+        leaving.extend(features.iter().copied());
+        let split = move_after_split_folders(&mut next, &leaving, cmd)?;
+        let what = format!("moving the features to after timeline folder {}", and_list(&split));
+        let (checked, _, model) = check_reorder(s, next, &[], None, false, &what, cmd)?;
+        next = checked;
+        if let Some(model) = model {
+            s.model = model;
         }
     }
-    for group in &mut next.timeline_groups {
-        if groups.contains(&group.id) {
-            group.parent = target;
-        }
-    }
-    sort_group_features(&mut next);
     require_contiguous_groups(&next, cmd)?;
     *s.doc_mut() = next;
     reply(cmd, TimelineMovedToGroup { features, joints, groups, group: target, param_warnings: Vec::new() })
+}
+
+/// Moves each feature of `leaving` (those that just left their folder for the top level) that still
+/// stands between features a folder keeps to right after that folder, in the order they had. A
+/// feature already outside the folder's run stays where it is. Every feature keeps its side of the
+/// history marker: refused when a moved one would go from before the marker to after it. Returns
+/// the names of the folders, quoted.
+fn move_after_split_folders(doc: &mut Document, leaving: &std::collections::BTreeSet<u64>, cmd: &str) -> Result<Vec<String>> {
+    let mut split = Vec::new();
+    // Each turn mends one outermost folder.
+    for _ in 0..doc.timeline_groups.len() {
+        let Some(mut id) = solidcraft_doc::non_contiguous_timeline_group(&doc.features, &doc.timeline_groups) else { break };
+        let parents: BTreeMap<ObjectId, Option<ObjectId>> = doc.timeline_groups.iter().map(|group| (group.id, group.parent)).collect();
+        for _ in 0..parents.len() {
+            let Some(parent) = parents.get(&id).copied().flatten() else { break };
+            id = parent;
+        }
+        let kept = group_feature_ids(doc, &[id]);
+        let is_kept = |feature: &Feature| kept.contains(&feature.id);
+        let (Some(first), Some(last)) = (doc.features.iter().position(is_kept), doc.features.iter().rposition(is_kept)) else { break };
+        let marker = doc.marker;
+        let Some(run) = doc.features.get_mut(first..=last) else { break };
+        // Only the features that leave may move: a folder split by any other stays refused.
+        if run.iter().any(|feature| !kept.contains(&feature.id) && !leaving.contains(&feature.id)) {
+            break;
+        }
+        let name = doc.timeline_groups.iter().find(|group| group.id == id).map_or("", |group| group.name.as_str());
+        if let Some(marker) = marker.filter(|marker| *marker <= last) {
+            let active = run.iter().take(marker.saturating_sub(first));
+            let rolled_back: Vec<String> =
+                active.filter(|feature| !kept.contains(&feature.id)).map(|feature| format!("`{}`", feature.name)).collect();
+            if !rolled_back.is_empty() {
+                let them = if rolled_back.len() == 1 { "it" } else { "them" };
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "moving {} out of timeline folder `{name}` would put {them} after the history marker, which rolls {them} back: move the history marker past the folder first",
+                        and_list(&rolled_back)
+                    ),
+                ));
+            }
+        }
+        // A stable sort: the features the folder keeps, then those that leave it.
+        run.sort_by_key(|feature| !kept.contains(&feature.id));
+        split.push(format!("`{name}`"));
+    }
+    Ok(split)
 }
 
 fn move_many(s: &mut Session, p: &Value) -> Result<Value> {
@@ -2823,6 +2887,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         keep_from_curved_level_on_the_same_face(s, &f, &mut nf);
     }
     keep_scale_thread_records(&f, &mut nf);
+    let on_its_rails = !sets_path(set, "rails_leaning") && keep_rails_leaning_for_the_same_loft(&f, &mut nf);
     if !sets_path(set, "extent.pick_clamped") {
         keep_pick_clamped_for_the_same_picks(&f, &mut nf);
     }
@@ -2958,7 +3023,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if defer && copy_sources.is_none() {
         // Evaluated with the rest of the run; its error, if any, is the batch's then.
         s.defer_edit(id);
-        return reply(cmd, TimelineEditResult { feature: id, recomputed: 0, restored: 0, failing: Vec::new(), param_warnings: Vec::new() });
+        let note = moved_onto_its_rails(s, id, on_its_rails);
+        return reply(cmd, TimelineEditResult { feature: id, recomputed: 0, restored: 0, failing: Vec::new(), note, param_warnings: Vec::new() });
     }
     s.refresh();
     // The edits of its run before it are evaluated with it: one of them failing fails the run.
@@ -2978,6 +3044,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             recomputed: s.model.last_recomputed,
             restored: s.model.last_restored,
             failing: super::newly_failing_features(s, &worked),
+            note: moved_onto_its_rails(s, id, on_its_rails),
             param_warnings: Vec::new(),
         },
     )
@@ -3157,7 +3224,7 @@ fn sets_path(set: &Value, path: &str) -> bool {
 /// it must not merge a cylinder's patches or a circular rim's arcs into a different item.
 pub(super) fn selection_item(s: &Session, value: Value) -> Result<Sel> {
     let (face, PartialPick { body, index, point }) = match read_item(value).map_err(|e| bad("select.set", e))? {
-        SelectItem::Exact(sel) => return Ok(sel),
+        SelectItem::Exact(sel) => return Ok(sel.in_edited_sketch(s)),
         SelectItem::Pick { face, pick } => (face, pick),
     };
     let state = s.world_state()?;
@@ -4228,18 +4295,31 @@ fn reorder_features(
             true
         }
     });
-    let unchanged = s.doc.features.iter().map(|feature| feature.id).eq(next.features[..insert_at]
-        .iter()
-        .chain(moving.iter())
-        .chain(next.features[insert_at..].iter())
-        .map(|feature| feature.id));
     next.features.splice(insert_at..insert_at, moving);
     sort_group_features(&mut next);
+    let (next, broken, checked) = check_reorder(s, next, &ordered, active, allow_errors, "moving the selected features there", cmd)?;
+    Ok((next, ordered, broken, checked))
+}
+
+/// `next`, the design with its features in a new order, with the history marker placed for the
+/// `moving` features (see [`place_marker`]), what the order breaks, and the model it was checked on
+/// (none when neither the order nor the history marker changed). Refused when it splits a folder
+/// or, without `allow_errors`, when it breaks a feature; `what` says in the refusal what was moved.
+fn check_reorder(
+    s: &Session,
+    mut next: Document,
+    moving: &[u64],
+    active: Option<bool>,
+    allow_errors: bool,
+    what: &str,
+    cmd: &str,
+) -> Result<(Document, Vec<(String, String)>, Option<solidcraft_doc::Model>)> {
     require_contiguous_groups(&next, cmd)?;
+    let unchanged = s.doc.features.iter().map(|feature| feature.id).eq(next.features.iter().map(|feature| feature.id));
     let marker = next.marker;
-    place_marker(s, &mut next, &ordered, active, cmd)?;
+    place_marker(s, &mut next, moving, active, cmd)?;
     if unchanged && next.marker == marker {
-        return Ok((next, ordered, Vec::new(), None));
+        return Ok((next, Vec::new(), None));
     }
     // From the session's own results: the features before the first one moved are kept, not
     // evaluated again from an empty model (#6186).
@@ -4249,15 +4329,15 @@ fn reorder_features(
     // A feature put ahead of one it uses, which the build alone may not show (#9622).
     let ahead = if unchanged { Vec::new() } else { ahead_of_what_they_use(&s.doc, &next) };
     if broken.is_empty() && !ahead.is_empty() && !allow_errors {
-        return Err(bad(cmd, ahead_refusal("moving the selected features there", &ahead)));
+        return Err(bad(cmd, ahead_refusal(what, &ahead)));
     }
     // A move the build check refuses keeps its message; `allow_errors` reports both kinds.
     if !broken.is_empty() && !allow_errors {
         let list: Vec<String> = broken.iter().map(|(name, error)| format!("{name} ({error})")).collect();
-        return Err(bad(cmd, format!("moving the selected features there breaks {}", list.join("; "))));
+        return Err(bad(cmd, format!("{what} breaks {}", list.join("; "))));
     }
     let broken = with_ahead(broken, &ahead);
-    Ok((next, ordered, broken, Some(after)))
+    Ok((next, broken, Some(after)))
 }
 
 /// The features a reorder from `before` to `after` puts ahead of features they use, each with the
@@ -4805,6 +4885,61 @@ fn keep_pick_clamped_for_the_same_picks(before: &Feature, after: &mut Feature) {
     if let FeatureKind::Extrude { extent, .. } = &mut after.kind {
         extent.pick_clamped = was.pick_clamped && extent.to == was.to && extent.from == was.from && extent.to2 == was.to2;
     }
+}
+
+/// A loft saved leaning off its three or more rails (`rails_leaning`) keeps that shape through an
+/// edit or a redefine that leaves everything its shape is made from as it was: a new name, body
+/// name or operation moves none of its walls. One that changes an input makes it on its rails.
+/// True where the mark was dropped.
+fn keep_rails_leaning_for_the_same_loft(before: &Feature, after: &mut Feature) -> bool {
+    match (&before.kind, &mut after.kind) {
+        (
+            FeatureKind::Loft {
+                sections: s0,
+                rails: r0,
+                rail_fit: f0,
+                centerline: l0,
+                connectors: c0,
+                leave: e0,
+                continuity: g0,
+                rails_leaning: true,
+                ..
+            },
+            FeatureKind::Loft { sections, rails, rail_fit, centerline, connectors, leave, continuity, rails_leaning, .. },
+        ) => {
+            *rails_leaning =
+                sections == s0 && rails == r0 && rail_fit == f0 && centerline == l0 && connectors == c0 && leave == e0 && continuity == g0;
+            !*rails_leaning
+        }
+        (
+            FeatureKind::SurfaceLoft {
+                sections: s0,
+                rails: r0,
+                rail_fit: f0,
+                connectors: c0,
+                leave: e0,
+                continuity: g0,
+                crown: w0,
+                rails_leaning: true,
+                ..
+            },
+            FeatureKind::SurfaceLoft { sections, rails, rail_fit, connectors, leave, continuity, crown, rails_leaning, .. },
+        ) => {
+            *rails_leaning = sections == s0 && rails == r0 && rail_fit == f0 && connectors == c0 && leave == e0 && continuity == g0 && crown == w0;
+            !*rails_leaning
+        }
+        _ => false,
+    }
+}
+
+/// What an edit that `dropped` that mark says of the loft `id`: its walls follow the rails now.
+/// Nothing where its rails were taken away: with fewer than three it never leant.
+fn moved_onto_its_rails(s: &Session, id: u64, dropped: bool) -> Option<String> {
+    let loft = s.doc.feature(id).filter(|_| dropped)?;
+    let (FeatureKind::Loft { rails, .. } | FeatureKind::SurfaceLoft { rails, .. }) = &loft.kind else { return None };
+    (rails.len() > 2).then(|| {
+        format!("{} was made by an older version, a little off its guide rails: it now follows them, so its shape may move slightly", loft.name)
+    })
 }
 
 /// Is `id` a pair id Frame Member `old` gave and has since taken out (below its `next_pair`, and
@@ -5772,6 +5907,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     keep_from_level_on_the_same_face(s, &old, &mut new);
     keep_from_curved_level_on_the_same_face(s, &old, &mut new);
     keep_scale_thread_records(&old, &mut new);
+    let on_its_rails = keep_rails_leaning_for_the_same_loft(&old, &mut new);
     keep_pick_clamped_for_the_same_picks(&old, &mut new);
     keep_to_snapped_face_on_the_same_pick(&old, &mut new);
     solidcraft_doc::keep_one_sided_direction(&s.model, &old, &mut new);
@@ -6128,10 +6264,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // Report the trial's rebuild, plus anything the session still had to compute itself (a kept
     // result its budget dropped); `s.model`'s own counters would only report the reuse (#5694).
-    let note = rolled_back.then(|| {
-        let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
-        format!("{name} is after the history marker, so it is not built: move the marker past it to build it")
-    });
+    let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
+    let unbuilt = rolled_back.then(|| format!("{name} is after the history marker, so it is not built: move the marker past it to build it"));
+    let moved = moved_onto_its_rails(s, id, on_its_rails);
+    let note = [unbuilt, moved].into_iter().flatten().reduce(|a, b| format!("{a}. {b}"));
     let out = TimelineRedefined {
         feature: id,
         recomputed: rebuilt + s.model.last_recomputed,

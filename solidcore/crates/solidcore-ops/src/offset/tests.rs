@@ -16681,6 +16681,87 @@ fn a_ring_that_fails_once_built_leaves_the_wall_to_the_general_move() {
     }
 }
 
+/// #32348: both sets of rounds are thinner than the wall of an open shell.
+#[test]
+fn shell_with_both_upright_and_top_rounds_thinner_than_the_wall() {
+    use solidcore::surface::procedural_blend::{exact::ExactClass, BlendRef};
+    use solidcore::surface::surface::{Surface, SurfaceKind};
+
+    all_fixes();
+    let b = make_box([0.0; 3], [60.0, 40.0, 25.0]).unwrap();
+    let uprights = [
+        [0.0, 0.0, 12.5],
+        [60.0, 0.0, 12.5],
+        [0.0, 40.0, 12.5],
+        [60.0, 40.0, 12.5],
+    ]
+    .map(|p| edge_at(&b, p));
+    blend(&b, Blend::Round, &uprights, &[4.0], &[], Corners::Filled).unwrap();
+    let top = [
+        [30.0, 0.0, 25.0],
+        [30.0, 40.0, 25.0],
+        [0.0, 20.0, 25.0],
+        [60.0, 20.0, 25.0],
+        [1.6, 0.8, 25.0],
+        [1.6, 39.2, 25.0],
+        [58.4, 0.8, 25.0],
+        [58.4, 39.2, 25.0],
+    ]
+    .map(|p| edge_at(&b, p));
+    blend(&b, Blend::Round, &top, &[2.0], &[], Corners::Filled).unwrap();
+    let o = order(&b);
+    let bottom = b.face_at(&o, [30.0, 20.0, 0.0], 1.0).unwrap().unwrap();
+    for wall in [6.0, 4.0] {
+        let (shelled, order) = b.copy_with_order(&o).unwrap();
+        shell_with(&shelled, &order, &[bottom], -wall, Contract::Closed).unwrap();
+        assert!(shelled.is_manifold_solid().unwrap());
+        let report = shelled.check(crate::CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "wall {wall}: {}", report.text);
+
+        // Five outer planes, twelve rounds, one rim, five inner planes. The three
+        // octagonal vertex rings contribute 24 vertices and 40 outer edges. The
+        // rectangular cavity adds 8 vertices and 12 edges to the same shell.
+        assert_eq!(shelled.counts().unwrap(), [23, 52, 32], "wall {wall}");
+        assert_eq!(shelled.to_record().unwrap().0.shells.len(), 1);
+        {
+            let brep = shelled.lock();
+            let surfaces = || brep.faces().iter().filter_map(|(_, f)| f.surface.as_ref());
+            let corner_rounds = surfaces()
+                .filter(|s| matches!(s.procedural_blend(), Some(BlendRef::Exact { round, .. })
+                    if round.class() == ExactClass::Circle && round.radius().to_bits() == 2.0_f64.to_bits()))
+                .count();
+            assert_eq!(corner_rounds, 4, "outer toric rounds at wall {wall}");
+            for (axis, level) in [
+                (0, wall),
+                (0, 60.0 - wall),
+                (1, wall),
+                (1, 40.0 - wall),
+                (2, 25.0 - wall),
+            ] {
+                assert!(
+                    surfaces().map(Surface::kind).any(|s| {
+                        matches!(s, SurfaceKind::Plane(p)
+                            if p.evaluate_normal().to_array()[axis].abs() > 1.0 - 1e-10
+                                && (p.position().origin().to_array()[axis] - level).abs() < 1e-8)
+                    }),
+                    "missing cavity plane at axis {axis}, coordinate {level}"
+                );
+            }
+        }
+
+        // Integrate the rounded-rectangle sections. Over the top two millimetres,
+        // the outline shrinks by the sag of the radius-2 quarter circle.
+        let outer = 57_728.0 + (1648.0 / 3.0) * PI + 4.0 * PI * PI;
+        let cavity = (60.0 - 2.0 * wall) * (40.0 - 2.0 * wall) * (25.0 - wall);
+        let want = outer - cavity;
+        let got = volume(&shelled);
+        assert!(
+            (got - want).abs() < 1e-7 * want,
+            "wall {wall}: volume {got} vs {want}"
+        );
+    }
+}
+
 /// #29848: a 60 m × 40 m × 25 m tray whose four vertical edges are rounded to 3000.01 mm
 /// and shelled inward by 3000 mm leaves 0.01 mm inner corner rounds that are 22 m tall.
 /// Re-recognising those inner cylinders through `Cone::is_nurb_surface_cylinder` must keep
@@ -19606,6 +19687,169 @@ fn local_events_names_a_frustum_top_that_closes_to_a_point() {
         assert_eq!(e.decided, Decided::Exact);
     }
     assert!(found.unclassified.is_empty(), "{found:?}");
+}
+
+/// solidcraft#35124: a 60 x 40 x 12 plate whose bottom-front edge is an exact quarter-cylinder
+/// of radius r = 3.5 (axis y = -16.5, z = 3.5), cut by a central 15 x 8 slot from the front
+/// down to h = 5.5, and shelled open at the top for walls just past h - t = r (2.008..2.012).
+/// At t = 2.008..2.0094 the inset slot floor (z = h - t) cuts the inset cylinder (R = r - t)
+/// Δy = R - sqrt(R^2 - dz^2) ≈ 2.1e-5..3.0e-5 inside y = -17.992: the extended slot walls hold
+/// 2e-5 at the front floor corners while the planar slot floor held 1e-5. When the floor is
+/// merged between the two walls, +x merged into one 4e-5 vertex while -x kept two 1e-5 vertices
+/// Δy apart, and `certified_vertex_gaps` refused the imprint.
+///
+/// Closed form (top opened, t < r):
+///   `V_outer = 60*40*12 - (1 - pi/4) r^2 * 60 - 15*8*(12 - h)`
+///   `V_inner = (60 - 2t)(40 - 2t)(12 - t) - (1 - pi/4)(r - t)^2 (60 - 2t)`
+///             `- (15 + 2t) * (8 * (12 - (h - t)) - overlap(r - t, max(0, r - (h - t))))`
+///   `overlap(ri, dz) = ri * dz - (dz * sqrt(ri^2 - dz^2) + ri^2 * asin(dz / ri)) / 2`
+///   `V = V_outer - V_inner`.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_shell_slot_floor_just_past_an_exact_round_builds_in_every_face_order() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+    all_fixes();
+
+    let (l, w, h_box, r, h) = (60.0_f64, 40.0_f64, 12.0_f64, 3.5_f64, 5.5_f64);
+    let closed_form_vol = |t: f64| -> f64 {
+        let v_outer = l * w * h_box - (1.0 - 0.25 * PI) * r * r * l - 15.0 * 8.0 * (h_box - h);
+        let li = l - 2.0 * t;
+        let wi = w - 2.0 * t;
+        let hi = h_box - t;
+        let ri = r - t;
+        let dz = (r - (h - t)).max(0.0);
+        let overlap = if dz > 0.0 {
+            let sq = (ri * ri - dz * dz).sqrt();
+            ri * dz - 0.5 * (dz * sq + ri * ri * (dz / ri).asin())
+        } else {
+            0.0
+        };
+        let v_slot_in = (15.0 + 2.0 * t) * (8.0 * (h_box - (h - t)) - overlap);
+        let v_inner = li * wi * hi - (1.0 - 0.25 * PI) * ri * ri * li - v_slot_in;
+        v_outer - v_inner
+    };
+
+    let x0 = -30.0;
+    let plate_profile = [
+        Curve::Line {
+            start: [x0, -20.0 + r, 0.0],
+            end: [x0, 20.0, 0.0],
+        },
+        Curve::Line {
+            start: [x0, 20.0, 0.0],
+            end: [x0, 20.0, h_box],
+        },
+        Curve::Line {
+            start: [x0, 20.0, h_box],
+            end: [x0, -20.0, h_box],
+        },
+        Curve::Line {
+            start: [x0, -20.0, h_box],
+            end: [x0, -20.0, r],
+        },
+        Curve::Arc {
+            center: [x0, -20.0 + r, r],
+            axis: [1.0, 0.0, 0.0],
+            reference: [0.0, -1.0, 0.0],
+            radius: r,
+            start: 0.0,
+            end: std::f64::consts::FRAC_PI_2,
+        },
+    ];
+
+    let z_box = |x0: f64, x1: f64| {
+        let prof = [
+            Curve::Line {
+                start: [x0, -24.0, h],
+                end: [x1, -24.0, h],
+            },
+            Curve::Line {
+                start: [x1, -24.0, h],
+                end: [x1, -12.0, h],
+            },
+            Curve::Line {
+                start: [x1, -12.0, h],
+                end: [x0, -12.0, h],
+            },
+            Curve::Line {
+                start: [x0, -12.0, h],
+                end: [x0, -24.0, h],
+            },
+        ];
+        extrude(&prof, [0.0, 0.0, 1.0], 7.0, 0.0, DraftCorner::Round, true).unwrap()
+    };
+    let base = extrude(
+        &plate_profile,
+        [1.0, 0.0, 0.0],
+        l,
+        0.0,
+        DraftCorner::Round,
+        true,
+    )
+    .unwrap();
+    let slotted = crate::boolean::boolean(base, z_box(-7.5, 7.5), crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+
+    // Locate the +x slot wall, -x slot wall, and slot floor on each copy, then test
+    // shelling with the floor after both walls, between them (the #35124 order), and
+    // before both walls.
+    let orders: &[(&str, [usize; 3])] = &[
+        ("walls_before_floor", [0, 1, 2]),
+        ("wall_floor_wall", [0, 2, 1]),
+        ("floor_before_walls", [2, 0, 1]),
+    ];
+
+    let walls = [2.008, 2.009, 2.0094, 2.0096, 2.012];
+    let mut failures = Vec::new();
+    for &(label, perm) in orders {
+        for &t in &walls {
+            let b = slotted.copy().unwrap();
+            let o0 = order(&b);
+            let trio = [
+                o0.faces[face(&b, &o0, |bx| {
+                    (bx.min().x - 7.5).abs() < 1e-3 && (bx.max().x - 7.5).abs() < 1e-3
+                })],
+                o0.faces[face(&b, &o0, |bx| {
+                    (bx.min().x + 7.5).abs() < 1e-3 && (bx.max().x + 7.5).abs() < 1e-3
+                })],
+                o0.faces[face(&b, &o0, |bx| {
+                    (bx.min().z - h).abs() < 1e-3 && (bx.max().z - h).abs() < 1e-3
+                })],
+            ];
+            let mut face_order: Vec<solidcore::FaceId> = b
+                .lock()
+                .face_list()
+                .iter()
+                .copied()
+                .filter(|f| !trio.contains(f))
+                .collect();
+            for &idx in &perm {
+                face_order.push(trio[idx]);
+            }
+            b.lock().set_face_list(face_order).unwrap();
+            let o = order(&b);
+            let top = face(&b, &o, |bx| {
+                (bx.min().z - h_box).abs() < 1e-3 && (bx.max().z - h_box).abs() < 1e-3
+            });
+            let want = closed_form_vol(t);
+            match shell(&b, &o, &[top], -t) {
+                Ok(()) => {
+                    let v = volume(&b);
+                    let chk = b.check(crate::CheckLevel::All).unwrap();
+                    if !b.is_manifold_solid().unwrap() || chk.failures != 0 || rel(v, want) >= 1e-6
+                    {
+                        failures.push(format!(
+                            "{label} t={t}: vol={v:.6} want={want:.6} chk={}",
+                            chk.text
+                        ));
+                    }
+                }
+                Err(e) => failures.push(format!("{label} t={t}: {e}")),
+            }
+        }
+    }
+    assert!(failures.is_empty(), "failures:\n{}", failures.join("\n"));
 }
 
 /// The capsule of [`capsule`] with its rim in three pieces: the side's seam turned `seam` degrees

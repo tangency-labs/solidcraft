@@ -1479,3 +1479,35 @@ fn a_bottom_offset_beside_a_chamfer_round_saved_by_0_69_0_opens_unchanged() {
     let got = volume(&mut opened);
     assert!((got - want).abs() < 1e-6, "{got} vs {want}");
 }
+
+/// `curvature-rounds-uneven-sheet-0.69.0.sc` was saved by SolidCraft 0.69.0: two walls 10 tall,
+/// mirror images about x = 0 with a 1 deg turn between them (x from 20 to 0 to -20), trimmed with
+/// and stitched to a flat floor, and both floor edges rounded curvature-continuously at 2 in one
+/// call. The two rounds are mirror images, but 0.69.0 let one run on past the corner: 62.9088 and
+/// 94.3794 mm2, with no error. Opened now (the blend pending files make the saved result
+/// recompute), W is said to have come out differently and is kept as saved; Undo shows the
+/// rebuilt sheet, its two rounds of one area.
+#[test]
+fn uneven_curvature_rounds_saved_by_0_69_0_are_said_and_rebuild_even() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/curvature-rounds-uneven-sheet-0.69.0.sc");
+    let rounds = |s: &mut Session| -> Vec<f64> {
+        let faces = run(s, "model.faces", json!({"body": "W"}));
+        let mut areas: Vec<f64> =
+            faces["faces"].as_array().unwrap().iter().filter(|f| f["surface_type"] != "plane").map(|f| f["area"].as_f64().unwrap()).collect();
+        areas.sort_by(f64::total_cmp);
+        assert_eq!(areas.len(), 2, "{faces}");
+        areas
+    };
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = rounds(&mut opened);
+    assert!((saved[0] - 62.9088).abs() < 1e-3 && (saved[1] - 94.3794).abs() < 1e-3, "shown as 0.69.0 saved it: {saved:?}");
+    assert!(opened.rechecking(), "the saved rounds must be rechecked");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("W came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert_eq!(rounds(&mut opened), saved, "kept as 0.69.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = rounds(&mut opened);
+    assert!((rebuilt[0] - rebuilt[1]).abs() < 1e-6 * rebuilt[1], "mirror images: {rebuilt:?}");
+    assert!((rebuilt[0] - saved[0]).abs() < 1e-3, "the even one was right: {rebuilt:?}");
+}

@@ -429,6 +429,17 @@ pub(crate) fn tapped_size(doc: &Document, source: &str) -> Result<ScrewThread, S
     threads::read_thread(&name)
 }
 
+/// A new size goes back to its own drill: the drill typed for the size `before` is kept for it,
+/// and one typed earlier for the size now is restored. Nothing changes while the size is the same.
+pub(crate) fn switch_drill(opts: &mut HoleOpts, before: String) {
+    if opts.thread != before {
+        if let Some(value) = opts.drill.take() {
+            opts.drill_overrides.insert(before, value);
+        }
+        opts.drill = opts.drill_overrides.remove(&opts.thread);
+    }
+}
+
 /// A tapped hole's thread rows in the Hole dialog: the series (those with internal threads, Custom
 /// among them), the size, the diameter and pitch of a size off the series' lists, the designation,
 /// the class and the drill: the service's for the size, or one typed among those the service
@@ -508,13 +519,7 @@ pub(crate) fn hole_rows(host: &mut impl ToolBody, doc: &Document, opts: &mut Hol
         }
     }
     // The drill: the service's for the size, or one the user types among those the class accepts.
-    // A new size goes back to its own drill.
-    if opts.thread != before {
-        if let Some(value) = opts.drill.take() {
-            opts.drill_overrides.insert(before, value);
-        }
-        opts.drill = opts.drill_overrides.remove(&opts.thread);
-    }
+    switch_drill(opts, before);
     let mut drill_enter = false;
     let drilled = hole.as_ref().and_then(|_| drill(&evaluated, class.as_deref()));
     let default = drilled.map(|d| drill_label(d.mm, d.inch));
@@ -923,6 +928,16 @@ pub struct CustomRows {
     /// The thread service's refusal of the designation the rows make (an angle off 20 to 90°, a
     /// pitch too coarse for the diameter), which the command gives too.
     pub(crate) refusal: Option<String>,
+    /// The Saved sizes section's size picked, name prompt and error ([`crate::thread_sizes`]),
+    /// kept when the rows are read again from a new designation.
+    pub(crate) saved: crate::tool_form::presets::PersonalState,
+    /// The designation of the saved size the rows were last filled from or saved as. The rows
+    /// differ from it only by an edit here, so only then is the size offered to be overwritten;
+    /// a change made to the size elsewhere (another tab) fills rows not edited here instead.
+    pub(crate) saved_as: Option<String>,
+    /// The stamp of the saved size `saved_as` came from: a size saved again under a deleted
+    /// size's name has another, and the rows never follow it without a new pick.
+    pub(crate) saved_stamp: u64,
 }
 
 impl CustomRows {
@@ -943,6 +958,9 @@ impl CustomRows {
             source: String::new(),
             error: None,
             refusal: None,
+            saved: Default::default(),
+            saved_as: None,
+            saved_stamp: 0,
         }
     }
 
@@ -953,7 +971,7 @@ impl CustomRows {
     /// (`Custom Tr20x1.500001` keeps its pitch through a new diameter, and a parameter name in
     /// Diameter stays a parameter name on reopen); none for any other text. A 60° or a 55° V is its
     /// own choice, a V of another angle or angle expression a V at an angle.
-    fn of(designation: &str) -> Option<CustomRows> {
+    pub(crate) fn of(designation: &str) -> Option<CustomRows> {
         let parts = threads::custom_expr_parts(designation)?;
         let listed = |choice: &CustomProfile| match (*choice, parts.profile) {
             (CustomProfile::V(a), CustomProfile::V(b)) => (a - b).abs() < 1e-9,
@@ -983,6 +1001,9 @@ impl CustomRows {
             source: designation.to_string(),
             error: None,
             refusal: None,
+            saved: Default::default(),
+            saved_as: None,
+            saved_stamp: 0,
         })
     }
 
@@ -1016,6 +1037,21 @@ impl CustomRows {
         }
     }
 
+    /// The designation of numbers of the thread the rows make (a row's parameter worked out to its
+    /// value now), as the thread service writes it; none when the rows make no custom thread the
+    /// service reads. A saved size keeps this, so it means the same thread in any design.
+    pub(crate) fn portable(&self, doc: &Document) -> Option<String> {
+        let (evaluated, _) = self.made(doc).ok()?;
+        let written = thread(&evaluated)?.designation;
+        custom_of_numbers(&written).then_some(written)
+    }
+
+    /// The authored designation the rows make (a words expression when a row references a
+    /// parameter, else the literal designation), `None` when they make none.
+    pub(crate) fn authored(&self, doc: &Document) -> Option<String> {
+        self.made(doc).ok().map(|(_, authored)| authored)
+    }
+
     /// The evaluated literal designation and the authored designation (a words expression when any
     /// active row references a parameter, else the literal designation) of the rows' values, or
     /// why a row is no length or angle, or why the service writes none of them.
@@ -1046,6 +1082,18 @@ impl CustomRows {
         let (pitch, pitch_expr) = eval_row("thread.pitch", &self.pitch, Quantity::Length)?;
         threads::custom_expr_designation(doc, profile, diameter, diameter_expr.as_deref(), pitch, pitch_expr.as_deref(), angle_expr.as_deref())
     }
+}
+
+/// The designation as the thread service writes it (`Custom 10x1.5x60` for `custom  10 x 1.5 x
+/// 60`), `None` for one it does not read (a words expression).
+pub(crate) fn canonical(designation: &str) -> Option<String> {
+    thread(designation).map(|t| t.designation)
+}
+
+/// Whether `designation` is a custom thread of numbers (`Custom 10x1.5x90`, no parameter in it)
+/// that the thread service reads.
+pub(crate) fn custom_of_numbers(designation: &str) -> bool {
+    threads::custom_parts(designation).is_some() && thread(designation).is_some()
 }
 
 /// A typical size of the series (a hole's, `internal`, as a hole lists them), for the Designation
@@ -1360,6 +1408,10 @@ fn custom_rows(
 ) -> bool {
     if rows.as_ref().is_none_or(|r| r.source != *designation) {
         if let Some(mut read) = CustomRows::of(designation) {
+            // New rows, the same Saved sizes section: its pick, prompt and error carry over.
+            read.saved = rows.as_mut().map(|r| std::mem::take(&mut r.saved)).unwrap_or_default();
+            read.saved_as = rows.as_mut().and_then(|r| r.saved_as.take());
+            read.saved_stamp = rows.as_ref().map_or(0, |r| r.saved_stamp);
             let evaluated = evaluated_designation(doc, designation);
             if thread(&evaluated).is_none() {
                 read.refusal = threads::read_thread(&evaluated).err();
