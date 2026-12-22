@@ -6952,6 +6952,28 @@ fn a_ribbons_body_rounds_its_sharp_corners_at_the_corner_radius() {
 }
 
 #[test]
+fn an_animation_frame_lays_the_cable_where_its_anchors_stand() {
+    let mut s = lid();
+    let made = run(&mut s, "route.create", json!({"name": "Lid cable", "anchors": lid_cable(false), "cut_length": 62.2, "od": 4}));
+    run(&mut s, "route.body", json!({"route": made["route"], "body_name": "Cable"}));
+    let mut centroids = Vec::new();
+    let selector = json!({"joint": "Hinge", "from": 0, "to": 90});
+    s.visit_animation_poses(
+        &selector,
+        5,
+        0..5,
+        || false,
+        |_, t| {
+            centroids.push(cable_measure(t).1);
+            Ok(())
+        },
+    )
+    .unwrap();
+    // The lid's tie turns with the lid, so the cable of the last frame is not the first one's.
+    assert!((centroids[4] - centroids[0]).len() > 5.0, "{centroids:?}");
+}
+
+#[test]
 fn motion_interference_checks_a_cable_where_each_pose_lays_it() {
     let mut s = lid();
     // A root box inside the lid plate at every step: found by default and when the root is named.

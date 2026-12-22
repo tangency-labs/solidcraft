@@ -586,6 +586,116 @@ fn rib_to_the_next_face_fills_the_corner() {
     assert!(rel(volume(&mut s), 7500.0 + 400.0) < 1e-6);
 }
 
+/// A straight wall 20 long, from z = 15 down to a plate at z = 5. Each side inclines
+/// independently, with 2 mm at the sketch and 2 + 20 tan(a) at the root for a +Z pull.
+/// The ends stay square. A crossing web's overlap is the integral of the squared width.
+#[test]
+fn rib_draft_keeps_the_sketch_thickness_and_follows_the_pull() {
+    let slope = 2.0_f64.to_radians().det_tan();
+    for (command, normal, pull, sign) in [
+        ("solid.rib", false, Value::Null, 1.0),
+        ("solid.rib", true, json!([0, 0, -1]), -1.0),
+        ("solid.web", false, json!("Z"), 1.0),
+        ("solid.web", true, Value::Null, 1.0),
+    ] {
+        let grid = normal && command == "solid.web";
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0]}));
+        let plane = if normal {
+            json!({"origin": [0, 20, 15], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]})
+        } else {
+            json!({"origin": [0, 20, 15], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]})
+        };
+        run(&mut s, "sketch.create", json!({"plane": plane, "name": "R"}));
+        run(&mut s, "sketch.line", json!({"points": [[10, 0], [30, 0]], "ids": ["l1"]}));
+        if grid {
+            run(&mut s, "sketch.line", json!({"points": [[20, -10], [20, 10]], "ids": ["l2"]}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let mut params = json!({"sketch": "R", "curves": ["l1"], "thickness": 2, "draft": "2 deg"});
+        if normal {
+            params["direction"] = json!("normal");
+        }
+        if grid {
+            params["curves"] = json!(["l1", "l2"]);
+        }
+        if !pull.is_null() {
+            params["pull"] = pull;
+        }
+        run(&mut s, command, params.clone());
+        let mut saved = s.model.saved(&s.doc).unwrap();
+        assert!(saved.supports_rib_draft(&s.doc));
+        let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let manifest: Value = serde_json::from_reader(archive.by_name("cache/model.json").unwrap()).unwrap();
+        assert_eq!(manifest["format"], "solidcraft-model-cache/10+rib-draft");
+        saved.records.as_object_mut().unwrap().remove("rib_draft_records");
+        assert!(!saved.supports_rib_draft(&s.doc));
+        assert!(solidcraft_doc::Model::adopt_from_another_build(&s.doc, &saved).is_err());
+        let bodies = &s.model.state().bodies;
+        assert_eq!(bodies.len(), 1);
+        let body = &bodies[0].body;
+        assert!(body.validity().is_empty());
+        // Check both sides at two heights, away from the join and the crossing wall.
+        for h in [1.0, 9.0] {
+            for side in [-1.0, 1.0] {
+                let at = Vec3::new(15.0, 20.0 + side * (1.0 + sign * h * slope), 15.0 - h);
+                assert!(body.face_within(at, 1e-6).unwrap().is_some(), "{command} {params} {at:?}");
+            }
+        }
+        let wall = 20.0 * 10.0 * (2.0 + sign * 10.0 * slope);
+        // Integral, 0 to 10, of (2 + 2 h tan(a))².
+        let overlap = 40.0 + 400.0 * slope + 4000.0 * slope * slope / 3.0;
+        let expected = 8000.0 + if grid { 2.0 * wall - overlap } else { wall };
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for actual in [volume(&mut s), volume(&mut reopened)] {
+            assert!(rel(actual, expected) < 1e-7, "{command} {params}: {actual} vs {expected}");
+        }
+        let angle = reopened.doc.features.last().unwrap().param_names.last().unwrap().clone();
+        run(&mut reopened, "parameters.change", json!({"name": angle, "expression": "0 deg"}));
+        assert!(rel(volume(&mut reopened), if grid { 8760.0 } else { 8400.0 }) < 1e-7);
+    }
+}
+
+#[test]
+fn rib_draft_tapers_both_sides_of_sampled_normal_curves() {
+    for (command, curve) in [
+        ("sketch.arc.three_point", json!({"start": [5, 8], "through": [20, 12], "end": [35, 8], "id": "s1"})),
+        ("sketch.spline.fit_point", json!({"points": [[5, 8], [12, 12], [20, 7], [28, 11], [35, 9]], "ids": ["s1"]})),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0]}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 15, "name": "Over"}));
+        run(&mut s, command, curve);
+        run(&mut s, "sketch.finish", json!({}));
+        let mut params = json!({"sketch": "Over", "curves": ["s1"], "thickness": 2, "direction": "normal", "whole_curves": false});
+        let mut parallel = s.scratch();
+        run(&mut parallel, "solid.rib", params.clone());
+        params["draft"] = json!("2 deg");
+        run(&mut s, "solid.rib", params);
+        let bodies = &s.model.state().bodies;
+        assert_eq!(bodies.len(), 1);
+        assert!(bodies[0].body.validity().is_empty());
+        // The chord mitres widen both sides uniformly with depth. Over 5 mm of wall
+        // the average width increases from 2 to 2 + 5 tan(2°), with square ends.
+        let expected = 8000. + (volume(&mut parallel) - 8000.) * (1. + 2.5 * 2.0_f64.to_radians().det_tan());
+        assert!(rel(volume(&mut s), expected) < 1e-7, "{command}");
+    }
+}
+
+#[test]
+fn rib_draft_refuses_bad_angles_and_directions_without_adding_a_wall() {
+    let mut s = bracket();
+    let before = s.doc.to_json();
+    for (angle, pull) in
+        [(Value::Null, json!("Z")), (json!("2 mm"), json!("Z")), (json!(true), json!("Z")), (json!(95), json!("Z")), (json!(2), json!([0, 0, 0]))]
+    {
+        let params = json!({"sketch": "RibSketch", "curves": ["l1"], "thickness": 2, "draft": angle, "pull": pull});
+        assert!(s.execute("solid.rib", &params).is_err(), "{params}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+}
+
 /// A rib's or a web's depth, or an Align's turn, given as no number or expression (a number past
 /// 1e9, `true`, a list) is refused naming it, never read as left out: before, a rib with
 /// `depth: 1e10` was built to the next face and an Align with `angle: true` moved without a turn,
@@ -940,6 +1050,60 @@ fn rib_symmetric_grows_to_both_sides_of_its_curves() {
         let again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
         assert_eq!(again.model.state().bodies.len(), 1, "{direction}: reload");
     }
+}
+
+/// A floor and a wall, and a slanted line above them run on to both (#32930). The line's other
+/// side faces no body, so a symmetric rib grows toward the floor and the wall alone: it is the
+/// one-sided rib, face for face. It had a point of its outline for every sample along the line
+/// instead of the line, and the wall's free side came out as 152 sliver faces (162 faces, 480
+/// edges).
+fn rib_over_a_floor_and_a_wall(symmetric: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "YZ"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [40, 0], [40, 3], [0, 3]], "closed": true}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "40", "operation": "new", "sketch": 1, "profiles": [0]}));
+    run(&mut s, "solid.box", json!({"length": 3, "width": 40, "height": 35, "corner": [0, 0, 0], "operation": "join"}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 20, "name": "R"}));
+    run(&mut s, "sketch.line", json!({"points": [[5, -25], [30, -5]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.rib", json!({"sketch": "R", "curves": ["l1"], "thickness": "1", "extend": true, "symmetric": symmetric}));
+    s
+}
+
+/// The one body's kernel face and edge counts.
+fn kernel_counts(s: &mut Session) -> (u64, u64) {
+    let m = measure(s);
+    let kernel = &m["bodies"][0]["kernel"];
+    (kernel["faces"].as_u64().unwrap(), kernel["edges"].as_u64().unwrap())
+}
+
+#[test]
+fn rib_symmetric_with_one_open_side_is_the_one_sided_wall() {
+    let mut one = rib_over_a_floor_and_a_wall(false);
+    let mut both = rib_over_a_floor_and_a_wall(true);
+    assert_eq!(kernel_counts(&mut one), (11, 27));
+    assert_eq!(kernel_counts(&mut both), (11, 27));
+    assert!(rel(volume(&mut both), volume(&mut one)) < 1e-12, "{} against {}", volume(&mut both), volume(&mut one));
+    // The option is saved and the reloaded rib is the same.
+    let mut again = Session::new(solidcraft_doc::Document::from_json(&both.doc.to_json()).unwrap());
+    assert_eq!(kernel_counts(&mut again), (11, 27));
+}
+
+/// `rib-symmetric-open-side-0.64.0.sc` was saved by the SolidCraft 0.64.0 release CLI from the
+/// symmetric rib above, its wall's free side 152 sliver faces (#32930). Opened now, the rebuild
+/// says the body came out differently and keeps it as saved; Undo shows it rebuilt, one wall.
+#[test]
+fn a_symmetric_rib_saved_by_0_64_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/rib-symmetric-open-side-0.64.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Default::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(kernel_counts(&mut opened), (162, 480), "shown as 0.64.0 saved it at first");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert_eq!(kernel_counts(&mut opened), (162, 480), "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert_eq!(kernel_counts(&mut opened), (11, 27));
 }
 
 #[test]
@@ -8875,6 +9039,118 @@ fn a_loft_connector_turns_the_square_to_circle_walls_and_none_change_nothing() {
 }
 
 #[cfg(feature = "solidcore")]
+/// One of the four ruled patches of an oloid (#30146): R = 30, circle 1 about (-R/2, 0, 0) in the
+/// XZ plane, circle 2 about (R/2, 0, 0) in the XY plane. The patch is ruled between the arc of
+/// circle 1 from t = 60 to 180 degrees and the arc of circle 2 from s = 0 to 120 degrees; its
+/// rulings pair t and s with cos t = cos s / (1 + cos s). At both ends the ruling is tangent to
+/// one of the arcs (at t = 60 to circle 1, at s = 120 to circle 2), so each end corner of the
+/// patch has its two directions parallel. The loft is asked with no connectors and with seven
+/// connectors on exact rulings (s every 15 degrees); both must give one valid sheet.
+#[test]
+fn an_oloid_patch_ruled_between_two_arcs_with_tangent_end_rulings_builds() {
+    let r = 30.0_f64;
+    let deg = std::f64::consts::PI / 180.0;
+    let on = |a: f64| [r * (a * deg).det_cos(), r * (a * deg).det_sin()];
+    let t_of = |s: f64| {
+        let c = (s * deg).det_cos();
+        (c / (1.0 + c)).det_acos() / deg
+    };
+    let connectors: Vec<Value> = (1..8)
+        .map(|i| {
+            let s = 15.0 * f64::from(i);
+            json!([{"curve": "a1", "at": (t_of(s) - 60.0) / 120.0}, {"curve": "a1", "at": s / 120.0}])
+        })
+        .collect();
+    let mut refused = Vec::new();
+    for given in [json!([]), Value::Array(connectors)] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [-r / 2.0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "C1"}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": on(60.0), "end": on(180.0)}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [r / 2.0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "C2"}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": on(0.0), "end": on(120.0)}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut p = json!({"sections": [{"sketch": "C1", "curves": ["a1"]}, {"sketch": "C2", "curves": ["a1"]}], "body_name": "Patch"});
+        if given.as_array().is_some_and(|c| !c.is_empty()) {
+            p["connectors"] = given.clone();
+        }
+        if let Err(e) = s.execute("surface.loft", &p) {
+            refused.push(format!("{} connectors: {e}", given.as_array().map_or(0, Vec::len)));
+        }
+    }
+    assert!(refused.is_empty(), "{}", refused.join("\n"));
+}
+
+/// Saved by the 0.69.0 CLI with --allow-errors after Surface Loft failed with FlatCorner
+/// (#30146). With no connectors the two 120-degree arcs are paired at equal angles from
+/// their starts. This gives one face, unlike the multiple faces of the connected loft below.
+/// In units of R, A(s) = (cos(t) - 1/2, 0, sin(t)), B(s) = (cos(s) + 1/2, sin(s), 0),
+/// t = s + pi/3. For P = (1-u)A + uB, integrating |(B-A) x dP/ds| over 0 <= u <= 1,
+/// 0 <= s <= 2pi/3 gives 2745.06 mm² at R = 30 mm (midpoint rule, 500 by 500).
+#[cfg(feature = "solidcore")]
+#[test]
+fn opening_the_oloid_patch_refused_by_0_69_0_builds_one_sheet() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/oloid-patch-0.69.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    for result in &s.model.results {
+        assert!(result.error.is_none(), "{:?}", result.error);
+    }
+    let state = s.model.state();
+    assert_eq!(state.bodies.len(), 1);
+    let patch = state.body("Patch").unwrap();
+    assert!(patch.is_surface() && !patch.is_closed_sheet());
+    assert_eq!(patch.body.face_count(), 1);
+    assert_eq!(patch.body.unmeshed_faces(), 0);
+    let area = solidcraft_kernel::measure(&patch.body).unwrap().area;
+    let expected = 2745.06;
+    assert!((area - expected).abs() < 1e-3 * expected, "area {area} vs {expected}");
+}
+
+/// The whole oloid of #30146 (R = 30): its patch lofted between the two arcs with connectors on
+/// exact rulings, mirrored across XZ and XY, and the four stitched. The result is one closed
+/// solid with the oloid's volume, 3.0524184684 R^3 (Dirnböck and Stachel), and area, 4 pi R^2.
+/// The loft pairs the arcs linearly between connectors, so its rulings there are near the exact
+/// ones; with a connector every 5 degrees of s (and two more where t runs fast, near s = 120)
+/// the volume and area are within 0.1 % of the oloid's.
+#[cfg(feature = "solidcore")]
+#[test]
+fn an_oloid_lofted_mirrored_and_stitched_is_one_closed_solid_of_its_volume() {
+    let r = 30.0_f64;
+    let deg = std::f64::consts::PI / 180.0;
+    let on = |a: f64| [r * (a * deg).det_cos(), r * (a * deg).det_sin()];
+    let t_of = |s: f64| {
+        let c = (s * deg).det_cos();
+        (c / (1.0 + c)).det_acos() / deg
+    };
+    let mut at: Vec<f64> = (1..24).map(|i| 5.0 * f64::from(i)).collect();
+    at.extend([117.5, 119.0]);
+    let connectors: Vec<Value> =
+        at.iter().map(|&s| json!([{"curve": "a1", "at": (t_of(s) - 60.0) / 120.0}, {"curve": "a1", "at": s / 120.0}])).collect();
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [-r / 2.0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "C1"}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": on(60.0), "end": on(180.0)}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [r / 2.0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "C2"}));
+    run(&mut s, "sketch.arc.center_point", json!({"center": [0, 0], "start": on(0.0), "end": on(120.0)}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "surface.loft",
+        json!({"sections": [{"sketch": "C1", "curves": ["a1"]}, {"sketch": "C2", "curves": ["a1"]}], "connectors": connectors, "body_name": "P"}),
+    );
+    run(&mut s, "solid.mirror", json!({"bodies": ["P"], "plane": "XZ", "body_names": ["Q"]}));
+    run(&mut s, "solid.mirror", json!({"bodies": ["P", "Q"], "plane": "XY", "body_names": ["R", "S"]}));
+    run(&mut s, "surface.stitch", json!({"bodies": ["P", "Q", "R", "S"], "body_name": "Oloid"}));
+    let m = solidcraft_kernel::measure(&s.model.state().body("Oloid").unwrap().body).unwrap();
+    assert_eq!(m.shells, 1);
+    let volume = 3.052_418_468_4 * r * r * r;
+    let area = 4.0 * std::f64::consts::PI * r * r;
+    assert!((m.volume - volume).abs() < 1e-3 * volume, "volume {} vs {volume}", m.volume);
+    assert!((m.area - area).abs() < 1e-3 * area, "area {} vs {area}", m.area);
+}
+
+#[cfg(feature = "solidcore")]
 /// An end angle of 20 degrees at the square turns the walls outwards where they leave it: a
 /// valid solid that holds more than the plain loft (#16528).
 #[test]
@@ -9952,6 +10228,147 @@ fn the_tip_a_block_leaves_of_a_cone_is_measured() {
     }
 }
 
+/// A draft the kernel refuses at a face says which: the four walls of a post 10 × 10 × 50
+/// drafted 20° about its bottom meet before the top, and the kernel names the -X wall, whose
+/// edge closes to nothing. The error lists it (body, face, name, the feature that made it, its
+/// kind and why) and keeps the kernel call's failure code; nothing changes.
+#[test]
+fn a_draft_refused_at_a_face_lists_the_face_and_keeps_its_code() {
+    use solidcraft_doc::{RefusedHead, RefusedKind, RefusedWhy};
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"}));
+    let (features, volume) = (s.doc.features.len(), body_volume(&s, "Post"));
+    let draft = json!({"faces": [[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]], "angle": "20 deg", "neutral": "XY", "body": "Post"});
+    let e = s.execute("solid.draft", &draft).unwrap_err();
+    let refused = e.refused_faces().unwrap_or_else(|| panic!("no faces listed: {e}"));
+    assert_eq!(refused.body, "Post");
+    let [group] = refused.groups.as_slice() else { panic!("{refused:?}") };
+    assert_eq!(group.why, RefusedWhy::EdgeVanishes);
+    let [face] = group.faces.as_slice() else { panic!("{refused:?}") };
+    assert_eq!((face.name.as_str(), face.feature.as_deref(), face.kind), ("F1:-x", Some("Box1"), RefusedKind::Wall));
+    let RefusedHead::Draft { degrees } = refused.head else { panic!("{:?}", refused.head) };
+    assert!((degrees - 20.0).abs() < 1e-9, "{degrees}");
+    let state = s.model.state();
+    let names = solidcraft_doc::naming::face_names(state.body("Post").unwrap());
+    assert_eq!(names.get(face.face).map(String::as_str), Some("F1:-x"), "the face index is the record's");
+    assert!(e.error_code().is_some_and(|c| c.class == "refusal"), "{:?}", e.error_code());
+    assert_eq!((s.doc.features.len(), body_volume(&s, "Post")), (features, volume), "nothing changes");
+}
+
+/// The same refusal reached by redefining a built draft (`timeline.redefine`, the marker at the
+/// end, as a script or an agent edits it): the post drafted 5° builds, and redefined to 20° the
+/// error lists the -X wall with its code, as the draft's own command does (the redefine runs the
+/// constructor in the draft's place, which refuses it there); the 5° draft stays.
+#[test]
+fn a_draft_redefined_to_a_refused_angle_lists_the_face() {
+    use solidcraft_doc::RefusedWhy;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"}));
+    let faces = json!([[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]]);
+    run(&mut s, "solid.draft", json!({"faces": faces, "angle": "5 deg", "neutral": "XY", "body": "Post", "name": "Taper"}));
+    let (features, volume) = (s.doc.features.len(), body_volume(&s, "Post"));
+    let redefine =
+        json!({"feature": "Taper", "command": "solid.draft", "params": {"faces": faces, "angle": "20 deg", "neutral": "XY", "body": "Post"}});
+    let e = s.execute("timeline.redefine", &redefine).unwrap_err();
+    let refused = e.refused_faces().unwrap_or_else(|| panic!("no faces listed: {e}"));
+    let [group] = refused.groups.as_slice() else { panic!("{refused:?}") };
+    assert_eq!(group.why, RefusedWhy::EdgeVanishes);
+    let [face] = group.faces.as_slice() else { panic!("{refused:?}") };
+    assert_eq!((face.name.as_str(), face.feature.as_deref()), ("F1:-x", Some("Box1")));
+    assert!(e.error_code().is_some_and(|c| c.class == "refusal"), "{:?}", e.error_code());
+    assert_eq!((s.doc.features.len(), body_volume(&s, "Post")), (features, volume), "the 5° draft stays");
+}
+
+/// #29568 with a refusal that names its faces: with "Certify geometry" off, the live preview's
+/// fast pass refuses the post's 20° draft with its list and marks it unretried (a draft's refusal
+/// is not one the proofs can't change); the certified pass refuses it again, settled, with the
+/// same list and code.
+#[test]
+fn a_fast_preview_draft_refusal_keeps_its_faces_and_is_retried_certified() {
+    solidcraft_kernel::rigor::following_designs(|| {
+        let mut s = Session::default();
+        assert!(!s.doc.certify_geometry);
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"}));
+        let draft = json!({"faces": [[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]], "angle": "20 deg", "neutral": "XY", "body": "Post"});
+        let cmds = vec![("solid.draft".to_string(), draft)];
+        let Err(fast) = s.preview_world_evaluated(&cmds) else { panic!("the fast preview refuses the draft") };
+        assert!(fast.is_unretried(), "{fast}");
+        let listed = fast.refused_faces().cloned().unwrap_or_else(|| panic!("no faces listed: {fast}"));
+        let mut certified = s.scratch();
+        certified.model.set_preview_certified(true);
+        let Err(again) = certified.preview_world_evaluated(&cmds) else { panic!("the certified preview refuses it too") };
+        assert!(!again.is_unretried(), "{again}");
+        assert_eq!(again.refused_faces(), Some(&listed), "the same faces, listed again");
+        assert_eq!(again.error_code(), fast.error_code());
+    });
+}
+
+/// A refused face is listed by the feature that made it under that feature's name now: the post's
+/// draft, refused once its angle parameter goes to 20°, lists the -X wall under Box1, and after
+/// Box1 is renamed Base, under Base (a rename that changes no error's words still evaluates again
+/// where a list names the renamed feature).
+#[test]
+fn a_refused_face_is_listed_under_the_new_name_of_the_feature_that_made_it() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "A", "expression": "5 deg"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"}));
+    let faces = json!([[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]]);
+    run(&mut s, "solid.draft", json!({"faces": faces, "angle": "A", "neutral": "XY", "body": "Post", "name": "Taper"}));
+    let _ = s.execute("parameters.change", &json!({"name": "A", "expression": "20 deg"}));
+    let made_by = |s: &Session| {
+        let id = s.doc.features.iter().find(|f| f.name == "Taper").map(|f| f.id).expect("the draft");
+        let listed = s.model.result(id).and_then(|r| r.refused_faces.clone()).unwrap_or_else(|| panic!("the 20° draft lists no face"));
+        listed.groups.iter().flat_map(|g| &g.faces).map(|f| f.feature.clone()).collect::<Vec<_>>()
+    };
+    let before = made_by(&s);
+    assert!(!before.is_empty() && before.iter().all(|f| f.as_deref() == Some("Box1")), "{before:?}");
+    run(&mut s, "timeline.rename", json!({"feature": "Box1", "name": "Base"}));
+    let after = made_by(&s);
+    assert!(!after.is_empty() && after.iter().all(|f| f.as_deref() == Some("Base")), "{after:?}");
+}
+
+/// A saved design keeps a refused face's list: the model cache leaves a failure that lists faces
+/// out, so opening runs that feature again (as it does a repair's), and the post's 20° draft
+/// lists the -X wall again, with the same error, where a saved failure would have come back bare.
+#[test]
+fn a_reopened_design_lists_the_faces_its_refused_draft_refused() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "A", "expression": "5 deg"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"}));
+    let faces = json!([[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]]);
+    run(&mut s, "solid.draft", json!({"faces": faces, "angle": "A", "neutral": "XY", "body": "Post", "name": "Taper"}));
+    let _ = s.execute("parameters.change", &json!({"name": "A", "expression": "20 deg"}));
+    let id = s.doc.features.iter().find(|f| f.name == "Taper").map(|f| f.id).expect("the draft");
+    let before = s.model.result(id).cloned().expect("the draft's result");
+    let listed = before.refused_faces.clone().unwrap_or_else(|| panic!("the 20° draft lists no face: {:?}", before.error));
+    assert!(!before.failure_saved(), "a failure that lists faces is not kept as a failure");
+    let saved = s.model.saved(&s.doc).expect("the design keeps a model cache");
+    let opened = solidcraft_doc::Model::adopt(&s.doc, &saved).expect("the model cache is adopted");
+    let after = opened.result(id).expect("the draft's result on opening");
+    assert_eq!(after.error, before.error, "the same error");
+    assert_eq!(after.refused_faces.as_deref(), Some(listed.as_ref()), "the same faces, listed again");
+}
+
+/// A refused face's list names the body its faces are on under that body's name now: the post's
+/// draft, refused at 20°, lists its face on Post, and after Post is renamed Column, on Column (the
+/// draft's error doesn't quote the body, so the rename evaluates again for the list).
+#[test]
+fn a_refused_face_is_listed_on_the_new_name_of_its_body() {
+    let mut s = Session::default();
+    run(&mut s, "parameters.add", json!({"name": "A", "expression": "5 deg"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 50, "body_name": "Post"}));
+    let faces = json!([[10, 5, 25], [0, 5, 25], [5, 10, 25], [5, 0, 25]]);
+    run(&mut s, "solid.draft", json!({"faces": faces, "angle": "A", "neutral": "XY", "body": "Post", "name": "Taper"}));
+    let _ = s.execute("parameters.change", &json!({"name": "A", "expression": "20 deg"}));
+    let on = |s: &Session| {
+        let id = s.doc.features.iter().find(|f| f.name == "Taper").map(|f| f.id).expect("the draft");
+        s.model.result(id).and_then(|r| r.refused_faces.as_ref().map(|l| l.body.clone())).unwrap_or_else(|| panic!("the 20° draft lists no face"))
+    };
+    assert_eq!(on(&s), "Post");
+    run(&mut s, "body.rename", json!({"body": "Post", "name": "Column"}));
+    assert_eq!(on(&s), "Column");
+}
+
 /// A wedge whose top face slopes across the axis of a Ø4.2 x 15 hole at the origin, the hole
 /// naming the wedge alone, and `Block`, another body, inside the wedge beside the entry point:
 /// from y = -1 out and up to 0.5 mm over the entry face's plane.
@@ -10441,6 +10858,53 @@ fn a_rib_reads_its_chain_however_its_curves_were_drawn_and_listed() {
         let v = rib(&three, &curves, along.clone());
         assert!((v - 1760.).abs() < 1e-3, "{curves:?}: {v}");
     }
+}
+
+/// #34691: a triangle whose sides are 40, 70 and 30 lies flat. The extrude is warned, as the
+/// sliver it makes is only what the solver's tolerance leaves, at any size and however the profile
+/// is chosen; a real triangle (40, 69, 30) and a plain rectangle give no such warning.
+#[test]
+fn extruding_a_profile_with_no_area_warns() {
+    let extrude_with = |sides: [f64; 3], profiles: Option<Value>| {
+        // The triangle is drawn near its size.
+        let k = sides[0] / 40.0;
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "sk0"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [38.0 * k, 2.0 * k], [k, 28.0 * k]], "closed": true, "ids": ["c0", "c1", "c2"]}));
+        for (id, v) in ["c0", "c1", "c2"].into_iter().zip(sides) {
+            run(&mut s, "sketch.dimension", json!({"entities": [id], "type": "length", "value": format!("{v} mm")}));
+        }
+        run(&mut s, "sketch.solve", json!({}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut p = json!({"sketch": "sk0", "distance": 10.0, "operation": "new", "body_name": "A"});
+        if let Some(profiles) = profiles {
+            p["profiles"] = profiles;
+        }
+        run(&mut s, "solid.extrude", p)
+    };
+    let extrude = |side: f64| extrude_with([40.0, side, 30.0], None);
+    let flat = extrude(70.0);
+    let warning = flat["warning"].as_str().unwrap_or_default();
+    assert!(warning.contains("next to no area"), "{flat}");
+    let real = extrude(69.0);
+    assert!(real["warning"].as_str().is_none_or(|w| !w.contains("next to no area")), "{real}");
+    // Choosing every profile by hand does not hide it; a thin strip is no flat profile.
+    // The app's own Extrude dialog sends the picked profile by its number.
+    for profiles in [json!("all"), json!([0])] {
+        let by_hand = extrude_with([40.0, 70.0, 30.0], Some(profiles));
+        assert!(by_hand["warning"].as_str().is_some_and(|w| w.contains("next to no area")), "{by_hand}");
+    }
+    // Smaller flat triangles leave a wider sliver for their size.
+    for sides in [[20.0, 35.0, 15.0], [4.0, 7.0, 3.0]] {
+        let small = extrude_with(sides, None);
+        assert!(small["warning"].as_str().is_some_and(|w| w.contains("next to no area")), "{sides:?}: {small}");
+    }
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "sk0"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [1000, 0.01]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let strip = run(&mut s, "solid.extrude", json!({"sketch": "sk0", "distance": 10.0, "operation": "new", "profiles": "all"}));
+    assert!(strip["warning"].as_str().is_none_or(|w| !w.contains("next to no area")), "{strip}");
 }
 
 /// #33607: `shell-half-sphere-0.67.1.sc` was saved by pre-fix 0.67.1 from `shell/1972` (a 10 mm
