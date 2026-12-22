@@ -15015,6 +15015,20 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
     let mut out: Vec<Sel> = Vec::new();
     let mut ink_paths = Vec::new();
     let to2 = |pts: &[Vec3]| -> Vec<Pos2> { pts.iter().filter_map(|p| proj.to_screen(*p)).collect() };
+    let takes_wire = |w: &solidcraft_engine::sketch::Wire| {
+        let pts = to2(&w.pts);
+        if pts.len() == w.pts.len() {
+            return bx.takes(&pts);
+        }
+        // A window needs the entire wire. For a crossing, clip each original segment
+        // separately so points behind the eye neither break a line nor join two runs.
+        bx.crossing
+            && w.pts.array_windows().any(|&[a, b]| {
+                let Some((start, end)) = line_in_view(&proj.vp, a, b - a) else { return false };
+                let (start, end) = (start.max(0.0), end.min(1.0));
+                start <= end && bx.takes(&to2(&[a.lerp(b, start), a.lerp(b, end)]))
+            })
+    };
     let sketch_dialog = app.dialog.as_ref().is_some_and(|d| matches!(d.kind, crate::dialogs::Kind::SketchModify(_)));
     let accepts = app.dialog.as_ref().and_then(|d| d.active_input()).map(|i| i.accept);
     if (app.dialog.is_none() || sketch_dialog)
@@ -15052,8 +15066,7 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         // marquee keeps to the plane's curves.
         if app.dialog.is_none() && !off("sketch") && !off("sketch_curves") {
             for w in ss.sketch.wires.iter().filter(|w| w.ink_diameter.is_none()) {
-                let pts = to2(&w.pts);
-                if (bx.crossing || pts.len() == w.pts.len()) && bx.takes(&pts) {
+                if takes_wire(w) {
                     out.push(Sel::SketchCurve { id: w.id.clone(), sketch: None });
                 }
             }
@@ -15278,18 +15291,26 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
     // An input that takes curves (Thin Extrude's profiles or curves, a Sweep path, Thin Revolve)
     // takes the visible curves of the shown sketches under a marquee as a click takes them, each
     // naming its sketch unless it is the sketch being edited (#17075).
-    if app.dialog.is_some()
+    if let Some(dialog) = &app.dialog
         && !sketch_dialog
         && accepts.is_some_and(|a| a & crate::selection::CURVES != 0 && a & crate::selection::SKETCH_LINES == 0)
         && !app.ui.pick_off.iter().any(|x| x == "sketch" || x == "sketch_curves")
     {
         let active = crate::sketch_view::active_sketch(app);
-        for sid in visible_sketches(app) {
+        let profile = dialog.sweep_path_profile_sketch(&app.session);
+        for sid in visible_sketches(app).into_iter().filter(|&sid| Some(sid) != profile) {
             let Some(ss) = st.sketch(sid) else { continue };
             let shown = solidcraft_engine::view::sketch_curves_visible(&ss.sketch);
             for (i, c) in ss.sketch.curves.iter().enumerate() {
                 if shown.get(i).copied().unwrap_or(false) && box_takes_curve(app, ss, i, proj, &bx, false) {
                     out.push(crate::selection::curve_pick(&c.id, sid, active));
+                }
+            }
+            if dialog.accepts_sketch_path() {
+                for w in ss.sketch.wires.iter().filter(|w| crate::selection::path_wire(&ss.sketch, w)) {
+                    if takes_wire(w) {
+                        out.push(crate::selection::curve_pick(&w.id, sid, active));
+                    }
                 }
             }
         }
@@ -15325,8 +15346,7 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
                 for (_, w) in
                     ss.sketch.wires.iter().enumerate().filter(|(i, _)| frame && solidcraft_engine::doc::frame::is_member_wire(&ss.sketch, *i))
                 {
-                    let pts = to2(&w.pts);
-                    if (bx.crossing || pts.len() == w.pts.len()) && bx.takes(&pts) {
+                    if takes_wire(w) {
                         out.push(Sel::ExternalSketchCurve { sketch: sid, id: w.id.clone() });
                     }
                 }
@@ -17242,6 +17262,51 @@ mod tests {
         h.app.ui.pick_off.push("sketch_curves".into());
         box_select(&mut h.app, &proj, BoxSel::from_drag(screen(-15.0, 75.0), screen(55.0, -15.0)), false, true);
         assert!(curves(&h).is_empty(), "filtered out");
+    }
+
+    #[test]
+    fn sweep_path_marquee_takes_only_the_finished_sketch_curves_in_the_box() {
+        let mut h = crate::scenario::Harness::new();
+        let profile = h.app.run("sketch.create", json!({"plane":"XY"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0":[-4,-4],"p1":[4,4]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        let sketch = h.app.run("sketch.create3d", json!({})).unwrap()["sketch"].as_u64().unwrap();
+        let lines = h.app.run("sketch.line3d", json!({"points":[[0,0,0],[20,0,10],[40,0,10]]})).unwrap();
+        let line = |i: usize| crate::selection::curve_pick(lines["curves"][i].as_str().unwrap(), sketch, None);
+        h.app.run("sketch.point3d", json!({"point":[10,4,5]})).unwrap();
+        h.app.run("sketch.brush_3d", json!({"points":[[5,-4,0],[35,-4,0]]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.call("ui.camera", json!({"target":[20,0,0],"distance":200}));
+        h.step(&json!({"call":"ui.start","params":{"command":"solid.sweep"}})).unwrap();
+        let d = h.app.dialog.as_mut().unwrap();
+        d.inputs[0].items = vec![Sel::Profile { sketch: profile, index: 0 }];
+        d.active = 1;
+        let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+        let screen = |x, y| proj.to_screen(Vec3::new(x, y, 0.0)).unwrap();
+        let pick = |app: &mut SolveApp, x0, x1| {
+            box_select(app, &proj, BoxSel::from_drag(screen(x0, 10.0), screen(x1, -10.0)), false, true);
+            app.dialog.as_ref().unwrap().inputs[1].items.clone()
+        };
+        assert_eq!(pick(&mut h.app, -10.0, 25.0), [line(0)], "window excludes the second line, profile, point and ink");
+        assert_eq!(pick(&mut h.app, 25.0, 15.0), [line(0), line(1)], "crossing reaches both lines");
+        h.app.ui.pick_off.push("sketch_curves".into());
+        assert_eq!(pick(&mut h.app, -10.0, 25.0), [line(0), line(1)], "filtered box leaves the path unchanged");
+
+        // The first line passes through the centre of the view before going behind the eye.
+        h.app.ui.pick_off.clear();
+        h.app.dialog.as_mut().unwrap().inputs[1].items.clear();
+        let cam = Camera { target: Vec3::new(5.0, 0.0, 0.0), pitch: std::f64::consts::FRAC_PI_2, distance: 8.0, fov: 1.2, ..Default::default() };
+        let rect = proj.rect;
+        let proj = Proj { cam, vp: cam.view_proj(f64::from(rect.width() / rect.height()), 50.0), ..proj };
+        assert!(proj.to_screen(Vec3::new(20.0, 0.0, 10.0)).is_none());
+        box_select(&mut h.app, &proj, BoxSel::from_drag(rect.left_top(), rect.right_bottom()), false, true);
+        assert!(h.app.dialog.as_ref().unwrap().inputs[1].items.is_empty(), "a window requires the whole wire");
+        let half = vec2(8.0, 8.0);
+        let crossing = BoxSel::from_drag(rect.center() + half, rect.center() - half);
+        assert!(!crossing.rect.contains(proj.to_screen(Vec3::ZERO).unwrap()));
+        box_select(&mut h.app, &proj, crossing, false, true);
+        assert_eq!(h.app.dialog.as_ref().unwrap().inputs[1].items, [line(0)]);
     }
 
     #[test]
@@ -30245,6 +30310,51 @@ mod grid_plane_tests {
         app.dialog = None;
         app.start("sketch.create");
         assert_eq!(origin_planes(&app).len(), 3, "Create Sketch still reveals origin planes");
+    }
+
+    /// #35040: opening the Joint Origin tool while the Origin is hidden must not force the Origin
+    /// (planes, axes or point) visible, in either Simple or Between Two Faces mode; when the
+    /// Origin is shown it remains visible as before.
+    #[test]
+    fn joint_origin_tool_keeps_hidden_origin_hidden() {
+        let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        app.run("solid.box", json!({"length":40,"width":40,"height":40})).unwrap();
+        app.set_origin_shown(false);
+
+        app.start("joint.origin");
+        assert!(app.dialog.is_some(), "Joint Origin dialog opens");
+        assert!(app.picking_plane() && app.picking_axis(), "Simple mode Snap still accepts planes and axes from the browser");
+        assert!(!app.origin_visible(), "#35040: hidden origin stays hidden in Joint Origin Simple mode");
+        assert!(origin_planes(&app).is_empty(), "hidden origin planes stay hidden in Joint Origin Simple mode");
+        assert!(origin_axes(&app).is_empty(), "hidden origin axes stay hidden in Joint Origin Simple mode");
+        assert!(!origin_point_shown(&app), "hidden origin point stays hidden in Joint Origin Simple mode");
+
+        // Between Two Faces mode: all three inputs (Face 1, Face 2, and optional Snap) keep a
+        // hidden Origin hidden.
+        let d = app.dialog.as_mut().unwrap();
+        let crate::dialogs::Kind::Assembly(crate::dialogs_assembly::Asm::JointOrigin { between_faces, .. }) = &mut d.kind else {
+            panic!("expected JointOrigin dialog");
+        };
+        *between_faces = true;
+        d.inputs = vec![
+            crate::selection::SelInput::new("joint_origin.face_1", crate::selection::PLANAR_FACES, false),
+            crate::selection::SelInput::new("joint_origin.face_2", crate::selection::PLANAR_FACES, false),
+            crate::selection::SelInput::new("joint_origin.snap_optional", crate::dialogs_assembly::SNAPS, false),
+        ];
+        for input in 0..3 {
+            app.dialog.as_mut().unwrap().active = input;
+            assert!(!app.origin_visible(), "#35040: hidden origin stays hidden on Joint Origin Between Two Faces input {input}");
+            assert!(origin_planes(&app).is_empty(), "hidden origin planes stay hidden on input {input}");
+            assert!(origin_axes(&app).is_empty(), "hidden origin axes stay hidden on input {input}");
+            assert!(!origin_point_shown(&app), "hidden origin point stays hidden on input {input}");
+        }
+
+        // When Origin is shown, Joint Origin respects it and leaves planes, axes and point visible.
+        app.set_origin_shown(true);
+        assert!(app.origin_visible(), "shown origin stays visible in Joint Origin");
+        assert_eq!(origin_planes(&app).len(), 3);
+        assert_eq!(origin_axes(&app).len(), 3);
+        assert!(origin_point_shown(&app));
     }
 
     /// A view from the top, orthographic, 800 × 600, its middle at `target`, `distance` away.
