@@ -4727,6 +4727,41 @@ fn the_patch_tool_takes_a_3d_spline() {
 }
 
 #[test]
+fn editing_a_patch_on_3d_loops_keeps_the_order_they_were_picked_in() {
+    // #35243: a Patch on two 3D loops, picked second loop first, comes back into the dialog and is
+    // confirmed unchanged: it must send the same `profiles_3d`, in the stored order (the bodies'
+    // names follow it), not the sketch's.
+    let mut app = app_with(json!([
+        {"command": "sketch.create", "params": {"plane": "XY"}},
+        {"command": "sketch.options", "params": {"sketch_3d": true}},
+        {"command": "sketch.line3d", "params": {"points": [[0, 0, 0], [10, 0, 10]]}},
+        {"command": "sketch.line3d", "params": {"points": [[10, 0, 10], [10, 10, 10]]}},
+        {"command": "sketch.line3d", "params": {"points": [[10, 10, 10], [0, 10, 0]]}},
+        {"command": "sketch.line3d", "params": {"points": [[0, 10, 0], [0, 0, 0]]}},
+        {"command": "sketch.line3d", "params": {"points": [[30, 0, 0], [40, 0, 10]]}},
+        {"command": "sketch.line3d", "params": {"points": [[40, 0, 10], [40, 10, 10]]}},
+        {"command": "sketch.line3d", "params": {"points": [[40, 10, 10], [30, 10, 0]]}},
+        {"command": "sketch.line3d", "params": {"points": [[30, 10, 0], [30, 0, 0]]}},
+        {"command": "sketch.finish", "params": {}}
+    ]));
+    let sk = app.session.doc.features.last().unwrap().id;
+    let st = app.session.model.state();
+    let ss = st.sketch(sk).unwrap();
+    assert_eq!(ss.profiles_3d.len(), 2, "two separate planar 3D loops");
+    let curve_of = |loop_index: usize| ss.profiles_3d[loop_index].outer_curves[0].clone();
+    let (first, second) = (curve_of(0), curve_of(1));
+    let mut d = start(&mut app, vec![], "surface.patch");
+    d.inputs[0].items = vec![Sel::SketchCurve { id: second, sketch: Some(sk) }, Sel::SketchCurve { id: first, sketch: Some(sk) }];
+    let cmds = apply_commands(&app, &d).unwrap();
+    assert_eq!(cmds[0].1, json!({"sketch": sk, "profiles_3d": [1, 0]}), "the loops in the order they were picked");
+    app.session.execute(&cmds[0].0, &cmds[0].1).unwrap();
+    let fid = app.session.doc.features.last().unwrap().id;
+    let back = crate::dialogs::for_feature(&app, fid, None).unwrap();
+    let again = apply_commands(&app, &back).unwrap();
+    assert_eq!(again[0].1["params"], cmds[0].1, "an unchanged edit sends the same loops in the same order");
+}
+
+#[test]
 fn split_body_by_a_planar_face_follows_edits_and_reopens_on_the_saved_body() {
     for surface in [false, true] {
         for moved in [false, true] {
@@ -7168,6 +7203,29 @@ fn editing_a_point_along_an_edge_takes_a_newly_picked_edge() {
     assert!(at(&h).is_some_and(|p| p.dist(Vec3::new(40.0, 15.0, 20.0)) < 1e-6), "the point moves to the new edge: {:?}", at(&h));
 }
 
+#[test]
+fn preselected_sketch_tangent_chain_keeps_the_run_up_to_a_fork() {
+    let mut app = app_with(json!([
+        {"command":"sketch.create","params":{"plane":"XY","name":"Route"}},
+        {"command":"sketch.line","params":{"points":[[0,0],[10,0],[20,0],[40,0]],"ids":["a","b","straight"]}},
+        {"command":"sketch.line","params":{"points":[[20,0],[40,0.2]],"ids":["fork"]}},
+        {"command":"sketch.finish","params":{}},
+        {"command":"sketch.create","params":{"plane":"XY","name":"Other"}},
+        {"command":"sketch.line","params":{"points":[[0,0],[10,0],[20,0]],"ids":["a","other"]}},
+        {"command":"sketch.finish","params":{}}
+    ]));
+    let sketch = app.session.doc.find_feature("Route").unwrap().id;
+    app.session.selection = vec![Sel::ExternalSketchCurve { sketch, id: "a".into() }];
+    let mut d = crate::dialogs::Dialog::for_command(&app, "solid.pipe").unwrap();
+    let pick = |id| crate::selection::curve_pick(id, sketch, None);
+    assert_eq!(d.inputs[0].items, [pick("a")]);
+    d.set_input_chain(&app.session, 0, true);
+    assert_eq!(d.inputs[0].items, [pick("a"), pick("b")]);
+    d.remove_listed(&app.session, 0, 1, &pick("b"));
+    d.sync_input_chains(&app.session);
+    assert!(d.inputs[0].items.is_empty());
+}
+
 /// Plane and Point Along Path with Tangent chain on light up the whole chain they run along,
 /// the picked edge first; off, or where the chain is the edge alone, only the picked edge. Editing
 /// a saved one shows its edge and chain picked again (#26900).
@@ -8464,6 +8522,32 @@ fn hovering_a_body_or_feature_row_lights_it_as_the_browser_does() {
     hover_handle(&mut h, &format!("dialog:list:{label}:1:remove"));
     assert_eq!(h.app.dialog.as_ref().unwrap().list_hover, Some((0, Sel::Feature { id: holes[0] })), "the second hole");
     assert_ne!(lit(&h), unlit, "the hole's faces light up");
+}
+
+/// #35555: a row of Move/Copy's Selection list lights its body in the view, as Combine's rows do,
+/// though the move's preview stands in for the body.
+#[test]
+fn hovering_a_move_selection_row_lights_its_body() {
+    let lit = |h: &crate::scenario::Harness| {
+        let m = crate::viewport::build_highlight(&h.app).merged();
+        (m.tris, m.lines, m.overlay, m.hidden)
+    };
+    let mut h = crate::scenario::Harness::new();
+    for (name, x) in [("Block", 0), ("Other", 40)] {
+        h.app.run("solid.box", json!({"corner": [x, 0, 0], "length": 20, "width": 20, "height": 20, "body_name": name})).unwrap();
+    }
+    h.app.session.selection = vec![Sel::Body { name: "Block".into() }, Sel::Body { name: "Other".into() }];
+    h.app.start("solid.move");
+    h.frames(3);
+    h.app.dialog.as_mut().unwrap().list_hover = None;
+    let label = open_list(&mut h, 0);
+    wait_feature_preview(&mut h);
+    let unlit = lit(&h);
+    hover_handle(&mut h, &format!("dialog:list:{label}:1:remove"));
+    assert!(matches!(h.app.dialog.as_ref().unwrap().list_hover, Some((0, Sel::Body { .. }))));
+    let hovered = lit(&h);
+    assert_ne!(hovered, unlit, "the body's edges light up");
+    assert_eq!(hovered.3, unlit.3, "as a whole body does: the edges behind it stay unseen");
 }
 
 /// #3683: removing a row of any multi-pick field changes what the dialog makes, and its
