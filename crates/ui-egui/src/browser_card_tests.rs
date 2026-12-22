@@ -1516,6 +1516,12 @@ fn isolate_in_a_placed_copys_group_menu_goes_by_that_copys_bodies() {
         let isolate = items.iter().find(|i| i.id == "ui.isolate").map(|i| i.params.clone());
         isolate.flatten().map(|p| p["bodies"].clone())
     };
+    let moved = |scope: &str| {
+        let items = crate::browser::group_items(&h.app, group, scope);
+        items.iter().find(|i| i.id == "ui.moveBodies").and_then(|i| i.params.clone()).map(|p| p["bodies"].clone())
+    };
+    assert_eq!(moved(&format!("o:{first}")), Some(json!(["KB"])), "Move/Copy takes the first placement's body (#36443)");
+    assert_eq!(moved(&format!("o:{second}")), Some(json!([copy])), "and in the copy the copy's body");
     assert_eq!(isolated(&format!("o:{first}")), Some(json!(["KB"])), "the first placement isolates its own body");
     assert_eq!(isolated(&format!("o:{second}")), Some(json!([copy])), "the copy isolates the copy's body");
 
