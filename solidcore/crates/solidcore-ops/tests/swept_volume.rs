@@ -2194,6 +2194,87 @@ fn a_torus_carried_along_a_line_keeps_its_holes_track() {
     assert!(refused <= 5, "{refused} refused");
 }
 
+/// Every fix on, on this thread: how the app runs the kernel.
+fn all_fixes() {
+    solidcore_ops::session::set_thread_fixes(
+        solidcore::kernel::UpstreamFixes::NAMES.iter().copied(),
+    )
+    .unwrap();
+}
+
+/// A ring standing on its edge and moved a little in its own plane, made by revolving a circle or
+/// by turning a flat one: the union of the ring with what its faces sweep is right or refused,
+/// never short of the hole's track. At each height the ring covers the stadium of its outer disc
+/// less the lens that disc's hole has in common with itself moved by `L`, as in
+/// [`a_torus_carried_along_a_line_keeps_its_holes_track`]. Checked with the kernel's fixes off, as
+/// these tests run, and on, as the app runs.
+#[test]
+fn a_standing_ring_moved_a_little_is_whole() {
+    let circle = Curve::Arc {
+        center: [0.0, 3.0, 0.0],
+        axis: [0.0, 0.0, 1.0],
+        reference: [1.0, 0.0, 0.0],
+        radius: 1.0,
+        start: 0.0,
+        end: TAU,
+    };
+    let revolved = revolve(&[circle], [0.0; 3], [1.0, 0.0, 0.0], TAU, true).unwrap();
+    let turned = make_torus([0.0; 3], 3.0, 1.0).unwrap();
+    turned
+        .transform(&affine::rotation([0.0; 3], [0.0, 1.0, 0.0], FRAC_PI_2).unwrap())
+        .unwrap();
+    // the stadium of a slice's outer disc less the lens its hole keeps, over the height
+    let expected = |l: f64| {
+        let slice = |w: f64| {
+            let (out, hole) = (3.0 + w, 3.0 - w);
+            let lens = 2.0 * hole * hole * det::acos(l / (2.0 * hole))
+                - l / 2.0 * det::sqrt(4.0 * hole * hole - l * l);
+            PI * out * out + 2.0 * out * l - lens
+        };
+        // over z = sin a, dz = cos a da, which is smooth to the ends (Simpson)
+        let n = 2000;
+        let step = PI / f64::from(n);
+        (0..=n)
+            .map(|k| {
+                let c = det::sin(step * f64::from(k));
+                let weight = f64::from(if k == 0 || k == n { 1 } else { 2 + 2 * (k % 2) });
+                weight * slice(c) * c
+            })
+            .sum::<f64>()
+            * step
+            / 3.0
+    };
+    assert!((expected(0.3) - 66.4156).abs() < 1e-3, "{}", expected(0.3));
+    let (mut built, mut wrong) = (0, Vec::new());
+    for fixes in [false, true] {
+        if fixes {
+            all_fixes();
+        }
+        for (name, ring) in [("revolved", &revolved), ("turned", &turned)] {
+            for l in [0.03, 0.1, 0.2, 0.3, 0.5, 0.6, 1.0, 1.5, 2.5] {
+                for by in [[0.0, l, 0.0], [0.0, 0.0, -l], [0.0, 0.6 * l, 0.8 * l]] {
+                    let volume = expected(l);
+                    match swept_volume(ring, &Motion::Slide { by }) {
+                        Ok(swept) => {
+                            built += 1;
+                            let v = swept.volume(1e-10);
+                            if !matches!(v, Ok(v) if (v - volume).abs() <= 1e-6 * volume) {
+                                wrong.push(format!(
+                                    "{name}, fixes {fixes}, by {by:?}: {v:?}, expected {volume}"
+                                ));
+                            }
+                        }
+                        Err(e) => println!("ring refused: {name}, fixes {fixes}, by {by:?}: {e}"),
+                    }
+                }
+            }
+        }
+    }
+    println!("rings built {built} of 108");
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(built >= 54, "{built} of 108 built");
+}
+
 /// Convex tools carried along one line, level and aslant: the tool's own volume and its
 /// silhouette along the path times the path's length.
 ///
