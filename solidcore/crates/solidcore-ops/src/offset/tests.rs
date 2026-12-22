@@ -9904,9 +9904,10 @@ mod drafts {
     ///
     /// The body is the block less the wedge and the hole, which lies inside the drafted block:
     /// (60 x 40 x 25 - 25² x 0.2 / 2 x 40 - 25 π x 25) s³. Its topology is the input's (7 faces,
-    /// 15 edges, 10 vertices; the hole's seam is not at +x, where T is, which the test checks)
-    /// with one more vertex, at T, which splits the side's top edge and the rim: 7 faces, 17
-    /// edges, 11 vertices. The top's region is simply connected (the rim touches its outer
+    /// 15 edges, 10 vertices; the hole's seam is turned 0.6131 rad from +x, where T is, as
+    /// SolidCraft's cylinder has it, and the test checks that no vertex is at T) with one more
+    /// vertex, at T, which splits the side's top edge and the rim: 7 faces, 17 edges, 11
+    /// vertices. The top's region is simply connected (the rim touches its outer
     /// boundary), so its boundary is one loop through T twice, of seven edge uses: three whole
     /// edges, the two pieces of the side's top edge and the rim's two pieces between T and the
     /// seam. With the bottom's two loops, V - E + F - (L - F) = 11 - 17 + 7 - 1 = 0, genus 1.
@@ -9940,6 +9941,14 @@ mod drafts {
             ("turned+far", Some(turned_far)),
         ];
         // (scale, how far the rim reaches past the side's top edge, faces, edges, vertices)
+        // the hole's tool, about the z axis, is turned by this before it is put in place
+        let (seam_cos, seam_sin) = (det::cos(0.6131), det::sin(0.6131));
+        let seam = [
+            [seam_cos, seam_sin, 0.0, 0.0],
+            [-seam_sin, seam_cos, 0.0, 0.0],
+            [0.0, 0.0, 1.0, 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
         let rows = [
             (0.01, 0.0, [7, 17, 11]),
             (1.0, 0.0, [7, 17, 11]),
@@ -9960,7 +9969,10 @@ mod drafts {
                 let z = placed(Z);
                 let pull = [z[0] - origin[0], z[1] - origin[1], z[2] - origin[2]];
                 let block = make_box([0.0; 3], [l, w, h]).unwrap();
-                let hole = make_cylinder([50.0 * s + e, 20.0 * s, 0.0], r, h).unwrap();
+                let hole = make_cylinder([0.0; 3], r, h).unwrap();
+                hole.transform(&seam).unwrap();
+                let place = crate::affine::translation([50.0 * s + e, 20.0 * s, 0.0]).unwrap();
+                hole.transform(&place).unwrap();
                 let b = crate::boolean::boolean(block, hole, crate::BooleanOp::Subtract)
                     .unwrap()
                     .unwrap();
