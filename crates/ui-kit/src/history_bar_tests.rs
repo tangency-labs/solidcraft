@@ -924,3 +924,35 @@ fn horizontal_scrollbar_uses_four_point_lane_below_chips() {
     rig.frame(Vec::new());
     assert!(rig.at("test:S0").x < first.x - 20.0, "dragging three points above the bottom scrolls the strip");
 }
+
+#[test]
+fn a_names_row_last_edited_has_an_accent_edge_on_its_plain_fill() {
+    let t = Tokens::get();
+    let accent = solidcraft_theme::TabAccent::for_ramp(&t, solidcraft_theme::AccentRamp::Main);
+    let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(200.0, 24.0));
+    let ctx = egui::Context::default();
+    let input = RawInput { screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(800.0, 300.0))), ..Default::default() };
+    let output = crate::test_support::raw_frame(&ctx, input, |ui| {
+        let chip = HistoryChip {
+            icon: "extrude",
+            name: "Extrude1",
+            icon_accent: None,
+            selected: false,
+            editing: false,
+            recent: true,
+            hovered: false,
+            dim: false,
+            suppressed: false,
+            error: false,
+            warning: false,
+            reference: false,
+            accent,
+            ink: None,
+        };
+        chip.paint(ui.painter(), rect, HistoryStyle::Names);
+    });
+    let (rects, _) = painted(&output);
+    let row = rects.iter().find(|r| r.rect == rect).unwrap_or_else(|| panic!("the row is painted"));
+    assert_eq!((row.fill, row.stroke.color), (egui::Color32::TRANSPARENT, accent.color));
+    assert!(row.stroke.width > 0.0);
+}

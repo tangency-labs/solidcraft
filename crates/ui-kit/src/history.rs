@@ -113,7 +113,8 @@ impl HistoryChip<'_> {
             t.border
         };
         let radius = if style == HistoryStyle::Icons { t.radius_lg } else { t.radius_sm };
-        if style != HistoryStyle::Names || self.error {
+        // A Names row has no edge of its own, but the step open for editing and the last one edited do.
+        if style != HistoryStyle::Names || self.error || self.editing || self.recent {
             let weight = if self.editing {
                 2.5
             } else if self.recent || (style == HistoryStyle::Icons && (self.selected || self.error)) {

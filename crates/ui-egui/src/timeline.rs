@@ -1230,10 +1230,6 @@ pub(crate) fn tick_feature_checks(app: &mut SolveApp, ctx: &egui::Context) {
 /// saved model is rebuilt beside it, and before the rebuild is taken (seconds).
 const OPEN_REBUILD_IDLE: f32 = 1.5;
 
-/// A design that opened as another build's saved model is the user's at once, while this build
-/// rebuilds it beside the window ([`solidcraft_engine::Session::settle_recheck`]): started once
-/// the window has been idle a moment (no input, no file being read or saved, no feature editor
-/// open), so it never competes with what the user does first, and taken on an idle frame too.
 /// The feature open for editing: in its window (Edit Feature), or the sketch being drawn on.
 pub(crate) fn editing_feature(app: &SolveApp) -> Option<u64> {
     app.dialog.as_ref().and_then(|d| d.editing.map(|(id, _)| id)).or(app.session.active_sketch)
@@ -1251,6 +1247,11 @@ pub(crate) fn last_edited(app: &SolveApp, id: u64) -> bool {
     app.tree.last_edited == Some(id) && editing_feature(app).is_none()
 }
 
+/// A design that opened as another build's saved model is the user's at once, while this build
+/// rebuilds it beside the window ([`solidcraft_engine::Session::settle_recheck`]): started once
+/// the window has been idle a moment (no input, no file being read or saved, no feature editor
+/// open), so it never competes with what the user does first, and taken on an idle frame too.
+///
 /// The running rebuild asks for no frames: it wakes the window once when it ends, and a body that
 /// came out differently is said on the status line with the feature that made it.
 pub(crate) fn tick_open_rebuild(app: &mut SolveApp, ctx: &egui::Context) {
