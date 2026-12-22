@@ -586,6 +586,136 @@ fn rib_to_the_next_face_fills_the_corner() {
     assert!(rel(volume(&mut s), 7500.0 + 400.0) < 1e-6);
 }
 
+/// The same 20 mm line at Z = 20, drawn on a vertical section or on the rim.
+fn divider_layout(direction: &str) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":30,"width":30,"height":3,"name":"Base","body_name":"Floor"}));
+    let y = if direction == "normal" { [0, 1, 0] } else { [0, 0, 1] };
+    run(&mut s, "sketch.create", json!({"plane":{"origin":[0,10,20],"x_dir":[1,0,0],"y_dir":y},"name":"Layout"}));
+    run(&mut s, "sketch.line", json!({"points":[[5,0],[25,0]],"ids":["l1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    s
+}
+
+#[test]
+fn rib_and_web_growth_offset_follow_the_picked_floor() {
+    for (command, direction) in [("solid.rib", "in_plane"), ("solid.web", "normal")] {
+        let mut s = divider_layout(direction);
+        let mut p = json!({"sketch":"Layout","curves":["l1"],"direction":direction,"thickness":2,"name":"Divider",
+            "growth_offset":"2 mm","to":{"face":[3,3,3]}});
+        let mut clear = s.scratch();
+        run(&mut s, command, p.clone());
+        // 2 below the rim to the floor at 3 gives 15. The wall is 20 long and 2 thick.
+        assert!(rel(volume(&mut s), 2700. + 40. * 15.) < 1e-6);
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let mut lost = s.scratch();
+        run(&mut s, "timeline.edit", json!({"feature":"Base","set":{"height":"4"}}));
+        assert!(rel(volume(&mut s), 3600. + 40. * 14.) < 1e-6);
+        run(&mut s, "solid.pattern.rectangular", json!({"features":["Divider"],"dir1":[0,1,0],"count1":2,"spacing1":10}));
+        assert!(rel(volume(&mut s), 3600. + 2. * 40. * 14.) < 1e-6);
+
+        p["clearance"] = json!(1);
+        run(&mut clear, command, p);
+        assert!(rel(volume(&mut clear), 2700. + 40. * 14.) < 1e-6);
+        run(&mut lost, "timeline.suppress", json!({"feature":"Base","suppressed":true}));
+        let error = lost.model.results.last().and_then(|r| r.error.as_deref()).unwrap_or_default();
+        assert!(error.contains("face"), "{command} lost face: {error}");
+    }
+}
+
+#[test]
+fn rib_and_web_reach_a_selected_face_past_a_ledge_on_the_same_body() {
+    for (command, direction) in [("solid.rib", "in_plane"), ("solid.web", "normal")] {
+        let mut s = divider_layout(direction);
+        run(&mut s, "solid.box", json!({"corner":[0,0,3],"length":2,"width":20,"height":6,"operation":"join"}));
+        run(&mut s, "solid.box", json!({"corner":[0,6,9],"length":30,"width":8,"height":1,"operation":"join"}));
+        run(
+            &mut s,
+            command,
+            json!({"sketch":"Layout","curves":["l1"],"direction":direction,"thickness":2,
+            "growth_offset":2,"to":{"face":[3,3,3]}}),
+        );
+        // The entire wall crosses the 1 mm ledge and reaches the floor another 6 mm below it.
+        let v = volume(&mut s);
+        assert!(rel(v, 2700. + 240. + 240. + 40. * 14.) < 1e-6, "{command}: {v}");
+    }
+}
+
+#[test]
+fn rib_and_web_keep_independent_depths_and_stops() {
+    for (command, direction) in [("solid.web", "in_plane"), ("solid.rib", "normal")] {
+        let mut base = divider_layout(direction);
+        run(&mut base, "construct.plane.offset", json!({"base":"XY","offset":25,"name":"Ceiling"}));
+        // The shifted start is Z = 18. The two sides reach 3 and 24, or run for their
+        // own fixed depths. Both forms measure depths from that same start.
+        for (ends, height) in [
+            (json!({"to":{"face":[3,3,3]},"to2":"Ceiling","clearance2":1}), 21.),
+            (json!({"depth":4,"to2":"Ceiling","clearance2":1}), 10.),
+            (json!({"to":{"face":[3,3,3]},"depth2":2}), 17.),
+            (json!({"depth":4,"depth2":2}), 6.),
+            (json!({}), 15.),
+        ] {
+            let mut s = base.scratch();
+            let mut p = json!({"sketch":"Layout","curves":["l1"],"thickness":2,"growth_offset":2,"direction":direction});
+            p.as_object_mut().unwrap().extend(ends.as_object().unwrap().clone());
+            run(&mut s, command, p.clone());
+            let v = volume(&mut s);
+            assert!(rel(v, 2700. + 40. * height) < 1e-6, "{command} {p}: {v}");
+            if p.get("to2").is_some() {
+                run(&mut s, "timeline.suppress", json!({"feature":"Ceiling","suppressed":true}));
+                assert!(s.model.results.last().and_then(|r| r.error.as_ref()).is_some());
+            }
+        }
+    }
+}
+
+#[test]
+fn rib_and_web_growth_lengths_follow_the_design_unit() {
+    for (command, direction) in [("solid.web", "in_plane"), ("solid.rib", "normal")] {
+        let mut s = divider_layout(direction);
+        run(&mut s, "construct.plane.offset", json!({"base":"XY","offset":7,"name":"Shelf"}));
+        run(&mut s, "document.units", json!({"units":"cm"}));
+        // The negative offset starts 2 mm above the sketch. Negative clearance runs 1 mm
+        // past the shelf, to Z = 6. The second side adds 3 mm to the 16 mm first side.
+        run(
+            &mut s,
+            command,
+            json!({"sketch":"Layout","curves":["l1"],"direction":direction,"thickness":"2 mm",
+            "growth_offset":-0.2,"to":"Shelf","clearance":-0.1,"depth2":0.3}),
+        );
+        let v = volume(&mut s);
+        assert!(rel(v, 2700. + 40. * 19.) < 1e-6, "{command}: {v}");
+    }
+}
+
+#[test]
+fn rib_growth_stops_at_a_sloping_plane_and_refuses_conflicting_ends() {
+    let mut base = divider_layout("normal");
+    let common = json!({"sketch":"Layout","curves":["l1"],"thickness":2,"direction":"normal","growth_offset":2});
+    let mut p = common.clone();
+    // At x = 5 the plane is Z = 7, at x = 25 it is 9. The wall's mean height is 10.
+    p["to"] = json!({"origin":[15,10,8],"normal":[-0.1,0,1]});
+    let mut s = base.scratch();
+    run(&mut s, "solid.rib", p);
+    assert!(rel(volume(&mut s), 2700. + 40. * 10.) < 1e-6);
+    for invalid in [
+        json!({"depth":3,"to":"XY"}),
+        json!({"to":"YZ"}),
+        json!({"depth2":3,"to2":"XY"}),
+        json!({"clearance":1}),
+        json!({"clearance2":2}),
+        json!({"depth2":0}),
+        json!({"to":{"face":[3,3,3]},"clearance":15}),
+        json!({"to":"XY","to2":{"face":[3,3,3]}}),
+        json!({"symmetric":true,"depth2":1}),
+        json!({"growth_offset":"1 deg"}),
+    ] {
+        let mut p = common.clone();
+        p.as_object_mut().unwrap().extend(invalid.as_object().unwrap().clone());
+        assert!(base.execute("solid.rib", &p).is_err(), "{p}");
+    }
+}
+
 /// A rib's or a web's depth, or an Align's turn, given as no number or expression (a number past
 /// 1e9, `true`, a list) is refused naming it, never read as left out: before, a rib with
 /// `depth: 1e10` was built to the next face and an Align with `angle: true` moved without a turn,

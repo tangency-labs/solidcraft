@@ -13,9 +13,19 @@ Add a grid of thin walls from several open sketch lines at once, each filled out
 | Curves | The open sketch lines, one wall per line. | Two crossing lines over a pocket. |
 | Direction | In plane: each wall fills within the sketch plane, Thickness across the plane. Normal: each wall grows along the sketch's normal, Thickness across its line. | Normal for walls standing in a pocket. |
 | Thickness | How thick each wall is. It starts at 2 mm. | 0.080 in for the ribs of a lightened pocket. |
-| Depth | How far each wall fills from the sketch. Empty means to the next face of the part. | Leave it empty to run the walls down to the floor. |
+| Growth offset | Shift the start from the sketch in the first growth direction. A negative value moves it back. | Enter 2 mm to leave room for a lid. |
+| Depth | How far the wall grows from its shifted start. Leave it empty to stop at the next face. | Use a fixed depth for a wall of known height. |
+| Stop at | Pick a planar face or plane in place of Depth. The wall grows toward that plane, past any nearer face. | Pick the tray floor to pass a ledge above it. |
+| Clearance | Stop short of the selected target by this distance along the growth direction. A negative value extends past it. | Enter 1 mm to leave a gap before the floor. |
+| Depth 2 or Second stop | Grow the other way from the same start. Enter a distance or pick a flat face or plane, with its own Clearance 2. Leave both empty for one side. | Grow down to a floor and 3 mm up toward a cover. |
 | Flip | Fill toward the other side of the sketch. | Turn it on if the preview grows away from the part. |
 | Extend ends (In plane only) | Off: each wall ends where its line ends. On: each line's open ends run on to the next face of the part, so a wall can reach the side even when its line stops short of it. A thin side can be skipped, so check the preview. It isn't shown when Direction is Normal. | Turn it on for In plane walls that meet a curved side. |
+
+#### Keep a divider below the lid
+
+Draw the divider on a rim plane at a height of 20 mm. Set Direction to Normal, pick the floor at 3 mm under Stop at and enter 2 mm for Growth offset. The divider starts at 18 mm and reaches the floor, giving a height of 15 mm. Raise the floor to 4 mm and the divider becomes 14 mm high. A Clearance of 1 mm above the original floor also gives a height of 14 mm.
+
+A selected face sets the direction, so Flip is hidden. Turn off Symmetric for independent stops. The wall follows the selected face's plane as the part changes. If that face or plane disappears, edit the feature and pick its replacement.
 
 #### Try it: divide a tray into four
 

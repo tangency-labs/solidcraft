@@ -26559,7 +26559,7 @@ fn pattern_seed_center(
             } else if matches!(src.kind, FeatureKind::Rib { .. }) {
                 // A rib is built against the bodies its sketch's frame shows, as its copies are.
                 let shown = targets_as_shown(st, src, &["*".to_string()])?;
-                for tool in more::rib_tools(vals, &shown, src, None)? {
+                for tool in more::rib_tools(doc, vals, st, &shown, src, None)? {
                     seed = seed.union(&tool.body.exact_bounds()?);
                 }
             } else {
@@ -29540,7 +29540,7 @@ fn pattern_tool_positions(
             .map(|body| Ok((Some(pattern_members::body_key(&body.name, &[])), pattern_markers::tool_positions(doc, st, src, &body.body)?)))
             .collect(),
         FeatureKind::Rib { .. } => {
-            let tools = more::rib_tools(vals, st, src, None)?;
+            let tools = more::rib_tools(doc, vals, st, st, src, None)?;
             tools.iter().map(|tool| Ok((None, pattern_markers::tool_positions(doc, st, src, &tool.body)?))).collect()
         }
         _ => {
@@ -30780,14 +30780,19 @@ fn replay_planned(
                 }
             }
             cut_slots = slot_stride.unwrap_or(1);
-        } else if let FeatureKind::Rib { .. } = &src.kind {
+        } else if let FeatureKind::Rib { extent, .. } = &src.kind {
             // A rib is built again at each copy of its sketch, against the bodies there (#4593):
             // its walls run until they meet the body, which may not lie the same way there. It
             // meets every body where its sketch's frame shows it (#17655).
+            // The join can split or consume the face the seed grew to. Resolve its stops in
+            // the state that still has that face, then meet them from each moved sketch.
+            let has_stop = extent.as_ref().is_some_and(|e| e.to.is_some() || e.to2.is_some());
+            let st = if has_stop { inputs.before(sources, src)? } else { st };
+            let _seed_frames = has_stop.then(|| ToolFrames::install(doc, src, st));
             let shown = targets_as_shown(st, src, &["*".to_string()])?;
             for placement in placements {
                 let m = transform(placement)?;
-                for t in more::rib_tools(vals, &shown, src, Some(&m))? {
+                for t in more::rib_tools(doc, vals, st, &shown, src, Some(&m))? {
                     // Each copy's faces are named as the rib's, with the instance.
                     copies.push(Traced { lineage: t.lineage.map(|l| l.copied(src.id, placement.instance)), body: t.body, recipe: None });
                 }

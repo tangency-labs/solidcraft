@@ -667,6 +667,28 @@ impl ExtrudeConvention {
     }
 }
 
+/// Optional start and stops of a Rib or Web. Both sides start at the shifted curves.
+/// A second distance or stop requests an independent second side.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct RibExtent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[walk(length = "Growth offset")]
+    pub growth_offset: Option<Expr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to: Option<PlaneRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[walk(length = "Clearance")]
+    pub clearance: Option<Expr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[walk(length = "Depth 2")]
+    pub depth2: Option<Expr>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub to2: Option<PlaneRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[walk(length = "Clearance 2")]
+    pub clearance2: Option<Expr>,
+}
+
 /// Extent of an extrude.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct Extent {
@@ -2838,6 +2860,8 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Depth")]
         depth: Option<Expr>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        extent: Option<Box<RibExtent>>,
         /// Fill toward the other side of the curves.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         flip: bool,

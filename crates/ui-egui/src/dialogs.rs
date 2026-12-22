@@ -515,6 +515,10 @@ crate::dialog_descriptor::dialog_descriptors! {
                 web: bool,
                 thickness: String,
                 depth: String,
+                growth_offset: String,
+                clearance: String,
+                depth2: String,
+                clearance2: String,
                 flip: bool,
                 /// Grow along the sketch normal rather than across the plane.
                 normal: bool,
@@ -1734,12 +1738,20 @@ impl Dialog {
                     web: id == "solid.web",
                     thickness: length_default(s, "2"),
                     depth: String::new(),
+                    growth_offset: String::new(),
+                    clearance: String::new(),
+                    depth2: String::new(),
+                    clearance2: String::new(),
                     flip: false,
                     normal: false,
                     extend: false,
                     symmetric: false,
                 },
-                vec![SelInput::new("Curves", CURVES, true)],
+                vec![
+                    SelInput::new("Curves", CURVES, true),
+                    SelInput::new("ui.rib_to", PLANES | PLANAR_FACES, false).tip("ui.rib_to_tip"),
+                    SelInput::new("ui.rib_to2", PLANES | PLANAR_FACES, false).tip("ui.rib_to2_tip"),
+                ],
             ),
             "solid.replace_face" => Dialog::new(
                 Kind::ReplaceFace,
@@ -5899,6 +5911,13 @@ fn pick_replaces_stored_reference(d: &Dialog, index: usize) -> bool {
 
 /// Saved planes/vectors/axes are real inputs even when they have no selection chip.
 fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> {
+    if matches!(d.kind, Kind::Rib { .. }) {
+        return match index {
+            1 => Some("to"),
+            2 => Some("to2"),
+            _ => None,
+        };
+    }
     if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. })) {
         return match index {
             0 => Some(crate::dialogs_surface::SPLIT_MISSING_TARGET),
@@ -11951,7 +11970,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             ("construct.plane.at_angle", p)
         }
-        Kind::Rib { web, thickness, depth, flip, normal, extend, symmetric } => {
+        Kind::Rib { web, thickness, depth, growth_offset, clearance, depth2, clearance2, flip, normal, extend, symmetric } => {
             need(0, "open sketch curves")?;
             let curves = sels(d, 0).curve_ids();
             let sketch = picks_sketch(app, sels(d, 0), None).ok_or("the curves must be in one sketch")?;
@@ -11962,7 +11981,22 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             if *symmetric {
                 p["symmetric"] = json!(true);
             }
-            put(&mut p, &[("depth", depth)]);
+            put(&mut p, &[("growth_offset", growth_offset)]);
+            for (input, key, distance, value, gap, amount) in
+                [(1, "to", "depth", depth, "clearance", clearance), (2, "to2", "depth2", depth2, "clearance2", clearance2)]
+            {
+                let target = match sels(d, input).first() {
+                    Some(pick) => Some(plane_arg(app, Some(pick))?),
+                    None if d.extra.contains_key(&format!("lost_{key}")) => return Err(tr!("ui.rib_to_lost").into()),
+                    None => d.extra.get(key).cloned(),
+                };
+                if let Some(target) = target {
+                    p[key] = target;
+                    put(&mut p, &[(gap, amount)]);
+                } else if input == 1 || !*symmetric {
+                    put(&mut p, &[(distance, value)]);
+                }
+            }
             (if *web { "solid.web" } else { "solid.rib" }, p)
         }
         Kind::Emboss { offset_x, offset_y, angle, .. } => {
@@ -16346,12 +16380,53 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::Rib { sketch, curves, thickness, depth, flip, web, normal, extend, symmetric, .. } => {
+        FeatureKind::Rib { sketch, curves, thickness, depth, extent, flip, web, normal, extend, symmetric, .. } => {
             let mut d = start(if *web { "solid.web" } else { "solid.rib" })?;
+            let e = extent.as_deref();
+            let length = |value: Option<&str>| value.map(|v| shown_expr(v, ValueKind::Length)).unwrap_or_default();
+            for (input, key, stop) in [(1, "to", e.and_then(|e| e.to.as_ref())), (2, "to2", e.and_then(|e| e.to2.as_ref()))] {
+                let Some(stop) = stop else { continue };
+                match stop {
+                    PlaneRef::Face { anchor, plane, .. } => {
+                        let found = anchor.as_deref().and_then(|a| {
+                            let (_, fallback) = s.placed_document().resolve_face_anchor_saved(a, f.component, &s.model.state(), Some(plane)).ok()?;
+                            if fallback.is_some() {
+                                return None;
+                            }
+                            crate::sketch_attachment_ui::anchored_faces(app, a).into_iter().next()
+                        });
+                        if let Some(pick) = found {
+                            d.inputs.get_mut(input)?.items = vec![pick];
+                        } else {
+                            d.extra.insert(format!("lost_{key}"), json!(true));
+                        }
+                    }
+                    PlaneRef::Placed { .. } => {
+                        let mut world = stop.clone();
+                        solidcraft_engine::doc::map_plane_ref(&feature_frame(s, f.component), &mut world);
+                        if let PlaneRef::Placed { origin, x_dir, y_dir } = world {
+                            d.extra.insert(key.into(), json!({"origin":pt_expr(&origin),"x_dir":pt(x_dir),"y_dir":pt(y_dir)}));
+                        }
+                    }
+                    _ => {
+                        refill_plane_input(s, &mut d, f.component, stop, input, key);
+                        if !matches!(stop, PlaneRef::Custom { .. }) {
+                            d.extra.remove(key);
+                            if d.inputs.get(input)?.items.is_empty() {
+                                d.extra.insert(format!("lost_{key}"), json!(true));
+                            }
+                        }
+                    }
+                }
+            }
             d.kind = Kind::Rib {
                 web: *web,
                 thickness: shown_expr(thickness, ValueKind::Length),
-                depth: depth.as_deref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),
+                depth: length(depth.as_deref()),
+                growth_offset: length(e.and_then(|e| e.growth_offset.as_deref())),
+                clearance: length(e.and_then(|e| e.clearance.as_deref())),
+                depth2: length(e.and_then(|e| e.depth2.as_deref())),
+                clearance2: length(e.and_then(|e| e.clearance2.as_deref())),
                 flip: *flip,
                 normal: *normal,
                 extend: *extend,

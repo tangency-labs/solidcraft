@@ -205,7 +205,7 @@ fn current_plane(app: &SolveApp, sketch: u64) -> Vec<Sel> {
 /// its sketch replaced ([`solidcraft_engine::doc::Document::anchored_face_indices`]'s note),
 /// which the sketch is placed on too, so it is lit. Empty when the sketch keeps only its saved
 /// plane: no face holds it then, and nothing is lit rather than a guess.
-fn anchored_faces(app: &SolveApp, anchor: &solidcraft_engine::doc::FaceAnchor) -> Vec<Sel> {
+pub(crate) fn anchored_faces(app: &SolveApp, anchor: &solidcraft_engine::doc::FaceAnchor) -> Vec<Sel> {
     let doc = app.session.placed_document();
     let placement: std::collections::HashSet<String> = doc
         .body_frames_with_source(&app.session.model.state())
