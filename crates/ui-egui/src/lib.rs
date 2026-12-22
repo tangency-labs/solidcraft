@@ -498,6 +498,7 @@ mod sketch_text_move;
 pub mod sketch_tools;
 mod sketch_transform_ui;
 mod sketch_view;
+pub(crate) mod small_window;
 pub mod smart_extrude;
 #[cfg(test)]
 mod smart_extrude_ui_tests;
@@ -526,6 +527,7 @@ use solidcraft_ui_kit::theme_options;
 mod test_pictures;
 #[cfg(test)]
 mod thin_extrude_tests;
+pub mod thread_sizes;
 pub mod tickets;
 pub mod timeline;
 pub mod timeline_2d;
@@ -546,6 +548,7 @@ use solidcraft_ui_intent as ui_intent;
 pub use solidcraft_ui_kit as ui_kit;
 #[cfg(test)]
 mod ui_kit_guard_tests;
+pub(crate) mod undo_merge;
 pub mod update;
 #[cfg(feature = "usage-stats")]
 pub mod usage_stats;
@@ -1302,6 +1305,8 @@ pub struct SolveApp {
     pub import_options: Option<import_options::Ask>,
     /// Files waiting for the current import dialog, in the order they were received.
     pub(crate) import_options_waiting: std::collections::VecDeque<import_options::Prompt>,
+    /// The picks of several files in File > Open that wait for a file's answer.
+    pub(crate) open_picks: Vec<import_options::Pick>,
     /// A linked design waiting for the configuration chosen in its saved file.
     pub(crate) insert_design_options: Option<insert_design_options::Ask>,
     /// Keep its components, as last chosen in Insert Design's panel (`dialogs_insert_design`):
@@ -1765,6 +1770,7 @@ impl SolveApp {
             revision_dialog: None,
             import_options: None,
             import_options_waiting: Default::default(),
+            open_picks: Vec::new(),
             insert_design_options: None,
             insert_design_keeps_components: false,
             plugin_menu: Default::default(),
@@ -4501,6 +4507,7 @@ impl SolveApp {
             t.spline_degree = sketch_palette::spline_degree(self);
             self.tool = Some(t);
             self.set_tool_hint(tools::hint(id));
+            sketch3d::tool_started(self);
             return;
         }
         // Insert Fastener and Standard Parts open the parts gallery first: a part is picked there,
@@ -5552,18 +5559,19 @@ impl SolveApp {
         let _ = file_load::begin_request(self, request);
     }
 
-    /// Ask for a file to open: a design, a CAD or mesh file, or a KiCad board.
+    /// Ask for one or more files to open: designs, CAD or mesh files, or KiCad boards.
     pub fn pick_open_file(&mut self) {
-        self.pick_open(|app, path| {
-            if let Some(path) = path {
-                if app.asks_svg_placement(&path) {
-                    dialogs_insert_drawing::start_open(app, path);
+        self.pick_open_many_for(&[], |app, paths| match paths.as_slice() {
+            [] => app.file_load.home_at_start = false,
+            [path] => {
+                if app.asks_svg_placement(path) {
+                    dialogs_insert_drawing::start_open(app, path.clone());
                 } else {
-                    app.open_chosen_file(&path);
+                    app.open_chosen_file(path);
                 }
-            } else {
-                app.file_load.home_at_start = false;
             }
+            // Several: each asks what it asks when picked alone, and they open in the order picked.
+            _ => import_options::open_several(app, paths),
         });
     }
 
@@ -6791,6 +6799,7 @@ impl SolveApp {
             self.home.open = false;
         }
         self.ui.layout.publish(ui.ctx());
+        small_window::update(self, ui.ctx());
         self.preferences.dialog_buttons.publish(ui.ctx());
         self.preferences.toast_place.publish(ui.ctx());
         scenario::clear_handles();
@@ -6887,11 +6896,16 @@ impl SolveApp {
         self.viewport.host_windows = ui_kit::Container::host_window_regions(ui.ctx());
         viewport::refresh_layout(self, ui.ctx());
         // Before the dialog: a click on the view's OK or Cancel is for this frame's dialog.
-        if self.view_windows.child_tool_owner(self.docs.current_tab()).is_none() {
+        let tool_here = self.view_windows.child_tool_owner(self.docs.current_tab()).is_none();
+        if tool_here {
             view_confirm::show(self, ui.ctx());
-            dialogs::show(self, ui.ctx());
         } else {
             self.viewport.host_confirm = None;
+        }
+        // After the confirm, whose footprint the buttons keep clear of; before the dialog.
+        small_window::show_buttons(self, ui.ctx());
+        if tool_here {
+            dialogs::show(self, ui.ctx());
         }
         issue_report::CadInput::block(self, ui, report_input);
         params_dialog::show(self, ui.ctx());

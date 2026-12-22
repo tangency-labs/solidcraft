@@ -1028,6 +1028,17 @@ pub fn swept_volume(b: &Body, motion: &solidcraft_kernel_api::sweep::SolidMotion
     }
 }
 
+/// Everything `b` passes through as it is carried along `path` without turning (its swept
+/// volume): a ball's canal, a solid of revolution upright along a planar path.
+///
+/// # Errors
+/// The kernel's refusal (a body or a path it cannot sweep, a path that comes back on itself).
+pub fn swept_volume_along(b: &Body, path: &[PathSeg]) -> Result<Body> {
+    match which(OpKind::Sweep) {
+        Which::Solidcore => crate::held_kernel::reran(OpKind::Sweep.name(), || Solidcore.swept_volume_along(b, path)),
+    }
+}
+
 /// A solid through closed planar sections in order.
 ///
 /// # Errors
