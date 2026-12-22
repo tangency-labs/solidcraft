@@ -1168,11 +1168,15 @@ fn save_drawing_file_as(app: &mut SolveApp, id: u64, file: &str) {
         match app.run("drawing.save_file", params) {
             Ok(saved) => {
                 let written = saved["path"].as_str().unwrap_or(&path).to_string();
+                crate::save_job::save_as_ended(app, &written, None);
                 app.home.add_recent(&written);
                 let name = std::path::Path::new(&written).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(written);
                 app.set_localized_status(tr!(app, "drawing.file_saved", name = &name), false);
             }
-            Err(error) => app.set_status(error, true),
+            Err(error) => match crate::save_job::save_as_ended(app, &path, Some(&error)) {
+                Some(folder) => crate::save_job::say_try_folder(app, &error, &folder),
+                None => app.set_status(error, true),
+            },
         }
     });
 }
@@ -1554,6 +1558,7 @@ fn ribbon_tabs(app: &mut SolveApp, ui: &mut egui::Ui, row: Rect) -> Option<bool>
             } else {
                 0.0
             },
+            fold_search: ui.ctx().content_rect().width() < crate::small_window::FULL_LAYOUT.x,
             buttons: jobs
                 .iter()
                 .map(|(id, label, ready)| ribbon::TabButton { id, label, ready: ready.as_ref().map(|_| ()).map_err(String::as_str) })
@@ -1599,16 +1604,21 @@ pub(crate) fn shell_cards(app: &SolveApp, available: Rect) -> crate::ui_kit::Car
     }
 }
 
-/// The ribbon is folded to its tab row (`ribbon_tabs_only`, #10112). The Render workspace keeps
-/// its own stage bar whole.
+/// The ribbon is folded to its tab row (`ribbon_tabs_only`, #10112), by the preference or for a
+/// short window. The Render workspace keeps its own stage bar whole.
 pub(crate) fn tabs_only(app: &SolveApp) -> bool {
-    app.preferences.ribbon_tabs_only && !crate::render_workspace::active(app)
+    (app.preferences.ribbon_tabs_only || !app.shell.small_window.bands.panels) && !crate::render_workspace::active(app)
+}
+
+/// The ribbon's buttons carry their labels: the preference, unless the window is too short.
+pub(crate) fn labels(app: &SolveApp) -> bool {
+    app.preferences.ribbon_labels && app.shell.small_window.bands.labels
 }
 
 /// The height the ribbon keeps from the view: the tab row alone while it is folded, whose panels
 /// then open over the view.
 pub(crate) fn reserved_height(app: &SolveApp) -> f32 {
-    if tabs_only(app) { TAB_ROW_HEIGHT + 1.0 } else { ribbon_height(app.preferences.ribbon_labels) }
+    if tabs_only(app) { TAB_ROW_HEIGHT + 1.0 } else { ribbon_height(labels(app)) }
 }
 
 /// Where one pass of the ribbon draws: the folded tab row, the whole ribbon, or the whole ribbon
@@ -1649,7 +1659,7 @@ pub(crate) fn pop_out_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, content: Rec
     let (height, margin) = if render {
         (crate::ui_kit::StageBar::HEIGHT, crate::ui_kit::StageBar::gap(layout))
     } else {
-        (ribbon_height(app.preferences.ribbon_labels), Container::for_layout(layout, Surface::Chrome).gap())
+        (ribbon_height(labels(app)), Container::for_layout(layout, Surface::Chrome).gap())
     };
     let top = reveal_top.unwrap_or(content.top());
     let slide = (height + 2.0 * margin) * (1.0 - fraction);
@@ -1739,7 +1749,7 @@ fn open_ribbon(app: &mut SolveApp, ui: &mut egui::Ui, available: Rect, folded: R
     let t = Tokens::get();
     let layout = app.ui.layout;
     let floating = Container::for_layout(layout, Surface::Panel).floating();
-    let full = ribbon_height(app.preferences.ribbon_labels);
+    let full = ribbon_height(labels(app));
     let cards = crate::ui_kit::Cards::new(available, layout, full, WORKSPACE_WIDTH);
     let r = if floating {
         Rect::from_min_max(cards.workspace.min, cards.ribbon.max)
@@ -1900,7 +1910,7 @@ pub(crate) fn tab_sections<'a>(root: &'a Node, tab: &str) -> &'a [Node] {
 
 impl<'n> RibbonPanels<'n> {
     fn new(app: &SolveApp, ui: &egui::Ui, tab: &str, sections: &'n [Node], painter: &egui::Painter) -> Self {
-        let labels = app.preferences.ribbon_labels;
+        let labels = labels(app);
         let open_menu = ui.ctx().data(|d| d.get_temp::<egui::Id>(egui::Id::unique("sc_panel_open")));
         // The legacy section keys still identify customization, drag targets and
         // geometry (collapsed icon, search highlight and total in the tooltip).
@@ -2233,7 +2243,7 @@ fn ribbon_contents(app: &mut SolveApp, ui: &mut egui::Ui, shape: RibbonShape) ->
     let t = Tokens::get();
     let layout = app.ui.layout;
     let host = Container::for_layout(layout, Surface::Chrome);
-    let labels = app.preferences.ribbon_labels;
+    let labels = labels(app);
     let group_height = if labels { GROUP_HEIGHT } else { ICON_GROUP_HEIGHT };
     let RibbonShape { floating, cards, r, ws, folded } = shape;
     {
@@ -3494,6 +3504,8 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     if app.sketch_notices.focus_shortcut(ctx, app.session.uid, app.view_windows.current_window()) {
         return;
     }
+    crate::sketch3d::follow_view(app);
+    crate::sketch3d::tab_shortcut(app, ctx);
     // Insert Design's options panel and configuration picker handle Escape before clean view.
     if crate::view_windows::is_clean(app)
         && app.insert_design_options.is_none()
@@ -3559,7 +3571,8 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
         || crate::dialogs_save_mesh::popup_open(ctx)
         || crate::opacity_menu::asking(app)
         || crate::hole_presets::name_prompt_open(app.dialog.as_ref())
-        || crate::personal_sheet_rules::name_prompt_open(app.dialog.as_ref());
+        || crate::personal_sheet_rules::name_prompt_open(app.dialog.as_ref())
+        || crate::thread_sizes::name_prompt_open(app.dialog.as_ref());
     // An inline editor, or a cell edit in a drawing table's window, owns the keyboard. egui takes
     // the focus from a field when Esc arrives, so the grid's own edit is asked, not the focus.
     let inline_editor = crate::dim_view::editing() || crate::drawing_workspace::table_window::editing(app, ctx);
@@ -5361,6 +5374,8 @@ mod header_report_tests {
             page: "https://example.invalid/release".to_string(),
             assets: Vec::new(),
             from_feed: false,
+            translated_notes: None,
+            notes_retry_after_s: None,
         });
         h.call("ui.resize", json!({"width":320,"height":720}));
         h.frames(3);
@@ -6367,6 +6382,10 @@ mod dropdown_tests {
             h.call("ui.set", json!({"layout":mode}));
             h.call("ui.resize", json!({"width":1200,"height":320}));
             h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+            h.frames(4);
+            // A window this short folds the ribbon to its tabs: the tab opens its panels.
+            assert!(tabs_only(&h.app));
+            h.step(&json!({"click":{"handle":"tab:SKETCH"}})).unwrap();
             h.frames(4);
             h.step(&json!({"click":{"handle":"panel:SKETCH:CREATE"}})).unwrap();
             h.frames(4);
@@ -9710,6 +9729,47 @@ mod command_start_tab_tests {
         let language = solidcraft_ui_text::Locale::for_language("de");
         assert_eq!(status, tr!(language, "ui.break_link_done", name = sentence));
         assert!(!status.contains(&stitch), "{status}");
+        let _ = std::fs::remove_dir_all(folder);
+    }
+
+    /// Break Link on a flexible hinge says two things (#34020): the joint it removed, and that
+    /// the parts move on their own now. Both reach Messages, and the status line keeps the last
+    /// warning rather than the plain done, which would hide them.
+    #[test]
+    fn ribbon_break_link_shows_every_warning_of_a_flexible_subassembly() {
+        let folder = std::env::temp_dir().join(format!("solidcraft-break-link-hinge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let (base, arm, hinge) = (folder.join("base.sc"), folder.join("arm.sc"), folder.join("hinge.sc"));
+        for (path, [length, width, height]) in [(&base, [40, 20, 5]), (&arm, [30, 4, 4])] {
+            let mut part = solidcraft_engine_app::session();
+            part.execute("solid.box", &json!({"length": length, "width": width, "height": height})).unwrap();
+            part.execute("file.save", &json!({"path": path})).unwrap();
+        }
+        let mut assembly = solidcraft_engine_app::session();
+        assembly.execute("component.insert_design", &json!({"path": base, "structure": true})).unwrap();
+        assembly.execute("component.insert_design", &json!({"path": arm, "translate": [0, 8, 5], "structure": true})).unwrap();
+        let origin = |part: &str| json!({"occurrence": part, "point": [0, 10, 7], "z": [0, 0, 1]});
+        let joint = json!({"type": "revolute", "name": "Hinge", "flip": true, "limits": [[-90, 90]], "a": origin("base"), "b": origin("arm")});
+        assembly.execute("joint.create", &joint).unwrap();
+        assembly.execute("file.save", &json!({"path": hinge})).unwrap();
+
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        let inserted = h.app.run("component.insert_design", json!({"path": hinge, "flexible": true})).unwrap();
+        let (component, occurrence) = (inserted["component"].as_u64().unwrap(), inserted["occurrence"].as_u64().unwrap());
+        h.app.ui.tab = "INSERT".into();
+        h.app.status = None;
+        h.app.run("select.set", json!({"items": [{"type": "occurrence", "path": [occurrence]}]})).unwrap();
+        h.app.start("component.break_link");
+        assert!(!h.app.session.doc.links.contains_key(&component), "the link is broken: {:?}", h.app.status);
+        let said: Vec<String> = h.app.messages.iter().map(|m| m.text.clone()).collect();
+        assert!(said.iter().any(|m| m.contains("removed") && m.contains("Hinge")), "Messages name the removed joint: {said:?}");
+        assert!(said.iter().any(|m| m.contains("move on its own")), "Messages say the parts are free now: {said:?}");
+        let (status, _, error) = h.app.status.clone().expect("the status line keeps a warning");
+        assert!(status.contains("move on its own"), "the last warning stays on the status line: {status}");
+        assert_ne!(status, tr!("ui.break_link_done", name = "hinge"));
+        assert!(!error);
         let _ = std::fs::remove_dir_all(folder);
     }
 
