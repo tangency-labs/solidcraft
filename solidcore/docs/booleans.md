@@ -1227,7 +1227,8 @@ What the port does today:
   `lens / tan(a)` (`section_touching_a_rim`, `surface/cone/p3.rs`): on the plane exactly,
   `lens` inside the wall, its vertex the touch both edges read, the foot of the axis on
   the plane at the rim, where the branch is split in two, so each edge meets it at a
-  piece's end. A plane face that runs on past the rim keeps the exact section in one
+  piece's end. Where the wall's sweep ends within the contact tolerance of the touch, the
+  branch stays whole and ends there. A plane face that runs on past the rim keeps the exact section in one
   piece: a vertex there, at an exact tangency with the face's own curve, is one the face
   narrows to (a chamfer between walls tangent to a round shoulder).
   A plane that leans a hair off a cylinder's axis direction, past the parallel test's angle

@@ -487,11 +487,21 @@ fn section_touching_a_rim(
                 3,
             ))
         };
-        // the two pieces either side of the touch (one where the sweep ends at it)
-        let halves = [
-            Extent1d::from_min_max(u_range.min(), u_range.max().min(0.0)),
-            Extent1d::from_min_max(u_range.min().max(0.0), u_range.max()),
-        ];
+        // The two pieces either side of the touch. Where the sweep or the far rim ends one
+        // within the contact tolerance of the touch (a wall swept from 1e-9 degrees short
+        // of it leaves 7e-11, too short a piece to hold a NURBS form), the branch stays
+        // whole: its end there is the touch, by the same tolerance.
+        // (the distance of the branch's point at `u` from its vertex)
+        let reach_of = |u: f64| det::hypot(a * (det::cosh(u) - 1.0), b * det::sinh(u));
+        let short = |u: f64| within_contact_tol(reach_of(u), contact_tol_3d(k), size);
+        let halves = if short(u_range.min()) || short(u_range.max()) {
+            vec![u_range]
+        } else {
+            vec![
+                Extent1d::from_min_max(u_range.min(), u_range.max().min(0.0)),
+                Extent1d::from_min_max(u_range.min().max(0.0), u_range.max()),
+            ]
+        };
         let mut pieces = Vec::new();
         for half in halves.into_iter().filter(|h| h.min() < h.max()) {
             pieces.extend(plane.trim_curve_to_plane_domain(k, other_domain, &branch(half), tol)?);
@@ -542,8 +552,8 @@ fn touch_on_a_side(
         Point2::new(lo.x, hi.y),
     ]
     .map(|uv| plane.evaluate_point_fast(uv));
-    (0..4).any(|i| {
-        let (from, to) = (corners[i], corners[(i + 1) % 4]);
+    let next = corners.iter().cycle().skip(1);
+    corners.iter().zip(next).any(|(&from, &to)| {
         let along = line_closest_point(from, to - from, touch).clamp(0.0, 1.0);
         let gap = (touch - (from + along * (to - from))).length();
         gap.is_finite() && within_contact_tol(gap, contact, size)
