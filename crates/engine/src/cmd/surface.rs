@@ -2149,6 +2149,28 @@ mod tests {
         s
     }
 
+    // The floor contact of a 3.5 mm round 22 mm along the seam lies 2 mm
+    // into the bend. Its angle is 2/10 radians and its radius is 10 - 3.5.
+    #[test]
+    fn surface_variable_radius_places_a_station_inside_the_bend() {
+        let mut s = tangent_wall_on_floor();
+        run(&mut s, "construct.point.vertex", json!({"point":{"point":[31,15,0]},"name":"Guide"}));
+        run(
+            &mut s,
+            "surface.fillet",
+            json!({
+                "a":{"body":"L","point":[10,0,5]}, "b":{"body":"Floor","point":[10,10,0]},
+                "type":"variable","radius":1,"radius2":3,"start":[0,0,0],"continuity":"g4",
+                "mid":[[0.2,2],[{"distance":"22 mm"},3.5],[{"construct_point":"Guide"},1.5]]
+            }),
+        );
+        let body = &s.model.state().body("L").unwrap().body;
+        let (sin, cos) = 0.2_f64.sin_cos();
+        let target = Vec3::new(20.0 + 6.5 * sin, 10.0 - 6.5 * cos, 0.0);
+        let miss = (0..body.edge_count()).filter_map(|i| solidcraft_kernel::edge_distance(body, i, target).unwrap()).fold(f64::INFINITY, f64::min);
+        assert!(miss < 1e-5, "floor contact missed by {miss} mm");
+    }
+
     #[test]
     fn surface_variable_radius_measures_across_the_arc_and_rebuilds() {
         // A 20 mm line, a quarter of R10, then a 10 mm line. The distance

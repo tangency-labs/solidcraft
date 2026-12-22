@@ -927,6 +927,57 @@ mod tests {
         }
     }
 
+    // A C1 radius law of two quadratic pieces, with a maximum at 0.2 radians
+    // along a quarter circle. Its second derivatives differ at the station.
+    #[test]
+    fn a_smooth_radius_station_runs_with_the_angle_in_both_directions() {
+        use crate::curve::arc::ArcDefinition;
+        use crate::curve::ellipse::Ellipse;
+        use std::f64::consts::FRAC_PI_2;
+
+        let k = Kernel::default();
+        let arc = ArcDefinition {
+            centre: Point3::new(0.0, 0.0, 0.0),
+            axis: Vec3::new(0.0, 0.0, 1.0),
+            reference: Vec3::new(1.0, 0.0, 0.0),
+            radius: 10.0,
+            start: 0.0,
+            end: FRAC_PI_2,
+        };
+        let curve = Curve::from(Ellipse::arc(&k, &arc).unwrap());
+        let ivl = curve.natural_interval();
+        let peak = 0.2 / FRAC_PI_2;
+        let law = FilletLaw::of_radii(
+            2,
+            &[0.0, 0.0, 0.0, peak, 1.0, 1.0, 1.0],
+            &[1.0, 3.5, 3.5, 1.5],
+            false,
+        )
+        .unwrap();
+        for reverse in [false, true] {
+            let mut along = law
+                .along_arc_length(&k, &curve, &ivl, reverse, 0.5)
+                .unwrap()
+                .unwrap();
+            for i in 0..=100 {
+                let t = ivl.evaluate(f64::from(i) / 100.0);
+                let p = curve.evaluate_point(&k, t).unwrap();
+                let angle = crate::math::det::atan2(p.y, p.x) / FRAC_PI_2;
+                let u = if reverse { 1.0 - angle } else { angle };
+                let expected = if u < peak {
+                    3.5 - 2.5 * (1.0 - u / peak).powi(2)
+                } else {
+                    3.5 - 2.0 * ((u - peak) / (1.0 - peak)).powi(2)
+                };
+                let [r, _, _] = along.evaluate(t, &ivl, reverse).unwrap();
+                assert!(
+                    (r - expected).abs() < 1e-10,
+                    "{reverse} {t}: {r} vs {expected}"
+                );
+            }
+        }
+    }
+
     /// A straight edge as a rational line whose weights are 0.001 and 1: its point is
     /// `x(t) = t / (0.001 (1 - t) + t)` along it, so the share of its length `x(t)` has come
     /// is that, rising from 0 to 1. The map, where it is made, follows it to `1e-9` and never

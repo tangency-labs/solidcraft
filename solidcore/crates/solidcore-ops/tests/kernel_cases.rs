@@ -2247,6 +2247,24 @@ fn chamfer_dispatch_preserves_order_direction_sizes_and_operand() {
 }
 
 #[test]
+fn surface_variable_section_replays_a_tangent_radius_law() {
+    session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
+    let body = Arc::new(solidcore_ops::make_box([0.; 3], [20.; 3]).unwrap());
+    let mut order = body.own_order();
+    order.edges.rotate_left(3);
+    let mut input = [Slot {
+        body,
+        order: Some(order),
+    }];
+    let step = serde_json::json!({"op":"fillet_smooth_law","params":{
+        "edges":{"kind":"edge","picked":[{"index":0}]},
+        "start":[0.,0.,0.], "degree":1, "knots":[0.,0.,1.,1.], "radii":[1.,2.], "order":1
+    }});
+    let out = call(&step, &mut input).unwrap().unwrap();
+    assert_eq!(out.body.kernel().face_list().len(), 7);
+}
+
+#[test]
 fn smooth_fillets_replay_the_requested_order_on_a_reordered_edge() {
     use solidcore::topology::face::p2 as face;
     session::set_thread_fixes(solidcore::kernel::UpstreamFixes::NAMES.iter().copied()).unwrap();
