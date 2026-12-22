@@ -8,6 +8,7 @@ use solidcraft_doc::drawing::view::{View, ViewKind, ViewPlace};
 use solidcraft_doc::drawing_view::{ViewDirection, ViewOverrides};
 use solidcraft_geom::Aabb2;
 use solidcraft_geom::drawing_view::NamedView;
+use solidcraft_geom::paper::text::TextRun;
 
 use super::*;
 use crate::drawing_dimension_paper::GAP_MM;
@@ -4278,21 +4279,21 @@ fn same_points(a: &[Vec2], b: &[Vec2], tolerance: f64) -> bool {
 }
 
 /// What `added`'s group on `sheet` draws: its strokes point by point, its arrowheads' tips and its
-/// text runs' origins.
-fn drawn_parts(sheet: &crate::drawing_scene::SheetScene, added: &Value) -> (Vec<Vec<Vec2>>, Vec<Vec2>, Vec<Vec2>) {
+/// text runs.
+fn drawn_parts<'a>(sheet: &'a crate::drawing_scene::SheetScene, added: &Value) -> (Vec<Vec<Vec2>>, Vec<Vec2>, Vec<&'a TextRun>) {
     use solidcraft_geom::paper::Item;
     let id = ids::decode(added["dimension"].as_str().unwrap()).unwrap();
     let group = sheet.scene.groups.iter().find(|g| g.object == id).unwrap_or_else(|| panic!("{} isn't drawn", added["dimension"]));
-    let (mut strokes, mut tips, mut origins) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut strokes, mut tips, mut runs) = (Vec::new(), Vec::new(), Vec::new());
     for item in &group.items {
         match item {
             Item::Stroke { path, .. } => strokes.push(std::iter::once(path[0].start()).chain(path.iter().map(|seg| seg.end())).collect()),
             Item::Fill { region } => tips.push(region.outer.segs[0].start()),
-            Item::Text(text) => origins.push(text.origin),
+            Item::Text(text) => runs.push(text),
             Item::Picture(_) => {}
         }
     }
-    (strokes, tips, origins)
+    (strokes, tips, runs)
 }
 
 /// Sheet 1 of the drawing open as a command reads it ([`crate::drawing_scene::as_shown`]): for a
@@ -4342,9 +4343,9 @@ fn inspect_says_where_a_dimension_sits_on_its_sheet() {
 
 /// The layout is where the sheet draws it, exactly, with no tolerance: on the plate's sheet, each of
 /// the five dimensions' extension lines is one of its group's strokes, its arrows' tips are its
-/// arrowheads' tips, and its text boxes' first corners are its text runs' origins, as one function
-/// lays both out through the same frame and both are moved by the view's centre. Asked before the
-/// sheet is drawn and after, the same. With the view moved from (150, 180) to (162, 173), every point
+/// arrowheads' tips, and each label has one box. Its runs share the first corner as their origin,
+/// even when ⌀ and the number use different fonts. Drawing the sheet leaves the layout unchanged.
+/// With the view moved from (150, 180) to (162, 173), every point
 /// moves by (12, -7) (within a rounding: the centre is added to the point once, not in two steps).
 #[test]
 fn the_layout_is_where_the_sheet_draws_it() {
@@ -4353,14 +4354,19 @@ fn the_layout_is_where_the_sheet_draws_it() {
     let before = read(&mut s);
     let sheet = sheet_now(&s);
     for (added, reply) in five.iter().zip(&before) {
-        let (strokes, tips, origins) = drawn_parts(&sheet, added);
+        let (strokes, tips, runs) = drawn_parts(&sheet, added);
         for line in layout_lines(reply, "extension_lines") {
             assert!(strokes.contains(&line), "{}: {line:?} isn't drawn: {strokes:?}", added["dimension"]);
         }
         let arrows: Vec<Vec2> = layout_arrows(reply).into_iter().map(|(tip, _)| tip).collect();
         assert_eq!(arrows, tips, "{}", added["dimension"]);
-        let firsts: Vec<Vec2> = layout_boxes(reply).into_iter().map(|corners| corners[0]).collect();
-        assert_eq!(firsts, origins, "{}", added["dimension"]);
+        let boxes = layout_boxes(reply);
+        assert_eq!(boxes.len(), 1, "{}", added["dimension"]);
+        let label: String = runs.iter().map(|run| run.text.as_str()).collect();
+        assert_eq!(label, reply["text"].as_str().unwrap(), "{}", added["dimension"]);
+        for run in runs {
+            assert_eq!(run.origin, boxes[0][0], "{}", added["dimension"]);
+        }
     }
     assert_eq!(read(&mut s), before, "the same once the sheet is drawn");
 
