@@ -7,8 +7,8 @@
 //! the neighbour runs:
 //! - the neighbour carried on leaves outward: where it meets the moved edge or its continuation;
 //! - the neighbour runs along the edge there, within the kernel's angle tolerance, and does not
-//!   curve outward (a rounded corner): at the moved edge's own end, joined to `P` by a straight
-//!   side square to the edge, the neighbour kept;
+//!   curve outward ([`rises`]; a rounded corner, or an arc drawn in two): at the moved edge's own
+//!   end, joined to `P` by a straight side square to the edge, the neighbour kept;
 //! - the neighbour itself heads outward (an inside corner), or runs along the edge and curves
 //!   outward: where the moved edge meets the neighbour, which is cut back to there, and left
 //!   out when they meet at its other end.
@@ -40,8 +40,8 @@ use crate::primitive::api_curves::create_line_segment;
 use crate::surface::extend::ExtendRefusal;
 
 use super::{
-    crossings, first_crossing, is_straight, outward, segment, too_far, unsupported, NewCurve, Use,
-    OP, REACH,
+    crossings, first_crossing, is_straight, outward, passes_through, segment, too_far, unsupported,
+    NewCurve, Use, OP, REACH,
 };
 
 /// Points an edge is tested at for being an arc ([`Curve::is_arc`]).
@@ -59,7 +59,8 @@ pub(super) struct Asked<'a> {
     pub(super) round: &'a [Use],
     /// The picked edge's offset, a curved edge's; none for a straight one.
     pub(super) moved: Option<&'a Curve>,
-    /// Whether the edge before, and the edge after, carried on, meets the moved edge itself.
+    /// Whether the edge before, and the edge after, carried on, meets the moved edge itself:
+    /// neither when they meet it the wrong way round.
     pub(super) met: [bool; 2],
     /// The face's normal: the loop runs round it counter-clockwise.
     pub(super) normal: Vec3,
@@ -202,13 +203,7 @@ fn curvature(k: &Kernel, c: &Curve, t: f64, from_left: bool, out: Vec3) -> Resul
 /// Whether the offset of the curved edge `picked`, `distance` outward, folds: the distance
 /// reaches the edge's radius of curvature on that side. Exact for an arc (its offset shrinks to
 /// the centre); a spline's curvature is read at [`FOLD_STEPS`] steps between its knots.
-pub(super) fn folds(
-    k: &Kernel,
-    picked: &Use,
-    normal: Vec3,
-    distance: f64,
-    tol: f64,
-) -> Result<bool> {
+fn folds(k: &Kernel, picked: &Use, normal: Vec3, distance: f64, tol: f64) -> Result<bool> {
     if is_straight(&picked.curve, tol)? {
         return Ok(false);
     }
@@ -216,12 +211,7 @@ pub(super) fn folds(
         let out = out_at(k, picked, false, normal)?;
         return Ok((center - picked.start(k)?).dot(out) > 0.0 && distance >= radius - tol);
     }
-    let (a, z) = (picked.interval.min(), picked.interval.max());
-    let (knots, _) = picked.curve.knots(k, None)?;
-    let mut stops = vec![a];
-    stops.extend(knots.into_iter().filter(|t| *t > a && *t < z));
-    stops.push(z);
-    for span in stops.windows(2) {
+    for span in stops_of(k, picked)?.windows(2) {
         let &[from, to] = span else { continue };
         for i in 0..=FOLD_STEPS {
             let t = from + (to - from) * (f64::from(i) / f64::from(FOLD_STEPS));
@@ -362,7 +352,7 @@ impl Path {
             Self::Spline(moved) => {
                 let moved = Curve::from(moved.copy());
                 let ray = Curve::from(create_line_segment(c.at, c.at + along * reach)?);
-                if let Some((p, t, _)) = first_crossing(k, &ray, &moved, c.at, tol)? {
+                if let Some((p, t, _)) = searched(first_crossing(k, &ray, &moved, c.at, tol))? {
                     // the intersector meets curves up to a thousandth apart: a ray that passes
                     // that near the end meets its continuation
                     if (moved.evaluate_point(k, t)? - p).length() <= tol {
@@ -498,21 +488,12 @@ fn ended(
     }
     let straight = is_straight(&c.neighbour.curve, tol)?;
     let far = c.far(k)?;
-    if lean >= -flat {
-        // how far a curved neighbour bends outward over its length, by its curvature here
-        let bend = if straight {
-            0.0
-        } else {
-            let own = curvature(k, &c.neighbour.curve, c.parameter(), c.at_max(), c.out)?;
-            0.5 * own * (far - c.at).length_squared()
-        };
-        if bend <= tol {
-            return Ok(End {
-                at: tip.at,
-                on: On::Past(0.0),
-                side: Side::Square,
-            });
-        }
+    if lean >= -flat && (straight || !rises(k, path, c, tol)?) {
+        return Ok(End {
+            at: tip.at,
+            on: On::Past(0.0),
+            side: Side::Square,
+        });
     }
     // the neighbour heads outward: the moved edge ends on it, or has passed its other end
     let passed = || too_far(ExtendRefusal::CrossesOutline);
@@ -541,6 +522,57 @@ fn ended(
             side: Side::Cut(cut),
         }
     })
+}
+
+/// Whether the curved neighbour of corner `c`, which runs along the picked edge there, curves
+/// outward: followed from the corner, it first strays more than `tol` to the outward side of
+/// both the edge's tangent and the circle an arc edge runs on. A neighbour on that very circle
+/// never does (its moved edge would never meet it), nor one between the two. Read at
+/// [`FOLD_STEPS`] steps between the neighbour's knots.
+fn rises(k: &Kernel, path: &Path, c: &Corner<'_>, tol: f64) -> Result<bool> {
+    let height = |p: Point3| {
+        let over = (p - c.at).dot(c.out);
+        let Path::Arc { center, .. } = path else {
+            return over;
+        };
+        let past = (p - *center).length() - (c.at - *center).length();
+        // outward is towards the centre of an arc that curves into the face
+        let inward = (*center - c.at).dot(c.out) > 0.0;
+        over.min(if inward { -past } else { past })
+    };
+    let u = c.neighbour;
+    let mut stops = stops_of(k, u)?;
+    if c.at_max() {
+        stops.reverse();
+    }
+    for span in stops.windows(2) {
+        let &[from, to] = span else { continue };
+        for i in 1..=FOLD_STEPS {
+            let t = from + (to - from) * (f64::from(i) / f64::from(FOLD_STEPS));
+            let h = height(u.curve.evaluate_point(k, t)?);
+            if h.abs() > tol {
+                return Ok(h > 0.0);
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// The ends of `u`'s interval and its curve's knots between them, in order.
+fn stops_of(k: &Kernel, u: &Use) -> Result<Vec<f64>> {
+    let (a, z) = (u.interval.min(), u.interval.max());
+    let (knots, _) = u.curve.knots(k, None)?;
+    let mut stops = vec![a];
+    stops.extend(knots.into_iter().filter(|t| *t > a && *t < z));
+    stops.push(z);
+    Ok(stops)
+}
+
+/// What the intersector found, `r`: a search it fails is refused; a stop (a cancellation, fuel
+/// run out) or a port defect is passed on ([`native_failure`]).
+fn searched<T>(r: Result<T>) -> Result<T> {
+    native_failure(r)?
+        .ok_or_else(|| unsupported("a moved edge the kernel cannot intersect with the outline"))
 }
 
 /// Where the moved edge, running on past its end `tip`, meets the curved neighbour of corner `c`
@@ -576,7 +608,7 @@ fn on_curved(
     };
     let corner = c.parameter();
     let mut best: Option<(Point3, f64, f64)> = None;
-    for (p, on_run, on_neighbour) in crossings(k, &c.neighbour.curve, &run, c.at, tol)? {
+    for (p, on_run, on_neighbour) in searched(crossings(k, &c.neighbour.curve, &run, c.at, tol))? {
         let nearer =
             best.is_none_or(|(_, _, t)| (on_neighbour - corner).abs() < (t - corner).abs());
         if nearer {
@@ -654,11 +686,11 @@ fn joined(k: &Kernel, c: &Corner<'_>, end: &End, tol: f64) -> Result<Vec<(NewCur
     Ok(curves)
 }
 
-/// Whether a new curve of the loop `curves` (each with whether it is new) crosses one it does
-/// not adjoin. [`super::curved`]'s own check compares adjoining curves too and leaves out the
-/// corner they share; here two that adjoin meet only at that corner by construction, and at a
-/// tangent corner the intersector, to a thousandth, can meet them beside it.
-fn crosses(k: &Kernel, curves: &[(NewCurve, bool)]) -> Result<bool> {
+/// Whether a new curve of the loop `curves` (each with whether it is new) crosses another. Two
+/// that adjoin cross where they meet again after parting ([`meet_again`]): at a tangent corner
+/// the intersector, to a thousandth, can also meet them beside the corner. ([`super::curved`]'s
+/// own check counts any point but the corner.)
+fn crosses(k: &Kernel, curves: &[(NewCurve, bool)], tol: f64) -> Result<bool> {
     let n = curves.len();
     for (i, (a, new)) in curves.iter().enumerate() {
         if !new {
@@ -666,21 +698,63 @@ fn crosses(k: &Kernel, curves: &[(NewCurve, bool)]) -> Result<bool> {
         }
         for (j, (b, also)) in curves.iter().enumerate() {
             let apart = i.abs_diff(j);
-            if apart <= 1 || apart + 1 == n || (*also && j < i) {
+            if apart == 0 || (*also && j < i) {
                 continue;
             }
-            match intersect_curves(k, &a.curve, &b.curve, false) {
-                Ok(_) => return Ok(true),
+            let found = match intersect_curves(k, &a.curve, &b.curve, false) {
+                Ok(found) => found,
                 Err(e)
                     if matches!(
                         e.intersect_failure(),
                         Some(IntersectFailure::NoIntersection)
-                    ) => {}
-                Err(e) => return Err(e),
+                    ) =>
+                {
+                    continue;
+                }
+                Err(e) => return searched(Err(e)),
+            };
+            if apart > 1 && apart + 1 != n {
+                return Ok(true);
+            }
+            for (&on_a, &on_b) in found.params1.iter().zip(&found.params2) {
+                if meet_again(k, &a.curve, &b.curve, on_a, on_b, tol)? {
+                    return Ok(true);
+                }
             }
         }
     }
     Ok(false)
+}
+
+/// Whether `a` and `b`, which share a corner, meet away from it at their parameters `on_a` and
+/// `on_b`: within `tol` of each other there, and farther apart half way along `a` from the
+/// corner (at a tangent corner they stay within it for a while).
+fn meet_again(k: &Kernel, a: &Curve, b: &Curve, on_a: f64, on_b: f64, tol: f64) -> Result<bool> {
+    let p = a.evaluate_point(k, on_a)?;
+    if (b.evaluate_point(k, on_b)? - p).length() > tol {
+        return Ok(false);
+    }
+    let (ia, ib) = (a.natural_interval(), b.natural_interval());
+    let ends = [
+        b.evaluate_point(k, ib.min())?,
+        b.evaluate_point(k, ib.max())?,
+    ];
+    // within ten of the tolerance, as the face constructor merges the loop's vertices
+    let near = |q: Point3, r: Point3| (q - r).length() <= 10.0 * tol;
+    for corner in [ia.min(), ia.max()] {
+        let q = a.evaluate_point(k, corner)?;
+        if !ends.iter().any(|e| near(*e, q)) {
+            continue;
+        }
+        if near(p, q) {
+            return Ok(false);
+        }
+        let between = a.evaluate_point(k, 0.5 * (corner + on_a))?;
+        if passes_through(k, b, between, tol)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The outer loop with its picked edge moved outward, each end where the module docs say.
@@ -774,7 +848,7 @@ pub(super) fn outline(k: &Kernel, asked: &Asked<'_>) -> Result<Outline> {
     if curves.len() < 2 {
         return Err(unsupported("a grown outline of one open edge"));
     }
-    if crosses(k, &curves)? {
+    if crosses(k, &curves, tol)? {
         return Err(too_far(ExtendRefusal::CrossesOutline));
     }
     Ok(Outline {

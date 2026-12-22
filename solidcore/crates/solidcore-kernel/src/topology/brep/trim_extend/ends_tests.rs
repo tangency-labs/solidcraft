@@ -368,6 +368,153 @@ fn a_side_ends_on_a_neighbour_that_curves_away_from_the_face() {
     assert_eq!(out.added.len(), 2);
 }
 
+/// The Bezier curve on `net`, of as many points as its degree and one.
+fn bezier(net: &[[f64; 2]]) -> Curve {
+    let points: Vec<CPoint> = net
+        .iter()
+        .map(|[x, y]| CPoint::new(*x, *y, 0.0, 1.0))
+        .collect();
+    let n = net.len();
+    let mut knots = vec![0.0; n];
+    knots.extend(vec![1.0; n]);
+    Curve::from(
+        BSplineCurve::from_data(3, n - 1, 2 * n - 1, n - 1, &points, &knots).expect("bezier"),
+    )
+}
+
+/// The L filled by the cubic Bezier (25, 10), (23, 10), (21, 10), (20, 15), which leaves the step's
+/// top without curvature: y = 10 + 5 t^3 and x = 25 (1 - t)^3 + 69 t (1 - t)^2 + 63 t^2 (1 - t) +
+/// 20 t^3. Moved up 3, the top still ends on it, at t = 0.6^(1/3).
+#[test]
+fn a_side_ends_on_a_neighbour_that_curves_away_from_no_curvature() {
+    let mut k = Kernel::default();
+    let mut curves = sides(&[
+        [20.0, 15.0],
+        [20.0, 25.0],
+        [0.0, 25.0],
+        [0.0, 0.0],
+        [40.0, 0.0],
+        [40.0, 10.0],
+        [25.0, 10.0],
+    ]);
+    curves.push(bezier(&[
+        [25.0, 10.0],
+        [23.0, 10.0],
+        [21.0, 10.0],
+        [20.0, 15.0],
+    ]));
+    let (b, f) = planar(&mut k, &curves);
+    let e = edge_between(&b, [40.0, 10.0], [25.0, 10.0]);
+    let out = extend_trim(&mut k, &b, f, e, 3.0).expect("cut back");
+    let t = det::cbrt(0.6);
+    let s = 1.0 - t;
+    let x = 25.0 * s * s * s + 69.0 * t * s * s + 63.0 * t * t * s + 20.0 * t * t * t;
+    assert_corners(
+        &out.brep,
+        &[
+            [20.0, 15.0],
+            [20.0, 25.0],
+            [0.0, 25.0],
+            [0.0, 0.0],
+            [40.0, 0.0],
+            [40.0, 13.0],
+            [x, 13.0],
+        ],
+    );
+    assert!(out.added.is_empty());
+}
+
+/// A neighbour that winds back over the moved side, the Bezier (25, 10), (5, 10), (14, 32),
+/// (30, -8), (34, 20), (34, 30): the line y = 13 meets it at x = 15.37, 24.39 and 25.77, so the
+/// side cut back to the first would cross the rest of it.
+#[test]
+fn a_side_that_would_cross_its_own_neighbour_again_is_refused() {
+    let mut k = Kernel::default();
+    let mut curves = sides(&[
+        [34.0, 30.0],
+        [34.0, 40.0],
+        [0.0, 40.0],
+        [0.0, 0.0],
+        [40.0, 0.0],
+        [40.0, 10.0],
+        [25.0, 10.0],
+    ]);
+    curves.push(bezier(&[
+        [25.0, 10.0],
+        [5.0, 10.0],
+        [14.0, 32.0],
+        [30.0, -8.0],
+        [34.0, 20.0],
+        [34.0, 30.0],
+    ]));
+    let (b, f) = planar(&mut k, &curves);
+    let e = edge_between(&b, [40.0, 10.0], [25.0, 10.0]);
+    assert_eq!(
+        refusal(extend_trim(&mut k, &b, f, e, 3.0)),
+        ExtendRefusal::CrossesOutline
+    );
+}
+
+/// The arc curving in drawn as two halves that meet at (20, 5): each moves out 1 with a square end
+/// there, and the second takes the first's away, so both give the whole arc's outline, its corners
+/// at y = -37.5 + sqrt(41.5^2 - 20^2) and (20, 4) between them.
+#[test]
+fn an_arc_drawn_in_two_extends_half_by_half() {
+    let mut k = Kernel::default();
+    let mut curves = sides(&[[40.0, 0.0], [40.0, 25.0], [0.0, 25.0], [0.0, 0.0]]);
+    curves.push(arc([20.0, -37.5], 42.5, [40.0, 0.0], [20.0, 5.0]));
+    curves.push(arc([20.0, -37.5], 42.5, [20.0, 5.0], [0.0, 0.0]));
+    let (b, f) = planar(&mut k, &curves);
+    let y = -37.5 + det::sqrt(41.5 * 41.5 - 400.0);
+    let e = edge_between(&b, [0.0, 0.0], [20.0, 5.0]);
+    let one = extend_trim(&mut k, &b, f, e, 1.0).expect("the left half");
+    assert_corners(
+        &one.brep,
+        &[
+            [0.0, y],
+            [20.0, 4.0],
+            [20.0, 5.0],
+            [40.0, 0.0],
+            [40.0, 25.0],
+            [0.0, 25.0],
+        ],
+    );
+    let e = edge_between(&one.brep, [20.0, 5.0], [40.0, 0.0]);
+    let two = extend_trim(&mut k, &one.brep, one.face, e, 1.0).expect("the right half");
+    assert_corners(
+        &two.brep,
+        &[[0.0, y], [20.0, 4.0], [40.0, y], [40.0, 25.0], [0.0, 25.0]],
+    );
+}
+
+/// A quarter round of radius 3 between the sides beside it, moved out alone: a little way (1), the
+/// sides carried on still meet it, at (17 + sqrt(4^2 - 3^2), 0) and (20, 3 - sqrt 7). By 2 they
+/// have crossed before it (past 3 (sqrt 2 - 1) = 1.24), and it ends square to itself instead: a
+/// quarter of radius 5, from (17, -2) to (22, 3).
+#[test]
+fn a_round_moved_past_where_its_sides_cross_ends_square() {
+    let mut k = Kernel::default();
+    let (b, f) = rounded(&mut k);
+    let e = edge_between(&b, [17.0, 0.0], [20.0, 3.0]);
+    let kept = [[3.0, 0.0], [20.0, 20.0], [0.0, 20.0], [0.0, 3.0]];
+    let out = extend_trim(&mut k, &b, f, e, 1.0).expect("carried");
+    let root = det::sqrt(7.0);
+    assert_corners(
+        &out.brep,
+        &[&kept[..], &[[17.0 + root, 0.0], [20.0, 3.0 - root]]].concat(),
+    );
+    let out = extend_trim(&mut k, &b, f, e, 2.0).expect("square");
+    assert_corners(
+        &out.brep,
+        &[
+            &kept[..],
+            &[[17.0, 0.0], [20.0, 3.0], [17.0, -2.0], [22.0, 3.0]],
+        ]
+        .concat(),
+    );
+    assert_eq!(out.added.len(), 2);
+}
+
 /// A hook over the lower arm: the arm's top (30, 5)-(5, 5) moved up 8 passes under the hook's end
 /// (20, 15)-(30, 15), and moved up 12 would cross it.
 #[test]

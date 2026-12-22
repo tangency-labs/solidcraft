@@ -3,6 +3,7 @@
 //! Areas are measured on meshes where a side is curved, so those are compared to 1e-4.
 
 use cad_geom::det::DetMath;
+use cad_geom::plane_geom::PlaneGeom;
 use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
 
@@ -73,6 +74,26 @@ fn an_arc_side_moved_too_far_says_why() {
         let e = extended(&s, &[Vec3::new(20.0, 5.0, 0.0)], ExtendLimit::Distance(d)).unwrap_err().to_string();
         assert!(e.contains(says), "{d}: {e}");
     }
+}
+
+/// An L on an arc curving out below (the circle of radius 42.5 about (20, 37.5) through (0, 0),
+/// (20, −5) and (40, 0)), its inside corner at (20, 10): the step's top (40, 10)-(20, 10) moved up
+/// 3 ends on the wall x = 20, 60 mm² more.
+#[test]
+fn a_side_at_an_inside_corner_of_a_sheet_with_a_curved_side_extends() {
+    let half = (20.0_f64 / 42.5).det_asin();
+    let arc = Seg2::Arc { center: Vec2::new(20.0, 37.5), radius: 42.5, start: -FRAC_PI_2 - half, sweep: 2.0 * half };
+    let s = sheet(vec![
+        arc,
+        line([40.0, 0.0], [40.0, 10.0]),
+        line([40.0, 10.0], [20.0, 10.0]),
+        line([20.0, 10.0], [20.0, 25.0]),
+        line([20.0, 25.0], [0.0, 25.0]),
+        line([0.0, 25.0], [0.0, 0.0]),
+    ]);
+    let out = extended(&s, &[Vec3::new(30.0, 10.0, 0.0)], ExtendLimit::Distance(3.0)).unwrap();
+    assert_area(&out, measure(&s).unwrap().area + 60.0);
+    assert_eq!((out.face_count(), out.edge_count()), (1, 6));
 }
 
 /// The 20 by 20 sheet with its lower corners rounded at 3: the side between them, 14 long, moves

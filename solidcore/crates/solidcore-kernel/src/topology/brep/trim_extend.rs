@@ -626,7 +626,12 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
         };
         let met0 = meets(v0, before.direction(k, true)?)?;
         let met1 = meets(v1, -after.direction(k, false)?)?;
-        let (Some((w0, t0)), Some((w1, t1))) = (met0, met1) else {
+        // a curved moved edge met the wrong way round: the neighbours have crossed before it
+        let crossed = |t0: f64, t1: f64| !straight && (t1 > t0) != picked.same;
+        let both = met0
+            .zip(met1)
+            .filter(|&((_, t0), (_, t1))| !crossed(t0, t1));
+        let Some(((w0, t0), (w1, t1))) = both else {
             // a neighbour misses the moved edge itself: its end found past its own ends, square
             // to the edge, or on the neighbour; moved through a point, the neighbours are carried
             if matches!(how, Move::Through(_)) {
@@ -638,7 +643,12 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
                     picked: &picked,
                     round: &round,
                     moved: moved.as_ref(),
-                    met: [met0.is_some(), met1.is_some()],
+                    // (at most one of them unless they have crossed)
+                    met: if met0.is_some() && met1.is_some() {
+                        [false, false]
+                    } else {
+                        [met0.is_some(), met1.is_some()]
+                    },
                     normal,
                     axes: [x, y],
                     distance,
@@ -658,7 +668,7 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
             );
         };
         // a straight moved edge still runs the way the picked one did, its new ends in order
-        // along it (a curved one is checked by its parameters at the ends, below: its chord
+        // along it (a curved one was checked by its parameters at the ends, above: its chord
         // need not run along its start tangent, as an arc's does not)
         if straight {
             let run = picked.direction(k, false)?;
@@ -708,15 +718,6 @@ pub(crate) fn grown(k: &Kernel, b: &Brep, f: FaceId, e: EdgeId, how: Move) -> Re
             let mut c = moved;
             let mut ivl = Extent1d::from_raw(t0.min(t1), t0.max(t1));
             c.trim(k, &mut ivl, TrimMode::Silent)?;
-            if (t1 > t0) != picked.same {
-                // an arc moved past its centre comes back turned over
-                if ends::folds(k, &picked, normal, distance, tol)? {
-                    return Err(too_far(ExtendRefusal::Folds));
-                }
-                return Err(unsupported(
-                    "the neighbours meet the moved edge the other way round",
-                ));
-            }
             new_outer.push(NewCurve {
                 from: Some(e),
                 curve: c,
