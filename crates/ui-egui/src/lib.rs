@@ -2804,9 +2804,11 @@ impl SolveApp {
                         self.set_status(language.diagnostic(w).to_string(), false);
                     }
                 }
-                // A linked design that couldn't be read keeps its bodies without history: say which and why.
+                // A linked design that couldn't be read keeps its bodies without history, the joints
+                // a flexible occurrence had go, and the kept parts move on their own: say each, so
+                // every one is in Messages and the last is on the status line (#34020).
                 "component.break_link" => {
-                    if let Some(w) = v.get("warnings").and_then(Value::as_array).and_then(|w| w.first()).and_then(Value::as_str) {
+                    for w in v.get("warnings").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
                         self.set_status(w.to_string(), false);
                     }
                 }
@@ -3453,15 +3455,22 @@ impl SolveApp {
             return;
         }
         let mut broken: Vec<String> = Vec::new();
+        // A link broken with warnings leaves them on the status line, not the plain done (#34020).
+        let mut warned = false;
         for component in components {
             let name = self.session.doc.components.iter().find(|c| c.id == component).map(|c| c.name.clone()).unwrap_or_default();
-            if let Err(why) = self.run("component.break_link", json!({ "component": component })) {
-                self.set_status(why, true);
-                return;
+            match self.run("component.break_link", json!({ "component": component })) {
+                Ok(v) => warned |= v.get("warnings").and_then(Value::as_array).is_some_and(|w| !w.is_empty()),
+                Err(why) => {
+                    self.set_status(why, true);
+                    return;
+                }
             }
             broken.push(name);
         }
-        self.set_localized_status(tr!("ui.break_link_done", name = &broken.join(", ")), false);
+        if !warned {
+            self.set_localized_status(tr!("ui.break_link_done", name = &broken.join(", ")), false);
+        }
     }
 
     /// Ground (or, when every one is already grounded, unground) the selected placements, the
@@ -4286,7 +4295,10 @@ impl SolveApp {
         if let (Some(sketch), "solid.box" | "solid.sphere" | "solid.torus" | "solid.wedge") = (previous_sketch, id) {
             for sel in &mut self.session.selection {
                 if let solidcraft_engine::Sel::SketchPoint { id } = sel {
-                    *sel = solidcraft_engine::Sel::ExternalSketchPoint { sketch, id: id.clone() };
+                    // A point kept from a sketch finished before names that sketch, not this one.
+                    let id = id.as_str();
+                    let (sketch, id) = solidcraft_engine::Sel::point_sketch(id).unwrap_or((sketch, id));
+                    *sel = solidcraft_engine::Sel::ExternalSketchPoint { sketch, id: id.to_string() };
                 }
             }
         }
@@ -4405,10 +4417,6 @@ impl SolveApp {
                 // A person started it, so an empty one goes when it finishes, as after Create Sketch.
                 self.session.mark_sketch_entered_by_person();
                 self.start("sketch.line3d");
-                if self.tool.as_ref().is_some_and(|tool| tool.cmd == "sketch.line3d") {
-                    let hint = tr!(self, "sketch.hint.create3d").to_owned();
-                    self.set_tool_hint(hint);
-                }
             } else {
                 self.restore_command_tab();
             }
