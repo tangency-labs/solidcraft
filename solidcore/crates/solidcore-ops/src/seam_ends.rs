@@ -1,0 +1,157 @@
+//! Where the faces beside a seam run on past its ends: a floor's cut edge going on beyond the
+//! foot of a wall that stands inside it. Read from a record, on its own edge and face order.
+
+use std::collections::BTreeSet;
+
+use cad_geom::plane_geom::PlaneGeom;
+use cad_geom::vec_geom::Vec3Geom;
+use solidcore_record::brep::Brep;
+use solidcore_record::{Plane, Vec3};
+
+use crate::eval_curve::ExactCurve;
+
+/// How far back past the square plane an edge must leave a seam's end to run on along the seam:
+/// the cosine of its angle to the seam, below which the two are square to each other.
+const RUNS_BACK: f64 = -1e-6;
+
+/// A face that runs on past an end of a seam.
+#[derive(Clone, Debug)]
+pub struct RunsOn {
+    /// The face's index in the record.
+    pub face: usize,
+    /// The plane through the seam's end, square to the seam there.
+    pub square: Plane,
+}
+
+/// The unit direction in which edge `e` leaves its vertex `v`; `None` where the edge has no
+/// curve to read or no length there.
+fn leaving(r: &Brep, e: usize, v: u32) -> Option<Vec3> {
+    let edge = r.edges.get(e)?;
+    let c = ExactCurve::read(edge.parameters()).ok()?;
+    let [t0, t1] = edge.interval;
+    let (t, sign) = if edge.vertices[0] == v {
+        (t0, 1.0)
+    } else {
+        (t1, -1.0)
+    };
+    let d = c.derivative(t)?;
+    let d = Vec3::new(d[0], d[1], d[2]) * sign;
+    let n = d.len();
+    (n.is_finite() && n > 0.0).then(|| d * (1.0 / n))
+}
+
+/// Every place where a face beside one of the edges `seams` runs on past the seam's end. A
+/// seam's end is a vertex only one seam edge has; the face runs on past it where its other edge
+/// at that vertex is free (no face across it) and leaves the vertex back past the plane square
+/// to the seam. A closed seam edge has no end.
+pub fn faces_running_on(r: &Brep, seams: &BTreeSet<usize>) -> Vec<RunsOn> {
+    let mut found = Vec::new();
+    for &e in seams {
+        let Some(edge) = r.edges.get(e) else { continue };
+        if edge.vertices[0] == edge.vertices[1] {
+            continue;
+        }
+        for v in edge.vertices {
+            let at_v = seams
+                .iter()
+                .filter(|&&s| r.edges.get(s).is_some_and(|x| x.vertices.contains(&v)))
+                .count();
+            if at_v != 1 {
+                continue;
+            }
+            let (Some(along), Some(p)) = (leaving(r, e, v), r.vertices.get(v as usize)) else {
+                continue;
+            };
+            let end = Vec3::new(p.point[0], p.point[1], p.point[2]);
+            for f in edge.uses.iter().map(|u| u.face) {
+                let runs_on = r.edges.iter().enumerate().any(|(g, x)| {
+                    g != e
+                        && x.vertices.contains(&v)
+                        && matches!(x.uses.as_slice(), [u] if u.face == f)
+                        && leaving(r, g, v).is_some_and(|d| d.dot(along) < RUNS_BACK)
+                });
+                if !runs_on {
+                    continue;
+                }
+                if let Some(square) = Plane::from_normal(end, along) {
+                    found.push(RunsOn {
+                        face: f as usize,
+                        square,
+                    });
+                }
+            }
+        }
+    }
+    found
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use solidcore_record::brep::{Curve, Edge, EdgeUseRef, Vertex};
+
+    /// A wall's foot from x = 0 to 20 (the seam, between the wall, face 0, and the floor, face
+    /// 1), where the floor's cut edge runs on to x = 30 past one end and its side leaves square
+    /// to the seam at the other, and the wall's sides rise from both: only the floor runs on,
+    /// past x = 20, cut there by the plane facing +x.
+    #[test]
+    fn only_the_face_whose_free_edge_goes_on_along_the_seam_runs_on() {
+        let points = [
+            [0.0, 0.0, 0.0],
+            [20.0, 0.0, 0.0],
+            [30.0, 0.0, 0.0],
+            [0.0, 9.0, 0.0],
+            [0.0, 0.0, 5.0],
+            [20.0, 0.0, 5.0],
+        ];
+        let edge = |a: u32, b: u32, faces: &[u32]| Edge {
+            curve: Curve::Line {
+                start: points[a as usize],
+                end: points[b as usize],
+            },
+            nurbs: None,
+            interval: [0.0, 1.0],
+            vertices: [a, b],
+            tolerance: 1e-6,
+            uses: faces
+                .iter()
+                .map(|&face| EdgeUseRef {
+                    face,
+                    r#loop: 0,
+                    position: 0,
+                    upper: false,
+                })
+                .collect(),
+        };
+        let r = Brep {
+            version: 1,
+            tolerance: 1e-6,
+            regions: Vec::new(),
+            shells: Vec::new(),
+            faces: Vec::new(),
+            edges: vec![
+                edge(0, 1, &[0, 1]),
+                // Named towards the seam's end, so read from its far end.
+                edge(2, 1, &[1]),
+                edge(0, 3, &[1]),
+                edge(0, 4, &[0]),
+                edge(1, 5, &[0]),
+            ],
+            vertices: points
+                .iter()
+                .map(|&point| Vertex {
+                    point,
+                    tolerance: 1e-6,
+                })
+                .collect(),
+        };
+        let found = faces_running_on(&r, &BTreeSet::from([0]));
+        assert_eq!(found.len(), 1, "{found:?}");
+        assert_eq!(found[0].face, 1);
+        let (o, n) = (found[0].square.origin, found[0].square.normal());
+        assert!((o - Vec3::new(20.0, 0.0, 0.0)).len() < 1e-12, "{o:?}");
+        assert!(n.cross(Vec3::X).len() < 1e-12, "{n:?}");
+        // With the cut edge a seam too, the seam ends at x = 30, where nothing runs on.
+        assert!(faces_running_on(&r, &BTreeSet::from([0, 1])).is_empty());
+    }
+}

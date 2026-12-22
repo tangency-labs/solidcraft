@@ -10,10 +10,8 @@
 
 use std::collections::BTreeSet;
 
-use cad_geom::plane_geom::PlaneGeom;
-use solidcore_ops::eval_curve::ExactCurve;
-use solidcore_record::{Plane, Vec3};
-use solidcraft_geom::Vec3Geom;
+use solidcore_ops::seam_ends::faces_running_on;
+use solidcore_record::Plane;
 
 use crate::body::Body;
 use crate::history::{BodyHistory, EdgeOrigin, FaceOrigin, History};
@@ -46,61 +44,15 @@ fn seam_edges(sewn: &Body) -> Result<BTreeSet<usize>> {
     Ok(crate::sewn_seams(sewn)?.into_iter().flatten().collect())
 }
 
-/// The unit direction in which record edge `e` leaves its vertex `v`; `None` where the edge has
-/// no curve to read or no length there.
-fn leaving(r: &solidcore_record::brep::Brep, e: usize, v: u32) -> Option<Vec3> {
-    let edge = r.edges.get(e)?;
-    let c = ExactCurve::read(edge.parameters()).ok()?;
-    let [t0, t1] = edge.interval;
-    let (t, sign) = if edge.vertices[0] == v { (t0, 1.0) } else { (t1, -1.0) };
-    let d = c.derivative(t)?;
-    let d = Vec3::new(d[0], d[1], d[2]) * sign;
-    let n = d.len();
-    (n.is_finite() && n > 0.0).then(|| d * (1.0 / n))
-}
-
 /// The faces on each side of record edge `e` (two for an edge between faces).
 fn faces_of(r: &solidcore_record::brep::Brep, e: usize) -> Vec<usize> {
     r.edges.get(e).map(|edge| edge.uses.iter().map(|u| u.face as usize).collect()).unwrap_or_default()
 }
 
-/// Every place in `body` (whose seam edges, by its own numbering, are `seams`) where a face beside
-/// a seam runs on past the seam's end: the face, the end's point and the unit direction the seam
-/// leaves it in. A seam's end is a vertex only one seam edge has; the face runs on past it where
-/// its other edge at that vertex is free (no face across it) and leaves the vertex back past the
-/// plane square to the seam, as a floor's cut edge running on beyond the wall standing on it does.
-fn running_on(body: &Body, seams: &BTreeSet<usize>) -> Vec<(usize, Vec3, Vec3)> {
-    let r = body.record();
-    let mut found = Vec::new();
-    for &e in seams {
-        let Some(edge) = r.edges.get(e) else { continue };
-        for v in edge.vertices {
-            let at_v = seams.iter().filter(|&&s| r.edges.get(s).is_some_and(|x| x.vertices.contains(&v))).count();
-            if at_v != 1 || edge.vertices[0] == edge.vertices[1] {
-                continue;
-            }
-            let (Some(along), Some(p)) = (leaving(r, e, v), r.vertices.get(v as usize)) else { continue };
-            for f in faces_of(r, e) {
-                // The face's other edge at the vertex, free and leaving it back along the seam.
-                let runs_on = r.edges.iter().enumerate().any(|(g, x)| {
-                    g != e
-                        && x.vertices.contains(&v)
-                        && matches!(x.uses.as_slice(), [u] if u.face as usize == f)
-                        && leaving(r, g, v).is_some_and(|d| d.dot(along) < -1e-6)
-                });
-                if runs_on {
-                    found.push((f, Vec3::new(p.point[0], p.point[1], p.point[2]), along));
-                }
-            }
-        }
-    }
-    found
-}
-
-/// The first place [`running_on`] finds: the face, and the plane through the seam's end square
-/// to the seam there.
+/// The first face beside a seam (`seams`, the body's own edge numbers) that runs on past the
+/// seam's end, and the plane through that end square to the seam ([`faces_running_on`]).
 fn next_cut(body: &Body, seams: &BTreeSet<usize>) -> Option<(usize, Plane)> {
-    running_on(body, seams).into_iter().find_map(|(f, p, along)| Some((f, Plane::from_normal(p, along)?)))
+    faces_running_on(body.record(), seams).into_iter().next().map(|cut| (cut.face, cut.square))
 }
 
 /// The edges of a body whose history (`h`, over the sewn body) says they come from an edge of
