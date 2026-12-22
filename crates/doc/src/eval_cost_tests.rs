@@ -66,6 +66,8 @@ pub(crate) struct Counts {
     pub apart_unions: usize,
     pub surfaces: usize,
     pub flats: usize,
+    /// The planar booleans a sheet's flat ran ([`crate::sheet_surface::planar_boolean`]).
+    pub flat_booleans: usize,
     pub joined_apart: usize,
     pub kept_checks: usize,
     pub detached_checks: usize,
@@ -143,6 +145,7 @@ thread_local! {
             apart_unions: 0,
             surfaces: 0,
             flats: 0,
+            flat_booleans: 0,
             joined_apart: 0,
             kept_checks: 0,
             detached_checks: 0,
@@ -293,6 +296,11 @@ pub(crate) fn count_flat() {
     count(|c| c.flats += 1);
 }
 
+/// A planar boolean run on this thread for a sheet's flat.
+pub(crate) fn count_flat_boolean() {
+    count(|c| c.flat_booleans += 1);
+}
+
 /// The searches `f` makes on this thread through all features or all bodies.
 fn searched(f: impl FnOnce()) -> usize {
     let n = counted(f);
@@ -367,6 +375,7 @@ pub(crate) fn add(delta: Counts) {
         apart_unions,
         surfaces,
         flats,
+        flat_booleans,
         joined_apart,
         kept_checks,
         detached_checks,
@@ -421,6 +430,7 @@ pub(crate) fn add(delta: Counts) {
         c.apart_unions += apart_unions;
         c.surfaces += surfaces;
         c.flats += flats;
+        c.flat_booleans += flat_booleans;
         c.joined_apart += joined_apart;
         c.kept_checks += kept_checks;
         c.detached_checks += detached_checks;
