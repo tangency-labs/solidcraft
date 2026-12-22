@@ -562,9 +562,10 @@ pub trait FilletSolverOps {
         Ok(Vec::new())
     }
 
-    /// Not upstream: whether the stations crowded at the trace's ends are cut off
-    /// ([`uncrowded`]): the solver's law was read off its edge (`FilletLaw::measured`).
-    fn cuts_crowded_ends(&mut self) -> bool {
+    /// Not upstream: whether the trace's ends are cut back to what the round needs of them
+    /// ([`within_reach`], [`uncrowded`]): the solver's law was read off its edge
+    /// (`FilletLaw::measured`).
+    fn cuts_ends_back(&mut self) -> bool {
         false
     }
 
@@ -1068,6 +1069,58 @@ fn geom_rail(pseudo: &FilletBrep, geom: FilletGeomId, rail: usize) -> Result<Edg
 }
 
 // ---- helpers --------------------------------------------------------------------------------
+
+/// The stations `pnts` of a trace without those far past the ends of both faces: from each end,
+/// up to the first station that is still needed. A station is needed where either contact lies
+/// over its face's own surface, and past the last such one as far as half the distance between
+/// that one's two contacts.
+///
+/// The run-on carries the round over the ends of its faces. A trace runs on by half the edge's
+/// length and by the round's reach, over continued faces and a continued law that bend away from
+/// anything drawn, and a skin that cannot be held to its balls out there refused the round though
+/// all of it that was kept is good. A face whose own domain is not known keeps every station.
+fn within_reach<S: FilletSolverOps>(solver: &S, k: &Kernel, pnts: Vec<TsectPnt>) -> Vec<TsectPnt> {
+    let contacts = |p: &TsectPnt| -> Option<([Point3; 2], bool)> {
+        let mut over = false;
+        let mut at = [Point3::UNDEF; 2];
+        for ((rail, s), slot) in SRFS.into_iter().enumerate().zip(at.iter_mut()) {
+            let base = solver.rail_base_surface(rail)?;
+            let (uv, own) = (p.uv_pos(s), base.natural_uv_domain_if_built());
+            let (lo, hi) = (own.min(), own.max());
+            if !(lo.x < hi.x && lo.y < hi.y) {
+                return None;
+            }
+            over |= lo.x <= uv.x && uv.x <= hi.x && lo.y <= uv.y && uv.y <= hi.y;
+            *slot = base.evaluate_point(k, uv).ok()?;
+        }
+        Some((at, over))
+    };
+    let Some(seen) = pnts.iter().map(contacts).collect::<Option<Vec<_>>>() else {
+        return pnts;
+    };
+    let (Some(first), Some(last)) = (
+        seen.iter().position(|(_, over)| *over),
+        seen.iter().rposition(|(_, over)| *over),
+    ) else {
+        return pnts;
+    };
+    // how far past the station `i` is kept
+    let past = |i: usize| seen.get(i).map_or(0.0, |([a, b], _)| 0.5 * a.distance(*b));
+    let t = |i: usize| pnts.get(i).map_or(0.0, |p| p.curve_parameter);
+    let (lo, hi) = (t(first) - past(first), t(last) + past(last));
+    let from = pnts
+        .iter()
+        .rposition(|p| p.curve_parameter <= lo)
+        .unwrap_or(0);
+    let to = pnts
+        .iter()
+        .position(|p| p.curve_parameter >= hi)
+        .unwrap_or(pnts.len());
+    pnts.into_iter()
+        .take(to.saturating_add(1))
+        .skip(from)
+        .collect()
+}
 
 /// The share of a trace's length within which [`uncrowded`] keeps one station at each end.
 const CROWDED_END: f64 = 0.005;
@@ -2280,9 +2333,10 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
             }
         }
 
-        // (not upstream) nor do the stations crowded at either end carry anything
-        if solver.cuts_crowded_ends() {
-            pnts = uncrowded(pnts);
+        // (not upstream) nor does what runs on far past the faces, or the stations crowded at
+        // either end, carry anything
+        if solver.cuts_ends_back() {
+            pnts = uncrowded(within_reach(solver, k, pnts));
         }
 
         // 4. Build array of knots

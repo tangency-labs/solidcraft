@@ -48,7 +48,7 @@ use crate::{Result, SolidError, Vec3};
 const OP: &str = "blend::fillet_law::FilletLaw::hold_line_radii";
 
 /// How many points evenly along the hold line are read besides its own.
-pub const HOLD_SAMPLES: usize = 129;
+pub const HOLD_SAMPLES: usize = 257;
 
 /// Points of the line nearer than this share of its length are read as one.
 const SAME_POINT: f64 = 1e-6;

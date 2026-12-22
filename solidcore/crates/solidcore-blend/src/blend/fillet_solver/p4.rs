@@ -5416,7 +5416,7 @@ impl crate::blend::fillet_intersector::FilletSolverOps for IntersectorSolver<'_>
         self.ops.radius_corner_parameters()
     }
 
-    fn cuts_crowded_ends(&mut self) -> bool {
+    fn cuts_ends_back(&mut self) -> bool {
         self.ops
             .variable_radius_mut()
             .is_some_and(|v| v.fillet_law().measured)
