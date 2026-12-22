@@ -777,7 +777,10 @@ their definitions are combined although they lie farther apart than the two tole
 the corner and not `e3`, and the union was refused
 (`a_wedge_whose_side_leaves_a_shared_corner_at_a_shallow_angle_joins_its_plate`,
 `solidcore/tests/boolean_api.rs`). With no such `e3` the crossing stays: two walls that leave a
-corner at a shallow angle and cross beyond it are one up to the crossing and two past it.
+corner at a shallow angle and cross beyond it are one up to the crossing and two past it. It
+stays too where a face of `e1` and a face of `e2` are flush, in one plane and facing one way, as
+the caps of two bodies of one height are (`flush_faces`): there the merge can refuse, without
+the crossing, a cut, an intersection or a union that it builds with it.
 
 **What a vertex stands for.** The points a proto vertex takes for one become one vertex in each
 body, placed at one of them, and that vertex stands for all of them: a curve that fixed another of
