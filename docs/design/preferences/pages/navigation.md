@@ -18,7 +18,7 @@ its own page." Tag: In profile. Source today: Navigation page (`prefs/navigation
 
 | Label | Control | Edits | Default | Hover | Figure | Notes |
 |---|---|---|---|---|---|---|
-| Origin / View centre / Under the cursor | Three picture cards (196 x 133.5) | `Prefs.orbit_around` (`OrbitAround`: Origin, ViewCentre, Cursor); `Prefs.orbit_cursor` is the older boolean for the cursor choice | ViewCentre | none | `orbit-origin`, `orbit-centre`, `orbit-cursor` | |
+| Origin / Model centre / View centre / Under the cursor | Four picture cards | `Prefs.orbit_around` (`OrbitAround`: Origin, ModelCentre, ViewportCentre, Cursor) | ModelCentre | none | `orbit-origin`, `paint_orbit`, `orbit-centre`, `orbit-cursor` | Changing the mouse mapping preserves the orbit choices. |
 
 ## Orbit style
 

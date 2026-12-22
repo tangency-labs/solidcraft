@@ -69,7 +69,6 @@ fn radial_shadow(p: &Painter, centre: Pos2, radius: Vec2, ink: Color32) {
 
 /// Orbit cards share a deliberately positioned model; only the pivot and its explanatory
 /// cue move. The arc's arrowhead is tangent to the projected ground-plane ellipse.
-#[cfg(any(test, feature = "test-support"))]
 pub fn paint_orbit(p: &Painter, rect: Rect, pivot: usize) {
     let t = Tokens::get();
     let c = Canvas { rect };
@@ -91,7 +90,7 @@ pub fn paint_orbit(p: &Painter, rect: Rect, pivot: usize) {
         p.line_segment([centre, c.at(x - 11.0, y + 5.5)], grey);
     }
     if pivot == 1 {
-        // A restrained screen-space crosshair makes "View center" distinct from origin.
+        // A small crosshair marks the middle of the model.
         let guide = Stroke::new(c.width(1.0), t.form_dim.gamma_multiply(0.7));
         for (a, b) in [((x - 9.0, y), (x - 5.0, y)), ((x + 5.0, y), (x + 9.0, y)), ((x, y - 9.0), (x, y - 5.0))] {
             p.line_segment([c.at(a.0, a.1), c.at(b.0, b.1)], guide);
