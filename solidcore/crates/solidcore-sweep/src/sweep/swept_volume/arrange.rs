@@ -29,6 +29,8 @@ use super::planar::{after, Seg, P2};
 
 /// Samples of a Bézier before the point nearest a given one is refined by Newton's steps.
 const NEAREST_SAMPLES: usize = 32;
+/// The work of finding two Béziers' crossings, in edges a point's depth in a polygon is taken to.
+const CROSSING_WORK: usize = 256;
 /// Subdivisions of two Béziers before their crossing is refined by Newton's steps.
 const DEEPEST: usize = 48;
 
@@ -315,6 +317,10 @@ pub(super) fn loops(
         })
         .collect();
     for i in 0..n {
+        // the boxes, sixteen to an edge's work
+        if !cover.spend((n - i) / 16) {
+            return None;
+        }
         for j in (i + 1)..n {
             let (Some(bi), Some(bj)) = (boxes.get(i), boxes.get(j)) else {
                 continue;
@@ -341,6 +347,9 @@ pub(super) fn loops(
                     }
                 }
                 continue;
+            }
+            if !cover.spend(CROSSING_WORK) {
+                return None;
             }
             for (u, v) in crossings(a, b, eps) {
                 // a crossing within eps of a segment's end is taken at that end (so no piece

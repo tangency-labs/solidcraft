@@ -45,6 +45,9 @@ pub trait Rigid {
     fn breaks(&self) -> &[f64] {
         &[]
     }
+    /// The largest number it is given by: how far from the origin it reaches for its axes, slides
+    /// or path.
+    fn largest(&self) -> f64;
     /// Whether it keeps every plane square to `n` on itself: every turn about an axis along
     /// `n`, no move along it.
     fn keeps_plane(&self, n: V) -> bool;
@@ -223,6 +226,18 @@ impl Moves {
         })
     }
 
+    /// The largest number the steps are given by: how far their axes and slides reach, together.
+    pub(super) fn largest(&self) -> f64 {
+        self.steps
+            .iter()
+            .map(|m| match *m {
+                Motion::Slide { by } => norm(by),
+                Motion::Turn { point, .. } => norm(point),
+                Motion::Screw { point, rise, .. } => norm(point) + rise.abs(),
+            })
+            .sum()
+    }
+
     /// `p` moved by the fraction `t` of the motion, and its velocity there (per unit `t`): each
     /// step carries the velocity so far by its turn and adds its own.
     #[must_use]
@@ -314,6 +329,9 @@ impl Rigid for CheckedMoves {
         #[allow(clippy::cast_precision_loss)]
         Some((0..=count).map(|k| k as f64 / count as f64).collect())
     }
+    fn largest(&self) -> f64 {
+        self.0.largest()
+    }
     fn keeps_plane(&self, n: V) -> bool {
         let along = |a: V| norm(cross(a, n)) <= 1e-12 * norm(a);
         self.0.steps.iter().all(|m| match *m {
@@ -343,6 +361,8 @@ pub struct Framed {
     third: Vec<f64>,
     /// Its knots strictly inside the range, as fractions of it.
     breaks: Vec<f64>,
+    /// How far its control points lie from the origin.
+    largest: f64,
 }
 
 impl Framed {
@@ -350,12 +370,14 @@ impl Framed {
     /// its weight `w`), with z axis `up`.
     ///
     /// # Errors
-    /// [`Refusal::Motion`] for a curve that is malformed (its knots decreasing among them), has
-    /// a weight not above zero, does not lie in a plane square to `up`, or whose tangent
-    /// vanishes anywhere or cannot be shown not to ([`tangent_never_vanishes`]); for one with a
-    /// gap or a corner at a knot (the frame would jump there, and what the tool sweeps turning
-    /// from one side to the other is not in the motion), or that turns too much to be cut into
-    /// [`MOST_INTERVALS`] intervals ([`turning_grid`]); for an `up` of no length.
+    /// [`Refusal::Path`] for a curve that is malformed (its knots decreasing among them) or has a
+    /// weight not above zero; [`Refusal::PathOutOfPlane`] for one not in a plane square to `up`;
+    /// [`Refusal::PathStops`] for one whose tangent vanishes anywhere or cannot be shown not to
+    /// ([`tangent_never_vanishes`]); [`Refusal::PathCorner`] for one with a gap or a corner at a
+    /// knot (the frame would jump there, and what the tool sweeps turning from one side to the
+    /// other is not in the motion); [`Refusal::TurnsTooMuch`] for one that turns too much to be
+    /// cut into [`MOST_INTERVALS`] intervals ([`turning_grid`]); [`Refusal::Motion`] for an `up`
+    /// of no length.
     pub fn new(
         degree: usize,
         knots: &[f64],
@@ -364,26 +386,26 @@ impl Framed {
     ) -> Result<Framed, Refusal> {
         let up = unit(up).ok_or(Refusal::Motion)?;
         if points.len() <= degree || knots.len() != points.len() + degree + 1 {
-            return Err(Refusal::Motion);
+            return Err(Refusal::Path);
         }
         if knots.iter().any(|k| !k.is_finite())
             || points
                 .iter()
                 .any(|p| !p.iter().all(|x| x.is_finite()) || p[3] <= 0.0)
         {
-            return Err(Refusal::Motion);
+            return Err(Refusal::Path);
         }
         if knots.windows(2).any(|w| matches!(w, [a, b] if b < a)) {
-            return Err(Refusal::Motion);
+            return Err(Refusal::Path);
         }
         let (Some(&r0), Some(&r1)) = (knots.get(degree), knots.get(points.len())) else {
-            return Err(Refusal::Motion);
+            return Err(Refusal::Path);
         };
         if r1 <= r0 {
-            return Err(Refusal::Motion);
+            return Err(Refusal::Path);
         }
         // in one plane square to `up`: every control point at one height along it
-        let first = points.first().ok_or(Refusal::Motion)?;
+        let first = points.first().ok_or(Refusal::Path)?;
         let base = [first[0], first[1], first[2]];
         let size = points
             .iter()
@@ -393,7 +415,7 @@ impl Framed {
             .iter()
             .any(|p| dot(sub([p[0], p[1], p[2]], base), up).abs() > 1e-9 * size)
         {
-            return Err(Refusal::Motion);
+            return Err(Refusal::PathOutOfPlane);
         }
         let ctrl = points
             .iter()
@@ -414,14 +436,14 @@ impl Framed {
             })
             .collect();
         if !tangent_never_vanishes(&curve, degree, knots, &homogeneous) {
-            return Err(Refusal::Motion);
+            return Err(Refusal::PathStops);
         }
         if !joins_smoothly(&curve, degree, knots, [r0, r1]) {
-            return Err(Refusal::Motion);
+            return Err(Refusal::PathCorner);
         }
         // about a point of its own, so its place far from the origin costs no digits
         let near = EvalCurve::new(degree, knots.to_vec(), homogeneous);
-        let (grid, breaks) = turning_grid(&near, [r0, r1], up).ok_or(Refusal::Motion)?;
+        let (grid, breaks) = turning_grid(&near, [r0, r1], up).ok_or(Refusal::TurnsTooMuch)?;
         let third = grid
             .windows(2)
             .map(|w| {
@@ -435,7 +457,7 @@ impl Framed {
                 .map(|d| d * (1.0 + 1e-6) / ((b - a) * (b - a) * (b - a)))
             })
             .collect::<Option<Vec<_>>>()
-            .ok_or(Refusal::Motion)?;
+            .ok_or(Refusal::Path)?;
         let mut f = Framed {
             curve,
             range: [r0, r1],
@@ -445,10 +467,11 @@ impl Framed {
             grid,
             third,
             breaks,
+            largest: norm(base) + size,
         };
-        let (c, d1, _) = f.frame(0.0).ok_or(Refusal::Motion)?;
+        let (c, d1, _) = f.frame(0.0).ok_or(Refusal::Path)?;
         f.start = c;
-        f.tangent = unit(d1).ok_or(Refusal::Motion)?;
+        f.tangent = unit(d1).ok_or(Refusal::Path)?;
         Ok(f)
     }
 
@@ -543,6 +566,9 @@ impl Rigid for Framed {
     }
     fn breaks(&self) -> &[f64] {
         &self.breaks
+    }
+    fn largest(&self) -> f64 {
+        self.largest
     }
     fn keeps_plane(&self, n: V) -> bool {
         norm(cross(n, self.up)) <= 1e-12 * norm(n)
@@ -1186,11 +1212,11 @@ pub(crate) mod tests {
         assert!(quarter(&[0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).is_ok());
         assert_eq!(
             quarter(&[0.0, 0.5, 0.0, 1.0, 1.0, 1.0]).err(),
-            Some(Refusal::Motion)
+            Some(Refusal::Path)
         );
         assert_eq!(
             quarter(&[0.0, 0.0, 0.0, 1.0, 1.0, 0.5]).err(),
-            Some(Refusal::Motion)
+            Some(Refusal::Path)
         );
     }
 
@@ -1218,7 +1244,7 @@ pub(crate) mod tests {
         let knots = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
         assert_eq!(
             Framed::new(3, &knots, &cusp, [0.0, 0.0, 1.0]).err(),
-            Some(Refusal::Motion)
+            Some(Refusal::PathStops)
         );
         // (s³ + s/10, s², 0): its tangent (3s² + 1/10, 2s, 0) never vanishes
         let smooth = bezier([
@@ -1365,9 +1391,9 @@ pub(crate) mod tests {
             let points = [[0.0, 0.0, 0.0, 1.0], [5.0, 0.0, 0.0, 1.0], end];
             Framed::new(1, &knots, &points, [0.0, 0.0, 1.0]).err()
         };
-        assert_eq!(to([5.0, 5.0, 0.0, 1.0]), Some(Refusal::Motion));
-        assert_eq!(to([5.0, 1e-3, 0.0, 1.0]), Some(Refusal::Motion));
-        assert_eq!(to([0.0, 0.0, 0.0, 1.0]), Some(Refusal::Motion));
+        assert_eq!(to([5.0, 5.0, 0.0, 1.0]), Some(Refusal::PathCorner));
+        assert_eq!(to([5.0, 1e-3, 0.0, 1.0]), Some(Refusal::PathCorner));
+        assert_eq!(to([0.0, 0.0, 0.0, 1.0]), Some(Refusal::PathCorner));
         assert_eq!(to([9.0, 0.0, 0.0, 1.0]), None);
         // a gap: the knot between taken more often than the degree
         let points =
@@ -1375,7 +1401,45 @@ pub(crate) mod tests {
         let knots = [0.0, 0.0, 0.5, 0.5, 1.0, 1.0];
         assert_eq!(
             Framed::new(1, &knots, &points, [0.0, 0.0, 1.0]).err(),
-            Some(Refusal::Motion)
+            Some(Refusal::PathCorner)
+        );
+    }
+
+    /// A path that climbs out of the plane square to `up`, and one that turns too far, are refused
+    /// as that.
+    #[test]
+    fn a_path_out_of_the_plane_or_winding_too_far_is_refused_as_that() {
+        let knots = [0.0, 0.0, 1.0, 1.0];
+        let climbs = [[0.0, 0.0, 0.0, 1.0], [10.0, 0.0, 5.0, 1.0]];
+        assert_eq!(
+            Framed::new(1, &knots, &climbs, [0.0, 0.0, 1.0]).err(),
+            Some(Refusal::PathOutOfPlane)
+        );
+        // a hundred and eighty turns, a quarter to a span
+        let n = 720_usize;
+        let w = core::f64::consts::FRAC_1_SQRT_2;
+        let ring = [
+            [1.0, 0.0, 1.0],
+            [1.0, 1.0, w],
+            [0.0, 1.0, 1.0],
+            [-1.0, 1.0, w],
+            [-1.0, 0.0, 1.0],
+            [-1.0, -1.0, w],
+            [0.0, -1.0, 1.0],
+            [1.0, -1.0, w],
+        ];
+        let points: Vec<[f64; 4]> = (0..=2 * n)
+            .map(|k| ring[k % 8])
+            .map(|[x, y, w]| [x, y, 0.0, w])
+            .collect();
+        let mut knots = vec![0.0; 3];
+        for k in 1..n {
+            knots.extend([k as f64; 2]);
+        }
+        knots.extend([n as f64; 3]);
+        assert_eq!(
+            Framed::new(2, &knots, &points, [0.0, 0.0, 1.0]).err(),
+            Some(Refusal::TurnsTooMuch)
         );
     }
 

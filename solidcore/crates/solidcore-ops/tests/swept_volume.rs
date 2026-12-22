@@ -2131,6 +2131,63 @@ fn a_bar_turned_close_to_its_axis_keeps_the_small_hole() {
     }
 }
 
+/// A bar turned a whole turn closer still to its axis leaves a hole of radius `d`: built with it,
+/// or refused with a reason in words, never a bare status.
+#[test]
+fn a_bar_turned_very_close_to_its_axis_is_built_or_refused_by_name() {
+    for d in [3e-4, 1e-4, 3e-5, 1e-5, 3e-6, 1e-7] {
+        let bar = make_box([d, -1.0, 0.0], [2.0, 2.0, 2.0]).unwrap();
+        let moves = Moves {
+            steps: vec![Motion::Turn {
+                point: [0.0; 3],
+                axis: [0.0, 0.0, 1.0],
+                angle: TAU,
+            }],
+        };
+        match swept_volume_moved(&bar, &moves) {
+            Ok(b) => {
+                let (record, _) = b.to_record().unwrap();
+                assert!(record.faces.iter().any(|f| f.loops.len() == 2), "{d}");
+            }
+            Err(e) => assert!(matches!(e, Error::Unsupported(_)), "{d}: {e:?}"),
+        }
+    }
+}
+
+/// A motion of two hundred turns, cancelled while its region is built, stops soon after.
+#[test]
+fn a_motion_of_many_turns_is_cancelled_part_way() {
+    use solidcore_ops::cancel::{within, CancelToken};
+    let bar = make_box([1.0, -1.0, 0.0], [2.0, 2.0, 2.0]).unwrap();
+    let moves = Moves {
+        steps: vec![
+            Motion::Turn {
+                point: [0.0; 3],
+                axis: [0.0, 0.0, 1.0],
+                angle: 200.0 * TAU,
+            },
+            Motion::Slide {
+                by: [30.0, 0.0, 0.0],
+            },
+        ],
+    };
+    let token = CancelToken::new();
+    let (told, seen) = std::thread::scope(|s| {
+        let from_here = token.clone();
+        let cancels = s.spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            from_here.cancel();
+            std::time::Instant::now()
+        });
+        let out = within(&token, || swept_volume_moved(&bar, &moves));
+        assert!(matches!(out, Err(Error::Cancelled)), "{:?}", out.err());
+        let seen = std::time::Instant::now();
+        (cancels.join().unwrap(), seen)
+    });
+    // a tenth of a second or so, with room for a busy machine
+    assert!(seen.duration_since(told).as_secs() < 10);
+}
+
 /// swept/plus-cut-wheel: a wheel (radius 40 about the vertical line through (−50, 0), z from −8
 /// to −2) cut by a plus (four arms 30 long and 8 wide, z from −10 to 0) turning about the z axis
 /// while the wheel turns two thirds as fast the other way: seen from the wheel, the plus turns
@@ -2220,6 +2277,51 @@ fn a_key_carried_along_an_arc_is_turned_about_its_centre() {
         4.0 * area,
         2.0 * area + 4.0 * perimeter,
     );
+}
+
+/// A path with a corner, with a cusp or climbing out of the plane is refused as that.
+#[test]
+fn a_path_no_frame_follows_is_refused_with_the_reason() {
+    let key = make_box([-1.5, -0.8, -1.5], [3.0, 1.6, 4.0]).unwrap();
+    let line = [0.0, 0.0, 0.5, 1.0, 1.0];
+    let cubic = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+    for (degree, knots, points, why) in [
+        (
+            1,
+            line.to_vec(),
+            vec![[0.0, 0.0, 0.0], [10.0, 0.0, 0.0], [10.0, 10.0, 0.0]],
+            "corner",
+        ),
+        (
+            3,
+            cubic.to_vec(),
+            vec![
+                [0.0; 3],
+                [10.0, 10.0, 0.0],
+                [0.0, 10.0, 0.0],
+                [10.0, 0.0, 0.0],
+            ],
+            "cusp",
+        ),
+        (
+            1,
+            vec![0.0, 0.0, 1.0, 1.0],
+            vec![[0.0; 3], [10.0, 0.0, 5.0]],
+            "leaves the plane",
+        ),
+    ] {
+        let path = Curve::Nurbs {
+            degree,
+            points: points.iter().map(|p| [p[0], p[1], p[2], 1.0]).collect(),
+            knots,
+        };
+        let r = swept_volume_framed(&key, &path, [0.0, 0.0, 1.0]);
+        assert!(
+            matches!(&r, Err(Error::Unsupported(e)) if e.contains(why)),
+            "{why}: {:?}",
+            r.err()
+        );
+    }
 }
 
 /// swept/key-carried-along-a-spline: a block, the box (−6, −6, −8) to (36, 26, 0), less what a

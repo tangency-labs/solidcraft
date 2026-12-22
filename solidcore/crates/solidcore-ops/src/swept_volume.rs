@@ -46,8 +46,30 @@ const NO_REACH: Reach<'static> = Reach {
 };
 
 fn refused(r: Refusal) -> Error {
+    if r == Refusal::Cancelled {
+        return stopped();
+    }
     Error::Unsupported(r.reason())
 }
+
+/// What stopped this thread's work: its fuel, or a cancel.
+fn stopped() -> Error {
+    match crate::cancel::current() {
+        Some(token) if !token.is_explicitly_cancelled() => {
+            token
+                .out_of_fuel()
+                .map_or(Error::Cancelled, |(spent, limit)| Error::OutOfFuel {
+                    op: "swept_volume",
+                    spent,
+                    limit,
+                })
+        }
+        _ => Error::Cancelled,
+    }
+}
+
+/// Why the kernel's extrusion of a swept region is refused, where it gives no reason itself.
+const NOT_EXTRUDED: &str = "swept volume: the kernel does not extrude the region the section sweeps (as where a hole or a gap in it is close to the tolerance)";
 
 #[allow(clippy::needless_pass_by_value)] // a `map_err` callback
 fn invalid(e: solidcore_record::brep::Invalid) -> Error {
@@ -1247,9 +1269,11 @@ pub fn swept_volume_along_curve(body: &Body, path: &[crate::sweep::Curve]) -> Re
 /// # Errors
 /// - [`Error::Unsupported`] with the reason: a body other than a ball or such a prism (its
 ///   envelope under such a motion is not built yet), a motion that does not move a ball, a
-///   path that does not fit, a section the kernel refuses, loops that do not close or a hole
-///   in no outer loop, and those of [`swept_volume_along_curve`] (a prism the motion does not
+///   path that does not fit, a section the kernel refuses, loops not shown to bound what the
+///   section sweeps, a region the kernel does not extrude (a hole in it close to the
+///   tolerance), and those of [`swept_volume_along_curve`] (a prism the motion does not
 ///   move sweeps only itself, and is returned as itself);
+/// - [`Error::Cancelled`] and [`Error::OutOfFuel`], asked for all the while the region is built;
 /// - those of [`Body::to_record`].
 pub fn swept_volume_moved(body: &Body, moves: &Moves) -> Result<Body> {
     let rigid = moves.rigid().map_err(refused)?;
@@ -1352,7 +1376,10 @@ fn swept_prism(
         })
         .fold(0.0, f64::max);
     let (loops, _error) =
-        kernel::planar::region_loops_of(moves, plane, &polygon, tolerance).map_err(refused)?;
+        kernel::planar::region_loops_of(moves, plane, &polygon, tolerance, &|| {
+            crate::cancel::is_cancelled()
+        })
+        .map_err(refused)?;
     let v2 = |p: [f64; 2]| solidcore_record::Vec2 { x: p[0], y: p[1] };
     let loop2 = |lp: &[kernel::planar::Seg]| solidcore_record::Loop2 {
         segs: lp
@@ -1390,7 +1417,12 @@ fn swept_prism(
         x: v3(plane.x),
         y: v3(plane.y),
     };
-    let swept = crate::prism::extrude_planar_regions(&sketch, &regions, low, high)?;
+    let swept = crate::prism::extrude_planar_regions(&sketch, &regions, low, high).map_err(
+        |e| match e {
+            e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::Unsupported(_)) => e,
+            _ => Error::Unsupported(NOT_EXTRUDED),
+        },
+    )?;
     // every loop is on both ends: the extrusion's own joins and booleans let go of none
     let (made, _) = swept.to_record()?;
     let mut on_ends = 0;
@@ -1400,7 +1432,7 @@ fn swept_prism(
         }
     }
     if on_ends != 2 * loops.len() {
-        return Err(refused(Refusal::Region));
+        return Err(Error::Unsupported(NOT_EXTRUDED));
     }
     Ok(swept)
 }
