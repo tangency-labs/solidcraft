@@ -1916,8 +1916,12 @@ fn draw(
                 }
                 Err(why) => return none(Status::Failed(why)),
             };
+            // Section bodies number their edges afresh. Keep the original part's identity
+            // with the visibility and interval of the stroke that was actually drawn.
             let owner = |(at, visibility, interval): (usize, Visibility, Option<[f64; 2]>)| {
-                lines.lines.get(at).map(|line| Owner { shown: line.shown, source: line.source, visibility, interval })
+                let line = lines.lines.get(at)?;
+                let source = set.part_source(line.shown, line.source)?;
+                Some(Owner { shown: line.shown, source, visibility, interval })
             };
             let items = std::iter::repeat_n(None, under.len()).chain(drew.into_iter().map(|at| at.and_then(owner))).collect();
             group.items.splice(0..0, under);
