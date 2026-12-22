@@ -80,7 +80,12 @@ fn a_cylinder_turns_back_through_the_plane_past_a_quarter_turn() {
     assert!(before.dist(on(158.75 * deg, 5.0)) < 1e-9, "{before:?}");
     assert!(met(on(180.5 * deg, 5.0)).is_some());
     assert_eq!(met(on(200.0 * deg, 5.0) * 1.01), None, "off the cylinder");
-    let flat = SurfaceEval::new(&Surface::Plane { frame: world() }).unwrap();
+    let flat = SurfaceEval::new(&Surface::Plane {
+        origin: [0.0; 3],
+        u_axis: [1.0, 0.0, 0.0],
+        v_axis: [0.0, 1.0, 0.0],
+    })
+    .unwrap();
     let ahead = Vec3::new(-7.0, 0.0, 0.0);
     assert_eq!(
         flat.meets_plane_before(Vec3::ZERO, ahead, normal, 1e-6),

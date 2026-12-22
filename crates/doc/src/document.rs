@@ -5139,24 +5139,24 @@ pub struct FaceAt {
 /// A vertex picked by a point at it, on a named body: the one named `name` (after the faces that
 /// meet at it, [`crate::naming::vertex_names`]), so it is that vertex however the body changes;
 /// where that names several (the corners of a one-face sheet) or the body's faces have no names,
-/// the one still at the point. Never the nearest: a
-/// vertex that is gone is refused, not swapped for another.
+/// the one still at the point. Never the nearest: a vertex that is gone is refused, not swapped
+/// for another.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct VertexAt {
     pub body: BodyName,
-    /// Where it was picked, in the body's own frame.
+    /// Where the vertex lay when it was picked, in the body's own frame.
     pub point: Position,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub name: Option<String>,
 }
 
 impl VertexAt {
-    /// The vertex of `body` (the body this names, `b`) at `point`, within a vertex pick's reach.
+    /// The vertex of the body `b` at `point`, within a vertex pick's reach, saved at its own point.
     /// `None` where there is none.
     pub fn picked(b: &crate::ModelBody, point: cad_values::Vec3) -> Option<Self> {
         let i = crate::naming::vertex_index_at(b, point)?;
         let name = crate::naming::vertex_names(b).into_iter().nth(i).filter(|n| !n.is_empty());
-        Some(Self { body: BodyName(b.name.clone()), point: Position(point), name })
+        Some(Self { body: BodyName(b.name.clone()), point: Position(b.body.vertex_point(i)?), name })
     }
 
     /// Where the vertex is on `b`, the body this names, as it is now, in the body's own frame,
@@ -5169,13 +5169,16 @@ impl VertexAt {
         let gone = |why: String| crate::DocError::Invalid(format!("the vertex of `{}` to extend up to: {why}: pick it again", self.body));
         match &self.name {
             Some(name) => {
-                let hit = crate::naming::locate_vertex(b, name, point).map_err(gone)?;
                 // A name with a number is one of several vertices between the same faces, told
-                // apart by where they lay: as the body changes it can pass to another of them, so
-                // it is this vertex only where its point still is.
-                if crate::piece_names::strip_edge_number(name).len() != name.len() && !hit.on_point {
-                    return Err(gone("it was one of several between the same faces and has moved, so which it is now is not known".into()));
+                // apart by where they lay: as the body changes the numbers can pass from one to
+                // another, so this vertex is the one of them still at its point, whatever its
+                // number is now.
+                if crate::piece_names::strip_edge_number(name).len() != name.len() {
+                    return crate::name_lookup::numbered_vertex_in_place(b, name, point)
+                        .map(|at| (at, None))
+                        .ok_or_else(|| gone("it was one of several between the same faces and has moved, so which it is now is not known".into()));
                 }
+                let hit = crate::naming::locate_vertex(b, name, point).map_err(gone)?;
                 Ok((hit.point, hit.note(name)))
             }
             None => crate::naming::vertex_index_at(b, point)

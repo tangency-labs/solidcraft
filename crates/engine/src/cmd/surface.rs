@@ -1445,7 +1445,7 @@ const PLANE_KEYS: [&str; 4] = ["origin", "normal", "x_dir", "y_dir"];
 
 /// The vertex of body `tb` at `point`, both in the body's own frame, as an extension goes up to it
 /// (#34040). An edit that sends the vertex back as it is saved keeps it, wherever the body has
-/// taken it since: its point is where it was picked, to the rounding of the trip through the shown
+/// taken it since: its point is where it lay when picked, to the rounding of the trip through the shown
 /// frame, far below any two vertices' distance. A new one is picked at a vertex of the body as it
 /// is now, and named, so it is found again by its name.
 fn vertex_target(s: &Session, tb: &str, point: cad_values::Vec3, cmd: &str) -> Result<VertexAt> {
@@ -7930,7 +7930,10 @@ mod tests {
     /// (#34040). The wall `Wall` stands on the line from (27, 0) to (47, 0), `H` = 10 high; its
     /// corner at (27, 0, 10) takes the sheet to x = 27, 540. `H` made 30, the wall is longest along
     /// z and its corners are numbered anew: the extension fails and asks for a new pick, and does
-    /// not go to another corner (x = 47).
+    /// not go to another corner (x = 47). `H` made 10.02 moves the corner by less than a pick's
+    /// reach, and is refused as well. A bottom corner stays where it is whatever `H` is, so the
+    /// extension keeps it though its number changes: (47, 0, 0), x = 47, 20 x 47 = 940; picked
+    /// 0.01 mm off, it is that corner all the same.
     #[test]
     fn extend_up_to_a_sheets_corner_never_takes_another() {
         let mut s = Session::default();
@@ -7943,9 +7946,22 @@ mod tests {
         let made = run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[20, 10, 0]], "up_to": {"body": "Wall", "vertex": [27, 0, 10]}}));
         let id = made["feature"].as_u64().unwrap();
         assert!((area(&s, "Sheet") - 540.0).abs() < 1e-9, "{}", area(&s, "Sheet"));
-        run(&mut s, "parameters.change", json!({"name": "H", "expression": "30"}));
-        let error = s.model.result(id).unwrap().error.clone().unwrap_or_default();
-        assert!(error.contains("the vertex of `Wall` to extend up to") && error.contains("pick it again"), "{error}");
+        for h in ["30", "10.02"] {
+            run(&mut s, "parameters.change", json!({"name": "H", "expression": h}));
+            let error = s.model.result(id).unwrap().error.clone().unwrap_or_default();
+            assert!(error.contains("the vertex of `Wall` to extend up to") && error.contains("pick it again"), "{h}: {error}");
+        }
+        run(&mut s, "parameters.change", json!({"name": "H", "expression": "10"}));
+        run(&mut s, "timeline.delete", json!({"feature": id}));
+        let made =
+            run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[20, 10, 0]], "up_to": {"body": "Wall", "vertex": [47.01, 0, 0]}}));
+        let id = made["feature"].as_u64().unwrap();
+        for h in ["10", "30", "5"] {
+            run(&mut s, "parameters.change", json!({"name": "H", "expression": h}));
+            let r = s.model.result(id).unwrap();
+            assert!(r.error.is_none(), "{h}: {:?}", r.error);
+            assert!((area(&s, "Sheet") - 940.0).abs() < 1e-9, "{h}: {}", area(&s, "Sheet"));
+        }
     }
 
     /// The sheet and the target in parts of their own (#34040). A vertex or a point is given where

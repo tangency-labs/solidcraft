@@ -1135,6 +1135,25 @@ pub fn locate_vertex(b: &ModelBody, name: &str, near: Vec3) -> Result<VertexHit,
     }
 }
 
+/// Where the vertex saved at `near` under a numbered name (`~k`) is, if it has not moved: the one
+/// vertex between the faces of `name`, whatever its number is now, at `near` to rounding
+/// ([`saved_point_tolerance`]). Such a number says only how the vertices lay among themselves, so
+/// it can pass to another vertex as the body changes ([`locate_vertex`] finds that one). Where the
+/// faces are named otherwise now, the vertex their history leads to, at the same point.
+pub(crate) fn numbered_vertex_in_place(b: &ModelBody, name: &str, near: Vec3) -> Option<Vec3> {
+    let tolerance = saved_point_tolerance(b);
+    let in_place = |p: &Vec3| p.dist(near) <= tolerance;
+    let faces = strip_edge_number(name);
+    let index = naming::vertex_name_index(b);
+    let mut on =
+        index.names.iter().enumerate().filter(|(_, n)| strip_edge_number(n) == faces).filter_map(|(v, _)| b.body.vertex_point(v)).filter(in_place);
+    match (on.next(), on.next()) {
+        (Some(p), None) => Some(p),
+        (Some(_), Some(_)) => None,
+        (None, _) => locate_vertex(b, name, near).ok().map(|hit| hit.point).filter(in_place),
+    }
+}
+
 /// Find a saved Sketch Project vertex in its body, recovering numbered face pieces when the
 /// faces around it now evaluate whole at the saved point.
 pub(crate) fn locate_projected_vertex(b: &ModelBody, name: &str, near: Vec3) -> Result<VertexHit, String> {
