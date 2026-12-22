@@ -4510,7 +4510,15 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 if !exact {
                     use crate::blend::blend_corner::section_mitre;
                     if let Some(pair) = section_mitre::section_pair(k, pseudo, e)? {
-                        section_mitre::section_mitre_curve(k, target, pseudo, corner, e, pair)?;
+                        // a G2 pair keeps its trace, as on main, wherever the section mitre
+                        // is not made (not proved, or any other failure but a cancel: pseudo
+                        // is written only once the mitre is made)
+                        let g2 = pair.order() == 2;
+                        match section_mitre::section_mitre_curve(k, target, pseudo, corner, e, pair)
+                        {
+                            Err(err) if g2 && !err.is_cancelled() => {}
+                            made => made?,
+                        }
                     }
                 }
             }
@@ -4734,6 +4742,7 @@ impl CornerEdgeAccess<FilletObject> for SessionObjects<'_> {
                 executive.options.global_merge = true;
             }
         }
+        corner.place_run_into_end_face(target, pseudo)?;
         let mut context = SessionCornerEdgeContext {
             k: &mut *k,
             target,

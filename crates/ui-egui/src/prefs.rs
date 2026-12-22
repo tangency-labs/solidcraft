@@ -2174,6 +2174,9 @@ impl Snapshot {
         let my_library_folder = std::mem::take(&mut app.preferences.my_library_folder);
         // Add mode is switched from the selection menu, not the dialog (#24826): Cancel keeps it too.
         let selection_click_adds = app.preferences.selection_click_adds;
+        // Saved thread sizes are saved from the Thread and Hole dialogs, not this one: Cancel
+        // keeps a size saved while it was open.
+        let thread_sizes = std::mem::take(&mut app.preferences.thread_sizes);
         // The Drawn name Add Drawing Revision remembers is written outside the dialog: Cancel keeps it.
         let revision_drawn_last = std::mem::take(&mut app.preferences.revision_drawn_last);
         let library_favorites = std::mem::take(&mut app.preferences.library_favorites);
@@ -2187,6 +2190,7 @@ impl Snapshot {
         app.preferences.view_window_setups = view_window_setups;
         app.preferences.library_places = library_places;
         app.preferences.my_library_folder = my_library_folder;
+        app.preferences.thread_sizes = thread_sizes;
         app.preferences.revision_drawn_last = revision_drawn_last;
         app.preferences.library_favorites = library_favorites;
         app.preferences.library_recent = library_recent;
@@ -2270,6 +2274,7 @@ impl Snapshot {
             held.library_places.clone_from(&app.preferences.library_places);
             held.my_library_folder.clone_from(&app.preferences.my_library_folder);
             held.selection_click_adds = app.preferences.selection_click_adds;
+            held.thread_sizes.clone_from(&app.preferences.thread_sizes);
             held.revision_drawn_last.clone_from(&app.preferences.revision_drawn_last);
             held.library_favorites.clone_from(&app.preferences.library_favorites);
             held.library_recent.clone_from(&app.preferences.library_recent);
@@ -2317,6 +2322,7 @@ pub(crate) fn held_overlay(app: &SolveApp) -> Option<serde_json::Map<String, ser
     prefs.library_places.clone_from(&app.preferences.library_places);
     prefs.my_library_folder.clone_from(&app.preferences.my_library_folder);
     prefs.selection_click_adds = app.preferences.selection_click_adds;
+    prefs.thread_sizes.clone_from(&app.preferences.thread_sizes);
     prefs.revision_drawn_last.clone_from(&app.preferences.revision_drawn_last);
     prefs.library_favorites.clone_from(&app.preferences.library_favorites);
     prefs.library_recent.clone_from(&app.preferences.library_recent);
