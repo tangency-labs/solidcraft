@@ -8,7 +8,7 @@
 
 #![allow(clippy::wildcard_imports)]
 
-use solidcraft_kernel_api::{Loop2, Mesh, OpKind, Plane, Region2, Seg2, Vec2, Vec3};
+use solidcraft_kernel_api::{Loop2, Mesh, OpKind, Plane, Region2, Seg2, Vec3};
 use solidcraft_kernel_solidcore::history::History;
 use solidcraft_kernel_solidcore::*;
 
@@ -160,13 +160,6 @@ pub fn extrude_sheet_tapered(
 ) -> Result<Body> {
     let _ = which(OpKind::Extrude);
     solidcraft_kernel_solidcore::extrude_sheet_tapered(plane, regions, corners, start, end, taper)
-}
-
-/// [`solidcraft_kernel_solidcore::sweep_helix_mesh`], marking the Sweep operation's family used.
-#[allow(clippy::too_many_arguments)]
-pub fn sweep_helix_mesh(plane: &Plane, polygon: &[Vec2], axis_origin: Vec3, axis: Vec3, pitch: f64, turns: f64, stations: usize) -> Result<Mesh> {
-    let _ = which(OpKind::Sweep);
-    solidcraft_kernel_solidcore::sweep_helix_mesh(plane, polygon, axis_origin, axis, pitch, turns, stations)
 }
 
 /// [`solidcraft_kernel_solidcore::split_body_not_continued`]: why Split Body by a face leaves the

@@ -2485,7 +2485,13 @@ impl<'t> Assembly<'t> {
         let missing = exact.iter().flatten().any(Option::is_none);
         // Closed forms taken on the uncut form, and the producer's pcurves, are given as they
         // are: made again on the form, they would have none.
-        let made = match self.trims {
+        // A maker that does not take every such use is as none.
+        let trims = self.trims.filter(|t| {
+            exact.iter().zip(&edge_loops).all(|(pcs, es)| {
+                pcs.iter().zip(es).all(|(pc, &(e, _))| pc.is_some() || self.edges.get(e as usize).is_some_and(|x| t.takes(&label, &x.curve)))
+            })
+        });
+        let made = match trims {
             _ if (uncut_forms || took_given) && !missing => {
                 Some(exact.iter().map(|l| l.iter().cloned().collect::<Option<Vec<_>>>()).collect::<Option<Vec<_>>>().ok_or("a closed form")?)
             }
