@@ -1510,6 +1510,16 @@ impl OffsetExecutive {
         };
         let at_vertex = crate::topology::vertex::faces(original, v0)?;
         let [from, to] = ends;
+        // The section is an edge of the face beside edges a tenth of `tol` wide. In the place of
+        // a straight segment, whose ends are the gap's own, it is made as close as they are: at a
+        // quarter of `tol` its ends stood 4.7e-5 beside corners of 2e-5, and the merge left the
+        // edge open.
+        let within = 0.25
+            * if chord.is_some() {
+                EDGE_OF_GAP_TOL * tol
+            } else {
+                tol
+            };
         for g in bp1::faces(b, None)? {
             if g == f {
                 continue;
@@ -1551,7 +1561,7 @@ impl OffsetExecutive {
                 kernel,
                 ext,
                 &plane_ext,
-                Some(0.25 * tol),
+                Some(within),
             );
             if let Err(e) = status {
                 if e.is_cancelled() {
@@ -1632,7 +1642,7 @@ impl OffsetExecutive {
                 kernel,
                 ext,
                 &g_ext,
-                Some(0.25 * tol),
+                Some(within),
             );
             if let Err(e) = status {
                 if e.is_cancelled() {
