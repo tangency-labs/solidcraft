@@ -4,8 +4,9 @@
 //! where these part from each other at its edges, nothing: its edges stay. The faces of a valid body do
 //! not run through the one it leaves. So another face reaches into what is swept in one of two ways:
 //! it meets the surface reached ([`crosses`]), or it lies in it whole, with every face joined to it
-//! ([`swallows`]: a hollow, or another lump). Both are asked of every face. A few ways followed as rays
-//! ([`a_way_meets`]) come first: they find most of what is met, at little cost.
+//! ([`swallows`]: a hollow, or another lump). Both are asked of every face. A face joined to the moved one
+//! is never in it whole: the surface reached leaves the edges along the one left, so what is swept has
+//! no width there and every other face starts outside it.
 //!
 //! Faces are told apart by proof: the surface reached lies, span by span, in the hull of its control
 //! points, so a face on one side of a span's hull, or whose box misses the box of it, does not meet that
@@ -24,7 +25,6 @@ use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::geom::Rectangle;
-use crate::nurbs::knots::Side;
 use crate::nurbs::srf_basic::Surface;
 use crate::nurbs::srf_tool::p1::extract_patch;
 use crate::query::brep::{face_hits_kept, KeptRays, Ray};
@@ -38,28 +38,23 @@ use crate::topology::{Brep, EdgeId, FaceId};
 
 const OP: &str = "query::moved_face_meets";
 
-/// The most points along each parameter whose way is followed.
-const MOST: usize = 40;
-
-/// Whether face `f` of `b`, flat or cylindrical and on `from`, moved to `to` (a surface on the same box, `f`'s edges on its
-/// sides still), meets any other face of `b` on its way ([the module](self)): it would run through
-/// another side of the body, touch it, or go past a hollow or another lump. `points` along each
-/// parameter are the ways looked at first.
+/// Whether face `f` of `b`, flat or cylindrical and on `from`, moved to `to` (a surface on the same box
+/// that leaves `f`'s edges, its sides still, along `from`), meets any other face of `b` on its way
+/// ([the module](self)): it would run through another side of the body, touch it, or go past a hollow
+/// or another lump.
 ///
 /// # Errors
-/// `InvalidInput` for a face neither flat nor cylindrical; `Cancelled` when `k` is cancelled; those of the evaluation, of the rays and of the intersections: a
-/// face that could not be told apart is never taken as clear.
+/// `InvalidInput` for a face neither flat nor cylindrical; `Cancelled` when `k` is cancelled; those of
+/// the evaluation, the rays and the intersections: a face that could not be told apart is never taken
+/// as clear.
 pub fn moved_face_meets(
     k: &mut Kernel,
-    b: &mut Brep,
+    b: &Brep,
     f: FaceId,
     from: &Surface,
     to: &Surface,
-    points: [usize; 2],
 ) -> Result<bool> {
-    Ok(a_way_meets(k, b, from, to, points)?
-        || crosses(k, b, f, from, to)?
-        || swallows(k, b, f, from, to)?)
+    Ok(crosses(k, b, f, from, to)? || swallows(k, b, f, from, to)?)
 }
 
 /// A span of a surface: its box of parameters, and its control points, whose hull holds it.
@@ -325,69 +320,4 @@ fn a_point(k: &Kernel, b: &Brep, g: FaceId) -> Result<Point3> {
     let on = fp2::surface(b, g)?
         .ok_or_else(|| SolidError::invalid_input(OP, "a face without its surface"))?;
     on.evaluate_point(k, on.natural_uv_domain_with_nurb(k)?.mid())
-}
-
-/// Whether one of the ways followed from `from` to `to` meets a face of `b`.
-///
-/// Each point goes straight from its place on `from` to its place on `to`, and the way is followed
-/// as a ray ([`face_hits_kept`]) against every face. `points` along each parameter are looked at,
-/// in at most [`MOST`] by [`MOST`] blocks, and the ray is that of the point of the block that goes
-/// farthest: where the face reaches deepest. It is a sample: a part of the body narrower than a block,
-/// between two of the ways, is not seen.
-fn a_way_meets(
-    k: &Kernel,
-    b: &mut Brep,
-    from: &Surface,
-    to: &Surface,
-    points: [usize; 2],
-) -> Result<bool> {
-    let clearance = brep_zone_tol_3d(k, b, SmallTopoType::NormalSize);
-    let number = |n: usize| {
-        u32::try_from(n)
-            .map(f64::from)
-            .map_err(|_| SolidError::invalid_input(OP, "a count past the kernel's"))
-    };
-    let [nu, nv] = points;
-    let (fu, fv) = (number(nu.max(1))?, number(nv.max(1))?);
-    let place = |s: &Surface, a: f64, c: f64| {
-        let at = s.parameter_bounds();
-        s.eval(
-            at.ul + (at.ur - at.ul) * a,
-            at.vb + (at.vt - at.vb) * c,
-            Side::Left,
-            Side::Left,
-        )
-    };
-    let block = |n: usize| n.div_ceil(MOST).max(1);
-    let (bu, bv) = (block(nu), block(nv));
-    let mut kept = KeptRays::default();
-    for i0 in (0..nu).step_by(bu) {
-        for j0 in (0..nv).step_by(bv) {
-            k.check_cancelled(OP)?;
-            let mut deepest: Option<(Vec3, Vec3, f64)> = None;
-            for i in i0..(i0 + bu).min(nu) {
-                for j in j0..(j0 + bv).min(nv) {
-                    // the middles of a grid of cells: never on the face's sides
-                    let (a, c) = ((number(i)? + 0.5) / fu, (number(j)? + 0.5) / fv);
-                    let p = place(from, a, c)?;
-                    let way = place(to, a, c)? - p;
-                    let far = way.length();
-                    if deepest.is_none_or(|(_, _, d)| far > d) {
-                        deepest = Some((p, way, far));
-                    }
-                }
-            }
-            let Some((p, way, far)) = deepest.filter(|(_, _, far)| *far > clearance) else {
-                continue;
-            };
-            let hits = face_hits_kept(k, b, Ray::new(p, way)?, &mut kept)?;
-            if hits
-                .iter()
-                .any(|h| h.distance > clearance && h.distance <= far + clearance)
-            {
-                return Ok(true);
-            }
-        }
-    }
-    Ok(false)
 }
