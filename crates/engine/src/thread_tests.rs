@@ -3277,6 +3277,48 @@ fn a_chamfered_tip_tapers_the_last_teeth() {
     }
 }
 
+/// The M10 groove stays outside radius 4 mm (basic root radius 4.188 mm). A 1.5 mm
+/// chamfer at 45° leaves radius 3.75 mm a quarter millimetre in from the far end.
+/// Only the far probe should therefore be outside, in either direction.
+#[test]
+fn thread_end_chamfer_follows_the_start_side_and_survives_reopen() {
+    use solidcraft_kernel::PointClass;
+    for (from, start, far, modeled, offset) in [(0, 0.25, 9.75, false, 0), (10, 9.75, 0.25, false, 2), (10, 9.75, 0.25, true, 0)] {
+        let mut s = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
+        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10, "body_name": "Stud"}));
+        run(
+            &mut s,
+            "solid.thread",
+            json!({
+                "face": [5, 0, 5], "designation": "M10", "from": [5, 0, from], "offset": offset,
+                "tip": "end", "chamfer_depth": 1.5, "chamfer_angle": "45 deg", "modeled": modeled
+            }),
+        );
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for session in [&s, &reopened] {
+            let state = session.model.state();
+            let body = &state.body("Stud").unwrap().body;
+            assert!(body.validity().is_empty());
+            assert_eq!(body.classify_point(Vec3::new(4.0, 0.0, start)).unwrap(), PointClass::Inside);
+            assert_eq!(body.classify_point(Vec3::new(4.0, 0.0, far)).unwrap(), PointClass::Outside);
+        }
+    }
+}
+
+/// A thread starting at the free top stops inside the shaft or at the collar.
+/// Neither case may silently fall back to chamfering the start.
+#[test]
+fn thread_end_chamfer_requires_a_free_far_end() {
+    for (length, modeled) in [(10, false), (25, true)] {
+        let mut s = shaft_on_collar();
+        let before = s.doc.to_json();
+        let p = json!({"face": [5, 0, 25], "designation": "M10", "from": [5, 0, 35], "length": length, "modeled": modeled, "tip": "end"});
+        let err = s.execute("solid.thread", &p).unwrap_err().to_string();
+        assert!(err.contains("far end of the thread is not a free end"), "{err}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+}
+
 /// `tip: start` chamfers only the end the thread starts from: on a stud started from its top, the
 /// top is chamfered down to d3 and the bottom stays as cut. A start against a shoulder is no free
 /// end and is refused; `both` there chamfers the one free end.
