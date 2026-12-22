@@ -479,6 +479,7 @@ fn blend_call(
         edge_overflow: match crate::overflow() {
             crate::Overflow::KeepEdges => solidcore_ops::EdgeOverflow::KeepEdges,
             crate::Overflow::RollPast => solidcore_ops::EdgeOverflow::RollPast,
+            crate::Overflow::RideEdges => solidcore_ops::EdgeOverflow::RideEdges,
         },
         ..solidcore_ops::BlendOptions::default()
     };

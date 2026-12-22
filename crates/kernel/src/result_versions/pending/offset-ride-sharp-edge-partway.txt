@@ -1,1 +1,0 @@
-offset: the put-back recomputes rounds that ride a sharp edge partway (blend-ride-sharp-edge-partway)

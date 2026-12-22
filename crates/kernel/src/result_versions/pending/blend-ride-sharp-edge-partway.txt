@@ -1,1 +1,1 @@
-blend: a concave round whose rail leaves its face partway across a sharp convex edge, whose face beyond carries on as no plane, cylinder or cone, rides that edge between the two crossings, where it was refused (#16948)
+blend: a concave round refused because its rail leaves its face partway across a sharp convex edge, whose face beyond carries on as no plane, cylinder or cone, rides that edge between the two crossings; a round that builds without keeps its result (#16948)

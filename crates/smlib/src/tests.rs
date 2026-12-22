@@ -159,6 +159,8 @@ const NO_KERNEL: [&str; 21] = [
     "overflow",
     // whether a blend since the scope kept edges: a thread-local count, no kernel call
     "kept_edges",
+    // whether a blend since the scope left a ride on an edge out: the same, no kernel call
+    "left_a_ride",
     // the body told checked for the next blend of it (its stamp read under its lock), no kernel call
     "with_input_checked",
 ];
