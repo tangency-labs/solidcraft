@@ -821,6 +821,9 @@ impl crate::Feature {
             K::SurfaceExtend { up_to: Some(crate::ExtendTo::Plane(plane)), .. } => {
                 remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?
             }
+            K::SurfaceExtend { up_to: Some(crate::ExtendTo::Vertex(crate::VertexAt { name: Some(n), .. })), .. } => {
+                *n = remap_topology_faces(n, ids, bodies, frozen_faces)?;
+            }
             K::Thread { up_to: Some(crate::ThreadLimit::Plane(plane)), .. } => {
                 remap_plane(plane, ids, bodies, 0, placements, frozen_body_imports, frozen_faces)?
             }
@@ -946,6 +949,9 @@ impl crate::FeatureKind {
     pub fn remap_pasted_picks(&mut self, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) -> crate::Result<()> {
         use crate::feature_geometry::Geo;
         use crate::walk::Walk;
+        if let FeatureKind::SurfaceExtend { up_to: Some(crate::ExtendTo::Vertex(crate::VertexAt { name: Some(n), .. })), .. } = self {
+            *n = remap_topology_faces(n, ids, bodies, &BTreeMap::new())?;
+        }
         let mut result = Ok(());
         self.walk_geometry_mut(&mut |g| {
             if result.is_ok() {

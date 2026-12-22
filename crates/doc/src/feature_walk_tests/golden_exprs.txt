@@ -738,6 +738,14 @@ surface_extend_to_face
   inputs:
     Distance = extend.distance (Length)
   expressions: extend.distance
+surface_extend_to_point
+  inputs:
+    Distance = extend.distance (Length)
+  expressions: extend.distance
+surface_extend_to_vertex
+  inputs:
+    Distance = extend.distance (Length)
+  expressions: extend.distance
 surface_extend_law
   inputs:
     Distance = extend.distance (Length)

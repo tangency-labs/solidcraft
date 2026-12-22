@@ -631,37 +631,37 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     let tool = kernel::SplitTool::Face { body: &shown.body, face };
                     kernel::extend_surface_noted(sheet, &edges, &at(kernel::ExtendLimit::UpTo(&tool)))?
                 }
-                // Up to a point or a vertex (#34040): the plane through it square to the direction
-                // the extension leaves the edge in, then the up-to path, as up to that plane.
+                // Up to a point or a vertex (#34040), by the kernel's up-to path.
                 Some(crate::ExtendTo::Point(p)) => {
                     // A point given by its place is kept in the sheet's frame, as such a plane is.
                     let point = match into_sheet {
                         Some(m) => crate::apply_point(&m, p.0),
                         None => p.0,
                     };
-                    let tool = kernel::SplitTool::Plane(kernel::up_to_point_plane(sheet, &edges, point, mode, angle)?);
-                    kernel::extend_surface_noted(sheet, &edges, &at(kernel::ExtendLimit::UpTo(&tool)))?
+                    kernel::extend_up_to_point(sheet, &edges, point, mode, *neighbours, angle)?
                 }
                 Some(crate::ExtendTo::Vertex(t)) => {
-                    // The vertex is found on the target where it is shown from the sheet, its point
-                    // taken there from the target's own frame, as a face target's is.
-                    let (own, shown, placed) = target(&t.body)?;
+                    // The vertex is found on the target in its own frame, where its point is kept,
+                    // then taken to where it is shown from the sheet.
+                    let (own, _, placed) = target(&t.body)?;
                     let point = match saved_in(&own)? {
                         Some(m) => crate::apply_point(&m, t.point.0),
                         None => t.point.0,
                     };
-                    let point = match placed {
-                        Some(m) => crate::apply_point(&m, point),
-                        None => point,
+                    let (vertex, said) = t.find(&own, point)?;
+                    if let Some(said) = said {
+                        append_warning(warning, said);
+                    }
+                    let vertex = match placed {
+                        Some(m) => crate::apply_point(&m, vertex),
+                        None => vertex,
                     };
-                    // The vertex nearest its point, wherever it has gone, as a vertex reference is.
-                    let vertex = kernel::nearest_vertex(&shown.body, point)?;
-                    let tool = kernel::SplitTool::Plane(kernel::up_to_point_plane(sheet, &edges, vertex, mode, angle)?);
-                    kernel::extend_surface_noted(sheet, &edges, &at(kernel::ExtendLimit::UpTo(&tool)))?
+                    kernel::extend_up_to_point(sheet, &edges, vertex, mode, *neighbours, angle)?
                 }
             };
-            // Never silent: a tangent extension that bends with the surface says so.
-            for said in notes.iter().filter_map(tangent_bends) {
+            // Never silent: a tangent extension that bends with the surface says so, and a curved
+            // one that does not pass through the point it goes up to.
+            for said in notes.iter().filter_map(|n| tangent_bends(n).or_else(|| passes_the_point_by(n))) {
                 append_warning(warning, said);
             }
             if let Some(slot) = st.bodies.get_mut(i) {
@@ -2833,6 +2833,18 @@ fn point_frames(pts: &[Vec3], leave: Vec3, stations: usize) -> Result<Vec<kernel
 fn tangent_bends(n: &kernel::ExtendNote) -> Option<String> {
     match n {
         kernel::ExtendNote::TangentFollowsSurface => Some(format!("Surface Extend: {}.", kernel::TANGENT_FOLLOWS_THE_SURFACE)),
+        _ => None,
+    }
+}
+
+/// What a Surface Extend up to a point or a vertex says where its curved extension does not pass
+/// through the point (#34040), how far by to a thousandth of a mm; nothing of another note.
+fn passes_the_point_by(n: &kernel::ExtendNote) -> Option<String> {
+    match n {
+        kernel::ExtendNote::PassesPointBy { distance } => Some(format!(
+            "Surface Extend: the point lies {} mm off the extended surface, so the new edge stops level with it and does not pass through it.",
+            super::show_mm((distance * 1000.0).round() / 1000.0)
+        )),
         _ => None,
     }
 }

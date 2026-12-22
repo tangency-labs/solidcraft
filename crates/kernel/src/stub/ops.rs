@@ -1601,28 +1601,19 @@ pub fn extend_surface_growing_target(_body: &Body, _at: &[Vec3], _opts: &ExtendO
     refused("extend surface growing its target")
 }
 
-/// The plane an extension goes up to so that it reaches a point.
+/// The faces at `at` extended up to a point.
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn up_to_point_plane(_body: &Body, _at: &[Vec3], _point: Vec3, _mode: crate::ExtendMode, _angle: f64) -> Result<Plane> {
+pub fn extend_up_to_point(
+    _body: &Body,
+    _at: &[Vec3],
+    _point: Vec3,
+    _mode: crate::ExtendMode,
+    _neighbours: bool,
+    _angle: f64,
+) -> Result<(Body, Vec<crate::ExtendNote>)> {
     refused("extend surface up to a point")
-}
-
-/// The vertex of a body nearest a point, wherever it is.
-///
-/// # Errors
-/// Always, in the stub build.
-pub fn nearest_vertex(_body: &Body, _p: Vec3) -> Result<Vec3> {
-    refused("a vertex to extend up to")
-}
-
-/// The vertex of a body nearest a point, within a pick's reach of it.
-///
-/// # Errors
-/// Always, in the stub build.
-pub fn vertex_near(_body: &Body, _p: Vec3) -> Result<Vec3> {
-    refused("a vertex to extend up to")
 }
 
 /// Face `face` with its holes `holes` (and its outer trim, as `outer` says) removed.

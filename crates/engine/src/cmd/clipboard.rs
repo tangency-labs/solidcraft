@@ -1428,6 +1428,32 @@ mod tests {
         check(&s);
     }
 
+    /// An extension up to a vertex pasted with its sheet and the vertex's body goes up to the copy's
+    /// vertex (#34040): the 20 x 20 sheet and the box 8 long from x = 27, copied 100 along y, with
+    /// the sheet up to the box's corner at x = 35: the copy is 35 x 20 = 700 too, and the copied
+    /// box made 20 long takes the copy alone to x = 47, 940.
+    #[test]
+    fn a_pasted_extension_goes_up_to_the_pasted_vertex() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "S", "name": "Flat", "body_name": "Sheet"}));
+        run(&mut s, "solid.box", json!({"corner": [27, -5, -3], "length": 8, "width": 10, "height": 6, "name": "Base", "body_name": "Block"}));
+        let up_to = json!({"body": "Block", "vertex": [35, -5, -3]});
+        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[20, 10, 0]], "up_to": up_to, "name": "Out"}));
+        run(&mut s, "timeline.copy", json!({"features": ["S", "Flat", "Base", "Out"]}));
+        let r = run(&mut s, "timeline.paste", json!({"translate": [0, 100, 0]}));
+        assert_eq!(r["errors"].as_array().map(Vec::len), Some(0), "{r}");
+        let area = |s: &Session, name: &str| solidcraft_kernel::measure(&s.model.state().body(name).unwrap().body).unwrap().area;
+        assert!((area(&s, "Sheet (2)") - 700.0).abs() < 1e-6, "{}", area(&s, "Sheet (2)"));
+        let pasted = r["pasted"][2]["id"].as_u64().unwrap();
+        let params = json!({"corner": [27, 95, -3], "length": 20, "width": 10, "height": 6});
+        run(&mut s, "timeline.redefine", json!({"feature": pasted, "command": "solid.box", "params": params}));
+        assert!((area(&s, "Sheet (2)") - 940.0).abs() < 1e-6, "the copied box grown: {}", area(&s, "Sheet (2)"));
+        assert!((area(&s, "Sheet") - 700.0).abs() < 1e-6, "the original: {}", area(&s, "Sheet"));
+    }
+
     /// A copied body transfer is left out of a paste: the copies go into the component they are
     /// pasted into. A pasted transfer belonged to that component and not to its destination, and
     /// the saved design no longer loaded.

@@ -255,34 +255,24 @@ pub fn extend_surface_noted(body: &Body, at: &[Vec3], opts: &adapter::ExtendOpti
     adapter::extend_surface_noted(body, at, opts)
 }
 
-/// The plane an extension of `body`'s edges picked by `at` goes up to so that it reaches `point`
-/// ([`adapter::up_to_point_plane`]): through `point`, square to the direction the extension
-/// leaves the picked edge nearest it in (a law strip's ruling, at `angle` radians). An extension
-/// up to a point or vertex goes up to this plane by [`extend_surface`]'s up-to path. It makes
-/// nothing, so it marks no result family.
+/// [`extend_surface_noted`] up to a point ([`adapter::extend_up_to_point`]): up to the plane
+/// through it square to the direction the extension leaves the picked edge nearest it in (a law
+/// strip's ruling, at `angle` radians), saying how far the new edge passes from the point where a
+/// curved extension does not pass through it.
 ///
 /// # Errors
-/// The kernel's refusal (a pick at no boundary edge, a point behind the edge or on it).
-pub fn up_to_point_plane(body: &Body, at: &[Vec3], point: Vec3, mode: crate::ExtendMode, angle: f64) -> Result<solidcraft_kernel_api::record::Plane> {
-    adapter::up_to_point_plane(body, at, point, mode, angle)
-}
-
-/// The vertex of `body` nearest `p`, wherever it is ([`adapter::nearest_vertex`]): where a vertex
-/// target of an extension is found again as the body is now.
-///
-/// # Errors
-/// The kernel's refusal (a body with no vertex).
-pub fn nearest_vertex(body: &Body, p: Vec3) -> Result<Vec3> {
-    adapter::nearest_vertex(body, p)
-}
-
-/// The vertex of `body` nearest `p`, within 5 % of the body's size of it
-/// ([`adapter::vertex_near`]): where a vertex target of an extension is now.
-///
-/// # Errors
-/// The kernel's refusal (no vertex that near).
-pub fn vertex_near(body: &Body, p: Vec3) -> Result<Vec3> {
-    adapter::vertex_near(body, p)
+/// Those of [`extend_surface`], a point behind the edge or on it, and a point on the surface that
+/// the extension would stop short of.
+pub fn extend_up_to_point(
+    body: &Body,
+    at: &[Vec3],
+    point: Vec3,
+    mode: crate::ExtendMode,
+    neighbours: bool,
+    angle: f64,
+) -> Result<(Body, Vec<crate::ExtendNote>)> {
+    crate::result_versions::mark_family(crate::result_versions::Family::Offset);
+    adapter::extend_up_to_point(body, at, point, mode, neighbours, angle)
 }
 
 /// A blend surface between edge chains of two bodies, sewn to them when `stitch` says, with the
