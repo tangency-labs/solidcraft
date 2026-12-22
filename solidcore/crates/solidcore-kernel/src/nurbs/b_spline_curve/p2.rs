@@ -1095,8 +1095,10 @@ impl BSplineCurve {
 
         // For every curve, add knots and weights to joined curve arrays
         for (ii, seg) in segments.iter_mut().enumerate() {
+            let orig_degree = seg.degree()?;
+            let orig_rational = seg.is_rational()?;
             // 1st make all curves the same degree
-            if seg.degree()? < max_degree {
+            if orig_degree < max_degree {
                 seg.degree_elevate(max_degree)?;
             }
 
@@ -1217,6 +1219,20 @@ impl BSplineCurve {
             // Make sure end-points are the same
             if !Self::ends_meet_for_join(last_point, first_pt) {
                 return Err(invalid(OP_JOIN, "segments not end to end"));
+            }
+
+            // Keep an elevated straight segment collinear when its start point is
+            // snapped to the previous segment's end: replacing only seg_pts[0] after
+            // degree elevation leaves the interior points on the unshifted line and
+            // introduces a spurious bend (tangency-labs/solidcraft#36175).
+            if ii > 0 && orig_degree == 1 && !orig_rational && seg_deg > 1 {
+                let delta = last_point - first_pt;
+                if delta.length() > 0.0 && seg_pts.len() > seg_deg {
+                    for (k, pt) in seg_pts.iter_mut().enumerate().take(seg_deg).skip(1) {
+                        let weight = (seg_deg - k) as f64 / seg_deg as f64;
+                        *pt += delta * weight;
+                    }
+                }
             }
 
             // make sure end-weights are the same
@@ -2409,6 +2425,39 @@ mod tests {
         ];
         assert!(BSplineCurve::create_by_joining(&mut gap, None).is_err());
         assert!(BSplineCurve::create_by_joining(&mut [], None).is_err());
+    }
+
+    #[test]
+    fn join_keeps_elevated_line_collinear_across_small_endpoint_offset() {
+        let eps = 3.0e-7_f64;
+        let arc = BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 3,
+            control_points: &[
+                Point3::new(0.0, -3.8, 0.0),
+                Point3::new(2.1, -3.8, 0.0),
+                Point3::new(3.8, -2.1, 0.0),
+                Point3::new(3.8 - eps, 0.0, 0.0),
+            ],
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &[4, 4],
+            knots: &[0.0, 1.0],
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })
+        .unwrap();
+        let straight = line(Point3::new(3.8, 0.0, 0.0), Point3::new(3.8, 30.0, 0.0));
+        let mut segs = vec![arc, straight];
+        let joined = BSplineCurve::create_by_joining(&mut segs, None).unwrap();
+        let nl = joined.gw_nurb().unwrap();
+        let lsegs = nl.linear_segs(1e-7).unwrap();
+        assert_eq!(lsegs.len(), 2, "straight span must stay linear: {lsegs:?}");
+        assert!(!lsegs[0].linear);
+        assert!(lsegs[1].linear);
+        let mid = joined.evaluate_point(1.5).unwrap();
+        assert!((mid.x - (3.8 - 0.5 * eps)).abs() < 1e-12, "{mid:?}");
+        assert!((mid.y - 15.0).abs() < 1e-12, "{mid:?}");
     }
 
     /// #33569: the quartic Bezier x(t) = t - 27 t (t - 1/3)(t - 2/3)(t - 1), with x control
