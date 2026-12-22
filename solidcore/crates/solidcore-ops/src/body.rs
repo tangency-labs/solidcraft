@@ -499,6 +499,37 @@ impl BodyGuard<'_> {
     pub(crate) fn set_trusted_record(&mut self) {
         self.0.trusted_record = true;
     }
+
+    /// Replaces any attribute with `id` on each target entity with the supplied application
+    /// attribute, leaving geometry, topology and tolerances untouched so the body's proof,
+    /// primitive template and ray cache stay valid (solidcore#3714). Increments `edits` once
+    /// before the first attempted mutation in a non-empty batch so a stale copy taken earlier
+    /// (`Body::copy_counted`) cannot overwrite the new attributes via `Body::take_from_unchanged`.
+    pub(crate) fn replace_attributes(
+        &mut self,
+        id: u64,
+        entries: impl IntoIterator<Item = (EntityRef, solidcore::geom::attribute::Attribute)>,
+    ) -> solidcore::Result<()> {
+        let mut entries = entries.into_iter().peekable();
+        if entries.peek().is_none() {
+            return Ok(());
+        }
+        let held = &mut *self.0;
+        held.edits = held.edits.wrapping_add(1);
+        for (e, attr) in entries {
+            let old = held
+                .brep
+                .entity_attributes(e)
+                .into_iter()
+                .find(|(_, a)| a.attribute_id() == id)
+                .map(|(h, _)| h);
+            if let Some(h) = old {
+                held.brep.remove_attribute(e, h)?;
+            }
+            held.brep.add_attribute(e, attr)?;
+        }
+        Ok(())
+    }
 }
 
 /// What a [`Body`]'s B-rep is now, as a token ([`Body::stamp`]): two stamps are equal only when
@@ -1460,16 +1491,30 @@ pub(crate) fn finish_closed(
 /// The kernel's error from the solid test.
 pub(crate) fn finish_proved(
     k: &mut Kernel,
-    mut b: Brep,
+    b: Brep,
     expect: Expect,
 ) -> solidcore::Result<Result<(Brep, Option<Outward>)>> {
+    finish_proved_or_keep(k, b, expect).map(|r| r.map_err(|(e, _)| e))
+}
+
+/// Result of finishing a body while keeping the refused `Brep` beside its error so a caller on
+/// the refusal path can inspect it without copying on the success path.
+pub(crate) type FinishOutcome = std::result::Result<(Brep, Option<Outward>), (Error, Brep)>;
+
+/// As [`finish_proved`], handing the refused `Brep` back beside its error so a caller on the
+/// refusal path can run diagnostics on it without copying on the success path.
+fn finish_proved_or_keep(
+    k: &mut Kernel,
+    mut b: Brep,
+    expect: Expect,
+) -> solidcore::Result<FinishOutcome> {
     if b.face_list().is_empty() {
-        return Ok(Err(Error::Empty));
+        return Ok(Err((Error::Empty, b)));
     }
     if !expect.solid {
         // a Roll-over's result on an input not proved outward (`Expect::valid_as`)
         if let Some(test) = invalid_as_held(k, &mut b, expect)? {
-            return Ok(Err(Error::NotSolidBecause(test)));
+            return Ok(Err((Error::NotSolidBecause(test), b)));
         }
         return Ok(Ok((b, None)));
     }
@@ -1482,18 +1527,21 @@ pub(crate) fn finish_proved(
     let outward = if closed {
         match prove_naming(k, &mut b)? {
             Ok(outward) => outward,
-            Err(test) => return Ok(Err(Error::NotSolidBecause(test))),
+            Err(test) => return Ok(Err((Error::NotSolidBecause(test), b))),
         }
     } else {
         // the topology test failed first, so it is the one named
-        return Ok(Err(Error::NotSolidBecause(if expect.touching {
-            SolidTest::NotClosedSolids
-        } else {
-            SolidTest::NotManifold
-        })));
+        return Ok(Err((
+            Error::NotSolidBecause(if expect.touching {
+                SolidTest::NotClosedSolids
+            } else {
+                SolidTest::NotManifold
+            }),
+            b,
+        )));
     };
     if let Some(test) = invalid_as_held(k, &mut b, expect)? {
-        return Ok(Err(Error::NotSolidBecause(test)));
+        return Ok(Err((Error::NotSolidBecause(test), b)));
     }
     Ok(Ok((b, Some(outward))))
 }
@@ -1642,30 +1690,44 @@ fn invalid_as_held(
 /// The kernel's error from the solid test and the validity check.
 pub fn finish_under(
     k: &mut Kernel,
-    mut b: Brep,
+    b: Brep,
     expect: Expect,
     contract: Contract,
 ) -> solidcore::Result<Result<(Brep, Option<Outward>)>> {
+    finish_under_or_keep(k, b, expect, contract).map(|r| r.map_err(|(e, _)| e))
+}
+
+/// As [`finish_under`], returning the refused `Brep` beside its error so a caller on the
+/// refusal path can inspect it without copying on the success path.
+pub(crate) fn finish_under_or_keep(
+    k: &mut Kernel,
+    mut b: Brep,
+    expect: Expect,
+    contract: Contract,
+) -> solidcore::Result<FinishOutcome> {
     if contract == Contract::Proved {
-        return finish_proved(k, b, expect);
+        return finish_proved_or_keep(k, b, expect);
     }
     if b.face_list().is_empty() {
-        return Ok(Err(Error::Empty));
+        return Ok(Err((Error::Empty, b)));
     }
     if expect.solid
         && !is_manifold_solid(&b)?
         && !(expect.touching && brep_is_closed_touching_solids(&b)?)
     {
-        return Ok(Err(Error::NotSolid));
+        return Ok(Err((Error::NotSolid, b)));
     }
     if let Some(test) = invalid_as_held(k, &mut b, expect)? {
-        return Ok(Err(Error::NotSolidBecause(test)));
+        return Ok(Err((Error::NotSolidBecause(test), b)));
     }
     Ok(Ok((b, None)))
 }
 
 /// Copies of each attribute `from` carries in `src`.
-fn attribute_copies(src: &Brep, from: EntityRef) -> Vec<solidcore::geom::attribute::Attribute> {
+pub(crate) fn attribute_copies(
+    src: &Brep,
+    from: EntityRef,
+) -> Vec<solidcore::geom::attribute::Attribute> {
     src.entity_attributes(from)
         .into_iter()
         .map(|(_, a)| a.make_copy())
@@ -2577,6 +2639,226 @@ mod tests {
                 rays.len()
             );
         }
+    }
+
+    /// solidcore#3714: `Body::attach` (both initial attachment and replacement) keeps a body's
+    /// `Outward` proof, `Template` primitive certificate, and warmed `RayCache`.
+    #[test]
+    fn attach_keeps_proof_primitive_and_ray_cache() {
+        use crate::boolean::boolean_with;
+        use crate::provenance::{Carrier, Provenance, FIRST_ID};
+        use crate::{make_box, make_cylinder, BooleanOp, Contract};
+
+        #[derive(Clone, Debug, PartialEq)]
+        struct KeepTag(u32);
+        impl Provenance for KeepTag {
+            const ID: u64 = FIRST_ID + 102;
+            fn split(&self, c: Option<&Self>) -> Option<Self> {
+                Some(c.cloned().unwrap_or_else(|| self.clone()))
+            }
+            fn merge(&self, r: Option<&Self>) -> Option<Self> {
+                Some(r.cloned().unwrap_or_else(|| self.clone()))
+            }
+            fn coincident(&self, o: Option<&Self>) -> Option<Self> {
+                Some(o.cloned().unwrap_or_else(|| self.clone()))
+            }
+        }
+
+        // Primitive keeps its Template across attach + replace.
+        let box_body = make_box([0.0; 3], [20.0, 20.0, 10.0]).unwrap();
+        assert!(box_body.lock().proof().primitive.is_some());
+        let (_, box_order) = box_body.to_record().unwrap();
+        box_body
+            .attach(&box_order, vec![(Carrier::Face(0), KeepTag(1))])
+            .unwrap();
+        assert!(
+            box_body.lock().proof().primitive.is_some(),
+            "initial attach dropped primitive template"
+        );
+        box_body
+            .attach(&box_order, vec![(Carrier::Face(0), KeepTag(2))])
+            .unwrap();
+        assert!(
+            box_body.lock().proof().primitive.is_some(),
+            "replacing attach dropped primitive template"
+        );
+
+        // Proved cut keeps its Outward proof across attach + replace.
+        let cyl = make_cylinder([10.0, 10.0, -1.0], 2.0, 12.0).unwrap();
+        let cut_body = boolean_with(box_body, cyl, BooleanOp::Subtract, Contract::Proved)
+            .unwrap()
+            .unwrap();
+        assert!(cut_body.lock().proof().outward.is_some());
+        let (_, cut_order) = cut_body.to_record().unwrap();
+        cut_body
+            .attach(&cut_order, vec![(Carrier::Face(0), KeepTag(10))])
+            .unwrap();
+        assert!(
+            cut_body.lock().proof().outward.is_some(),
+            "initial attach dropped Outward proof"
+        );
+        cut_body
+            .attach(&cut_order, vec![(Carrier::Face(0), KeepTag(20))])
+            .unwrap();
+        assert!(
+            cut_body.lock().proof().outward.is_some(),
+            "replacing attach dropped Outward proof"
+        );
+
+        // Warmed RayCache stays intact across attach + replace and gives identical hits.
+        let mut k = Kernel::default();
+        let ray_body = Body::new(united(&mut k));
+        let ray_order = ray_body.own_order();
+        let rays = [
+            ([3.0, 4.0, 20.0], [0.0, 0.0, -1.0]),
+            ([12.0, 5.0, 20.0], [0.0, 0.0, -1.0]),
+        ];
+        let before_hits = ray_body.fire_rays(&ray_order, &rays).unwrap();
+        assert!(ray_body.keeps_rays());
+        ray_body
+            .attach(&ray_order, vec![(Carrier::Face(0), KeepTag(30))])
+            .unwrap();
+        assert!(
+            ray_body.keeps_rays(),
+            "initial attach dropped warmed RayCache"
+        );
+        ray_body
+            .attach(&ray_order, vec![(Carrier::Face(0), KeepTag(31))])
+            .unwrap();
+        assert!(
+            ray_body.keeps_rays(),
+            "replacing attach dropped warmed RayCache"
+        );
+        assert_eq!(ray_body.fire_rays(&ray_order, &rays).unwrap(), before_hits);
+    }
+
+    /// solidcore#3714: face and edge provenance attached to a proved body survives `copy`,
+    /// `to_record`, and a subsequent `Contract::Proved` boolean cut.
+    #[test]
+    fn attach_provenance_survives_copy_to_record_and_proved_cut() {
+        use crate::boolean::boolean_with;
+        use crate::provenance::{Carrier, Provenance, FIRST_ID};
+        use crate::{make_box, make_cylinder, BooleanOp, Contract};
+
+        #[derive(Clone, Debug, PartialEq)]
+        struct SurviveTag(u32);
+        impl Provenance for SurviveTag {
+            const ID: u64 = FIRST_ID + 103;
+            fn split(&self, c: Option<&Self>) -> Option<Self> {
+                Some(c.cloned().unwrap_or_else(|| self.clone()))
+            }
+            fn merge(&self, r: Option<&Self>) -> Option<Self> {
+                Some(r.cloned().unwrap_or_else(|| self.clone()))
+            }
+            fn coincident(&self, o: Option<&Self>) -> Option<Self> {
+                Some(o.cloned().unwrap_or_else(|| self.clone()))
+            }
+        }
+
+        let plate = make_box([0.0; 3], [40.0, 20.0, 10.0]).unwrap();
+        let d1 = make_cylinder([10.0, 10.0, -1.0], 2.0, 12.0).unwrap();
+        let first = boolean_with(plate, d1, BooleanOp::Subtract, Contract::Proved)
+            .unwrap()
+            .unwrap();
+        let (_, order) = first.to_record().unwrap();
+        let mut tags = Vec::new();
+        for i in 0..order.faces.len() {
+            tags.push((Carrier::Face(i), SurviveTag(1000 + i as u32)));
+        }
+        for i in 0..order.edges.len() {
+            tags.push((Carrier::Edge(i), SurviveTag(2000 + i as u32)));
+        }
+        first.attach(&order, tags).unwrap();
+        assert!(first.lock().proof().outward.is_some());
+
+        // Copy and to_record both preserve the proof and every attached tag.
+        let copied = first.copy().unwrap();
+        assert!(copied.lock().proof().outward.is_some());
+        let (_, copied_order) = copied.to_record().unwrap();
+        assert!(copied.lock().proof().outward.is_some());
+        let carried_before = copied.carried::<SurviveTag>(&copied_order).unwrap();
+        assert_eq!(carried_before.faces.len(), order.faces.len());
+        assert!(carried_before.faces.iter().all(Option::is_some));
+        assert!(carried_before.edges.iter().all(Option::is_some));
+
+        // Proved cut carries face and edge provenance onto the surviving result entities.
+        let d2 = make_cylinder([30.0, 10.0, -1.0], 2.0, 12.0).unwrap();
+        let second = boolean_with(copied, d2, BooleanOp::Subtract, Contract::Proved)
+            .unwrap()
+            .unwrap();
+        let (_, second_order) = second.to_record().unwrap();
+        let carried_after = second.carried::<SurviveTag>(&second_order).unwrap();
+        let face_hits = carried_after.faces.iter().filter(|t| t.is_some()).count();
+        let edge_hits = carried_after.edges.iter().filter(|t| t.is_some()).count();
+        assert!(
+            face_hits >= order.faces.len(),
+            "expected all original faces to carry tags after cut, got {face_hits}"
+        );
+        assert!(
+            edge_hits >= order.edges.len(),
+            "expected original edges to carry tags after cut, got {edge_hits}"
+        );
+    }
+
+    /// solidcore#3714: `Body::attach` leaves `edits` unchanged for an empty batch, and bumps
+    /// `edits` before the first mutation on a non-empty batch so a stale copy from
+    /// `copy_counted` cannot overwrite a partially applied batch via `take_from_unchanged`.
+    #[test]
+    fn attach_edits_counter_tracks_empty_and_partially_failed_batches() {
+        use crate::make_box;
+        use crate::provenance::{Carrier, Provenance, FIRST_ID};
+
+        #[derive(Clone, Debug, PartialEq)]
+        struct EditTag(u32);
+        impl Provenance for EditTag {
+            const ID: u64 = FIRST_ID + 104;
+            fn split(&self, c: Option<&Self>) -> Option<Self> {
+                Some(c.cloned().unwrap_or_else(|| self.clone()))
+            }
+            fn merge(&self, r: Option<&Self>) -> Option<Self> {
+                Some(r.cloned().unwrap_or_else(|| self.clone()))
+            }
+            fn coincident(&self, o: Option<&Self>) -> Option<Self> {
+                Some(o.cloned().unwrap_or_else(|| self.clone()))
+            }
+        }
+
+        let body = make_box([0.0; 3], [10.0, 10.0, 10.0]).unwrap();
+        let (_, order) = body.to_record().unwrap();
+        let (stale_empty, seen_empty) = body.copy_counted().unwrap();
+        body.attach::<EditTag>(&order, Vec::new()).unwrap();
+        assert!(
+            body.take_from_unchanged(&stale_empty, seen_empty),
+            "empty attach should not bump edits"
+        );
+        assert!(body.lock().proof().primitive.is_some());
+
+        // Build an order whose second face is a FaceId missing from `body`.
+        let mut bad_order = order.clone();
+        bad_order.faces.push(FaceId::from_index(999_999));
+        let (stale, seen) = body.copy_counted().unwrap();
+        let err = body.attach(
+            &bad_order,
+            vec![
+                (Carrier::Face(0), EditTag(42)),
+                (Carrier::Face(order.faces.len()), EditTag(99)),
+            ],
+        );
+        assert!(err.is_err(), "attaching to a missing face must fail");
+
+        // The first item persisted as documented, proof stayed valid, and the stale copy is rejected.
+        let carried = body.carried::<EditTag>(&order).unwrap();
+        assert_eq!(carried.faces[0], Some(EditTag(42)));
+        assert!(
+            body.lock().proof().primitive.is_some(),
+            "partially failed attach dropped primitive template"
+        );
+        assert!(
+            !body.take_from_unchanged(&stale, seen),
+            "stale copy overwrote a partially applied attach batch"
+        );
+        let carried_after = body.carried::<EditTag>(&order).unwrap();
+        assert_eq!(carried_after.faces[0], Some(EditTag(42)));
     }
 
     /// A non-uniform scale is no similarity, so it covers the trims of a trusted body as it

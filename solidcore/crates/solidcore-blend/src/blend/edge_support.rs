@@ -8,6 +8,7 @@
 //! On a body the fan runs between the outward normals of the edge's two faces at its middle
 //! ([`edge_pipe_between`]), the pipe of a swept edge proved regular first.
 
+use crate::blend::contact_crossings::void_faceuse;
 use crate::curve::curve::Curve;
 use crate::error::{Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
@@ -33,7 +34,7 @@ use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 use crate::surface::torus::{Torus, TorusOptions};
 use crate::topology::edge as topology_edge;
-use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, FaceuseId};
+use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId};
 
 const OP: &str = "blend::edge_support";
 
@@ -449,26 +450,6 @@ fn finish(
         fan,
         swept: false,
     })
-}
-
-/// The use of `face` whose side is a void region (the side its outward normal points to).
-///
-/// # Errors
-/// Those of the topology queries.
-pub(crate) fn void_faceuse(target: &Brep, face: FaceId) -> Result<Option<FaceuseId>> {
-    let (first, mate) = crate::topology::face::p2::faceuses(target, face)?;
-    for faceuse in [first, mate].into_iter().flatten() {
-        let Some(shell) = target.faceuse(faceuse)?.shell else {
-            continue;
-        };
-        let Some(region) = crate::topology::shell::shell_region(target, shell)? else {
-            continue;
-        };
-        if target.region(region)?.is_void() != 0 {
-            return Ok(Some(faceuse));
-        }
-    }
-    Ok(None)
 }
 
 /// The use of `edge` on the side of `face` its outward normal points to ([`void_faceuse`]). An

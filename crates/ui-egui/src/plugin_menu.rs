@@ -284,6 +284,10 @@ pub(crate) const CATEGORIES: &[(&str, Accept)] = &[
     ("body", crate::selection::BODIES),
     ("sketch_point", crate::selection::EXTERNAL_POINTS),
     ("sketch_curve", crate::selection::SKETCH_LINES),
+    // A point clicked on the model: a body vertex, a snap point woken by hovering an edge or a
+    // face (a hole's centre, an edge's middle and ends, a face's centre), or a point on no body
+    // (the design's origin, a sketch curve's snap points), sent as a vertex.
+    ("vertex", crate::selection::VERTICES | crate::selection::SNAP_POINTS),
 ];
 
 /// A field's current value.
@@ -2512,6 +2516,7 @@ fn selection_input(field: &Field, picks: &[Sel]) -> SelInput {
     let label = if field.required { format!("{} *", field.label) } else { field.label.clone() };
     let mut input = SelInput::new(static_label(&label), accept, max != Some(1));
     input.tip = field.tip.as_deref().map(static_label);
+    input.vertices_only = accept & crate::selection::VERTICES != 0;
     input.items = picks.to_vec();
     input
 }
@@ -2519,7 +2524,9 @@ fn selection_input(field: &Field, picks: &[Sel]) -> SelInput {
 /// The same accepted, bounded selection used when a form first opens.
 fn prefill_selection(field: &Field, picks: &mut Vec<Sel>, selected: &[Sel]) -> bool {
     let Kind::Selection { accept, max, .. } = field.kind else { return false };
-    picks.extend(selected.iter().filter(|s| crate::dialogs::fits(accept, s)).take(max.unwrap_or(usize::MAX)).cloned());
+    // A point on another copy of a part fits snap points, but no plugin category takes it.
+    let takes = |s: &&Sel| crate::dialogs::fits(accept, s) && !matches!(s, Sel::PlacedSketchPoint { .. });
+    picks.extend(selected.iter().filter(takes).take(max.unwrap_or(usize::MAX)).cloned());
     !picks.is_empty()
 }
 
@@ -3144,6 +3151,11 @@ pub(crate) fn run_panel(app: &mut SolveApp, command: String, params: Value) -> R
     app.plugin_menu.panel_runs.push(PanelRun { serial: request.serial, session: app.session.uid, reply, source_guard: None, received: None });
     app.control_held.push_back(request);
     Ok(())
+}
+
+/// Whether a request is a run the user started from the Plugins menu, not an agent's.
+pub(crate) fn is_menu_run(app: &SolveApp, serial: u64) -> bool {
+    app.plugin_menu.pending.iter().any(|(s, _)| *s == serial)
 }
 
 /// A queued run is for the design its dialog was opened on: refused, when its turn comes, if

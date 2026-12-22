@@ -58,6 +58,18 @@ pub enum FilletOverflow {
     RideEdges,
 }
 
+/// How equal chamfers close a corner where every edge meeting it is chamfered (#14244).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChamferCorner {
+    /// The chamfer faces run on until they meet in a point (how chamfers were built before the
+    /// choice).
+    #[default]
+    Mitre,
+    /// The corner is cut off by a flat face through the points where the chamfers' edges cross:
+    /// a triangle where three chamfers meet.
+    Facet,
+}
+
 /// The second side of an unequal chamfer: a distance along the other face, or the angle the
 /// chamfer makes with the first face.
 #[derive(Clone, Copy, Debug, PartialEq)]
