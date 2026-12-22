@@ -661,12 +661,16 @@ fn collect_plane_prereqs(plane: &PlaneRef, prereqs: &mut BTreeSet<u64>, name_to_
             collect_geo_prereqs(b, prereqs, name_to_id, body_producers);
             collect_geo_prereqs(c, prereqs, name_to_id, body_producers);
         }
-        PlaneRef::Tangent { face, .. } | PlaneRef::AlongPath { path: face, .. } => {
+        PlaneRef::Tangent { face, reference, point, .. } => {
             collect_geo_prereqs(face, prereqs, name_to_id, body_producers);
+            for r in [reference, point].into_iter().flatten() {
+                collect_geo_prereqs(r, prereqs, name_to_id, body_producers);
+            }
         }
         PlaneRef::Sketch { sketch } => {
             prereqs.insert(sketch.0);
         }
+        PlaneRef::AlongPath { path, .. } => collect_geo_prereqs(path, prereqs, name_to_id, body_producers),
         _ => {}
     }
 }
