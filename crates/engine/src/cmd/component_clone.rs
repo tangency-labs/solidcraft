@@ -50,7 +50,8 @@ fn boundary_sides_match(on: &Body, other: &Body, point: Vec3, reach: f64) -> Res
     if !closest.distance.is_finite() || closest.distance > reach {
         return Ok(false);
     }
-    let mut transition = false;
+    // Surface bodies have no material on either side, so matching walls are all there is to compare.
+    let mut transition = on.is_surface() && other.is_surface();
     // Include the diagonals so a box corner can enter stock even where its axes graze faces.
     for direction in [Vec3::X, Vec3::Y, Vec3::Z, Vec3::new(1., 1., 1.), Vec3::new(1., 1., -1.), Vec3::new(1., -1., 1.), Vec3::new(1., -1., -1.)] {
         let sides = on.material_sides_at(on_point, direction)?;
