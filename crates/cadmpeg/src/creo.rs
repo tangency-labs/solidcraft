@@ -1,7 +1,7 @@
 //! Creo assemblies: an assembly file (`.asm`) places parts and subassemblies that are files of
 //! their own, beside it, which cadmpeg's Creo codec names but does not open. [`Externals`] reads
-//! each one the assembly places (through the caller's [`crate::Siblings`]), once per file, as a
-//! Creo file of its own, and [`crate::assembly`] places its bodies where the assembly puts it.
+//! each one the assembly places (through the caller's [`crate::Siblings`]), once per file over the
+//! whole import, as a Creo file of its own, and [`crate::assembly`] places its bodies where the assembly puts it.
 //!
 //! A file is found by the model name the assembly stores and the extension its kind says; the
 //! caller matches that name against the files it has. A file that places itself, directly or
@@ -13,13 +13,46 @@ use std::rc::Rc;
 
 use cadmpeg_ir::document::CadIr;
 use cadmpeg_ir::products::{ProductDefinition, ProductDefinitionKind, Storage};
-use solidcraft_kernel::{IMPORT_MAX_DEPTH, ImportRecords};
+use solidcraft_kernel::{IMPORT_MAX_DEPTH, ImportRecords, StepNode};
 
 use crate::{Format, ImportOptions};
 
-/// The Creo assemblies being read above a file, outermost first, by their keys ([`key`]).
+/// The Creo assemblies being read above a file, outermost first, by their keys ([`key`]), and the
+/// files the whole import has read so far.
 #[derive(Clone, Debug, Default)]
-pub(crate) struct Chain(Vec<String>);
+pub(crate) struct Chain {
+    above: Vec<String>,
+    files: Rc<RefCell<Files>>,
+}
+
+/// The files one import has read, shared by every assembly in it: a file several of them place is
+/// looked up, read and decoded once.
+#[derive(Debug, Default)]
+struct Files {
+    /// The file each model name and extension an assembly stores was found as, by its key;
+    /// `None` when there is no such file.
+    found: HashMap<(String, &'static str), Option<String>>,
+    /// Each file read, by its key: what it holds, or why it was not read.
+    read: HashMap<String, Result<Rc<ReadFile>, String>>,
+}
+
+/// A part or assembly read from a file of its own.
+#[derive(Debug)]
+pub(crate) struct ReadFile {
+    pub records: ImportRecords,
+    /// The part each of the records' bodies is, whichever assemblies it came through.
+    pub sources: Vec<Source>,
+    /// How many nodes the records' tree has.
+    pub nodes: usize,
+}
+
+/// A part's body as one body over the whole import: the key of the file that holds it, and its
+/// index among the bodies read from that file.
+pub(crate) type Source = (String, usize);
+
+fn count_nodes(tree: &[StepNode]) -> usize {
+    tree.iter().map(|n| 1 + count_nodes(&n.children)).sum()
+}
 
 /// Whether `ir` places parts it does not hold: a definition stored in a file that was not read.
 pub(crate) fn places_files(ir: &CadIr) -> bool {
@@ -38,25 +71,41 @@ pub(crate) fn key(name: &str) -> String {
 
 /// The files a Creo assembly places, read as it asks for them.
 pub(crate) struct Externals {
-    /// How each file is read: the assembly's own options, under its name.
     options: ImportOptions,
     /// The assemblies above each file read here, this one last.
     chain: Chain,
-    /// Each file read, by its key: its records, or why it was not read.
-    read: RefCell<HashMap<String, Result<Rc<ImportRecords>, String>>>,
+    /// The part each body of this file's records is, once they are placed.
+    sources: RefCell<Vec<Source>>,
 }
 
 impl Externals {
     /// The files that `name`, a Creo file that `chain` places, places in turn.
     pub(crate) fn new(name: &str, options: &ImportOptions, chain: &Chain) -> Self {
         let mut chain = chain.clone();
-        chain.0.push(key(name));
-        Externals { options: options.clone(), chain, read: RefCell::new(HashMap::new()) }
+        chain.above.push(key(name));
+        Externals { options: options.clone(), chain, sources: RefCell::default() }
     }
 
-    /// The records of the file `d` (a definition stored in another file) is, and the file's key,
-    /// or why it was not read. A file already read is not read again.
-    pub(crate) fn read(&self, d: &ProductDefinition) -> Result<(String, Rc<ImportRecords>), String> {
+    /// This file's own key.
+    pub(crate) fn key(&self) -> &str {
+        self.chain.above.last().map_or("", String::as_str)
+    }
+
+    /// Say which part each body of this file's records is.
+    pub(crate) fn set_sources(&self, sources: Vec<Source>) {
+        *self.sources.borrow_mut() = sources;
+    }
+
+    /// [`Self::set_sources`]'s parts, for `bodies` records: a file that places nothing holds its
+    /// own bodies, in order.
+    pub(crate) fn take_sources(&self, bodies: usize) -> Vec<Source> {
+        let set = self.sources.take();
+        if set.len() == bodies { set } else { (0..bodies).map(|i| (self.key().to_string(), i)).collect() }
+    }
+
+    /// The file `d` (a definition stored in another file) is, or why it was not read. A file read
+    /// anywhere in the import is not looked up or read again.
+    pub(crate) fn read(&self, d: &ProductDefinition) -> Result<Rc<ReadFile>, String> {
         let Storage::External(document) = &d.storage else {
             return Err("the file does not say which part it is".into());
         };
@@ -77,29 +126,43 @@ impl Externals {
         let Some(siblings) = self.options.siblings.as_ref() else {
             return Err(format!("it is in its own file ({shown}), and no files beside the assembly can be read here"));
         };
-        if self.chain.0.len() > IMPORT_MAX_DEPTH {
+        if self.chain.above.len() > IMPORT_MAX_DEPTH {
             return Err("assembly nested too deeply".into());
         }
-        let Some((file, bytes)) = (siblings.0)(&object, ext) else {
-            return Err(format!("its file ({shown}) was not found beside the assembly"));
+        let missing = || format!("its file ({shown}) was not found beside the assembly");
+        let asked = (object.to_ascii_lowercase(), ext);
+        let known = self.chain.files.borrow().found.get(&asked).cloned();
+        let (k, fresh) = match known {
+            Some(found) => (found.ok_or_else(missing)?, None),
+            None => {
+                let file = (siblings.0)(&object, ext);
+                let k = file.as_ref().map(|(name, _)| key(name));
+                self.chain.files.borrow_mut().found.insert(asked, k.clone());
+                (k.ok_or_else(missing)?, file)
+            }
         };
-        let k = key(&file);
-        if self.chain.0.contains(&k) {
-            return Err(format!("{file} places itself"));
+        if self.chain.above.contains(&k) {
+            return Err(format!("{k} places itself"));
         }
-        if let Some(done) = self.read.borrow().get(&k) {
-            return done.clone().map(|r| (k.clone(), r));
+        if let Some(done) = self.chain.files.borrow().read.get(&k) {
+            return done.clone();
         }
+        // Found before but not read: only a file that was above the one that asked, which is
+        // read once that one is done.
+        let Some((file, bytes)) = fresh.or_else(|| (siblings.0)(&object, ext)) else {
+            return Err(missing());
+        };
         let options = ImportOptions { name: file.clone(), bodies: true, history: false, meshes: false, ..self.options.clone() };
-        let read = crate::read_nested(&bytes, Format::Creo, &options, &self.chain).map(|imported| {
+        let read = crate::read_nested(&bytes, Format::Creo, &options, &self.chain).map(|(imported, sources)| {
             let mut records = imported.records;
             // What cadmpeg could not bring over from the part, with the part's own warnings.
             records.warnings.extend(imported.warnings.into_iter().map(|w| format!("{file}: {w}")));
             records.invalidate_digest();
-            Rc::new(records)
+            let nodes = count_nodes(&records.tree);
+            Rc::new(ReadFile { records, sources, nodes })
         });
         let read = read.map_err(|e| e.to_string());
-        self.read.borrow_mut().insert(k.clone(), read.clone());
-        read.map(|r| (k, r))
+        self.chain.files.borrow_mut().read.insert(k, read.clone());
+        read
     }
 }

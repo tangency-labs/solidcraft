@@ -81,7 +81,7 @@ and help is welcome: see [CONTRIBUTING.md](../CONTRIBUTING.md).
   that later features build on — open a `.step`/`.stp`/`.igs`/`.iges` file, insert one into a
   design, or drop it on the window ([docs/step-import.md](step-import.md)); FreeCAD
   `.FCStd`, Rhino `.3dm` and Creo `.prt`/`.asm` solids (a Creo assembly's parts read from the
-  files beside it) import the same way through
+  files beside it, in the desktop app and the CLI) import the same way through
   [cadmpeg](https://github.com/cadmpeg/cadmpeg) in the desktop app, the browser app and the CLI,
   and a FreeCAD file's sketches, pads, pockets, revolutions, grooves, patterns, fillets, chamfers
   and primitives come in as editable features when every one can be rebuilt.

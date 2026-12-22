@@ -313,11 +313,17 @@ pub fn import(bytes: &[u8], format: Format, options: &ImportOptions) -> Result<I
 }
 
 fn read(bytes: &[u8], format: Format, options: &ImportOptions) -> Result<Imported, ExchangeError> {
-    read_nested(bytes, format, options, &creo::Chain::default())
+    read_nested(bytes, format, options, &creo::Chain::default()).map(|(imported, _)| imported)
 }
 
-/// [`read`], for a file that `chain` (the Creo assemblies above it, outermost first) places.
-pub(crate) fn read_nested(bytes: &[u8], format: Format, options: &ImportOptions, chain: &creo::Chain) -> Result<Imported, ExchangeError> {
+/// [`read`], for a file that `chain` (the Creo assemblies above it, outermost first) places, with
+/// the part each of its bodies is (Creo; empty for other formats).
+pub(crate) fn read_nested(
+    bytes: &[u8],
+    format: Format,
+    options: &ImportOptions,
+    chain: &creo::Chain,
+) -> Result<(Imported, Vec<creo::Source>), ExchangeError> {
     let path = std::path::Path::new(&options.name);
     let name = path.file_name().map_or_else(|| options.name.clone(), |s| s.to_string_lossy().to_string());
     if bytes.len() as u64 > options.max_bytes {
@@ -327,8 +333,10 @@ pub(crate) fn read_nested(bytes: &[u8], format: Format, options: &ImportOptions,
             options.max_bytes
         )));
     }
+    // A Creo assembly's parts are files of their own, read as it places them.
+    let externals = (format == Format::Creo).then(|| creo::Externals::new(&name, options, chain));
     let (records, warnings, refused, y_up) = if options.bodies {
-        read_bodies(bytes, format, options, &name, chain)?
+        read_bodies(bytes, format, options, &name, externals.as_ref())?
     } else {
         (solidcraft_kernel::ImportRecords::new(Vec::new(), Vec::new(), Vec::new(), String::new()), Vec::new(), Vec::new(), false)
     };
@@ -336,14 +344,21 @@ pub(crate) fn read_nested(bytes: &[u8], format: Format, options: &ImportOptions,
     // the bodies do.
     let history = (options.history && format == Format::FreeCad).then(|| freecad_history::read(&name, bytes, options.max_bytes));
     let meshes = (options.meshes && format == Format::Usd).then(|| usd_meshes::read_usd_meshes(bytes, &options.name, options.max_bytes));
-    Ok(Imported { format, records, warnings, refused, y_up, history, meshes })
+    let sources = externals.map(|e| e.take_sources(records.bodies.len())).unwrap_or_default();
+    Ok((Imported { format, records, warnings, refused, y_up, history, meshes }, sources))
 }
 
 type Bodies = (solidcraft_kernel::ImportRecords, Vec<String>, Vec<Refused>, bool);
 
 /// The bodies of `bytes`, a file called `name` of `format`: its records, warnings, refused bodies
-/// and whether it says Y is up.
-fn read_bodies(bytes: &[u8], format: Format, options: &ImportOptions, name: &str, chain: &creo::Chain) -> Result<Bodies, ExchangeError> {
+/// and whether it says Y is up. A Creo assembly's parts are read through `externals`.
+fn read_bodies(
+    bytes: &[u8],
+    format: Format,
+    options: &ImportOptions,
+    name: &str,
+    externals: Option<&creo::Externals>,
+) -> Result<Bodies, ExchangeError> {
     let extensions = format.info().extensions;
     let ext = name.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).filter(|e| extensions.contains(&e.as_str()));
     let ext = ext.or_else(|| extensions.first().map(|e| e.to_string())).unwrap_or_default();
@@ -357,8 +372,6 @@ fn read_bodies(bytes: &[u8], format: Format, options: &ImportOptions, name: &str
     // shades it; IGES's, OpenUSD's and Creo's colours are how the part looks. Where OpenUSD gives a
     // B-rep a mesh to show it with, a B-rep that cannot be read comes in as that mesh.
     let (colours, shown) = (matches!(format, Format::Iges | Format::Usd | Format::Creo), format == Format::Usd);
-    // A Creo assembly's parts are files of their own, read as it places them.
-    let externals = (format == Format::Creo).then(|| creo::Externals::new(name, options, chain));
     // The program that wrote the file, named as SolidCraft's own readers name it.
     let (records, warnings, refused) = records::records_of(
         name,
@@ -376,7 +389,7 @@ fn read_bodies(bytes: &[u8], format: Format, options: &ImportOptions, name: &str
         },
         colours,
         shown,
-        externals.as_ref(),
+        externals,
     )?;
     Ok((records, warnings, refused, y_up))
 }

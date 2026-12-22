@@ -11,8 +11,8 @@
 //!
 //! A part in another file (a Creo assembly's components) is read from that file where the import
 //! can ([`crate::creo::Externals`]): its bodies are placed where the occurrence puts it, and its
-//! own tree hangs under the occurrence's node. Each file is read once; its later placements are
-//! copies.
+//! own tree hangs under the occurrence's node. Each file is read once over the whole import, and
+//! its later placements are copies, whichever assemblies place it.
 
 use std::collections::{HashMap, HashSet};
 
@@ -64,8 +64,10 @@ pub(crate) fn placed(
         read: &read,
         bodies: Vec::new(),
         origins: Vec::new(),
+        sources: Vec::new(),
         first: HashMap::new(),
         grafted: HashMap::new(),
+        said: HashSet::new(),
         externals,
         layers,
         visits: 0,
@@ -121,8 +123,12 @@ pub(crate) fn placed(
             node.bodies.push(walk.bodies.len());
             walk.bodies.push(RecordBody { path: vec![product.to_string()], ..u.record.clone() });
             walk.origins.push(Origin { body: u.body.clone(), world: IDENTITY });
+            walk.source(i);
         }
         tree.push(node);
+    }
+    if let Some(externals) = externals {
+        externals.set_sources(walk.sources);
     }
     (walk.bodies, tree, walk.origins)
 }
@@ -162,14 +168,18 @@ struct Walk<'a, 'w> {
     bodies: Vec<RecordBody>,
     /// Where each of `bodies` came from: its neutral-model body and its occurrence's placement.
     origins: Vec<Origin>,
+    /// The part each of `bodies` is over a whole Creo import; empty for other formats.
+    sources: Vec<crate::creo::Source>,
     /// What the file's hidden layers hide.
     layers: &'a crate::records::HiddenLayers,
     /// The read bodies some occurrence placed, each with the body its first placement is: later
     /// placements are copies of that one.
     first: HashMap<usize, usize>,
-    /// The same for the bodies of parts read from other files: by the file's key and the body's
-    /// index in its records.
-    grafted: HashMap<(String, usize), usize>,
+    /// The same for the bodies of parts read from other files, by the part's file and its index
+    /// there: a part two subassemblies place is one part here.
+    grafted: HashMap<crate::creo::Source, usize>,
+    /// The warnings taken from those files: a part's are said once, not once per subassembly.
+    said: HashSet<String>,
     /// Where parts in other files are read from, when they can be.
     externals: Option<&'a crate::creo::Externals>,
     visits: usize,
@@ -189,6 +199,26 @@ impl Walk<'_, '_> {
             self.warnings.push(format!("more than {IMPORT_MAX_BODIES} bodies: the rest are left out"));
         }
         false
+    }
+
+    /// Whether `n` more component instances fit under the import's limit; says so once when not.
+    fn visit(&mut self, n: usize) -> bool {
+        let before = self.visits;
+        self.visits = before.saturating_add(n);
+        if self.visits <= IMPORT_MAX_VISITS {
+            return true;
+        }
+        if before <= IMPORT_MAX_VISITS {
+            self.warnings.push(format!("more than {IMPORT_MAX_VISITS} component instances: the rest are left out"));
+        }
+        false
+    }
+
+    /// The body just placed is this file's own read body `i`.
+    fn source(&mut self, i: usize) {
+        if let Some(externals) = self.externals {
+            self.sources.push((externals.key().to_string(), i));
+        }
     }
 
     /// The node of occurrence `o` under a parent placed by `parent` (`path`: the products above),
@@ -214,11 +244,7 @@ impl Walk<'_, '_> {
             self.warnings.push("assembly nested too deeply or recursive: some components were left out".into());
             return node;
         }
-        self.visits += 1;
-        if self.visits > IMPORT_MAX_VISITS {
-            if self.visits == IMPORT_MAX_VISITS + 1 {
-                self.warnings.push(format!("more than {IMPORT_MAX_VISITS} component instances: the rest are left out"));
-            }
+        if !self.visit(1) {
             return node;
         }
         let local = match local(o) {
@@ -286,14 +312,18 @@ impl Walk<'_, '_> {
                         };
                         self.bodies.push(placed);
                         self.origins.push(Origin { body: u.body.clone(), world });
+                        self.source(i);
                     }
                 }
             }
             None if external => match (self.externals, stored) {
                 (Some(externals), Some(d)) => match externals.read(d) {
-                    Ok((key, child)) => {
-                        let world = column_major(&world);
-                        self.graft(&mut node, &key, &child, &world, &path, hidden, o);
+                    // The file's own components count as this file's do: a few files that place
+                    // each other twice a level can stand for more of them than memory holds.
+                    Ok(child) => {
+                        if self.visit(child.nodes) {
+                            self.graft(&mut node, &child, &column_major(&world), &path, hidden, o);
+                        }
                     }
                     Err(why) => self.warnings.push(format!("{label}: not imported: {why}")),
                 },
@@ -313,42 +343,33 @@ impl Walk<'_, '_> {
 }
 
 impl Walk<'_, '_> {
-    /// Place `child`, the records of a part or assembly read from another file (`key` names the
-    /// file), where occurrence `o` puts it (`world`), under `node`: each body placed in world
-    /// coordinates (the file's first placement keeps the records, later ones are copies), and
-    /// the file's tree under the node, its bodies numbered as placed here.
-    #[allow(clippy::too_many_arguments)]
-    fn graft(
-        &mut self,
-        node: &mut StepNode,
-        key: &str,
-        child: &solidcraft_kernel::ImportRecords,
-        world: &M4,
-        path: &[String],
-        hidden: bool,
-        o: &Occurrence,
-    ) {
+    /// Place `file`, a part or assembly read from another file, where occurrence `o` puts it
+    /// (`world`), under `node`: each body placed in world coordinates (a part's first placement
+    /// keeps the records, later ones are copies), and the file's tree under the node, its bodies
+    /// numbered as placed here.
+    fn graft(&mut self, node: &mut StepNode, file: &crate::creo::ReadFile, world: &M4, path: &[String], hidden: bool, o: &Occurrence) {
+        let child = &file.records;
         let instance = o.name.as_deref().map(str::trim).filter(|n| !n.is_empty()).map(str::to_string);
         let single = child.tree.len() == 1;
-        // The file's warnings once, with its first placement.
-        if !self.grafted.keys().any(|(k, _)| k == key) {
-            self.warnings.extend(child.warnings.iter().cloned());
+        for w in &child.warnings {
+            if self.said.insert(w.clone()) {
+                self.warnings.push(w.clone());
+            }
         }
         let mut at: HashMap<usize, usize> = HashMap::new();
-        for (j, b) in child.bodies.iter().enumerate() {
+        for (j, (b, source)) in child.bodies.iter().zip(&file.sources).enumerate() {
             if !self.room() {
                 break;
             }
-            let original = b.copy_of.unwrap_or(j);
             let placement = solidcraft_doc::mat_mul(world, &b.placement.unwrap_or(IDENTITY));
-            let part = match self.grafted.get(&(key.to_string(), original)) {
+            let part = match self.grafted.get(source) {
                 Some(&first) => {
                     RecordBody { brep: None, face_origin: Vec::new(), mesh: None, copy_of: Some(first), unchecked_faces: Vec::new(), ..b.clone() }
                 }
                 // A copy whose original did not fit is left out with it.
                 None if b.copy_of.is_some() => continue,
                 None => {
-                    self.grafted.insert((key.to_string(), j), self.bodies.len());
+                    self.grafted.insert(source.clone(), self.bodies.len());
                     b.clone()
                 }
             };
@@ -366,6 +387,7 @@ impl Walk<'_, '_> {
             self.bodies.push(placed);
             // No body of this file's model: the file's own figures were checked when it was read.
             self.origins.push(Origin { body: String::new(), world: *world });
+            self.sources.push(source.clone());
         }
         let renumber = |n: &StepNode| renumbered(n, &at);
         match child.tree.as_slice() {

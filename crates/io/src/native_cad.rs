@@ -529,16 +529,11 @@ pub fn native_cad_records(bytes: &[u8], file: &str) -> Result<RecordsRead, Strin
 /// the model name the assembly stores and the extension, any case, the highest version where
 /// Creo kept several (`bracket.prt.3` over `bracket.prt.2` and `bracket.prt`). The name comes
 /// from the file being read, so it is only compared with the names the folder lists, never joined
-/// onto a path. Each file is read under the import limit. `None` without a folder, and in the
-/// browser, which has none.
+/// onto a path. Each file is read under the import limit and, as the assembly itself is, within
+/// the folders the caller may read ([`crate::vfs`]). `None` without a folder, and in the browser,
+/// which has none.
 fn creo_siblings(file: &str) -> Option<solidcraft_cadmpeg::Siblings> {
-    if cfg!(target_arch = "wasm32") {
-        return None;
-    }
-    let dir = std::path::Path::new(file).parent().filter(|d| !d.as_os_str().is_empty())?.to_path_buf();
-    if !dir.is_dir() {
-        return None;
-    }
+    let dir = creo_folder(file).filter(|dir| dir.is_dir() && dir.to_str().is_some_and(|d| crate::vfs::check(d).is_ok()))?;
     Some(solidcraft_cadmpeg::Siblings(std::sync::Arc::new(move |object: &str, ext: &str| {
         let object = object.to_ascii_lowercase();
         let exts: &[&str] = if ext.is_empty() { &CREO_EXTS } else { &[ext] };
@@ -556,11 +551,18 @@ fn creo_siblings(file: &str) -> Option<solidcraft_cadmpeg::Siblings> {
             }
         }
         let (_, path, name) = best?;
-        if !path.is_file() || std::fs::metadata(&path).ok()?.len() > cadmpeg_limit() {
-            return None;
-        }
-        Some((name, std::fs::read(&path).ok()?))
+        Some((name, crate::vfs::read(path.to_str()?, usize::try_from(cadmpeg_limit()).unwrap_or(usize::MAX)).ok()?))
     })))
+}
+
+/// The folder of the Creo assembly at `file`: the current one for a bare name (`top.asm`), as the
+/// assembly itself is opened from there. `None` in the browser, where a name has no folder.
+fn creo_folder(file: &str) -> Option<std::path::PathBuf> {
+    if cfg!(target_arch = "wasm32") {
+        return None;
+    }
+    let dir = std::path::Path::new(file).parent()?;
+    Some(if dir.as_os_str().is_empty() { std::path::PathBuf::from(".") } else { dir.to_path_buf() })
 }
 
 /// Read a STEP file (`file` is its name) with cadmpeg's STEP decoder into an import kept as

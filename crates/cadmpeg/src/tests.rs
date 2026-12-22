@@ -271,6 +271,95 @@ fn a_creo_assembly_places_its_parts_from_their_files() {
     }
 }
 
+/// [`MEMBERS_ASM`] with its three components renamed: each name as long as the one it replaces,
+/// and an `asm` one a subassembly. In the file a component is its kind (1 an assembly, 2 a part)
+/// followed by its name twice.
+fn members(subasm: &str, brackets: [(&str, &str); 2]) -> Vec<u8> {
+    let mut out = MEMBERS_ASM.to_vec();
+    let find = |out: &[u8], from: usize, what: &[u8]| from + out[from..].windows(what.len()).position(|w| w == what).unwrap();
+    for _ in 0..2 {
+        let at = find(&out, 0, b"SUBASM\0");
+        out[at..at + 6].copy_from_slice(subasm.as_bytes());
+    }
+    let mut from = 0;
+    for (name, ext) in brackets {
+        let at = find(&out, from, b"BRACKET\0BRACKET\0");
+        assert_eq!(out[at - 1], 2, "a part");
+        out[at - 1] = if ext == "asm" { 1 } else { 2 };
+        out[at..at + 7].copy_from_slice(name.as_bytes());
+        out[at + 8..at + 15].copy_from_slice(name.as_bytes());
+        from = at + 16;
+    }
+    out
+}
+
+/// The files given, and every name asked for, in order.
+fn beside(files: Vec<(String, Vec<u8>)>) -> (Siblings, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+    let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let log = asked.clone();
+    let siblings = Siblings(std::sync::Arc::new(move |object: &str, ext: &str| {
+        let name = format!("{object}.{ext}");
+        log.lock().unwrap().push(name.clone());
+        files.iter().find(|(n, _)| *n == name).cloned()
+    }));
+    (siblings, asked)
+}
+
+/// Two subassemblies and the assembly itself place the same part: it is looked up and read once,
+/// and comes in as one part placed five times, the first with its records and the rest copies.
+#[test]
+fn a_part_two_creo_subassemblies_share_is_one_part() {
+    let part = [("BRACKET", "prt"); 2];
+    let top = members("SUBASM", [("SUBASMB", "asm"), ("BRACKET", "prt")]);
+    let (siblings, asked) = beside(vec![
+        ("SUBASM.asm".into(), members("ABSENT", part)),
+        ("SUBASMB.asm".into(), members("ABSENT", part)),
+        ("BRACKET.prt".into(), TETRA_PRT.to_vec()),
+    ]);
+    let options = ImportOptions { siblings: Some(siblings), ..ImportOptions::new("top.asm") };
+    let imported = import(&top, Format::Creo, &options).unwrap();
+    let r = &imported.records;
+    assert_eq!(r.bodies.iter().map(|b| b.copy_of).collect::<Vec<_>>(), [None, Some(0), Some(0), Some(0), Some(0)], "{:?}", r.warnings);
+    assert!(r.bodies[0].brep.is_some() && r.bodies[1..].iter().all(|b| b.brep.is_none()));
+    assert_eq!(*asked.lock().unwrap(), ["SUBASM.asm", "ABSENT.asm", "BRACKET.prt", "SUBASMB.asm"]);
+    assert_eq!(r.warnings.iter().filter(|w| w.starts_with("BRACKET.prt")).count(), {
+        let alone = import(TETRA_PRT, Format::Creo, &ImportOptions::new("BRACKET.prt")).unwrap();
+        alone.warnings.iter().collect::<std::collections::HashSet<_>>().len()
+    });
+    // Each placement stands where its own subassembly puts it.
+    let origin = |k: usize| r.bodies[k].placement.unwrap()[3];
+    assert_eq!(origin(4), [-355.0, 2.5, 619.0, 1.0]);
+    assert_ne!(origin(0), origin(2));
+    for (v, counts) in imported_bodies(&imported) {
+        assert!((v - TETRA_VOLUME).abs() < 1e-9, "volume {v}");
+        assert_eq!(counts, [4, 6, 4]);
+    }
+}
+
+/// Subassemblies that each place the next one twice: every file is read once, however many
+/// placements they come to, and a structure with more instances than an import takes ends with a
+/// warning.
+#[test]
+fn creo_subassemblies_shared_at_every_level_are_read_once() {
+    let level = |k: usize| format!("LEVEL{k:02}");
+    let read = |levels: usize| {
+        let mut files: Vec<_> = (1..levels).map(|k| (format!("{}.asm", level(k)), members("ABSENT", [(&*level(k + 1), "asm"); 2]))).collect();
+        files.push((format!("{}.asm", level(levels)), members("ABSENT", [("BRACKET", "prt"); 2])));
+        files.push(("BRACKET.prt".into(), TETRA_PRT.to_vec()));
+        let (siblings, asked) = beside(files);
+        let options = ImportOptions { siblings: Some(siblings), ..ImportOptions::new("top.asm") };
+        let imported = import(&members("ABSENT", [(&*level(1), "asm"); 2]), Format::Creo, &options).unwrap();
+        // The levels, the part and the missing file.
+        assert_eq!(asked.lock().unwrap().len(), levels + 2);
+        imported.records
+    };
+    let r = read(7);
+    assert_eq!(r.bodies.len(), 1 << 8);
+    assert_eq!(r.bodies.iter().filter(|b| b.copy_of.is_none()).count(), 1);
+    let r = read(18);
+    assert!(r.warnings.iter().any(|w| w.contains("component instances")), "{:?}", r.warnings.iter().take(5).collect::<Vec<_>>());
+}
+
 /// With no files beside it to read (the browser), an assembly has nothing to import and says why;
 /// a part with no geometry is refused too.
 #[test]

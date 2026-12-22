@@ -112,8 +112,7 @@ const EMPTY_PRT: &[u8] = include_bytes!("../../../cadmpeg/src/fixtures/creo/empt
 
 /// A Creo assembly opened from a folder reads the part it places from the file beside it, the
 /// latest version of it (version 2 holds the tetrahedron, version 1 nothing), whichever reader is
-/// chosen: two placements of one solid, a component for each. Without the folder (the browser
-/// passes a bare name) nothing can be read, and the message says why.
+/// chosen: two placements of one solid, a component for each.
 #[test]
 fn a_creo_assembly_reads_its_parts_from_its_folder() {
     let dir = std::env::temp_dir().join(format!("solidcraft-creo-assembly-{}", std::process::id()));
@@ -134,9 +133,42 @@ fn a_creo_assembly_reads_its_parts_from_its_folder() {
         assert!(matches!(&sf.kind, solidcraft_doc::FeatureKind::Import { file, records: Some(_), .. } if file == "top.asm"), "{reader:?}");
         assert!(sf.warnings.iter().any(|w| w.contains("SUBASM.asm") && w.contains("not found")), "{:?}", sf.warnings);
     }
-    let e = native_cad_records(MEMBERS_ASM, "top.asm").expect_err("no folder");
+    // A folder that is not there holds nothing to read, and the message says so.
+    let e = native_cad_records(MEMBERS_ASM, &dir.join("gone/top.asm").to_string_lossy()).expect_err("no folder");
     assert!(e.starts_with("top.asm") && e.contains("no files beside the assembly"), "{e}");
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// An assembly named without a folder is in the current one, and so are its parts: `top.asm`
+/// reads what `./top.asm` does.
+#[test]
+fn a_bare_creo_assembly_name_is_in_the_current_folder() {
+    let folder = |file: &str| creo_folder(file).map(|d| d.to_string_lossy().to_string());
+    assert_eq!(folder("top.asm").as_deref(), Some("."));
+    assert_eq!(folder("./top.asm.3").as_deref(), Some("."));
+    assert_eq!(folder("jobs/top.asm").as_deref(), Some("jobs"));
+    // The parts are looked for there, not refused for want of a folder.
+    let e = native_cad_records(MEMBERS_ASM, "top.asm").expect_err("no parts in this crate's folder");
+    assert!(e.contains("was not found beside the assembly"), "{e}");
+}
+
+/// A caller confined to some folders gets no part from outside them, not even through a link in
+/// the assembly's own folder.
+#[cfg(unix)]
+#[test]
+fn a_creo_assembly_reads_no_part_outside_the_callers_folders() {
+    let root = std::env::temp_dir().join(format!("solidcraft-creo-scope-{}", std::process::id()));
+    let (inside, outside) = (root.join("inside"), root.join("outside"));
+    std::fs::create_dir_all(&inside).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::write(outside.join("bracket.prt"), TETRA_PRT).unwrap();
+    std::os::unix::fs::symlink(outside.join("bracket.prt"), inside.join("bracket.prt")).unwrap();
+    let file = inside.join("top.asm").to_string_lossy().to_string();
+    assert_eq!(native_cad_records(MEMBERS_ASM, &file).unwrap().records.bodies.len(), 2, "with no limit the link is followed");
+    let scope = crate::vfs::PathScope::new([inside.clone()]);
+    let e = crate::vfs::scoped(Some(scope), || native_cad_records(MEMBERS_ASM, &file)).expect_err("the part is outside");
+    assert!(e.contains("was not found beside the assembly"), "{e}");
+    let _ = std::fs::remove_dir_all(&root);
 }
 
 /// A Creo part is read whatever its version number, and a cut one is refused naming the file.
