@@ -2469,7 +2469,7 @@ fn hollow_tools_carried_a_little_or_a_lot() {
                 36.0 * PI + 24.0 - 4.0 * lens(2.0, 1.0),
             ),
             ("tube", &tube, slide(0.0, 0.0, 2.0), 30.0 * PI),
-            ("tube", &tube, quarter, turned),
+            ("tube", &tube, quarter.clone(), turned),
             ("cup", &cup, slide(9.0, 0.0, 0.0), 36.0 * PI + 216.0),
             (
                 "cup",
@@ -2479,7 +2479,7 @@ fn hollow_tools_carried_a_little_or_a_lot() {
             ),
             ("cup", &cup, slide(0.0, 0.0, 2.0), 42.0 * PI),
             ("cup", &cup, slide(0.0, 0.0, -2.0), 42.0 * PI),
-            ("cup", &cup, quarter, turned),
+            ("cup", &cup, quarter.clone(), turned),
             ("drilled block", &drilled, slide(8.0, 0.0, 0.0), 168.0),
             (
                 "drilled block",
