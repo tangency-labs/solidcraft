@@ -974,6 +974,8 @@ fn body_pattern_rect(doc: &mut Document, body: &str, count1: usize, spacing1: f6
             spacing_list1: Vec::new(),
             spacing_list2: Vec::new(),
         },
+        faces: Vec::new(),
+        faces_body: None,
         bodies: vec![body.into()],
         placements: Vec::new(),
         components: Vec::new(),
@@ -4588,6 +4590,8 @@ fn a_pattern_replays_every_grouped_thread_pick_on_its_named_body() {
     let pattern = doc
         .add_feature(
             FeatureKind::Pattern {
+                faces: Vec::new(),
+                faces_body: None,
                 body_name_template: None,
                 body_name_start: None,
                 features: vec![FeatureId(id)],
@@ -4655,6 +4659,8 @@ fn a_patterned_modelled_thread_reuses_its_final_check() {
     let pattern = doc
         .add_feature(
             FeatureKind::Pattern {
+                faces: Vec::new(),
+                faces_body: None,
                 body_name_template: None,
                 body_name_start: None,
                 features: vec![FeatureId(id)],
@@ -4758,6 +4764,8 @@ fn m8_hole(at: Vec3, modelled: bool) -> FeatureKind {
 /// Rectangular pattern of `feature` only: +X, four instances, 20 mm apart.
 fn pattern_along_x(feature: u64) -> FeatureKind {
     FeatureKind::Pattern {
+        faces: Vec::new(),
+        faces_body: None,
         body_name_template: None,
         body_name_start: None,
         features: vec![FeatureId(feature)],
@@ -8542,6 +8550,8 @@ fn unrelated_earlier_edits_keep_downstream_cosmetic_threads_and_pattern_cached()
     let pattern_b = doc
         .add_feature(
             FeatureKind::Pattern {
+                faces: Vec::new(),
+                faces_body: None,
                 body_name_template: None,
                 body_name_start: None,
                 features: vec![FeatureId(thread_b)],
@@ -8791,6 +8801,8 @@ fn unrelated_earlier_edits_keep_downstream_shell_scale_mirror_and_extrude_patter
     let pat_c = doc
         .add_feature(
             FeatureKind::Pattern {
+                faces: Vec::new(),
+                faces_body: None,
                 body_name_template: None,
                 body_name_start: None,
                 features: vec![FeatureId(cut_c)],
@@ -8924,6 +8936,8 @@ fn editing_external_sketch_line_axis_invalidates_revolve_and_pattern_cache() {
         (sk, id)
     };
     let rect_pattern = |src: u64| FeatureKind::Pattern {
+        faces: Vec::new(),
+        faces_body: None,
         body_name_template: None,
         body_name_start: None,
         features: vec![FeatureId(src)],
@@ -11761,6 +11775,8 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
     let base_pat = doc
         .add_feature(
             FeatureKind::Pattern {
+                faces: Vec::new(),
+                faces_body: None,
                 body_name_template: None,
                 body_name_start: None,
                 features: vec![FeatureId(base_cut)],
@@ -12318,6 +12334,8 @@ fn shared_evaluation_falls_back_on_cross_component_parametric_dependencies() {
         let pat_id = doc
             .add_feature(
                 FeatureKind::Pattern {
+                    faces: Vec::new(),
+                    faces_body: None,
                     body_name_template: None,
                     body_name_start: None,
                     features: vec![FeatureId(cut_id)],
@@ -12407,6 +12425,8 @@ fn shared_evaluation_falls_back_on_cross_component_parametric_dependencies() {
         let pattern = doc
             .add_feature(
                 FeatureKind::Pattern {
+                    faces: Vec::new(),
+                    faces_body: None,
                     body_name_template: None,
                     body_name_start: None,
                     features: vec![FeatureId(thread)],
@@ -13700,6 +13720,8 @@ fn saved_named_body_pattern_without_marker_rebuilds() {
     let pattern_id = doc
         .add_feature(
             FeatureKind::Pattern {
+                faces: Vec::new(),
+                faces_body: None,
                 features: vec![crate::FeatureId(box_id), crate::FeatureId(offset_id)],
                 pattern: crate::PatternKind::Rectangular {
                     dir1: crate::Dir(Vec3::X),
@@ -14110,6 +14132,122 @@ fn an_untouched_loft_saves_as_before_and_shape_control_reads_back() {
     }
 }
 
+/// #33250: a Body Transfer reads only the bodies it moves and the two components it moves them
+/// between. After an edit of another body before it, it is taken from the cache, not built again
+/// (on a design of 743 transfers, Remove History built every one of them three times); after an
+/// edit of the body it moves, it is built again. Both end as a fresh evaluation does.
+#[test]
+fn a_body_transfer_is_built_again_only_when_a_body_it_moves_changes() {
+    let mut doc = Document::new("transfers after an edit");
+    let part = doc.add_component(Some("Part"), 0).unwrap();
+    let make_box = |doc: &mut Document, x: f64, name: &str| {
+        let id = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::new(x, 0.0, 0.0)),
+                    length: "10".into(),
+                    width: "10".into(),
+                    height: "10".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some(name),
+            )
+            .unwrap();
+        doc.feature_mut(id).unwrap().body_names = vec![name.into()];
+        id
+    };
+    let edited = make_box(&mut doc, 0.0, "Edited");
+    let _kept = make_box(&mut doc, 30.0, "Kept");
+    let transfer = |doc: &mut Document, name: &str| {
+        let id = doc
+            .add_feature(
+                FeatureKind::BodyTransfer { bodies: vec![crate::BodyName(name.into())], from: 0, to: part, transform: crate::IDENTITY },
+                None,
+            )
+            .unwrap();
+        doc.feature_mut(id).unwrap().component = part;
+    };
+    transfer(&mut doc, "Kept");
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    assert_as_fresh(&model, &doc, "first evaluation");
+    let longer = |to: &'static str| {
+        move |doc: &mut Document| {
+            let FeatureKind::Box { length, .. } = &mut doc.feature_mut(edited).unwrap().kind else { panic!("box") };
+            *length = to.into();
+        }
+    };
+    // The box edited is built again; the transfer of the other body is replayed.
+    edit_and_undo(&mut model, &doc, "a transfer of another body", 1, longer("14"));
+
+    // A transfer of the edited body reads the edit, so it is built again with it.
+    transfer(&mut doc, "Edited");
+    model.evaluate(&doc);
+    // A length not evaluated before, so the box is built again, not taken from the cache.
+    edit_and_undo(&mut model, &doc, "a transfer of the edited body", 2, longer("18"));
+}
+
+/// #33250 review: a Body Transfer's metadata step moves the moved bodies' own threads and sheets,
+/// and counts every thread and sheet of the design against a budget. So a transfer whose body has
+/// a thread, or one past that budget, says it reads everything (`None`) and is built again as
+/// before; a thread on another body leaves it replayable.
+#[test]
+fn a_body_transfer_of_a_threaded_body_is_built_again() {
+    let mut doc = Document::new("transfer of a threaded body");
+    let part = doc.add_component(Some("Part"), 0).unwrap();
+    for (x, name) in [(0.0, "Moved"), (30.0, "Other")] {
+        let id = doc
+            .add_feature(
+                FeatureKind::Box {
+                    corner: point_expr(Vec3::new(x, 0.0, 0.0)),
+                    length: "10".into(),
+                    width: "10".into(),
+                    height: "10".into(),
+                    operation: Operation::NewBody,
+                    centred: false,
+                    turn: None,
+                },
+                Some(name),
+            )
+            .unwrap();
+        doc.feature_mut(id).unwrap().body_names = vec![name.into()];
+    }
+    let transfer = doc
+        .add_feature(FeatureKind::BodyTransfer { bodies: vec![crate::BodyName("Moved".into())], from: 0, to: part, transform: crate::IDENTITY }, None)
+        .unwrap();
+    let mut model = Model::new();
+    model.evaluate(&doc);
+    let before = model.state_before(transfer);
+    let f = doc.feature(transfer).unwrap();
+    let vals = BTreeMap::new();
+    let thread = |body: &str| ThreadInfo {
+        feature: 99,
+        body: body.into(),
+        designation: "M8".into(),
+        major_diameter: 8.0,
+        radius: 4.0,
+        pitch: 1.25,
+        internal: true,
+        axis_point: Vec3::ZERO,
+        axis: solidcraft_geom::UnitVec3::Z,
+        start: 0.0,
+        end: 10.0,
+        series: crate::thread_forms::default_series(),
+        class: None,
+        hand: crate::thread_forms::ThreadHand::Right,
+        starts: 1,
+    };
+    assert!(f.reads(&doc, &vals, &before).is_some(), "a plain transfer reads its body and components");
+    let mut other = (*before).clone();
+    other.threads.push(thread("Other"));
+    assert!(f.reads(&doc, &vals, &other).is_some(), "a thread on another body is not moved");
+    let mut threaded = (*before).clone();
+    threaded.threads.push(thread("Moved"));
+    assert!(f.reads(&doc, &vals, &threaded).is_none(), "a thread on the moved body is moved with it");
+}
+
 /// #25459: bodies built in the root and moved into components with `BodyTransfer`
 /// (`component.move_bodies` / `component.from_bodies`), including chained transfers and
 /// component-local edits after the transfer, keep `Model::evaluate_shared` on its placement-only
@@ -14358,6 +14496,8 @@ fn shared_evaluation_reuses_body_transfers_and_falls_back_when_crossed() {
         let pat = doc
             .add_feature(
                 FeatureKind::Pattern {
+                    faces: Vec::new(),
+                    faces_body: None,
                     body_name_template: None,
                     body_name_start: None,
                     features: vec![FeatureId(hole)],
@@ -14642,6 +14782,8 @@ fn through_all_extrude_with_explicit_targets_reuses_cache_when_unrelated_body_ch
         if with_pattern {
             doc.add_feature(
                 FeatureKind::Pattern {
+                    faces: Vec::new(),
+                    faces_body: None,
                     body_name_template: None,
                     body_name_start: None,
                     features: vec![FeatureId(cut)],
