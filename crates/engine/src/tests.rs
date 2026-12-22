@@ -2272,6 +2272,7 @@ mod delete_face_cone_saved;
 mod drafted_off_xy_saved;
 mod fillet_cone_run_out_saved;
 mod flush_join_loft;
+mod g2_setback_corner_saved;
 mod gltf_import;
 mod graze_side_saved;
 mod import_component;
