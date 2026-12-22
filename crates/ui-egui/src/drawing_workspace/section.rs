@@ -35,7 +35,8 @@ const ARROW_MM: f64 = 6.0;
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Draft {
     pub(crate) profiles_only: bool,
-    pub(crate) depth_mm: Option<f64>,
+    /// The limited depth in millimetres, as typed; `None` for no limit.
+    pub(crate) depth: Option<String>,
     pub(crate) component_choices: Option<(u64, Vec<ComponentChoice>)>,
     /// The view picked, and the line's first point on the sheet.
     pub(crate) start: Option<(u64, Vec2)>,
@@ -55,6 +56,12 @@ pub(crate) struct ComponentChoice {
     path: Vec<u64>,
     label: String,
     cut: bool,
+}
+
+/// The depth typed: a number of millimetres above zero, with or without its unit.
+fn depth_mm(typed: &str) -> Option<f64> {
+    let typed = typed.trim();
+    typed.strip_suffix("mm").unwrap_or(typed).trim().parse().ok().filter(|depth: &f64| depth.is_finite() && *depth > 0.0)
 }
 
 fn components(app: &mut SolveApp, parent: u64) -> Option<Vec<ComponentChoice>> {
@@ -175,7 +182,7 @@ pub(crate) fn follow_sheet(app: &mut SolveApp, sheet: u64) {
     if app.drawing_workspace.section.as_ref().and_then(|draft| draft.sheet) != Some(sheet) {
         let old = app.drawing_workspace.section.take().unwrap_or_default();
         app.drawing_workspace.section =
-            Some(Draft { sheet: Some(sheet), half: old.half, profiles_only: old.profiles_only, depth_mm: old.depth_mm, ..Draft::default() });
+            Some(Draft { sheet: Some(sheet), half: old.half, profiles_only: old.profiles_only, depth: old.depth, ..Draft::default() });
     }
 }
 
@@ -210,15 +217,16 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
             // A half line's last part of no length isn't ended, as its first part isn't.
             let long_enough = points.windows(2).all(|pair| pair[0].dist(pair[1]) >= LEAST_MM);
             preview(painter, at, kind, &points, long_enough.then_some(arrows));
-            if clicked && long_enough {
+            let depth = draft.depth.as_deref().filter(|_| !draft.half).map(depth_mm);
+            if clicked && long_enough && depth == Some(None) {
+                app.set_status(tr!("urdf.positive_number"), true);
+            } else if clicked && long_enough {
                 let kind_name = if draft.half { "half" } else { "full" };
                 let mut request = params(parent, kind_name, &points, arrows);
                 if !draft.half && draft.profiles_only {
                     request["profiles_only"] = json!(true);
                 }
-                if !draft.half
-                    && let Some(depth) = draft.depth_mm
-                {
+                if let Some(depth) = depth.flatten() {
                     request["depth_mm"] = json!(depth);
                 }
                 if !draft.half
@@ -253,7 +261,8 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     if let Some(parent) = draft.start.map(|s| s.0).or(draft.parent)
         && draft.component_choices.as_ref().map(|(owner, _)| *owner) != Some(parent)
     {
-        draft.component_choices = components(app, parent).map(|choices| (parent, choices));
+        // A view that can't be read has no choices: it isn't asked again every frame.
+        draft.component_choices = Some((parent, components(app, parent).unwrap_or_default()));
     }
     let cancel = super::inset(ui, |ui| {
         let mut kind = usize::from(draft.half);
@@ -269,20 +278,17 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         };
         ui_kit::text(ui, tr(step), ui_kit::Text::Note(step));
         if !draft.half {
-            if ui.radio(!draft.profiles_only && draft.depth_mm.is_none(), tr!("ui.drawing_section.full_depth")).clicked() {
-                draft.profiles_only = false;
-                draft.depth_mm = None;
+            let before = if draft.profiles_only { 2 } else { usize::from(draft.depth.is_some()) };
+            let mut chosen = before;
+            let labels = [tr!("ui.drawing_section.full_depth"), tr!("ui.drawing_section.finite_depth"), tr!("ui.drawing_section.profiles_only")];
+            ui_kit::choice_row(ui, tr!("ui.depth"), "drawing:section:depth", &mut chosen, &labels);
+            if chosen != before {
+                draft.profiles_only = chosen == 2;
+                draft.depth = (chosen == 1).then(|| "10 mm".to_owned());
             }
-            if ui.radio(draft.depth_mm.is_some(), tr!("ui.drawing_section.finite_depth")).clicked() {
-                draft.profiles_only = false;
-                draft.depth_mm.get_or_insert(10.0);
-            }
-            if let Some(depth) = &mut draft.depth_mm {
-                ui.add(egui::DragValue::new(depth).range(0.000001..=1e12).speed(0.1).suffix(" mm"));
-            }
-            if ui.radio(draft.profiles_only, tr!("ui.drawing_section.profiles_only")).clicked() {
-                draft.profiles_only = true;
-                draft.depth_mm = None;
+            if let Some(depth) = &mut draft.depth {
+                let warning = depth_mm(depth).is_none().then(|| tr!("urdf.positive_number"));
+                ui_kit::checked_row(ui, tr!("ui.drawing_section.finite_depth"), depth, "mm", warning);
             }
             if let Some((_, choices)) = &mut draft.component_choices
                 && !choices.is_empty()
@@ -294,7 +300,7 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
                         let inherited = excluded.iter().any(|path| choice.path.starts_with(path));
                         let mut cut = !inherited && choice.cut;
                         ui.push_id(&choice.path, |ui| {
-                            if ui.add_enabled(!inherited, egui::Checkbox::new(&mut cut, choice.label.as_str())).changed() {
+                            if ui.add_enabled_ui(!inherited, |ui| ui_kit::checkbox(ui, &choice.label, &mut cut)).inner.changed() {
                                 choice.cut = cut;
                             }
                         });
@@ -390,6 +396,60 @@ mod tests {
         assert_eq!(hatch.bodies.len(), 1);
         assert_eq!(set.bodies[hatch.bodies[0].shown].path, [first]);
         assert!(!hatch.bodies[0].strokes.is_empty());
+    }
+
+    #[test]
+    fn a_typed_depth_is_a_positive_number_of_millimetres() {
+        for (typed, depth) in [("10 mm", Some(10.0)), (" 2.5 ", Some(2.5)), ("3mm", Some(3.0))] {
+            assert_eq!(depth_mm(typed), depth, "{typed}");
+        }
+        for typed in ["", "mm", "0", "-1 mm", "inf", "NaN", "10mmmm", "ten"] {
+            assert_eq!(depth_mm(typed), None, "{typed}");
+        }
+    }
+
+    /// The depth typed goes into the view; one that isn't a depth makes no view and keeps the line,
+    /// so only the number needs typing again.
+    #[test]
+    fn a_section_is_made_with_the_depth_typed_and_not_without_one() {
+        let (mut h, sheet, front, objects) = front_view();
+        let painter = egui::Painter::new(egui::Context::default(), egui::LayerId::background(), egui::Rect::EVERYTHING);
+        let at = OnScreen::for_test();
+        let draft = Draft {
+            start: Some((front, Vec2::new(110.0, 150.0))),
+            end: Some(Vec2::new(190.0, 150.0)),
+            sheet: Some(sheet),
+            depth: Some("0".into()),
+            ..Draft::default()
+        };
+        h.app.drawing_workspace.section = Some(draft.clone());
+        on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(150.0, 200.0), true);
+        let sections = |h: &Harness| {
+            let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+            let made = drawing.views.iter().filter(|v| matches!(v.kind, ViewKind::Section { .. }));
+            made.map(|v| {
+                let view = solidcraft_engine::drawing_view::drawn_view(&h.app.session, drawing, v.id).unwrap();
+                view.cut.as_ref().unwrap().line.depth_mm()
+            })
+            .collect::<Vec<_>>()
+        };
+        assert!(sections(&h).is_empty(), "no view with a depth of nothing");
+        assert_eq!(h.app.drawing_workspace.section.as_ref(), Some(&draft));
+        assert!(h.app.status.as_ref().is_some_and(|(_, _, error)| *error));
+        h.app.drawing_workspace.section = Some(Draft { depth: Some("4 mm".into()), ..draft });
+        on_sheet(&mut h.app, &painter, at, &objects, sheet, Vec2::new(150.0, 200.0), true);
+        assert_eq!(sections(&h), [Some(4.0)]);
+    }
+
+    /// The view's components are read once, also when they can't be read.
+    #[test]
+    fn a_view_that_cannot_be_read_is_asked_once() {
+        let (mut h, sheet, ..) = front_view();
+        h.app.drawing_workspace.section = Some(Draft { parent: Some(u64::MAX), sheet: Some(sheet), ..Draft::default() });
+        egui::__run_test_ui(|ui| {
+            panel(&mut h.app, ui);
+        });
+        assert_eq!(h.app.drawing_workspace.section.as_ref().and_then(|d| d.component_choices.clone()), Some((u64::MAX, Vec::new())));
     }
 
     /// A drawing of a 100 x 50 x 20 box with its front view at 1:2 centred on (150, 150): the
