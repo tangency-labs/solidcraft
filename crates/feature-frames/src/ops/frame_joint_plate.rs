@@ -218,7 +218,7 @@ pub fn find_joints(face: &Plane, lines: &[(Vec3, Vec3)], band: f64, near: Vec3) 
 ///
 /// # Errors
 /// [`Error::Refused`] for a measured body count other than the line count, a hole count to fit
-/// of 0 or without holes, a hole not narrower than a member's flat face, and the kernel's refusals (a thickness not positive, finite and within
+/// of 0 or without holes, and the kernel's refusals (a thickness not positive, finite and within
 /// 1e6 mm, a member turned off square to the plate and a wall over half its member's depth among
 /// them); the planar boolean's errors.
 pub fn layout(joint: &Joint, measured: &[Measured], settings: &Settings) -> Result<Layout> {
@@ -237,10 +237,8 @@ pub fn layout(joint: &Joint, measured: &[Measured], settings: &Settings) -> Resu
     let outline_spec = kj::OutlineSpec { edges: settings.edges, setback: settings.setback, cutback: settings.cutback };
     let hole_spec =
         settings.holes.map(|h| kj::HoleSpec { d0: h.d0, edge: h.edge, pitch: h.pitch, end_clear: h.end_clear, lines: h.lines, band: kj::Band::Flat });
-    // The kernel leaves such a member without holes; a typed hole that can't go on it is refused.
-    if hole_spec.is_some_and(|h| members.iter().any(|m| h.d0 >= m.flat)) {
-        return Err(refused("a hole as wide as a member's flat face, or wider"));
-    }
+    // A hole as wide as a member's flat face, or wider, leaves that member without holes (in
+    // `bare`), as plates were built before their members were drilled.
     let (reaches, short) = match (settings.fit_holes, &hole_spec) {
         (None, _) => (members.iter().map(|m| m.reach).collect(), Vec::new()),
         (Some(0), _) => return Err(refused("a hole count to fit of at least 1")),
