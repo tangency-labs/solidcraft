@@ -54,7 +54,7 @@ const SHORT: f64 = 100.0;
 const NEAR: f64 = 20.0;
 /// The work ([`Flat::spend`]) between two asks whether to stop, some hundredths of a second, and
 /// the most done before the region is refused.
-const POLL: u64 = 1 << 20;
+const POLL: u32 = 20;
 const MOST_WORK: u64 = 1 << 33;
 /// The work of fitting a curve over one interval.
 const FIT_WORK: usize = 1024;
@@ -165,13 +165,13 @@ impl Flat<'_> {
             halt: Cell::new(None),
         }
     }
-    /// Counts `work` done, and asks whether to stop each time [`POLL`] more is. `false` once it
+    /// Counts `work` done, and asks whether to stop each time 2^[`POLL`] more is. `false` once it
     /// is to stop or more than [`MOST_WORK`] is done: nothing found from then on counts.
     pub(super) fn spend(&self, work: usize) -> bool {
         let before = self.spent.get();
         let now = before.saturating_add(work as u64);
         self.spent.set(now);
-        if self.halt.get().is_none() && before / POLL != now / POLL {
+        if self.halt.get().is_none() && before >> POLL != now >> POLL {
             if (self.stop)() {
                 self.halt.set(Some(Refusal::Cancelled));
             } else if now > MOST_WORK {
