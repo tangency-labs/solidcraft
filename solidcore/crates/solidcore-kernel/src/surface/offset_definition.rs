@@ -984,7 +984,7 @@ mod tests {
     use crate::surface::procedural_blend::convert::{
         definition_surface, face_definition, offset_record_bound, surface_of, surface_record,
     };
-    use crate::surface::procedural_blend::record::FaceDefinition;
+    use crate::surface::procedural_blend::record::{FaceDefinition, NurbsSurfaceRecord};
 
     /// The quadratic Bezier `(-10, 0), (0, 10), (10, 0)` in xy extruded 20 along z.
     fn parabola() -> Nurb {
@@ -1265,6 +1265,50 @@ mod tests {
             definition_surface(&k, &rec, &net).unwrap().unwrap_err(),
             bound
         );
+    }
+
+    /// #28777: offsets of a base whose weights are all 0.77, or are on its first patch alone, 1 km
+    /// from the origin and fitted to 1e-8, with the bounds 0.69.0 stated: written by that release's
+    /// kernel. It divided a base patch's one weight out before it took the bound, so the bound
+    /// comes back bit for bit only on the divided numbers. Each record reads back with its
+    /// definition, on the bound proved now.
+    #[test]
+    fn a_bound_0_69_0_stated_on_a_base_of_one_weight_reads_back() {
+        #[derive(serde::Deserialize)]
+        struct Written {
+            name: String,
+            definition: FaceDefinition,
+            net: NurbsSurfaceRecord,
+        }
+        let records: Vec<Written> = serde_json::from_str(include_str!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/data/issue_28777_constant_weight_offsets_0_69_0.json"
+        )))
+        .unwrap();
+        assert_eq!(records.len(), 2);
+        let k = Kernel::new(&KernelOptions::default());
+        for Written {
+            name,
+            definition,
+            net,
+        } in records
+        {
+            let net = Surface::from(surface_of(&net).unwrap());
+            let (SurfaceKind::BSpline(g), FaceDefinition::Offset(o)) = (net.kind(), &definition)
+            else {
+                panic!("{name}: an offset's B-spline net");
+            };
+            let def = OffsetDefinition::from_record(&k, o).unwrap();
+            let by = |bound| net_bound_with(&k, &def.base, g, &def.map, def.distance, bound);
+            let old = by(offset_net_bound_unrounded).unwrap();
+            assert_eq!(old.to_bits(), o.bound.to_bits(), "{name}: {old}");
+            let proved = by(offset_net_bound).unwrap();
+            assert!(o.bound < proved, "{name}: {proved} within {}", o.bound);
+            let read = definition_surface(&k, &definition, &net)
+                .unwrap()
+                .unwrap_or_else(|e| panic!("{name}: proved {e} past {}", o.bound));
+            assert_eq!(read.certified_bound(), proved, "{name}");
+        }
     }
 
     #[test]

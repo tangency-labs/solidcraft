@@ -239,13 +239,7 @@ fn power_of_two_factors(k: i32) -> [f64; 2] {
 ///
 /// `InvalidInput` for a largest weight below the normal range, and for weights whose
 /// scaling would lose a digit of a coordinate or a weight.
-#[allow(clippy::type_complexity)]
-fn normalise_weights(
-    xs: Vec<f64>,
-    ys: Vec<f64>,
-    zs: Vec<f64>,
-    ws: Vec<f64>,
-) -> Result<(Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>)> {
+fn normalise_weights([xs, ys, zs, ws]: Homogeneous) -> Result<Homogeneous> {
     let largest = ws.iter().copied().fold(0.0, f64::max);
     if !(largest >= f64::MIN_POSITIVE && largest.is_finite()) {
         return Err(invalid("a weight outside the normal range"));
@@ -253,7 +247,7 @@ fn normalise_weights(
     // the biased exponent of a normal number: `largest` in `[2^e, 2^(e + 1))`
     let e = i32::try_from((largest.to_bits() >> 52) & 0x7ff).unwrap_or(0) - 1023;
     if e == 0 {
-        return Ok((xs, ys, zs, ws));
+        return Ok([xs, ys, zs, ws]);
     }
     let [down0, down1] = power_of_two_factors(-e);
     let [up0, up1] = power_of_two_factors(e);
@@ -271,13 +265,43 @@ fn normalise_weights(
             })
             .collect()
     };
-    Ok((scale(xs)?, scale(ys)?, scale(zs)?, scale(ws)?))
+    Ok([scale(xs)?, scale(ys)?, scale(zs)?, scale(ws)?])
+}
+
+/// A patch's homogeneous coordinates `x`, `y`, `z` and its weights.
+type Homogeneous = [Vec<f64>; 4];
+
+/// A patch's weights as they were read before #28777, for [`offset_net_bound_unrounded`]: one
+/// weight on every point is divided out of the coordinates, as a product with its rounded
+/// reciprocal, and weights that differ stay as they are. The rounding of that division is in
+/// no bound, so nothing is certified on these numbers.
+///
+/// # Errors
+///
+/// None: it has the form of [`normalise_weights`], whose place it takes.
+#[allow(clippy::unnecessary_wraps)]
+fn divide_constant_weight(patch: Homogeneous) -> Result<Homogeneous> {
+    let [.., ws] = &patch;
+    let w0 = ws.first().copied().unwrap_or(1.0);
+    if ws.iter().any(|&w| w != w0) {
+        return Ok(patch);
+    }
+    let reciprocal = 1.0 / w0;
+    let [xs, ys, zs, ws] = patch;
+    let divided = |v: Vec<f64>| v.into_iter().map(|x| x * reciprocal).collect();
+    Ok([divided(xs), divided(ys), divided(zs), vec![1.0; ws.len()]])
 }
 
 /// The Bezier patches of `s`, `[iu][iv]`, with the breakpoints they span; a weighted patch's
 /// homogeneous coordinates scaled so that its largest weight lies in `[1, 2)`
 /// ([`normalise_weights`]).
 fn patches(s: &Nurb) -> Result<Patches> {
+    patches_by(s, normalise_weights)
+}
+
+/// [`patches`] with the weights of a patch that has any but 1 read by `weigh`:
+/// [`normalise_weights`] or [`divide_constant_weight`].
+fn patches_by(s: &Nurb, weigh: fn(Homogeneous) -> Result<Homogeneous>) -> Result<Patches> {
     let (p, q) = s.degrees();
     let (ub, _) = breakpoints(s.u_knots(), p)?;
     let (vb, _) = breakpoints(s.v_knots(), q)?;
@@ -315,10 +339,10 @@ fn patches(s: &Nurb) -> Result<Patches> {
             // ([`normalise_weights`]): a constant one divided out would round every coordinate
             // outside the bound. Weights that scale to 1 exactly (a constant power of two) leave
             // the patch polynomial, its coordinates scaled exactly.
-            let (xs, ys, zs, ws) = if ws.iter().any(|&w| w != 1.0) {
-                normalise_weights(xs, ys, zs, ws)?
+            let [xs, ys, zs, ws] = if ws.iter().any(|&w| w != 1.0) {
+                weigh([xs, ys, zs, ws])?
             } else {
-                (xs, ys, zs, ws)
+                [xs, ys, zs, ws]
             };
             let weighted = ws.iter().any(|&w| w != 1.0);
             let range = [
@@ -3251,7 +3275,8 @@ fn prove_offset_net_bound(
     map: [AxisMap; 2],
     d: f64,
 ) -> Result<f64> {
-    net_bound_by(k, s, g, map, d, |spatch, sub, gpatch, b, worst| {
+    let base = (s, patches);
+    net_bound_by(k, base, g, map, d, |spatch, sub, gpatch, b, worst| {
         let forms = error_forms_for_patch(spatch, sub, gpatch, d, b)?;
         Ok(include_patch_bound(worst, forms.bound(d), || {
             forms.quarter_bound(d).0
@@ -3260,10 +3285,11 @@ fn prove_offset_net_bound(
 }
 
 /// The bound a record made before #28777 states for these numbers, bit for bit: then
-/// [`offset_net_bound`] left the rounding of its forms out ([`ErrorForms::bound_unrounded`]),
-/// so what it stored can lie below what is proved now. A reader compares a stored bound the
-/// proof passes with this, to tell such a record from a net its definition does not describe.
-/// Never a certificate.
+/// [`offset_net_bound`] left the rounding of its forms out ([`ErrorForms::bound_unrounded`])
+/// and divided out a weight that is the same on a whole base patch
+/// ([`divide_constant_weight`]), so what it stored can lie below what is proved now. A reader
+/// compares a stored bound the proof passes with this, to tell such a record from a net its
+/// definition does not describe. Never a certificate.
 ///
 /// # Errors
 ///
@@ -3280,7 +3306,8 @@ pub(crate) fn offset_net_bound_unrounded(
     if net.is_rational() || net.degrees() != (DEGREE, DEGREE) {
         return Err(invalid("a net is a polynomial bicubic spline"));
     }
-    net_bound_by(k, s, g, map, d, |spatch, sub, gpatch, b, worst| {
+    let base = (s, |s: &Nurb| patches_by(s, divide_constant_weight));
+    net_bound_by(k, base, g, map, d, |spatch, sub, gpatch, b, worst| {
         let forms = error_forms_by(ErrorForms::new_unmoved, spatch, sub, gpatch, d, b)?;
         Ok(include_patch_bound(worst, forms.bound_unrounded(d), || {
             // the quarters in the order `quarter_bound` takes them
@@ -3295,11 +3322,12 @@ pub(crate) fn offset_net_bound_unrounded(
     })
 }
 
-/// The fold of `include` over the net's patches, each with the base patch under it and its range
-/// there: `include(base patch, range, net patch, binomials, worst so far)` is the row's new worst.
+/// The fold of `include` over the net's patches, each with the base patch under it (of the base
+/// `s`, read by `base_patches`) and its range there: `include(base patch, range, net patch,
+/// binomials, worst so far)` is the row's new worst.
 fn net_bound_by(
     k: &Kernel,
-    s: &Nurb,
+    (s, base_patches): (&Nurb, impl Fn(&Nurb) -> Result<Patches>),
     g: &Nurb,
     map: [AxisMap; 2],
     d: f64,
@@ -3322,7 +3350,7 @@ fn net_bound_by(
         ));
     }
     let b = Binomials::new();
-    let (ub, vb, ps) = patches(s)?;
+    let (ub, vb, ps) = base_patches(s)?;
     let gp = offset_patches(g)?;
     let (gub, _) = breakpoints(g.u_knots(), gp_deg)?;
     let (gvb, _) = breakpoints(g.v_knots(), gq_deg)?;
