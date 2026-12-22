@@ -3872,15 +3872,18 @@ fn tongues_on_opposite_edges_share_their_hole_and_two_at_a_corner_are_refused() 
 /// diagonal as on #11903's flat with its slits drawn, giving up no relief there, and the corner
 /// opens up as they rise. The 200 x 100 plate (2 mm, K 0.5, R 1, the rule's gap a thickness) with
 /// its 40 x 60 hole, all four edges 15 high: picked on the plate's face, each bends away from
-/// the material (its sharp 2 inside its edge), and laid flat its allowance π puts it π − 2 further
-/// out than the plate unfolded about its sharp, so each slit is 2 + 2 (π − 2) cos 45° wide. Each
+/// the material (its sharp 2 inside its edge). Folded, the outside of a bend, 3 from its axis, gets
+/// furthest past the side it ends on `turn` = 66.738° round, where 3 cos a sin² a = 1: by
+/// 3 sin a − 2 + cot a = 1.186 (laid flat, π − 2 = 1.142), so each slit is 2 + 2 · 1.186 cos 45°
+/// wide. Each
 /// bend runs between the slits' sides on its anchor: its edge less (w / 2) / sin 45° at each end,
 /// and 2 more where the sides lie 2 further apart. One valid shell, no piece of the flat over
 /// another (its area the solid's over 2, K 0.5 keeping the volume), and the same unfolded and
 /// refolded. Before, refused: "two flanges at a corner of a hole run into each other".
 #[test]
 fn flanges_on_a_holes_edges_picked_together_end_on_its_corners_diagonals() {
-    let wide = 2.0 + 2.0 * (PI - 2.0) * FRAC_1_SQRT_2;
+    let turn = (2.0 / 3f64.sqrt() * 70f64.to_radians().det_cos()).det_acos();
+    let wide = 2.0 + 2.0 * (3.0 * turn.det_sin() - 2.0 + 1.0 / turn.det_tan()) * FRAC_1_SQRT_2;
     let cut = wide / 2.0 / FRAC_1_SQRT_2 - 2.0;
     for (edges, lengths) in [
         (json!([[100, 30, 2], [80, 60, 2]]), vec![40.0 - cut - 2.0, 60.0 - cut - 2.0]),
@@ -3971,7 +3974,8 @@ fn flanges_at_an_inside_corner_are_the_gap_apart_where_they_come_closest() {
         let (mut s, least) = flanges_at_an_inside_corner(rule, angle, corner, bottom);
         let case = format!("T, R, gap {rule:?}, {angle} deg, a corner of {corner}, bottom {bottom}");
         assert!(no_errors_or_warnings(&s) && one_valid_shell(&s), "{case}: {:?}", s.model.results);
-        assert!((least - gap).abs() < 1e-6, "{case}: {least} apart");
+        // A bend's ends are drawn by curves within a thousandth of theirs, here within 4e-5.
+        assert!((least - gap).abs() < 1e-4, "{case}: {least} apart");
         let (solid, blank) = (exact_volume(&s), flat_area(&flat(&mut s)) * t);
         assert!(rel(blank, solid) < 1e-9, "{case}: {solid} from a flat of {blank}");
     }

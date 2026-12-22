@@ -7094,10 +7094,10 @@ mod tests {
     /// corner is slit on its diagonal, so each flange gives up no relief at its ends, its bend
     /// runs from slit to slit and its ends follow the diagonal: the sheet builds, and no piece of
     /// its flat lies over another. Picked on the sheet's surface, each bends away from the
-    /// material: the outside of its bend, R + T = 3, gets (3^⅔ − 1)^1.5 = 1.122 past the side it
-    /// ends on, more than the 0.953 its allowance puts it out laid flat, so the slit is the gap 0.5
-    /// and twice that times cos 45° wide, and leaves each edge (w / 2) / sin 45° shorter at each
-    /// end. Its sharp lies a
+    /// material: the outside of its bend, R + T = 3, gets furthest past the side it ends on
+    /// `turn` = 66.738° round, where 3 cos a sin² a = 1, by 3 sin a − 2 + cot a = 1.186, more than
+    /// the 0.953 its allowance puts it out laid flat. So the slit is the gap 0.5 and twice that
+    /// times cos 45° wide, and leaves each edge (w / 2) / sin 45° shorter at each end. Its sharp lies a
     /// thickness (2) inside its edge, where the slit's sides lie that much further apart.
     #[test]
     fn flanges_on_a_holes_four_edges_picked_together_end_on_its_corners_diagonals() {
@@ -7106,7 +7106,8 @@ mod tests {
         let hole = [v(50.0, 35.0), v(150.0, 35.0), v(150.0, 115.0), v(50.0, 115.0)];
         let (mut sheet, edges) = plate_with_edges(&outer, &[&hole], &[v(100.0, 35.0), v(100.0, 115.0), v(50.0, 75.0), v(150.0, 75.0)]);
         let made = flange_together(&mut sheet, &edges, 15.0).unwrap();
-        let spread = (3.0_f64.det_powf(2.0 / 3.0) - 1.0).det_powf(1.5);
+        let turn = (2.0 / 3f64.sqrt() * 70f64.to_radians().det_cos()).det_acos();
+        let spread = 3.0 * turn.det_sin() - 2.0 + 1.0 / turn.det_tan();
         let wide = 0.5 + 2.0 * spread / 2f64.sqrt();
         let cut = wide / 2.0 * 2f64.sqrt();
         let lengths: Vec<f64> = made
