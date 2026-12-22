@@ -2275,6 +2275,7 @@ impl Model {
                 unchecked: None,
                 unretried: false,
             };
+            prev = super::fingerprint_after(prev, &result.error);
             skipped_matches_doc &= result.skipped == (f.suppressed || i >= marker);
             // A model saved before every member laid along lines was recorded (#4003), jointed ones
             // and pieces of split lines included, needs reevaluation for trims. Path bodies

@@ -3549,6 +3549,33 @@ impl StepEvaluationLedger<'_> {
     }
 }
 
+/// The error of an image relief whose image its design's file had lost.
+const RELIEF_IMAGE_LOST: &str = "the image relief's image is missing or damaged in the file; edit the relief and choose the image again";
+
+fn lost_its_image(error: &Option<String>) -> bool {
+    error.as_ref().is_some_and(|e| e.contains(RELIEF_IMAGE_LOST))
+}
+
+/// Whether `error`, an earlier result's of `f`, is an image relief's for want of the image it has
+/// now. The relief's record, and so its fingerprint, is the same with the image's bytes and
+/// without, so that failure would stand after the image is chosen again.
+fn image_chosen_since(f: &Feature, error: &Option<String>) -> bool {
+    lost_its_image(error) && matches!(&f.kind, FeatureKind::ImageRelief { image, .. } if !image.data.is_empty())
+}
+
+/// What the fingerprint of the next feature is chained onto, after a result with this
+/// `fingerprint` and `error`: that fingerprint, except after an image relief without its image. What
+/// is built after it is not what is built once the image is chosen again, though every record is
+/// the same ([`image_chosen_since`]).
+pub(crate) fn fingerprint_after(fingerprint: u64, error: &Option<String>) -> u64 {
+    if !lost_its_image(error) {
+        return fingerprint;
+    }
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    ("relief-image-lost", fingerprint).hash(&mut h);
+    h.finish()
+}
+
 /// The results of another copy of a model offered to its evaluation ([`Model::prime_also`]).
 #[derive(Clone, Debug)]
 struct Primed {
@@ -11515,7 +11542,7 @@ impl Model {
             }
         }
         let components = FeatureComponents::new(doc);
-        let mut prev_fp = first.checked_sub(1).and_then(|i| self.results.get(i)).map_or(0, |r| r.fingerprint);
+        let mut prev_fp = first.checked_sub(1).and_then(|i| self.results.get(i)).map_or(0, |r| fingerprint_after(r.fingerprint, &r.error));
         for (i, f) in doc.features.iter().enumerate().skip(first) {
             let before = self.state_before(f.id);
             if let Some(s) = stepper.as_mut() {
@@ -11527,6 +11554,7 @@ impl Model {
             prev_fp = chain_fingerprint(eval_doc, vals, f, prev_fp, i >= marker, &steps, Some(&before), &constructions, &components);
             if let Some(r) = self.results.get_mut(i).filter(|r| r.id == f.id) {
                 r.refingerprint(prev_fp, &mut self.import_layouts);
+                prev_fp = fingerprint_after(prev_fp, &r.error);
                 if i < marker && !f.suppressed && !r.skipped && r.error.is_none() {
                     if let Some(s) = stepper.as_mut() {
                         s.advance(&mut resolved_joints, vals, f, &prev_state, &r.state);
@@ -11650,7 +11678,9 @@ impl Model {
                     s.advance(&mut resolved_joints, vals, f, &prev_state, &state);
                 }
             }
-            !r.unkept && r.id == f.id && r.fingerprint == prev && posed
+            let same = !r.unkept && r.id == f.id && r.fingerprint == prev && posed && !image_chosen_since(f, &r.error);
+            prev = fingerprint_after(prev, &r.error);
+            same
         })
     }
 
@@ -12035,6 +12065,7 @@ impl Model {
                     && let Some(e) = &r.error
                 {
                     failed.insert(r.id, (r.name.clone(), e.clone()));
+                    prev_fp = fingerprint_after(r.fingerprint, &r.error);
                 }
                 let rolled_back = i >= marker;
                 // Retain at most one active result per rolled-back feature, even across several
@@ -12062,7 +12093,12 @@ impl Model {
                 }
                 let posed = pose.is_none_or(|pose| self.poses.get(&f.id) == Some(&pose));
                 let current = |old: &&FeatureResult| {
-                    old.id == f.id && old.fingerprint == fp && !old.stale && posed && !(old.unretried && self.preview != PreviewRigor::FastOnly)
+                    old.id == f.id
+                        && old.fingerprint == fp
+                        && !old.stale
+                        && posed
+                        && !(old.unretried && self.preview != PreviewRigor::FastOnly)
+                        && !image_chosen_since(f, &old.error)
                 };
                 // A state the saved model did not keep is evaluated again from the one before it; the
                 // results after it that the model did keep still stand (#3220).
@@ -12263,6 +12299,7 @@ impl Model {
                         .ok()
                         .and_then(|mut m| m.state(key.whole).or_else(|| checked_build(&mut m, &key, f, ctx, validation)))
                         .or_else(|| kept.and_then(|k| k.get(key.whole)))
+                        .filter(|c| !image_chosen_since(f, &c.error))
                         .filter(|c| c.error.is_some() || legacy_current(eval_doc, f, &state, &c.state))
                 {
                     if let Some(k) = kept {
@@ -13809,6 +13846,7 @@ impl Model {
             if r.fingerprint != prev {
                 return false;
             }
+            prev = fingerprint_after(prev, &r.error);
             st = &*r.state;
         }
         if let Some(v) = before.remove(old) {
@@ -13979,7 +14017,7 @@ impl Model {
             }
         }
         let last = start.checked_sub(1).and_then(|i| self.results.get(i));
-        let mut prev = last.map_or(0, |r| r.fingerprint);
+        let mut prev = last.map_or(0, |r| fingerprint_after(r.fingerprint, &r.error));
         // Each feature's fingerprint reads the model it starts from, as evaluating does.
         let components = FeatureComponents::new(doc);
         let mut before = last.map_or_else(|| Arc::new(ModelState::default()), |r| r.state.clone());
@@ -13992,6 +14030,7 @@ impl Model {
             let vals = step_vals.as_ref().unwrap_or(&*base_vals);
             prev = chain_fingerprint(eval_doc, vals, f, prev, i >= marker, &self.import_digests, Some(&before), &constructions, &components);
             r.refingerprint(prev, &mut self.import_layouts);
+            prev = fingerprint_after(prev, &r.error);
             let prev_state = before;
             before = r.state.clone();
             if i < marker
@@ -37448,9 +37487,7 @@ fn eval_feature_kind(
                     .ok_or_else(|| DocError::Invalid("the image relief's face is not on the body".into()))?
             };
             if image.data.is_empty() {
-                return Err(DocError::Invalid(
-                    "the image relief's image is missing or damaged in the file; edit the relief and choose the image again".into(),
-                ));
+                return Err(DocError::Invalid(RELIEF_IMAGE_LOST.into()));
             }
             let mapping = match mapping {
                 crate::ReliefMapping::Wrap => solidcraft_feature_image_relief::Mapping::Wrap,

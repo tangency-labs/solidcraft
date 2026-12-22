@@ -2071,10 +2071,15 @@ fn a_spline_relief_refuses_what_only_a_mesh_can_be() {
 
 /// A relief whose image its design's file had lost (the reader leaves it without bytes) is the one step
 /// that fails, saying so, in both modes: the box and what comes after are there, the design saves
-/// again, and choosing the image again makes the relief.
+/// again, and choosing the same image again makes the relief, for the steps after it too, also where
+/// that is done with the timeline rolled back.
 #[test]
 fn a_relief_whose_image_was_lost_is_the_one_step_that_fails() {
-    for mode in ["spline", "mesh"] {
+    let bodies = |s: &mut Session| -> Vec<(String, f64)> {
+        let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        names.into_iter().map(|name| (name.clone(), body_volume(s, &name))).collect()
+    };
+    for (mode, rolled_back) in [("spline", false), ("spline", true), ("mesh", false), ("mesh", true)] {
         let mut s = Session::new(Document::default());
         run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
         let path = grey_png(8, 8, 255);
@@ -2093,9 +2098,19 @@ fn a_relief_whose_image_was_lost_is_the_one_step_that_fails() {
         for body in ["Block", "After"] {
             assert!(reopened.model.state().body(body).is_some(), "{mode}: {body}");
         }
+        if rolled_back {
+            run(&mut reopened, "timeline.rollback", json!({"position": 2}));
+        }
         run(&mut reopened, "timeline.redefine", json!({"feature": id, "command": "mesh.image_relief", "params": params}));
+        if rolled_back {
+            run(&mut reopened, "timeline.rollback", json!({"position": "end"}));
+        }
         assert_eq!(reopened.doc.feature(id).unwrap().kind, made.feature(id).unwrap().kind);
         assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "{mode}");
+        assert_eq!(bodies(&mut reopened), bodies(&mut s), "{mode} {rolled_back}");
+        run(&mut reopened, "edit.undo", json!({}));
+        run(&mut reopened, "edit.redo", json!({}));
+        assert_eq!(bodies(&mut reopened), bodies(&mut s), "{mode} {rolled_back}: undone and redone");
     }
 }
 
