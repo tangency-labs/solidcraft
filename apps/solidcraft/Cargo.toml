@@ -133,7 +133,6 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Kernel",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
-    "Win32_System_ProcessStatus",
     "Win32_System_Threading",
     "Win32_System_Time",
     "Win32_UI_Controls",
@@ -143,6 +142,9 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 winreg = { workspace = true }
+# The commit limit, what is left of it and this process's private memory (src/host_memory.rs),
+# through safe APIs (no unsafe).
+winsafe = { workspace = true, features = ["kernel", "psapi"] }
 # The vendored winit's quiet window move (nothing drawn while the window is dragged by its title
 # bar), set from Preferences > Layout's `windows_smooth_window_drag` (src/native_frame.rs; already
 # in the tree through eframe).

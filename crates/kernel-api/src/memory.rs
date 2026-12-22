@@ -8,8 +8,9 @@ use serde::{Deserialize, Serialize};
 /// Point-in-time memory reading from the host OS.
 ///
 /// On Windows, `commit_used_bytes` and `commit_limit_bytes` reflect system commit charge and
-/// commit limit directly (even when no pagefile is configured, where remaining commit headroom
-/// `CommitLimit - CommitTotal` bounds new allocations ahead of `ram_available_bytes`), and
+/// commit limit directly, or this process's own when its limit is smaller (even when no pagefile is
+/// configured, where remaining commit headroom, the limit less the charge, bounds new allocations
+/// ahead of `ram_available_bytes`), and
 /// `process_private_bytes` records the application's own private commit.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostMemory {
@@ -52,7 +53,7 @@ thread_local! {
 }
 
 /// Register the host OS memory probe once at startup (used on Windows to read commit charge,
-/// commit limit, and process private commit through `windows-sys`).
+/// commit limit, and process private commit).
 pub fn set_host_memory_probe(probe: fn() -> Option<HostMemory>) {
     let _ = HOST_PROBE.set(probe);
 }
