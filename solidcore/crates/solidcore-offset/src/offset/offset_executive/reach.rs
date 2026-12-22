@@ -5251,7 +5251,12 @@ pub(super) fn sections_apart(
         Some(Exact::Plane(new)),
         Some(Exact::Quadric(side)),
         Some(Exact::Quadric(wall)),
-    ) = (class(planes[0])?, class(planes[1])?, class(side)?, class(wall)?)
+    ) = (
+        class(planes[0])?,
+        class(planes[1])?,
+        class(side)?,
+        class(wall)?,
+    )
     else {
         return Ok(None);
     };

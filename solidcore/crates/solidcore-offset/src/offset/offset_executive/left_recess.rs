@@ -21,7 +21,7 @@
 //!
 //! **How it is decided.** From the topology and the move alone, before any reach is taken:
 //! the faces as above, S's material on the axis' side of it and W's outside its cylinder,
-//! and the two circles in the old plane and the new one ([`reach::section_circle`]). With
+//! and the two circles in the old plane and the new one ([`reach::sections_apart`]). With
 //! `d` the distance between the axes they cross in the old plane, `|rs - rw| < d < rs + rw`,
 //! and lie apart in the new one by more than the tolerance, `d - rs' - rw > tol`, where S
 //! still has a radius over the tolerance. S's radius is linear in the height, so they part
@@ -29,10 +29,13 @@
 //! height; so the window goes once round W, and as the chain is closed it lies above
 //! whatever else bounds W. The corners ask for no reach ([`reach::EdgeBounds::cover`]).
 //!
-//! **What is built.** Once every edge is mated (`rebuild_left_recesses`):
-//! - the window: the closed curve in which S's offset and W's meet, from W's seam round to it;
-//! - S's offset rebuilt with the window an inner loop, and its edges with F either side of
-//!   the recess one edge;
+//! The window, the closed curve in which S's surface and W's meet from W's seam round to it, is
+//! found then too ([`window`]): without it as one curve the event is not this one.
+//!
+//! **What is built.** Once every edge is mated (`rebuild_left_recesses`), for all of a side's
+//! recesses at once:
+//! - S's offset rebuilt with each window an inner loop, and its edges with F either side of
+//!   a recess one edge;
 //! - F's offset rebuilt with that edge, without its edges with W;
 //! - W's offset rebuilt with the window in the chain's place, its seam run on to it.
 //!
@@ -43,9 +46,7 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
-use super::covered_recess::{
-    edges_across, ends_2d, orient_along, outward_normal, whole_period,
-};
+use super::covered_recess::{edges_across, ends_2d, orient_along, outward_normal, whole_period};
 use super::open_lens::{ends, Slot};
 use super::p1::OffsetExecutive;
 use super::p2::OffsetNotifications;
@@ -172,6 +173,28 @@ fn arc_through(k: &Kernel, a: &Slot, b: &Slot, tol: f64) -> Result<Curve> {
         to,
         NurbCircleParam::Quadratic,
     )?))
+}
+
+/// The rim's pieces `chain`, in the loop's order with a recess left behind between each two, as
+/// one edge, added to `joined` with the input's edges it stands for.
+fn join(
+    k: &Kernel,
+    original: &Brep,
+    chain: Vec<Slot>,
+    tol: f64,
+    joined: &mut Vec<(Vec<EdgeId>, Curve)>,
+) -> Result<Slot> {
+    let (Some(first), Some(last)) = (chain.first(), chain.last()) else {
+        return Err(missing("no piece of the rim beside a recess"));
+    };
+    let curve = arc_through(k, first, last, tol)?;
+    let sources: Vec<EdgeuseId> = chain.into_iter().flat_map(|s| s.sources).collect();
+    let mut edges = Vec::new();
+    for &u in &sources {
+        edges.extend(crate::topology::edgeuse::p1::edge(original, u)?);
+    }
+    joined.push((edges, curve.copy(k)?));
+    Ok(slot(curve, None, OrientType::Same, sources))
 }
 
 /// The closed curve in which the cone and the cylinder of `at` meet below the new plane, from the
@@ -334,7 +357,8 @@ impl OffsetExecutive {
         let surface = |g: FaceId| -> Result<&Surface> {
             face2::surface(original, g)?.ok_or_else(|| missing("face without surface"))
         };
-        let Some(sections) = reach::sections_apart(k, [surface(f)?, new], surface(s)?, surface(w)?, tol)?
+        let Some(sections) =
+            reach::sections_apart(k, [surface(f)?, new], surface(s)?, surface(w)?, tol)?
         else {
             return Ok(None);
         };
@@ -376,8 +400,9 @@ impl OffsetExecutive {
         Ok(Some((recess, corners)))
     }
 
-    /// Rebuilds the offsets round every recess the move leaves behind (see the module notes).
-    /// Run once every edge is mated, before the loop gaps are closed.
+    /// Rebuilds the offsets round every recess the move leaves behind (see the module notes),
+    /// all of a face's recesses at once: a loop closes only without any of them. Run once
+    /// every edge is mated, before the loop gaps are closed.
     ///
     /// # Errors
     ///
@@ -389,109 +414,154 @@ impl OffsetExecutive {
         original: &Brep,
         notifications: &mut OffsetNotifications<'_>,
     ) -> Result<()> {
-        for r in std::mem::take(&mut self.left_recesses) {
-            self.rebuild_left_recess(kernel, original, &r, notifications)?;
+        let recesses = std::mem::take(&mut self.left_recesses);
+        let mut sides: Vec<FaceId> = Vec::new();
+        let mut tops: Vec<FaceId> = Vec::new();
+        for r in &recesses {
+            if !sides.contains(&r.side) {
+                sides.push(r.side);
+            }
+            if !tops.contains(&r.moved) {
+                tops.push(r.moved);
+            }
+        }
+        let mut joined = Vec::new();
+        for side in sides {
+            let of_side: Vec<&LeftRecess> = recesses.iter().filter(|r| r.side == side).collect();
+            joined.extend(self.rebuild_left_side(
+                kernel,
+                original,
+                side,
+                &of_side,
+                notifications,
+            )?);
+        }
+        for top in tops {
+            let arcs: Vec<EdgeId> = recesses.iter().flat_map(|r| &r.arcs).copied().collect();
+            self.rebuild_left_top(kernel, original, top, &arcs, &joined, notifications)?;
+        }
+        for r in &recesses {
+            self.rebuild_left_wall(kernel, original, r, notifications)?;
         }
         Ok(())
     }
 
-    fn rebuild_left_recess(
+    /// S's offset rebuilt: each recess's window an inner loop, and the rim's pieces either side
+    /// of a recess one edge. Returns those edges, each with the input's it stands for.
+    fn rebuild_left_side(
         &mut self,
         kernel: &mut Kernel,
         original: &Brep,
-        r: &LeftRecess,
+        side: FaceId,
+        recesses: &[&LeftRecess],
         notifications: &mut OffsetNotifications<'_>,
-    ) -> Result<()> {
+    ) -> Result<Vec<(Vec<EdgeId>, Curve)>> {
         let tol = original.tolerance();
-        let s_face = self.offset_face_of(original, r.side)?;
-        let w_face = self.offset_face_of(original, r.wall)?;
-        let window = &r.curve;
-
-        // S's offset: the window an inner loop, the rim's two pieces beside the recess one
-        let rim: Vec<EdgeId> = edges_across(original, r.moved)?
-            .into_iter()
-            .filter(|(_, across)| across.as_slice() == [r.side])
-            .map(|(e, _)| e)
-            .collect();
-        let mut joined: Option<(Vec<EdgeuseId>, Curve)> = None;
+        let face = self.offset_face_of(original, side)?;
+        let recess_of = |e: &Option<EdgeId>| {
+            recesses
+                .iter()
+                .position(|r| e.is_some_and(|e| r.window.contains(&e)))
+        };
+        let mut holes: Vec<Option<Slot>> = recesses.iter().map(|_| None).collect();
+        let mut joined = Vec::new();
         let mut loops = Vec::new();
-        let mut hole: Option<Slot> = None;
-        for mut slots in self.offset_loops(kernel, original, s_face)? {
-            // from just past the window's edges round to just before them
-            let of_window = |e: &Option<EdgeId>| e.is_some_and(|e| r.window.contains(&e));
-            let count = slots.len();
-            let cut = (0..count).find(|&i| {
-                let next = if i + 1 == count { 0 } else { i + 1 };
-                slots.get(i).is_some_and(|(_, e)| of_window(e))
-                    && slots.get(next).is_some_and(|(_, e)| !of_window(e))
-            });
-            let Some(cut) = cut else {
+        for mut slots in self.offset_loops(kernel, original, face)? {
+            if !slots.iter().any(|(_, e)| recess_of(e).is_some()) {
                 loops.push(slots.into_iter().map(|(s, _)| s).collect());
                 continue;
+            }
+            // from an edge that does not follow a recess: S's seam, as the rim is a closed one
+            let follows = |i: usize| {
+                let before = i.checked_sub(1).unwrap_or(slots.len() - 1);
+                slots
+                    .get(before)
+                    .is_some_and(|(_, e)| recess_of(e).is_some())
             };
-            slots.rotate_left(cut + 1);
-            let (gone, kept): (Vec<_>, Vec<_>) = slots.into_iter().partition(|(_, e)| of_window(e));
-            for (old, _) in gone {
-                match &mut hole {
-                    Some(hole) => hole.sources.extend(old.sources),
-                    None => {
-                        let along = orient_along(kernel, window, &old)?;
-                        hole = Some(slot(window.copy(kernel)?, None, along, old.sources));
-                    }
-                }
-            }
-            let is_rim = |e: &Option<EdgeId>| e.is_some_and(|e| rim.contains(&e));
-            let beside = [kept.first(), kept.last()];
-            if kept.len() < 2 || !beside.iter().all(|s| s.is_some_and(|(_, e)| is_rim(e))) {
-                return Err(missing("a recess left behind is not between two pieces of the rim"));
-            }
-            let mut kept: Vec<Slot> = kept.into_iter().map(|(s, _)| s).collect();
-            let before = kept.pop().ok_or_else(|| missing("no piece before the recess"))?;
-            let after = kept.first_mut().ok_or_else(|| missing("no piece after the recess"))?;
-            let curve = arc_through(kernel, &before, after, tol)?;
-            let mut sources = before.sources;
-            sources.append(&mut after.sources);
-            joined = Some((sources.clone(), curve.copy(kernel)?));
-            *after = slot(curve, None, OrientType::Same, sources);
-            loops.push(kept);
-        }
-        let (Some((joined_sources, joined)), Some(hole)) = (joined, hole) else {
-            return Err(missing("the side's offset has no edge along the recess"));
-        };
-        let mut joined_edges = Vec::new();
-        for &u in &joined_sources {
-            joined_edges.extend(crate::topology::edgeuse::p1::edge(original, u)?);
-        }
-        loops.push(vec![hole]);
-        let on = self.extended(kernel, s_face, notifications)?;
-        self.replace_offset_face_on(kernel, s_face, Some(on), loops, notifications)?;
-
-        // F's offset: the same edge, without the recess's
-        let f_face = self.offset_face_of(original, r.moved)?;
-        let mut loops = Vec::new();
-        for slots in self.offset_loops(kernel, original, f_face)? {
-            let mut kept: Vec<Slot> = Vec::new();
-            let mut one: Option<usize> = None;
+            let start = (0..slots.len()).find(|&i| !follows(i));
+            let start = start.ok_or_else(|| missing("a side with a recess has no seam"))?;
+            slots.rotate_left(start);
+            // the pieces either side of a recess in one chain, every other edge in its own
+            let mut chains: Vec<Vec<Slot>> = Vec::new();
+            let mut after_recess = false;
             for (old, e) in slots {
-                if e.is_some_and(|e| r.arcs.contains(&e)) {
+                let of = recess_of(&e).and_then(|i| recesses.get(i).zip(holes.get_mut(i)));
+                if let Some((r, hole)) = of {
+                    after_recess = true;
+                    if let Some(hole) = hole {
+                        hole.sources.extend(old.sources);
+                    } else {
+                        let along = orient_along(kernel, &r.curve, &old)?;
+                        *hole = Some(slot(r.curve.copy(kernel)?, None, along, old.sources));
+                    }
                     continue;
                 }
-                if !e.is_some_and(|e| joined_edges.contains(&e)) {
-                    kept.push(old);
-                } else if let Some(one) = one.and_then(|i| kept.get_mut(i)) {
-                    one.sources.extend(old.sources);
-                } else {
-                    let along = orient_along(kernel, &joined, &old)?;
-                    one = Some(kept.len());
-                    kept.push(slot(joined.copy(kernel)?, None, along, old.sources));
+                match chains.last_mut() {
+                    Some(chain) if after_recess => chain.push(old),
+                    _ => chains.push(vec![old]),
+                }
+                after_recess = false;
+            }
+            let mut kept: Vec<Slot> = Vec::new();
+            for chain in chains {
+                match <[Slot; 1]>::try_from(chain) {
+                    Ok([one]) => kept.push(one),
+                    Err(pieces) => kept.push(join(kernel, original, pieces, tol, &mut joined)?),
                 }
             }
             loops.push(kept);
         }
-        let on = self.extended(kernel, f_face, notifications)?;
-        self.replace_offset_face_on(kernel, f_face, Some(on), loops, notifications)?;
+        for hole in holes {
+            loops.push(vec![hole.ok_or_else(|| {
+                missing("the side's offset has no edge along a recess")
+            })?]);
+        }
+        let on = self.extended(kernel, face, notifications)?;
+        self.replace_offset_face_on(kernel, face, Some(on), loops, notifications)?;
+        Ok(joined)
+    }
 
-        self.rebuild_left_wall(kernel, original, r, w_face, notifications)
+    /// F's offset rebuilt without its edges `arcs` with the recesses, the pieces of its rim
+    /// either side of one the edge of `joined` that the side has there.
+    fn rebuild_left_top(
+        &mut self,
+        kernel: &mut Kernel,
+        original: &Brep,
+        top: FaceId,
+        arcs: &[EdgeId],
+        joined: &[(Vec<EdgeId>, Curve)],
+        notifications: &mut OffsetNotifications<'_>,
+    ) -> Result<()> {
+        let face = self.offset_face_of(original, top)?;
+        let mut loops = Vec::new();
+        for slots in self.offset_loops(kernel, original, face)? {
+            let mut kept: Vec<Slot> = Vec::new();
+            let mut placed: Vec<Option<usize>> = joined.iter().map(|_| None).collect();
+            for (old, e) in slots {
+                if e.is_some_and(|e| arcs.contains(&e)) {
+                    continue;
+                }
+                let of = joined
+                    .iter()
+                    .zip(&mut placed)
+                    .find(|((edges, _), _)| e.is_some_and(|e| edges.contains(&e)));
+                let Some(((_, curve), at)) = of else {
+                    kept.push(old);
+                    continue;
+                };
+                if let Some(one) = at.and_then(|i| kept.get_mut(i)) {
+                    one.sources.extend(old.sources);
+                } else {
+                    let along = orient_along(kernel, curve, &old)?;
+                    *at = Some(kept.len());
+                    kept.push(slot(curve.copy(kernel)?, None, along, old.sources));
+                }
+            }
+            loops.push(kept);
+        }
+        let on = self.extended(kernel, face, notifications)?;
+        self.replace_offset_face_on(kernel, face, Some(on), loops, notifications)?;
+        Ok(())
     }
 
     /// The surface of offset face `f` extended as far as its neighbours reach on it, on its own
@@ -526,16 +596,18 @@ impl OffsetExecutive {
         kernel: &mut Kernel,
         original: &Brep,
         r: &LeftRecess,
-        w_face: FaceId,
         notifications: &mut OffsetNotifications<'_>,
     ) -> Result<()> {
         let tol = original.tolerance();
+        let w_face = self.offset_face_of(original, r.wall)?;
         let window = &r.curve;
         let on = self.extended(kernel, w_face, notifications)?;
         let start = window.evaluate_point(kernel, window.natural_interval().min())?;
         let mut loops = Vec::new();
         for slots in self.offset_loops(kernel, original, w_face)? {
-            let old = slots.iter().find(|(_, e)| e.is_some_and(|e| r.window.contains(&e)));
+            let old = slots
+                .iter()
+                .find(|(_, e)| e.is_some_and(|e| r.window.contains(&e)));
             let Some((old, _)) = old else {
                 loops.push(slots.into_iter().map(|(s, _)| s).collect());
                 continue;
@@ -573,7 +645,10 @@ impl OffsetExecutive {
                     continue;
                 }
                 // the seam's use that runs up to the window, or the one back down from it
-                let uv = old.uv.as_ref().ok_or_else(|| missing("seam without UV curve"))?;
+                let uv = old
+                    .uv
+                    .as_ref()
+                    .ok_or_else(|| missing("seam without UV curve"))?;
                 let (from, to) = ends(kernel, &old.curve, old.orientation)?;
                 let (low, high) = ends_2d(kernel, uv, old.orientation)?;
                 let (points, uvs) = if up {
