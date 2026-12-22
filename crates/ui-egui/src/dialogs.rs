@@ -10022,16 +10022,30 @@ fn kept_start_picks(picks: &[Sel]) -> Value {
     Value::Array(key.collect())
 }
 
-/// An edited fillet's saved start, sent back unchanged while Swap Ends is off and the picks are the
-/// ones it was saved with; `None` once either is changed (the start is then an end of the first
-/// edge, as for a new fillet) (#34073).
-pub(crate) fn kept_start(d: &Dialog) -> Option<Vec3> {
+/// An edited fillet's saved start, while the picks are the ones it was saved with; `None` once
+/// they are changed (the start is then an end of the first edge, as for a new fillet) (#34073).
+fn kept_start(d: &Dialog) -> Option<Vec3> {
     let kept = d.extra.get(KEPT_START)?;
-    if d.extra.get("swap_ends").and_then(Value::as_bool).unwrap_or(false) || kept.get("picks")? != &kept_start_picks(&d.picked_edges) {
+    if kept.get("picks")? != &kept_start_picks(&d.picked_edges) {
         return None;
     }
     let p = kept.get("start")?.as_array()?;
     Some(Vec3::new(p.first()?.as_f64()?, p.get(1)?.as_f64()?, p.get(2)?.as_f64()?))
+}
+
+/// Where a Variable or Spline fillet starts, from the first edge's ends `(first, last)` and Swap
+/// Ends: the first end, or the last swapped. An edited fillet's kept start goes back unchanged,
+/// and swapped it is the end farther from it, so Swap Ends turns the round about even when an
+/// earlier edit moved the edge's ends away from the start (#34073). The command and the spline
+/// handles both ask here, so they agree.
+pub(crate) fn fillet_start(d: &Dialog, ends: Option<(Vec3, Vec3)>) -> Option<Vec3> {
+    let swap = d.extra.get("swap_ends").and_then(Value::as_bool).unwrap_or(false);
+    match (kept_start(d), ends) {
+        (Some(kept), Some((a, b))) if swap => Some(if kept.dist(a) > kept.dist(b) { a } else { b }),
+        (Some(kept), _) => Some(kept),
+        (None, Some((a, b))) => Some(if swap { b } else { a }),
+        (None, None) => None,
+    }
 }
 
 /// The ends of the edge a Variable or Spline fillet starts on: the first picked edge, or with
@@ -11411,13 +11425,10 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 }
                 if matches!(style, Some("variable" | "spline")) {
                     // The start radius goes at one end of the first edge (Swap Ends: the other).
-                    // With faces alone picked, the first edge the first face rounds (#34073). An
-                    // edited one's saved start elsewhere stays until Swap Ends or the picks change.
-                    let swap = d.extra.get("swap_ends").and_then(Value::as_bool).unwrap_or(false);
-                    if let Some(kept) = kept_start(d) {
-                        p["start"] = pt(kept);
-                    } else if let Some((a, b)) = first_edge_ends(&st, sels(d, 0)) {
-                        p["start"] = pt(if swap { b } else { a });
+                    // With faces alone picked, the first edge the first face rounds; an edited one's
+                    // saved start elsewhere stays until the picks change (#34073).
+                    if let Some(start) = fillet_start(d, first_edge_ends(&st, sels(d, 0))) {
+                        p["start"] = pt(start);
                     }
                     let mids = mid_points(&d.extra);
                     if style == Some("variable") && !mids.is_empty() {
@@ -14855,7 +14866,8 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             // first edge the first face rounds), at its last point with the ends swapped. The saved
             // start is in the body's own frame and the edge where the body is shown, so it is
             // placed first (a moved part). A start at neither end (a command's, near a corner) is
-            // kept and sent back unchanged until Swap Ends or the picks change (#34073).
+            // kept and sent back unchanged until the picks change; with Swap Ends on, the edge's end
+            // farther from it goes instead (`fillet_start`, #34073).
             if let FeatureKind::Fillet { style: FilletStyle::Variable { start, .. } | FilletStyle::Spline { start, .. }, .. } = &f.kind {
                 let frames = stored_frames(s);
                 let shown_on = d.picked_edges.iter().find_map(|e| match e {

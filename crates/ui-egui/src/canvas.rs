@@ -3784,8 +3784,8 @@ fn radius_spline_handles(
         };
         let spline = solidcraft_engine::doc::FilletStyle::spline(&knots, radii);
         let swap = d.extra.get("swap_ends").and_then(Value::as_bool).unwrap_or(false);
-        // An edited fillet's saved start at neither end stays where it was (#34073).
-        let start = crate::dialogs::kept_start(d).unwrap_or(if swap { b0 } else { a0 });
+        // Where the command starts it: an edited fillet's saved start at neither end too (#34073).
+        let start = crate::dialogs::fillet_start(d, Some((a0, b0))).unwrap_or(a0);
         // Each edge runs from its end nearest the start, as the fillet builds it.
         let laws = edges.iter().map(|(_, _, a, b)| Some((spline.clone(), if start.dist(*a) <= start.dist(*b) { *a } else { *b }))).collect();
         (laws, Some(spline), swap, false)
