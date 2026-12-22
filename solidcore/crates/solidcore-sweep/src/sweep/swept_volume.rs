@@ -37,6 +37,7 @@
 //!
 //! Deviations: no upstream counterpart.
 
+pub mod moves;
 pub mod one_sided;
 pub mod shadow;
 pub mod traced;

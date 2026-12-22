@@ -38,7 +38,7 @@ use crate::schema::sketch_shapes::{
     RectSides, RectThreePointParams, RectTwoPointParams, RoundedRectResult, SlotCenterToCenterParams, SlotOverallParams,
 };
 use crate::schema::{TypedContract, output_schema_for};
-use crate::{EngineError, Result, Session, SketchEntry, Snapshot};
+use crate::{EngineError, Result, Sel, Session, SketchEntry, Snapshot};
 use solidcraft_sketch::DimensionRole;
 use solidcraft_sketch::tolerance::check_annotation;
 
@@ -145,7 +145,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("sketch_cancel")
         .enabled(super::has_sketch_edit)
         .contract(&EXIT_CONTRACT).output(output_schema_for::<crate::schema::drawing_sketch::CancelResult>)
-        .params("Leaves the sketch without keeping what changed since it was created or opened for editing: the design goes back to how it was then (a new sketch is removed), as one step that Undo brings back. Refused when the undo history no longer leads back to that point (use Undo instead). restore_marker?: bool (default true); false transfers the temporary marker to another editor"),
+        .params("Leaves the sketch without keeping what changed since it was created or opened for editing: the design goes back to how it was then (a new sketch is removed), as one step that Undo brings back. Refused when the undo history no longer leads back to that point (use Finish Sketch instead: it leaves the sketch as it is now, and removes one opened in the window that has nothing in it). restore_marker?: bool (default true); false transfers the temporary marker to another editor"),
     CommandSpec::new("sketch.line", "Line", crate::checked!("sketch.line", draw_line))
         .in_sketch_part()
         .at("SKETCH", "CREATE")
@@ -1847,6 +1847,16 @@ pub(super) fn sketch_on_plane(s: &mut Session, p: &Value, mut plane: PlaneRef, i
     let comp = s.active_component;
     let id = s.doc_mut().add_feature_in(kind, name, comp)?;
     s.active_sketch = Some(id);
+    if !s.selection.is_empty() {
+        let mut selection = Vec::with_capacity(s.selection.len());
+        for item in std::mem::take(&mut s.selection) {
+            let item = item.in_edited_sketch(s);
+            if !selection.contains(&item) {
+                selection.push(item);
+            }
+        }
+        s.selection = selection;
+    }
     s.sketching_view = Some(sketching_view);
     s.sketch_entry = Some(SketchEntry { sketch: id, ..before });
     let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
@@ -1957,6 +1967,16 @@ fn edit_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     s.active_sketch = Some(id);
+    if !s.selection.is_empty() {
+        let mut selection = Vec::with_capacity(s.selection.len());
+        for item in std::mem::take(&mut s.selection) {
+            let item = item.in_edited_sketch(s);
+            if !selection.contains(&item) {
+                selection.push(item);
+            }
+        }
+        s.selection = selection;
+    }
     s.sketching_view = Some(sketching_view);
     s.revision += 1;
     Ok(json!({"sketch": id, "sketching_view": sketching_view, "name": name}))
@@ -1992,7 +2012,7 @@ fn restore_on_exit(cmd: &str, p: &Value) -> Result<bool> {
 /// Cancel Sketch (#3838): the design as it was when the open sketch was entered. The entry is
 /// used only while the undo history still runs through it: the same steps before it, and every
 /// step since taken in this sketch. Otherwise the steps since can't be told apart from others,
-/// and Undo is the way back.
+/// and Finish Sketch is the way out.
 fn cancel_sketch(s: &mut Session, p: &Value) -> Result<Value> {
     if s.sheet_sketching() {
         return super::drawing_sketch::cancel(s, p);
@@ -2043,7 +2063,12 @@ fn cancel_sketch(s: &mut Session, p: &Value) -> Result<Value> {
             && since.iter().enumerate().all(|(i, snap)| snap.active_sketch == Some(id) || (i == 0 && entry_state(&snap.doc)))
     });
     let Some(entry) = current else {
-        return Err(bad(cmd, "the undo history no longer leads back to where this sketch was opened: use Undo to go back"));
+        let way_out = if goes_when_finished(s, id) {
+            "use Finish Sketch to leave it, which removes the sketch because it is empty now"
+        } else {
+            "use Finish Sketch to leave it as it is now"
+        };
+        return Err(bad(cmd, format!("the undo history no longer leads back to where this sketch was opened: {way_out}")));
     };
     let created = entry.doc.feature(id).is_none();
     let marker = if restore { entry.restore_marker.unwrap_or(entry.doc.marker) } else { s.doc.marker };
@@ -2068,6 +2093,13 @@ fn finish_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         return super::drawing_sketch::finish(s, p);
     }
     finish_model_edit(s, restore, true)
+}
+
+/// Whether Finish Sketch removes the sketch `id` instead of keeping it. Only a sketch a person
+/// entered from the UI goes when nothing was drawn in it; one a script or an agent made stays, so
+/// a command that creates it and edits it later still finds it.
+fn goes_when_finished(s: &Session, id: u64) -> bool {
+    s.sketch_by_person == Some(id) && sketch_store::read(&s.doc, id).is_ok_and(crate::edit_start::empty_geometry)
 }
 
 /// Finish the model receiver even when another window has a drawing open. `fold` groups the
@@ -2095,18 +2127,40 @@ pub(crate) fn finish_model_edit(s: &mut Session, restore: bool, fold: bool) -> R
             }
         }
         s.selection.clear();
+    } else if let Some(sketch) = id {
+        qualify_selected_sketch_points(s, sketch);
     }
-    // Only a sketch a person entered from the UI goes when nothing was drawn in it; one a script or an
-    // agent made stays, so a command that creates it and edits it later still finds it.
-    let by_person = s.sketch_by_person.take();
-    if let Some(id) = id
-        && by_person == Some(id)
-        && sketch_store::read(&s.doc, id).is_ok_and(crate::edit_start::empty_geometry)
-    {
+    let goes = id.filter(|id| goes_when_finished(s, *id));
+    s.sketch_by_person = None;
+    if let Some(id) = goes {
         s.doc_mut().delete_feature(id)?;
     }
     s.revision += 1;
     Ok(json!({"sketch": id, "profiles": profiles}))
+}
+
+/// Bare `SketchPoint` selections that belong to the sketch just finished keep their sketch id
+/// (`<sketch>:<point>`) when the edit ends without clearing the selection, so later reads
+/// (`selection.get`, Measure) still resolve to this sketch rather than a later sketch with the
+/// same point id (#32101).
+pub(crate) fn qualify_selected_sketch_points(s: &mut Session, sketch: u64) {
+    if !s.selection.iter().any(|item| matches!(item, Sel::SketchPoint { id } if Sel::point_sketch(id).is_none())) {
+        return;
+    }
+    let Ok(sk) = sketch_store::read(&s.doc, sketch) else { return };
+    let mut out = Vec::with_capacity(s.selection.len());
+    for mut item in std::mem::take(&mut s.selection) {
+        if let Sel::SketchPoint { id } = &mut item
+            && Sel::point_sketch(id).is_none()
+            && sk.point_index(id).is_some()
+        {
+            *id = format!("{sketch}:{id}");
+        }
+        if !out.contains(&item) {
+            out.push(item);
+        }
+    }
+    s.selection = out;
 }
 
 /// Where the steps of this sketch's edit begin in the history: the step after the one that held
@@ -4887,6 +4941,7 @@ fn c_midpoint(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(reply) = super::sketch_3d::midpoint_3d(s, p, cmd)? {
         return Ok(reply);
     }
+    midpoint_ids_known(s, p, cmd)?;
     let p = &super::sketch_project::project_operands(s, p, cmd, &["a", "b", "point", "line"])?;
     let p = &line_stays(s, p, cmd);
     let pick = |sk: &mut Sketch| -> Result<ConstraintKind> {
@@ -4953,6 +5008,45 @@ fn c_midpoint(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok(k)
     })
+}
+
+/// Refuses a MidPoint id that names nothing in the sketch, with the reference that names another
+/// sketch's curve or point (#29512). Ids repeat from one sketch to the next, so the command never
+/// picks the sketch itself; the refusal names one only when no other sketch has the id.
+fn midpoint_ids_known(s: &Session, p: &Value, cmd: &str) -> Result<()> {
+    // A sheet sketch takes no geometry of other sketches.
+    if s.sheet_sketching() {
+        return Ok(());
+    }
+    let target = sketch_store::target(s, p, cmd)?;
+    let sk = sketch_store::read(&s.doc, target)?;
+    // Each key, and whether it takes a curve and a point.
+    let keys = if p.get("a").is_none() && p.get("b").is_none() {
+        [("point", false, true), ("line", true, false)]
+    } else {
+        [("a", true, true), ("b", true, true)]
+    };
+    for (key, curve, point) in keys {
+        let Some(id) = p.get(key).and_then(Value::as_str) else { continue };
+        if sk.resolve_point(id).is_some() || sk.curve_index(id).is_some() || super::sketch_3d::is_3d(sk, id) {
+            continue;
+        }
+        let mut owners = s.doc.features.iter().filter(|f| f.id != target).filter_map(|f| match &f.kind {
+            FeatureKind::Sketch { sketch, .. } if curve && sketch.curve_index(id).is_some() => Some((f, "curve")),
+            FeatureKind::Sketch { sketch, .. } if point && sketch.resolve_point(id).is_some() => Some((f, "point")),
+            _ => None,
+        });
+        let how = match (owners.next(), owners.next()) {
+            (Some((f, kind)), None) => format!("sketch `{}` has it, so give it as {{\"sketch\": {}, \"{kind}\": \"{id}\"}}", f.name, f.id),
+            _ => {
+                let kind = if curve { "curve" } else { "point" };
+                format!("give a {kind} of another sketch as {{\"sketch\": <its id or name>, \"{kind}\": \"<{kind} id>\"}}")
+            }
+        };
+        let here = if p.get("sketch").is_some_and(|v| !v.is_null()) { "the sketch that `sketch` names" } else { "the sketch being edited" };
+        return Err(bad(cmd, format!("unknown sketch point or curve `{id}`: it is not in {here}; {how}")));
+    }
+    Ok(())
 }
 
 /// A point and a line picked for MidPoint, the point first: the line first instead, so the point

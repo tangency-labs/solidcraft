@@ -414,6 +414,10 @@ pub(crate) fn picked_feature(app: &SolveApp) -> Option<u64> {
         | Sel::ExternalSketchPoint { sketch, .. }
         | Sel::PlacedSketchPoint { sketch, .. }
         | Sel::SketchCurve { sketch: Some(sketch), .. } => sketch_feature(app, *sketch),
+        // A point of the open sketch named with it, as a 3D point of it always is.
+        Sel::SketchPoint { id } if Sel::point_sketch(id).is_some_and(|(sketch, _)| app.session.active_sketch == Some(sketch)) => {
+            app.session.active_sketch.and_then(|sketch| sketch_feature(app, sketch))
+        }
         item if of_open_sketch(item) => app
             .tree
             .open_sketch_pick
@@ -434,10 +438,14 @@ pub(crate) fn from_view(app: &SolveApp) -> [Option<u64>; 2] {
 
 /// Whether `item` is a curve, point, midpoint or constraint of the open sketch that names no
 /// sketch: it means whichever sketch is open, and a pick of it outlives Finish Sketch (a command
-/// started from it takes it).
+/// started from it takes it). A point Finish Sketch left named with its sketch is not one.
 fn of_open_sketch(item: &solidcraft_engine::Sel) -> bool {
     use solidcraft_engine::Sel;
-    matches!(item, Sel::SketchCurve { sketch: None, .. } | Sel::SketchPoint { .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. })
+    match item {
+        Sel::SketchPoint { id } => Sel::point_sketch(id).is_none(),
+        Sel::SketchCurve { sketch: None, .. } | Sel::SketchMidpoint { .. } | Sel::SketchConstraint { .. } => true,
+        _ => false,
+    }
 }
 
 /// Note which sketch was open when the picks of open-sketch geometry were made. The same picks
@@ -3675,6 +3683,22 @@ mod tests {
         crate::timeline::follow_view_pick(&mut h.app);
         assert!(!h.app.session.selection.is_empty(), "the old point is still picked");
         assert_eq!(crate::timeline::picked_feature(&h.app), None, "the next sketch is not lit for the last one's pick");
+    }
+
+    /// A point named with its sketch (a 3D point of a sketch always is) lights that sketch while
+    /// it is open, and nothing once another sketch is.
+    #[test]
+    fn a_point_named_with_its_sketch_lights_it_only_while_it_is_open() {
+        let mut h = Harness::new();
+        let first = h.app.run("sketch.create", json!({"plane": "XY", "name": "First"})).unwrap()["sketch"].as_u64().unwrap();
+        h.app.session.selection = vec![solidcraft_engine::Sel::SketchPoint { id: format!("{first}:w:0") }];
+        crate::timeline::follow_view_pick(&mut h.app);
+        assert_eq!(crate::timeline::picked_feature(&h.app), Some(first), "a 3D point of the open sketch lights it");
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("sketch.create", json!({"plane": "XZ", "name": "Second"})).unwrap();
+        h.app.session.selection = vec![solidcraft_engine::Sel::SketchPoint { id: format!("{first}:w:0") }];
+        crate::timeline::follow_view_pick(&mut h.app);
+        assert_eq!(crate::timeline::picked_feature(&h.app), None, "the second sketch is not lit for a point of the first");
     }
 
     /// A face picked in the view lights the feature that made it, the hole rather than the block
