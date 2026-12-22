@@ -7274,8 +7274,8 @@ fn copies_of_a_tapped_hole_are_threaded() {
             assert_eq!(s.world_state().unwrap().threads.len(), 2, "the hole's thread and its one cutting copy's");
         }
     }
-    // A copy over a 3 mm thick step has a wall shorter than the thread depth: it is drilled,
-    // threaded along its whole wall with a warning (#30844), and the pattern still evaluates.
+    // A copy over a 3 mm thick step is a through hole: it is drilled and threaded along its
+    // whole wall, and that does not keep a warning (#34136). The pattern still evaluates.
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 12, "body_name": "Block"}));
     run(&mut s, "solid.box", json!({"length": 20, "width": 30, "height": 9, "corner": [20, 0, 3], "operation": "cut"}));
@@ -7283,9 +7283,36 @@ fn copies_of_a_tapped_hole_are_threaded() {
     run(&mut s, "solid.hole", hole);
     let r = run(&mut s, "solid.pattern.rectangular", json!({"features": ["Hole1"], "dir1": [1, 0, 0], "count1": 2, "spacing1": 20}));
     assert!(r["error"].is_null(), "{r}");
-    assert!(r.to_string().contains("thread depth 6 mm is longer than the 3 mm wall; threaded along the whole wall"), "{r}");
+    assert!(!r.to_string().contains("threaded along the whole wall"), "{r}");
     assert!(!r.to_string().contains("not threaded"), "{r}");
     assert_eq!(s.world_state().unwrap().threads.len(), 2, "the original hole's thread and its copy's");
+}
+
+/// #34136: mirroring a through tapped hole whose thread is longer than the plate does not leave
+/// a lasting warning on the mirror. The thread runs the whole wall, which is the right result.
+#[test]
+fn a_mirror_of_a_through_tapped_hole_does_not_keep_a_thread_warning() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 3, "body_name": "Plate"}));
+    let hole = run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [10, 15, 3], "thread": "M4", "depth": 10, "thread_depth": 8, "modeled": false, "name": "Hole1"}),
+    );
+    assert!(hole["error"].is_null() && !hole.to_string().contains("threaded along the whole wall"), "{hole}");
+    let r = run(&mut s, "solid.mirror", json!({"features": ["Hole1"], "plane": {"origin": [20, 0, 0], "normal": [1, 0, 0]}}));
+    assert!(r["error"].is_null(), "{r}");
+    assert!(!r.to_string().contains("threaded along the whole wall"), "{r}");
+    assert_eq!(s.world_state().unwrap().threads.len(), 2, "the hole and its mirror");
+    // A depth equal to the plate ends on the exit face. The hole and its mirror stay quiet.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 40, "width": 30, "height": 3, "body_name": "Plate"}));
+    let hole =
+        run(&mut s, "solid.hole", json!({"position": [10, 15, 3], "thread": "M4", "depth": 3, "thread_depth": 8, "modeled": false, "name": "Hole1"}));
+    assert!(hole["error"].is_null() && !hole.to_string().contains("threaded along the whole wall"), "{hole}");
+    let r = run(&mut s, "solid.mirror", json!({"features": ["Hole1"], "plane": {"origin": [20, 0, 0], "normal": [1, 0, 0]}}));
+    assert!(r["error"].is_null() && !r.to_string().contains("threaded along the whole wall"), "{r}");
+    assert_eq!(s.world_state().unwrap().threads.len(), 2, "the exact-depth hole and its mirror");
 }
 
 /// #27215: a tapped hole drilled over a bore that is already there removes nothing, and says so.
@@ -7312,8 +7339,9 @@ fn a_tapped_hole_that_removes_nothing_says_so_and_threads_the_bore_there_is() {
 }
 
 /// #27509: a Hole feature with several spots over bores that are already there says how many of
-/// its holes remove no material. A spot whose wall is shorter than the thread depth is threaded
-/// along that whole wall, with a warning (#30844).
+/// its holes remove no material. A spot whose thread is longer than the wall, while the drill
+/// stops inside that wall, is threaded along the whole wall and says so (#30844). The sketch
+/// point sits on the plane above the step, so a 10 mm drill does not come out of the 3 mm wall.
 #[test]
 fn a_multi_spot_tapped_hole_threads_a_short_wall_with_a_warning() {
     let mut s = Session::default();
@@ -7327,8 +7355,9 @@ fn a_multi_spot_tapped_hole_threads_a_short_wall_with_a_warning() {
     run(&mut s, "sketch.finish", json!({}));
     // A bore through the 12 mm part and one through the 3 mm step.
     run(&mut s, "solid.hole", json!({"sketch": "Pts", "points": ["a", "b"], "direction": [0, 0, -1], "diameter": 3.3, "depth": 40, "name": "Bores"}));
-    // Drilled 10 mm it removes nothing. 6 mm of thread: the thick wall takes it, the step's 3 mm
-    // wall is threaded whole.
+    // Drilled 10 mm it removes nothing. 6 mm of thread: the thick wall takes it. The step's wall
+    // is 3 mm and the drill, started on the plane above it, stops inside that wall, so the thread
+    // past it is still noted.
     let r = run(
         &mut s,
         "solid.hole",

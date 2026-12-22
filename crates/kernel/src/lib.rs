@@ -130,7 +130,7 @@ pub use stub::validation::{KeptCheck, check_kept, detach_kept, failing_check, ke
 #[cfg(feature = "solidcore")]
 pub use unrouted::{
     behind_planes, boundary_join, boundary_patch, boundary_surface, crown_loop_sheet, draft_corners, extrude_sheet_tapered, extrude_to_next,
-    face_split_extended, face_split_if_on_face, faceted_boolean, fair_faces, half_space, half_space_body_sized, intersect_prism,
+    face_split_extended, face_split_if_on_face, faceted_boolean, fair_faces, half_space, half_space_body_sized, half_space_part, intersect_prism,
     loft_along_centerline, loft_blend, loft_regions_shaped, loft_sheet_planar_g1, loft_sheet_shaped, loft_sheet_space_with_rails_joined,
     loft_sheet_space_with_rails_legacy_sides, loft_sheet_square_ends, loft_with_rails_shaped, match_surface, mesh_body, offset_loop, offset_on_face,
     offset_tool, patch_region, planar_regions_boolean_with_history, reduce_mesh, repair, replace_matched_face, ruled_surface_with,
@@ -185,8 +185,8 @@ mod modelling;
 pub use modelling::{
     boolean, box_solid, chamfer, chamfer_carrying_face, chamfer_end, chamfer_sides, chamfer_sides_carrying_face, cylinder, delete_faces,
     delete_faces_grown, draft, draft_faces, extrude, extrude_planar_regions, extrude_tapered, extrude_tapered_between, extrude_whole_sides,
-    face_set_tool, fillet, fillet_each, fillet_removing, fillet_setback, loft, loft_regions, loft_to_point, loft_to_point_tangent,
-    loft_to_point_with_rails, loft_with_rails, mirror_symmetric, mutual_trim, offset_faces, revolve, revolve_joining_arcs,
+    face_set_tool, fillet, fillet_each, fillet_removing, fillet_setback, loft, loft_regions, loft_sections_to_point, loft_to_point,
+    loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails, mirror_symmetric, mutual_trim, offset_faces, revolve, revolve_joining_arcs,
     revolve_joining_arcs_and_curves, revolve_whole, revolve_whole_sides, shell, sphere, split_body, split_body_by_faces,
     split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map, sweep, sweep_helix, sweep_helix_radial,
     sweep_point_path_with, sweep_whole_sides, sweep_with, swept_volume, swept_volume_along, thicken, torus, transform_face, trim_keep, union_all,
