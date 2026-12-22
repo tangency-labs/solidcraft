@@ -572,8 +572,9 @@ pub fn plan_past_swallowed_edges(
 
 /// The pairs of `edges` (by place, the lower first) that are the two long edges of a narrow flat
 /// strip whose bands into it, at the sizes `each`, together reach past its width: parallel, the
-/// strip between them, the faces beyond it making a corner past it ([`beyond_corner`]). No pair
-/// where an edge would be in two of them.
+/// strip between them, the faces beyond it making a corner past it ([`beyond_corner`]). An edge
+/// between two such faces is in the narrower one's pair only: the wider one's other edge is
+/// blended as any edge beside the strip is.
 ///
 /// # Errors
 /// The kernel's errors from the wedges and the bounding box.
@@ -599,16 +600,21 @@ pub fn swallowed_strips(
             }
         }
     }
-    let mut pairs: Vec<[usize; 2]> = Vec::new();
+    let mut strips: Vec<(f64, [usize; 2])> = Vec::new();
     for (n, (i, a, ra)) in wedges.iter().enumerate() {
         for (j, c, rc) in wedges.iter().skip(n + 1) {
-            if swallowed_strip([a, c], ra + rc, tolerance).is_none() {
-                continue;
+            if swallowed_strip([a, c], ra + rc, tolerance).is_some() {
+                let width = line_distance(a.start, a.along, c.start, c.along);
+                strips.push((width, [*i, *j]));
             }
-            if pairs.iter().flatten().any(|x| x == i || x == j) {
-                return Ok(Vec::new());
-            }
-            pairs.push([*i, *j]);
+        }
+    }
+    // stable: of two strips of one width, the one asked first
+    strips.sort_by(|(a, _), (b, _)| a.total_cmp(b));
+    let mut pairs: Vec<[usize; 2]> = Vec::new();
+    for (_, pair) in strips {
+        if !pairs.iter().flatten().any(|x| pair.contains(x)) {
+            pairs.push(pair);
         }
     }
     Ok(pairs)

@@ -2857,6 +2857,47 @@ fn kept(ring: &[[f64; 2]], side: impl Fn([f64; 2]) -> f64) -> Vec<[f64; 2]> {
     out
 }
 
+/// A third upright whose chamfer meets the strip's own across the wider face between them (#36478,
+/// found in review): that face is a strip to its two edges too, but the narrow one's pair goes
+/// first and the third is still blended, whatever order they are picked in. The volume is the
+/// section's area, cut by each chamfer's line through its two contact points, times the height;
+/// 4203.438259 is the review's for 5.1.
+#[test]
+fn an_edge_between_two_narrow_faces_is_chamfered_with_the_edges_beyond_both() {
+    all_fixes();
+    let outline = [[0.0, 0.0], [17.0, 0.0], [20.0, 2.0], [20.0, 12.0], [0.0, 12.0]];
+    let part = || prism(&outline.map(|[x, y]| (x, y)), 20.0);
+    for (d, named) in [(4.9, None), (5.1, Some(4203.438259)), (6.0, None)] {
+        let mut ring = outline.to_vec();
+        for i in 1..4 {
+            let v = outline[i];
+            let [a, c] = [outline[i - 1], outline[i + 1]].map(|to| {
+                let (x, y) = (to[0] - v[0], to[1] - v[1]);
+                let l = (x * x + y * y).sqrt();
+                [v[0] + x / l * d, v[1] + y / l * d]
+            });
+            let side = |p: [f64; 2]| (c[0] - a[0]) * (p[1] - a[1]) - (c[1] - a[1]) * (p[0] - a[0]);
+            ring = kept(&ring, |p| -side(p) * side(v).signum());
+        }
+        let twice: f64 = (0..ring.len())
+            .map(|i| (ring[i], ring[(i + 1) % ring.len()]))
+            .map(|(p, q)| p[0] * q[1] - q[0] * p[1])
+            .sum();
+        let want = 10.0 * twice;
+        for order in [[1, 2, 3], [3, 2, 1], [2, 3, 1]] {
+            let b = part();
+            let edges = order.map(|i: usize| edge_at(&b, [outline[i][0], outline[i][1], 10.0]));
+            blend(&b, Blend::Chamfer, &edges, &[d; 3], &[], Corners::Filled).unwrap();
+            assert!(b.check(CheckLevel::All).unwrap().is_valid());
+            let got = b.volume(1e-12).unwrap();
+            assert!((got - want).abs() < 1e-9 * want, "{d}: {got} vs {want}");
+            if let Some(named) = named {
+                assert!((got - named).abs() < 1e-5, "{got} vs {named}");
+            }
+        }
+    }
+}
+
 /// The strip's end edges chamfered with its two long edges, the chamfers wider than the strip
 /// (#36478, found in review): the two long ones take the end edges away, so all are cut from the
 /// part as it was. The volume is the section's area summed over the height: the square less the
