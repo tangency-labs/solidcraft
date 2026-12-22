@@ -5013,6 +5013,7 @@ fn a_saved_offset_of_a_shelled_major_arc_reopens_with_its_sources() {
                     outputs: outputs.clone(),
                     distance: 0.8,
                     closed: true,
+                    free_ends: false,
                     topology: None,
                 });
                 outputs
