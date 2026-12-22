@@ -6946,6 +6946,27 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                 return;
             }
             rect
+        } else if matches!(d.kind, Kind::ImageRelief { mesh: false, .. }) && error.contains(solidcraft_engine_app::doc::image_relief::OR_MESH) {
+            // What a spline does not make: why, and the one click that makes the relief as a mesh.
+            let mut as_mesh = false;
+            let rect = render_region(
+                ui,
+                [
+                    Field::content("error", Content::Error(&shown_error(&error))),
+                    Field::action("use_mesh_mode", tr!("ui.image_relief.use_mesh"), true, &mut as_mesh).target("dialog:use_mesh_mode"),
+                ],
+            );
+            if as_mesh {
+                if let Kind::ImageRelief { mesh, .. } = &mut d.kind {
+                    *mesh = true;
+                }
+                d.error = None;
+                d.refused = None;
+                app.preview.error = None;
+                ctx.request_repaint();
+                return;
+            }
+            rect
         } else if error == crate::hole_place::HELD_OFF_ITS_LINE {
             render_region(ui, [Field::hint("held_off_its_line", &shown_error(&error))])
         } else if context_refusal(app, d, &error) {

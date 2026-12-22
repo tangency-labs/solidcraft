@@ -6984,6 +6984,41 @@ fn image_relief_dialog_chooses_its_image_and_an_edit_keeps_it() {
     assert!(matches!(items.as_slice(), [Sel::Face { body, .. }] if body == "Block Relief"), "{items:?}");
 }
 
+/// A face Spline mode does not take is refused with one button that makes the relief as a mesh there.
+#[test]
+fn an_image_relief_a_spline_cannot_make_offers_the_mesh_in_one_click() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.run("solid.sphere", json!({"radius":20,"center":[0,0,0],"body_name":"Ball"})).unwrap();
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::ImageLuma8(image::GrayImage::from_pixel(8, 8, image::Luma([255u8]))).write_to(&mut png, image::ImageFormat::Png).unwrap();
+    let path = crate::scenario::image_file(png.get_ref());
+    h.app.start("mesh.image_relief");
+    h.frames(4);
+    let point = Vec3::new(0.0, -20.0, 0.0);
+    let index = crate::open_meshing::session_world(&h.app.session).body("Ball").unwrap().body.face_at_point(point).unwrap().unwrap();
+    let d = h.app.dialog.as_mut().unwrap();
+    d.inputs[0].items = vec![Sel::Face { body: "Ball".into(), index, point }];
+    let Kind::ImageRelief { image, width, .. } = &mut d.kind else { panic!() };
+    *image = path;
+    *width = "8 mm".into();
+    let settle = |h: &mut Harness, done: &dyn Fn(&Harness) -> bool| {
+        for _ in 0..20 {
+            h.app.preview.wait_for_worker();
+            h.frames(2);
+            if done(h) {
+                return;
+            }
+        }
+        panic!("error {:?}, active {}", h.app.preview.error, h.app.preview.active);
+    };
+    settle(&mut h, &|h| h.app.preview.error.is_some());
+    h.step(&json!({"click":{"handle":"dialog:use_mesh_mode"}})).unwrap();
+    h.frames(2);
+    assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::ImageRelief { mesh: true, .. }), "one click takes Mesh");
+    settle(&mut h, &|h| h.app.preview.active && h.app.preview.error.is_none());
+}
+
 #[test]
 fn escape_cancels_blend_dialogs_while_typing_without_applying() {
     for (command, field) in [("solid.fillet", "Radius"), ("solid.chamfer", "Distance")] {

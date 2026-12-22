@@ -74,6 +74,9 @@ const MIN_CHORD: f64 = 1e-3;
 /// millimetre more side for each two millimetres farther.
 const GRADE: f64 = 0.25;
 
+/// What a refusal of Spline mode ends with, by which the dialog knows to offer Mesh mode.
+pub const OR_MESH: &str = "(or choose Mesh mode)";
+
 /// Why a relief is not made.
 #[derive(Clone, Debug, PartialEq, thiserror::Error)]
 pub enum ReliefError {
@@ -106,7 +109,7 @@ pub enum ReliefError {
         base: f64,
     },
     /// Spline mode does not make this relief: why.
-    #[error("{0} (or choose Mesh mode)")]
+    #[error("{0} {OR_MESH}")]
     NotSpline(String),
     /// The image asks for more triangles than the relief may be raised with.
     #[error("the resolution is too fine for an image this large: choose a coarser resolution or a narrower image")]

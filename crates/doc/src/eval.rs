@@ -35255,7 +35255,8 @@ fn eval_feature_kind(
                 })
             };
             // Picks on faces of other bodies fail as picks the body has no face at: name the bodies.
-            let (nb, operands) = build().map_err(|e| shell_picks_on_several_bodies(st, i, &crate::plain(faces)).unwrap_or(e))?;
+            let (nb, operands) = build()
+                .map_err(|e| shell_picks_on_several_bodies(st, i, &crate::plain(faces)).unwrap_or_else(|| relief_shelled(doc, f, &mb.name, e)))?;
             // Certifying may join faces; their history stays over the same operands.
             let nb = Traced::step(nb.with_shell_certificate(f.id)?, &operands.iter().collect::<Vec<_>>());
             // The walls must read back as SMLib reads them for measuring and every step after
@@ -42028,6 +42029,20 @@ fn relief_refused(e: solidcraft_feature_image_relief::ReliefError) -> DocError {
     match e {
         solidcraft_feature_image_relief::ReliefError::Stopped(words) => DocError::Kernel(kernel::KernelError::Stopped(words)),
         e => DocError::Invalid(e.to_string()),
+    }
+}
+
+/// A shell's refusal `e` of body `body`, for a wall thicker than a face curves, with the way round it
+/// where an image relief before the shell `f` raised one of the body's faces: its slopes are the tight
+/// curves, and a body shelled first has a wall behind the relief whatever its shape.
+fn relief_shelled(doc: &Document, f: &Feature, body: &str, e: DocError) -> DocError {
+    let raised = |g: &Feature| !g.suppressed && matches!(&g.kind, FeatureKind::ImageRelief { body: on, mode, .. } if on == body && !mode.is_mesh());
+    let before = doc.features.iter().take_while(|g| g.id != f.id).any(raised);
+    match e {
+        DocError::Kernel(kernel::KernelError::WallFolds { .. }) if before => {
+            DocError::Invalid(format!("{e}. If that is on the image relief, shell the part before the relief instead"))
+        }
+        e => e,
     }
 }
 

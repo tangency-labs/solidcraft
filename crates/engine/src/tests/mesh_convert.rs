@@ -1926,6 +1926,7 @@ fn a_spline_relief_stays_a_solid_to_fillet_cut_and_shell() {
     // The slope up to 1 mm bends too sharply for a 1 mm wall, and the shell says which wall fits.
     let refused = s.execute("solid.shell", &json!({"faces": [[10, 10, 0]], "thickness": 1})).unwrap_err().to_string();
     assert!(refused.contains("the wall must be thinner than 0.3"), "{refused}");
+    assert!(refused.ends_with("shell the part before the relief instead"), "{refused}");
     // One of 0.3 open below: the section 20 x 20 with corners of 2, less 19.4 x 19.4 with corners of
     // 1.7. The raised top is as thick and only larger: by less than its sides, 1 mm up all round.
     run(&mut s, "solid.shell", json!({"faces": [[10, 10, 0]], "thickness": 0.3}));

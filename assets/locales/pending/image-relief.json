@@ -37,6 +37,7 @@
     "ui.image_relief.tones": "Tones",
     "ui.image_relief.tones_help": "Grays spreads the levels from black to white. Black and white cuts the image in two at the threshold.",
     "ui.image_relief.two_tones": "Black and white",
+    "ui.image_relief.use_mesh": "Make as Mesh",
     "ui.image_relief.white": "White level (%)",
     "ui.image_relief.wrap": "Wrap"
   },
@@ -86,6 +87,7 @@
     "ui.image_relief.tones": "الدرجات",
     "ui.image_relief.tones_help": "تدرجات الرمادي توزّع المستويات من الأسود إلى الأبيض. أبيض وأسود يقسم الصورة إلى قسمين عند العتبة.",
     "ui.image_relief.two_tones": "أبيض وأسود",
+    "ui.image_relief.use_mesh": "إنشاء كشبكة",
     "ui.image_relief.white": "مستوى الأبيض (%)",
     "ui.image_relief.wrap": "التفاف"
   },
@@ -127,6 +129,7 @@
     "ui.image_relief.tones": "Tonwerte",
     "ui.image_relief.tones_help": "Graustufen verteilt die Werte von Schwarz bis Weiß. Schwarzweiß teilt das Bild am Schwellenwert in zwei Stufen.",
     "ui.image_relief.two_tones": "Schwarzweiß",
+    "ui.image_relief.use_mesh": "Als Netz erzeugen",
     "ui.image_relief.white": "Weißwert (%)",
     "ui.image_relief.wrap": "Aufwickeln"
   },
@@ -168,6 +171,7 @@
     "ui.image_relief.tones": "Tons",
     "ui.image_relief.tones_help": "Gris répartit les niveaux du noir au blanc. Noir et blanc coupe l'image en deux au seuil.",
     "ui.image_relief.two_tones": "Noir et blanc",
+    "ui.image_relief.use_mesh": "Créer en maillage",
     "ui.image_relief.white": "Niveau de blanc (%)",
     "ui.image_relief.wrap": "Envelopper"
   },
@@ -209,6 +213,7 @@
     "ui.image_relief.tones": "גוונים",
     "ui.image_relief.tones_help": "גווני אפור פורס את הרמות משחור ללבן. שחור-לבן חותך את התמונה לשניים בסף.",
     "ui.image_relief.two_tones": "שחור-לבן",
+    "ui.image_relief.use_mesh": "צור כרשת",
     "ui.image_relief.white": "רמת לבן (%)",
     "ui.image_relief.wrap": "כריכה"
   },
@@ -250,6 +255,7 @@
     "ui.image_relief.tones": "階調",
     "ui.image_relief.tones_help": "「グレー」は黒から白までレベルを広げます。「白黒」はしきい値で画像を 2 つに分けます。",
     "ui.image_relief.two_tones": "白黒",
+    "ui.image_relief.use_mesh": "メッシュとして作成",
     "ui.image_relief.white": "白レベル (%)",
     "ui.image_relief.wrap": "巻き付け"
   },
@@ -291,6 +297,7 @@
     "ui.image_relief.tones": "톤",
     "ui.image_relief.tones_help": "회색조는 레벨을 검정에서 흰색까지 펼칩니다. 흑백은 임계값에서 이미지를 둘로 나눕니다.",
     "ui.image_relief.two_tones": "흑백",
+    "ui.image_relief.use_mesh": "메시로 만들기",
     "ui.image_relief.white": "흰색 레벨(%)",
     "ui.image_relief.wrap": "감싸기"
   },
@@ -332,6 +339,7 @@
     "ui.image_relief.tones": "Tông màu",
     "ui.image_relief.tones_help": "Thang xám trải các mức từ đen đến trắng. Đen trắng cắt ảnh làm hai tại ngưỡng.",
     "ui.image_relief.two_tones": "Đen trắng",
+    "ui.image_relief.use_mesh": "Tạo dạng lưới",
     "ui.image_relief.white": "Mức trắng (%)",
     "ui.image_relief.wrap": "Quấn"
   },
@@ -373,6 +381,7 @@
     "ui.image_relief.tones": "色调",
     "ui.image_relief.tones_help": "“灰度”将色阶从黑到白展开。“黑白”在阈值处将图像分为两部分。",
     "ui.image_relief.two_tones": "黑白",
+    "ui.image_relief.use_mesh": "创建为网格",
     "ui.image_relief.white": "白色色阶 (%)",
     "ui.image_relief.wrap": "缠绕"
   }
