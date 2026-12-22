@@ -7368,6 +7368,9 @@ mod tests {
                 "the offset distance must be at most 1000000 mm either way",
             ),
             ("solid.shell", json!({"faces": top, "thickness": 600000, "direction": "outside"}), opened),
+            // Past the general limit too: the opened shell's own limit is the one that applies.
+            ("solid.shell", json!({"faces": top, "thickness": 1000001, "direction": "outside"}), opened),
+            ("solid.shell", json!({"faces": top, "thickness": 3e6, "direction": "both"}), opened),
         ] {
             let e = s.execute(command, &params).expect_err(command).to_string();
             assert!(e.contains(want), "{command} {params}: {e}");

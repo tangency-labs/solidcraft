@@ -35342,6 +35342,13 @@ fn eval_feature_kind(
                         if !(t > 1e-6) {
                             return Err(DocError::Invalid("shell thickness must be positive".into()));
                         }
+                        // An opened face is pushed out by twice the wall and 1 mm, within the kernel's 1e6 mm. Checked before
+                        // the walls are offset, which would report the looser limit first.
+                        if !open.is_empty() && t > 499_999.5 {
+                            return Err(DocError::Invalid(
+                                "with a face opened, a shell's walls outward or to both sides can be at most 499999.5 mm thick".into(),
+                            ));
+                        }
                         let (out, inn) = if direction == "outside" { (t, 0.0) } else { (t / 2.0, t / 2.0) };
                         let samples = face_samples(&mb);
                         // Each pick's face found once, not again for every sample (#28161: up to
@@ -35358,12 +35365,6 @@ fn eval_feature_kind(
                         let cavity = if open.is_empty() {
                             cavity
                         } else {
-                            // The push is twice the wall and 1 mm, within the kernel's 1e6 mm.
-                            if t > 499_999.5 {
-                                return Err(DocError::Invalid(
-                                    "with a face opened, a shell's walls outward or to both sides can be at most 499999.5 mm thick".into(),
-                                ));
-                            }
                             Traced::step(kernel::offset_faces(&cavity.body, &open, 2.0 * t + 1.0)?, &[&cavity])
                         };
                         let cut = kernel::boolean(&outer.body, &cavity.body, BoolOp::Cut)?
