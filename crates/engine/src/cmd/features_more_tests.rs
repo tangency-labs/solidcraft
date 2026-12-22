@@ -10002,3 +10002,86 @@ fn a_shelled_half_sphere_saved_by_0_67_1_rebuilds_cleanly() {
     assert!((vols[0] - want_hollow).abs() < 1e-6 * want_hollow, "hollow: {} vs {want_hollow}", vols[0]);
     assert!((vols[1] - want_solid).abs() < 1e-6 * want_solid, "solid: {} vs {want_solid}", vols[1]);
 }
+
+/// A cap round trims the neighbouring cylinder, including the sliver beyond its end.
+#[cfg(feature = "solidcore")]
+#[test]
+fn fillet_cap_end_retains_analytic_wall_in_commands_and_step() {
+    let recipes = [
+        r#"[{"command": "sketch.create", "params": {"plane": "XY"}}, {"command": "sketch.line", "params": {"points": [[0, 0], [30, 0]]}}, {"command": "sketch.arc.center_point", "params": {"center": [38, 0], "start": [30, 0], "end": [34, -6.928203230275509], "clockwise": false}}, {"command": "sketch.line", "params": {"points": [[34, -6.928203230275509], [50, -6.928203230275509]]}}, {"command": "sketch.line", "params": {"points": [[50, -6.928203230275509], [50, 20]]}}, {"command": "sketch.line", "params": {"points": [[50, 20], [0, 20]]}}, {"command": "sketch.line", "params": {"points": [[0, 20], [0, 0]]}}, {"command": "sketch.finish", "params": {}}, {"command": "solid.extrude", "params": {"distance": 12}}, {"command": "solid.fillet", "params": {"edges": [[15, 0, 12]], "radius": 1}}]"#,
+        r#"[{"command": "sketch.create", "params": {"plane": "XY"}}, {"command": "sketch.line", "params": {"points": [[-20.0, -15.0], [20.0, -15.0], [20.0, 15.0], [-20.0, 15.0], [-20.0, -15.0]]}}, {"command": "sketch.circle.center", "params": {"center": [0.0, 15.0], "radius": 3}}, {"command": "sketch.finish", "params": {}}, {"command": "solid.extrude", "params": {"distance": 12, "profiles": [{"point": [-10.0, 0.0]}, {"point": [0.0, 14.0]}, {"point": [0.0, 16.0]}]}}, {"command": "solid.fillet", "params": {"edges": [[-11.0, 15.0, 12]], "radius": 1}}]"#,
+    ];
+    for (case, recipe) in recipes.iter().enumerate() {
+        for (radius, z) in [(1.0, 12.0), (1.0, 0.0), (0.3, 12.0)] {
+            let mut commands: Vec<Value> = serde_json::from_str(recipe).unwrap();
+            let last = commands.last_mut().unwrap();
+            last["params"]["radius"] = json!(radius);
+            last["params"]["edges"][0][2] = json!(z);
+            let mut s = Session::default();
+            for command in commands {
+                run(&mut s, command["command"].as_str().unwrap(), command["params"].clone());
+            }
+            let measured = run(&mut s, "inspect.measure", json!({}));
+            let body = &measured["bodies"][0];
+            assert_eq!(body["face_types"], json!({"cylinder": 2, "plane": 7}), "{body}");
+            assert_eq!(body["closed"], true);
+            let (area, length, wall_radius) = if case == 0 {
+                (1000.0 + 18.0 * 48.0_f64.sqrt() + 32.0 * (std::f64::consts::FRAC_PI_3 - 3.0_f64.sqrt() / 2.0), 38.0, 8.0)
+            } else {
+                (1200.0 + 4.5 * std::f64::consts::PI, 20.0, 3.0)
+            };
+            // Composite midpoint rule: each factor is monotone in opposite
+            // directions, so total variation of the product is at most
+            // 2*r*length. Error <= step*variation/2 < 0.002 mm³ here.
+            let n = 20_000;
+            let step = radius / f64::from(n);
+            let removed: f64 = (0..n)
+                .map(|i| {
+                    let t = (f64::from(i) + 0.5) * step;
+                    (length - (wall_radius * wall_radius - t * t).sqrt()) * (radius - (radius * radius - (t - radius) * (t - radius)).sqrt()) * step
+                })
+                .sum();
+            let expected = 12.0 * area - removed;
+            let actual = body["volume_mm3"].as_f64().unwrap();
+            assert!((actual - expected).abs() < 0.02, "{actual} vs {expected}");
+            let path = std::env::temp_dir().join(format!("solidcraft-31632-{}-{case}-{radius}-{z}.step", std::process::id()));
+            run(&mut s, "file.export_step", json!({"path": path.to_string_lossy()}));
+            let step = std::fs::read_to_string(&path).unwrap();
+            std::fs::remove_file(&path).unwrap();
+            assert_eq!(step.matches("CYLINDRICAL_SURFACE(").count(), 2);
+            assert!(!step.contains("B_SPLINE_SURFACE"));
+        }
+    }
+}
+
+/// #31632: `fillet-cap-end-arc-wall-0.69.0.sc` was saved by SolidCraft 0.69.0 from the issue's
+/// steps, with the arc wall coloured. 0.69.0 left that wall a spline. The rebuild on open makes it
+/// the radius 8 cylinder again: the shape is the same, so nothing is said, and the colour stays
+/// on the wall.
+#[cfg(feature = "solidcore")]
+#[test]
+fn an_arc_wall_beside_a_cap_round_saved_by_0_69_0_is_a_cylinder_again() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-cap-end-arc-wall-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved_volume = volume(&mut opened);
+    // The type of the one coloured face.
+    let coloured = |s: &mut Session| {
+        let colours = {
+            let state = s.model.state();
+            s.doc.face_colors(state.body("Body1").unwrap())
+        };
+        assert_eq!(colours.len(), 1, "one coloured face");
+        assert_eq!(colours[0].1.color, [204, 51, 0]);
+        let listed = run(s, "model.faces", json!({"body": "Body1"}));
+        let face = listed["faces"].as_array().unwrap().iter().find(|f| f["index"] == colours[0].0).unwrap();
+        face["surface_type"].as_str().unwrap().to_owned()
+    };
+    assert_ne!(coloured(&mut opened), "cylinder", "0.69.0 saved the wall as a spline");
+    let said = opened.settle_recheck(true);
+    assert!(said.is_empty(), "the shape is as it was saved: {said:?}");
+    assert_eq!(coloured(&mut opened), "cylinder");
+    let measured = run(&mut opened, "inspect.measure", json!({}));
+    assert_eq!(measured["bodies"][0]["face_types"], json!({"cylinder": 2, "plane": 7}), "{measured}");
+    assert!((volume(&mut opened) - saved_volume).abs() < 1e-6 * saved_volume, "{} saved, {} rebuilt", saved_volume, volume(&mut opened));
+}

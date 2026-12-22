@@ -1291,8 +1291,9 @@ const END_PATCH_SAMPLES: usize = 8;
 /// surface `analytic`, over its own domain, holds every point of the boundary (sampled) within
 /// `tol`, the corner's 3D tolerance, the patch lies on the face itself and is built on that
 /// analytic, which takes the patch's edges' 3D curves as the copy does. A patch past the face
-/// (on its continuation) keeps the copy: widened over it, the analytic would make the patch a
-/// piece of the face's own surface beyond the face, which the merge after it does not settle.
+/// (on its continuation) keeps the copy unless it is a certified continuation of the face's
+/// own cylinder. That cylinder is opened to a full turn, its seam opposite the face, before
+/// the boundary checks and the trim construction.
 /// Anything else is `copy` as it came.
 ///
 /// # Errors
@@ -1316,8 +1317,9 @@ fn end_patch_surface(
 }
 
 /// The face's analytic `analytic`, a copy of it free of the face, where its own domain holds
-/// every sampled point of `boundary` within `tol`, each also within `tol` of `copy`; `None`
-/// where a point is not held ([`end_patch_surface`]).
+/// every sampled point of `boundary` within `tol`, each also within `tol` of `copy`; a
+/// certified cylinder continuation may use a full angular turn. `None` where a point is
+/// not held ([`end_patch_surface`]).
 ///
 /// # Errors
 ///
@@ -1329,7 +1331,32 @@ fn analytic_holding_patch(
     boundary: &[Curve],
     tol: f64,
 ) -> Result<Option<Surface>> {
-    let analytic = analytic.copy_and_add_analytics(k)?;
+    let mut analytic = analytic.copy_and_add_analytics(k)?;
+    // The continued net may have different parameters, but must still be a
+    // certified piece of the face's own cylinder before its domain is widened.
+    match (analytic.kind(), copy.kind()) {
+        (SurfaceKind::Cone(c), SurfaceKind::BSpline(net)) if c.is_cylinder() => {
+            let Some(support) = AnalyticSupport::of(&analytic) else {
+                return Ok(None);
+            };
+            if net.recognised_analytic(k)?.is_none()
+                || !crate::surface::implicit::lies_on(net, &support.implicit())?
+            {
+                return Ok(None);
+            }
+            let own = analytic.step_uv_domain();
+            let u = own.u_interval();
+            let v = own.v_interval();
+            // The seam goes opposite the middle of the face, so that neither the face nor the
+            // patch beside its end crosses it once the two are one face again.
+            let start = 0.5 * (u.min() + u.max()) - 180.0;
+            if u.max() - u.min() < 360.0 {
+                let domain = Extent2d::from_bounds(start, v.min(), start + 360.0, v.max());
+                analytic.adjust_step_uv_domain(k, &domain)?;
+            }
+        }
+        _ => {}
+    }
     let domain = copy.natural_uv_domain_with_nurb(k)?;
     let own = analytic.natural_uv_domain_with_nurb(k)?;
     let opts = DropPointOptions::default();

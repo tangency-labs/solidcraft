@@ -1219,7 +1219,6 @@ mod tests {
         use crate::curve::curve::Curve;
         use crate::primitive::api_curves::{create_arc, create_line_segment};
         use crate::query::api_queries::edge_closest_point;
-        use crate::surface::implicit::{off_surface_bound, Implicit};
         use crate::surface::surface::SurfaceKind;
         use crate::sweep::api_brep::create_taper_extrude;
 
@@ -1274,36 +1273,6 @@ mod tests {
                         assert!((frame.z_axis().z.abs() - 1.0).abs() < 1e-9);
                     }
                 }
-                SurfaceKind::BSpline(net) => {
-                    // A rational net need not carry an analytic label. Prove the
-                    // whole surface, not sampled points, lies on one of the two
-                    // cylinders derived from the profile and the round's supports. The wall's
-                    // net is continued past its ends, which adds rounding (about 4e-12), so
-                    // the proved distance is held to 1e-9, as the radii below are.
-                    let wall = Implicit::Cone {
-                        origin: Vec3::new(38.0, 0.0, 0.0),
-                        axis: Vec3::new(0.0, 0.0, 1.0),
-                        radius: 8.0,
-                        tan_angle: 0.0,
-                    };
-                    let round = Implicit::Cone {
-                        origin: Vec3::new(0.0, 1.0, 11.0),
-                        axis: Vec3::new(1.0, 0.0, 0.0),
-                        radius: 1.0,
-                        tan_angle: 0.0,
-                    };
-                    let on = |form: &Implicit| {
-                        off_surface_bound(net, form, net)
-                            .unwrap()
-                            .is_some_and(|off| off < 1e-9)
-                    };
-                    if on(&wall) {
-                        radii.push(8.0);
-                    } else {
-                        assert!(on(&round), "unexpected fillet surface");
-                        radii.push(1.0);
-                    }
-                }
                 other => panic!("unexpected fillet face: {other:?}"),
             }
         }
@@ -1326,6 +1295,9 @@ mod tests {
         // sum is -30 h + 16 h + 50 (20 + h) + 1000 = 2000 + 36 h.
         let polygon = 1000.0 + 18.0 * h;
         let segment = 32.0 * (std::f64::consts::FRAC_PI_3 - 3.0_f64.sqrt() / 2.0);
+        // Both factors are monotone, in opposite directions. Their product has
+        // total variation < 2*(8-sqrt(63)); midpoint error <= variation/(2*n)
+        // is below 4e-6 mm³, well inside the volume assertion's bound.
         let n = 20_000_i32;
         let sliver: f64 = (0..n)
             .map(|i| {

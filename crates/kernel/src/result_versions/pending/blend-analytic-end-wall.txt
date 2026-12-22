@@ -1,1 +1,1 @@
-blend: Fillet ends continue analytic end walls as themselves rather than mirroring their spline boundary spans.
+blend: Fillet ends continue analytic end walls as themselves, retaining certified cylindrical walls also when the round runs past an end (#31632).
