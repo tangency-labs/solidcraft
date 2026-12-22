@@ -781,13 +781,15 @@ pub fn radial_sector_classify_at_edge(
 }
 
 /// A point of an edge the sector classifications read at, with where the classified edge
-/// passes it: the parameters on both edges and the sum of their tolerances.
+/// passes it: the parameters on both edges, the sum of their tolerances and the distance within
+/// which two places on them are one.
 #[derive(Clone, Copy)]
 struct EdgePoint {
     start_point: Point3,
     this_param: f64,
     other_param: f64,
     tolerance: f64,
+    reach: f64,
 }
 
 /// The point of `edge` at `normalized_param` of its interval and its parameter on the edge of
@@ -827,6 +829,12 @@ fn edge_point(
         .as_ref()
         .ok_or_else(|| SolidError::query(OP_RADIAL, QueryFailure::EdgeWithoutCurve))?;
     let tolerance = other.tolerance + this.tolerance;
+    let size = start_point
+        .x
+        .abs()
+        .max(start_point.y.abs())
+        .max(start_point.z.abs());
+    let reach = crate::geom::tol::coincidence_reach_3d(k, this.tolerance, other.tolerance, size);
 
     // get the corresponding classify edge parameter value
     // 1. when the curves are the same - reuse param value
@@ -863,6 +871,7 @@ fn edge_point(
         this_param,
         other_param,
         tolerance,
+        reach,
     })
 }
 
@@ -913,6 +922,7 @@ pub fn lamina_side_classify_at_edge(
         this_param,
         other_param,
         tolerance,
+        reach,
     } = edge_point(
         k,
         brep,
@@ -961,6 +971,7 @@ pub fn lamina_side_classify_at_edge(
             this_param: other_param,
             other_param: this_param,
             tolerance,
+            reach,
         };
         let sector = sector_classify(
             k,
@@ -1034,20 +1045,21 @@ fn parting_step(last: (f64, f64), this: (f64, f64), tolerance: f64) -> Option<f6
     }
 }
 
-/// Whether the side of a sector face that the classified face is on is read from their step
-/// points, `gap` apart, not from their binormals, `angle` apart ([`sector_classify`], not
-/// upstream): the two leave the edge close together, and their points are apart by more than
-/// their rounding, 16 units in the last place of `size`, the largest coordinate there, over
-/// [`EFF_ZERO`].
+/// Whether the side of a sector face that the classified face is on is read from how their steps
+/// have parted, by `gap`, not from their binormals, `angle` apart ([`sector_classify`], not
+/// upstream): the two leave the edge close together, and the steps have parted by more than
+/// `reach`, within which two places on them are one
+/// ([`coincidence_reach_3d`](crate::geom::tol::coincidence_reach_3d), the points' rounding
+/// included).
 ///
 /// Two faces that cross again run parallel where they are farthest apart, and turn back towards
 /// each other past it. There their binormals show no side, then the wrong one, while the points
 /// are still on the side the faces parted to. A ball of radius 40 dipped 2e-5 into a plane is
 /// the tolerance itself below it at its lowest point, so [`parting_step`] aims there: the
 /// binormals are 1e-7 rad apart or less and their side is rounding, where the points are 2e-5
-/// apart, far above theirs (7e-10 at 200,000 from the origin; solidcraft#29915).
-fn side_by_points(angle: f64, gap: f64, size: f64) -> bool {
-    angle < SECTOR_CLEAR_ANGLE && gap > EFF_ZERO + 16.0 * f64::EPSILON * size
+/// apart (solidcraft#29915).
+fn side_by_points(angle: f64, gap: f64, reach: f64) -> bool {
+    angle < SECTOR_CLEAR_ANGLE && gap > reach
 }
 
 /// The body of [`radial_sector_classify_between`] (`step` set) and
@@ -1072,6 +1084,7 @@ fn sector_classify(
         this_param,
         other_param,
         tolerance,
+        reach,
     } = point;
 
     // locals for geometric classification
@@ -1108,6 +1121,8 @@ fn sector_classify(
     let mut s1 = StepOffVectors::default();
     let mut s2 = StepOffVectors::default();
     let mut s3 = StepOffVectors::default();
+    // Where the three faces' steps start, the points of the first round, which steps by 0.
+    let mut feet = [Point3::UNDEF; 3];
 
     // A sector face that a step has left while the classified face, tangent to the sector's
     // other face on another surface, is still followed: its last step is kept (not upstream).
@@ -1275,6 +1290,10 @@ fn sector_classify(
             }));
         }
 
+        if count == 0 {
+            feet = [s1.point, s2.point, s3.point];
+        }
+
         // distances between the stepOff points
         let diff2 = s1.point.distance(s3.point);
         let diff3 = s2.point.distance(s3.point);
@@ -1284,17 +1303,19 @@ fn sector_classify(
         inside = if lamina_edge {
             true
         } else {
-            let beside = if diff2 <= diff3 { s1 } else { s2 };
+            // Each step from its own face's edge, square to the edge as `bin3`: the classified
+            // edge may lie up to the tolerance off this one, and that offset is no side.
+            let square = |v: Vec3| s1.tangent.cross(v).cross(s1.tangent);
+            let [to1, to2, to3] = [
+                square(s1.point - feet[0]),
+                square(s2.point - feet[1]),
+                square(s3.point - feet[2]),
+            ];
+            let (gap2, gap3) = ((to3 - to1).length(), (to3 - to2).length());
+            let (beside, gap) = if gap2 <= gap3 { (s1, gap2) } else { (s2, gap3) };
             let angle = beside.binormal.angle_between(bin3);
-            let size = start_point
-                .x
-                .abs()
-                .max(start_point.y.abs())
-                .max(start_point.z.abs());
-            if angle.is_ok_and(|angle| side_by_points(angle, min_dist, size)) {
-                // the directions from the edge to the step points, square to the edge as `bin3`
-                let to = |p: Point3| s1.tangent.cross(p - start_point).cross(s1.tangent);
-                to(s3.point).is_inside_sector(to(s1.point), norm1, to(s2.point))
+            if angle.is_ok_and(|angle| side_by_points(angle, gap, reach)) {
+                to3.is_inside_sector(to1, norm1, to2)
             } else {
                 bin3.is_inside_sector(s1.binormal, norm1, s2.binormal)
             }
@@ -2022,17 +2043,15 @@ mod tests {
         let angle = |s: f64| (a - s).abs() / r;
         let gap = |s: f64| s * (2.0 * a - s) / (2.0 * r);
         assert!((gap(a) - d).abs() < 1e-11);
+        // two places within 1e-5 of each other are one
         for s in [0.02916, a, 1.1 * a, 1.5 * a] {
-            assert!(side_by_points(angle(s), gap(s), 2e5), "{s}");
+            assert!(side_by_points(angle(s), gap(s), 1e-5), "{s}");
         }
-        // at the edge, or on one surface, the points are together and show nothing
-        assert!(!side_by_points(angle(0.0), 0.0, 0.0));
-        assert!(!side_by_points(0.0, 1e-13, 0.0));
-        // a gap of a few roundings of a far point shows nothing there, and a side at the origin
-        assert!(!side_by_points(0.0, 3e-10, 2e5));
-        assert!(side_by_points(0.0, 3e-10, 0.0));
+        // at the edge, and where the two are still one place, the points show no side
+        assert!(!side_by_points(angle(0.0), 0.0, 1e-5));
+        assert!(gap(0.2 * a) < 1e-5 && !side_by_points(angle(0.2 * a), gap(0.2 * a), 1e-5));
         // faces well apart in direction keep their binormals' reading
-        assert!(!side_by_points(0.5, 1e-3, 0.0));
+        assert!(!side_by_points(0.5, 1e-3, 1e-5));
     }
 
     #[test]
