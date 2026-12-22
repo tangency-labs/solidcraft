@@ -4264,7 +4264,14 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         access: &mut impl BrepCreationAccess<O>,
         failed: SolidError,
     ) -> Result<()> {
-        if failed.is_unported_or_cancelled() || self.error.code == FilletErrorType::NoRoom as i32 {
+        // An unsized, unexplained NoRoom from the build must not hide the
+        // geometric end-run limit (#14639). Keep a refusal that already names
+        // its cause; otherwise let the recorded rail event explain the failure.
+        if failed.is_unported_or_cancelled()
+            || (self.error.code == FilletErrorType::NoRoom as i32
+                && self.error.no_room.is_some()
+                && self.fit_radius > 0.0)
+        {
             return Err(failed);
         }
         let mut index = 0;

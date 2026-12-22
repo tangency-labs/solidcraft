@@ -39,6 +39,83 @@ use solidcore_record::brep::Surface as RecordSurface;
 
 const LENGTH: f64 = 10.0;
 
+/// #14639: a round at the foot of a hexagonal stem must name the
+/// collar's limiting underside, rather than return an unexplained `NoRoom`.
+#[test]
+fn a_hexagon_under_a_collar_names_its_contact_rail_limit() {
+    use solidcore_ops::prism::extrude_planar_regions;
+    use solidcore_record::{Loop2, Plane, Region2, Vec2};
+
+    fixes();
+    // The reported midpoint determines circumradius 12.7 (22 across flats is rounded).
+    let points: Vec<_> = (0..6)
+        .map(|i| {
+            let angle = PI / 2.0 + f64::from(i) * PI / 3.0;
+            Vec2::new(12.7 * det::cos(angle), 12.7 * det::sin(angle))
+        })
+        .collect();
+    // On the underside the contact rail is offset r from the flat.
+    // Its ends have coordinates (a+r, +/-b), a=R cos(30), b=R/2.
+    // They reach the collar circle when (a+r)^2+b^2=C^2.
+    let a = 12.7 * det::cos(PI / 6.0);
+    let b = 12.7 / 2.0;
+    let limit = (12.75_f64.powi(2) - b * b).sqrt() - a;
+    // sqrt(C^2 - (R/2)^2) - R sqrt(3)/2 = 0.05769734080583 mm.
+    // The previous decimal was an arithmetic transcription error, not a different bound.
+    assert!((limit - 0.05769734080583).abs() < 1e-12);
+    for radius in [0.04, 0.0576, 0.06, 0.1, 0.3, 0.5, 2.0] {
+        let stem = extrude_planar_regions(
+            &Plane::XY,
+            &[Region2 {
+                outer: Loop2::polygon(&points),
+                holes: vec![],
+            }],
+            0.0,
+            15.0,
+        )
+        .unwrap();
+        let collar = make_cylinder([0.0, 0.0, 15.0], 12.75, 5.0).unwrap();
+        let body = boolean(stem, collar, BooleanOp::Union).unwrap().unwrap();
+        let edge = edge_at(&body, [-5.499261314031184, 9.525, 15.0]);
+        let result = blend(
+            &body,
+            Blend::Round,
+            &[edge],
+            &[radius],
+            &[],
+            Corners::Filled,
+        );
+        if radius < limit {
+            result.unwrap();
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "R{radius}: {report}");
+        } else {
+            let error = result.unwrap_err();
+            // A refused operation leaves the closed input unchanged: hexagon
+            // area = 3 R^2 cos(30), plus a disjoint-height circular collar.
+            let expected = 3.0 * 12.7 * a * 15.0 + PI * 12.75 * 12.75 * 5.0;
+            assert!((body.volume(1e-9).unwrap() - expected).abs() < 1e-5);
+            assert!(body.check(CheckLevel::All).unwrap().is_valid());
+            assert!(
+                matches!(
+                    error,
+                    Error::TooLarge {
+                        why: Some(RoomReason::RailLeavesFace),
+                        ..
+                    }
+                ),
+                "R{radius}: {error:?}"
+            );
+            if let Error::TooLarge {
+                below: Some(below), ..
+            } = error
+            {
+                assert!((below - limit).abs() < 1e-8, "{below} != {limit}");
+            }
+        }
+    }
+}
+
 /// SolidCraft's fix set (`solidcraft_fixes.rs`, the set SolidCraft runs).
 fn fixes() {
     session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
