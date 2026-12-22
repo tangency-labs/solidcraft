@@ -3054,8 +3054,8 @@ impl<'a> Lookup<'a> {
             Status::Unmeasurable(format!("edge `{name}`'s outermost point is found along a dimension's direction, and this one has none"))
         })?;
         // The side is the one it was picked on, however its view is turned since (#36404).
-        if let Some(picked) = point.extreme_along.map(Vec3::from) {
-            let same_way = along.dot(picked);
+        if let Some(picked) = point.extreme_along {
+            let same_way = solidcraft_kernel::direction_cosine(along.into(), picked).unwrap_or(0.0);
             if same_way.abs() <= 1e-6 {
                 return Err(Status::Unmeasurable(format!(
                     "edge `{name}`'s outermost point was picked along a direction square to the one measured now: neither side of its circle is that point"
