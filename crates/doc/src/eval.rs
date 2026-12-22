@@ -41943,6 +41943,7 @@ mod blend_failing_edge_diagnostic_tests {
                     targets: Vec::new(),
                     target_features: Vec::new(),
                     rails_leaning: false,
+                    measured_spacing: true,
                 },
                 Some("LoftTest"),
             )
