@@ -9467,6 +9467,38 @@ pub fn fillet_variable_chain_from_section(
     radii: &[f64],
     section: RoundSection,
 ) -> Result<()> {
+    variable_chain(body, edges, start, (degree, knots, radii), &|law| {
+        Ok(law.with_section(section))
+    })
+}
+
+/// [`fillet_variable_chain_from`] with a law read off the chain, a hold line's
+/// ([`hold_line_radii`]): each radius belongs to the edges' own parameter, and past the chain's
+/// ends the law runs on straight ([`FilletLaw::measured_along_its_edge`]).
+///
+/// # Errors
+/// As [`fillet_variable_chain_from`].
+pub fn fillet_measured_chain_from(
+    body: &Body,
+    edges: &[usize],
+    start: [f64; 3],
+    degree: usize,
+    knots: &[f64],
+    radii: &[f64],
+) -> Result<()> {
+    variable_chain(body, edges, start, (degree, knots, radii), &|law| {
+        law.measured_along_its_edge()
+    })
+}
+
+/// The round of [`fillet_variable_chain_from`], each edge's law as `with` makes it.
+fn variable_chain(
+    body: &Body,
+    edges: &[usize],
+    start: [f64; 3],
+    (degree, knots, radii): (usize, &[f64], &[f64]),
+    with: &dyn Fn(FilletLaw) -> solidcore::Result<FilletLaw>,
+) -> Result<()> {
     let contract = Contract::Closed;
     if !law_ok(degree, knots, radii) || edges.is_empty() {
         return Err(Error::Argument);
@@ -9502,8 +9534,8 @@ pub fn fillet_variable_chain_from_section(
             };
             let laws = laws
                 .into_iter()
-                .map(|law| law.with_section(section))
-                .collect();
+                .map(with)
+                .collect::<solidcore::Result<Vec<_>>>()?;
             let expect = blend_expect(k, b, contract)?;
             let (r0, r1) = (
                 radii.first().copied().unwrap_or(0.0),

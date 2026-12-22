@@ -85,7 +85,11 @@ pub fn fillet_variable_spline_chain(body: &Body, edges: &[Vec3], start: Vec3, sp
     let checked = || crate::checks::fillet_variable_chain(edges, start, spline);
     body.require_brep("fillet")?;
     checked()?;
-    let made = crate::blend_smlib::fillet_variable_chain(body, edges, start, spline)?;
+    checked_chain(crate::blend_smlib::fillet_variable_chain(body, edges, start, spline)?)
+}
+
+/// A round along a chain, passed on where its body checks.
+fn checked_chain(made: Body) -> Result<Body> {
     // SMLib can build a law that varies along a chain through a curved edge with its round's
     // edges off its surfaces; refused here, so a caller can round the picked edge alone instead
     // GATE: kept only on a check that ran; one SMLib's check does not run on is refused (gate)
@@ -93,6 +97,17 @@ pub fn fillet_variable_spline_chain(body: &Body, edges: &[Vec3], start: Vec3, sp
         return Err(KernelError::Failed(format!("SMLib's check refuses the round along the chain: {failure}")));
     }
     Ok(made)
+}
+
+/// The seam at `edges` rounded with the rolling ball whose contact with one of its faces follows
+/// the hold line `hold`: the law of [`hold_line_law`], which it is built with as read off the seam
+/// (at the seam's own parameter, and straight on past its ends).
+pub fn fillet_hold_line(body: &Body, edges: &[Vec3], hold: &[Vec3], first: usize, at: Vec3) -> Result<Body> {
+    let _span = solidcraft_profile::span("kernel", "fillet_hold_line");
+    let law = hold_line_law(body, edges, hold, first, at)?;
+    let start = hold.first().copied().unwrap_or(at);
+    crate::checks::fillet_variable_chain(edges, start, &law)?;
+    checked_chain(crate::blend_smlib::fillet_measured_chain(body, edges, start, &law)?)
 }
 
 /// How close the round of a hold line keeps to it (mm), or [`HOLD_SHARE`] of the line's length
@@ -103,14 +118,14 @@ const HOLD_SHARE: f64 = 1e-5;
 /// The radius along the edges at `edges` (one tangent chain between the same two faces of the
 /// sewn body `body`), 0 at the chain's end nearest the first point of `hold`, of the rolling ball
 /// whose contact with one of the faces follows the hold line `hold` (points on or near that face,
-/// from one end of the chain to the other): the law [`fillet_variable_spline_chain`] rounds with.
+/// from one end of the chain to the other): the law [`fillet_hold_line`] rounds with.
 /// The face is the one sewn from body `first` of the stitch that made `body` (0 or 1); where its
 /// history does not say, the one nearest `at`. The law keeps the round within 0.001 mm of the line
 /// (a hundred-thousandth of the line's length where that is more), smooth where it can and
 /// straight between points where the line has corners. A hold line no law follows (it touches
 /// the other face, turns back along the chain, stops short of an end, or bends too often) is
 /// refused with why, and so is one wholly past the seam, on the part of its surface cut away.
-pub fn hold_line_law(body: &Body, edges: &[Vec3], hold: &[Vec3], first: usize, at: Vec3) -> Result<RadiusSpline> {
+fn hold_line_law(body: &Body, edges: &[Vec3], hold: &[Vec3], first: usize, at: Vec3) -> Result<RadiusSpline> {
     let _span = solidcraft_profile::span("kernel", "hold_line_law");
     body.require_brep("fillet")?;
     let start = *hold.first().ok_or_else(|| KernelError::Invalid("a hold line needs its points".into()))?;

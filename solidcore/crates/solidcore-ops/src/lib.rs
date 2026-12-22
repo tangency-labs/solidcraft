@@ -198,6 +198,7 @@ pub use blend::edges_kept;
 pub use blend::edges_share_wedge;
 pub use blend::fill_past_rim;
 pub use blend::fill_past_rim_ordered;
+pub use blend::fillet_measured_chain_from;
 pub use blend::fillet_variable;
 pub use blend::fillet_variable_chain_from;
 pub use blend::fillet_variable_chain_from_section;
