@@ -1945,6 +1945,68 @@ fn a_detail_boundary_switches_shape_keeping_its_centre_and_size() {
     assert_eq!(wide.switched(), DetailBoundary::Circle { centre: [5.0, 2.0], radius: 5.0 });
 }
 
+/// A section flipped to look the other way keeps its details round the same model point (#32740),
+/// whichever way its line runs, and so do the details of a view projected from it across a level or
+/// upright line (across a slanted one that view looks another way); a second flip gives back the
+/// regions. A line only moved, or turned another way, leaves them on its plane.
+#[test]
+fn a_flipped_section_keeps_its_details_round_the_same_model_point() {
+    let regions = [DetailBoundary::Circle { centre: [12.0, 4.0], radius: 3.0 }, DetailBoundary::Rectangle { min: [5.0, -2.0], max: [15.0, 8.0] }];
+    let middle = |region: DetailBoundary| match region {
+        DetailBoundary::Circle { centre, .. } => Vec2::from(centre),
+        DetailBoundary::Rectangle { min, max } => (Vec2::from(min) + Vec2::from(max)) * 0.5,
+    };
+    let size = |region: DetailBoundary| match region {
+        DetailBoundary::Circle { radius, .. } => Vec2::new(radius, radius) * 2.0,
+        DetailBoundary::Rectangle { min, max } => Vec2::from(max) - Vec2::from(min),
+    };
+    let line = |a: [f64; 2], b: [f64; 2]| CuttingLine::new(SectionKind::Full, vec![a.into(), b.into()], ArrowSide::Right).unwrap();
+    for (a, b) in [([-30.0, 5.0], [30.0, 5.0]), ([7.0, -30.0], [7.0, 30.0]), ([-30.0, -10.0], [30.0, 25.0])] {
+        let (mut d, mut id_source, front) = front();
+        let kind = ViewKind::Section { parent: front, line: line(a, b) };
+        let cut = add(&mut d, &mut id_source, kind, ViewPlace::At([320.0, 60.0]), ViewOverrides::default());
+        let side = add(&mut d, &mut id_source, projected(cut, ProjectedSide::Above), ViewPlace::At([320.0, 160.0]), ViewOverrides::default());
+        let mut details = Vec::new();
+        let slanted = a[0] != b[0] && a[1] != b[1];
+        for parent in [cut, side].into_iter().take(if slanted { 1 } else { 2 }) {
+            for boundary in regions {
+                let kind = ViewKind::Detail { parent, boundary, border: false };
+                details.push((parent, add(&mut d, &mut id_source, kind, ViewPlace::At([60.0, 60.0]), scaled("2:1"))));
+            }
+        }
+        let cut_along = |d: &mut Drawing, to: CuttingLine| {
+            d.keeping_details(cut, |d| -> Result<()> {
+                let ViewKind::Section { line, .. } = &mut view_mut(d, cut).kind else { panic!("a section") };
+                *line = to;
+                Ok(())
+            })
+            .unwrap();
+        };
+        let region = |d: &Drawing, id: u64| match d.view(id).unwrap().kind {
+            ViewKind::Detail { boundary, .. } => boundary,
+            _ => panic!("a detail"),
+        };
+        let shown = |d: &Drawing| -> Vec<(Vec3, Vec2)> {
+            let point = |parent: u64, id: u64| d.resolve_view(parent).unwrap().basis.to_world(middle(region(d, id)));
+            details.iter().map(|(parent, id)| (point(*parent, *id), size(region(d, *id)))).collect()
+        };
+        let same = |a: &[(Vec3, Vec2)], b: &[(Vec3, Vec2)]| a.iter().zip(b).all(|(a, b)| (a.0 - b.0).len() < 1e-9 && (a.1 - b.1).len() < 1e-9);
+        let regions_of = |d: &Drawing| details.iter().map(|(_, id)| region(d, *id)).collect::<Vec<_>>();
+        let (first, saved) = (shown(&d), regions_of(&d));
+        cut_along(&mut d, line(a, b).flipped().unwrap());
+        assert!(same(&shown(&d), &first), "{a:?} to {b:?}: round the same model points: {:?}", shown(&d));
+        assert_ne!(regions_of(&d), saved, "{a:?} to {b:?}: on the other side of their planes");
+        cut_along(&mut d, line(a, b));
+        assert!(same(&shown(&d), &first), "{a:?} to {b:?}: flipped back");
+        let turned = line([-30.0, 0.0], [0.0, 30.0]);
+        for to in [line([a[0] + 1.0, a[1] + 2.0], [b[0] + 1.0, b[1] + 2.0]), turned] {
+            let before = regions_of(&d);
+            cut_along(&mut d, to);
+            assert_eq!(regions_of(&d), before, "{a:?} to {b:?}: a line moved or turned leaves its details' regions");
+        }
+    }
+}
+
 fn parallel_breaks() -> ViewBreaks {
     ViewBreaks { line_angle: -std::f64::consts::FRAC_PI_2, shortening_axis: [1.0, 0.0], bands: vec![Band { start: 40.0, end: 80.0, gap_mm: 6.0 }] }
 }

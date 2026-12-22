@@ -42,6 +42,7 @@ use std::sync::Arc;
 
 use cad_values::{Plane, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
+use solidcraft_geom::PlaneGeom;
 use solidcraft_geom::cell::{Projection, check_label};
 use solidcraft_geom::drawing_break::{Band, BreakMap, MAX_BREAKS};
 use solidcraft_geom::drawing_detail::Boundary;
@@ -51,7 +52,7 @@ use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::paper::line::LineGroup;
 use solidcraft_render::VisualStyle;
 
-use super::cutting_line::CuttingLine;
+use super::cutting_line::{CuttingLine, PARALLEL};
 use super::dimension::{DimensionKind, ModelEdge, check_edge};
 use super::fold::{Axonometry, auxiliary_basis, looking_basis, pictorial_basis};
 use super::{Drawing, add_by_id, in_id_order, require};
@@ -699,6 +700,20 @@ impl DetailBoundary {
         }
     }
 
+    /// The region round the same model point once the view it is drawn on, seen on `was`, is seen on
+    /// `now`: its centre goes with the model and its size stays.
+    fn carried(self, was: &Plane, now: &Plane) -> DetailBoundary {
+        let to = |x: f64, y: f64| now.to_local(was.to_world(Vec2::new(x, y)));
+        match self {
+            DetailBoundary::Circle { centre: [x, y], radius } => DetailBoundary::Circle { centre: to(x, y).into(), radius },
+            DetailBoundary::Rectangle { min, max } => {
+                let centre = to((min[0] + max[0]) * 0.5, (min[1] + max[1]) * 0.5);
+                let half = Vec2::new(max[0] - min[0], max[1] - min[1]) * 0.5;
+                DetailBoundary::Rectangle { min: (centre - half).into(), max: (centre + half).into() }
+            }
+        }
+    }
+
     /// The region as geometry, refused when it isn't one ([`Boundary`]'s rules).
     pub fn geometry(&self) -> Result<Boundary> {
         let made = match *self {
@@ -707,6 +722,13 @@ impl DetailBoundary {
         };
         made.map_err(|e| DocError::Invalid(format!("a detail view's boundary: {e}")))
     }
+}
+
+/// Whether a view seen on `now` shows the plane it showed on `was` turned round: from behind, or
+/// upside down. A view that looks another way shows other things, and one that only moved is as it was.
+fn turned_round(was: &Plane, now: &Plane) -> bool {
+    let along = 1.0 - PARALLEL;
+    was.normal().dot(now.normal()).abs() >= along && (was.x.dot(now.x) < along || was.y.dot(now.y) < along)
 }
 
 fn is_zero(v: &f64) -> bool {
@@ -894,6 +916,32 @@ impl Drawing {
             }
         }
         all
+    }
+
+    /// Makes `change`, an edit of view `id`, and keeps each detail made from it, directly or through
+    /// other views, round the same model point when the edit turns the view it details round
+    /// ([`turned_round`]): a section flipped to look the other way (#32740), a front view made the back
+    /// view. Its region is saved on that view's plane, so left as it was it would show another part.
+    ///
+    /// # Errors
+    ///
+    /// Only `change`'s own.
+    pub fn keeping_details<T, E>(&mut self, id: u64, change: impl FnOnce(&mut Drawing) -> std::result::Result<T, E>) -> std::result::Result<T, E> {
+        let plane = |d: &Drawing, detail: u64| match d.view(detail)?.kind {
+            ViewKind::Detail { parent, .. } => Some(d.resolve_view(parent).ok()?.basis),
+            _ => None,
+        };
+        let below = self.with_projected(&BTreeSet::from([id]));
+        let before: Vec<(u64, Plane)> = below.into_iter().filter_map(|view| Some((view, plane(self, view)?))).collect();
+        let made = change(self)?;
+        for (detail, was) in before {
+            let Some(now) = plane(self, detail).filter(|now| turned_round(&was, now)) else { continue };
+            let view = self.view_index(detail).and_then(|at| self.views.get_mut(at)).map(Arc::make_mut);
+            if let Some(ViewKind::Detail { boundary, .. }) = view.map(|view| &mut view.kind) {
+                *boundary = boundary.carried(&was, &now);
+            }
+        }
+        Ok(made)
     }
 
     /// Where view `id` is in [`Drawing::views`].
