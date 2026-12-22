@@ -52,7 +52,13 @@ pub(super) fn read(bytes: &[u8], file: &str) -> Result<(GltfImport, bool), Strin
         [only] if !only.name.trim().is_empty() => only.name.clone(),
         _ => read.stem,
     };
-    let feature = MeshFeature { name: feature_name, body_names: read.meshes.iter().map(|m| m.name.clone()).collect(), kind, warnings: read.warnings };
+    let feature = MeshFeature {
+        name: feature_name,
+        body_names: read.meshes.iter().map(|m| m.name.clone()).collect(),
+        kind,
+        warnings: read.warnings,
+        looks: Vec::new(),
+    };
     Ok((GltfImport { feature, plan, looks: read.looks }, read.y_up))
 }
 
