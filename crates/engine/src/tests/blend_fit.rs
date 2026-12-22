@@ -1506,6 +1506,52 @@ fn a_feature_on_a_cavity_beside_a_round_saved_by_0_69_0_stays_and_finds_its_face
     }
 }
 
+/// A 7.2 x 20 x 20 block with a closed cavity 3.2 x 16 x 8 in it, 2 in from the block's top and its
+/// x = 7.2 face, the edge between them rounded 7 with fit taper, and then nothing or a feature on
+/// the cavity's own faces, as in the test above. SolidCraft 0.69.0 saved the four.
+///
+/// A round of 7 reaches the cavity (from `2 √2 / (√2 - 1)` = 6.828 on), and a taper leaves a tenth
+/// of each face it runs on, so the round comes down to `0.9 · 7.2` = 6.48 all along: clear of the
+/// cavity, taking `(1 - π/4) 6.48²` along the block's 20. Opened into the cavity at 7 it would take
+/// 30 mm³ more. The tapered round is fitted, so the volumes are taken to 1e-3.
+#[test]
+fn a_tapered_round_beside_a_cavity_saved_by_0_69_0_stays_clear_of_it() {
+    let corner = 1.0 - PI / 4.0;
+    let alone = 7.2 * 400.0 - 3.2 * 128.0 - 20.0 * corner * 6.48 * 6.48;
+    let floor = ("solid.offset_face", json!({"faces": [[3.6, 10, 10]], "distance": 1, "name": "Later"}));
+    let wall = ("solid.offset_face", json!({"faces": [[5.2, 10, 14]], "distance": 0.5, "name": "Later"}));
+    let floor_round = ("solid.fillet", json!({"edges": [[2, 10, 10]], "radius": 1, "name": "Later"}));
+    for (file, later, adds) in [
+        ("taper-beside-cavity-0.69.0.sc", None, 0.0),
+        ("taper-beside-cavity-floor-offset-0.69.0.sc", Some(floor), 3.2 * 16.0),
+        ("taper-beside-cavity-wall-offset-0.69.0.sc", Some(wall), 64.0),
+        ("taper-beside-cavity-floor-round-0.69.0.sc", Some(floor_round), 16.0 * corner),
+    ] {
+        let want = alone + adds;
+        let mut fresh = Session::default();
+        run(&mut fresh, "solid.box", json!({"corner": [0, 0, 0], "length": 7.2, "width": 20, "height": 20}));
+        run(&mut fresh, "solid.box", json!({"corner": [2, 2, 10], "length": 3.2, "width": 16, "height": 8, "operation": "cut"}));
+        let made = run(&mut fresh, "solid.fillet", json!({"edges": [[7.2, 10, 20]], "radius": 7, "fit": "taper", "name": "Round"}));
+        let said = made["feature"].as_u64().and_then(|id| fresh.model.result(id)).and_then(|r| r.warning.clone()).unwrap_or_default();
+        assert!(said.contains("tapers to the room on 1 of 1 edges, down to 6.48 mm"), "{file}: {said}");
+        if let Some((command, params)) = later {
+            run(&mut fresh, command, params);
+            assert_eq!(feature_error(&fresh, "Later"), None, "{file}");
+        }
+        let now = volume(&mut fresh);
+        assert!((now - want).abs() < 1e-3, "{file}, made here: {now} vs {want}");
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(!said.contains("came out differently"), "{file}: {said}");
+        assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{file}: {:?}", opened.model.results);
+        let kept = volume(&mut opened);
+        assert!((kept - want).abs() < 1e-3, "{file}, as saved: {kept} vs {want}");
+    }
+}
+
 fn drafted_tray_fixture(name: &str) -> String {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(name).to_string_lossy().into_owned()
 }
