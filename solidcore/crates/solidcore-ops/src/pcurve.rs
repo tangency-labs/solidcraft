@@ -505,6 +505,34 @@ impl EdgePointEval {
     }
 }
 
+/// Whether a trim running past its edge's end stays at one point of the face: the points of
+/// `surface` under the trim's own end (its first where `first`, else its last) and under its
+/// parameter `at`, where its edge ends, are at most `reach` apart
+/// ([`crate::measure::point_distance`]). The trim is evaluated on its own interval only, so this
+/// answers where the edge's spline has no point to compare ([`EdgePointEval::point`]). False
+/// where either point cannot be evaluated.
+#[must_use]
+pub fn trim_overhang_within(
+    trim: &Curve2,
+    surface: &Surface,
+    first: bool,
+    at: f64,
+    reach: f64,
+) -> bool {
+    let Some([lo, hi]) = trim.interval() else {
+        return false;
+    };
+    let (Some(end), Some(on)) = (eval(trim, if first { lo } else { hi }), eval(trim, at)) else {
+        return false;
+    };
+    match surface_points(surface, &[end, on]).as_deref() {
+        Some([p, q]) => {
+            crate::measure::point_distance(*p, *q).is_ok_and(|distance| distance.value <= reach)
+        }
+        _ => false,
+    }
+}
+
 fn spline_domain(knots: &[f64], count: usize) -> Option<[f64; 2]> {
     let degree = knots.len().checked_sub(count.checked_add(1)?)?;
     Some([*knots.get(degree)?, *knots.get(count)?])
