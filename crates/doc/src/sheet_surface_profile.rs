@@ -40,7 +40,7 @@ fn err<T>(msg: impl Into<String>) -> Result<T> {
 }
 
 /// A flange panel's place in space where the sheet's joints fold it: its chart's frame.
-fn panel_place(sk: &SurfaceSheet, panel: usize) -> Result<Rigid3> {
+pub(crate) fn panel_place(sk: &SurfaceSheet, panel: usize) -> Result<Rigid3> {
     let dev = sk.develop().map_err(|e| DocError::Invalid(e.to_string()))?;
     let places = fold_onto(&sk.sheet, &dev, &sk.places)?.places;
     places.get(panel).copied().flatten().ok_or_else(|| DocError::Invalid("the flange has no place".into()))
