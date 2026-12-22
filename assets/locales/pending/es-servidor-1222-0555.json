@@ -27,7 +27,7 @@
     "thread.saved_sizes.title": "Tamaños guardados",
     "thread.saved_sizes.unsupported": "Este tamaño tiene valores que esta versión no puede usar.",
     "ui.chamfer_corner_chamfer": "Chaflán",
-    "ui.chamfer_corner_equal_only": "Una esquina achaflanada solo se hace con chaflanes de distancias iguales. Los chaflanes con dos distancias o con un ángulo se encuentran en una inglete.",
+    "ui.chamfer_corner_equal_only": "Una esquina achaflanada solo se hace con chaflanes de distancias iguales. Los chaflanes con dos distancias o con un ángulo se encuentran en un inglete.",
     "ui.chamfer_corner_mitre": "Inglete",
     "ui.chamfer_corner_tip": "Donde se encuentran tres o más aristas achaflanadas en una esquina, como las tres aristas de la esquina de una caja.\nInglete: los chaflanes continúan hasta encontrarse en un punto.\nChaflán: la propia esquina se corta con una cara plana que pasa por los extremos de los chaflanes.",
     "ui.material_review.bearing_ultimate_strength": "Resistencia última al aplastamiento",
