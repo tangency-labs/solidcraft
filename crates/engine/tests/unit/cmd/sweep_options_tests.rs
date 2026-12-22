@@ -607,6 +607,9 @@ fn a_sweep_along_an_edge_saved_by_0_69_0_moved_onto_a_sketch_follows_its_setting
     let back = json!({"sketch": "Prof", "path_body": "Cyl", "path_edges": [[10, 0, 20]]});
     run(&mut s, "timeline.redefine", json!({"feature": "RingSweep", "command": "surface.sweep", "params": back}));
     assert_eq!(kind(&s, "Ring"), (true, false));
+    let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+    let sweep = saved["features"].as_array().unwrap().iter().find(|f| f["name"] == "RingSweep").unwrap();
+    assert_eq!((&sweep["path_body"], sweep.get("edge_path_stays")), (&json!("Cyl"), Some(&json!(true))), "{sweep}");
 }
 
 /// A 40 x 30 x 10 block with an elliptical hole through it (half-axes 12 along X and 5 along Y,
