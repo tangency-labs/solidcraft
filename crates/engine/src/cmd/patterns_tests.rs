@@ -7205,6 +7205,65 @@ fn mirror_and_pattern_still_refuse_the_other_surface_features() {
     }
 }
 
+/// #36178: a pattern or mirror of a Scale is refused, saying to pattern or mirror the scaled body
+/// instead, and doing so works: a sphere of diameter 10 scaled by 2 is 4/3 π 10³ = 4188.79 mm³,
+/// and so is each copy of it.
+#[test]
+fn a_refused_copy_of_a_scale_says_to_copy_the_body_and_that_works() {
+    let mirror = json!({"origin": [30, 0, 0], "normal": [1, 0, 0]});
+    let pattern = |what: &str, of: &str| {
+        let mut params = json!({"dir1": [1, 0, 0], "count1": 3, "spacing1": 20});
+        params[what] = json!([of]);
+        params
+    };
+    let mirrored = |what: &str, of: &str| {
+        let mut params = json!({"plane": mirror});
+        params[what] = json!([of]);
+        params
+    };
+    for (copy, refused, advised, count) in [
+        ("solid.pattern.rectangular", pattern("features", "Scale1"), pattern("bodies", "Body1"), 3),
+        ("solid.mirror", mirrored("features", "Scale1"), mirrored("bodies", "Body1"), 2),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.sphere", json!({"radius": 5}));
+        run(&mut s, "solid.scale", json!({"bodies": ["Body1"], "factor": 2}));
+        let features = s.doc.features.len();
+        let e = s.execute(copy, &refused).unwrap_err().to_string();
+        assert!(e.contains("Scale1 cannot be patterned or mirrored yet: pattern or mirror the body `Body1` instead"), "{copy}: {e}");
+        assert_eq!(s.doc.features.len(), features, "{copy}: the refused copy is not left in the timeline");
+        let r = run(&mut s, copy, advised);
+        assert!(r["error"].is_null() && r["warning"].is_null(), "{copy}: {r}");
+        let names = body_names(&s);
+        assert_eq!(names.len(), count, "{copy}: {names:?}");
+        for name in names {
+            let (v, closed) = closed_body(&s, &name);
+            assert!(closed && rel(v, 4000.0 * PI / 3.0) < 1e-9, "{copy}: {name} is {v} (closed: {closed})");
+        }
+    }
+}
+
+/// #36178: the refusal of a Scale names no body when it scaled several, or when a later Combine
+/// used up the one it scaled.
+#[test]
+fn a_refused_copy_of_a_scale_names_only_a_single_body_that_is_still_there() {
+    for (scaled, combined, want) in [(json!(["Ball", "Block"]), false, "the scaled bodies"), (json!(["Ball"]), true, "the scaled body")] {
+        let mut s = Session::default();
+        run(&mut s, "solid.sphere", json!({"radius": 5, "body_name": "Ball"}));
+        run(&mut s, "solid.box", json!({"length": 30, "width": 30, "height": 30, "body_name": "Block"}));
+        run(&mut s, "solid.scale", json!({"bodies": scaled, "factor": 2}));
+        if combined {
+            run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Ball"], "operation": "join"}));
+            assert_eq!(body_names(&s), ["Block"]);
+        }
+        for (copy, params) in three_copies(json!(["Scale1"])) {
+            let e = s.execute(copy, &params).unwrap_err().to_string();
+            let refusal = format!("Scale1 cannot be patterned or mirrored yet: pattern or mirror {want} instead");
+            assert!(e.contains(&refusal), "{copy}: {e}");
+        }
+    }
+}
+
 /// #13278: a mirror of a Thread repeats it on the mirrored hole, whether the hole was mirrored
 /// earlier or is mirrored together with the thread.
 #[test]
