@@ -21545,3 +21545,85 @@ fn exact_face_lookup_salt_covers_object_limits_only_when_active() {
         }
     }
 }
+
+/// Circular hole/chamfer replay: distinguish repeated whole-body blends from the
+/// joint path without relying on elapsed time, and compare the resulting solid.
+#[test]
+fn circular_hole_chamfer_replay_work_and_result() {
+    for (count, radius) in [(8usize, 20.0), (17, 20.0), (17, 40.0)] {
+        let run = |together: bool, min: usize| {
+            let mut doc = Document::new("Circular holes");
+            block(&mut doc, "Plate", Vec3::ZERO, [100.0, 100.0, 10.0]);
+            let hole: FeatureKind = serde_json::from_value(serde_json::json!({
+                "type": "hole", "position": [50.0 + radius, 50, 10], "direction": [0, 0, -1],
+                "diameter": "6", "depth": "10"
+            }))
+            .unwrap();
+            let hole = doc.add_feature(hole, Some("Hole")).unwrap();
+            let chamfer: FeatureKind = serde_json::from_value(serde_json::json!({
+                "type": "chamfer", "edges": [[53.0 + radius, 50, 10], [53.0 + radius, 50, 0]], "distance": "1"
+            }))
+            .unwrap();
+            let chamfer = doc.add_feature(chamfer, Some("Rims")).unwrap();
+            let pattern: FeatureKind = serde_json::from_value(serde_json::json!({
+                "type": "pattern", "features": [hole, chamfer],
+                "pattern": {"type": "circular", "origin": [50, 50, 0], "axis": [0, 0, 1],
+                            "count": count.to_string(), "angle": "360 deg"},
+                "blend_copies_together": together
+            }))
+            .unwrap();
+            doc.add_feature(pattern, Some("Holes")).unwrap();
+            super::FILLET_COPIES_BLENDED_TOGETHER.with(|c| c.set(0));
+            super::FILLET_FIRST_COPIES_REDONE.with(|c| c.set(0));
+            super::FILLET_COPIES_TOGETHER_MIN.with(|c| c.set(min));
+            let mut model = Model::new();
+            model.evaluate(&doc);
+            super::FILLET_COPIES_TOGETHER_MIN.with(|c| c.set(super::FILLET_COPIES_TOGETHER));
+            assert!(model.results.iter().all(|r| r.error.is_none()), "{count}, {together}: {:?}", model.results);
+            assert_eq!(model.state().bodies.len(), 1);
+            let body = &model.state().bodies[0].body;
+            assert!(body.topology().open_face_shells().is_empty(), "{count}, radius {radius}: open shell");
+            assert!(body.validity().is_empty(), "{count}, radius {radius}: {:?}", body.validity());
+            let mut names = (*crate::naming::face_names(&model.state().bodies[0])).clone();
+            names.sort();
+            (
+                body.face_count(),
+                body.volume_at(1e-3).unwrap(),
+                super::FILLET_COPIES_BLENDED_TOGETHER.with(Cell::get),
+                super::FILLET_FIRST_COPIES_REDONE.with(Cell::get),
+                names,
+            )
+        };
+        let sequential = run(false, usize::MAX);
+        let named_sequential = run(true, usize::MAX);
+        let saved_joint = run(false, super::FILLET_COPIES_TOGETHER);
+        assert_eq!(saved_joint.4, sequential.4, "saved positional names survive batching");
+        assert_eq!(saved_joint.0, sequential.0);
+        assert!((saved_joint.1 - sequential.1).abs() <= 1e-9 * sequential.1);
+        let joint = run(true, super::FILLET_COPIES_TOGETHER);
+        assert_eq!(joint.4, named_sequential.4, "edge-derived names survive batching");
+        // For eight disjoint holes: cylinder radius 3, depth 10, and two
+        // 1 mm deep conical annuli per hole. Each annulus removes
+        // pi * ((4^2 + 4*3 + 3^2)/3 - 3^2) = 10*pi/3 mm^3.
+        // At seventeen copies the centres are 40*sin(pi/17) < 8 mm apart:
+        // neighbouring chamfers overlap, so that independent-hole formula
+        // does not apply. Keep that input to verify the guarded sequential
+        // fallback preserves its result and names.
+        if count == 8 || radius == 40.0 {
+            let expected = 100_000.0 - count as f64 * std::f64::consts::PI * (90.0 + 20.0 / 3.0);
+            assert!((joint.1 - expected).abs() < 0.1, "volume {}, expected {expected}", joint.1);
+        }
+        assert_eq!(sequential.2, 0);
+        // The seventeen holes at radius 20 have overlapping
+        // 4 mm mouths (40*sin(pi/17) < 8), so the batching guard must
+        // fall back. At radius 40 even seventeen mouths are separated:
+        // 80*sin(pi/17) > 8. Both disjoint counts use two blend calls,
+        // with count-2 copies sharing the second call.
+        let disjoint = count == 8 || radius == 40.0;
+        assert_eq!(joint.2, if disjoint { count - 2 } else { 0 });
+        assert_eq!(saved_joint.2, joint.2);
+        assert_eq!(joint.3, usize::from(!disjoint));
+        assert_eq!(joint.0, sequential.0);
+        assert!((joint.1 - sequential.1).abs() <= 1e-9 * sequential.1);
+    }
+}
