@@ -2275,11 +2275,12 @@ fn strip_obstacles(part: impl Fn() -> Body) -> Vec<(&'static str, Body, Vec<[f64
     ]
 }
 
-/// What stands beside a strip (a bore along the part, a boss or a pocket in the band on the face
+/// What is beside a strip (a bore along the part, a boss or a pocket in the band on the face
 /// beyond, a boss on an end face over the section, a third edge picked) is not cut through or
 /// left floating by blends wider than the strip (#36478):
 ///
-/// - two chamfers are refused, the part untouched, as before the strip was planned;
+/// - two chamfers take their own bars of the part, a bore or a pocket left as it was beside them,
+///   and a third edge gets its own; with a boss there they are refused, the part untouched;
 /// - two rounds of 6, whose ball stays clear of the strip (`r >= c / (2 - sqrt 2)`), are the round
 ///   of the part's corner as if it were never cut: the same volume as that round on the same part
 ///   with its corner whole, or refused where that is.
@@ -2308,8 +2309,30 @@ fn a_strip_with_something_beside_it_is_not_cut_through_that() {
             &[],
             Corners::Filled,
         );
-        assert!(made.is_err(), "{what}, chamfers: {made:?}");
-        assert_eq!(b.volume(1e-12).unwrap(), before, "{what}, chamfers");
+        if what.starts_with("boss") {
+            assert!(made.is_err(), "{what}, chamfers: {made:?}");
+            assert_eq!(b.volume(1e-12).unwrap(), before, "{what}, chamfers");
+        } else {
+            assert!(made.is_ok(), "{what}, chamfers: {made:?}");
+            assert!(
+                b.check(CheckLevel::All).unwrap().is_valid(),
+                "{what}, chamfers"
+            );
+            let left = strip_chamfer_bars()
+                .into_iter()
+                .fold(part, |p, bar| with_tool(p, bar, BooleanOp::Subtract));
+            let want = left.volume(1e-12).unwrap()
+                - match what {
+                    "a third edge apart" => 20.0 * 4.5,
+                    "a third edge at its end" => third_chamfer_at_the_end(),
+                    _ => 0.0,
+                };
+            let got = b.volume(1e-12).unwrap();
+            assert!(
+                (got - want).abs() < 1e-9 * want,
+                "{what}, chamfers: {got} vs {want}"
+            );
+        }
 
         let sizes = vec![6.0; picks.len()];
         let made = blend(
@@ -2416,8 +2439,199 @@ fn both_edges_of_an_uneven_strip_are_rounded_and_a_boss_on_it_stays_on() {
     assert!(with_boss >= 4, "{with_boss} parts with a boss rounded");
 }
 
-/// A boss or a hole on the strip itself, or a notch splitting one of its edges with one part of
-/// it picked, leaves both blends refused, the part untouched, as before the strip was planned
+/// What the two chamfers of 3 of [`strip_part`]'s strip take, each a bar past the part all round:
+/// the half-space past the line of its two contact points, on the strip and on the face beyond.
+#[allow(clippy::disallowed_methods)] // places a test part, not ops geometry
+fn strip_chamfer_bars() -> [Body; 2] {
+    let back = 3.0 * std::f64::consts::FRAC_1_SQRT_2;
+    let bar = |[p, q]: [(f64, f64); 2]| {
+        let (dx, dy) = (q.0 - p.0, q.1 - p.1);
+        let l = (dx * dx + dy * dy).sqrt();
+        let (dx, dy) = (dx / l, dy / l);
+        // from 3 before the first point to 3 past the second, 6 deep on the left of that
+        let at = |(x, y): (f64, f64), a: f64, o: f64| (x + dx * a - dy * o, y + dy * a + dx * o);
+        let ring = [
+            at(p, -3.0, 0.0),
+            at(q, 3.0, 0.0),
+            at(q, 3.0, 6.0),
+            at(p, -3.0, 6.0),
+        ];
+        placed(prism(&ring, 22.0), [0.0, 0.0, -1.0], [0.0, 0.0, 1.0])
+    };
+    [
+        bar([(3.0 - back, 20.0 - back), (6.0, 20.0)]),
+        bar([(0.0, 14.0), (back, 17.0 + back)]),
+    ]
+}
+
+/// What a third chamfer of 3, of the edge the top (z = 20) and the face y = 20 meet in, takes off
+/// what the two of the strip left: over the depth `u` from y = 20, `3 - u` high, from the strip's
+/// chamfers to x = 20. They leave the part from x = 6 - (1 + sqrt 2) u, to their crease, which is
+/// where x = u, and from there on x = (6 - u) / (1 + sqrt 2).
+fn third_chamfer_at_the_end() -> f64 {
+    let slope = 1.0 + std::f64::consts::SQRT_2;
+    let crease = 6.0 / (1.0 + slope);
+    // Simpson's rule, exact for these quadratics
+    let over = |from: f64, to: f64, x: &dyn Fn(f64) -> f64| {
+        let f = |u: f64| (20.0 - x(u)) * (3.0 - u);
+        (to - from) / 6.0 * (f(from) + 4.0 * f(0.5 * (from + to)) + f(to))
+    };
+    over(0.0, crease, &|u| 6.0 - slope * u) + over(crease, 3.0, &|u| (6.0 - u) / slope)
+}
+
+/// A 20 cube's corner cut 3 along one side and 2 along the other, both edges of the cut rounded
+/// (#36478): at each of these radii the ball rolls off the cut, so the round is the whole
+/// corner's. From 7.2111 on the executives round one edge only (7894.469 and 7840.192).
+#[test]
+fn an_uneven_strip_is_rounded_as_the_corner_beyond_at_every_radius_past_it() {
+    all_fixes();
+    let cut = [
+        (0.0, 0.0),
+        (20.0, 0.0),
+        (20.0, 20.0),
+        (3.0, 20.0),
+        (0.0, 18.0),
+    ];
+    for r in [6.49_f64, 7.2111, 10.8167] {
+        let b = prism(&cut, 20.0);
+        let edges = [
+            edge_at(&b, [3.0, 20.0, 10.0]),
+            edge_at(&b, [0.0, 18.0, 10.0]),
+        ];
+        blend(&b, Blend::Round, &edges, &[r; 2], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{r}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{r}");
+        let want = 8000.0 - 20.0 * (1.0 - std::f64::consts::FRAC_PI_4) * r * r;
+        let got = b.volume(1e-12).unwrap();
+        assert!((got - want).abs() < 1e-9 * want, "{r}: {got} vs {want}");
+    }
+}
+
+/// Two rounds of different radii on a strip's two edges, together wider than it (#36478): each
+/// edge's round is the one it has alone, the two meeting in a crease, so what they take is what
+/// the two alone take together. `(x, y)` is the cut, `r` the radius at the edge on y = 20 and at
+/// the one on x = 0. The executives refuse some of these and leave one edge sharp in others.
+#[test]
+fn a_strip_s_edges_rounded_at_two_radii_each_get_their_own_round() {
+    all_fixes();
+    for (x, y, r) in [
+        (3.0, 3.0, [6.0, 8.0]),
+        (3.0, 3.0, [8.0, 12.0]),
+        (3.0, 2.0, [6.0, 8.0]),
+        (3.0, 2.0, [4.0, 4.5]),
+        (3.0, 2.0, [2.0, 9.0]),
+        (1.0, 3.0, [5.0, 3.0]),
+    ] {
+        let cut = [
+            (0.0, 0.0),
+            (20.0, 0.0),
+            (20.0, 20.0),
+            (x, 20.0),
+            (0.0, 20.0 - y),
+        ];
+        let b = prism(&cut, 20.0);
+        let edges = [
+            edge_at(&b, [x, 20.0, 10.0]),
+            edge_at(&b, [0.0, 20.0 - y, 10.0]),
+        ];
+        let what = format!("{x} x {y}, {r:?}");
+        blend(&b, Blend::Round, &edges, &r, &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        let want = 8000.0 - 20.0 * (0.5 * x * y + two_rounds_take([x, y], r));
+        let got = b.volume(1e-12).unwrap();
+        assert!((got - want).abs() < 1e-3, "{what}: {got} vs {want}");
+    }
+}
+
+/// The area of the corner `cut` that the rounds of radii `r` of its two edges take, either or
+/// both: counted over the depth from y = 20 in thin slices, each round's part of a slice an
+/// interval.
+#[allow(clippy::disallowed_methods)] // a test's measure, not ops geometry
+fn two_rounds_take([x, y]: [f64; 2], r: [f64; 2]) -> f64 {
+    let c = (x * x + y * y).sqrt();
+    // each edge's point, the direction into the strip and the direction into the face beyond
+    let edges = [
+        ((x, 20.0), (-x / c, -y / c), (1.0, 0.0)),
+        ((0.0, 20.0 - y), (x / c, y / c), (0.0, -1.0)),
+    ];
+    let taken = |(px, py): (f64, f64)| {
+        edges.iter().zip(r).any(|(&(v, s, f), r)| {
+            let half = 0.5 * (s.0 * f.0 + s.1 * f.1).acos();
+            let (sum, reach) = ((s.0 + f.0, s.1 + f.1), r / half.tan());
+            let l = (sum.0 * sum.0 + sum.1 * sum.1).sqrt();
+            let k = r / half.sin() / l;
+            let centre = (v.0 + sum.0 * k, v.1 + sum.1 * k);
+            let (dx, dy) = (px - centre.0, py - centre.1);
+            let along = |d: (f64, f64)| (px - v.0) * d.0 + (py - v.1) * d.1;
+            dx * dx + dy * dy > r * r && along(s) < reach && along(f) < reach
+        })
+    };
+    // slices in y; in each, the ends of what is taken found by bisection from a coarse walk
+    let (deep, wide) = (14.0, 14.0);
+    let (slices, steps) = (4000_u32, 200_u32);
+    let mut area = 0.0;
+    for i in 0..slices {
+        let py = 20.0 - deep * (f64::from(i) + 0.5) / f64::from(slices);
+        let from = ((py - (20.0 - y)) * x / y).max(0.0);
+        let hit = |px: f64| taken((px, py));
+        let step = wide / f64::from(steps);
+        for n in 0..steps {
+            let (lo, hi) = (from + step * f64::from(n), from + step * f64::from(n + 1));
+            let (at_lo, at_hi) = (hit(lo + 1e-9), hit(hi + 1e-9));
+            let share = if at_lo == at_hi {
+                f64::from(u8::from(at_lo))
+            } else {
+                let (mut a, mut b) = (lo, hi);
+                for _ in 0..30 {
+                    let m = 0.5 * (a + b);
+                    if hit(m + 1e-9) == at_lo {
+                        a = m;
+                    } else {
+                        b = m;
+                    }
+                }
+                let first = (a - lo) / step;
+                if at_lo {
+                    first
+                } else {
+                    1.0 - first
+                }
+            };
+            area += share * step * deep / f64::from(slices);
+        }
+    }
+    area
+}
+
+/// A strip's two edges chamfered with the part's other three uprights (#36478, found in review):
+/// each chamfer takes its own corner, wherever the picks come in the list.
+#[test]
+fn a_strip_s_edges_and_the_other_uprights_are_all_chamfered() {
+    all_fixes();
+    let picks = [
+        [0.0, 0.0, 10.0],
+        [3.0, 20.0, 10.0],
+        [20.0, 0.0, 10.0],
+        [0.0, 17.0, 10.0],
+        [20.0, 20.0, 10.0],
+    ];
+    let b = strip_part();
+    let edges: Vec<usize> = picks.iter().map(|&p| edge_at(&b, p)).collect();
+    blend(&b, Blend::Chamfer, &edges, &[3.0; 5], &[], Corners::Filled).unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    let left = strip_chamfer_bars()
+        .into_iter()
+        .fold(strip_part(), |p, bar| {
+            with_tool(p, bar, BooleanOp::Subtract)
+        });
+    let want = left.volume(1e-12).unwrap() - 3.0 * 20.0 * 4.5;
+    let got = b.volume(1e-12).unwrap();
+    assert!((got - want).abs() < 1e-9 * want, "{got} vs {want}");
+}
+
+/// A boss on the strip itself, or a notch splitting one of its edges with one part of it picked,
+/// leaves both blends refused, the part untouched, as before the strip was planned
 /// (#36478): the boss was left floating, and the part of the edge that was not picked was blended
 /// too.
 #[test]
@@ -2435,15 +2649,6 @@ fn a_strip_with_something_on_it_is_still_refused() {
             10.0,
         ),
         (
-            "hole",
-            with_tool(
-                strip_part(),
-                bar([5.0, 15.0, 10.0], 20.0),
-                BooleanOp::Subtract,
-            ),
-            10.0,
-        ),
-        (
             "notch",
             with_tool(strip_part(), notch, BooleanOp::Subtract),
             4.0,
@@ -2455,6 +2660,55 @@ fn a_strip_with_something_on_it_is_still_refused() {
             let made = blend(&b, kind, &edges, &[size; 2], &[], Corners::Filled);
             assert!(made.is_err(), "{what}, {kind:?}: {made:?}");
             assert_eq!(b.volume(1e-12).unwrap(), before, "{what}, {kind:?}");
+        }
+    }
+}
+
+/// A hole through the strip, a pit in it, or a slot across it cutting both its edges in two, one
+/// part of each picked (#36478): the blends take what they take of the part without the opening,
+/// less what the opening had taken.
+#[test]
+fn a_strip_with_an_opening_in_it_is_blended_round_the_opening() {
+    all_fixes();
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    let bar = |base: [f64; 3], h: f64| {
+        placed(make_cylinder([0.0; 3], 0.8, h).unwrap(), base, [-s, s, 0.0])
+    };
+    let hole = || bar([5.0, 15.0, 10.0], 20.0);
+    let pit = || bar([1.7, 18.3, 10.0], 20.0);
+    let slot = || make_box([-1.0, 6.0, 9.0], [30.0, 20.0, 2.0]).unwrap();
+    for (what, tool, z, height) in [
+        ("hole", &hole as &dyn Fn() -> Body, 10.0, 20.0),
+        ("pit", &pit, 10.0, 20.0),
+        ("slot", &slot, 4.0, 9.0),
+    ] {
+        for (kind, size) in [(Blend::Chamfer, 3.0), (Blend::Round, 6.0)] {
+            let b = with_tool(strip_part(), tool(), BooleanOp::Subtract);
+            let before = b.volume(1e-12).unwrap();
+            let edges = [edge_at(&b, [3.0, 20.0, z]), edge_at(&b, [0.0, 17.0, z])];
+            blend(&b, kind, &edges, &[size; 2], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{what}, {kind:?}: {e:?}"));
+            assert!(
+                b.check(CheckLevel::All).unwrap().is_valid(),
+                "{what}, {kind:?}"
+            );
+            let got = b.volume(1e-12).unwrap();
+            let want = if what == "slot" {
+                before - height * strip_blends_taken(3.0, size, kind == Blend::Chamfer)
+            } else {
+                let whole = strip_part();
+                let edges = [
+                    edge_at(&whole, [3.0, 20.0, z]),
+                    edge_at(&whole, [0.0, 17.0, z]),
+                ];
+                blend(&whole, kind, &edges, &[size; 2], &[], Corners::Filled).unwrap();
+                let left = with_tool(whole, tool(), BooleanOp::Subtract);
+                left.volume(1e-12).unwrap()
+            };
+            assert!(
+                (got - want).abs() < 1e-9 * want,
+                "{what}, {kind:?}: {got} vs {want}"
+            );
         }
     }
 }

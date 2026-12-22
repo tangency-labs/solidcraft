@@ -714,17 +714,26 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   (between parallel faces, a box end's sides, the full round and the refusal past it stay the
   executives'). Chamfers are tried so only after every other construction has refused. Rounds are
   tried so first: between uneven corners the executives can build one of the two rounds and leave
-  the other edge as it was, without a refusal. Either is planned only for a
-  strip of four straight edges with nothing on it, both edges picked whole and nothing else picked,
-  ending on the same two flat faces, with no other edge within the blends' bands on the faces
-  beyond (`blend::run_out::plan_past_swallowed_strip`): a prism runs on along its edge's line, so a
-  notch, a boss or a hole there would be cut or left floating (#36478). Two rounds of one radius
-  roll off the strip onto the faces beyond it, one round of the corner those faces' planes make, as
-  if the strip were not there (`onto_faces_beyond`); two chamfers meet in a crease along it, what
-  their prisms take off together. What each prism takes is then its section's area times the
-  part's length at the section's centroid, and the result is used only where each cut is one piece
-  of that volume and the part keeps its number of solids and shells; otherwise the refusal stands.
+  the other edge as it was, without a refusal. A prism runs on along its edge's line, so a boss
+  within it would be left floating and a part of the edge nobody picked would be cut (#36478).
+  Either is therefore planned only where both edges end on the same two flat faces and the part
+  falls away at every edge of the strip, the faces beyond it and the end faces that comes within
+  the blends' section (`blend::run_out::plan_past_swallowed_strip`, `falls_away_within`): a hole,
+  a pocket or a slot may go down there, nothing may stand there. Two rounds of one radius whose
+  ball is clear of the strip roll off it onto the faces beyond, one round of the corner those
+  faces' planes make, as if the strip were not there (`onto_faces_beyond`). Two chamfers, and
+  rounds of two radii, meet in a crease along it, what their prisms take off together. What each
+  prism takes is what it holds of the part between the end faces: its section's area times the
+  part's length at the section's centroid, or less only where an opening goes down into it
+  (`Takes`). The part must keep its number of solids and shells; otherwise the refusal stands.
+  With other edges asked besides, each strip's pair is blended first and the others on what that
+  left (ops `strips_then_the_rest`); an edge the strips' blends took away (a strip's end), or for
+  rounds cut back, leaves the refusal.
   Tests: `blend_room.rs` `both_edges_of_a_strip_blended_wider_than_it_swallow_it`,
+  `an_uneven_strip_is_rounded_as_the_corner_beyond_at_every_radius_past_it`,
+  `a_strip_s_edges_rounded_at_two_radii_each_get_their_own_round`,
+  `a_strip_with_an_opening_in_it_is_blended_round_the_opening`,
+  `a_strip_s_edges_and_the_other_uprights_are_all_chamfered`,
   `a_strip_with_something_beside_it_is_not_cut_through_that`,
   `a_strip_with_something_on_it_is_still_refused`,
   `a_strip_s_edges_that_do_not_face_each_other_are_blended_each_to_its_own_ends`.

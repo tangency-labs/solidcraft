@@ -4195,13 +4195,18 @@ fn blend_routes(
             }
             Ok(None) | Err(_) => {}
         }
-        // two rounds on the long edges of a narrow flat strip, wider than it: one round of the
-        // corner beyond, where what that takes off is known in closed form. Before the
-        // executives, which can build a strip between uneven corners with one of the two edges
-        // left as it was and say nothing (tangency-labs/solidcraft#36478)
+        // two rounds on the long edges of a narrow flat strip, wider than it, where what they take
+        // off is known. Before the executives, which can build a strip between uneven corners
+        // with one of the two edges left as it was and say nothing (tangency-labs/solidcraft#36478)
         if kind == Blend::Round {
-            if let Some(blended) = blend_swallowed_strip(body, order, kind, edges, &each, options)?
-            {
+            let asked = Asked {
+                order,
+                edges,
+                each: &each,
+                edge_turns,
+                split,
+            };
+            if let Some(blended) = blend_swallowed_strips(body, asked, kind, options)? {
                 return Ok(blended);
             }
         }
@@ -4530,7 +4535,7 @@ fn blend_routes(
                 Ok(None) | Err(_) => {}
             }
             // (not upstream) two chamfers on the long edges of a narrow flat strip, wider than it:
-            // they meet in a crease along it, where what that takes off is known in closed form
+            // they meet in a crease along it, where what that takes off is known
             // (tangency-labs/solidcraft#36478). Only here, so that chamfers that build keep their
             // result; the rounds were tried before the executives
             if kind == Blend::Chamfer
@@ -4538,9 +4543,14 @@ fn blend_routes(
                 && corners == Corners::Filled
                 && !any_swept(turn, edge_turns)
             {
-                if let Some(blended) =
-                    blend_swallowed_strip(body, order, kind, edges, &each, options)?
-                {
+                let asked = Asked {
+                    order,
+                    edges,
+                    each: &each,
+                    edge_turns,
+                    split,
+                };
+                if let Some(blended) = blend_swallowed_strips(body, asked, kind, options)? {
                     return Ok(blended);
                 }
             }
@@ -4881,6 +4891,7 @@ fn crossing_in_turns(
             },
             caps: None,
             whole: kind == Blend::Chamfer,
+            strips: 0,
         };
         if let Some((out, made, _)) = in_turns(body, turned, &sequence)? {
             body.take_from(&out);
@@ -5251,6 +5262,7 @@ fn pinched_wall_in_turns(
             },
             caps: None,
             whole: false,
+            strips: 0,
         };
         if let Some((out, made, seen)) = in_turns(body, turned, &sequence)? {
             if !body.take_from_unchanged(&out, seen) {
@@ -5418,6 +5430,7 @@ fn turned_over_in_turns(
         },
         caps: None,
         whole: false,
+        strips: 0,
     };
     match in_turns(body, turned, &[0, 1]) {
         Ok(Some((out, made, _))) => {
@@ -5534,6 +5547,7 @@ fn sides_turned_over_in_turns(
         },
         caps: None,
         whole: false,
+        strips: 0,
     };
     match in_turns(body, turned, &[0, 1]) {
         Ok(Some((out, ..))) => {
@@ -5557,6 +5571,9 @@ struct Turned<'a> {
     caps: Option<f64>,
     /// (#19967) Whether a later turn takes an edge only while its ends are still `body`'s.
     whole: bool,
+    /// (tangency-labs/solidcraft#36478) How many of the turns, from the first, are each the two
+    /// long edges of a strip their blends swallow ([`strips_then_the_rest`]).
+    strips: usize,
 }
 
 /// How each turn of [`in_turns`] builds its asked edges.
@@ -5631,6 +5648,7 @@ fn in_turns(
         build,
         caps,
         whole,
+        strips,
     } = turned;
     let (out, seen) = body.copy_counted()?;
     let mut ends_of = Vec::new();
@@ -5764,6 +5782,21 @@ fn in_turns(
                 InTurn::Yes,
             )
             .map(|()| Vec::new()),
+            TurnBuild::Blend { kind, options, .. } if t < strips => {
+                match blend_running_out(
+                    &out,
+                    None,
+                    kind,
+                    &at,
+                    &sizes,
+                    options.contract,
+                    options.judge,
+                    RunOutPlan::PastSwallowedStrip,
+                )? {
+                    Some(made) => Ok(made),
+                    None => return Ok(None),
+                }
+            }
             TurnBuild::Blend {
                 kind,
                 each: _,
@@ -5932,6 +5965,7 @@ fn full_round_in_turns(
         },
         caps: Some(radius),
         whole: false,
+        strips: 0,
     };
     match in_turns(body, turned, &[0, 1]) {
         Ok(Some((out, made, _))) => {
@@ -8228,36 +8262,43 @@ fn blend_running_out(
     Ok(Some(made))
 }
 
-/// The blends of a narrow flat strip's two long edges that swallow it, where the cut is proved
-/// ([`RunOutPlan::PastSwallowedStrip`]); `None`, `body` and the kernel error noted so far as they
-/// were, where it is not or its making fails.
+/// The blends of narrow flat strips' two long edges that swallow them, where what they take off is
+/// known ([`RunOutPlan::PastSwallowedStrip`]): alone, or with other edges asked besides, each
+/// strip's pair first and then the others on what that left ([`in_turns`]). An edge the strips'
+/// blends take away (a strip's end) is not found again, so nothing asked is left out unsaid; a
+/// round whose edge they cut back is not built so either, its corner with them being the
+/// executives'. `None`, `body` and the kernel error noted so far as they were, where there is no
+/// such strip, it is not known what the blends take, or a step is refused.
 ///
 /// # Errors
 /// [`Error::Cancelled`], [`Error::OutOfFuel`] and [`Error::ChangedMeanwhile`] only.
-fn blend_swallowed_strip(
+fn blend_swallowed_strips(
     body: &Body,
-    order: Option<&crate::Order>,
+    asked: Asked<'_>,
     kind: Blend,
-    edges: &[usize],
-    each: &[f64],
     options: BlendOptions,
 ) -> Result<Option<Blended>> {
     let note = crate::session::note();
     let code = crate::session::code_now();
-    match crate::attempts::run_opt("ops.blend.running_out_strip", || {
-        blend_running_out(
-            body,
-            order,
-            kind,
-            edges,
-            each,
-            options.contract,
-            options.judge,
-            RunOutPlan::PastSwallowedStrip,
-        )
-    }) {
+    let made = crate::attempts::run_opt("ops.blend.running_out_strip", || {
+        if asked.edges.len() == 2 {
+            blend_running_out(
+                body,
+                asked.order,
+                kind,
+                asked.edges,
+                asked.each,
+                options.contract,
+                options.judge,
+                RunOutPlan::PastSwallowedStrip,
+            )
+        } else {
+            strips_then_the_rest(body, asked, kind, options)
+        }
+    });
+    match made {
         Ok(Some(made)) => Ok(Some(Blended {
-            dropped: vec![false; edges.len()],
+            dropped: vec![false; asked.edges.len()],
             holes: Vec::new(),
             made,
         })),
@@ -8268,6 +8309,79 @@ fn blend_swallowed_strip(
             Ok(None)
         }
     }
+}
+
+/// [`blend_swallowed_strips`] for more edges than one strip's two: the faces made, or `None`
+/// where no strip is swallowed, an edge is not found again or a turn is refused.
+///
+/// # Errors
+/// The kernel's errors from the plan and the turns; [`Error::ChangedMeanwhile`].
+fn strips_then_the_rest(
+    body: &Body,
+    asked: Asked<'_>,
+    kind: Blend,
+    options: BlendOptions,
+) -> Result<Option<Vec<usize>>> {
+    use solidcore::blend::run_out::{swallowed_strips, RunOutKind};
+    let Asked {
+        order,
+        edges,
+        each,
+        edge_turns,
+        split,
+    } = asked;
+    let run_out = match kind {
+        Blend::Chamfer => RunOutKind::Chamfer,
+        Blend::Round => RunOutKind::Round,
+        _ => return Ok(None),
+    };
+    let Some(places) = native_places(body, order, edges)? else {
+        return Ok(None);
+    };
+    let pairs = measure_body("blend_strips", body, |k, b| {
+        let native = b.edge_list().to_vec();
+        let picked: Option<Vec<EdgeId>> = places.iter().map(|&p| native.get(p).copied()).collect();
+        let Some(picked) = picked else {
+            return Ok(Vec::new());
+        };
+        swallowed_strips(k, b, &picked, run_out, each)
+    })?;
+    if pairs.is_empty() {
+        return Ok(None);
+    }
+    let turn_of: Vec<Option<usize>> = (0..edges.len())
+        .map(|i| {
+            Some(
+                pairs
+                    .iter()
+                    .position(|pair| pair.contains(&i))
+                    .unwrap_or(pairs.len()),
+            )
+        })
+        .collect();
+    let turns = turn_of.iter().flatten().max().map_or(0, |&t| t + 1);
+    let turned = Turned {
+        places: &places,
+        turn_of: &turn_of,
+        build: TurnBuild::Blend {
+            kind,
+            each,
+            edge_turns,
+            options,
+            split,
+        },
+        caps: None,
+        whole: kind == Blend::Round,
+        strips: pairs.len(),
+    };
+    let sequence: Vec<usize> = (0..turns).collect();
+    let Some((out, made, seen)) = in_turns(body, turned, &sequence)? else {
+        return Ok(None);
+    };
+    if !body.take_from_unchanged(&out, seen) {
+        return Err(Error::ChangedMeanwhile);
+    }
+    Ok(Some(made))
 }
 
 /// Which plan [`blend_running_out`] asks the kernel for.
@@ -8418,6 +8532,41 @@ fn blend_pieces(within: &Body, p: &solidcore::blend::run_out::RunOut) -> Result<
     Ok(pieces)
 }
 
+/// The pieces of `within`, the material of `of` in a run-out's prism, that lie between the flat
+/// faces its edge ends on, each as a body; `None` where a piece reaches through one of those faces
+/// or together they are not what the blend `takes`.
+///
+/// # Errors
+/// The kernel's errors from the record and the volumes.
+fn pieces_between_ends(
+    within: &Body,
+    of: &Body,
+    takes: &solidcore::blend::run_out::Takes,
+) -> Result<Option<Vec<Body>>> {
+    let (record, _) = within.to_record()?;
+    let mut pieces = Vec::new();
+    let mut volume = 0.0;
+    for region in record.material_regions() {
+        let part = record.part(&[region]).map_err(|_| Error::Exception)?;
+        let corners: Vec<Vec3> = part
+            .brep
+            .vertices
+            .iter()
+            .map(|v| Vec3::new(v.point[0], v.point[1], v.point[2]))
+            .collect();
+        match takes.between_ends(&corners) {
+            Some(true) => {}
+            Some(false) => continue,
+            None => return Ok(None),
+        }
+        let (piece, _) = Body::from_record(&part.brep, true)?;
+        volume += piece.volume(1e-10)?;
+        pieces.push(piece);
+    }
+    let hollow = solids_and_shells(of)?.1 > 1;
+    Ok(takes.is(volume, hollow).then_some(pieces))
+}
+
 /// [`blend_running_out`]'s cut of one convex edge: `out` less the pieces of its material
 /// within `prism` that hold the run-out `p`'s inside point. `None` where there is no such
 /// piece or a boolean gives nothing.
@@ -8460,19 +8609,15 @@ fn cut_pieces_of(
     let Some(within) = within else {
         return Ok(None);
     };
-    let pieces = blend_pieces(&within, p)?;
+    let pieces = match &p.takes {
+        Some(takes) => match pieces_between_ends(&within, of, takes)? {
+            Some(pieces) => pieces,
+            None => return Ok(None),
+        },
+        None => blend_pieces(&within, p)?,
+    };
     if pieces.is_empty() {
         return Ok(None);
-    }
-    // a cut known in closed form takes one piece, of that volume: one that runs on past the
-    // edge's ends or is hollow is not the blend's
-    if p.takes.is_some() {
-        let [piece] = pieces.as_slice() else {
-            return Ok(None);
-        };
-        if !p.is_what_it_takes(piece.volume(1e-10)?) {
-            return Ok(None);
-        }
     }
     let mut result = out.copy()?;
     for piece in pieces {

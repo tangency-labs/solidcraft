@@ -1400,7 +1400,7 @@ fn an_uneven_strip_round_saved_by_0_69_0_says_it_came_out_differently() {
     let saved_volume = 7921.930171068047;
     let want = 8000.0 - 20.0 * (1.0 - PI / 4.0) * 25.0;
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/uneven-strip-round-0.69.0.sc");
-    let mut opened = Session::default();
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
     run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
     assert!((volume(&mut opened) - saved_volume).abs() < 1e-6, "shown as 0.69.0 saved it at first");
     let said = opened.settle_recheck(true).join(" ");
