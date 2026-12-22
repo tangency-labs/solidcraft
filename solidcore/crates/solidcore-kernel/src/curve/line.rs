@@ -3156,13 +3156,26 @@ mod tests {
             assert!(scale < 1e-15, "{what}: scale {scale:e} off");
         }
 
-        // scaled as well: twice the length along the same direction
-        let mut moved = line.copy();
-        moved
-            .transform(&along, Some(Vec3::new(2.0, 2.0, 2.0)))
-            .unwrap();
-        assert!((moved.line_vector() - dir).length() < 1e-15);
-        assert!((moved.line_scale() - 2.5).abs() < 1e-15);
+        // scaled as well: twice the length along the same direction, the mirror image in z = 0,
+        // and x and y halved, which takes `(-0.6 c, -0.6 s, 0.8)` to `(-0.3 c, -0.3 s, 0.8)`
+        let flat = Vec3::new(-0.3 * c, -0.3 * s, 0.8);
+        let short = 0.73_f64.sqrt();
+        for (by, dir, scale) in [
+            (Vec3::new(2.0, 2.0, 2.0), dir, 2.5),
+            (
+                Vec3::new(1.0, 1.0, -1.0),
+                Vec3::new(dir.x, dir.y, -0.8),
+                1.25,
+            ),
+            (Vec3::new(0.5, 0.5, 1.0), flat / short, 1.25 * short),
+        ] {
+            let mut moved = line.copy();
+            moved.transform(&along, Some(by)).unwrap();
+            let off = (moved.line_vector() - dir).length();
+            assert!(off < 1e-15, "scaled by {by:?}: direction {off:e} off");
+            let off = (moved.line_scale() - scale).abs();
+            assert!(off < 1e-15, "scaled by {by:?}: scale {off:e} off");
+        }
     }
 
     #[test]

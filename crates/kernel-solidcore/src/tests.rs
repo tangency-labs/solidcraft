@@ -2343,25 +2343,38 @@ fn coplanar_curved_booleans() {
 /// cone was worked out of that band again, tilted 3e-9 rad, and the body's check refused a gap of
 /// 4.2e-5 at its edge. The cavity is the cylinder shrunk by t less the ring the chamfer grown by t
 /// leaves (Pappus); the solid is 127223843759914799987/18000000 π = 22204749606533.555 mm³.
-///
-/// #34135: the same part 100 m from the origin, at (100000, -200000, 50000), has the same volume.
-/// There the record's own cone was not proved on the band's form either, and the cone worked out
-/// of the band, tilted 8.4e-9 rad, left a gap of 1.18e-4 at its edges, which the check refused.
 #[test]
 fn shell_just_short_of_closing_a_rim_chamfer_builds() {
+    let c = cylinder(Vec3::ZERO, Vec3::Z, 20000.0, 30000.0).unwrap();
+    let rim = Vec3::new(12000.0, 16000.0, 30000.0);
+    let b = chamfer_sides(&c, &[rim], 3000.0, ChamferSide::Distance(4000.0), false).unwrap();
     let t = 5999.99;
+    let s = shell(&b, &[Vec3::ZERO], t).unwrap_or_else(|e| panic!("wall {t}: {e}"));
     let (a, h) = (3000.0 - t / 2.0, 4000.0 - 2.0 * t / 3.0);
     let ring = 2.0 * PI * (17000.0 - t / 2.0 + 2.0 * (20000.0 - t)) / 3.0 * (a * h / 2.0);
     let cavity = PI * (20000.0 - t) * (20000.0 - t) * (30000.0 - t) - ring;
     let want = 11772e9 * PI - cavity;
-    for base in [Vec3::ZERO, Vec3::new(100000.0, -200000.0, 50000.0)] {
-        let c = cylinder(base, Vec3::Z, 20000.0, 30000.0).unwrap();
-        let rim = base + Vec3::new(12000.0, 16000.0, 30000.0);
-        let b = chamfer_sides(&c, &[rim], 3000.0, ChamferSide::Distance(4000.0), false).unwrap();
-        let s = shell(&b, &[base], t).unwrap_or_else(|e| panic!("wall {t} at {base:?}: {e}"));
-        let v = measure(&s).unwrap().volume;
-        assert!(rel(v, want) < 1e-12, "at {base:?}: {v} vs {want}");
-    }
+    let v = measure(&s).unwrap().volume;
+    assert!(rel(v, want) < 1e-12, "{v} vs {want}");
+}
+
+/// #34135: the part of [`shell_just_short_of_closing_a_rim_chamfer_builds`] 100 m from the origin.
+/// Moving the inner cone's generator there rounded its direction, so the band's form was 1.9e-8 mm
+/// off its own cone. That cone was not proved on the form when the record was read back, and the
+/// one worked out of the band, tilted 8.4e-9 rad, left a gap of 1.18e-4 at its edges, which the
+/// check refused. The body has the same volume, 127223843759914799987/18000000 π, and seven faces.
+#[test]
+fn shell_just_short_of_closing_a_rim_chamfer_builds_far_from_the_origin() {
+    let base = Vec3::new(100_000.0, -200_000.0, 50_000.0);
+    let c = cylinder(base, Vec3::Z, 20000.0, 30000.0).unwrap();
+    let rim = base + Vec3::new(12000.0, 16000.0, 30000.0);
+    let b = chamfer_sides(&c, &[rim], 3000.0, ChamferSide::Distance(4000.0), false).unwrap();
+    let t = 5999.99;
+    let s = shell(&b, &[base], t).unwrap_or_else(|e| panic!("wall {t}: {e}"));
+    let m = measure(&s).unwrap();
+    let want = 127_223_843_759_914_799_987.0 / 18_000_000.0 * PI;
+    assert!(rel(m.volume, want) < 1e-12, "{} vs {want}", m.volume);
+    assert_eq!(m.merged.faces, 7, "{:?}", m.merged);
 }
 
 /// #31382: a closed hollow whose sphere or torus faces show a short arc. A box's eight corners
@@ -6035,6 +6048,85 @@ fn cylinder_cut_into_nearly_axial_extruded_wall_passes_decoded_check() {
     let expected_vol = slab_vol - seg_area * dy;
     let vol = body.volume_at(1e-6).unwrap();
     assert!((vol - expected_vol).abs() < 1e-3, "volume {vol} vs expected {expected_vol}");
+}
+
+/// #28775: a Bézier turned past a quarter turn about an axis it does not reach, offset by Offset
+/// Surface. The offset of the B-spline was fitted across the circles' full-multiplicity knots and
+/// missed half the face tolerance, so the face was refused. The face offsets as a surface of
+/// revolution, its profile offset and turned. Each offset lies its distance off the face: its
+/// widest point (square to the axis, on +Z for every turn here) that much farther from the axis or
+/// nearer to it.
+#[test]
+fn offset_a_spline_revolved_past_a_quarter_turn() {
+    let pts = [(-10.0, 2.0), (-10.0, 4.0), (-5.0, 6.0), (5.0, 6.0), (10.0, 4.0), (10.0, 2.0)];
+    let mut p = [Vec2::ZERO; solidcore_record::MAX_BEZIER_CTRL];
+    for (i, (x, y)) in pts.iter().enumerate() {
+        p[i] = Vec2::new(*x, *y);
+    }
+    let chain = vec![vec![Seg2::Bezier { n: 5, p }]];
+    for angle in [2.0 * PI / 3.0, PI, 2.0 * PI] {
+        let sheet = revolve_sheet(&Plane::XY, &chain, Vec2::ZERO, Vec2::new(1.0, 0.0), 0.0, angle).unwrap();
+        let widest = measure(&sheet).unwrap().bbox.max.z;
+        // the profile's middle (t = 1/2, at x = 0, 5.125 from the axis) turned a quarter, on +Z:
+        // the face's normal there is +Z or -Z, the side every offset of it moves to
+        let side = sheet.face_normal_at(0, Vec3::new(0.0, 0.0, 5.125)).unwrap().unwrap().z;
+        assert!((side.abs() - 1.0).abs() < 1e-9, "turned {angle}: normal {side} at the widest point");
+        for d in [0.5, -0.5] {
+            let off = crate::surfaces::offset_faces(&sheet, &[0], d, 0.01).unwrap_or_else(|e| panic!("turned {angle}, offset {d}: {e}"));
+            let m = measure(&off).unwrap();
+            assert!(off.is_surface() && m.faces == 1, "turned {angle}, offset {d}: {} faces", m.faces);
+            // the widest point moves along the face's normal by the distance
+            let moved = m.bbox.max.z - widest;
+            assert!((moved - side * d).abs() < 1e-4, "turned {angle}, offset {d}: widest point moved {moved}");
+        }
+    }
+}
+
+/// #28776: a Bézier turned from a smooth pole on the axis (its first leg square to the axis, the
+/// end on it), offset by Offset Surface. The offset of the B-spline was called collapsed at the
+/// pole and the face left out, an empty body. The face offsets as a surface of revolution, its
+/// profile offset: the offset starts on the axis too, and its widest point lies the distance off
+/// the face's.
+#[test]
+fn offset_a_spline_revolved_from_a_smooth_pole() {
+    let pts = [(-10.0, 0.0), (-10.0, 4.0), (-5.0, 6.0), (5.0, 6.0), (10.0, 4.0), (10.0, 2.0)];
+    let mut p = [Vec2::ZERO; solidcore_record::MAX_BEZIER_CTRL];
+    for (i, (x, y)) in pts.iter().enumerate() {
+        p[i] = Vec2::new(*x, *y);
+    }
+    let chain = vec![vec![Seg2::Bezier { n: 5, p }]];
+    for angle in [PI / 2.0, PI, 2.0 * PI] {
+        let sheet = revolve_sheet(&Plane::XY, &chain, Vec2::ZERO, Vec2::new(1.0, 0.0), 0.0, angle).unwrap();
+        let widest = measure(&sheet).unwrap().bbox.max.z;
+        // the profile's middle (t = 1/2, at x = 0, 5.0625 from the axis) turned a quarter, on
+        // +Z: its tangent there is (6.25, 0.125), so the face's normal is within 0.02 of +Z or
+        // -Z, its sign the side every offset of it moves to (at the widest point too, where the
+        // normal is radial)
+        let normal = sheet.face_normal_at(0, Vec3::new(0.0, 0.0, 5.0625)).unwrap().unwrap().z;
+        assert!(normal.abs() > 0.999, "turned {angle}: normal {normal} at the middle");
+        let side = normal.signum();
+        for d in [0.5, -0.5] {
+            let off = crate::surfaces::offset_faces(&sheet, &[0], d, 0.01).unwrap_or_else(|e| panic!("turned {angle}, offset {d}: {e}"));
+            let m = measure(&off).unwrap();
+            assert!(off.is_surface() && m.faces == 1, "turned {angle}, offset {d}: {} faces", m.faces);
+            // the pole stays on the axis, moved the distance along it: the normal there is the
+            // axis, out of the nose (-X) on the side the face's normal leaves it
+            assert!((m.bbox.min.x - (-10.0 - side * d)).abs() < 1e-4, "turned {angle}, offset {d}: starts at {}", m.bbox.min.x);
+            // and it is a point on the axis, not a rim about it at the same axial place: the
+            // boundary reaches the axis there (the meridians' ends), and every point of it
+            // within 1e-6 of the nose along the axis is within 5e-3 of it (a nose of radius of
+            // curvature at most 4.5 leaves the axis by sqrt(2 * 4.5 * 1e-6) = 3e-3 in that
+            // much)
+            let radial = |q: &Vec3| q.y.det_hypot(q.z);
+            let nose: Vec<Vec3> = off.edge_polylines(0.01).unwrap().into_iter().flatten().filter(|q| q.x - m.bbox.min.x < 1e-6).collect();
+            assert!(nose.iter().any(|q| radial(q) < 1e-6), "turned {angle}, offset {d}: no boundary point on the axis at the nose: {nose:?}");
+            let widest_nose = nose.iter().map(radial).fold(0.0, f64::max);
+            assert!(widest_nose < 5e-3, "turned {angle}, offset {d}: a rim of radius {widest_nose} at the nose");
+            // the widest point moves along the face's normal by the distance
+            let moved = m.bbox.max.z - widest;
+            assert!((moved - side * d).abs() < 1e-4, "turned {angle}, offset {d}: widest point moved {moved}");
+        }
+    }
 }
 
 /// solidcore's refusal to move faces keeps its cause, whatever its words, for a caller that
