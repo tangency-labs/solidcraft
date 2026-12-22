@@ -573,7 +573,7 @@ pub struct SurfaceExtendParams {
     #[schemars(schema_with = "up_to_schema")]
     pub up_to: Option<Value>,
     /// True: the edges next to an extended edge are lengthened to meet it. False: the extension's
-    /// sides run square to the edge. Default: true.
+    /// sides run square to the edge. Not used by a negative distance or a hole's edge. Default: true.
     #[serde(default)]
     pub neighbours: Option<bool>,
     /// A result whose shells close stays a surface body, which Stitch makes a solid. Default:
