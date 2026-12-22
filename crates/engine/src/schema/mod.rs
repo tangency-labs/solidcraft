@@ -219,6 +219,7 @@ pub mod sketch_merge_lines;
 pub mod sketch_modify;
 pub mod sketch_pierce;
 pub mod sketch_project;
+pub mod sketch_rebuild;
 pub mod sketch_session;
 pub mod sketch_shapes;
 pub mod slicers;

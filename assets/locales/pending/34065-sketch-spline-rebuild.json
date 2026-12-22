@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.sketch.spline.rebuild": "Rebuild Spline"
+  },
+  "ar": {
+    "cmd.sketch.spline.rebuild": "إعادة بناء المنحنى الشريحي"
+  },
+  "de": {
+    "cmd.sketch.spline.rebuild": "Spline neu aufbauen"
+  },
+  "he": {
+    "cmd.sketch.spline.rebuild": "בנייה מחדש של ספליין"
+  },
+  "ja": {
+    "cmd.sketch.spline.rebuild": "スプラインを再構築"
+  },
+  "ko": {
+    "cmd.sketch.spline.rebuild": "스플라인 재구성"
+  },
+  "vi": {
+    "cmd.sketch.spline.rebuild": "Dựng lại spline"
+  },
+  "zh": {
+    "cmd.sketch.spline.rebuild": "重建样条"
+  }
+}

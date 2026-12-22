@@ -16,7 +16,9 @@ use solidcore::nurbs::crv_deviation::{certified_distance, interpolation_bound};
 use solidcore::nurbs::crv_fit::end_directions::{interp_end_directions, square_to_plane};
 use solidcore::nurbs::crv_fit::p1::{approx_knots, param_values, DerivEnd, ParamMethod};
 use solidcore::nurbs::crv_fit::p2::interp;
-use solidcore::nurbs::crv_fit::within::refit_within;
+use solidcore::nurbs::crv_fit::within::{
+    closed_curvature_continuous, refit_to_count, refit_within, WithinFit,
+};
 use solidcore::nurbs::geom::Interval;
 use solidcore::nurbs::knots::{clamped_uniform, periodic_uniform, KnotVector, Side, MAX_DEGREE};
 use solidcore::topology::edge::create_trimmed_nurbs_curve;
@@ -387,6 +389,29 @@ pub fn rebuild_within(
         }
     };
     let (start, end) = (direction(start)?, direction(end)?);
+    run("curve_fit::rebuild_within", |_| {
+        // The fit is made on the curve's own domain, so its bound is against the curve as it
+        // was given: mapped onto [0, 1] first, two knots the mapping rounds together would
+        // lose the span between them, and the bound would be against another curve.
+        rebuilt(
+            refit_within(&nurb, degree, tolerance, start, end, 4096),
+            Some(tolerance),
+            "an end the fit cannot bring to leave along its direction",
+        )
+    })?
+}
+
+/// A refit search's answer as [`rebuild_within`] and [`rebuild_spline`] give it: refused with
+/// its bound when past `tolerance`, refused (`unheld`) when within it but an end does not leave
+/// along its direction (the search stopped at its limit before the end's reach was positive,
+/// or the end's leg is too short against the rounding of its coordinates to lie along the
+/// direction), else the fit mapped onto `[0, 1]` as every curve of this module, refused when
+/// two of its knots round together there (a span of it lost), with its bound.
+fn rebuilt(
+    searched: solidcore::Result<WithinFit>,
+    tolerance: Option<f64>,
+    unheld: &'static str,
+) -> solidcore::Result<Result<(Curve, f64)>> {
     // How many spans of non-zero length a knot vector has.
     let spans = |knots: &[f64]| {
         knots
@@ -394,38 +419,123 @@ pub fn rebuild_within(
             .filter(|w| matches!(w, [a, b] if a < b))
             .count()
     };
-    run("curve_fit::rebuild_within", |_| {
-        // The fit is made on the curve's own domain, so its bound is against the curve as it
-        // was given: mapped onto [0, 1] first, two knots the mapping rounds together would
-        // lose the span between them, and the bound would be against another curve.
-        let fit = match refit_within(&nurb, degree, tolerance, start, end, 4096) {
-            Ok(fit) => fit,
-            Err(SolidError::InvalidInput { .. }) => return Ok(Err(Error::Argument)),
-            Err(e) => return Err(e),
+    let fit = match searched {
+        Ok(fit) => fit,
+        Err(SolidError::InvalidInput { .. }) => return Ok(Err(Error::Argument)),
+        Err(e) => return Err(e),
+    };
+    if tolerance.is_some_and(|t| fit.bound > t) {
+        return Ok(Err(Error::PastTolerance { bound: fit.bound }));
+    }
+    if !fit.ends_held() {
+        return Ok(Err(Error::Unsupported(unheld)));
+    }
+    let bound = fit.bound;
+    let mut unit = fit.curve;
+    let before = spans(unit.knots());
+    unit.reparam_to_interval(Interval { ul: 0.0, ur: 1.0 })?;
+    if spans(unit.knots()) != before {
+        return Ok(Err(Error::Unsupported(
+            "a rebuilt curve whose knots cannot be kept apart on [0, 1]",
+        )));
+    }
+    Ok(record_of(&unit).map(|c| (c, bound)))
+}
+
+/// `curve` (a clamped spline) rebuilt as a clamped spline of `degree` on `[0, 1]` with the
+/// fewest control points the halving search needs to keep it within `tolerance` of `curve` at
+/// every parameter, at most `most`;
+/// or, with no tolerance, with `most` control points; and the kernel's certified bound of how
+/// far it is from `curve`. The kernel's halving search makes both ([`refit_within`],
+/// [`refit_to_count`]): least squares on simple knots through `curve`'s two ends, the span with
+/// the largest bound halved, so a smaller count's knots are the first a larger one takes. From
+/// degree 2 each end leaves (or is reached) along `curve`'s own tangent there, where it has
+/// one: a rebuilt curve joined tangent to another stays tangent, and a closed curve (its ends
+/// one point, its end tangents one direction) closes tangent. As [`rebuild_within`], the fit is
+/// made on `curve`'s own domain and then mapped onto `[0, 1]`.
+///
+/// # Errors
+/// [`Error::Argument`] for a curve that is not a valid clamped spline, a degree of 0 or past
+/// the record's most ([`MAX_SPLINE_DEGREE`]), a tolerance not finite or not positive, or `most`
+/// below the first fit's control points or past 4096; [`Error::Unsupported`] for a rational
+/// spline (its refit has no certified bound yet), a closed curve curvature-continuous at its
+/// seam (the rebuild holds the seam's tangent, not its curvature: refused rather than
+/// lowered), an end the fit cannot bring to leave along its tangent, a count the search
+/// cannot reach, or knots that `[0, 1]` cannot keep apart; [`Error::PastTolerance`] with the
+/// bound the search reaches with `most` control points when that is past the tolerance (the
+/// search's ladder of knots, not every placement of `most` points); the kernel's status
+/// otherwise.
+pub fn rebuild_spline(
+    curve: &Curve,
+    degree: usize,
+    tolerance: Option<f64>,
+    most: usize,
+) -> Result<(Curve, f64)> {
+    if matches!(curve, Curve::RationalSpline { .. }) {
+        return Err(Error::Unsupported(
+            "a rational spline, whose refit has no certified bound yet",
+        ));
+    }
+    let nurb = nurb_of(curve)?;
+    if !matches!(curve, Curve::Spline { .. })
+        || degree == 0
+        || degree > MAX_SPLINE_DEGREE
+        || most > 4096
+        || tolerance.is_some_and(|t| !t.is_finite() || t <= 0.0)
+    {
+        return Err(Error::Argument);
+    }
+    run("curve_fit::rebuild_spline", |_| {
+        let (Some(&lo), Some(&hi)) = (nurb.knots().first(), nurb.knots().last()) else {
+            return Ok(Err(Error::Argument));
         };
-        if fit.bound > tolerance {
-            return Ok(Err(Error::PastTolerance { bound: fit.bound }));
-        }
-        // within the tolerance, but an end does not leave along its direction: the search
-        // stopped at its limit before the end's reach was positive, or the end's leg is too
-        // short against the rounding of its coordinates to lie along the direction
-        if !fit.ends_held() {
+        // Each end's derivatives, the position first, up to the curve's own degree.
+        let source_degree = nurb.degree();
+        let (at_lo, at_hi) = (
+            nurb.derivs(lo, Side::Right, source_degree)?,
+            nurb.derivs(hi, Side::Left, source_degree)?,
+        );
+        if closed_curvature_continuous(&at_lo, &at_hi) {
             return Ok(Err(Error::Unsupported(
-                "an end the fit cannot bring to leave along its direction",
+                "a closed curve curvature-continuous at its seam; the rebuild would keep it only tangent-continuous there",
             )));
         }
-        // Onto [0, 1], as every curve of this module. The rebuilt curve's own knots are
-        // mapped; two of them rounded together would lose a span of it.
-        let bound = fit.bound;
-        let mut unit = fit.curve;
-        let before = spans(unit.knots());
-        unit.reparam_to_interval(Interval { ul: 0.0, ur: 1.0 })?;
-        if spans(unit.knots()) != before {
+        // The curve's own direction at an end, from degree 2: its first derivative there, or
+        // where that vanishes (control points repeated at the end) the first derivative k that
+        // does not, the limiting direction: near the start the curve runs as d_k s^k / k!, so
+        // it leaves along d_k; near the end it runs as d_k (-s)^k / k!, so it arrives along
+        // (-1)^(k-1) d_k. None where every derivative vanishes (a curve of one point).
+        let direction = |d: &[Vec3], end: bool| -> Option<Vec3> {
+            if degree < 2 {
+                return None;
+            }
+            d.iter()
+                .enumerate()
+                .skip(1)
+                .find(|(_, t)| t.length_and_unit().is_some())
+                .map(|(k, t)| if end && k.is_multiple_of(2) { -*t } else { *t })
+        };
+        let (start, end) = (direction(&at_lo, false), direction(&at_hi, true));
+        let searched = match tolerance {
+            Some(t) => refit_within(&nurb, degree, t, start, end, most),
+            None => refit_to_count(&nurb, degree, most, start, end),
+        };
+        // a count the search stops short of (its spans have no floating-point room for more
+        // samples) is refused, not given as fewer points
+        if tolerance.is_none()
+            && searched
+                .as_ref()
+                .is_ok_and(|fit| fit.curve.cpts().len() != most)
+        {
             return Ok(Err(Error::Unsupported(
-                "a rebuilt curve whose knots cannot be kept apart on [0, 1]",
+                "a count of control points the search cannot reach: its spans have no floating-point room for more",
             )));
         }
-        Ok(record_of(&unit).map(|c| (c, bound)))
+        rebuilt(
+            searched,
+            tolerance,
+            "an end the fit cannot bring to leave along the curve's own tangent",
+        )
     })?
 }
 
