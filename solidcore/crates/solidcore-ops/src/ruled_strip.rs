@@ -4,8 +4,8 @@
 //! target is ([`up_to_target`]). Ops converts the arrays and runs the attempts the application
 //! builds; the kernel computes.
 
-use solidcore::Vec3;
 use solidcore::surface::ruled_strip as kernel;
+use solidcore::Vec3;
 
 pub use solidcore::surface::ruled_strip::{ANGLE_LIMIT, MAX_HALVINGS};
 

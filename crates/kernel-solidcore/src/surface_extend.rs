@@ -3103,8 +3103,9 @@ const PROBE_HALVINGS: usize = 8;
 /// one that never builds proves nothing, and the strip asked for answers for itself.
 ///
 /// A face narrower than half the probe is passed over by it, so a strip `distance` long, shorter
-/// than the probe, is asked itself too, within the body's own tolerance: near its edge the
-/// probe's would take in strips that only leave the face at a small angle.
+/// than the probe, is asked itself too, within the body's own modelling tolerance
+/// ([`Body::tolerance`]) and built as closely ([`law_strip_within`]): one on the face is found
+/// within it, and a wider one would take in short strips that leave the face at a small angle.
 fn off_the_body(body: &Body, picks: &LawChains, chain: &LawChain, rule: &Ruled, distance: Option<f64>) -> Result<()> {
     let mut reach = body.size().max(1e-6) * PROBE_REACH;
     let tol = far_tolerance(body.size(), reach);
@@ -3128,9 +3129,9 @@ fn off_the_body(body: &Body, picks: &LawChains, chain: &LawChain, rule: &Ruled, 
         Ok(probe) => on_a_face(probe, tol)?,
         Err(_) => false,
     };
-    let near = on_tolerance(body, body);
+    let near = body.tolerance();
     if let Some(d) = distance.filter(|d| !lies && *d < reach && d / 2.0 > PROBE_CLEARANCE * near)
-        && let Ok(strip) = law_strip(body, picks, chain, rule, d)
+        && let Ok(strip) = law_strip_within(body, picks, chain, rule, d, near)
     {
         lies = on_a_face(&strip, near)?;
     }
@@ -3171,13 +3172,17 @@ fn law_angle(angle: f64) -> Result<RuledMode> {
 /// the rulings' ends. The rule's face is the one beside the edges the angle is measured from
 /// ([`ExtendOptions::face`]; `None`: as Surface › Ruled chooses, over all the picks).
 fn law_strip(body: &Body, picks: &LawChains, chain: &LawChain, rule: &Ruled, distance: f64) -> Result<Body> {
+    law_strip_within(body, picks, chain, rule, distance, far_tolerance(body.size(), distance))
+}
+
+/// [`law_strip`] whose far edge passes within `tol` of the rulings' ends.
+fn law_strip_within(body: &Body, picks: &LawChains, chain: &LawChain, rule: &Ruled, distance: f64, tol: f64) -> Result<Body> {
     let branches = |e: KernelError| match e {
         KernelError::Invalid(m) if m.contains("chain") || m.contains("branch") || m.contains("loop") => {
             KernelError::Invalid(format!("a law extension takes chains of edges, open or closed: {m}"))
         }
         e => e,
     };
-    let tol = far_tolerance(body.size(), distance);
     crate::surface_ruled::ruled_surface_close(body, &chain.at, &Ruled { distance, ..*rule }, tol, picks.beside.as_ref()).map_err(branches)
 }
 
