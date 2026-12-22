@@ -1548,6 +1548,7 @@ fn finish_patches(
             feature.trimmed_crossing_base_patches,
         );
         put_patch(patches, pid, patch)?;
+        feature.feat_rebuilt = r.is_ok();
         match r {
             Ok(()) => {
                 if let Some(first) = feature.loops.first_mut() {
@@ -2289,12 +2290,9 @@ fn join_patches(
     let mut faces: Vec<FaceId> = Vec::new();
     let mut patch = new_brep(k)?;
 
-    // A feature join can imprint the base's patches in place. Returning
-    // every slot is necessary but a failed merge can leave its sheet partial.
-    let base_rebuilt = feature.base_rebuilt;
-    if !base_loops && feature.use_b_patch_for_f {
-        feature.base_rebuilt = false;
-    }
+    // A feature join can imprint both operands before it fails. Try it on
+    // copies when the base still needs the individual sheets.
+    let shared = !base_loops && feature.use_b_patch_for_f;
     for l in &feature.loops {
         let tid = if base_loops {
             l.base_patch
@@ -2302,12 +2300,22 @@ fn join_patches(
             l.feat_patch
         }
         .ok_or_else(|| defect(PATCH_GONE))?;
-        let this = take_patch(patches, tid)?;
+        let this = if shared {
+            copy_patch(k, patches, tid)?
+        } else {
+            take_patch(patches, tid)?
+        };
         let tol = tol::brep_zone_tol_3d(k, &this, SmallTopoType::default());
 
         // Merge the invalid patches together
         let (merged, this, stat) = piecewise_merge(k, patch, this, tol)?;
-        put_patch(patches, tid, this)?;
+        if !shared {
+            put_patch(patches, tid, this)?;
+        } else if stat.as_ref().is_err_and(refused_projection) {
+            // A refused projection calls the shared geometry itself into
+            // question, even when the join has not modified the base.
+            feature.base_rebuilt = false;
+        }
         stat?;
         patch = merged;
         // Save edges
@@ -2324,7 +2332,6 @@ fn join_patches(
         }
     }
 
-    feature.base_rebuilt = base_rebuilt;
     let curves = edge_curves(side_brep(base, feature, target)?, &loop_edges)?;
     {
         let tgt = side_brep_mut(base, feature, target)?;
@@ -3470,6 +3477,116 @@ mod tests {
             let cause = open_loop(&feature).unwrap().cause.as_ref().unwrap();
             assert_eq!(cause.intersect_failure(), Some(&expected));
         }
+    }
+
+    #[test]
+    fn an_ordinary_feature_merge_failure_leaves_shared_sheets_intact() {
+        use crate::error::intersect::IntersectFailure::NotSetUp;
+        let mut k = Kernel::default();
+        let mut patches = Vec::new();
+        let mut feature = Feature {
+            base_rebuilt: true,
+            use_b_patch_for_f: true,
+            ..Feature::default()
+        };
+        // Merging the overlapping boxes imprints both before the fault.
+        for d in [0., 0.5] {
+            let sheet = create_box(&mut k, Point3::new(d, d, d), 1., 1., 1.).unwrap();
+            let id = add_patch(&mut patches, sheet);
+            let mut rim = FeatureLoop::new(
+                Vec::new(),
+                RebuildBrepType::ExtendSurface,
+                RebuildBrepType::FromOtherBrep,
+            );
+            rim.base_patch = Some(id);
+            rim.feat_patch = Some(id);
+            feature.loops.push(rim);
+        }
+        REFUSE_PATCH.set(Some((1, SolidError::intersect(OP, NotSetUp))));
+        let error = join_patches(
+            &mut k,
+            &mut Brep::new(),
+            &mut feature,
+            &mut patches,
+            Side::Feature,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(error.intersect_failure(), Some(&NotSetUp));
+        for sheet in &patches {
+            let b = sheet.as_ref().unwrap();
+            assert_eq!(bp1::faces(b, None).unwrap().len(), 6);
+            assert_eq!(bp1::edges(b, None).unwrap().len(), 12);
+            assert_eq!(bp1::vertices(b, None).unwrap().len(), 8);
+        }
+        assert!(feature.base_rebuilt);
+    }
+
+    #[test]
+    fn a_feature_join_failure_cannot_consume_the_requested_base_patches() {
+        use crate::error::intersect::IntersectFailure::NotSetUp;
+        use crate::surface::surface::SurfaceKind;
+        // An explicitly uncapped base has empty patches. They cannot close
+        // the extracted cylinder, so it tries a second, joined feature patch.
+        for fail_after in [None, Some(0), Some(1)] {
+            let mut k = Kernel::default();
+            let plate = create_box(&mut k, Point3::ZERO, 40., 30., 5.).unwrap();
+            let drill = create_cylinder(&mut k, Point3::new(20., 15., -1.), 5., 7.).unwrap();
+            let mut b = crate::boolean::api_brep::boolean_difference(&mut k, plate, drill).unwrap();
+            let wall = bp1::faces(&b, None)
+                .unwrap()
+                .into_iter()
+                .find(|&f| {
+                    matches!(
+                        b.face(f).unwrap().surface.as_ref().unwrap().kind(),
+                        SurfaceKind::Cone(_)
+                    )
+                })
+                .unwrap();
+            let mut ex = FeatureExecutive::new(&mut k, &mut b).unwrap();
+            ex.add_feature(
+                &mut k,
+                &[wall],
+                RebuildBrepType::None,
+                RebuildBrepType::FromOtherBrep,
+            )
+            .unwrap()
+            .unwrap();
+            let miss = SolidError::intersect(OP, NotSetUp);
+            assert!(!refused_projection(&miss));
+            REFUSE_PATCH.set(fail_after.map(|skip| (skip, miss)));
+            let got = ex.do_defeature(&mut k);
+            assert!(REFUSE_PATCH.take().is_none(), "feature merge not reached");
+            assert!(got.unwrap().is_empty());
+            let feature = &ex.features()[0];
+            assert!(feature.base_rebuilt && feature.base_was_applied);
+            assert!(!feature.feat_rebuilt && !feature.feat_was_applied);
+            assert_eq!(bp1::faces(&b, None).unwrap().len(), 6);
+        }
+    }
+
+    #[test]
+    fn a_joined_cap_the_feature_rejects_is_not_reported_rebuilt() {
+        let mut k = Kernel::default();
+        let mut patches = Vec::new();
+        let mut rim = FeatureLoop::new(
+            Vec::new(),
+            RebuildBrepType::ExtendSurface,
+            RebuildBrepType::FromOtherBrep,
+        );
+        rim.base_patch = Some(add_patch(&mut patches, Brep::new()));
+        let mut feature = Feature {
+            loops: vec![rim],
+            fbrep: Some(Brep::new()),
+            base_rebuilt: true,
+            feat_rebuilt: true,
+            joined_patches: true,
+            ..Feature::default()
+        };
+        finish_patches(&mut k, &mut Brep::new(), &mut feature, &mut patches, false).unwrap();
+        assert!(feature.loops[0].feat_patch.is_none());
+        assert!(!feature.feat_rebuilt);
+        assert!(feature.base_rebuilt);
     }
 
     #[test]

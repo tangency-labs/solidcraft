@@ -1683,8 +1683,8 @@ fn uv_curve_gap(
     Ok(gap.map_or((0.0, 0.0), |g| (g.max_dist, g.max_dev)))
 }
 
-/// The two component maxima can come from different spans. When their
-/// norm is inconclusive, enclose the gap on the actual emitted cubics.
+/// Enclose the gap on the emitted cubics. The normal and transverse
+/// maxima alone need not occur at the same parameter.
 /// Check the raw knots: grouping nearby knots could change the polynomial.
 pub(in crate::intersect) fn trace_gap(
     k: &Kernel,
