@@ -3516,9 +3516,10 @@ fn missing_save_cache(
         let feature = s.doc.feature(result.id).map_or("a timeline feature", |f| f.name.as_str());
         Some(format!("feature {feature} has an error"))
     };
-    // A successful design without bodies has nothing to cache, also while its sketch is open.
+    // An evaluated design without bodies has nothing to cache, also while its sketch is open or
+    // when a feature has an error (the timeline shows that error, as it does with bodies, #36718).
     // Editing an earlier sketch moves the marker, which can hide bodies of later features.
-    // Cancellation also leaves error-free, bodyless results, but active features were skipped.
+    // Cancellation also leaves bodyless results, but active features were skipped.
     let evaluated = s.model.results.len() == s.doc.features.len()
         && s.doc
             .features
@@ -3526,7 +3527,7 @@ fn missing_save_cache(
             .zip(&s.model.results)
             .enumerate()
             .all(|(i, (f, r))| r.id == f.id && (!r.skipped || f.suppressed || i >= s.doc.marker.unwrap_or(usize::MAX)));
-    if evaluated && s.model.state().bodies.is_empty() && first_error().is_none() && (s.active_sketch.is_none() || s.doc.marker.is_none()) {
+    if evaluated && s.model.state().bodies.is_empty() && (s.active_sketch.is_none() || s.doc.marker.is_none()) {
         return None;
     }
     let reason = if s.active_sketch.is_some() {
@@ -3534,7 +3535,8 @@ fn missing_save_cache(
     } else if s.moved_uncaptured() {
         "a component was moved and its position not captured yet".into()
     } else if s.model.state().bodies.is_empty() {
-        first_error().unwrap_or_else(|| "there are no evaluated bodies to cache".into())
+        // The evaluation was cut short: that is the reason, whatever error came before it.
+        "there are no evaluated bodies to cache".into()
     } else if let Some(refusal) = solidcraft_io::take_last_cache_refusal() {
         refusal
     } else if let Some(reason) = skip_reason.or_else(|| s.model.cache_skip_reason(&s.doc)) {
@@ -11187,10 +11189,37 @@ Shape { geometry Box { size 2 2 2 } }",
         let _ = std::fs::remove_file(format!("{}.bak", path.display()));
     }
 
-    /// When every non-skipped feature has an error (no valid bodies to cache), saving omits the
-    /// cache and still reports `cache_not_saved` naming the failing feature (#18815).
+    /// A design with no bodies has nothing to store, also when a feature has an error: a save
+    /// says nothing of the model cache, as a save of the same error beside a body does. A 5 mm
+    /// sketch fillet rounds the corner whose edge Fillet1 rounds, so Fillet1 loses its edge; the
+    /// plate is then removed (#36718).
     #[test]
-    fn saving_when_all_features_fail_reports_missing_cache() {
+    fn saving_a_failed_feature_without_bodies_says_nothing_of_the_model_cache() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane":"XY"})).unwrap();
+        s.execute("sketch.line", &json!({"points":[[0,0],[40,0],[40,30],[0,30]],"closed":true})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.extrude", &json!({"distance":"2 mm"})).unwrap();
+        s.execute("solid.fillet", &json!({"edges":[[0,0,1]],"radius":"5 mm","name":"Fillet1"})).unwrap();
+        s.execute("sketch.fillet", &json!({"sketch":1,"points":["l4.end"],"radius":"5 mm"})).unwrap();
+        let failed = |s: &Session| s.model.results.iter().filter(|r| r.error.is_some()).map(|r| r.name.clone()).collect::<Vec<_>>();
+        for (file, bodies) in [("with-body.sc", 1), ("no-body.sc", 0)] {
+            if bodies == 0 {
+                s.execute("solid.remove", &json!({"bodies":["Body1"]})).unwrap();
+            }
+            assert_eq!((s.model.state().bodies.len(), failed(&s)), (bodies, vec!["Fillet1".to_string()]), "{file}");
+            let saved = s.execute("file.save", &json!({"path":dir.path().join(file)})).unwrap();
+            assert!(saved.get("cache_not_saved").is_none(), "{file}: {saved}");
+            assert!(!saved.to_string().contains("Model cache not saved"), "{file}: {saved}");
+        }
+    }
+
+    /// When every non-skipped feature has an error there are no bodies to cache: saving leaves the
+    /// cache out without a warning (#18815, #36718). One whose evaluation was cut short after the
+    /// error still warns, and gives that as the reason, not the error.
+    #[test]
+    fn saving_when_all_features_fail_has_no_cache_to_miss() {
         let path = std::env::temp_dir().join(format!("solidcraft-cache-all-error-{}.sc", std::process::id()));
         let mut s = Session::default();
         s.execute("solid.box", &json!({"length":20,"width":20,"height":20,"name":"Block"})).unwrap();
@@ -11198,11 +11227,16 @@ Shape { geometry Box { size 2 2 2 } }",
         s.execute("timeline.suppress", &json!({"feature":"Block","suppressed":true})).unwrap();
         assert!(s.model.state().bodies.is_empty() && s.model.results.iter().any(|r| r.error.is_some()));
         let saved = s.execute("file.save", &json!({"path":path})).unwrap();
-        let notice = saved["cache_not_saved"].as_str().expect("omitted cache must report the failing feature");
-        assert!(notice.contains("Round") && notice.contains("error"), "{notice}");
-        assert_eq!(saved["warnings"][0], notice);
+        assert!(saved.get("cache_not_saved").is_none(), "{saved}");
+        assert!(!saved.to_string().contains("Model cache not saved"), "{saved}");
         let bytes = std::fs::read(&path).unwrap();
-        assert!(!solidcraft_io::DesignContainerReader::new(std::io::Cursor::new(&bytes)).unwrap().has_model_cache());
+        let reader = DesignContainerReader::new(Cursor::new(bytes.as_slice())).unwrap();
+        assert!(!reader.has_model_cache());
+
+        // Block skipped without being suppressed, as a cancelled evaluation leaves it.
+        s.doc_mut().features[0].suppressed = false;
+        let notice = missing_save_cache(&s, true, None, Some(&reader)).unwrap();
+        assert!(notice.contains("there are no evaluated bodies to cache") && !notice.contains("Round"), "{notice}");
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(format!("{}.bak", path.display()));
