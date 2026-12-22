@@ -680,8 +680,7 @@ impl Brep {
     }
 
     /// [`Brep::fillet_variable_chain`] with a law through the points of [`Brep::hold_line_radii`]:
-    /// each radius belongs to the edges' own parameter, and past the chain's ends the law runs on
-    /// straight.
+    /// each radius belongs to the edges' own parameter.
     pub fn fillet_measured_chain(
         &self,
         edges: &[[f64; 3]],

@@ -5416,6 +5416,12 @@ impl crate::blend::fillet_intersector::FilletSolverOps for IntersectorSolver<'_>
         self.ops.radius_corner_parameters()
     }
 
+    fn cuts_crowded_ends(&mut self) -> bool {
+        self.ops
+            .variable_radius_mut()
+            .is_some_and(|v| v.fillet_law().measured)
+    }
+
     /// The solver's virtual `IsAtRadiusCorner` (the fork's 6eecf04).
     fn is_at_radius_corner(&mut self, point: &TsectPnt) -> bool {
         self.ops.is_at_radius_corner(point)

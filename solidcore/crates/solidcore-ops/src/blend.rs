@@ -9473,8 +9473,8 @@ pub fn fillet_variable_chain_from_section(
 }
 
 /// [`fillet_variable_chain_from`] with a law read off the chain, a hold line's
-/// ([`hold_line_radii`]): each radius belongs to the edges' own parameter, and past the chain's
-/// ends the law runs on straight ([`FilletLaw::measured_along_its_edge`]).
+/// ([`hold_line_radii`]): each radius belongs to the edges' own parameter
+/// ([`FilletLaw::measured_along_its_edge`]).
 ///
 /// # Errors
 /// As [`fillet_variable_chain_from`].
@@ -9487,7 +9487,7 @@ pub fn fillet_measured_chain_from(
     radii: &[f64],
 ) -> Result<()> {
     variable_chain(body, edges, start, (degree, knots, radii), &|law| {
-        law.measured_along_its_edge()
+        Ok(law.measured_along_its_edge())
     })
 }
 

@@ -100,8 +100,8 @@ fn checked_chain(made: Body) -> Result<Body> {
 }
 
 /// The seam at `edges` rounded with the rolling ball whose contact with one of its faces follows
-/// the hold line `hold`: the law of [`hold_line_law`], which it is built with as read off the seam
-/// (at the seam's own parameter, and straight on past its ends).
+/// the hold line `hold`: the law of [`hold_line_law`], which it is built with as read off the seam,
+/// at the seam's own parameter.
 pub fn fillet_hold_line(body: &Body, edges: &[Vec3], hold: &[Vec3], first: usize, at: Vec3) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "fillet_hold_line");
     let law = hold_line_law(body, edges, hold, first, at)?;

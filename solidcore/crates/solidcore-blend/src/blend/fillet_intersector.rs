@@ -562,6 +562,12 @@ pub trait FilletSolverOps {
         Ok(Vec::new())
     }
 
+    /// Not upstream: whether the stations crowded at the trace's ends are cut off
+    /// ([`uncrowded`]): the solver's law was read off its edge (`FilletLaw::measured`).
+    fn cuts_crowded_ends(&mut self) -> bool {
+        false
+    }
+
     /// `IsAtRadiusCorner(crTsectPnt)` (virtual, the fork's 6eecf04): whether the point lies
     /// where the radius has a corner. `false` by default.
     fn is_at_radius_corner(&mut self, _point: &TsectPnt) -> bool {
@@ -1062,6 +1068,36 @@ fn geom_rail(pseudo: &FilletBrep, geom: FilletGeomId, rail: usize) -> Result<Edg
 }
 
 // ---- helpers --------------------------------------------------------------------------------
+
+/// The share of a trace's length within which [`uncrowded`] keeps one station at each end.
+const CROWDED_END: f64 = 0.005;
+
+/// The stations `pnts` of a trace without those crowded at its ends: of the stations within
+/// [`CROWDED_END`] of the trace's length of an end only the one furthest in is kept.
+///
+/// Out on its run-on, past the edge's end, a trace stops where the continued faces and law take no
+/// round further. It comes up to that place in ever shorter steps, down to about 1e-8, and the
+/// skin then runs through sections one on the other: the solve between two of them and the skin
+/// itself fail by the chance of a rounding. The run-on only carries the round over its faces' ends,
+/// so the last half a hundredth of it is not missed. No span is made longer, so each is still
+/// within the tolerance it was accepted at.
+fn uncrowded(pnts: Vec<TsectPnt>) -> Vec<TsectPnt> {
+    let (Some(start), Some(end)) = (
+        pnts.first().map(|p| p.curve_parameter),
+        pnts.last().map(|p| p.curve_parameter),
+    ) else {
+        return pnts;
+    };
+    let near = CROWDED_END * (end - start);
+    let from = pnts.iter().rposition(|p| p.curve_parameter - start < near);
+    let to = pnts.iter().position(|p| end - p.curve_parameter < near);
+    match (from, to) {
+        (Some(from), Some(to)) if to > from + 1 => {
+            pnts.into_iter().take(to + 1).skip(from).collect()
+        }
+        _ => pnts,
+    }
+}
 
 /// A status upstream ignores: `Unported` still propagates.
 fn keep_unported<T>(r: Result<T>) -> Result<Option<T>> {
@@ -2242,6 +2278,11 @@ impl<'s, 't, O: SolutionObject + 't, G: Clone> FilletIntersector<'s, 't, O, G> {
                     }
                 }
             }
+        }
+
+        // (not upstream) nor do the stations crowded at either end carry anything
+        if solver.cuts_crowded_ends() {
+            pnts = uncrowded(pnts);
         }
 
         // 4. Build array of knots
@@ -3656,6 +3697,34 @@ mod tests {
                 [1.0, 0.0, 1.0],
             ]),
         )
+    }
+
+    /// Of the stations within a half of a hundredth of an end one is kept, the furthest in: over
+    /// 0 to 10 those before 0.05 and after 9.95. A trace with none crowded keeps its ends, and one
+    /// that is all in the crowds is left as it is.
+    #[test]
+    fn stations_crowded_at_a_traces_ends_are_cut_to_the_one_furthest_in() {
+        let kept = |ts: &[f64]| {
+            let pnts = ts
+                .iter()
+                .map(|&t| {
+                    let mut p = TsectPnt::new();
+                    p.curve_parameter = t;
+                    p
+                })
+                .collect();
+            uncrowded(pnts)
+                .iter()
+                .map(|p| p.curve_parameter)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            kept(&[0.0, 1e-8, 4e-6, 0.04, 0.06, 5.0, 9.94, 9.96, 9.9999, 10.0]),
+            [0.04, 0.06, 5.0, 9.94, 9.96]
+        );
+        assert_eq!(kept(&[0.0, 5.0, 10.0]), [0.0, 5.0, 10.0]);
+        assert_eq!(kept(&[0.0, 0.01, 10.0]), [0.0, 0.01, 10.0]);
+        assert!(kept(&[]).is_empty());
     }
 
     /// A caller's solver built by `from_parts` has no surface generator: asking it for
