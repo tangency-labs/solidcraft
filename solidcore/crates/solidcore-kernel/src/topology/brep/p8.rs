@@ -2394,40 +2394,9 @@ mod tests {
     /// side covers its trim against the definition, so its tolerance is at least that bound.
     #[test]
     fn a_natural_side_on_a_blend_covers_the_nets_own_bound() {
-        use crate::nurbs::b_spline_surface::BSplineSurface;
-        use crate::surface::procedural_blend::{BlendDefinitionInput, ProceduralBlend};
-
-        let k = Kernel::default();
-        let square = |z: f64| {
-            BSplineSurface::create_bilinear_surface(
-                Point3::new(0.0, 0.0, z),
-                Point3::new(10.0, 0.0, z),
-                Point3::new(0.0, 10.0, z),
-                Point3::new(10.0, 10.0, z),
-            )
-            .unwrap()
-        };
-        let line = BSplineCurve::create_line_segment(
-            3,
-            Point3::new(0.0, 0.0, 0.0),
-            Point3::new(1.0, 0.0, 0.0),
-        )
-        .unwrap();
-        let (s0, s1) = (Surface::from(square(0.0)), Surface::from(square(1.0)));
         for (bound, covers) in [(1e-9, false), (1e-4, true)] {
-            let input = BlendDefinitionInput {
-                supports: [&s0, &s1],
-                sides: [1.0, -1.0],
-                offsets: [2.0, 2.0],
-                law: None,
-                order: 1,
-                thumbweight: 0.0,
-                leader: &line,
-                seeds: [&line, &line],
-                bound,
-                chamfer: None,
-            };
-            let blend = ProceduralBlend::create(&k, &square(0.0), &input, |_, w| w < 1.0).unwrap();
+            let (k, mut blend) = crate::surface::extend::test_support::round_blend(1, true);
+            blend.def.bound = bound;
             let surface = Surface::from(blend);
             let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
             let (made, b) = with_brep(|k, b, fenv| {
@@ -2451,6 +2420,59 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A blend whose definition has no section where a side runs (here nowhere on its toy net)
+    /// still gives a face, on edges without trims: a side that does not lift is not kept.
+    #[test]
+    fn a_blend_whose_sides_do_not_lift_still_gives_a_face() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::surface::procedural_blend::{BlendDefinitionInput, ProceduralBlend};
+
+        let k = Kernel::default();
+        let square = |z: f64| {
+            BSplineSurface::create_bilinear_surface(
+                Point3::new(0.0, 0.0, z),
+                Point3::new(10.0, 0.0, z),
+                Point3::new(0.0, 10.0, z),
+                Point3::new(10.0, 10.0, z),
+            )
+            .unwrap()
+        };
+        let line = BSplineCurve::create_line_segment(
+            3,
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let (s0, s1) = (Surface::from(square(0.0)), Surface::from(square(1.0)));
+        let input = BlendDefinitionInput {
+            supports: [&s0, &s1],
+            sides: [1.0, -1.0],
+            offsets: [2.0, 2.0],
+            law: None,
+            order: 1,
+            thumbweight: 0.0,
+            leader: &line,
+            seeds: [&line, &line],
+            bound: 1e-6,
+            chamfer: None,
+        };
+        let blend = ProceduralBlend::create(&k, &square(0.0), &input, |_, w| w < 1.0).unwrap();
+        let surface = Surface::from(blend);
+        let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+        let middle = domain.evaluate(0.0, 0.5);
+        assert!(surface.evaluate_point(&k, middle).is_err());
+        let (made, b) = with_brep(|k, b, fenv| {
+            create_face_in_region_from_surface(k, b, None, Some(surface), &domain, fenv)
+        });
+        let face = made.unwrap().face;
+        let edges = crate::topology::topology_traverser::face_edges(&b, face).unwrap();
+        assert_eq!(edges.len(), 4);
+        assert!(b
+            .edgeuses()
+            .iter()
+            .all(|(_, eu)| eu.uv_trim_curve.is_none()));
     }
 
     #[test]
