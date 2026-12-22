@@ -20,6 +20,7 @@ use std::io::Cursor;
 
 use serde_json::{Value, json};
 use solidcraft_doc::Document;
+use solidcraft_io::formats::{self, BrepRead, ImportTarget, MeshRead, ReadOptions};
 use solidcraft_io::{DesignContainerReader, Format, StepAssemblyRoot};
 
 use super::CommandSpec;
@@ -597,7 +598,7 @@ pub(crate) const GEOMETRY_MESSAGE: &str =
 fn usd_geometry(p: &Value, path: &str, cmd: &str) -> Result<solidcraft_io::UsdGeometry> {
     match p.get("geometry") {
         None | Some(Value::Null) => Ok(solidcraft_io::UsdGeometry::default()),
-        Some(_) if !solidcraft_io::is_usd_path(path) => Err(bad(cmd, "`geometry` applies to OpenUSD files only")),
+        Some(_) if !formats::takes(path, "geometry") => Err(bad(cmd, "`geometry` applies to OpenUSD files only")),
         Some(v) => v.as_str().and_then(solidcraft_io::UsdGeometry::parse).ok_or_else(|| bad(cmd, GEOMETRY_MESSAGE)),
     }
 }
@@ -1286,33 +1287,19 @@ fn add_mesh(
     crease_angle: Option<f64>,
 ) -> Result<Value> {
     let err = |e: solidcraft_io::IoError| EngineError::Other(format!("{path}: {e}"));
-    let gltf = solidcraft_io::is_gltf_path(path);
-    let usd = solidcraft_io::is_usd_path(path);
-    // An OpenUSD file says which axis is up (Y when it says nothing).
-    let mut file_y_up = gltf;
     // A mesh file is read up to the limit for STEP and import files, which Preferences raise
     // (#17446, #14548).
     let bytes = solidcraft_io::limits::read(path, solidcraft_io::limits::Kind::Step).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
-    let (mut mf, plan, looks, mut prepared) = if gltf {
-        let dir = std::path::Path::new(path).parent().map(std::path::Path::to_path_buf).unwrap_or_default();
-        let mut load =
-            |name: &str| solidcraft_io::limits::read(&dir.join(name).to_string_lossy(), solidcraft_io::limits::Kind::Step).map_err(|e| e.to_string());
-        let mut g = solidcraft_io::read_gltf(&bytes, path, &mut load).map_err(err)?;
-        if !import::mesh_plan_fits(&g.plan) {
-            g.flatten();
-        }
-        (g.feature, Some(g.plan), g.looks, None)
-    } else if usd {
-        let (mut g, y_up) = solidcraft_io::read_usd(&bytes, path).map_err(err)?;
-        file_y_up = y_up;
-        if !import::mesh_plan_fits(&g.plan) {
-            g.flatten();
-        }
-        (g.feature, Some(g.plan), g.looks, None)
-    } else {
-        let (feature, prepared) = solidcraft_io::mesh_import_feature_in_prepared(&bytes, path, unit.map_or(1.0, |(_, mm)| mm)).map_err(err)?;
-        (feature, None, Vec::new(), prepared)
-    };
+    // The files it names (a glTF file's buffers) are read from its folder, as the file itself is.
+    let dir = std::path::Path::new(path).parent().map(std::path::Path::to_path_buf).unwrap_or_default();
+    let mut load =
+        |name: &str| solidcraft_io::limits::read(&dir.join(name).to_string_lossy(), solidcraft_io::limits::Kind::Step).map_err(|e| e.to_string());
+    let read_options = ReadOptions { mm_per_unit: unit.map_or(1.0, |(_, mm)| mm), ..Default::default() };
+    let MeshRead { mut import, y_up: file_y_up, mut prepared } = formats::read_mesh(&bytes, path, &read_options, &mut load).map_err(err)?;
+    if !import::mesh_plan_fits(&import.plan) {
+        import.flatten();
+    }
+    let solidcraft_io::GltfImport { feature: mut mf, plan, looks } = import;
     drop(bytes);
     if let Some(angle) = crease_angle
         && let solidcraft_doc::FeatureKind::MeshImport { meshes, .. } = &mut mf.kind
@@ -1335,10 +1322,7 @@ fn add_mesh(
     }
     let fname = name.filter(|n| !n.trim().is_empty()).unwrap_or(&mf.name).to_string();
     let cname = import::component_name(path, name);
-    let tree = match &plan {
-        Some(p) if !p.places.is_empty() => import::Tree::Mesh(p),
-        _ => import::Tree::Flat(prepared),
-    };
+    let tree = if plan.places.is_empty() { import::Tree::Flat(prepared) } else { import::Tree::Mesh(&plan) };
     let (id, placed) = import::add_in_component(s, mf.kind, &fname, mf.body_names, &[], &[], &[], &cname, tree, false)?;
     let bodies = created_bodies(s, id);
     // The materials' looks, body by body (the bodies are built in the file's order).
@@ -1350,7 +1334,7 @@ fn add_mesh(
         }
         s.refresh();
     }
-    let turned = if (gltf || usd) && y_up.unwrap_or(file_y_up) { turn_up(s, &placed)? } else { None };
+    let turned = if file_y_up.is_some_and(|file| y_up.unwrap_or(file)) { turn_up(s, &placed)? } else { None };
     // After the turn, so it is the stood-up mesh that sits on Z = 0.
     let moved = if origin { import::move_to_origin(s, &placed)? } else { None };
     let fname = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
@@ -1407,10 +1391,10 @@ struct ExactInserted {
 fn add_usd_exact(s: &mut Session, path: &str, name: Option<&str>, y_up: Option<bool>, origin: bool) -> Result<Value> {
     let profiled = solidcraft_profile::enabled().then(solidcraft_profile::mark);
     let bytes = solidcraft_io::limits::read(path, solidcraft_io::limits::Kind::Step).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
-    let (sf, file_y_up) = solidcraft_io::usd_import_feature(&bytes, path, solidcraft_io::StepNames::default())
-        .map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
+    let BrepRead { feature: sf, y_up: file_y_up } =
+        formats::read_brep(&bytes, path, &ReadOptions::default()).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     let options = StepOptions {
-        y_up: y_up.unwrap_or(file_y_up),
+        y_up: y_up.or(file_y_up).unwrap_or(false),
         names: solidcraft_io::StepNames::default(),
         folder: false,
         history: false,
@@ -1460,7 +1444,7 @@ fn mesh_up(p: &Value, path: &str, cmd: &str) -> Result<Option<bool>> {
     if p.get("up").is_none_or(Value::is_null) {
         return Ok(None);
     }
-    if !solidcraft_io::is_gltf_path(path) && !solidcraft_io::is_usd_path(path) {
+    if !formats::takes(path, "up") {
         return Err(bad(cmd, "`up` applies to STEP, IGES, glTF and OpenUSD files only"));
     }
     Ok(Some(step_options(p, cmd)?.y_up))
@@ -1481,7 +1465,7 @@ fn mesh_units(p: &Value, path: &str, cmd: &str) -> Result<Option<(&'static str, 
             .ok_or_else(|| bad(cmd, format!("`units` must be one of {} (not `{u}`)", names())))?,
         Some(_) => return Err(bad(cmd, format!("`units` must be one of {}", names()))),
     };
-    if solidcraft_io::is_gltf_path(path) || solidcraft_io::is_usd_path(path) || path.to_ascii_lowercase().ends_with(".3mf") {
+    if !formats::takes(path, "units") {
         return Err(bad(cmd, "`units` applies to STL, OBJ and PLY files only: a 3MF, glTF or OpenUSD file states its own"));
     }
     Ok(Some(unit))
@@ -1490,7 +1474,7 @@ fn mesh_units(p: &Value, path: &str, cmd: &str) -> Result<Option<(&'static str, 
 fn insert_mesh(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "file.insert_mesh";
     let path = path_arg(p, cmd)?;
-    if !solidcraft_io::is_mesh_path(path) && !solidcraft_io::is_ply_path(path) {
+    if !formats::reads_as(path, ImportTarget::Mesh) {
         return Err(bad(
             cmd,
             "only 3MF, STL, OBJ, PLY, glTF and OpenUSD files (.3mf, .stl, .obj, .ply, .glb, .gltf, .usd, .usda, .usdc, .usdz) can be inserted as meshes",
@@ -2503,11 +2487,10 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     } else if p.get("options").is_some_and(|v| !v.is_null()) {
         return Err(bad("doc.open", "`options` applies to files an importer plugin opens"));
     }
-    if !solidcraft_io::is_step_path(path) && p.get("names").is_some_and(|v| !v.is_null()) {
+    if !formats::takes(path, "names") && p.get("names").is_some_and(|v| !v.is_null()) {
         return Err(bad("doc.open", "`names` applies to STEP and IGES files only"));
     }
-    let gltf_or_usd = solidcraft_io::is_gltf_path(path) || solidcraft_io::is_usd_path(path);
-    if !solidcraft_io::is_step_path(path) && !gltf_or_usd && p.get("up").is_some_and(|v| !v.is_null()) {
+    if !formats::takes(path, "up") && p.get("up").is_some_and(|v| !v.is_null()) {
         return Err(bad("doc.open", "`up` applies to STEP, IGES, glTF and OpenUSD files only"));
     }
     if !solidcraft_io::is_mesh_path(path) && p.get("origin").is_some_and(|v| !v.is_null()) {
@@ -3358,20 +3341,16 @@ fn rename_design(s: &mut Session, from: &str, to: &str) {
 /// The kind of file `doc.open` reads `path` as when that is not a design, by its extension. A
 /// design saved under such a name would not open again as the design (#9745).
 fn other_file_kind(path: &str) -> Option<&'static str> {
-    if solidcraft_io::is_step_path(path) {
-        Some("a STEP or other CAD exchange file")
-    } else if solidcraft_io::is_mesh_path(path) {
-        Some("a mesh")
-    } else if super::drawing_import_command(path).is_some() {
-        Some("a 2D drawing")
-    } else if solidcraft_io::is_point_cloud_path(path) {
-        Some("a point cloud")
-    } else if solidcraft_io::is_drawing_path(path) {
-        Some("a SolidCraft drawing")
-    } else if solidcraft_io::is_template_path(path) {
-        Some("a SolidCraft drawing template")
-    } else {
-        None
+    if solidcraft_io::is_template_path(path) && !solidcraft_io::is_drawing_path(path) {
+        return Some("a SolidCraft drawing template");
+    }
+    match formats::target_of(path)? {
+        ImportTarget::Brep => Some("a STEP or other CAD exchange file"),
+        ImportTarget::Mesh => Some("a mesh"),
+        ImportTarget::Sketch => Some("a 2D drawing"),
+        ImportTarget::PointCloud => Some("a point cloud"),
+        ImportTarget::Drawing => Some("a SolidCraft drawing"),
+        ImportTarget::Design | ImportTarget::Kicad => None,
     }
 }
 
