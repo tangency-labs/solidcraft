@@ -17,16 +17,23 @@ use crate::{KernelError, OffsetCorners, OffsetKeptApart, Result};
 /// sharp edge they come apart ([`OffsetCorners::Apart`]). `tolerance`: how far apart two
 /// offsets' edges may be and still be one edge. A distance of zero copies the faces. The
 /// history is over `[body]`: each face is the offset of the one it came from.
+///
+/// Where the stitch of the moved faces fails, that is the answer
+/// (`surfaces::offset_faces_as_stitched`): the callers (Frame Trim's cope) have their own
+/// way past a refused offset. Surface Offset ([`offset_surface_with`]) offsets faces whose sources
+/// share no edge apart instead (#34218).
 pub fn offset_surface(body: &Body, faces: &[usize], distance: f64, tolerance: f64) -> Result<Body> {
     let picked = picked(body, faces, distance, tolerance)?;
-    crate::surfaces::offset_faces(body, &picked, distance, tolerance)
+    crate::surfaces::offset_faces_as_stitched(body, &picked, distance, tolerance)
 }
 
 /// [`offset_surface`] with the picked faces' sharp edges as `corners` says: kept, each face
 /// extended or trimmed to meet its neighbour ([`OffsetCorners::Extended`]), or opened, each face
-/// on its own ([`OffsetCorners::Apart`], [`offset_surface`] itself). With the body, the faces
-/// extended corners could not join and moved apart instead, each said by an
-/// [`OffsetKeptApart`] (none for [`OffsetCorners::Apart`]).
+/// on its own ([`OffsetCorners::Apart`], as [`offset_surface`] moves them). In both, faces whose
+/// sources share no edge and whose offsets the stitch refuses together (a block's top and bottom
+/// moved onto one plane, #34218) come out side by side unsewn ([`crate::surfaces::offset_faces`]).
+/// With the body, the faces extended corners could not join and moved apart instead, each said
+/// by an [`OffsetKeptApart`] (none for [`OffsetCorners::Apart`]).
 pub fn offset_surface_with(
     body: &Body,
     faces: &[usize],
@@ -708,7 +715,8 @@ mod tests {
     /// each face the offset of its own. The stitch of both at once refused them (SMLib status
     /// 1001); each alone stitches. Both corner modes give it, and it passes the feature's end
     /// check. The ends (x = 0 and x = 100, normals ∓x) moved in by 50 both land on x = 50:
-    /// 2 · 60 · 20 = 2400 mm².
+    /// 2 · 60 · 20 = 2400 mm². [`offset_surface`] (Frame Trim's cope, which has its own way past
+    /// a refused offset) keeps the stitch's refusal.
     #[test]
     fn faces_moved_onto_each_other_come_out_side_by_side() {
         use crate::history::FaceOrigin;
@@ -744,9 +752,10 @@ mod tests {
             validating(Validation::EachFeature, || check_kept(&out)).0.unwrap_or_else(|e| panic!("{corners:?}, the kept offset: {e}"));
         }
         let ends = [face_at(&b, Vec3::new(0.0, 30.0, 10.0)), face_at(&b, Vec3::new(100.0, 30.0, 10.0))];
-        let out = offset_surface(&b, &ends, -50.0, 0.01).unwrap();
+        let (out, _) = offset_surface_with(&b, &ends, -50.0, 0.01, OffsetCorners::Apart).unwrap();
         let m = measure(&out).unwrap();
         assert_eq!((out.face_count(), out.shell_count()), (2, 2));
         assert!(rel(m.area, 2400.0) < 1e-9 && (m.bbox.min.x - 50.0).abs() < 1e-9 && (m.bbox.max.x - 50.0).abs() < 1e-9, "{m:?}");
+        assert!(offset_surface(&b, &[top, bottom], -10.0, 0.01).is_err(), "the cope's offset keeps its refusal");
     }
 }

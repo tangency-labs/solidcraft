@@ -1506,9 +1506,23 @@ pub fn thicken_opposite_sides(body: &Body, thickness: f64) -> Result<(Body, Hist
 ///
 /// Faces whose sources share no edge are not meant to be sewn. Where the stitch of all the moved
 /// faces fails, the picked faces in two or more such components are offset component by
-/// component and put side by side unsewn ([`components_apart`]): a block's top and bottom moved
+/// component and put side by side unsewn (`components_apart`): a block's top and bottom moved
 /// in by half its height land exactly on each other, which the stitch refuses (#34218).
 pub fn offset_faces(body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<Body> {
+    offset_faces_in(body, picked, distance, tolerance, true)
+}
+
+/// [`offset_faces`] whose failed stitch is the answer, as before #34218: no component is offset
+/// on its own. For [`crate::offset_surface`], whose callers have their own way past a refused
+/// offset (Frame Trim's cope moves the member back along itself instead), and whose results no
+/// result version marks yet, so a saved one would not be made again.
+pub(crate) fn offset_faces_as_stitched(body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<Body> {
+    offset_faces_in(body, picked, distance, tolerance, false)
+}
+
+/// [`offset_faces`], its components offset apart where the stitch of all fails when
+/// `apart_on_refusal`, else [`offset_faces_as_stitched`].
+fn offset_faces_in(body: &Body, picked: &[usize], distance: f64, tolerance: f64, apart_on_refusal: bool) -> Result<Body> {
     let r = body.record();
     if distance == 0.0 {
         return taken(body, r, &picked.iter().map(|f| (*f, false)).collect::<Vec<_>>());
@@ -1519,7 +1533,8 @@ pub fn offset_faces(body: &Body, picked: &[usize], distance: f64, tolerance: f64
     let c = parts.canonical()?;
     let (result, h) = match imp::stitched_offsets(&c.brep, tolerance.max(c.brep.tolerance)) {
         Ok(stitched) => stitched,
-        Err(e) => return components_apart(e, body, picked, distance, tolerance),
+        Err(e) if apart_on_refusal => return components_apart(e, body, picked, distance, tolerance),
+        Err(e) => return Err(e),
     };
     let offset = |k: usize, _: usize| FaceOrigin::Offset { operand: 0, face: picked.get(k).copied().unwrap_or(0) };
     let faces = h
@@ -4329,7 +4344,8 @@ mod tests {
     /// has nothing to offer: a stop or cancel passes on as a stop, and faces in one component (a
     /// box's top alone, or its top and a side sharing an edge) give the stitch's own error back,
     /// never another try. Faces in two components that each stitch (a 10 cube's top and bottom
-    /// by 1, which the stitch takes anyway) come out side by side: 2 faces, 2 shells.
+    /// by 1, which the stitch takes anyway) come out side by side: 2 faces, 2 shells, the two
+    /// 10 × 10 squares moved out to z = 11 and z = −1, 2 · 100 = 200 mm².
     #[test]
     fn a_failed_stitch_regroups_only_faces_in_two_components() {
         let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
@@ -4341,6 +4357,8 @@ mod tests {
         assert_eq!(components_apart(stitch(), &body, &[top, side], 1.0, 0.01).unwrap_err(), stitch());
         let apart = components_apart(stitch(), &body, &[top, bottom], 1.0, 0.01).unwrap();
         assert_eq!((apart.face_count(), apart.shell_count()), (2, 2));
+        let m = crate::measure(&apart).unwrap();
+        assert!((m.area - 200.0).abs() < 1e-9 && (m.bbox.min.z + 1.0).abs() < 1e-9 && (m.bbox.max.z - 11.0).abs() < 1e-9, "{m:?}");
     }
 
     /// kernel-api's morph options are a copy of solidcore's: the default the app builds (every
