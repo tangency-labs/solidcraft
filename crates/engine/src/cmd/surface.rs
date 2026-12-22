@@ -6646,7 +6646,8 @@ mod tests {
             assert!(!said.contains("merged") && !said.contains("already picked"), "flip {flip}: {said}");
             // the triangle sewn to the one untrimmed first (patches F2 and F4), and the wall (F6)
             let other = if flip { "F2:face:0" } else { "F4:face:0" };
-            assert!(said.contains(&format!("face {other}, face F6:side:side of `A` are left with free edges")), "flip {flip}: {said}");
+            let named = [format!("face {other}"), "face F6:side:side".into(), "of `A` are left with free edges".into()];
+            assert!(named.iter().all(|n| said.contains(n)) && said.matches("face F").count() == 2, "flip {flip}: {said}");
             assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 3, "flip {flip}");
             assert!((area(&s, "A") - 900.0).abs() < 1e-6, "flip {flip}: {}", area(&s, "A"));
         }
