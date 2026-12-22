@@ -80,11 +80,21 @@ macro_rules! unpaged_preferences {
             /// Preferences page shows or resets it. Off (the default): a new Hole opens with the usual
             /// defaults (or the session's, with `remember_dialog_values`).
             hole_remember: bool = false;
+            /// The material library entries the user starred, by qualified id (`<library id>/<entry id>`),
+            /// across every library (`library.entry.favorite`). A starred appearance entry is in
+            /// `render_library_favorites`, by its look. Per user, never the design; no page reset
+            /// discards them.
+            #[serde(deserialize_with = "strings_that_read")]
+            library_favorites: std::collections::BTreeSet<String> = Default::default();
             /// The user's library places, in the order their libraries are used, after the built-in library
             /// and My Library (`library_places`). Changed through `library.places.*`; no page reset
             /// discards them.
             #[serde(deserialize_with = "places_that_read")]
             library_places: Vec<solidcraft_engine::io::library::PlaceRow> = Vec::new();
+            /// The library entries the user copied into a design (`material.assign` or `appearance.assign`
+            /// with `entry`), newest first, by qualified id. No page reset discards them.
+            #[serde(deserialize_with = "strings_that_read")]
+            library_recent: std::collections::VecDeque<String> = Default::default();
             /// My Library: the folder new libraries are saved to, listed right after the built-in library.
             /// Empty where there is no data folder (the browser): then there is no My Library.
             my_library_folder: String = solidcraft_engine::recovery::data_dir().map(|d| d.join("libraries").to_string_lossy().into_owned()).unwrap_or_default();
@@ -125,6 +135,14 @@ macro_rules! unpaged_preferences {
             /// the next, across restarts too. Set by the report's own check box; no Preferences page shows
             /// or resets it. Off until the person first ticks it.
             report_include_design: bool = false;
+            /// A problem report's kernel case box ("Include the failing operation's geometry"): ticked or not
+            /// the last time a report offered it, kept for the next. Set by the box only; no Preferences
+            /// page shows or resets it. Off until the person first ticks it.
+            report_kernel_case: bool = false;
+            /// Drawn of the last row Add Drawing Revision added: its window opens with it for the next row,
+            /// in any design and across restarts, so a name is typed once. Set by the window; no
+            /// Preferences page shows or resets it. Empty until a row is added with one.
+            revision_drawn_last: String = String::new();
             /// Save as mesh: the last format (`stl` or `3mf`). Older versions also kept a "send to slicer"
             /// choice here (`save_mesh_send`, `save_mesh_slicer`); a settings file that still has them loads,
             /// and they are ignored.

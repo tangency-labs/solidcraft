@@ -1,0 +1,239 @@
+//! Pass layout: a single-V groove's weld shown as passes 1, 2, 3: one piece each, numbered root
+//! first, every point of the weld in a pass, no pass in a part, the cap standing proud; one pass
+//! holding the whole weld; the same passes in a turned frame; layouts refused; passes kept to the
+//! weld; the standard's single-pass limits and the layouts laid by themselves.
+
+use cad_geom::det::DetMath;
+use cad_values::Vec3;
+use solidcraft_kernel::profiles::ProfileCurve;
+
+use super::*;
+
+const T: f64 = 12.0;
+const GAP: f64 = 2.0;
+const LEN: f64 = 40.0;
+
+fn vol(b: &Body) -> f64 {
+    b.volume_at(1e-9).unwrap()
+}
+
+/// The polygon `p` in the plane z = 0, extruded LEN along z.
+fn prism(p: &[[f64; 2]]) -> Body {
+    let curves: Vec<ProfileCurve> = (0..p.len())
+        .map(|i| ProfileCurve::Line { start: [p[i][0], p[i][1], 0.0], end: [p[(i + 1) % p.len()][0], p[(i + 1) % p.len()][1], 0.0] })
+        .collect();
+    profiles::extrude_curves(&curves, [0.0, 0.0, 1.0], LEN, true).unwrap()
+}
+
+/// A single-V butt joint, t 12, 60 degrees, gap 2, along z: the two plates and the weld filling
+/// the groove flush.
+fn vee() -> (Body, Body, Body) {
+    let b = 30f64.to_radians().det_tan() * T;
+    let left = prism(&[[-30.0, -T], [-GAP / 2.0, -T], [-GAP / 2.0 - b, 0.0], [-30.0, 0.0]]);
+    let right = prism(&[[30.0, -T], [30.0, 0.0], [GAP / 2.0 + b, 0.0], [GAP / 2.0, -T]]);
+    let weld = prism(&[[-GAP / 2.0, -T], [GAP / 2.0, -T], [GAP / 2.0 + b, 0.0], [-GAP / 2.0 - b, 0.0]]);
+    (left, right, weld)
+}
+
+fn frame() -> Plane {
+    Plane::new(Vec3::new(0.0, 0.0, 0.0), Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0)).unwrap()
+}
+
+/// What is left of `body` with every one of `cutters` taken away (0 for nothing).
+fn left_over(body: &Body, cutters: &[&Body]) -> f64 {
+    let mut rest = body.clone();
+    for c in cutters {
+        match solidcraft_kernel::boolean(&rest, c, BoolOp::Cut).unwrap() {
+            Some(r) => rest = r,
+            None => return 0.0,
+        }
+    }
+    vol(&rest)
+}
+
+#[test]
+fn a_v_groove_s_passes_fill_it_round_bead_on_round_bead() {
+    let (left, right, weld) = vee();
+    let passes = weld_passes(&weld, &frame(), &[&left, &right], &[1, 2, 3]).unwrap();
+    assert_eq!(passes.iter().map(|p| (p.layer, p.number)).collect::<Vec<_>>(), vec![(0, 1), (1, 2), (1, 3), (2, 4), (2, 5), (2, 6)]);
+    for p in &passes {
+        assert_eq!(p.body.lumps().unwrap().len(), 1, "pass {}", p.number);
+        // no pass reaches into a plate
+        for part in [&left, &right] {
+            let inside = solidcraft_kernel::boolean(&p.body, part, BoolOp::Intersect).unwrap().map_or(0.0, |b| vol(&b));
+            assert!(inside <= 1e-9 * vol(&weld), "pass {} enters a plate by {inside}", p.number);
+        }
+    }
+    // no two passes share material (the cuts left out between passes whose boxes stay clear
+    // took nothing from them)
+    for (k, p) in passes.iter().enumerate() {
+        for q in &passes[k + 1..] {
+            let shared = solidcraft_kernel::boolean(&p.body, &q.body, BoolOp::Intersect).unwrap().map_or(0.0, |b| vol(&b));
+            assert!(shared <= 1e-9 * vol(&weld), "passes {} and {} share {shared}", p.number, q.number);
+        }
+    }
+    // every point of the weld lies in a pass
+    let bodies: Vec<&Body> = passes.iter().map(|p| &p.body).collect();
+    assert!(left_over(&weld, &bodies) <= 1e-9 * vol(&weld), "the passes leave a gap in the weld");
+    // the cap passes stand proud of the weld's face (y = 0)
+    for p in &passes[3..] {
+        assert!(p.body.exact_bounds().unwrap().max.y > 0.1, "cap pass {} is not proud", p.number);
+    }
+}
+
+#[test]
+fn one_pass_holds_the_whole_weld() {
+    let (left, right, weld) = vee();
+    let passes = weld_passes(&weld, &frame(), &[&left, &right], &[1]).unwrap();
+    assert_eq!(passes.len(), 1);
+    assert!(left_over(&weld, &[&passes[0].body]) <= 1e-9 * vol(&weld));
+}
+
+#[test]
+fn the_passes_turn_with_the_frame() {
+    let (left, right, weld) = vee();
+    let flat: Vec<f64> = weld_passes(&weld, &frame(), &[&left, &right], &[1, 2]).unwrap().iter().map(|p| vol(&p.body)).collect();
+    let turn = affine::rotation([5.0, -3.0, 2.0], [1.0, 2.0, 3.0], 0.7).unwrap();
+    let moved = |b: &Body| transform_matrix(b, turn).unwrap();
+    let f = frame();
+    let at = |p: Vec3| {
+        let q = affine::apply_point(&turn, [p.x, p.y, p.z]);
+        Vec3::new(q[0], q[1], q[2])
+    };
+    let dir = |v: Vec3| {
+        let (a, o) = (at(v), at(Vec3::new(0.0, 0.0, 0.0)));
+        Vec3::new(a.x - o.x, a.y - o.y, a.z - o.z)
+    };
+    let turned_frame = Plane::new(at(f.origin), dir(f.x), dir(f.y)).unwrap();
+    let turned = weld_passes(&moved(&weld), &turned_frame, &[&moved(&left), &moved(&right)], &[1, 2]).unwrap();
+    for (a, b) in flat.iter().zip(&turned) {
+        assert!((a - vol(&b.body)).abs() <= 1e-6 * a, "pass {}: {a} turned {}", b.number, vol(&b.body));
+    }
+}
+
+#[test]
+fn layouts_out_of_range_are_refused() {
+    let (left, right, weld) = vee();
+    for layout in [vec![], vec![0], vec![1; MAX_LAYERS + 1], vec![MAX_PASSES_PER_LAYER + 1]] {
+        let got = weld_passes(&weld, &frame(), &[&left, &right], &layout);
+        assert!(matches!(got, Err(PassRefusal::Invalid(_))), "{layout:?}");
+    }
+}
+
+#[test]
+fn with_no_parts_the_passes_are_kept_to_the_weld_and_fill_it_exactly() {
+    let (left, right, weld) = vee();
+    // pg2 group 5 task 3 and 5b task 1: the time with the room round the parts and kept to the
+    // weld, printed for the run's log (`--nocapture`); laid out as 3D bodies, kept to the weld
+    // took 2.9 s in the test build
+    let clock = std::time::Instant::now();
+    weld_passes(&weld, &frame(), &[&left, &right], &[1, 2, 3]).unwrap();
+    let round_parts = clock.elapsed();
+    let clock = std::time::Instant::now();
+    let passes = weld_passes(&weld, &frame(), &[], &[1, 2, 3]).unwrap();
+    eprintln!("pass timing, 6 passes: room round the parts {round_parts:?}, kept to the weld {:?}", clock.elapsed());
+    assert_eq!(passes.len(), 6);
+    // no pass outside the weld, and the passes, laid apart, add up to it
+    let bodies: Vec<&Body> = passes.iter().map(|p| &p.body).collect();
+    assert!(left_over(&weld, &bodies) <= 1e-9 * vol(&weld), "the passes leave a gap in the weld");
+    let sum: f64 = passes.iter().map(|p| vol(&p.body)).sum();
+    assert!((sum - vol(&weld)).abs() <= 1e-6 * vol(&weld), "passes {sum}, weld {}", vol(&weld));
+}
+
+/// AWS D1.1/D1.1M:2025 Tables 5.1 to 5.4, as read from the standard (mm).
+#[test]
+fn single_pass_limits_are_the_standard_s() {
+    let l = |process: &str, position: Option<&str>, fillet: bool| {
+        pass_limits(Some(process), position, fillet).map(|l| (l.root, l.fill, l.fillet, l.width))
+    };
+    // GMAW, Table 5.3: a fillet in PB 10, a groove in PA root 10, fill 6, split past 16
+    assert_eq!(l("135", None, true), Some((8.0, 6.0, 10.0, Some(16.0))));
+    assert_eq!(l("135", None, false), Some((10.0, 6.0, 12.0, Some(16.0))));
+    assert_eq!(l("131-D", Some("PF"), false), Some((12.0, 6.0, 12.0, Some(25.0))));
+    assert_eq!(l("135", Some("PE"), true), Some((8.0, 6.0, 8.0, Some(16.0))));
+    // SMAW, Table 5.1: fill 5, no layer width
+    assert_eq!(l("111", Some("PB"), true), Some((8.0, 5.0, 8.0, None)));
+    // FCAW, Table 5.4: horizontal splits past 25
+    assert_eq!(l("136", Some("PC"), false), Some((8.0, 6.0, 10.0, Some(25.0))));
+    // SAW, Table 5.2: flat and horizontal only, root unlimited
+    assert_eq!(l("121", Some("PA"), true), Some((f64::INFINITY, 6.0, 8.0, Some(16.0))));
+    assert_eq!(l("121", Some("PF"), true), None);
+    // a hybrid by its first process; TIG and laser: no limit held
+    assert_eq!(l("135+52", None, true), l("135", None, true));
+    for p in ["141", "52", "15"] {
+        assert_eq!(l(p, None, true), None, "{p}");
+    }
+    // no process (none or blank): the panel's 135, its notice saying so (FO45: passes by themselves)
+    let bare = |l: Option<PassLimits>| l.map(|l| (l.root, l.fill, l.fillet, l.width));
+    for process in [None, Some(""), Some(" ")] {
+        assert_eq!(bare(pass_limits(process, None, true)), l("135", None, true), "{process:?}");
+        assert_eq!(bare(pass_limits(process, Some("PC"), false)), l("135", Some("PC"), false), "{process:?}");
+    }
+    assert_eq!(pass_limits(None, None, true).map(|l| l.table), Some("AWS D1.1:2025 Table 5.3, no process set: 135 taken"));
+    assert_eq!(pass_limits(Some("135"), None, true).map(|l| l.table), Some("AWS D1.1:2025 Table 5.3"));
+}
+
+#[test]
+fn a_weld_taller_than_one_pass_lays_is_laid_in_passes_by_itself() {
+    let gmaw = pass_limits(Some("135"), None, false).unwrap();
+    let fillet = pass_limits(Some("135"), None, true).unwrap();
+    // (height, width, area, leg): a groove up to the root bead limit is one pass; past it, layers
+    // no thicker than the fill
+    assert_eq!(auto_layout(false, 10.0, 12.0, 60.0, 0.0, Some(&gmaw), None), None);
+    assert_eq!(auto_layout(false, 12.0, 12.0, 72.0, 0.0, Some(&gmaw), None), Some(vec![1, 1]));
+    // a wide layer is split: 20 tall, 24 wide: four layers 6, 12, 18 and 24 wide, split past 16
+    assert_eq!(auto_layout(false, 20.0, 24.0, 240.0, 0.0, Some(&gmaw), None), Some(vec![1, 1, 2, 2]));
+    // passes ≈ area ÷ area per pass (6 × 16 = 96 for GMAW): a square groove 12 × 30 (360) needs
+    // four, where its layers read as a V give three; the top layer takes the one more
+    assert_eq!(auto_layout(false, 12.0, 30.0, 360.0, 0.0, Some(&gmaw), None), Some(vec![1, 3]));
+    // a fillet up to the single-pass leg is one pass; a leg of 12 in PB: 1 then 2
+    assert_eq!(auto_layout(true, 7.0, 14.0, 24.5, 10.0, Some(&fillet), None), None);
+    assert_eq!(auto_layout(true, 8.5, 17.0, 72.0, 12.0, Some(&fillet), None), Some(vec![1, 2]));
+    assert_eq!(auto_layout(true, 17.0, 34.0, 288.0, 24.0, Some(&fillet), None), Some(vec![1, 2, 3]));
+    // a pass height asked for sets the layers, with or without a standard's limit
+    assert_eq!(auto_layout(false, 8.0, 10.0, 40.0, 0.0, None, Some(3.0)), Some(vec![1, 1, 1]));
+    assert_eq!(auto_layout(false, 8.0, 10.0, 40.0, 0.0, None, None), None);
+    assert_eq!(auto_layout(false, 8.0, 10.0, 40.0, 0.0, None, Some(0.0)), None);
+    // SMAW's table gives no layer width, so no area per pass: the layers alone
+    let smaw = pass_limits(Some("111"), None, false).unwrap();
+    assert_eq!(auto_layout(false, 12.0, 30.0, 360.0, 0.0, Some(&smaw), None), Some(vec![1, 1, 1]));
+    // never more layers than a layout may have
+    assert_eq!(auto_layout(false, 1000.0, 10.0, 10000.0, 0.0, None, Some(1.0)).map(|l| l.len()), Some(MAX_LAYERS));
+}
+
+/// The section's area is the weld's volume over its length: for the V (t 12, gap 2, 30° each
+/// side) g·h + h²·tan β, "Weld Bead Geometry" p. 35, 2·12 + 144·tan 30° = 107.138.
+#[test]
+fn the_section_s_area_is_the_groove_s() {
+    let (_, _, weld) = vee();
+    let (h, w, a) = section_size(&weld, &frame()).unwrap();
+    let tan = 30f64.to_radians().det_tan();
+    assert!((h - T).abs() < 1e-9 && (w - (GAP + 2.0 * T * tan)).abs() < 1e-9, "{h} {w}");
+    assert!((a - (GAP * T + T * T * tan)).abs() < 1e-6, "{a}");
+}
+
+/// The passes worked in the weld's section are the body booleans' passes kept to the weld: as
+/// many, each of the same volume, and together the whole weld.
+#[test]
+fn a_prism_weld_s_passes_are_the_body_booleans_passes_kept_to_it() {
+    let (left, right, weld) = vee();
+    let b = 30f64.to_radians().det_tan() * T;
+    let p = [[-GAP / 2.0, -T], [GAP / 2.0, -T], [GAP / 2.0 + b, 0.0], [-GAP / 2.0 - b, 0.0]].map(|[x, y]| Vec2::new(x, y));
+    let section = Region2 { outer: Loop2 { segs: (0..4).map(|i| Seg2::Line { a: p[i], b: p[(i + 1) % 4] }).collect() }, holes: Vec::new() };
+    let layout = [1, 2, 3];
+    let planar = prism_weld_passes(&weld, &section, [0.0, LEN], &frame(), &[&left, &right], &layout)
+        .unwrap()
+        .unwrap_or_else(|why| panic!("the passes were not worked in the section: {why}"));
+    let kept: Vec<f64> = weld_passes(&weld, &frame(), &[&left, &right], &layout)
+        .unwrap()
+        .iter()
+        .filter_map(|p| solidcraft_kernel::boolean(&p.body, &weld, BoolOp::Intersect).unwrap())
+        .map(|b| vol(&b))
+        .collect();
+    assert_eq!(planar.len(), kept.len());
+    for (p, v) in planar.iter().zip(&kept) {
+        assert!((vol(&p.body) - v).abs() <= 1e-6 * vol(&weld), "pass {}: {} against {v}", p.number, vol(&p.body));
+    }
+    let bodies: Vec<&Body> = planar.iter().map(|p| &p.body).collect();
+    assert!(left_over(&weld, &bodies) <= 1e-9 * vol(&weld), "the passes leave a gap in the weld");
+}

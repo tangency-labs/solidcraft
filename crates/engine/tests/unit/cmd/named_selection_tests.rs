@@ -302,3 +302,47 @@ fn a_removed_pattern_copy_is_not_replaced_by_a_copy_given_its_name() {
     assert_eq!((applied["selected"].as_u64(), applied["skipped"].as_u64()), (Some(1), Some(0)), "{applied}");
     assert_eq!(s.selection, [Sel::Body { name: "Base (3)".into() }]);
 }
+
+/// A selection can be saved only from items `named_selection.apply` can select again.
+#[test]
+fn a_selection_is_saved_only_from_items_that_can_be_selected() {
+    let mut s = crate::session();
+    parts(&mut s);
+    for item in [json!({"type": "nonsense"}), json!({"type": "body", "name": "NoSuchBody"}), json!({"type": "occurrence", "path": [999_999]})] {
+        let saved = s.execute("named_selection.save", &json!({"name": "Bad", "items": [item]}));
+        assert!(saved.is_err(), "saved {item}: {saved:?}");
+    }
+    assert!(s.doc.named_selections.is_empty());
+    // Update keeps the same rule, and a refused update leaves the stored items alone.
+    run(&mut s, "named_selection.save", json!({"name": "Good", "items": [{"type": "body", "name": "Board"}]}));
+    let kept = s.doc.named_selections[0].items.clone();
+    let updated = s.execute("named_selection.update", &json!({"selection": "Good", "items": [{"type": "body", "name": "NoSuchBody"}]}));
+    assert!(updated.is_err(), "updated to {updated:?}");
+    assert_eq!(s.doc.named_selections[0].items, kept);
+}
+
+/// A drawing item is kept only while `select.set` would take it, as every other item is: one of
+/// a drawing that is not open, or an object it has not got, is refused on save and update. It was
+/// stored, and applying it then skipped it.
+#[test]
+fn a_drawing_item_is_saved_only_when_its_object_is_in_the_open_drawing() {
+    let mut s = crate::session();
+    let item = json!({"type": "drawing", "drawing": solidcraft_doc::ids::encode(1), "object": solidcraft_doc::ids::encode(1)});
+    let saved = s.execute("named_selection.save", &json!({"name": "Sheet", "items": [item]}));
+    assert!(saved.is_err(), "saved {item} with no drawing open: {saved:?}");
+    assert!(s.doc.named_selections.is_empty());
+    // With a drawing open, its own object is kept, and a number that is no object of it is not.
+    run(&mut s, "solid.box", json!({"length": 100, "width": 80, "height": 20, "body_name": "Plate"}));
+    run(&mut s, "drawing.create", json!({}));
+    let front = run(&mut s, "drawing.view.base", json!({"sheet": "Sheet 1", "scale": "1:2", "position_mm": [140, 180]}))["view"].clone();
+    let drawing = s.open_drawing.unwrap();
+    let front = solidcraft_doc::ids::decode(front.as_str().unwrap()).unwrap();
+    let item =
+        |object: u64| json!({"type": "drawing", "drawing": solidcraft_doc::ids::encode(drawing), "object": solidcraft_doc::ids::encode(object)});
+    run(&mut s, "named_selection.save", json!({"name": "Sheet", "items": [item(front)]}));
+    let refused = s.execute("named_selection.save", &json!({"name": "Other", "items": [item(front + 100_000)]}));
+    assert!(refused.is_err(), "saved an object the drawing has not got: {refused:?}");
+    let updated = s.execute("named_selection.update", &json!({"selection": "Sheet", "items": [item(front + 100_000)]}));
+    assert!(updated.is_err(), "updated to an object the drawing has not got: {updated:?}");
+    assert_eq!(s.doc.named_selections.len(), 1);
+}

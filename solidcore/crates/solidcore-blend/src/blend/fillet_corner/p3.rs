@@ -307,6 +307,15 @@ pub struct FilletCorner {
     /// The fork's `m_pEndCap` (smlib 41a39ec, WR-697): an End at a smooth vertex's plane
     /// square to its edge there (`GetEndCapSurface`), set by its topology.
     pub end_cap: Option<Surface>,
+    /// Not upstream: the End of a chamfer that runs on past its edge's tangent end into the
+    /// earlier chamfer's face there
+    /// ([`crate::blend::fillet_corner::topology::nx1_end::RunsIntoEndFace`]), placed once
+    /// the rails' ends are.
+    pub runs_into_end_face: Option<crate::blend::fillet_corner::topology::nx1_end::RunsIntoEndFace>,
+    /// Not upstream (#32020): where this End's blend ends on the blend of the End facing it
+    /// ([`BlendEnd::Met`]): the rail's end and the end of the rib on the end face. The facing
+    /// End's are the same two points ([`blends_meet`](crate::blend::blend_corner::end::blends_meet)).
+    pub met_at: Option<[Point3; 2]>,
     /// Not upstream (solidcore-native): for each rail of an Nx1 end that ends inside the face
     /// it rolled onto ([`crate::blend::fillet_corner::topology::nx1_end::TurnedBack`]), the cap
     /// edge along the foot edge's continuation there (an `SM_FE_ON_EXTEND_EDGE` fillet edge).
@@ -320,6 +329,12 @@ pub struct FilletCorner {
     /// is looked for across the cliff's tangent seam as well. Set only on the second pass's corner
     /// at V, where the concave chain meets the cliff.
     pub roll_over: bool,
+    /// Not upstream (tangency-labs/solidcraft#34108): an Nx1 End at this corner whose two side
+    /// edges lie on two faces meeting at the vertex along a straight notch edge is built split
+    /// along the notch's line, each part of its cap on its own face
+    /// ([`crate::blend::fillet_corner::topology::nx1_end`]'s `notch_split`). Set from the
+    /// session's [`FilletSession::set_split_ends_at_notches`](crate::blend::fillet_executive::session::FilletSession::set_split_ends_at_notches).
+    pub(crate) split_at_notch: bool,
     /// Not the fork's (tangency-labs/solidcraft#21940): a Join whose side seam on this face ends
     /// inside the band the round takes off (`join::seams_short_of_rails`): the rails never cross
     /// the seam, so the section's foot on this face keeps its name in the face's natural domain,
@@ -713,9 +728,12 @@ impl FilletCorner {
             support_ball: None,
             tight_corner: None,
             end_cap: None,
+            runs_into_end_face: None,
+            met_at: None,
             turned_back_arcs: [None, None],
             continued_foot: None,
             roll_over: false,
+            split_at_notch: false,
             seam_short_of_rails: None,
             seam_cap: None,
             end_face: None,
@@ -1302,7 +1320,8 @@ impl FilletCorner {
                                     != eu2::is_convex_radial_sector(k, b, eu1_, 4, false, 0.0)?
                             {
                                 // a classification that fails is no Roll-over: the
-                                // refusal stands
+                                // refusal stands (a ledge, cusp or notch, #23148, is
+                                // noted and built in two passes)
                                 if let Some(noted) = roll_overs.as_mut() {
                                     match crate::blend::blend_corner::rollover::classify_roll_over(
                                         k,
@@ -1486,6 +1505,22 @@ impl FilletCorner {
                             c.pinch = true;
                             Some(c)
                         }
+                        // Not upstream (tangency-labs/solidcore#3466): a concave blend whose
+                        // face narrows to the point where its rim touches the edge
+                        // tangentially, its walls and cliffs split there by smooth edges (a
+                        // mirrored or revolved boss on its plate): the section runs on through
+                        // the vertex and the cliff, continued, trims the blend
+                        _ if can_join_at_cliff => super::topology::join::tangent_cliff_join(
+                            k,
+                            b,
+                            vertex,
+                            solver_eus,
+                            &all_eus,
+                            tan_tol_deg,
+                        )?
+                        .map(|event| {
+                            blend_corner(FilletCornerKind::NByTwo, event, BlendEnd::OnEndFace)
+                        }),
                         _ => None, // MSG: Corner Case Not Implemented
                     }
                 }

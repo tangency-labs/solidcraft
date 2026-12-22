@@ -18,6 +18,48 @@ pub mod recovery;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod runner;
 
+/// Optional platform-provided presentation target for a native window's [`wgpu::Surface`].
+///
+/// On Windows with OpenGL, hosting the WGL surface inside a borderless child `HWND` prevents
+/// drivers that ignore `WM_NCCALCSIZE` on `WS_CAPTION` windows from offsetting the image by a
+/// system title bar's height. Returning `None` attaches the surface directly to the window.
+pub trait SurfaceHost: Send + Sync {
+    /// Returns the [`wgpu::SurfaceTarget`] to attach a [`wgpu::Surface`] to for `window` on
+    /// `backend`, or `None` to present directly on `window`.
+    fn create_target(
+        &self,
+        viewport_id: egui::ViewportId,
+        window: &std::sync::Arc<winit::window::Window>,
+        backend: wgpu::Backend,
+    ) -> Option<wgpu::SurfaceTarget<'static>>;
+
+    /// Synchronises the host target's geometry after `window` resized to `width` x `height` physical pixels.
+    fn resize(&self, _viewport_id: egui::ViewportId, _width: u32, _height: u32) {}
+
+    /// Releases any host target for `viewport_id` after its [`wgpu::Surface`] has been dropped.
+    fn release(&self, _viewport_id: egui::ViewportId) {}
+
+    /// Releases every host target after all [`wgpu::Surface`]s have been dropped.
+    /// `surfaces_released` is `false` when dropping a lost device's surfaces timed out, so the
+    /// host must not destroy native handles that the background release thread may still touch.
+    fn release_all(&self, _surfaces_released: bool) {}
+
+    /// Whether this host currently owns any active hosted surface target.
+    /// Used so non-hosted paths keep [`painter::Painter::destroy`] and surface recreation order
+    /// identical to `SurfaceHost`-free builds.
+    fn has_targets(&self) -> bool {
+        false
+    }
+
+    /// Called when [`painter::Painter`] falls back to presenting directly on `window` for
+    /// `backend` because no hosted target could be created or attached, before configuring or
+    /// presenting the fallback surface. Returns `true` if the host changed window chrome and the
+    /// viewport should repaint.
+    fn on_direct_fallback(&self, _viewport_id: egui::ViewportId, _window: &std::sync::Arc<winit::window::Window>, _backend: wgpu::Backend) -> bool {
+        false
+    }
+}
+
 /// The [`FrameCompositor`] the painter hands whole frames to, kept in egui's renderer's callback
 /// resources by whatever composes them (`renderer.callback_resources.insert(Compositor(..))`, and
 /// `remove` to take frames back).
@@ -162,6 +204,35 @@ mod tests {
         assert!(!window_can_present(0, 720, Some(false)));
         assert!(!window_can_present(1280, 0, None));
         assert!(!window_can_present(1280, 720, Some(true)), "minimized window must skip present even if size is stale");
+    }
+
+    #[test]
+    fn stale_surface_extent_reconciles_to_live_window_size() {
+        use crate::painter::reconcile_extent;
+        use core::num::NonZeroU32;
+
+        // Stale surface after a missed resize reconciles to the live client size.
+        assert_eq!(reconcile_extent(true, (1920, 1080), (1900, 1060)), Some((NonZeroU32::new(1900).unwrap(), NonZeroU32::new(1060).unwrap())));
+        // Zero-size surface installed while minimized reconciles once presentable.
+        assert_eq!(reconcile_extent(true, (0, 0), (1280, 720)), Some((NonZeroU32::new(1280).unwrap(), NonZeroU32::new(720).unwrap())));
+        // Matching requested size (including device-clamped oversized windows) does not reconfigure.
+        assert_eq!(reconcile_extent(true, (1920, 1080), (1920, 1080)), None);
+        assert_eq!(reconcile_extent(true, (11512, 6808), (11512, 6808)), None);
+        // Minimized or zero-sized windows do not reconcile.
+        assert_eq!(reconcile_extent(false, (1920, 1080), (1900, 1060)), None);
+        assert_eq!(reconcile_extent(true, (1920, 1080), (0, 1060)), None);
+        assert_eq!(reconcile_extent(true, (1920, 1080), (1900, 0)), None);
+    }
+
+    #[test]
+    fn recreated_surface_prefers_live_window_size_over_stale_requested() {
+        use crate::painter::recreate_extent;
+
+        assert_eq!(recreate_extent((1920, 1080), (1600, 900)), (1600, 900));
+        assert_eq!(recreate_extent((0, 0), (1280, 720)), (1280, 720));
+        assert_eq!(recreate_extent((1920, 1080), (0, 0)), (1920, 1080));
+        assert_eq!(recreate_extent((1920, 1080), (1600, 0)), (1920, 1080));
+        assert_eq!(recreate_extent((1920, 1080), (0, 900)), (1920, 1080));
     }
 
     #[test]
