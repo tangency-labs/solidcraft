@@ -1297,6 +1297,8 @@ pub struct SolveApp {
     pub import_options: Option<import_options::Ask>,
     /// Files waiting for the current import dialog, in the order they were received.
     pub(crate) import_options_waiting: std::collections::VecDeque<import_options::Prompt>,
+    /// The picks of several files in File > Open that wait for a file's answer.
+    pub(crate) open_picks: Vec<import_options::Pick>,
     /// A linked design waiting for the configuration chosen in its saved file.
     pub(crate) insert_design_options: Option<insert_design_options::Ask>,
     /// Keep its components, as last chosen in Insert Design's panel (`dialogs_insert_design`):
@@ -1758,6 +1760,7 @@ impl SolveApp {
             revision_dialog: None,
             import_options: None,
             import_options_waiting: Default::default(),
+            open_picks: Vec::new(),
             insert_design_options: None,
             insert_design_keeps_components: false,
             plugin_menu: Default::default(),
@@ -5498,15 +5501,8 @@ impl SolveApp {
                     app.open_chosen_file(path);
                 }
             }
-            // Several: the first opens as a single pick does (taking the empty start tab, else in a
-            // tab after the one shown), and the rest each in a tab of its own after it, in the order
-            // picked, as dropped files open, with the Verify preference too.
-            [first, rest @ ..] => {
-                let first_at = app.docs.active + usize::from(!documents::can_replace_blank_on_adopt(app));
-                let at = first_at + 1;
-                app.open_chosen_file(first);
-                documents::open_files_at(app, rest.iter().cloned(), at);
-            }
+            // Several: each asks what it asks when picked alone, and they open in the order picked.
+            _ => import_options::open_several(app, paths),
         });
     }
 
