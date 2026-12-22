@@ -68,8 +68,9 @@ fn sheet_trim(body: &Body, sheet: &Body, keep: TrimKeep) -> Result<Option<Body>>
     if std::ptr::eq(body, sheet) {
         return Err(KernelError::Invalid("a surface cannot trim itself".into()));
     }
-    // The kernel holds a surface that closes on itself as a solid: the design, which tells the two
-    // apart, refuses a solid here. A solid's boundary cuts either; a sheet cuts open ones only.
+    // The kernel holds a surface that closes on itself as a solid, so a solid can't be refused
+    // here: the design, which tells the two apart, does, in the command and in each rebuild. A
+    // solid's boundary cuts either; a sheet cuts open ones only.
     let by_solid = !sheet.is_surface();
     if !body.is_surface() && !by_solid {
         return Err(KernelError::Invalid(

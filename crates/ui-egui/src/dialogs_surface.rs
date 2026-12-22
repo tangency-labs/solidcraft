@@ -1968,8 +1968,23 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
 
 /// What Edit Feature keeps of a Trim whose points to keep are not all on a face, for the trimmed
 /// sheet and for the first other one: `picks`, what its box shows of them, and `points`, all of
-/// them. Sent back while the box still shows `picks`; never command fields themselves.
+/// them. Sent back until the box changes ([`drop_changed_trim_keeps`]); never command fields
+/// themselves.
 const TRIM_SAVED_KEEPS: [&str; 2] = ["saved_keep_points", "saved_keep_with_points"];
+
+/// Called after a change to a dialog's picks: a Trim box to keep that no longer shows what Edit
+/// Feature filled it with loses its saved points for good, so taking the new pick out again does
+/// not bring them back. The other box keeps its own.
+pub(crate) fn drop_changed_trim_keeps(kind: &Kind, inputs: &[SelInput], extra: &mut Map<String, Value>) {
+    if !matches!(kind, Kind::Surface(Surf::Trim { .. })) {
+        return;
+    }
+    for (i, key) in [2, 4].into_iter().zip(TRIM_SAVED_KEEPS) {
+        if extra.get(key).is_some_and(|saved| saved.get("picks") != Some(&json!(trim_keep_picks(items(inputs, i))))) {
+            extra.remove(key);
+        }
+    }
+}
 
 /// The points of the faces picked for Trim to keep, as `keep` takes them: one point keeps its side,
 /// several the regions they pick.

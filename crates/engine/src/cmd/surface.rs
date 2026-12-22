@@ -10871,6 +10871,52 @@ mod tests {
         assert!(e.contains("closes on itself") && e.contains("one face of the sheet"), "{e}");
     }
 
+    /// A saved trim whose sheet an earlier edit closes into a solid is refused in the rebuild, naming
+    /// the body, and the solid stays. The 10 × 6 tray 3 high (its bottom, 60, and its walls, 32 · 3)
+    /// is trimmed at z = 1 by a block over it or by a whole sheet, keeping the bottom and 1 of the
+    /// walls: 60 + 32 = 92. The Stitch before the trim is then given the lid too: a closed box of
+    /// 10 · 6 · 3 = 180, which must not be cut to an open shell. Without the lid the trim builds again.
+    #[test]
+    fn a_trim_whose_sheet_an_earlier_edit_closes_into_a_solid_is_refused() {
+        for tool in ["Block", "Knife"] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "R"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 6]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "R", "distance": 3, "body_name": "Tray"}));
+            let edges = |z: f64| json!([[5, 0, z], [10, 3, z], [5, 6, z], [0, 3, z]]);
+            run(&mut s, "surface.patch", json!({"edges": edges(0.0), "body": "Tray", "body_name": "Bottom"}));
+            run(&mut s, "surface.patch", json!({"edges": edges(3.0), "body": "Tray", "body_name": "Lid"}));
+            run(&mut s, "surface.stitch", json!({"bodies": ["Tray", "Bottom"], "name": "Join", "allow_open": true}));
+            if tool == "Block" {
+                let block = json!({"corner": [-5, -5, 1], "length": 20, "width": 20, "height": 20, "operation": "new", "body_name": "Block"});
+                run(&mut s, "solid.box", block);
+            } else {
+                run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 1, "name": "K"}));
+                run(&mut s, "sketch.rectangle.two_point", json!({"p0": [-5, -5], "p1": [15, 15]}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.patch", json!({"sketch": "K", "body_name": "Knife"}));
+            }
+            let made = run(&mut s, "surface.trim", json!({"body": "Tray", "tool": {"body": tool}, "keep": [5, 3, 0]}));
+            let trim = made["feature"].as_u64().unwrap();
+            let error = |s: &Session| s.model.results.iter().find(|r| r.id == trim).and_then(|r| r.error.clone());
+            assert!((area(&s, "Tray") - 92.0).abs() < 1e-9, "{tool}: {}", area(&s, "Tray"));
+
+            let stitch = |bodies: Value| json!({"feature": "Join", "command": "surface.stitch", "params": {"bodies": bodies, "allow_open": true}});
+            run(&mut s, "timeline.redefine", stitch(json!(["Tray", "Bottom", "Lid"])));
+            let mut again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            for (s, when) in [(&s, "edited"), (&again, "reopened")] {
+                assert!(error(s).is_some_and(|e| e.contains("`Tray` is a solid")), "{tool}, {when}: {:?}", error(s));
+                assert!(!s.model.state().body("Tray").unwrap().is_surface(), "{tool}, {when}: still a solid");
+                assert!((volume(s, "Tray") - 180.0).abs() < 1e-9, "{tool}, {when}: {}", volume(s, "Tray"));
+            }
+
+            run(&mut again, "timeline.redefine", stitch(json!(["Tray", "Bottom"])));
+            assert_eq!(error(&again), None, "{tool}: open again");
+            assert!((area(&again, "Tray") - 92.0).abs() < 1e-9, "{tool}: open again: {}", area(&again, "Tray"));
+        }
+    }
+
     /// The solid cuts where it is shown: the 40 × 40 sheet at z = 10 (x, y from -10 to 30) and the
     /// cube (0..20)³, one of them in a part moved 15 along x. With the cube moved it stands over x
     /// from 15 to 35, of which the sheet has 15, so the inside is 15 × 20 = 300; with the sheet moved
@@ -10962,6 +11008,7 @@ mod tests {
             assert!(refused.contains("`Solid` is a solid"), "{cut}: {refused}");
         }
     }
+
     /// A surface listed twice is refused by Stitch and Thicken, naming it, and the design is left
     /// as it was. Before, Stitch failed inside the kernel ("SMLib failed (status 1001)") and
     /// Thicken made two identical 10 × 10 × 2 solids of the one sheet.

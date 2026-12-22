@@ -442,6 +442,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     if name == body {
                         return Err(DocError::Invalid("the cutting body must be another body".into()));
                     }
+                    // The command refuses a solid, but an edit before the trim can close its sheet
+                    // into one (a Stitch given the last side). Only the design tells it from a
+                    // surface body that closes on itself, which the kernel also holds as a solid.
+                    if !mb.is_surface() && !mb.body.is_mesh() {
+                        return Err(DocError::Invalid(format!("`{body}` is a solid: Trim takes a surface body (Split Body cuts a solid)")));
+                    }
                     let tb = tst.body(name).ok_or_else(|| DocError::Unknown(format!("body `{name}`")))?;
                     kernel::trim_sheet_keep(sheet, &tb.body, keeps)?
                 }
