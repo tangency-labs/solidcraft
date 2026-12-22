@@ -4040,9 +4040,9 @@ fn a_path_flange_and_a_hem_say_their_flat_lies_over_itself() {
         assert!(no_errors_or_warnings(&s), "{:?}", s.model.results);
         s
     };
-    let mut hems = tray();
-    run(&mut hems, "sheet.hem", json!({"edges": [[50, 80, 1.5]], "length": 10, "gap": 1}));
-    assert!(lies_over(&hems).is_some(), "{:?}", hems.model.results);
+    // Two hems over each other can't be joined into a solid, which is refused for the same reason.
+    let refused = tray().execute("sheet.hem", &json!({"edges": [[50, 80, 1.5]], "length": 10, "gap": 1})).map(|_| ()).unwrap_err().to_string();
+    assert!(refused.contains(solidcraft_doc::LIES_OVER_ITSELF), "{refused}");
     let mut path = tray();
     run(&mut path, "sketch.create", json!({"plane": "XZ", "name": "Path"}));
     run(&mut path, "sketch.line", json!({"points": [[50, 1.5], [50, 21.5]], "ids": ["p1"]}));
@@ -9689,8 +9689,10 @@ fn returns_on_a_notched_tray_close_at_the_corner_away_from_the_notch() {
     run(&mut s, "sheet.flange", json!({"edges": walls, "height": 20, "angle": "90 deg"}));
     let returns: Vec<Value> = [0, 1, 2, 4, 5].iter().map(|&k| pick(k, 2.0, 20.0)).collect();
     run(&mut s, "sheet.flange", json!({"edges": returns, "height": 15, "angle": "90 deg"}));
+    // The return on y = 300 lies over the wall on x = 400 in the flat (above), and says so: by
+    // less than half a square millimetre.
     let warnings: Vec<String> = s.model.results.iter().filter_map(|r| r.warning.clone()).collect();
-    assert!(s.model.results.iter().all(|r| r.error.is_none()) && warnings.is_empty(), "{warnings:?}");
+    assert!(s.model.results.iter().all(|r| r.error.is_none()) && warnings.len() == 1 && lies_over(&s).is_some(), "{warnings:?}");
     // The returns on x = 500 and y = 300 (z 18 … 20) are mitred on the diagonal through their
     // corner, the rule's gap apart: open on it, material on either side of it.
     assert!(!contains(&s, [490.0, 290.0, 19.0]), "the returns run through each other at (500, 300)");
