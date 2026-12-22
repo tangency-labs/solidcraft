@@ -54,6 +54,7 @@ mod open_documents;
 mod open_with;
 mod openaxis;
 mod own_runner;
+mod settings_file;
 mod single_instance;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 mod space_mouse;
@@ -68,6 +69,7 @@ mod winit_pointers;
 mod x11_pointers;
 
 use solidcraft_engine::{Session, io};
+use solidcraft_ui_egui::save_job::SaveAsEnd;
 use solidcraft_ui_egui::{OpenFilter, Services, SolveApp};
 
 /// Windows: put the restored window back inside the monitor's work area if it is out of reach
@@ -86,7 +88,8 @@ fn fit_window_to_work_area(ctx: &egui::Context, window: &dyn raw_window_handle::
     }
     let work = Area::new(x as f32 / scale, y as f32 / scale, w as f32 / scale, h as f32 / scale);
     let now = Area::new(outer.min.x, outer.min.y, outer.width(), outer.height());
-    let fitted = window_fit::fit(now, work, (960.0, 600.0));
+    let [min_w, min_h] = solidcraft_ui_egui::window_chrome::MIN_INNER_SIZE;
+    let fitted = window_fit::fit(now, work, (min_w, min_h));
     if fitted != now {
         // The frame (title bar, borders) keeps its size; only the inner size follows.
         let inner_size = egui::vec2((inner.width() - (now.w - fitted.w)).max(1.0), (inner.height() - (now.h - fitted.h)).max(1.0));
@@ -372,7 +375,10 @@ impl eframe::App for App {
         self.come_forward.tick(ctx, window);
         // X11: the pen and mouse devices for the raw input stream, once the window is there.
         #[cfg(all(unix, not(target_os = "macos")))]
-        self.pointers.attach_x11(window);
+        let wake = ctx.clone();
+        #[cfg(all(unix, not(target_os = "macos")))]
+        self.pointers.attach_x11(window, move || wake.request_repaint());
+        self.solve.desktop_pen_reader = self.pointers.reads_pens();
         #[cfg(target_os = "macos")]
         for f in if self.solve.file_picker_busy() { Vec::new() } else { open_documents::take() } {
             self.solve.open_chosen_file(&f);
@@ -488,7 +494,7 @@ impl eframe::App for App {
         if let Some(seen) = self.nav_bridge.buttons().or_else(|| self.openaxis.buttons()).or(read) {
             solidcraft_ui_egui::space_mouse::buttons_hook(&mut self.solve, ctx, seen, raw);
         }
-        self.solve.raw_input_hook_with_pointers(ctx, raw, self.pointers.take(ctx.pixels_per_point()));
+        self.solve.raw_input_hook_with_input(ctx, raw, self.pointers.take(ctx.pixels_per_point()));
     }
     /// A frame's UI: the starting page while the setup runs (in the saved language and fonts),
     /// then the app's, whose changed settings are written soon after (#8275).
@@ -1099,13 +1105,31 @@ impl DialogFolder {
         picked.iter().map(|p| p.path().to_string_lossy().into_owned()).collect()
     }
 
-    /// A file was chosen in a dialog of this kind: remember its folder for the next one.
+    /// A file was chosen in a dialog of this kind: remember its folder for the next one. A design's
+    /// is remembered once the file is written ([`Self::save_as_ended`]): the folder may refuse it.
     fn picked(&self, kind: DialogKind, file: &std::path::Path) {
+        if kind == DialogKind::Design {
+            return;
+        }
         self.chosen(file);
         if kind == DialogKind::Export
             && let (Some(folder), Ok(mut state)) = (parent_folder(file), self.0.lock())
         {
             state.export_chosen = Some(folder);
+        }
+    }
+
+    /// A Save As ended (#36253). The folder that took the file is remembered. One that refused it
+    /// is not: the next dialog opens in the folder used before. With none, the system would choose,
+    /// and may reopen the one that refused, so the dialog opens in the folder the message named.
+    fn save_as_ended(&self, end: SaveAsEnd) {
+        match end {
+            SaveAsEnd::Written(path) => self.chosen(std::path::Path::new(&path)),
+            SaveAsEnd::Refused { try_folder } => {
+                if let Ok(mut state) = self.0.lock() {
+                    state.folder.get_or_insert_with(|| try_folder.into());
+                }
+            }
         }
     }
 
@@ -1288,7 +1312,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
     let any_parent = parent.clone();
     let (open_folder, many_folder, file_folder, save_folder, browse_folder) =
         (folder.clone(), folder.clone(), folder.clone(), folder.clone(), folder.clone());
-    let (files_folder, folders_folder) = (folder.clone(), folder.clone());
+    let (files_folder, folders_folder, ended_folder) = (folder.clone(), folder.clone(), folder.clone());
     #[cfg(target_os = "macos")]
     let any_folder = folder.clone();
     Services {
@@ -1390,6 +1414,7 @@ fn services(cc: &eframe::CreationContext<'_>, native_window: Option<&winit::wind
             let folder = save_folder.clone();
             Box::pin(async move { folder.answer(kind, future.await) })
         })),
+        save_as_ended: Some(Box::new(move |end| ended_folder.save_as_ended(end))),
         graphics_adapters: Vec::new(),
         graphics_adapter_at_start: None,
         graphics_backend: None,
@@ -3803,7 +3828,7 @@ mod prefs_writer_tests {
 
 #[cfg(test)]
 mod dialog_folder_tests {
-    use super::{DialogFolder, DialogKind};
+    use super::{DialogFolder, DialogKind, SaveAsEnd};
     use std::path::{Path, PathBuf};
 
     /// #7756: a file dialog opens where the last one left off, not in the home folder.
@@ -3909,6 +3934,34 @@ mod dialog_folder_tests {
         folder.settings("", "/home/sam/Prints");
         folder.picked(DialogKind::Export, Path::new("/gone/output/lid.stl"));
         assert_eq!(folder.folder_for(DialogKind::Export, exists), Some(PathBuf::from("/home/sam/Prints")));
+    }
+
+    /// #36253: choosing where to save a design is not yet a save. The folder may refuse the file,
+    /// so the next dialog still opens in the folder used before.
+    #[test]
+    fn a_folder_chosen_for_a_design_is_not_remembered_before_the_save_is_written() {
+        let folder = DialogFolder::default();
+        folder.picked(DialogKind::Design, Path::new("/home/lid.sc"));
+        assert_eq!(folder.folder_for(DialogKind::Design, |_| true), None, "nothing was remembered before");
+        folder.picked(DialogKind::Open, Path::new("/work/bracket.step"));
+        folder.picked(DialogKind::Design, Path::new("/home/lid.sc"));
+        for kind in [DialogKind::Open, DialogKind::Design, DialogKind::Export] {
+            assert_eq!(folder.folder_for(kind, |_| true), Some(PathBuf::from("/work")), "{kind:?}");
+        }
+    }
+
+    /// #36253: a folder that took a design is remembered; one that refused it leaves the folder
+    /// used before, or the one the message named when there was none.
+    #[test]
+    fn only_a_folder_that_took_the_design_is_remembered() {
+        let folder = DialogFolder::default();
+        let refused = || SaveAsEnd::Refused { try_folder: "/home/sam".into() };
+        folder.save_as_ended(refused());
+        assert_eq!(folder.folder(), Some(PathBuf::from("/home/sam")));
+        folder.save_as_ended(SaveAsEnd::Written("/work/lid.sc".into()));
+        assert_eq!(folder.folder(), Some(PathBuf::from("/work")));
+        folder.save_as_ended(refused());
+        assert_eq!(folder.folder(), Some(PathBuf::from("/work")));
     }
 }
 

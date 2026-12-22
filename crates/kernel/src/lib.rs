@@ -129,12 +129,13 @@ pub use stub::query;
 pub use stub::validation::{KeptCheck, check_kept, detach_kept, failing_check, kept_check_intact, not_recordable, validating, validating_recorded};
 #[cfg(feature = "solidcore")]
 pub use unrouted::{
-    behind_planes, boundary_join, boundary_patch, boundary_surface, draft_corners, extrude_sheet_tapered, extrude_to_next, face_split_extended,
-    face_split_if_on_face, faceted_boolean, fair_faces, half_space, half_space_body_sized, intersect_prism, loft_along_centerline, loft_blend,
-    loft_regions_shaped, loft_sheet_planar_g1, loft_sheet_shaped, loft_sheet_space_with_rails_joined, loft_sheet_space_with_rails_legacy_sides,
-    loft_sheet_square_ends, loft_with_rails_shaped, match_surface, mesh_body, offset_loop, offset_on_face, offset_tool, patch_region,
-    planar_regions_boolean_with_history, reduce_mesh, repair, replace_matched_face, ruled_surface_with, sew_touching_traced,
-    split_sheet_where_it_cuts, stitch_split, stop_at_bodies, sweep_helix_mesh, thicken_opposite_sides, trim_sheet_keep, untrim,
+    behind_planes, boundary_join, boundary_patch, boundary_surface, crown_loop_sheet, draft_corners, extrude_sheet_tapered, extrude_to_next,
+    face_split_extended, face_split_if_on_face, faceted_boolean, fair_faces, half_space, half_space_body_sized, half_space_part, intersect_prism,
+    loft_along_centerline, loft_blend, loft_regions_shaped, loft_sheet_planar_g1, loft_sheet_shaped, loft_sheet_space_with_rails_joined,
+    loft_sheet_space_with_rails_legacy_sides, loft_sheet_square_ends, loft_with_rails_shaped, match_surface, mesh_body, offset_loop, offset_on_face,
+    offset_tool, patch_region, planar_regions_boolean_with_history, reduce_mesh, repair, replace_matched_face, ruled_surface_with,
+    sew_touching_traced, split_body_not_continued, split_sheet_where_it_cuts, stitch_split, stop_at_bodies, thicken_opposite_sides, trim_sheet_keep,
+    untrim,
 };
 
 pub mod affine;
@@ -183,13 +184,45 @@ mod modelling;
 #[cfg(feature = "solidcore")]
 pub use modelling::{
     boolean, box_solid, chamfer, chamfer_carrying_face, chamfer_end, chamfer_sides, chamfer_sides_carrying_face, cylinder, delete_faces,
-    delete_faces_grown, draft, extrude, extrude_planar_regions, extrude_tapered, extrude_tapered_between, extrude_whole_sides, fillet, fillet_each,
-    fillet_removing, fillet_setback, loft, loft_regions, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails,
-    mirror_symmetric, mutual_trim, offset_faces, revolve, revolve_joining_arcs, revolve_joining_arcs_and_curves, revolve_whole, revolve_whole_sides,
-    shell, sphere, split_body, split_body_by_faces, split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map,
-    sweep, sweep_helix, sweep_helix_radial, sweep_point_path_with, sweep_whole_sides, sweep_with, swept_volume, thicken, torus, transform_face,
-    trim_keep, union_all, wedge,
+    delete_faces_grown, draft, draft_faces, extrude, extrude_planar_regions, extrude_tapered, extrude_tapered_between, extrude_whole_sides,
+    face_set_tool, fillet, fillet_each, fillet_removing, fillet_setback, loft, loft_regions, loft_sections_to_point, loft_to_point,
+    loft_to_point_tangent, loft_to_point_with_rails, loft_with_rails, mirror_symmetric, mutual_trim, offset_faces, revolve, revolve_joining_arcs,
+    revolve_joining_arcs_and_curves, revolve_whole, revolve_whole_sides, shell, sphere, split_body, split_body_by_faces,
+    split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map, sweep, sweep_helix, sweep_helix_radial,
+    sweep_point_path_with, sweep_whole_sides, sweep_with, swept_volume, swept_volume_along, thicken, torus, transform_face, trim_keep, union_all,
+    wedge,
 };
+
+/// The solid a set of faces stands for ([`face_set_tool`]).
+#[derive(Clone, Debug)]
+pub struct FaceSetTool {
+    /// What the faces close in: the material of a boss, or the space of a pocket or hole.
+    pub tool: Body,
+    /// The body has `tool`'s material (a boss): a copy is joined. Otherwise the body lacks it (a
+    /// pocket or hole): a copy is cut.
+    pub joins: bool,
+    /// The faces taken beyond the pick to close the gap ([`delete_faces_grown`]).
+    pub added: Vec<usize>,
+}
+
+/// Why a set of faces stands for no solid ([`face_set_tool`]).
+#[derive(Debug)]
+pub enum FaceSetRefusal {
+    /// The gap the faces leave cannot be healed, with the kernel's reason.
+    Open(KernelError),
+    /// The healed body is the body: the faces close in nothing.
+    Empty,
+    /// The faces are partly a recess and partly a raised shape.
+    Mixed,
+    /// The kernel failed on the healed body.
+    Kernel(KernelError),
+}
+
+impl From<KernelError> for FaceSetRefusal {
+    fn from(e: KernelError) -> FaceSetRefusal {
+        FaceSetRefusal::Kernel(e)
+    }
+}
 
 /// The cosine between two directions and whether two agree within a cosine (cad-geom's), in every
 /// build.
@@ -226,12 +259,12 @@ pub use solidcraft_kernel_api::hlr::OUTLINE_TRIM_SAMPLES;
 /// The values of operations kernel-api's families do not hold yet, in every build.
 pub use solidcraft_kernel_api::op_values::{
     Boundary, BridgedWalls, ChannelFill, Contact, ContactKind, Contour, CornerFill, CornerOption, CornerRefusal, CornerReport, CurveCuspHeal,
-    EdgeSpec, ExtendMode, FaceOffset, FaceSpec, FairOptions, FairReport, FillFailure, FillNote, FillOptions, FillRefusal, FillSide, Frame, GapRepair,
-    Growth, Hole, IsoLine, LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, MAX_CHAIN_DEGREE, MAX_CHAIN_POINTS,
-    MAX_FAIR_ITERATIONS, MAX_LOFT_RAILS, MAX_NETWORK_CURVES, MAX_TRIANGLES, MeetingEdge, MorphMapMode, MorphOptions, MorphProjection, OffsetFrom,
-    OpenStretch, PLANAR_FIT_TOL, PatchReport, PatchSpec, PrismSection, RadiusSpline, RebuiltFace, RefusedFace, RepairOptions, RepairReport, Ruled,
-    RuledCorners, RuledMode, RunArc, SeamHeal, SectionNearest, SewnGap, SpaceLoftSection, Straight, StraightBy, SurfSpec, SurfaceKind, Taper,
-    ToleranceHeal, UntrimHoles,
+    EdgeSpec, ExtendMode, ExtendNote, FaceOffset, FaceSpec, FairOptions, FairReport, FillFailure, FillNote, FillOptions, FillRefusal, FillSide,
+    Frame, GapRepair, Growth, Hole, IsoLine, LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, MAX_CHAIN_DEGREE,
+    MAX_CHAIN_POINTS, MAX_FAIR_ITERATIONS, MAX_LOFT_RAILS, MAX_NETWORK_CURVES, MAX_TRIANGLES, MeetingEdge, MorphMapMode, MorphOptions,
+    MorphProjection, OffsetFrom, OpenStretch, PLANAR_FIT_TOL, PatchReport, PatchSpec, PrismSection, RadiusSpline, RebuiltFace, RefusedFace,
+    RepairOptions, RepairReport, Ruled, RuledCorners, RuledMode, RunArc, SeamHeal, SectionNearest, SewnGap, SpaceLoftSection, Straight, StraightBy,
+    SurfSpec, SurfaceKind, TANGENT_FOLLOWS_THE_SURFACE, Taper, ToleranceHeal, UntrimHoles, UntrimOuter,
 };
 /// The record's planar region boundaries and their history, as solidcore's adapter names them.
 pub use solidcraft_kernel_api::record::{BoundaryLoop, InputBoundary, RegionWithHistory};
@@ -240,7 +273,8 @@ pub use solidcraft_kernel_api::watch;
 /// kernel-api's value types the application names at the root, in every build: the same items the
 /// solidcore adapter re-exports, so the stub build has them too.
 pub use solidcraft_kernel_api::{
-    ChamferSide, Construction, Continuity, DraftCorner, EndChamfer, ErrorCode, FilletOverflow, FilletTurn, RailFit, SweepOrientation, TrimKeep,
+    ChamferCorner, ChamferSide, Construction, Continuity, DraftCorner, EndChamfer, ErrorCode, FilletOverflow, FilletTurn, OffsetCause, OffsetCorners,
+    OffsetKeptApart, RailFit, SweepOrientation, TrimKeep,
 };
 /// What a body's check found, kernel-api's, in every build.
 pub use solidcraft_kernel_api::{Checked, NotChecked};
@@ -281,6 +315,59 @@ pub fn kernel_case<T, E: std::fmt::Display>(
     {
         let _ = (command, commit, run);
         Err("this build has no kernel that traces its operations".into())
+    }
+}
+
+/// What [`chamfers_as_before_scope`] holds: this thread's chamfers are made as before until it
+/// is dropped.
+#[cfg(feature = "solidcore")]
+pub type ChamfersAsBeforeScope = solidcraft_kernel_solidcore::ChamfersAsBeforeScope;
+/// What [`chamfers_as_before_scope`] holds (the stub build makes no chamfer).
+#[cfg(not(feature = "solidcore"))]
+#[derive(Debug)]
+pub struct ChamfersAsBeforeScope;
+
+/// Every chamfer this thread makes until the returned scope is dropped is made as chamfers saved
+/// before their sizes were measured exactly were built, where `as_before`: a knife edge (two
+/// faces tangent along it, folded back on each other) by the ball, the chord between the
+/// contacts of the ball of radius the distance. With none held, or `false`, the sizes asked: a
+/// knife edge's distances measured along its faces from the edge, as on any other edge.
+#[must_use = "the setting holds only while the scope is kept"]
+pub fn chamfers_as_before_scope(as_before: bool) -> ChamfersAsBeforeScope {
+    #[cfg(feature = "solidcore")]
+    {
+        solidcraft_kernel_solidcore::chamfers_as_before_scope(as_before)
+    }
+    #[cfg(not(feature = "solidcore"))]
+    {
+        let _ = as_before;
+        ChamfersAsBeforeScope
+    }
+}
+
+/// What [`chamfer_corner_scope`] holds: this thread's chamfers close their corners as it says
+/// until it is dropped.
+#[cfg(feature = "solidcore")]
+pub type ChamferCornerScope = solidcraft_kernel_solidcore::ChamferCornerScope;
+/// What [`chamfer_corner_scope`] holds (the stub build makes no chamfer).
+#[cfg(not(feature = "solidcore"))]
+#[derive(Debug)]
+pub struct ChamferCornerScope;
+
+/// Every equal chamfer this thread makes until the returned scope is dropped closes a corner
+/// where every edge meeting it is chamfered as `corner` says (#14244): the chamfer faces meeting
+/// in a point ([`ChamferCorner::Mitre`], also with none held, as chamfers were built before the
+/// choice) or the corner cut off flat ([`ChamferCorner::Facet`]).
+#[must_use = "the corner type holds only while the scope is kept"]
+pub fn chamfer_corner_scope(corner: ChamferCorner) -> ChamferCornerScope {
+    #[cfg(feature = "solidcore")]
+    {
+        solidcraft_kernel_solidcore::chamfer_corner_scope(corner)
+    }
+    #[cfg(not(feature = "solidcore"))]
+    {
+        let _ = corner;
+        ChamferCornerScope
     }
 }
 
@@ -369,13 +456,17 @@ pub mod stub;
 mod surface_ops;
 #[cfg(feature = "solidcore")]
 pub use surface_ops::{
-    blend_between, copy_faces, extend, extend_surface, morph_surface, patch_edges, patch_edges_on_face, remove_faces, reverse_faces, stitch, unstitch,
+    as_surface, blend_between, copy_faces, extend, extend_surface, extend_surface_growing_target, extend_surface_noted, morph_surface, patch_edges,
+    patch_edges_on_face, remove_faces, reverse_faces, stitch, stitch_at_requested_tolerance, unstitch,
 };
 #[cfg(feature = "solidcore")]
 pub mod surfaces;
 pub mod tessellate;
 pub mod threads;
 pub mod topology;
+/// T-splines: cages built, read, split and merged, and their sheets, by the kernel that runs the
+/// call.
+pub mod tspline;
 pub mod validity;
 
 pub use axes::{
@@ -389,7 +480,7 @@ pub use measure::{
     measure_many, measure_mass, measure_mass_many, pull_side_facts, reach_past, reaches_past_plane,
 };
 pub use picks::{
-    CylinderFace, EdgeCircle, FieldKind, PieceSides, comb_edge_near, cone_face, cylinder_between_rims, cylinder_end_at, cylinder_face,
+    CylinderFace, CylinderStart, EdgeCircle, FieldKind, PieceSides, comb_edge_near, cone_face, cylinder_between_rims, cylinder_end_at, cylinder_face,
     cylinder_face_at, edge_circle, edge_closest_point, edge_distance, edge_middle, edge_middle_offset, exact_cylinder_face, face_edge_indices,
     material_in_ring, split_piece_sides,
 };
@@ -398,7 +489,7 @@ pub use rigor::with_rigor;
 pub use runtime::{Stop, for_each_on_threads, kernel_thread, map_on_threads, stop_token};
 /// The facts about a body's faces against a pull ([`pull_side_facts`]): kernel-api's types.
 pub use solidcraft_kernel_api::pull_side;
-pub use validity::{SmlibCheck, Validity, largest_gap, validity};
+pub use validity::{Crossing, SmlibCheck, Validity, crossing, largest_gap, validity};
 
 use solidcraft_kernel_api::OpKind;
 
@@ -451,18 +542,36 @@ mod tests {
 /// `bead` gives what the weld features call, under the same names and signatures, in both builds.
 #[cfg(test)]
 mod bead_names {
-    use crate::bead::{self, BeadFace, End, HoleUnder, JointRead, Meet, MeetRead, Placed, Run, Size};
+    use crate::bead::{
+        self, AngleRange, BeadFace, BeadStop, BeadStretch, Chain, CornerRead, End, HoleUnder, JointRead, Meet, MeetRead, OutsideCorners, Placed,
+        PlacedStop, Run, Size, StopCause,
+    };
     use crate::{Body, Result};
 
     #[test]
     fn bead_gives_what_welds_call_in_both_builds() {
-        let _: fn(&Body, &[Run], BeadFace, &[[f64; 2]], [End; 2]) -> Result<Body> = bead::weld;
-        let _: fn(&[&Body], &[Placed], BeadFace, &[[f64; 2]], [End; 2]) -> Result<Body> = bead::weld_among;
+        type Within<'a> = &'a [Option<Vec<[f64; 2]>>];
+        let _ = |b: &Body, r: &[Run], s: &[[f64; 2]], w: Within, e: [End; 2]| -> Result<(Body, Vec<CornerRead>)> {
+            bead::weld(b, r, BeadFace::Arc(0.0), s, w, e, &OutsideCorners::default())
+        };
+        let _ = |p: &[&Body], j: &[Placed], s: &[[f64; 2]], e: [End; 2], w: Within| -> Result<(Body, Vec<PlacedStop>, Vec<CornerRead>)> {
+            bead::weld_among(p, j, BeadFace::Arc(0.0), s, e, &[], w, &OutsideCorners::default())
+        };
+        let _: fn(&Body, &Run, BeadFace, f64) -> Result<Vec<BeadStretch>> = bead::run_stretches;
+        let _: fn(&Body, usize, Option<[usize; 2]>) -> Result<AngleRange> = bead::angle_range;
+        let _: fn(&[[[f64; 3]; 2]], &[f64], f64) -> Option<Chain> = bead::chain;
+        let _: fn(&Chain, &[f64], &[[f64; 2]]) -> Vec<Option<Vec<[f64; 2]>>> = bead::chain_stretches;
+        let _: fn(&Chain, &[Vec<[f64; 3]>], &[f64], f64) -> [f64; 3] = bead::chain_point;
+        let _: fn(&Chain, &[Vec<[f64; 3]>], &[f64], [f64; 3]) -> f64 = bead::chain_place;
         let _ = |p: &[&Body], j: &[Placed], s: &[[f64; 2]]| -> Result<Vec<HoleUnder>> { bead::holes_under(p, j, BeadFace::Arc(0.0), s) };
         let _ = |p: &[&Body], j: &[Placed], s: &[[f64; 2]]| -> Result<Vec<HoleUnder>> { bead::holes_under(p, j, 0.0, s) };
         let _: fn(&Body, &[[f64; 3]]) -> Result<Vec<usize>> = bead::edges_at;
         let _: fn(&Body, usize) -> Result<Vec<[usize; 2]>> = bead::corners;
         let _: fn(&Body, usize, Option<[usize; 2]>) -> Result<f64> = bead::angle;
+        let _: fn(&Body, usize, Option<[usize; 2]>) -> Result<AngleRange> = bead::angle_range;
+        let _: fn(&Body, &Run, BeadFace, f64) -> Result<Vec<BeadStretch>> = bead::run_stretches;
+        // The weld features build a stop of their own where a joint is left out.
+        let _ = BeadStop { angle: 1.0, cause: StopCause::Angle };
         let _: fn(&[&Body], &Meet) -> Result<Option<MeetRead>> = bead::meet_read;
         let _: fn(&[&Body], &Meet) -> Result<Option<f64>> = bead::meet_angle;
         let _: Option<([f64; 2], f64)> = bead::legs_and_throat(Size::Legs([1.0, 1.0]), 1.5, 0.0);

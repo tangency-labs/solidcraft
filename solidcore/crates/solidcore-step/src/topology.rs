@@ -31,7 +31,8 @@
 //! deviations still carry their own allowances; the source's tolerance remains the record's.
 //!
 //! Pcurves are the closed forms the 3D edges have on our surfaces ([`pcurve::exact_pcurves`]); a
-//! use with none gets its pcurve from the kernel ([`read_solids_with`], SMLib's own trims), except
+//! use with none gets its pcurve from the kernel ([`read_solids_with`], SMLib's own trims; with no
+//! maker given, only for an intersection curve on a cylinder, cone, sphere or torus), except
 //! on a face that winds round its axis more than a turn, whose pcurves are its edges' own angle
 //! and height, followed round the axis (`crate::assembly`'s `wound`). The file's own PCURVE
 //! entities are not used.
@@ -50,9 +51,9 @@ use crate::assembly::{
     spline_surface, transposed, unsupported, v3,
 };
 use crate::kernel::{CurveEval, SurfaceEval};
-use solidcore_ops::pcurve::Trims;
+use solidcore_ops::pcurve::{KernelTrims, TrimFace, Trims};
 use solidcore_record::Vec3;
-use solidcore_record::brep::{self, Brep, Curve as BCurve, Frame, Natural, Surface as BSurface, Vertex};
+use solidcore_record::brep::{self, Brep, Curve as BCurve, Curve2, Frame, Natural, Surface as BSurface, Vertex};
 
 use crate::geom::{BSplineCurve, BSplineSurface, Curve, P3, Placement, Transform, cross, dot, norm, scale, sub};
 use crate::p21::{Entity, Exchange, Param};
@@ -253,9 +254,26 @@ impl Index {
 
 /// Read every solid of the file. A solid that cannot be read is listed in
 /// [`Solids::failures`] with its reason; the others are still read. A face's use with no
-/// closed-form pcurve refuses its solid: [`read_solids_with`] has a kernel make those.
+/// closed-form pcurve is made by [`KernelTrims`] where its edge is an intersection curve (a
+/// spline) on a cylinder, cone, sphere or torus; any other refuses its solid:
+/// [`read_solids_with`] has a kernel make those.
 pub fn read_solids(ex: &Exchange) -> Solids {
-    read_solids_in(ex, None)
+    read_solids_in(ex, Some(&IntersectionTrims))
+}
+
+/// The [`Trims`] of a read with none given: [`KernelTrims`], for the intersection curves a
+/// boolean leaves on analytic curved faces.
+struct IntersectionTrims;
+
+impl Trims for IntersectionTrims {
+    fn trims(&self, face: &TrimFace<'_>) -> Result<Vec<Vec<Curve2>>, String> {
+        KernelTrims.trims(face)
+    }
+
+    fn takes(&self, surface: &BSurface, curve: &BCurve) -> bool {
+        matches!(surface, BSurface::Cylinder { .. } | BSurface::Cone { .. } | BSurface::Sphere { .. } | BSurface::Torus { .. })
+            && matches!(curve, BCurve::Spline { .. } | BCurve::RationalSpline { .. } | BCurve::SurfaceIntersection { .. })
+    }
 }
 
 /// [`read_solids`], with `trims` making the pcurves of uses that have no closed form.
@@ -323,7 +341,7 @@ fn read_solids_in(ex: &Exchange, trims: Option<&dyn Trims>) -> Solids {
 pub fn read_solid(ex: &Exchange, item: u64, context: units::Context) -> R<Solid> {
     let mut reader = Reader::new(ex, context.units);
     let mut budget = MAX_FILE_FACES;
-    read_with(ex, &mut reader, item, context, &mut budget, None, &HashSet::new(), false, &EdgePartners::new())
+    read_with(ex, &mut reader, item, context, &mut budget, Some(&IntersectionTrims), &HashSet::new(), false, &EdgePartners::new())
 }
 
 /// [`read_solid`], with `trims` making the pcurves of uses that have no closed form.
@@ -942,7 +960,8 @@ impl<'b, 'a> Builder<'b, 'a> {
                 return Err(format!("edge #{id}: an edge with no curve on face #{f}, which has no surface to find it from"));
             }
             let s = self.reader.surface(rid(e.params().get(2), "face geometry")?).map_err(|m| format!("edge #{id}: face #{f}: {m}"))?;
-            let (surface, _) = swept::map_surface(&s, &extent, self.asm.tol).map_err(|m| format!("edge #{id}: face #{f}: {m}"))?;
+            let (surface, _) =
+                swept::map_surface(&s, &extent, self.asm.tol, self.asm.cone_simplification).map_err(|m| format!("edge #{id}: face #{f}: {m}"))?;
             surfaces.push(surface);
         }
         let [sa, sb] = surfaces.as_slice() else {
@@ -1541,7 +1560,8 @@ impl<'b, 'a> Builder<'b, 'a> {
             loops = self.whole_surface(&step_surface, &loops).map_err(|m| format!("face #{id}: {m}"))?;
         }
         let extent = self.asm.extent(&loops)?;
-        let (surface, reversed) = swept::map_surface(&step_surface, &extent, self.asm.tol).map_err(|m| format!("face #{id}: {m}"))?;
+        let (surface, reversed) =
+            swept::map_surface(&step_surface, &extent, self.asm.tol, self.asm.cone_simplification).map_err(|m| format!("face #{id}: {m}"))?;
         // Loops relative to the record's natural normal: the face's normal is STEP's surface
         // normal when same_sense, and the record's is STEP's unless `reversed`.
         let sense = same_sense != reversed;
