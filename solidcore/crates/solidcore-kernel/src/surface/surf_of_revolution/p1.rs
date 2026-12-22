@@ -137,7 +137,7 @@ use crate::geom::pseudo_box::PseudoBox;
 use crate::geom::solution_array::{ObjectKind, SolutionObject, SolutionType};
 use crate::geom::tol::{are_same, is_zero, ZONE_TOL_3D};
 use crate::geom::vector2d::Point2;
-use crate::geom::vector3d::{sqrt, Point3, Vec3};
+use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{rad_to_deg, EFF_ZERO, EFF_ZERO_DEG, EFF_ZERO_SQRT, PI};
@@ -651,6 +651,12 @@ impl SurfOfRevolution {
             )?)?;
             x_vec = pnt - axis_point;
         }
+
+        // Not upstream (#32353): the part of it along the axis is taken out before the product,
+        // whose rounding is a part of its factors' size: with the point `h` along the axis and `r`
+        // off it, Y was `eps h / r` from square to the axis (2e-8 for 4000 and 2e-5), and the
+        // frame's Z, made from X and Y, was tilted from the axis given by as much
+        let x_vec = x_vec - z_vec * z_vec.dot(x_vec);
 
         // Y vec of rotCoordSystem
         let y_vec = z_vec.cross(x_vec);
@@ -1419,7 +1425,11 @@ impl SurfOfRevolution {
         // use distance between circle and refFrame centers to get radius and circle center
         let disp = revolution_z_axis.dot(vec_min);
         let circle_center = center + disp * revolution_z_axis;
-        let radius = sqrt((vec_min.length_squared() - disp * disp).abs());
+        // Not upstream (#32353): the radius is the length of the part of `vec_min` square to
+        // the axis. Upstream's `sqrt(|v|^2 - disp^2)` rounds in units of `disp^2`: a circle far
+        // smaller than its distance along the axis from the frame's origin came out too wide or
+        // of no radius at all (7e-5 at 4000 along the axis read 7.475e-5, 2e-5 read 0)
+        let radius = (vec_min - disp * revolution_z_axis).length();
 
         // create the circle using the isoCurve parameterization
         let circle = Ellipse::new_circle(
@@ -2734,6 +2744,37 @@ mod tests {
             .create_iso_parametric_curve(&k(), SurfParamType::U, 0.5, None)
             .unwrap();
         assert!(matches!(gen.curve.kind(), CurveKind::BSpline(_)));
+    }
+
+    /// #32353: the profile starts `r` = 2e-5 off the axis, 4000 along it from the axis point, as
+    /// a round of radius 4000 does beside one 2e-5 wider. The axis kept is the one given, and
+    /// the circle its start turns in has radius `r`: both to the rounding of the start point,
+    /// which is `4000 eps` (9e-13). The product with the whole vector tilted the axis by
+    /// `4000 eps / r`, and `sqrt(|v|^2 - 4000^2)` steps by 4e-5.
+    #[test]
+    fn a_profile_starting_near_the_axis_and_far_along_it_keeps_the_axis_and_its_circle() {
+        let (r, h) = (2e-5, 4000.0);
+        // the axis, and a direction square to it
+        let turned = [
+            Vec3::new(2.0, -3.0, 6.0) / 7.0,
+            Vec3::new(3.0, 6.0, 2.0) / 7.0,
+        ];
+        for [z, x] in [[Vec3::Z, Vec3::new(1.0, 0.0, 0.0)], turned] {
+            let mut l = Line::from_points(x * r + z * h, x * h, 3);
+            l.make_nurb().unwrap();
+            let s = SurfOfRevolution::create_canonical(&k(), Curve::from(l), Vec3::ZERO, z, false)
+                .unwrap();
+            let tilt = s.position.z_axis().cross(z).length();
+            assert!(tilt < 4.0 * f64::EPSILON, "the axis turned by {tilt:e}");
+            let iso = s
+                .create_iso_parametric_curve(&k(), SurfParamType::V, 0.0, None)
+                .unwrap();
+            let CurveKind::Ellipse(e) = iso.curve.kind() else {
+                panic!("not a circle");
+            };
+            let off = (e.radius() - r).abs();
+            assert!(off < 4.0 * h * f64::EPSILON, "radius {:e}", e.radius());
+        }
     }
 
     #[test]

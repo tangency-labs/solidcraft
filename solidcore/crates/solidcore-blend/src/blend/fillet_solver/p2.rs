@@ -2102,10 +2102,20 @@ impl FilletSolver {
         // the origin, and the turn and the axis's sense were taken from that point. On the
         // axis is within the solver's tolerance (`center_tol`), as WR-592 snaps a rail point
         // above, not within an absolute 1e-8, which rounding far from the origin exceeds
-        let mut vec = p0 - origin;
-        if axis_of_revolution.cross(vec).length() < center_tol {
-            vec = p1 - origin;
-        }
+        // Not upstream (#32353): the turn from the start section to the end one is read at the
+        // rail farther from the axis. Rounding `d` in a rail point `r` off the axis turns its
+        // direction by `d / r`, which the section carries out to its farther rail, `R` off, as
+        // a gap `d R / r` there: read at the nearer rail that is past the tolerance where the
+        // round runs round one hardly wider than itself (`d` 4e-12, `r` 1e-4, `R` 4000).
+        // Rails on opposite sides of the axis turn opposite ways: rail 0's is kept.
+        let off_axis = |p: Point3| {
+            let v = p - axis_pnt;
+            v - unit_axis * v.dot(unit_axis)
+        };
+        let (off0, off1) = (off_axis(p0), off_axis(p1));
+        let turn_at_1 =
+            off0.length() < center_tol || (off1.length() > off0.length() && off0.dot(off1) > 0.0);
+        let vec = if turn_at_1 { p1 } else { p0 } - origin;
         let dir = axis_of_revolution.cross(vec); // Start direction of rail curves
 
         // get circular to-be-filleted edge->curve point (pos,tang) nearest to arcCenter Point
@@ -2157,7 +2167,8 @@ impl FilletSolver {
             (_, end_p0, end_p1) = class_section(class, end_centre)?;
         }
 
-        let mut end_vec = end_p0 - origin;
+        // (#32353: at the start section's rail)
+        let mut end_vec = if turn_at_1 { end_p1 } else { end_p0 } - origin;
 
         // If sEndVec is zero or parallel to sAxisOfRev, use sEndP1.
         // (#17594: on the axis within the solver's tolerance, as the start section's)
