@@ -3295,7 +3295,7 @@ fn script_file(a: &Map<String, Value>) -> Result<Option<Vec<Value>>, String> {
     let steps = match script {
         Value::Array(steps) => steps,
         Value::Object(mut o) => match o.remove("commands") {
-            Some(Value::Array(steps)) => steps,
+            Some(Value::Array(steps)) => as_the_script_runs(&o, steps),
             _ => return Err(format!("script file `{path}`: no `commands` array")),
         },
         _ => return Err(format!("script file `{path}`: steps must be an array or {{\"commands\": [...]}}")),
@@ -3304,6 +3304,27 @@ fn script_file(a: &Map<String, Value>) -> Result<Option<Vec<Value>>, String> {
         return Err(format!("script file `{path}` has no steps"));
     }
     Ok(Some(steps))
+}
+
+/// A script file's steps as the script runs them: a `timeline.add` step gets the design format the
+/// script's `about` names (`solidcraft_engine::script_step_params`, #34235), as it does when
+/// `solidcraft-cli run` or `engine.script` replays the file. Every other step is left as written.
+fn as_the_script_runs(script: &Map<String, Value>, steps: Vec<Value>) -> Vec<Value> {
+    let Some(about) = script.get("about") else { return steps };
+    let script = json!({"about": about});
+    steps
+        .into_iter()
+        .map(|mut step| {
+            if let Ok(params) = solidcraft_engine::script_step_params(&script, &step)
+                && !params.is_null()
+                && step.get("params") != Some(&params)
+                && let Some(o) = step.as_object_mut()
+            {
+                o.insert("params".into(), params);
+            }
+            step
+        })
+        .collect()
 }
 
 /// `set_parameter`'s new value: `value` or `expression` (the parameters.change name), one of

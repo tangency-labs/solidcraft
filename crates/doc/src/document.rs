@@ -6256,6 +6256,19 @@ impl FeatureKind {
         }
     }
 
+    /// Whether `other` reads the same geometry that `Feature::profile_frame` is captured against:
+    /// the same profile sketch, or the same tools and planes of a Boundary Fill.
+    pub fn same_frame_inputs(&self, other: &FeatureKind) -> bool {
+        match (self, other) {
+            (
+                FeatureKind::BoundaryFill { tools: a, tool_features: af, planes: p, .. },
+                FeatureKind::BoundaryFill { tools: b, tool_features: bf, planes: q, .. },
+            ) => a == b && af == bf && p == q,
+            (FeatureKind::BoundaryFill { .. }, _) | (_, FeatureKind::BoundaryFill { .. }) => false,
+            _ => self.constructor_profile_sketch() == other.constructor_profile_sketch(),
+        }
+    }
+
     /// Short type name (timeline tooltip, `inspect`).
     pub fn type_name(&self) -> &'static str {
         match self {
@@ -7064,6 +7077,11 @@ pub struct Feature {
     /// the build that saved it resolved it. Names saved after name the piece itself.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plain_face_names: bool,
+    /// Offset Faces saved before a pick of every piece of a split face saved that face's own name
+    /// (`format/pending/offset-faces-whole-split-face.rs`): a stored name that is a split face's
+    /// own name means the one piece it found before, not every piece the face has now.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub piece_face_names: bool,
     /// Bodies a join/cut/intersect may change (any component); empty = the feature's own
     /// component's bodies.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -7178,6 +7196,8 @@ pub struct Feature {
     /// this feature's component relative to the lowest common ancestor of both components at
     /// feature creation time. Later moves or joints on this component then carry the built body
     /// rigidly with it, while moves of the sketch's own component still propagate.
+    /// A `BoundaryFill` of another component's tools or planes records it too, against the owner
+    /// of the first of them (`frame_source`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_frame: Option<crate::Mat>,
     #[serde(flatten)]
@@ -10176,6 +10196,7 @@ impl Document {
             edge_names: Vec::new(),
             face_names: Vec::new(),
             plain_face_names: false,
+            piece_face_names: false,
             participants: Vec::new(),
             shell_piece_order: false,
             kernel_piece_order: false,

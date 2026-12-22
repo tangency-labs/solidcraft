@@ -643,7 +643,8 @@ thread_local! {
 fn edge_points_before(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
     let a = p.get("edges").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`edges` must be a list"))?;
     if a.is_empty() || a.len() > 1000 {
-        return Err(bad(cmd, "select 1…1000 edges"));
+        // The words of the refusal changed with #35866; the limit did not.
+        return Err(bad(cmd, crate::schema::edge_count_message(a.len())));
     }
     let verb = match cmd {
         "solid.chamfer" => "chamfer",
@@ -1072,7 +1073,7 @@ fn edge_index_errors_come_at_the_same_pick() {
         (fillet(vec![index("Block", 0), json!({"body": "Block", "index": -1})]), "edge `index` must be a number"),
         (fillet(vec![index("Block", 1), json!([500, 500, 500]), index("Block", 2)]), "edge pick 2 of 3: no edge at [500, 500, 500]"),
         (json!({"edges": [index("Block", 0), index("Rod", 0)], "radius": 1, "body": "Rod"}), "but `body` is `Rod`"),
-        (json!({"edges": vec![index("Block", 0); 1001], "radius": 1}), "select 1…1000 edges"),
+        (json!({"edges": vec![index("Block", 0); 1001], "radius": 1}), "the selection has 1001 edges and one feature takes at most 1000"),
         (json!({"edges": [], "radius": 1}), "select 1…1000 edges"),
     ];
     for (p, says) in cases {
@@ -1083,6 +1084,40 @@ fn edge_index_errors_come_at_the_same_pick() {
     // The pick that names no edge stops the command before a later body is listed.
     let (before, after, _) = same(&s, &fillet(vec![index("Block", 0), index("Block", 999), index("Rod", 0)]), "solid.fillet");
     assert_eq!((before, after), (2, 1));
+}
+
+/// #35866: the top and bottom faces of a plate with many rounded slots stand for 1368 edges, more
+/// than one Chamfer or Fillet takes. The refusal names both numbers and the way out, in the
+/// handler and the strict schema alike, and a list of exactly the limit is still taken.
+#[test]
+fn too_many_edges_name_the_count_and_the_limit() {
+    let mut s = two_bodies();
+    let limit = crate::schema::MAX_EDGE_PICKS;
+    assert_eq!(limit, 1000);
+    for cmd in ["solid.chamfer", "solid.fillet"] {
+        let p = json!({"edges": vec![index("Block", 0); 1368], "radius": 1, "distance": 1});
+        let e = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(e.contains("the selection has 1368 edges") && e.contains("at most 1000"), "{cmd}: {e}");
+        assert!(e.contains("one face at a time"), "{cmd}: the way out: {e}");
+        let strict: Vec<String> = crate::schema::issues(cmd, &p).into_iter().map(|i| i.message).collect();
+        assert!(strict.iter().any(|m| m.contains("1368 edges") && m.contains("1000")), "{cmd}: {strict:?}");
+        let full = json!({"edges": vec![index("Block", 0); limit], "radius": 1, "distance": 1});
+        assert!(super::edge_points(&s, &full, cmd).is_ok(), "{cmd}: {limit} edges are taken");
+        let over = json!({"edges": vec![index("Block", 0); limit + 1], "radius": 1, "distance": 1});
+        let e = super::edge_points(&s, &over, cmd).map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains("1001 edges") && e.contains("at most 1000"), "{cmd}: {e}");
+        // The strict schema draws the line at the same count, with the same words.
+        let about_edges =
+            |p: &Value| -> Vec<String> { crate::schema::issues(cmd, p).into_iter().map(|i| i.message).filter(|m| m.contains("edges")).collect() };
+        assert!(about_edges(&full).is_empty(), "{cmd}: {:?}", about_edges(&full));
+        let strict = about_edges(&over);
+        assert!(strict.iter().any(|m| m.contains("1001 edges") && m.contains("at most 1000")), "{cmd}: {strict:?}");
+        let strict = about_edges(&json!({"edges": [], "radius": 1, "distance": 1}));
+        assert!(strict.iter().any(|m| m.contains("select 1…1000 edges")), "{cmd}: {strict:?}");
+    }
+    // An empty list keeps its words: nothing is picked yet.
+    let e = super::edge_points(&s, &json!({"edges": [], "distance": 1}), "solid.chamfer").map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("select 1…1000 edges"), "{e}");
 }
 
 #[test]

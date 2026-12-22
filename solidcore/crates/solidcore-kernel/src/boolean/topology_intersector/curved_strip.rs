@@ -27,6 +27,27 @@
 //! tolerance (no event left far from anything it must be related to, unlike C's end on
 //! N, which the event check on N guards).
 //!
+//! C may also touch A's boundary within the tolerance on its way, at a point J inside the
+//! side edge N0 or N: its classification on A then splits it there into two intervals in
+//! A, neither of which runs from E's side to the far side, so neither bounds a strip by
+//! itself (MEASURED on a G2 round's join at the boss's foot: C leaves N0, dips 4.9e-4 into
+//! the band and comes back to N0 within the tolerance after 3.3e-3, then runs 24 mm down
+//! the band to N). A run of consecutive intervals of C in A, each running inside A and each
+//! meeting the next at one parameter of C where both ends are classified on one edge of A,
+//! is then decided as the one interval from the first's start to the last's end (at most
+//! [`MAX_RUN`] intervals; each interval alone is tried first, so a strip one interval bounds
+//! is decided as before). The certificate below holds for it unchanged: C's UV curve over
+//! the run's whole range is one continuous piece of the boundary (one UV curve over one
+//! parameter range, boxed and tied to C by the gap over that range), so the boundary is
+//! still one closed curve. It touches itself where C meets a side piece at J, which cuts it
+//! into lobes: the slab enclosure bounds every point the closed curve encloses, in any
+//! lobe (a vertical line through such a point meets the curve on both sides of it), so the
+//! proof needs no simple curve. Dropping the run also removes J as an event of the pair,
+//! which is safe on the same terms as C's end on N: each junction must lie, at both its
+//! parameters, inside the piece of N0 or N that the event check reads, which then finds no
+//! interval of the intersection ending there other than the run's own (PROVEN by the
+//! checks: a junction on any other edge, or outside its piece, refuses the run).
+//!
 //! The decision is a certificate over A's strip, not a sample. A's surface `S` is its net
 //! (a B-spline face's own surface, or a blend's or sweep's certified net) plus the net's
 //! certified distance from its definition, `ε` (0 for a plain B-spline face). The strip is
@@ -136,10 +157,11 @@ use super::p2::IntersectorBrepP2;
 
 const OP: &str = "boolean::topology_intersector::curved_strip::drop_strip_crossings";
 
-/// Drops from each face pair that is not coincident every curve interval that runs over a
-/// strip of one face within `tol` of the other face's surface, beside an edge of the first
-/// face that the coincident pair of its neighbour and the other face imprints (module
-/// docs). The interval is removed from both faces' classifications.
+/// Drops from each face pair that is not coincident every curve interval, or run of
+/// intervals of one curve joined on an edge of the first face, that runs over a strip of
+/// one face within `tol` of the other face's surface, beside an edge of the first face that
+/// the coincident pair of its neighbour and the other face imprints (module docs). The
+/// intervals are removed from both faces' classifications.
 ///
 /// Returns the number of intervals dropped.
 ///
@@ -163,7 +185,9 @@ pub(super) fn drop_strip_crossings<O: ClassObject + SolutionObject + Ord>(
     }
     // (decided over the intersection as it stands, then removed: the event check reads
     // every pair)
-    let mut dropped: Vec<(usize, usize, usize, bool)> = Vec::new();
+    // (pair, curve, the first and last interval of each run dropped, and whether A is the
+    // pair's first face)
+    let mut dropped: Vec<([usize; 4], bool)> = Vec::new();
     for (pi, (f1, f2, are_coincident, fi, _)) in intersections.iter().enumerate() {
         if *are_coincident {
             continue;
@@ -181,51 +205,90 @@ pub(super) fn drop_strip_crossings<O: ClassObject + SolutionObject + Ord>(
             let [cc_3d, cc_uv1, cc_uv2] = &fi.cc_curves;
             let at = cc_3d.iter().position(|&h| Some(h) == c1.curve());
             let uv_on = |list: &[O]| at.and_then(|j| list.get(j).copied());
-            for ll in 0..c1.size().min(c2.size()) {
-                let (i1, i2) = (c1.at(ll)?, c2.at(ll)?);
+            let size = c1.size().min(c2.size());
+            let mut ll = 0;
+            while ll < size {
                 // A is the face the curve runs inside; B the other
                 let sides = [
-                    (*f2, *f1, false, i2, i1, uv_on(cc_uv2)),
-                    (*f1, *f2, true, i1, i2, uv_on(cc_uv1)),
+                    (*f2, *f1, false, c2, c1, uv_on(cc_uv2)),
+                    (*f1, *f2, true, c1, c2, uv_on(cc_uv1)),
                 ];
-                for (fa, fb, a_is_1, ia, ib, uv) in sides {
-                    if !shape_fits(ia) {
-                        continue;
+                let mut last = None;
+                // (each side's interval alone first, then the runs)
+                for ((fa, fb, a_is_1, ca, cb, uv), runs) in [false, true]
+                    .into_iter()
+                    .flat_map(|runs| sides.into_iter().map(move |side| (side, runs)))
+                {
+                    let uv = uv.and_then(|c| ClassGeometry::curve(brep, c));
+                    // the interval at `ll` alone, then the runs from it of the curve's
+                    // stretches inside A that meet at a point on an edge of A (module docs)
+                    let mut run = *ca.at(ll)?;
+                    let mut junctions = Vec::new();
+                    let mut lm = ll;
+                    loop {
+                        k.check_cancelled(OP)?;
+                        if shape_fits(&run) && (lm > ll) == runs {
+                            let strip = Strip {
+                                fa,
+                                fb,
+                                a_is_1,
+                                interval: &run,
+                                other_interval: cb.at(ll)?,
+                                curve,
+                                uv,
+                                coincident: &coincident,
+                                all: intersections,
+                                own: [pi, ci, ll, lm],
+                                junctions: &junctions,
+                                tol,
+                            };
+                            if strip.certified(k, brep)? {
+                                last = Some((lm, a_is_1));
+                                break;
+                            }
+                        }
+                        if !runs || lm + 1 >= size || lm + 1 - ll >= MAX_RUN {
+                            break;
+                        }
+                        let next = ca.at(lm + 1)?;
+                        let Some(j) = run_junction(&run, next) else {
+                            break;
+                        };
+                        junctions.push(j);
+                        run.interval =
+                            Extent1d::from_min_max(run.interval.min(), next.interval.max());
+                        run.end = next.end;
+                        lm += 1;
                     }
-                    let strip = Strip {
-                        fa,
-                        fb,
-                        a_is_1,
-                        interval: ia,
-                        other_interval: ib,
-                        curve,
-                        uv: uv.and_then(|c| ClassGeometry::curve(brep, c)),
-                        coincident: &coincident,
-                        all: intersections,
-                        own: [pi, ci, ll],
-                        tol,
-                    };
-                    if strip.certified(k, brep)? {
-                        dropped.push((pi, ci, ll, a_is_1));
+                    if last.is_some() {
                         break;
                     }
+                }
+                match last {
+                    Some((lm, a_is_1)) => {
+                        dropped.push(([pi, ci, ll, lm], a_is_1));
+                        ll = lm + 1;
+                    }
+                    None => ll += 1,
                 }
             }
         }
     }
-    for &(pi, ci, ll, a_is_1) in dropped.iter().rev() {
+    let mut count = 0;
+    for &([pi, ci, ll, lm], a_is_1) in dropped.iter().rev() {
         let Some((_, _, _, fi, _)) = intersections.get_mut(pi) else {
             continue;
         };
         // Clear the abutting end on A of any immediately adjacent exterior (`Unknown`)
         // interval on the same curve so dropping the strip does not leave a stray
-        // boundary proto-vertex from the overshoot segment.
+        // boundary proto-vertex from the overshoot segment (one interval alone; the
+        // neighbours of a run stay as they are).
         let a_cc = if a_is_1 {
             fi.cc1.get_mut(ci)
         } else {
             fi.cc2.get_mut(ci)
         };
-        if let Some(ca) = a_cc {
+        if let (Some(ca), true) = (a_cc, ll == lm) {
             let dropped_ivl = *ca.at(ll)?;
             if let Some(prev) = ll.checked_sub(1) {
                 let p = ca.at_mut(prev)?;
@@ -246,14 +309,17 @@ pub(super) fn drop_strip_crossings<O: ClassObject + SolutionObject + Ord>(
                 }
             }
         }
-        if let Some(c) = fi.cc1.get_mut(ci) {
-            c.remove_at(ll)?;
-        }
-        if let Some(c) = fi.cc2.get_mut(ci) {
-            c.remove_at(ll)?;
+        for l in (ll..=lm).rev() {
+            if let Some(c) = fi.cc1.get_mut(ci) {
+                c.remove_at(l)?;
+            }
+            if let Some(c) = fi.cc2.get_mut(ci) {
+                c.remove_at(l)?;
+            }
+            count += 1;
         }
     }
-    Ok(dropped.len())
+    Ok(count)
 }
 
 /// Test-only seam ([`crate::kernel::StripProbe`]): makes each run the kernel's probe asks
@@ -313,7 +379,9 @@ fn perturbed(_k: &Kernel) -> ([f64; 3], bool) {
 
 /// One candidate: the curve interval `interval` of `curve` as face `fa`'s classification
 /// reads it, with the curve's UV curve `uv` on `fa`, against face `fb`; `all` the whole
-/// intersection and `own` the interval's place in it (pair, curve, interval).
+/// intersection and `own` the interval's place in it (pair, curve, and its first and last
+/// interval). A run of intervals (module docs) is read as the one interval from the
+/// first's start to the last's end, with the points where they meet in `junctions`.
 struct Strip<'a, O> {
     fa: O,
     fb: O,
@@ -324,8 +392,42 @@ struct Strip<'a, O> {
     uv: Option<&'a Curve>,
     coincident: &'a [(O, O)],
     all: &'a [FacePairIntersection<O>],
-    own: [usize; 3],
+    own: [usize; 4],
+    junctions: &'a [Junction<O>],
     tol: f64,
+}
+
+/// Where two intervals of a run meet: the edge of A both classify the point on (as
+/// classified, not yet read on A's B-rep), and its parameters there as each reads it.
+#[derive(Clone, Copy)]
+struct Junction<O> {
+    edge: O,
+    t: [f64; 2],
+}
+
+/// The most intervals one run joins.
+const MAX_RUN: usize = 4;
+
+/// Where interval `a` of a curve meets the next one `b` on face A, when they are one run
+/// (module docs): `a` ends where `b` starts, at the same parameter, both ends classified on
+/// one edge, and `b` runs inside the face. `None` otherwise.
+fn run_junction<O: ClassObject + PartialEq>(
+    a: &CurveInterval<O>,
+    b: &CurveInterval<O>,
+) -> Option<Junction<O>> {
+    let on_edge = |c: &PointClassification<O>| {
+        (c.point_class() == PointClassType::Edge)
+            .then(|| c.object())
+            .flatten()
+    };
+    let (ea, eb) = (on_edge(&a.end)?, on_edge(&b.start)?);
+    let joined = a.interval.max().to_bits() == b.interval.min().to_bits()
+        && ea == eb
+        && b.mid.point_class() == PointClassType::Face;
+    joined.then_some(Junction {
+        edge: ea,
+        t: [a.end.t_param(), b.start.t_param()],
+    })
 }
 
 /// Face A: its B-rep and id, its surface, the surface's net and the net's certified
@@ -360,7 +462,10 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
             PlanePos::from_surface(surface),
             PlanePos::from_surface(fb_surface),
         ) {
-            if self.other_interval.mid.point_class() != PointClassType::Face {
+            // (one interval alone: a run's junctions are read only below)
+            if !self.junctions.is_empty()
+                || self.other_interval.mid.point_class() != PointClassType::Face
+            {
                 return Ok(false);
             }
             for cand in self.candidates(k, brep, b, fa)? {
@@ -1019,6 +1124,8 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
         };
 
         let mut boxes: Vec<Extent2d> = Vec::new();
+        // (the junctions of a run each lie on N0's or N's piece: counted as the sides find them)
+        let mut met = 0;
         // the pieces of N's trim between V and the curve's far end, and of N0's between X
         // and the curve's end on N0 (their 3D curves, trims, ranges and tolerances, for the
         // gaps below)
@@ -1035,6 +1142,7 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
                 let Some(side) = self.side_piece(k, brep, a, n0, x, t0, &domain)? else {
                     return Ok(false);
                 };
+                met += side.junctions;
                 let (Some(jx), Some(jc)) = (
                     junction(side.at_end.0, e_at_x, side.at_end.1, e_x_uv, &domain),
                     junction(side.at_curve.0, c_at_x, side.at_curve.1, c_x_uv, &domain),
@@ -1058,6 +1166,7 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
                 let Some(side) = self.side_piece(k, brep, a, n, v, tc, &domain)? else {
                     return Ok(false);
                 };
+                met += side.junctions;
                 let (Some(jv), Some(jc)) = (
                     junction(side.at_end.0, e_at_v, side.at_end.1, e_v_uv, &domain),
                     junction(side.at_curve.0, c_far, side.at_curve.1, c_far_uv, &domain),
@@ -1068,6 +1177,9 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
                 boxes.extend(side.boxes);
                 n_pieces.push(side.gap);
             }
+        }
+        if met != self.junctions.len() {
+            return Ok(false);
         }
         boxes.extend(c_boxes);
         boxes.extend(e_boxes);
@@ -1152,6 +1264,17 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
             }
         }
         let piece = Extent1d::from_min_max(tv.min(tc), tv.max(tc));
+        // the run's junctions on `n`, each inside the piece (module docs)
+        let mut junctions = 0;
+        for j in self.junctions {
+            if edge_of(brep, b, j.edge) != Some(n) {
+                continue;
+            }
+            if !j.t.iter().all(|&t| piece.min() <= t && t <= piece.max()) {
+                return Ok(None);
+            }
+            junctions += 1;
+        }
         // no other event on the piece (module docs)
         if self.other_event_on(k, brep, b, n, v, w, tw, piece)? {
             return Ok(None);
@@ -1165,6 +1288,7 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
             at_curve: (at_c, uv_at(k, n_trim, tc)?),
             boxes,
             gap: (n_curve, n_trim, [piece.min(), piece.max()], n_tol),
+            junctions,
         }))
     }
 
@@ -1185,11 +1309,14 @@ impl<O: ClassObject + SolutionObject + Ord> Strip<'_, O> {
     ) -> Result<bool> {
         for (pi, (_, _, _, fi, _)) in self.all.iter().enumerate() {
             for (ci, (c1, c2)) in fi.cc1.iter().zip(&fi.cc2).enumerate() {
-                let same_curve = pi == self.own[0] && ci == self.own[1];
+                // (beside one interval alone, as `drop_strip_crossings` clears those ends;
+                // beside a run every end counts)
+                let same_curve = [pi, ci] == self.own[..2] && self.own[2] == self.own[3];
                 for (side_idx, cc) in [c1, c2].into_iter().enumerate() {
                     let is_a_side = (side_idx == 0) == self.a_is_1;
                     for ll in 0..cc.size() {
-                        if [pi, ci, ll] == self.own {
+                        let [opi, oci, first, last] = self.own;
+                        if [pi, ci] == [opi, oci] && (first..=last).contains(&ll) {
                             continue;
                         }
                         let ivl = cc.at(ll)?;
@@ -1577,6 +1704,7 @@ struct Side<'b> {
     at_curve: (Extent2d, Point2),
     boxes: Vec<Extent2d>,
     gap: (&'b Curve, &'b Curve, [f64; 2], f64),
+    junctions: usize,
 }
 
 /// Where the curve's end at E lies: at a vertex X (an end of the candidate E), or on the
@@ -2667,11 +2795,17 @@ mod tests {
     ///   curve (one interval) dropped. With 1 added to the strip's enclosure, none.
     /// - G2 7.5: E is one edge, whose trim on A is kept 2D: its hulls are those of a 3D copy,
     ///   and the curve's two intervals in A are dropped. With 1 added, none.
+    /// - G2 6 with the boss at its constructed radius (tangency-labs/solidcraft#35485): the
+    ///   curve leaves A's edge N0 at the round's top, comes back to it within the tolerance
+    ///   after 3.3e-3 and runs to N at the foot. Neither of its two intervals in A bounds a
+    ///   strip alone (the first has no candidate, the second's piece of N0 holds the first's
+    ///   ends); as one run, joined on N0 inside the piece the event check reads, they are
+    ///   certified beside the contact edge and both dropped. With 1 added, none.
     #[test]
     fn a_strip_beside_a_chain_of_edges_or_a_2d_trim_is_dropped() {
         use crate::boolean::api_brep::boolean_union;
         use crate::kernel::{StripProbeRun, UpstreamFixes};
-        let joins: [(&[u8], &[u8], usize); 2] = [
+        let joins: [(&[u8], &[u8], usize); 3] = [
             (
                 include_bytes!(concat!(
                     env!("CARGO_MANIFEST_DIR"),
@@ -2691,6 +2825,17 @@ mod tests {
                 include_bytes!(concat!(
                     env!("CARGO_MANIFEST_DIR"),
                     "/tests/data/g2_band_join_kept_7_5.smb"
+                )),
+                2,
+            ),
+            (
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/data/g2_band_join_body_6_built_radius.smb"
+                )),
+                include_bytes!(concat!(
+                    env!("CARGO_MANIFEST_DIR"),
+                    "/tests/data/g2_band_join_kept_6_built_radius.smb"
                 )),
                 2,
             ),
