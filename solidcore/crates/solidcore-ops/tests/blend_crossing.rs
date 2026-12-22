@@ -1733,3 +1733,216 @@ fn a_round_builds_at_the_crossing_of_spherical_valleys() {
     }
     assert_eq!(corner_faces, 2);
 }
+
+/// Bar 90 x 9 x 10, with the X-axis ring spanning x = 50..62.
+/// Work in the ring's YZ section, with its centre translated to (0, 0).
+/// Its outer circle has R = 25, the bar top is z = 5, its near side y = 23.5.
+/// The unrounded union is the bar plus the annulus minus their overlap:
+/// 90*9*10 + 12*pi*(25^2-20^2)
+/// - 12*(5*sqrt(25^2-5^2) + 25^2*asin(5/25) - 10*23.5).
+fn bar_with_near_ring_foot() -> Body {
+    built(|k| {
+        let outer = create_cylinder(k, Vec3::ZERO, 25.0, 12.0)?;
+        let inner = create_cylinder(k, Vec3::new(0.0, 0.0, -1.0), 20.0, 14.0)?;
+        let mut ring = boolean_difference(k, outer, inner)?;
+        api_rotate(
+            k,
+            Some(TransformObject::Brep(&mut ring)),
+            Vec3::ZERO,
+            Vec3::new(0.0, 1.0, 0.0),
+            90.0,
+        )?;
+        api_translate(
+            k,
+            Some(TransformObject::Brep(&mut ring)),
+            Vec3::new(50.0, -23.5, 0.0),
+        )?;
+        let bar = create_box(k, Vec3::new(0.0, 0.0, -5.0), 90.0, 9.0, 10.0)?;
+        boolean_union(k, bar, ring)
+    })
+}
+
+/// The convex section removes a square minus a quadrant:
+/// (1-pi/4)*r^2 per mm along x = 0..50.
+///
+/// For the concave cove let P=(a,5) be the original circle/top intersection,
+/// a=sqrt(R^2-25). Its centre Q=(b,h), h=5+r, lies R+r from the ring centre,
+/// so b=sqrt((R+r)^2-h^2). Its plane contact is U=(b,5) and circle contact
+/// T=R*Q/(R+r). Write theta0=asin(5/R), theta1=asin(h/(R+r)).
+/// The added area is bounded by P->U (line), U->T (clockwise cove arc),
+/// T->P (clockwise ring arc). Integrating (y dz-z dy)/2 gives:
+/// [-5(b-a) + b(Tz-5)-h(Ty-b) + r^2(theta1-pi/2)
+///  + R^2(theta0-theta1)]/2. Multiply by the ring's 12 mm length.
+fn near_ring_round_volumes(r: f64) -> (f64, f64, f64) {
+    let pi = std::f64::consts::PI;
+    let a = (25.0_f64 * 25.0 - 25.0).sqrt();
+    let base = 90.0 * 9.0 * 10.0 + 12.0 * pi * (25.0 * 25.0 - 20.0 * 20.0)
+        - 12.0 * (5.0 * a + 25.0 * 25.0 * det::asin(5.0 / 25.0) - 10.0 * 23.5);
+    let h = 5.0 + r;
+    let b = ((25.0 + r) * (25.0 + r) - h * h).sqrt();
+    let ty = 25.0 * b / (25.0 + r);
+    let tz = 25.0 * h / (25.0 + r);
+    let theta0 = det::asin(5.0 / 25.0);
+    let theta1 = det::asin(h / (25.0 + r));
+    let cove = 12.0
+        * 0.5
+        * (-5.0 * (b - a) + b * (tz - 5.0) - h * (ty - b)
+            + r * r * (theta1 - pi / 2.0)
+            + 25.0 * 25.0 * (theta0 - theta1));
+    (base, cove, 50.0 * (1.0 - pi / 4.0) * r * r)
+}
+
+#[test]
+fn near_ring_foot_and_bar_round_in_both_pick_orders() {
+    all_fixes();
+    let part = bar_with_near_ring_foot();
+    let a = (25.0_f64 * 25.0 - 25.0).sqrt() - 23.5;
+    let picks = [
+        edge_at(&part, [25.0, 0.0, 5.0]),
+        edge_at(&part, [56.0, a, 5.0]),
+    ];
+    for r in [3.0, 1.1, 0.9] {
+        let (base, cove, removed) = near_ring_round_volumes(r);
+        assert!(rel(volume(&part), base) < 1e-7);
+        let mut volumes = Vec::new();
+        for edges in [picks, [picks[1], picks[0]]] {
+            let out = part.copy().unwrap();
+            let _ = attempts::take_jsonl();
+            blend(&out, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+            let log = attempts::take_jsonl();
+            if r == 0.9 {
+                assert!(!log.contains("ops.blend.concave_first_in_turns"));
+            }
+            let got = volume(&out);
+            assert!(rel(got, base + cove - removed) < 1e-7, "r={r}: {got}");
+            volumes.push(got);
+        }
+        assert!(rel(volumes[0], volumes[1]) < 1e-10);
+    }
+}
+
+#[test]
+fn near_ring_foot_and_bar_round_alone_keep_their_volumes() {
+    all_fixes();
+    let part = bar_with_near_ring_foot();
+    let a = (25.0_f64 * 25.0 - 25.0).sqrt() - 23.5;
+    let picks = [
+        edge_at(&part, [25.0, 0.0, 5.0]),
+        edge_at(&part, [56.0, a, 5.0]),
+    ];
+    for r in [3.0, 1.1, 0.9] {
+        let (base, cove, removed) = near_ring_round_volumes(r);
+        for (edge, want) in [(picks[0], base - removed), (picks[1], base + cove)] {
+            let out = part.copy().unwrap();
+            blend(&out, Blend::Round, &[edge], &[r], &[], Corners::Filled).unwrap();
+            assert!(rel(volume(&out), want) < 1e-7);
+        }
+    }
+}
+
+/// A 60 x 60 x 5 plate with a round boss of radius 12 standing 1 high on it.
+fn plate_with_low_boss() -> Body {
+    built(|k| {
+        let plate = create_box(k, Vec3::new(-30.0, -30.0, 0.0), 60.0, 60.0, 5.0)?;
+        let boss = create_cylinder(k, Vec3::ZERO, 12.0, 6.0)?;
+        boolean_union(k, plate, boss)
+    })
+}
+
+/// The unrounded part, what the round of radius `r` = 1 on the boss's top edge takes off, and
+/// what the foot's then adds, by Pappus: 2*pi times each section's first moment about the axis.
+///
+/// The top's ball centre is at c = 12 - r, level with the foot (the boss is r high), so its
+/// round takes the whole wall. The section off is a square less a quadrant, both with their
+/// corner at c: (1 - pi/4)*r^2 of area, r^3/2 - r^3/3 of moment about c.
+///
+/// The foot's ball touches the floor and the top's round, so its centre is r up and 2*r from
+/// the top's: q = c + sqrt(3)*r. The section added is the triangle of (c, 0), (q, 0) and
+/// (q, r) less a 30 degree sector of the top's circle and a 60 degree one of the foot's, whose
+/// moments about their centres are r^3/6 and -r^3/6.
+fn low_boss_round_volumes() -> (f64, f64, f64) {
+    let pi = std::f64::consts::PI;
+    let r = 1.0_f64;
+    let c = 12.0 - r;
+    let q = c + 3.0_f64.sqrt() * r;
+    let off = (1.0 - pi / 4.0) * r * r * c + r * r * r / 6.0;
+    let triangle = 3.0_f64.sqrt() / 2.0 * r * r * (c + 2.0 * q) / 3.0;
+    let added = triangle - pi / 12.0 * r * r * c - pi / 6.0 * r * r * q;
+    (
+        60.0 * 60.0 * 5.0 + pi * 144.0,
+        2.0 * pi * off,
+        2.0 * pi * added,
+    )
+}
+
+/// A low round step's top edge and its foot, rounded together by as much as the step is high:
+/// the top's round takes the wall and the foot's lies on it, as on a straight step.
+#[test]
+fn a_low_boss_top_and_foot_round_in_both_pick_orders() {
+    all_fixes();
+    let part = plate_with_low_boss();
+    let picks = [
+        edge_at(&part, [12.0, 0.0, 6.0]),
+        edge_at(&part, [12.0, 0.0, 5.0]),
+    ];
+    let (base, off, added) = low_boss_round_volumes();
+    assert!(rel(volume(&part), base) < 1e-7);
+    let mut volumes = Vec::new();
+    for edges in [picks, [picks[1], picks[0]]] {
+        let out = part.copy().unwrap();
+        blend(&out, Blend::Round, &edges, &[1.0], &[], Corners::Filled).unwrap();
+        let got = volume(&out);
+        assert!(rel(got, base - off + added) < 1e-7, "{got}");
+        volumes.push(got);
+    }
+    assert!(rel(volumes[0], volumes[1]) < 1e-10);
+}
+
+/// A size at which the foot's round cannot be built on the top's keeps its refusal and size,
+/// and one that leaves some of the wall never takes the two steps.
+#[test]
+fn a_low_boss_top_and_foot_keep_what_other_sizes_gave() {
+    all_fixes();
+    let part = plate_with_low_boss();
+    let picks = [
+        edge_at(&part, [12.0, 0.0, 6.0]),
+        edge_at(&part, [12.0, 0.0, 5.0]),
+    ];
+    let out = part.copy().unwrap();
+    let refused = blend(&out, Blend::Round, &picks, &[1.5], &[], Corners::Filled).unwrap_err();
+    assert!(matches!(refused, Error::TooLarge { .. }), "{refused:?}");
+    assert!(rel(volume(&out), volume(&part)) < 1e-12);
+
+    let _ = attempts::take_jsonl();
+    blend(&out, Blend::Round, &picks, &[0.4], &[], Corners::Filled).unwrap();
+    assert!(!attempts::take_jsonl().contains("ops.blend.convex_first_in_turns"));
+}
+
+/// The same step the other way up, a round pocket 1 deep: its rim's round takes the wall and
+/// the floor's lies on it. The rim's centre is at c = 12 + r and the floor's at
+/// q = c - sqrt(3)*r, so each moment of [`low_boss_round_volumes`] changes side.
+#[test]
+fn a_shallow_pocket_rim_and_floor_round_together() {
+    all_fixes();
+    let part = built(|k| {
+        let plate = create_box(k, Vec3::new(-30.0, -30.0, 0.0), 60.0, 60.0, 6.0)?;
+        let tool = create_cylinder(k, Vec3::new(0.0, 0.0, 5.0), 12.0, 4.0)?;
+        boolean_difference(k, plate, tool)
+    });
+    let pi = std::f64::consts::PI;
+    let r = 1.0_f64;
+    let c = 12.0 + r;
+    let q = c - 3.0_f64.sqrt() * r;
+    let off = (1.0 - pi / 4.0) * r * r * c - r * r * r / 6.0;
+    let triangle = 3.0_f64.sqrt() / 2.0 * r * r * (c + 2.0 * q) / 3.0;
+    let added = triangle - pi / 12.0 * r * r * c - pi / 6.0 * r * r * q;
+    let base = 60.0 * 60.0 * 6.0 - pi * 144.0;
+    assert!(rel(volume(&part), base) < 1e-7);
+    let picks = [
+        edge_at(&part, [12.0, 0.0, 6.0]),
+        edge_at(&part, [12.0, 0.0, 5.0]),
+    ];
+    blend(&part, Blend::Round, &picks, &[1.0], &[], Corners::Filled).unwrap();
+    let want = base + 2.0 * pi * (added - off);
+    assert!(rel(volume(&part), want) < 1e-7, "{}", volume(&part));
+}

@@ -390,3 +390,53 @@ fn a_blend_of_an_input_its_caller_checked_builds_the_same_without_checking_it() 
     );
     assert_eq!(taken, made, "the same result");
 }
+
+/// The ledge's concave foot and a convex edge meet at its end. Even when the
+/// blend is refused, separating them would discard their corner construction.
+#[test]
+fn sides_in_turns_leave_shared_vertex_refusals_unchanged() {
+    let slab = crate::make_box([0.0, -10.0, -10.0], [10.0, 20.0, 10.0]).unwrap();
+    let riser = crate::make_box([0.0; 3], [10.0; 3]).unwrap();
+    let body = crate::boolean::boolean(slab, riser, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let picks = measure_body("shared_vertex_picks", &body, |k, b| {
+        let edges = b.edge_list().to_vec();
+        for (i, &a) in edges.iter().enumerate() {
+            let ca = is_concave_edge(k, b, a)?;
+            let (a0, a1) = edge::start_end_vertices(b, a)?;
+            for (j, &z) in edges.iter().enumerate().skip(i + 1) {
+                let (z0, z1) = edge::start_end_vertices(b, z)?;
+                if ca != is_concave_edge(k, b, z)?
+                    && [a0, a1]
+                        .iter()
+                        .flatten()
+                        .any(|v| [z0, z1].contains(&Some(*v)))
+                {
+                    return Ok(Ok::<_, Error>(Some([i, j])));
+                }
+            }
+        }
+        Ok(Ok(None))
+    })
+    .unwrap()
+    .unwrap()
+    .unwrap();
+    let before = blend(&body, Blend::Round, &picks, &[100.0], &[], Corners::Filled).unwrap_err();
+    for edges in [picks, [picks[1], picks[0]]] {
+        let asked = Asked {
+            order: None,
+            edges: &edges,
+            each: &[100.0; 2],
+            edge_turns: &[],
+            split: SplitEnds::No,
+        };
+        for sides in [[Side::Concave, Side::Convex], [Side::Convex, Side::Concave]] {
+            assert!(sides_in_turns(&body, asked, BlendOptions::default(), sides)
+                .unwrap()
+                .is_none());
+        }
+    }
+    let after = blend(&body, Blend::Round, &picks, &[100.0], &[], Corners::Filled).unwrap_err();
+    assert_eq!(before, after);
+}
