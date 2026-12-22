@@ -77,6 +77,11 @@ mod native_tests {
         let flat = View(&arrays);
         let uses = flat.i(EDGEUSE_EDGE);
         let (edges, _) = curves(flat, flat.i(EDGE_CURVE_TYPE).len()).unwrap();
+        let faces = surfaces(flat, flat.i(FACE_LOOP_COUNT).len()).unwrap();
+        let face_loops = blocks(flat.i(FACE_LOOP_COUNT), flat.i(LOOP_EDGEUSE_COUNT).len(), "loops").unwrap();
+        let loop_uses = blocks(flat.i(LOOP_EDGEUSE_COUNT), uses.len(), "edgeuses").unwrap();
+        // What the overhang bound says of each such use, told where the body is refused.
+        let mut told = Vec::new();
         let mut past = 0;
         for (u, trim) in trims(View(&arrays), uses.len()).unwrap().iter().enumerate() {
             let (curve, form, [a, z], Some(map)) = &edges[uses[u] as usize] else { continue };
@@ -87,9 +92,19 @@ mod native_tests {
             let beyond = ends.iter().any(|t| edge.point(map[0] * t + map[1]).is_none());
             let refused = mapped(trim, same, *map, [a.min(*z), a.max(*z)], &|_, _| false, &|_| false).is_err();
             past += usize::from(beyond && refused);
+            if beyond && refused {
+                let f = face_loops.iter().position(|loops| loops.clone().any(|l| loop_uses[l].contains(&u))).unwrap();
+                let (surface, nurbs) = &faces[f];
+                let params = nurbs.as_ref().unwrap_or(surface);
+                let reach = arrays.reals.get(&EDGE_TOLERANCE).map(|t| t[uses[u] as usize]);
+                let within = |start: bool, t: f64| reach.map(|r| overhang_within(trim, params, same, *map, start, t, r));
+                let plane = matches!(params, b::Surface::Plane { .. });
+                let [start, end] = [within(true, a.min(*z)), within(false, a.max(*z))];
+                told.push(format!("use {u}, face {f} (plane: {plane}), reach {reach:?}: start {start:?}, end {end:?}"));
+            }
         }
         assert!(past > 0, "no trim runs past its edge's spline");
-        let (record, _) = native(&arrays).unwrap();
+        let (record, _) = native(&arrays).unwrap_or_else(|e| panic!("{e}; {told:#?}"));
         solidcore_ops::record_check::validate(&record).unwrap();
         let back = Brep::from_record(&record, true).unwrap();
         assert!(back.is_manifold_solid().unwrap());
@@ -802,6 +817,26 @@ mod mapped_tests {
             points: vec![[3.9999999957650445, 0.0], [4.088763269888404, 0.0]],
         };
         assert!(solidcore_ops::pcurve::trim_overhang_within(&issue_trim, &plane, true, 4.0, 1e-6));
+    }
+
+    /// A rim of a cylinder's NURBS form lies on the patch's last v knot and starts and ends on its
+    /// u knots, so the box of an overhang there passes those knots by the interval arithmetic's
+    /// rounding (solidcraft#32173): 4e-9 of a quarter turn of radius 5 is within 1e-6 mm. A trim
+    /// whose control points run 1e-6 past the u knots is off the patch: still refused.
+    #[test]
+    fn a_trim_overhang_along_a_nurbs_face_boundary_is_within_its_edge() {
+        let (w, g) = (std::f64::consts::FRAC_1_SQRT_2, 4e-9);
+        let row = |x: f64, y: f64, w: f64| vec![[w * x, w * y, w, w], [w * x, w * y, w * 7.0, w]];
+        let quarter = b::Surface::RationalSpline {
+            u_knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            v_knots: vec![1.0, 1.0, 7.0, 7.0],
+            homogeneous: vec![row(5.0, 0.0, 1.0), row(5.0, 5.0, w), row(0.0, 5.0, 1.0)],
+        };
+        let rim = |from: f64| b::Curve2::Spline { knots: vec![-g, -g, 1.0 + g, 1.0 + g], points: vec![[from, 7.0], [1.0, 7.0]] };
+        for (first, at) in [(true, 0.0), (false, 1.0)] {
+            assert!(solidcore_ops::pcurve::trim_overhang_within(&rim(0.0), &quarter, first, at, 1e-6), "first: {first}");
+        }
+        assert!(!solidcore_ops::pcurve::trim_overhang_within(&rim(-1e-6), &quarter, true, 0.0, 1e-6));
     }
 
     /// A trim already on its edge is left as it is.

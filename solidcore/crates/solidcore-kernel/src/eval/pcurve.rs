@@ -2190,7 +2190,11 @@ fn overhang_bound(trim: &Curve2, surface: &Surface, first: bool, at: f64) -> Opt
                 v: v.clone(),
                 pw,
             };
-            let d = nurbs_partials_over_box(&net, b.x.lo, b.x.hi, b.y.lo, b.y.hi, 1, 0).ok()?;
+            // A trim along the patch's boundary has its box past the boundary knot by the
+            // interval arithmetic's own outward rounding. `du` and `dv` keep the whole box.
+            let [u0, u1] = within_knots(b.x, &net.u, p, nu)?;
+            let [v0, v1] = within_knots(b.y, &net.v, q, nv)?;
+            let d = nurbs_partials_over_box(&net, u0, u1, v0, v1, 1, 0).ok()?;
             let bound = |v: crate::blend::fillet_section::series::V3<Ivl>| {
                 let x = magnitude(v.x);
                 let y = magnitude(v.y);
@@ -2203,6 +2207,22 @@ fn overhang_bound(trim: &Curve2, surface: &Surface, first: bool, at: f64) -> Opt
     };
     // Integrate the two partial bounds along the straight segment in the UV box.
     Some((du * bu + dv * bv).hi)
+}
+
+/// `x` cut to the parameter range of `knots` (degree `p`, `n` control points), where it
+/// runs past an end by no more than the rounding of that end; `None` where it runs farther.
+fn within_knots(
+    x: crate::blend::fillet_section::interval::Ivl,
+    knots: &[f64],
+    p: usize,
+    n: usize,
+) -> Option<[f64; 2]> {
+    let (&lo, &hi) = (knots.get(p)?, knots.get(n)?);
+    let rounding = |knot: f64| 1e-12 * (1.0 + knot.abs());
+    if !(lo <= hi && x.lo >= lo - rounding(lo) && x.hi <= hi + rounding(hi)) {
+        return None;
+    }
+    Some([x.lo.clamp(lo, hi), x.hi.clamp(lo, hi)])
 }
 
 /// The point of pcurve `c` at `t` (`None` outside its interval or for a malformed record).
