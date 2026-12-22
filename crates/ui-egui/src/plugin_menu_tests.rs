@@ -3604,6 +3604,15 @@ fn plugin_dialog_reopen_remembers_dragged_window_position() {
     h.app.plugin_menu.listed = vec![listed("gears", vec![entry("spur", "edit", json!([])), entry("hex", "edit", json!([]))])];
     h.app.plugin_menu.loaded = true;
     open_entry(&mut h.app, 0, 0);
+    // The entry previews on a worker once its inputs stand still: let it settle first, so a
+    // loaded machine's late preview row (an error or working line) cannot grow the dialog
+    // between resolving Cancel and clicking it (#34316).
+    for _ in 0..400 {
+        h.frames_after_preview(1);
+        if !h.app.preview.busy {
+            break;
+        }
+    }
     h.frames(4);
     let dialog = h.app.plugin_menu.dialog().unwrap();
     let (first_serial, first_id) = (dialog.id, dialog_window_id(dialog, true));
