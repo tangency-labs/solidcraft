@@ -69,7 +69,8 @@ impl Body {
     /// other faces share: where a third face, or a further pair, meets two already sewn, which an
     /// edge of at most two faces leaves apart ([`solidcore_ops::stitch::edges_on_shared_edges`],
     /// proved within the edges' tolerances and, for a free edge, the distance the stitch pairs
-    /// edges at). Record edge indices, ascending.
+    /// edges at; for `tol` 0 the working tolerance of this whole body, which is at least that of
+    /// the bodies it was sewn from). Record edge indices, ascending.
     ///
     /// # Errors
     /// [`KernelError::Failed`] for a mesh body and the kernel's failure; [`KernelError::Stopped`]
@@ -6352,6 +6353,36 @@ mod tests {
         let apart = stitch(&[&abc, &clear], 0.0).unwrap();
         assert_eq!(apart.edges_on_shared_edges(0.0).unwrap().len(), 1);
         assert_eq!(sewn_beside_shared_edge(&apart).unwrap(), None);
+    }
+
+    /// Sheets that meet along a whole circle of radius 50 at z 50: two tube walls, z 0 to 50 and 50
+    /// to 100, share it, a disc inside is the third, and a plate around it, 120 square with that
+    /// hole, makes a second pair with the disc. One edge is beside the first pair's either way, on
+    /// the circle. The free edges are the walls' far circles and the disc's, or the plate's four.
+    #[test]
+    fn sheets_that_meet_along_a_circle_are_found_beside_it() {
+        let tube = |z: f64| crate::cylinder(Vec3::new(0.0, 0.0, z), Vec3::Z, 50.0, 50.0).unwrap();
+        let sheet = |body: &Body, at: Vec3| face_sheet(body, nearest_face(body, at).unwrap()).unwrap();
+        let (low, high) = (tube(0.0), tube(50.0));
+        let slab = box_solid(Vec3::new(-60.0, -60.0, 50.0), Vec3::new(60.0, 60.0, 60.0)).unwrap();
+        let holed = crate::boolean(&slab, &high, crate::BoolOp::Cut).unwrap().unwrap();
+        let sheets = [
+            sheet(&low, Vec3::new(0.0, 50.0, 25.0)),
+            sheet(&high, Vec3::new(0.0, 50.0, 75.0)),
+            sheet(&low, Vec3::new(0.0, 0.0, 50.0)),
+            sheet(&holed, Vec3::new(55.0, 55.0, 50.0)),
+        ];
+        for (n, open, beside) in [(2, 2, 0), (3, 3, 1), (4, 6, 1)] {
+            let sewn = stitch(&sheets.iter().take(n).collect::<Vec<_>>(), 0.0).unwrap();
+            assert_eq!(sewn.open_edge_count().unwrap(), open, "{n} sheets");
+            let on = sewn.edges_on_shared_edges(0.0).unwrap();
+            assert_eq!(on.len(), beside, "{n} sheets: {on:?}");
+            for &e in &on {
+                let m = crate::edge_middle(&sewn, e).unwrap().unwrap();
+                assert!(((m.x * m.x + m.y * m.y).sqrt() - 50.0).abs() < 1e-6 && (m.z - 50.0).abs() < 1e-6, "{n} sheets: {m:?}");
+            }
+            assert_eq!(sewn_beside_shared_edge(&sewn).unwrap(), on.first().copied(), "{n} sheets");
+        }
     }
 
     /// Two faces and no more: a cube's faces sewn closed, and a tube's wall with its own seam and

@@ -285,8 +285,9 @@ impl Candidate {
 /// two faces there, so a stitch leaves each such edge beside the shared one, open or joining a
 /// pair of its own. In record order; the body is only read.
 ///
-/// "Along" is the kernel's proof ([`solidcore::curve::proximity::Overlap`]: every point of each
-/// curve within the distance of the other), never a sample, over the whole of the edge. The
+/// "Along" is the kernel's proof ([`solidcore::curve::curve::Curve::certified_overlap`]: every
+/// point of each curve within the distance of the other), never a sample, over the whole of the
+/// edge; an edge it can't prove there, or whose curve doesn't evaluate, is not listed. The
 /// distance is the two edges' tolerances together; for an edge one face uses it is `reach` where
 /// that is more, the distance the stitch pairs edges at. Of two shared edges that lie along
 /// each other the later is the one listed. An edge of the faces beside the shared one (the far
@@ -362,10 +363,11 @@ fn candidates(k: &Kernel, b: &Brep, order: &Order) -> solidcore::Result<Vec<Cand
         if matches!(curve.kind(), CurveKind::Composite(_)) {
             continue;
         }
-        let start = curve.evaluate_point(k, edge::interval(b, id)?.min())?;
-        let Some(holds) =
-            solidcore::query::edge::calculate_bounding_box(k, b, id, request, false)?.normal
-        else {
+        let Some(start) = known(curve.evaluate_point(k, edge::interval(b, id)?.min()))? else {
+            continue;
+        };
+        let bounds = solidcore::query::edge::calculate_bounding_box(k, b, id, request, false);
+        let Some(holds) = known(bounds)?.and_then(|b| b.normal) else {
             continue;
         };
         out.push(Candidate {
@@ -378,6 +380,15 @@ fn candidates(k: &Kernel, b: &Brep, order: &Order) -> solidcore::Result<Vec<Cand
         });
     }
     Ok(out)
+}
+
+/// `answer`, or `None` for a curve the kernel can't answer for; a stop is passed on.
+fn known<T>(answer: solidcore::Result<T>) -> solidcore::Result<Option<T>> {
+    match answer {
+        Ok(answer) => Ok(Some(answer)),
+        Err(e) if e.is_cancelled() => Err(e),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Whether the whole of edge `e` is proved to lie along edge `s` of two other faces
@@ -401,10 +412,12 @@ fn lies_along(
         return Ok(false);
     };
     let whole = edge::interval(b, e.id)?;
-    let run = match along.proved_overlap(k, &whole, onto, &edge::interval(b, s.id)?, distance)? {
-        Overlap::Proved(run) => run,
-        Overlap::Apart | Overlap::Unproved(_) => return Ok(false),
-    };
+    let run =
+        match known(along.certified_overlap(k, &whole, onto, &edge::interval(b, s.id)?, distance))?
+        {
+            Some(Overlap::Proved(run)) => run,
+            Some(Overlap::Apart | Overlap::Unproved(_)) | None => return Ok(false),
+        };
     // The run starts and ends at the edge's own ends where those lie on the other edge.
     let [part, _] = run.intervals;
     Ok(part.min() <= whole.min() && part.max() >= whole.max())

@@ -1470,16 +1470,18 @@ mod tests {
         let trim = format!(
             "the trimmed surfaces meet along an edge that already joins two faces, near {at}: an edge joins only two, so they can't be stitched here. Turn stitch off in this Trim, then use Stitch on all the surfaces at the end"
         );
-        for (before, message, count) in [(format!("{open} "), &one, "1"), (format!("{open} "), &several, "27"), ("surface.trim: ".into(), &trim, "")]
-        {
+        for (before, message, id, count) in [
+            (format!("{open} "), &one, "diagnostic.stitch_shared_edge_one", ""),
+            (format!("{open} "), &several, "diagnostic.stitch_shared_edge", "27"),
+            ("surface.trim: ".into(), &trim, "diagnostic.trim_shared_edge", ""),
+        ] {
             let text = format!("{before}{message}; another warning");
             assert_eq!(Locale::for_language("en").diagnostic(&text), text);
             for language in ["ar", "de", "he", "ja", "ko", "vi", "zh"] {
                 let locale = Locale::for_language(language);
-                let said = locale.diagnostic(&text);
-                let first = locale.diagnostic(&before);
-                assert!(said.starts_with(&first) && said.ends_with("; another warning"), "{language}: {said}");
-                assert!(!said.contains("two faces") && said.contains(at) && said.contains(count), "{language}: {said}");
+                let expected = format!("{}{}; another warning", locale.diagnostic(&before), locale.format(id, &[("count", count), ("at", at)]));
+                assert_eq!(locale.diagnostic(&text), expected, "{language}");
+                assert!(!expected.contains("two") && expected.contains(at) && expected.contains(count), "{language}: {expected}");
             }
         }
     }
