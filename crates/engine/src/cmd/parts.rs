@@ -2821,6 +2821,8 @@ fn insert(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let c = run(s, "component.create", create)?;
     let (comp, occ) = (c["component"].as_u64().unwrap_or(0), c["occurrence"].as_u64().unwrap_or(0));
+    // A component takes its name trimmed, and a blank one is numbered: the reply and the seats say what it is called.
+    let name = s.doc.components.iter().find(|x| x.id == comp).map_or(name, |x| x.name.clone());
     build(s, &family, &sh, mode, None)?;
     let material_name = str_(p, "material").unwrap_or("Steel");
     let canonical = s.doc.material_name(material_name).ok_or_else(|| bad(cmd, format!("unknown material `{material_name}` (see material.list)")))?;
@@ -4957,6 +4959,22 @@ mod tests {
         let (lo, hi) = bbox(&s, "SHCS M8x20");
         assert!(lo.dist(cad_values::Vec3::new(21.6, 43.5, 53.5)) < 1e-6, "{lo:?}");
         assert!(hi.dist(cad_values::Vec3::new(49.6, 56.5, 66.5)) < 1e-6, "{hi:?}");
+    }
+
+    /// The reply names the component the insert made, as the design holds it: a name is trimmed, and a
+    /// blank one is numbered like any new component.
+    #[test]
+    fn the_reply_names_the_component_as_the_design_holds_it() {
+        let mut s = Session::default();
+        let padded = run(&mut s, "parts.insert", json!({"family": "washer", "size": "M6", "name": "  Pin A  "}));
+        assert_eq!(padded["name"], json!("Pin A"), "{padded}");
+        let blank = run(&mut s, "parts.insert", json!({"family": "washer", "size": "M6", "name": "   "}));
+        let held = s.doc.components.iter().find(|c| Some(c.id) == blank["component"].as_u64()).map(|c| c.name.clone());
+        assert_eq!(blank["name"].as_str(), held.as_deref(), "{blank}");
+        assert_ne!(blank["name"], json!("   "), "{blank}");
+        // The name the reply gives finds the part again.
+        let resized = run(&mut s, "parts.resize", json!({"component": blank["name"], "size": "M8"}));
+        assert_eq!(resized["component"], blank["component"], "{resized}");
     }
 
     /// #11729: placed at a point, the part's seating plane is at `point` and `direction` points
