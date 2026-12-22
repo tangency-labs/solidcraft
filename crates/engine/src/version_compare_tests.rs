@@ -178,8 +178,8 @@ fn version_compare_two_saved_designs() {
     assert!(err.starts_with("version B"), "{err}");
 }
 
-/// The sample plate, with its holes and rounds, against a thicker one: the exact faces are asked
-/// only where their boxes reach, so this takes seconds, not the minutes asking every face took.
+/// The sample plate, with its holes and rounds, against a thicker one: planes and cylinders answer
+/// in closed form, so this takes seconds, not the minutes projecting onto every face took.
 #[test]
 fn version_compare_the_sample_plate_made_thicker() {
     let plate = |thickness: &str| {

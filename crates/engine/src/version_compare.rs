@@ -6,7 +6,8 @@
 //! Bodies are matched by name, then leftovers by a similarity score (volume, area, centre and box,
 //! measured on the exact faces). For a matched pair each side's display triangles, the pieces it
 //! is drawn with, are measured at their corners, edge midpoints and centre against the other
-//! side's exact faces: within the tolerance unchanged, beyond it changed. Triangles that straddle
+//! side's exact faces: within the tolerance unchanged, beyond it changed (a pair with the very
+//! same B-rep is unchanged without measuring). Triangles that straddle
 //! the two are split into four, down to about twice the tolerance, so a thin change such as a
 //! chamfer along one edge is highlighted tightly instead of painting a whole flat face. A mesh
 //! body has no exact faces, so its triangles are its surface. No Booleans: two versions of one
@@ -175,17 +176,21 @@ fn longest_edge(t: &Tri) -> f64 {
 /// One B-rep's exact faces, with each face's box grown by how far a point on it may lie from the box.
 struct Faces<'a> {
     query: solidcraft_kernel::query::Query<'a>,
-    /// `None` when the kernel gives no face boxes: every face is then asked.
+    /// `None` when the kernel gives no face boxes.
     boxes: Option<Vec<Aabb3>>,
 }
 
 impl Faces<'_> {
-    /// Whether `p` lies on one of the faces within `tol`, asking only the faces whose box reaches it.
+    /// Whether one of the faces lies within `tol` of `p`. Planes, cylinders, cones and spheres are
+    /// answered in closed form. Projecting onto a face is slow, above all for a point that isn't on
+    /// it, so only the faces left undecided are asked that way, and only where their box reaches `p`.
     fn near(&self, p: Vec3, tol: f64) -> bool {
-        match &self.boxes {
-            Some(boxes) => boxes.iter().enumerate().any(|(f, b)| b.contains(p) && self.query.face_contains(f, p, tol)),
-            None => !self.query.faces_at(p, tol).is_empty(),
-        }
+        let (closest, undecided) = self.query.closest_in_ball_known(p, tol, self.query.tolerance().min(tol));
+        closest.is_some()
+            || undecided.into_iter().any(|f| {
+                let reaches = self.boxes.as_ref().and_then(|b| b.get(f)).is_none_or(|b| b.contains(p));
+                reaches && self.query.face_contains(f, p, tol)
+            })
     }
 }
 
@@ -439,16 +444,22 @@ pub fn compare_versions(a: &[ModelBody], b: &[ModelBody], tolerance: Option<f64>
         if crate::cmd::caller_cancelled() {
             return Err(STOPPED.into());
         }
-        let (surface_a, surface_b) = (Surface::of(x, tol), Surface::of(y, tol));
         let (mut same_a, mut changed_a, mut same_b, mut changed_b) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-        for (tris, other, subdivide, budget, same, changed) in [
-            (&x.tris, &surface_b, sub_a, &mut budget_a, &mut same_a, &mut changed_a),
-            (&y.tris, &surface_a, sub_b, &mut budget_b, &mut same_b, &mut changed_b),
-        ] {
-            let mut c = Classifier { other, tol, subdivide, budget, limited: &mut limited, stopped: false, seen: HashMap::new() };
-            c.run(tris, same, changed);
-            if c.stopped {
-                return Err(STOPPED.into());
+        // Most bodies of a revision are the very same B-rep: nothing to measure.
+        if x.models.len() == y.models.len() && x.models.iter().zip(&y.models).all(|(m, n)| !m.body.is_mesh() && m.body.same_content(&n.body)) {
+            same_a.clone_from(&x.tris);
+            same_b.clone_from(&y.tris);
+        } else {
+            let (surface_a, surface_b) = (Surface::of(x, tol), Surface::of(y, tol));
+            for (tris, other, subdivide, budget, same, changed) in [
+                (&x.tris, &surface_b, sub_a, &mut budget_a, &mut same_a, &mut changed_a),
+                (&y.tris, &surface_a, sub_b, &mut budget_b, &mut same_b, &mut changed_b),
+            ] {
+                let mut c = Classifier { other, tol, subdivide, budget, limited: &mut limited, stopped: false, seen: HashMap::new() };
+                c.run(tris, same, changed);
+                if c.stopped {
+                    return Err(STOPPED.into());
+                }
             }
         }
         for (side, name, change, tris) in [
