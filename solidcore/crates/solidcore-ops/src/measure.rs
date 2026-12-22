@@ -3589,10 +3589,13 @@ impl Body {
     /// inside their trims, no mesh. Faces are record indices through `order`.
     ///
     /// # Errors
-    /// The kernel's error (a spacing that is not a length above zero, a `max` of zero, a body
-    /// without faces, cancellation, an unported step); the body is rolled back on error,
-    /// refusal, cancel or panic.
+    /// [`Error::Argument`] for a spacing that is not a length above zero or a `max` of zero; the
+    /// kernel's error (a body without faces, cancellation, an unported step); the body is rolled
+    /// back on error, refusal, cancel or panic.
     pub fn area_samples(&self, order: &Order, spacing: f64, max: usize) -> Result<AreaSamples> {
+        if !(spacing.is_finite() && spacing > 0.0) || max == 0 {
+            return Err(Error::Argument);
+        }
         let index = |f: FaceId| order.faces.iter().position(|x| *x == f);
         let made = with_body("area_samples", self, |k, b| {
             Ok(Ok(q::area_samples(k, b, spacing, max)?))
