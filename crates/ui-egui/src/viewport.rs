@@ -25301,7 +25301,9 @@ mod tests {
         assert_eq!(faint.lines.len(), ordinary.lines.len());
         assert!(faint.hidden.is_empty());
         let mut changed = 0;
-        for (line, normal) in faint.lines.chunks_exact(crate::gpu::LINE_SIZE).zip(ordinary.lines.chunks_exact(crate::gpu::LINE_SIZE)) {
+        let faint_lines = faint.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>().0;
+        let ordinary_lines = ordinary.lines.as_chunks::<{ crate::gpu::LINE_SIZE }>().0;
+        for (line, normal) in faint_lines.iter().zip(ordinary_lines) {
             if line == normal {
                 continue;
             }
