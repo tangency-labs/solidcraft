@@ -42,7 +42,7 @@ const ACROSS_ITSELF: &str =
 
 /// Why a swept volume put together from its parts is refused.
 const NOT_JOINED: &str =
-    "swept volume: what the tool's faces pass through could not be joined into one solid; a different distance or angle, or the tool moved a little, may build";
+    "swept volume: what the tool's faces pass through could not be joined into one solid; try a longer move or a larger angle, or turn the tool a little";
 
 /// No reach: for asking only what kind of characteristic a surface has.
 const NO_REACH: Reach<'static> = Reach {
@@ -86,6 +86,7 @@ pub fn swept_volume(body: &Body, motion: &Motion) -> Result<Body> {
         (e @ (Error::Cancelled | Error::OutOfFuel { .. }), _) => e,
         (Error::Unsupported(why), _) if why.starts_with("swept volume") => Error::Unsupported(why),
         (_, Some(r)) => refused(r),
+        (e, None) if unjoined(&e) => Error::Unsupported(NOT_JOINED),
         (e, None) => e,
     })
 }
@@ -190,6 +191,17 @@ fn torus_labels(exact: &Exact, form: &Surface) -> Option<[Surface; 2]> {
     }))
 }
 
+/// Whether `e` says the parts of a sweep did not join into one solid: the kernel failed on them,
+/// what it made is no solid, or it lost a part ([`NOT_JOINED`]). The other refusals name what a
+/// face or the motion is.
+fn unjoined(e: &Error) -> bool {
+    match e {
+        Error::Unsupported(why) => *why == NOT_JOINED,
+        Error::NotSolid | Error::NotSolidBecause(_) | Error::Empty => true,
+        e => e.is_generic_kernel_failure(),
+    }
+}
+
 /// [`swept_volume`] of the body cut at its characteristics, under the checked `motion`.
 fn swept_from_cut(cut: &Body, motion: &Motion) -> Result<Body> {
     let sorted = sort(cut, motion)?;
@@ -256,8 +268,8 @@ fn swept_from_cut(cut: &Body, motion: &Motion) -> Result<Body> {
 /// between their ends.
 ///
 /// # Errors
-/// Those of [`Body::to_record`], [`Body::face_internal_points`],
-/// [`Body::classify_points`] and [`Body::volume`], and of finding a face's side.
+/// Those of [`Body::to_record`] and of finding a face's side, a cancel and spent fuel. Points
+/// that cannot be found or placed are passed over: they show no fault.
 fn bounds_the_sweep(swept: &Body, solid: &Body, motion: &Motion) -> Result<bool> {
     use crate::measure::PointClass;
     // a body with no volume, or inside out, bounds nothing
@@ -268,10 +280,18 @@ fn bounds_the_sweep(swept: &Body, solid: &Body, motion: &Motion) -> Result<bool>
     }
     let (record, order) = swept.to_record()?;
     let sides = face_sides(&record);
-    let points = swept.face_internal_points(&order)?;
-    let started = solid.classify_points(&points)?;
-    let back: Vec<[f64; 3]> = points.iter().map(|&p| motion.at(p, -1.0)).collect();
-    let ended = solid.classify_points(&back)?;
+    let placed = swept.face_internal_points(&order).and_then(|points| {
+        let started = solid.classify_points(&points)?;
+        let back: Vec<[f64; 3]> = points.iter().map(|&p| motion.at(p, -1.0)).collect();
+        let ended = solid.classify_points(&back)?;
+        Ok((points, started, ended))
+    });
+    let (points, started, ended) = match placed {
+        Ok(placed) => placed,
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        // points the kernel cannot find or place show nothing
+        Err(_) => return Ok(true),
+    };
     for (i, ((&p, start), end)) in points.iter().zip(started).zip(ended).enumerate() {
         // a point the kernel cannot place shows nothing
         let (Ok(start), Ok(end)) = (start, end) else {
@@ -1419,6 +1439,8 @@ pub fn swept_volume_along_curve(body: &Body, path: &[crate::sweep::Curve]) -> Re
     match along_curve_at_once(body, path) {
         Err(e @ Error::Unsupported(_)) => match along_one_line(body, path) {
             Err(stop) if stops(&stop) => Err(stop),
+            // it is a slide the kernel takes, and what may build instead is another length
+            Err(lost) if unjoined(&lost) => Err(lost),
             Ok(Some(swept)) => Ok(swept),
             Ok(None) | Err(_) => Err(e),
         },
@@ -1678,6 +1700,7 @@ fn upright_along(
             normal.value,
             point,
             axis,
+            whole.tolerance,
         ) {
             return Err(Error::Unsupported(
                 "swept volume along a curve: a tool with a bore (its slices rings, not discs) is not swept yet",

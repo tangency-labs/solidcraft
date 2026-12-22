@@ -2177,7 +2177,7 @@ fn a_torus_carried_along_a_line_keeps_its_holes_track() {
     ] {
         let v = match along(big, r, by) {
             Ok(body) => body.volume(1e-10).unwrap(),
-            Err(e) if e.contains("bore") || e.contains("ramp") => {
+            Err(e) if e.contains("bore") || e.contains("ramp") || e.contains("joined") => {
                 refused += 1;
                 continue;
             }
@@ -2210,23 +2210,27 @@ fn all_fixes() {
 #[test]
 #[allow(clippy::disallowed_methods)] // the volumes to compare with, not ops computing them
 fn a_standing_ring_moved_a_little_is_whole() {
-    let circle = Curve::Arc {
-        center: [0.0, 3.0, 0.0],
-        axis: [0.0, 0.0, 1.0],
-        reference: [1.0, 0.0, 0.0],
-        radius: 1.0,
-        start: 0.0,
-        end: TAU,
+    let revolved = |big: f64, r: f64| {
+        let circle = Curve::Arc {
+            center: [0.0, big, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: r,
+            start: 0.0,
+            end: TAU,
+        };
+        revolve(&[circle], [0.0; 3], [1.0, 0.0, 0.0], TAU, true).unwrap()
     };
-    let revolved = revolve(&[circle], [0.0; 3], [1.0, 0.0, 0.0], TAU, true).unwrap();
-    let turned = make_torus([0.0; 3], 3.0, 1.0).unwrap();
-    turned
-        .transform(&affine::rotation([0.0; 3], [0.0, 1.0, 0.0], FRAC_PI_2).unwrap())
-        .unwrap();
+    let turned = |big: f64, r: f64| {
+        let ring = make_torus([0.0; 3], big, r).unwrap();
+        ring.transform(&affine::rotation([0.0; 3], [0.0, 1.0, 0.0], FRAC_PI_2).unwrap())
+            .unwrap();
+        ring
+    };
     // the stadium of a slice's outer disc less the lens its hole keeps, over the height
-    let expected = |l: f64| {
+    let expected = |big: f64, r: f64, l: f64| {
         let slice = |w: f64| {
-            let (out, hole) = (3.0 + w, 3.0 - w);
+            let (out, hole) = (big + r * w, big - r * w);
             let lens = 2.0 * hole * hole * det::acos(l / (2.0 * hole))
                 - l / 2.0 * det::sqrt(4.0 * hole * hole - l * l);
             PI * out * out + 2.0 * out * l - lens
@@ -2241,36 +2245,42 @@ fn a_standing_ring_moved_a_little_is_whole() {
                 weight * slice(c) * c
             })
             .sum::<f64>()
+            * r
             * step
             / 3.0
     };
-    assert!((expected(0.3) - 66.4156).abs() < 1e-3, "{}", expected(0.3));
+    let known = expected(3.0, 1.0, 0.3);
+    assert!((known - 66.4156).abs() < 1e-3, "{known}");
     // as the app runs the kernel
     all_fixes();
     let (mut built, mut wrong) = (0, Vec::new());
-    for (name, ring, lengths) in [
-        ("revolved", &revolved, [0.1, 0.2, 0.3]),
-        ("turned", &turned, [0.5, 1.0, 2.5]),
+    for (big, r, lengths) in [
+        (3.0, 1.0, vec![0.1, 0.2, 0.3, 0.5, 1.0, 2.5]),
+        (2.0, 0.419, vec![0.4]),
+        (3.0, 1.128, vec![0.6]),
     ] {
-        for l in lengths {
-            for by in [[0.0, l, 0.0], [0.0, 0.0, -l]] {
-                let volume = expected(l);
-                match swept_volume(ring, &Motion::Slide { by }) {
-                    Ok(swept) => {
-                        built += 1;
-                        let v = swept.volume(1e-10);
-                        if !matches!(v, Ok(v) if (v - volume).abs() <= 1e-6 * volume) {
-                            wrong.push(format!("{name} by {by:?}: {v:?}, expected {volume}"));
+        for (name, ring) in [("revolved", revolved(big, r)), ("turned", turned(big, r))] {
+            for &l in &lengths {
+                let volume = expected(big, r, l);
+                for by in [[0.0, l, 0.0], [0.0, 0.0, -l], [0.0, 0.6 * l, 0.8 * l]] {
+                    let case = format!("{name} {big} / {r} by {by:?}");
+                    match swept_volume(&ring, &Motion::Slide { by }) {
+                        Ok(swept) => {
+                            built += 1;
+                            let v = swept.volume(1e-10);
+                            if !matches!(v, Ok(v) if (v - volume).abs() <= 1e-6 * volume) {
+                                wrong.push(format!("{case}: {v:?}, expected {volume}"));
+                            }
                         }
+                        Err(e) => println!("ring refused: {case}: {e}"),
                     }
-                    Err(e) => println!("ring refused: {name} by {by:?}: {e}"),
                 }
             }
         }
     }
-    println!("rings built {built} of 12");
+    println!("rings built {built} of 48");
     assert!(wrong.is_empty(), "{wrong:#?}");
-    assert!(built >= 6, "{built} of 12 built");
+    assert!(built >= 20, "{built} of 48 built");
 }
 
 /// Convex tools carried along one line, level and aslant: the tool's own volume and its
@@ -2456,4 +2466,169 @@ fn a_tube_with_a_filleted_rim_keeps_its_bore() {
         matches!(r, Err(Error::Unsupported(why)) if why.contains("bore")),
         "{r:?}"
     );
+}
+
+/// A mill whose round is drawn through a middle point typed to five or six digits, carried along
+/// a line, and along it and round a quarter bend. The round ends about 1e-5 rad or less past
+/// straight down, a pit of 1e-10 at most: no bore. The mill's half section is `15 - (1 - π/4)`, so
+/// its track is twice that times the path's length (Pappus: the section is symmetric about the
+/// path), and the mill itself `45π - 2π (5/2 - π/2 - 1/3)`: 729.0436 along the 20 long line,
+/// 1100.6412 with the bend's `4π`. The typing moves the round, and the volume in its seventh digit.
+#[test]
+#[allow(clippy::disallowed_methods)] // the profile drawn as a sketch does, not ops drawing it
+fn a_mill_drawn_through_a_typed_point_goes_round_a_bend() {
+    let line = |start: [f64; 3], end: [f64; 3]| Curve::Line { start, end };
+    let path = [
+        line([0.0; 3], [20.0, 0.0, 0.0]),
+        Curve::Arc {
+            center: [20.0, 8.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [0.0, -1.0, 0.0],
+            radius: 8.0,
+            start: 0.0,
+            end: FRAC_PI_2,
+        },
+    ];
+    let square = |a: [f64; 2]| a[0] * a[0] + a[1] * a[1];
+    let (p, q) = ([2.0, 0.0], [3.0, 1.0]);
+    for m in [[2.707_11, 0.292_89], [2.707_107, 0.292_893]] {
+        // the circle through p, the typed point and q, by its centre
+        let twice = 2.0 * (p[0] * (q[1] - m[1]) + q[0] * (m[1] - p[1]) + m[0] * (p[1] - q[1]));
+        let x = (square(p) * (q[1] - m[1]) + square(q) * (m[1] - p[1]) + square(m) * (p[1] - q[1]))
+            / twice;
+        let z = (square(p) * (m[0] - q[0]) + square(q) * (p[0] - m[0]) + square(m) * (q[0] - p[0]))
+            / twice;
+        let radius = det::sqrt(square([p[0] - x, p[1] - z]));
+        let round = Curve::Arc {
+            center: [x, 0.0, z],
+            axis: [0.0, -1.0, 0.0],
+            reference: [(p[0] - x) / radius, 0.0, (p[1] - z) / radius],
+            radius,
+            start: 0.0,
+            end: det::atan2(q[1] - z, q[0] - x) - det::atan2(p[1] - z, p[0] - x),
+        };
+        let profile = [
+            line([0.0; 3], [2.0, 0.0, 0.0]),
+            round,
+            line([3.0, 0.0, 1.0], [3.0, 0.0, 5.0]),
+            line([3.0, 0.0, 5.0], [0.0, 0.0, 5.0]),
+            line([0.0, 0.0, 5.0], [0.0; 3]),
+        ];
+        let mill = revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], TAU, true).unwrap();
+        for (spans, length) in [(1, 20.0), (2, 20.0 + 4.0 * PI)] {
+            let volume =
+                (28.0 + PI / 2.0) * length + 45.0 * PI - 2.0 * PI * (2.5 - PI / 2.0 - 1.0 / 3.0);
+            let v = swept_volume_along_curve(&mill, &path[..spans])
+                .unwrap()
+                .volume(1e-10)
+                .unwrap();
+            assert!(
+                (v - volume).abs() <= 1e-6 * volume,
+                "{m:?}, {spans} spans: {v}, expected {volume}"
+            );
+        }
+    }
+}
+
+/// Tools with a hole, a hollow or a notch the move covers only in part: every one builds, and the
+/// check on the joined solid finds no fault in it. A slice across a hole of radius `h` moved by
+/// `L` keeps the lens `2h² acos(L/2h) - L/2 √(4h² - L²)` of it open.
+///
+/// - A tube, radii 3 and 2, height 4; a cup of it, its floor 1 thick; both across, along their
+///   axis, and turned a quarter about an axis 10 away.
+/// - A block 6 by 4 by 3 with a hole of radius 1 through it.
+/// - A channel, 6 by 4 with a notch 2 wide and 2 deep, 3 long.
+#[test]
+#[allow(clippy::disallowed_methods)] // the volumes to compare with, not ops computing them
+fn hollow_tools_carried_a_little_or_a_lot() {
+    let lens = |h: f64, l: f64| {
+        2.0 * h * h * det::acos(l / (2.0 * h)) - l / 2.0 * det::sqrt(4.0 * h * h - l * l)
+    };
+    let tube = upright_revolution(0.0, &[[2.0, 0.0], [3.0, 0.0], [3.0, 4.0], [2.0, 4.0]]);
+    let cup = upright_revolution(
+        0.0,
+        &[
+            [0.0, 0.0],
+            [3.0, 0.0],
+            [3.0, 4.0],
+            [2.0, 4.0],
+            [2.0, 1.0],
+            [0.0, 1.0],
+        ],
+    );
+    let drilled = boolean(
+        make_box([-3.0, -2.0, 0.0], [6.0, 4.0, 3.0]).unwrap(),
+        make_cylinder([0.0, 0.0, -1.0], 1.0, 5.0).unwrap(),
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let channel = boolean(
+        make_box([0.0; 3], [6.0, 4.0, 3.0]).unwrap(),
+        make_box([2.0, 2.0, -1.0], [2.0, 3.0, 5.0]).unwrap(),
+        BooleanOp::Subtract,
+    )
+    .unwrap()
+    .unwrap();
+    let slide = |x: f64, y: f64, z: f64| Motion::Slide { by: [x, y, z] };
+    let quarter = Motion::Turn {
+        point: [10.0, 0.0, 0.0],
+        axis: [0.0, 0.0, 1.0],
+        angle: FRAC_PI_2,
+    };
+    // the quarter turn's track: the disc of radius 3 and the ring 7 to 13's quarter
+    let turned = 4.0 * (9.0 * PI + 30.0 * PI);
+    let mut wrong = Vec::new();
+    for fixes in [false, true] {
+        if fixes {
+            all_fixes();
+        }
+        for (name, tool, motion, volume) in [
+            ("tube", &tube, slide(9.0, 0.0, 0.0), 36.0 * PI + 216.0),
+            (
+                "tube",
+                &tube,
+                slide(0.6, 0.8, 0.0),
+                36.0 * PI + 24.0 - 4.0 * lens(2.0, 1.0),
+            ),
+            ("tube", &tube, slide(0.0, 0.0, 2.0), 30.0 * PI),
+            ("tube", &tube, quarter.clone(), turned),
+            ("cup", &cup, slide(9.0, 0.0, 0.0), 36.0 * PI + 216.0),
+            (
+                "cup",
+                &cup,
+                slide(0.6, 0.8, 0.0),
+                36.0 * PI + 24.0 - 3.0 * lens(2.0, 1.0),
+            ),
+            ("cup", &cup, slide(0.0, 0.0, 2.0), 42.0 * PI),
+            ("cup", &cup, slide(0.0, 0.0, -2.0), 42.0 * PI),
+            ("cup", &cup, quarter.clone(), turned),
+            ("drilled block", &drilled, slide(8.0, 0.0, 0.0), 168.0),
+            (
+                "drilled block",
+                &drilled,
+                slide(1.0, 0.0, 0.0),
+                84.0 - 3.0 * lens(1.0, 1.0),
+            ),
+            (
+                "drilled block",
+                &drilled,
+                slide(0.0, 0.0, 2.0),
+                5.0 * (24.0 - PI),
+            ),
+            ("channel", &channel, slide(1.0, 0.0, 0.0), 78.0),
+            ("channel", &channel, slide(5.0, 0.0, 0.0), 132.0),
+            ("channel", &channel, slide(0.0, 1.0, 0.0), 78.0),
+        ] {
+            let v = swept_volume(tool, &motion)
+                .and_then(|b| b.volume(1e-10))
+                .map_err(|e| e.to_string());
+            if !matches!(v, Ok(v) if (v - volume).abs() <= 1e-6 * volume) {
+                wrong.push(format!(
+                    "{name}, fixes {fixes}, {motion:?}: {v:?}, expected {volume}"
+                ));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
