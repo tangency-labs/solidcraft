@@ -64,6 +64,8 @@ pub(super) struct SourceOccurrence {
 pub(super) struct SourceTree {
     /// The components the design places, at any depth.
     pub components: Vec<SourceComponent>,
+    /// Placed components with a suppressed feature, including those in nested links.
+    pub suppressing: BTreeSet<u64>,
     /// Their placements.
     pub occurrences: Vec<SourceOccurrence>,
     /// For each body the link's Import feature reads, in the file's order: the component of the
@@ -180,6 +182,7 @@ impl SourceTree {
                 }
             }
         }
+        tree.suppressing = solidcraft_doc::bom::suppressing_components(doc).filter(|id| components.contains(id)).collect();
         // In the design's own order: an occurrence inside a component is reached through that
         // component's first occurrence, which is to be the same one here as there.
         let mut order: HashMap<u64, usize> = HashMap::new();
@@ -187,6 +190,8 @@ impl SourceTree {
             order.entry(o.id).or_insert(at);
         }
         tree.occurrences.sort_by_key(|o| order.get(&o.id).copied().unwrap_or(usize::MAX));
+        // The linking design has none of these parameters.
+        doc.settle_part_properties(tree.components.iter_mut().map(|c| &mut c.metadata));
         tree.poses = doc
             .assembly
             .poses
@@ -251,9 +256,17 @@ impl SourceTree {
             }
             // What a ratio or a cam's table is worked out from is the linked design's geometry,
             // so both are carried as that design last worked them out, and Update Links reads
-            // them again. A cam keeps its table and says that it is one.
+            // them again. A cam keeps its table and says that it is one. An offset's expression
+            // names that design's parameters, so the offset is carried as a number, like the
+            // joints' expressions are.
             let cam = l.is_cam();
-            self.links.push(MotionLink { coupling: None, lift: if cam { l.lift.clone() } else { Vec::new() }, carried_cam: cam, ..l.clone() });
+            self.links.push(MotionLink {
+                coupling: None,
+                lift: if cam { l.lift.clone() } else { Vec::new() },
+                carried_cam: cam,
+                offset_expr: None,
+                ..l.clone()
+            });
         }
         self.fixed = solidcraft_doc::joints::solve(doc, st).fixed.iter().copied().filter(|o| placed.contains(o)).collect();
         self
@@ -1179,7 +1192,14 @@ fn sync_doc_inner(
         changed = true;
     }
     let carried_joints = joints.values().map(BTreeMap::len).max().unwrap_or(0);
-    let tree = keep.structure().then(|| LinkTree { components: components.clone(), occurrences, flexible: joints, fixed, nested });
+    let tree = keep.structure().then(|| LinkTree {
+        components: components.clone(),
+        suppressing: (!components.is_empty()).then(|| source.suppressing.clone()),
+        occurrences,
+        flexible: joints,
+        fixed,
+        nested,
+    });
     if let Some(link) = d.links.get_mut(&top)
         && link.tree != tree
     {

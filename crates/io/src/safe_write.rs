@@ -550,6 +550,10 @@ fn remove_old_temps(path: &Path) {
     }
 }
 
+/// What every [`WriteDenied`] message says, so a caller holding only the text can tell a refused
+/// save from any other failure.
+pub const WRITE_DENIED: &str = "it is read-only or you don't have permission";
+
 /// A save the file or its folder refuses: no permission to write there. It travels
 /// inside an `io::Error` of kind `PermissionDenied`, so a caller can tell it from any other
 /// failure and show its message as it is (it already names the file).
@@ -560,7 +564,7 @@ pub struct WriteDenied {
 
 impl std::fmt::Display for WriteDenied {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "can't write {}: it is read-only or you don't have permission", self.path.display())
+        write!(f, "can't write {}: {WRITE_DENIED}", self.path.display())
     }
 }
 
@@ -604,6 +608,9 @@ fn write_atomic_with(path: &Path, bytes: &[u8], backup: bool, written: impl FnOn
         let _ = backup;
         return crate::vfs::write(&path.to_string_lossy(), bytes);
     }
+    // A folder the active scope may only read is never written, by any writer (a plugin's
+    // read-only grant); the caller's own check judges every other path.
+    crate::vfs::check_not_read_only(&path.to_string_lossy())?;
     atomic_write_path(path).and_then(|target| write_steps(&target, bytes, backup, None, written)).map_err(|e| explain_denied(e, path))
 }
 
@@ -616,6 +623,7 @@ fn write_atomic_with(path: &Path, bytes: &[u8], backup: bool, written: impl FnOn
 pub fn write_files_atomic(path: &Path, files: &[crate::safe_zip::File], overwrite: bool) -> std::io::Result<()> {
     use std::io::{Error, ErrorKind};
     crate::vfs::check(&path.to_string_lossy())?;
+    crate::vfs::check_not_read_only(&path.to_string_lossy())?;
     for file in files {
         crate::safe_zip::checked_path(&file.path).map_err(|e| Error::new(ErrorKind::InvalidInput, e))?;
         crate::vfs::check_new(&path.join(&file.path).to_string_lossy())?;
@@ -832,6 +840,7 @@ pub(crate) fn write_atomic_no_follow_if(path: &Path, bytes: &[u8], still: impl F
         still()?;
         return crate::vfs::write(&path.to_string_lossy(), bytes);
     }
+    crate::vfs::check_not_read_only(&path.to_string_lossy())?;
     let there = fs::symlink_metadata(path).ok();
     if there.as_ref().is_some_and(|m| !m.is_file()) {
         return Err(std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{}: not a regular file", path.display())));
@@ -870,6 +879,7 @@ pub fn create_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         }
         return crate::vfs::write(&name, bytes);
     }
+    crate::vfs::check_not_read_only(&path.to_string_lossy())?;
     if is_document_portal(path) {
         if fs::symlink_metadata(path).is_ok() {
             return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "destination already exists"));
@@ -909,6 +919,8 @@ pub(crate) fn move_no_replace(from: &Path, to: &Path) -> std::io::Result<()> {
         crate::vfs::write(&to, &bytes)?;
         return crate::vfs::remove(&from);
     }
+    crate::vfs::check_not_read_only(&from.to_string_lossy())?;
+    crate::vfs::check_not_read_only(&to.to_string_lossy())?;
     // Windows keeps a read-only file where it is (its other name would be read-only too): refused before any step.
     if cfg!(windows) && fs::metadata(from).is_ok_and(|m| m.permissions().readonly()) {
         return Err(std::io::Error::new(std::io::ErrorKind::PermissionDenied, format!("{}: the file is read-only", from.display())));
@@ -2427,5 +2439,43 @@ mod rename_retry_tests {
         write_atomic(&path, b"new whole raw master", false).unwrap();
         assert_eq!(fs::read(&path).unwrap(), b"new whole raw master");
         fs::remove_dir_all(directory).unwrap();
+    }
+
+    /// The atomic writers never put a file in a folder the active scope may only read (a plugin's
+    /// read-only grant), whoever calls them, and leave no temporary file there. Writable folders
+    /// and the app's own folders, which the scope does not name, are written as before.
+    #[test]
+    fn atomic_writers_refuse_a_read_only_folder() {
+        let dir = |tag: &str| {
+            let d = std::env::temp_dir().join(format!("solidcraft-safe-write-{tag}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&d);
+            fs::create_dir_all(&d).unwrap();
+            d
+        };
+        let d = dir("read-only");
+        let (ro, rw) = (d.join("ro"), d.join("rw"));
+        fs::create_dir_all(&ro).unwrap();
+        fs::create_dir_all(&rw).unwrap();
+        fs::write(ro.join("kept.sc"), b"keep").unwrap();
+        let app_own = dir("read-only-app");
+        let scope = crate::vfs::PathScope::new([ro.clone(), rw.clone()]).without_hidden().with_read_only([ro.clone()]);
+        let denied = |r: std::io::Result<()>| matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && e.to_string().contains("needs write access to"));
+        crate::vfs::scoped(Some(scope), || {
+            assert!(denied(write_atomic(&ro.join("kept.sc"), b"lost", true)), "replace");
+            assert!(denied(write_design_atomic(&ro.join("new.sc"), b"x").map(drop)), "save a design");
+            assert!(denied(create_atomic(&ro.join("created.sc"), b"x")), "create");
+            assert!(denied(write_atomic_no_follow(&ro.join("beside.json"), b"x")), "small file beside");
+            assert!(denied(move_no_replace(&rw.join("missing"), &ro.join("moved.sc"))), "move in");
+            assert!(denied(write_files_atomic(&ro.join("folder"), &[], false)), "folder of files");
+            write_atomic(&rw.join("out.sc"), b"ok", false).unwrap();
+            write_atomic(&app_own.join("autosave.sc"), b"ok", false).unwrap();
+        });
+        assert_eq!(fs::read(ro.join("kept.sc")).unwrap(), b"keep");
+        let mut left: Vec<_> = fs::read_dir(&ro).unwrap().map(|e| e.unwrap().file_name()).collect();
+        left.sort();
+        assert_eq!(left, vec![std::ffi::OsString::from("kept.sc")], "nothing else, temporary files included, was made");
+        assert!(rw.join("out.sc").is_file() && app_own.join("autosave.sc").is_file());
+        fs::remove_dir_all(d).unwrap();
+        fs::remove_dir_all(app_own).unwrap();
     }
 }

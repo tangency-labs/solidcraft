@@ -1,5 +1,6 @@
 //! Connected selected caps share one offset wherever they share a control.
 use super::*;
+use cad_geom::symmetry::SymmetryMap;
 
 pub(super) fn face_offsets(
     cage: &Cage,
@@ -51,6 +52,7 @@ fn offsets(vertices_by_leaf: &BTreeMap<usize, BTreeSet<usize>>, requested: &[usi
         }
     }
 
+    let map = symmetry.map()?;
     let mut displacements = BTreeMap::new();
     for &leaf in requested {
         let &component = leaf_component.get(&leaf).ok_or_else(|| bad("missing selected extrusion component"))?;
@@ -58,16 +60,23 @@ fn offsets(vertices_by_leaf: &BTreeMap<usize, BTreeSet<usize>>, requested: &[usi
             continue;
         }
         let &vertex = vertices_by_leaf.get(&component).and_then(BTreeSet::first).ok_or_else(|| bad("empty mirrored extrusion component"))?;
-        let partner = symmetry.partners.get(vertex).ok_or_else(|| bad("missing extrusion mirror partner"))?;
-        let &mirrored = vertex_component.get(partner).ok_or_else(|| bad("incomplete mirrored extrusion region"))?;
-        if component == mirrored {
-            let along =
-                symmetry.plane()?.along(delta).ok_or_else(|| bad("an extrusion joined at the mirror plane needs displacement along the plane"))?;
-            displacements.insert(component, along);
-        } else {
-            displacements.insert(component, delta);
-            displacements.insert(mirrored, symmetry.reflect_vector(delta));
+        let mut images = vec![component];
+        let mut copy = vertex;
+        for _ in 1..symmetry.order() {
+            copy = symmetry.image(copy)?;
+            images.push(*vertex_component.get(&copy).ok_or_else(|| bad("incomplete mirrored extrusion region"))?);
         }
+        if images.iter().skip(1).all(|&image| image != component) {
+            displacements.extend(images.into_iter().enumerate().map(|(steps, image)| (image, map.vector(delta, steps))));
+            continue;
+        }
+        let along = map.along(delta).ok_or_else(|| {
+            bad(match map {
+                SymmetryMap::Mirror(_) => "an extrusion joined at the mirror plane needs displacement along the plane",
+                SymmetryMap::Circular(_) => "an extrusion joined around the axis needs displacement along the axis",
+            })
+        })?;
+        displacements.extend(images.into_iter().map(|image| (image, along)));
     }
     let offsets = vertices_by_leaf
         .keys()
