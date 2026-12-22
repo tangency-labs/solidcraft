@@ -927,26 +927,34 @@ fn model_head(zip: &mut zip::ZipArchive<Cursor<&[u8]>>) -> Result<(Option<String
     let mut rd = Reader::from_reader(std::io::BufReader::new(part.take(MODEL_HEAD_BYTES)));
     let mut buf = Vec::new();
     let (mut application, mut version) = (None, None);
-    // The metadata element being read: Application (true) or the 3MF version (false).
-    let mut open: Option<bool> = None;
+    // The metadata element being read, Application (true) or the 3MF version (false), with its
+    // characters so far: plain text, CDATA and the references between them, which the reader
+    // hands over one piece at a time, so the value is taken at the element's end (#36103 review).
+    let mut open: Option<(bool, String)> = None;
     loop {
         match rd.read_event_into(&mut buf) {
             Ok(Event::Start(e)) if e.local_name().as_ref() == b"metadata" => {
                 open = match attrs(&e).get("name").map(String::as_str) {
-                    Some("Application") => Some(true),
-                    Some("BambuStudio:3mfVersion") => Some(false),
+                    Some("Application") => Some((true, String::new())),
+                    Some("BambuStudio:3mfVersion") => Some((false, String::new())),
                     _ => None,
                 };
             }
-            Ok(Event::Text(t)) => {
-                let text = String::from_utf8_lossy(&t).trim().to_string();
-                match open.take() {
-                    Some(true) if !text.is_empty() => application = Some(text),
-                    Some(false) if !text.is_empty() => version = Some(text),
-                    _ => {}
+            Ok(Event::Text(t)) => add_to(&mut open, &String::from_utf8_lossy(&t)),
+            Ok(Event::CData(t)) => add_to(&mut open, &String::from_utf8_lossy(&t)),
+            Ok(Event::GeneralRef(r)) => {
+                if let Some(ch) = crate::svg::reference_char(&r) {
+                    add_to(&mut open, ch.encode_utf8(&mut [0; 4]));
                 }
             }
-            Ok(Event::End(_)) => open = None,
+            Ok(Event::End(_)) => {
+                if let Some((is_application, text)) = open.take() {
+                    let text = text.trim();
+                    if !text.is_empty() {
+                        *(if is_application { &mut application } else { &mut version }) = Some(text.to_string());
+                    }
+                }
+            }
             Ok(Event::Start(e) | Event::Empty(e)) if matches!(e.local_name().as_ref(), b"resources" | b"build") => break,
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
@@ -954,6 +962,13 @@ fn model_head(zip: &mut zip::ZipArchive<Cursor<&[u8]>>) -> Result<(Option<String
         buf.clear();
     }
     Ok((application, version))
+}
+
+/// `piece` added to the characters of the metadata element being read, if one is.
+fn add_to(open: &mut Option<(bool, String)>, piece: &str) {
+    if let Some((_, text)) = open {
+        text.push_str(piece);
+    }
 }
 
 /// The middle of the printer's bed, from the project's `printable_area` (its corners, such as
@@ -3144,6 +3159,53 @@ pub(crate) mod tests {
         let (far_verts, far_tris, _, _) = weld_tagged_lines(&far_pos, &[[0, 1, 2], [4, 5, 6]], &[1, 2], 1e-11, &[]);
         assert_eq!(far_verts.len(), 7, "distant distinct vertices must not merge at eps=1e-11");
         assert_eq!(far_tris.len(), 2);
+    }
+
+    /// A slicer project holding `model` as its model and plain print settings.
+    fn project_with_model(model: &str) -> Vec<u8> {
+        let parts: [(&str, &[u8]); 2] =
+            [("3D/3dmodel.model", model.as_bytes()), ("Metadata/project_settings.config", br#"{"layer_height": "0.12"}"#)];
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in parts {
+            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    /// #36103 review: a project whose model writes the slicer's name as CDATA is read as that
+    /// slicer's. The reader hands CDATA over as its own piece, which was not read, so the project
+    /// was refused as naming no slicer.
+    #[test]
+    fn a_slicer_project_whose_name_is_cdata_names_its_slicer() {
+        let model = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+ <metadata name="Application"><![CDATA[BambuStudio-02.00.02.57]]></metadata>
+ <metadata name="BambuStudio:3mfVersion">1</metadata>
+ <resources/>
+</model>
+"#;
+        let project = SlicerProject::read(&project_with_model(model)).unwrap();
+        assert_eq!(project.application, "BambuStudio-02.00.02.57");
+        assert_eq!(project.version.as_deref(), Some("1"));
+    }
+
+    /// #36103 review: a character reference inside the slicer's name or the 3MF version is read
+    /// as its character, and the text after it is kept. The reader hands the text before a
+    /// reference, the reference and the text after it over as three pieces, and only the first
+    /// was kept ("Orca").
+    #[test]
+    fn a_slicer_project_with_references_in_its_metadata_names_its_slicer_whole() {
+        let model = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+ <metadata name="Application">Orca&#83;licer 2.3.1</metadata>
+ <metadata name="BambuStudio:3mfVersion">&#49;</metadata>
+ <resources/>
+</model>
+"#;
+        let project = SlicerProject::read(&project_with_model(model)).unwrap();
+        assert_eq!(project.application, "OrcaSlicer 2.3.1");
+        assert_eq!(project.version.as_deref(), Some("1"));
     }
 
     /// A Bambu Studio project to write into (#34951), with `printable_area` (JSON) in its print

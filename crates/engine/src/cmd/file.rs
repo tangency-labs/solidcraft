@@ -5329,7 +5329,20 @@ fn export_laid_to(
     parts: &[(String, Vec<String>)],
     quality: solidcraft_io::MeshOptions,
 ) -> Result<Value> {
-    let (bytes, laid) = write_laid(s, path, format, bodies, parts, quality, solidcraft_io::PartsAs::Components.into())?;
+    export_laid_as(s, path, format, bodies, parts, quality, solidcraft_io::PartsAs::Components.into())
+}
+
+/// [`export_laid_to`] with a 3MF written as `layout` says (`file.save_mesh`'s `preset`, #34951).
+fn export_laid_as(
+    s: &Session,
+    path: &str,
+    format: Format,
+    bodies: &[String],
+    parts: &[(String, Vec<String>)],
+    quality: solidcraft_io::MeshOptions,
+    layout: solidcraft_io::ThreeMfLayout<'_>,
+) -> Result<Value> {
+    let (bytes, laid) = write_laid(s, path, format, bodies, parts, quality, layout)?;
     let reply = SaveMeshResult {
         path: path.to_string(),
         bytes,
@@ -6667,6 +6680,17 @@ fn save_mesh(s: &mut Session, p: &Value) -> Result<Value> {
     // Read before `slicer`, so a wrong value is refused there too; a file sent to a slicer is laid
     // on its print faces whatever this says.
     let lay = lay_on_print_faces(p, cmd, format)?;
+    // (#34951) the slicer project whose print settings a 3MF keeps
+    let project = slicer_project(p, cmd)?;
+    if project.is_some() && !matches!(format, Format::ThreeMf) {
+        return Err(bad(
+            cmd,
+            "`preset` keeps a slicer project's print settings in a 3MF file: give `format: 3mf` (or a .3mf path), or leave `preset` out",
+        ));
+    }
+    if project.is_some() && p.get("slicer").is_some_and(|x| !x.is_null()) {
+        return Err(bad(cmd, "`preset` is not sent with `slicer` yet: save the file with `preset` and no `slicer`, then open it in the slicer"));
+    }
     if let Some(spec) = str_(p, "slicer") {
         #[cfg(target_arch = "wasm32")]
         {
@@ -6695,10 +6719,15 @@ fn save_mesh(s: &mut Session, p: &Value) -> Result<Value> {
         );
     }
     let bodies = named_bodies(s, cmd, p)?;
+    let layout = solidcraft_io::ThreeMfLayout { parts_as: solidcraft_io::PartsAs::Components, project: project.as_ref() };
     if lay {
-        return export_laid_to(s, path, format, &bodies, &parts, quality);
+        return export_laid_as(s, path, format, &bodies, &parts, quality, layout);
     }
-    export_to(s, cmd, path, format, &bodies, &parts, quality, true)
+    if project.is_none() {
+        return export_to(s, cmd, path, format, &bodies, &parts, quality, true);
+    }
+    let (bytes, warnings) = mesh_file(s, &export_name(s, path), format, &bodies, &parts, quality, layout)?;
+    write_export_reply(path, format, &bytes, warnings, Vec::new(), None)
 }
 
 /// The browser build can't start a program.
@@ -7962,31 +7991,12 @@ Shape { geometry Box { size 2 2 2 } }",
     /// one, and nothing is written.
     #[test]
     fn a_3mf_exported_with_a_slicer_preset_keeps_its_print_settings() {
-        use std::io::{Read as _, Write as _};
         let dir = std::env::temp_dir().join(format!("solidcraft-3mf-preset-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = |n: &str| dir.join(n).to_string_lossy().to_string();
-        let settings = r#"{"printable_area": ["0x0", "256x0", "256x256", "0x256"], "layer_height": "0.12"}"#;
-        let model = r#"<?xml version="1.0" encoding="UTF-8"?>
-<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
- <metadata name="Application">BambuStudio-02.00.02.57</metadata>
- <metadata name="BambuStudio:3mfVersion">1</metadata>
- <resources><object id="1" type="model" name="OldLid"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object></resources>
- <build><item objectid="1"/></build>
-</model>
-"#;
-        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
-        for (name, data) in [("3D/3dmodel.model", model), ("Metadata/project_settings.config", settings)] {
-            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
-            zip.write_all(data.as_bytes()).unwrap();
-        }
-        std::fs::write(path("project.3mf"), zip.finish().unwrap().into_inner()).unwrap();
-        let part = |file: &str, name: &str| -> String {
-            let mut zip = zip::ZipArchive::new(std::io::Cursor::new(std::fs::read(file).unwrap())).unwrap();
-            let mut text = String::new();
-            zip.by_name(name).unwrap().read_to_string(&mut text).unwrap();
-            text
-        };
+        write_slicer_project(&path("project.3mf"));
+        let part = zip_part;
+        let settings = PROJECT_SETTINGS;
 
         let mut s = Session::default();
         s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5, "body_name": "Plate"})).unwrap();
@@ -8003,6 +8013,71 @@ Shape { geometry Box { size 2 2 2 } }",
         let e = s.execute("file.export_3mf", &json!({"path": path("refused.3mf"), "preset": path("plain-model.3mf")})).unwrap_err().to_string();
         assert!(e.contains("no print settings") && e.contains("File > Save Project"), "{e}");
         assert!(!std::path::Path::new(&path("refused.3mf")).exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The print settings of [`write_slicer_project`]'s project.
+    const PROJECT_SETTINGS: &str = r#"{"printable_area": ["0x0", "256x0", "256x256", "0x256"], "layer_height": "0.12"}"#;
+
+    /// A Bambu Studio project 3MF at `at`: an old model of its own (an object named OldLid) and the
+    /// print settings [`PROJECT_SETTINGS`], for the `preset` tests (#34951).
+    fn write_slicer_project(at: &str) {
+        use std::io::Write as _;
+        let model = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02">
+ <metadata name="Application">BambuStudio-02.00.02.57</metadata>
+ <metadata name="BambuStudio:3mfVersion">1</metadata>
+ <resources><object id="1" type="model" name="OldLid"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object></resources>
+ <build><item objectid="1"/></build>
+</model>
+"#;
+        let mut zip = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        for (name, data) in [("3D/3dmodel.model", model), ("Metadata/project_settings.config", PROJECT_SETTINGS)] {
+            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(data.as_bytes()).unwrap();
+        }
+        std::fs::write(at, zip.finish().unwrap().into_inner()).unwrap();
+    }
+
+    /// The text of the part `name` of the 3MF at `file`.
+    fn zip_part(file: &str, name: &str) -> String {
+        use std::io::Read as _;
+        let mut zip = zip::ZipArchive::new(std::io::Cursor::new(std::fs::read(file).unwrap())).unwrap();
+        let mut text = String::new();
+        zip.by_name(name).unwrap().read_to_string(&mut text).unwrap();
+        text
+    }
+
+    /// #34951: Save Mesh takes `preset` as Export 3MF does: a 3MF saved with it carries the
+    /// project's print settings byte for byte and its slicer's name, without the project's own
+    /// model, also with each body laid on its print face. With an STL, or together with `slicer`,
+    /// it is refused, saying what to do, and nothing is written.
+    #[test]
+    fn a_mesh_saved_with_a_slicer_preset_keeps_its_print_settings() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-save-mesh-preset-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |n: &str| dir.join(n).to_string_lossy().to_string();
+        write_slicer_project(&path("project.3mf"));
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5, "body_name": "Plate"})).unwrap();
+        for (file, lay) in [("plain.3mf", false), ("laid.3mf", true)] {
+            s.execute("file.save_mesh", &json!({"path": path(file), "preset": path("project.3mf"), "lay_on_print_faces": lay})).unwrap();
+            assert_eq!(zip_part(&path(file), "Metadata/project_settings.config"), PROJECT_SETTINGS, "{file}");
+            let written = zip_part(&path(file), "3D/3dmodel.model");
+            assert!(written.contains("BambuStudio-02.00.02.57") && !written.contains("OldLid"), "{file}: {written}");
+            let (objects, _) = solidcraft_io::read_3mf(&std::fs::read(path(file)).unwrap()).unwrap();
+            assert_eq!(objects.iter().map(|o| o.name.as_str()).collect::<Vec<_>>(), ["Plate"], "{file}");
+        }
+        let e = s.execute("file.save_mesh", &json!({"path": path("refused.stl"), "preset": path("project.3mf")})).unwrap_err().to_string();
+        assert!(e.contains("in a 3MF file") && e.contains("format: 3mf"), "{e}");
+        let e = s
+            .execute("file.save_mesh", &json!({"path": path("sent.3mf"), "preset": path("project.3mf"), "slicer": "no-such-slicer"}))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("not sent with `slicer`"), "{e}");
+        for refused in ["refused.stl", "sent.3mf"] {
+            assert!(!std::path::Path::new(&path(refused)).exists(), "{refused}");
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
