@@ -82,7 +82,13 @@ const SUPPLY_BEND_REL: f64 = 1e-1;
 /// ([`keep_holes`], [`keep_side_trims`]). Its history is over `[body, target]`: the face is the
 /// body's face, modified; its edges are new. With it comes a warning where a trim at the kept
 /// side could not be kept and the face was rebuilt without it ([`lost`]), naming it and why.
-pub fn match_surface(body: &Body, faces: &[Vec3], target: &Body, target_pick: &[Vec3], order: Continuity) -> Result<(Body, Option<String>)> {
+pub fn match_surface_with_warning(
+    body: &Body,
+    faces: &[Vec3],
+    target: &Body,
+    target_pick: &[Vec3],
+    order: Continuity,
+) -> Result<(Body, Option<String>)> {
     body.require_brep("match")?;
     target.require_brep("match")?;
     if !body.is_surface() {

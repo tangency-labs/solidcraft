@@ -30,10 +30,11 @@ fn circ(a: f64) -> Vec3 {
     Vec3::new(-a.det_sin(), a.det_cos(), 0.0)
 }
 
-/// [`match_surface`]'s rebuilt sheet, which must come with no warning: every trim it carries is
-/// kept, or the match is refused. The cases that warn call [`match_surface`] itself.
-fn matched(body: &Body, faces: &[Vec3], target: &Body, target_pick: &[Vec3], order: Continuity) -> Result<Body> {
-    match_surface(body, faces, target, target_pick, order).map(|(made, warning)| {
+/// [`match_surface_with_warning`]'s rebuilt sheet, which must come with no warning: every trim it
+/// carries is kept, or the match is refused. The cases that warn call
+/// [`match_surface_with_warning`] itself.
+fn match_surface(body: &Body, faces: &[Vec3], target: &Body, target_pick: &[Vec3], order: Continuity) -> Result<Body> {
+    match_surface_with_warning(body, faces, target, target_pick, order).map(|(made, warning)| {
         assert!(warning.is_none(), "no trim is lost: {warning:?}");
         made
     })
@@ -109,7 +110,7 @@ fn stations() -> Vec<f64> {
 fn a_g2_match_meets_a_cylinder_with_its_own_curvature() {
     let (target, picks) = cylinder_and_picks();
     let (sheet, pick) = sheet_and_pick();
-    let made = matched(&sheet, &pick, &target, &picks, Continuity::G2).unwrap();
+    let made = match_surface(&sheet, &pick, &target, &picks, Continuity::G2).unwrap();
     // The rebuilt boundary has moved onto the picked line: the seam is on the cylinder's wall.
     assert!(seam_at(&made, 0.5).0.dist(at(SEAM_ANGLE, R_TARGET, HEIGHT * 0.5)) < 1e-6, "the seam is on the picked line");
     let (gap, deg, order) = seam_continuity(&made, &target, &picks).unwrap();
@@ -143,7 +144,7 @@ fn a_g2_match_meets_a_cylinder_with_its_own_curvature() {
 fn a_g1_match_holds_the_tangent_and_leaves_the_curvature_free() {
     let (target, picks) = cylinder_and_picks();
     let (sheet, pick) = sheet_and_pick();
-    let made = matched(&sheet, &pick, &target, &picks, Continuity::G1).unwrap();
+    let made = match_surface(&sheet, &pick, &target, &picks, Continuity::G1).unwrap();
     let (gap, deg, order) = seam_continuity(&made, &target, &picks).unwrap();
     let want = radial(SEAM_ANGLE) * (-1.0 / R_TARGET);
     let worst = stations().into_iter().map(|t| seam_at(&made, t).2.dist(want) * R_TARGET).fold(0.0f64, f64::max);
@@ -160,7 +161,7 @@ fn a_g1_match_holds_the_tangent_and_leaves_the_curvature_free() {
 fn a_g3_match_holds_the_change_of_curvature() {
     let (target, picks) = cylinder_and_picks();
     let (sheet, pick) = sheet_and_pick();
-    let made = matched(&sheet, &pick, &target, &picks, Continuity::G3).unwrap();
+    let made = match_surface(&sheet, &pick, &target, &picks, Continuity::G3).unwrap();
     let (gap, deg, order) = seam_continuity(&made, &target, &picks).unwrap();
     let want = radial(SEAM_ANGLE) * (-1.0 / R_TARGET);
     let (mut bend, mut change) = (0.0f64, 0.0f64);
@@ -185,16 +186,16 @@ fn a_match_refuses_what_it_cannot_hold() {
     let (target, picks) = cylinder_and_picks();
     let (sheet, pick) = sheet_and_pick();
     // No pick on the body's face, no pick on the target's edges, and picks that are not numbers.
-    assert!(matched(&sheet, &[], &target, &picks, Continuity::G1).is_err());
-    assert!(matched(&sheet, &[Vec3::new(0.0, 0.0, 100.0)], &target, &picks, Continuity::G1).is_err());
-    assert!(matched(&sheet, &[Vec3::new(f64::NAN, 0.0, 0.0)], &target, &picks, Continuity::G1).is_err());
-    assert!(matched(&sheet, &vec![Vec3::ZERO; MAX_PICKS + 1], &target, &picks, Continuity::G1).is_err());
-    assert!(matched(&sheet, &pick, &target, &[], Continuity::G1).is_err());
+    assert!(match_surface(&sheet, &[], &target, &picks, Continuity::G1).is_err());
+    assert!(match_surface(&sheet, &[Vec3::new(0.0, 0.0, 100.0)], &target, &picks, Continuity::G1).is_err());
+    assert!(match_surface(&sheet, &[Vec3::new(f64::NAN, 0.0, 0.0)], &target, &picks, Continuity::G1).is_err());
+    assert!(match_surface(&sheet, &vec![Vec3::ZERO; MAX_PICKS + 1], &target, &picks, Continuity::G1).is_err());
+    assert!(match_surface(&sheet, &pick, &target, &[], Continuity::G1).is_err());
     // A pick that is not on the target at all, and one in the middle of its wall: no chain there.
-    assert!(matched(&sheet, &pick, &target, &[Vec3::new(100.0, 0.0, 15.0)], Continuity::G1).is_err());
-    assert!(matched(&sheet, &pick, &target, &[Vec3::new(10.0, 0.0, 15.0)], Continuity::G1).is_err());
+    assert!(match_surface(&sheet, &pick, &target, &[Vec3::new(100.0, 0.0, 15.0)], Continuity::G1).is_err());
+    assert!(match_surface(&sheet, &pick, &target, &[Vec3::new(10.0, 0.0, 15.0)], Continuity::G1).is_err());
     // A body that is not a surface: the stock cylinder itself.
-    assert!(matched(&target, &[at(SEAM_ANGLE, R_TARGET, 15.0)], &target, &picks, Continuity::G1).is_err());
+    assert!(match_surface(&target, &[at(SEAM_ANGLE, R_TARGET, 15.0)], &target, &picks, Continuity::G1).is_err());
 }
 
 #[test]
@@ -218,14 +219,14 @@ fn a_target_that_jumps_in_curvature_supplies_only_g1() {
     let (sheet, pick) = sheet_and_pick();
     // The seam is smooth enough to match, so G1 goes through; the curvature jumps there, so G2
     // and G3 do not.
-    assert!(matched(&sheet, &pick, &joined, &picks, Continuity::G1).is_ok());
-    let err = matched(&sheet, &pick, &joined, &picks, Continuity::G2).unwrap_err().to_string();
+    assert!(match_surface(&sheet, &pick, &joined, &picks, Continuity::G1).is_ok());
+    let err = match_surface(&sheet, &pick, &joined, &picks, Continuity::G2).unwrap_err().to_string();
     println!("refused g2: {err}");
     assert!(err.contains("only g1"), "{err}");
-    assert!(matched(&sheet, &pick, &joined, &picks, Continuity::G3).is_err());
+    assert!(match_surface(&sheet, &pick, &joined, &picks, Continuity::G3).is_err());
     // The plain cylinder, whose two wall faces are the same surface, supplies G3.
     let (target, plain_picks) = cylinder_and_picks();
-    assert!(matched(&sheet, &pick, &target, &plain_picks, Continuity::G3).is_ok());
+    assert!(match_surface(&sheet, &pick, &target, &plain_picks, Continuity::G3).is_ok());
 }
 
 // ---- Holes (#34058) -------------------------------------------------------------------------
@@ -338,11 +339,11 @@ fn a_match_keeps_the_faces_holes_where_they_were() {
     let picks = [Vec3::new(25.0, 10.0, 0.0)];
     let pick = [Vec3::new(15.0, 15.0, 0.0)];
     // Without holes the match is the 25 × 20 plane, as before.
-    let plain = matched(&plate(rect(0.0, 0.0, 20.0, 20.0), vec![]), &pick, &target, &picks, Continuity::G1).unwrap();
+    let plain = match_surface(&plate(rect(0.0, 0.0, 20.0, 20.0), vec![]), &pick, &target, &picks, Continuity::G1).unwrap();
     assert!((the_area(&plain) - 500.0).abs() < 1e-9 * 500.0, "plain: {}", the_area(&plain));
     assert_eq!(plain.edge_count(), 4);
     let holed = plate(rect(0.0, 0.0, 20.0, 20.0), vec![Loop2::circle(Vec2::new(10.0, 10.0), 3.0), rect(3.0, 3.0, 7.0, 7.0)]);
-    let made = matched(&holed, &pick, &target, &picks, Continuity::G1).unwrap();
+    let made = match_surface(&holed, &pick, &target, &picks, Continuity::G1).unwrap();
     let tol = crate::smlib_sweeps::curve_tolerance(&plain);
     let pi = std::f64::consts::PI;
     let want = 500.0 - 9.0 * pi - 16.0;
@@ -394,8 +395,8 @@ fn a_match_keeps_a_hole_of_a_curved_face() {
     let far = at(SEAM_ANGLE + SPAN, R_SHEET, HEIGHT * 0.5);
     let holed = crate::surface_trim::trim_dropped_keep(&sheet, &plane, &[circle], crate::TrimKeep::Side(far)).unwrap();
     assert_eq!(loop_points(&holed, 1).len(), 2, "the sheet has its hole");
-    let plain = matched(&sheet, &pick, &target, &picks, Continuity::G2).unwrap();
-    let made = matched(&holed, &pick, &target, &picks, Continuity::G2).unwrap();
+    let plain = match_surface(&sheet, &pick, &target, &picks, Continuity::G2).unwrap();
+    let made = match_surface(&holed, &pick, &target, &picks, Continuity::G2).unwrap();
     assert_eq!(loop_points(&made, 1).len(), 2, "the hole is kept");
     assert_eq!(made.edge_count(), plain.edge_count() + holed.edge_count() - sheet.edge_count(), "the hole's edges come back");
     let same = deviation(&Patch::of(made.record(), 0).unwrap(), &Patch::of(plain.record(), 0).unwrap()).unwrap();
@@ -443,10 +444,10 @@ fn a_match_refuses_a_hole_the_rebuilt_face_cannot_hold() {
     let target = crate::patch_region(&slope, &Region2 { outer: rect(0.0, 0.0, 200f64.sqrt(), 20.0), holes: vec![] }).unwrap();
     let picks = [Vec3::new(15.0, 10.0, 0.0)];
     let pick = [Vec3::new(2.0, 2.0, 0.0)];
-    assert!(matched(&plate(rect(0.0, 0.0, 20.0, 20.0), vec![]), &pick, &target, &picks, Continuity::G1).is_ok());
+    assert!(match_surface(&plate(rect(0.0, 0.0, 20.0, 20.0), vec![]), &pick, &target, &picks, Continuity::G1).is_ok());
     for (c, r, why) in [(16.0, 2.0, "crosses the surface's boundary"), (17.5, 1.0, "drops onto no face")] {
         let holed = plate(rect(0.0, 0.0, 20.0, 20.0), vec![Loop2::circle(Vec2::new(c, 10.0), r)]);
-        let err = matched(&holed, &pick, &target, &picks, Continuity::G1).unwrap_err().to_string();
+        let err = match_surface(&holed, &pick, &target, &picks, Continuity::G1).unwrap_err().to_string();
         println!("hole at x = {c}: {err}");
         assert!(err.contains("a hole of the face does not fit on the matched surface"), "{err}");
         assert!(err.contains(why), "{err}");
@@ -525,7 +526,7 @@ fn a_match_keeps_the_notches_in_the_sides_it_rebuilds() {
     assert_eq!(notched.edge_count(), 12, "the notched plate");
     assert_eq!(side_trim_runs(&notched, 20.0), vec![3, 3], "the two notches, three edges each");
     assert_eq!(side_trim_kinds(&notched, 20.0), vec![Kind::Lateral, Kind::Lateral], "main carried both");
-    let made = matched(&notched, &pick, &target, &picks, Continuity::G1).unwrap();
+    let made = match_surface(&notched, &pick, &target, &picks, Continuity::G1).unwrap();
     let tol = crate::smlib_sweeps::curve_tolerance(&made);
     let area = the_area(&made);
     println!("notches kept: area {area} (want 478), tolerance {tol:e}");
@@ -552,7 +553,7 @@ fn a_match_keeps_the_notches_in_the_sides_it_rebuilds() {
 fn a_match_keeps_a_notch_and_a_hole() {
     let (target, picks, pick) = coplanar_target();
     let holed = notched_plate(false, vec![Loop2::circle(Vec2::new(10.0, 10.0), 3.0)]);
-    let made = matched(&holed, &pick, &target, &picks, Continuity::G1).unwrap();
+    let made = match_surface(&holed, &pick, &target, &picks, Continuity::G1).unwrap();
     let tol = crate::smlib_sweeps::curve_tolerance(&made);
     let pi = std::f64::consts::PI;
     let want = 500.0 - 16.0 - 9.0 * pi;
@@ -573,20 +574,20 @@ fn a_match_keeps_a_notch_and_a_hole() {
 #[test]
 fn a_match_still_replaces_the_moved_side_whatever_its_shape() {
     let (target, picks, pick) = coplanar_target();
-    let plain = matched(&plate(rect(0.0, 0.0, 20.0, 20.0), vec![]), &pick, &target, &picks, Continuity::G1).unwrap();
+    let plain = match_surface(&plate(rect(0.0, 0.0, 20.0, 20.0), vec![]), &pick, &target, &picks, Continuity::G1).unwrap();
     let p: Vec<Vec2> = [(0.0, 0.0), (20.0, 0.0), (20.0, 8.0), (16.0, 8.0), (16.0, 12.0), (20.0, 12.0), (20.0, 20.0), (0.0, 20.0)]
         .into_iter()
         .map(|(x, y)| Vec2::new(x, y))
         .collect();
     let moved = plate(Loop2::polygon(&p), vec![]);
     assert!(side_trim_runs(&moved, 20.0).is_empty(), "a notch in the moved side is not a trim to keep");
-    let made = matched(&moved, &pick, &target, &picks, Continuity::G1).unwrap();
+    let made = match_surface(&moved, &pick, &target, &picks, Continuity::G1).unwrap();
     assert_eq!(made.edge_count(), 4);
     assert!((the_area(&made) - the_area(&plain)).abs() <= 1e-9 * 500.0, "{} vs {}", the_area(&made), the_area(&plain));
     let tapered = plate(Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(25.0, 20.0), Vec2::new(0.0, 20.0)]), vec![]);
     assert!(side_trim_runs(&tapered, 25.0).is_empty(), "the slanted moved side is not a trim to keep");
     let wide = plate(rect(30.0, 0.0, 40.0, 20.0), vec![]);
-    let made = matched(&tapered, &pick, &wide, &[Vec3::new(30.0, 10.0, 0.0)], Continuity::G1).unwrap();
+    let made = match_surface(&tapered, &pick, &wide, &[Vec3::new(30.0, 10.0, 0.0)], Continuity::G1).unwrap();
     assert_eq!(made.edge_count(), 4);
     assert!((the_area(&made) - 600.0).abs() <= 1e-9 * 600.0, "tapered: {}", the_area(&made));
     // A side that dips from corner to corner, (20, 20) to (10, 18) to (0, 20): its run ends at the
@@ -599,8 +600,8 @@ fn a_match_still_replaces_the_moved_side_whatever_its_shape() {
     );
     assert!(side_trim_runs(&dipped, 20.0).is_empty(), "a run from corner to corner is the rebuilt side");
     let tall = plate(rect(25.0, -5.0, 35.0, 25.0), vec![]);
-    let plain_tall = matched(&plate(rect(0.0, 0.0, 20.0, 20.0), vec![]), &pick, &tall, &picks, Continuity::G1).unwrap();
-    let made = matched(&dipped, &[Vec3::new(5.0, 5.0, 0.0)], &tall, &picks, Continuity::G1).unwrap();
+    let plain_tall = match_surface(&plate(rect(0.0, 0.0, 20.0, 20.0), vec![]), &pick, &tall, &picks, Continuity::G1).unwrap();
+    let made = match_surface(&dipped, &[Vec3::new(5.0, 5.0, 0.0)], &tall, &picks, Continuity::G1).unwrap();
     assert_eq!(made.edge_count(), 4);
     assert!((the_area(&made) - the_area(&plain_tall)).abs() <= 1e-9 * 625.0, "{} vs {}", the_area(&made), the_area(&plain_tall));
 }
@@ -621,8 +622,8 @@ fn a_match_keeps_a_notch_where_it_bends_the_surface() {
     let (target, picks) = slope_at_15();
     let pick = [Vec3::new(2.0, 15.0, 0.0)];
     let notched = notched_plate(false, vec![]);
-    let plain = matched(&plate(rect(0.0, 0.0, 20.0, 20.0), vec![]), &pick, &target, &picks, Continuity::G1).unwrap();
-    let made = matched(&notched, &pick, &target, &picks, Continuity::G1).unwrap();
+    let plain = match_surface(&plate(rect(0.0, 0.0, 20.0, 20.0), vec![]), &pick, &target, &picks, Continuity::G1).unwrap();
+    let made = match_surface(&notched, &pick, &target, &picks, Continuity::G1).unwrap();
     assert_eq!(made.edge_count(), 8, "four sides, y = 0 in two pieces, the notch's three");
     let loops = loop_points(&made, 1);
     assert_eq!(loops.len(), 1);
@@ -653,8 +654,8 @@ fn a_match_refuses_a_notch_whose_side_moves() {
     let target = plate(rect(25.0, -5.0, 35.0, 25.0), vec![]);
     let picks = [Vec3::new(25.0, 10.0, 0.0)];
     let pick = [Vec3::new(15.0, 15.0, 0.0)];
-    assert!(matched(&plate(rect(0.0, 0.0, 20.0, 20.0), vec![]), &pick, &target, &picks, Continuity::G1).is_ok());
-    let err = matched(&notched_plate(false, vec![]), &pick, &target, &picks, Continuity::G1).unwrap_err().to_string();
+    assert!(match_surface(&plate(rect(0.0, 0.0, 20.0, 20.0), vec![]), &pick, &target, &picks, Continuity::G1).is_ok());
+    let err = match_surface(&notched_plate(false, vec![]), &pick, &target, &picks, Continuity::G1).unwrap_err().to_string();
     println!("notch on a moving side: {err}");
     assert!(err.contains("a trim along a side of the face does not fit on the matched surface"), "{err}");
     assert!(err.contains("the rebuilt side no longer runs through its ends"), "{err}");
@@ -676,8 +677,8 @@ fn a_match_refuses_a_notch_whose_side_moves() {
     let short = plate(rect(18.0, 0.0, 28.0, 20.0), vec![]);
     let at18 = [Vec3::new(18.0, 10.0, 0.0)];
     let pick = [Vec3::new(5.0, 15.0, 0.0)];
-    assert!(matched(&plate(rect(0.0, 0.0, 20.0, 20.0), vec![]), &pick, &short, &at18, Continuity::G1).is_ok());
-    let err = matched(&late, &pick, &short, &at18, Continuity::G1).unwrap_err().to_string();
+    assert!(match_surface(&plate(rect(0.0, 0.0, 20.0, 20.0), vec![]), &pick, &short, &at18, Continuity::G1).is_ok());
+    let err = match_surface(&late, &pick, &short, &at18, Continuity::G1).unwrap_err().to_string();
     println!("notch at the moved side: {err}");
     assert!(err.contains("the rebuilt side no longer runs through its ends"), "{err}");
 }
@@ -697,7 +698,7 @@ fn a_match_keeps_a_shallow_notch() {
         .collect();
     let shallow = plate(Loop2::polygon(&p), vec![]);
     assert_eq!(side_trim_runs(&shallow, 20.0), vec![3]);
-    let made = matched(&shallow, &pick, &target, &picks, Continuity::G1).unwrap();
+    let made = match_surface(&shallow, &pick, &target, &picks, Continuity::G1).unwrap();
     let tol = crate::smlib_sweeps::curve_tolerance(&made);
     let area = the_area(&made);
     println!("shallow notch kept: area {area} (want 499.96)");
@@ -765,7 +766,7 @@ fn a_match_keeps_a_corner_cut_at_the_kept_side() {
         ("quarter disc", quarter, 500.0 - 4.0 * pi, 5, 82.0 + 2.0 * pi, 2.0 * pi),
     ];
     for (what, sheet, want, edges, boundary, cut) in cases {
-        let made = matched(&sheet, &pick, &target, &picks, Continuity::G1).unwrap();
+        let made = match_surface(&sheet, &pick, &target, &picks, Continuity::G1).unwrap();
         let tol = crate::smlib_sweeps::curve_tolerance(&made);
         let area = the_area(&made);
         println!("{what} at the kept corner: area {area} (want {want}), {} edges", made.edge_count());
@@ -816,7 +817,7 @@ fn a_match_keeps_a_notch_in_the_kept_side() {
     let notched = polygon_plate(&[(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0), (0.0, 12.0), (4.0, 12.0), (4.0, 8.0), (0.0, 8.0)], vec![]);
     assert_eq!(side_trim_runs(&notched, 20.0), vec![3]);
     assert_eq!(side_trim_kinds(&notched, 20.0), vec![Kind::KeptNotch]);
-    let made = matched(&notched, &pick, &target, &picks, Continuity::G1).unwrap();
+    let made = match_surface(&notched, &pick, &target, &picks, Continuity::G1).unwrap();
     let tol = crate::smlib_sweeps::curve_tolerance(&made);
     let area = the_area(&made);
     println!("notch in the kept side: area {area} (want 484)");
@@ -836,7 +837,7 @@ fn a_match_keeps_a_bite_from_the_kept_corner() {
     let bite = polygon_plate(&[(0.0, 0.0), (4.0, 4.0), (8.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)], vec![]);
     assert_eq!(side_trim_runs(&bite, 20.0), vec![2]);
     assert_eq!(side_trim_kinds(&bite, 20.0), vec![Kind::FromCorner]);
-    let made = matched(&bite, &pick, &target, &picks, Continuity::G1).unwrap();
+    let made = match_surface(&bite, &pick, &target, &picks, Continuity::G1).unwrap();
     let tol = crate::smlib_sweeps::curve_tolerance(&made);
     let area = the_area(&made);
     println!("bite from the kept corner: area {area} (want 484)");
@@ -854,7 +855,7 @@ fn a_match_keeps_corner_cuts_with_a_hole_and_at_both_corners() {
     let (target, picks, pick) = coplanar_target();
     let pi = std::f64::consts::PI;
     let holed = polygon_plate(&BITE, vec![Loop2::circle(Vec2::new(10.0, 10.0), 3.0)]);
-    let made = matched(&holed, &pick, &target, &picks, Continuity::G1).unwrap();
+    let made = match_surface(&holed, &pick, &target, &picks, Continuity::G1).unwrap();
     let tol = crate::smlib_sweeps::curve_tolerance(&made);
     let want = 484.0 - 9.0 * pi;
     let area = the_area(&made);
@@ -864,7 +865,7 @@ fn a_match_keeps_corner_cuts_with_a_hole_and_at_both_corners() {
     assert_eq!(loop_points(&made, 1).len(), 2, "the outer loop with its bite, and the hole");
     let both = polygon_plate(&[(4.0, 0.0), (20.0, 0.0), (20.0, 20.0), (4.0, 20.0), (4.0, 16.0), (0.0, 16.0), (0.0, 4.0), (4.0, 4.0)], vec![]);
     assert_eq!(side_trim_runs(&both, 20.0), vec![2, 2]);
-    let made = matched(&both, &pick, &target, &picks, Continuity::G1).unwrap();
+    let made = match_surface(&both, &pick, &target, &picks, Continuity::G1).unwrap();
     let tol = crate::smlib_sweeps::curve_tolerance(&made);
     let area = the_area(&made);
     println!("bites at both kept corners: area {area} (want 468)");
@@ -896,7 +897,7 @@ fn a_match_warns_of_a_corner_cut_whose_side_moves() {
     let target = plate(rect(25.0, -5.0, 35.0, 25.0), vec![]);
     let picks = [Vec3::new(25.0, 10.0, 0.0)];
     let pick = [Vec3::new(15.0, 15.0, 0.0)];
-    let (made, warning) = match_surface(&polygon_plate(&BITE, vec![]), &pick, &target, &picks, Continuity::G1).unwrap();
+    let (made, warning) = match_surface_with_warning(&polygon_plate(&BITE, vec![]), &pick, &target, &picks, Continuity::G1).unwrap();
     let warning = warning.expect("the lost bite is named");
     println!("corner cut on a moving side: {warning}");
     assert!(warning.starts_with("the corner cut at the kept side could not be kept: "), "{warning}");
@@ -910,7 +911,7 @@ fn a_match_warns_of_a_corner_cut_whose_side_moves() {
     let slope = crate::patch_region(&turned, &Region2 { outer: rect(0.0, 0.0, 200f64.sqrt(), 20.0), holes: vec![] }).unwrap();
     let at = [Vec3::new(15.0 + 10.0 * sn, 10.0 * cs, 0.0)];
     let pick = [Vec3::new(2.0, 15.0, 0.0)];
-    let (made, warning) = match_surface(&polygon_plate(&BITE, vec![]), &pick, &slope, &at, Continuity::G1).unwrap();
+    let (made, warning) = match_surface_with_warning(&polygon_plate(&BITE, vec![]), &pick, &slope, &at, Continuity::G1).unwrap();
     let warning = warning.expect("the lost bite is named");
     println!("corner cut on a turned slope: {warning}");
     assert!(
@@ -918,7 +919,7 @@ fn a_match_warns_of_a_corner_cut_whose_side_moves() {
         "{warning}"
     );
     let taper = polygon_plate(&[(0.0, 4.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0)], vec![]);
-    let main = matched(&taper, &pick, &slope, &at, Continuity::G1).unwrap();
+    let main = match_surface(&taper, &pick, &slope, &at, Continuity::G1).unwrap();
     let (got, want) = (the_area(&made), the_area(&main));
     println!("corner cut on a turned slope: {got} mm² (the taper's {want})");
     assert!((got - want).abs() <= 1e-9 * want, "{got} vs {want}");
@@ -950,8 +951,8 @@ fn a_match_keeps_a_corner_cut_where_it_bends_the_surface() {
     let (target, picks) = slope_at_15();
     let pick = [Vec3::new(2.0, 15.0, 0.0)];
     let bite = polygon_plate(&BITE, vec![]);
-    let plain = matched(&plate(rect(0.0, 0.0, 20.0, 20.0), vec![]), &pick, &target, &picks, Continuity::G1).unwrap();
-    let made = matched(&bite, &pick, &target, &picks, Continuity::G1).unwrap();
+    let plain = match_surface(&plate(rect(0.0, 0.0, 20.0, 20.0), vec![]), &pick, &target, &picks, Continuity::G1).unwrap();
+    let made = match_surface(&bite, &pick, &target, &picks, Continuity::G1).unwrap();
     assert_eq!(made.edge_count(), 6);
     let corners: Vec<Vec3> = loop_points(&made, 1).into_iter().flatten().flatten().collect();
     let patch = Patch::of(plain.record(), 0).unwrap();
@@ -990,7 +991,7 @@ fn a_match_warns_of_a_corner_cut_beside_a_taper_from_the_kept_side() {
     let runs = side_trims(r, 0, &original, near, &far, mixed.size() * 1e-6 + 1e-9);
     assert_eq!(runs.carried.len(), 1, "the bite");
     assert!(runs.carried[0].leaves_kept && runs.kept_side_rebuilt, "the taper leaves the kept side into the moved corner");
-    let (made, warning) = match_surface(&mixed, &pick, &target, &picks, Continuity::G1).unwrap();
+    let (made, warning) = match_surface_with_warning(&mixed, &pick, &target, &picks, Continuity::G1).unwrap();
     let warning = warning.expect("the lost bite is named");
     println!("bite and taper: {warning}");
     assert!(warning.starts_with("the corner cut at the kept side could not be kept: "), "{warning}");
@@ -1001,7 +1002,7 @@ fn a_match_warns_of_a_corner_cut_beside_a_taper_from_the_kept_side() {
     assert_eq!(made.edge_count(), 4);
     let taper = polygon_plate(&[(0.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 16.0)], vec![]);
     assert!(side_trim_runs(&taper, 20.0).is_empty(), "a taper into the moved corner is the rebuilt side");
-    let made = matched(&taper, &pick, &target, &picks, Continuity::G1).unwrap();
+    let made = match_surface(&taper, &pick, &target, &picks, Continuity::G1).unwrap();
     let area = the_area(&made);
     println!("taper alone: area {area} (want 450, as on main)");
     assert!((area - 450.0).abs() <= 1e-9 * 450.0, "area {area}");
