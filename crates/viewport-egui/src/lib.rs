@@ -5,8 +5,10 @@
 #![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::unimplemented, clippy::todo, clippy::unreachable)]
 #![forbid(unsafe_code)]
 
+mod pictures;
 mod rounded;
 
+pub use pictures::{Painted, Picture, PictureKind, paint_callback, picture};
 pub use rounded::clip_card;
 
 use std::sync::Arc;

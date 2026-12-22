@@ -384,10 +384,9 @@ pub fn panel(app: &mut SolveApp, ctx: &egui::Context) {
         app.tree.redefine_draft = Some(draft);
         return;
     }
-    let side = crate::shell::dialog_side(app);
-    let placement = if side == crate::frame::Side::Left { crate::shell::dialog_placement(app, viewport, side) } else { viewport };
-    let top = crate::shell::dialog_top(app, placement, placement.bottom(), side);
-    let edge = egui::pos2(side.anchor_x(placement), top);
+    let side = crate::frame::Side::Right;
+    let top = crate::shell::panel_top(app, viewport, viewport.bottom(), side);
+    let edge = egui::pos2(side.anchor_x(viewport), top);
     let moved = crate::frame::dock_offset(ctx, "sc_redefine");
     let drag_bounds = crate::shell::tool_drag_rect(app, viewport);
     let by_bar = crate::dialogs::bar_docked(
@@ -396,7 +395,6 @@ pub fn panel(app: &mut SolveApp, ctx: &egui::Context) {
         "sketch.redefine",
         egui::Id::unique("sc_redefine"),
         drag_bounds,
-        side,
         egui::vec2(crate::frame::DIALOG_MIN_W, 200.0),
     );
     let docked = by_bar.map_or(edge, |b| b.at);
