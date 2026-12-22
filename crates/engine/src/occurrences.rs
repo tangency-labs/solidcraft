@@ -505,6 +505,20 @@ impl Session {
         for name in self.doc.features.iter().flat_map(|f| f.body_names.iter().chain(&f.kept_names)) {
             gone.remove(name);
         }
+        self.forget_display_of(&gone);
+    }
+
+    /// The same for bodies a Remove took out and placements a delete took, whose names their own
+    /// features or components still list: only a body that is there now keeps its name.
+    pub(crate) fn forget_removed_bodies(&mut self, mut gone: std::collections::BTreeSet<String>) {
+        let Ok(world) = self.world_state() else { return };
+        for body in &world.bodies {
+            gone.remove(&body.name);
+        }
+        self.forget_display_of(&gone);
+    }
+
+    fn forget_display_of(&mut self, gone: &std::collections::BTreeSet<String>) {
         if gone.is_empty() {
             return;
         }
@@ -515,9 +529,12 @@ impl Session {
             before.hidden_bodies.retain(|n| !gone.contains(n));
             before.shown_bodies.retain(|n| !gone.contains(n));
         }
-        for set in [&mut self.visibility.opacity, &mut self.opacity_base] {
+        // Only the live percentages: a copy's start (`opacity_base`) keeps them, so that taking the
+        // copy in sees the removal (`accept_computed`).
+        {
+            let set = &mut self.visibility.opacity;
             let mut opacity = (**set).clone();
-            opacity.rename_bodies(&Default::default(), &gone);
+            opacity.rename_bodies(&Default::default(), gone);
             if opacity != **set {
                 *set = std::sync::Arc::new(opacity);
             }
