@@ -1716,6 +1716,45 @@ fn path_sketch(s: &mut Session, points: Value) {
     run(s, "sketch.finish", json!({}));
 }
 
+/// A contour flange is one part in whatever order its curves are picked. The metal lies on a side of
+/// the chain, and the chain used to run from the first curve picked that has a free end: of the six
+/// orders of these three lines, three put the metal on the other side (the walls 0..21 across, not
+/// -1..20), and an L's volume changed with the pick. It runs from the end on the curve drawn first
+/// now, so every order is the first one's part: the profile (0, 10) (0, 0) (20, 0) (20, -15) with
+/// its 1 mm on the right of the travel, outside x = 0 and above y = 0.
+#[test]
+fn a_contour_flange_is_the_same_part_in_whatever_order_its_curves_are_picked() {
+    let made = |order: [&str; 3]| {
+        let mut s = Session::default();
+        run(&mut s, "sheet.manage_rules", json!({"name": "T", "thickness": "1 mm", "bend_radius": "1 mm", "k_factor": 0.44, "active": true}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Profile"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 10], [0, 0], [20, 0], [20, -15]], "ids": ["a", "b", "c"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sheet.flange", json!({"type": "contour", "sketch": "Profile", "curves": order, "distance": 30}));
+        let at = bbox(&mut s);
+        let at = [&at["min"][0], &at["min"][1], &at["max"][0], &at["max"][1]].map(|x| x.as_f64().unwrap());
+        (at, volume(&mut s))
+    };
+    let (_, drawn) = made(["a", "b", "c"]);
+    for order in [["a", "b", "c"], ["a", "c", "b"], ["b", "a", "c"], ["b", "c", "a"], ["c", "a", "b"], ["c", "b", "a"]] {
+        let (at, v) = made(order);
+        assert!(at.iter().zip([-1.0, -15.0, 20.0, 10.0]).all(|(x, want)| (x - want).abs() < 1e-6), "{order:?}: {at:?}");
+        assert!(rel(v, drawn) < 1e-9, "{order:?}: {v} vs {drawn}");
+    }
+}
+
+/// A contour flange 0.69.1 saved with its curves picked from the other end, so with its metal on
+/// the other side of the line, opens as the chain now runs and says it came out differently.
+#[test]
+fn a_contour_flange_saved_with_its_curves_picked_backwards_says_it_came_out_differently() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("pick-order.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-contour-pick-order-0.69.1.sc")).unwrap();
+    let mut s = Session::default();
+    let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!(opened.to_string().contains("came out differently"), "{opened}");
+}
+
 /// A path flange makes the flanges its path's lines draw, each line one flange as long as the
 /// line and each corner one bend: the same part as the edge flange with further bends, in one
 /// feature and one body.
