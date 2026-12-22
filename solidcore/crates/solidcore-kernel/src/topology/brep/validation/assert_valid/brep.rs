@@ -671,8 +671,11 @@ fn validate_and_update_body(
                         // pointer check then keeps the vertex only if its ball reaches no
                         // topology it does not bound (validity rule 7). A gap needing more is
                         // left over its vertex for the check to report.
+                        // The limit is on twice the gap itself, not on its rounding.
                         let grown = tol::zone_tol3d(k, cover);
-                        if grown < GROWTH_PAST_RATIO * tol::LARGE_SMALL_SIZE_RATIO * b.tolerance() {
+                        let needed = tol::zone_tol3d(k, 2.0 * gap);
+                        if needed < GROWTH_PAST_RATIO * tol::LARGE_SMALL_SIZE_RATIO * b.tolerance()
+                        {
                             tvertex::set_tolerance(b, v, grown, true, true)?;
                         }
                     }
