@@ -1,0 +1,1 @@
+offset: a round Move Face and Offset Face put back is judged by the ball beside its edge, as a fillet is, not by one between its faces' far extensions, which refused it (#36776)

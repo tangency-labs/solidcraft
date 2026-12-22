@@ -548,7 +548,7 @@ struct Section {
     /// `rdSetbackHere`: the distance from the edge to the first rail.
     setback: f64,
     /// The distance from the edge's point to the ball's centre (not the fork's): which of two
-    /// sections in the station's plane is the band's own ([`keeps_material_nearest`]).
+    /// sections in the station's plane is the band's own ([`keeps_nearest`]).
     reach: f64,
 }
 
@@ -602,11 +602,14 @@ fn section_points(
     Ok(Some((pnt, at)))
 }
 
-/// [`keeps`] judging material kept behind the section (`sm_KeepsMaterialBehind`), at a
+/// [`keeps`] judging material kept behind the section (`sm_KeepsMaterialBehind`), or the
+/// section not breaking through the part ([`section_breaks_through`]), at a
 /// section that is the band's own (not the fork's, T-4812). The solve from the edge's point
 /// can converge on another section in the station's plane, a ball touching the faces' far
 /// extensions well away from the edge, which lies wholly outside the part and so reads as a
-/// cut. So where the section found takes all of the part between its rails, the section is
+/// cut, or crosses the part's far faces and so reads as a break-through (a small round along
+/// the mitre of two larger ones, tangency-labs/solidcraft#36776). So where the section found
+/// fails its judge, the section is
 /// solved again from `near` (the neighbouring station's section, or this station's at the
 /// last radius tried), and of the two the one whose centre lies nearer the edge's point is
 /// judged: the band's own section is the one continued along the edge from its neighbours,
@@ -615,7 +618,7 @@ fn section_points(
 /// other is not nearer, so a real cut (the bridge over a slot, where every section near the
 /// edge lies outside the part) still cuts.
 #[allow(clippy::too_many_arguments)]
-fn keeps_material_nearest(
+fn keeps_nearest(
     k: &Kernel,
     target: &mut Brep,
     cache: &mut BandCutCache,
@@ -625,7 +628,7 @@ fn keeps_material_nearest(
     own: f64,
     t: f64,
     trial: f64,
-    crossings: &mut PlaneCrossings,
+    mut judge: Judge<'_>,
     near: &mut Option<TsectPnt>,
 ) -> Result<Section> {
     let previous = near.clone();
@@ -639,7 +642,7 @@ fn keeps_material_nearest(
         own,
         t,
         trial,
-        Judge::KeepsMaterial(&mut *crossings),
+        judge.again(),
         near,
         false,
     )?;
@@ -657,7 +660,7 @@ fn keeps_material_nearest(
         own,
         t,
         trial,
-        Judge::KeepsMaterial(crossings),
+        judge,
         &mut continued,
         true,
     )?;
@@ -758,6 +761,16 @@ enum Judge<'a> {
     KeepsMaterial(&'a mut PlaneCrossings),
     /// `section_breaks_through` false, with these faces.
     StaysInside(&'a ThroughFaces),
+}
+
+impl Judge<'_> {
+    /// The same judge, for one more section.
+    fn again(&mut self) -> Judge<'_> {
+        match self {
+            Self::KeepsMaterial(crossings) => Judge::KeepsMaterial(crossings),
+            Self::StaysInside(faces) => Judge::StaysInside(faces),
+        }
+    }
 }
 
 /// The faces `section_breaks_through` tells apart (WR-707, not the fork's).
@@ -2527,7 +2540,7 @@ pub(crate) fn band_sections(
             reaches.push(point.distance(centre));
             continue;
         }
-        let judged = keeps_material_nearest(
+        let judged = keeps_nearest(
             k,
             target,
             cache,
@@ -2537,7 +2550,7 @@ pub(crate) fn band_sections(
             own,
             t,
             0.0,
-            &mut crossings,
+            Judge::KeepsMaterial(&mut crossings),
             &mut near,
         )?;
         all_crossings.push(crossings);
@@ -2595,7 +2608,7 @@ const FOREIGN_REACH: f64 = 2.0;
 /// ball centre lies more than [`FOREIGN_REACH`] times as far from the edge's point as the
 /// centres of the nearest sections either side of it that keep material, is not the band's
 /// section there: it is a ball touching the faces' extensions far from the edge, another
-/// solution of the station's plane solve, which [`keeps_material_nearest`] could not leave by
+/// solution of the station's plane solve, which [`keeps_nearest`] could not leave by
 /// solving again from the neighbouring section. The band's section moves continuously along
 /// the edge (the ball rolls on both faces), so between stations 1/32 of the edge apart its
 /// centre's distance from the edge does not double past both neighbours; the station is left
@@ -2689,8 +2702,18 @@ pub(crate) fn band_cut_of(
             let (mut lo, mut hi, mut lo_setback) = (0.0_f64, radius, 0.0);
             let mut tr = 0.5 * radius;
             while tr > 1.0e-6 * radius {
-                let judged = keeps_material_nearest(
-                    k, target, cache, solver, curve, chord, own, t, tr, crossings, &mut at,
+                let judged = keeps_nearest(
+                    k,
+                    target,
+                    cache,
+                    solver,
+                    curve,
+                    chord,
+                    own,
+                    t,
+                    tr,
+                    Judge::KeepsMaterial(crossings),
+                    &mut at,
                 )?;
                 if judged.found && judged.keeps {
                     lo = tr;
@@ -2703,8 +2726,18 @@ pub(crate) fn band_cut_of(
             let mut i = 0;
             while i < BISECTIONS && lo > 0.0 {
                 let mid = 0.5 * (lo + hi);
-                let judged = keeps_material_nearest(
-                    k, target, cache, solver, curve, chord, own, t, mid, crossings, &mut at,
+                let judged = keeps_nearest(
+                    k,
+                    target,
+                    cache,
+                    solver,
+                    curve,
+                    chord,
+                    own,
+                    t,
+                    mid,
+                    Judge::KeepsMaterial(crossings),
+                    &mut at,
                 )?;
                 if judged.found && judged.keeps {
                     lo = mid;
@@ -2884,7 +2917,7 @@ pub(crate) fn band_breaks_through_the_part_cached(
         {
             section_breaks_through(k, target, cache, centre, [rail1, rail2], chord, &faces)?
         } else {
-            let judged = keeps(
+            let judged = keeps_nearest(
                 k,
                 target,
                 cache,
@@ -2896,7 +2929,6 @@ pub(crate) fn band_breaks_through_the_part_cached(
                 0.0,
                 Judge::StaysInside(&faces),
                 &mut near,
-                false,
             )?;
             judged.found && !judged.keeps
         };
@@ -2908,7 +2940,7 @@ pub(crate) fn band_breaks_through_the_part_cached(
         // cannot lower that least: its search is skipped
         if let Some(least) = out.filter(|c| c.radius > 0.0) {
             let mut probe = near.clone();
-            let s = keeps(
+            let s = keeps_nearest(
                 k,
                 target,
                 cache,
@@ -2920,7 +2952,6 @@ pub(crate) fn band_breaks_through_the_part_cached(
                 least.radius,
                 Judge::StaysInside(&faces),
                 &mut probe,
-                false,
             )?;
             if s.found && s.keeps {
                 continue;
@@ -2931,7 +2962,7 @@ pub(crate) fn band_breaks_through_the_part_cached(
         let (mut lo, mut hi, mut lo_setback) = (0.0_f64, own, 0.0);
         let mut tr = 0.5 * own;
         while tr > 1.0e-6 * own {
-            let s = keeps(
+            let s = keeps_nearest(
                 k,
                 target,
                 cache,
@@ -2943,7 +2974,6 @@ pub(crate) fn band_breaks_through_the_part_cached(
                 tr,
                 Judge::StaysInside(&faces),
                 &mut at,
-                false,
             )?;
             if s.found && s.keeps {
                 lo = tr;
@@ -2956,7 +2986,7 @@ pub(crate) fn band_breaks_through_the_part_cached(
         let mut i = 0;
         while i < BISECTIONS && lo > 0.0 {
             let mid = 0.5 * (lo + hi);
-            let s = keeps(
+            let s = keeps_nearest(
                 k,
                 target,
                 cache,
@@ -2968,7 +2998,6 @@ pub(crate) fn band_breaks_through_the_part_cached(
                 mid,
                 Judge::StaysInside(&faces),
                 &mut at,
-                false,
             )?;
             if s.found && s.keeps {
                 lo = mid;
