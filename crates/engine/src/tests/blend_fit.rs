@@ -1390,6 +1390,34 @@ fn a_reduced_strip_round_saved_by_0_69_0_says_it_came_out_differently() {
     assert!(round.error.is_none() && round.warning.is_none(), "rebuilt with nothing reduced: {:?}", round.warning);
 }
 
+/// Designs saved by the 0.69.0 release (#36478): a 20 cube's upright edge chamfered 3, the strip's
+/// two edges kept only where they do not face each other (one from z = 0 to 8, the other from 12
+/// to 20), both blended wider than half the strip. Each blend stops at its edge's ends: a chamfer
+/// `d` of a 135 degree edge takes `d^2 sin(135) / 2` a length, a round `r` `r^2 (tan(pi/8) -
+/// pi/8)`, off the 7703 of the notched part. The chamfered one then has the strip moved out by
+/// 0.2, whose saved volume is 0.69.0's own. They open and rebuild to the same shape.
+#[test]
+fn blends_of_strip_edges_apart_saved_by_0_69_0_rebuild_as_saved() {
+    let round = 7703.0 - 16.0 * 5.2 * 5.2 * ((PI / 8.0).det_tan() - PI / 8.0);
+    let chamfer = 7703.0 - 16.0 * 0.5 * 2.2 * 2.2 * 0.5_f64.sqrt();
+    for (file, saved, later) in
+        [("strip-edges-apart-chamfer-0.69.0.sc", 7680.9047272912785, true), ("strip-edges-apart-round-0.69.0.sc", round, false)]
+    {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
+        let mut opened = Session::default();
+        run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+        assert!((volume(&mut opened) - saved).abs() < 1e-6, "{file}: shown as saved: {}", volume(&mut opened));
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(!said.contains("differently"), "{file}: {said}");
+        assert!((volume(&mut opened) - saved).abs() < 1e-6, "{file}: rebuilt as saved: {}", volume(&mut opened));
+        assert!(opened.model.results.iter().all(|r| r.error.is_none()), "{file}");
+        if later {
+            run(&mut opened, "timeline.delete", json!({"feature": "Later"}));
+            assert!((volume(&mut opened) - chamfer).abs() < 1e-6, "{file}: without the move: {}", volume(&mut opened));
+        }
+    }
+}
+
 fn drafted_tray_fixture(name: &str) -> String {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(name).to_string_lossy().into_owned()
 }

@@ -709,24 +709,32 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   part as it was (`blend::run_out::plan_past_swallowed_edges`). Tests: `blend_room.rs`
   `a_short_edge_between_two_mitred_blends_is_swallowed_by_their_bands`, `blend_crossing.rs`
   `rounds_converging_onto_a_rounded_cap_build_past_the_cap_s_swallow`.
-  Two parallel edges of a flat strip blended so wide that their bands into the strip together
+  The two long edges of a flat strip blended so wide that their bands into the strip together
   reach past its width swallow it, where the faces beyond the strip make a convex corner past it
-  (`swallowed_strips`; between parallel faces, a box end's sides, the full round and the refusal past
-  it stay the executives'). Two rounds of one radius and nothing
-  else roll off the strip onto the faces beyond it: one round of the corner those faces' planes
-  make, as if the strip were not there, where its contact lines lie on them past the strip and
-  its ball stays clear of the strip (`onto_faces_beyond`). Otherwise (chamfers, rounds in a
-  chain) the blends meet each other in a crease along it, what their prisms take off together,
-  neither band ending on the strip. Test: `blend_room.rs`
-  `both_edges_of_a_strip_blended_wider_than_it_swallow_it`.
-  A convex blend refused where its bands swallow a small face bounded by picked edges (every
+  (between parallel faces, a box end's sides, the full round and the refusal past it stay the
+  executives'). This is tried only after every other construction has refused, and only for a
+  strip of four straight edges with nothing on it, both edges picked whole and nothing else picked,
+  ending on the same two flat faces, with no other edge within the blends' bands on the faces
+  beyond (`blend::run_out::plan_past_swallowed_strip`): a prism runs on along its edge's line, so a
+  notch, a boss or a hole there would be cut or left floating (#36478). Two rounds of one radius
+  roll off the strip onto the faces beyond it, one round of the corner those faces' planes make, as
+  if the strip were not there (`onto_faces_beyond`); two chamfers meet in a crease along it, what
+  their prisms take off together. What each prism takes is then its section's area times the
+  part's length at the section's centroid, and the result is used only where each cut is one piece
+  of that volume and the part keeps its number of solids and shells; otherwise the refusal stands.
+  Tests: `blend_room.rs` `both_edges_of_a_strip_blended_wider_than_it_swallow_it`,
+  `a_strip_with_something_beside_it_is_not_cut_through_that`,
+  `a_strip_with_something_on_it_is_still_refused`,
+  `a_strip_s_edges_that_do_not_face_each_other_are_blended_each_to_its_own_ends`.
+  A convex round refused where its bands swallow a small face bounded by picked edges (every
   vertex of the face ends a picked edge of it, two or more of its edges are picked, and its other
   edges are short, at most four sizes: a corner cut whose top and both uprights are rounded with
   the cube's top edges) is built as the blend of the part with that face taken out and its
   neighbours extended to meet (Delete Face's heal): the picked edges kept and the new edges
   between faces across picked edges of it are blended, and the result is taken only where it lies
   within the part as it was, so the heal's fill is all taken off again. Every face is the kernel's
-  own. (`blend::consume`, ops `blend::consume::blend_consuming_faces`.) Test: `blend_room.rs`
+  own. A chamfer cuts back from each picked edge, not from where the neighbours would meet, so its
+  refusal stands. (`blend::consume`, ops `blend::consume::blend_consuming_faces`.) Test: `blend_room.rs`
   `a_corner_of_rounds_swallows_a_small_cut_of_its_upright_edge`.
   Where the rounded edges meet G1 at a vertex of three edges and the side edge leaves the
   vertex along one of them (a chamfer's top edge running tangent into a cone's rim, the cone

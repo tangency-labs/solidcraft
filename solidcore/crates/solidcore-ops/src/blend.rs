@@ -4519,6 +4519,43 @@ fn blend_routes(
                 }
                 Ok(None) | Err(_) => {}
             }
+            // (not upstream) the two long edges of a narrow flat strip blended wider than it: the
+            // strip is swallowed, where what that takes off is known in closed form
+            // ([`blend_running_out`], tangency-labs/solidcraft#36478). Only here, so that a blend
+            // of the strip's edges that builds keeps its result
+            if in_turn == InTurn::No && corners == Corners::Filled && !any_swept(turn, edge_turns) {
+                let note = crate::session::note();
+                let code = crate::session::code_now();
+                match crate::attempts::run_opt("ops.blend.running_out_strip", || {
+                    blend_running_out(
+                        body,
+                        order,
+                        kind,
+                        edges,
+                        &each,
+                        options.contract,
+                        options.judge,
+                        RunOutPlan::PastSwallowedStrip,
+                    )
+                }) {
+                    Ok(Some(made)) => {
+                        return Ok(Blended {
+                            dropped: vec![false; edges.len()],
+                            holes: Vec::new(),
+                            made,
+                        });
+                    }
+                    Err(
+                        e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
+                    ) => {
+                        return Err(e);
+                    }
+                    Ok(None) | Err(_) => {
+                        crate::session::note_back(note);
+                        crate::session::code_back(code);
+                    }
+                }
+            }
             // (not upstream) a convex blend whose bands swallow a face with two or more of its
             // edges: the blend of the part with that face taken out and its neighbours extended
             // to meet, where that lies within the part ([`consume::blend_consuming_faces`])
@@ -8078,7 +8115,8 @@ fn blend_running_out(
     which: RunOutPlan,
 ) -> Result<Option<Vec<usize>>> {
     use solidcore::blend::run_out::{
-        plan, plan_past_narrow_ends, plan_past_narrow_side, plan_past_swallowed_edges, RunOutKind,
+        plan, plan_past_narrow_ends, plan_past_narrow_side, plan_past_swallowed_edges,
+        plan_past_swallowed_strip, RunOutKind,
     };
     let kind = match kind {
         Blend::Chamfer => RunOutKind::Chamfer,
@@ -8109,6 +8147,7 @@ fn blend_running_out(
         let planned = match which {
             RunOutPlan::PastNarrowEnds => plan_past_narrow_ends(k, b, &picked, kind, each)?,
             RunOutPlan::PastSwallowedEdges => plan_past_swallowed_edges(k, b, &picked, kind, each)?,
+            RunOutPlan::PastSwallowedStrip => plan_past_swallowed_strip(k, b, &picked, kind, each)?,
             RunOutPlan::Refused => plan(k, b, &picked, kind, each)?,
             RunOutPlan::PastNarrowSide { keep_edges } => {
                 plan_past_narrow_side(k, b, &picked, kind, each, keep_edges)?
@@ -8148,6 +8187,13 @@ fn blend_running_out(
             return Ok(None);
         };
         out = blended;
+    }
+    // a strip's cuts leave the part in as many pieces as it was, nothing on its own
+    if which == RunOutPlan::PastSwallowedStrip {
+        let was = before.map_or_else(|| body.copy(), Ok)?;
+        if solids_and_shells(&was)? != solids_and_shells(&out)? {
+            return Ok(None);
+        }
     }
     // the faces holding the middle of each blend's face, the contract on them and on the
     // result, then the faces' indices in the result as it is finished
@@ -8203,6 +8249,9 @@ enum RunOutPlan {
     /// Before the executives: a convex chain whose mitred bands swallow one of its edges
     /// ([`solidcore::blend::run_out::plan_past_swallowed_edges`]).
     PastSwallowedEdges,
+    /// After the executives refused: the two long edges of a narrow flat strip their blends
+    /// swallow ([`solidcore::blend::run_out::plan_past_swallowed_strip`]).
+    PastSwallowedStrip,
     /// After the executives refused: edges ending on a narrow curved face
     /// ([`solidcore::blend::run_out::plan`]).
     Refused,
@@ -8353,6 +8402,15 @@ fn cut_running_out(
     cut_pieces_of(out, out, prism, p)
 }
 
+/// How many solids `body` is of, and how many shells bound them.
+///
+/// # Errors
+/// The kernel's errors from the record.
+fn solids_and_shells(body: &Body) -> Result<(usize, usize)> {
+    let (record, _) = body.to_record()?;
+    Ok((record.material_regions().len(), record.shells.len()))
+}
+
 /// `out` less the pieces of `of`'s material within `prism` that hold the run-out `p`'s inside
 /// point: [`cut_running_out`] with the pieces found in `of`, for a chain cut together
 /// ([`solidcore::blend::run_out::RunOut::cut_together`]: `of` is the part before any of the
@@ -8375,6 +8433,16 @@ fn cut_pieces_of(
     let pieces = blend_pieces(&within, p)?;
     if pieces.is_empty() {
         return Ok(None);
+    }
+    // a cut known in closed form takes one piece, of that volume: one that runs on past the
+    // edge's ends or is hollow is not the blend's
+    if p.takes.is_some() {
+        let [piece] = pieces.as_slice() else {
+            return Ok(None);
+        };
+        if !p.is_what_it_takes(piece.volume(1e-10)?) {
+            return Ok(None);
+        }
     }
     let mut result = out.copy()?;
     for piece in pieces {

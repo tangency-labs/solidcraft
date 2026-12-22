@@ -1,0 +1,1 @@
+blend: both edges of a narrow flat strip blended wider than it swallow it only after every other construction has refused, and only where nothing stands on or beside the strip and the cut has its closed-form volume; edges of a strip that do not face each other blend to their own ends as in 0.69.0, and the rest are refused as there

@@ -25,6 +25,10 @@ pub struct Consume {
     pub swallowed: Vec<FaceId>,
     /// The faces across picked edges of those: their new edges are blended.
     pub beyond: Vec<FaceId>,
+    /// Those of `beyond` across a picked edge that no other picked edge runs on from, on that face,
+    /// at both its ends: such a pick is answered only by a new edge of the face. One that others
+    /// run on from (the top of a corner cut between two picked rims) is answered by their meeting.
+    pub answer: Vec<FaceId>,
     /// A point on each picked edge not on a swallowed face, its middle: found again on the part
     /// with the faces taken out.
     pub kept: Vec<Point3>,
@@ -63,11 +67,17 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Op
         return Ok(None);
     }
     let mut beyond = BTreeSet::new();
+    let mut answer = BTreeSet::new();
     let mut kept = Vec::new();
     for &e in picked {
         let faces = edge::faces(b, e, None)?;
         if faces.iter().any(|f| swallowed.contains(f)) {
-            beyond.extend(faces.into_iter().filter(|f| !swallowed.contains(f)));
+            for f in faces.into_iter().filter(|f| !swallowed.contains(f)) {
+                beyond.insert(f);
+                if !runs_on(b, e, f, picked, &swallowed)? {
+                    answer.insert(f);
+                }
+            }
             continue;
         }
         let Some(curve) = edge::curve(b, e)? else {
@@ -85,10 +95,39 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Op
     Ok(Some(Consume {
         swallowed: swallowed.into_iter().collect(),
         beyond: beyond.into_iter().collect(),
+        answer: answer.into_iter().collect(),
         kept,
         tolerance: (part * 1e-9).max(1e-9),
         outside: part * part * part * 1e-12,
     }))
+}
+
+/// Whether at each end of `e` another of `picked`, on no swallowed face, bounds `face` too.
+fn runs_on(
+    b: &mut Brep,
+    e: EdgeId,
+    face: FaceId,
+    picked: &[EdgeId],
+    swallowed: &BTreeSet<FaceId>,
+) -> Result<bool> {
+    let ends = [edge::start_vertex(b, e)?, edge::end_vertex(b, e)?];
+    for v in ends {
+        let Some(v) = v else {
+            return Ok(false);
+        };
+        let mut on = false;
+        for x in vertex::edges(b, v, None)? {
+            if x == e || !picked.contains(&x) {
+                continue;
+            }
+            let faces = edge::faces(b, x, None)?;
+            on |= faces.contains(&face) && !faces.iter().any(|f| swallowed.contains(f));
+        }
+        if !on {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// How long, in blend sizes, an edge of a swallowed face that is not picked may be ([`plan`]):
