@@ -1614,6 +1614,150 @@ pub fn profile_sides(ss: &crate::SolvedSketch, index: usize) -> Vec<crate::Sided
     crate::picked_sides(ss, &[index], std::slice::from_ref(&profile.outer_curves), &[false]).pop().unwrap_or_default()
 }
 
+fn linked_profile(ss: &crate::SolvedSketch, boundary: &[String], sides: &[crate::SidedCurve]) -> Result<usize> {
+    let mut matches = ss.profiles.iter().enumerate().filter(|(index, profile)| {
+        let mut ids: Vec<_> = profile.outer_curves.iter().chain(profile.hole_curves.iter().flatten()).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids.into_iter().eq(boundary) && (sides.is_empty() || profile_sides(ss, *index) == sides)
+    });
+    let (index, _) = matches.next().ok_or_else(|| lost(&format!("profile of {}", ss.name)))?;
+    if matches.next().is_some() {
+        return Err(DocError::Invalid(format!("several profiles of {} have those boundary curves", ss.name)));
+    }
+    Ok(index)
+}
+
+/// A closed Project To Surface outline provides the two existing Extrude inputs. Keeping the
+/// original profile and the face as references lets edits rebuild both ends of a curved boss.
+pub struct ProjectedProfile {
+    pub sketch: u64,
+    pub index: usize,
+    pub body: String,
+    pub face: usize,
+    pub point: Vec3,
+}
+
+/// Only infer a profile when all the exact wires agree about the source and face. In particular,
+/// clipping can leave the right curve ids but an open boundary, and a wire can be on the other
+/// side of a cylinder from the point originally used to select the face.
+pub fn projected_profile(st: &ModelState, receiver: u64, picks: &[&str]) -> Option<ProjectedProfile> {
+    let dst = st.sketch(receiver)?;
+    if picks.len() > 500 || (picks.is_empty() && !dst.profiles.is_empty()) {
+        return None;
+    }
+    let mut origin = None;
+    let mut curves = std::collections::BTreeSet::new();
+    let mut region = None;
+    let mut ends = Vec::new();
+    let mut start = None;
+    for wire in &dst.sketch.wires {
+        if !picks.is_empty() && !picks.contains(&wire.id.as_str()) {
+            continue;
+        }
+        let link = dst.sketch.link(wire.link.as_deref()?)?;
+        if link.lost || link.frozen || link.placement.is_some() || !link.sketch_placements.is_empty() || ends.len() >= 1000 {
+            return None;
+        }
+        let key = match &link.source {
+            LinkSource::OnSurface { sketch, curve, body, at, direction, .. } => {
+                curves.insert(curve.as_str());
+                (*sketch, body, *at, *direction)
+            }
+            LinkSource::ProfileOnSurface { sketch, boundary, sides, body, at, direction } => {
+                let index = linked_profile(st.sketch(*sketch)?, boundary, sides).ok()?;
+                if region.replace(index).is_some_and(|prior| prior != index) {
+                    return None;
+                }
+                (*sketch, body, *at, *direction)
+            }
+            _ => return None,
+        };
+        if origin.replace(key).is_some_and(|prior| prior != key) {
+            return None;
+        }
+        let first = wire.exact.first()?;
+        let last = wire.exact.last()?;
+        let point = |piece: &WireCurve, t| solidcraft_kernel::curves::curve_point(&piece.curve, t).map(Vec3::from);
+        ends.push(point(first, first.interval[0])?);
+        ends.push(point(last, last.interval[1])?);
+        if start.is_none() {
+            start = point(first, (first.interval[0] + first.interval[1]) * 0.5);
+        }
+    }
+    if !picks.is_empty() && ends.len() / 2 != picks.len() {
+        return None;
+    }
+    let (sketch, body, at, direction) = origin?;
+    let src = st.sketch(sketch)?;
+    if direction == SurfaceDirection::Sketch {
+        let n = src.plane.normal();
+        let same = |v: Vec3| solidcraft_kernel::points::points_meet(v.into(), dst.plane.normal().into(), 1e-10).unwrap_or(false);
+        if !same(n) && !same(-n) {
+            return None;
+        }
+    }
+    let index = match region {
+        Some(i) if curves.is_empty() => i,
+        Some(_) => return None,
+        None => {
+            let mut matching = src.profiles.iter().enumerate().filter(|(_, profile)| {
+                let Some((outer, holes)) = profile.whole_curve_boundaries() else { return false };
+                let ids = outer.iter().chain(holes.iter().flatten()).map(String::as_str).collect::<std::collections::BTreeSet<_>>();
+                ids == curves
+            });
+            let (i, _) = matching.next()?;
+            if matching.next().is_some() {
+                return None;
+            }
+            i
+        }
+    };
+    let point = start?;
+    let (bi, face) = crate::eval::object_face_at_level(st, None, point, &src.plane)?;
+    let target = st.bodies.get(bi)?;
+    if target.name != *body
+        || target.body.face_within(at, crate::pick_reach(target)).ok()?? != face
+        || !matches!(
+            crate::kernel::face_surface(&target.body, face),
+            Some(crate::kernel::FaceSurface::Plane { .. } | crate::kernel::FaceSurface::Cylinder { .. })
+        )
+    {
+        return None;
+    }
+    // Walk the pairs of exact endpoints. A clipped loop, a branch, or a missing hole
+    // must not turn into a larger extrusion of the unclipped source.
+    let tol = target.body.size() * 1e-6;
+    let mut unvisited = (0..ends.len()).step_by(2).collect::<std::collections::BTreeSet<_>>();
+    let mut loops = 0;
+    while let Some(first) = unvisited.pop_first() {
+        loops += 1;
+        let mut end = first + 1;
+        loop {
+            let at = *ends.get(end)?;
+            let mut mates = ends
+                .iter()
+                .enumerate()
+                .filter(|(i, p)| *i != end && solidcraft_kernel::points::points_meet(at.into(), (**p).into(), tol).unwrap_or(false));
+            let (next, _) = mates.next()?;
+            if mates.next().is_some() {
+                return None;
+            }
+            if next == first {
+                break;
+            }
+            if !unvisited.remove(&(next & !1)) {
+                return None;
+            }
+            end = next ^ 1;
+        }
+    }
+    if loops != 1 + src.profiles.get(index)?.region.holes.len() {
+        return None;
+    }
+    Some(ProjectedProfile { sketch, index, body: body.clone(), face, point })
+}
+
 /// A surface projection reads a sketch's exact spans or a model edge on its own interval.
 /// Projecting a region cut out by crossings uses just those spans inside its boundary.
 enum SurfaceInput<'a> {
@@ -1632,16 +1776,8 @@ impl<'a> SurfaceInput<'a> {
             }
             LinkSource::ProfileOnSurface { sketch, boundary, sides, direction, .. } => {
                 let ss = st.sketch(*sketch).ok_or_else(|| lost(&format!("sketch {sketch}")))?;
-                let mut matches = ss.profiles.iter().enumerate().filter(|(index, profile)| {
-                    let mut ids: Vec<_> = profile.outer_curves.iter().chain(profile.hole_curves.iter().flatten()).collect();
-                    ids.sort_unstable();
-                    ids.dedup();
-                    ids.into_iter().eq(boundary) && (sides.is_empty() || profile_sides(ss, *index) == *sides)
-                });
-                let (_, profile) = matches.next().ok_or_else(|| lost(&format!("profile of {}", ss.name)))?;
-                if matches.next().is_some() {
-                    return Err(DocError::Invalid(format!("several profiles of {} have those boundary curves", ss.name)));
-                }
+                let index = linked_profile(ss, boundary, sides)?;
+                let profile = ss.profiles.get(index).ok_or_else(|| lost("the source profile"))?;
                 let region = &profile.region;
                 // The projection accepts up to 4096 spans. One more lets it report a larger input.
                 let segs = std::iter::once(&region.outer).chain(&region.holes).flat_map(|lp| lp.segs.iter()).take(4097).copied().collect();

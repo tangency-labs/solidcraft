@@ -356,6 +356,17 @@ Model edges and face boundaries always use the receiving sketch's normal. Each f
 trims its own piece. The tool lists sources that miss every face. If all miss, it keeps
 the sketch unchanged.
 
+To start a boss on a cylinder, project a closed profile along **Source sketch** onto
+one cylindrical face. Finish the receiving sketch, select it in the Browser, and start
+**Extrude**. The original profile and **From Object** face are filled in for you.
+Use **One Side** and **Distance** with no taper. Both ends follow the cylinder.
+The same shortcut works on a plane. It needs one complete profile in the root component.
+A clipped arc alone cannot define a solid.
+
+A spatial curve can also be the path for **Pipe**, even on a sphere. For a tool that
+needs a flat profile, open a sketch on the plane you want, choose **Project** with
+**Projection Link** on and select the projected wire. Finish that sketch and use its profile.
+
 For example, to project a finished sketch named `Path` across two adjoining plates,
 run the following command while editing the receiving sketch.
 

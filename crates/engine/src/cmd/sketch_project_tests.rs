@@ -8522,6 +8522,8 @@ fn project_to_surface_selects_a_profile_with_its_hole_or_a_whole_sketch() {
     let cmd = "sketch.project_to_surface";
     let profile = run(&mut s, cmd, json!({"sources":[{"sketch":src,"profile":annulus}],"body":"Plate","face":[4,6,5]}));
     assert_eq!(profile["links"].as_array().unwrap().len(), 2, "{profile}");
+    let projected = solidcraft_doc::project::projected_profile(&s.model.state(), s.active_sketch.unwrap(), &[]).unwrap();
+    assert_eq!((projected.sketch, projected.index), (src, annulus));
     run(&mut s, "edit.undo", json!({}));
     let all = run(&mut s, cmd, json!({"sources":[{"sketch":src}],"body":"Plate","face":[4,6,5]}));
     assert_eq!(all["links"].as_array().unwrap().len(), 3, "{all}");
@@ -8535,6 +8537,70 @@ fn project_to_surface_selects_a_profile_with_its_hole_or_a_whole_sketch() {
         assert!(s.execute(cmd, &params).is_err(), "{params}");
         assert_eq!(s.doc.to_json(), before);
     }
+}
+
+#[test]
+fn project_to_surface_extrudes_a_closed_profile_from_the_cylinder_and_reopens() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius":20,"height":40,"body_name":"Drum"}));
+    let src = run(&mut s, "sketch.create", json!({"plane":"XZ","offset":35}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.circle.center", json!({"center":[0,-20],"radius":3}));
+    run(&mut s, "sketch.finish", json!({}));
+    let dst = run(&mut s, "sketch.create", json!({"plane":"XZ","offset":38}))["sketch"].as_u64().unwrap();
+    let result = run(&mut s, "sketch.project_to_surface", json!({"sources":[{"sketch":src,"profile":0}],"faces":[{"body":"Drum","face":[0,20,20]}]}));
+    let wire = result["links"][0]["wires"][0].as_str().unwrap();
+    let picked = solidcraft_doc::project::projected_profile(&s.model.state(), dst, &[wire]).unwrap();
+    assert_eq!((picked.sketch, picked.index), (src, 0));
+    run(&mut s, "sketch.finish", json!({}));
+    let made = run(&mut s, "solid.extrude", json!({"sketch":dst,"distance":3,"operation":"new","body_name":"Boss"}));
+    assert!(made["warning"].is_null(), "{made}");
+    let check = |s: &mut Session| {
+        let measured = run(s, "inspect.measure", json!({}));
+        let boss = measured["bodies"].as_array().unwrap().iter().find(|b| b["name"] == "Boss").unwrap();
+        assert_eq!(boss["closed"], true);
+        // Both caps follow the drum. A level start would leave two planar caps, at the same volume.
+        assert_eq!(boss["face_types"]["cylinder"], 3, "{boss}");
+        assert!((boss["volume_mm3"].as_f64().unwrap() - 27.0 * std::f64::consts::PI).abs() < 1e-3, "{boss}");
+    };
+    check(&mut s);
+    check(&mut Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()));
+}
+
+#[test]
+fn project_to_surface_on_a_sphere_can_drive_a_linked_planar_extrusion() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius":20,"body_name":"Ball"}));
+    let src = run(&mut s, "sketch.create", json!({"plane":"XY","offset":28}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.circle.center", json!({"center":[5,-3],"radius":8}));
+    run(&mut s, "sketch.finish", json!({}));
+    let dst = run(&mut s, "sketch.create", json!({"plane":"XY","offset":32}))["sketch"].as_u64().unwrap();
+    let result = run(&mut s, "sketch.project_to_surface", json!({"sources":[{"sketch":src,"profile":0}],"body":"Ball","face":[0,0,20]}));
+    let wire = result["links"][0]["wires"][0].as_str().unwrap();
+    run(&mut s, "sketch.finish", json!({}));
+    // Extrude does not yet support a spherical start. Make the plane an explicit choice.
+    assert!(solidcraft_doc::project::projected_profile(&s.model.state(), dst, &[]).is_none());
+    let flat = run(&mut s, "sketch.create", json!({"plane":"XY","offset":23}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project", json!({"refs":[{"sketch":dst,"curve":wire}],"projection_link":true,"construction":false}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch":flat,"distance":2,"operation":"new","body_name":"Cap"}));
+    let volume = solidcraft_kernel::measure(&s.model.state().body("Cap").unwrap().body).unwrap().volume;
+    assert!((volume - 128.0 * std::f64::consts::PI).abs() < 0.05, "{volume}");
+}
+
+#[test]
+fn project_to_surface_does_not_extrude_a_clipped_profile_as_a_full_circle() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":3,"body_name":"Plate"}));
+    let src = run(&mut s, "sketch.create", json!({"plane":"XY","offset":6}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.circle.center", json!({"center":[9,5],"radius":3}));
+    run(&mut s, "sketch.finish", json!({}));
+    let dst = run(&mut s, "sketch.create", json!({"plane":"XY","offset":9}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.project_to_surface", json!({"sources":[{"sketch":src,"profile":0}],"body":"Plate","face":[4,4,3]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert!(!s.model.state().sketch(dst).unwrap().sketch.wires.is_empty());
+    assert!(solidcraft_doc::project::projected_profile(&s.model.state(), dst, &[]).is_none());
+    assert!(s.execute("solid.extrude", &json!({"sketch":dst,"distance":2,"operation":"new"})).is_err());
+    assert_eq!(s.model.state().bodies.len(), 1);
 }
 
 #[test]

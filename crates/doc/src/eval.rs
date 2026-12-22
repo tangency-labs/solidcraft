@@ -32866,7 +32866,7 @@ fn object_face(st: &ModelState, name: Option<&str>, p: Vec3, normal: Option<Vec3
 /// square to the extrude direction that lies at another level than the point: then the point is
 /// on a plane of its own (a construction plane near a face, within the pick tolerance of it), and
 /// its level, not the face's, is where the extent starts or ends.
-fn object_face_at_level(st: &ModelState, name: Option<&str>, p: Vec3, plane: &Plane) -> Option<(usize, usize)> {
+pub(crate) fn object_face_at_level(st: &ModelState, name: Option<&str>, p: Vec3, plane: &Plane) -> Option<(usize, usize)> {
     let face = object_face(st, name, p, Some(plane.normal()))?;
     match square_face_level(st, face, plane) {
         // At the face's own tolerance: the one the kernel takes a point for on that face.
