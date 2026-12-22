@@ -931,7 +931,7 @@ fn drive_with_contact_within(
                     }
                     // At rest only where the pairs the bracket closes on are: narrowing can find others
                     // there than the ones first found at rest, still some way off.
-                    let rest = rest_at == Some(lo) && cache.at_rest(&at, &hits)?;
+                    let rest = rest_at == Some(lo) && cache.at_rest(&at, &cache.frames(s)?, &hits)?;
                     bracket = Some((lo, b, hits, rest));
                     break;
                 }
@@ -1005,7 +1005,7 @@ fn drive_with_contact_within(
                     // Pairs already at rest at `lo`, as on a held contact: the even spacing's next position is
                     // narrowed to first. Where it is clear, the part runs on along what it rests on, as it does
                     // with every position checked.
-                    if bad.is_none() && cache.at_rest(&at, &hits)? {
+                    if bad.is_none() && cache.at_rest(&at, &frames, &hits)? {
                         rest_at = Some(lo);
                     }
                     bad = Some((hi, hits));
@@ -2637,7 +2637,19 @@ fn explode_show(s: &mut Session, p: &Value) -> Result<Value> {
 /// Whether the pending moves are an exploded view shown (`explode.show`), which places the
 /// occurrences only while it is shown: not a move to capture or save (#9736).
 pub(crate) fn shows_exploded_view(s: &Session) -> bool {
-    s.doc.assembly.exploded.iter().any(|v| exploded_at(&explode_moves(s, v), 1.0) == s.pending_moves)
+    pending_exploded_view(s).is_some()
+}
+
+/// The exploded view the pending moves show ([`shows_exploded_view`]).
+fn pending_exploded_view(s: &Session) -> Option<&solidcraft_doc::motion::ExplodedView> {
+    s.doc.assembly.exploded.iter().find(|v| exploded_at(&explode_moves(s, v), 1.0) == s.pending_moves)
+}
+
+/// The exploded view that places occurrence `id` where it is shown, to name it: the one shown
+/// whole, else one whose placement of `id` is the pending one (another occurrence moved since).
+pub(crate) fn exploded_view_placing(s: &Session, id: u64) -> Option<&solidcraft_doc::motion::ExplodedView> {
+    let pending = s.pending_moves.get(&id)?;
+    pending_exploded_view(s).or_else(|| s.doc.assembly.exploded.iter().find(|v| exploded_at(&explode_moves(s, v), 1.0).get(&id) == Some(pending)))
 }
 
 /// What exploded view `v` moves: (occurrence, its placement, the translation the view adds). Moves

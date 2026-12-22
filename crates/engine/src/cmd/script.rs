@@ -38,9 +38,9 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<ExportScriptResult>)
         .params(
         "path?: write the script to this file → script: {commands: [...]} that rebuilds the design (solidcraft-cli eval/run), \
-         steps, path (as given), absolute_path (with path: the file written as an absolute path, left out when it can't be worked out), bytes (with path: the size of the file written), omitted: what the script leaves out (appearances, folders, views, configurations a replay cannot rebuild, print-face assignments). \
+         steps, path (as given), absolute_path (with path: the file written as an absolute path, left out when it can't be worked out), bytes (with path: the size of the file written), omitted: what the script leaves out (appearances, folders, views, configurations a replay cannot rebuild, print-face assignments, cable routes). \
          Components, their placements and joints are exported. Refused as not supported yet: nested components or a nested \
-         occurrence path; bodies moved between components; a model parameter outside a sketch dimension; a timeline reordered \
+         occurrence path; bodies moved between components; a Cable body; a model parameter outside a sketch dimension; a timeline reordered \
          relative to creation order in a design with components or placements; an occurrence the replay would name differently; \
          a component whose first placement is missing or another's; a joint made as an assembly constraint; a joint whose snap \
          the export cannot express; a motion link on a joint the design does not keep; a gear, rack-and-pinion, screw or cam \
@@ -462,6 +462,10 @@ fn timeline_steps(
     required_ns: &BTreeSet<u64>,
     allow_aliases: bool,
 ) -> Result<(Vec<Value>, Vec<String>)> {
+    // No step makes a saved route, so a Cable body would replay with no route to follow.
+    if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::CableBody { .. })) {
+        return Err(not_supported("a Cable body (route.body)"));
+    }
     let mut omitted = Vec::new();
     for (empty, what) in [
         (doc.appearances.is_empty(), "appearances (colours of bodies and faces)"),
@@ -471,6 +475,7 @@ fn timeline_steps(
         (doc.named_views.is_empty(), "named views"),
         (doc.home_view.is_none(), "the Home view"),
         (doc.saved_sections.is_empty(), "saved section analyses"),
+        (doc.cable_routes.is_empty(), "cable routes (route.create)"),
         (doc.browser_groups.is_empty() && doc.browser_order.is_empty(), "Browser folders and order"),
         (doc.timeline_groups.is_empty(), "timeline folders"),
         (!doc.user_parameter_groups.groups().iter().any(|g| !required_ns.contains(&g.id)), "user parameter groups"),

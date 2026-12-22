@@ -653,7 +653,11 @@ fn on_one_surface(x: &Body) -> bool {
     let region = x.outline_bounds();
     let first = (crate::face_surface_kind(x, 0), x.face_exact(0));
     (1..x.face_count()).all(|k| match (&first, crate::face_surface_kind(x, k)) {
-        ((crate::FaceSurfaceKind::Analytic(s0), _), crate::FaceSurfaceKind::Analytic(sk)) => crate::same_surface(s0, &sk, tol, &region),
+        // A lemon (a turned barrel's side, #34092) is compared by its exact surface, as it was
+        // before it was read as a torus.
+        ((crate::FaceSurfaceKind::Analytic(s0), _), crate::FaceSurfaceKind::Analytic(sk)) if !s0.is_lemon() && !sk.is_lemon() => {
+            crate::same_surface(s0, &sk, tol, &region)
+        }
         ((_, Some(e0)), _) => x.face_exact(k).is_some_and(|ek| crate::same_exact_surface(e0, &ek, tol)),
         _ => false,
     })
@@ -846,6 +850,16 @@ fn reach(x: &Body, m: &Meet, other: &Body, one: bool, sheet: &Body, name: &str) 
         Ok(crate::distance::point_closest(p, sheet, crate::distance::Members::Faces(&faces))?.ok_or_else(unmeasured)?.distance)
     })?;
     crate::extend_surface(x, &edges, &natural(ExtendLimit::UpToBody(sheet))).map(Some).map_err(named)
+}
+
+/// Surface `x` extended up to the one-face sheet `face`, as [`mutual_trim`] extends it, where it
+/// stops short of that face's surface; `None` where it meets it as it is.
+pub(crate) fn extended_to_face(x: &Body, face: &Body) -> Result<Option<Body>> {
+    let m = match face_meet(x, &SplitTool::Face { body: face, face: 0 }, false)? {
+        FaceMeet::Short => Meet::Short,
+        FaceMeet::Split(_) | FaceMeet::Ends => return Ok(None),
+    };
+    reach(x, &m, face, true, face, "first")
 }
 
 /// A natural extension of the edges picked, with their neighbours, up to `limit`.

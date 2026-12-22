@@ -470,6 +470,19 @@ answering `step_mode: true` in its `mcp.options` reply. Off by default.
 solidcraft-cli mcp --step-mode
 ```
 
+### Conjure mode
+
+Call `conjure_mode {}` from any standard MCP session (or start with `--conjure`) to switch the session in memory into a closed visual + numeric agent loop built on SolidCraft's exact B-rep kernel, headless renderer, checkpoints, and step deltas. Calling `conjure_mode {}` replaces the active MCP toolset in memory and emits `notifications/tools/list_changed` and `notifications/prompts/list_changed` so the client drops the previous MCP tool list and loads Conjure mode:
+
+- **Automatic delta + screenshot on every mutation:** `call_command`, `execute`, `batch`, `set_parameter`, `undo`, `redo`, `open`, and `restore_checkpoint` automatically return kernel measurements (`delta` or `measurements`) and an isometric model render PNG (`source: "model"`, `grid: false`, `axes: true`). Pass `screenshot: false` on a call, call `conjure_mode {"text_only": true}`, or start with `--conjure --conjure-text-only`, to skip automatic images while keeping deltas, rollback, and Conjure tools.
+- **Automatic rollback + corrective hints:** if a mutating call or batch leaves a solid open/unmeasurable or introduces a newly failing feature, Conjure mode restores the pre-call checkpoint automatically and returns `rolled_back: true`, `failure_type`, `suggestion`, `current_measurements`, and a screenshot of the unchanged model. Silent no-op cuts/modifications that change zero bodies emit a `conjure_warning`.
+- **Focused Conjure toolset (`tools/list`):** exposes `find_commands`, `call_command`, `batch`, `inspect_design`, `measure`, `body_topology`, `screenshot`, `capture_views`, `cross_section`, `compare_picture`, `finalize_part`, `conjure_mode`, `pending`, `undo`, `redo`, `checkpoint`, `restore_checkpoint`, `open`, and `skill_reference` (plus `solidcraft-conjure` in `skill_reference`, and `conjure-part` / `conjure-edit` in `prompts/list`).
+
+```sh
+solidcraft-cli mcp --headless --conjure
+solidcraft-cli mcp --headless --conjure --conjure-text-only
+```
+
 `--step-log FILE` (or `SOLIDCRAFT_MCP_STEP_LOG=FILE`) appends one JSON line to `FILE` for every
 step that gets a `delta`, and for a step refused while a delta was asked for: what the step was
 and what it did, ready to train or evaluate a model on. Nothing leaves the machine.
@@ -880,7 +893,7 @@ rollback still goes as one request and gets no per-step delta, which `delta_note
 | `skill_reference` | `skill`, `file?` (default `reference.md`, or `SKILL.md` if absent) | Read a bundled skill document. Skills: `solidcraft-modeling`, `solidcraft-sheetmetal`, `solidcraft-mechanisms`, `solidcraft-editing`, `solidcraft-checking`, `solidcraft-reporting`. |
 | `running` | - | What the app is running or has queued, for every client (`control.running`, see [control-protocol.md](control-protocol.md#limits)): each request's connection and id, method, command id or a batch's step count, `running_s` and `queued`, never its parameters. Answers at once while the app is busy, also while another call from this client, such as a long `batch`, is still waiting for its reply: bridged, it is then asked on a connection of its own (its `self` marks no request) and its reply comes before that call's. Ask it when a call timed out before sending a change again. Headless, there is no app to ask: while a call from this client is still being handled it answers at once from what the server has read, each of this client's requests not yet answered with its `id`, `method` (and `tool` for a `tools/call`), `running_s` (since the server read it), `queued` and `self: true`; otherwise `{"running": []}`. |
 | `new_design` | `name?`, `new_tab?` | Start an empty design. With `new_tab: true` in the desktop app it opens in a tab of its own and becomes the active design, and the design that was open stays open; the reply names it (`document_id`). This client's later calls that name no `document` act on that design, even when another client or the person shows another tab, until the client turns to another tab ([several clients](#desktop-app-management)); without `new_tab`, every later call acts on the active design. `execute` `document.list` lists the open designs and which is active, and `execute` `document.activate {document_id}` shows one ([design tabs](control-protocol.md#design-tabs-and-the-active-design)). When `document.list` says `start_page: true`, the File / Start page covers the design: `document.activate` with the active design's id brings it into view before you tell the user it is on screen. |
-| `cancel` | — | Bridged: cancel this server's request that was still running in the app when its call returned (`control.cancel`, see [Cancelling a request](#cancelling-a-request)). Headless: an error, as nothing is ever left running. Not a `batch` step. |
+| `cancel` | `connection?`, `id?` | Bridged: cancel this server's request that was still running in the app when its call returned (`control.cancel`, see [Cancelling a request](#cancelling-a-request)). With `connection` (and `id`) from `running`, cancel that request of another client of the same app instead. Headless: an error, as nothing is ever left running. Not a `batch` step. |
 | `open` | `path`, `new_tab?`, `up?`, `names?`, `geometry?`, and for a KiCad board `thickness?`, `components?`, `copper?`, `silkscreen?`, `holes?`, `color?`, `representation?` | Open a `.sc` design (or a `.solidcraft` one from an earlier release), a STEP file (`.step`/`.stp`) as a new design holding its bodies (an Import base feature), a 3MF/STL file as mesh bodies, or a KiCad board (`.kicad_pcb`, or the project's `.kicad_pro`) with its copper, silkscreen and component models; the KiCad options are `doc.open`'s own, the same as `execute` with `doc.open` takes, and the reply's `warnings` name each component model that could not be read, and why. With `new_tab: true` in the desktop app the file opens in a tab of its own and the design that was open stays open. Unlike `new_design`, its reply does not name the design: `execute` `document.revision` gives the id of the design that is active, `document.list` shows which design is active (a person busy in a dialog or tool at the window gets the new tab behind the active one), and `execute` `document.activate {document_id}` shows it before you edit (and makes it this client's own tab, see [several clients](#desktop-app-management)). |
 | `save` | `path?`, `format?` (container, json), `cache?` (default true), `overwrite?` (default false), `also_export?` (stl, 3mf, step) | Save the design (to its current file without `path`). `cache` keeps the evaluated model in the file so the design opens without rebuilding (default true; plain JSON has no room for it; `cache: false` omits it from a container). For `cache_level`, `compression`, `linked_bodies` and `preview`, use `execute` `file.save`. A save over a design file that another program or computer changed since it was opened or saved is refused; `overwrite: true` replaces it. `also_export` also exports the design beside its file with the same name (`part.sc`: `part.stl`, `part.3mf`, `part.step`), replacing files already there; the reply's `also_exported` lists each and any error, which does not fail the save. Left out, the save follows the design's own choice (Design Properties, or `document.metadata.set` with `also_export`). |
 
@@ -975,7 +988,7 @@ volume, mass and body count; check `ok` and `diagnostics` before applying any ca
 ```
 
 Apply the selected values separately with `parameters.change {changes}` if you intend to
-edit the design. Use `describe_command` for the input and output schemas.
+edit the design. Use `describe_command` (with `schemas: true` for the full input and output schemas).
 
 ### Body labels in screenshots
 
@@ -1148,8 +1161,14 @@ other calls do, on the connection it was sent on (`control.cancel`,
 - already finished: `cancelled: null` with its reply.
 
 Once it is removed, stopped or finished, later calls no longer wait for it and `pending` says
-`pending: null`. With nothing running, `cancel` says `nothing to cancel`. Only this server's own request can be
-cancelled; another client's requests are out of its reach.
+`pending: null`. With nothing running, `cancel` says `nothing to cancel`. Without arguments it cancels this
+server's own request. To stop one that another client of the same app left running (an agent session that
+was lost), call `running`, then `cancel {"connection": <its connection>, "id": <its id>}`; the outcomes
+are the ones above, and `nothing to cancel: connection N has no such request running` when it is gone.
+The `cancel` tool takes `connection` and `id` as integers. A control client may number its requests with strings
+(such as `"job-a"`): `running` lists them, but `cancel` cannot name one by `id`. Leave `id` out to cancel that connection's
+oldest request. As with `control.cancel`, collect the caller's own finished reply first (`pending`), or the call answers
+for it and cancels nothing on the other connection.
 
 Standard MCP `notifications/cancelled` notifications are also handled out-of-band while a request
 is running: when `params.requestId` matches the in-flight request, a bridged server sends
@@ -1215,7 +1234,8 @@ still succeeds. Combine numeric and visual checks after each stage:
   server). In scripts and CI, add `--require-allow-path` so a missing or misspelled path fails at
   startup instead of silently falling back to default roots. Avoid `--allow-any-path` unless you
   explicitly trust every prompt and tool call.
-- **In-app Assistant:** add extra folders under **Preferences → Assistant → Allowed folders** and
+- **In-app Assistant:** its own working folder (`<data folder>/agent-chat/work`) is always
+  allowed; add extra folders under **Preferences → Assistant → Allowed folders** and
   pick a per-agent approval level (**Ask every time**, **Auto-allow model edits**, or
   **Allow everything**); reconnect or start a **New chat** after changing allowed folders so the
   bridged CLI picks up the updated `--allow-path` flags.
@@ -1456,6 +1476,17 @@ resolution option. Programmatic calls do not open the Trace Region card.
 For explicit regions, set `"keep_small_contours": true` to retain small
 contours. Omitting it or setting it to false preserves existing filtering.
 
-The interactive Trace Region card keeps its shared slider: edits apply to all
-selected regions, and additional picks inherit the current tolerance. Independent
-tolerances in this version are supplied programmatically through `regions`.
+The interactive Trace Region card shares one tolerance by default. With
+**Set tolerance per region** on, the slider edits the active region and each
+additional region starts at 20%. Programmatic calls use `regions` directly.
+
+Command catalogue entries (`engine.commands`, `solidcraft-cli commands`, and MCP
+`list_commands` with `compact: false`) include `ribbon`, a list of default built-in
+placements `{tab, group, label, in_menu}`. Names are English captions; `in_menu`
+marks a group menu entry rather than a promoted button. For example, `sketch.create`
+includes Model › Sketch › New Sketch, and `parameters.change` includes Configure.
+An empty list means the command has no ribbon placement. These defaults precede
+user customisation and responsive overflow. The existing `label`, `tab`, and
+`panel` fields retain the command's own label and legacy categories; they do not
+describe ribbon placement. MCP field projections can select `ribbon`, for example
+with `fields: ["id", "ribbon"]`.
