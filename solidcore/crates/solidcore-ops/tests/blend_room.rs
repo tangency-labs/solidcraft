@@ -2533,6 +2533,7 @@ fn a_chamfer_wider_than_a_low_step_keeps_its_foot_or_keeps_main_s_shelf_rolled_p
 
 /// The cylinder of radius `r` about the z axis from height `z` along `up` for `h`, its seam
 /// at the angle `seam`.
+#[allow(clippy::disallowed_methods)] // the test's shape, not ops computing geometry
 fn seamed_cylinder(r: f64, z: f64, up: f64, h: f64, seam: f64) -> Body {
     let arc = sweep::Curve::Arc {
         center: [0.0, 0.0, z],
@@ -2562,12 +2563,13 @@ fn seamed_cylinder(r: f64, z: f64, up: f64, h: f64, seam: f64) -> Body {
 /// vertex at each seam. With the seams in line both blends start at one point, and there the
 /// ring closes up below 8e-5.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn issue_32350_a_round_and_a_chamfer_leave_a_ring_a_hair_wide() {
     use solidcore_ops::boolean::{boolean, BooleanOp};
     all_fixes();
     let pi = std::f64::consts::PI;
-    // (the scale, the bore's seam from the boss's, the ring's width, the vertices, edges and
-    // faces); a ring that closes up takes seconds to check, so each width has few seams
+    // (the scale, the bore's seam from the boss's, the ring's width, the faces, edges and
+    // vertices); a ring that closes up takes seconds to check, so each width has few seams
     let (kept, closed) = ([9, 15, 9], [8, 15, 9]);
     let cases = [
         (1.0, 0.7, 2e-5, closed),
@@ -2636,6 +2638,7 @@ fn issue_32350_a_round_and_a_chamfer_leave_a_ring_a_hair_wide() {
 /// rim up to 5e-5 off it but met the rim's vertex only within 2e-5, and a ring between those
 /// widths was refused. Now it builds whichever way round the bore's seam stands.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn issue_32351_a_top_round_ends_a_hair_from_a_bores_rim() {
     use solidcore_ops::boolean::{boolean, BooleanOp};
     all_fixes();
