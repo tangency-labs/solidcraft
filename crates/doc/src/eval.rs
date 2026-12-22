@@ -6023,8 +6023,21 @@ fn chain_fingerprint(
         _ => false,
     };
     let fp = if !rolled_back && !f.suppressed && exact_pick { fp ^ exact_face_lookup_salt() } else { fp };
+    // Older sheet features could drop a different body's flat-pattern warning. Replay only
+    // where a warning was present before the feature, leaving clean assemblies' keys alone.
+    let fp = if !rolled_back && st.is_some_and(|s| sheet_after_unsupported_edit(f, s)) {
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        "sheet-flat-warning-by-body".hash(&mut h);
+        fp ^ h.finish()
+    } else {
+        fp
+    };
     // An edge flange on a sheet with a cut across a joint rebuilds once (#25042).
     if !rolled_back && !f.suppressed && st.is_some_and(|st| more::edge_flange_on_cut_sheet(f, st)) { fp ^ edge_flange_cut_salt() } else { fp }
+}
+
+fn sheet_after_unsupported_edit(f: &Feature, before: &ModelState) -> bool {
+    !f.suppressed && f.kind.is_sheet() && before.surface_sheets.iter().any(|sk| sk.altered_by.is_some())
 }
 
 /// Invalidates results whose start face or object limit was chosen from a display mesh.
@@ -14844,7 +14857,11 @@ fn track_altered_sheets(before: &ModelState, after: &mut ModelState, f: &Feature
     for i in 0..after.surface_sheets.len() {
         let Some(sk) = after.surface_sheets.get(i) else { continue };
         let Some(old) = before.surface_sheets.iter().find(|s| s.body == sk.body) else { continue };
+        // Unfold can rebuild the solid without changing its panels. A flange on another
+        // sheet or an unmodelled perforation leaves this solid and its unsupported edit intact.
+        let rebuilt = || before.body(&sk.body).zip(after.body(&sk.body)).is_some_and(|(a, b)| !a.body.same_shape(&b.body));
         if old.altered_by.is_some()
+            && (!f.kind.is_sheet() || rebuilt())
             && (f.kind.is_sheet() || old.sheet != sk.sheet)
             && sk.altered_by.is_some()
             && let Some(sk) = after.surface_sheets.get_mut(i)
