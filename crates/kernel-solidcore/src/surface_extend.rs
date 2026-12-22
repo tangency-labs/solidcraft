@@ -2343,14 +2343,22 @@ fn nearest_boundary_edge(b: &Body, p: Vec3) -> Result<Option<(usize, f64)>> {
 /// stopped is passed on. A face already on its bounds is refused.
 fn back_to_bounds(body: &Body, faces: &[usize]) -> Result<Body> {
     if body.face_count() == 1 {
-        let [face] = faces else { return Err(failed("bounds", "a one-face sheet with several faces picked")) };
+        let [face] = faces else { return Err(KernelError::Invalid("pick edges of the sheet's one face".into())) };
         return untrimmed_in_place(body, *face);
     }
     match (sewn_back_to_bounds(body, faces), faces) {
         (Ok(out), _) => Ok(out),
-        (Err(e), [face]) if !halts(&e) => untrimmed_in_place(body, *face),
+        (Err(e), [face]) if falls_back(&e) => untrimmed_in_place(body, *face),
         (Err(e), _) => Err(e),
     }
+}
+
+/// Whether a single face that could not be sewn back to its bounds ([`back_to_bounds`]) is
+/// untrimmed in place instead: for every failure but work stopped (cancelled, or its allowance
+/// spent, whether the thread's stop says so or the kernel only reports it), a kernel failure
+/// inside included, since the in-place untrim built before.
+fn falls_back(e: &KernelError) -> bool {
+    !(stopped() || matches!(e, KernelError::Stopped(_)))
 }
 
 /// Face `face` of `body` untrimmed in place (SMLib's own untrim of it in the whole body: a face of
@@ -2405,8 +2413,8 @@ fn sewn_back_to_bounds(body: &Body, faces: &[usize]) -> Result<Body> {
     if out.face_count() != body.face_count() {
         return Err(failed("bounds", "a face was lost sewing the faces back"));
     }
-    // Sewn back as they were: each two faces share as many edges as before (one split where a
-    // face runs on past the end of the edge is still one shared). Fewer, and their bounds part
+    // Each two faces share as many edges as before (one split where a face runs on past the end
+    // of the edge is still one shared; which edges is not compared). Fewer, and their bounds part
     // where they were joined; more, and an untrimmed face now lies along another's edges.
     let history = out.history().ok_or_else(|| failed("bounds", "the faces sewn back can't be told apart"))?;
     let was: Vec<Option<usize>> = history
@@ -3649,19 +3657,34 @@ mod tests {
         let whole = area(&spline_spans());
         let cut = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, 10.0), Vec3::Z).unwrap());
         let half = crate::trim(&spline_spans(), &cut, Vec3::new(7.5, 2.5, 5.0)).unwrap();
-        assert_eq!(half.face_count(), 3);
+        assert_eq!((half.face_count(), edges(&half)), (3, 10));
         assert!(rel(area(&half), whole / 2.0) < 1e-7);
         let bounds = with(ExtendMode::Natural, ExtendLimit::Bounds, true);
         let middle = extend_surface(&half, &[Vec3::new(22.5, 2.5, 10.0)], &bounds).unwrap();
         assert!(rel(area(&middle), whole * 2.0 / 3.0) < 1e-7, "{} vs {}", area(&middle), whole * 2.0 / 3.0);
         let ends = extend_surface(&half, &[Vec3::new(7.5, 2.5, 10.0), Vec3::new(37.5, 2.5, 10.0)], &bounds).unwrap();
         assert!(rel(area(&ends), whole * 5.0 / 6.0) < 1e-7, "{} vs {}", area(&ends), whole * 5.0 / 6.0);
-        for (out, what) in [(&middle, "middle"), (&ends, "ends")] {
-            assert_eq!((out.face_count(), out.shell_count()), (3, 1), "{what}");
+        // Cut, 3 · 4 edges less the 2 seams: 10. The middle back: its two seams split at z = 10,
+        // 6 + 4 + 4 − 2 = 12; the ends back: one seam of each split, 5 + 4 + 5 − 2 = 12.
+        for (out, what, modified) in [(&middle, "middle", 1), (&ends, "ends", 2)] {
+            assert_eq!((out.face_count(), out.shell_count(), edges(out)), (3, 1, 12), "{what}");
+            let changes: Vec<Change> = out.history().unwrap().faces.iter().map(|f| f.change).collect();
+            assert_eq!(changes.iter().filter(|c| **c == Change::Modified).count(), modified, "{what}: {changes:?}");
+            assert_eq!(changes.iter().filter(|c| **c == Change::Kept).count(), 3 - modified, "{what}: {changes:?}");
             for (x, y) in [(15.0, 5.0), (30.0, 0.0)] {
                 assert!(edge_between(out, Vec3::new(x, y, 0.0), Vec3::new(x, y, 10.0), 2), "{what}: the seam at x = {x} is sewn");
             }
         }
+    }
+
+    /// A single face that can't be sewn back is untrimmed in place for any failure, a kernel
+    /// failure inside included, but not for work stopped: that is passed on.
+    #[test]
+    fn a_face_not_sewn_back_falls_back_unless_the_work_stopped() {
+        assert!(falls_back(&KernelError::Invalid("apart".into())));
+        assert!(falls_back(&KernelError::Failed("sew".into())));
+        assert!(falls_back(&KernelError::Internal("panic".into())));
+        assert!(!falls_back(&KernelError::Stopped("cancelled".into())));
     }
 
     /// A face whose trim ran across its surface, not along its box: the saddle of
