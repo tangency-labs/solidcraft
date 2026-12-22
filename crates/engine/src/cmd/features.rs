@@ -8613,7 +8613,7 @@ fn referenced_centre(s: &Session, cmd: &str, references: &[solidcraft_doc::HoleR
         let frame = if r.datum == Some(solidcraft_doc::HoleDatum::Origin) {
             solidcraft_doc::hole_reference::origin_frame(&st, at, dir, r.datum_frame.as_ref(), scope)
         } else {
-            solidcraft_doc::hole_reference::circle_frame(&st, at, dir, (r.edge.0, None), true)
+            solidcraft_doc::hole_reference::circle_frame_in(&st, at, dir, (r.edge.0, None), true, scope)
         }
         .map_err(|e| bad(cmd, e.to_string()))?;
         let centre = frame.place(offset).map_err(|e| bad(cmd, e.to_string()))?;

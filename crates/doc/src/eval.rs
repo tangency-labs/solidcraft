@@ -20208,13 +20208,8 @@ fn with_references(
     // A Hole that names no bodies measures on those it cuts by default, its component's own
     // (`ModelBody::in_default_scope`), as it is placed (#34880 review): not on another component's
     // body that shares the face. Every body where it cuts none.
-    let named = if f.participants.is_empty() && matches!(f.kind, FeatureKind::Hole { .. }) {
-        std::borrow::Cow::Owned(st.bodies.iter().filter(|b| b.in_default_scope(f)).map(|b| b.name.clone()).collect())
-    } else {
-        scope_bodies(st, &f.participants)
-    };
-    let scope: &[String] =
-        if matches!(f.kind, FeatureKind::Hole { .. } | FeatureKind::Cylinder { .. } | FeatureKind::Cone { .. }) { &named } else { &[] };
+    let named = crate::hole_reference::reference_scope(st, f);
+    let scope: &[String] = &named;
     // A reference circle (#18047): the centre is its centre, moved by the offset.
     if let [r] = references
         && let Some(o) = &r.circle
@@ -20238,7 +20233,7 @@ fn with_references(
             return Ok(centre);
         }
         let name = f.edge_names.first().map(String::as_str);
-        return crate::hole_reference::circle_frame(st, at, dir, (r.edge.0, name), false)?.place(offset);
+        return crate::hole_reference::circle_frame_in(st, at, dir, (r.edge.0, name), false, scope)?.place(offset);
     }
     if references.iter().any(|r| r.circle.is_some() || r.datum == Some(crate::HoleDatum::Origin)) {
         return Err(DocError::Invalid("a reference circle or the origin is the only reference".into()));

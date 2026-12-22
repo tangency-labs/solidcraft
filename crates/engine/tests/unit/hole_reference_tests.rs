@@ -1750,3 +1750,32 @@ fn a_hole_naming_no_body_keeps_its_origin_on_the_bodies_it_cuts_when_its_offset_
     run(&mut s, "parameters.change", json!({"name": "ox", "expression": "30 mm"}));
     bore_at(&s, 30.0, 20.0, 10.0);
 }
+
+/// #34880 review: a hole on a reference circle measures the circle on a body it names. Discs A
+/// (Ø40 × 10 at the origin, made first) and B (the same, 0.3 mm along +x) both have their top at
+/// (5, 0, 10), and both rims pass within reach of a pick on B's rim at (20.3, 0, 10). A hole that
+/// names B, on that rim moved by (ox, 0), ox = 5 mm, is worked out again with ox = 6 mm: it is
+/// drilled into B about B's centre moved, (6.3, 0), so B is empty 2.3 mm either side of it and
+/// solid 2.7 mm off. Before, the circle was taken on the first body there, A: its centre (0, 0)
+/// put the bore about (6, 0), and B was solid 2.3 mm on the +x side.
+#[test]
+fn a_hole_naming_its_body_measures_its_reference_circle_on_that_body() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 20, "height": 10, "operation": "new", "body_name": "A"}));
+    run(&mut s, "solid.cylinder", json!({"base": [0.3, 0, 0], "axis": [0, 0, 1], "radius": 20, "height": 10, "operation": "new", "body_name": "B"}));
+    run(&mut s, "parameters.add", json!({"name": "ox", "expression": "5 mm"}));
+    let r = run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [5, 0, 10], "direction": [0, 0, -1], "depth": 4, "diameter": 5, "participants": ["B"], "references": [{"circle": [20.3, 0, 10], "offset": ["ox", 0]}]}),
+    );
+    assert_eq!(r["changed_bodies"], json!(["B"]), "{r}");
+    run(&mut s, "parameters.change", json!({"name": "ox", "expression": "6 mm"}));
+    let in_b = |x: f64| {
+        let st = s.model.state();
+        let b = st.bodies.iter().find(|b| b.name == "B").expect("B");
+        b.body.classify_point(Vec3::new(x, 0.0, 8.0)).unwrap() == solidcraft_kernel::PointClass::Inside
+    };
+    assert!(!in_b(6.3 + 2.3) && !in_b(6.3 - 2.3), "B is drilled about (6.3, 0)");
+    assert!(in_b(6.3 + 2.7) && in_b(6.3 - 2.7), "B is solid beside the bore");
+}

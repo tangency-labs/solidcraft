@@ -21,7 +21,7 @@ use egui::{Color32, Pos2, Stroke, vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::doc::HoleReference;
 use solidcraft_engine::doc::expr::Kind as ValueKind;
-use solidcraft_engine::doc::hole_reference::{CircleFrame, ReferenceFrame, circle_frame, on_reference_face, reference_frame};
+use solidcraft_engine::doc::hole_reference::{CircleFrame, ReferenceFrame, circle_frame, circle_frame_in, on_reference_face, reference_frame};
 use solidcraft_engine::geom::prelude::*;
 use solidcraft_engine::{Sel, Session};
 
@@ -727,14 +727,15 @@ fn component_of(s: &Session, d: &Dialog) -> u64 {
     d.editing.and_then(|(id, _)| s.doc.feature(id)).map_or(0, |f| f.component)
 }
 
-/// The bodies the feature dialog `d` edits measures its references on (the origin, an axis and
-/// the edges), as evaluation reads them: a Hole's, Cylinder's or Cone's participants (a part scope
-/// expanded where it is read); none (every body) for a new feature (#34880 review).
+/// The bodies the feature dialog `d` edits measures its references on (the origin, an axis, the
+/// edges and a reference circle), as evaluation reads them
+/// ([`solidcraft_engine::doc::hole_reference::reference_scope`]): a Hole's, Cylinder's or Cone's
+/// participants, a part scope as its part's bodies, and for a Hole that names none the bodies it
+/// cuts by default; none (every body) for a new feature (#34880 review).
 fn origin_scope(s: &Session, d: &Dialog) -> Vec<String> {
-    use solidcraft_engine::doc::FeatureKind;
     match d.editing.and_then(|(id, _)| s.doc.feature(id)) {
-        Some(f) if matches!(f.kind, FeatureKind::Hole { .. } | FeatureKind::Cylinder { .. } | FeatureKind::Cone { .. }) => f.participants.clone(),
-        _ => Vec::new(),
+        Some(f) => solidcraft_engine::doc::hole_reference::reference_scope(&crate::open_meshing::session_world(s), f),
+        None => Vec::new(),
     }
 }
 
@@ -984,7 +985,8 @@ pub(crate) fn restore(s: &Session, d: &mut Dialog, component: u64, references: &
 fn restore_circle(s: &Session, d: &mut Dialog, edge: Vec3, offset: &solidcraft_engine::doc::CircleOffset, name: Option<&str>, decimals: u8) {
     let Some(at) = place(d) else { return };
     let st = crate::open_meshing::session_world(s);
-    let found = direction(s, d, at).and_then(|dir| circle_frame(&st, at, dir, (edge, name), false).ok());
+    let scope = origin_scope(s, d);
+    let found = direction(s, d, at).and_then(|dir| circle_frame_in(&st, at, dir, (edge, name), false, &scope).ok());
     let sel = found.as_ref().and_then(|c| {
         let m = st.body(&c.body)?.mesh();
         let index = c.edge?;

@@ -293,12 +293,21 @@ impl CircleFrame {
 /// name, else the edge nearest its point. The edge must be a circle or an arc whose axis is along
 /// the drill. Read from the edge's exact curve.
 pub fn circle_frame(st: &ModelState, at: Vec3, dir: Vec3, edge: (Vec3, Option<&str>), exact: bool) -> Result<CircleFrame> {
+    circle_frame_in(st, at, dir, edge, exact, &[])
+}
+
+/// [`circle_frame`] on one of the bodies `scope` names, when it names any, as
+/// [`reference_frame_in`] measures straight references and [`reference_names`] names the edge:
+/// where two bodies meet at the hole and both have an edge at the pick, the circle is the one on
+/// the body the feature cuts, which its edge name was given on (#34880 review). Empty or `["*"]`:
+/// every body.
+pub fn circle_frame_in(st: &ModelState, at: Vec3, dir: Vec3, edge: (Vec3, Option<&str>), exact: bool, scope: &[String]) -> Result<CircleFrame> {
     let (p, name) = edge;
     let down: Vec3 = solidcraft_kernel::affine::directed_unit(dir.into()).ok_or_else(|| DocError::Invalid("hole direction".into()))?.into();
     if !at.is_finite() || !p.is_finite() {
         return Err(DocError::Invalid("a reference circle needs a finite point".into()));
     }
-    let b = body_for(st, at, &[p])?.ok_or_else(|| DocError::Invalid("no body at the hole for its reference circle".into()))?;
+    let b = body_for(st, at, &[p], scope)?.ok_or_else(|| DocError::Invalid("no body at the hole for its reference circle".into()))?;
     let size = b.body.size().max(1e-9);
     let index = match name.filter(|n| !n.is_empty()) {
         Some(n) => crate::naming::locate_edge(b, n, p).map_err(|_| DocError::reselect(n))?.edge,
@@ -449,8 +458,25 @@ fn in_scope(scope: &[String], name: &str) -> bool {
     scope.is_empty() || scope.iter().any(|s| s == "*" || s == name)
 }
 
-fn body_for<'a>(st: &'a ModelState, p: Vec3, edges: &[Vec3]) -> Result<Option<&'a ModelBody>> {
-    body_among(st, p, edges, |_| true)
+/// The bodies feature `f` measures its references on, as evaluation places it and its dialog
+/// shows it (#34880 review): a Hole's, Cylinder's or Cone's participants, a part scope as that
+/// part's bodies; for a Hole that names none, the bodies it cuts by default, its component's own
+/// ([`ModelBody::in_default_scope`]), not another component's body that shares its face. Empty
+/// (every body) for any other feature, and for a Hole whose component holds no body.
+pub fn reference_scope(st: &ModelState, f: &crate::Feature) -> Vec<String> {
+    use crate::FeatureKind;
+    match f.kind {
+        FeatureKind::Hole { .. } if f.participants.is_empty() => st.bodies.iter().filter(|b| b.in_default_scope(f)).map(|b| b.name.clone()).collect(),
+        FeatureKind::Hole { .. } | FeatureKind::Cylinder { .. } | FeatureKind::Cone { .. } => {
+            crate::eval::scope_bodies(st, &f.participants).into_owned()
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// [`body_among`] the bodies `scope` names, when it names any ([`in_scope`]).
+fn body_for<'a>(st: &'a ModelState, p: Vec3, edges: &[Vec3], scope: &[String]) -> Result<Option<&'a ModelBody>> {
+    body_among(st, p, edges, |name| in_scope(scope, name))
 }
 
 /// [`body_for`] over the bodies `keep` accepts by name.

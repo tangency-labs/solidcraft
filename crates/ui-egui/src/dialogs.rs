@@ -14321,7 +14321,8 @@ fn cylinder_references_now(s: &Session, id: u64) -> Option<Vec<Value>> {
         let found = match (x, y, z, axis_now(s, &pt_expr(axis))) {
             (Some(x), Some(y), Some(z), Some(dir)) => {
                 let name = f.edge_names.first().map(String::as_str);
-                solidcraft_engine::doc::hole_reference::circle_frame(&st, Vec3::new(x, y, z), -dir, (r.edge.0, name), false).ok()
+                let scope = solidcraft_engine::doc::hole_reference::reference_scope(&st, f);
+                solidcraft_engine::doc::hole_reference::circle_frame_in(&st, Vec3::new(x, y, z), -dir, (r.edge.0, name), false, &scope).ok()
             }
             _ => None,
         };
