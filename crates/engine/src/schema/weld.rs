@@ -608,6 +608,13 @@ mod tests {
         let flat = s.execute("weld.copy", &json!({"id":id,"parts":{"Web":"Web 2"},"mirror":{"point":[20,0,0],"normal":[0,0,0]}}));
         assert!(flat.as_ref().is_err_and(|e| e.to_string().contains("no length")), "{flat:?}");
         assert_eq!(s.doc, before, "nothing saved");
+        // a part hung 6 mm over the base: the picks land on both, but no bead of 4 bridges the gap, so
+        // the copy is refused, as weld.create refuses a weld that does not build, and nothing is saved
+        s.execute("solid.box", &json!({"length":8,"width":40,"height":26,"corner":[56,-20,14],"operation":"new","body_name":"Hung"})).unwrap();
+        let before = s.doc.clone();
+        let hung = s.execute("weld.copy", &json!({"id":id,"parts":{"Web":"Hung"},"offset":[60,0,0]}));
+        assert!(hung.as_ref().is_err_and(|e| !e.to_string().contains("lands on no")), "the builder refuses it: {hung:?}");
+        assert_eq!(s.doc, before, "nothing saved");
 
         // review on #32707: the copy starts from where the weld is now. Web made 10 long, its side
         // face moves from x = 4 to x = 6; mirrored about x = 26 it lands on Web 3's face at x = 46 (W2
@@ -1566,6 +1573,9 @@ pub struct WeldMirrorPlane {
 pub struct WeldCopied {
     pub id: u64,
     pub number: String,
+    /// What the builder tells of the copy's bead, as weld.create's `notes`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub notes: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
 }
