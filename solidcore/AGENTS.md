@@ -54,7 +54,6 @@ change (`git log` of its files: a defect's commit message says what was wrong, i
 - [docs/generic-blend.md](docs/generic-blend.md): fillets, chamfers, corners, setbacks.
 - [docs/procedural-sweep.md](docs/procedural-sweep.md): swept surfaces, their frames, threads.
 - [docs/ssi.md](docs/ssi.md): surface-surface intersection, and what the boolean takes from it.
-- [docs/mesh-reduce.md](docs/mesh-reduce.md): the input shapes mesh reduction repairs before it starts.
 - [docs/layers.md](docs/layers.md): which layer each job lives in.
 - [docs/validity-and-tolerances.md](docs/validity-and-tolerances.md): what a valid body is, local
   tolerances, healing, and when a tolerance may grow.
