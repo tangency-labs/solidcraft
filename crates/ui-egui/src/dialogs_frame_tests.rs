@@ -6023,8 +6023,8 @@ fn loaded_tick_goes_into_the_command() {
     (k.fixing, k.prep) = (WOOD_SCREW, 1);
     choose_set(&app, k, TIMBER);
     // Typical for a 6 mm screw in a steel plate: edge a₄ = 18 (no Typical rule for a steel
-    // plate's edge), pitch 30, gauge 20, end 90.
-    assert_eq!([&k.edge_distance, &k.pitch, &k.gauge, &k.end_clearance], ["18 mm", "30 mm", "20 mm", "90 mm"]);
+    // plate's edge), pitch 30, gauge 25 (across the chord's grain), end 90.
+    assert_eq!([&k.edge_distance, &k.pitch, &k.gauge, &k.end_clearance], ["18 mm", "30 mm", "25 mm", "90 mm"]);
     let brace = k.joints[0].members.iter().position(|b| *b == t[1]).unwrap();
     k.joints[0].loaded = vec![true; 3];
     k.joints[0].loaded[brace] = false;
@@ -6074,9 +6074,9 @@ fn fabrication_rules_show_timber() {
     assert_eq!(row(&rows, "Plywood plate edge distance, loaded member (× d)")[1..3], ["7", "EN 1995-1-1 8.3.1.3"]);
     assert_eq!(row(&rows, "Wood screw pilot hole (× d)")[1..3], ["0.7", "EN 1995-1-1 10.4.5"]);
     assert!(!rows.iter().any(|r| r[0].starts_with("Least") || r[0].starts_with("Greatest")), "no steel limit: {rows:?}");
-    // 6 screws, 10 bolts, the threshold, 2 × 5 spacings, the floor, 2 plate factors, 2 plywood
-    // edges and the pilot.
-    assert_eq!(rows.len(), 6 + 10 + 1 + 10 + 1 + 2 + 2 + 1, "{rows:?}");
+    // 6 screws, 10 bolts, the threshold, 2 × 8 spacings (3 of them on a member running
+    // through), the floor, 2 plate factors, 2 plywood edges and the pilot.
+    assert_eq!(rows.len(), 6 + 10 + 1 + 16 + 1 + 2 + 2 + 1, "{rows:?}");
     m.copy(library, "Joinery").unwrap();
     assert_eq!(library.get("Joinery").map(|c| c.base), Some(Set::Timber));
     let draft = m.draft.as_mut().unwrap();
