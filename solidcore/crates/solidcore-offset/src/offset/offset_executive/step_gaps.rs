@@ -2137,7 +2137,7 @@ fn corner_sides(
     faces: &[FaceId],
     sine: f64,
 ) -> Result<Option<Vec<f64>>> {
-    let mut leaving = Vec::with_capacity(edges.len());
+    let mut leaving = Vec::new();
     for &e in edges {
         let Some(d) = edge_turn::leaving(kernel, original, e, v0)? else {
             return Ok(None);
@@ -2147,7 +2147,7 @@ fn corner_sides(
     let inward = leaving
         .iter()
         .fold(Vec3::new(0.0, 0.0, 0.0), |sum, &d| sum + d);
-    let mut signs = Vec::with_capacity(faces.len());
+    let mut signs = Vec::new();
     for &f in faces {
         let Some(surface) = original.face(f)?.surface.as_ref() else {
             return Ok(None);
