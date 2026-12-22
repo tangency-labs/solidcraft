@@ -1919,6 +1919,49 @@ fn a_definition_of_the_parameter_a_value_names_changes_it() {
     assert_eq!((r["ok"].as_bool(), r["value"].as_f64(), r["defines"].as_str()), (Some(true), Some(60.0), Some("q")), "{r}");
 }
 
+/// A diameter typed as `name = expression` into Cylinder, Sphere or Cone defines the parameter
+/// as Height and Radius do, and the size follows it, also when the feature is redefined
+/// (#34233). The diameter is kept as the radius `(name) / 2`, which the dialog shows as `name`.
+#[test]
+fn a_diameter_typed_as_a_definition_defines_the_parameter() {
+    use std::f64::consts::PI;
+    let radius_of = |s: &Session, name: &str| -> String {
+        match s.doc.features.iter().find(|f| f.name == name).map(|f| &f.kind) {
+            Some(solidcraft_doc::FeatureKind::Cylinder { radius, .. } | solidcraft_doc::FeatureKind::Sphere { radius, .. }) => radius.to_string(),
+            other => panic!("{name}: {other:?}"),
+        }
+    };
+    let mut s = Session::default();
+    let r = run(&mut s, "solid.cylinder", json!({"diameter": "D1 = 8", "height": 20, "name": "Post"}));
+    assert_eq!(r["defined"], "D1", "{r}");
+    assert_eq!(r["definitions"], json!([{"name": "D1", "expression": "8", "unit": "mm"}]), "{r}");
+    assert_eq!(radius_of(&s, "Post"), "(D1) / 2");
+    assert!(rel(volume(&mut s), PI * 16.0 * 20.0) < 1e-6, "{}", volume(&mut s));
+    run(&mut s, "parameters.change", json!({"name": "D1", "expression": "10 mm"}));
+    assert!(rel(volume(&mut s), PI * 25.0 * 20.0) < 1e-6, "{}", volume(&mut s));
+
+    // Redefining the cylinder with a new diameter definition makes that parameter too.
+    let r =
+        run(&mut s, "timeline.redefine", json!({"feature": "Post", "command": "solid.cylinder", "params": {"diameter": "D2 = 12", "height": 20}}));
+    assert_eq!(r["defined"], "D2", "{r}");
+    assert_eq!(radius_of(&s, "Post"), "(D2) / 2");
+    assert!(rel(volume(&mut s), PI * 36.0 * 20.0) < 1e-6, "{}", volume(&mut s));
+
+    // A sphere's diameter, and a cone's top diameter, likewise.
+    let r = run(&mut s, "solid.sphere", json!({"diameter": "Ball = 6", "center": [50, 0, 0], "operation": "new", "name": "B"}));
+    assert_eq!(r["defined"], "Ball", "{r}");
+    assert_eq!(radius_of(&s, "B"), "(Ball) / 2");
+    let r = run(&mut s, "solid.cone", json!({"diameter": 10, "top_diameter": "Tip = 4", "height": 10, "base": [100, 0, 0], "operation": "new"}));
+    assert_eq!(r["defined"], "Tip", "{r}");
+    assert_eq!(expr_of(&mut s, "Tip"), "4");
+
+    // A taken name is refused as in any other field, and the design stays as it was.
+    let before = s.doc.features.len();
+    let e = err(&mut s, "solid.cylinder", json!({"diameter": "D1 = 3", "height": 5, "base": [0, 50, 0], "operation": "new"}));
+    assert!(e.contains("already a parameter `D1`"), "{e}");
+    assert_eq!(s.doc.features.len(), before);
+}
+
 /// The error of the feature named `name` in the last evaluation.
 fn feature_error(s: &Session, name: &str) -> Option<String> {
     s.model.results.iter().find(|r| r.name == name).and_then(|r| r.error.clone())
@@ -2740,4 +2783,27 @@ fn namespace_dimensions_define_qualified_users_and_reserve_roots_for_driven_name
     assert_eq!(s.doc.user_parameter_groups.membership("servo.width"), Some(group));
     let opened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
     assert_eq!(opened.user_parameter_groups.membership("servo.width"), Some(group));
+}
+
+/// A group id is kept only up to the format's largest id. An explicit id near it left no room,
+/// and a later group was accepted, then dropped when the design was reopened.
+#[test]
+fn a_group_that_reopening_would_drop_is_refused() {
+    let top = solidcraft_doc::MAX_FEATURE_ID;
+    let mut s = Session::default();
+    for id in [top, top - 1, top / 2 + 1] {
+        let error = err(&mut s, "parameters.group.create", json!({"name":"A","id":id}));
+        assert!(error.contains("out of range"), "{id}: {error}");
+    }
+    run(&mut s, "parameters.group.create", json!({"name":"A","id":top / 2}));
+    run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10}));
+    run(&mut s, "parameters.group.create", json!({"name":"B"}));
+    let opened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert_eq!(opened.user_parameter_groups.groups().len(), 2, "{:?}", opened.load_warnings);
+
+    // A design whose ids already reach the limit refuses the group instead of losing it.
+    s.doc_mut().next_id = top + 1;
+    let error = err(&mut s, "parameters.group.create", json!({"name":"C"}));
+    assert!(error.contains("too many items"), "{error}");
+    assert_eq!(s.doc.user_parameter_groups.groups().len(), 2);
 }
