@@ -42,7 +42,6 @@ use std::sync::Arc;
 
 use cad_values::{Plane, Vec2, Vec3};
 use serde::{Deserialize, Serialize};
-use solidcraft_geom::PlaneGeom;
 use solidcraft_geom::cell::{Projection, check_label};
 use solidcraft_geom::drawing_break::{Band, BreakMap, MAX_BREAKS};
 use solidcraft_geom::drawing_detail::Boundary;
@@ -50,6 +49,7 @@ use solidcraft_geom::drawing_sheet::view_letter;
 use solidcraft_geom::drawing_view::{NamedView, ProjectedSide, Scale, is_paper_coordinate, projected_basis};
 use solidcraft_geom::paper::MAX_SIDE_MM;
 use solidcraft_geom::paper::line::LineGroup;
+use solidcraft_geom::{PlaneGeom, Vec3Geom};
 use solidcraft_render::VisualStyle;
 
 use super::cutting_line::{CuttingLine, PARALLEL};
