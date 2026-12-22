@@ -2,7 +2,7 @@
   "es": {
     "browser.canvases_hide_all": "Ocultar todos los lienzos",
     "browser.canvases_show_all": "Mostrar todos los lienzos",
-    "cmd.view_wireframe": "Alternar alambre",
+    "cmd.view_wireframe": "Alternar estructura alámbrica",
     "dialog.dimension_name_driven_value": "`{value}` es un valor, no un nombre. Una cota conducida solo mide. Para darle un valor, usa primero {command} en su menú contextual.",
     "document.opened_read_only_on_disk": "Abierto en solo lectura porque el archivo es de solo lectura en el disco: al guardar se pedirá un archivo nuevo",
     "sketch.fillet_used_up": "Redondeo: el radio necesita todas las líneas {lines}, así que se eliminaron. Un radio menor más tarde no las recupera.",
