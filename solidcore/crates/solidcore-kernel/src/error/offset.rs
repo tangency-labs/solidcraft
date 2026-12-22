@@ -9,6 +9,7 @@
 //! |----------------------------------------|-------------------------------------------|
 //! | [`OffsetFailure::BlendRailWithoutSupport`], [`OffsetFailure::FollowedBlendIncomplete`] | `SM_ERR_NULL_POINTER` (the face move's) |
 //! | [`OffsetFailure::Collapses`]           | `SM_ERR` (#2350, solidcore-native)        |
+//! | [`OffsetFailure::NarrowerThanWall`]    | `SM_ERR` (solidcore#3772, solidcore-native) |
 //! | [`OffsetFailure::Defect`]              | the site's (`SM_ERR`, or another through `with_status`) |
 //! | [`OffsetFailure::DistanceUnresolved`]  | `SM_ERR_INVALID_INPUT` (solidcore-native) |
 //! | [`OffsetFailure::DraftClosesWall`]     | `SM_ERR` (#20767, solidcore-native)       |
@@ -135,6 +136,17 @@ pub enum OffsetFailure {
         /// A radius of curvature the face attains on the displaced side, or (WR-346, where
         /// no radius is proved) `|distance|`, an upper bound on its least radius.
         radius: f64,
+    },
+    /// Not upstream (solidcore#3772): a plane face of an inset (a ledge or a strip between
+    /// two walls) narrower than the wall, whose offset closes up before it is built (its
+    /// neighbours' offsets meet past it), where the faces beside it could not be mated
+    /// across it. The extended offset's [`Self::Collapses`] for a plane, which has no
+    /// radius of curvature to name.
+    NarrowerThanWall {
+        /// The plane face the wall closes up.
+        face: FaceId,
+        /// The offset distance asked for (signed, as the operation takes it).
+        distance: f64,
     },
     /// Where an offset edge's curve meets a neighbour's offset surface, the curve has no
     /// tangent or the surface no tangent plane: whether the curve passes through the surface
@@ -1005,6 +1017,7 @@ impl OffsetFailure {
             Self::Folds { face, .. }
             | Self::NotCertified { face, .. }
             | Self::Collapses { face, .. }
+            | Self::NarrowerThanWall { face, .. }
             | Self::WallsMeetAcross { face, .. }
             | Self::SheetFaceVanishes { face, .. }
             | Self::SheetClosedBesideOpen { face }
@@ -1210,6 +1223,7 @@ impl OffsetFailure {
             | Self::BreakthroughWindingUnresolved { .. }
             | Self::BrepNotGiven
             | Self::Collapses { .. }
+            | Self::NarrowerThanWall { .. }
             | Self::CrossingUndecided
             | Self::CurveKindUnsupported { .. }
             | Self::Defect { .. }
@@ -1320,6 +1334,7 @@ impl OffsetFailure {
             | Self::BreakthroughWindingUnresolved { .. }
             | Self::BrepNotGiven
             | Self::Collapses { .. }
+            | Self::NarrowerThanWall { .. }
             | Self::CrossingUndecided
             | Self::CurveKindUnsupported { .. }
             | Self::DistanceUnresolved { .. }
@@ -1445,6 +1460,7 @@ impl OffsetFailure {
             Self::BlendSectionNotFound { .. }
             | Self::BreakthroughWindingUnresolved { .. }
             | Self::Collapses { .. }
+            | Self::NarrowerThanWall { .. }
             | Self::CrossingUndecided
             | Self::Defect { .. }
             | Self::DraftClosesWall { .. }
@@ -1564,6 +1580,7 @@ impl OffsetFailure {
             | Self::SheetNotJoined { .. }
             | Self::VertexCurveNotArc => ErrorKind::Unsupported,
             Self::Collapses { .. }
+            | Self::NarrowerThanWall { .. }
             | Self::ExtendedFaceCollapses { .. }
             | Self::MoveCollapses { .. }
             | Self::ShellLeavesNoCavity { .. }
@@ -1797,6 +1814,13 @@ impl core::fmt::Display for OffsetFailure {
                  curvature {radius} on that side, which the offset reaches (a round offset by \
                  its radius is a line, not a face; the faces beside it would have to meet \
                  across it, which the offset does not build)",
+                face.index()
+            ),
+            Self::NarrowerThanWall { face, distance } => write!(
+                f,
+                "the offset of face {} by {distance} closes up: the face is a plane narrower \
+                 than the wall, so its offset is empty, and the faces beside it could not be \
+                 mated across it",
                 face.index()
             ),
             Self::WallsMeetAcross {
@@ -2996,6 +3020,16 @@ mod tests {
                 true,
             ),
             (
+                O::NarrowerThanWall {
+                    face,
+                    distance: -5.0,
+                },
+                ErrorKind::OffsetCollapses,
+                false,
+                false,
+                false,
+            ),
+            (
                 O::NotCertified {
                     face,
                     distance: 2.0,
@@ -3360,6 +3394,7 @@ mod tests {
                 O::BreakthroughWindingUnresolved { .. } => "BreakthroughWindingUnresolved",
                 O::BrepNotGiven => "BrepNotGiven",
                 O::Collapses { .. } => "Collapses",
+                O::NarrowerThanWall { .. } => "NarrowerThanWall",
                 O::CrossingUndecided => "CrossingUndecided",
                 O::CurveKindUnsupported { .. } => "CurveKindUnsupported",
                 O::Defect { .. } => "Defect",
