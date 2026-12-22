@@ -976,6 +976,17 @@ than the one asked for. From the wall at which N1's and N2's insets no longer me
 (5/8 in the example) the near side's inset is refused: its faces part along E, which is the
 arrangement's job (§5.1).
 
+**Holes in line whose offsets overlap** (#19551). Two slots of one width in line grow by the wall
+w until, the bridge between them thinner than 2w, they overlap with their sides on one line: on
+the face they open through, the two holes' loops run along one another the same way. The face is
+bounded by the holes' union, whose boundary holds the shared stretch once: one hole's copy is
+kept, the other's goes with the two ends inside one another (`SharedRuns::join`,
+`offset_executive/crossing_loops.rs`), and the merge unites the walls behind them, which lie on
+one surface. The bridge is solid. Only a merged offset does this; holes that run along one
+another in opposite directions (a bridge of exactly 2w), or along the face's outer loop, are
+refused (`WallContact::RunAlong`)
+(`slotted_half_cylinder_shell_merges_overlapping_bridges`, `solidcore-ops/src/offset/tests.rs`).
+
 `shell_brep_simple` (`offset_executive/p2.rs`), the entry every caller's shell goes through, first
 turns the seam of each cone or cylinder face whose loops are a band and holes about its axis to
 the middle of the widest angle the holes leave free (`offset/shell_seams.rs`): the offset keeps
