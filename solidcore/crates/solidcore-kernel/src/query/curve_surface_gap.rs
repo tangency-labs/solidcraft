@@ -5428,8 +5428,8 @@ fn composed_segment_bound(
     // difference)
     let [rx, ry, rz, rw] = cw.first()?.map(|c| c.lo);
     let reference = [rx / rw, ry / rw, rz / rw].map(Ivl::from);
-    let cw = bezier_part(&cw, c_span, [a, b], refine.is_some())?;
-    let tw = bezier_part(&tw, w_span, [a, b], refine.is_some())?;
+    let cw = bezier_part(&cw, c_span, [a, b])?;
+    let tw = bezier_part(&tw, w_span, [a, b])?;
     let mut cuts = COMPOSED_MAX_CUTS;
     composed_piece_bound(&cw, tw, net, knots, reference, &mut cuts, refine, shown)
 }
@@ -5437,15 +5437,14 @@ fn composed_segment_bound(
 /// Not upstream (#24801): for [`composed_segment_bound`], the part over the parameters
 /// `[a, b]` of the Bézier segment `pts` (homogeneous, enclosed) over `[t0, t1]`, as
 /// enclosures of the exact points of that part over `[0, 1]`: cut at `b`'s fraction of
-/// `[t0, t1]`, then at `a`'s fraction of `[t0, b]` ([`split_bezier`], `near` as there). The
-/// fractions are enclosed, not rounded: one breakpoint has different fractions on the curve's
-/// segment and on the trim's, so parts cut at rounded fractions would not run over the same
-/// parameters. `None` unless `t0 <= a < b <= t1`.
+/// `[t0, t1]`, then at `a`'s fraction of `[t0, b]` ([`split_bezier`]). The fractions are
+/// enclosed, not rounded: one breakpoint has different fractions on the curve's segment and
+/// on the trim's, so parts cut at rounded fractions would not run over the same parameters.
+/// `None` unless `t0 <= a < b <= t1`.
 fn bezier_part<const N: usize>(
     pts: &[[Ivl; N]],
     [t0, t1]: [f64; 2],
     [a, b]: [f64; 2],
-    near: bool,
 ) -> Option<Vec<[Ivl; N]>> {
     if !(t0 <= a && a < b && b <= t1) {
         return None;
@@ -5454,10 +5453,10 @@ fn bezier_part<const N: usize>(
         |x: f64, end: f64| (Ivl::from(x) - Ivl::from(t0)) / (Ivl::from(end) - Ivl::from(t0));
     let mut part = pts.to_vec();
     if b < t1 {
-        part = split_bezier(&part, fraction(b, t1), near).0;
+        part = split_bezier(&part, fraction(b, t1)).0;
     }
     if t0 < a {
-        part = split_bezier(&part, fraction(a, b), near).1;
+        part = split_bezier(&part, fraction(a, b)).1;
     }
     Some(part)
 }
@@ -5494,8 +5493,8 @@ fn composed_piece_bound(
     if *cuts > 0 {
         if let Some(s) = knot_crossing(&tw, knots) {
             *cuts -= 1;
-            let (c0, c1) = split_bezier(cw, s, refine.is_some());
-            let (t0, t1) = split_bezier(&tw, s, refine.is_some());
+            let (c0, c1) = split_bezier(cw, s);
+            let (t0, t1) = split_bezier(&tw, s);
             // (where a part is not bounded, the piece is bounded uncut, as without the cut)
             if let Some(b0) =
                 composed_piece_bound(&c0, t0, net, knots, reference, cuts, refine, shown)
@@ -5701,7 +5700,7 @@ fn refined_ratio_bound(
         }
         // (the worst part's left half takes its place, its right half goes last)
         let slot = parts.get_mut(at)?;
-        let (left, right) = split_bezier(&slot.0, 0.5, true);
+        let (left, right) = split_bezier(&slot.0, 0.5);
         let (left_bound, left_lower) = measure(&left)?;
         let (right_bound, right_lower) = measure(&right)?;
         *shown = shown.max(left_lower).max(right_lower);
@@ -5828,17 +5827,14 @@ fn knot_crossing(tw: &[[Ivl; 3]], knots: &[Vec<f64>; 2]) -> Option<f64> {
 /// Casteljau, as enclosures of the exact points of the two parts, each over `[0, 1]`: the part
 /// over `[0, s]`, then the part over `[s, 1]`. `s` is an enclosure of the exact cut parameter
 /// ([`bezier_part`]'s fractions) or that parameter itself. Each new coordinate
-/// `x0 + s (x1 - x0)` is a convex combination of the two it comes from, so its enclosure is
+/// `(1 - s) x0 + s x1` is a convex combination of the two it comes from, so its enclosure is
 /// cut to their hull: a coordinate the points share stays exact (a trim along its net's end
-/// row stays on it). Its interval form counts `x0`'s width twice, so the widths grow by
-/// `1 + 2 s` a level, twice over at a half: a piece of degree 17 or 51 comes out as wide as its
-/// points lie apart. With `near` (#36256, the refined bound of
-/// [`trim_same_parameter_gap_bound_near`]) it is taken as `(1 - s) x0 + s x1`, whose width is
-/// the mean of the two and a rounding.
+/// row stays on it). In this form its width is the mean of the two widths and a rounding
+/// (#36256); `x0 + s (x1 - x0)` would count `x0`'s width twice, doubling it a level at a half,
+/// and leave a piece of degree 17 or 51 as wide as its points lie apart.
 fn split_bezier<const N: usize>(
     pts: &[[Ivl; N]],
     s: impl Into<Ivl>,
-    near: bool,
 ) -> (Vec<[Ivl; N]>, Vec<[Ivl; N]>) {
     let t = s.into();
     let rest = Ivl::from(1.0) - t;
@@ -5857,11 +5853,7 @@ fn split_bezier<const N: usize>(
                         let (Some(a), Some(b)) = (a, b) else {
                             return Ivl::from(f64::NAN);
                         };
-                        let x = if near {
-                            rest * a + t * b
-                        } else {
-                            a + t * (b - a)
-                        };
+                        let x = rest * a + t * b;
                         Ivl {
                             lo: x.lo.max(a.lo.min(b.lo)),
                             hi: x.hi.min(a.hi.max(b.hi)),
@@ -14035,7 +14027,7 @@ mod tests {
             [h, h, 0.0, h].map(Ivl::from),
             [0.0, 1.0, 0.0, 1.0].map(Ivl::from),
         ];
-        let (left, right) = split_bezier(&quarter, 0.3, false);
+        let (left, right) = split_bezier(&quarter, 0.3);
         assert_eq!((left.len(), right.len()), (3, 3));
         let point = |p: [Ivl; 4]| (p[0] / p[3], p[1] / p[3]);
         let (x, y) = point(left[2]);
@@ -14954,7 +14946,7 @@ mod tests {
         assert!((0.4..=0.4 + 1e-12).contains(&level), "{level}");
     }
 
-    /// #36256: cut in halves again and again as [`refined_ratio_bound`] cuts, `near`, a piece of
+    /// #36256: cut in halves again and again as [`refined_ratio_bound`] cuts, a piece of
     /// degree 40, `x = 1 + 2 σ` with its points on a line and 1e-13 wide, stays that narrow about
     /// the polynomial's own values but for the roundings: a level takes two products and a sum,
     /// each rounded outwards on both sides by at most an ulp of 3, `2 ε`.
@@ -14968,7 +14960,7 @@ mod tests {
             })
             .collect();
         for cut in 1..=6 {
-            part = split_bezier(&part, 0.5, true).1;
+            part = split_bezier(&part, 0.5).1;
             let start = 3.0 - 2.0 * det::powi(0.5, cut);
             assert!(part[0][0].lo <= start && start <= part[0][0].hi);
             let widest = part.iter().map(|x| x[0].hi - x[0].lo).fold(0.0, f64::max);

@@ -692,8 +692,7 @@ pub(super) fn cone_curve_gap_bound(
             pts.push([Ivl::from(px), Ivl::from(py), Ivl::from(pz), Ivl::from(wi)]);
         }
         let piece = if lo > t0 || hi < t1 {
-            let Some(clipped) = super::bezier_part(&pts, [t0, t1], [lo.max(t0), hi.min(t1)], false)
-            else {
+            let Some(clipped) = super::bezier_part(&pts, [t0, t1], [lo.max(t0), hi.min(t1)]) else {
                 return Ok(None);
             };
             clipped
