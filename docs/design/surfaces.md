@@ -59,7 +59,7 @@ Three open PRs use these forms: #35565 (a list), #36286 (both) and #36280 (the e
 
 ## Open questions
 
-1. **The form for a size that varies.** Fillet's `start` is a point, while here it is a size, which is easy to mix up. The form also holds only two values. Fillet's `mid` could be added for more, or the form could be a list of places, such as `[{"at": [0,0,0], "size": 1}, {"at": [20,0,0], "size": 3}]`. Where only one of several picks varies, that list would sit inside the per-pick list. This should be settled before those PRs merge.
+1. **The form for a size that varies.** Fillet's `start` is a point, while here it is a size, which is easy to mix up. The form also holds only two values. The open variable Chamfer (#23595) follows Fillet: `start` is a point, with `end_distance` and `mid`. New surface tools could do the same, though that form describes one edge at a time. Or the form could be a list of places, such as `[{"at": [0,0,0], "size": 1}, {"at": [20,0,0], "size": 3}]`. Where only one of several picks varies, that list would sit inside the per-pick list. This should be settled before those PRs merge.
 2. **Moving an edge inward.** Inset Surface (#36052) insets a whole outline, and Surface Extend with a negative distance (#35663) moves only the picked edges. Should they share the code that finds the new edge, and should both be commands?
 3. **Default continuity.** Patch and Loft start at `g0`, Blend at `g1` and Match at `g2`. Is each one intended?
 4. **Smooth chains.** Fillet follows them by default and Surface Offset doesn't. What should a new surface tool do?
