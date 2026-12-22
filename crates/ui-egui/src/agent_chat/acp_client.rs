@@ -577,7 +577,7 @@ pub fn test_agent(argv: &[String], cwd: &std::path::Path) -> Result<String, Test
 mod tests {
     use super::*;
     use crate::agent_chat::backend::StartContext;
-    use crate::agent_chat::process::{finish_cleanups, tests::alive};
+    use crate::agent_chat::process::{alive, finish_cleanups};
 
     #[test]
     fn a_new_chat_releases_the_previous_agents_helpers() {
@@ -738,7 +738,7 @@ done
                 if !wait {
                     finish_cleanups();
                 }
-                assert!(pids.iter().copied().all(|pid| !alive(pid)), "disconnect left a process alive: {pids:?}");
+                assert!(pids.iter().copied().all(|pid| !alive(pid)), "disconnect left a process alive: {pids:?}; queued={queued}, wait={wait}");
             }
         }
     }
@@ -753,11 +753,15 @@ done
         let mut backend = AcpBackend::start(&["sh".into(), "-c".into(), script.into()], ctx).unwrap();
         let old = backend.pid().unwrap();
         // It ignores the request to stop only from here on.
-        let line = backend.proc.as_ref().unwrap().from_agent.recv_timeout(Duration::from_secs(20));
-        assert!(matches!(line, Ok(FromAgent::Line(_))));
+        let proc = backend.proc.as_ref().unwrap();
+        assert!(matches!(proc.from_agent.recv_timeout(Duration::from_secs(20)), Ok(FromAgent::Line(_))));
+        // The restart can't begin to end the old agent while its handle is held, however long that takes.
+        let handle = proc.handle();
+        let held = handle.hold();
         ChatBackend::new_session(&mut backend);
         backend.shutdown(false);
-        assert!(alive(old), "the old agent takes a while to end");
+        assert!(alive(old), "nothing has ended the old agent yet");
+        drop(held);
         finish_cleanups();
         assert!(!alive(old), "the old agent outlived the app");
     }

@@ -27,19 +27,40 @@ const GRACE: Duration = Duration::from_millis(1200);
 
 // Disconnected chats no longer own their backend, but their process groups still belong to
 // the app until cleanup finishes. Keep the cleanup threads joinable across that disconnect.
-static CLEANUPS: std::sync::Mutex<Vec<std::thread::JoinHandle<()>>> = std::sync::Mutex::new(Vec::new());
+#[cfg(not(test))]
+static CLEANUPS: Cleanups = Cleanups::new(Vec::new());
+// The unit tests of one process run side by side, each on a thread of its own: each keeps its own
+// cleanups, so none takes another's while that one waits for them.
+#[cfg(test)]
+thread_local! {
+    static CLEANUPS: Cleanups = const { Cleanups::new(Vec::new()) };
+}
+
+type Cleanups = std::sync::Mutex<Vec<std::thread::JoinHandle<()>>>;
+
+fn with_cleanups<R>(act: impl FnOnce(&mut Vec<std::thread::JoinHandle<()>>) -> R) -> R {
+    let act = |cleanups: &Cleanups| act(&mut cleanups.lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+    #[cfg(test)]
+    {
+        CLEANUPS.with(act)
+    }
+    #[cfg(not(test))]
+    {
+        act(&CLEANUPS)
+    }
+}
 
 /// The cleanups still running for chats that were already disconnected, for quit to wait on.
 pub(super) fn take_cleanups() -> Vec<std::thread::JoinHandle<()>> {
-    let mut cleanups = CLEANUPS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    std::mem::take(&mut *cleanups)
+    with_cleanups(std::mem::take)
 }
 
 /// Keep `cleanup` for quit to wait on.
 pub(super) fn keep_cleanup(cleanup: std::thread::JoinHandle<()>) {
-    let mut cleanups = CLEANUPS.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    cleanups.retain(|cleanup| !cleanup.is_finished());
-    cleanups.push(cleanup);
+    with_cleanups(|cleanups| {
+        cleanups.retain(|cleanup| !cleanup.is_finished());
+        cleanups.push(cleanup);
+    });
 }
 
 /// Quitting must also finish cleanups started by chats that were already disconnected.
@@ -71,6 +92,11 @@ impl ProcessHandle {
     }
     fn take_child(&self) -> Option<Child> {
         self.0.lock().ok().and_then(|mut c| c.take())
+    }
+    /// Nobody can end the process until the guard is dropped.
+    #[cfg(all(test, unix))]
+    pub(super) fn hold(&self) -> std::sync::MutexGuard<'_, Option<Child>> {
+        self.0.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
     /// End it and everything it started; `wait`: block until done.
     pub fn shutdown(&self, wait: bool) {
@@ -297,20 +323,38 @@ impl Drop for AgentProcess {
     }
 }
 
+/// Tests check execution, not whether an exited process still has an entry in /proc.
+#[cfg(all(test, unix))]
+pub(super) fn alive(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        return stat_is_alive(&stat);
+    }
+    let Ok(pid) = i32::try_from(pid) else { return false };
+    nix::sys::signal::kill(Pid::from_raw(pid), None).is_ok()
+}
+
+#[cfg(all(test, target_os = "linux"))]
+fn stat_is_alive(stat: &str) -> bool {
+    !stat.rsplit(')').next().is_some_and(|s| matches!(s.trim_start().chars().next(), Some('Z' | 'X')))
+}
+
 #[cfg(test)]
 #[cfg(unix)]
-pub(super) mod tests {
+mod tests {
     use super::*;
 
-    /// Whether `pid` still runs. A process that has ended keeps its id until its parent has waited
-    /// for it: on Linux /proc then shows it as a zombie (`Z`) and, while it is being removed, as
-    /// dead (`X`). Neither runs.
-    pub(in crate::agent_chat) fn alive(pid: u32) -> bool {
-        #[cfg(target_os = "linux")]
-        if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
-            return !stat.rsplit(')').next().is_some_and(|s| s.trim_start().starts_with(['Z', 'X']));
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn reaping_a_zombie_does_not_make_it_alive_again() {
+        // A zombie briefly reports X (dead) while it is reaped, before /proc removes it.
+        // The name may contain spaces and parentheses; the state follows the last ')'.
+        for state in ['Z', 'X'] {
+            assert!(!stat_is_alive(&format!("42 (fake (agent)) {state} 1 42 42 0 -1 0")), "{state} is an exited process");
         }
-        i32::try_from(pid).is_ok_and(|pid| nix::sys::signal::kill(Pid::from_raw(pid), None).is_ok())
+        for state in ['R', 'S', 'D', 'T', 't', 'I'] {
+            assert!(stat_is_alive(&format!("42 (fake (agent)) {state} 1 42 42 0 -1 0")), "{state} can still run");
+        }
     }
 
     /// Start a fake agent that leaves helpers behind, read the helpers' ids from it, end it.
