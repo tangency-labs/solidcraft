@@ -4018,7 +4018,8 @@ fn a_vertex_off_its_curve_by_less_than_the_largest_tolerance_keeps_its_faces() {
         let loose: Vec<f64> = s.brep.vertices.iter().map(|v| v.tolerance).filter(|t| *t > 0.1).collect();
         assert_eq!(loose.len(), 2, "{r}: {loose:?}");
         assert!(loose.iter().all(|t| (gap..=1.0).contains(t)), "{r}: {loose:?} covers {gap}");
-        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, true).unwrap();
+        assert!(body.is_manifold_solid().unwrap(), "{r}");
         let mass = body.mass_properties(1e-8).unwrap();
         assert!((mass.volume - 1040.0).abs() < 1e-6 * 1040.0, "{r}: volume {} vs 1040", mass.volume);
     }
