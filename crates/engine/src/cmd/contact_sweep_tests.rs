@@ -716,7 +716,8 @@ fn a_flat_and_a_round_part_stop_one_drive_whichever_is_first() {
 /// the wall after 1.7, and before that the lug, as thick as the rib, meets the rib after `gap` and would
 /// be past it after `gap` and twice that thickness: between two samples, 2.5 apart (a quarter of the
 /// parts' width of 10), where the first finds the bar alone in the wall. It stops at the rib. (An upright hole in each part
-/// leaves them one way to be read, with the lug and the bar in layers of their own.)
+/// leaves them one way to be read whole, with the lug and the bar in layers of their own; across the hole,
+/// along x and y, they are read too, but after.)
 #[test]
 fn a_lug_stops_at_a_rib_passed_between_two_samples() {
     for (gap, thick) in [(0.4, 0.5), (0.2, 0.2), (1.0, 0.05), (0.02, 0.03)] {
@@ -741,12 +742,107 @@ fn a_lug_stops_at_a_rib_passed_between_two_samples() {
         jointed(&mut s, "slider", [1.0, 0.0, 0.0], "Frame", "Bar");
         let g = super::ContactGeometry::new(&s).unwrap();
         assert_eq!((flat_pairs(&s), g.step), (1, 2.5));
-        assert!(g.bodies.iter().all(|b| b.outlines().len() == 1), "read along z alone");
+        assert!(g.bodies.iter().all(|b| b.outlines().len() == 3), "read along z, and across the hole along x and y");
         let (value, stopped) = drive(&mut s, json!(10));
         // The frame's box is 40 x 10 x 30, and a touch a millionth of its diagonal.
         let bands = (gap - value) / (2600_f64.sqrt() * 1e-6);
         assert!(stopped && bands > 1.4 && bands < 2.1, "rib after {gap}: {value}, {bands} bands short");
     }
+}
+
+/// Two plates 40 x 30 x 10, each with a countersunk hole through its face, slide together along x from 5.3
+/// apart, which no sample of the drive lands on. Along z the countersink is no wall, so the two are read along x (or y), where the holes are
+/// across: they come to rest on their outlines, 1.5 to 2 touches short, a touch a millionth of a plate's
+/// diagonal.
+#[test]
+fn plates_with_countersunk_holes_stop_on_their_outlines() {
+    let mut s = Session::default();
+    let plate = |x: f64| {
+        let hole = json!({"position": [x + 20.0, 15, 10], "diameter": 6, "type": "countersink", "cs_diameter": 12, "cs_angle": 90});
+        [("solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": [x, 0, 0]})), ("solid.hole", hole)]
+    };
+    part(&mut s, "Base", &plate(0.0));
+    part(&mut s, "Slide", &plate(45.3));
+    jointed(&mut s, "slider", [1.0, 0.0, 0.0], "Base", "Slide");
+    assert_eq!(flat_pairs(&s), 1);
+    for _ in 0..2 {
+        let (value, stopped) = drive(&mut s, json!(-30));
+        let bands = (5.3 + value) / (2600_f64.sqrt() * 1e-6);
+        assert!(stopped && bands > 1.4 && bands < 2.1, "{value}, {bands} bands short");
+    }
+}
+
+/// A short upright pin, 2 long, in a hole of radius 2 drilled across a plate 40 x 30 x 10 along y (its
+/// axis at x = 20, z = 5), driven up into the hole's ceiling, straight or slanting along x as well, to
+/// 3 along, in the plate. Its far top corner reaches the hole's wall first. Across the pin's levels the
+/// hole is as wide as at the top one, but nearer the top of the hole, over the pin's corner, it is
+/// narrower: the distance in the plane to the wall at the pin's levels is more than the corner has to
+/// go, up to about 10 times for the thinnest pin, so it is no gap for a move up. Closed in on from the
+/// start toward a placement just past the contact (in the hole's layer alone), the pin comes to rest
+/// clear of the plate and short of the contact; the drive stops short of it too, on the solids' meshes
+/// (taken as nearer by their chord tolerances).
+#[test]
+fn a_pin_driven_up_a_hole_across_stops_short_of_its_ceiling() {
+    // The pin's radius, how far off the hole's axis along x and where its foot starts, and the direction.
+    let cases = [
+        (0.9, 0.0, 4.0, [0.0, 0.0, 1.0]),
+        (0.5, 0.0, 4.0, [0.0, 0.0, 1.0]),
+        (0.2, 0.0, 4.0, [0.0, 0.0, 1.0]),
+        (0.2, 0.3, 3.5, [0.0, 0.0, 1.0]),
+        (0.9, 0.0, 4.0, [1.0, 0.0, 1.0]),
+        (0.2, 0.0, 4.0, [1.0, 0.0, 1.0]),
+    ];
+    let mut wrong = Vec::new();
+    for (radius, off, foot, way) in cases {
+        let mut s = Session::default();
+        let hole = json!({"radius": 2, "height": 40, "base": [20, -5, 5], "axis": [0, 1, 0], "operation": "cut"});
+        part(&mut s, "Plate", &[("solid.box", json!({"length": 40, "width": 30, "height": 10, "corner": [0, 0, 0]})), ("solid.cylinder", hole)]);
+        part(&mut s, "Pin", &[("solid.cylinder", json!({"radius": radius, "height": 2, "base": [20.0 + off, 15, foot]}))]);
+        jointed(&mut s, "slider", way, "Plate", "Pin");
+        assert_eq!(flat_pairs(&s), 1, "{radius} {off} {foot} {way:?}");
+        // Where the far top corner, `radius` further from the axis than the pin's middle, is 2 from it.
+        let along = 1.0 / way[0].det_hypot(way[2]);
+        let out = |d: f64| (off + radius + way[0] * along * d).det_hypot(foot + 2.0 - 5.0 + way[2] * along * d) - 2.0;
+        let (mut lo, mut hi) = (0.0, 3.0);
+        for _ in 0..200 {
+            let mid = 0.5 * (lo + hi);
+            if out(mid) < 0.0 { lo = mid } else { hi = mid }
+        }
+        let g = super::ContactGeometry::new(&s).unwrap();
+        let clear = |s: &Session| g.overlaps(s, &mut super::Spent::default(), true).unwrap().is_empty();
+        // Closed in on from the start toward 0.005 past the contact, the drive's contact off.
+        run(&mut s, "contact.enable_sets", json!({"enabled": false}));
+        let place = |s: &mut Session, along: f64| {
+            run(s, "joint.drive", json!({"joint": "Joint", "value": along}));
+        };
+        place(&mut s, lo + 0.005);
+        let hits = g.overlaps(&s, &mut super::Spent::default(), true).unwrap();
+        assert!(!hits.is_empty());
+        let rest = {
+            let mut stand = |t: f64| -> Result<std::sync::Arc<super::Stand>> {
+                place(&mut s, t);
+                Ok(std::sync::Arc::new(super::Stand { t, frames: g.frames(&s)? }))
+            };
+            let hi = stand(lo + 0.005).unwrap();
+            let at = stand(0.0).unwrap();
+            g.close_in(&mut stand, at, &hi, &hits, &mut super::MAX_ADVANCES.clone()).unwrap().t
+        };
+        place(&mut s, rest);
+        let rested = clear(&s);
+        place(&mut s, 0.0);
+        run(&mut s, "contact.enable_sets", json!({"enabled": true}));
+        let (value, stopped) = drive(&mut s, json!(3));
+        let short = lo - value;
+        let told = format!(
+            "radius {radius}, {off} off, foot {foot}, {way:?}: contact at {lo}; closed in to {rest}, clear {rested}; drive stopped {stopped} at {value}, {short} short, clear {}",
+            clear(&s)
+        );
+        eprintln!("{told}");
+        if !(rested && rest < lo && stopped && clear(&s) && short > 0.0 && short < 0.15) {
+            wrong.push(told);
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
 /// A rod slides down a bore along its own axis, a collar on it above a lip in the bore. The rod's end
