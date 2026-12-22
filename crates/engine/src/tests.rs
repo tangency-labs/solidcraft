@@ -2288,6 +2288,7 @@ mod nudge_slivers;
 mod openusd;
 mod path_scope;
 mod pleat_join;
+mod pocket_mitre_seam_copy_saved;
 mod primitive_points;
 mod rim_cut;
 mod robustness;

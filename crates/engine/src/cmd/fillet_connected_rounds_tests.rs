@@ -1714,6 +1714,58 @@ fn a_reopened_moved_or_mirrored_rounded_tip_takes_the_round_its_original_takes()
     }
 }
 
+/// #34474 review: a 40 × 40 × 20 plate ("Plate") with a 20 × 20 pocket 12 deep, the pocket's
+/// rim edges at its inside corner `(10, 10, 20)` rounded 3 mm ("Rim"), which meet in a mitre.
+fn rounded_pocket_plate() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 20, "body_name": "Plate", "name": "Plate"}));
+    let pocket = json!({"corner": [10, 10, 8], "length": 20, "width": 20, "height": 20, "operation": "cut", "targets": ["Plate"], "name": "Pocket"});
+    run(&mut s, "solid.box", pocket);
+    run(&mut s, "solid.fillet", json!({"edges": [[20, 10, 20], [10, 20, 20]], "radius": "3", "body": "Plate", "name": "Rim"}));
+    s
+}
+
+/// The mitre seam where the Rim's two rounds meet, at the pocket's inside corner.
+const POCKET_SEAM: [f64; 3] = [9.121320343559642, 9.121320343559642, 19.121320343559642];
+
+/// #34474 review: the pocket's mitre seam picked alone, rounded 1 mm without its tangent chain.
+/// On the plate the Rim made it is refused, as in 0.69.0 and main (it has no round of its own).
+/// On a copy, moved (by nothing or by 10 mm) or mirrored, 0.69.0 and main kept no rounds on
+/// record and rounded the seam as an edge of its own: one closed solid of 27120.686664 mm³
+/// (27120.154840 before it; 0.69.0's command line, SMLib's check after each step, gives
+/// 27120.68666370885 for the moved copies and 27120.68666370884 for the mirrored one). The copy
+/// now carries the Rim's rounds; the seam is still between them alone, so it is taken with the
+/// rounds the copy was made by (none), as before.
+#[test]
+fn a_pocket_mitre_seam_picked_alone_on_a_moved_or_mirrored_copy_is_rounded_as_in_0_69_0() {
+    let seam = |s: &mut Session, body: &str, at: [f64; 3]| {
+        let params = json!({"edges": [at], "radius": "1", "tangent_chain": false, "body": body, "name": "Seam"});
+        s.execute("solid.fillet", &params)
+    };
+    let mut original = rounded_pocket_plate();
+    let refused = seam(&mut original, "Plate", POCKET_SEAM).expect_err("the seam on the original has no round of its own");
+    assert!(refused.to_string().contains("where earlier rounds meet (a mitre)"), "{refused}");
+
+    let [x, y, z] = POCKET_SEAM;
+    for (what, command, params, body, at) in [
+        ("moved by nothing", "solid.move", json!({"bodies": ["Plate"], "translate": [0, 0, 0]}), "Plate", POCKET_SEAM),
+        ("moved by 10 mm", "solid.move", json!({"bodies": ["Plate"], "translate": [10, 0, 0]}), "Plate", [x + 10.0, y, z]),
+        (
+            "mirrored",
+            "solid.mirror",
+            json!({"bodies": ["Plate"], "plane": {"origin": [50, 0, 0], "normal": [1, 0, 0]}}),
+            "Plate (2)",
+            [100.0 - x, y, z],
+        ),
+    ] {
+        let mut s = rounded_pocket_plate();
+        run(&mut s, command, params);
+        seam(&mut s, body, at).unwrap_or_else(|e| panic!("{what}: the seam on the copy is rounded as 0.69.0 and main round it: {e}"));
+        let got = valid_volume(&mut s, body);
+        assert!((got - 27120.686664).abs() <= 1e-6, "{what}: {got} vs 0.69.0's and main's 27120.686664");
+    }
+}
+
 fn fixture(name: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(name)
 }

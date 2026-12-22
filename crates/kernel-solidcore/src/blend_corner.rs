@@ -379,10 +379,48 @@ fn between_rounds(h: &History, rounds: &[bool], edge: usize) -> bool {
 /// body's record of rounds takes. `Ok(None)` when none does, or when the rounds are not on record
 /// down to that corner. A picked seam between earlier rounds is refused unless a new edge of
 /// the same radius meets it: it has no round of its own.
-pub(crate) fn later_corners(body: &Body, picked: &[usize], sizes: &[f64], turn: crate::FilletTurn) -> Result<Option<(Later, Vec<(usize, f64)>)>> {
+///
+/// The refusal holds for rounds the body was made by ([`RoundsOf::Made`], down from the body),
+/// not for rounds a move or a mirror carried ([`RoundsOf::Moved`]): a copy had no rounds on
+/// record before #34473, so such a seam on it was rounded as an edge of its own, and saved
+/// designs that do that must keep building. Where only the carried rounds make a pick such a
+/// seam, the pick is taken as before: with the rounds made on the body alone.
+pub(crate) fn later_corners(body: &Body, picked: &[usize], sizes: &[f64], turn: crate::FilletTurn) -> Result<Found> {
     // The rounds on record, latest first: each one's body before it and the body over that.
     let levels = round_levels(body);
-    let Some((_, deepest)) = levels.last() else { return Ok(None) };
+    match later_over(&levels, body, picked, sizes, turn)? {
+        Some(later) => Ok(later),
+        None => {
+            // A seam picked alone. The rounds made on the body itself, down to the first record a
+            // move carried: the levels a copy had on record before its rounds were carried.
+            let mut own = 0;
+            let mut at = body.rounds.as_deref().and_then(RoundsOf::made);
+            while let Some(r) = at {
+                own += 1;
+                at = r.before.rounds.as_deref().and_then(RoundsOf::made);
+            }
+            let made = levels.get(..own).unwrap_or(&levels);
+            if made.len() < levels.len()
+                && let Some(later) = later_over(made, body, picked, sizes, turn)?
+            {
+                return Ok(later);
+            }
+            Err(KernelError::Invalid(
+                "fillet: a picked edge is where earlier rounds meet (a mitre), which has no round of its own: pick the edge that runs \
+                 into that corner, at its radius, and the corner is rounded again with it"
+                    .into(),
+            ))
+        }
+    }
+}
+
+/// What [`later_corners`] finds: the blend to make and the new edges, if a later round is one.
+pub(crate) type Found = Option<(Later, Vec<(usize, f64)>)>;
+
+/// [`later_corners`] over the rounds `levels` (latest first, from [`round_levels`]): `None` when a
+/// picked seam between those rounds meets no new edge of its radius.
+fn later_over(levels: &[(Rounds, History)], body: &Body, picked: &[usize], sizes: &[f64], turn: crate::FilletTurn) -> Result<Option<Found>> {
+    let Some((_, deepest)) = levels.last() else { return Ok(Some(None)) };
     let rounds = rounds_of(deepest);
     let topology = body.topology();
     let ends = |e: usize| topology.edge_vertices(e).unwrap_or([u32::MAX; 2]);
@@ -394,24 +432,20 @@ pub(crate) fn later_corners(body: &Body, picked: &[usize], sizes: &[f64], turn: 
     for (seam, size) in &seam_picks {
         let meets = new.iter().any(|(e, r)| r.to_bits() == size.to_bits() && ends(*e).iter().any(|v| ends(*seam).contains(v)));
         if !meets {
-            return Err(KernelError::Invalid(
-                "fillet: a picked edge is where earlier rounds meet (a mitre), which has no round of its own: pick the edge that runs \
-                 into that corner, at its radius, and the corner is rounded again with it"
-                    .into(),
-            ));
+            return Ok(None);
         }
     }
     if seams.is_empty() {
-        return Ok(None);
+        return Ok(Some(None));
     }
     // The latest round from which on every seam is between rounds on record.
     let Some(level) = levels.iter().position(|(_, h)| {
         let rounds = rounds_of(h);
         seams.iter().all(|s| between_rounds(h, &rounds, *s))
     }) else {
-        return Ok(None);
+        return Ok(Some(None));
     };
-    let Some((base, chain)) = levels.get(level).map(|(r, h)| (r.before.clone(), h.clone())) else { return Ok(None) };
+    let Some((base, chain)) = levels.get(level).map(|(r, h)| (r.before.clone(), h.clone())) else { return Ok(Some(None)) };
     // Every round's edges from that level on, in `base`'s edge order, with each feature's turn
     // choice and chronological group (`0` for the earliest round at `levels[level]`, up to
     // `level` for the latest earlier round at `levels[0]`, and `level + 1` for the new edges).
@@ -424,18 +458,18 @@ pub(crate) fn later_corners(body: &Body, picked: &[usize], sizes: &[f64], turn: 
                 None => Some(*e),
                 Some(h) => edge_origin(h, *e),
             };
-            let Some(at) = at else { return Ok(None) };
+            let Some(at) = at else { return Ok(Some(None)) };
             edges.push((at, *radius, r.turn, group));
         }
     }
     let new_group = u32::try_from(level + 1).unwrap_or(u32::MAX);
     let mut mapped = Vec::with_capacity(new.len());
     for (e, radius) in &new {
-        let Some(at) = edge_origin(&chain, *e) else { return Ok(None) };
+        let Some(at) = edge_origin(&chain, *e) else { return Ok(Some(None)) };
         mapped.push((*e, at));
         edges.push((at, *radius, turn, new_group));
     }
-    Ok(Some((Later { base, edges, chain, new: mapped, seams }, new)))
+    Ok(Some(Some((Later { base, edges, chain, new: mapped, seams }, new))))
 }
 
 /// Undirected face-adjacency lists built from `edges` (excluding self-pairs), sorted and
