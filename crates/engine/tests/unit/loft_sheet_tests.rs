@@ -280,3 +280,77 @@ fn a_surface_loft_that_runs_out_and_back_is_kept_by_the_sections_order() {
         assert!(first.max.z < 10.0 + 1e-6 && middle.max.z > 19.0, "{off}: the first part stops at z = 10: {first:?}, {middle:?}");
     }
 }
+
+/// A closed section on the plane `z` up: a circle of radius `r`, or a square `r` to each side.
+fn closed_section(s: &mut Session, name: &str, z: f64, r: f64, square: bool) {
+    run(s, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": name}));
+    if square {
+        run(s, "sketch.line", json!({"points": [[-r, -r], [r, -r], [r, r], [-r, r], [-r, -r]]}));
+    } else {
+        run(s, "sketch.circle.center", json!({"center": [0, 0], "radius": r}));
+    }
+    run(s, "sketch.finish", json!({}));
+}
+
+/// A surface loft through three sections (`extra` its other settings), whole and kept to each side
+/// of the middle one: the two parts make up the whole and meet at the middle section's height.
+fn kept_parts(s: &mut Session, sections: &Value, extra: &Value, what: &str) -> [f64; 3] {
+    for (name, keep) in [("Whole", json!(null)), ("First", json!([0, 1])), ("Second", json!([1, 2]))] {
+        let mut p = json!({"sections": sections, "keep_between": keep, "body_name": name});
+        p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let made = s.execute("surface.loft", &p);
+        assert!(made.is_ok(), "{what} {name}: {:?}", made.err().map(|e| e.to_string()));
+    }
+    let [whole, first, second] = ["Whole", "First", "Second"].map(|b| measure(s, b));
+    assert!((first.area + second.area - whole.area).abs() < 1e-6 * whole.area, "{what}: {} + {} is {}", first.area, second.area, whole.area);
+    let middle = 0.5 * (whole.bbox.min.z + whole.bbox.max.z);
+    assert!((first.bbox.max.z - middle).abs() < 1e-5 && (second.bbox.min.z - middle).abs() < 1e-5, "{what}: the parts meet at z = {middle}");
+    [whole.area, first.area, second.area]
+}
+
+/// Closed sections, their ends plain or square to their planes, one wall or four: the loft is its
+/// own mirror image in the middle section's plane, so each part is half of it.
+#[test]
+fn a_closed_surface_loft_kept_to_each_side_of_its_middle_section_is_halved() {
+    for (square, ends) in [(false, "g0"), (false, "g1"), (true, "g0"), (true, "g1")] {
+        let mut s = crate::session();
+        for (name, z, r) in [("A", 0.0, 10.0), ("B", 20.0, 14.0), ("C", 40.0, 10.0)] {
+            closed_section(&mut s, name, z, r, square);
+        }
+        let sections = json!([{"sketch": "A", "profiles": [0]}, {"sketch": "B", "profiles": [0]}, {"sketch": "C", "profiles": [0]}]);
+        let what = format!("square {square}, ends {ends}");
+        let [whole, first, _] = kept_parts(&mut s, &sections, &json!({"continuity": [ends, ends]}), &what);
+        assert!((first - whole / 2.0).abs() < 1e-6 * whole, "{what}: {first} is half of {whole}");
+    }
+}
+
+/// The parabola sheet of `a_surface_loft_kept_between_two_sections_is_the_whole_lofts_part_between_them`
+/// through lines drawn in 3D sketches: the same closed form, 100 (√2 + asinh 1).
+#[test]
+fn a_surface_loft_of_3d_sketch_sections_is_kept_between_two_of_them() {
+    let mut s = crate::session();
+    for (name, y, z) in [("A", 0.0, 0.0), ("B", 5.0, 10.0), ("C", 0.0, 20.0)] {
+        run(&mut s, "sketch.create3d", json!({"name": name}));
+        run(&mut s, "sketch.line3d", json!({"points": [[-10.0, y, z], [10.0, y, z]]}));
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let sections = json!([{"sketch": "A", "curves": ["w1"]}, {"sketch": "B", "curves": ["w1"]}, {"sketch": "C", "curves": ["w1"]}]);
+    let [_, first, _] = kept_parts(&mut s, &sections, &json!({}), "3D sketches");
+    let exact = 100.0 * (2f64.sqrt() + 1f64.det_asinh());
+    assert!((first - exact).abs() < 1e-6 * exact, "{first} vs {exact}");
+}
+
+/// With a guide rail through the sections' ends the parts still make up the whole. They are not
+/// halves: the railed loft is not quite its own mirror image.
+#[test]
+fn a_surface_loft_along_a_rail_is_kept_between_two_of_its_sections() {
+    let mut s = crate::session();
+    for (name, y, z) in [("A", 0.0, 0.0), ("B", 5.0, 10.0), ("C", 0.0, 20.0)] {
+        line_section(&mut s, name, y, z);
+    }
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [10, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "Rail"}));
+    run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [5, 10], [0, 20]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let sections = json!([{"sketch": "A", "curves": ["l"]}, {"sketch": "B", "curves": ["l"]}, {"sketch": "C", "curves": ["l"]}]);
+    kept_parts(&mut s, &sections, &json!({"rails": [{"sketch": "Rail", "curves": ["s1"]}]}), "railed");
+}

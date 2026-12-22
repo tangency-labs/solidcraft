@@ -56,7 +56,9 @@ impl Curve {
             // rational one's are.
             let mut net = piece.cpts().to_vec();
             if !self.is_rational() {
-                net.iter_mut().for_each(|c| c.w = 1.0);
+                for c in &mut net {
+                    c.w = 1.0;
+                }
             }
             if net.iter().any(|c| c.w.is_nan() || c.w <= 0.0) {
                 return Err(SolidError::invalid_input(
