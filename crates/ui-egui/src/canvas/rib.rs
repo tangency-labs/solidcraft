@@ -9,38 +9,58 @@ use cad_geom::extrude::WallFrame;
 use solidcraft_engine::doc::ModelState;
 use std::sync::{Arc, Weak};
 
-#[derive(Clone)]
 struct Placement {
     model: Weak<ModelState>,
+    picks: Vec<solidcraft_engine::Sel>,
+    active_sketch: Option<u64>,
+    web: bool,
+    normal: bool,
+    width: f64,
     frame: WallFrame,
+    toward_back: bool,
     stops: [Option<Stop>; 4],
 }
 
-// Reuse the exact hits until the path, plane or model moves. Changing the
-// length or the width does not need another round of intersection tests.
-fn placement(app: &SolveApp, ctx: &egui::Context, d: &Dialog) -> Option<Placement> {
+// Check the selection before resolving even the first curve. Width controls
+// the spacing of the support probes. Depth and flip reuse the same hits.
+fn placement(app: &SolveApp, ctx: &egui::Context, d: &Dialog, width: f64) -> Option<Arc<Placement>> {
     let Kind::Rib { web, normal, .. } = d.kind else { return None };
     let picks = crate::dialogs::sels(d, 0);
-    let sketch = crate::dialogs::picks_sketch(app, picks, None)?;
     let st = crate::open_meshing::session_world(&app.session);
+    let model = Arc::downgrade(&st);
+    let active_sketch = app.session.active_sketch;
+    let id = egui::Id::unique("sc_rib_placement");
+    if let Some(cache) = ctx.data(|m| m.get_temp::<Arc<Placement>>(id))
+        && cache.model.ptr_eq(&model)
+        && cache.active_sketch == active_sketch
+        && cache.web == web
+        && cache.normal == normal
+        && cache.width == width
+        && cache.picks == picks
+    {
+        return Some(cache);
+    }
+    let sketch = crate::dialogs::picks_sketch(app, picks, None)?;
     let ss = st.sketch(sketch)?;
     let mut ids = picks.curve_ids();
     if web {
         ids.truncate(1);
     }
     let path = ss.rib_path(&ids).ok()?;
-    let (middle, tangent) = poly_mid(&path)?;
-    let frame = WallFrame::from_path(ss.plane, &path, middle, tangent, normal)?;
-    let model = Arc::downgrade(&st);
-    let id = egui::Id::unique("sc_rib_placement");
-    if let Some(cache) = ctx.data(|m| m.get_temp::<Placement>(id))
-        && cache.frame == frame
-        && cache.model.ptr_eq(&model)
-    {
-        return Some(cache);
-    }
+    let frame = WallFrame::from_path(ss.plane, &path, normal)?;
     let bodies = st.bodies.iter().map(|b| &b.body).collect::<Vec<_>>();
-    let hits = solidcraft_engine::kernel::fire_rays_at(&bodies, &frame.rays(), true);
+    let mut rays = frame.rays().to_vec();
+    let first_probe = rays.len();
+    rays.extend(frame.support_rays(ss.plane, &path, width, normal));
+    let hits = solidcraft_engine::kernel::fire_rays_at(&bodies, &rays, true);
+    let support = |side: usize| {
+        hits.iter()
+            .skip(first_probe + side)
+            .step_by(2)
+            .filter_map(|row| row.iter().filter_map(|a| a.hit.as_ref().ok().map(|h| h.depth)).min_by(f64::total_cmp))
+            .fold((0, f64::INFINITY), |(count, near), depth| (count + 1, near.min(depth)))
+    };
+    let toward_back = cad_geom::extrude::wall_faces_back(normal, support(0), support(1));
     let stops = std::array::from_fn(|i| {
         hits.get(i)?
             .iter()
@@ -50,7 +70,7 @@ fn placement(app: &SolveApp, ctx: &egui::Context, d: &Dialog) -> Option<Placemen
             })
             .min_by(|a, b| a.distance.total_cmp(&b.distance))
     });
-    let result = Placement { model, frame, stops };
+    let result = Arc::new(Placement { model, picks: picks.to_vec(), active_sketch, web, normal, width, frame, toward_back, stops });
     ctx.data_mut(|m| m.insert_temp(id, result.clone()));
     Some(result)
 }
@@ -84,15 +104,14 @@ fn end_mode<'a>(d: &'a mut Dialog, key: &str) -> Option<&'a mut usize> {
 }
 
 pub(super) fn show(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj: &Proj, d: &mut Dialog) -> Option<()> {
-    let Placement { frame, stops, .. } = placement(app, ui.ctx(), d)?;
     let Kind::Rib { normal, flip, symmetric, extend, ref thickness, ref depth, .. } = d.kind else { return None };
     let doc = &app.session.doc;
     let length = |v: &str| crate::length_input::eval(doc, v, ValueKind::Length).ok().filter(|x| x.is_finite());
     let width = length(thickness).unwrap_or_default();
-    let [front, back, start, end] = stops;
-    // The in-plane command prefers the nearer support for a tie. A Normal
-    // wall prefers the positive side when both sides meet material.
-    let toward_back = back.as_ref().is_some_and(|b| front.as_ref().is_none_or(|a| !normal && b.distance < a.distance));
+    let placement = placement(app, ui.ctx(), d, width)?;
+    let frame = placement.frame;
+    let [front, back, start, end] = placement.stops.clone();
+    let toward_back = placement.toward_back;
     let reverse = toward_back ^ (flip && !symmetric);
     let stop = if reverse { back } else { front };
     let height = length(depth).or_else(|| stop.as_ref().map(|s| s.distance)).unwrap_or_default();

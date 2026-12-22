@@ -2169,7 +2169,6 @@ crates/ui-egui/src/canvas.rs:nearest_on_polyline dot=2
 crates/ui-egui/src/canvas.rs:offset_plane_quad cross=2,normalized=1
 crates/ui-egui/src/canvas.rs:past_arrow normalized=1
 crates/ui-egui/src/canvas.rs:pick_number_rects normalized=1
-crates/ui-egui/src/canvas.rs:poly_mid normalized=1
 crates/ui-egui/src/canvas.rs:radius_spline_handles components=1,distance=1,dot=3
 crates/ui-egui/src/canvas.rs:revolve_axis normalized=1
 crates/ui-egui/src/canvas.rs:rotation_handle dot=4

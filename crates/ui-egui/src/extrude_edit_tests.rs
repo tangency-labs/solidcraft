@@ -3241,6 +3241,8 @@ fn rib_depth_handle_preserves_width_sketch_and_cancel() {
         let mut h = Harness::new();
         h.app.home.open = false;
         h.app.run("solid.box", json!({"corner":[0,0,0],"length":40,"width":20,"height":3,"body_name":"Base"})).unwrap();
+        // Both midpoint rays hit, but only the plate below supports the entire path.
+        h.app.run("solid.box", json!({"corner":[19,8,18],"length":2,"width":4,"height":2,"body_name":"Top"})).unwrap();
         h.app.run("sketch.create", json!({"plane":"XY","offset":15,"name":"Route"})).unwrap();
         h.app.run("sketch.line", json!({"points":[[5,10],[35,10]],"ids":["line"]})).unwrap();
         h.app.run("sketch.finish", json!({})).unwrap();
