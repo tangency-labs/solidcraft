@@ -1,0 +1,1 @@
+boolean: a join, cut or intersection that evaluates an offset surface at a boundary its base collapses to one point reads the exact limits of its normal there, also where that normal turns along it (#28775, #28776)
