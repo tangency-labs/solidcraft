@@ -2857,7 +2857,11 @@ mod tests {
     /// within the rib's sections and the curves' widened boxes within the plane's domain,
     /// so the last span is certified as the others are and the rib is built (it was refused
     /// as not certified, 1016 spans halved), within the tolerance of both surfaces; the
-    /// same with the plane's axes swapped, its sections along `u`.
+    /// same with the plane's axes swapped, its sections along `u`; and the same with the
+    /// plane ending along the rib too where the rib does, so that the rib's far end is a
+    /// corner of the plane's domain, at its last or its first parameter along the edge
+    /// (#15082: a chamfer whose edge is shorter than the rib, its plane continued to the
+    /// rib's end).
     #[test]
     fn a_planar_chamfer_rib_ending_on_the_planes_domain_end_is_built() {
         use crate::geom::extent2d::Extent2d;
@@ -2894,17 +2898,26 @@ mod tests {
         let start = p(3.5, 30.0, 10.0);
         let other = p(5.0, 28.5, 10.0 + (100.0_f64 - 8.5 * 8.5).sqrt());
         let tol = 4e-5;
-        // the plane with its sections along `v` (the report's) and along `u`
-        for (x, y, scale) in [
-            (along, across, Vec2::new(length, width)),
-            (across, along, Vec2::new(width, length)),
+        let back = Vec3::new(0.0, 0.0, -1.0);
+        // the plane past the rib's far end, ending there, and starting there
+        for (z, along, length) in [
+            (-5.0, along, length),
+            (-5.0, along, other.z + 5.0),
+            (other.z, back, length),
         ] {
-            let unit = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
-            let fillet = Surface::from(Plane::new(p(3.5, 30.0, -5.0), x, y, scale, &unit));
-            let rib = tangent_end_rib(&k, &fillet, &end, 1, start, other, None, false, tol, 0.0)
-                .unwrap_or_else(|e| panic!("{e:?}"));
-            let worst = farthest_off(&k, &rib, &fillet, &end);
-            assert!(worst <= tol, "{worst:e}");
+            // the plane with its sections along `v` (the report's) and along `u`
+            for (x, y, scale) in [
+                (along, across, Vec2::new(length, width)),
+                (across, along, Vec2::new(width, length)),
+            ] {
+                let unit = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+                let fillet = Surface::from(Plane::new(p(3.5, 30.0, z), x, y, scale, &unit));
+                let rib =
+                    tangent_end_rib(&k, &fillet, &end, 1, start, other, None, false, tol, 0.0)
+                        .unwrap_or_else(|e| panic!("{z} {length}: {e:?}"));
+                let worst = farthest_off(&k, &rib, &fillet, &end);
+                assert!(worst <= tol, "{z} {length}: {worst:e}");
+            }
         }
     }
 

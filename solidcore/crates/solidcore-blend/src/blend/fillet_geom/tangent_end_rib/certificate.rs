@@ -32,7 +32,15 @@
 //! every polynomial piece the box covers, hulled: across a knot line inside the box only
 //! where the face is at least `C^1` (the remainder needs `e'` continuous), and past the
 //! knots on its end piece continued (a box reaches past them only by its rounding at a
-//! domain's end); a blend by its definition by the definition's enclosure
+//! domain's end). A plane clamps its parameters to its domain, so past it the kernel gives
+//! the plane's border; the rib's far end can lie on a corner of that domain, and rounding
+//! alone then carries its box past it, where the clamped point no longer moves and no root
+//! is the only one (#15082). So the pieces take `S` and `E` as the whole plane, the plane's
+//! own polynomial continued: the root they enclose is a point of the plane, and how far it
+//! may lie past the domain, where the kernel evaluates the domain's end instead, is added
+//! to the curves' distances from it ([`Face::evaluated`]). The bound about the tangent end
+//! takes the plane inside its domain only. A blend by its definition is enclosed by the
+//! definition's enclosure
 //! ([`definition_partials_over_box`], the ball's circle of one radius between NURBS faces),
 //! so that the bound is against the definition, with nothing added for its net.
 //!
@@ -158,7 +166,8 @@ pub(super) enum Face<'f> {
     /// NURBS data: a NURBS face, a face that is one (plane, revolution, sphere, ...), or a
     /// blend inside a scope that answers by its net. `past_knots`: whether the face is
     /// evaluated past its knots as its end piece continued; a plane clamps its parameters
-    /// to its domain, its net's knots, so a box past them is not enclosed.
+    /// to its domain, its net's knots, so a box past them is enclosed only where the plane
+    /// is continued ([`Past`]).
     Nurbs { net: Nurbs, past_knots: bool },
     /// A blend evaluated by its definition, enclosed by the definition
     /// ([`definition_enclosable`]); its net only seeds the enclosure's feet.
@@ -219,35 +228,63 @@ impl<'f> Face<'f> {
 }
 
 impl Face<'_> {
-    /// The part of the box `u x v` at which the kernel evaluates the face for a parameter
-    /// in it: a face not evaluated past its knots (a plane) clamps a parameter to its
-    /// domain, to the nearest value inside, so for it the box's part inside the domain (the
-    /// box itself where it has none: the face is not enclosed there); any other face, the
-    /// box.
-    fn evaluated(&self, u: Ivl, v: Ivl) -> (Ivl, Ivl) {
+    /// The domain `[u, v]` the kernel clamps the face's parameters to, or `None` where it
+    /// evaluates the face past its knots.
+    fn clamped_to(&self) -> Option<[Ivl; 2]> {
         let Face::Nurbs {
             net,
             past_knots: false,
         } = self
         else {
-            return (u, v);
+            return None;
         };
-        let inside = |x: Ivl, knots: &[f64], p: usize, n: usize| {
-            let (Ok(p), Ok(n)) = (isize::try_from(p), isize::try_from(n)) else {
-                return x;
-            };
-            let (lo, hi) = (cmax(x.lo, knot(knots, p)), cmin(x.hi, knot(knots, n)));
-            if lo <= hi {
-                Ivl::new(lo, hi)
-            } else {
-                x
-            }
+        let range = |knots: &[f64], p: usize, n: usize| {
+            let (p, n) = (isize::try_from(p).ok()?, isize::try_from(n).ok()?);
+            Some(Ivl::new(knot(knots, p), knot(knots, n)))
         };
-        (
-            inside(u, &net.u, net.p, net.nu),
-            inside(v, &net.v, net.q, net.nv),
-        )
+        Some([range(&net.u, net.p, net.nu)?, range(&net.v, net.q, net.nv)?])
     }
+
+    /// Where the kernel evaluates the face for a parameter within `r` of the rib's, which
+    /// lies in the box `y` (per parameter): the box that holds the rib's parameter and the
+    /// one the kernel evaluates at, and how far apart the two are at most. A face evaluated
+    /// past its knots takes the parameter as it is: `y` widened by `r`, and `r`. A face
+    /// that clamps its parameters ([`Self::clamped_to`]) takes the nearest value inside its
+    /// domain, `P(x)`; as `P` brings no two parameters farther apart,
+    /// `|P(x) − y| <= |P(x) − P(y)| + |P(y) − y| <= r + |P(y) − y|`, the last how far `y`
+    /// lies past the domain (0 inside it).
+    fn evaluated(&self, y: [Ivl; 2], r: [f64; 2]) -> ([Ivl; 2], [f64; 2]) {
+        let [(yu, ru), (yv, rv)] = [(y[0], r[0]), (y[1], r[1])];
+        let wide = |x: Ivl, r: f64| x + Ivl::new(-r, r);
+        let Some([du, dv]) = self.clamped_to() else {
+            return ([wide(yu, ru), wide(yv, rv)], r);
+        };
+        let along = |x: Ivl, r: f64, d: Ivl| {
+            let w = wide(x, r);
+            let clamp = |a: f64| cmin(cmax(a, d.lo), d.hi);
+            let past = cmax(
+                (Ivl::from(d.lo) - Ivl::from(x.lo)).hi,
+                (Ivl::from(x.hi) - Ivl::from(d.hi)).hi,
+            );
+            let far = if x.lo >= d.lo && x.hi <= d.hi {
+                r
+            } else {
+                (Ivl::from(r) + Ivl::from(past)).hi
+            };
+            (Ivl::new(clamp(w.lo), clamp(w.hi)).hull(x), far)
+        };
+        let ((bu, fu), (bv, fv)) = (along(yu, ru, du), along(yv, rv, dv));
+        ([bu, bv], [fu, fv])
+    }
+}
+
+/// How a box past the domain of a face that clamps its parameters (a plane) is taken.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Past {
+    /// Not enclosed.
+    Refused,
+    /// The face's own polynomial continued: a plane is the whole plane.
+    Continued,
 }
 
 /// The parts of `[lo, hi]` on the pieces of a knot vector: inside the knots cut at the
@@ -304,8 +341,22 @@ type CellCuts = (Vec<(f64, f64, usize)>, Vec<(f64, f64, usize)>);
 /// ([`definition_partials`]) less `o`, which is not taken about `o`. `None` where a part
 /// is not enclosed.
 fn partials_about(f: &Face<'_>, u: Ivl, v: Ivl, lk: usize, o: [f64; 3]) -> Option<Partials<Ivl>> {
+    partials_about_in(f, u, v, lk, o, Past::Refused)
+}
+
+/// [`partials_about`] with a box past the domain of a face that clamps its parameters taken
+/// as `past` says. A box without finite ends is not enclosed there: no polynomial is
+/// bounded over it.
+fn partials_about_in(
+    f: &Face<'_>,
+    u: Ivl,
+    v: Ivl,
+    lk: usize,
+    o: [f64; 3],
+    past: Past,
+) -> Option<Partials<Ivl>> {
     let (n, past_knots) = match f {
-        Face::Nurbs { net, past_knots } => (net, *past_knots),
+        Face::Nurbs { net, past_knots } => (net, taken_past(*past_knots, u, v, past)),
         Face::Definition { .. } => {
             let mut p = definition_partials(f, u, v, lk)?;
             let [x, y, z] = o.map(Ivl::from);
@@ -346,8 +397,21 @@ fn definition_partials(f: &Face<'_>, u: Ivl, v: Ivl, lk: usize) -> Option<Partia
 /// of `S − o` ([`partials_about`]) with `o` the face's point at the box's middle, `o` added
 /// back to `P[0][0]`; for a definition its enclosure. `None` where a part is not enclosed.
 fn partials_over(f: &Face<'_>, u: Ivl, v: Ivl, lk: usize) -> Option<Partials<Ivl>> {
+    partials_over_in(f, u, v, lk, Past::Refused)
+}
+
+/// Whether a box is enclosed past a face's knots: where the kernel evaluates the face there
+/// (`past_knots`), or, for a face that clamps, where `past` continues it and the box is
+/// finite.
+fn taken_past(past_knots: bool, u: Ivl, v: Ivl, past: Past) -> bool {
+    past_knots || (past == Past::Continued && u.is_finite() && v.is_finite())
+}
+
+/// [`partials_over`] with a box past the domain of a face that clamps its parameters taken
+/// as `past` says ([`partials_about_in`]).
+fn partials_over_in(f: &Face<'_>, u: Ivl, v: Ivl, lk: usize, past: Past) -> Option<Partials<Ivl>> {
     let (n, past_knots) = match f {
-        Face::Nurbs { net, past_knots } => (net, *past_knots),
+        Face::Nurbs { net, past_knots } => (net, taken_past(*past_knots, u, v, past)),
         Face::Definition { .. } => return definition_partials(f, u, v, lk),
     };
     let (um, vm) = (u.mid(), v.mid());
@@ -360,7 +424,7 @@ fn partials_over(f: &Face<'_>, u: Ivl, v: Ivl, lk: usize) -> Option<Partials<Ivl
         .ok()?
         .at(0, 0);
     let o = [o.x.mid(), o.y.mid(), o.z.mid()];
-    let mut out = partials_about(f, u, v, lk, o)?;
+    let mut out = partials_about_in(f, u, v, lk, o, past)?;
     let [x, y, z] = o.map(Ivl::from);
     out.set(0, 0, v_add(out.at(0, 0), V3 { x, y, z }));
     Some(out)
@@ -617,16 +681,46 @@ impl Rib<'_, '_> {
         alpha: Ivl,
         lk: usize,
     ) -> Option<impl Fn(usize, usize) -> V3<Ivl>> {
-        self.fillet_about(sigma, alpha, lk, None)
+        self.fillet_in(sigma, alpha, lk, None, Past::Refused)
     }
 
-    /// [`Self::fillet_over`] of `S − o` (`None`: of `S`).
+    /// [`Self::fillet_over`] of `S − o`.
     fn fillet_about(
         &self,
         sigma: Ivl,
         alpha: Ivl,
         lk: usize,
+        o: [f64; 3],
+    ) -> Option<impl Fn(usize, usize) -> V3<Ivl>> {
+        self.fillet_in(sigma, alpha, lk, Some(o), Past::Refused)
+    }
+
+    /// [`Self::fillet_over`] of the fillet surface continued past its domain
+    /// ([`Past::Continued`]), as the pieces take it (module docs).
+    fn fillet_on(
+        &self,
+        sigma: Ivl,
+        alpha: Ivl,
+        lk: usize,
+    ) -> Option<impl Fn(usize, usize) -> V3<Ivl>> {
+        self.fillet_in(sigma, alpha, lk, None, Past::Continued)
+    }
+
+    /// The end surface's partials over `u x v`, continued past its domain as
+    /// [`Self::fillet_on`] continues the fillet surface.
+    fn end_on(&self, u: Ivl, v: Ivl, lk: usize) -> Option<Partials<Ivl>> {
+        partials_over_in(self.end, u, v, lk, Past::Continued)
+    }
+
+    /// The fillet surface's partials, less `o` where one is given, past its domain as
+    /// `past` says.
+    fn fillet_in(
+        &self,
+        sigma: Ivl,
+        alpha: Ivl,
+        lk: usize,
         o: Option<[f64; 3]>,
+        past: Past,
     ) -> Option<impl Fn(usize, usize) -> V3<Ivl>> {
         let section = self.section;
         let (u, v) = if section == 0 {
@@ -635,8 +729,8 @@ impl Rib<'_, '_> {
             (alpha, sigma)
         };
         let p = match o {
-            Some(o) => partials_about(self.fillet, u, v, lk, o)?,
-            None => partials_over(self.fillet, u, v, lk)?,
+            Some(o) => partials_about_in(self.fillet, u, v, lk, o, past)?,
+            None => partials_over_in(self.fillet, u, v, lk, past)?,
         };
         Some(move |i, j| if section == 0 { p.at(i, j) } else { p.at(j, i) })
     }
@@ -645,10 +739,12 @@ impl Rib<'_, '_> {
     /// that `F` carries the rounding of their distance from it, not from the origin.
     fn value(&self, t: Ivl, y: [Ivl; 3]) -> Option<[Ivl; 3]> {
         let [a, u, v] = y;
-        let o = partials_over(self.end, Ivl::from(u.mid()), Ivl::from(v.mid()), 0)?.at(0, 0);
+        let o = self
+            .end_on(Ivl::from(u.mid()), Ivl::from(v.mid()), 0)?
+            .at(0, 0);
         let o = [o.x.mid(), o.y.mid(), o.z.mid()];
-        let s = self.fillet_about(self.sigma(t).0, a, 0, Some(o))?;
-        let e = partials_about(self.end, u, v, 0, o)?;
+        let s = self.fillet_in(self.sigma(t).0, a, 0, Some(o), Past::Continued)?;
+        let e = partials_about_in(self.end, u, v, 0, o, Past::Continued)?;
         let f = v_sub(s(0, 0), e.at(0, 0));
         Some(arr(match self.shift(t) {
             Some([l, ..]) => v_add(f, l),
@@ -658,8 +754,8 @@ impl Rib<'_, '_> {
 
     fn columns(&self, t: Ivl, y: [Ivl; 3]) -> Option<[[Ivl; 3]; 3]> {
         let [a, u, v] = y;
-        let s = self.fillet_over(self.sigma(t).0, a, 1)?;
-        let e = partials_over(self.end, u, v, 1)?;
+        let s = self.fillet_on(self.sigma(t).0, a, 1)?;
+        let e = self.end_on(u, v, 1)?;
         Some([arr(s(0, 1)), arr(neg(e.at(1, 0))), arr(neg(e.at(0, 1)))])
     }
 
@@ -732,10 +828,10 @@ impl Rib<'_, '_> {
                 return Ok(None);
             };
             let (sigma, ds, _) = self.sigma(t);
-            let Some(s) = self.fillet_over(sigma, ca, 1) else {
+            let Some(s) = self.fillet_on(sigma, ca, 1) else {
                 return Ok(None);
             };
-            let Some(e) = partials_over(self.end, cu, cv, 1) else {
+            let Some(e) = self.end_on(cu, cv, 1) else {
                 return Ok(None);
             };
             // F_y c′ = F_y beta + 2 (t − t_m) (F_y gamma): each product summed over the
@@ -781,7 +877,7 @@ impl Rib<'_, '_> {
     fn errors_at(&self, t: f64, y: [Ivl; 3]) -> Option<[f64; 7]> {
         let at = Ivl::from(t);
         let [a, u, v] = y;
-        let x = partials_over(self.end, u, v, 0)?.at(0, 0);
+        let x = self.end_on(u, v, 0)?.at(0, 0);
         // the rib's point: the end surface's, or with a standoff that point less lambda n
         let x = match self.shift(at) {
             Some([l, ..]) => v_sub(x, l),
@@ -813,8 +909,8 @@ impl Rib<'_, '_> {
     fn second_over(&self, t: Ivl, y: [Ivl; 3]) -> Option<[f64; 7]> {
         let [a, u, v] = y;
         let (_, ds, dds) = self.sigma(t);
-        let s = self.fillet_over(self.sigma(t).0, a, 2)?;
-        let e = partials_over(self.end, u, v, 2)?;
+        let s = self.fillet_on(self.sigma(t).0, a, 2)?;
+        let e = self.end_on(u, v, 2)?;
         let cols = [s(0, 1), neg(e.at(1, 0)), neg(e.at(0, 1))];
         let shift = self.shift(t);
         // J y' = −S_sigma sigma' (with a standoff, less lambda' n)
@@ -875,8 +971,8 @@ impl Rib<'_, '_> {
     fn first_over(&self, t: Ivl, y: [Ivl; 3]) -> Option<[f64; 7]> {
         let [a, u, v] = y;
         let (sigma, ds, _) = self.sigma(t);
-        let s = self.fillet_over(sigma, a, 1)?;
-        let e = partials_over(self.end, u, v, 1)?;
+        let s = self.fillet_on(sigma, a, 1)?;
+        let e = self.end_on(u, v, 1)?;
         let cols = [s(0, 1), neg(e.at(1, 0)), neg(e.at(0, 1))];
         let shift = self.shift(t);
         let known = v_scale(s(1, 0), ds);
@@ -962,8 +1058,8 @@ impl Rib<'_, '_> {
     /// or its middle is singular.
     fn contraction_over(&self, t: Ivl, y: [Ivl; 3]) -> Option<f64> {
         let [a, u, v] = y;
-        let s = self.fillet_over(self.sigma(t).0, a, 1)?;
-        let e = partials_over(self.end, u, v, 1)?;
+        let s = self.fillet_on(self.sigma(t).0, a, 1)?;
+        let e = self.end_on(u, v, 1)?;
         let cols = [s(0, 1), neg(e.at(1, 0)), neg(e.at(0, 1))];
         let c = inverse_of_columns3(&cols.map(|c| [c.x.mid(), c.y.mid(), c.z.mid()]))?;
         let cols = cols.map(arr);
@@ -1027,27 +1123,26 @@ impl Rib<'_, '_> {
             y: Ivl::from(cy),
             z: Ivl::from(cz),
         });
-        // a UV curve's point and the rib's lie in the box widened by the UV errors; a face
-        // that clamps its parameters evaluates the curve's point in the box's part inside
-        // its domain ([`Face::evaluated`]): the rib's point is inside it (its enclosure
-        // here is), and clamping moves no parameter farther from it
-        let wide = |x: Ivl, r: f64| x + Ivl::new(-r, r);
+        // a UV curve's point and the rib's: the box that holds the parameters the kernel
+        // evaluates the curve's point at and the rib's, and how far apart the two are at
+        // most, the UV error and, for a face that clamps its parameters, how far the rib's
+        // may lie past its domain ([`Face::evaluated`])
         let [ya, yu, yv] = y;
-        let (sigma, alpha) = (wide(self.sigma(t).0, cs), wide(ya, ca));
-        let (fs, fa) = if self.section == 0 {
-            self.fillet.evaluated(sigma, alpha)
+        let ys = self.sigma(t).0;
+        let ([fs, fa], [rs, ra]) = if self.section == 0 {
+            self.fillet.evaluated([ys, ya], [cs, ca])
         } else {
-            let (fa, fs) = self.fillet.evaluated(alpha, sigma);
-            (fs, fa)
+            let ([fa, fs], [ra, rs]) = self.fillet.evaluated([ya, ys], [ca, cs]);
+            ([fs, fa], [rs, ra])
         };
-        let s = self.fillet_over(fs, fa, 1)?;
-        let (eu, ev) = self.end.evaluated(wide(yu, cu), wide(yv, cv));
-        let e = partials_over(self.end, eu, ev, 1)?;
-        let d_fil = (Ivl::from(norm(s(1, 0))) * Ivl::from(cs)
-            + Ivl::from(norm(s(0, 1))) * Ivl::from(ca))
+        let s = self.fillet_on(fs, fa, 1)?;
+        let ([eu, ev], [ru, rv]) = self.end.evaluated([yu, yv], [cu, cv]);
+        let e = self.end_on(eu, ev, 1)?;
+        let d_fil = (Ivl::from(norm(s(1, 0))) * Ivl::from(rs)
+            + Ivl::from(norm(s(0, 1))) * Ivl::from(ra))
         .hi;
-        let d_end = (Ivl::from(norm(e.at(1, 0))) * Ivl::from(cu)
-            + Ivl::from(norm(e.at(0, 1))) * Ivl::from(cv))
+        let d_end = (Ivl::from(norm(e.at(1, 0))) * Ivl::from(ru)
+            + Ivl::from(norm(e.at(0, 1))) * Ivl::from(rv))
         .hi;
         // every term finite (`f64::max` drops a NaN)
         let ds = [d3, d_fil, d_end];
@@ -1241,7 +1336,7 @@ impl Rib<'_, '_> {
     /// `y = (lambda, u, v)` at a point, as numbers, for [`newton`].
     fn separation_at(&self, f: &Frame, sigma: f64, alpha: f64, y: [f64; 3]) -> Linearised<3> {
         let m = |a: V3<Ivl>| [a.x.mid(), a.y.mid(), a.z.mid()];
-        let s = self.fillet_about(Ivl::from(sigma), Ivl::from(alpha), 0, Some(f.p))?;
+        let s = self.fillet_about(Ivl::from(sigma), Ivl::from(alpha), 0, f.p)?;
         let e = partials_about(self.end, Ivl::from(y[1]), Ivl::from(y[2]), 1, f.p)?;
         let ([sx, sy, sz], [ex, ey, ez]) = (m(s(0, 0)), m(e.at(0, 0)));
         let [nx, ny, nz] = f.n;
@@ -1299,7 +1394,7 @@ impl Rib<'_, '_> {
         let value = |_: [Ivl; 3]| -> Result<Option<[Ivl; 3]>> {
             let at = Ivl::from;
             let (Some(s0), Some(s), Some(e0)) = (
-                self.fillet_about(at(sm), at(am), 0, Some(f.p)),
+                self.fillet_about(at(sm), at(am), 0, f.p),
                 self.fillet_over(sigma, alpha, 1),
                 partials_about(self.end, at(mid[1]), at(mid[2]), 0, f.p),
             ) else {
@@ -1751,6 +1846,115 @@ mod tests {
         assert!(partials_over(&face, inside, inside, 1).is_some());
         assert!(partials_over(&face, Ivl::new(0.75, 1.0 + 1e-9), inside, 1).is_none());
         assert!(partials_over(&face, inside, Ivl::new(-1e-9, 0.25), 1).is_none());
+    }
+
+    /// #15082: the planes S(sigma, alpha) = (sigma, alpha, 0) over `[0, 1]²` and E(u, v) =
+    /// (u, u, v) meet at (alpha, u, v) = (sigma, sigma, 0), at sigma = 1 on the corner
+    /// (1, 1) of S's domain. Any box about that root reaches past the corner, where the
+    /// kernel's clamped S stays at (1, 1, 0) for every alpha >= 1, so no root of the clamped
+    /// planes is the only one there; the whole planes' Jacobian is constant and regular, and
+    /// their one root is enclosed at the corner as inside the domain.
+    #[test]
+    fn planar_rib_corner_root_is_enclosed_on_the_whole_plane() {
+        let k = Kernel::default();
+        let origin = Point3::new(0.0, 0.0, 0.0);
+        let one = Vec2::new(1.0, 1.0);
+        let unit = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let s = Surface::from(Plane::new(origin, Vec3::X, Vec3::Y, one, &unit));
+        let e = Surface::from(Plane::new(
+            origin,
+            Vec3::new(1.0, 1.0, 0.0),
+            Vec3::Z,
+            one,
+            &Extent2d::from_bounds(-2.0, -2.0, 2.0, 2.0),
+        ));
+        let corner = s.evaluate_point(&k, Vec2::new(1.0, 1.0)).unwrap();
+        for alpha in [1.0 + 1e-9, 2.0] {
+            let past = s.evaluate_point(&k, Vec2::new(1.0, alpha)).unwrap();
+            assert_eq!(past, corner, "{alpha}");
+        }
+        let sf = Face::of(&k, &s).unwrap().unwrap();
+        let ef = Face::of(&k, &e).unwrap().unwrap();
+        // the unknown u at S(sigma, sigma): E's points are its unit direction times u
+        let on_e = sigma_on_e(&k, &e);
+        let root = |sigma: f64, past: Past| {
+            let value = |[a, u, v]: [Ivl; 3]| -> Result<Option<[Ivl; 3]>> {
+                Ok(
+                    partials_over_in(&sf, Ivl::from(sigma), a, 0, past).and_then(|sp| {
+                        let ep = partials_over_in(&ef, u, v, 0, past)?;
+                        Some(arr(v_sub(sp.at(0, 0), ep.at(0, 0))))
+                    }),
+                )
+            };
+            let columns = |[a, u, v]: [Ivl; 3]| -> Result<Option<[[Ivl; 3]; 3]>> {
+                Ok(
+                    partials_over_in(&sf, Ivl::from(sigma), a, 1, past).and_then(|sp| {
+                        let ep = partials_over_in(&ef, u, v, 1, past)?;
+                        Some([
+                            arr(sp.at(0, 1)),
+                            arr(neg(ep.at(1, 0))),
+                            arr(neg(ep.at(0, 1))),
+                        ])
+                    }),
+                )
+            };
+            let mid = [sigma, sigma * on_e, 0.0];
+            let cols = columns(mid.map(Ivl::from)).unwrap().unwrap();
+            let inverse = inverse_of_columns3(&cols.map(|c| c.map(Ivl::mid))).unwrap();
+            krawczyk(mid, inverse, &value, &columns).unwrap()
+        };
+        assert!(root(1.0, Past::Refused).is_none());
+        for (sigma, past) in [
+            (0.5, Past::Refused),
+            (0.5, Past::Continued),
+            (1.0, Past::Continued),
+        ] {
+            let [a, u, v] = root(sigma, past).unwrap();
+            for (x, at) in [(a, sigma), (u, sigma * on_e), (v, 0.0)] {
+                assert!(
+                    (x.lo - at).abs() < 1e-11 && (x.hi - at).abs() < 1e-11,
+                    "{x:?} {at}"
+                );
+            }
+        }
+    }
+
+    /// The parameter `u` of the plane `e` at the point `(1, 1, 0)`, on its `u` axis.
+    fn sigma_on_e(k: &Kernel, e: &Surface) -> f64 {
+        let at = e.evaluate_point(k, Vec2::new(1.0, 0.0)).unwrap();
+        1.0 / at.x
+    }
+
+    /// Where a plane clamps a UV curve's parameter, its distance from the rib's counts how
+    /// far the rib's lies past the domain (#15082): nothing inside the domain, 1e-9 for a
+    /// box to `1 + 1e-9`, and all of it for a box wholly past the domain, whose box also
+    /// holds the domain's end, where the kernel evaluates.
+    #[test]
+    fn planar_rib_corner_errors_count_the_distance_past_the_domain() {
+        let k = Kernel::default();
+        let plane = Surface::from(Plane::new(
+            Point3::new(0.0, 0.0, 0.0),
+            Vec3::X,
+            Vec3::Y,
+            Vec2::new(1.0, 1.0),
+            &Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0),
+        ));
+        let face = Face::of(&k, &plane).unwrap().unwrap();
+        let inside = Ivl::new(0.25, 0.5);
+        let ([bu, bv], [fu, fv]) = face.evaluated([Ivl::new(0.75, 1.0), inside], [1e-6; 2]);
+        assert_eq!((fu, fv), (1e-6, 1e-6));
+        assert_eq!(bu.hi, 1.0);
+        assert!(bv.lo <= 0.25 - 1e-6 && bv.hi >= 0.5 + 1e-6, "{bv:?}");
+
+        let past = Ivl::new(0.75, 1.0 + 1e-9);
+        let ([bu, _], [fu, fv]) = face.evaluated([past, inside], [1e-6; 2]);
+        assert!(fu >= 1e-6 + 1e-9 && fu < 1e-6 + 1.01e-9, "{fu:e}");
+        assert_eq!(fv, 1e-6);
+        assert_eq!(bu.hi, past.hi);
+
+        let ([_, bv], [_, fv]) = face.evaluated([inside, Ivl::new(1.5, 1.625)], [0.125; 2]);
+        assert!(fv >= 0.75 && fv < 0.75 + 1e-12, "{fv}");
+        assert_eq!((bv.lo, bv.hi), (1.0, 1.625));
     }
 
     /// A piece end's errors count only where its box lies inside the path there, `c(t) +
