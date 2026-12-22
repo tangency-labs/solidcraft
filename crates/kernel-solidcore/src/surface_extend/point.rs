@@ -53,29 +53,38 @@ pub fn extend_up_to_point(body: &Body, at: &[Vec3], point: Vec3, mode: ExtendMod
     let (plane, leaving) = up_to_point_plane(body, at, point, mode, angle)?;
     let tool = SplitTool::Plane(plane);
     let (out, mut notes) = extend_surface_noted(body, at, &ExtendOptions { mode, limit: ExtendLimit::UpTo(&tool), neighbours, angle })?;
-    if matches!(leaving.surface.form(), Form::Plane { .. }) {
-        return Ok((out, notes));
+    if !matches!(leaving.surface.form(), Form::Plane { .. }) {
+        notes.extend(passes_point_by(&out, &leaving, point, body.tolerance().max(body.size() * 1e-6))?);
     }
-    let on = body.tolerance().max(body.size() * 1e-6);
-    // The result holds the sheet, so the point is no farther from it than from the edge: no face
-    // within that reach is a distance that could not be measured, and whether the extension
-    // stops short of the point is then not known.
+    Ok((out, notes))
+}
+
+/// What is to be said of `out`, a sheet extended off a curved face as `leaving` says, where it
+/// passes `point` by more than `on`; `None` where it reaches the point.
+///
+/// # Errors
+/// [`KernelError::Invalid`] where it stops short of a point on its surface, and
+/// [`KernelError::Failed`] where the point's distance from it could not be measured.
+fn passes_point_by(out: &Body, leaving: &Leaving, point: Vec3, on: f64) -> Result<Option<ExtendNote>> {
+    // The extended sheet holds the edge's point, so `point` is no farther from it than from
+    // there: no face within that reach is a distance that could not be measured, and whether the
+    // extension stops short of the point is then not known.
     let reach = leaving.at.dist(point) * (1.0 + 1e-9) + on;
     let Some((distance, _)) = out.face_and_dist_at(point, reach) else {
         return Err(KernelError::Failed("extend: whether the extension reaches the point could not be measured".into()));
     };
-    if distance > on {
-        // Where the extension follows the surface (it holds the surface's points just before the
-        // plane, as a natural one does and a flat one does not), which turns back before the point.
-        let turns_back = leaving.surface.meets_plane_before(leaving.at, point, leaving.direction, on);
-        if turns_back.is_some_and(|before| out.face_and_dist_at(before, on).is_some()) {
-            return Err(KernelError::Invalid(
-                "the extension would stop short of the point: the surface turns back on itself before it gets there (pick a nearer point first, or give a distance)".into(),
-            ));
-        }
-        notes.push(ExtendNote::PassesPointBy { distance });
+    if distance <= on {
+        return Ok(None);
     }
-    Ok((out, notes))
+    // Where the extension follows the surface (it holds the surface's points just before the
+    // plane, as a natural one does and a flat one does not), which turns back before the point.
+    let turns_back = leaving.surface.meets_plane_before(leaving.at, point, leaving.direction, on);
+    if turns_back.is_some_and(|before| out.face_and_dist_at(before, on).is_some()) {
+        return Err(KernelError::Invalid(
+            "the extension would stop short of the point: the surface turns back on itself before it gets there (pick a nearer point first, or give a distance)".into(),
+        ));
+    }
+    Ok(Some(ExtendNote::PassesPointBy { distance }))
 }
 
 /// The plane an extension of `body`'s edges picked by `at` goes up to so that it reaches `point`,
@@ -288,6 +297,23 @@ mod tests {
         assert!((measure(&out).unwrap().bbox.min.x + 5.0).abs() < 1e-6);
         let off = (25.0 + y * y).sqrt() - 10.0;
         assert!(matches!(notes.as_slice(), [ExtendNote::PassesPointBy { distance }] if (distance - off).abs() < 1e-6), "{notes:?} vs {off}");
+    }
+
+    /// A sheet the point's distance can't be read from is refused, not given back unchecked: asked
+    /// of a sheet 1000 away, where the cylinder strip's own extension would hold the edge.
+    #[test]
+    fn an_extension_the_point_cannot_be_measured_from_is_refused() {
+        let arc = vec![Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: 0.0, sweep: FRAC_PI_2 }];
+        let c = crate::extrude_sheet(&Plane::XY, &[arc], 0.0, 20.0).unwrap();
+        let p = Vec3::new(-5.0, 5.0 * 3f64.sqrt(), 10.0);
+        let (_, leaving) = up_to_point_plane(&c, &[Vec3::new(0.0, 10.0, 10.0)], p, ExtendMode::Natural, 0.0).unwrap();
+        let far = Plane { origin: Vec3::new(0.0, 0.0, 1000.0), ..Plane::XY };
+        let square = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(20.0, 0.0), Vec2::new(20.0, 20.0), Vec2::new(0.0, 20.0)]),
+            holes: vec![],
+        };
+        let e = passes_point_by(&patch_region(&far, &square).unwrap(), &leaving, p, 1e-4).unwrap_err();
+        assert!(matches!(&e, KernelError::Failed(why) if why.contains("could not be measured")), "{e}");
     }
 
     /// Two edges meeting at the corner nearest the point, (20, 20, 0): (27, 23, 0) lies 7 past the
