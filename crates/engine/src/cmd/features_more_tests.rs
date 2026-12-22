@@ -715,6 +715,62 @@ fn rib_finds_a_tray_floor_whatever_the_tray_length() {
     }
 }
 
+/// A normal rib on a tray reaches both side walls only when asked (#36131).
+/// The open span is 56 mm, and the floor is at z = 2.
+#[test]
+fn normal_rib_and_web_extend_the_open_ends_to_the_first_wall() {
+    for command in ["solid.rib", "solid.web"] {
+        for (z, depth, height) in [(20, None, 18.0), (25, Some(5), 5.0)] {
+            for extend in [false, true] {
+                let mut s = Session::default();
+                run(&mut s, "solid.box", json!({"length":60,"width":40,"height":25,"corner":[-30,-20,0]}));
+                run(&mut s, "solid.shell", json!({"thickness":2,"faces":[[0,0,25]]}));
+                run(&mut s, "sketch.create", json!({"plane":"XY","offset":z,"name":"R"}));
+                run(&mut s, "sketch.line", json!({"points":[[-10,8],[10,8]],"ids":["l1"]}));
+                run(&mut s, "sketch.finish", json!({}));
+                let before = volume(&mut s);
+                let mut params = json!({"sketch":"R","curves":["l1"],"direction":"normal","thickness":1.5,"extend":extend});
+                if let Some(depth) = depth {
+                    params["depth"] = json!(depth);
+                }
+                run(&mut s, command, params);
+                let added = volume(&mut s) - before;
+                let length = if extend { 56.0 } else { 20.0 };
+                assert!(rel(added, length * 1.5 * height) < 1e-6, "{command} {z} {extend}: {added}");
+                if extend {
+                    assert_eq!(measure(&mut s)["body_count"], 1);
+                }
+            }
+        }
+    }
+}
+
+/// The first and last control polygon edges set horizontal tangents. The
+/// extensions of this curved web reach the two sides at distinct heights in XY.
+#[test]
+fn normal_web_extends_a_spline_on_the_rim_along_both_tangents() {
+    use solidcraft_kernel::PointClass::{Inside, Outside};
+
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":60,"width":40,"height":25,"corner":[-30,-20,0],"body_name":"Tray"}));
+    run(&mut s, "solid.shell", json!({"thickness":2,"faces":[[0,0,25]]}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","offset":25,"name":"R"}));
+    run(&mut s, "sketch.spline.control_point", json!({"points":[[-10,-3],[-5,-3],[5,3],[10,3]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.web",
+        json!({"sketch":"R","curves":["s1"],"direction":"normal","thickness":2,"depth":5,"extend":true,"flip":true,"symmetric":true}),
+    );
+    let state = s.model.state();
+    let tray = &state.body("Tray").unwrap().body;
+    assert!(tray.validity().is_empty());
+    for (x, y) in [(-24.0, -3.0), (24.0, 3.0)] {
+        let probes = [Vec3::new(x, y, 23.0), Vec3::new(x, y, 27.0), Vec3::new(x, y + 1.5, 23.0)];
+        assert_eq!(tray.classify_points(&probes).unwrap(), [Inside, Inside, Outside]);
+    }
+}
+
 /// A rib meets a face that curves across its thickness along both of its faces, not only on its
 /// mid plane (#18261). A tube (outside radius 10, bore 7) stands on a plate; a rib 12 thick on
 /// XZ runs from a line at x = 25 to the tube. On the mid plane the tube is at x = 10, at the

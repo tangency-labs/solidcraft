@@ -329,7 +329,7 @@ pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Fea
     let mut tools = Vec::new();
     for g in &groups {
         tools.push(if *normal {
-            rib_tool_normal(st, &ss, g, t, depth, *flip, *whole_curves, *symmetric)?
+            rib_tool_normal(st, &ss, g, t, depth, *flip, *extend, *whole_curves, *symmetric)?
         } else {
             rib_tool(st, &ss, g, t, depth, *flip, *extend, *whole_curves, *symmetric)?
         });
@@ -908,6 +908,51 @@ fn extend_rib_ends(st: &ModelState, ss: &SolvedSketch, pts: &mut Vec<Vec2>, t: f
     }
 }
 
+/// Run each free end along its sketch tangent to the nearest solid face. Keep the
+/// extension as a line beside the original geometry so extending a spline does not
+/// replace its offsets with the sampled outline. Use the same ends for depth probes.
+fn normal_rib_extensions(st: &ModelState, ss: &SolvedSketch, ids: &[String], pts: &mut Vec<Vec2>) -> Result<Vec<Seg2>> {
+    let mut extensions = Vec::new();
+    let (Some(&first), Some(&last)) = (pts.first(), pts.last()) else { return Ok(extensions) };
+    if first.dist(last) <= 1e-6 {
+        return Ok(extensions);
+    }
+    for (start, tip, id) in [(true, first, ids.first()), (false, last, ids.last())] {
+        let Some(ci) = id.and_then(|id| ss.sketch.curve_index(id)) else { continue };
+        let segs = ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci));
+        let (Some(head), Some(tail)) = (segs.first(), segs.last()) else { continue };
+        // A chain can traverse any of its curves backwards.
+        let tangent = if head.start().dist(tip) < tail.end().dist(tip) { head.reversed().end_tangent() } else { tail.end_tangent() };
+        let origin = ss.plane.to_world(tip);
+        let direction = ss.plane.dir_to_world(tangent);
+        let mut nearest = None;
+        for mb in &st.bodies {
+            if mb.body.is_mesh() || mb.body.is_surface() {
+                continue;
+            }
+            if mb.body.classify_point(origin)? != kernel::PointClass::Outside {
+                nearest = None;
+                break;
+            }
+            for hit in mb.body.face_hits_by_ray(origin.into(), direction.into())? {
+                if hit.distance > 1e-7 && nearest.is_none_or(|(d, _)| hit.distance < d) {
+                    nearest = Some((hit.distance, hit.point));
+                }
+            }
+        }
+        if let Some((_, point)) = nearest {
+            let end = ss.plane.to_local(point.into());
+            extensions.push(Seg2::Line { a: tip, b: end });
+            if start {
+                pts.insert(0, end);
+            } else {
+                pts.push(end);
+            }
+        }
+    }
+    Ok(extensions)
+}
+
 /// A rib wall along the sketch normal: the curves widened to `t` in the sketch plane, run from
 /// the sketch toward the body by `depth` (or until the whole wall reaches the body). With
 /// `whole_curves` the band is the curves' exact pieces moved `t / 2` to each side, as a thin
@@ -920,10 +965,12 @@ fn rib_tool_normal(
     t: f64,
     depth: Option<f64>,
     flip: bool,
+    extend: bool,
     whole_curves: bool,
     symmetric: bool,
 ) -> Result<Traced> {
-    let pts = chain_points(ss, ids)?;
+    let mut pts = chain_points(ss, ids)?;
+    let extensions = if extend { normal_rib_extensions(st, ss, ids, &mut pts)? } else { Vec::new() };
     let len: f64 = pts.windows(2).map(|w| w[0].dist(w[1])).sum();
     if !(len > 1e-9) {
         return Err(DocError::Invalid("a zero-length rib curve".into()));
@@ -1011,7 +1058,7 @@ fn rib_tool_normal(
     // Its walls lie half the thickness beside its curves: named as a thin extrude's are, by the
     // curve and the side (#20622). Its ends are the extrude's caps.
     let mut thin = crate::lineage::ThinWallRoles { curves: ids.to_vec(), distances: [half, half], owners: Vec::new() };
-    if whole_curves && let Some((region, owners)) = exact_rib_band(ss, ids, half) {
+    if whole_curves && let Some((region, owners)) = exact_rib_band(ss, ids, half, &extensions) {
         // The offset pieces of one free-form curve on one side are one wall; lines and arcs
         // join as Extrude's do.
         let owner = |x: &Seg2| owners.iter().find(|(seg, _)| seg == x || seg.reversed() == *x).and_then(|(_, k)| *k);
@@ -1111,14 +1158,15 @@ fn trim_rib_to_next_face(st: &ModelState, band: Traced, probes: &[Vec3]) -> Trac
 /// wall. None when the curves do
 /// not make one band (a wall thicker than a curve bends, curves that do not meet end to end):
 /// the sampled band is kept then.
-fn exact_rib_band(ss: &SolvedSketch, ids: &[String], half: f64) -> Option<(Region2, Vec<(Seg2, Option<(usize, bool)>)>)> {
-    let curves = ids
+fn exact_rib_band(ss: &SolvedSketch, ids: &[String], half: f64, extensions: &[Seg2]) -> Option<(Region2, Vec<(Seg2, Option<(usize, bool)>)>)> {
+    let mut curves = ids
         .iter()
         .map(|id| {
             let ci = ss.sketch.curve_index(id)?;
             Some(ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci)))
         })
         .collect::<Option<Vec<_>>>()?;
+    curves.extend(extensions.iter().map(|&line| vec![line]));
     let mut regions = solidcraft_sketch::thin_wall_regions(&curves, half, half).ok()?;
     if regions.len() != 1 {
         return None;
