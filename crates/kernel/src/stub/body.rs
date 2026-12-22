@@ -285,6 +285,15 @@ impl Body {
         self.held.is_sheet().unwrap_or_else(|| unanswered("Body::is_surface", false))
     }
 
+    /// A copy of a closed body whose non-infinite regions are marked void: refused in the stub
+    /// build, or a shallow clone when already a surface.
+    pub fn as_closed_surface(&self) -> Result<Body> {
+        if self.is_surface() {
+            return Ok(self.clone());
+        }
+        Err(KernelError::Failed(format!("closed surface copy: {NO_KERNEL}")))
+    }
+
     /// How far a piece of a planar edge read as a line or an arc may lie from the edge's curve
     /// (mm), as its kernel gives it; 0 where it gives none (no piece is taken as on the edge past
     /// rounding).
@@ -392,6 +401,14 @@ impl Body {
     /// The stub's refusal: no kernel measures its faces.
     pub fn faces(&self, _tol: f64) -> Result<Vec<FaceInfo>> {
         refused("the faces of the body")
+    }
+
+    /// Each face's centre on the mesh at chord `tol`, which numbers the pieces of one face.
+    ///
+    /// # Errors
+    /// The stub's refusal: no kernel meshes its faces.
+    pub fn mesh_face_centres(&self, _tol: f64) -> Result<Vec<Vec3>> {
+        refused("the centres of the faces' meshes")
     }
 
     /// The face nearest `p` and how far it is; none (counted) in the stub build.
@@ -1293,6 +1310,12 @@ impl Body {
     #[must_use]
     pub fn face_and_dist_at(&self, _p: Vec3, _tol: f64) -> Option<(f64, usize)> {
         unanswered("Body::face_and_dist_at", None)
+    }
+
+    /// Batched face picks are unavailable in the stub build.
+    #[must_use]
+    pub fn try_faces_at(&self, _points: &[Vec3], _tol: f64) -> Option<Vec<Option<usize>>> {
+        unanswered("Body::try_faces_at", None)
     }
 
     /// Each face's box: none in the stub build.
