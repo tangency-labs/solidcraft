@@ -14,8 +14,9 @@ come from history, never from an index) and
 A sheet metal part should come out the same however it was made: whichever tool made each panel,
 and whatever order the features ran in. Main can't promise that, because each route repeats the
 sheet's work in its own way, so a fix made in one route misses the others. A channel's web that
-loses 1.707 mm when returns are added (#19758) is fixed by #34134 only where a sketch drew the web;
-#34161 is the same corner built two other ways, still wrong.
+loses 1.707 mm when returns are added (#19758) has to be fixed for every way the channel can be made:
+from a sketch, built out from a side wall, or converted from a box (#34161). #34134 does that by
+reading the corner from its shape, not from the tool that made it.
 
 The clearest case is one L bracket made five ways: 50 × 30 mm outside, 2 mm thick, 100 mm wide,
 inside radius 3, under a rule with radius 2 and K 0.44 (0.69.0 nightly 20261221.230):
@@ -517,7 +518,8 @@ fits two sheets is refused and asks for the body. A sheet's place in the list ne
 feature run that feature again on the masters, by one routine for every tool. An additive operation
 whose join takes in a second sheet, a Combine of two sheets, and a Mirror with `combine` all stitch the
 second sheet's masters into the first, by one routine: coplanar panels that meet become one panel, and
-any other shared edge becomes the joint the user picks, or a rip. The sheets must have one rule. Sheets
+where other edges coincide, the join makes them one edge, with the joint the user picks, or a rip. The
+sheets must have one rule. Sheets
 of different gauges can't be joined and stay sheet metal, and the message says so.
 
 ### Bend or roll, read once
@@ -894,7 +896,7 @@ family's own panel building.
 34. [#34205][34205] A cut that splits a panel leaves two panels named from history. `loose`,
     `Left::Apart` and `Sheet.cuts` go, and a sheet that a cut leaves in pieces is several bodies. Split
     Body does the same (#33859). Needs 33 and 38.
-35. [#34667][34667] **Dropped.** It would have made two sheets one because their surfaces share an edge.
+35. [#34667][34667] **Dropped.** It would have made two sheets one because their edges happen to coincide.
     Sheets drawn separately stay separate (see "A sheet is its own context"). To close a corner between
     them, join them first (step 45). #27890 merged without its cross-body corner path, so main has
     nothing to remove.
