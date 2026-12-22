@@ -3042,17 +3042,22 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                     tangent_chain: *tangent_chain,
                     // Made now, so measured as a new chamfer is.
                     measure: solidcraft_doc::ChamferMeasure::NEW,
+                    corner: solidcraft_doc::ChamferCorner::Mitre,
                 },
                 warnings,
             ))
         }
-        FeatureKind::Chamfer { edges, distance, distance2, angle, flip, body, tangent_chain, measure: _ } => {
+        FeatureKind::Chamfer { edges, distance, distance2, angle, flip, body, tangent_chain, measure: _, corner } => {
             let to = target.unwrap_or(BlendTarget::Fillet);
             if to == BlendTarget::Chamfer {
                 return Err("feature is already a chamfer".into());
             }
             if angle.is_some() {
                 return Err("cannot convert a distance-and-angle chamfer to a fillet".into());
+            }
+            let mut warnings = Vec::new();
+            if *corner == solidcraft_doc::ChamferCorner::Chamfer {
+                warnings.push("dropped chamfer corner setting (`chamfer`), which fillet does not support".into());
             }
             let style = match distance2 {
                 Some(d2) => FilletStyle::TwoDistance { distance2: d2.clone(), flip: *flip },
@@ -3075,7 +3080,7 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                     edge_radii: Vec::new(),
                     overflow: FilletOverflow::NEW,
                 },
-                Vec::new(),
+                warnings,
             ))
         }
         _ => Err("only Fillet and Chamfer features can be converted".into()),
