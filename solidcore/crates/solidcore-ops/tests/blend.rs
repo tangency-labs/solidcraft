@@ -31503,6 +31503,80 @@ fn issue_33638_chamfer_under_boss_does_not_silently_drop_boss() {
         let got = volume(&b);
         assert!(rel(got, want) < 1e-6, "d={d}: got {got}, want {want}");
     }
+
+    // Concave (inside) blends add material: covering a small block on the floor of an L-bracket
+    // completely embeds it inside the new material rather than detaching it, so both round and
+    // chamfer must still build at their exact closed-form volumes.
+    let make_bracket = || {
+        built(|k| {
+            let floor = create_box(k, Vec3::new(0.0, 0.0, 0.0), 40.0, 20.0, 5.0)?;
+            let wall = create_box(k, Vec3::new(0.0, 0.0, 5.0), 5.0, 20.0, 40.0)?;
+            let l = boolean_union(k, floor, wall)?;
+            let nub = create_box(k, Vec3::new(5.5, 8.0, 5.0), 1.0, 1.0, 1.0)?;
+            boolean_union(k, l, nub)
+        })
+    };
+    let want_round = 8000.0 + (1.0 - std::f64::consts::FRAC_PI_4) * 2000.0;
+    let b_l_round = make_bracket();
+    let e_in = edge_at(&b_l_round, [5.0, 3.0, 5.0]);
+    blend(
+        &b_l_round,
+        Blend::Round,
+        &[e_in],
+        &[10.0],
+        &[],
+        Corners::Filled,
+    )
+    .expect("concave round covering small floor block must build");
+    assert!(b_l_round.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(b_l_round.solid_count().unwrap(), 1);
+    assert!(
+        rel(volume(&b_l_round), want_round) < 1e-6,
+        "concave round: got {}, want {want_round}",
+        volume(&b_l_round)
+    );
+
+    let b_l_chamfer = make_bracket();
+    let e_in = edge_at(&b_l_chamfer, [5.0, 3.0, 5.0]);
+    blend(
+        &b_l_chamfer,
+        Blend::Chamfer,
+        &[e_in],
+        &[8.0],
+        &[],
+        Corners::Filled,
+    )
+    .expect("concave chamfer covering small floor block must build");
+    assert!(b_l_chamfer.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(b_l_chamfer.solid_count().unwrap(), 1);
+    assert!(
+        rel(volume(&b_l_chamfer), 8640.0) < 1e-6,
+        "concave chamfer: got {}, want 8640.0",
+        volume(&b_l_chamfer)
+    );
+
+    // Mixed concave + convex call in one blend: the concave inside chamfer covers the small
+    // floor block while the far convex edge (40, 10, 5) trims cleanly with no detached boss.
+    let b_mixed = make_bracket();
+    let e_in = edge_at(&b_mixed, [5.0, 3.0, 5.0]);
+    let e_out = edge_at(&b_mixed, [40.0, 10.0, 5.0]);
+    blend(
+        &b_mixed,
+        Blend::Chamfer,
+        &[e_in, e_out],
+        &[8.0, 2.0],
+        &[],
+        Corners::Filled,
+    )
+    .expect("mixed concave+convex chamfer must allow concave edge to cover floor block");
+    assert!(b_mixed.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(b_mixed.solid_count().unwrap(), 1);
+    let want_mixed = 8640.0 - 0.5 * 4.0 * 20.0;
+    assert!(
+        rel(volume(&b_mixed), want_mixed) < 1e-6,
+        "mixed chamfer: got {}, want {want_mixed}",
+        volume(&b_mixed)
+    );
 }
 
 /// T-6526: a concave round where a cylinder R11 stands out of a block's front face, the

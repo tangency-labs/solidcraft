@@ -4,7 +4,7 @@ use super::{invalid, FilletBody, FilletObject, FilletSession, SessionObjects};
 use crate::blend::fillet_executive::p3::{
     FilletExecutive, OriginalSurfaceDeletionAccess, OriginalSurfaceTrimAccess,
 };
-use crate::blend::fillet_geom::p1::FilletErrorType;
+use crate::blend::fillet_geom::p1::{FilletErrorType, FilletSolverId};
 use crate::blend::fillet_geom::p6::{
     TrimOriginalBody, TrimOriginalSurfacesEnv, TrimOriginalSurfacesMarks,
 };
@@ -148,6 +148,8 @@ struct TrimAccess<'a, 'target> {
     objects: &'a mut SessionObjects<'target>,
     locks: &'a [MarkLock],
     fillet_serial: u64,
+    kept_by: Option<&'a mut Vec<(FaceId, FilletSolverId)>>,
+    deleted_by: Option<&'a mut Vec<(FaceId, FilletSolverId)>>,
 }
 impl OriginalSurfaceTrimAccess<FilletObject, FaceId> for TrimAccess<'_, '_> {
     fn original_trim_geometries(&self, solver: FilletObject) -> Result<Vec<FilletObject>> {
@@ -214,6 +216,8 @@ impl OriginalSurfaceTrimAccess<FilletObject, FaceId> for TrimAccess<'_, '_> {
             fillet_serial: self.fillet_serial,
             target_serial: self.objects.target_serial,
         };
+        let kept_before = kept.len();
+        let deleted_before = deleted.len();
         let leaked = self.objects.pseudo.trim_original_surfaces_with_solver(
             k,
             geom,
@@ -227,6 +231,16 @@ impl OriginalSurfaceTrimAccess<FilletObject, FaceId> for TrimAccess<'_, '_> {
             id,
             solver,
         )?;
+        if let Some(record) = self.kept_by.as_deref_mut() {
+            for &f in kept.get(kept_before..).unwrap_or_default() {
+                record.push((f, id));
+            }
+        }
+        if let Some(record) = self.deleted_by.as_deref_mut() {
+            for &f in deleted.get(deleted_before..).unwrap_or_default() {
+                record.push((f, id));
+            }
+        }
         // SolidCraft change (smlib d657afa): faces that
         // 'leaked' outside the fillet's boundaries are an error. The trim used to be
         // dropped then, and the fillet's faces merged into the body left whole.
@@ -270,6 +284,8 @@ impl FilletSession<'_> {
                     objects: &mut session.objects,
                     locks,
                     fillet_serial: serial,
+                    kept_by: None,
+                    deleted_by: None,
                 },
                 &mut selection.kept,
                 &mut selection.deleted,
@@ -310,18 +326,21 @@ impl FilletSession<'_> {
     ) -> Result<()> {
         self.mark_multi_face_trim_edges(k, locks, serial)?;
         let mut selection = OriginalSurfaceSelection::default();
+        let mut kept_by = Vec::new();
+        let mut deleted_by = Vec::new();
         let selected = self.executive.select_original_surfaces(
             k,
             &mut TrimAccess {
                 objects: &mut self.objects,
                 locks,
                 fillet_serial: serial,
+                kept_by: Some(&mut kept_by),
+                deleted_by: Some(&mut deleted_by),
             },
             &mut selection.kept,
             &mut selection.deleted,
         );
         let selected_deleted = selection.deleted.clone();
-        let selected_kept = selection.kept.clone();
         output.kept = selection
             .kept
             .into_iter()
@@ -334,7 +353,7 @@ impl FilletSession<'_> {
             .collect();
         selected?;
         if let Some(boss_faces) =
-            self.deleted_faces_detach_boss(k, &selected_kept, &selected_deleted)?
+            self.deleted_faces_detach_boss(k, &selected_deleted, &kept_by, &deleted_by)?
         {
             use crate::blend::fillet_executive::p3::FitKind;
             // Clear any earlier unrelated fit size before recording this refusal's own bound.
@@ -419,16 +438,21 @@ impl FilletSession<'_> {
     }
 
     /// Checks whether deleting `deleted` from `self.objects.target` would silently discard a
-    /// protruding feature (such as a boss standing on a trimmed end cap, #33638) that the
-    /// blend cuts underneath rather than intersecting.
+    /// protruding feature (such as a boss standing on a trimmed end cap, #33638) that a
+    /// material-removing (convex) blend cuts underneath rather than intersecting.
+    ///
+    /// Material-adding (concave) blends that cover a small protruding feature completely embed
+    /// it inside the added material rather than detaching it, so only faces deleted by convex
+    /// solvers are checked here (leaving concave band-feature checks to `BandFeatureLost`).
     ///
     /// Returns `Ok(Some(boss_faces))` containing the detached feature's faces when such a
     /// detachment is detected, or `Ok(None)` otherwise.
     fn deleted_faces_detach_boss(
         &mut self,
         k: &mut Kernel,
-        kept: &[FaceId],
         deleted: &[FaceId],
+        kept_by: &[(FaceId, FilletSolverId)],
+        deleted_by: &[(FaceId, FilletSolverId)],
     ) -> Result<Option<Vec<FaceId>>> {
         use crate::blend::fillet_solver::p5::is_concave_edge;
         use crate::geom::extent3d::Extent3d;
@@ -440,36 +464,64 @@ impl FilletSession<'_> {
             return Ok(None);
         }
 
-        let mut blended_edges: Vec<EdgeId> = Vec::new();
+        let mut all_blended_edges: Vec<EdgeId> = Vec::new();
+        let mut convex_blended_edges: Vec<EdgeId> = Vec::new();
+        let mut convex_solvers: BTreeSet<FilletSolverId> = BTreeSet::new();
         let mut support_faces: BTreeSet<FaceId> = BTreeSet::new();
         for &solver in &self.executive.solvers {
             let FilletObject::Solver(id) = solver else {
                 continue;
             };
-            let base = self.objects.solver(id)?.base();
-            if let Some(eu) = base.edgeuse(0)? {
-                if let Some(e) = eu1::edge(self.objects.target, eu)? {
-                    if !blended_edges.contains(&e) {
-                        blended_edges.push(e);
+            let blended_edge = {
+                let base = self.objects.solver(id)?.base();
+                let edge_opt = match base.edgeuse(0)? {
+                    Some(eu) => eu1::edge(self.objects.target, eu)?,
+                    None => None,
+                };
+                for &g in &base.fillet_geoms {
+                    let geom = self.objects.pseudo.geom(g)?;
+                    for ii in 0..2 {
+                        let Some(rail) = geom.rail(ii) else {
+                            continue;
+                        };
+                        let rec = self.objects.pseudo.fillet_edge(rail)?;
+                        if let Some(f) = rec.original_face() {
+                            support_faces.insert(f);
+                        }
+                        for &sf in rec.split_faces() {
+                            support_faces.insert(sf);
+                        }
                     }
                 }
-            }
-            for &g in &base.fillet_geoms {
-                let geom = self.objects.pseudo.geom(g)?;
-                for ii in 0..2 {
-                    let Some(rail) = geom.rail(ii) else {
-                        continue;
-                    };
-                    let rec = self.objects.pseudo.fillet_edge(rail)?;
-                    if let Some(f) = rec.original_face() {
-                        support_faces.insert(f);
-                    }
-                    for &sf in rec.split_faces() {
-                        support_faces.insert(sf);
+                edge_opt
+            };
+            if let Some(e) = blended_edge {
+                if !all_blended_edges.contains(&e) {
+                    all_blended_edges.push(e);
+                }
+                if !is_concave_edge(k, self.objects.target, e)? {
+                    convex_solvers.insert(id);
+                    if !convex_blended_edges.contains(&e) {
+                        convex_blended_edges.push(e);
                     }
                 }
             }
         }
+        if convex_solvers.is_empty() {
+            return Ok(None);
+        }
+
+        let convex_deleted: BTreeSet<FaceId> = deleted_by
+            .iter()
+            .filter_map(|&(f, sid)| convex_solvers.contains(&sid).then_some(f))
+            .collect();
+        if convex_deleted.is_empty() {
+            return Ok(None);
+        }
+        let convex_kept: Vec<FaceId> = kept_by
+            .iter()
+            .filter_map(|&(f, sid)| convex_solvers.contains(&sid).then_some(f))
+            .collect();
 
         let deleted_set: BTreeSet<FaceId> = deleted.iter().copied().collect();
         // Edges separating the deleted region from the surviving body (or open lamina edges).
@@ -491,13 +543,17 @@ impl FilletSession<'_> {
             .map_or(body_tol, crate::topology::Brep::tolerance);
         let reach_tol = 10.0 * body_tol.max(sheet_tol);
 
-        // 1. Check untouched inner loops on deleted faces: a boss standing on a trimmed-away
-        //    corner attaches via an inner loop whose connected component inside `deleted \ {f}`
-        //    is completely sealed off from the surviving body (touches no boundary or blended
-        //    edge — distinguishing a genuinely detached boss from a rolled-over adjacent face
-        //    such as a narrow annulus rolling onto a concave torus) and either has a concave
-        //    rim or protrudes past a planar `f` along `f`'s outward normal.
+        // 1. Check untouched inner loops on faces deleted by convex solvers: a boss standing on
+        //    a trimmed-away corner attaches via an inner loop whose connected component inside
+        //    `convex_deleted \ {f}` is completely sealed off from the surviving body (touches no
+        //    boundary or blended edge — distinguishing a genuinely detached boss from a
+        //    rolled-over adjacent face such as a narrow annulus rolling onto a concave torus)
+        //    and either has a concave rim or protrudes past a planar `f` along `f`'s outward
+        //    normal.
         for &f in deleted {
+            if !convex_deleted.contains(&f) {
+                continue;
+            }
             k.check_cancelled(OP_TRIM_LEAK)?;
             let loops = face::p2::loops(self.objects.target, f, false, None)?;
             for l in loops {
@@ -511,18 +567,18 @@ impl FilletSession<'_> {
                 if rim.is_empty()
                     || rim
                         .iter()
-                        .any(|e| boundary_edges.contains(e) || blended_edges.contains(e))
+                        .any(|e| boundary_edges.contains(e) || all_blended_edges.contains(e))
                 {
                     continue;
                 }
-                // Flood-fill the component attached to `rim` inside `deleted \ {f}`.
+                // Flood-fill the component attached to `rim` inside `convex_deleted \ {f}`.
                 let mut front = Vec::new();
                 let mut visited = BTreeSet::new();
                 visited.insert(f);
                 let mut comp_faces = Vec::new();
                 for &e in &rim {
                     for nb in edge::faces(self.objects.target, e, None)? {
-                        if deleted_set.contains(&nb) && visited.insert(nb) {
+                        if convex_deleted.contains(&nb) && visited.insert(nb) {
                             front.push(nb);
                             comp_faces.push(nb);
                         }
@@ -538,12 +594,12 @@ impl FilletSession<'_> {
                         if rim.contains(&ce) {
                             continue;
                         }
-                        if boundary_edges.contains(&ce) || blended_edges.contains(&ce) {
+                        if boundary_edges.contains(&ce) || all_blended_edges.contains(&ce) {
                             touches_surviving_or_blend = true;
                             break;
                         }
                         for nb in edge::faces(self.objects.target, ce, None)? {
-                            if deleted_set.contains(&nb) && visited.insert(nb) {
+                            if convex_deleted.contains(&nb) && visited.insert(nb) {
                                 front.push(nb);
                                 comp_faces.push(nb);
                             }
@@ -586,18 +642,18 @@ impl FilletSession<'_> {
         }
 
         // 2. Check non-cut deleted faces (such as a boss flush with a side wall, attached via
-        //    an outer loop rather than an inner loop) whose exact edge bounding box extends
-        //    past the union of the kept blend sheet and blended edges (same invariant as
-        //    `trim_at_creases::takes_off_past_the_sheet`).
+        //    an outer loop rather than an inner loop) deleted by a convex solver whose exact
+        //    edge bounding box extends past the union of the convex kept blend sheets and
+        //    convex blended edges (same invariant as `trim_at_creases::takes_off_past_the_sheet`).
         let mut reach = Extent3d::new();
-        for &e in &blended_edges {
+        for &e in &convex_blended_edges {
             if let Some(c) = edge::curve(self.objects.target, e)? {
                 let ivl = edge::interval(self.objects.target, e)?;
                 reach = reach.union(&c.calculate_tight_bounding_box(k, &ivl)?);
             }
         }
         if let Some(sheet) = self.objects.intermediate.as_ref() {
-            for &kf in kept {
+            for &kf in &convex_kept {
                 if sheet.face(kf).is_err() {
                     continue;
                 }
@@ -612,13 +668,13 @@ impl FilletSession<'_> {
         if reach.is_defined() {
             let mut protruding_faces = Vec::new();
             for &f in deleted {
-                if support_faces.contains(&f) {
+                if !convex_deleted.contains(&f) || support_faces.contains(&f) {
                     continue;
                 }
                 let f_edges = face::p4::edges(self.objects.target, f, None, false, None)?;
                 if f_edges
                     .iter()
-                    .any(|e| boundary_edges.contains(e) || blended_edges.contains(e))
+                    .any(|e| boundary_edges.contains(e) || all_blended_edges.contains(e))
                 {
                     continue;
                 }
@@ -831,6 +887,8 @@ impl FilletSession<'_> {
                     objects: &mut session.objects,
                     locks,
                     fillet_serial: serial,
+                    kept_by: None,
+                    deleted_by: None,
                 },
                 &mut kept,
                 &mut deleted,
