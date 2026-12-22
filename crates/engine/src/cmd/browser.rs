@@ -4420,8 +4420,10 @@ fn redefine_in_place(s: &mut Session, id: u64, p: &Value, cmd: &str) -> Result<R
             sketch.break_link(&link)?;
         }
     }
-    if let Some(FeatureKind::Sketch { plane: slot, .. }) = trial.doc_mut().feature_mut(id).map(|feature| &mut feature.kind) {
+    if let Some(FeatureKind::Sketch { plane: slot, sketch }) = trial.doc_mut().feature_mut(id).map(|feature| &mut feature.kind) {
         *slot = plane;
+        // Somebody has picked this plane: a sketch started by 3D Sketch now draws on it.
+        sketch.view.no_plane_chosen = false;
     }
     // An offset is an input of the sketch, named as when the sketch is made at one.
     trial.doc_mut().name_feature_inputs(id);
@@ -5066,6 +5068,31 @@ mod tests {
         assert_eq!(s.visibility.hidden_bodies, ["Peg"]);
         run(&mut s, "edit.redo", json!({}));
         assert!(!s.body_visible("Stud"));
+    }
+
+    /// The first edit after an undo raises the design's id counter past every id the session gave
+    /// out, so the rename it makes is no longer the only difference from the design before it.
+    /// What follows a body through a rename (hidden, see-through, locked) must still find it.
+    #[test]
+    fn the_first_body_rename_after_an_undo_keeps_the_body_hidden_and_see_through() {
+        let after_undo = || {
+            let mut s = Session::default();
+            two_boxes(&mut s);
+            run(&mut s, "browser.visibility", json!({"items": ["A"], "visible": false}));
+            run(&mut s, "browser.opacity", json!({"percent": 40, "bodies": ["B"]}));
+            s.visibility.locked_bodies.push("B".into());
+            run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [20, 0, 0], "body_name": "C"}));
+            run(&mut s, "edit.undo", json!({}));
+            s
+        };
+        let mut s = after_undo();
+        run(&mut s, "body.rename", json!({"body": "A", "name": "Z"}));
+        assert_eq!(s.visibility.hidden_bodies, ["Z"]);
+        assert!(!s.body_visible("Z"), "the renamed body is still hidden");
+        let mut s = after_undo();
+        run(&mut s, "body.rename", json!({"body": "B", "name": "Y"}));
+        assert_eq!(s.display_opacity("Y"), 0.4, "the renamed body is still see-through");
+        assert_eq!(s.visibility.locked_bodies, ["Y"], "and still locked");
     }
 
     /// Two 5 mm boxes, `A` and `B`, as the #9737 repro script makes them.
