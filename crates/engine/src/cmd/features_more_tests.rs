@@ -10434,5 +10434,17 @@ fn an_edited_join_shows_a_hidden_body_only_when_it_newly_takes_in_a_shown_one() 
         run(&mut s, "browser.visibility", json!({"items": ["bottom_plate"], "visible": false}));
         edited(&mut s, 28);
         assert!(!s.body_visible("bottom_plate"), "hidden since, rolled back: {rolled_back}");
+        // 80 long newly takes in the hidden top plate, but no shown body: still hidden.
+        edited(&mut s, 80);
+        assert_eq!(shown_bodies(&s), [("bottom_plate".to_string(), false)], "newly took in a hidden body, rolled back: {rolled_back}");
     }
+}
+
+/// A Combine Join is a Join too (#28150): the shown tool goes into the hidden target, which keeps
+/// its name, and the joined body is shown.
+#[test]
+fn a_combine_join_of_a_shown_tool_into_a_hidden_target_shows_the_result() {
+    let mut s = a_post_between_hidden_plates();
+    run(&mut s, "solid.combine", json!({"target": "bottom_plate", "tools": ["post"], "operation": "join"}));
+    assert_eq!(shown_bodies(&s), [("bottom_plate".to_string(), true), ("top_plate".to_string(), false)]);
 }

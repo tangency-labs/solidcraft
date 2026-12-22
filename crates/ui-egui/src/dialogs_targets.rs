@@ -329,9 +329,10 @@ pub(crate) fn empty_prompt(d: &Dialog, inp: &SelInput) -> Option<&'static str> {
 /// The hidden bodies the previewed Join takes in, said under Target Bodies: All joins them too, and
 /// nothing in the view tells which bodies were hidden (#28150). The Join is evaluated ahead of OK
 /// for a new feature ([`crate::op_auto`]); `None` until it is in, and for a preview that shows only
-/// the feature's own material (a Cut, an edit).
+/// the feature's own material (a Cut, an edit). Nor while the preview shown is of other inputs
+/// (one still computes, or failed): its bodies may not be the ones OK would join.
 pub(crate) fn hidden_joined_note(app: &crate::SolveApp, operation: usize) -> Option<String> {
-    if operation != crate::op_auto::JOIN {
+    if operation != crate::op_auto::JOIN || app.preview.answer() != Some(Ok(())) {
         return None;
     }
     let hidden: Vec<&str> = app.preview.effective_replaced().iter().map(String::as_str).filter(|b| !app.session.body_visible(b)).collect();

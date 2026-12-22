@@ -6293,8 +6293,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The hidden bodies the edited Join shows, as a new one does: the ones its constructor just
-/// showed in `trial` because they took in a shown body (#28150). None when the feature at `idx`
-/// took in the same bodies before the edit: a joined body hidden since then stays hidden.
+/// showed in `trial` because they took in a shown body (#28150). Each only when it holds a body
+/// that was shown and that the feature at `idx` did not take in before the edit: a joined body
+/// hidden since then stays hidden, even where the edit takes in another hidden body.
 fn newly_shown_by_join(s: &Session, trial: &Session, before: &solidcraft_doc::ModelState, idx: usize) -> Vec<String> {
     let shown: Vec<String> = s.visibility.hidden_bodies.iter().filter(|n| !trial.visibility.hidden_bodies.contains(n)).cloned().collect();
     if shown.is_empty() {
@@ -6305,8 +6306,13 @@ fn newly_shown_by_join(s: &Session, trial: &Session, before: &solidcraft_doc::Mo
     old.doc_mut().marker = Some(idx.saturating_add(1));
     old.refresh();
     let (was, now) = (old.model.state(), trial.model.state());
-    let newly_taken = before.bodies.iter().any(|b| now.body(&b.name).is_none() && was.body(&b.name).is_some());
-    if newly_taken { shown } else { Vec::new() }
+    let newly_taken: Vec<_> =
+        before.bodies.iter().filter(|b| s.body_visible(&b.name) && now.body(&b.name).is_none() && was.body(&b.name).is_some()).collect();
+    if newly_taken.is_empty() {
+        return Vec::new();
+    }
+    let holds = |h: &String| now.body(h).is_some_and(|hb| newly_taken.iter().any(|b| hb.body.meets(&b.body).unwrap_or(true)));
+    shown.into_iter().filter(holds).collect()
 }
 
 /// An Endplate Connector keeps its type through a redefine: its variant, its mark unless one is

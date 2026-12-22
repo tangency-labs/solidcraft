@@ -1749,7 +1749,12 @@ fn shown_among_hidden(s: &Session, st: &solidcraft_doc::ModelState) -> std::coll
 /// shown, so the body worked on does not vanish from the view (#28150). A hidden body that only
 /// gained the feature's own material stays hidden.
 fn show_joined(s: &mut Session, id: u64, before: &solidcraft_doc::ModelState, shown: &std::collections::HashSet<String>) {
-    if shown.is_empty() || s.doc.feature(id).and_then(solidcraft_doc::feature_operation) != Some(Operation::Join) {
+    // A Combine's operation is its own field: `feature_operation` leaves it out on purpose.
+    let operation = s.doc.feature(id).and_then(|f| match &f.kind {
+        FeatureKind::Combine { operation, .. } => Some(*operation),
+        _ => solidcraft_doc::feature_operation(f),
+    });
+    if shown.is_empty() || operation != Some(Operation::Join) {
         return;
     }
     let after = s.model.state();
@@ -1762,9 +1767,10 @@ fn show_joined(s: &mut Session, id: u64, before: &solidcraft_doc::ModelState, sh
         .iter()
         .filter(|b| s.visibility.hidden_bodies.contains(&b.name) && before.body(&b.name).is_some_and(|was| !was.body.same(&b.body)))
         .collect();
-    // Which of several grown bodies took a body in: the one that holds its material now. One
+    // Which grown bodies took a body in: those that hold its material now. A hidden body that
+    // only gained a tool's material, while another tool merged shown bodies, stays hidden. One
     // that can't be told is shown.
-    let holds = |b: &solidcraft_doc::ModelBody| grown.len() == 1 || taken.iter().any(|t| b.body.meets(&t.body).unwrap_or(true));
+    let holds = |b: &solidcraft_doc::ModelBody| taken.iter().any(|t| b.body.meets(&t.body).unwrap_or(true));
     let joined: Vec<&str> = grown.iter().filter(|b| holds(b)).map(|b| b.name.as_str()).collect();
     if !joined.is_empty() {
         s.visibility.hidden_bodies.retain(|n| !joined.contains(&n.as_str()));
