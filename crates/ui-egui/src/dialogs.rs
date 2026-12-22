@@ -2619,6 +2619,9 @@ impl Dialog {
     /// Does this dialog make a feature that can be previewed live?
     pub fn previews(&self) -> bool {
         match &self.kind {
+            // The distance handle draws a plain offset directly. An attached plane needs
+            // the evaluated origin and normal, just like the other construction methods.
+            Kind::OffsetPlane { .. } => return self.attachment.is_some(),
             Kind::Assembly(k) => return k.previews(),
             Kind::Sheet(k) => return k.previews(),
             Kind::Surface(_) => return true,

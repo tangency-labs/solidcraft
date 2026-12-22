@@ -132,6 +132,7 @@ fn shared_attachment_plane_edit_restores_expressions_and_named_picks() {
     let id = h.app.session.doc.find_feature("Support").unwrap().id;
     let dialog = crate::dialogs::for_feature(&h.app, id, None).unwrap();
     assert!(dialog.reverse && dialog.attachment.is_some());
+    assert!(dialog.previews(), "an attached plane needs the evaluated frame for the outline and arrow");
     let initial = crate::dialogs::apply_commands(&h.app, &dialog).unwrap();
     assert_eq!(initial[0].0, "timeline.redefine");
     let params = &initial[0].1["params"];
@@ -144,6 +145,7 @@ fn shared_attachment_plane_edit_restores_expressions_and_named_picks() {
     h.app.dialog = Some(dialog);
     h.frames(4);
     h.step(&json!({"click":{"handle":"dialog:attachment_enabled"}})).unwrap();
+    assert!(!h.app.dialog.as_ref().unwrap().previews(), "ordinary offset returns to its distance handle");
     let cleared = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(cleared[0].1["params"].get("attachment"), Some(&Value::Null));
     assert_eq!(cleared[0].1["params"]["reverse"], true);
