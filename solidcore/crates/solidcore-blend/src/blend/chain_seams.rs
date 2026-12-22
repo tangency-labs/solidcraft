@@ -205,7 +205,7 @@ pub fn sphere_seam_turns_off_corners(
                     Some(a) => windows.push((a, 0.0)),
                     // a vertex is listed once for each of the chain's edges that ends there
                     None => {
-                        patch_on_axis |= chain_vertices.iter().filter(|&&c| c == v).count() >= 3
+                        patch_on_axis |= chain_vertices.iter().filter(|&&c| c == v).count() >= 3;
                     }
                 }
             }
