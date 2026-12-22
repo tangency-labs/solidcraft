@@ -5470,6 +5470,12 @@ fn offset_side(sk: &mut Sketch, cmd: &str, order: &[(usize, bool)], sources: &[(
         joints.push((end_of(tail), end_of(tail), None));
     }
     let infinite = sk.joined_infinite(sources.iter().map(|(id, _)| id.as_str()));
+    if infinite && sources.iter().any(|(id, _)| sk.runs_back(id)) {
+        return Err(bad(
+            cmd,
+            "a line of this offset runs back past its corners, so the next one would turn back: use a smaller distance or fewer instances",
+        ));
+    }
     if infinite && !closed {
         let along: Vec<Vec2> = pieces.iter().map(|p| end_of(p) - start_of(p)).collect();
         let mut at: Vec<(Vec2, Vec2)> = joints.iter().map(|j| (j.0, j.1)).collect();

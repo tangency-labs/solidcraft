@@ -746,6 +746,68 @@ fn a_joined_infinite_line_between_two_others_only_needs_two_corners() {
     }
 }
 
+/// Each further instance follows the one before it. Once an instance's middle line has turned round
+/// (#36431), the next would turn back onto the lines it came from: it is refused, when it is made
+/// and when a changed distance asks for it, and nothing is changed.
+#[test]
+fn instances_of_joined_infinite_lines_never_turn_back() {
+    let staircase = || {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[0, 20], [0, 0], [30, 0], [30, 20]], "ids": ["l", "m", "r"], "infer": false}));
+        run(&mut s, "sketch.infinite", json!({"curves": ["l", "m", "r"]}));
+        s
+    };
+    let offset = |d: f64, n: usize| json!({"curves": ["m"], "distance": d, "side": [15, 5], "instances": n});
+    let mut s = staircase();
+    let before = s.doc.to_json();
+    let error = s.execute("sketch.offset", &offset(40.0, 2)).unwrap_err().to_string();
+    assert!(error.contains("instance 2 of 2") && error.contains("fewer instances"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+
+    // At 10 the second instance turns round, and only a third would follow it.
+    assert!(staircase().execute("sketch.offset", &offset(10.0, 3)).is_err());
+    let made = run(&mut s, "sketch.offset", offset(10.0, 2));
+    let heights = |s: &Session| {
+        let sk = sketch(s);
+        let mut y: Vec<f64> = made["curves"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .filter_map(|id| {
+                let CurveKind::Line { a, b } = curve(&sk, id).kind else { return None };
+                let (a, b) = (sk.point(a).unwrap(), sk.point(b).unwrap());
+                ((a.y - b.y).abs() < 1e-6).then_some(a.y)
+            })
+            .collect();
+        y.sort_by(f64::total_cmp);
+        y
+    };
+    let near = |y: &[f64], want: [f64; 2]| y.len() == 2 && y.iter().zip(want).all(|(y, w)| (y - w).abs() < 1e-6);
+    assert!(near(&heights(&s), [10.0, 20.0]), "{:?}", heights(&s));
+    let param = made["param"].as_str().unwrap().to_string();
+    let changed = s.execute("parameters.change", &json!({"name": param, "expression": "40 mm"}));
+    assert!(changed.is_err() || near(&heights(&s), [10.0, 20.0]), "{changed:?} {:?}", heights(&s));
+}
+
+/// A distance that would put a corner past the largest sketch is refused and changes nothing.
+#[test]
+fn joined_infinite_lines_stay_within_the_largest_sketch() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[9e8, 0], [0, 0], [0, 9e8]], "ids": ["x", "y"], "infer": false}));
+    run(&mut s, "sketch.infinite", json!({"curves": ["x", "y"]}));
+    let r = run(&mut s, "sketch.offset", json!({"curves": ["y"], "distance": 1e7, "side": [5, 25]}));
+    let param = r["param"].as_str().unwrap().to_string();
+    let _ = s.execute("parameters.change", &json!({"name": param, "expression": "200000000 mm"}));
+    let sk = sketch(&s);
+    for id in r["curves"].as_array().unwrap().iter().filter_map(Value::as_str) {
+        let CurveKind::Line { a, b } = curve(&sk, id).kind else { panic!("{id} is a line") };
+        for p in [sk.point(a).unwrap(), sk.point(b).unwrap()] {
+            assert!(p.x.abs() < 1e9 && p.y.abs() < 1e9, "{id}: {p:?}");
+        }
+    }
+}
+
 /// Coordinate Crosshairs (#22234): one command adds an infinite horizontal and vertical
 /// construction line through the sketch's origin, both fixed, so the sketch keeps no degrees of
 /// freedom; one Undo takes both away. Outside a sketch it is refused.

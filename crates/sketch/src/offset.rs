@@ -184,6 +184,21 @@ impl Sketch {
         }) && count > 1
     }
 
+    /// Whether line `id` was offset from joined infinite lines past where its two corners change
+    /// places, so it runs against the line it was made from: its left is that line's right, and an
+    /// offset of its chain would turn back towards the first lines (#36431).
+    pub fn runs_back(&self, id: &str) -> bool {
+        let along = |id: &str| match self.curves.get(self.curve_index(id)?)?.kind {
+            CurveKind::Line { a, b } => Some(self.point(b)? - self.point(a)?),
+            _ => None,
+        };
+        self.offsets.iter().any(|offset| {
+            let Some((source, forward)) = offset.outputs.iter().position(|o| o == id).and_then(|i| offset.sources.get(i)) else { return false };
+            self.joined_infinite(offset.sources.iter().map(|(id, _)| id.as_str()))
+                && along(source).zip(along(id)).is_some_and(|(s, o)| if *forward { s.dot(o) < 0.0 } else { s.dot(o) > 0.0 })
+        })
+    }
+
     /// Whether the curve at `index` is an infinite line.
     fn is_infinite_line(&self, index: usize) -> bool {
         self.curves.get(index).is_some_and(|c| c.infinite && matches!(c.kind, CurveKind::Line { .. }))
@@ -1021,7 +1036,12 @@ impl Sketch {
                 let p = pieces.last().ok_or_else(bad)?.2;
                 joints.push((p, p));
             }
-            let infinite = self.joined_infinite(offset.sources.iter().map(|(id, _)| id.as_str()));
+            let infinite = n > 1 && offset.sources.iter().all(|(id, _)| find(id).is_some_and(|i| self.is_infinite_line(i)));
+            if infinite && offset.sources.iter().any(|(id, _)| self.runs_back(id)) {
+                return Err(SketchError::Invalid(
+                    "the offset it follows runs back past its corners: use a smaller distance or fewer instances".into(),
+                ));
+            }
             if infinite && !offset.closed {
                 hold_open_ends(&pieces.iter().map(|p| p.2 - p.1).collect::<Vec<_>>(), &mut joints);
             }
@@ -1068,6 +1088,10 @@ impl Sketch {
                     }
                     _ => return Err(bad()),
                 };
+                // A corner of infinite lines can be far from both of them.
+                if infinite && !(crate::model::in_range(a) && crate::model::in_range(b)) {
+                    return Err(SketchError::Invalid("the offset puts a point outside the largest sketch".into()));
+                }
                 for (pi, pos) in [(pa, a), (pb, b)] {
                     if let Some(p) = self.points.get_mut(pi) {
                         p.pos = pos;
