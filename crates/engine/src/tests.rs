@@ -2314,6 +2314,7 @@ mod step_ball_blind_hole_saved;
 mod step_import_options;
 mod sweep_into_itself;
 mod thin_lens_saved;
+mod thin_lofts_join_refused_saved;
 mod torus_junction_saved;
 mod torus_round_used_saved;
 mod transform_face_through_saved;
