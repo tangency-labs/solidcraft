@@ -2270,6 +2270,7 @@ mod fillet_cone_run_out_saved;
 mod flush_join_loft;
 mod gltf_import;
 mod import_component;
+mod imported_band_rims_wind_alike_saved;
 mod join_copies_saved;
 mod kernel_pool;
 mod kicad_import;
