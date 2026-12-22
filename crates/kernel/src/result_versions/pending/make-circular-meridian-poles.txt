@@ -1,0 +1,1 @@
+make: partial revolutions tighten circular meridian endpoints already classified on-axis to exact poles

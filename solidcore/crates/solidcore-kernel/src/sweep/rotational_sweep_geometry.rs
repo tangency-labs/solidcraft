@@ -1241,16 +1241,33 @@ impl RotationalSweepGeometry {
                     });
                 (clamped && reaches_off_axis).then_some(tol)
             }
+            CurveKind::Ellipse(arc)
+                if arc.is_circle_class() && (on_axis.start_on || on_axis.end_on) =>
+            {
+                Some(eps.min(orig_edge_tol))
+            }
             _ => None,
         };
         if let Some(tol) = pole_tol {
+            // Circular meridians retain their analytic label after trimming. Their
+            // rational form needs the same pole as the topology, just like a spline.
+            // Supply only vertices already classified on-axis; ends_on_axis proves
+            // the corrected positive-weight hull stays on one side of the axis.
+            // Fixed weights bound the displacement everywhere by the endpoint move.
+            let mut axis_joints = Vec::new();
+            for (point, on) in [(start_pt, on_axis.start_on), (end_pt, on_axis.end_on)] {
+                if on {
+                    axis_joints.push(line_closest_point(self.base_pt, self.axis, point));
+                }
+            }
+            axis_joints.sort_by(f64::total_cmp);
             if let Some(moved) = ends_on_axis(
                 k,
                 &copied_orig_edge_curve,
                 self.base_pt,
                 self.axis,
                 tol,
-                &[],
+                &axis_joints,
             )? {
                 let (before, after) = (copied_orig_edge_curve.ends(k)?, moved.ends(k)?);
                 let vertex_at = |p: Point3| {
