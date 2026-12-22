@@ -84,7 +84,7 @@ fn replay(report: &Value) -> Result<(), String> {
     );
     for (i, c) in commands.iter().enumerate() {
         let cmd = c["command"].as_str().unwrap_or_default();
-        let r = s.execute(cmd, c.get("params").unwrap_or(&Value::Null));
+        let r = solidcraft_engine::step_params(c).and_then(|p| s.execute(cmd, &p));
         match r {
             Ok(_) => println!("  {:>3}. {cmd}: ok", i + 1),
             Err(e) => println!("  {:>3}. {cmd}: {e}", i + 1),

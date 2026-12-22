@@ -17,6 +17,9 @@
 //! spline side) goes to SolidCore, which extends every neighbour on its own surface to meet. So
 //! does a round that fillet removal cannot take (the middle of a tangent chain of rounds, whose
 //! rounds either side stretch along their length to meet each other and the faces beyond).
+//! A round that ends in a later round's free-form corner patch, which no extension closes, takes
+//! the later round off with it, and the later round goes back on round the new sharp edge
+//! ([`later_round`]).
 //!
 //! A cone beside the gap (a countersink's end, when one of its flat strips goes) stretches as a
 //! cylinder does: its corners slide round it to where the planes across the gap meet it, and
@@ -38,6 +41,7 @@ use crate::offset::{Surf, surf_of};
 use crate::{KernelError, Result, guard};
 
 mod cone;
+mod later_round;
 use cone::Cone;
 
 fn fail(m: impl Into<String>) -> KernelError {
@@ -187,6 +191,15 @@ fn curved_refusal(rec: &Brep, by: usize, f: usize) -> KernelError {
         )
     };
     fail(format!("face {by} ({}), borders face {f}, {}: {reason}", surface_kind(rec, by), surface_kind(rec, f)))
+}
+
+/// The refusal for a round that ends in face `f`, the corner patch of a later round, which
+/// Delete Face could not rebuild for the round's sharp edge ([`later_round`]).
+fn corner_patch_refusal(rec: &Brep, by: usize, f: usize) -> KernelError {
+    fail(format!(
+        "face {by} ({}) ends in face {f}, the corner of a round made after it, and Delete Face could not rebuild that corner for a sharp edge. Take off the later round in the timeline first, or the feature that made face {by}",
+        surface_kind(rec, by)
+    ))
 }
 
 /// Where the planes `n · x = d` of `a`, `b` and `c` meet, when they meet in one point.
@@ -644,7 +657,7 @@ fn heal_ring_groove(body: &Body, selected: &BTreeSet<usize>, neighbours: &BTreeS
 pub fn delete_faces(body: &Body, faces: &[usize]) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "delete_faces");
     let refused = match heal_selection(body, faces) {
-        Ok(healed) => return Ok(healed.inherit_split_lines(&[body])),
+        Ok(healed) => return Ok(cone_past_floor(body, faces, healed)?.inherit_split_lines(&[body])),
         Err(e @ KernelError::Internal(_)) => return Err(e),
         Err(e) => e,
     };
@@ -664,17 +677,21 @@ pub fn delete_faces(body: &Body, faces: &[usize]) -> Result<Body> {
     })
 }
 
+/// Run `run` (a [`delete_faces`] or [`delete_faces_grown`]) knowing, for the body it deletes
+/// faces of (of `before.len()` faces), per face the timeline position of the feature that made
+/// that face and the body as it was before that feature, where the timeline knows them (`None`
+/// otherwise). A round that ends in the corner patch of a round made after it, which no
+/// extension of the neighbours closes, is then taken off with that later round undone exactly by
+/// the body before it, and the later round put back; only a feature made after the selection's
+/// own is ever undone.
+pub fn knowing_earlier_bodies<R>(before: Vec<Option<(usize, Body)>>, run: impl FnOnce() -> R) -> R {
+    later_round::with_earlier(before, run)
+}
+
 pub use solidcraft_kernel_api::op_values::Growth;
 
-/// A Delete Face that may delete more than the pick: the healed body (history over `[body]`) and
-/// the faces of the input deleted beyond the pick, with why. `added` is empty when the pick
-/// healed on its own.
-#[derive(Clone, Debug)]
-pub struct Grown {
-    pub body: Body,
-    pub added: Vec<usize>,
-    pub growth: Option<Growth>,
-}
+/// A Delete Face that may delete more than the pick, over solidcore's body: the interface's.
+pub type Grown = solidcraft_kernel_api::op_values::Grown<Body>;
 
 /// [`delete_faces`], and where it refuses, the pick grown by the first rule whose larger
 /// selection heals. The plain pick always runs first and its result is the answer, so no
@@ -924,7 +941,7 @@ fn heal_selection_joining(body: &Body, faces: &[usize], join: Join<'_>) -> Resul
             // Extending the neighbours does not look at the rest of the part: a cone run on
             // through other material (a pin's tip under an overhang) would overlap it.
             // An error or a panic in the cone run leaves main's extension to heal, as before.
-            match guard("delete face", || cone_run(body, faces)) {
+            match guard("delete face", || cone_run(body, faces, false)) {
                 Ok(ConeRun::Healed(healed)) => return Ok(*healed),
                 Ok(ConeRun::Blocked) => return Err(fail(CONE_OVERLAP)),
                 Ok(ConeRun::Not) => {}
@@ -938,9 +955,22 @@ fn heal_selection_joining(body: &Body, faces: &[usize], join: Join<'_>) -> Resul
         // own surface to meet, as for a flat face. So do rounds whose removal the blend
         // cannot rebuild (a corner it cannot drop onto a side edge): extending the neighbours,
         // capping a round that runs on, may still close them; if not, the blend's error stands.
+        // Where a round ends in a later round's free-form corner patch, the later round comes
+        // off and goes back on round the sharp edge first ([`later_round`]). Where that does not
+        // go, the neighbours' extensions are still tried, as for any other round, before the
+        // refusal names the later round.
+        let patch = later_round::corner_patch(body, &rec, &del);
         let stopped = || solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped());
         return match delete_rounds(body, &del, refused) {
             Err(e) if stopped() => Err(e),
+            Err(_) if let Some((f, by)) = patch => match guard("delete face", || later_round::heal_through_later_round(body, &rec, &del, f))? {
+                Some(healed) => Ok(healed),
+                None => match guard("delete face", || heal_extending_curved(body, &rec, &del)) {
+                    Ok(Some(healed)) => without_slits(body, healed)?.ok_or_else(|| corner_patch_refusal(&rec, by, f)),
+                    Err(e) if stopped() => Err(e),
+                    _ => Err(corner_patch_refusal(&rec, by, f)),
+                },
+            },
             Err(e) => match guard("delete face", || heal_extending_curved(body, &rec, &del))? {
                 Some(healed) => without_slits(body, healed)?.ok_or(e),
                 None => Err(e),
@@ -950,6 +980,14 @@ fn heal_selection_joining(body: &Body, faces: &[usize], join: Join<'_>) -> Resul
     }
     match guard("delete face", || heal(gap?, &rec, &del, size, body)) {
         Err(e @ KernelError::Invalid(_)) if round_chain(&rec, &del) => delete_fillet_chain(body, &del)?.ok_or(e),
+        // One round the healer cannot close (an upright round in a pocket's corner whose
+        // foot ends on the bottom round, that round's arc on the wall running on round its
+        // circle to the sharp corner): fillet removal, its refusal leaving the healer's.
+        Err(e @ KernelError::Invalid(_)) if one_round(&rec, &del) => match delete_fillet_chain(body, &del) {
+            Ok(Some(healed)) => Ok(healed),
+            Err(stop) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => Err(stop),
+            _ => Err(e),
+        },
         outcome => outcome?,
     }
 }
@@ -1282,30 +1320,106 @@ enum ConeRun {
 }
 
 fn heal_by_cone(body: &Body, faces: &[usize]) -> Result<Option<Body>> {
-    Ok(match cone_run(body, faces)? {
+    Ok(match cone_run(body, faces, true)? {
         ConeRun::Healed(healed) => Some(*healed),
         ConeRun::Not | ConeRun::Blocked => None,
     })
 }
 
-/// Run a hole's chamfer on to its apex where the hole's wall is deleted (with its floor, for a
-/// blind hole): the chamfer's cone has nothing left to stop at, so the hole becomes a cone to a
-/// point, or a conical through hole where the apex lies past the underside. A pin's chamfer runs
-/// on the same way where the pin's top is deleted, and the pin gets a pointed tip. Like
-/// [`heal_by_wedge`] this is a boolean: the plug between the wall and the cone run on
-/// ([`solidcore_ops::cone_plug::plug`], which checks the shape and gives the profile) is turned
-/// about the cone's axis and added to the body, which trims it against every other face of the
-/// part. Asked where the plain heal refuses and, for a pick with a flat face, before the plain heal
-/// that extends the neighbours (main's 3e37d80c39c), which does not look at the rest of the part.
-/// So it takes some picks that heal plain too, to the same shape (a blind hole's wall with its
-/// floor, a chamfered pin's or post's top). What changes for those: a pin under an overhang is
-/// refused instead of overlapping the roof. [`ConeRun::Blocked`] only where the plug overlaps
-/// the rest of the part; [`ConeRun::Not`] where the selection is not that shape, or the boolean
-/// fails, or its check fails or cannot run, so the plain heals go on as before. A stopped
-/// revolve, boolean or check is passed on as the stop.
-fn cone_run(body: &Body, faces: &[usize]) -> Result<ConeRun> {
+/// `healed`, the plain heal of `faces`, unless it ran a blind hole's chamfer past the hole's
+/// deleted floor through other faces of the part (#36310). The plain heal closes the cone at its
+/// apex and looks at no face that is not beside the deleted ones, so in a thin plate the cone's
+/// tip came out through the underside untrimmed, and a hole crossing the cone's way stayed whole
+/// inside it. Where the cone past the floor is not all inside the part's material, the heal by
+/// booleans ([`heal_by_cone`]) is the answer instead, or, where that does not build, a refusal.
+/// Any other selection's `healed` is given back as it is, as is one where the cone's way cannot
+/// be tested.
+fn cone_past_floor(body: &Body, faces: &[usize], healed: Body) -> Result<Body> {
+    let clear = guard("delete face", || {
+        let Some(run) = cone_run_on(body, faces)?.filter(|run| !run.blocked) else { return Ok(true) };
+        let Some(cut) = &run.plug.cut else { return Ok(true) };
+        if body.classify_point(Vec3::from(run.plug.origin))? == crate::PointClass::Outside {
+            return Ok(false);
+        }
+        let Some(cone) = run.turned(cut)? else { return Ok(true) };
+        // All in material, what the part and the cone share is the cone as it stands.
+        let Some(shared) = crate::boolean(body, &cone, crate::BoolOp::Intersect)? else { return Ok(false) };
+        let (whole, inside) = (cone.measured_volume()?, shared.measured_volume()?);
+        Ok(shared.face_count() == cone.face_count() && (whole - inside).abs() <= 1e-6 * whole)
+    });
+    match clear {
+        Ok(true) => return Ok(healed),
+        Err(e) if stopped() => return Err(e),
+        Err(e) => {
+            log::debug!("delete_faces: the cone's way past the floor could not be tested: {e}");
+            return Ok(healed);
+        }
+        Ok(false) => {}
+    }
+    match guard("delete face", || heal_by_cone(body, faces)) {
+        Ok(Some(trimmed)) => Ok(trimmed),
+        Err(e) if stopped() => Err(e),
+        Ok(None) | Err(_) => Err(fail(
+            "the chamfer's cone would run on past the hole's floor through other faces of the part, and could not be trimmed by them. Select the chamfer too, or edit the hole in the timeline",
+        )),
+    }
+}
+
+/// A blind or through hole's wall, or a pin's top, deleted under its chamfer ([`cone_run_on`]).
+struct ConeRunOn {
+    plug: solidcore_ops::cone_plug::Plug,
+    /// The chamfer's face, and the face the wall ended on where it stays.
+    cone_face: Option<usize>,
+    end_face: Option<usize>,
+    /// Whether other material of the part is in the plug's way.
+    blocked: bool,
+}
+
+impl ConeRunOn {
+    /// `profile` turned about the cone's axis. `None` where it does not turn; a stop is passed on.
+    fn turned(&self, profile: &[[f64; 2]]) -> Result<Option<Body>> {
+        use solidcore_record::{Loop2, Plane, Region2, Vec2};
+        let p = &self.plug;
+        let Some(plane) = Plane::new(Vec3::from(p.origin), Vec3::from(p.x), Vec3::from(p.axis)) else { return Ok(None) };
+        let outline: Vec<Vec2> = profile.iter().map(|&[rho, h]| Vec2::new(rho, h)).collect();
+        let region = Region2 { outer: Loop2::polygon(&outline), holes: vec![] };
+        match crate::revolve(&plane, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).map(|mut b| b.pop()) {
+            Err(e) if stopped() => Err(e),
+            Ok(tool) => Ok(tool),
+            Err(_) => Ok(None),
+        }
+    }
+
+    /// What to take away of `cone`, the cone past the deleted floor (`cut`, its profile): all of
+    /// it, or, where the part's material in it is in separate pieces, those that reach the floor.
+    /// The cone stops where it comes out of the material under the floor, as a through hole's does
+    /// at the underside, so it leaves a second plate past a gap alone. `None` where it cannot be
+    /// told; a stop is passed on.
+    fn under_the_floor(&self, body: &Body, cone: Body, cut: &[[f64; 2]]) -> Result<Option<Vec<Body>>> {
+        let pieces = match crate::boolean(body, &cone, crate::BoolOp::Intersect) {
+            Ok(Some(shared)) => shared.lumps()?,
+            Err(e) if stopped() => return Err(e),
+            Ok(None) | Err(_) => return Ok(None),
+        };
+        if pieces.len() < 2 {
+            return Ok(Some(vec![cone]));
+        }
+        let height = cut.iter().fold(0.0, |h: f64, p| h.max(p[1]));
+        let Some(floor) = solidcore_record::Plane::from_normal(Vec3::from(self.plug.origin), Vec3::from(self.plug.axis)) else { return Ok(None) };
+        let floor = floor.offset(height);
+        let tol = body.size().max(1e-9) * 1e-6;
+        let at_floor = |piece: &Body| {
+            (0..piece.face_count()).filter_map(|f| piece.planar_face(f)).any(|p| floor.matches_oriented_face(p.origin, p.normal(), 1.0 - 1e-9, tol))
+        };
+        let under: Vec<Body> = pieces.into_iter().filter(at_floor).collect();
+        Ok((!under.is_empty()).then_some(under))
+    }
+}
+
+/// The plug ([`solidcore_ops::cone_plug::plug`]) for deleting `faces`, a hole's wall under its
+/// chamfer, with its floor where the hole is blind, or a pin's top under its chamfer. `None` where the selection is not that shape.
+fn cone_run_on(body: &Body, faces: &[usize]) -> Result<Option<ConeRunOn>> {
     use solidcore_ops::cone_plug::{Cone, Cylinder, EndPlane, plug};
-    use solidcore_record::{Loop2, Plane, Region2, Vec2};
     let rec = crate::native::brep_record(body)?;
     let del: BTreeSet<usize> = faces.iter().copied().collect();
     let arr = |p: Vec3| [p.x, p.y, p.z];
@@ -1320,7 +1434,7 @@ fn cone_run(body: &Body, faces: &[usize]) -> Result<ConeRun> {
         match surf_of(&rec, f) {
             Some(Surf::Cylinder { o, a, r, convex: false }) => walls.push(Cylinder { o: arr(o), a: arr(a), r }),
             Some(Surf::Plane { n, d }) => ends.push(EndPlane { n: arr(n), d, kept: false }),
-            _ => return Ok(ConeRun::Not),
+            _ => return Ok(None),
         }
     }
     // The faces beside the deleted ones: the chamfer's cone at the rim, planes at the far end.
@@ -1340,7 +1454,7 @@ fn cone_run(body: &Body, faces: &[usize]) -> Result<ConeRun> {
                             ends.push(EndPlane { n: arr(n), d, kept: true });
                         }
                     }
-                    _ => return Ok(ConeRun::Not),
+                    _ => return Ok(None),
                 }
             }
         }
@@ -1354,32 +1468,57 @@ fn cone_run(body: &Body, faces: &[usize]) -> Result<ConeRun> {
         .map(arr)
         .collect();
     let tol = body.size().max(1e-9) * 1e-6;
-    let Some(p) = plug(&cones, &rims, &walls, &ends, &reach, tol) else { return Ok(ConeRun::Not) };
+    let Some(p) = plug(&cones, &rims, &walls, &ends, &reach, tol) else { return Ok(None) };
     // A pin's tip longer than the part's diagonal (a slowly drafted pin's cone): no tip.
     if walls.is_empty() && p.profile.iter().any(|&[_, h]| h.abs() > body.size()) {
-        return Ok(ConeRun::Not);
+        return Ok(None);
     }
     if body.classify_point(Vec3::from(p.middle))? != crate::PointClass::OnBoundary {
-        return Ok(ConeRun::Not);
+        return Ok(None);
     }
+    let end_face = end_faces.first().copied().filter(|_| p.beyond_air);
+    let run = |plug, blocked| Ok(Some(ConeRunOn { cone_face: cone_faces.first().copied(), end_face, plug, blocked }));
     // The shape is known now: something in the plug's way is an overlap, not another shape.
     if body.classify_point(Vec3::from(p.inside))? != crate::PointClass::Outside {
-        return Ok(ConeRun::Blocked);
+        return run(p, true);
     }
     let past = if p.beyond_air { crate::PointClass::Outside } else { crate::PointClass::Inside };
-    for q in &p.beyond {
+    // Past a deleted floor the cone runs through, missing material says that the cone needs
+    // trimming there (a thin floor, a bore under it), not that the shape is another.
+    for q in p.beyond.iter().filter(|_| p.cut.is_none()) {
         if body.classify_point(Vec3::from(*q))? != past {
-            return Ok(ConeRun::Not);
+            return Ok(None);
         }
     }
-    let Some(plane) = Plane::new(Vec3::from(p.origin), Vec3::from(p.x), Vec3::from(p.axis)) else { return Ok(ConeRun::Not) };
-    let outline: Vec<Vec2> = p.profile.iter().map(|&[rho, h]| Vec2::new(rho, h)).collect();
-    let region = Region2 { outer: Loop2::polygon(&outline), holes: vec![] };
-    let tool = match crate::revolve(&plane, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).map(|mut b| b.pop()) {
-        Ok(Some(tool)) => tool,
-        Err(e) if stopped() => return Err(e),
-        Ok(None) | Err(_) => return Ok(ConeRun::Not),
-    };
+    run(p, false)
+}
+
+/// Run a hole's chamfer on to its apex where the hole's wall is deleted (with its floor, for a
+/// blind hole): the chamfer's cone has nothing left to stop at, so the hole becomes a cone to a
+/// point, or a conical through hole where the apex lies past the underside. A pin's chamfer runs
+/// on the same way where the pin's top is deleted, and the pin gets a pointed tip. Like
+/// [`heal_by_wedge`] this is a boolean: the plug between the wall and the cone run on
+/// ([`solidcore_ops::cone_plug::plug`], which checks the shape and gives the profile) is turned
+/// about the cone's axis and added to the body, which trims it against every other face of the
+/// part. Asked where the plain heal refuses and, for a pick with a flat face, before the plain heal
+/// that extends the neighbours (main's 3e37d80c39c), which does not look at the rest of the part.
+/// So it takes some picks that heal plain too, to the same shape (a blind hole's wall with its
+/// floor, a chamfered pin's or post's top). What changes for those: a pin under an overhang is
+/// refused instead of overlapping the roof.
+///
+/// Where the cone runs on past a deleted floor, the cone below the floor is then taken away in
+/// the same way, but only with `past_floor`. Without it such a pick is [`ConeRun::Not`]: the plain
+/// heal runs the cone there too, and [`cone_past_floor`] then looks at what it meets.
+///
+/// [`ConeRun::Blocked`] only where the plug overlaps the rest of the part; [`ConeRun::Not`] where
+/// the selection is not that shape, or a boolean fails, or its check fails or cannot run, so the
+/// plain heals go on as before. A stopped revolve, boolean or check is passed on as the stop.
+fn cone_run(body: &Body, faces: &[usize], past_floor: bool) -> Result<ConeRun> {
+    let Some(run) = cone_run_on(body, faces)?.filter(|run| past_floor || run.plug.cut.is_none()) else { return Ok(ConeRun::Not) };
+    if run.blocked {
+        return Ok(ConeRun::Blocked);
+    }
+    let Some(tool) = run.turned(&run.plug.profile)? else { return Ok(ConeRun::Not) };
     let result = match crate::boolean(body, &tool, crate::BoolOp::Union) {
         Ok(Some(result)) => result,
         Err(e) if stopped() => return Err(e),
@@ -1403,20 +1542,52 @@ fn cone_run(body: &Body, faces: &[usize]) -> Result<ConeRun> {
     if added > plug_volume + slack {
         return Ok(ConeRun::Not);
     }
-    match checked_locally(body, &result) {
-        Ok(None) => {}
-        Err(e) if stopped() => return Err(e),
-        Ok(Some(_)) | Err(_) => return Ok(ConeRun::Not),
+    // The tool's cone lies on the chamfer's, the plug's end on the face the wall ended on.
+    let own_faces = |tool: &Body, result: Body| -> Result<Option<Body>> {
+        let tool_rec = crate::native::brep_record(tool)?;
+        on_neighbours(body, result, |g| match surf_of(&tool_rec, g) {
+            Some(Surf::Cone { .. }) => run.cone_face,
+            Some(Surf::Plane { .. }) => run.end_face,
+            _ => None,
+        })
+    };
+    let Some(mut result) = own_faces(&tool, result)? else { return Ok(ConeRun::Not) };
+    if let Some(cut) = &run.plug.cut {
+        let Some(cone) = run.turned(cut)? else { return Ok(ConeRun::Not) };
+        let cone_rec = crate::native::brep_record(&cone)?;
+        let Some(own) = (0..cone.face_count()).filter_map(|g| surf_of(&cone_rec, g)).find(|s| matches!(s, Surf::Cone { .. })) else {
+            return Ok(ConeRun::Not);
+        };
+        let Some(under) = run.under_the_floor(body, cone, cut)? else { return Ok(ConeRun::Not) };
+        for piece in &under {
+            let step = match crate::boolean(&result, piece, crate::BoolOp::Cut) {
+                Ok(Some(step)) => step,
+                Err(e) if stopped() => return Err(e),
+                Ok(None) | Err(_) => return Ok(ConeRun::Not),
+            };
+            // The cone's face runs on from the chamfer's, which the plug's union already grew.
+            let grown = result.history().and_then(|h| {
+                let of = |f: &FaceProv| run.cone_face.is_some_and(|c| f.origins.contains(&FaceOrigin::Face { operand: 0, face: c }));
+                h.faces.iter().position(of)
+            });
+            let piece_rec = crate::native::brep_record(piece)?;
+            let tol = body.size().max(1e-9) * 1e-6;
+            let of_cone = |g: usize| surf_of(&piece_rec, g).is_some_and(|s| s.same(&own, tol));
+            let step = on_neighbours(&result, step, |g| if of_cone(g) { grown } else { None })?;
+            let Some(step) = step else { return Ok(ConeRun::Not) };
+            result = crate::record::after(step, &result, &crate::record::counts(&[body]));
+        }
+        // What the cone cuts loose (the end of a boss under a thin plate) is no part of the hole's
+        // edit, and would be left as a separate piece of the same body.
+        if result.material_region_count() > body.material_region_count() {
+            return Ok(ConeRun::Not);
+        }
     }
-    // The plug's cone lies on the chamfer's, its end on the face the wall ended on.
-    let tool_rec = crate::native::brep_record(&tool)?;
-    let (cone_face, end_face) = (cone_faces.first().copied(), end_faces.first().copied());
-    let healed = on_neighbours(body, result, |g| match surf_of(&tool_rec, g) {
-        Some(Surf::Cone { .. }) => cone_face,
-        Some(Surf::Plane { .. }) => end_face,
-        _ => None,
-    })?;
-    Ok(healed.map_or(ConeRun::Not, |body| ConeRun::Healed(Box::new(body))))
+    match checked_locally(body, &result) {
+        Ok(None) => Ok(ConeRun::Healed(Box::new(result))),
+        Err(e) if stopped() => Err(e),
+        Ok(Some(_)) | Err(_) => Ok(ConeRun::Not),
+    }
 }
 
 /// A selection of curved faces the planar healer refuses (`refused`) because a neighbour is
@@ -1436,6 +1607,7 @@ fn delete_rounds(body: &Body, del: &BTreeSet<usize>, refused: KernelError) -> Re
 /// selections were all refused before), or that is what it would do, so the planar refusal
 /// stands; a stop is passed on.
 fn heal_extending_curved(body: &Body, rec: &Brep, del: &BTreeSet<usize>) -> Result<Option<Body>> {
+    let del = &with_faces_left_without_area(body, del)?;
     let neighbours: BTreeSet<usize> =
         rec.edges.iter().map(faces_of).filter(|fs| fs.iter().any(|f| del.contains(f))).flatten().filter(|f| !del.contains(f)).collect();
     // solidcore tries shorter distances and caps a round that runs on past its end itself
@@ -1459,6 +1631,30 @@ fn heal_extending_curved(body: &Body, rec: &Brep, del: &BTreeSet<usize>) -> Resu
         })
         .collect();
     Ok((0..rec.faces.len()).all(|f| del.contains(&f) || kept.contains(&f)).then_some(healed))
+}
+
+/// `del` with the faces its removal leaves with no area: a band beside a picked chamfer that
+/// the chamfer's other neighbour, run on, covers (the side of a groove round a plug joined back
+/// into a notch, [`solidcore_ops::trim::faces_left_without_area`]). No neighbour extended into
+/// the gap can close over such a band, so it goes with the pick, as a round's end cap left with
+/// no area goes with the round ([`delete_fillet_chain`]). Where solidcore cannot tell, `del`
+/// as it is.
+fn with_faces_left_without_area(body: &Body, del: &BTreeSet<usize>) -> Result<BTreeSet<usize>> {
+    let Some(form) = body.ops_body() else { return Ok(del.clone()) };
+    let picks: Vec<usize> = del.iter().copied().collect();
+    let find = || solidcore_ops::trim::faces_left_without_area(&form.0, &form.1, &picks);
+    let found = match solidcraft_smlib::stop::token() {
+        Some(token) => solidcore_ops::cancel::within(&token, find),
+        None => find(),
+    };
+    match found {
+        Ok(bands) => Ok(del.iter().copied().chain(bands).collect()),
+        Err(e) if stopped() => Err(KernelError::Failed(format!("Delete Face: {e}"))),
+        Err(e) => {
+            log::debug!("delete_faces: finding the faces the pick leaves with no area failed: {e}");
+            Ok(del.clone())
+        }
+    }
 }
 
 /// Does a loop of a face of `rec` run along one edge both ways (a slit into the face, not a
@@ -1956,8 +2152,11 @@ fn heal(gap: Gap, rec: &Brep, del: &BTreeSet<usize>, size: f64, body: &Body) -> 
         face.natural_out = outward;
         for u in face.loops.iter_mut().flatten() {
             let e = asm.edges.get(u.edge as usize).ok_or_else(|| fail("edge"))?;
-            let pcurve = cone::fitted_pcurve(&on, e.nurbs.as_ref().unwrap_or(&e.curve), e.interval, size * 1e-6)
-                .ok_or_else(|| fail(format!("face {fi} ({}): an edge on it has no pcurve", surface_kind(rec, fi))))?;
+            // every point of the pcurve proved within the tolerance the edge stores (the one a
+            // checker reads it at), never a looser one
+            let pcurve = solidcore_ops::cone_gap::proved_pcurve(&nurbs, domain, e.nurbs.as_ref().unwrap_or(&e.curve), e.interval, e.tolerance)
+                .map_err(|e| fail(format!("face {fi} ({}): {e}", surface_kind(rec, fi))))?
+                .ok_or_else(|| fail(format!("face {fi} ({}): an edge on it has no pcurve proved on it", surface_kind(rec, fi))))?;
             u.given = Some(pcurve);
         }
         face.nurbs = Some(nurbs);
@@ -1975,6 +2174,7 @@ fn heal(gap: Gap, rec: &Brep, del: &BTreeSet<usize>, size: f64, body: &Body) -> 
     }
     let fallback = del.first().copied().unwrap_or(0);
     fill_on_planes(&mut asm, &planes, size * 1e-6, &mut history, &closed_by, fallback)?;
+    hold_end_vertices(&mut asm);
     history.sort_by_key(|(fi, _)| *fi);
     let finished = asm.finish().map_err(|e| {
         log::debug!("delete_faces assembly finish failed: {e}");
@@ -1983,6 +2183,20 @@ fn heal(gap: Gap, rec: &Brep, del: &BTreeSet<usize>, size: f64, body: &Body) -> 
     let healed = crate::assemble::body_with_history(finished, &asm, body, history.into_iter().map(|(_, h)| h).collect())?;
     let walls = neighbours.iter().all(|f| planes.contains_key(f)).then_some(&planes);
     Ok(confirm_planar_heal(body, rec, del, walls, healed))
+}
+
+/// Give each edge the heal made (a stretched edge, a closing edge) the tolerance of its end
+/// vertices where theirs is the looser: the record's tolerance model, as a patch's
+/// (`fill::hold_gap`). A kept vertex of faces that meet within their tolerance, not exactly (a
+/// part joined 2e-5 mm off a box's side, its vertices and edges holding that gap, #34472), lies
+/// off the planes beside it by up to that gap; an edge the heal draws from it starts there, and
+/// at the assembly's tolerance alone it would not lie on those planes (its pcurve refused, the
+/// gap left open). An edge never holds more than its vertices do, so it takes theirs.
+fn hold_end_vertices(asm: &mut Assembly) {
+    let Assembly { edges, vertices, .. } = asm;
+    for e in edges.iter_mut().filter(|e| e.source.is_none()) {
+        e.tolerance = e.vertices.iter().filter_map(|v| vertices.get(*v as usize)).map(|v| v.tolerance).fold(e.tolerance, f64::max);
+    }
 }
 
 /// Where gap vertex `v` (at `p`) of planar neighbour `f` goes when it ends a free straight edge
@@ -2564,6 +2778,11 @@ impl Gap {
     }
 }
 
+/// One face, not planar: a round for [`delete_fillet_chain`] where the healer cannot close it.
+fn one_round(rec: &Brep, del: &BTreeSet<usize>) -> bool {
+    del.len() == 1 && del.iter().all(|&f| !matches!(surf_of(rec, f), Some(Surf::Plane { .. })))
+}
+
 /// Two or more faces, none planar: a chain of rounds for [`delete_fillet_chain`].
 fn round_chain(rec: &Brep, del: &BTreeSet<usize>) -> bool {
     del.len() >= 2 && del.iter().all(|&f| !matches!(surf_of(rec, f), Some(Surf::Plane { .. })))
@@ -2603,7 +2822,7 @@ fn delete_fillet_chain(body: &Body, selected: &BTreeSet<usize>) -> Result<Option
 mod tests {
     use cad_geom::det::DetMath;
     use solidcore_record::Vec3;
-    use solidcraft_geom::MeshGeom;
+    use solidcraft_geom::{MeshGeom, Vec3Geom as _};
 
     use super::delete_faces;
     use crate::{BoolOp, HalfSpace, boolean, box_solid, chamfer, convex_polyhedron, cylinder, fillet};
@@ -2723,7 +2942,7 @@ mod tests {
         let supports: BTreeSet<_> = (0..input.face_count()).filter(|i| !rounds.contains(i)).collect();
         let healed = delete_faces(&input, &[rounds[1], rounds[0], rounds[1]]).unwrap();
         let history = healed.history().unwrap();
-        let kept: BTreeSet<_> = history
+        let kept: std::collections::BTreeSet<_> = history
             .faces
             .iter()
             .map(|f| {
@@ -3638,6 +3857,56 @@ mod tests {
         assert!(widest_edge_tolerance(&back) <= widest_edge_tolerance(&chamfered), "{}", widest_edge_tolerance(&back));
     }
 
+    /// A hole's chamfer left as a groove round a plug joined back into the hole: deleting its cone
+    /// fills the groove, giving back the plain block.
+    #[test]
+    fn deleting_a_chamfer_groove_round_a_plug_fills_it() {
+        let block = box_solid(Vec3::new(-20.0, -20.0, 0.0), Vec3::new(20.0, 20.0, 10.0)).unwrap();
+        let plain = block.volume_at(1e-3).unwrap();
+        let pin = cylinder(Vec3::ZERO, Vec3::Z, 3.0, 11.0).unwrap();
+        let holed = boolean(&block, &pin, BoolOp::Cut).unwrap().unwrap();
+        let chamfered = chamfer(&holed, &[Vec3::new(0.0, -3.0, 10.0)], 1.0).unwrap();
+        let plug = cylinder(Vec3::ZERO, Vec3::Z, 3.0, 10.0).unwrap();
+        let plugged = boolean(&chamfered, &plug, BoolOp::Union).unwrap().unwrap();
+        let record = crate::brep_record(&plugged).unwrap();
+        let cone: Vec<usize> =
+            (0..record.faces.len()).filter(|i| matches!(crate::offset::surf_of(&record, *i), Some(crate::offset::Surf::Cone { .. }))).collect();
+        assert_eq!(cone.len(), 1, "{cone:?}");
+        let back = delete_faces(&plugged, &cone).unwrap();
+        let v = back.volume_at(1e-3).unwrap();
+        assert!((v - plain).abs() < 1e-6 * plain, "{v} vs {plain}");
+        assert_eq!(back.unmeshed_faces(), 0);
+    }
+
+    /// Three open notches 7 mm apart through a block's side, their top arcs chamfered so the
+    /// chamfers meet in ridges, the middle notch filled by a plug: deleting the middle chamfer
+    /// fills its groove and runs the next chamfers on to the side, as if it had never been made.
+    /// Both ways of joining the plug (the plug the target, or the block) heal.
+    #[test]
+    fn deleting_a_notch_chamfer_groove_between_chamfers_round_a_plug_fills_it() {
+        let notched = |chamfered: &[f64]| {
+            let mut body = box_solid(Vec3::new(-20.0, -20.0, 0.0), Vec3::new(20.0, 0.0, 10.0)).unwrap();
+            for x in [-7.0, 0.0, 7.0] {
+                let pocket = cylinder(Vec3::new(x, 0.5, 0.0), Vec3::Z, 3.0, 11.0).unwrap();
+                body = boolean(&body, &pocket, BoolOp::Cut).unwrap().unwrap();
+            }
+            let edges: Vec<Vec3> = chamfered.iter().map(|&x| Vec3::new(x, -2.5, 10.0)).collect();
+            chamfer(&body, &edges, 1.0).unwrap()
+        };
+        let disc = cylinder(Vec3::new(0.0, 0.5, 0.0), Vec3::Z, 3.0, 10.0).unwrap();
+        let half = box_solid(Vec3::new(-5.0, -5.0, 0.0), Vec3::new(5.0, 0.0, 10.0)).unwrap();
+        let plug = boolean(&disc, &half, BoolOp::Intersect).unwrap().unwrap();
+        let want = boolean(&plug, &notched(&[-7.0, 7.0]), BoolOp::Union).unwrap().unwrap().volume_at(1e-3).unwrap();
+        let block = notched(&[-7.0, 0.0, 7.0]);
+        for plugged in [boolean(&plug, &block, BoolOp::Union).unwrap().unwrap(), boolean(&block, &plug, BoolOp::Union).unwrap().unwrap()] {
+            let cone = plugged.nearest_face(Vec3::new(0.0, -3.0, 9.5)).unwrap().1;
+            let back = delete_faces(&plugged, &[cone]).unwrap();
+            let v = back.volume_at(1e-3).unwrap();
+            assert!((v - want).abs() < 1e-6 * want, "{v} vs {want}");
+            assert_eq!(back.unmeshed_faces(), 0);
+        }
+    }
+
     fn cylinder_faces(body: &crate::Body) -> Vec<usize> {
         let record = crate::brep_record(body).unwrap();
         (0..record.faces.len()).filter(|i| matches!(crate::offset::surf_of(&record, *i), Some(crate::offset::Surf::Cylinder { .. }))).collect()
@@ -3903,6 +4172,142 @@ mod tests {
         assert_eq!(top.len(), 1, "{top:?}");
         let outcome = |r: crate::Result<crate::Body>| r.map(|b| (b.face_count(), b.volume_at(1e-3).unwrap())).map_err(|e| e.to_string());
         assert_eq!(outcome(delete_faces(&chamfered, &top)), outcome(super::heal_selection(&chamfered, &top)));
+    }
+
+    /// #36310: a blind hole (r 10, 4 deep) under a 1 mm chamfer, its wall and floor deleted, or its
+    /// wall alone, which grows to take the floor. The chamfer's cone is `z = t - 11 + r` for a plate `t` thick, so in 5 mm it
+    /// comes out through the underside with radius 6: `6000 - 5 pi (11² + 11 6 + 6²) / 3`, where
+    /// the plain heal gave the whole cone's 6000 - 1331 pi / 3 with its tip 6 below the plate.
+    /// In 10.95 mm only the last 0.05 comes out. In 20 mm the tip is inside and the plain heal
+    /// is right, so it is kept as it was.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // closed-form volumes, not geometry
+    fn deleting_a_blind_chamfered_holes_wall_trims_the_cone_by_the_underside() {
+        use std::f64::consts::PI;
+        for thick in [5.0, 7.0, 10.95, 20.0] {
+            let blind = blind_chamfered_hole(thick, None);
+            let out = (11.0_f64 - thick).max(0.0);
+            let expected = 1200.0 * thick - PI * (1331.0 - out.powi(3)) / 3.0;
+            let wall = cylinder_faces(&blind);
+            let floor = faces_where(&blind, |p| (p.z - (thick - 4.0)).abs() < 1e-9 && (p.x - 20.0).hypot(p.y - 15.0) < 10.1);
+            assert_eq!((wall.len(), floor.len()), (1, 1), "{thick}");
+            let picks = [wall[0], floor[0]];
+            let grown = super::delete_faces_grown(&blind, &wall).unwrap();
+            assert_eq!(grown.added, floor, "{thick}");
+            for healed in [delete_faces(&blind, &picks).unwrap(), grown.body] {
+                let v = healed.volume_at(1e-6).unwrap();
+                assert!((v - expected).abs() < 1e-7 * expected, "{thick} {picks:?}: {v} vs {expected}");
+                assert_eq!(healed.face_count(), 7, "{thick} {picks:?}");
+                assert_eq!(cone_faces(&healed, false).len(), 1, "{thick} {picks:?}");
+                assert_eq!(crate::validity::crossing(&healed).unwrap(), None, "{thick} {picks:?}");
+                if thick == 20.0 {
+                    let plain = super::heal_selection(&blind, &picks).unwrap();
+                    assert_eq!(healed.record(), plain.record(), "{picks:?}");
+                }
+                // the cone is still the chamfer's face, and every other face its own
+                let history = healed.history().unwrap();
+                let from: std::collections::BTreeSet<_> = history.faces.iter().flat_map(|f| f.origins.iter().copied()).collect();
+                let kept: std::collections::BTreeSet<_> = (0..blind.face_count())
+                    .filter(|f| *f != wall[0] && *f != floor[0])
+                    .map(|face| crate::history::FaceOrigin::Face { operand: 0, face })
+                    .collect();
+                assert_eq!(from, kept, "{thick} {picks:?}");
+            }
+        }
+    }
+
+    /// #36310 review: a floor thinner than a fiftieth of the hole's radius (0.15 of 10) lets the
+    /// cone through the underside too, with radius 6.85 there; a bore along either axis whose top
+    /// is 0.1 under the floor is crossed by the cone the same either way.
+    #[test]
+    fn a_thin_floor_over_air_does_not_hide_that_the_cone_needs_trimming() {
+        use std::f64::consts::PI;
+        let picks = |b: &crate::Body, thick: f64| {
+            faces_where(b, |p| {
+                let rho = Vec3::new(p.x, p.y, 0.0).distance(Vec3::new(20.0, 15.0, 0.0));
+                p.z > thick - 4.0 - 1e-9 && p.z < thick - 1.0 + 1e-9 && rho < 10.0 + 1e-3
+            })
+        };
+        let thin = blind_chamfered_hole(4.15, None);
+        let expected = 1200.0 * 4.15 - PI * (1331.0 - 6.85 * 6.85 * 6.85) / 3.0;
+        let v = delete_faces(&thin, &picks(&thin, 4.15)).unwrap().volume_at(1e-6).unwrap();
+        assert!((v - expected).abs() < 1e-6 * expected, "{v} vs {expected}");
+        // The bores: each is the plate less the bore and the cone, as cuts make it.
+        let volumes = [(Vec3::new(-1.0, 15.0, 14.9), Vec3::X), (Vec3::new(20.0, -1.0, 14.9), Vec3::Y)].map(|(from, along)| {
+            let bore = cylinder(from, along, 1.0, 42.0).unwrap();
+            let blind = blind_chamfered_hole(20.0, Some(&bore));
+            let v = delete_faces(&blind, &picks(&blind, 20.0)).unwrap().volume_at(1e-6).unwrap();
+            let whole = blind_chamfered_hole(20.0, None);
+            let pit = delete_faces(&whole, &picks(&whole, 20.0)).unwrap();
+            assert!((pit.volume_at(1e-6).unwrap() - (24000.0 - 1331.0 * PI / 3.0)).abs() < 1e-3);
+            let expected = boolean(&pit, &bore, BoolOp::Cut).unwrap().unwrap().volume_at(1e-6).unwrap();
+            assert!((v - expected).abs() < 1e-6 * expected, "{along:?}: {v} vs {expected}");
+            v
+        });
+        assert!(volumes[1] > volumes[0], "the bore along Y is the shorter one: {volumes:?}");
+    }
+
+    /// #36310 review: a boss (r 2, 8 long) under the 5 mm plate at the hole's middle would be cut
+    /// off it by the cone, its end left loose, so the edit is refused in words. A second plate
+    /// 2 mm under the first, joined to it by a post at the corner, is past the underside: the cone
+    /// stops at the first, as a through hole's does.
+    #[test]
+    fn the_cone_leaves_no_loose_piece_and_does_not_cross_a_gap() {
+        use std::f64::consts::PI;
+        let union = |a: &crate::Body, b: &crate::Body| boolean(a, b, BoolOp::Union).unwrap().unwrap();
+        let thin = blind_chamfered_hole(5.0, None);
+        let picks = |b: &crate::Body| {
+            faces_where(b, |p| p.z > 1.0 - 1e-9 && p.z < 4.0 + 1e-9 && Vec3::new(p.x, p.y, 0.0).distance(Vec3::new(20.0, 15.0, 0.0)) < 10.0 + 1e-3)
+        };
+        let bossed = union(&thin, &cylinder(Vec3::new(20.0, 15.0, -8.0), Vec3::Z, 2.0, 8.0).unwrap());
+        let err = delete_faces(&bossed, &picks(&bossed)).map(|b| b.volume_at(1e-3)).unwrap_err().to_string();
+        assert!(err.contains("could not be trimmed"), "{err}");
+        let post = box_solid(Vec3::new(0.0, 0.0, -2.0), Vec3::new(5.0, 5.0, 0.0)).unwrap();
+        let lower = box_solid(Vec3::new(0.0, 0.0, -7.0), Vec3::new(40.0, 30.0, -2.0)).unwrap();
+        let double = union(&union(&thin, &post), &lower);
+        let healed = delete_faces(&double, &picks(&double)).unwrap();
+        let expected = 6000.0 - 5.0 * PI * 223.0 / 3.0 + 50.0 + 6000.0;
+        let v = healed.volume_at(1e-6).unwrap();
+        assert!((v - expected).abs() < 1e-7 * expected, "{v} vs {expected}");
+        assert_eq!(cone_faces(&healed, false).len(), 1);
+        crate::history::BodyHistory::check(healed.history().unwrap(), &healed, &[&double]).unwrap();
+    }
+
+    /// The same in a 20 mm plate with a hole r 1 bored across it, its axis 2 above the cone's
+    /// apex: the plain heal left the bore whole inside the cone. The bore's 40 pi less what it
+    /// shares with the cone, both all air: in the slice at height `h` over the apex the cone is a
+    /// disc of radius `h` and the bore a strip of half-width `√(1 - (h - 2)²)`.
+    #[test]
+    #[allow(clippy::disallowed_methods)] // closed-form volumes, not geometry
+    fn deleting_a_blind_chamfered_holes_wall_trims_the_cone_by_a_hole_across_it() {
+        use std::f64::consts::PI;
+        let bore = cylinder(Vec3::new(-1.0, 15.0, 11.0), Vec3::X, 1.0, 42.0).unwrap();
+        let blind = blind_chamfered_hole(20.0, Some(&bore));
+        let n = 200_000;
+        let slice = |i: i32| {
+            // h = 2 - cos(a), so that the strip's half-width is sin(a)
+            let a = PI * (f64::from(i) + 0.5) / f64::from(n);
+            let (h, w) = (2.0 - a.cos(), a.sin().min(2.0 - a.cos()));
+            2.0 * (w * (h * h - w * w).max(0.0).sqrt() + h * h * (w / h).asin()) * a.sin() * PI / f64::from(n)
+        };
+        let shared: f64 = (0..n).map(slice).sum();
+        let expected = 24000.0 - 1331.0 * PI / 3.0 - (40.0 * PI - shared);
+        let wall: Vec<usize> = cylinder_faces(&blind).into_iter().filter(|f| faces_where(&blind, |p| p.z > 15.9).contains(f)).collect();
+        assert_eq!(wall.len(), 1, "{wall:?}");
+        let healed = super::delete_faces_grown(&blind, &wall).unwrap().body;
+        let v = healed.volume_at(1e-6).unwrap();
+        assert!((v - expected).abs() < 1e-7 * expected, "{v} vs {expected}");
+        assert_eq!(crate::validity::crossing(&healed).unwrap(), None);
+    }
+
+    /// A plate 40 x 30 x `thick` less `bore`, with a hole r 10 and 4 deep at its middle, its rim
+    /// chamfered 1.
+    fn blind_chamfered_hole(thick: f64, bore: Option<&crate::Body>) -> crate::Body {
+        let cut = |a: &crate::Body, b: &crate::Body| boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+        let plate = box_solid(Vec3::ZERO, Vec3::new(40.0, 30.0, thick)).unwrap();
+        let plate = bore.map_or(plate.clone(), |b| cut(&plate, b));
+        let holed = cut(&plate, &cylinder(Vec3::new(20.0, 15.0, thick - 4.0), Vec3::Z, 10.0, 6.0).unwrap());
+        chamfer(&holed, &[Vec3::new(30.0, 15.0, thick)], 1.0).unwrap()
     }
 
     /// The cone heal's result is checked like any other: where the loop check of the plug's
@@ -4989,6 +5394,101 @@ mod tests {
         assert!(sharp.contains(torus_air));
     }
 
+    /// An upright round whose foot a later round runs round (from the side across the bottom
+    /// round and up over the upright's end) ends in that round's free-form corner patch, which
+    /// no extension of the neighbours closes. The later round comes off, then the upright, and
+    /// the later round goes back on along the side's bottom edges: its corner is made anew
+    /// against the sharp upright edge, as if the upright round had never been there.
+    #[test]
+    fn deleting_a_round_that_ends_in_a_later_rounds_corner_patch_rebuilds_that_corner() {
+        let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 30.0)).unwrap();
+        let bottom = fillet(&block, &[Vec3::new(20.0, 0.0, 0.0)], 5.0).unwrap();
+        let upright = fillet(&bottom, &[Vec3::new(0.0, 0.0, 15.0)], 3.0).unwrap();
+        let chain = crate::tangent_chain(&upright, &[Vec3::new(0.0, 4.0, 0.101)]).unwrap();
+        let input = fillet(&upright, &chain, 1.0).unwrap();
+        let round = input.nearest_face(Vec3::new(0.879, 0.879, 15.0)).unwrap().1;
+        // The later round along the side's bottom edge, whose name the healed face keeps.
+        let side_round = Vec3::new(0.293, 12.5, 0.293);
+        let side_face = input.nearest_face(side_round).unwrap().1;
+        let corner = Vec3::new(0.05, 0.05, 18.0);
+        assert!(!input.contains(corner), "the round is there before");
+
+        let healed = delete_faces(&input, &[round]).unwrap();
+        assert!(crate::validation::failing_check(&healed).unwrap().passed());
+        assert_eq!(healed.unmeshed_display_faces(), 0);
+        assert!(healed.volume_at(1e-8).unwrap() > input.volume_at(1e-8).unwrap());
+        assert!(healed.contains(corner), "the upright edge is sharp");
+        // Just above the bottom round the corner is sharp too; just below, the later round
+        // rounds the side's bottom edge right up to it.
+        assert!(healed.contains(Vec3::new(0.05, 0.05, 5.05)));
+        assert!(!healed.contains(Vec3::new(0.1, 0.1, 4.98)));
+        // As if the upright had never been rounded: the same as the later round put on the
+        // side's two bottom edges of the block with only the bottom round.
+        let never = fillet(&bottom, &[Vec3::new(0.0, 4.0, 0.101), Vec3::new(0.0, 12.5, 0.0)], 1.0).unwrap();
+        assert_eq!(healed.face_count(), never.face_count());
+        let (got, want) = (healed.volume_at(1e-8).unwrap(), never.volume_at(1e-8).unwrap());
+        assert!((got - want).abs() < 1e-6 * want, "{got} vs {want}");
+        // The later round's face along the side keeps its name.
+        let history = healed.history().unwrap();
+        let kept = healed.nearest_face(side_round).unwrap().1;
+        assert_eq!(history.faces[kept].origins, vec![crate::history::FaceOrigin::Face { operand: 0, face: side_face }]);
+    }
+
+    /// The same in a pocket's corner, where every round is concave (it fills the corner, so the
+    /// round's corner patch runs out to a point where the upright and bottom rounds touch). The
+    /// later round comes off by its neighbours' extensions; the upright comes off its bottom
+    /// round, whose arc on the wall runs on round its own circle to the sharp corner; and the
+    /// later round goes back on.
+    #[test]
+    fn deleting_a_pocket_corners_round_that_ends_in_a_later_rounds_corner_patch_rebuilds_that_corner() {
+        let outer = box_solid(Vec3::new(-10.0, -10.0, -10.0), Vec3::new(50.0, 30.0, 30.0)).unwrap();
+        let hole = box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 40.0)).unwrap();
+        let pocket = boolean(&outer, &hole, BoolOp::Cut).unwrap().unwrap();
+        let bottom = fillet(&pocket, &[Vec3::new(20.0, 0.0, 0.0)], 5.0).unwrap();
+        let upright = fillet(&bottom, &[Vec3::new(0.0, 0.0, 15.0)], 3.0).unwrap();
+        let chain = crate::tangent_chain(&upright, &[Vec3::new(0.0, 12.0, 0.0)]).unwrap();
+        let input = fillet(&upright, &chain, 1.0).unwrap();
+        let round = input.nearest_face(Vec3::new(0.879, 0.879, 15.0)).unwrap().1;
+        let side_round = Vec3::new(0.293, 12.5, 0.293);
+        let side_face = input.nearest_face(side_round).unwrap().1;
+        let corner = Vec3::new(0.05, 0.05, 18.0);
+        assert!(input.contains(corner), "the round fills the corner before");
+
+        let healed = delete_faces(&input, &[round]).unwrap();
+        assert!(crate::validation::failing_check(&healed).unwrap().passed());
+        assert_eq!(healed.unmeshed_display_faces(), 0);
+        assert!(healed.volume_at(1e-8).unwrap() < input.volume_at(1e-8).unwrap());
+        assert!(!healed.contains(corner), "the upright corner is sharp");
+        // As if the upright had never been rounded: the later round on the wall's two bottom
+        // edges of the pocket with only the bottom round.
+        let never = fillet(&bottom, &[Vec3::new(0.0, 4.0, 0.101), Vec3::new(0.0, 12.5, 0.0)], 1.0).unwrap();
+        assert_eq!(healed.face_count(), never.face_count());
+        let (got, want) = (healed.volume_at(1e-8).unwrap(), never.volume_at(1e-8).unwrap());
+        assert!((got - want).abs() < 1e-6 * want, "{got} vs {want}");
+        let history = healed.history().unwrap();
+        let kept = healed.nearest_face(side_round).unwrap().1;
+        assert_eq!(history.faces[kept].origins, vec![crate::history::FaceOrigin::Face { operand: 0, face: side_face }]);
+    }
+
+    /// A pocket's upright round (r3) whose foot ends on the bottom round (r5) along the wall it
+    /// is tangent to: the bottom round's arc on the other wall stops short of the sharp corner
+    /// and runs on round its own circle to it.
+    #[test]
+    fn deleting_a_pocket_corners_upright_round_runs_the_bottom_rounds_arc_on_to_the_corner() {
+        let outer = box_solid(Vec3::new(-10.0, -10.0, -10.0), Vec3::new(50.0, 30.0, 30.0)).unwrap();
+        let hole = box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 40.0)).unwrap();
+        let pocket = boolean(&outer, &hole, BoolOp::Cut).unwrap().unwrap();
+        let bottom = fillet(&pocket, &[Vec3::new(20.0, 0.0, 0.0)], 5.0).unwrap();
+        let input = fillet(&bottom, &[Vec3::new(0.0, 0.0, 15.0)], 3.0).unwrap();
+        let round = input.nearest_face(Vec3::new(0.879, 0.879, 15.0)).unwrap().1;
+        let healed = delete_faces(&input, &[round]).unwrap();
+        assert!(crate::validation::failing_check(&healed).unwrap().passed());
+        assert_eq!(healed.face_count(), bottom.face_count());
+        let (got, want) = (healed.volume_at(1e-8).unwrap(), bottom.volume_at(1e-8).unwrap());
+        assert!((got - want).abs() < 1e-6 * want, "{got} vs {want}");
+        assert!(!healed.contains(Vec3::new(0.05, 0.05, 18.0)));
+    }
+
     /// A short slot (2.5 between its end centres, r2) countersunk 2 deep, saved and read back as a
     /// design is: its end cones (r4 at the top) stretching round towards each other meet before
     /// they reach the wall, on the plane halfway between them. The top and the wall never meet.
@@ -5318,6 +5818,132 @@ mod tests {
             assert!(grown.added.is_empty(), "{name}");
             assert_eq!(grown.body.face_count(), plain.face_count(), "{name}");
         }
+    }
+
+    /// A step's round (0.37) run along a pocket floor's edge, up a bottom round (R8) and into
+    /// the foot of an upright round (R2), ending there in a three-sided corner patch that
+    /// thins out: no extension of the neighbours takes it off, and fillet removal cannot (its
+    /// rails change faces, it thins to nothing). Knowing the body before it, Delete Face of the
+    /// upright round undoes it exactly, deletes the round and puts the step's round back on
+    /// the edges it ran along: as if the upright round had never been there.
+    #[test]
+    fn deleting_a_round_that_ends_in_a_later_rounds_thinning_corner_patch_undoes_it_by_the_body_before_it() {
+        let block = box_solid(Vec3::new(-50.0, -30.0, -10.0), Vec3::new(0.0, 10.0, 30.0)).unwrap();
+        let pocket = box_solid(Vec3::new(-36.5, -16.5, 0.0), Vec3::new(-23.5, -2.0, 40.0)).unwrap();
+        let slot = box_solid(Vec3::new(-31.5, -18.5, 0.0), Vec3::new(-23.5, -16.4, 40.0)).unwrap();
+        let cut = boolean(&boolean(&block, &pocket, BoolOp::Cut).unwrap().unwrap(), &slot, BoolOp::Cut).unwrap().unwrap();
+        let r5 = fillet(&cut, &[Vec3::new(-31.5, -17.5, 0.0)], 5.0).unwrap();
+        let r8 = fillet(&r5, &[Vec3::new(-36.5, -9.0, 0.0)], 8.0).unwrap();
+        let r2 = fillet(&r8, &[Vec3::new(-36.5, -16.5, 15.0)], 2.0).unwrap();
+        let step = crate::tangent_chain(&r2, &[Vec3::new(-27.5, -16.5, 0.0)]).unwrap();
+        let input = fillet(&r2, &step, 0.37).unwrap();
+        let upright = input.nearest_face(Vec3::new(-35.914, -15.914, 15.0)).unwrap().1;
+
+        // Without the body before the step's round, the refusal names it.
+        let refused = delete_faces(&input, &[upright]).unwrap_err().to_string();
+        assert!(refused.contains("the corner of a round made after it"), "{refused}");
+
+        // The faces the step's round made: none of the body before it.
+        let made = input.history().unwrap();
+        // (timeline positions: the step's round 7, made on the body after the upright round)
+        let before: Vec<Option<(usize, crate::Body)>> = (0..input.face_count())
+            .map(|f| (!matches!(made.faces[f].origins.first(), Some(crate::history::FaceOrigin::Face { .. }))).then(|| (7, r2.clone())))
+            .collect();
+        let healed = crate::knowing_earlier_bodies(before, || delete_faces(&input, &[upright])).unwrap();
+        assert!(crate::validation::failing_check(&healed).unwrap().passed());
+
+        let ends = [Vec3::new(-27.5, -16.5, 0.0), Vec3::new(-31.667, -16.5, 0.6538)];
+        let expected = fillet(&r8, &ends, 0.37).unwrap();
+        assert_eq!(healed.face_count(), expected.face_count());
+        let (got, want) = (healed.volume_at(1e-8).unwrap(), expected.volume_at(1e-8).unwrap());
+        assert!((got - want).abs() < 1e-6, "volume {got} against {want}");
+        // the step's round is back, the upright round gone
+        assert!(healed.nearest_face(Vec3::new(-35.914, -15.914, 15.0)).unwrap().0 > 0.5);
+    }
+
+    /// The same, with a window cut through the wall after the upright round, its side flush
+    /// with the round's rail on that wall: the round's face borders the wall twice and the
+    /// window's side between, and deleting the round alone does not close. Knowing the body
+    /// before the window too, Delete Face undoes the window beside the round as well, deletes
+    /// the round, and cuts the same window again.
+    #[test]
+    fn deleting_a_round_a_later_window_breaks_undoes_and_redoes_the_window() {
+        let block = box_solid(Vec3::new(-50.0, -30.0, -10.0), Vec3::new(0.0, 10.0, 30.0)).unwrap();
+        let pocket = box_solid(Vec3::new(-36.5, -16.5, 0.0), Vec3::new(-23.5, -2.0, 40.0)).unwrap();
+        let slot = box_solid(Vec3::new(-31.5, -18.5, 0.0), Vec3::new(-23.5, -16.4, 40.0)).unwrap();
+        let cut = boolean(&boolean(&block, &pocket, BoolOp::Cut).unwrap().unwrap(), &slot, BoolOp::Cut).unwrap().unwrap();
+        let r5 = fillet(&cut, &[Vec3::new(-31.5, -17.5, 0.0)], 5.0).unwrap();
+        let r8 = fillet(&r5, &[Vec3::new(-36.5, -9.0, 0.0)], 8.0).unwrap();
+        let r2 = fillet(&r8, &[Vec3::new(-36.5, -16.5, 15.0)], 2.0).unwrap();
+        let window = box_solid(Vec3::new(-45.0, -14.5, 15.0), Vec3::new(-36.5, -8.0, 20.0)).unwrap();
+        let windowed = boolean(&r2, &window, BoolOp::Cut).unwrap().unwrap();
+        let step = crate::tangent_chain(&windowed, &[Vec3::new(-27.5, -16.5, 0.0)]).unwrap();
+        let input = fillet(&windowed, &step, 0.37).unwrap();
+        let upright = input.nearest_face(Vec3::new(-35.914, -15.914, 10.0)).unwrap().1;
+
+        // Per face of the input, the timeline position of the feature that made it and the body
+        // before it: the upright round's (5) the body after the R8 round, the window's (6) the
+        // body before it, the step's round's (7) the windowed body.
+        let rounded = input.history().unwrap();
+        let cut_by = windowed.history().unwrap();
+        let before: Vec<Option<(usize, crate::Body)>> = (0..input.face_count())
+            .map(|f| match rounded.faces[f].origins.first() {
+                _ if f == upright => Some((5, r8.clone())),
+                Some(crate::history::FaceOrigin::Face { operand: 0, face }) => match cut_by.faces[*face].origins.first() {
+                    Some(crate::history::FaceOrigin::Face { operand: 1, .. }) => Some((6, r2.clone())),
+                    _ => None,
+                },
+                _ => Some((7, windowed.clone())),
+            })
+            .collect();
+        // Not knowing the body before the window, the round does not come off.
+        let round_only: Vec<Option<(usize, crate::Body)>> = before.iter().map(|b| b.clone().filter(|(at, _)| *at != 6)).collect();
+        assert!(crate::knowing_earlier_bodies(round_only, || delete_faces(&input, &[upright])).is_err());
+        // Taken for a feature made before the upright round (the pocket), the window is never
+        // undone: the selection's own feature comes after it.
+        let as_older: Vec<Option<(usize, crate::Body)>> = before.iter().map(|b| b.clone().map(|(at, b)| (if at == 6 { 2 } else { at }, b))).collect();
+        assert!(crate::knowing_earlier_bodies(as_older, || delete_faces(&input, &[upright])).is_err());
+        let healed = crate::knowing_earlier_bodies(before, || delete_faces(&input, &[upright])).unwrap();
+        assert!(crate::validation::failing_check(&healed).unwrap().passed());
+
+        let sharp = boolean(&r8, &window, BoolOp::Cut).unwrap().unwrap();
+        let ends = [Vec3::new(-27.5, -16.5, 0.0), Vec3::new(-31.667, -16.5, 0.6538)];
+        let expected = fillet(&sharp, &ends, 0.37).unwrap();
+        let (got, want) = (healed.volume_at(1e-8).unwrap(), expected.volume_at(1e-8).unwrap());
+        assert!((got - want).abs() < 1e-6, "volume {got} against {want}");
+        assert_eq!(healed.face_count(), expected.face_count());
+    }
+
+    /// A block's upright round (R3, convex) with a later notch cut into its corner, reaching into
+    /// the volume the round took away, and a later round along the side's bottom edges ending in
+    /// the upright's corner patch. The notch's piece of the body before it lies on the upright
+    /// round's cylinder: done again once the corner is sharp, it would leave the sharp corner's
+    /// material inside the notch. So Delete Face refuses rather than undo and redo the notch.
+    #[test]
+    fn deleting_a_round_a_later_cut_reaches_into_refuses_rather_than_cut_short() {
+        let block = box_solid(Vec3::ZERO, Vec3::new(40.0, 20.0, 30.0)).unwrap();
+        let bottom = fillet(&block, &[Vec3::new(20.0, 0.0, 0.0)], 5.0).unwrap();
+        let upright = fillet(&bottom, &[Vec3::new(0.0, 0.0, 15.0)], 3.0).unwrap();
+        let notch = box_solid(Vec3::new(-1.0, -1.0, 15.0), Vec3::new(2.0, 2.0, 20.0)).unwrap();
+        let notched = boolean(&upright, &notch, BoolOp::Cut).unwrap().unwrap();
+        let chain = crate::tangent_chain(&notched, &[Vec3::new(0.0, 4.0, 0.101)]).unwrap();
+        let input = fillet(&notched, &chain, 1.0).unwrap();
+        let round = input.nearest_face(Vec3::new(0.879, 0.879, 10.0)).unwrap().1;
+        // timeline positions: the upright round 2, the notch 3, the later round 4
+        let rounded = input.history().unwrap();
+        let cut_by = notched.history().unwrap();
+        let before: Vec<Option<(usize, crate::Body)>> = (0..input.face_count())
+            .map(|f| match rounded.faces[f].origins.first() {
+                _ if f == round => Some((2, bottom.clone())),
+                Some(crate::history::FaceOrigin::Face { operand: 0, face }) => match cut_by.faces[*face].origins.first() {
+                    Some(crate::history::FaceOrigin::Face { operand: 1, .. }) => Some((3, upright.clone())),
+                    _ => None,
+                },
+                _ => Some((4, notched.clone())),
+            })
+            .collect();
+        let refused = crate::knowing_earlier_bodies(before, || delete_faces(&input, &[round])).unwrap_err().to_string();
+        assert!(refused.contains("the corner of a round made after it"), "{refused}");
     }
 
     /// The lines a box's sides were split along (at z = 5) stay through deleting the +X side's

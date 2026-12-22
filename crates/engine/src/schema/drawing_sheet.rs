@@ -133,8 +133,42 @@ pub struct SheetSetParams {
     /// The sheet, by id or name.
     #[serde(deserialize_with = "sheet_ref")]
     pub sheet: String,
+    /// Distances in mm from the sheet edges to the drawing border. Omitted sides keep their value.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "BorderMargins")]
+    pub margins: Option<BorderMargins>,
+    /// Use a 20 mm filing margin on the left. The saved left margin returns when switched off.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "bool")]
+    pub filing_margin: Option<bool>,
     #[serde(flatten, deserialize_with = "super::flattened")]
     pub settings: SheetSettings,
+}
+
+/// Any of a sheet's four border margins, in millimetres.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct BorderMargins {
+    #[serde(default, deserialize_with = "margin", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "f64", range(min = 0.0, max = 5000.0))]
+    pub left_mm: Option<f64>,
+    #[serde(default, deserialize_with = "margin", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "f64", range(min = 0.0, max = 5000.0))]
+    pub right_mm: Option<f64>,
+    #[serde(default, deserialize_with = "margin", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "f64", range(min = 0.0, max = 5000.0))]
+    pub top_mm: Option<f64>,
+    #[serde(default, deserialize_with = "margin", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "f64", range(min = 0.0, max = 5000.0))]
+    pub bottom_mm: Option<f64>,
+}
+
+fn margin<'de, D: Deserializer<'de>>(d: D) -> Result<Option<f64>, D::Error> {
+    let mm = f64::deserialize(d)?;
+    if !(0.0..=solidcraft_geom::drawing_sheet::MAX_SIDE_MM).contains(&mm) {
+        return Err(serde::de::Error::custom("must be between 0 and 5000 mm"));
+    }
+    Ok(Some(mm))
 }
 
 /// A sheet's settings, each optional.
@@ -164,10 +198,20 @@ pub struct SheetSettings {
     #[serde(default, deserialize_with = "number", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "f64")]
     pub dpi: Option<f64>,
+    /// The scale its views draw at, `"paper:model"` such as `"1:2"`; `null` for none. A view with a
+    /// scale of its own keeps it. Not given: kept, or for a new sheet that of the sheet it follows.
+    /// Taken away, each view that followed it keeps it as its own.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    pub scale: Option<Option<super::drawing_view::ScaleParam>>,
     /// The ISO 128 line group its views are drawn in, by its wide line: `"0.25"`, `"0.35"`,
     /// `"0.5"`, `"0.7"`, `"1"`, `"1.4"` or `"2"`; `null` for the drawing's. A view may choose another.
     #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
     pub line_group: Option<Option<super::drawing_view::LineGroupParam>>,
+    /// How its dimension lines and leaders end: `"filled_arrow"` (what `null` reads as),
+    /// `"closed_arrow"`, `"open_arrow"`, `"oblique"`, `"dot"`, `"open_circle"` or `"none"`. A dimension may
+    /// choose another.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    pub terminator: Option<Option<super::drawing_view::EndStyleParam>>,
     /// The component it documents, `{"source": id, "component": id}` (component 0, the
     /// default, is the design itself), or `null` for none.
     #[serde(default, deserialize_with = "documents", skip_serializing_if = "Option::is_none")]
@@ -229,14 +273,15 @@ pub struct SheetName {
 }
 
 /// What the sheet commands return: the drawing's sheets in order, the new sheet's id from
-/// `drawing.sheet.add`, and the views a change of paper leaves outside from `drawing.sheet.set`.
+/// `drawing.sheet.add`, and the views a change of paper or scale leaves outside from
+/// `drawing.sheet.set`.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct SheetsResult {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sheet: Option<String>,
     pub sheets: Vec<SheetName>,
-    /// After a change of paper or title block, the sheet's views whose boundary leaves its drawing
-    /// space or lies over its title block. None is moved: what goes where stays the drawing's
+    /// After a change of paper, title block or scale, the sheet's views whose boundary leaves its
+    /// drawing space or lies over its title block. None is moved: what goes where stays the drawing's
     /// author's choice.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outside: Vec<super::drawing_view::OutsideResult>,

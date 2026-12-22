@@ -4,6 +4,8 @@
 //! and takes what commands wrote ([`take_writes`]) to store it or hand it out as a download.
 
 use std::io::{Error, ErrorKind, Result};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 /// File metadata returned by [`stat`] / [`design_path_stat`]: whether the path names a regular
 /// file and its modification-time/size stamp (`None` when the platform keeps no times, as on
@@ -50,7 +52,7 @@ mod imp {
         Ok(out)
     }
     pub fn write(path: &str, bytes: &[u8]) -> Result<()> {
-        check(path)?;
+        check_write(path)?;
         touched();
         std::fs::write(path, bytes)
     }
@@ -105,13 +107,13 @@ mod imp {
         }
     }
     pub fn remove(path: &str) -> Result<()> {
-        check(path)?;
+        check_write(path)?;
         touched();
         std::fs::remove_file(path)
     }
     /// A folder and the folders above it, where missing.
     pub fn create_dir_all(path: &str) -> Result<()> {
-        check(path)?;
+        check_write(path)?;
         touched();
         std::fs::create_dir_all(path)
     }
@@ -358,6 +360,10 @@ pub struct PathScope {
     /// Whether a bridged MCP server without explicit `--allow-path` folders may follow the app's
     /// open design (and inherit its folder) rather than refusing designs outside `roots` (#26031).
     follow_open_design: bool,
+    /// Folders of `roots` or `design_roots` that may be read but not written: a plugin's folder
+    /// granted for reading only ([`PathScope::with_read_only`]). A write is allowed only inside a
+    /// folder of the scope that is not one of these.
+    read_only: Vec<std::path::PathBuf>,
 }
 
 /// A folder named for a [`PathScope`] that could not be used, and why (#16662).
@@ -544,9 +550,14 @@ impl PathScope {
     /// its PathScope/Vec headers once with size_of, without revealing paths.
     pub fn retained_heap_bytes(&self) -> Result<u64> {
         let fail = || Error::new(ErrorKind::InvalidData, "path scope byte overflow");
-        let slots = self.roots.capacity().checked_add(self.design_roots.capacity()).ok_or_else(fail)?;
+        let slots = self
+            .roots
+            .capacity()
+            .checked_add(self.design_roots.capacity())
+            .and_then(|n| n.checked_add(self.read_only.capacity()))
+            .ok_or_else(fail)?;
         let mut bytes = slots.checked_mul(std::mem::size_of::<std::path::PathBuf>()).ok_or_else(fail)?;
-        for path in self.roots.iter().chain(&self.design_roots) {
+        for path in self.roots.iter().chain(&self.design_roots).chain(&self.read_only) {
             bytes = bytes.checked_add(path.capacity()).ok_or_else(fail)?;
         }
         let rejected = self.rejected.capacity().checked_mul(std::mem::size_of::<RejectedRoot>()).ok_or_else(fail)?;
@@ -609,6 +620,25 @@ impl PathScope {
         self
     }
 
+    /// The same scope, with `folders` (resolved now) readable but never written: a file in one of
+    /// them may be read, while a write, a new folder or a removal there is refused unless another,
+    /// writable folder of the scope holds the path. For a plugin's folders granted for reading only.
+    pub fn with_read_only(mut self, folders: impl IntoIterator<Item = std::path::PathBuf>) -> PathScope {
+        for folder in folders {
+            if let Some(c) = canonical(&folder)
+                && !self.read_only.contains(&c)
+            {
+                self.read_only.push(c);
+            }
+        }
+        self
+    }
+
+    /// The folders of the scope that may be read but not written.
+    pub fn read_only(&self) -> &[std::path::PathBuf] {
+        &self.read_only
+    }
+
     /// Whether a bridged server using this scope may follow whichever design is open in the app
     /// (true only when the caller passed no explicit `--allow-path` folders, #26031).
     pub fn with_follow_open_design(mut self, allow: bool) -> PathScope {
@@ -641,6 +671,10 @@ impl PathScope {
             let roots = if explicit { &mut out.roots } else { &mut out.design_roots };
             if !roots.contains(root) {
                 roots.push(root.clone());
+            }
+            // Writable only where both scopes may write.
+            if !(self.writes_reach(root) && other.writes_reach(root)) && !out.read_only.contains(root) {
+                out.read_only.push(root.clone());
             }
         }
         out
@@ -700,18 +734,66 @@ impl PathScope {
         &self.design_roots
     }
 
-    /// Whether `path` lies inside one of the folders, after following symlinks and `..`.
+    /// Whether `path` lies inside one of the folders, after following symlinks and `..`, to read.
     pub fn check(&self, path: &str) -> Result<()> {
-        self.check_path(path, false)
+        self.check_path(path, false, false)
     }
 
-    /// Check a destination whose parent directories may not exist yet, without creating them.
-    /// Existing ancestors still resolve through symlinks; missing components must be normal names.
+    /// [`PathScope::check`] for writing to, replacing or removing the existing `path`: it must also
+    /// lie in a folder the scope may write ([`PathScope::with_read_only`]).
+    pub fn check_write(&self, path: &str) -> Result<()> {
+        self.check_path(path, false, true)
+    }
+
+    /// Check a destination to write whose parent directories may not exist yet, without creating
+    /// them. Existing ancestors still resolve through symlinks; missing components must be normal
+    /// names. A folder of the scope that is read-only ([`PathScope::with_read_only`]) refuses it.
     pub fn check_new(&self, path: &str) -> Result<()> {
-        self.check_path(path, true)
+        self.check_path(path, true, true)
     }
 
-    fn check_path(&self, path: &str, new: bool) -> Result<()> {
+    /// [`PathScope::check_new`] for a path that is only resolved or read, never written: a
+    /// read-only folder of the scope counts.
+    pub fn check_new_read(&self, path: &str) -> Result<()> {
+        self.check_path(path, true, false)
+    }
+
+    /// Refuse a write to `path` only when it lies in a read-only folder of the scope and no
+    /// writable one: whatever else the scope would say is left to the caller's own checks. For
+    /// writers that also serve the app's own folders, which a scope does not name.
+    pub fn check_not_read_only(&self, path: &str) -> Result<()> {
+        if self.read_only.is_empty() {
+            return Ok(());
+        }
+        match resolve_new(std::path::Path::new(path)) {
+            Ok(resolved) if self.contains(&resolved) && !self.writes_reach(&resolved) => {
+                note_refused_path();
+                Err(self.read_only_refusal(path, &resolved))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// The refusal of a write inside a read-only folder: it names the folder that needs write access.
+    fn read_only_refusal(&self, path: &str, resolved: &std::path::Path) -> Error {
+        let folder = self.read_only.iter().filter(|r| resolved.starts_with(r)).max_by_key(|r| r.components().count());
+        let folder = folder.map_or_else(|| path.to_string(), |f| f.display().to_string());
+        Error::new(
+            ErrorKind::PermissionDenied,
+            format!("{path}: the folder {folder} is granted for reading only; writing here needs write access to {folder}"),
+        )
+    }
+
+    fn check_path(&self, path: &str, new: bool, write: bool) -> Result<()> {
+        let judged = self.judge_path(path, new, write);
+        // A missing folder inside the scope is an answer about the disk, not a refusal.
+        if judged.as_ref().is_err_and(|e| e.kind() == ErrorKind::PermissionDenied) {
+            note_refused_path();
+        }
+        judged
+    }
+
+    fn judge_path(&self, path: &str, new: bool, write: bool) -> Result<()> {
         let refused = || {
             let roots: Vec<String> = self.roots.iter().chain(&self.design_roots).map(|r| r.display().to_string()).collect();
             // A rejected folder is named by its supplied spelling and by its absolute one, so
@@ -762,7 +844,25 @@ impl PathScope {
         if cfg!(windows) && !local_drive_path(&resolved) {
             return Err(windows("only paths on a local drive"));
         }
-        if self.contains(&resolved) { Ok(()) } else { Err(refused()) }
+        if !self.contains(&resolved) {
+            return Err(refused());
+        }
+        if write && !self.writes_reach(&resolved) {
+            return Err(self.read_only_refusal(path, &resolved));
+        }
+        Ok(())
+    }
+
+    /// Whether the resolved path `p` lies inside a folder of the scope that may be written: one
+    /// that is not read-only, on the same terms as [`PathScope::contains`].
+    fn writes_reach(&self, p: &std::path::Path) -> bool {
+        if self.read_only.is_empty() {
+            return self.contains(p);
+        }
+        let visible = |rel: &std::path::Path| !rel.components().any(|c| hidden(c.as_os_str()));
+        let writable = |r: &&std::path::PathBuf| !self.read_only.contains(r);
+        self.roots.iter().filter(writable).any(|r| p.strip_prefix(r).is_ok_and(|rel| !self.roots_skip_hidden || visible(rel)))
+            || self.design_roots.iter().filter(writable).any(|r| p.strip_prefix(r).is_ok_and(visible))
     }
 
     /// Whether the resolved path `p` lies inside one of the folders.
@@ -953,6 +1053,40 @@ static NETWORK: std::sync::RwLock<NetworkPolicy> = std::sync::RwLock::new(Networ
 thread_local! {
     static ONCE_HOSTS: std::cell::RefCell<Vec<String>> = const { std::cell::RefCell::new(Vec::new()) };
     static FILE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The count [`refused_paths`] reads. A worker thread that runs for a caller (the evaluation
+    /// carrier, [`ThreadContext`]) counts into the caller's.
+    static REFUSED_PATHS: std::cell::RefCell<Arc<AtomicUsize>> = std::cell::RefCell::new(Arc::default());
+}
+
+/// How many paths an agent's scope ([`PathScope`], and [`check_design_path`] or
+/// [`check_new_design_path`] while a scope is active) has refused on this thread so far, and on
+/// the worker threads it started. A caller compares the count before and after a call to tell a
+/// refused path from the call's own error.
+pub fn refused_paths() -> usize {
+    REFUSED_PATHS.with(|c| c.borrow().load(Ordering::Relaxed))
+}
+
+fn note_refused_path() {
+    REFUSED_PATHS.with(|c| c.borrow().fetch_add(1, Ordering::Relaxed));
+}
+
+/// This thread's count of refused paths, for its workers to count into.
+fn refusal_count() -> Arc<AtomicUsize> {
+    REFUSED_PATHS.with(|c| c.borrow().clone())
+}
+
+/// Run `f` with this thread's refused paths counted into `count`, a caller's.
+fn counting_into<T>(count: &Arc<AtomicUsize>, f: impl FnOnce() -> T) -> T {
+    struct Restore(Option<Arc<AtomicUsize>>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            if let Some(own) = self.0.take() {
+                REFUSED_PATHS.with(|c| *c.borrow_mut() = own);
+            }
+        }
+    }
+    let _restore = Restore(Some(REFUSED_PATHS.with(|c| c.replace(count.clone()))));
+    f()
 }
 
 /// The hosts allowed for every design (the app's preferences).
@@ -1030,6 +1164,10 @@ fn design_path_error(path: &str, why: &Remote) -> Error {
 /// without a filesystem call. An agent's scope ([`check`]) applies on top.
 pub fn check_design_path(path: &str, design: Option<&str>) -> Result<()> {
     if let Some(why) = design_path_refusal(path, design) {
+        // For an agent this is a path outside what it may reach, as a refusal of its scope is.
+        if SCOPE.with(|s| s.borrow().is_some()) {
+            note_refused_path();
+        }
         return Err(design_path_error(path, &why));
     }
     check(path)
@@ -1039,6 +1177,10 @@ pub fn check_design_path(path: &str, design: Option<&str>) -> Result<()> {
 /// way, then the agent's scope as a new destination ([`check_new`]), whose folders need not exist.
 pub fn check_new_design_path(path: &str, design: Option<&str>) -> Result<()> {
     if let Some(why) = design_path_refusal(path, design) {
+        // Counted while a scope is active, as [`check_design_path`] counts it.
+        if SCOPE.with(|s| s.borrow().is_some()) {
+            note_refused_path();
+        }
         return Err(design_path_error(path, &why));
     }
     check_new(path)
@@ -1071,6 +1213,16 @@ pub fn design_path_stat(path: &str, design: Option<&str>) -> Option<Result<FileS
 /// A font read may also use the installed-font folders. This grant applies
 /// only to font reads, never to general file access or writes.
 fn check_font_path(path: &str, dirs: Vec<std::path::PathBuf>) -> Result<()> {
+    // Judged apart from this thread's count of refused paths: a font an installed-font folder
+    // holds is no refusal, though the agent's scope alone refuses it, and a refused font is one.
+    let judged = counting_into(&Arc::default(), || judge_font_path(path, dirs));
+    if judged.as_ref().is_err_and(|e| e.kind() == ErrorKind::PermissionDenied) && SCOPE.with(|s| s.borrow().is_some()) {
+        note_refused_path();
+    }
+    judged
+}
+
+fn judge_font_path(path: &str, dirs: Vec<std::path::PathBuf>) -> Result<()> {
     if let Some(why) = design_path_refusal(path, None) {
         return Err(design_path_error(path, &why));
     }
@@ -1095,11 +1247,16 @@ fn installed_font_dirs() -> Vec<std::path::PathBuf> {
 /// servers allowed for its action. Done once; every session and agent scope does it.
 pub fn install_checks() {
     solidcraft_doc::sketch::set_font_file_check(|p| check_font_path(&p.to_string_lossy(), installed_font_dirs()).map_err(|e| e.to_string()));
-    solidcraft_doc::worker_scope::set_carrier(|| {
-        let scope = current_scope();
-        let hosts = current_allowed_hosts();
-        std::sync::Arc::new(move |f: &mut dyn FnMut()| scoped(scope.clone(), || allowing_hosts(&hosts, &mut *f)))
-    });
+    solidcraft_doc::worker_scope::set_carrier(carry_to_worker);
+}
+
+/// This thread's scope, servers allowed for its action and count of refused paths, for a worker
+/// thread an evaluation starts.
+fn carry_to_worker() -> solidcraft_doc::worker_scope::Carried {
+    let scope = current_scope();
+    let hosts = current_allowed_hosts();
+    let refusals = refusal_count();
+    Arc::new(move |f: &mut dyn FnMut()| counting_into(&refusals, || scoped(scope.clone(), || allowing_hosts(&hosts, &mut *f))))
 }
 
 /// File system calls made on this thread through this module (tests: a refused path made none).
@@ -1212,6 +1369,22 @@ pub fn temp_dir() -> std::path::PathBuf {
     long_names(&std::env::temp_dir())
 }
 
+/// The system's temporary folder holding `path`, when an agent's [`PathScope`] is active on this
+/// thread and `path` (an existing file, or one whose folder exists) lies inside that folder. An
+/// agent's design saved there is at risk: the system may empty the folder (Windows' Storage
+/// Sense and Disk Cleanup delete old files in it), and the MCP server's own folder in it
+/// (`solidcraft-mcp-<pid>-<n>`) is a new one each session, so a later session cannot reach it.
+/// `None` without a scope: the user's own saves and the CLI are not judged.
+pub fn agent_path_in_temp_dir(path: &str) -> Option<std::path::PathBuf> {
+    if cfg!(target_arch = "wasm32") || !SCOPE.with(|s| s.borrow().is_some()) {
+        return None;
+    }
+    let temp = canonical(&temp_dir()).filter(|t| t.parent().is_some())?;
+    let p = std::path::Path::new(path);
+    let resolved = canonical(p).or_else(|| Some(canonical(p.parent()?)?.join(p.file_name()?)))?;
+    resolved.starts_with(&temp).then_some(temp)
+}
+
 /// `path` with symlinks and `..` resolved. A file that doesn't exist yet resolves through its
 /// folder, which must exist; a symlink whose target is missing is refused (writing through it
 /// would land wherever it points).
@@ -1272,17 +1445,21 @@ pub fn current_scope() -> Option<PathScope> {
 pub struct ThreadContext {
     scope: Option<PathScope>,
     once_hosts: Vec<String>,
+    /// The calling thread's count of refused paths ([`refused_paths`]).
+    refusals: Arc<AtomicUsize>,
 }
 
 impl ThreadContext {
     /// Capture this thread's active scope and one-action allowed network hosts.
     pub fn current() -> Self {
-        Self { scope: current_scope(), once_hosts: ONCE_HOSTS.with(|h| h.borrow().clone()) }
+        Self { scope: current_scope(), once_hosts: ONCE_HOSTS.with(|h| h.borrow().clone()), refusals: refusal_count() }
     }
 
     /// Run `f` under this captured context on the current thread.
     pub fn run<T>(&self, f: impl FnOnce() -> T) -> T {
-        scoped(self.scope.clone(), || if self.once_hosts.is_empty() { f() } else { allowing_hosts(&self.once_hosts, f) })
+        counting_into(&self.refusals, || {
+            scoped(self.scope.clone(), || if self.once_hosts.is_empty() { f() } else { allowing_hosts(&self.once_hosts, f) })
+        })
     }
 }
 
@@ -1327,11 +1504,39 @@ pub fn read_in_library(path: &str, libraries: &[std::path::PathBuf], extensions:
 }
 
 /// Authorize a destination before creating its missing parents. This grants no additional roots.
+/// A read-only folder of the scope refuses it ([`PathScope::check_new`]).
 pub fn check_new(path: &str) -> Result<()> {
     if cfg!(target_arch = "wasm32") {
         return Ok(());
     }
     SCOPE.with(|s| s.borrow().as_ref().map_or(Ok(()), |scope| scope.check_new(path)))
+}
+
+/// [`check_new`] for a path that is only resolved or read, never written ([`PathScope::check_new_read`]).
+pub fn check_new_read(path: &str) -> Result<()> {
+    if cfg!(target_arch = "wasm32") {
+        return Ok(());
+    }
+    SCOPE.with(|s| s.borrow().as_ref().map_or(Ok(()), |scope| scope.check_new_read(path)))
+}
+
+/// [`check`] for writing to, replacing or removing an existing path: a read-only folder of the
+/// scope refuses it ([`PathScope::check_write`]).
+pub fn check_write(path: &str) -> Result<()> {
+    if cfg!(target_arch = "wasm32") {
+        return Ok(());
+    }
+    SCOPE.with(|s| s.borrow().as_ref().map_or(Ok(()), |scope| scope.check_write(path)))
+}
+
+/// Refuse a write to `path` when the active scope may read it but not write it
+/// ([`PathScope::check_not_read_only`]); any other path is left to the caller's checks. The
+/// atomic writers ask this, so no writer can put a file in a folder granted for reading only.
+pub fn check_not_read_only(path: &str) -> Result<()> {
+    if cfg!(target_arch = "wasm32") {
+        return Ok(());
+    }
+    SCOPE.with(|s| s.borrow().as_ref().map_or(Ok(()), |scope| scope.check_not_read_only(path)))
 }
 
 /// The start of a path that names a file in one of a plugin's granted folders by the grant's
@@ -1370,6 +1575,86 @@ pub fn read_to_string(path: &str, max: usize) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
+    /// An agent's path in the temporary folder is named, a file outside it is not, and with no
+    /// scope (the user's own saves) nothing is.
+    #[test]
+    fn agent_path_in_temp_dir_needs_a_scope_and_the_temporary_folder() {
+        let dir = super::temp_dir().join(format!("solidcraft-vfs-agent-temp-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let new_file = dir.join("new.sc").to_string_lossy().to_string();
+        let outside = concat!(env!("CARGO_MANIFEST_DIR"), "/Cargo.toml");
+        assert_eq!(super::agent_path_in_temp_dir(&new_file), None, "no scope: not judged");
+        super::scoped(Some(super::PathScope::new([dir.clone()])), || {
+            assert!(super::agent_path_in_temp_dir(&new_file).is_some());
+            assert_eq!(super::agent_path_in_temp_dir(outside), None);
+        });
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A path refused on a worker thread an evaluation or a link read starts counts for the
+    /// caller, so a plugin host sees it (#25682).
+    #[test]
+    fn a_path_refused_on_a_worker_counts_for_the_caller() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-vfs-refused-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let outside = std::env::temp_dir().join("solidcraft-vfs-refused-outside.txt").to_string_lossy().into_owned();
+        super::scoped(Some(super::PathScope::new([dir.clone()])), || {
+            let before = super::refused_paths();
+            let carried = super::carry_to_worker();
+            let context = super::ThreadContext::current();
+            std::thread::scope(|threads| {
+                threads.spawn(|| {
+                    carried(&mut || assert!(super::check(&outside).is_err()));
+                    assert_eq!(super::refused_paths(), 0, "the worker's own count is back once it is done");
+                });
+                threads.spawn(|| context.run(|| assert!(super::check(&outside).is_err())));
+            });
+            assert_eq!(super::refused_paths(), before + 2);
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A font in an installed-font folder outside the agent's folders is read without counting as
+    /// a refused path, so a plugin's run is not ended over a read that was allowed; a font
+    /// outside both counts once (#25682).
+    #[test]
+    fn an_installed_font_outside_the_scope_is_not_a_refused_path() {
+        let root = std::env::temp_dir().join(format!("solidcraft-vfs-font-count-{}", std::process::id()));
+        let (scope, fonts, other) = (root.join("scope"), root.join("fonts"), root.join("other"));
+        for dir in [&scope, &fonts, &other] {
+            std::fs::create_dir_all(dir).unwrap();
+            std::fs::write(dir.join("a.ttf"), b"font").unwrap();
+        }
+        let font = |dir: &std::path::Path| dir.join("a.ttf").to_string_lossy().into_owned();
+        super::scoped(Some(super::PathScope::new([scope.clone()])), || {
+            let before = super::refused_paths();
+            assert!(super::check_font_path(&font(&fonts), vec![fonts.clone()]).is_ok());
+            assert_eq!(super::refused_paths(), before, "an installed font is no refusal");
+            assert!(super::check_font_path(&font(&other), vec![fonts.clone()]).is_err());
+            assert_eq!(super::refused_paths(), before + 1, "a refused font counts once");
+        });
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// A new file's device or network path, and a write into a folder granted for reading only,
+    /// count as refused paths like every other refusal of an agent's scope, so a plugin's run
+    /// ends over them (#25682).
+    #[test]
+    fn a_refused_new_design_path_and_a_read_only_write_count_as_refused() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-vfs-write-count-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let inside = dir.join("new.txt").to_string_lossy().into_owned();
+        let scope = super::PathScope::new([dir.clone()]).with_read_only(vec![dir.clone()]);
+        super::scoped(Some(scope), || {
+            let before = super::refused_paths();
+            assert!(super::check_new_design_path(r"\\.\pipe\part.solidcraft", None).is_err());
+            assert_eq!(super::refused_paths(), before + 1, "a device path");
+            assert!(super::check_not_read_only(&inside).is_err());
+            assert_eq!(super::refused_paths(), before + 2, "a write into a read-only folder");
+        });
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A design's link to a network location not allowed is never resolved to see whether it is
     /// an open design (Edit in Place asks that before the "network location" question), nor the
     /// file a file command moves or trashes (#27594).
@@ -2305,7 +2590,14 @@ mod tests {
         let expected = ((roots.capacity() + design_roots.capacity()) * std::mem::size_of::<std::path::PathBuf>()
             + roots[0].capacity()
             + design_roots[0].capacity()) as u64;
-        let scope = super::PathScope { roots, design_roots, rejected: Vec::new(), roots_skip_hidden: false, follow_open_design: false };
+        let scope = super::PathScope {
+            roots,
+            design_roots,
+            rejected: Vec::new(),
+            roots_skip_hidden: false,
+            follow_open_design: false,
+            read_only: Vec::new(),
+        };
         let before = scope.clone();
         assert_eq!(scope.retained_heap_bytes().unwrap(), expected);
         assert_eq!(scope, before);
@@ -2377,5 +2669,58 @@ mod tests {
         assert!(err.contains("temporary folder"), "{err}");
         assert_eq!(super::design_folder_refusal_resolved(Path::new(r"\\?\D:\Scratch\Temp\project"), home_p, temp, Some(b'C')), None);
         assert_eq!(super::design_folder_refusal_resolved(Path::new(r"\\?\D:\Projects\CAD"), home_p, temp, Some(b'C')), None);
+    }
+
+    /// A folder granted for reading only (a plugin's) is read, but nothing in it is written,
+    /// replaced, removed or made, by any file call here, unless a writable folder of the scope
+    /// holds the path. Writable folders of the same scope are written as before.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn read_only_folders_are_read_but_never_written() {
+        let root = std::env::temp_dir().join(format!("solidcraft-vfs-read-only-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let (ro, rw, nested) = (root.join("ro"), root.join("rw"), root.join("ro/inner"));
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::create_dir_all(&rw).unwrap();
+        std::fs::write(ro.join("source.step"), b"keep").unwrap();
+        let text = |p: &std::path::Path| p.to_string_lossy().into_owned();
+        let scope = super::PathScope::new([ro.clone(), rw.clone(), nested.clone()]).without_hidden().with_read_only([ro.clone()]);
+        let read_only = |r: super::Result<()>| matches!(&r, Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied && e.to_string().contains("needs write access to"));
+        super::scoped(Some(scope.clone()), || {
+            assert_eq!(super::read(&text(&ro.join("source.step")), 16).unwrap(), b"keep", "a read-only folder is read");
+            assert!(super::check_new_read(&text(&ro.join("missing/x.sc"))).is_ok(), "a path there is resolved");
+            assert!(read_only(super::write(&text(&ro.join("source.step")), b"lost")), "an existing file is not replaced");
+            assert!(read_only(super::write(&text(&ro.join("new.sc")), b"x")), "a new file is not made");
+            assert!(read_only(super::remove(&text(&ro.join("source.step")))), "a file is not removed");
+            assert!(read_only(super::create_dir_all(&text(&ro.join("made")))));
+            assert!(read_only(super::create_new_dir_all(&text(&ro.join("made/deeper")))));
+            assert!(read_only(super::check_new(&text(&ro.join("split/part.sc")))), "a destination there is refused");
+            assert!(read_only(super::check_write(&text(&ro.join("source.step")))));
+            assert!(read_only(super::check_not_read_only(&text(&ro.join("part.sc")))));
+            // Writable folders, one of them inside the read-only one, are written as before.
+            super::write(&text(&rw.join("out.sc")), b"ok").unwrap();
+            super::write(&text(&nested.join("out.sc")), b"ok").unwrap();
+            super::create_new_dir_all(&text(&rw.join("made"))).unwrap();
+            assert!(
+                super::check_not_read_only(&text(&std::env::temp_dir().join("app-own.tmp"))).is_ok(),
+                "a folder the scope does not name is left to the caller"
+            );
+        });
+        assert_eq!(std::fs::read(ro.join("source.step")).unwrap(), b"keep");
+        assert!(!ro.join("new.sc").exists() && !ro.join("made").exists() && !ro.join("split").exists());
+        assert!(rw.join("out.sc").is_file() && nested.join("out.sc").is_file());
+        // Narrowed by a caller's scope either way, a folder stays read-only.
+        let caller = super::PathScope::new([root.clone()]);
+        for narrowed in [scope.intersect(&caller), caller.intersect(&scope)] {
+            assert!(narrowed.check(&text(&ro.join("source.step"))).is_ok());
+            assert!(read_only(narrowed.check_new(&text(&ro.join("x.sc")))), "{narrowed:?}");
+            assert!(narrowed.check_new(&text(&rw.join("x.sc"))).is_ok() && narrowed.check_new(&text(&nested.join("x.sc"))).is_ok());
+        }
+        let caller_read_only = super::PathScope::new([root.clone()]).with_read_only([root.clone()]);
+        assert!(
+            read_only(super::PathScope::new([rw.clone()]).intersect(&caller_read_only).check_new(&text(&rw.join("x.sc")))),
+            "the caller's read-only folder holds"
+        );
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

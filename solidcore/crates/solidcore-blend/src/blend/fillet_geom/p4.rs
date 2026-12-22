@@ -21,10 +21,10 @@
 //! | `degenerate_side_at` (private)                    | none (solidcore #2403)                       |
 //!
 //! Deviations:
-//! - **Degenerate sides (solidcore #2403, not in the fork).** `sm_CreateUVCurve` takes an end that drops to one solution on a degenerate side of
-//!   the surface (a patch's pole, `degenerate_side_at`) onto the iso-curve through the
-//!   other end, as its rule for an end with more than two solutions does: the global
-//!   solve reports such an end once, anywhere along the side.
+//! - **Degenerate sides (solidcore #2403, #3637).** An end on a surface's collapsed
+//!   side (`degenerate_side_at`) takes the other end's free parameter. The global
+//!   solve can report one or two arbitrary names on that side. The trim follows
+//!   the iso-curve through the other end in either case, as for more than two hits.
 //! - **Object model.** As in `blend.fillet_geom_p1`, a fillet vertex, edge or geometry
 //!   is an id of the [`FilletBrep`] (`self`). `GetFilletSolver()` is an opaque
 //!   [`FilletSolverId`] resolved in the caller's `solvers` table (index `id.0`); an id
@@ -248,7 +248,41 @@ pub(crate) fn rail_crossing_nearest(
     near: Point3,
     tol: f64,
 ) -> Result<Option<(f64, Point3)>> {
-    let interval = rail.natural_interval();
+    let mut best = None;
+    let mut best_dist = BIG_DOUBLE;
+    for (t, pnt) in rail_crossings(k, rail, surface, tol)? {
+        let dist = pnt.distance(near);
+        if dist < best_dist {
+            best_dist = dist;
+            best = Some((t, pnt));
+        }
+    }
+    Ok(best)
+}
+
+/// Every crossing of the rail curve `rail` with `surface`, its parameter and point, in the
+/// order the intersection finds them.
+///
+/// # Errors
+///
+/// Those of the intersection and evaluations.
+pub(crate) fn rail_crossings(
+    k: &Kernel,
+    rail: &Curve,
+    surface: &Surface,
+    tol: f64,
+) -> Result<Vec<(f64, Point3)>> {
+    rail_crossings_in(k, rail, surface, &rail.natural_interval(), tol)
+}
+
+/// Rail crossings on a specified part of the rail.
+pub(crate) fn rail_crossings_in(
+    k: &Kernel,
+    rail: &Curve,
+    surface: &Surface,
+    interval: &Extent1d,
+    tol: f64,
+) -> Result<Vec<(f64, Point3)>> {
     let solutions = surface.global_curve_intersect(
         k,
         [
@@ -257,21 +291,18 @@ pub(crate) fn rail_crossing_nearest(
         ],
         &surface.natural_uv_domain_with_nurb(k)?,
         rail,
-        &interval,
+        interval,
         tol,
     )?;
-    let mut best = None;
-    let mut best_dist = BIG_DOUBLE;
-    for sol in solutions.as_slice() {
-        let t = sol.start.param(0)?;
-        let pnt = rail.evaluate_point(k, t)?;
-        let dist = pnt.distance(near);
-        if dist < best_dist {
-            best_dist = dist;
-            best = Some((t, pnt));
-        }
-    }
-    Ok(best)
+    solutions
+        .as_slice()
+        .iter()
+        .map(|sol| {
+            k.check_cancelled("blend::fillet_geom::p4::rail_crossings")?;
+            let t = sol.start.param(0)?;
+            Ok((t, rail.evaluate_point(k, t)?))
+        })
+        .collect()
 }
 
 /// `SmPoint3d(SmPoint2d)`: `z = 0`.
@@ -1099,21 +1130,6 @@ pub fn create_uv_curve_on_face(
     let mut start_uv1 = Point2::UNDEF;
     let mut end_uv1 = Point2::UNDEF;
 
-    // Not in the fork (#2403): an end on a degenerate side of the surface (a patch's pole,
-    // one point for every value of the side's free parameter) drops to one solution
-    // anywhere along that side, where the multi-solution rule below needs more than two
-    // to know it. The curve is the iso-curve through the other end, as that rule makes
-    // it: the end takes the other end's free parameter.
-    if num_solutions1 == 1 && num_solutions2 == 1 {
-        let on_side1 = degenerate_side_at(k, surface, &uv_domain, start_uv, start_pnt, approx_tol)?;
-        let on_side2 = degenerate_side_at(k, surface, &uv_domain, end_uv, end_pnt, approx_tol)?;
-        match (on_side1, on_side2) {
-            (Some(side), None) => start_uv = side.through(end_uv),
-            (None, Some(side)) => end_uv = side.through(start_uv),
-            _ => {}
-        }
-    }
-
     // when start point still dropped to surface multiple times
     if num_solutions1 > 1 {
         start_uv1 = solution_uv(&solutions1, 1, OP_UV)?;
@@ -1140,6 +1156,21 @@ pub fn create_uv_curve_on_face(
                 end_uv = end_uv1;
             }
             num_solutions2 = 1;
+        }
+    }
+
+    // At a pole (#2403), every value of the collapsed side's free parameter
+    // names one point. A drop can return one or two of those names. Resolve
+    // the two-solution case first so either count gives the iso-curve through
+    // the other end. Joining two arbitrary names can wind away from the
+    // shared section even though both endpoints are correct.
+    if num_solutions1 == 1 && num_solutions2 == 1 {
+        let on_side1 = degenerate_side_at(k, surface, &uv_domain, start_uv, start_pnt, approx_tol)?;
+        let on_side2 = degenerate_side_at(k, surface, &uv_domain, end_uv, end_pnt, approx_tol)?;
+        match (on_side1, on_side2) {
+            (Some(side), None) => start_uv = side.through(end_uv),
+            (None, Some(side)) => end_uv = side.through(start_uv),
+            _ => {}
         }
     }
 

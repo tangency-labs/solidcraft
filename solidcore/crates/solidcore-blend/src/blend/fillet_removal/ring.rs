@@ -149,6 +149,34 @@ pub struct RingFilletRemoval {
     /// Not upstream: a chamfer's axis and its apex `(r, z)` about it.
     axis: Option<Axis>,
     apex: Option<[f64; 2]>,
+    /// Not upstream: the neighbour the chamfer's removal takes whole ([`consumed_band`]).
+    consumed: Option<Consumed>,
+    /// Not upstream (T-7756): a fillet's rail split in two, each piece from one of two
+    /// vertices to the other: the piece other than `rails[i]`, and the vertex
+    /// ([`SplitRail::join`]) that has no edge besides the pieces and the fillet's seam.
+    /// Its other vertex is `vertices[i]`, where the tangent face's seam may meet the rail.
+    /// Once the fillet has gone the pieces are joined at `join` into one closed edge.
+    splits: [Option<SplitRail>; 2],
+}
+
+/// Not upstream (T-7756): the second piece of a rail split in two and the vertex the two
+/// pieces are joined at ([`RingFilletRemoval::splits`]). A tangent face whose seam an
+/// earlier edit moved (a pipe's wall rebuilt by a fillet at its other end) meets the ring
+/// at a vertex of its own, away from the ring's seam.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SplitRail {
+    piece: EdgeId,
+    join: VertexId,
+}
+
+/// Not upstream: a ring chamfer's neighbour `band` whose far rail `far` lies on the apex
+/// circle (a groove's chamfer beside a plug joined back into its hole): the neighbour across the
+/// chamfer's other rail runs on to `far`, so the band is left with no area and goes too, and the
+/// face beyond `far` meets the other neighbour along it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Consumed {
+    band: FaceId,
+    far: EdgeId,
 }
 
 /// Not upstream: a ring chamfer's removal, planned on a copy of the B-rep.
@@ -399,11 +427,22 @@ struct ProfileRail {
 }
 
 fn profile_rails(k: &Kernel, b: &mut Brep, face: FaceId, axis: &Axis) -> Result<Vec<ProfileRail>> {
+    profile_rails_where(k, b, face, axis, |_, _| Ok(true))
+}
+
+/// [`profile_rails`] across the neighbours `keep` takes only: no other edge is evaluated.
+fn profile_rails_where(
+    k: &Kernel,
+    b: &mut Brep,
+    face: FaceId,
+    axis: &Axis,
+    keep: impl Fn(&Brep, FaceId) -> Result<bool>,
+) -> Result<Vec<ProfileRail>> {
     let mut rails = Vec::new();
     for edge in crate::topology::face::p4::edges(b, face, None, false, None)? {
         let mid = edge::interval(b, edge)?.evaluate(0.5);
         for across in edge_faces(b, edge)? {
-            if across == face {
+            if across == face || !keep(b, across)? {
                 continue;
             }
             let eu = have(
@@ -430,12 +469,224 @@ fn profile_rails(k: &Kernel, b: &mut Brep, face: FaceId, axis: &Axis) -> Result<
 /// Not upstream: whether the apex `(r, z)` lies off the axis and past each rail from the
 /// neighbour across it: on the neighbour's continuation, not within it.
 fn apex_past_rails(rails: &[ProfileRail], apex: [f64; 2], tol: f64) -> bool {
+    apex_past_rails_but(rails, apex, None, tol)
+}
+
+/// Not upstream: [`apex_past_rails`] for every rail but the one across `consumed`, whose
+/// neighbour the removal takes whole ([`consumed_band`]): there the apex lies on the far rail.
+fn apex_past_rails_but(
+    rails: &[ProfileRail],
+    apex: [f64; 2],
+    consumed: Option<FaceId>,
+    tol: f64,
+) -> bool {
     apex[0] > tol
         && rails.iter().all(|rail| {
             let past =
                 (apex[0] - rail.at[0]) * rail.into[0] + (apex[1] - rail.at[1]) * rail.into[1];
-            rail.at[0] > tol && past < -tol
+            rail.at[0] > tol && (past < -tol || consumed == Some(rail.across))
         })
+}
+
+/// Not upstream: the far rail of the neighbour across `rail` when the chamfer's removal leaves
+/// that neighbour with no area and the removal can take it whole: a band from the rail to the
+/// apex `(r, z)` about `axis` ([`band_to_apex`]) bounded by `rail`, one other closed edge
+/// between two faces lying on the apex circle, and at most its own seams. The other neighbour,
+/// run on to the apex, takes the band's place.
+fn consumed_band(
+    k: &Kernel,
+    b: &Brep,
+    rail: &ProfileRail,
+    axis: &Axis,
+    apex: [f64; 2],
+    tol: f64,
+) -> Result<Option<EdgeId>> {
+    let Some(on_apex) = band_to_apex(k, b, rail, axis, apex, tol)? else {
+        return Ok(None);
+    };
+    let &[far] = on_apex.as_slice() else {
+        return Ok(None);
+    };
+    let band = rail.across;
+    for e in crate::topology::face::p4::edges(b, band, None, false, None)? {
+        if e != rail.edge && e != far && edge_faces(b, e)?.iter().any(|&f| f != band) {
+            return Ok(None);
+        }
+    }
+    let ring =
+        edge_faces(b, far)?.len() == 2 && edge::is_closed(b, far)? && edge::is_manifold(b, far)?;
+    Ok(ring.then_some(far))
+}
+
+/// Not upstream: the neighbours of `face` that its removal leaves with no area. `face` is a
+/// cone (a chamfer about its axis, closed round it or not: an open notch's chamfer is an arc of
+/// one) with exactly two coaxial neighbours, whose profile lines meet at an apex past the rail
+/// of one of them: the neighbour across the other rail is a band from that rail to the apex
+/// ([`band_to_apex`]), a groove's side beside a plug joined back into a notch or a hole. Run on
+/// to the apex over the chamfer's place, the first neighbour meets the band's surface along the
+/// band's far edge, so the band goes with the chamfer. Empty for any other face. Read on a copy
+/// of `b`: stepping off the rails may make UV trim curves.
+///
+/// # Errors
+///
+/// The copy's, the topology's and the evaluations' errors.
+pub fn bands_left_without_area(
+    k: &Kernel,
+    b: &Brep,
+    face: FaceId,
+    tol: f64,
+) -> Result<Vec<FaceId>> {
+    let Some(axis) = curved_axis(face_surface(b, face)?) else {
+        return Ok(Vec::new());
+    };
+    let mut scratch = b.clone_standing_for_self()?;
+    let coaxial = |b: &Brep, f: FaceId| Ok(profile_line(face_surface(b, f)?, &axis, tol).is_some());
+    let rails = profile_rails_where(k, &mut scratch, face, &axis, coaxial)?;
+    let [r0, r1] = rails.as_slice() else {
+        return Ok(Vec::new());
+    };
+    if r0.across == r1.across {
+        return Ok(Vec::new());
+    }
+    let (Some(l0), Some(l1)) = (
+        profile_line(face_surface(&scratch, r0.across)?, &axis, tol),
+        profile_line(face_surface(&scratch, r1.across)?, &axis, tol),
+    ) else {
+        return Ok(Vec::new());
+    };
+    let Some(apex) = profile_apex(l0, l1) else {
+        return Ok(Vec::new());
+    };
+    let mut bands = Vec::new();
+    for (band, other) in [(r0, r1), (r1, r0)] {
+        if apex_past_rails(std::slice::from_ref(other), apex, tol)
+            && band_to_apex(k, &scratch, band, &axis, apex, tol)?
+                .is_some_and(|on_apex| !on_apex.is_empty())
+        {
+            bands.push(band.across);
+        }
+    }
+    Ok(bands)
+}
+
+/// Not upstream: the edges on the apex circle of the neighbour across `rail`, when that
+/// neighbour is a band from the rail to the apex `(r, z)` about `axis`: on a coaxial surface (a
+/// plane, cone or cylinder, whose profile is a line), every other edge of it proved, from its
+/// curve data, to lie on that line between the rail and the apex within `tol`
+/// ([`edge_toward_apex`]). The face's points lie on its profile line between those of its
+/// edges. `None` for any other neighbour, and for one with an edge whose place is not proved.
+fn band_to_apex(
+    k: &Kernel,
+    b: &Brep,
+    rail: &ProfileRail,
+    axis: &Axis,
+    apex: [f64; 2],
+    tol: f64,
+) -> Result<Option<Vec<EdgeId>>> {
+    let band = rail.across;
+    if profile_line(face_surface(b, band)?, axis, tol).is_none() {
+        return Ok(None);
+    }
+    let mut on_apex = Vec::new();
+    for e in crate::topology::face::p4::edges(b, band, None, false, None)? {
+        if e == rail.edge {
+            continue;
+        }
+        let curve = edge_curve(b, e)?;
+        let ivl = edge::interval(b, e)?;
+        match edge_toward_apex(k, curve, &ivl, rail.at, axis, apex, tol)? {
+            None => return Ok(None),
+            Some(true) => on_apex.push(e),
+            Some(false) => {}
+        }
+    }
+    Ok(Some(on_apex))
+}
+
+/// Not upstream: where `curve` over `ivl` lies on the profile segment from `from` to the apex
+/// `(r, z)` about `axis`, within `tol`, along its whole interval ([`exact_profile`]):
+/// `Some(true)` at the apex, `Some(false)` on the segment but not all at the apex, `None` off
+/// the segment or not proved to lie on it.
+fn edge_toward_apex(
+    k: &Kernel,
+    curve: &Curve,
+    ivl: &Extent1d,
+    from: [f64; 2],
+    axis: &Axis,
+    apex: [f64; 2],
+    tol: f64,
+) -> Result<Option<bool>> {
+    let along = [apex[0] - from[0], apex[1] - from[1]];
+    let len = det::hypot(along[0], along[1]);
+    if len <= tol {
+        return Ok(None);
+    }
+    let unit = [along[0] / len, along[1] / len];
+    let Some(ends) = exact_profile(k, curve, ivl, axis, tol)? else {
+        return Ok(None);
+    };
+    // The curve's profile is the segment between `ends`, and the region within `tol` of the
+    // segment from `from` to the apex is convex: both ends in it put the whole curve in it.
+    let mut at_apex = true;
+    for [pr, pz] in ends {
+        let w = [pr - from[0], pz - from[1]];
+        let s = w[0] * unit[0] + w[1] * unit[1];
+        let off = w[0] * unit[1] - w[1] * unit[0];
+        if off.abs() > tol || s < -tol || s > len + tol {
+            return Ok(None);
+        }
+        at_apex &= s >= len - tol;
+    }
+    Ok(Some(at_apex))
+}
+
+/// Not upstream: the `(r, z)` profile about `axis` of `curve` over `ivl`, from its curve data,
+/// as the two ends of the segment it covers: the one point of a circle about the axis (its plane
+/// square to the axis, its centre on it within `tol`), or the ends of a line in a half-plane
+/// bounded by the axis (its far end off that half-plane by at most `tol`), whose profile is the
+/// segment between its ends'. `None` for any other curve: a spline's samples prove nothing
+/// between them.
+fn exact_profile(
+    k: &Kernel,
+    curve: &Curve,
+    ivl: &Extent1d,
+    axis: &Axis,
+    tol: f64,
+) -> Result<Option<[[f64; 2]; 2]>> {
+    match curve.kind() {
+        CurveKind::Ellipse(c) if c.is_circle() => {
+            let at = c.position();
+            if !at.z_axis().is_parallel_to(axis.dir, EFF_ZERO_DEG) {
+                return Ok(None);
+            }
+            let rel = at.origin() - axis.origin;
+            let z = rel.dot(axis.dir);
+            if (rel - axis.dir * z).length() > tol {
+                return Ok(None);
+            }
+            let p = [c.x_radius(), z];
+            Ok(Some([p, p]))
+        }
+        CurveKind::Line(_) => {
+            let p0 = curve.evaluate_point(k, ivl.evaluate(0.0))?;
+            let p1 = curve.evaluate_point(k, ivl.evaluate(1.0))?;
+            let radial = |p: Point3| {
+                let rel = p - axis.origin;
+                rel - axis.dir * rel.dot(axis.dir)
+            };
+            let (r0, r1) = (radial(p0), radial(p1));
+            let r0_len = r0.length();
+            if r0_len <= tol {
+                return Ok(None);
+            }
+            let out = r0 * (1.0 / r0_len);
+            if r1.dot(axis.dir.cross(out)).abs() > tol || r1.dot(out) < -tol {
+                return Ok(None);
+            }
+            Ok(Some([profile_point(axis, p0), profile_point(axis, p1)]))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// Not upstream, a heuristic: a chamfer is narrower than the faces it lies between, a wall or
@@ -443,6 +694,7 @@ fn apex_past_rails(rails: &[ProfileRail], apex: [f64; 2], tol: f64) -> bool {
 /// neighbour's reach from its rail along its own profile line: to the farthest point of its
 /// other edges (their vertices and middles: exact for a straight or coaxial edge, short of it
 /// for any other, towards refusing), or to the axis when the rail is its only edge.
+#[cfg(test)]
 fn shorter_than_neighbours(
     k: &Kernel,
     b: &Brep,
@@ -450,11 +702,25 @@ fn shorter_than_neighbours(
     axis: &Axis,
     tol: f64,
 ) -> Result<bool> {
+    shorter_than_neighbours_but(k, b, rails, axis, None, tol)
+}
+
+/// Not upstream: [`shorter_than_neighbours`] but for the neighbour `consumed`, which the removal
+/// takes whole ([`consumed_band`]).
+fn shorter_than_neighbours_but(
+    k: &Kernel,
+    b: &Brep,
+    rails: &[ProfileRail],
+    axis: &Axis,
+    consumed: Option<FaceId>,
+    tol: f64,
+) -> Result<bool> {
     let [r0, r1] = rails else {
         return Ok(false);
     };
     let width = det::hypot(r1.at[0] - r0.at[0], r1.at[1] - r0.at[1]);
-    for rail in rails {
+    // A neighbour the removal takes whole is narrower by its nature: no wall or floor.
+    for rail in rails.iter().filter(|rail| consumed != Some(rail.across)) {
         let mut reach: Option<f64> = None;
         for e in crate::topology::face::p4::edges(b, rail.across, None, false, None)? {
             if e == rail.edge {
@@ -485,20 +751,23 @@ fn shorter_than_neighbours(
 
 /// Not upstream: whether `face`, between neighbours whose profile lines meet at `apex` about
 /// `axis`, is a ring chamfer: itself about the axis, the apex past both its rails
-/// ([`apex_past_rails`]), and narrower than both neighbours ([`shorter_than_neighbours`]).
+/// ([`apex_past_rails`]) but the one across a neighbour it takes whole (`consumed`), and
+/// narrower than the other neighbours ([`shorter_than_neighbours`]).
 fn chamfer_about(
     k: &Kernel,
     b: &mut Brep,
     face: FaceId,
     axis: &Axis,
     apex: [f64; 2],
+    consumed: Option<FaceId>,
     tol: f64,
 ) -> Result<bool> {
     if profile_line(face_surface(b, face)?, axis, tol).is_none() {
         return Ok(false);
     }
     let rails = profile_rails(k, b, face, axis)?;
-    Ok(apex_past_rails(&rails, apex, tol) && shorter_than_neighbours(k, b, &rails, axis, tol)?)
+    Ok(apex_past_rails_but(&rails, apex, consumed, tol)
+        && shorter_than_neighbours_but(k, b, &rails, axis, consumed, tol)?)
 }
 
 /// Not upstream: the axis and the profile rails of `face` when it is chamfer-like: closed
@@ -511,6 +780,19 @@ fn chamfer_like(
     face: FaceId,
     tol: f64,
 ) -> Result<Option<(Axis, Vec<ProfileRail>)>> {
+    Ok(
+        chamfer_shape(k, b, face, tol)?.and_then(|(axis, apex, rails)| {
+            apex_past_rails(&rails, apex, tol).then_some((axis, rails))
+        }),
+    )
+}
+
+/// Not upstream: a ring chamfer's axis, its apex `(r, z)` and its profile rails.
+type ChamferShape = (Axis, [f64; 2], Vec<ProfileRail>);
+
+/// Not upstream: [`chamfer_like`] before its apex test: the axis, the apex and the profile
+/// rails of `face`.
+fn chamfer_shape(k: &Kernel, b: &mut Brep, face: FaceId, tol: f64) -> Result<Option<ChamferShape>> {
     if !RingFilletRemoval::bounded_as_ring(k, b, Some(face), RingRails::Chamfer)? {
         return Ok(None);
     }
@@ -533,7 +815,7 @@ fn chamfer_like(
         return Ok(None);
     }
     let rails = profile_rails(k, b, face, &axis)?;
-    Ok(apex_past_rails(&rails, apex, tol).then_some((axis, rails)))
+    Ok(Some((axis, apex, rails)))
 }
 
 /// Not upstream, a heuristic: of two chamfer-like faces across a rail only their widths tell
@@ -553,6 +835,18 @@ fn bevel_beside_wall(b: &Brep, face: FaceId, beside: FaceId) -> Result<bool> {
 /// `pE->GetFaces(sFaces)`.
 fn edge_faces(b: &Brep, e: EdgeId) -> Result<Vec<FaceId>> {
     edge::faces(b, e, None)
+}
+
+/// Not upstream (T-7756): the vertices `[p, q]` of a rail split in two, `a` running from
+/// `p` to `q` and `piece` from `q` back to `p`; `None` for edges that are no such pair.
+fn split_pair(b: &Brep, a: EdgeId, piece: EdgeId) -> Result<Option<[VertexId; 2]>> {
+    let ends = |e: EdgeId| -> Result<Option<(VertexId, VertexId)>> {
+        Ok(edge::start_vertex(b, e)?.zip(edge::end_vertex(b, e)?))
+    };
+    match (ends(a)?, ends(piece)?) {
+        (Some((p, q)), Some((q1, p1))) if p != q && p1 == p && q1 == q => Ok(Some([p, q])),
+        _ => Ok(None),
+    }
 }
 
 /// `SM_DEG2RAD`.
@@ -793,6 +1087,8 @@ impl RingFilletRemoval {
             kind: RingRails::Tangent(TANGENCY_TOL_DEG),
             axis: None,
             apex: None,
+            consumed: None,
+            splits: [None; 2],
         }
     }
 
@@ -849,23 +1145,47 @@ impl RingFilletRemoval {
         };
         let edges = crate::topology::face::p4::edges(b, face, None, false, None)?;
         let (mut rails, mut seams) = (0u32, 0u32);
+        // Not upstream (T-7756): open tangent edges, each with the face across it.
+        let mut pieces: Vec<(EdgeId, FaceId)> = Vec::new();
         for e in edges {
             let faces = edge_faces(b, e)?;
             if faces.len() == 1 && faces.first() == Some(&face) {
                 seams += 1;
                 continue;
             }
-            if edge::is_closed(b, e)?
-                && edge::is_manifold(b, e)?
+            if edge::is_manifold(b, e)?
                 && match kind {
                     RingRails::Tangent(tol) => edge::is_tangent_edge(k, b, e, tol, false)?,
                     RingRails::Chamfer => !edge::is_tangent_edge(k, b, e, TANGENCY_TOL_DEG, false)?,
                 }
             {
-                rails += 1;
-                continue;
+                if edge::is_closed(b, e)? {
+                    rails += 1;
+                    continue;
+                }
+                if matches!(kind, RingRails::Tangent(_)) {
+                    if let Some(&across) = faces.iter().find(|&&f| f != face) {
+                        pieces.push((e, across));
+                        continue;
+                    }
+                }
             }
             return Ok(false);
+        }
+        // A rail split in two: two open edges against one face, each from the other's end
+        // to its start.
+        while let Some((a, across)) = pieces.pop() {
+            let Some(at) = pieces.iter().position(|&(_, f)| f == across) else {
+                return Ok(false);
+            };
+            let Some(&(piece, _)) = pieces.get(at) else {
+                return Ok(false);
+            };
+            pieces.retain(|&(e, _)| e != piece);
+            if split_pair(b, a, piece)?.is_none() {
+                return Ok(false);
+            }
+            rails += 1;
         }
         Ok(rails == 2 && seams <= 1)
     }
@@ -882,17 +1202,22 @@ impl RingFilletRemoval {
     /// of [`Brep::snapshot`].
     pub fn remove_face(&mut self, k: &mut Kernel, b: &mut Brep) -> Result<()> {
         let chamfer = self.kind == RingRails::Chamfer;
-        let mut edit = |k: &mut Kernel, b: &mut Brep| {
-            self.plan(k, b)?;
-            self.do_removal(k, b)
-        };
         if chamfer {
             k.check_cancelled(OP)?;
             // Collecting the topology can make UV trims before we know whether the
             // supports need opening. Include those writes in the transaction.
-            commit_ring_removal(k, b, edit)
+            return commit_ring_removal(k, b, |k, b| {
+                self.plan(k, b)?;
+                self.do_removal(k, b)
+            });
+        }
+        self.plan(k, b)?;
+        if self.splits.iter().any(Option::is_some) {
+            // Not upstream (T-7756): a split rail is joined after the fillet has gone, so a
+            // join that fails leaves the input as it was.
+            commit_ring_removal(k, b, |k, b| self.do_removal(k, b))
         } else {
-            edit(k, b)
+            self.do_removal(k, b)
         }
     }
 
@@ -969,9 +1294,28 @@ impl RingFilletRemoval {
         face: FaceId,
         tol_3d: f64,
     ) -> Result<Option<Self>> {
-        let Some((axis, rails)) = chamfer_like(k, scratch, face, tol_3d)? else {
+        let Some((axis, apex, rails)) = chamfer_shape(k, scratch, face, tol_3d)? else {
             return Ok(None);
         };
+        // A rail the apex is not past: the neighbour across it may be one the removal takes
+        // whole, at most one of the two.
+        let mut consumed = None;
+        if !apex_past_rails(&rails, apex, tol_3d) {
+            for rail in &rails {
+                if consumed.is_some() {
+                    break;
+                }
+                consumed =
+                    consumed_band(k, scratch, rail, &axis, apex, tol_3d)?.map(|far| Consumed {
+                        band: rail.across,
+                        far,
+                    });
+            }
+            let band = consumed.map(|c| c.band);
+            if band.is_none() || !apex_past_rails_but(&rails, apex, band, tol_3d) {
+                return Ok(None);
+            }
+        }
         for rail in &rails {
             if chamfer_like(k, scratch, rail.across, tol_3d)?.is_some()
                 && !bevel_beside_wall(scratch, face, rail.across)?
@@ -979,10 +1323,18 @@ impl RingFilletRemoval {
                 return Ok(None);
             }
         }
-        if !shorter_than_neighbours(k, scratch, &rails, &axis, tol_3d)? {
+        if !shorter_than_neighbours_but(
+            k,
+            scratch,
+            &rails,
+            &axis,
+            consumed.map(|c| c.band),
+            tol_3d,
+        )? {
             return Ok(None);
         }
         let mut removal = Self::new(face, tol_3d).for_rails(RingRails::Chamfer);
+        removal.consumed = consumed;
         removal.collect_ring_topology(k, scratch)?;
         Ok(Some(removal))
     }
@@ -1003,7 +1355,11 @@ impl RingFilletRemoval {
         let Some(mut removal) = Self::ring_chamfer(k, scratch, face, tol_3d)? else {
             return Ok(None);
         };
-        removal.plan_sharp_edge(k, scratch)?;
+        if removal.consumed.is_some() {
+            removal.plan_taking_band(k, scratch)?;
+        } else {
+            removal.plan_sharp_edge(k, scratch)?;
+        }
         Ok(Some(PlannedChamferRing(removal)))
     }
 
@@ -1030,6 +1386,152 @@ impl RingFilletRemoval {
             .ok_or_else(|| null("side index"))
     }
 
+    /// Not upstream: which rail is across the band the removal takes whole ([`Consumed`]).
+    fn consumed_rail(&self, consumed: Consumed) -> Result<usize> {
+        (0..2)
+            .find(|&ii| self.tan_faces.get(ii).copied().flatten() == Some(consumed.band))
+            .ok_or_else(|| defect("the band the removal takes is across one of its rails"))
+    }
+
+    /// Not upstream: the plan of a removal that takes a band whole ([`Consumed`]): the sharp
+    /// edge is the band's far rail, already on the face beyond it and, lying on the apex circle,
+    /// on the other neighbour's surface. That neighbour has no seam at its rail's vertex (its
+    /// rail glues onto the far rail as it is), and the face beyond is neither the chamfer nor it.
+    /// Its domain is opened to take the far rail in.
+    fn plan_taking_band(&mut self, k: &Kernel, b: &Brep) -> Result<()> {
+        let consumed = own(self.consumed, "the band is set before the plan")?;
+        let ii = self.consumed_rail(consumed)?;
+        let other = usize::from(ii == 0);
+        if self.side_edge(other).is_some() {
+            return Err(refused(R::RailVertexHasOtherEdges));
+        }
+        let face = have(self.face_to_delete, RemovalInput::FaceToDelete)?;
+        let neighbour = self.tan_face(other)?;
+        let beyond: Vec<FaceId> = edge_faces(b, consumed.far)?
+            .into_iter()
+            .filter(|&f| f != consumed.band)
+            .collect();
+        if !matches!(beyond.as_slice(), [f] if *f != face && *f != neighbour) {
+            return Err(refused(R::RailsNotBetweenTwoFaces));
+        }
+        let far_vertex = edge_vertex(edge::start_vertex(b, consumed.far)?, consumed.far)?;
+        self.new_vertex = vertex::point(b, far_vertex)?;
+        let far = edge_curve(b, consumed.far)?;
+        if !self.lies_on_apex(k, far)? {
+            return Err(refused(R::TangentSurfacesDoNotMeet));
+        }
+        *self
+            .tan_domains
+            .get_mut(other)
+            .ok_or_else(|| null("side index"))? = Some(super::chain_edit::support_domain(
+            k,
+            face_surface(b, neighbour)?,
+            far,
+        )?);
+        self.opened_chamfer_supports = true;
+        Ok(())
+    }
+
+    /// Not upstream: `DoRemoval` for a removal that takes a band whole ([`Consumed`]): the
+    /// chamfer and the band go with their seams and the rail between them, and the other
+    /// neighbour's rail is glued onto the band's far rail, whose trim on that neighbour is made
+    /// and certified.
+    fn do_removal_taking_band(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        consumed: Consumed,
+    ) -> Result<()> {
+        let other = usize::from(self.consumed_rail(consumed)? == 0);
+        let neighbour = self.tan_face(other)?;
+        let (rail, rail_vertex) = (self.rail(other)?, self.vertex(other)?);
+        with_kernel_callbacks(k, b, |_k, b, env| {
+            let this = Some(NotifyArg::Object(brep_p2::brep_ref(b)));
+            brep_p2::notify(b, env, None, NotifyOperation::PreEdit, [this, None, None])
+        })?;
+        let face_to_delete = own(
+            self.face_to_delete.take(),
+            "the face to delete is set when the removal is made",
+        )?;
+        for gone in [face_to_delete, consumed.band] {
+            with_kernel_callbacks(k, b, |k, b, env| {
+                brep_p3::delete_face(
+                    k,
+                    b,
+                    env,
+                    &mut Marks::default(),
+                    gone,
+                    DeleteFaceOptions {
+                        delete_edges_vertices: true,
+                        do_region_nesting: false,
+                        region_to_keep: None,
+                    },
+                )
+            })?;
+        }
+        self.seam = None;
+
+        let far = consumed.far;
+        let far_vertex = edge_vertex(edge::start_vertex(b, far)?, far)?;
+        // (status ignored)
+        ignore_status(set_vertex_point(k, b, rail_vertex, self.new_vertex))?;
+        let tangent = |b: &Brep, e: EdgeId| -> Result<Vec3> {
+            let c = edge_curve(b, e)?;
+            let pv = c.evaluate(k, edge::interval(b, e)?.evaluate(0.5), 1, true, true)?;
+            pv.get(1).copied().ok_or_else(|| null("short evaluation"))
+        };
+        let orient = if tangent(b, far)?.dot(tangent(b, rail)?) > 0.0 {
+            OrientType::Same
+        } else {
+            OrientType::Opposite
+        };
+        let rail_tol = edge::tolerance(b, rail)?;
+        let far_ivl = edge::interval(b, far)?;
+        // deletes the rail's curve and UV trims
+        install_curve(k, b, rail, None)?;
+        edge::set_interval(b, rail, &far_ivl)?;
+        crate::topology::brep::p5::glue_vertices(k, b, Some(far_vertex), Some(rail_vertex), None)?;
+        with_kernel_callbacks(k, b, |k, b, env| {
+            glue_edges(k, b, env, far, orient, 0.0, rail)
+        })?;
+        self.rails = [Some(far); 2];
+        self.vertices = [Some(far_vertex); 2];
+
+        let kept = crate::topology::face::p2::uv_domain(b, neighbour)?;
+        if let Some(domain) = self.tan_domains.get(other).copied().flatten() {
+            super::chain_edit::include_trim(k, b, neighbour, domain)?;
+        }
+        let eu = have(
+            edge::edgeuse_of_face(b, far, Some(neighbour))?,
+            RemovalInput::EdgeUseOnFace,
+        )?;
+        get_or_create_uv_trim_curve(k, b, eu, false, false, true)?.status?;
+        let Some(uv) = eu1::uv_trim_curve(b, eu)?.0 else {
+            return Err(uv_trim_not_made(eu));
+        };
+        // A trim widens its edge to twice its distance from the face.
+        let far_tol = edge::tolerance(b, far)?;
+        if far_tol > max2(rail_tol, self.tol_3d) {
+            return Err(stopped(RemovalStop::SharpEdgeOffItsFaces));
+        }
+        k.check_cancelled(OP)?;
+        certified_lift(
+            k,
+            face_surface(b, neighbour)?,
+            uv,
+            edge_curve(b, far)?,
+            edge::interval(b, far)?,
+            rail_tol.min(self.tol_3d),
+        )?;
+        let bounds = uv
+            .certified_bounding_box(k, &uv.natural_interval())?
+            .ok_or_else(|| stopped(RemovalStop::NoCertifiedBox))?;
+        // The grown domain was a window to make the trim in: the face keeps its own and its trim's.
+        let domain = kept.union(&Extent2d::from_extent3d(&bounds));
+        crate::topology::face::p2::set_uv_domain(b, neighbour, &domain)?;
+        Ok(())
+    }
+
     /// `CollectRingTopology`: the rails, the tangent faces, the rails' vertices, the
     /// fillet's seam and the tangent faces' seams at the vertices.
     fn collect_ring_topology(&mut self, k: &Kernel, b: &mut Brep) -> Result<()> {
@@ -1040,6 +1542,8 @@ impl RingFilletRemoval {
 
         let edges = crate::topology::face::p4::edges(b, fil_face, None, false, None)?;
         let mut rail = 0usize;
+        // Not upstream (T-7756): the second piece of a split rail, by its tangent face.
+        let mut second: Vec<(EdgeId, FaceId)> = Vec::new();
         for e in edges {
             let faces = edge_faces(b, e)?;
             if faces.len() == 1 && faces.first() == Some(&fil_face) {
@@ -1049,16 +1553,55 @@ impl RingFilletRemoval {
             let [f0, f1] = faces.as_slice() else {
                 return Err(refused(R::EdgeNotBetweenTwoFaces));
             };
+            let other = if *f0 == fil_face { *f1 } else { *f0 };
+            if !edge::is_closed(b, e)?
+                && self.tan_faces.iter().take(rail).any(|&f| f == Some(other))
+            {
+                second.push((e, other));
+                continue;
+            }
             if rail > 1 {
                 return Err(refused(R::MoreThanTwoRails));
             }
-            let other = if *f0 == fil_face { *f1 } else { *f0 };
             *self.rails.get_mut(rail).ok_or_else(|| null("rail index"))? = Some(e);
             *self
                 .tan_faces
                 .get_mut(rail)
                 .ok_or_else(|| null("rail index"))? = Some(other);
             rail += 1;
+        }
+        for (piece, across) in second {
+            let ii = (0..rail)
+                .find(|&ii| self.tan_faces.get(ii).copied().flatten() == Some(across))
+                .ok_or_else(|| defect("a rail's second piece is across a rail's face"))?;
+            let ends = split_pair(b, self.rail(ii)?, piece)?;
+            let (Some(ends), None) = (ends, self.splits.get(ii).copied().flatten()) else {
+                return Err(refused(R::NotARing));
+            };
+            // The vertex joined is the one without another edge than the pieces and the
+            // fillet's seam; the other keeps the rail's place.
+            let only_ring = |v: VertexId| -> Result<bool> {
+                for e in vertex::edges(b, v, None)? {
+                    if e != self.rail(ii)? && e != piece && Some(e) != self.seam {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            };
+            let [p, q] = ends;
+            let (join, keep) = if only_ring(p)? {
+                (p, q)
+            } else if only_ring(q)? {
+                (q, p)
+            } else {
+                return Err(refused(R::RailVertexHasOtherEdges));
+            };
+            *self.splits.get_mut(ii).ok_or_else(|| null("rail index"))? =
+                Some(SplitRail { piece, join });
+            *self
+                .vertices
+                .get_mut(ii)
+                .ok_or_else(|| null("rail index"))? = Some(keep);
         }
         if rail != 2
             || self.tan_faces[0] == self.tan_faces[1]
@@ -1073,6 +1616,9 @@ impl RingFilletRemoval {
                 Some(s) if s.is_kind_of(BSplineSurface::TYPE)? => {}
                 _ => return Err(refused(R::TangentFaceNotBSpline)),
             }
+            if self.splits.get(ii).copied().flatten().is_some() {
+                continue;
+            }
             let rail = self.rail(ii)?;
             let v = edge_vertex(edge::start_vertex(b, rail)?, rail)?;
             *self
@@ -1085,13 +1631,22 @@ impl RingFilletRemoval {
             self.chamfer_apex(k, b)?;
         }
 
-        // The fillet's seam joins the two rails' vertices.
+        // The fillet's seam joins the two rails' vertices (or, on a split rail, either of
+        // its two).
         if let Some(seam) = self.seam {
             let v0 = edge::start_vertex(b, seam)?;
             let v1 = edge::other_vertex(b, seam, v0)?;
-            if !((v0 == self.vertices[0] && v1 == self.vertices[1])
-                || (v0 == self.vertices[1] && v1 == self.vertices[0]))
-            {
+            let on = |v: Option<VertexId>, ii: usize| {
+                v.is_some()
+                    && (v == self.vertices.get(ii).copied().flatten()
+                        || self
+                            .splits
+                            .get(ii)
+                            .copied()
+                            .flatten()
+                            .is_some_and(|s| Some(s.join) == v))
+            };
+            if !((on(v0, 0) && on(v1, 1)) || (on(v0, 1) && on(v1, 0))) {
                 return Err(refused(R::SeamDoesNotJoinRails));
             }
         }
@@ -1101,8 +1656,9 @@ impl RingFilletRemoval {
         for ii in 0..2 {
             let v = self.vertex(ii)?;
             let (rail, tan_face) = (self.rail(ii)?, self.tan_face(ii)?);
+            let piece = self.splits.get(ii).copied().flatten().map(|s| s.piece);
             for e in vertex::edges(b, v, None)? {
-                if e == rail || Some(e) == self.seam {
+                if e == rail || Some(e) == self.seam || Some(e) == piece {
                     continue;
                 }
                 let faces = edge_faces(b, e)?;
@@ -1133,7 +1689,8 @@ impl RingFilletRemoval {
         let s1 = face_surface(b, self.tan_face(1)?)?;
         let (axis, apex) = coaxial_apex(s0, s1, self.tol_3d).map_err(refused)?;
         let face = have(self.face_to_delete, RemovalInput::FaceToDelete)?;
-        if !chamfer_about(k, b, face, &axis, apex, self.tol_3d)? {
+        let consumed = self.consumed.map(|c| c.band);
+        if !chamfer_about(k, b, face, &axis, apex, consumed, self.tol_3d)? {
             return Err(refused(R::NotARing));
         }
         self.axis = Some(axis);
@@ -1712,9 +2269,41 @@ impl RingFilletRemoval {
         Ok(())
     }
 
+    /// Not upstream (T-7756): with the fillet gone, each split rail's pieces meet alone at
+    /// their join vertex; they become one closed edge there, the rail.
+    fn join_split_rails(&mut self, k: &mut Kernel, b: &mut Brep) -> Result<()> {
+        for ii in 0..2 {
+            let Some(split) = self.splits.get_mut(ii).and_then(Option::take) else {
+                continue;
+            };
+            let rail = self.rail(ii)?;
+            crate::topology::brep::p5::remove_topological_joins_between_curves(
+                k,
+                b,
+                &[split.join],
+            )?;
+            b.refresh_cached_topology();
+            let joined = [rail, split.piece]
+                .into_iter()
+                .filter(|&e| b.edge(e).is_ok())
+                .collect::<Vec<_>>();
+            let [joined] = joined.as_slice() else {
+                return Err(stopped(RemovalStop::SplitRailNotJoined));
+            };
+            if b.vertex(split.join).is_ok() || !edge::is_closed(b, *joined)? {
+                return Err(stopped(RemovalStop::SplitRailNotJoined));
+            }
+            *self.rails.get_mut(ii).ok_or_else(|| null("rail index"))? = Some(*joined);
+        }
+        Ok(())
+    }
+
     /// `DoRemoval`: the fillet goes, its rails become the sharp edge.
     #[allow(clippy::too_many_lines)]
     fn do_removal(&mut self, k: &mut Kernel, b: &mut Brep) -> Result<()> {
+        if let Some(consumed) = self.consumed {
+            return self.do_removal_taking_band(k, b, consumed);
+        }
         let new_edge_curve = own(
             self.new_edge_curve.take(),
             "the sharp curve is made before the ring is removed",
@@ -1744,6 +2333,7 @@ impl RingFilletRemoval {
             )
         })?;
         self.seam = None;
+        self.join_split_rails(k, b)?;
         if let Some((face, cylinder)) = self.continued_cylinder.take() {
             install_extended_surface(k, b, face, *cylinder)?;
         }
@@ -1799,14 +2389,45 @@ impl RingFilletRemoval {
 
         let survive_edge = self.rail(0)?;
         let delete_edge = self.rail(1)?;
-        let tangent = |b: &Brep, e: EdgeId| -> Result<Vec3> {
-            let c = edge_curve(b, e)?;
-            // (SmCurve's default: non-zero tangents)
-            let pv = c.evaluate(k, edge::interval(b, e)?.evaluate(0.5), 1, true, true)?;
-            pv.get(1).copied().ok_or_else(|| null("short evaluation"))
+        // (SmCurve's default: non-zero tangents)
+        let pv = {
+            let c = edge_curve(b, survive_edge)?;
+            c.evaluate(
+                k,
+                edge::interval(b, survive_edge)?.evaluate(0.5),
+                1,
+                true,
+                true,
+            )?
         };
-        let pv0 = tangent(b, survive_edge)?;
-        let pv1 = tangent(b, delete_edge)?;
+        let [mid0, pv0, ..] = pv.as_slice() else {
+            return Err(null("short evaluation"));
+        };
+        let pv0 = *pv0;
+        // Not upstream (T-7756): rail 1's tangent across from rail 0's middle, not at its
+        // own middle. A rail joined from two pieces starts where they met, away from the
+        // other rail's start, and the rails' middles are then a quarter turn or more apart.
+        // A drop that fails keeps the tangent at rail 1's own middle, as before, so it
+        // never stops a removal on its own.
+        let pv1 = {
+            let c = edge_curve(b, delete_edge)?;
+            let ivl = edge::interval(b, delete_edge)?;
+            let at = c
+                .drop_point(
+                    k,
+                    &ivl,
+                    *mid0,
+                    None,
+                    self.tol_3d,
+                    None,
+                    SolverOperation::Minimize,
+                )
+                .ok()
+                .filter(|d| d.success)
+                .map_or_else(|| ivl.evaluate(0.5), |d| d.parameter);
+            let pv = c.evaluate(k, at, 1, true, true)?;
+            pv.get(1).copied().ok_or_else(|| null("short evaluation"))?
+        };
         let orient = if pv0.dot(pv1) > 0.0 {
             OrientType::Same
         } else {
@@ -2727,5 +3348,79 @@ mod tests {
             Vec3::new(det::sin(a), 0.0, det::cos(a)),
         ));
         assert_eq!(profile_line(&tilted, &z_axis(), 1e-6), None);
+    }
+
+    /// A band's far edge lies on the apex circle only when its curve data proves it: an exact
+    /// circle about the axis at the apex does; a spline through the apex circle at each of nine
+    /// evenly spaced samples, dipping into the band between them, does not, and the band is left
+    /// out; a ruling from the rail to the apex lies on the band, short of the apex.
+    #[test]
+    fn a_far_edge_on_the_apex_only_at_its_samples_leaves_the_band_out() {
+        use crate::curve::ellipse::Ellipse;
+        use crate::curve::line::Line;
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::nurbs::b_spline_curve::BSplineCurve;
+        use crate::nurbs::crv_fit::p1::ParamMethod;
+
+        let k = Kernel::default();
+        let axis = z_axis();
+        let (rail, apex, tol) = ([3.0, 9.0], [3.0, 10.0], 1e-6);
+        let frame = Axis2Placement::new(Point3::new(0.0, 0.0, 10.0), Vec3::X, Vec3::Y);
+        let circle: Curve = Ellipse::create_canonical_circle(&k, &frame, 3.0, None, None)
+            .unwrap()
+            .into();
+        let ivl = circle.natural_interval();
+        assert_eq!(
+            edge_toward_apex(&k, &circle, &ivl, rail, &axis, apex, tol).unwrap(),
+            Some(true)
+        );
+
+        // Seventeen points at evenly spaced parameters round half the apex circle: the even ones
+        // on it, the odd ones half-way down towards the rail.
+        let points: Vec<Point3> = (0..=16)
+            .map(|j| {
+                let a = PI * f64::from(j) / 16.0;
+                let z = if j % 2 == 0 { 10.0 } else { 9.5 };
+                Point3::new(3.0 * det::cos(a), 3.0 * det::sin(a), z)
+            })
+            .collect();
+        let spline = Curve::from(
+            BSplineCurve::create_interpolating_curve(
+                ParamMethod::Uniform,
+                3,
+                3,
+                &points,
+                &[],
+                None,
+                false,
+            )
+            .unwrap(),
+        );
+        let ivl = spline.natural_interval();
+        let at = |f: f64| profile_point(&axis, spline.evaluate_point(&k, ivl.evaluate(f)).unwrap());
+        for i in 0..=NUM_SAMPLES {
+            let [r, z] = at(f64::from(i) / f64::from(NUM_SAMPLES));
+            assert!(
+                (r - 3.0).abs() < tol && (z - 10.0).abs() < tol,
+                "sample {i}: {r}, {z}"
+            );
+        }
+        let [_, z] = at(1.0 / 16.0);
+        assert!((z - 9.5).abs() < tol, "{z}");
+        assert_eq!(
+            edge_toward_apex(&k, &spline, &ivl, rail, &axis, apex, tol).unwrap(),
+            None
+        );
+
+        let ruling = Curve::from(Line::from_points(
+            Point3::new(0.0, 3.0, 9.0),
+            Point3::new(0.0, 3.0, 10.0),
+            3,
+        ));
+        let ivl = ruling.natural_interval();
+        assert_eq!(
+            edge_toward_apex(&k, &ruling, &ivl, rail, &axis, apex, tol).unwrap(),
+            Some(false)
+        );
     }
 }

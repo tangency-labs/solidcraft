@@ -74,7 +74,7 @@ pub(super) fn analytic(brep: &b::Brep) -> R<Cow<'_, b::Brep>> {
         if matches!(surface, b::Surface::Torus { .. }) {
             range[1] = first_turn(range[1]);
         }
-        let flip = agree((&f.surface, f.domain), (&surface, range), tol)?;
+        let flip = agree(i, (&f.surface, f.domain), (&surface, range), tol)?;
         let face = out.get_or_insert_with(|| brep.clone()).faces.get_mut(i).ok_or(Unsupported::Invalid("face"))?;
         face.surface = surface;
         // A face with a NURBS form keeps its domain: it is the form's (its trims are on the form),
@@ -120,7 +120,8 @@ fn extruded_circle(u_knots: &[f64], v_knots: &[f64], net: &[Vec<[f64; 4]>], trim
     // A rational quadratic arc is a circle's only with a circle's own numbers. The fit below
     // cannot say so of a flat one: its points lie within any share of a radius of the circle
     // through three of them once that circle is large enough.
-    if arc_knots.len() == first.len() + 3 && !circular_spans(arc_knots, first, tol) {
+    let quadratic = arc_knots.len() == first.len() + 3;
+    if quadratic && !circular_spans(arc_knots, first, tol) {
         return None;
     }
     let arc = ExactCurve::read(&b::Curve::RationalSpline { knots: arc_knots.to_vec(), homogeneous: first.clone() }).ok()?;
@@ -135,8 +136,15 @@ fn extruded_circle(u_knots: &[f64], v_knots: &[f64], net: &[Vec<[f64; 4]>], trim
         .map(|(c, r, n)| (Vec3::new(c[0], c[1], c[2]), r, Vec3::new(n[0], n[1], n[2])))
         .filter(aligned)
         .or_else(|| fit.filter(aligned))?;
-    let x = (arc.point(arc_range[0])? - center).normalized()?;
-    let y = z.cross(x);
+    // Square to the axis (`frame_axes`: `b` along the start's part square to `z`, `a = b × z`):
+    // a small arc far out reads its start an ulp off the circle's plane, a lean that a long
+    // cylinder carries past its radius (#30027).
+    let [a, b] = cad_geom::affine::frame_axes(arr(z), arr(arc.point(arc_range[0])? - center))?;
+    let (x, y) = (v3(b), v3([-a[0], -a[1], -a[2]]));
+    let on_circle = |q: Vec3| solidcore_ops::curve_fit::point_on_circle(arr(q), [arr(x), arr(y), arr(z)], radius, tol);
+    if !quadratic && !on_circle(arc.point(arc_range[0])? - center) {
+        return None;
+    }
     // The arc's angles from x, unwrapped along its range one knot span at a time: a span of a
     // rational circle is under half a turn, so a few samples in each advance by a small part of
     // a turn however many turns the whole range winds (a count of samples over the whole range
@@ -161,6 +169,11 @@ fn extruded_circle(u_knots: &[f64], v_knots: &[f64], net: &[Vec<[f64; 4]>], trim
         let (from, to) = (*span.first()?, *span.get(1)?);
         for i in 1..=SAMPLES_PER_SPAN {
             let q = arc.point(from + (to - from) * f64::from(i) / f64::from(SAMPLES_PER_SPAN))? - center;
+            // Higher degrees have no control-point proof of circularity. Advancing
+            // angles alone also accepts non-circular rational cubic rows.
+            if !quadratic && !on_circle(q) {
+                return None;
+            }
             let mut a = q.dot(y).det_atan2(q.dot(x));
             while a - prev > std::f64::consts::PI {
                 a -= TAU;
@@ -574,8 +587,8 @@ fn analytic_uv(s: &b::Surface, p: Vec3, near: [f64; 2]) -> Option<[f64; 2]> {
 /// Checks the analytic surface against the record's over the face's domain, 5 × 5 points within
 /// `tol`, and says whether their natural normals are opposite (the face must be turned over),
 /// read at the domain's middle.
-fn agree((record, domain): (&b::Surface, [[f64; 2]; 2]), (analytic, range): (&b::Surface, [[f64; 2]; 2]), tol: f64) -> R<bool> {
-    let bad = Unsupported::Invalid("a surface its analytic form does not match");
+fn agree(face: usize, (record, domain): (&b::Surface, [[f64; 2]; 2]), (analytic, range): (&b::Surface, [[f64; 2]; 2]), tol: f64) -> R<bool> {
+    let bad = Unsupported::AnalyticMismatch { face };
     let s = ExactSurface::new(record).map_err(|_| bad.clone())?;
     let a = ExactSurface::new(analytic).map_err(|_| bad.clone())?;
     let [[u0, u1], [v0, v1]] = domain;
@@ -676,6 +689,64 @@ mod tests {
     use cad_geom::det::DetMath;
 
     #[test]
+    fn a_revolution_mismatch_names_its_face_and_remains_an_error() {
+        let record = b::Surface::PlacedRevolution {
+            profile: Box::new(b::Curve::Line { start: [7.0, 0.0, 0.0], end: [7.0, 0.0, 3.0] }),
+            origin: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            matrix: [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]],
+            forward: true,
+        };
+        let wrong = b::Surface::Cylinder { frame: b::Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 8.0 };
+        let error = agree(7, (&record, [[0.0, 1.0], [0.0, FRAC_PI_2]]), (&wrong, [[0.0, FRAC_PI_2], [0.0, 3.0]]), 1e-9).unwrap_err();
+        assert_eq!(error.to_string(), "face 7: a surface its analytic form does not match");
+    }
+
+    /// A short span between the whole-range sampling stations can leave the circle.
+    /// The other spans are exact rational arcs, elevated in homogeneous coordinates.
+    #[test]
+    fn an_extrusion_off_circle_between_agreement_stations_stays_a_spline() {
+        let ends = [0.0_f64, 0.1, 0.102, 1.0];
+        let mut row = Vec::new();
+        let mut knots = vec![0.0; 4];
+        for (i, span) in ends.windows(2).enumerate() {
+            let (a, b) = (span[0] * FRAC_PI_2, span[1] * FRAC_PI_2);
+            let (mid, half) = (0.5 * (a + b), 0.5 * (b - a));
+            let w = half.det_cos();
+            let p = [
+                [7.0 * a.det_cos(), 7.0 * a.det_sin(), 0.0, 1.0],
+                [7.0 * mid.det_cos(), 7.0 * mid.det_sin(), 0.0, w],
+                [7.0 * b.det_cos(), 7.0 * b.det_sin(), 0.0, 1.0],
+            ];
+            let mut cubic =
+                [p[0], std::array::from_fn(|k| (p[0][k] + 2.0 * p[1][k]) / 3.0), std::array::from_fn(|k| (2.0 * p[1][k] + p[2][k]) / 3.0), p[2]];
+            if i == 1 {
+                // At the span's midpoint the Bernstein inner coefficients sum to
+                // 3/4. Add a radial displacement of at least 7.5e-6 mm there.
+                for h in &mut cubic[1..3] {
+                    h[0] += 1e-5 * mid.det_cos() * h[3];
+                    h[1] += 1e-5 * mid.det_sin() * h[3];
+                }
+            }
+            row.extend(cubic.into_iter().skip(usize::from(i != 0)));
+            knots.extend(std::iter::repeat_n(span[1], if i == 2 { 4 } else { 3 }));
+        }
+        let arc = ExactCurve::read(&b::Curve::RationalSpline { knots: knots.clone(), homogeneous: row.clone() }).unwrap();
+        // Neither the 65 circle-fit stations nor agree's five u stations enter
+        // (0.1, 0.102). The circle fit therefore succeeds despite the bulge.
+        let fit = circle(&arc, [0.102, 1.0], [0.0, 1.0]).unwrap();
+        assert!((fit.1 - 7.0).abs() < 1e-10);
+        let bump = arc.point(0.101).unwrap();
+        assert!(bump.len() - 7.0 > 7e-6);
+        let net: Vec<_> = row.into_iter().map(|p @ [x, y, z, w]| vec![p, [x, y, z + 3.0 * w, w]]).collect();
+        let record = b::Surface::RationalSpline { u_knots: knots.clone(), v_knots: vec![0.0, 0.0, 1.0, 1.0], homogeneous: net.clone() };
+        let cylinder = b::Surface::Cylinder { frame: b::Frame { origin: [0.0; 3], x_axis: [1.0, 0.0, 0.0], y_axis: [0.0, 1.0, 0.0] }, radius: 7.0 };
+        assert!(agree(0, (&record, [[0.0, 1.0]; 2]), (&cylinder, [[0.0, FRAC_PI_2], [0.0, 3.0]]), 1e-8).is_ok());
+        // Without the new per-span membership checks this returns a cylinder.
+        assert!(extruded_circle(&knots, &[0.0, 0.0, 1.0, 1.0], &net, [[0.0, 1.0]; 2], 1e-8).is_none());
+    }
+
+    #[test]
     fn a_wider_fit_off_the_extrusion_axis_preserves_the_aligned_fit() {
         let a = 0.0005_f64;
         let tilt = 1.5e-9_f64;
@@ -692,5 +763,60 @@ mod tests {
         let net: Vec<_> = row.into_iter().map(|p @ [x, y, z, w]| vec![p, [x, y, z + w, w]]).collect();
         let (surface, _) = extruded_circle(&knots, &[0.0, 0.0, 1.0, 1.0], &net, [[0.0, 1.0]; 2], 1e-7).unwrap();
         assert!(matches!(surface, b::Surface::Cylinder { radius, .. } if (radius - 100.0).abs() < 1e-10));
+    }
+
+    /// #30027: the crown at scale 1000 shelled 3000 with its top loop rounded 3000.0001 leaves an
+    /// inside round of radius 1e-4 along its top edge, 57000 from the origin and 24000 long. Its
+    /// face, as the shell leaves it (the arc with the ends of its extension clipped to the face),
+    /// is that cylinder, its frame square to the axis, and the cylinder agrees with the face
+    /// within the body's tolerance over the face's whole range. A frame whose first axis is the
+    /// start's direction from the centre as read leans 9.1e-9 off square (the start an ulp of 8000
+    /// off the centre along the axis); 12000 along the axis that moves the cylinder 1.1e-4, and
+    /// the sample at the face's edge there lands 9.1e-5 off the face, past the tolerance.
+    #[test]
+    fn a_small_extruded_arc_far_from_the_origin_is_a_cylinder_square_to_its_axis() {
+        let e = -1.000_000_051_448_789_4e-5;
+        let f = 1.000_020_000_000_257_3;
+        let u_knots = vec![e, e, e, 0.0, 0.0, 1.0, 1.0, f, f, f];
+        let v_knots = vec![6.191_343_344_056_227e-17, 6.191_343_344_056_227e-17, 1.0, 1.0];
+        let net = vec![
+            vec![
+                [57_000.333_801_612_98, 8_000.046_863_384_561, 22_000.128_874_307_527, 1.000_005_857_923_069_5],
+                [57_000.333_801_612_97, 32_000.187_453_538_227, 22_000.128_874_307_527, 1.000_005_857_923_069_5],
+            ],
+            vec![
+                [57_000.166_849_136_99, 8_000.023_431_457_967, 22_000.064_436_509_398, 1.000_002_928_932_245_4],
+                [57_000.166_849_136_986, 32_000.093_725_831_85, 22_000.064_436_509_398, 1.000_002_928_932_245_4],
+            ],
+            vec![[56_999.999_9, 8_000.000_000_000_002, 22_000.0, 1.0], [56_999.999_899_999_995, 32_000.0, 22_000.0, 1.0]],
+            vec![
+                [40_305.086_527_633_21, 5_656.854_249_492_383, 15_556.349_186_104_05, std::f64::consts::FRAC_1_SQRT_2],
+                [40_305.086_527_633_204, 22_627.416_997_969_525, 15_556.349_186_104_05, std::f64::consts::FRAC_1_SQRT_2],
+            ],
+            vec![[57_000.0, 8_000.000_000_000_002, 21_999.999_900_000_006, 1.0], [56_999.999_999_999_99, 32_000.0, 21_999.999_900_000_006, 1.0]],
+            vec![
+                [57_000.333_898_248_48, 8_000.046_862_912_070_5, 22_000.128_773_006_192, 1.000_005_857_864_008_3],
+                [57_000.333_898_248_47, 32_000.187_451_648_268, 22_000.128_773_006_192, 1.000_005_857_864_008_3],
+            ],
+            vec![
+                [57_000.667_809_852_89, 8_000.093_727_698_653, 22_000.257_651_167_3, 1.000_011_715_962_331_4],
+                [57_000.667_809_852_88, 32_000.374_910_794_606, 22_000.257_651_167_3, 1.000_011_715_962_331_4],
+            ],
+        ];
+        let domain = [[e, f], [6.191_343_344_056_227e-17, 1.0]];
+        // the body's tolerance: 1e-9 of its extent
+        let tol = 7.632_168_761_236_874e-5;
+        let (mut surface, mut range) = extruded_circle(&u_knots, &v_knots, &net, domain, tol).unwrap();
+        turn_frame(&mut surface, range[0][0]);
+        range[0] = [0.0, range[0][1] - range[0][0]];
+        let b::Surface::Cylinder { frame, radius } = &surface else { panic!("{surface:?}") };
+        assert!((radius - 1e-4).abs() < 1e-9, "{radius}");
+        // the face's quarter turn (its trims run 1e-5 and 2e-5 of the parameter onto the
+        // extension's ends, a few 1e-5 of a radian) and its whole length along the axis
+        assert!((range[0][1] - FRAC_PI_2).abs() < 1e-4 && range[1][0].abs() < 1e-6 && (range[1][1] - 24_000.0).abs() < 1e-6, "{range:?}");
+        let axis = v3(frame.x_axis).cross(v3(frame.y_axis));
+        assert!(axis.x.abs() <= 1e-12 && axis.z.abs() <= 1e-12, "{frame:?}");
+        let record = b::Surface::RationalSpline { u_knots, v_knots, homogeneous: net };
+        assert!(agree(18, (&record, domain), (&surface, range), tol).is_ok(), "{surface:?} {range:?}");
     }
 }

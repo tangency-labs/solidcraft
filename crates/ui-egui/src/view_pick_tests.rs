@@ -730,8 +730,9 @@ fn point_cloud_points_pick_in_view_pick_viewport_and_construct_tools() {
     let mut h = Harness::new();
     // Three points on the z = 12 plane plus one point (index 0) on a back wall at z = 2 behind index 1.
     // Cloud origin is (10, 0, 0), so local (0, 0, 12) -> world (10, 0, 12).
+    let one = solidcraft_engine::doc::ids::ObjectId::numbered(1);
     let cloud = PointCloud {
-        id: 1,
+        id: one,
         name: "Scan".into(),
         file: "scan.ply".into(),
         origin: Vec3::new(10.0, 0.0, 0.0),
@@ -797,13 +798,13 @@ fn point_cloud_points_pick_in_view_pick_viewport_and_construct_tools() {
     let hits = crate::viewport::pick(&h.app, &proj, sp1);
     assert!(
         hits.iter().any(
-            |x| matches!(x, crate::viewport::Hit::PointCloudPoint { cloud: 1, index: 1, point, .. } if point.dist(Vec3::new(10.0, 0.0, 12.0)) < 1e-9)
+            |x| matches!(x, crate::viewport::Hit::PointCloudPoint { cloud, index: 1, point, .. } if *cloud == one && point.dist(Vec3::new(10.0, 0.0, 12.0)) < 1e-9)
         ),
         "{hits:?}"
     );
     h.app.start("construct.point.vertex");
     let picked = crate::viewport::candidate(&h.app, &hits).expect("construct.point.vertex accepts cloud points");
-    assert!(matches!(picked.1, solidcraft_engine::Sel::PointCloudPoint { cloud: 1, index: 1, .. }), "{picked:?}");
+    assert!(matches!(picked.1, solidcraft_engine::Sel::PointCloudPoint { cloud, index: 1, .. } if cloud == one), "{picked:?}");
     let cref = crate::dialogs::construct_ref(&h.app, &picked.1).expect("construct_ref produces {point}");
     assert_eq!(cref, json!({"point": [10.0, 0.0, 12.0]}));
     h.app.dialog = None;
@@ -815,7 +816,7 @@ fn point_cloud_points_pick_in_view_pick_viewport_and_construct_tools() {
         let phits = crate::viewport::pick(&h.app, &proj, sp);
         h.app.start("construct.plane.three_points");
         let cand = crate::viewport::candidate(&h.app, &phits).expect("construct.plane.three_points accepts cloud points");
-        assert!(matches!(cand.1, solidcraft_engine::Sel::PointCloudPoint { cloud: 1, index, .. } if index == want_idx), "{cand:?}");
+        assert!(matches!(cand.1, solidcraft_engine::Sel::PointCloudPoint { cloud, index, .. } if cloud == one && index == want_idx), "{cand:?}");
         plane_refs.push(crate::dialogs::construct_ref(&h.app, &cand.1).expect("construct_ref"));
         h.app.dialog = None;
     }
@@ -998,4 +999,34 @@ fn bodies_picks_among_the_named_bodies_only() {
     assert!(v.to_string().contains("no body `Lwo`"), "{v}");
     let v = h.call("ui.pick", json!({"frame": "model", "rays": down, "bodies": [3]}));
     assert_eq!(v["ok"], false, "{v}");
+}
+
+/// A weld's bead is drawn but is no body (#29046): a ray through it is not a pick of the bead,
+/// it goes on to the part behind it, as the mouse picker does.
+#[test]
+fn a_ray_through_a_weld_bead_picks_the_part_behind_it() {
+    let mut h = Harness::new();
+    let run = |h: &mut Harness, command: &str, params: serde_json::Value| {
+        let v = h.call("engine.execute", json!({"command": command, "params": params}));
+        assert_eq!(v["ok"], true, "{v}");
+        v["result"].clone()
+    };
+    run(&mut h, "solid.box", json!({"length":100,"width":100,"height":10,"corner":[0,0,0],"body_name":"Base"}));
+    run(&mut h, "solid.box", json!({"length":100,"width":10,"height":60,"corner":[0,45,10],"operation":"new","body_name":"Stem"}));
+    let picks = json!({"line":[{"face":[50,30,10],"body":"Base","index":0},{"face":[50,45,40],"body":"Stem","index":3}]});
+    run(&mut h, "weld.create", json!({"weld_type":"fillet","size":{"a":"4 mm"},"face":"flat","picks":picks}));
+    // the bead (legs 4√2 in the corner, y 39.3 to 45 at the base's top) is drawn across the ray
+    let drawn = crate::open_meshing::drawn_world(&h.app.session);
+    let bead = drawn.body("W1 fillet 1").expect("the bead is drawn");
+    assert!(crate::viewport::weld_bead(&h.app, bead));
+    assert!(!crate::viewport::weld_bead(&h.app, drawn.body("Stem").unwrap()));
+    // 1 mm over the base, along +y: through the bead, onto the stem's face at y = 45
+    let r = pick(&mut h, json!({"rays": [{"origin": [50.0, 0.0, 11.0], "dir": [0.0, 1.0, 0.0]}]}));
+    let hit = &r["hits"][0];
+    assert_eq!(hit["body"], "Stem", "{hit}");
+    assert!((hit["point"][1].as_f64().unwrap() - 45.0).abs() < 1e-6, "{hit}");
+    // a hand-edited design whose weld shares the stem's feature id: the stem stays pickable
+    let stem = drawn.body("Stem").unwrap().clone();
+    std::sync::Arc::make_mut(&mut h.app.session.doc).welds[0].id = stem.feature;
+    assert!(!crate::viewport::weld_bead(&h.app, &stem));
 }

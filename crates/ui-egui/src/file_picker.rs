@@ -118,6 +118,11 @@ impl SolveApp {
         if self.file_picker_busy() {
             return;
         }
+        // A file dropped on the window answers for the dialog (`drop_path`), which never shows.
+        if let Some(path) = self.dropped_pick.take() {
+            complete(self, Some(path));
+            return;
+        }
         // The dialog offers the files installed importer plugins read too.
         solidcraft_engine::io::formats::set_plugin_open_filters(solidcraft_engine::plugin::open_filters(&self.session));
         self.begin_picker(|services| services.pick_open.as_ref().map(|pick| pick(filters)), Box::new(complete));
@@ -132,6 +137,11 @@ impl SolveApp {
             return;
         }
         if self.file_picker_busy() {
+            return;
+        }
+        // A dropped file answers here too, as in [`Self::pick_open_filters`].
+        if let Some(path) = self.dropped_pick.take() {
+            complete(self, vec![path]);
             return;
         }
         solidcraft_engine::io::formats::set_plugin_open_filters(solidcraft_engine::plugin::open_filters(&self.session));
@@ -326,10 +336,28 @@ impl SolveApp {
                 let mut params = params;
                 params["path"] = json!(path);
                 let result = app.run(&command, params);
-                if command == "parameters.export"
-                    && let Some(dialog) = app.params.as_mut()
-                {
-                    dialog.error = result.err();
+                if command == "parameters.export" {
+                    // An export that wrote no parameter says why, as a hint since nothing failed:
+                    // the design's parameters are all dimensions, which export does not write
+                    // (#28815).
+                    let (error, notice) = match result {
+                        Ok(reply) => (
+                            None,
+                            reply.get("note").and_then(Value::as_str).map(|_| {
+                                let n = reply["not_exported"].as_u64().unwrap_or(0);
+                                if n == 1 {
+                                    tr!(app, "parameters.export.only_dimensions_one").to_string()
+                                } else {
+                                    tr!(app, "parameters.export.only_dimensions_many", count = &n.to_string())
+                                }
+                            }),
+                        ),
+                        Err(e) => (Some(e), None),
+                    };
+                    if let Some(dialog) = app.params.as_mut() {
+                        dialog.error = error;
+                        dialog.notice = notice;
+                    }
                 }
             }
         });
@@ -577,6 +605,28 @@ mod tests {
         finish(&mut h.app, &answer, Some(path.to_string_lossy().into_owned()));
         assert!(path.is_file() && !h.app.session.is_dirty());
         assert_eq!(h.app.session.path.as_deref(), path.to_str());
+    }
+
+    /// Export DXF and SVG of a sketch from the window say what the flat file leaves out.
+    #[test]
+    fn a_sketch_export_shows_what_it_leaves_out() {
+        for (command, name) in [("sketch.export_dxf", "mixed.dxf"), ("sketch.export_svg", "mixed.svg")] {
+            let mut h = crate::scenario::Harness::new();
+            h.app.run("sketch.create3d", json!({})).unwrap();
+            h.app.run("sketch.line3d", json!({"points": [[0, 0, 0], [10, 0, 5]]})).unwrap();
+            h.app.run("sketch.line", json!({"points": [[0, 0], [40, 10]]})).unwrap();
+            let sketch = h.app.session.active_sketch.unwrap();
+            let answer = picker(&mut h.app, true);
+            let path = h.dir.join(name);
+            h.app.pick_save_command(name, &[], command, json!({"sketch": sketch}));
+            finish(&mut h.app, &answer, Some(path.to_string_lossy().into_owned()));
+            assert!(path.is_file(), "{command}");
+            assert!(
+                h.app.status.as_ref().is_some_and(|(text, _, error)| text.contains("leaves out the sketch's 1 3D curve") && !error),
+                "{command}: {:?}",
+                h.app.status
+            );
+        }
     }
 
     /// The sheet-metal Output buttons must ask where to save, not discard the headless
