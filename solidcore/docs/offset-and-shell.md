@@ -506,6 +506,20 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   face's chart seam split off past the neighbours' offsets, nearer the edge's middle than the
   whole curve's). A marched piece lying on an exact line or conic of the two surfaces is replaced
   by that curve.
+- **An edge ending where its two faces touch** (`run_through_contacts`,
+  `offset_geometry_creation/contact_branches.rs`): the faces cross along the edge but are tangent
+  at an end of it (two walls of a loft at a corner of its rim; a wall and the cylinder on its rim,
+  where the rim turns from convex to concave). Their offsets touch at Q = V + d n, their
+  intersection crosses itself there, and the edge's offset is the one line through Q, which can
+  run on past it to its corner. The intersection's pieces end at Q, but a trace that turned there
+  onto another branch leaves both its pieces one end tangent (n1 × n2 vanishes at Q), and joining
+  pieces by their end tangents put the turn back into the edge. Where both faces' images of the
+  vertex agree within the edge's tolerance, each intersection curve through them is therefore read
+  clear of Q: a parabolic span from a station on the curve to Q, the longest, halving from a
+  quarter of the curve's half, that is proved within that tolerance of both surfaces. A curve
+  whose halves do not run straight on through Q along these spans is cut there, one that ends
+  there along another tangent takes its span, and the pieces that continue one another are joined.
+  Where a span is not proved, the curve stays as it was, and the result is judged as before.
 - **Tangent edges** are not mitred: their faces' offsets are tangent too. `extend_trim_edges`
   carries each face's trim onto its offset, and `trim_extended_edge` ends it where a neighbour's
   offset cuts it. At a vertex where those cuts are tangential it ends at the vertex's image

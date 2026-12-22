@@ -247,6 +247,7 @@
 //! existing meaning.
 //!
 
+mod contact_branches;
 mod net_cells;
 mod thread_cap_rail;
 mod thread_corner;
@@ -9661,6 +9662,20 @@ impl OffsetGeometryCreation {
                 tangency,
             )?,
         }
+
+        // (not upstream, solidcore#3776) where the edge's two faces touch at an end of it, so do
+        // their offsets, and their intersection's branches cross there: the marched curves,
+        // which can turn from one branch onto the other, run through that point
+        let contacts =
+            self.contacts_at_ends(k, brep, &*executive, [edgeuse, other_edgeuse], tol)?;
+        contact_branches::run_through_contacts(
+            k,
+            &mut ssi,
+            [(&s1, &domain1), (other, &domain2)],
+            &contacts,
+            tol,
+            tangency,
+        )?;
 
         let mut curves_3d: Vec<O> = Vec::new();
         let mut surface1_uv_curves: Vec<Option<O>> = Vec::new();
