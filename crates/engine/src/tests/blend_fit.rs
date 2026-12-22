@@ -1227,6 +1227,19 @@ fn full_round_tracks_the_spacing_of_the_picked_walls() {
     assert!(rel(volume(&mut s), expected(6.0)) < 1e-8);
 }
 
+/// A feature mirror only has edge picks at the destination. It cannot verify
+/// that the walls survive and the selected end disappears there.
+#[test]
+fn full_round_refuses_edge_only_feature_replay() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":6,"height":10,"corner":[0,10,0]}));
+    run(&mut s, "solid.fillet", json!({"type":"full_round","faces":[[20,10,5],[40,13,5],[20,16,5]],"name":"End"}));
+    let before = s.doc.to_json();
+    let err = s.execute("solid.mirror", &json!({"features":["End"],"plane":"XZ"})).unwrap_err().to_string();
+    assert!(err.contains("a full round needs its three faces"), "{err}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
 /// The sloping end is 10 mm wide, but the sides are 6 mm apart. Their midplane
 /// x = 3 meets the inward offset of 3y - 4x = 48 at y = 15. What remains is
 /// the 6 x 15 rectangle and a semicircle of radius 3, extruded 10.

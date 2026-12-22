@@ -5,7 +5,6 @@
 
 use super::*;
 use kernel::history::FaceOrigin;
-use kernel::midsurface::{OutwardPlane, facing_planes};
 
 fn pick_order() -> DocError {
     DocError::Invalid("a full round needs three distinct flat faces of one solid in order: a side, the end to round and the parallel side".into())
@@ -44,25 +43,7 @@ fn section(body: &Body, left: usize, middle: usize, right: usize) -> Result<([Ve
     if top == bottom {
         return Err(prism());
     }
-    for edge in [a, b] {
-        let line = body.edge_line(edge).ok_or_else(prism)?;
-        for &cap in &caps {
-            if body.face_square_level(cap, line.direction, line.start)?.is_none() {
-                return Err(prism());
-            }
-        }
-    }
-    let wall = |face, edge| -> Result<_> {
-        let plane = body.planar_face(face).ok_or_else(pick_order)?;
-        let p = kernel::edge_middle(body, edge)?.ok_or_else(prism)?;
-        Ok((p, OutwardPlane { point: p.into(), outward: plane.normal().into() }))
-    };
-    let (pa, side_a) = wall(left, a)?;
-    let (pb, side_b) = wall(right, b)?;
-    let reach = body.exact_bounds()?.diagonal();
-    let pair = facing_planes(&side_a, &side_b, [reach; 2]).map_err(|_| prism())?.ok_or_else(prism)?;
-    let radius = cad_geom::interval::Interval { lo: 0.0, hi: pair.thickness }.midpoint();
-    Ok(([pa, pb], radius))
+    body.full_round_section([(left, a), (right, b)], [*top, *bottom])?.ok_or_else(prism)
 }
 
 pub(super) fn apply(st: &mut ModelState, f: &Feature) -> Result<()> {

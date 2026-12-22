@@ -31090,11 +31090,12 @@ fn replay_planned(
             if let Some(batch) = pending.take() {
                 flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
             }
-            let r = if matches!(src.kind, FeatureKind::Fillet { style: crate::FilletStyle::FullRound, .. }) {
-                st.fitted_radius(src.id).ok_or_else(|| DocError::Invalid("build the full round before copying it".into()))?
-            } else {
-                val(vals, radius, Kind::Length)?
-            };
+            // Edge replay cannot establish which face should disappear at the destination,
+            // or whether the copied walls there are still parallel and the same distance apart.
+            if matches!(src.kind, FeatureKind::Fillet { style: crate::FilletStyle::FullRound, .. }) {
+                return Err(DocError::Invalid("a full round needs its three faces at each end. Mirror or pattern the finished body instead".into()));
+            }
+            let r = val(vals, radius, Kind::Length)?;
             // A fillet's own per-edge radii, in the order of its picks (as it saved its edges).
             let each_r: Option<Vec<f64>> = match &src.kind {
                 FeatureKind::Fillet { edge_radii, .. } if !edge_radii.is_empty() => {

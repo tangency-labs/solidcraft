@@ -36,7 +36,7 @@ Round the edges of a solid: the "R.03 typ" or "break all edges R.015" callout on
 3. Pick one long upright face, the short upright end face, then the opposite long upright face. Click OK.
 4. Edit the bar's width to 8 mm. The rounded end grows from a 3 mm radius to a 4 mm radius.
 
-The three faces must be flat and on one solid. The end may slope across the bar. It must have four straight edges and no openings. The top and bottom must be perpendicular to the two edges where the end meets the sides.
+The three faces must be flat and on one solid. The end may slope across the bar. It must have four straight edges and no openings. The top and bottom must be perpendicular to the two edges where the end meets the sides. To repeat a full round, mirror or pattern the finished body. A feature copy cannot verify all three faces at the new location.
 
 #### Tips and common mistakes
 
