@@ -846,7 +846,8 @@ fn standing(manifest: &Value, document: &[u8]) -> Option<CacheStanding> {
 /// on are in its payload.
 #[derive(Default)]
 pub(super) struct OtherRounds {
-    rounds: std::collections::BTreeMap<u64, solidcraft_doc::saved_radii::RecordedRound>,
+    /// `None` where this build wrote the cache.
+    rounds: Option<solidcraft_doc::saved_radii::RecordedRounds>,
     slices: Value,
     bodies: Value,
     payload: Value,
@@ -856,14 +857,18 @@ impl OtherRounds {
     /// Those of `manifest`; none where this build wrote it.
     pub(super) fn of(manifest: &Value) -> Self {
         let rounds = manifest.get("model").filter(|_| by_another_build(manifest)).map(solidcraft_doc::saved_radii::rounds_in_records);
-        let Some(rounds) = rounds.filter(|r| !r.is_empty()) else { return Self::default() };
+        if rounds.is_none() {
+            return Self::default();
+        }
         let part = |k: &str| manifest.get(k).cloned().unwrap_or(Value::Null);
         Self { rounds, slices: part("slices"), bodies: part("bodies"), payload: part("payload") }
     }
 
     /// Give `doc`'s reduced fillets the radii they have here, reading the bodies they were made on
-    /// from `reader`'s payload with the checks [`decode_geometry`] has.
-    pub(super) fn keep<R: Read + Seek>(&self, reader: &mut PackageReader<R>, doc: &mut Document) {
+    /// from `reader`'s payload with the checks [`decode_geometry`] has. The fillets whose saved
+    /// round is not all here are returned ([`Document::keep_saved_radii`]).
+    pub(super) fn keep<R: Read + Seek>(&self, reader: &mut PackageReader<R>, doc: &mut Document) -> Vec<String> {
+        let Some(rounds) = &self.rounds else { return Vec::new() };
         let mut data: Option<Option<Vec<u8>>> = None;
         let mut read = std::collections::BTreeMap::new();
         let mut body = |i: usize| -> Option<solidcraft_kernel::Body> {
@@ -882,7 +887,7 @@ impl OtherRounds {
                 })
                 .clone()
         };
-        doc.keep_saved_radii(&self.rounds, &mut body);
+        doc.keep_saved_radii(rounds, &mut body)
     }
 }
 

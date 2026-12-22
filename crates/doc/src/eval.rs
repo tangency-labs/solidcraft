@@ -1594,19 +1594,20 @@ fn saved_radii_note(used: &[f64], asked: f64) -> String {
     format!("{note}, as it was saved; change its radius or its fit to get the largest that fits now")
 }
 
-/// The note of a fillet that is no longer the round it was saved as (`saved`), and so has other
-/// radii: `used` per edge, or `asked` on them all.
-fn other_radii_note(saved: &crate::SavedRadii, used: Option<&[f64]>, asked: f64) -> Option<String> {
-    let least = |radii: &[f64]| radii.iter().copied().fold(asked, f64::min);
-    let (now, (then, _)) = (used.map_or(asked, least), saved.range());
-    ((now - then).abs() > 1e-9 * now.abs()).then(|| {
-        format!(
-            "the design was saved with this round reduced from {} mm to {} mm; its radius, its edges or the faces beside them have changed since, so its size is worked out again, now {} mm",
-            show_mm(saved.asked),
-            show_mm(then),
-            show_mm(now)
-        )
-    })
+/// The note of a fillet that is no longer a round it was saved as (`saved`), and so has another
+/// size: `used` per edge, where it asks for `asked`. None while its size is one it was saved with.
+fn other_radii_note(saved: &[crate::SavedRadii], used: &[f64], asked: f64) -> Option<String> {
+    let now = used.iter().copied().fold(asked, f64::min);
+    if saved.iter().any(|s| (now - s.least()).abs() <= 1e-9 * now.abs()) {
+        return None;
+    }
+    let last = saved.last()?;
+    Some(format!(
+        "the design was saved with this round reduced from {} mm to {} mm; its radius, its edges or the faces near them have changed since, so its size is worked out again, now {} mm",
+        show_mm(last.asked),
+        show_mm(last.least()),
+        show_mm(now)
+    ))
 }
 
 /// The warning of a fillet whose radius `asked` was reduced to `used` (per edge).
@@ -1813,7 +1814,7 @@ pub(crate) fn no_closed_profiles(ss: &SolvedSketch) -> DocError {
 }
 
 /// A length in mm, without trailing zeros.
-fn show_mm(v: f64) -> String {
+pub(crate) fn show_mm(v: f64) -> String {
     let s = format!("{v:.6}");
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
@@ -18954,19 +18955,17 @@ fn blend_body(
     }
     // A reduced round another version saved: at the radii it had then, while it is the same round.
     if let (FeatureKind::Fillet { turn, .. }, Some((saved, count))) = (&f.kind, saved)
-        && let Some(now) = crate::saved_radii::rounded_shapes(&mb.body, edges)?
+        && let Some(now) = crate::saved_radii::rounded_shapes(&mb.body, edges, r)?
         && let Some(radii) = crate::SavedRadii::held(saved, r, count, &now)
         && let Some(nb) = fillet_as_saved(&mb.body, edges, &radii, turn.kernel())?
     {
-        append_warning(warning, saved_radii_note(&radii, r));
-        return Ok((Traced::step(nb.with_preserved_planar_sources(&mb.body)?, &[&mb.traced()]), Some(radii), Vec::new()));
+        let reduced = radii.iter().any(|x| *x < r);
+        if reduced {
+            append_warning(warning, saved_radii_note(&radii, r));
+        }
+        return Ok((Traced::step(nb.with_preserved_planar_sources(&mb.body)?, &[&mb.traced()]), reduced.then_some(radii), Vec::new()));
     }
     let (nb, from, used, tapered) = blend_raw(vals, f, mb, edges, r, warning)?;
-    if let Some(last) = saved.and_then(|(saved, _)| saved.last())
-        && let Some(n) = other_radii_note(last, used.as_deref(), r)
-    {
-        append_warning(warning, n);
-    }
     // Keeping the input's planar certificates may join faces; their history stays over the same
     // operand.
     Ok((Traced::step(nb.with_preserved_planar_sources(&mb.body)?, &[&from]), used, tapered))
@@ -36686,6 +36685,10 @@ fn eval_feature_kind(
                 }
                 found.extend(middles);
                 blended.push((ti, nb));
+            }
+            // Told once for the whole fillet, whichever of its bodies changed.
+            if let Some((saved, _)) = saved {
+                notes.extend(other_radii_note(saved, &fitted, r));
             }
             if !notes.is_empty() {
                 *warning = Some(notes.join("; "));

@@ -1665,30 +1665,85 @@ fn a_reduced_tunnel_round_saved_by_0_69_0_keeps_its_size_and_the_steps_after_it(
     }
 }
 
-/// A design saved without its model, or signed, has no size to keep for its reduced round: it is
-/// built as this version builds it and opening says so.
+/// `reduced-round-over-{bore,blind-bore}-0.69.0.sc`, saved by SolidCraft 0.69.0: a 40 x 20 x 20
+/// block with a bore of radius 1 along it, `p` in from both faces of an edge asked for 9: 7.828 fits
+/// over the bore at 3, all 9 at 6. The bore touches neither face beside the edge in the blind one,
+/// yet it is what the size came from, so moving it works the size out again.
 #[test]
-fn a_reduced_round_saved_without_its_model_says_its_size_is_not_known() {
+fn a_reduced_round_saved_by_0_69_0_follows_a_bore_it_reached() {
+    for (file, bored) in [("bore", 40.0), ("blind-bore", 30.0)] {
+        let (mut s, said) = opened_as_saved(&format!("reduced-round-over-{file}-0.69.0.sc"));
+        assert!(!said.contains("differently"), "{file}: {said}");
+        let with = |r: f64| 16000.0 - PI * bored - (1.0 - PI / 4.0) * r * r * 40.0;
+        has_volume(&mut s, with(7.828), &format!("{file}, opened"));
+        run(&mut s, "parameters.change", json!({"name": "p", "expression": "6"}));
+        has_volume(&mut s, with(9.0), &format!("{file}, moved away"));
+        assert!(warning(&s, "R").contains("from 9 mm to 7.828 mm"), "{file}: {}", warning(&s, "R"));
+        run(&mut s, "parameters.change", json!({"name": "p", "expression": "3"}));
+        has_volume(&mut s, with(7.828), &format!("{file}, moved back"));
+    }
+}
+
+/// `reduced-round-two-bodies-0.69.0.sc`, saved by SolidCraft 0.69.0: two of [`cut_cube`], cut `c` =
+/// 1 and `k` = 2, all four edges in one fillet of 3 that got 1.707 on the first and 3 on the second.
+/// Each body keeps its own, and only a body with a reduced round is spoken of, once.
+#[test]
+fn a_reduced_fillet_over_two_bodies_saved_by_0_69_0_speaks_of_the_reduced_one() {
+    let (mut s, said) = opened_as_saved("reduced-round-two-bodies-0.69.0.sc");
+    assert!(!said.contains("differently"), "{said}");
+    let saved = cut_cube(1.0, 1.707) + cut_cube(2.0, 3.0);
+    has_volume(&mut s, saved, "opened");
+    let said = warning(&s, "R");
+    assert_eq!((said.matches("reduced to 1.707 mm").count(), said.matches("the radius is reduced").count()), (1, 1), "{said}");
+    run(&mut s, "parameters.change", json!({"name": "c", "expression": "2"}));
+    has_volume(&mut s, 2.0 * cut_cube(2.0, 3.0), "the first cut 2");
+    let said = warning(&s, "R");
+    assert_eq!((said.matches("worked out again").count(), said.matches("the radius is reduced").count()), (1, 0), "{said}");
+    run(&mut s, "parameters.change", json!({"name": "c", "expression": "1"}));
+    has_volume(&mut s, saved, "the first cut 1 again");
+}
+
+/// The design in `src/tests/fixtures/<name>`, its parts put through `part`: `None` leaves one out.
+fn read_with(name: &str, part: impl Fn(&str, Vec<u8>) -> Option<Vec<u8>>) -> solidcraft_doc::Document {
     use std::io::{Read as _, Write as _};
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/strip-round-reduce-0.69.0.sc");
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(name);
     let mut from = zip::ZipArchive::new(std::fs::File::open(path).unwrap()).unwrap();
     let mut to = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
     for i in 0..from.len() {
-        let mut part = from.by_index(i).unwrap();
-        let name = part.name().unwrap().to_string();
-        if name.starts_with("cache/") {
-            continue;
-        }
+        let mut file = from.by_index(i).unwrap();
+        let name = file.name().unwrap().to_string();
         let mut bytes = Vec::new();
-        part.read_to_end(&mut bytes).unwrap();
-        to.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
-        to.write_all(&bytes).unwrap();
+        file.read_to_end(&mut bytes).unwrap();
+        if let Some(bytes) = part(&name, bytes) {
+            to.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            to.write_all(&bytes).unwrap();
+        }
     }
-    let doc = solidcraft_io::read_design(&to.finish().unwrap().into_inner()).unwrap();
-    assert!(doc.load_warnings.iter().any(|w| w.contains("`Strip round`") && w.contains("not known")), "{:?}", doc.load_warnings);
-    let mut s = Session::new(doc);
-    let want = 8000.0 - 20.0 * (1.0 - PI / 4.0) * 0.4 * 0.4;
-    assert!((volume(&mut s) - want).abs() < 1e-9 * want, "{} vs {want}", volume(&mut s));
+    solidcraft_io::read_design(&to.finish().unwrap().into_inner()).unwrap()
+}
+
+/// A design saved without its model, or with a model that lacks the body its reduced round was
+/// made on, has nothing to keep the round's size by: it is built as this version builds it, and
+/// opening says so, with the size where the file has it.
+#[test]
+fn a_reduced_round_saved_without_its_model_says_its_size_is_not_known() {
+    let file = "strip-round-reduce-0.69.0.sc";
+    let bare = read_with(file, |name, bytes| (!name.starts_with("cache/")).then_some(bytes));
+    let no_body = read_with(file, |name, bytes| {
+        if name != "cache/model.json" {
+            return Some(bytes);
+        }
+        let mut manifest: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert!(manifest["model"]["features"][1].as_object_mut().unwrap().remove("state").is_some());
+        Some(serde_json::to_vec(&manifest).unwrap())
+    });
+    for (doc, what) in [(bare, "without its model"), (no_body, "`Strip round` (reduced from 0.4 mm to 0.3414 mm then)")] {
+        let told = |w: &String| w.contains("`Strip round`") && w.contains("not known") && w.contains(what);
+        assert!(doc.load_warnings.iter().any(told), "{what}: {:?}", doc.load_warnings);
+        let mut s = Session::new(doc);
+        let want = 8000.0 - 20.0 * (1.0 - PI / 4.0) * 0.4 * 0.4;
+        assert!((volume(&mut s) - want).abs() < 1e-9 * want, "{} vs {want}", volume(&mut s));
+    }
 }
 
 fn drafted_tray_fixture(name: &str) -> String {

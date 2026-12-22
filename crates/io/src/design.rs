@@ -1269,29 +1269,29 @@ impl<R: Read + Seek> DesignContainerReader<R> {
             return;
         }
         let signed = self.has_provenance();
-        if !signed {
-            if self.other_rounds.is_none() {
-                // The caller read no cache: its manifest is read here.
-                let _ = self.manifest_before_document();
-            }
-            if let Some(rounds) = self.other_rounds.take() {
-                // Only the bodies a reduced round was made on are read.
-                rounds.keep(&mut self.reader, doc);
-                return;
-            }
+        if !signed && self.other_rounds.is_none() {
+            // The caller read no cache: its manifest is read here.
+            let _ = self.manifest_before_document();
         }
-        // No size to keep. A design in this version's format was reduced by it, or nearly so.
-        let older = self.reader.document(max_design()).is_ok_and(|bytes| older_format(&bytes));
-        let fillets = doc.fillets_without_saved_radii();
-        if older && !fillets.is_empty() {
-            let shown = fillets.iter().take(5).map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
-            let more = if fillets.len() > 5 { format!(" and {} more", fillets.len() - 5) } else { String::new() };
-            let why = if signed { "a signed file's model is not read" } else { "the file was saved without its model" };
-            let warning = format!(
-                "{shown}{more}: the radius is reduced to fit, and the size it was saved with is not known ({why}), so it is the largest that fits now, which can be larger than it was"
-            );
-            doc.load_warnings.push(warning);
+        // Only the bodies a reduced round was made on are read.
+        let kept = self.other_rounds.take().filter(|_| !signed).map(|rounds| rounds.keep(&mut self.reader, doc));
+        let (fillets, why) = match kept {
+            Some(unknown) => (unknown, "the file's model does not hold it"),
+            // A design in this version's format was reduced by it, or nearly so.
+            None if !self.reader.document(max_design()).is_ok_and(|bytes| older_format(&bytes)) => return,
+            None => {
+                let why = if signed { "a signed file's model is not read" } else { "the file was saved without its model" };
+                (doc.fillets_without_saved_radii().into_iter().map(|n| format!("`{n}`")).collect(), why)
+            }
+        };
+        if fillets.is_empty() {
+            return;
         }
+        let shown = fillets.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+        let more = if fillets.len() > 5 { format!(" and {} more", fillets.len() - 5) } else { String::new() };
+        doc.load_warnings.push(format!(
+            "{shown}{more}: the radius is reduced to fit, and the round it was saved with is not known ({why}), so it is the largest that fits now, which can be larger than it was"
+        ));
     }
 
     /// The model cache's manifest and how it stands, noting its fitted rounds when another
