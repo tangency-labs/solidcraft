@@ -1671,27 +1671,21 @@ mod imp {
         Ok(out)
     }
 
-    /// [`swept`] turning with `route`, made whole where the profile reaches past the centre of a
-    /// bend ([`bends_reached`]): there the route is swept in parts and the parts joined. Each
-    /// stretch between such bends is swept as one; at each such bend the profile is cut along the
-    /// bend's axis and each side turned about the axis on its own, which SMLib takes, the
-    /// sides wrapping round the axis from opposite ends. A side touches the axis only along a
-    /// line, so the sides join the stretch before them first (whose end is the whole profile),
-    /// then the stretches join one another. The sweep along a closed path whose sides meet comes
-    /// out filled. Moved only (`translate`), the profile never turns about a bend.
-    fn swept_run(plane: &Plane, pieces: &[Piece], route: &[crate::PathSeg], translate: bool) -> Result<(Brep, [Affine; 3])> {
+    /// [`swept_run`] with the bends the profile's side only touches the centre of taken as arcs too,
+    /// where the route gives them as circular splines; the route as given when that does not build.
+    fn swept_reached(plane: &Plane, pieces: &[Piece], route: &[crate::PathSeg], translate: bool) -> Result<(Brep, [Affine; 3])> {
         // Keep the original spline pieces unless the profile reaches a circular
         // bend's axis. Recognising every path changes seams and saved face names.
         let circular: Vec<_> = route.iter().map(|s| crate::point_path::circular_bend(s).unwrap_or(*s)).collect();
         let touches = if translate { Vec::new() } else { bends_reached(plane, pieces, &circular, AxisReach::Touch) };
         if touches.iter().any(|r| *r) {
-            match swept_classified(plane, pieces, &circular, translate) {
+            match swept_run(plane, pieces, &circular, translate) {
                 Err(KernelError::Stopped(reason)) => return Err(KernelError::Stopped(reason)),
                 Err(_) => {} // Every route main could build still gets its original attempt.
                 result => return result,
             }
         }
-        swept_classified(plane, pieces, route, translate)
+        swept_run(plane, pieces, route, translate)
     }
 
     /// A long offset away from the axis must not select the recognised circle, even
@@ -1723,8 +1717,8 @@ mod imp {
             route.extend_from_slice(&bend);
             let circular: Vec<_> = route.iter().map(|s| crate::point_path::circular_bend(s).unwrap_or(*s)).collect();
             assert!(!bends_reached(&plane, &pieces, &circular, AxisReach::Touch).iter().any(|r| *r));
-            let (main, _) = swept_classified(&plane, &pieces, &route, false).unwrap();
-            let (now, _) = swept_run(&plane, &pieces, &route, false).unwrap();
+            let (main, _) = swept_run(&plane, &pieces, &route, false).unwrap();
+            let (now, _) = swept_reached(&plane, &pieces, &route, false).unwrap();
             assert_eq!(main.counts().unwrap(), now.counts().unwrap());
             let volume = main.volume(1e-9).unwrap();
             assert!((now.volume(1e-9).unwrap() - volume).abs() < 1e-7);
@@ -1734,8 +1728,15 @@ mod imp {
         }
     }
 
-    /// Main's construction on the supplied route, including its strict axis-crossing test.
-    fn swept_classified(plane: &Plane, pieces: &[Piece], route: &[crate::PathSeg], translate: bool) -> Result<(Brep, [Affine; 3])> {
+    /// [`swept`] turning with `route`, made whole where the profile reaches past the centre of a
+    /// bend ([`bends_reached`]): there the route is swept in parts and the parts joined. Each
+    /// stretch between such bends is swept as one; at each such bend the profile is cut along the
+    /// bend's axis and each side turned about the axis on its own, which SMLib takes, the
+    /// sides wrapping round the axis from opposite ends. A side touches the axis only along a
+    /// line, so the sides join the stretch before them first (whose end is the whole profile),
+    /// then the stretches join one another. The sweep along a closed path whose sides meet comes
+    /// out filled. Moved only (`translate`), the profile never turns about a bend.
+    fn swept_run(plane: &Plane, pieces: &[Piece], route: &[crate::PathSeg], translate: bool) -> Result<(Brep, [Affine; 3])> {
         let reached = if translate { Vec::new() } else { bends_reached(plane, pieces, route, AxisReach::Cross) };
         if !reached.iter().any(|r| *r) {
             return swept(plane, pieces, route, translate);
@@ -1813,7 +1814,7 @@ mod imp {
         Ok((brep, [IDENTITY, middle, total]))
     }
 
-    /// [`swept_run`] of a route that may end back to back on its own start: a route that comes
+    /// [`swept_reached`] of a route that may end back to back on its own start: a route that comes
     /// back onto the plane it left, heading the way it set out, less than the profile's width
     /// from where it started. Swept in one piece its two caps lie in one plane, facing opposite
     /// ways, and over the area they share the solid goes on through both: two faces that bound
@@ -1835,7 +1836,7 @@ mod imp {
         };
         let (head, tail) = route.split_at_checked(route.len() / 2).unwrap_or((route, &[]));
         if translate || closed || head.is_empty() || tail.is_empty() {
-            return swept_run(plane, pieces, route, translate);
+            return swept_reached(plane, pieces, route, translate);
         }
         let section: Vec<Seg2> = pieces.iter().map(|x| x.seg).collect();
         let apart = |to_end: &Affine| {
@@ -1844,10 +1845,10 @@ mod imp {
                 .map_err(|e| KernelError::Failed(format!("sweep: {e}")))
         };
         match carried_along(route, route.iter().map(seg_len).sum()) {
-            Some(to_end) if apart(&to_end)? => return swept_run(plane, pieces, route, translate),
+            Some(to_end) if apart(&to_end)? => return swept_reached(plane, pieces, route, translate),
             Some(_) => {}
             None => {
-                let whole = swept_run(plane, pieces, route, translate)?;
+                let whole = swept_reached(plane, pieces, route, translate)?;
                 let [_, _, to_end] = whole.1;
                 if apart(&to_end)? {
                     return Ok(whole);
@@ -1940,7 +1941,7 @@ mod imp {
                     route.push(crate::PathSeg::Line { a: b1, b: b1 + t1 * post });
                 }
                 let from = moved_plane(&pose, t0 * -pre);
-                let (mut piece, [_, middle, last_affine]) = swept_run(&from, pieces, &route, false)?;
+                let (mut piece, [_, middle, last_affine]) = swept_reached(&from, pieces, &route, false)?;
                 let exit_pose = moved_plane(&placed(&from, &last_affine), t1 * -post);
                 // Each wall is known by its piece's middle half way along the stretch of the run
                 // that point keeps between the mitres: a point standing `s` ahead of the path
