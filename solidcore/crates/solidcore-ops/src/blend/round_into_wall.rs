@@ -136,7 +136,7 @@ pub(super) fn blend_into_walls(
             let edge_order = copied_order
                 .as_ref()
                 .map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
-            let mut picked = Vec::with_capacity(edges.len());
+            let mut picked = Vec::new();
             for &i in edges {
                 match edge_order.get(i) {
                     Some(&e) if b.edge_list().contains(&e) => picked.push(e),
@@ -158,7 +158,7 @@ pub(super) fn blend_into_walls(
             if leaning_only && !columns.iter().any(WallColumn::leans) {
                 return Ok(Ok(None));
             }
-            let mut mids = Vec::with_capacity(picked.len());
+            let mut mids = Vec::new();
             for &e in &picked {
                 match edge_point(k, b, e)? {
                     Some(p) => mids.push(p),
