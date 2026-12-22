@@ -413,9 +413,11 @@ fn union_pair(
 ) -> KernelResult<Done> {
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
+    let witnesses = Witnesses::of(k, &a, &b, BooleanOp::Union, expect)?;
     let mut r = sm::boolean_union(k, a, b)?;
     after_boolean(k, &mut r)?;
-    finished(k, r, expect, contract)
+    let done = finished(k, r, expect, contract)?;
+    refuse_missed(k, done, &witnesses)
 }
 
 fn union_pair_constrained(
@@ -427,9 +429,20 @@ fn union_pair_constrained(
 ) -> KernelResult<Done> {
     sized_tolerances(k, &mut a, &mut b)?;
     matched_tolerances(k, &mut a, &mut b)?;
+    let witnesses = Witnesses::of(k, &a, &b, BooleanOp::Union, expect)?;
     let mut r = sm::boolean_union_constrained(k, a, b)?;
     after_boolean(k, &mut r)?;
-    finished(k, r, expect, contract)
+    let done = finished(k, r, expect, contract)?;
+    refuse_missed(k, done, &witnesses)
+}
+
+/// `done`, refused where [`Witnesses::missed`] shows its body wrong.
+fn refuse_missed(k: &Kernel, done: Done, witnesses: &Witnesses) -> KernelResult<Done> {
+    let missed = match &done {
+        Done::Body(b, _) => witnesses.missed(k, b)?,
+        Done::Empty | Done::Refused(_) => None,
+    };
+    Ok(missed.map_or(done, Done::Refused))
 }
 
 /// Intersect copies of two bodies under [`Contract::Closed`]. For a failed radial search at a
@@ -546,7 +559,10 @@ fn finish_or_refute_empty(
     };
     after_boolean(k, &mut r)?;
     match finish_under_or_keep(k, r, expect.touching(), contract)? {
-        Ok((b, outward)) => Ok(Done::Body(Box::new(b), outward)),
+        Ok((b, outward)) => Ok(match witnesses.missed(k, &b)? {
+            Some(missed) => Done::Refused(missed),
+            None => Done::Body(Box::new(b), outward),
+        }),
         Err((Error::Empty, _)) => {
             let done = witnesses.refute(k);
             if let (Done::Refused(Error::EmptyRefuted { .. }), Some(crossing)) =
@@ -627,18 +643,125 @@ fn probe_not_solid_operands(
 /// operand, which the boolean consumes, and the side of it (material or void) on which a
 /// vertex proves the result is not empty.
 struct WitnessCheck {
+    /// The face, edge and vertex counts of the operand `points` come from.
+    counts: [usize; 3],
     points: Vec<([f64; 3], f64)>,
     against: Brep,
     material: bool,
 }
 
-/// The witness checks held across a boolean so an empty answer can be verified.
-struct Witnesses(Vec<WitnessCheck>);
+/// What a union keeps of an operand, to know a result that is that operand unchanged: its face,
+/// edge and vertex counts and its vertices, in order of x.
+struct Shape {
+    counts: [usize; 3],
+    points: Vec<([f64; 3], f64)>,
+}
+
+impl Shape {
+    fn of(k: &Kernel, b: &Brep) -> KernelResult<Self> {
+        Ok(Self::new(counts(b), vertices(k, b)?))
+    }
+
+    fn new(counts: [usize; 3], mut points: Vec<([f64; 3], f64)>) -> Self {
+        points.sort_by(|a, b| a.0[0].total_cmp(&b.0[0]));
+        Self { counts, points }
+    }
+
+    /// Whether `p`, of zone tolerance `tol`, is at one of these vertices. `reach` is at least
+    /// every tolerance here.
+    fn has(&self, p: [f64; 3], tol: f64, reach: f64) -> bool {
+        let reach = reach.max(tol);
+        let from = self.points.partition_point(|q| q.0[0] < p[0] - reach);
+        self.points
+            .iter()
+            .skip(from)
+            .take_while(|q| q.0[0] <= p[0] + reach)
+            .any(|&(q, t)| {
+                let near = tol.max(t);
+                p.iter().zip(q).all(|(a, b)| (a - b).abs() <= near)
+            })
+    }
+
+    fn reach(&self) -> f64 {
+        self.points.iter().fold(0.0, |m, q| m.max(q.1))
+    }
+
+    /// Whether `other` has these counts and each of its vertices is one of these.
+    fn is(&self, other: &Shape) -> bool {
+        let reach = self.reach();
+        self.counts == other.counts && other.points.iter().all(|&(p, t)| self.has(p, t, reach))
+    }
+
+    /// The `points` at none of these vertices: those that can lie off a body with them.
+    fn without(&self, points: &[([f64; 3], f64)]) -> Vec<([f64; 3], f64)> {
+        let reach = self.reach();
+        points
+            .iter()
+            .filter(|&&(p, t)| !self.has(p, t, reach))
+            .copied()
+            .collect()
+    }
+}
+
+/// The most vertices [`first_outside`] classifies, spread evenly over those given: a result that
+/// rightly is one operand (the other inside it) costs no more on a large body.
+const MOST_WITNESSES: usize = 64;
+
+/// The first of `points` that lies in the void of `b`. A point the kernel cannot place, or
+/// places on the boundary, proves nothing.
+fn first_outside(k: &Kernel, b: &Brep, points: &[([f64; 3], f64)]) -> Option<[f64; 3]> {
+    if points.is_empty() {
+        return None;
+    }
+    let sample: Vec<_> = points
+        .iter()
+        .step_by(points.len().div_ceil(MOST_WITNESSES).max(1))
+        .copied()
+        .collect();
+    let located = locate_points_with_tolerances(k, b, &sample);
+    sample
+        .iter()
+        .zip(located)
+        .find(|(_, l)| {
+            matches!(
+                l,
+                Ok(Located::InRegion {
+                    material: Some(false),
+                    ..
+                })
+            )
+        })
+        .map(|(&(at, _), _)| at)
+}
+
+/// The vertex that shows a union's `result` wrong where it is one of `operands` unchanged: the
+/// union holds every operand, so none of their vertices lies in its void.
+fn union_missed(k: &Kernel, result: &Brep, operands: &[Shape]) -> KernelResult<Option<[f64; 3]>> {
+    let now = counts(result);
+    if !operands.iter().any(|o| o.counts == now) {
+        return Ok(None);
+    }
+    let result_shape = Shape::of(k, result)?;
+    let Some(kept) = operands.iter().position(|o| o.is(&result_shape)) else {
+        return Ok(None);
+    };
+    let others: Vec<_> = operands
+        .iter()
+        .enumerate()
+        .filter(|&(i, _)| i != kept)
+        .flat_map(|(_, o)| result_shape.without(&o.points))
+        .collect();
+    Ok(first_outside(k, result, &others))
+}
+
+/// The witness checks held across a boolean so an empty answer, or one that is an operand
+/// unchanged, can be verified; the second list is a union's operands.
+struct Witnesses(Vec<WitnessCheck>, Vec<Shape>);
 
 impl Witnesses {
     fn of(k: &Kernel, a: &Brep, b: &Brep, op: BooleanOp, expect: Expect) -> KernelResult<Self> {
         if !expect.solid() {
-            return Ok(Self(Vec::new()));
+            return Ok(Self(Vec::new(), Vec::new()));
         }
         let pairs: &[(&Brep, &Brep, bool)] = match op {
             BooleanOp::Union => &[],
@@ -648,12 +771,47 @@ impl Witnesses {
         let mut held = Vec::new();
         for &(from, against, material) in pairs {
             held.push(WitnessCheck {
+                counts: counts(from),
                 points: vertices(k, from)?,
                 against: against.clone_for_trial_keeping_definitions()?,
                 material,
             });
         }
-        Ok(Self(held))
+        let shapes = if op == BooleanOp::Union {
+            vec![Shape::of(k, a)?, Shape::of(k, b)?]
+        } else {
+            Vec::new()
+        };
+        Ok(Self(held, shapes))
+    }
+
+    /// [`Error::MissedIntersection`] where `result` is an operand unchanged and a vertex shows
+    /// that it cannot be: a union holds both operands, and an intersection lies in both. A
+    /// difference is not checked here.
+    fn missed(&self, k: &Kernel, result: &Brep) -> KernelResult<Option<Error>> {
+        if let Some(at) = union_missed(k, result, &self.1)? {
+            return Ok(Some(Error::MissedIntersection { at }));
+        }
+        let now = counts(result);
+        for (i, check) in self.0.iter().enumerate() {
+            // an intersection's checks hold each operand's vertices and the other operand
+            if !check.material || check.counts != now {
+                continue;
+            }
+            let Some((_, other)) = self.0.iter().enumerate().find(|&(j, _)| j != i) else {
+                continue;
+            };
+            let result_shape = Shape::of(k, result)?;
+            if !Shape::new(check.counts, check.points.clone()).is(&result_shape) {
+                continue;
+            }
+            // the result's vertices must be in the other operand too
+            let theirs = Shape::new(other.counts, other.points.clone());
+            if let Some(at) = first_outside(k, &check.against, &theirs.without(&check.points)) {
+                return Ok(Some(Error::MissedIntersection { at }));
+            }
+        }
+        Ok(None)
     }
 
     fn refute(self, k: &Kernel) -> Done {
@@ -729,6 +887,13 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
         let expect = expect_of(k, &mut held, contract)?;
         let breps: Vec<Brep> = held.into_iter().map(|(b, _)| b).collect();
         let booleans = AtomicBool::new(false);
+        let mut shapes = Vec::new();
+        if expect.solid() && breps.len() > 1 {
+            for b in &breps {
+                shapes.push(Shape::of(k, b)?);
+            }
+        }
+        let witnesses = Witnesses(Vec::new(), shapes);
         match sm::union_all_breps_with(k, breps, |kernel, pairs| {
             crate::session::run_parallel(kernel, pairs, |wk, (a, b)| {
                 union_step(wk, a, b, &booleans)
@@ -745,7 +910,8 @@ pub fn union_all_with(bodies: Vec<Body>, contract: Contract) -> Result<Body> {
                         return Ok(Done::Refused(Error::NotSolidBecause(test)));
                     }
                 }
-                finished(k, r, expect, contract)
+                let done = finished(k, r, expect, contract)?;
+                refuse_missed(k, done, &witnesses)
             }
             None => Ok(Done::Empty),
         }
@@ -1064,6 +1230,40 @@ mod tests {
                 at,
             })
         );
+    }
+
+    /// solidcraft#37090: a union or intersection that hands back an operand is refused when a
+    /// vertex shows it cannot be that operand, and only then. The results are built by hand,
+    /// as a boolean that missed the intersection would give them.
+    #[test]
+    fn an_operand_handed_back_is_refused_only_where_a_vertex_shows_it_wrong() {
+        all_fixes();
+        let cube = |corner: [f64; 3], size: f64| make_box(corner, [size; 3]).unwrap();
+        // (second box, union may be the first, intersection may be the first)
+        let cases = [
+            // overlapping: neither
+            (cube([1.0, 1.0, 1.0], 2.0), false, false),
+            // equal: both
+            (cube([0.0, 0.0, 0.0], 2.0), true, true),
+            // inside, flush with three faces: the union is the first
+            (cube([0.0, 0.0, 0.0], 1.0), true, false),
+            // around the first: the intersection is the first
+            (cube([-1.0, -1.0, -1.0], 4.0), false, true),
+        ];
+        for (n, (second, union, intersect)) in cases.into_iter().enumerate() {
+            let first = cube([0.0, 0.0, 0.0], 2.0);
+            let got = session::run("handed_back", |k| {
+                let a = first.lock();
+                let b = second.lock();
+                let u = Witnesses::of(k, &a, &b, BooleanOp::Union, Expect::SOLID)?;
+                let i = Witnesses::of(k, &a, &b, BooleanOp::Intersect, Expect::SOLID)?;
+                let got = (u.missed(k, &a)?.is_none(), i.missed(k, &a)?.is_none());
+                Ok(Some(got == (union, intersect)))
+            })
+            .unwrap()
+            .unwrap();
+            assert!(got, "case {n}");
+        }
     }
 
     #[test]

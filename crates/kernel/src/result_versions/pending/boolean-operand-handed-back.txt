@@ -1,0 +1,1 @@
+boolean: a union or intersection that would give one solid back unchanged, where its vertices show that is wrong, is refused (#37090)

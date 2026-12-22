@@ -73,6 +73,13 @@ pub enum Error {
         /// The operand's vertex the result must hold.
         at: [f64; 3],
     },
+    /// A union or intersection of solids that gave one operand unchanged, refuted by the vertex
+    /// `at` of an operand, which lies outside a solid that must hold it: an intersection of the
+    /// operands was missed.
+    MissedIntersection {
+        /// The operand's vertex that shows it.
+        at: [f64; 3],
+    },
     /// The kernel reported success, but a solid input gave a result that is not a closed solid.
     NotSolid,
     /// A body that is not a closed solid facing out, and the test it fails (the kernel's
@@ -734,6 +741,7 @@ impl Error {
             Error::Mesh(..) => "Mesh",
             Error::Empty => "Empty",
             Error::EmptyRefuted { .. } => "EmptyRefuted",
+            Error::MissedIntersection { .. } => "MissedIntersection",
             Error::NotSolid => "NotSolid",
             Error::NotSolidBecause(..) => "NotSolidBecause",
             // the same refusal as `NoRoom`, sized: its code stays the one a shell gave before
@@ -859,6 +867,7 @@ impl Error {
             // a missed intersection, a caught panic, and a failure the kernel marks as its own
             // fault whatever its kind
             Error::EmptyRefuted { .. }
+            | Error::MissedIntersection { .. }
             | Error::ResultBoundsNoMaterial
             | Error::Internal(..)
             | Error::Invariant { defect: true, .. } => Some(Remedy::Report),
@@ -1859,6 +1868,10 @@ impl std::fmt::Display for Error {
             Error::EmptyRefuted { at: [x, y, z] } => write!(
                 f,
                 "the result is empty, but the operand's vertex ({x}, {y}, {z}) lies where it must have material: an intersection was missed"
+            ),
+            Error::MissedIntersection { at: [x, y, z] } => write!(
+                f,
+                "the result is one of the bodies unchanged, but the vertex ({x}, {y}, {z}) shows that is wrong: an intersection was missed"
             ),
             Error::NotSolid => write!(f, "the result is not a closed solid"),
             Error::NotSolidBecause(test) => {
@@ -3228,6 +3241,7 @@ mod remedy_tests {
             (Error::Empty, None),
             // an intersection was missed: the kernel's fault
             (Error::EmptyRefuted { at: p }, REPORT),
+            (Error::MissedIntersection { at: p }, REPORT),
             (Error::NotSolid, None),
             (Error::NotSolidBecause(SolidTest::NotManifold), None),
             // a blend's "larger than its faces allow" and a bead's "no leg builds" alike

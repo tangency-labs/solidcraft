@@ -10883,3 +10883,39 @@ fn a_shelled_half_sphere_saved_by_0_67_1_rebuilds_cleanly() {
     assert!((vols[0] - want_hollow).abs() < 1e-6 * want_hollow, "hollow: {} vs {want_hollow}", vols[0]);
     assert!((vols[1] - want_solid).abs() < 1e-6 * want_solid, "solid: {} vs {want_solid}", vols[1]);
 }
+
+/// solidcraft#37090: a 10 mm cube chamfered `c` on the bottom edge x = z = 0, one copy with its
+/// upright edge x = y = 0 rounded by `r` and one with its bottom edge y = z = 0 rounded, with
+/// `c` just under `2 r`. The kernel missed where the rounds cross, and union and intersect gave
+/// the first body back. Each operation now gives the right volume or says it missed.
+///
+/// The chamfer removes `10 c^2 / 2`. A round's cross-section cut is the square corner less the
+/// quarter disc, area `a = r^2 (1 - pi/4)`, with first moment `m = r^3 (5/6 - pi/4)` about that
+/// corner's side. Along the edge it runs from the chamfer plane to the far face, `10 - c + x`, so
+/// it removes `(10 - c) a + m`. The two cuts share less than 1e-9 mm^3 (the crossing sliver), so
+/// intersect = chamfered cube - 2 cuts, subtract = 1 cut, and union = chamfered cube.
+#[test]
+fn rounds_crossing_beside_a_chamfer_give_the_right_body_or_say_so() {
+    let pi = std::f64::consts::PI;
+    for (r, c) in [(2.0, 3.9999), (1.0, 1.9999)] {
+        let chamfered = 1000.0 - 10.0 * c * c / 2.0;
+        let cut = (10.0 - c) * r * r * (1.0 - pi / 4.0) + r * r * r * (5.0 / 6.0 - pi / 4.0);
+        for (operation, want) in [("intersect", chamfered - 2.0 * cut), ("join", chamfered), ("cut", cut)] {
+            let mut s = Session::default();
+            let mid = c + (10.0 - c) / 2.0;
+            for (name, edge) in [("A", [0.0, 0.0, mid]), ("B", [mid, 0.0, 0.0])] {
+                run(&mut s, "solid.box", json!({"length":10,"width":10,"height":10,"operation":"new","body_name":name}));
+                run(&mut s, "solid.chamfer", json!({"body":name,"edges":[[0,5,0]],"distance":c}));
+                run(&mut s, "solid.fillet", json!({"body":name,"edges":[edge],"radius":r}));
+            }
+            match s.execute("solid.combine", &json!({"target":"A","tools":["B"],"operation":operation})) {
+                Ok(_) => {
+                    let body = s.model.state().body("A").unwrap().body.clone();
+                    let got = solidcraft_kernel::measure(&body).unwrap().volume;
+                    assert!((got - want).abs() < 1e-5, "r={r} c={c} {operation}: {got} != {want}");
+                }
+                Err(e) => assert!(e.to_string().contains("intersection was missed"), "r={r} c={c} {operation}: {e}"),
+            }
+        }
+    }
+}
