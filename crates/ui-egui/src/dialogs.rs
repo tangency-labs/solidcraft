@@ -10007,6 +10007,51 @@ const KEPT_MARGINS: &str = "kept_margins";
 /// An edited fillet's own radius per edge, as `for_feature` keeps it in the dialog.
 const KEPT_EDGE_RADII: &str = "kept_edge_radii";
 
+/// An edited Variable or Spline fillet's saved start when it is at neither end of the first edge
+/// (the command takes a point near any end), as `for_feature` keeps it in the dialog: where the
+/// body is shown, with the picks it belongs to (#34073).
+const KEPT_START: &str = "kept_start";
+
+/// The picks a kept start belongs to, as `for_feature` filled them.
+fn kept_start_picks(picks: &[Sel]) -> Value {
+    let key = picks.iter().filter_map(|x| match x {
+        Sel::Edge { body, index, .. } => Some(json!(["edge", body, index])),
+        Sel::Face { body, index, .. } => Some(json!(["face", body, index])),
+        _ => None,
+    });
+    Value::Array(key.collect())
+}
+
+/// An edited fillet's saved start, sent back unchanged while Swap Ends is off and the picks are the
+/// ones it was saved with; `None` once either is changed (the start is then an end of the first
+/// edge, as for a new fillet) (#34073).
+pub(crate) fn kept_start(d: &Dialog) -> Option<Vec3> {
+    let kept = d.extra.get(KEPT_START)?;
+    if d.extra.get("swap_ends").and_then(Value::as_bool).unwrap_or(false) || kept.get("picks")? != &kept_start_picks(&d.picked_edges) {
+        return None;
+    }
+    let p = kept.get("start")?.as_array()?;
+    Some(Vec3::new(p.first()?.as_f64()?, p.get(1)?.as_f64()?, p.get(2)?.as_f64()?))
+}
+
+/// The ends of the edge a Variable or Spline fillet starts on: the first picked edge, or with
+/// faces alone the first edge the first face rounds (#34073).
+fn first_edge_ends(st: &solidcraft_engine::doc::ModelState, picks: &[Sel]) -> Option<(Vec3, Vec3)> {
+    let ends_of = |body: &str, index: usize| st.body(body).and_then(|b| b.mesh().edges.get(index).and_then(|e| Some((*e.first()?, *e.last()?))));
+    picks
+        .iter()
+        .find_map(|x| match x {
+            Sel::Edge { body, index, .. } => ends_of(body, *index),
+            _ => None,
+        })
+        .or_else(|| {
+            picks.iter().find_map(|x| match x {
+                Sel::Face { body, index, .. } => st.body(body).and_then(|b| face_round_edges(b, *index).into_iter().find_map(|e| ends_of(body, e))),
+                _ => None,
+            })
+        })
+}
+
 /// The `edge_radii` an edited fillet keeps with the picked `edges`: each edge its own, a newly
 /// picked one the window's radius. `None` once the Radius field is changed (one radius for all),
 /// with another type or smooth corners, or with Tangent Chain.
@@ -11366,26 +11411,12 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 }
                 if matches!(style, Some("variable" | "spline")) {
                     // The start radius goes at one end of the first edge (Swap Ends: the other).
-                    // With faces alone picked, the first edge the first face rounds (#34073).
-                    let ends_of = |body: &str, index: usize| {
-                        st.body(body).and_then(|b| b.mesh().edges.get(index).and_then(|e| Some((*e.first()?, *e.last()?))))
-                    };
-                    let ends = sels(d, 0)
-                        .iter()
-                        .find_map(|x| match x {
-                            Sel::Edge { body, index, .. } => ends_of(body, *index),
-                            _ => None,
-                        })
-                        .or_else(|| {
-                            sels(d, 0).iter().find_map(|x| match x {
-                                Sel::Face { body, index, .. } => {
-                                    st.body(body).and_then(|b| face_round_edges(b, *index).into_iter().find_map(|e| ends_of(body, e)))
-                                }
-                                _ => None,
-                            })
-                        });
+                    // With faces alone picked, the first edge the first face rounds (#34073). An
+                    // edited one's saved start elsewhere stays until Swap Ends or the picks change.
                     let swap = d.extra.get("swap_ends").and_then(Value::as_bool).unwrap_or(false);
-                    if let Some((a, b)) = ends {
+                    if let Some(kept) = kept_start(d) {
+                        p["start"] = pt(kept);
+                    } else if let Some((a, b)) = first_edge_ends(&st, sels(d, 0)) {
                         p["start"] = pt(if swap { b } else { a });
                     }
                     let mids = mid_points(&d.extra);
@@ -12785,7 +12816,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             if matches!(d.kind, Kind::Fillet { chamfer: true, .. }) && k == "corner" {
                 continue;
             }
-            if matches!(d.kind, Kind::Fillet { .. }) && k == KEPT_EDGE_RADII {
+            if matches!(d.kind, Kind::Fillet { .. }) && (k == KEPT_EDGE_RADII || k == KEPT_START) {
                 continue;
             }
             if k == KEPT_MARGINS {
@@ -14734,7 +14765,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                             *flip = *swapped;
                         }
                     }
-                    FilletStyle::Variable { start, .. } | FilletStyle::Spline { start, .. } => {
+                    FilletStyle::Variable { .. } | FilletStyle::Spline { .. } => {
                         match style {
                             FilletStyle::Variable { radius2, mid, smooth, .. } => {
                                 d.extra.insert("type".into(), json!("variable"));
@@ -14749,15 +14780,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                             }
                             FilletStyle::Constant | FilletStyle::Chord | FilletStyle::Curvature | FilletStyle::TwoDistance { .. } => {}
                         }
-                        // The start was the first edge's last point: ends swapped.
-                        let first_end = edges.first().and_then(|p| edge_pick(0, p.0)).and_then(|x| match x {
-                            Sel::Edge { body, index, .. } => crate::open_meshing::session_world(s)
-                                .body(&body)
-                                .and_then(|b| b.mesh().edges.get(index).and_then(|e| e.last().copied())),
-                            _ => None,
-                        });
-                        let swapped = first_end.is_some_and(|e| e.dist(start.0) < 1e-6);
-                        d.extra.insert("swap_ends".into(), json!(swapped));
+                        // Swap Ends and the start are filled in below, once the faces are picked.
                     }
                 }
             }
@@ -14828,20 +14851,24 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     }
                 }
             }
-            // Faces alone: the start was at an end of the first edge the first face rounds, as
-            // the dialog sends it, and at its last point with the ends swapped (#34073). Without
-            // this, OK on an unchanged edit would move a swapped start to the other end.
-            let first_face_end = sels(&d, 0).iter().find_map(|x| match x {
-                Sel::Face { body, index, .. } => crate::open_meshing::session_world(s)
-                    .body(body)
-                    .and_then(|b| face_round_edges(b, *index).into_iter().find_map(|e| b.mesh().edges.get(e).and_then(|p| p.last().copied()))),
-                _ => None,
-            });
-            if let FeatureKind::Fillet { style: FilletStyle::Variable { start, .. } | FilletStyle::Spline { start, .. }, .. } = &f.kind
-                && edges.is_empty()
-                && let Some(last) = first_face_end
-            {
-                d.extra.insert("swap_ends".into(), json!(last.dist(start.0) < 1e-6));
+            // Variable and Spline: the start was at an end of the first edge (with faces alone, the
+            // first edge the first face rounds), at its last point with the ends swapped. The saved
+            // start is in the body's own frame and the edge where the body is shown, so it is
+            // placed first (a moved part). A start at neither end (a command's, near a corner) is
+            // kept and sent back unchanged until Swap Ends or the picks change (#34073).
+            if let FeatureKind::Fillet { style: FilletStyle::Variable { start, .. } | FilletStyle::Spline { start, .. }, .. } = &f.kind {
+                let frames = stored_frames(s);
+                let shown_on = d.picked_edges.iter().find_map(|e| match e {
+                    Sel::Edge { body, .. } | Sel::Face { body, .. } => Some(body.clone()),
+                    _ => None,
+                });
+                let shown = shown_on.as_deref().map_or(start.0, |b| stored_on(&frames, b, start.0));
+                let ends = first_edge_ends(&crate::open_meshing::session_world(s), sels(&d, 0));
+                let swapped = ends.is_some_and(|(_, last)| last.dist(shown) < 1e-6);
+                d.extra.insert("swap_ends".into(), json!(swapped));
+                if !swapped && ends.is_none_or(|(first, _)| first.dist(shown) >= 1e-6) {
+                    d.extra.insert(KEPT_START.into(), json!({"start": pt3(shown), "picks": kept_start_picks(&d.picked_edges)}));
+                }
             }
             d.chain_applied = false;
             d
