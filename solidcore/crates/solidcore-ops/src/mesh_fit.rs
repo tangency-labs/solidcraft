@@ -336,7 +336,8 @@ mod tests {
     /// #36058 review: under the size limit, the repair's work limit is not only the holes': it is
     /// shared by splitting edges, pairing the triangles of crowded edges, filling holes and turning
     /// closed shells by their nesting, so the refusal names the work and the four stages, never
-    /// only the holes. 25,000 closed
+    /// only the holes; and, since the repair ends a failed memory reservation the same way, it
+    /// names the memory and the advice to free some too. 25,000 closed
     /// tetrahedra share one edge, each with one triangle running along it each way and no other
     /// defect, so pairing that edge weighs 25,000 x 25,000 pairs, past the limit, before any hole
     /// is looked at (there is none).
@@ -361,6 +362,8 @@ mod tests {
             "needs more repair work than the repair's limit allows",
             "to sort out edges that more than two triangles share",
             "to turn each closed shell by the shells it lies inside",
+            "or more memory than the repair could get",
+            "or free some memory",
         ] {
             assert!(refused.contains(words), "{refused}");
         }
