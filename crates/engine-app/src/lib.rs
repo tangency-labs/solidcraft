@@ -32,8 +32,8 @@ mod install_at_load {
     extern "C" fn install_at_load() {
         super::install();
         // Outside its own unit tests the engine keeps reused imports in the user's data folder. A
-        // test's go to a temporary one, unless whoever started the binary named a folder.
-        if std::env::var_os("SOLIDCRAFT_IMPORT_CACHE_DIR").is_none() {
+        // test's go to a temporary one, unless whoever started the binary named a folder (an empty name is none).
+        if std::env::var_os("SOLIDCRAFT_IMPORT_CACHE_DIR").filter(|d| !d.is_empty()).is_none() {
             solidcraft_engine::use_import_cache_dir(std::env::temp_dir().join(format!("solidcraft-test-imports-{}", std::process::id())));
         }
     }
