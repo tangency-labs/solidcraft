@@ -194,6 +194,7 @@ pub mod save;
 pub mod save_mesh;
 pub mod scan_align;
 pub mod section;
+pub mod section_curves;
 pub mod select;
 pub mod selection;
 pub mod settings;

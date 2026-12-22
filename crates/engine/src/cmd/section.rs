@@ -375,9 +375,25 @@ fn reply(s: &Session, made: Value) -> Value {
     json!({"section": made, "planes": planes, "folder": s.section_folder})
 }
 
+/// A construction plane (name or id) as it stands in the world, with its own x and y axes.
+pub(super) fn construction_plane(s: &Session, v: &Value, cmd: &str) -> Result<Plane> {
+    let r = super::features::plane_param(s, Some(v), cmd)?;
+    let solidcraft_doc::PlaneRef::Construction { feature, .. } = &r else { return Err(bad(cmd, "`plane` must be a plane")) };
+    let st = s.world_state()?;
+    let c = st
+        .construct
+        .iter()
+        .find(|c| c.feature == feature.0)
+        .ok_or_else(|| bad(cmd, format!("construction plane `{feature}` is not built (rolled back, suppressed or failed)")))?;
+    let solidcraft_doc::construct::ConstructGeom::Plane(pl) = &c.geom else {
+        return Err(bad(cmd, format!("construction plane `{}` is not built (rolled back, suppressed or failed)", c.name)));
+    };
+    Ok(*pl)
+}
+
 /// The `plane` parameter: a point on it, its unit normal and, for a named plane, the world axis
 /// along its normal.
-fn plane(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<usize>)> {
+pub(super) fn plane(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<usize>)> {
     Ok(match p.get("plane") {
         Some(Value::String(n)) if Plane::named(n.trim()).is_some() => {
             // Apply the same ambiguity check as modelling commands before treating a name as an origin alias.
@@ -390,17 +406,7 @@ fn plane(s: &Session, p: &Value, cmd: &str) -> Result<(Vec3, Vec3, Option<usize>
         // A construction plane (name or id): where it stands in the world, its component placed,
         // as the viewport draws it. The cut and the reply are in the world.
         Some(v @ (Value::String(_) | Value::Number(_))) => {
-            let r = super::features::plane_param(s, Some(v), cmd)?;
-            let solidcraft_doc::PlaneRef::Construction { feature, .. } = &r else { return Err(bad(cmd, "`plane` must be a plane")) };
-            let st = s.world_state()?;
-            let c = st
-                .construct
-                .iter()
-                .find(|c| c.feature == feature.0)
-                .ok_or_else(|| bad(cmd, format!("construction plane `{feature}` is not built (rolled back, suppressed or failed)")))?;
-            let solidcraft_doc::construct::ConstructGeom::Plane(pl) = &c.geom else {
-                return Err(bad(cmd, format!("construction plane `{}` is not built (rolled back, suppressed or failed)", c.name)));
-            };
+            let pl = construction_plane(s, v, cmd)?;
             (pl.origin, pl.normal(), None)
         }
         Some(o @ Value::Object(_)) => {

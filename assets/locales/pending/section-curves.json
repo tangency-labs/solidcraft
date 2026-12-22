@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.inspect_section_curves": "Section Curves"
+  },
+  "ar": {
+    "cmd.inspect_section_curves": "منحنيات المقطع"
+  },
+  "de": {
+    "cmd.inspect_section_curves": "Schnittkurven"
+  },
+  "fr": {
+    "cmd.inspect_section_curves": "Courbes de section"
+  },
+  "he": {
+    "cmd.inspect_section_curves": "עקומות חתך"
+  },
+  "ja": {
+    "cmd.inspect_section_curves": "断面曲線"
+  },
+  "vi": {
+    "cmd.inspect_section_curves": "Đường cong mặt cắt"
+  },
+  "zh": {
+    "cmd.inspect_section_curves": "截面曲线"
+  }
+}
