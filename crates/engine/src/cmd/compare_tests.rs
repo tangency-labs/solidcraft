@@ -626,14 +626,16 @@ fn a_cube_moved_a_hair_differs_at_its_edges_and_corners() {
 /// The two boxes' faces are all read, at 0.5 mm: each face a × b in ⌈a / 0.5⌉ × ⌈b / 0.5⌉
 /// pieces, the 40, 30 and 10 mm sides in 80, 60 and 20 (one more each where the side's length on
 /// the surface rounds up), so 2 (80·60 + 80·20 + 60·20) = 15 200 to 2 (81·61 + 81·21 + 61·21) =
-/// 15 846 points of each box, and no warning.
+/// 15 846 points with an area; and each face's four edges at twice its larger count plus one
+/// points each, 4 (161 + 161 + 121) · 2 = 3 544 to 4 (163 + 163 + 123) · 2 = 3 592 points of its
+/// trims: 18 744 to 19 438 points of each box, and no warning.
 #[test]
 fn faces_the_comparison_could_not_read_make_a_warning() {
     let mut s = two_boxes();
     let r = run(&mut s, "inspect.compare", json!({"a": "A", "b": "A (2)"}));
     assert_eq!(r["warnings"], json!([]), "{r}");
     let points = (r["sampling"]["points_a"].as_i64(), r["sampling"]["points_b"].as_i64());
-    assert!(points.0 == points.1 && points.0.is_some_and(|n| (15_200..=15_846).contains(&n)), "{r}");
+    assert!(points.0 == points.1 && points.0.is_some_and(|n| (18_744..=19_438).contains(&n)), "{r}");
     assert_eq!(f(&r["sampling"]["spacing_mm"]), 0.5, "{r}");
     assert!(super::warnings([("A", 0), ("A (2)", 0)]).is_empty());
     assert_eq!(
