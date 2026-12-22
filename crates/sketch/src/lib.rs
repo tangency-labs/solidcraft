@@ -187,7 +187,7 @@ pub use model::SketchFrame;
 pub use model::SketchView;
 pub use model::TwoCircles;
 pub use nurbs::Nurbs;
-pub use offset::OffsetChain;
+pub use offset::{OffsetChain, hold_open_ends};
 pub use offset_copy::CopiedOffsets;
 pub use offset_topology::OffsetCreated;
 pub use offset_topology::OffsetRole;

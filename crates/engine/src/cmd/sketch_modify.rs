@@ -5339,7 +5339,8 @@ type Walk = (Vec<(usize, bool)>, Vec<(String, bool)>);
 /// One line goes at a time, and what is left is looked at again.
 fn without_overrun_lines(sk: &Sketch, order: &[(usize, bool)], sources: &[(String, bool)], closed: bool, d: f64) -> Walk {
     let (mut order, mut sources) = (order.to_vec(), sources.to_vec());
-    if order.len() != sources.len() {
+    // Infinite lines always have room (#36431).
+    if order.len() != sources.len() || sk.joined_infinite(sources.iter().map(|(id, _)| id.as_str())) {
         return (order, sources);
     }
     loop {
@@ -5468,13 +5469,23 @@ fn offset_side(sk: &mut Sketch, cmd: &str, order: &[(usize, bool)], sources: &[(
     if !closed {
         joints.push((end_of(tail), end_of(tail), None));
     }
+    let infinite = sk.joined_infinite(sources.iter().map(|(id, _)| id.as_str()));
+    if infinite && !closed {
+        let along: Vec<Vec2> = pieces.iter().map(|p| end_of(p) - start_of(p)).collect();
+        let mut at: Vec<(Vec2, Vec2)> = joints.iter().map(|j| (j.0, j.1)).collect();
+        solidcraft_sketch::hold_open_ends(&along, &mut at);
+        for (joint, (e, s0)) in joints.iter_mut().zip(at) {
+            (joint.0, joint.1) = (e, s0);
+        }
+    }
     // A straight piece whose joints come out reversed (or meet) was overrun by its
-    // neighbours: the offset is larger than the shape allows there.
+    // neighbours: the offset is larger than the shape allows there. Infinite lines run on past
+    // any corner: only two corners in one place leave such a line undefined.
     for (k, pc) in pieces.iter().enumerate() {
         if let Piece::Line(a, b) = pc {
             let (ja, jb) = (joints.get(k).map(|j| j.1), joints.get(if closed { (k + 1) % n } else { k + 1 }).map(|j| j.0));
             if let (Some(ja), Some(jb)) = (ja, jb)
-                && (jb - ja).dot(*b - *a) <= TOL * a.dist(*b)
+                && if infinite { ja.dist(jb) <= TOL } else { (jb - ja).dot(*b - *a) <= TOL * a.dist(*b) }
             {
                 return Err(bad(cmd, "the offset is larger than the shape allows (the offset curves would cross)"));
             }
