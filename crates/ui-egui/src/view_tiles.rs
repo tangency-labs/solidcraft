@@ -1350,6 +1350,52 @@ mod tests {
     }
 
     #[test]
+    fn selection_preview_refreshes_a_deferred_model_before_reading_bodies() {
+        let mut s = solidcraft_engine::Session::default();
+        let sketch = s.execute("sketch.create", &json!({"plane":"XY"})).unwrap()["sketch"].clone();
+        let line = s.execute("sketch.line", &json!({"points":[[0,0],[40,0]]})).unwrap()["curves"][0].as_str().unwrap().to_owned();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.box", &json!({"length":5,"width":5,"height":5,"body_name":"Box"})).unwrap();
+        s.execute("sketch.edit", &json!({"sketch":sketch})).unwrap();
+        s.execute("sketch.drag", &json!({"entity":format!("{line}.end"),"from":[40,0],"to":[45,3],"live":true})).unwrap();
+        assert!(s.model.is_stale());
+        s.execute("tab.view.preview_selection", &json!({"bodies":["Box"]})).unwrap();
+        assert!(!s.model.is_stale());
+    }
+
+    #[test]
+    fn selection_preview_keeps_its_projection_and_twist_centre_until_device_loss() {
+        let mut h = crate::scenario::Harness::new();
+        let app = &mut h.app;
+        for (name, x) in [("A", 0), ("B", 80)] {
+            app.run("solid.box", json!({"length":10,"width":10,"height":10,"corner":[x,0,0],"body_name":name,"operation":"new_body"})).unwrap();
+        }
+        app.run("select.set", json!({"items":[{"type":"body","name":"A"}]})).unwrap();
+        app.preferences.orbit_around_selection = true;
+        app.ui.auto_ortho_faces = true;
+        app.cam.pitch = 0.6;
+        app.cam.yaw = 0.4;
+        assert!(app.perspective_view());
+        app.run("tab.view.preview_selection", json!({"bodies":["B"]})).unwrap();
+        let mut card = app.docs.selection_preview.take().unwrap();
+        let centre = card.camera.target;
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(300.0, 300.0));
+        std::mem::swap(&mut card.viewport, &mut app.viewport);
+        crate::navigation::with_camera(app, &mut card.camera, |app| {
+            assert_eq!(crate::viewport::drawn_camera(app).fov, 0.0);
+            assert!(crate::navigation::selection_pivot(app).unwrap().dist(centre) > 70.0);
+            crate::navigation::twist_turn(app, rect, 0.5, None);
+            assert!(app.cam.target.dist(centre) < 1e-8, "twist must keep B centred");
+        });
+        std::mem::swap(&mut card.viewport, &mut app.viewport);
+        assert!(app.perspective_view() && app.ui.auto_ortho_faces);
+        assert!(card.upload.lock().unwrap().take().is_some());
+        app.docs.selection_preview = Some(card);
+        app.device_replaced();
+        assert!(app.docs.selection_preview.is_none());
+    }
+
+    #[test]
     fn selection_preview_owns_its_camera_and_leaves_isolation_and_undo_intact() {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;

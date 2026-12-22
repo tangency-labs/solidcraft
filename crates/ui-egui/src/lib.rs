@@ -2032,6 +2032,8 @@ impl SolveApp {
     /// views uploaded went with the old device, so their scenes are built again now and wait in
     /// their upload slots until the new pipelines take them ([`Self::adopt_wgpu`]).
     pub fn device_replaced(&mut self) {
+        // The temporary card has no source geometry left once its upload is consumed.
+        self.docs.selection_preview = None;
         documents::forget_view_uploads(self);
         self.view_windows.forget_uploads();
         self.viewport.gpu_preparing = true;
@@ -5343,8 +5345,9 @@ impl SolveApp {
     /// open (always orthographic) or when the #2682 mode is on: then the view is orthographic
     /// exactly when the camera faces a standard axis view, and perspective otherwise.
     pub fn perspective_view(&self) -> bool {
-        // Only the view that edits the sketch is orthographic: another tile keeps its projection.
-        if crate::sketch_view::active_sketch(self).is_some() {
+        // A preview always navigates in its own orthographic projection. Other tiles
+        // keep their projection even while a sketch is open in the editing view.
+        if self.viewport.selection_preview_centre.is_some() || crate::sketch_view::active_sketch(self).is_some() {
             return false;
         }
         if self.ui.auto_ortho_faces {

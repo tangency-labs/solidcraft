@@ -364,7 +364,7 @@ fn twist_turn_styled(app: &mut SolveApp, rect: Rect, radians: f64, hover: Option
     if !radians.is_finite() {
         return;
     }
-    let selected = selection_pivot(app);
+    let selected = app.viewport.selection_preview_centre.or_else(|| selection_pivot(app));
     let pivot = match app.preferences.orbit_around {
         _ if selected.is_some() => selected,
         OrbitAround::ViewCentre => None,

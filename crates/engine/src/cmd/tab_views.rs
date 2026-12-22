@@ -50,7 +50,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("orbit").noundo().doc_only().contract(&COMPASS_CONTRACT).output(output_schema_for::<ViewCompassParams>)
         .params("view: the id of an open 3D view; on: whether its compass is visible → view, on"),
     CommandSpec::new("tab.view.preview_selection", "Preview Selection", crate::checked!("tab.view.preview_selection", preview_selection))
-        .icon("inspect").noundo().doc_only().contract(&PREVIEW_CONTRACT).output(output_schema_for::<TabViewPreviewParams>)
+        .icon("inspect").noundo().contract(&PREVIEW_CONTRACT).output(output_schema_for::<TabViewPreviewParams>)
         .params("bodies?: placed body names (default: selected bodies and occurrences), close?: true to dismiss → bodies, close"),
     CommandSpec::new("tab.view.open", "Open Another View", crate::checked!("tab.view.open", open))
         .icon("new").noundo().doc_only().key("Ctrl+T").contract(&OPEN_CONTRACT).output(output_schema_for::<TabViewReply>)
