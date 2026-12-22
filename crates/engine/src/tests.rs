@@ -2302,6 +2302,7 @@ mod spiral_join;
 mod step_ball_blind_hole_saved;
 mod step_import_options;
 mod sweep_into_itself;
+mod thickened_loft_steps_saved;
 mod thin_lens_saved;
 mod torus_junction_saved;
 mod torus_round_used_saved;
