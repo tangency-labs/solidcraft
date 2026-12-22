@@ -947,13 +947,14 @@ const STEP: f64 = 1e-3;
 /// leaves an arch whose two ends both stop short of a floor joined to the floor under one end,
 /// the floor cut under both. So each line of `cut` that `grown` does not reach
 /// ([`unmet_cuts`]) is matched to the side of `x` nearest it of those that head toward the
-/// target ([`short_side_facing`]), and `x` is grown again, at the first side and all those
+/// target, other than the side grown already ([`short_side_facing`]: that one, grown, reaches
+/// its own line, so a line it misses is another side's, however near), and `x` is grown again, at the first side and all those
 /// together in one extension, up to `target`. The other is then cut again by `x` as grown
 /// (`recut`) where its cut was by the grown surface itself; else (its cut by the surface of `x`
 /// extended, or by `x` as grown, which growing it elsewhere doesn't move) it stands.
 ///
-/// A line no side of `x` heads toward is a cut wider than `x`, left as it is (a wall narrower
-/// than its floor); one whose nearest such side is the side grown already is left as grown. Main's
+/// A line no other side of `x` heads toward is a cut wider than `x`, left as it is (a wall
+/// narrower than its floor, or a quarter arch whose top end runs level). Main's
 /// result stands, unchanged, whenever every line is met or no other side is found. Where a side
 /// is found but `x` can't be grown there too (the extension refused, or grown it still misses its
 /// line), or the lines and sides can't be measured, or the result cut again or checked, main's
@@ -1035,7 +1036,7 @@ fn other_short_sides<'a>(
     let mut at = grown.at.clone();
     let mut first = None;
     for line in &lines {
-        let Some(run) = short_side_facing(x, &rim, &record, &gap, cut, line)? else { continue };
+        let Some(run) = short_side_facing(x, &rim, &record, &gap, cut, line, &grown.at)? else { continue };
         if run.iter().any(|p| grown.at.contains(p)) {
             continue;
         }
@@ -1064,7 +1065,7 @@ fn still_short(
     cut: &Body,
 ) -> Result<Option<Vec3>> {
     for line in unmet_cuts(regrown, other, cut)? {
-        if let Some(run) = short_side_facing(x, rim, record, gap, cut, &line)?
+        if let Some(run) = short_side_facing(x, rim, record, gap, cut, &line, &grown.at)?
             && !run.iter().any(|p| grown.at.contains(p))
         {
             return Ok(run.first().copied());
@@ -1138,8 +1139,9 @@ fn unmet_cuts(grown: &Body, other: &Body, cut: &Body) -> Result<Vec<Vec<usize>>>
 }
 
 /// The side of `x` (its boundary `rim`) facing the line `line` of `cut` ([`unmet_cuts`]): of
-/// the boundary edges of `x` that head toward the target `gap` measures ([`heads_toward`]), the
-/// one whose middle is nearest the line, and the edges that run on from it across the joins of
+/// the boundary edges of `x` that head toward the target `gap` measures ([`heads_toward`]),
+/// other than those at `grown` (the side grown already, by their middles), the one whose middle
+/// is nearest the line, and the edges that run on from it across the joins of
 /// its faces ([`run_from`]), by their middles; `None` where no edge heads toward the target.
 fn short_side_facing(
     x: &Body,
@@ -1148,10 +1150,11 @@ fn short_side_facing(
     gap: &Gap,
     cut: &Body,
     line: &[usize],
+    grown: &[Vec3],
 ) -> Result<Option<Vec<Vec3>>> {
     let mut nearest: Option<(f64, usize)> = None;
     for (k, ((mid, _), edge)) in rim.edges.iter().zip(&rim.edge_ids).enumerate() {
-        if !heads_toward(x, record, *edge, *mid, gap)? {
+        if grown.contains(mid) || !heads_toward(x, record, *edge, *mid, gap)? {
             continue;
         }
         let d = distance_to(*mid, cut, crate::distance::Members::Edges(line))?;
@@ -2810,7 +2813,10 @@ mod tests {
     /// extension grows both by one length, and 200° + 2 × 83.13° is past a full turn, so it is
     /// refused at every length that reaches the floor at 150°. So the arch keeps main's growth to
     /// the floor at its −50° end: 5 (200° + 3.13°) × 6 = 30 (5π/6 + asin(4/5)), and the note names
-    /// the side at 150°, (−5 cos 30°, 5, 6.5) = (−4.330, 5, 6.5).
+    /// the side at 150°, (−5 cos 30°, 5, 6.5) = (−4.330, 5, 6.5). The floor's cut under it,
+    /// x = −3, lies nearer the near end's middle (5 cos 50°, 5, 0.17), √(6.21² + 0.17²) ≈ 6.22
+    /// away, than the far end's, √(1.33² + 6.5²) ≈ 6.63: it is matched to the far end because the
+    /// side grown already is never matched again.
     #[test]
     fn an_arch_whose_far_end_cant_be_brought_down_too_is_left_short_saying_so() {
         let (floor, a) = (floor_36215(), arch(4.0, &[(-50.0_f64.to_radians(), 200.0_f64.to_radians())]));
