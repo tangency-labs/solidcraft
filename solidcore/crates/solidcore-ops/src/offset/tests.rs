@@ -53,6 +53,68 @@ fn face(b: &Body, order: &Order, pick: impl Fn(&Extent3d) -> bool) -> usize {
         .unwrap()
 }
 
+/// solidcraft#36910: a ring (radius 10 to 20, 5 high) made of two half turns, with a bore of
+/// radius 1 on the plane the halves meet in and one of radius 1.5 through the middle of a half,
+/// shelled 0.7 with its top open. The first bore's wall grows down through the cavity's floor,
+/// so the outline of each half's outer wall crosses itself there, and it has the second bore's
+/// outline as a hole. The shell gave the ring back whole. The hollow ring is the ring less the cavity
+/// (radius 10.7 to 19.3, from 0.7 up), more the tubes round the bores inside it, less the bores.
+#[test]
+fn a_ring_with_a_bore_where_its_halves_meet_is_hollowed() {
+    use crate::sweep::{revolve, Curve};
+    all_fixes();
+    let corners = [[10.0, 0.0], [20.0, 0.0], [20.0, 5.0], [10.0, 5.0]];
+    let half = |side: f64| {
+        let at = |i: usize| [side * corners[i % 4][0], 0.0, corners[i % 4][1]];
+        let profile: Vec<Curve> = (0..4)
+            .map(|i| Curve::Line {
+                start: at(i),
+                end: at(i + 1),
+            })
+            .collect();
+        revolve(&profile, [0.0; 3], [0.0, 0.0, 1.0], PI, true).unwrap()
+    };
+    let bore = |z: f64, r: f64, axis: [f64; 3]| {
+        let b = make_cylinder([0.0; 3], r, 30.0).unwrap();
+        let turn = crate::affine::rotation([0.0; 3], axis, -PI / 2.0).unwrap();
+        b.transform(&turn).unwrap();
+        let up = crate::affine::translation([0.0, 0.0, z]).unwrap();
+        b.transform(&up).unwrap();
+        b
+    };
+    let op = |a: Body, b: Body, op: crate::BooleanOp| {
+        crate::boolean::boolean(a, b, op).unwrap().unwrap()
+    };
+    let ring = op(half(1.0), half(-1.0), crate::BooleanOp::Union);
+    // (turned from +z to +y, and to -x)
+    let ring = op(
+        ring,
+        bore(3.0, 1.5, [1.0, 0.0, 0.0]),
+        crate::BooleanOp::Subtract,
+    );
+    let ring = op(
+        ring,
+        bore(2.0, 1.0, [0.0, 1.0, 0.0]),
+        crate::BooleanOp::Subtract,
+    );
+    let o = order(&ring);
+    let open: Vec<usize> = (0..o.faces.len())
+        .filter(|&i| {
+            let tops = ring.face_distances(&o, i, &[[12.0, 9.0, 5.0], [12.0, -9.0, 5.0]]);
+            tops.unwrap().iter().flatten().any(|d| *d < 1e-9)
+        })
+        .collect();
+    shell(&ring, &o, &open, -0.7).unwrap();
+    let want = 1_326.974_164_234;
+    assert!(
+        rel(volume(&ring), want) < 1e-9,
+        "{} not {want}",
+        volume(&ring)
+    );
+    let report = ring.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+}
+
 /// #22792's 10 s part: a ball r 20 cut flat at z = 12 (the flat r 16), a notch r 2 from z = 0
 /// up through the flat's rim, its axis 3 along the rim from the sphere's seam on either side
 /// (10.742 degrees), shelled 1.6 inward with the flat open. The notch wall's offset loses its
