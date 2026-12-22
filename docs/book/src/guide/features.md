@@ -498,8 +498,10 @@ are the faces that run along the direction of pull, which is square to the parti
 sides, and the round sides of bosses and holes whose axis runs along the pull. Tops and bottoms,
 which face along the pull, are left alone. Outside rounds the parting plane cuts through the
 middle (a boss's side, a bent tube, a ring lying in the plane) already draw from the sand, so
-Parting Draft leaves them as they are. A hole or inside round the plane cuts through the middle
-doesn't: each half of it leans back at the parting plane, so it's refused like one off the plane.
+Parting Draft leaves them as they are. It leaves a groove turned into a shaft, parted through
+the shaft's axis, as it is too. A bore the plane cuts through the middle, or a groove round a post parted through its
+middle, doesn't draw: each half of it leans back at the parting plane, so it's refused like a hole
+off the plane.
 Certain shapes are refused, including a face with negative draft
 (an undercut: it widens away from the parting plane, so the mold half can't pull off), a hole or inside round that may need a core (one across the pull, or one the plane cuts through the middle),
 and a round that can't follow the drafted walls. The refusal, shown in the dialog, names the faces

@@ -1964,6 +1964,29 @@ fn a_groove_parted_through_its_middle_is_refused_as_an_inside_round() {
     assert!(e.contains("is a hole or inside round") && e.contains("Groove"), "{e}");
 }
 
+/// A review of #32671 (12-22): a groove turned into a shaft, parted through the shaft's axis, is
+/// a torus about an axis in the parting plane whose material lies toward that axis: each half
+/// of it draws, as the shaft's own side does, so it is left alone as natural draft. Its tube is
+/// concave, but that says nothing here: reading it as a hole (as a ring in the plane is read)
+/// refused it as one that may need a core.
+#[test]
+fn a_groove_on_a_shaft_parted_through_its_axis_has_natural_draft() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 60, "base": [-30, 0, 0], "axis": "X", "body_name": "Shaft", "name": "Bar"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Section"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 10], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    let groove = run(
+        &mut s,
+        "solid.revolve",
+        json!({"sketch": "Section", "axis": "X", "angle": "360 deg", "operation": "cut", "targets": ["Shaft"], "name": "Groove"}),
+    );
+    let id = groove["feature"].as_u64().expect("the groove's feature");
+    let r = run(&mut s, "solid.parting_draft", json!({"plane": "XY", "angle": 1}));
+    let natural = listed(&r, "natural_draft");
+    assert!(natural.iter().any(|n| n.starts_with(&format!("F{id}"))), "the groove is natural draft: {r}");
+}
+
 /// #35612 (QA, 12-21): a slot (centres ±10, width 20) extruded 15 mm with a 3° taper, parted on
 /// YZ across its length: its round ends are half-cones with the axis across the pull, which
 /// never lean back (0° at their tangent edges with the flat walls, more away from them). The

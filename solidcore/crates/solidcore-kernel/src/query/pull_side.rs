@@ -760,7 +760,8 @@ fn across_the_pull(
 
 /// For face `f` on the cylinder (`origin`, `axis`) whose axis runs at a slant to the pull (neither
 /// along nor square to it): a hole or an inside round ([`Catch::Hole`], the material outside it),
-/// else nothing found.
+/// else nothing found. Also read for a cone about its apex and a torus about its centre whose axis
+/// the parting plane holds: the outward normal at a point of the face pointing toward the axis.
 fn slanted_hole(
     k: &mut Kernel,
     b: &mut Brep,
@@ -782,7 +783,7 @@ fn slanted_hole(
     })
 }
 
-/// For face `f` on the torus (`centre`, `axis`, `major` its ring's radius): an inside round
+/// For face `f` on the torus (`centre`, `axis` along the pull, `major` its ring's radius): an inside round
 /// ([`Catch::Hole`], the material outside its tube: a groove, a round on an inside edge), from the
 /// outward normal at a point of it against the direction from the tube's core circle to it; else
 /// nothing found.
@@ -886,13 +887,22 @@ pub fn faces_on_side(
             Some(&Analytic::Cone { apex, axis, .. }) if lie == Lie::CutThroughAxis => {
                 slanted_hole(k, b, face.face, (apex, axis))?
             }
+            // A torus about an axis along the pull (a ring lying in the plane) leans back where
+            // its material is outside its tube; one about an axis in the plane (a groove on a
+            // shaft parted through its axis, a shoulder's round) leans back where its normal
+            // points toward that axis, as a cylinder's does, whatever side of its tube the
+            // material is on: a groove on a shaft draws, a round inside a bore doesn't.
             Some(&Analytic::Torus {
                 centre,
                 axis,
                 major,
                 ..
             }) if lie == Lie::CutThroughAxis => {
-                inside_torus(k, b, face.face, (centre, axis, major))?
+                if along(axis, p) {
+                    inside_torus(k, b, face.face, (centre, axis, major))?
+                } else {
+                    slanted_hole(k, b, face.face, (centre, axis))?
+                }
             }
             Some(&Analytic::Sphere { centre, .. }) if lie == Lie::CutThroughAxis => {
                 inside_sphere(k, b, face.face, centre)?
