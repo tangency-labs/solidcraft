@@ -1986,14 +1986,14 @@ pub(crate) enum RecordNet<'a> {
 }
 
 impl RecordNet<'_> {
-    fn rows(self) -> usize {
+    pub(crate) fn rows(self) -> usize {
         match self {
             Self::Plain(n) => n.len(),
             Self::Rational(n) => n.len(),
         }
     }
 
-    fn cols(self) -> usize {
+    pub(crate) fn cols(self) -> usize {
         match self {
             Self::Plain(n) => n.first().map_or(0, Vec::len),
             Self::Rational(n) => n.first().map_or(0, Vec::len),
@@ -2009,7 +2009,7 @@ impl RecordNet<'_> {
 ///
 /// # Errors
 /// [`Error::Argument`] for knots that do not fit the net.
-fn kernel_surface(u: &[f64], v: &[f64], net: RecordNet<'_>) -> Result<NurbSurface> {
+pub(crate) fn kernel_surface(u: &[f64], v: &[f64], net: RecordNet<'_>) -> Result<NurbSurface> {
     let p = u.len().checked_sub(net.rows() + 1).ok_or(Error::Argument)?;
     let q = v.len().checked_sub(net.cols() + 1).ok_or(Error::Argument)?;
     let pw = match net {
