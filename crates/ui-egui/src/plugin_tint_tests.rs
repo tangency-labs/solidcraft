@@ -105,3 +105,15 @@ fn the_host_uniforms_are_the_size_the_prelude_declares() {
     assert_eq!(f32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]), 2.5);
     assert_eq!(f32::from_le_bytes([bytes[144], bytes[145], bytes[146], bytes[147]]), 7.0, "sc.settings last");
 }
+
+#[test]
+fn managed_partial_completion_discards_old_shader_load() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.session.plugin_state.plugins_dir = Some(h.dir.join("plugins"));
+    h.app.plugin_tint.loading = Some(("gears/same-id".into(), crate::plugin_shaders::Pending::default()));
+    let state = h.app.session.plugin_state.clone();
+    let baseline = state.grants.clone();
+    let changed = ["gears".to_owned()].into_iter().collect();
+    crate::managed_plugins::adopt(&mut h.app, state, &baseline, &changed, Err("later package failed".into()));
+    assert!(h.app.plugin_tint.loading.is_none());
+}

@@ -272,6 +272,48 @@ read it, for example `C:\ProgramData\ACME\solidcraft-profile.json`,
 updates SolidCraft for one person. A policy is an organization's setting. The two do not affect
 each other.
 
+## Plugins from the configuration document
+
+The configuration document can pin desktop plugins to exact versions. We use the shared
+policy names (including their capitalization):
+
+```json
+{
+  "Plugins": [
+    {
+      "Id": "company-tools",
+      "Version": "1.2.0",
+      "Url": "https://deploy.example.org/company-tools-1.2.0.zip",
+      "Sha256": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    }
+  ]
+}
+```
+
+Replace the example digest with the lowercase SHA-256 of the ZIP. Downloads and redirects
+require HTTPS. We check the digest before unpacking and keep the normal package validation,
+size limits, and permission checks. A document supplies no approvals: new plugins receive no
+optional grants, and updates can retain only previously approved permissions that remain valid.
+The Mac App Store and browser builds do not download managed plugins.
+
+We download and install away from the window thread. A failed fetch, digest, or package check
+keeps the installed copy and shows a managed configuration failure notice. The complete list
+is fetched and checked before installations begin; each package replacement is atomic. A later
+disk or grant-store failure can leave earlier successful package updates installed and is reported.
+Lists have at most 256 entries and an 80 MiB aggregate compressed download budget.
+
+Document-installed plugins show **Installed by your configuration**. People can disable them,
+but cannot remove them through the plugin list or the removal command while managed. Normal
+automatic plugin update offers are suppressed so the document controls the version. Changing
+a pin updates that package; an empty list removes only document-installed packages, preserving
+plugin user data. A user-installed plugin with the same ID wins: we leave it alone and log the
+conflict. A user replacement clears managed ownership, even for the same version.
+
+Integration: the configuration reader passes the parsed `Plugins` array to
+`managed_plugins::apply_plugins(app, section)` after accepting a document. For an absent section
+it passes an empty array. The reader must keep the last accepted section when fetching or
+validating a document fails. This hook queues work; the normal frame loop collects its result.
+
 ## Hold updates at an approved version
 
 Set `UpdateMaxVersion` to a semantic version such as `0.51.2`. macOS uses a string

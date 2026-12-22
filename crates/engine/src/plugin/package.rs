@@ -106,6 +106,16 @@ pub(super) fn check_remove_tree(root: &Path) -> Result<()> {
 }
 
 pub fn remove(s: &mut Session, id: &str, remove_user_data: bool) -> Result<RemoveResult> {
+    remove_impl(s, id, remove_user_data, false)
+}
+
+/// Remove only a package still owned by the accepted managed configuration.
+/// Recheck ownership under the installation lock so a concurrent user replacement wins.
+pub fn remove_managed(s: &mut Session, id: &str) -> Result<RemoveResult> {
+    remove_impl(s, id, false, true)
+}
+
+fn remove_impl(s: &mut Session, id: &str, remove_user_data: bool, managed: bool) -> Result<RemoveResult> {
     if !valid_id(id) {
         return Err(invalid("invalid plugin id"));
     }
@@ -118,6 +128,17 @@ pub fn remove(s: &mut Session, id: &str, remove_user_data: bool) -> Result<Remov
     check_remove_tree(&path)?;
     // The delete and the approvals' update are one write: none overlaps an install's.
     let _write = install::write_lock();
+    let owned = super::read_package(&path.to_string_lossy()).is_ok_and(|package| {
+        solidcraft_io::vfs::read(&path.join(".managed-configuration").to_string_lossy(), 256)
+            .is_ok_and(|bytes| bytes.split(|b| *b == b'\n').next() == Some(package.approval.as_bytes()))
+    });
+    if managed && !owned {
+        log::info!("Managed configuration leaves user-installed plugin {id} alone");
+        return Ok(RemoveResult { id: id.into(), removed: false, param_warnings: vec![] });
+    }
+    if !managed && owned {
+        return Err(invalid("Installed by your configuration"));
+    }
     // Refuse an out-of-scope settings deletion before taking back approvals or removing files.
     let settings = if remove_user_data {
         let settings = s.plugin_state.user_settings_dir().ok_or_else(|| invalid("no user settings folder is available"))?;

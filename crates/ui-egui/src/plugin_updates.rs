@@ -78,7 +78,7 @@ fn subscribed(plugins: &[Plugin]) -> Vec<(String, String)> {
 
 /// The Update button shows on `plugin`'s card: a newer release was found and nothing is updating it.
 pub(crate) fn offered<'a>(app: &'a SolveApp, plugin: &Plugin) -> Option<&'a Offer> {
-    if !crate::plugin_install::from_addresses() {
+    if plugin.managed || !crate::plugin_install::from_addresses() {
         return None;
     }
     let state = &app.plugin_updates;
