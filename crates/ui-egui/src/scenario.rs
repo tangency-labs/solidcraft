@@ -190,6 +190,9 @@ pub struct Harness {
     pub shapes: Vec<egui::epaint::ClippedShape>,
     /// The last frame's `raw.events` as seen inside the pass before `end_pass` clears them.
     pub last_raw_events: Vec<egui::Event>,
+    /// Every texture the frames have uploaded (the font atlas, icons), for [`Harness::picture`].
+    #[cfg(test)]
+    textures: std::collections::HashMap<egui::TextureId, egui::ColorImage>,
     /// Files the scenario saves and opens live here; file pickers answer from it.
     pub dir: PathBuf,
     /// The file the next Open picker returns (a `choose_file` step).
@@ -263,6 +266,8 @@ impl Harness {
             repaint_delay: std::time::Duration::MAX,
             shapes: Vec::new(),
             last_raw_events: Vec::new(),
+            #[cfg(test)]
+            textures: std::collections::HashMap::new(),
             dir: scratch_dir(),
             next_file: Rc::new(RefCell::new(None)),
             queue: None,
@@ -371,7 +376,8 @@ impl Harness {
         self.run_raw(raw);
     }
 
-    /// Run one frame of prepared input.
+    /// Lay out and draw one frame from `raw`, and keep what it gives: its output, the URLs it
+    /// opened, and its shapes and textures for [`Harness::picture`].
     fn run_raw(&mut self, raw: egui::RawInput) {
         let app = &mut self.app;
         let mut last_raw_events = Vec::new();
@@ -381,7 +387,9 @@ impl Harness {
             last_raw_events = ui.ctx().input(|i| i.raw.events.clone());
         });
         self.last_raw_events = last_raw_events;
-        // Nothing is painted: drop the frame's texture changes.
+        // Nothing is painted: drop the frame's texture changes, which tests keep for pictures.
+        #[cfg(test)]
+        crate::ui_kit::test_textures_update(&mut self.textures, &out.textures_delta);
         out.textures_delta.clear();
         self.opened.extend(out.platform_output.commands.iter().filter_map(|c| match c {
             egui::OutputCommand::OpenUrl(u) => Some(u.url.clone()),
@@ -393,6 +401,15 @@ impl Harness {
             self.repaint_delay = out.viewport_output.get(&egui::ViewportId::ROOT).map_or(std::time::Duration::MAX, |v| v.repaint_delay);
         }
         self.shapes = out.shapes;
+    }
+
+    /// The last frame as a picture of the whole window, drawn on the CPU: the rect egui laid it
+    /// out in, in UI points, at its pixels per point. The 3D view is drawn on the GPU, so it shows
+    /// as its backdrop.
+    #[cfg(test)]
+    pub fn picture(&self) -> image::RgbaImage {
+        let window = self.ctx.input(|i| i.viewport_rect());
+        crate::ui_kit::test_raster(&self.ctx, self.shapes.clone(), self.ctx.pixels_per_point(), window, &self.textures)
     }
 
     /// The URLs opened since the last call.
@@ -438,8 +455,9 @@ impl Harness {
             || crate::timeline::naming_at_work()
             || !crate::drawing_jobs::idle(&self.app)
             || crate::drawing_workspace::drawing_settings::looking(&self.app)
-            // The Form's source curves: their "Updating preview…" line moves the panel's rows.
-            || crate::forms_prototype::source_curves_busy(&self.app)
+            // The Form's workers: an answer (the source curves' "Updating preview…" line, a tool's
+            // preview) moves the card's rows under a click.
+            || crate::forms_prototype::workers_busy(&self.app)
             // A step solving, unless the study plays on (a looping study never ends).
             || (crate::motion_study_job::solving(&self.app).is_some() && !crate::dialogs_motion::playing(&self.app))
     }
@@ -501,13 +519,7 @@ impl Harness {
     /// last seen at `at`.
     pub fn drag_files(&mut self, at: egui::Pos2, hovered: Vec<egui::HoveredFile>, dropped: Vec<egui::DroppedFileHandle>) {
         let raw = egui::RawInput { hovered_files: hovered, dropped_files: dropped, ..self.input(vec![egui::Event::PointerMoved(at)]) };
-        let app = &mut self.app;
-        let mut out = self.ctx.run_ui(raw, |ui| {
-            app.logic(ui.ctx());
-            app.ui(ui);
-        });
-        out.textures_delta.clear();
-        self.output = out.platform_output;
+        self.run_raw(raw);
     }
 
     /// Frames until the queued input is used up (and the view has settled).
