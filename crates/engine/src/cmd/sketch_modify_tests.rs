@@ -899,6 +899,150 @@ fn break_at_a_shared_point_separates_the_curves_that_meet_there() {
 }
 
 #[test]
+fn trim_to_construction_keeps_the_overhangs_and_undo_restores_both_profiles() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [80, 44]}));
+    run(&mut s, "sketch.line", json!({"points": [[-14, 22], [94, 22]], "ids": ["divider"]}));
+    let before = sketch(&s);
+    let out = run(&mut s, "sketch.trim.construction", json!({"curve": "divider", "at": [40, 22]}));
+    let sk = sketch(&s);
+    let mut pieces = Vec::new();
+    for (i, curve) in sk.curves.iter().enumerate() {
+        if let Some(Shape::Line { a, b }) = sk.shape(i)
+            && close(a.y, 22.0)
+            && close(b.y, 22.0)
+        {
+            pieces.push((a.x.min(b.x), a.x.max(b.x), curve));
+        }
+    }
+    pieces.sort_by(|a, b| a.0.total_cmp(&b.0));
+    assert_eq!(pieces.len(), 3);
+    for ((start, end, curve), (left, right, construction)) in pieces.iter().zip([(-14.0, 0.0, false), (0.0, 80.0, true), (80.0, 94.0, false)]) {
+        assert!(close(*start, left) && close(*end, right), "{start}..{end}");
+        assert_eq!(curve.construction, construction);
+    }
+    assert_eq!(out["result"]["construction"], json!([pieces[1].2.id.as_str()]));
+    let areas = profiles(&s);
+    assert_eq!(areas.len(), 1);
+    assert!(close(areas[0], 80.0 * 44.0), "{areas:?}");
+
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(sketch(&s), before);
+    let areas = profiles(&s);
+    assert_eq!(areas.len(), 2);
+    assert!(areas.iter().all(|a| close(*a, 80.0 * 22.0)), "{areas:?}");
+}
+
+#[test]
+fn trim_path_to_construction_previews_two_pieces_and_undo_restores_both() {
+    let mut s = new_sketch();
+    for y in [0, 10] {
+        run(&mut s, "sketch.line", json!({"points": [[-10, y], [10, y]]}));
+    }
+    run(&mut s, "sketch.line", json!({"points": [[0, -5], [0, 15]]}));
+    let before = s.doc.to_json();
+    let undo = s.undo.len();
+    let mut path = json!({"points": [[5, -5], [5, 15]], "construction": true, "dry_run": true});
+    let preview = run(&mut s, "sketch.trim.path", path.clone());
+    assert_eq!(preview["trimmed"].as_array().unwrap().len(), 2);
+    assert_eq!(s.doc.to_json(), before);
+    assert_eq!(s.undo.len(), undo);
+
+    path["dry_run"] = json!(false);
+    let out = run(&mut s, "sketch.trim.path", path);
+    assert_eq!(out["trimmed"], preview["trimmed"]);
+    let sk = sketch(&s);
+    assert_eq!(sk.curves.len(), 5);
+    assert_eq!(sk.curves.iter().filter(|c| c.construction).count(), 2);
+    for (i, y) in [0.0, 10.0].into_iter().enumerate() {
+        let id = out["trimmed"][i]["construction"][0].as_str().unwrap();
+        let ci = sk.curve_index(id).unwrap();
+        assert!(sk.curves[ci].construction);
+        let Shape::Line { a, b } = sk.shape(ci).unwrap() else { panic!("expected a line") };
+        assert!(a.dist(Vec2::new(0.0, y)) < 1e-6 && b.dist(Vec2::new(10.0, y)) < 1e-6, "{a:?} to {b:?}");
+    }
+    assert_eq!(s.undo.len(), undo + 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+}
+
+#[test]
+fn trim_to_construction_keeps_the_lower_semicircle_out_of_the_profile() {
+    let mut s = new_sketch();
+    let circle = run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+    run(&mut s, "sketch.line", json!({"points": [[-20, 0], [20, 0]]}));
+    run(&mut s, "sketch.trim.construction", json!({"curve": circle["curves"][0], "at": [0, -10]}));
+    let sk = sketch(&s);
+    let arcs: Vec<_> = sk.curves.iter().enumerate().filter(|(_, c)| matches!(c.kind, CurveKind::Arc { .. })).collect();
+    assert_eq!(arcs.len(), 2);
+    assert_eq!(arcs.iter().filter(|(_, c)| c.construction).count(), 1);
+    for (i, arc) in arcs {
+        let mid = sk.exact_pieces(i)[0].point_at(0.5);
+        assert!(close(mid.x, 0.0) && close(mid.y, if arc.construction { -10.0 } else { 10.0 }), "{mid:?}");
+    }
+    let areas = profiles(&s);
+    assert_eq!(areas.len(), 1);
+    assert!(close(areas[0], std::f64::consts::PI * 50.0), "{areas:?}");
+}
+
+#[test]
+fn trim_to_construction_keeps_both_halves_of_a_cubic_spline() {
+    let mut s = new_sketch();
+    let spline = run(&mut s, "sketch.spline.control_point", json!({"points": [[0, 0], [0, 8], [20, 8], [20, 0]]}));
+    run(&mut s, "sketch.line", json!({"points": [[10, -2], [10, 10]]}));
+    // The cutter bisects the cubic at (10, 6). Its quarter points are (3.125, 4.5) and (16.875, 4.5).
+    run(&mut s, "sketch.trim.construction", json!({"curve": spline["curves"][0], "at": [3.125, 4.5]}));
+    let sk = sketch(&s);
+    let halves: Vec<_> = sk.curves.iter().enumerate().filter(|(_, c)| c.kind.is_freeform()).collect();
+    assert_eq!(halves.len(), 2);
+    assert_eq!(halves.iter().filter(|(_, c)| c.construction).count(), 1);
+    for (i, half) in halves {
+        let mid = sk.exact_segs(i).unwrap()[0].point_at(0.5);
+        assert!(close(mid.x, if half.construction { 3.125 } else { 16.875 }) && close(mid.y, 4.5), "{mid:?}");
+    }
+}
+
+#[test]
+fn trim_refuses_a_non_boolean_construction_flag_without_changing_the_sketch() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["edge"]}));
+    let before = sketch(&s);
+    let pick = json!({"curve": "edge", "at": [5, 0], "construction": "yes"});
+    let path = json!({"points": [[5, -2], [5, 2]], "construction": "yes"});
+    for (cmd, params) in [("sketch.trim", &pick), ("sketch.trim.construction", &pick), ("sketch.trim.path", &path)] {
+        let err = s.execute(cmd, params).unwrap_err().to_string();
+        assert!(err.contains("construction") && err.contains("true or false"), "{err}");
+        assert_eq!(sketch(&s), before, "{cmd}");
+    }
+}
+
+#[test]
+fn trim_to_construction_refuses_a_3d_line_without_changing_the_sketch() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create3d", json!({}));
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[0, 0, 0], [0, 0, 10]]}));
+    let before = sketch(&s);
+    let err = s.execute("sketch.trim.construction", &json!({"curve": line["curves"][0], "at": [0, 0, 5]})).unwrap_err().to_string();
+    assert!(err.contains("only curves on the sketch plane"), "{err}");
+    assert_eq!(sketch(&s), before);
+}
+
+#[test]
+fn break_keeps_both_pieces_of_a_centerline_as_centerlines() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0]], "ids": ["axis"]}));
+    run(&mut s, "sketch.centerline", json!({"curves": ["axis"], "value": true}));
+    run(&mut s, "sketch.line", json!({"points": [[10, -5], [10, 5]]}));
+    let out = run(&mut s, "sketch.break", json!({"curve": "axis", "at": [10, 0]}));
+    let pieces = ids(&out["curves"]);
+    assert_eq!(pieces.len(), 2);
+    let sk = sketch(&s);
+    for id in pieces {
+        assert!(sk.curves[sk.curve_index(&id).unwrap()].centerline, "{id}");
+    }
+}
+
+#[test]
 fn trim_circle_makes_an_arc_and_a_profile() {
     let mut s = new_sketch();
     let c = ids(&run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}))["curves"])[0].clone();
