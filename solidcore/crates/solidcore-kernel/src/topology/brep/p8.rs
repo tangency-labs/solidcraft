@@ -26,9 +26,12 @@
 //!   the new face's surface owner is named by the caller's `this_face`, as in
 //!   [`p7::make_face_with_curves`].
 //! - **Exact natural trims (WR-722).** Faces made on a surface's parameter rectangle
-//!   keep its given iso-line pcurves as their trims; upstream drops them and projects
+//!   keep its given iso-line pcurves as their trims where the sides' 3D curves are the
+//!   surface's own iso curves ([`natural_sides_are_exact`]); upstream drops them and projects
 //!   each edge's curve again, a fit. Reprojecting a closed section at a collapsed horn
-//!   rail can choose a different singular parameter.
+//!   rail can choose a different singular parameter. On a net kept for a definition each edge
+//!   covers its trim's proved distance, the net's own bound included
+//!   ([`p2::cover_natural_trims`]).
 //! - **Pole partitions.** After continuity splitting, a B-spline patch is also split
 //!   at interior knot iso curves whose positive-weight control points coincide within
 //!   the B-rep tolerance. A horn sweep's collapsed rail then lies on face boundaries,
@@ -101,7 +104,7 @@ use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p3::{self, DeleteFaceOptions};
 use crate::topology::brep::p5::{self, EdgeInFace};
 use crate::topology::brep::p7::{self, FaceCurvesInput};
-use crate::topology::brep::{p1, p9};
+use crate::topology::brep::{p1, p2, p9};
 use crate::topology::edge::NotifyEnv;
 use crate::topology::face::p2 as face2;
 use crate::topology::loopuse;
@@ -303,9 +306,12 @@ fn create_face_in_region_from_surface_impl(
                 continue;
             }
             let mut spline = uv.base_with_nurb()?.into_owned();
-            let net = spline.get_or_create_gw_nurb()?;
-            for (cp, corner) in net.cpts_mut().iter_mut().zip(at(&natural.uv_ends, ii)?) {
-                (cp.x, cp.y) = (corner.x, corner.y);
+            // (a side runs from corner to corner, but the line stores its start and a vector,
+            // whose sum can round past the domain)
+            let (lo, hi) = (uv_domain.min(), uv_domain.max());
+            for cp in spline.get_or_create_gw_nurb()?.cpts_mut() {
+                cp.x = nearer(cp.x, lo.x, hi.x);
+                cp.y = nearer(cp.y, lo.y, hi.y);
             }
             uv_curves.push(Curve::from(spline));
         }
@@ -321,8 +327,10 @@ fn create_face_in_region_from_surface_impl(
         };
         // Not upstream (WR-722): the natural iso-line pcurves are the edge uses' trims
         // (`pbOptCrvOnSurf` set), where upstream drops them and projects each edge's
-        // curve again later, a fit that can choose another singular parameter.
-        let keep = Some(true);
+        // curve again later, a fit that can choose another singular parameter. A side whose
+        // 3D curve is itself a fit has no exact trim to keep, so it takes upstream's way.
+        let keep = natural_sides_are_exact(&surface).then_some(true);
+        let on_a_definition = surface.procedural_definition().is_some();
         let made = if strict_vertex_tol {
             p7::make_face_with_curves_strict(
                 k,
@@ -357,12 +365,38 @@ fn create_face_in_region_from_surface_impl(
             .face
             .ok_or_else(|| invalid("MakeFaceWithCurves made no face"))?;
         b.face_mut(face)?.rectangular_trim = 1;
+        if on_a_definition {
+            p2::cover_natural_trims(k, b, face)?;
+        }
 
         Ok(FaceInRegion {
             shell: made.shell,
             face,
         })
     })
+}
+
+/// Whether the 3D curve of each natural side of `surface` is its iso curve itself, read off
+/// its net or its analytic form, and not a fit to it: [`Surface::create_iso_parametric_curve`]
+/// approximates the iso curves of an offset, curve-bounded, STEP or volume surface, on a
+/// parameter of the fit's own.
+fn natural_sides_are_exact(surface: &Surface) -> bool {
+    !matches!(
+        surface.kind(),
+        SurfaceKind::OffsetSurface(_)
+            | SurfaceKind::CurveBounded(_)
+            | SurfaceKind::Step(_)
+            | SurfaceKind::SrfInVolume(_)
+    )
+}
+
+/// The one of `lo` and `hi` nearer to `x`.
+fn nearer(x: f64, lo: f64, hi: f64) -> f64 {
+    if (x - lo).abs() <= (x - hi).abs() {
+        lo
+    } else {
+        hi
+    }
 }
 
 /// `CreateFaceFromSurface`: [`create_face_in_region_from_surface`] in the infinite

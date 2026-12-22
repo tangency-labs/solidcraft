@@ -505,9 +505,6 @@ pub struct NaturalUvTrimCurves {
     pub curves_3d: Vec<Curve>,
     /// `rUVTrimmingCurves`: the 2D `SmLine` of each side between its domain corners.
     pub uv_curves: Vec<Line>,
-    /// The domain's own corners each side runs between, start first (not upstream: a UV line
-    /// stores its start and a vector, so its end can round off the corner).
-    pub uv_ends: Vec<[Point2; 2]>,
     /// `rOrients`: the orientation of each curve in the counter-clockwise loop.
     pub orients: Vec<OrientType>,
     /// `pOptMaxGap3d`: the achieved maximum gap of each iso curve.
@@ -874,7 +871,6 @@ impl Surface {
         let mut out = NaturalUvTrimCurves {
             curves_3d: Vec::new(),
             uv_curves: Vec::new(),
-            uv_ends: Vec::new(),
             orients: Vec::new(),
             max_gaps_3d: Vec::new(),
         };
@@ -937,13 +933,6 @@ impl Surface {
             out.curves_3d.push(curve);
             out.orients.push(orient);
             out.uv_curves.push(uv_curve);
-            let (lo, hi) = (surf_domain.min(), surf_domain.max());
-            out.uv_ends.push(match current {
-                0 => [lo, Point2::new(lo.x, hi.y)],
-                1 => [lo, Point2::new(hi.x, lo.y)],
-                2 => [Point2::new(hi.x, lo.y), hi],
-                _ => [Point2::new(lo.x, hi.y), hi],
-            });
             out.max_gaps_3d.push(max_gap_3d);
         }
 
