@@ -3574,6 +3574,27 @@ fn faces_edges_and_bodies_are_resolved() {
     assert_eq!(s.selection.len(), 5);
 }
 
+/// #34092: a barrel turned from an arc of radius 50 through (20, 0), its centre 30 past the axis:
+/// its side is the lemon of a torus of ring radius 30 and tube radius 50. The kernel holds the
+/// ring radius as -30; the selection gives it as 30, as inspect and measure do.
+#[test]
+fn a_barrels_side_is_a_torus_with_a_ring_radius_more_than_0() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Profile"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, -15], [17.69696, -15]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [17.69696, -15], "through": [20, 0], "end": [17.69696, 15]}));
+    run(&mut s, "sketch.line", json!({"points": [[17.69696, 15], [0, 15], [0, -15]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.revolve", json!({"sketch": "Profile", "axis": "Z", "angle": "360 deg", "operation": "new", "body_name": "Barrel"}));
+    let side = face_pick(&s, |f| matches!(f, solidcraft_kernel::FaceSurface::Torus { .. }));
+    run(&mut s, "select.set", json!({ "items": [side] }));
+    let r = run(&mut s, "selection.get", json!({}));
+    let side = &r["items"][0]["surface"];
+    assert_eq!(side["type"], "torus", "{r}");
+    assert!(side["major_radius"].as_f64().is_some_and(|m| (m - 30.0).abs() < 1e-3), "{r}");
+    assert!(side["minor_radius"].as_f64().is_some_and(|m| (m - 50.0).abs() < 1e-3), "{r}");
+}
+
 #[test]
 fn sketch_entities_name_their_sketch() {
     let mut s = Session::default();
@@ -6591,6 +6612,37 @@ fn a_new_parameter_takes_no_comment_or_favorite_from_a_deleted_one() {
     run(&mut s, "timeline.delete", json!({"features": ["Old"]}));
     dimensioned(&mut s, "New");
     assert_eq!(marks(&first(&mut s)), ("d1".into(), String::new(), false), "sketch dimension");
+}
+
+#[test]
+fn removing_a_junction_relief_keeps_the_surviving_dimensions_names() {
+    let mut s = Session::default();
+    run(&mut s, "sheet.manage_rules", json!({"name":"AL2","thickness":"2 mm","k_factor":0.5,"bend_radius":"1 mm","active":true}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"Base"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[200,100]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"sketch":"Base"}));
+    // Different heights make each pair of segments meet at a junction.
+    let mut params = json!({"type":"edge","edges":[{"point":[100,0,2],"segments":[
+        {"from":0,"to":0.3,"height":"20 mm","relief":{"shape":"rectangular","width":"3 mm","depth":"3 mm"}},
+        {"from":0.3,"to":0.7,"height":"15 mm","relief":{"shape":"rectangular","width":"4 mm","depth":"4 mm"}},
+        {"from":0.7,"to":1,"height":"20 mm"}]}],"height":"20 mm","angle":"90 deg","name":"Lip"});
+    run(&mut s, "sheet.flange", params.clone());
+    let names = |s: &Session| {
+        let f = s.doc.find_feature("Lip").unwrap();
+        f.kind
+            .inputs()
+            .iter()
+            .enumerate()
+            .filter(|(_, (label, _, _))| label.starts_with("Segment relief"))
+            .map(|(i, _)| f.param_names[i].clone())
+            .collect::<Vec<_>>()
+    };
+    let before = names(&s);
+    assert_eq!(before.len(), 4);
+    params["edges"][0]["segments"][0].as_object_mut().unwrap().remove("relief");
+    run(&mut s, "timeline.redefine", json!({"feature":"Lip","command":"sheet.flange","params":params}));
+    assert_eq!(names(&s), before[2..]);
 }
 
 #[test]

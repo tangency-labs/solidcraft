@@ -589,6 +589,15 @@ picked, with 3D Sketch turned on afterwards, keeps that plane for such clicks.) 
 snap to a vertex, edge or face of the model or to a point already drawn in 3D,
 or finish the line, click one of its points and drag the X, Y or Z arrow.
 
+**3D Line** draws in a plane. A click that snaps to nothing lands on that plane, at any angle,
+as a line does in a flat sketch. In a sketch started with 3D Sketch it is the plane facing the
+view, as above, until you press Tab; on a plane you picked it starts parallel to that plane. It
+passes through the last point you clicked, or through the sketch origin before the first. Press Tab to
+step it through XY, YZ and ZX: draw the segments that lie in one plane, press Tab where the path
+turns into the next, and carry on. The status bar and a label beside the cursor name the plane.
+Once you have pressed Tab the plane stays as it is after each point and while you orbit, pan or
+zoom, until you press Tab again or start the tool again. In a flat sketch, and in every other tool, Tab does what it did before.
+
 **Fillet** rounds the corner where two 3D lines share an end point, for the bends of a tube or
 pipe path: pick the two lines and give the radius. Both lines are shortened and a 3D arc in
 their plane joins them, tangent to both. The radius is a dimension with its own parameter, so

@@ -3118,6 +3118,123 @@ fn project_to_surface_from_inside_the_body_lands_on_the_picked_side() {
     }
 }
 
+/// Project to Surface with a rectangle wider than the cylinder it is projected onto: its two
+/// upright sides, at x = ±30, run beside the radius-20 wall and miss it, and are left out and
+/// named; its two level sides land, each across the whole near half of the wall, from x = -20
+/// to 20, and only there. The projection of a level side runs right round the cylinder, which
+/// SMLib gives as one circle; the half behind the wall used to be kept with the half in front,
+/// so each side came out as a closed ring. Before, the two that miss refused the whole command.
+#[test]
+fn project_to_surface_leaves_out_curves_that_miss_and_keeps_only_the_near_side() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "diameter": 40}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": 50}));
+    // On XZ the sketch's y runs along world -Z: this rectangle is x -30..30, z 10..30, at y = 40.
+    let src = run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 40}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[-30, -10], [30, -10], [30, -30], [-30, -30]], "closed": true, "ids": ["l0", "l1", "l2", "l3"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 60}));
+    let curves: Vec<Value> = ["l0", "l1", "l2", "l3"].iter().map(|c| json!({"sketch": src, "curve": c})).collect();
+    let r = run(&mut s, "sketch.project_to_surface", json!({"curves": curves, "face": [0, 20, 20]}));
+    assert_eq!(r["links"].as_array().unwrap().len(), 2, "{r}");
+    let skipped: Vec<&str> = r["skipped"].as_array().unwrap().iter().map(|c| c["curve"].as_str().unwrap()).collect();
+    assert_eq!(skipped, ["l1", "l3"], "{r}");
+    assert!(r["warning"].as_str().unwrap().contains("2 of 4 curves miss the face"), "{r}");
+    // SMLib makes projected curves to a millionth of the body's size; a few times that.
+    let tol = 4.0 * 60.0 * 1e-6;
+    let st = s.model.state();
+    let sk = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch;
+    assert_eq!(sk.wires.len(), 2, "{r}");
+    for w in &sk.wires {
+        for p in &w.pts {
+            assert!((p.x.det_hypot(p.y) - 20.0).abs() < tol && p.y > -tol, "{}: {p:?}", w.id);
+            assert!((p.z - 10.0).abs() < tol || (p.z - 30.0).abs() < tol, "{}: {p:?}", w.id);
+        }
+        let (a, b) = (*w.pts.first().unwrap(), *w.pts.last().unwrap());
+        assert!(a.y.abs() < 1e-3 && b.y.abs() < 1e-3 && (a.x * b.x) < 0.0, "{}: from {a:?} to {b:?}, side to side", w.id);
+    }
+    drop(st);
+
+    // All four missing (the rectangle moved off to x 40..60) is still refused, with the reason.
+    run(&mut s, "sketch.finish", json!({}));
+    let off = run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 40}))["sketch"].as_u64().unwrap();
+    run(&mut s, "sketch.line", json!({"points": [[40, -10], [60, -10], [60, -30]], "ids": ["m0", "m1"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 60}));
+    let curves: Vec<Value> = ["m0", "m1"].iter().map(|c| json!({"sketch": off, "curve": c})).collect();
+    let error = s.execute("sketch.project_to_surface", &json!({"curves": curves, "face": [0, 20, 20]})).unwrap_err().to_string();
+    assert!(error.contains("no curve on the face"), "{error}");
+
+    // A curve that is not in its sketch is a bad request, not a miss: the command is refused
+    // and projects nothing, though the curve beside it would land.
+    let before = s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.wires.len();
+    let curves = json!([{"sketch": src, "curve": "l0"}, {"sketch": src, "curve": "gone"}]);
+    let error = s.execute("sketch.project_to_surface", &json!({"curves": curves, "face": [0, 20, 20]})).unwrap_err().to_string();
+    assert!(error.contains("unknown curve `gone`"), "{error}");
+    assert_eq!(s.model.state().sketch(s.active_sketch.unwrap()).unwrap().sketch.wires.len(), before);
+}
+
+/// Project to Surface of a fitted spline across a sphere's top: SMLib gives its projection as a
+/// fitted curve of many knot spans, whose part across the projection is fit noise, not the zero
+/// an exact circle's is. The search for where it turns back (it never does: it stays on the
+/// near half) must not refuse it: it lands, as on main, one link and nothing skipped, the whole
+/// curve on the sphere's top from x = -15 to 15.
+#[test]
+fn project_to_surface_lands_a_fitted_spline_across_a_sphere() {
+    use solidcraft_kernel::api::eval::CurveEval as _;
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"center": [0, 0, 0], "radius": 20}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 50}));
+    let points = json!([[-15, -4], [-9, 5], [-3, -3], [3, 4], [9, -5], [15, 2]]);
+    let wave = ids(&run(&mut s, "sketch.spline.fit_point", json!({"points": points}))["curves"])[0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    let src = s.doc.features.last().unwrap().id;
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let r = run(&mut s, "sketch.project_to_surface", json!({"curves": [{"sketch": src, "curve": wave}], "face": [0, 0, 20]}));
+    assert_eq!(r["links"].as_array().unwrap().len(), 1, "{r}");
+    assert!(r["skipped"].as_array().is_none_or(Vec::is_empty), "{r}");
+    let st = s.model.state();
+    let sk = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch;
+    // SMLib makes projected curves to a millionth of the body's size (the sphere's 40 mm box).
+    let tol = 4.0 * 40.0 * 1e-6;
+    // The wave stays within 16.5 of the axis (its farthest fit point is 15.5 out), so its
+    // projection is on the top, at z above 11.3.
+    let low = (400.0f64 - 16.5 * 16.5).sqrt();
+    let (mut least, mut most) = (f64::MAX, f64::MIN);
+    for w in &sk.wires {
+        assert!(!w.exact.is_empty(), "{}", w.id);
+        for c in &w.exact {
+            let eval = solidcraft_kernel::record_curve(&c.curve).unwrap();
+            for k in 0..=64 {
+                let p = eval.point(c.interval[0] + (c.interval[1] - c.interval[0]) * f64::from(k) / 64.0).unwrap();
+                assert!((p.len() - 20.0).abs() < tol && p.z > low - tol, "{}: {p:?}", w.id);
+                (least, most) = (least.min(p.x), most.max(p.x));
+            }
+        }
+    }
+    assert!((least + 15.0).abs() < tol && (most - 15.0).abs() < tol, "x from {least} to {most}");
+}
+
+/// Project to Surface skips a curve only for a miss: the projection's "no curve on the face", or
+/// a link that projects to nothing on the near side. Any other refusal of a curve (a lost face, a
+/// projection that failed) refuses the command with its reason, not "misses the face".
+#[test]
+fn project_to_surface_skips_only_a_miss() {
+    use crate::EngineError;
+    let said = |m: &str| EngineError::BadParams { cmd: "sketch.project_to_surface".into(), msg: m.into() };
+    assert!(super::misses_the_face(&said("sketch curve l1: invalid input: curve projection: no curve on the face")));
+    assert!(super::misses_the_face(&said("sketch curve l1: the sketch curve l1 projects to nothing on this sketch plane")));
+    for other in [
+        "sketch curve l1: the face is no longer there",
+        "sketch curve l1: the operation failed: curve projection: SMLib could not trace",
+        "sketch curve l1: invalid input: curve projection: no face of the body at the point",
+    ] {
+        assert!(!super::misses_the_face(&said(other)), "{other}");
+    }
+}
+
 /// Project to Surface from a sketch on a pocket's floor onto a bore below it: the floor is a face
 /// of the body the sketch lies on, not the picked face, so the projecting lines go on through it
 /// and the material under it to the top of the bore. The lines meet the bore twice; the curve is
