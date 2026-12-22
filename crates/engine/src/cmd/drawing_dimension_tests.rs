@@ -2674,6 +2674,75 @@ fn a_dimension_to_a_rims_outermost_point_keeps_its_direction() {
     assert_eq!(read["record"]["kind"]["baseline"]["targets"][2]["extreme"], json!("low"), "{read}");
 }
 
+/// A dimension to a disc's outermost point keeps its number when its view is reversed (#36404).
+/// A disc of radius 50 at the origin, and a plate from x = 100: the gap is 100 - 50 = 50, and it is
+/// 50 from behind, and from above with the paper turned half round, where the dimension runs the
+/// other way over the same point. Two discs, radius 20 at x = 0 and radius 10 at x = 100, are
+/// 100 - 20 - 10 = 70 apart, and 100 + 20 - 10 = 110 from the far side of the first to the near side
+/// of the second, from either way. Seen from the right the measure is square to the one picked, and
+/// neither side of the rim is the point: it says so.
+#[test]
+fn a_dimension_to_an_outermost_point_keeps_its_number_when_its_view_is_reversed() {
+    let turn = |s: &mut Session, view: u64, to: Value| run(s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"view": to}}));
+    let half_round = json!({"direction": [0, 0, -1], "up": [0, -1, 0]});
+    for (from, reversed) in [(NamedView::Front, json!("back")), (NamedView::Top, half_round)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 10, "corner": [100, -30, 0], "body_name": "Plate"}));
+        run(&mut s, "solid.cylinder", json!({"radius": 50, "height": 10, "operation": "new", "body_name": "Disc", "name": "Disc1"}));
+        let (mut s, view) = drawn_from(s, from);
+        let gap = add(&mut s, view, json!({"linear": {"a": [50, 0, 10], "b": [100, -30, 10], "direction": "horizontal"}}));
+        reads(&gap, 50.0, "50.00");
+        turn(&mut s, view, reversed);
+        reads(&run(&mut s, INSPECT, json!({"dimension": gap["dimension"]})), 50.0, "50.00");
+        turn(&mut s, view, json!("right"));
+        let read = run(&mut s, INSPECT, json!({"dimension": gap["dimension"]}));
+        assert_eq!(read["status"].as_str(), Some("unmeasurable"), "{read}");
+        assert!(read["why"].as_str().is_some_and(|why| why.contains("square to the one measured now")), "{read}");
+        // With the disc gone the reference is lost, whichever way the view stands, so it can be repaired.
+        let drawing = ids::encode(s.drawing("test").unwrap().id);
+        run(&mut s, "drawing.close", json!({}));
+        run(&mut s, "timeline.delete", json!({"feature": "Disc1"}));
+        run(&mut s, "drawing.open", json!({"drawing": drawing}));
+        assert_eq!(run(&mut s, INSPECT, json!({"dimension": gap["dimension"]}))["status"].as_str(), Some("lost"));
+    }
+
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 10, "body_name": "Large"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 10, "base": [100, 0, 0], "operation": "new", "body_name": "Small"}));
+    let (mut s, view) = drawn_from(s, NamedView::Front);
+    let across = |s: &mut Session, a: f64| add(s, view, json!({"linear": {"a": [a, 0, 10], "b": [90, 0, 10], "direction": "horizontal"}}));
+    let (near, far) = (across(&mut s, 20.0), across(&mut s, -20.0));
+    for way in ["front", "back"] {
+        turn(&mut s, view, json!(way));
+        reads(&run(&mut s, INSPECT, json!({"dimension": near["dimension"]})), 70.0, "70.00");
+        reads(&run(&mut s, INSPECT, json!({"dimension": far["dimension"]})), 110.0, "110.00");
+    }
+}
+
+/// In a tilted view the direction measured also runs along the disc's axis; that part says nothing
+/// about the side of the circle (#36404). A disc of radius 50 at the origin, seen from a corner:
+/// upwards on the paper is (1, 1, 2)/sqrt(6), whose point of the rim is 50 (1, 1, 0)/sqrt(2). From
+/// the opposite corner upwards is (-1, -1, 2)/sqrt(6), and the same point is measured to the
+/// plate's corner (100, -30, 10): |(100 - 35.355) (-1) + (-30 - 35.355) (-1)|/sqrt(6) = 0.290.
+#[test]
+fn an_outermost_point_keeps_its_side_when_a_tilted_view_is_turned_round() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 10, "corner": [100, -30, 0], "body_name": "Plate"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 50, "height": 10, "operation": "new", "body_name": "Disc"}));
+    let (mut s, view) = drawn_from(s, NamedView::Top);
+    let turn = |s: &mut Session, x: f64| {
+        run(s, "drawing.view.edit", json!({"view": ids::encode(view), "set": {"view": {"direction": [x, x, -1.0], "up": [x / 2.0, x / 2.0, 1.0]}}}));
+    };
+    turn(&mut s, 1.0);
+    let r = 50.0 / 2.0_f64.sqrt();
+    let up = add(&mut s, view, json!({"linear": {"a": [r, r, 10], "b": [100, -30, 10], "direction": "vertical"}}));
+    let away = ((100.0 - r) + (-30.0 - r)).abs() / 6.0_f64.sqrt();
+    let value = |s: &mut Session| run(s, INSPECT, json!({"dimension": up["dimension"]}))["value"].as_f64().unwrap();
+    assert!((value(&mut s) - away).abs() < 1e-6);
+    turn(&mut s, -1.0);
+    assert!((value(&mut s) - away).abs() < 1e-6, "{} is not {away}", value(&mut s));
+}
+
 /// When the rim no longer reaches its outermost point the dimension says so (#28247): a ring's
 /// outer rim saved at its left, x = -50, then a 15 x 10 notch cut through the ring's left side
 /// from x = -60 to -45, so the rim stops short of x = -50. The dimension reads as unmeasurable.
@@ -3400,6 +3469,7 @@ fn each_slot_reaches_its_own_reference() {
             centre: false,
             end_of_first: None,
             extreme: None,
+            extreme_along: None,
             path: Vec::new(),
         })
     };

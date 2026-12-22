@@ -1653,7 +1653,10 @@ pub fn successor_edge(b: &ModelBody, name: &str, near: Vec3, dir: Vec3, taken: &
 ///   role or index-only qualifier, and either the edge's other face itself was listed in the
 ///   qualifier (with at least one surviving neighbour) or the edge's other face was created after
 ///   this face and after every missing qualifier face (so the missing neighbour came from an
-///   earlier unrelated split of this face before the other face existed).
+///   earlier unrelated split of this face before the other face existed), or
+/// - the face became a unique verified whole cylinder or cone with the same stem and pattern
+///   instance. Missing blend neighbours then need not survive, but the saved point must still
+///   lie on the exact edge; this case alone never supports a moved pick (#9267).
 ///
 /// At least one side must answer by a qualifier that is not that face's own (a piece of the named
 /// face split since is not a renamed face: the edge split with it and the name asks again). Of
@@ -1727,7 +1730,27 @@ fn resuffixed_edge(b: &ModelBody, edge_faces: &[Vec<u32>], faces: &Names, wanted
         if unqualified_piece() {
             return Some((true, false));
         }
-        whole_edge_context(status.as_ref()?, x, other_face).map(|supported| (true, supported))
+        // Older kernels split a round wall at neighbouring blend faces. When those
+        // pieces now form one verified wall, their old qualifiers no longer have
+        // neighbours to match (#9267). Keep the pattern instance, discard only
+        // piece suffixes, and require the saved pick on one exact edge below.
+        // This is deliberately unsupported for a moved pick.
+        let whole_round = || {
+            use crate::persistent_name::{FaceName, Suffix};
+            let mut saved = FaceName::parse(x).ok()?;
+            saved.suffixes.retain(|s| matches!(s, Suffix::Copy { .. }));
+            let stem = saved.to_string();
+            if stem != today || !faces.verified(f) || faces_with_stem(b, &stem).as_slice() != [f] {
+                return None;
+            }
+            let exact = b.body.face_exact(f)?;
+            matches!(
+                exact.surface,
+                solidcraft_kernel::api::record::brep::Surface::Cylinder { .. } | solidcraft_kernel::api::record::brep::Surface::Cone { .. }
+            )
+            .then_some((true, false))
+        };
+        status.as_ref().and_then(|s| whole_edge_context(s, x, other_face)).map(|supported| (true, supported)).or_else(whole_round)
     };
     let mut cands: Vec<(usize, bool)> = Vec::new();
     for (i, fs) in edge_faces.iter().enumerate() {
