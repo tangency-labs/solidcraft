@@ -2940,6 +2940,7 @@ mod tests {
                 tangent_chain: false,
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
+                saved_radii: Vec::new(),
             },
             None,
         )
@@ -3008,6 +3009,7 @@ mod tests {
                 tangent_chain: false,
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
+                saved_radii: Vec::new(),
             },
             None,
         )
@@ -3065,6 +3067,7 @@ mod tests {
                 tangent_chain: false,
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
+                saved_radii: Vec::new(),
             },
             None,
         )
@@ -3129,6 +3132,7 @@ mod tests {
                 tangent_chain: false,
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
+                saved_radii: Vec::new(),
             },
             None,
         )
@@ -3677,6 +3681,7 @@ mod tests {
                     tangent_chain: false,
                     edge_radii: Vec::new(),
                     overflow: crate::FilletOverflow::RollPast,
+                    saved_radii: Vec::new(),
                 },
                 None,
             )
@@ -3737,6 +3742,7 @@ mod tests {
                     tangent_chain: false,
                     edge_radii: Vec::new(),
                     overflow: crate::FilletOverflow::RollPast,
+                    saved_radii: Vec::new(),
                 },
                 None,
             )

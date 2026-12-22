@@ -133,10 +133,22 @@ impl NewerFile {
         !self.parts.is_empty()
     }
 
-    /// Whether typed reading dropped fields inside a top-level record or list.
-    /// Unlike the human-readable warnings, this is independent of the reporting limit.
-    pub fn has_unread_fields_in(&self, key: &str) -> bool {
-        matches!(&self.kept, Some(Kept::Fields(fields)) if fields.contains_key(key))
+    /// Whether any listed record still needs fields that typed reading dropped.
+    /// Deleted records have no data to export. An unidentifiable record is
+    /// conservatively kept, independently of the warning display limit.
+    pub fn has_unread_fields_in(&self, key: &str, ids: impl Iterator<Item = u64>) -> bool {
+        let Some(Kept::Fields(fields)) = &self.kept else { return false };
+        match fields.get(key) {
+            None => false,
+            Some(Kept::Items(items)) => {
+                let included: HashSet<_> = ids.collect();
+                items.iter().any(|(anchor, _)| match anchor {
+                    Anchor::Id(id) => included.contains(id),
+                    _ => true,
+                })
+            }
+            Some(_) => true,
+        }
     }
 
     /// Give `found` every string anything kept back holds, at any depth (a blob's name in a

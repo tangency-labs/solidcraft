@@ -732,6 +732,8 @@ fn call_with_copy(
             } else {
                 let distances = f64s::<2>(&p["distances"]).ok_or_else(|| bad("distances"))?;
                 let flip = p["flip"].as_bool().ok_or_else(|| bad("flip"))?;
+                let mut picked = std::collections::HashSet::new();
+                let edges: Vec<_> = edges.into_iter().filter(|&i| picked.insert(i)).collect();
                 fillet_two_distances_with_order(&s.body, &edges, distances, flip, Some(g))
             };
             in_place(Slot { order: None, ..s }, r)
@@ -2289,11 +2291,14 @@ fn smooth_fillets_replay_the_requested_order_on_a_reordered_edge() {
         } else {
             "blend_dropping"
         };
-        let step = serde_json::json!({"op": op, "params": {
+        let mut step = serde_json::json!({"op": op, "params": {
             "edges":{"kind":"edge","picked":[{"index":0}]}, "kind":kind, "sizes":[2.0],
             "start":[0.,0.,0.], "degree":1, "knots":[0.,0.,1.,1.], "radii":[1.,2.],
             "distances":[1.,2.], "flip":true, "order":g
         }});
+        if kind == "fillet_smooth_distances" {
+            step["params"]["edges"]["picked"] = serde_json::json!([{"index":0},{"index":0}]);
+        }
         let out = call(&step, &mut [input.clone()]).unwrap().unwrap();
         let b = out.body.kernel();
         let orders: Vec<_> = b

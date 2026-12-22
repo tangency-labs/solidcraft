@@ -62,6 +62,11 @@ does the same.
 | Construct | offset plane (at a distance or through a point), plane at angle, plane along path |
 | Inspect | measure, section analysis, interference, compare bodies, curvature comb and map, zebra, draft, minimum radius, isocurves, centre of mass, surface types |
 
+**Move/Copy** (M) can move several parts in succession. Select a body or component, position it
+and click **Apply**. The window stays open with the selection cleared, ready for the next part.
+To move the same part again, select it again. **Done** applies the last move and closes the
+window. **Cancel** discards the current preview and keeps moves and copies already applied.
+
 **Surface Types** (Solid › Inspect) colours every face by the surface the kernel stores it on, in
 the same colours as Component Colors: a plane keeps the body grey, and a cylinder, cone, sphere,
 torus, B-spline, NURBS surface, revolved profile, blend or sweep each has a colour of its own. Use
@@ -465,6 +470,11 @@ In scripts, both `solid.fillet` and `surface.fillet` accept `continuity` values
 `g1`, `g2`, `g3` and `g4`. For example, the chord option above uses
 `"type": "chord", "radius": 4, "continuity": "g3"`. Older commands using
 `"type": "curvature"` still give a constant-radius G2 fillet.
+
+Keep the native design when moving between versions. An older script exporter
+can omit an unfamiliar continuity setting even if the native file preserves it.
+Regenerate the script from the original design in a version that supports its
+fillet settings.
 
 You can use **Curvature (G2)** on straight edges and on curved edges. For example,
 round the edge between two spline faces of a loft, or the closed rim of an extruded

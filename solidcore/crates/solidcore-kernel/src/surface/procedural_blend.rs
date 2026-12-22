@@ -797,15 +797,6 @@ impl ProceduralBlend {
                 "a chord is a chamfer of two offsets its sizes give, and only a chord is",
             ));
         }
-        if order >= 2
-            && input.law.is_some()
-            && input.thumbweight == crate::blend::fillet_section::section::GN_THUMBWEIGHT_EQUAL_AREA
-        {
-            return Err(SolidError::invalid_input(
-                OP_CREATE,
-                "a section with a radius law needs a fixed thumbweight",
-            ));
-        }
         if order >= 2 && !thumbweight_is_valid(order, input.thumbweight) {
             return Err(SolidError::invalid_input(
                 OP_CREATE,

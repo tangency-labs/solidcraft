@@ -212,7 +212,7 @@ pub fn fillet_smooth_law(body: &Body, edges: &[Vec3], start: Vec3, spline: &crat
         _ => smooth_order(g)?.into(),
     };
     let made = crate::blend_smlib::smooth_law(body, edges, start, spline, section)?;
-    if let Some(failure) = crate::validation::failing_check(&made)?.gate()? {
+    if let Some(failure) = crate::validation::variable_blend_failure(&made, body)? {
         return Err(KernelError::Failed(format!("the smooth variable fillet failed its geometry check: {failure}")));
     }
     closed(body, made)

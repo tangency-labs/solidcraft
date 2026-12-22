@@ -1,0 +1,1 @@
+blend: a smooth variable fillet takes the equal-area section at each contact angle and traces a tangent join from the interior edge

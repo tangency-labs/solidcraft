@@ -1443,7 +1443,7 @@ impl FoldSide {
 // A Shaft Spline keeps every number of its teeth as an expression (28 of them), so it is larger than the
 // other variants. Boxing them would cost an allocation each, and a design holds one value per feature.
 #[allow(clippy::large_enum_variant)]
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk, solidcraft_derive::OmissibleFields)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FeatureKind {
     /// A feature a newer SolidCraft saved that this build can't read ([`crate::newer_file`]): it
@@ -1552,7 +1552,7 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "FilletStyle::is_constant")]
         style: FilletStyle,
         /// The section's contact order. Without a choice the legacy curvature type is G2 and the other types are G1.
-        #[serde(default, deserialize_with = "fillet_continuity", skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         continuity: Option<Continuity>,
         /// What to do when the radius is too large for the geometry around the edges.
         #[serde(default, skip_serializing_if = "FilletFit::is_exact")]
@@ -1590,6 +1590,12 @@ pub enum FeatureKind {
         /// ([`FilletOverflow::MISSING`], `format/v89/fillet-overflow.rs`).
         #[serde(default = "FilletOverflow::missing")]
         overflow: FilletOverflow,
+        /// The radii a fillet with `fit: reduce` was saved with by another version, each with what
+        /// it rounded; it keeps them where it rounds the same ([`crate::SavedRadii`],
+        /// `format/pending/fillet-saved-radii.rs`). Empty for a new fillet and one whose radius,
+        /// fit or number of picks an edit changed: those get the largest radius that fits now.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        saved_radii: Vec<crate::SavedRadii>,
     },
     Chamfer {
         edges: Vec<Position>,
@@ -4585,7 +4591,7 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "SurfaceFilletType::is_default")]
         section: SurfaceFilletType,
         /// The section's contact order. Without a choice the legacy curvature type is G2 and the other types are G1.
-        #[serde(default, deserialize_with = "fillet_continuity", skip_serializing_if = "Option::is_none")]
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         continuity: Option<Continuity>,
     },
     /// A chamfer between two surface bodies (#769): as [`FeatureKind::SurfaceFillet`], the two
@@ -5318,11 +5324,6 @@ impl PatchContinuity {
     pub fn is_g0(&self) -> bool {
         self.all == Continuity::G0 && self.edges.iter().all(|e| e.g == Continuity::G0)
     }
-}
-
-fn fillet_continuity<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<Continuity>, D::Error> {
-    // Native files and timeline edits use the same representation as the creation commands.
-    Ok(Option::<Continuity>::deserialize(d)?.filter(|g| *g != Continuity::G1))
 }
 
 fn patch_g0() -> Continuity {
@@ -7063,7 +7064,7 @@ pub fn part_scope_participants(component: u64) -> Vec<String> {
     vec![format!("{PART_SCOPE}{component}")]
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::OmissibleFields)]
 pub struct Feature {
     pub id: u64,
     pub name: String,
@@ -7213,8 +7214,26 @@ pub struct Feature {
     /// rigidly with it, while moves of the sketch's own component still propagate.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub profile_frame: Option<crate::Mat>,
-    #[serde(flatten)]
+    #[serde(flatten, deserialize_with = "read_feature_kind")]
     pub kind: FeatureKind,
+}
+
+/// Native designs and timeline edits both read a whole feature. Wait until
+/// its sizing method is known before dropping an explicit tangent default.
+fn read_feature_kind<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<FeatureKind, D::Error> {
+    let mut kind = FeatureKind::deserialize(d)?;
+    let (continuity, curvature) = match &mut kind {
+        FeatureKind::Fillet { style, continuity, .. } => (continuity, matches!(style, FilletStyle::Curvature)),
+        FeatureKind::SurfaceFillet { section, continuity, .. } => (continuity, matches!(section, SurfaceFilletType::Curvature)),
+        _ => return Ok(kind),
+    };
+    if *continuity == Some(Continuity::G1) {
+        if curvature {
+            return Err(serde::de::Error::custom("type curvature needs at least G2 continuity"));
+        }
+        *continuity = None;
+    }
+    Ok(kind)
 }
 
 /// Record `name` as the request in `slot` of `requests`; an empty name clears it.
@@ -8552,6 +8571,18 @@ impl Document {
         Ok(id)
     }
 
+    /// Reserve `count` consecutive identities in the saved counter and return the first.
+    /// Equivalent to calling [`Self::allocate_id`] `count` times without rescanning existing items.
+    pub fn allocate_ids(&mut self, count: usize) -> Result<u64> {
+        let first = self.next_item_id()?;
+        if count == 0 {
+            return Ok(first);
+        }
+        let n = u64::try_from(count).map_err(|_| DocError::Invalid("too many items in the design".into()))?;
+        self.next_id = first.checked_add(n).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
+        Ok(first)
+    }
+
     pub fn new(name: &str) -> Self {
         Document {
             load_warnings: Vec::new(),
@@ -8968,6 +8999,8 @@ impl Document {
             }
         }
         expected.rename_body_keys(&old, &new);
+        // The first edit after an undo raises the id counter past every id given out: not a change to a body.
+        expected.next_id = self.next_id;
         // The canvases the rename pointed at the new name ([`Document::rename_canvas_body`]).
         for (c, now) in expected.canvases.iter_mut().zip(&self.canvases) {
             if c.plane != now.plane && crate::clipboard::renamed_face_plane(&c.plane, &old, &new).as_ref() == Some(&now.plane) {
