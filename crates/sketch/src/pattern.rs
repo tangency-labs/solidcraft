@@ -1014,21 +1014,11 @@ fn copy_through(sk: &mut Sketch, cs: &[usize], ps: &[usize], f: &dyn Fn(Vec2) ->
     Ok((made, map))
 }
 
-/// The rigid motion (a turn and a shift) taking each pair's first point to its second, read
-/// from the first pair and the first pair whose start lies apart from it; a shift alone when
-/// every start coincides. None without a pair.
+/// The rigid motion (a turn and a shift) taking each pair's first point to its second, as
+/// solidcore fits it. None without a pair.
 fn rigid_motion(pairs: &[(Vec2, Vec2)]) -> Option<impl Fn(Vec2) -> Vec2> {
-    let (from, to) = *pairs.first()?;
-    let turn = pairs
-        .iter()
-        .find(|(f, _)| f.dist(from) > 1e-9)
-        .map(|(f, t)| {
-            let (df, dt) = (*f - from, *t - to);
-            dt.y.det_atan2(dt.x) - df.y.det_atan2(df.x)
-        })
-        .unwrap_or(0.0);
-    let spin = rotate(from, turn);
-    Some(move |p: Vec2| spin(p) + (to - from))
+    let motion = cad_geom::rigid::Rigid2::fitted(pairs)?;
+    Some(move |p: Vec2| motion.point(p))
 }
 
 fn rotate(c: Vec2, ang: f64) -> impl Fn(Vec2) -> Vec2 {
