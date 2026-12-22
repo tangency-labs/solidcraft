@@ -2164,7 +2164,8 @@ mod tests {
                 "mid":[[0.2,2],[{"distance":"22 mm"},3.5],[{"construct_point":"Guide"},1.5]]
             }),
         );
-        let body = &s.model.state().body("L").unwrap().body;
+        let state = s.model.state();
+        let body = &state.body("L").unwrap().body;
         let (sin, cos) = 0.2_f64.sin_cos();
         let target = Vec3::new(20.0 + 6.5 * sin, 10.0 - 6.5 * cos, 0.0);
         let miss = (0..body.edge_count()).filter_map(|i| solidcraft_kernel::edge_distance(body, i, target).unwrap()).fold(f64::INFINITY, f64::min);
