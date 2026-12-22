@@ -3848,8 +3848,11 @@ fn ball_on_wall_post(r: f64, h: f64) -> Body {
 
 /// For a failure's message: every edge use of the sphere face's loops after the post is joined
 /// to the ball, in loop order, with its ends on the body and in the sphere's parameters and the
-/// tolerances they are judged by (#32499). Read from the result's record, built again here.
+/// tolerances they are judged by, whether the boolean's seam repair takes the face up (an edge
+/// of it runs along the seam), and what that repair and the whole seam healing then do with it
+/// (#32499). Read from the result's record, built again here.
 fn ball_on_wall_loops(r: f64, h: f64, big: f64, y: f64) -> String {
+    use solidcore::heal::periodic_seams::{heal_periodic_seams, move_seams_of, runs_along_seam};
     use solidcore::surface::surface::SurfaceKind;
     use solidcore::topology::{edgeuse, face, trimming_tools, vertex, vertexuse};
     use std::fmt::Write as _;
@@ -3891,7 +3894,11 @@ fn ball_on_wall_loops(r: f64, h: f64, big: f64, y: f64) -> String {
             for eu in uses {
                 let e = edgeuse::p1::edge(&b, eu).unwrap().unwrap();
                 let edge_tolerance = b.edge(e).unwrap().tolerance;
-                let _ = writeln!(text, "  edge {e:?}, tolerance {edge_tolerance:e}");
+                let along = runs_along_seam(&k, &b, e, f);
+                let _ = writeln!(
+                    text,
+                    "  edge {e:?}, tolerance {edge_tolerance:e}, along the seam: {along:?}"
+                );
                 let mate = edgeuse::p1::mate(&b, eu).unwrap().unwrap();
                 for (end, at) in [("start", eu), ("end", mate)] {
                     let vu = edgeuse::p1::vertexuse(&b, at).unwrap().unwrap();
@@ -3918,7 +3925,13 @@ fn ball_on_wall_loops(r: f64, h: f64, big: f64, y: f64) -> String {
                 }
             }
         }
+        // the boolean drops this report, so ask again: first its own repair, which only moves
+        // a seam, then the whole healing
+        let moved = move_seams_of(&mut k, &mut b, &[f]);
+        let _ = writeln!(text, " seam move on {f:?}: {moved:?}");
     }
+    let healed = heal_periodic_seams(&mut k, &mut b);
+    let _ = writeln!(text, "whole seam healing: {healed:?}");
     text
 }
 
