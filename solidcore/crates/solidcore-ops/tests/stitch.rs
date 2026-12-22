@@ -2,7 +2,8 @@
 #![allow(clippy::unwrap_used)]
 
 use solidcore_ops::boolean::union_all;
-use solidcore_ops::stitch::{edges_on_shared_edges, gather, open_edges, sew, stitch};
+use solidcore_ops::cancel::{self, CancelToken};
+use solidcore_ops::stitch::{edges_on_shared_edges, gather, open_edges, open_slots, sew, stitch};
 use solidcore_ops::sweep::{extrude, planar_faces, Curve, DraftCorner};
 use solidcore_ops::{make_box, session, Body, Error};
 
@@ -135,6 +136,44 @@ fn an_edge_along_a_shared_one_is_listed_once() {
             let refused = edges_on_shared_edges(&sewn, &order, reach).unwrap_err();
             assert_eq!(refused, Error::Argument, "{reach}");
         }
+    }
+}
+
+/// A floor 40 x 40 and two walls on its sides at x 0 and y 0, each stopping 3 short of the corner:
+/// one slot, 3 wide, with both walls short of it. Stopped at any poll the search answers
+/// `Cancelled`, or the same slot where the poll stops nothing, and never that there is none.
+#[test]
+fn a_stopped_search_for_open_slots_is_a_stop() {
+    all_fixes();
+    let sheets = [
+        square(0.0, 40.0),
+        sheet(&[[3., 0., 0.], [40., 0., 0.], [40., 0., 20.], [3., 0., 20.]]),
+        sheet(&[[0., 3., 0.], [0., 40., 0.], [0., 40., 20.], [0., 3., 20.]]),
+    ];
+    let refs: Vec<&Body> = sheets.iter().collect();
+    let sewn = sew(&refs, 1e-6).unwrap().body;
+    let (_, order) = sewn.to_record().unwrap();
+    // Each sheet is one face, so any numbering tells them apart.
+    let of = [Some(0), Some(1), Some(2)];
+    let search = || open_slots(&sewn, &order, &of, 1e-6);
+    let counted = CancelToken::after_polls(u64::MAX);
+    let want = cancel::within(&counted, search).unwrap();
+    assert_eq!(want.len(), 1, "{want:?}");
+    assert!((want[0].gap - 3.0).abs() < 1e-6, "{want:?}");
+    assert!(want[0].other_short.is_some(), "{want:?}");
+    let polls = counted.polls().unwrap();
+    let mut cancelled = 0;
+    for n in 1..=polls {
+        match cancel::within(&CancelToken::after_polls(n), search) {
+            Err(Error::Cancelled) => cancelled += 1,
+            Ok(found) => assert_eq!(found, want, "poll {n}"),
+            Err(other) => panic!("poll {n} of {polls}: {other:?}"),
+        }
+    }
+    assert!(cancelled >= 3, "{cancelled} of {polls} cancelled");
+    for reach in [-1.0, f64::NAN, f64::INFINITY] {
+        let refused = open_slots(&sewn, &order, &of, reach).unwrap_err();
+        assert_eq!(refused, Error::Argument, "{reach}");
     }
 }
 

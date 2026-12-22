@@ -6356,7 +6356,7 @@ mod tests {
 
     /// What is open on purpose is no gap: a closed corner's rims; a sheet lower or narrower than its
     /// neighbour, whose side runs across the other's; two sheets a little apart side by side, or in
-    /// one plane; a sheet that stops further away than its own side is long (25 from the axis, 20
+    /// one plane; a sheet that stops too far away for its own side (9 from the axis, 20
     /// high); and a gap one body came with.
     #[test]
     fn sides_that_are_open_on_purpose_are_no_gap() {
@@ -6371,7 +6371,7 @@ mod tests {
             ("a narrower sheet", vec![floor.clone(), a.clone(), sheet(90.0, 30.0, 20.0)]),
             ("two side by side", vec![a.clone(), moved(&a, Vec3::new(0.0, 1.0, 0.0))]),
             ("two in one plane", vec![a.clone(), moved(&a, Vec3::new(41.0, 0.0, 0.0))]),
-            ("one far off", vec![floor.clone(), a.clone(), moved(&sheet(90.0, 15.0, 20.0), Vec3::new(0.0, 25.0, 0.0))]),
+            ("one far off", vec![floor.clone(), a.clone(), moved(&sheet(90.0, 31.0, 20.0), Vec3::new(0.0, 9.0, 0.0))]),
             ("a gap of one body", vec![one_body, moved(&floor, Vec3::new(0.0, 0.0, -30.0))]),
         ] {
             let found = gaps_between(&sheets.iter().collect::<Vec<_>>());

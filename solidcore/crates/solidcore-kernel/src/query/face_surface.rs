@@ -323,6 +323,19 @@ pub fn face_surface_heights(
             )
         })?
         .clone_for_evaluation()?;
+    // A plane needs no solve: its nearest point is the projection.
+    if let Some(AnalyticSupport::Plane { placement, .. }) = AnalyticSupport::of(&stored) {
+        let (origin, normal) = (placement.origin(), placement.z_axis());
+        let over = |p: &Point3| {
+            let height = (*p - origin).dot(normal).abs();
+            Some(SurfaceHeight {
+                height,
+                distance: height,
+                normal,
+            })
+        };
+        return Ok(points.iter().map(over).collect());
+    }
     let surface = untrimmed(k, stored, points)?;
     let domain = surface.natural_uv_domain_with_nurb(k)?;
     let tolerance = face::tolerance(brep, id)?;
