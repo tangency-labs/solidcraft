@@ -236,6 +236,41 @@ fn a_new_drawing_lists_only_the_formats() {
     assert!(crate::scenario::handle_at("dialog:list:drawing_settings_dates:computer").is_none());
 }
 
+/// The window's labels are each language's own words, looked up once: German's date is "Datum", which
+/// is also the English word for a tolerance's datum and was looked up again and shown as "Bezug".
+#[test]
+fn the_windows_labels_are_translated_once() {
+    crate::i18n::install();
+    for (language, labels) in [("en", ["Description", "Date", "Drawn", "Checked"]), ("de", ["Beschreibung", "Datum", "Gezeichnet", "Geprüft"])] {
+        let mut h = drawing();
+        h.app.preferences.language = language.into();
+        h.frames(3);
+        open_on(&mut h.app, DAY);
+        h.frames(3);
+        for label in labels {
+            // The label column of the row the window named so: what is written there is the word itself.
+            let column = crate::scenario::rect_of(&format!("dialog:label:{label}")).unwrap_or_else(|| panic!("{language}: no row {label}"));
+            let there = h.widgets(label).into_iter().any(|[x, y]| column.contains(egui::pos2(x as f32, y as f32)));
+            assert!(there, "{language}: the row {label} is labelled so");
+        }
+    }
+}
+
+/// The first row a placed revision table gives a drawing is in the drawing's language, not the app's,
+/// and in reading order, as the sheet sets right-to-left text itself (#22084); a regional tag reads its
+/// base language, and one without the words prints English.
+#[test]
+fn the_first_rows_words_are_in_the_drawings_language() {
+    crate::i18n::install();
+    let mut h = drawing();
+    h.app.preferences.language = "ja".into();
+    for (language, words) in [("de", "Erstausgabe"), ("de-AT", "Erstausgabe"), ("ar", "الإصدار الأول"), ("en", "First Issue"), ("fi", "First Issue")]
+    {
+        h.app.run("drawing.set", json!({"language": language})).unwrap();
+        assert_eq!(first_row(&h.app)["description"], words, "{language}");
+    }
+}
+
 /// The window belongs to the drawing it was opened on: while another design or drawing is shown it
 /// waits, hidden, and Esc there leaves it; back on its own drawing it shows again.
 #[test]

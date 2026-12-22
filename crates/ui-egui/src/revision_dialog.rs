@@ -204,9 +204,13 @@ pub fn new_row(app: &SolveApp, description: Option<&str>) -> serde_json::Value {
     serde_json::Value::Object(set)
 }
 
-/// The first row a placed revision table adds to a drawing with none: First Issue, as [`new_row`].
+/// The first row a placed revision table adds to a drawing with none: First Issue, as [`new_row`]. The
+/// words go on the paper, so they are in the drawing's language, and in reading order, as text stored
+/// in a design is; in English where that language lacks them.
 pub fn first_row(app: &SolveApp) -> serde_json::Value {
-    new_row(app, Some(tr!(app, "revision.first_issue")))
+    let language = app.session.drawing("drawing.revision_table").map(|drawing| drawing.language.clone()).unwrap_or_default();
+    let words = |language: &str| solidcraft_engine::paper_words::translated(language, "revision.first_issue");
+    new_row(app, Some(words(&language).or_else(|| words("en")).unwrap_or("First Issue")))
 }
 
 /// Today in the date format of the drawing shown: what a new revision row is dated.
@@ -260,6 +264,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         .actions(tr!("ui.heading_ok"), tr!("ui.cancel"), None)
         .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
         .show(ctx, true, |ui| {
+            // These labels are translated already. A second lookup would read German's "Datum" (a date)
+            // as the English word for a tolerance's datum and show "Bezug".
+            let labels = solidcraft_ui_text::resolved_labels();
             ui_kit::text_row(ui, tr!("revision.description"), &mut window.description, "");
             let chosen = selected(dates, &window.date);
             let picked = ui_kit::date_row(ui, tr!("revision.date"), &mut window.date, "revision_date", chosen, to_calendar(today()));
@@ -268,6 +275,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             }
             ui_kit::text_row(ui, tr!("revision.drawn"), &mut window.designer, "");
             ui_kit::text_row(ui, tr!("revision.checked"), &mut window.checker, "");
+            drop(labels);
             if let Some(error) = &window.error {
                 ui_kit::text(ui, error, ui_kit::Text::Error("add_revision_error"));
             }

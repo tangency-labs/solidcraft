@@ -94,8 +94,9 @@ pub fn english(id: &str) -> Option<&'static str> {
 /// Message `id` in the installed catalog for `language` or, failing that, its base language
 /// (`fr-CA`, then `fr`), in reading order; none when neither catalog has it. Read through
 /// [`Locale::reading`](solidcraft_ui_text::Locale::reading): the app embeds most catalogs as a
-/// table with no JSON, so the catalog's JSON alone would read as empty there.
-pub(crate) fn translated(language: &str, id: &str) -> Option<&'static str> {
+/// table with no JSON, so the catalog's JSON alone would read as empty there. The app reads by it a
+/// word it types onto a drawing for someone, a revision table's First Issue.
+pub fn translated(language: &str, id: &str) -> Option<&'static str> {
     let base = language.split(['-', '_']).next().unwrap_or(language);
     [language, base].into_iter().find_map(|tag| {
         let catalog = solidcraft_ui_text::locales().iter().find(|catalog| catalog.id.eq_ignore_ascii_case(tag))?;
