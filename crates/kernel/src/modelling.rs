@@ -895,9 +895,9 @@ pub fn mutual_trim_noted(a: &Body, b: &Body, keep_a: TrimKeep, keep_b: TrimKeep,
         return made.map(|(ta, tb)| (ta, tb, None));
     }
     match which(OpKind::Split) {
-        Which::Solidcore => crate::held_kernel::reran(OpKind::Split.name(), || {
-            solidcraft_kernel_solidcore::mutual_trim_noted(a, b, keep_a, keep_b, extend)
-        }),
+        Which::Solidcore => {
+            crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::mutual_trim_noted(a, b, keep_a, keep_b, extend))
+        }
     }
 }
 
