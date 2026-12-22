@@ -290,17 +290,32 @@ pub fn align_motion(doc: &Document, vals: &BTreeMap<String, Value>, kind: &Featu
     Ok(m)
 }
 
-/// Subtract the supporting solids, retaining the names of the faces that survive.
-fn rib_outside_supports(st: &ModelState, mut wall: Traced) -> Result<Traced> {
-    for mb in &st.bodies {
-        if mb.body.is_mesh() || mb.body.is_surface() {
-            continue;
-        }
-        let next = kernel::boolean(&wall.body, &mb.body, BoolOp::Cut)?
-            .ok_or_else(|| DocError::Invalid(format!("the wall lies entirely inside the part after trimming to {}", mb.name)))?;
-        wall = Traced::step(next, &[&wall, &mb.traced()]);
+/// A separate rib or web makes one fitted tool. Each cut keeps its own face lineage,
+/// including the face of the supporting solid where a wall ends.
+fn fitted_rib_tool(st: &ModelState, walls: Vec<Traced>, curves: &[String]) -> Result<Traced> {
+    let supports: Vec<_> = st.bodies.iter().filter(|b| !b.body.is_mesh() && !b.body.is_surface()).collect();
+    kernel::trim_and_union(
+        walls,
+        &supports,
+        |wall, mb| Ok(kernel::boolean(&wall.body, &mb.body, BoolOp::Cut)?.map(|next| Traced::step(next, &[wall, &mb.traced()]))),
+        |index, mb| {
+            let curve = curves.get(index).map(|id| format!(" along `{id}`")).unwrap_or_default();
+            DocError::Invalid(format!("the wall{curve} lies entirely inside the part after trimming to {}", mb.name))
+        },
+        union_all,
+    )?
+    .ok_or_else(|| DocError::Invalid("the rib made no solid".into()))
+}
+
+/// Pattern markers, member keys and path bounds rebuild the seed in the model *after*
+/// the feature ran. Its own separate result cannot support or trim that seed. Actual
+/// copies still meet every solid at their new placement.
+pub(super) fn rib_source_tools(vals: &BTreeMap<String, Value>, st: &ModelState, src: &Feature) -> Result<Vec<Traced>> {
+    let mut shown = targets_as_shown(st, src, &["*".to_string()])?;
+    if matches!(src.kind, FeatureKind::Rib { new_body: true, .. }) && shown.bodies.iter().any(|b| b.feature == src.id) {
+        shown.to_mut().bodies.retain(|b| b.feature != src.id);
     }
-    Ok(wall)
+    rib_tools(vals, &shown, src, None)
 }
 
 /// The walls of rib `f` (one per curve for a web), each run until it meets the bodies. `at`
@@ -349,9 +364,9 @@ pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Fea
     }
     if *new_body {
         // Join deliberately runs a wall a little way into its supports. A removable
-        // divider must end on those faces. Unite crossings before cutting so the
-        // common material belongs to just one body.
-        return intersection_tool_union(tools)?.into_iter().map(|tool| rib_outside_supports(st, tool)).collect();
+        // divider must end on those faces without losing any of its walls.
+        check_tool_budget(&tools)?;
+        return Ok(vec![fitted_rib_tool(st, tools, curves)?]);
     }
     Ok(tools)
 }
@@ -1082,7 +1097,7 @@ fn trim_rib_to_next_face(st: &ModelState, band: Traced, probes: &[Vec3]) -> Trac
     if probes.is_empty() || st.bodies.is_empty() {
         return band;
     }
-    let Ok(rem) = rib_outside_supports(st, band.clone()) else { return band };
+    let Ok(rem) = fitted_rib_tool(st, vec![band.clone()], &[]) else { return band };
     let Ok(lumps) = rem.body.lumps() else {
         return band;
     };

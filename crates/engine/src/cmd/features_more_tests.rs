@@ -768,8 +768,34 @@ fn rib_and_web_make_separate_fitted_walls() {
         run(&mut s, command, p);
         assert_eq!(measure(&mut s)["body_count"], 2);
         assert!(rel(body_volume(&s, "Base"), 40.0 * 30.0 * 3.0) < 1e-8);
+        let mut saved = s.model.saved(&s.doc).unwrap();
+        assert!(saved.supports_rib_new_body(&s.doc));
+        let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let manifest: Value = serde_json::from_reader(archive.by_name("cache/model.json").unwrap()).unwrap();
+        assert_eq!(manifest["format"], "solidcraft-model-cache/10+rib-new-body");
+        saved.records.as_object_mut().unwrap().remove("rib_new_body_records");
+        assert!(!saved.supports_rib_new_body(&s.doc));
+        assert!(solidcraft_doc::Model::adopt_from_another_build(&s.doc, &saved).is_err());
         assert!(rel(body_volume(&s, "Divider"), length * 2.0 * 12.0) < 1e-8);
     }
+}
+
+/// The first line is in free space, the second is buried in the block. Uniting
+/// the two walls first used to hide the loss of the second when cutting the block.
+#[test]
+fn new_body_web_reports_a_wall_entirely_inside_a_support() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":40,"width":20,"height":10,"corner":[0,0,0],"body_name":"Block"}));
+    run(&mut s, "sketch.create", json!({"plane":"XY","offset":5,"name":"R"}));
+    run(&mut s, "sketch.line", json!({"points":[[5,25],[35,25]],"ids":["free"]}));
+    run(&mut s, "sketch.line", json!({"points":[[5,10],[35,10]],"ids":["buried"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let before = s.doc.to_json();
+    let p = json!({"sketch":"R","curves":["free","buried"],"direction":"normal","depth":3,"thickness":2,"operation":"new"});
+    let error = s.execute("solid.web", &p).unwrap_err().to_string();
+    assert!(error.contains("buried") && error.contains("Block"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
 }
 
 #[test]
