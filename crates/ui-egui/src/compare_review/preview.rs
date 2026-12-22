@@ -309,7 +309,7 @@ mod tests {
         preview.store(&h.ctx, split, split.draw(&review));
         let image = preview.image().unwrap();
         assert_eq!(image.resolution(), split.size);
-        assert!(image.pixels().chunks_exact(128).all(|row| row[63] == split.divider && row[64] == split.divider));
+        assert!(image.pixels().as_chunks::<128>().0.iter().all(|row| row[63] == split.divider && row[64] == split.divider));
 
         preview.opacity = 0.5;
         assert!(preview.image().is_none());

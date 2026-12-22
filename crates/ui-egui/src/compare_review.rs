@@ -323,7 +323,8 @@ mod tests {
         let mut h = Harness::new();
         h.app.home.open = false;
         for (name, x) in [("A", 0), ("B", 3)] {
-            h.app.run("solid.box", json!({"body_name":name, "length":10, "width":8, "height":3, "corner":[x,0,0],"operation":"new"})).unwrap();
+            let result = h.app.run("solid.box", json!({"body_name":name, "length":10, "width":8, "height":3, "corner":[x,0,0],"operation":"new"}));
+            assert!(result.is_ok(), "creating box {name} failed with {result:?}");
         }
         h.app.session.selection = vec![Sel::Body { name: "B".into() }, Sel::Body { name: "A".into() }];
         h.app.start("inspect.compare");
@@ -332,7 +333,7 @@ mod tests {
     }
 
     fn click(h: &mut Harness, handle: &str) {
-        h.step(&json!({"click": {"handle": handle}})).unwrap();
+        assert_eq!(h.step(&json!({"click": {"handle": handle}})), Ok(()), "clicking {handle}");
         h.frames(3);
     }
 
