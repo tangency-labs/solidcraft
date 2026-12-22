@@ -1581,7 +1581,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(cmd(app, "solid.shell", "Shell"));
         v.push(cmd(app, "solid.dome", "Dome"));
         if crate::joint_handles::selected_occurrence(app).is_some() {
-            v.push(cmd(app, "occurrence.move", "Move"));
+            v.push(cmd(app, "occurrence.move", "Move/Copy"));
         }
         // A fillet's or chamfer's face: its editor opens with the arrow and value box on the edge
         // of the face right-clicked, as a double-click there opens it (#4986), not on the
