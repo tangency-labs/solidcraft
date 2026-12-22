@@ -1341,6 +1341,9 @@ struct ConcaveTrim {
     auto_turn_asked: std::cell::Cell<bool>,
     /// A session of the blend came to a Turn corner ([`FilletSession::met_a_turn`]).
     met_a_turn: std::cell::Cell<bool>,
+    /// Why the last session left a joint of two variable rounds unbuilt
+    /// ([`FilletSession::unbuilt_law_joint`]).
+    unbuilt_joint: std::cell::Cell<Option<String>>,
     /// Lone rounds keep the far edges of faces they are bigger than ([`EdgeOverflow`]).
     keep_edges: bool,
     /// Its sessions build an End across a notch split along the notch's line
@@ -1378,6 +1381,7 @@ impl ConcaveTrim {
             taken: std::cell::Cell::new(false),
             auto_turn_asked: std::cell::Cell::new(false),
             met_a_turn: std::cell::Cell::new(false),
+            unbuilt_joint: std::cell::Cell::new(None),
             keep_edges: true,
             split_ends_at_notches: false,
         }
@@ -1945,6 +1949,9 @@ fn pass_on(
         if s.met_a_turn() {
             p.trim.met_a_turn.set(true);
         }
+        p.trim
+            .unbuilt_joint
+            .set(s.unbuilt_law_joint().map(str::to_owned));
         ran
     };
     let (set_back, marked) = match done? {
@@ -9035,7 +9042,7 @@ pub fn fillet_variable_chain_from_section(
                 .into_iter()
                 .map(|law| law.with_section(section))
                 .collect();
-            let expect = blend_expect(k, b, contract)?;
+            let expect = blend_expect(k, b, contract)?.naming_checks();
             let (r0, r1) = (
                 radii.first().copied().unwrap_or(0.0),
                 radii.last().copied().unwrap_or(0.0),
@@ -9059,7 +9066,8 @@ pub fn fillet_variable_chain_from_section(
             if let Err(e) = pass_or_refuse(k, b, p)? {
                 return Ok(Err(e));
             }
-            done(k, b, expect, contract)
+            let made = done(k, b, expect, contract)?;
+            Ok(made.map_err(|e| e.with_unbuilt_joint(trim.unbuilt_joint.take())))
         })?
     })
 }

@@ -82,6 +82,18 @@ pub enum Error {
     /// validity check at level 2 where its solid input passes it return this one.
     #[non_exhaustive]
     NotSolidBecause(SolidTest),
+    /// [`Error::NotSolidBecause`] with what the check found, from a call that names it: a
+    /// variable round along a chain ([`crate::blend::fillet_variable_chain_from`]). It reads as
+    /// that error does, then says the rest.
+    #[non_exhaustive]
+    NotSolidChecked {
+        /// The test the body fails.
+        test: SolidTest,
+        /// The first failed tests of the check, by number, subject and entity kind.
+        checks: String,
+        /// Why a joint between two of its rounds was not built, where one was not.
+        unbuilt_joint: Option<String>,
+    },
     /// No room for the operation: faces moved in or a closed sheet thickened inward leave none
     /// inside the body, or a blend is larger than the faces it rolls on allow. A shell's wall
     /// that leaves none is [`Error::WallLeavesNoRoom`].
@@ -656,7 +668,18 @@ impl Error {
         Self::NotSolidBecause(test)
     }
 
-    /// The test a body failed where this is [`Error::NotSolidBecause`], and `None` for every
+    /// This refusal with `why` a joint of its rounds was not built, where it is one that names
+    /// its checks.
+    #[must_use]
+    pub(crate) fn with_unbuilt_joint(mut self, why: Option<String>) -> Self {
+        if let Error::NotSolidChecked { unbuilt_joint, .. } = &mut self {
+            *unbuilt_joint = why;
+        }
+        self
+    }
+
+    /// The test a body failed where this is [`Error::NotSolidBecause`] or
+    /// [`Error::NotSolidChecked`], and `None` for every
     /// other error. A caller can then tell a body that is not a solid from one whose volume's
     /// sign the kernel could not prove ([`SolidTest::VolumeUndecided`]), which is undecided
     /// rather than refused. The variant is `#[non_exhaustive]`, so this is how a caller outside
@@ -664,7 +687,7 @@ impl Error {
     #[must_use]
     pub const fn not_solid_test(&self) -> Option<SolidTest> {
         match self {
-            Error::NotSolidBecause(test) => Some(*test),
+            Error::NotSolidBecause(test) | Error::NotSolidChecked { test, .. } => Some(*test),
             _ => None,
         }
     }
@@ -726,7 +749,8 @@ impl Error {
             Error::Empty => "Empty",
             Error::EmptyRefuted { .. } => "EmptyRefuted",
             Error::NotSolid => "NotSolid",
-            Error::NotSolidBecause(..) => "NotSolidBecause",
+            // the same refusal, saying more: one code
+            Error::NotSolidBecause(..) | Error::NotSolidChecked { .. } => "NotSolidBecause",
             // the same refusal as `NoRoom`, sized: its code stays the one a shell gave before
             Error::NoRoom | Error::WallLeavesNoRoom { .. } => "NoRoom",
             Error::WallsTouch => "WallsTouch",
@@ -978,6 +1002,7 @@ impl Error {
             | Error::Empty
             | Error::NotSolid
             | Error::NotSolidBecause(..)
+            | Error::NotSolidChecked { .. }
             | Error::NoRoom
             | Error::BlendNotCertified { .. }
             | Error::FaceClosesToPoint { .. }
@@ -1852,6 +1877,20 @@ impl std::fmt::Display for Error {
             Error::NotSolid => write!(f, "the result is not a closed solid"),
             Error::NotSolidBecause(test) => {
                 write!(f, "the body is not a closed solid facing out: {test}")
+            }
+            Error::NotSolidChecked {
+                test,
+                checks,
+                unbuilt_joint,
+            } => {
+                write!(f, "the body is not a closed solid facing out: {test}")?;
+                if !checks.is_empty() {
+                    write!(f, " ({checks})")?;
+                }
+                if let Some(why) = unbuilt_joint {
+                    write!(f, "; the joint between two of its rounds was not built: {why}")?;
+                }
+                Ok(())
             }
             Error::NoRoom => write!(f, "no room"),
             &Error::WallLeavesNoRoom {

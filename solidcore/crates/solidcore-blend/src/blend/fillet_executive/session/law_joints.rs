@@ -125,6 +125,13 @@ impl FilletSession<'_> {
         Ok(joints)
     }
 
+    /// (not upstream) Why the first joint of two variable rounds this session was to build
+    /// was left as the merge made it, with the distance measured where there is one.
+    #[must_use]
+    pub fn unbuilt_law_joint(&self) -> Option<&str> {
+        self.objects.unbuilt_law_joint.as_deref()
+    }
+
     /// Builds each of `joints` whose two rounds end too far apart for one edge. Where one
     /// cannot be built, the target is put back as it was before them.
     ///
@@ -144,10 +151,14 @@ impl FilletSession<'_> {
         let editing = self.objects.target.editing_enabled();
         self.objects.target.set_editing_enabled(true);
         let mut result = Ok(());
+        let mut unbuilt = None;
         for joint in joints {
-            result = self.build_law_joint(k, joint);
-            if result.is_err() {
-                break;
+            match self.build_law_joint(k, joint) {
+                Ok(why) => unbuilt = unbuilt.or(why),
+                Err(e) => {
+                    result = Err(e);
+                    break;
+                }
             }
         }
         self.objects.target.set_editing_enabled(editing);
@@ -164,27 +175,36 @@ impl FilletSession<'_> {
                 self.objects.target.restore(saved);
                 self.objects.notification_records = records;
                 self.objects.attributes = attributes;
+                self.objects.unbuilt_law_joint = Some(format!("building it failed: {e}"));
                 Ok(())
             }
-            result => result,
+            result => {
+                self.objects.unbuilt_law_joint = unbuilt;
+                result
+            }
         }
     }
 
     /// Builds one joint as a law corner between its two rounds, where no valid edge covers the
-    /// distance between their touch circles.
+    /// distance between their touch circles. `Some` says why a joint it was to build was left
+    /// as the merge made it.
     ///
     /// # Errors
     /// Those of the evaluations and of [`Self::build_corners_between`].
-    fn build_law_joint(&mut self, k: &mut Kernel, joint: &RoundJoint) -> Result<()> {
+    fn build_law_joint(&mut self, k: &mut Kernel, joint: &RoundJoint) -> Result<Option<String>> {
         let target = &mut *self.objects.target;
         let Some((shared, faces)) = joint_edge(target, joint)? else {
-            return Ok(());
+            return Ok(Some(
+                "no edge two faces share runs between its rail points".to_owned(),
+            ));
         };
-        let [Some(before), Some(after)] = [
-            side_of(k, target, faces[0], shared, joint)?,
-            side_of(k, target, faces[1], shared, joint)?,
-        ] else {
-            return Ok(());
+        let before = match side_of(k, target, faces[0], shared, joint)? {
+            Ok(side) => side,
+            Err(why) => return Ok(Some(format!("on its first round, {why}"))),
+        };
+        let after = match side_of(k, target, faces[1], shared, joint)? {
+            Ok(side) => side,
+            Err(why) => return Ok(Some(format!("on its second round, {why}"))),
         };
         // the circles' middles are where they are farthest apart, and the merge's edge between
         // them has twice its distance from its faces as its tolerance
@@ -194,10 +214,12 @@ impl FilletSession<'_> {
             || (covered(target, 2.0 * gap.length())
                 && covered(target, edge::tolerance(target, shared)?))
         {
-            return Ok(());
+            return Ok(None);
         }
         let Some((centre, radius)) = ball_through(joint.rails, before.normals) else {
-            return Ok(());
+            return Ok(Some(
+                "no ball touches both rounds at its rail points".to_owned(),
+            ));
         };
         let ahead = gap.dot(before.off);
         let kind = if ahead > joint.tolerance {
@@ -205,7 +227,11 @@ impl FilletSession<'_> {
         } else if ahead < -joint.tolerance {
             LawCornerKind::Peak
         } else {
-            return Ok(());
+            return Ok(Some(format!(
+                "its circles are {:e} apart but {ahead:e} along the first round, within {:e}",
+                gap.length(),
+                joint.tolerance
+            )));
         };
 
         // the edge's tolerance covered the gap, and its vertices took it: both are back to
@@ -256,7 +282,8 @@ impl FilletSession<'_> {
                 of.push(found.ok_or_else(no_surface)?);
             }
             Ok(of)
-        })
+        })?;
+        Ok(None)
     }
 }
 
@@ -295,16 +322,16 @@ fn joint_edge(b: &Brep, joint: &RoundJoint) -> Result<Option<(EdgeId, [FaceId; 2
 }
 
 /// `face`'s side of the joint at its edge `e`: its surface ended on the section through both
-/// rail points. `None` where no one section of the surface runs through both.
+/// rail points. The inner error says why where no one section of the surface runs through both.
 fn side_of(
     k: &Kernel,
     b: &mut Brep,
     face: FaceId,
     e: EdgeId,
     joint: &RoundJoint,
-) -> Result<Option<JointSide>> {
+) -> Result<std::result::Result<JointSide, String>> {
     let Some(surface) = face_surface(b, face)?.cloned() else {
-        return Ok(None);
+        return Ok(Err("its face has no surface".to_owned()));
     };
     let mut on_face = None;
     for eu in edge::edgeuses(b, e, None, None)? {
@@ -314,11 +341,11 @@ fn side_of(
         }
     }
     let Some(eu) = on_face else {
-        return Ok(None);
+        return Ok(Err("its face does not use the edge".to_owned()));
     };
     get_or_create_uv_trim_curve(k, b, eu, false, false, false)?.status?;
     let (Some(trim), _) = eu1::uv_trim_curve(b, eu)? else {
-        return Ok(None);
+        return Ok(Err("the edge has no trim on its face".to_owned()));
     };
     let interval = trim.natural_interval();
     let ends = [
@@ -342,11 +369,11 @@ fn side_of(
                 at.first().and_then(|row| row.first()),
                 at.get(1).and_then(|row| row.first()),
             ) else {
-                return Ok(None);
+                return Ok(Err("its surface has no derivative along a rail".to_owned()));
             };
             let speed = along.dot(along);
             if speed <= EFF_ZERO || speed.is_nan() {
-                return Ok(None);
+                return Ok(Err("its surface stands still along a rail".to_owned()));
             }
             let along_rail = uv.x + (rail - point).dot(along) / speed;
             uv.x = along_rail.max(domain.min().x).min(domain.max().x);
@@ -359,7 +386,15 @@ fn side_of(
             .evaluate_point(k, *uv)?
             .closer_than(joint.tolerance, rail)
         {
-            return Ok(None);
+            let off = surface.evaluate_point(k, *uv)?.distance(rail);
+            return Ok(Err(format!(
+                "its section at u {u} is {off:e} off a rail point, past {:e}, at v {} of \
+                 {} to {}",
+                joint.tolerance,
+                uv.y,
+                domain.min().y,
+                domain.max().y
+            )));
         }
     }
     let normals = [
@@ -394,14 +429,14 @@ fn side_of(
         at.first().and_then(|row| row.first()),
         at.get(1).and_then(|row| row.first()),
     ) else {
-        return Ok(None);
+        return Ok(Err("its surface has no derivative at its end".to_owned()));
     };
     let length = along.length();
     if length <= EFF_ZERO || length.is_nan() {
-        return Ok(None);
+        return Ok(Err("its end has no direction off the round".to_owned()));
     }
     let off = along * (if ends_here { 1.0 } else { -1.0 } / length);
-    Ok(Some(JointSide {
+    Ok(Ok(JointSide {
         piece,
         u,
         middle,
