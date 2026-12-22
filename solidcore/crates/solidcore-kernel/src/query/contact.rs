@@ -52,7 +52,7 @@ use crate::kernel::Kernel;
 use crate::mass::integrator::properties::{no_unsure_region, region_material};
 use crate::math::{Point3, Vec3};
 use crate::query::api_queries::{
-    edge_closest_point, face_bounding_box, face_classify_uv, surface_closest_point,
+    brep_ray_box, edge_closest_point, face_bounding_box, face_classify_uv, surface_closest_point,
 };
 use crate::query::brep::{BrepClassifier, BrepQuery};
 use crate::query::distance_bound::{plane_distance_lower_bound, BezierPatches, Piece};
@@ -1086,7 +1086,14 @@ pub fn solid_gap(
             "a gap needs a positive width and a non-negative cutoff",
         ));
     }
-    let (a_box, b_box) = (body_box(k, a)?, body_box(k, b)?);
+    k.check_cancelled(CALL)?;
+    // The face boxes used to choose an origin can miss the interior of a
+    // ruled face. Only the enclosing ray boxes can rule out containment.
+    let enclosing = |body: &Brep| -> Result<_> {
+        let b = brep_ray_box(k, body)?;
+        Ok((b.min(), b.max()))
+    };
+    let (a_box, b_box) = (enclosing(a)?, enclosing(b)?);
     let scale = [a_box.0, a_box.1, b_box.0, b_box.1]
         .into_iter()
         .flat_map(Point3::to_array)
