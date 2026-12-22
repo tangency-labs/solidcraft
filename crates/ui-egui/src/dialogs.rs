@@ -10976,9 +10976,11 @@ fn pattern_to_world(s: &Session, f: &mut solidcraft_engine::doc::Feature) {
     }
 }
 
-/// The feature dialog's current operation name for a reviewed issue draft.
+/// The feature dialog's operation name in English, as a reviewed issue draft and `ui.inspect` name
+/// it. A title kept as a message id (the plane Dimension tool's `ui.model_gdt.dimension_title`)
+/// reads as its words, never as the id (#35651).
 pub(crate) fn report_title(d: &Dialog) -> String {
-    title_of(d).to_string()
+    solidcraft_ui_text::Locale::for_language("en").label(title_of(d)).to_string()
 }
 
 fn ink_scale_factor(app: &SolveApp, factor: &str) -> Result<f64, &'static str> {

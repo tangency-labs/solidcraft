@@ -2192,6 +2192,13 @@ pub enum FeatureKind {
         /// connectors): the loft then meets every section and follows every rail.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         rails_leaning: bool,
+        /// The sections are spaced by points on them (#33625), as every loft made since is, so where
+        /// the loft lies does not change its shape. Off in a loft saved before: through arcs,
+        /// ellipses or conics it is spaced as it was then, so its shape stays as it was
+        /// (`format/pending/loft-measured-spacing.rs`), whatever an edit changes: only a loft made
+        /// anew has it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        measured_spacing: bool,
     },
     /// Sweep profiles along a chain of sketch curves, or along a chain of a body's edges.
     Sweep {
@@ -4186,6 +4193,13 @@ pub enum FeatureKind {
         /// connectors): the loft then meets every section and follows every rail.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         rails_leaning: bool,
+        /// The sections are spaced by points on them (#33625), as every loft made since is, so where
+        /// the loft lies does not change its shape. Off in a loft saved before: through arcs,
+        /// ellipses or conics it is spaced as it was then, so its shape stays as it was
+        /// (`format/pending/loft-measured-spacing.rs`), whatever an edit changes: only a loft made
+        /// anew has it.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        measured_spacing: bool,
     },
     /// The faces at `faces` copied out at a signed `distance` along their normals as a new
     /// surface body (0 copies them); `chain` takes each pick's whole smooth chain of faces;
