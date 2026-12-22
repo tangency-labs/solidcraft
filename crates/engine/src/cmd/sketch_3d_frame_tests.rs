@@ -571,6 +571,7 @@ fn create3d_starts_a_3d_sketch_with_no_plane_in_one_undo_step() {
     assert_eq!(s.active_sketch, Some(sketch), "the new sketch is the one being edited");
     assert_eq!(s.undo.len(), undo + 1, "the sketch and its 3D option are one undo step");
     assert!(rests_on_xy_with_3d_on(&s, sketch));
+    assert!(s.doc.sketch(sketch).unwrap().view.no_plane_chosen, "and says nobody chose that plane");
     // The 3D tools are offered at once: no plane to pick, no option to turn on.
     for id in ["sketch.line3d", "sketch.spline3d", "sketch.arc3d", "sketch.point3d"] {
         let info = crate::cmd::find_command(id).unwrap().info(&s);

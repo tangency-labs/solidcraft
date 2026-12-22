@@ -5467,6 +5467,7 @@ fn fingerprint_sketch(sk: &mut solidcraft_sketch::Sketch) {
     quantize(sk);
     sk.clear_id_counters();
     sk.view.color = None;
+    sk.view.no_plane_chosen = false;
 }
 
 /// A feature as fingerprinted: its definition, a sketch's stored solve quantized, an imported

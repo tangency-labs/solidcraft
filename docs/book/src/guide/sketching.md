@@ -582,8 +582,11 @@ kind of spline as a path or a rail.
 
 **3D Sketch**, in the menu of the Model tab's Sketch panel, starts such a sketch in one step: it
 asks for no plane, turns 3D Sketch on and starts 3D Line, and the view stays as it is. The sketch
-rests on the XY origin plane of the active component, so a click in empty space lands there. To
-leave that plane, snap to a vertex, edge or face of the model or to a point already drawn in 3D,
+rests on the XY origin plane of the active component. With a 3D tool, a click in empty space lands
+on the XY, YZ or ZX plane that faces the view, through the last point placed: turn the view to a
+side to draw on that side. The label beside the cursor names the plane. (A sketch on a plane you
+picked, with 3D Sketch turned on afterwards, keeps that plane for such clicks.) To land elsewhere,
+snap to a vertex, edge or face of the model or to a point already drawn in 3D,
 or finish the line, click one of its points and drag the X, Y or Z arrow.
 
 **Fillet** rounds the corner where two 3D lines share an end point, for the bends of a tube or

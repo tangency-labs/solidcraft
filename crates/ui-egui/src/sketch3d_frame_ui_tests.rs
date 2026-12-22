@@ -1673,12 +1673,93 @@ fn a_2d_sketch_session_is_unchanged_by_the_3d_drawing_plane() {
     for want in [Vec3::new(10.0, 20.0, 0.0), Vec3::new(35.0, 5.0, 0.0)] {
         assert!(ends.iter().any(|p| p.dist(want) < 1e-3), "{want:?} in {ends:?}");
     }
-    // The same sketch with 3D Sketch on: the planar tools still take the sketch plane.
+    // The same sketch with 3D Sketch on: its plane was picked, so every tool still takes it.
     h.app.run("sketch.options", json!({"sketch_3d":true})).unwrap();
     h.frames(2);
     let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
-    for tool in ["sketch.line", "sketch.arc.three_point", "sketch.spline.fit_point", "sketch.point", "sketch.spline.control_point"] {
+    for tool in PLANAR_TOOLS.into_iter().chain(FREE_TOOLS) {
+        assert_eq!(crate::sketch3d::drawing_plane(&h.app, tool, &proj).unwrap(), (flat, "Plane"), "{tool} on a picked plane");
+    }
+    h.app.run("sketch.finish", json!({})).unwrap();
+    // A sketch started by 3D Sketch, seen from the same side: only the 3D tools leave its plane.
+    h.app.run("sketch.create3d", json!({})).unwrap();
+    h.app.cam.yaw = 0.2;
+    h.app.cam.pitch = 20f64.to_radians();
+    h.frames(2);
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    for tool in PLANAR_TOOLS {
         assert_eq!(crate::sketch3d::drawing_plane(&h.app, tool, &proj).unwrap(), (flat, "Plane"), "{tool} in a 3D sketch");
     }
-    assert_eq!(crate::sketch3d::drawing_plane(&h.app, "sketch.line3d", &proj).unwrap().1, "ZX");
+    for tool in FREE_TOOLS {
+        assert_eq!(crate::sketch3d::drawing_plane(&h.app, tool, &proj).unwrap().1, "ZX", "{tool} in a 3D sketch");
+    }
+}
+
+const PLANAR_TOOLS: [&str; 5] = ["sketch.line", "sketch.arc.three_point", "sketch.spline.fit_point", "sketch.point", "sketch.spline.control_point"];
+const FREE_TOOLS: [&str; 5] = ["sketch.line3d", "sketch.arc3d", "sketch.spline3d", "sketch.spline3d.control_point", "sketch.point3d"];
+
+/// The height of the plane `tool` draws on from the top view, where it must be XY.
+fn height_from_the_top(h: &mut crate::scenario::Harness, tool: &str) -> f64 {
+    h.call("ui.view", json!({"view":"top"}));
+    h.frames(3);
+    let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+    let (plane, name) = crate::sketch3d::drawing_plane(&h.app, tool, &proj).unwrap();
+    assert_eq!(name, "XY");
+    plane.origin.z
+}
+
+/// #19426: the 3D Point tool draws through its last point too. A point placed from the front at
+/// z = 20 puts the next one, clicked in empty space from the top, at z = 20 and not back at 0.
+#[test]
+fn a_3d_point_lands_at_the_last_points_height() {
+    let (mut h, sketch) = empty_3d_sketch("front", "sketch.point3d");
+    h.step(&json!({"click":{"world":[10, 0, 20]}})).unwrap();
+    let first = fit_points(&h, sketch)[0][0];
+    assert!(first.dist(Vec3::new(10.0, 0.0, 20.0)) < 1e-3, "{first:?}");
+    assert!((height_from_the_top(&mut h, "sketch.point3d") - first.z).abs() < 1e-9);
+    h.step(&json!({"click":{"world":[40, 30, 20]}})).unwrap();
+    let points = fit_points(&h, sketch);
+    assert_eq!(points.len(), 2, "{points:?}");
+    let second = points[1][0];
+    assert!(second.dist(Vec3::new(40.0, 30.0, 20.0)) < 1e-3 && (second.z - first.z).abs() < 1e-9, "{second:?}");
+    // Undone, a point is no longer the last one placed: with none left, the origin is.
+    for _ in 0..2 {
+        h.app.run("edit.undo", json!({})).unwrap();
+    }
+    h.frames(2);
+    assert_eq!(height_from_the_top(&mut h, "sketch.point3d"), 0.0);
+}
+
+/// #19426: the last point stays the last one when its curve is finished, and for the next tool,
+/// but not in another sketch.
+#[test]
+fn a_new_3d_curve_starts_at_the_finished_ones_last_point() {
+    let (mut h, sketch) = empty_3d_sketch("front", "sketch.line3d");
+    h.step(&json!({"click":{"world":[10, 0, 20]}})).unwrap();
+    h.step(&json!({"click":{"world":[30, 0, 5]}})).unwrap();
+    h.step(&json!({"key":"Escape"})).unwrap();
+    assert!(h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line3d"), "the tool stays for the next line");
+    let end = fit_points(&h, sketch)[0][1];
+    assert!(end.dist(Vec3::new(30.0, 0.0, 5.0)) < 1e-3, "{end:?}");
+    assert!((height_from_the_top(&mut h, "sketch.line3d") - end.z).abs() < 1e-9);
+    h.step(&json!({"click":{"world":[40, 30, 5]}})).unwrap();
+    h.step(&json!({"click":{"world":[50, 10, 5]}})).unwrap();
+    h.step(&json!({"key":"Escape"})).unwrap();
+    let wires = fit_points(&h, sketch);
+    assert_eq!(wires.len(), 2, "{wires:?}");
+    assert!(wires[1].iter().all(|p| (p.z - end.z).abs() < 1e-9), "{wires:?}");
+    // A 3D Arc goes on from there, and its third click is then the last point.
+    h.app.start("sketch.arc3d");
+    h.call("ui.view", json!({"view":"front"}));
+    h.frames(3);
+    for p in [[-20, 10, 5], [0, 10, 5], [-10, 10, 15]] {
+        h.step(&json!({"click":{"world":p}})).unwrap();
+    }
+    let wires = fit_points(&h, sketch);
+    assert_eq!(wires.len(), 3, "{wires:?}");
+    assert!(wires[2].iter().all(|p| (p.y - 10.0).abs() < 1e-3), "on the ZX plane through the last point: {wires:?}");
+    assert!((height_from_the_top(&mut h, "sketch.spline3d") - 15.0).abs() < 1e-3);
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("sketch.create3d", json!({})).unwrap();
+    assert_eq!(height_from_the_top(&mut h, "sketch.line3d"), 0.0, "a new sketch starts at its origin");
 }

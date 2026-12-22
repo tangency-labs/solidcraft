@@ -17,10 +17,10 @@
 //! `sketch.line`, `sketch.arc.three_point`, `sketch.spline.fit_point` and
 //! `sketch.spline.control_point`.
 //! The Older sketch move handles preference gives a clicked drawn point arrows of its own instead.
-//! A click of a dedicated 3D tool that snaps to nothing lands on a drawing plane through the last
-//! point the tool took: whichever of the sketch frame's XY, YZ and ZX planes faces the view most
-//! squarely, the sketch plane on a near tie (#19426). The planar tools, and every 2D sketch, keep
-//! the sketch plane.
+//! In a sketch started by 3D Sketch, a click of a dedicated 3D tool that snaps to nothing lands on
+//! a drawing plane through the last point placed: whichever of the sketch frame's XY, YZ and ZX
+//! planes faces the view most squarely, the sketch plane on a near tie (#19426). The planar tools,
+//! every sketch on a picked plane and every 2D sketch keep the sketch plane.
 
 use solidcraft_engine::geom::prelude::*;
 use std::cell::RefCell;
@@ -38,6 +38,8 @@ use solidcraft_theme::Tokens;
 thread_local! {
     /// Points of the curve being drawn in 3D (with the tool they belong to).
     static CHAIN: RefCell<(Option<&'static str>, Vec<Vec3>)> = const { RefCell::new((None, Vec::new())) };
+    /// The last point a finished curve of a dedicated 3D tool placed, for the drawing plane.
+    static LAST: RefCell<Option<Picked>> = const { RefCell::new(None) };
     /// The selected drawn 3D point, for Delete and Move/Copy.
     static SELECTED: RefCell<Option<Picked>> = const { RefCell::new(None) };
     /// A drawn point being dragged.
@@ -236,25 +238,40 @@ fn free_tool(cmd: &str) -> bool {
 pub(crate) const SIDE_MARGIN: f64 = 0.05;
 
 /// The plane a click of `cmd`'s tool lands on when it snaps to nothing, in the 3D sketch being
-/// edited, with its name as shown beside the cursor. For the dedicated 3D tools: through the last
-/// point the tool took (the sketch origin before the first), the one of the sketch frame's XY, YZ
-/// and ZX planes that faces the view most squarely ([`SIDE_MARGIN`]), so turning the view to look
-/// at a side draws on that side (#19426). Every other tool, and every 2D sketch: the sketch plane,
-/// as always.
+/// edited, with its name as shown beside the cursor. For the dedicated 3D tools in a sketch started
+/// by 3D Sketch: through the last point placed (the sketch origin before the first), the one of the
+/// sketch frame's XY, YZ and ZX planes that faces the view most squarely ([`SIDE_MARGIN`]), so
+/// turning the view to look at a side draws on that side (#19426). Every other tool, a sketch whose
+/// plane was picked, and every 2D sketch: the sketch plane, as always.
 pub(crate) fn drawing_plane(app: &SolveApp, cmd: &str, proj: &Proj) -> Option<(Plane, &'static str)> {
     let st = crate::open_meshing::session_world(&app.session);
     let ss = app.session.active_sketch.and_then(|s| st.sketch(s))?;
-    if !ss.sketch.view.three_d || !free_tool(cmd) {
+    let view = &ss.sketch.view;
+    if !view.three_d || !view.no_plane_chosen || !free_tool(cmd) {
         return Some((ss.plane, "Plane"));
     }
     let last = CHAIN.with(|c| {
         let c = c.borrow();
         c.1.last().copied().filter(|_| c.0 == Some(cmd))
     });
+    let last = last.or_else(|| last_placed(app));
     // The kernel says which of the sketch frame's planes faces the view, as the plane through
     // the last point.
     let (which, plane) = cad_geom::sketch::plane_frame_facing(&ss.plane, proj.cam.back(), last.unwrap_or(ss.plane.origin), SIDE_MARGIN)?;
     Some((plane, ["XY", "YZ", "ZX"][which]))
+}
+
+/// Remember `p`, the last point clicked of the curve or point just made, by the drawn point it
+/// became: it is followed when it moves, and forgotten when it is deleted or undone.
+fn remember_last(app: &SolveApp, p: Vec3) {
+    let made = drawn_points(app).into_iter().rev().find(|(_, _, q)| q.dist(p) < 1e-6).map(|(wire, index, _)| (wire, index));
+    LAST.with(|l| *l.borrow_mut() = picked_as(app, made));
+}
+
+/// Where the last point placed is now, in the sketch being edited.
+fn last_placed(app: &SolveApp) -> Option<Vec3> {
+    let (wire, index) = in_open_sketch(app, LAST.with(|l| l.borrow().clone()))?;
+    drawn_points(app).into_iter().find(|(id, k, _)| *id == wire && *k == index).map(|(_, _, p)| p)
 }
 
 /// The point `cmd`'s tool takes under the cursor: [`point_at`]'s snap, or where that snaps to
@@ -439,6 +456,9 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) -> 
         "sketch.point3d" => {
             // The dedicated 3D Point tool: every click is a world point, and the tool stays.
             let r = app.run("sketch.point3d", json!({"point": [p.x, p.y, p.z]}));
+            if r.is_ok() {
+                remember_last(app, p);
+            }
             report(app, r);
         }
         "sketch.line" => {
@@ -465,6 +485,9 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) -> 
                     }
                     _ => app.run("sketch.arc3d", json!({"start": [a.x, a.y, a.z], "through": [t.x, t.y, t.z], "end": [e.x, e.y, e.z]})),
                 };
+                if r.is_ok() && free_tool(tool.cmd) {
+                    remember_last(app, t);
+                }
                 report(app, r);
                 c.clear();
             }
@@ -556,6 +579,9 @@ pub fn finish(app: &mut SolveApp) -> bool {
     if matches!(cmd, "sketch.line3d" | "sketch.spline3d" | "sketch.spline3d.control_point") && pts.len() >= 2 {
         let q: Vec<Value> = pts.iter().map(|p| json!([p.x, p.y, p.z])).collect();
         let r = app.run(cmd, json!({ "points": q }));
+        if let (true, Some(p)) = (r.is_ok(), pts.last()) {
+            remember_last(app, *p);
+        }
         report(app, r);
     }
     set_chain(Some(cmd), Vec::new());
@@ -677,14 +703,23 @@ struct Picked {
 
 /// Keep `(wire, index)` as the selected drawn point of the sketch being edited, or none.
 fn pick(app: &SolveApp, point: Option<(String, usize)>) {
-    let picked = point.zip(app.session.active_sketch).map(|((wire, index), sketch)| Picked { session: app.session.uid, sketch, wire, index });
-    SELECTED.with(|t| *t.borrow_mut() = picked);
+    SELECTED.with(|t| *t.borrow_mut() = picked_as(app, point));
+}
+
+/// `(wire, index)` as a point of the sketch being edited.
+fn picked_as(app: &SolveApp, point: Option<(String, usize)>) -> Option<Picked> {
+    point.zip(app.session.active_sketch).map(|((wire, index), sketch)| Picked { session: app.session.uid, sketch, wire, index })
+}
+
+/// `p`'s wire id and fit index when it is of the sketch being edited.
+fn in_open_sketch(app: &SolveApp, p: Option<Picked>) -> Option<(String, usize)> {
+    let p = p?;
+    (p.session == app.session.uid && Some(p.sketch) == app.session.active_sketch).then_some((p.wire, p.index))
 }
 
 /// The selected drawn point (wire id, fit index) when it is of the sketch being edited.
 fn picked(app: &SolveApp) -> Option<(String, usize)> {
-    let p = SELECTED.with(|t| t.borrow().clone())?;
-    (p.session == app.session.uid && Some(p.sketch) == app.session.active_sketch).then_some((p.wire, p.index))
+    in_open_sketch(app, SELECTED.with(|t| t.borrow().clone()))
 }
 
 /// The selected drawn point and where it is now.
