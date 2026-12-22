@@ -15,10 +15,13 @@
 //!
 //! A round on a bore's wall that runs into the bore's flat floor is built the same way
 //! (solidcraft#22150, [`WallColumn::bore`]): the bore is cut on below its floor, the round made
-//! there, and the part's material below the floor given back.
+//! there, and the part's material below the floor given back. It is tried after the walls on flat
+//! faces: one of those can be planned that the round stays clear of, a groove's side.
 
-use solidcore::blend::round_into_wall::{plan, WallColumn, WallPiece};
+use solidcore::blend::round_into_wall::{plan, plan_bores, WallColumn, WallPiece};
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
+use solidcore::kernel::Kernel;
+use solidcore::topology::{Brep, EdgeId};
 use solidcore::{EntityRef, Vec3};
 
 use super::{
@@ -87,6 +90,12 @@ fn swept(profile: &[Curve], up: Vec3, distance: f64) -> Result<Body> {
     )
 }
 
+/// One of the kernel's plans: [`plan`] or [`plan_bores`].
+type Planner = fn(&Kernel, &mut Brep, &[EdgeId], f64) -> solidcore::Result<Vec<WallColumn>>;
+
+/// The columns planned, the picked edges' middles, and what the result is checked against.
+type Planned = (Vec<WallColumn>, Vec<[f64; 3]>, crate::body::Expect);
+
 /// The convex blend `kind` of `each` (one size) on the edges at `edges` of `body` (through
 /// `order`), refused as running into a wall standing on a face beside it, built as the module
 /// says. `body` takes the result; the faces the blend made, by index in its face list. `None`,
@@ -122,77 +131,77 @@ pub(super) fn blend_into_walls(
         let (copy, seen) = body.copy_counted()?;
         (copy, None, seen)
     };
-    let planned = with_body("blend_into_walls", &snapshot, |k, b| {
-        let edge_order = copied_order
-            .as_ref()
-            .map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
-        let mut picked = Vec::with_capacity(edges.len());
-        for &i in edges {
-            match edge_order.get(i) {
-                Some(&e) if b.edge_list().contains(&e) => picked.push(e),
-                _ => return Ok(Ok(None)),
+    let planned = |planner: Planner| -> Result<Option<Planned>> {
+        with_body("blend_into_walls", &snapshot, |k, b| {
+            let edge_order = copied_order
+                .as_ref()
+                .map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
+            let mut picked = Vec::with_capacity(edges.len());
+            for &i in edges {
+                match edge_order.get(i) {
+                    Some(&e) if b.edge_list().contains(&e) => picked.push(e),
+                    _ => return Ok(Ok(None)),
+                }
             }
-        }
-        // convex edges only: a blend that adds material is the overflow's, not this
-        for &e in &picked {
-            if solidcore::blend::fillet_solver::p5::is_concave_edge(k, b, e)? {
+            // convex edges only: a blend that adds material is the overflow's, not this
+            for &e in &picked {
+                if solidcore::blend::fillet_solver::p5::is_concave_edge(k, b, e)? {
+                    return Ok(Ok(None));
+                }
+            }
+            let columns = planner(k, b, &picked, size)?;
+            if columns.is_empty() {
                 return Ok(Ok(None));
             }
-        }
-        let columns = plan(k, b, &picked, size)?;
-        // (solidcraft#22150) a bore carried on below its floor is a round's: a chamfer past the
-        // face it runs along keeps its refusal there
-        if columns.is_empty()
-            || (kind == Blend::Chamfer && columns.iter().any(|c| c.bore.is_some()))
-        {
-            return Ok(Ok(None));
-        }
-        // (T-7242) a blend refused for no room on its face is built here only where a wall
-        // leans over that face: a refusal beside walls square to it stands
-        if leaning_only && !columns.iter().any(WallColumn::leans) {
-            return Ok(Ok(None));
-        }
-        let mut mids = Vec::with_capacity(picked.len());
-        for &e in &picked {
-            match edge_point(k, b, e)? {
-                Some(p) => mids.push(p),
-                None => return Ok(Ok(None)),
+            // (T-7242) a blend refused for no room on its face is built here only where a wall
+            // leans over that face: a refusal beside walls square to it stands
+            if leaning_only && !columns.iter().any(WallColumn::leans) {
+                return Ok(Ok(None));
             }
-        }
-        let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
-        Ok(Ok::<_, Error>(Some((columns, mids, expect))))
-    })??;
-    let Some((columns, mids, expect)) = planned else {
-        return Ok(None);
+            let mut mids = Vec::with_capacity(picked.len());
+            for &e in &picked {
+                match edge_point(k, b, e)? {
+                    Some(p) => mids.push(p),
+                    None => return Ok(Ok(None)),
+                }
+            }
+            let expect = blend_expect(k, b, options.contract)?.judged_by(options.judge);
+            Ok(Ok::<_, Error>(Some((columns, mids, expect))))
+        })?
     };
-    let built = match build(
-        &snapshot, &columns, &mids, expect, kind, size, options, split,
-    ) {
-        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
-        Ok(Some(built)) => Some(built),
-        Ok(None) | Err(_) => None,
-    };
-    // (T-7242) the open runs' columns are new: where they fail (a boolean or the blend on the
-    // part without them), the closed loops' columns alone, as before them; the refusal stands
-    // only where those refuse too
-    let built = match built {
-        Some(built) => Some(built),
-        None if columns.iter().any(|c| !c.half_spaces.is_empty()) => {
+    let attempt =
+        |columns: &[WallColumn], mids: &[[f64; 3]], expect: crate::body::Expect| match build(
+            &snapshot, columns, mids, expect, kind, size, options, split,
+        ) {
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
+            Ok(built) => Ok(built),
+            Err(_) => Ok(None),
+        };
+    let mut built = None;
+    if let Some((columns, mids, expect)) = planned(plan)? {
+        built = attempt(&columns, &mids, expect)?;
+        // (T-7242) the open runs' columns are new: where they fail (a boolean or the blend on the
+        // part without them), the closed loops' columns alone, as before them; the refusal stands
+        // only where those refuse too
+        if built.is_none() && !leaning_only && columns.iter().any(|c| !c.half_spaces.is_empty()) {
             let closed: Vec<WallColumn> = columns
-                .iter()
+                .into_iter()
                 .filter(|c| c.half_spaces.is_empty())
-                .cloned()
                 .collect();
-            if closed.is_empty() || leaning_only {
-                None
-            } else {
-                build(
-                    &snapshot, &closed, &mids, expect, kind, size, options, split,
-                )?
+            if !closed.is_empty() {
+                built = attempt(&closed, &mids, expect)?;
             }
         }
-        None => None,
-    };
+    }
+    // (solidcraft#22150) no wall on a flat face is in the way, or carrying those on does not
+    // build it: a groove's side is planned from its distance to the edge, and the round can stay
+    // clear of it and run into the bore's floor. A round's only: a chamfer past the face it runs
+    // along keeps its refusal
+    if built.is_none() && !leaning_only && kind == Blend::Round {
+        if let Some((columns, mids, expect)) = planned(plan_bores)? {
+            built = attempt(&columns, &mids, expect)?;
+        }
+    }
     let Some((out, made)) = built else {
         return Ok(None);
     };

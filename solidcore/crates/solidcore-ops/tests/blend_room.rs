@@ -2214,6 +2214,10 @@ fn an_arc_round_wider_than_the_face_beside_it_and_as_wide_as_the_boss_is_still_r
 /// the floor it takes the ring from `R` to `R + r - sqrt(r^2 - u^2)`, `u = z - s + r`, so with
 /// `A = R + r` it takes `pi` times the integral over `u` from `r - s` to `r` of
 /// `A^2 - R^2 + r^2 - u^2 - 2 A sqrt(r^2 - u^2)`.
+///
+/// The groove is 4 deep, so its side is a wall 4 from the rim on the flat face the round runs
+/// along: too far to be planned as one the round of 1 can run into, near enough for the round of
+/// 2, which stays 2 clear of it and still ends on the bore's floor.
 #[test]
 #[allow(clippy::disallowed_methods)] // the test's closed form, not ops geometry
 fn a_bore_round_wider_than_the_face_beside_it_ends_on_the_bore_floor() {

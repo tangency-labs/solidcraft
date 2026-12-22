@@ -1050,7 +1050,8 @@ wall's plane, so it takes the whole narrow face and ends on the wall (solidcraft
   `an_arc_round_wider_than_the_face_beside_it_takes_a_boss_top_and_ends_on_the_wall`.
 - **A bore's wall above its floor.** The rim of a slot or groove in a bore is rounded wider than the
   strip of the bore down to its flat floor. The bore is carried on below the floor, the round built
-  there, and the body's material below the floor given back (`blend::round_into_wall`, `WallColumn::bore`).
+  there, and the body's material below the floor given back (`blend::round_into_wall::plan_bores`,
+  `WallColumn::bore`), tried after the walls on flat faces, whether or not one was planned.
   Test: `blend_room.rs` `a_bore_round_wider_than_the_face_beside_it_ends_on_the_bore_floor`.
 
 A lone convex chamfer wider than a face beside its edge whose far edge is concave (a low step's

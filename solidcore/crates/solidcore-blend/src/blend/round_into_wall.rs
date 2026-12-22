@@ -35,11 +35,14 @@
 //! flat floor of that bore (solidcraft#22150: a slot's rim rounded wider than the strip of the
 //! bore between the slot and the floor). The bore is then carried on below its floor
 //! ([`WallColumn::bore`]), so the strip runs on, and the body's material below the floor is given
-//! back, out past where the round reaches. Read only where no flat face has a column.
+//! back, out past where the round reaches. [`plan_bores`] reads these, apart from [`plan`]: a flat
+//! face beside the same edge can have a wall within [`REACH`] that the round stays clear of (the
+//! side of a wide groove), so a column of [`plan`]'s does not say that the bore is not the way.
 //!
 //! | Rust          | What                                                                 |
 //! |---------------|----------------------------------------------------------------------|
 //! | [`plan`]      | each wall loop a picked edge's blend can run into, as a column       |
+//! | [`plan_bores`] | each bore beside a picked edge carried on below its floor, as a column |
 //! | [`WallColumn`] | the loop's pieces and the column's reach either side of the face    |
 //! | [`WallPiece`] | one piece of a loop: a line, a circular arc, or an edge's own NURBS  |
 
@@ -932,6 +935,40 @@ fn wall_faces_its_axis(
     Ok(false)
 }
 
+/// [`SolidError::InvalidInput`] for no edges or a size not finite and positive.
+fn check_asked(picked: &[EdgeId], size: f64) -> Result<()> {
+    if picked.is_empty() || !(size.is_finite() && size > 0.0) {
+        return Err(invalid("no edges, or a size not finite and positive"));
+    }
+    Ok(())
+}
+
+/// Each bore whose wall lies beside an edge of `picked` and whose flat floor a round of `size` on
+/// those edges can run into, as the bore carried on below that floor ([`WallColumn::bore`],
+/// solidcraft#22150). Empty where there is none.
+///
+/// # Errors
+/// As [`plan`].
+pub fn plan_bores(
+    k: &Kernel,
+    b: &mut Brep,
+    picked: &[EdgeId],
+    size: f64,
+) -> Result<Vec<WallColumn>> {
+    check_asked(picked, size)?;
+    let mut columns = Vec::new();
+    let mut seen: Vec<FaceId> = Vec::new();
+    for &e in picked {
+        for f in edge::faces(b, e, None)? {
+            if !seen.contains(&f) {
+                seen.push(f);
+                columns.extend(bore_columns(k, b, f, picked, size)?);
+            }
+        }
+    }
+    Ok(columns)
+}
+
 /// Each wall loop a blend of `size` on the edges `picked` runs into, as the column the
 /// application sweeps from it (the module docs). Empty where there is none.
 ///
@@ -939,9 +976,7 @@ fn wall_faces_its_axis(
 /// [`SolidError::InvalidInput`] for no edges or a size not finite and positive; the kernel's
 /// errors reading the faces, edges and surfaces.
 pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Vec<WallColumn>> {
-    if picked.is_empty() || !(size.is_finite() && size > 0.0) {
-        return Err(invalid("no edges, or a size not finite and positive"));
-    }
+    check_asked(picked, size)?;
     // the body's box, read once the first wall loop is found: a plan that finds none (most
     // calls) costs only the faces' plane tests and their concave edges' wall checks
     let mut corners = None;
@@ -1095,13 +1130,6 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Ve
                     bore: None,
                 });
             }
-        }
-    }
-    // no flat face has a wall the blend runs into: a bore's wall beside a picked edge, and the
-    // bore's floor
-    if columns.is_empty() {
-        for &f in &seen {
-            columns.extend(bore_columns(k, b, f, picked, size)?);
         }
     }
     Ok(columns)
