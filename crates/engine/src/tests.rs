@@ -2289,6 +2289,7 @@ mod rounded_loft_face;
 mod sphere_lens;
 mod spiral_join;
 mod step_import_options;
+mod surface_offset_apart_saved;
 mod sweep_into_itself;
 mod xz_plane;
 
