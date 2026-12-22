@@ -70,12 +70,20 @@ impl Document {
 
     /// Drop everything the design records by body name for the deleted bodies `gone`: materials,
     /// appearances, offsets, print faces, plastic rules, collision shapes, edge display and the
-    /// configuration columns. A later body may take one of those names and must start without
+    /// configuration columns, and its place in a body folder or the browser's order. A later body may take one of those names and must start without
     /// them. The caller leaves out the names a remaining body still holds.
     pub fn forget_bodies(&mut self, gone: &BTreeSet<String>) {
         self.body_offsets.retain(|name, _| !gone.contains(name));
         self.drop_body_records(gone);
         self.remove_configuration_bodies(gone);
+        let gone_item = |e: &crate::BrowserEntry| e.as_item().is_some_and(|k| gone.contains(k));
+        for g in self.browser_groups.iter_mut().filter(|g| g.folder == "bodies") {
+            g.items.retain(|e| !gone_item(e));
+        }
+        for list in self.browser_order.iter_mut().filter(|(k, _)| k.ends_with("/bodies")).map(|(_, v)| v) {
+            list.retain(|e| !gone_item(e));
+        }
+        self.browser_order.retain(|key, list| !key.ends_with("/bodies") || !list.is_empty());
     }
 
     fn drop_body_records(&mut self, gone: &BTreeSet<String>) {
@@ -86,6 +94,7 @@ impl Document {
         self.collision_shapes.retain(|name, _| !gone.contains(name));
         self.edgeless_bodies.retain(|name| !gone.contains(name));
         self.triangle_edge_bodies.retain(|name| !gone.contains(name));
+        self.massless_bodies.retain(|name| !gone.contains(name));
         self.print_faces.retain(|name, _| !gone.contains(name));
         self.plastic.assigned.retain(|name, _| !gone.contains(name));
     }
@@ -381,6 +390,7 @@ impl Document {
             tree.flexible.retain(|occurrence, _| !occurrences.contains(occurrence));
             tree.nested.retain(|occurrence| !occurrences.contains(occurrence));
         }
+        self.remove_configuration_occurrences(occurrences);
         self.occurrences.retain(|o| !occurrences.contains(&o.id));
         if !joints.is_empty() {
             let removed: Vec<u64> = joints.iter().copied().collect();

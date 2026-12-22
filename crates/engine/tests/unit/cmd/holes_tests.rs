@@ -865,3 +865,51 @@ fn a_hole_cut_open_by_a_pocket_wall_keeps_its_place_and_depth() {
         assert_eq!(hole["source_feature"]["name"], name, "{out}");
     }
 }
+
+/// #2470: a modeled `solid.thread` on a shackle, a U-bow swept along a line, an arc and a line,
+/// with two eyes joined at its ends and a pin bore cut through them, overflowed a 1 MiB stack
+/// on 0.30.1. The solidcore kernel (#11351) and the 8 MiB app main stack (#15711) fixed it. This
+/// builds the same 13 steps on an 8 MiB thread, as the app runs them; 1 MiB would trip unrelated
+/// fillet certification (#15438). A stack overflow aborts the test process, so a regression
+/// fails the run loudly.
+#[test]
+fn a_modelled_thread_in_a_shackle_bore_builds_on_the_app_stack() {
+    let script: Value = json!({"commands": [
+        {"command": "sketch.create", "params": {"plane": "XZ", "name": "path"}},
+        {"command": "sketch.line", "params": {"points": [[17, 0], [17, 48.5]], "ids": ["leg_r"]}},
+        {"command": "sketch.arc.center_point", "params": {"center": [0, 48.5], "start": [17, 48.5], "end": [-17, 48.5], "id": "bow"}},
+        {"command": "sketch.line", "params": {"points": [[-17, 48.5], [-17, 0]], "ids": ["leg_l"]}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "sketch.create", "params": {"plane": "XY", "name": "section"}},
+        {"command": "sketch.circle.center", "params": {"center": [17, 0], "diameter": 13}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.sweep", "params": {"sketch": "section", "path_sketch": "path", "path": ["leg_r", "bow", "leg_l"], "operation": "new", "body_name": "Shackle"}},
+        {"command": "solid.cylinder", "params": {"diameter": "32 mm", "height": "16.12 mm", "axis": "X", "base": [8.94, 0, 0], "operation": "join", "targets": ["Shackle"]}},
+        {"command": "solid.cylinder", "params": {"diameter": "32 mm", "height": "16.12 mm", "axis": "X", "base": [-25.06, 0, 0], "operation": "join", "targets": ["Shackle"]}},
+        {"command": "solid.cylinder", "params": {"diameter": "16 mm", "height": "52.12 mm", "axis": "X", "base": [-26.06, 0, 0], "operation": "cut", "targets": ["Shackle"]}}
+    ]});
+    let thread = json!({"commands": [
+        {"command": "solid.thread", "params": {"face": [-17, 0, 8], "length": "16.12 mm", "modeled": true}}
+    ]});
+    std::thread::Builder::new()
+        .name("app_stack".into())
+        .stack_size(8 << 20)
+        .spawn(move || {
+            let mut s = crate::session();
+            let volume = |s: &Session| {
+                let st = s.model.state();
+                assert_eq!(st.bodies.len(), 1, "one body, the shackle");
+                let shackle = st.body("Shackle").expect("the shackle");
+                assert!(shackle.is_closed(), "the shackle is a closed solid");
+                solidcraft_kernel::measure(&shackle.body).expect("the shackle measures").volume
+            };
+            s.run_script(&script).expect("the shackle builds");
+            let plain = volume(&s);
+            s.run_script(&thread).expect("the thread builds");
+            let threaded = volume(&s);
+            assert!((threaded - plain).abs() > 1.0, "the thread is cut into the bore: {plain} mm3 before, {threaded} mm3 after");
+        })
+        .expect("spawn a thread with an 8 MiB stack")
+        .join()
+        .expect("the shackle script panicked on an 8 MiB stack");
+}

@@ -435,6 +435,9 @@ fn shell_refusal_cause(failure: &SmError) -> String {
             Why::Collapses { radius, .. } => {
                 format!("a face's offset collapses onto a line or point, as the face curves with a radius of {} mm", mm(*radius))
             }
+            Why::NarrowerThanWall { .. } => "a flat face (a ledge or a strip between two walls) is narrower than the wall, so its \
+                                             offset closes up, and the walls beside it do not meet across it"
+                .into(),
             Why::WallsMeetAcross { largest, .. } => format!(
                 "the wall reaches half the width between two opposite faces (of a boss, for example); a wall there must be thinner than {} mm",
                 mm(*largest)

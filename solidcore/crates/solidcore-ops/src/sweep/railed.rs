@@ -67,6 +67,9 @@ pub struct RailLoft {
     pub max_wires: usize,
     /// Whether the loft is capped into a solid (the sections closed).
     pub cap: bool,
+    /// Whether stations warped along three or more rails lean, as in lofts made before that was
+    /// mended ([`RailLoftOptions::leaning_warp`]).
+    pub leaning_warp: bool,
 }
 
 impl RailLoft {
@@ -79,6 +82,7 @@ impl RailLoft {
             tolerance: Tolerance::Absolute(tolerance),
             max_wires: DEFAULT_MAX_WIRES,
             cap: true,
+            leaning_warp: false,
         }
     }
 
@@ -145,6 +149,7 @@ pub fn loft_rails(sections: &[RailSection], rails: &[Curve], how: &RailLoft) -> 
             cap: how.cap,
             tolerance: how.tolerance,
             max_wires: how.max_wires,
+            leaning_warp: how.leaning_warp,
         };
         match kernel_loft_rails(k, &kernel_sections, &rail_refs, &opts) {
             Ok(made) => finish_closed(
@@ -215,6 +220,7 @@ pub fn loft_rails_space(
             cap: how.cap,
             tolerance: how.tolerance,
             max_wires: how.max_wires,
+            leaning_warp: how.leaning_warp,
         };
         match kernel_loft_rails_space(k, &kernel_sections, &rail_refs, &opts) {
             Ok(made) => finish_closed(
@@ -250,7 +256,8 @@ pub fn refine_for_rails(
 /// them, as the kernel's railed loft warps its own stations
 /// ([`solidcore::sweep::loft_rails::warp_rail_station`]): `pairs` holds each guided point, at
 /// wire parameter `gs` (a curve's index plus the fraction of its parameter range), with its
-/// rail's point; `normal` is the station's plane's normal and `size` the loft's size.
+/// rail's point; `normal` is the station's plane's normal, `size` the loft's size and `leaning`
+/// [`RailLoft::leaning_warp`].
 ///
 /// # Errors
 /// [`Error::Refused`] in the kernel's words: counts that disagree, a value not finite, rails
@@ -261,10 +268,11 @@ pub fn warp_rail_station(
     pairs: &[([f64; 3], [f64; 3])],
     normal: [f64; 3],
     size: f64,
+    leaning: bool,
 ) -> Result<Vec<super::LoftCurve>> {
     let v = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
     let pairs: Vec<(Vec3, Vec3)> = pairs.iter().map(|(p, q)| (v(*p), v(*q))).collect();
-    solidcore::sweep::loft_rails::warp_rail_station(station, gs, &pairs, v(normal), size)
+    solidcore::sweep::loft_rails::warp_rail_station(station, gs, &pairs, v(normal), size, leaning)
         .map_err(refused)
 }
 
