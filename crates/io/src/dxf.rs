@@ -4692,6 +4692,10 @@ mod tests {
         // Some tools add a line feed at the end of a file they copy.
         assert_eq!(read_dxf(&format!("{mac}\n")).unwrap(), circle);
         assert_eq!(read_dxf(&lf.replace('\n', "\r\n")).unwrap(), circle);
+        // In a classic Mac file, a later CR and LF is one line end, and an empty value before one
+        // is still a value.
+        let mixed = pairs("0\rTEXT\r\n1\r\r\n0\rEOF\r");
+        assert_eq!(mixed, [(0, "TEXT".into()), (1, "".into()), (0, "EOF".into())]);
         // In a file with line feeds, a carriage return inside a value is part of the value.
         let stray = pairs("0\nTEXT\n1\na\rb\n0\nEOF\n");
         assert_eq!(stray, [(0, "TEXT".into()), (1, "a\rb".into()), (0, "EOF".into())]);

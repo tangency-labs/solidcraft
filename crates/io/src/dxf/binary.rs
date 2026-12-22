@@ -228,8 +228,7 @@ fn ascii_to_text(bytes: &[u8]) -> String {
 fn declared_code_page(bytes: &[u8]) -> Option<&'static encoding_rs::Encoding> {
     // A group code reads as the ASCII reader reads it: `009` is 9.
     let group = |code: &[u8]| std::str::from_utf8(code).ok().and_then(|c| c.parse::<i32>().ok());
-    let mac = crate::carriage_return_ends_lines(bytes);
-    let mut lines = bytes.split(|b| *b == b'\n' || (mac && *b == b'\r')).map(<[u8]>::trim_ascii);
+    let mut lines = crate::byte_lines(bytes).map(<[u8]>::trim_ascii);
     let (mut page, mut utf8_version) = (None, false);
     while let (Some(code), Some(value)) = (lines.next(), lines.next()) {
         match (group(code), value) {
@@ -468,6 +467,11 @@ pub(crate) mod tests {
         let mut bytes = b"0\rSECTION\r2\rHEADER\r9\r$ACADVER\r1\rAC1015\r9\r$DWGCODEPAGE\r3\rANSI_1252\r0\rENDSEC\r1\rM".to_vec();
         bytes.extend([0xfc]);
         bytes.extend(b"ller\r0\rEOF\r");
+        let text = dxf_text_from_bytes(&bytes).unwrap();
+        assert!(text.contains("\rM\u{fc}ller\r"), "{text:?}");
+        // A CR and LF further down the header is one line end, not two.
+        let at = bytes.windows(8).position(|w| w == b"SECTION\r").unwrap() + 8;
+        bytes.insert(at, b'\n');
         let text = dxf_text_from_bytes(&bytes).unwrap();
         assert!(text.contains("\rM\u{fc}ller\r"), "{text:?}");
     }
