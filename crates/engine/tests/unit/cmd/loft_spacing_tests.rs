@@ -128,10 +128,11 @@ fn a_loft_saved_by_0_69_0_is_spaced_anew_only_with_other_sections() {
     assert!(!measured(&s, "Circles loft") && ends.get("note").is_none(), "{ends}");
     close(size(&mut s, "Circles"), tangent, "with other ends");
 
-    let moved = redefine(&mut s, json!([{"sketch": "Round0"}, {"sketch": "Round1"}, {"sketch": "Round2"}, {"sketch": "High0"}]), json!({}));
+    let free = json!({"continuity": ["g0", "g0"]});
+    let moved = redefine(&mut s, json!([{"sketch": "Round0"}, {"sketch": "Round1"}, {"sketch": "Round2"}, {"sketch": "High0"}]), free.clone());
     assert!(measured(&s, "Circles loft"), "other sections make it anew");
     assert!(moved["note"].as_str().is_some_and(|n| n.contains("older version")), "{moved}");
-    let back = redefine(&mut s, sections([0, 1, 2]), json!({}));
+    let back = redefine(&mut s, sections([0, 1, 2]), free);
     assert!(measured(&s, "Circles loft") && back.get("note").is_none(), "and it stays so: {back}");
     run(&mut s, "solid.loft", json!({"sections": sections([0, 1, 2]), "body_name": "Fresh", "name": "Fresh loft"}));
     let (anew, fresh) = (size(&mut s, "Circles"), size(&mut s, "Fresh"));
