@@ -447,13 +447,8 @@ fn readout(app: &SolveApp, painter: &egui::Painter, proj: &Proj, at: egui::Pos2,
     if !app.preferences.sketch_cursor_coordinates {
         return;
     }
-    let shown = painter.text(
-        crate::tool_cursor::readout_at(painter, proj.rect, at),
-        egui::Align2::LEFT_TOP,
-        crate::sketch_cursor_readout::text(app, point),
-        egui::FontId::proportional(solidcraft_theme::Tokens::get().font_small),
-        solidcraft_theme::Tokens::view().text_dim,
-    );
+    let start = crate::tool_cursor::readout_at(painter, proj.rect, at);
+    let shown = crate::sketch_cursor_readout::paint(painter, start, crate::sketch_cursor_readout::text(app, point));
     crate::scenario::publish_rect("viewport:readout", shown);
 }
 

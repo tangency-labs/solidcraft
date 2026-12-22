@@ -1583,6 +1583,12 @@ impl Tokens {
         Tokens::viewport_own(vision()).unwrap_or_else(|| Tokens::themed(is_dark(), vision())).with_background(viewport_background())
     }
 
+    /// The fill behind dim text drawn straight onto the view: the panel, let through a little, but
+    /// never so much that the text could not be read over a black or a white model (#36534).
+    pub fn text_backing(&self) -> Color32 {
+        readable_fill(self.panel, &[self.text_dim], 0.85)
+    }
+
     pub fn protect_tab_panel(&mut self) {
         self.panel = readable_fill(self.panel, &[self.text, self.text_dim, self.form_ink, self.dialog_label], 1.0);
     }
