@@ -417,6 +417,6 @@ fn the_built_in_tables_start_their_words_and_keep_their_numbers_side() {
     );
     assert_eq!(
         sides(Kind::Revision),
-        named(&[("revision", Centre), ("description", Start), ("designer", Start), ("checker", Start), ("date", Left)])
+        named(&[("revision", Centre), ("description", Start), ("designer", Centre), ("checker", Centre), ("date", Centre)])
     );
 }
