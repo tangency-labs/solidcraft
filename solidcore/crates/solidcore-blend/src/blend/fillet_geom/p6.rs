@@ -279,31 +279,10 @@ fn first_uv<O: SolutionObject>(solutions: &SolutionArray<O>, op: &'static str) -
     Ok(Point2::new(s.start.param(0)?, s.start.param(1)?))
 }
 
-/// A planar side's continuation is defined by its two supports, independently of
-/// the trim imposed by another body (for example, a cylinder at a shoulder).
-fn has_planar_side_supports(target: &Brep, edge_id: EdgeId) -> Result<bool> {
-    let faces = edge::faces(target, edge_id, None)?;
-    if faces.len() != 2 {
-        return Ok(false);
-    }
-    for face in faces {
-        if !target.face(face)?.surface.as_ref().is_some_and(|surface| {
-            matches!(
-                surface.kind(),
-                crate::surface::surface::SurfaceKind::Plane(_)
-            )
-        }) {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
 /// Not the fork's: the segment from `start` to `end` when `curve`
 /// (the side edge's) is a line, both points lie on its line within the edge's tolerance,
-/// and the segment continues past its trim. A segment spanning the trim is continued
-/// only for a plane-plane edge: its support intersection remains the same line.
-/// `None` otherwise (the points drop onto the bounded original edge).
+/// and both lie at or past the same end of the edge, one past it, where their drops would
+/// both clamp to that end; `None` otherwise (the points drop onto the edge as upstream does).
 fn continued_line_segment(
     k: &Kernel,
     target: &Brep,
@@ -350,9 +329,7 @@ fn continued_line_segment(
     let past_high = ts.iter().all(|&t| t >= 1.0 - reach) && ts.iter().any(|&t| t > 1.0 + reach);
     let past_low = ts.iter().all(|&t| t <= reach) && ts.iter().any(|&t| t < -reach);
     let span = (end - start).length();
-    let spans_planar_trim = ts.iter().any(|&t| t < -reach || t > 1.0 + reach)
-        && has_planar_side_supports(target, orig_edge)?;
-    if !(past_high || past_low || spans_planar_trim) || !span.is_finite() || span <= tol {
+    if !(past_high || past_low) || !span.is_finite() || span <= tol {
         return Ok(None);
     }
     Ok(Some(Curve::from(Line::from_points(start, end, 3))))
@@ -1293,17 +1270,13 @@ impl FilletBrep {
             joined = true;
             break;
         }
-        // A roll-over does not invalidate a plane-plane side's exact continuation.
-        // Keep the same pseudo edge: the End and the retained support must consume
-        // opposite uses of this boundary, rather than a separate closing connector.
-        let continue_line = !roll_over || has_planar_side_supports(target, orig_edge)?;
-        self.finish_edge_on_edge(k, e, target, new_3d_curve, joined, continue_line)
+        self.finish_edge_on_edge(k, e, target, new_3d_curve, joined, !roll_over)
     }
 
     /// The rest of `CalcEdgeOnEdge` after the curve's copy: the trim between the end
     /// points' drops (on the joined curve's natural interval when `joined`, else on the
     /// original edge's interval), the reversal and the curve's setting. `continue_line`:
-    /// at an ordinary corner or a planar roll-over side, a straight edge may continue past its
+    /// at a corner that is not a roll-over, where a straight side edge may be continued past its
     /// end ([`continued_line_segment`]).
     fn finish_edge_on_edge(
         &mut self,
@@ -3742,48 +3715,6 @@ mod tests {
     use super::super::p1::{
         FilletEdgeuse, FilletGeom, FilletGeomType, FilletSolverId, FilletVertex, FilletVertexuse,
     };
-
-    #[test]
-    fn narrow_shoulder_planar_side_continues_past_its_trim_during_rollover() {
-        let mut k = Kernel::default();
-        let mut target =
-            crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 10.0, 20.0, 30.0)
-                .unwrap();
-        let original = target.edge_list()[0];
-        let interval = edge::interval(&target, original).unwrap();
-        let curve = edge::curve(&target, original).unwrap().unwrap();
-        let a = curve.evaluate_point(&k, interval.min()).unwrap();
-        let b = curve.evaluate_point(&k, interval.max()).unwrap();
-        // One endpoint is inside the trim, the other is beyond it. Bounded
-        // dropping would shorten this boundary, leaving the End loop open.
-        let start = a + (b - a) * 0.5;
-        let end = a + (b - a) * 1.5;
-        let mut pseudo = FilletBrep::new();
-        let vs = vertex(&mut pseudo, &k, start);
-        let ve = vertex(&mut pseudo, &k, end);
-        let (side, uses) = edge_with_uses(&mut pseudo, vs, ve, FilletEdgeType::OnEdge);
-        pseudo
-            .fillet_edge_mut(side)
-            .unwrap()
-            .set_original_edge(Some(original));
-        pseudo
-            .calc_edge_on_edge_at_corner(&k, side, &mut target, None, 0.01, true)
-            .unwrap();
-        let result = edge::curve(pseudo.brep(), side).unwrap().unwrap();
-        let ivl = result.natural_interval();
-        assert!(
-            result
-                .evaluate_point(&k, ivl.min())
-                .unwrap()
-                .distance(start)
-                < 1.0e-12
-        );
-        assert!(result.evaluate_point(&k, ivl.max()).unwrap().distance(end) < 1.0e-12);
-        // Geometry replaces the curve on the shared edge, preserving both uses.
-        for use_ in uses {
-            assert_eq!(eu1::edge(pseudo.brep(), use_).unwrap(), Some(side));
-        }
-    }
 
     fn code(e: &SolidError) -> Option<i32> {
         e.upstream_status()
