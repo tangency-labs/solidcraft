@@ -29975,6 +29975,9 @@ thread_local! {
     /// The first copies this thread's tests blended on their own and then again one by one,
     /// because a check after that blend did not hold.
     static FILLET_FIRST_COPIES_REDONE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// The blends this thread's tests asked for at a pattern's copied edges, refused ones too: the
+    /// first copy's and the joint one of [`fillet_copies_together`], and each made one by one.
+    static PATTERN_COPY_BLENDS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
     /// [`KERNEL_MAX_PICKS`] for this thread's tests, so a test reaches the limit with a few
     /// copies instead of a thousand.
     static KERNEL_MAX_PICKS_FOR_TESTS: std::cell::Cell<usize> = const { std::cell::Cell::new(KERNEL_MAX_PICKS) };
@@ -30095,6 +30098,8 @@ fn fillet_copies_together(
     // each copy's blend stayed apart from the others' ([`blends_kept_apart`], #6478).
     let apart = copies_apart(&before.body, &copies.concat(), found.len());
     // The first copy on its own: the faces one copy adds.
+    #[cfg(test)]
+    PATTERN_COPY_BLENDS.with(|c| c.set(c.get().saturating_add(1)));
     let Some(made) = blend(&before, first)? else { return Ok(false) };
     let one = before.remade(made);
     // The other copies together, on that result: `None` where a check below does not hold.
@@ -30103,6 +30108,8 @@ fn fillet_copies_together(
         // The other copies' edges, picked on that result.
         let pts: Vec<Vec3> = rest.iter().flatten().copied().collect();
         let apart = apart && copies_apart(&one.body, &pts, found.len());
+        #[cfg(test)]
+        PATTERN_COPY_BLENDS.with(|c| c.set(c.get().saturating_add(1)));
         let together = blend(&one, &pts).ok()??;
         let expected = added.checked_mul(rest.len()).and_then(|n| n.checked_add(one.body.face_count()));
         (expected == Some(together.body.face_count()) && (apart || blends_kept_apart(&before.body, &together.body, &copies)))
@@ -31272,6 +31279,8 @@ fn replay_planned(
                     let moved: Vec<Vec3> = idx.iter().filter_map(|i| moved_all.get(*i).copied()).collect();
                     let m = idx.first().and_then(|i| each.get(*i)).map_or(m, |(m, _)| m);
                     let Some(mb) = st.bodies.get(ti).cloned() else { continue };
+                    #[cfg(test)]
+                    PATTERN_COPY_BLENDS.with(|c| c.set(c.get().saturating_add(1)));
                     let nb = match (&src.kind, st.fitted.get(&src.id)) {
                         // A copy is congruent to the original: the radius it was reduced to first.
                         (FeatureKind::Fillet { turn, .. }, Some(used)) => {

@@ -21575,6 +21575,7 @@ fn circular_hole_chamfer_replay_work_and_result() {
             doc.add_feature(pattern, Some("Holes")).unwrap();
             super::FILLET_COPIES_BLENDED_TOGETHER.with(|c| c.set(0));
             super::FILLET_FIRST_COPIES_REDONE.with(|c| c.set(0));
+            super::PATTERN_COPY_BLENDS.with(|c| c.set(0));
             super::FILLET_COPIES_TOGETHER_MIN.with(|c| c.set(min));
             let mut model = Model::new();
             model.evaluate(&doc);
@@ -21592,6 +21593,7 @@ fn circular_hole_chamfer_replay_work_and_result() {
                 super::FILLET_COPIES_BLENDED_TOGETHER.with(Cell::get),
                 super::FILLET_FIRST_COPIES_REDONE.with(Cell::get),
                 names,
+                super::PATTERN_COPY_BLENDS.with(Cell::get),
             )
         };
         let sequential = run(false, usize::MAX);
@@ -21617,12 +21619,24 @@ fn circular_hole_chamfer_replay_work_and_result() {
         // The seventeen holes at radius 20 have overlapping
         // 4 mm mouths (40*sin(pi/17) < 8), so the batching guard must
         // fall back. At radius 40 even seventeen mouths are separated:
-        // 80*sin(pi/17) > 8. Both disjoint counts use two blend calls,
-        // with count-2 copies sharing the second call.
+        // 80*sin(pi/17) > 8. The second call then holds count-2 copies.
         let disjoint = count == 8 || radius == 40.0;
         assert_eq!(joint.2, if disjoint { count - 2 } else { 0 });
         assert_eq!(saved_joint.2, joint.2);
         assert_eq!(joint.3, usize::from(!disjoint));
+        assert_eq!(saved_joint.3, joint.3);
+        // Blends asked of the kernel. The pattern has count-1 copies (the
+        // source is not one), each with both rims on the one plate, so one
+        // by one they take count-1 blends: 7 of 8 holes, 16 of 17.
+        // Apart: the first copy's blend and one joint blend of the other
+        // count-2, so 2 at either count. Overlapping: the same two (the
+        // joint one is tried and not kept), then all count-1 copies in
+        // turn, the first one again: 2 + 16 = 18 for 17 holes.
+        let one_by_one = count - 1;
+        assert_eq!(sequential.5, one_by_one);
+        assert_eq!(named_sequential.5, one_by_one);
+        assert_eq!(joint.5, if disjoint { 2 } else { 2 + one_by_one });
+        assert_eq!(saved_joint.5, joint.5);
         assert_eq!(joint.0, sequential.0);
         assert!((joint.1 - sequential.1).abs() <= 1e-9 * sequential.1);
     }
