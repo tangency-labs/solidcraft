@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Linear extremum</title>
+  <path d="M7 46A20 20 0 0 1 47 46A20 11.55 0 0 1 7 46Z" fill="#e2e8ef"/>
+  <path d="M34 27.2A20 20 0 0 1 47 46A20 11.55 0 0 1 34 56.85A12.4 20 0 0 0 34 27.2Z" fill="#b8c3cf"/>
+  <path d="M7 46A20 20 0 0 1 47 46A20 11.55 0 0 1 7 46Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M56 57L56 16" fill="none" stroke="#236ead" stroke-width="4.25" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M56 7L50.5 17L61.5 17Z" fill="#236ead" stroke="#236ead" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="27" cy="29.67" r="6.2" fill="#ffffff"/>
+  <circle cx="27" cy="29.67" r="4.5" fill="#236ead"/>
+</svg>

@@ -137,7 +137,7 @@ const PICKED_AXES: [&str; 5] = [
 
 /// The construction points (`cmd::picked_point`): an Edit Feature of a point maps its references
 /// as a whole, as the picked planes and axes do.
-const PICKED_POINTS: [&str; 7] = [
+const PICKED_POINTS: [&str; 10] = [
     "construct.point.vertex",
     "construct.point.two_edges",
     "construct.point.three_planes",
@@ -145,6 +145,9 @@ const PICKED_POINTS: [&str; 7] = [
     "construct.point.edge_plane",
     "construct.point.along_path",
     "construct.point.average",
+    "construct.extremum.linear",
+    "construct.extremum.cylindrical",
+    "construct.extremum.spherical",
 ];
 
 /// Commands of which [`table`] maps only the face picks: the rest of their geometry goes into the
@@ -2297,6 +2300,22 @@ fn map_local_with_input(
             solidcraft_doc::construct::PointDef::Average { points } => out["points"] = serde_json::to_value(points).ok()?,
             // Its position and chain are not in the world: they stay as given.
             solidcraft_doc::construct::PointDef::AlongPath { path, .. } => out["path"] = serde_json::to_value(path).ok()?,
+            // Its ends stay as given; its references are lists and one measure's.
+            solidcraft_doc::construct::PointDef::Extremum { of, measure, then } => {
+                use solidcraft_doc::construct::Extremum as E;
+                out["of"] = serde_json::to_value(of).ok()?;
+                let (key, reference) = match measure {
+                    E::Along { dir, .. } => ("direction", dir),
+                    E::FromAxis { axis, .. } => ("axis", axis),
+                    E::FromPoint { centre, .. } => ("centre", centre),
+                };
+                out[key] = serde_json::to_value(reference).ok()?;
+                if let Some(list) = out.get_mut("then").and_then(Value::as_array_mut) {
+                    for (row, t) in list.iter_mut().zip(then) {
+                        row["dir"] = serde_json::to_value(&t.dir).ok()?;
+                    }
+                }
+            }
             _ => {
                 for (key, reference) in crate::cmd::picked_point_refs(def)?.1 {
                     out[key] = serde_json::to_value(reference).ok()?;

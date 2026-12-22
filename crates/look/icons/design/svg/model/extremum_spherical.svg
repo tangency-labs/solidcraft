@@ -1,0 +1,12 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>Spherical extremum</title>
+  <path d="M17 27L17 34A19 10.97 0 0 0 55 34L55 27Z" fill="#b8c3cf"/>
+  <path d="M42.65 37.31L42.65 44.31A19 10.97 0 0 0 55 34L55 27A19 10.97 0 0 1 42.65 37.31Z" fill="#8e9faf"/>
+  <path d="M17 27L17 34A19 10.97 0 0 0 55 34L55 27Z" fill="none" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M17 27A19 10.97 0 1 0 55 27A19 10.97 0 1 0 17 27Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M38.68 8.45A50.22 50.22 0 0 1 42.49 11.09M45.2 13.31A50.22 50.22 0 0 1 48.53 16.53M50.84 19.16A50.22 50.22 0 0 1 53.61 22.87M55.46 25.84A50.22 50.22 0 0 1 57.6 29.95M58.95 33.17A50.22 50.22 0 0 1 60.39 37.57" fill="none" stroke="#6f879c" stroke-width="2.0" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M12 51L53.71 23.03" fill="none" stroke="#236ead" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <circle cx="12" cy="51" r="3.4" fill="#6f879c"/>
+  <circle cx="53.71" cy="23.03" r="6.2" fill="#ffffff"/>
+  <circle cx="53.71" cy="23.03" r="4.5" fill="#236ead"/>
+</svg>

@@ -30,6 +30,7 @@ pub mod edge_turn;
     reason = "test support: test code, built outside `cfg(test)` only for the unit tests of the layer crates above"
 )]
 pub mod exact;
+pub mod extreme;
 pub mod face;
 pub mod face_normal_angle;
 mod face_surface;

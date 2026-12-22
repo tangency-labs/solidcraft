@@ -202,6 +202,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         | Kind::Tspline { .. }
         | Kind::TsplineEdit { .. }
         | Kind::Gear(_)
+        | Kind::Extremum(_)
         | Kind::Generator(_)
         | Kind::Note(_)
         | Kind::ModelGdt(_)

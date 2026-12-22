@@ -658,6 +658,10 @@ pub fn groups(tab: &str, panel: &str) -> &'static [CommandGroup] {
                     "construct.point.average",
                 ],
             },
+            CommandGroup {
+                label: "ui.construct_extrema",
+                ids: &["construct.extremum", "construct.extremum.linear", "construct.extremum.cylindrical", "construct.extremum.spherical"],
+            },
         ],
         ("MODEL", "MODIFY") => &[
             CommandGroup { label: "Edges", ids: &["solid.fillet", "solid.chamfer", "solid.vertex_chamfer"] },
@@ -1608,11 +1612,14 @@ mod tests {
 
     /// Every Construct command appears once, under its entity heading, including filtered menus.
     #[test]
-    fn construct_groups_keep_every_command_in_planes_axes_points_order() {
+    fn construct_groups_keep_every_command_in_planes_axes_points_extrema_order() {
         let specs = solidcraft_engine_app::command_specs();
         let (commands, _) = layout("MODEL", "CONSTRUCT", &specs).unwrap();
         let grouped = grouped_commands("MODEL", "CONSTRUCT", &commands);
-        assert_eq!(grouped.iter().filter_map(|(h, _)| *h).collect::<Vec<_>>(), ["ui.construct_planes", "ui.construct_axes", "ui.construct_points"]);
+        assert_eq!(
+            grouped.iter().filter_map(|(h, _)| *h).collect::<Vec<_>>(),
+            ["ui.construct_planes", "ui.construct_axes", "ui.construct_points", "ui.construct_extrema"]
+        );
         assert_eq!(grouped.len(), commands.len());
         let mut seen = std::collections::BTreeSet::new();
         let mut previous = 0;
@@ -1626,6 +1633,8 @@ mod tests {
                 1
             } else if entity("point") {
                 2
+            } else if entity("extremum") {
+                3
             } else {
                 panic!("ungrouped {}", c.id)
             };
@@ -1640,7 +1649,7 @@ mod tests {
         let without_planes: Vec<_> =
             commands.iter().copied().filter(|c| c.id != "construct.plane" && !c.id.starts_with("construct.plane.")).collect();
         let grouped = grouped_commands("MODEL", "CONSTRUCT", &without_planes);
-        assert_eq!(grouped.iter().filter_map(|(h, _)| *h).collect::<Vec<_>>(), ["ui.construct_axes", "ui.construct_points"]);
+        assert_eq!(grouped.iter().filter_map(|(h, _)| *h).collect::<Vec<_>>(), ["ui.construct_axes", "ui.construct_points", "ui.construct_extrema"]);
         assert_eq!(grouped.len(), without_planes.len());
     }
 

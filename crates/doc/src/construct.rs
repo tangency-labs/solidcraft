@@ -76,6 +76,8 @@ pub enum GeoRef {
     SketchPoint { sketch: u64, point: String },
     /// A sketch curve (by sketch feature id and curve id).
     SketchCurve { sketch: u64, curve: String },
+    /// A whole solid body, by name (#32752).
+    Body { body: crate::BodyName },
     /// The plane a sketch lies on (by sketch feature id), found again on each evaluation, so what
     /// is square to it follows the sketch onto another plane (#17274).
     SketchPlane { sketch: u64 },
@@ -149,6 +151,124 @@ pub enum PointDef {
     /// At the average (the centroid) of two or more points (vertices, sketch points or points),
     /// whatever their order.
     Average { points: Vec<GeoRef> },
+    /// Where one body, or some of its faces and edges (`of`), reaches an extreme (#32752): its
+    /// top along a direction, or its greatest or least distance from an axis or a point. Where several points tie, each direction of `then`
+    /// in turn keeps those farthest along it (or against it, for `Min`). It must come to one
+    /// point: a tie that is left fails, asking for another direction.
+    Extremum {
+        of: Vec<GeoRef>,
+        measure: Extremum,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        then: Vec<Toward>,
+    },
+}
+
+/// What a [`PointDef::Extremum`] asks first.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Extremum {
+    /// The top (`Max`) or bottom (`Min`) along a direction: a linear extremum.
+    Along {
+        dir: GeoRef,
+        end: End,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sense: Option<Vec3>,
+    },
+    /// The greatest or least distance from an axis: a cylindrical extremum.
+    FromAxis { axis: GeoRef, end: End },
+    /// The greatest or least distance from a point: a spherical extremum.
+    FromPoint { centre: GeoRef, end: End },
+}
+
+/// A direction that narrows a tie: the parts farthest along it (`Max`) or against it (`Min`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Toward {
+    pub dir: GeoRef,
+    pub end: End,
+    /// Which way `dir` pointed when it was picked, for a body edge or face, whose own direction
+    /// a rebuild can turn round: the direction is taken the way that agrees with it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sense: Option<Vec3>,
+}
+
+/// Which end of a measure an extremum takes.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum End {
+    /// The greatest: the top along a direction, the farthest from an axis or point.
+    #[default]
+    Max,
+    /// The least.
+    Min,
+}
+
+impl End {
+    /// `+1` for `Max`, `-1` for `Min`: a direction is taken this way round.
+    pub fn sign(self) -> f64 {
+        match self {
+            End::Max => 1.0,
+            End::Min => -1.0,
+        }
+    }
+}
+
+impl PointDef {
+    /// The directions an extremum saved as picked ([`Toward::sense`]): none for any other point.
+    pub fn senses(&self) -> Vec<&Vec3> {
+        let PointDef::Extremum { measure, then, .. } = self else { return Vec::new() };
+        let first = match measure {
+            Extremum::Along { sense, .. } => sense.as_ref(),
+            _ => None,
+        };
+        first.into_iter().chain(then.iter().filter_map(|t| t.sense.as_ref())).collect()
+    }
+
+    /// Keeps the way `was`, the extremum this one is edited from, saved for each direction still
+    /// picked as it was there, in whichever row: an edit reads the directions afresh, and a
+    /// rebuild may have turned an edge round since it was picked. A direction turned too far from
+    /// the saved way makes the point fail until it is edited. The same edge picked again is the
+    /// same reference, so an edit that names it is that pick: it takes the way it points now.
+    pub fn keep_senses(&mut self, was: &PointDef) {
+        let PointDef::Extremum { measure: old, then: old_then, .. } = was else { return };
+        let mut saved: Vec<(&GeoRef, Vec3)> = old_then.iter().filter_map(|t| Some((&t.dir, t.sense?))).collect();
+        if let Extremum::Along { dir, sense: Some(sense), .. } = old {
+            saved.push((dir, *sense));
+        }
+        let keep = |dir: &GeoRef, sense: &mut Option<Vec3>| {
+            let Some(now) = *sense else { return };
+            if let Some((_, kept)) = saved.iter().find(|(g, _)| *g == dir)
+                && cad_geom::vec_geom::picked_direction(now, Some(*kept), SENSE_TURN).is_ok()
+            {
+                *sense = Some(*kept);
+            }
+        };
+        let PointDef::Extremum { measure, then, .. } = self else { return };
+        if let Extremum::Along { dir, sense, .. } = measure {
+            keep(dir, sense);
+        }
+        for t in then {
+            keep(&t.dir, &mut t.sense);
+        }
+    }
+}
+
+impl Extremum {
+    /// The references the measure reads.
+    pub fn refs(&self) -> Vec<&GeoRef> {
+        match self {
+            Extremum::Along { dir, .. } => vec![dir],
+            Extremum::FromAxis { axis, .. } => vec![axis],
+            Extremum::FromPoint { centre, .. } => vec![centre],
+        }
+    }
+
+    pub fn refs_mut(&mut self) -> Vec<&mut GeoRef> {
+        match self {
+            Extremum::Along { dir, .. } => vec![dir],
+            Extremum::FromAxis { axis, .. } => vec![axis],
+            Extremum::FromPoint { centre, .. } => vec![centre],
+        }
+    }
 }
 
 /// Resolved construction geometry, kept in the model state by feature.
@@ -2016,7 +2136,175 @@ pub(crate) fn resolve_point(ctx: &Ctx, d: &PointDef) -> Result<Vec3> {
             let pts = points.iter().map(|p| point(ctx, p)).collect::<Result<Vec<_>>>()?;
             Ok(kernel::datum::centroid(&pts)?)
         }
+        PointDef::Extremum { of, measure, then } => {
+            let reached = extremum(ctx, of, measure, then)?;
+            // The directions as the form numbers them: a linear extremum's own is the first.
+            let own = usize::from(matches!(measure, Extremum::Along { .. }) && !then.is_empty());
+            reached.extreme.point().ok_or_else(|| bad(tie_words(&reached.extreme, own + then.len())))
+        }
     }
+}
+
+/// Where an extremum's body reaches its extreme ([`extremum`]): the body, and the parts that
+/// tie there, by their indices in it.
+#[derive(Clone, Debug)]
+pub struct Reached<'a> {
+    pub body: &'a ModelBody,
+    pub extreme: kernel::Extreme,
+}
+
+/// Where the parts `of` reach the extreme `measure` asks for, narrowed along `then`
+/// ([`kernel::extreme`]): one point, or the parts that tie, for a preview to show.
+pub(crate) fn extremum<'a>(ctx: &Ctx<'a>, of: &[GeoRef], measure: &Extremum, then: &[Toward]) -> Result<Reached<'a>> {
+    let (body, faces, edges) = extremum_scope(ctx.st, of)?;
+    let first = match measure {
+        Extremum::Along { dir, end, sense } => kernel::ExtremeMeasure::Along(direction(ctx, dir, *sense)? * end.sign()),
+        Extremum::FromAxis { axis, end } => {
+            let (origin, direction) = line(ctx, axis)?;
+            let centre = kernel::ExtremeCentre::Axis { origin, direction };
+            far_or_near(centre, *end)
+        }
+        Extremum::FromPoint { centre, end } => far_or_near(kernel::ExtremeCentre::Point(point(ctx, centre)?), *end),
+    };
+    let then = then.iter().map(|t| Ok(direction(ctx, &t.dir, t.sense)? * t.end.sign())).collect::<Result<Vec<_>>>()?;
+    let size = body.body.size();
+    let size = if size.is_finite() { size } else { 1000.0 };
+    let tol = kernel::affine::zone_tolerance_for_size(size).max(1e-6 * (1.0 + size));
+    let tol = if tol.is_finite() { tol } else { 1e-6 * (1.0 + size) };
+    let extreme = kernel::extreme(&body.body, &faces, &edges, first, &then, tol)?;
+    Ok(Reached { body, extreme })
+}
+
+fn far_or_near(centre: kernel::ExtremeCentre, end: End) -> kernel::ExtremeMeasure {
+    match end {
+        End::Max => kernel::ExtremeMeasure::Farthest(centre),
+        End::Min => kernel::ExtremeMeasure::Nearest(centre),
+    }
+}
+
+/// The body an extremum searches and the faces and edges of it that `of` names: none for a
+/// whole body. Every pick is on one solid body.
+fn extremum_scope<'a>(st: &'a ModelState, of: &[GeoRef]) -> Result<(&'a ModelBody, Vec<usize>, Vec<usize>)> {
+    let mut on: Option<&ModelBody> = None;
+    let (mut faces, mut edges) = (Vec::new(), Vec::new());
+    let mut whole = false;
+    for g in of {
+        let b = match g {
+            GeoRef::Body { body } => {
+                let b = st.body(&body.0).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
+                if b.body.is_mesh() {
+                    return Err(bad(format!("`{}` is a mesh body, which has no faces; use Convert Mesh to make it a solid first", b.name)));
+                }
+                whole = true;
+                b
+            }
+            GeoRef::Face { at, name, body } => {
+                let (b, i, _) = face_of(st, *at, name, body)?;
+                faces.push(i);
+                b
+            }
+            GeoRef::Edge { at, name } => {
+                let (b, i, _) = edge_pick(st, *at, name)?;
+                edges.push(i);
+                b
+            }
+            _ => return Err(bad("an extremum searches a body, or faces and edges of one")),
+        };
+        match on {
+            Some(o) if !std::ptr::eq(o, b) => return Err(bad(format!("an extremum searches one body: `{}` and `{}` are two", o.name, b.name))),
+            _ => on = Some(b),
+        }
+    }
+    let body = on.ok_or_else(|| bad("pick the body, faces or edges to search"))?;
+    if whole {
+        // The whole body holds every face and edge picked on it besides.
+        faces.clear();
+        edges.clear();
+    }
+    faces.sort_unstable();
+    faces.dedup();
+    edges.sort_unstable();
+    edges.dedup();
+    Ok((body, faces, edges))
+}
+
+/// The unit direction an extremum takes `g` as ([`direction`]), as it is now: what a command
+/// saves as the direction's sense where a rebuild could turn it round.
+pub fn extremum_direction(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelState, g: &GeoRef) -> Result<Vec3> {
+    direction(&Ctx { doc, vals, st, depth: 0, component: 0 }, g, None)
+}
+
+/// Where an extremum point's body reaches its extreme, tie or not, for a preview to show the
+/// points and parts that tie ([`extremum`]). Refused for any other point.
+pub fn extremum_reach<'a>(doc: &'a Document, vals: &'a BTreeMap<String, Value>, st: &'a ModelState, def: &PointDef) -> Result<Reached<'a>> {
+    let PointDef::Extremum { of, measure, then } = def else { return Err(bad("not an extremum point")) };
+    let ctx = Ctx { doc, vals, st, depth: 0, component: 0 };
+    extremum(&ctx, of, measure, then)
+}
+
+/// How far (to the cosine of the angle) a direction may have turned from its saved `sense`
+/// before it is refused: 60°.
+const SENSE_TURN: f64 = 0.5;
+
+/// A reference as a unit direction: a plane's or flat face's normal, a line's or axis's
+/// direction. With `sense`, the way round that agrees with it, refused where it has turned
+/// more than 60° from it.
+fn direction(ctx: &Ctx, g: &GeoRef, sense: Option<Vec3>) -> Result<Vec3> {
+    let d = match g {
+        GeoRef::Plane { .. } | GeoRef::SketchPlane { .. } => plane(ctx, g)?.normal(),
+        GeoRef::Face { .. } => match plane(ctx, g) {
+            Ok(p) => p.normal(),
+            Err(_) => line(ctx, g)?.1,
+        },
+        GeoRef::Datum { datum } => match resolve_datum_in(ctx.doc, datum, ctx.component)? {
+            ConstructGeom::Plane(p) => p.normal(),
+            ConstructGeom::Axis { dir, .. } => dir,
+            ConstructGeom::Point(_) => return Err(bad("the datum is a point, which has no direction")),
+        },
+        _ => line(ctx, g)?.1,
+    };
+    use cad_geom::vec_geom::{NoDirection, picked_direction};
+    picked_direction(d, sense, SENSE_TURN).map_err(|e| match e {
+        NoDirection::NoLength => bad("the direction has no length"),
+        NoDirection::Turned => bad("the direction has turned since it was picked: pick it again"),
+    })
+}
+
+/// How a tie's refusal starts ([`tie_words`]): more directions are needed, nothing failed.
+pub const NOT_ONE_POINT: &str = "the extremum is not one point";
+
+/// What a tie that is left says: what ties, after which direction, and the way out. A whole
+/// face holds its edges and corners, and a whole edge its ends, so the largest kind that ties
+/// is named: the faces, else the edges and circles, else the points.
+pub fn tie_words(e: &kernel::Extreme, directions: usize) -> String {
+    use kernel::ExtremeTouch as T;
+    let count = |n: usize, one: &str, many: &str| match n {
+        0 => None,
+        1 => Some((format!("a {one}"), false)),
+        n => Some((format!("{n} {many}"), true)),
+    };
+    let of = |f: fn(&T) -> bool| e.touches.iter().filter(|t| f(t)).count();
+    let faces = count(of(|t| matches!(t, T::Face { .. })), "whole face", "whole faces");
+    let lines: Vec<(String, bool)> =
+        [count(of(|t| matches!(t, T::Edge { .. })), "whole edge", "whole edges"), count(of(|t| matches!(t, T::Ring { .. })), "circle", "circles")]
+            .into_iter()
+            .flatten()
+            .collect();
+    let points = count(e.touches.iter().filter(|t| t.point().is_some()).count(), "point", "points");
+    let named: Vec<(String, bool)> = match (faces, lines.is_empty(), points) {
+        (Some(f), ..) => vec![f],
+        (None, false, _) => lines,
+        (None, true, Some(p)) => vec![p],
+        (None, true, None) => vec![("no point".to_string(), false)],
+    };
+    let many = named.len() > 1 || named.iter().any(|(_, many)| *many);
+    let what = named.into_iter().map(|(w, _)| w).collect::<Vec<_>>().join(" and ");
+    let verb = if many { "tie" } else { "ties" };
+    let after = match directions {
+        0 => String::new(),
+        n => format!(" after direction {n}"),
+    };
+    format!("{NOT_ONE_POINT}: {what} {verb}{after}; add a direction")
 }
 
 /// The exact curves of a picked sketch curve or model edge, each over its interval; none for a
@@ -2412,6 +2700,7 @@ impl PointDef {
             PointDef::Center { of } => vec![of],
             PointDef::TwoEdges { a, b } => vec![a, b],
             PointDef::Average { points } => points.iter().collect(),
+            PointDef::Extremum { of, measure, then } => of.iter().chain(measure.refs()).chain(then.iter().map(|t| &t.dir)).collect(),
             PointDef::ThreePlanes { a, b, c } => vec![a, b, c],
             PointDef::EdgeAndPlane { edge, plane, .. } => vec![edge, plane],
             PointDef::AlongPath { path, .. } => vec![path],
@@ -2424,6 +2713,7 @@ impl PointDef {
             PointDef::Center { of } => vec![of],
             PointDef::TwoEdges { a, b } => vec![a, b],
             PointDef::Average { points } => points.iter_mut().collect(),
+            PointDef::Extremum { of, measure, then } => of.iter_mut().chain(measure.refs_mut()).chain(then.iter_mut().map(|t| &mut t.dir)).collect(),
             PointDef::ThreePlanes { a, b, c } => vec![a, b, c],
             PointDef::EdgeAndPlane { edge, plane, .. } => vec![edge, plane],
             PointDef::AlongPath { path, .. } => vec![path],

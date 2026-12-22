@@ -7004,6 +7004,295 @@ fn edit_feature_shows_a_plane_at_angles_construction_axis() {
     assert!(matches!(d.inputs[1].items.as_slice(), [Sel::Axis { .. }]), "{:?}", d.inputs[1].items);
 }
 
+/// The Extremum form marks what ties while its directions leave more than one point, as guidance
+/// with nothing to report and OK held back; enough directions leave one point, OK builds it, and
+/// its edit form changes the method with the picks kept (#32752).
+#[test]
+fn an_extremum_shows_its_tie_until_the_directions_leave_one_point() {
+    fn pick(h: &mut Harness, input: usize, sel: Sel) {
+        h.app.dialog.as_mut().expect("the Extremum form").inputs[input].items = vec![sel];
+        h.settle();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while h.app.preview.busy {
+            assert!(std::time::Instant::now() < deadline, "the preview never finished");
+            std::thread::sleep(std::time::Duration::from_millis(1));
+            h.frame();
+        }
+        h.frames(4);
+    }
+    let tie = |h: &Harness| match h.app.dialog.as_ref().map(|d| &d.kind) {
+        Some(Kind::Extremum(e)) => e.tie.as_ref().and_then(|(_, t)| t.as_ref()).map(|t| (t.points.len(), t.lines.len())),
+        other => panic!("not the Extremum form: {other:?}"),
+    };
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Box"})).unwrap();
+    let world = h.app.session.world_state().unwrap();
+    let faces = world.body("Box").unwrap().body.faces(0.01).unwrap();
+    // The flat face whose outward normal is `n`, picked at `point` on it.
+    let face = |n: Vec3, point: Vec3| {
+        let f = faces.iter().find(|f| f.plane_normal.is_some_and(|m| (m - n).length() < 1e-6)).unwrap();
+        Sel::Face { body: "Box".into(), index: f.index, point }
+    };
+    h.app.start("construct.extremum");
+    h.frames(4);
+    pick(&mut h, 0, Sel::Body { name: "Box".into() });
+    pick(&mut h, 1, face(Vec3::new(0.0, 0.0, 1.0), Vec3::new(20.0, 15.0, 20.0)));
+    // The top face ties: its four corners and its outline.
+    let why = h.app.preview.error.clone().unwrap_or_default();
+    assert!(why.contains("a whole face ties"), "{why}");
+    let (points, lines) = tie(&h).expect("the tie is shown");
+    assert!(points == 4 && lines >= 1, "{points} points, {lines} lines");
+    assert_eq!(crate::scenario::count_of("dialog:ok:enabled"), Some(0.0), "OK waits for one point");
+    assert!(crate::scenario::handle_at("dialog:create_issue").is_none(), "a tie is nothing to report");
+    // A right-click goes on to the direction the tie asks for, and stays there while it is empty.
+    h.app.dialog.as_mut().unwrap().active = 1;
+    for _ in 0..2 {
+        crate::dialogs::right_click(&mut h.app);
+        let d = h.app.dialog.as_ref().unwrap();
+        assert!(d.active == 2 && !d.confirm, "input {}", d.active);
+    }
+    // The direction of the second row leaves the edge at x = 40, numbered as the form numbers it.
+    pick(&mut h, 2, face(Vec3::new(1.0, 0.0, 0.0), Vec3::new(40.0, 15.0, 10.0)));
+    let why = h.app.preview.error.clone().unwrap_or_default();
+    assert!(why.contains("a whole edge ties after direction 2"), "{why}");
+    pick(&mut h, 3, face(Vec3::new(0.0, 1.0, 0.0), Vec3::new(20.0, 30.0, 10.0)));
+    assert_eq!(h.app.preview.error, None);
+    assert_eq!(tie(&h), None, "one point is no tie");
+    assert_eq!(crate::scenario::count_of("dialog:ok:enabled"), Some(1.0));
+    h.step(&json!({"click": {"handle": "dialog:ok"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.preview.error);
+    let made = h.app.session.doc.features.last().unwrap();
+    assert_eq!(made.name, "Extremum1");
+    let id = made.id;
+    // Its edit form comes back filled in, and another method keeps the body and the directions.
+    h.app.edit_feature(id);
+    h.frames(4);
+    let d = h.app.dialog.as_mut().expect("the edit form");
+    assert_eq!(d.inputs.iter().map(|i| i.items.len()).collect::<Vec<_>>(), [1, 1, 1, 1]);
+    crate::dialogs_extremum::set_method(d, 2);
+    assert_eq!(d.inputs.iter().map(|i| i.items.len()).collect::<Vec<_>>(), [1, 0, 1, 1, 1], "the centre is left to pick");
+    // Each direction takes its Min or Max with it, there and back.
+    let ends = |d: &mut Dialog, set: Option<(bool, [bool; 3])>| {
+        let Kind::Extremum(e) = &mut d.kind else { panic!("the Extremum form") };
+        if let Some((min, then)) = set {
+            (e.min, e.then_min) = (min, then);
+        }
+        (e.min, e.then_min)
+    };
+    ends(d, Some((false, [true, false, true])));
+    crate::dialogs_extremum::set_method(d, 0);
+    assert_eq!(ends(d, None), (true, [false, true, false]));
+    crate::dialogs_extremum::set_method(d, 1);
+    assert_eq!(ends(d, None), (false, [true, false, true]));
+    // An axis that goes takes its Min with it.
+    ends(d, Some((true, [true, false, true])));
+    crate::dialogs_extremum::set_method(d, 2);
+    assert_eq!(ends(d, None), (false, [true, false, true]));
+    crate::dialogs_extremum::set_method(d, 1);
+    h.frames(4);
+    h.step(&json!({"click": {"handle": "dialog:cancel"}})).unwrap();
+    h.settle();
+    assert!(h.app.dialog.is_none());
+    // From the middle of the box all eight corners are as far: two directions leave two, so only
+    // then does a third row come up, as the next to pick.
+    h.app.run("construct.point.vertex", json!({"point": {"point": [20, 15, 10]}, "name": "Middle"})).unwrap();
+    let made = h.app.session.doc.features.last().unwrap();
+    assert_eq!(made.name, "Middle", "the cancelled edit left the history at its end");
+    let feature = made.id;
+    h.app.start("construct.extremum.spherical");
+    h.frames(4);
+    pick(&mut h, 0, Sel::Body { name: "Box".into() });
+    pick(&mut h, 1, Sel::ConstructionPoint { feature: Some(feature), name: "Middle".into() });
+    assert_eq!(tie(&h), Some((8, 0)), "the corners tie");
+    let hidden = |h: &Harness| crate::dialogs_extremum::hidden_input(h.app.dialog.as_ref().unwrap(), 4);
+    pick(&mut h, 2, face(Vec3::new(0.0, 0.0, 1.0), Vec3::new(20.0, 15.0, 20.0)));
+    assert!(hidden(&h), "the second direction is still free");
+    pick(&mut h, 3, face(Vec3::new(1.0, 0.0, 0.0), Vec3::new(40.0, 15.0, 10.0)));
+    assert_eq!(tie(&h), Some((2, 0)));
+    assert!(!hidden(&h), "two corners still tie");
+    assert_eq!(h.app.dialog.as_ref().unwrap().active, 4);
+    // While the tie of changed picks is worked out, the one before asks for nothing.
+    let (busy, stop) = crate::dialogs_extremum::Asking::busy(&egui::Context::default());
+    h.app.extremum_asking = Some(busy);
+    let Kind::Extremum(e) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("the Extremum form") };
+    e.min = true;
+    h.frames(2);
+    assert_eq!(tie(&h), None);
+    assert!(hidden(&h), "the tie before is out of date");
+    let d = h.app.dialog.as_mut().unwrap();
+    assert!(d.active_input().is_none(), "a click fills no hidden row");
+    let picks = |d: &Dialog| d.inputs.iter().map(|i| i.items.clone()).collect::<Vec<_>>();
+    let before = picks(d);
+    d.pick(&h.app.session, face(Vec3::new(0.0, 1.0, 0.0), Vec3::new(20.0, 30.0, 10.0)));
+    assert_eq!(picks(d), before);
+    drop(stop);
+    let Kind::Extremum(e) = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("the Extremum form") };
+    e.min = false;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+    while tie(&h).is_none() {
+        assert!(std::time::Instant::now() < deadline, "the tie was never worked out");
+        h.frames(1);
+    }
+    assert_eq!(tie(&h), Some((2, 0)));
+    h.frames(2);
+    assert_eq!(h.app.dialog.as_ref().unwrap().active, 4, "the tie asks for it again");
+    // Without its centre the form asks nothing, so the tie and the third row go with it.
+    let centre = std::mem::take(&mut h.app.dialog.as_mut().unwrap().inputs[1].items);
+    // A thread that finished for other picks is not waited for, though this form asks nothing.
+    h.app.extremum_asking = Some(crate::dialogs_extremum::Asking::finished(&egui::Context::default()));
+    h.frames(2);
+    assert_eq!(tie(&h), None);
+    assert!(!crate::dialogs_extremum::asking(&h.app), "a finished thread is let go");
+    assert!(hidden(&h), "no tie asks for a third direction");
+    pick(&mut h, 1, centre[0].clone());
+    assert_eq!(tie(&h), Some((2, 0)));
+    pick(&mut h, 4, face(Vec3::new(0.0, 1.0, 0.0), Vec3::new(20.0, 30.0, 10.0)));
+    assert_eq!(h.app.preview.error, None);
+    assert_eq!(tie(&h), None);
+    assert!(!hidden(&h), "a third direction picked stays in sight");
+    // With one point left a right-click confirms, and no empty direction holds it up.
+    for input in 2..5 {
+        h.app.dialog.as_mut().unwrap().inputs[input].items.clear();
+    }
+    let d = h.app.dialog.as_mut().unwrap();
+    let Kind::Extremum(e) = &mut d.kind else { panic!("the Extremum form") };
+    e.tie = None;
+    d.active = 2;
+    crate::dialogs::right_click(&mut h.app);
+    assert!(h.app.dialog.as_ref().unwrap().confirm);
+}
+
+/// #32752: where two bodies touch, a saved face shows as the face of the body it was picked on.
+#[test]
+fn a_saved_face_two_bodies_share_shows_on_its_own_body() {
+    use solidcraft_engine::doc::construct::GeoRef;
+    let mut h = Harness::new();
+    for (name, x) in [("Left", 0), ("Right", 40)] {
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [x, 0, 0], "body_name": name})).unwrap();
+    }
+    let world = crate::open_meshing::session_world(&h.app.session);
+    for name in ["Left", "Right"] {
+        // Saved as OK saves a pick on that body: named, with the body where the name needs it.
+        let mut saved: GeoRef = serde_json::from_value(json!({"type": "face", "at": [40, 15, 10]})).unwrap();
+        saved.name_picks_on(&world, Some(name));
+        let shown = crate::dialogs::model_axis_sel(&h.app.session, &saved);
+        assert!(matches!(&shown, Some(Sel::Face { body, .. }) if body == name), "{name}: {shown:?}");
+    }
+}
+
+/// Edit Feature on an extremum one of whose two faces is gone shows the face that is left and
+/// keeps the saved list whole, so OK can't quietly search less; picking anew replaces it (#32752).
+#[test]
+fn editing_an_extremum_keeps_a_searched_face_that_is_gone() {
+    use solidcraft_engine::doc::FeatureKind;
+    use solidcraft_engine::doc::construct::{End, Extremum, GeoRef, PointDef};
+    let mut h = Harness::new();
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Box"})).unwrap();
+    let then = json!([{"dir": {"axis": "X"}}, {"dir": {"axis": "Y"}}]);
+    let of = json!([{"face": [20, 15, 20]}, {"face": [40, 15, 10]}]);
+    h.app.run("construct.extremum.linear", json!({"of": of, "direction": {"axis": "Z"}, "then": then})).unwrap();
+    let FeatureKind::ConstructionPoint { def, .. } = h.app.session.doc.features.last().unwrap().kind.clone() else { panic!("a point") };
+    let PointDef::Extremum { mut of, .. } = def else { panic!("an extremum") };
+    let GeoRef::Face { name, .. } = &mut of[1] else { panic!("a face") };
+    *name = Some("F99:gone".into());
+    let measure = Extremum::Along { dir: GeoRef::World { axis: "Z".into() }, end: End::Max, sense: None };
+    let saved = serde_json::to_value(&of).unwrap();
+    let mut d = crate::dialogs_extremum::for_edit(&h.app.session, &PointDef::Extremum { of, measure, then: Vec::new() }).unwrap();
+    assert_eq!(d.inputs[0].items.len(), 1, "the face that is left is shown");
+    assert_eq!(d.missing_edges, vec![Vec3::new(40.0, 15.0, 10.0)], "and the one that is gone is listed apart");
+    assert_eq!(d.listed, Some(0), "the list opens to show it");
+    let sent = |h: &Harness, d: &Dialog| crate::dialogs_extremum::commands(&h.app, d).map(|c| c[0].1["of"].clone());
+    assert_eq!(sent(&h, &d).unwrap(), saved);
+    // A pick added keeps the face that is left as it was saved, and the one that is gone.
+    let body = Sel::Body { name: "Box".into() };
+    d.inputs[0].items.push(body.clone());
+    assert_eq!(sent(&h, &d).unwrap(), json!([saved[0], {"body": "Box"}, saved[1]]));
+    // So does a change of method, and taking away the face that is left.
+    crate::dialogs_extremum::set_method(&mut d, 1);
+    crate::dialogs_extremum::set_method(&mut d, 0);
+    d.inputs[1].items = vec![Sel::Axis { name: "Z".into(), feature: None }];
+    d.inputs[0].items = vec![body];
+    assert_eq!(sent(&h, &d).unwrap(), json!([{"body": "Box"}, saved[1]]));
+    // A direction whose own face is gone keeps its saved reference in whichever row it comes to.
+    let gone = json!({"type": "face", "at": [0, 15, 10], "name": "F99:gone"});
+    d.extra.insert("then.0".into(), gone.clone());
+    crate::dialogs_extremum::set_method(&mut d, 2);
+    assert_eq!(d.extra.get("then.1"), Some(&gone));
+    crate::dialogs_extremum::set_method(&mut d, 0);
+    assert_eq!(d.extra.get("then.0"), Some(&gone));
+    // Its row shows it as picked, with the button that clears it, and so does a saved reference
+    // no pick stands for, such as a component's own axis.
+    let shown = |h: &Harness, d: &Dialog| {
+        let text = crate::dialogs::pick_text(d, &h.app.session, Default::default(), 2, &d.inputs[2], None, false);
+        (text.filled, text.clearable)
+    };
+    let datum = json!({"type": "datum", "datum": {"path": [1], "item": "Z"}});
+    for saved in [gone.clone(), datum] {
+        d.extra.insert("then.0".into(), saved);
+        assert_eq!(shown(&h, &d), (true, true));
+        crate::dialogs::clear_input(&mut d, 2);
+        assert_eq!(shown(&h, &d), (false, false));
+        assert!(!d.extra.contains_key("then.0"));
+    }
+    // Only its own row's remove button, or clearing the list, drops it: of two picked at one
+    // point, the one whose row it is.
+    let edge = json!({"type": "edge", "at": saved[1]["at"], "name": "F98:gone"});
+    let both = json!([saved[1], edge]);
+    d.extra.insert("of:gone".into(), both.clone());
+    d.extra.insert("of:left".into(), both);
+    d.missing_edges = vec![d.missing_edges[0]; 2];
+    d.remove_missing_edge(0);
+    assert_eq!(sent(&h, &d).unwrap(), json!([{"body": "Box"}, edge]));
+    d.remove_missing_edge(0);
+    assert_eq!(sent(&h, &d).unwrap(), json!([{"body": "Box"}]));
+    d.inputs[0].items.clear();
+    assert!(sent(&h, &d).is_err(), "nothing is left to search");
+}
+
+/// #32752: the form of an extremum with a searched face that is gone shows it first in the
+/// Element list, in red with where it was; its remove button takes it out, and the point is
+/// found on the face that is left.
+#[test]
+fn an_extremum_lists_a_searched_face_that_is_gone_and_removes_it_on_request() {
+    use solidcraft_engine::doc::FeatureKind;
+    use solidcraft_engine::doc::construct::{GeoRef, PointDef};
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width": 1400, "height": 1000}));
+    h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "Box"})).unwrap();
+    let then = json!([{"dir": {"axis": "X"}}, {"dir": {"axis": "Y"}}]);
+    let of = json!([{"face": [20, 15, 20]}, {"face": [40, 15, 10]}]);
+    h.app.run("construct.extremum.linear", json!({"of": of, "direction": {"axis": "Z"}, "then": then})).unwrap();
+    let id = h.app.session.doc.features.last().unwrap().id;
+    let of_saved = |h: &Harness| match &h.app.session.doc.feature(id).unwrap().kind {
+        FeatureKind::ConstructionPoint { def: PointDef::Extremum { of, .. }, .. } => of.clone(),
+        k => panic!("{k:?}"),
+    };
+    let f = h.app.session.doc_mut().feature_mut(id).unwrap();
+    let FeatureKind::ConstructionPoint { def: PointDef::Extremum { of, .. }, .. } = &mut f.kind else { panic!("an extremum") };
+    let GeoRef::Face { name, .. } = &mut of[1] else { panic!("a face") };
+    *name = Some("F99:gone".into());
+
+    h.app.edit_feature(id);
+    h.frames(4);
+    let rows = |n: usize| crate::scenario::rect_of(&format!("dialog:list:Element:{n}")).is_some();
+    assert!(rows(1) && !rows(2), "the face that is gone, then the one that is left");
+    h.step(&json!({"click": {"handle": "dialog:list:Element:0:remove"}})).unwrap();
+    h.frames(2);
+    let d = h.app.dialog.as_ref().unwrap();
+    assert!(d.missing_edges.is_empty() && d.inputs[0].items.len() == 1, "{:?}", d.missing_edges);
+    h.step(&json!({"widget": "OK"})).unwrap();
+    for _ in 0..200 {
+        if h.app.dialog.is_none() {
+            break;
+        }
+        h.frames(1);
+    }
+    assert!(h.app.dialog.is_none(), "{:?}", h.app.dialog.as_ref().map(|d| &d.error));
+    assert_eq!(of_saved(&h).len(), 1);
+    assert_eq!(h.app.session.model.result(id).and_then(|r| r.error.clone()), None);
+}
+
 #[test]
 fn rectangular_pattern_total_length_fields_have_distinct_ids() {
     let mut h = Harness::new();

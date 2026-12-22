@@ -721,6 +721,8 @@ crate::dialog_descriptor::dialog_descriptors! {
             InsertAirfoil(crate::dialogs_insert_airfoil::Airfoil),
             /// Insert Gear and Edit Gear (`dialogs_gear`).
             Gear(crate::dialogs_gear::Gear),
+            /// Extremum, by its method (`dialogs_extremum`, #32752).
+            Extremum(crate::dialogs_extremum::Extremum),
             /// Shaft Spline: a splined shaft, its hub or both (`dialogs_shaft_spline`).
             ShaftSpline(Box<crate::dialogs_shaft_spline::Spline>),
             /// Insert Design: how the picked design comes in (`dialogs_insert_design`).
@@ -1028,7 +1030,8 @@ pub struct Dialog {
     pub(crate) picked_edges: Vec<Sel>,
     /// The saved edges of an edited Fillet or Chamfer that no longer exist, at the points they were
     /// picked at (#26245). They are not in `inputs[0]` and are never sent: the Edges list shows them
-    /// first, in red, each removable, and OK asks to drop them before it applies.
+    /// first, in red, each removable, and OK asks to drop them before it applies. An edited
+    /// Extremum's faces and edges that no longer exist show the same way, and are sent until removed.
     pub(crate) missing_edges: Vec<Vec3>,
     /// Whether `inputs[0]` currently includes the tangent chains of `picked_edges`.
     pub(crate) chain_applied: bool,
@@ -2054,6 +2057,7 @@ impl Dialog {
                     .or_else(|| crate::dialogs_parts::start(app, id))
                     .or_else(|| crate::dialogs_part_size::start(app, id))
                     .or_else(|| crate::dialogs_gear::start(app, id))
+                    .or_else(|| crate::dialogs_extremum::start(app, id))
                     .or_else(|| crate::dialogs_pulley::start(app, id))
                     .or_else(|| crate::dialogs_tspline::start(app, id))
                     .or_else(|| crate::dialogs_generator::start(app, id))
@@ -2584,6 +2588,7 @@ impl Dialog {
                 || matches!(self.inputs[index].label, "joint.side_1_snap" | "joint.side_2_snap")
                 || crate::dialogs_move::optional_pivot(&self.kind, index)
                 || crate::hole_refs::hidden_input(self, index)
+                || crate::dialogs_extremum::hidden_input(self, index)
                 || (circled && matches!(self.kind, Kind::Hole { .. }) && self.inputs[index].label == targets::TARGETS)
         };
         if let Some(i) = self.inputs.iter().take(count).enumerate().position(|(index, i)| i.items.is_empty() && !optional(index)) {
@@ -2631,6 +2636,8 @@ impl Dialog {
             Kind::Part(_) | Kind::PartSize(_) | Kind::InsertDrawing(_) | Kind::InsertAirfoil(_) => return true,
             Kind::PartingDraft { .. } => return !cfg!(target_arch = "wasm32"),
             Kind::Pulley(_) => return true,
+            // A tie is the preview's error: OK waits for a direction that settles it.
+            Kind::Extremum(_) => return true,
             // Nothing shows until the plane is picked: the grid has no place before it.
             Kind::Tspline(_) => return self.inputs.first().is_some_and(|i| !i.items.is_empty()),
             Kind::TsplineEdit(_) => return false,
@@ -4108,6 +4115,7 @@ impl Dialog {
     pub(crate) fn remove_missing_edge(&mut self, row: usize) {
         if row < self.missing_edges.len() {
             self.missing_edges.remove(row);
+            crate::dialogs_extremum::part_removed(&mut self.extra, row);
         }
         if self.missing_edges.is_empty() && self.error.as_deref() == Some(MISSING_EDGES) {
             self.error = None;
@@ -5168,6 +5176,7 @@ fn title(k: &Kind) -> &'static str {
         Kind::InsertDrawing(p) => crate::dialogs_insert_drawing::title(p),
         Kind::InsertAirfoil(_) => crate::dialogs_insert_airfoil::title(),
         Kind::Gear(g) => crate::dialogs_gear::title(g),
+        Kind::Extremum(_) => "cmd.construct.extremum",
         Kind::ShaftSpline(_) => crate::dialogs_shaft_spline::title(),
         Kind::InsertDesign(_) => crate::dialogs_insert_design::title(),
         Kind::Plastic(k) => k.title(),
@@ -5904,6 +5913,9 @@ fn stored_input_reference_key(d: &Dialog, index: usize) -> Option<&'static str> 
     if matches!(d.kind, Kind::Primitive { cmd: "solid.coil", .. }) && index == 1 {
         return Some("axis");
     }
+    if let Kind::Extremum(e) = &d.kind {
+        return crate::dialogs_extremum::reference_key(e, index);
+    }
     if matches!(d.kind, Kind::Split { trim: false, .. }) && index == 1 {
         return Some("split_tool_mode");
     }
@@ -6091,7 +6103,7 @@ fn pick_text(
                     && matches!(d.kind, Kind::Draft { .. } | Kind::ReplaceFace | Kind::Surface(_)))
         {
             tr!("sketch_panel.plane_fixed").into()
-        } else if stored_reference.is_some() && PATTERN_REFERENCE_LABELS.contains(&inp.label) {
+        } else if stored_reference.is_some() && (PATTERN_REFERENCE_LABELS.contains(&inp.label) || matches!(d.kind, Kind::Extremum(_))) {
             inp.items.first().map(|item| selection_label(s, names, d, inp, item)).unwrap_or_else(|| tr!("ui.pattern_saved_reference").into())
         } else if custom_axis || stored_reference.is_some() {
             tr!("dialog.custom_axis").into()
@@ -6114,6 +6126,8 @@ fn pick_text(
         } else if matches!(d.kind, Kind::Primitive { cmd: "solid.coil", .. }) && reference.is_object() {
             // A Coil's saved line or lost model edge, in the words Revolve uses (#29824).
             custom_axis_help(s, reference)
+        } else if matches!(d.kind, Kind::Extremum(_)) {
+            format!("{selected_text}\n{}", input_hint())
         } else {
             reference.to_string()
         }
@@ -6124,8 +6138,9 @@ fn pick_text(
     } else {
         input_hint()
     };
-    // An edited Fillet's or Chamfer's saved edges that no longer exist can be cleared too.
-    let missing = i == 0 && matches!(d.kind, Kind::Fillet { .. }) && !d.missing_edges.is_empty();
+    // An edited Fillet's or Chamfer's saved edges, or an Extremum's parts, that no longer exist
+    // can be cleared too.
+    let missing = !missing_rows(d, i).is_empty();
     PickText { filled, prompt: prompt.to_owned(), help, clearable: !inp.items.is_empty() || stored_reference.is_some() || missing }
 }
 
@@ -6337,8 +6352,9 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
         let active = i == d.active && !keyboard_focus && !d.pattern_skip_active();
         let text = pick_text(d, s, names, i, inp, shell_count, unresolved_axis);
         let enabled = crate::dialogs_assembly::alignment_input_available(d, i);
-        // An edited Fillet's or Chamfer's saved edges that no longer exist: the first rows, in red.
-        let missing: &[Vec3] = if i == 0 && matches!(d.kind, Kind::Fillet { .. }) { &d.missing_edges } else { &[] };
+        // An edited Fillet's or Chamfer's saved edges, or an Extremum's parts, that no longer
+        // exist: the first rows, in red.
+        let missing = missing_rows(d, i);
         let expanded = inp.multi.then(|| crate::dialogs_frame::folds_own_rows(&d.kind, i).unwrap_or(d.listed == Some(i)));
         let show_list = inp.multi
             && d.listed == Some(i)
@@ -6354,7 +6370,7 @@ pub(crate) fn input_rows_range(d: &mut Dialog, ui: &mut egui::Ui, s: &Session, n
         };
         let label_at = |index: usize| {
             if let Some(point) = missing.get(index).filter(|_| index < gone) {
-                return missing_edge_label(s, *point);
+                return missing_label(s, &d.kind, *point);
             }
             let index = index.saturating_sub(gone);
             let label = |item: &Sel| selection_row_parts(s, names, d, inp, item).0;
@@ -6768,10 +6784,15 @@ fn missing_pick(error: &str) -> bool {
 }
 
 /// A refusal that is guidance, not a failure of the design, so the dialog offers nothing to
-/// report (#10181): the command is not available here, the pick is in the sketch already, or
-/// Frame Member took back a pick that would make it fail.
+/// report (#10181): the command is not available here, the pick is in the sketch already,
+/// Frame Member took back a pick that would make it fail, an extremum needs a direction more, or
+/// a body-or-feature input refused the feature picked.
 fn context_refusal(app: &SolveApp, d: &Dialog, error: &str) -> bool {
-    already_linked(error) || command_disabled(app, d, error) || crate::dialogs_frame::refused_pick(error) || feature_pick_refusal(error)
+    already_linked(error)
+        || command_disabled(app, d, error)
+        || crate::dialogs_frame::refused_pick(error)
+        || crate::dialogs_extremum::tied(error)
+        || feature_pick_refusal(error)
 }
 
 /// A body-or-feature input's refusal of a feature that produces no bodies or comes at or after the
@@ -6805,10 +6826,16 @@ fn holds_missing_edges(d: &Dialog) -> bool {
     matches!(d.kind, Kind::Fillet { .. }) && !d.missing_edges.is_empty()
 }
 
-/// A missing saved edge's row in the Edges list: where it was picked, in the design's length unit.
-fn missing_edge_label(s: &Session, p: Vec3) -> String {
+/// The saved picks of input `i` that no longer exist, where they were picked: its first rows, in
+/// red, each removable (a Fillet's or Chamfer's edges; an Extremum's faces and edges).
+fn missing_rows(d: &Dialog, i: usize) -> &[Vec3] {
+    if i == 0 && matches!(d.kind, Kind::Fillet { .. } | Kind::Extremum(_)) { &d.missing_edges } else { &[] }
+}
+
+/// A missing saved pick's row in its list: where it was picked, in the design's length unit.
+fn missing_label(s: &Session, kind: &Kind, p: Vec3) -> String {
     let at = [p.x, p.y, p.z].map(|v| crate::length_input::shown(&s.doc, v)).join(", ");
-    tr!("ui.fillet_missing_edge", point = &at)
+    if matches!(kind, Kind::Extremum(_)) { tr!("ui.extremum.missing", point = &at) } else { tr!("ui.fillet_missing_edge", point = &at) }
 }
 
 pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: &mut egui::Ui) {
@@ -9033,7 +9060,8 @@ pub(crate) fn right_click(app: &mut SolveApp) {
         let next = (d.active.saturating_add(1)..count).chain(0..d.active.min(count)).find(empty);
         match d.active_input().filter(|_| d.active < count && input_needs_pick(&d, d.active)) {
             // An empty input is optional when the dialog makes its feature without it.
-            Some(input) if apply_commands(app, &d).is_err() => app.set_status(pick_first(input), false),
+            // An Extremum asks for a direction only while a tie holds its OK back.
+            Some(input) if matches!(d.kind, Kind::Extremum(_)) || apply_commands(app, &d).is_err() => app.set_status(pick_first(input), false),
             _ => {
                 // Moving on, the hint about an input before is out of date.
                 if app.status.as_ref().is_some_and(|(text, _, error)| !error && d.inputs.iter().any(|i| *text == pick_first(i))) {
@@ -9068,6 +9096,9 @@ fn saved_rows(d: &Dialog, key: &str) -> Vec<(Sel, Value)> {
 /// saved reference the dialog submits for it (`feature_commands` reads it from `extra` under the
 /// input's key), so a reference that no selection chip can show does not ask for one (#28024).
 fn input_needs_pick(d: &Dialog, index: usize) -> bool {
+    if let Kind::Extremum(e) = &d.kind {
+        return crate::dialogs_extremum::needs_pick(d, e, index);
+    }
     let Some(input) = d.inputs.get(index) else { return false };
     if !input.items.is_empty() || crate::dialogs_move::optional_pivot(&d.kind, index) {
         return false;
@@ -9334,9 +9365,14 @@ pub(crate) fn set_combine_offset_faces(inputs: &mut Vec<SelInput>, active: &mut 
     }
 }
 
-/// What an empty pick field says instead of Select: Target Bodies say All ([`targets::empty_prompt`]).
+/// What an empty pick field says instead of Select: Target Bodies say All ([`targets::empty_prompt`]),
+/// an extremum's further directions Optional.
 pub(crate) fn empty_field_prompt(d: &Dialog, inp: &SelInput) -> Option<&'static str> {
-    if inp.label == "Edges" { Some(tr!("Select edges")) } else { targets::empty_prompt(d, inp) }
+    if inp.label == "Edges" {
+        Some(tr!("Select edges"))
+    } else {
+        crate::dialogs_extremum::empty_prompt(d, inp).or_else(|| targets::empty_prompt(d, inp))
+    }
 }
 
 /// The plane an extrude's picked profiles lie in: the first pick's sketch plane (a profile's or a
@@ -12692,6 +12728,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
         Kind::InsertDrawing(p) => return crate::dialogs_insert_drawing::commands(p),
         Kind::InsertAirfoil(a) => return crate::dialogs_insert_airfoil::commands(a),
         Kind::Gear(g) => return crate::dialogs_gear::commands(g),
+        Kind::Extremum(_) => return crate::dialogs_extremum::commands(app, d),
         Kind::ShaftSpline(k) => return crate::dialogs_shaft_spline::commands_with(app, k, &d.inputs),
         Kind::Plastic(k) => return crate::dialogs_plastic::commands(app, k, &d.inputs, &d.extra),
         Kind::Frame(k) => return crate::dialogs_frame::commands(app, k, &d.inputs, &d.extra),
@@ -14142,7 +14179,7 @@ pub(crate) fn axis_reference_pick(s: &Session, axis: &AxisRef, profile_sketch: O
 
 /// A saved construction reference shown as the pick it stands for. Edit Feature keeps the
 /// reference itself until a new pick replaces it, so a fixed point or the origin has a pick too.
-fn saved_pick(s: &Session, reference: &solidcraft_engine::doc::construct::GeoRef) -> Option<Sel> {
+pub(crate) fn saved_pick(s: &Session, reference: &solidcraft_engine::doc::construct::GeoRef) -> Option<Sel> {
     use solidcraft_engine::doc::construct::GeoRef;
     Some(match reference {
         GeoRef::World { axis } => Sel::Axis { name: axis.clone(), feature: None },
@@ -15984,6 +16021,14 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 d.extra.insert(key.into(), saved);
             }
             d
+        }
+        // An extremum comes back as its own form, its references kept as saved (#32752).
+        FeatureKind::ConstructionPoint { def: solidcraft_engine::doc::construct::PointDef::Extremum { .. } } => {
+            let mut world = f.kind.clone();
+            world.transform_geometry(&feature_frame(s, f.component));
+            let FeatureKind::ConstructionPoint { def } = &world else { return None };
+            let _world = WorldRefill::start();
+            crate::dialogs_extremum::for_edit(s, def)?
         }
         // The other points are made of picks too, and come back as the axes do. A point at the
         // average of points keeps its whole saved list until its picks change.

@@ -3,10 +3,11 @@
 //! radial centre line through each hole) is built from. The circle through three points is the
 //! kernel's (`three_point_circle`); these choose the three and check the rest against it, or find
 //! the ends of points that lie on one line instead (a centre line through hole centres). A centre
-//! mark's arm or a centre line's end, dragged along its own line, is moved here too.
+//! mark's arm or a centre line's end, dragged along its own line, is moved here too, and a
+//! circle square to an axis is drawn as a closed polyline.
 
 use crate::prelude::*;
-use cad_values::Vec2;
+use cad_values::{Vec2, Vec3};
 
 /// How far `p` stands off the line through `a` along the unit `along`: positive on its left.
 #[must_use]
@@ -86,6 +87,27 @@ pub fn radial_through(centre: Vec2, at: Vec2, half: f64) -> Option<([Vec2; 2], f
     let unit = out * (1.0 / len);
     let reach = unit * half;
     Some(([at - reach, at + reach], unit.angle()))
+}
+
+/// The circle of `radius` about `centre` square to `axis` as a closed polyline of `segments`
+/// equal steps, for drawing: its last point is its first again. Empty when `axis` has no
+/// direction, there are no segments, or a value isn't finite.
+#[must_use]
+pub fn circle_outline(centre: Vec3, axis: Vec3, radius: f64, segments: u16) -> Vec<Vec3> {
+    let Some(a) = axis.normalized().filter(|a| a.is_finite()) else {
+        return Vec::new();
+    };
+    if segments == 0 || !centre.is_finite() || !radius.is_finite() {
+        return Vec::new();
+    }
+    let x = a.any_perp();
+    let y = a.cross(x);
+    (0..=segments)
+        .map(|i| {
+            let angle = std::f64::consts::TAU * f64::from(i % segments) / f64::from(segments);
+            crate::torus_view::circle_point(centre, x, y, radius, angle)
+        })
+        .collect()
 }
 
 /// How far a pointer that went `by` takes the end of the straight stroke from `from` out through
@@ -272,6 +294,28 @@ mod tests {
             assert_eq!(radial_through(Vec2::new(bad, 0.0), Vec2::ZERO, 1.0), None);
             assert_eq!(radial_through(centre, Vec2::ZERO, bad), None);
         }
+    }
+
+    /// A circle of radius 5 about (1, 2, 3) square to a leaning axis: every point is 5 from the
+    /// centre and in the plane through it, the steps are equal (a chord of 2·5·sin(π/8) with 8
+    /// segments), and it closes on its first point. An axis with no direction gives none.
+    #[test]
+    fn a_circle_outline_is_closed_and_on_the_circle() {
+        let (c, axis) = (Vec3::new(1.0, 2.0, 3.0), Vec3::new(0.0, 3.0, 4.0));
+        let ring = circle_outline(c, axis, 5.0, 8);
+        assert_eq!(ring.len(), 9);
+        assert_eq!(ring[0], ring[8]);
+        for p in &ring {
+            assert!((p.dist(c) - 5.0).abs() < 1e-12, "{p:?}");
+            assert!((*p - c).dot(axis).abs() < 1e-12, "{p:?}");
+        }
+        let chord = 10.0 * crate::det::sin(std::f64::consts::PI / 8.0);
+        for pair in ring.windows(2) {
+            assert!((pair[0].dist(pair[1]) - chord).abs() < 1e-12);
+        }
+        assert!(circle_outline(c, Vec3::ZERO, 5.0, 8).is_empty());
+        assert!(circle_outline(c, axis, 5.0, 0).is_empty());
+        assert!(circle_outline(c, axis, f64::NAN, 8).is_empty());
     }
 
     /// A dragged end follows the pointer only along its own stroke: across it, nowhere; back

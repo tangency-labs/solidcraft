@@ -2038,6 +2038,7 @@ const SAVED_REFS: &[&str] = &[
     "construct_point",
     "sketch_point",
     "sketch_curve",
+    "body",
     "sketch_plane",
     "snap",
 ];
@@ -2061,6 +2062,50 @@ impl<'de> Deserialize<'de> for GeoRefParam {
             Some(why) => Err(D::Error::custom(why)),
             None => Ok(GeoRefParam(v)),
         }
+    }
+}
+
+/// One thing an extremum searches: a whole solid body by name (`{"body": name}`), or a face or
+/// an edge of one as a [`GeoRefParam`]. Kept as given, for the handler.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExtremumPartParam(pub Value);
+
+impl ExtremumPartParam {
+    /// The body's name, for a whole body.
+    pub fn body(v: &Value) -> Option<&str> {
+        match v.as_object() {
+            Some(o) if o.len() == 1 => o.get("body").and_then(Value::as_str),
+            _ => None,
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for ExtremumPartParam {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v = Value::deserialize(d)?;
+        if Self::body(&v).is_some() {
+            return Ok(ExtremumPartParam(v));
+        }
+        match geo_problem(&v) {
+            Some(why) => Err(D::Error::custom(why)),
+            None => Ok(ExtremumPartParam(v)),
+        }
+    }
+}
+
+impl JsonSchema for ExtremumPartParam {
+    fn schema_name() -> Cow<'static, str> {
+        "ExtremumPart".into()
+    }
+    fn json_schema(generator: &mut SchemaGenerator) -> Schema {
+        let geo = generator.subschema_for::<GeoRefParam>();
+        json_schema!({
+            "description": "A whole solid body by name ({\"body\": name}), or a face or an edge of one.",
+            "anyOf": [
+                {"type": "object", "properties": {"body": {"type": "string"}}, "required": ["body"], "additionalProperties": false},
+                geo
+            ]
+        })
     }
 }
 

@@ -147,7 +147,7 @@ pub const SECTIONS: &[Section] = &[
         tab: "MODEL",
         panel: "CONSTRUCT",
         promoted: 3,
-        ids: &["construct.plane", "construct.axis", "construct.point", "construct.plane.offset"],
+        ids: &["construct.plane", "construct.axis", "construct.point", "construct.plane.offset", "construct.extremum"],
     },
     // Only while a component other than the design is active (`toolbar::panel_shown`), pinned at
     // the right as FINISH SKETCH is. The next group comes after it when both show.

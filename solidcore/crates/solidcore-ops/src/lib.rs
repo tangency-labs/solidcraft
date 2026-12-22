@@ -76,6 +76,7 @@ pub mod eval_curve;
 pub mod eval_surface;
 pub mod extend;
 pub mod extended_levels;
+pub mod extreme;
 pub mod face_pair;
 pub mod face_surface;
 pub mod faceted;

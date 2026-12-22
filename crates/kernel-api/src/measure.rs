@@ -84,6 +84,22 @@ pub trait Measures: Backend {
     /// The faces of `body` in the plane `pull` starts from, by the way each faces; refused for a
     /// pull with no direction, as [`Measures::pull_side_facts`] refuses it.
     fn faces_on_pull_plane(&self, body: &Self::Form, pull: &crate::pull_side::Pull) -> Result<crate::pull_side::PlaneFaces, Self::Error>;
+    /// Where `body` reaches `measure`'s best, then the best along each of `then` in turn among
+    /// the parts that tied, over its faces `faces` and edges `edges` (record indices) with the
+    /// edges and vertices that bound them, or the whole body where both are empty; parts within
+    /// `tol` (mm) tie ([`crate::extreme::Extreme`]). Exact, on the body's own faces and edges;
+    /// never a mesh. Refused for directions that do not each add one the earlier ones do not
+    /// span (at most two after a direction, three after a distance), or an extreme the kernel
+    /// cannot settle.
+    fn extreme(
+        &self,
+        body: &Self::Form,
+        faces: &[usize],
+        edges: &[usize],
+        measure: crate::extreme::ExtremeMeasure,
+        then: &[Vec3],
+        tol: f64,
+    ) -> Result<crate::extreme::Extreme, Self::Error>;
 }
 
 /// Why a turn about an axis cannot make a side parallel to a line (`turn_to_parallel`).

@@ -31,6 +31,7 @@ pub(super) fn command(kind: &Kind) -> Option<&'static str> {
         Kind::InsertDrawing(p) => Some(if p.command.ends_with("dxf") { "sketch.insert_dxf" } else { "sketch.insert_svg" }),
         Kind::InsertAirfoil(_) => Some("sketch.insert_airfoil"),
         Kind::Gear(g) => Some(crate::dialogs_gear::command_id(g)),
+        Kind::Extremum(e) => Some(e.command()),
         Kind::ShaftSpline(_) => Some(crate::dialogs_shaft_spline::COMMAND),
         Kind::InsertDesign(_) => Some("component.insert_design"),
         Kind::Sketch => Some("sketch.create"),
@@ -942,6 +943,9 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
     } else if matches!(d.kind, Kind::PatternRect { .. }) {
         // Each direction's pick shows in its own group, with its quantity and spacing (#9634).
         picks_range(host, d, &app.session, 0..1, PickLayout::Inline);
+    } else if matches!(d.kind, Kind::Extremum(_)) {
+        // The Type, the element, the measure, then the further directions (#32752).
+        crate::dialogs_extremum::body_rows(d, host, &app.session);
     } else if matches!(d.kind, Kind::Align { .. }) {
         enter |= align_rows(app, d, host);
     } else if matches!(d.kind, Kind::Move { .. }) {
@@ -3563,7 +3567,7 @@ mod tests {
         assert_eq!(d.missing_edges, vec![Vec3::new(-50.0, -10.0, 5.0), Vec3::new(-70.0, 0.0, 10.0)]);
         assert_eq!(d.listed, Some(0), "the list opens to show them");
         assert_eq!(d.inputs[0].items.len(), 3);
-        assert_eq!(missing_edge_label(&h.app.session, Vec3::new(-70.0, 0.0, 10.0)), "Missing edge at (-70 mm, 0 mm, 10 mm)");
+        assert_eq!(missing_label(&h.app.session, &d.kind, Vec3::new(-70.0, 0.0, 10.0)), "Missing edge at (-70 mm, 0 mm, 10 mm)");
         // Two red rows, then the three edges.
         assert!(scenario::rect_of("dialog:list:Edges:4").is_some() && scenario::rect_of("dialog:list:Edges:5").is_none());
         let sent = redefined(&h)["edges"].as_array().cloned().unwrap();
