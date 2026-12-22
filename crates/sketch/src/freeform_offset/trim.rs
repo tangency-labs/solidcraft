@@ -2650,6 +2650,66 @@ mod tests {
     }
 
     #[test]
+    fn a_cut_back_offset_keeps_its_distance_from_the_whole_spline() {
+        // #33927 review: where the free ends are cut back, what is kept between the cuts is the
+        // distance from all of the source, also where the source's other end comes back near it.
+        // Open control point splines from a fixed-seed walk, with a hook (two points nearly
+        // meeting, folded back) at the start, the end or both, offset to either side.
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut next = move || {
+            seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 11) as f64 / (1u64 << 53) as f64
+        };
+        let mut cut = 0;
+        for case in 0..48 {
+            let count = 5 + (next() * 5.0) as usize;
+            let (mut at, mut heading) = (Vec2::new(0.0, 0.0), next() * std::f64::consts::TAU);
+            let mut pts = vec![at];
+            for _ in 1..count {
+                heading += (next() - 0.5) * 2.6;
+                let (s, c) = heading.det_sin_cos();
+                at += Vec2::new(c, s) * (3.0 + next() * 4.0);
+                pts.push(at);
+            }
+            let hook = |a: Vec2, b: Vec2, len: f64, turn: f64| a + rotate((b - a).normalized().unwrap_or(Vec2::new(1.0, 0.0)), turn) * len;
+            let ends = case % 3;
+            if ends != 1 {
+                let start = hook(pts[0], pts[1], 0.002 + next() * 0.8, (next() - 0.5) * 1.2);
+                pts.insert(0, start);
+            }
+            if ends != 0 {
+                let n = pts.len();
+                let end = hook(pts[n - 1], pts[n - 2], 0.002 + next() * 0.8, (next() - 0.5) * 1.2);
+                pts.push(end);
+            }
+            let mut sk = Sketch::new();
+            let ids = pts.iter().map(|p| sk.add_point(*p, None).unwrap()).collect();
+            let source = sk
+                .add_curve(CurveKind::Spline { pts: ids, control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None)
+                .unwrap();
+            let exact = sk.exact_segs(source).unwrap();
+            let size = 0.3 + next() * 1.7;
+            for d in [size, -size] {
+                let Ok(raw) = Raw::chain(&sk, &[(source, true)], d) else { continue };
+                let us = samples(&raw);
+                let pts = us.iter().map(|u| raw.point(*u)).collect::<Result<Vec<_>>>().unwrap();
+                let Ok(found) = crossings(&raw, &us, &pts) else { continue };
+                let src = us.iter().map(|u| raw.source(*u)).collect::<Result<Vec<_>>>().unwrap();
+                let Some((lo, hi)) = free_ends(&raw, &us, &src, &found) else { continue };
+                cut += 1;
+                for k in 0..=200 {
+                    let u = lo + (hi - lo) * f64::from(k) / 200.0;
+                    let q = raw.point(u).unwrap();
+                    let gap =
+                        exact.iter().flat_map(|s| (0..=1000).map(move |j| s.point_at(f64::from(j) / 1000.0).dist(q))).fold(f64::INFINITY, f64::min);
+                    assert!(gap >= d.abs() - 0.004, "case {case}, d {d}: {gap} from the spline at {q:?} (kept {lo}..{hi})");
+                }
+            }
+        }
+        assert!(cut >= 8, "only {cut} offsets were cut back");
+    }
+
+    #[test]
     fn a_fold_refusal_names_the_curve_of_the_chain_it_is_on() {
         // #33927: in a long outline the refusal named only a point; it names the curve as well.
         // A gentle span, then one ending in a hook far tighter than the distance.

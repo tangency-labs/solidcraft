@@ -17,9 +17,13 @@ pub const BISECTIONS: usize = 64;
 /// `span`): each such end is moved to the kept side of the boundary between the sample nearest
 /// that end that is still kept and its neighbour toward the end, narrowed by bisection.
 ///
+/// Every sample between the two cuts must be kept too: an offset that runs nearer to the source
+/// somewhere between its ends (the source's other end coming back near its middle, say) is not
+/// mended by cutting its ends, so it is not cut at all (`None`).
+///
 /// A sample `nearer` cannot judge counts as nearer. `None` when neither end is nearer, when
-/// `nearer` cannot judge an end or a bisection point, when no sample is kept, or when nothing
-/// would be left (`hi <= lo`).
+/// `nearer` cannot judge an end or a bisection point, when no sample is kept, when a sample
+/// between the cuts is nearer, or when nothing would be left (`hi <= lo`).
 pub fn cut_back_free_ends(
     span: f64,
     samples: &[f64],
@@ -28,7 +32,12 @@ pub fn cut_back_free_ends(
     if samples.len() < 2 {
         return None;
     }
-    let kept = |k: &usize| samples.get(*k).is_some_and(|u| !nearer(*u).unwrap_or(true));
+    // Each sample judged once: the end search and the check between the cuts both read it.
+    let judged: Vec<bool> = samples
+        .iter()
+        .map(|u| !nearer(*u).unwrap_or(true))
+        .collect();
+    let kept = |k: &usize| judged.get(*k).copied().unwrap_or(false);
     // The point between a kept parameter and a nearer one where the offset stops being kept.
     let cut = |mut kept: f64, mut nearer_at: f64| -> Option<f64> {
         for _ in 0..BISECTIONS {
@@ -59,7 +68,15 @@ pub fn cut_back_free_ends(
             samples.get(k.checked_sub(1)?).copied().unwrap_or(0.0),
         )?;
     }
-    (hi > lo && (lo > 0.0 || hi < span)).then_some((lo, hi))
+    if !(hi > lo && (lo > 0.0 || hi < span)) {
+        return None;
+    }
+    // Between the cuts the offset must be the distance from all of the source at every sample.
+    let between_kept = samples
+        .iter()
+        .zip(&judged)
+        .all(|(u, kept)| !(*u > lo && *u < hi) || *kept);
+    between_kept.then_some((lo, hi))
 }
 
 #[cfg(test)]
@@ -219,6 +236,32 @@ mod tests {
                 Some(u.is_nan() || u > 1.0)
             });
         }
+    }
+
+    #[test]
+    fn an_offset_nearer_to_the_source_between_its_cuts_is_not_cut() {
+        // #33927 review: the start folds and is cut back, but the offset also runs nearer to the
+        // source around its middle (the source's other end comes back there): cutting the ends
+        // does not mend that, so nothing is cut and the caller refuses as before.
+        let samples: Vec<f64> = (0..=40).map(|k| f64::from(k) / 4.0).collect();
+        assert_eq!(
+            cut_back_free_ends(10.0, &samples, |u| Some(
+                u < 1.0 || (4.6..=5.4).contains(&u)
+            )),
+            None
+        );
+        // A sample between the cuts that cannot be judged counts as nearer.
+        assert_eq!(
+            cut_back_free_ends(10.0, &samples, |u| if u == 5.0 {
+                None
+            } else {
+                Some(u < 1.0)
+            }),
+            None
+        );
+        // Without the middle the start alone is cut.
+        let (lo, hi) = cut_back_free_ends(10.0, &samples, |u| Some(u < 1.0)).unwrap();
+        assert!(lo >= 1.0 && lo - 1.0 < 1e-12 && hi == 10.0, "{lo} {hi}");
     }
 
     #[test]

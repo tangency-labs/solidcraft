@@ -7323,6 +7323,23 @@ fn a_splines_offset_trims_the_fold_of_a_hook_at_its_end() {
 }
 
 #[test]
+fn a_hooked_splines_offset_that_passes_its_other_end_too_closely_is_still_refused() {
+    // #33927 review: the hook at the first point is cut back, but the spline's last point
+    // (0, -2) comes back 0.5 mm from the offset's point (0, -1.5), nearer than the distance
+    // 1.5 mm. Cutting the ends does not mend that, so the offset is refused as in 0.69.0.
+    let mut s = new_sketch();
+    let points = json!([[-14.336, -0.378], [-15, 0], [-5, 0], [0, 0], [5, 0], [9, 0], [10, -5], [6, -8], [1, -6], [1, -5], [0, -2]]);
+    run(&mut s, "sketch.spline.control_point", json!({"points": points}));
+    let before = s.doc.to_json();
+    let error = match s.execute("sketch.offset", &json!({"curves": ["s1"], "distance": "-1.5", "chain": false})) {
+        Ok(out) => panic!("the offset passes (0, -2) 0.5 mm away and must be refused: {out}"),
+        Err(error) => error.to_string(),
+    };
+    assert!(error.contains("larger than the tightest bend on that side"), "{error}");
+    assert_eq!(s.doc.to_json(), before, "a refused offset leaves the sketch as it was");
+}
+
+#[test]
 fn freeform_chain_offsets_take_the_straight_pieces_of_the_chain_along() {
     // Outlines mix straight pieces with free-form ones: an SVG path with `L` commands, a
     // text glyph (lines and conics). Picking one curve offsets the whole chain, lines too.
