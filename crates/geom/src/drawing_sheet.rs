@@ -449,7 +449,7 @@ impl DrawingBorderProfile {
     }
 
     /// The margins as laid out: `margins`, with the filing margin on the left when it's on.
-    fn laid_out_margins(&self) -> Margins {
+    pub fn laid_out_margins(&self) -> Margins {
         let left_mm = if self.filing_margin { FILING_MARGIN_MM } else { self.margins.left_mm };
         Margins { left_mm, ..self.margins }
     }

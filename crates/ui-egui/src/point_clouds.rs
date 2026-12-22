@@ -288,6 +288,16 @@ pub(crate) fn outside_slab(c: &PointCloud, i: usize, slab: Option<&(cad_values::
     slab.is_some_and(|(plane, half)| solidcraft_engine::point_cloud_pick::project_cloud_point(c, i, plane).is_none_or(|p| p.off_plane.abs() > *half))
 }
 
+/// The cloud's placement in the viewport, including the temporary Align Scan preview.
+pub(crate) fn previewed<'a>(app: &SolveApp, cloud: &'a PointCloud) -> std::borrow::Cow<'a, PointCloud> {
+    let Some(transform) = crate::dialogs_scan_align::preview_cloud_transform(app, cloud.id) else {
+        return std::borrow::Cow::Borrowed(cloud);
+    };
+    let mut cloud = cloud.clone();
+    cloud.transform = transform;
+    std::borrow::Cow::Owned(cloud)
+}
+
 /// The shown point clouds as the GPU draws them.
 pub fn gpu_clouds(app: &SolveApp, ctx: &egui::Context) -> Vec<GpuCloud> {
     let doc = &app.session.doc;
@@ -298,13 +308,8 @@ pub fn gpu_clouds(app: &SolveApp, ctx: &egui::Context) -> Vec<GpuCloud> {
         m.retain(|id, _| doc.point_clouds.iter().any(|c| c.id == *id));
         solidcraft_engine::view::shown_point_clouds(&app.session)
             .map(|raw_c| {
-                let previewed = crate::dialogs_scan_align::preview_cloud_transform(app, raw_c.id).map(|next| {
-                    let mut c = raw_c.clone();
-                    c.transform = next;
-                    c
-                });
-                let c = previewed.as_ref().unwrap_or(raw_c);
-                let key = Key::of(c);
+                let c = previewed(app, raw_c);
+                let key = Key::of(&c);
                 let (version, [dots, segments, triangles]) = match m.get(&c.id) {
                     Some((k, version, records)) if *k == key => (*version, records.clone()),
                     _ => {
@@ -312,13 +317,13 @@ pub fn gpu_clouds(app: &SolveApp, ctx: &egui::Context) -> Vec<GpuCloud> {
                             v.set(v.get() + 1);
                             v.get()
                         });
-                        let records = records(c);
+                        let records = records(&c);
                         m.insert(c.id, (key, version, records.clone()));
                         (version, records)
                     }
                 };
                 let playing = |k: usize| app.tree.cloud_panel.as_ref().and_then(|p| p.playing(c.id, k));
-                let style = CloudStyle { slab, ..style(ctx, c, playing) };
+                let style = CloudStyle { slab, ..style(ctx, &c, playing) };
                 GpuCloud { id: c.id.bits(), version, dots, segments, triangles, style }
             })
             .collect()
@@ -339,12 +344,8 @@ pub fn show(app: &SolveApp, painter: &Painter, proj: &Proj) {
     let slab = sketch_slab(app);
     let mut shapes = Vec::new();
     for raw_c in clouds {
-        let previewed = crate::dialogs_scan_align::preview_cloud_transform(app, raw_c.id).map(|next| {
-            let mut c = raw_c.clone();
-            c.transform = next;
-            c
-        });
-        let drawn = as_drawn(previewed.as_ref().unwrap_or(raw_c), |_| None);
+        let placed = previewed(app, raw_c);
+        let drawn = as_drawn(&placed, |_| None);
         let c: &PointCloud = &drawn;
         let r = (c.point_size as f32 / painter.ctx().pixels_per_point() * 0.5).max(0.5);
         let shade = c.shade(color_range(painter.ctx(), c));

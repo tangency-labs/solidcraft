@@ -1,3 +1,4 @@
+use cad_geom::det::DetMath;
 use cad_values::Vec3;
 
 use super::*;
@@ -196,7 +197,7 @@ fn a_part_of_a_triangle_keeps_every_corner_of_the_most_cuts_a_cloud_can_have() {
     let mut p = Polygon::triangle();
     for j in 0..lines {
         let a = std::f64::consts::TAU * (j as f64 + 0.5) / lines as f64;
-        let (x, y) = (a.cos(), a.sin());
+        let (x, y) = (a.det_cos(), a.det_sin());
         p = p.clip(|q| r - (x * (q[0] - r) + y * (q[1] - r)));
     }
     assert_eq!(p.len, 3 + lines);
