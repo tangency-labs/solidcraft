@@ -9,7 +9,6 @@
 //! |---------------|----------|
 //! | [`leaving`], [`leaving_derivative`] | (none) |
 //! | [`turn_at`]   | (none)   |
-//! | [`closing_turn`] | (none) |
 //! | [`convex_at`] | (none)   |
 //! | [`past_corner`] | (none) |
 //! | [`crease_closings`] | (none) |
@@ -140,36 +139,11 @@ pub fn turn_at(k: &Kernel, b: &Brep, e: EdgeId, f: EdgeId, v: VertexId) -> Resul
     let (Some(arrives), Some(leaves)) = (leaving(k, b, e, v)?, leaving(k, b, f, v)?) else {
         return Ok(None);
     };
-    Ok(Some(turn_between(arrives * -1.0, leaves)))
-}
-
-/// How far (radians, 0 to pi) the closed edge `e` turns where its end meets its start, as
-/// [`turn_at`] measures two edges: 0 on a whole circle, not on a loop with a corner there.
-/// `None` for an edge that is not closed, one without curve, or a tangent of no length.
-///
-/// # Errors
-///
-/// Those of the evaluation.
-pub fn closing_turn(k: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<f64>> {
-    let start = edge::start_vertex(b, e)?;
-    if start.is_none() || start != edge::end_vertex(b, e)? {
-        return Ok(None);
-    }
-    let (Some(leaves), Some(back)) = (
-        leaving_derivative(k, b, e, true)?,
-        leaving_derivative(k, b, e, false)?,
-    ) else {
-        return Ok(None);
-    };
-    let (Ok(leaves), Ok(back)) = (leaves.unitize(), back.unitize()) else {
-        return Ok(None);
-    };
-    Ok(Some(turn_between(back * -1.0, leaves)))
-}
-
-/// The angle between two unit directions (radians, 0 to pi).
-fn turn_between(arrives: Vec3, leaves: Vec3) -> f64 {
-    det::atan2(arrives.cross(leaves).length(), arrives.dot(leaves))
+    let arrives = arrives * -1.0;
+    Ok(Some(det::atan2(
+        arrives.cross(leaves).length(),
+        arrives.dot(leaves),
+    )))
 }
 
 /// Whether edge `e` is convex at its end `v` (its faces meet at less than 180 degrees inside

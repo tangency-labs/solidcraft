@@ -32,7 +32,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use solidcore::query::edge_turn::{closing_turn, convex_at, crease_closings, turn_at};
+use solidcore::query::edge_turn::{convex_at, crease_closings, turn_at};
 use solidcore::query::tangent_edge::{tangent_all_along, Tangency};
 use solidcore::topology::edgeuse::{p1 as eu1, p3 as eu3};
 use solidcore::topology::VertexId;
@@ -422,55 +422,6 @@ pub fn curve_chain_ordered(
             }),
             None => Err(Error::Exception),
         })
-    })?
-}
-
-/// How far (radians, 0 to pi) the line that `body`'s edges at record indices `edges` (through
-/// `order`) draw together turns at its sharpest vertex: at each vertex two or more of them share,
-/// how far each turns into the one of the others that continues it best
-/// ([`solidcore::query::edge_turn::turn_at`]), and for a closed edge how far it turns where it
-/// closes ([`solidcore::query::edge_turn::closing_turn`]). 0 where every one runs on smoothly; pi
-/// where an edge has no direction at a vertex. An end no other of the edges shares turns nothing.
-///
-/// # Errors
-/// [`Error::Argument`] for no edges or an index past the order or naming an edge the body does
-/// not have; the kernel's refusals (an edge's curve that cannot be evaluated).
-pub fn edges_turn_ordered(body: &Body, order: &Order, edges: &[usize]) -> Result<f64> {
-    if edges.is_empty() {
-        return Err(Error::Argument);
-    }
-    let (copy, mapped) = body.copy_with_order(order)?;
-    with_body("edges_turn_ordered", &copy, |k, b| {
-        let mut line: Vec<(EdgeId, [Option<VertexId>; 2])> = Vec::new();
-        for &i in edges {
-            match mapped.edges.get(i) {
-                Some(&e) if b.edge_list().contains(&e) => {
-                    if !line.iter().any(|(have, _)| *have == e) {
-                        line.push((e, [edge::start_vertex(b, e)?, edge::end_vertex(b, e)?]));
-                    }
-                }
-                _ => return Ok(Err(Error::Argument)),
-            }
-        }
-        let unknown = std::f64::consts::PI;
-        let mut sharpest = 0.0_f64;
-        for &(e, ends) in &line {
-            if ends[0].is_some() && ends[0] == ends[1] {
-                sharpest = sharpest.max(closing_turn(k, b, e)?.unwrap_or(unknown));
-                continue;
-            }
-            for v in ends.into_iter().flatten() {
-                let mut straightest: Option<f64> = None;
-                for &(f, others) in &line {
-                    if f != e && others.contains(&Some(v)) {
-                        let turn = turn_at(k, b, e, f, v)?.unwrap_or(unknown);
-                        straightest = Some(straightest.map_or(turn, |s| s.min(turn)));
-                    }
-                }
-                sharpest = sharpest.max(straightest.unwrap_or(0.0));
-            }
-        }
-        Ok(Ok(sharpest))
     })?
 }
 

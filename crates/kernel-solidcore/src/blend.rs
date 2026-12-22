@@ -1725,19 +1725,6 @@ pub fn tangent_chain_edges(body: &Body, picks: &[Vec3]) -> Result<Vec<usize>> {
     picked_chain(body, picks).map(|(chain, _)| chain)
 }
 
-/// How far (radians) the line drawn by the edges nearest `picks` turns at its sharpest vertex, a
-/// closed one's own end among them ([`solidcore_ops::tangent::edges_turn_ordered`]): 0 where they
-/// run on smoothly into one another.
-///
-/// # Errors
-/// Picks that find no edge, a mesh body, and the kernel's refusals.
-pub fn edges_turn(body: &Body, picks: &[Vec3]) -> Result<f64> {
-    let (edges, _) = crate::blend_smlib::picked_edges(body, picks)?;
-    let form = body.ops_body_result("an edge's turn", || KernelError::Invalid("a mesh body has no edges to follow".into()))?;
-    let (ops, order) = &*form;
-    solidcore_ops::tangent::edges_turn_ordered(ops, order, &edges).map_err(|e| crate::body::ops_failure("how far the edges turn", e))
-}
-
 /// Whether the tangent chain of the edge at `pick` ([`tangent_chain`]) closes on itself: each
 /// vertex of its edges is an end of two of them, as on a rim rounded at every corner. One radius
 /// law runs along an open chain only ([`crate::fillet_variable_spline_chain`]).

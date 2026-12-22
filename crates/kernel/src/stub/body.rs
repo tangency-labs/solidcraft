@@ -2094,14 +2094,6 @@ pub fn tangent_chain_edges(_body: &Body, _picks: &[Vec3]) -> Result<Vec<usize>> 
     refused("a tangent chain")
 }
 
-/// How far the edges nearest `picks` turn at their sharpest vertex.
-///
-/// # Errors
-/// Always, in the stub build: it reads no edge.
-pub fn edges_turn(_body: &Body, _picks: &[Vec3]) -> Result<f64> {
-    refused("the turn of edges")
-}
-
 /// Whether the tangent chain of the edge at `pick` closes on itself.
 ///
 /// # Errors

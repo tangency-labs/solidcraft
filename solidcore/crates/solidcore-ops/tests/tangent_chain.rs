@@ -25,7 +25,7 @@ use solidcore_ops::boolean::{boolean, BooleanOp};
 use solidcore_ops::pick::{edge_end, EdgeEnd};
 use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
 use solidcore_ops::tangent::{
-    curve_chain_ordered, edges_smooth_ordered, edges_turn_ordered, tangent_face_chain_ordered,
+    curve_chain_ordered, edges_smooth_ordered, tangent_face_chain_ordered,
 };
 use solidcore_ops::{make_box, Body};
 use solidcore_record::brep::{Brep as Record, Surface};
@@ -696,36 +696,4 @@ fn issue_31128_smooth_edge_after_three_fillets_is_fast() {
         Ok(())
     })
     .unwrap();
-}
-
-/// How far a line of edges turns (`edges_turn_ordered`): the stadium's whole top outline
-/// nowhere; a box's two top edges at a corner, and its whole top outline, a right angle; one
-/// edge alone, or two that share no vertex, nowhere. The order of the picks makes no difference.
-#[test]
-fn a_line_of_edges_turns_at_its_sharpest_vertex() {
-    let turn = |b: &Body, order: &solidcore_ops::Order, edges: &[usize]| {
-        edges_turn_ordered(b, order, edges).unwrap()
-    };
-    let b = stadium();
-    let (r, order) = b.to_record().unwrap();
-    let outline: Vec<usize> = (0..r.edges.len()).filter(|&e| on_top(&r, e)).collect();
-    assert_eq!(outline.len(), 4);
-    assert!(turn(&b, &order, &outline) < 1e-9);
-    let square = make_box([0.0; 3], [10.0, 6.0, H]).unwrap();
-    let (r, order) = square.to_record().unwrap();
-    let mut top: Vec<usize> = (0..r.edges.len()).filter(|&e| on_top(&r, e)).collect();
-    let front = edge(&r, [0.0, 0.0, H], [10.0, 0.0, H]);
-    let side = edge(&r, [10.0, 0.0, H], [10.0, 6.0, H]);
-    let back = edge(&r, [10.0, 6.0, H], [0.0, 6.0, H]);
-    for corner in [&[front, side][..], &[side, front]] {
-        assert!((turn(&square, &order, corner) - FRAC_PI_2).abs() < 1e-9);
-    }
-    for _ in 0..top.len() {
-        top.rotate_left(1);
-        assert!((turn(&square, &order, &top) - FRAC_PI_2).abs() < 1e-9);
-    }
-    assert!(turn(&square, &order, &[front]).abs() < 1e-12);
-    assert!(turn(&square, &order, &[front, back]).abs() < 1e-12);
-    assert!(edges_turn_ordered(&square, &order, &[]).is_err());
-    assert!(edges_turn_ordered(&square, &order, &[usize::MAX]).is_err());
 }

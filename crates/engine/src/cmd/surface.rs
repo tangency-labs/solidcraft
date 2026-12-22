@@ -165,7 +165,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_fillet")
         .contract(&SURFACE_FILLET_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("a, b: {body, point} (two bodies, a point [x,y,z] mm on each face: each a surface body of any number of faces (the seam runs across them, one round face per stretch of it between one face of each; a surface's own edges are not rounded, and where the seam turns at a sharp edge of one surface the rounds meet in a mitre that carries that edge on), or one of them a solid body, whose face at the point the ball rolls on; not both solids; the points pick the side of the other surface or face that is kept: the side the rolling ball stays on; a point the round would cut away is refused); radius: expr (length > 0); type?: constant|chord|curvature (default constant, a circular arc of the radius; chord: a circular arc whose chord, the width across the round, is `radius`; curvature or g2: curvature-continuous with both surfaces, meeting them where a circular round of the radius would; chord and curvature are refused where the seam turns a sharp corner); trim?: both|first|none (default both: each surface is cut back to the round and sewn to it, one body under a's name, b's body gone; first: only a is cut back and sewn to the round, b is left as it was; none: neither changes and the round alone is a new surface body; with a solid, both and first alike cut back only the surface and sew it to the round under the surface's name); extend?: bool (default false; true extends a surface that stops short of the other so that they meet). Where they meet along more than one seam, every seam gets its own round under the same trim (none: one new body per seam, named in the order of the rounds' face names (each round's first by name), which follow the design's history, not the seams' order: tell the bodies apart by where they lie, not by their names' order; rounds that run into each other, as a closed seam's halves or a seam's rounds across several faces, are one body); if one does not fit, nothing is made and the refusal names that seam by a point on it. Each surface must be kept in one piece (a surface cut into several pieces is refused with first or none, and with a solid under any trim); a surface that ends inside the other without cutting it through is refused. Each is cut where the other meets it, the kept pieces are sewn and the seam is rounded with an exact fillet. A solid is never changed: the round is not joined to it. One undo step; nothing is made if they don't meet, or the ball does not fit", feature_common_doc!())),
+        .params(concat!("a, b: {body, point} (two bodies, a point [x,y,z] mm on each face: each a surface body of any number of faces (the seam runs across them, one round face per stretch of it between one face of each; a surface's own edges are not rounded, and where the seam turns at a sharp edge of one surface the rounds meet in a mitre that carries that edge on), or one of them a solid body, whose face at the point the ball rolls on; not both solids; the points pick the side of the other surface or face that is kept: the side the rolling ball stays on; a point the round would cut away is refused); radius: expr (length > 0); type?: constant|chord|curvature (default constant, a circular arc of the radius; chord: a circular arc whose chord, the width across the round, is `radius`; curvature or g2: curvature-continuous with both surfaces, meeting them where a circular round of the radius would); trim?: both|first|none (default both: each surface is cut back to the round and sewn to it, one body under a's name, b's body gone; first: only a is cut back and sewn to the round, b is left as it was; none: neither changes and the round alone is a new surface body; with a solid, both and first alike cut back only the surface and sew it to the round under the surface's name); extend?: bool (default false; true extends a surface that stops short of the other so that they meet). Where they meet along more than one seam, every seam gets its own round under the same trim (none: one new body per seam, named in the order of the rounds' face names (each round's first by name), which follow the design's history, not the seams' order: tell the bodies apart by where they lie, not by their names' order; rounds that run into each other, as a closed seam's halves or a seam's rounds across several faces, are one body); if one does not fit, nothing is made and the refusal names that seam by a point on it. Each surface must be kept in one piece (a surface cut into several pieces is refused with first or none, and with a solid under any trim); a surface that ends inside the other without cutting it through is refused. Each is cut where the other meets it, the kept pieces are sewn and the seam is rounded with an exact fillet. A solid is never changed: the round is not joined to it. One undo step; nothing is made if they don't meet, or the ball does not fit", feature_common_doc!())),
     CommandSpec::new("surface.chamfer", "Surface Chamfer", crate::checked!("surface.chamfer", surface_chamfer)).begins_edit()
         .at("SURFACE", "MODIFY")
         .icon("surface_fillet")
@@ -2531,10 +2531,12 @@ mod tests {
     /// Chord and curvature-continuous rounds (#32435) along a seam of several edges. Smooth: the
     /// two coplanar patches of `surface_fillet_rounds_across_a_sheet_of_two_coplanar_faces` crossed by
     /// one sheet, the seam two edges of one line, give what one patch 20 long gives: the flats 160
-    /// each and, by a chord of 2 sqrt 2, 20 pi of round. Sharp: the L's corner is refused by
-    /// name, and the surfaces are as they were; a constant radius still mitres it.
+    /// each and, by a chord of 2 sqrt 2, 20 pi of round. Sharp: the L's two rounds meet in a mitre
+    /// as a constant radius's do: that chord is its radius of 2, so every face has its area; the
+    /// curvature-continuous round leaves the same flats and has equal halves, wider than the
+    /// straight line across.
     #[test]
-    fn surface_fillet_sections_run_along_a_smooth_seam_and_refuse_a_sharp_corner() {
+    fn surface_fillet_sections_run_along_a_smooth_seam_and_mitre_a_sharp_corner() {
         let crossed = |two: bool, radius: f64, kind: &str| {
             let mut s = Session::default();
             if two {
@@ -2554,77 +2556,111 @@ mod tests {
         assert!((chord - want).abs() < 1e-3, "chord: {chord} vs {want}");
         let (one, two) = (crossed(false, 2.0, "curvature"), crossed(true, 2.0, "curvature"));
         assert!((one - two).abs() < 1e-3, "curvature: {one} on one face, {two} across two");
-        for kind in ["chord", "curvature"] {
+        let r2 = 2f64.sqrt();
+        let mitred = |kind: &str, radius: f64| {
             let mut s = l_on_a_floor();
-            let p = json!({"a": {"body": "L", "point": [10, 0, 5]}, "b": {"body": "Floor", "point": [10, 10, 0]}, "radius": 2, "type": kind});
-            let e = s.execute("surface.fillet", &p).unwrap_err().to_string();
-            assert!(e.contains("can't turn a sharp corner"), "{kind}: {e}");
-            assert!(s.world_state().unwrap().body("Floor").is_some(), "{kind}: nothing is made");
-        }
-        let mut s = l_on_a_floor();
-        run(&mut s, "surface.fillet", json!({"a": {"body": "L", "point": [10, 0, 5]}, "b": {"body": "Floor", "point": [10, 10, 0]}, "radius": 2}));
-        assert!(s.world_state().unwrap().body("Floor").is_none(), "a constant radius rounds the corner");
+            run(
+                &mut s,
+                "surface.fillet",
+                json!({"a": {"body": "L", "point": [10, 0, 5]}, "b": {"body": "Floor", "point": [10, 10, 0]}, "radius": radius, "type": kind}),
+            );
+            assert!(s.world_state().unwrap().body("Floor").is_none(), "{kind}");
+            flats_and_rounds(&mut s, "L")
+        };
+        mitres_as_constant(&mitred, 2.0, "the L");
     }
 
-    /// Chord and curvature-continuous rounds (#32435) at small turns and on closed seams. A wall
-    /// (-20, -y) (0, 0) (20, -y), 10 high, on a floor, turning by an angle at the middle: the
-    /// wall mirrors in x = 0, so its two rounds have one area. Both types run on through every turn
-    /// under 2 degrees, the halves equal; at 0.01 degrees a curvature-continuous round may fail,
-    /// and then says that the seam turns slightly. A teardrop wall (the circle of radius 10
-    /// about the origin and its tangents from (20, 0)) has one corner, at (20, 0), where its
-    /// seam closes: both types refuse it, whichever curve comes first; a round tube's seam, one
+    /// The areas of `body`'s flat faces and of its other ones, each in order.
+    fn flats_and_rounds(s: &mut Session, body: &str) -> [Vec<f64>; 2] {
+        let faces = run(s, "model.select", json!({"kind": "face", "body": body}))["matches"].as_array().cloned().unwrap();
+        let areas = |flat: bool| {
+            let mut a: Vec<f64> = faces.iter().filter(|f| (f["type"] == "plane") == flat).map(|f| f["area"].as_f64().unwrap()).collect();
+            a.sort_by(f64::total_cmp);
+            a
+        };
+        [areas(true), areas(false)]
+    }
+
+    /// Whether the faces `made(type, size)` gives (their flats and rounds) are, for a chord of
+    /// `r` sqrt 2, those of a constant radius `r` (a quarter round's chord), and for a
+    /// curvature-continuous round of `r` the same flats and as many rounds, each within a twentieth.
+    fn mitres_as_constant(made: &dyn Fn(&str, f64) -> [Vec<f64>; 2], r: f64, what: &str) -> [Vec<f64>; 2] {
+        let constant = made("constant", r);
+        for (kind, size, within) in [("chord", r * 2f64.sqrt(), 1e-4), ("curvature", r, 0.05)] {
+            let got = made(kind, size);
+            for (i, share) in [1e-4, within].into_iter().enumerate() {
+                assert!(
+                    got[i].len() == constant[i].len() && got[i].iter().zip(&constant[i]).all(|(a, b)| (a - b).abs() < share * b),
+                    "{what}, {kind}: {got:?} against {constant:?}"
+                );
+            }
+        }
+        constant
+    }
+
+    /// Chord and curvature-continuous rounds (#32435) where the seam turns, by little or by much,
+    /// and where it closes. A wall (-20, -y) (0, 0) (20, -y), 10 high, on a floor, turning by an
+    /// angle at the middle: the wall mirrors in x = 0, so its two rounds have one area, a mitre
+    /// between them, on either side of the wall. A teardrop wall (the circle of
+    /// radius 10 about the origin and its tangents from (20, 0)) has one corner, at (20, 0), where
+    /// its seam closes: both types mitre it, whichever curve comes first; a round tube's seam, one
     /// closed edge with no corner, takes both (the chord of 2 sqrt 2 on the outside is the round of
     /// radius 2, its centre circle 12 about the axis: a quarter of the torus's inner side,
     /// 2 pi (12 (pi / 2) - 2) 2).
     #[test]
-    fn surface_fillet_sections_at_small_turns_and_on_closed_seams() {
+    fn surface_fillet_sections_turn_corners_and_run_round_closed_seams() {
         let r2 = 2f64.sqrt();
-        for degrees in [0.0001f64, 0.01, 0.1, 0.4, 1.0, 1.9] {
-            let y = 20.0 * (degrees / 2.0).to_radians().tan();
-            for kept in [10, -10] {
-                for r in [2.0, 5.0] {
-                    for (kind, radius) in [("chord", r * r2), ("curvature", r)] {
-                        let what = format!("{kind} {r}, {degrees} degrees, the floor's {kept} side");
+        for degrees in [0.0001f64, 0.1, 0.4, 1.9, 2.1, 10.0, 45.0, 90.0, 120.0] {
+            let half = (degrees / 2.0).to_radians();
+            let y = 20.0 * half.det_tan();
+            for inner in [true, false] {
+                for r in [1.0, 2.0] {
+                    let what = format!("radius {r}, {degrees} degrees, inside the turn {inner}");
+                    let made = |kind: &str, size: f64| {
                         let mut s = Session::default();
                         polyline_wall(&mut s, "W", &[[-20.0, -y], [0.0, 0.0], [20.0, -y]], 0.0, 10.0);
-                        sheet(&mut s, "XY", "F", [-20.0, -15.0], [20.0, 15.0]);
-                        let p = json!({"a": {"body": "W", "point": [-10, -y / 2.0, 8]}, "b": {"body": "F", "point": [0, kept, 0]}, "radius": radius, "type": kind});
-                        let made = s.execute("surface.fillet", &p);
-                        if let (Err(e), "curvature", true) = (&made, kind, degrees == 0.01) {
-                            assert!(e.to_string().contains("turns very slightly"), "{what}: {e}");
-                            continue;
-                        }
-                        made.unwrap_or_else(|e| panic!("{what}: {e}"));
-                        let faces = run(&mut s, "model.select", json!({"kind": "face", "body": "W"}))["matches"].as_array().cloned().unwrap();
-                        let rounds: Vec<f64> = faces.iter().filter(|f| f["type"] != "plane").map(|f| f["area"].as_f64().unwrap()).collect();
-                        // (a quarter circle is 1.571 r wide, the straight line between its ends 1.414 r)
-                        assert!(rounds.len() == 2 && (rounds[0] - rounds[1]).abs() < 1e-3 * rounds[0], "{what}: {rounds:?}");
-                        assert!(rounds[0] > 20.0 * r2 * r * 0.95 && rounds[0] < 40.0 * r, "{what}: {rounds:?}");
-                    }
+                        sheet(&mut s, "XY", "F", [-20.0, -60.0], [20.0, 15.0]);
+                        let kept = if inner { [0, -10, 0] } else { [0, 10, 0] };
+                        run(
+                            &mut s,
+                            "surface.fillet",
+                            json!({"a": {"body": "W", "point": [-10, -y / 2.0, 8]}, "b": {"body": "F", "point": kept}, "radius": size, "type": kind}),
+                        );
+                        let made = flats_and_rounds(&mut s, "W");
+                        assert!(made[1].len() == 2 && (made[1][0] - made[1][1]).abs() < 1e-3 * made[1][0], "{what}, {kind}: {made:?}");
+                        made
+                    };
+                    mitres_as_constant(&made, r, &what);
                 }
             }
         }
 
         let up = 5.0 * 3f64.sqrt();
         for first in 0..3 {
-            for (floor, kind) in [([40, 20, 0], "chord"), ([0, 0, 0], "chord"), ([40, 20, 0], "curvature"), ([0, 0, 0], "curvature")] {
-                let mut s = Session::default();
-                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Drop"}));
-                let mut curves: Vec<Value> = Vec::new();
-                for k in 0..3 {
-                    let made = match (k + first) % 3 {
-                        0 => run(&mut s, "sketch.arc.three_point", json!({"start": [5, up], "end": [5, -up], "through": [-10, 0]})),
-                        1 => run(&mut s, "sketch.line", json!({"points": [[5, -up], [20, 0]]})),
-                        _ => run(&mut s, "sketch.line", json!({"points": [[20, 0], [5, up]]})),
-                    };
-                    curves.push(made["created"]["curves"][0].clone());
-                }
-                run(&mut s, "sketch.finish", json!({}));
-                run(&mut s, "surface.extrude", json!({"sketch": "Drop", "curves": curves, "distance": 10, "body_name": "W"}));
-                sheet(&mut s, "XY", "F", [-40.0, -40.0], [60.0, 40.0]);
-                let p = json!({"a": {"body": "W", "point": [-10, 0, 7]}, "b": {"body": "F", "point": floor}, "radius": 2, "type": kind});
-                let e = s.execute("surface.fillet", &p).expect_err("a corner").to_string();
-                assert!(e.contains("can't turn a sharp corner"), "{kind}, curve {first} first, {floor:?}: {e}");
+            for floor in [[40, 20, 0], [0, 0, 0]] {
+                let made = |kind: &str, size: f64| {
+                    let mut s = Session::default();
+                    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Drop"}));
+                    let mut curves: Vec<Value> = Vec::new();
+                    for k in 0..3 {
+                        let made = match (k + first) % 3 {
+                            0 => run(&mut s, "sketch.arc.three_point", json!({"start": [5, up], "end": [5, -up], "through": [-10, 0]})),
+                            1 => run(&mut s, "sketch.line", json!({"points": [[5, -up], [20, 0]]})),
+                            _ => run(&mut s, "sketch.line", json!({"points": [[20, 0], [5, up]]})),
+                        };
+                        curves.push(made["created"]["curves"][0].clone());
+                    }
+                    run(&mut s, "sketch.finish", json!({}));
+                    run(&mut s, "surface.extrude", json!({"sketch": "Drop", "curves": curves, "distance": 10, "body_name": "W"}));
+                    sheet(&mut s, "XY", "F", [-40.0, -40.0], [60.0, 40.0]);
+                    run(
+                        &mut s,
+                        "surface.fillet",
+                        json!({"a": {"body": "W", "point": [-10, 0, 7]}, "b": {"body": "F", "point": floor}, "radius": size, "type": kind}),
+                    );
+                    flats_and_rounds(&mut s, "W")
+                };
+                mitres_as_constant(&made, 2.0, &format!("teardrop, curve {first} first, {floor:?}"));
             }
         }
 
