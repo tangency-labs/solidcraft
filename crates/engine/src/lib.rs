@@ -176,6 +176,10 @@ pub enum EngineError {
     /// words it, and the call's stable code ([`solidcraft_kernel::failure`]).
     #[error("{}", .0.error)]
     Feature(Box<FeatureFailure>),
+    /// A feature that refused some faces of its body: its error, as the result words it, and
+    /// the faces, grouped by why ([`solidcraft_doc::DocError::RefusedFaces`]).
+    #[error("{}", .0.error)]
+    RefusedFaces(Box<RefusedFailure>),
     #[error("plugin: {0}")]
     Plugin(#[from] craft_plugin::HostError),
     /// A plugin failed while it ran or was refused before it ran: named, with its file.
@@ -236,6 +240,17 @@ impl EngineError {
             return EngineError::Internal(String::new(), error);
         }
         match &r.error_code {
+            _ if let Some(faces) = &r.refused_faces => {
+                if let Some(code) = &r.error_code {
+                    failure_codes::note(&error, code);
+                }
+                EngineError::RefusedFaces(Box::new(RefusedFailure {
+                    error,
+                    faces: faces.clone(),
+                    code: r.error_code.clone(),
+                    unretried: r.unretried,
+                }))
+            }
             Some(code) => {
                 failure_codes::note(&error, code);
                 EngineError::Feature(Box::new(FeatureFailure { error, code: Some(code.clone()), unretried: r.unretried }))
@@ -244,17 +259,29 @@ impl EngineError {
             None => EngineError::Other(error),
         }
     }
+    /// The faces a failed feature refused, grouped by why ([`EngineError::RefusedFaces`]).
+    pub fn refused_faces(&self) -> Option<&std::sync::Arc<solidcraft_doc::RefusedFaces>> {
+        match self {
+            EngineError::RefusedFaces(f) => Some(&f.faces),
+            _ => None,
+        }
+    }
     /// The stable code of the kernel call this error was made from, when it was made from one: a
     /// failed feature's ([`EngineError::Feature`]).
     pub fn error_code(&self) -> Option<&solidcraft_kernel::ErrorCode> {
         match self {
             EngineError::Feature(f) => f.code.as_ref(),
+            EngineError::RefusedFaces(f) => f.code.as_ref(),
             _ => None,
         }
     }
     /// Whether this failure came from a live preview's fast pass that was not retried certified (#29568).
     pub fn is_unretried(&self) -> bool {
-        matches!(self, EngineError::Feature(f) if f.unretried)
+        match self {
+            EngineError::Feature(f) => f.unretried,
+            EngineError::RefusedFaces(f) => f.unretried,
+            _ => false,
+        }
     }
     /// The largest fitting size reported by the kernel when a blend is refused as too large, if
     /// the backend reported one (#10849).
@@ -266,6 +293,18 @@ impl EngineError {
         };
         solidcraft_kernel::named_blend_fit(text)
     }
+}
+
+/// A feature that refused some faces of its body ([`EngineError::RefusedFaces`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefusedFailure {
+    /// The feature's error, as its result words it.
+    pub error: String,
+    pub faces: std::sync::Arc<solidcraft_doc::RefusedFaces>,
+    /// The code of the kernel call that refused them, where one did.
+    pub code: Option<solidcraft_kernel::ErrorCode>,
+    /// Whether this refusal came from a fast preview run that was not retried certified (#29568).
+    pub unretried: bool,
 }
 
 /// A feature that failed with a kernel call's error or an unretried fast preview refusal ([`EngineError::Feature`]).
@@ -1701,6 +1740,8 @@ pub struct Session {
     /// window ([`Session::settle_recheck`]). Shared with its copies ([`Session::scratch`]), so a
     /// save on a copy waits for it.
     pub(crate) recheck: Option<Arc<cmd::open_saved_model::Recheck>>,
+    /// What the features before each body kept as saved build, to tell an edit it ignores.
+    kept_watch: cmd::kept_body::Watch,
     saved: Arc<Document>,
     /// Messages for the command line / log.
     pub log: Vec<String>,
@@ -1998,6 +2039,8 @@ pub struct Session {
     /// moves its viewport there and takes it; headless renders keep using it until a standard
     /// view is chosen.
     pub camera: Option<solidcraft_viewport::Camera>,
+    /// The host viewport's up axis, used for camera requests in world coordinates.
+    pub view_up_axis: solidcraft_viewport::UpAxis,
     /// The explicit render camera set by `render.camera.set`, `render.camera.fit`, or
     /// `render.settings.apply`, retained after the desktop viewport consumes `camera`.
     pub render_camera: Option<solidcraft_viewport::Camera>,
@@ -2867,6 +2910,7 @@ impl Session {
             open_preview: None,
             open_stale: None,
             recheck: None,
+            kept_watch: Default::default(),
             provisional: false,
             log: Vec::new(),
             revision: 1,
@@ -2971,6 +3015,7 @@ impl Session {
             opened_import: None,
             visibility,
             camera: None,
+            view_up_axis: Default::default(),
             render_camera: None,
             render_viewport: None,
             render_jobs: Default::default(),
@@ -4605,11 +4650,7 @@ impl Session {
             return None;
         }
         let solved = cmd::joints::place(self);
-        self.joints_placed();
-        let issues = JointIssues::of(&solved);
-        if *self.joint_issues != issues {
-            self.joint_issues = Arc::new(issues);
-        }
+        self.record_joints_placed(&solved);
         Some(solved)
     }
 
@@ -4625,6 +4666,16 @@ impl Session {
     /// every frame of a joint drag runs.
     pub(crate) fn joints_placed(&mut self) {
         self.joints_settled = Some((self.doc.clone(), Arc::downgrade(&self.model.state())));
+    }
+
+    /// Like [`Session::joints_placed`], and also records the solve's errors and conflicts so
+    /// [`Session::joint_issues`] stays in step when [`Session::solve_joints`] skips re-solving.
+    pub(crate) fn record_joints_placed(&mut self, solved: &solidcraft_doc::joints::Solution) {
+        self.joints_placed();
+        let issues = JointIssues::of(solved);
+        if *self.joint_issues != issues {
+            self.joint_issues = Arc::new(issues);
+        }
     }
 
     /// [`Session::refresh`] after the design changed from `previous`; a change that only renamed
@@ -5524,6 +5575,97 @@ impl Session {
         self.settle_value_edit_as(solved_before, Unsolvable::Refuse)
     }
 
+    /// Pre-check active sketches that do not depend on upstream 3D geometry or driven dimensions
+    /// so a conflicting or collapsed value edit is refused before rebuilding downstream 3D features.
+    /// Stops at the first non-self-contained sketch with value inputs so error order matches a full refresh.
+    fn refuse_conflicting_sketches_before_refresh(
+        &self,
+        solved_before: &SketchValues,
+        solved_geometry: &std::collections::BTreeMap<u64, solidcraft_sketch::Sketch>,
+    ) -> Result<()> {
+        if solved_before.is_empty() {
+            return Ok(());
+        }
+        let marker = self.doc.marker.unwrap_or(self.doc.features.len()).min(self.doc.features.len());
+        let driven_affected = driven_affected_params(&self.doc);
+        let mut vals: Option<std::collections::BTreeMap<String, solidcraft_doc::expr::Value>> = None;
+        for f in self.doc.features.iter().take(marker) {
+            if f.suppressed {
+                continue;
+            }
+            let solidcraft_doc::FeatureKind::Sketch { plane, sketch } = &f.kind else {
+                continue;
+            };
+            let Some(before) = solved_before.get(&f.id) else {
+                continue;
+            };
+            if !sketch_has_value_inputs(sketch) {
+                continue;
+            }
+            let self_contained = plane_is_self_contained(plane)
+                && sketch.links.is_empty()
+                && sketch.wires.is_empty()
+                && sketch.wire_constraints.is_empty()
+                && !sketch.constraints.iter().any(|c| matches!(c.kind, solidcraft_sketch::ConstraintKind::Pierce { .. }))
+                && (driven_affected.is_empty() || (sketch.equations.is_empty() && !sketch_touches_params(f, sketch, &driven_affected)));
+            if !self_contained {
+                break;
+            }
+            let vals = vals.get_or_insert_with(|| self.doc.evaluation_values());
+            let has_offsets = !sketch.offsets.is_empty() || !sketch.freeform_offsets.is_empty() || !sketch.freeform_chain_offsets.is_empty();
+            let Ok(resolved_plane) = self.doc.resolve_plane_in(vals, plane, 0, f.component, None) else {
+                if has_offsets {
+                    break;
+                }
+                continue;
+            };
+            let mut trial = sketch.clone();
+            let applied = self.doc.apply_dimension_values(vals, &mut trial);
+            if own_values(&trial) == *before {
+                continue;
+            }
+            if let Err(e) = applied {
+                if has_offsets {
+                    let msg = e.to_string();
+                    if msg.contains("offset dimension") {
+                        return Err(EngineError::Other(format!("sketch `{}`: {msg}; the values were not changed", f.name)));
+                    }
+                }
+                continue;
+            }
+            let mut sk = sketch.clone();
+            sk.frame = solidcraft_sketch::SketchFrame(Some(resolved_plane));
+            if sk.refresh_offsets().is_err() {
+                if has_offsets {
+                    break;
+                }
+                continue;
+            }
+            let stored = sk.driving_values();
+            let report = match self.doc.solve_sketch(vals, &mut sk, &stored, Some(sketch)) {
+                Ok(report) => report,
+                Err(e) => {
+                    if has_offsets {
+                        return Err(EngineError::Other(format!("sketch `{}`: {e}; the values were not changed", f.name)));
+                    }
+                    continue;
+                }
+            };
+            if sk.validate_periodic_splines().is_err() || own_values(&sk) == *before {
+                continue;
+            }
+            if !report.keeps_orientation() {
+                return Err(sketch_conflict_error(&f.name, before, &sk, &report));
+            }
+            if let Some(before_sketch) = solved_geometry.get(&f.id)
+                && let Some(why) = cmd::collapse_reason(before_sketch, &sk)
+            {
+                return Err(EngineError::Other(format!("sketch `{}`: {why}; the values were not changed", f.name)));
+            }
+        }
+        Ok(())
+    }
+
     /// [`Session::settle_value_edit_with_joints`], with `unsolvable` saying what to do with a
     /// sketch whose constraints the new values make conflict.
     pub(crate) fn settle_value_edit_as(
@@ -5576,6 +5718,9 @@ impl Session {
             if let Some(after) = after {
                 follow_thin_copies(&mut self.doc_mut().features, id, &before, &after);
             }
+        }
+        if unsolvable == Unsolvable::Refuse {
+            self.refuse_conflicting_sketches_before_refresh(solved_before, &solved_geometry)?;
         }
         self.sketch_finish_pending = false;
         let token_current = self.design_token_is_current();
@@ -5655,22 +5800,7 @@ impl Session {
                 // The solve names the constraints it gave up on, which may take in ones the
                 // conflict does not need: the dimensions the value changed, with the constraints
                 // they conflict with (as a refused edit names them), when that set can be found.
-                let mut report = k.report.clone();
-                let now = own_values(&k.sketch);
-                let changed: Vec<String> = k
-                    .sketch
-                    .constraints
-                    .iter()
-                    .filter(|c| now.get(&c.id).is_some_and(|v| before.get(&c.id) != Some(v)))
-                    .map(|c| c.id.clone())
-                    .collect();
-                let probed = if changed.is_empty() { Vec::new() } else { cmd::conflict_probe(&k.sketch, &changed) };
-                if !probed.is_empty() && report.folded.is_empty() {
-                    report.failing =
-                        k.sketch.constraints.iter().filter(|c| changed.contains(&c.id) || probed.contains(&c.id)).map(|c| c.id.clone()).collect();
-                }
-                let why = report.failure(|f| format!("its constraints would conflict ({f})"));
-                return Err(EngineError::Other(format!("sketch `{}`: {why}; the values were not changed", r.name)));
+                return Err(sketch_conflict_error(&r.name, before, &k.sketch, &k.report));
             }
             if let Some(w) = k.report.wires.as_ref().filter(|w| !w.ok && wires_held.contains(&r.id)) {
                 let why = w.failure(|f| format!("its 3D constraints would conflict ({f})"));
@@ -5918,6 +6048,7 @@ impl Session {
                 // Evaluated for the command to read: its checks end before it reads.
                 let background = std::mem::replace(&mut self.background_checks, false);
                 self.refresh();
+                self.hide_split_pieces();
                 self.background_checks = background;
             }
         }
@@ -6002,6 +6133,9 @@ impl Session {
             frames::reset_inner_undoable();
             self.numbered_views.clear();
         }
+        if outermost && live.is_none() {
+            self.watch_kept_bodies(false);
+        }
         let world_picks = frames::take_host_world_picks() || outermost;
         let mut mapped = if world_picks { frames::prepare_world_picks(self, spec.id, params)? } else { None };
         let _copy_context = world_picks.then(|| frames::copy_context(spec.id, mapped.as_mut()));
@@ -6034,7 +6168,11 @@ impl Session {
             && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint")
             && self.doc.next_id < self.issued_ids
         {
+            // The raise is no change of the design: the copy shares the design's revision, given
+            // here if it had none yet, and the design keeps it when it is put back (#35773).
+            self.design_revision();
             self.doc_mut().next_id = self.issued_ids;
+            self.share_design_revision(Arc::as_ptr(&before.doc));
             Some(Arc::downgrade(&self.doc))
         } else {
             None
@@ -6274,6 +6412,10 @@ impl Session {
                     if drawing_step && let Some(step) = self.undo.last_mut() {
                         step.numbers = solidcraft_doc::bom::renumbered_views(&step.doc, &self.doc, &self.numbered_views);
                     }
+                    if pin && !matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint") {
+                        self.hide_split_pieces();
+                        cmd::kept_body::drop_mended_errors(&mut v, &self.doc, &self.model);
+                    }
                     if pin {
                         if !display_only
                             && self.replacements == replacements
@@ -6305,6 +6447,12 @@ impl Session {
                     let failing = cmd::newly_failing_features(self, &worked);
                     if !failing.is_empty() {
                         v["failing"] = serde_json::json!(failing);
+                    }
+                }
+                if outermost && live.is_none() && self.replacements == replacements {
+                    let ignored = self.watch_kept_bodies(matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint"));
+                    if !ignored.is_empty() {
+                        cmd::kept_body::warn(spec.id, &mut v, &self.doc, &ignored);
                     }
                 }
                 Ok(v)
@@ -6739,6 +6887,7 @@ impl Session {
             open_preview: None,
             open_stale: None,
             recheck: self.recheck.clone(),
+            kept_watch: self.kept_watch.clone(),
             provisional: self.provisional,
             saved: self.saved.clone(),
             log: Vec::new(),
@@ -6848,6 +6997,7 @@ impl Session {
             replacements: 0,
             visibility: self.visibility.clone(),
             camera: self.camera,
+            view_up_axis: self.view_up_axis,
             render_camera: self.render_camera,
             render_viewport: self.render_viewport.clone(),
             render_jobs: self.render_jobs.scratch(),
@@ -7026,6 +7176,7 @@ impl Session {
             open_preview: None,
             open_stale: None,
             recheck: None,
+            kept_watch: Default::default(),
             provisional: self.provisional,
             saved: Arc::clone(&self.doc),
             log: Vec::new(),
@@ -7131,6 +7282,7 @@ impl Session {
             replacements: 0,
             visibility: Default::default(),
             camera: None,
+            view_up_axis: Default::default(),
             render_camera: None,
             render_viewport: None,
             render_jobs: Default::default(),
@@ -7906,6 +8058,7 @@ impl Session {
         self.design_revision = computed.design_revision;
         self.ids = computed.ids;
         self.model = computed.model;
+        self.kept_watch.take_new(&computed.kept_watch);
         // A copy taken while the design was rebuilt beside the window, back after that rebuild
         // landed: its model is built on the other build's, so the design is rebuilt again.
         if computed.recheck.is_some() && self.recheck.is_none() {
@@ -8083,13 +8236,25 @@ impl Session {
     /// section ([`doc::LoftHandles`]), in the space the viewport draws: through the placement the
     /// loft's component is shown at. Read only: the work is done on a scratch copy.
     pub fn loft_handles(&self, command: &str, params: &serde_json::Value) -> Result<doc::LoftHandles> {
-        cmd::loft_handles(self, command, params, None)
+        cmd::loft_handles(self, command, params, None, None)
     }
 
     /// [`Session::loft_handles`] that also proposes a new connector through `at`, a point of one
     /// section ([`doc::LoftHandles::proposed`]).
     pub fn loft_handles_at(&self, command: &str, params: &serde_json::Value, at: Option<&doc::LoftHandleAt>) -> Result<doc::LoftHandles> {
-        cmd::loft_handles(self, command, params, at)
+        cmd::loft_handles(self, command, params, None, at)
+    }
+
+    /// [`Session::loft_handles_at`] of the existing loft `edited` as `params` would redefine it: a
+    /// loft an older version made keeps how its sections are spaced.
+    pub fn loft_handles_editing(
+        &self,
+        edited: Option<&str>,
+        command: &str,
+        params: &serde_json::Value,
+        at: Option<&doc::LoftHandleAt>,
+    ) -> Result<doc::LoftHandles> {
+        cmd::loft_handles(self, command, params, edited, at)
     }
 
     /// [`Session::loft_handles`] of the existing loft or surface loft named `feature`, as it is
@@ -8308,7 +8473,7 @@ impl Session {
                 failure = Some(StepFailure { index: i, command: None, error: EngineError::Other("missing `command`".into()) });
                 break;
             };
-            let mut run = || step_params(c).and_then(|p| self.execute(id, &p));
+            let mut run = || script_step_params(script, c).and_then(|p| self.execute(id, &p));
             let r = match profile {
                 Some(profile) => {
                     let (r, step) = timing::time(profile, run);
@@ -8383,6 +8548,19 @@ pub fn step_params(step: &Value) -> Result<Value> {
         Some(p @ Value::Object(_)) => Ok(p.clone()),
         Some(_) => Err(EngineError::Other("`params` must be an object".into())),
     }
+}
+
+/// Step `step` of `script`'s `params`, as [`step_params`] reads them, with what the script's
+/// `about` says about its steps: a `timeline.add` step that names no `format` gets the script's
+/// `about.format` (and `about.format_pending`), so its feature gets the format steps a design of
+/// that format gets as it opens (#34235). The engine's and the app's `engine.script` read their
+/// steps' parameters here; a batch has no `about`, so it reads them as [`step_params`] does.
+pub fn script_step_params(script: &Value, step: &Value) -> Result<Value> {
+    let mut params = step_params(step)?;
+    if let Some(id) = step.get("command").or_else(|| step.get("id")).and_then(Value::as_str) {
+        cmd::recorded_step_params(script, id, &mut params);
+    }
+    Ok(params)
 }
 
 /// A script's steps: the JSON array itself, or the `commands` array of an object; at most 100 000.
@@ -8574,6 +8752,82 @@ fn own_values(sk: &solidcraft_sketch::Sketch) -> std::collections::BTreeMap<Stri
         }
     }
     values
+}
+
+/// Format the refusal error for a sketch whose own parameter values make its constraints conflict.
+fn sketch_conflict_error(
+    name: &str,
+    before: &std::collections::BTreeMap<String, f64>,
+    sketch: &solidcraft_sketch::Sketch,
+    report: &solidcraft_sketch::SolveReport,
+) -> EngineError {
+    let mut report = report.clone();
+    let now = own_values(sketch);
+    let changed: Vec<String> =
+        sketch.constraints.iter().filter(|c| now.get(&c.id).is_some_and(|v| before.get(&c.id) != Some(v))).map(|c| c.id.clone()).collect();
+    let probed = if changed.is_empty() { Vec::new() } else { cmd::conflict_probe(sketch, &changed) };
+    if !probed.is_empty() && report.folded.is_empty() {
+        report.failing = sketch.constraints.iter().filter(|c| changed.contains(&c.id) || probed.contains(&c.id)).map(|c| c.id.clone()).collect();
+    }
+    let why = report.failure(|f| format!("its constraints would conflict ({f})"));
+    EngineError::Other(format!("sketch `{name}`: {why}; the values were not changed"))
+}
+
+/// Whether `plane` resolves from origin/datum planes and expressions alone, without upstream bodies.
+fn plane_is_self_contained(plane: &solidcraft_doc::PlaneRef) -> bool {
+    use solidcraft_doc::PlaneRef;
+    match plane {
+        PlaneRef::Origin { .. } | PlaneRef::Custom { .. } | PlaneRef::Datum { .. } | PlaneRef::Placed { .. } => true,
+        PlaneRef::AtAngle { line: Some(_), .. } | PlaneRef::AtAngle { pivot: Some(_), .. } => false,
+        PlaneRef::Offset { base, .. } | PlaneRef::AtAngle { base, .. } | PlaneRef::Flipped { base, .. } => plane_is_self_contained(base),
+        _ => false,
+    }
+}
+
+/// Whether `sketch` has any value-driven input that `settle_value_edit_as` inspects.
+fn sketch_has_value_inputs(sketch: &solidcraft_sketch::Sketch) -> bool {
+    sketch.constraints.iter().any(|c| c.param.is_some() && !c.driven) || !sketch.wire_constraints.is_empty() || !sketch.patterns.is_empty()
+}
+
+/// Parameter names that are driven sketch dimensions or transitively depend on one.
+fn driven_affected_params(doc: &solidcraft_doc::Document) -> std::collections::HashSet<String> {
+    if !doc.has_driven_params() {
+        return std::collections::HashSet::new();
+    }
+    let mut affected: std::collections::HashSet<String> = doc.driven_params().into_iter().map(|d| d.name).collect();
+    let defs = doc.param_defs();
+    let mut readers: std::collections::HashMap<String, Vec<&str>> = std::collections::HashMap::new();
+    for def in &defs {
+        for r in solidcraft_doc::expr::references(&def.expr) {
+            readers.entry(r).or_default().push(&def.name);
+        }
+    }
+    let mut pending: Vec<String> = affected.iter().cloned().collect();
+    while let Some(changed) = pending.pop() {
+        for reader in readers.get(&changed).into_iter().flatten() {
+            if affected.insert((*reader).to_string()) {
+                pending.push((*reader).to_string());
+            }
+        }
+    }
+    affected
+}
+
+/// Whether a sketch feature or its plane references any parameter in `names`.
+fn sketch_touches_params(f: &solidcraft_doc::Feature, sketch: &solidcraft_sketch::Sketch, names: &std::collections::HashSet<String>) -> bool {
+    if sketch.dimension_params().into_iter().any(|p| names.contains(p)) {
+        return true;
+    }
+    if f.kind.expressions().into_iter().flat_map(solidcraft_doc::expr::references).any(|r| names.contains(&r)) {
+        return true;
+    }
+    sketch
+        .points
+        .iter()
+        .filter_map(|p| p.exprs.as_deref())
+        .flat_map(|e| e.x.iter().chain(&e.y))
+        .flat_map(|e| solidcraft_doc::expr::references(e))
+        .any(|r| names.contains(&r))
 }
 
 /// Whether a saved file is the current design or one of its linked components.
