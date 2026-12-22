@@ -1131,6 +1131,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             leave,
             sampled_ends,
             sampled_sections,
+            rails_leaning,
         } => {
             use kernel::Continuity::{G0, G1};
             let in_space = sections.iter().any(|s| section_in_space(st, s));
@@ -1170,8 +1171,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let mut secs = Vec::with_capacity(sections.len());
                 let mut sketches = Vec::with_capacity(sections.len());
                 let mut joins = Vec::with_capacity(sections.len());
-                for sec in sections {
-                    let (ss, chain) = planar_loft_section(doc, loft_section_sketch(doc, st, sec)?, f, sec)?;
+                for (i, sec) in sections.iter().enumerate() {
+                    let raw = loft_section_sketch(doc, st, sec)?;
+                    let (ss, chain) = planar_loft_section(doc, raw, f, sec).map_err(|e| in_loft_section(e, i, raw))?;
                     joins.push(section_joins(&ss, &chain));
                     secs.push((ss.plane, chain));
                     sketches.push(ss);
@@ -1219,7 +1221,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 // The loft through the sections' own curves.
                 let made = (|| -> Result<_> {
                     let rails = crate::eval::rail_polylines(doc, st, rails, f.component, start)?;
-                    let fit = crate::eval::kernel_rail_fit(*rail_fit);
+                    let fit = crate::eval::loft_rail_fit(*rail_fit, *rails_leaning, rails.len());
                     // The pieces of one drawn curve are one curve for the loft (#17014).
                     Ok(if *faced {
                         kernel::loft_sheet_space_with_rails_joined(&secs, &joins, &rails, fit)?
@@ -1260,8 +1262,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let mut secs = Vec::with_capacity(sections.len());
             let mut sketches = Vec::with_capacity(sections.len());
             let mut joins = Vec::with_capacity(sections.len());
-            for sec in sections {
-                let (ss, chain) = planar_loft_section(doc, loft_section_sketch(doc, st, sec)?, f, sec)?;
+            for (i, sec) in sections.iter().enumerate() {
+                let raw = loft_section_sketch(doc, st, sec)?;
+                let (ss, chain) = planar_loft_section(doc, raw, f, sec).map_err(|e| in_loft_section(e, i, raw))?;
                 joins.push(section_joins(&ss, &chain));
                 secs.push((ss.plane, chain));
                 sketches.push(ss);
@@ -1285,7 +1288,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     let start = secs.first().and_then(|(p, c)| c.first().map(|seg| p.to_world(seg.start()))).unwrap_or_default();
                     crate::eval::rail_polylines(doc, st, rails, f.component, start)?
                 };
-                let fit = crate::eval::kernel_rail_fit(*rail_fit);
+                let fit = crate::eval::loft_rail_fit(*rail_fit, *rails_leaning, rails.len());
                 let shaped: Vec<super::loft_shape::ShapeSection> =
                     sketches.iter().zip(&secs).map(|(ss, (_, chain))| super::loft_shape::ShapeSection { ss, segs: chain.as_slice() }).collect();
                 let shape = super::loft_shape::kernel_shape(connectors, leave, &shaped)?;
@@ -2171,6 +2174,12 @@ fn one_reference_along_each_seam(sewn: &kernel::Body, seams: &[Vec<Vec3>], flip:
 /// rounded as between two surfaces. The solid is not changed. With `trim` both or first (alike
 /// for this pair: the solid is never cut) the surface's body is the cut-back surface sewn to every
 /// round; with `none` the surface is as it was and each round alone is a new surface body.
+///
+/// Where that face alone does not build (the seam runs on across an edge of the face onto
+/// others), every face of the solid the seam runs across is taken instead
+/// ([`kernel::faces_crossed_from`]: the picked face and the faces the surface cuts joined to it),
+/// and the round runs across them as it does across a surface's faces, meeting in a mitre where
+/// the seam turns at a sharp edge of the solid. What builds from the one face is never changed.
 fn round_to_solid_face(
     doc: &Document,
     st: &mut ModelState,
@@ -2200,8 +2209,44 @@ fn round_to_solid_face(
         kernel::copy_faces(&solid_shown.body, &[solid.point.0])?
     };
     let face = Traced::step(face, &[&solid_shown]);
-    let (ts, tf) = kernel::mutual_trim(&sb.body, &face.body, kernel::TrimKeep::Side(sheet.point.0), kernel::TrimKeep::Side(solid.point.0), extend)?;
-    let (ts, tf) = (Traced::step(ts, &[&sb.traced()]), Traced::step(tf, &[&face]));
+    let one_face = match round_to_faces(st, f, i, &sb, sheet, solid, &face, trim, extend, round) {
+        Ok(()) => return Ok(()),
+        Err(e) => e,
+    };
+    if stopped(&one_face) || solid_shown.body.face_count() < 2 {
+        return Err(one_face);
+    }
+    // The faces the seam runs across, when it runs on past the picked face's edges. Where there
+    // are none, or they can't be told, the refusal of the one face stands; where there are, the
+    // seam is theirs, and what refuses the round across them (a radius too large) is the reason.
+    let faces = match kernel::faces_crossed_from(&solid_shown.body, &sb.body, solid.point.0, extend).map_err(DocError::from) {
+        Ok(Some(faces)) => faces,
+        Ok(None) => return Err(one_face),
+        Err(e) if stopped(&e) => return Err(e),
+        Err(_) => return Err(one_face),
+    };
+    let faces = Traced::step(faces, &[&solid_shown]);
+    round_to_faces(st, f, i, &sb, sheet, solid, &faces, trim, extend, round)
+}
+
+/// [`round_to_solid_face`] with `faces` (copied out of the solid, the face at `solid`'s point
+/// among them) as the second surface: the surface body at `i` (`sb`, picked at `sheet`) and the
+/// faces cut each other, are sewn and rounded, and the result is written to `st` (nothing is
+/// written where it is refused).
+fn round_to_faces(
+    st: &mut ModelState,
+    f: &Feature,
+    i: usize,
+    sb: &ModelBody,
+    sheet: &FaceAt,
+    solid: &FaceAt,
+    faces: &Traced,
+    trim: FilletTrim,
+    extend: bool,
+    round: SeamBlend<'_>,
+) -> Result<()> {
+    let (ts, tf) = kernel::mutual_trim(&sb.body, &faces.body, kernel::TrimKeep::Side(sheet.point.0), kernel::TrimKeep::Side(solid.point.0), extend)?;
+    let (ts, tf) = (Traced::step(ts, &[&sb.traced()]), Traced::step(tf, &[faces]));
     // Sewn along whole edges, every cut edge is sewn to the other's along all its length. A
     // surface narrower or wider than the face leaves part of the longer cut edge free (the
     // stitch split it where the other's ends lie), where the round would have to end partway
@@ -2225,7 +2270,7 @@ fn round_to_solid_face(
     let blends: Vec<Traced> = blends.into_iter().map(|b| rounded.then(b)).collect();
     let joined = sewn_to_rounds(&piece, &blends)?;
     if let Some(slot) = st.bodies.get_mut(i) {
-        *slot = ModelBody::traced_new(sb.name, joined, sb.feature);
+        *slot = ModelBody::traced_new(sb.name.clone(), joined, sb.feature);
     }
     Ok(())
 }
@@ -2585,7 +2630,16 @@ pub(super) fn loft_section_sketch<'a>(doc: &Document, st: &'a ModelState, sec: &
 }
 
 fn loft_section_chain_error() -> DocError {
-    DocError::Invalid("each loft section must be one chain: one profile without holes, or curves meeting end to end".into())
+    DocError::Invalid("its curves do not form one chain: pick one profile, or curves that meet end to end".into())
+}
+
+/// The refusal `e` of a surface loft's section, saying which one it is: `i`, its place in the
+/// list from 0, shown from 1, and its sketch `ss`.
+pub(super) fn in_loft_section(e: DocError, i: usize, ss: &SolvedSketch) -> DocError {
+    match e {
+        DocError::Invalid(why) => DocError::Invalid(format!("loft section {} (sketch `{}`): {why}", i.saturating_add(1), ss.name)),
+        e => e,
+    }
 }
 
 /// Which pieces of a section's chain come from the same drawn sketch curve as the piece before
@@ -2620,8 +2674,27 @@ pub(super) fn planar_loft_section_in(doc: &Document, raw: &SolvedSketch, compone
         (p, _) => p.as_ref(),
     };
     let mut chains = sheet_chains(&ss, profiles, &sec.curves)?.into_iter();
-    let (Some(chain), None) = (chains.next(), chains.next()) else { return Err(loft_section_chain_error()) };
+    let (Some(chain), None) = (chains.next(), chains.next()) else {
+        // One profile and nothing else is more than one chain only by its holes.
+        if let (Some(sel), true) = (profiles, sec.curves.is_empty())
+            && solidcraft_sketch::merge_regions(&select_profiles(&ss, sel)?).len() == 1
+        {
+            return Err(DocError::Invalid(
+                "its profile has a hole: pick a profile without a hole, or use Loft, which makes a solid and takes profiles with holes".into(),
+            ));
+        }
+        return Err(loft_section_chain_error());
+    };
     Ok((ss, chain))
+}
+
+/// Whether `e` is work that was stopped (a cancel, out of fuel) rather than an answer about the
+/// input: it is passed on, never tried another way.
+fn stopped(e: &DocError) -> bool {
+    matches!(e, DocError::Kernel(kernel::KernelError::Stopped(_)))
+        || kernel::stop_token().is_some_and(|token| token.is_cancelled())
+        || kernel::watch::cancelled()
+        || crate::progress::cancelled()
 }
 
 /// Why a Surface Loft through 3D sketch sections without guide rails is blended after all, as
@@ -2629,10 +2702,8 @@ pub(super) fn planar_loft_section_in(doc: &Document, raw: &SolvedSketch, compone
 /// Main blended every such loft, so any refusal of the exact loft falls back to the blend; work
 /// that was stopped (a cancel, out of fuel) is no answer about the sections and is passed on.
 fn space_loft_blend_note(e: DocError) -> Result<String> {
-    let cancelled = kernel::stop_token().is_some_and(|token| token.is_cancelled()) || kernel::watch::cancelled() || crate::progress::cancelled();
     match e {
-        e @ DocError::Kernel(kernel::KernelError::Stopped(_)) => Err(e),
-        e if cancelled => Err(e),
+        e if stopped(&e) => Err(e),
         // Past its size limits: a section of more than 4096 pieces, or more curves in all than
         // the skin takes.
         DocError::Kernel(kernel::KernelError::TooLarge(why)) => Ok(format!("the sections are too large to loft through their own curves ({why})")),
@@ -2668,7 +2739,7 @@ fn loft_blend(
     }
     let mut pieces = Vec::with_capacity(sections.len());
     let mut centres = Vec::with_capacity(sections.len());
-    for sec in sections {
+    for (i, sec) in sections.iter().enumerate() {
         if let Some(name) = sec.body.as_deref() {
             if sec.edges.is_empty() {
                 return Err(DocError::Invalid("a loft section picked from a body needs a chain of its edges".into()));
@@ -2683,14 +2754,15 @@ fn loft_blend(
             // 3D sketch curves are followed through their points, as a boundary surface's u and v
             // curves are.
             if sec.profiles.is_some() {
-                return Err(loft_section_chain_error());
+                return Err(in_loft_section(loft_section_chain_error(), i, raw));
             }
             let mapped = path_in_frame(doc, raw, f.component)?;
-            let path = path_points(&curves_in(mapped.as_ref(), &sec.curves), Vec3::new(f64::NAN, f64::NAN, f64::NAN))?
-                .ok_or_else(loft_section_chain_error)?;
+            let path = path_points(&curves_in(mapped.as_ref(), &sec.curves), Vec3::new(f64::NAN, f64::NAN, f64::NAN))
+                .and_then(|path| path.ok_or_else(loft_section_chain_error))
+                .map_err(|e| in_loft_section(e, i, raw))?;
             kernel::point_path_points(&path)
         } else {
-            let (ss, chain) = planar_loft_section(doc, raw, f, sec)?;
+            let (ss, chain) = planar_loft_section(doc, raw, f, sec).map_err(|e| in_loft_section(e, i, raw))?;
             chain.iter().flat_map(|s| s.polyline(1e-2)).map(|p| ss.plane.to_world(p)).collect()
         };
         centres.push(pts.iter().fold(cad_values::Vec3::ZERO, |a, p| a + *p) * (1.0 / pts.len().max(1) as f64));
@@ -2768,19 +2840,20 @@ fn space_loft_sections(
 ) -> Result<(Vec<kernel::SpaceLoftSection>, Vec<Vec<bool>>)> {
     let mut secs = Vec::with_capacity(sections.len());
     let mut joins = Vec::with_capacity(sections.len());
-    for sec in sections {
+    for (i, sec) in sections.iter().enumerate() {
         let raw = loft_section_sketch(doc, st, sec)?;
         if section_in_space(st, sec) {
             if sec.profiles.is_some() {
-                return Err(loft_section_chain_error());
+                return Err(in_loft_section(loft_section_chain_error(), i, raw));
             }
             let mapped = path_in_frame(doc, raw, f.component)?;
-            let path = path_points(&curves_in(mapped.as_ref(), &sec.curves), Vec3::new(f64::NAN, f64::NAN, f64::NAN))?
-                .ok_or_else(loft_section_chain_error)?;
+            let path = path_points(&curves_in(mapped.as_ref(), &sec.curves), Vec3::new(f64::NAN, f64::NAN, f64::NAN))
+                .and_then(|path| path.ok_or_else(loft_section_chain_error))
+                .map_err(|e| in_loft_section(e, i, raw))?;
             secs.push(kernel::SpaceLoftSection::Space(path));
             joins.push(Vec::new());
         } else {
-            let (ss, chain) = planar_loft_section(doc, raw, f, sec)?;
+            let (ss, chain) = planar_loft_section(doc, raw, f, sec).map_err(|e| in_loft_section(e, i, raw))?;
             joins.push(section_joins(&ss, &chain));
             secs.push(kernel::SpaceLoftSection::Planar { plane: ss.plane, segs: chain });
         }
