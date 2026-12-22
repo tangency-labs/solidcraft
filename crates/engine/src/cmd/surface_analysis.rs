@@ -3216,7 +3216,7 @@ mod tests {
         };
 
         let none_measured = make_map(vec![f64::NAN; 3], 3);
-        let without_max = serde_json::to_value(super::body_thickness(&none_measured, 2.0, None)).unwrap();
+        let without_max = serde_json::to_value(super::body_thickness(&none_measured, 2.0, None, 3, &[])).unwrap();
         assert_eq!(without_max["measured"], json!(0));
         assert!(without_max["below_min"].is_null(), "{without_max}");
         assert!(without_max.get("above_max").is_none(), "{without_max}");
@@ -3225,19 +3225,19 @@ mod tests {
         assert!(!why.contains("spread over every face"), "{why}");
         assert!(!why.contains("coloured from its own"), "{why}");
 
-        let with_max = serde_json::to_value(super::body_thickness(&none_measured, 2.0, Some(5.0))).unwrap();
+        let with_max = serde_json::to_value(super::body_thickness(&none_measured, 2.0, Some(5.0), 3, &[])).unwrap();
         assert!(with_max["below_min"].is_null(), "{with_max}");
         assert!(with_max.get("above_max").is_some_and(Value::is_null), "{with_max}");
 
         let some_measured = make_map(vec![3.0, f64::NAN], 1);
-        let measured_no_max = serde_json::to_value(super::body_thickness(&some_measured, 2.0, None)).unwrap();
+        let measured_no_max = serde_json::to_value(super::body_thickness(&some_measured, 2.0, None, 3, &[])).unwrap();
         assert_eq!(measured_no_max["measured"], json!(1));
         assert_eq!(measured_no_max["below_min"], json!(0));
         assert!(measured_no_max.get("above_max").is_none(), "{measured_no_max}");
         let measured_why = measured_no_max["not_measured"].as_str().expect("over_budget explains partial measurement");
         assert!(measured_why.contains("spread over every face"), "{measured_why}");
 
-        let measured_with_max = serde_json::to_value(super::body_thickness(&some_measured, 4.0, Some(5.0))).unwrap();
+        let measured_with_max = serde_json::to_value(super::body_thickness(&some_measured, 4.0, Some(5.0), 3, &[])).unwrap();
         assert_eq!(measured_with_max["below_min"], json!(1));
         assert_eq!(measured_with_max["above_max"], json!(0));
     }
