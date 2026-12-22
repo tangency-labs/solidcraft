@@ -307,7 +307,21 @@ fn schemas_and_the_key_check_agree() {
     );
     assert_keys(
         input_schema_for::<ChamferParams>(),
-        &["angle", "body", "body_name", "body_names", "corner", "distance", "distance2", "edges", "flip", "name", "participants", "tangent_chain"],
+        &[
+            "angle",
+            "body",
+            "body_name",
+            "body_names",
+            "corner",
+            "distance",
+            "distance2",
+            "edges",
+            "flip",
+            "name",
+            "overflow",
+            "participants",
+            "tangent_chain",
+        ],
     );
 }
 
