@@ -2965,7 +2965,7 @@ mod tests {
                     // multiplicities 1 to p + 1 in turn, uneven spans
                     let m = 1 + (i as usize) % (p + 1);
                     let u = f64::from(i) + 0.1 * f64::from(i * i % 7);
-                    knots.extend(std::iter::repeat(u).take(m));
+                    knots.extend(std::iter::repeat_n(u, m));
                 }
                 knots.extend(vec![14.0; p + 1]);
                 let points = (0..knots.len() - p - 1)

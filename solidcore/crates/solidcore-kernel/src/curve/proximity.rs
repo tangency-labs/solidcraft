@@ -1861,7 +1861,7 @@ mod tests {
         let mut knots = vec![0.0; 4];
         for i in 1..=30_u32 {
             let u = f64::from(i) + 0.03 * f64::from(i % 5);
-            knots.extend(std::iter::repeat(u).take(1 + i as usize % 3));
+            knots.extend(std::iter::repeat_n(u, 1 + i as usize % 3));
         }
         knots.extend([31.5; 4]);
         let points = (0..knots.len() - 4)
