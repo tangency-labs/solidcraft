@@ -61,7 +61,9 @@ pub(crate) fn forget(ctx: &Context, viewport: ViewportId) {
 /// Hide or show the traffic lights of the current viewport's window once this pass is done (macOS;
 /// nothing elsewhere). A window not open yet takes it when it is.
 pub fn hide_title_bar_buttons(ctx: &Context, hidden: bool) {
-    ctx.data_mut(|data| data.insert_temp(buttons_key(ctx.viewport_id()), hidden));
+    // Read before the lock below: the context can't be read inside it.
+    let viewport = ctx.viewport_id();
+    ctx.data_mut(|data| data.insert_temp(buttons_key(viewport), hidden));
 }
 
 /// The last [`hide_title_bar_buttons`] of `viewport` not yet applied to its window.
