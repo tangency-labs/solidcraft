@@ -1566,6 +1566,55 @@ impl Cone {
             })
     }
 
+    /// Not upstream (#14423): puts the generator line on this cone's or cylinder's own
+    /// generator, in the half plane of its frame's x axis and at the heights along the axis it
+    /// has now, and rebuilds the NURB. A generator read off a form is parallel to the
+    /// axis (at the semi-angle to it) only to the form's rounding over its length: carried on
+    /// past that length ([`Self::adjust_step_uv_domain`]) it leaves the cone by more than the
+    /// rounding of its points there. False, and nothing changed, where the generator is no line
+    /// or its parameter is not a height along the axis.
+    ///
+    /// # Errors
+    ///
+    /// Those of making the line's and the surface's NURB.
+    pub(crate) fn straighten_generator(&mut self, k: &Kernel) -> Result<bool> {
+        let (origin, x, z) = (
+            self.rev.position.origin(),
+            self.rev.position.x_axis(),
+            self.rev.position.z_axis(),
+        );
+        let CurveKind::Line(line) = self.gen()?.kind() else {
+            return Ok(false);
+        };
+        let now = line.canonical_unit();
+        // the height at the line's parameter 0 and per unit of it: 1 or -1 to rounding, and so
+        // set, the height in the middle of its interval kept
+        let (height, along) = ((now.point - origin).dot(z), now.scale * now.vector.dot(z));
+        let middle = 0.5 * (now.domain.min() + now.domain.max());
+        let speed = 1.0_f64.copysign(along);
+        let height = height + middle * (along - speed);
+        let slope = self.tan_semi_angle();
+        let up = z + slope * x;
+        let Ok(unit) = up.unitize() else {
+            return Ok(false);
+        };
+        if !height.is_finite() || !are_same_to_tol(along, speed, EFF_ZERO_SQRT) {
+            return Ok(false);
+        }
+        let point = origin + height * z + self.radius(height) * x;
+        let length = up.length();
+        if let Some(CurveKind::Line(line)) = self.rev.gen_curve.as_mut().map(Curve::kind_mut) {
+            line.set_line_scale(length);
+            line.set_point_and_direction(point, speed * unit)?;
+        }
+        let inside_out = self.inside_out;
+        self.rev
+            .make_nurb_with_sweep_params_using(k, None, &|s, k, p, t| {
+                Ok(cone_iso_curve(s, inside_out, k, p, t, None, false)?.curve)
+            })?;
+        Ok(true)
+    }
+
     /// The apex (`GetApex`): for a cylinder (a semi-angle zero to the scaled zero) the
     /// origin with parameter `0`; otherwise the point at height `-base_radius /
     /// tan(semi_angle)` on the axis and its generator STEP parameter.

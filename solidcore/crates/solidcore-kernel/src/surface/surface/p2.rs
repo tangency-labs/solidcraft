@@ -4042,6 +4042,58 @@ impl Surface {
         }
     }
 
+    /// Not upstream (#14423): a cone or cylinder whose NURB does not prove it
+    /// ([`AnalyticSupport::proved_on`]) after its domain grew takes its generator on its own
+    /// numbers ([`Cone::straighten_generator`]), where the NURB then proves it. Its record
+    /// keeps the cylinder's or cone's label only where the NURB proves it
+    /// ([`crate::surface::face_surface::record_face`]), so a face grown past the length its
+    /// generator was read off would be saved as a B-spline. Any other surface, and one no
+    /// straighter generator proves, is left as it is.
+    ///
+    /// # Errors
+    ///
+    /// A cancellation or the fuel run out; any other failure leaves the surface as it is.
+    ///
+    /// [`AnalyticSupport::proved_on`]: crate::surface::implicit::AnalyticSupport::proved_on
+    pub(crate) fn keep_cone_proved(&mut self, k: &Kernel) -> Result<()> {
+        use crate::blend::fillet_section::station::as_b_spline;
+        use crate::surface::implicit::AnalyticSupport;
+        if !matches!(self.kind, SurfaceKind::Cone(_)) {
+            return Ok(());
+        }
+        let proved = |s: &Self| -> Result<bool> {
+            match as_b_spline(k, s)? {
+                Some(form) => AnalyticSupport::proved_on(k, s, &form),
+                None => Ok(false),
+            }
+        };
+        let straight = (|| {
+            if proved(self)? {
+                return Ok(false);
+            }
+            let mut trial = self.clone();
+            let SurfaceKind::Cone(cone) = &mut trial.kind else {
+                return Ok(false);
+            };
+            Ok(cone.straighten_generator(k)? && proved(&trial)?)
+        })();
+        match straight {
+            Ok(true) => {}
+            Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
+                return Err(e)
+            }
+            Ok(false) | Err(_) => return Ok(()),
+        }
+        self.take_made_kind_for_edit();
+        self.boundary_memo = BoundaryMemo::new();
+        self.singularities_memo = SingularitiesMemo::new();
+        self.continuity_memo = ContinuityMemo::new();
+        if let SurfaceKind::Cone(cone) = &mut self.kind {
+            cone.straighten_generator(k)?;
+        }
+        Ok(())
+    }
+
     /// Reverses the parameterisation in `param`'s direction (`Reverse`). A cone,
     /// sphere, torus or surface of revolution rebuilds its analytic data from the
     /// reversed NURB. A refused reversal or rebuild keeps its original NURB and

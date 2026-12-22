@@ -670,6 +670,21 @@ impl Line {
         self.scale = scale;
     }
 
+    /// Not upstream (#14423): sets the point at the STEP parameter 0 and the unit direction,
+    /// the speed, analytic domain and inside-out flag kept, and rebuilds an existing NURB.
+    ///
+    /// # Errors
+    ///
+    /// Those of making the NURB.
+    pub(crate) fn set_point_and_direction(&mut self, point: Point3, direction: Vec3) -> Result<()> {
+        self.point = point;
+        self.vector = direction;
+        if self.base.nurb.is_some() {
+            self.make_nurb_owned(None)?;
+        }
+        Ok(())
+    }
+
     /// Sets the analytic domain (`SetAnalyticDomain`; the NURB is not rebuilt).
     pub fn set_analytic_domain(&mut self, domain: Extent1d) {
         self.anal_domain = domain;

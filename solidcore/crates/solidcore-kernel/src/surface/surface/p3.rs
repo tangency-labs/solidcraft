@@ -1761,6 +1761,10 @@ impl Surface {
         }
         // (status ignored upstream; passed on as the fork does)
         self.adjust_step_uv_domain(k, &update_domain)?;
+        // Not upstream (#14423): two pieces of one cylinder or cone merged stay one
+        if turn_window.is_some() {
+            self.keep_cone_proved(k)?;
+        }
 
         // Have to do this after AdjustSTEPUVDomain call (the caller holding the B-rep
         // runs SmFace::RemoveUVTrimCurves on the owner face):

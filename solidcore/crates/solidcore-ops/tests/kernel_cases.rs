@@ -3905,6 +3905,46 @@ fn turn_cases_replay_their_traced_turn() {
     }
 }
 
+/// A 1 mm chamfer and a 1 mm round run out past the two 5 mm coves their edge ends on. Each
+/// cove is several pieces of one cylinder, which the run-out's joins merge into one face: that
+/// face is still a cylinder in the record, so Move Face and the other direct edits of a round
+/// wall still take it. Every other face is a plane, but for the round itself.
+#[test]
+fn coves_merged_past_a_run_out_stay_cylinders() {
+    session::set_thread_fixes(solidcraft_fixes::solidcraft_fix_names()).unwrap();
+    for (case, round) in [
+        ("report-chamfer-inside-corner-ending-on-coves", None),
+        ("report-round-inside-corner-ending-on-coves", Some(1.0)),
+    ] {
+        let entry = corpus().join(format!("fillets/{case}.json"));
+        let e: Value = serde_json::from_str(&std::fs::read_to_string(&entry).unwrap()).unwrap();
+        let record = serde_json::from_value(records(&entry, &e)["b13"].clone()).unwrap();
+        let (body, order) = Body::from_record(&record, true).unwrap();
+        let step = e["calls"].as_array().unwrap().last().unwrap();
+        assert_eq!(step["op"], "blend_dropping");
+        let input = Slot {
+            body: Arc::new(body),
+            order: Some(order),
+        };
+        let out = call(step, &mut [input]).unwrap().unwrap();
+        let (record, _) = out.body.to_record().unwrap();
+        let mut radii = Vec::new();
+        for face in &record.faces {
+            match &face.surface {
+                solidcore_record::brep::Surface::Plane { .. } => {}
+                solidcore_record::brep::Surface::Cylinder { radius, .. } => radii.push(*radius),
+                other => panic!("{case}: neither a plane nor a cylinder: {other:?}"),
+            }
+        }
+        radii.sort_by(f64::total_cmp);
+        let want: Vec<f64> = round.into_iter().chain([5.0, 5.0]).collect();
+        assert!(
+            radii.len() == want.len() && radii.iter().zip(&want).all(|(r, w)| (r - w).abs() < 1e-9),
+            "{case}: {radii:?}, want {want:?}"
+        );
+    }
+}
+
 #[test]
 fn union_all_preparation_failure_is_not_an_operation_refusal() {
     let input = Slot {

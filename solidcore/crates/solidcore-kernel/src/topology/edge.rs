@@ -2416,13 +2416,25 @@ fn is_topological_with(
                 .and_then(|r| r.surface.as_ref())
                 .is_some_and(|s| s.step_uv_domain().u_interval().length() >= 360.0 - EFF_ZERO_SQRT)
         });
-        // Not upstream (#14423): across sweeps only between two parts of a turn. A face that is
-        // already a whole turn is covered, or covers, within its own sweep as upstream: across
-        // sweeps the drops of its boundary, which runs all the way round, can take the merged
-        // sweep past one turn.
-        let across = k.caches.cover_across_sweeps.get() && !whole_before.contains(&true);
-        let sweeps = k.caches.cover_across_sweeps.replace(across);
-        let covered = cover_other_coincident_face(k, b, face1, face2_, approx_tol, false);
+        // Not upstream (#14423): the cover within the surfaces' own sweeps goes first, so what
+        // merges there merges as upstream. Across sweeps only where that finds none, and only
+        // between two parts of a turn: a face that is already a whole turn has a boundary that
+        // runs all the way round, whose drops can take the merged sweep past one turn.
+        let sweeps = k.caches.cover_across_sweeps.replace(false);
+        let mut covered = cover_other_coincident_face(k, b, face1, face2_, approx_tol, false);
+        let none = match &covered {
+            Ok((_, keep, _)) => keep.is_none(),
+            Err(err) => !is_stop(err),
+        };
+        if none && sweeps && !whole_before.contains(&true) && sweeps_across(k, b, [face1, face2_])?
+        {
+            k.caches.cover_across_sweeps.set(true);
+            let across = cover_across_sweeps(k, b, e, [face1, face2_], approx_tol);
+            k.caches.cover_across_sweeps.set(sweeps);
+            if let Some(across) = across? {
+                covered = Ok(across);
+            }
+        }
         k.caches.cover_across_sweeps.set(sweeps);
         k.caches.refit_raising_trims.set(refit);
         let (dist, keep, merged) = match covered {
@@ -2434,16 +2446,8 @@ fn is_topological_with(
         };
         out.dist_between = dist;
         out.surf_to_keep = keep;
-        let Some(kept) = keep else {
+        if keep.is_none() {
             return Ok(out);
-        };
-        let was_whole = if kept == face1 {
-            whole_before[0]
-        } else {
-            whole_before[1]
-        };
-        if !was_whole && across {
-            whole_turn_seam(k, b, e, [face1, face2_], kept)?;
         }
         out.merged_face_domain = Some(merged);
     }
@@ -2452,6 +2456,86 @@ fn is_topological_with(
     Ok(out)
 }
 
+/// A cancellation or the fuel run out, which no second way may swallow.
+fn is_stop(err: &SolidError) -> bool {
+    matches!(
+        err,
+        SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. }
+    )
+}
+
+/// Whether a cover across sweeps may find what the cover within them did not: both faces' surfaces
+/// sweep about an axis in closed form (a cone, torus or surface of revolution), or one does and
+/// `cover_spline_by_analytic` lets it take in a spline piece (#23831).
+fn sweeps_across(k: &Kernel, b: &Brep, faces2: [FaceId; 2]) -> Result<bool> {
+    let mut sweeping = 0;
+    for f in faces2 {
+        let surface = b.face(f)?.surface.as_ref();
+        if surface.is_some_and(crate::surface::surface::p3::sweeps_in_closed_form) {
+            sweeping += 1;
+        }
+    }
+    Ok(sweeping == 2 || (sweeping == 1 && k.caches.cover_spline_by_analytic.get()))
+}
+
+/// Not upstream (#14423): [`cover_other_coincident_face`] under `Caches::cover_across_sweeps`,
+/// which the caller sets, for two faces neither of which covers the other within its own sweep.
+/// `None`, with both surfaces as they were, where that finds no cover, fails, or closes the turn
+/// with no edge for its seam to run along ([`whole_turn_seam`]).
+///
+/// The cover grows the surfaces it is given, so it is tried on copies standing in the faces, and
+/// done on the surfaces themselves once it is known to hold: an evaluation copy has not all a
+/// face's surface keeps (a round's or a weld bead's definition).
+///
+/// # Errors
+///
+/// A cancellation or the fuel run out, and those of the B-rep's lookups.
+fn cover_across_sweeps(
+    k: &Kernel,
+    b: &mut Brep,
+    e: EdgeId,
+    faces2: [FaceId; 2],
+    tol: f64,
+) -> Result<Option<(f64, Option<FaceId>, Extent2d)>> {
+    let cover = |b: &mut Brep| {
+        let cover = cover_other_coincident_face(k, b, faces2[0], faces2[1], tol, false)?;
+        match cover.1 {
+            Some(kept) => Ok(whole_turn_seam(k, b, e, faces2, kept)?.then_some(cover)),
+            None => Ok(None),
+        }
+    };
+    let mut copies = Vec::new();
+    for f in faces2 {
+        let surface = b.face(f)?.surface.as_ref();
+        let surface = surface.ok_or_else(|| null("IsTopological: face without surface"))?;
+        copies.push(surface.clone_for_evaluation()?);
+    }
+    let mut own = Vec::new();
+    for (f, copy) in faces2.into_iter().zip(copies) {
+        own.push((f, b.face_mut(f)?.surface.replace(copy)));
+    }
+    let tried = cover(b);
+    for (f, surface) in own {
+        b.face_mut(f)?.surface = surface;
+        crate::topology::face::p1::remove_uv_trim_curves(b, f)?;
+        b.sync_face_surface_tolerance(f)?;
+    }
+    let done = match tried {
+        Ok(Some(_)) => cover(b),
+        other => other,
+    };
+    match done {
+        Ok(Some(cover)) => Ok(Some(cover)),
+        Err(err) if is_stop(&err) => Err(err),
+        Ok(None) | Err(_) => Ok(None),
+    }
+}
+
+/// How far, in degrees of the sweep, an edge may stray from one generator and still carry a whole
+/// turn's seam ([`whole_turn_seam`]): an edge 1e-6 mm off its generator strays that far only
+/// within 6e-6 mm of the axis, while an edge that runs round the axis strays by whole degrees.
+const SEAM_OFF_GENERATOR_DEG: f64 = 0.01;
+
 /// Not upstream (#23441): where the cover makes the kept face's sweep a whole turn (two faces
 /// on one cone, torus or surface of revolution that together go all the way round, such as a
 /// cone split into two halves along two generators), the merged face's seam is the other edge
@@ -2459,49 +2543,52 @@ fn is_topological_with(
 /// sets the turn from the kept surface's own angles, so its seam can fall on `e`, the edge
 /// being taken out or beside it, leaving a seam to be made there again. The kept surface's turn
 /// is moved round to start at that other edge's angle (the merged face's domain, in the NURBS
-/// parameters, spans the whole turn either way). Nothing changes where the turn is not whole
-/// or no other edge has both faces.
+/// parameters, spans the whole turn either way). True where the turn is not whole, or is and
+/// its seam runs along that edge. False (#14423) where a whole turn has no such edge: none or
+/// several others with both faces, as two parts of a coil have along its thread, or one that
+/// does not follow a generator. A seam put there would cross the face with no edge on it.
 fn whole_turn_seam(
     k: &Kernel,
     b: &mut Brep,
     e: EdgeId,
     faces2: [FaceId; 2],
     kept: FaceId,
-) -> Result<()> {
+) -> Result<bool> {
     let Some(surface) = b.face(kept)?.surface.as_ref() else {
-        return Ok(());
+        return Ok(true);
     };
     let sweep = crate::surface::surface::p3::sweeps_in_closed_form(surface);
     let step = surface.step_uv_domain();
     if !sweep || step.u_interval().length() < 360.0 - EFF_ZERO_SQRT {
-        return Ok(());
+        return Ok(true);
     }
     // the other edge with the two faces on its sides
-    let mut other = None;
+    let mut others = Vec::new();
     for f in faces2 {
         for x in crate::topology::face::p4::edges(b, f, None, false, None)? {
-            if x != e && other.is_none() {
+            if x != e && !others.contains(&x) {
                 let mut on = faces(b, x, None)?;
                 on.sort();
                 on.dedup();
                 let mut want = faces2.to_vec();
                 want.sort();
                 if on == want {
-                    other = Some(x);
+                    others.push(x);
                 }
             }
         }
     }
-    let Some(other) = other else {
-        return Ok(());
+    let [other] = others[..] else {
+        return Ok(false);
     };
-    // the sweep angle of an edge's middle on the kept surface, on the turn from `lo`
+    // the sweep angle on the kept surface at a fraction of an edge, on the turn from `lo`
     let lo = step.u_interval().min();
-    let angle = |b: &Brep, x: EdgeId| -> Result<Option<f64>> {
+    let angle = |b: &Brep, x: EdgeId, at: f64| -> Result<Option<f64>> {
         let Some(curve) = evaluation_curve(b, x)? else {
             return Ok(None);
         };
-        let mid = curve.evaluate_point(k, interval(b, x)?.mid())?;
+        let on = interval(b, x)?;
+        let mid = curve.evaluate_point(k, on.min() + at * on.length())?;
         let surface = b
             .face(kept)?
             .surface
@@ -2514,11 +2601,21 @@ fn whole_turn_seam(
             .map(|(uv, _)| lo + (uv.x - lo).rem_euclid(360.0)))
     };
     let on_seam = |a: f64| a - lo < EFF_ZERO_SQRT || lo + 360.0 - a < EFF_ZERO_SQRT;
-    let Some(a) = angle(b, other)? else {
-        return Ok(());
+    let Some(a) = angle(b, other, 0.5)? else {
+        return Ok(false);
     };
+    // along a generator (short of its ends, which can lie on the axis, where any angle is right)
+    for at in [0.1, 0.9] {
+        let along = angle(b, other, at)?.is_some_and(|d| {
+            let apart = (d - a).abs();
+            apart.min(360.0 - apart) < SEAM_OFF_GENERATOR_DEG
+        });
+        if !along {
+            return Ok(false);
+        }
+    }
     if on_seam(a) {
-        return Ok(());
+        return Ok(true);
     }
     // Not upstream (#14423): the turn that ends at the edge's angle taken in [0, 360), so the
     // sweep stays within the +-360 degrees a cone's analytic domain allows; the turn starting
@@ -2529,7 +2626,8 @@ fn whole_turn_seam(
         .surface
         .as_mut()
         .ok_or_else(|| null("IsTopological: face without surface"))?
-        .adjust_step_uv_domain(k, &window)
+        .adjust_step_uv_domain(k, &window)?;
+    Ok(true)
 }
 
 /// `IsTangentEdge`: a manifold edge whose primary edge use's sector is tangent

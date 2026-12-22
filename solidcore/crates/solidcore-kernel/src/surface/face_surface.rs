@@ -364,7 +364,9 @@ pub struct RecordFace {
 ///   ([`AnalyticSupport::build`]: `lies_on` and the form's own parametrisation); numbers the
 ///   form does not prove give no label, and the face goes as its NURBS. A cone of
 ///   half angle under 10⁻¹² and a torus whose tube reaches its axis keep their label too: the
-///   record takes them on a face that carries its form.
+///   record takes them on a face that carries its form. A cylinder or cone whose form starts
+///   between the quarters of its frame is labelled with the frame turned about its axis to
+///   where the form starts.
 /// - **Ball patch:** its sphere's label on its net, certified on it
 ///   ([`BallPatch::create_certified`]); a net the certificate refuses goes as its NURBS.
 /// - **B-spline, revolution, extrusion, procedural blend:** its NURBS (a procedural blend's
@@ -420,14 +422,34 @@ pub fn record_face(k: &Kernel, s: &Surface, uv_domain: &Extent2d) -> Result<Reco
             // does not prove give no label (owner 22254): the face goes as its exact NURBS.
             let own = A::of(s).ok_or_else(|| bad("an analytic surface of no analytic kind"))?;
             let form = as_b_spline(k, s)?.ok_or_else(|| bad("the surface has no NURBS form"))?;
-            let proved = match own.build(k, form.into_owned()) {
-                Ok(_) => Some(own),
+            let form = form.into_owned();
+            let stands = |label: &AnalyticSupport| match label.build(k, form.copy()) {
+                Ok(_) => Ok(true),
                 Err(
                     e @ (SolidError::Unported { .. }
                     | SolidError::Cancelled { .. }
                     | SolidError::OutOfFuel { .. }),
-                ) => return Err(e),
-                Err(_) => None,
+                ) => Err(e),
+                Err(_) => Ok(false),
+            };
+            let proved = if stands(&own)? {
+                Some(own)
+            } else {
+                // Not upstream (#14423): a cylinder or cone whose form starts between the
+                // quarters of its frame, proved with the frame turned to where the form starts
+                let turned = own.turned_to_sweep_start(k, &form).and_then(|turned| {
+                    let Some(turned) = turned else {
+                        return Ok(None);
+                    };
+                    Ok(stands(&turned)?.then_some(turned))
+                });
+                match turned {
+                    Ok(turned) => turned,
+                    Err(e @ (SolidError::Cancelled { .. } | SolidError::OutOfFuel { .. })) => {
+                        return Err(e)
+                    }
+                    Err(_) => None,
+                }
             };
             proved.map(support_record).transpose()?
         }

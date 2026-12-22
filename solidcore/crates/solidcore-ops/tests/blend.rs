@@ -13547,8 +13547,11 @@ fn a_round_of_a_tongue_s_end_whose_sides_are_quarter_rounds_keeps_a_face_on_each
             );
         }
     }
-    // as many as before #32012
-    assert_eq!(faces, [13, 13, 15, 15]);
+    // Four quarters: the plate's six faces, the tongue's top, a round on each quarter, and the
+    // wall, whose quarters the blend's joins make one face with one seam as they close the turn
+    // (#14423; two halves before). Two quarters: the wall is one half cylinder already, as
+    // before #32012.
+    assert_eq!(faces, [12, 12, 15, 15]);
 }
 
 /// The wall of [`HOLE_FROM_STEP`] reads as one cylinder split along a ruling, and a wall of two

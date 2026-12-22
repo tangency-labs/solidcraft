@@ -3917,6 +3917,48 @@ impl AnalyticSupport {
         Ok(Some(turned))
     }
 
+    /// Not upstream (#14423): this cylinder or cone with its frame turned about its own axis so
+    /// that x points at the meridian `form`'s sweep starts from, counter-clockwise about its z:
+    /// the same surface, for a label whose form starts between the quarters of its frame (a face
+    /// merged with a piece below its own angle 0), which [`Self::build`] refuses on the frame as
+    /// it is. `None` for another kind, or where the form gives no reading
+    /// ([`cone_conventions_on`]).
+    ///
+    /// # Errors
+    ///
+    /// Those of [`cone_conventions_on`].
+    pub(crate) fn turned_to_sweep_start(
+        &self,
+        k: &Kernel,
+        form: &BSplineSurface,
+    ) -> Result<Option<Self>> {
+        let (Self::Cylinder { placement, .. } | Self::Cone { placement, .. }) = *self else {
+            return Ok(None);
+        };
+        let Some(read) = cone_conventions_on(k, &placement, form)? else {
+            return Ok(None);
+        };
+        let SurfaceKind::Cone(cone) = read.kind() else {
+            return Ok(None);
+        };
+        let (at, z) = (&cone.rev.position, placement.z_axis());
+        // against this z, the sweep the form shows starts at its last meridian
+        let x = if at.z_axis().dot(z) > 0.0 {
+            at.x_axis()
+        } else {
+            let end = cone.rev.anal_uv_domain.u_max() * PI / 180.0;
+            det::cos(end) * at.x_axis() + det::sin(end) * at.y_axis()
+        };
+        let Ok(x) = (x - x.dot(z) * z).unitize() else {
+            return Ok(None);
+        };
+        let mut turned = *self;
+        if let Self::Cylinder { placement: p, .. } | Self::Cone { placement: p, .. } = &mut turned {
+            *p = Axis2Placement::new(placement.origin(), x, z.cross(x));
+        }
+        Ok(Some(turned))
+    }
+
     /// The largest ratio, over the form's Greville points, of this support's analytic
     /// surface's distance from `form` to the rounding [`evaluates_as`] derives there (#3185):
     /// at most 1 where [`Self::build`]'s parametrisation test passes. The surface is the one

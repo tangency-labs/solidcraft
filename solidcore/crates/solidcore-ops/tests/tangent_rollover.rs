@@ -7265,22 +7265,51 @@ mod strip_step {
 
         /// The body, 16 faces (14 unsplit), 38 edges (36), 24 vertices, volume `v0`.
         pub fn build(&self) -> Body {
-            let yz = |region: Region2| {
-                extrude_planar_regions(&Plane::YZ, &[region], -60.0, 60.0).unwrap()
-            };
-            let cut = |profile: Body, outline: &[[f64; 2]]| {
-                boolean(profile, xz_prism(outline), BooleanOp::Intersect)
-                    .unwrap()
-                    .unwrap()
-            };
             if self.unsplit {
-                return cut(yz(self.section(None, None)), self.whole_xz);
+                return cut(self.section(None, None), self.whole_xz);
             }
-            let split = self.a_split();
-            let lower = cut(yz(self.section(None, Some(split))), self.lower_xz);
-            let upper = cut(yz(self.section(Some(split), None)), self.upper_xz);
-            boolean(lower, upper, BooleanOp::Union).unwrap().unwrap()
+            let [lower, upper] = self.halves();
+            strips_in_halves(&lower, &upper)
         }
+
+        /// The part's lower and upper halves, which meet at `z_split`.
+        fn halves(&self) -> [Body; 2] {
+            let split = self.a_split();
+            [
+                cut(self.section(None, Some(split)), self.lower_xz),
+                cut(self.section(Some(split), None), self.upper_xz),
+            ]
+        }
+    }
+
+    /// The YZ `section` as a prism along x, cut to the outline in (x, z).
+    fn cut(section: Region2, outline: &[[f64; 2]]) -> Body {
+        let profile = extrude_planar_regions(&Plane::YZ, &[section], -60.0, 60.0).unwrap();
+        boolean(profile, xz_prism(outline), BooleanOp::Intersect)
+            .unwrap()
+            .unwrap()
+    }
+
+    /// The union with each strip left in its two halves. The union's own cleanup makes one face
+    /// of them, as they lie on one cylinder (#14423), so it runs without it, and the plain
+    /// removal of topological edges and vertices, which keeps each cover within its surface's
+    /// sweep, merges the halves of the flat faces only.
+    fn strips_in_halves(lower: &Body, upper: &Body) -> Body {
+        use solidcore::boolean::{api_brep::boolean_with_options, merge::MergeOptions};
+        let (_, a) = common::kernel_copy(lower);
+        let (_, b) = common::kernel_copy(upper);
+        common::built(|k| {
+            let options = MergeOptions {
+                boolean_post_process: false,
+                ..MergeOptions::default()
+            };
+            let union = solidcore::geom::a_object::BooleanOperation::Union;
+            let mut made = boolean_with_options(k, a, b, union, options)?.result;
+            solidcore::topology::brep::remove_topological_edges_and_vertices(
+                k, &mut made, None, None,
+            )?;
+            Ok(made)
+        })
     }
 
     /// The outline in (x, z) as a prism along y (`Plane::XZ` maps sketch (u, v) to (x, -z)).
@@ -7650,6 +7679,34 @@ mod strip_step {
             assert!(b.check(CheckLevel::All).unwrap().is_valid());
             assert!((b.volume(1e-12).unwrap() - part.v0).abs() <= 1e-8);
             assert_eq!(b.counts().unwrap(), counts);
+        }
+    }
+
+    /// #14423: the union makes one face of each strip's halves (14 faces and 36 edges, as the
+    /// part with whole strips), and the rounds past the smooth edge on it are the definition's
+    /// bodies, as on that part.
+    #[test]
+    fn a_union_makes_one_face_of_each_strip_and_its_rounds_are_the_same_bodies() {
+        fixes();
+        for (part, cases) in [(&OWN1, &OWN1_B), (&OWN2, &OWN2_B)] {
+            for case in cases {
+                let [lower, upper] = part.halves();
+                let b = boolean(lower, upper, BooleanOp::Union).unwrap().unwrap();
+                assert_eq!(b.counts().unwrap(), [14, 36, 24], "{}", case.what);
+                assert!((b.volume(1e-12).unwrap() - part.v0).abs() <= 1e-8);
+                let picks = part.picks();
+                let edges = [edge_at(&b, picks[0]), edge_at(&b, picks[1])];
+                blend(&b, Blend::Round, &edges, &[case.r; 2], &[], Corners::Filled)
+                    .unwrap_or_else(|e| panic!("{}: {e:?}", case.what));
+                assert_definition(
+                    case.what,
+                    &b,
+                    Side::Convex,
+                    case.volume,
+                    1e-5,
+                    case.vertices,
+                );
+            }
         }
     }
 
@@ -8116,13 +8173,14 @@ mod strip_step {
         fixes();
         for r in [0.0, -1.0, f64::NAN, f64::INFINITY, 1e9] {
             let b = body(&OWN1, Side::Convex);
+            let before = b.volume(1e-12).unwrap();
             let picks = OWN1.picks();
             let edges = [edge_at(&b, picks[0]), edge_at(&b, picks[1])];
             let got = blend(&b, Blend::Round, &edges, &[r, r], &[], Corners::Filled);
             assert!(got.is_err(), "radius {r}: built");
             assert_eq!(
                 b.volume(1e-12).unwrap().to_bits(),
-                OWN1.v0.to_bits(),
+                before.to_bits(),
                 "radius {r}"
             );
         }
