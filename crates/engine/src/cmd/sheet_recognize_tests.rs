@@ -4,6 +4,7 @@
 
 use cad_geom::det::DetMath;
 use solidcraft_derive::json;
+use solidcraft_doc::FeatureKind;
 use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_2};
 
 use super::*;
