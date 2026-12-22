@@ -19586,6 +19586,53 @@ fn an_extruded_rounded_square_with_a_chamfered_rim_keeps_mains_shell() {
     );
 }
 
+/// A 40 x 30 x 20 block with corner rounds of 0.2 is a valid solid ten metres from the origin,
+/// and shells to a wall of 0.15 there with its top open, as at the origin. The check held the
+/// rounds' angles to 9.1e-11 degrees, less than their coordinates can carry at that distance,
+/// so the block was no valid solid and its shell was refused.
+#[test]
+fn a_block_with_small_corner_rounds_shells_far_from_the_origin() {
+    use crate::sweep::{extrude, Curve, DraftCorner};
+
+    let (w, h, high, r, wall) = (40.0, 30.0, 20.0, 0.2, 0.15);
+    let area = |t: f64| (w - 2.0 * t) * (h - 2.0 * t) - (4.0 - PI) * (r - t) * (r - t);
+    for o in [[0.0; 3], [1e4, -1e4, 1e4]] {
+        let at = |x: f64, y: f64| [o[0] + x, o[1] + y, o[2]];
+        let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+            start: at(a[0], a[1]),
+            end: at(b[0], b[1]),
+        };
+        let round = |x: f64, y: f64, quarter: f64| Curve::Arc {
+            center: at(x, y),
+            axis: [0.0, 0.0, 1.0],
+            reference: [1.0, 0.0, 0.0],
+            radius: r,
+            start: quarter * PI / 2.0,
+            end: (quarter + 1.0) * PI / 2.0,
+        };
+        let profile = [
+            line([r, 0.0], [w - r, 0.0]),
+            round(w - r, r, 3.0),
+            line([w, r], [w, h - r]),
+            round(w - r, h - r, 0.0),
+            line([w - r, h], [r, h]),
+            round(r, h - r, 1.0),
+            line([0.0, h - r], [0.0, r]),
+            round(r, r, 2.0),
+        ];
+        let up = [0.0, 0.0, 1.0];
+        let b = extrude(&profile, up, high, 0.0, DraftCorner::Curvature, true).unwrap();
+        assert!(b.is_manifold_solid().unwrap(), "at {o:?}");
+        assert!(rel(volume(&b), area(0.0) * high) < 1e-9, "at {o:?}");
+        let order = order(&b);
+        let top = face(&b, &order, |x| x.min().z > o[2] + high - 1e-3);
+        shell(&b, &order, &[top], -wall).unwrap();
+        assert!(b.is_manifold_solid().unwrap(), "at {o:?}");
+        let expected = area(0.0) * high - area(wall) * (high - wall);
+        assert!(rel(volume(&b), expected) < 1e-7, "at {o:?}: {}", volume(&b));
+    }
+}
+
 /// #33411: drafting the +X face of a 20 x 20 x 20 mm cube inward about the top neutral plane
 /// (z = 20) swallows an adjacent 1.5 x 1.5 mm chamfer on the bottom +X edge once the angle
 /// exceeds `atan(1.5 / 20) ≈ 4.289 deg`, leaving a valid 6-face, 12-edge slanted wedge with
