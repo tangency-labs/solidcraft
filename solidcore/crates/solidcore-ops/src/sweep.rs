@@ -4866,6 +4866,86 @@ mod tests {
         assert!(loft(&valid, 2, true).is_ok());
     }
 
+    /// The closed outline through `corners` at `x`.
+    fn outline(x: f64, corners: &[[f64; 2]]) -> Vec<Curve> {
+        let next = corners.iter().cycle().skip(1);
+        corners
+            .iter()
+            .zip(next)
+            .map(|(a, b)| Curve::Line {
+                start: [x, a[0], a[1]],
+                end: [x, b[0], b[1]],
+            })
+            .collect()
+    }
+
+    /// A step whose corner moves past the wall below it turns the step's edge round, but the walls
+    /// at its ends leave it to opposite sides, so the outline is a plain step at every station and
+    /// the loft builds. Its width w and step height h are the quadratics through the three
+    /// sections, 60 mm apart in all, and its volume is 60 times the mean of 10 h + w (10 - h).
+    #[test]
+    fn a_loft_of_a_step_whose_corner_passes_the_wall_below_it_builds() {
+        for (w, h, volume) in [
+            ([8.0, 12.0, 8.0], [5.0, 7.0, 5.0], 6104.0),
+            ([8.0, 11.0, 14.0], [5.0, 6.0, 5.0], 6260.0),
+            ([12.0, 8.0, 12.0], [4.0, 5.0, 5.0], 5804.0),
+        ] {
+            let sections: Vec<Vec<Curve>> = [0.0, 30.0, 60.0]
+                .into_iter()
+                .zip(w.into_iter().zip(h))
+                .map(|(x, (w, h))| {
+                    let step = [
+                        [0.0, 0.0],
+                        [10.0, 0.0],
+                        [10.0, h],
+                        [w, h],
+                        [w, 10.0],
+                        [0.0, 10.0],
+                    ];
+                    outline(x, &step)
+                })
+                .collect();
+            let body = loft(&sections, 2, true).expect("a step never crosses itself");
+            let got = body.volume(1.0e-3).expect("volume");
+            assert!(
+                (got - volume).abs() < 0.01,
+                "{w:?} {h:?}: {got} for {volume}"
+            );
+        }
+    }
+
+    /// The bottom of a slot turns round between the last two sections (its width 8, 0.2, and 0.2 is
+    /// a quadratic that dips below zero), and the slot's walls both stand on the same side of it, so
+    /// they pass through each other. One of them is flat, a plane by the time the loft is made.
+    #[test]
+    fn a_loft_of_a_slot_whose_walls_pass_through_each_other_is_refused() {
+        let slot = |x, width: f64, h: f64| {
+            let right = 6.0 + width;
+            outline(
+                x,
+                &[
+                    [0.0, 0.0],
+                    [20.0, 0.0],
+                    [20.0, 10.0],
+                    [right, 10.0],
+                    [right, h],
+                    [6.0, h],
+                    [6.0, 10.0],
+                    [0.0, 10.0],
+                ],
+            )
+        };
+        let sections = [
+            slot(0.0, 8.0, 5.0),
+            slot(30.0, 0.2, 3.0),
+            slot(60.0, 0.2, 5.0),
+        ];
+        let message = loft(&sections, 2, true)
+            .expect_err("the slot's walls cross")
+            .to_string();
+        assert!(message.contains("walls cross"), "{message}");
+    }
+
     /// A spline beside the axis (its plane misses it), revolved a whole turn, is a valid band
     /// whatever its knots start at: with parameter 0 inside them, the revolution's frame faces
     /// the point there and not the profile's start, from which its angles are measured.

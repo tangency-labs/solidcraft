@@ -1,1 +1,1 @@
-make: refuse a loft whose straight wall reverses between sections
+make: refuse a loft whose walls pass through each other where the straight wall between them reverses between sections
