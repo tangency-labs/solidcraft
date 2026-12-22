@@ -261,14 +261,14 @@ impl Libraries {
         }
         real_folders(&scan.place, folder, &[listed.kind().folder()])?;
         let path = join(&join(folder, listed.kind().folder()), listed.label());
-        let on_disk = unchanged(&path, listed.kind(), &library_id, revision)?;
+        let on_disk = unchanged(&path, folder, listed, &library_id, revision)?;
         let local = id.split_once('/').map(|(_, local)| local).unwrap_or_default();
         let entry = Entry::with_id(&library_id, local, definition, provenance.unwrap_or(old.provenance)).map_err(|e| e.to_string())?;
         let bytes = encode(&entry)?;
         within_library_cap(&on_disk_now(&library_id, folder)?, on_disk, bytes.len() as u64)?;
         // Asked again once the new file is written beside it, so a change another app made since the
         // first check is kept, not written over.
-        let still = || unchanged(&path, listed.kind(), &library_id, revision).map(drop).map_err(std::io::Error::other);
+        let still = || unchanged(&path, folder, listed, &library_id, revision).map(drop).map_err(std::io::Error::other);
         checked_write::replace(&path, &bytes, still).map_err(|e| at(&path, e))?;
         let file = listed.file();
         let written = Written { library: library_id, entry: Some(entry.id), revision: Some(entry.revision), file };
@@ -282,7 +282,7 @@ impl Libraries {
         let (scan, _, folder) = self.writable(&library_id)?;
         real_folders(&scan.place, folder, &[listed.kind().folder()])?;
         let path = join(&join(folder, listed.kind().folder()), listed.label());
-        unchanged(&path, listed.kind(), &library_id, revision)?;
+        unchanged(&path, folder, listed, &library_id, revision)?;
         let to = to_bin(&scan.place, &path, folder, listed.kind(), listed.label())?;
         let written = Written { library: library_id, entry: Some(id.into()), revision: Some(revision.into()), file: to };
         Ok((self.read_again(scan, Some(folder)), written))
@@ -354,19 +354,26 @@ fn within_library_cap(library: &Library, old: u64, new: u64) -> Result<(), Strin
     Ok(())
 }
 
-/// The file at `path` still holds the entry at `revision` (read again, as a scan reads it):
-/// its size on disk, or why not.
-fn unchanged(path: &str, kind: Kind, library: &str, revision: &str) -> Result<u64, String> {
+/// The file of `listed` at `path` still holds the entry at `revision` (read again, as a scan reads
+/// it): its size on disk, or why not.
+fn unchanged(path: &str, folder: &str, listed: &Listed, library: &str, revision: &str) -> Result<u64, String> {
     let changed = || format!("{path}: the entry changed since it was read; list it again");
     let bytes = match super::read_capped(path, super::Cap::EntryBytes, LIMITS.entry_bytes) {
         Ok(bytes) => bytes,
         Err(Reason::Missing) => return Err(format!("{path}: removed since it was read")),
         Err(_) => return Err(changed()),
     };
-    match super::read_entry(&bytes, kind, library) {
-        Ok(entry) if entry.revision == revision => Ok(bytes.len() as u64),
-        _ => Err(changed()),
-    }
+    let now = match super::read_entry_file(&bytes, listed.kind(), library) {
+        Ok(super::EntryFile::Entry(entry)) => Some(entry.revision),
+        // A card's entry also holds the library's provenance and appearance: read them again too.
+        Ok(super::EntryFile::Card(_)) => {
+            let (now, _) = read_folder(folder);
+            let same = now.entries.iter().find(|l| l.kind == listed.kind && l.label == listed.label);
+            same.and_then(|l| l.entry().ok()).map(|entry| entry.revision.clone())
+        }
+        Err(_) => None,
+    };
+    if now.as_deref() == Some(revision) { Ok(bytes.len() as u64) } else { Err(changed()) }
 }
 
 /// Move `path` into the bin of the library in `folder` under its own name, or `name (2).json` when the
