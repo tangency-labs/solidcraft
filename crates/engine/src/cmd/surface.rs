@@ -2143,6 +2143,48 @@ mod tests {
         }
     }
 
+    /// On a hollow seam that ends on the sheet's sides, the ball at an end of the seam touches the
+    /// sheet well inside its side: the sheet A of the test above against a wall on the arc through
+    /// (-10, 0), (0, -3), (10, 0), 60 tall. A level line 7 from its ends still holds the round (the
+    /// ball there touches 4.6 short of the side; past it the round is carried on, up to 0.6 mm2
+    /// off); one 12 off, 7.9 short, is refused with the reason. On the arc 6 deep the line 2 off
+    /// passes the seam's end 1.8 short of the side, and runs on over where the end's tangent crosses
+    /// it: that says nothing of the seam, and the round builds.
+    #[test]
+    fn surface_fillet_holds_the_round_along_a_hollow_seam_or_says_why_not() {
+        for (deep, y, builds) in [(3.0, 7.0, true), (3.0, 12.0, false), (6.0, 2.0, true)] {
+            let mut s = Session::default();
+            sheet(&mut s, "XY", "A", [-10.0, -20.0], [10.0, 20.0]);
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wall"}));
+            let wall = run(&mut s, "sketch.arc.three_point", json!({"start": [-10, 0], "through": [0, -deep], "end": [10, 0]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(
+                &mut s,
+                "surface.extrude",
+                json!({"sketch": "Wall", "curves": wall["created"]["curves"], "distance": 60, "direction": "symmetric", "body_name": "B"}),
+            );
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hold"}));
+            let line = run(&mut s, "sketch.line", json!({"points": [[-20, y], [20, y]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            let params = json!({"a": {"body": "A", "point": [0, 19, 0]}, "b": {"body": "B", "point": [0, -deep, 29]}, "hold": {"sketch": "Hold", "curves": line["created"]["curves"]}});
+            let what = format!("{deep} deep, {y} off");
+            match s.execute("surface.fillet", &params) {
+                Ok(_) => {
+                    assert!(builds, "{what}");
+                    let faces = run(&mut s, "model.select", json!({"kind": "face", "body": "A"}))["matches"].as_array().cloned().unwrap();
+                    let want = 20.0 * (20.0 - y);
+                    let near = faces
+                        .iter()
+                        .filter(|f| f["type"] == "plane")
+                        .map(|f| (f["area"].as_f64().unwrap() - want).abs())
+                        .fold(f64::INFINITY, f64::min);
+                    assert!(near < 0.7, "{what}: off by {near} from {want}");
+                }
+                Err(e) => assert!(!builds && e.to_string().contains("leans back"), "{what}: {e}"),
+            }
+        }
+    }
+
     /// A hold line past the seam, on the part of its surface the fillet cuts away, holds nothing:
     /// refused, not a round of the size it would have on that side. The sheets z = 0 and y = 0,
     /// kept at y > 0 and z > 0, the line at y = -3.

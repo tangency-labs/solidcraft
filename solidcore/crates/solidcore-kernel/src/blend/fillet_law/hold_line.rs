@@ -94,6 +94,11 @@ const CARRY_SPAN: f64 = 1e-3;
 const CARRY_STEPS: f64 = 64.0;
 const MOST_CARRIED: u32 = 128;
 
+/// How much of the line, as a share of the chain, may run on over its surface past an end of the
+/// chain that lies on the surface's own side. The round is carried on there with no ball, so it
+/// follows the line less closely the longer that is.
+const MOST_PAST: f64 = 0.25;
+
 /// How many points of the law lie on a stretch it is carried on over, between its two ends: with
 /// none a smooth law leaves the last sample at another slope than the line has there.
 const CARRY_POINTS: u32 = 7;
@@ -316,13 +321,22 @@ impl FilletLaw {
             }))
         };
         let line = carried_on(k, &on, line, cut, scale / CARRY_STEPS, &sample)?;
+        let mut sampled: Vec<(OnLine, Sampled)> = Vec::new();
+        for p in line {
+            sampled.push((p, sample(p.0, p.1)?));
+        }
+        for (end, over) in past_the_chain(&sampled) {
+            if over > MOST_PAST * scale && seam_ends_with(k, &on, &parts, end, OFF_END * scale)? {
+                return Ok(Err("the seam leans back from the hold line at an end, so the round would leave the line well before its surface ends"));
+            }
+        }
+        let line = match balls(sampled) {
+            Ok(line) => line,
+            Err(why) => return Ok(Err(why)),
+        };
         let mut samples: Vec<HoldPoint> = Vec::new();
         let mut before: Option<OnLine> = None;
-        for p in line {
-            let at = match sample(p.0, p.1)? {
-                Ok(at) => at,
-                Err(why) => return Ok(Err(why)),
-            };
+        for (p, at) in line {
             if let (Some(q), Some(last)) = (before, samples.last().copied()) {
                 let mut ends = [0.0, 1.0];
                 if last.position > at.position {
@@ -345,6 +359,113 @@ impl FilletLaw {
         }
         Ok(ends(samples, cut))
     }
+}
+
+/// Whether a sampled point's ball stands on the chain, neither past an end of it nor without one.
+fn on_chain(at: &Sampled) -> bool {
+    matches!(at, Ok(at) if (0.0..=1.0).contains(&at.position))
+}
+
+/// The balls of the line, less those past an end of the chain that a point with none lies beyond:
+/// there the line is cut, whatever becomes of it further on (past a hollow seam's end the tangent
+/// it goes on along can cross the line). Refused where a point with no ball lies on the way.
+fn balls(
+    sampled: Vec<(OnLine, Sampled)>,
+) -> std::result::Result<Vec<(OnLine, HoldPoint)>, HoldRefusal> {
+    let first = sampled.iter().position(|(_, at)| on_chain(at));
+    let last = sampled.iter().rposition(|(_, at)| on_chain(at));
+    let mut out: Vec<(OnLine, HoldPoint)> = Vec::new();
+    let mut none: Option<HoldRefusal> = None;
+    for (i, (p, at)) in sampled.into_iter().enumerate() {
+        match at {
+            Ok(at) => {
+                if let Some(why) = none.filter(|_| out.is_empty() && first == Some(i)) {
+                    return Err(why);
+                }
+                out.push((p, at));
+            }
+            // before the chain's end the line comes in by: a ball past that end has to follow
+            Err(why) if first.is_some_and(|f| i < f) => {
+                none = Some(why);
+                out.clear();
+            }
+            // past the end it leaves by, with a ball past that end behind it
+            Err(_)
+                if last.is_some_and(|l| i > l)
+                    && out.last().is_some_and(|(_, q)| !on_chain(&Ok(*q))) =>
+            {
+                break;
+            }
+            Err(why) => return Err(why),
+        }
+    }
+    Ok(out)
+}
+
+/// How long the line runs over its surface past each end of the chain, with that end (0 or 1): the
+/// one it comes in by, then the one it leaves by.
+fn past_the_chain(sampled: &[(OnLine, Sampled)]) -> Vec<(f64, f64)> {
+    let first = sampled.iter().position(|(_, at)| on_chain(at));
+    let last = sampled.iter().rposition(|(_, at)| on_chain(at));
+    let (Some(first), Some(last)) = (first, last) else {
+        return Vec::new();
+    };
+    let at = |i: usize| match sampled.get(i) {
+        Some((_, Ok(at))) => at.position,
+        _ => 0.0,
+    };
+    let length = |from: usize, to: usize| -> f64 {
+        sampled
+            .iter()
+            .take(to + 1)
+            .skip(from)
+            .filter(|((_, past), _)| past.is_none())
+            .map(|((p, _), _)| *p)
+            .collect::<Vec<_>>()
+            .windows(2)
+            .fold(0.0, |sum, w| match w {
+                [a, b] => sum + a.distance(*b),
+                _ => sum,
+            })
+    };
+    let (comes, leaves) = if at(first) <= at(last) {
+        (0.0, 1.0)
+    } else {
+        (1.0, 0.0)
+    };
+    vec![
+        (comes, length(0, first)),
+        (leaves, length(last, sampled.len())),
+    ]
+}
+
+/// Whether the chain's end `end` (0 or 1) lies on a side of the surface of `on`: carried on a little
+/// along its tangent it is past the surface's end.
+fn seam_ends_with(
+    k: &Kernel,
+    on: &Side3<'_>,
+    parts: &[Part],
+    end: f64,
+    slack: f64,
+) -> Result<bool> {
+    let Some(part) = (if end > 0.0 {
+        parts.last()
+    } else {
+        parts.first()
+    }) else {
+        return Ok(false);
+    };
+    let high = (end > 0.0) != part.reversed;
+    let (t, out) = if high {
+        (part.hi, 1.0)
+    } else {
+        (part.lo, -1.0)
+    };
+    let d = part.curve.evaluate(k, t, 1, false, true)?;
+    let (Some(&p), Some(Ok(way))) = (d.first(), d.get(1).map(|v| v.unitize())) else {
+        return Ok(false);
+    };
+    on.past_end(k, p + way * (out * 100.0 * slack), slack)
 }
 
 /// The line `pts` over the surface of `on`, carried on past each end that is where the surface ends
@@ -865,6 +986,44 @@ mod tests {
         assert!((r - w / s3).abs() <= 1e-12, "{r}");
         // no sign change: no ball
         assert!(root(&|r: f64| Ok(1.0 + r), 1.0, 1.0).unwrap().is_none());
+    }
+
+    /// Points with no ball beyond a ball past the chain's end are cut with it, at either end; one
+    /// next to the balls on the chain is a refusal. The line's length past each end is over the
+    /// surface only.
+    #[test]
+    fn the_line_past_the_chain_may_have_no_ball() {
+        let line = |positions: &[Option<f64>]| -> Vec<(OnLine, Sampled)> {
+            let at = |s: &Option<f64>| {
+                s.ok_or("no ball").map(|position| HoldPoint {
+                    position,
+                    radius: 1.0,
+                    reach: 1.0,
+                })
+            };
+            let xs = (0..).map(|i| Vec3::new(f64::from(i), 0.0, 0.0));
+            xs.zip(positions).map(|(x, s)| ((x, None), at(s))).collect()
+        };
+        let kept = |positions: &[Option<f64>]| {
+            balls(line(positions)).map(|b| b.iter().map(|(_, p)| p.position).collect::<Vec<_>>())
+        };
+        let both = [
+            None,
+            Some(-0.1),
+            Some(0.2),
+            Some(0.8),
+            Some(1.1),
+            None,
+            Some(1.3),
+        ];
+        assert_eq!(kept(&both), Ok(vec![-0.1, 0.2, 0.8, 1.1]));
+        assert_eq!(past_the_chain(&line(&both)), vec![(0.0, 2.0), (1.0, 3.0)]);
+        let back = [Some(1.1), Some(0.8), Some(0.2)];
+        assert_eq!(past_the_chain(&line(&back)), vec![(1.0, 1.0), (0.0, 0.0)]);
+        assert!(kept(&[Some(0.2), Some(0.8), None, Some(1.1)]).is_err());
+        assert!(kept(&[Some(0.2), None, Some(0.8)]).is_err());
+        assert!(kept(&[None, Some(0.2), Some(0.8)]).is_err());
+        assert!(kept(&[None, None]).is_err());
     }
 
     /// Samples past the ends are cut at 0 and 1; a short end within the slack is carried on;
