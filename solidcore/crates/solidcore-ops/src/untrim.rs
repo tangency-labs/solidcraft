@@ -711,9 +711,11 @@ fn surface_kind(
 /// merged into `f`: the kernel's `remove_topological_joins` on the holes' edges that other
 /// faces use and the edges between those faces, then on their vertices; it removes an edge
 /// only where it is a redundant join, and only where no tolerance grows. `f` keeps its record
-/// (`DeleteEdge` keeps the face of the inner loop of the two). A merge the kernel fails (but for
-/// a stop, which passes), or that leaves `f` on a surface of another kind, is undone: those
-/// faces stay, to be left free. Round after round until none merges; with `every`, the holes the
+/// (`DeleteEdge` keeps the face of the inner loop of the two). A merge that fails as an operation
+/// may on its geometry, or that leaves `f` on a surface of another kind, is undone: those faces
+/// stay, to be left free. A stop, an unported call or a defect of the port passes on
+/// ([`native_failure`]).
+/// Round after round until none merges; with `every`, the holes the
 /// merged faces bring are taken too. Returns the holes of `f` to take away now: those holding
 /// an edge asked for that is still there (with `every`, all of `f`'s inner loops).
 ///
@@ -766,7 +768,8 @@ fn merge_sewn_holes(
             return Ok(Err(Error::Unsupported(SOLID_IN_PLACE)));
         }
         // the edges between the faces sewn in, which they bring to the face as they merge (two
-        // half discs filling one hole: their diameter)
+        // half discs filling one hole: their diameter); not an edge one shares with `f`
+        // elsewhere, which bounds a hole that wasn't asked for (a tube from one hole to another)
         let fillers = faces_of_edges(b, &sewn, f)?;
         for &g in &fillers {
             for l in face_p2::loops(b, g, false, None)? {
@@ -775,7 +778,7 @@ fn merge_sewn_holes(
                         continue;
                     }
                     let on = edge::faces(b, e, None)?;
-                    if on.len() > 1 && on.iter().all(|x| *x == f || fillers.contains(x)) {
+                    if on.len() > 1 && on.iter().all(|x| fillers.contains(x)) {
                         sewn.push(e);
                         asked.push(e);
                         if let (Some(v0), Some(v1)) = edge::start_end_vertices(b, e)? {
@@ -791,9 +794,9 @@ fn merge_sewn_holes(
         }
         let kind = surface_kind(b, f)?;
         // the joins first, the vertices they leave after: a vertex that won't join keeps the
-        // faces merged. A merge the kernel fails (not a stop) or that would leave the face on a
-        // surface of another kind (the kernel may keep the sewn face's surface) is undone: those
-        // faces are left free instead.
+        // faces merged. A merge that fails on its geometry (`native_failure`: a stop, an unported
+        // call or a defect passes on) or that would leave the face on a surface of another kind
+        // (the kernel may keep the sewn face's surface) is undone: those faces are left free.
         let editing = b.editing_enabled();
         b.set_editing_enabled(true);
         let joined = b.with_rollback(

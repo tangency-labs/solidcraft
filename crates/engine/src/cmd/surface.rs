@@ -6612,6 +6612,44 @@ mod tests {
         }
     }
 
+    /// #34054 with #34052's several faces: a pick is followed to its own face, not to one an
+    /// earlier pick's untrim grew over its point. The 20 × 20 square cut along its diagonal into
+    /// two triangles sewn together, with a wall 5 high standing on the side x = 0: each triangle's
+    /// span is the whole square, so untrimming the first with its outer boundary restored covers
+    /// the second, which is still untrimmed: 2 · 400 and the wall's 100, picked in either order.
+    /// No pick is said to be merged, and the faces left free have the names they had in the sheet,
+    /// not the places (`A:face:0`) of a body made on the way.
+    #[test]
+    fn untrim_in_place_follows_each_pick_to_its_own_face() {
+        for flip in [false, true] {
+            let mut s = Session::default();
+            for (name, points) in [("A", json!([[0, 0], [20, 0], [20, 20]])), ("B", json!([[0, 0], [20, 20], [0, 20]]))] {
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": format!("S{name}")}));
+                run(&mut s, "sketch.line", json!({"points": points, "closed": true}));
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.patch", json!({"sketch": format!("S{name}"), "body_name": name}));
+            }
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "SW"}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 20]]}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "SW", "distance": 5, "body_name": "W"}));
+            run(&mut s, "surface.stitch", json!({"bodies": ["A", "B", "W"], "allow_open": true}));
+            let st = s.world_state().unwrap();
+            assert_eq!((st.bodies.len(), st.body("A").unwrap().body.face_count()), (1, 3));
+            assert!((area(&s, "A") - 500.0).abs() < 1e-6, "{}", area(&s, "A"));
+            let mut faces = vec![json!({"body": "A", "point": [15, 5, 0]}), json!({"body": "A", "point": [5, 15, 0]})];
+            if flip {
+                faces.reverse();
+            }
+            let reply = run(&mut s, "surface.untrim", json!({"faces": faces, "in_place": true, "outer": true}));
+            let said = reply["warning"].as_str().unwrap_or_default();
+            assert!(!said.contains("merged") && !said.contains("already picked"), "flip {flip}: {said}");
+            assert!(said.contains("left with free edges") && !said.contains(":face:"), "flip {flip}: {said}");
+            assert_eq!(s.world_state().unwrap().body("A").unwrap().body.face_count(), 3, "flip {flip}");
+            assert!((area(&s, "A") - 900.0).abs() < 1e-6, "flip {flip}: {}", area(&s, "A"));
+        }
+    }
+
     /// #34054: a tube (radius 5, 5 high) extruded from the hole's circle and sewn into it is not on
     /// the plane: Untrim in place restores the square (400) and keeps the tube (2π · 5 · 5 = 50π),
     /// its bottom edge free, and says so naming the tube's face and body A.

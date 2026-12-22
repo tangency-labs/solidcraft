@@ -631,6 +631,39 @@ mod tests {
         assert!(freed.is_empty() && alone.face_count() == 1);
     }
 
+    /// A half ring (minor radius 3, bent at radius 10) whose two ends are sewn to two holes of a
+    /// 40 × 20 plate: with one hole picked, only that hole goes, though the ring is sewn to both.
+    /// The plate keeps the other hole (800 − 9π) and the ring its wall (π · 10 · 2π · 3 = 60π):
+    /// 800 + 51π. Free are the plate's four sides and the ring's end at the hole taken away; with
+    /// the outer boundary restored, the hole kept is rebuilt too, so its rim and the ring's end
+    /// there are free as well. The ring's face is the one named.
+    #[test]
+    fn a_tube_sewn_into_two_holes_leaves_the_hole_not_picked() {
+        let ring = |x: f64, start: f64, sweep: f64| vec![Seg2::Arc { center: Vec2::new(x, 10.0), radius: 3.0, start, sweep }];
+        let outer = Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(40.0, 0.0), Vec2::new(40.0, 20.0), Vec2::new(0.0, 20.0)]);
+        // (each hole's circle starts where the ring's seam meets it: x = 7 and x = 33)
+        let holes = vec![Loop2 { segs: ring(10.0, PI, -2.0 * PI) }, Loop2 { segs: ring(30.0, 0.0, -2.0 * PI) }];
+        let plate = crate::patch_region(&Plane::XY, &Region2 { outer, holes }).unwrap();
+        let axis = (Vec2::new(20.0, 0.0), Vec2::new(0.0, 1.0));
+        let tube = crate::revolve_sheet(&Plane::XY, &[ring(30.0, 0.0, 2.0 * PI)], axis.0, axis.1, 0.0, PI).unwrap();
+        let b = crate::stitch(&[&plate, &tube], 1e-3).unwrap();
+        assert!(b.is_surface() && b.face_count() == 2);
+        assert_eq!((inner_loops(&b), free_edges(&b)), (2, 4), "the ring is sewn to both holes");
+        let a = face_at(&b, Vec3::new(2.0, 2.0, 0.0));
+        let want = 800.0 + 51.0 * PI;
+        for (outer, free) in [(UntrimOuter::Kept, 5), (UntrimOuter::Span, 7)] {
+            let (out, freed) = untrim_noted(&b, a, UntrimHoles::At(&[Vec3::new(10.0, 13.0, 0.0)]), outer, true).unwrap();
+            assert_eq!(freed, vec![1 - a], "{outer:?}");
+            assert_eq!((out.face_count(), inner_loops(&out), free_edges(&out)), (2, 1, free), "{outer:?}");
+            let area = measure(&out).unwrap().area;
+            assert!(rel(area, want) < 1e-3, "{outer:?}: {area} vs {want}"); // (measured on meshes)
+        }
+        // Every hole asked for: both go, 800 + 60π.
+        let (out, freed) = untrim_noted(&b, a, UntrimHoles::All, UntrimOuter::Kept, true).unwrap();
+        assert_eq!((freed, inner_loops(&out), free_edges(&out)), (vec![1 - a], 0, 6));
+        assert!(rel(measure(&out).unwrap().area, 800.0 + 60.0 * PI) < 1e-3);
+    }
+
     /// Two half discs (y ≥ 10 and y ≤ 10) filling the hole, both on the plane, sewn to the square
     /// and to each other along the diameter: the hole picked by a point on its rim merges both and
     /// the diameter between them, one face of 400 mm² with no inner loop left (no slit), no face

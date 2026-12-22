@@ -452,11 +452,16 @@ impl JsonSchema for UntrimOuter {
 }
 
 /// One of `face` and `faces`, not both: the handler refuses both ("give `face` or `faces`, not
-/// both").
+/// both"). Nor points in `holes` with several faces, as a point picks a hole of the one face it is
+/// on.
 fn face_or_faces_required(schema: &mut Schema) {
     schema.insert(
         "anyOf".into(),
         json!([{"required": ["face"], "not": {"required": ["faces"]}}, {"required": ["faces"], "not": {"required": ["face"]}}]),
+    );
+    schema.insert(
+        "not".into(),
+        json!({"required": ["faces", "holes"], "properties": {"faces": {"type": "array", "minItems": 2}, "holes": {"type": "array", "minItems": 1}}}),
     );
 }
 

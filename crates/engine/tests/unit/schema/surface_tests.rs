@@ -318,6 +318,11 @@ fn the_schemas_take_what_the_handlers_take() {
             json!({"holes": "all"}),
             // both: the handler refuses them, and the schema takes one of the two
             json!({"face": plate_top(), "faces": [plate_top()]}),
+            // points in `holes` with one face of `faces`; with several, every hole or none only
+            json!({"faces": [plate_top()], "holes": [[22, 10, 2]]}),
+            json!({"faces": [plate_top(), plate_top()], "holes": [[22, 10, 2]]}),
+            json!({"faces": [plate_top(), plate_top()], "holes": "all"}),
+            json!({"faces": [plate_top(), plate_top()], "holes": [], "outer": true}),
         ],
     );
     agree(
