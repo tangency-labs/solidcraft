@@ -1094,6 +1094,12 @@ then each other feature on its own. Each cap's rim is taken out where the cap an
 it lie on one plane (`remove_cap_rims`), so that face runs on across the footprint; left in, a
 footprint touching the face's outer edge pinched the face, and the offset refused it (solidcraft#22785).
 
+An inward shell of a body with closed cavities is taken shell by shell
+(`offset_executive/by_shell.rs`): the outer shell's solid shelled by itself, a skin round each
+cavity, and the cavities emptied last. A body of several solids with a cavity in any of them is
+first taken apart (`solids_apart`), each solid shelled so on its own and the results united: the
+wall is measured inside the material, so one solid's does not depend on another.
+
 On a closed spline extrusion, a blind bore parallel to the rulings can break through the wall
 at its seam. The edge above the bore floor belongs to the spline and the bore; both uses of
 the edge below the floor belong to the spline alone. When the inward parallel of the old ruling
