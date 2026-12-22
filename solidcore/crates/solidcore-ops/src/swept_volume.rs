@@ -228,7 +228,7 @@ fn swept_from_cut(cut: &Body, motion: &Motion) -> Result<Body> {
 ///
 /// # Errors
 /// Those of [`Body::to_record`], [`Body::face_internal_points`],
-/// [`Body::face_normal_at_point`], [`Body::classify_points`] and [`Body::volume`].
+/// [`Body::classify_points`] and [`Body::volume`], and of finding a face's side.
 fn bounds_the_sweep(swept: &Body, solid: &Body, motion: &Motion) -> Result<bool> {
     use crate::measure::PointClass;
     // a body with no volume, or inside out, bounds nothing
@@ -237,23 +237,40 @@ fn bounds_the_sweep(swept: &Body, solid: &Body, motion: &Motion) -> Result<bool>
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
         _ => return Ok(false),
     }
-    let (_, order) = swept.to_record()?;
+    let (record, order) = swept.to_record()?;
+    let sides = face_sides(&record);
     let points = swept.face_internal_points(&order)?;
     let started = solid.classify_points(&points)?;
     let back: Vec<[f64; 3]> = points.iter().map(|&p| motion.at(p, -1.0)).collect();
     let ended = solid.classify_points(&back)?;
     for (i, ((&p, start), end)) in points.iter().zip(started).zip(ended).enumerate() {
-        let (start, end) = (start?, end?);
+        // a point the kernel cannot place shows nothing
+        let (Ok(start), Ok(end)) = (start, end) else {
+            continue;
+        };
         if start == PointClass::Inside || end == PointClass::Inside {
             return Ok(false);
         }
-        let Some(normal) = swept.face_normal_at_point(&order, i, p)? else {
-            continue;
-        };
         let on = |at: PointClass| at == PointClass::OnBoundary;
-        let left = match motion.side(p, normal.value) {
-            Side::Front => on(start) && !on(end),
-            Side::Back => on(end) && !on(start),
+        if on(start) == on(end) {
+            continue;
+        }
+        let side = match swept.face_normal_at_point(&order, i, p) {
+            Ok(Some(normal)) => motion.side(p, normal.value),
+            Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+            // the point is singular (a cone's apex): another of the face's tells
+            Ok(None) | Err(_) => {
+                let face = record.faces.get(i).ok_or(Error::Exception)?;
+                let &(_, outward) = sides.get(&i).ok_or(Error::Exception)?;
+                match side_inside(swept, &order, i, face, outward, motion) {
+                    Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+                    side => side.unwrap_or(Side::Along),
+                }
+            }
+        };
+        let left = match side {
+            Side::Front => on(start),
+            Side::Back => on(end),
             Side::Along => false,
         };
         if left {

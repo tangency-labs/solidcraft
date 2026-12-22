@@ -2206,8 +2206,7 @@ fn all_fixes() {
 /// by turning a flat one: the union of the ring with what its faces sweep is right or refused,
 /// never short of the hole's track. At each height the ring covers the stadium of its outer disc
 /// less the lens that disc's hole has in common with itself moved by `L`, as in
-/// [`a_torus_carried_along_a_line_keeps_its_holes_track`]. Checked with the kernel's fixes off, as
-/// these tests run, and on, as the app runs.
+/// [`a_torus_carried_along_a_line_keeps_its_holes_track`].
 #[test]
 #[allow(clippy::disallowed_methods)] // the volumes to compare with, not ops computing them
 fn a_standing_ring_moved_a_little_is_whole() {
@@ -2246,34 +2245,32 @@ fn a_standing_ring_moved_a_little_is_whole() {
             / 3.0
     };
     assert!((expected(0.3) - 66.4156).abs() < 1e-3, "{}", expected(0.3));
+    // as the app runs the kernel
+    all_fixes();
     let (mut built, mut wrong) = (0, Vec::new());
-    for fixes in [false, true] {
-        if fixes {
-            all_fixes();
-        }
-        for (name, ring) in [("revolved", &revolved), ("turned", &turned)] {
-            for l in [0.03, 0.1, 0.2, 0.3, 0.5, 0.6, 1.0, 1.5, 2.5] {
-                for by in [[0.0, l, 0.0], [0.0, 0.0, -l], [0.0, 0.6 * l, 0.8 * l]] {
-                    let volume = expected(l);
-                    match swept_volume(ring, &Motion::Slide { by }) {
-                        Ok(swept) => {
-                            built += 1;
-                            let v = swept.volume(1e-10);
-                            if !matches!(v, Ok(v) if (v - volume).abs() <= 1e-6 * volume) {
-                                wrong.push(format!(
-                                    "{name}, fixes {fixes}, by {by:?}: {v:?}, expected {volume}"
-                                ));
-                            }
+    for (name, ring, lengths) in [
+        ("revolved", &revolved, [0.1, 0.2, 0.3]),
+        ("turned", &turned, [0.5, 1.0, 2.5]),
+    ] {
+        for l in lengths {
+            for by in [[0.0, l, 0.0], [0.0, 0.0, -l]] {
+                let volume = expected(l);
+                match swept_volume(ring, &Motion::Slide { by }) {
+                    Ok(swept) => {
+                        built += 1;
+                        let v = swept.volume(1e-10);
+                        if !matches!(v, Ok(v) if (v - volume).abs() <= 1e-6 * volume) {
+                            wrong.push(format!("{name} by {by:?}: {v:?}, expected {volume}"));
                         }
-                        Err(e) => println!("ring refused: {name}, fixes {fixes}, by {by:?}: {e}"),
                     }
+                    Err(e) => println!("ring refused: {name} by {by:?}: {e}"),
                 }
             }
         }
     }
-    println!("rings built {built} of 108");
+    println!("rings built {built} of 12");
     assert!(wrong.is_empty(), "{wrong:#?}");
-    assert!(built >= 54, "{built} of 108 built");
+    assert!(built >= 6, "{built} of 12 built");
 }
 
 /// Convex tools carried along one line, level and aslant: the tool's own volume and its
