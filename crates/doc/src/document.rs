@@ -5137,8 +5137,9 @@ pub struct FaceAt {
 }
 
 /// A vertex picked by a point at it, on a named body: the one named `name` (after the faces that
-/// meet at it, [`crate::naming::vertex_names`]), so it is that vertex however the body changes,
-/// and where the body's faces have no names, the one still at the point. Never the nearest: a
+/// meet at it, [`crate::naming::vertex_names`]), so it is that vertex however the body changes;
+/// where that names several (the corners of a one-face sheet) or the body's faces have no names,
+/// the one still at the point. Never the nearest: a
 /// vertex that is gone is refused, not swapped for another.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct VertexAt {
@@ -5169,6 +5170,12 @@ impl VertexAt {
         match &self.name {
             Some(name) => {
                 let hit = crate::naming::locate_vertex(b, name, point).map_err(gone)?;
+                // A name with a number is one of several vertices between the same faces, told
+                // apart by where they lay: as the body changes it can pass to another of them, so
+                // it is this vertex only where its point still is.
+                if crate::piece_names::strip_edge_number(name).len() != name.len() && !hit.on_point {
+                    return Err(gone("it was one of several between the same faces and has moved, so which it is now is not known".into()));
+                }
                 Ok((hit.point, hit.note(name)))
             }
             None => crate::naming::vertex_index_at(b, point)

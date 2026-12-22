@@ -5,11 +5,8 @@
 //! and what is to be said where the new edge does not pass through the point.
 //!
 //! The direction is read at the point of the picked edges nearest the target point, on the edge
-//! that point lies on: the surface's tangent direction square to the edge, away from the face
-//! (a face lies left of its loop about its surface's own normal, so away is the loop's tangent
-//! crossed with that normal, as [`crate::surface_ruled`] and [`crate::offset_curve`] read it). A
-//! law strip leaves the edge at its angle to that, turned toward the face's normal: its ruling
-//! there ([`solidcore_ops::ruled_strip::ruling_angle`], measured from the face's normal).
+//! that point lies on: across the surface square to the edge, away from the face, or a law strip's
+//! ruling there ([`ExactSurface::leaving_direction`]).
 //!
 //! On a flat extension the new edge passes through the point, or its foot where it lies off the
 //! extension (the plane holds the edge's direction and the normal). A curved one stops where it
@@ -17,22 +14,16 @@
 //! Past that (a point more than a quarter turn round a cylinder from the edge) it would stop short,
 //! and is refused; a point off a curved extension is said ([`ExtendNote::PassesPointBy`]).
 
-use std::f64::consts::TAU;
-
-use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 
 use solidcore_ops::eval_curve::ExactCurve;
-use solidcore_ops::eval_surface::{ExactSurface, Form};
+use solidcore_ops::eval_surface::{ExactSurface, Form, Ruling};
 use solidcore_ops::ruled_strip::ruling_angle;
 use solidcore_record::{Plane, Vec3, brep};
 
 use super::{ExtendLimit, ExtendMode, ExtendNote, ExtendOptions, extend_surface_noted, in_outer_loop, picked_edges, record_edge};
 use crate::body::{Body, ops_failure};
 use crate::{KernelError, Result, SplitTool};
-
-/// The places read between the edge and the point, on the surface, for one past the plane.
-const PATH_SAMPLES: u32 = 64;
 
 /// How the extension leaves the picked edge nearest the point.
 struct Leaving {
@@ -71,7 +62,10 @@ pub fn extend_up_to_point(body: &Body, at: &[Vec3], point: Vec3, mode: ExtendMod
         return Ok((out, notes));
     };
     if distance > on {
-        if mode == ExtendMode::Natural && meets_the_plane_first(&leaving, point, on) {
+        // Where the extension follows the surface (it holds the surface's points just before the
+        // plane, as a natural one does and a flat one does not), which turns back before the point.
+        let turns_back = leaving.surface.meets_plane_before(leaving.at, point, leaving.direction, on);
+        if turns_back.is_some_and(|before| out.face_and_dist_at(before, on).is_some()) {
             return Err(KernelError::Invalid(
                 "the extension would stop short of the point: the surface turns back on itself before it gets there (pick a nearer point first, or give a distance)".into(),
             ));
@@ -105,7 +99,9 @@ fn up_to_point_plane(body: &Body, at: &[Vec3], point: Vec3, mode: ExtendMode, an
     let mut best: Option<(f64, Leaving)> = None;
     for &(_, e, f, t) in near.iter().filter(|n| n.0 <= least + tol) {
         let leaving = leaving(&r, body, (e, f), t, mode, angle)?;
-        let past = (point - leaving.at).dot(leaving.direction);
+        let edge_side = Plane::from_normal(leaving.at, leaving.direction)
+            .ok_or_else(|| KernelError::Invalid("the extension has no direction at the picked edge".into()))?;
+        let past = edge_side.height(point);
         if best.as_ref().is_none_or(|(b, _)| past > *b) {
             best = Some((past, leaving));
         }
@@ -134,65 +130,25 @@ fn leaving(r: &brep::Brep, body: &Body, (e, f): (usize, usize), t: f64, mode: Ex
     let tangent = if forward { along } else { along * -1.0 };
     let face = r.faces.get(f).ok_or_else(|| KernelError::Failed(format!("extend: no face {f}")))?;
     let surface = ExactSurface::new(face.parameters()).map_err(|err| KernelError::Failed(format!("extend: face {f}'s surface: {err}")))?;
-    let normal =
-        surface
-            .project(at, None, f64::INFINITY)
-            .and_then(|[u, v]| surface.derivs(u, v))
-            .and_then(|(_, su, sv)| su.cross(sv).normalized())
-            .ok_or_else(|| KernelError::Invalid("the face has no normal where the picked edge is nearest the point: not supported yet".into()))?;
-    // Away from the face, across the surface: the face lies left of its loop about this normal.
-    let out = tangent
-        .cross(normal)
-        .normalized()
-        .ok_or_else(|| KernelError::Invalid("the picked edge has no direction where it is nearest the point".into()))?;
-    let direction = match mode {
+    let ruling = match mode {
         ExtendMode::Law => {
-            // The law strip's ruling: `ruling` from the face's normal, toward `out`.
-            let ruling = ruling_angle(angle).ok_or_else(|| KernelError::Invalid("the law extension's angle must lie between -90° and 90°".into()))?;
-            let face_normal = if body.face_forward(f) { normal } else { normal * -1.0 };
-            face_normal * ruling.det_cos() + out * ruling.det_sin()
+            let from_normal =
+                ruling_angle(angle).ok_or_else(|| KernelError::Invalid("the law extension's angle must lie between -90° and 90°".into()))?;
+            Some(Ruling { from_normal, forward: body.face_forward(f) })
         }
-        _ => out,
+        _ => None,
     };
+    let direction = surface.leaving_direction(at, tangent, ruling).ok_or_else(|| {
+        KernelError::Invalid("the face has no normal, or the picked edge no direction, where the edge is nearest the point: not supported yet".into())
+    })?;
     Ok(Leaving { at, direction, surface })
-}
-
-/// Whether the surface the extension follows, a surface round an axis, meets the plane through
-/// `point` before it reaches `point` on it (within `on`): along the straight way between the two
-/// in its parameters, the shorter way round, it comes to `point` from past the plane (read from
-/// the surface's derivatives there), or is past it somewhere between. False for any other
-/// surface, and for a point off it.
-fn meets_the_plane_first(leaving: &Leaving, point: Vec3, on: f64) -> bool {
-    let surface = &leaving.surface;
-    // Every one of them turns in u; a torus in v too.
-    let v_turns = match surface.form() {
-        Form::Cylinder { .. } | Form::Cone { .. } | Form::Sphere { .. } => false,
-        Form::Torus { .. } => true,
-        _ => return false,
-    };
-    let (Some([u0, v0]), Some([u1, v1])) = (surface.project(leaving.at, None, f64::INFINITY), surface.project(point, None, f64::INFINITY)) else {
-        return false;
-    };
-    if surface.point([u1, v1]).is_none_or(|q| q.dist(point) > on) {
-        return false;
-    }
-    let shorter_way = |d: f64| d - TAU * (d / TAU).round();
-    let (du, dv) = (shorter_way(u1 - u0), if v_turns { shorter_way(v1 - v0) } else { v1 - v0 });
-    let ends_from_past = surface.derivs(u1, v1).is_some_and(|(_, su, sv)| {
-        let onward = su * du + sv * dv;
-        onward.dot(leaving.direction) < -1e-9 * onward.len()
-    });
-    ends_from_past
-        || (1..PATH_SAMPLES).any(|k| {
-            let s = f64::from(k) / f64::from(PATH_SAMPLES);
-            surface.point([u0 + s * du, v0 + s * dv]).is_some_and(|q| (q - point).dot(leaving.direction) > on)
-        })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::{measure, patch_region};
+    use cad_geom::det::DetMath;
     use solidcore_record::{Loop2, Region2, Seg2, Vec2};
     use std::f64::consts::{FRAC_PI_2, FRAC_PI_6, PI};
 
@@ -319,6 +275,11 @@ mod tests {
             let e = up_to(&c, &side, on(deg), ExtendMode::Natural, 0.0).unwrap_err().to_string();
             assert!(e.contains("stop short of the point"), "{deg}: {e}");
         }
+        // A tangent strip runs off flat along x at y = 10, so it does not turn back: it stops at
+        // x = −10 cos 20° and says how far below its edge the point is, 10 + 10 sin 20° = 13.42.
+        let (_, notes) = extend_up_to_point(&c, &side, on(200.0), ExtendMode::Tangent, true, 0.0).unwrap();
+        let below = 10.0 * (1.0 + 20f64.to_radians().det_sin());
+        assert!(matches!(notes.as_slice(), [ExtendNote::PassesPointBy { distance }] if (distance - below).abs() < 1e-6), "{notes:?} vs {below}");
         let y = 5.0 * 3f64.sqrt() + 3.0;
         let (out, notes) = extend_up_to_point(&c, &side, Vec3::new(-5.0, y, 10.0), ExtendMode::Natural, true, 0.0).unwrap();
         assert!((measure(&out).unwrap().bbox.min.x + 5.0).abs() < 1e-6);

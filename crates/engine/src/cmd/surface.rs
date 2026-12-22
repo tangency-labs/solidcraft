@@ -1440,6 +1440,27 @@ fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
     add_feature(s, p, kind)
 }
 
+/// The keys of an explicit plane.
+const PLANE_KEYS: [&str; 4] = ["origin", "normal", "x_dir", "y_dir"];
+
+/// The vertex of body `tb` at `point`, both in the body's own frame, as an extension goes up to it
+/// (#34040). An edit that sends the vertex back as it is saved keeps it, wherever the body has
+/// taken it since: its point is where it was picked, to the rounding of the trip through the shown
+/// frame, far below any two vertices' distance. A new one is picked at a vertex of the body as it
+/// is now, and named, so it is found again by its name.
+fn vertex_target(s: &Session, tb: &str, point: cad_values::Vec3, cmd: &str) -> Result<VertexAt> {
+    if let Some(FeatureKind::SurfaceExtend { up_to: Some(ExtendTo::Vertex(saved)), .. }) =
+        s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind)
+        && saved.body.0 == tb
+        && saved.point.0.dist(point) <= 1e-6
+    {
+        return Ok(saved.clone());
+    }
+    let state = s.model.state();
+    let none = || bad(cmd, format!("`up_to.vertex`: no vertex of `{tb}` at [{}, {}, {}]", point.x, point.y, point.z));
+    state.body(tb).and_then(|b| VertexAt::picked(b, point)).ok_or_else(none)
+}
+
 fn extend(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "surface.extend";
     let body = str_(p, "body").ok_or_else(|| bad(cmd, "`body` is required"))?.to_string();
@@ -1465,60 +1486,41 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
         }
         None => None,
     };
-    let up_to =
-        match p.get("up_to").filter(|v| !v.is_null()) {
-            None => None,
-            Some(Value::String(b)) if b.trim() == "bounds" => Some(ExtendTo::Bounds),
-            Some(Value::String(b)) if b.trim() == "each_other" => Some(ExtendTo::EachOther),
-            Some(t @ Value::Object(o)) if o.contains_key("body") => {
-                let tb = t.get("body").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`up_to.body` must name a body"))?.to_string();
-                if s.model.state().body(&tb).is_none() {
-                    return Err(bad(cmd, format!("no body `{tb}`")));
+    let up_to = match p.get("up_to").filter(|v| !v.is_null()) {
+        None => None,
+        Some(Value::String(b)) if b.trim() == "bounds" => Some(ExtendTo::Bounds),
+        Some(Value::String(b)) if b.trim() == "each_other" => Some(ExtendTo::EachOther),
+        Some(t @ Value::Object(o)) if o.contains_key("body") => {
+            let tb = t.get("body").and_then(Value::as_str).ok_or_else(|| bad(cmd, "`up_to.body` must name a body"))?.to_string();
+            if s.model.state().body(&tb).is_none() {
+                return Err(bad(cmd, format!("no body `{tb}`")));
+            }
+            match (t.get("point").filter(|v| !v.is_null()), t.get("vertex").filter(|v| !v.is_null())) {
+                (Some(_), Some(_)) => return Err(bad(cmd, "`up_to` takes a `point` on a face of the body or a `vertex` of it, not both")),
+                (None, None) if tb == body => return Err(bad(cmd, "a surface can't extend up to itself")),
+                (None, None) => Some(ExtendTo::Body(BodyName(tb))),
+                (Some(point), None) => {
+                    let point = vec3(point).ok_or_else(|| bad(cmd, "`up_to.point` must be [x, y, z] on the target face"))?;
+                    Some(ExtendTo::Face(FaceAt { body: BodyName(tb), point: Position(point) }))
                 }
-                match (t.get("point").filter(|v| !v.is_null()), t.get("vertex").filter(|v| !v.is_null())) {
-                    (Some(_), Some(_)) => return Err(bad(cmd, "`up_to` takes a `point` on a face of the body or a `vertex` of it, not both")),
-                    (None, None) if tb == body => return Err(bad(cmd, "a surface can't extend up to itself")),
-                    (None, None) => Some(ExtendTo::Body(BodyName(tb))),
-                    (Some(point), None) => {
-                        let point = vec3(point).ok_or_else(|| bad(cmd, "`up_to.point` must be [x, y, z] on the target face"))?;
-                        Some(ExtendTo::Face(FaceAt { body: BodyName(tb), point: Position(point) }))
-                    }
-                    // A vertex of the body (#34040), the sheet's own too: the extension reaches it.
-                    (None, Some(vertex)) => {
-                        let point = vec3(vertex).ok_or_else(|| bad(cmd, "`up_to.vertex` must be [x, y, z] at a vertex of the body"))?;
-                        // An edit that sends the vertex back as it is saved keeps it, wherever the
-                        // body has taken it since: its point is where it was picked.
-                        let kept = s.redefining.and_then(|id| s.doc.feature(id)).and_then(|f| match &f.kind {
-                            FeatureKind::SurfaceExtend { up_to: Some(ExtendTo::Vertex(t)), .. }
-                                if t.body.0 == tb && t.point.0.dist(point) <= 1e-9 * (1.0 + point.len()) =>
-                            {
-                                Some(t.clone())
-                            }
-                            _ => None,
-                        });
-                        // A new one is picked at a vertex of the body as it is now, in its own frame,
-                        // where the pick is kept, and named, so it is found again by its name.
-                        let picked =
-                            match kept {
-                                Some(t) => t,
-                                None => s.model.state().body(&tb).and_then(|b| VertexAt::picked(b, point)).ok_or_else(|| {
-                                    bad(cmd, format!("`up_to.vertex`: no vertex of `{tb}` at [{}, {}, {}]", point.x, point.y, point.z))
-                                })?,
-                            };
-                        Some(ExtendTo::Vertex(picked))
-                    }
+                // A vertex of the body (#34040), the sheet's own too: the extension reaches it.
+                (None, Some(vertex)) => {
+                    let point = vec3(vertex).ok_or_else(|| bad(cmd, "`up_to.vertex` must be [x, y, z] at a vertex of the body"))?;
+                    Some(ExtendTo::Vertex(vertex_target(s, &tb, point, cmd)?))
                 }
             }
-            // A point (#34040): `{point}` with no body (a plane has an `origin`).
-            Some(Value::Object(o)) if o.contains_key("point") => {
-                if let Some(k) = o.keys().find(|k| k.as_str() != "point") {
-                    return Err(bad(cmd, format!("`up_to: {{point}}` takes only the point, not `{k}`")));
-                }
-                let point = o.get("point").and_then(vec3).ok_or_else(|| bad(cmd, "`up_to.point` must be [x, y, z]"))?;
-                Some(ExtendTo::Point(Position(point)))
+        }
+        // A point (#34040): `{point}` with none of a plane's keys (a plane is read as one
+        // whatever else it holds).
+        Some(Value::Object(o)) if o.contains_key("point") && !PLANE_KEYS.iter().any(|k| o.contains_key(*k)) => {
+            if let Some(k) = o.keys().find(|k| k.as_str() != "point") {
+                return Err(bad(cmd, format!("`up_to: {{point}}` takes only the point, not `{k}`")));
             }
-            Some(v) => Some(ExtendTo::Plane(plane_param(s, Some(v), cmd)?)),
-        };
+            let point = o.get("point").and_then(vec3).ok_or_else(|| bad(cmd, "`up_to.point` must be [x, y, z]"))?;
+            Some(ExtendTo::Point(Position(point)))
+        }
+        Some(v) => Some(ExtendTo::Plane(plane_param(s, Some(v), cmd)?)),
+    };
     if matches!(up_to, Some(ExtendTo::Body(_))) && !matches!(mode, ExtendMode::Natural | ExtendMode::Law) {
         return Err(bad(cmd, "only a natural or law extension goes up to a whole body (give a `point` on a face of it)"));
     }
@@ -7824,8 +7826,8 @@ mod tests {
     /// Up to a point (#34040), the issue's repro: the 20 x 20 sheet's edge x = 20 up to
     /// (27, 5, 0) leaves along +x, so it stops on the plane x = 27: 27 x 20 = 540, the same as up
     /// to `{origin: [27, 5, 0], normal: [1, 0, 0]}`. The point is saved and read back. A point
-    /// behind the edge (x = 15) and a point with a plane's key are refused, leaving the design as
-    /// it was.
+    /// behind the edge (x = 15) and a point with another key are refused, leaving the design as it
+    /// was. A plane that also holds a `point` is that plane still, as it was before points.
     #[test]
     fn extend_up_to_a_point() {
         let mut s = Session::default();
@@ -7833,7 +7835,7 @@ mod tests {
         let before = s.doc.features.len();
         for p in [
             json!({"body": "Sheet", "edges": [[20, 10, 0]], "up_to": {"point": [15, 5, 0]}}),
-            json!({"body": "Sheet", "edges": [[20, 10, 0]], "up_to": {"point": [27, 5, 0], "normal": [1, 0, 0]}}),
+            json!({"body": "Sheet", "edges": [[20, 10, 0]], "up_to": {"point": [27, 5, 0], "flip": true}}),
             json!({"body": "Sheet", "edges": [[20, 10, 0]], "up_to": {"point": "here"}}),
         ] {
             assert!(s.execute("surface.extend", &p).is_err(), "{p}");
@@ -7846,6 +7848,11 @@ mod tests {
         assert!(saved.contains("\"point\""), "the point is saved");
         let cold = Session::new(solidcraft_doc::Document::from_json(&saved).unwrap());
         assert!((area(&cold, "Sheet") - 540.0).abs() < 1e-9);
+        let mut s = Session::default();
+        sheet(&mut s, "XY", "Sheet", [0.0, 0.0], [20.0, 20.0]);
+        let plane = json!({"origin": [25, 0, 0], "normal": [1, 0, 0], "point": [27, 5, 0]});
+        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[20, 10, 0]], "up_to": plane}));
+        assert!((area(&s, "Sheet") - 500.0).abs() < 1e-9, "the plane x = 25: {}", area(&s, "Sheet"));
     }
 
     /// SolidCraft 0.69.0 saved `extend-up-to-a-plane-0.69.0.sc`: the 20 x 20 sheet's edge x = 20
@@ -7916,6 +7923,29 @@ mod tests {
         run(&mut s, "timeline.reorder", json!({"feature": "Round", "before": id, "allow_errors": true}));
         let error = s.model.result(id).unwrap().error.clone().unwrap_or_default().to_string();
         assert!(error.contains("the vertex of `Block` to extend up to") && error.contains("pick it again"), "{error}");
+    }
+
+    /// A corner of a one-face sheet has only that face to be named after, with a number for where
+    /// it lies among the four, so its name can pass to another corner as the sheet changes
+    /// (#34040). The wall `Wall` stands on the line from (27, 0) to (47, 0), `H` = 10 high; its
+    /// corner at (27, 0, 10) takes the sheet to x = 27, 540. `H` made 30, the wall is longest along
+    /// z and its corners are numbered anew: the extension fails and asks for a new pick, and does
+    /// not go to another corner (x = 47).
+    #[test]
+    fn extend_up_to_a_sheets_corner_never_takes_another() {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "H", "expression": "10", "unit": "mm"}));
+        sheet(&mut s, "XY", "Sheet", [0.0, 0.0], [20.0, 20.0]);
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Foot"}));
+        run(&mut s, "sketch.line", json!({"points": [[27, 0], [47, 0]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "Foot", "distance": "H", "body_name": "Wall"}));
+        let made = run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[20, 10, 0]], "up_to": {"body": "Wall", "vertex": [27, 0, 10]}}));
+        let id = made["feature"].as_u64().unwrap();
+        assert!((area(&s, "Sheet") - 540.0).abs() < 1e-9, "{}", area(&s, "Sheet"));
+        run(&mut s, "parameters.change", json!({"name": "H", "expression": "30"}));
+        let error = s.model.result(id).unwrap().error.clone().unwrap_or_default();
+        assert!(error.contains("the vertex of `Wall` to extend up to") && error.contains("pick it again"), "{error}");
     }
 
     /// The sheet and the target in parts of their own (#34040). A vertex or a point is given where
