@@ -167,6 +167,12 @@ function Get-Installed([int] $Context) {
   }
   return ,$found
 }
+# The same while msiexec is still working. An upgrade registers the new product, then removes the old
+# one, so a product Windows just listed can be gone before its name is read, and the read throws. That
+# only means "not finished": the wait loops ask again, and the checks after them use Get-Installed.
+function Get-InstalledSoFar([int] $Context) {
+  try { return ,(Get-Installed $Context) } catch { return ,@() }
+}
 function Get-PathEntries([string] $Scope, [string] $Dir) {
   $path = [Environment]::GetEnvironmentVariable('PATH', $Scope)
   return @(($path -split ';') | Where-Object { $_.TrimEnd('\') -ieq $Dir.TrimEnd('\') }).Count
@@ -396,7 +402,7 @@ if ($Ui) {
   Send '{ENTER}'
   Save-Window 'wizard-5-ready'
   Send '{ENTER}'
-  for ($i = 0; $i -lt 120 -and -not ((Test-Path "$UserDir\solidcraft.exe") -and (Get-Installed 2).Count); $i++) { Start-Sleep -Milliseconds 500 }
+  for ($i = 0; $i -lt 120 -and -not ((Test-Path "$UserDir\solidcraft.exe") -and (Get-InstalledSoFar 2).Count); $i++) { Start-Sleep -Milliseconds 500 }
   Save-Window 'wizard-6-finish'
   Send '{ENTER}'
   $p.WaitForExit(60000) | Out-Null
@@ -410,7 +416,7 @@ if ($Ui) {
   Send '{ENTER}'
   Save-Window 'wizard-8-upgrade-ready'
   Send '{ENTER}'
-  for ($i = 0; $i -lt 120 -and ((Get-Installed 2) -notcontains '99.0.2'); $i++) { Start-Sleep -Milliseconds 500 }
+  for ($i = 0; $i -lt 120 -and ((Get-InstalledSoFar 2) -notcontains '99.0.2'); $i++) { Start-Sleep -Milliseconds 500 }
   Save-Window 'wizard-9-upgrade-finish'
   Send '{ENTER}'
   $p.WaitForExit(60000) | Out-Null

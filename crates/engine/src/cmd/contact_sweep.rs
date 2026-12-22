@@ -139,6 +139,9 @@ pub(crate) struct ContactMesh {
 #[derive(Default)]
 pub(crate) struct ContactMeshes(HashMap<u64, ContactMesh>);
 
+/// Most members listed in a "too many bodies" refusal; any further ones are summarised.
+const MAX_COUNTED_MEMBERS: usize = 5;
+
 /// The callers of shared body setup give its refusals different command contexts and advice.
 #[derive(Clone, Copy)]
 enum BodySetup {
@@ -151,6 +154,30 @@ impl BodySetup {
         match self {
             Self::Sweep => limit(sweep),
             Self::Route => bad("route.check", route),
+        }
+    }
+
+    fn too_many_bodies(self, total: usize, mut counts: Vec<(String, usize)>) -> crate::EngineError {
+        let prefix = match self {
+            Self::Sweep => "too many bodies for a contact sweep",
+            Self::Route => "too many bodies for a route check",
+        };
+        counts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        let msg = if counts.is_empty() {
+            format!("{prefix}: {total}, at most {MAX_BODIES}")
+        } else {
+            let mut parts: Vec<String> = counts.iter().take(MAX_COUNTED_MEMBERS).map(|(name, n)| format!("{name}: {n}")).collect();
+            if counts.len() > MAX_COUNTED_MEMBERS {
+                parts.push(format!("... (+{} more)", counts.len() - MAX_COUNTED_MEMBERS));
+            }
+            format!("{prefix}: {total} ({}), at most {MAX_BODIES}", parts.join(", "))
+        };
+        match self {
+            Self::Sweep => limit(&msg),
+            Self::Route => bad(
+                "route.check",
+                format!("{msg}, everything under the parts listed counted: list the parts near the cable, not the assemblies holding them"),
+            ),
         }
     }
 
@@ -303,6 +330,14 @@ pub(super) enum MemberKey {
     RootBody(String),
 }
 
+/// One side of a pair to skip. An occurrence includes its descendants, while a body
+/// index identifies just one placement in this check, even for a repeated component.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Exclude {
+    Occurrence(u64),
+    Body(usize),
+}
+
 /// A member of a checked set: (key, display name).
 pub(super) type Member = (MemberKey, String);
 
@@ -436,8 +471,13 @@ fn bodies_under(s: &Session, members: &BTreeSet<u64>, step: &mut f64, setup: Bod
     // The budget counts only the placements walked: the members, everything under them and the
     // way down to them. Parts the design places elsewhere do not use it up (#27045).
     let toward = components_toward(&doc, members);
-    let mut bodies = Vec::new();
-    let mut meshes: HashMap<String, (Arc<Mesh>, f64, Outlines)> = HashMap::new();
+    let mut bodies_by_component: HashMap<u64, Vec<&solidcraft_doc::ModelBody>> = HashMap::new();
+    for body in &state.bodies {
+        bodies_by_component.entry(s.doc.model_body_component(body)).or_default().push(body);
+    }
+    let mut kept_placements: Vec<(u64, Vec<u64>)> = Vec::new();
+    let mut per_member: BTreeMap<u64, usize> = BTreeMap::new();
+    let mut total_bodies: usize = 0;
     let mut stack = vec![(0, Vec::<u64>::new())];
     let mut count = 0;
     while let Some((component, path)) = stack.pop() {
@@ -445,7 +485,8 @@ fn bodies_under(s: &Session, members: &BTreeSet<u64>, step: &mut f64, setup: Bod
         if count > MAX_PLACEMENTS || path.len() > 64 {
             return Err(setup.refused("assembly exceeds contact sweep placement budget", "assembly exceeds the route check placement budget"));
         }
-        let kept = path.iter().any(|id| *id != 0 && members.contains(id));
+        let owner = path.iter().copied().find(|id| *id != 0 && members.contains(id));
+        let kept = owner.is_some();
         for occurrence in doc.occurrences.iter().filter(|o| o.parent == component) {
             if !kept && !members.contains(&occurrence.id) && !toward.contains(&occurrence.component) {
                 continue;
@@ -457,20 +498,38 @@ fn bodies_under(s: &Session, members: &BTreeSet<u64>, step: &mut f64, setup: Bod
                 return Err(setup.refused("assembly exceeds contact sweep placement budget", "assembly exceeds the route check placement budget"));
             }
         }
-        if !kept && !(component == 0 && members.contains(&0)) {
-            continue;
+        let member = match owner {
+            Some(id) => id,
+            None if component == 0 && members.contains(&0) => 0,
+            None => continue,
+        };
+        let n = bodies_by_component.get(&component).map_or(0, Vec::len);
+        if n > 0 {
+            total_bodies = total_bodies.saturating_add(n);
+            *per_member.entry(member).or_insert(0) += n;
+            kept_placements.push((component, path));
         }
-        for body in state.bodies.iter().filter(|b| s.doc.model_body_component(b) == component) {
+    }
+    if total_bodies > MAX_BODIES {
+        let member_name = |id: u64| {
+            if id == 0 {
+                "root".to_string()
+            } else {
+                doc.occurrences.iter().find(|o| o.id == id).map_or_else(|| format!("#{id}"), |o| o.name.clone())
+            }
+        };
+        let counts: Vec<(String, usize)> = per_member.into_iter().map(|(id, n)| (member_name(id), n)).collect();
+        return Err(setup.too_many_bodies(total_bodies, counts));
+    }
+    let mut bodies = Vec::with_capacity(total_bodies);
+    let mut meshes: HashMap<String, (Arc<Mesh>, f64, Outlines)> = HashMap::new();
+    for (component, path) in kept_placements {
+        let Some(component_bodies) = bodies_by_component.get(&component) else {
+            continue;
+        };
+        for body in component_bodies {
             if body.body.is_mesh() {
                 return Err(setup.mesh_refused(&body.name));
-            }
-            if bodies.len() >= MAX_BODIES {
-                return Err(setup.refused(
-                    "too many bodies for a contact sweep",
-                    &format!(
-                        "the parts listed hold more than {MAX_BODIES} bodies, everything under them counted; a route check measures at most {MAX_BODIES}: list the parts near the cable, not the assemblies holding them"
-                    ),
-                ));
             }
             let (mesh, chord, outlines) = if let Some(cached) = meshes.get(&body.name) {
                 cached.clone()
@@ -657,14 +716,30 @@ impl ContactGeometry {
         self.pairs.retain(|(_, _, a, b)| keep(&a.0, &b.0));
     }
 
-    /// Leaves out the pairs of bodies one of `excluded` names: (occurrence, occurrence), each
-    /// side matching a body under that occurrence (0 for root bodies), either way round.
-    pub(super) fn exclude(&mut self, excluded: &[(u64, u64)]) {
+    /// The same placed names as inspection uses, limited to bodies in this check.
+    pub(super) fn body_indices(&self, s: &Session) -> HashMap<String, usize> {
+        let state = s.model.state();
+        let names = solidcraft_doc::WorldNames::new(&s.doc, &state);
+        self.bodies
+            .iter()
+            .enumerate()
+            .filter_map(|(i, b)| {
+                let component = s.doc.model_body_component(state.body(&b.name)?);
+                Some((names.name(&b.name, component, &b.path), i))
+            })
+            .collect()
+    }
+
+    /// Leaves out the pairs of bodies one of `excluded` names, either way round.
+    pub(super) fn exclude(&mut self, excluded: &[(Exclude, Exclude)]) {
         if excluded.is_empty() {
             return;
         }
         let bodies = &self.bodies;
-        let under = |i: usize, o: u64| bodies.get(i).is_some_and(|b| if o == 0 { b.path.is_empty() } else { b.path.contains(&o) });
+        let under = |i: usize, side: Exclude| match side {
+            Exclude::Body(index) => i == index,
+            Exclude::Occurrence(o) => bodies.get(i).is_some_and(|b| if o == 0 { b.path.is_empty() } else { b.path.contains(&o) }),
+        };
         self.pairs.retain(|(a, b, _, _)| !excluded.iter().any(|&(x, y)| (under(*a, x) && under(*b, y)) || (under(*a, y) && under(*b, x))));
     }
 
@@ -978,12 +1053,14 @@ impl ContactGeometry {
     }
 
     /// The least gap between the bodies of `pairs` where `frames` has them clear of each other: of flat
-    /// parts between the layers that were found overlapping, else their
+    /// parts between the layers that were found overlapping, where their outlines give it, else their
     /// exact distance ([`solidcraft_kernel::body_distance`]), less the meshes' chord tolerances
     /// where it could only be measured on the meshes, so the gap is never more than the bodies'.
     /// Between bodies that pass into each other it means nothing (a distance does not tell them
-    /// from touching ones): it is asked only of placements known to be clear.
-    pub(super) fn gap(&self, frames: &[Mat], pairs: &[Overlap]) -> Result<f64> {
+    /// from touching ones): it is asked only of placements known to be clear. With `levels_kept`, of
+    /// moves that keep the levels flat parts share ([`ContactGeometry::keeps_levels`]): a gap no move
+    /// of those comes nearer than, which another may ([`FlatPair::gap`]).
+    pub(super) fn gap(&self, frames: &[Mat], pairs: &[Overlap], levels_kept: bool) -> Result<f64> {
         let mut placed: Vec<Option<solidcraft_kernel::Body>> = vec![None; self.bodies.len()];
         let mut least = f64::INFINITY;
         for pair in pairs {
@@ -993,8 +1070,9 @@ impl ContactGeometry {
             };
             if let Some(met) = &pair.met
                 && let Some(flat) = self.flat_pair(pair.bodies, frames)
+                && let Some(gap) = flat.gap(met, levels_kept)
             {
-                least = least.min(flat.gap(met));
+                least = least.min(gap);
                 continue;
             }
             let (pa, pb) = (self.placed_body(a, frames, &mut placed)?, self.placed_body(b, frames, &mut placed)?);
@@ -1012,6 +1090,16 @@ impl ContactGeometry {
             least = least.min(gap.max(0.0));
         }
         Ok(least)
+    }
+
+    /// Whether the flat parts of `pairs` whose gap where `from` has them is taken between the levels
+    /// they share ([`FlatPair::is_narrowed`]) stand between the same levels where `to` has them
+    /// ([`FlatPair::keeps_levels`]).
+    fn keeps_levels(&self, from: &[Mat], to: &[Mat], pairs: &[Overlap]) -> bool {
+        pairs.iter().filter(|pair| pair.met.is_some()).all(|pair| match self.flat_pair(pair.bodies, from) {
+            Some(here) if here.is_narrowed() => self.flat_pair(pair.bodies, to).is_some_and(|there| here.keeps_levels(&there)),
+            _ => true,
+        })
     }
 
     /// The furthest a point of the bodies of `pairs` moves toward the other body of its pair
@@ -1402,11 +1490,12 @@ impl ContactGeometry {
         if hits.iter().all(Overlap::is_flat) { (1.5 * touch, 0.5 * touch) } else { (0.0, 1e-9 * self.scale()) }
     }
 
-    /// Whether `hits` are at rest at `frames`, as near their contact as closing in brings them: closing in
-    /// from there does not advance.
-    pub(super) fn at_rest(&self, frames: &[Mat], hits: &[Overlap]) -> Result<bool> {
+    /// Whether `hits` are at rest at `frames`, as near their contact as closing in toward `to` brings them:
+    /// closing in from there does not advance. The gap is taken as closing in takes it at its start.
+    pub(super) fn at_rest(&self, frames: &[Mat], to: &[Mat], hits: &[Overlap]) -> Result<bool> {
         let (stand_off, near) = self.rest_band(hits);
-        Ok(self.gap(frames, hits)? - stand_off <= near)
+        let kept = self.keeps_levels(frames, to, hits);
+        Ok(self.gap(frames, hits, kept)? - stand_off <= near)
     }
 
     /// The last placement from `at` toward `hi` at which `hits` are known clear, next to their contact.
@@ -1421,7 +1510,10 @@ impl ContactGeometry {
         let (stand_off, near) = self.rest_band(hits);
         while *advances > 0 {
             *advances -= 1;
-            let gap = self.gap(&at.frames, hits)? - stand_off;
+            // A gap taken between the levels flat parts share holds for moves that keep them, so for a
+            // step only where both its ends do (a drive can curve: `hi` keeping them does not tell).
+            let mut kept = self.keeps_levels(&at.frames, &hi.frames, hits);
+            let mut gap = self.gap(&at.frames, hits, kept)? - stand_off;
             if gap <= near {
                 break;
             }
@@ -1432,6 +1524,13 @@ impl ContactGeometry {
             let mut next = None;
             for _ in 0..64 {
                 let there = stand(at.t + step)?;
+                if kept && !self.keeps_levels(&at.frames, &there.frames, hits) {
+                    kept = false;
+                    gap = self.gap(&at.frames, hits, false)? - stand_off;
+                    if gap <= near {
+                        break;
+                    }
+                }
                 if self.pair_travel(&at.frames, &there.frames, hits)? < gap {
                     next = Some(there);
                     break;

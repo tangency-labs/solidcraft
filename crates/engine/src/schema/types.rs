@@ -1083,6 +1083,14 @@ keyword_param!(
     "What fills a corner where three rounded edges meet: rolling (the default), the rolling ball's sphere, or g2, a set-back patch meeting the rounds to the second order (type: constant, fit: exact only). Matching ignores case."
 );
 keyword_param!(
+    /// `solid.chamfer`'s `corner`.
+    ChamferCornerParam,
+    "corner",
+    &["mitre", "miter", "chamfer"],
+    "mitre or chamfer",
+    "How the chamfers close a corner where every edge meeting it is chamfered, such as a box corner with its three edges picked: mitre (the default; miter is an alias) runs the chamfer faces on until they meet in a point; chamfer cuts the corner itself off with a flat face through the points where the chamfers' edges cross (a triangle where three chamfers meet). Equal-distance chamfers only: not with `distance2` or `angle`. Matching ignores case."
+);
+keyword_param!(
     /// `solid.fillet`'s `overflow`.
     FilletOverflowParam,
     "overflow",
@@ -1532,7 +1540,8 @@ impl JsonSchema for ProfilesParam {
                             "type": "object",
                             "properties": {
                                 "type": {"enum": ["sided_curves"]},
-                                "loops": {"type": "array", "minItems": 1, "maxItems": 128, "items": {
+                                "loops": {"description": "At most 65,536 curve entries across all loops.",
+                                    "type": "array", "minItems": 1, "maxItems": solidcraft_doc::MAX_SIDED_PROFILES, "items": {
                                     "type": "array", "minItems": 1, "maxItems": 512, "items": {
                                         "type": "object",
                                         "properties": {"curve": {"type": "string"}, "side": {"enum": ["inside", "outside", "left", "right", "both"]}},

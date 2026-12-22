@@ -167,8 +167,7 @@ impl<H> State<H> {
         self.snapshot.as_ref()
     }
 
-    /// What Cancel puts back, to change: a value another window writes while this one is open
-    /// goes into it as well, so Cancel keeps that value and still reverts this window's own edits.
+    /// Update only settings committed outside the dialog, leaving pending edits cancellable.
     pub fn snapshot_mut(&mut self) -> Option<&mut H> {
         self.snapshot.as_mut()
     }
