@@ -1773,6 +1773,7 @@ fn bar_with_near_ring_foot() -> Body {
 /// T->P (clockwise ring arc). Integrating (y dz-z dy)/2 gives:
 /// [-5(b-a) + b(Tz-5)-h(Ty-b) + r^2(theta1-pi/2)
 ///  + R^2(theta0-theta1)]/2. Multiply by the ring's 12 mm length.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn near_ring_round_volumes(r: f64) -> (f64, f64, f64) {
     let pi = std::f64::consts::PI;
     let a = (25.0_f64 * 25.0 - 25.0).sqrt();
@@ -1793,6 +1794,7 @@ fn near_ring_round_volumes(r: f64) -> (f64, f64, f64) {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn near_ring_foot_and_bar_round_in_both_pick_orders() {
     all_fixes();
     let part = bar_with_near_ring_foot();
@@ -1822,6 +1824,7 @@ fn near_ring_foot_and_bar_round_in_both_pick_orders() {
 }
 
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn near_ring_foot_and_bar_round_alone_keep_their_volumes() {
     all_fixes();
     let part = bar_with_near_ring_foot();
@@ -1898,6 +1901,7 @@ fn plate_with_low_boss() -> Body {
 /// the top's: q = c + sqrt(3)*r. The section added is the triangle of (c, 0), (q, 0) and
 /// (q, r) less a 30 degree sector of the top's circle and a 60 degree one of the foot's, whose
 /// moments about their centres are r^3/6 and -r^3/6.
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn low_boss_round_volumes() -> (f64, f64, f64) {
     let pi = std::f64::consts::PI;
     let r = 1.0_f64;
@@ -1960,6 +1964,7 @@ fn a_low_boss_top_and_foot_keep_what_other_sizes_gave() {
 /// the floor's lies on it. The rim's centre is at c = 12 + r and the floor's at
 /// q = c - sqrt(3)*r, so each moment of [`low_boss_round_volumes`] changes side.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn a_shallow_pocket_rim_and_floor_round_together() {
     all_fixes();
     let part = built(|k| {
