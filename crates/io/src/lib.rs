@@ -3225,7 +3225,7 @@ pub fn read_design(bytes: &[u8]) -> Result<Document> {
     let s = std::str::from_utf8(bytes).map_err(|_| IoError::NotADesign("design file is not UTF-8 JSON".into()))?;
     // Only a file that isn't a design pays for asking whether it is a drawing.
     Document::from_json(s).map_err(|e| match file_kind(bytes) {
-        Ok(FileKind::Drawing) => IoError::Invalid("this file is a SolidCraft drawing, not a design: open it as a drawing".into()),
+        Ok(FileKind::Drawing) => IoError::Invalid(crate::design::DRAWING_NOT_A_DESIGN.into()),
         _ if !starts_as_json_object(s) => IoError::NotADesign(e.to_string()),
         _ => e.into(),
     })
