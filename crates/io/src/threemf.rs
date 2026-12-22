@@ -14,6 +14,10 @@
 //! objects have no name in the model names them in its settings (Bambu Studio's
 //! `Metadata/model_settings.config`), and those names are used. Packages are untrusted: sizes,
 //! entry counts, model parts, mesh sizes and component nesting are capped.
+//!
+//! Written into a slicer project ([`SlicerProject`], #34951): the design's objects with the print
+//! settings of a Bambu Studio or OrcaSlicer project, so the slicer opens the file as its own project
+//! with the printer, filament and process it was saved with.
 
 use solidcraft_geom::prelude::*;
 use std::collections::{BTreeMap, HashMap};
@@ -547,11 +551,32 @@ pub fn model_xml_parts(objects: &[MeshObject], parts: &[(String, Vec<usize>)], m
 /// fewer than two objects is not made: those objects are built on their own, as every object not
 /// in a part is.
 pub fn model_xml_parts_as(objects: &[MeshObject], parts: &[(String, Vec<usize>)], metadata: &[(&str, &str)], parts_as: PartsAs) -> String {
+    model_xml_built(objects, parts, metadata, parts_as, None).0
+}
+
+/// [`model_xml_parts_as`], written into `project` when one is given (#34951): the model names the
+/// project's slicer as its `Application`, with the project's 3MF version, so that slicer opens the
+/// file as its own project (Bambu Studio loads a file another program wrote as "geometry and colour
+/// only", #8695), and the build is moved onto the middle of the project's bed ([`onto_bed`]).
+/// Also returns each build item's object id and name, for the slicer's object list
+/// ([`model_settings`]).
+fn model_xml_built(
+    objects: &[MeshObject],
+    parts: &[(String, Vec<usize>)],
+    metadata: &[(&str, &str)],
+    parts_as: PartsAs,
+    project: Option<&SlicerProject>,
+) -> (String, Vec<(usize, String)>) {
     let mut x = String::new();
     x.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
     let ft = if objects.iter().any(MeshObject::tagged) { format!(" xmlns:ft=\"{FACE_TAGS_NS}\"") } else { String::new() };
-    let _ = writeln!(x, "<model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"{CORE_NS}\"{ft}>");
-    x.push_str(" <metadata name=\"Application\">SolidCraft</metadata>\n");
+    let version = project.and_then(|p| p.version.as_deref());
+    let slicer_ns = if version.is_some() { format!(" xmlns:BambuStudio=\"{SLICER_NS}\"") } else { String::new() };
+    let _ = writeln!(x, "<model unit=\"millimeter\" xml:lang=\"en-US\" xmlns=\"{CORE_NS}\"{ft}{slicer_ns}>");
+    let _ = writeln!(x, " <metadata name=\"Application\">{}</metadata>", esc(project.map_or("SolidCraft", |p| p.application.as_str())));
+    if let Some(version) = version {
+        let _ = writeln!(x, " <metadata name=\"BambuStudio:3mfVersion\">{}</metadata>", esc(version));
+    }
     for (name, text) in metadata {
         let _ = writeln!(x, " <metadata name=\"{}\">{}</metadata>", esc(name), esc(text));
     }
@@ -662,14 +687,36 @@ pub fn model_xml_parts_as(objects: &[MeshObject], parts: &[(String, Vec<usize>)]
         built.push(id);
     }
     x.push_str(" </resources>\n <build>\n");
-    for k in (0..objects.len()).filter(|&k| !in_part[k]) {
-        let _ = writeln!(x, "  <item objectid=\"{}\"/>", k + 2);
-    }
-    for id in built {
-        let _ = writeln!(x, "  <item objectid=\"{id}\"/>");
+    // Each build item's object id and name: the objects not in a part, then the parts.
+    let mut items: Vec<(usize, String)> =
+        (0..objects.len()).filter(|&k| !in_part[k]).map(|k| (k + 2, objects.get(k).map_or_else(String::new, |o| o.name.clone()))).collect();
+    items.extend(built.iter().zip(&kept_parts).map(|(id, (name, _))| (*id, name.to_string())));
+    // Written into a project, every item takes the one move onto its bed, so the objects keep their
+    // places to each other.
+    let moved = project
+        .and_then(|p| onto_bed(objects, p.bed_centre))
+        .map_or_else(String::new, |m| format!(" transform=\"1 0 0 0 1 0 0 0 1 {} {} {}\"", m.x, m.y, m.z));
+    for (id, _) in &items {
+        let _ = writeln!(x, "  <item objectid=\"{id}\"{moved}/>");
     }
     x.push_str(" </build>\n</model>\n");
-    x
+    (x, items)
+}
+
+/// The move that stands `objects` on a slicer's bed: their lowest point to z = 0, and the middle of
+/// their footprint to `centre` (the bed's middle) or, with none, where it is. `None` for objects
+/// with no point.
+fn onto_bed(objects: &[MeshObject], centre: Option<[f64; 2]>) -> Option<Vec3> {
+    let mut bounds = solidcraft_geom::Aabb3::EMPTY;
+    for p in objects.iter().flat_map(|o| o.positions.iter()) {
+        bounds.add(*p);
+    }
+    if bounds.is_empty() {
+        return None;
+    }
+    let middle = bounds.center();
+    let target = centre.map_or(middle, |[x, y]| Vec3::new(x, y, middle.z));
+    Some(target - middle + Vec3::new(0.0, 0.0, -bounds.min.z))
 }
 
 /// One object `id` named `name` whose mesh holds the triangles of `members` of `objects`
@@ -740,6 +787,38 @@ pub fn write_3mf_parts_as(
     if objects.is_empty() {
         return Err(IoError::Empty);
     }
+    package(&model_xml_parts_as(objects, parts, metadata, parts_as), thumbnail, &[])
+}
+
+/// [`write_3mf_parts_as`], written into the slicer project `project` (#34951): the design's
+/// objects with the project's print settings, so the slicer opens the file as its own project, with
+/// the printer, filament and process the project was saved with, and the objects on its bed. The
+/// slicer's object list names each object, all on plate 1 and extruder 1.
+///
+/// # Errors
+///
+/// [`IoError::Empty`] for no objects, and those of writing the package.
+pub fn write_3mf_into_project(
+    objects: &[MeshObject],
+    parts: &[(String, Vec<usize>)],
+    metadata: &[(&str, &str)],
+    thumbnail: Option<&[u8]>,
+    parts_as: PartsAs,
+    project: &SlicerProject,
+) -> Result<Vec<u8>> {
+    if objects.is_empty() {
+        return Err(IoError::Empty);
+    }
+    let (model, items) = model_xml_built(objects, parts, metadata, parts_as, Some(project));
+    let object_list = model_settings(&items);
+    let client = slice_info(&project.client);
+    let settings = [(PROJECT_SETTINGS, project.settings.as_slice()), (SLICER_SETTINGS, object_list.as_bytes()), (SLICE_INFO, client.as_bytes())];
+    package(&model, thumbnail, &settings)
+}
+
+/// The package of `model`, with `thumbnail` (a PNG) as its thumbnail and `settings`, a slicer
+/// project's `.config` parts (name, bytes), after the model.
+fn package(model: &str, thumbnail: Option<&[u8]>, settings: &[(&str, &[u8])]) -> Result<Vec<u8>> {
     let (png_type, thumbnail_rel) = match thumbnail {
         Some(_) => (
             " <Default Extension=\"png\" ContentType=\"image/png\"/>\n",
@@ -747,16 +826,18 @@ pub fn write_3mf_parts_as(
         ),
         None => ("", ""),
     };
+    // A slicer project's settings are JSON and XML in `.config` parts, which the slicers read by name.
+    let config_type = if settings.is_empty() { "" } else { " <Default Extension=\"config\" ContentType=\"application/octet-stream\"/>\n" };
     let content_types = format!(
-        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n <Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/>\n{png_type}</Types>\n"
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">\n <Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>\n <Default Extension=\"model\" ContentType=\"application/vnd.ms-package.3dmanufacturing-3dmodel+xml\"/>\n{png_type}{config_type}</Types>\n"
     );
     let rels = format!(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">\n <Relationship Target=\"/3D/3dmodel.model\" Id=\"rel0\" Type=\"{MODEL_REL}\"/>\n{thumbnail_rel}</Relationships>\n"
     );
-    let model = model_xml_parts_as(objects, parts, metadata, parts_as);
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
     let package = [("[Content_Types].xml", content_types.as_bytes()), ("_rels/.rels", rels.as_bytes()), ("3D/3dmodel.model", model.as_bytes())];
-    for (name, data) in package.into_iter().chain(thumbnail.map(|png| ("Metadata/thumbnail.png", png))) {
+    let parts = package.into_iter().chain(thumbnail.map(|png| ("Metadata/thumbnail.png", png))).chain(settings.iter().copied());
+    for (name, data) in parts {
         let opts = zip::write::SimpleFileOptions::default()
             .compression_method(zip::CompressionMethod::Deflated)
             .last_modified_time(zip::DateTime::default())
@@ -765,6 +846,192 @@ pub fn write_3mf_parts_as(
         zip.write_all(data).map_err(|e| IoError::Invalid(format!("3MF: {e}")))?;
     }
     zip.finish().map(|c| c.into_inner()).map_err(|e| IoError::Invalid(format!("3MF: {e}")))
+}
+
+// ---------------------------------------------------------------- slicer projects
+
+/// Where a Bambu Studio or OrcaSlicer project keeps its printer, filament and process settings
+/// (JSON).
+const PROJECT_SETTINGS: &str = "Metadata/project_settings.config";
+/// The project's slicer client header (and, once sliced, its plates' results).
+const SLICE_INFO: &str = "Metadata/slice_info.config";
+/// The namespace of Bambu Studio's model metadata, which OrcaSlicer writes too.
+const SLICER_NS: &str = "http://schemas.bambulab.com/package/2021";
+/// How much of a project's root model is read for its metadata, which comes before its objects.
+const MODEL_HEAD_BYTES: u64 = 1 << 20;
+/// The most client header items a project's slice info is read for.
+const MAX_CLIENT_ITEMS: usize = 64;
+
+/// A slicer's project 3MF (Bambu Studio, OrcaSlicer) whose print settings a 3MF export keeps
+/// (#34951): the printer, filament and process in `Metadata/project_settings.config`, the slicer
+/// that wrote it, and the middle of its printer's bed. [`write_3mf_into_project`] writes the
+/// design's objects with them.
+///
+/// Only those are taken. The project's own objects, its per-object settings (which name its
+/// objects), its sliced plates, thumbnails and model metadata (such as the designer's account) are
+/// left out, so nothing of the old model or its author goes into the file.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SlicerProject {
+    settings: Vec<u8>,
+    application: String,
+    version: Option<String>,
+    bed_centre: Option<[f64; 2]>,
+    client: Vec<(String, String)>,
+}
+
+impl SlicerProject {
+    /// Reads `bytes`, a project 3MF that Bambu Studio or OrcaSlicer saved.
+    ///
+    /// # Errors
+    ///
+    /// [`IoError::Invalid`] for a file that is not a 3MF package, one with no print settings (a
+    /// model that a slicer exported, or another program wrote) or settings that are not JSON, and
+    /// one whose model names no slicer.
+    pub fn read(bytes: &[u8]) -> Result<Self> {
+        if let Err(e) = crate::limits::check(crate::limits::Kind::Step, bytes.len() as u64) {
+            return bad(format!("the preset: {e}"));
+        }
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| IoError::Invalid(format!("3MF: the preset is not a 3MF package: {e}")))?;
+        if zip.len() > MAX_ENTRIES {
+            return bad(format!("the preset has {} zip entries", zip.len()));
+        }
+        let Some(settings) = read_part(&mut zip, PROJECT_SETTINGS)? else {
+            return bad(format!(
+                "the preset has no print settings ({PROJECT_SETTINGS}): open it in Bambu Studio or OrcaSlicer and save it as a project (File > Save Project), not as an exported model"
+            ));
+        };
+        let json: serde_json::Value = serde_json::from_slice(&settings)
+            .map_err(|e| IoError::Invalid(format!("3MF: the preset's {PROJECT_SETTINGS} is not a slicer's settings (JSON): {e}")))?;
+        let (application, version) = model_head(&mut zip)?;
+        let Some(application) = application else {
+            return bad(
+                "the preset's model names no slicer (it has no Application metadata): open it in Bambu Studio or OrcaSlicer and save it as a project",
+            );
+        };
+        let client = match read_part(&mut zip, SLICE_INFO)? {
+            Some(info) => client_header(&info),
+            None => Vec::new(),
+        };
+        Ok(Self { settings, application, version, bed_centre: bed_centre(&json), client })
+    }
+}
+
+/// The root model's `Application` and `BambuStudio:3mfVersion` metadata. Only the model's start is
+/// read: metadata comes before its objects, which a project may hold inline.
+fn model_head(zip: &mut zip::ZipArchive<Cursor<&[u8]>>) -> Result<(Option<String>, Option<String>)> {
+    let want = part_key("3D/3dmodel.model");
+    let Some(idx) = (0..zip.len()).find(|i| zip.name_for_index(*i).and_then(|n| n.ok()).is_some_and(|n| part_key(&n) == want)) else {
+        return Ok((None, None));
+    };
+    let part = zip.by_index(idx).map_err(|e| IoError::Invalid(format!("3MF: the preset's model: {e}")))?;
+    let mut rd = Reader::from_reader(std::io::BufReader::new(part.take(MODEL_HEAD_BYTES)));
+    let mut buf = Vec::new();
+    let (mut application, mut version) = (None, None);
+    // The metadata element being read: Application (true) or the 3MF version (false).
+    let mut open: Option<bool> = None;
+    loop {
+        match rd.read_event_into(&mut buf) {
+            Ok(Event::Start(e)) if e.local_name().as_ref() == b"metadata" => {
+                open = match attrs(&e).get("name").map(String::as_str) {
+                    Some("Application") => Some(true),
+                    Some("BambuStudio:3mfVersion") => Some(false),
+                    _ => None,
+                };
+            }
+            Ok(Event::Text(t)) => {
+                let text = String::from_utf8_lossy(&t).trim().to_string();
+                match open.take() {
+                    Some(true) if !text.is_empty() => application = Some(text),
+                    Some(false) if !text.is_empty() => version = Some(text),
+                    _ => {}
+                }
+            }
+            Ok(Event::End(_)) => open = None,
+            Ok(Event::Start(e) | Event::Empty(e)) if matches!(e.local_name().as_ref(), b"resources" | b"build") => break,
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    Ok((application, version))
+}
+
+/// The middle of the printer's bed, from the project's `printable_area` (its corners, such as
+/// `"0x0"`, `"256x0"`, `"256x256"`, `"0x256"`); `None` when it gives none.
+fn bed_centre(settings: &serde_json::Value) -> Option<[f64; 2]> {
+    let corners = settings.get("printable_area")?.as_array()?;
+    let mut bounds = solidcraft_geom::Aabb3::EMPTY;
+    for corner in corners {
+        let Some((x, y)) = corner.as_str().and_then(|c| c.split_once('x')) else {
+            continue;
+        };
+        if let (Ok(x), Ok(y)) = (x.trim().parse::<f64>(), y.trim().parse::<f64>()) {
+            bounds.add(Vec3::new(x, y, 0.0));
+        }
+    }
+    let middle = bounds.center();
+    (!bounds.is_empty()).then_some([middle.x, middle.y])
+}
+
+/// The project's slicer client header (`X-BBL-Client-Type`, `X-BBL-Client-Version`) from its
+/// `slice_info.config`; never its plates, which describe the project's own sliced objects.
+fn client_header(info: &[u8]) -> Vec<(String, String)> {
+    let mut rd = Reader::from_reader(info);
+    let mut buf = Vec::new();
+    let mut items = Vec::new();
+    loop {
+        match rd.read_event_into(&mut buf) {
+            Ok(Event::Start(e) | Event::Empty(e)) if e.local_name().as_ref() == b"header_item" => {
+                let a = attrs(&e);
+                if let (Some(k), Some(v)) = (a.get("key"), a.get("value")) {
+                    items.push((k.clone(), v.clone()));
+                }
+                if items.len() >= MAX_CLIENT_ITEMS {
+                    break;
+                }
+            }
+            Ok(Event::Start(e)) if e.local_name().as_ref() == b"plate" => break,
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+    items
+}
+
+/// The file's `slice_info.config`: the project's client header alone. OrcaSlicer opens a Bambu
+/// project without one as an empty plate.
+fn slice_info(client: &[(String, String)]) -> String {
+    let mut x = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<config>\n  <header>\n");
+    for (k, v) in client {
+        let _ = writeln!(x, "    <header_item key=\"{}\" value=\"{}\"/>", esc(k), esc(v));
+    }
+    x.push_str("  </header>\n</config>\n");
+    x
+}
+
+/// The slicer's object list (`model_settings.config`) for the build `items` (object id, name):
+/// each object by its name on extruder 1, every one an instance on plate 1. Without it OrcaSlicer
+/// opens a Bambu project as an empty plate.
+fn model_settings(items: &[(usize, String)]) -> String {
+    let mut x = String::from("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<config>\n");
+    for (id, name) in items {
+        let _ = writeln!(
+            x,
+            "  <object id=\"{id}\">\n    <metadata key=\"name\" value=\"{}\"/>\n    <metadata key=\"extruder\" value=\"1\"/>\n  </object>",
+            esc(name)
+        );
+    }
+    x.push_str("  <plate>\n    <metadata key=\"plater_id\" value=\"1\"/>\n    <metadata key=\"plater_name\" value=\"\"/>\n    <metadata key=\"locked\" value=\"false\"/>\n");
+    for (n, (id, _)) in items.iter().enumerate() {
+        let _ = writeln!(
+            x,
+            "    <model_instance>\n      <metadata key=\"object_id\" value=\"{id}\"/>\n      <metadata key=\"instance_id\" value=\"0\"/>\n      <metadata key=\"identify_id\" value=\"{}\"/>\n    </model_instance>",
+            n + 1
+        );
+    }
+    x.push_str("  </plate>\n</config>\n");
+    x
 }
 
 // ---------------------------------------------------------------- reading
@@ -2877,5 +3144,135 @@ pub(crate) mod tests {
         let (far_verts, far_tris, _, _) = weld_tagged_lines(&far_pos, &[[0, 1, 2], [4, 5, 6]], &[1, 2], 1e-11, &[]);
         assert_eq!(far_verts.len(), 7, "distant distinct vertices must not merge at eps=1e-11");
         assert_eq!(far_tris.len(), 2);
+    }
+
+    /// A Bambu Studio project to write into (#34951), with `printable_area` (JSON) in its print
+    /// settings when given. Besides the settings it holds what must not reach a file written into
+    /// it: a model of its own (an object "OldLid", the designer's account), a sliced plate in its
+    /// slice info, its object list, a plate thumbnail and per-object layer heights.
+    fn slicer_project(printable_area: Option<&str>) -> Vec<u8> {
+        let settings = match printable_area {
+            Some(area) => format!(r#"{{"printable_area": {area}, "layer_height": "0.12", "filament_type": ["PETG"]}}"#),
+            None => r#"{"layer_height": "0.12"}"#.to_string(),
+        };
+        let model = r#"<?xml version="1.0" encoding="UTF-8"?>
+<model unit="millimeter" xml:lang="en-US" xmlns="http://schemas.microsoft.com/3dmanufacturing/core/2015/02" xmlns:BambuStudio="http://schemas.bambulab.com/package/2021">
+ <metadata name="Application">BambuStudio-02.00.02.57</metadata>
+ <metadata name="BambuStudio:3mfVersion">1</metadata>
+ <metadata name="DesignerUserId">4242</metadata>
+ <resources>
+  <object id="1" type="model" name="OldLid"><mesh><vertices><vertex x="0" y="0" z="0"/><vertex x="1" y="0" z="0"/><vertex x="0" y="1" z="0"/></vertices><triangles><triangle v1="0" v2="1" v3="2"/></triangles></mesh></object>
+ </resources>
+ <build><item objectid="1"/></build>
+</model>
+"#;
+        let info = r#"<?xml version="1.0" encoding="UTF-8"?>
+<config>
+  <header>
+    <header_item key="X-BBL-Client-Type" value="slicer"/>
+    <header_item key="X-BBL-Client-Version" value="02.00.02.57"/>
+  </header>
+  <plate>
+    <metadata key="index" value="1"/>
+    <object identify_id="77" name="OldLid" skipped="false"/>
+  </plate>
+</config>
+"#;
+        let old_list: &[u8] = br#"<config><object id="1"><metadata key="name" value="OldLid"/></object></config>"#;
+        let parts: [(&str, &[u8]); 6] = [
+            ("3D/3dmodel.model", model.as_bytes()),
+            ("Metadata/project_settings.config", settings.as_bytes()),
+            ("Metadata/slice_info.config", info.as_bytes()),
+            ("Metadata/model_settings.config", old_list),
+            ("Metadata/plate_1.png", b"\x89PNG old plate"),
+            ("Metadata/layer_heights_profile.txt", b"object_id=1|0.2"),
+        ];
+        let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
+        for (name, data) in parts {
+            zip.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+            zip.write_all(data).unwrap();
+        }
+        zip.finish().unwrap().into_inner()
+    }
+
+    /// Part `name` of the package `bytes` as text, if it has one.
+    fn part_text(bytes: &[u8], name: &str) -> Option<String> {
+        let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
+        read_part(&mut zip, name).unwrap().map(|b| String::from_utf8(b).unwrap())
+    }
+
+    /// `o` moved by `by`.
+    fn shifted(o: MeshObject, by: Vec3) -> MeshObject {
+        MeshObject { positions: o.positions.iter().map(|p| *p + by).collect(), ..o }
+    }
+
+    /// #34951: a 3MF written into a slicer project carries the project's print settings byte for
+    /// byte and names the project's slicer, so Bambu Studio and OrcaSlicer open it as their own
+    /// project, and nothing else of the project: not its objects, sliced plate, thumbnails,
+    /// per-object settings or the designer's account. The slicer's list names each object once
+    /// (a component of two bodies is one), all on plate 1, and the objects stand together on the
+    /// middle of the 256 mm bed, keeping their places to each other.
+    #[test]
+    fn a_file_written_into_a_slicer_project_keeps_only_its_print_settings() {
+        let preset = slicer_project(Some(r#"["0x0", "256x0", "256x256", "0x256"]"#));
+        let project = SlicerProject::read(&preset).unwrap();
+        let objects = [
+            shifted(tetra("Base"), Vec3::new(-50.0, 20.0, 5.0)),
+            shifted(tetra("Cap"), Vec3::new(-50.0, 20.0, 15.0)),
+            shifted(tetra("Pin"), Vec3::new(-20.0, 20.0, 5.0)),
+        ];
+        let parts = [("Box:1".to_string(), vec![0, 1])];
+        let bytes = write_3mf_into_project(&objects, &parts, &[("Title", "Box")], None, PartsAs::OneMesh, &project).unwrap();
+
+        let settings = part_text(&preset, "Metadata/project_settings.config").unwrap();
+        assert_eq!(part_text(&bytes, "Metadata/project_settings.config").as_deref(), Some(settings.as_str()));
+        let model = part_text(&bytes, "3D/3dmodel.model").unwrap();
+        assert!(model.contains(r#"<metadata name="Application">BambuStudio-02.00.02.57</metadata>"#), "{model}");
+        assert!(model.contains(r#"<metadata name="BambuStudio:3mfVersion">1</metadata>"#), "{model}");
+        assert!(model.contains(r#"<metadata name="Title">Box</metadata>"#), "{model}");
+        assert!(!model.contains("DesignerUserId") && !model.contains("OldLid"), "{model}");
+        for gone in ["Metadata/plate_1.png", "Metadata/layer_heights_profile.txt"] {
+            assert_eq!(part_text(&bytes, gone), None, "{gone}");
+        }
+        let info = part_text(&bytes, "Metadata/slice_info.config").unwrap();
+        assert!(info.contains(r#"key="X-BBL-Client-Version" value="02.00.02.57""#), "{info}");
+        assert!(!info.contains("plate") && !info.contains("OldLid"), "{info}");
+        let list = part_text(&bytes, "Metadata/model_settings.config").unwrap();
+        assert_eq!(list.matches("<object id=").count(), 2, "{list}");
+        assert_eq!(list.matches("<model_instance>").count(), 2, "{list}");
+        assert!(list.contains(r#"value="Pin""#) && list.contains(r#"value="Box:1""#) && !list.contains("OldLid"), "{list}");
+
+        let (read, _) = read_3mf(&bytes).unwrap();
+        let mut names: Vec<&str> = read.iter().map(|o| o.name.as_str()).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["Box:1", "Pin"]);
+        let mut bounds = solidcraft_geom::Aabb3::EMPTY;
+        for p in read.iter().flat_map(|o| o.positions.iter()) {
+            bounds.add(*p);
+        }
+        let centre = bounds.center();
+        assert!((centre.x - 128.0).abs() < 1e-4 && (centre.y - 128.0).abs() < 1e-4 && bounds.min.z.abs() < 1e-4, "{bounds:?}");
+        let min_x = |name: &str| read.iter().filter(|o| o.name == name).flat_map(|o| o.positions.iter()).map(|p| p.x).fold(f64::INFINITY, f64::min);
+        assert!((min_x("Pin") - min_x("Box:1") - 30.0).abs() < 1e-4, "the pin keeps its 30 mm from the box");
+    }
+
+    /// #34951: a 3MF with no print settings (a model a slicer exported, or one another program
+    /// wrote) is refused as a preset, saying how to save one; and a project whose settings give no
+    /// bed only stands the objects on it, where they are across it.
+    #[test]
+    fn a_preset_needs_print_settings_and_a_bed_only_moves_what_it_gives() {
+        let plain = write_3mf(&[tetra("Cube")]).unwrap();
+        let err = SlicerProject::read(&plain).unwrap_err().to_string();
+        assert!(err.contains("no print settings") && err.contains("File > Save Project"), "{err}");
+
+        let project = SlicerProject::read(&slicer_project(None)).unwrap();
+        let raised = shifted(tetra("Cube"), Vec3::new(7.0, -3.0, 12.0));
+        let bytes = write_3mf_into_project(&[raised], &[], &[], None, PartsAs::Components, &project).unwrap();
+        let (read, _) = read_3mf(&bytes).unwrap();
+        let mut bounds = solidcraft_geom::Aabb3::EMPTY;
+        for p in read.iter().flat_map(|o| o.positions.iter()) {
+            bounds.add(*p);
+        }
+        assert!((bounds.min.x - 7.0).abs() < 1e-4 && (bounds.min.y + 3.0).abs() < 1e-4 && bounds.min.z.abs() < 1e-4, "{bounds:?}");
     }
 }

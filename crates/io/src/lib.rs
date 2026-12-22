@@ -315,6 +315,7 @@ pub use sdf::sdf_robot;
 pub use threemf::MAX_3MF_BYTES;
 pub use threemf::MeshObject;
 pub use threemf::PartsAs;
+pub use threemf::SlicerProject;
 pub use threemf::model_xml;
 pub use threemf::model_xml_parts;
 pub use threemf::model_xml_parts_as;
@@ -322,6 +323,7 @@ pub use threemf::model_xml_with;
 pub use threemf::read_3mf;
 pub use threemf::weld;
 pub use threemf::write_3mf;
+pub use threemf::write_3mf_into_project;
 pub use threemf::write_3mf_parts;
 pub use threemf::write_3mf_parts_as;
 pub use threemf::write_3mf_with;
@@ -2737,14 +2739,31 @@ pub fn export_with_parts_noted(
     export_with_parts_as_noted(state, bodies, parts, PartsAs::Components, format, name, meta, quality, thumbnail)
 }
 
-/// [`export_with_parts_noted`], with a 3MF's parts written as `parts_as` says
-/// ([`model_xml_parts_as`]): [`PartsAs::OneMesh`] for a file a slicer is sent (#28199).
+/// How a 3MF export is written: its parts ([`PartsAs`]), and the slicer project whose print
+/// settings it keeps, if any (#34951, [`write_3mf_into_project`]). A [`PartsAs`] alone is a file
+/// of no project.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ThreeMfLayout<'a> {
+    pub parts_as: PartsAs,
+    pub project: Option<&'a SlicerProject>,
+}
+
+impl From<PartsAs> for ThreeMfLayout<'_> {
+    fn from(parts_as: PartsAs) -> Self {
+        Self { parts_as, project: None }
+    }
+}
+
+/// [`export_with_parts_noted`], with a 3MF written as `layout` says: its parts as
+/// [`model_xml_parts_as`] does ([`PartsAs::OneMesh`] for a file a slicer is sent, #28199), and
+/// into a slicer project when it names one. A project is for 3MF only; with another format it is
+/// refused.
 #[allow(clippy::too_many_arguments)]
-pub fn export_with_parts_as_noted(
+pub fn export_with_parts_as_noted<'a>(
     state: &ModelState,
     bodies: &[String],
     parts: &[(String, Vec<String>)],
-    parts_as: PartsAs,
+    layout: impl Into<ThreeMfLayout<'a>>,
     format: Format,
     name: &str,
     meta: &Metadata,
@@ -2752,6 +2771,10 @@ pub fn export_with_parts_as_noted(
     thumbnail: Option<&[u8]>,
 ) -> Result<(Vec<u8>, Vec<String>)> {
     let quality = quality.into();
+    let ThreeMfLayout { parts_as, project } = layout.into();
+    if project.is_some() && !matches!(format, Format::ThreeMf | Format::ThreeMfTagged) {
+        return Err(IoError::Invalid(format!("a slicer project's print settings go into a 3MF only, not {format:?}")));
+    }
     // STEP and IGES write exact geometry, not a mesh: a compact flat-face mesh or a chord-only
     // curved one is refused there, not dropped without a word (#24520, #25950). Every other
     // format either writes it or is refused below.
@@ -2817,7 +2840,11 @@ pub fn export_with_parts_as_noted(
             let (kept_bodies, objs): (Vec<_>, Vec<_>) = items.into_iter().unzip();
             let index = |n: &String| kept_bodies.iter().position(|b| &b.name == n);
             let parts: Vec<(String, Vec<usize>)> = parts.iter().map(|(p, names)| (p.clone(), names.iter().filter_map(index).collect())).collect();
-            let bytes = write_3mf_parts_as(&objs, &parts, &threemf_metadata(meta), thumbnail, parts_as)?;
+            let meta = threemf_metadata(meta);
+            let bytes = match project {
+                Some(project) => write_3mf_into_project(&objs, &parts, &meta, thumbnail, parts_as, project)?,
+                None => write_3mf_parts_as(&objs, &parts, &meta, thumbnail, parts_as)?,
+            };
             (bytes, notes)
         }
         Format::Design => return Err(IoError::Format("sc (save the document instead)".into())),
