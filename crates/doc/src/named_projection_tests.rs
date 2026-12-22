@@ -120,7 +120,7 @@ fn projecting_a_fit_spline_keeps_edited_tangent_handles_on_parallel_and_tilted_p
             .unwrap();
         sketch.add_spline_handles(curve).unwrap();
         let CurveKind::Spline { handles, .. } = &sketch.curves[curve].kind else { panic!("not a spline") };
-        let handle = handles[1];
+        let handle = handles[1][0];
         sketch.points[handle].pos += Vec2::new(3., -2.);
         for reversed in [false, true] {
             let mut source = sketch.clone();
@@ -130,8 +130,8 @@ fn projecting_a_fit_spline_keeps_edited_tangent_handles_on_parallel_and_tilted_p
             let report = solidcraft_sketch::solve(&mut source);
             let CurveKind::Spline { pts, handles, .. } = &source.curves[curve].kind else { panic!("not a spline") };
             let points: Vec<_> = pts.iter().map(|p| source.point(*p).unwrap()).collect();
-            let handles: Vec<_> = handles.iter().map(|p| source.point(*p).unwrap()).collect();
-            let expected = solidcraft_sketch::fit_beziers_with_handles(&points, &handles, periodic).unwrap();
+            let tangents: Vec<_> = handles.iter().map(|row| source.point(row[0]).unwrap()).collect();
+            let expected = solidcraft_sketch::fit_beziers_with_handles(&points, &tangents, periodic).unwrap();
             let mut state = ModelState::default();
             state.sketches.push(Arc::new(crate::eval::SolvedSketch {
                 feature: 1,

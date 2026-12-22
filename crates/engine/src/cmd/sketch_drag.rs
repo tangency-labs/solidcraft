@@ -148,6 +148,7 @@ pub(super) fn drag_entity(
     sk: &mut Sketch,
     e: Ent,
     with: &[Ent],
+    fixed: &[usize],
     from: Vec2,
     to: Vec2,
     live: bool,
@@ -168,21 +169,48 @@ pub(super) fn drag_entity(
     }) {
         return (Dragged::default(), Left::Solved);
     }
-    let Some((path, hold, n, short)) = prepare(sk, e, with, from, to) else {
+    let Some((mut path, hold, n, short)) = prepare(sk, e, with, fixed, from, to) else {
         return (Dragged::default(), Left::Unsolved);
     };
+    let moved_fit_points: Vec<usize> = path.points().collect();
+    // A fit-point drag carries its editable derivative handles with it. They follow the cursor
+    // as part of the path, but remain free in the solve so their own constraints can adjust them
+    // without preventing the fit point from moving. This also keeps natural handles from being
+    // recomputed at a new angle and turned handles from staying behind. Dragging a handle directly
+    // (including with Alt in the UI) still plans only that handle.
+    if let Ent::Point(q) = e
+        && let Path::Slide { pts, .. } = &mut path
+    {
+        let locked = sk.locked_points();
+        for curve in &sk.curves {
+            let CurveKind::Spline { pts: fit_points, control: false, handles, .. } = &curve.kind else { continue };
+            for (fit_point, row) in fit_points.iter().zip(handles) {
+                if *fit_point != q {
+                    continue;
+                }
+                for &handle in row {
+                    if locked.get(handle).copied().unwrap_or(true) || pts.iter().any(|(point, _)| *point == handle) {
+                        continue;
+                    }
+                    if let Some(at) = sk.point(handle) {
+                        pts.push((handle, at));
+                    }
+                }
+            }
+        }
+    }
     // Splines whose tangent handles nobody turned stay the natural curve through their moved fit
     // points: their handles follow each step. Dragging a handle itself turns it.
     let natural: Vec<usize> = {
         let moved: Vec<usize> = path.points().collect();
         sk.natural_handle_splines()
             .into_iter()
-            .filter(|&c| !matches!(sk.curves.get(c).map(|x| &x.kind), Some(CurveKind::Spline { handles, .. }) if handles.iter().any(|h| moved.contains(h))))
+            .filter(|&c| !matches!(sk.curves.get(c).map(|x| &x.kind), Some(CurveKind::Spline { handles, .. }) if handles.iter().flatten().any(|h| moved.contains(h))))
             .collect()
     };
-    // A turned spline's fit point carries its own tangent handle: both arms of its guide keep
-    // their direction and length, so the curve keeps its shape round the point.
-    let carried = sk.carried_spline_handles(path.points(), &natural);
+    // A fit point carries its derivative handles, including after constraints correct its requested
+    // position. Locked handles remain fixed; solver constraints may still adjust carried handles.
+    let carried = sk.carried_spline_handles(moved_fit_points, &natural);
     // A point dragged alone that ends tangent lines: each step first tries with their other ends
     // held too, and only when that can't be solved lets them move. Unheld, the solver spread its
     // correction over every free point, so the line's far end moved (towards the dragged one)
@@ -208,7 +236,7 @@ pub(super) fn drag_entity(
     // Whether the sketch follows step `t` (with the tangent lines' far ends held, else free).
     let held = |sk: &mut Sketch, last: &Geometry, t: f64, budget: &mut Budget| {
         path.apply(sk, t);
-        sk.renew_natural_handles(&natural);
+        sk.renew_natural_handles_with_fixed(&natural, fixed);
         sk.carry_spline_handles(&carried);
         let kept = keep.as_ref().is_some_and(|keep| {
             let ok = counted_solve(sk, keep, Some(&last.pos), Analysis::StatusOnly, Some(&mut *budget)).ok()
@@ -217,7 +245,7 @@ pub(super) fn drag_entity(
             if !ok {
                 last.restore(sk);
                 path.apply(sk, t);
-                sk.renew_natural_handles(&natural);
+                sk.renew_natural_handles_with_fixed(&natural, fixed);
                 sk.carry_spline_handles(&carried);
             }
             ok
@@ -410,8 +438,8 @@ pub(super) fn drag_entity(
                 && solidcraft_sketch::fillets_kept(before, after)
         };
         let followed = match (e, line_grab) {
-            (Ent::Point(q), _) => solidcraft_sketch::move_point_towards(sk, q, to, max_step, frame.as_mut(), valid),
-            (_, Some(g)) => solidcraft_sketch::move_line_towards(sk, g.curve, g.local, to, max_step, frame.as_mut(), valid),
+            (Ent::Point(q), _) => solidcraft_sketch::move_point_towards_with_fixed(sk, q, to, max_step, fixed, frame.as_mut(), valid),
+            (_, Some(g)) => solidcraft_sketch::move_line_towards(sk, g.curve, g.local, to, max_step, fixed, frame.as_mut(), valid),
             _ => false,
         };
         #[cfg(test)]
@@ -751,7 +779,7 @@ impl Geometry {
 /// `drag_entity` runs, for tests.
 #[cfg(test)]
 pub(super) fn drag_steps(sk: &Sketch, e: Ent, from: Vec2, to: Vec2) -> usize {
-    prepare(sk, e, &[], from, to).map_or(0, |(_, _, n, _)| n)
+    prepare(sk, e, &[], &[], from, to).map_or(0, |(_, _, n, _)| n)
 }
 
 /// A drag's path, what its solves hold and its number of steps (and of short steps, see
@@ -788,11 +816,14 @@ fn keep_line_ends(sk: &Sketch, e: Ent, with: &[Ent], hold: &Hold) -> Option<Hold
     (keep.points.len() > hold.points.len()).then_some(keep)
 }
 
-fn prepare(sk: &Sketch, e: Ent, with: &[Ent], from: Vec2, to: Vec2) -> Option<(Path, Hold, usize, usize)> {
+fn prepare(sk: &Sketch, e: Ent, with: &[Ent], fixed: &[usize], from: Vec2, to: Vec2) -> Option<(Path, Hold, usize, usize)> {
     if !(from.is_finite() && to.is_finite()) {
         return None;
     }
-    let (path, hold) = if with.is_empty() { plan(sk, e, from, to)? } else { plan_group(sk, e, with, to - from)? };
+    let (path, mut hold) = if with.is_empty() { plan(sk, e, from, to)? } else { plan_group(sk, e, with, to - from)? };
+    hold.points.extend_from_slice(fixed);
+    hold.points.sort_unstable();
+    hold.points.dedup();
     let n = step_count(sk, &hold, path.length(), STEP_FRACTION);
     let short = step_count(sk, &hold, path.length(), SHORT_STEP_FRACTION);
     Some((path, hold, n, short))

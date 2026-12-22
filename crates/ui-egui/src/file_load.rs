@@ -5879,9 +5879,15 @@ M30
         let dir = std::env::temp_dir().join(format!("solidcraft-staged-work-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("staged.sc").to_string_lossy().into_owned();
-        let step = solidcraft_kernel::STEP_CYLINDER_SEAM_PATH;
+        // UI tests share the kernel's recent-import cache. Keep this fixture's text distinct so
+        // another test cannot prepopulate the import this test needs to read.
+        let step = dir.join("cylinder-seam.step");
+        let source = std::fs::read_to_string(solidcraft_kernel::STEP_CYLINDER_SEAM_PATH).unwrap();
+        let unique = source.replacen("END-ISO-10303-21;", "/* staged design progress cache isolation */\nEND-ISO-10303-21;", 1);
+        assert_ne!(unique, source, "the fixture's STEP terminator is present");
+        std::fs::write(&step, unique).unwrap();
         let mut part = solidcraft_engine_app::session();
-        part.execute("file.insert_step", &serde_json::json!({"path": step})).unwrap();
+        part.execute("file.insert_step", &serde_json::json!({"path": step.to_string_lossy()})).unwrap();
         part.execute("component.activate", &serde_json::json!({"component": "root"})).unwrap();
         part.execute("solid.box", &serde_json::json!({"length": 5, "width": 5, "height": 5, "corner": [40, 0, 0]})).unwrap();
         part.execute("file.save", &serde_json::json!({"path": path, "cache": false})).unwrap();

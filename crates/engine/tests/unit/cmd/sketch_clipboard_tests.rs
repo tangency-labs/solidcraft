@@ -740,7 +740,7 @@ fn assert_owned_spline_guides(sk: &Sketch, spline: &str, control: bool) {
     for (i, guide) in guides.iter().enumerate() {
         assert!(guide.construction);
         let CurveKind::Line { a, b } = guide.kind else { panic!("expected a guide line") };
-        let endpoints = if control { [pts[i], pts[i + 1]] } else { [pts[i], handles[i]] };
+        let endpoints = if control { [pts[i], pts[i + 1]] } else { [pts[i], handles[i][0]] };
         assert!([a, b] == endpoints || [b, a] == endpoints);
     }
 }
@@ -787,7 +787,7 @@ fn partial_guide_selection_copies_all_guides_and_repeated_pastes_are_independent
             .iter()
             .map(|owner| {
                 let CurveKind::Spline { pts, handles, .. } = &sk.curves[sk.curve_index(owner).unwrap()].kind else { panic!("expected a spline") };
-                pts.iter().chain(handles).copied().collect()
+                pts.iter().chain(handles.iter().flatten()).copied().collect()
             })
             .collect();
         for i in 0..points.len() {
@@ -835,7 +835,7 @@ fn replace_spline_remaps_guide_owners_with_and_without_keep_ids() {
                     panic!("expected a spline")
                 };
                 let CurveKind::Spline { pts, handles, .. } = &owner.kind else { panic!("expected a spline") };
-                for (a, b) in original_pts.iter().chain(original_handles).zip(pts.iter().chain(handles)) {
+                for (a, b) in original_pts.iter().chain(original_handles.iter().flatten()).zip(pts.iter().chain(handles.iter().flatten())) {
                     assert_eq!(original.points[*a].id, sk.points[*b].id);
                 }
             }

@@ -1988,7 +1988,7 @@
   "cmd.sketch_spline_control_point_5": "Spline por pontos de controle (grau 5)",
   "cmd.sketch_spline_fit_point": "Spline por pontos de ajuste",
   "cmd.sketch_spline_handles": "Adicionar Alças de Tangência",
-  "cmd.sketch_spline_insert_point": "Adicionar ponto da spline",
+  "cmd.sketch_spline_insert_point": "Inserir ponto de ajuste",
   "cmd.sketch_spline_remove_point": "Remover ponto da spline",
   "cmd.sketch_spline_reset_handles": "Redefinir Alças de Tangência",
   "cmd.sketch_spline_reverse": "Inverter direção do spline",

@@ -69,6 +69,69 @@ pub enum GroundShadowStyle {
 pub const UNITS: &[&str] = &["mm", "cm", "m", "in", "ft"];
 pub const OPENSCAD_NAV: &str = "openscad";
 pub const TOUCHPAD_NAV: &str = "touchpad";
+
+/// The non-conflicting modifier chord for spline editing gestures, selected in one place so a
+/// future menu can replace this navigation-preset rule without changing each gesture separately.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SplineGestureModifier {
+    Alt,
+    Ctrl,
+}
+
+impl SplineGestureModifier {
+    pub(crate) fn is_held(self, modifiers: Modifiers) -> bool {
+        match self {
+            Self::Alt => modifiers.alt && !modifiers.shift && !modifiers.ctrl && !modifiers.command && !modifiers.mac_cmd,
+            // On Windows and Linux, `command` aliases Ctrl. `mac_cmd` is a separate physical key.
+            Self::Ctrl => modifiers.ctrl && !modifiers.shift && !modifiers.alt && !modifiers.mac_cmd,
+        }
+    }
+}
+
+pub(crate) fn spline_gesture_modifier(prefs: &Prefs) -> SplineGestureModifier {
+    if prefs.nav == "maya" { SplineGestureModifier::Ctrl } else { SplineGestureModifier::Alt }
+}
+
+#[cfg(test)]
+mod spline_gesture_modifier_tests {
+    use super::{Prefs, SplineGestureModifier, spline_gesture_modifier};
+    use egui::Modifiers;
+
+    #[test]
+    fn maya_uses_ctrl_for_spline_gestures_and_leaves_alt_for_orbit() {
+        let prefs = Prefs { nav: "maya".into(), ..Prefs::default() };
+        let modifier = spline_gesture_modifier(&prefs);
+        assert_eq!(modifier, SplineGestureModifier::Ctrl);
+        assert!(modifier.is_held(Modifiers::CTRL));
+        assert!(!modifier.is_held(Modifiers::ALT));
+    }
+
+    #[test]
+    fn other_navigation_presets_keep_alt_for_spline_gestures() {
+        let prefs = Prefs::default();
+        let modifier = spline_gesture_modifier(&prefs);
+        assert_eq!(modifier, SplineGestureModifier::Alt);
+        assert!(modifier.is_held(Modifiers::ALT));
+        assert!(!modifier.is_held(Modifiers::CTRL));
+    }
+
+    #[test]
+    fn spline_gestures_reject_modifiers_that_belong_to_selection_or_navigation() {
+        let alt = SplineGestureModifier::Alt;
+        assert!(alt.is_held(Modifiers::ALT));
+        assert!(!alt.is_held(Modifiers { alt: true, shift: true, ..Default::default() }), "Alias Shift+Alt remains orbit");
+        assert!(!alt.is_held(Modifiers { alt: true, ctrl: true, command: true, ..Default::default() }), "Alt+Ctrl remains a selection chord");
+        assert!(!alt.is_held(Modifiers { alt: true, command: true, mac_cmd: true, ..Default::default() }), "Alt+Cmd remains a selection chord");
+
+        let ctrl = SplineGestureModifier::Ctrl;
+        assert!(ctrl.is_held(Modifiers::CTRL));
+        assert!(!ctrl.is_held(Modifiers { ctrl: true, shift: true, command: true, ..Default::default() }), "Ctrl+Shift remains a selection chord");
+        assert!(!ctrl.is_held(Modifiers { ctrl: true, alt: true, command: true, ..Default::default() }), "Maya Alt+left remains orbit");
+        assert!(ctrl.is_held(Modifiers { ctrl: true, command: true, ..Default::default() }), "Ctrl's Windows/Linux shortcut alias is allowed");
+        assert!(!ctrl.is_held(Modifiers { ctrl: true, command: true, mac_cmd: true, ..Default::default() }), "Ctrl+Cmd is not the Ctrl-only chord");
+    }
+}
+
 /// A mouse button that can drag the camera.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum NavButton {

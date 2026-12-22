@@ -6213,22 +6213,33 @@ impl Session {
                         }
                         false
                     };
+                    // The viewport truncates later frames to make a gesture one undo step. At a
+                    // full history limit, that cannot recover the first frame's snapshot after
+                    // later frames evict it. A live edit on the same active sketch is a
+                    // continuation until `sketch.drag_end` or another design change closes it.
+                    let continues_live_drag = self.live_drag && live_edit.as_ref().is_some_and(|edit| before.active_sketch == Some(edit.sketch));
                     let drawing_step = saves && before.part.is_some();
                     if saves {
                         // An operation for usage statistics: the action that made this undo step
-                        // (`usage`). A drag's frames make none until it ends; replays make none.
+                        // (`usage`). A live drag counts on its first frame; later frames and
+                        // replays make none.
                         #[cfg(feature = "usage-stats")]
-                        if usage_clock.is_some() {
+                        if !continues_live_drag && usage_clock.is_some() {
                             usage::note(usage::Bucket::Operations, spec.id);
                             usage_operation = true;
                         }
-                        // A new step ends what could be redone in its part; the other parts' redo
-                        // steps still hold, as undo puts back only the part a step changed.
-                        let part = before.part;
-                        self.undo.push(before);
-                        self.trim_undo_history();
-                        self.redo.retain(|step| step.part != part);
-                        self.trim_step_evaluations();
+                        // Keep each frame undoable for scripts and tests. When the bounded history
+                        // is full, don't append another frame snapshot; the viewport cannot
+                        // truncate to the gesture's first snapshot if a later frame evicts it.
+                        if !continues_live_drag || self.undo.len() < MAX_UNDO {
+                            // A new step ends what could be redone in its part; the other parts'
+                            // redo steps still hold, as undo puts back only the part a step changed.
+                            let part = before.part;
+                            self.undo.push(before);
+                            self.trim_undo_history();
+                            self.redo.retain(|step| step.part != part);
+                            self.trim_step_evaluations();
+                        }
                     }
                     let is_save = matches!(spec.id, "file.save" | "file.save_as");
                     let pin = outermost && live_edit.is_none() && !render_only && !self.deferred_dirty && !is_save;

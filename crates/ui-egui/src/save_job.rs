@@ -2275,11 +2275,19 @@ mod tests {
         let path = path.to_string_lossy();
         let named = |text: &str| text.replace(path.as_ref(), "<file>");
         let mut reply = reply.clone();
-        // Compare the path before JSON escaping doubles the backslashes on Windows.
+        // Verify the original path before normalizing the saved JSON and display text.
         if reply["ok"] == true {
             assert_eq!(reply["result"]["path"], path.as_ref());
-            reply["result"]["path"] = json!("<file>");
         }
+        fn normalize_paths(value: &mut Value, path: &str) {
+            match value {
+                Value::String(text) => *text = text.replace(path, "<file>"),
+                Value::Array(values) => values.iter_mut().for_each(|value| normalize_paths(value, path)),
+                Value::Object(values) => values.values_mut().for_each(|value| normalize_paths(value, path)),
+                _ => {}
+            }
+        }
+        normalize_paths(&mut reply, path.as_ref());
         let status = h.app.status.as_ref().map(|(text, _, error)| (named(text), *error));
         (reply, status, h.app.session.log.last().map(|line| named(line)), h.app.session.is_dirty())
     }

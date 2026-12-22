@@ -1319,6 +1319,143 @@ mod tests {
     use super::*;
 
     #[test]
+    fn fit_spline_line_checks_use_visible_derivative_tips() {
+        let points = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(2.0, 0.0),
+        ];
+        let tips = [
+            vec![Vec2::new(0.2, 0.0), Vec2::new(0.3, 0.0)],
+            vec![Vec2::new(1.2, 0.0), Vec2::new(1.3, 4.0)],
+            vec![Vec2::new(2.2, 0.0), Vec2::new(2.3, 0.0)],
+        ];
+        assert!(super::super::fit_point_spline::stays_on_chord_line(
+            &points, &tips, 5, 3, 0
+        ));
+        assert!(!super::super::fit_point_spline::stays_on_chord_line(
+            &points, &tips, 5, 2, 0
+        ));
+    }
+
+    #[test]
+    fn bezier_chord_check_detects_a_reversing_span() {
+        let forward = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(1.0 / 3.0, 0.0),
+            Vec2::new(2.0 / 3.0, 0.0),
+            Vec2::new(1.0, 0.0),
+        ];
+        let reversing = [
+            Vec2::new(0.0, 0.0),
+            Vec2::new(2.0, 0.0),
+            Vec2::new(-1.0, 0.0),
+            Vec2::new(1.0, 0.0),
+        ];
+        assert!(super::super::fit_point_spline::bezier_is_forward_on_chord(
+            &forward
+        ));
+        assert!(!super::super::fit_point_spline::bezier_is_forward_on_chord(
+            &reversing
+        ));
+    }
+
+    #[test]
+    fn cursor_refinement_step_preserves_the_two_parameter_newton_solution() {
+        let step = super::super::fit_point_spline::cursor_refinement_step(
+            Vec2::new(1.0, 0.0),
+            Vec2::new(1.00001, 0.0),
+            Vec2::new(0.0, 1.0),
+            1.0,
+            1.00001,
+            0.25,
+            Vec2::new(1.1, 0.2),
+            [0.5, 2.0],
+        );
+        let Some((interval, parameter)) = step else {
+            panic!("the non-singular step should be available");
+        };
+        assert!((interval - 1.1).abs() <= 1e-12);
+        assert!((parameter - 0.45).abs() <= 1e-12);
+        assert_eq!(
+            super::super::fit_point_spline::cursor_refinement_step(
+                Vec2::ZERO,
+                Vec2::new(1.0, 0.0),
+                Vec2::new(1.0, 0.0),
+                1.0,
+                2.0,
+                0.5,
+                Vec2::new(0.0, 1.0),
+                [0.5, 2.0],
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn fit_point_drag_geometry_preserves_mirroring_and_rotation() {
+        let scale = Vec2::new(-1.0, 1.0);
+        let offset = super::super::fit_point_spline::fit_point_drag_offset(
+            Vec2::new(5.0, 3.0),
+            Vec2::new(2.0, 1.0),
+            scale,
+        );
+        let Some(offset) = offset else {
+            panic!("finite drag values should map");
+        };
+        let dragged = super::super::fit_point_spline::fit_point_drag_apply(
+            Vec2::new(4.0, 2.0),
+            offset,
+            scale,
+        );
+        assert_eq!(dragged, Some(Vec2::new(3.0, 4.0)));
+        let pointer = super::super::fit_point_spline::fit_point_drag_pointer(
+            Vec2::new(3.0, 4.0),
+            offset,
+            scale,
+        );
+        assert_eq!(pointer, Some(Vec2::new(4.0, 2.0)));
+        assert_eq!(
+            super::super::fit_point_spline::fit_point_drag_delta(
+                Vec2::new(5.0, 3.0),
+                Vec2::new(2.0, 1.0),
+                Vec2::new(4.0, 2.0),
+                scale,
+            ),
+            Some(Vec2::new(3.0, 4.0))
+        );
+        let rotated = super::super::fit_point_spline::rotate_point_between(
+            Vec2::new(1.0, 1.0),
+            Vec2::new(1.0, 0.0),
+            Vec2::new(0.0, 1.0),
+            Vec2::new(2.0, 0.0),
+        );
+        assert_eq!(rotated, Some(Vec2::new(1.0, 3.0)));
+    }
+
+    #[test]
+    fn osculating_circle_from_derivatives_matches_a_parabola() {
+        let circle = super::super::fit_point_spline::osculating_circle_from_derivatives(
+            Vec2::ZERO,
+            Vec2::new(1.0, 0.0),
+            Vec2::new(0.0, 2.0),
+        );
+        let Some((center, radius)) = circle else {
+            panic!("a regular parabola endpoint has a circle");
+        };
+        assert!((center - Vec2::new(0.0, 0.5)).length() <= 1e-12);
+        assert!((radius - 0.5).abs() <= 1e-12);
+        assert_eq!(
+            super::super::fit_point_spline::osculating_circle_from_derivatives(
+                Vec2::ZERO,
+                Vec2::new(1.0, 0.0),
+                Vec2::ZERO,
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn directed_rounding_preserves_binary64_boundary_values() {
         for (x, expected) in [
             (0.0, f64::from_bits(1)),
