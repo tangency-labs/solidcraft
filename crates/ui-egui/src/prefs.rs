@@ -2108,7 +2108,9 @@ pub struct Snapshot {
     tool_cursor: bool,
     shadow: bool,
     perspective: bool,
+    style_view: (u64, u64),
     style: u8,
+    last_shaded_style: u8,
     pick_mode: solidcraft_engine::PickMode,
     agent: crate::agent_cursor::Settings,
     autosave: f64,
@@ -2140,7 +2142,9 @@ impl Snapshot {
             tool_cursor: app.ui.tool_cursor,
             shadow: app.ui.ground_shadow,
             perspective: app.ui.perspective,
+            style_view: (app.docs.current_tab(), app.docs.views.active().id),
             style: app.ui.visual_style,
+            last_shaded_style: app.ui.last_shaded_style,
             pick_mode: app.ui.pick_mode,
             agent: app.ui.agent_cursor,
             autosave: app.autosave_minutes,
@@ -2213,7 +2217,12 @@ impl Snapshot {
         app.ui.tool_cursor = self.tool_cursor;
         app.ui.ground_shadow = self.shadow;
         app.ui.perspective = self.perspective;
-        app.ui.visual_style = self.style;
+        // A command can switch views with Preferences open. Cancel must never
+        // put the first view's wireframe or its return style on another view.
+        if self.style_view == (app.docs.current_tab(), app.docs.views.active().id) {
+            app.ui.visual_style = self.style;
+            app.ui.last_shaded_style = self.last_shaded_style;
+        }
         app.ui.pick_mode = self.pick_mode;
         app.ui.agent_cursor = self.agent;
         app.autosave_minutes = self.autosave;
@@ -2248,7 +2257,9 @@ impl Snapshot {
             tool_cursor,
             shadow,
             perspective,
+            style_view,
             style,
+            last_shaded_style,
             pick_mode,
             agent,
             autosave,
@@ -2288,7 +2299,8 @@ impl Snapshot {
             && *tool_cursor == app.ui.tool_cursor
             && *shadow == app.ui.ground_shadow
             && *perspective == app.ui.perspective
-            && *style == app.ui.visual_style
+            && (*style_view != (app.docs.current_tab(), app.docs.views.active().id)
+                || (*style == app.ui.visual_style && *last_shaded_style == app.ui.last_shaded_style))
             && *pick_mode == app.ui.pick_mode
             && *agent == app.ui.agent_cursor
             && *autosave == app.autosave_minutes
@@ -12043,6 +12055,33 @@ mod tests {
         assert_eq!(app.preferences.display_quality, "normal");
     }
 
+    #[test]
+    fn cancelling_preferences_keeps_each_views_wireframe_return_style() {
+        use serde_json::json;
+        let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+        let first = app.docs.views.active().id;
+        app.run("view.visual_style", json!({"style":"shaded"})).unwrap();
+        app.run("view.wireframe", json!({"on":true})).unwrap();
+        let second = crate::documents::view_duplicate(&mut app, first).unwrap();
+        app.run("view.visual_style", json!({"style":"shaded_with_hidden_edges"})).unwrap();
+        app.run("view.wireframe", json!({"on":true})).unwrap();
+        app.run("tab.view.activate", json!({"id":first})).unwrap();
+        let snapshot = super::Snapshot::take(&app);
+        app.run("tab.view.activate", json!({"id":second})).unwrap();
+        snapshot.restore_other_preferences(&mut app).unwrap();
+        assert_eq!(app.ui.visual_style, 2);
+        app.run("view.wireframe", json!({})).unwrap();
+        assert_eq!(app.ui.visual_style, 3);
+
+        app.run("tab.view.activate", json!({"id":first})).unwrap();
+        let snapshot = super::Snapshot::take(&app);
+        app.run("view.visual_style", json!({"style":"shaded_with_hidden_edges"})).unwrap();
+        app.run("view.wireframe", json!({"on":true})).unwrap();
+        snapshot.restore_other_preferences(&mut app).unwrap();
+        app.run("view.wireframe", json!({})).unwrap();
+        assert_eq!(app.ui.visual_style, 1);
+    }
+
     /// #17689: the tolerance heal is on by default, a saved choice reads back as saved, and the
     /// preference reaches the kernel, which every STEP read and Repair consult: set off, the
     /// kernel stops healing; set on, it heals again. (The test holds the kernel's switch, as
@@ -16445,6 +16484,29 @@ mod graphics_preset_tests {
     }
 
     #[test]
+    fn quick_measurement_from_control_survives_preferences_cancel() {
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"open":"Graphics","show_frame_rate":true}));
+        assert!(h.app.preferences.show_frame_rate);
+        let reply = h.call("engine.execute", json!({"command":"view.quick_measure","params":{}}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(h.app.preferences.quick_measure);
+
+        // A subsequent tile edit stays pending, even if a later command fails.
+        click_graphics(&mut h, "Quick measurement", "prefs:quick_measure");
+        assert!(!h.app.preferences.quick_measure);
+        let failed = h.call("engine.execute", json!({"command":"view.quick_measure","params":{"on":null}}));
+        assert_eq!(failed["ok"], false, "{failed}");
+        let saved: serde_json::Value = serde_json::from_str(&h.app.prefs()).unwrap();
+        assert_eq!(saved["preferences"]["quick_measure"], true);
+        assert_eq!(saved["preferences"]["show_frame_rate"], false);
+
+        h.call("ui.prefs", json!({"button":"cancel"}));
+        assert!(h.app.preferences.quick_measure);
+        assert!(!h.app.preferences.show_frame_rate);
+    }
+
+    #[test]
     fn graphics_overlay_cards_apply_persist_and_reset_without_adding_unpaged_fields() {
         let mut h = crate::scenario::Harness::new();
         h.call("ui.prefs", json!({"language":"en"}));
@@ -17041,6 +17103,11 @@ mod settings_search_tests {
                 ("Ambient occlusion", "Ambient occlusion", "prefs:ambient_occlusion"),
                 ("Profile operations", "Profile operations", "prefs:profile_operations"),
                 ("Quick measurement in the view's corner", "Quick measurement", "prefs:quick_measure"),
+                ("quickmeasure", "Quick measurement", "prefs:quick_measure"),
+                ("measure on selection", "Quick measurement", "prefs:quick_measure"),
+                ("edge length", "Quick measurement", "prefs:quick_measure"),
+                ("selection measurements", "Quick measurement", "prefs:quick_measure"),
+                ("automatic measurement", "Quick measurement", "prefs:quick_measure"),
                 ("Show viewport analysis status", "Analysis", "prefs:viewport_analysis_status"),
                 ("Show viewport section status", "Section", "prefs:viewport_section_status"),
                 ("Live viewport details", "Live details", "prefs:viewport_status_details"),

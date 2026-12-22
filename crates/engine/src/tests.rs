@@ -2259,18 +2259,26 @@ fn join_of_a_lobed_disc_pattern_is_not_refused() {
 
 mod ball_corner_delete_saved;
 mod barrel_join;
+mod bent_rod_saved;
 mod blend_fit;
+mod blend_surface_seam_saved;
 mod chamfer_open_rim_saved;
 mod chamfer_two_distance_saved;
+mod chord_g2_band_features;
 mod component_frames;
+mod countersink_seat_saved;
 mod curvature_mitre_saved;
 mod curvature_radius;
 mod curved_seam_round;
 mod delete_face_cone_saved;
 mod drafted_off_xy_saved;
 mod fillet_cone_run_out_saved;
+mod fillet_inside_out_saved;
 mod flush_join_loft;
+mod g2_setback_corner_saved;
 mod gltf_import;
+mod graze_side_saved;
+mod hollow_ball_trimmed_block_saved;
 mod import_component;
 mod join_copies_saved;
 mod kernel_pool;
@@ -2284,22 +2292,31 @@ mod mirror_planes;
 #[cfg(not(target_arch = "wasm32"))]
 mod native_cad_import;
 mod nudge_slivers;
+mod offset_two_bosses_saved;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
+mod patch_plate_plug_saved;
 mod path_scope;
 mod patterned_cut_saved;
+mod pin_tilted_past_side_join_refused_saved;
 mod pleat_join;
+mod pocket_corners_saved;
 mod primitive_points;
 mod rim_blend_past_the_side_saved;
 mod rim_cut;
 mod robustness;
+mod round_both_pieces_saved;
 mod rounded_loft_face;
 mod sphere_lens;
 mod spiral_join;
+mod spline_corner_side_saved;
+mod step_ball_blind_hole_saved;
 mod step_import_options;
 mod sweep_into_itself;
 mod thin_lens_saved;
+mod torus_junction_saved;
 mod torus_round_used_saved;
+mod transform_face_through_saved;
 mod xz_plane;
 
 /// Plan area a round of radius `r` fills at the concave corner `x` where circles (c1, r1) and
@@ -13075,6 +13092,24 @@ fn targeted_cut_keeps_an_overlapping_body_that_is_not_a_target() {
     let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
     assert_eq!(names, ["Frame", "Mesh"]);
     assert!(rel(volume(&mut s), 50.0 * 50.0 * 5.0 - 30.0 * 30.0 * 5.0 + 900.0) < 1e-6);
+}
+
+/// The cap rests on the ring. Only the cap touches the extruded pin.
+#[test]
+fn extrude_join_keeps_a_ring_clear_of_the_pin_separate() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 4.5, "operation": "new", "body_name": "Ring"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 4.25, "height": 7, "base": [0, 0, -1], "operation": "cut"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 6, "height": 1.5, "base": [0, 0, 4.5], "operation": "new", "body_name": "Cap"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 4.5}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 4}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": -3, "operation": "join"}));
+
+    assert_eq!(s.model.state().bodies.len(), 2);
+    let v = |name: &str| s.model.state().body(name).unwrap().measure().unwrap().volume;
+    assert!(rel(v("Ring"), PI * (36.0 - 4.25 * 4.25) * 4.5) < 1e-6);
+    assert!(rel(v("Cap"), PI * (36.0 * 1.5 + 16.0 * 3.0)) < 1e-6);
 }
 
 /// A join with explicit `targets` merges into those bodies only; a touched non-target stays (#259).
