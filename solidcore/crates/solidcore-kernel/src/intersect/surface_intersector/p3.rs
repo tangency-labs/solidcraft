@@ -1624,7 +1624,8 @@ impl SurfaceIntersector<'_> {
     /// [`SolidError::Unported`] from unported callees.
     ///
     /// Not upstream (tangency-labs/solidcraft#36906): on surfaces with `C0` knot lines a step
-    /// is also tried past the clip ([`SurfaceIntersector::step_past_clip`]).
+    /// is also tried past the clip ([`SurfaceIntersector::step_past_clip`]) and on to a line
+    /// just ahead of its end ([`SurfaceIntersector::step_onto_knot_line`]).
     pub fn compute_next_point(
         &mut self,
         k: &Kernel,
@@ -1633,19 +1634,27 @@ impl SurfaceIntersector<'_> {
         next: TsectId,
     ) -> Result<NextPoint> {
         let res = self.next_point_for_step(k, prev, step_size, next, true)?;
-        self.step_past_clip(k, prev, step_size, next, res)
+        if self.point(prev)?.point_type != IntersectionPointType::Crossing {
+            return Ok(res);
+        }
+        let lines = self.trace_knot_lines(k)?;
+        if lines.iter().all(KnotLines::is_empty) || self.knot_departure.is_some() {
+            return Ok(res);
+        }
+        let res = self.step_past_clip(k, prev, step_size, next, &lines, res)?;
+        self.step_onto_knot_line(k, prev, next, &lines, res)
     }
 
     /// Not upstream (tangency-labs/solidcraft#36906): the full step from `prev`, where `res`
-    /// is a good step that was clipped to a domain side the curve does not reach there.
+    /// was clipped to a domain side the curve does not leave there.
     ///
     /// The clip cuts a step where its UV *tangent line* leaves a domain. Where the curve
     /// touches a side (a domain trimmed at the curve's own extreme), the line meets that side
     /// about half way to the touch, from however near: every step halves what is left, and
-    /// the trace ends short of its end by more than the tolerance. A step that lands inside
-    /// both domains was cut by the line, not by the curve, so the full one is tried from the
-    /// guess clamped into the domains, and is taken when it gets further and passes the same
-    /// tests.
+    /// the trace ends short of its end by more than the tolerance. So the full step is tried
+    /// too, from its guess clamped into the domains, and is taken when it gets further by more
+    /// than the tolerance and passes the same tests. A curve that does leave the domain has no
+    /// such point.
     ///
     /// Only on surfaces with `C0` knot lines, whose stops leave the short steps that run into
     /// this; every other trace keeps its steps.
@@ -1655,23 +1664,21 @@ impl SurfaceIntersector<'_> {
         prev: TsectId,
         step_size: f64,
         next: TsectId,
+        lines: &[KnotLines; 2],
         res: NextPoint,
     ) -> Result<NextPoint> {
-        if !res.clipped || !res.found_good_point || self.knot_departure.is_some() {
-            return Ok(res);
-        }
-        let lines = self.trace_knot_lines(k)?;
-        if lines.iter().all(KnotLines::is_empty) {
-            return Ok(res);
-        }
         let near = self.point(next)?.clone();
-        let surfaces = [SrfIndex::First, SrfIndex::Second];
-        let stopped = surfaces.into_iter().zip(&lines).any(|(s, lines)| {
-            near.is_on_domain_side(s) || lines.within_zero(near.uv_pos(s)) != [None; 2]
-        });
-        if stopped || near.point_type != IntersectionPointType::Crossing {
+        let reached = if res.clipped && res.found_good_point {
+            if Self::on_knot_line(lines, &near) {
+                return Ok(res);
+            }
+            near.curve_parameter
+        } else if res.boundary_hit && !res.found_good_point {
+            self.point(prev)?.curve_parameter
+        } else {
             return Ok(res);
-        }
+        };
+        let surfaces = [SrfIndex::First, SrfIndex::Second];
         let full = ignored(self.next_point_for_step(k, prev, step_size, next, false))?;
         if let Some(mut full) = full {
             let far = self.point(next)?;
@@ -1679,7 +1686,10 @@ impl SurfaceIntersector<'_> {
             let inside = surfaces
                 .into_iter()
                 .all(|s| at(&self.uv_domains, s).contains_point(far.uv_pos(s), *at(&uv_tol, s)));
-            if full.found_good_point && inside && far.curve_parameter > near.curve_parameter {
+            if full.found_good_point
+                && inside
+                && far.curve_parameter > reached + self.this_approx_tol_3d
+            {
                 full.clipped |= surfaces.into_iter().any(|s| far.is_on_domain_side(s));
                 return Ok(full);
             }
@@ -1687,6 +1697,83 @@ impl SurfaceIntersector<'_> {
         self.knot_departure = None;
         *self.point_mut(next)? = near;
         Ok(res)
+    }
+
+    /// Not upstream (tangency-labs/solidcraft#36906): a good step that ends up to
+    /// [`KNOT_LINE_REACH`] short of a `C0` knot line the trace stops on goes on to the line,
+    /// where that span passes the same tests: the next step would stop there, on a span too
+    /// short for an edge.
+    fn step_onto_knot_line(
+        &mut self,
+        k: &Kernel,
+        prev: TsectId,
+        next: TsectId,
+        lines: &[KnotLines; 2],
+        res: NextPoint,
+    ) -> Result<NextPoint> {
+        if !res.found_good_point || self.knot_departure.is_some() {
+            return Ok(res);
+        }
+        let near = self.point(next)?.clone();
+        let speed = near.crv_deriv().length();
+        if near.point_type != IntersectionPointType::Crossing
+            || is_zero(speed)
+            || Self::on_knot_line(lines, &near)
+        {
+            return Ok(res);
+        }
+        let prev_tsp = self.point(prev)?.clone();
+        let surfaces = [SrfIndex::First, SrfIndex::Second];
+        let reach = KNOT_LINE_REACH * self.this_approx_tol_3d / speed;
+        for (s, lines) in surfaces.into_iter().zip(lines) {
+            let (from, along) = (near.uv_pos(s), near.uv_deriv(s));
+            let uv_reach = [along.x, along.y].map(|d| d.abs() * reach);
+            let Some(line) = lines.ahead_within(from, along, uv_reach) else {
+                continue;
+            };
+            let rate = if line.direction == SurfParamType::U {
+                along.x
+            } else {
+                along.y
+            };
+            // as far past the line as the step ends before it
+            let step = -2.0 * line.offset(from) / rate;
+            let past = surfaces.map(|s| {
+                at(&self.uv_domains, s).clamp_point(near.uv_pos(s) + near.uv_deriv(s) * step)
+            });
+            let Some(KnotCrossing { uvs, pos, sides }) =
+                self.cross_knot_line(k, &prev_tsp, past)?
+            else {
+                continue;
+            };
+            let mut on_line = near.clone();
+            on_line.point_type = IntersectionPointType::Unknown;
+            let step = Some(pos.distance(prev_tsp.crv_pos()));
+            let placed =
+                self.compute_point_values_on(k, uvs, &mut on_line, Some(&prev_tsp), step, sides);
+            if ignored(placed)?.is_none() || on_line.point_type != IntersectionPointType::Crossing {
+                continue;
+            }
+            let to_line = NextPoint {
+                found_good_point: false,
+                clipped: true,
+                ..res
+            };
+            let tested = self.check_next_span(k, prev, next, &prev_tsp, on_line, to_line);
+            if let Some(tested) = ignored(tested)?.filter(|t| t.found_good_point) {
+                return Ok(tested);
+            }
+            *self.point_mut(next)? = near.clone();
+        }
+        Ok(res)
+    }
+
+    /// Whether `point` lies on one of the knot lines `lines`, within their parameter zero.
+    fn on_knot_line(lines: &[KnotLines; 2], point: &TsectPnt) -> bool {
+        [SrfIndex::First, SrfIndex::Second]
+            .into_iter()
+            .zip(lines)
+            .any(|(s, lines)| lines.within_zero(point.uv_pos(s)) != [None; 2])
     }
 
     /// Not upstream (tangency-labs/solidcraft#36906): puts each boundary start point that lies
@@ -2038,7 +2125,7 @@ impl SurfaceIntersector<'_> {
             uvs: on_uvs,
             pos: on_pos,
             sides: came_sides,
-        }) = self.stop_on_knot_line(k, &prev_tsp, search_uvs)?
+        }) = self.cross_knot_line(k, &prev_tsp, search_uvs)?
         {
             let dist_3d = on_pos.distance(prev_tsp.crv_pos());
             if dist_3d > 0.0 {
@@ -3027,45 +3114,6 @@ impl SurfaceIntersector<'_> {
             }
         }
         sides
-    }
-
-    /// Where the step from `prev_tsp` to `next_uvs` stops on a `C0` knot line
-    /// ([`SurfaceIntersector::cross_knot_line`]). A step that ends up to [`KNOT_LINE_REACH`]
-    /// short of a line goes on to it (not upstream, tangency-labs/solidcraft#36906): the next
-    /// one would stop there, on a span too short for an edge.
-    fn stop_on_knot_line(
-        &mut self,
-        k: &Kernel,
-        prev_tsp: &TsectPnt,
-        next_uvs: [Point2; 2],
-    ) -> Result<Option<KnotCrossing>> {
-        let speed = prev_tsp.crv_deriv().length();
-        if prev_tsp.point_type == IntersectionPointType::Crossing && !is_zero(speed) {
-            let lines = self.trace_knot_lines(k)?;
-            for (s, lines) in [SrfIndex::First, SrfIndex::Second].into_iter().zip(&lines) {
-                let (from, along) = (*at(&next_uvs, s), prev_tsp.uv_deriv(s));
-                let reach = KNOT_LINE_REACH * self.this_approx_tol_3d / speed;
-                let uv_reach = [along.x, along.y].map(|d| d.abs() * reach);
-                let Some(line) = lines.ahead_within(from, along, uv_reach) else {
-                    continue;
-                };
-                let rate = if line.direction == SurfParamType::U {
-                    along.x
-                } else {
-                    along.y
-                };
-                // as far past the line as the step ends before it
-                let step = -2.0 * line.offset(from) / rate;
-                let past = [SrfIndex::First, SrfIndex::Second].map(|s| {
-                    let uv = *at(&next_uvs, s) + prev_tsp.uv_deriv(s) * step;
-                    at(&self.uv_domains, s).clamp_point(uv)
-                });
-                if let Some(stop) = self.cross_knot_line(k, prev_tsp, past)? {
-                    return Ok(Some(stop));
-                }
-            }
-        }
-        self.cross_knot_line(k, prev_tsp, next_uvs)
     }
 
     /// Where the step from `prev_tsp` to `next_uvs` strictly crosses one or more `C0` knot
