@@ -3,7 +3,7 @@
 //! `"computer"`. Written only when it isn't ISO 8601 (`2026-12-21`), what a new drawing has. A
 //! revision's date is still saved as text: a day typed in the drawing's format is saved as ISO, and a
 //! saved ISO day shows in the drawing's format. A title block made since says its date cell prints the
-//! format beside its label (`"date_format": true`); one saved before says nothing and prints as it did.
+//! format beside its label; one saved before says nothing and prints as it did.
 //!
 //! An older drawing dated its new rows in the order the computer writes dates, so it is set to
 //! `"computer"` as it opens: it still does, its dates stay as they were typed and no format is printed

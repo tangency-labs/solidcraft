@@ -74,6 +74,20 @@ impl DecimalMarker {
             Self::Comma => Cow::Owned(number.replace('.', ",")),
         }
     }
+
+    /// `text`, a sentence whose numbers are written with a decimal point (`linear ±0.2 mm. Break
+    /// edges.`), with this mark in each number: a point between two digits alone is one.
+    pub fn written_in(self, text: &str) -> Cow<'_, str> {
+        let bytes = text.as_bytes();
+        let digit = |at: Option<usize>| at.and_then(|at| bytes.get(at)).is_some_and(u8::is_ascii_digit);
+        let decimal = |at: usize| digit(at.checked_sub(1)) && digit(at.checked_add(1));
+        match self {
+            Self::Comma if text.match_indices('.').any(|(at, _)| decimal(at)) => {
+                Cow::Owned(text.char_indices().map(|(at, c)| if c == '.' && decimal(at) { ',' } else { c }).collect())
+            }
+            Self::Point | Self::Comma => Cow::Borrowed(text),
+        }
+    }
 }
 
 /// How an exact tie in the prepared decimal digits is rounded.
@@ -940,6 +954,10 @@ mod number_tests {
         );
         assert!(matches!(Point.written("0.25 kg"), Cow::Borrowed("0.25 kg")), "a point is written as it is, with no copy");
         assert_eq!(Comma.written("30°"), "30°");
+        // In a sentence only a number's point is one, whatever ends the sentence or a word.
+        assert_eq!(Comma.written_in("±0.2 mm, ±0.5°. Pos. 3. Kanten 0.2 mm."), "±0,2 mm, ±0,5°. Pos. 3. Kanten 0,2 mm.");
+        assert_eq!([Comma.written_in("3."), Comma.written_in(".5"), Comma.written_in("")], ["3.", ".5", ""]);
+        assert!(matches!(Point.written_in("±0.2 mm"), Cow::Borrowed("±0.2 mm")));
     }
 
     fn pair(x: f64, dp: u8, even: &str, away: &str) {

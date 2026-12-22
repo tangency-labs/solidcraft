@@ -1,0 +1,175 @@
+use serde_json::json;
+
+use super::*;
+use crate::drawing::template::built_in;
+use crate::drawing::tests::{plate, saved_by_0_69_0};
+use crate::drawing::view::ViewLabel;
+use crate::format::DRAWING;
+
+/// [`plate`] with everything a new drawing's records have that a release from before them can't read:
+/// the built-in title block and its template's words over two cells, a parts list, a revision table and
+/// a labelled view.
+fn worded() -> Drawing {
+    use crate::drawing::SheetComponent;
+    use crate::drawing::table::{Kind, PartsList, SheetTable};
+    let mut d = plate();
+    let made = built_in("iso-a3-part").unwrap().unwrap();
+    let sheet = Arc::make_mut(&mut d.sheets[0]);
+    sheet.title_block = made.sheets[0].title_block.clone();
+    sheet.title_block_overrides = made.sheets[0].title_block_overrides.clone();
+    let sheet = sheet.id;
+    let list = Kind::PartsList(PartsList {
+        of: SheetComponent { source: d.sources[0].id, component: 0 },
+        view: Default::default(),
+        group: Default::default(),
+        fold: false,
+        purchased_contents: false,
+        mass: Default::default(),
+        hardware: false,
+    });
+    let mut id_source = ids::IdSource::seeded(19884);
+    for kind in [list, Kind::Revision] {
+        let id = d.allocate_id(&mut id_source).unwrap();
+        d.tables.add([Arc::new(SheetTable { id, sheet, table: kind.default_table(), place: kind.default_place(), kind })]);
+    }
+    let view = d.views.iter_mut().find(|view| view.sheet == sheet).unwrap();
+    Arc::make_mut(view).label = Some(ViewLabel::given("A".into()));
+    d.validate().unwrap();
+    d
+}
+
+/// Every key in `v`, and every text.
+fn walk(v: &Value, each: &mut impl FnMut(&str, &Value)) {
+    match v {
+        Value::Array(list) => list.iter().for_each(|v| walk(v, each)),
+        Value::Object(map) => map.iter().for_each(|(key, v)| {
+            each(key, v);
+            walk(v, each);
+        }),
+        _ => {}
+    }
+}
+
+/// A new drawing's sheets, tables and views are saved as 0.69.0 saved them (#22084), so it opens them:
+/// each word as its English text, each start or end as a side of the paper, and no date's hint, a key it
+/// doesn't know. What that leaves out is at the top level, where it keeps a field it can't read, and
+/// comes back whole, the same bytes the second time. The same in a plain JSON design.
+#[test]
+fn a_new_drawings_records_are_saved_as_a_release_from_before_reads_them() {
+    let d = worded();
+    let saved: Value = serde_json::from_str(&d.to_json().unwrap()).unwrap();
+    let mut design = crate::Document::new("Plate");
+    design.drawings = vec![Arc::new(d.clone())];
+    let inline: Value = serde_json::from_str(&design.to_json()).unwrap();
+    for saved in [&saved, &inline["drawings"][0]] {
+        for list in ["sheets", "tables", "views"] {
+            walk(&saved[list], &mut |key, value| {
+                assert!(!["message", "date_format"].contains(&key), "{list}: {key} {value}");
+                assert!(key != "align" || ["left", "centre", "right"].iter().any(|side| value == side), "{list}: {key} {value}");
+            });
+        }
+        // A label as 0.69.0's own file has it: these two keys and no other.
+        let label = &saved["sheets"][0]["title_block"]["cells"][0]["label"];
+        assert_eq!(label, &saved_by_0_69_0()["sheets"][0]["title_block"]["cells"][0]["label"]);
+        assert_eq!(saved["sheets"][0]["title_block_overrides"], saved_by_0_69_0()["sheets"][0]["title_block_overrides"]);
+        assert!(saved["tables"].as_array().unwrap().iter().any(|table| table["table"]["columns"][1]["heading"] == "QTY"));
+        assert!(saved["views"].as_array().unwrap().iter().any(|view| view["label"]["words"] == "VIEW"));
+        assert!(saved[FIELD].as_object().is_some_and(|asides| asides.len() > 19), "{}", saved[FIELD]);
+        assert_eq!(Drawing::from_json(&saved.to_string()).unwrap(), d, "read back whole");
+        assert_eq!(Drawing::from_value(saved.clone()).unwrap(), d);
+    }
+    assert_eq!(Drawing::from_json(&d.to_json().unwrap()).unwrap().to_json().unwrap(), d.to_json().unwrap(), "the same bytes");
+    // The field's keys name an object without being its id, so that release still deletes the object.
+    assert!(saved[FIELD].as_object().unwrap().keys().all(|key| ids::decode(key).is_none()));
+    // A drawing with only typed words saves no such field.
+    assert!(serde_json::from_str::<Value>(&plate().to_json().unwrap()).unwrap().get(FIELD).is_none());
+}
+
+/// What another release changed since is its own: a label typed over, a side moved and a cell or a table
+/// gone keep what that release saved, and the rest comes back as messages.
+#[test]
+fn what_another_release_changed_stays_as_it_left_it() {
+    let d = worded();
+    let mut saved: Value = serde_json::from_str(&d.to_json().unwrap()).unwrap();
+    let cells = saved["sheets"][0]["title_block"]["cells"].as_array_mut().unwrap();
+    cells[0]["label"]["text"] = json!("Benennung");
+    cells[0]["kind"]["text"]["align"] = json!("right");
+    cells.retain(|cell| cell["name"] != "finish");
+    saved["sheets"][0]["title_block_overrides"]["document_type"] = json!("Sketch");
+    saved["tables"].as_array_mut().unwrap().remove(0);
+    let read = Drawing::from_json(&saved.to_string()).unwrap();
+    let sheet = &read.sheets[0];
+    let block = sheet.title_block.as_ref().unwrap();
+    let label = |name: &str| block.cells.iter().find(|cell| cell.name == name).unwrap().label.as_ref().unwrap();
+    assert_eq!((label("title").text.typed_text(), label("title").align), (Some("Benennung"), CellAlign::Start));
+    let CellKind::Text(title) = &block.cells[0].kind else { panic!("the title cell is text") };
+    assert_eq!(title.align, CellAlign::Right);
+    assert_eq!(label("mass").text.message(), Some("drawing.paper.cell.mass"));
+    assert_eq!(sheet.title_block_overrides["document_type"].typed_text(), Some("Sketch"));
+    assert_eq!(sheet.title_block_overrides["general_tolerances"].message(), Some("drawing.paper.template.part_note"));
+    assert_eq!(read.tables.len(), 1);
+}
+
+/// A later build's drawing with a sheet this build can't read keeps that sheet's words with it: saved
+/// again, both are as they came. A later build's own way of keeping its words is kept too, and the words
+/// then read in English.
+#[test]
+fn a_newer_drawings_words_go_back_with_the_sheet_this_build_cant_read() {
+    let mut newer: Value = serde_json::from_str(&worded().to_json().unwrap()).unwrap();
+    newer["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+    let mut unread = newer.clone();
+    let mut second = unread["sheets"][0].clone();
+    second["id"] = json!("2000000000001");
+    second["future_fold"] = json!(true);
+    unread["sheets"].as_array_mut().unwrap().push(second);
+    unread[FIELD]["2000000000001/title"] = unread[FIELD][format!("{}/title", unread["sheets"][0]["id"].as_str().unwrap())].clone();
+    let opened = Drawing::from_json(&unread.to_string()).unwrap();
+    assert!(opened.newer_file.is_some() && opened.sheets.iter().all(|sheet| ids::encode(sheet.id) != "2000000000001"), "set aside");
+    let again: Value = serde_json::from_str(&opened.to_json().unwrap()).unwrap();
+    assert_eq!(again[FIELD], unread[FIELD]);
+
+    newer[FIELD] = json!([{"later": "way"}]);
+    let opened = Drawing::from_json(&newer.to_string()).unwrap();
+    let label = opened.sheets[0].title_block.as_ref().unwrap().cells[0].label.as_ref().unwrap();
+    assert_eq!(label.text.typed_text(), Some("Title"));
+    assert_eq!(serde_json::from_str::<Value>(&opened.to_json().unwrap()).unwrap()[FIELD], newer[FIELD]);
+}
+
+/// The table is sorted by id, each once, with an English text for each.
+#[test]
+fn every_message_has_its_english_once() {
+    assert!(MESSAGES.windows(2).all(|pair| pair[0].0 < pair[1].0));
+    assert!(MESSAGES.iter().all(|(id, text)| !text.is_empty() && PaperText::built_in(id).check().is_ok()));
+    assert_eq!((english("drawing.paper.cell.title"), english("drawing.paper.no_such_word")), (Some("Title"), None));
+}
+
+/// A drawing saved by 0.69.0 is marked as it opens to print what it doesn't save as it did (#22084): its
+/// numbers with a point under a comma profile, and the names SolidCraft gives in English under a French
+/// drawing. The mark is saved. A new drawing has none, and neither has one made from it as a template.
+#[test]
+fn an_older_drawing_is_marked_to_print_as_it_did() {
+    use crate::display_units::DecimalMarker;
+    let mut saved = saved_by_0_69_0();
+    saved["language"] = json!("fr");
+    // ISO 129-1's built-in profile as 0.69.0 saves it.
+    saved["drafting_profile"] = json!({
+        "id": "iso_129_1", "version": 1, "name": "ISO 129-1", "edition": "ISO 129-1:2018",
+        "number": {"marker": "comma", "groups": false, "leading_zero": true, "trailing_zeros": true, "ties": "half_even"},
+        "length_decimals": 2, "angle_decimals": 2, "tolerance_decimals": 2, "repeat": "times"
+    });
+    let mut d = Drawing::from_json(&saved.to_string()).unwrap();
+    assert_eq!((d.prints_as_saved, d.decimal_marker(), d.words_language()), (true, DecimalMarker::Point, "en"));
+    assert_eq!(d.dimension_number_format("mm").marker, DecimalMarker::Comma, "its dimensions had the profile's before");
+    let again: Value = serde_json::from_str(&d.to_json().unwrap()).unwrap();
+    assert_eq!(again["prints_as_saved"], json!(true));
+    assert_eq!(Drawing::from_json(&again.to_string()).unwrap(), d);
+    d.prints_as_saved = false;
+    assert_eq!((d.decimal_marker(), d.words_language()), (DecimalMarker::Comma, "fr"));
+
+    let new = plate();
+    assert!(!new.prints_as_saved && !new.to_json().unwrap().contains("prints_as_saved"));
+    let mut older = built_in("iso-a3-part").unwrap().unwrap();
+    older.prints_as_saved = true;
+    let made = crate::drawing::template::instantiate(&older, "New", &BTreeSet::new(), &mut ids::IdSource::seeded(3)).unwrap();
+    assert!(!made.prints_as_saved);
+}

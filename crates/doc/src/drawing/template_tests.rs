@@ -29,8 +29,8 @@ fn note(d: &Drawing) -> Option<&PaperText> {
 /// Every built-in is a template on its ISO paper, lying flat (A4 too), with the ISO border and the
 /// built-in title block, a part's with the part note over its general tolerances and an assembly's
 /// with the assembly note, the same bytes each time it is made. Each size comes as both. The notes
-/// and document types are built-in messages, saved as `{"message": id}` (#19884), so they print in
-/// the drawing's language. Another name is none.
+/// and document types are built-in messages (#19884), so they print in the drawing's language. Another
+/// name is none.
 #[test]
 fn every_built_in_is_a_template_on_its_paper() {
     let mut seen = BTreeSet::new();
@@ -45,9 +45,11 @@ fn every_built_in_is_a_template_on_its_paper() {
         assert_eq!((note(&d), assembly(name)), (Some(&want), Some(kind == "assembly")), "{name}");
         let want = PaperText::built_in(if kind == "assembly" { ASSEMBLY_TYPE } else { PART_TYPE });
         assert_eq!(d.sheets[0].title_block_overrides.get("document_type"), Some(&want), "{name}: its document type");
+        // Saved as its English, which the last release reads, with the message beside the record.
         let saved: serde_json::Value = serde_json::from_str(&d.to_json().unwrap()).unwrap();
-        let saved = &saved["sheets"][0]["title_block_overrides"]["document_type"];
-        assert_eq!(*saved, serde_json::json!({"message": want.message()}), "{name}: saved as its message");
+        let english = crate::drawing::words::english(want.message().unwrap()).unwrap();
+        assert_eq!(saved["sheets"][0]["title_block_overrides"]["document_type"], english, "{name}");
+        assert_eq!(Drawing::from_json(&d.to_json().unwrap()).unwrap(), d, "{name}: read back as its message");
         let SheetSize::Standard(paper) = sheet.sheet.size else { panic!("{name}: a standard size") };
         assert_eq!(serde_json::to_value(paper).unwrap(), serde_json::json!(size), "{name}");
         assert_eq!((sheet.sheet.orientation, &sheet.border), (Orientation::Landscape, &Some(DrawingBorderProfile::iso())), "{name}");

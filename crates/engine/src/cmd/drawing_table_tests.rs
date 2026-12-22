@@ -1192,10 +1192,12 @@ fn listed_rows(s: &Session, hardware: bool) -> Vec<(String, String, String, Stri
     let bom = solidcraft_doc::bom::list_with(&mut tree, &list.request(), true).unwrap();
     let counted = if hardware { tree.press_in_hardware(&bom) } else { Vec::new() };
     let field = |row: &solidcraft_geom::table::Row, key: &str| row.fields.get(key).cloned().unwrap_or_default();
-    list.rows_with(&bom, "mm", solidcraft_doc::display_units::DecimalMarker::Point, &counted)
-        .iter()
-        .map(|row| (row.key.clone(), field(row, "name"), field(row, "description"), field(row, "part_number"), field(row, "count")))
-        .collect()
+    list.rows_with(&bom, "mm", solidcraft_doc::display_units::DecimalMarker::Point, &counted, &|kind| {
+        crate::paper_words::hardware_name("en", kind).to_string()
+    })
+    .iter()
+    .map(|row| (row.key.clone(), field(row, "name"), field(row, "description"), field(row, "part_number"), field(row, "count")))
+    .collect()
 }
 
 /// A parts list counts the press-in hardware of the parts it lists: two M5 flush nuts and one M4 x 10 mm stud
@@ -1217,6 +1219,38 @@ fn a_parts_list_counts_the_press_in_hardware_of_its_parts() {
         hardware,
         [("hardware:flush-nut.m5", "Flush nut M5", "M5", "flush-nut.m5", "2"), ("hardware:stud.m4:10", "Stud M4", "M4 \u{d7} 10 mm", "stud.m4", "1"),]
     );
+}
+
+/// A parts list names its press-in hardware in the drawing's language and writes its sizes with the
+/// drawing's decimal mark (#22084); in a drawing saved before that, in English with a point.
+#[test]
+fn hardware_rows_are_named_in_the_drawings_language() {
+    use solidcraft_geom::paper::{Item, ObjectKind};
+    crate::paper_words::install_test_catalogs();
+    let mut s = sheet_part();
+    fit(&mut s, json!({"kind": "flush_nut", "thread": "M5", "position": [20, 30, 2]}));
+    fit(&mut s, json!({"kind": "stud", "thread": "M4", "length": "10.5 mm", "position": [50, 45, 2]}));
+    s.execute("drawing.create", &json!({"language": crate::paper_words::PSEUDO})).unwrap();
+    let sheet = sheet_of(&s);
+    run(&mut s, ADD, json!({"sheet": sheet, "kind": "parts_list"}));
+    let printed = |s: &Session| {
+        let d = s.drawing("test").unwrap().clone();
+        let scene = crate::drawing_scene::build(s, &d, d.sheets[0].id).unwrap().scene;
+        let list = scene.groups.iter().find(|group| group.kind == ObjectKind::PartsList).expect("the list is on the sheet");
+        let texts = list.items.iter().filter_map(|item| if let Item::Text(run) = item { Some(run.text.as_str()) } else { None });
+        texts.collect::<Vec<_>>().join(" ")
+    };
+    let text = printed(&s);
+    assert!(text.contains("‹Flush nut› M5") && text.contains("‹Stud› M4") && text.contains("M4 \u{d7} 10.5 mm"), "{text}");
+    s.execute("drawing.set", &json!({"profile": "iso_129_1"})).unwrap();
+    assert!(printed(&s).contains("M4 \u{d7} 10,5 mm"), "{}", printed(&s));
+    s.edit_drawing("test", |d| {
+        d.prints_as_saved = true;
+        Ok(())
+    })
+    .unwrap();
+    let text = printed(&s);
+    assert!(text.contains("Flush nut M5") && !text.contains("‹Flush nut›") && text.contains("M4 \u{d7} 10.5 mm"), "{text}");
 }
 
 /// Every copy of a patterned nut is a nut to fit; a nut whose hole a later cut removed is not.

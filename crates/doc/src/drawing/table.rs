@@ -24,6 +24,7 @@ use super::{Drawing, SheetComponent, require};
 use crate::assembly::BomType;
 use crate::bom::{self, Bom, Group, Mass, Quantity, Request, View};
 use crate::display_units::{DecimalMarker, NumberFormat, format_length, format_number};
+use crate::hardware_catalog::HardwareKind;
 use crate::{DocError, Result, ids};
 
 /// The most tables a drawing may have.
@@ -148,13 +149,21 @@ impl PartsList {
     /// values formatted. A length is shown in `units`. A value the row doesn't have is left out, so the
     /// cell shows [`solidcraft_geom::cell::MISSING`]: a mass not weighed or not known, or a quantity that doesn't add up.
     pub fn rows(&self, list: &Bom, units: &str) -> Vec<table::Row> {
-        self.rows_with(list, units, DecimalMarker::Point, &[])
+        self.rows_with(list, units, DecimalMarker::Point, &[], &|_| String::new())
     }
 
     /// [`PartsList::rows`], then, when the list shows press-in hardware, a row for each of
     /// `hardware` (what [`bom::Tree::press_in_hardware`] counts in the parts listed): a purchased
-    /// part named by its kind and thread, with the catalogue part id as its part number.
-    pub fn rows_with(&self, list: &Bom, units: &str, marker: DecimalMarker, hardware: &[bom::HardwareCount]) -> Vec<table::Row> {
+    /// part named by its kind, as `named` calls it in the drawing's language, and thread, with the
+    /// catalogue part id as its part number. The list's numbers are written with `marker`.
+    pub fn rows_with(
+        &self,
+        list: &Bom,
+        units: &str,
+        marker: DecimalMarker,
+        hardware: &[bom::HardwareCount],
+        named: &dyn Fn(HardwareKind) -> String,
+    ) -> Vec<table::Row> {
         let row = |(item, row): (Vec<u32>, &bom::Row)| {
             // Free properties first, so that none takes the place of a value below.
             let mut fields = row.properties.clone();
@@ -192,28 +201,22 @@ impl PartsList {
         };
         let mut rows: Vec<table::Row> = list.rows_deep().into_iter().map(row).collect();
         if self.hardware {
-            rows.extend(hardware.iter().map(hardware_row));
+            rows.extend(hardware.iter().map(|h| hardware_row(h, &named(h.kind), marker)));
         }
         rows
     }
 }
 
-/// The row of one kind of press-in hardware: its key is stable (`hardware:nut.m5`, a length after a
-/// colon in millimetres), so a row's overrides stay with it.
-fn hardware_row(h: &bom::HardwareCount) -> table::Row {
-    use crate::hardware_catalog::HardwareKind;
-    let shown = match h.kind {
-        HardwareKind::Nut => "Self-clinching nut",
-        HardwareKind::FlushNut => "Flush nut",
-        HardwareKind::Stud => "Stud",
-        HardwareKind::Standoff => "Standoff",
-    };
+/// The row of one kind of press-in hardware, called `shown` and its sizes with `marker`: its key is
+/// stable (`hardware:nut.m5`, a length after a colon in millimetres), so a row's overrides stay with it.
+fn hardware_row(h: &bom::HardwareCount, shown: &str, marker: DecimalMarker) -> table::Row {
+    let thread = marker.written(&h.thread);
     let length = h.length.filter(|_| h.kind.has_length());
     let description = match length {
         // The catalogue size is part of the metric designation (M4 × 10 mm), so it reads as the
         // nominal millimetres whatever the drawing's units, with no trailing zeros.
-        Some(mm) => format!("{} \u{d7} {} mm", h.thread, (mm * 1000.0).round() / 1000.0),
-        None => h.thread.clone(),
+        Some(mm) => format!("{thread} \u{d7} {} mm", marker.written(&((mm * 1000.0).round() / 1000.0).to_string())),
+        None => thread.to_string(),
     };
     let key = match length {
         // To the micrometre, written the shortest way: 10 mm is `10`.
@@ -222,7 +225,7 @@ fn hardware_row(h: &bom::HardwareCount) -> table::Row {
     };
     let count = h.count.to_string();
     let fields = [
-        ("name", format!("{shown} {}", h.thread)),
+        ("name", format!("{shown} {thread}")),
         ("description", description),
         ("part_number", h.part.clone()),
         ("quantity", count.clone()),

@@ -22,6 +22,7 @@ use solidcraft_doc::drawing::cutting_line::SectionKind;
 use solidcraft_doc::drawing::view::{Cut, ResolvedView, SetBy, View, ViewKind};
 use solidcraft_doc::drawing::{Drawing, Sheet};
 use solidcraft_doc::drawing_view::{Exploded, HiddenBody, Pose, Shows, StudyStep, ViewConfiguration};
+use solidcraft_doc::sheet::BendWords;
 use solidcraft_doc::{MAX_PLACEMENT_DEPTH, MAX_PLACEMENTS, ModelBody, ModelState, ids};
 use solidcraft_geom::drawing_detail::{Boundary, Shape};
 use solidcraft_geom::drawing_view::{Scale, ViewFrame};
@@ -408,7 +409,7 @@ impl DrawnView {
     /// `s`'s design ([`FlatNotes`]).
     pub fn of(s: &Session, d: &Drawing, view: ResolvedView) -> DrawnView {
         let bend_notes = view.flat.as_ref().and_then(|of| {
-            let notes = flat_bend_notes(s, &of.body, s.doc.drawing_units(d));
+            let notes = flat_bend_notes(s, d, &of.body);
             (!notes.is_empty()).then(|| Arc::new(FlatNotes { notes, font: d.font.clone(), language: d.language.clone() }))
         });
         DrawnView { bend_notes, ..DrawnView::new(s, view) }
@@ -421,28 +422,38 @@ impl DrawnView {
     }
 }
 
-/// [`solidcraft_doc::Document::flat_bend_notes`] of `body` in `s`'s design, in `units`, kept on each
+/// [`solidcraft_doc::Document::flat_bend_notes`] of `body` in `s`'s design, in `d`'s units and words, kept on each
 /// thread for the last few (design, model state) pairs: a sheet asks for it for each flat view every
 /// time it is read, and finding a note's bend folds the sheet. A body without notes asks nothing.
-fn flat_bend_notes(s: &Session, body: &str, units: &str) -> Vec<(usize, String)> {
-    type Kept = (std::sync::Weak<solidcraft_doc::Document>, std::sync::Weak<solidcraft_doc::ModelState>, String, String, Vec<(usize, String)>);
+fn flat_bend_notes(s: &Session, d: &Drawing, body: &str) -> Vec<(usize, String)> {
+    struct Kept {
+        doc: std::sync::Weak<solidcraft_doc::Document>,
+        model: std::sync::Weak<solidcraft_doc::ModelState>,
+        body: String,
+        units: String,
+        words: BendWords,
+        notes: Vec<(usize, String)>,
+    }
     thread_local! {
         static KEPT: std::cell::RefCell<Vec<Kept>> = const { std::cell::RefCell::new(Vec::new()) };
     }
     if !s.doc.bend_notes.iter().any(|note| note.face.body == body) {
         return Vec::new();
     }
+    let (units, words) = (s.doc.drawing_units(d), crate::paper_words::bend_words(d));
     let state = s.model.state();
     // A weak handle keeps its allocation, so an address seen again is the same design and state.
-    let same = |(doc, model, of, unit, _): &Kept| {
-        doc.as_ptr() == Arc::as_ptr(&s.doc) && model.as_ptr() == Arc::as_ptr(&state) && of == body && unit == units
+    let same = |kept: &Kept| {
+        let model = kept.doc.as_ptr() == Arc::as_ptr(&s.doc) && kept.model.as_ptr() == Arc::as_ptr(&state);
+        model && kept.body == body && kept.units == units && kept.words == words
     };
-    if let Some(notes) = KEPT.with_borrow(|kept| kept.iter().find(|one| same(one)).map(|one| one.4.clone())) {
+    if let Some(notes) = KEPT.with_borrow(|kept| kept.iter().find(|one| same(one)).map(|one| one.notes.clone())) {
         return notes;
     }
-    let notes = s.doc.flat_bend_notes(&s.model, body, units);
+    let notes = s.doc.flat_bend_notes(&s.model, body, units, &words);
     KEPT.with_borrow_mut(|kept| {
-        kept.insert(0, (Arc::downgrade(&s.doc), Arc::downgrade(&state), body.to_string(), units.to_string(), notes.clone()));
+        let (doc, model) = (Arc::downgrade(&s.doc), Arc::downgrade(&state));
+        kept.insert(0, Kept { doc, model, body: body.to_string(), units: units.to_string(), words, notes: notes.clone() });
         kept.truncate(4);
     });
     notes

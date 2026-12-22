@@ -16,6 +16,7 @@ use serde::{Deserialize, Serialize};
 use solidcraft_geom::prelude::*;
 use solidcraft_geom::{Aabb2, Ring};
 
+use crate::display_units::DecimalMarker;
 use crate::expr::{self, Kind, Value};
 use crate::{DocError, Document, Result};
 
@@ -871,13 +872,30 @@ impl BendInfo {
     /// inner radius, times `scale` (a drawing's units per mm) with at most `digits` decimals. The
     /// one text a flat pattern's DXF and the folded sheet's bend notes both show.
     pub fn note(&self, display: AngleDisplay, scale: f64, digits: usize) -> String {
-        format!(
-            "B{} {} {}° R{}",
-            self.index,
-            if self.up { "UP" } else { "DOWN" },
-            compact_number(display.of(self.angle_deg), 3),
-            compact_number(self.radius * scale, digits)
-        )
+        self.note_in(display, scale, digits, &BendWords::default())
+    }
+
+    /// [`BendInfo::note`] in a drawing's words and with its decimal mark: `B1 HOCH 90° R2,5`.
+    pub fn note_in(&self, display: AngleDisplay, scale: f64, digits: usize, words: &BendWords) -> String {
+        let angle = compact_number(display.of(self.angle_deg), 3);
+        let radius = compact_number(self.radius * scale, digits);
+        let way = if self.up { &words.up } else { &words.down };
+        format!("B{} {way} {}° R{}", self.index, words.marker.written(&angle), words.marker.written(&radius))
+    }
+}
+
+/// The words a bend's note is written with, and its decimal mark: English and a point unless a
+/// drawing gives its own (#22084).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BendWords {
+    pub up: String,
+    pub down: String,
+    pub marker: DecimalMarker,
+}
+
+impl Default for BendWords {
+    fn default() -> Self {
+        BendWords { up: "UP".into(), down: "DOWN".into(), marker: DecimalMarker::Point }
     }
 }
 

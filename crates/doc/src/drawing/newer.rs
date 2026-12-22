@@ -10,6 +10,7 @@ use solidcraft_geom::revision::{self, RevisionRow, Tag};
 use super::image::{self, ImageFile, SheetImage};
 use super::table::{Kind, SheetTable};
 use super::view::{View, ViewKind};
+use super::words;
 use super::{
     Anchor, Balloon, Dimension, Drawing, FillPaint, Note, Owner, PatternSnapshot, PlacedSymbol, RECORD_FIELDS, RevisionRecord, Sheet, SheetSketch,
     SketchFill, Source, Symbol, damaged, ids,
@@ -34,6 +35,8 @@ pub struct NewerDrawing {
     protected: BTreeSet<u64>,
     pub(super) reserved: BTreeSet<u64>,
     parts: BTreeMap<String, Blob>,
+    /// What [`words`] set aside for records this build can't read.
+    words: BTreeMap<String, Value>,
 }
 
 /// The parsed value is used for validation and references. The original text travels with it.
@@ -131,6 +134,7 @@ impl NewerDrawing {
             protected: BTreeSet::new(),
             reserved: BTreeSet::new(),
             parts: BTreeMap::new(),
+            words: BTreeMap::new(),
         }
     }
 
@@ -166,6 +170,14 @@ impl NewerDrawing {
         {
             self.not_understood.push("drafting profile".into());
             self.fields.push(("drafting_profile".into(), Retained::new(profile, raw.get("drafting_profile").copied())));
+        }
+
+        // A later build's way of keeping its words apart: the words read in English, and it goes back.
+        if !words::readable(value)
+            && let Some(kept) = value.as_object_mut().and_then(|top| top.remove(words::FIELD))
+        {
+            self.not_understood.push("built-in words".into());
+            self.fields.push((words::FIELD.into(), Retained::new(kept, raw.get(words::FIELD).copied())));
         }
 
         // Accept the older inline image representation too. Keep all image records in the form
@@ -239,6 +251,7 @@ impl NewerDrawing {
         plan.follow_dependencies();
         plan.keep_unused_images(value);
         plan.take(value, &raw, self);
+        self.words = words::without_record(value);
 
         if let Some(revisions) = value.get("revisions")
             && RevisionRecord::deserialize(revisions).map_or(true, |record| record.per_sheet)
@@ -338,6 +351,10 @@ impl NewerDrawing {
     }
 
     pub(super) fn saved_record(&self, mut value: Value) -> Result<SavedValue<'_>> {
+        if let Some(top) = value.as_object_mut().filter(|_| !self.words.is_empty()) {
+            let words = top.entry(words::FIELD).or_insert_with(|| Value::Object(Default::default()));
+            words.as_object_mut().into_iter().for_each(|words| words.extend(self.words.clone()));
+        }
         let mut revisions = value.get_mut("revisions").map(Value::take).unwrap_or_else(|| serde_json::json!({"rows": []}));
         let mut saved_revisions = BTreeMap::new();
         let mut restored = BTreeMap::new();

@@ -108,7 +108,8 @@ pub struct SheetMetal {
 }
 
 impl SheetMetal {
-    /// What `bodies` agree on, written in `units` with decimal mark `marker` (the drawing's language's).
+    /// What `bodies` agree on, written in `units` with decimal mark `marker` (the drawing's own,
+    /// [`Drawing::decimal_marker`]).
     pub fn of(bodies: &[SheetBody], units: &str, marker: DecimalMarker) -> SheetMetal {
         let length = |mm: f64| mm.is_finite().then(|| marker.written(&format_length(mm, units, SHEET_DECIMALS)).into_owned());
         let agreed = |read: &dyn Fn(&SheetBody) -> Option<String>| {

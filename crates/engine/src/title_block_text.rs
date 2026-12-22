@@ -105,7 +105,9 @@ pub fn shown_with(s: &Session, tree: &mut Tree<'_>, d: &Drawing, at: usize, mut 
             let value = values.text(content);
             let cell = match sheet.title_block_overrides.get(name) {
                 Some(over) => {
-                    let text = crate::paper_words::resolve(&d.language, over).into_owned();
+                    let text = crate::paper_words::resolve(&d.language, over);
+                    // A built-in template's note writes its tolerances as the dimensions beside it do.
+                    let text = if over.message().is_some() { d.decimal_marker().written_in(&text).into_owned() } else { text.into_owned() };
                     CellText { name: name.clone(), text, replaced: Some(value) }
                 }
                 None => CellText { name: name.clone(), text: value, replaced: None },
@@ -193,7 +195,7 @@ impl<'a> SheetValues<'a> {
         // Its name as the drawing prints it: a default name in the drawing's language, as the screen
         // shows it (#19884), so an untitled design's Title cell reads "Sans titre" in French.
         let name = match component {
-            Documented::Present(component) => Some(crate::paper_words::given_name(&self.drawing.language, component.name)),
+            Documented::Present(component) => Some(crate::paper_words::given_name(self.drawing.words_language(), component.name)),
             Documented::Gone | Documented::Nothing => None,
         };
         let component = match (component, name.as_deref()) {
@@ -274,6 +276,7 @@ fn format_mass(grams: f64, unit: MassUnit) -> String {
 pub fn lay(block: &TitleBlock, layout: &TitleBlockLayout, fonts: &PaperFonts, shown: &[CellText], language: &str, dates: DateFormat) -> Laid {
     let mut out = Laid::default();
     let right_to_left = right_to_left(language);
+    let shown_in = |name: &str| shown.iter().find(|shown| shown.name == name).map(|shown| shown.text.as_str());
     for (cell, placed) in block.cells.iter().zip(&layout.cells) {
         let mut notes = Vec::new();
         let label = cell.label.as_ref().zip(placed.label_at);
@@ -282,7 +285,9 @@ pub fn lay(block: &TitleBlock, layout: &TitleBlockLayout, fonts: &PaperFonts, sh
         let label =
             label.map(|(label, at)| (crate::paper_words::resolve(language, &label.text), label.cap_mm, label.align.on_paper(right_to_left), at));
         let hint = match (&cell.kind, &label) {
-            (CellKind::Text(text), Some((words, cap_mm, side, at))) if text.date_format && shows_a_date(&text.content) => {
+            (CellKind::Text(text), Some((words, cap_mm, side, at)))
+                if text.date_format && shows_a_date(&text.content) && dates.stands_by(shown_in(&cell.name).unwrap_or_default()) =>
+            {
                 date_hint(dates, words, *cap_mm, *side, *at, width, fonts)
             }
             _ => None,
@@ -298,8 +303,8 @@ pub fn lay(block: &TitleBlock, layout: &TitleBlockLayout, fonts: &PaperFonts, sh
             label_lines(&words, cap_mm, width, side, fonts, &mut notes).map(|lines| (lines, at + Vec2::new(across, 0.0)))
         });
         let hint = hint.map(|hint| Ok((hint.lines, hint.at)));
-        let value = match (&cell.kind, shown.iter().find(|shown| shown.name == cell.name)) {
-            (CellKind::Text(text), Some(value)) => Some(value_lines(text, placed.value_box, fonts, &value.text, right_to_left, &mut notes)),
+        let value = match (&cell.kind, shown_in(&cell.name)) {
+            (CellKind::Text(text), Some(value)) => Some(value_lines(text, placed.value_box, fonts, value, right_to_left, &mut notes)),
             _ => None,
         };
         for text in [label, value, hint].into_iter().flatten() {
@@ -342,7 +347,8 @@ struct DateHint {
 /// `words` is the label, at `cap_mm` on `side` from `at`, in a cell `width` wide inside its padding. A
 /// label too long to leave the hint room is set smaller, down to [`HINTED_LABEL_MM`]; past that, and in
 /// a cell without a label on one side, there is no hint, and the label is as it would be without one.
-/// Nor is there one for [`DateFormat::Computer`], whose dates are in no one format.
+/// Nor is there one for [`DateFormat::Computer`], whose dates are in no one format, nor beside a date
+/// that isn't written in the format ([`DateFormat::stands_by`]).
 /// The date itself never moves for it.
 fn date_hint(dates: DateFormat, words: &str, cap_mm: f64, side: HAlign, at: Vec2, width: f64, fonts: &PaperFonts) -> Option<DateHint> {
     let across = match side {

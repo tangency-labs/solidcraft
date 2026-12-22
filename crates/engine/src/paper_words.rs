@@ -5,12 +5,12 @@
 //! language.
 //!
 //! - [`resolve`] is the one rule every layout calls: typed text as it is; a message in the
-//!   drawing's language, from the catalog the host installed (exact tag, then its base language),
-//!   in logical order, as paper sets right-to-left text itself.
+//!   drawing's language, from the catalog the host installed for it ([`translated`]), in logical
+//!   order, as paper sets right-to-left text itself.
 //! - Without that catalog's word (the CLI and MCP install none yet) a message prints its English
 //!   ([`MESSAGES`]), which a test keeps equal to the catalog's, as `plugin::messages` does.
-//! - [`in_english`] reads a title block as English prints it, so a block a drawing saved before
-//!   this change, its labels typed in English, still counts as the built-in one.
+//! - [`built_in_block`] says which built-in title block a block is, one the last release saved, its
+//!   labels typed in English and its date cell narrower, among them.
 //! - [`default_name`] is the one rule for the names SolidCraft gives a design and its parts
 //!   (`Untitled`, `Sketch1`, `Body2`, `Component3`), which the screen and paper both ask: the
 //!   screen in its display order, paper ([`given_name`]) in reading order. So a design never named
@@ -21,54 +21,15 @@
 //! and a lookup only when it is a default name.
 
 use std::borrow::Cow;
+use std::sync::LazyLock;
 
+use solidcraft_doc::drawing::Drawing;
+use solidcraft_doc::hardware_catalog::HardwareKind;
+use solidcraft_doc::sheet::BendWords;
 use solidcraft_geom::cell::{CellAlign, PaperText};
-use solidcraft_geom::title_block::{CellKind, TitleBlock};
+use solidcraft_geom::title_block::{self, CellKind, TitleBlock};
 
-/// The built-in paper messages and their English text: the labels of the built-in title blocks
-/// (`drawing.paper.cell.<cell>`), the headings of a new table (`drawing.paper.heading.<column>`), the
-/// words a built-in template gives its cells (`drawing.paper.template.*`) and the words of a new view
-/// label (`drawing.paper.view_label.*`).
-pub const MESSAGES: &[(&str, &str)] = &[
-    ("drawing.paper.callout.through", "THRU"),
-    ("drawing.paper.cell.approved_by", "Approved by"),
-    ("drawing.paper.cell.created_by", "Created by"),
-    ("drawing.paper.cell.date_of_issue", "Date of issue"),
-    ("drawing.paper.cell.department", "Department"),
-    ("drawing.paper.cell.document_status", "Document status"),
-    ("drawing.paper.cell.document_type", "Document type"),
-    ("drawing.paper.cell.finish", "Finish"),
-    ("drawing.paper.cell.general_tolerances", "General tolerances"),
-    ("drawing.paper.cell.identification_number", "Identification number"),
-    ("drawing.paper.cell.language", "Lang."),
-    ("drawing.paper.cell.legal_owner", "Legal owner"),
-    ("drawing.paper.cell.mass", "Mass"),
-    ("drawing.paper.cell.material", "Material"),
-    ("drawing.paper.cell.projection", "Projection"),
-    ("drawing.paper.cell.revision", "Revision"),
-    ("drawing.paper.cell.scale", "Scale"),
-    ("drawing.paper.cell.sheet", "Sheet"),
-    ("drawing.paper.cell.title", "Title"),
-    ("drawing.paper.cell.units", "Dimensions in"),
-    ("drawing.paper.heading.ballooned", "BALLOONED"),
-    ("drawing.paper.heading.checker", "CHECKED"),
-    ("drawing.paper.heading.date", "DATE"),
-    ("drawing.paper.heading.description", "DESCRIPTION"),
-    ("drawing.paper.heading.designer", "DRAWN"),
-    ("drawing.paper.heading.item", "ITEM"),
-    ("drawing.paper.heading.mass", "MASS"),
-    ("drawing.paper.heading.material", "MATERIAL"),
-    ("drawing.paper.heading.name", "NAME"),
-    ("drawing.paper.heading.quantity", "QTY"),
-    ("drawing.paper.heading.revision", "REV"),
-    ("drawing.paper.template.assembly_note", "Unless stated: positions ±0.5 mm, angles ±1°. Part tolerances: part drawings."),
-    ("drawing.paper.template.assembly_type", "Assembly"),
-    ("drawing.paper.template.part_note", "Unless stated: linear ±0.2 mm, angles ±0.5°. Break sharp edges 0.2 mm."),
-    ("drawing.paper.template.part_type", "Part drawing"),
-    ("drawing.paper.view_label.detail", "DETAIL"),
-    ("drawing.paper.view_label.scale", "SCALE"),
-    ("drawing.paper.view_label.view", "VIEW"),
-];
+pub use solidcraft_doc::drawing::words::{MESSAGES, english};
 
 /// What `text` prints in a drawing written in `language` (its BCP 47 tag): typed text as typed; a
 /// built-in message in that language, else in English, else its id, which no catalog has.
@@ -86,21 +47,31 @@ pub fn word<'i>(language: &str, id: &'i str) -> &'i str {
     translated(language, id).or_else(|| english(id)).unwrap_or(id)
 }
 
-/// Message `id`'s English, as the CLI prints it.
-pub fn english(id: &str) -> Option<&'static str> {
-    MESSAGES.iter().find(|(known, _)| *known == id).map(|(_, text)| *text)
-}
-
-/// Message `id` in the installed catalog for `language` or, failing that, its base language
-/// (`fr-CA`, then `fr`), in reading order; none when neither catalog has it. Read through
+/// Message `id` in the installed catalog a drawing in `language` reads ([`catalog`]), in reading order;
+/// none when that catalog lacks it. Read through
 /// [`Locale::reading`](solidcraft_ui_text::Locale::reading): the app embeds most catalogs as a
 /// table with no JSON, so the catalog's JSON alone would read as empty there. The app reads by it a
 /// word it types onto a drawing for someone, a revision table's First Issue.
 pub fn translated(language: &str, id: &str) -> Option<&'static str> {
-    let base = language.split(['-', '_']).next().unwrap_or(language);
-    [language, base].into_iter().find_map(|tag| {
-        let catalog = solidcraft_ui_text::locales().iter().find(|catalog| catalog.id.eq_ignore_ascii_case(tag))?;
-        solidcraft_ui_text::Locale::new(catalog).reading(id)
+    solidcraft_ui_text::Locale::new(catalog(language)?).reading(id)
+}
+
+/// The installed catalog for a drawing in `language`: the tag's own (`zh-TW`), else the one the app
+/// would pick for a computer in that language ([`solidcraft_ui_text::match_system_tags`]: `fr` for
+/// `fr-CA`, Traditional Chinese for `zh-HK` and `zh-Hant`, `he` for Hebrew's older `iw`), else the first
+/// of the same language (`pt-BR` for `pt`). One catalog, never a second behind it: a word Traditional
+/// Chinese lacks reads in English, not in Simplified.
+fn catalog(language: &str) -> Option<&'static solidcraft_ui_text::Catalog> {
+    let installed = solidcraft_ui_text::locales();
+    let named = |id: &str| installed.iter().copied().find(|catalog| catalog.id.eq_ignore_ascii_case(id));
+    let base = |tag: &str| tag.split(['-', '_']).next().unwrap_or_default().to_ascii_lowercase();
+    named(&language.replace('_', "-")).or_else(|| {
+        // English is also what it answers for a language no catalog has.
+        let matched = named(solidcraft_ui_text::match_system_tags(&[language.to_string()]))?;
+        if base(matched.id) != "en" || base(language) == "en" {
+            return Some(matched);
+        }
+        installed.iter().copied().find(|catalog| base(catalog.id) == base(language))
     })
 }
 
@@ -128,6 +99,23 @@ pub fn default_name<'m>(text: &str, message: impl FnOnce(&'static str) -> Option
     None
 }
 
+/// What a parts list in `language` calls press-in hardware of `kind`.
+pub(crate) fn hardware_name(language: &str, kind: HardwareKind) -> &'static str {
+    let id = match kind {
+        HardwareKind::Nut => "drawing.paper.hardware.nut",
+        HardwareKind::FlushNut => "drawing.paper.hardware.flush_nut",
+        HardwareKind::Stud => "drawing.paper.hardware.stud",
+        HardwareKind::Standoff => "drawing.paper.hardware.standoff",
+    };
+    word(language, id)
+}
+
+/// The words and the decimal mark drawing `d` writes a flat pattern's bend notes with.
+pub(crate) fn bend_words(d: &Drawing) -> BendWords {
+    let said = |id: &'static str| word(d.words_language(), id).to_string();
+    BendWords { up: said("drawing.paper.bend.up"), down: said("drawing.paper.bend.down"), marker: d.decimal_marker() }
+}
+
 /// A new design's name and the message that says it in a language.
 pub(crate) const UNTITLED: (&str, &str) = ("Untitled", "ui.untitled");
 /// The default names SolidCraft numbers (`Sketch1`, `Body2`, `Component3`): the name before its
@@ -147,7 +135,7 @@ pub fn given_name<'t>(language: &str, text: &'t str) -> Cow<'t, str> {
 /// it (#22084): two blocks that print the same in English are the same block, whichever of them
 /// types its labels and whichever names built-in messages, and whichever saves its words at their
 /// start and whichever at the left, as a block saved before starts did.
-pub fn in_english(block: &TitleBlock) -> TitleBlock {
+pub(crate) fn in_english(block: &TitleBlock) -> TitleBlock {
     let in_english = |align: CellAlign| CellAlign::from(align.on_paper(false));
     let mut english = block.clone();
     for cell in &mut english.cells {
@@ -160,6 +148,37 @@ pub fn in_english(block: &TitleBlock) -> TitleBlock {
         }
     }
     english
+}
+
+/// A title block SolidCraft offers by name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BuiltInBlock {
+    Standard,
+    Compact,
+}
+
+/// Which built-in block `block` is, as a drawing has it now or as the last release saved it: its words
+/// as messages or as their English, and with the date's format or from before it
+/// ([`title_block::before_date_formats`]). None for a block of someone's own.
+pub fn built_in_block(block: &TitleBlock) -> Option<BuiltInBlock> {
+    static BLOCKS: LazyLock<[(BuiltInBlock, TitleBlock); 4]> = LazyLock::new(|| {
+        let (standard, compact) = (title_block::default_block(), title_block::compact_block());
+        let before = [title_block::before_date_formats(standard.clone()), title_block::before_date_formats(compact.clone())];
+        let [old_standard, old_compact] = before;
+        [
+            (BuiltInBlock::Standard, in_english(&standard)),
+            (BuiltInBlock::Compact, in_english(&compact)),
+            (BuiltInBlock::Standard, in_english(&old_standard)),
+            (BuiltInBlock::Compact, in_english(&old_compact)),
+        ]
+    });
+    // Most blocks of someone's own differ in their size or their cells already.
+    let alike = |known: &TitleBlock| known.size_mm == block.size_mm && known.cells.len() == block.cells.len();
+    if !BLOCKS.iter().any(|(_, known)| alike(known)) {
+        return None;
+    }
+    let english = in_english(block);
+    BLOCKS.iter().find(|(_, known)| *known == english).map(|(name, _)| *name)
 }
 
 /// The pseudo-language of the engine's test catalogs (G2, #19884): every paper message and default
@@ -276,8 +295,10 @@ mod tests {
         }
         // And nothing here that nothing names.
         let mut ids: std::collections::BTreeSet<&str> = named.iter().filter_map(PaperText::message).collect();
-        // And the word a through hole's callout ends with.
-        ids.insert(crate::drawing_hardware_callout::THROUGH);
+        // And the words no record holds: a callout's, press-in hardware's, a bend's and First Issue.
+        let read = ["drawing.paper.bend.", "drawing.paper.callout.", "drawing.paper.hardware.", "revision."];
+        ids.extend(MESSAGES.iter().map(|(id, _)| *id).filter(|id| read.iter().any(|start| id.starts_with(start))));
+        assert!(ids.contains(crate::drawing_hardware_callout::THROUGH));
         assert_eq!(ids.len(), MESSAGES.len());
         assert!(MESSAGES.windows(2).all(|pair| pair[0].0 < pair[1].0), "sorted by id, once each");
     }
@@ -317,6 +338,24 @@ mod tests {
         assert_eq!([resolve("zh-TW", &view), resolve("zh", &view)], ["視圖", "视图"], "the exact tag's word, not its base language's");
         assert_eq!(resolve("fr", &PaperText::built_in("drawing.paper.cell.mass")), "Mass", "the test catalog lacks it");
         assert_eq!(resolve("ja", &title), "Title", "no catalog: English");
+    }
+
+    /// Any tag of a language reads its catalog (#22084): the regions and the script of Traditional
+    /// Chinese Traditional, any other Chinese Simplified, and Hebrew by its older code. A word Traditional
+    /// Chinese lacks reads in English, never in Simplified.
+    #[test]
+    fn a_regional_tag_reads_its_languages_catalog() {
+        install_test_catalogs();
+        let view = PaperText::built_in("drawing.paper.view_label.view");
+        for (language, word) in
+            [("zh-HK", "視圖"), ("zh-Hant", "視圖"), ("zh_TW", "視圖"), ("zh-Hans-CN", "视图"), ("zh-SG", "视图"), ("fr-CH", "VUE"), ("sw", "VIEW")]
+        {
+            assert_eq!(resolve(language, &view), word, "{language}");
+        }
+        assert_eq!(given_name("iw", "Untitled"), given_name("he", "Untitled"));
+        for language in ["zh-TW", "zh-HK"] {
+            assert_eq!(resolve(language, &PaperText::built_in("drawing.paper.view_label.scale")), "SCALE", "{language}: not Simplified");
+        }
     }
 
     /// A name SolidCraft gives by default prints in the drawing's language (#19884), by its exact tag

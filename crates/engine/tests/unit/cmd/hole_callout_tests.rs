@@ -453,13 +453,14 @@ fn hostile_callout_input_is_refused_without_a_panic() {
 
 /// A through hole's word with no catalogs installed, as on the command line (#22084): German keeps
 /// DURCH, as before the word was a drawing message, a drawing's language reaches it, and every other
-/// language writes the English. The app's catalogs give the rest their own word.
+/// language writes the English. The app's catalogs give the rest their own word. The languages here have
+/// no catalog in the engine's tests either, so a test beside this one that installs those changes nothing.
 #[test]
 fn a_through_holes_word_with_no_catalogs_keeps_durch_and_the_english() {
     let mut s = crate::session();
     bearing_block(&mut s);
     run(&mut s, "solid.hole", json!({"position": [10, 30, 40], "diameter": 6.6, "name": "H"}));
-    for (language, word) in [("de-AT", "DURCH"), ("fr", "THRU"), ("ja", "THRU"), ("en-GB", "THRU")] {
+    for (language, word) in [("de-AT", "DURCH"), ("it", "THRU"), ("ja", "THRU"), ("en-GB", "THRU")] {
         let shown = lines(&callout_with(&mut s, "H", None, json!({"language": language})));
         assert_eq!(shown, [format!("Ø6.60 {word}")], "{language}");
     }

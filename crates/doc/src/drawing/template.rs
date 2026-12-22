@@ -133,6 +133,7 @@ pub fn instantiate(template: &Drawing, name: &str, taken: &BTreeSet<u64>, id_sou
     if drawing.dates == DateFormat::Computer {
         drawing.dates = DateFormat::default();
     }
+    drawing.prints_as_saved = false;
     for sheet in &mut drawing.sheets {
         let sheet = Arc::make_mut(sheet);
         sheet.id = fresh(sheet.id)?;

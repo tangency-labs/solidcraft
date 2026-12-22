@@ -98,10 +98,10 @@ pub fn edge_points(sheets: &SurfaceSheets, hole: &HardwareRef) -> std::result::R
 }
 
 /// The text of `h`, one line: the count when more than one (before or after, as the style puts a hole
-/// callout's), the kind in capitals in the style's language, the thread, and a stud's or standoff's length
-/// after a `×`. A length in whole millimetres has no decimals, as a size in a catalogue is written; any
-/// other length has the style's.
-pub fn text(h: &Hardware, style: &TextStyle) -> Result<Vec<String>> {
+/// callout's), `name`, what the drawing calls its kind in capitals, the thread, and a stud's or standoff's
+/// length after a `×`. A length in whole millimetres has no decimals, as a size in a catalogue is
+/// written; any other length has the style's.
+pub fn text(h: &Hardware, name: &str, style: &TextStyle) -> Result<Vec<String>> {
     style.validate()?;
     let (count, after) = match (h.count > 1, style.count) {
         (false, _) => (String::new(), String::new()),
@@ -117,12 +117,13 @@ pub fn text(h: &Hardware, style: &TextStyle) -> Result<Vec<String>> {
         None => String::new(),
     };
     let thread = style.marker.written(&h.thread);
-    Ok(vec![format!("{count}{} {thread}{length}{after}", name(h.kind, &style.language))])
+    Ok(vec![format!("{count}{name} {thread}{length}{after}")])
 }
 
-/// The name of `kind` on a drawing in `language` (its primary subtag), in capitals; English for a
-/// language without its own words yet, as a hole callout's words are.
-fn name(kind: HardwareKind, language: &str) -> &'static str {
+/// The name of `kind` on a drawing in `language` (its primary subtag), in capitals, as it was before the
+/// name was a drawing message (#22084): German's, and English for any other language. What a drawing
+/// saved before still prints, and what prints where no catalog has the message (the command line).
+pub fn saved_name(kind: HardwareKind, language: &str) -> &'static str {
     let primary = language.split('-').next().unwrap_or_default().to_ascii_lowercase();
     match (primary.as_str(), kind) {
         ("de", HardwareKind::Nut) => "EINPRESSMUTTER",
@@ -156,14 +157,19 @@ mod tests {
         Hardware { body: "Plate".into(), kind, thread: "M4".into(), length, count }
     }
 
+    /// `h`'s text with the name an older drawing gives it in the style's language.
+    fn said(h: &Hardware, style: &TextStyle) -> Vec<String> {
+        text(h, saved_name(h.kind, &style.language), style).unwrap()
+    }
+
     #[test]
     fn text_has_the_count_the_kind_the_thread_and_a_length() {
         let nuts = Hardware { thread: "M5".into(), ..hardware(HardwareKind::FlushNut, None, 4) };
-        assert_eq!(text(&nuts, &style()).unwrap(), ["4× FLUSH NUT M5"]);
-        assert_eq!(text(&hardware(HardwareKind::Stud, Some(10.0), 2), &style()).unwrap(), ["2× STUD M4 × 10"]);
-        assert_eq!(text(&hardware(HardwareKind::Standoff, Some(6.35), 1), &style()).unwrap(), ["STANDOFF M4 × 6.35"]);
+        assert_eq!(said(&nuts, &style()), ["4× FLUSH NUT M5"]);
+        assert_eq!(said(&hardware(HardwareKind::Stud, Some(10.0), 2), &style()), ["2× STUD M4 × 10"]);
+        assert_eq!(said(&hardware(HardwareKind::Standoff, Some(6.35), 1), &style()), ["STANDOFF M4 × 6.35"]);
         let bad = TextStyle { units: "furlong".into(), ..style() };
-        assert!(text(&nuts, &bad).is_err());
+        assert!(text(&nuts, "FLUSH NUT", &bad).is_err());
     }
 
     /// The name follows the drawing's language as a hole callout's words do, and the count goes where
@@ -172,13 +178,13 @@ mod tests {
     fn the_name_follows_the_language_and_the_count_its_place() {
         let nuts = Hardware { thread: "M5".into(), ..hardware(HardwareKind::FlushNut, None, 2) };
         let de = TextStyle { language: "de-DE".into(), ..style() };
-        assert_eq!(text(&nuts, &de).unwrap(), ["2× BÜNDIGE EINPRESSMUTTER M5"]);
+        assert_eq!(said(&nuts, &de), ["2× BÜNDIGE EINPRESSMUTTER M5"]);
         // A language without its own words yet is written in English.
-        assert_eq!(text(&nuts, &TextStyle { language: "ja".into(), ..style() }).unwrap(), ["2× FLUSH NUT M5"]);
+        assert_eq!(said(&nuts, &TextStyle { language: "ja".into(), ..style() }), ["2× FLUSH NUT M5"]);
         let after = TextStyle { count: CountPlace::After, ..style() };
-        assert_eq!(text(&nuts, &after).unwrap(), ["FLUSH NUT M5 (x2)"]);
+        assert_eq!(said(&nuts, &after), ["FLUSH NUT M5 (x2)"]);
         let stud = hardware(HardwareKind::Stud, Some(10.0), 1);
-        assert_eq!(text(&stud, &de).unwrap(), ["EINPRESSBOLZEN M4 × 10"]);
+        assert_eq!(said(&stud, &de), ["EINPRESSBOLZEN M4 × 10"]);
     }
 
     /// A comma drawing writes a length's and a thread's decimals with a comma, as its hole
@@ -186,10 +192,10 @@ mod tests {
     #[test]
     fn a_comma_drawing_writes_a_lengths_and_a_threads_decimals_with_a_comma() {
         let comma = TextStyle { marker: DecimalMarker::Comma, ..style() };
-        assert_eq!(text(&hardware(HardwareKind::Standoff, Some(6.35), 1), &comma).unwrap(), ["STANDOFF M4 × 6,35"]);
+        assert_eq!(said(&hardware(HardwareKind::Standoff, Some(6.35), 1), &comma), ["STANDOFF M4 × 6,35"]);
         let fine = Hardware { thread: "M3.5x0.6".into(), ..hardware(HardwareKind::Stud, Some(10.0), 2) };
-        assert_eq!(text(&fine, &comma).unwrap(), ["2× STUD M3,5x0,6 × 10"]);
-        assert_eq!(text(&fine, &style()).unwrap(), ["2× STUD M3.5x0.6 × 10"]);
+        assert_eq!(said(&fine, &comma), ["2× STUD M3,5x0,6 × 10"]);
+        assert_eq!(said(&fine, &style()), ["2× STUD M3.5x0.6 × 10"]);
     }
 
     #[test]

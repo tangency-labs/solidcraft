@@ -224,6 +224,33 @@ fn an_older_drawing_dates_as_the_computer_until_a_format_is_picked() {
     }
 }
 
+/// A date that could be two days, or none, in the drawing's format isn't taken (#22084): OK says so in the
+/// app's language with the format to type it in, and the window stays with what was typed. One that can
+/// only be one day is saved as that day, and text that isn't a date as typed.
+#[test]
+fn ok_refuses_a_date_that_could_be_two_days() {
+    let mut h = drawing();
+    h.app.preferences.language = "de".into();
+    open_on(&mut h.app, DAY);
+    let ok = |h: &mut Harness, date: &str| {
+        if let Some(window) = h.app.revision_dialog.as_mut() {
+            window.date = date.into();
+        }
+        h.frames(3);
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(3);
+        h.app.revision_dialog.as_ref().map(|window| (window.date.clone(), window.error.clone().unwrap_or_default()))
+    };
+    let (kept, error) = ok(&mut h, "02/12/2026").expect("the window stays");
+    assert_eq!(kept, "02/12/2026");
+    assert!(error.contains("02/12/2026") && error.contains("YYYY-MM-DD") && error.contains("Zeichnung"), "{error}");
+    assert_eq!(rows(&mut h).as_array().map(Vec::len), Some(0), "no row");
+    assert_eq!(ok(&mut h, "21/12/2026"), None);
+    open_on(&mut h.app, DAY);
+    assert_eq!(ok(&mut h, "TBC"), None);
+    assert_eq!((rows(&mut h)[0]["date"].clone(), rows(&mut h)[1]["date"].clone()), (json!("2026-12-21"), json!("TBC")));
+}
+
 /// A new drawing isn't offered the computer's order: only a drawing that has it lists it.
 #[test]
 fn a_new_drawing_lists_only_the_formats() {
@@ -258,14 +285,25 @@ fn the_windows_labels_are_translated_once() {
 
 /// The first row a placed revision table gives a drawing is in the drawing's language, not the app's,
 /// and in reading order, as the sheet sets right-to-left text itself (#22084); a regional tag reads its
-/// base language, and one without the words prints English.
+/// language's, Traditional Chinese its own, and one no catalog has English.
 #[test]
 fn the_first_rows_words_are_in_the_drawings_language() {
     crate::i18n::install();
     let mut h = drawing();
     h.app.preferences.language = "ja".into();
-    for (language, words) in [("de", "Erstausgabe"), ("de-AT", "Erstausgabe"), ("ar", "الإصدار الأول"), ("en", "First Issue"), ("fi", "First Issue")]
-    {
+    for (language, words) in [
+        ("de", "Erstausgabe"),
+        ("de-AT", "Erstausgabe"),
+        ("ar", "الإصدار الأول"),
+        ("en", "First Issue"),
+        ("fi", "Ensimmäinen julkaisu"),
+        ("fr", "Première édition"),
+        ("pt", "Primeira emissão"),
+        ("zh", "首次发布"),
+        ("zh-TW", "首次發行"),
+        ("zh-HK", "首次發行"),
+        ("sw", "First Issue"),
+    ] {
         h.app.run("drawing.set", json!({"language": language})).unwrap();
         assert_eq!(first_row(&h.app)["description"], words, "{language}");
     }

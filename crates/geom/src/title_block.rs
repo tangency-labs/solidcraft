@@ -246,6 +246,24 @@ pub fn compact_block() -> TitleBlock {
     block
 }
 
+/// Built-in block `block` as it was before its date cell gave the date's format (#22084): that cell 12 mm
+/// narrower, Created by and Approved by 6 mm wider each, and no format. What a drawing made with a
+/// built-in block until then has saved, but for its words.
+pub fn before_date_formats(mut block: TitleBlock) -> TitleBlock {
+    for cell in &mut block.cells {
+        match cell.name.as_str() {
+            "created_by" => cell.rect_mm = [-180.0, 14.0, -121.0, 24.0],
+            "approved_by" => cell.rect_mm = [-121.0, 14.0, -62.0, 24.0],
+            "date_of_issue" => cell.rect_mm = [-62.0, 14.0, -30.0, 24.0],
+            _ => {}
+        }
+        if let CellKind::Text(text) = &mut cell.kind {
+            text.date_format = false;
+        }
+    }
+    block
+}
+
 /// The compact block's height: the top of its twelve cells.
 const COMPACT_HEIGHT_MM: f64 = 49.0;
 

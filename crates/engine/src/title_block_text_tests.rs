@@ -32,6 +32,112 @@ fn drawing() -> (Session, u64) {
     (s, sheet)
 }
 
+/// The design SolidCraft 0.69.0 saved with a drawing of it (`asme-zone-strip-0.69.0.sc`: one box, nobody
+/// having named the design, and one sheet with the built-in title block), its file changed by `edit` to
+/// what that release would have saved for another choice, opened with its drawing: the session, the sheet's
+/// id and the drawing as the file has it.
+fn saved_by_0_69_0(edit: impl FnOnce(&mut Value)) -> (Session, u64, Value) {
+    let mut design: Value = serde_json::from_str(include_str!("tests/fixtures/asme-zone-strip-0.69.0.sc")).unwrap();
+    edit(&mut design);
+    // A folder for each call: tests side by side each open their own.
+    static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let call = CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let folder = crate::tests::Folder::new(&format!("saved-by-0-69-0-{call}"));
+    // A design nobody named takes its file's name as it opens, so that is the name nobody gave it.
+    let path = folder.path("Untitled.sc");
+    std::fs::write(&path, design.to_string()).unwrap();
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    run(&mut s, "drawing.open", json!({"drawing": "Saved ASME"}));
+    let sheet = s.drawing("test").unwrap().sheets[0].id;
+    (s, sheet, design["drawings"][0].clone())
+}
+
+/// A drawing 0.69.0 saved prints and counts as it did there (#22084): under a comma profile its scale and
+/// mass keep their point, in a French drawing the design nobody named is still Untitled, and its title
+/// block is the built-in one to the sheet panel, with no date format beside its date. Its language or its
+/// profile set again, to the same one too, it follows them as a new drawing does, and undo puts it back.
+#[test]
+fn a_drawing_saved_by_0_69_0_prints_as_it_did_until_its_language_or_profile_is_set() {
+    use crate::paper_words::{BuiltInBlock, built_in_block};
+    crate::paper_words::install_test_catalogs();
+    // ISO 129-1's built-in profile as 0.69.0 saves it.
+    let comma = json!({
+        "id": "iso_129_1", "version": 1, "name": "ISO 129-1", "edition": "ISO 129-1:2018",
+        "number": {"marker": "comma", "groups": false, "leading_zero": true, "trailing_zeros": true, "ties": "half_even"},
+        "length_decimals": 2, "angle_decimals": 2, "tolerance_decimals": 2, "repeat": "times"
+    });
+    let (mut s, sheet, _) = saved_by_0_69_0(|design| {
+        let drawing = &mut design["drawings"][0];
+        drawing["language"] = json!("fr");
+        drawing["drafting_profile"] = comma;
+        drawing["sheets"][0]["scale"] = json!("1:2.5");
+    });
+    let shown = |s: &mut Session| {
+        let cells = cells(s);
+        ["title", "scale", "mass", "document_type"]
+            .map(|name| cells.iter().find(|cell| cell["name"] == name).unwrap()["text"].as_str().unwrap_or_default().to_string())
+    };
+    let old = shown(&mut s);
+    assert_eq!((old[0].as_str(), old[1].as_str(), old[3].as_str()), ("Untitled", "1:2.5", "Part drawing"));
+    assert!(old[2].contains('.') && !old[2].contains(','), "{old:?}");
+    let drawn = runs(&s, sheet);
+    find(&drawn, "Title");
+    assert!(drawn.iter().all(|run| !["YYYY-MM-DD", "Titre", "Sans titre"].contains(&run.text.as_str())));
+    let block = s.drawing("test").unwrap().sheets[0].title_block.clone().unwrap();
+    assert_eq!(built_in_block(&block), Some(BuiltInBlock::Standard));
+    for set in [json!({"language": "fr"}), json!({"profile": "iso_129_1"})] {
+        run(&mut s, "drawing.set", set.clone());
+        let now = shown(&mut s);
+        assert_eq!((now[0].as_str(), now[1].as_str(), now[2].as_str()), ("Sans titre", "1:2,5", old[2].replace('.', ",").as_str()), "{set}");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(shown(&mut s), old, "{set}, undone");
+    }
+}
+
+/// Which built-in title block a sheet has: the standard and the compact one as they are now, in any
+/// language, and as 0.69.0 saved them, its file's own block and that block without its top row; one with
+/// a label or a rectangle of someone's own is neither.
+#[test]
+fn a_built_in_block_is_known_as_any_release_saved_it() {
+    use crate::paper_words::{BuiltInBlock, built_in_block};
+    use solidcraft_geom::title_block::{TitleBlock, compact_block, default_block};
+    let (.., saved) = saved_by_0_69_0(|_| {});
+    let saved = saved["sheets"][0]["title_block"].clone();
+    let read = |block: &Value| serde_json::from_value::<TitleBlock>(block.clone()).unwrap();
+    let mut compact = saved.clone();
+    compact["size_mm"] = json!([180.0, 49.0]);
+    compact["cells"].as_array_mut().unwrap().retain(|cell| cell["rect_mm"][1].as_f64().unwrap() < 49.0);
+    for (block, name) in [
+        (read(&saved), BuiltInBlock::Standard),
+        (read(&compact), BuiltInBlock::Compact),
+        (default_block(), BuiltInBlock::Standard),
+        (compact_block(), BuiltInBlock::Compact),
+    ] {
+        assert_eq!(built_in_block(&block), Some(name));
+        let mut own = block.clone();
+        own.cells[0].label.as_mut().unwrap().text = PaperText::typed("Benennung");
+        assert_eq!(built_in_block(&own), None);
+        let mut own = block;
+        own.cells[2].rect_mm[2] -= 1.0;
+        assert_eq!(built_in_block(&own), None);
+    }
+}
+
+/// A built-in template's note writes its tolerances with the drawing's decimal mark, as the dimensions
+/// under it (#22084); the same words typed over the cell stay as typed.
+#[test]
+fn a_templates_note_writes_its_tolerances_with_the_drawings_mark() {
+    let (mut s, _) = drawing();
+    let note = |s: &mut Session| cells(s).into_iter().find(|cell| cell["name"] == "general_tolerances").unwrap()["text"].clone();
+    let point = "Unless stated: linear ±0.2 mm, angles ±0.5°. Break sharp edges 0.2 mm.";
+    assert_eq!(note(&mut s), point);
+    run(&mut s, "drawing.set", json!({"profile": "iso_129_1"}));
+    assert_eq!(note(&mut s), "Unless stated: linear ±0,2 mm, angles ±0,5°. Break sharp edges 0,2 mm.");
+    typed(&mut s, json!({"general_tolerances": point}));
+    assert_eq!(note(&mut s), point);
+}
+
 /// `cells` typed over the sheet's cells.
 fn typed(s: &mut Session, cells: Value) {
     run(s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block_overrides": cells}));
@@ -379,29 +485,14 @@ fn the_built_in_labels_print_in_the_drawings_language_and_typed_ones_as_typed() 
     assert_eq!(saved["cells"].as_array().unwrap().iter().find(|cell| cell["name"] == "title").unwrap()["label"]["text"], "Benennung");
 }
 
-/// A drawing saved by 0.49.0 prints exactly as before (#19884): its block's labels, and the note and
-/// document type its part template typed over their cells, were saved as English text. So they read
-/// as typed text, print in English whatever the drawing's language, and save again byte for byte. It
-/// is still the built-in block to the sheet panel.
+/// The title block 0.69.0 saved prints as it did in every language (#19884): its labels, and the note and
+/// document type its part template typed over their cells, were saved as English text. So they read as
+/// typed text, print in English whatever the drawing's language, and save again as they were.
 #[test]
 fn a_sheet_saved_before_built_in_words_prints_and_saves_as_it_did() {
-    use solidcraft_doc::drawing::template::{PART_NOTE, PART_TYPE};
-
     crate::paper_words::install_test_catalogs();
-    // The sheet documents the design, so its Title and number cells show the design's name: a typed
-    // one, which prints as typed in every language (a default name would print in the drawing's).
-    let mut s = Session::default();
-    run(&mut s, "file.new", json!({"name": "Bracket"}));
-    run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
-    run(&mut s, "drawing.create", json!({}));
-    let sheet = s.drawing("test").unwrap().sheets[0].id;
-    let english = crate::paper_words::in_english(&solidcraft_geom::title_block::default_block());
-    let old = serde_json::to_string(&english).unwrap();
-    assert!(old.contains(r#""text":"Title""#) && !old.contains("drawing.paper"), "a 0.49.0 block: {old}");
-    let words = |id: &str| crate::paper_words::english(id).unwrap();
-    let old_cells = json!({"document_type": words(PART_TYPE), "general_tolerances": words(PART_NOTE)});
-    let old_block = serde_json::from_str::<Value>(&old).unwrap();
-    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": old_block, "title_block_overrides": old_cells.clone()}));
+    // A named design: the name nobody gave one follows a language that is set, as a new drawing's.
+    let (mut s, sheet, file) = saved_by_0_69_0(|design| design["name"] = json!("Bracket"));
     let before = runs(&s, sheet);
     run(&mut s, "drawing.set", json!({"language": "fr"}));
     let after = runs(&s, sheet);
@@ -413,10 +504,10 @@ fn a_sheet_saved_before_built_in_words_prints_and_saves_as_it_did() {
     let language = placed(&s, "language").rect;
     let others = |runs: Vec<TextRun>| runs.into_iter().filter(|r| !language.contains(r.origin)).collect::<Vec<_>>();
     assert_eq!(others(after), others(before), "the same runs in French as in English");
-    let record = s.drawing("test").unwrap().sheets[0].clone();
-    assert_eq!(serde_json::to_string(record.title_block.as_ref().unwrap()).unwrap(), old);
-    assert_eq!(serde_json::to_value(&record.title_block_overrides).unwrap(), old_cells, "saved as the strings 0.49.0 wrote");
-    assert_eq!(crate::paper_words::in_english(record.title_block.as_ref().unwrap()), english);
+    let saved: Value = serde_json::from_str(&s.drawing("test").unwrap().to_json().unwrap()).unwrap();
+    for key in ["title_block", "title_block_overrides"] {
+        assert_eq!(saved["sheets"][0][key], file["sheets"][0][key], "{key}: saved as 0.69.0 wrote it");
+    }
 }
 
 /// A built-in template's general tolerances and document type print in the drawing's language
@@ -1213,27 +1304,20 @@ fn an_arabic_or_hebrew_drawings_words_start_at_the_right_and_its_numbers_keep_th
     }
 }
 
-/// A block saved before starts (#22084), its labels with no side and its words at the left, opens as
-/// saved in an Arabic drawing: every label and value where it was in English. It saves back as it
-/// was read, and it is still the built-in block.
+/// The block 0.69.0 saved, its labels with no side and its words at the left, opens as saved in an Arabic
+/// drawing (#22084): every label and value where it was in English. It saves back as it was read.
 #[test]
 fn a_block_saved_before_starts_keeps_its_words_at_the_left_in_arabic() {
     crate::paper_words::install_test_catalogs();
-    let (mut s, sheet) = drawing();
-    let english = crate::paper_words::in_english(&solidcraft_geom::title_block::default_block());
-    let old = serde_json::to_string(&english).unwrap();
-    assert!(!old.contains("start") && !old.contains("\"end\""), "a block saved before starts: {old}");
-    run(&mut s, "drawing.sheet.set", json!({"sheet": "Sheet 1", "title_block": serde_json::from_str::<Value>(&old).unwrap()}));
-    typed(&mut s, json!({"title": "Bracket"}));
+    let (mut s, sheet, file) = saved_by_0_69_0(|design| design["name"] = json!("Bracket"));
     let before = runs(&s, sheet);
     run(&mut s, "drawing.set", json!({"language": "ar"}));
     let after = runs(&s, sheet);
     let language = placed(&s, "language").rect;
     let others = |runs: Vec<TextRun>| runs.into_iter().filter(|r| !language.contains(r.origin)).collect::<Vec<_>>();
     assert_eq!(others(after), others(before), "every run where it was");
-    let saved = s.drawing("test").unwrap().sheets[0].title_block.clone().unwrap();
-    assert_eq!(serde_json::to_string(&saved).unwrap(), old);
-    assert_eq!(crate::paper_words::in_english(&solidcraft_geom::title_block::default_block()), crate::paper_words::in_english(&saved));
+    let saved = serde_json::to_value(s.drawing("test").unwrap().sheets[0].title_block.as_ref().unwrap()).unwrap();
+    assert_eq!(saved, file["sheets"][0]["title_block"]);
 }
 
 /// A drawing's date format (#22084). A day typed in it is saved as ISO and shows in it in the title
@@ -1268,9 +1352,12 @@ fn a_revisions_date_shows_in_the_drawings_format_with_its_pattern_over_the_cell(
     let row = reply["row"].clone();
     run(&mut s, "drawing.revision.edit", json!({"row": row, "set": {"date": "TBC"}}));
     find(&runs(&s, sheet), "TBC");
-    // A day typed in another format than the drawing's is text, kept as typed.
-    let edited = run(&mut s, "drawing.revision.edit", json!({"row": row, "set": {"date": "12/21/2026"}}));
-    assert_eq!(edited["rows"][0]["date"], "12/21/2026");
+    assert!(runs(&s, sheet).iter().all(|r| r.text != "DD.MM.YYYY"), "no format stands beside a text it doesn't fit");
+    // A day in another order than the drawing's is refused, in words, and changes nothing.
+    let steps = s.undo.len();
+    let why = s.execute("drawing.revision.edit", &json!({"row": row, "set": {"date": "12/21/2026"}})).unwrap_err().to_string();
+    assert!(why.contains("12/21/2026") && why.contains("DD.MM.YYYY"), "{why}");
+    assert_eq!((s.undo.len(), s.drawing("test").unwrap().revisions.rows()[0].date.as_str()), (steps, "TBC"));
     dates(&mut s, "iso");
     run(&mut s, "drawing.revision.edit", json!({"row": row, "set": {"date": "2026-12-21"}}));
     let drawn = runs(&s, sheet);

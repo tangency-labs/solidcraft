@@ -222,9 +222,11 @@ fn rows_of(s: &Session, d: &Drawing, record: &SheetTable) -> std::result::Result
     let mut listed = bom::list_with(&mut tree, &request, true).map_err(|e| e.to_string())?;
     let reading = d.balloons_by_list();
     let counts: HashMap<String, usize> = balloons_by_row(reading.get(&record.id).map_or(&[], Vec::as_slice), &listed, &tree).into_iter().collect();
-    names_in(&d.language, &mut listed.rows);
+    names_in(d.words_language(), &mut listed.rows);
     let hardware = if list.hardware { tree.press_in_hardware(&listed) } else { Vec::new() };
-    let mut rows = list.rows_with(&listed, s.doc.drawing_units(d), d.decimal_marker(), &hardware);
+    let mut rows = list.rows_with(&listed, s.doc.drawing_units(d), d.decimal_marker(), &hardware, &|kind| {
+        crate::paper_words::hardware_name(d.words_language(), kind).to_string()
+    });
     for row in &mut rows {
         let count = row.fields.get("item").and_then(|item| counts.get(item)).copied().unwrap_or(0);
         row.fields.insert(BALLOONED.to_string(), count.to_string());

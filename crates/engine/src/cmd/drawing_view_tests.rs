@@ -6102,6 +6102,27 @@ fn a_flat_views_bend_note_reads_its_radius_in_the_drawings_units() {
     assert_eq!(written(&s), "B1 UP 90° R1");
 }
 
+/// A flat view writes a bend note in the drawing's language and with its decimal mark (#22084), and
+/// writes it again when either changes; in a drawing saved before that, in English with a point.
+#[test]
+fn a_bend_note_is_in_the_drawings_language() {
+    crate::paper_words::install_test_catalogs();
+    let mut s = sheet_plate();
+    let (id, _) = flat_view(&mut s, json!({"sheet": "Sheet 1", "body": "Plate", "scale": "1:1"}));
+    in_the_model(&mut s, "sheet.bend_notes.add", json!({"body": "Plate"}));
+    run(&mut s, "drawing.set", json!({"units": "in", "language": crate::paper_words::PSEUDO}));
+    let written = |s: &Session| flat_texts(s, id).into_iter().map(|(text, ..)| text).collect::<String>();
+    assert_eq!(written(&s), "B1 ‹UP› 90° R0.0394");
+    run(&mut s, "drawing.set", json!({"profile": "iso_129_1"}));
+    assert_eq!(written(&s), "B1 ‹UP› 90° R0,0394");
+    s.edit_drawing("test", |d| {
+        d.prints_as_saved = true;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(written(&s), "B1 UP 90° R0.0394");
+}
+
 /// A flat view saved with its design and opened again in a new session keeps its body and turn, and
 /// draws the same lines.
 #[test]

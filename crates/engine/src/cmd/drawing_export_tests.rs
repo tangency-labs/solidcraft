@@ -2700,8 +2700,11 @@ fn a_plate_with_a_grid_of_holes_exports_as_dxf() {
 ///   must be found wrapped, so a word left off the sheet can't pass unseen.
 ///
 /// What it misses: an object the fixture doesn't lay out (a dimension, a note, a balloon, a revision
-/// tag, a sheet sketch or fill, a section's hatch, a hole callout) needs its line here, as
-/// `i18n_painted_tests.rs` says for the screen.
+/// tag, a sheet sketch or fill, a section's hatch, a hole callout, a press-in hardware callout or parts
+/// list row, a flat pattern's bend note) needs its line here, as `i18n_painted_tests.rs` says for the
+/// screen. The words of the last three are held to their language in tests of their own
+/// (`a_callout_names_its_hardware_in_the_drawings_language`,
+/// `hardware_rows_are_named_in_the_drawings_language`, `a_bend_note_is_in_the_drawings_language`).
 #[test]
 fn every_word_a_drawing_prints_comes_from_its_language() {
     use std::collections::{BTreeMap, BTreeSet};
@@ -2720,7 +2723,7 @@ fn every_word_a_drawing_prints_comes_from_its_language() {
     const LANGUAGE_CELL: &str = "QPS-PLOC";
     /// Allowed: design data a sheet reads, printed as the screen shows it: the default material's
     /// name, in the Material cell and the parts list's MATERIAL.
-    const DESIGN_DATA: [(&str, &str); 1] = [("Default", "design data: the screen doesn't translate it either; #<new issue>")];
+    const DESIGN_DATA: [(&str, &str); 1] = [("Default", "design data: the screen doesn't translate it either")];
     /// Allowed: unit symbols.
     const SYMBOLS: [&str; 3] = ["x", "mm", "kg"];
 
@@ -2940,8 +2943,10 @@ fn every_word_a_drawing_prints_comes_from_its_language() {
     assert!(lines.is_empty(), "printed outside the drawing's language and on no list:\n{}", lines.join("\n"));
     let ballooned = format!("drawing.paper.heading.{BALLOONED}");
     // The design is never named, so its Title and Identification number cells print its default name.
-    // A through hole's word prints only in a callout, which this design's sheets have none of.
-    let messages = MESSAGES.iter().filter(|(id, _)| *id != ballooned && *id != crate::drawing_hardware_callout::THROUGH).map(|(_, english)| *english);
+    // Callouts, press-in hardware, bend notes and the ribbon's First Issue are on none of its sheets.
+    let elsewhere = ["drawing.paper.bend.", "drawing.paper.callout.", "drawing.paper.hardware.", "revision."];
+    let here = |id: &str| id != ballooned && !elsewhere.iter().any(|start| id.starts_with(start));
+    let messages = MESSAGES.iter().filter(|(id, _)| here(id)).map(|(_, english)| *english);
     let printed: BTreeSet<String> = messages.chain([UNTITLED.0]).map(str::to_string).collect();
     assert_eq!(wrapped, printed, "every built-in word and default name a sheet prints, in the drawing's language");
     let unseen: Vec<&&str> = listed.iter().filter(|phrase| !found.contains(*phrase)).collect();

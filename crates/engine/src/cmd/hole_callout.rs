@@ -52,7 +52,14 @@ fn callout(s: &mut Session, p: &Value) -> Result<Value> {
     // The open drawing's decimal mark, as its dimensions'; a point with none open.
     let marker = drawing.map_or(DecimalMarker::Point, |d| d.decimal_marker());
     let decimals = request.decimals.map_or(DEFAULT_DECIMALS, |d| d.0);
-    let style = crate::drawing_hardware_callout::text_style(units, decimals, language, request.count.into(), marker);
+    let style = crate::drawing_hardware_callout::text_style(
+        units,
+        decimals,
+        language,
+        request.count.into(),
+        marker,
+        drawing.is_some_and(|d| d.prints_as_saved),
+    );
     style.validate().map_err(|e| bad(CMD, e.to_string()))?;
     let hole = HoleRef { feature: request.feature.0, point: request.point };
     let resolution = hole_callout::resolve(&s.doc, &s.model, &hole).map_err(|e| bad(CMD, e.to_string()))?;

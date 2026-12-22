@@ -105,6 +105,7 @@ pub mod table;
 pub mod template;
 pub mod thread_lines;
 pub mod view;
+pub mod words;
 
 pub use fill::{
     FillPaint, FillRegionStatus, MAX_FILL_REGION_PIECES, MAX_FILLED_SKETCHES, MAX_PATTERN_SNAPSHOTS, MAX_SKETCH_FILLS, PatternSnapshot,
@@ -202,6 +203,13 @@ pub struct Drawing {
     /// ([`DateFormat::Computer`], set as it opens). Saved only when it isn't ISO.
     #[serde(default, skip_serializing_if = "DateFormat::is_iso")]
     pub dates: DateFormat,
+    /// It was saved before the words and numbers SolidCraft gives a sheet followed the drawing
+    /// (#19884), so those it doesn't hold as text print as they did: a part nobody named and a bend's
+    /// direction in English, and its mass, its scale, its quantities and its callouts with a point,
+    /// whatever its language and profile ([`Drawing::words_language`], [`Drawing::decimal_marker`]).
+    /// Until its language or its profile is set again. Saved only when it does.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub prints_as_saved: bool,
     /// First or third angle: what every projected view shows, and the title block's symbol.
     #[serde(default)]
     pub projection: Projection,
@@ -314,6 +322,8 @@ const RECORD_FIELDS: &[&str] = &[
     "length_format",
     "alternate_unit",
     "dates",
+    "prints_as_saved",
+    words::FIELD,
     "projection",
     "updates",
     "language",
@@ -633,6 +643,7 @@ impl Drawing {
             length_format: LengthFormat::default(),
             alternate_unit: None,
             dates: DateFormat::default(),
+            prints_as_saved: false,
             projection: Projection::default(),
             updates: Updates::default(),
             language: language.into(),
@@ -700,11 +711,19 @@ impl Drawing {
     }
 
     /// The decimal mark the drawing's own numbers print with (a title block's mass and sheet metal
-    /// fields, its scale, a parts list's quantities, a view label's turn and scale): its drafting
-    /// profile's, as its dimensions' values (#4897). So a drawing saved before keeps the point it
-    /// printed with, whatever its language, and one whose profile writes a comma writes it everywhere.
+    /// fields, its scale, a parts list's quantities, a view label's turn and scale, a callout's sizes):
+    /// its drafting profile's, as its dimensions' values (#4897), so one whose profile writes a comma
+    /// writes it everywhere. A drawing saved before that wrote these with a point under any profile, and
+    /// still does ([`Drawing::prints_as_saved`]).
     pub fn decimal_marker(&self) -> DecimalMarker {
-        self.drafting_profile().number.marker
+        if self.prints_as_saved { DecimalMarker::Point } else { self.drafting_profile().number.marker }
+    }
+
+    /// The language of the words SolidCraft gives a sheet that the drawing doesn't hold (the name of a
+    /// design nobody named, a bend's direction): the drawing's; English, as they printed, in one saved
+    /// before they followed it ([`Drawing::prints_as_saved`]).
+    pub fn words_language(&self) -> &str {
+        if self.prints_as_saved { "en" } else { &self.language }
     }
 
     /// Read a drawing's JSON (any format this build knows; older ones are upgraded). A drawing
@@ -847,7 +866,9 @@ impl Drawing {
         image::take_back(&mut v);
         sketch::check_raw(&v).map_err(damaged)?;
         fill::check_raw(&v).map_err(damaged)?;
-        let d: Drawing = serde_json::from_value(v).map_err(damaged)?;
+        let asides = words::taken(&mut v).map_err(damaged)?;
+        let mut d: Drawing = serde_json::from_value(v).map_err(damaged)?;
+        words::take_back(&mut d, asides);
         Self::finish_decode(d)
     }
 
@@ -924,12 +945,23 @@ impl Drawing {
     }
 
     fn saved_record(&self) -> Result<newer::SavedValue<'_>> {
-        let mut value = serde_json::to_value(self).map_err(|e| DocError::Invalid(format!("drawing not saved: {e}")))?;
+        let mut value = self.with_words_aside()?;
         image::set_aside(&mut value);
         match &self.newer_file {
             Some(file) => file.saved_record(value),
             None => Ok(newer::SavedValue::Value(value)),
         }
+    }
+
+    /// Its record as JSON, its built-in words where a release from before them leaves them be ([`words`]).
+    fn with_words_aside(&self) -> Result<Value> {
+        let (plain, asides) = words::set_aside(self);
+        let written = if asides.is_empty() {
+            serde_json::to_value(&*plain)
+        } else {
+            serde_json::to_value(words::Saved { drawing: &plain, paper_words: &asides })
+        };
+        written.map_err(|e| DocError::Invalid(format!("drawing not saved: {e}")))
     }
 
     /// Images and opaque container parts also need a container when the drawing is in a design.
@@ -1353,7 +1385,12 @@ pub(crate) fn serialize_inline<S: serde::Serializer>(drawings: &[Arc<Drawing>], 
             drawing.validate().map_err(S::Error::custom)?;
             seq.serialize_element(&drawing.saved_record().map_err(S::Error::custom)?)?;
         } else {
-            seq.serialize_element(drawing)?;
+            let (plain, asides) = words::set_aside(drawing);
+            if asides.is_empty() {
+                seq.serialize_element(drawing)?;
+            } else {
+                seq.serialize_element(&words::Saved { drawing: &plain, paper_words: &asides })?;
+            }
         }
     }
     seq.end()
@@ -1559,6 +1596,10 @@ struct DrawingWire<'a> {
     #[serde(default)]
     dates: DateFormat,
     #[serde(default)]
+    prints_as_saved: bool,
+    #[serde(default)]
+    paper_words: words::Asides,
+    #[serde(default)]
     projection: Projection,
     #[serde(default)]
     updates: Updates,
@@ -1636,6 +1677,7 @@ impl DrawingWire<'_> {
             length_format: self.length_format,
             alternate_unit: self.alternate_unit,
             dates: self.dates,
+            prints_as_saved: self.prints_as_saved,
             projection: self.projection,
             updates: self.updates,
             language: self.language,
@@ -1668,6 +1710,7 @@ impl DrawingWire<'_> {
             newer_file: None,
             load_warnings: Vec::new(),
         };
+        words::take_back(&mut d, self.paper_words);
         image::take_back_typed(&mut d, self.images, self.sheet_images, self.image_files, self.placed_images, self.logo_cells).map_err(damaged)?;
         Ok(d)
     }
@@ -1703,20 +1746,11 @@ impl crate::Document {
     }
 }
 
-/// What a new table's headings and a new view label's words print in English, as the catalogs give
-/// them (the engine's paper words resolve them there): this crate's tests have no catalog.
+/// What a new table's headings and a new view label's words print in English: this crate's tests have
+/// no catalog.
 #[cfg(test)]
-pub(crate) fn english(text: &solidcraft_geom::cell::PaperText) -> std::borrow::Cow<'_, str> {
-    let id = text.message().and_then(|id| id.rsplit_once('.')).map(|(group, word)| (group.rsplit('.').next().unwrap_or_default(), word));
-    let words = match id {
-        None => return std::borrow::Cow::Borrowed(text.typed_text().unwrap_or_default()),
-        Some(("heading", "quantity")) => "QTY",
-        Some(("heading", "revision")) => "REV",
-        Some(("heading", "designer")) => "DRAWN",
-        Some(("heading", "checker")) => "CHECKED",
-        Some((_, word)) => return std::borrow::Cow::Owned(word.to_uppercase()),
-    };
-    std::borrow::Cow::Borrowed(words)
+pub(crate) fn english(text: &PaperText) -> Cow<'_, str> {
+    Cow::Borrowed(text.typed_text().or_else(|| words::english(text.message()?)).unwrap_or_default())
 }
 
 impl Drawing {

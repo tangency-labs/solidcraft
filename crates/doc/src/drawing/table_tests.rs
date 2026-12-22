@@ -134,7 +134,8 @@ fn a_rows_values_read_as_a_list_shows_them() {
     // A drawing in a language that writes a decimal comma lists its numbers with it (#19884).
     let mut row = bom_row(7, 1, 1);
     (row.mass, row.quantity) = (Mass::Grams(1250.0), Quantity::Length(1250.0));
-    let comma = parts_list(MassFormat { unit: MassUnit::Kg, decimals: 3 }).rows_with(&bom_of(vec![row]), "m", DecimalMarker::Comma, &[]);
+    let comma =
+        parts_list(MassFormat { unit: MassUnit::Kg, decimals: 3 }).rows_with(&bom_of(vec![row]), "m", DecimalMarker::Comma, &[], &|_| String::new());
     assert_eq!([&comma[0].fields["mass"], &comma[0].fields["quantity"]], ["1,250", "1,25 m"]);
     for (quantity, units, shown) in [
         (Quantity::Count, "mm", Some("1")),
