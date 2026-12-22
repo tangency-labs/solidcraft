@@ -35,9 +35,7 @@ fn leaving(r: &Brep, e: usize, v: u32) -> Option<Vec3> {
         (t1, -1.0)
     };
     let d = c.derivative(t)?;
-    let d = Vec3::new(d[0], d[1], d[2]) * sign;
-    let n = d.len();
-    (n.is_finite() && n > 0.0).then(|| d * (1.0 / n))
+    (Vec3::new(d[0], d[1], d[2]) * sign).normalized()
 }
 
 /// Every place where a face beside one of the edges `seams` runs on past the seam's end. A
