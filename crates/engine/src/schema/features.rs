@@ -17,11 +17,11 @@ use super::component::{MirrorAsSchema, MirrorComponentsResult, MirrorSymmetrySch
 use super::config::NameList;
 use super::motion::require;
 use super::types::{
-    AngleExpr, AxisDirExpr, CombineOperation, ConventionParam, Direction3, DirectionParam, DraftCornerParam, EdgeRefs, ExtentKeyword,
-    ExtrudeOperation, FaceRefs, FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam, FilletOverflowParam, FilletTurnParam, FilletTypeParam,
-    FromObject, GeoRefParam, IdOrName, LengthExpr, NumberExpr, OffsetBase, OffsetEdgesParam, OperationParam, PathList, PatternAxis, PlaneAxis,
-    PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3, ProfilesParam, ScaleFactors, SketchRef, StringList, ThinSideParam, ThreadFromPoint,
-    ToObject, ToObject2, ToolFacesParam, TouchingParam, feature_common, present,
+    AngleExpr, AxisDirExpr, ChamferCornerParam, CombineOperation, ConventionParam, Direction3, DirectionParam, DraftCornerParam, EdgeRefs,
+    ExtentKeyword, ExtrudeOperation, FaceRefs, FacesParam, FeatureCommon, FilletCornerParam, FilletFitParam, FilletOverflowParam, FilletTurnParam,
+    FilletTypeParam, FromObject, GeoRefParam, IdOrName, LengthExpr, NumberExpr, OffsetBase, OffsetEdgesParam, OperationParam, PathList, PatternAxis,
+    PlaneAxis, PlaneCommon, PlaneOrFace, PlaneParam, Point3, PointExpr3, ProfilesParam, ScaleFactors, SketchRef, StringList, ThinSideParam,
+    ThreadFromPoint, ToObject, ToObject2, ToolFacesParam, TouchingParam, feature_common, present,
 };
 use super::types::{RevolveAxis, RevolveConventionParam, RevolveDirection, RevolveToPoint};
 use crate::params::MAX_STRING_LIST;
@@ -1604,6 +1604,8 @@ pub struct ChamferParams {
     /// edges.
     #[serde(default)]
     pub tangent_chain: Option<bool>,
+    #[serde(default)]
+    pub corner: Option<ChamferCornerParam>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
 }
@@ -1659,8 +1661,8 @@ fn pattern_reversed2<'de, D: Deserializer<'de>>(d: D) -> Result<Option<bool>, D:
     reversed_at(d, "reversed2")
 }
 
-/// Copy features, bodies or components evenly round an axis. Give one of `features`, `bodies` or
-/// `components`. One undo step.
+/// Copy features, bodies, components or picked faces evenly round an axis. Give one of
+/// `features`, `bodies`, `components` or `faces`. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PatternCircularParams {
@@ -1677,6 +1679,15 @@ pub struct PatternCircularParams {
     /// The bodies to copy, by name. Used when `components` is left out or empty.
     #[serde(default)]
     pub bodies: Option<NameList>,
+    /// The faces of a pocket, hole or boss of one body, by a point on each or their names: what
+    /// they close in is copied, and each copy cut from or joined to that body. Where the picked
+    /// faces alone do not close, the rest of the pocket or boss is taken too and the reply warns.
+    /// Not with `features`, `bodies`, `components`, `occurrences` or `join`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub faces: Option<FaceRefs>,
+    /// The body `faces` are on. Default: the one body the points lie on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
     /// The components to place more of, by id or name, each from its first placement. The reply
     /// then lists the new occurrences. Not with `occurrences`.
     #[serde(default)]
@@ -1936,8 +1947,8 @@ fn skipped_pattern_members_schema(_: &mut SchemaGenerator) -> Schema {
             {"anyOf":[{"type":"integer","minimum":0}, name]}, member]}})
 }
 
-/// Copy features, bodies or components in a row, or a grid with a second direction. Give one of
-/// `features`, `bodies` or `components`. One undo step.
+/// Copy features, bodies, components or picked faces in a row, or a grid with a second direction.
+/// Give one of `features`, `bodies`, `components` or `faces`. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = rectangular_required)]
 pub struct PatternRectangularParams {
@@ -1954,6 +1965,15 @@ pub struct PatternRectangularParams {
     /// The bodies to copy, by name. Used when `components` is left out or empty.
     #[serde(default)]
     pub bodies: Option<NameList>,
+    /// The faces of a pocket, hole or boss of one body, by a point on each or their names: what
+    /// they close in is copied, and each copy cut from or joined to that body. Where the picked
+    /// faces alone do not close, the rest of the pocket or boss is taken too and the reply warns.
+    /// Not with `features`, `bodies`, `components`, `occurrences` or `join`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub faces: Option<FaceRefs>,
+    /// The body `faces` are on. Default: the one body the points lie on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
     /// The components to place more of, by id or name, each from its first placement. The reply
     /// then lists the new occurrences. Not with `occurrences`.
     #[serde(default)]

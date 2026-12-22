@@ -388,6 +388,9 @@ mod imp {
         {
             return Err(failed(what, format!("SMLib's check refuses the result: {detail}")));
         }
+        // Valid by construction, its SMLib form the one every later operation takes: a blend of it
+        // takes it as checked instead of running the check this step skipped (check-once).
+        crate::validation::know(&body, |k| k.constructed = true);
         Ok(body)
     }
 
@@ -3036,9 +3039,16 @@ mod imp {
 
     /// The railed loft through `sections` (as [`loft`] takes them) skinned through `all`
     /// ([`rail_curves`]), cubic across them: the railed loft. `connected` as [`loft_joined`]
-    /// takes it.
-    pub(crate) fn loft_curves(sections: &[(Plane, Vec<Piece>)], first: usize, all: &[Vec<Curve>], connected: bool) -> Result<Body> {
-        loft_through(sections, first, all, 3, PLAIN_ENDS, connected)
+    /// takes it; `ends` (in the order of `all`) as [`loft_through`] takes them: both free, the
+    /// railed loft as it always was.
+    pub(crate) fn loft_curves(
+        sections: &[(Plane, Vec<Piece>)],
+        first: usize,
+        all: &[Vec<Curve>],
+        connected: bool,
+        ends: [solidcore_ops::sweep::LoftEnd; 2],
+    ) -> Result<Body> {
+        loft_through(sections, first, all, 3, (PLAIN_ENDS.0, ends), connected)
     }
 
     /// The loft through `sections` (as [`loft`] takes them) guided by 3…16 `rails`: solidcore's
