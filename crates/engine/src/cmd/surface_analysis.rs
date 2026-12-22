@@ -388,7 +388,7 @@ fn curvature_map(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// What a Thickness analysis did not check, a sentence for each reason (#36377): bodies it checked
-/// at only some of their points, those it has no numbers for, those past the most one call
+/// at only some of their points (its work was spent, or a point such as a cone's tip gives none), those it has no numbers for, those past the most one call
 /// measures and those still being measured. Empty when it checked every shown body whole.
 fn thickness_incomplete(bodies: &[contract::BodyThickness], left_out: &[String], measuring: &[String]) -> Vec<String> {
     /// The most bodies one sentence names.
@@ -398,12 +398,16 @@ fn thickness_incomplete(bodies: &[contract::BodyThickness], left_out: &[String],
         let first = names.iter().take(NAMED).copied().collect::<Vec<_>>().join(", ");
         if more > 0 { format!("{first} and {more} more") } else { first }
     };
-    let partly: Vec<&contract::BodyThickness> = bodies.iter().filter(|b| b.not_measured.is_some()).collect();
     let mut out = Vec::new();
-    if !partly.is_empty() {
+    for (spent, advice) in [(true, " (check a piece of the body at a time)"), (false, "; they have no surface direction or no wall behind them")] {
+        let partly: Vec<&contract::BodyThickness> =
+            bodies.iter().filter(|b| b.skipped.is_none() && b.not_measured.is_some() == spent && (spent || b.unmeasured > 0)).collect();
+        if partly.is_empty() {
+            continue;
+        }
         let (measured, not): (usize, usize) = partly.iter().fold((0, 0), |(m, n), b| (m + b.measured, n + b.unmeasured));
         out.push(format!(
-            "{not} of {} points were not measured on {}: a thin wall there is not in `below_min` or `thinnest` (check a piece of the body at a time)",
+            "{not} of {} points were not measured on {}: a thin wall there is not in `below_min` or `thinnest`{advice}",
             measured + not,
             named(&partly.iter().map(|b| b.body.as_str()).collect::<Vec<_>>())
         ));
@@ -3155,6 +3159,36 @@ mod tests {
         assert_eq!(out["complete"], json!(false));
         let why = out["incomplete"][0].as_str().unwrap();
         assert!(why.starts_with(&format!("{not} of {} points were not measured on Plate", measured + not)), "{why}");
+    }
+
+    /// Points with no thickness and no reason of their own (a cone's tip has no surface direction)
+    /// were not checked either: the reply is no pass (#36377).
+    #[test]
+    fn points_that_gave_no_thickness_make_the_check_incomplete() {
+        let body = |name: &str, unmeasured: usize, not_measured: Option<&str>, skipped: Option<&str>| contract::BodyThickness {
+            body: name.into(),
+            measured: 99,
+            unmeasured,
+            near_edge: 0,
+            skipped: skipped.map(str::to_owned),
+            not_measured: not_measured.map(str::to_owned),
+            thinnest: None,
+            thickest: None,
+            below_min: 0,
+            above_max: None,
+        };
+        assert!(thickness_incomplete(&[body("Box", 0, None, None)], &[], &[]).is_empty());
+        let said = thickness_incomplete(&[body("Box", 0, None, None), body("Cone", 1, None, None)], &[], &[]);
+        assert_eq!(said.len(), 1, "{said:?}");
+        assert!(said[0].starts_with("1 of 100 points were not measured on Cone:") && said[0].contains("no surface direction"), "{said:?}");
+        // Each body under its own reason, once.
+        let said = thickness_incomplete(
+            &[body("Cone", 1, None, None), body("Big", 101, Some("spent"), None), body("Mesh", 9, None, Some("mesh"))],
+            &[],
+            &[],
+        );
+        assert_eq!(said.len(), 3, "{said:?}");
+        assert!(said[0].contains("on Big:") && said[1].contains("on Cone:") && said[2].contains("on Mesh"), "{said:?}");
     }
 
     /// Rolling ball on a 4 mm plate: away from sharp outer edges every point reads 4 mm (equal to
