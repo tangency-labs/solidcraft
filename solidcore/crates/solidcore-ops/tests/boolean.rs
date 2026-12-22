@@ -17011,3 +17011,63 @@ fn issue_33617_tilted_grazing_cylinder_cut_produces_valid_solid() {
         );
     }
 }
+
+/// #13802 / PR #35173 review: cutting a cone in half with a box 1e-6 mm off its axis already
+/// succeeds cleanly without moving the cone's seam. Moving the seam upfront puts a seam on the
+/// surviving half-cone wall, which splits a subsequent top-edge round into two faces and breaks
+/// downstream face deletion and saved 0.69.0 picks. Trying the untouched merge first keeps the
+/// exact `[4, 6, 4]` half-frustum topology (matching `y_cut = 0.0`), the closed-form volume
+/// (`2555.162385 mm³`), and a single round face (`[5, 9, 6]`) when the top edge is filleted.
+#[test]
+fn half_cut_cone_near_seam_keeps_single_wall_and_single_round() {
+    all_fixes();
+    for y_cut in [0.0_f64, 1e-6, -1e-6] {
+        let cone = make_cone([0.0, 0.0, 0.0], 10.0, 8.0, 20.0).unwrap();
+        let cutter = make_box([-100.0, y_cut, -5.0], [200.0, 100.0, 30.0]).unwrap();
+        let cut = boolean(cone, cutter, BooleanOp::Subtract)
+            .unwrap_or_else(|e| panic!("y_cut={y_cut}: half-cut cone refused: {e}"))
+            .expect("half-cut cone leaves a solid");
+        assert_eq!(
+            cut.counts().unwrap(),
+            [4, 6, 4],
+            "y_cut={y_cut}: cut cone must keep 4 faces / 6 edges / 4 vertices without a seam split"
+        );
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "y_cut={y_cut}: {}", report.text);
+
+        // Closed-form volume of frustum (r0 = 10, r1 = 8, h = 20) kept on y <= y_cut:
+        // half-frustum + thin slab of thickness y_cut and average width 2 * (10 + 8) / 2 = 18.
+        let want_vol = 0.5 * (PI / 3.0) * 20.0 * (10.0 * 10.0 + 10.0 * 8.0 + 8.0 * 8.0)
+            + y_cut * 20.0 * (10.0 + 8.0);
+        let cut_vol = cut.volume(1e-7).unwrap();
+        assert!(
+            (cut_vol - want_vol).abs() < 1e-4,
+            "y_cut={y_cut}: cut cone volume {cut_vol} vs closed form {want_vol}"
+        );
+
+        let top_edge = common::edge_at(&cut, [0.0, -8.0, 20.0]);
+        blend(
+            &cut,
+            Blend::Round,
+            &[top_edge],
+            &[0.5],
+            &[],
+            Corners::Filled,
+        )
+        .unwrap_or_else(|e| panic!("y_cut={y_cut}: rounding top edge refused: {e}"));
+        assert_eq!(
+            cut.counts().unwrap(),
+            [5, 9, 6],
+            "y_cut={y_cut}: round on the half-cut cone must be one single face ([5, 9, 6])"
+        );
+        let report = cut.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "y_cut={y_cut}: {}", report.text);
+
+        let (_, order) = cut.to_record().unwrap();
+        let round_face = cut
+            .face_at(&order, [0.0, -7.855, 19.855], 0.1)
+            .unwrap()
+            .expect("pick single round face at (0, -7.855, 19.855)");
+        assert!(round_face < 5);
+    }
+}

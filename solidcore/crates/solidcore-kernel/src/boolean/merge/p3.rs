@@ -307,6 +307,21 @@ impl DependencyMerge {
         self
     }
 
+    /// Fresh driver with the same flags for retrying a boolean merge on restored operands,
+    /// or `None` if an existing engine was adopted by the caller.
+    #[must_use]
+    pub(crate) const fn fresh_for_retry(&self) -> Option<Self> {
+        if self.engine.is_some() {
+            return None;
+        }
+        Some(Self {
+            engine: None,
+            carry_attributes: self.carry_attributes,
+            constrain_mated_regions: self.constrain_mated_regions,
+            diagnose_empty: self.diagnose_empty,
+        })
+    }
+
     /// The adopted engine, mutably, if any.
     pub fn engine_mut(&mut self) -> Option<&mut MergeEngine> {
         self.engine.as_mut()
