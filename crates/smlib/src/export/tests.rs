@@ -787,6 +787,23 @@ mod mapped_tests {
         assert!(e.contains("its start") && e.contains("not at one point of the edge within its tolerance"), "{e}");
     }
 
+    /// Both ends coincide, but the quadratic's middle reaches y = 0.5.
+    #[test]
+    fn a_trim_overhang_that_leaves_and_returns_is_refused() {
+        let a = 4.0 - 2.0_f64.powi(-20);
+        let plane = b::Surface::Plane { origin: [0.0; 3], u_axis: [1.0, 0.0, 0.0], v_axis: [0.0, 1.0, 0.0] };
+        let trim = b::Curve2::Spline {
+            knots: vec![a, a, a, 4.0, 4.0, 5.0, 5.0, 5.0],
+            points: vec![[0.0, 0.0], [0.0, 1.0], [0.0, 0.0], [0.5, 0.0], [1.0, 0.0]],
+        };
+        assert!(!solidcore_ops::pcurve::trim_overhang_within(&trim, &plane, true, 4.0, 1e-6));
+        let issue_trim = b::Curve2::Spline {
+            knots: vec![3.9999999957650445, 3.9999999957650445, 4.088763269888404, 4.088763269888404],
+            points: vec![[3.9999999957650445, 0.0], [4.088763269888404, 0.0]],
+        };
+        assert!(solidcore_ops::pcurve::trim_overhang_within(&issue_trim, &plane, true, 4.0, 1e-6));
+    }
+
     /// A trim already on its edge is left as it is.
     #[test]
     fn a_trim_on_its_edge_is_unchanged() {

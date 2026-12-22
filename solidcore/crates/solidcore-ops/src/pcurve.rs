@@ -505,12 +505,8 @@ impl EdgePointEval {
     }
 }
 
-/// Whether a trim running past its edge's end stays at one point of the face: the points of
-/// `surface` under the trim's own end (its first where `first`, else its last) and under its
-/// parameter `at`, where its edge ends, are at most `reach` apart
-/// ([`crate::measure::point_distance`]). The trim is evaluated on its own interval only, so this
-/// answers where the edge's spline has no point to compare ([`EdgePointEval::point`]). False
-/// where either point cannot be evaluated.
+/// Whether every point of the lifted overhang is proved within `reach` of the
+/// face's point at `at`. A surface or span that cannot be enclosed is refused.
 #[must_use]
 pub fn trim_overhang_within(
     trim: &Curve2,
@@ -519,18 +515,10 @@ pub fn trim_overhang_within(
     at: f64,
     reach: f64,
 ) -> bool {
-    let Some([lo, hi]) = trim.interval() else {
+    let Ok(surface) = solidcore_convert::surface(surface) else {
         return false;
     };
-    let (Some(end), Some(on)) = (eval(trim, if first { lo } else { hi }), eval(trim, at)) else {
-        return false;
-    };
-    match surface_points(surface, &[end, on]).as_deref() {
-        Some([p, q]) => {
-            crate::measure::point_distance(*p, *q).is_ok_and(|distance| distance.value <= reach)
-        }
-        _ => false,
-    }
+    k::trim_overhang_within(&solidcore_convert::curve2(trim), &surface, first, at, reach)
 }
 
 fn spline_domain(knots: &[f64], count: usize) -> Option<[f64; 2]> {
