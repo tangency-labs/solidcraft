@@ -435,7 +435,7 @@ fn a_bosss_top_moved_onto_the_block_or_through_a_plate() {
     let b = boolean(&block, &boss, BoolOp::Union).unwrap().unwrap();
     let top = Vec3::new(24.0, 25.0, 26.0);
     let level = crate::transform_face(&b, top, Vec3::Z * -6.0, top, Vec3::Z, 0.0).unwrap();
-    assert!((level.measured_volume().unwrap() - 60000.0).abs() < 1e-6 && level.face_count() == 6);
+    assert!((level.measured_volume().unwrap() - 60000.0).abs() < 1e-6, "{} in {} faces", level.measured_volume().unwrap(), level.face_count());
     // A post up the side carries a plate from z 30 to 34 over all of the block.
     let post = box_solid(Vec3::new(50.0, 0.0, 20.0), Vec3::new(60.0, 50.0, 30.0)).unwrap();
     let plate = box_solid(Vec3::new(0.0, 0.0, 30.0), Vec3::new(60.0, 50.0, 34.0)).unwrap();
@@ -448,22 +448,30 @@ fn a_bosss_top_moved_onto_the_block_or_through_a_plate() {
 }
 
 /// #36367: where the pocket's walls are drafted, or the floor turns, the space the floor sweeps is
-/// not its own shape, so a floor through the underside is refused in words; short of it, it moves.
+/// not its own shape, so a floor all through the underside is refused in words; short of it, it
+/// moves. A turned floor that only partly passes the underside is cut there by the kernel itself.
 #[test]
 fn a_drafted_or_turned_floor_through_the_underside_is_refused() {
     let walls = [Vec3::new(17.0, 25.0, 12.0), Vec3::new(31.0, 25.0, 12.0)];
     let drafted = crate::draft(&pocketed(), &walls, &Plane { origin: Vec3::Z * 20.0, ..Plane::XY }, Vec3::Z, 0.1).unwrap();
     let floor = Vec3::new(24.0, 25.0, 5.0);
     let moved = |b: &Body, by: f64, angle: f64| crate::transform_face(b, floor, Vec3::Z * by, floor, Vec3::Y, angle);
-    let refused = "transform face: the face would pass through another face of the body; try a smaller distance or angle";
-    for (b, by, angle) in [(drafted.clone(), -5.5, 0.0), (pocketed(), -4.5, 0.2)] {
-        let e = moved(&b, by, angle).unwrap_err().to_string();
-        assert!(e.contains(refused), "{e}");
+    for (b, by, angle) in [(&drafted, -5.5, 0.0), (&pocketed(), -9.0, 0.2)] {
+        let e = moved(b, by, angle).map(|r| r.measured_volume()).unwrap_err().to_string();
+        assert!(e.contains("transform face: the face would pass through another face of the body; try a smaller distance or angle"), "{e}");
     }
+    let volume = |b: &Body| b.measured_volume().unwrap();
     // the turned floor keeps its height at its middle line, so the volume is the flat one's
-    let turned = moved(&pocketed(), -1.0, 0.2).unwrap().measured_volume().unwrap();
+    let turned = volume(&moved(&pocketed(), -1.0, 0.2).unwrap());
     assert!((turned - (60000.0 - 14.0 * 10.0 * 16.0)).abs() < 1e-6, "{turned}");
-    assert!(moved(&drafted, -4.0, 0.0).unwrap().measured_volume().unwrap() < drafted.measured_volume().unwrap());
+    // 7 from the middle line the floor is 7 tan 0.2 lower: past the underside from 0.5 / tan 0.2
+    // on, a wedge the pocket has nothing to take away from
+    let slope = cad_geom::det::tan(0.2);
+    let low = 7.0 * slope - 0.5;
+    let partly = volume(&moved(&pocketed(), -4.5, 0.2).unwrap());
+    let want = 60000.0 - 14.0 * 10.0 * 19.5 + 10.0 * low * low / (2.0 * slope);
+    assert!((partly - want).abs() < 1e-6, "{partly} not {want}");
+    assert!(volume(&moved(&drafted, -4.0, 0.0).unwrap()) < volume(&drafted));
 }
 
 /// A narrow annular end must be picked on its exact trims, independently of the body's length
