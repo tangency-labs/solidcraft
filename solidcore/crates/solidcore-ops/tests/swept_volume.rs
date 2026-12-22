@@ -19,7 +19,9 @@ use solidcore_ops::sweep::{extrude, revolve, Curve, DraftCorner};
 use solidcore_ops::swept_volume::{
     screw_cut, swept_volume, swept_volume_along, swept_volume_along_curve, Motion, PathPiece,
 };
-use solidcore_ops::{affine, make_box, make_cylinder, make_sphere, make_torus, Body, Error};
+use solidcore_ops::{
+    affine, blend, make_box, make_cylinder, make_sphere, make_torus, Blend, Body, Corners, Error,
+};
 
 /// tan 59°, the drill's half angle (the kernel's own trigonometry is not ops').
 const TAN_59: f64 = 1.664_279_482_350_518_3;
@@ -2258,4 +2260,119 @@ fn convex_tools_carried_along_a_line() {
             Err(e) => panic!("{name} by {by:?}: {e}"),
         }
     }
+}
+
+/// The index of `body`'s circular edge at height `z`.
+fn rim_at(body: &Body, z: f64) -> usize {
+    use solidcore_record::brep::Curve as Label;
+    let (record, _) = body.to_record().unwrap();
+    record
+        .edges
+        .iter()
+        .position(
+            |e| matches!(&e.curve, Label::Circle { frame, .. } if (frame.origin[2] - z).abs() < 1e-9),
+        )
+        .unwrap()
+}
+
+/// A mill whose rim is rounded by a fillet, not drawn round: the fillet's face is held by its
+/// definition, and is the torus between the wall and the end.
+///
+/// A drum of radius `R` and height `H` about the z axis, `n` of its rims rounded by `r`: its
+/// volume `V` is `πR²H` less, for each round, the corner `r²(1 - π/4)` turned about the axis
+/// (Pappus: `2π` times the square's moment `r²(R - r/2)` less the quarter disc's
+/// `πr²/4 · (R - r + 4r/3π)`). Its silhouette from the side has area `S = 2RH - 2n r²(1 - π/4)`
+/// and outline `P = 4R + 2H - n r(4 - π)`; its own area is `A`.
+///
+/// - Carried level by `L`, along a line or an arc wider than itself: each slice is a disc of radius
+///   `ρ` and sweeps `πρ² + 2ρL`, so `V + LS`, and the walls `A + LP`.
+/// - Lowered by `L`: `V + πR²L`, `A + 2πRL`.
+#[test]
+fn a_mill_with_filleted_rims_is_carried() {
+    let (big, high, length) = (3.0, 6.0, 9.0);
+    for (r, rims) in [(1.0, &[0.0][..]), (0.4, &[0.0, 6.0])] {
+        let mill = make_cylinder([0.0; 3], big, high).unwrap();
+        for &z in rims {
+            let rim = rim_at(&mill, z);
+            blend(&mill, Blend::Round, &[rim], &[r], &[], Corners::Filled).unwrap();
+        }
+        let n = rims.len() as f64;
+        let corner = r * r * (big - r / 2.0) - PI * r * r / 4.0 * (big - r + 4.0 * r / (3.0 * PI));
+        let volume = PI * big * big * high - n * TAU * corner;
+        let side = 2.0 * big * high - 2.0 * n * r * r * (1.0 - PI / 4.0);
+        let round_area = TAU * ((big - r) * FRAC_PI_2 * r + r * r);
+        let flat = PI * (big - r) * (big - r);
+        let area =
+            TAU * big * (high - n * r) + n * (round_area + flat) + (2.0 - n) * PI * big * big;
+        let outline = 4.0 * big + 2.0 * high - n * r * (4.0 - PI);
+        matches("the mill", &mill, volume, area);
+        let level = (volume + length * side, area + length * outline);
+        let name = |how: &str| format!("{} rims of {r}, {how}", rims.len());
+        matches(
+            &name("slid"),
+            &slid(&mill, [0.0, length, 0.0]),
+            level.0,
+            level.1,
+        );
+        matches(
+            &name("lowered"),
+            &slid(&mill, [0.0, 0.0, -length]),
+            volume + PI * big * big * length,
+            area + TAU * big * length,
+        );
+        let line = Curve::Line {
+            start: [0.0; 3],
+            end: [length, 0.0, 0.0],
+        };
+        let arc = Curve::Arc {
+            center: [0.0, 12.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            reference: [0.0, -1.0, 0.0],
+            radius: 12.0,
+            start: 0.0,
+            end: length / 12.0,
+        };
+        for (how, path) in [("along a line", line), ("along an arc", arc)] {
+            let swept = swept_volume_along_curve(&mill, &[path]).unwrap();
+            matches(&name(how), &swept, level.0, level.1);
+        }
+        // about an axis along its own, 12 away: the arc again
+        let turn = Motion::Turn {
+            point: [0.0, 12.0, 0.0],
+            axis: [0.0, 0.0, 1.0],
+            angle: length / 12.0,
+        };
+        matches(
+            &name("turned"),
+            &swept_volume(&mill, &turn).unwrap(),
+            level.0,
+            level.1,
+        );
+    }
+}
+
+/// A tube with its outer rim rounded by a fillet still has its bore: along a bent path it is
+/// refused by name, not built without the bore's track.
+#[test]
+fn a_tube_with_a_filleted_rim_keeps_its_bore() {
+    let tube = cut(
+        make_cylinder([0.0; 3], 3.0, 6.0).unwrap(),
+        make_cylinder([0.0, 0.0, -1.0], 1.0, 8.0).unwrap(),
+    );
+    let (record, _) = tube.to_record().unwrap();
+    let rim = record
+        .edges
+        .iter()
+        .position(|e| {
+            matches!(&e.curve, solidcore_record::brep::Curve::Circle { frame, radius }
+                if frame.origin[2].abs() < 1e-9 && (radius - 3.0).abs() < 1e-9)
+        })
+        .unwrap();
+    blend(&tube, Blend::Round, &[rim], &[0.5], &[], Corners::Filled).unwrap();
+    let (path, _) = corner_path();
+    let r = swept_volume_along_curve(&tube, &path);
+    assert!(
+        matches!(r, Err(Error::Unsupported(why)) if why.contains("bore")),
+        "{r:?}"
+    );
 }

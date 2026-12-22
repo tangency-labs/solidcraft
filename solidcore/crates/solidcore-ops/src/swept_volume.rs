@@ -22,10 +22,12 @@ use solidcore::sweep::swept_volume::{self as kernel, Characteristic, Reach, Refu
 use solidcore_record::brep::sweep::{SweepDefinition, SweepMap, SweepMotion};
 use solidcore_record::brep::Budget;
 use solidcore_record::brep::{
-    Brep as Record, Curve2, Edge, Face, Loop, OrientedEdge, OrientedFace, Region, Shell, Surface,
+    Brep as Record, Curve2, Edge, Face, Frame, Loop, OrientedEdge, OrientedFace, Region, Shell,
+    Surface,
 };
 
 use crate::body::Body;
+use crate::face_surface::{Exact, FaceSurface};
 use crate::split::{split_faces, Tool};
 use crate::{Error, Result};
 
@@ -70,6 +72,8 @@ fn invalid(e: solidcore_record::brep::Invalid) -> Error {
 ///   transform and [`crate::boolean::union_all`].
 pub fn swept_volume(body: &Body, motion: &Motion) -> Result<Body> {
     let motion = motion.checked().map_err(refused)?;
+    let read = rounds_read(body)?;
+    let body = read.as_ref().unwrap_or(body);
     let (cut, traced) = cut_at_characteristics(body, &motion)?;
     // a face cut along a traced characteristic that the rest cannot build is refused by the
     // reason it has no closed form, as before it was traced
@@ -79,6 +83,77 @@ pub fn swept_volume(body: &Body, motion: &Motion) -> Result<Body> {
         (Error::Unsupported(why), _) if why.starts_with("swept volume") => Error::Unsupported(why),
         (_, Some(r)) => refused(r),
         (e, None) => e,
+    })
+}
+
+/// `body` with each face held by its definition (a fillet's round, a screw-swept wall), which has
+/// no surface kind of its own, on the surface it is: the torus a round between coaxial faces is
+/// (the round of a mill's rim), which the kernel certifies the face's NURBS form on
+/// ([`FaceSurface::exact`]), or else that NURBS form. `None` where no face is so held.
+///
+/// # Errors
+/// [`Error::Unsupported`] with the reason where a face cannot be so read; a cancel or a spent
+/// budget as it comes.
+fn rounds_read(body: &Body) -> Result<Option<Body>> {
+    try_rounds_read(body).map_err(|e| match e {
+        Error::Cancelled | Error::OutOfFuel { .. } => e,
+        _ => Error::Unsupported(
+            "swept volume: a rounded face of the tool has no surface the sweep can read; sweep the tool with that edge left sharp, or draw the round in its profile",
+        ),
+    })
+}
+
+/// [`rounds_read`], its errors as they come.
+///
+/// # Errors
+/// Those of [`Body::to_record`], [`FaceSurface::of`] and [`Body::from_record_bare`].
+fn try_rounds_read(body: &Body) -> Result<Option<Body>> {
+    let (mut record, _) = body.to_record()?;
+    let mut read = Vec::new();
+    for (i, face) in record.faces.iter().enumerate() {
+        let (Surface::Blend { .. } | Surface::Sweep { .. }, Some(form)) =
+            (&face.surface, &face.nurbs)
+        else {
+            continue;
+        };
+        let torus = match FaceSurface::of(&record, i)?.exact() {
+            Exact::Torus {
+                centre,
+                axis,
+                major,
+                minor,
+            } => Some(torus_label(*centre, *axis, *major, *minor)?),
+            _ => None,
+        };
+        read.push((i, torus, form.clone()));
+    }
+    if read.is_empty() {
+        return Ok(None);
+    }
+    for (i, torus, form) in read {
+        let face = record.faces.get_mut(i).ok_or(Error::Exception)?;
+        (face.surface, face.nurbs) = match torus {
+            Some(torus) => (torus, Some(form)),
+            None => (form, None),
+        };
+    }
+    Body::from_record_bare(&record, false, &[]).map(|(read, _)| Some(read))
+}
+
+/// The record's torus of these numbers, its longitude measured from any direction square to the
+/// axis (the face's parameters are its NURBS form's).
+fn torus_label(centre: [f64; 3], axis: [f64; 3], major: f64, minor: f64) -> Result<Surface> {
+    let [x, y] = crate::affine::frame_axes(axis, [1.0, 0.0, 0.0])
+        .or_else(|_| crate::affine::frame_axes(axis, [0.0, 1.0, 0.0]))?;
+    Ok(Surface::Torus {
+        frame: Frame {
+            origin: centre,
+            x_axis: x,
+            y_axis: y,
+        },
+        major_radius: major,
+        minor_radius: minor,
+        tube_start: 0.0,
     })
 }
 
@@ -1077,6 +1152,8 @@ pub enum PathPiece {
 /// [`Error::Argument`] for no piece; [`Error::Unsupported`] for an arc of a body that is not such
 /// a solid of revolution; those of [`swept_volume`] and [`crate::boolean::union_all`].
 pub fn swept_volume_along(body: &Body, path: &[PathPiece]) -> Result<Body> {
+    let read = rounds_read(body)?;
+    let body = read.as_ref().unwrap_or(body);
     if path.is_empty() {
         return Err(Error::Argument);
     }
@@ -1224,6 +1301,8 @@ fn matrix(affine: &crate::sweep::Affine) -> [[f64; 4]; 4] {
 ///   [`crate::sweep::curve_sweep`], [`crate::sweep::revolve`], [`crate::split::split_body`], the
 ///   bodies' transforms and [`crate::boolean::union_all`].
 pub fn swept_volume_along_curve(body: &Body, path: &[crate::sweep::Curve]) -> Result<Body> {
+    let read = rounds_read(body)?;
+    let body = read.as_ref().unwrap_or(body);
     match along_curve_at_once(body, path) {
         Err(e @ Error::Unsupported(_)) => match along_one_line(body, path) {
             Err(stop) if stops(&stop) => Err(stop),
@@ -1613,6 +1692,8 @@ fn screw_cut_by_shadow(stock: &Body, tool: &Body, motion: &Motion) -> Result<Opt
     let Ok(Motion::Screw { angle, .. }) = motion.checked() else {
         return Ok(None);
     };
+    let read = rounds_read(tool)?;
+    let tool = read.as_ref().unwrap_or(tool);
     let (cut, _) = cut_at_characteristics(tool, motion)?;
     let sorted = sort(&cut, motion)?;
     let record = &sorted.record;
