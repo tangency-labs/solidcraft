@@ -1634,7 +1634,7 @@ impl<'b, 'a> Builder<'b, 'a> {
             crate::geom::Surface::Sphere { position, radius } => {
                 self.asm.whole_sphere(position.origin, position.axis, position.ref_direction, *radius, &loops)
             }
-            crate::geom::Surface::BSpline(b) if !loops.is_empty() => self.asm.whole_spline(&map_bspline_surface(b)?, &loops),
+            crate::geom::Surface::BSpline(b) => self.asm.whole_spline(&map_bspline_surface(b)?, &loops),
             _ => Err(unsupported("a face without an edge loop")),
         }
     }
