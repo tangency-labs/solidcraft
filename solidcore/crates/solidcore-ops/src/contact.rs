@@ -88,6 +88,21 @@ impl Body {
         tol: f64,
         remaining: &mut usize,
     ) -> Result<Option<(f64, f64)>> {
+        self.penetration_within(other, tol, usize::MAX, remaining)
+    }
+
+    /// [`Body::penetration`] with at most `pieces` pieces of each boundary searched: the bracket is
+    /// certified as ever, but may stay open ([`solidcore::query::contact::penetration_within`]).
+    ///
+    /// # Errors
+    /// Those of [`Body::penetration`].
+    pub fn penetration_within(
+        &self,
+        other: &Body,
+        tol: f64,
+        pieces: usize,
+        remaining: &mut usize,
+    ) -> Result<Option<(f64, f64)>> {
         const CALL: &str = "contact::penetration";
 
         poisoned(&[self, other])?;
@@ -102,7 +117,7 @@ impl Body {
             run_on(CALL, &[("a", self), ("b", other)], |k| {
                 let a = copy_of(k, self)?;
                 let b = copy_of(k, other)?;
-                match c::penetration(k, &a, &b, tol) {
+                match c::penetration_within(k, &a, &b, tol, pieces) {
                     Err(solidcore::SolidError::Unsupported {
                         operation: "query::contact::penetration",
                         ..

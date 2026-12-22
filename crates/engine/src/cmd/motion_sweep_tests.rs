@@ -213,6 +213,40 @@ fn a_block_sliding_over_a_hole_beside_a_wall_is_not_searched_in_full() {
     assert!(work < 65_536, "6 positions took {work}");
 }
 
+/// With a hole in the plate the pair is curved, and still stops at the wall: only the positions a
+/// little way into it, within what a mesh may be off, are searched in full.
+#[test]
+fn a_block_sliding_over_a_hole_beside_a_wall_stops_at_it() {
+    let mut s = block_on_a_walled_plate(10.0, [1.0, 0.0, 0.0], true);
+    counts::take_depth_work();
+    let r = run(&mut s, "joint.find_limits", json!({"joint": "Rail", "step": 10}));
+    let work = counts::take_depth_work();
+    let (_, max, _, max_by) = limits(&r);
+    assert!(by_parts(&max_by, "Plate:1", "Block:1") && (49.98..=50.001).contains(&max), "{r}");
+    assert!(work < 16 * 65_536, "{work}");
+}
+
+/// A plate of 156 flat faces and no wall: the plane between the two answers at once, before any search, so
+/// no volume is worked out however many faces there are.
+#[test]
+fn a_block_sliding_over_a_plate_of_pockets_makes_no_intersection() {
+    let mut s = Session::default();
+    block(&mut s, "Plate", [0.0, 0.0, 0.0], [100.0, 40.0, 10.0]);
+    for i in 0..10 {
+        for j in 0..3 {
+            let corner = [3.0 + 10.0 * f64::from(i), 5.0 + 12.0 * f64::from(j), 5.0];
+            run(&mut s, "solid.box", json!({"length": 5, "width": 6, "height": 5, "corner": corner, "operation": "cut"}));
+        }
+    }
+    block(&mut s, "Block", [20.0, 10.0, 10.0], [20.0, 20.0, 5.0]);
+    let at = json!({"occurrence": 0, "point": [30, 20, 10], "z": [1, 0, 0]});
+    run(&mut s, "joint.as_built", json!({"type": "slider", "a": "Plate", "b": "Block", "at": at, "name": "Rail"}));
+    counts::take_intersected();
+    let r = run(&mut s, "joint.sweep", json!({"joint": "Rail", "from": 0, "to": 60, "step": 20}));
+    assert!(r["stopped_by"].is_null() && r["touching_at_start"].as_array().map(Vec::len) == Some(1), "{r}");
+    assert_eq!(counts::take_intersected(), 0, "{r}");
+}
+
 /// Resting on the plate, the block still stops at once going down into it.
 #[test]
 fn a_block_resting_beside_a_wall_does_not_sink_into_its_plate() {

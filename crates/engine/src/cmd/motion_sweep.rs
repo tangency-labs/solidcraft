@@ -497,28 +497,17 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
             v
         })
     };
-    // What the volume a pair shares in `doc` says of its depth, for a pair a quick search leaves open
-    // (flush contact no single plane parts, #36789), which a full one mostly leaves open too, for the
-    // volume to decide. Sharing none, neither is inside the other. Two flat-faced bodies that shared
-    // none at the start and do now are left open: `passed_in` stops them. The rest is searched in
-    // full: a depth at the start is reported, a curved pair may go in by its margin, and an
-    // intersection may fail. Half the intersections are kept for the pairs only a volume decides.
-    let settle = |i: usize, doc: &Arc<Document>| -> Option<[f64; 2]> {
-        if fallback_booleans.get() <= MAX_INTERSECTIONS / 2 {
-            return None;
-        }
-        let start = at_start(i);
-        let now = if resting.pair_moved(i, &start_doc, doc) { volume_at(i, doc) } else { start };
-        if now == 0.0 {
-            Some([0.0, 0.5 * touch])
-        } else if now > 0.0 && start == 0.0 && resting.pair_chord(i) <= 0.0 {
-            Some([0.0, f64::INFINITY])
-        } else {
-            None
-        }
-    };
+    // A pair a quick search leaves open (flush contact no single plane parts, #36789) is mostly left
+    // open by a full one too, for the shared volume to decide, so the volume is asked first. Sharing
+    // none, neither is inside the other: their depth, unless some was witnessed, is below a touch.
+    // Half the intersections are kept for the pairs only a volume decides.
+    let may_settle = |d: ContactDepth| d.lower <= touch && fallback_booleans.get() > MAX_INTERSECTIONS / 2;
+    let apart = [0.0, 0.5 * touch];
     let rest_depth: Vec<ContactDepth> = if resting.has_pairs() {
-        match within(resting.resting_depths(&t, &mut work, budget, touch, |_| false, |i| settle(i, &start_doc)), &mut ran)? {
+        match within(
+            resting.resting_depths(&t, &mut work, budget, touch, |_| false, |i, d| (may_settle(d) && at_start(i) == 0.0).then_some(apart)),
+            &mut ran,
+        )? {
             Some(d) => d.into_iter().flatten().collect(),
             None => return Ok(unchecked(from, ran, &geometry, t.doc.clone())),
         }
@@ -527,6 +516,25 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
     };
     // A pair of bodies' own margin: flat faces against flat faces are exact.
     let margin = |i: usize| touch.max(2.0 * resting.pair_chord(i));
+    // The bounds to go by for a pair a quick search left open in `doc`. One it proved deeper than at
+    // the start needs no more; flat bodies that shared no volume at the start and do now stay open,
+    // and `passed_in` stops them. The rest is searched in full: a curved pair may go in by its
+    // margin, and an intersection may fail.
+    let settle = |i: usize, d: ContactDepth, doc: &Arc<Document>| -> Option<[f64; 2]> {
+        let found = Some([d.lower, d.upper]);
+        if rest_depth.get(i).is_some_and(|start| d.lower > start.upper + margin(i)) {
+            return found;
+        }
+        if !may_settle(d) {
+            return None;
+        }
+        let start = at_start(i);
+        let now = if resting.pair_moved(i, &start_doc, doc) { volume_at(i, doc) } else { start };
+        if now == 0.0 {
+            return Some(apart);
+        }
+        if now > 0.0 && start == 0.0 && resting.pair_chord(i) <= 0.0 { found } else { None }
+    };
     // A pair of bodies one of which only turns about its own axis of revolution (a shaft in its
     // bearing) stands as it started, so it is not measured: measuring two round parts sliding on
     // each other at every sample used up the work cap within a few degrees. For each such pair,
@@ -636,7 +644,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
         if !resting.has_pairs() {
             return Ok(None);
         }
-        let depths = resting.resting_depths(t, work, budget, touch, |i| unchanged(i, &t.doc), |i| settle(i, &t.doc))?;
+        let depths = resting.resting_depths(t, work, budget, touch, |i| unchanged(i, &t.doc), |i, d| settle(i, d, &t.doc))?;
         // Pairs their brackets prove deeper first, then those the brackets leave open. An
         // intersection that failed stops the sweep ("intersections") only when no pair is found.
         let pairs = || depths.iter().zip(&rest_depth).enumerate().filter_map(|(i, (d, start))| d.map(|d| (i, d, start, margin(i))));
@@ -919,7 +927,7 @@ fn run(s: &Session, mut geometry: ContactGeometry, sw: Sweep, cmd: &str) -> Resu
     // every pair.
     let checks_end = keep_steps && refined_to.is_none() && matches!(stop, None | Some((_, Stop::Other(Why::Limit | Why::Loop))));
     let depths = if checks_end {
-        within(resting.resting_depths(&t, &mut work, budget, touch, |i| unchanged(i, &t.doc), |i| settle(i, &t.doc)), &mut ran)?
+        within(resting.resting_depths(&t, &mut work, budget, touch, |i| unchanged(i, &t.doc), |i, d| settle(i, d, &t.doc)), &mut ran)?
     } else {
         None
     };
