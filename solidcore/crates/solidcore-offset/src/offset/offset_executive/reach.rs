@@ -4857,7 +4857,14 @@ pub fn local_extension_reach_across(
                                         tangent_sine,
                                     )?
                                 {
-                                    if let Some(upper) = tangent_row_reach(d, tangent_sine) {
+                                    // (#35649 review) the edge runs within its own
+                                    // tolerance and the nets' of the row the meeting is
+                                    // reached from, as `tangent_reach` covers for a whole
+                                    // tangent edge: that gap is added to the row's reach
+                                    let gap = edge::tolerance(b, e)?
+                                        .max(first.tolerance())
+                                        .max(second.tolerance());
+                                    if let Some(upper) = tangent_reach(d, tangent_sine, gap) {
                                         return Ok(PieceBound::Value {
                                             upper,
                                             lower: 0.0,

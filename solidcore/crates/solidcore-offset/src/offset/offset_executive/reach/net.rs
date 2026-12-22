@@ -1124,6 +1124,12 @@ impl Net {
         self.offset
     }
 
+    /// The net's tolerance: an edge it bounds runs within it of the boundary row the edge lies
+    /// on ([`nets_tangent_over_piece`]).
+    pub(super) fn tolerance(&self) -> f64 {
+        self.tolerance
+    }
+
     pub(super) fn is_closed(&self) -> bool {
         let [u, v] = self.closed;
         u || v
