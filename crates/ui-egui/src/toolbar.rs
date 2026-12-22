@@ -807,7 +807,7 @@ pub(crate) fn file_rows(app: &SolveApp) -> Vec<crate::ui_kit::Item> {
     }
     rows.push(Item::sep());
     rows.push(row("save", tr!(app, "ui.save"), &save_key, "save", shown));
-    let key = |id: &str| crate::ui_kit::chord_label(&crate::keymap::effective(app, id).unwrap_or_default());
+    let key = |id: &str| crate::keymap::display_for(app, id).unwrap_or_default();
     rows.push(row("save_as", &format!("{}…", tr!(app, "ui.save_as")), &key("file.save_as"), "save", shown));
     rows.push(row("save_all", tr!(app, "cmd.file.save_all"), &key("file.save_all"), "save", shown));
     rows.push(row("revert", tr!(app, "ui.revert_to_saved"), "", "open", shown && app.session.path.is_some()));
@@ -1638,10 +1638,13 @@ fn pop_out_ribbon_id(ctx: &egui::Context) -> egui::Id {
     egui::Id::unique((POP_OUT_RIBBON, ctx.viewport_id()))
 }
 
+/// The layer a view window's ribbon is drawn on, over its view.
+pub(crate) fn pop_out_ribbon_layer(ctx: &egui::Context) -> egui::LayerId {
+    egui::LayerId::new(egui::Order::Middle, pop_out_ribbon_id(ctx))
+}
+
 pub(crate) fn pop_out_ribbon_focus(ctx: &egui::Context) -> bool {
-    ctx.memory(|m| m.focused())
-        .and_then(|id| ctx.read_response(id))
-        .is_some_and(|response| response.layer_id == egui::LayerId::new(egui::Order::Middle, pop_out_ribbon_id(ctx)))
+    ctx.memory(|m| m.focused()).and_then(|id| ctx.read_response(id)).is_some_and(|response| response.layer_id == pop_out_ribbon_layer(ctx))
 }
 
 /// The usual full ribbon, painted in its own clipped layer. Its bounding box is an
@@ -3504,6 +3507,7 @@ fn shortcuts_focused(app: &mut SolveApp, ctx: &egui::Context) {
     if app.sketch_notices.focus_shortcut(ctx, app.session.uid, app.view_windows.current_window()) {
         return;
     }
+    crate::sketch3d::follow_view(app);
     crate::sketch3d::tab_shortcut(app, ctx);
     // Insert Design's options panel and configuration picker handle Escape before clean view.
     if crate::view_windows::is_clean(app)

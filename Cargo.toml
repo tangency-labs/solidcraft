@@ -75,7 +75,11 @@ solidcraft-design-preview = { path = "crates/design-preview" }
 # A PNG or JPEG file's header and EXIF orientation, read the same way by doc and render (#19106)
 solidcraft-image-orientation = { path = "crates/image-orientation" }
 solidcraft-icon-svg = { path = "crates/icon-svg" }
-solidcraft-engine = { path = "crates/engine", default-features = false, features = ["plugins"] }
+# Without its defaults, `plugins` included: a crate that only runs commands (engine-cam,
+# engine-app, a headless program built on them) compiles no WebAssembly runtime (wasmtime,
+# cranelift, #34335). The crates that load plugins (ui-egui, mcp, the solidcraft and
+# solidcraft-cli apps) ask for `plugins` on their own line.
+solidcraft-engine = { path = "crates/engine", default-features = false }
 solidcraft-engine-app = { path = "crates/engine-app", default-features = false }
 solidcraft-engine-cam = { path = "crates/engine-cam", default-features = false }
 # Without its default features, so an app built with `--no-default-features` leaves out what
@@ -198,7 +202,8 @@ chardetng = "0.1"
 encoding_rs = "0.8"
 # glTF 2.0 import (MIT OR Apache-2.0): the document model and GLB container only; buffers are
 # read by crates/io itself, so no image decoding or file access comes with it.
-gltf = { version = "1.4", default-features = false, features = ["names"] }
+# "extras" lets the validator recognize application-specific vertex attributes such as _TEMPERATURE.
+gltf = { version = "1.4", default-features = false, features = ["extras", "names"] }
 # The computer's name in a design's "open elsewhere" lock file (MIT OR Apache-2.0; already in the
 # tree through x11rb).
 gethostname = "1"
@@ -534,6 +539,12 @@ opt-level = 3
 
 # Vendored crates with SolidCraft fixes (see vendor/README.md and ATTRIBUTION.md).
 [patch.crates-io]
+# wgpu 30.0.2 opens an empty Vulkan descriptor pool, which crashes older Intel drivers
+# (#10670). Use wgpu's v30 backport (gfx-rs/wgpu#10985) until the next 30.x release.
+# Keep direct users of naga on the same source as wgpu.
+wgpu = { git = "https://github.com/gfx-rs/wgpu", rev = "b658cd09d1bbf66c65bd7cdcbd74647982ed9930" }
+naga = { git = "https://github.com/gfx-rs/wgpu", rev = "b658cd09d1bbf66c65bd7cdcbd74647982ed9930" }
+
 # egui 0.38.1, vendored with `git subtree` so SolidCraft can carry its own changes (vendor/README.md).
 # egui-wgpu keeps OpenGL pipelines, resolve textures and CAD callbacks at the same safe sample count.
 ecolor = { path = "vendor/egui/crates/ecolor" }
