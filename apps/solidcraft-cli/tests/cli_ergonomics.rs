@@ -616,7 +616,8 @@ fn thumbnail_refuses_a_link_as_out_and_a_pipe_as_the_design() {
     let output = thumbnail(&design, &link);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert_eq!(output.status.code(), Some(1), "{stderr}");
-    assert!(stderr.contains("picture.png") && stderr.contains("not a regular file"), "{stderr}");
+    assert!(stderr.contains("not a regular file"), "{stderr}");
+    assert_eq!(stderr.matches("picture.png").count(), 1, "the message names the file once: {stderr}");
     assert_eq!(std::fs::read(&design).unwrap(), before, "the design behind the link changed");
     assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
 

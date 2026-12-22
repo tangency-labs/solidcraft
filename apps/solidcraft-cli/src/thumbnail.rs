@@ -24,7 +24,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
     solidcraft_engine::io::vfs::check(out).map_err(|e| format!("{out}: {e}"))?;
     // A link named `--out` is refused and what it points to is left alone: a `.png` name is no
     // promise that a design isn't behind it.
-    solidcraft_engine::io::safe_write::write_atomic_no_follow(target, &picture.png).map_err(|e| format!("{out}: {e}"))?;
+    solidcraft_engine::io::safe_write::write_atomic_no_follow(target, &picture.png).map_err(|e| {
+        // Some of the writer's errors already name the file.
+        let e = e.to_string();
+        if e.contains(out) { e } else { format!("{out}: {e}") }
+    })?;
     crate::print_line(&crate::pretty(&json!({"path": out, "width": picture.width, "height": picture.height, "bytes": picture.png.len()})))
 }
 
