@@ -21757,3 +21757,25 @@ fn a_whole_state_refused_by_the_budget_leaves_its_bytes_to_the_next_one_stored()
     assert_eq!((stored, owed), (Some(600), 0), "the next state stored is charged what was owed");
     assert_eq!(super::whole_charge(100, 0, 50, budget), (Some(150), 0), "stored with what it pins");
 }
+
+/// (#34422 review) A whole state refused by the budget owes its bytes only to a state charged
+/// from it. An edit of the refused feature builds its replacement from the state before it,
+/// which holds none of the refused state's bodies: it pays nothing for them, while the refused
+/// state's own successor pays them, once. The debt of a state that nothing holds any more is
+/// dropped. Before the review every debt went to the next whole state stored, whatever it was
+/// charged from.
+#[test]
+fn a_refused_state_owes_its_bytes_only_to_a_state_charged_from_it() {
+    use std::sync::Arc;
+    let before = Arc::new(super::ModelState::default());
+    let refused = Arc::new(super::ModelState::default());
+    let mut owed = vec![(Arc::downgrade(&refused), 300)];
+    assert_eq!(super::take_owed(&mut owed, &Arc::downgrade(&before)), 0, "the replacement, charged from the state before");
+    assert_eq!(super::take_owed(&mut owed, &Arc::downgrade(&refused)), 300, "the refused state's successor");
+    assert_eq!(super::take_owed(&mut owed, &Arc::downgrade(&refused)), 0, "paid once");
+    let gone = Arc::new(super::ModelState::default());
+    owed.push((Arc::downgrade(&gone), 200));
+    drop(gone);
+    assert_eq!(super::take_owed(&mut owed, &Arc::downgrade(&before)), 0);
+    assert!(owed.is_empty(), "the debt of a state nothing holds is dropped");
+}

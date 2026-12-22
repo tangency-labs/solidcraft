@@ -2835,9 +2835,11 @@ pub struct EvalCache {
     ancestry: ancestry::Ancestry,
     /// The digest of each state a feature's cache key started from, worked out once per state.
     digests: StateDigests,
-    /// The bytes of whole states the budget check refused, which the next whole state stored is
-    /// charged ([`whole_charge`], #34422 review).
-    owed: usize,
+    /// The bytes of whole states the budget check refused, by the refused state: a whole state
+    /// stored that was charged from it pays them ([`take_owed`], [`whole_charge`], #34422
+    /// review). A debt goes with its state: a state charged from another base leaves it, and
+    /// it is dropped once nothing holds the refused state.
+    owed: Vec<(std::sync::Weak<ModelState>, usize)>,
 }
 
 impl Default for EvalCache {
@@ -2852,7 +2854,7 @@ impl Default for EvalCache {
             release_passes: 0,
             ancestry: ancestry::Ancestry::default(),
             digests: StateDigests::default(),
-            owed: 0,
+            owed: Vec::new(),
         }
     }
 }
@@ -3711,6 +3713,9 @@ struct CacheEntry {
     whole: CachedEval<Arc<ModelState>>,
     /// What the shared cache charges the whole state: what it adds to the last whole state cached.
     bytes: usize,
+    /// The state `bytes` was measured from: a refused whole state's debt is charged only to a
+    /// state charged from it ([`take_owed`]).
+    charged_from: std::sync::Weak<ModelState>,
     /// What an ahead run's kept results charge it: what it adds to the feature before it, as
     /// [`KeptResults`] holds every feature's result, not only the cached whole states.
     kept_bytes: usize,
@@ -3838,12 +3843,23 @@ const RESUMED_CHECKPOINT: usize = 32;
 /// chain is never pinned past `budget`, since `Store::put` keeps at least one entry, which would
 /// otherwise retain a whole superseded timeline through `NamingOrigin::before`. A refused state's
 /// bodies are still held by the later states charged from it, so its bytes stay owed, and the
-/// next state stored is charged them.
+/// next state stored that is charged from it pays them ([`take_owed`]).
 /// Pinned by `a_whole_state_refused_by_the_budget_leaves_its_bytes_to_the_next_one_stored`.
 fn whole_charge(bytes: usize, owed: usize, pinned: usize, budget: usize) -> (Option<usize>, usize) {
     let charge = bytes.saturating_add(owed);
     let total = charge.saturating_add(pinned);
     if pinned == 0 || total <= budget { (Some(total), 0) } else { (None, charge) }
+}
+
+/// The bytes owed to a whole state charged from `from` (#34422 review): those of the refused
+/// state it was measured from, whose bodies it holds, taken out of `owed`. A debt of a state
+/// that nothing holds any more is dropped, and one of a state the new state was not charged
+/// from stays: after an edit of a refused feature, its replacement is charged from the state
+/// before that feature, and pays nothing for bodies it does not hold.
+/// Pinned by `a_refused_state_owes_its_bytes_only_to_a_state_charged_from_it`.
+fn take_owed(owed: &mut Vec<(std::sync::Weak<ModelState>, usize)>, from: &std::sync::Weak<ModelState>) -> usize {
+    owed.retain(|(w, _)| w.strong_count() > 0);
+    owed.iter().position(|(w, _)| w.ptr_eq(from)).map_or(0, |i| owed.swap_remove(i).1)
 }
 
 impl CacheEntry {
@@ -3869,8 +3885,11 @@ impl CacheEntry {
                 return;
             };
             let pinned_bytes = m.ancestry.pinned(&whole.state);
-            let (stored, owed) = whole_charge(self.bytes, m.owed, pinned_bytes, m.states.budget);
-            m.owed = owed;
+            let owed = take_owed(&mut m.owed, &self.charged_from);
+            let (stored, owed) = whole_charge(self.bytes, owed, pinned_bytes, m.states.budget);
+            if owed > 0 {
+                m.owed.push((Arc::downgrade(&self.whole.state), owed));
+            }
             if let Some(total_bytes) = stored {
                 m.states.put(self.key, whole, total_bytes, ms);
             }
@@ -12718,8 +12737,10 @@ impl Model {
                             // that reused rows a resumed pass built between checkpoints has their
                             // bodies after it (#34422 review). The kept copy is what it adds.
                             let bytes = next.added_bytes(&charged_base);
+                            let charged_from = Arc::downgrade(&charged_base);
                             let kept_bytes = next.added_bytes(&state);
-                            let entry = CacheEntry { key: key.whole, feature: f.id, bytes, kept_bytes, cache_whole: true, whole, change: None };
+                            let entry =
+                                CacheEntry { key: key.whole, feature: f.id, bytes, charged_from, kept_bytes, cache_whole: true, whole, change: None };
                             checks.store(i, entry, &self.cache, &self.kept);
                         }
                         restored += 1;
@@ -13263,12 +13284,13 @@ impl Model {
                     // resumed pass built between checkpoints has their bodies after it (#34422
                     // review). With no such row it is the state before this feature.
                     let bytes = if cache_whole { state.added_bytes(&charged_base) } else { 0 };
+                    let charged_from = Arc::downgrade(&charged_base);
                     let kept_bytes = if self.kept.0.is_some() { state.added_bytes(&before) } else { 0 };
                     if cache_whole {
                         charged_base = state.clone();
                         charged_row = true;
                     }
-                    let entry = CacheEntry { key: key.whole, feature: f.id, bytes, kept_bytes, cache_whole, whole, change };
+                    let entry = CacheEntry { key: key.whole, feature: f.id, bytes, charged_from, kept_bytes, cache_whole, whole, change };
                     // Held while a check before it, or its own, runs.
                     checks.store(i, entry, &self.cache, &self.kept);
                 }

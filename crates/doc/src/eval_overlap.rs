@@ -690,7 +690,7 @@ mod tests {
             unchecked: None,
             results: None,
         };
-        CacheEntry { key, feature: 0, whole, bytes: 1, kept_bytes: 1, cache_whole: true, change: None }
+        CacheEntry { key, feature: 0, whole, bytes: 1, charged_from: std::sync::Weak::new(), kept_bytes: 1, cache_whole: true, change: None }
     }
 
     fn checks() -> Checks {
