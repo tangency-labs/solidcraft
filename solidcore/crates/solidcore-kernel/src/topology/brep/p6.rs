@@ -1862,6 +1862,26 @@ fn split_closed(
                 SetRegionVoidType::InfiniteRegionSwap,
                 Some(&brep_bbox),
             )?;
+            // Not upstream (solidcraft#37077): the ray is fired at the new shell alone and
+            // answers with the region beside it. A shell inside the body (the overlap of two
+            // pockets) has material beside it where the pockets' walls end on it, and that
+            // region is neither half of the split. Every face merged after it then took the
+            // material for the outside, and a separate piece of the body was lost in it. The
+            // infinite region is one of the halves, so any other answer is asked again of the
+            // whole B-rep, whose first hit is on its outside.
+            if !brep
+                .infinite_region()
+                .is_some_and(|region| [old_region, new_region].contains(&region))
+            {
+                brep_p5::find_and_set_infinite_region(
+                    k,
+                    brep,
+                    &query,
+                    None,
+                    SetRegionVoidType::InfiniteRegionSwap,
+                    None,
+                )?;
+            }
         }
     }
 
