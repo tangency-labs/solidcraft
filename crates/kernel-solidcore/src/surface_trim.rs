@@ -927,14 +927,17 @@ impl Gap<'_> {
     }
 }
 
-/// Surface `x` extended up to the one-face sheet `face`, as [`mutual_trim`] extends it, where it
-/// stops short of that face's surface; `None` where it meets it as it is.
+/// Surface `x` extended up to the one-face sheet `face`, as [`mutual_trim`] first extends it (at
+/// its side nearest it), where it stops short of that face's surface; `None` where it meets it as
+/// it is. Its other short sides, which a mutual trim grows on only once the other is cut
+/// ([`every_short_side`]), are left as they are: this tells which faces the nearest side's seam
+/// runs across ([`crate::faces_crossed_from`]), before anything is cut.
 pub(crate) fn extended_to_face(x: &Body, face: &Body) -> Result<Option<Body>> {
     let m = match face_meet(x, &SplitTool::Face { body: face, face: 0 }, false)? {
         FaceMeet::Short => Meet::Short,
         FaceMeet::Split(_) | FaceMeet::Ends => return Ok(None),
     };
-    reach(x, &m, face, true, face, "first")
+    Ok(reach(x, &m, face, true, face, "first")?.map(|g| g.body))
 }
 
 /// A natural extension of the edges picked, with their neighbours, up to `limit`.
