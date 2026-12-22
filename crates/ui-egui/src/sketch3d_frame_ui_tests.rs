@@ -2053,3 +2053,40 @@ fn tab_overrides_the_plane_facing_the_view_until_the_tool_starts_again() {
     h.frames(2);
     assert_eq!(plane_name(&h), Some("XY"));
 }
+
+/// `sketch3d-0.69.0.sc` was saved by SolidCraft 0.69.0: `Sketch1`, started by 3D Sketch, with two 3D
+/// lines, and `Picked`, on a plane 25 mm up that faces the front, with 3D turned on and one 3D line.
+/// 0.69.0 drew in both on the sketch's plane, whichever way the view faced. The file can't say which
+/// of the two was started without a plane, so both keep that: the lines are where they were, every
+/// 3D tool draws on the sketch's plane from any side, and saving again marks neither.
+#[test]
+fn a_3d_sketch_saved_by_0_69_0_opens_unchanged_and_keeps_drawing_on_its_plane() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/sketch3d-0.69.0.sc");
+    let v = |x: f64, y: f64, z: f64| Vec3::new(x, y, z);
+    let first = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Y).unwrap();
+    let picked = Plane::new(v(0.0, 0.0, 25.0), Vec3::X, Vec3::Z).unwrap();
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("doc.open", json!({"path": path})).unwrap();
+    h.app.set_origin_shown(false);
+    for (sketch, plane, lines) in [
+        (1, first, vec![vec![v(0.0, 0.0, 0.0), v(30.0, 0.0, 0.0)], vec![v(30.0, 0.0, 0.0), v(30.0, 20.0, 15.0)]]),
+        (2, picked, vec![vec![v(-10.0, 0.0, 30.0), v(-40.0, 0.0, 45.0)]]),
+    ] {
+        h.app.run("sketch.edit", json!({"sketch": sketch})).unwrap();
+        assert_eq!(h.app.session.world_state().unwrap().sketch(sketch).unwrap().plane, plane, "sketch {sketch}");
+        assert_eq!(fit_points(&h, sketch), lines, "sketch {sketch}");
+        for view in ["top", "front", "right", "home"] {
+            h.call("ui.view", json!({"view": view}));
+            h.frames(3);
+            let proj = crate::viewport::projection(&h.app, h.app.viewport.rect.unwrap());
+            for tool in FREE_TOOLS {
+                let (drawn, _) = crate::sketch3d::drawing_plane(&h.app, tool, &proj).unwrap();
+                let same = drawn.origin.dist(plane.origin) < 1e-9 && drawn.normal().dot(plane.normal()).abs() > 1.0 - 1e-12;
+                assert!(same, "{tool} in sketch {sketch} from the {view}: {drawn:?}");
+            }
+        }
+        h.app.run("sketch.finish", json!({})).unwrap();
+    }
+    let saved = h.app.session.doc.to_json();
+    assert_eq!((saved.matches("\"three_d\": true").count(), saved.matches("no_plane_chosen").count()), (2, 0), "{saved}");
+}
