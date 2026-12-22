@@ -4378,6 +4378,8 @@ pub struct Model {
     import_notices: Vec<u64>,
     /// The import check runs this model has put in `import_notices`, by feature.
     told_imports: Vec<(u64, kernel::ImportChecks)>,
+    /// The imported parts later repairs made sound, whose notes `results` leaves out.
+    pub(crate) repaired_imports: crate::import_defects::RepairedImports,
     /// Import heals were settled into the model that no evaluation has brought in yet.
     import_heals_owed: bool,
     /// The reads of the imports whose SMLib check of their parts has not been settled yet
@@ -11007,6 +11009,14 @@ impl Model {
         self.settle_import_checks_under(kernel::heals_tolerance_defects())
     }
 
+    /// Leave the imported parts that `doc`'s later repairs made sound out of their imports'
+    /// warnings, from the results as they are now ([`crate::import_defects::RepairedImports`]).
+    pub(crate) fn leave_out_repaired_imports(&mut self, doc: &Document) {
+        self.repaired_imports.restore(&mut self.results);
+        self.repaired_imports.find(doc, &self.results);
+        self.repaired_imports.apply(&mut self.results);
+    }
+
     /// Call `wake` once the SMLib check of each import's parts still running ends
     /// ([`kernel::ImportChecks::on_end`]): a window asks for the frame the result needs when it
     /// lands, instead of asking [`Self::checking_imports`] every frame while the checks run.
@@ -11043,6 +11053,12 @@ impl Model {
 
     /// [`Self::settle_import_checks`] with the heal preference given.
     pub(crate) fn settle_import_checks_under(&mut self, heal: bool) -> bool {
+        let ended = |r: &FeatureResult| r.import_report.as_ref().is_some_and(|i| !i.checks.is_empty() && !i.checking());
+        if !self.results.iter().any(ended) {
+            return self.import_heals_owed;
+        }
+        // What a check found joins the import as read; the parts repaired since are left out after.
+        self.repaired_imports.restore(&mut self.results);
         let (found, told) = (&mut self.import_notices, &mut self.told_imports);
         let digests = &mut self.import_digests;
         let held = &mut self.held_reads;
@@ -11109,6 +11125,7 @@ impl Model {
             self.placement_inputs = None;
             self.import_heals_owed = true;
         }
+        self.repaired_imports.apply(&mut self.results);
         self.import_heals_owed
     }
 
@@ -11564,7 +11581,8 @@ impl Model {
     /// fingerprint leaves the placement out, and `ahead` may be a model built before the bodies
     /// it places moved (another configuration row's).
     pub fn prime_also(&mut self, ahead: &Model) {
-        let results = ahead.results.iter().filter(|r| !r.skipped && !r.stale && !r.unkept).map(|r| (r.id, r.clone())).collect();
+        let as_read = |r: &FeatureResult| ahead.repaired_imports.as_read(r).into_owned();
+        let results = ahead.results.iter().filter(|r| !r.skipped && !r.stale && !r.unkept).map(|r| (r.id, as_read(r))).collect();
         self.primed.push(Primed {
             context: ahead.context,
             validation: ahead.validation,
@@ -11583,7 +11601,8 @@ impl Model {
         if self.results.is_empty() || self.shown_only || self.is_stale() || self.checking_features() || self.checking_imports() {
             return None;
         }
-        let results = self.results.iter().filter(|r| !r.skipped && !r.stale && !r.unkept && !r.internal).map(|r| (r.id, r.clone())).collect();
+        let as_read = |r: &FeatureResult| self.repaired_imports.as_read(r).into_owned();
+        let results = self.results.iter().filter(|r| !r.skipped && !r.stale && !r.unkept && !r.internal).map(|r| (r.id, as_read(r))).collect();
         Some(KeptEvaluation(Arc::new(Primed {
             context: self.context,
             validation: self.validation,
@@ -11692,6 +11711,8 @@ impl Model {
         if self.shown_only {
             return;
         }
+        // Results are reused and cached as the imports were read, whatever was repaired after.
+        self.repaired_imports.restore(&mut self.results);
         // The checks the last evaluation left running stand before anything is built on them.
         self.settle_feature_checks(true);
         self.feature_refusal_owed = false;
@@ -12960,6 +12981,7 @@ impl Model {
         self.held_reads.keep_current(&self.results);
         // A cached import's result is as its check left it, not as the import first showed.
         self.settle_import_checks();
+        self.leave_out_repaired_imports(doc);
         // Imports held for features no longer in the design go back to the bounded changes.
         if let Ok(mut m) = self.cache.lock()
             && !m.imports.is_empty()

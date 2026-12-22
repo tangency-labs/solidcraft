@@ -990,6 +990,9 @@ impl Model {
             let mut features = Vec::with_capacity(self.results.len());
             let mut pending = Vec::new();
             for (k, (feature, r)) in doc.features.iter().zip(&self.results).enumerate() {
+                // An import is saved as it was read: opening finds the repaired parts again.
+                let r = self.repaired_imports.as_read(r);
+                let r: &FeatureResult = &r;
                 if let Some(error) = &r.error {
                     let mut f = json!({
                         "id": r.id,
@@ -2451,7 +2454,7 @@ impl Model {
                             eval_doc,
                             &vals,
                             f,
-                            r,
+                            &model.repaired_imports.as_read(r),
                             ctx,
                             shared,
                             &before,
@@ -2476,6 +2479,7 @@ impl Model {
             model.cache = Arc::new(std::sync::Mutex::new(cache));
             model.component_keys = pass1_component_keys;
         }
+        model.leave_out_repaired_imports(doc);
         Ok(model)
     }
 }
