@@ -332,6 +332,10 @@ fn lines(app: &SolveApp, r: &Value) -> Vec<(String, String)> {
     if let Some(d) = r["center_distance"].as_f64() {
         rows.push((centre_distance_label(r).to_string(), crate::prefs::show_mm(app, d, 1)));
     }
+    // Two parallel flat faces whose nearest points are farther apart than their planes.
+    if let Some(d) = r["plane_distance"].as_f64().filter(|_| r["measure"] == "plane") {
+        rows.push((tr!("measure.plane_distance").to_string(), crate::prefs::show_mm(app, d, 1)));
+    }
     if let Some(d) = r["distance_mm"].as_f64() {
         rows.push((solidcraft_ui_text::tr_label("Distance").to_string(), crate::prefs::show_mm(app, d, 1)));
     }

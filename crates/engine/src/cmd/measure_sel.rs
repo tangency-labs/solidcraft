@@ -443,6 +443,18 @@ thread_local! {
     static SURFACES_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// The plane a picked flat face lies on: a point of it and its normal. It is the face's exact
+/// surface; a mesh body has none, and its triangles are its geometry.
+fn face_plane(st: &solidcraft_doc::ModelState, item: &Item) -> Option<(Vec3, UnitVec3)> {
+    let Some(Exact::Faces { body, faces }) = &item.exact else { return None };
+    let b = st.body(body)?;
+    match (face_surface_of(b, *faces.first()?), item.shape) {
+        (Some(solidcraft_kernel::FaceSurface::Plane { normal, point }), _) => Some((point, normal)),
+        (None, Shape::Plane { point, normal }) if b.body.is_mesh() => Some((point, normal)),
+        _ => None,
+    }
+}
+
 /// `sel` in the placed model `st`.
 fn describe(s: &Session, st: &solidcraft_doc::ModelState, sel: &Sel) -> Option<Item> {
     describe_as(s, st, sel, true)
@@ -1275,6 +1287,20 @@ pub(crate) fn measure_items(s: &Session, items: &Value) -> Result<Value> {
             out.center_delta = Some((c.to - c.from).into());
         }
         out.measure = Some(if c.is_some() { MeasureKind::Center } else { MeasureKind::Min });
+        // Two parallel flat faces: the gap between their planes, drawn from the first face's nearest
+        // point. It is the one to read where the faces' nearest points are farther apart, unless the
+        // faces are in one plane: 0 says nothing of the gap between them (#35946).
+        if let (Some((p1, n1)), Some((p2, n2)), Some(anchor)) = (face_plane(&world, a), face_plane(&world, b), out.from)
+            && let Some((d, p, q)) = super::measure_shape::plane_plane(p1, n1, p2, n2, anchor.into(), false)
+            && d.is_finite()
+        {
+            out.plane_distance = Some(d);
+            out.plane_from = Some(p.into());
+            out.plane_to = Some(q.into());
+            if d > 1e-6 && out.min.is_some_and(|min| min - d > 1e-6) {
+                out.measure = Some(MeasureKind::Plane);
+            }
+        }
         if let (Some(da), Some(db)) = (a.dir, b.dir) {
             let both_faces = matches!(sels.as_slice(), [Sel::Face { .. }, Sel::Face { .. }]);
             let cos = if both_faces { da.dot(db) } else { corner_cos(a.shape, b.shape).unwrap_or_else(|| da.dot(db).abs()) };

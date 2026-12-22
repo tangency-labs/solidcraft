@@ -1658,7 +1658,18 @@ pub struct MeasuredItems {
     pub center_distance: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub center_delta: Option<[f64; 3]>,
-    /// Two items: which distance is the one to read, `center` or `min`.
+    /// Two parallel flat faces: the distance between their planes, square to them (mm), 0 for faces
+    /// in one plane. `min` is longer where the faces don't overlap seen square on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plane_distance: Option<f64>,
+    /// Two parallel flat faces: where `plane_distance` starts, on the first face's plane.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plane_from: Option<[f64; 3]>,
+    /// Two parallel flat faces: where it ends on the second's plane, which can be off the face.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plane_to: Option<[f64; 3]>,
+    /// Two items: which distance is the one to read: `center`, `plane` (two parallel flat faces
+    /// in different planes, whose `min` is longer than `plane_distance`) or `min`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub measure: Option<MeasureKind>,
     /// Three or more round items: their spacing, centre to centre.
@@ -1721,6 +1732,7 @@ pub struct Spacing {
 #[serde(rename_all = "snake_case")]
 pub enum MeasureKind {
     Center,
+    Plane,
     Min,
 }
 

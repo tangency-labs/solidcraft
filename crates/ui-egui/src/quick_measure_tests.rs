@@ -153,6 +153,19 @@ fn a_point_and_a_plane_show_the_distance_to_the_plane() {
     assert!(rows.contains(&row("Distance", crate::prefs::show_mm(&h.app, 30.0, 1))), "{rows:?}");
 }
 
+/// Two parallel flat faces show the distance between their planes first, then the one between
+/// their nearest points (#35946).
+#[test]
+fn two_parallel_faces_show_the_distance_between_their_planes_first() {
+    let mut h = harness();
+    let faces = crate::measurement_ui_tests::offset_parallel_faces(&mut h);
+    h.frames(2);
+    h.app.session.selection = faces;
+    let rows = readout(&mut h);
+    let want = [row("Perpendicular distance", crate::prefs::show_mm(&h.app, 12.0, 1)), row("Distance", crate::prefs::show_mm(&h.app, 13.0, 1))];
+    assert_eq!(rows.get(..2), Some(&want[..]), "{rows:?}");
+}
+
 /// A circle and a line: the distance from the line to the circle's centre is named so.
 #[test]
 fn a_circle_and_a_line_show_the_distance_from_the_line_to_the_centre() {
