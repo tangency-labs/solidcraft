@@ -913,7 +913,7 @@ fn heal_selection_joining(body: &Body, faces: &[usize], join: Join<'_>) -> Resul
         return Err(fail(format!("there is no face {bad} (the body has {n})")));
     }
     if del.len() >= n {
-        return Err(fail("that would delete every face"));
+        return Err(fail("that would delete every face of the body: to remove the body, select the body itself (not its faces) and delete it"));
     }
     let size = body.size().max(1e-9);
     if let Some(joined) = guard("delete face", || rejoin_split_pieces(body, &rec, &del, size, join))? {
@@ -1247,7 +1247,7 @@ fn heal_by_wedge(
 /// The result of a boolean of `body` with a tool whose faces lie on faces of `body`, its history
 /// over `[body]` alone: a piece of the tool's face `g` is a piece of `body`'s face `neighbour(g)`,
 /// or new where that is `None`. `None` where the result has no history.
-fn on_neighbours(body: &Body, result: Body, neighbour: impl Fn(usize) -> Option<usize>) -> Result<Option<Body>> {
+pub(crate) fn on_neighbours(body: &Body, result: Body, neighbour: impl Fn(usize) -> Option<usize>) -> Result<Option<Body>> {
     let Some(history) = result.history().cloned() else { return Ok(None) };
     let map = |o: FaceOrigin| match o {
         FaceOrigin::Face { operand: 1, face } => neighbour(face).map(|face| FaceOrigin::Face { operand: 0, face }),
