@@ -5097,6 +5097,32 @@ mod native {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// #35773: a prefilled form runs on its first Apply when the design is as it was when the form
+    /// opened, after an undo too.
+    #[test]
+    fn prefilled_form_runs_on_the_first_apply_with_and_without_an_undo_before_it() {
+        for undone in [false, true] {
+            let root = package(if undone { "prefill-undone" } else { "prefill-first" });
+            let mut h = crate::scenario::Harness::new();
+            h.app.plugin_menu.listed = list(&h.app, Some(&root));
+            h.app.plugin_menu.loaded = true;
+            h.app.run("solid.box", json!({"length":1,"width":1,"height":1})).unwrap();
+            if undone {
+                h.app.run("edit.undo", json!({})).unwrap();
+            }
+            let undo = h.app.session.undo.len();
+            open_form(&mut h.app, "boxes", "make", &json!({"length":30,"width":10,"height":3})).unwrap();
+            h.frames(3);
+            checked_prefill(&h.app);
+            assert!(!h.app.plugin_menu.dialog().unwrap().changed, "undone {undone}: nothing changed yet");
+            run(&mut h.app).unwrap();
+            settle(&mut h);
+            assert!(h.app.plugin_menu.dialog().is_none(), "undone {undone}: the first Apply runs the entry");
+            assert_eq!(h.app.session.undo.len(), undo + 1, "undone {undone}");
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
     #[test]
     fn running_the_dialog_matches_plugin_run_with_the_same_params_as_one_undo_step() {
         let root = package("same");

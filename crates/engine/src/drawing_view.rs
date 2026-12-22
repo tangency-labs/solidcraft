@@ -1080,6 +1080,15 @@ enum SectionCut {
     Failed(String),
 }
 
+/// A conservative subset of the kernel's half-space shortcut, before constructing its tool.
+/// Tangencies and near misses still need the original history and cut-face classification.
+fn clear_of_plane(body: &ModelBody, plane: &Plane) -> Option<SectionCut> {
+    // For retained bodies the regular section constructor resets placement-dependent mesh
+    // sharing and creates the two-operand history. Reusing the original body instead can
+    // change which tessellation supplies an occurrence, even when the plane misses it.
+    solidcraft_kernel::measure::box_clear_behind_plane(&body.body, plane).ok()?.then_some(SectionCut::Away)
+}
+
 /// Pre-warms the display meshes of unmeshed bodies in parallel so measuring extents across
 /// many-body assemblies does not tessellate serially on one thread. Rigid placements of one
 /// definition share one lazy source mesh, so each definition is warmed once.
@@ -1125,6 +1134,12 @@ fn sectioned_reusing(set: &ShownSet, cut: &Cut, earlier: &[EarlierCut]) -> std::
     let cut_one = |body: &ModelBody, planes: &[Plane]| -> SectionCut {
         if solidcraft_kernel::watch::current().is_some_and(|w| w.cancelled()) {
             return SectionCut::Failed("cancelled".into());
+        }
+        if cut.line.kind() == SectionKind::Full
+            && let [plane] = planes
+            && let Some(outcome) = clear_of_plane(body, plane)
+        {
+            return outcome;
         }
         let section = if offset {
             body.offset_section(&cut.line, &cut.parent)
@@ -1558,6 +1573,20 @@ mod tests {
                 && !hidden.iter().any(|h| h.path == body && h.body == name);
             let filter = Filter::new(source, &hides, &hidden);
             assert_eq!(filter.keeps(&body, &name), long_way, "seed {seed}: {body:?} {name} {sources:?} {hides:?} {hidden:?}");
+        }
+    }
+
+    #[test]
+    fn full_section_skips_only_boxes_clear_of_the_plane() {
+        let mut s = Session::default();
+        s.execute("solid.box", &serde_json::json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "A"})).unwrap();
+        let set = shown(&s).unwrap();
+        let body = set.body(&set.bodies[0]).unwrap();
+        let plane = |z| Plane { origin: cad_values::Vec3::new(0.0, 0.0, z), ..Plane::XY };
+        assert!(clear_of_plane(body, &plane(-1.0)).is_none(), "retained bodies need their section history");
+        assert!(matches!(clear_of_plane(body, &plane(11.0)), Some(SectionCut::Away)));
+        for z in [-1e-12, 0.0, 5.0, 10.0, 10.0 + 1e-12] {
+            assert!(clear_of_plane(body, &plane(z)).is_none(), "z = {z}");
         }
     }
 
