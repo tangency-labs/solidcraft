@@ -3519,7 +3519,7 @@ fn missing_save_cache(
     // An evaluated design without bodies has nothing to cache, also while its sketch is open or
     // when a feature has an error (the timeline shows that error, as it does with bodies, #36718).
     // Editing an earlier sketch moves the marker, which can hide bodies of later features.
-    // Cancellation also leaves bodyless results, but active features were skipped.
+    // Cancellation also leaves bodyless results, but the active features after it were skipped.
     let evaluated = s.model.results.len() == s.doc.features.len()
         && s.doc
             .features
@@ -11212,6 +11212,9 @@ Shape { geometry Box { size 2 2 2 } }",
             let saved = s.execute("file.save", &json!({"path":dir.path().join(file)})).unwrap();
             assert!(saved.get("cache_not_saved").is_none(), "{file}: {saved}");
             assert!(!saved.to_string().contains("Model cache not saved"), "{file}: {saved}");
+            let bytes = std::fs::read(dir.path().join(file)).unwrap();
+            let stored = DesignContainerReader::new(Cursor::new(bytes.as_slice())).unwrap().has_model_cache();
+            assert_eq!(stored, bodies == 1, "{file}: the model is stored when there is a body");
         }
     }
 
@@ -11233,8 +11236,11 @@ Shape { geometry Box { size 2 2 2 } }",
         let reader = DesignContainerReader::new(Cursor::new(bytes.as_slice())).unwrap();
         assert!(!reader.has_model_cache());
 
-        // Block skipped without being suppressed, as a cancelled evaluation leaves it.
-        s.doc_mut().features[0].suppressed = false;
+        // Later is skipped without being suppressed, as a rebuild cancelled after Round leaves it.
+        s.execute("solid.box", &json!({"length":20,"width":20,"height":20,"name":"Later"})).unwrap();
+        s.execute("timeline.suppress", &json!({"feature":"Later","suppressed":true})).unwrap();
+        assert!(missing_save_cache(&s, true, None, Some(&reader)).is_none());
+        s.doc_mut().features[2].suppressed = false;
         let notice = missing_save_cache(&s, true, None, Some(&reader)).unwrap();
         assert!(notice.contains("there are no evaluated bodies to cache") && !notice.contains("Round"), "{notice}");
 
