@@ -3118,6 +3118,34 @@ fn hand_written_part_in_inches_with_colour() {
     assert_eq!(imp.tree[0].name, "Widget");
 }
 
+/// A part whose length unit the file leaves out, or writes so it cannot be sized, is read as it
+/// always was (a millimetre, or the metre of an unknown prefix); the import's warnings now say so,
+/// with the size it read. A unit that can be read says nothing.
+#[test]
+fn a_length_unit_the_file_cannot_state_is_named_in_the_warnings() {
+    let part = |unit: &str| {
+        let mut t = String::from(HEAD);
+        t += "#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n";
+        t += &cube_entities();
+        t += &context(20, unit);
+        t += &product(50, "Widget");
+        t += "#60=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#101),#20);\n#61=SHAPE_DEFINITION_REPRESENTATION(#54,#62);\n#62=SHAPE_REPRESENTATION('',(),#20);\n#63=SHAPE_REPRESENTATION_RELATIONSHIP('','',#62,#60);\n";
+        t += TAIL;
+        step_import(&t).unwrap().warnings
+    };
+    assert!(part("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))").is_empty());
+    let prefix = part("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.WIBBLE.,.METRE.))");
+    assert_eq!(prefix.len(), 1, "{prefix:?}");
+    assert!(
+        prefix[0].contains("representation context #20") && prefix[0].contains(".WIBBLE.") && prefix[0].contains("1000 mm per unit"),
+        "{prefix:?}"
+    );
+    let radian = part("(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT($,.RADIAN.))");
+    assert!(radian.iter().any(|w| w.contains("length unit #22") && w.contains("1 mm per unit")), "{radian:?}");
+    let none = part("(NAMED_UNIT(*)SOLID_ANGLE_UNIT()SI_UNIT($,.STERADIAN.))");
+    assert!(none.iter().any(|w| w.contains("names no length unit") && w.contains("1 mm per unit")), "{none:?}");
+}
+
 /// A cube part (in cm) placed twice in a millimetre assembly: the file asks one brep item for
 /// two bodies.
 fn two_instance_assembly() -> String {
@@ -3755,12 +3783,16 @@ fn bodies_know_their_product_and_instance() {
     let post = box_solid(Vec3::ZERO, Vec3::new(2.0, 2.0, 8.0)).unwrap();
     let at = |x: f64| [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [x, 0.0, 0.0, 1.0]];
     let part = |name: &str, label: &str, body| ExportProduct {
+        part_number: String::new(),
+        revision: String::new(),
         name: name.into(),
         bodies: vec![ExportBody { name: label.into(), body, color: None }],
         children: Vec::new(),
     };
     let products = vec![
         ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "Frame".into(),
             bodies: Vec::new(),
             children: vec![(1, at(0.0), "Plate-1".into()), (2, at(20.0), "Post-1".into()), (2, at(30.0), "Post-2".into())],
@@ -12338,7 +12370,7 @@ fn product_with_metadata() -> String {
     t += "#8=PRODUCT_DEFINITION_CONTEXT('part definition',#9,'design');\n#9=APPLICATION_CONTEXT('');\n";
     t += &cube_entities();
     t += &context(20, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
-    t += "#51=PRODUCT('Bracket','Bracket','Wspornik produktu',(#52));\n";
+    t += "#51=PRODUCT('BR-1042','Bracket','Wspornik produktu',(#52));\n";
     t += "#52=PRODUCT_CONTEXT('',#9,'mechanical');\n";
     t += "#53=PRODUCT_DEFINITION_FORMATION('B','formacja',#51);\n";
     t += "#50=PRODUCT_DEFINITION('BR-1042','Wspornik',#53,#8);\n";
@@ -12391,7 +12423,7 @@ fn step_import_header_metadata() {
 #[test]
 fn step_import_keeps_numeric_part_numbers_and_revisions() {
     let text = product_with_metadata()
-        .replace("PRODUCT_DEFINITION('BR-1042','Wspornik',", "PRODUCT_DEFINITION('1042','Wspornik',")
+        .replace("PRODUCT('BR-1042',", "PRODUCT('1042',")
         .replace("PRODUCT_DEFINITION_FORMATION('B','formacja',", "PRODUCT_DEFINITION_FORMATION('2','formacja',");
     let imp = step_import(&text).unwrap();
     let root = imp.tree.first().expect("a root product");
@@ -12402,10 +12434,10 @@ fn step_import_keeps_numeric_part_numbers_and_revisions() {
 #[test]
 fn step_import_skips_an_oversized_identifier_for_a_valid_fallback() {
     let long = "x".repeat(5000);
-    let text = product_with_metadata().replace("PRODUCT_DEFINITION('BR-1042','Wspornik',", &format!("PRODUCT_DEFINITION('{long}','Wspornik',"));
+    let text = product_with_metadata().replace("PRODUCT('BR-1042',", &format!("PRODUCT('{long}',"));
     let imp = step_import(&text).unwrap();
     let root = imp.tree.first().expect("a root product");
-    assert_eq!(root.metadata.part_number, "Bracket", "the product id is the fallback");
+    assert_eq!(root.metadata.part_number, "R-77", "the drawing number is the fallback when the product id exceeds the metadata limit");
 }
 
 /// A tapered tube, radius 4 at z = 0 and 1 at z = 14, its wall one closed cubic B-spline surface
@@ -12965,6 +12997,25 @@ ENDSEC;
 END-ISO-10303-21;
 "#
     )
+}
+
+#[test]
+fn step_import_product_identifiers_ignore_view_ids_and_placeholders() {
+    for (product, view, revision, pn, rev) in [
+        ("PN-P-001", "design", "B", "PN-P-001", "B"),
+        ("UNKNOWN", "UNKNOWN", "ANY", "", ""),
+        ("", "design", "", "", ""),
+        ("B", "design", "B", "B", "B"),
+    ] {
+        let text = product_with_metadata()
+            .replace("PRODUCT('BR-1042',", &format!("PRODUCT('{product}',"))
+            .replace("PRODUCT_DEFINITION('BR-1042',", &format!("PRODUCT_DEFINITION('{view}',"))
+            .replace("FORMATION('B',", &format!("FORMATION('{revision}',"))
+            .replace("'drawing_number','R-77'", "'drawing_number','UNKNOWN'");
+        let imp = step_import(&text).unwrap();
+        assert_eq!(imp.tree[0].metadata.part_number, pn);
+        assert_eq!(imp.tree[0].metadata.revision, rev);
+    }
 }
 
 /// The read's one walk over the entities also counts the solid and tessellated items its

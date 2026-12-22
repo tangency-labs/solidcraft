@@ -156,6 +156,14 @@ pub(super) fn face(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, f: FaceId) -> 
                 if pole.is_undef() {
                     continue;
                 }
+                // Not upstream: a pole at one of the face's own vertices is marked by that
+                // vertex, which is what this test asks. The classification below finds that
+                // vertex too, but first builds the face's whole trimmed-surface cache for this
+                // one point: on a blend's corner patches, a fifth of the check of the result.
+                if pole_at_vertex(b, f, pole, surface_face_zone_tol)? {
+                    rtn &= cx.rep.this_bool(b, C, this, 24, true)?;
+                    continue;
+                }
                 // classify the point against the Face->Brep
                 let mut pc = PointClassification::new(surface_face_zone_tol);
                 crate::error::ignored(point_3d_classify(
@@ -281,6 +289,31 @@ pub(super) fn face(k: &mut Kernel, b: &mut Brep, cx: &mut Cx<'_>, f: FaceId) -> 
 
     // all done
     Ok(rtn)
+}
+
+/// How near a pole a vertex must be to mark it with no classification ([`pole_at_vertex`]), as
+/// a share of the tolerance the classification gives that vertex: far above the rounding of a
+/// vertex made at the pole, and far below the distance where the classification's own solve
+/// could answer otherwise.
+const POLE_AT_VERTEX: f64 = 0.01;
+
+/// Whether the pole `pole` of face `f`'s surface is one of the face's own vertices: within
+/// [`POLE_AT_VERTEX`] of the tolerance [`point_3d_classify`] gives that vertex (the largest of
+/// the face's, the vertex's and `zone_tol`). A vertex further off, even within that tolerance,
+/// is left to the classification.
+///
+/// # Errors
+/// [`crate::error::SolidError::NotFound`] for a dangling id.
+fn pole_at_vertex(b: &Brep, f: FaceId, pole: crate::math::Point3, zone_tol: f64) -> Result<bool> {
+    let face_tol = b.face(f)?.tolerance;
+    for v in face_vertices(b, f, false, None)? {
+        let vertex = b.vertex(v)?;
+        let tol = face_tol.max(vertex.tolerance).max(zone_tol);
+        if vertex.point.closer_than(POLE_AT_VERTEX * tol, pole) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// The geometric tests of [`face`] on its shape: degenerate faces (27, 28), coincident
@@ -540,4 +573,127 @@ fn assert_test_face39(b: &Brep, f: FaceId) -> Result<bool> {
 
     // arrive here when no Vertex is shared by two Face Loops
     Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{edge, AssertArray, CheckLevel, NamingScheme, NetGapCache, Rep};
+    use super::*;
+    use crate::math::{Point3, Vec3};
+    use crate::primitive::api_primitives::{create_cone, create_sphere};
+
+    /// For each pole of `b`'s faces: whether [`pole_at_vertex`] takes it as marked, and the
+    /// class [`point_3d_classify`] gives it, as [`face`]'s test 24 asks.
+    fn poles(k: &mut Kernel, b: &mut Brep) -> Vec<(bool, PointClassType)> {
+        let mut out = Vec::new();
+        for f in b.face_list().to_vec() {
+            let singular = b
+                .face(f)
+                .unwrap()
+                .surface
+                .as_ref()
+                .unwrap()
+                .get_singularities(k, true, false)
+                .unwrap();
+            let tol = fp2::tolerance(b, f).unwrap();
+            for pole in singular.pole_points.into_iter().flatten() {
+                if pole.is_undef() {
+                    continue;
+                }
+                let mut pc = PointClassification::new(tol);
+                point_3d_classify(
+                    k,
+                    b,
+                    f,
+                    pole,
+                    tol,
+                    true,
+                    &mut pc,
+                    Point3dClassifyOptions::default(),
+                )
+                .unwrap();
+                out.push((pole_at_vertex(b, f, pole, tol).unwrap(), pc.point_class()));
+            }
+        }
+        out
+    }
+
+    /// A sphere's two poles and a pointed cone's apex are vertices of their faces: taken as
+    /// marked, and the classification skipped for them finds the vertex.
+    #[test]
+    fn a_pole_at_a_vertex_is_marked_as_its_classification_says() {
+        let mut k = Kernel::default();
+        let p = Point3::new(3.0, -2.0, 5.0);
+        let mut sphere = create_sphere(&mut k, p, 4.0).unwrap();
+        assert_eq!(
+            poles(&mut k, &mut sphere),
+            [(true, PointClassType::Vertex); 2]
+        );
+        let mut cone = create_cone(&mut k, p, 5.0, 0.0, 7.0).unwrap();
+        assert_eq!(poles(&mut k, &mut cone), [(true, PointClassType::Vertex)]);
+    }
+
+    /// A vertex moved off its pole along the seam, by 100 times its tolerance, marks nothing:
+    /// the pole goes to the classification, which finds it on the face, and test 24 fails as it
+    /// does without the shortcut.
+    #[test]
+    fn a_pole_its_vertex_left_is_not_marked() {
+        let mut k = Kernel::default();
+        let mut sphere = create_sphere(&mut k, Point3::ZERO, 4.0).unwrap();
+        let v = sphere.vertex_list()[0];
+        let vertex = sphere.vertex_mut(v).unwrap();
+        let off = 100.0 * vertex.tolerance.max(1e-4);
+        vertex.point += Vec3::new(off, 0.0, 0.0);
+        let found = poles(&mut k, &mut sphere);
+        assert_eq!(found.iter().filter(|(marked, _)| *marked).count(), 1);
+        let left = found.iter().find(|(marked, _)| !marked).unwrap();
+        assert!(
+            matches!(left.1, PointClassType::Face | PointClassType::Edge),
+            "{:?}",
+            left.1
+        );
+    }
+
+    /// How many poles [`face`]'s test 24 reports as unmarked, over the faces of `b`.
+    fn unmarked_poles(k: &mut Kernel, b: &mut Brep) -> usize {
+        let mut reports = AssertArray::new();
+        let keys = |e: EntityRef| crate::topology::owner_identity_of(NamingScheme::Notify, None, e);
+        let index = base::Index::new(b);
+        let mut cx = Cx {
+            rep: Rep {
+                array: Some(&mut reports),
+                level: CheckLevel::Level2.code(),
+                stitched: false,
+            },
+            keys: &keys,
+            given: &std::collections::BTreeSet::new(),
+            index,
+            edge_sets: edge::EdgeSets::default(),
+            net_gaps: NetGapCache::default(),
+        };
+        for f in b.face_list().to_vec() {
+            face(k, b, &mut cx, f).unwrap();
+        }
+        reports
+            .reports()
+            .iter()
+            .filter(|r| r.test_index == 24 && r.name == "Face missing PoleVertex" && !r.ok)
+            .count()
+    }
+
+    /// Test 24 itself, not only its shortcut: a sound sphere has no unmarked pole, and one with
+    /// either pole's vertex moved 100 times its tolerance off it has one.
+    #[test]
+    fn a_sphere_whose_pole_lost_its_vertex_fails_test_24() {
+        for pole in 0..2 {
+            let mut k = Kernel::default();
+            let mut b = create_sphere(&mut k, Point3::new(3.0, -2.0, 5.0), 4.0).unwrap();
+            assert_eq!(unmarked_poles(&mut k, &mut b), 0);
+            assert_eq!(b.vertex_list().len(), 2);
+            let v = b.vertex_list()[pole];
+            let vertex = b.vertex_mut(v).unwrap();
+            vertex.point += Vec3::new(100.0 * vertex.tolerance.max(1e-4), 0.0, 0.0);
+            assert_eq!(unmarked_poles(&mut k, &mut b), 1, "pole {pole}");
+        }
+    }
 }
