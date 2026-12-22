@@ -941,14 +941,15 @@ fn in_mm(params: &mut Value) {
 #[test]
 fn what_stands_on_references_keeps_the_place_a_plain_number_gives_it() {
     // #36809: the base a cylinder or a cone keeps, and a hole's position, are where the feature is
-    // built in an inch design: 1 in and 0.5 in from the plate's edges, and 0.1 in from the centre
-    // of the boss's top edge (20, 15).
+    // built in an inch design: on the plate, 1 in and 0.5 in from its edges; on the boss, 0.1 in
+    // along X and 0.1 in back along Y from the centre of its top edge (20, 15).
     let number = |e: &solidcraft_doc::Expr| e.to_string().parse::<f64>().unwrap();
     let edges = json!([{"edge": [0, 20, 10], "distance": 1}, {"edge": [25, 0, 10], "distance": "0.5"}]);
     let circle = json!([{"circle": [28, 15, 15], "offset": ["0.1", -0.1]}]);
     let near = |p: Vec3, q: Vec3| assert!(p.dist(q) < 1e-6, "at {q:?}, not {p:?}");
-    for (references, picked, at) in [(edges, [30, 25, 10], Vec3::new(25.4, 12.7, 10.0)), (circle, [21, 16, 15], Vec3::new(22.54, 12.46, 15.0))] {
-        let mut s = plate_with_boss();
+    for (mut s, references, picked, at) in
+        [(plate(), edges, [30, 25, 10], Vec3::new(25.4, 12.7, 10.0)), (plate_with_boss(), circle, [21, 16, 15], Vec3::new(22.54, 12.46, 15.0))]
+    {
         run(&mut s, "document.units", json!({"units": "in"}));
         let mut place = |command: &str, mut params: Value, key: &str| {
             in_mm(&mut params);
