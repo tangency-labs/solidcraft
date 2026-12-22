@@ -2274,6 +2274,7 @@ mod join_copies_saved;
 mod kernel_pool;
 mod kicad_import;
 mod large_step_import;
+mod leftover_wedge_at_hole_exit_saved;
 mod loft_ring;
 mod loft_spacing;
 mod midsurface_blend_pairs_saved;
