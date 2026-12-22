@@ -8312,7 +8312,9 @@ fn hovering_a_move_selection_row_lights_its_body() {
     let unlit = lit(&h);
     hover_handle(&mut h, &format!("dialog:list:{label}:1:remove"));
     assert!(matches!(h.app.dialog.as_ref().unwrap().list_hover, Some((0, Sel::Body { .. }))));
-    assert_ne!(lit(&h), unlit, "the body's edges light up");
+    let hovered = lit(&h);
+    assert_ne!(hovered, unlit, "the body's edges light up");
+    assert_eq!(hovered.3, unlit.3, "as a whole body does: the edges behind it stay unseen");
 }
 
 /// #3683: removing a row of any multi-pick field changes what the dialog makes, and its

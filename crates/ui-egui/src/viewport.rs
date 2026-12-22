@@ -11558,7 +11558,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
                     let m = carry(b).unwrap_or(solidcraft_engine::doc::IDENTITY);
                     for (_, e) in base.edges.iter().enumerate().filter(|(ei, _)| base.edge_pickable(*ei)) {
                         let moved: Vec<Vec3> = e.iter().map(|p| solidcraft_engine::doc::apply_point(&m, *p)).collect();
-                        edge_lines(&mut feedback, &moved, hover_edge, 1.5, &[]);
+                        whole_body_edge_lines(&mut feedback, &moved, hover_edge, 1.5);
                     }
                 }
             }
