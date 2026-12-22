@@ -371,6 +371,9 @@ fn auto_constrain_finish(s: &mut Session, p: &Value) -> Result<Value> {
     }
     s.active_sketch = None;
     s.sketching_view = None;
+    if let Some(sketch) = id {
+        super::sketch::qualify_selected_sketch_points(s, sketch);
+    }
     s.revision += 1;
     Ok(r)
 }
@@ -505,7 +508,7 @@ fn toggle_driven(s: &mut Session, p: &Value) -> Result<Value> {
                     }
                     return Ok((true, Some(dname.clone())));
                 }
-                if let Some(why) = solidcraft_doc::Document::param_name_problem(dname) {
+                if let Some(why) = doc.flat_parameter_name_problem(dname) {
                     return Err(bad(cmd, format!("name: {why}")));
                 }
                 if doc.param(dname).is_some()
@@ -531,7 +534,7 @@ fn toggle_driven(s: &mut Session, p: &Value) -> Result<Value> {
             let old_param = slot.param.take();
             slot.driven = true;
             if let Some(ref dname) = driven_name {
-                if let Some(why) = solidcraft_doc::Document::param_name_problem(dname) {
+                if let Some(why) = doc.flat_parameter_name_problem(dname) {
                     return Err(bad(cmd, format!("name: {why}")));
                 }
                 let reusing_own = old_param.as_deref() == Some(dname.as_str()) && doc.param(dname).is_some_and(|p| p.model);

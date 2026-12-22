@@ -313,13 +313,15 @@ fn rendered_square_hue_and_current_strip_leave_rounded_corner_pixels_clear() {
         for ppp in [1.0, 2.0] {
             let ctx = crate::test_support::context();
             ctx.set_pixels_per_point(ppp);
-            let mut output = ctx.run_ui(
-                egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(320.0, 500.0))), ..Default::default() },
-                |ui| {
-                    ui.set_width(280.0);
-                    crate::scope(ui, |ui| color_popover(ui, &mut [80, 150, 90]));
-                },
-            );
+            let input =
+                || egui::RawInput { screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, vec2(320.0, 500.0))), ..Default::default() };
+            // egui takes the first frame's window as measured before the scale set above, so it
+            // would cut the picker off; the next frame's is this one.
+            ctx.run_ui(input(), |_| {}).textures_delta.clear();
+            let mut output = ctx.run_ui(input(), |ui| {
+                ui.set_width(280.0);
+                crate::scope(ui, |ui| color_popover(ui, &mut [80, 150, 90]));
+            });
             output.textures_delta.clear();
             let primitives = ctx.tessellate(output.shapes, output.pixels_per_point);
             for key in ["color:sv", "color:hue", "color:current"] {

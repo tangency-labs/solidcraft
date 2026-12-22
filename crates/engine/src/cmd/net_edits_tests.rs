@@ -1,0 +1,780 @@
+//! `surface.rebuild`: B-spline faces refitted to a degree and a number of spans within a
+//! tolerance. Every expected value is worked out from the shapes built here, not read off a run.
+
+use super::*;
+use crate::Session;
+use serde_json::json;
+
+fn run(s: &mut Session, c: &str, p: Value) -> Value {
+    s.execute(c, &p).unwrap_or_else(|e| panic!("{c}: {e}"))
+}
+
+fn refused(s: &mut Session, p: Value) -> String {
+    match s.execute("surface.rebuild", &p) {
+        Ok(r) => panic!("surface.rebuild {p} was not refused: {r}"),
+        Err(e) => e.to_string(),
+    }
+}
+
+fn volume(s: &Session, name: &str) -> f64 {
+    solidcraft_kernel::measure(&s.world_state().unwrap().body(name).unwrap().body).unwrap().volume
+}
+
+fn area(s: &Session, name: &str) -> f64 {
+    solidcraft_kernel::measure(&s.world_state().unwrap().body(name).unwrap().body).unwrap().area
+}
+
+fn face_count(s: &Session, name: &str) -> usize {
+    s.world_state().unwrap().body(name).unwrap().body.face_count()
+}
+
+/// The body's face names, in face order.
+fn names(s: &mut Session, body: &str) -> Vec<String> {
+    let faces = run(s, "model.faces", json!({"body": body}));
+    faces["faces"].as_array().unwrap().iter().map(|f| f["name"].as_str().unwrap_or_default().to_string()).collect()
+}
+
+/// The net of the face at `at`: (count u, count v).
+fn count(s: &mut Session, body: &str, at: [f64; 3]) -> (u64, u64) {
+    let net = run(s, "model.control_net", json!({"body": body, "face": at}));
+    (net["count"]["u"].as_u64().unwrap(), net["count"]["v"].as_u64().unwrap())
+}
+
+/// A fit-point spline through `points` in a new sketch on `plane`; its curve id.
+fn spline(s: &mut Session, plane: Value, name: &str, points: Value, periodic: bool) -> String {
+    run(s, "sketch.create", json!({"plane": plane, "name": name}));
+    let made = run(s, "sketch.spline.fit_point", json!({"points": points, "periodic": periodic}));
+    run(s, "sketch.finish", json!({}));
+    made["created"]["curves"][0].as_str().unwrap().to_string()
+}
+
+/// The lens: a closed periodic fit spline through (60,0), (70,8), (80,0), (70,-8), extruded 20
+/// up. Its four fit points make a rhombus with equal chords, so the spline's knots are uniform: a
+/// clamped cubic of four even spans holds it exactly, 4 + 3 = 7 control points round, 2 up the
+/// straight extrusion. The section is the periodic cubic through the rhombus: the closed form of
+/// its area is 244 mm², so the solid holds 4880 mm³.
+fn lens(s: &mut Session) {
+    spline(s, json!("XY"), "Lens sketch", json!([[60, 0], [70, 8], [80, 0], [70, -8]]), true);
+    run(s, "solid.extrude", json!({"sketch": "Lens sketch", "distance": 20, "body_name": "Lens"}));
+}
+
+/// A point on the lens's side wall: the spline passes through (70, 8).
+const LENS_WALL: [f64; 3] = [70.0, 8.0, 10.0];
+
+/// T1: the lens's wall rebuilt to the net that already holds it exactly: 7 × 2, a bound at
+/// roundoff, the volume and the three faces with their names as they were.
+#[test]
+fn a_periodic_wall_rebuilt_to_its_own_spans_keeps_the_solid_exactly() {
+    let mut s = Session::default();
+    lens(&mut s);
+    let before = names(&mut s, "Lens");
+    let r = run(&mut s, "surface.rebuild", json!({"faces": [LENS_WALL], "degree": {"u": 3, "v": 1}, "spans": {"u": 4, "v": 1}, "tolerance": 1e-6}));
+    assert_eq!(r["body"], json!("Lens"), "{r}");
+    let face = &r["faces"][0];
+    assert_eq!(face["after"]["count"], json!({"u": 7, "v": 2}), "{r}");
+    assert_eq!(face["after"]["degree"], json!({"u": 3, "v": 1}), "{r}");
+    assert!(face["bound_mm"].as_f64().unwrap() <= 1e-9, "{r}");
+    assert!((volume(&s, "Lens") - 4880.0).abs() <= 1e-6, "{}", volume(&s, "Lens"));
+    assert_eq!(face_count(&s, "Lens"), 3);
+    assert_eq!(names(&mut s, "Lens"), before);
+    assert_eq!(count(&mut s, "Lens", LENS_WALL), (7, 2));
+    assert!(r["edges"].as_array().unwrap().iter().any(|e| e["kind"] == "seam"), "{r}");
+}
+
+/// T2: a lone sheet from an open spline through four points, extruded 10: the spline is a clamped
+/// cubic of three spans (six control points), which a rebuild to three spans gives back exactly,
+/// with the area as it was and its four free edges.
+#[test]
+fn a_lone_sheet_rebuilt_to_its_own_spans_keeps_its_area_and_free_edges() {
+    let mut s = Session::default();
+    let curve = spline(&mut s, json!("XY"), "Open", json!([[0, 0], [10, 5], [20, 0], [30, 5]]), false);
+    run(&mut s, "surface.extrude", json!({"sketch": "Open", "curves": [curve], "distance": 10, "body_name": "Sheet"}));
+    let area_before = area(&s, "Sheet");
+    let r = run(&mut s, "surface.rebuild", json!({"faces": [[10, 5, 5]], "degree": {"u": 3, "v": 1}, "spans": {"u": 3, "v": 1}, "tolerance": 1e-6}));
+    assert_eq!(r["faces"][0]["after"]["count"], json!({"u": 6, "v": 2}), "{r}");
+    assert!(r["faces"][0]["bound_mm"].as_f64().unwrap() <= 1e-9, "{r}");
+    assert!((area(&s, "Sheet") - area_before).abs() <= 1e-9 * area_before, "{} vs {area_before}", area(&s, "Sheet"));
+    let free = r["edges"].as_array().unwrap().iter().filter(|e| e["kind"] == "free").count();
+    assert_eq!(free, 4, "{r}");
+}
+
+/// `n + 1` points of y = 3 sin(2πx/19) over x = 0…100 at height `z` (a sketch on an XY plane
+/// raised to z).
+fn wave(n: usize) -> Value {
+    let points: Vec<Value> = (0..=n)
+        .map(|i| {
+            let x = 100.0 * i as f64 / n as f64;
+            json!([x, 3.0 * cad_geom::det::sin(2.0 * std::f64::consts::PI * x / 19.0)])
+        })
+        .collect();
+    Value::Array(points)
+}
+
+/// Two dense waves, 201 points at z = 0 and 151 at z = 20, lofted into one sheet: ruled (degree 1)
+/// across, a cubic of many spans along.
+fn dense_loft(s: &mut Session) {
+    run(s, "construct.plane.offset", json!({"base": "XY", "offset": 20, "name": "Upper"}));
+    let a = spline(s, json!("XY"), "Low", wave(200), false);
+    let b = spline(s, json!("Upper"), "High", wave(150), false);
+    run(s, "surface.loft", json!({"sections": [{"sketch": "Low", "curves": [a]}, {"sketch": "High", "curves": [b]}], "body_name": "Wave"}));
+}
+
+/// T3: the dense loft (129 control points along once its sections are made compatible) rebuilt to
+/// 100 cubic spans along (103 control points) and its one ruled span across, within 0.001 mm.
+/// A cubic spline of span h misses y = 3 sin(2πx/19) by about (5/384) h⁴ max|y⁗|, with
+/// max|y⁗| = 3 (2π/19)⁴ = 0.0359 mm⁻³: 4.7e-4 mm at h = 1 mm, half the tolerance, so the rebuild
+/// is kept with a bound above 0 and within it. At 20 spans (h = 5 mm) the same estimate is
+/// 0.29 mm, and the rebuild is refused, past the tolerance.
+#[test]
+fn a_dense_loft_rebuilds_lighter_within_its_tolerance_and_is_refused_past_it() {
+    let mut s = Session::default();
+    dense_loft(&mut s);
+    let on = [50.0, 3.0 * cad_geom::det::sin(2.0 * std::f64::consts::PI * 50.0 / 19.0), 0.0];
+    let r = run(&mut s, "surface.rebuild", json!({"faces": [on], "degree": {"u": 1, "v": 3}, "spans": {"u": 1, "v": 100}, "tolerance": 0.001}));
+    assert_eq!(r["faces"][0]["before"]["count"], json!({"u": 2, "v": 129}), "{r}");
+    assert_eq!(r["faces"][0]["after"]["count"], json!({"u": 2, "v": 103}), "{r}");
+    let bound = r["faces"][0]["bound_mm"].as_f64().unwrap();
+    eprintln!("T3: bound at 100 spans {bound:e} mm in {} ms", r["ms"]);
+    assert!(bound > 0.0 && bound <= 0.001, "{r}");
+    run(&mut s, "edit.undo", json!({}));
+    let why = refused(&mut s, json!({"faces": [on], "degree": {"u": 1, "v": 3}, "spans": {"u": 1, "v": 20}, "tolerance": 0.001}));
+    assert!(why.contains("past_tolerance"), "{why}");
+}
+
+/// T4: a solid whose top wall is a 21-point wave (y = 10 + 3 sin(2πx/19), x = 0…100) closed by
+/// three straight sides and extruded 20. The wave wall rebuilt to 40 spans within 0.05 mm: the
+/// caps follow its new edges, the faces and edges stay as many as they were, and the volume moves
+/// by no more than the wall's area times the bound the kernel certifies.
+#[test]
+fn a_wave_wall_rebuilt_in_a_solid_takes_its_caps_with_it() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wave sketch"}));
+    let top: Vec<Value> = (0..=20)
+        .map(|i| {
+            let x = 5.0 * i as f64;
+            json!([x, 10.0 + 3.0 * cad_geom::det::sin(2.0 * std::f64::consts::PI * x / 19.0)])
+        })
+        .collect();
+    let (first, last) = (top[0].clone(), top[20].clone());
+    run(&mut s, "sketch.spline.fit_point", json!({"points": top}));
+    run(&mut s, "sketch.line", json!({"points": [last, [100, 0], [0, 0], first]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Wave sketch", "distance": 20, "body_name": "Block"}));
+    let (faces, edges) = {
+        let st = s.world_state().unwrap();
+        let b = &st.body("Block").unwrap().body;
+        (b.face_count(), b.edges(b.size() * 1e-2).unwrap().len())
+    };
+    let v0 = volume(&s, "Block");
+    let wall = [50.0, 10.0 + 3.0 * cad_geom::det::sin(2.0 * std::f64::consts::PI * 50.0 / 19.0), 10.0];
+    let r = run(&mut s, "surface.rebuild", json!({"faces": [wall], "degree": {"u": 3, "v": 1}, "spans": {"u": 40, "v": 1}, "tolerance": 0.05}));
+    let face = &r["faces"][0];
+    let bound = face["bound_mm"].as_f64().unwrap();
+    let side = face["area_mm2_before"].as_f64().unwrap();
+    assert!(bound <= 0.05, "{r}");
+    assert!((volume(&s, "Block") - v0).abs() <= 1.01 * bound * side, "{} vs {v0}, bound {bound}", volume(&s, "Block"));
+    assert!(r["edges"].as_array().unwrap().iter().any(|e| e["kind"] == "followed"), "{r}");
+    let st = s.world_state().unwrap();
+    let b = &st.body("Block").unwrap().body;
+    assert_eq!((b.face_count(), b.edges(b.size() * 1e-2).unwrap().len()), (faces, edges));
+}
+
+/// Two lofts of one wave, z = 0…20 and z = 20…40, stitched into one sheet along the wave at
+/// z = 20.
+fn two_lofts(s: &mut Session) {
+    let points: Vec<Value> = (0..=8)
+        .map(|i| {
+            let x = 5.0 * i as f64;
+            json!([x, 3.0 * cad_geom::det::sin(2.0 * std::f64::consts::PI * x / 19.0)])
+        })
+        .collect();
+    run(s, "construct.plane.offset", json!({"base": "XY", "offset": 20, "name": "Mid"}));
+    run(s, "construct.plane.offset", json!({"base": "XY", "offset": 40, "name": "High"}));
+    let c0 = spline(s, json!("XY"), "S0", Value::Array(points.clone()), false);
+    let c1 = spline(s, json!("Mid"), "S1", Value::Array(points.clone()), false);
+    let c2 = spline(s, json!("High"), "S2", Value::Array(points), false);
+    run(s, "surface.loft", json!({"sections": [{"sketch": "S0", "curves": [c0]}, {"sketch": "S1", "curves": [c1.clone()]}], "body_name": "L1"}));
+    run(s, "surface.loft", json!({"sections": [{"sketch": "S1", "curves": [c1]}, {"sketch": "S2", "curves": [c2]}], "body_name": "L2"}));
+    run(s, "surface.stitch", json!({"bodies": ["L1", "L2"]}));
+}
+
+/// T5: the stitched sheet's shared edge. Rebuilding one face to four spans along the wave moves
+/// its boundary off the other face, which is not rebuilt: refused (held_edge, decided before any
+/// bound). Both rebuilt with the same net, the edge is one curve of both (inner). Four cubic spans
+/// over x = 0…40 (h = 10 mm) miss the wave by about (5/384) h⁴ · 3 (2π/19)⁴ = 4.7 mm, so the
+/// tolerance is 5 mm: the bound is not what this test is about.
+#[test]
+fn a_shared_edge_is_held_by_both_faces_or_refused() {
+    let mut s = Session::default();
+    two_lofts(&mut s);
+    let low = [20.0, 3.0 * cad_geom::det::sin(2.0 * std::f64::consts::PI * 20.0 / 19.0), 10.0];
+    let high = [20.0, low[1], 30.0];
+    let net = json!({"degree": {"u": 3, "v": 3}, "spans": {"u": 4, "v": 4}, "tolerance": 5.0});
+    let mut one = net.clone();
+    one["faces"] = json!([low]);
+    let why = refused(&mut s, one);
+    assert!(why.contains("held_edge"), "{why}");
+    let mut both = net;
+    both["faces"] = json!([low, high]);
+    let r = run(&mut s, "surface.rebuild", both);
+    assert!(r["edges"].as_array().unwrap().iter().any(|e| e["kind"] == "inner"), "{r}");
+}
+
+/// solidcraft#32569's review: with `continuity: g0` the rebuild still reports each edge's largest
+/// normal angle after it. The stitched lofts are one vertical sheet, tangent across the shared
+/// edge (both faces stand on the one wave). Both rebuilt to 4 x 4 cubic spans: each refit is fitted
+/// to samples whose x and y do not depend on z, on the same knots along the wave, so both faces
+/// stand on one fitted curve again and their normals along the edge agree to rounding: the inner
+/// edge's angle is at most 1e-6 degrees. An edge of one face (the sheet's border) has no angle.
+#[test]
+fn a_g0_rebuild_reports_the_angle_after_at_each_edge() {
+    let mut s = Session::default();
+    two_lofts(&mut s);
+    let low = [20.0, 3.0 * cad_geom::det::sin(2.0 * std::f64::consts::PI * 20.0 / 19.0), 10.0];
+    let high = [20.0, low[1], 30.0];
+    let r = run(
+        &mut s,
+        "surface.rebuild",
+        json!({"faces": [low, high], "degree": {"u": 3, "v": 3}, "spans": {"u": 4, "v": 4}, "tolerance": 5.0, "continuity": "g0"}),
+    );
+    let edges = r["edges"].as_array().unwrap();
+    let inner: Vec<&Value> = edges.iter().filter(|e| e["kind"] == "inner").collect();
+    assert_eq!(inner.len(), 1, "{r}");
+    let angle = inner[0]["angle_after_deg"].as_f64().unwrap_or_else(|| panic!("an inner edge's angle: {r}"));
+    eprintln!("g0: the inner edge's normals {angle:e} degrees apart after");
+    assert!((0.0..=1e-6).contains(&angle), "{r}");
+    assert!(edges.iter().filter(|e| e["kind"] == "free").all(|e| e["angle_after_deg"].is_null()), "{r}");
+}
+
+/// T6 (#34063): a fit spline turned a quarter turn about Y is a rational surface (each section
+/// one quarter circle, weights 1, √2/2, 1), rebuilt to a non-rational 7 × 7 cubic net. The refit
+/// is a least-squares fit at the surface's own parameters (four samples a control point and one
+/// more, its ends held), and the bound compares the two at the same parameters. That fit of one
+/// rational quarter circle of radius 14 by four cubic spans misses it by at most 0.0023 mm
+/// (computed on its own: the same least squares in plain arithmetic, sampled finely), and the
+/// profile is one smooth cubic spline: 0.1 mm holds the bound with room.
+#[test]
+fn a_rational_face_is_rebuilt_to_a_polynomial_net() {
+    let mut s = Session::default();
+    let curve = spline(&mut s, json!("XY"), "Profile", json!([[10, 0], [14, 5], [12, 10]]), false);
+    run(&mut s, "surface.revolve", json!({"sketch": "Profile", "curves": [curve], "axis": "y", "angle": "90 deg", "body_name": "Turned"}));
+    let r = run(&mut s, "surface.rebuild", json!({"faces": [[14, 5, 0]], "degree": {"u": 3, "v": 3}, "spans": {"u": 4, "v": 4}, "tolerance": 0.1}));
+    let face = &r["faces"][0];
+    assert_eq!(face["after"]["count"], json!({"u": 7, "v": 7}), "{r}");
+    let bound = face["bound_mm"].as_f64().unwrap();
+    assert!(bound > 0.0 && bound <= 0.1, "{r}");
+    let net = run(&mut s, "model.control_net", json!({"body": "Turned", "face": [14, 5, 0]}));
+    assert!(net["weights"].is_null(), "a non-rational net: {net}");
+}
+
+/// The issue's revolve (#34063): a fit spline through (10, 0), (15, −10), (12, −20) on the XZ
+/// plane (world (10, 0, 0), (15, 0, 10), (12, 0, 20): the plane's second axis is −Z) turned a
+/// whole turn about Z: one rational face, its seam where the turn closes, its two boundary
+/// circles of radius 10 (z = 0) and 12 (z = 20).
+fn whole_turn(s: &mut Session) {
+    let curve = spline(s, json!("XZ"), "S", json!([[10, 0], [15, -10], [12, -20]]), false);
+    run(s, "surface.revolve", json!({"sketch": "S", "curves": [curve], "axis": "Z", "body_name": "R"}));
+}
+
+/// The certified bound a `past_tolerance` refusal names (`... its certified bound is 1.234e-1`).
+fn refused_bound(why: &str) -> f64 {
+    let at = why.find("certified bound is ").unwrap_or_else(|| panic!("no bound in {why}"));
+    let rest = &why[at + "certified bound is ".len()..];
+    let end = rest.find(|c: char| !(c.is_ascii_digit() || matches!(c, '.' | 'e' | '-' | '+'))).unwrap_or(rest.len());
+    rest[..end].parse().unwrap_or_else(|_| panic!("a bound in {why}"))
+}
+
+/// #34063: the issue's example. The whole turn is accepted now (not refused as rational), and the
+/// refit is held to the same bound at the same parameters as any face's. A whole circle written
+/// as four rational quarter arcs is not twice differentiable at their joins (its second
+/// derivative in the parameter jumps there), which a cubic spline of uniform spans is, so the fit
+/// at the same parameters closes on it only as the square of the span: eight cubic spans round
+/// the boundary circle of radius 10 miss it by 0.11599 mm, 32 spans by 0.00520 mm (each computed on
+/// its own, the same least squares as the refit in plain arithmetic; a boundary row of the refit
+/// is the fit of that boundary's samples alone). So at 8 × 8 spans and 0.001 mm it is refused
+/// past its tolerance, with a bound of at least 0.1159 mm; at 32 spans round and 8 along within
+/// 0.05 mm it is rebuilt to a non-rational 35 × 11 net, its bound at least 0.0051 mm and within
+/// the tolerance, its seam kept one edge.
+#[test]
+fn the_issue_s_whole_turn_is_rebuilt_or_refused_with_its_bound() {
+    let mut s = Session::default();
+    whole_turn(&mut s);
+    let why =
+        refused(&mut s, json!({"faces": [[15, 0, 10]], "body": "R", "degree": {"u": 3, "v": 3}, "spans": {"u": 8, "v": 8}, "tolerance": 0.001}));
+    assert!(why.contains("past_tolerance"), "{why}");
+    let bound = refused_bound(&why);
+    eprintln!("#34063: the whole turn at 8 x 8 spans: bound {bound:e} mm");
+    // the message rounds it to four figures
+    assert!(bound >= 0.1159, "{why}");
+    let r = run(
+        &mut s,
+        "surface.rebuild",
+        json!({"faces": [[15, 0, 10]], "body": "R", "degree": {"u": 3, "v": 3}, "spans": {"u": 32, "v": 8}, "tolerance": 0.05}),
+    );
+    let face = &r["faces"][0];
+    assert_eq!(face["after"]["count"], json!({"u": 35, "v": 11}), "{r}");
+    assert_eq!(face["after"]["degree"], json!({"u": 3, "v": 3}), "{r}");
+    let bound = face["bound_mm"].as_f64().unwrap();
+    eprintln!("#34063: the whole turn at 32 x 8 spans: bound {bound:e} mm in {} ms", r["ms"]);
+    assert!((0.0051..=0.05).contains(&bound), "{r}");
+    assert!(r["edges"].as_array().unwrap().iter().any(|e| e["kind"] == "seam"), "{r}");
+    let net = run(&mut s, "model.control_net", json!({"body": "R", "face": [15, 0, 10]}));
+    assert!(net["weights"].is_null(), "a non-rational net: {net}");
+}
+
+/// #34063: the whole turn rebuilt with one straight span along the profile is refused past its
+/// tolerance, with its bound. Every point of a straight span between the two end circles (radii
+/// 10 and 12) is within radius 12 of the axis (a segment's distance from a line is at most its
+/// ends'), while the profile reaches radius 15 at its middle fit point: the refit misses the face
+/// by at least 3 mm there, past 1 mm.
+#[test]
+fn the_whole_turn_with_a_straight_profile_is_past_its_tolerance() {
+    let mut s = Session::default();
+    whole_turn(&mut s);
+    let why = refused(&mut s, json!({"faces": [[15, 0, 10]], "body": "R", "degree": {"u": 3, "v": 1}, "spans": {"u": 8, "v": 1}, "tolerance": 1.0}));
+    assert!(why.contains("past_tolerance"), "{why}");
+}
+
+/// T7: the lens with a Ø6 hole cut across it: its wall is trimmed, and refused (trimmed).
+#[test]
+fn a_trimmed_face_is_refused() {
+    let mut s = Session::default();
+    lens(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Hole"}));
+    // the XZ plane's second sketch axis is -Z: the hole's centre is at z = 10
+    run(&mut s, "sketch.circle.center", json!({"center": [70, -10], "radius": 3}));
+    run(&mut s, "sketch.finish", json!({}));
+    let cut = run(&mut s, "solid.extrude", json!({"sketch": "Hole", "through_all": true, "direction": "symmetric", "operation": "cut"}));
+    assert_eq!(cut["changed_bodies"], json!(["Lens"]), "{cut}");
+    let why = refused(&mut s, json!({"faces": [[70, 8, 15]], "degree": {"u": 3, "v": 1}, "spans": {"u": 4, "v": 1}, "tolerance": 1e-6}));
+    assert!(why.contains("trimmed"), "{why}");
+}
+
+/// T8: a box's face is a plane, with no net of its own: refused (not_spline).
+#[test]
+fn a_plane_is_refused() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "center": [0, 0, 5], "body_name": "Block"}));
+    let why = refused(&mut s, json!({"faces": [[0, 0, 10]], "degree": {"u": 3, "v": 3}, "spans": {"u": 2, "v": 2}, "tolerance": 0.1}));
+    assert!(why.contains("not_spline"), "{why}");
+}
+
+/// T10: hostile parameters are refused, each with its own message, and leave the design as it
+/// was.
+#[test]
+fn hostile_rebuild_parameters_are_refused_and_change_nothing() {
+    let mut s = Session::default();
+    lens(&mut s);
+    let features = s.doc.features.len();
+    let good = json!({"faces": [LENS_WALL], "degree": {"u": 3, "v": 1}, "spans": {"u": 4, "v": 1}, "tolerance": 0.01});
+    let with = |key: &str, v: Value| {
+        let mut p = good.clone();
+        p[key] = v;
+        p
+    };
+    let mut without_tolerance = good.clone();
+    without_tolerance.as_object_mut().unwrap().remove("tolerance");
+    for (p, says) in [
+        (without_tolerance, "tolerance"),
+        (with("tolerance", json!(0)), "tolerance"),
+        (with("tolerance", json!(-1)), "tolerance"),
+        (with("tolerance", json!(101)), "tolerance"),
+        (with("tolerance", json!("1e400")), "tolerance"),
+        (with("tolerance", json!("no_such_parameter")), "tolerance"),
+        (with("tolerance", json!(true)), "tolerance"),
+        (with("degree", json!({"u": 0, "v": 1})), "degree"),
+        (with("degree", json!({"u": 17, "v": 1})), "degree"),
+        (with("degree", json!({"u": 3})), "degree"),
+        (with("degree", json!({"u": 3, "v": 1, "w": 2})), "degree"),
+        (with("degree", json!({"u": -1, "v": 1})), "degree"),
+        (with("degree", json!({"u": 1e20, "v": 1})), "degree"),
+        (with("spans", json!({"u": 0, "v": 1})), "spans"),
+        (with("spans", json!({"u": 4095, "v": 1})), "spans"),
+        (with("spans", json!({"u": 4294967296u64, "v": 1})), "spans"),
+        (with("spans", json!([4, 1])), "spans"),
+        (with("faces", json!([])), "faces"),
+        (with("faces", json!(vec![LENS_WALL; crate::schema::net_edits::MAX_REBUILD_FACES + 1])), "faces"),
+        (with("faces", json!([[1, 2]])), "faces"),
+        (with("faces", json!([{"index": 0}])), "faces"),
+        (with("faces", json!([{"name": ""}])), "faces"),
+        (with("faces", json!("all")), "faces"),
+        (with("faces", json!([[1000, 1000, 1000]])), "no face"),
+        (with("faces", json!([{"name": "no such face"}])), "face"),
+        (with("continuity", json!("g1")), "continuity"),
+        (with("continuity", json!(2)), "continuity"),
+        (with("body", json!("Nope")), "Nope"),
+        (with("body", json!(5)), "body"),
+        (with("body", json!("")), "body"),
+    ] {
+        let why = refused(&mut s, p.clone());
+        assert!(why.contains(says), "{p}: {why}");
+        assert_eq!(s.doc.features.len(), features, "{p} added a feature");
+    }
+    // Faces on two bodies.
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "center": [0, 0, 5], "body_name": "Block"}));
+    let features = s.doc.features.len();
+    let why = refused(&mut s, with("faces", json!([LENS_WALL, [0, 0, 10]])));
+    assert!(why.contains("one body"), "{why}");
+    assert_eq!(s.doc.features.len(), features);
+}
+
+/// solidcraft#32946's review: a bare tolerance is a length in the design's unit, as the
+/// contract says. In an inch design, 0.01 is 0.254 mm (and the wall, held exactly by 8 spans, is
+/// rebuilt within it), and a bare 5 is 127 mm, past the 100 mm limit, refused.
+#[test]
+fn a_bare_tolerance_is_in_the_design_s_unit() {
+    let mut s = Session::default();
+    lens(&mut s);
+    let wall = run(&mut s, "model.control_net", json!({"body": "Lens", "face": LENS_WALL}))["face_name"].as_str().unwrap().to_string();
+    run(&mut s, "document.units", json!({"units": "in"}));
+    let asked = |tolerance: Value| json!({"faces": [{"name": wall}], "degree": {"u": 3, "v": 1}, "spans": {"u": 8, "v": 1}, "tolerance": tolerance});
+    let why = refused(&mut s, asked(json!(5)));
+    assert!(why.contains("tolerance"), "{why}");
+    let r = run(&mut s, "surface.rebuild", asked(json!(0.01)));
+    let mm = r["tolerance_mm"].as_f64().unwrap();
+    assert!((mm - 0.254).abs() <= 1e-12, "{r}");
+}
+
+/// solidcraft#32569's review: a rebuild's report, its certified bound with it, is kept with the
+/// saved model. The lens's wall rebuilt to 8 spans, the design written with its saved model and
+/// opened again from it: nothing is evaluated (so nothing is proved again), and the rebuild's
+/// report is the one the rebuild made, bound for bound.
+#[test]
+fn a_rebuild_s_report_is_kept_with_the_saved_model() {
+    let mut s = Session::default();
+    lens(&mut s);
+    let r = run(&mut s, "surface.rebuild", json!({"faces": [LENS_WALL], "degree": {"u": 3, "v": 1}, "spans": {"u": 8, "v": 1}, "tolerance": 1e-6}));
+    let id = r["feature"].as_u64().unwrap();
+    let made = s.model.result(id).and_then(|res| res.state.net_edit_report(id)).cloned().expect("the rebuild's report");
+    let saved = s.model.saved(&s.doc).unwrap();
+    let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+    let (doc, cache) = solidcraft_io::read_design_with_model(&bytes).unwrap();
+    let reopened = solidcraft_doc::Model::adopt(&doc, &cache.expect("the saved model")).unwrap();
+    assert_eq!(reopened.last_recomputed, 0, "nothing evaluated on open");
+    let kept = reopened.result(id).and_then(|res| res.state.net_edit_report(id)).cloned();
+    assert_eq!(kept, Some(made));
+}
+
+/// T13: the rebuild is one feature that replays: picked by the wall's name and rebuilt to 8
+/// spans, whose knots hold the lens's 4 exactly (8 + 3 = 11 control points round), the net is
+/// the extrusion's own again after undo (13 x 2, the periodic section as the extrusion clamps
+/// it) and 11 x 2 after redo and after a cold reopen, every face keeping its name and the solid
+/// its volume.
+#[test]
+fn a_rebuild_replays_with_its_face_names() {
+    let mut s = Session::default();
+    lens(&mut s);
+    let named = names(&mut s, "Lens");
+    let own = count(&mut s, "Lens", LENS_WALL);
+    assert_eq!(own, (13, 2), "the extrusion's own net");
+    let wall = run(&mut s, "model.control_net", json!({"body": "Lens", "face": LENS_WALL}))["face_name"].as_str().unwrap().to_string();
+    let r = run(
+        &mut s,
+        "surface.rebuild",
+        json!({"faces": [{"name": wall}], "degree": {"u": 3, "v": 1}, "spans": {"u": 8, "v": 1}, "tolerance": 1e-6, "name": "Even wall"}),
+    );
+    assert_eq!(r["faces"][0]["face_name"], json!(wall), "{r}");
+    assert_eq!(r["faces"][0]["after"]["count"], json!({"u": 11, "v": 2}), "{r}");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(count(&mut s, "Lens", LENS_WALL), own);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(count(&mut s, "Lens", LENS_WALL), (11, 2));
+    assert_eq!(names(&mut s, "Lens"), named);
+    let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert_eq!(count(&mut cold, "Lens", LENS_WALL), (11, 2));
+    assert!((volume(&cold, "Lens") - 4880.0).abs() <= 1e-6);
+    assert_eq!(names(&mut cold, "Lens"), named);
+}
+
+/// T14: the lens in a component moved 10 mm along X and turned 30 degrees about Z, rebuilt to 8
+/// spans with the component or the root active: picked where it is shown, the wall goes into
+/// the component's frame as every face command's pick does, and the net is 11 x 2 there, the
+/// extrusion's own 13 x 2 after undo, 11 x 2 after redo and after a cold reopen, the solid
+/// keeping its volume.
+#[test]
+fn a_face_of_a_moved_component_is_rebuilt_where_it_is_shown() {
+    for root in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "LensPart", "grounded": false}));
+        lens(&mut s);
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        let turn = json!({"occurrence": "LensPart:1", "space": "world", "translate": [10, 0, 0], "axis": [0, 0, 1], "angle": "30 deg"});
+        run(&mut s, "occurrence.move", turn);
+        run(&mut s, "component.activate", json!({"component": "LensPart"}));
+        let frame = s.active_component_frame();
+        if root {
+            run(&mut s, "component.activate", json!({"component": "root"}));
+        }
+        let at = solidcraft_doc::apply_point(&frame, Vec3::new(LENS_WALL[0], LENS_WALL[1], LENS_WALL[2]));
+        let shown = [at.x, at.y, at.z];
+        let r = run(&mut s, "surface.rebuild", json!({"faces": [shown], "degree": {"u": 3, "v": 1}, "spans": {"u": 8, "v": 1}, "tolerance": 1e-6}));
+        assert_eq!(r["body"], json!("Lens"), "root active {root}: {r}");
+        assert_eq!(r["faces"][0]["after"]["count"], json!({"u": 11, "v": 2}), "root active {root}: {r}");
+        assert!((volume(&s, "Lens") - 4880.0).abs() <= 1e-6, "root active {root}: {}", volume(&s, "Lens"));
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(count(&mut s, "Lens", shown), (13, 2), "root active {root}");
+        run(&mut s, "edit.redo", json!({}));
+        assert_eq!(count(&mut s, "Lens", shown), (11, 2), "root active {root}");
+        let mut cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert_eq!(count(&mut cold, "Lens", shown), (11, 2), "root active {root}");
+        assert!((volume(&cold, "Lens") - 4880.0).abs() <= 1e-6);
+    }
+}
+
+/// T15: a point picks a face of a shown body only. A second lens made on the first's place
+/// shares its wall; with the first hidden, the wall picked without a body is the shown lens's.
+#[test]
+fn a_hidden_body_does_not_take_a_pick() {
+    let mut s = Session::default();
+    lens(&mut s);
+    run(&mut s, "solid.extrude", json!({"sketch": "Lens sketch", "distance": 20, "operation": "new", "body_name": "Shadow"}));
+    run(&mut s, "browser.visibility", json!({"items": ["Lens"], "visible": false}));
+    let r = run(&mut s, "surface.rebuild", json!({"faces": [LENS_WALL], "degree": {"u": 3, "v": 1}, "spans": {"u": 4, "v": 1}, "tolerance": 1e-6}));
+    assert_eq!(r["body"], json!("Shadow"), "{r}");
+}
+
+/// T15b: the body a point picks is decided on the exact faces, not the display meshes. A point
+/// exactly on the lens's curved wall lies off the wall's display triangles (by `sag`); a copy of
+/// the lens moved half that out along the wall's normal has its mesh nearer the point than the
+/// lens's own, but its wall does not hold the point. The lens is the one rebuilt.
+#[test]
+fn a_point_on_a_curved_face_picks_its_body_not_a_nearer_mesh() {
+    let mut s = Session::default();
+    lens(&mut s);
+    // a point on the wall between the fit points (60, 0) and (70, 8), where the mesh cuts the
+    // curve's chord, and the wall's outward normal there
+    let (on, out, sag) = {
+        let world = s.world_state().unwrap();
+        let b = world.body("Lens").unwrap();
+        let wall = solidcraft_doc::appearance::one_face_at(b, Vec3::new(LENS_WALL[0], LENS_WALL[1], LENS_WALL[2])).unwrap();
+        let q = [63.0, 6.0, 10.0];
+        let c = b.body.closest_to_point(&[wall], &[], q).unwrap().unwrap();
+        let on = Vec3::new(c.to[0], c.to[1], c.to[2]);
+        let n = [q[0] - c.to[0], q[1] - c.to[1], q[2] - c.to[2]];
+        let len = (n[0] * n[0] + n[1] * n[1] + n[2] * n[2]).sqrt();
+        let (sag, _) = solidcraft_doc::appearance::nearest_face(b, on).unwrap();
+        (on, [n[0] / len, n[1] / len, n[2] / len], sag)
+    };
+    assert!(sag > 1e-5, "the point lies off the wall's display triangles: {sag}");
+    run(&mut s, "solid.extrude", json!({"sketch": "Lens sketch", "distance": 20, "operation": "new", "body_name": "Shadow"}));
+    let shift = sag / 2.0;
+    run(&mut s, "solid.move", json!({"bodies": ["Shadow"], "translate": [out[0] * shift, out[1] * shift, out[2] * shift]}));
+    {
+        let world = s.world_state().unwrap();
+        let mesh = |name: &str| solidcraft_doc::appearance::nearest_face(world.body(name).unwrap(), on).unwrap().0;
+        assert!(mesh("Shadow") < mesh("Lens"), "the copy's mesh is the nearer: {} against {}", mesh("Shadow"), mesh("Lens"));
+    }
+    let r = run(
+        &mut s,
+        "surface.rebuild",
+        json!({"faces": [[on.x, on.y, on.z]], "degree": {"u": 3, "v": 1}, "spans": {"u": 4, "v": 1}, "tolerance": 1e-6}),
+    );
+    assert_eq!(r["body"], json!("Lens"), "{r}");
+}
+
+/// T16: a point picked on a shown body is read in that body's own frame, even where a hidden
+/// body in another frame lies at the same place. A component's lens, moved 100 back in its own
+/// frame and its component 100 on, is shown where a root lens is; with either hidden, the wall
+/// picked there is the shown lens's and is rebuilt.
+#[test]
+fn a_hidden_body_in_another_frame_does_not_move_a_pick() {
+    for hide_root in [true, false] {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name": "LensPart", "grounded": false}));
+        lens(&mut s);
+        run(&mut s, "solid.move", json!({"bodies": ["Lens"], "translate": [-100, 0, 0]}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "LensPart:1", "space": "world", "translate": [100, 0, 0]}));
+        spline(&mut s, json!("XY"), "Shadow sketch", json!([[60, 0], [70, 8], [80, 0], [70, -8]]), true);
+        run(&mut s, "solid.extrude", json!({"sketch": "Shadow sketch", "distance": 20, "body_name": "Shadow"}));
+        let (hidden, shown) = if hide_root { ("Shadow", "Lens") } else { ("Lens", "Shadow") };
+        run(&mut s, "browser.visibility", json!({"items": [hidden], "visible": false}));
+        let r =
+            run(&mut s, "surface.rebuild", json!({"faces": [LENS_WALL], "degree": {"u": 3, "v": 1}, "spans": {"u": 8, "v": 1}, "tolerance": 1e-6}));
+        assert_eq!(r["body"], json!(shown), "{hidden} hidden: {r}");
+        assert_eq!(r["faces"][0]["after"]["count"], json!({"u": 11, "v": 2}), "{hidden} hidden: {r}");
+    }
+}
+
+// ---- surface.from_net ------------------------------------------------------------------------
+
+fn from_net_refused(s: &mut Session, p: Value) -> String {
+    match s.execute("surface.from_net", &p) {
+        Ok(r) => panic!("surface.from_net {p} was not refused: {r}"),
+        Err(e) => e.to_string(),
+    }
+}
+
+/// The 10 × 10 square in z = 0 as a bilinear net.
+fn square_net() -> Value {
+    json!({"degree": {"u": 1, "v": 1}, "control_points": [[[0, 0, 0], [0, 10, 0]], [[10, 0, 0], [10, 10, 0]]]})
+}
+
+/// F1: a bilinear net makes a sheet of one face, four edges and four corners: the square's 100
+/// mm², its points and clamped knots as given, one undo step.
+#[test]
+fn a_bilinear_net_makes_a_square_sheet() {
+    let mut s = Session::default();
+    let r = run(&mut s, "surface.from_net", json!({"net": square_net(), "body_name": "Square"}));
+    assert_eq!(r["body"], json!("Square"), "{r}");
+    assert_eq!(r["created_bodies"], json!(["Square"]), "{r}");
+    assert_eq!(r["surface"], json!("spline"), "{r}");
+    assert_eq!(r["degree"], json!({"u": 1, "v": 1}), "{r}");
+    assert_eq!(r["count"], json!({"u": 2, "v": 2}), "{r}");
+    assert_eq!(r["knots"], json!({"u": [0.0, 0.0, 1.0, 1.0], "v": [0.0, 0.0, 1.0, 1.0]}), "{r}");
+    assert_eq!(r["clamped_input"], json!({"u": false, "v": false}), "{r}");
+    assert_eq!(r["closed"], json!({"u": false, "v": false}), "{r}");
+    assert_eq!(r["poles"], json!([]), "{r}");
+    assert_eq!(r["creases"], json!([]), "{r}");
+    assert_eq!((r["faces"].as_u64(), r["edges"].as_u64(), r["vertices"].as_u64()), (Some(1), Some(4), Some(4)), "{r}");
+    assert!((r["area_mm2"].as_f64().unwrap() - 100.0).abs() <= 1e-9, "{r}");
+    assert!((area(&s, "Square") - 100.0).abs() <= 1e-9);
+    assert_eq!(face_count(&s, "Square"), 1);
+    run(&mut s, "edit.undo", json!({}));
+    assert!(s.world_state().unwrap().body("Square").is_none());
+}
+
+/// F2: the rational quarter cylinder of radius 10 and length 10 (weights 1, √½, 1): a quarter of
+/// the cylinder's side, 2π·10·10 / 4 = 50π mm².
+#[test]
+fn a_rational_quarter_cylinder_has_its_exact_area() {
+    let mut s = Session::default();
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let net = json!({
+        "degree": {"u": 2, "v": 1},
+        "control_points": [[[10, 0, 0], [10, 0, 10]], [[10, 10, 0], [10, 10, 10]], [[0, 10, 0], [0, 10, 10]]],
+        "weights": [[1.0, 1.0], [w, w], [1.0, 1.0]]
+    });
+    let r = run(&mut s, "surface.from_net", json!({"net": net}));
+    assert_eq!(r["surface"], json!("rational_spline"), "{r}");
+    assert_eq!(r["count"], json!({"u": 3, "v": 2}), "{r}");
+    let want = 50.0 * std::f64::consts::PI;
+    assert!((r["area_mm2"].as_f64().unwrap() - want).abs() <= 1e-6, "{r}");
+}
+
+/// F3: a face's net read out by `model.control_net` and given back whole makes a sheet on the
+/// same surface: the lens wall's 7 × 2 net, its knots, closed round u.
+#[test]
+fn a_control_net_reply_given_back_makes_the_same_surface() {
+    let mut s = Session::default();
+    lens(&mut s);
+    let net = run(&mut s, "model.control_net", json!({"body": "Lens", "face": LENS_WALL}));
+    let r = run(&mut s, "surface.from_net", json!({"net": net.clone(), "body_name": "Copy"}));
+    assert_eq!(r["count"], net["count"], "{r}");
+    assert_eq!(r["degree"], net["degree"], "{r}");
+    assert_eq!(r["knots"], net["knots"], "{r}");
+    assert_eq!(r["closed"]["u"], json!(true), "{r}");
+    let again = run(&mut s, "model.control_net", json!({"body": "Copy", "face": LENS_WALL}));
+    assert_eq!(again["control_points"], net["control_points"], "{again}");
+}
+
+/// F4: a net whose description disagrees with it, a field no net has, a ragged grid and a net
+/// collapsed to a point are each refused with their code, and no feature is made.
+#[test]
+fn a_net_that_does_not_hold_together_is_refused_with_its_code() {
+    let mut s = Session::default();
+    let mut counted = square_net();
+    counted["count"] = json!({"u": 3, "v": 2});
+    assert!(from_net_refused(&mut s, json!({"net": counted})).contains("knots_disagree"));
+    let mut both = square_net();
+    both["knots"] = json!({"u": [0, 0, 1, 1], "v": [0, 0, 1, 1]});
+    both["distinct_knots"] = json!({"u": [{"value": 0, "multiplicity": 2}, {"value": 2, "multiplicity": 2}], "v": [{"value": 0, "multiplicity": 2}, {"value": 1, "multiplicity": 2}]});
+    assert!(from_net_refused(&mut s, json!({"net": both})).contains("knots_disagree"));
+    let mut weighted = square_net();
+    weighted["surface"] = json!("rational_spline");
+    assert!(from_net_refused(&mut s, json!({"net": weighted})).contains("knots_disagree"));
+    let mut extra = square_net();
+    extra["colour"] = json!("red");
+    assert!(from_net_refused(&mut s, json!({"net": extra})).contains("colour"));
+    let mut typed = square_net();
+    typed["trimmed"] = json!("yes");
+    assert!(from_net_refused(&mut s, json!({"net": typed})).contains("trimmed"));
+    let ragged = json!({"degree": {"u": 1, "v": 1}, "control_points": [[[0, 0, 0], [0, 10, 0]], [[10, 0, 0]]]});
+    assert!(from_net_refused(&mut s, json!({"net": ragged})).contains("ragged"));
+    let point = json!({"degree": {"u": 1, "v": 1}, "control_points": [[[1, 1, 1], [1, 1, 1]], [[1, 1, 1], [1, 1, 1]]]});
+    assert!(from_net_refused(&mut s, json!({"net": point})).contains("degenerate"));
+    assert!(s.doc.features.is_empty());
+}
+
+/// F5: what the net says of the face it came from is read and left: a trimmed face's net and one
+/// that faced the other way each make the sheet with a warning.
+#[test]
+fn a_trimmed_face_net_makes_its_whole_surface_with_a_warning() {
+    let mut s = Session::default();
+    let mut net = square_net();
+    net["trimmed"] = json!(true);
+    net["same_sense"] = json!(false);
+    let r = run(&mut s, "surface.from_net", json!({"net": net}));
+    let warnings = r["param_warnings"].as_array().unwrap();
+    assert!(warnings.iter().any(|w| w.as_str().unwrap().contains("trimmed")), "{r}");
+    assert!(warnings.iter().any(|w| w.as_str().unwrap().contains("reverse_normal")), "{r}");
+}
+
+/// F6: a net with more points than a client may draw is refused before any is read.
+#[test]
+fn a_net_past_the_point_limit_is_refused() {
+    let mut s = Session::default();
+    let row = vec![json!([0, 0, 0]); 300];
+    let net = json!({"degree": {"u": 1, "v": 1}, "control_points": vec![Value::Array(row); 300]});
+    assert!(from_net_refused(&mut s, json!({"net": net})).contains("too_many_points"));
+}
+
+// ---- timeline.redefine -----------------------------------------------------------------------
+
+/// The feature named `name`: its id, and how many features the design has.
+fn feature_and_count(s: &Session, name: &str) -> (u64, usize) {
+    (s.doc.find_feature(name).unwrap().id, s.doc.features.len())
+}
+
+/// R1: an edit of a rebuild (`timeline.redefine`) changes its spans in place: the lens wall's
+/// four even spans (7 × 2, T1) become eight (11 × 2: the eight-span knots hold the four-span
+/// ones, so the wall is still exact and the solid keeps its 4880 mm³), the feature keeps its id
+/// and no feature is added. Undo gives the four spans back.
+#[test]
+fn a_rebuild_is_redefined_in_place() {
+    let mut s = Session::default();
+    lens(&mut s);
+    let params = |spans: u32| json!({"faces": [LENS_WALL], "degree": {"u": 3, "v": 1}, "spans": {"u": spans, "v": 1}, "tolerance": 1e-6});
+    let mut first = params(4);
+    first["name"] = json!("Rebuild");
+    run(&mut s, "surface.rebuild", first);
+    assert_eq!(count(&mut s, "Lens", LENS_WALL), (7, 2));
+    let before = feature_and_count(&s, "Rebuild");
+    run(&mut s, "timeline.redefine", json!({"feature": "Rebuild", "command": "surface.rebuild", "params": params(8)}));
+    assert_eq!(feature_and_count(&s, "Rebuild"), before);
+    assert_eq!(count(&mut s, "Lens", LENS_WALL), (11, 2));
+    assert!((volume(&s, "Lens") - 4880.0).abs() <= 1e-6, "{}", volume(&s, "Lens"));
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(count(&mut s, "Lens", LENS_WALL), (7, 2));
+}
+
+/// R2: an edit of a sheet made from a net gives it the new net, in place, in a component moved
+/// 10 along x and turned 30° about z after the sheet was made. A `world` net is where the sheet
+/// is shown, for the edit as for a new feature: the 20 × 10 rectangle's sheet spans x 0…20,
+/// y 0…10 in z = 0 (200 mm²), not the rectangle turned and moved with the component. The feature
+/// keeps its id and its body, and no feature is added. Undo gives the square back where it was
+/// shown.
+#[test]
+fn a_sheet_from_a_net_is_redefined_in_place_where_it_is_shown() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+    run(&mut s, "surface.from_net", json!({"net": square_net(), "body_name": "Square", "name": "Net"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let turn = json!({"occurrence": "Part:1", "space": "world", "translate": [10, 0, 0], "axis": [0, 0, 1], "angle": "30 deg"});
+    run(&mut s, "occurrence.move", turn);
+    run(&mut s, "component.activate", json!({"component": "Part"}));
+    let shown = |s: &Session| solidcraft_kernel::measure(&s.world_state().unwrap().body("Square").unwrap().body).unwrap().bbox;
+    let near = |a: Vec3, b: Vec3| (a.x - b.x).abs() <= 1e-6 && (a.y - b.y).abs() <= 1e-6 && (a.z - b.z).abs() <= 1e-6;
+    let moved = shown(&s);
+    assert!(!near(moved.min, Vec3::new(0.0, 0.0, 0.0)), "the component is moved: {moved:?}");
+    let before = feature_and_count(&s, "Net");
+    let rectangle = json!({"degree": {"u": 1, "v": 1}, "control_points": [[[0, 0, 0], [0, 10, 0]], [[20, 0, 0], [20, 10, 0]]]});
+    run(&mut s, "timeline.redefine", json!({"feature": "Net", "command": "surface.from_net", "params": {"net": rectangle}}));
+    assert_eq!(feature_and_count(&s, "Net"), before);
+    let edited = shown(&s);
+    assert!(near(edited.min, Vec3::new(0.0, 0.0, 0.0)) && near(edited.max, Vec3::new(20.0, 10.0, 0.0)), "{edited:?}");
+    assert!((area(&s, "Square") - 200.0).abs() <= 1e-9, "{}", area(&s, "Square"));
+    run(&mut s, "edit.undo", json!({}));
+    let back = shown(&s);
+    assert!(near(back.min, moved.min) && near(back.max, moved.max), "{back:?} vs {moved:?}");
+}

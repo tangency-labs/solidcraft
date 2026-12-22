@@ -436,7 +436,8 @@ impl MatingReport {
         let shares: Vec<&[([f64; 2], [f64; 2])]> = flipped.chunks(flipped.len().div_ceil(threads).max(1)).collect();
         let scan_share = |share: &&[([f64; 2], [f64; 2])]| {
             let q = WallQuery { points: Vec::new(), lines: share.to_vec(), ..src.query.clone() };
-            scan_wall(&src.body, &q, shares.len() > 1).map(|(_, scan)| scan.lines)
+            // (a refusal of the scan was already the connector's own refusal when it evaluated)
+            scan_wall(&src.body, &q, shares.len() > 1).ok().flatten().map(|(_, scan)| scan.lines)
         };
         let mut runs: Vec<Vec<WallRun>> = Vec::with_capacity(flipped.len());
         for share in kernel::map_on_threads(&shares, threads, scan_share) {
@@ -482,11 +483,14 @@ struct Read {
     through: Vec<bool>,
 }
 
-/// One end: its mating face read, nothing behind its plate, or a face the kernel would not scan.
+/// One end: its mating face read, nothing behind its plate, a face the kernel would not scan, or
+/// a scan the kernel holding the mating body refused outright (not supported by it), which fails
+/// the connector rather than reading as a face it could not check.
 enum Outcome {
     Read(Box<Read>),
     Nothing,
     Refused,
+    Failed(kernel::KernelError),
 }
 
 /// The mating holes of the ends of `f` fitted at `ends` (number and frame), cut into `st`: the
@@ -619,6 +623,7 @@ fn report(
             Outcome::Read(r) => reads.push(Read { number: *number, ..*r }),
             Outcome::Nothing => nothing.push(*number),
             Outcome::Refused => refused.push(*number),
+            Outcome::Failed(e) => return Err(e.into()),
         }
     }
     let through: Vec<Vec<bool>> =
@@ -917,7 +922,11 @@ fn read_end(
         points: ask.points.iter().map(|&p| flip(p)).collect(),
         lines: ask.lines.iter().map(|&(a, b)| (flip(a), flip(b))).collect(),
     };
-    let Some((tol, scan)) = scan_wall(&b.body, &q, copy) else {
+    let scanned = match scan_wall(&b.body, &q, copy) {
+        Ok(scanned) => scanned,
+        Err(e) => return Outcome::Failed(e),
+    };
+    let Some((tol, scan)) = scanned else {
         return Outcome::Refused;
     };
     let outline = loops(&regions);
@@ -973,20 +982,26 @@ fn scan_threads() -> usize {
     std::thread::available_parallelism().map_or(1, usize::from).clamp(1, SCAN_THREADS)
 }
 
-/// `body`'s wall scan for `q` and the body's zone tolerance; `None` when the kernel refuses it.
+/// `body`'s wall scan for `q` and the body's zone tolerance; `Ok(None)` when the kernel finds no
+/// wall to scan there or cannot scan this one, and the kernel's refusal when another kernel holds
+/// the body and refuses the scan itself (it gives no probe session): that is passed on, never read
+/// as no wall.
 /// A scan of the very same body for the very same query is given again ([`SCANS_KEPT`]): an
 /// edit evaluates the connector again with its mating body unchanged, and the editor asks for
 /// the same scan lines with every preview. `copy`: scan a copy of the body ([`copy_of`]), which
 /// no other scan holds, so scans of one body run side by side.
-fn scan_wall(body: &kernel::Body, q: &WallQuery, copy: bool) -> Option<(f64, WallScan)> {
+fn scan_wall(body: &kernel::Body, q: &WallQuery, copy: bool) -> kernel::Result<Option<(f64, WallScan)>> {
     let kept = |k: &(kernel::Body, WallQuery)| k.0.same_shape(body) && k.1 == *q;
     let found = SCANS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(kept);
     if found.is_some() {
-        return found;
+        return Ok(found);
     }
     let own = if copy { copy_of(body) } else { None };
-    let Ok((tol, Some(scan))) = kernel::probe::probe(own.as_ref().unwrap_or(body), "wall scan", |p| (p.zone_tolerance(), p.wall_scan(q))) else {
-        return None;
+    let (tol, scan) = match kernel::probe::probe(own.as_ref().unwrap_or(body), "wall scan", |p| (p.zone_tolerance(), p.wall_scan(q))) {
+        Ok((tol, Some(scan))) => (tol, scan),
+        Ok((_, None)) => return Ok(None),
+        Err(e) if body.held_body().is_some() => return Err(e),
+        Err(_) => return Ok(None),
     };
     #[cfg(test)]
     WALL_SCANS.set(WALL_SCANS.get() + 1);
@@ -996,14 +1011,20 @@ fn scan_wall(body: &kernel::Body, q: &WallQuery, copy: bool) -> Option<(f64, Wal
     // last hold on a member body).
     let dropped = SCANS.lock().unwrap_or_else(std::sync::PoisonError::into_inner).put(key, value, same);
     drop(dropped);
-    Some((tol, scan))
+    Ok(Some((tol, scan)))
 }
 
 /// A copy of `body` that no other probe holds: its record and the faces it holds unchecked
 /// (built with "Certify geometry" off), which the kernel takes as built; `None` when the kernel
-/// won't take the record back.
+/// won't take the record back, and for a body another kernel holds, which is never copied out
+/// as a record.
 fn copy_of(body: &kernel::Body) -> Option<kernel::Body> {
-    kernel::Body::from_record(body.record().clone()).ok().map(|copy| copy.with_unchecked_faces(body.unchecked_faces()))
+    // A body another kernel holds is probed by that kernel on its own form, never copied out
+    // as a solidcore record: its scans wait for each other instead.
+    if body.held_body().is_some() {
+        return None;
+    }
+    kernel::Body::from_record(body.try_record().ok()?.clone()).ok().map(|copy| copy.with_unchecked_faces(body.unchecked_faces()))
 }
 
 /// The kind's label: the mating body's library profile and the face's role (`I-Beam 200x200x8

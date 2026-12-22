@@ -4,6 +4,11 @@ use crate::{BackingTooltipExt as _, Container, Surface};
 use egui::{Context, FontId, Id, Pos2, Rect, Response, Sense, Vec2, pos2, vec2};
 use solidcraft_theme::Tokens;
 
+/// Width of a menu number, in points. Five control heights fit a value such as "3200 %" with its suffix.
+fn number_field_width(control_height: f32) -> f32 {
+    control_height * 5.0
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum MenuAnchor {
     Point(Pos2),
@@ -173,7 +178,7 @@ fn width(ctx: &Context, items: &[Item], screen: Rect) -> f32 {
                     + if item.children.is_empty() && !item.lazy_children { 0.0 } else { t.space_16 }
                     + if item.checked.is_some() && !item.icon.is_empty() { t.space_24 } else { 0.0 }
                     + if item.secondary.is_some() { t.control_height } else { 0.0 }
-                    + if item.number.is_some() { t.control_height * 3.0 } else { 0.0 }
+                    + if item.number.is_some() { number_field_width(t.control_height) } else { 0.0 }
                     + t.space_16 * item.indent.min(16) as f32
             })
             .fold(190.0, f32::max)
@@ -257,7 +262,7 @@ fn draw_level(
         row.publish_handle = false;
         row.suppress_pointer_hot = true;
         let secondary_width = if item.secondary.is_some() { t.control_height } else { 0.0 };
-        let number_width = if item.number.is_some() { t.control_height * 3.0 } else { 0.0 };
+        let number_width = if item.number.is_some() { number_field_width(t.control_height) } else { 0.0 };
         let extra = secondary_width + number_width;
         let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), row_height(item)), Sense::hover());
         let primary = Rect::from_min_max(rect.min, pos2((rect.right() - extra).max(rect.left()), rect.bottom()));
@@ -376,16 +381,21 @@ fn draw_level(
             let response = ui
                 .add_enabled_ui(item.enabled, |ui| {
                     ui.put(rect, |ui: &mut egui::Ui| {
+                        let step_changed = crate::step_f64(ui, &mut value, Some(min..=max), speed);
                         let drag = egui::DragValue::new(&mut value).range(min..=max).speed(speed).suffix(&number.suffix);
                         // egui's own reading: spaces ignored, the Unicode minus taken.
-                        crate::add_plain_number(ui, drag, |text| {
+                        let mut response = crate::add_plain_number(ui, drag, |text| {
                             text.chars()
                                 .filter(|c| !c.is_whitespace())
                                 .map(|c| if c == '\u{2212}' { '-' } else { c })
                                 .collect::<String>()
                                 .parse()
                                 .ok()
-                        })
+                        });
+                        if step_changed {
+                            response.mark_changed();
+                        }
+                        response
                     })
                 })
                 .inner;
@@ -999,7 +1009,7 @@ impl Menu {
                 let current = levels(items, &state.path);
                 if let (Some(rows), Some(cursor)) = (current.last(), state.cursor.last_mut()) {
                     let enabled: Vec<_> = rows.iter().take(MAX_ROWS).map(|item| item.enabled && !item.is_sep() && !item.is_heading()).collect();
-                    if cursor.is_none() && ctx.input(|input| input.key_pressed(egui::Key::Enter) || input.key_pressed(egui::Key::ArrowRight)) {
+                    if cursor.is_none() && ctx.input(|input| input.key_pressed(egui::Key::ArrowRight)) {
                         *cursor = enabled.iter().position(|enabled| *enabled);
                     }
                     let used = ctx.input(|input| {

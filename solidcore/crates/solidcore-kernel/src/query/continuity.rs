@@ -24,6 +24,11 @@
 //! face use in its own B-rep and the curve to measure along, for the seam where two separate
 //! sheets meet (one sheet's edge over the part the other's runs with it).
 //!
+//! A face closed on itself has its seam inside one face, which no pair of face uses reaches:
+//! [`closed_seam_along`] measures it the same way, between the two halves of the face's surface
+//! that meet there (the surface split across its middle, each half meeting the seam on one side
+//! only, so each drop lands on its own side of it).
+//!
 //! What is not proved: the drops find the nearest point of each surface from the given guess
 //! (a gap is never smaller than the true one only where the drop found the nearest foot), and
 //! the values are evaluated in floating point with no bound on their error.
@@ -39,8 +44,14 @@ use crate::geom::extent1d::Extent1d;
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{Point2, Point3, Vec3, EFF_ZERO};
+use crate::nurbs::b_spline_curve::BSplineCurve;
+use crate::nurbs::b_spline_surface::BSplineSurface;
 use crate::nurbs::b_spline_surface_n_lib::p2::{EvaluateFlags, OrientType};
+use crate::nurbs::crv_basic::Curve as NurbCurve;
 use crate::nurbs::knots::Side as Span;
+use crate::nurbs::math::CPoint;
+use crate::nurbs::srf_basic::{Direction, Surface as NurbSurface};
+use crate::nurbs::srf_tool::p1::split;
 use crate::query::brep as qbrep;
 use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::p5::DropPointOptions;
@@ -670,6 +681,74 @@ pub fn continuity_over_surfaces(
     Ok(out)
 }
 
+/// The seam of the B-spline surface `surface` closed in `closes` (its boundary rows at both ends
+/// of that parameter one curve: a clamped closed net, as a closed face's record holds it),
+/// measured as [`continuity_over_surfaces`] measures an edge at `stations` even steps of the
+/// seam's parameter, its ends included: between the surface's two halves split across the middle
+/// of `closes` ([`split`]), each in the surface's own sense, along the first half's boundary row
+/// at the start of `closes`. A rational surface is split and measured as it is (its weights
+/// carried by the split, the seam row a rational curve). Each half meets the seam on one side
+/// only, so the drop of a seam
+/// point lands on that side: the first half at its start, the second at its end.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for [`Direction::UV`], knots that do not fit the net, or a
+/// domain of no length; those of the split and of
+/// [`continuity_over_surfaces`].
+pub fn closed_seam_along(
+    k: &Kernel,
+    surface: &NurbSurface,
+    closes: Direction,
+    stations: usize,
+) -> Result<Vec<ContinuityStation>> {
+    let (closing, running, degree) = match closes {
+        Direction::U => (surface.u_knots(), surface.v_knots(), surface.q()),
+        Direction::V => (surface.v_knots(), surface.u_knots(), surface.p()),
+        Direction::UV => {
+            return Err(SolidError::invalid_input(
+                OP,
+                "a seam along both parameters",
+            ))
+        }
+    };
+    let (Some(&a), Some(&b)) = (closing.first(), closing.last()) else {
+        return Err(SolidError::invalid_input(OP, "a closed seam of no knots"));
+    };
+    let (Some(&c), Some(&d)) = (running.first(), running.last()) else {
+        return Err(SolidError::invalid_input(OP, "a closed seam of no knots"));
+    };
+    if !(a < b && c < d) {
+        return Err(SolidError::invalid_input(
+            OP,
+            "a closed seam on a domain of no length",
+        ));
+    }
+    let (first, second) = split(surface, a + (b - a) * 0.5, closes)?;
+    // the seam: the first half's boundary row at the start of `closes`
+    let row: Vec<CPoint> = match closes {
+        Direction::U => first.row(0)?.to_vec(),
+        _ => (0..=first.n())
+            .map(|i| first.cpt(i, 0))
+            .collect::<Result<_>>()?,
+    };
+    let seam = NurbCurve::new(row, degree, running.to_vec())?;
+    let curve = Curve::from(BSplineCurve::from_gw_nurb(3, &seam));
+    let halves = [
+        Surface::from(BSplineSurface::from_gw_nurb(&first)),
+        Surface::from(BSplineSurface::from_gw_nurb(&second)),
+    ];
+    let [h0, h1] = &halves;
+    continuity_over_surfaces(
+        k,
+        &curve,
+        Extent1d::from_min_max(c, d),
+        [0.0, 1.0],
+        [(h0, 1.0), (h1, 1.0)],
+        stations,
+    )
+}
+
 /// The parts of a seam that [`seam_normal_angle`] reads (fractions of its interval), each
 /// with its stations: 257 even stations over the whole, and 129 over each end's 1/32, where a
 /// corner patch's kink sits.
@@ -990,5 +1069,90 @@ mod tests {
             (pr.k1 - 1.0).abs() < 1e-9 && (pr.k2 + 1.0).abs() < 1e-9,
             "{pr:?}"
         );
+    }
+
+    /// A clamped surface closed in u: the uniform periodic cubic tube on four points made
+    /// clamped ([`crate::nurbs::iges::clamp_surface`]), C2 at its seam; and the square tube of
+    /// degree 1, creased there.
+    fn closed_tube(degree: usize) -> NurbSurface {
+        let square = [[1.0, 0.0], [0.0, 1.0], [-1.0, 0.0], [0.0, -1.0]];
+        let around = 4 + degree;
+        let rows: Vec<Vec<CPoint>> = (0..around)
+            .map(|i| {
+                let [x, y] = square[i % 4];
+                vec![
+                    CPoint::new(x, y, 0.0, crate::nurbs::math::NOW),
+                    CPoint::new(x, y, 2.0, crate::nurbs::math::NOW),
+                ]
+            })
+            .collect();
+        let knots: Vec<f64> = (0..=around + degree).map(|k| k as f64).collect();
+        let mut s = NurbSurface::new(rows, degree, 1, knots, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        crate::nurbs::iges::clamp_surface(&mut s, [degree as f64, (4 + degree) as f64], [0.0, 1.0])
+            .unwrap();
+        s
+    }
+
+    /// The seam of a closed cubic tube meets with no gap, no angle and no curvature jump; the
+    /// square tube's meets at a right angle.
+    #[test]
+    fn a_closed_face_seam_is_measured_between_its_halves() {
+        let k = Kernel::new(&KernelOptions::default());
+        let smooth = closed_seam_along(&k, &closed_tube(3), Direction::U, 9).unwrap();
+        assert_eq!(smooth.len(), 9);
+        for st in &smooth {
+            assert!(st.measure.gap < 1e-9, "{st:?}");
+            assert!(st.measure.normal_angle < 1e-9, "{st:?}");
+            assert!(st.measure.jumps[0].abs() < 1e-6, "{st:?}");
+        }
+        let creased = closed_seam_along(&k, &closed_tube(1), Direction::U, 5).unwrap();
+        assert!(!creased.is_empty());
+        for st in &creased {
+            assert!(st.measure.gap < 1e-9, "{st:?}");
+            assert!(
+                (st.measure.normal_angle - std::f64::consts::FRAC_PI_2).abs() < 1e-6,
+                "{st:?}"
+            );
+        }
+        assert!(closed_seam_along(&k, &closed_tube(3), Direction::UV, 9).is_err());
+    }
+
+    /// solidcraft#34063: a rational surface's seam is measured as any other's. The tube on a
+    /// whole circle of radius 2 written as four rational quarter arcs (weights 1, √2/2) closes
+    /// where the first arc starts: its halves meet there with no gap, no angle and no jump of
+    /// the curvature across (1/2 on both sides, the circle's).
+    #[test]
+    fn a_rational_closed_seam_is_measured_between_its_halves() {
+        let k = Kernel::new(&KernelOptions::default());
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let around: [(f64, f64, f64); 9] = [
+            (2.0, 0.0, 1.0),
+            (2.0, 2.0, h),
+            (0.0, 2.0, 1.0),
+            (-2.0, 2.0, h),
+            (-2.0, 0.0, 1.0),
+            (-2.0, -2.0, h),
+            (0.0, -2.0, 1.0),
+            (2.0, -2.0, h),
+            (2.0, 0.0, 1.0),
+        ];
+        let rows: Vec<Vec<CPoint>> = around
+            .iter()
+            .map(|&(x, y, w)| {
+                vec![
+                    CPoint::new(x * w, y * w, 0.0, w),
+                    CPoint::new(x * w, y * w, 3.0 * w, w),
+                ]
+            })
+            .collect();
+        let u = vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0];
+        let tube = NurbSurface::new(rows, 2, 1, u, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        let seam = closed_seam_along(&k, &tube, Direction::U, 9).unwrap();
+        assert_eq!(seam.len(), 9);
+        for st in &seam {
+            assert!(st.measure.gap < 1e-9, "{st:?}");
+            assert!(st.measure.normal_angle < 1e-9, "{st:?}");
+            assert!(st.measure.jumps[0].abs() < 1e-6, "{st:?}");
+        }
     }
 }

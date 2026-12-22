@@ -168,7 +168,7 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
         }
 
         Control::MixedIcons { label, options, states, caption, chosen } => {
-            let options: Vec<_> = options.into_iter().map(|(key, icon, tip)| ui_kit::IconSegment { key, icon, tip }).collect();
+            let options: Vec<_> = options.into_iter().map(|(key, icon, tip)| ui_kit::IconSegment { key, icon, tip, enabled: true }).collect();
             let mut selected = states.iter().position(|v| *v).unwrap_or(usize::MAX);
             if ui_kit::row(ui, label, |ui| ui_kit::segmented_icons(ui, &mut selected, &options, states)) {
                 *chosen = Some(selected);
@@ -240,13 +240,18 @@ pub(super) fn show(ui: &mut egui::Ui, control: Control<'_>, scoped: Option<&str>
         }
         Control::Pair { label, values, axes, names } => return ui_kit::value_pair(ui, label, values, axes, names),
         Control::TextPair { label, values, captions, names, hints } => return ui_kit::text_pair(ui, label, values, captions, names, hints),
-        Control::Icons { label, selected, labels, icons, leading } => {
+        Control::Icons { label, selected, labels, icons, leading, off } => {
             let segments = labels
                 .iter()
                 .zip(icons)
-                .map(|(&key, &icon)| {
+                .enumerate()
+                .map(|(index, (&key, &icon))| {
                     let name = solidcraft_ui_text::tr_label(key);
-                    ui_kit::IconSegment { key: name, icon, tip: name.to_owned() }
+                    // an option greyed: its hover text says why
+                    match off.filter(|(at, _)| *at == index) {
+                        Some((_, why)) => ui_kit::IconSegment { key: name, icon, tip: why.to_owned(), enabled: false },
+                        None => ui_kit::IconSegment { key: name, icon, tip: name.to_owned(), enabled: true },
+                    }
                 })
                 .collect::<Vec<_>>();
             ui_kit::row(ui, label, |ui| {
