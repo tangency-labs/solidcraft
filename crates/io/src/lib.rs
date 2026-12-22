@@ -1019,6 +1019,49 @@ pub fn mesh_import_feature_in(bytes: &[u8], file: &str, mm_per_unit: f64) -> Res
     mesh_import_feature_in_prepared(bytes, file, mm_per_unit).map(|(feature, _)| feature)
 }
 
+/// Why the object `o`, in a unit of `mm_per_unit` millimetres and not yet scaled, can't be
+/// imported at that unit: a coordinate that isn't finite, or one past the limit of a coordinate
+/// ([`solidcraft_doc::point_cloud::MAX_COORD`]) once scaled. The message names the limit, how
+/// far the file reaches in its own numbers and in millimetres at this unit, and the units it
+/// would fit at (#34250). `None` when every coordinate fits.
+fn mesh_out_of_range(o: &MeshObject, mm_per_unit: f64) -> Option<String> {
+    use solidcraft_doc::point_cloud::{MAX_COORD, UNITS};
+    // How far the file reaches from the origin in its own numbers.
+    let mut reach = 0.0_f64;
+    for v in o.positions.iter().flat_map(|p| [p.x, p.y, p.z]) {
+        if !v.is_finite() {
+            return Some(format!("mesh `{}` has a coordinate that is not a finite number", o.name));
+        }
+        reach = reach.max(v.abs());
+    }
+    let reach_mm = reach * mm_per_unit;
+    if reach_mm <= MAX_COORD {
+        return None;
+    }
+    let unit = UNITS.iter().find(|(_, mm)| *mm == mm_per_unit).map_or_else(|| format!("{mm_per_unit} mm per unit"), |(name, _)| (*name).to_string());
+    // The fewest decimals that still print the reach past the limit: a reach a hair past it
+    // rounds to the limit itself in whole millimetres. Shortest round-trip digits otherwise.
+    let reach_text = if reach_mm.is_finite() {
+        let digits = (0..=9)
+            .map(|decimals| format!("{reach_mm:.decimals$}"))
+            .find(|text| text.parse::<f64>().is_ok_and(|shown| shown > MAX_COORD))
+            .unwrap_or_else(|| format!("{reach_mm}"));
+        format!("{digits} mm")
+    } else {
+        "beyond any number".to_string()
+    };
+    let fits: Vec<&str> = UNITS.iter().filter(|(_, mm)| reach * mm <= MAX_COORD).map(|(name, _)| *name).collect();
+    let way_forward = if fits.is_empty() {
+        "no unit brings it within the limit; move it nearer the origin in the file".to_string()
+    } else {
+        format!("units that fit: {}", fits.join(", "))
+    };
+    Some(format!(
+        "mesh `{}` reaches {reach} from the origin, which at {unit} is {reach_text}, past the limit of {MAX_COORD:.0} mm; {way_forward}",
+        o.name
+    ))
+}
+
 /// Read a mesh import and return the already validated mesh bodies, when the reader builds
 /// them to validate the source. The command can reuse them on its first evaluation.
 pub fn mesh_import_feature_in_prepared(
@@ -1074,13 +1117,12 @@ pub fn mesh_import_feature_in_prepared(
         read_3mf(bytes)?
     };
     if mm_per_unit != 1.0 {
-        let limit = solidcraft_doc::point_cloud::MAX_COORD;
         for o in &mut objects {
+            if let Some(message) = mesh_out_of_range(o, mm_per_unit) {
+                return Err(IoError::Invalid(message));
+            }
             for p in &mut o.positions {
                 *p = *p * mm_per_unit;
-                if ![p.x, p.y, p.z].iter().all(|v| v.is_finite() && v.abs() <= limit) {
-                    return Err(IoError::Invalid(format!("mesh `{}` is out of range at this unit", o.name)));
-                }
             }
         }
     }
@@ -3225,7 +3267,7 @@ pub fn read_design(bytes: &[u8]) -> Result<Document> {
     let s = std::str::from_utf8(bytes).map_err(|_| IoError::NotADesign("design file is not UTF-8 JSON".into()))?;
     // Only a file that isn't a design pays for asking whether it is a drawing.
     Document::from_json(s).map_err(|e| match file_kind(bytes) {
-        Ok(FileKind::Drawing) => IoError::Invalid("this file is a SolidCraft drawing, not a design: open it as a drawing".into()),
+        Ok(FileKind::Drawing) => IoError::Invalid(crate::design::DRAWING_NOT_A_DESIGN.into()),
         _ if !starts_as_json_object(s) => IoError::NotADesign(e.to_string()),
         _ => e.into(),
     })
@@ -3546,6 +3588,31 @@ mod tests {
         assert!(mesh_import_feature_in(&stl, "x.stl", 1e12).is_err());
         assert!(mesh_import_feature_in(&stl, "x.3mf", 25.4).is_err());
         assert!(mesh_import_feature_in(&stl, "x.glb", 25.4).is_err());
+    }
+
+    /// A mesh past the coordinate limit at its unit is refused with the limit, how far the file
+    /// reaches (in its own numbers and in millimetres) and the units that fit, not only "out of
+    /// range" (#34250). The same file imports in millimetres.
+    #[test]
+    fn mesh_out_of_range_at_a_unit_names_the_limit_the_reach_and_the_units_that_fit() {
+        let obj = b"o part\nv 4000000 0 0\nv 4000010 0 0\nv 4000000 10 0\nv 4000000 0 10\nf 1 3 2\nf 1 2 4\nf 1 4 3\nf 2 3 4\n";
+        let Err(e) = mesh_import_feature_in(obj, "far.obj", 1000.0) else { panic!("a reach of 4e9 mm imported") };
+        assert_eq!(
+            e.to_string(),
+            "mesh `part` reaches 4000010 from the origin, which at m is 4000010000 mm, past the limit of 1000000000 mm; units that fit: mm, cm, in"
+        );
+        let Err(e) = mesh_import_feature_in(b"o big\nv 2e9 0 0\nv 0 1 0\nv 0 0 1\nf 1 2 3\n", "big.obj", 10.0) else { panic!() };
+        assert!(e.to_string().ends_with("no unit brings it within the limit; move it nearer the origin in the file"), "{e}");
+        assert!(mesh_import_feature_in(obj, "far.obj", 1.0).is_ok());
+        assert!(mesh_import_feature_in(obj, "far.obj", 25.4).is_ok());
+        // A reach a hair past the limit prints past it, not rounded down to the limit itself:
+        // 1000000.0001 m is 1000000000.0999999 mm in f64, shown with the one decimal it needs.
+        let hair = b"o hair\nv 1000000.0001 0 0\nv 0 1 0\nv 0 0 1\nf 1 2 3\n";
+        let Err(e) = mesh_import_feature_in(hair, "hair.obj", 1000.0) else { panic!("a reach past 1e9 mm imported") };
+        assert_eq!(
+            e.to_string(),
+            "mesh `hair` reaches 1000000.0001 from the origin, which at m is 1000000000.1 mm, past the limit of 1000000000 mm; units that fit: mm, cm, in, ft"
+        );
     }
 
     /// An STL holding `triangles` as a binary file.
