@@ -1491,6 +1491,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
     reverse_construction(p, &mut kind)?;
     // The bodies before the feature, to say which ones it changed or removed.
     let before = s.model.state();
+    let shown = shown_among_hidden(s, &before);
     // Commands speak world coordinates; the feature is authored in the active component.
     if world {
         super::component::to_active_frame(s, &mut kind);
@@ -1727,7 +1728,46 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
             s.model.refingerprint_shared(&s.doc, keep);
         }
     }
-    feature_reply(s, id, &before, false)
+    let reply = feature_reply(s, id, &before, false)?;
+    show_joined(s, id, &before, &shown);
+    Ok(reply)
+}
+
+/// The names of the bodies of `st` that are shown, for [`show_joined`]; empty when no body is
+/// hidden, as nothing needs showing then.
+fn shown_among_hidden(s: &Session, st: &solidcraft_doc::ModelState) -> std::collections::HashSet<String> {
+    if s.visibility.hidden_bodies.is_empty() {
+        return Default::default();
+    }
+    st.bodies.iter().filter(|b| s.body_visible(&b.name)).map(|b| b.name.clone()).collect()
+}
+
+/// A Join keeps the name of the first body it meets, a hidden one too, and what is hidden goes by
+/// name. Where the new Join `id` took a body of `shown` into a hidden one, the joined body is
+/// shown, so the body worked on does not vanish from the view (#28150). A hidden body that only
+/// gained the feature's own material stays hidden.
+fn show_joined(s: &mut Session, id: u64, before: &solidcraft_doc::ModelState, shown: &std::collections::HashSet<String>) {
+    if shown.is_empty() || s.doc.feature(id).and_then(solidcraft_doc::feature_operation) != Some(Operation::Join) {
+        return;
+    }
+    let after = s.model.state();
+    let taken: Vec<_> = before.bodies.iter().filter(|b| shown.contains(&b.name) && after.body(&b.name).is_none()).collect();
+    if taken.is_empty() {
+        return;
+    }
+    let grown: Vec<_> = after
+        .bodies
+        .iter()
+        .filter(|b| s.visibility.hidden_bodies.contains(&b.name) && before.body(&b.name).is_some_and(|was| !was.body.same(&b.body)))
+        .collect();
+    // Which of several grown bodies took a body in: the one that holds its material now. One
+    // that can't be told is shown.
+    let holds = |b: &solidcraft_doc::ModelBody| grown.len() == 1 || taken.iter().any(|t| b.body.meets(&t.body).unwrap_or(true));
+    let joined: Vec<&str> = grown.iter().filter(|b| holds(b)).map(|b| b.name.as_str()).collect();
+    if !joined.is_empty() {
+        s.visibility.hidden_bodies.retain(|n| !joined.contains(&n.as_str()));
+        s.refresh_display();
+    }
 }
 
 /// The reply of a command that made or changed (`existing`) the feature `id`, evaluated now: the feature's
