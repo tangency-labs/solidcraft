@@ -110,7 +110,8 @@ pub fn krawczyk<const N: usize>(
 /// component held by the box is pushed out again when the others are widened with it, and
 /// [`krawczyk`]'s widening of every component chases its own tail. The test on each box is
 /// Krawczyk's, so a box it accepts holds the root as [`krawczyk`]'s does; only the boxes tried
-/// differ. Callers try it after [`krawczyk`] fails, so whatever that proves is unchanged.
+/// differ. The offset reach's nets (`reach/net.rs`) prove every box this way: one policy chosen
+/// before the solve, never a retry after [`krawczyk`] fails (#35649 review).
 ///
 /// # Errors
 ///

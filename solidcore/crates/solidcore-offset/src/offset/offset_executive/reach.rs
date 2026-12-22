@@ -4844,32 +4844,64 @@ pub fn local_extension_reach_across(
                             (Some(x), Some(y)) if x == y && x.is_finite() => Some(x),
                             _ => None,
                         };
+                        // (#35649 review) the tangent piece shortcut holds only for an edge
+                        // proved to run along a boundary row of each base: then each piece lies
+                        // along the row its middle's foot is on, within the radius the edge is
+                        // proved at, and the edge near both bases; worked out once for the edge
+                        let narrowest = first.tolerance().max(second.tolerance());
+                        let along_rows = std::cell::Cell::new(None);
+                        let edge_along_rows = || -> Result<Option<f64>> {
+                            if let Some(known) = along_rows.get() {
+                                return Ok(known);
+                            }
+                            let known = match edge::curve(b, e)? {
+                                Some(curve) => net::edge_along_rows(
+                                    k,
+                                    first,
+                                    second,
+                                    (curve, &edge::interval(b, e)?, narrowest),
+                                )?,
+                                None => None,
+                            };
+                            along_rows.set(Some(known));
+                            Ok(known)
+                        };
                         let piece = |over: (Dv, Dv), mid: (Dv, Dv), dt: Ivl| {
                             let found = net_pair_piece(over, mid, dt, first, second, &guess)?;
                             if let (PieceBound::Unknown, Some(d)) = (&found, one_distance) {
-                                if tangent_sine < 1.0
-                                    && net::nets_tangent_over_piece(
+                                // the window of the nets' tolerance first, the narrowest and the
+                                // one the gate is not needed for when no piece is tangent; an
+                                // edge proved along the rows only at a wider radius is taken
+                                // where the window of that radius is tangent too
+                                let tangent = |along: f64| {
+                                    net::nets_tangent_over_piece(
                                         first,
                                         second,
                                         &moving_of(over),
                                         &moving_of(mid),
                                         dt,
                                         tangent_sine,
-                                    )?
-                                {
-                                    // (#35649 review) the edge runs within its own
-                                    // tolerance and the nets' of the row the meeting is
-                                    // reached from, as `tangent_reach` covers for a whole
-                                    // tangent edge: that gap is added to the row's reach
-                                    let gap = edge::tolerance(b, e)?
-                                        .max(first.tolerance())
-                                        .max(second.tolerance());
-                                    if let Some(upper) = tangent_reach(d, tangent_sine, gap) {
-                                        return Ok(PieceBound::Value {
-                                            upper,
-                                            lower: 0.0,
-                                            crosses: false,
-                                        });
+                                        along,
+                                    )
+                                };
+                                if tangent_sine < 1.0 && tangent(narrowest)? {
+                                    if let Some(along) = edge_along_rows()? {
+                                        if along <= narrowest || tangent(along)? {
+                                            // (#35649 review) the edge runs within its own
+                                            // tolerance and the radius it is proved at of the
+                                            // row the meeting is reached from, as
+                                            // `tangent_reach` covers for a whole tangent edge:
+                                            // that gap is added to the row's reach
+                                            let gap = edge::tolerance(b, e)?.max(along);
+                                            if let Some(upper) = tangent_reach(d, tangent_sine, gap)
+                                            {
+                                                return Ok(PieceBound::Value {
+                                                    upper,
+                                                    lower: 0.0,
+                                                    crosses: false,
+                                                });
+                                            }
+                                        }
                                     }
                                 }
                             }

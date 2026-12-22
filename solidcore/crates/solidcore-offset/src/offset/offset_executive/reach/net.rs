@@ -68,8 +68,8 @@ use crate::curve::curve::{Curve, CurveKind};
 use crate::error::{Result, SolidError};
 use crate::geom::extent1d::Extent1d;
 use crate::geom::krawczyk::{
-    inverse_of_columns2, inverse_of_columns3, inverse_of_columns4, krawczyk as krawczyk_plain,
-    krawczyk_steady, newton, Linearised, NEWTON_STEPS,
+    inverse_of_columns2, inverse_of_columns3, inverse_of_columns4, krawczyk_steady, newton,
+    Linearised, NEWTON_STEPS,
 };
 use crate::geom::vector3d::{sqrt, Vec3};
 use crate::kernel::Kernel;
@@ -233,10 +233,12 @@ enum Form {
     Product,
 }
 
-/// Krawczyk's test ([`krawczyk_plain`]), then, where it fails, the same test widening only the
-/// components that left the box ([`krawczyk_steady`], #35649): a net's partials across a knot
-/// line where its speed jumps are enclosed as their hull, which does not shrink with the box.
-/// Whatever the plain test proves is unchanged.
+/// Krawczyk's test widening only the components whose `K` left the box ([`krawczyk_steady`]):
+/// the one policy for every net, chosen before the solve, never a retry after another test
+/// fails (#35649 review). A net's partials across a knot line where its speed jumps are
+/// enclosed as their hull, which does not shrink with the box, so widening every component
+/// there chases its own tail. Its first box and test are the plain test's, and a box it
+/// accepts holds the root as the plain test's does.
 ///
 /// # Errors
 ///
@@ -247,10 +249,7 @@ fn krawczyk<const N: usize>(
     value: &dyn Fn([Ivl; N]) -> Result<Option<[Ivl; N]>>,
     jacobian: &dyn Fn([Ivl; N]) -> Result<Option<[[Ivl; N]; N]>>,
 ) -> Result<Option<[Ivl; N]>> {
-    match krawczyk_plain(mid, c, value, jacobian)? {
-        Some(root) => Ok(Some(root)),
-        None => krawczyk_steady(mid, c, value, jacobian),
-    }
+    krawczyk_steady(mid, c, value, jacobian)
 }
 impl Net {
     /// `surface` as a bare net: a B-spline surface, an extrusion (its net is made from its
@@ -2199,16 +2198,66 @@ fn nets_tangent_along_shared_row(
     Ok(false)
 }
 
+/// Whether the edge curve `edge` over `interval` runs along a boundary row of each of the nets
+/// `a` and `b`, the rows of their bases ([`Curve::proved_near`]): the least of `radius`,
+/// `10 radius` and `100 radius` within which it is proved for both, or `None`. Then every
+/// piece of it lies along the row its middle's foot is on, and the edge within that radius of
+/// both bases. [`nets_tangent_over_piece`]'s shortcut is taken only for such an edge, with the
+/// radius proved (#35649 review): an edge that leaves the row, or one whose bases lie away from
+/// it, keeps the certificate's answer. The wider radii are tried because a `false` from
+/// `proved_near` proves nothing: its pieces can be too coarse to show `radius` for an edge that
+/// does lie on the row (the waist edges of #35649's lofts, on their rows to the last bits at
+/// every point sampled, are proved only at ten times the nets' tolerance). The piece's window
+/// grows with the radius, so the shortcut stays sound at any of them.
+///
+/// Pinned by `a_tangent_piece_is_taken_only_for_an_edge_along_both_rows`: without it, an edge
+/// across a wall, one leaving the row and one beside displaced bases were all taken. And by the
+/// engine's `shell_regressions::every_hard_loft_shell_this_pr_builds_keeps_building_with_its_volume`:
+/// with `radius` alone, four of its shells of a loft's waist are refused.
+///
+/// # Errors
+///
+/// A cancel; those of the rows' extraction.
+pub(super) fn edge_along_rows(
+    kernel: &Kernel,
+    a: &Net,
+    b: &Net,
+    (edge, interval, radius): (&Curve, &Extent1d, f64),
+) -> Result<Option<f64>> {
+    let mut proved = radius;
+    for net in [a, b] {
+        let mut least = None;
+        'radii: for r in [radius, 10.0 * radius, 100.0 * radius] {
+            for side in 0..4 {
+                let Some((row, range)) = net.row_curve(side)? else {
+                    continue;
+                };
+                if edge.proved_near(kernel, interval, &row, &range, r, &[])? {
+                    least = Some(r);
+                    break 'radii;
+                }
+            }
+        }
+        let Some(r) = least else {
+            return Ok(None);
+        };
+        proved = proved.max(r);
+    }
+    Ok(Some(proved))
+}
+
 /// Whether the nets `a` and `b` are tangent over one piece of the edge they meet at
 /// (`over`, `mid` and `h` as [`section_nets_meet`] takes them): the normals of both, each
 /// enclosed over the span of its own boundary row the piece runs over ([`Net::jet`]), are
 /// within the angle whose sine is `sine`.
 ///
-/// The edge lies on a boundary row of each net (the row the middle's foot is on). The piece
+/// The edge lies along a boundary row of each net, which the caller proves for the whole edge
+/// ([`edge_along_rows`]); the rows here are the ones the middle's foot is on. The piece
 /// is found on that row by its length: every point of it lies within `L = |c'| |h|` of the
-/// middle's point along the edge (`c'` enclosed over the piece), and the edge within the
-/// nets' tolerance of the row, so a window of the row's parameter around the foot whose
-/// least speed `m` gives `m w >= L + 2 tol` on each side, or that ends where the row does,
+/// middle's point along the edge (`c'` enclosed over the piece), and the edge within `r` of
+/// the row (`along`, the radius the caller proved it at, and at least the nets' tolerance),
+/// so a window of the row's parameter around the foot whose least speed `m` gives
+/// `m w >= L + 2 r` on each side, or that ends where the row does,
 /// holds the whole piece. The two rows need not be one curve.
 ///
 /// Where two walls turn tangent at one end of their edge (a loft from a polygon to a
@@ -2226,11 +2275,13 @@ pub(super) fn nets_tangent_over_piece(
     mid: &Moving,
     h: Ivl,
     sine: f64,
+    along: f64,
 ) -> Result<bool> {
-    if !(sine.is_finite() && sine > 0.0 && sine < 1.0) {
+    if !(sine.is_finite() && sine > 0.0 && sine < 1.0 && along.is_finite() && along >= 0.0) {
         return Ok(false);
     }
-    let reach = round_up(length_bound(over.p_rate) * h.mag() + 2.0 * a.tolerance.max(b.tolerance));
+    let r = along.max(a.tolerance).max(b.tolerance);
+    let reach = round_up(length_bound(over.p_rate) * h.mag() + 2.0 * r);
     if !reach.is_finite() {
         return Ok(false);
     }
@@ -3794,6 +3845,71 @@ mod tests {
         );
         assert!(
             !nets_tangent_along_edge(&k, &a, &flat, sine, (&across, &across_range, 1e-5)).unwrap()
+        );
+    }
+
+    /// (#35649 review) The tangent piece shortcut is taken only for an edge proved to run along a
+    /// boundary row of each net ([`edge_along_rows`]). The walls of the test above, tangent
+    /// along x = 0: an edge along that row is taken; an edge across the first wall, one that
+    /// leaves the row (from its end at y = -5 to x = 0.5 at y = 5), and the edge along the row
+    /// beside the same walls moved up by 1 (bases away from the edge) are not. With the check
+    /// switched off, all four were taken.
+    #[test]
+    fn a_tangent_piece_is_taken_only_for_an_edge_along_both_rows() {
+        let k = Kernel::default();
+        let wall = |x: f64, z: f64| {
+            vec![
+                CPoint::new(x, -5.0, z, NOW),
+                CPoint::new(x, 0.0, z, NOW),
+                CPoint::new(x, 5.0, z, NOW),
+            ]
+        };
+        let patch = |rows: Vec<Vec<CPoint>>| {
+            let patch = Patch::new(
+                rows,
+                1,
+                2,
+                vec![0.0, 0.0, 1.0, 1.0],
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap();
+            net(&k, &Surface::from(BSplineSurface::from_gw_nurb(&patch)))
+        };
+        let a = patch(vec![wall(-1.0, 0.0), wall(0.0, 0.0)]);
+        let flat = patch(vec![wall(0.0, 0.0), wall(1.0, 0.0)]);
+        let a_up = patch(vec![wall(-1.0, 1.0), wall(0.0, 1.0)]);
+        let flat_up = patch(vec![wall(0.0, 1.0), wall(1.0, 1.0)]);
+        let line = |p: crate::math::Point3, q: crate::math::Point3| {
+            let c =
+                Curve::from(crate::curve::line::Line::create_line_segment(3, p, q, None).unwrap());
+            let range = c.natural_interval();
+            (c, range)
+        };
+        let point = crate::math::Point3::new;
+        let tol = 1e-5;
+        let (along, along_range) = line(point(0.0, -5.0, 0.0), point(0.0, 5.0, 0.0));
+        let (across, across_range) = line(point(-1.0, 0.0, 0.0), point(0.0, 0.0, 0.0));
+        let (leaving, leaving_range) = line(point(0.0, -5.0, 0.0), point(0.5, 5.0, 0.0));
+        assert!(edge_along_rows(&k, &a, &flat, (&along, &along_range, tol))
+            .unwrap()
+            .is_some());
+        assert!(
+            edge_along_rows(&k, &a, &flat, (&across, &across_range, tol))
+                .unwrap()
+                .is_none(),
+            "an edge across the first wall"
+        );
+        assert!(
+            edge_along_rows(&k, &a, &flat, (&leaving, &leaving_range, tol))
+                .unwrap()
+                .is_none(),
+            "an edge leaving the row"
+        );
+        assert!(
+            edge_along_rows(&k, &a_up, &flat_up, (&along, &along_range, tol))
+                .unwrap()
+                .is_none(),
+            "bases 1 away from the edge"
         );
     }
 
