@@ -660,7 +660,7 @@ impl Canvas<'_> {
             let hover = self.response.hover_pos().filter(|point| !crate::shell::covered(app, *point));
             let refused = grips::paint(app, ui, self.painter, self.at, self.sheet(), state.grip.as_ref(), hover);
             if let (Some(words), Some(pointer)) = (refused, hover) {
-                say_beside(self.painter, self.free, pointer, &words);
+                say_beside(app, self.painter, self.free, pointer, &words);
             }
         }
         if dragging_dimension() {
@@ -897,43 +897,40 @@ impl Canvas<'_> {
 /// The widest a refusal's words run before they wrap (screen points).
 const WORDS_WIDTH: f32 = 320.0;
 
-/// `words` in the error colour on a plate beside the pointer, wrapped and kept within `free`, the part
-/// of the sheet no panel covers.
-fn say_beside(painter: &egui::Painter, free: Rect, pointer: Pos2, words: &str) {
+/// `words` in the error colour on a plate beside the pointer, wrapped to the room there, within `free`
+/// and clear of the panels over it (the options of what is selected are one).
+fn say_beside(app: &SolveApp, painter: &egui::Painter, free: Rect, pointer: Pos2, words: &str) {
     let t = Tokens::get();
-    let width = (free.width() - 2.0 * t.space_8).clamp(1.0, WORDS_WIDTH);
+    let usable = crate::shell::host_usable_in(app, Some(free)).ok();
+    let mut open = usable.iter().flat_map(|usable| &usable.free).map(|piece| crate::panel_runtime::egui_rect(*piece));
+    let room = open.find(|piece| piece.contains(pointer)).unwrap_or(free);
+    let width = (room.width() - 2.0 * t.space_8).clamp(1.0, WORDS_WIDTH);
     let galley = wrapped(painter, words, width, t.error);
-    let plate = beside(pointer, galley.size() + egui::Vec2::splat(2.0 * t.space_4), free);
+    let plate = crate::dim_view::beside_pointer(pointer, galley.size() + egui::Vec2::splat(2.0 * t.space_4), free, usable.as_ref());
     painter.rect_filled(plate, t.space_4, t.panel);
     // A right-aligned galley lies left of its position.
     painter.galley(plate.min + egui::Vec2::splat(t.space_4) - egui::vec2(galley.rect.left(), 0.0), galley, t.error);
     crate::scenario::publish_rect("sheet:refused", plate);
 }
 
-/// `words` wrapped to `width`. Right-to-left words come in display order
-/// ([`solidcraft_ui_text::bidi`]), so wrapping cuts them from their end: their rows are put back in
-/// reading order, against the right.
+/// `words` wrapped to `width`. egui would wrap right-to-left words, which come in display order, from
+/// their end, so their lines are cut here ([`solidcraft_ui_text::bidi::first_line`]) and lie against
+/// the right.
 fn wrapped(painter: &egui::Painter, words: &str, width: f32, colour: egui::Color32) -> std::sync::Arc<egui::Galley> {
     let font = egui::FontId::proportional(Tokens::get().font_label);
-    let galley = painter.layout(words.to_owned(), font.clone(), colour, width);
-    if galley.rows.len() < 2 || !solidcraft_ui_text::bidi::has_rtl(words) {
-        return galley;
+    if !solidcraft_ui_text::bidi::has_rtl(words) {
+        return painter.layout(words.to_owned(), font, colour, width);
     }
-    let rows: Vec<String> = galley.rows.iter().rev().map(|row| row.text().trim().to_owned()).collect();
-    let mut job = egui::text::LayoutJob::simple(rows.join("\n"), font, colour, f32::INFINITY);
+    let fits = |line: &str| painter.layout_no_wrap(line.to_owned(), font.clone(), colour).size().x <= width;
+    let (mut rest, mut lines) = (words, Vec::new());
+    while !rest.is_empty() {
+        let (line, left) = solidcraft_ui_text::bidi::first_line(rest, fits);
+        lines.push(line);
+        rest = left;
+    }
+    let mut job = egui::text::LayoutJob::simple(lines.join("\n"), font, colour, f32::INFINITY);
     job.halign = egui::Align::RIGHT;
     painter.layout_job(job)
-}
-
-/// Where a plate of `size` goes for `pointer`: below it and to its right, moved left or above it to
-/// stay within `free`.
-fn beside(pointer: Pos2, size: egui::Vec2, free: Rect) -> Rect {
-    let gap = Tokens::get().space_8;
-    let below = pointer.y + gap;
-    let top = if below + size.y <= free.bottom() { below } else { pointer.y - gap - size.y };
-    let within = |at: f32, from: f32, to: f32| at.min(to).max(from);
-    let left = within(pointer.x + gap, free.left(), free.right() - size.x);
-    Rect::from_min_size(pos2(left, within(top, free.top(), free.bottom() - size.y)), size)
 }
 
 /// Sets the grab/grabbing cursor when hovering or dragging a sole-selected balloon's arrow tip,
@@ -950,19 +947,29 @@ pub(super) fn set_balloon_tip_cursor(ui: &egui::Ui, hovering_tip: bool) {
 mod words_tests {
     use super::*;
 
-    /// A refusal's plate stays within the free part of the sheet wherever the pointer is, and never
-    /// lies over the pointer when there is room above or below it (#32741).
+    /// A refusal's plate stays within the free part of the sheet and clear of a panel over it,
+    /// wherever the pointer is on the sheet, and never lies over the pointer (#32741).
     #[test]
     fn a_refusals_plate_stays_in_the_free_area_and_off_the_pointer() {
-        let free = Rect::from_min_max(pos2(240.0, 160.0), pos2(530.0, 430.0));
-        for size in [egui::vec2(30.0, 20.0), egui::vec2(280.0, 70.0), egui::vec2(290.0, 130.0)] {
-            for step in 0..=400 {
-                let pointer = free.min + free.size() * egui::vec2((step % 21) as f32 / 20.0, (step / 21) as f32 / 19.0);
-                let plate = beside(pointer, size, free);
-                assert!(free.expand(0.01).contains_rect(plate), "{pointer:?} {size:?}: {plate:?}");
-                let gap = Tokens::get().space_8;
-                let room = pointer.y + gap + size.y <= free.bottom() || pointer.y - gap - size.y >= free.top();
-                assert!(!room || !plate.contains(pointer), "{pointer:?} {size:?}: {plate:?}");
+        use crate::panel_runtime::{logical_rect, resolve_usable_region};
+        let free = Rect::from_min_max(pos2(240.0, 160.0), pos2(1270.0, 660.0));
+        let full = Rect::from_min_max(pos2(950.0, 160.0), pos2(1270.0, 660.0));
+        let short = Rect::from_min_max(pos2(950.0, 160.0), pos2(1270.0, 420.0));
+        for panels in [vec![], vec![full], vec![short]] {
+            let covers: Vec<_> = panels.iter().copied().map(logical_rect).collect();
+            let usable = resolve_usable_region(logical_rect(free), &covers).unwrap();
+            for size in [egui::vec2(30.0, 20.0), egui::vec2(328.0, 40.0), egui::vec2(328.0, 130.0)] {
+                for step in 0..=440 {
+                    let pointer = free.min + free.size() * egui::vec2((step % 21) as f32 / 20.0, (step / 21) as f32 / 20.0);
+                    if panels.iter().any(|panel| panel.contains(pointer)) {
+                        continue;
+                    }
+                    let plate = crate::dim_view::beside_pointer(pointer, size, free, Some(&usable));
+                    let case = format!("{pointer:?} {size:?} beside {panels:?}: {plate:?}");
+                    assert!(free.expand(0.01).contains_rect(plate), "{case}");
+                    assert!(!panels.iter().any(|panel| panel.shrink(0.01).intersects(plate)), "{case}");
+                    assert!(!plate.contains(pointer), "{case}");
+                }
             }
         }
     }
@@ -971,13 +978,15 @@ mod words_tests {
     #[test]
     fn wrapped_right_to_left_words_keep_their_reading_order() {
         let ctx = egui::Context::default();
-        let mut rows = Vec::new();
+        let logical = "אחת שתיים שלוש ארבע חמש שש שבע שמונה";
+        let mut shown = None;
         let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
-            let words = solidcraft_ui_text::bidi::visual("אחת שתיים שלוש ארבע חמש שש שבע שמונה");
-            rows = wrapped(ui.painter(), &words, 90.0, egui::Color32::RED).rows.iter().map(|row| row.text()).collect();
+            shown = Some(wrapped(ui.painter(), &solidcraft_ui_text::bidi::visual(logical), 90.0, egui::Color32::RED));
         });
         out.textures_delta.clear();
-        assert!(rows.len() > 1, "{rows:?}");
-        assert!(rows.first().is_some_and(|row| row.contains("אחת")) && rows.last().is_some_and(|row| row.contains("שמונה")), "{rows:?}");
+        let galley = shown.unwrap();
+        assert!(galley.rows.len() > 1 && galley.size().x <= 90.0, "{} rows, {:?}", galley.rows.len(), galley.size());
+        let read: Vec<&str> = galley.text().lines().flat_map(|line| line.split(' ').rev()).collect();
+        assert_eq!(read, logical.split(' ').collect::<Vec<_>>());
     }
 }
