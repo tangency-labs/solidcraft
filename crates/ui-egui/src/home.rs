@@ -1137,8 +1137,12 @@ fn texture(textures: Option<&PreviewTextures>) -> Option<crate::ui_kit::PreviewA
 /// Abbreviate only an actual home-directory ancestor; the source path is kept for actions.
 pub(crate) fn friendly_path(path: &str) -> String {
     let shown = crate::display_user_path(path);
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
-    abbreviated_path(shown, home.as_deref().map(std::path::Path::new))
+    abbreviated_path(shown, home_folder().as_deref())
+}
+
+/// The user's home folder, as the environment names it.
+pub(crate) fn home_folder() -> Option<std::path::PathBuf> {
+    std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(std::path::PathBuf::from)
 }
 
 fn abbreviated_path(path: &str, home: Option<&std::path::Path>) -> String {

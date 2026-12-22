@@ -1,0 +1,1 @@
+offset: a rounded offset rounds a corner where four edges meet with a ball cap trimmed by the four edge rounds, instead of refusing the body (#33152)
