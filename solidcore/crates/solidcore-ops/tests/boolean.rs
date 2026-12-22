@@ -118,6 +118,50 @@ fn shallow_band_two_crossing_holes_a_hair_into_each_other_open_into_one() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// tangency-labs/solidcraft#31835: a rod of radius 5 along z joined to a tube along y, 5 outside
+/// and 4.999 inside, whose outer wall runs 2e-5 into the rod's. The rod's patch inside the
+/// crossing loop lies in the tube's wall, 0.00098 from its bore, so its class must be read nearer
+/// than a hundred intersection tolerances in: that point is in the bore, and the union would keep
+/// the patch. Both patches go. The volume is π 5² 25 + π (5² − 4.999²) 40 less what the two
+/// share, inside a box 2e-5 by 2 √(2 · 5 · 2e-5) each way: under 1.7e-8 of 1964.75, below the
+/// volume's own tolerance. One solid of seven faces: the rod's three and the tube's four.
+#[test]
+fn shallow_band_a_rod_a_hair_into_a_thin_tube_joins_it() {
+    all_fixes();
+    let (r, bore, gap) = (5.0, 4.999, 2e-5);
+    let post = rod([0.0; 3], r, 25.0);
+    let want = PI * (r * r * 25.0 + (r * r - bore * bore) * 40.0);
+    let mut wrong = Vec::new();
+    for side in [1.0, -1.0] {
+        // the bore's tool runs 1 past the tube at both ends
+        let tube = boolean(
+            round_tripped(&rod([0.0; 3], r, 40.0)),
+            round_tripped(&rod([0.0, 0.0, -1.0], bore, 42.0)),
+            BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        // its axis turned from z to y, across the rod's middle
+        tube.transform(&[
+            [1.0, 0.0, 0.0, 0.0],
+            [0.0, 0.0, -1.0, 0.0],
+            [0.0, 1.0, 0.0, 0.0],
+            [side * (2.0 * r - gap), -20.0, 12.5, 1.0],
+        ])
+        .unwrap();
+        for (what, a, b) in [("tube to rod", &post, &tube), ("rod to tube", &tube, &post)] {
+            shallow_band_judge(
+                &format!("{what}, side {side}"),
+                boolean(round_tripped(a), round_tripped(b), BooleanOp::Union),
+                (1, 7),
+                want,
+                &mut wrong,
+            );
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 /// tangency-labs/solidcraft#31835: holes in a row, and six round a ring, that overlap their
 /// neighbours by a hair, a long way from the origin, where the strip proof took the rounding of
 /// the coordinates for a wall off its cylinder. Neighbours share a lens (`lens_area`) and no

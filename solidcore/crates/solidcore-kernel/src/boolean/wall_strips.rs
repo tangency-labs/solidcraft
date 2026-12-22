@@ -110,7 +110,11 @@
 //! one bounded interval, so they form a disc, and a bounded face whose boundary lies in a disc of
 //! an unbounded cylinder lies in it. So `f` lies within `max(δ, t)` of `g`'s wall. It must
 //! hold its point on the common perpendicular, which lies `δ` inside `g`'s wall, and `g` the
-//! point of its own wall there, so `f` is the patch inside and not a sliver beside it.
+//! point of its own wall there, so `f` is the patch inside and not a sliver beside it. None of
+//! this says what else the other operand has beyond `g`: a tube whose bore lies 0.001 inside its
+//! outer wall has no material a hundred tolerances in. So the witness steps no more than half the
+//! way to the nearest other face of that operand, and where that is under the intersection
+//! tolerance the patch is left to the radial sector ([`step_short_of_other_faces`]).
 //!
 //! **Rounding.** An edge's point is read as on `f`'s cylinder, and a line as along its axis, to
 //! [`PARALLEL`] of the radius or the length and the rounding of the coordinates
@@ -134,6 +138,9 @@ use crate::geom::tol::{contact_tol_3d, within_contact_tol, xsect_tol_3d, SmallTo
 use crate::kernel::Kernel;
 use crate::math::{det, Point3, Vec3};
 use crate::nurbs::math::gamma;
+use crate::query::distance_bound::{
+    face_distance_lower_bound, plane_distance_lower_bound, sphere_distance_lower_bound,
+};
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p1 as bp1;
 use crate::topology::face::p4 as face4;
@@ -540,12 +547,14 @@ fn band_witness(k: &Kernel, source: &Brep, f: FaceId, opposite: &Brep) -> Result
 /// Where face `f` of `source`, on the cylinder `own`, is the patch of its wall inside a wall of
 /// `opposite` whose axis runs at an angle to its own (the module's proof, "Two walls crossing at
 /// an angle"): the point whose class it takes, a hundred intersection tolerances inside that
-/// wall on the common perpendicular of the axes; `None` where it is not proved to be one.
+/// wall on the common perpendicular of the axes, or half the way to the nearest other face of
+/// `opposite` where that is less; `None` where it is not proved to be one, or that face is too
+/// near to step short of.
 ///
 /// # Errors
 ///
-/// Those of the queries of the faces, edges and curves, and of the classification of the
-/// patches' middles.
+/// Those of the queries of the faces, edges and curves, of the classification of the patches'
+/// middles, and of [`step_short_of_other_faces`].
 fn crossed_strip_witness(
     k: &Kernel,
     source: &Brep,
@@ -614,10 +623,81 @@ fn crossed_strip_witness(
         {
             continue;
         }
+        // the checks above read `f` and `g` alone: a bore just inside `g` passes them all
         let step = (WITNESS_STEP * reach).min(0.5 * wall.radius);
+        let Some(step) = step_short_of_other_faces(k, opposite, &wall, middle, step, size)? else {
+            continue;
+        };
         return Ok(Some(middle + step * towards));
     }
     Ok(None)
+}
+
+/// How far a witness may step from `from`, a point within the tolerance of `wall` (a wall of
+/// `b`), towards the wall's axis, `step` (at most half its radius) at most: no more than half the
+/// distance from `from` to any other face of `b`, so the step crosses none of them and ends no
+/// nearer to one than it is long. `None` where that is under the intersection tolerance, too near a
+/// face to say which side of it the point is on. The faces on `wall`'s own cylinder (`wall`'s
+/// face and the rest of the wall it was imprinted on) are not counted: the step runs away from
+/// that cylinder, towards its axis. `size` is the largest coordinate, for the rounding.
+///
+/// # Errors
+///
+/// Those of reading the faces and their boxes; a cancellation of the distance bound.
+fn step_short_of_other_faces(
+    k: &Kernel,
+    b: &Brep,
+    wall: &Cylinder,
+    from: Point3,
+    step: f64,
+    size: f64,
+) -> Result<Option<f64>> {
+    let reach = xsect_tol_3d(k, SmallTopoType::NormalSize);
+    let mut step = step;
+    for h in bp1::faces(b, None)? {
+        let bounds = crate::query::api_queries::face_bounding_box(k, b, h, false)?;
+        if !bounds.may_reach_point(from, 2.0 * step) {
+            continue;
+        }
+        let round = cylinder(b, h)?;
+        if round.is_some_and(|c| {
+            c.axis.cross(wall.axis).length() <= PARALLEL
+                && within_contact_tol(wall.off_axis(c.origin), 0.0, size)
+                && within_contact_tol((c.radius - wall.radius).abs(), 0.0, size)
+        }) {
+            continue;
+        }
+        // the whole surface is no farther than the face; its closed form where it has one, as
+        // the bound from the patches closes in only to about a thousandth of a radius
+        let whole = match (round, b.face(h)?.surface.as_ref().map(Surface::kind)) {
+            (Some(c), _) => Some((c.off_axis(from) - c.radius).abs()),
+            (None, Some(SurfaceKind::Plane(plane))) => plane_distance_lower_bound(plane, from),
+            (None, Some(SurfaceKind::Sphere(sphere))) => sphere_distance_lower_bound(
+                sphere.base().position().origin(),
+                sphere.radius(),
+                from,
+            ),
+            _ => None,
+        };
+        let clear = match whole {
+            Some(clear) => clear,
+            None => match face_distance_lower_bound(k, b, h, from, 2.0 * step) {
+                Ok(clear) => clear,
+                Err(e) if e.is_cancelled() => return Err(e),
+                // not proved clear of the face
+                Err(_) => return Ok(None),
+            },
+        };
+        if clear >= 2.0 * step {
+            continue;
+        }
+        step = 0.5 * clear;
+        // (a NaN step is none)
+        if step.is_nan() || step < reach {
+            return Ok(None);
+        }
+    }
+    Ok(Some(step))
 }
 
 /// The two circles about `axis` through `centre` that bound face `f`, the lower first, where
