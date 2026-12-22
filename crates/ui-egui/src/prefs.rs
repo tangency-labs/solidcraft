@@ -2377,7 +2377,10 @@ fn theme_action(app: &mut SolveApp, ui: &mut egui::Ui, action: Option<&str>, act
         }),
         #[cfg(not(target_arch = "wasm32"))]
         Some("paste") => {
+            #[cfg(not(target_os = "ios"))]
             let text = arboard::Clipboard::new().and_then(|mut c| c.get_text()).unwrap_or_default();
+            #[cfg(target_os = "ios")]
+            let text = solidcraft_window_gpu::ios_clipboard_text().unwrap_or_default();
             if looks_like_theme(&text) {
                 import_theme_text(app, Ok(text));
             } else {
@@ -5308,6 +5311,10 @@ fn prepare_preferences(
     followed: Option<&crate::theme_files::ThemeFile>,
     p: &serde_json::Value,
 ) -> Result<Prefs, String> {
+    if cfg!(target_os = "ios") && p.get("agents").is_some_and(|agents| serde_json::to_value(&base.agents).as_ref().ok() != Some(agents)) {
+        // A caller cannot mint an endpoint's privacy permission through a raw preferences patch.
+        return Err(tr!("ipad.api.consent_required").to_string());
+    }
     for key in ["joint_rotation_coarse", "joint_rotation_fine"] {
         if let Some(value) = p.get(key)
             && value.as_f64().is_none_or(|v| !v.is_finite() || !(0.001..=180.0).contains(&v))

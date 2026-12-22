@@ -4,6 +4,7 @@ mod app_state;
 mod event_loop;
 mod monitor;
 mod notification_center;
+pub(crate) mod scene;
 mod view;
 mod view_controller;
 mod window;

@@ -760,6 +760,8 @@ pub struct Services {
     pub agent_http: Option<agent_chat::backend::HttpFn>,
     /// Optional streaming (SSE) HTTP for API agents; when `None`, falls back to `agent_http`.
     pub agent_http_stream: Option<agent_chat::backend::HttpStreamFn>,
+    /// Optional in-process tool server, supplied by a host that cannot launch the desktop bridge.
+    pub agent_mcp: Option<agent_chat::backend::McpFactory>,
     /// Show the designs the browser keeps for itself; None: the host has no such store.
     pub browser_files: Option<Box<dyn Fn()>>,
     /// The page runs in Safari, the one browser that reports a two-finger twist (Preferences
@@ -805,6 +807,10 @@ pub struct Services {
     pub open_path: Option<Box<dyn Fn(&str) -> Result<(), String>>>,
     /// A browser persists prepared design bytes and acknowledges them after the write ends.
     pub persist_design: Option<save_job::PersistDesign>,
+    /// Read a bounded system image only for an explicit Paste Picture action.
+    pub clipboard_image_png: Option<Box<dyn Fn() -> Option<Vec<u8>>>>,
+    /// Ask UIKit for another independent scene/window.
+    pub new_window: Option<Box<dyn Fn() -> Result<(), String>>>,
     /// Open a dialog for one file of a kind (its name, its extensions): on macOS a dialog allows
     /// only the types it names, so the agent chat's files need a dialog of their own. `None`: the
     /// Open dialog.
@@ -1290,6 +1296,8 @@ pub struct SolveApp {
     pub link_folders_held: Vec<(u64, u64)>,
     /// Designs left by crashed apps, offered for recovery.
     pub recoverable: Vec<solidcraft_engine::recovery::Entry>,
+    /// Original folders for recoverable documents from another native window/session.
+    pub(crate) recovery_sources: std::collections::BTreeMap<String, std::path::PathBuf>,
     /// The recovery folder holding this launch's reopen-guard marker (#5064); `None` when
     /// there is no recovery folder. A reopened design that finishes opening is taken off it.
     pub reopen_guard_dir: Option<std::path::PathBuf>,
@@ -1761,6 +1769,7 @@ impl SolveApp {
             link_folders_prompt: Vec::new(),
             link_folders_held: Vec::new(),
             recoverable: Vec::new(),
+            recovery_sources: Default::default(),
             reopen_guard_dir: None,
             recovery_discard_all: false,
             quick_measure: Default::default(),

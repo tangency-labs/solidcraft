@@ -171,6 +171,7 @@ impl CommandSearch {
                 )
             })
             .inner;
+        super::text_menu::keep_clipped_mobile_ime(ui, &response, true, false);
         if focus {
             response.request_focus();
         }
