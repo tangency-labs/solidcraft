@@ -75,6 +75,9 @@ class NamesMacos(unittest.TestCase):
             {"vendor/winit/src/platform_impl/macos/view.rs": "pub fn w() {}\n"},
             {"crates/app/src/macos/mod.rs": "pub fn new() {}\n"},
             {APP: '#[cfg(target_os = "macos")]\npub fn a() {}\n'},
+            {APP: '#[cfg(target_os="macos")]\npub fn a() {}\n'},
+            {APP: '#[cfg(target_vendor="apple")]\npub fn a() {}\n'},
+            {"crates/hit-tests/src/lib.rs": '#[cfg(target_os = "macos")]\npub fn a() {}\n'},
             {APP: "use objc2_app_kit::NSWindow;\npub fn a() {}\n"},
             {"crates/app/Cargo.toml": FILES["crates/app/Cargo.toml"] + '[dependencies]\ncore-foundation = "0.10"\n'},
             {"Cargo.lock": LOCK.replace("0.6.0", "0.6.1")},
@@ -91,6 +94,8 @@ class NamesMacos(unittest.TestCase):
             {APP: "pub fn b() {}\n"},
             {"docs/build.md": 'On a Mac, `target_os = "macos"`\n'},
             {"crates/app/tests/window.rs": '#[cfg(target_os = "macos")]\nfn t() {}\n'},
+            {"crates/app/src/window_tests.rs": '#[cfg(target_os = "macos")]\nfn t() {}\n'},
+            {"crates/app/src/tests.rs": '#[cfg(target_os = "macos")]\nfn t() {}\n'},
             {"Cargo.lock": LOCK.replace("1.0.0", "1.0.1")},
         ):
             with self.subTest(files=list(changes)):
