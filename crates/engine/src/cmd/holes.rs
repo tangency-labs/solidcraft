@@ -123,9 +123,24 @@ impl BodyFaces {
 }
 
 /// A hole with the key its group is told by.
-struct Found {
-    hole: Hole,
+pub(super) struct Found {
+    pub(super) hole: Hole,
+    /// The same hole unrounded, for the feature that rebuilds it.
+    pub(super) exact: ExactHole,
     key: String,
+}
+
+/// A hole's exact geometry, before the micrometre rounding of the reply.
+pub(super) struct ExactHole {
+    pub(super) entry: Vec3,
+    pub(super) axis: Vec3,
+    pub(super) diameter: f64,
+    pub(super) depth: f64,
+    pub(super) through: bool,
+    pub(super) counterbore: Option<(f64, f64)>,
+    pub(super) countersink: Option<(f64, f64)>,
+    /// A through hole that opens out at its far end too (a counterbore or countersink there).
+    pub(super) exit_recess: bool,
 }
 
 fn arr(v: Vec3) -> [f64; 3] {
@@ -252,7 +267,7 @@ fn holes(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// The holes of one body, in coordinate order; the reason when the kernel can't read it.
-fn body_holes(doc: &Document, b: &ModelBody, threads: &[(&ThreadInfo, bool)], tolerance: f64) -> std::result::Result<Vec<Found>, String> {
+pub(super) fn body_holes(doc: &Document, b: &ModelBody, threads: &[(&ThreadInfo, bool)], tolerance: f64) -> std::result::Result<Vec<Found>, String> {
     let options = Options { touching: 0.05, axis_tolerance: 0.1, slots: false, diameters: Vec::new() };
     let read = solidcraft_feature_holes::hole_stacks_route::hole_stacks(&[&b.body], &options).map_err(|e| e.to_string())?;
     // One body makes no stack: every bore is a lone one.
@@ -537,15 +552,21 @@ fn one_hole(
     let run = |s: &Segment| if from_hi { [hi - s.hi, hi - s.lo] } else { [s.lo - lo, s.hi - lo] };
     let wider = |s: &&Segment| s.d > dmin * (1.0 + WIDER) + 1e-6;
     let bored = segments.iter().filter(wider).filter(|s| run(s)[0].abs() <= COAXIAL_MM).max_by(|a, c| a.d.total_cmp(&c.d));
-    let counterbore = bored.map(|s| Counterbore { diameter: round(s.d), depth: round(run(s)[1]) });
+    let counterbore_exact = bored.map(|s| (s.d, run(s)[1]));
+    let counterbore = counterbore_exact.map(|(diameter, depth)| Counterbore { diameter: round(diameter), depth: round(depth) });
     // A countersink with head clearance opens out of the floor of its pocket, which reads as a
     // counterbore as wide as the countersink's rim: it is looked for at the floors of the wider
     // parts of the hole too, the nearest the entry first, starting right at that floor.
     let mut floors: Vec<f64> = segments.iter().filter(wider).map(|s| run(s)[1]).collect();
     floors.sort_by(f64::total_cmp);
-    let countersink = countersink_at(b, faces, entry, into, entry_r, false)
-        .or_else(|| floors.iter().find_map(|&floor| countersink_at(b, faces, entry + into * floor, into, dmin * 0.5, true)))
-        .map(|(diameter, angle)| Countersink { diameter: round(diameter), angle_deg: round(angle) });
+    let countersink_exact = countersink_at(b, faces, entry, into, entry_r, false)
+        .or_else(|| floors.iter().find_map(|&floor| countersink_at(b, faces, entry + into * floor, into, dmin * 0.5, true)));
+    let countersink = countersink_exact.map(|(diameter, angle)| Countersink { diameter: round(diameter), angle_deg: round(angle) });
+    let exit_recess = through && {
+        let wider_far = segments.iter().any(|s| s.d > dmin * (1.0 + WIDER) + 1e-6 && (run(s)[1] - (hi - lo)).abs() <= COAXIAL_MM);
+        let (far_end, far_out, far_r) = if from_hi { (end_lo, -axis, r_lo) } else { (end_hi, axis, r_hi) };
+        wider_far || countersink_at(b, faces, far_end, -far_out, far_r, false).is_some()
+    };
     // The face the hole starts on reaches out to the widest part at the entry.
     let widest = [entry_r, countersink.as_ref().map_or(0.0, |c| c.diameter * 0.5), counterbore.as_ref().map_or(0.0, |c| c.diameter * 0.5)]
         .into_iter()
@@ -588,7 +609,17 @@ fn one_hole(
         hole.counterbore.as_ref().map(|c| (micrometres(c.diameter), micrometres(c.depth))),
         hole.countersink.as_ref().map(|c| (micrometres(c.diameter), micrometres(c.angle_deg))),
     );
-    Some(Found { hole, key })
+    let exact = ExactHole {
+        entry,
+        axis: into,
+        diameter: dmin,
+        depth: hi - lo,
+        through,
+        counterbore: counterbore_exact,
+        countersink: countersink_exact,
+        exit_recess,
+    };
+    Some(Found { hole, exact, key })
 }
 
 /// Whether the end of a hole at `end` (`out` the way out of the material, `radius` the wall's

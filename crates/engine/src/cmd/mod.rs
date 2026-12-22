@@ -399,6 +399,8 @@ mod parameter_sweep;
 mod parameters;
 mod plastic;
 mod print_face;
+mod recognize;
+mod recognize_apply;
 mod remove_history;
 mod render;
 pub(crate) use render::PreparedCapture;
@@ -1029,6 +1031,8 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(hole_stacks::COMMANDS.iter());
     v.extend(loft_handles::COMMANDS.iter());
     v.extend(holes::COMMANDS.iter());
+    v.extend(recognize::COMMANDS.iter());
+    v.extend(recognize_apply::COMMANDS.iter());
     v.extend(machinability::COMMANDS.iter());
     v.extend(fastener_rationalize::COMMANDS.iter());
     v.extend(intended_contacts::COMMANDS.iter());

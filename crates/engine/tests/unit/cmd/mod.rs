@@ -188,6 +188,16 @@ pub(crate) mod parts {
     #[path = "parts_library_tests.rs"]
     mod library_tests;
 }
+#[path = "."]
+pub(crate) mod recognize {
+    #[path = "recognize_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod recognize_apply {
+    #[path = "recognize_apply_tests.rs"]
+    mod tests;
+}
 pub(crate) mod render {
     mod light_union_tests;
 }

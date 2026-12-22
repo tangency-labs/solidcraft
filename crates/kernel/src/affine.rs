@@ -36,6 +36,32 @@ pub fn translated_point(point: [f64; 3], by: [f64; 3]) -> [f64; 3] {
     cad_geom::affine::translated_point(point, by)
 }
 
+/// `origin` moved by `distance` along `direction`.
+pub fn point_along(origin: [f64; 3], direction: [f64; 3], distance: f64) -> [f64; 3] {
+    cad_geom::affine::point_along(origin, direction, distance)
+}
+
+/// A unit direction perpendicular to `direction`; `None` for a direction of no length.
+pub fn any_perpendicular(direction: [f64; 3]) -> Option<[f64; 3]> {
+    cad_geom::affine::any_perpendicular(direction)
+}
+
+/// The included angle of a cone whose half-angle is `half_angle` radians, in degrees.
+pub fn cone_included_angle_deg(half_angle: f64) -> f64 {
+    cad_geom::affine::cone_included_angle_deg(half_angle)
+}
+
+/// A point on the line where the planes `n1 . x = d1` and `n2 . x = d2` meet, nearest the
+/// origin; `None` for parallel planes or a normal of no length.
+pub fn planes_intersection_point(n1: [f64; 3], d1: f64, n2: [f64; 3], d2: f64) -> Option<[f64; 3]> {
+    cad_geom::affine::planes_intersection_point(n1, d1, n2, d2)
+}
+
+/// `v` made unit; `None` for a vector of no length.
+pub fn unit_direction(v: [f64; 3]) -> Option<[f64; 3]> {
+    cad_geom::vector::unit(v)
+}
+
 /// Apply the first turn and then the world-space turn.
 pub fn compose_turn(first: [f64; 3], radians: f64, world: [f64; 3], turn: f64) -> Option<([f64; 3], f64)> {
     match which(OpKind::Affine) {

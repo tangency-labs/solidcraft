@@ -80,6 +80,50 @@ pub fn translated_point(point: [f64; 3], by: [f64; 3]) -> [f64; 3] {
     vector::add(point, by)
 }
 
+/// `origin` moved by `distance` along `direction`.
+#[must_use]
+#[inline]
+pub fn point_along(origin: [f64; 3], direction: [f64; 3], distance: f64) -> [f64; 3] {
+    [
+        origin[0] + direction[0] * distance,
+        origin[1] + direction[1] * distance,
+        origin[2] + direction[2] * distance,
+    ]
+}
+
+/// A unit direction perpendicular to `direction`; `None` for a direction of no length.
+#[must_use]
+pub fn any_perpendicular(direction: [f64; 3]) -> Option<[f64; 3]> {
+    vector::unit_ortho_vectors(direction, None)
+        .ok()
+        .map(|[_, y, _]| y)
+}
+
+/// The included angle of a cone whose half-angle is `half_angle` radians, in degrees.
+#[must_use]
+#[inline]
+pub fn cone_included_angle_deg(half_angle: f64) -> f64 {
+    half_angle.to_degrees() * 2.0
+}
+
+/// A point on the line where the planes `n1 . x = d1` and `n2 . x = d2` meet, nearest the
+/// origin; `None` for parallel planes or a normal of no length.
+#[must_use]
+pub fn planes_intersection_point(n1: [f64; 3], d1: f64, n2: [f64; 3], d2: f64) -> Option<[f64; 3]> {
+    let dot = vector::dot(n1, n2);
+    let den = 1.0 - dot * dot;
+    if den.is_nan() || den <= 1e-12 {
+        return None;
+    }
+    let a = (d1 - d2 * dot) / den;
+    let b = (d2 - d1 * dot) / den;
+    Some([
+        n1[0] * a + n2[0] * b,
+        n1[1] * a + n2[1] * b,
+        n1[2] * a + n2[2] * b,
+    ])
+}
+
 /// `a · b`: apply `a`, then `b`. Each entry sums `0.0 + a[i][0] b[0][j] + … + a[i][3] b[3][j]`
 /// in that order.
 #[must_use]

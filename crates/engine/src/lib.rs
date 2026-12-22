@@ -3470,6 +3470,14 @@ impl Session {
         self.doc = Arc::new(doc);
     }
 
+    /// Put `doc` back as the design after a candidate rebuild that failed validation, without an
+    /// undo step: the design returns to `doc` as it was before that candidate.
+    pub(crate) fn restore_document(&mut self, doc: Arc<Document>) {
+        self.forget_document_caches();
+        self.doc = doc;
+        self.refresh();
+    }
+
     /// Before the document changes: the placement index keeps the document alive with its
     /// answers; let it go, so an in-place edit stays in place (a shared handle would clone the
     /// document to a new address behind the crash journal's back, #7502) and no stale lookup

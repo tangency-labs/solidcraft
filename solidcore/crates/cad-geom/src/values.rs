@@ -229,6 +229,15 @@ impl Aabb3 {
             self.max - self.min
         }
     }
+    /// Its extent along axis `k` (0 x, 1 y, 2 z); zero for an empty box.
+    pub fn side(&self, k: usize) -> f64 {
+        let size = self.size();
+        match k {
+            0 => size.x,
+            1 => size.y,
+            _ => size.z,
+        }
+    }
     /// The length of its diagonal.
     pub fn diagonal(&self) -> f64 {
         len(self.size())
