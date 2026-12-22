@@ -103,3 +103,38 @@ fn a_loft_between_sections_sharing_an_edge_on_their_planes_common_line_is_a_wedg
         Err(e) => assert!(!e.to_string().contains("status 1001"), "{e}"),
     }
 }
+
+/// `loft-shifted-sections-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: the
+/// three-section loft of #33625 (4 mm square at z = 1000, R 2 circle at z = 1010, 12 mm square at
+/// z = 1016). Because 0.69.0 measured rational section chord-length parameters in homogeneous space,
+/// shifting the sections to z = 1000 shrank the loft to 378.038785 mm³. Opened now, the rebuild
+/// says `Loft came out differently` and keeps the saved body; Undo shows the rebuilt loft, whose
+/// volume matches the same loft built at z = 0.
+#[test]
+fn a_shifted_loft_saved_by_0_69_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-shifted-sections-0.69.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let vol = |s: &mut Session| run(s, "inspect.measure", json!({"bodies": ["Loft"]}))["bodies"][0]["volume_mm3"].as_f64().unwrap();
+    let saved = vol(&mut opened);
+    assert!((saved - 378.03878487781975).abs() < 1e-5, "shown as 0.69.0 saved it at first: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Loft came out differently") && said.contains("Undo"), "{said}");
+    let kept = vol(&mut opened);
+    assert!((kept - saved).abs() < 1e-6, "kept as saved: {kept} vs {saved}");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = vol(&mut opened);
+
+    // Build the exact same loft at z = 0 and verify the rebuilt volume matches it.
+    let mut origin = crate::session();
+    square(&mut origin, "S1", 2.0, 0.0);
+    run(&mut origin, "sketch.create", json!({"plane": {"origin": [0, 0, 10], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S2"}));
+    run(&mut origin, "sketch.circle.center", json!({"center": [0, 0], "radius": 2}));
+    run(&mut origin, "sketch.finish", json!({}));
+    square(&mut origin, "S3", 6.0, 16.0);
+    run(&mut origin, "solid.loft", json!({"sections": [{"sketch": "S1"}, {"sketch": "S2"}, {"sketch": "S3"}], "body_name": "Loft"}));
+    let at_origin = vol(&mut origin);
+    assert!((rebuilt - at_origin).abs() < 1e-5 * at_origin, "rebuilt {rebuilt} should match origin loft {at_origin}");
+    assert!((rebuilt - saved).abs() > 10.0, "rebuilt {rebuilt} should differ substantially from 0.69.0 saved {saved}");
+}

@@ -342,7 +342,9 @@ pub fn emboss_project_pieces(body: &Body, face: usize, at: Vec3, plane: &Plane, 
             let sheet = solidcraft_kernel::surfaces::offset_faces(body, &[face], lo, (body.size() * 1e-7).max(1e-7))?;
             projected(solidcraft_kernel::thicken(&sheet, hi - lo, false)?)
         };
-        if solidcraft_kernel::face_surface(body, face).is_some() {
+        // A lemon (a turned barrel's side, #34092) had no analytic surface before it was read as a
+        // torus, so it takes the cropped slab below, as it did then.
+        if solidcraft_kernel::face_surface(body, face).is_some_and(|s| !s.is_lemon()) {
             return whole();
         }
         // A freeform face's offset is certified patch by patch and never at a pole, so only the

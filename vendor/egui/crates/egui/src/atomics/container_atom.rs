@@ -468,7 +468,7 @@ impl<'atom> SizedContainerAtom<'atom> {
         })
     }
 
-    pub fn iter_texts(&self) -> impl Iterator<Item = &Arc<Galley>> + use<'atom, '_> {
+    pub fn iter_texts(&self) -> impl Iterator<Item = &Arc<Galley>> {
         self.iter_kinds().filter_map(|kind| {
             if let SizedAtomKind::Text(text) = kind {
                 Some(text)
@@ -478,7 +478,7 @@ impl<'atom> SizedContainerAtom<'atom> {
         })
     }
 
-    pub fn iter_texts_mut(&mut self) -> impl Iterator<Item = &mut Arc<Galley>> + use<'atom, '_> {
+    pub fn iter_texts_mut(&mut self) -> impl Iterator<Item = &mut Arc<Galley>> {
         self.iter_kinds_mut().filter_map(|kind| {
             if let SizedAtomKind::Text(text) = kind {
                 Some(text)
@@ -598,14 +598,19 @@ impl<'atom> SizedContainerAtom<'atom> {
 
             match sized.kind {
                 SizedAtomKind::Text(galley) => {
+                    // `galley.rect.min` is non-zero for galleys with a non-left `halign`.
+                    let mut text_pos = sized
+                        .align
+                        .align_size_within_rect(galley.size(), item_rect)
+                        .min
+                        - galley.rect.min.to_vec2();
                     // SolidCraft: optical vertical centring. Vertically centred single-row
                     // text is lifted so a capital's ink reads centred in the row box rather
                     // than low in it (see `galley_cap_ink_rise`). [`crate::TextEdit`] lifts
                     // its own text the same way, so the hint, prefix and suffix atoms here
                     // keep its baseline (SolidCraft #23381).
-                    let mut pos = item_rect.min;
                     if sized.align.y() == Align::Center {
-                        pos.y -= galley_cap_ink_rise(ui.painter(), &galley);
+                        text_pos.y -= galley_cap_ink_rise(ui.painter(), &galley);
                     }
                     if let Some(response) = selection_response {
                         // Route through the label selection machinery, which also
@@ -614,13 +619,13 @@ impl<'atom> SizedContainerAtom<'atom> {
                         LabelSelectionState::label_text_selection(
                             ui,
                             response,
-                            pos,
+                            text_pos,
                             galley,
                             fallback_text_color,
                             Stroke::NONE,
                         );
                     } else {
-                        ui.painter().galley(pos, galley, fallback_text_color);
+                        ui.painter().galley(text_pos, galley, fallback_text_color);
                     }
                 }
                 SizedAtomKind::Image { image, size: _ } => {
