@@ -2169,6 +2169,12 @@ fn a_running_mcp_server_holding_the_installation_is_closed_and_a_window_is_left_
     let sleep = ["/bin/sleep", "/usr/bin/sleep"].into_iter().find(|p| Path::new(p).exists()).unwrap();
     for name in ["solidcraft-cli", "solidcraft"] {
         std::fs::copy(sleep, install.0.join(name)).unwrap();
+        // macOS kills a copy of one of its own programs at launch: the copy keeps Apple's
+        // signature, which names the old path. Signing the copy again (ad hoc) makes it run.
+        if cfg!(target_os = "macos") {
+            let signed = std::process::Command::new("codesign").args(["--force", "--sign", "-"]).arg(install.0.join(name)).output().unwrap();
+            assert!(signed.status.success(), "codesign: {}", String::from_utf8_lossy(&signed.stderr));
+        }
     }
     struct Kill(std::process::Child);
     impl Drop for Kill {
