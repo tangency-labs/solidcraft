@@ -8174,9 +8174,26 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     let entry = (!references.is_empty() && off_face && can_snap && measure_from == solidcraft_doc::HoleMeasure::EntryFace)
         .then(|| {
             let st = s.model.state();
-            let scope = solidcraft_doc::scope_bodies(&st, &named);
-            let scope: &[String] = if scope.iter().any(|b| b == "*") { &[] } else { &scope };
-            solidcraft_doc::hole_entry_point(&st, scope, position, direction)
+            let scope: Vec<String> = if named.is_empty() {
+                // A hole that names no bodies cuts the active component's own, as evaluation reads
+                // its empty participants (`ModelBody::in_default_scope`), and its start snaps onto
+                // those alone: not onto a body of another component above them (#34880 review).
+                // Where that component has none, the hole is stored with `*` and every body counts.
+                if s.cut_takes_every_body(&st) {
+                    Vec::new()
+                } else {
+                    let own: Vec<String> =
+                        st.bodies.iter().filter(|b| !b.envelope && b.component == s.active_component).map(|b| b.name.clone()).collect();
+                    if own.is_empty() {
+                        return None;
+                    }
+                    own
+                }
+            } else {
+                let scope = solidcraft_doc::scope_bodies(&st, &named);
+                if scope.iter().any(|b| b == "*") { Vec::new() } else { scope.into_owned() }
+            };
+            solidcraft_doc::hole_entry_point(&st, &scope, position, direction)
         })
         .flatten();
     // how far the snap moved the start: evaluation reports it only for a hole without references,

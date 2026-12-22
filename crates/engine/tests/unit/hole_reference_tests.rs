@@ -1650,3 +1650,29 @@ fn a_hole_in_the_air_placed_by_the_origin_says_how_far_its_start_moved() {
     let r = run(&mut plain, "solid.hole", json!({"position": [10, 8, 20], "direction": [0, 0, -1], "depth": 4, "diameter": 5}));
     assert!(note(&r).contains("Start moved 10 mm to the first face along the axis."), "{r}");
 }
+
+/// #34880 review: a hole that names no bodies is taken from the air onto the bodies it cuts, the
+/// active component's own, before its origin reference moves it, as evaluation snaps it. The root
+/// holds the plate B (50 × 40 × 10, from the origin) and part P the plate A (20 × 40 × 10) 10 mm
+/// above it, from (0, 0, 20). With the root active, a hole at (10, 8, 40) drilled down 4 mm with the
+/// origin offset (30, 20) is drilled into B at (30, 20) from its top at z = 10, and A is left whole.
+/// Before, the start was taken onto A's top, the first body along the axis, and the centre
+/// (30, 20), off A, was refused.
+#[test]
+fn a_hole_naming_no_body_snaps_onto_the_active_components_bodies() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "B"}));
+    run(&mut s, "component.create", json!({"name": "P"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 40, "height": 10, "corner": [0, 0, 20], "body_name": "A"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let r = run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [10, 8, 40], "direction": [0, 0, -1], "depth": 4, "diameter": 5, "references": [{"origin": true, "offset": [30, 20]}]}),
+    );
+    assert_eq!(r["changed_bodies"], json!(["B"]), "{r}");
+    bore_at(&s, 30.0, 20.0, 10.0);
+    let a = solidcraft_kernel::measure(&s.model.state().body("A").unwrap().body).unwrap().volume;
+    assert!((a - 20.0 * 40.0 * 10.0).abs() < 1e-6, "the part's body is not drilled: {a}");
+    assert!(s.doc.features.last().unwrap().participants.is_empty(), "the hole still names no bodies");
+}
