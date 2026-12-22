@@ -1,0 +1,26 @@
+{
+  "en": {
+    "cmd.drawing_dimension_snaps": "Drawing Dimension Snaps"
+  },
+  "ar": {
+    "cmd.drawing_dimension_snaps": "نقاط التقاط بُعد الرسم"
+  },
+  "de": {
+    "cmd.drawing_dimension_snaps": "Fangpunkte der Zeichnungsbemaßung"
+  },
+  "he": {
+    "cmd.drawing_dimension_snaps": "נקודות הצמדה של מידת שרטוט"
+  },
+  "ja": {
+    "cmd.drawing_dimension_snaps": "図面寸法のスナップ"
+  },
+  "ko": {
+    "cmd.drawing_dimension_snaps": "도면 치수 스냅"
+  },
+  "vi": {
+    "cmd.drawing_dimension_snaps": "Điểm bắt của kích thước bản vẽ"
+  },
+  "zh": {
+    "cmd.drawing_dimension_snaps": "图纸尺寸捕捉点"
+  }
+}
