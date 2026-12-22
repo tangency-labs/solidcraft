@@ -13617,6 +13617,11 @@ fn a_second_sheet_replays_an_old_result_only_after_an_unsupported_change() {
         saved.records["features"][last]["fingerprint"] = serde_json::json!(format!("{old:016x}"));
         assert_eq!(Model::adopt(&doc, &saved).is_err(), joined);
         assert_eq!(Model::adopt_from_another_build(&doc, &saved).is_err(), joined);
+        assert_eq!(Model::adopt_final_only(&doc, &saved).is_err(), joined);
+        let linked = Model::adopt_for_link_recovery(&doc, &saved).unwrap();
+        assert!(linked.is_shown_only());
+        assert!(linked.saved(&doc).is_none());
+        assert_eq!(linked.state().bodies.len(), 2);
 
         // With the preceding sketch missing, adoption checks the old key during evaluation.
         saved.records["features"][last - 1].as_object_mut().unwrap().remove("state");

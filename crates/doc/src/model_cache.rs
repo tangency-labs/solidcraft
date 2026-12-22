@@ -2023,6 +2023,15 @@ impl Model {
         Self::adopt_inner(doc, saved, false, false)
     }
 
+    /// Recover the saved bodies of a linked part whose rebuild failed. The link reads
+    /// the final solids and the real feature errors, never the source's flat patterns.
+    /// Keep this model out of the editable cache, even if its feature keys match.
+    pub fn adopt_for_link_recovery(doc: &Document, saved: &SavedModel) -> Result<Model> {
+        let mut model = Self::adopt_inner(doc, saved, false, true)?;
+        model.shown_only = true;
+        Ok(model)
+    }
+
     /// [`Model::adopt`] for read-only consumers (such as linked-design loading) that only read
     /// the final state ([`Model::state`]) and feature errors/metadata.
     ///
@@ -2176,8 +2185,9 @@ impl Model {
             };
             // An editable model can export a DXF before the background rebuild finishes.
             // An old sheet feature may have cleared a different sheet's export warning.
+            // Only a read-only link recovering another build's solids needs no such check.
             if r.get("id").and_then(Json::as_u64) != Some(f.id)
-                || (saved != prev && (fingerprints_match || (i < marker && super::sheet_after_unsupported_edit(f, &before))))
+                || (saved != prev && (fingerprints_match || (!final_only && i < marker && super::sheet_after_unsupported_edit(f, &before))))
             {
                 return Err(bad("saved model: the document changed"));
             }
