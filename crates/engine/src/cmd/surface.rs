@@ -2036,16 +2036,17 @@ mod tests {
 
     /// A hold line where the seam meets the first sheet's side at an angle (#30367): the sheet A,
     /// x -10..10 and y -20..20, and a wall B, z -10..10, from one side of A to the other along a
-    /// line that slopes 1 in 4 or an arc through (-10, 0), (0, 3), (10, 0), the line drawn past
-    /// A's sides or just to them. At an end of the seam
+    /// line that slopes 1 in 4 or an arc through (-10, 0), (0, 3), (10, 0) or (0, -3), the line
+    /// drawn past A's sides or just to them, `size` off the seam's highest point. At an end of the seam
     /// the ball touches past A's side; up to it the round's edge is the line, so A keeps what lies
     /// beyond the line: 20 x (20 - y at its middle). (At the line 4 off the seam's highest
     /// point the radius reaches 9.8 at the low end; further off, the wall's 10 is too short.)
     #[test]
     fn surface_fillet_holds_the_round_where_the_seam_crosses_the_sheet_at_an_angle() {
-        for (wall, command, params) in [
-            ("sloped", "sketch.line", json!({"points": [[-10, -2.5], [10, 2.5]]})),
-            ("arc", "sketch.arc.three_point", json!({"start": [-10, 0], "through": [0, 3], "end": [10, 0]})),
+        for (wall, command, params, top, on_b) in [
+            ("sloped", "sketch.line", json!({"points": [[-10, -2.5], [10, 2.5]]}), 3.0, json!([0, 0, 9])),
+            ("arc", "sketch.arc.three_point", json!({"start": [-10, 0], "through": [0, 3], "end": [10, 0]}), 3.0, json!([0, 3, 9])),
+            ("hollow arc", "sketch.arc.three_point", json!({"start": [-10, 0], "through": [0, -3], "end": [10, 0]}), 0.0, json!([0, -3, 9])),
         ] {
             for size in [1.0, 2.0, 4.0] {
                 for (lean, end) in [(0.0, 20.0), (0.8, 20.0), (0.4, 10.0)] {
@@ -2061,10 +2062,9 @@ mod tests {
                         json!({"sketch": "Wall", "curves": drawn["created"]["curves"], "distance": 20, "direction": "symmetric", "body_name": "B"}),
                     );
                     run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Hold"}));
-                    let y = 3.0 + size;
+                    let y = top + size;
                     let line = run(&mut s, "sketch.line", json!({"points": [[-end, y - lean], [end, y + lean]]}));
                     run(&mut s, "sketch.finish", json!({}));
-                    let on_b = if wall == "arc" { json!([0, 3, 9]) } else { json!([0, 0, 9]) };
                     run(
                         &mut s,
                         "surface.fillet",
