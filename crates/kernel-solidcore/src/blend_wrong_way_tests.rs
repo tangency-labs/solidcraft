@@ -99,10 +99,10 @@ fn a_blend_ending_between_two_chamfered_wall_ends_builds() {
     use std::f64::consts::{FRAC_1_SQRT_2, FRAC_PI_4};
     type Blend = fn(&Body, &[Vec3], f64) -> crate::Result<Body>;
     let round = |r: f64| {
-        let over_disc = r.powi(3) * (FRAC_PI_4 - 2.0 / 3.0 * (1.0 - FRAC_1_SQRT_2));
-        72.0 * r * r * (1.0 - FRAC_PI_4) - (2.0 / 3.0 * r.powi(3) - over_disc)
+        let over_disc = r * r * r * (FRAC_PI_4 - 2.0 / 3.0 * (1.0 - FRAC_1_SQRT_2));
+        72.0 * r * r * (1.0 - FRAC_PI_4) - (2.0 / 3.0 * r * r * r - over_disc)
     };
-    let flat = |d: f64| 36.0 * d * d - d.powi(3) / 4.0;
+    let flat = |d: f64| 36.0 * d * d - d * d * d / 4.0;
     let cases: [(&str, Blend, f64, f64); 5] = [
         ("round", fillet, 0.2, round(0.2)),
         ("round", fillet, 0.5, round(0.5)),
