@@ -1,5 +1,6 @@
-//! Not upstream: a plane strip between two plane faces (a chamfer) whose inset is empty,
-//! taken out of the offset with its two neighbours' offsets mated across it.
+//! Not upstream: a plane strip between two plane faces (a chamfer), a band or a sector of
+//! revolution, or a ball's strip across a corner of planes, whose inset is empty, taken out of
+//! the offset with its two neighbours' offsets mated across it.
 //!
 //! Upstream: none (solidcore-native).
 //!
@@ -7,6 +8,7 @@
 //! |------|----------|
 //! | [`rails`] | none |
 //! | [`band`] | none |
+//! | [`spherical_strip_rails`] | none |
 //!
 //! **The event.** A plane face P of one loop, each edge shared with one other face,
 //! has two edges (its rails) on plane faces N1 and N2, both convex, the three planes
@@ -76,6 +78,15 @@
 //! the ridge has passed the axis N1, a cylinder, has no inset. Then nothing is mated along
 //! the sector's arcs: the planes beside N1 are mated across it and the arc on N2 shrinks to
 //! their corner.
+//!
+//! **Strips of a ball** (solidcraft#34026). A convex face of a ball (centre C, radius R) between
+//! four planes, such as what a ball leaves of a block's upright edge: two opposite planes N1 and
+//! N2 are its rails, the other two cap its ends. Its inset is the ball of radius R - d, and the
+//! ridge N1' ∩ N2' between the two inset caps is a segment. A ball is convex, so once both ends
+//! of the segment are in it the whole ridge is, and the face's inset is empty: N1' and N2' meet
+//! along the ridge as if the ball had never cut the edge ([`spherical_strip_rails`], decided with
+//! enclosures of the rounding). A rail may be split at the ball's seam; an end may not, and such
+//! a face is offset as any other.
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 //!
