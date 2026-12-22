@@ -622,7 +622,10 @@ pub(super) fn text_link<'a>(sk: &'a Sketch, entity: &str) -> Option<&'a str> {
 pub(super) enum TextTarget {
     InPlace,
     /// A new text, with its new path ID when its path is also copied.
-    Copy(Option<String>),
+    Copy {
+        path: Option<String>,
+        grouped: bool,
+    },
 }
 
 /// Transform a text source as a unit; generated outlines remain linked and editable.
@@ -650,8 +653,11 @@ pub(super) fn transform_text(
     let Some(LinkSource::Text { text, at, height, angle, font, mut style, mut exprs }) = sk.link(link).map(|l| l.source.clone()) else {
         return Err(bad(cmd, "the selected source is not text"));
     };
-    let copy = matches!(target, TextTarget::Copy(_));
-    if let TextTarget::Copy(Some(path)) = target {
+    let copy = matches!(target, TextTarget::Copy { .. });
+    if let TextTarget::Copy { path: Some(path), grouped } = target {
+        if grouped && sk.text_path_swaps_ends(&path, rotation) {
+            style.reverse = !style.reverse;
+        }
         style.path = Some(path);
     } else if style.path.is_some() {
         return Err(bad(cmd, "a text on a path follows its curve: move the curve, or take the text off it"));

@@ -421,7 +421,7 @@ impl Sketch {
         if self.groups.is_empty() || self.links.is_empty() {
             return true;
         }
-        let mut updates: Vec<(String, Vec2, f64, f64, Option<f64>)> = Vec::new();
+        let mut updates = Vec::new();
         for b in self.groups.iter().filter(|b| !b.is_open() && !b.texts.is_empty()) {
             let Some((frame, len)) = self.axis_frame(&b.axis) else {
                 return false;
@@ -447,13 +447,14 @@ impl Sketch {
                 } else {
                     None
                 };
-                updates.push((gt.link.clone(), new_at, new_angle, new_height, new_ls));
+                let Some((index, link)) = self.links.iter().enumerate().find(|(_, link)| link.id == gt.link) else { continue };
+                let LinkSource::Text { style, angle, .. } = &link.source else { continue };
+                let flip = style.path.as_deref().is_some_and(|path| self.text_path_swaps_ends(path, new_angle - angle));
+                updates.push((index, new_at, new_angle, new_height, new_ls, flip));
             }
         }
-        for (link_id, new_at, new_angle, new_height, new_ls) in updates {
-            if let Some(LinkSource::Text { at, height, angle, style, exprs, .. }) =
-                self.links.iter_mut().find(|l| l.id == link_id).map(|l| &mut l.source)
-            {
+        for (index, new_at, new_angle, new_height, new_ls, flip) in updates {
+            if let Some(LinkSource::Text { at, height, angle, style, exprs, .. }) = self.links.get_mut(index).map(|l| &mut l.source) {
                 let delta = new_at - *at;
                 if delta.x.abs() > 1e-9 {
                     exprs.x = None;
@@ -467,6 +468,7 @@ impl Sketch {
                 if (new_height - *height).abs() > 1e-9 {
                     exprs.height = None;
                 }
+                style.reverse ^= flip;
                 *at = new_at;
                 *angle = new_angle;
                 *height = new_height;

@@ -6958,7 +6958,8 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
                     .and_then(|&ci| sk.curves.get(ci))
                     .map(|cu| cu.id.clone());
                 let construction: Vec<bool> = sk.link_curves(&link).into_iter().filter_map(|i| sk.curves.get(i).map(|c| c.construction)).collect();
-                let target = super::sketch_create::TextTarget::Copy(copied_path);
+                let grouped = sk.groups.iter().any(|g| groups.contains(&g.id) && g.texts.iter().any(|t| t.link == link));
+                let target = super::sketch_create::TextTarget::Copy { path: copied_path, grouped };
                 let new_cs = super::sketch_create::transform_text(sk, cmd, &link, &f, ang, 1.0, target)?;
                 for (&index, construction) in new_cs.iter().zip(construction) {
                     if let Some(curve) = sk.curves.get_mut(index) {
