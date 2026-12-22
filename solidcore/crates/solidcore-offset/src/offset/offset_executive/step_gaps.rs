@@ -2125,7 +2125,6 @@ fn convex_corner(
     faces: &[(FaceId, f64)],
     sine: f64,
 ) -> Result<bool> {
-    let p0 = original.vertex(v0)?.point;
     let mut leaving = Vec::with_capacity(edges.len());
     for &e in edges {
         let Some(d) = edge_turn::leaving(kernel, original, e, v0)? else {
@@ -2137,24 +2136,24 @@ fn convex_corner(
         let Some(surface) = original.face(f)?.surface.as_ref() else {
             return Ok(false);
         };
-        let feet = global_point_solve_starts(
-            kernel,
-            surface,
-            &surface.natural_uv_domain_with_nurb(kernel)?,
-            SolverOperation::Minimize,
-            p0,
-            original.tolerance(),
-            SolutionRequested::Single,
-        )?;
-        let Some(foot) = feet.first() else {
+        // the face's normal where one of its own two edges here ends
+        let mut of_face = None;
+        for &e in edges {
+            of_face = of_face.or(edge::edgeuse_of_face(original, e, Some(f))?);
+        }
+        let Some(u) = of_face else {
             return Ok(false);
         };
-        let normal = surface.evaluate_normal(
-            kernel,
-            Vec2::new(foot.parameters[0], foot.parameters[1]),
-            Side::Left,
-            Side::Left,
-        )?;
+        let at_v0 = if edgeuse_vertex(original, u)? == v0 {
+            0.0
+        } else {
+            1.0
+        };
+        let uv = eu3::normalized_evaluate_read_only(kernel, original, u, at_v0, true, false)?;
+        let uv = surface
+            .natural_uv_domain_with_nurb(kernel)?
+            .clamp_point(Point2::new(uv.point.x, uv.point.y));
+        let normal = surface.evaluate_normal(kernel, uv, Side::Left, Side::Left)?;
         let Ok(outward) = (normal * sign).unitize() else {
             return Ok(false);
         };
