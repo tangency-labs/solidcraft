@@ -2123,7 +2123,7 @@ impl EnergyMap {
             return Err(past_table());
         }
         let weights: Vec<f64> = net.pts.iter().map(|h| h[3]).collect();
-        let mut coef = Vec::with_capacity(GX.len() * GX.len() * count);
+        let mut coef = Vec::new();
         let mut b = vec![[0.0; 6]; count];
         for ((u0, u1, u2), &gw1) in bu.iter().zip(&GW) {
             for ((v0, v1, v2), &gw2) in bv.iter().zip(&GW) {
