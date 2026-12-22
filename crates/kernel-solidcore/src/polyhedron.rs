@@ -203,6 +203,10 @@ fn polyhedron_record(hs: &[HalfSpace], verts: &[Vec3], faces: &[(usize, Vec<usiz
 /// the lines its faces were split along on purpose.
 pub fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
     let _span = solidcraft_profile::span("kernel", "shell");
+    // SMLib's limit, which it reports only as "invalid argument".
+    if thickness.is_finite() && thickness > 1e6 {
+        return Err(KernelError::Invalid("shell: the thickness must be at most 1000000 mm".into()));
+    }
     crate::offset_backend::shell(b, open, thickness)?.inherit_split_lines(&[b]).with_shell_planar_sources(b, thickness, open)
 }
 
