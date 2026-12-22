@@ -2478,7 +2478,14 @@ fn block_with_a_refused_join() -> Document {
     let mut doc = Document::new("refused join");
     boxed(&mut doc, 0, "Before", -60.0, &["Before"]);
     let step: std::sync::Arc<str> = std::fs::read_to_string(solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH).unwrap().into();
-    let kind = FeatureKind::Import { file: "block.step".into(), step, components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
+    let kind = FeatureKind::Import {
+        file: "block.step".into(),
+        step,
+        components: std::sync::Arc::default(),
+        skip: Vec::new(),
+        records: None,
+        body_index: None,
+    };
     let block = doc.add_feature(kind, Some("Block")).unwrap();
     doc.feature_mut(block).unwrap().body_names = vec!["Block".into()];
     let join = serde_json::json!({"type": "box", "corner": [15.0, 25.0, 5.0], "length": "10", "width": "10", "height": "10", "operation": "join"});
@@ -8429,7 +8436,7 @@ fn shared_records_in_feature_import_wire_format_digest_and_ptr_eq() {
     let kind = FeatureKind::Import {
         file: "tri.FCStd".into(),
         step: "".into(),
-        components: Vec::new(),
+        components: std::sync::Arc::default(),
         skip: Vec::new(),
         records: Some(shared.clone()),
         body_index: None,
@@ -8449,7 +8456,7 @@ fn shared_records_in_feature_import_wire_format_digest_and_ptr_eq() {
         FeatureKind::Import {
             file: "nan.FCStd".into(),
             step: "".into(),
-            components: Vec::new(),
+            components: std::sync::Arc::default(),
             skip: Vec::new(),
             records: Some(SharedRecords::new(nan_raw.clone())),
             body_index: None,
@@ -8464,6 +8471,90 @@ fn shared_records_in_feature_import_wire_format_digest_and_ptr_eq() {
         *records = Some(SharedRecords::new(nan_raw));
     }
     assert_ne!(doc, separate, "distinct Arcs fall back to value comparison where NaN != NaN");
+}
+
+#[test]
+fn import_components_arc_roundtrips_json_and_shares_on_clone() {
+    use std::sync::Arc;
+
+    let mut metadata = solidcraft_kernel::StepMetadata {
+        part_number: "PN-100".into(),
+        description: "Bracket assembly".into(),
+        revision: "B".into(),
+        material: "Steel".into(),
+        finish: "Anodised".into(),
+        properties: Default::default(),
+    };
+    metadata.properties.insert("drawing_number".into(), "DWG-42".into());
+
+    let child = solidcraft_kernel::StepNode {
+        name: "Pin".into(),
+        occurrence: Some("P1".into()),
+        transform: IDENTITY,
+        metadata: Default::default(),
+        bodies: vec![1],
+        items: vec![200],
+        left_out: vec![solidcraft_kernel::LeftOut { at: 1, item: 201 }],
+        children: Vec::new(),
+    };
+    let raw_nodes = vec![solidcraft_kernel::StepNode {
+        name: "Assembly".into(),
+        occurrence: None,
+        transform: IDENTITY,
+        metadata,
+        bodies: vec![0],
+        items: vec![100],
+        left_out: Vec::new(),
+        children: vec![child],
+    }];
+
+    let shared: Arc<[solidcraft_kernel::StepNode]> = Arc::from(raw_nodes.as_slice());
+    let kind = FeatureKind::Import {
+        file: "assembly.step".into(),
+        step: Arc::from(""),
+        components: shared.clone(),
+        skip: Vec::new(),
+        records: None,
+        body_index: None,
+    };
+
+    // Wire format is identical to a plain `Vec<StepNode>` JSON array.
+    let encoded = serde_json::to_value(&kind).unwrap();
+    assert_eq!(encoded["components"], serde_json::to_value(&raw_nodes).unwrap());
+    let decoded: FeatureKind = serde_json::from_value(encoded).unwrap();
+    assert_eq!(decoded, kind);
+
+    // Empty `components` is omitted on serialization and defaults to empty on deserialization.
+    let empty_kind = FeatureKind::Import {
+        file: "empty.step".into(),
+        step: Arc::from(""),
+        components: Arc::default(),
+        skip: Vec::new(),
+        records: None,
+        body_index: None,
+    };
+    let empty_encoded = serde_json::to_value(&empty_kind).unwrap();
+    assert!(empty_encoded.get("components").is_none());
+    let empty_decoded: FeatureKind = serde_json::from_value(empty_encoded).unwrap();
+    assert_eq!(empty_decoded, empty_kind);
+
+    // Cloning the feature and the whole document shares the same `Arc<[StepNode]>` pointer.
+    let cloned_kind = kind.clone();
+    match &cloned_kind {
+        FeatureKind::Import { components, .. } => assert!(Arc::ptr_eq(components, &shared)),
+        _ => panic!("expected Import"),
+    }
+    let mut doc = Document::new("shared step nodes");
+    doc.add_feature(kind, Some("Assembly")).unwrap();
+    let cloned_doc = doc.clone();
+    match &cloned_doc.features[0].kind {
+        FeatureKind::Import { components, .. } => assert!(Arc::ptr_eq(components, &shared)),
+        _ => panic!("expected Import"),
+    }
+
+    // Full document JSON round-trip (including `format_stream::ImportWire`) preserves the tree.
+    let reopened = Document::from_json(&doc.to_json()).unwrap();
+    assert_eq!(reopened.features[0].kind, doc.features[0].kind);
 }
 
 /// [`Document::painted`] and [`Document::painted_for_link`] resolve body colours, opacities,

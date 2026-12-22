@@ -193,7 +193,9 @@ fn linked_cosmetic_threads_keep_their_bodies_placements_and_saved_records() {
     }
     if let solidcraft_doc::FeatureKind::Import { components, .. } = &mut f.kind {
         assert!(!components.is_empty());
-        reverse_indices(components);
+        let mut updated = components.to_vec();
+        reverse_indices(&mut updated);
+        *components = std::sync::Arc::from(updated);
     }
     check(&Session::new(renumbered));
     run(&mut reopened, "component.break_link", json!({"component": component}));

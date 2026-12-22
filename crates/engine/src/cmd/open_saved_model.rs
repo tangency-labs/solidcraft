@@ -728,7 +728,7 @@ fn keep_body(doc: &mut Document, opened: &Document, body: &ModelBody, removed: &
     }
     let base_name = free(&next, format!("{} Saved Model", body.name));
     let base = next.add_feature(
-        FeatureKind::Import { file: body.name.clone(), step, components: Vec::new(), skip: Vec::new(), records, body_index: None },
+        FeatureKind::Import { file: body.name.clone(), step, components: std::sync::Arc::default(), skip: Vec::new(), records, body_index: None },
         Some(&base_name),
     )?;
     added.push(base);
@@ -1189,7 +1189,9 @@ mod tests {
             }
         }
         if let FeatureKind::Import { components, .. } = &mut f.kind {
-            renumber(components);
+            let mut updated = components.to_vec();
+            renumber(&mut updated);
+            *components = Arc::from(updated);
         }
         let first = Session::opened(older.clone(), None);
         let mut shown = Session::with_model(Arc::new(older), solidcraft_doc::Visibility::default(), s.model.clone());

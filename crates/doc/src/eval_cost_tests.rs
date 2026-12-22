@@ -875,8 +875,14 @@ fn placed_imports(parts: usize) -> Document {
         let comp = doc.add_component(Some(&format!("Part {i}")), 0).unwrap();
         let o = doc.occurrences.iter_mut().find(|o| o.component == comp).unwrap();
         o.transform = rigid(Vec3::new(0.0, 0.0, 5.0 * i as f64), Vec3::ZERO, Vec3::Z, 0.05 * i as f64);
-        let kind =
-            FeatureKind::Import { file: format!("part{i}.step"), step, components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
+        let kind = FeatureKind::Import {
+            file: format!("part{i}.step"),
+            step,
+            components: Arc::default(),
+            skip: Vec::new(),
+            records: None,
+            body_index: None,
+        };
         let id = doc.add_feature(kind, Some(&format!("Part {i}"))).unwrap();
         doc.feature_mut(id).unwrap().component = comp;
     }
@@ -1318,7 +1324,7 @@ fn deleting_an_imported_component_reuses_only_matching_pinned_slots() {
     let mut doc = placed_imports(1);
     let f = &mut doc.features[0];
     let FeatureKind::Import { step, components, .. } = &mut f.kind else { panic!("expected the two-box STEP import") };
-    *components = kernel::step_import_shared(step).unwrap().tree.clone();
+    *components = Arc::from(kernel::step_import_shared(step).unwrap().tree.as_slice());
     f.body_names = vec![String::new(), "small".into()];
     let mut model = Model::new();
     model.evaluate(&doc);
@@ -1386,7 +1392,7 @@ fn deleting_a_part_keeps_an_import_whose_last_bodies_are_skipped_repeats() {
     let screw = kernel::box_solid(Vec3::new(20.0, 0.0, 0.0), Vec3::new(23.0, 3.0, 8.0)).unwrap();
     let again = kernel::box_solid(Vec3::new(30.0, 0.0, 0.0), Vec3::new(33.0, 3.0, 8.0)).unwrap();
     let step: Arc<str> = kernel::step_export(&[&plate, &screw, &again], "test").unwrap().into();
-    let components = kernel::step_import_shared(&step).unwrap().tree.clone();
+    let components: Arc<[kernel::StepNode]> = Arc::from(kernel::step_import_shared(&step).unwrap().tree.as_slice());
     let mut doc = Document::new("skipped repeats");
     let kind = FeatureKind::Import { file: "station.step".into(), step, components, skip: vec![2], records: None, body_index: None };
     let id = doc.add_feature(kind, Some("Station")).unwrap();
@@ -1926,7 +1932,7 @@ fn an_import_after_a_moved_sketch_is_not_read_again() {
     let part = kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
     let step: Arc<str> = kernel::step_export(&[&part], "test").unwrap().into();
     doc.add_feature(
-        FeatureKind::Import { file: "part.step".into(), step, components: Vec::new(), skip: Vec::new(), records: None, body_index: None },
+        FeatureKind::Import { file: "part.step".into(), step, components: Arc::default(), skip: Vec::new(), records: None, body_index: None },
         None,
     )
     .unwrap();
@@ -1947,8 +1953,14 @@ fn add_imported_part(doc: &mut Document, part_name: &str, body_name: &str, origi
     let solid = kernel::box_solid(Vec3::new(origin_x, 0.0, 0.0), Vec3::new(origin_x + size, size, size)).unwrap();
     let step: Arc<str> = kernel::step_export(&[&solid], part_name).unwrap().into();
     let comp = doc.add_component(Some(part_name), 0).unwrap();
-    let kind =
-        FeatureKind::Import { file: format!("{part_name}.step"), step, components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
+    let kind = FeatureKind::Import {
+        file: format!("{part_name}.step"),
+        step,
+        components: Arc::default(),
+        skip: Vec::new(),
+        records: None,
+        body_index: None,
+    };
     let id = doc.add_feature(kind, Some(part_name)).unwrap();
     let f = doc.feature_mut(id).unwrap();
     f.component = comp;
@@ -2266,7 +2278,7 @@ fn deleting_a_part_keeps_later_imports_numbered_after_its_name() {
         let solids: Vec<_> = parts.iter().map(|(lo, hi)| kernel::box_solid(*lo, *hi).unwrap()).collect();
         let step: Arc<str> = kernel::step_export(&solids.iter().collect::<Vec<_>>(), name).unwrap().into();
         let comp = doc.add_component(Some(name), 0).unwrap();
-        let kind = FeatureKind::Import { file: format!("{name}.step"), step, components: Vec::new(), skip, records: None, body_index: None };
+        let kind = FeatureKind::Import { file: format!("{name}.step"), step, components: Arc::default(), skip, records: None, body_index: None };
         let id = doc.add_feature(kind, Some(name)).unwrap();
         let f = doc.feature_mut(id).unwrap();
         f.component = comp;
@@ -16761,7 +16773,7 @@ fn ok_refuses_its_previews_round_with_the_words_building_it_gives() {
     }
     let mut imported = Document::new("refused round");
     let step: Arc<str> = std::fs::read_to_string(kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH).unwrap().into();
-    let kind = FeatureKind::Import { file: "block.step".into(), step, components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
+    let kind = FeatureKind::Import { file: "block.step".into(), step, components: Arc::default(), skip: Vec::new(), records: None, body_index: None };
     let block = imported.add_feature(kind, Some("Block")).unwrap();
     imported.feature_mut(block).unwrap().body_names = vec!["Block".into()];
     let (rounded, round) =
@@ -16824,7 +16836,7 @@ END-ISO-10303-21;\n";
         let invalid_kind = FeatureKind::Import {
             file: "invalid.step".into(),
             step: Arc::from(INVALID_STEP),
-            components: Vec::new(),
+            components: Arc::default(),
             skip: Vec::new(),
             records: None,
             body_index: None,
@@ -16864,7 +16876,7 @@ END-ISO-10303-21;\n";
         let empty_kind = FeatureKind::Import {
             file: "empty.step".into(),
             step: Arc::from(EMPTY_STEP),
-            components: Vec::new(),
+            components: Arc::default(),
             skip: Vec::new(),
             records: None,
             body_index: None,

@@ -122,7 +122,14 @@ pub(crate) fn flattened(s: &Session, opts: &FlattenOptions) -> Result<Flattened>
                 Base {
                     name: b.name.clone(),
                     component,
-                    kind: FeatureKind::Import { file: b.name.clone(), step, components: Vec::new(), skip: Vec::new(), records, body_index: None },
+                    kind: FeatureKind::Import {
+                        file: b.name.clone(),
+                        step,
+                        components: std::sync::Arc::default(),
+                        skip: Vec::new(),
+                        records,
+                        body_index: None,
+                    },
                     faces,
                 }
             }

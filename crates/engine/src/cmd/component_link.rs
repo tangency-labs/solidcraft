@@ -14269,7 +14269,7 @@ mod tests {
         let step_kind = FeatureKind::Import {
             file: "part.step".into(),
             step: "ISO-10303-21;\nEND-ISO-10303-21;".into(),
-            components: Vec::new(),
+            components: std::sync::Arc::default(),
             skip: Vec::new(),
             records: None,
             body_index: None,
@@ -14577,7 +14577,7 @@ mod tests {
                 FeatureKind::Import {
                     file: format!("{name}.step"),
                     step: step_payload.clone().into(),
-                    components: Vec::new(),
+                    components: std::sync::Arc::default(),
                     skip: Vec::new(),
                     records: None,
                     body_index: None,
@@ -14692,7 +14692,7 @@ mod tests {
         let kind = FeatureKind::Import {
             file: "mesh_part.sc".into(),
             step: "".into(),
-            components: Vec::new(),
+            components: std::sync::Arc::default(),
             skip: Vec::new(),
             records: None,
             body_index: None,

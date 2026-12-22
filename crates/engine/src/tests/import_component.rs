@@ -817,7 +817,9 @@ fn a_flattened_step_assembly_is_one_component_of_bodies_where_the_file_places_th
         }
     }
     if let solidcraft_doc::FeatureKind::Import { components, skip, .. } = &mut f.kind {
-        renumber(components, gone);
+        let mut updated = components.to_vec();
+        renumber(&mut updated, gone);
+        *components = std::sync::Arc::from(updated);
         assert!(skip.is_empty(), "a flat import skips nothing: {skip:?}");
     }
     let older = Session::opened(older, None);
@@ -3069,12 +3071,14 @@ fn old_design_cut_at_ten_thousand_step_bodies_keeps_cut_warning_on_open_and_resa
     let f = old_doc.feature_mut(feat_id).unwrap();
     f.body_names.truncate(10_000);
     if let solidcraft_doc::FeatureKind::Import { components, skip, .. } = &mut f.kind {
-        if let Some(root) = components.first_mut() {
+        let mut updated = components.to_vec();
+        if let Some(root) = updated.first_mut() {
             for child in root.children.iter_mut().skip(10_000) {
                 child.bodies.clear();
                 child.items.clear();
             }
         }
+        *components = std::sync::Arc::from(updated);
         skip.retain(|&idx| idx < 10_000);
     }
     let old_path = dir.path().join("cut-at-10000.sc");

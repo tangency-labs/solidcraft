@@ -799,7 +799,7 @@ mod tests {
             let kind = FeatureKind::Import {
                 file: format!("imp_{k}.step"),
                 step,
-                components: Vec::new(),
+                components: Arc::default(),
                 skip: Vec::new(),
                 records: None,
                 body_index: None,
@@ -837,7 +837,7 @@ mod tests {
             let kind = FeatureKind::Import {
                 file: format!("rec_{k}.cadir"),
                 step: Arc::from(""),
-                components: Vec::new(),
+                components: Arc::default(),
                 skip: Vec::new(),
                 records: Some(rec),
                 body_index: None,
@@ -969,7 +969,7 @@ mod tests {
                     FeatureKind::Import {
                         file: format!("p{k}.step"),
                         step,
-                        components: Vec::new(),
+                        components: Arc::default(),
                         skip: Vec::new(),
                         records: None,
                         body_index: None,

@@ -1406,7 +1406,7 @@ mod tests {
             solidcraft_doc::FeatureKind::Import {
                 file: "noisy.step".into(),
                 step: crate::design::tests::noise(2_600_000).into(),
-                components: Vec::new(),
+                components: std::sync::Arc::default(),
                 skip: Vec::new(),
                 records: None,
                 body_index: None,

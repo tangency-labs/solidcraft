@@ -4618,9 +4618,10 @@ pub enum FeatureKind {
         /// The STEP (ISO 10303-21) text, shared by every copy of the design (undo states,
         /// previews, scratch sessions): a large file is held once, not once per edit.
         step: std::sync::Arc<str>,
-        /// The file's product/assembly tree, kept for components.
-        #[serde(default, skip_serializing_if = "Vec::is_empty")]
-        components: Vec<solidcraft_kernel::StepNode>,
+        /// The file's product/assembly tree, kept for components, shared across clones like
+        /// `step`.
+        #[serde(default, skip_serializing_if = "<[solidcraft_kernel::StepNode]>::is_empty")]
+        components: std::sync::Arc<[solidcraft_kernel::StepNode]>,
         /// The file's bodies (by index) this feature does not build: later instances of a part
         /// the file places more than once, shown by the other occurrences of that part's
         /// component (#1386). Empty in designs from before format 22: every body is built.

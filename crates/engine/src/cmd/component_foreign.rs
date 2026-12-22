@@ -75,7 +75,7 @@ pub(super) fn paste_from_design(s: &mut Session, p: &Value) -> Result<Value> {
     let kind = FeatureKind::Import {
         file: format!("{} (pasted)", copy.design),
         step: step.into(),
-        components: Vec::new(),
+        components: std::sync::Arc::default(),
         skip: Vec::new(),
         records: None,
         body_index: None,

@@ -4000,7 +4000,7 @@ pub(crate) fn deserialize_features<'de, D: Deserializer<'de>>(deserializer: D) -
         file: String,
         step: std::sync::Arc<str>,
         #[serde(default)]
-        components: Vec<solidcraft_kernel::StepNode>,
+        components: std::sync::Arc<[solidcraft_kernel::StepNode]>,
         #[serde(default)]
         skip: Vec<u64>,
         #[serde(default)]

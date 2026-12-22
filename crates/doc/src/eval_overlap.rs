@@ -862,8 +862,14 @@ mod tests {
     fn refused_join() -> crate::Document {
         let mut doc = crate::Document::new("refused join");
         let step: Arc<str> = std::fs::read_to_string(solidcraft_kernel::STEP_BLOCK_EDGE_OFF_ITS_FACE_PATH).unwrap().into();
-        let kind =
-            crate::FeatureKind::Import { file: "block.step".into(), step, components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
+        let kind = crate::FeatureKind::Import {
+            file: "block.step".into(),
+            step,
+            components: Arc::default(),
+            skip: Vec::new(),
+            records: None,
+            body_index: None,
+        };
         doc.add_feature(kind, Some("Block")).unwrap();
         doc
     }

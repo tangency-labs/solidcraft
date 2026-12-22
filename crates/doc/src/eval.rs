@@ -5680,7 +5680,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *profile_frame == b.profile_frame
         && *plate_face_history == b.plate_face_history
         && file == file_b
-        && components == components_b
+        && (Arc::ptr_eq(components, components_b) || components == components_b)
         && skip == skip_b
         && body_index == body_index_b
 }
@@ -39708,7 +39708,7 @@ mod world_placement_cache_tests {
                 FeatureKind::Import {
                     file: "x.step".into(),
                     step: "".into(),
-                    components: Vec::new(),
+                    components: Arc::default(),
                     skip: vec![0],
                     records: None,
                     body_index: None,
@@ -39720,8 +39720,14 @@ mod world_placement_cache_tests {
         let mut state = ModelState::default();
         state.bodies.push(ModelBody::new("B (2)".into(), kernel::box_solid(Vec3::ZERO, Vec3::new(1., 1., 1.)).unwrap(), id));
         assert_eq!(asked_names(&doc, &state).next().unwrap().1, Some("B"));
-        doc.feature_mut(id).unwrap().kind =
-            FeatureKind::Import { file: "x.step".into(), step: "".into(), components: Vec::new(), skip: Vec::new(), records: None, body_index: None };
+        doc.feature_mut(id).unwrap().kind = FeatureKind::Import {
+            file: "x.step".into(),
+            step: "".into(),
+            components: Arc::default(),
+            skip: Vec::new(),
+            records: None,
+            body_index: None,
+        };
         assert_eq!(asked_names(&doc, &state).next().unwrap().1, Some("A"));
     }
 

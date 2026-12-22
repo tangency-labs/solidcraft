@@ -3235,7 +3235,7 @@ mod tests {
             FeatureKind::Import {
                 file: "reuse.step".into(),
                 step: step.clone().into(),
-                components: Vec::new(),
+                components: std::sync::Arc::default(),
                 skip: Vec::new(),
                 records: None,
                 body_index: None,
@@ -3255,7 +3255,7 @@ mod tests {
                 FeatureKind::Import {
                     file: "reuse.step".into(),
                     step: format!("{step}/* edited */\n").into(),
-                    components: Vec::new(),
+                    components: std::sync::Arc::default(),
                     skip: Vec::new(),
                     records: None,
                     body_index: None,
@@ -3360,7 +3360,7 @@ mod tests {
             FeatureKind::Import {
                 file: "huge.step".into(),
                 step: step.into(),
-                components: Vec::new(),
+                components: std::sync::Arc::default(),
                 skip: Vec::new(),
                 records: None,
                 body_index: None,
@@ -3424,7 +3424,7 @@ mod tests {
             FeatureKind::Import {
                 file: "large.step".into(),
                 step: step.clone().into(),
-                components: Vec::new(),
+                components: std::sync::Arc::default(),
                 skip: Vec::new(),
                 records: None,
                 body_index: None,
@@ -3965,7 +3965,7 @@ mod tests {
             FeatureKind::Import {
                 file: "large.step".into(),
                 step: step.clone().into(),
-                components: Vec::new(),
+                components: std::sync::Arc::default(),
                 skip: Vec::new(),
                 records: None,
                 body_index: None,
@@ -4091,7 +4091,7 @@ mod tests {
         let kind = FeatureKind::Import {
             file: "block.FCStd".into(),
             step: "".into(),
-            components: Vec::new(),
+            components: std::sync::Arc::default(),
             skip: Vec::new(),
             records: Some(records.clone().into()),
             body_index: None,
@@ -4138,7 +4138,7 @@ mod tests {
             FeatureKind::Import {
                 file: "named.step".into(),
                 step: step.into(),
-                components: Vec::new(),
+                components: std::sync::Arc::default(),
                 skip: Vec::new(),
                 records: None,
                 body_index: None,
@@ -4252,7 +4252,7 @@ mod tests {
                 FeatureKind::Import {
                     file: format!("{pad}.step"),
                     step: pad.repeat(2 << 20).into(),
-                    components: Vec::new(),
+                    components: std::sync::Arc::default(),
                     skip: Vec::new(),
                     records: None,
                     body_index: None,
@@ -5552,7 +5552,7 @@ mod tests {
                 FeatureKind::Import {
                     file: "example.step".into(),
                     step: "ISO-10303-21;\nEND-ISO-10303-21;".into(),
-                    components: Vec::new(),
+                    components: std::sync::Arc::default(),
                     skip: Vec::new(),
                     records: None,
                     body_index: None,
@@ -5730,7 +5730,7 @@ mod tests {
         let kind = FeatureKind::Import {
             file: "block.FCStd".into(),
             step: "".into(),
-            components: Vec::new(),
+            components: std::sync::Arc::default(),
             skip: Vec::new(),
             records: Some(records.into()),
             body_index: None,
@@ -5855,7 +5855,7 @@ mod tests {
         FeatureKind::Import {
             file: "many.FCStd".into(),
             step: "".into(),
-            components: Vec::new(),
+            components: std::sync::Arc::default(),
             skip: Vec::new(),
             records: Some(records.clone().into()),
             body_index: None,
@@ -7237,7 +7237,7 @@ mod tests {
             FeatureKind::Import {
                 file: "bomb.step".into(),
                 step: step.into(),
-                components: Vec::new(),
+                components: std::sync::Arc::default(),
                 skip: Vec::new(),
                 records: None,
                 body_index: None,
@@ -7688,7 +7688,7 @@ mod tests {
             FeatureKind::Import {
                 file: "generated.step".into(),
                 step: step.into(),
-                components: Vec::new(),
+                components: std::sync::Arc::default(),
                 skip: Vec::new(),
                 records: None,
                 body_index: None,
@@ -7853,7 +7853,7 @@ mod tests {
             let kind = FeatureKind::Import {
                 file: "large.step".into(),
                 step: step.to_owned().into(),
-                components: Vec::new(),
+                components: std::sync::Arc::default(),
                 skip: Vec::new(),
                 records: None,
                 body_index: None,
@@ -7909,7 +7909,7 @@ mod tests {
             let kind = FeatureKind::Import {
                 file: "kept.step".into(),
                 step: step.into(),
-                components: Vec::new(),
+                components: std::sync::Arc::default(),
                 skip: Vec::new(),
                 records: None,
                 body_index: None,

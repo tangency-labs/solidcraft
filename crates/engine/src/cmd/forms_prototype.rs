@@ -6983,7 +6983,7 @@ mod tests {
                 crate::doc::FeatureKind::Import {
                     file: "original-cubic-support.step".into(),
                     step: step.into(),
-                    components: vec![],
+                    components: std::sync::Arc::default(),
                     skip: vec![],
                     records: None,
                     body_index: None,

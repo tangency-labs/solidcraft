@@ -1551,7 +1551,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
                 };
                 a == b
                     && Arc::ptr_eq(step, other)
-                    && components == other_components
+                    && (Arc::ptr_eq(components, other_components) || components == other_components)
                     && skip == other_skip
                     && body_index == other_index
                     && same_records

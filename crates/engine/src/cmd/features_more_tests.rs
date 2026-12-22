@@ -6154,7 +6154,9 @@ fn an_import_saved_by_an_older_step_reader_opens_with_its_bodies_in_place() {
         }
     }
     if let FeatureKind::Import { components, skip, .. } = &mut f.kind {
-        renumber(components);
+        let mut updated = components.to_vec();
+        renumber(&mut updated);
+        *components = std::sync::Arc::from(updated);
         assert!(skip.is_empty(), "no part is placed twice: {skip:?}");
     }
 
@@ -6221,7 +6223,9 @@ fn a_solid_left_out_on_opening_keeps_its_name_and_gives_it_to_no_other_body() {
         if let FeatureKind::Import { step, components, .. } = &mut f.kind {
             assert!(components.iter().all(|n| n.items.len() == n.bodies.len()), "the insert stores each body's item: {components:?}");
             if saved_before_items {
-                strip_items(components);
+                let mut updated = components.to_vec();
+                strip_items(&mut updated);
+                *components = std::sync::Arc::from(updated);
             }
             *step = broken.as_str().into();
         }
