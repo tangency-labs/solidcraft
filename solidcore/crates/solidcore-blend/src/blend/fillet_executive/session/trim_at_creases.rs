@@ -2889,6 +2889,13 @@ impl FilletSession<'_> {
                 .0;
             }
             self.copy_divided_blend_face_mark(&sheet, s, &new_faces)?;
+            // #36093 review: the rounds beside a cap or corner face, for an overflow refusal of
+            // its pieces, read before any piece is deleted below: the first piece is `s` itself
+            let beside = if round_of.contains_key(&s) {
+                Vec::new()
+            } else {
+                rounds_beside(&sheet, s, &round_of, &piece_round)?
+            };
             // keep the pieces inside the target
             let mut all = vec![s];
             all.extend(new_faces);
@@ -2939,7 +2946,7 @@ impl FilletSession<'_> {
                     // otherwise the refusal stays as it was
                     let rounds = match round_of.get(&s) {
                         Some(&i) => vec![i],
-                        None => rounds_beside(&sheet, s, &round_of, &piece_round)?,
+                        None => beside.clone(),
                     };
                     let mut fits = Vec::new();
                     for &i in &rounds {
