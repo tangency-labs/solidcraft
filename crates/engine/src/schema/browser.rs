@@ -1919,7 +1919,7 @@ pub struct ViewEntryFrame {
 /// What `view.list` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ViewListResult {
-    /// The design's named views, in the order they were made.
+    /// The design's named views, in the order of their last save.
     #[schemars(with = "Vec<ViewEntry>")]
     pub views: Vec<solidcraft_doc::NamedView>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.

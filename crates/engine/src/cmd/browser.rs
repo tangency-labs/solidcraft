@@ -2786,7 +2786,7 @@ pub(crate) fn frame_camera_form(c: &Value) -> std::result::Result<(solidcraft_vi
     solidcraft_viewport::stated_frame(c)?;
     let cam: solidcraft_viewport::Camera = serde_json::from_value(c.clone()).map_err(|e| format!("bad camera: {e}"))?;
     if !cam.is_valid() {
-        return Err("the camera must be finite with a positive distance".into());
+        return Err(camera_problem(&cam).into());
     }
     Ok((cam, has_frame(c)))
 }
@@ -2826,9 +2826,19 @@ pub(crate) fn applied_camera_form(c: &Value) -> std::result::Result<solidcraft_v
     }
     let cam = solidcraft_viewport::Camera { roll: roll.clamp(-std::f64::consts::PI, std::f64::consts::PI), ..camera_of(&v) };
     if !usable_camera(&cam) {
-        return Err("the camera must be finite with a positive distance".into());
+        return Err(camera_problem(&cam).into());
     }
     Ok(cam)
+}
+
+/// Why a camera that is not [`usable_camera`] is refused: its field of view when the camera would be
+/// usable at 0 (orthographic), else the numbers or the distance.
+pub(crate) fn camera_problem(cam: &solidcraft_viewport::Camera) -> &'static str {
+    if (solidcraft_viewport::Camera { fov: 0.0, ..*cam }).is_valid() {
+        "camera `fov` must be a number from 0 up to, but not including, π radians (0 is orthographic)"
+    } else {
+        "the camera must be finite with a positive distance"
+    }
 }
 
 /// A camera the viewport can be put at: finite, with a positive distance and a field of view of
@@ -3021,7 +3031,7 @@ fn view_apply(s: &mut Session, p: &Value) -> Result<Value> {
         },
     };
     if !usable_camera(&cam) {
-        return Err(bad(cmd, "the camera must be finite with a positive distance"));
+        return Err(bad(cmd, camera_problem(&cam)));
     }
     s.camera = Some(cam);
     reply(cmd, CameraReply { camera: cam, param_warnings: Vec::new() })
