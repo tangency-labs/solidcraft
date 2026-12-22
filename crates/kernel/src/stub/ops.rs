@@ -209,6 +209,14 @@ pub fn loft_to_point(_plane: &Plane, _lp: &Loop2, _apex: Vec3) -> Result<Body> {
     refused("loft to point")
 }
 
+/// A loft through two or more closed planar `sections` closing at `apex` past the last.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn loft_sections_to_point(_sections: &[(Plane, Loop2)], _joins: &[bool], _apex: Vec3, _rails: &[Vec<Vec3>], _fit: RailFit) -> Result<Body> {
+    refused("loft through sections to a point")
+}
+
 /// `loft_to_point` with a tangent tip: the solid closes in a dome instead of a point, its walls
 /// reaching the apex tangent to the plane through it parallel to `plane`.
 ///
@@ -376,6 +384,14 @@ pub fn swept_volume(_b: &Body, _motion: &solidcraft_kernel_api::sweep::SolidMoti
 /// Always, in the stub build.
 pub fn sweep(_plane: &Plane, _region: &Region2, _path: &[PathSeg]) -> Result<Body> {
     refused("sweep")
+}
+
+/// Everything a body passes through as it is carried along a path without turning.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn swept_volume_along(_b: &Body, _path: &[PathSeg]) -> Result<Body> {
+    refused("swept volume")
 }
 
 /// How a smooth sweep's ends finish, cad-geom's, as the solidcore build names it.
@@ -971,6 +987,14 @@ pub fn half_space(_body: &Body, _plane: &Plane, _positive: bool) -> Result<(Opti
     refused("half space")
 }
 
+/// [`half_space`] without returning the auxiliary half-space box.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn half_space_part(_body: &Body, _plane: &Plane, _positive: bool) -> Result<Option<Body>> {
+    refused("half space")
+}
+
 /// [`half_space`] with a box sized from the body alone, so where the plane's origin sits does not
 /// matter (revolve to a plane cuts with it).
 ///
@@ -1091,6 +1115,16 @@ pub fn project_onto_face(
     _direction: Vec3,
 ) -> Result<Vec<(solidcraft_kernel_api::record::brep::Curve, [f64; 2])>> {
     refused("project onto face")
+}
+
+/// The parameters inside `interval` where the record curve `curve` (a curve
+/// [`project_onto_face`] made), seen along `direction`, turns back on itself: where it crosses
+/// the outline of the face it lies on, seen that way.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn projection_folds(_curve: &solidcraft_kernel_api::record::brep::Curve, _interval: [f64; 2], _direction: Vec3) -> Result<Vec<f64>> {
+    refused("projection folds")
 }
 
 /// A tool grown for a cut's clearance: the faces of the closed solid `b` (every face, or the
@@ -1654,9 +1688,10 @@ pub fn loft_regions_shaped(_sections: &[(Plane, Region2)], _joins: &[bool], _sha
 }
 
 /// `loft_with_rails_joined` with its shape control (#16528): `shape`'s connectors pair across
-/// the sections, and its ends leave as it says (refused with rails). With one or two rails, each
-/// rail's point on a section pairs with its point on the next: the rails turn the pairing of
-/// smooth sections without cutting any.
+/// the sections, and its ends leave as it says (an end angle or strength refused with rails;
+/// ends above g0 taken along one or two rails, #7830). With one or two rails, each rail's point
+/// on a section pairs with its point on the next: the rails turn the pairing of smooth sections
+/// without cutting any.
 ///
 /// # Errors
 /// Always, in the stub build.

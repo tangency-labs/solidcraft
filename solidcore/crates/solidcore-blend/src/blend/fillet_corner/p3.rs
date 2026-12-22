@@ -89,7 +89,8 @@ use crate::blend::blend_corner::{BlendCornerEvent, BlendEnd};
 use crate::blend::fillet_corner::p1;
 use crate::blend::fillet_corner::p2::find_concave_edgeuses;
 use crate::blend::fillet_corner::topology::{
-    corner_input, no_original_face, set_up, shape_not_built,
+    check_tangential_edgeuse_at_parameter, corner_input, is_tangent_seam_at_vertex,
+    no_original_face, set_up, shape_not_built,
 };
 use crate::blend::fillet_executive::p3::ErrorInfo;
 use crate::blend::fillet_geom::p1::{
@@ -307,6 +308,11 @@ pub struct FilletCorner {
     /// The fork's `m_pEndCap` (smlib 41a39ec, WR-697): an End at a smooth vertex's plane
     /// square to its edge there (`GetEndCapSurface`), set by its topology.
     pub end_cap: Option<Surface>,
+    /// Not upstream: the End of a chamfer that runs on past its edge's tangent end into the
+    /// earlier chamfer's face there
+    /// ([`crate::blend::fillet_corner::topology::nx1_end::RunsIntoEndFace`]), placed once
+    /// the rails' ends are.
+    pub runs_into_end_face: Option<crate::blend::fillet_corner::topology::nx1_end::RunsIntoEndFace>,
     /// Not upstream (#32020): where this End's blend ends on the blend of the End facing it
     /// ([`BlendEnd::Met`]): the rail's end and the end of the rib on the end face. The facing
     /// End's are the same two points ([`blends_meet`](crate::blend::blend_corner::end::blends_meet)).
@@ -354,6 +360,11 @@ pub struct FilletCorner {
     /// has no length. Each side may be one face or several the blends' faces run on into
     /// smoothly (a periodic face's seam, one surface split in pieces). Set at classification.
     pub(crate) pinch: bool,
+    /// Not upstream (#14073): the angle (degrees) within which this two-blend corner's
+    /// classification took a side edge's faces as tangent at the vertex (`classify`'s
+    /// `join_tol_deg`: their sections stand within the B-rep's intersection tolerance).
+    /// 0 where no two-blend classification ran: no side edge is tangent then.
+    pub(crate) join_tol_deg: f64,
 }
 
 /// Not upstream (#10876): an Nx1 End whose rib and cap span the end face and the wall across
@@ -723,6 +734,7 @@ impl FilletCorner {
             support_ball: None,
             tight_corner: None,
             end_cap: None,
+            runs_into_end_face: None,
             met_at: None,
             turned_back_arcs: [None, None],
             continued_foot: None,
@@ -733,6 +745,7 @@ impl FilletCorner {
             end_face: None,
             end_face_mitre: None,
             pinch: false,
+            join_tol_deg: 0.0,
         }
     }
 
@@ -1466,6 +1479,28 @@ impl FilletCorner {
                                     tan_tol_deg,
                                     join_deg,
                                 )?;
+                                // Not the fork's: two blends rolled over (the whole edge,
+                                // `session/tangent_rollover.rs`) onto the faces the other runs
+                                // on, so that once rolled both run on the same two faces and
+                                // continue each other at the vertex, are one round there: their
+                                // spines are the one curve where those faces' offsets meet, and
+                                // a section through the vertex is each one's ball. The edge
+                                // between their faces as given (a sliver beside the face
+                                // beyond, a quarter of a degree off it) no longer stands
+                                // between them: a Join, its section's end on the face both
+                                // roll on (`join::rolled_sides`).
+                                if !blend.is_join()
+                                    && rolled_onto_one_pair(
+                                        k,
+                                        b,
+                                        vertex,
+                                        solver_eus,
+                                        &solver_of,
+                                        tan_tol_deg,
+                                    )?
+                                {
+                                    blend.event = BlendCornerEvent::Join;
+                                }
                                 if can_join_at_cliff && !blend.is_join() {
                                     if let Some(event) = super::topology::join::tangent_cliff_join(
                                         k, b, vertex, solver_eus, &all_eus, join_deg,
@@ -1475,6 +1510,7 @@ impl FilletCorner {
                                 }
                                 let mut c = make(FilletCornerKind::NByTwo);
                                 c.blend = Some(blend);
+                                c.join_tol_deg = join_deg;
                                 Some(c)
                             }
                         }
@@ -2656,6 +2692,37 @@ impl FilletCorner {
                 .fillet_vertex_mut(adjust_vert)?
                 .set_status(FilStatus::Processed);
 
+            // Not upstream (#14073): where the side edge is a tangent seam (a drafted wall
+            // running on smoothly into its upright round), its faces tangent at the vertex
+            // within the angle the classification took a Join's side edges by, the larger
+            // round's rail crosses it onto a face that still touches the round there, so the
+            // round's cut by that face leaves the kept point as a tangent end
+            // (`docs/generic-blend.md` §3.1): the rib is built from it outward
+            // (`tangent_end_rib`), never intersected into the touch.
+            if let (Some(vertex), Some(&filleted), true) = (
+                self.vertex,
+                self.solver_eus.as_ref().and_then(|eus| eus.first()),
+                self.join_tol_deg > 0.0,
+            ) {
+                let tangent = is_tangent_seam_at_vertex(
+                    k,
+                    target,
+                    filleted,
+                    side_eu1,
+                    vertex,
+                    self.join_tol_deg,
+                )? && check_tangential_edgeuse_at_parameter(
+                    k,
+                    target,
+                    side_eu1,
+                    pseudo.fillet_vertex(adjust_vert)?.original_t_param(),
+                    self.join_tol_deg,
+                )?;
+                pseudo
+                    .fillet_vertex_mut(adjust_vert)?
+                    .set_tangent_end(tangent);
+            }
+
             let vert_on_side_edge = adjust_vert;
 
             // Create new fillet vertex on the 'side' face
@@ -3023,6 +3090,58 @@ pub fn face_closes_to_a_point(
             return Ok(false);
         }
     }
+}
+
+/// Whether the two blends of `solver_eus` at `vertex` continue each other (G1 within
+/// `ang_tol_deg`) and run, each rail read on the face it rolled onto where its solver rolled
+/// over (`FilletSolver::rolled_faces`), on the same two faces, one of them rolled. Other than
+/// two blended edge uses: `false`.
+///
+/// # Errors
+/// Those of the solver lookups, the rail and topology queries and the continuity test.
+fn rolled_onto_one_pair<'s>(
+    k: &Kernel,
+    b: &Brep,
+    vertex: VertexId,
+    solver_eus: &[EdgeuseId],
+    solver_of: &impl Fn(EdgeuseId) -> Result<&'s FilletSolver>,
+    ang_tol_deg: f64,
+) -> Result<bool> {
+    let &[eu_a, eu_b] = solver_eus else {
+        return Ok(false);
+    };
+    let mut pairs = [[None; 2]; 2];
+    let mut rolled = false;
+    for (pair, &eu) in pairs.iter_mut().zip([eu_a, eu_b].iter()) {
+        let solver = solver_of(eu)?;
+        // only the pieces of an edge split at a tangent seam meet so
+        // (`FilletSolver::seam_split`); every other corner is classified as before
+        if !solver.seam_split {
+            return Ok(false);
+        }
+        for (rail, slot) in pair.iter_mut().enumerate() {
+            let own = match solver.edgeuse(rail)? {
+                Some(rail_eu) => eu1::face(b, rail_eu)?,
+                None => None,
+            };
+            let onto = solver.rolled_faces.get(rail).copied().flatten();
+            if onto.is_some() && solver.rolled_edges.get(rail).is_some_and(Option::is_none) {
+                rolled = true;
+                *slot = onto;
+            } else {
+                *slot = own;
+            }
+        }
+        pair.sort();
+    }
+    let [first, second] = pairs;
+    if !rolled || first != second || first.iter().any(Option::is_none) {
+        return Ok(false);
+    }
+    let (Some(e1), Some(e2)) = (eu1::edge(b, eu_a)?, eu1::edge(b, eu_b)?) else {
+        return Ok(false);
+    };
+    test_g1_continuity(k, b, vertex, e1, e2, ang_tol_deg)
 }
 
 /// `sm_TestG1Continuity` (unit `blend.fillet_corner_p1`).

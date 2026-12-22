@@ -392,6 +392,20 @@ pub(super) fn measure_region(p: &Value, cmd: &str) -> Result<Option<(solidcraft_
     Ok(Some((bounds, inside)))
 }
 
+/// The feature that failed to build the body `name`, and its error: (feature name, error). The
+/// name may be the body's own or, for a component placed more than once, its name in a placement
+/// (`Box (Part:2)`), which the design gives it as it gives the bodies that are built (#30248).
+pub(super) fn unbuilt_body<'a>(s: &'a Session, name: &str) -> Option<(&'a str, &'a str)> {
+    let definitions = s.model.state();
+    let placements = s.doc.placements();
+    let names = |f: &solidcraft_doc::Feature| {
+        f.body_names.iter().any(|own| {
+            own == name || placements.iter().any(|(c, path, _)| *c == f.component && s.doc.world_body_name(&definitions, own, *c, path) == name)
+        })
+    };
+    s.doc.features.iter().filter(|f| !f.suppressed && names(f)).find_map(|f| Some((f.name.as_str(), s.model.result(f.id)?.error.as_deref()?)))
+}
+
 fn measure(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.measure";
     if let Some(items) = p.get("items") {
@@ -417,21 +431,10 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
     let mut selected: Vec<_> = st.bodies.iter().filter(|b| want.is_empty() || want.contains(&b.name)).collect();
     if !want.is_empty() && selected.len() != want.len() {
         // A body its feature failed to build is named by the feature's error, not as unknown
-        // (a Cable body at a pose its sweep failed at, #30248). The name asked for may be the
-        // body's own or, for a component placed more than once, its name in a placement
-        // (`Box (Part:2)`), which the design gives it as it gives the bodies that are built.
-        let placements = s.doc.placements();
-        let names = |f: &solidcraft_doc::Feature, name: &str| {
-            f.body_names.iter().any(|own| {
-                own == name || placements.iter().any(|(c, path, _)| *c == f.component && s.doc.world_body_name(&definitions, own, *c, path) == name)
-            })
-        };
+        // (a Cable body at a pose its sweep failed at, #30248).
         let missing = want.iter().filter(|name| !selected.iter().any(|b| &b.name == *name));
         let failed = missing.into_iter().find_map(|name| {
-            s.doc.features.iter().filter(|f| !f.suppressed && names(f, name)).find_map(|f| {
-                let error = s.model.result(f.id)?.error.as_ref()?;
-                Some(format!("body `{name}` is not built: feature `{}` failed: {error}", f.name))
-            })
+            unbuilt_body(s, name).map(|(feature, error)| format!("body `{name}` is not built: feature `{feature}` failed: {error}"))
         });
         return Err(bad(cmd, failed.unwrap_or_else(|| "unknown body name".into())));
     }
@@ -1342,6 +1345,7 @@ fn commands(s: &mut Session, _p: &Value) -> Result<Value> {
                     label: entry.name,
                     tab: String::new(),
                     panel: String::new(),
+                    ribbon: Vec::new(),
                     icon: "play".into(),
                     shortcut: None,
                     params: "approval, params: declared entry inputs (engine.describe)".into(),
