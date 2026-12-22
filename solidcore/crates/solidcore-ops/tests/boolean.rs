@@ -16394,7 +16394,11 @@ fn a_sphere_cut_by_a_cylinder_touching_its_pole_passes_the_check() {
 /// (h, R) of the XY plane (R = 9.237604307, h = 0.71453118, as the issue's sketch writes them)
 /// turned a whole turn about the X axis through `(origin, 0, 0)`. `corners` replaces the
 /// computed hexagon (the issue's sketch, its corners written to nine decimals).
-fn hex_prism_less_cone_ring(delta: f64, origin: f64, corners: Option<[[f64; 2]; 6]>) -> (Body, Body) {
+fn hex_prism_less_cone_ring(
+    delta: f64,
+    origin: f64,
+    corners: Option<[[f64; 2]; 6]>,
+) -> (Body, Body) {
     let (rim, h) = (9.237_604_307, 0.714_531_18);
     let c = 3f64.sqrt() / 2.0;
     let d = 8.0 - delta;
@@ -16413,7 +16417,15 @@ fn hex_prism_less_cone_ring(delta: f64, origin: f64, corners: Option<[[f64; 2]; 
             end: [0.0, p[(i + 1) % 6][0], p[(i + 1) % 6][1]],
         })
         .collect();
-    let prism = extrude(&hexagon, [1.0, 0.0, 0.0], 12.0, 0.0, DraftCorner::Curvature, true).unwrap();
+    let prism = extrude(
+        &hexagon,
+        [1.0, 0.0, 0.0],
+        12.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
     let triangle = [[0.0, 8.0], [0.0, rim], [h, rim]];
     let section: Vec<Curve> = (0..3)
         .map(|i| Curve::Line {
@@ -16490,22 +16502,29 @@ fn a_hex_prism_whose_flats_lie_a_hair_inside_a_cone_rings_rim_is_cut() {
         [4.618_802_153, -8.0],
         [-4.618_802_153, -8.0],
     ];
-    let mut cases: Vec<(f64, Option<[[f64; 2]; 6]>)> = [0.0, 1e-10, -1e-10, 2.4e-10, 5e-10, 1e-9, 1e-8]
-        .into_iter()
-        .map(|delta| (delta, None))
-        .collect();
+    let mut cases: Vec<(f64, Option<[[f64; 2]; 6]>)> =
+        [0.0, 1e-10, -1e-10, 2.4e-10, 5e-10, 1e-9, 1e-8]
+            .into_iter()
+            .map(|delta| (delta, None))
+            .collect();
     cases.push((2.386e-10, Some(sketch)));
     let mut failed = Vec::new();
     for (delta, corners) in cases {
         for origin in [0.0, 50.0, -50.0] {
-            let what = format!("delta {delta:e} origin {origin}{}", if corners.is_some() { " (sketch)" } else { "" });
+            let what = format!(
+                "delta {delta:e} origin {origin}{}",
+                if corners.is_some() { " (sketch)" } else { "" }
+            );
             let want = hex_prism_less_cone_ring_volume(delta, corners);
             let (prism, ring) = hex_prism_less_cone_ring(delta, origin, corners);
             match boolean(prism, ring, BooleanOp::Subtract) {
                 Ok(Some(cut)) => {
                     let report = cut.check(CheckLevel::All).unwrap();
                     let v = cut.volume(1e-12).unwrap();
-                    if !report.is_valid() || cut.solid_count().unwrap() != 1 || !((v - want).abs() <= 1e-6) {
+                    if !report.is_valid()
+                        || cut.solid_count().unwrap() != 1
+                        || !((v - want).abs() <= 1e-6)
+                    {
                         failed.push(format!("{what}: {v} vs {want}, {}", report.text));
                     }
                 }
