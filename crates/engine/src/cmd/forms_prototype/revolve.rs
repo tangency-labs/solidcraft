@@ -770,6 +770,30 @@ mod tests {
     }
 
     #[test]
+    fn form_revolve_refuses_a_profile_whose_curve_swings_across_the_axis_and_turns_it_further_out() {
+        // A rectangle 10 mm wide and 20 mm high with its corners rounded to 1 mm, its inner side
+        // 0.05 mm from the Z axis. Sixteen segments lie 3.6 mm apart along its outline, and the
+        // curve through them swings past them: beside the inner side it reaches across the axis,
+        // and the body would pass through the 0.1 mm hole it leaves round the axis.
+        let rounded = |s: &mut Session, inner: f64| {
+            let draw = [("sketch.rectangle.rounded", json!({"p0":[inner,0],"p1":[inner + 10.0,20],"radius":1}))];
+            sketched(s, "XZ", "Section", &draw)
+        };
+        let mut s = Session::default();
+        let sketch = rounded(&mut s, 0.05);
+        let error = s.execute("form.revolve", &json!({"sketch":sketch,"axis":"Z"})).unwrap_err().to_string();
+        assert!(error.contains("swings onto or across the axis") && error.contains("use more segments along the profile"), "{error}");
+        assert!(s.forms_prototype.is_none());
+        // The same outline from 2 to 12 mm from the axis turns into a closed ring.
+        let mut s = Session::default();
+        let sketch = rounded(&mut s, 2.0);
+        s.execute("form.revolve", &json!({"sketch":sketch,"axis":"Z"})).unwrap();
+        s.execute("form.prototype.commit", &json!({"name":"Ring","tolerance":0.01})).unwrap();
+        let m = measured(&mut s);
+        assert_eq!(m["bodies"][0]["closed"], true, "{m}");
+    }
+
+    #[test]
     fn form_revolve_refuses_what_is_no_axis_and_no_profile_beside_it() {
         let mut s = Session::default();
         let draw = [

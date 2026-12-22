@@ -412,6 +412,9 @@ pub enum Refused {
     /// The profile meets the axis elsewhere than at its ends or along one whole side of a closed
     /// profile.
     Touches,
+    /// The curve through the profile's stations reaches the axis, or crosses it, elsewhere than
+    /// at a pole: it swings past stations that lie close to the axis.
+    CurveMeetsAxis,
     /// The profile meets the axis at both ends and has fewer than three segments.
     TwoPoles,
     /// With closed ends on a partial turn: a side of the closed profile lies on the axis.
@@ -650,6 +653,9 @@ fn flat(
 
 /// Whether two parts of the chain `source`, flat about the unit `normal`, cross or touch: a
 /// `closed` chain has a side from its last point to its first, an open one ends there.
+/// Two neighbouring sides meet beyond their corner when the far end of one lies within
+/// [`JOIN_TOLERANCE`] of the other: the chain runs back along itself there, while a corner
+/// short of that, however tight, joins two sides that meet nowhere else.
 /// Two of its sides that are not neighbours cross or touch when they come within
 /// [`JOIN_TOLERANCE`] of each other. Where the sides are chords that lie up to `tolerance` from
 /// their curves, two curves that touch have chords up to twice that apart, wherever the samples
@@ -695,6 +701,26 @@ fn meets_itself(
     if !closed {
         // The side from the last corner back to the first is none of an open chain's.
         around.pop();
+    }
+    // Two neighbours meet at their corner; they meet beyond it only where one runs back along
+    // the other, so that the far end of one lies on the other. A closed chain of two corners
+    // is no profile at all and is left to what it lacks.
+    let corners_between = match (closed, around.len()) {
+        (true, 0..=2) => 0,
+        (true, sides) => sides,
+        (false, sides) => sides.saturating_sub(1),
+    };
+    let next = around.iter().cycle().skip(1);
+    if around
+        .iter()
+        .zip(next)
+        .take(corners_between)
+        .any(|(&(a, b), &(_, c))| {
+            crate::profile::segment_distance(c, c, a, b) <= JOIN_TOLERANCE
+                || crate::profile::segment_distance(a, a, b, c) <= JOIN_TOLERANCE
+        })
+    {
+        return Ok(true);
     }
     let mut sides: Vec<(usize, Vec2, Vec2)> = (0..count)
         .zip(&around)

@@ -605,10 +605,13 @@ of quads stop short of it, and a grid of quads closes the Form over it, of
 four quarters for a full turn and one for each started quarter of a part of a
 turn. The segments around the axis are then raised to a multiple of 8 for a
 full turn, and of two for each started quarter of a part of one. Where the profile
-leaves the axis at more than the corner angle from square to it, the pole is a
-sharp tip, as on a cone; otherwise the surface is round there, as on a ball.
-Beside a sharp tip the cage takes a few short rings of quads, which count
-toward its faces: they keep the surface within 0.005 mm of the cone. A tip so
+leaves the axis at more than half the corner angle from square to it, so that it
+turns into its mirror image across the axis by more than the corner angle, the
+pole is a sharp tip, as on a cone; otherwise the surface is round there, as on
+a ball. Beside a sharp tip the cage takes a few short rings of quads, which
+count toward its faces: they keep the surface close to the cone, by about
+0.005 mm at most on the cones this was measured on, which is no guarantee for
+every profile. A tip so
 blunt that it stays round can fail to finish; see the limits below. A
 closed profile may lie along the axis with one whole side, which is then left
 out: a half disc on its diameter turns into a ball. The lines with which an
@@ -640,15 +643,17 @@ Form may, as with many segments around a small angle close to the axis: take
 fewer segments around the axis or a larger angle. A profile
 that meets the axis at both ends takes at least 3 segments, a closed one at
 least 3, and a full turn at least 3 around the axis. Closed ends are refused
-for a profile that meets the axis; make a full turn, or clear **Close ends**.
+for a part of a turn of a closed profile that lies along the axis with one
+side; make a full turn, or clear **Close ends**. An open profile takes no
+closed ends, so the setting does not matter for it.
 The limits on the source and the cage's 1875 faces are Form Extrude's.
 Form Revolve does not refuse a round tip that Finish cannot build, as no simple
 rule tells it in advance: the CAD kernel's own check refused the round tip of
 a cone of 76 degrees half angle, at a corner angle of 30 with 8 segments along
 the profile, with 48 and with 64 segments around the axis, and passed it with
-56. A corner angle below the angle at which the profile leaves square to the
-axis makes the tip sharp, which finishes: for that cone, whose side leaves at
-14 degrees, 13 and 10 finished with 64 segments around.
+56. A corner angle below twice the angle at which the profile leaves square to
+the axis makes the tip sharp, which finishes: for that cone, whose side leaves
+at 14 degrees, below 28; 13 and 10 finished with 64 segments around.
 
 Form Loft starts a Form from 2 to 32 sections, each one closed loop of sketch
 curves or CAD edges in a plane of its own, and passes through them in their

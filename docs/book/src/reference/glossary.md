@@ -1087,7 +1087,8 @@ A point where the profile of a Form Revolve meets its axis.
 
 The rings of quads around the axis stop short of a pole, and a grid of quads closes the Form over
 it. The Form is round there, as on a ball, or has a sharp tip, as on a cone, when the profile
-leaves the axis at more than the corner angle from square to it.
+leaves the axis at more than half the corner angle from square to it: it then turns into its
+mirror image across the axis by more than the corner angle.
 
 - **In SolidCraft:** the ends of the profile of `form.revolve` that lie on the axis; `around` is
   raised to a multiple of 8 for a full turn with a pole.
