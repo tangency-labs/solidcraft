@@ -2156,3 +2156,39 @@ fn a_lofted_creased_bar_slid_is_its_envelope() {
         );
     }
 }
+
+/// A cylinder of radius 3 and length 8 lying across the z axis, its near end `from` it, turned
+/// about it. The rims of its ends run along the turn at their top and bottom, where the walls
+/// they sweep fold; those walls lie on spheres about the origin. The volumes are the integral
+/// over the height and the radius of the angle the turned cylinder covers there.
+#[test]
+fn a_cylinder_lying_across_the_axis_is_turned() {
+    let mut wrong = Vec::new();
+    for (from, turned, expected) in [
+        (10.0, 30.0, 590.995_923_6),
+        (10.0, 90.0, 1_313.562_233_9),
+        (10.0, 120.0, 1_674.845_389_1),
+        (30.0, 120.0, 3_683.618_993_2),
+        (10.0, 200.0, 2_638.267_136_2),
+    ] {
+        let tool = make_cylinder([0.0; 3], 3.0, 8.0).unwrap();
+        tool.transform(&affine::rotation([0.0; 3], [0.0, 1.0, 0.0], FRAC_PI_2).unwrap())
+            .unwrap();
+        tool.transform(&affine::translation([from, 0.0, 0.0]).unwrap())
+            .unwrap();
+        for up in [1.0, -1.0] {
+            let motion = Motion::Turn {
+                point: [0.0; 3],
+                axis: [0.0, 0.0, up],
+                angle: degrees(turned),
+            };
+            let made =
+                swept_volume(&tool, &motion).map(|b| (b.volume(1e-9).unwrap(), b.check_solid()));
+            println!("{from} {turned} {up}: {made:?}, expected {expected}");
+            if !matches!(&made, Ok((v, Ok(()))) if (v - expected).abs() < 1e-6) {
+                wrong.push((from, turned, up));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}

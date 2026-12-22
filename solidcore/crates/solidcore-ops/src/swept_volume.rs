@@ -74,7 +74,16 @@ pub fn swept_volume(body: &Body, motion: &Motion) -> Result<Body> {
     let (cut, traced) = cut_at_characteristics(body, &motion)?;
     // a face cut along a traced characteristic that the rest cannot build is refused by the
     // reason it has no closed form, as before it was traced
-    swept_from_cut(&cut, &motion).map_err(|e| match (e, traced) {
+    let made = match swept_from_cut(&cut, &motion, false) {
+        Err(e) if !stops(&e) => match swept_with_spheres(&cut, &motion) {
+            Ok(Some(made)) => Ok(made),
+            Err(stop) if stops(&stop) => Err(stop),
+            // the first refusal says why, as before
+            Ok(None) | Err(_) => Err(e),
+        },
+        made => made,
+    };
+    made.map_err(|e| match (e, traced) {
         // a cancel or a spent budget is the caller's to act on, never a geometric refusal
         (e @ (Error::Cancelled | Error::OutOfFuel { .. }), _) => e,
         (Error::Unsupported(why), _) if why.starts_with("swept volume") => Error::Unsupported(why),
@@ -83,8 +92,34 @@ pub fn swept_volume(body: &Body, motion: &Motion) -> Result<Body> {
     })
 }
 
-/// [`swept_volume`] of the body cut at its characteristics, under the checked `motion`.
-fn swept_from_cut(cut: &Body, motion: &Motion) -> Result<Body> {
+/// The sphere on which `edge` sweeps a wall that folds at an end ([`kernel::sphere_wall`]).
+fn sphere_of(edge: &Edge, motion: &Motion) -> Result<Option<kernel::SphereWall>> {
+    let circle = solidcore_convert::curve(&edge.curve).map_err(invalid)?;
+    let along =
+        solidcore_convert::curve(edge.nurbs.as_ref().unwrap_or(&edge.curve)).map_err(invalid)?;
+    kernel::sphere_wall(motion, &circle, &along, edge.interval).map_err(refused)
+}
+
+/// A cancel or a spent budget: the caller's to act on, never a geometric refusal.
+const fn stops(e: &Error) -> bool {
+    matches!(e, Error::Cancelled | Error::OutOfFuel { .. })
+}
+
+/// [`swept_from_cut`] with each wall that folds at an end on its sphere ([`sphere_of`]), for a
+/// body whose walls as they are did not make a solid; `None` where no wall has one.
+fn swept_with_spheres(cut: &Body, motion: &Motion) -> Result<Option<Body>> {
+    let (record, _) = cut.to_record()?;
+    for edge in &record.edges {
+        if sphere_of(edge, motion)?.is_some() {
+            return swept_from_cut(cut, motion, true).map(Some);
+        }
+    }
+    Ok(None)
+}
+
+/// [`swept_volume`] of the body cut at its characteristics, under the checked `motion`;
+/// `spheres` as [`assemble`]'s.
+fn swept_from_cut(cut: &Body, motion: &Motion, spheres: bool) -> Result<Body> {
     let sorted = sort(cut, motion)?;
     if !sorted.front.contains(&true) {
         return Err(Error::Exception);
@@ -92,7 +127,7 @@ fn swept_from_cut(cut: &Body, motion: &Motion) -> Result<Body> {
     if envelope_embeds(cut, &sorted, motion)? {
         // the envelope shell bounds the swept volume
         let kept: Vec<bool> = sorted.front.iter().map(|f| !f).collect();
-        return assemble(&sorted, motion, &kept, false, &sorted.front, false);
+        return assemble(&sorted, motion, &kept, false, &sorted.front, false, spheres);
     }
     // otherwise the solid united with the prism of each front face
     let mut bodies = vec![cut.copy()?];
@@ -117,7 +152,9 @@ fn swept_from_cut(cut: &Body, motion: &Motion) -> Result<Body> {
         if let Some(m) = mark.get_mut(fi) {
             *m = true;
         }
-        bodies.push(assemble(&sorted, motion, &mark, true, &mark, true)?);
+        bodies.push(assemble(
+            &sorted, motion, &mark, true, &mark, true, spheres,
+        )?);
     }
     crate::boolean::union_all(bodies)
 }
@@ -646,7 +683,8 @@ fn face_edges(face: &Face) -> impl Iterator<Item = &OrientedEdge> {
 /// The shell put together from `s`: the faces `kept` where they are (turned over when `flip`),
 /// the faces `carried` at the motion's end, and a wall on each boundary edge of a carried face.
 /// `one_shell`: all of them in one closed shell (a prism); otherwise in the body's own shells
-/// (the envelope).
+/// (the envelope). `spheres`: a wall that folds at an end lies on its sphere, where it has one
+/// ([`sphere_of`]).
 fn assemble(
     s: &Sorted,
     motion: &Motion,
@@ -654,6 +692,7 @@ fn assemble(
     flip: bool,
     carried: &[bool],
     one_shell: bool,
+    spheres: bool,
 ) -> Result<Body> {
     let record = &s.record;
     let moved = &s.moved;
@@ -852,12 +891,23 @@ fn assemble(
         };
         let wall = kernel::wall(motion, &along, t, record.tolerance).map_err(refused)?;
         // a flat wall is the plane it lies in, its trims the kernel's
-        let (surface, domain, plane) = match kernel::flat_wall(&wall, [t, unit]) {
-            Some((plane, domain)) => {
+        let sphere = if spheres {
+            sphere_of(source, motion)?
+        } else {
+            None
+        };
+        let (surface, domain, plane, natural) = match (sphere, kernel::flat_wall(&wall, [t, unit]))
+        {
+            // a sphere's trims are the kernel's too
+            (Some(ball), _) => {
                 flat.push(index(out.faces.len())?);
-                (plane, domain, true)
+                (ball.surface, ball.domain, true, ball.natural)
             }
-            None => (wall, [t, unit], false),
+            (None, Some((plane, domain))) => {
+                flat.push(index(out.faces.len())?);
+                (plane, domain, true, true)
+            }
+            (None, None) => (wall, [t, unit], false, true),
         };
         let surface = solidcore_convert::record_surface(surface).map_err(invalid)?;
         // a screw wall keeps its procedural definition, its net as the face's NURBS, so the
@@ -877,7 +927,7 @@ fn assemble(
             None => (surface, None),
         };
         let [start, end] = source.vertices;
-        let edges = vec![
+        let mut edges = vec![
             OrientedEdge {
                 edge: lookup(&kept_edge, index(e)?)?,
                 forward: true,
@@ -899,13 +949,20 @@ fn assemble(
                 pcurve: segment(unit, [t[0], 0.0], [t[0], 1.0]),
             },
         ];
+        // a sphere whose normal is the other way: its loop runs the other way round
+        if !natural {
+            edges.reverse();
+            for oe in &mut edges {
+                oe.forward = !oe.forward;
+            }
+        }
         // the wall takes the front face's place along the edge, so it runs the edge the same
         // way seen from outside
         placed.push((
             shell,
             OrientedFace {
                 face: index(out.faces.len())?,
-                forward: forward == face_forward,
+                forward: (forward == face_forward) == natural,
             },
         ));
         out.faces.push(Face {
