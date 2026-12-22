@@ -408,6 +408,18 @@ pub(crate) fn record_step(app: &mut SolveApp, id: &str, r: &Result<Value, String
     }
 }
 
+/// The command that ends a gesture ran as `continuous`, as every frame of the gesture did, so
+/// [`record_step`] left it out. Write it down once as a step and a line of the log: a drag then
+/// shows in a report and the log as the one command it applied, not as a frame that ran with
+/// no command. A command that failed is already written down by [`record_step`]: not again.
+pub(crate) fn record_released(app: &mut SolveApp, id: &str, params: &Value, r: &Result<Value, String>) {
+    if !r.as_ref().is_ok_and(|v| v.get("continuous").and_then(Value::as_bool) == Some(true)) {
+        return;
+    }
+    record_step(app, id, &Ok(Value::Null));
+    step_params(app, id, params);
+}
+
 /// A command's line of the log ([`record_step`]); `place` says where it ran when not on the
 /// shown design, as for a background tab's commands. A gesture's frames have none.
 pub(crate) fn log_command(id: &str, r: &Result<Value, String>, place: &str) {
@@ -711,9 +723,15 @@ pub fn new_ticket(app: &mut SolveApp, draft: &Draft, ctx: Option<&egui::Context>
         _ => (draft.title.clone(), draft.description.clone()),
     };
     let mut form = payload::Form { app: api::DEFAULT_APP.into(), title, description, kind: payload::Kind::Bug };
-    // The crash report's details start ticked (the person can untick them). The model starts
-    // ticked only when the person ticked it on their last report: their choice, kept for the next.
-    let mut ticks = payload::Ticks { design: app.preferences.report_include_design, ..Default::default() };
+    // The crash report's details start ticked (the person can untick them). The model and the
+    // kernel case start ticked only when the person ticked them on their last report: their
+    // choice, kept for the next. A ticked kernel case starts building when the form first shows.
+    let offered = offers_kernel_case(draft, failing.as_ref());
+    let mut ticks = payload::Ticks {
+        design: app.preferences.report_include_design,
+        kernel_case: offered && app.preferences.report_kernel_case,
+        ..Default::default()
+    };
     if let Some(ask) = &draft.agent {
         // What the agent asked for, but the crash report stays the person's to tick, and the model
         // box starts as the person left it, whatever the agent asked.
@@ -737,7 +755,7 @@ pub fn new_ticket(app: &mut SolveApp, draft: &Draft, ctx: Option<&egui::Context>
         id,
         images: Vec::new(),
         image_refused: None,
-        kernel_case: if offers_kernel_case(draft, failing.as_ref()) { KernelCaseBuild::Idle } else { KernelCaseBuild::NotOffered },
+        kernel_case: if offered { KernelCaseBuild::Idle } else { KernelCaseBuild::NotOffered },
         tab: app.docs.active_tab(),
         design: design_name(app),
     }
@@ -1166,6 +1184,11 @@ pub(super) fn show(app: &mut SolveApp, draft: &mut Draft, ctx: &egui::Context) -
     // Ticking or unticking the model box is kept for the next report, across restarts too.
     if ticket.evidence.design.is_some() {
         app.preferences.report_include_design = ticket.ticks.design;
+    }
+    // So is the kernel case box, where the report offers it. Not when the box was unticked for
+    // the person because this failure has no kernel case: that was not their choice.
+    if !matches!(ticket.kernel_case, KernelCaseBuild::NotOffered | KernelCaseBuild::Unavailable) {
+        app.preferences.report_kernel_case = ticket.ticks.kernel_case;
     }
     if action == ui_kit::Action::Ok && on_form && app.tickets.sending.is_none() && !ticket.kernel_case_holds_send(app.docs.current_tab()) {
         // Never refused for a missing title: one is made from the description.

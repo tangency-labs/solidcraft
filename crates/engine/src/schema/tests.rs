@@ -1237,6 +1237,35 @@ fn axis_lines_match_the_axis_reader() {
     }
 }
 
+/// A circular pattern's `axis` accepts every [`AxisLine`] form plus a sketch line reference
+/// (`{sketch, curve}` or saved `{type: "sketch_curve", sketch, curve}`) (#33822).
+#[test]
+fn pattern_axes_match_the_axis_reader() {
+    let schema = input_schema_for::<PatternAxis>();
+    let schema = schema.as_value();
+    for (v, accepted) in [
+        (json!("Z"), true),
+        (json!({"origin": ["cx", 0, 0], "dir": [0, 0, 1]}), true),
+        (json!({"edge": [1, 2, 3]}), true),
+        (json!({"face": [1, 2, 3]}), true),
+        (json!({"sketch": 1, "curve": "l5"}), true),
+        (json!({"sketch": "Guide", "curve": "l5"}), true),
+        (json!({"type": "sketch_curve", "sketch": 1, "curve": "l5"}), true),
+        (json!({"sketch": 1}), false),
+        (json!({"sketch": 1, "point": "p1"}), false),
+        (json!({"sketch": 1, "curve": 5}), false),
+        (json!({"edge": "x", "sketch": 1, "curve": "l5"}), false),
+        (json!({}), false),
+    ] {
+        assert_eq!(parse::<PatternAxis>(v.clone()).is_some(), accepted, "{v}");
+        assert_eq!(conforms(schema, schema, &v), accepted, "schema {v}");
+    }
+    // Saved sketch_curve is read whole by serde, so bad field types fail deserialize.
+    for v in [json!({"type": "sketch_curve", "sketch": "bad", "curve": "l5"}), json!({"type": "sketch_curve"})] {
+        assert!(parse::<PatternAxis>(v.clone()).is_none() && conforms(schema, schema, &v), "{v}");
+    }
+}
+
 /// A revolve's `axis` is accepted as `features::axis_param` reads it before it looks anything up,
 /// and its schema says the same, apart from what a schema can't say (below).
 #[test]
