@@ -2360,7 +2360,9 @@ fn a_chamfer_keeping_a_step_s_foot_never_cuts_loose_what_stands_on_it() {
             "{what}: not the body rolled past gives"
         );
         if what == "pin" {
-            assert!(kept.unwrap_err().contains("TooLarge"), "{what}");
+            assert!(kept.is_err(), "{what}: main refuses it");
+            let (was, is) = (b.volume(1e-12).unwrap(), kept_body.volume(1e-12).unwrap());
+            assert!((is - was).abs() < 1e-9 * was, "{what}: the body changed");
         }
     }
     // the hole of radius 1 at x = 21, 3 deep (z from 11): the chamfer's plane there is at
