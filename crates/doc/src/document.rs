@@ -8486,6 +8486,18 @@ impl Document {
         Ok(id)
     }
 
+    /// Reserve `count` consecutive identities in the saved counter and return the first.
+    /// Equivalent to calling [`Self::allocate_id`] `count` times without rescanning existing items.
+    pub fn allocate_ids(&mut self, count: usize) -> Result<u64> {
+        let first = self.next_item_id()?;
+        if count == 0 {
+            return Ok(first);
+        }
+        let n = u64::try_from(count).map_err(|_| DocError::Invalid("too many items in the design".into()))?;
+        self.next_id = first.checked_add(n).ok_or_else(|| DocError::Invalid("too many items in the design".into()))?;
+        Ok(first)
+    }
+
     pub fn new(name: &str) -> Self {
         Document {
             load_warnings: Vec::new(),
