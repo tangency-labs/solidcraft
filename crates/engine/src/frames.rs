@@ -2364,7 +2364,7 @@ fn map_local_with_input(
     let body = obj.get("body").or_else(|| obj.get("face_body")).and_then(Value::as_str).map(str::to_string);
     // Parting Draft with no `body` drafts the only body there is, so its plane goes into that
     // body's frame too.
-    let body = body.or_else(|| {
+    let mut body = body.or_else(|| {
         let only = |state: &solidcraft_doc::ModelState| match state.bodies.as_slice() {
             [b] => Some(b.name.clone()),
             _ => None,
@@ -2395,7 +2395,13 @@ fn map_local_with_input(
             else {
                 continue;
             };
-            let Some((_, names)) = frame_at(s, world, &m.f, p, pick_body, None) else {
+            let names = if id == "solid.fillet" {
+                // A corner can rest on another solid's face. Only actual vertices
+                // own the pick, and the placement is needed to map it back.
+                world.bodies.iter().filter(|b| solidcraft_doc::naming::vertex_index_at(b, p).is_some()).map(|b| b.name.clone()).collect()
+            } else if let Some((_, names)) = frame_at(s, world, &m.f, p, pick_body, None) {
+                names
+            } else {
                 continue;
             };
             if names.len() > 1 {
@@ -2417,7 +2423,13 @@ fn map_local_with_input(
         if let [owner] = owners.as_slice()
             && m.f.bodies(s).len() > 1
         {
-            out.insert("body".into(), Value::String(owner.clone()));
+            let name = if id == "solid.fillet" {
+                body = Some(owner.clone());
+                m.own_name(owner).unwrap_or_else(|| owner.clone())
+            } else {
+                owner.clone()
+            };
+            out.insert("body".into(), Value::String(name));
             m.changed = true;
         }
     }

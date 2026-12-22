@@ -1237,6 +1237,17 @@ fn lower_and_uppers() -> (Session, u64) {
 }
 
 #[test]
+fn fillet_vertex_picks_ignore_another_bodys_face_under_the_corner() {
+    // The lower corner of Cap sits in the middle of Base's top face.
+    let mut s = two_parts(0.0, [20.0, 15.0, 10.0]);
+    run(&mut s, "solid.fillet", json!({"vertices": [[20, 15, 10]], "radius": 1}));
+    assert_eq!(blend_body(&s).as_deref(), Some("Cap block"));
+    let edges = blend_edges(&s);
+    assert_eq!(edges.len(), 3);
+    assert!(edges.contains(&Vec3::new(0., 0., 5.)));
+}
+
+#[test]
 fn fillet_vertex_picks_follow_the_placed_body() {
     // Both blocks have a corner at their local origin. Only Cap has a corner 50 mm up.
     let mut s = two_parts(0.0, [0.0, 0.0, 50.0]);
