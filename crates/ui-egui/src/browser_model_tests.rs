@@ -24,7 +24,7 @@ fn navigating_and_selecting_reuse_placements_but_rows_read_live_view_state() {
 }
 
 #[test]
-fn browser_grounded_placement_toggles_on_right_click() {
+fn browser_grounded_placement_toggles_only_on_left_click() {
     let (mut h, _, occurrence) = fixture();
     let copy = h.app.run("occurrence.copy", json!({"occurrence": occurrence, "translate": [20, 0, 0]})).unwrap()["occurrence"].as_u64().unwrap();
     let is_grounded = |h: &Harness, id| h.app.session.doc.occurrences.iter().find(|o| o.id == id).unwrap().grounded;
@@ -37,11 +37,17 @@ fn browser_grounded_placement_toggles_on_right_click() {
             h.frame_with(vec![egui::Event::PointerButton { pos, button: egui::PointerButton::Secondary, pressed, modifiers: egui::Modifiers::NONE }]);
         }
         h.frames(2);
+        assert!(h.app.viewport.context_menu.is_some());
+        assert_eq!(h.app.menu.target, crate::context_menu::Target::Occurrence { path: vec![occurrence] });
+        crate::context_menu::close(&mut h.app);
+        h.frames(2);
     };
 
     h.settle();
     assert!(!is_grounded(&h, occurrence));
     right_click_lock(&mut h);
+    assert!(!is_grounded(&h, occurrence));
+    click(&mut h, &handle);
     assert!(is_grounded(&h, occurrence));
     assert!(!is_grounded(&h, copy));
     assert!(h.app.session.drag_group(&[occurrence]).is_err());
@@ -50,6 +56,8 @@ fn browser_grounded_placement_toggles_on_right_click() {
     assert!(h.app.run("occurrence.move", move_part.clone()).unwrap_err().to_string().contains("grounded"));
 
     right_click_lock(&mut h);
+    assert!(is_grounded(&h, occurrence));
+    click(&mut h, &handle);
     assert!(!is_grounded(&h, occurrence));
     h.app.run("occurrence.move", move_part).unwrap();
 }

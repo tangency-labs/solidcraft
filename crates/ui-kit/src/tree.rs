@@ -550,7 +550,7 @@ pub(crate) fn tree_row_with_badges(
         badge(ui.painter(), rect, lock, ink);
         solidcraft_ui_registry::publish_rect(&format!("row_grounding:{lock}:{handle}"), rect);
         out.grounding_at = Some(rect.center());
-        out.grounding_clicked = click_on == 5 && (resp.clicked() || resp.secondary_clicked());
+        out.grounding_clicked = click_on == 5 && resp.clicked();
     }
     if let Some(status) = row.status {
         right -= t.space_16;
@@ -726,7 +726,7 @@ pub(crate) fn tree_row_with_badges(
     out.clicked = resp.clicked() && click_on == 0 && !action_click;
     out.double = resp.double_clicked() && click_on == 0 && !action_click;
     out.resp = Some(resp.clone());
-    if resp.secondary_clicked() && !out.grounding_clicked {
+    if resp.secondary_clicked() {
         out.secondary = resp.interact_pointer_pos().or(Some(r.left_bottom()));
     }
     out
