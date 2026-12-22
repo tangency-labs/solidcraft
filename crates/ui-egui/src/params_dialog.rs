@@ -1524,6 +1524,7 @@ fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, row
         d.error = held_error;
         return;
     }
+    let adds = all.iter().any(|(command, _)| *command == "parameters.add");
     let ran = match all.as_slice() {
         [("parameters.change", params)] => change(app, d, params.clone()),
         _ => app.run_as_one(&all),
@@ -1532,6 +1533,10 @@ fn apply_grid(app: &mut SolveApp, ctx: &egui::Context, d: &mut ParamsDialog, row
         Ok(()) => {
             redesign::renamed_batch(app, d, &renamed);
             d.error = held_error;
+            if adds {
+                // An export's hint that the design has no user parameters is out of date (#28815).
+                d.notice = None;
+            }
             // Listed once, right after the edit, before anything else can change it (#15377).
             let listed = if applied.is_empty() { Vec::new() } else { self::rows(app) };
             for name in applied {
@@ -1755,6 +1760,8 @@ fn commit_pending(app: &mut SolveApp, d: &mut ParamsDialog, rows: &[Row], live: 
                 d.new_comment.clear();
                 d.new_expr.clear();
                 d.error = None;
+                // An export's hint that the design has no user parameters is out of date (#28815).
+                d.notice = None;
                 d.new_refused = None;
             }
             Err(error) => {
@@ -2026,6 +2033,8 @@ fn add_row(app: &mut SolveApp, ui: &mut egui::Ui, table: &mut ui_kit::Table<'_>,
                 d.new_expr.clear();
                 d.error = None;
                 d.new_refused = None;
+                // An export's hint that the design has no user parameters is out of date (#28815).
+                d.notice = None;
                 d.adding = true;
                 d.focus_new = submit;
             }
@@ -2393,6 +2402,46 @@ mod tests {
         h.frames(2);
         assert!(std::fs::read_to_string(&path).unwrap().contains("gap,mm,2 mm"));
         assert!(h.app.params.as_ref().is_some_and(|d| d.notice.is_none() && d.error.is_none()));
+    }
+
+    /// #28815: the export's hint that a design has no user parameters goes as soon as one is
+    /// added in the window, before any export.
+    #[test]
+    fn adding_a_parameter_in_the_window_clears_the_export_hint() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width":1280,"height":720}));
+        for (command, params) in [
+            ("sketch.create", json!({"plane": "XY", "name": "Base"})),
+            ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]})),
+            ("sketch.finish", json!({})),
+            ("solid.extrude", json!({"distance": 10, "body_name": "Block"})),
+        ] {
+            h.app.run(command, params).unwrap();
+        }
+        let path = h.dir.join("p.csv");
+        let chosen = path.to_string_lossy().into_owned();
+        h.app.services.pick_save = Some(Box::new(move |_, _| Box::pin(std::future::ready(Some(chosen.clone())))));
+        h.app.start("parameters.change");
+        h.frames(4);
+        h.step(&json!({"click": {"handle": "params:export_csv"}})).unwrap();
+        h.settle();
+        h.frames(2);
+        assert!(h.app.params.as_ref().is_some_and(|d| d.notice.is_some()), "the export left its hint");
+
+        let d = h.app.params.as_mut().unwrap();
+        d.adding = true;
+        d.focus_new = true;
+        d.new_name = "gap".into();
+        d.new_expr = "2 mm".into();
+        h.frames(6);
+        h.step(&json!({"click":{"handle":"param:new:comment"}})).unwrap();
+        h.frames(2);
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.frames(3);
+        assert!(h.app.session.doc.param("gap").is_some(), "added in the window");
+        let d = h.app.params.as_ref().expect("the window stays open");
+        assert!(d.notice.is_none(), "{:?}", d.notice);
     }
 
     #[test]
