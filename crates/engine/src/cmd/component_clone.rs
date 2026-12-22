@@ -894,6 +894,7 @@ fn build_to(
             added.name_split = c.name_split.clone();
             added.identification_color = c.identification_color;
             added.physical_override = c.physical_override;
+            added.history_hidden = c.history_hidden;
         }
         components.insert(*old, new);
         if *old != component {
@@ -1707,10 +1708,17 @@ fn build_to(
     } else {
         Vec::new()
     };
+    let links_before = scratch.doc.assembly.links.len();
     let (mut notices, joint_map) =
         super::component_clone_assembly::clone_assembly_with_joint_ids(scratch.doc_mut(), source, &occurrences, &features, &bodies)?;
     if !origin.other_design {
         scratch.doc_mut().clone_joint_configs(&joint_map)?;
+    } else {
+        // A motion link's offset expression names the other design's parameters, so the copy
+        // keeps the offset as a number, as a linked design's carried links do (#34095).
+        for link in scratch.doc_mut().assembly.links.iter_mut().skip(links_before) {
+            link.offset_expr = None;
+        }
     }
     notices.extend(left_out_images.into_iter().map(|name| format!("image {name} stays with the original: what it is placed on could not be copied")));
     notices.extend(
@@ -2134,6 +2142,31 @@ fn build_to(
             |b| bodies.get(b).cloned(),
             |o| occurrences.get(&o).copied(),
         );
+    }
+    // A sketch the browser hides or shows in a particular way, and a plane dragged to a size of its own,
+    // are so in the copy too.
+    if !origin.other_design && into.is_none() {
+        let v = &mut scratch.visibility;
+        for list in [&mut v.hidden_sketches, &mut v.shown_sketches, &mut v.hidden_profiles, &mut v.shown_dimensions] {
+            let copied: Vec<u64> = list.iter().filter_map(|id| features.get(id).copied()).collect();
+            list.extend(copied);
+        }
+    }
+    for (old, new) in &features {
+        if let Some(extent) = source.plane_extents.get(old).copied() {
+            scratch.doc_mut().plane_extents.insert(*new, extent);
+        }
+    }
+    if !origin.other_design {
+        // The parts inside the copy follow the parameters their moves were typed with, as those inside
+        // the source do. A move typed in world axes keeps its source frame, so it is left out.
+        for old in source.occurrences.iter().filter(|o| selected.contains(&o.parent) && !o.expressed_moves.is_empty()) {
+            let Some(new) = occurrences.get(&old.id).and_then(|id| scratch.doc_mut().occurrences.iter_mut().find(|o| o.id == *id)) else { continue };
+            new.expressed_moves = old.expressed_moves.iter().filter(|m| !m.world).cloned().collect();
+            for e in new.expressed_moves.iter_mut().flat_map(|m| m.exprs_mut()) {
+                *e = solidcraft_doc::clone_expression(e, &parameters);
+            }
+        }
     }
     scratch.selection = vec![Sel::Occurrence { path: clone_path }];
     let out = super::component::reply(PasteNewResult {
