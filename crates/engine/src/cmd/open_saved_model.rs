@@ -482,26 +482,32 @@ fn changed_face(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f
     None
 }
 
-/// For each face of `a`, the one face of `b` in the same place: one that holds points spread over
-/// it, on its surface and inside its loops. `None` where no face of `b` does, or several do.
+/// For each face of `a`, the face of `b` it has become: the one that holds the most of the points
+/// spread over it, on its surface and inside its loops. A face whose outline changed (a longer
+/// plate, a wider mouth of a bore) still finds it. `None` where no face of `b` holds any, or two
+/// hold as many: a face that moved off its surface is not guessed at.
 pub(super) fn same_faces(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> Vec<Option<usize>> {
     if a.is_mesh() || b.is_mesh() {
         return vec![None; a.face_count()];
     }
     let tol = body_tolerance(a).max(body_tolerance(b));
-    let (edges_a, edges_b) = (face_edges(a), face_edges(b));
-    let on_b = Target::faces(b, &edges_b);
-    let v = |p: [f64; 3]| solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2]);
+    let edges = face_edges(a);
+    let query = solidcraft_kernel::query::Query::of(b);
+    let v = |p: &[f64; 3]| solidcraft_kernel::api::record::Vec3::new(p[0], p[1], p[2]);
     (0..a.face_count())
         .map(|i| {
-            let points = face_points(a, i, &edges_a, tol);
-            let mut holding = on_b
-                .near(centre_of(&points)?)
-                .into_iter()
-                .chain(0..b.face_count())
-                .filter(|m| points.iter().all(|p| on_b.query.face_contains(*m, v(*p), tol + BASE_TOL)));
-            let found = holding.next()?;
-            holding.all(|m| m == found).then_some(found)
+            let points = face_points(a, i, &edges, tol);
+            let held = |m: usize| points.iter().filter(|p| query.face_contains(m, v(p), tol + BASE_TOL)).count();
+            let mut best = (0, None);
+            for m in 0..b.face_count() {
+                match held(m) {
+                    0 => {}
+                    n if n > best.0 => best = (n, Some(m)),
+                    n if n == best.0 => best.1 = None,
+                    _ => {}
+                }
+            }
+            best.1
         })
         .collect()
 }

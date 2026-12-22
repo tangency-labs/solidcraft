@@ -1300,6 +1300,11 @@ pub(crate) fn tick_kept_bodies(app: &mut SolveApp) {
         return;
     }
     app.kept_seen = Some((app.session.uid, app.session.revision));
+    if app.status_use_rebuilt && !rebuilt_to_use(app) {
+        // Switched or undone: there is no rebuilt body to offer any more.
+        app.status = None;
+        app.status_use_rebuilt = false;
+    }
     let bodies = app.session.take_ignored_edits();
     if bodies.is_empty() {
         return;

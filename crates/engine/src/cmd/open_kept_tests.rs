@@ -362,6 +362,40 @@ fn an_edit_before_the_rebuild_ended_says_the_shape_changed() {
     crate::wait_for_kept_designs();
 }
 
+/// What was put on the faces of a kept body follows to the rebuilt one: a sketch on its top face
+/// with a boss, and that face's colour, though an edit made the face longer since. The fixture is a
+/// 40 x 40 x 10 plate saved by 0.67.0 whose chamfered bore this version rebuilds differently.
+#[test]
+fn what_is_on_a_kept_bodys_faces_moves_to_the_rebuilt_body() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plate.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/plate-chamfered-bore-0.67.0.sc")).unwrap();
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    assert_eq!(s.kept_as_saved().len(), 1);
+    s.execute("appearance.assign", &json!({"body": "Body1", "faces": [[-15, 15, 0]], "color": "#00ff00"})).unwrap();
+    s.execute("sketch.create", &json!({"plane": {"face": [-15, 15, 0]}})).unwrap();
+    s.execute("sketch.circle.center", &json!({"center": [-14, 14], "radius": 3})).unwrap();
+    let sketch = s.execute("sketch.finish", &json!({})).unwrap()["sketch"].clone();
+    let before = volume(&s, "Body1");
+    s.execute("solid.extrude", &json!({"sketch": sketch, "distance": 5, "operation": "join"})).unwrap();
+    let boss = volume(&s, "Body1") - before;
+    assert!((boss - std::f64::consts::PI * 9.0 * 5.0).abs() < 1e-6, "{boss}");
+    s.execute("parameters.change", &json!({"name": "d1", "expression": "60 mm"})).unwrap();
+
+    let reply = s.execute("timeline.use_rebuilt", &json!({})).unwrap();
+    assert!(reply.get("failing").is_none(), "{reply}");
+    // 20 mm more of the 40 x 10 section on the rebuilt plate, and the boss.
+    assert!((volume(&s, "Body1") - (15079.545 + 20.0 * 40.0 * 10.0 + boss)).abs() < 1e-2, "{:?}", volumes(&s));
+    let face = &s.doc.appearances.faces[0];
+    let body = s.model.state().body("Body1").unwrap().clone();
+    assert!(
+        solidcraft_doc::naming::face_names(&body).iter().any(|n| Some(n) == face.name.as_ref()),
+        "the colour names a face of the plate: {face:?}"
+    );
+    crate::wait_for_kept_designs();
+}
+
 /// The base feature Remove History leaves is no body kept as saved, though it is built the same way.
 #[test]
 fn a_base_body_from_remove_history_is_not_a_kept_one() {
