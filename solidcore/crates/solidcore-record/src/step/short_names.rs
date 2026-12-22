@@ -6,7 +6,7 @@
 //! reference the reader comes to later is read by its long name too (#36579).
 
 /// `(short, long)`, in byte order of the short name, each short and each long name once.
-pub(super) const SHORT_NAMES: [(&str, &str); 2407] = [
+pub(super) static SHORT_NAMES: [(&str, &str); 2407] = [
     ("A2PL2D", "AXIS2_PLACEMENT_2D"),
     ("A2PL3D", "AXIS2_PLACEMENT_3D"),
     ("A3EQCR", "A3M_EQUIVALENCE_CRITERION"),
