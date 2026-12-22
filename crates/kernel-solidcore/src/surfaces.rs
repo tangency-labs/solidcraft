@@ -2411,8 +2411,8 @@ pub fn loft_sheet_square_ends(
 /// walls are sewn again where they met.
 ///
 /// # Errors
-/// A wall that is not one untrimmed spline face (a blended or a trimmed loft), a section that
-/// does not run across a wall along one line of its surface, both on one line, or sections whose
+/// A wall that is neither one untrimmed spline face nor a flat one of three or four edges (a
+/// blended or a trimmed loft), a section that does not run across a wall along one line of its surface, both on one line, or sections whose
 /// order does not tell which of several lines is theirs: all refused as invalid input, naming the
 /// reason. Stopped work is [`KernelError::Stopped`].
 pub fn loft_sheet_relimited(body: &Body, sections: &[SpaceLoftSection], keep: [usize; 2]) -> Result<Body> {

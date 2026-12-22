@@ -354,3 +354,28 @@ fn a_surface_loft_along_a_rail_is_kept_between_two_of_its_sections() {
     let sections = json!([{"sketch": "A", "curves": ["l"]}, {"sketch": "B", "curves": ["l"]}, {"sketch": "C", "curves": ["l"]}]);
     kept_parts(&mut s, &sections, &json!({"rails": [{"sketch": "Rail", "curves": ["s1"]}]}), "railed");
 }
+
+/// A wall whose sections' sides lie in one plane is a plane, trimmed to the wall: it is cut with
+/// the curved ones and stays a plane. Squares standing on one line, wider in the middle, have a flat
+/// bottom; equal squares are a prism of four flat walls, each part 4 × 20 mm wide by 20 mm high.
+#[test]
+fn a_surface_loft_with_flat_walls_is_kept_between_two_of_its_sections() {
+    for (middle, planes) in [(14.0, 1), (10.0, 4)] {
+        let mut s = crate::session();
+        for (name, z, r) in [("A", 0.0, 10.0), ("B", 20.0, middle), ("C", 40.0, 10.0)] {
+            run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": name}));
+            run(&mut s, "sketch.line", json!({"points": [[-r, 0], [r, 0], [r, 2.0 * r], [-r, 2.0 * r], [-r, 0]]}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let sections = json!([{"sketch": "A", "profiles": [0]}, {"sketch": "B", "profiles": [0]}, {"sketch": "C", "profiles": [0]}]);
+        let what = format!("{planes} flat walls");
+        let [whole, first, _] = kept_parts(&mut s, &sections, &json!({}), &what);
+        assert!((first - whole / 2.0).abs() < 1e-6 * whole, "{what}: {first} is half of {whole}");
+        if planes == 4 {
+            assert!((first - 1600.0).abs() < 1e-6 * first, "{what}: {first}");
+        }
+        for body in ["Whole", "First", "Second"] {
+            assert_eq!(face_types(&mut s, body)["plane"], json!(planes), "{what}: {body}");
+        }
+    }
+}

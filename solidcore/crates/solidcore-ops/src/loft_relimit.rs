@@ -3,7 +3,9 @@
 //! as lines of one parameter of each wall's surface (a spline face, untrimmed), so the piece
 //! between two of them is that surface's patch between the two parameter values, by knot
 //! insertion (the kernel's `extract_patch`): the same surface point for point, never refitted.
-//! Ops finds the two parameter values from points of the sections and checks them.
+//! Ops finds the two parameter values from points of the sections and checks them. A flat wall,
+//! which the loft holds as a plane trimmed to it, is first made the spline surface its edges bound
+//! again (the kernel's `face_spline_sheet`), and its part is a plane as the wall was.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -14,11 +16,15 @@ use solidcore::nurbs::b_spline_surface::BSplineSurface;
 use solidcore::nurbs::geom::Rectangle;
 use solidcore::nurbs::srf_basic::{Direction, Surface as NurbSurface};
 use solidcore::nurbs::srf_tool::p1::{extract_iso_crv, extract_patch};
-use solidcore_record::brep::{Brep, Shell};
+use solidcore::sweep::skin_flat_walls::flat_walls_as_planes;
+use solidcore::topology::brep::sheet::face_spline_sheet;
+use solidcore_record::brep::{Brep, Shell, Surface};
 
+use crate::body::Body;
+use crate::error::status;
 use crate::eval_surface::ExactSurface;
 use crate::measure::point_distance;
-use crate::session::run;
+use crate::session::{read_body, run};
 use crate::surface::{record, sheet_starting};
 use crate::surface_cvs::{kernel_surface, untrimmed_face};
 use crate::{Error, Result};
@@ -54,7 +60,8 @@ const SAME_LINE: f64 = 1e-6;
 ///
 /// # Errors
 /// [`Error::Argument`] for fewer than two points in a section, or points that are not finite;
-/// [`Error::Unsupported`] for a wall that is not one untrimmed spline face, a section that does
+/// [`Error::Unsupported`] for a wall that is neither one untrimmed spline face nor a flat one of
+/// three or four edges, a section that does
 /// not lie on a wall along one line of its surface, two sections on the same line, both
 /// sections not along the same direction of a wall's surface, or sections whose order does not
 /// say which of several lines is theirs; the kernel's refusals of the patch otherwise.
@@ -83,6 +90,15 @@ pub fn relimit_between_sections(
         read: RefCell::new(BTreeMap::new()),
     };
     for (i, face) in sheet.faces.iter().enumerate() {
+        let flat = match face.surface {
+            Surface::Plane { .. } => Some(flat_wall(sheet, i)?),
+            _ => None,
+        };
+        let face = match flat.as_ref().map(|wall| wall.faces.as_slice()) {
+            Some([one]) => one,
+            Some(_) => return Err(Error::Exception),
+            None => face,
+        };
         let ((u_knots, v_knots), net) =
             untrimmed_face(face).map_err(|_| Error::Unsupported(NOT_A_WALL))?;
         let wall = Wall {
@@ -113,11 +129,35 @@ pub fn relimit_between_sections(
         };
         let made = record(run("loft_relimit::relimit_between_sections", |k| {
             let patch = extract_patch(&wall.whole, rect)?;
-            sheet_starting(k, BSplineSurface::from_gw_nurb(&patch), None)
+            let made = sheet_starting(k, BSplineSurface::from_gw_nurb(&patch), None)?;
+            Ok(match made {
+                Ok(mut part) if flat.is_some() => {
+                    let faces = part.face_list().to_vec();
+                    flat_walls_as_planes(k, &mut part, &faces)?;
+                    Ok(part)
+                }
+                made => made,
+            })
         }))?;
         out.push(on_side(made, forward(i).unwrap_or(true)));
     }
     Ok(out)
+}
+
+/// The flat wall `face` of `sheet` as a sheet on the spline surface its edges bound, facing its
+/// way: the surface the loft skinned there, where its sections cross the wall straight.
+fn flat_wall(sheet: &Brep, face: usize) -> Result<Brep> {
+    let (body, order) = Body::from_record(sheet, true)?;
+    let id = *order.faces.get(face).ok_or(Error::Exception)?;
+    let wall = read_body("loft_relimit::flat_wall", &body, |k, b| {
+        Ok(face_spline_sheet(k, b, id).map_err(status))
+    })?
+    .map_err(|e| match e {
+        Error::Unsupported(_) => Error::Unsupported(NOT_A_FLAT_WALL),
+        e => e,
+    })?
+    .ok_or(Error::Exception)?;
+    Ok(Body::new(wall).to_record()?.0)
 }
 
 /// How near a point must be to a wall of `sheet` to be on it.
@@ -129,6 +169,9 @@ fn on_wall_within(sheet: &Brep) -> f64 {
 
 /// The refusal of a face that is no loft wall.
 const NOT_A_WALL: &str = "a loft wall that is not one untrimmed spline face";
+
+/// The refusal of a flat face whose edges do not bound one spline surface.
+const NOT_A_FLAT_WALL: &str = "a flat loft wall that does not have three or four edges";
 
 /// The refusal of a section that is no line of a wall.
 const NOT_ALONG: &str = "a section that does not lie on a loft wall along one line of its surface";
