@@ -4581,6 +4581,13 @@ mod tests {
                 CornerStep::EndFaceMitreSideEdgeOtherConvexity,
                 ErrorKind::Unsupported,
             ),
+            (
+                CornerStep::EndFaceRunIntoMeetsOffEdge,
+                ErrorKind::Unsupported,
+            ),
+            (CornerStep::EndFaceRunIntoNeverMeets, ErrorKind::Unsupported),
+            (CornerStep::EndFaceRunIntoNotPlane, ErrorKind::Unsupported),
+            (CornerStep::EndFaceRunIntoParallel, ErrorKind::Unsupported),
             (CornerStep::OpenSetbackRailsParallel, ErrorKind::Degenerate),
             (CornerStep::RailSquareToEdge, ErrorKind::Degenerate),
             (CornerStep::RoundEndSpanNotBezier, ErrorKind::Unsupported),
@@ -5250,6 +5257,7 @@ mod tests {
                 ErrorKind::NotFound,
                 SM_ERR,
             ),
+            (RemovalStop::SplitRailNotJoined, ErrorKind::Failed, SM_ERR),
             (
                 RemovalStop::TangentIntersectionNotFound,
                 ErrorKind::NotFound,
