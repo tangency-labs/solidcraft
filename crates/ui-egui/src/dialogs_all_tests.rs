@@ -2296,6 +2296,43 @@ fn edited_solid_sweep_shows_an_axis_beside_the_origin_as_saved() {
     assert!(!solid_sweep_has_saved_axis(&through) && matches!(through.kind, Kind::SolidSweep { axis: 2, .. }));
     assert!(!solid_sweep_has_saved_axis(&slide) && matches!(slide.kind, Kind::SolidSweep { axis: 1, .. }));
 }
+/// In a component turned a quarter turn about Z and moved, a sweep is saved in the component's
+/// frame. Its rows and what OK sends are the world's: a slide along +X shows X, one along -X keeps
+/// going along -X, and an axis beside the origin stays where it is, edited twice over.
+#[test]
+fn edited_solid_sweep_in_a_turned_component_keeps_its_world_direction() {
+    use crate::dialogs::SAVED_AXIS;
+    let near = |v: &Value, want: [f64; 3]| {
+        let got: Vec<f64> = v.as_array().into_iter().flatten().filter_map(Value::as_f64).collect();
+        got.len() == 3 && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9)
+    };
+    let mut h = Harness::new();
+    let made = h.app.run("component.create", json!({"name": "Fixture", "parent": "root", "grounded": false})).unwrap();
+    let at = made["occurrence"].as_u64().unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": at, "axis": [0, 0, 1], "angle": "90 deg"})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence": at, "translate": [100, 20, 0]})).unwrap();
+    h.app.run("solid.sphere", json!({"center": [10, 5, 5], "radius": 2, "body_name": "Cutter"})).unwrap();
+    let ahead = json!({"tool": "Cutter", "motion": "slide", "direction": [1, 0, 0], "distance": 30});
+    let back = json!({"tool": "Cutter", "motion": "slide", "direction": [-1, 0, 0], "distance": 30});
+    let turn = json!({"tool": "Cutter", "motion": "turn", "axis": [0, 0, 1], "origin": [50, 0, 0], "angle": "30 deg"});
+    for (params, row, dir, origin) in
+        [(ahead, 0, [1.0, 0.0, 0.0], None), (back, SAVED_AXIS, [-1.0, 0.0, 0.0], None), (turn, SAVED_AXIS, [0.0, 0.0, 1.0], Some([50.0, 0.0, 0.0]))]
+    {
+        h.app.run("solid.solid_sweep", params.clone()).unwrap();
+        let made = h.app.session.doc.features.last().unwrap();
+        assert_ne!(made.component, 0, "the sweep is the turned component's");
+        let id = made.id;
+        for _ in 0..2 {
+            let d = crate::dialogs::for_feature(&h.app, id, None).expect("the solid sweep opens for editing");
+            assert!(matches!(d.kind, Kind::SolidSweep { axis, .. } if axis == row), "{params}");
+            let (command, sent) = apply_commands(&h.app, &d).unwrap().remove(0);
+            let p = &sent["params"];
+            assert!(near(p.get("direction").or(p.get("axis")).unwrap(), dir), "{params}: {p}");
+            assert!(origin.is_none_or(|o| near(&p["origin"], o)), "{params}: {p}");
+            h.app.run(&command, sent.clone()).unwrap();
+        }
+    }
+}
 /// An edited turn about an axis along no world axis shows Saved direction, not Z: the row offers
 /// it beside X, Y and Z, OK sends the saved axis and point, and picking Saved direction again
 /// after Y brings them back.

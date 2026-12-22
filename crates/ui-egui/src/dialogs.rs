@@ -216,11 +216,13 @@ fn solid_sweep_motion_index(m: solidcraft_engine::doc::SolidSweepMotion) -> usiz
 /// mean the world's own axes.
 fn world_axis_index(motion: usize, d: &solidcraft_engine::doc::DirExpr, origin: &solidcraft_engine::doc::PointExpr) -> usize {
     let turns = motion >= 2;
-    if turns && !origin.iter().all(|c| c.as_str().trim().parse::<f64>().is_ok_and(|v| v.abs() <= 0.0)) {
+    // What a turned component's frame rounds in the way there and back (a cosine of 6e-17).
+    const ROUNDING: f64 = 1e-12;
+    if turns && !origin.iter().all(|c| c.as_str().trim().parse::<f64>().is_ok_and(|v| v.abs() <= ROUNDING)) {
         return SAVED_AXIS;
     }
     let Some(v) = solidcraft_engine::doc::literal_dir(d) else { return SAVED_AXIS };
-    let is = |c: f64, want: f64| (c - want).abs() <= 0.0;
+    let is = |c: f64, want: f64| (c - want).abs() <= ROUNDING;
     [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]].iter().position(|[x, y, z]| is(v.x, *x) && is(v.y, *y) && is(v.z, *z)).unwrap_or(SAVED_AXIS)
 }
 
@@ -10860,10 +10862,14 @@ pub(crate) fn feature_frame(s: &Session, component: u64) -> solidcraft_engine::d
     if component == s.active_component { s.active_component_frame() } else { s.placed_document().component_transform(component) }
 }
 
-/// The dialog and command receive world geometry, while a saved rectangular or circular pattern
-/// is in its component's frame.
-fn pattern_to_world(s: &Session, f: &mut solidcraft_engine::doc::Feature) {
-    if f.component != 0 && matches!(f.kind, FeatureKind::Pattern { pattern: PatternKind::Rectangular { .. } | PatternKind::Circular { .. }, .. }) {
+/// The dialog and command receive world geometry, while a saved rectangular or circular pattern,
+/// or a solid sweep's direction and axis, is in its component's frame.
+fn geometry_to_world(s: &Session, f: &mut solidcraft_engine::doc::Feature) {
+    let in_component = matches!(
+        f.kind,
+        FeatureKind::Pattern { pattern: PatternKind::Rectangular { .. } | PatternKind::Circular { .. }, .. } | FeatureKind::SolidSweep { .. }
+    );
+    if f.component != 0 && in_component {
         f.kind.transform_geometry(&feature_frame(s, f.component));
     }
 }
@@ -13652,7 +13658,7 @@ fn kept_straight_edge_axis(app: &SolveApp, d: &Dialog, sel: &Sel) -> Option<Valu
     let (id, _) = d.editing?;
     // In the world, as the form was filled: the pick is compared with where the form found it.
     let mut f = app.session.doc.feature(id)?.clone();
-    pattern_to_world(&app.session, &mut f);
+    geometry_to_world(&app.session, &mut f);
     let FeatureKind::Pattern { pattern: PatternKind::Circular { axis_ref: Some(saved), .. }, .. } = &f.kind else {
         return None;
     };
@@ -14739,7 +14745,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
     let _refill = Refill::start();
     let s = &app.session;
     let mut f = s.doc.feature(id)?.clone();
-    pattern_to_world(s, &mut f);
+    geometry_to_world(s, &mut f);
     // A reversed plane or axis (#30164) reopens as its method's own form, with Reverse ticked.
     let reverse = match &mut f.kind {
         FeatureKind::ConstructionPlane { plane } => {
@@ -16018,7 +16024,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                     inp.label = objects_label(inp.accept);
                     let on = faces_body.as_ref().map(|b| b.0.as_str());
                     // The picks are in the frame of the body they were picked on, whichever component
-                    // made the pattern, and the refill places them with that body. `pattern_to_world`
+                    // made the pattern, and the refill places them with that body. `geometry_to_world`
                     // moved them by the pattern's own component, so the saved ones are read.
                     let saved = match s.doc.feature(id).map(|saved| &saved.kind) {
                         Some(FeatureKind::Pattern { faces: saved, .. }) => saved.as_slice(),
