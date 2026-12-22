@@ -1386,7 +1386,14 @@ fn curve_box_diagonal(curve: &BSplineCurve, domain: &Extent1d, control_diagonal:
 fn enclosed_box_diagonal(curve: &BSplineCurve, domain: &Extent1d, slack: f64) -> Option<f64> {
     use crate::blend::fillet_section::interval::Ivl;
     use crate::nurbs::curve_enclosure::{curve_derivs_over_centred, NurbsCurve};
-    let cn = NurbsCurve::of(curve).ok()?;
+    let mut cn = NurbsCurve::of(curve).ok()?;
+    // `of` merges knots within the knot tolerance; the radius search reads them as stored, and
+    // the box has to be that curve's
+    let stored = curve.nurb_ref().ok()?.knots();
+    if stored.len() != cn.u.len() {
+        return None;
+    }
+    cn.u = stored.to_vec();
     if cn.p >= crate::nurbs::nurbs_crv::MAX_DEGREE {
         return None;
     }
