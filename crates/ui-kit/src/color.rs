@@ -76,9 +76,8 @@ pub fn color_field_swatch(ui: &mut Ui, rgb: &mut [u8; 3], selected: bool, tip: &
     }
     let color = solidcraft_theme::srgb(rgb.map(|c| f32::from(c) / 255.0));
     ui.painter().rect(rect, t.control_radius, color, t.control_border_stroke(t.border), egui::StrokeKind::Inside);
-    // a plus tells it from a listed colour, in whichever of black and white shows on it
-    let [r, g, b] = rgb.map(f32::from);
-    let ink = if 0.299 * r + 0.587 * g + 0.114 * b > 140.0 { Color32::BLACK } else { Color32::WHITE };
+    // a plus tells it from a listed colour, in the theme's ink that reads on it
+    let ink = super::layout::ink_on(&t, color, t.form_ink, 3.0);
     ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, "+", egui::FontId::proportional(t.font_subtitle), ink);
     color_popup(ui, response, rgb, None, false).backing_on_hover_text(tip)
 }

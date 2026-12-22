@@ -22,7 +22,7 @@ pub(in crate::weld_panel) fn symbol_band(ui: &mut Ui, height: f32, state: &WeldP
     let response = at_button(ui, m, rect, "symbol", "", Button::Normal).backing_on_hover_text(tr!("ui.weld.symbol_tip"));
     response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, ui.is_enabled(), tr!("ui.weld.symbol_tip")));
     // the reset button sits inside the drawing's button, so the drawing keeps clear of its row
-    let label = tr("ui.weld.symbol_reset");
+    let label = tr!("ui.weld.symbol_reset");
     let row = t.control_height * 0.6;
     let mut drawing = rect;
     if state.editing {
@@ -39,7 +39,7 @@ pub(in crate::weld_panel) fn symbol_band(ui: &mut Ui, height: f32, state: &WeldP
         let width = (text + 2.0 * (ui.spacing().button_padding.x + t.space_8)).min(rect.width());
         let at = egui::Rect::from_center_size(egui::pos2(rect.center().x, rect.bottom() - t.space_4 - row / 2.0), vec2(width, row));
         // added after the drawing's button, so it is on top and takes its own clicks
-        reset = at_button(ui, m, at, "symbol_place_reset", label, Button::Small).backing_on_hover_text(tr("ui.weld.symbol_reset_tip")).clicked();
+        reset = at_button(ui, m, at, "symbol_place_reset", label, Button::Small).backing_on_hover_text(tr!("ui.weld.symbol_reset_tip")).clicked();
     }
     m.preview = Some(rect);
     m.define = Some(rect);

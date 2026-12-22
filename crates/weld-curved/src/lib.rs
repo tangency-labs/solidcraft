@@ -746,7 +746,14 @@ fn save_slow_cut(bead: &Body, tool: &Body, ms: f64) {
     let n = CASES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     for (body, which) in [(bead, "bead"), (tool, "tool")] {
         let path = std::path::Path::new(&dir).join(format!("cut-{ms:05.0}ms-{n:02}-{which}.smb"));
+        // the stub kernel build (no solidcore) holds no SMLib body to write
+        #[cfg(feature = "solidcore")]
         let written = body.smlib().map_err(|e| e.to_string()).and_then(|b| b.write(&path, false).map_err(|e| e.to_string()));
+        #[cfg(not(feature = "solidcore"))]
+        let written: std::result::Result<(), String> = {
+            let _ = body;
+            Err(format!("{}: no SMLib body in the stub build", path.display()))
+        };
         // a case that cannot be written is left out: these are kept for the kernel's people only
         let _ = written;
     }

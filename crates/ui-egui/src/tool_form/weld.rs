@@ -6,7 +6,6 @@ use cad_geom::det::DetMath;
 use egui::{FontId, Rect, RichText, Sense, TextFormat, Ui, pos2, vec2};
 use solidcraft_theme::Tokens;
 use solidcraft_ui_intent::form::weld::SizeSection;
-use solidcraft_ui_text::tr_by_id as tr;
 
 /// A row's label: what the value is in words, then (for a size) the letter the sketch shows.
 fn row_label(ui: &Ui, t: &Tokens, words: &str, letter: Option<&str>, width: f32) -> std::sync::Arc<egui::Galley> {
@@ -19,7 +18,7 @@ fn row_label(ui: &Ui, t: &Tokens, words: &str, letter: Option<&str>, width: f32)
     );
     if let Some(letter) = letter {
         job.append(
-            tr(&format!("ui.weld.dim.{letter}")),
+            solidcraft_ui_text::tr_by_id(&format!("ui.weld.dim.{letter}")),
             t.space_4,
             TextFormat { font_id: FontId::monospace(t.font_label), color: t.form_ink, italics: true, ..Default::default() },
         );
@@ -43,8 +42,12 @@ pub(super) fn size(ui: &mut Ui, section: SizeSection<'_>) {
     let box_width = (t.form_label_width + t.space_24).min(width * 0.4);
     let label_width = (width - box_width - unit_width - 2.0 * t.space_6).max(0.0);
     let labels: Vec<_> = rows.iter().map(|row| row_label(ui, t, row.label, row.letter, label_width)).collect();
-    let hints: Vec<_> =
-        rows.iter().map(|row| row.hint.map(|id| ui.painter().layout(tr(id).into(), FontId::proportional(t.font_body), t.form_dim, width))).collect();
+    let hints: Vec<_> = rows
+        .iter()
+        .map(|row| {
+            row.hint.map(|id| ui.painter().layout(solidcraft_ui_text::tr_by_id(id).into(), FontId::proportional(t.font_body), t.form_dim, width))
+        })
+        .collect();
     let row_gap = t.space_6;
     let figure_gap = if sketched && !rows.is_empty() { t.space_8 } else { 0.0 };
     // (where the row starts, its height, the height of its first line) for every row, before
@@ -204,6 +207,36 @@ pub(super) fn spot_looks(ui: &mut Ui, labels: &[&str], selected: &mut usize) {
                 *selected = index;
             }
         }
+    }
+}
+
+/// A weld symbol's reference line, drawn between the two sides' fields: the arrow at its left end,
+/// down to the joint, the tail's fork at its right, and the identification line dashed below or
+/// above it (`dashed_below`).
+pub(super) fn reference_line(ui: &mut Ui, dashed_below: Option<bool>) {
+    let t = &Tokens::get();
+    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), t.control_height * 2.0), Sense::hover());
+    if rect.width() <= t.space_24 * 4.0 {
+        return;
+    }
+    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
+    let stroke = egui::Stroke::new(t.space_2 * 0.75, t.form_ink);
+    let y = rect.center().y;
+    let (left, right) = (rect.left() + t.space_24 * 1.5, rect.right() - t.space_24);
+    painter.line_segment([pos2(left, y), pos2(right, y)], stroke);
+    // the arrow, down to the joint
+    let tip = pos2(rect.left() + t.space_4, rect.bottom() - t.space_2);
+    painter.line_segment([pos2(left, y), tip], stroke);
+    let back = vec2(left - tip.x, y - tip.y).normalized() * t.space_8;
+    let across = vec2(-back.y, back.x) * 0.4;
+    painter.add(egui::Shape::convex_polygon(vec![tip, tip + back + across, tip + back - across], t.form_ink, egui::Stroke::NONE));
+    // the tail
+    for up in [-1.0, 1.0] {
+        painter.line_segment([pos2(right, y), pos2(right + t.space_12, y + up * t.space_8)], stroke);
+    }
+    if let Some(below) = dashed_below {
+        let off = if below { t.space_6 } else { -t.space_6 };
+        painter.extend(egui::Shape::dashed_line(&[pos2(left, y + off), pos2(right, y + off)], stroke, t.space_8, t.space_4));
     }
 }
 

@@ -541,7 +541,7 @@ fn draw(scene: &mut GpuScene, mesh: &Mesh, look: &Look, m: &Mat, colors: Colors,
     }
     // In wireframe, the view's own wireframe line colour. The outline below covers a B-rep edge;
     // a mesh's outline, which is not picked, shows in it.
-    let edge = scene.color(if wireframe { crate::viewport::c4(solidcraft_theme::Tokens::get().text) } else { colors.edge });
+    let edge = scene.color(if wireframe { colors.wire_edge } else { colors.edge });
     for (ei, e) in mesh.edges.iter().enumerate() {
         // Wireframe shows the smooth edges too, as it does where the body stands.
         if !(if wireframe { mesh.edge_visible(ei) } else { mesh.shaded_edge_visible(ei) }) {
@@ -1164,6 +1164,16 @@ mod tests {
         assert!(fits(0.2) && fits(0.3), "within ISO 5817 level C (1.3 mm)");
         assert!(!fits(5.0), "5 mm off a plate left standing the bead is drawn red");
         assert_ne!(layer_key(1, c, false, &[true]), layer_key(1, c, false, &[false]), "which draws the layer again");
+        // A bead whose stem alone is moved (Align's eased move draws the bodies it is given, no others)
+        // is drawn again once its gap is past the tolerance.
+        let stem = ["Stem".to_string()];
+        let key = |pv: &mut MovePreview, z: f64| {
+            let up = rigid(Vec3::new(0.0, 0.0, z), Vec3::ZERO, Vec3::Z, 0.0);
+            pv.compute_world(&gpu, &stem, up, c).unwrap().unwrap().layer.unwrap().key
+        };
+        let (fits, fits_too, red) = (key(&mut pv, 0.2), key(&mut pv, 0.3), key(&mut pv, 5.0));
+        assert_eq!(fits, fits_too, "within ISO 5817 level C (1.3 mm) nothing is built again");
+        assert_ne!(fits, red, "5 mm off the plate the bead is drawn red");
         let copy = [("solid.move".to_string(), json!({"bodies": ["Stem"], "translate": [0, 0, 5], "copy": true}))];
         assert!(MovePreview::default().compute(&plain, &copy, c).unwrap().unwrap().replaced.is_empty(), "a copy carries no weld");
     }

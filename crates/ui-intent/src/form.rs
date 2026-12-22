@@ -348,7 +348,17 @@ pub struct GeometryPick<'a> {
     /// Descriptions are resolved on demand for the range presented by the host.
     pub listed: Option<PickList<'a>>,
     /// A strip beside the box and its rows in the colour its picks are drawn with in the view.
-    pub colour: Option<[u8; 4]>,
+    pub colour: Option<PickColour>,
+}
+/// The view colour a box's picks are drawn in, which the host takes from its theme.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PickColour {
+    /// The selected-face colour.
+    Selection,
+    /// The first principal axis' colour.
+    FirstAxis,
+    /// The third principal axis' colour.
+    ThirdAxis,
 }
 /// Visual tone of a row in a picked-item list.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -562,6 +572,12 @@ pub enum Accessory<'a> {
     SpotLooks {
         labels: &'a [&'a str],
         selected: &'a mut usize,
+    },
+    /// A weld symbol's reference line between its two sides' fields: the arrow at its left end,
+    /// the tail at its right, and an identification line (dashed) below it (`Some(true)`), above
+    /// it (`Some(false)`) or none.
+    WeldReferenceLine {
+        dashed_below: Option<bool>,
     },
     GroupHeading(&'a str),
     InactiveGroup(&'a str),

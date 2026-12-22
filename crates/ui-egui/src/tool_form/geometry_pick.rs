@@ -1,6 +1,6 @@
 //! One field for geometry picked in the viewport, including the optional chain and item list.
 use crate::ui_kit::{self as kit, BackingTooltipExt as _};
-use solidcraft_ui_intent::form::{GeometryPick, PickOutcome, PickTone};
+use solidcraft_ui_intent::form::{GeometryPick, PickColour, PickOutcome, PickTone};
 
 /// The same accessible selection status for ordinary and inline geometry pickers.
 pub(super) fn selection_chip(ui: &mut egui::Ui, label: &str, text: &str, state: kit::Selection, enabled: bool) -> egui::Response {
@@ -14,14 +14,24 @@ pub(super) fn selection_chip(ui: &mut egui::Ui, label: &str, text: &str, state: 
     chip
 }
 
+/// The theme's colour for a box's picks in the view, and for the strip beside the box.
+pub(crate) fn pick_colour(colour: PickColour) -> egui::Color32 {
+    let t = solidcraft_theme::Tokens::get();
+    match colour {
+        PickColour::Selection => t.sel_face,
+        PickColour::FirstAxis => t.principal_axis_1,
+        PickColour::ThirdAxis => t.principal_axis_3,
+    }
+}
+
 pub(super) fn show(ui: &mut egui::Ui, id: &str, pick: &GeometryPick<'_>, out: &mut PickOutcome) {
     let t = solidcraft_theme::Tokens::get();
     out.shown = true;
     // the box's colour: a strip down the left of its chip and of each of its rows
     let strip = |ui: &egui::Ui, rect: egui::Rect| {
-        if let Some([r, g, b, a]) = pick.colour {
+        if let Some(colour) = pick.colour {
             let at = egui::Rect::from_min_size(rect.min, egui::vec2(t.space_4, rect.height()));
-            ui.painter().rect_filled(at, 0.0, egui::Color32::from_rgba_premultiplied(r, g, b, a));
+            ui.painter().rect_filled(at, 0.0, pick_colour(colour));
         }
     };
     kit::row(ui, pick.label, |ui| {

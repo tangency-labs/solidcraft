@@ -2688,6 +2688,51 @@ impl Body {
         cad_geom::blend_groups::blends_kept_apart(&old, &new, copies, tol)
     }
 
+    /// Exact curves where `plane` cuts a trimmed face. A missed face has no curves.
+    pub fn face_plane_section(&self, face: usize, plane: &solidcore_record::Plane) -> Result<Vec<(Curve, [f64; 2])>> {
+        let form = self.ops_body().ok_or_else(|| KernelError::Invalid("plane section requires an exact body".into()))?;
+        let (body, order) = &*form;
+        let p = plane.origin;
+        let n = plane.normal();
+        guard("plane section", || match solidcore_ops::sweep::face_section(body, order, face, [p.x, p.y, p.z], [n.x, n.y, n.z], self.tolerance()) {
+            Ok(curves) => curves
+                .into_iter()
+                .map(|(curve, interval)| {
+                    let record = curve.to_record().map_err(|e| KernelError::Failed(format!("plane section curve: {e}")))?;
+                    Ok((record.nurbs.unwrap_or(record.curve), interval))
+                })
+                .collect(),
+            Err(solidcore_ops::Error::Empty) => Ok(Vec::new()),
+            Err(e) => Err(KernelError::Failed(format!("plane section: {e}"))),
+        })
+    }
+
+    /// Exact plane sections labelled by record face, retaining shared boundaries per face.
+    pub fn plane_sections(&self, plane: &solidcore_record::Plane) -> Result<Vec<(usize, Curve, [f64; 2])>> {
+        self.selected_plane_sections(plane, &(0..self.face_count()).collect::<Vec<_>>())
+    }
+
+    /// Exact sections of selected record faces, without sectioning unrelated faces.
+    pub fn selected_plane_sections(&self, plane: &solidcore_record::Plane, faces: &[usize]) -> Result<Vec<(usize, Curve, [f64; 2])>> {
+        let form = self.ops_body().ok_or_else(|| KernelError::Invalid("plane section requires an exact body".into()))?;
+        let (body, order) = &*form;
+        let p = plane.origin;
+        let n = plane.normal();
+        guard("plane section", || {
+            match solidcore_ops::sweep::selected_sections(body, order, faces, [p.x, p.y, p.z], [n.x, n.y, n.z], self.tolerance()) {
+                Ok(curves) => curves
+                    .into_iter()
+                    .map(|(face, curve, interval)| {
+                        let record = curve.to_record().map_err(|e| KernelError::Failed(format!("plane section curve: {e}")))?;
+                        Ok((face, record.nurbs.unwrap_or(record.curve), interval))
+                    })
+                    .collect(),
+                Err(solidcore_ops::Error::Empty) => Ok(Vec::new()),
+                Err(e) => Err(KernelError::Failed(format!("plane section: {e}"))),
+            }
+        })
+    }
+
     /// The face holding `p` within the body's modelling tolerance. Distances are to the exact
     /// trimmed faces, including their circular rims, never to display triangles. At a shared
     /// edge the nearest face wins, with record order breaking an exact tie. A point away from
@@ -3484,7 +3529,7 @@ impl Body {
 
     /// Identity of the bounds cell that would be measured if [`Body::conservative_bounds`] ran
     /// now, or `None` when bounds are already available without calling SMLib.
-    pub(crate) fn cold_bounds_key(&self) -> Option<usize> {
+    pub fn cold_bounds_key(&self) -> Option<usize> {
         if self.is_mesh() || self.bounds.lock().ok().is_some_and(|g| g.is_some()) {
             return None;
         }
@@ -3521,7 +3566,7 @@ impl Body {
     /// Bounds guaranteed to contain every point of `self`, paired with whether they are exact
     /// (`true`: [`Body::exact_bounds`]; `false`: the template's exact tight box rigidly rotated
     /// into place, a conservative enclosing box that avoids re-measuring SMLib bounds per copy).
-    pub(crate) fn conservative_bounds(&self) -> Result<(Aabb3, bool)> {
+    pub fn conservative_bounds(&self) -> Result<(Aabb3, bool)> {
         if let Some(held) = self.held_bounds() {
             return Ok((held, true));
         }

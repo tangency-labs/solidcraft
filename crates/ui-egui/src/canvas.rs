@@ -673,6 +673,7 @@ pub(crate) fn owns_pointer(app: &SolveApp, proj: &Proj, p: Pos2) -> bool {
     crate::joint_handles::owns_pointer(app, proj, p)
         || app.dialog.as_ref().and_then(|d| crate::dialogs_move::triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
         || app.dialog.as_ref().and_then(|d| crate::dialogs::section_triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
+        || app.dialog.as_ref().and_then(|d| crate::tspline_edit::triad(app, d)).is_some_and(|t| crate::gizmo::contains_pointer(proj, &t, p))
         || app
             .dialog
             .as_ref()
@@ -742,6 +743,11 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
     own_box_drag(ui.ctx(), d.opened);
     if matches!(d.kind, Kind::Assembly(_)) {
         crate::dialogs_assembly::overlay(app, painter, proj, &mut d);
+        app.dialog = Some(d);
+        return;
+    }
+    if matches!(d.kind, Kind::TsplineEdit(_)) {
+        crate::tspline_edit::canvas(app, ui, painter, proj, &mut d);
         app.dialog = Some(d);
         return;
     }
@@ -2128,8 +2134,16 @@ pub(crate) fn boxes_shown(ctx: &egui::Context) -> bool {
 /// Whether the command's value box takes the keyboard this frame: as the window opens, and after
 /// a pick. Without boxes in the view, it is left for the command window's value field (#9479).
 /// Only the window that shows the command has value boxes (see [`ToolWindow`]). A required pick
-/// still missing keeps the keyboard from every value box (#25925).
+/// still missing keeps the keyboard from every value box (#25925). While the pointer is still
+/// pressing or letting go (the double-click on a face that opened the window to edit it), the box
+/// waits for it to be idle: the click being handled would take the keyboard straight back, and the
+/// value would open unselected (T-7754).
 fn take_focus(ctx: &egui::Context, d: &mut Dialog) -> bool {
+    let pointer_busy = ctx.input(|i| i.pointer.any_down() || i.pointer.any_pressed() || i.pointer.any_released());
+    if d.focus && pointer_busy {
+        ctx.request_repaint();
+        return false;
+    }
     boxes_shown(ctx) && TOOL_WINDOW.get() && !d.awaits_required_pick() && std::mem::take(&mut d.focus)
 }
 
@@ -3411,15 +3425,11 @@ fn weld_sections_view(app: &SolveApp, ui: &mut egui::Ui, painter: &egui::Painter
     if p.skipping {
         for &(key, a, b, skip) in &lines {
             let rect = section_checkbox(a, b);
-            let r = crate::motion::handle(ui, rect, egui::Id::unique("sc_weld_section_skip").with(key), egui::Sense::click());
-            if r.clicked() {
-                p.section_mut(key.0, key.1).skip = !skip;
-            }
-            painter.rect_filled(rect, 2.0, t.panel);
-            painter.rect_stroke(rect, 2.0, Stroke::new(1.5, if r.hovered() { t.accent } else { t.text }), egui::StrokeKind::Inside);
-            if skip {
-                let tick = [rect.left_center() + vec2(3.0, 0.0), rect.center_bottom() - vec2(1.0, 3.0), rect.right_top() + vec2(-3.0, 3.0)];
-                painter.add(egui::Shape::line(tick.to_vec(), Stroke::new(1.8, t.text)));
+            let label = tr!("ui.weld.skip_instance", number = &key.1.to_string());
+            let mut ticked = skip;
+            ui.push_id(("sc_weld_section_skip", key), |ui| crate::ui_kit::checkbox_at(ui, rect, &label, &mut ticked));
+            if ticked != skip {
+                p.section_mut(key.0, key.1).skip = ticked;
             }
         }
     }

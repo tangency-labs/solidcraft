@@ -568,11 +568,16 @@ impl Default for WeldPanelState {
 /// selection colour, a second part's (a backing strip, a stud's plate) and Size up to's each in
 /// a colour of its own (theme tokens, no new ones).
 pub(crate) fn pick_colour(role: usize) -> egui::Color32 {
-    let t = solidcraft_theme::Tokens::get();
+    crate::tool_form::pick_colour(pick_ink(role))
+}
+
+/// The view colour of a box's picks by its role: the first box's, the second's, any later one's.
+pub(crate) fn pick_ink(role: usize) -> solidcraft_ui_intent::form::PickColour {
+    use solidcraft_ui_intent::form::PickColour;
     match role {
-        0 => t.sel_face,
-        1 => t.principal_axis_1,
-        _ => t.principal_axis_3,
+        0 => PickColour::Selection,
+        1 => PickColour::FirstAxis,
+        _ => PickColour::ThirdAxis,
     }
 }
 

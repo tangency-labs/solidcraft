@@ -215,56 +215,23 @@ pub(in crate::weld_panel) fn not_built(state: &WeldPanelState) -> Vec<String> {
     said
 }
 
-/// `said` in a small yellow box in the window's top right corner, `width` wide; nothing when empty.
-pub(super) fn notice(ui: &mut Ui, said: &[String], width: f32, t: &Tokens) {
-    if said.is_empty() {
-        return;
-    }
-    let pad = t.space_4;
-    let galleys: Vec<_> = said
-        .iter()
-        .map(|line| ui.painter().layout(line.clone(), egui::FontId::proportional(t.font_small), t.form_ink, (width - 2.0 * pad).max(0.0)))
-        .collect();
-    let height = galleys.iter().map(|g| g.size().y + pad).sum::<f32>() + pad;
-    let (row, _) = ui.allocate_exact_size(vec2(ui.available_width(), height), Sense::hover());
-    let rect = egui::Rect::from_min_max(egui::pos2((row.right() - width).max(row.left()), row.top()), row.right_bottom());
-    let painter = ui.painter();
-    painter.rect_filled(rect, t.radius_sm, t.warning.gamma_multiply(0.18));
-    painter.rect_stroke(rect, t.radius_sm, egui::Stroke::new(1.0, t.warning), egui::StrokeKind::Inside);
-    let mut y = rect.top() + pad;
-    for galley in galleys {
-        let h = galley.size().y;
-        painter.galley(egui::pos2(rect.left() + pad, y), galley, t.form_ink);
-        y += h + pad;
-    }
+/// `said`, each line a warning above the editor; nothing when empty.
+pub(super) fn notice(host: &mut impl ToolBody, said: &[String]) {
+    let ids: Vec<String> = (0..said.len()).map(|i| format!("symbol_notice_{i}")).collect();
+    crate::dialogs::tool_body::render(host, ids.iter().zip(said).map(|(id, line)| Field::warning(id, line)));
 }
 
-/// The reference line, drawn between the two sides: the arrow at its left end, the tail's fork at
-/// its right, and the dashed line of ISO 2553 system A on the side the convention puts it.
-pub(super) fn reference_line(ui: &mut Ui, state: &WeldPanelState, t: &Tokens) {
-    let (rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), t.control_height * 2.0), Sense::hover());
-    if rect.width() <= t.space_24 * 4.0 {
-        return;
-    }
-    let painter = ui.painter().with_clip_rect(rect.intersect(ui.clip_rect()));
-    let stroke = egui::Stroke::new(t.space_2 * 0.75, t.form_ink);
-    let y = rect.center().y;
-    let (left, right) = (rect.left() + t.space_24 * 1.5, rect.right() - t.space_24);
-    painter.line_segment([egui::pos2(left, y), egui::pos2(right, y)], stroke);
-    // the arrow, down to the joint
-    let tip = egui::pos2(rect.left() + t.space_4, rect.bottom() - t.space_2);
-    painter.line_segment([egui::pos2(left, y), tip], stroke);
-    let back = egui::vec2(left - tip.x, y - tip.y).normalized() * t.space_8;
-    let across = egui::vec2(-back.y, back.x) * 0.4;
-    painter.add(egui::Shape::convex_polygon(vec![tip, tip + back + across, tip + back - across], t.form_ink, egui::Stroke::NONE));
-    // the tail
-    for up in [-1.0, 1.0] {
-        painter.line_segment([egui::pos2(right, y), egui::pos2(right + t.space_12, y + up * t.space_8)], stroke);
-    }
-    if let weld::Convention::Iso2553_2019A { identification } = symbol::convention(state) {
-        let off = if matches!(identification, weld::IdentificationLine::Below) { t.space_6 } else { -t.space_6 };
-        painter.extend(egui::Shape::dashed_line(&[egui::pos2(left, y + off), egui::pos2(right, y + off)], stroke, t.space_8, t.space_4));
-    }
+/// The reference line between the two sides: the dashed line of ISO 2553 system A on the side the
+/// convention puts it.
+pub(super) fn reference_line(host: &mut impl ToolBody, state: &WeldPanelState) {
+    let dashed_below = match symbol::convention(state) {
+        weld::Convention::Iso2553_2019A { identification } => Some(matches!(identification, weld::IdentificationLine::Below)),
+        _ => None,
+    };
+    crate::dialogs::tool_body::render(
+        host,
+        [Field::accessory("symbol_reference_line", crate::tool_form::Accessory::WeldReferenceLine { dashed_below })],
+    );
 }
 
 /// The marks at the arrow's corner (field weld, all around), and what the weld is.

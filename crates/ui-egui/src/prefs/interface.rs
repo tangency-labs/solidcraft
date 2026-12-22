@@ -280,7 +280,7 @@ fn viewport_rows(app: &mut SolveApp, ui: &mut egui::Ui) {
     setting::hover_edge_width(app, ui);
     // The colour of weld beads without one of their own: weld blue, or the user's.
     let label = tr!(app, "prefs.weld_bead_colour");
-    ui_kit::row(ui, label, |ui| {
+    ui_kit::settings_row_help(ui, label, tr!(app, "prefs.weld_bead_colour_help"), |ui| {
         let mut rgb = app.preferences.weld_bead_colour.unwrap_or(solidcraft_engine::doc::weld_process::BLUE);
         let response = ui_kit::color_field(ui, &mut rgb);
         crate::scenario::publish_target("prefs:weld_bead_colour", response.rect);
@@ -746,6 +746,18 @@ pub(super) fn layout(app: &mut SolveApp, ui: &mut egui::Ui) {
                         help: msg!("prefs.browser_body_features_note"),
                         key: "browser_body_features",
                         value: |p| &mut p.browser_body_features,
+                    },
+                    Check {
+                        label: msg!("prefs.browser_indent_guides"),
+                        help: msg!("prefs.browser_indent_guides_note"),
+                        key: "browser_indent_guides",
+                        value: |p| &mut p.browser_indent_guides,
+                    },
+                    Check {
+                        label: msg!("prefs.browser_color_tabs"),
+                        help: msg!("prefs.browser_color_tabs_note"),
+                        key: "browser_color_tabs",
+                        value: |p| &mut p.browser_color_tabs,
                     },
                 ],
             );

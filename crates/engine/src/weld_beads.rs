@@ -1298,7 +1298,12 @@ impl Session {
         let mut st = (*world).clone();
         for id in &live {
             if let Some(Ok(beads)) = held.built.get(id).map(|b| &b.beads) {
-                st.bodies.extend(beads.iter().cloned());
+                // each bead carries its weld's id as its feature (no timeline feature has it): how
+                // the view knows a bead, which a click and a marquee go through
+                st.bodies.extend(beads.iter().cloned().map(|mut bead| {
+                    bead.feature = *id;
+                    bead
+                }));
             }
         }
         let shown = Arc::new(st);

@@ -336,7 +336,7 @@ mod weld_tests {
             assert!(butt.validate().is_err());
         }
         let mut fillet = settings.clone();
-        fillet.picks.insert("backing".into(), vec![face]);
+        fillet.picks.insert("backing".into(), vec![face.clone()]);
         fillet.root = "backing_permanent".into();
         assert!(fillet.validate().is_err());
         for typ in crate::weld::TYPES {
@@ -344,6 +344,13 @@ mod weld_tests {
             settings.weld_type = (*typ).into();
             for key in crate::weld::SIZE_KEYS {
                 settings.size = [((*key).into(), 1.)].into_iter().collect();
+                settings.picks.remove("line");
+                // a spot's count and inset are for a row along an edge (W48), with its other size
+                if *typ == "spot" && matches!(*key, "n" | "o") {
+                    let edge = crate::weld::WeldPick { edge: Some([0., -8., 60.]), face: None, ..face.clone() };
+                    settings.picks.insert("line".into(), vec![edge]);
+                    settings.size.insert(if *key == "n" { "o" } else { "e" }.into(), 2.);
+                }
                 if *typ == "butt" {
                     settings.penetration = if *key == "s" { "partial" } else { "full" }.into();
                     // t is a floating groove's thickness: on a butt weld with a path only
@@ -1877,6 +1884,8 @@ fn a_cut_that_takes_a_whole_body_away_says_so() {
     let pattern = doc
         .add_feature(
             FeatureKind::Pattern {
+                faces: Vec::new(),
+                faces_body: None,
                 body_name_template: None,
                 body_name_start: None,
                 features: vec![FeatureId(mirror)],
@@ -1982,6 +1991,52 @@ fn a_boundary_fill_removing_its_tools_does_not_say_the_cut_removes_them() {
     assert!(m.state().body("Rod").is_none() && m.state().body("Plate").is_some());
     let said = r.warning.clone().unwrap_or_default();
     assert!(!said.contains("removes all of"), "{said:?}");
+}
+
+/// A Combine cut whose tool covers the whole target takes the target out of the design, and says
+/// so as every other cut does. Its tool, consumed by the combine, is not named; a kept tool is
+/// not either. A cut that leaves part of the target says nothing.
+#[test]
+fn a_combine_cut_that_takes_the_whole_target_says_so() {
+    let said = |tool_corner: [&str; 3], tool_size: &str, keep_tools: bool| {
+        let mut doc = Document::new("combine cut");
+        let add = |doc: &mut Document, name: &str, json: serde_json::Value| {
+            let id = doc.add_feature(serde_json::from_value(json).unwrap(), Some(name)).unwrap();
+            if let Some(f) = doc.feature_mut(id) {
+                f.body_names = vec![name.into()];
+            }
+        };
+        add(
+            &mut doc,
+            "Small",
+            serde_json::json!({"type": "box", "corner": ["2", "2", "2"], "length": "4", "width": "4", "height": "4", "operation": "new_body"}),
+        );
+        add(
+            &mut doc,
+            "Big",
+            serde_json::json!({"type": "box", "corner": tool_corner, "length": tool_size, "width": tool_size, "height": tool_size, "operation": "new_body"}),
+        );
+        let cut = doc
+            .add_feature(
+                serde_json::from_value(
+                    serde_json::json!({"type": "combine", "target": "Small", "tools": ["Big"], "operation": "cut", "keep_tools": keep_tools}),
+                )
+                .unwrap(),
+                None,
+            )
+            .unwrap();
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        let r = m.result(cut).unwrap();
+        assert!(r.error.is_none(), "{:?}", r.error);
+        (r.warning.clone().unwrap_or_default(), m.state().body("Small").is_some(), m.state().body("Big").is_some())
+    };
+    // A 10 mm cube from the origin holds the 4 mm cube from (2, 2, 2).
+    assert_eq!(said(["0", "0", "0"], "10", false), ("the cut removes all of `Small`".to_string(), false, false));
+    assert_eq!(said(["0", "0", "0"], "10", true), ("the cut removes all of `Small`".to_string(), false, true));
+    // A 4 mm cube from (4, 2, 2) takes half of it, which is not the whole body.
+    let (half, small, _) = said(["4", "2", "2"], "4", false);
+    assert!(small && !half.contains("removes all of"), "{half:?}");
 }
 
 /// A parameter that drives the first feature of the timeline, with the bodies after it each cut
@@ -3165,7 +3220,7 @@ fn a_body_reads_the_material_its_mass_is_computed_with() {
     let usable = [("Walnut", 0.65), ("Mote", f64::MIN_POSITIVE), ("Limit", MAX_DENSITY)];
     let unusable = [("Broken", -3.0), ("Weightless", 0.0), ("Beyond", MAX_DENSITY.next_up())];
     for (name, density) in usable.into_iter().chain(unusable) {
-        doc.user_materials.push(UserMaterial { name: name.into(), density, appearance: None, physical_card: None });
+        doc.user_materials.push(UserMaterial { name: name.into(), density, appearance: None, physical_card: None, origin: None });
     }
     // (body, its assignment as stored, the material it reads and weighs, that material's density)
     let cases = [
@@ -3284,6 +3339,8 @@ fn copy_lineage_resolves_seed_material_and_respects_overrides() {
     let pat_id = doc
         .add_feature(
             FeatureKind::Pattern {
+                faces: Vec::new(),
+                faces_body: None,
                 body_name_template: None,
                 body_name_start: None,
                 features: Vec::new(),
@@ -3371,6 +3428,8 @@ fn copy_lineage_resolves_seed_material_and_respects_overrides() {
     let join_id = doc
         .add_feature(
             FeatureKind::Pattern {
+                faces: Vec::new(),
+                faces_body: None,
                 body_name_template: None,
                 body_name_start: None,
                 features: Vec::new(),
@@ -3459,6 +3518,73 @@ fn copy_lineage_resolves_seed_material_and_respects_overrides() {
     assert_eq!(doc.body_material("AB_mir"), DEFAULT_MATERIAL);
 }
 
+/// #12982: a design material and a look copied from a library keep their receipts through a save
+/// and a reopen, and a design without receipts saves no `origin` key at all.
+#[test]
+fn library_receipts_save_and_read_back_exactly() {
+    use crate::appearance::Look;
+    use crate::library_origin::LibraryOrigin;
+    let hex = |c: char| c.to_string().repeat(64);
+    let mut doc = Document::new("receipts");
+    doc.user_materials.push(UserMaterial { name: "Plain".into(), density: 1.0, origin: None, appearance: None, physical_card: None });
+    assert!(!doc.to_json().contains("\"origin\""), "a design without receipts saves none");
+    let origin = LibraryOrigin::new("user.shop/material-s355", &hex('a'), &hex('b')).unwrap();
+    doc.user_materials.push(UserMaterial { name: "Copied".into(), density: 7.85, origin: Some(origin), appearance: None, physical_card: None });
+    let receipt = LibraryOrigin::new("user.shop/appearance-oak", &hex('c'), &hex('d'));
+    let look = Look { origin: receipt, ..Look::custom([180, 120, 70], 1.0) };
+    doc.appearances.bodies.insert("Body1".into(), look.clone());
+    let back = Document::from_json(&doc.to_json()).unwrap();
+    assert_eq!(back.user_materials, doc.user_materials);
+    assert_eq!(back.appearances.bodies.get("Body1"), Some(&look));
+    let entry = back.user_materials.get(1).and_then(|m| m.origin.as_ref()).map(LibraryOrigin::entry);
+    assert_eq!(entry, Some("user.shop/material-s355"));
+    // A look given by its values finds the copy; the copy's receipt is not found in a plain look.
+    assert!(look.matches(&Look::custom([180, 120, 70], 1.0)));
+    assert!(!Look::custom([180, 120, 70], 1.0).matches(&look));
+}
+
+/// #12982: a receipt a file holds in a shape no receipt has (the wrong length or case of a hash, an
+/// entry of another library, a 10 KB id, a missing or unknown key) never stops the design from
+/// opening and is never trusted: it reads as damaged and the next save leaves it out.
+#[test]
+fn a_damaged_library_receipt_reads_as_damaged_and_is_not_saved() {
+    let hex = "a".repeat(64);
+    let good = serde_json::json!({"library": "user.shop", "entry": "user.shop/material-s355", "revision": hex, "values": hex});
+    let mut damaged = vec![serde_json::json!("a receipt"), serde_json::json!({"library": "user.shop"}), serde_json::json!(7)];
+    let changes = [
+        ("revision", serde_json::json!("a".repeat(63))),
+        ("values", serde_json::json!("A".repeat(64))),
+        ("entry", serde_json::json!("user.other/material-s355")),
+        ("library", serde_json::json!("x".repeat(10_000))),
+        ("entry", serde_json::json!(format!("user.shop/{}", "y".repeat(10_000)))),
+        ("values", serde_json::json!(5)),
+        ("extra", serde_json::json!(true)),
+    ];
+    for (key, value) in changes {
+        let mut origin = good.clone();
+        origin[key] = value;
+        damaged.push(origin);
+    }
+    let mut doc = Document::new("damaged");
+    doc.user_materials.push(UserMaterial { name: "Copied".into(), density: 1.0, origin: None, appearance: None, physical_card: None });
+    doc.appearances.bodies.insert("Body1".into(), crate::appearance::Look::custom([1, 2, 3], 1.0));
+    let saved: serde_json::Value = serde_json::from_str(&doc.to_json()).unwrap();
+    for origin in damaged {
+        let mut file = saved.clone();
+        file["user_materials"][0]["origin"] = origin.clone();
+        file["appearances"]["bodies"]["Body1"]["origin"] = origin.clone();
+        let read = Document::from_json(&file.to_string()).unwrap_or_else(|e| panic!("{origin}: {e}"));
+        let material = read.user_materials.first().and_then(|m| m.origin.as_ref());
+        let look = read.appearances.bodies.get("Body1").and_then(|l| l.origin.as_ref());
+        assert!(material.is_some_and(|o| o.is_damaged()) && look.is_some_and(|o| o.is_damaged()), "{origin}");
+        assert!(!read.to_json().contains("\"origin\""), "{origin}: a damaged receipt is not saved");
+    }
+    let mut file = saved;
+    file["user_materials"][0]["origin"] = good;
+    let read = Document::from_json(&file.to_string()).unwrap();
+    assert!(read.user_materials[0].origin.as_ref().is_some_and(|o| !o.is_damaged()), "the well-formed receipt reads");
+}
+
 #[test]
 fn propagate_copy_appearances_follows_seed_changes_and_preserves_overrides() {
     use crate::appearance::Look;
@@ -3472,6 +3598,8 @@ fn propagate_copy_appearances_follows_seed_changes_and_preserves_overrides() {
     let pat_id = doc
         .add_feature(
             FeatureKind::Pattern {
+                faces: Vec::new(),
+                faces_body: None,
                 features: Vec::new(),
                 pattern: PatternKind::Rectangular {
                     dir1: Dir(Vec3::X),
@@ -3740,6 +3868,8 @@ fn copies_of_a_join_that_lands_apart_say_the_body_is_in_pieces() {
         placements: Vec::new(),
     };
     let pattern = |tab: u64, along: Vec3, spacing: f64| FeatureKind::Pattern {
+        faces: Vec::new(),
+        faces_body: None,
         body_name_template: None,
         body_name_start: None,
         features: vec![FeatureId(tab)],
@@ -5366,6 +5496,7 @@ fn feature_kind_key_and_type_name_mappings() {
     assert_eq!(FeatureKind::type_name_to_kind_key("EdgeFlangeFeature"), Some("sheet_flange"));
     assert_eq!(FeatureKind::type_name_to_kind_key("RectangularPatternFeature"), Some("pattern"));
     assert_eq!(FeatureKind::type_name_to_kind_key("PathPatternFeature"), Some("pattern"));
+    assert_eq!(FeatureKind::type_name_to_kind_key("TsplineSurfaceFeature"), Some("surface_tspline"));
     assert_eq!(FeatureKind::type_name_to_kind_key("PartingDraftFeature"), Some("parting_draft"));
     assert_eq!(FeatureKind::type_name_to_kind_key("CircularPatternFeature"), Some("pattern"));
     assert_eq!(FeatureKind::type_name_to_kind_key("ExtrudeFeature"), Some("extrude"));
@@ -7802,6 +7933,8 @@ fn capture_position_20644_isolation_for_to_object_mirror_pattern_plane_and_joint
     let pattern_pre = doc
         .add_feature(
             FeatureKind::Pattern {
+                faces: Vec::new(),
+                faces_body: None,
                 body_name_template: None,
                 body_name_start: None,
                 features: Vec::new(),
@@ -8389,7 +8522,9 @@ fn painted_with_faces_matches_per_body_appearance_resolution() {
     // Body 0: explicit body look + two overrides on face 0 (later wins) + one on face 1.
     doc.appearances.bodies.insert(name0.clone(), Look::custom([10, 20, 30], 0.8));
     // Component A (owns body 1): named component look.
-    doc.appearances.components.insert(comp_a, Look { name: "Aluminum - Satin".into(), color: [180, 185, 190], opacity: 1.0, pbr: None });
+    doc.appearances
+        .components
+        .insert(comp_a, Look { name: "Aluminum - Satin".into(), color: [180, 185, 190], opacity: 1.0, pbr: None, origin: None });
     // Body 2 (in comp_b): physical material fallback.
     doc.materials.insert(name2.clone(), "Copper".into());
 
@@ -9371,6 +9506,8 @@ pub(crate) mod copy_lineage {
 
     fn pattern(bodies: Vec<BodyName>, join: bool, components: Vec<u64>) -> FeatureKind {
         FeatureKind::Pattern {
+            faces: Vec::new(),
+            faces_body: None,
             body_name_template: None,
             body_name_start: None,
             features: Vec::new(),
@@ -10068,6 +10205,148 @@ fn a_patterned_hole_that_cuts_every_body_keeps_its_run_on_clear() {
     assert!((got - want).abs() < 1e-6 * want, "block {got}, want {want}: its roof is kept");
 }
 
+#[test]
+fn rename_body_keys_batch_swaps_and_rotates_cycles_simultaneously() {
+    use crate::appearance::{FaceLook, Look};
+    use crate::config::ConfigFaceTarget;
+
+    let mut doc = Document::new("cycle-keys");
+    let red = Look::custom([255, 0, 0], 1.0);
+    let green = Look::custom([0, 255, 0], 1.0);
+    let blue = Look::custom([0, 0, 255], 1.0);
+    doc.materials.insert("Motor (2)".into(), "Steel".into());
+    doc.materials.insert("Bracket".into(), "Aluminum".into());
+    doc.materials.insert("Motor".into(), "Brass".into());
+    doc.file_materials.insert("Motor (2)".into(), "Steel".into());
+    doc.file_materials.insert("Motor".into(), "Brass".into());
+    doc.appearances.bodies.insert("Motor (2)".into(), red.clone());
+    doc.appearances.bodies.insert("Bracket".into(), green.clone());
+    doc.appearances.bodies.insert("Motor".into(), blue.clone());
+    doc.appearances.faces.push(FaceLook {
+        body: "Motor (2)".into(),
+        point: Vec3::ZERO,
+        look: red.clone(),
+        name: Some("f0".into()),
+        strict_name: false,
+        certificate: None,
+    });
+    doc.appearances.faces.push(FaceLook {
+        body: "Bracket".into(),
+        point: Vec3::ZERO,
+        look: green.clone(),
+        name: Some("f1".into()),
+        strict_name: false,
+        certificate: None,
+    });
+    doc.edgeless_bodies.insert("Motor (2)".into());
+    doc.triangle_edge_bodies.insert("Bracket".into());
+    doc.plastic.assigned.insert("Motor (2)".into(), "RuleA".into());
+    doc.plastic.assigned.insert("Motor".into(), "RuleB".into());
+    doc.body_components.insert("Motor (2)".into(), 10);
+    doc.body_components.insert("Bracket".into(), 20);
+    doc.body_components.insert("Motor".into(), 30);
+    doc.print_faces.insert(
+        "Motor (2)".into(),
+        ConfigFaceTarget { body: "Motor (2)".into(), origin_feature: 1, name: "top".into(), point: Vec3::ZERO, certificate: None },
+    );
+    doc.print_faces.insert(
+        "Motor".into(),
+        ConfigFaceTarget { body: "Motor".into(), origin_feature: 1, name: "bot".into(), point: Vec3::ZERO, certificate: None },
+    );
+
+    // 3-cycle: Motor (2) -> Motor, Bracket -> Motor (2), Motor -> Bracket
+    doc.rename_body_keys_batch(&[("Motor (2)".into(), "Motor".into()), ("Bracket".into(), "Motor (2)".into()), ("Motor".into(), "Bracket".into())]);
+
+    assert_eq!(doc.materials.get("Motor").map(String::as_str), Some("Steel"));
+    assert_eq!(doc.materials.get("Motor (2)").map(String::as_str), Some("Aluminum"));
+    assert_eq!(doc.materials.get("Bracket").map(String::as_str), Some("Brass"));
+    assert_eq!(doc.file_materials.get("Motor").map(String::as_str), Some("Steel"));
+    assert_eq!(doc.file_materials.get("Bracket").map(String::as_str), Some("Brass"));
+    assert!(!doc.file_materials.contains_key("Motor (2)"));
+    assert_eq!(doc.appearances.bodies.get("Motor"), Some(&red));
+    assert_eq!(doc.appearances.bodies.get("Motor (2)"), Some(&green));
+    assert_eq!(doc.appearances.bodies.get("Bracket"), Some(&blue));
+    assert_eq!(doc.appearances.faces.iter().find(|f| f.name.as_deref() == Some("f0")).map(|f| f.body.as_str()), Some("Motor"));
+    assert_eq!(doc.appearances.faces.iter().find(|f| f.name.as_deref() == Some("f1")).map(|f| f.body.as_str()), Some("Motor (2)"));
+    assert!(doc.edgeless_bodies.contains("Motor") && !doc.edgeless_bodies.contains("Motor (2)"));
+    assert!(doc.triangle_edge_bodies.contains("Motor (2)") && !doc.triangle_edge_bodies.contains("Bracket"));
+    assert_eq!(doc.plastic.assigned.get("Motor").map(String::as_str), Some("RuleA"));
+    assert_eq!(doc.plastic.assigned.get("Bracket").map(String::as_str), Some("RuleB"));
+    assert_eq!(doc.body_components.get("Motor"), Some(&10));
+    assert_eq!(doc.body_components.get("Motor (2)"), Some(&20));
+    assert_eq!(doc.body_components.get("Bracket"), Some(&30));
+    assert_eq!(doc.print_faces.get("Motor").map(|f| (f.body.as_str(), f.name.as_str())), Some(("Motor", "top")));
+    assert_eq!(doc.print_faces.get("Bracket").map(|f| (f.body.as_str(), f.name.as_str())), Some(("Bracket", "bot")));
+
+    // 2-cycle swap: Motor <-> Bracket (including partial set membership).
+    doc.rename_body_keys_batch(&[("Motor".into(), "Bracket".into()), ("Bracket".into(), "Motor".into())]);
+    assert_eq!(doc.materials.get("Bracket").map(String::as_str), Some("Steel"));
+    assert_eq!(doc.materials.get("Motor").map(String::as_str), Some("Brass"));
+    assert_eq!(doc.appearances.bodies.get("Bracket"), Some(&red));
+    assert_eq!(doc.appearances.bodies.get("Motor"), Some(&blue));
+    assert!(doc.edgeless_bodies.contains("Bracket") && !doc.edgeless_bodies.contains("Motor"));
+    assert_eq!(doc.body_components.get("Bracket"), Some(&10));
+    assert_eq!(doc.body_components.get("Motor"), Some(&30));
+}
+
+#[test]
+fn body_renames_to_composes_cycles_branches_and_truncation() {
+    use std::collections::BTreeMap;
+
+    let d0 = Document::new("Test");
+    let mut d1 = d0.clone();
+    d1.note_body_renames([("A".into(), "T".into())]);
+    assert_eq!(d0, d1, "body_name_log is ignored by Document equality");
+
+    let mut d2 = d1.clone();
+    d2.note_body_renames([("B".into(), "A".into())]);
+    let mut d3 = d2.clone();
+    d3.note_body_renames([("T".into(), "B".into())]);
+
+    let expected_forward = BTreeMap::from([("A".into(), "B".into()), ("B".into(), "A".into())]);
+    let expected_backward = BTreeMap::from([("B".into(), "A".into()), ("A".into(), "B".into())]);
+    assert_eq!(d0.body_renames_to(&d3), expected_forward, "3-step swap A->T, B->A, T->B drops intermediate T");
+    assert_eq!(d3.body_renames_to(&d0), expected_backward);
+    assert!(d3.body_renames_to(&d3).is_empty());
+
+    // Diverging branches after a common prefix compose "undo my suffix, redo theirs".
+    let mut base = Document::new("Branches");
+    base.note_body_renames([("A".into(), "B".into()), ("B".into(), "A".into())]);
+    let mut branch_a = base.clone();
+    branch_a.note_body_renames([("B".into(), "C".into())]);
+    let mut branch_b = base.clone();
+    branch_b.note_body_renames([("A".into(), "D".into())]);
+    assert_eq!(branch_a.body_renames_to(&branch_b), BTreeMap::from([("C".into(), "B".into()), ("A".into(), "D".into())]));
+    assert_eq!(branch_b.body_renames_to(&branch_a), BTreeMap::from([("D".into(), "A".into()), ("B".into(), "C".into())]));
+
+    // Exact 400-entry boundary vs eviction at > 400 entries.
+    let start = Document::new("Cap");
+    let mut doc = start.clone();
+    let mut at_entry_1 = None;
+    let mut at_entry_2 = None;
+    for i in 0..400 {
+        doc.note_body_renames([(format!("B{i}"), format!("B{}", i + 1))]);
+        if i == 0 {
+            at_entry_1 = Some(doc.clone());
+        } else if i == 1 {
+            at_entry_2 = Some(doc.clone());
+        }
+    }
+    assert_eq!(start.body_renames_to(&doc), BTreeMap::from([("B0".into(), "B400".into())]), "400 entries still share empty prefix");
+
+    doc.note_body_renames([("B400".into(), "B401".into())]);
+    assert!(start.body_renames_to(&doc).is_empty(), "truncated log vs empty ancestor has no safe common prefix");
+    assert!(doc.body_renames_to(&start).is_empty());
+    assert!(at_entry_1.unwrap().body_renames_to(&doc).is_empty(), "evicted common id yields empty map");
+    assert_eq!(at_entry_2.unwrap().body_renames_to(&doc), BTreeMap::from([("B2".into(), "B401".into())]), "kept common id still composes");
+
+    let mut reused = d0.clone();
+    reused.note_body_renames([("A".into(), "B".into())]);
+    reused.note_body_renames([("A".into(), "C".into())]);
+    assert_eq!(reused.body_renames_to(&d0), BTreeMap::from([("B".into(), "A".into())]), "a later body that reused A has no name before it existed");
+    assert_eq!(d0.body_renames_to(&reused), BTreeMap::from([("A".into(), "B".into())]), "forward map keeps original A->B");
+}
+
 /// #851's part made as one box less the wall's cylinder (the rig's
 /// `fillets/851-chamfer-knife-edge-tip-2-box-less-cylinder`): a plate x 0..TIP, y -R..0, 10 high,
 /// less the cylinder of radius R about (TIP, -R), whose wall runs out tangent into the back face
@@ -10111,6 +10390,7 @@ fn knife_chamfer_doc(d: f64, measure: crate::ChamferMeasure) -> Document {
             body: None,
             tangent_chain: true,
             measure,
+            corner: crate::ChamferCorner::Mitre,
         },
         None,
     )

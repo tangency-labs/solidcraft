@@ -9,6 +9,7 @@ use serde_json::json;
 use crate::context_menu::{self, Target};
 use crate::scenario::Harness;
 use crate::test_support::click;
+use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::weld_symbol_place::{Resolved, weld_tie};
 use solidcraft_engine::kernel::Body;
 
@@ -212,7 +213,18 @@ fn drivable_joints_exclude_rigid_suppressed_self_and_zero_dof_pairs() {
         j.limits = vec![Some((-1.0, 1.0)); limits];
         j
     };
-    let link = |a: u64, b: u64| MotionLink { a, ia: 0, b, ib: 0, ratio: 1.0, offset: 0.0, coupling: None, lift: Vec::new(), carried_cam: false };
+    let link = |a: u64, b: u64| MotionLink {
+        a,
+        ia: 0,
+        b,
+        ib: 0,
+        ratio: 1.0,
+        offset: 0.0,
+        coupling: None,
+        lift: Vec::new(),
+        carried_cam: false,
+        offset_expr: None,
+    };
     let pair = (ground.min(part), ground.max(part));
     let other_pair = (part.min(other), part.max(other));
     let dof = BTreeMap::from([(ground, 0), (part, 1), (other, 2)]);
@@ -1570,7 +1582,7 @@ fn a_right_click_on_an_annotation_opens_its_menu_and_delete_removes_it() {
         .unwrap();
     let entities = json!([{"vertex": [0, 0, 0], "body": "Box"}, {"vertex": [0, 0, 30], "body": "Box"}]);
     h.app.run("sketch.dimension", json!({"sketch": plane, "entities": entities, "type": "vertical", "text_at": [-20, 15]})).unwrap();
-    let note = h.app.run("note.add", json!({"anchor": [40, 20, 30], "text": "Deburr"})).unwrap()["note"].as_u64().unwrap();
+    let note = ObjectId::from_json(&h.app.run("note.add", json!({"anchor": [40, 20, 30], "text": "Deburr"})).unwrap()["note"]).unwrap();
     h.frames(3);
 
     let row = |name: &str| crate::scenario::handle_at(&format!("row:{name}")).unwrap_or_else(|| panic!("no row {name}"));
@@ -1613,7 +1625,7 @@ fn a_note_written_in_annotate_mode_lies_on_its_plane() {
     let cmds = crate::model_notes::commands(&h.app, &draft, &[]).unwrap();
     assert_eq!(cmds[0].1["plane"], json!(plane), "on the mode's plane");
     h.app.run(&cmds[0].0, cmds[0].1.clone()).unwrap();
-    let loose = h.app.run("note.add", json!({"anchor": [0, 0, 30], "text": "Loose note"})).unwrap()["note"].as_u64().unwrap();
+    let loose = ObjectId::from_json(&h.app.run("note.add", json!({"anchor": [0, 0, 30], "text": "Loose note"})).unwrap()["note"]).unwrap();
     let note = &h.app.session.doc.notes[0];
     assert_eq!((note.component, note.plane), (0, Some(plane)));
     h.frames(3);
@@ -1623,8 +1635,9 @@ fn a_note_written_in_annotate_mode_lies_on_its_plane() {
     assert!(at("Notes") < at("Loose note"), "a note on no plane stays in Notes");
     // Hiding the plane hides its note; the loose one stays.
     h.app.run("annotation.plane.edit", json!({"plane": plane, "set": {"hidden": true}})).unwrap();
-    let shown =
-        |h: &Harness, id: u64| h.app.session.doc.notes.iter().find(|n| n.id == id).is_some_and(|n| crate::model_annotations::note_shown(&h.app, n));
+    let shown = |h: &Harness, id: ObjectId| {
+        h.app.session.doc.notes.iter().find(|n| n.id == id).is_some_and(|n| crate::model_annotations::note_shown(&h.app, n))
+    };
     let first = h.app.session.doc.notes[0].id;
     assert!(!shown(&h, first) && shown(&h, loose));
     // Deleting the plane takes its note, one step that Undo brings back.
@@ -1669,7 +1682,8 @@ fn dragging_a_datum_moves_it_on_its_plane_in_one_step() {
 fn a_welds_symbol_is_drawn_at_its_joint_and_its_eye_hides_it() {
     let mut h = Harness::new();
     h.app.ui.show_browser = true;
-    let id = plated_base(&mut h, 1, 20.0, false)[0];
+    // a weld is placed on its joint (no weld placed nowhere, 18 Dec): a plate on a base
+    let [id] = plated_base(&mut h, 1, 20.0, false)[..] else { panic!("one weld") };
     h.frames(3);
     let rect = crate::model_weld_symbols::drawn_rect(id).expect("the symbol is drawn");
     assert!(rect.width() > 10.0 && rect.height() > 10.0, "{rect:?}");
@@ -1777,7 +1791,7 @@ fn dragging_a_weld_symbols_arrow_slides_it_along_the_joint_in_one_step() {
     let face = |h: &Harness, body: &str, n: [f64; 3]| {
         let state = h.app.session.model.state();
         let b = &state.body(body).unwrap().body;
-        (0..b.record().faces.len())
+        (0..b.face_count())
             .find(|&f| b.planar_face(f).and_then(|p| p.x.cross(p.y).normalized()).is_some_and(|m| m.dot(cad_values::Vec3::from(n)) > 1.0 - 1e-9))
             .unwrap()
     };
@@ -1808,13 +1822,13 @@ fn weld_symbols_on_the_model_follow_the_panel_and_draw_each_spot() {
     let mut h = Harness::new();
     h.app.home.open = false;
     h.app.run("solid.box", json!({"length": 80, "width": 40, "height": 30, "body_name": "Box"})).unwrap();
-    let points = json!({"point": [{"point": [10, 10, 30]}, {"point": [30, 10, 30]}, {"point": [50, 10, 30]}]});
-    let each = h.app.run("weld.create", json!({"weld_type": "spot", "size": {"d": "6"}, "picks": points})).unwrap()["id"].as_u64().unwrap();
-    // a row of its own: a second weld in the same places is refused
-    let points = json!({"point": [{"point": [10, 30, 30]}, {"point": [30, 30, 30]}, {"point": [50, 30, 30]}]});
-    let once = h.app.run("weld.create", json!({"weld_type": "spot", "size": {"d": "6"}, "picks": points, "spots_grouped": true})).unwrap()["id"]
-        .as_u64()
-        .unwrap();
+    let points = |y: f64| json!({"point": [{"point": [10, y, 30]}, {"point": [30, y, 30]}, {"point": [50, y, 30]}]});
+    let each = h.app.run("weld.create", json!({"weld_type": "spot", "size": {"d": "6"}, "picks": points(10.0)})).unwrap()["id"].as_u64().unwrap();
+    // a row of its own: the same spots twice are one weld already there (edit it instead)
+    let once =
+        h.app.run("weld.create", json!({"weld_type": "spot", "size": {"d": "6"}, "picks": points(30.0), "spots_grouped": true})).unwrap()["id"]
+            .as_u64()
+            .unwrap();
     h.frames(3);
     assert_eq!(crate::model_weld_symbols::drawn_count(each), 3);
     assert_eq!(crate::model_weld_symbols::drawn_count(once), 1);
@@ -1870,8 +1884,8 @@ fn weld_symbols_on_the_model_take_their_own_look_over_the_designs() {
 fn a_weld_rows_eye_hides_only_its_own_symbol() {
     let mut h = Harness::new();
     h.app.ui.show_browser = true;
-    let ids = plated_base(&mut h, 2, 40.0, false);
-    let (first, second) = (ids[0], ids[1]);
+    // two welds each placed on a joint of its own (no weld placed nowhere, 18 Dec)
+    let [first, second] = plated_base(&mut h, 2, 40.0, false)[..] else { panic!("two welds") };
     h.frames(3);
     assert!(crate::model_weld_symbols::drawn_rect(first).is_some() && crate::model_weld_symbols::drawn_rect(second).is_some());
     let steps = h.app.session.undo.len();
@@ -1905,7 +1919,7 @@ fn plated_base(h: &mut Harness, n: usize, pitch: f64, holes: bool) -> Vec<u64> {
         h.app
             .run(
                 "solid.box",
-                json!({"length": 8, "width": 40, "height": 32, "corner": [at(i), -20, 8], "operation": "new", "body_name": format!("P{i}")}),
+                json!({"length": 8, "width": 40, "height": 32, "corner": [at(i), -20, 8], "operation": "new", "body_name": format!("P{i}"), "name": format!("p{i}")}),
             )
             .unwrap();
     }
@@ -2206,7 +2220,7 @@ fn the_rings_delete_is_on_for_a_joint_picked_in_the_browser() {
 fn delete_after_picking_a_joint_leaves_the_note_that_was_selected() {
     let mut h = harness();
     let hinge = id(&h, "Hinge");
-    let note = h.app.run("note.add", json!({"anchor": [0, 0, 10], "text": "Keep me"})).unwrap()["note"].as_u64().unwrap();
+    let note = ObjectId::from_json(&h.app.run("note.add", json!({"anchor": [0, 0, 10], "text": "Keep me"})).unwrap()["note"]).unwrap();
     h.frames(3);
     crate::model_notes::select(&mut h.app, Some(note));
     h.frames(2);
