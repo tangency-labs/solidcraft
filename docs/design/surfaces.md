@@ -27,6 +27,12 @@ Most surface tools are choices around five jobs. Start from these.
 | Join sheets | `solidcore_ops::stitch` | Check that the edges you meant to join did join. Counting edges can mislead when a stitch splits one. |
 | Match a neighbour's tangent or curvature | `crates/kernel-solidcore/src/bridge.rs` for blends between edges, `crates/kernel-solidcore/src/fill.rs` for patches | Patches use different maths on purpose. Lofts blend their ends in `solidcore/crates/solidcore-kernel/src/sweep/section_blend.rs`. |
 
+## T-spline surfaces
+
+A T-spline Surface (`surface.tspline`, #32745) is built from its own control points, so making and shaping one uses none of the five jobs. Its maths is reached through the kernel interface (`TSplines` in kernel-api). The result is an ordinary sheet, so every other surface tool should take it.
+
+The jobs matter again where a T-spline meets a model. JesperWe has described plans on #32924 to attach a side to edges at touch, tangent or curvature, and to fill a hole or replace a face. See question 6.
+
 ## Names
 
 New parameters use these. Released names stay as they are, so scripts keep working.
@@ -58,4 +64,5 @@ Three open PRs use these forms: #35565 (a list), #36286 (both) and #36280 (the e
 3. **Default continuity.** Patch and Loft start at `g0`, Blend at `g1` and Match at `g2`. Is each one intended?
 4. **Smooth chains.** Fillet follows them by default and Surface Offset doesn't. What should a new surface tool do?
 5. **A pick on an edge two faces share.** Rebuild Surface refuses it, and Offset takes one of the faces. Should new tools refuse?
-6. **Who decides.** Weld design decisions have one owner (#24180). Do surfaces need the same, and who?
+6. **T-splines that meet a model.** Attaching a side and filling a hole do work that Match and Patch also do. Which parts should be shared, such as reading the neighbour's tangent and curvature or measuring the gap, and when should someone pick one tool over the other?
+7. **Who decides.** Weld design decisions have one owner (#24180). Do surfaces need the same, and who?

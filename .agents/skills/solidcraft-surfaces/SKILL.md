@@ -5,7 +5,7 @@ description: "Use when adding or changing a surface command or the code behind i
 
 # Surface rules
 
-For `surface.*` commands and the code behind them. The shared routines, parameter names and open questions are in `docs/design/surfaces.md`. These rules add to `.agents/skills/solidcraft-kernel-rules/SKILL.md` (one implementation, tests with derived values) and `.agents/skills/solidcraft-file-formats/SKILL.md` (saved designs).
+For `surface.*` commands and the code behind them, T-spline Surface included. Forms (`form.*`) are separate. The shared routines, parameter names and open questions are in `docs/design/surfaces.md`. These rules add to `.agents/skills/solidcraft-kernel-rules/SKILL.md` (one implementation, tests with derived values) and `.agents/skills/solidcraft-file-formats/SKILL.md` (saved designs).
 
 ## Every surface change
 1. **What builds correctly on main keeps building.** If a new method fails on an input main handled, fall back to main's result. Always pass on a cancel. A result that was invalid may become a refusal.
@@ -18,8 +18,8 @@ For `surface.*` commands and the code behind them. The shared routines, paramete
 
 ## A new command or option as well
 8. **Name the nearest tool**, open PRs included, and say why this isn't an option on it.
-9. **Start from the shared jobs** in the doc: extend, trim, offset, join, match.
+9. **Start from the shared jobs** in the doc, where one applies: extend, trim, offset, join, match.
 10. **State the accuracy.** Hold a documented tolerance, or give the error in the reply, and say whether it is proven or sampled.
-11. **Say whether it changes a body or makes one.** A changed body keeps its name and its face names.
+11. **Say whether it makes a body, changes one, or edits a feature** (as `surface.tspline.move_points` does). A changed body keeps its name and its face names.
 12. **Use the parameter names** in the doc. Released names stay.
-13. **Test or refuse by name:** a plane, a cylinder and a spline face; a trimmed edge; a hole; several faces; a closed sheet.
+13. **If it takes faces, edges or sheets, test each of these or refuse it by name:** a plane, a cylinder and a spline face; a trimmed edge; a hole; several faces; a closed sheet.
