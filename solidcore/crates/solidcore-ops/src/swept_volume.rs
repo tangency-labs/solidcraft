@@ -1266,6 +1266,10 @@ pub fn swept_volume_along_curve(body: &Body, path: &[crate::sweep::Curve]) -> Re
 /// ([`kernel::planar::region_loops`]), from its corners' paths and its edges' envelopes fitted
 /// to a ten-millionth of the motion's size, and extruded ([`crate::prism::extrude_planar_regions`]).
 ///
+/// A slit in that region narrower than 40 ten-millionths of the motion's size and no deeper than
+/// about twice that may be closed up **without a refusal or any other sign** (on a 10 mm part,
+/// some 1e-4 mm wide and 2e-4 mm deep). A caller such a slit matters to must look for it.
+///
 /// # Errors
 /// - [`Error::Unsupported`] with the reason: a body other than a ball or such a prism (its
 ///   envelope under such a motion is not built yet), a motion that does not move a ball, a
