@@ -1822,6 +1822,12 @@ impl ModelState {
         self.net_edits.get(&feature)
     }
 
+    /// What Surface from Net `feature` made in this evaluation: the face's degrees, counts and
+    /// knots, whether it closes, its poles and creases.
+    pub fn net_sheet_report(&self, feature: u64) -> Option<&kernel::nets::NetSheet> {
+        self.net_sheets.get(&feature)
+    }
+
     /// What dogbone `feature` relieved and skipped in this evaluation.
     pub fn dogbone_report(&self, feature: u64) -> Option<&crate::dogbone::DogboneReport> {
         self.dogbones.get(&feature)
@@ -2047,6 +2053,8 @@ pub struct ModelState {
     /// What each Rebuild Surface did (by feature id): each face's nets and certified bound, each
     /// edge's kind, for its result.
     pub(crate) net_edits: BTreeMap<u64, kernel::nets::NetEdited>,
+    /// What each Surface from Net made (by feature id), for its result.
+    pub(crate) net_sheets: BTreeMap<u64, kernel::nets::NetSheet>,
     /// What each living hinge cut (by feature id), for its result.
     living_hinges: BTreeMap<u64, living_hinge::HingeReport>,
     /// What each Tab and Slot did (by feature id), for its result.
@@ -2282,6 +2290,7 @@ impl ModelState {
             feature_bodies,
             parting_drafts,
             net_edits,
+            net_sheets,
             tab_slots,
             living_hinges,
             mating,
@@ -2327,6 +2336,7 @@ impl ModelState {
             feature_bodies: feature_bodies.clone(),
             parting_drafts: parting_drafts.clone(),
             net_edits: net_edits.clone(),
+            net_sheets: net_sheets.clone(),
             tab_slots: tab_slots.clone(),
             living_hinges: living_hinges.clone(),
             mating: mating.clone(),
@@ -4038,7 +4048,8 @@ impl ChainGrid2 {
 
 impl ModelState {
     /// Rough heap footprint of this state's own containers (`ModelBody` slots and metadata
-    /// collections), excluding shared `Body` geometry and `SolvedSketch` payloads.
+    /// collections, the Rebuild Surface and Surface from Net reports among them: each state holds
+    /// its own copy of those maps), excluding shared `Body` geometry and `SolvedSketch` payloads.
     fn container_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             .saturating_add(self.bodies.capacity().saturating_mul(std::mem::size_of::<ModelBody>()))
@@ -4050,6 +4061,8 @@ impl ModelState {
             .saturating_add(self.modelled_threads.values().map(Vec::len).sum::<usize>().saturating_mul(192))
             .saturating_add(self.construct.len().saturating_mul(192))
             .saturating_add(self.frame_members.capacity().saturating_mul(std::mem::size_of::<crate::frame::MemberRecord>()))
+            .saturating_add(self.net_edits_bytes())
+            .saturating_add(self.net_sheets_bytes())
     }
 
     /// Rough heap footprint, for the evaluation cache's byte budget. The bodies' B-rep
@@ -4065,6 +4078,7 @@ impl ModelState {
             + self.modelled_threads.values().map(Vec::len).sum::<usize>() * 192
             + self.construct.len() * 192
             + self.net_edits_bytes()
+            + self.net_sheets_bytes()
     }
 
     /// The heap the Rebuild Surface reports hold ([`ModelState::net_edits`]): each report's faces
@@ -4078,6 +4092,24 @@ impl ModelState {
                     .capacity()
                     .saturating_mul(std::mem::size_of::<kernel::nets::FaceEdited>())
                     .saturating_add(r.edges.capacity().saturating_mul(std::mem::size_of::<kernel::nets::EdgeEdited>()))
+                    .saturating_add(64)
+            })
+            .fold(0, usize::saturating_add)
+    }
+
+    /// The heap the Surface from Net reports hold ([`ModelState::net_sheets`]): each report's knots,
+    /// poles and creases and its node in the map. Cloned with the state, as the rebuild reports
+    /// are, so [`ModelState::added_bytes`] counts it in full too.
+    fn net_sheets_bytes(&self) -> usize {
+        self.net_sheets
+            .values()
+            .map(|r| {
+                let knots = r.knots.iter().map(Vec::capacity).fold(0, usize::saturating_add);
+                knots
+                    .saturating_mul(std::mem::size_of::<f64>())
+                    .saturating_add(r.poles.capacity().saturating_mul(std::mem::size_of::<kernel::nets::BoxSide>()))
+                    .saturating_add(r.creases.capacity().saturating_mul(std::mem::size_of::<kernel::nets::NetCrease>()))
+                    .saturating_add(std::mem::size_of::<kernel::nets::NetSheet>())
                     .saturating_add(64)
             })
             .fold(0, usize::saturating_add)
@@ -4108,6 +4140,7 @@ impl ModelState {
             + self.modelled_threads.values().map(Vec::len).sum::<usize>() * 192
             + self.construct.len() * 192
             + self.net_edits_bytes()
+            + self.net_sheets_bytes()
     }
 
     pub fn body(&self, name: &str) -> Option<&ModelBody> {
@@ -9668,6 +9701,12 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 reads.placed_body(st, &body.0);
             }
         }
+        FeatureKind::SolidSweep { path_sketch, tool, .. } => {
+            if let Some(sketch) = path_sketch {
+                read_mapped_sketch(&mut reads, sketch.0);
+            }
+            reads.placed_body(st, &tool.0);
+        }
         FeatureKind::FrameMember { path_sketch: Some(p), .. } => {
             read_mapped_sketch(&mut reads, p.0);
         }
@@ -9905,10 +9944,13 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
         }
         // A mutual trim, and a fillet or chamfer of two surfaces, cut the second body where it is
         // shown from the first.
-        FeatureKind::SurfaceTrim { body, with: Some(with), .. } => {
+        FeatureKind::SurfaceTrim { body, with: Some(with), with_more, .. } => {
             frame = st.and_then(|st| st.body(body)).map(|b| body_world(doc, b));
             reads.placed_body(st, body);
             reads.placed_body(st, with);
+            for other in with_more {
+                reads.placed_body(st, other);
+            }
         }
         FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => {
             frame = st.and_then(|st| st.body(&a.body)).map(|b| body_world(doc, b));
@@ -10023,6 +10065,15 @@ fn stored_placement_digest(doc: &Document, f: &Feature, st: Option<&ModelState>,
                 reads.body(doc, st, body);
             }
         }
+        // A pattern of picked faces moves its copies into the frame of the body the faces are on
+        // (`eval_pattern_faces::evaluate`): moving that body's component, or the pattern's own,
+        // relative to the other builds it again. With no body named it takes the one nearest the
+        // faces, so every body's placement is read.
+        FeatureKind::Pattern { faces, faces_body, .. } if !faces.is_empty() => match (st, faces_body) {
+            (_, Some(name)) => reads.placed_body(st, name),
+            (Some(st), None) => reads.bodies.extend(st.bodies.iter().map(|b| b.name.clone())),
+            (None, None) => reads.all = true,
+        },
         // A pattern of bodies copies them along its directions or about its axis in its own
         // component's frame, so it follows where each body it copies is placed relative to that
         // frame: copies of a root block, patterned in a component, move with the component.
@@ -14656,11 +14707,13 @@ fn takes_material(doc: &Document, f: &Feature, depth: usize) -> bool {
         | FeatureKind::Loft { operation, .. }
         | FeatureKind::Sweep { operation, .. }
         | FeatureKind::Pipe { operation, .. }
+        | FeatureKind::SolidSweep { operation, .. }
         | FeatureKind::Coil { operation, .. }
         | FeatureKind::BoundaryFill { operation, .. }
         | FeatureKind::Thicken { operation, .. }
         | FeatureKind::SurfaceNetwork { operation, .. }
         | FeatureKind::Combine { operation, .. } => matches!(operation, Operation::Cut | Operation::Intersect),
+        FeatureKind::Pattern { faces, .. } if !faces.is_empty() => true,
         FeatureKind::Pattern { features, bodies, .. } | FeatureKind::Mirror { features, bodies, .. } if bodies.is_empty() => {
             depth < MAX_NESTING && features.iter().filter_map(|id| doc.feature(id.0)).any(|g| !g.suppressed && takes_material(doc, g, depth + 1))
         }
@@ -14880,6 +14933,7 @@ pub fn keeps_removed_material(kind: &FeatureKind) -> bool {
         | FeatureKind::Loft { operation, .. }
         | FeatureKind::Sweep { operation, .. }
         | FeatureKind::Pipe { operation, .. }
+        | FeatureKind::SolidSweep { operation, .. }
         | FeatureKind::Coil { operation, .. }
         | FeatureKind::Thicken { operation, .. } => *operation == Operation::Cut,
         _ => false,
@@ -14906,6 +14960,7 @@ pub fn feature_operation(f: &Feature) -> Option<Operation> {
         | FeatureKind::Loft { operation, .. }
         | FeatureKind::Sweep { operation, .. }
         | FeatureKind::Pipe { operation, .. }
+        | FeatureKind::SolidSweep { operation, .. }
         | FeatureKind::Coil { operation, .. }
         | FeatureKind::BoundaryFill { operation, .. }
         | FeatureKind::Thicken { operation, .. }
@@ -15761,6 +15816,20 @@ fn apply_traced_with(
     // target is not dropped here, and a tool that is itself a surface keeps its targets.
     if op == Operation::Join && !named && tools.iter().all(|t| !t.body.is_mesh() && !t.body.is_surface()) {
         target_idx.retain(|&i| state.bodies.get(i).is_none_or(|b| !b.is_surface()));
+    }
+    // A Solid Sweep's tool stays as it is: its swept volume holds where it starts, so a cut would
+    // remove it and a join swallow it. Left out of the bodies taken by default, refused by name.
+    if op != Operation::NewBody
+        && let Some(carried) = solid_sweep::carried_index(state, f)
+        && target_idx.contains(&carried)
+    {
+        if named {
+            let tool = state.bodies.get(carried).map_or("", |b| b.name.as_str());
+            return Err(DocError::Invalid(format!(
+                "solid sweep: `{tool}` is the tool, which stays as it is; pick the other bodies the sweep works on"
+            )));
+        }
+        target_idx.retain(|&i| i != carried);
     }
     // Bodies that take part besides the feature's own targets: the body a Join extrude runs to
     // joins with the tool (#6424), when it is in the feature's own component. A body of another
@@ -23941,6 +24010,7 @@ fn feature_tools_with_constructor(
             let plane = Plane::from_normal(start, t).ok_or_else(|| DocError::Invalid("pipe profile plane".into()))?;
             Ok(vec![tool(kernel::sweep(&plane, &region, &segs)?)])
         }
+        FeatureKind::SolidSweep { .. } => Ok(unnamed(vec![solid_sweep::tool(doc, vals, f, st)?])),
         FeatureKind::Box { corner, length, width, height, centred, turn, .. } => {
             let s = Vec3::new(val(vals, length, Kind::Length)?, val(vals, width, Kind::Length)?, val(vals, height, Kind::Length)?);
             let pivot = point(vals, corner)?;
@@ -24996,7 +25066,7 @@ pub(crate) fn feature_op(f: &Feature) -> (Operation, Vec<String>) {
         | FeatureKind::Cone { operation, .. }
         | FeatureKind::Wedge { operation, .. } => (*operation, Vec::new()),
         FeatureKind::Hole { .. } => (Operation::Cut, Vec::new()),
-        FeatureKind::Pipe { operation, targets, .. } => (*operation, crate::plain(targets)),
+        FeatureKind::Pipe { operation, targets, .. } | FeatureKind::SolidSweep { operation, targets, .. } => (*operation, crate::plain(targets)),
         FeatureKind::Loft { operation, targets, .. } | FeatureKind::Sweep { operation, targets, .. } => (*operation, crate::plain(targets)),
         FeatureKind::Coil { operation, targets, .. } => (*operation, crate::plain(targets)),
         FeatureKind::CellGrid { targets, mode, .. } => (
@@ -28548,6 +28618,12 @@ fn copy_plan<'a>(
                 continue;
             }
             let src = source_feature(doc, *id)?;
+            if matches!(&src.kind, FeatureKind::Pattern { faces, .. } if !faces.is_empty()) {
+                return Err(DocError::Invalid(format!(
+                    "{} is a pattern of faces, which cannot be copied again yet: pattern the same faces with the second layout",
+                    src.name
+                )));
+            }
             // The Moves made on its bodies after `src` and before the pattern or mirror that
             // copies it (`within`): a copy is first carried the way they carried `src`'s result.
             // A source that copies its bodies as they are now needs no carry; nested under an
@@ -29200,6 +29276,8 @@ fn replayed_face_owner(st: &ModelState, copies: &[(usize, usize)], at: Vec3) -> 
     hit.ok_or_else(|| DocError::Invalid(format!("no copied body contains the face at {at}")))
 }
 
+#[path = "eval_pattern_faces.rs"]
+mod pattern_faces;
 #[path = "eval_pattern_markers.rs"]
 mod pattern_markers;
 #[path = "eval_pattern_members.rs"]
@@ -32035,6 +32113,8 @@ mod net_edit;
 mod release;
 #[path = "eval_shaft_spline.rs"]
 mod shaft_spline;
+#[path = "eval_solid_sweep.rs"]
+pub(crate) mod solid_sweep;
 pub use shaft_spline::{shaft_radius_at, spline_start_at};
 #[path = "eval_surface.rs"]
 mod surface;
@@ -34744,6 +34824,7 @@ fn eval_feature_kind(
         | FeatureKind::SurfaceRuled { .. }
         | FeatureKind::SurfaceUntrim { .. } => surface::eval(doc, vals, f, st, warning),
         FeatureKind::SurfaceRebuild { .. } => net_edit::eval(vals, f, st, warning),
+        FeatureKind::SurfaceFromNet { .. } => net_edit::eval_from_net(f, st),
         FeatureKind::EditFace { .. } => edit_face::eval(f, st, warning),
         FeatureKind::Emboss { .. }
         | FeatureKind::Rib { .. }
@@ -34756,6 +34837,7 @@ fn eval_feature_kind(
         }
         FeatureKind::Extrude { operation, targets, target_features, .. }
         | FeatureKind::Pipe { operation, targets, target_features, .. }
+        | FeatureKind::SolidSweep { operation, targets, target_features, .. }
         | FeatureKind::Revolve { operation, targets, target_features, .. }
         | FeatureKind::Loft { operation, targets, target_features, .. }
         | FeatureKind::Coil { operation, targets, target_features, .. }
@@ -35783,7 +35865,7 @@ fn eval_feature_kind(
             finish_split(doc, st, f, &mb, i, parts)?;
             Ok(())
         }
-        FeatureKind::Pattern { features, pattern, bodies, placements, join, body_name_template, body_name_start, .. } => {
+        FeatureKind::Pattern { features, pattern, bodies, placements, join, body_name_template, body_name_start, faces, faces_body, .. } => {
             let is_comp_pattern = doc.validate_component_pattern(f.id)?;
             if body_name_template.is_some() && (is_comp_pattern || *join) {
                 return Err(DocError::Invalid("body_name_template requires separate body copies (join: false)".into()));
@@ -35797,6 +35879,9 @@ fn eval_feature_kind(
                 return Ok(());
             }
             let mats = own_copies(doc, vals, st, f)?;
+            if !faces.is_empty() {
+                return pattern_faces::evaluate(doc, f, st, faces, faces_body, &mats, warning);
+            }
             warn_inactive_pattern_skips(doc, st, f, warning)?;
             let before = st.bodies.len();
             if bodies.is_empty() {
@@ -37875,6 +37960,7 @@ fn drawn_tools_change_bodies(kind: &FeatureKind) -> bool {
         | FeatureKind::Loft { operation, .. }
         | FeatureKind::Sweep { operation, .. }
         | FeatureKind::Pipe { operation, .. }
+        | FeatureKind::SolidSweep { operation, .. }
         | FeatureKind::Coil { operation, .. }
         | FeatureKind::Thicken { operation, .. }
         | FeatureKind::BoundaryFill { operation, .. } => *operation != Operation::NewBody,

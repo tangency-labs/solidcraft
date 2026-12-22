@@ -73,7 +73,7 @@ pub use splitface::{
 pub use surface_trim::trim_keep;
 pub use surfaces::thicken;
 pub use surfaces::{loft_sheet_end_frames, loft_shown};
-pub use swept_volume::swept_volume;
+pub use swept_volume::{swept_volume, swept_volume_along};
 #[cfg(test)]
 mod chamfer_sides_curved_tests;
 #[cfg(test)]
@@ -585,6 +585,7 @@ pub use point_path::piece_points;
 pub use point_path::piece_spans;
 pub use point_path::point_path_points;
 pub use point_path::project_onto_face;
+pub use point_path::projection_folds;
 pub use point_path::sketch_record_curve;
 pub use polybool::faceted_boolean;
 pub use polyhedron::HalfSpace;

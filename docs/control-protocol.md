@@ -478,7 +478,7 @@ app has replaced it: it names another port, or another app now holds that port's
 Flatpak windows, each with its own loopback, can listen on the same port number). It holds only
 the port, never the token. `solidcraft-cli mcp` with no
 arguments reads it, checks that something listens there and bridges to that app; with no app
-running, or with `--headless`, it runs a session of its own. `--connect HOST:PORT` and the
+running, or with `--headless`, it runs a session of its own. `--connect 127.0.0.1:PORT` (only an address on this machine: loopback or `localhost`) and the
 other arguments still decide first. With several windows open, the most recently started one is
 the one found; use `--connect` for another.
 
@@ -1828,3 +1828,13 @@ the close and keeps every remaining tab open, including tabs already saved succe
 `engine.execute` save commands continue to require paths and never open pickers.
 With `ui.prefs {"save_prompt_one_at_a_time":true}`, the previous individual prompts
 are used instead (default: false). One unsaved target always uses the original prompt.
+
+Command catalogue entries (`engine.commands`, `solidcraft-cli commands`, and MCP
+`list_commands` with `compact: false`) include `ribbon`, a list of default built-in
+placements `{tab, group, label, in_menu}`. Names are English captions; `in_menu`
+marks a group menu entry rather than a promoted button. For example, `sketch.create`
+includes Model › Sketch › New Sketch, and `parameters.change` includes Configure.
+An empty list means the command has no ribbon placement. These defaults precede
+user customisation and responsive overflow. The existing `label`, `tab`, and
+`panel` fields retain the command's own label and legacy categories; they do not
+describe ribbon placement. MCP field projections can omit `ribbon`.

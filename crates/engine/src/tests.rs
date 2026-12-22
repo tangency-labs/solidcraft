@@ -2266,6 +2266,7 @@ mod component_frames;
 mod curvature_radius;
 mod curved_seam_round;
 mod drafted_off_xy_saved;
+mod fillet_cone_run_out_saved;
 mod flush_join_loft;
 mod gltf_import;
 mod import_component;
@@ -2294,6 +2295,7 @@ mod sphere_lens;
 mod spiral_join;
 mod step_import_options;
 mod sweep_into_itself;
+mod thin_lens_saved;
 mod xz_plane;
 
 /// Plan area a round of radius `r` fills at the concave corner `x` where circles (c1, r1) and
