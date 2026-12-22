@@ -1707,6 +1707,7 @@ pub(super) fn replace_with_link(s: &mut Session, p: &Value) -> Result<Value> {
         d.components.retain(|c| c.id != t);
         d.remove_configuration_components(&[t]);
         d.appearances.components.remove(&t);
+        d.identification.assemblies.remove(&t);
         // What was set on its bodies by name (materials, looks, offsets, configuration columns and
         // the like): a later body given one of those names must not take it up.
         d.forget_bodies(&sc.bodies);
@@ -3994,13 +3995,15 @@ mod tests {
         run(&mut part, "file.save", json!({"path": file}));
         let mut s = Session::default();
         let linked = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
-        run(&mut s, "component.create", json!({"name": "Copy", "grounded": false}));
+        let copy = run(&mut s, "component.create", json!({"name": "Copy", "grounded": false}))["component"].as_u64().unwrap();
+        run(&mut s, "appearance.identification_color", json!({"component": copy, "color": "#ff0000"}));
         run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 5, "body_name": "Nub"}));
         run(&mut s, "body.edge_lines", json!({"body": "Nub", "show": false}));
         run(&mut s, "body.print_face", json!({"body": "Nub", "point": [5, 10, 0]}));
         run(&mut s, "component.activate", json!({"component": 0}));
         run(&mut s, "component.replace_with_link", json!({"component": "Copy", "with": linked}));
         run(&mut s, "solid.box", json!({"length": 3, "width": 3, "height": 3, "corner": [50, 0, 0], "body_name": "Nub"}));
+        assert!(!s.doc.identification.assemblies.contains_key(&copy));
         assert!(!s.doc.edgeless_bodies.contains("Nub"), "{:?}", s.doc.edgeless_bodies);
         assert!(!s.doc.print_faces.contains_key("Nub"), "{:?}", s.doc.print_faces.keys().collect::<Vec<_>>());
         let _ = std::fs::remove_dir_all(&dir);
