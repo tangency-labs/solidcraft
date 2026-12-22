@@ -2,7 +2,7 @@
 //! points, as one smooth spline face, the body still an exact solid.
 //!
 //! Two steps, each on a copy. [`cut`] draws the rectangle on the face and cuts it out as a face of
-//! its own ([`split_face_by_curves`]); the rest of the face stays on its own surface.
+//! its own ([`split_face_into`]); the rest of the face stays on its own surface.
 //! [`raise`] fits the heights as an offset field and puts the raised surface in that face's place
 //! ([`solidcore::surface::relief_field`]). Its four edges and every other face stay as they are, and
 //! the relief leaves them with the face's own tangent plane and curvature. Ops sequences the
@@ -29,7 +29,7 @@ use crate::order::Order;
 use crate::session::{read_body, run, with_body, Answer};
 use crate::surface::{record, sheet_starting};
 use crate::sweep::Curve;
-use crate::trim::split_face_by_curves;
+use crate::trim::split_face_into;
 use crate::Error;
 
 /// Where a relief lies on its face.
@@ -280,15 +280,14 @@ fn cut_out(
     drawn: &Outline,
     tolerance: f64,
 ) -> Result<Option<(Body, usize)>, Error> {
-    let (made, regions) = match split_face_by_curves(body, order, face, curves, tolerance) {
+    let (made, regions) = match split_face_into(body, order, face, curves, tolerance) {
         Ok(cut) => cut,
         Err(Error::CurveDoesNotCut) => return Ok(None),
         Err(e) => return Err(e),
     };
     let (after, _) = made.to_record()?;
     Ok(regions
-        .iter()
-        .map(|r| r.face)
+        .into_iter()
         .find(|&f| is_whole(&after, f, drawn))
         .map(|f| (made, f)))
 }

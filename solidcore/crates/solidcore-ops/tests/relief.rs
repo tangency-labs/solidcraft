@@ -472,3 +472,39 @@ fn a_relief_sunk_into_a_cylinders_hidden_hollow_is_refused() {
         assert_eq!(sunk(1.0), Ok(()), "{name}");
     }
 }
+
+/// A picture small against its face is cut out of it and raised as any other: in the middle, turned, off
+/// the middle, and round a long cylinder.
+#[test]
+fn a_relief_small_against_its_face_is_raised() {
+    let up = |b: &Body, at: P3, n: P3, rect: &Rect, cell: f64| {
+        let (body, _, _, how) =
+            raised(b, face_at(b, at, n), rect, &fine(cell, 1e-3), &|_| 1.0).unwrap();
+        (volume(&body) - volume(b), how.spans)
+    };
+    let wide = make_box([0.0; 3], [600.0, 400.0, 10.0]).unwrap();
+    for (centre, x, size) in [
+        ([300.0, 200.0, 10.0], [1.0, 0.0, 0.0], [30.0, 20.0]),
+        ([300.0, 200.0, 10.0], [0.8, 0.6, 0.0], [30.0, 20.0]),
+        ([300.0, 200.0, 10.0], [1.0, 0.0, 0.0], [3.0, 2.0]),
+        ([171.0, 93.0, 10.0], [1.0, 0.0, 0.0], [6.0, 4.0]),
+    ] {
+        let rect = Rect { centre, x, size };
+        let (added, [n, m]) = up(
+            &wide,
+            [5.0, 5.0, 10.0],
+            [0.0, 0.0, 1.0],
+            &rect,
+            size[0] / 20.0,
+        );
+        close(added, size[0] * size[1] * share(n) * share(m), 1e-3);
+    }
+    let long = make_cylinder([0.0; 3], 25.0, 2000.0).unwrap();
+    let rect = Rect {
+        centre: [0.0, 25.0, 1000.0],
+        x: [-1.0, 0.0, 0.0],
+        size: [6.0, 4.0],
+    };
+    let (added, _) = up(&long, [0.0, 25.0, 1000.0], [0.0, 1.0, 0.0], &rect, 0.3);
+    assert!(added > 12.0 && added < 24.0 * 26.0 / 25.0, "{added}");
+}

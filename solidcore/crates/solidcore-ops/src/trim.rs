@@ -180,9 +180,8 @@ fn merge_on(
     Ok(Ok((made, lines)))
 }
 
-/// A face cut in a copy of its body: the copy, and each region's face with the kernel's point
-/// inside it.
-type Cut = (Brep, Vec<(FaceId, [f64; 3])>);
+/// A face cut in a copy of its body: the copy, and each region's face.
+type Cut = (Brep, Vec<FaceId>);
 
 /// The face cut along `curves` in a copy of the body ([`Cut`]), the face first, then those split
 /// off it in the order the merge made them.
@@ -217,14 +216,48 @@ fn cut(
     };
     let mut regions = vec![f];
     regions.extend(made);
-    let mut out = Vec::new();
-    for r in regions {
-        match face_internal_point(k, &mut a, r) {
-            Ok(p) => out.push((r, [p.x, p.y, p.z])),
-            Err(e) => return Ok(Err(status(e))),
-        }
+    Ok(Ok((a, regions)))
+}
+
+/// What [`split_face_by_curves`] and [`split_face_into`] take of a face to cut: its id.
+fn face_to_cut(order: &Order, face: usize, curves: &[Curve], tolerance: f64) -> Result<FaceId> {
+    if curves.is_empty() || curves.len() > MAX_CURVES || !tolerance_ok(tolerance) {
+        return Err(Error::Argument);
     }
-    Ok(Ok((a, out)))
+    order::face(order, face)
+}
+
+/// [`split_face_by_curves`] without a point inside each region: the regions' faces, in record order
+/// of the copy. The search for such a point looks along a grid of lines over the face, and finds none
+/// in a region small against the face it is cut from.
+///
+/// # Errors
+/// Those of [`split_face_by_curves`], but for the point's.
+pub(crate) fn split_face_into(
+    body: &Body,
+    order: &Order,
+    face: usize,
+    curves: &[Curve],
+    tolerance: f64,
+) -> Result<(Body, Vec<usize>)> {
+    let src = face_to_cut(order, face, curves, tolerance)?;
+    let (b, regions) = run_on("split_face_into", &[("brep", body)], |k| {
+        cut(k, body, src, curves, tolerance)
+    })??;
+    let b = Body::new(b);
+    let (_, named) = b.to_record()?;
+    let mut faces = regions
+        .iter()
+        .map(|f| {
+            named
+                .faces
+                .iter()
+                .position(|x| x == f)
+                .ok_or(Error::Exception)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    faces.sort_unstable();
+    Ok((b, faces))
 }
 
 /// A copy of `body` with record face `face` (an index into `order`) cut along `curves`, and
@@ -248,12 +281,20 @@ pub fn split_face_by_curves(
     curves: &[Curve],
     tolerance: f64,
 ) -> Result<(Body, Vec<Region>)> {
-    if curves.is_empty() || curves.len() > MAX_CURVES || !tolerance_ok(tolerance) {
-        return Err(Error::Argument);
-    }
-    let src = order::face(order, face)?;
+    let src = face_to_cut(order, face, curves, tolerance)?;
     let (b, inside) = run_on("split_face_by_curves", &[("brep", body)], |k| {
-        cut(k, body, src, curves, tolerance)
+        let (mut a, regions) = match cut(k, body, src, curves, tolerance)? {
+            Ok(done) => done,
+            Err(e) => return Ok(Err(e)),
+        };
+        let mut inside = Vec::new();
+        for r in regions {
+            match face_internal_point(k, &mut a, r) {
+                Ok(p) => inside.push((r, [p.x, p.y, p.z])),
+                Err(e) => return Ok(Err(status(e))),
+            }
+        }
+        Ok(Ok((a, inside)))
     })??;
     let b = Body::new(b);
     // the regions by their record indices, as the application names faces
