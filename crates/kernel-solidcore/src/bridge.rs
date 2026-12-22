@@ -821,12 +821,25 @@ pub fn sample_grid(body: &Body, along: usize, across: usize) -> Result<Vec<Vec<V
 /// The largest sampled distance from the bridge boundary to the chain it was built on.
 /// The first boundary runs at `v0`, the second at `v1`. Excursions between stations can be missed.
 fn boundary_gap(made: &Body, line: &ChainLine, at_end: bool) -> Result<f64> {
+    boundary_gap_at(made, line, at_end, 256)
+}
+
+/// How far the second boundary of `made` (a [`bridge`] through `stations` frames) runs from the
+/// chain of `body` its frames were read on: the largest distance at eight samples to each span
+/// between stations, since at the stations themselves there is none.
+pub(crate) fn far_gap(made: &Body, body: &Body, chain: &Chain, stations: usize) -> Result<f64> {
+    boundary_gap_at(made, &ChainLine::of(body, chain)?, true, stations.saturating_sub(1).max(1).saturating_mul(8))
+}
+
+/// [`boundary_gap`] at `spans` + 1 even samples.
+fn boundary_gap_at(made: &Body, line: &ChainLine, at_end: bool, spans: usize) -> Result<f64> {
     let (surf, [[u0, u1], [v0, v1]]) = the_face(made)?;
     let v = if at_end { v1 } else { v0 };
     let mut worst: f64 = 0.0;
-    for i in 0..=256 {
-        let q =
-            surf.point([u0 + (u1 - u0) * i as f64 / 256.0, v]).ok_or_else(|| KernelError::Failed("bridge: the surface has no point there".into()))?;
+    for i in 0..=spans {
+        let q = surf
+            .point([u0 + (u1 - u0) * i as f64 / spans as f64, v])
+            .ok_or_else(|| KernelError::Failed("bridge: the surface has no point there".into()))?;
         let distance =
             line.nearest_with_distance(q).1.ok_or_else(|| KernelError::Failed("bridge: no curve point for a boundary gap sample".into()))?;
         worst = worst.max(distance);

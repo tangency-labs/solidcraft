@@ -739,7 +739,12 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let first = faces.first().ok_or_else(|| DocError::Invalid(format!("`{body}` has no face to match")))?.centroid;
                 // Among several faces a point inside the first: its centroid may lie in a hole
                 // that another face fills.
-                vec![if faces.len() > 1 { mb.body.point_inside_face(0).unwrap_or(first) } else { first }]
+                let inside = if faces.len() > 1 { mb.body.point_inside_face(0) } else { Ok(first) };
+                vec![match inside {
+                    Ok(p) => p,
+                    Err(e @ kernel::KernelError::Stopped(_)) => return Err(e.into()),
+                    Err(_) => first,
+                }]
             } else {
                 crate::plain(faces)
             };

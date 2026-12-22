@@ -451,7 +451,7 @@ mod tests {
         floor_and_upright(&mut s, 10.0);
         let r = run(&mut s, "surface.match", json!({"body": "A", "faces": [[5, 5, 0]], "target": "Tg", "edges": [[15, 5, 0]], "order": "g1"}));
         let said = r["warning"].as_str().unwrap_or_default();
-        assert!(said.contains("off its edge with a face next to it: that face stays in the body"), "{r}");
+        assert!(said.contains("no longer joined to a face next to it all along the edge they shared: that face stays in the body"), "{r}");
         let (area, edges) = area_and_edges(&mut s);
         assert!((area - 250.0).abs() < 1e-6, "area {area}");
         assert_eq!(edges, 8);
@@ -495,5 +495,25 @@ mod tests {
         let (rebuilt, edges) = area_and_edges(&mut opened);
         assert!((rebuilt - 250.0).abs() < 1e-6, "rebuilt with both faces: {rebuilt}");
         assert_eq!(edges, 7);
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// With no pick, a match rebuilds the body's first face: here the sheet of [`sheet_and_slope`]
+    /// with its Ø6 hole filled by a disc stitched in, whose middle (10, 10) is also the plate's
+    /// centroid. The plate is the face rebuilt, to x = 25 of a coplanar sheet, and the disc stays in
+    /// its hole: 25 × 20 = 500 mm² in two faces, 4 + 1 kernel edges.
+    #[test]
+    fn surface_match_without_a_pick_rebuilds_the_first_face_round_a_filled_hole() {
+        let mut s = Session::default();
+        sheet_and_slope(&mut s, true);
+        run(&mut s, "surface.patch", json!({"sketch": "H", "body_name": "Disc"}));
+        run(&mut s, "surface.stitch", json!({"bodies": ["A", "Disc"], "allow_open": true}));
+        flat(&mut s, "XY", "Next", [25.0, 0.0], [35.0, 20.0]);
+        assert_eq!(area_and_edges(&mut s).1, 5, "the disc is sewn into the hole");
+        let r = run(&mut s, "surface.match", json!({"body": "A", "target": "Next", "edges": [[25, 10, 0]], "order": "g1"}));
+        assert!(r["warning"].is_null(), "{r}");
+        let (area, edges) = area_and_edges(&mut s);
+        assert!((area - 500.0).abs() < 1e-3, "area {area}");
+        assert_eq!(edges, 5);
     }
 }
