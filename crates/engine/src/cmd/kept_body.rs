@@ -245,18 +245,13 @@ fn use_rebuilt(s: &mut Session, p: &Value) -> Result<Value> {
         if map.is_empty() {
             continue;
         }
-        // An attachment names a split face by what its pieces share, where that is one face.
-        let stem = |new: &str| {
-            let stem = solidcraft_doc::naming::strip_piece(new);
-            let one = solidcraft_doc::naming::faces_with_stem(rebuilt, stem).len() == 1;
-            if one { stem.to_string() } else { new.to_string() }
-        };
-        let renamed: BTreeMap<String, String> = map.iter().filter_map(|(old, new)| Some((old.clone(), stem(new.as_deref()?)))).collect();
+        let renamed: BTreeMap<String, String> = map.iter().filter_map(|(old, new)| Some((old.clone(), new.clone()?))).collect();
         // What it cannot move is what `failing` reports.
         let _ = doc.rebind_unfrozen_faces_with(
             &s.doc,
             &k.body,
             k.base,
+            &k.rebuilt,
             &renamed,
             &state,
             solidcraft_doc::After::Later(&|| probe.get_or_init(without).state()),

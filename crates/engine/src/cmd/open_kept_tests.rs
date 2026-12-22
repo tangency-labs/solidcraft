@@ -321,6 +321,9 @@ fn a_kept_body_saved_and_opened_again_says_edits_are_ignored_and_can_be_switched
     let base = first.kept_as_saved()[0].base;
     let bottom = first.model.state().body("Plate").unwrap().measure().unwrap().bbox.min;
     first.execute("solid.hole", &json!({"position": [bottom.x + 5.0, bottom.y + 10.0, bottom.z], "diameter": 4, "through": true})).unwrap();
+    let on = [bottom.x + 5.0, bottom.y + 16.0, bottom.z];
+    first.execute("sketch.create", &json!({"plane": {"face": on}})).unwrap();
+    let under = first.execute("sketch.finish", &json!({})).unwrap()["sketch"].as_u64().unwrap();
     let path = dir.path().join("again.sc");
     first.execute("file.save_as", &json!({"path": path})).unwrap();
 
@@ -338,6 +341,9 @@ fn a_kept_body_saved_and_opened_again_says_edits_are_ignored_and_can_be_switched
     let reply = s.execute("timeline.use_rebuilt", &json!({"bodies": ["Plate"]})).unwrap();
     assert!(reply.get("failing").is_none(), "{reply}");
     let hole = std::f64::consts::PI * 4.0 * 30.0;
+    let bottom = s.model.state().body("Plate").unwrap().measure().unwrap().bbox.min;
+    let plane = s.model.state().sketches.iter().find(|k| k.feature == under).map(|k| k.plane.origin.z);
+    assert_eq!(plane, Some(bottom.z), "the sketch is on the rebuilt body's bottom face, under its new name");
     assert!((volume(&s, "Plate") - (12.0 * 20.0 * 30.0 - hole)).abs() < 1e-3, "{:?}", volumes(&s));
     assert_eq!(s.doc.materials.get("Plate").map(String::as_str), Some("Steel"));
     assert!(s.kept_as_saved().is_empty());
@@ -387,6 +393,9 @@ fn what_is_on_a_kept_bodys_faces_moves_to_the_rebuilt_body() {
     assert!(reply.get("failing").is_none(), "{reply}");
     // 20 mm more of the 40 x 10 section on the rebuilt plate, and the boss.
     assert!((volume(&s, "Body1") - (15079.545 + 20.0 * 40.0 * 10.0 + boss)).abs() < 1e-2, "{:?}", volumes(&s));
+    // The boss stands where it was drawn: from z = 0 to 5.
+    let top = s.model.state().body("Body1").unwrap().measure().unwrap().bbox.max;
+    assert!((top.z - 5.0).abs() < 1e-6 && (top.x - 40.0).abs() < 1e-6, "{top:?}");
     let face = &s.doc.appearances.faces[0];
     let body = s.model.state().body("Body1").unwrap().clone();
     assert!(
