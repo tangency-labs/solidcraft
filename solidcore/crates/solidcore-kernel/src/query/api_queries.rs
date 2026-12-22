@@ -27,6 +27,7 @@
 //! | [`face_normal_at_point`], [`face_parameters_at_point`], [`face_normal_at_uv`], [`face_normal_at_clamped_uv`], [`face_normal_at_vertex`] | not upstream: trimmed-face membership and the normal in the chosen use's sense |
 //! | [`material_points`] | not upstream: points strictly inside a solid's material, one under each of its faces (a hollow body's too) |
 //! | [`box_max_distance_to_point`] | not upstream: [`Extent3d::max_distance_to_point`] of a box given by two corners |
+//! | [`farthest_from_plane`], [`farthest_from_box`] | not upstream: the farthest of some points from a plane or a box, the least an extension from them runs to reach it |
 //! | [`face_reach_box`] | not upstream: a face's loose box grown by its tolerance, for ruling faces out of a closest-point search |
 //! | `count_contained_samples`, `edge_piece_points`, `point_in_solid`, `target_curve_crossings` (private) | `sm_CountContainedSamples`, `sm_PointInSolid`, its `BrepCurveSolve` |
 //! | `solution_point` (private) | `SmSolution::GetPoint` |
@@ -2411,6 +2412,91 @@ pub fn box_max_distance_to_point(a: Point3, b: Point3, point: Point3) -> Result<
         .ok_or_else(|| SolidError::invalid_input(OP, "non-finite point"))
 }
 
+/// The farthest of the points `from` from the plane through `origin` square to `normal` (any
+/// length): how long an extension from them must be, at the least, to reach the plane from
+/// each, a path on a surface being never shorter than the straight distance (not upstream).
+/// 0 for no points. The normal is made unit first, scaled, so a normal however long or short
+/// does not overflow a distance that is itself a double; the reduction is the open maths crate's
+/// ([`cad_geom::plane_geom::farthest_from_plane`]).
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a non-finite coordinate, a normal of no length, or a
+/// distance that is not a finite double.
+pub fn farthest_from_plane(from: &[Point3], origin: Point3, normal: Vec3) -> Result<f64> {
+    let finite = |p: Point3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
+    // the direction scaled by its largest coordinate first: any finite non-zero length
+    let unit = normal.length_and_unit().map(|(_, unit)| unit);
+    let (Some(unit), true) = (unit, from.iter().all(|p| finite(*p)) && finite(origin)) else {
+        return Err(SolidError::invalid_input(
+            OP,
+            "non-finite point or a normal of no length",
+        ));
+    };
+    if from.is_empty() {
+        return Ok(0.0);
+    }
+    match cad_geom::plane_geom::farthest_from_plane(
+        cad_values::Vec3::from(origin),
+        cad_values::Vec3::from(unit),
+        from.iter().map(|&p| cad_values::Vec3::from(p)),
+    ) {
+        Some((d, _, _)) if d.is_finite() => Ok(d),
+        _ => Err(SolidError::invalid_input(
+            OP,
+            "a distance from the plane too large for a double",
+        )),
+    }
+}
+
+/// The farthest of the points `from` from the box with opposite corners `a` and `b` (0 for a
+/// point inside it): how long an extension from them must be, at the least, to reach anything
+/// within the box from each ([`farthest_from_plane`]; not upstream). 0 for no points.
+///
+/// # Errors
+///
+/// [`SolidError::InvalidInput`] for a non-finite coordinate, or a distance that is not a
+/// finite double. Each distance is the length of its gaps scaled by the largest first
+/// ([`cad_geom::vector::length_and_unit`]), so it does not overflow where it is itself a
+/// double. [`Extent3d::min_distance`] squares unscaled and is left as it is: its many callers'
+/// results would move by a rounding.
+pub fn farthest_from_box(from: &[Point3], a: Point3, b: Point3) -> Result<f64> {
+    let finite = |p: Point3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
+    if !from.iter().all(|p| finite(*p)) || !finite(a) || !finite(b) {
+        return Err(SolidError::invalid_input(OP, "non-finite point"));
+    }
+    let target = Extent3d::from_points(a, b);
+    // how far `v` lies outside `lo..hi` (0 within)
+    let gap = |v: f64, lo: f64, hi: f64| (lo - v).max(v - hi).max(0.0);
+    let far = from
+        .iter()
+        .map(|p| {
+            let g = [
+                gap(p.x, target.min.x, target.max.x),
+                gap(p.y, target.min.y, target.max.y),
+                gap(p.z, target.min.z, target.max.z),
+            ];
+            let [gx, gy, gz] = g;
+            let m = gx.max(gy).max(gz);
+            if !m.is_finite() {
+                // a gap past the largest double (refused below)
+                return m;
+            }
+            // the gaps' length, scaled by the largest first (the open maths crate's); none
+            // for no gap: inside
+            cad_geom::vector::length_and_unit(g).map_or(0.0, |(length, _)| length)
+        })
+        .fold(0.0, f64::max);
+    if far.is_finite() {
+        Ok(far)
+    } else {
+        Err(SolidError::invalid_input(
+            OP,
+            "a distance from the box too large for a double",
+        ))
+    }
+}
+
 /// The distance from vertex `id`'s point to `point`, as [`point_distance`] (not
 /// upstream; the point picks' vertex distance).
 ///
@@ -2628,6 +2714,26 @@ pub fn face_normal_at_point(
         return Ok(None);
     };
     face_normal_at_uv(k, brep, f, uv, faceuse).map(Some)
+}
+
+/// Whether unit normals `n` and `m`, two faces' at one point, are apart by more than the
+/// angle whose cosine is `max_cos`, either way round: |n · m| < `max_cos`, so the faces pass
+/// through each other there rather than touch or lie on one another. Cosines are compared; no
+/// angle is taken.
+#[must_use]
+pub fn normals_cross(n: Vec3, m: Vec3, max_cos: f64) -> bool {
+    n.dot(m).abs() < max_cos
+}
+
+/// The least side of face `face`'s reach box ([`face_reach_box`]): a measure of the face that a
+/// long side does not raise (a tall narrow face's width, not its height).
+///
+/// # Errors
+///
+/// Those of [`face_reach_box`].
+pub fn face_reach_box_least_side(k: &Kernel, brep: &Brep, face: FaceId) -> Result<f64> {
+    let x = face_reach_box(k, brep, face)?;
+    Ok(crate::math::min3(x.x_length(), x.y_length(), x.z_length()))
 }
 
 /// Surface parameters of `point` on trimmed face `f` within `tolerance`, or `None`
@@ -3092,6 +3198,35 @@ mod tests {
     use crate::nurbs::crv_basic::Curve as NlCurve;
     use crate::nurbs::math::CPoint;
     use crate::nurbs::srf_basic::Surface as NlSurface;
+
+    /// [`normals_cross`]: at right angles, and 2° apart either way round (2° and 178°), they
+    /// cross past 1° (cos 1° = 0.99984769515639); the same or opposite normals, and 0.5° apart,
+    /// do not.
+    /// [`face_reach_box_least_side`]: each face of the 1 × 2 × 3 block is flat across its plane,
+    /// so its least side is the tolerance its reach box is grown by, far under the block's
+    /// sides.
+    #[test]
+    fn normals_cross_past_the_angle_and_a_face_box_s_least_side_is_its_thinnest() {
+        let cos = 0.999_847_695_156_391;
+        let (x, z) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        // (sin, 0, cos) of 2°, 178° and 0.5° from +Z.
+        let two = Vec3::new(0.034_899_496_702_500_97, 0.0, 0.999_390_827_019_095_8);
+        let back = Vec3::new(0.034_899_496_702_500_97, 0.0, -0.999_390_827_019_095_8);
+        let half = Vec3::new(0.008_726_535_498_373_935, 0.0, 0.999_961_923_064_171_3);
+        assert!(normals_cross(x, z, cos));
+        assert!(normals_cross(z, two, cos));
+        assert!(normals_cross(z, back, cos));
+        assert!(!normals_cross(z, z, cos));
+        assert!(!normals_cross(z, Vec3::new(0.0, 0.0, -1.0), cos));
+        assert!(!normals_cross(z, half, cos));
+        let mut k = Kernel::default();
+        let b = crate::primitive::api_primitives::create_box(&mut k, Point3::ZERO, 1.0, 2.0, 3.0)
+            .unwrap();
+        for f in get_faces(&b).unwrap() {
+            let least = face_reach_box_least_side(&k, &b, f).unwrap();
+            assert!((0.0..0.01).contains(&least), "face {f:?}: {least}");
+        }
+    }
 
     /// Opposite faces of a 1 × 2 × 3 block are 3 apart. Adjacent faces meet on their
     /// shared boundary; reversing the selected sets preserves the distance and ownership.
@@ -4857,5 +4992,71 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Three points off the plane x = 2 (normal given 3 long), the farthest 5 from it; off the box
+    /// [0, 1]³, the farthest the corner point (4, 5, 1), 5 from (1, 1, 1); a point inside is 0.
+    #[test]
+    fn the_farthest_point_from_a_plane_or_a_box() {
+        let pts = [
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(7.0, 1.0, 1.0),
+            Point3::new(3.0, 9.0, -9.0),
+        ];
+        let d = farthest_from_plane(&pts, Point3::new(2.0, 4.0, 4.0), Vec3::new(3.0, 0.0, 0.0))
+            .unwrap();
+        assert!((d - 5.0).abs() < 1e-15, "{d}");
+        let lo = Point3::new(0.0, 0.0, 0.0);
+        let hi = Point3::new(1.0, 1.0, 1.0);
+        let off = [
+            Point3::new(0.5, 0.5, 0.5),
+            Point3::new(4.0, 5.0, 1.0),
+            Point3::new(1.0, 2.0, 1.0),
+        ];
+        let d = farthest_from_box(&off, hi, lo).unwrap();
+        assert!((d - 5.0).abs() < 1e-15, "{d}");
+        assert_eq!(farthest_from_box(&off[..1], lo, hi).unwrap(), 0.0);
+        assert_eq!(
+            farthest_from_plane(&[], lo, Vec3::new(0.0, 0.0, 1.0)).unwrap(),
+            0.0
+        );
+        assert!(farthest_from_plane(&pts, lo, Vec3::ZERO).is_err());
+        assert!(farthest_from_box(&[Point3::new(f64::NAN, 0.0, 0.0)], lo, hi).is_err());
+    }
+
+    /// A distance that is itself a double is given though its square or the dot product with a
+    /// long normal is not: 1e200 from the plane x = 0 with a normal 1e150 long, and 1e200 past
+    /// the box [0, 1]³ along x (its gaps 1e200 - 1, which rounds to 1e200); a distance past the
+    /// largest double is refused.
+    #[test]
+    fn a_far_distance_does_not_overflow() {
+        let far = [Point3::new(1e200, 0.0, 0.0)];
+        let lo = Point3::new(0.0, 0.0, 0.0);
+        let d = farthest_from_plane(&far, lo, Vec3::new(1e150, 0.0, 0.0)).unwrap();
+        // the unit normal within a rounding or two of (1, 0, 0)
+        assert!((d / 1e200 - 1.0).abs() < 1e-15, "{d}");
+        let hi = Point3::new(1.0, 1.0, 1.0);
+        assert_eq!(farthest_from_box(&far, lo, hi).unwrap(), 1e200 - 1.0);
+        let corner = [Point3::new(1e200, 1e200, 0.0)];
+        let d = farthest_from_box(&corner, lo, hi).unwrap();
+        assert!((d / 1e200 - std::f64::consts::SQRT_2).abs() < 1e-15, "{d}");
+        // a normal 1e200 or 1e-200 long: its square passes the doubles, its direction does not
+        let one = [Point3::new(1.0, 0.0, 0.0)];
+        for n in [1e200, 1e-200] {
+            let d = farthest_from_plane(&one, lo, Vec3::new(n, 0.0, 0.0)).unwrap();
+            assert_eq!(d, 1.0, "normal {n} long");
+        }
+        // coordinates the largest double apart along x, 1 apart along the normal: 1
+        let wide = [Point3::new(f64::MAX, 1.0, 0.0)];
+        let d = farthest_from_plane(&wide, Point3::new(-f64::MAX, 0.0, 0.0), Vec3::Y).unwrap();
+        assert_eq!(d, 1.0);
+        let apart = [Point3::new(f64::MAX, 0.0, 0.0)];
+        assert!(farthest_from_plane(&apart, Point3::new(-f64::MAX, 0.0, 0.0), Vec3::X).is_err());
+        assert!(farthest_from_box(
+            &apart,
+            Point3::new(-f64::MAX, 0.0, 0.0),
+            Point3::new(-f64::MAX, 1.0, 1.0)
+        )
+        .is_err());
     }
 }

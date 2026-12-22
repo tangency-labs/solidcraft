@@ -1013,6 +1013,17 @@ fn measure(text: &str) -> Vec<FaceMeasure> {
                 settled |= by_sense;
                 rings.push(r);
             }
+            // A sphere bounded by a vertex loop alone is the whole of it: no loop has a direction,
+            // so the ring round its (u, v), out from the centre, takes same_sense's.
+            if loops.is_empty() && matches!(surface, IsoSurface::Sphere { .. }) {
+                use std::f64::consts::{FRAC_PI_2, TAU};
+                let mut whole = vec![[0.0, -FRAC_PI_2], [TAU, -FRAC_PI_2], [TAU, FRAC_PI_2], [0.0, FRAC_PI_2]];
+                if !same_sense {
+                    whole.reverse();
+                }
+                settled = true;
+                rings.push(whole);
+            }
             settled_by_sense |= settled;
             // uv signed area (anticlockwise positive) and the Green line integral
             // −∮ H du, H(u, v) = ∫ from v_ref to v of p·(S_u × S_v) dt

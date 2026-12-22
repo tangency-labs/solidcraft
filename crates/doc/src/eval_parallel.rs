@@ -711,10 +711,7 @@ fn stamp_local(
     for b in &mut next.bodies {
         b.envelope = envelopes.contains(&b.feature);
         if !b.transferred {
-            b.component = match doc.body_components.get(&b.name) {
-                Some(c) => *c,
-                None => feature_component.get(&b.feature).copied().unwrap_or(0),
-            };
+            b.component = super::stamped_component(&doc.body_components, feature_component, b);
         }
     }
 }
@@ -902,6 +899,7 @@ mod tests {
                         body: Some(BodyName(body_name)),
                         tangent_chain: false,
                         measure: crate::ChamferMeasure::NEW,
+                        corner: crate::ChamferCorner::Mitre,
                     },
                     Some(&format!("Chamfer{k}")),
                 )
