@@ -73,3 +73,62 @@ fn a_chamfer_at_a_post_seam_saved_by_0_67_1_says_it_came_out_differently() {
     let (rebuilt_vol, rebuilt_faces) = measure(&mut opened);
     assert!((rebuilt_vol - 16230.653924441).abs() < 1e-3 && rebuilt_faces == 11, "rebuilt: {rebuilt_vol} ({rebuilt_faces} faces)");
 }
+
+/// The bar of #36264 at scale `s`, as its script builds it: a `50 × 20 × 10` box from
+/// `(-25, -10, 0)` and R10 cylinders 10 high at `(±25, 0, 0)` joined in one Combine, then a R10
+/// post 20 high at `(25, 0, 0)` turned `turn` degrees about its own axis with Move and joined in a
+/// second Combine; `op` with `params` on the two top rims, the left end arc and the post's foot,
+/// `tangent_chain: false` unless `chain`. The volume and the face count, or the refusal.
+fn post_joined_second(s: f64, turn: f64, op: &str, params: Value, chain: bool) -> Result<(f64, u64), String> {
+    let mut x = crate::session();
+    run(&mut x, "solid.box", json!({"corner": [-25.0 * s, -10.0 * s, 0], "length": 50.0 * s, "width": 20.0 * s, "height": 10.0 * s, "body_name": "Part"}));
+    run(&mut x, "solid.cylinder", json!({"base": [-25.0 * s, 0, 0], "radius": 10.0 * s, "height": 10.0 * s, "body_name": "CL"}));
+    run(&mut x, "solid.cylinder", json!({"base": [25.0 * s, 0, 0], "radius": 10.0 * s, "height": 10.0 * s, "body_name": "CR"}));
+    run(&mut x, "solid.combine", json!({"target": "Part", "tools": ["CL", "CR"]}));
+    run(&mut x, "solid.cylinder", json!({"base": [25.0 * s, 0, 0], "radius": 10.0 * s, "height": 20.0 * s, "body_name": "Post"}));
+    if turn != 0.0 {
+        run(&mut x, "solid.move", json!({"bodies": ["Post"], "axis": [0, 0, 1], "origin": [25.0 * s, 0, 0], "angle": turn}));
+    }
+    run(&mut x, "solid.combine", json!({"target": "Part", "tools": ["Post"]}));
+    let mut p = params;
+    p["edges"] = json!([[0, -10.0 * s, 10.0 * s], [0, 10.0 * s, 10.0 * s], [-35.0 * s, 0, 10.0 * s], [15.0 * s, 0, 10.0 * s]]);
+    p["body"] = json!("Part");
+    if !chain {
+        p["tangent_chain"] = json!(false);
+    }
+    x.execute(op, &p).map_err(|e| e.to_string())?;
+    let m = run(&mut x, "inspect.measure", json!({"bodies": ["Part"]}));
+    let b = &m["bodies"][0];
+    Ok((b["volume_mm3"].as_f64().expect("volume"), b["faces"].as_u64().expect("faces")))
+}
+
+/// #36264: a chamfer or round beside a round post joined in a second Combine does not depend on
+/// where the post's cylinder seam lies. Turned 90 degrees the post's seam (the Cylinder tool's,
+/// at 35.13 degrees, turned to 125.13) ends on the foot inside the corner where the `y = 10` rim
+/// runs tangentially into the foot: the 1 mm chamfer came out at 16234.145561 mm³ with 15 faces,
+/// the 1 × 0.5 chamfer at 16258.666745, the 2 mm chamfer, the rounds and the part at 1/50 were
+/// refused. Each now builds the unturned post's solid; the 1 mm chamfer is #33623's
+/// 16230.653924441 mm³ with 11 faces, with and without its tangent chain.
+#[test]
+fn a_blend_beside_a_post_joined_in_a_second_combine_ignores_its_seam() {
+    let same = |s: f64, op: &str, params: Value, chain: bool| {
+        let unturned = post_joined_second(s, 0.0, op, params.clone(), chain).unwrap_or_else(|e| panic!("{op} {params} at scale {s}, unturned: {e}"));
+        for turn in [90.0, 180.0] {
+            let got = post_joined_second(s, turn, op, params.clone(), chain);
+            assert!(
+                got.as_ref().is_ok_and(|&(v, f)| (v - unturned.0).abs() <= 1e-7 * unturned.0 && f == unturned.1),
+                "{op} {params} at scale {s}, turned {turn}: {got:?}, unturned {unturned:?}"
+            );
+        }
+        unturned
+    };
+    let (v, faces) = same(1.0, "solid.chamfer", json!({"distance": 1}), false);
+    assert!((v - 16230.653924441).abs() < 1e-4 && faces == 11, "{v} ({faces} faces)");
+    let (v, faces) = same(1.0, "solid.chamfer", json!({"distance": 1}), true);
+    assert!((v - 16230.653924441).abs() < 1e-4 && faces == 11, "with its tangent chain: {v} ({faces} faces)");
+    same(1.0, "solid.chamfer", json!({"distance": 1, "distance2": 0.5}), false);
+    same(1.0, "solid.chamfer", json!({"distance": 2}), false);
+    same(1.0, "solid.fillet", json!({"radius": 1}), false);
+    same(1.0, "solid.fillet", json!({"radius": 2}), false);
+    same(1.0 / 50.0, "solid.chamfer", json!({"distance": 0.02}), false);
+}

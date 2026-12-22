@@ -31957,6 +31957,113 @@ mod pinched_floor {
         }
     }
 
+    /// The seam angle of SolidCraft's Cylinder tool (`SEAM_ANGLE`, 0.6131 rad): a primitive's seam
+    /// lies there about its axis, off the grid's axes.
+    const APP_SEAM_DEG: f64 = 35.13;
+
+    /// The blends of tangency-labs/solidcraft#36264.
+    #[derive(Clone, Copy, Debug)]
+    enum PostBlend {
+        Chamfer(f64),
+        /// The first distance along the top face, the second on the other.
+        ChamferSides(f64, f64),
+        Round(f64),
+    }
+
+    /// The rounded bar of tangency-labs/solidcraft#36264 at scale `s`: the `50 x 20 x 10` box
+    /// from `(-25, -10, 0)` joined in one union to two R10 cylinders 10 high at `x = -25` and
+    /// `x = 25`, then a R10 post 20 high at `x = 25` joined in a second union, every cylinder's
+    /// seam at [`APP_SEAM_DEG`] about its axis as the Cylinder tool makes it, the post's turned
+    /// `turn_deg` more. Blended `how` on the two top rims, the left end arc and the post's foot
+    /// (the piece through `(15, 0, 10)` only, as a pick without its tangent chain takes it):
+    /// the volume and the face count, or the refusal.
+    fn post_after_second_union(s: f64, turn_deg: f64, how: PostBlend) -> Result<(f64, usize), String> {
+        use solidcore_ops::boolean::union_all;
+        let turned = |c: Body, x: f64, deg: f64| {
+            let (sn, cs) = deg.to_radians().sin_cos();
+            // about the cylinder's own axis, (x, 0) on the bar's centre line
+            c.transform(&[
+                [cs, sn, 0.0, 0.0],
+                [-sn, cs, 0.0, 0.0],
+                [0.0, 0.0, 1.0, 0.0],
+                [x * (1.0 - cs), -x * sn, 0.0, 1.0],
+            ])
+            .unwrap();
+            c
+        };
+        let bar = make_box([-25.0 * s, -10.0 * s, 0.0], [50.0 * s, 20.0 * s, 10.0 * s]).unwrap();
+        let left = turned(make_cylinder([-25.0 * s, 0.0, 0.0], 10.0 * s, 10.0 * s).unwrap(), -25.0 * s, APP_SEAM_DEG);
+        let right = turned(make_cylinder([25.0 * s, 0.0, 0.0], 10.0 * s, 10.0 * s).unwrap(), 25.0 * s, APP_SEAM_DEG);
+        let post = turned(make_cylinder([25.0 * s, 0.0, 0.0], 10.0 * s, 20.0 * s).unwrap(), 25.0 * s, APP_SEAM_DEG + turn_deg);
+        let bar = union_all(vec![bar, left, right]).unwrap();
+        let b = union_all(vec![bar, post]).unwrap();
+        let edges = [[0.0, -10.0, 10.0], [0.0, 10.0, 10.0], [-35.0, 0.0, 10.0], [15.0, 0.0, 10.0]]
+            .map(|p| edge_at(&b, p.map(|c| c * s)));
+        let built = match how {
+            PostBlend::Chamfer(d) => blend(&b, Blend::Chamfer, &edges, &[d * s], &[], Corners::Filled).map(|_| ()),
+            PostBlend::Round(r) => blend(&b, Blend::Round, &edges, &[r * s], &[], Corners::Filled).map(|_| ()),
+            PostBlend::ChamferSides(d, e) => {
+                chamfer_sides_facing(&b, &edges, d * s, ChamferSecond::Distance(e * s), [0.0, 0.0, 1.0])
+            }
+        };
+        built.map_err(|e| format!("{e}"))?;
+        let report = b.check(CheckLevel::All).unwrap();
+        if !report.is_valid() {
+            return Err(format!("invalid body: {}", report.text));
+        }
+        assert_eq!(b.solid_count().unwrap(), 1);
+        Ok((volume(&b), b.counts().unwrap()[0]))
+    }
+
+    /// tangency-labs/solidcraft#36264: the rounded bar's top rims, left end arc and post foot
+    /// blended `how` give the same solid wherever the post's seam lies, the post joined in a
+    /// second union, at full size and at 1/50: every turn's volume and face count are the
+    /// unturned post's. Turned 55 to 90 or 200 to 230 degrees the post's seam ends on its foot
+    /// inside the corner where a top rim runs tangentially into the foot (within the reach of
+    /// the two blends' crossing, acos((R - d) / (R + d)) from the tangent point): the chain was
+    /// blended in two pieces there, a piece of the foot unpicked, and came out with 15 faces or
+    /// was refused.
+    fn post_seam_turns_keep_the_unturned_solid(how: PostBlend) {
+        all_fixes();
+        let mut wrong = Vec::new();
+        for s in [1.0, 1.0 / 50.0] {
+            let reference = post_after_second_union(s, 0.0, how)
+                .unwrap_or_else(|e| panic!("{how:?} at scale {s}, unturned: {e}"));
+            for turn in [37.0, 55.0, 60.0, 70.0, 80.0, 90.0, 180.0, 200.0, 210.0, 230.0, -90.0] {
+                match post_after_second_union(s, turn, how) {
+                    Ok((v, faces)) if rel(v, reference.0) < 1e-7 && faces == reference.1 => {}
+                    got => wrong.push(format!("scale {s} turn {turn}: {got:?}, unturned {reference:?}")),
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{how:?}:\n{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn issue_36264_post_seam_after_a_second_union_chamfer_1() {
+        post_seam_turns_keep_the_unturned_solid(PostBlend::Chamfer(1.0));
+    }
+
+    #[test]
+    fn issue_36264_post_seam_after_a_second_union_chamfer_1_by_0_5() {
+        post_seam_turns_keep_the_unturned_solid(PostBlend::ChamferSides(1.0, 0.5));
+    }
+
+    #[test]
+    fn issue_36264_post_seam_after_a_second_union_chamfer_2() {
+        post_seam_turns_keep_the_unturned_solid(PostBlend::Chamfer(2.0));
+    }
+
+    #[test]
+    fn issue_36264_post_seam_after_a_second_union_round_1() {
+        post_seam_turns_keep_the_unturned_solid(PostBlend::Round(1.0));
+    }
+
+    #[test]
+    fn issue_36264_post_seam_after_a_second_union_round_2() {
+        post_seam_turns_keep_the_unturned_solid(PostBlend::Round(2.0));
+    }
+
     /// tangency-labs/solidcraft#34105: rounding all three edges meeting at a top corner of a
     /// `10 x 10 x 3` block must succeed past the block thickness (`r = 3.5, 4, 5`) as well as
     /// below it (`r = 2, 2.9`), with the two top cylinders and corner sphere patch clipped at
