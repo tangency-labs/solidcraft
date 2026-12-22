@@ -686,13 +686,15 @@ pub fn continuity_over_surfaces(
 /// measured as [`continuity_over_surfaces`] measures an edge at `stations` even steps of the
 /// seam's parameter, its ends included: between the surface's two halves split across the middle
 /// of `closes` ([`split`]), each in the surface's own sense, along the first half's boundary row
-/// at the start of `closes`. Each half meets the seam on one side only, so the drop of a seam
+/// at the start of `closes`. A rational surface is split and measured as it is (its weights
+/// carried by the split, the seam row a rational curve). Each half meets the seam on one side
+/// only, so the drop of a seam
 /// point lands on that side: the first half at its start, the second at its end.
 ///
 /// # Errors
 ///
-/// [`SolidError::InvalidInput`] for a rational surface, [`Direction::UV`], knots that do
-/// not fit the net, or a domain of no length; those of the split and of
+/// [`SolidError::InvalidInput`] for [`Direction::UV`], knots that do not fit the net, or a
+/// domain of no length; those of the split and of
 /// [`continuity_over_surfaces`].
 pub fn closed_seam_along(
     k: &Kernel,
@@ -700,12 +702,6 @@ pub fn closed_seam_along(
     closes: Direction,
     stations: usize,
 ) -> Result<Vec<ContinuityStation>> {
-    if surface.is_rational() {
-        return Err(SolidError::invalid_input(
-            OP,
-            "a rational surface's closed seam",
-        ));
-    }
     let (closing, running, degree) = match closes {
         Direction::U => (surface.u_knots(), surface.v_knots(), surface.q()),
         Direction::V => (surface.v_knots(), surface.u_knots(), surface.p()),
@@ -1119,5 +1115,44 @@ mod tests {
             );
         }
         assert!(closed_seam_along(&k, &closed_tube(3), Direction::UV, 9).is_err());
+    }
+
+    /// solidcraft#34063: a rational surface's seam is measured as any other's. The tube on a
+    /// whole circle of radius 2 written as four rational quarter arcs (weights 1, √2/2) closes
+    /// where the first arc starts: its halves meet there with no gap, no angle and no jump of
+    /// the curvature across (1/2 on both sides, the circle's).
+    #[test]
+    fn a_rational_closed_seam_is_measured_between_its_halves() {
+        let k = Kernel::new(&KernelOptions::default());
+        let h = std::f64::consts::FRAC_1_SQRT_2;
+        let around: [(f64, f64, f64); 9] = [
+            (2.0, 0.0, 1.0),
+            (2.0, 2.0, h),
+            (0.0, 2.0, 1.0),
+            (-2.0, 2.0, h),
+            (-2.0, 0.0, 1.0),
+            (-2.0, -2.0, h),
+            (0.0, -2.0, 1.0),
+            (2.0, -2.0, h),
+            (2.0, 0.0, 1.0),
+        ];
+        let rows: Vec<Vec<CPoint>> = around
+            .iter()
+            .map(|&(x, y, w)| {
+                vec![
+                    CPoint::new(x * w, y * w, 0.0, w),
+                    CPoint::new(x * w, y * w, 3.0 * w, w),
+                ]
+            })
+            .collect();
+        let u = vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0, 4.0];
+        let tube = NurbSurface::new(rows, 2, 1, u, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        let seam = closed_seam_along(&k, &tube, Direction::U, 9).unwrap();
+        assert_eq!(seam.len(), 9);
+        for st in &seam {
+            assert!(st.measure.gap < 1e-9, "{st:?}");
+            assert!(st.measure.normal_angle < 1e-9, "{st:?}");
+            assert!(st.measure.jumps[0].abs() < 1e-6, "{st:?}");
+        }
     }
 }
