@@ -4822,6 +4822,25 @@ mod tests {
         assert!(ruling_frame(&k, &straight, &uv_ruling, &cylinder, domain)
             .unwrap()
             .is_some());
+        // A curve on the cylinder whose UV curve keeps its angle is a ruling between its ends
+        // only while it runs one way: run out to 40 and back to 1, it passes them.
+        let on_cylinder = |stops: [f64; 3]| {
+            let uv = Curve::from(BSplineCurve::from_nurb(
+                NurbCurve::new(
+                    stops.map(|v| CPoint::new(0.0, v, 0.0, NOW)).to_vec(),
+                    1,
+                    vec![0.0, 0.0, 0.5, 1.0, 1.0],
+                )
+                .unwrap(),
+                2,
+                false,
+            ));
+            let seam = CrvOnSurf::new(&k, uv.clone(), cylinder.clone(), None, 0).unwrap();
+            ruling_frame(&k, &Curve::from(seam), &uv, &cylinder, domain).unwrap()
+        };
+        assert!(on_cylinder([0.0, 0.5, 1.0]).is_some());
+        assert!(on_cylinder([1.0, 0.5, 0.0]).is_some());
+        assert!(on_cylinder([0.0, 40.0, 1.0]).is_none());
     }
 
     #[test]
