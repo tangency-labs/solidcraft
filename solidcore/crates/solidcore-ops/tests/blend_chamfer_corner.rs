@@ -1794,6 +1794,39 @@ fn chamfers_of_a_notch_through_a_rounded_straight_rim_take_the_closed_form() {
     }
 }
 
+/// The middles of the octahedron's edges, in the order they are chamfered.
+const OCTAHEDRON_EDGES: [[f64; 3]; 12] = [
+    [5.0, 5.0, 0.0],
+    [-5.0, 5.0, 0.0],
+    [-5.0, -5.0, 0.0],
+    [5.0, -5.0, 0.0],
+    [5.0, 0.0, 5.0],
+    [0.0, 5.0, 5.0],
+    [-5.0, 0.0, 5.0],
+    [0.0, -5.0, 5.0],
+    [5.0, 0.0, -5.0],
+    [0.0, 5.0, -5.0],
+    [-5.0, 0.0, -5.0],
+    [0.0, -5.0, -5.0],
+];
+
+/// The octahedron |x| + |y| + |z| <= 10.
+fn octahedron() -> Body {
+    let a = 10.0_f64;
+    let waist = [[a, 0.0, 0.0], [0.0, a, 0.0], [-a, 0.0, 0.0], [0.0, -a, 0.0]];
+    let section: Vec<Curve> = (0..4)
+        .map(|i| Curve::Line {
+            start: waist[i],
+            end: waist[(i + 1) % 4],
+        })
+        .collect();
+    let upper = loft_to_point(&section, [0.0, 0.0, a]).unwrap();
+    let lower = loft_to_point(&section, [0.0, 0.0, -a]).unwrap();
+    solidcore_ops::boolean::boolean(upper, lower, solidcore_ops::BooleanOp::Union)
+        .unwrap()
+        .unwrap()
+}
+
 /// brep-bench `chamfer/octahedron-all-edges-mitered`: the octahedron |x| + |y| + |z| <= 10, its 12
 /// edges chamfered one at a time, sqrt 6 back along both faces. Each chamfer between two of the
 /// octahedron's planes (normals (1, 1, 1) / sqrt 3 and its kin) takes the half-space beyond the
@@ -1812,35 +1845,9 @@ fn chamfers_of_a_notch_through_a_rounded_straight_rim_take_the_closed_form() {
 #[test]
 fn an_octahedron_s_edges_chamfered_one_at_a_time_cut_their_half_spaces() {
     all_fixes();
-    let a = 10.0_f64;
-    let waist = [[a, 0.0, 0.0], [0.0, a, 0.0], [-a, 0.0, 0.0], [0.0, -a, 0.0]];
-    let section: Vec<Curve> = (0..4)
-        .map(|i| Curve::Line {
-            start: waist[i],
-            end: waist[(i + 1) % 4],
-        })
-        .collect();
-    let upper = loft_to_point(&section, [0.0, 0.0, a]).unwrap();
-    let lower = loft_to_point(&section, [0.0, 0.0, -a]).unwrap();
-    let mut body = solidcore_ops::boolean::boolean(upper, lower, solidcore_ops::BooleanOp::Union)
-        .unwrap()
-        .unwrap();
-    let middles = [
-        [5.0, 5.0, 0.0],
-        [-5.0, 5.0, 0.0],
-        [-5.0, -5.0, 0.0],
-        [5.0, -5.0, 0.0],
-        [5.0, 0.0, 5.0],
-        [0.0, 5.0, 5.0],
-        [-5.0, 0.0, 5.0],
-        [0.0, -5.0, 5.0],
-        [5.0, 0.0, -5.0],
-        [0.0, 5.0, -5.0],
-        [-5.0, 0.0, -5.0],
-        [0.0, -5.0, -5.0],
-    ];
+    let mut body = octahedron();
     let d = 6.0_f64.sqrt();
-    for (i, p) in middles.iter().enumerate() {
+    for (i, p) in OCTAHEDRON_EDGES.iter().enumerate() {
         let (record, _) = body.to_record().unwrap();
         let (b, _) = Body::from_record(&record, true).unwrap();
         let e = edge_at(&b, *p);
@@ -1861,4 +1868,72 @@ fn an_octahedron_s_edges_chamfered_one_at_a_time_cut_their_half_spaces() {
         (area - want_area).abs() < 1e-9 * want_area,
         "area {area} vs {want_area}"
     );
+}
+
+/// The first face of `body` that is not one of edge `e`'s two.
+fn face_off_edge(body: &Body, e: usize) -> usize {
+    let [(f, _), (g, _)] = solidcore_ops::edge_faces_along(body, e, [0.0, 0.0, 1.0]).unwrap();
+    (0..body.counts().unwrap()[0])
+        .find(|&x| x != f && x != g)
+        .unwrap()
+}
+
+/// `chamfer_sides` of edge `e` by `d` both ways, along a face that is not the edge's, is refused
+/// as invalid input and leaves the body as it was.
+fn refused_off_its_faces(body: &Body, e: usize, d: f64, what: &str) {
+    let face = face_off_edge(body, e);
+    let (before, _) = body.to_record().unwrap();
+    let r = solidcore_ops::chamfer_sides(body, &[e], &[face], d, ChamferSecond::Distance(d));
+    assert!(
+        matches!(
+            r,
+            Err(Error::BlendFailed {
+                class: solidcore::error::ErrorKind::InvalidInput,
+                ..
+            })
+        ),
+        "{what}: {r:?}"
+    );
+    let (after, _) = body.to_record().unwrap();
+    assert!(before == after, "{what}: the body changed");
+}
+
+/// A chamfer of equal distances along a face that is not one of its edge's is the caller's
+/// mistake, not a chamfer without room: it is not retried as the half-space cut, which is not told
+/// the face. On a 10 mm box's edge the executives build the chamfer along either of the edge's own
+/// faces (1 mm: the box less a prism of 1 * 1 / 2 * 10 = 5).
+#[test]
+fn an_equal_chamfer_along_a_face_not_its_edge_s_is_refused() {
+    all_fixes();
+    let cube = || make_box([0.0; 3], [10.0; 3]).unwrap();
+    let at = [5.0, 0.0, 10.0];
+    let b = cube();
+    refused_off_its_faces(&b, edge_at(&b, at), 1.0, "the box");
+    for side in 0..2 {
+        let b = cube();
+        let e = edge_at(&b, at);
+        let (face, _) = solidcore_ops::edge_faces_along(&b, e, [0.0, 0.0, 1.0]).unwrap()[side];
+        solidcore_ops::chamfer_sides(&b, &[e], &[face], 1.0, ChamferSecond::Distance(1.0)).unwrap();
+        let v = b.volume(1e-12).unwrap();
+        assert!((v - 995.0).abs() < 1e-9 * 995.0, "side {side}: volume {v}");
+    }
+}
+
+/// The same at every step of the octahedron's chamfers one at a time: also where only the cut
+/// builds the chamfer, the face is asked first; along the edge's own face each step builds.
+#[test]
+fn an_octahedron_s_chamfers_along_a_face_not_their_edge_s_are_refused() {
+    all_fixes();
+    let mut body = octahedron();
+    let d = det::sqrt(6.0);
+    for (i, p) in OCTAHEDRON_EDGES.iter().enumerate() {
+        let (record, _) = body.to_record().unwrap();
+        let (b, _) = Body::from_record(&record, true).unwrap();
+        let e = edge_at(&b, *p);
+        refused_off_its_faces(&b, e, d, &format!("step {i}"));
+        let [(face, _), _] = solidcore_ops::edge_faces_along(&b, e, [0.0, 0.0, 1.0]).unwrap();
+        solidcore_ops::chamfer_sides(&b, &[e], &[face], d, ChamferSecond::Distance(d))
+            .unwrap_or_else(|e| panic!("step {i} at {p:?}: {e:?}"));
+        body = b;
+    }
 }
