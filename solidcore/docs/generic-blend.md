@@ -719,6 +719,15 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   chain) the blends meet each other in a crease along it, what their prisms take off together,
   neither band ending on the strip. Test: `blend_room.rs`
   `both_edges_of_a_strip_blended_wider_than_it_swallow_it`.
+  A convex blend refused where its bands swallow a small face bounded by picked edges (every
+  vertex of the face ends a picked edge of it, two or more of its edges are picked, and its other
+  edges are short, at most four sizes: a corner cut whose top and both uprights are rounded with
+  the cube's top edges) is built as the blend of the part with that face taken out and its
+  neighbours extended to meet (Delete Face's heal): the picked edges kept and the new edges
+  between faces across picked edges of it are blended, and the result is taken only where it lies
+  within the part as it was, so the heal's fill is all taken off again. Every face is the kernel's
+  own. (`blend::consume`, ops `blend::consume::blend_consuming_faces`.) Test: `blend_room.rs`
+  `a_corner_of_rounds_swallows_a_small_cut_of_its_upright_edge`.
   Where the rounded edges meet G1 at a vertex of three edges and the side edge leaves the
   vertex along one of them (a chamfer's top edge running tangent into a cone's rim, the cone
   cutting into the chamfer), the face between that edge and the side edge closes to a point
@@ -1012,6 +1021,13 @@ between a plane square to its axis and a coaxial cylinder, whose ends are cut by
 stays on its wall, a round wider than both its faces (no ball tangent to one face and through
 the other's rim), and every other configuration (a round of several, curved end faces) is trimmed
 at its crease as above. Tests: `round_past_its_wall_on_the_continued_wall.rs`.
+
+A lone convex chamfer wider than a face beside its edge whose far edge is concave (a low step's
+top edge), asked to keep edges (`EdgeOverflow::KeepEdges`), keeps that far edge: it runs from its
+distance on the wider face to the far edge, the triangle of the edge, that contact and the far
+edge taken off, and the narrow face is swallowed (`blend::run_out::plan_past_narrow_side`). Rolled
+past (the default of saved designs and of chamfers SolidCraft makes), it is built as below. Test:
+`blend_room.rs` `a_chamfer_wider_than_a_low_step_keeps_its_foot_or_keeps_main_s_shelf_rolled_past`.
 
 A convex chamfer whose rail runs off its face into the body's material, past the top edge of a wall
 that hangs from the face, is built as if the face went on: the face is continued along its plane
