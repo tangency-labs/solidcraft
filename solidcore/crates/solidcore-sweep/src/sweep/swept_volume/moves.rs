@@ -157,7 +157,7 @@ impl Moves {
                     angle: -angle,
                     rise: -rise,
                 },
-                step => step,
+                _ => step.clone(),
             });
         }
         let mut by = [0.0; 3];
