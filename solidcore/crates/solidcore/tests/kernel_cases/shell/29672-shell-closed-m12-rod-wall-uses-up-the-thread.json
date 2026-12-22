@@ -1,0 +1,60 @@
+{
+  "case": "29672-shell-closed-m12-rod-wall-uses-up-the-thread",
+  "area": "shell",
+  "sources": [
+    "tangency-labs/solidcraft#29672"
+  ],
+  "what": "A 1.2 mm closed shell of a rod of radius 6 mm and length 14 mm with a modelled M12x1.75 thread over its whole length: the wall uses up the whole thread, so the cavity is the plain cylinder of the thread's root inset by the wall. Derivation: the ISO 68-1 basic profile is h = 5 sqrt3 / 16 P deep, so the root radius is r0 = 6 - h; the groove is a trapezoid P/4 wide at r0 and 7P/8 wide at radius 6, of area A = h (P/4 + 7P/8) / 2 and centroid radius rc = r0 + h (P/4 + 2 * 7P/8) / (3 (P/4 + 7P/8)). By Pappus each turn removes 2 pi A rc and the rod holds 14 / P = 8 turns, both ends free: the rod is pi 6^2 14 - 8 * 2 pi A rc = 1320.2395 mm^3. The ridge is 3P/4 = 1.3125 mm wide at r0; the inset moves each 30 degree flank 1.2 sec 30 along the axis into it and the sunk root uncovers 1.2 tan 30 more on each side, leaving 1.3125 - 2 * 1.2 (sec 30 - tan 30) < 0, so no thread is left in the cavity. The cavity is a cylinder of radius r0 - 1.2 = 3.8528 mm and length 14 - 2 * 1.2 = 11.6 mm, 540.9503 mm^3, and the shell is the rod less it.",
+  "records": "29672-shell-closed-m12-rod-wall-uses-up-the-thread.bodies.json.gz",
+  "bodies": {
+    "b1": {
+      "trusted": true,
+      "keeping_splines": false
+    }
+  },
+  "calls": [
+    {
+      "op": "tagged",
+      "inputs": [
+        "b1"
+      ],
+      "params": {
+        "operand": 0
+      },
+      "outputs": [
+        "b2"
+      ]
+    },
+    {
+      "op": "shell",
+      "inputs": [
+        "b2"
+      ],
+      "params": {
+        "open_faces": {
+          "kind": "face",
+          "picked": []
+        },
+        "thickness": -1.2
+      },
+      "outputs": [
+        "b3"
+      ]
+    }
+  ],
+  "result": [
+    {
+      "made": "b3"
+    }
+  ],
+  "operation_expressible": true,
+  "expressible": true,
+  "expected": {
+    "source": "analytic",
+    "body_count": 1,
+    "volume_mm3": 779.2892610252374,
+    "tolerance": {
+      "rel": 1e-06
+    }
+  }
+}
