@@ -358,13 +358,15 @@ fn a_surface_loft_along_a_rail_is_kept_between_two_of_its_sections() {
 /// A wall whose sections' sides lie in one plane is a plane, trimmed to the wall: it is cut with
 /// the curved ones and stays a plane. Squares standing on one line, wider in the middle, have a flat
 /// bottom; equal squares are a prism of four flat walls, each part 4 × 20 mm wide by 20 mm high.
+/// With the middle square lifted by 0.001 mm the bottom is only nearly flat: it is no plane, whole
+/// or cut. Kept from the first section to the last, the loft is the whole one, in its STEP data too.
 #[test]
 fn a_surface_loft_with_flat_walls_is_kept_between_two_of_its_sections() {
-    for (middle, planes) in [(14.0, 1), (10.0, 4)] {
+    for (middle, lift, planes) in [(14.0, 0.0, 1), (10.0, 0.0, 4), (14.0, 0.001, 0)] {
         let mut s = crate::session();
-        for (name, z, r) in [("A", 0.0, 10.0), ("B", 20.0, middle), ("C", 40.0, 10.0)] {
+        for (name, z, r, y) in [("A", 0.0, 10.0, 0.0), ("B", 20.0, middle, lift), ("C", 40.0, 10.0, 0.0)] {
             run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": name}));
-            run(&mut s, "sketch.line", json!({"points": [[-r, 0], [r, 0], [r, 2.0 * r], [-r, 2.0 * r], [-r, 0]]}));
+            run(&mut s, "sketch.line", json!({"points": [[-r, y], [r, y], [r, 2.0 * r], [-r, 2.0 * r], [-r, y]]}));
             run(&mut s, "sketch.finish", json!({}));
         }
         let sections = json!([{"sketch": "A", "profiles": [0]}, {"sketch": "B", "profiles": [0]}, {"sketch": "C", "profiles": [0]}]);
@@ -375,7 +377,15 @@ fn a_surface_loft_with_flat_walls_is_kept_between_two_of_its_sections() {
             assert!((first - 1600.0).abs() < 1e-6 * first, "{what}: {first}");
         }
         for body in ["Whole", "First", "Second"] {
-            assert_eq!(face_types(&mut s, body)["plane"], json!(planes), "{what}: {body}");
+            let types = face_types(&mut s, body);
+            assert_eq!(types["plane"].as_u64().unwrap_or(0), planes, "{what}: {body} {types}");
         }
+        run(&mut s, "surface.loft", json!({"sections": sections, "keep_between": [0, 2], "body_name": "All"}));
+        let state = s.world_state().unwrap();
+        let [whole, all] = ["Whole", "All"].map(|b| {
+            let step = solidcraft_kernel::step_export(&[&state.body(b).unwrap().body], "test").unwrap();
+            step.split_once("DATA;").unwrap().1.to_string()
+        });
+        assert_eq!(whole, all, "{what}: from the first section to the last");
     }
 }
