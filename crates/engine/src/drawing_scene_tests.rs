@@ -4984,6 +4984,40 @@ fn a_section_the_page_drew_is_placed_without_cutting_it_again() {
     assert_eq!(cuts(&s, &d), (kept, 1), "the same place, with nothing drawn");
 }
 
+/// Moving a section's line answers with no cut while its sheet has room for whatever the line keeps, and
+/// lists the view exactly when a cut finds it outside (#35960): with room to spare, with room for the
+/// section but not for the placeholder of a line that keeps nothing, and past the border.
+#[test]
+fn a_moved_cutting_line_is_cut_only_when_its_view_may_leave_the_sheet() {
+    use crate::drawing_view::{Room, SECTION_RUNS, on_sheet};
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let section = add_full_section(&mut s, front, 10.0);
+    let room = Room::on(&s.drawing("test").unwrap().sheets[0], "test").unwrap();
+    let (mut listed_some, mut empty_some) = (false, false);
+    for (inset, cut) in [(60.0, 0), (8.0, 1), (2.0, 1)] {
+        let mut d = Drawing::clone(s.drawing("test").unwrap());
+        let view = d.views.iter_mut().find(|view| view.id == section).unwrap();
+        Arc::make_mut(view).place = ViewPlace::At([room.space.max.x - inset, 100.0]);
+        s.doc_mut().put_drawing(Arc::new(d));
+        settled(&mut s, sheet);
+        for x in [30.0, -50.0, 250.0] {
+            let line = json!({"kind": "full", "points": [[x, -10.0], [x, 30.0]], "arrows": "right"});
+            SECTION_RUNS.set(0);
+            let reply = run(&mut s, "drawing.view.edit", json!({"view": ids::encode(section), "set": {"line": line}}));
+            assert_eq!(SECTION_RUNS.get(), cut, "{inset} mm from the border, line at {x}");
+            // What a cut says, with nothing the page drew to read.
+            let kept = std::mem::take(&mut s.drawing_scenes);
+            let on = on_sheet(&s, s.drawing("test").unwrap(), section, "test").unwrap();
+            s.drawing_scenes = kept;
+            let listed = reply.get("outside").is_some_and(|o| o.as_array().unwrap().iter().any(|v| v["view"] == json!(ids::encode(section))));
+            assert_eq!(listed, !room.holds(&on.boundary), "{inset} mm from the border, line at {x}: {reply}");
+            listed_some |= listed;
+            empty_some |= listed && on.unmeasured.is_some();
+        }
+    }
+    assert!(listed_some && empty_some, "a line that keeps nothing is listed by its placeholder");
+}
+
 #[test]
 fn cancelling_a_new_section_leaves_no_cut_for_the_first_drawing() {
     let (mut s, _, [front, _]) = front_and_top();

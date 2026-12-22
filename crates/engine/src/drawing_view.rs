@@ -16,7 +16,7 @@ use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::fmt;
 use std::sync::{Arc, Weak};
 
-use cad_values::{Plane, Vec2};
+use cad_values::{Plane, Vec2, Vec3};
 use solidcraft_doc::config::RowKey;
 use solidcraft_doc::drawing::cutting_line::SectionKind;
 use solidcraft_doc::drawing::view::{Cut, ResolvedView, SetBy, View, ViewKind};
@@ -26,7 +26,7 @@ use solidcraft_doc::{MAX_PLACEMENT_DEPTH, MAX_PLACEMENTS, ModelBody, ModelState,
 use solidcraft_geom::drawing_detail::{Boundary, Shape};
 use solidcraft_geom::drawing_view::{Scale, ViewFrame};
 use solidcraft_geom::paper::line::LineGroup;
-use solidcraft_geom::{Aabb2, EPS};
+use solidcraft_geom::{Aabb2, Aabb3, EPS, PlaneGeom};
 use solidcraft_render::VisualStyle;
 
 use crate::mesh_lines::EdgeClip;
@@ -1432,13 +1432,58 @@ pub(crate) fn unbroken_placement(view: &ResolvedView, measured: Measure, centre:
 pub fn outside(s: &Session, drawing: &Drawing, views: &[u64], cmd: &str) -> Result<Vec<(u64, OnSheet)>> {
     let (mut out, mut sessions) = (Vec::new(), ViewSessions::new(s));
     for &id in views {
-        let view = drawing.view(id).ok_or_else(|| bad(cmd, format!("no view {}", ids::encode(id))))?;
-        let placed = on_sheet_from(&mut sessions, drawing, id, cmd)?;
-        if leaves(sheet(drawing, view.sheet, cmd)?, &placed, cmd)? {
+        let record = drawing.view(id).ok_or_else(|| bad(cmd, format!("no view {}", ids::encode(id))))?;
+        let view = drawn_view(s, drawing, id).map_err(|e| bad(cmd, e.to_string()))?;
+        let centre = drawing.view_centre(id).map_err(|e| bad(cmd, e.to_string()))?;
+        let room = Room::on(sheet(drawing, record.sheet, cmd)?, cmd)?;
+        let measure = match crate::drawing_scene::kept_measure(s, &sessions, drawing, id, &view) {
+            Some(measure) => measure,
+            None if room_for_any_cut(&mut sessions, &view, centre, &room, cmd) => continue,
+            None => measure_now(&mut sessions, &view, cmd),
+        };
+        let placed = placed(&view, measure, centre, cmd)?;
+        if !room.holds(&placed.boundary) {
             out.push((id, placed));
         }
     }
     Ok(out)
+}
+
+/// Whether `room` holds section view `view`, its middle on `centre`, whatever its line keeps, told
+/// without cutting (#35960). A cut only takes away, and a view sits with the middle of what it keeps on
+/// its centre, so its box is never past that of its uncut bodies, all of them, put there; with nothing
+/// kept it is the placeholder's. False when either leaves the room, or when that isn't what places the
+/// view (a detail, breaks, overlays, reference parts shown further): the cut then tells.
+fn room_for_any_cut(sessions: &mut ViewSessions, view: &DrawnView, centre: Vec2, room: &Room, cmd: &str) -> bool {
+    let cuts = view.cut.as_ref().is_some_and(|cut| not_cut_yet_kind(cut.line.kind()).is_none());
+    let grows = view.reference_shown_percent > 0.0 || !view.overlays.value.is_empty();
+    if !cuts || grows || view.detail.is_some() || view.breaks.is_some() {
+        return false;
+    }
+    let holds = |measure: Measure| placed(view, measure, centre, cmd).is_ok_and(|placed| room.holds(&placed.boundary));
+    if !holds(Err(Unmeasured::CutAway)) {
+        return false;
+    }
+    let Ok(shown) = shown_by(sessions, view) else { return false };
+    let set = shown.of_view(view);
+    let basis = view.drawn();
+    let mut uncut = Extents { model: Aabb2::EMPTY, error_mm: 0.0, bodies: 0 };
+    for body in set.bodies.iter().filter_map(|b| set.body(b)) {
+        let Ok(bounds) = body.body.exact_bounds() else { return false };
+        // The view's box is its display meshes', which lie within their tolerance of the exact faces.
+        uncut.model = uncut.model.union(&box_on(&bounds, &basis).inflated(body.display_tol()));
+        uncut.bodies += 1;
+    }
+    !uncut.model.is_empty() && holds(Ok((uncut, uncut.model)))
+}
+
+/// The box `bounds` covers in `plane`'s coordinates, seen along its normal.
+fn box_on(bounds: &Aabb3, plane: &Plane) -> Aabb2 {
+    let on = bounds.image_bounds(|p| {
+        let at = plane.to_local(p);
+        Vec3::new(at.x, at.y, 0.0)
+    });
+    if on.is_empty() { Aabb2::EMPTY } else { Aabb2 { min: Vec2::new(on.min.x, on.min.y), max: Vec2::new(on.max.x, on.max.y) } }
 }
 
 /// Sheet `id` of `drawing`.
