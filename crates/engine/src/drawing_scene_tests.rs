@@ -776,6 +776,56 @@ fn asme_sheet_zones_have_six_millimetre_labels() {
     }
 }
 
+/// `asme-zone-strip-0.69.0.sc` was saved by SolidCraft 0.69.0: an ANSI B landscape sheet
+/// (431.8 x 279.4 mm) with the built-in border and title block, set to ASME. The file's border has
+/// 10 mm margins, no filing margin and a 5 mm strip, so its drawing border is 10 mm in from the
+/// paper on every side, with 3.5 mm zone labels. Opened, it stays there. A sheet added to it, and the saved
+/// sheet once ASME is set again, get ASME's 10 mm strip and 6 mm labels: the grid border stays, so
+/// the drawing border moves in by the 5 mm the strip gains.
+#[test]
+fn an_asme_drawing_saved_by_0_69_0_keeps_its_border_until_asme_is_set_again() {
+    fn zones(s: &mut Session, sheet: u64) -> ([f64; 4], f64) {
+        let d = s.drawing("test").unwrap();
+        let record = d.sheets.iter().find(|r| r.id == sheet).unwrap();
+        let room = d.sheet_drawing_space(record).unwrap();
+        let scene = built(s, sheet).scene;
+        let mut caps =
+            scene.groups.iter().filter(|group| group.kind == ObjectKind::DrawingBorder).flat_map(|group| &group.items).filter_map(|item| {
+                let Item::Text(run) = item else { return None };
+                let font = scene.fonts.iter().find(|font| font.id == run.font)?;
+                (run.text == "A").then(|| run.scale * f64::from(font.metrics.cap_height))
+            });
+        ([room.min.x, room.min.y, room.max.x, room.max.y], caps.next().unwrap())
+    }
+    let near = |got: ([f64; 4], f64), room: [f64; 4], cap: f64, what: &str| {
+        assert!(got.0.iter().zip(room).all(|(g, w)| (g - w).abs() < 1e-9) && (got.1 - cap).abs() < 1e-9, "{what}: {got:?}");
+    };
+    let saved = [10.0, 10.0, 421.8, 269.4];
+    let wide = [15.0, 15.0, 416.8, 264.4];
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/asme-zone-strip-0.69.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    run(&mut s, "drawing.open", json!({"drawing": "Saved ASME"}));
+    let first = s.drawing("test").unwrap().sheets[0].id;
+    near(zones(&mut s, first), saved, 3.5, "opened");
+    let reopened = solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap();
+    assert!(reopened.drawings[0].sheets[0].saved_zones, "saved again, it still keeps its border");
+
+    run(&mut s, "drawing.sheet.add", json!({"size": {"standard": "ansi_b"}, "orientation": "landscape"}));
+    let added = s.drawing("test").unwrap().sheets[1].id;
+    near(zones(&mut s, added), wide, 6.0, "a new sheet");
+    near(zones(&mut s, first), saved, 3.5, "the saved sheet beside it");
+
+    let set = run(&mut s, "drawing.gdt.standard", json!({"standard": "asme"}));
+    assert_eq!(set["changed"], true, "{set}");
+    near(zones(&mut s, first), wide, 6.0, "ASME set again");
+    run(&mut s, "edit.undo", json!({}));
+    near(zones(&mut s, first), saved, 3.5, "undone");
+    run(&mut s, "drawing.set", json!({"profile": "asme_y14_5"}));
+    near(zones(&mut s, first), wide, 6.0, "the ASME profile set");
+}
+
 /// A view in `visible_hidden` is drawn as its snapshot is, its hidden lines dashed under its outline,
 /// and a sheet's provider sees the style's change as any other's: the last lines show until the view
 /// is drawn again, and it ends at the built scene. The pocket is 40 x 10 mm into the back face, so

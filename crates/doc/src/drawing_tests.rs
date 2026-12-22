@@ -50,6 +50,7 @@ pub(crate) fn plate() -> Drawing {
         excluded: Excluded { count: false, print: true },
         line_group: None,
         terminator: None,
+        saved_zones: false,
         scale: None,
     }));
     Arc::make_mut(&mut d.sheets[0]).documents = Some(SheetComponent { source: plate_id, component: 7 });

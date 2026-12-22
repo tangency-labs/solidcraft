@@ -406,6 +406,10 @@ pub struct Sheet {
     /// none is a filled arrow, as every drawing had before end styles.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub terminator: Option<EndStyle>,
+    /// It was laid out before ASME's border had 6 mm zone labels, so it keeps its border as saved,
+    /// whatever zones the drawing's profile gives, until a standard or profile is set again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub saved_zones: bool,
 }
 
 /// A component of one of the drawing's designs.
@@ -601,6 +605,7 @@ impl Drawing {
             excluded: Excluded::default(),
             line_group: None,
             terminator: None,
+            saved_zones: false,
         };
         let drawing = Drawing {
             format: DRAWING.format_string(DRAWING.current()),
@@ -1203,6 +1208,9 @@ impl Drawing {
             if sheet.border == Some(border) { Cow::Borrowed(sheet) } else { Cow::Owned(Sheet { border: Some(border), ..(*sheet).clone() }) }
         };
         let Some(base) = sheet.border else { return Ok(Cow::Borrowed(sheet)) };
+        if sheet.saved_zones {
+            return Ok(Cow::Borrowed(sheet));
+        }
         let layout = |border: &DrawingBorderProfile| border.layout(&sheet.sheet).map_err(from_sheet);
         layout(&base)?;
         if !base.zone_labels {
@@ -1236,6 +1244,18 @@ impl Drawing {
         // print labels below the resolved minimum to try to make them fit.
         layout(&border)?;
         Ok(replace(border))
+    }
+
+    /// Whether a sheet keeps the border it had before ASME's zones ([`Sheet::saved_zones`]).
+    pub fn keeps_saved_zones(&self) -> bool {
+        self.sheets.iter().any(|sheet| sheet.saved_zones)
+    }
+
+    /// Every sheet takes its border zones from the profile: a standard or a profile was just set.
+    pub fn use_profile_zones(&mut self) {
+        for sheet in self.sheets.iter_mut().filter(|sheet| sheet.saved_zones) {
+            Arc::make_mut(sheet).saved_zones = false;
+        }
     }
 
     /// The sheet's border in drawing coordinates after applying its profile.

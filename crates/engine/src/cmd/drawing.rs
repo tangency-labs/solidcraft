@@ -736,6 +736,7 @@ fn set(s: &mut Session, p: &Value) -> Result<Value> {
     s.edit_drawing(cmd, |d| {
         if let Some(profile) = request.profile {
             d.drafting_profile = Some(profile.0);
+            d.use_profile_zones();
         }
         if let Some(name) = request.name {
             d.name = name;

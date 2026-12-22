@@ -136,6 +136,8 @@ impl DraftingProfile {
                     Repeat::Times,
                 ),
                 DraftingProfile {
+                    // 2: the border's zones, 6 mm labels in a wider strip.
+                    version: 2,
                     trailing_zeros_outside_mm: true,
                     // ASME Y14.2-2014 Table 1 gives a 6 mm minimum.
                     border_zones: Some(BorderZones { cap_mm: 6.0, min_cap_mm: 6.0, strip_mm: 10.0, tight_strip_mm: 8.5 }),
