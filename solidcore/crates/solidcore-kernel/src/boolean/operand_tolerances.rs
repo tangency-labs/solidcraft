@@ -1354,11 +1354,11 @@ mod tests {
         assert!(distinct_vertex_planes(&k, &mut pockets, &block)
             .unwrap()
             .is_infinite());
-        let mut blk_copy = brep_copy(&mut k, &block).unwrap();
-        let mut pkt_copy = brep_copy(&mut k, &pockets).unwrap();
-        matched_tolerances(&mut k, &mut blk_copy, &mut pkt_copy).unwrap();
-        assert_eq!(blk_copy.tolerance(), before);
-        assert_eq!(pkt_copy.tolerance(), before);
+        assert!(
+            distinct_vertex_planes_clearance(&k, &mut block, &mut pockets)
+                .unwrap()
+                .is_infinite()
+        );
 
         // Mix: an in-band shallowly crossing vertex together with a closer (<= contact) vertex
         // reports the in-band separation while leaving first-attempt `matched_tolerances`

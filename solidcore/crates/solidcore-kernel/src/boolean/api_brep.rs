@@ -1149,7 +1149,7 @@ fn merge_boolean_with_driver(
             let sub_finer_retry =
                 matches!(err.boolean_failure(), Some(BooleanFailure::FaceLoopsTouch))
                     && has_sub_finer;
-            let vp_retry = vp_clearance.is_finite();
+            let vp_retry = vp_clearance.is_finite() && err.boolean_failure().is_some();
             if !sub_finer_retry && !vp_retry {
                 return Err(err);
             }
