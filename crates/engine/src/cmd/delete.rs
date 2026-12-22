@@ -590,7 +590,11 @@ fn apply(s: &mut Session, p: &Value) -> Result<Value> {
             {
                 ink.entry(*sketch).or_default().push(id.clone());
             }
-            Sel::ExternalSketchCurve { .. } | Sel::ExternalSketchPoint { .. } => skip("edit the source sketch to delete its geometry".into()),
+            // Names the sketch to open (#24824): the geometry stays, but the way to it is said.
+            Sel::ExternalSketchCurve { sketch, id } | Sel::ExternalSketchPoint { sketch, id } => match s.doc.feature(*sketch) {
+                Some(f) => skip(format!("`{id}` is in sketch `{}`: edit `{}` to delete it", f.name, f.name)),
+                None => skip("edit the source sketch to delete its geometry".into()),
+            },
             Sel::Drawing { .. } => skip("a drawing's objects are deleted with the drawing open".into()),
         }
     }
@@ -2478,5 +2482,18 @@ mod tests {
 
     fn curves(s: &Session, sk: u64) -> Vec<String> {
         s.model.state().sketch(sk).unwrap().sketch.curves.iter().map(|c| c.id.clone()).collect()
+    }
+    /// #24824, the refusal kept: a line of a sketch that is not open, picked in the model, stays,
+    /// and the reply names the sketch to edit to delete it.
+    #[test]
+    fn a_sketch_line_picked_outside_its_sketch_names_the_sketch_to_edit() {
+        let mut s = Session::default();
+        let sk = run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Outline"}))["sketch"].as_u64().unwrap();
+        let line = run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}))["curves"][0].as_str().unwrap().to_string();
+        run(&mut s, "sketch.finish", json!({}));
+        // Nothing else was asked for, so the refusal is the command's error.
+        let e = s.execute("selection.delete", &json!({"items": [{"type": "external_sketch_curve", "sketch": sk, "id": line.clone()}]}));
+        assert!(e.as_ref().is_err_and(|e| e.to_string().contains("edit `Outline` to delete it")), "{e:?}");
+        assert!(s.doc.sketch(sk).unwrap().curves.iter().any(|c| c.id == line), "the line stays");
     }
 }
