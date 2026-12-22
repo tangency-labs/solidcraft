@@ -642,7 +642,7 @@ mod tests {
         let v = sphere.vertex_list()[0];
         let vertex = sphere.vertex_mut(v).unwrap();
         let off = 100.0 * vertex.tolerance.max(1e-4);
-        vertex.point = vertex.point + Vec3::new(off, 0.0, 0.0);
+        vertex.point += Vec3::new(off, 0.0, 0.0);
         let found = poles(&mut k, &mut sphere);
         assert_eq!(found.iter().filter(|(marked, _)| *marked).count(), 1);
         let left = found.iter().find(|(marked, _)| !marked).unwrap();
