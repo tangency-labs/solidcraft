@@ -15,6 +15,9 @@ needed most.
 Before choosing a task, check the [command inventory](docs/features.md) and
 [roadmap](docs/roadmap-detail.md) for implemented capabilities and current priorities.
 
+Sheet metal work follows [the sheet metal plan](docs/design/sheet-kinds.md). Read it first, and name
+the step your pull request takes.
+
 Questions, ideas or want to say what you're working on? Join the [Discord](https://discord.gg/FtU4NQNVDH).
 
 ## Kernel work goes in solidcore/

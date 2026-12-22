@@ -1,15 +1,22 @@
 # One kind of sheet
 
-Status: proposal, 2026-12-17, checked again on 2026-12-21 against upstream main at `033a332f90`.
-Step 18 is merged; nothing else here is on main yet.
+This is the plan for sheet metal. All sheet metal work follows it. Written 2026-12-17 and checked
+against upstream main at `033a332f90` on 2026-12-21. Step 18 is merged; the other steps are not on
+main yet.
 It lists the fifteen sheet metal feature kinds main has and what each one does to a sheet. It then
 shows where they repeat each other, let an index decide what something is, store things for an
-export, or build one body out of many parts. Last, it proposes one kind in their place, and the
-small changes that get there. Read it with [`sheet-metal-naming.md`](sheet-metal-naming.md) (names
+export, or build one body out of many parts. Last, it sets out the one kind that replaces them, and
+the small changes that get there. Read it with [`sheet-metal-naming.md`](sheet-metal-naming.md) (names
 come from history, never from an index) and
 [`persistent-naming-proposal.md`](persistent-naming-proposal.md) (#7990).
 
 ## Why
+
+Between 2026-11-19 and 2026-12-21, 174 pull requests with "sheet metal" in the title merged, from 42
+authors, with no shared plan. Each fixed the route its author was looking at. Main now has fifteen
+feature kinds that do the same work in different ways, with exceptions stacked on exceptions. Some of
+that is from the rewrite itself (#9245). More patches on top make it worse. This plan takes it down to
+one kind, and the patches go with it.
 
 A sheet metal part should come out the same however it was made: whichever tool made each panel,
 and whatever order the features ran in. Main can't promise that, because each route repeats the
@@ -727,7 +734,16 @@ already exists, which main's Convert can't do: it always makes a new sheet.
 
 ## Order of work
 
-This is a series of small changes, not one. Most of it is open for anyone to take.
+This is a series of small changes, not one. Most of it is open for anyone to take. Sheet metal work
+outside these steps stops, except as the next section says.
+
+### Fixes while this lands
+
+- **Every sheet metal pull request names its step.** If no step fits, add one here first. The only
+  others are the bugs listed at the end of this page as ones no step fixes.
+- **No patches on code a step removes.** Send the failing test, listed in `tests/KNOWN_FAILING_TESTS`,
+  and link the step. The step fixes the bug and takes the test off the list.
+- **Crashes and lost data are fixed now,** in the routine every tool shares, not in one tool's route.
 
 ### Rules for every change
 
@@ -750,12 +766,12 @@ number, or comment `/claim` on the issue first. The claim bot records it, and a 
 draft PR follows. Within a track, take the steps in order unless one says what it needs. Tracks
 touch different files and can go side by side. Steps 38 to 51 were added on 2026-12-21. They keep the
 numbers they were given, so the issues already linked stay right, and each sits in the track it
-belongs to. They have no issue yet.
+belongs to. Steps 52 and 53 came the same day. None of these has an issue yet.
 
 **What everything waits on.** #20684, then #34206, unlock the cuts (5, 13, 36, 38). Step 36 comes before
 3 and 4, so nobody loses a pocket before there is a way to keep it, and 4 unlocks 37. Step 22 unlocks
-the one kind (23 to 27, 45), and nothing blocks it since step 18 merged. Steps 43, 49 and 51 wait on
-nothing.
+the one kind (23 to 27, 45), and nothing blocks it since step 18 merged. Steps 43, 49, 51, 52 and
+53 wait on nothing.
 
 ### Cuts (`sheet_surface_cuts.rs`)
 
@@ -778,6 +794,11 @@ nothing.
 39. Seats as tool bodies. Countersinks, counterbores and bores into a rim are stored as the Hole's
     tool, anchored to a panel face, and cut from the folded and the flat body. `countersinks` and
     `bores` go. Nothing changes result. Needs 3, 4 and 13.
+52. A cut takes only what it cut. Where a cut across a bend ends flush with the next panel's face, the
+    two faces merge, and main reads the whole panel as cut and deletes it (#34075). The shadow counts
+    only faces the body didn't have before the cut, as `coplanar_flat_panel_wall` does for a cut in one
+    panel. The tests are a 40 mm wall and a 6 mm lip. A whole panel is lost, so this is fixed now. Open
+    as #34687.
 
 ### Perforation (`sheet_surface_perforation.rs`, `sheet.rs`)
 
@@ -844,6 +865,10 @@ nothing.
     Contour and a Flange, by Convert and by Recognize; and two walls of different heights by the Flange
     and Contour routes. The L bracket joins it with step 43, and the channel with returns with #34134
     and #34161. Nothing changes result.
+53. A contour is one chain however its curves are picked. Main starts from the first curve picked that
+    has a free end, so an L of a 10 mm leg, an R5 arc and a 20 mm leg has its metal on one side of the
+    line or the other by pick order. The chain runs from the free end drawn first (`pair_chain_walk` in
+    #35077). No field keeps the old order: a saved flange that comes out differently says so.
 
 ### One kind (`document.rs`, `eval_more.rs`)
 
@@ -960,9 +985,12 @@ Every field of `SurfaceSheet` that isn't the sheet has a step that removes it:
 | #31935, #36078: a sheet feature can't be patterned | 46 |
 | #29665, #30583, #35234, #36003: a fillet or chamfer on a sheet is refused | 37, or 36 to keep it on the body |
 
-These are bugs inside one route, and this plan doesn't fix them: Recognize's reading of a body
-(#35291, #35292, #35293, each with an open PR), and flanges that build where they shouldn't (#28156,
-#28885, #34690, #34762, #34869, #34871). They are worth fixing now, not after the refactor.
+These are bugs inside one route, and no step fixes them: Recognize's reading of a body (#35291, #35292,
+#35293, each with an open PR), and flanges that build where they shouldn't (#28156, #28885, #34690,
+#34762, #34871). Fix them now, in one check that every flange tool calls, so step 24 keeps it.
+
+#34869 is not one of them. A corner is a rip unless the user picks a lap, and Corner Join closes that
+corner to the rule's gap today. No tool picks a lap by itself.
 
 [34177]: https://github.com/tangency-labs/solidcraft/issues/34177
 [34178]: https://github.com/tangency-labs/solidcraft/issues/34178
