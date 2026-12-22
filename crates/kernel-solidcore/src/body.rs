@@ -6804,6 +6804,20 @@ fn straight(s: solidcore_ops::measure::Straight) -> crate::Straight {
     }
 }
 
+/// Whether a run supported just inside a curve leaves the part at its tip.
+///
+/// # Errors
+/// A point classification failed on one of the solids.
+pub fn leaves_support_edge<'a>(solids: impl IntoIterator<Item = &'a Body>, probes: cad_geom::plane_geom::EdgeRunProbes) -> Result<bool> {
+    solidcore_ops::measure::leaves_support_edge(solids, probes, |body, point| {
+        body.classify_point(point).map(|class| match class {
+            PointClass::Inside => solidcore_ops::PointClass::Inside,
+            PointClass::Outside => solidcore_ops::PointClass::Outside,
+            PointClass::OnBoundary => solidcore_ops::PointClass::OnBoundary,
+        })
+    })
+}
+
 /// The stretches of a contact's `run` (from [`Body::contacts_with`]) that every body of `others`
 /// leaves open beside it, each in turn on what the ones before left
 /// ([`solidcore_ops::edge_contacts::open_stretches_among`]); a mesh body among them cuts nothing.

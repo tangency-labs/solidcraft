@@ -14,6 +14,14 @@ use super::body::{Body, SplitTool, refused};
 use super::unanswered;
 use crate::{PathSeg, PointPath, PointPiece, RegionWithHistory, Result, SweepOptions};
 
+/// Whether a run supported just inside a curve leaves the part at its tip.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn leaves_support_edge<'a>(_solids: impl IntoIterator<Item = &'a Body>, _probes: cad_geom::plane_geom::EdgeRunProbes) -> Result<bool> {
+    refused("edge support")
+}
+
 /// `body` with the corner at each vertex of `vertices` cut off by the plane through the points
 /// `distances` along its three straight edges.
 ///

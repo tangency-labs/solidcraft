@@ -676,6 +676,7 @@ fn rib_and_web_stay_inside_the_corner_of_a_plate() {
             let added = volume(&mut s) - base;
             assert!(added > if symmetric { 17.0 } else { 8.0 }, "{command}, {symmetric}: {added}");
             let state = s.model.state();
+            assert_eq!(state.bodies.len(), 1, "{command}, symmetric={symmetric}");
             let part = &state.body("Base").unwrap().body;
             assert!(part.validity().is_empty());
             let min = part.exact_bounds().unwrap().min;

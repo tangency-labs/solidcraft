@@ -622,28 +622,12 @@ fn rib_tool(
                 *q
             };
             let mut h = across(from, n)?;
-            // The inset probe can borrow material that is absent at the actual tip.
-            // At a plate corner the curve runs on the face, but the very first step
-            // across it leaves the part (#22902). Drop that overlap at the tip only.
-            // A line ending on a tray wall approaches it through air and keeps its
-            // full run to the floor. A requested depth is independent of the plate.
+            // Drop borrowed overlap at a plate corner only for a run to the next face
+            // (#22902). A requested depth is independent of the supporting plate.
             if depth.is_none() && (i == 0 || i == samples) && h > tol {
-                use kernel::PointClass::{OnBoundary, Outside};
-                let mut leaves_edge = false;
-                for mb in &st.bodies {
-                    if mb.body.is_mesh() || mb.body.is_surface() {
-                        continue;
-                    }
-                    let class = |p| mb.body.classify_point(ss.plane.to_world(p));
-                    if class(*q + n * h)? != Outside {
-                        leaves_edge = false;
-                        break;
-                    }
-                    if class(*q)? == OnBoundary && class(from)? == OnBoundary && class(from + n * h)? != Outside && class(*q + n * tol)? == Outside {
-                        leaves_edge = true;
-                    }
-                }
-                if leaves_edge {
+                let probes = cad_geom::plane_geom::EdgeRunProbes::new(&ss.plane, *q, from, n, h, tol);
+                let solids = st.bodies.iter().map(|b| &b.body).filter(|b| !b.is_mesh() && !b.is_surface());
+                if kernel::leaves_support_edge(solids, probes)? {
                     h = 0.0;
                 }
             }
