@@ -241,7 +241,7 @@ impl FilletSession<'_> {
             tol_3d: joint.tolerance,
             ..LawCornerPieces::default()
         };
-        self.build_corners_between(k, faces.to_vec(), &kept, &ends, |k, b, made| {
+        self.build_corners_between(k, &faces, &kept, &ends, |k, b, made| {
             let mut of = Vec::new();
             for surface in &surfaces {
                 let mut found = None;

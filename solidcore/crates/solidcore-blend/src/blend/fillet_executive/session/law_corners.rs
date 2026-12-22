@@ -432,7 +432,7 @@ impl FilletSession<'_> {
                 ])
             })
             .collect::<Result<Vec<_>>>()?;
-        self.build_corners_between(k, of, kept, &ends, |k, b, faces| {
+        self.build_corners_between(k, &of, kept, &ends, |k, b, faces| {
             faces_of_pieces(k, b, faces.into_iter(), kept)
         })
     }
@@ -447,7 +447,7 @@ impl FilletSession<'_> {
     pub(super) fn build_corners_between(
         &mut self,
         k: &mut Kernel,
-        of: Vec<FaceId>,
+        of: &[FaceId],
         kept: &LawCornerPieces,
         ends: &[[f64; 2]],
         again: impl Fn(&Kernel, &mut Brep, Vec<FaceId>) -> Result<Vec<FaceId>>,
@@ -481,7 +481,7 @@ impl FilletSession<'_> {
 
         // the faces around the round, which it is stitched back to
         let mut stitch: Vec<FaceId> = Vec::new();
-        for &f in &of {
+        for &f in of {
             for e in face_edges(target, f)? {
                 for g in edge::faces(target, e, None)? {
                     if !of.contains(&g) && !stitch.contains(&g) {
@@ -504,7 +504,7 @@ impl FilletSession<'_> {
             .map(|&f| self.target_blend_face_kind(k, f))
             .collect::<Result<Vec<_>>>()?;
         let target = &mut *self.objects.target;
-        unstitch(k, target, Some(&of))?;
+        unstitch(k, target, Some(of))?;
         let after: Vec<FaceId> = brep_faces(target, None)?
             .into_iter()
             .filter(|f| !stayed.contains(f))
