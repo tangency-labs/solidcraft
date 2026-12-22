@@ -1122,7 +1122,7 @@ fn flat_pattern_replies_match_the_output_schema() {
     assert!((circles[0]["radius"].as_f64().unwrap_or_default() - 3.0).abs() < 1e-9, "{f}");
     assert_eq!(f["pockets"].as_array().map(Vec::len), Some(1), "{f}");
     assert_eq!((&f["pockets"][0]["side"], &f["pockets"][0]["depth_mm"]), (&json!("bottom"), &json!(1.0)), "{f}");
-    assert!(f["pockets"][0]["cutout_shapes"].is_array(), "{f}");
+    assert!(f["pockets"][0]["outline_shape"].is_object() && f["pockets"][0]["cutout_shapes"].is_array(), "{f}");
     let perforation = &f["perforations"][0];
     let count = perforation["count"].as_f64().unwrap_or_default();
     assert!(count > 0.0, "{f}");
