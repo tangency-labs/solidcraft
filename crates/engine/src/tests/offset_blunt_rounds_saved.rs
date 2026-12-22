@@ -2,11 +2,12 @@
 //! (#36673).
 
 use super::*;
+use cad_geom::det::DetMath;
 use std::f64::consts::PI;
 
 /// A pentagon's corners, 7.7 from the centre.
 fn corners() -> Vec<[f64; 2]> {
-    (0..5).map(|i| 0.3 + 2.0 * PI * f64::from(i) / 5.0).map(|t| [7.7 * t.cos(), 7.7 * t.sin()]).collect()
+    (0..5).map(|i| 0.3 + 2.0 * PI * f64::from(i) / 5.0).map(|t| [7.7 * t.det_cos(), 7.7 * t.det_sin()]).collect()
 }
 
 /// The area the five rounds of radius 6.3 leave of that pentagon. They are larger than the circle
@@ -15,9 +16,9 @@ fn corners() -> Vec<[f64; 2]> {
 /// less the two triangles between that centre and the axis: `r² b - c r sin b`.
 fn outline() -> f64 {
     let (r, a) = (6.3_f64, PI / 5.0);
-    let c = r / a.cos() - 7.7;
-    let b = a - (c * a.sin() / r).asin();
-    5.0 * (r * r * b - c * r * b.sin())
+    let c = r / a.det_cos() - 7.7;
+    let b = a - (c * a.det_sin() / r).det_asin();
+    5.0 * (r * r * b - c * r * b.det_sin())
 }
 
 /// The only body's volume and number of faces.

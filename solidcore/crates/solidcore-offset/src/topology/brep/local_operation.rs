@@ -100,7 +100,7 @@ use crate::topology::brep::validation::{self, FailureClass};
 use crate::topology::edge::NotificationStores;
 use crate::topology::face::p2 as face_ops;
 use crate::topology::face::p4 as face4;
-use crate::topology::{Brep, EdgeId, FaceId, VertexId};
+use crate::topology::{Brep, EdgeId, FaceId};
 
 pub use crate::offset::offset_executive::p2::local_operation_simple;
 
@@ -2124,7 +2124,7 @@ const BLUNTEST: f64 = 0.01;
 
 /// The sine of the bluntest angle two edges meet at in `v`, at least [`BLUNTEST`]; 1 with fewer
 /// than two edges that have a tangent there.
-fn bluntest_sine(k: &Kernel, b: &Brep, v: VertexId) -> Result<f64> {
+fn bluntest_sine(k: &Kernel, b: &Brep, v: crate::topology::VertexId) -> Result<f64> {
     use crate::topology::edge;
     let mut tangents: Vec<Vec3> = Vec::new();
     for e in crate::topology::vertex::edges(b, v, None)? {
