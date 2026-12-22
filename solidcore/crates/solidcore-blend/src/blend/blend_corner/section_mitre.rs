@@ -341,10 +341,11 @@ fn round_on_plane(k: &Kernel, surface: &Surface, flat: usize) -> Result<Option<R
             let about = cone.rev.position().z_axis().cross(normal).length() <= AGREE;
             if cone.is_cylinder_class() && cone.semi_angle_deg() == 0.0 {
                 square(about)
-            } else if about {
-                leaning(crate::math::det::sin(cone.semi_angle_deg().to_radians()).abs())
             } else {
-                None
+                // a cone kept as one with no angle (a rounded knob's wall) is no cylinder: a
+                // circular round on it keeps the construction it had
+                let lean = crate::math::det::sin(cone.semi_angle_deg().to_radians()).abs();
+                (about && order == 2).then_some(lean)
             }
         }
         SurfaceKind::SurfOfExtrusion(extrusion) => {
