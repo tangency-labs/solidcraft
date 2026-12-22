@@ -8,9 +8,9 @@
 //! written as a VERTEX_LOOP at a pole ([`BrepWriter::sphere_pole`]). Each EDGE_CURVE runs on
 //! its exact curve from the record edge's start vertex (interval min) to its end (max), its
 //! same_sense .T.; an edge one or two faces use is a SURFACE_CURVE (SEAM_CURVE when one face
-//! uses it twice) carrying the PCURVEs of its uses: the record's exact pcurves, in the STEP
-//! surface's parameters. Nothing is approximated: what STEP cannot state exactly is refused
-//! ("not supported yet: …").
+//! uses it twice) carrying the PCURVEs of its uses where representable, in the STEP
+//! surface's parameters. For an oblique circle on a sphere held on its rational form, the
+//! supplementary angular pcurve is a bounded cubic approximation of the exact 3D master.
 //!
 //! Parameters: every record curve keeps its parameter in STEP (a line's runs from its start to
 //! its end as the record's does), except an ellipse with `radii[0] < radii[1]`, which is turned a
@@ -28,7 +28,10 @@
 //! side's normal); a later use of the other side refers to it through an ORIENTED_FACE.
 
 use crate::vec::Vec3Geom as _;
+use solidcore::math::det;
+use solidcore::nurbs::math::gamma;
 use std::borrow::Cow;
+use std::f64::consts::{PI, TAU};
 use std::sync::Arc;
 
 use solidcore::surface::face_surface::{analytic_label, wound_label};
@@ -39,7 +42,7 @@ use solidcore_record::brep::{Brep, Curve as BCurve, Curve2, Edge, Face, Frame, L
 use super::{GeomWriter, boolean, list, r, s};
 use crate::geom::{
     Axis1, BSplineCurve, BSplineSurface, Curve, CurveForm, KnotSpec, Logical, P3, Placement, PreferredRep, Surface, SurfaceCurveKind, SurfaceForm,
-    cross, dot, norm, scale, sub,
+    add, cross, dot, norm, scale, sub,
 };
 use crate::kernel::CurveEval;
 use crate::p21::Param;
@@ -434,6 +437,184 @@ pub fn pcurve(c: &Curve2, map: Map) -> R<Curve> {
     }
 }
 
+/// A circle on a sphere, in the sphere frame. STEP needs angular trims even
+/// when the record has both the edge and the face in rational parameters.
+/// Keep the 3D circle as master. Only the optional angle curve is fitted.
+struct SphericalArc {
+    centre: P3,
+    x: P3,
+    y: P3,
+    radius: f64,
+    sphere: f64,
+    rounding: f64,
+}
+
+impl SphericalArc {
+    fn point(&self, t: f64) -> (P3, P3) {
+        let (s, c) = det::sin_cos(t);
+        (add(self.centre, add(scale(self.x, c), scale(self.y, s))), sub(scale(self.y, c), scale(self.x, s)))
+    }
+
+    /// Longitude unwrapped about the previous endpoint, latitude and their
+    /// derivatives in the STEP circle's parameter (radians).
+    fn angles(&self, t: f64, previous: Option<f64>) -> (P3, P3) {
+        let ([x, y, z], [dx, dy, dz]) = self.point(t);
+        let rho = det::hypot(x, y);
+        let u = det::atan2(y, x);
+        let u = match previous {
+            Some(last) => u + TAU * ((last - u) / TAU).round(),
+            None if y.abs() <= self.rounding && x > 0.0 => u + if dy < 0.0 { TAU } else { 0.0 },
+            None => u.rem_euclid(TAU),
+        };
+        let du = (x * dy - y * dx) / (rho * rho);
+        let dv = (rho * dz - z * (x * dx + y * dy) / rho) / (rho * rho + z * z);
+        ([u, det::atan2(z, rho), 0.0], [du, dv, 0.0])
+    }
+
+    /// Cubic Hermite error <= h^4 max|f''''| / 384 on a span of width h.
+    /// Every positive-order derivative of a circle has length r, so the
+    /// distance to the polar axis is at least rho(mid) - r h/2. For
+    /// u = Im log(x+iy), differentiating four times gives the first
+    /// polynomial in w = r / rho. For v = asin(z/R), use |z'| <= rho
+    /// (the velocity is tangent to the sphere and r <= R) in the terms
+    /// z''''/rho, z (4z'z''' + 3z''²)/rho³, 6(R² + 2z²) z'² z''/rho⁵
+    /// and 3z(3R² + 2z²) z'⁴/rho⁷. The sphere map is R-Lipschitz.
+    fn fits(&self, mid: f64, h: f64, budget: f64) -> bool {
+        let ([x, y, _], _) = self.point(mid);
+        let rho = det::hypot(x, y) - self.radius * h / 2.0 - self.rounding;
+        if !(rho > 0.0) {
+            return false;
+        }
+        let w = self.radius / rho;
+        let q = self.sphere / rho;
+        let u4 = w * (1.0 + w * (7.0 + w * (12.0 + 6.0 * w)));
+        let v4 = w + 7.0 * q * w * w + 18.0 * q * q * w + 15.0 * q * q * q;
+        // Keep adjacent longitudes less than half a turn apart. The
+        // polar condition number also magnifies roundoff in the frame.
+        h * w < PI && self.sphere * det::powi(h, 4) * (u4 + v4) / 384.0 + self.rounding * (1.0 + q) <= budget
+    }
+
+    /// Walk in increasing angle, so even a crossing of atan2's cut uses
+    /// one continuous branch. A pole has no unique longitude. Leave the
+    /// optional pcurve out if it cannot be bounded within the work limits.
+    fn trim(&self, start: f64, stop: f64, budget: f64) -> Option<Curve2> {
+        // Limit work and storage per optional curve. Running out of either
+        // leaves the analytic edge alone, never a partially fitted trim.
+        const MAX_DEPTH: u32 = 24;
+        const MAX_SPANS: usize = 4096;
+        let mut pending = vec![(start, stop, 0)];
+        let mut points = Vec::new();
+        let mut knots = vec![start];
+        let mut last = None;
+        while let Some((a, b, depth)) = pending.pop() {
+            let mid = (a + b) / 2.0;
+            let h = b - a;
+            if !self.fits(mid, h, budget) {
+                if depth >= MAX_DEPTH || !(a < mid && mid < b) {
+                    return None;
+                }
+                pending.push((mid, b, depth + 1));
+                pending.push((a, mid, depth + 1));
+                continue;
+            }
+            if points.len() > 3 * MAX_SPANS {
+                return None;
+            }
+            let (p, dp) = last.unwrap_or_else(|| self.angles(a, None));
+            let (q, dq) = self.angles(b, Some(p[0]));
+            if points.is_empty() {
+                points.push(p);
+            }
+            points.extend([add(p, scale(dp, h / 3.0)), sub(q, scale(dq, h / 3.0)), q]);
+            knots.extend([a, a, a]);
+            last = Some((q, dq));
+        }
+        knots.extend([stop; 4]);
+        if !points.iter().flatten().all(|x| x.is_finite()) {
+            return None;
+        }
+        Some(Curve2::Spline { knots, points: points.into_iter().map(|[u, v, _]| [u, v]).collect() })
+    }
+}
+
+fn spherical_trim(b: &Brep, edge: &Edge, face: &Face) -> R<Option<Curve>> {
+    let (BSurface::Sphere { .. }, BCurve::Circle { frame: circle, .. }) = (&face.surface, &edge.curve) else {
+        return Ok(None);
+    };
+    // STEP bounds the oriented circle by its vertices, not by the
+    // record's edge.interval (which can be a rational spline parameter).
+    let angle = |v: u32| {
+        let d = sub(b.vertices.get(v as usize)?.point, circle.origin);
+        let t = det::atan2(dot(d, circle.y_axis), dot(d, circle.x_axis));
+        Some(if t.abs() <= gamma(16) { 0.0 } else { t.rem_euclid(TAU) })
+    };
+    let [first, last] = edge.vertices;
+    let (Some(start), Some(end)) = (angle(first), angle(last)) else {
+        return Ok(None);
+    };
+    let stop = if first == last {
+        start + TAU
+    } else if end < start {
+        end + TAU
+    } else {
+        end
+    };
+    spherical_pcurve(edge, face, [start, stop], b.tolerance).map(|c| pcurve(&c, Map::IDENTITY)).transpose()
+}
+
+/// An optional angular trim on a sphere, shared with CADIR. The interval
+/// is the one written on the analytic circle, increasing in radians.
+/// Omit meridian seams, polar singularities and fits outside tolerance.
+pub fn spherical_pcurve(edge: &Edge, face: &Face, [start, stop]: [f64; 2], tolerance: f64) -> Option<Curve2> {
+    if !(tolerance.is_finite() && edge.tolerance.is_finite() && start.is_finite() && start < stop && stop - start <= TAU + gamma(8) * TAU) {
+        return None;
+    }
+
+    let (BSurface::Sphere { frame, radius: r }, BCurve::Circle { frame: circle, radius: cr }) = (&face.surface, &edge.curve) else {
+        return None;
+    };
+    // Projection by dot products and the derivative bounds below need
+    // unit, perpendicular axes. A record can carry a more general frame.
+    for axes in [circle, frame] {
+        if !((norm(axes.x_axis) - 1.0).abs() <= gamma(16)
+            && (norm(axes.y_axis) - 1.0).abs() <= gamma(16)
+            && dot(axes.x_axis, axes.y_axis).abs() <= gamma(16))
+        {
+            return None;
+        }
+    }
+    let (r, cr) = (*r, *cr);
+    // A seam needs two distinct branches. Equators and parallels can be
+    // recovered as straight lines in angle space, without fitting.
+    let normal = cross(circle.x_axis, circle.y_axis);
+    let pole = cross(frame.x_axis, frame.y_axis);
+    if matches!(edge.uses.as_slice(), [a,b] if a.face == b.face) || norm(cross(normal, pole)) <= gamma(16) {
+        return None;
+    }
+    let offset = sub(circle.origin, frame.origin);
+    let axial = dot(offset, normal);
+    let radius = det::hypot(cr, axial);
+    // Bound the entire circle's mismatch with the ideal section, not just
+    // its endpoints. Reserve arithmetic slack for the two local frame
+    // transforms, angle evaluation and conversion to Bezier controls.
+    let gap = norm(sub(offset, scale(normal, axial))) + (radius - r).abs();
+    let rounding = gamma(128) * (norm(frame.origin) + norm(circle.origin) + r + cr);
+    let budget = tolerance.min(edge.tolerance).min(crate::topology::MIN_TOLERANCE) - gap;
+    if !(cr > rounding && r > rounding && budget > rounding) {
+        return None;
+    }
+    let local = |p| [dot(p, frame.x_axis), dot(p, frame.y_axis), dot(p, pole)];
+    let arc = SphericalArc {
+        centre: local(scale(normal, axial)),
+        x: local(scale(circle.x_axis, cr)),
+        y: local(scale(circle.y_axis, cr)),
+        radius: cr,
+        sphere: radius,
+        rounding,
+    };
+    arc.trim(start, stop, budget)
+}
+
 /// The STEP items a record became.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Written {
@@ -713,8 +894,8 @@ impl BrepWriter<'_, '_, '_> {
             return Ok(s);
         }
         let (s, map) = surface(&face.surface, self.b.tolerance).map_err(|m| format!("face {f}: {m}"))?;
-        // A face on its NURBS form is written as the analytic surface it is, with no pcurves
-        // (STEP's are in the angle); only which way its normal points carries over.
+        // The form's parameter map only carries the normal's sense. Angular
+        // trims on the analytic surface must come from the 3D edge itself.
         let map = match &face.nurbs {
             Some(n) => form_map(&face.surface, n, face.domain, map).ok_or_else(|| format!("face {f}: its NURBS form has no normal"))?,
             // STEP's torus has no tube start: its pcurves would be off by it.
@@ -783,6 +964,9 @@ impl BrepWriter<'_, '_, '_> {
         for u in &edge.uses {
             let face = face_of(b, u.face)?;
             if face.nurbs.is_some() && !as_form(face, b.tolerance) {
+                if let Some(trim) = spherical_trim(b, edge, face)? {
+                    pcurves.push((u.face, trim));
+                }
                 continue;
             }
             let Some(Loop::Edges { edges }) = face.loops.get(u.r#loop as usize) else {

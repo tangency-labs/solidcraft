@@ -2500,3 +2500,63 @@ fn the_comparison_tells_an_arc_from_the_rest_of_its_circle() {
     );
     assert_eq!(other_arcs(&holding(short), &holding(rest)).len(), 1);
 }
+
+/// An off-centre cut shares each rim arc between the plane and sphere.
+/// The sphere's pole seams are separate and have no unique longitude.
+#[test]
+fn an_oblique_circular_rim_has_both_trims() {
+    use solidcore_ops::body::{make_box, make_sphere};
+    use solidcore_ops::boolean::{BooleanOp, boolean};
+
+    for offset in [1.0, -1.0] {
+        let ball = make_sphere([0.0; 3], 10.0).unwrap();
+        let tool = make_box([offset, -20.0, -20.0], [20.0, 40.0, 40.0]).unwrap();
+        let part = boolean(ball, tool, BooleanOp::Subtract).unwrap().unwrap();
+        let (record, _) = part.to_record().unwrap();
+        let (ir, written) = document(&record);
+        assert_eq!(errors(&ir), Vec::<String>::new());
+        let mut total = 0.0;
+        for (i, edge) in record.edges.iter().enumerate() {
+            if !matches!(edge.uses.as_slice(), [a,b] if a.face != b.face) {
+                continue;
+            }
+            let id = written.edges[i].as_ref().unwrap();
+            let rim = ir.geometry.edges.iter().find(|e| e.id == *id).unwrap();
+            let [start, stop] = rim.param_range().unwrap().get();
+            total += stop - start;
+            let uses: Vec<_> = ir
+                .geometry
+                .coedges
+                .iter()
+                .filter(|c| c.edge == *id)
+                .collect();
+            assert_eq!(uses.len(), 2);
+            for c in uses {
+                let [trim] = &c.pcurves[..] else {
+                    panic!("missing rim trim at {offset}")
+                };
+                let [a, b] = trim.parameter_range.unwrap().endpoints();
+                assert_eq!(a < b, c.sense == Sense::Forward);
+                // The plane's affine chart may use its own parameter range.
+                let owner = ir
+                    .geometry
+                    .loops
+                    .iter()
+                    .find(|l| l.id == c.owner_loop)
+                    .unwrap();
+                let face = written
+                    .faces
+                    .iter()
+                    .position(|f| f.as_ref() == Some(&owner.face))
+                    .unwrap();
+                if matches!(
+                    record.faces[face].surface,
+                    solidcore_record::brep::Surface::Sphere { .. }
+                ) {
+                    assert_eq!([a.min(b), a.max(b)], [start, stop]);
+                }
+            }
+        }
+        assert!((total - std::f64::consts::TAU).abs() < 1e-10);
+    }
+}

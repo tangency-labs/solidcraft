@@ -10703,3 +10703,82 @@ fn issue_33643_rectangular_trimmed_surface_honours_senses() {
         assert!(faces[0].forward, "expected outward face normal");
     }
 }
+
+/// A radius-10 ball cut at x=1. The spherical rim has radius sqrt(99),
+/// approaches both poles and crosses the angular seam. The file must
+/// supply its angular trim even though the body holds rational forms.
+#[test]
+fn an_oblique_circular_rim_keeps_its_spherical_pcurve() {
+    use crate::geom::{Associated, PreferredRep, Surface};
+    use crate::read::Units;
+    use solidcore_ops::body::{make_box, make_sphere};
+    use solidcore_ops::boolean::{BooleanOp, boolean};
+    // x=-1 puts the opposite side of the circle on atan2's branch cut.
+    for offset in [1.0, -1.0] {
+        let ball = make_sphere([0.0; 3], 10.0).unwrap();
+        let tool = make_box([offset, -20.0, -20.0], [20.0, 40.0, 40.0]).unwrap();
+        let part = boolean(ball, tool, BooleanOp::Subtract).unwrap().unwrap();
+        let (record, _) = part.to_record().unwrap();
+        let mut out = Writer::new();
+        crate::write::topology::brep(&mut GeomWriter::new(&mut out), &record, "cap").unwrap();
+        let data = out.data();
+        let ex = parse(&data);
+        let mut reader = Reader::new(&ex, Units { len: 1.0, ang: 1.0 });
+        let mut angle = 0.0;
+        for line in data.lines().filter(|line| line.contains("=SURFACE_CURVE(")) {
+            let id = line.split_once('=').unwrap().0.trim_start_matches('#').parse().unwrap();
+            let curve = reader.curve(id).unwrap();
+            let Curve::SurfaceCurve { curve_3d, associated, master, .. } = &*curve else { panic!() };
+            assert_eq!(*master, PreferredRep::Curve3d);
+            for a in associated {
+                let Associated::Pcurve(pc) = a else { continue };
+                if !matches!(*pc.surface, Surface::Sphere { .. }) {
+                    continue;
+                }
+                assert_eq!(associated.len(), 2, "keep the plane's pcurve too");
+                let Curve::BSpline(b) = &*pc.curve else { panic!() };
+                let (lo, hi) = b.domain().unwrap();
+                angle += hi - lo;
+                for i in 0..=64 {
+                    let t = if i == 64 { hi } else { lo + (hi - lo) * f64::from(i) / 64.0 };
+                    let [u, v, _] = b.point(t).unwrap();
+                    let p = pc.surface.point(u, v).unwrap();
+                    assert!(len3(sub3(p, curve_3d.point(t).unwrap())) < 1e-7);
+                    assert!((p[0] - offset).abs() < 1e-7);
+                }
+            }
+        }
+        assert!((angle - 2.0 * PI).abs() < 1e-10, "spherical coverage {angle}");
+    }
+}
+
+/// Longitude is singular where a rim runs through a pole. A skew
+/// frame also invalidates the projection by dot products.
+#[test]
+fn a_spherical_trim_requires_clear_poles_and_unit_axes() {
+    use crate::write::topology::spherical_pcurve;
+    use solidcore_ops::body::{make_box, make_sphere};
+    use solidcore_ops::boolean::{BooleanOp, boolean};
+    use solidcore_record::brep::{Curve as RecordCurve, Surface as RecordSurface};
+    let ball = make_sphere([0.0; 3], 10.0).unwrap();
+    let tool = make_box([1.0, -20.0, -20.0], [20.0, 40.0, 40.0]).unwrap();
+    let part = boolean(ball, tool, BooleanOp::Subtract).unwrap().unwrap();
+    let (b, _) = part.to_record().unwrap();
+    let face = b.faces.iter().find(|f| matches!(f.surface, RecordSurface::Sphere { .. })).unwrap();
+    let mut edge = b.edges.iter().find(|e| matches!(e.uses.as_slice(), [a,b] if a.face != b.face)).unwrap().clone();
+    let fit = |edge: &solidcore_record::brep::Edge| spherical_pcurve(edge, face, [0.0, 2.0 * PI], b.tolerance);
+    assert!(fit(&edge).is_some());
+    let RecordCurve::Circle { frame, .. } = &mut edge.curve else { panic!() };
+    frame.x_axis = frame.x_axis.map(|v| 2.0 * v);
+    assert!(fit(&edge).is_none());
+    let RecordCurve::Circle { frame, radius } = &mut edge.curve else { panic!() };
+    frame.x_axis = frame.x_axis.map(|v| 0.5 * v);
+    // The circle clears the poles by 1e-8 mm, but no span through
+    // the closest point can meet the bound within the work budget.
+    frame.origin = [1e-8, 0.0, 0.0];
+    *radius = 10.0;
+    assert!(fit(&edge).is_none());
+    let RecordCurve::Circle { frame, .. } = &mut edge.curve else { panic!() };
+    frame.origin = [0.0; 3];
+    assert!(fit(&edge).is_none());
+}

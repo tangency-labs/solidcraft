@@ -23,7 +23,7 @@
 //! `curve`). Where a record face or edge also holds the NURBS form its parameters are on (every
 //! face of a valid record on a cylinder, cone, sphere or torus does), that form is its holder's
 //! (the kernel's, or a reader's), which the reader makes again from the named surface or curve,
-//! so the named one is written, as the STEP writer writes it: a face with no pcurves (they are in
+//! so the named one is written. A face generally omits its pcurves (they are in
 //! the form's (u, v)), its sense from the form's normal against the named surface's
 //! (`form_map`); an edge with its interval on the named curve, from where its start vertex lies
 //! to where its end does, the way its form runs (a line named the other way is written turned, so
@@ -46,7 +46,8 @@
 //! image of the record's (a plane on its axes' orthonormal frame, a spline on its own), mapped
 //! through it and on the parameter its edge is written on (or, for an edge held on a form, the
 //! form's); its range is its own interval there (the edge's, to a remap's rounding), in the
-//! direction the coedge runs.
+//! direction the coedge runs. An oblique circle on an analytic sphere instead takes the STEP
+//! writer's bounded supplementary pcurve in the named circle's angle.
 //!
 //! Tolerances: each vertex's and edge's is written. Every face carries at least its record's
 //! body tolerance, and a certified net also carries its deviation bound if larger.
@@ -81,7 +82,9 @@ use cadmpeg_ir::topology::{
     LoopRing, PcurveUse, Point, Region, Sense, Shell, Vertex,
 };
 use solidcore_record::brep::{Brep, Curve as BCurve, Loop as BLoop, Shell as BShell};
-use solidcore_step::write::topology::{Map, as_form, form_map, layout, outer_loop};
+use solidcore_step::write::topology::{
+    Map, as_form, form_map, layout, outer_loop, spherical_pcurve,
+};
 
 use geometry::{Chart, Param};
 use solidcore::eval::spline::EvalCurve;
@@ -331,6 +334,7 @@ fn plain(m: String) -> String {
 /// of its curve, or its form's) with the record's interval there.
 #[derive(Clone, Debug)]
 struct WrittenEdge {
+    circle_angles: Option<[f64; 2]>,
     id: EdgeId,
     param: Param,
     interval: [f64; 2],
@@ -463,6 +467,11 @@ impl Writer<'_> {
                 }
             },
         };
+        let circle_angles = if matches!(g, SolvedCurveGeometry::Circle(_)) {
+            range
+        } else {
+            None
+        };
         let interval = edge.interval.map(|t| param.apply(t));
         let curve: CurveId = self.id("curve", e)?;
         self.out.curves.push(Curve {
@@ -481,6 +490,7 @@ impl Writer<'_> {
             tolerance: PositiveLength::new(edge.tolerance),
         });
         let written = WrittenEdge {
+            circle_angles,
             id,
             param,
             interval,
@@ -662,8 +672,25 @@ impl Writer<'_> {
                         let along = u.forward == side;
                         let coedge: CoedgeId = self.id("coedge", format_args!("{f}.{li}.{k}"))?;
                         let mut pcurves = Vec::new();
-                        if let Some(chart) = chart {
-                            let g = geometry::pcurve(&u.pcurve, chart, edge.param)
+                        let angular = if chart.is_none() {
+                            edge.circle_angles.and_then(|angles| {
+                                spherical_pcurve(
+                                    b.edges.get(u.edge as usize)?,
+                                    face,
+                                    angles,
+                                    b.tolerance,
+                                )
+                            })
+                        } else {
+                            None
+                        };
+                        let trim = match (chart, angular.as_ref()) {
+                            (Some(chart), _) => Some((&u.pcurve, chart, edge.param)),
+                            (None, Some(trim)) => Some((trim, Chart::IDENTITY, Param::IDENTITY)),
+                            (None, None) => None,
+                        };
+                        if let Some((trim, chart, param)) = trim {
+                            let g = geometry::pcurve(trim, chart, param)
                                 .map_err(|e| e.of(&format!("{what}: loop {li}, use {k}")))?;
                             let pcurve: PcurveId =
                                 self.id("pcurve", format_args!("{f}.{li}.{k}"))?;
@@ -675,10 +702,9 @@ impl Writer<'_> {
                             // Its range is its own interval, on the edge's parameter: within
                             // a remap's rounding of the edge's (the record's check), and inside
                             // the pcurve's knots.
-                            let [t0, t1] = u
-                                .pcurve
+                            let [t0, t1] = trim
                                 .interval()
-                                .map_or(edge.interval, |i| i.map(|t| edge.param.apply(t)));
+                                .map_or(edge.interval, |i| i.map(|t| param.apply(t)));
                             pcurves.push(PcurveUse {
                                 pcurve,
                                 isoparametric: None,
