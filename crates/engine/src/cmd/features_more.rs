@@ -285,7 +285,23 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
         None => true,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`whole_curves` must be true or false"))?,
     };
-    add_feature(s, p, FeatureKind::Rib { sketch: SketchId(sketch), curves, thickness, depth, flip, web, normal, extend, whole_curves, symmetric })
+    add_feature(
+        s,
+        p,
+        FeatureKind::Rib {
+            sketch: SketchId(sketch),
+            curves,
+            thickness,
+            depth,
+            flip,
+            web,
+            normal,
+            extend: !normal && extend,
+            normal_extend: normal && extend,
+            whole_curves,
+            symmetric,
+        },
+    )
 }
 
 fn rib(s: &mut Session, p: &Value) -> Result<Value> {

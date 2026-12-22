@@ -294,7 +294,7 @@ pub fn align_motion(doc: &Document, vals: &BTreeMap<String, Value>, kind: &Featu
 /// moves the rib's sketch first: a pattern's or mirror's copy of the rib is built again where
 /// the copy is, against the bodies there (#4593), as a hole is drilled again at each copy.
 pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature, at: Option<&crate::Mat>) -> Result<Vec<Traced>> {
-    let FeatureKind::Rib { sketch, curves, thickness, depth, flip, web, normal, extend, whole_curves, symmetric } = &f.kind else {
+    let FeatureKind::Rib { sketch, curves, thickness, depth, flip, web, normal, extend, normal_extend, whole_curves, symmetric } = &f.kind else {
         return Err(DocError::Invalid(format!("{} is not a rib", f.name)));
     };
     let mut ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.clone();
@@ -329,7 +329,7 @@ pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Fea
     let mut tools = Vec::new();
     for g in &groups {
         tools.push(if *normal {
-            rib_tool_normal(st, &ss, g, t, depth, *flip, *extend, *whole_curves, *symmetric)?
+            rib_tool_normal(st, &ss, g, t, depth, *flip, *normal_extend, *whole_curves, *symmetric)?
         } else {
             rib_tool(st, &ss, g, t, depth, *flip, *extend, *whole_curves, *symmetric)?
         });
@@ -914,35 +914,14 @@ fn extend_rib_ends(st: &ModelState, ss: &SolvedSketch, pts: &mut Vec<Vec2>, t: f
 fn normal_rib_extensions(st: &ModelState, ss: &SolvedSketch, ids: &[String], pts: &mut Vec<Vec2>) -> Result<Vec<Seg2>> {
     let mut extensions = Vec::new();
     let (Some(&first), Some(&last)) = (pts.first(), pts.last()) else { return Ok(extensions) };
-    if first.dist(last) <= 1e-6 {
-        return Ok(extensions);
-    }
-    for (start, tip, id) in [(true, first, ids.first()), (false, last, ids.last())] {
+    for (start, tip, other, id) in [(true, first, last, ids.first()), (false, last, first, ids.last())] {
         let Some(ci) = id.and_then(|id| ss.sketch.curve_index(id)) else { continue };
         let segs = ss.sketch.exact_segs(ci).unwrap_or_else(|| ss.sketch.segs(ci));
-        let (Some(head), Some(tail)) = (segs.first(), segs.last()) else { continue };
-        // A chain can traverse any of its curves backwards.
-        let tangent = if head.start().dist(tip) < tail.end().dist(tip) { head.reversed().end_tangent() } else { tail.end_tangent() };
-        let origin = ss.plane.to_world(tip);
-        let direction = ss.plane.dir_to_world(tangent);
-        let mut nearest = None;
-        for mb in &st.bodies {
-            if mb.body.is_mesh() || mb.body.is_surface() {
-                continue;
-            }
-            if mb.body.classify_point(origin)? != kernel::PointClass::Outside {
-                nearest = None;
-                break;
-            }
-            for hit in mb.body.face_hits_by_ray(origin.into(), direction.into())? {
-                if hit.distance > 1e-7 && nearest.is_none_or(|(d, _)| hit.distance < d) {
-                    nearest = Some((hit.distance, hit.point));
-                }
-            }
-        }
-        if let Some((_, point)) = nearest {
-            let end = ss.plane.to_local(point.into());
-            extensions.push(Seg2::Line { a: tip, b: end });
+        let Some(ray) = cad_geom::sketch::OpenEndRay::new(ss.plane, tip, other, &segs) else { continue };
+        let solids = st.bodies.iter().map(|b| &b.body).filter(|b| !b.is_mesh() && !b.is_surface());
+        if let Some(line) = kernel::open_end_extension(solids, ray)? {
+            let end = line.end();
+            extensions.push(line);
             if start {
                 pts.insert(0, end);
             } else {

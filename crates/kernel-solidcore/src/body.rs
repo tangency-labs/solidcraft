@@ -6804,6 +6804,22 @@ fn straight(s: solidcore_ops::measure::Straight) -> crate::Straight {
     }
 }
 
+/// A free sketch end's straight extension to the first solid face along its tangent.
+///
+/// # Errors
+/// A solid refused the point classification or the ray query.
+pub fn open_end_extension<'a>(
+    solids: impl IntoIterator<Item = &'a Body>,
+    ray: cad_geom::sketch::OpenEndRay,
+) -> Result<Option<solidcore_record::Seg2>> {
+    solidcore_ops::measure::open_end_extension(
+        solids,
+        ray,
+        |body, point| body.classify_point(point).map(|class| class == PointClass::Outside),
+        |body, origin, direction| body.face_hits_by_ray(origin, direction).map(|hits| hits.into_iter().map(|hit| (hit.distance, hit.point))),
+    )
+}
+
 /// The stretches of a contact's `run` (from [`Body::contacts_with`]) that every body of `others`
 /// leaves open beside it, each in turn on what the ones before left
 /// ([`solidcore_ops::edge_contacts::open_stretches_among`]); a mesh body among them cuts nothing.
