@@ -68,6 +68,7 @@ use crate::nurbs::nurbs_crv::{is_clamped, nonempty_spans};
 use crate::surface::surface::p2::TsectCurveType;
 use crate::surface::surface::Surface;
 
+use super::super::surface_drop_lib::boundary_moves::MoveBound;
 use super::tangent_curves::node_reach;
 use super::tangent_tracer::{SolveMode, TangentTracer, TcPt};
 
@@ -874,14 +875,18 @@ fn spline_non_negative(
     Ok(true)
 }
 
-/// Whether the UV curve `c` on `srf` runs along one side of `domain` (solidcore's, not the
-/// fork's): at each of its knots and halfway between them, the surface's point is within `tol`
-/// of its point with the parameter that is constant on that side put onto it. `false` where a
-/// point does not evaluate.
+/// Whether the UV curve `c` on `srf` is proved to run along one side of `domain` over its whole
+/// length (solidcore's, not the fork's): every point of the surface under it within `tol` of the
+/// one with the parameter that is constant on that side put onto it.
+///
+/// `|S_u|` and `|S_v|` are bounded over the strip about the side ([`MoveBound::speed_over`]), so
+/// a parameter no further from the side than `tol` over the bound moves the point by no more than
+/// `tol`; the curve is proved inside that strip on its control points ([`uv_curve_in_domain`]).
+/// Nothing is sampled. `false`, meaning not proved, for a surface without such a bound.
 ///
 /// # Errors
 ///
-/// Those of the knots.
+/// As [`uv_curve_in_domain`].
 fn runs_along_a_side(
     k: &Kernel,
     srf: &Surface,
@@ -889,38 +894,44 @@ fn runs_along_a_side(
     domain: &Extent2d,
     tol: f64,
 ) -> Result<bool> {
-    let (knots, _) = c.knots(k, None)?;
-    let halves = knots.windows(2).filter_map(|w| match w {
-        [a, b] => Some(0.5 * (a + b)),
-        _ => None,
-    });
-    let mut points = Vec::new();
-    for t in knots.iter().copied().chain(halves) {
-        let Some(uv) = ignored(c.evaluate_point(k, t))? else {
-            return Ok(false);
-        };
-        let Some(p) = ignored(srf.evaluate_point(k, Point2::new(uv.x, uv.y)))? else {
-            return Ok(false);
-        };
-        points.push((uv, p));
-    }
+    let Some(bound) = MoveBound::of_refit(k, srf) else {
+        return Ok(false);
+    };
     let (lo, hi) = (domain.min(), domain.max());
-    'sides: for (in_u, side) in [(true, lo.x), (true, hi.x), (false, lo.y), (false, hi.y)] {
+    for (in_u, side) in [(true, lo.x), (true, hi.x), (false, lo.y), (false, hi.y)] {
         if !side.is_finite() {
             continue;
         }
-        for (uv, p) in &points {
-            let onto = if in_u {
-                Point2::new(side, uv.y)
+        // the strip `width` to either side of it, and as much past both its ends
+        let strip = |width: f64| {
+            let mut strip = if in_u {
+                Extent2d::from_bounds(side, lo.y, side, hi.y)
             } else {
-                Point2::new(uv.x, side)
+                Extent2d::from_bounds(lo.x, side, hi.x, side)
             };
-            match ignored(srf.evaluate_point(k, onto))? {
-                Some(q) if q.distance(*p) <= tol => {}
-                _ => continue 'sides,
-            }
+            *strip.expand_absolute(width)
+        };
+        // the speed across the side over that strip
+        let speed = |width: f64| {
+            let (from, to) = (strip(width).min(), strip(width).max());
+            bound
+                .speed_over([from.x, to.x], [from.y, to.y])
+                .map(|(u, v)| if in_u { u } else { v })
+                .filter(|s| *s > 0.0)
+        };
+        // the width the speed on the side itself allows, then what the speed over that strip
+        // does; rounded down
+        let Some(first) = speed(0.0).map(|s| tol / s) else {
+            continue;
+        };
+        let Some(width) = speed(first).map(|s| first.min(tol / s) * (1.0 - 4.0 * f64::EPSILON))
+        else {
+            continue;
+        };
+        let strip = strip(width);
+        if uv_curve_in_domain(k, c, &strip)? {
+            return Ok(true);
         }
-        return Ok(!points.is_empty());
     }
     Ok(false)
 }
@@ -1470,6 +1481,50 @@ mod tests {
                 p.distance(piece.evaluate_point(k, t).unwrap())
             })
             .fold(0.0_f64, f64::max)
+    }
+
+    /// The cubic `u = t`, `v = v(t)` over `[0, 1]`, `v` by its Bernstein coefficients.
+    fn uv_cubic(v: [f64; 4]) -> Curve {
+        let pw = v
+            .iter()
+            .enumerate()
+            .map(|(i, v)| CPoint::new(i as f64 / 3.0, *v, 0.0, NOW))
+            .collect();
+        let u = vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0];
+        Curve::from(BSplineCurve::from_gw_nurb(3, &Nurb::new(pw, 3, u).unwrap()))
+    }
+
+    /// On a flat face, `v = t (t - 1/2) (t - 1)` is on the side `v = 0` at both its knots and
+    /// halfway between them, and 0.047 off it at `t = 1/4`: it does not run along that side. A
+    /// curve that stays within the tolerance of the side does, on either side of it; one that
+    /// ends three tolerances away does not.
+    #[test]
+    fn a_curve_runs_along_a_side_only_over_its_whole_length() {
+        let k = Kernel::default();
+        let tol = 1e-6;
+        let square = Extent2d::from_bounds(0.0, 0.0, 1.0, 1.0);
+        let face = Surface::from(crate::surface::plane::Plane::new(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.0, 0.0),
+            Vec3::new(0.0, 1.0, 0.0),
+            crate::geom::vector2d::Vec2::new(1.0, 1.0),
+            &square,
+        ));
+        let along = |v: [f64; 4]| runs_along_a_side(&k, &face, &uv_cubic(v), &square, tol).unwrap();
+        // t^3 - 3/2 t^2 + t/2 in Bernstein form
+        let weaving = [0.0, 1.0 / 6.0, -1.0 / 6.0, 0.0];
+        let c = uv_cubic(weaving);
+        for t in [0.0, 0.5, 1.0] {
+            assert!(c.evaluate_point(&k, t).unwrap().y.abs() < 1e-15);
+        }
+        assert!((c.evaluate_point(&k, 0.25).unwrap().y - 0.046_875).abs() < 1e-15);
+        assert!(!along(weaving));
+        assert!(along([0.0; 4]));
+        assert!(along([-1e-7, 2e-7, -2e-7, 1e-7]));
+        assert!(!along([0.0, 0.0, 0.0, 3.0 * tol]));
+        // beside the opposite side
+        assert!(along([1.0, 1.0 + 1e-7, 1.0, 1.0]));
+        assert!(!along([0.5; 4]));
     }
 
     /// Pieces cut away from a knot are the parent's restriction to rounding and keep its
