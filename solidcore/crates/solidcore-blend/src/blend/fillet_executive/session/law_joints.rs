@@ -348,7 +348,8 @@ fn side_of(
             if speed <= EFF_ZERO || speed.is_nan() {
                 return Ok(None);
             }
-            uv.x = (uv.x + (rail - point).dot(along) / speed).clamp(domain.min().x, domain.max().x);
+            let along_rail = uv.x + (rail - point).dot(along) / speed;
+            uv.x = along_rail.max(domain.min().x).min(domain.max().x);
         }
     }
     let u = 0.5 * (ends[0].x + ends[1].x);
