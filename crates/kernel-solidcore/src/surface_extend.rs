@@ -1190,7 +1190,9 @@ fn crosses_nothing_now(out: &Body, free: &BTreeSet<usize>) -> Result<()> {
 /// ([`ExtendNote::SelfCrossingUnchecked`], [`crossing_verdict`]). A stop, or the kernel failing
 /// inside, still ends the work.
 fn runs_back_through_nothing(body: &Body, out: &Body, picked: &[(usize, usize)], mode: ExtendMode) -> Result<Option<ExtendNote>> {
-    let was = crate::face_surface(body, 0);
+    // A lemon (a turned barrel's side, #34092) had no analytic surface before it was read as a
+    // torus, and it meets the torus's outer sheet on the axis: it is checked as it was then.
+    let was = crate::face_surface(body, 0).filter(|s| !s.is_lemon());
     match &was {
         Some(crate::FaceSurface::Plane { .. }) => return Ok(None),
         Some(_) if mode == ExtendMode::Natural => return Ok(None),
@@ -2160,10 +2162,12 @@ fn stopping_faces(body: &Body, target: &Body, met: Vec<(usize, Vec<Vec3>)>, miss
     let mut crossing = None;
     for (face, points) in met {
         let tool = SplitTool::Face { body: target, face };
-        match crate::splitface::split_faces_where_crossed(body, &all, &tool) {
-            Err(KernelError::Invalid(m)) if m.contains("does not cross") => kept.push((face, points)),
+        match crate::splitface::split_counted_if_crossed(body, &all, &tool) {
+            // It passes the surface by: no face of the surface is cut.
+            Ok(None) => kept.push((face, points)),
+            Ok(Some((_, _, made))) if made.iter().all(|m| *m == 0) => kept.push((face, points)),
             // It crosses the surface, or runs into it and ends there.
-            Ok(_) | Err(KernelError::Invalid(_)) => {
+            Ok(Some(_)) | Err(KernelError::Invalid(_)) => {
                 crossing.get_or_insert(face);
             }
             Err(e) => return Err(e),
@@ -2238,10 +2242,10 @@ fn past_the_body(body: &Body, long: &Body, grown: &[usize], inside: &[Vec3], tar
     let mut cut = long.clone();
     for (face, _) in met {
         let tool = SplitTool::Face { body: target, face: *face };
-        cut = match crate::trim_keep(&cut, &tool, TrimKeep::Regions(inside)) {
-            Ok(next) => crate::record::after(next, &cut, &counts),
+        cut = match crate::surface_trim::trim_keep_if_crossed(&cut, &tool, TrimKeep::Regions(inside)) {
+            Ok(Some(next)) => crate::record::after(next, &cut, &counts),
             // Already cut short of this face's surface by another's.
-            Err(KernelError::Invalid(m)) if m.contains("does not cross") => cut,
+            Ok(None) => cut,
             Err(KernelError::Invalid(_)) => return Err(runs_past_the_body()),
             Err(e) => return Err(e),
         };
@@ -3283,10 +3287,11 @@ fn law_up_to_tools(
         let long = law_strip(body, picks, chain, rule, length)?;
         let mut cut = long.clone();
         for tool in tools {
-            cut = match crate::trim_keep(&cut, tool, TrimKeep::Regions(&on_edges)) {
-                Ok(next) => crate::record::after(next, &cut, &counts),
-                Err(KernelError::Invalid(m)) if m.contains("does not cross") && tools.len() > 1 => cut,
-                Err(KernelError::Invalid(_)) => return Ok(None),
+            cut = match crate::surface_trim::trim_keep_if_crossed(&cut, tool, TrimKeep::Regions(&on_edges)) {
+                Ok(Some(next)) => crate::record::after(next, &cut, &counts),
+                // One of several tools misses the strip: another cut it shorter.
+                Ok(None) if tools.len() > 1 => cut,
+                Ok(None) | Err(KernelError::Invalid(_)) => return Ok(None),
                 Err(e) => return Err(e),
             };
         }
@@ -6516,5 +6521,24 @@ mod tests {
         // A target the extension never reaches (behind the edge).
         let behind = SplitTool::Plane(Plane::from_normal(Vec3::new(-5.0, 0.0, 0.0), Vec3::X).unwrap());
         assert!(extend_surface(&s, &at, &with(ExtendMode::Natural, ExtendLimit::UpTo(&behind), true)).is_err());
+    }
+
+    /// Matrix 15 (#32917): a flat strip z = 0 (x 0…10, y −10…130) extended along +x up to a
+    /// flat B-spline wall on x = 25 that spans only y 0…120: the extension overruns the wall's
+    /// box, so the wall's surface is continued past y = 0 and y = 120 (straight, in its plane),
+    /// and the strip ends on it across its whole width: 140 × 25 = 3500.
+    #[test]
+    fn extend_up_to_a_short_spline_face_continues_it() {
+        let outer = Loop2::polygon(&[Vec2::new(0.0, -10.0), Vec2::new(10.0, -10.0), Vec2::new(10.0, 130.0), Vec2::new(0.0, 130.0)]);
+        let strip = patch_region(&Plane::XY, &Region2 { outer, holes: vec![] }).unwrap();
+        let corners = [[25.0, 0.0, -30.0], [25.0, 120.0, -30.0], [25.0, 0.0, 30.0], [25.0, 120.0, 30.0]];
+        let points: Vec<Vec3> = corners.iter().map(|p| Vec3::new(p[0], p[1], p[2])).collect();
+        let knots = [vec![0.0, 0.0, 1.0, 1.0], vec![0.0, 0.0, 1.0, 1.0]];
+        let wall = crate::nurbs_sheet(&solidcraft_geom::bspline::NurbsSurface::new([1, 1], knots, &points, &[1.0; 4]).unwrap()).unwrap();
+        let tool = SplitTool::Face { body: &wall, face: 0 };
+        let up = extend_surface(&strip, &[Vec3::new(10.0, 60.0, 0.0)], &with(ExtendMode::Natural, ExtendLimit::UpTo(&tool), true)).unwrap();
+        assert!(rel(area(&up), 3500.0) < 1e-9, "{}", area(&up));
+        let bb = measure(&up).unwrap().bbox;
+        assert!((bb.max.x - 25.0).abs() < 1e-9, "{bb:?}");
     }
 }
