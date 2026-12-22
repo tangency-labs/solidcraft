@@ -209,10 +209,13 @@ crate::dialog_descriptor::dialog_descriptors! {
                 face_normal: bool,
             },
             /// `holes`: an index into [`UNTRIM_HOLES`].
+            /// `full`: the feature's full outer boundary (`outer: "full"`), kept through an edit
+            /// while `outer` stays on; the dialog has no control for it.
             Untrim {
                 holes: usize,
                 outer: bool,
                 in_place: bool,
+                full: bool,
             },
             /// `direction`: the stored sweep direction of the sketch's curves, one no pick stands
             /// for (Edit Feature); `keep_direction`: it is used while no direction is picked
@@ -650,7 +653,7 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
             Surf::Ruled { distance: crate::dialogs::length_default(&app.session, "10"), mode: 0, angle: "5 deg".into(), flip: false, round: false }
         }
         "surface.trim" => Surf::Trim { extend: false, stitch: false, direction: None, face_normal: false },
-        "surface.untrim" => Surf::Untrim { holes: 0, outer: false, in_place: false },
+        "surface.untrim" => Surf::Untrim { holes: 0, outer: false, in_place: false, full: false },
         "solid.split_face" => Surf::SplitFace { direction: None, keep_direction: false },
         _ => Surf::simple_start(id)?.0,
     };
@@ -845,7 +848,7 @@ pub(crate) fn rows(
                 }
             }
         }
-        Surf::Untrim { holes, outer, in_place } => {
+        Surf::Untrim { holes, outer, in_place, .. } => {
             enter |= render(host, [Field::choice("ut_holes", "Holes", holes, &UNTRIM_HOLES)]);
             render(
                 host,
@@ -889,16 +892,18 @@ pub(crate) fn rows(
             render(host, [Field::choice("bo_op", "Operation", &mut op, &BOUNDARY_OPS)]);
             *join = op == 1;
         }
-        Surf::Trim { extend, stitch, .. } => {
-            render(
-                host,
-                [Field::section(
-                    "trim_options",
-                    "Options",
-                    true,
-                    vec![Field::toggle("extend", "Extend to meet", extend), Field::toggle("stitch", "Stitch the kept pieces", stitch)],
-                )],
-            );
+        Surf::Trim { extend, stitch, face_normal, .. } => {
+            let mut options = vec![Field::toggle("extend", "Extend to meet", extend), Field::toggle("stitch", "Stitch the kept pieces", stitch)];
+            // Only sketch curves are projected; the row shows while some are picked as the
+            // tool, or while a saved trim already projects along the normal (Edit Feature).
+            let curves_picked = inputs.get(1).is_some_and(|t| t.items.iter().any(|x| matches!(x, Sel::SketchCurve { .. })));
+            if curves_picked || *face_normal {
+                options.push(
+                    Field::toggle("face_normal", "ui.trim_face_normal", face_normal)
+                        .with_help(solidcraft_ui_text::tr_by_id("ui.trim_face_normal_tip")),
+                );
+            }
+            render(host, [Field::section("trim_options", "Options", true, options)]);
         }
         Surf::Sweep(opts) => enter |= crate::dialogs_sweep::rows(host, opts, "ss"),
         Surf::OffsetCurve(o) => enter |= crate::dialogs_offset_curve::rows(host, o),
@@ -1765,8 +1770,25 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             ]);
             if let Some(other) = items(inputs, 3).body_names().into_iter().next() {
                 need_trim(4, msg!("ui.trim_select_other_keep"))?;
-                p.insert("with".into(), json!(other));
-                p.insert("keep_with".into(), points(4).ok_or_else(|| tr!(app, "ui.trim_select_other_keep").to_string())?);
+                let keep_with = points(4).ok_or_else(|| tr!(app, "ui.trim_select_other_keep").to_string())?;
+                // The further surfaces of a trim of three or more, as the feature had them (a
+                // surface now picked as the first other, or as the trimmed one, is not named twice).
+                let more: Vec<(&Value, &Value)> =
+                    match (extra.get("with_more").and_then(Value::as_array), extra.get("keep_with_more").and_then(Value::as_array)) {
+                        (Some(names), Some(keeps)) => {
+                            names.iter().zip(keeps).filter(|(n, _)| n.as_str().is_some_and(|n| n != other && n != body)).collect()
+                        }
+                        _ => Vec::new(),
+                    };
+                if more.is_empty() {
+                    p.insert("with".into(), json!(other));
+                    p.insert("keep_with".into(), keep_with);
+                } else {
+                    let names: Vec<Value> = std::iter::once(json!(other)).chain(more.iter().map(|(n, _)| (*n).clone())).collect();
+                    let keeps: Vec<Value> = std::iter::once(keep_with).chain(more.iter().map(|(_, k)| (*k).clone())).collect();
+                    p.insert("with".into(), json!(names));
+                    p.insert("keep_with".into(), json!(keeps));
+                }
                 if *extend {
                     p.insert("extend".into(), json!(true));
                 }
@@ -1808,7 +1830,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             }
             ("surface.trim", Value::Object(p))
         }
-        Surf::Untrim { holes, outer, in_place } => {
+        Surf::Untrim { holes, outer, in_place, full } => {
             need(0, "the face to untrim")?;
             let (body, point) = items(inputs, 0)
                 .first()
@@ -1827,7 +1849,7 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
                 _ => p["holes"] = json!([]),
             }
             if *outer {
-                p["outer"] = json!(true);
+                p["outer"] = if *full { json!("full") } else { json!(true) };
             }
             if *in_place {
                 p["in_place"] = json!(true);
@@ -2398,8 +2420,56 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             }
             return Some((Kind::Surface(k), ins, extra));
         }
-        FeatureKind::SurfaceTrim { body, plane, tool, tool_body, keep, keep_more, curves, with, keep_with, stitch, extend } => {
-            let faces = |pts: &mut dyn Iterator<Item = &Position>| -> Vec<Sel> { pts.filter_map(|p| crate::dialogs::face_sel(s, p.0)).collect() };
+        FeatureKind::SurfaceTrim {
+            body,
+            plane,
+            tool,
+            tool_body,
+            keep,
+            keep_more,
+            curves,
+            with,
+            keep_with,
+            with_more,
+            keep_with_more,
+            stitch,
+            extend,
+        } => {
+            // The frame the trimmed sheet is shown in, with the moves not captured yet: Surface
+            // Trim saves its fixed plane and its points to keep in the sheet's own frame (#32940),
+            // and `surface.trim` takes what the dialog sends back out of this frame again.
+            let sheet_frame = || {
+                let frames = s.placed_document().body_frames_with_source(&s.model.state());
+                let sheet = frames.iter().find(|(world, ..)| world == body).or_else(|| frames.iter().find(|(_, source, ..)| source == body));
+                sheet.map_or(*frame, |(.., m)| *m)
+            };
+            // The points to keep, of the trimmed sheet and of a mutual trim's other sheets, are
+            // saved in the trimmed sheet's frame: they are looked up where that frame shows them,
+            // a move not captured yet included. Placed by each body's saved frame instead, a point
+            // on a sheet a pending move took off its own plane would miss it.
+            let shown_faces = |pts: &mut dyn Iterator<Item = &Position>| -> Vec<Sel> {
+                let placed = sheet_frame();
+                pts.filter_map(|p| crate::dialogs::face_sel_shown(s, solidcraft_engine::doc::apply_point(&placed, p.0))).collect()
+            };
+            // A trim of three or more surfaces (#34049): the dialog shows the first other surface;
+            // the rest, with what to keep of each, are kept and sent back with it, where they are
+            // shown, as the first other surface's points are.
+            if with.is_some() && !with_more.is_empty() {
+                kept.insert("with_more".into(), json!(with_more.iter().map(ToString::to_string).collect::<Vec<_>>()));
+                let placed = sheet_frame();
+                let shown = |p: &Position| {
+                    let q = solidcraft_engine::doc::apply_point(&placed, p.0);
+                    json!([q.x, q.y, q.z])
+                };
+                let keeps: Vec<Value> = keep_with_more
+                    .iter()
+                    .map(|k| match k.as_slice() {
+                        [one] => shown(one),
+                        many => json!(many.iter().map(shown).collect::<Vec<_>>()),
+                    })
+                    .collect();
+                kept.insert("keep_with_more".into(), json!(keeps));
+            }
             let tools: Vec<Sel> = match (with, curves) {
                 (Some(_), _) => Vec::new(),
                 (None, Some(c)) if c.curves.is_empty() => {
@@ -2424,11 +2494,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                             // even when a different component owns the trim (#32940). The frame
                             // is the one the sheet is shown in, with the moves not captured yet,
                             // as `surface.trim` takes the plane back out of it.
-                            let frames = s.placed_document().body_frames_with_source(&s.model.state());
-                            let sheet =
-                                frames.iter().find(|(world, ..)| world == body).or_else(|| frames.iter().find(|(_, source, ..)| source == body));
-                            let placed = sheet.map_or(frame, |(.., m)| m);
-                            kept.insert("plane".into(), crate::dialogs::fixed_plane_value(placed, plane));
+                            kept.insert("plane".into(), crate::dialogs::fixed_plane_value(&sheet_frame(), plane));
                             Vec::new()
                         }
                         _ => tool_sel(app, plane, tool.as_ref()).into_iter().collect(),
@@ -2445,20 +2511,20 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 vec![
                     vec![Sel::Body { name: body.to_string() }],
                     tools,
-                    faces(&mut std::iter::once(keep).chain(keep_more)),
+                    shown_faces(&mut std::iter::once(keep).chain(keep_more)),
                     with.iter().map(|n| Sel::Body { name: n.to_string() }).collect(),
-                    faces(&mut keep_with.iter()),
+                    shown_faces(&mut keep_with.iter()),
                 ],
             )
         }
-        FeatureKind::SurfaceUntrim { face, holes, outer, in_place, .. } => {
+        FeatureKind::SurfaceUntrim { face, holes, outer, full, in_place, .. } => {
             let (index, picked) = match holes {
                 None => (0, Vec::new()),
                 Some(points) if points.is_empty() => (2, Vec::new()),
                 Some(points) => (1, points.iter().filter_map(edge).collect()),
             };
             (
-                Surf::Untrim { holes: index, outer: *outer, in_place: *in_place },
+                Surf::Untrim { holes: index, outer: *outer, in_place: *in_place, full: *full },
                 vec![crate::dialogs::saved_face_sel(s, Some(face.body.as_ref()), face.point.0).into_iter().collect(), picked],
             )
         }

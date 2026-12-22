@@ -638,6 +638,7 @@ pub fn offset_loop(lp: &Loop2, d: f64) -> Result<Vec<Option<Seg2>>> {
 /// meet, as the flat faces do. [`DraftCorner::PreserveCurvature`] continues each wall as itself,
 /// as above. Each piece is followed by the corner pieces after it, in the loop's order. A loop of
 /// one arc (a circle) has no corner, so every mode moves it as [`offset_loop`] does.
+#[cfg(test)]
 pub(crate) fn section_loop(lp: &Loop2, d: f64, corner: DraftCorner) -> Result<Vec<Seg2>> {
     let all_arcs = lp.segs.iter().all(|s| matches!(s, Seg2::Arc { .. }));
     if d == 0.0 || lp.segs.len() == 1 || (all_arcs && corner == DraftCorner::PreserveCurvature) {
@@ -1143,8 +1144,10 @@ pub fn extrude_tapered_between(
 /// [`extrude_tapered_between`] through SMLib's draft extrusion, its section at `from` the
 /// profile offset by the taper, after any straight foot. SMLib's draft extrusion takes one loop:
 /// a region with holes is its outer loop drafted, less each hole drafted the other way (every
-/// wall leaning by the taper on the material's side), refused only where the taper would make a
-/// hole meet the outer wall or another hole within the extrusion.
+/// wall leaning by the taper on the material's side). A hole that meets the outer wall, meets
+/// another hole, or pinches shut partway up is still cut away: the solid is whatever remains
+/// (#33460). A loop the offset closes at the start is refused, and so is a cut that leaves
+/// nothing.
 #[allow(clippy::too_many_arguments)]
 fn smlib_tapered(plane: &Plane, region: &Region2, from: f64, to: f64, foot: f64, sign: f64, taper: f64, corner: DraftCorner) -> Result<Body> {
     let joined = oriented(region)?.map_loops(|l| l.merged_lines(continues_straight));
@@ -1168,33 +1171,6 @@ fn smlib_tapered(plane: &Plane, region: &Region2, from: f64, to: f64, foot: f64,
         return Err(KernelError::Invalid("a tapered extrusion needs a taper".into()));
     };
     let holes: Vec<NumberedLoop> = joined.holes.iter().map(|h| section(h, from, -taper)).collect::<Result<_>>()?;
-    // A loop's section `at` as it is there: a line the offset swallows is gone, its neighbours
-    // meeting where it was (its wall closes on the way; whether that wall is built is the
-    // draft's to say).
-    let shape = |l: &NumberedLoop, at: f64, taper: f64| -> Result<NumberedLoop> {
-        let ccw = l.oriented(false);
-        if at == 0.0 || taper == 0.0 {
-            return Ok(ccw);
-        }
-        let segs = section_loop(&ccw.lp, at * taper.det_tan(), corner)?;
-        Ok(NumberedLoop { lp: Loop2 { segs }, from: ccw.from })
-    };
-    // The sections where the walls are farthest moved, the two ends: each hole stays inside the
-    // outer loop and clear of the other holes there (the walls are planes, cones and their like,
-    // which move monotonically in between).
-    for at in [from, to] {
-        let o = shape(&joined.outer, at, taper)?;
-        let hs: Vec<NumberedLoop> = joined.holes.iter().map(|h| shape(h, at, -taper)).collect::<Result<_>>()?;
-        let pts = |l: &NumberedLoop| l.lp.segs.iter().flat_map(|s| s.polyline(1e-3)).collect::<Vec<Vec2>>();
-        // Apart: no point of either inside the other.
-        let apart = |a: &NumberedLoop, b: &NumberedLoop| !pts(a).iter().any(|p| b.lp.contains(*p)) && !pts(b).iter().any(|p| a.lp.contains(*p));
-        for (i, h) in hs.iter().enumerate() {
-            let inside = pts(h).iter().all(|p| o.lp.contains(*p)) && !pts(&o).iter().any(|p| h.lp.contains(*p));
-            if !inside || hs.iter().skip(i + 1).any(|k| !apart(h, k)) {
-                return Err(KernelError::Invalid("the draft makes a hole meet the outer wall or another hole".into()));
-            }
-        }
-    }
     let all: Vec<NumberedLoop> = std::iter::once(outer.clone()).chain(holes.iter().map(|h| h.oriented(true))).collect();
     crate::smlib_sweeps::extrude_drafted_with_holes(
         plane,
