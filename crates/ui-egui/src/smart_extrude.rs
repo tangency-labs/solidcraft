@@ -41,8 +41,8 @@ pub struct Smart {
     pub taper_radii: Option<(Vec<cad_values::Region2>, (f64, f64))>,
     /// Where the extrude starts (its From Object and start offset) when the latch was decided.
     pub start: serde_json::Value,
-    /// The direction and extent (All, To Next, To Object, a second side) the latch was decided for:
-    /// a change of either asks again, as a flip does (#27060).
+    /// The direction and extent (All, To Next, To Object, a second side and the way each of Two
+    /// Sides goes) the latch was decided for: a change of either asks again, as a flip does (#27060).
     pub mode: serde_json::Value,
     /// The bodies shown when the latch was decided (None: every one), as `shown_scope` gives them.
     pub shown: Option<Vec<String>>,
