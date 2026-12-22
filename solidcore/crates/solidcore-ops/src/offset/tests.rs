@@ -19567,15 +19567,17 @@ fn sheets<T>(how: super::SheetsTest, f: impl FnOnce() -> T) -> T {
     r
 }
 
-/// How many faces of `b`'s record keep an offset as their definition.
-fn offset_definitions(b: &Body) -> usize {
-    use solidcore_record::brep::{blend::BlendDefinition, Surface};
-    let record = b.to_record().unwrap().0;
-    let kept = |s: &Surface| match s {
-        Surface::Blend { definition } => matches!(definition.as_ref(), BlendDefinition::Offset(_)),
-        _ => false,
-    };
-    record.faces.iter().filter(|f| kept(&f.surface)).count()
+/// How many faces of `b` are on an implicit offset surface, read from the body itself: its record
+/// does not tell, since the record's writer stands a certified sheet, with its definition, in for
+/// an implicit offset.
+fn implicit_offsets(b: &Body) -> usize {
+    use solidcore::surface::surface::{Surface, SurfaceKind};
+    let brep = b.lock();
+    let implicit = |s: &Surface| matches!(s.kind(), SurfaceKind::OffsetSurface(_));
+    let faces = brep.face_list().iter();
+    faces
+        .filter(|&&f| brep.face(f).unwrap().surface.as_ref().is_some_and(implicit))
+        .count()
 }
 
 /// A sheet skinned between two cubic arches 30 apart along y, over x from 0 to 30, their inner
@@ -19646,13 +19648,15 @@ fn a_failed_certified_sheet_step_gives_back_the_offset_it_was_given() {
         let before = input();
         sheets(SheetsTest::NotTried, || offset(&before))
             .unwrap_or_else(|e| panic!("{name}, before #32919: {e:?}"));
-        // the step has something to undo: it gives a face its definition
-        assert!(offset_definitions(&certified) > 0, "{name}");
-        assert_eq!(offset_definitions(&before), 0, "{name}");
+        // the step has something to undo: it takes faces off their implicit offsets
+        let implicit = implicit_offsets(&before);
+        assert!(implicit_offsets(&certified) < implicit, "{name}");
         for error in recovered {
             let failed = input();
             sheets(SheetsTest::Fails(error), || offset(&failed))
                 .unwrap_or_else(|e| panic!("{name}, {}: {e:?}", error()));
+            // no face left on its sheet, which the records would not show
+            assert_eq!(implicit_offsets(&failed), implicit, "{name}, {}", error());
             same_body(&failed, &before);
         }
         for error in stops {
