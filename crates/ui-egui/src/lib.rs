@@ -4716,10 +4716,6 @@ impl SolveApp {
     /// (a Cancel Sketch or Finish Sketch rebuilding the history), it waits and says so: opening
     /// the editor first would take the sketch as it was, and a cancelled sketch's changes with it.
     fn start_feature_edit(&mut self) {
-        if self.deferred.is_some() {
-            self.set_status(tr!(self, "ui.edit_in_place_wait").to_owned(), true);
-            return;
-        }
         match timeline::selected_feature_ids(self).as_slice() {
             [id] => self.edit_feature(*id),
             _ => self.set_status(tr!(self, "timeline.select_one_feature").to_owned(), true),
@@ -4795,6 +4791,13 @@ impl SolveApp {
     /// arrow sits by that point (a fillet's or chamfer's edge nearest it).
     pub(crate) fn edit_feature_at(&mut self, id: u64, at: Option<cad_values::Vec3>) {
         use solidcraft_engine::doc::FeatureKind;
+        // A Cancel or Finish Sketch still rebuilding the history in the background ends first:
+        // opening an editor now would finish the sketch as it was and keep cancelled changes
+        // (#35580). The status line says to wait, as the in-place editors do.
+        if self.deferred.is_some() {
+            self.set_status(tr!(self, "ui.edit_in_place_wait").to_owned(), true);
+            return;
+        }
         // A non-finite point (over the control channel) keeps the first edge.
         self.edit_anchor_hint = at.filter(|p| p.is_finite()).map(|p| (id, p));
         dialogs::cancel(self);
