@@ -518,8 +518,9 @@ fn gather<T: Send + Sync>(n: usize, each: Each, stop: Option<Stop>, job: impl Fn
     slots.into_iter().enumerate().map(|(i, s)| s.into_inner().unwrap_or_else(|| if stopped(stop) { None } else { job(i) })).collect()
 }
 
-/// How far the samples of `from` lie from the surface in `to` (distances capped at `cap`).
-fn deviate(from: &Mesh, to: &TriangleTree, h: f64, tol: f64, cap: f64, each: Each, stop: Option<Stop>) -> Option<Part> {
+/// How far the samples of `from` lie from the other surface, as `to` measures a point's
+/// distance to it (capped at `cap`).
+fn deviate(from: &Mesh, to: &(dyn Fn(Vec3) -> f64 + Sync), h: f64, tol: f64, cap: f64, each: Each, stop: Option<Stop>) -> Option<Part> {
     let n = from.triangles.len();
     let parts = gather(n.div_ceil(CHUNK), each, stop, |k| {
         let mut part = Part::default();
@@ -539,7 +540,7 @@ fn deviate(from: &Mesh, to: &TriangleTree, h: f64, tol: f64, cap: f64, each: Eac
                 if w == 0.0 && !seen.insert([p.x.to_bits(), p.y.to_bits(), p.z.to_bits()]) {
                     return;
                 }
-                let d = to.nearest(p).map_or(cap, |(d, _)| d.min(cap));
+                let d = to(p).min(cap);
                 part.points += 1;
                 if w > 0.0 {
                     *part.face_area.entry(face).or_default() += w;
@@ -740,27 +741,71 @@ enum VolumeResult {
     Cancelled,
 }
 
+/// The lines a region's volume is integrated along: `nu` × `nv` lines along axis `k` (the box's
+/// shortest) through the box, `du` and `dv` apart across it, from `t0` to `t1` along it.
+struct LineGrid {
+    k: usize,
+    ku: usize,
+    kv: usize,
+    nu: usize,
+    nv: usize,
+    du: f64,
+    dv: f64,
+    u0: f64,
+    v0: f64,
+    t0: f64,
+    t1: f64,
+    /// The box's centre: the centre of a region the lines find no material in.
+    centre: Vec3,
+}
+
+impl LineGrid {
+    fn new(bx: &Aabb3, max_lines: usize) -> LineGrid {
+        let size = bx.size();
+        let k = if size.x <= size.y && size.x <= size.z {
+            0
+        } else if size.y <= size.z {
+            1
+        } else {
+            2
+        };
+        let (ku, kv) = ((k + 1) % 3, (k + 2) % 3);
+        let (eu, ev) = (comp(size, ku), comp(size, kv));
+        let max_lines = max_lines.max(1);
+        let ds = (eu * ev / max_lines as f64).sqrt();
+        let count = |e: f64| if ds > 0.0 && ds.is_finite() { (e / ds).ceil().clamp(1.0, max_lines as f64) as usize } else { 1 };
+        let (nu, nv) = (count(eu), count(ev));
+        let (du, dv) = (eu / nu as f64, ev / nv as f64);
+        LineGrid {
+            k,
+            ku,
+            kv,
+            nu,
+            nv,
+            du,
+            dv,
+            u0: comp(bx.min, ku),
+            v0: comp(bx.min, kv),
+            t0: comp(bx.min, k),
+            t1: comp(bx.max, k),
+            centre: bx.center(),
+        }
+    }
+
+    fn u(&self, i: usize) -> f64 {
+        self.u0 + (i as f64 + LINE_OFFSET[0]) * self.du
+    }
+
+    fn v(&self, j: usize) -> f64 {
+        self.v0 + (j as f64 + LINE_OFFSET[1]) * self.dv
+    }
+}
+
 /// The volume of the material only `side`'s mesh has inside `bx`, from lines along the box's
 /// shortest axis: `Done`, `OverWork` when that would take too much work, or `Cancelled`.
 fn region_volume(trees: [&TriangleTree; 2], bx: &Aabb3, side: Side, max_lines: usize, stop: Option<Stop>) -> VolumeResult {
-    let size = bx.size();
-    let k = if size.x <= size.y && size.x <= size.z {
-        0
-    } else if size.y <= size.z {
-        1
-    } else {
-        2
-    };
-    let (ku, kv) = ((k + 1) % 3, (k + 2) % 3);
-    let (eu, ev) = (comp(size, ku), comp(size, kv));
-    let max_lines = max_lines.max(1);
-    let ds = (eu * ev / max_lines as f64).sqrt();
-    let count = |e: f64| if ds > 0.0 && ds.is_finite() { (e / ds).ceil().clamp(1.0, max_lines as f64) as usize } else { 1 };
-    let (nu, nv) = (count(eu), count(ev));
-    let (du, dv) = (eu / nu as f64, ev / nv as f64);
-    let (u0, v0, t0, t1) = (comp(bx.min, ku), comp(bx.min, kv), comp(bx.min, k), comp(bx.max, k));
-    let line_u = |i: usize| u0 + (i as f64 + LINE_OFFSET[0]) * du;
-    let line_v = |j: usize| v0 + (j as f64 + LINE_OFFSET[1]) * dv;
+    let g = LineGrid::new(bx, max_lines);
+    let (k, ku, kv, nu, nv, du, dv, u0, v0) = (g.k, g.ku, g.kv, g.nu, g.nv, g.du, g.dv, g.u0, g.v0);
     // The lines whose positions fall in [lo, hi].
     let span = |lo: f64, hi: f64, origin: f64, step: f64, offset: f64, n: usize| -> Option<(usize, usize)> {
         if !(step > 0.0) {
@@ -797,9 +842,9 @@ fn region_volume(trees: [&TriangleTree; 2], bx: &Aabb3, side: Side, max_lines: u
                 return VolumeResult::OverWork;
             }
             for i in i0..=i1 {
-                let pu = line_u(i);
+                let pu = g.u(i);
                 for j in j0..=j1 {
-                    let pv = line_v(j);
+                    let pv = g.v(j);
                     // Watertight edge tests (Woop, Benthin & Wald, JCGT 2013) in the plane across
                     // the axis: two triangles get exactly opposite values on the edge they share.
                     let at = |p: Vec3| (comp(p, ku) - pu, comp(p, kv) - pv);
@@ -822,12 +867,20 @@ fn region_volume(trees: [&TriangleTree; 2], bx: &Aabb3, side: Side, max_lines: u
             }
         }
     }
+    integrate(&g, hits, side, 0, stop)
+}
+
+/// The material only `side`'s body has along the lines of `g`, from where each line crosses the
+/// two bodies (`hits`: line, coordinate along the axis, +1 in / -1 out, body 0 = a or 1 = b), in
+/// any order; `skipped` lines were left out already. `Done`, or `Cancelled`.
+fn integrate(g: &LineGrid, mut hits: Vec<(u32, f64, i8, u8)>, side: Side, skipped: usize, stop: Option<Stop>) -> VolumeResult {
+    let (k, nv, du, dv, t0, t1) = (g.k, g.nv, g.du, g.dv, g.t0, g.t1);
     hits.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.total_cmp(&b.1)));
     let wanted = |w: [i32; 2]| match side {
         Side::OnlyInA => w[0] > 0 && w[1] <= 0,
         Side::OnlyInB => w[1] > 0 && w[0] <= 0,
     };
-    let (mut length, mut moment, mut found, mut skipped) = (0.0, Vec3::ZERO, Aabb3::EMPTY, 0);
+    let (mut length, mut moment, mut found, mut skipped) = (0.0, Vec3::ZERO, Aabb3::EMPTY, skipped);
     let mut pieces: Vec<(f64, f64)> = Vec::new();
     let mut rest = hits.as_slice();
     let mut line_steps = 0usize;
@@ -839,7 +892,7 @@ fn region_volume(trees: [&TriangleTree; 2], bx: &Aabb3, side: Side, max_lines: u
         let line = first.0;
         let (this, after) = rest.split_at(rest.iter().take_while(|h| h.0 == line).count());
         rest = after;
-        let (pu, pv) = (line_u(line as usize / nv), line_v(line as usize % nv));
+        let (pu, pv) = (g.u(line as usize / nv), g.v(line as usize % nv));
         let (mut w, mut last) = ([0i32; 2], [None::<(f64, i8)>; 2]);
         let mut prev = f64::NEG_INFINITY;
         pieces.clear();
@@ -878,8 +931,8 @@ fn region_volume(trees: [&TriangleTree; 2], bx: &Aabb3, side: Side, max_lines: u
             found.add(from_axes(k, pu + du * 0.5, pv + dv * 0.5, s1));
         }
     }
-    let centre = if length > 0.0 { moment / length } else { bx.center() };
-    VolumeResult::Done((length * du * dv, centre, found, Lines { axis: k, spacing: [du, dv], count: nu * nv, skipped }))
+    let centre = if length > 0.0 { moment / length } else { g.centre };
+    VolumeResult::Done((length * du * dv, centre, found, Lines { axis: k, spacing: [du, dv], count: g.nu * nv, skipped }))
 }
 
 /// Compare the closed meshes `a` and `b` (in one frame): see the module documentation.
@@ -900,8 +953,9 @@ fn compare_inner(a: &Mesh, b: &Mesh, o: &CompareOptions, each: Each, stop: Optio
     let Ok([ta, tb]) = <[TriangleTree; 2]>::try_from(gather(2, each, stop, |i| Some(TriangleTree::new(if i == 0 { a } else { b })))?) else {
         return Some(Comparison::default());
     };
-    let mut pa = deviate(a, &tb, h, tol, cap, each, stop)?;
-    let mut pb = deviate(b, &ta, h, tol, cap, each, stop)?;
+    let near = |tree: &TriangleTree, p: Vec3| tree.nearest(p).map_or(cap, |(d, _)| d);
+    let mut pa = deviate(a, &|p| near(&tb, p), h, tol, cap, each, stop)?;
+    let mut pb = deviate(b, &|p| near(&ta, p), h, tol, cap, each, stop)?;
     let (a_to_b, b_to_a) = (deviation(&pa), deviation(&pb));
     let face_area = [std::mem::take(&mut pa.face_area), std::mem::take(&mut pb.face_area)];
     let mut pts = sided(pa.off, b, true, each, stop)?;
@@ -909,6 +963,21 @@ fn compare_inner(a: &Mesh, b: &Mesh, o: &CompareOptions, each: Each, stop: Optio
     // Samples on one surface are at most `h` apart, and the two surfaces at a region's rim come
     // within the tolerance of each other: cells of that size keep a region together.
     let cell = h.max(3.0 * tol).max(1e-6);
+    let (regions, unlisted) = regions_of(&pts, cell, o, each, stop, &|bx, side| region_volume([&ta, &tb], bx, side, o.max_lines, stop))?;
+    Some(Comparison { a_to_b, b_to_a, regions, unlisted, spacing: h, face_area })
+}
+
+/// The regions the deviating samples `pts` make (clustered in cells of `cell`), largest first,
+/// the most [`CompareOptions::max_regions`] of them, each measured by `volume` on its box grown
+/// by `cell`; with how many more there are. `None` once `stop` fires.
+fn regions_of(
+    pts: &[Pt],
+    cell: f64,
+    o: &CompareOptions,
+    each: Each,
+    stop: Option<Stop>,
+    volume: &(dyn Fn(&Aabb3, Side) -> VolumeResult + Sync),
+) -> Option<(Vec<Region>, usize)> {
     struct Found {
         side: Side,
         area: [f64; 2],
@@ -918,7 +987,7 @@ fn compare_inner(a: &Mesh, b: &Mesh, o: &CompareOptions, each: Each, stop: Optio
         faces: [Vec<(u32, f64)>; 2],
         weight: f64,
     }
-    let mut found: Vec<Found> = clusters(&pts, cell, stop)?
+    let mut found: Vec<Found> = clusters(pts, cell, stop)?
         .iter()
         .filter_map(|g| {
             let first = pts.get(*g.first()?)?;
@@ -960,7 +1029,7 @@ fn compare_inner(a: &Mesh, b: &Mesh, o: &CompareOptions, each: Each, stop: Optio
     found.truncate(o.max_regions);
     let measured = gather(found.len(), each, stop, |i| {
         let res = match found.get(i) {
-            Some(f) => region_volume([&ta, &tb], &f.bbox.inflated(cell), f.side, o.max_lines, stop),
+            Some(f) => volume(&f.bbox.inflated(cell), f.side),
             None => VolumeResult::OverWork,
         };
         match res {
@@ -996,7 +1065,7 @@ fn compare_inner(a: &Mesh, b: &Mesh, o: &CompareOptions, each: Each, stop: Optio
         .collect();
     let key = |r: &Region| if r.volume.is_finite() { r.volume } else { -1.0 };
     regions.sort_by(|x, y| key(y).total_cmp(&key(x)).then(y.max_deviation.total_cmp(&x.max_deviation)));
-    Some(Comparison { a_to_b, b_to_a, regions, unlisted, spacing: h, face_area })
+    Some((regions, unlisted))
 }
 
 #[cfg(test)]
