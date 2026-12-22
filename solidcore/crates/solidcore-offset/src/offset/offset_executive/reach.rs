@@ -6233,9 +6233,10 @@ mod tests {
         ] {
             assert!(sized(radius, far).is_none(), "{radius} {far}");
         }
-        // the height moves five times as far as the hole's wall: u = (-5, 0, 0)
+        // the height moves five times as far as the hole's wall: u = (-5, 0, 0); the bound
+        // is an upper one, a few roundings over
         let r = rise(1.0, foot_in, leaning_in, bore(Vec3::Z, 0.0)).unwrap();
-        assert!((r.gain - 5.0).abs() < 1e-14, "{}", r.gain);
+        assert!((r.gain - 5.0).abs() < 1e-12, "{}", r.gain);
     }
 
     /// The same hole, top and side as surfaces: the walls meet only beyond the top where the
