@@ -126,10 +126,10 @@ pub fn repair_mesh(
 /// triangles than [`repair::MOST_TRIANGLES`], with the size conversion takes after it; under that
 /// size, more work than the repair allows in one of the stages that share its work limit
 /// (splitting edges where corners meet them part way, pairing the triangles of edges that more
-/// than two share, filling holes), or, at any size, memory it could not reserve (each failed
-/// reservation also ends in `Limit`). The repair does not say which stopped it, so under that
-/// size the words name the work's three stages and the memory. The repair's own words say none
-/// of this.
+/// than two share, filling holes, turning each closed shell by the shells it lies inside), or,
+/// at any size, memory it could not reserve (each failed reservation also ends in `Limit`). The
+/// repair does not say which stopped it, so under that size the words name the work's four
+/// stages and the memory. The repair's own words say none of this.
 fn limit_refusal(triangles: usize) -> String {
     if triangles > repair::MOST_TRIANGLES {
         format!(
@@ -138,7 +138,7 @@ fn limit_refusal(triangles: usize) -> String {
         )
     } else {
         format!(
-            "the mesh, of {triangles} triangles, needs more repair work than the repair's limit allows, or more memory than the repair could get: the work is to split edges where corners meet them part way, to sort out edges that more than two triangles share, or to fill holes; fix those in the program that made the mesh, or free some memory, before converting again"
+            "the mesh, of {triangles} triangles, needs more repair work than the repair's limit allows, or more memory than the repair could get: the work is to split edges where corners meet them part way, to sort out edges that more than two triangles share, to fill holes, or to turn each closed shell by the shells it lies inside; fix those in the program that made the mesh, or free some memory, before converting again"
         )
     }
 }
@@ -334,8 +334,9 @@ mod tests {
     }
 
     /// #36058 review: under the size limit, the repair's work limit is not only the holes': it is
-    /// shared by splitting edges, pairing the triangles of crowded edges and filling holes, so the
-    /// refusal names the work and the three stages, never only the holes. 25,000 closed
+    /// shared by splitting edges, pairing the triangles of crowded edges, filling holes and turning
+    /// closed shells by their nesting, so the refusal names the work and the four stages, never
+    /// only the holes. 25,000 closed
     /// tetrahedra share one edge, each with one triangle running along it each way and no other
     /// defect, so pairing that edge weighs 25,000 x 25,000 pairs, past the limit, before any hole
     /// is looked at (there is none).
@@ -359,6 +360,7 @@ mod tests {
             "100000 triangles",
             "needs more repair work than the repair's limit allows",
             "to sort out edges that more than two triangles share",
+            "to turn each closed shell by the shells it lies inside",
         ] {
             assert!(refused.contains(words), "{refused}");
         }
