@@ -601,6 +601,22 @@ pub struct StepFeature {
     pub import: std::sync::Arc<solidcraft_kernel::StepImport>,
 }
 
+/// Whether a text file's lines end in a carriage return alone, as classic Mac OS wrote them. The
+/// file's first line end decides, so a file with line feeds reads as it always has.
+pub(crate) fn carriage_return_ends_lines(bytes: &[u8]) -> bool {
+    let first = bytes.iter().position(|b| matches!(b, b'\r' | b'\n'));
+    first.is_some_and(|at| bytes.get(at) == Some(&b'\r') && bytes.get(at + 1) != Some(&b'\n'))
+}
+
+/// [`str::lines`], also splitting a classic Mac file at its carriage returns.
+pub(crate) fn text_lines(text: &str) -> impl Iterator<Item = &str> {
+    let mac = carriage_return_ends_lines(text.as_bytes());
+    text.lines().flat_map(move |line| {
+        let line = if mac { line.strip_suffix('\r').unwrap_or(line) } else { line };
+        line.split(move |c| mac && c == '\r')
+    })
+}
+
 /// Bytes the encoding detector sees at most: the lines with 8-bit bytes in the strings that are
 /// not UTF-8, which in a STEP file are names and descriptions.
 const ENCODING_SAMPLE_BYTES: usize = 64 << 10;
