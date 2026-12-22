@@ -508,12 +508,16 @@ fn side_left_at_crossing(
     Ok(Some(if other == 0 { left } else { !left }))
 }
 
+/// (not upstream, solidcraft#32232) Whether the walls across the two edge uses of an offset
+/// face that meet at a contact (given as a crossing: its point, its place on the face and
+/// the edge uses) meet only beyond the face ([`OffsetExecutive::walls_meet_beyond`]).
+type WallsPart<'a> = dyn FnMut(&mut Brep, &Crossing) -> Result<bool> + 'a;
+
 /// (not upstream, solidcraft#32232) What a local operation tells
 /// [`cut_at_crossings_refusing_touch`] about loops that touch, and hears back.
 struct Touches<'a> {
-    /// Whether the walls across the two edge uses, which meet at the point (its place on
-    /// the face second), meet only beyond the face ([`OffsetExecutive::walls_meet_beyond`]).
-    walls_part: &'a mut dyn FnMut(&mut Brep, [EdgeuseId; 2], Point3, Point2) -> Result<bool>,
+    /// Asked of the contacts of two edge uses, at their middle.
+    walls_part: &'a mut WallsPart<'a>,
     /// The numbers of the crossings that are touches of such walls.
     nodes: Vec<i64>,
 }
@@ -575,7 +579,12 @@ fn touches_of_parting_walls(
             }
         }
         let uv = at(inp.uvs, c.a)?.evaluate_point(kernel, middle.t_a)?;
-        if inside && (touches.walls_part)(b, edgeuses, p_a, Point2::new(uv.x, uv.y))? {
+        let touch = Crossing {
+            point: p_a,
+            uv: Point2::new(uv.x, uv.y),
+            edgeuses,
+        };
+        if inside && (touches.walls_part)(b, &touch)? {
             merged.push(middle);
             touching.push(true);
         } else {
@@ -1590,13 +1599,8 @@ impl OffsetExecutive {
         // a side drafted until its top edge touches the hole's rim): solid remains on both
         // sides of the touch, and the two loops are joined there (below)
         let joins_touches = !one_loop && self.operation() == OffsetOperation::LocalOperation;
-        let mut walls_part = |b: &mut Brep, edgeuses: [EdgeuseId; 2], point: Point3, uv: Point2| {
-            let touch = Crossing {
-                point,
-                uv,
-                edgeuses,
-            };
-            self.walls_meet_beyond(kernel, original, b, f, &touch, tol_3d)
+        let mut walls_part = |b: &mut Brep, touch: &Crossing| {
+            self.walls_meet_beyond(kernel, original, b, f, touch, tol_3d)
         };
         let mut touches = Touches {
             walls_part: &mut walls_part,
