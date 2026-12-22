@@ -12,6 +12,8 @@
 
 mod backend;
 mod batch_report;
+mod code_mode;
+mod conjure;
 mod find;
 #[cfg(not(target_arch = "wasm32"))]
 pub mod http;
@@ -39,10 +41,13 @@ pub use backend::Headless;
 pub use backend::Remote;
 #[cfg(not(target_arch = "wasm32"))]
 pub use backend::SubscribeOutcome;
+pub use conjure::CheckpointStore;
 pub use options::ALL_TOOLS_ENV;
 pub use options::ALL_TOOLS_FLAG;
 pub use options::COMPACT_ENV;
 pub use options::COMPACT_FLAG;
+pub use options::CONJURE_FLAG;
+pub use options::CONJURE_TEXT_ONLY_FLAG;
 pub use options::Options;
 pub use options::STEP_MODE_ENV;
 pub use options::STEP_MODE_FLAG;
@@ -52,12 +57,15 @@ pub use server::NotificationSink;
 pub use server::Server;
 pub use skill_reference::skill_file;
 pub use skill_reference::skills;
+#[cfg(not(target_arch = "wasm32"))]
+pub use solidcraft_control::client::not_loopback;
 pub use solidcraft_mcp_server::PROTOCOL_VERSION;
 pub use solidcraft_mcp_server::SUPPORTED_VERSIONS;
 pub use step_log::STEP_LOG_ENV;
 pub use step_log::STEP_LOG_FLAG;
 pub use step_log::StepLog;
 pub use tools::ASSISTANT_TOOLS;
+pub use tools::CONJURE_TOOLS;
 pub use tools::CORE_TOOLS;
 pub use tools::CallContext;
 pub use tools::call_tool;

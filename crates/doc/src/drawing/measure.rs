@@ -86,9 +86,38 @@ pub fn linear(basis: &Plane, a: Vec3, b: Vec3, direction: LinearDirection, readi
             shown.dot(along).abs()
         }
     };
-    require(value > EPS, "the dimension would read 0: the points line up across the direction it measures")?;
+    require(value > EPS, reads_zero(direction, shown))?;
     Ok(Measured { value, foreshortened: out_of_plane(basis, d) })
 }
+
+/// Why a linear dimension measuring `direction` between points `shown` apart on the view reads 0
+/// (#34609): the direction it measured along, and what to measure instead. The app shows these in
+/// the interface language: each is the English text of a `diagnostic.drawing_dimension_reads_zero_*`
+/// message, so a change here changes that message too.
+pub fn reads_zero(direction: LinearDirection, shown: Vec2) -> &'static str {
+    if shown.len() <= EPS {
+        return READS_ZERO_END_ON;
+    }
+    match direction {
+        LinearDirection::Horizontal => READS_ZERO_HORIZONTAL,
+        LinearDirection::Vertical => READS_ZERO_VERTICAL,
+        LinearDirection::Aligned => READS_ZERO_END_ON,
+        LinearDirection::Along(_) => READS_ZERO_ALONG,
+    }
+}
+
+/// A horizontal dimension between points one above the other on the view.
+pub const READS_ZERO_HORIZONTAL: &str =
+    "a horizontal dimension here would read 0: the points are one above the other in this view. Use a vertical or aligned dimension instead";
+/// A vertical dimension between points side by side on the view.
+pub const READS_ZERO_VERTICAL: &str =
+    "a vertical dimension here would read 0: the points are side by side in this view. Use a horizontal or aligned dimension instead";
+/// A dimension along a given direction between points in line square to it on the view.
+pub const READS_ZERO_ALONG: &str =
+    "a dimension along this direction would read 0: the points line up square to it in this view. Use an aligned dimension instead";
+/// Any dimension between points the view shows as one point: one is behind the other.
+pub const READS_ZERO_END_ON: &str =
+    "the dimension would read 0: one point is behind the other in this view. Pick points that are apart in this view, or measure in another view";
 
 /// What a chain of linear dimensions reads: one member from each point to the next, and the
 /// overall from the first to the last, which the members add up to.
@@ -246,6 +275,37 @@ impl Sphere {
     /// reads true.
     pub fn contour_point(&self, basis: &Plane, angle: f64) -> Vec3 {
         self.center + (basis.x * angle.det_cos() + basis.y * angle.det_sin()) * self.radius
+    }
+}
+
+/// A torus as a measurement takes it (model): the centre of its ring, its axis, the ring's radius
+/// (`major`) and the tube's (`minor`). The round of a round part's edge is a piece of one.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Torus {
+    pub center: Vec3,
+    pub axis: Vec3,
+    pub major: f64,
+    pub minor: f64,
+}
+
+impl Torus {
+    /// The centres of the two circles the tube shows on a view through `basis` that is square to
+    /// the torus's axis: where the view's plane through the axis cuts the ring, the first on the
+    /// side `normal × axis` points to. Each is a circle of the tube's radius lying flat on the view,
+    /// so the radius reads true there. A view that leans to the axis shows the tube as no circle.
+    pub fn tube_centres(&self, basis: &Plane) -> Result<[Vec3; 2]> {
+        use cad_geom::torus_view::NoTubeCircle;
+        validate_plane(basis).map_err(|_| Invalid("a view's basis is finite and orthonormal"))?;
+        cad_geom::torus_view::tube_centres(self.center, self.axis, self.major, basis.normal(), 1e-6).map_err(|why| match why {
+            NoTubeCircle::Leans => Invalid("the rounded edge shows its radius only on a view square to its axis (a side view of the round part)"),
+            NoTubeCircle::NoDirection => Invalid("the rounded edge's axis has no direction"),
+        })
+    }
+
+    /// The point `angle` round the tube's circle about `centre` ([`Torus::tube_centres`]) on the
+    /// view through `basis`, from the view's horizontal and counter-clockwise as the view shows it.
+    pub fn tube_point(&self, centre: Vec3, basis: &Plane, angle: f64) -> Vec3 {
+        cad_geom::torus_view::circle_point(centre, basis.x, basis.y, self.minor, angle)
     }
 }
 

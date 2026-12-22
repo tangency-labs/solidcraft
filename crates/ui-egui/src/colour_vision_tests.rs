@@ -379,6 +379,7 @@ fn groups(t: &Tokens) -> Vec<Group> {
             &[
                 ("body", t.body),
                 ("sel_face", t.sel_face),
+                ("sel_face_kept", t.sel_face_kept),
                 ("body_selected", t.body_selected),
                 ("hover_face_lift", lift(t.body)),
                 ("preview_add", t.preview_add),
@@ -410,6 +411,14 @@ fn groups(t: &Tokens) -> Vec<Group> {
                 ("analysis.curvature[0]", solidcraft_theme::srgb(a.curvature[0])),
                 ("analysis.curvature[1]", solidcraft_theme::srgb(a.curvature[1])),
                 ("analysis.curvature[2]", solidcraft_theme::srgb(a.curvature[2])),
+            ],
+            &[],
+        ),
+        group(
+            "thickness clip",
+            &[
+                ("analysis.thickness_clip[0]", solidcraft_theme::srgb(a.thickness_clip[0])),
+                ("analysis.thickness_clip[1]", solidcraft_theme::srgb(a.thickness_clip[1])),
             ],
             &[],
         ),
@@ -661,6 +670,7 @@ const NO_MEANING: &[(&str, &str)] = &[
     ("sel_profile_edge", "selection highlight"),
     ("hover_profile", "hover highlight"),
     ("hover_profile_edge", "hover highlight"),
+    ("weld_lit", "hover highlight: a weld bead under the pointer, picked or moved, see-through over the bead"),
     ("sel_vertex", "selection highlight"),
     ("rubber_band", "the shape being drawn"),
     ("manipulator", "a drag handle, alone"),
@@ -912,6 +922,7 @@ fn each_mode_changes_only_its_table() {
         "preview_sketch",
         "form_success_fill",
         "sketch_conflict",
+        "sel_face_kept",
     ];
     let mut red_green_light =
         red_green_both.into_iter().filter(|name| !["surface_accent", "mesh_accent", "form_accent"].contains(name)).collect::<Vec<_>>();
@@ -942,6 +953,7 @@ fn each_mode_changes_only_its_table() {
                 "preview_sketch",
                 "sketch_conflict",
                 "analysis.hatch",
+                "sel_face_kept",
             ]),
         ),
         (
@@ -965,6 +977,7 @@ fn each_mode_changes_only_its_table() {
                 "preview_sketch",
                 "sketch_conflict",
                 "analysis.hatch",
+                "sel_face_kept",
             ]),
         ),
     ] {
@@ -1152,11 +1165,11 @@ fn onyx_keeps_gold_dimensions_distinct_from_grey_construction_lines() {
 fn the_shader_gets_the_modes_colours_and_its_stripes() {
     for dark in [false, true] {
         let off = crate::gpu::analysis_colors(&Tokens::themed(dark, ColorVision::Off).analysis);
-        assert_eq!(off[32], 0.0, "no stripes in Off");
+        assert_eq!(off[40], 0.0, "no stripes in Off");
         for mode in MODES {
             let t = Tokens::themed(dark, mode);
             let v = crate::gpu::analysis_colors(&t.analysis);
-            assert_eq!(v[32], 1.0, "{mode:?}: stripes on the bad faces");
+            assert_eq!(v[40], 1.0, "{mode:?}: stripes on the bad faces");
             assert_eq!(v[..3], t.analysis.draft[0], "{mode:?}");
             assert_eq!(v[16..19], t.analysis.access[1], "{mode:?}");
         }

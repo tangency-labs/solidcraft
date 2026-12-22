@@ -1,6 +1,7 @@
 //! A one-face sheet on a surface's whole natural box ([`sheet_on`]), the kernel's one
 //! arena-notify `CreateFaceFromSurface` wrapper, a face on a box of a surface's parameters
-//! ([`face_on`]), a sheet with its faces merged where they are one face ([`merged_faces`]),
+//! ([`face_on`]), an analytic surface made whole where it closes ([`closed_whole`]), a sheet
+//! with its faces merged where they are one face ([`merged_faces`]),
 //! a sheet turned over ([`turn_over_shell`], [`turn_over_sheet`]), a sheet of several faces
 //! taken as the pieces of one surface and made again from it ([`one_surface`], [`sheet_of`]),
 //! a planar face rebuilt as the Coons spline of its edges ([`face_spline_sheet`]), and any face
@@ -92,6 +93,118 @@ pub fn face_on(k: &mut Kernel, b: &mut Brep, surface: Surface, bx: &Extent2d) ->
         this_face: &this_face,
     };
     create_face_from_surface(k, b, Some(surface), bx, &mut fenv)
+}
+
+/// `surface`, of which a face spans the box `span` of its NURBS parameters, made whole in each
+/// direction in which it closes, for Untrim's full outer boundary (tangency-labs/solidcraft#34053).
+/// Only a cylinder, cone, sphere or torus (an analytic surface of revolution, whose analytic
+/// domain is a sweep angle by a generator parameter and whose largest analytic domain is its own
+/// natural bounds) is grown; any other kind is `None`.
+///
+/// Each direction of the span's analytic (STEP) box is tried, on a copy, at the surface's largest
+/// analytic domain there ([`Surface::max_analytic_domain`], `AdjustSTEPUVDomain` making the NURB
+/// over it). It is kept so where the copy closes on itself ([`Surface::is_closed`]: a full turn,
+/// which then starts where the span starts, so the seam lies on the face's own boundary) or where
+/// both its sides are proved points within `tol` ([`Surface::side_diameter`]'s upper bound: a
+/// sphere's poles); every other direction keeps the span (a cylinder's or cone's height: an apex
+/// is a point on one side only). A spindle torus (major radius not above its minor one) keeps
+/// its tube's span: its whole tube crosses the axis and the surface would run through itself.
+/// The result is the same analytic surface, its placement and radii unchanged, over that box: a
+/// face on its whole natural box ([`face_on`]) closes on its seam. `None` where no direction
+/// grows.
+///
+/// # Errors
+///
+/// Those of the conversions, the domain queries, `AdjustSTEPUVDomain` and the closure and
+/// diameter queries.
+pub fn closed_whole(
+    k: &Kernel,
+    surface: &Surface,
+    span: &Extent2d,
+    tol: f64,
+) -> Result<Option<Surface>> {
+    use crate::math::INFINITE_PARAMETER;
+    use crate::surface::extend::round_the_axis;
+    use crate::surface::implicit::AnalyticSupport;
+    let tube_too = match AnalyticSupport::of(surface) {
+        Some(
+            AnalyticSupport::Cylinder { .. }
+            | AnalyticSupport::Cone { .. }
+            | AnalyticSupport::Sphere { .. },
+        ) => true,
+        Some(AnalyticSupport::Torus {
+            major_radius,
+            minor_radius,
+            ..
+        }) => major_radius > minor_radius,
+        Some(AnalyticSupport::Plane { .. }) | None => return Ok(None),
+    };
+    // the sweep's NURBS direction: u unless the surface swaps them
+    let Some(sweep_is_u) = round_the_axis(surface, BoxSide::UMin) else {
+        return Ok(None);
+    };
+    // the span in the analytic parameters (angle, generator), each converted monotonically
+    let mut step = Extent2d::new();
+    for (i, j) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+        step.add_point(surface.convert_uv_from_nurbs_to_step(k, span.evaluate(i, j))?);
+    }
+    let most = surface.max_analytic_domain(k)?;
+    let mut whole = step;
+    let mut grew = false;
+    // the analytic u is the sweep, v the generator; each one's NURBS direction and sides
+    for analytic_u in [true, false] {
+        if !analytic_u && !tube_too {
+            continue;
+        }
+        let (from, to) = interval(&most, analytic_u);
+        let (a, b) = interval(&step, analytic_u);
+        let bounded = from.abs() < INFINITE_PARAMETER && to.abs() < INFINITE_PARAMETER;
+        if !bounded || (from >= a && to <= b) {
+            continue;
+        }
+        let asked = with_interval(&step, analytic_u, from, to);
+        let mut grown = surface.copy(k)?;
+        grown.adjust_step_uv_domain(k, &asked)?;
+        let dom = grown.natural_uv_domain_with_nurb(k)?;
+        let nurbs_u = analytic_u == sweep_is_u;
+        let (param, lo, hi) = if nurbs_u {
+            (SurfParamType::U, BoxSide::UMin, BoxSide::UMax)
+        } else {
+            (SurfParamType::V, BoxSide::VMin, BoxSide::VMax)
+        };
+        if grown.is_closed(k, &dom, param, None, false)?.0 {
+            // the full turn from where the span starts
+            whole = with_interval(&whole, analytic_u, a, a + (to - from));
+            grew = true;
+        } else if grown.side_diameter(k, &dom, lo)?.upper <= tol
+            && grown.side_diameter(k, &dom, hi)?.upper <= tol
+        {
+            whole = with_interval(&whole, analytic_u, from, to);
+            grew = true;
+        }
+    }
+    if !grew {
+        return Ok(None);
+    }
+    let mut grown = surface.copy(k)?;
+    grown.adjust_step_uv_domain(k, &whole)?;
+    Ok(Some(grown))
+}
+
+/// `bx`'s interval in u (`u`) or v.
+fn interval(bx: &Extent2d, u: bool) -> (f64, f64) {
+    let i = if u { bx.u_interval() } else { bx.v_interval() };
+    (i.min(), i.max())
+}
+
+/// `bx` with its interval in u (`u`) or v made `from..to`.
+fn with_interval(bx: &Extent2d, u: bool, from: f64, to: f64) -> Extent2d {
+    let (lo, hi) = (bx.min(), bx.max());
+    if u {
+        Extent2d::from_bounds(from, lo.y, to, hi.y)
+    } else {
+        Extent2d::from_bounds(lo.x, from, hi.x, to)
+    }
 }
 
 const OP_SIDE: &str = "topology::brep::sheet::first_side";
@@ -490,6 +603,10 @@ pub fn coons_patch_of_loop(sides: Vec<BSplineCurve>, tol: f64) -> Result<BSpline
     BSplineSurface::create_coons_patch(tol, true, &mut quad, &mut [])
 }
 
+/// How far in from each corner of a Coons patch's box (a fraction of each side) its normal is
+/// read for a fold ([`face_spline_sheet`]).
+const CORNER_IN: f64 = 1e-4;
+
 /// Face `f` of `b`, when its surface is a plane, rebuilt as a one-face sheet on the bilinear
 /// Coons patch of its edges: a spline surface whose whole box is the face. The edges are taken
 /// round the face's one loop as its upward use runs it, each as a B-spline copy of its curve
@@ -504,8 +621,8 @@ pub fn coons_patch_of_loop(sides: Vec<BSplineCurve>, tol: f64) -> Result<BSpline
 ///
 /// `Unsupported` for a planar face with holes or with fewer than three or more than four edges,
 /// an edge with no B-spline form, or a patch that folds (its normal not the face's at every
-/// point of a 5 by 5 grid inside its box: a dart-shaped outline); those of the curves, the
-/// compatibility, the patch and the sheet.
+/// point of a 5 by 5 grid inside its box and next to each of its corners: a dart-shaped
+/// outline); those of the curves, the compatibility, the patch and the sheet.
 pub fn face_spline_sheet(k: &mut Kernel, b: &Brep, f: FaceId) -> Result<Option<Brep>> {
     let face = b.face(f)?;
     let surface = face
@@ -549,18 +666,30 @@ pub fn face_spline_sheet(k: &mut Kernel, b: &Brep, f: FaceId) -> Result<Option<B
     let tol = context_zone_tol_3d(k, None, SmallTopoType::NormalSize);
     let patch = coons_patch_of_loop(sides, tol)?;
     let patch = Surface::from(patch);
-    // no fold: the patch faces the face's way inside its box
+    // no fold: the patch faces the face's way inside its box, on a 5 by 5 grid and next to
+    // each corner (not upstream: a dart's Coons patch folds only near its reflex corner, where
+    // the bilinear Jacobian of the outline (0, 0), (4, 0), (t, t), (0, 4) is 8t - 16, and the
+    // grid missed it at t = 1.95, found by SCX's truth catalogue; a corner itself, where a
+    // three-sided patch collapses, has no normal to read)
     let bx = patch.natural_uv_domain_with_nurb(k)?;
-    for i in 1..=5 {
-        for j in 1..=5 {
-            let uv = bx.evaluate(f64::from(i) / 6.0, f64::from(j) / 6.0);
-            let n = patch.evaluate_normal(k, uv, Side::Left, Side::Left)?;
-            #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
-            if !(n.dot(normal) > 0.0) {
-                return Err(not_rebuilt(
-                    "a planar face whose Coons patch folds (its outline is not convex enough)",
-                ));
-            }
+    let steps = (1..=5).map(|i| f64::from(i) / 6.0);
+    let grid = steps
+        .clone()
+        .flat_map(|fu| steps.clone().map(move |fv| (fu, fv)));
+    let corners = [
+        (CORNER_IN, CORNER_IN),
+        (1.0 - CORNER_IN, CORNER_IN),
+        (CORNER_IN, 1.0 - CORNER_IN),
+        (1.0 - CORNER_IN, 1.0 - CORNER_IN),
+    ];
+    for (fu, fv) in grid.chain(corners) {
+        let uv = bx.evaluate(fu, fv);
+        let n = patch.evaluate_normal(k, uv, Side::Left, Side::Left)?;
+        #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
+        if !(n.dot(normal) > 0.0) {
+            return Err(not_rebuilt(
+                "a planar face whose Coons patch folds (its outline is not convex enough)",
+            ));
         }
     }
     // the patch's v min side is the loop's first edge (`coons_patch_of_loop`): the sheet lists
@@ -1122,5 +1251,59 @@ mod tests {
         assert_eq!(mapped(&m, tiny_bottom), Some(bottom));
         assert_eq!(mapped(&m, tiny_top), Some(top));
         assert_eq!(mapped(&m, seam), None);
+    }
+
+    /// solidcraft#13619: a least-squares fit of a smooth grid (`lst_sq_approx` of
+    /// z = 3 sin(x/12) cos(y/9) on 30 × 20 points 2 mm apart, a 7 × 6 bicubic net) makes a sheet
+    /// of one face on its whole box, four edges round it, and the body check passes it with no
+    /// finding at all, as `surface.from_net` and every net edit build their sheets.
+    #[test]
+    fn a_least_squares_fit_makes_a_valid_one_face_sheet() {
+        use crate::math::det;
+        use crate::nurbs::crv_fit::p1::ParamMethod;
+        use crate::topology::brep::{validity_allowing_kinks, KinkedValidity};
+        let grid: Vec<Vec<crate::math::Vec3>> = (0..30)
+            .map(|i| {
+                (0..20)
+                    .map(|j| {
+                        let (x, y) = (2.0 * f64::from(i), 2.0 * f64::from(j));
+                        crate::math::Vec3::new(x, y, 3.0 * det::sin(x / 12.0) * det::cos(y / 9.0))
+                    })
+                    .collect()
+            })
+            .collect();
+        let fit = crate::nurbs::srf_fit::lst_sq_approx(&grid, 6, 5, 3, 3, ParamMethod::ChordLength)
+            .expect("the fit");
+        let mut k = Kernel::default();
+        let (mut b, _) =
+            sheet_on(&mut k, of(&fit), 1e-6).expect("a sheet on the fit (#13619: 1001)");
+        assert_eq!((b.face_list().len(), b.edge_list().len()), (1, 4));
+        assert_eq!(
+            validity_allowing_kinks(&mut k, &mut b).unwrap(),
+            KinkedValidity::Valid(Vec::new())
+        );
+    }
+
+    /// A net with a crease (degree 1, an interior knot) makes a valid sheet but for kink
+    /// findings, which the check allows by their typed codes; nothing else is found.
+    #[test]
+    fn a_creased_sheet_is_valid_but_for_its_kinks() {
+        use crate::topology::brep::{validity_allowing_kinks, KinkedValidity};
+        let mut k = Kernel::default();
+        let (mut b, _) = sheet_on(&mut k, of(&crease()), 1e-6).expect("a creased sheet");
+        match validity_allowing_kinks(&mut k, &mut b).unwrap() {
+            KinkedValidity::Valid(kinks) => {
+                // the crease is found (a check that dropped kink findings would pass an empty
+                // list), and every finding is a kink
+                assert!(!kinks.is_empty(), "the crease makes no kink finding");
+                assert!(
+                    kinks
+                        .iter()
+                        .all(|f| crate::geom::assert_array::labels::KINKS.contains(&f.code)),
+                    "{kinks:?}"
+                );
+            }
+            other => panic!("{other:?}"),
+        }
     }
 }

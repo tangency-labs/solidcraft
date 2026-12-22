@@ -66,7 +66,7 @@
 //! | [`skin_with_end_tangents`]  | (none; builds the `der`, `ts` of `N_CreateSkinSrfBoundaryContinuity`) |
 //! | [`skin_through_hermite`], [`hermite_knots`], [`SQUARE_MOST_ORDER`] | (none) |
 //! | [`skinned_surface_with_end_tangents`] | (none; the conversions of `CreateSkinnedSurface`) |
-//! | [`SkinEnd`], [`end_tangents_of`] | (none) |
+//! | [`SkinEnd`], [`end_tangents_of`], [`open_end_tangents`] | (none) |
 //! | [`Leave`], [`skin_leaving`], [`skinned_surface_leaving`] | (none) |
 //! | [`AngleFrame`], [`smooth`], [`GAUSS_8`], [`span_swept`] | (none) |
 
@@ -79,14 +79,17 @@ use crate::nurbs::b_spline_surface_n_lib::p1::create_nlib_curve;
 use crate::nurbs::crv_basic::{cross_bound_deriv_crv_non_rat_srf, Boundary, Curve};
 use crate::nurbs::crv_fit::p1::{DataDir, ParamMethod};
 use crate::nurbs::crv_fit::p2::{calc_matrix, MatrixEnds};
-use crate::nurbs::crv_tool::p2::{make_compatible_knot_tol_mapped, KnotMap};
+use crate::nurbs::crv_tool::p2::{
+    make_compatible_knot_tol_mapped, make_compatible_knots_resolved_mapped, KnotMap,
+};
 use crate::nurbs::geom::dist_pt_pt;
 use crate::nurbs::knots::{KnotVector, Side};
-use crate::nurbs::math::{CPoint, MatrixType, RealMatrix, MODEL_TOL, NOW};
+use crate::nurbs::math::{gamma, CPoint, MatrixType, RealMatrix, MODEL_TOL, NOW, NOZ};
 use crate::nurbs::srf_adv::p5::{matrix_ends, skin_column, skin_knots};
 use crate::nurbs::srf_basic::{Direction, Surface};
 use crate::nurbs::srf_fit::interp_params;
 use crate::nurbs::srf_tool::p4::remove_knots_constrained;
+use cad_geom::interval::{round_up, Ivl};
 
 const OP: &str = "sweep::skin_ends::skin_with_end_tangents";
 
@@ -178,6 +181,44 @@ impl Leave {
     #[must_use]
     pub fn is_default(&self) -> bool {
         self.angle == 0.0 && self.strength == 1.0
+    }
+}
+
+/// Where a skin starts each closed section (not upstream).
+///
+/// [`SkinStarts::default`] is the skin as it was before this choice existed: a section whose
+/// plane turns from the one before (or faces back from it) has its start moved to the one
+/// nearest the section before, and a loop that is one full circle, after a full circle on a
+/// parallel section, is started at the angle the circle before starts at, so the wall between
+/// them does not twist (tangency-labs/solidcraft#33724).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SkinStarts {
+    /// The sections come matched, wound and started alike
+    /// ([`crate::sweep::loft_sections::match_loft_section_runs`]): every start is kept as given
+    /// (a turned section is only wound the way the one before winds), circles included.
+    pub matched: bool,
+    /// On sections not `matched`: a full circle after a full circle on a parallel section is
+    /// started at the angle the circle before starts at (`true`, the default). `false` keeps
+    /// each circle's start where it was drawn from, so a ruled skin between two circles drawn
+    /// from angles a quarter turn apart joins the point at angle θ on one to θ + 90° on the
+    /// other: a hyperboloid of one sheet, not a cylinder.
+    pub align_circle_seams: bool,
+}
+
+impl SkinStarts {
+    /// Sections matched and started alike: every start kept.
+    pub const MATCHED: Self = Self {
+        matched: true,
+        align_circle_seams: true,
+    };
+}
+
+impl Default for SkinStarts {
+    fn default() -> Self {
+        Self {
+            matched: false,
+            align_circle_seams: true,
+        }
     }
 }
 
@@ -289,6 +330,267 @@ pub(crate) fn end_tangents_of(
     Ok([
         one(start, Some(0), Some(1), false)?,
         one(end, last, before_last, true)?,
+    ])
+}
+
+/// Certified plane and control-hull diameter of a B-spline section curve within `tol`, or `None`
+/// when the curve is not planar or spans no unique plane (a straight line or a point).
+///
+/// The plane is certified on the curve's Euclidean control hull with per-component rounding
+/// ([`crate::curve::plane_of::plane_of_points`]).
+///
+/// # Errors
+///
+/// Cancellation via `k.check_cancelled`, those of [`BSplineCurve::nurb_ref`] and
+/// [`crate::curve::plane_of::plane_of_points`], and `InvalidInput` for a non-positive weight.
+fn curve_plane_and_size(
+    k: &Kernel,
+    curve: &BSplineCurve,
+    tol: f64,
+) -> Result<Option<(crate::curve::plane_of::PlaneOf, Vec3, f64)>> {
+    const OP_PLANE: &str = "sweep::skin_ends::curve_section_plane";
+    let nurb = curve.nurb_ref()?;
+    let cpts = nurb.cpts();
+    let mut points = Vec::new();
+    for cp in cpts {
+        k.check_cancelled(OP_PLANE)?;
+        let z = if cp.z == NOZ { 0.0 } else { cp.z };
+        if cp.w == NOW {
+            points.push((Point3::new(cp.x, cp.y, z), Vec3::ZERO));
+        } else {
+            if !(cp.w.is_finite() && cp.w > 0.0) {
+                return Err(SolidError::invalid_input(OP_PLANE, "a weight not positive"));
+            }
+            let q = Point3::new(cp.x / cp.w, cp.y / cp.w, z / cp.w);
+            let e = Vec3::new(
+                gamma(1) * q.x.abs(),
+                gamma(1) * q.y.abs(),
+                gamma(1) * q.z.abs(),
+            );
+            points.push((q, e));
+        }
+    }
+    let Some(plane) = crate::curve::plane_of::plane_of_points(&points, tol)? else {
+        return Ok(None);
+    };
+    let origin_err = points.first().map_or(Vec3::ZERO, |&(_, e)| e);
+    let size = points.iter().fold(0.0_f64, |m, &(p, _)| {
+        let d = (p - plane.origin).length();
+        if d.is_finite() {
+            m.max(d)
+        } else {
+            m
+        }
+    });
+    Ok(Some((plane, origin_err, size)))
+}
+
+/// Certified plane and arc-length centroid interval box of a B-spline section curve, narrowed to
+/// `target_radius` in the curve's own frame, or `None` when the curve is not planar or spans no
+/// unique plane.
+#[cfg(test)]
+fn curve_section_plane_box(
+    k: &Kernel,
+    curve: &BSplineCurve,
+    tol: f64,
+    target_radius: f64,
+) -> Result<Option<([Ivl; 3], Vec3)>> {
+    let Some((plane, _, _)) = curve_plane_and_size(k, curve, tol)? else {
+        return Ok(None);
+    };
+    let centre_box =
+        crate::curve::length_bound::bspline_centroid_enclosure(k, curve, target_radius)?
+            .world_box()?;
+    Ok(Some((centre_box, plane.normal)))
+}
+
+/// The end tangents `ends` ask for of a skin whose sections are B-spline curves (`profiles`,
+/// without planar faces: open profiles or non-planar wires), certified against `tol`.
+///
+/// Each active end section and its neighbour must lie in a unique certified plane
+/// ([`crate::curve::plane_of::plane_of_points`]). The leaving side is decided by a certified
+/// interval enclosure of the neighbour's arc-length centroid height over the end section's
+/// certified plane origin ([`crate::curve::length_bound::bspline_centroid_enclosure`]): first at
+/// coarse width `1e-4` of the neighbour's size, refined to `0.05 * tol` only when the enclosure
+/// straddles `±tol`. A side not proved past `±tol` is refused, never guessed.
+///
+/// # Errors
+///
+/// Cancellation via `k.check_cancelled`, malformed/hostile curve errors (non-positive weights,
+/// non-finite coordinates, overflow), and the refusals of [`end_tangents_of`].
+pub(crate) fn open_end_tangents(
+    k: &Kernel,
+    profiles: &[BSplineCurve],
+    ends: [SkinEnd; 2],
+    tol: f64,
+) -> Result<[Option<EndTangent>; 2]> {
+    const OP_END: &str = "sweep::skin_ends::end_tangents_of";
+    const COARSE_SHARE: f64 = 1e-4;
+    struct CachedSection {
+        idx: usize,
+        plane: crate::curve::plane_of::PlaneOf,
+        origin_err: Vec3,
+        size: f64,
+        centroid: Option<(crate::curve::length_bound::CentroidEnclosure, bool)>,
+    }
+    let bad = |reason: &'static str| SolidError::invalid_input(OP_END, reason);
+    let needs_plane = |e: SkinEnd| matches!(e, SkinEnd::Square { .. } | SkinEnd::Drafted { .. });
+    let [start_end, end_end] = ends;
+    if !needs_plane(start_end) && !needs_plane(end_end) {
+        return Ok([None, None]);
+    }
+    let last = profiles.len().checked_sub(1);
+    let before_last = last.and_then(|l| l.checked_sub(1));
+    // Cache certified plane, origin rounding, size, and optional neighbour centroid (at most 4).
+    let mut cache: Vec<CachedSection> = Vec::new();
+    let get_plane = |cache: &mut Vec<CachedSection>, idx: Option<usize>| -> Result<usize> {
+        let Some(idx) = idx else {
+            return Err(bad("an end square to its section needs planar sections"));
+        };
+        if let Some(pos) = cache.iter().position(|entry| entry.idx == idx) {
+            return Ok(pos);
+        }
+        let Some(profile) = profiles.get(idx) else {
+            return Err(bad("an end square to its section needs planar sections"));
+        };
+        let Some((plane, origin_err, size)) = curve_plane_and_size(k, profile, tol)? else {
+            return Err(bad("an end square to its section needs planar sections"));
+        };
+        let pos = cache.len();
+        cache.push(CachedSection {
+            idx,
+            plane,
+            origin_err,
+            size,
+            centroid: None,
+        });
+        Ok(pos)
+    };
+    let ensure_centroid = |cache: &mut Vec<CachedSection>,
+                           pos: usize,
+                           fine_needed: bool|
+     -> Result<crate::curve::length_bound::CentroidEnclosure> {
+        let Some(entry) = cache.get_mut(pos) else {
+            return Err(bad("an end square to its section needs planar sections"));
+        };
+        let fine = 0.05 * tol;
+        if let Some((enc, is_fine)) = entry.centroid {
+            if !fine_needed || is_fine {
+                return Ok(enc);
+            }
+        }
+        let Some(profile) = profiles.get(entry.idx) else {
+            return Err(bad("an end square to its section needs planar sections"));
+        };
+        let target = if fine_needed {
+            fine
+        } else {
+            (COARSE_SHARE * entry.size).max(fine)
+        };
+        let enc = crate::curve::length_bound::bspline_centroid_enclosure(k, profile, target)?;
+        entry.centroid = Some((enc, fine_needed || target <= fine));
+        Ok(enc)
+    };
+    let signed_height = |plane_origin: Point3,
+                         plane_origin_err: Vec3,
+                         normal: Vec3,
+                         other_c: crate::curve::length_bound::CentroidEnclosure,
+                         arriving: bool| {
+        let axis_diff = |bo: f64, be: f64, ao: f64, ae: f64, bl: Ivl| {
+            let mut d = Ivl::from(bo) - Ivl::from(ao);
+            let err = round_up(be + ae);
+            if !err.is_finite() {
+                return Ivl::whole();
+            }
+            if err > 0.0 {
+                d = d + Ivl::checked(-err, err);
+            }
+            d + bl
+        };
+        let [bx, by, bz] = other_c.rel;
+        let dx = axis_diff(
+            other_c.origin.x,
+            other_c.origin_err.x,
+            plane_origin.x,
+            plane_origin_err.x,
+            bx,
+        );
+        let dy = axis_diff(
+            other_c.origin.y,
+            other_c.origin_err.y,
+            plane_origin.y,
+            plane_origin_err.y,
+            by,
+        );
+        let dz = axis_diff(
+            other_c.origin.z,
+            other_c.origin_err.z,
+            plane_origin.z,
+            plane_origin_err.z,
+            bz,
+        );
+        let h = dx.mul_f64(normal.x) + dy.mul_f64(normal.y) + dz.mul_f64(normal.z);
+        if arriving {
+            h.mul_f64(-1.0)
+        } else {
+            h
+        }
+    };
+    let mut one = |end: SkinEnd, at: Option<usize>, beside: Option<usize>, arriving: bool| {
+        let (weight, order, angle) = match end {
+            SkinEnd::Square { weight, order } => (weight, order, 0.0),
+            SkinEnd::Drafted {
+                angle,
+                weight,
+                order,
+            } => (weight, order, angle),
+            SkinEnd::Free | SkinEnd::Leave(_) => return Ok(None),
+        };
+        let p_at = get_plane(&mut cache, at)?;
+        let p_beside = get_plane(&mut cache, beside)?;
+        let (plane_origin, plane_origin_err, normal) = {
+            let Some(entry_at) = cache.get(p_at) else {
+                return Err(bad("an end square to its section needs planar sections"));
+            };
+            (
+                entry_at.plane.origin,
+                entry_at.origin_err,
+                entry_at.plane.normal,
+            )
+        };
+        let beside_c = ensure_centroid(&mut cache, p_beside, false)?;
+        let mut side = signed_height(plane_origin, plane_origin_err, normal, beside_c, arriving);
+        // If the coarse enclosure straddles ±tol, refine the neighbour centroid before deciding.
+        let straddles = !(side.lo > tol || side.hi < -tol || (side.lo >= -tol && side.hi <= tol));
+        if straddles {
+            let beside_fine = ensure_centroid(&mut cache, p_beside, true)?;
+            side = signed_height(
+                plane_origin,
+                plane_origin_err,
+                normal,
+                beside_fine,
+                arriving,
+            );
+        }
+        let direction = if side.lo > tol {
+            normal
+        } else if side.hi < -tol {
+            -normal
+        } else {
+            return Err(bad(
+                "the next section's centre lies in the end section's plane: no side to leave to",
+            ));
+        };
+        Ok(Some(EndTangent {
+            direction,
+            weight,
+            order,
+            angle,
+        }))
+    };
+    Ok([
+        one(start_end, Some(0), Some(1), false)?,
+        one(end_end, last, before_last, true)?,
     ])
 }
 
@@ -410,12 +712,30 @@ pub(crate) fn skinned_surface_leaving(
 /// of a section goes through exactly the steps that section does (each step a linear map of
 /// a curve's homogeneous control points given its knots), so it stays on the section's
 /// compatible knots, the same linear image of the new control points ([`drafted_rider`]).
+///
+/// With `exact` the curves are made compatible on the union of their knots, so each stays the
+/// curve it was (not upstream, SolidCraft #15863), except that knots of different sections
+/// closer than the kernel's knot resolution (`EFF_ZERO_PARAM`) become the least of them
+/// ([`make_compatible_knots_resolved_mapped`]): a B-spline surface keeps no two distinct knots
+/// that close, so the skin keeps the knots it is made on. Without `exact` they are made as
+/// upstream's `N_CrvsMakeCompatibleKnotTol` makes them, which moves distinct knots of different
+/// sections within a thousandth of the range to one value and keeps the control points: every
+/// such section changes shape (by 33 µm on the six ellipses of #15863), and the skin passes
+/// through the changed sections. The union keeps short spans that upstream's tolerance merges.
 fn prepared(
     cur: &mut [Curve],
     params: Option<&[f64]>,
     maps: Option<&mut [Option<KnotMap>]>,
     riders: &mut Vec<Curve>,
+    exact: bool,
 ) -> Result<Vec<f64>> {
+    let compatible = |all: &mut [Curve], maps: Option<&mut [Option<KnotMap>]>| {
+        if exact {
+            make_compatible_knots_resolved_mapped(all, maps)
+        } else {
+            make_compatible_knot_tol_mapped(all, 0.0, maps)
+        }
+    };
     let bad = |reason: &'static str| SolidError::invalid_input(OP, reason);
     let sections = cur.len();
     let mut all: Vec<Curve> = cur.iter().cloned().chain(std::mem::take(riders)).collect();
@@ -435,7 +755,7 @@ fn prepared(
         }
     }
     if all.len() == sections {
-        make_compatible_knot_tol_mapped(&mut all, 0.0, maps)?;
+        compatible(&mut all, maps)?;
     } else {
         // (the riders map nowhere: the maps are the sections')
         let mut every: Option<Vec<Option<KnotMap>>> = maps.as_ref().map(|m| {
@@ -444,7 +764,7 @@ fn prepared(
                 .chain(std::iter::repeat_n(None, all.len() - sections))
                 .collect()
         });
-        make_compatible_knot_tol_mapped(&mut all, 0.0, every.as_deref_mut())?;
+        compatible(&mut all, every.as_deref_mut())?;
         if let (Some(maps), Some(every)) = (maps, every) {
             for (to, from) in maps.iter_mut().zip(every) {
                 *to = from;
@@ -462,14 +782,129 @@ fn prepared(
         Some(p) if p.len() == cur.len() => p.to_vec(),
         Some(_) => return Err(bad("one skinning parameter for each section")),
         None => {
-            let net: Vec<Vec<CPoint>> = cur.iter().map(|c| c.cpts().to_vec()).collect();
-            interp_params(&net, ParamMethod::ChordLength, DataDir::U)?
+            if let Some(pts) = crate::nurbs::srf_adv::p4::skin_sample_grid(cur)? {
+                interp_params(&pts, ParamMethod::ChordLength, DataDir::U)?
+            } else {
+                let net: Vec<Vec<CPoint>> = cur.iter().map(|c| c.cpts().to_vec()).collect();
+                interp_params(&net, ParamMethod::ChordLength, DataDir::U)?
+            }
         }
     };
     if ts.len() != cur.len() {
         return Err(bad("one skinning parameter for each section"));
     }
     Ok(ts)
+}
+
+/// The skin through B-spline `cross_sections` whose first and last ends, as `ends` asks, leave
+/// toward their neighbouring sections (the chord end condition, not upstream: SolidCraft
+/// #15863), the others free: at the first section each control point's derivative across it is
+/// the step to the same control point of the second section over their parameters' step, at
+/// the last the step from the one before, homogeneous. The sections are made compatible on the
+/// union of their knots ([`prepared`] exactly, at the kernel's knot resolution), so the skin
+/// passes through each section as it was and its ends are its end sections; the surface is
+/// wrapped on the sections' knots it was made on (no two distinct ones closer than that
+/// resolution, which the wrap's knot fix-up would move), and the maps say where they are. At `section_params`
+/// or, with `None`, the chord-length
+/// parameters; `degree`, `approx_tol` and `want_maps` as
+/// [`skinned_surface_with_end_tangents`] takes them.
+///
+/// The free skin's ends follow its interpolant, which on sections that step far sideways for a
+/// small step along their normal can leave an end section backwards; here such an end leaves
+/// along the straight step to its neighbour, which moves on from the end section's plane
+/// wherever the neighbour lies beyond it.
+///
+/// # Errors
+///
+/// Named [`SweepFailure`] causes of class `InvalidInput`: fewer than two sections
+/// ([`SweepFailure::LoftChordEndSections`]), no parameter step between an end section and its
+/// neighbour ([`SweepFailure::LoftChordEndNoStep`]), a leaving derivative that is not finite
+/// ([`SweepFailure::LoftChordEndNotFinite`]); a [`SweepFailure::Defect`] for compatible
+/// sections that do not pair control point for control point; those of the curves'
+/// conversion, [`prepared`] and [`skin_through_fields`].
+pub(crate) fn skinned_surface_with_chord_ends(
+    cross_sections: &[BSplineCurve],
+    ends: [bool; 2],
+    degree: usize,
+    approx_tol: f64,
+    section_params: Option<&[f64]>,
+    want_maps: bool,
+) -> Result<(BSplineSurface, Option<Vec<Option<KnotMap>>>)> {
+    let sections = cross_sections.len();
+    if sections < 2 {
+        return Err(SolidError::sweep(
+            OP,
+            SweepFailure::LoftChordEndSections { sections },
+        ));
+    }
+    let mut curves: Vec<Curve> = cross_sections
+        .iter()
+        .map(create_nlib_curve)
+        .collect::<Result<_>>()?;
+    let mut maps: Option<Vec<Option<KnotMap>>> = want_maps.then(|| {
+        curves
+            .iter()
+            .map(|c| Some(KnotMap::identity(c.knots())))
+            .collect()
+    });
+    let ts = prepared(
+        &mut curves,
+        section_params,
+        maps.as_deref_mut(),
+        &mut Vec::new(),
+        true,
+    )?;
+    // (two sections or more, checked above; [`prepared`] keeps one curve per section)
+    let k = sections.saturating_sub(1);
+    // The step from section `from` to section `to` at end `end`, control point by control
+    // point, over their parameters' step.
+    let chord = |end: usize, from: usize, to: usize| -> Result<Vec<CPoint>> {
+        let (Some(a), Some(b), Some(ta), Some(tb)) =
+            (curves.get(from), curves.get(to), ts.get(from), ts.get(to))
+        else {
+            return Err(SolidError::sweep_defect(
+                OP,
+                "the prepared sections or their parameters are fewer than the sections given",
+            ));
+        };
+        let dt = tb - ta;
+        if !(dt > 0.0 && dt.is_finite()) {
+            return Err(SolidError::sweep(
+                OP,
+                SweepFailure::LoftChordEndNoStep { end },
+            ));
+        }
+        if a.cpts().len() != b.cpts().len() {
+            return Err(SolidError::sweep_defect(
+                OP,
+                "sections made compatible do not have the same number of control points",
+            ));
+        }
+        a.cpts()
+            .iter()
+            .zip(b.cpts())
+            .map(|(p, q)| {
+                let d = CPoint::diff(*q, *p).scale(1.0 / dt);
+                if [d.x, d.y, d.z].iter().all(|c| c.is_finite()) && (d.w == NOW || d.w.is_finite())
+                {
+                    Ok(d)
+                } else {
+                    Err(SolidError::sweep(
+                        OP,
+                        SweepFailure::LoftChordEndNotFinite { end },
+                    ))
+                }
+            })
+            .collect()
+    };
+    let fields = [
+        ends[0].then(|| chord(0, 0, 1)).transpose()?,
+        ends[1]
+            .then(|| chord(1, k.saturating_sub(1), k))
+            .transpose()?,
+    ];
+    let skin = skin_through_fields(&curves, fields, degree, approx_tol, Direction::U, &ts)?;
+    Ok((BSplineSurface::from_gw_nurb(&skin), maps))
 }
 
 /// The skin through the compatible sections `cur[0..=k]` at the parameters `ts` that crosses
@@ -655,7 +1090,7 @@ pub(crate) fn skin_with_end_tangents(
             riders.push(drafted_rider(section, unit, angle * toward)?);
         }
     }
-    let ts = prepared(cur, params, maps, &mut riders)?;
+    let ts = prepared(cur, params, maps, &mut riders, false)?;
 
     // The derivative field of an end: each control point's own derivative, homogeneous (the
     // section's point moved by it, less the point: the weight does not change across the end).
@@ -1037,7 +1472,7 @@ pub(crate) fn skin_leaving(
         .checked_sub(1)
         .filter(|k| *k >= 1)
         .ok_or_else(|| SolidError::invalid_input(OP_LEAVE, "a loft end needs two sections"))?;
-    let ts = prepared(cur, params, maps, &mut Vec::new())?;
+    let ts = prepared(cur, params, maps, &mut Vec::new(), false)?;
     let not_today = || SolidError::PortInvariant {
         operation: OP_LEAVE,
         reason: "today's skin is a skin through the compatible sections, in u",
@@ -1606,6 +2041,7 @@ impl AngleFrame {
 mod tests {
     use super::*;
     use crate::math::det;
+    use crate::nurbs::b_spline_surface::SurfParamType;
     use crate::nurbs::knots::Side;
     use crate::nurbs::math::NOW;
 
@@ -1628,6 +2064,62 @@ mod tests {
             CPoint::new(0.0, r, z, 1.0),
         ];
         Curve::new(pts, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap()
+    }
+
+    /// A cubic at height `z` with one interior knot `knot`: control points along x, bowed in y.
+    fn bowed(z: f64, knot: f64) -> BSplineCurve {
+        let pts = (0..5u8)
+            .map(|j| {
+                let x = f64::from(j);
+                CPoint::new(x, x * (4.0 - x) / 4.0, z, NOW)
+            })
+            .collect();
+        let knots = vec![0.0, 0.0, 0.0, 0.0, knot, 1.0, 1.0, 1.0, 1.0];
+        BSplineCurve::from_gw_nurb(3, &Curve::new(pts, 3, knots).unwrap())
+    }
+
+    /// The chord-ends skin is wrapped on the knots its sections were made compatible on: a
+    /// knot a billionth from another section's (under the kernel's knot resolution) becomes
+    /// that one, and one farther apart is kept, so the wrap's knot fix-up moves nothing; each
+    /// section's knot map is kept.
+    #[test]
+    fn the_chord_ends_skin_keeps_the_knots_it_is_made_on() {
+        let res = crate::math::EFF_ZERO_PARAM;
+        let far = 0.5 + 2.0 * res;
+        let sections = [bowed(0.0, 0.5), bowed(1.0, 0.5 + 1e-9), bowed(3.0, far)];
+        let (s, maps) =
+            skinned_surface_with_chord_ends(&sections, [true, false], 2, 0.0, None, true).unwrap();
+        let (u, _) = s.knots(SurfParamType::U, None).unwrap();
+        let (v, _) = s.knots(SurfParamType::V, None).unwrap();
+        let along = [0.0, 0.5, far, 1.0];
+        assert!(
+            u == along || v == along,
+            "the knots along the sections are {u:?} and {v:?}, not {along:?}"
+        );
+        let maps = maps.unwrap();
+        assert_eq!(maps.len(), 3);
+        assert!(maps.iter().all(Option::is_some));
+    }
+
+    /// The chord end condition's checks of its sections name their cause.
+    #[test]
+    fn chord_ends_refuse_one_section_and_coincident_sections_by_name() {
+        let one =
+            skinned_surface_with_chord_ends(&[bowed(0.0, 0.5)], [true, false], 2, 0.0, None, false)
+                .unwrap_err();
+        assert_eq!(
+            one.sweep_failure(),
+            Some(&SweepFailure::LoftChordEndSections { sections: 1 })
+        );
+        let same = [bowed(0.0, 0.5), bowed(1.0, 0.5), bowed(1.0, 0.5)];
+        let e =
+            skinned_surface_with_chord_ends(&same, [false, true], 2, 0.0, None, false).unwrap_err();
+        assert_eq!(e.kind(), crate::error::ErrorKind::InvalidInput, "{e}");
+        assert_eq!(
+            e.sweep_failure(),
+            Some(&SweepFailure::LoftChordEndNoStep { end: 1 }),
+            "{e}"
+        );
     }
 
     fn tangent(weight: f64) -> EndTangent {
@@ -1981,6 +2473,291 @@ mod tests {
         assert!(end_tangents_of(&[at(0.0, 0.0), None], square, 1e-6).is_err());
         assert!(end_tangents_of(&[at(0.0, 0.0)], square, 1e-6).is_err());
         assert!(end_tangents_of(&[], square, 1e-6).is_err());
+    }
+
+    #[test]
+    fn curve_section_plane_finds_planar_curved_sections_and_refuses_others() {
+        let k = Kernel::default();
+        // Quarter circle of radius 2 in z = 3: normal along ±z, exact arc-length centroid at
+        // (4 / pi, 4 / pi, 3) lies inside the certified enclosure box.
+        let q = BSplineCurve::from_nurb(quarter(3.0, 2.0), 3, false);
+        let ([cx, cy, cz], normal) = curve_section_plane_box(&k, &q, 1e-6, 1e-7)
+            .unwrap()
+            .unwrap();
+        assert!(normal.z.abs() > 1.0 - 1e-12, "{normal:?}");
+        let want = 4.0 / std::f64::consts::PI;
+        assert!(cx.lo <= want && want <= cx.hi, "cx={cx:?} want={want}");
+        assert!(cy.lo <= want && want <= cy.hi, "cy={cy:?} want={want}");
+        assert!(cz.lo <= 3.0 && 3.0 <= cz.hi, "cz={cz:?}");
+        assert!((cx.hi - cx.lo) <= 2.1e-7 && (cy.hi - cy.lo) <= 2.1e-7);
+
+        // Two-span L-shaped polyline (0,0,5)->(4,0,5)->(4,4,5): exact arc-length centroid (3, 1, 5).
+        let l_curve = BSplineCurve::from_nurb(
+            Curve::new(
+                vec![
+                    CPoint::from_point(Vec3::new(0.0, 0.0, 5.0)),
+                    CPoint::from_point(Vec3::new(4.0, 0.0, 5.0)),
+                    CPoint::from_point(Vec3::new(4.0, 4.0, 5.0)),
+                ],
+                1,
+                vec![0.0, 0.0, 0.5, 1.0, 1.0],
+            )
+            .unwrap(),
+            3,
+            false,
+        );
+        let ([cx, cy, cz], normal) = curve_section_plane_box(&k, &l_curve, 1e-6, 1e-9)
+            .unwrap()
+            .unwrap();
+        assert!(normal.z.abs() > 1.0 - 1e-12, "{normal:?}");
+        assert!(cx.lo <= 3.0 && 3.0 <= cx.hi && (cx.hi - cx.lo) < 1e-11);
+        assert!(cy.lo <= 1.0 && 1.0 <= cy.hi && (cy.hi - cy.lo) < 1e-11);
+        assert!(cz.lo <= 5.0 && 5.0 <= cz.hi && (cz.hi - cz.lo) < 1e-11);
+
+        // In-plane translation by 1e11 along X in z = 0 stays planar (per-component rounding).
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let far_x = 1e11;
+        let far_q = BSplineCurve::from_nurb(
+            Curve::new(
+                vec![
+                    CPoint::new(far_x + 2.0, 0.0, 0.0, 1.0),
+                    CPoint::new((far_x + 2.0) * w, 2.0 * w, 0.0, w),
+                    CPoint::new(far_x, 2.0, 0.0, 1.0),
+                ],
+                2,
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap(),
+            3,
+            false,
+        );
+        let ([_, _, cz], normal) = curve_section_plane_box(&k, &far_q, 1e-6, 1e-4)
+            .unwrap()
+            .unwrap();
+        assert!(normal.z.abs() > 1.0 - 1e-12, "{normal:?}");
+        assert!(
+            cz.lo <= 0.0 && 0.0 <= cz.hi && (cz.hi - cz.lo) <= 2.1e-4,
+            "{cz:?}"
+        );
+
+        // Straight line spans no unique plane; non-planar spline lies in no plane.
+        let straight = BSplineCurve::from_nurb(line(0.0, 0.0), 3, false);
+        assert_eq!(
+            curve_section_plane_box(&k, &straight, 1e-6, 1e-4).unwrap(),
+            None
+        );
+
+        let twisted = BSplineCurve::from_nurb(
+            Curve::new(
+                vec![
+                    CPoint::from_point(Vec3::new(0.0, 0.0, 0.0)),
+                    CPoint::from_point(Vec3::new(10.0, 0.0, 0.0)),
+                    CPoint::from_point(Vec3::new(10.0, 10.0, 0.0)),
+                    CPoint::from_point(Vec3::new(0.0, 10.0, 1.0)),
+                ],
+                3,
+                vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap(),
+            3,
+            false,
+        );
+        assert_eq!(
+            curve_section_plane_box(&k, &twisted, 1e-6, 1e-4).unwrap(),
+            None
+        );
+
+        // Non-positive weight and non-finite coordinates are refused as typed errors (not None).
+        let bad_weight = BSplineCurve::from_nurb(
+            Curve::new(
+                vec![
+                    CPoint::new(0.0, 0.0, 0.0, 1.0),
+                    CPoint::new(1.0, 1.0, 0.0, -0.5),
+                    CPoint::new(2.0, 0.0, 0.0, 1.0),
+                ],
+                2,
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap(),
+            3,
+            false,
+        );
+        assert!(matches!(
+            curve_section_plane_box(&k, &bad_weight, 1e-6, 1e-4),
+            Err(SolidError::InvalidInput { .. })
+        ));
+
+        let nan_curve = BSplineCurve::from_nurb(
+            Curve::new(
+                vec![
+                    CPoint::from_point(Vec3::new(0.0, 0.0, 0.0)),
+                    CPoint::from_point(Vec3::new(f64::NAN, 1.0, 0.0)),
+                    CPoint::from_point(Vec3::new(2.0, 0.0, 0.0)),
+                ],
+                2,
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap(),
+            3,
+            false,
+        );
+        assert!(matches!(
+            curve_section_plane_box(&k, &nan_curve, 1e-6, 1e-4),
+            Err(SolidError::InvalidInput { .. })
+        ));
+
+        let huge_curve = BSplineCurve::from_nurb(
+            Curve::new(
+                vec![
+                    CPoint::from_point(Vec3::new(0.0, 0.0, 0.0)),
+                    CPoint::from_point(Vec3::new(1e200, 0.0, 0.0)),
+                    CPoint::from_point(Vec3::new(0.0, 1e200, 0.0)),
+                ],
+                2,
+                vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap(),
+            3,
+            false,
+        );
+        assert!(curve_section_plane_box(&k, &huge_curve, 1e-6, 1e-4).is_err());
+
+        // Cancellation is honoured inside the plane and centroid loops.
+        let mut kc = Kernel::default();
+        kc.set_cancel_token(crate::kernel::CancelToken::after_polls(1));
+        let err = curve_section_plane_box(&kc, &q, 1e-6, 1e-7).unwrap_err();
+        assert!(err.is_cancelled(), "expected Cancelled, got {err:?}");
+    }
+
+    #[test]
+    fn open_end_tangents_certifies_side_near_tolerance_boundary() {
+        let k = Kernel::default();
+        let half = 80.0_f64.to_radians();
+        let (cos_h, sin_h) = (det::cos(half), det::sin(half));
+        let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+        let r = 10.0;
+        let wide_arc_at = |c: f64| {
+            let p_end = c - r * cos_h * inv_sqrt2;
+            let p_apex = c - (r / cos_h) * inv_sqrt2;
+            BSplineCurve::from_nurb(
+                Curve::new(
+                    vec![
+                        CPoint::new(p_end, r * sin_h, p_end, 1.0),
+                        CPoint::new(p_apex * cos_h, 0.0, p_apex * cos_h, cos_h),
+                        CPoint::new(p_end, -r * sin_h, p_end, 1.0),
+                    ],
+                    2,
+                    vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                )
+                .unwrap(),
+                3,
+                false,
+            )
+        };
+        let base = BSplineCurve::from_nurb(quarter(0.0, 5.0), 3, false);
+        let sq = [
+            SkinEnd::Square {
+                weight: 1.0,
+                order: 1,
+            },
+            SkinEnd::Free,
+        ];
+        // Exact arc-length centroid of the 160-degree arc on z = x has
+        // z_exact = c - r * (sin(half) / half) / sqrt(2).
+        let exact_offset = r * (sin_h / half) * inv_sqrt2;
+        // Exact centroid at z = -2.0e-6 (outside tol = 1e-6 on the negative side): a fixed
+        // 8-point Gauss rule would flip to +1.1e-5, while the certified enclosure proves -UP.
+        let neg = wide_arc_at(exact_offset - 2.0e-6);
+        let [a, b] = open_end_tangents(&k, &[base.clone(), neg], sq, 1e-6).unwrap();
+        assert_eq!(a.map(|t| t.direction), Some(-UP));
+        assert_eq!(b, None);
+        // Exact centroid at z = +2.0e-6 proves +UP.
+        let pos = wide_arc_at(exact_offset + 2.0e-6);
+        let [a, _] = open_end_tangents(&k, &[base.clone(), pos], sq, 1e-6).unwrap();
+        assert_eq!(a.map(|t| t.direction), Some(UP));
+        // Exact centroid at z = +5e-7 (within tol = 1e-6) is refused as having no side.
+        let in_plane = wide_arc_at(exact_offset + 5e-7);
+        let err = open_end_tangents(&k, &[base, in_plane], sq, 1e-6).unwrap_err();
+        assert!(
+            err.to_string().contains("no side to leave to"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn open_end_tangents_preserves_side_under_large_world_translation() {
+        let k = Kernel::default();
+        let l_profile = |z: f64| {
+            BSplineCurve::from_nurb(
+                Curve::new(
+                    vec![
+                        CPoint::from_point(Vec3::new(0.0, 0.0, z)),
+                        CPoint::from_point(Vec3::new(10.0, 0.0, z)),
+                        CPoint::from_point(Vec3::new(10.0, 10.0, z)),
+                    ],
+                    1,
+                    vec![0.0, 0.0, 0.5, 1.0, 1.0],
+                )
+                .unwrap(),
+                3,
+                false,
+            )
+        };
+        let z0 = 700_000_000.0;
+        let dz = 1.013_278_961_181_640_6e-5;
+        let sq = [
+            SkinEnd::Square {
+                weight: 1.0,
+                order: 1,
+            },
+            SkinEnd::Free,
+        ];
+        let [a, b] = open_end_tangents(&k, &[l_profile(z0), l_profile(z0 + dz)], sq, 1e-5).unwrap();
+        assert_eq!(a.map(|t| t.direction), Some(UP));
+        assert_eq!(b, None);
+    }
+
+    #[test]
+    fn open_end_tangents_measures_height_from_plane_origin_not_end_centroid() {
+        let k = Kernel::default();
+        let tol = 1e-4;
+        // End curve certified planar within tol with plane origin (0,0,0) and normal +Z, while
+        // its last control point sits at z = -0.9*tol so its centroid sits strictly below z = 0.
+        let tilted_end = BSplineCurve::from_nurb(
+            Curve::new(
+                vec![
+                    CPoint::from_point(Vec3::new(0.0, 0.0, 0.0)),
+                    CPoint::from_point(Vec3::new(4.0, 0.0, 0.0)),
+                    CPoint::from_point(Vec3::new(0.0, 3.0, 0.0)),
+                    CPoint::from_point(Vec3::new(2.0, 1.0, -0.9 * tol)),
+                ],
+                3,
+                vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+            )
+            .unwrap(),
+            3,
+            false,
+        );
+        let sq = [
+            SkinEnd::Square {
+                weight: 1.0,
+                order: 1,
+            },
+            SkinEnd::Free,
+        ];
+        // A neighbour at z = 0.99 * tol is within tol of the end section's plane origin and must
+        // be refused, matching end_tangents_of.
+        let near = BSplineCurve::from_nurb(quarter(0.99 * tol, 5.0), 3, false);
+        let err = open_end_tangents(&k, &[tilted_end.clone(), near], sq, tol).unwrap_err();
+        assert!(
+            err.to_string().contains("no side to leave to"),
+            "expected refusal within tol of plane origin, got: {err}"
+        );
+        // Past tol (z = 1.5 * tol) proves +UP.
+        let clear = BSplineCurve::from_nurb(quarter(1.5 * tol, 5.0), 3, false);
+        let [a, b] = open_end_tangents(&k, &[tilted_end, clear], sq, tol).unwrap();
+        assert_eq!(a.map(|t| t.direction), Some(UP));
+        assert_eq!(b, None);
     }
 
     #[test]

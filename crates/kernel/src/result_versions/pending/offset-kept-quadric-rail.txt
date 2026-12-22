@@ -1,1 +1,0 @@
-offset: a plane moved across a kept spline rail can certify where the rail meets the plane

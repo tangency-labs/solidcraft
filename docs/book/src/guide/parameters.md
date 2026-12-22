@@ -3,7 +3,10 @@
 Every dimension and feature input is a **model parameter** (`d1`, `d2`, …). **User parameters**
 are ones you add yourself, with a unit, an expression and an optional comment. Change them in
 **Change Parameters** (`parameters.change`). The timeline rebuilds from the first feature that
-uses them. Rest the pointer on a parameter's name to read its comment, even while the table is too
+uses them. Called from a script or an agent, the command's reply lists the features that now fail
+(`errors`) and the features whose warning the change gave, changed or ended (`warnings`, each with
+its warning now, or `null` when it ended), such as an extrude whose sketch outline comes to cross
+itself. Rest the pointer on a parameter's name to read its comment, even while the table is too
 narrow to show it.
 
 When creating or editing a sketch dimension, its value editor shows its model parameter
@@ -23,6 +26,50 @@ Add and edit user parameters through the existing **Change Parameters** command.
 **1** Apply each change as you leave its field · **2** User parameters, and **Add parameter** ·
 **3** Model parameters, grouped by the sketch or feature they belong to · **4** An expression ·
 **5** The value it works out to
+
+To reorder user parameters, drag a name onto another user parameter in the same section.
+Drop on the top half of the row to place it above, or the bottom half to place it below.
+The line shows where it will go. One **Undo** reverses the move. You can also use **Move up**
+or **Move down** in the row menu.
+
+If **Name** shows a sort arrow, click the heading until the arrow disappears to restore manual
+order. When **Select cell ranges** is on, dragging selects cells. Turn it off to drag names.
+
+## Organize user parameters with groups
+
+In **Named**, choose **New Parameter Group** and enter a group name. Use
+**Add parameter** inside a group to create and assign a parameter in one undo
+step, or use a numeric or text user parameter's row menu to assign it to a
+group or remove its assignment. A favorite appears in **Favorites** and keeps
+its assignment.
+
+Click a group heading to collapse or expand it. Right-click a custom group's
+heading to create a subgroup, move the group, rename it or delete it. Move
+child groups first. Deleting an ordinary group keeps its parameters and returns
+them to **User Parameters** or **Favorites**. Empty groups are saved with the
+design. Expressions continue to refer to parameters by name across groups.
+
+## Use a group name in expressions
+
+Choose **New Parameter Group**, enter `servo` and select **Use group name in
+expressions**. Add `width` and `clearance` inside it. Type `servo.` in a value
+box to see its contents. Use arrows and Enter or Tab to choose a name, or
+click a suggestion. Escape dismisses the list. Try
+`servo.width + 2 * servo.clearance`. A subgroup inherits this setting, so
+`servo.mounting.width` and `servo.width` can have different values.
+
+Names are case-sensitive. Use letters, digits and underscores, starting with
+a letter or underscore. Reserve unit, function and constant names, and keep
+`.x` and `.y` for sketch coordinates. A full parameter name fits in 64 UTF-8
+bytes with up to eight groups. Existing groups keep ordinary names such as
+`servo_width`. To convert a parameter, rename it to its full name in an
+existing namespace or choose that name from the row menu. Moving or renaming
+a namespace updates references in the design. Move its parameters out before
+deleting it. Update any external scripts separately.
+
+Save the design to keep the hierarchy. Parameter CSV and JSON carry the full
+names. Create the corresponding namespaces before importing into another
+design. Older versions cannot evaluate these names.
 
 ## Naming a value as you type it
 
@@ -55,6 +102,7 @@ The **Filter** box lists the parameters whose name, expression, comment or group
 you type, in any case. It also finds a name by the starts of its words, in order: `toodia`,
 `toofla` and `outdia` all find `tooth_outward_flange_diameter`. Underscores, hyphens and
 camelCase (`boltHoleDepth`) separate the words. Autocomplete offers parameters the same way.
+The bar with the filter, import and export stays at the top while the list scrolls under it.
 
 Press **Enter** in the new parameter's name, expression or comment field to add it. While the table is too narrow
 for its Unit and Comment columns, both fields sit below the new row.
@@ -146,7 +194,23 @@ preserves its physical size; an existing millimetre expression can still show `m
 an unchanged field cannot reinterpret it. Computed sizes and tolerances keep their full
 precision when written back into editable fields, independently of display precision.
 
-Parameters export to and import from CSV or JSON (`parameters.export`, `parameters.import`).
+By default, `parameters.export` writes user parameters to CSV or JSON for `parameters.import`.
+Import reads the `favorite` column or field too: `true` marks the parameter, `false` clears the mark, and a table without it leaves marks alone.
+For a report that also includes sketch dimensions, named driven dimensions and feature inputs,
+call `parameters.export` with `{"include_model": true}`. Add `"format": "json"` for JSON.
+Each row then includes its `source` (`user`, `sketch`, `driven` or `feature`), its `owner` (the
+sketch or feature name) and its `input` label where applicable. The value uses the row's unit.
+A driven dimension shows `(driven)` as its expression and gives its measured value.
+
+Use this report for inspection. For import, use the default export or keep only rows whose
+`source` is `user`. `parameters.import` ignores the `source` column and processes every row.
+A matching feature parameter name can change an existing input, and a read-only driven dimension
+can cause the entire import to fail.
+
+Without `include_model`, the reply counts the feature inputs and sketch dimensions it left out
+(`not_exported`), and when it wrote no parameter at all it says why (`note`), which the
+Parameters window shows.
+
 In a CSV, a value that a spreadsheet would run as a formula is written with a `'` before it, so the
 spreadsheet shows it as text. That is a value that starts with `=`, `+`, `-` or `@`, their full-width
 forms, a tab or a line break, after any spaces and `'`; a plain number such as `-5` is left as it is.

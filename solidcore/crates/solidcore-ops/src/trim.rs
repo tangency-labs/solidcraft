@@ -35,6 +35,7 @@
 use std::collections::{BTreeMap, HashSet};
 
 use solidcore::blend::feature_executive::{EndCap, FeatureExecutive, RebuildBrepType};
+use solidcore::blend::fillet_removal::ring::bands_left_without_area;
 use solidcore::boolean::api_brep::boolean_with_curves;
 use solidcore::boolean::operand_tolerances::matched_tolerances;
 use solidcore::curve::curve::Curve as KCurve;
@@ -831,6 +832,46 @@ pub fn remove_extending_neighbours_retrying(
         }
     }
     Ok(None)
+}
+
+/// The neighbours of record faces `faces` of `body` (indices into `order`) that removing
+/// them leaves with no area, not picked themselves, in face order: a band from a picked
+/// chamfer's rail to where its other neighbour, run on over the chamfer's place, meets the
+/// band's surface (a groove's side beside a plug joined back into a notch or a hole,
+/// [`solidcore::blend::fillet_removal::ring::bands_left_without_area`]). They go with the
+/// picked faces: no neighbour extended into the gap can close over them.
+///
+/// # Errors
+/// [`Error::Argument`] for a face past `order`; the kernel's errors.
+pub fn faces_left_without_area(body: &Body, order: &Order, faces: &[usize]) -> Result<Vec<usize>> {
+    let picked = faces
+        .iter()
+        .map(|&i| order::face(order, i))
+        .collect::<Result<Vec<_>>>()?;
+    let found: Vec<FaceId> = read_body("faces_left_without_area", body, |k, b| {
+        let mut found = Vec::new();
+        for &f in &picked {
+            let tol = solidcore::topology::face::p2::tolerance(b, f)?;
+            for band in bands_left_without_area(k, b, f, tol)? {
+                if !picked.contains(&band) && !found.contains(&band) {
+                    found.push(band);
+                }
+            }
+        }
+        Ok(found)
+    })?;
+    let mut indices = found
+        .iter()
+        .map(|f| {
+            order
+                .faces
+                .iter()
+                .position(|g| g == f)
+                .ok_or(Error::Exception)
+        })
+        .collect::<Result<Vec<_>>>()?;
+    indices.sort_unstable();
+    Ok(indices)
 }
 
 fn remove_extended_feature(

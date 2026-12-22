@@ -36,6 +36,8 @@
 //! - No executive state; no global state; no input-driven recursion; cancellation is polled
 //!   in refinement and branch loops.
 
+use std::collections::BTreeSet;
+
 use solidcore_kernel::curve::curve::p1::GlobalPointSolveOptions;
 use solidcore_kernel::curve::curve::{Curve, CurveKind};
 use solidcore_kernel::curve::ellipse::{Ellipse, EllipseOptions};
@@ -59,6 +61,8 @@ use solidcore_kernel::nurbs::b_spline_surface::p1::{BSplineSurface, SurfParamTyp
 use solidcore_kernel::nurbs::b_spline_surface::IsoCurveOptions;
 use solidcore_kernel::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use solidcore_kernel::nurbs::crv_fit::p1::ParamMethod;
+use solidcore_kernel::nurbs::math::CPoint;
+use solidcore_kernel::query::api_queries::surface_closest_point;
 use solidcore_kernel::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
 use solidcore_kernel::surface::plane::Plane;
 use solidcore_kernel::surface::surface::p2::{Surface, SurfaceKind};
@@ -66,7 +70,7 @@ use solidcore_kernel::surface::surface::p4::NoObject;
 use solidcore_kernel::topology::brep::p3::with_nurb;
 use solidcore_kernel::topology::edge;
 use solidcore_kernel::topology::edgeuse::{p1 as eu1, p2 as eu2, p3 as eu3};
-use solidcore_kernel::topology::{vertexuse, Brep, EdgeuseId, VertexId};
+use solidcore_kernel::topology::{face, loopuse, vertexuse, Brep, EdgeuseId, VertexId};
 
 use crate::offset::curve_on_surfaces::curve_on_surfaces;
 
@@ -85,7 +89,7 @@ fn failed(reason: OffsetFailure) -> SolidError {
 }
 
 /// Builds model-scaled datum tolerances from the kernel's size estimate and `tol`.
-fn datum_tolerances(k: &Kernel, tol: f64) -> datum::Tolerances {
+pub(super) fn datum_tolerances(k: &Kernel, tol: f64) -> datum::Tolerances {
     let base = datum::Tolerances::of_model(k);
     datum::Tolerances {
         linear: tol.max(EFF_ZERO),
@@ -196,8 +200,14 @@ fn proof_surface_at_displacement(
     }
     let face_sign = if sheet.source_fu_opposite { -1.0 } else { 1.0 };
     let signed_surf_d = face_sign * displacement;
-    if let Some((surf, _)) = offset_analytic_surface(k, &sheet.source_surface, signed_surf_d, tol)?
-    {
+    if let Some((surf, _)) = offset_analytic_surface(
+        k,
+        sheet.source_face,
+        &sheet.source_surface,
+        signed_surf_d,
+        displacement,
+        tol,
+    )? {
         return surface_for_incidence_proof(k, &surf);
     }
     if let Some(def) = sheet.source_surface.offset_definition() {
@@ -231,6 +241,94 @@ fn proof_surface_at_displacement(
     Ok(None)
 }
 
+/// Whether the two faces of an edge (its uses `eu_a`, `eu_b`) turn sharply across it: the
+/// kernel's tangent-sector test fails at `tangency_tol_rad`, or their normals part by more than
+/// it at any of five stations along the edge, each compared at one edge parameter. The fast
+/// reject of [`classify_edge_pair`], which proves the edges this passes tangent or not; the
+/// joined sheet offset (tangency-labs/solidcraft#32027) sends a sheet with one such edge to the
+/// construction.
+///
+/// # Errors
+///
+/// Propagates kernel cancellation, missing edge topology and binormal errors.
+pub fn edge_turns_sharply(
+    k: &Kernel,
+    brep: &mut Brep,
+    eu_a: EdgeuseId,
+    eu_b: EdgeuseId,
+    tangency_tol_rad: f64,
+) -> Result<bool> {
+    let e_id = eu1::edge(brep, eu_a)?
+        .ok_or_else(|| failed(OffsetFailure::EdgeuseHasNoEdge { edgeuse: eu_a }))?;
+    let orig_ivl = edge::interval(brep, e_id)?;
+    let tol_deg = tangency_tol_rad.abs() * 180.0 / PI;
+    if !eu2::is_tangent_sector(k, brep, eu_a, tol_deg, false, true)? {
+        return Ok(true);
+    }
+    let cos_thresh = det::cos(tangency_tol_rad.abs());
+    let binorm_opts = eu3::BinormalOptions::default();
+    for frac in [0.0, 0.25, 0.5, 0.75, 1.0] {
+        k.check_cancelled(OP)?;
+        // Evaluate BOTH edgeuses at the same edge curve parameter so they are compared at the
+        // same physical point along the shared edge.
+        let param = orig_ivl.evaluate(frac);
+        let eval_a = eu3::evaluate_binormal(k, brep, eu_a, param, false, &binorm_opts)?;
+        let eval_b = eu3::evaluate_binormal(k, brep, eu_b, param, false, &binorm_opts)?;
+        let na = eval_a.face_normal.unitize()?;
+        let nb = eval_b.face_normal.unitize()?;
+        if na.dot(nb) < cos_thresh {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether any edge between two faces of `brep` turns sharply ([`edge_turns_sharply`]), each
+/// edge's two uses paired as Stage S2 pairs them: a use in a face's outer faceuse with its
+/// radial use, taken in the other face's outer faceuse. A sheet with no such edge offsets face
+/// by face exactly; one with an edge here goes to the construction (#32027).
+///
+/// # Errors
+///
+/// Propagates kernel cancellation, missing topology and binormal errors.
+pub fn brep_turns_sharply(k: &Kernel, brep: &mut Brep, tangency_tol_rad: f64) -> Result<bool> {
+    let mut seen = BTreeSet::new();
+    for f in brep.face_list().to_vec() {
+        k.check_cancelled(OP)?;
+        let Some(fu) = face::p2::outer_faceuse(brep, f)?.or(brep.face(f)?.faceuse) else {
+            continue;
+        };
+        for lu in brep.faceuse(fu)?.loopuses.clone() {
+            if !loopuse::is_edge_loopuse(brep, lu)? {
+                continue;
+            }
+            for eu_a in eu1::loopuse_edgeuses(brep, lu)? {
+                let (Some(e), Some(eu_b)) = (eu1::edge(brep, eu_a)?, eu1::radial(brep, eu_a)?)
+                else {
+                    continue;
+                };
+                // A lamina edge has no other face; each edge between two faces once.
+                let Some(fb) = eu1::face(brep, eu_b)? else {
+                    continue;
+                };
+                if fb == f || !seen.insert(e) {
+                    continue;
+                }
+                let fu_b = face::p2::outer_faceuse(brep, fb)?.or(brep.face(fb)?.faceuse);
+                let eu_b = if eu1::faceuse(brep, eu_b)? == fu_b {
+                    eu_b
+                } else {
+                    eu1::mate(brep, eu_b)?.unwrap_or(eu_b)
+                };
+                if edge_turns_sharply(k, brep, eu_a, eu_b, tangency_tol_rad)? {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Classifies a manifold edge between `eu_a` (on `sheet_a`) and `eu_b` (on `sheet_b`).
 ///
 /// Uses `edge::interval` to map stations into the edge's real parameter range, checks
@@ -259,7 +357,6 @@ pub fn classify_edge_pair(
 
     let e_id = eu1::edge(brep, eu_a)?
         .ok_or_else(|| failed(OffsetFailure::EdgeuseHasNoEdge { edgeuse: eu_a }))?;
-    let orig_ivl = edge::interval(brep, e_id)?;
     let orig_curve = brep
         .edge(e_id)?
         .curve
@@ -267,25 +364,8 @@ pub fn classify_edge_pair(
         .ok_or_else(|| failed(OffsetFailure::EdgeHasNoCurve { edge: Some(e_id) }))?;
 
     // 1. Fast reject via solidcore's own tangent-sector test + mapped-parameter normal check.
-    let tol_deg = options.tangency_tol_rad.abs() * 180.0 / PI;
-    if !eu2::is_tangent_sector(k, brep, eu_a, tol_deg, false, true)? {
+    if edge_turns_sharply(k, brep, eu_a, eu_b, options.tangency_tol_rad)? {
         return Ok(MitreKind::Sharp);
-    }
-
-    let cos_thresh = det::cos(options.tangency_tol_rad.abs());
-    let binorm_opts = eu3::BinormalOptions::default();
-    for frac in [0.0, 0.25, 0.5, 0.75, 1.0] {
-        k.check_cancelled(OP)?;
-        // Evaluate BOTH edgeuses at the same edge curve parameter so they are compared at the
-        // same physical point along the shared edge.
-        let param = orig_ivl.evaluate(frac);
-        let eval_a = eu3::evaluate_binormal(k, brep, eu_a, param, false, &binorm_opts)?;
-        let eval_b = eu3::evaluate_binormal(k, brep, eu_b, param, false, &binorm_opts)?;
-        let na = eval_a.face_normal.unitize()?;
-        let nb = eval_b.face_normal.unitize()?;
-        if na.dot(nb) < cos_thresh {
-            return Ok(MitreKind::Sharp);
-        }
     }
 
     let equal_disp = (sheet_a.displacement - sheet_b.displacement).abs() <= tol;
@@ -427,9 +507,9 @@ fn offset_curve_for_tangency_proof(
         }
     }
 
-    if let CurveKind::Ellipse(ell) = orig_curve.kind() {
+    if let Some(ell) = curve_as_circle(k, &orig_curve)? {
         if let Some((curve, interval)) =
-            try_exact_offset_circle(k, brep, eu, ell, d_test, Some(proof_moved), tol, tol)?
+            try_exact_offset_circle(k, brep, eu, &ell, d_test, Some(proof_moved), tol, tol)?
         {
             return Ok(Some(OffsetEdgeCurve {
                 curve,
@@ -695,7 +775,11 @@ pub fn sharp_mitre_curves(
 /// within the endpoint tolerance budget, breaking ties by proximity to `expected_mid`.
 ///
 /// Returns `Ok(None)` when no candidate meets both endpoints (never falls back to a failing
-/// branch).
+/// branch). A branch on which two distinct endpoints land at one place (their feet within
+/// `tol` of each other) does not join them. That is judged in model units, as
+/// [`trim_curve_between_points`] judges a collapse. A parameter bound would scale with the
+/// branch's parametrisation: on a `[0, 1]` mitre 800 long it refused a split corner's free
+/// segment 5e-4 long (tangency-labs/solidcraft#32027).
 ///
 /// # Errors
 ///
@@ -712,12 +796,11 @@ pub fn select_curve_for_endpoints<'a>(
     let end_tol = tol * 10.0;
     for cand in candidates {
         k.check_cancelled(OP)?;
-        let (t0, _, d0) = closest_param_on_curve(k, &cand.0, cand.1, p_start, tol)?;
-        let (t1, _, d1) = closest_param_on_curve(k, &cand.0, cand.1, p_end, tol)?;
+        let (_, q0, d0) = closest_param_on_curve(k, &cand.0, cand.1, p_start, tol)?;
+        let (_, q1, d1) = closest_param_on_curve(k, &cand.0, cand.1, p_end, tol)?;
         let end_err = d0.max(d1);
-        let param_tol = EFF_ZERO_SQRT * (1.0 + cand.1.length());
-        let distinct_params = (t1 - t0).abs() > param_tol || p_start.distance(p_end) <= end_tol;
-        if end_err > end_tol || !distinct_params {
+        let distinct_feet = q0.distance(q1) > tol || p_start.distance(p_end) <= end_tol;
+        if end_err > end_tol || !distinct_feet {
             continue;
         }
         let (_, _, d_mid) = closest_param_on_curve(k, &cand.0, cand.1, expected_mid, tol)?;
@@ -855,9 +938,9 @@ pub fn offset_edge_curve(
 
     // 3. Coaxial circle / arc on a cylinder, cone, sphere, or torus:
     //    exact shifted circle/arc proved on the offset sheet.
-    if let CurveKind::Ellipse(ell) = orig_curve.kind() {
+    if let Some(ell) = curve_as_circle(k, &orig_curve)? {
         if let Some((curve, interval)) =
-            try_exact_offset_circle(k, brep, eu, ell, d, proof_surf.as_ref(), tol, cert_tol)?
+            try_exact_offset_circle(k, brep, eu, &ell, d, proof_surf.as_ref(), tol, cert_tol)?
         {
             return Ok(OffsetEdgeCurve {
                 curve,
@@ -975,7 +1058,12 @@ fn try_exact_offset_circle(
         return Ok(None);
     }
 
-    let closed = p0.distance(p1) <= geom_tol;
+    let edge_closed = if let Some(e) = eu1::edge(brep, eu)? {
+        edge::is_closed(brep, e)?
+    } else {
+        false
+    };
+    let closed = edge_closed && p0.distance(p1) <= geom_tol;
     let x_axis = v0.unitize()?;
     let mut y_axis = axis.cross(x_axis).unitize()?;
     let vq = pq - new_center;
@@ -988,7 +1076,10 @@ fn try_exact_offset_circle(
     } else {
         let v1 = p1 - new_center;
         let mut a1 = det::atan2(v1.dot(y_axis), v1.dot(x_axis));
-        if a1 <= 0.0 {
+        if a1.abs() <= 1e-12 {
+            return Ok(None);
+        }
+        if a1 < 0.0 {
             a1 += 2.0 * PI;
         }
         a1
@@ -1482,7 +1573,12 @@ fn defining_edge_plane(
     let bm = eval_binormal_along_eu(k, brep, eu, 0.5)?;
     let b1 = eval_binormal_along_eu(k, brep, eu, 1.0)?;
 
-    let v01 = b1.point - b0.point;
+    let v01 = if b0.point.distance(b1.point) <= tol {
+        let b_q = eval_binormal_along_eu(k, brep, eu, 0.25)?;
+        b_q.point - b0.point
+    } else {
+        b1.point - b0.point
+    };
     let v0m = bm.point - b0.point;
     let cand_n = v0m.cross(v01);
     let Ok(plane_n) = cand_n.unitize() else {
@@ -1719,52 +1815,75 @@ fn trim_closed_ellipse(
     Ok((curve, final_ivl))
 }
 
-/// Trims a closed `BSplineCurve` across its seam `[t_hi, u_max]` joined with `[u_min, t_lo]`
-/// and orients it from `t0` to `t1`.
+/// Trims a closed `BSplineCurve` across its seam, `[t_hi, u_max]` joined with `[u_min, t_lo]`,
+/// and orients it from `start` to `end` (each a parameter and its foot on the curve).
+///
+/// A piece is left out only where it collapses as a span does in [`trim_curve_between_points`]:
+/// within the parameter bound and its ends within `tol` of each other in model units (the arc
+/// then ends at the seam, within `tol` of the foot asked for). The parameter bound alone
+/// scales with the parametrisation: on a closed circle's NURB 10 in radius it spans more than
+/// 3 `tol` at `tol` 1e-5, so a seam-crossing arc 3 `tol` long lost both pieces and came back as
+/// the whole loop (tangency-labs/solidcraft#32958). Where both pieces collapse, the arc is the longer one
+/// while the feet are more than `tol` apart, and collapses (an error) where they are not; a
+/// requested arc is never the loop.
+///
+/// # Errors
+///
+/// [`OffsetFailure::Defect`] where the arc collapses; propagates evaluation, trim, join and
+/// reversal errors.
 fn trim_closed_bspline_across_seam(
     k: &Kernel,
     bsp: &BSplineCurve,
     ivl: Extent1d,
-    t0: f64,
-    t1: f64,
+    start: (f64, Point3),
+    end: (f64, Point3),
     tol: f64,
 ) -> Result<(Curve, Extent1d)> {
     let u_min = ivl.min();
     let u_max = ivl.max();
     let param_tol = EFF_ZERO_SQRT * (1.0 + ivl.length());
-    let (lo, hi, reverse) = if t0 <= t1 {
+    let ((t0, q0), (t1, q1)) = (start, end);
+    let (lo, hi, q_lo, q_hi, reverse) = if t0 <= t1 {
         // Crossing seam from `t0` down to `u_min` (= `u_max`) down to `t1`:
         // build `[t1, u_max] + [u_min, t0]` then reverse.
-        (t0, t1, true)
+        (t0, t1, q0, q1, true)
     } else {
         // Crossing seam from `t0` up to `u_max` (= `u_min`) up to `t1`:
         // build `[t0, u_max] + [u_min, t1]`.
-        (t1, t0, false)
+        (t1, t0, q1, q0, false)
     };
 
-    let has_upper = u_max - hi > param_tol;
-    let has_lower = lo - u_min > param_tol;
-    let mut joined = if has_upper && has_lower {
-        let mut upper = bsp.clone();
-        let mut u_ivl = Extent1d::from_min_max(hi, u_max);
-        upper.trim(k, &mut u_ivl, TrimMode::Silent)?;
-        let mut lower = bsp.clone();
-        let mut l_ivl = Extent1d::from_min_max(u_min, lo);
-        lower.trim(k, &mut l_ivl, TrimMode::Silent)?;
-        upper.join_with(k, true, &mut lower, false, Some(tol * 10.0))?;
-        upper
-    } else if has_upper {
-        let mut upper = bsp.clone();
-        let mut u_ivl = Extent1d::from_min_max(hi, u_max);
-        upper.trim(k, &mut u_ivl, TrimMode::Silent)?;
-        upper
-    } else if has_lower {
-        let mut lower = bsp.clone();
-        let mut l_ivl = Extent1d::from_min_max(u_min, lo);
-        lower.trim(k, &mut l_ivl, TrimMode::Silent)?;
-        lower
-    } else {
-        bsp.clone()
+    let piece = |from: f64, to: f64| -> Result<BSplineCurve> {
+        let mut out = bsp.clone();
+        let mut span = Extent1d::from_min_max(from, to);
+        out.trim(k, &mut span, TrimMode::Silent)?;
+        Ok(out)
+    };
+    let upper_len = q_hi.distance(bsp.evaluate_point(u_max)?);
+    let lower_len = bsp.evaluate_point(u_min)?.distance(q_lo);
+    let upper_collapses = u_max - hi <= param_tol && upper_len <= tol;
+    let lower_collapses = lo - u_min <= param_tol && lower_len <= tol;
+    let mut joined = match (upper_collapses, lower_collapses) {
+        (false, false) => {
+            let mut upper = piece(hi, u_max)?;
+            let mut lower = piece(u_min, lo)?;
+            upper.join_with(k, true, &mut lower, false, Some(tol * 10.0))?;
+            upper
+        }
+        (false, true) => piece(hi, u_max)?,
+        (true, false) => piece(u_min, lo)?,
+        (true, true) => {
+            if q0.distance(q1) <= tol {
+                return Err(failed(OffsetFailure::Defect {
+                    why: "trim_curve_between_points collapsed a seam-crossing arc to a point",
+                }));
+            }
+            if upper_len >= lower_len {
+                piece(hi, u_max)?
+            } else {
+                piece(u_min, lo)?
+            }
+        }
     };
 
     let j_ivl = joined.natural_interval();
@@ -1852,10 +1971,21 @@ fn reanchor_closed_curve(
 /// so arcs longer than 180° keep their source traversal, and full-loop requests re-anchor the
 /// seam when `p_start` does not sit on the existing seam.
 ///
+/// A full loop is asked for by one point: `p_start` and `p_end` within `tol` of each other.
+/// Two distinct points (further apart) get the arc between them however near they are, even
+/// on a closed curve whose seam joins within `10 tol`: a lamina corner's free segment between
+/// two crossings 2 to 10 `tol` apart on a closed mitre is that short arc, not the loop
+/// (tangency-labs/solidcraft#32958). A span collapses only where its ends' feet
+/// are within `tol` of each other in model units, as for a line; the parameter bound alone
+/// would scale with the parametrisation (on a closed circle's NURB 10 in radius it refused a
+/// span 3 `tol` long at `tol` 1e-5). Each piece of a seam-crossing arc on a closed B-spline is
+/// judged the same way, so that arc is never returned as the loop either.
+///
 /// # Errors
 ///
 /// Propagates [`closest_param_on_curve`], `Curve::trim`, and reversal errors (never silently
-/// returns an untrimmed curve on error).
+/// returns an untrimmed curve on error); [`OffsetFailure::Defect`] for a span that collapses,
+/// or a seam-crossing arc that collapses.
 pub fn trim_curve_between_points(
     k: &Kernel,
     curve: &Curve,
@@ -1867,10 +1997,11 @@ pub fn trim_curve_between_points(
 ) -> Result<(Curve, Extent1d)> {
     // Exact straight segment projected onto the source line (never off the source branch).
     if matches!(curve.kind(), CurveKind::Line(_)) {
-        let (t0, q0, _) = closest_param_on_curve(k, curve, ivl, p_start, tol)?;
-        let (t1, q1, _) = closest_param_on_curve(k, curve, ivl, p_end, tol)?;
-        let param_tol = EFF_ZERO_SQRT * (1.0 + ivl.length());
-        if (t1 - t0).abs() <= param_tol || q0.distance(q1) <= tol {
+        // Collapse is judged in model units: a parameter bound would scale with the line's
+        // length (a `[0, 1]` line 80 long would reject a span of 1.6e-4, far above `tol`).
+        let (_, q0, _) = closest_param_on_curve(k, curve, ivl, p_start, tol)?;
+        let (_, q1, _) = closest_param_on_curve(k, curve, ivl, p_end, tol)?;
+        if q0.distance(q1) <= tol {
             return Err(failed(OffsetFailure::Defect {
                 why: "trim_curve_between_points collapsed a line onto a zero-length span",
             }));
@@ -1885,9 +2016,10 @@ pub fn trim_curve_between_points(
     let seam_tol = tol * 10.0;
     let is_closed = c0.distance(c1) <= seam_tol;
 
-    // Closed curve whose start and end coincide at the same seam vertex: return unchanged when
-    // already anchored at `p_start`, or re-anchor the loop at `p_start`.
-    if is_closed && p_start.distance(p_end) <= seam_tol {
+    // Closed curve asked for whole (one point for both ends): return unchanged when already
+    // anchored at `p_start`, or re-anchor the loop at `p_start`. Two points further apart than
+    // `tol` are distinct and get the arc between them.
+    if is_closed && p_start.distance(p_end) <= tol {
         if p_start.distance(c0) <= seam_tol {
             return Ok((curve.clone(), ivl));
         }
@@ -1895,8 +2027,8 @@ pub fn trim_curve_between_points(
         return reanchor_closed_curve(k, curve, ivl, t0, tol);
     }
 
-    let (t0, _, _) = closest_param_on_curve(k, curve, ivl, p_start, tol)?;
-    let (t1, _, _) = closest_param_on_curve(k, curve, ivl, p_end, tol)?;
+    let (t0, q0, _) = closest_param_on_curve(k, curve, ivl, p_start, tol)?;
+    let (t1, q1, _) = closest_param_on_curve(k, curve, ivl, p_end, tol)?;
 
     if is_closed {
         if let CurveKind::Ellipse(ell) = curve.kind() {
@@ -1926,13 +2058,13 @@ pub fn trim_curve_between_points(
         };
         if take_wrap {
             if let CurveKind::BSpline(bsp) = curve.kind() {
-                return trim_closed_bspline_across_seam(k, bsp, ivl, t0, t1, tol);
+                return trim_closed_bspline_across_seam(k, bsp, ivl, (t0, q0), (t1, q1), tol);
             }
         }
     }
 
     let param_tol = EFF_ZERO_SQRT * (1.0 + ivl.length());
-    if (t1 - t0).abs() <= param_tol {
+    if (t1 - t0).abs() <= param_tol && q0.distance(q1) <= tol {
         return Err(failed(OffsetFailure::Defect {
             why: "trim_curve_between_points collapsed to a zero-length parameter interval",
         }));
@@ -1953,7 +2085,11 @@ pub fn trim_curve_between_points(
 /// Converts a trimmed `Curve` into its exact `BSplineCurve` form suitable as a rail of a
 /// ruled step wall — preserving exact lines and exact rational NURB forms for conics
 /// (`Ellipse`, `Hyperbola`, `Parabola`) over `ivl` without sampling chord polylines.
-fn curve_to_bspline_rail(k: &Kernel, curve: &Curve, ivl: Extent1d) -> Result<BSplineCurve> {
+pub(crate) fn curve_to_bspline_rail(
+    k: &Kernel,
+    curve: &Curve,
+    ivl: Extent1d,
+) -> Result<BSplineCurve> {
     if matches!(curve.kind(), CurveKind::Line(_)) {
         let p0 = curve.evaluate_point(k, ivl.min())?;
         let p1 = curve.evaluate_point(k, ivl.max())?;
@@ -1995,6 +2131,29 @@ fn curve_to_bspline_rail(k: &Kernel, curve: &Curve, ivl: Extent1d) -> Result<BSp
     }
 }
 
+/// The defect of a step wall one of whose rails has collapsed to a point beside an open one
+/// (its ends and its quarter points all within the seam test of its start).
+pub const STEP_WALL_RAIL_COLLAPSED: &str =
+    "a step-wall rail collapsed to a point beside an open one";
+
+/// Whether `rail` over `ivl`, starting at `start`, stays within `within` of its start at its
+/// quarter points and end: a rail of no length, where a closed rail goes round and comes back.
+fn rail_collapsed(
+    k: &Kernel,
+    rail: &Curve,
+    ivl: Extent1d,
+    start: Point3,
+    within: f64,
+) -> Result<bool> {
+    for step in 1..=4 {
+        let t = ivl.min() + 0.25 * f64::from(step) * ivl.length();
+        if rail.evaluate_point(k, t)?.distance(start) > within {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// Unified ruled step-wall surface between `rail_from` and `rail_to`, used identically for
 /// tangent open-face steps (D1/D2) and thicken lamina edges (§1.2, §4).
 ///
@@ -2002,7 +2161,8 @@ fn curve_to_bspline_rail(k: &Kernel, curve: &Curve, ivl: Extent1d) -> Result<BSp
 /// into chords), aligns closed-rail seams before ruling so rotated circle frames never twist
 /// or collapse, and only adopts an analytic recognition (`Plane`/`Cone`) when
 /// [`curve_on_surfaces`] proves both boundary rails lie on the analytic replacement within
-/// `tol`.
+/// `tol`, or the plane its rails' control net lies in ([`plane_of_ruled_net`]) with the bound
+/// on the net's distance from it, which the wall records ([`StepWallSurface::tolerance`]).
 ///
 /// # Errors
 ///
@@ -2014,7 +2174,7 @@ pub fn build_step_wall_surface(
     rail_to: &Curve,
     ivl_to: Extent1d,
     tol: f64,
-) -> Result<Surface> {
+) -> Result<StepWallSurface> {
     // Align closed-rail seams before converting to NURBS so two coaxial circles with rotated
     // basis frames pair corresponding azimuths instead of twisting or collapsing the wall.
     let seam_tol = tol * 10.0;
@@ -2025,9 +2185,20 @@ pub fn build_step_wall_surface(
     let from_closed = from_p0.distance(from_p1) <= seam_tol;
     let to_closed = to_p0.distance(to_p1) <= seam_tol;
     if from_closed != to_closed {
-        return Err(failed(OffsetFailure::Defect {
-            why: "step-wall rails must either both be closed or both be open",
-        }));
+        // A rail whose ends meet only because it is shorter than `seam_tol` is not closed: it
+        // has collapsed (a free edge's offset on a face closing to nothing at its mitres), and
+        // is said so, not as a closed rail beside an open one.
+        let (rail, ivl, start) = if from_closed {
+            (rail_from, ivl_from, from_p0)
+        } else {
+            (rail_to, ivl_to, to_p0)
+        };
+        let why = if rail_collapsed(k, rail, ivl, start, seam_tol)? {
+            STEP_WALL_RAIL_COLLAPSED
+        } else {
+            "step-wall rails must either both be closed or both be open"
+        };
+        return Err(failed(OffsetFailure::Defect { why }));
     }
     let (aligned_to, aligned_ivl_to) = if from_closed {
         let (t2_start, p2_start, _) = closest_param_on_curve(k, rail_to, ivl_to, from_p0, tol)?;
@@ -2060,6 +2231,67 @@ pub fn build_step_wall_surface(
         r2.reverse_parameterization(&i2)?;
     }
 
+    let (surface, net_bound) = ruled_with_proved_analytic(k, r1, r2, None, true, tol)?;
+    let tolerance = match (net_bound, surface.kind()) {
+        (Some(bound), _) => bound,
+        (None, SurfaceKind::Plane(_) | SurfaceKind::Cone(_)) => 0.0,
+        (None, _) => tol,
+    };
+    Ok(StepWallSurface { surface, tolerance })
+}
+
+/// A step wall's surface ([`build_step_wall_surface`]) and the tolerance its sheet records.
+#[derive(Debug, Clone)]
+pub struct StepWallSurface {
+    /// The ruled surface between the rails, or the analytic surface or plane adopted for it.
+    pub surface: Surface,
+    /// How far the wall may lie from `surface`: `tol` for the ruled surface, 0 for a `Plane`
+    /// or `Cone` the recogniser gave and the incidence proof confirmed, and for the plane of
+    /// the rails' net the proved bound on the net's distance from it (at most `tol`).
+    pub tolerance: f64,
+}
+
+/// The ruled surface between the rails `r1` and `r2` (`u` linear), adopting an analytic
+/// `Plane` or `Cone` only where [`curve_on_surfaces`] proves both rails and the mid ruling lie
+/// on it within `tol` (a `Cone` only where `cone`): the one ruling for step walls and lamina
+/// corner steps alike. Where
+/// `r2` is collapsed onto `apex` (a corner step's cone), the apex's distance from the
+/// surface stands for `r2`'s proof, which a curve of one point cannot give.
+///
+/// Returns the surface and, where it is the plane of the rails' net ([`plane_of_ruled_net`]),
+/// the proved bound on the net's distance from it, which the caller records.
+///
+/// # Errors
+///
+/// Propagates ruled-surface, iso-curve, analytic recognition (other than its refusal) or
+/// incidence-proof errors.
+fn ruled_with_proved_analytic(
+    k: &Kernel,
+    r1: BSplineCurve,
+    r2: BSplineCurve,
+    apex: Option<Point3>,
+    cone: bool,
+    tol: f64,
+) -> Result<(Surface, Option<f64>)> {
+    // Where the recogniser proves no plane, the plane the rails' nets lie in (a step wall's
+    // trapezoid, a triangle to an apex), within `tol` with its bound. Only nets of positive
+    // weights (whose curves lie in their hulls) are read.
+    let net = match (rail_net_points(&r1)?, rail_net_points(&r2)?) {
+        (Some(mut a), Some(b)) => {
+            a.extend(b);
+            Some(a)
+        }
+        _ => None,
+    };
+    let flat = |surf: Surface| -> Result<(Surface, Option<f64>)> {
+        Ok(match net.as_deref() {
+            Some(points) => match plane_of_ruled_net(points, tol)? {
+                Some((plane, bound)) => (plane, Some(bound)),
+                None => (surf, None),
+            },
+            None => (surf, None),
+        })
+    };
     let ruled = BSplineSurface::create_ruled_surface(&r1, &r2, SurfParamType::U)?;
     let mid_u = ruled.natural_uv_domain().u_interval().mid();
     let mid_iso = ruled.create_iso_parametric_curve(
@@ -2079,10 +2311,8 @@ pub fn build_step_wall_surface(
     // degree <= 2 implicit surfaces, proving u ∈ {0, 0.5, 1} encloses the whole ruled surface.
     match surf.copy_and_add_analytics(k) {
         Ok(analytic)
-            if matches!(
-                analytic.kind(),
-                SurfaceKind::Plane(_) | SurfaceKind::Cone(_)
-            ) =>
+            if matches!(analytic.kind(), SurfaceKind::Plane(_))
+                || (cone && matches!(analytic.kind(), SurfaceKind::Cone(_))) =>
         {
             let check_surf = match analytic.kind() {
                 SurfaceKind::Cone(_) => {
@@ -2092,35 +2322,294 @@ pub fn build_step_wall_surface(
             };
             let proved = match check_surf.as_ref() {
                 Some(cs) => {
+                    // A proof that cannot be made (a corner step's rail collapsed to its apex,
+                    // a degenerate curve) leaves the exact ruled surface: only cancellation
+                    // stops here.
+                    let on = |c: &Curve| -> Result<bool> {
+                        match curve_on_surfaces(k, c, c.natural_interval(), [cs, cs], tol) {
+                            Err(e) if !e.is_cancelled() => Ok(false),
+                            other => other,
+                        }
+                    };
                     let c1 = Curve::from(r1);
-                    let c2 = Curve::from(r2);
-                    curve_on_surfaces(k, &c1, c1.natural_interval(), [cs, cs], tol)?
-                        && curve_on_surfaces(k, &c2, c2.natural_interval(), [cs, cs], tol)?
-                        && curve_on_surfaces(
-                            k,
-                            &mid_curve,
-                            mid_curve.natural_interval(),
-                            [cs, cs],
-                            tol,
-                        )?
+                    let second = match apex {
+                        Some(apex) => match surface_closest_point(k, cs, apex) {
+                            Ok(cp) => cp.closest.distance <= tol,
+                            Err(e) if e.is_cancelled() => return Err(e),
+                            Err(_) => false,
+                        },
+                        None => on(&Curve::from(r2))?,
+                    };
+                    on(&c1)? && second && on(&mid_curve)?
                 }
                 None => false,
             };
             if proved {
-                Ok(analytic)
+                Ok((analytic, None))
             } else {
-                Ok(surf)
+                flat(surf)
             }
         }
         Err(e) if e.is_cancelled() => Err(e),
-        Ok(_) | Err(_) => Ok(surf),
+        Ok(_) | Err(_) => flat(surf),
+    }
+}
+
+/// The Euclidean control points of `rail`, each with a bound on its distance from the true
+/// point, or `None` where a weight of a rational rail is not finite and positive (its curve
+/// then need not lie in the points' hull). A polynomial rail's points are its stored ones
+/// (bound 0). A rational rail's are the quotients of its homogeneous points by their weights,
+/// each coordinate rounded to within `ε / 2` of its value relative, so a point lies within
+/// about `ε / 2` times its length of the true one. Its bound is `ε` times the sum of its
+/// coordinates' magnitudes, at least twice that, which also holds the bound's own rounding.
+///
+/// # Errors
+///
+/// Propagates the rail's NURB access errors.
+fn rail_net_points(rail: &BSplineCurve) -> Result<Option<Vec<(Point3, f64)>>> {
+    let rational = rail.is_rational()?;
+    let mut out = Vec::new();
+    for c in rail.nurb_ref()?.cpts() {
+        if rational {
+            if !(c.w.is_finite() && c.w > 0.0) {
+                return Ok(None);
+            }
+            let p = Point3::new(c.x / c.w, c.y / c.w, c.z / c.w);
+            let rounding = f64::EPSILON * (p.x.abs() + p.y.abs() + p.z.abs());
+            out.push((p, rounding));
+        } else {
+            out.push((Point3::new(c.x, c.y, c.z), 0.0));
+        }
+    }
+    Ok(Some(out))
+}
+
+/// The plane through the control points `net` of a ruled surface's two rails (weights
+/// positive), with the bound on their distance from it, when that bound is within `tol`; else
+/// `None` (also for a net with no two directions). Each point comes with the bound on its own
+/// rounding ([`rail_net_points`]: a rational rail's points are divided by their weights). The
+/// bound is the largest distance measured in the net's own frame plus that point's rounding
+/// and the frame's (`64 ε` times the net's extent from its first point), so it encloses the
+/// true distance even where the measured one is 0, and a net too long or too far out for that
+/// rounding to stay within `tol` gets no plane. A ruled surface of positive
+/// weights lies in the convex hull of its control points, so it lies within the bound of the
+/// plane, which the caller records as the face's tolerance. The plane is made from the points
+/// rather than recognised from the net, whose recogniser needs square corners (a trapezoid or a
+/// rail collapsed onto an apex has none) and which the kernel's face caches would otherwise
+/// subdivide. Its frame is the first point, the direction to the point furthest from it and the
+/// square direction towards the point furthest off that line; its domain is the points' box in
+/// that frame widened by `tol`, so it covers every trim; it carries its NURB (the bilinear net
+/// over the domain).
+///
+/// # Errors
+///
+/// Propagates the plane's NURB construction errors.
+fn plane_of_ruled_net(net: &[(Point3, f64)], tol: f64) -> Result<Option<(Surface, f64)>> {
+    let Some(&(origin, _)) = net.first() else {
+        return Ok(None);
+    };
+    let far = net
+        .iter()
+        .map(|&(p, _)| p)
+        .max_by(|a, b| a.distance(origin).total_cmp(&b.distance(origin)));
+    let Some(far) = far else {
+        return Ok(None);
+    };
+    let len = far.distance(origin);
+    if !len.is_finite() || len <= tol {
+        return Ok(None);
+    }
+    let x = (far - origin) * (1.0 / len);
+    let off = |p: Point3| {
+        let d = p - origin;
+        d - x * d.dot(x)
+    };
+    let side = net
+        .iter()
+        .map(|&(p, _)| off(p))
+        .max_by(|a, b| a.length().total_cmp(&b.length()));
+    let Some(side) = side else {
+        return Ok(None);
+    };
+    let h = side.length();
+    if !h.is_finite() || h <= tol {
+        return Ok(None);
+    }
+    let y = side * (1.0 / h);
+    let n = x.cross(y);
+    let rounding = 64.0 * f64::EPSILON * len;
+    let mut bound = rounding;
+    let (mut u0, mut v0, mut u1, mut v1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+    for &(p, point_rounding) in net {
+        let d = p - origin;
+        let off_plane = d.dot(n).abs() + rounding + point_rounding;
+        if !off_plane.is_finite() || off_plane > tol {
+            return Ok(None);
+        }
+        bound = bound.max(off_plane);
+        let (u, v) = (d.dot(x), d.dot(y));
+        (u0, v0, u1, v1) = (u0.min(u), v0.min(v), u1.max(u), v1.max(v));
+    }
+    let domain = Extent2d::from_bounds(u0 - tol, v0 - tol, u1 + tol, v1 + tol);
+    let mut plane = Plane::new(origin, x, y, Vec2::new(1.0, 1.0), &domain);
+    plane.make_nurb()?;
+    Ok(Some((Surface::from(plane), bound)))
+}
+
+/// One side of a lamina corner step (#32027): the free mitre segment between the two walls'
+/// corners on that side, or the single corner both walls end at.
+#[derive(Debug, Clone)]
+pub enum CornerStepRail {
+    /// The free mitre segment, parameterized from the first wall's corner to the second's.
+    Segment {
+        /// The segment's curve.
+        curve: Box<Curve>,
+        /// The segment's interval on `curve`.
+        interval: Extent1d,
+    },
+    /// The corner both walls end at.
+    Apex(Point3),
+}
+
+/// The surface of a lamina corner step (#32027): the ruled surface between its two sides (to
+/// the apex where one side is a single corner), adopting a `Plane` by the same proof as a step
+/// wall ([`build_step_wall_surface`]), or the plane its net lies in
+/// ([`plane_of_ruled_net`]; a straight segment and an apex always do). A plane proved on the boundary rulings holds along each
+/// ruling within the proof's `tol` (the distance is affine along a line), which the step
+/// records as its tolerance; a proved cone would not be enclosed that way, so none is adopted.
+///
+/// The two sides run the same way (first wall's corner to second's), so each ruling joins
+/// one wall's two corners and the surface's boundary rulings are the walls' end rulings.
+///
+/// # Errors
+///
+/// [`OffsetFailure::Defect`] when both sides are single corners (no step) or a segment's
+/// rail has no exact NURB form; propagates ruled-surface or incidence-proof errors.
+pub fn build_corner_step_surface(
+    k: &Kernel,
+    side_one: &CornerStepRail,
+    side_two: &CornerStepRail,
+    tol: f64,
+) -> Result<Surface> {
+    let (r1, r2) = match (side_one, side_two) {
+        (
+            CornerStepRail::Segment { curve, interval },
+            CornerStepRail::Segment {
+                curve: other,
+                interval: other_ivl,
+            },
+        ) => (
+            curve_to_bspline_rail(k, curve, *interval)?,
+            curve_to_bspline_rail(k, other, *other_ivl)?,
+        ),
+        (CornerStepRail::Segment { curve, interval }, CornerStepRail::Apex(apex))
+        | (CornerStepRail::Apex(apex), CornerStepRail::Segment { curve, interval }) => {
+            let rail = curve_to_bspline_rail(k, curve, *interval)?;
+            let collapsed = collapsed_rail(&rail, *apex)?;
+            return Ok(ruled_with_proved_analytic(k, rail, collapsed, Some(*apex), false, tol)?.0);
+        }
+        (CornerStepRail::Apex(_), CornerStepRail::Apex(_)) => {
+            return Err(failed(OffsetFailure::Defect {
+                why: "a lamina corner step needs a free mitre segment on one side",
+            }));
+        }
+    };
+    Ok(ruled_with_proved_analytic(k, r1, r2, None, false, tol)?.0)
+}
+
+/// `rail` collapsed onto `apex`: the same degree, knots and weights, every control point at
+/// `apex`, so the ruled surface to it is the exact cone over `rail` with that apex.
+pub(crate) fn collapsed_rail(rail: &BSplineCurve, apex: Point3) -> Result<BSplineCurve> {
+    let rational = rail.is_rational()?;
+    let nurb = rail.nurb_ref()?;
+    let pw: Vec<CPoint> = nurb
+        .cpts()
+        .iter()
+        .map(|c| {
+            if rational {
+                CPoint::new(apex.x * c.w, apex.y * c.w, apex.z * c.w, c.w)
+            } else {
+                CPoint::new(apex.x, apex.y, apex.z, c.w)
+            }
+        })
+        .collect();
+    BSplineCurve::from_data(3, nurb.n(), nurb.m(), nurb.degree(), &pw, nurb.knots())
+}
+
+/// Evaluates a displaced point at normalized parameter fraction `frac_along_a` along `eu_a`
+/// (respecting edgeuse orientation; `AcrossSpine` edges evaluate `eu_b` in the opposite
+/// direction along its edge) and returns the offset midpoint or preferred regular sheet side.
+///
+/// # Errors
+///
+/// Propagates missing edge/interval or binormal evaluation errors.
+#[allow(clippy::too_many_arguments)]
+pub fn expected_edge_point(
+    k: &Kernel,
+    brep: &mut Brep,
+    eu_a: EdgeuseId,
+    d_a: f64,
+    eu_b: EdgeuseId,
+    d_b: f64,
+    frac_along_a: f64,
+    prefer_a_only: bool,
+    prefer_b_only: bool,
+) -> Result<Point3> {
+    let ea_id = eu1::edge(brep, eu_a)?
+        .ok_or_else(|| failed(OffsetFailure::EdgeuseHasNoEdge { edgeuse: eu_a }))?;
+    let eb_id = eu1::edge(brep, eu_b)?
+        .ok_or_else(|| failed(OffsetFailure::EdgeuseHasNoEdge { edgeuse: eu_b }))?;
+    let fa = if eu1::orientation(brep, eu_a)? == OrientType::Opposite {
+        1.0 - frac_along_a
+    } else {
+        frac_along_a
+    };
+    let fb = if ea_id == eb_id {
+        fa
+    } else {
+        let frac_b_dir = 1.0 - frac_along_a;
+        if eu1::orientation(brep, eu_b)? == OrientType::Opposite {
+            1.0 - frac_b_dir
+        } else {
+            frac_b_dir
+        }
+    };
+    let param_a = edge::interval(brep, ea_id)?.evaluate(fa);
+    let param_b = edge::interval(brep, eb_id)?.evaluate(fb);
+    let binorm_opts = eu3::BinormalOptions::default();
+    let ea = eu3::evaluate_binormal(k, brep, eu_a, param_a, false, &binorm_opts)?;
+    let eb = eu3::evaluate_binormal(k, brep, eu_b, param_b, false, &binorm_opts)?;
+    let na = ea.face_normal.unitize()?;
+    let nb = eb.face_normal.unitize()?;
+    let pa = ea.point + na * d_a;
+    let pb = eb.point + nb * d_b;
+    if prefer_a_only {
+        return Ok(pa);
+    }
+    if prefer_b_only {
+        return Ok(pb);
+    }
+    Ok(Point3::new(
+        0.5 * (pa.x + pb.x),
+        0.5 * (pa.y + pb.y),
+        0.5 * (pa.z + pb.z),
+    ))
+}
+
+/// Returns `Some(circle)` when `curve` is either a circular [`CurveKind::Ellipse`] or a
+/// rational circular [`CurveKind::BSpline`] recognized via [`Ellipse::is_nurb_curve_circle`].
+fn curve_as_circle(k: &Kernel, curve: &Curve) -> Result<Option<Ellipse>> {
+    match curve.kind() {
+        CurveKind::Ellipse(ell) if ell.is_circle_class() => Ok(Some(ell.clone())),
+        CurveKind::BSpline(_) => Ellipse::is_nurb_curve_circle(k, curve, None),
+        _ => Ok(None),
     }
 }
 
 /// Evaluates the midpoint of a shared edge displaced by the mean of `d_a` and `d_b` along
 /// its two face normals (used as the anchor to select the right SSI branch and periodic arc).
 ///
-/// Evaluates both edgeuses at the same mapped edge midpoint parameter
+/// Evaluates each edgeuse at its own edge's midpoint parameter
 /// `edge::interval(brep, edge).evaluate(0.5)`.
 ///
 /// # Errors
@@ -2134,21 +2623,53 @@ pub fn expected_edge_midpoint(
     eu_b: EdgeuseId,
     d_b: f64,
 ) -> Result<Point3> {
-    let e_id = eu1::edge(brep, eu_a)?
+    expected_edge_point(k, brep, eu_a, d_a, eu_b, d_b, 0.5, false, false)
+}
+
+/// Intersects the two displaced tangent planes `(p_a + d_a n_a, n_a)` and
+/// `(p_b + d_b n_b, n_b)` evaluated at each edgeuse's own edge midpoint, returning
+/// `Some((origin, unit_dir))` when the two tangent planes intersect cleanly.
+///
+/// # Errors
+///
+/// Propagates missing edge/interval, binormal evaluation, or plane intersection errors.
+pub fn sharp_edge_tangent_line(
+    k: &Kernel,
+    brep: &mut Brep,
+    eu_a: EdgeuseId,
+    d_a: f64,
+    eu_b: EdgeuseId,
+    d_b: f64,
+    tol: f64,
+) -> Result<Option<(Point3, Vec3)>> {
+    let ea_id = eu1::edge(brep, eu_a)?
         .ok_or_else(|| failed(OffsetFailure::EdgeuseHasNoEdge { edgeuse: eu_a }))?;
-    let mid_param = edge::interval(brep, e_id)?.evaluate(0.5);
+    let eb_id = eu1::edge(brep, eu_b)?
+        .ok_or_else(|| failed(OffsetFailure::EdgeuseHasNoEdge { edgeuse: eu_b }))?;
+    let param_a = edge::interval(brep, ea_id)?.evaluate(0.5);
+    let param_b = edge::interval(brep, eb_id)?.evaluate(0.5);
     let binorm_opts = eu3::BinormalOptions::default();
-    let ea = eu3::evaluate_binormal(k, brep, eu_a, mid_param, false, &binorm_opts)?;
-    let eb = eu3::evaluate_binormal(k, brep, eu_b, mid_param, false, &binorm_opts)?;
+    let ea = eu3::evaluate_binormal(k, brep, eu_a, param_a, false, &binorm_opts)?;
+    let eb = eu3::evaluate_binormal(k, brep, eu_b, param_b, false, &binorm_opts)?;
     let na = ea.face_normal.unitize()?;
     let nb = eb.face_normal.unitize()?;
     let pa = ea.point + na * d_a;
     let pb = eb.point + nb * d_b;
-    Ok(Point3::new(
-        0.5 * (pa.x + pb.x),
-        0.5 * (pa.y + pb.y),
-        0.5 * (pa.z + pb.z),
-    ))
+    let dtol = datum_tolerances(k, tol);
+    let plane_a = datum::Plane::from_normal(pa, na)?;
+    let plane_b = datum::Plane::from_normal(pb, nb)?;
+    match datum::planes_meet(&plane_a, &plane_b, &dtol) {
+        Ok(line) => Ok(Some((line.origin, line.direction))),
+        Err(ref e)
+            if matches!(
+                e.failure().map(|f| &f.reason),
+                Some(Reason::Datum(DatumFailure::ParallelPlanes))
+            ) =>
+        {
+            Ok(None)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// Returns `true` when `eu` is a lamina (free boundary) edgeuse with no distinct radial face.
@@ -2180,4 +2701,51 @@ pub fn edgeuse_vertices(brep: &Brep, eu: EdgeuseId) -> Result<(VertexId, VertexI
     let vu1 = eu1::vertexuse(brep, mate)?.ok_or_else(missing_v)?;
     let v1 = vertexuse::vertex(brep, vu1)?.ok_or_else(missing_v)?;
     Ok((v0, v1))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A closed square, 10 a side, as a degree-1 B-spline over `[0, 1]` with a span per side
+    /// (40 units of curve per unit of parameter), its seam at the corner `(0, 0)`. The points
+    /// at parameters `5e-7` and `1 - 5e-7` are `(2e-5, 0)` and `(0, 2e-5)`: `2.8e-5` apart,
+    /// more than `tol = 1e-5`, so distinct. The arc between them across the seam is the
+    /// shorter (`1e-6` of parameter against `1 - 1e-6`), two pieces each `2e-5` long and each
+    /// `5e-7` of parameter, under the cutoff `1e-6 (1 + 1) = 2e-6`. So the trim is that arc:
+    /// it starts at `(2e-5, 0)`, ends at `(0, 2e-5)` and its middle is the seam corner, never
+    /// the whole loop (whose middle is the far corner `(10, 10)`).
+    #[test]
+    fn a_short_arc_across_a_closed_splines_seam_is_not_the_whole_loop() {
+        let k = Kernel::default();
+        let corner = |x: f64, y: f64| CPoint::new(x, y, 0.0, 1.0);
+        let pw = [
+            corner(0.0, 0.0),
+            corner(10.0, 0.0),
+            corner(10.0, 10.0),
+            corner(0.0, 10.0),
+            corner(0.0, 0.0),
+        ];
+        let knots = [0.0, 0.0, 0.25, 0.5, 0.75, 1.0, 1.0];
+        let square = Curve::from(BSplineCurve::from_data(3, 4, 6, 1, &pw, &knots).unwrap());
+        let ivl = square.natural_interval();
+        let tol = 1e-5;
+        let p_start = Point3::new(2e-5, 0.0, 0.0);
+        let p_end = Point3::new(0.0, 2e-5, 0.0);
+        let (arc, arc_ivl) =
+            trim_curve_between_points(&k, &square, ivl, p_start, p_end, None, tol).unwrap();
+        let start = arc.evaluate_point(&k, arc_ivl.min()).unwrap();
+        let end = arc.evaluate_point(&k, arc_ivl.max()).unwrap();
+        assert!(start.distance(p_start) <= tol, "start {start:?}");
+        assert!(end.distance(p_end) <= tol, "end {end:?}");
+        // every point of the arc lies within its two ends' `2e-5` of the seam corner
+        for i in 0..=8 {
+            let t = arc_ivl.min() + arc_ivl.length() * f64::from(i) / 8.0;
+            let p = arc.evaluate_point(&k, t).unwrap();
+            assert!(
+                p.distance(Point3::new(0.0, 0.0, 0.0)) <= 2e-5 + tol,
+                "at {t}: {p:?}"
+            );
+        }
+    }
 }

@@ -1,1 +1,0 @@
-offset: Move Face and Offset Face put a round back through the fillet session, so one on a leaning upright edge that is larger than the floor rounds at its corner is built in two passes there too (#30937)

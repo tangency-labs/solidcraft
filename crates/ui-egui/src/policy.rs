@@ -6,7 +6,7 @@
 //! On Linux and FreeBSD they are the JSON file [`SYSTEM_FILE`]. A value there is mandatory: it
 //! replaces the person's own preference and the control shows as set by the organization. The
 //! same value names under `Recommended` are defaults the person may change; they are read here
-//! and not applied yet.
+//! and applied only until the person chooses a value.
 //!
 //! The machine's value wins over the user's (`HKEY_LOCAL_MACHINE` over `HKEY_CURRENT_USER`, the
 //! computer's managed preferences over the user's), value by value. A value of the wrong type or
@@ -143,6 +143,53 @@ pub const LOCKS: &[Lock] = &[
     Lock { policy: THEME_FILE, pref: "theme_follow", kind: Kind::ThemeFile },
 ];
 
+/// Security and sender controls are mandatory only.
+fn recommendable(pref: &str) -> bool {
+    !matches!(
+        pref,
+        "agent_control" | "agent_chat_turn_limit" | "ai_features" | "ai_permissions" | "ai_toolbar_button" | "connect_ai_apps" | "check_updates"
+    )
+}
+
+/// Remember explicit keys on load. Missing keys remain defaults, including after a restart.
+pub fn load_choices(app: &mut SolveApp, saved: &serde_json::Value) {
+    app.policy.untouched.clear();
+    app.policy.chosen.clear();
+    for lock in LOCKS.iter().filter(|lock| recommendable(lock.pref)) {
+        if saved.get("preferences").and_then(|p| p.get(lock.pref)).is_some() {
+            app.policy.chosen.insert(lock.pref);
+        }
+    }
+}
+
+fn apply_recommended(app: &mut SolveApp) {
+    let defaults = crate::prefs::Prefs::default();
+    for lock in LOCKS.iter().filter(|lock| recommendable(lock.pref)) {
+        let pref = lock.pref;
+        if !app.policy.recommended.settings.contains_key(pref) && !app.policy.untouched.contains_key(pref) {
+            continue;
+        }
+        if app.policy.chosen.contains(pref) || app.policy.own.contains_key(pref) {
+            continue;
+        }
+        let Some(current) = get(&app.preferences, pref) else { continue };
+        let baseline = app.policy.untouched.get(pref).cloned().or_else(|| get(&defaults, pref));
+        // A changed live value is the person's choice, even if it equals the built-in default.
+        if baseline.as_ref() != Some(&current) {
+            app.policy.chosen.insert(pref);
+            app.policy.untouched.remove(pref);
+            continue;
+        }
+        let value = app.policy.recommended.settings.get(pref).cloned().or(baseline);
+        if let Some(value) = value {
+            if !app.policy.locks(pref) {
+                set(&mut app.preferences, pref, &value);
+            }
+            app.policy.untouched.insert(pref, value);
+        }
+    }
+}
+
 /// The theme file everyone on this computer follows: its colours replace the chosen theme, and a
 /// change to the file shows within a second. Locks `theme_follow` and the theme picker.
 pub const THEME_FILE: &str = "ThemeFile";
@@ -167,8 +214,10 @@ pub enum Setting {
 /// The organization's name, shown as "Managed by {name}". Mandatory only; it locks nothing.
 pub const ORGANIZATION_NAME: &str = "OrganizationName";
 
-/// The update feed: an https URL that answers like GitHub's `releases/latest` (#25187). Mandatory
-/// only; it locks no preference.
+/// The newest version an organization approves for updates.
+pub const UPDATE_MAX_VERSION: &str = "UpdateMaxVersion";
+
+/// The organization's https update feed; mandatory only.
 pub const UPDATE_FEED_URL: &str = "UpdateFeedUrl";
 
 /// The longest update feed URL, in characters.
@@ -237,6 +286,7 @@ pub struct Layer {
     pub settings_profiles: Vec<String>,
     /// [`UPDATE_FEED_URL`], when it is a valid https URL (see [`clean_feed_url`]).
     pub update_feed_url: Option<String>,
+    pub update_max_version: Option<semver::Version>,
 }
 
 impl Layer {
@@ -333,6 +383,20 @@ impl Layer {
             update_check_hours,
             organization: text(ORGANIZATION_NAME),
             log_folder,
+            update_max_version: match get(UPDATE_MAX_VERSION) {
+                Some(Value::Text(text)) => match semver::Version::parse(text.trim()) {
+                    Ok(version) => Some(version),
+                    Err(error) => {
+                        log::warn!("policy: {UPDATE_MAX_VERSION} is not a version ({error}); ignored");
+                        None
+                    }
+                },
+                Some(other) => {
+                    log::warn!("policy: {UPDATE_MAX_VERSION} is {other:?}, expected text; ignored");
+                    None
+                }
+                None => None,
+            },
             update_feed_url,
             settings_profiles,
         }
@@ -360,6 +424,7 @@ impl Layer {
             || self.organization.is_some()
             || !self.settings_profiles.is_empty()
             || self.update_feed_url.is_some()
+            || self.update_max_version.is_some()
             || self.log_folder.is_some()
     }
 
@@ -386,6 +451,7 @@ impl Layer {
             log_folder: self.log_folder.or(under.log_folder),
             settings_profiles,
             update_feed_url: self.update_feed_url.or(under.update_feed_url),
+            update_max_version: self.update_max_version.or(under.update_max_version),
         }
     }
 }
@@ -570,9 +636,13 @@ fn layout_id(layout: crate::ui_kit::LayoutMode) -> &'static str {
 /// What the administrator set. The default is an unmanaged computer.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Policy {
+    /// Last default shown for each preference the person has not changed.
+    pub untouched: BTreeMap<&'static str, Setting>,
+    /// Preferences explicitly present in a saved file or set through the control channel.
+    pub chosen: std::collections::BTreeSet<&'static str>,
     /// Enforced: the person cannot change these.
     pub mandatory: Layer,
-    /// Defaults the person may change (not applied yet).
+    /// Defaults the person may change.
     pub recommended: Layer,
     /// The person's own value of each preference a mandatory value replaces, kept for when the
     /// policy goes: it is what is saved.
@@ -615,7 +685,12 @@ impl Policy {
         self.mandatory.organization.as_deref()
     }
 
-    /// The administrator's update feed ([`UPDATE_FEED_URL`]); None: update checks ask GitHub.
+    /// The mandatory approval limit; invalid and recommended values do not apply.
+    pub fn update_max_version(&self) -> Option<&semver::Version> {
+        self.mandatory.update_max_version.as_ref()
+    }
+
+    /// The administrator's update feed; None: update checks ask GitHub.
     pub fn update_feed_url(&self) -> Option<&str> {
         self.mandatory.update_feed_url.as_deref()
     }
@@ -647,12 +722,23 @@ impl Policy {
                 _ => None,
             })
         };
-        Policy { mandatory: layer(Some(&json)), recommended: layer(json.get(RECOMMENDED)), own: BTreeMap::new() }
+        Policy {
+            mandatory: layer(Some(&json)),
+            recommended: layer(json.get(RECOMMENDED).or_else(|| json.get("recommended"))),
+            own: BTreeMap::new(),
+            ..Policy::default()
+        }
     }
 
     /// `self`, with `under` for the values `self` leaves unset.
     fn or(self, under: Policy) -> Policy {
-        Policy { mandatory: self.mandatory.or(under.mandatory), recommended: self.recommended.or(under.recommended), own: self.own }
+        Policy {
+            mandatory: self.mandatory.or(under.mandatory),
+            recommended: self.recommended.or(under.recommended),
+            own: self.own,
+            untouched: self.untouched,
+            chosen: self.chosen,
+        }
     }
 }
 
@@ -745,14 +831,13 @@ pub fn enforce_after_reset(app: &mut SolveApp) {
 }
 
 fn enforce_keeping(app: &mut SolveApp, keep_own: bool) {
-    if app.policy.mandatory.settings.is_empty() {
-        return;
-    }
+    let previous_units = app.preferences.default_units.clone();
+    apply_recommended(app);
     // The organization's theme file wins over the `--theme-file` launch flag too.
     if app.policy.locks("theme_follow") {
         app.prefs_window.follow.launch = None;
     }
-    let (mut units, mut theme) = (false, keep_own);
+    let (mut units, mut theme) = (app.preferences.default_units != previous_units, keep_own);
     for (pref, setting) in app.policy.mandatory.settings.clone() {
         let Some(current) = get(&app.preferences, pref) else { continue };
         if current == setting {
@@ -769,12 +854,12 @@ fn enforce_keeping(app: &mut SolveApp, keep_own: bool) {
         crate::prefs::default_units_changed(app);
     }
     // Dark or light follows the theme in force (a theme file's palette follows it in the frame).
-    if theme && app.policy.locks("theme") {
+    if (theme && app.policy.locks("theme")) || app.policy.untouched.contains_key("theme") {
         let id = app.preferences.theme.clone();
         app.ui.dark = crate::theme_files::find(&id, &app.preferences.custom_themes).map_or(id == "dark", |f| f.base.is_dark());
     }
     // The workspace shows the layout in force (an embedded window still docks its panels).
-    if app.policy.locks("layout") {
+    if app.policy.locks("layout") || app.policy.untouched.contains_key("layout") {
         app.ui.layout = app.preferences.layout;
     }
 }
@@ -807,8 +892,30 @@ pub fn apply_settings_profile(app: &mut SolveApp) {
 /// The saved preferences hold the person's own values, not the policy's (`saved` is the object
 /// [`SolveApp::prefs`] writes): removing the policy brings the person's choices back.
 pub fn keep_own(app: &SolveApp, saved: &mut serde_json::Value) {
+    let snapshot = app.prefs_window.shell.snapshot();
+    let chosen = snapshot.map_or(&app.policy.chosen, |s| &s.policy_chosen);
+    let untouched = snapshot.map_or(&app.policy.untouched, |s| &s.policy_untouched);
+    let preferences = snapshot.map_or(&app.preferences, |s| &s.prefs);
+    let mut omitted_theme = false;
     if let Some(prefs) = saved.get_mut("preferences").and_then(serde_json::Value::as_object_mut) {
         own_values(app, prefs);
+        // Omit untouched defaults: their presence on reload would claim a user choice.
+        let defaults = crate::prefs::Prefs::default();
+        for lock in LOCKS.iter().filter(|lock| recommendable(lock.pref)) {
+            if chosen.contains(lock.pref) || app.policy.own.contains_key(lock.pref) || !app.policy.recommended.settings.contains_key(lock.pref) {
+                continue;
+            }
+            let baseline = untouched.get(lock.pref).cloned().or_else(|| get(&defaults, lock.pref));
+            let current = app.policy.own.get(lock.pref).cloned().or_else(|| get(preferences, lock.pref));
+            if current == baseline {
+                prefs.remove(lock.pref);
+                omitted_theme |= lock.pref == "theme";
+            }
+        }
+    }
+    if omitted_theme {
+        // Distinguish a recommended default from pre-theme legacy Dark/Light saves.
+        saved["theme_default"] = serde_json::Value::Bool(true);
     }
 }
 
@@ -931,7 +1038,7 @@ fn system() -> Policy {
             })
             .fold(Layer::default(), Layer::or)
     };
-    Policy { mandatory: layer(KEY), recommended: layer(&format!(r"{KEY}\{RECOMMENDED}")), own: BTreeMap::new() }
+    Policy { mandatory: layer(KEY), recommended: layer(&format!(r"{KEY}\{RECOMMENDED}")), own: BTreeMap::new(), ..Policy::default() }
 }
 
 /// The managed preferences of [`MACOS_DOMAIN`]: the computer's, then the user's for the values
@@ -1011,6 +1118,118 @@ mod tests {
     fn one(policy: &str, value: Value) -> Option<Setting> {
         let pref = LOCKS.iter().find(|lock| lock.policy == policy).map(|lock| lock.pref)?;
         layer(&[(policy, value)]).settings.get(pref).cloned()
+    }
+
+    #[test]
+    fn recommendations_leave_unrelated_runtime_state_and_saved_preferences_alone() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.policy = Policy::from_json(r#"{"Recommended":{"DefaultUnits":"in"}}"#);
+        h.app.ui.layout = crate::ui_kit::LayoutMode::Docked;
+        h.app.ui.dark = !h.app.ui.dark;
+        let dark = h.app.ui.dark;
+        let original = serde_json::to_value(&h.app.preferences).unwrap();
+        enforce(&mut h.app);
+        assert_eq!(h.app.preferences.default_units, "in");
+        assert_eq!(h.app.ui.layout, crate::ui_kit::LayoutMode::Docked);
+        assert_eq!(h.app.ui.dark, dark);
+        let mut expected = original;
+        expected.as_object_mut().unwrap().remove("default_units");
+        assert_eq!(saved(&h.app), expected);
+    }
+
+    #[test]
+    fn mandatory_policy_keeps_the_persons_default_valued_choice_when_saving() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.default_units = "mm".into();
+        h.app.policy = Policy::from_json(r#"{"DefaultUnits":"ft","Recommended":{"DefaultUnits":"in"}}"#);
+        enforce(&mut h.app);
+        assert_eq!(h.app.preferences.default_units, "ft");
+        assert_eq!(saved(&h.app)["default_units"], "mm");
+    }
+
+    #[test]
+    fn recommended_defaults_respect_choices_mandatory_types_and_restart() {
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        h.app.policy = Policy::from_json(r#"{"recommended":{"DefaultUnits":"in","Language":17,"AiFeatures":0,"CheckForUpdates":0}}"#);
+        let ai = h.app.preferences.ai_features;
+        let updates = h.app.preferences.check_updates;
+        enforce(&mut h.app);
+        assert_eq!(h.app.preferences.default_units, "in");
+        assert_eq!(h.app.preferences.language, crate::prefs::Prefs::default().language);
+        assert_eq!(h.app.preferences.ai_features, ai);
+        assert_eq!(h.app.preferences.check_updates, updates);
+        assert!(!h.app.policy.locks("default_units"));
+        let file = h.app.prefs();
+        assert!(saved(&h.app).get("default_units").is_none());
+        let mut other = crate::scenario::Harness::new();
+        other.app.policy = Policy::from_json(r#"{"Recommended":{"DefaultUnits":"cm"}}"#);
+        other.app.load_prefs(&file);
+        assert_eq!(other.app.preferences.default_units, "cm");
+        // An explicit choice equal to the built-in default still wins on restart.
+        crate::prefs::set(&mut other.app, &serde_json::json!({"default_units":"mm"})).unwrap();
+        let file = other.app.prefs();
+        h.app.load_prefs(&file);
+        assert_eq!(h.app.preferences.default_units, "mm");
+        h.app.policy.mandatory = layer(&[("DefaultUnits", Value::Text("ft".into()))]);
+        enforce(&mut h.app);
+        assert_eq!(h.app.preferences.default_units, "ft");
+        assert_eq!(saved(&h.app)["default_units"], "mm");
+    }
+
+    #[test]
+    fn recommended_choices_follow_cancel_apply_and_held_saves() {
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        h.app.policy = Policy::from_json(r#"{"Recommended":{"DefaultUnits":"in"}}"#);
+        enforce(&mut h.app);
+        h.call("ui.prefs", serde_json::json!({"open":"Layout"}));
+        h.call("ui.prefs", serde_json::json!({"default_units":"cm"}));
+        enforce(&mut h.app);
+        assert!(saved(&h.app).get("default_units").is_none());
+        h.call("ui.prefs", serde_json::json!({"button":"cancel"}));
+        assert_eq!(h.app.preferences.default_units, "in");
+        assert!(!h.app.policy.chosen.contains("default_units"));
+        assert!(saved(&h.app).get("default_units").is_none());
+        h.app.policy.recommended = layer(&[("DefaultUnits", Value::Text("ft".into()))]);
+        enforce(&mut h.app);
+        assert_eq!(h.app.preferences.default_units, "ft");
+        h.call("ui.prefs", serde_json::json!({"open":"Layout"}));
+        h.call("ui.prefs", serde_json::json!({"default_units":"ft"}));
+        h.call("ui.prefs", serde_json::json!({"button":"apply"}));
+        h.call("ui.prefs", serde_json::json!({"default_units":"cm"}));
+        h.call("ui.prefs", serde_json::json!({"button":"cancel"}));
+        assert_eq!(saved(&h.app)["default_units"], "ft");
+    }
+
+    #[test]
+    fn recommended_control_records_only_successful_explicit_choices() {
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        h.app.policy = Policy::from_json(r#"{"Recommended":{"DefaultUnits":"in"}}"#);
+        enforce(&mut h.app);
+        crate::prefs::control(&mut h.app, &serde_json::json!({})).unwrap();
+        assert!(!h.app.policy.chosen.contains("default_units"));
+        assert!(crate::prefs::control(&mut h.app, &serde_json::json!({"default_units":"invalid"})).is_err());
+        assert!(!h.app.policy.chosen.contains("default_units"));
+        crate::prefs::control(&mut h.app, &serde_json::json!({"default_units":"in"})).unwrap();
+        assert_eq!(saved(&h.app)["default_units"], "in");
+    }
+
+    #[test]
+    fn recommended_theme_omission_is_distinct_from_legacy_light() {
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        h.app.policy = Policy::from_json(r#"{"Recommended":{"Theme":"light"}}"#);
+        enforce(&mut h.app);
+        let file = h.app.prefs();
+        assert!(saved(&h.app).get("theme").is_none());
+        let mut other = crate::scenario::Harness::new();
+        other.app.policy = Policy::from_json(r#"{"Recommended":{"Theme":"dark"}}"#);
+        other.app.load_prefs(&file);
+        assert_eq!(other.app.preferences.theme, "dark");
+        other.app.load_prefs(r#"{"dark":false,"preferences":{}}"#);
+        assert_eq!(other.app.preferences.theme, "light");
     }
 
     #[test]
@@ -1999,6 +2218,7 @@ mod tests {
             USAGE_STATISTICS,
             UPDATE_CHECK_INTERVAL,
             UPDATE_FEED_URL,
+            UPDATE_MAX_VERSION,
         ]) {
             assert!(admx.contains(&format!(r#"valueName="{name}""#)), "{name} is missing from solidcraft.admx");
             assert!(adml.contains(&format!(r#"<string id="{name}">"#)), "{name} is missing from solidcraft.adml");
@@ -2091,5 +2311,30 @@ mod tests {
             assert!(mobileconfig.contains(&format!("<key>{name}</key>")), "{name} in the profile");
         }
         assert!(mobileconfig.contains(&format!("<string>{MACOS_DOMAIN}</string>")));
+    }
+}
+
+#[cfg(test)]
+mod update_max_version_tests {
+    #[test]
+    fn update_max_version_windows_support_starts_at_0_70() {
+        let admx = include_str!("../../../packaging/windows/policies/solidcraft.admx");
+        let policy = admx.split("<policy name=\"UpdateMaxVersion\"").nth(1).unwrap().split("</policy>").next().unwrap();
+        assert!(policy.contains("SUPPORTED_SolidCraft_0_70"));
+        let adml = include_str!("../../../packaging/windows/policies/en-US/solidcraft.adml");
+        assert!(adml.contains("id=\"SUPPORTED_SolidCraft_0_70\">SolidCraft 0.70 or later"));
+    }
+
+    #[test]
+    fn update_max_version_is_mandatory_and_invalid_values_are_unset() {
+        use super::Policy;
+        let policy = Policy::from_json(r#"{"UpdateMaxVersion":"2.0.0"}"#);
+        assert_eq!(policy.update_max_version().unwrap().to_string(), "2.0.0");
+        let padded = Policy::from_json(r#"{"UpdateMaxVersion":" 2.0.0 "}"#);
+        assert_eq!(padded.update_max_version().unwrap().to_string(), "2.0.0");
+        assert!(policy.managed_by().is_some());
+        for text in [r#"{"UpdateMaxVersion":"bad"}"#, r#"{"UpdateMaxVersion":2}"#, r#"{"Recommended":{"UpdateMaxVersion":"2.0.0"}}"#, "{}"] {
+            assert!(Policy::from_json(text).update_max_version().is_none());
+        }
     }
 }

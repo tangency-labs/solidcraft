@@ -10,6 +10,7 @@
 //! | [`turn_about_axis`] | (none)  |
 //! | [`on_circle`]      | (none)   |
 //! | [`meridian_collapse`] | (none) |
+//! | [`proved_polyline`] | (none) |
 //!
 //! **What is bounded.** Between two stations the rail runs from parameter `t_a` to `t_b`
 //! and the surface holds a point near each end, at `(u_a, v_a)` and `(u_b, v_b)`. With
@@ -130,6 +131,8 @@ fn failed(reason: &'static str) -> SolidError {
 pub struct RailSpans {
     spans: Vec<([f64; 2], [Bernstein2; 4])>,
     err: f64,
+    err_xyz: f64,
+    err_w: f64,
 }
 
 /// One end of a span: the rail's parameter there and the surface's parameters.
@@ -158,18 +161,23 @@ impl RailSpans {
         if !nurb.knots().iter().all(|u| u.is_finite()) {
             return Err(failed("a rail's knot that is not finite"));
         }
-        let mut net_size = 0.0_f64;
+        let mut net_xyz = 0.0_f64;
         let mut max_w = 0.0_f64;
+        let mut rational = false;
         for c in nurb.cpts() {
-            if ![c.x, c.y, c.z, w(c)].iter().all(|v| v.is_finite()) {
+            let wc = w(c);
+            if ![c.x, c.y, c.z, wc].iter().all(|v| v.is_finite()) {
                 return Err(failed("a rail's control point that is not finite"));
             }
-            net_size = net_size
-                .max(c.x.abs())
-                .max(c.y.abs())
-                .max(c.z.abs())
-                .max(w(c).abs());
-            max_w = max_w.max(w(c).abs());
+            #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
+            if !(wc > 0.0) {
+                return Err(failed("a rail's weight that is not positive"));
+            }
+            if c.w != NOW {
+                rational = true;
+            }
+            net_xyz = net_xyz.max(c.x.abs()).max(c.y.abs()).max(c.z.abs());
+            max_w = max_w.max(wc.abs());
         }
         // an interior knot below full multiplicity is where the extraction inserts
         let knots = nurb.knots();
@@ -188,14 +196,27 @@ impl RailSpans {
             }
             i += m;
         }
-        let mut err = if inserts {
-            gamma(16 * r) * net_size
-        } else {
-            0.0
-        };
+        // Translate the homogeneous control points about `p` before Bézier extraction:
+        // knot insertion is linear in `(x, y, z, w)`, so translating first keeps extraction
+        // rounding at the shifted curve's own scale rather than the world distance `far`,
+        // and leaves the weights `w` untouched by the translation.
         let far = p.x.abs().max(p.y.abs()).max(p.z.abs());
+        let mut shifted_xyz = 0.0_f64;
+        let mut shifted_cpts = Vec::new();
+        for c in nurb.cpts() {
+            let wc = w(c);
+            let sx = c.x - p.x * wc;
+            let sy = c.y - p.y * wc;
+            let sz = c.z - p.z * wc;
+            if ![sx, sy, sz].iter().all(|v| v.is_finite()) {
+                return Err(failed("a rail's coefficients are not finite"));
+            }
+            shifted_xyz = shifted_xyz.max(sx.abs()).max(sy.abs()).max(sz.abs());
+            shifted_cpts.push(CPoint::new(sx, sy, sz, c.w));
+        }
+        let shifted = NurbCurve::new(shifted_cpts, r, knots.to_vec())?;
         let mut spans = Vec::new();
-        for span in nurb.decompose_bez()? {
+        for span in shifted.decompose_bez()? {
             let (Some(&a), Some(&b)) = (span.knots().first(), span.knots().last()) else {
                 return Err(failed("a rail span without its knots"));
             };
@@ -207,9 +228,9 @@ impl RailSpans {
                     return Err(failed("a rail's weight that is not positive"));
                 }
                 let [hx, hy, hz, hw] = &mut h;
-                hx.push(c.x - p.x * wc);
-                hy.push(c.y - p.y * wc);
-                hz.push(c.z - p.z * wc);
+                hx.push(c.x);
+                hy.push(c.y);
+                hz.push(c.z);
                 hw.push(wc);
             }
             let d = span.degree();
@@ -224,15 +245,32 @@ impl RailSpans {
                 ],
             ));
         }
-        // the translation: c - p w, a product and a difference, of magnitude at most
-        // |c| + far w (a length: `far` times a weight, not times a coordinate). The spans'
-        // coefficients are convex combinations of the net's (positive weights), so the net's
-        // largest coordinate and weight bound theirs.
-        err += gamma(2) * (net_size + far * max_w) + err * (1.0 + far);
+        // Translation `c - p w` rounds by at most `gamma_2 * (|c| + far * w)` on the
+        // coordinates and 0 on the weights. Knot insertion takes convex combinations of the
+        // shifted control points, so it passes `e_shift` through without amplification and
+        // adds `gamma_(16 r)` of the shifted coordinate size to `err_xyz` and of `max_w` to
+        // `err_w` (0 for a non-rational curve whose weights are identically 1).
+        let e_shift = gamma(2) * (net_xyz + far * max_w);
+        let err_xyz = if inserts {
+            e_shift + gamma(16 * r) * (shifted_xyz + e_shift)
+        } else {
+            e_shift
+        };
+        let err_w = if inserts && rational {
+            gamma(16 * r) * max_w
+        } else {
+            0.0
+        };
+        let err = err_xyz.max(err_w);
         if !err.is_finite() {
             return Err(failed("a rail's coefficients are not finite"));
         }
-        Ok(Self { spans, err })
+        Ok(Self {
+            spans,
+            err,
+            err_xyz,
+            err_w,
+        })
     }
 
     fn knots(&self) -> Vec<f64> {
@@ -247,6 +285,12 @@ fn largest(h: &[Bernstein2; 4]) -> f64 {
     h.iter()
         .map(Bernstein2::max_abs_coefficient)
         .fold(0.0_f64, f64::max)
+}
+
+fn largest_xyz(h: &[Bernstein2; 4]) -> f64 {
+    h[0].max_abs_coefficient()
+        .max(h[1].max_abs_coefficient())
+        .max(h[2].max_abs_coefficient())
 }
 
 /// `a`'s restriction to `[lo, hi]` of its first variable (and `[vlo, vhi]` of its second),
@@ -517,10 +561,23 @@ fn knot_lines(rects: &[[f64; 4]]) -> [Vec<f64>; 2] {
     lines
 }
 
+/// How close two crossings of a piece (as fractions of it) are one cut, and how close a node
+/// is moved onto a knot (as a fraction of the knots' span, [`snapped`]), with `merge_close`
+/// ([`cut`]): a pcurve's knots that close are one knot twice to a checker.
+const CLOSE_CUTS: f64 = 1e-10;
+
 /// `seg` cut where it crosses a knot line of the patches (`lines`, [`knot_lines`]) or a knot of
 /// `rail_knots`, the cut's crossing coordinate set to the knot itself (so a cut is not cut
-/// again); `None` where it crosses none.
-fn cut(seg: Segment, lines: &[Vec<f64>; 2], rail_knots: &[f64]) -> Option<Vec<Segment>> {
+/// again); `None` where it crosses none. Every crossing is cut, however near an end of the
+/// piece: a piece is bounded on the one rail span and the one patch at its middle, so it must
+/// lie in them. With `merge_close`, a cut's other coordinates are moved onto a knot within
+/// rounding of them ([`snapped`]), so that a later piece is not cut again a rounding away.
+fn cut(
+    seg: Segment,
+    lines: &[Vec<f64>; 2],
+    rail_knots: &[f64],
+    merge_close: bool,
+) -> Option<Vec<Segment>> {
     // each crossing: its fraction along the segment, and which coordinate is the knot
     let mut cuts: Vec<(f64, usize, f64)> = Vec::new();
     let mut cross = |x0: f64, x1: f64, knot: f64, which: usize| {
@@ -542,18 +599,41 @@ fn cut(seg: Segment, lines: &[Vec<f64>; 2], rail_knots: &[f64]) -> Option<Vec<Se
         return None;
     }
     cuts.sort_by(|x, y| x.0.total_cmp(&y.0));
+    // With `merge_close`, crossings within rounding of each other (a rail knot where the
+    // surface's knot line built from the same arc lies) are one cut, its point on every knot
+    // they cross: a piece between them would be of no length but rounding, and a pcurve's knots
+    // that close are one knot twice. The point is off the segment by rounding only, and the
+    // pieces either side are bounded as they are, so the bound still holds for them.
+    let mut groups: Vec<Vec<(f64, usize, f64)>> = Vec::new();
+    for c in cuts {
+        match groups.last_mut() {
+            Some(g) if merge_close && g.first().is_some_and(|f| c.0 - f.0 <= CLOSE_CUTS) => {
+                g.push(c);
+            }
+            _ => groups.push(vec![c]),
+        }
+    }
     let mut out = Vec::new();
     let (mut uv, mut t) = (seg.uv0, seg.t0);
-    for (f, which, knot) in cuts {
+    for group in groups {
+        let Some(&(f, _, _)) = group.first() else {
+            continue;
+        };
         let mut uv_at = Point2::new(
             seg.uv0.x + (seg.uv1.x - seg.uv0.x) * f,
             seg.uv0.y + (seg.uv1.y - seg.uv0.y) * f,
         );
         let mut t_at = seg.t0 + (seg.t1 - seg.t0) * f;
-        match which {
-            0 => uv_at.x = knot,
-            1 => uv_at.y = knot,
-            _ => t_at = knot,
+        if merge_close {
+            uv_at = onto_lines(uv_at, lines);
+            t_at = snapped(t_at, rail_knots);
+        }
+        for (_, which, knot) in group {
+            match which {
+                0 => uv_at.x = knot,
+                1 => uv_at.y = knot,
+                _ => t_at = knot,
+            }
         }
         out.push(Segment {
             uv0: uv,
@@ -623,11 +703,50 @@ fn bound_reaching(
     b: Node,
     tol: f64,
 ) -> Result<(f64, usize)> {
+    bound_reaching_pieces(
+        k,
+        surf,
+        patches,
+        rail_at,
+        rail,
+        p,
+        a,
+        b,
+        tol,
+        &mut Vec::new(),
+        false,
+    )
+}
+
+/// [`bound_reaching`], each final piece of the correspondence and its bound pushed to `pieces`
+/// (in no order). Past [`MAX_SEGMENTS`] the pieces are not all there (the bound is infinite).
+/// `merge_close` (a pcurve): crossings of a piece closer together than rounding are one cut
+/// ([`cut`]), new nodes are moved onto knots within rounding of them ([`snapped`]), and a piece
+/// is not taken across a closed surface's seam (a pcurve runs along the line between its nodes
+/// in the surface's parameters; [`proved_polyline`] tries an end on a seam at both sides).
+#[allow(clippy::too_many_arguments)]
+fn bound_reaching_pieces(
+    k: &Kernel,
+    surf: &Surface,
+    patches: &BezierPatches,
+    rail_at: &dyn Fn(f64) -> Result<Point3>,
+    rail: &RailSpans,
+    p: Point3,
+    a: Node,
+    b: Node,
+    tol: f64,
+    pieces: &mut Vec<(Segment, f64)>,
+    merge_close: bool,
+) -> Result<(f64, usize)> {
     let rects = patches.rectangles()?;
     let slack = patches.slack();
     // the patches translated about `p`, each on the first piece that lies in it
     let mut reached: BTreeMap<usize, Piece> = BTreeMap::new();
-    let seams = seams(k, surf, &rects, k.tolerances.zone_tol_3d)?;
+    let seams = if merge_close {
+        [None, None]
+    } else {
+        seams(k, surf, &rects, k.tolerances.zone_tol_3d)?
+    };
     let lines = knot_lines(&rects);
     let bi = Binomials::new();
     let rail_knots = rail.knots();
@@ -641,6 +760,7 @@ fn bound_reaching(
     }];
     let mut budget = MAX_SEGMENTS;
     while let Some(seg) = work.pop() {
+        k.check_cancelled(OP)?;
         // past its most pieces the span is not proved: an infinite bound (the caller adds a
         // station there, or refuses)
         let Some(left) = budget.checked_sub(1) else {
@@ -651,7 +771,19 @@ fn bound_reaching(
             work.extend(parts);
             continue;
         }
-        if let Some(parts) = cut(seg, &lines, &rail_knots) {
+        if let Some(parts) = cut(seg, &lines, &rail_knots, merge_close) {
+            // For a pcurve (`merge_close`), a piece whose line is still far from the rail is
+            // halved first, at the rail's middle found on the surface, so that its cuts' nodes
+            // (on the line) lie near the rail: cut first, they slide off it, and no halving
+            // brings an end back.
+            if merge_close && seg.depth < MAX_HALVINGS {
+                if let Some(halves) =
+                    halved_onto_rail(k, surf, rail_at, seg, tol, &lines, &rail_knots)?
+                {
+                    work.extend(halves);
+                    continue;
+                }
+            }
             work.extend(parts);
             continue;
         }
@@ -688,19 +820,33 @@ fn bound_reaching(
             };
             if off(seg.uv0, seg.t0) || off(seg.uv1, seg.t1) {
                 worst = worst.max(bound);
+                pieces.push((seg, bound));
                 continue;
             }
             // the rail's middle found on the surface: the new node (its line midpoint where the
             // projection fails). Where the rail's middle is itself farther than the tolerance
             // from the surface, no correspondence can bring the piece within it: halving would
             // only spend pieces, so the piece's bound stands (the caller adds a station there).
+            // a pcurve's new node is moved onto a rail knot within rounding of it (a piece
+            // there would be of rounding's length); the halves still share it
+            let t_mid = if merge_close {
+                snapped(t_mid, &rail_knots)
+            } else {
+                t_mid
+            };
             let q = rail_at(t_mid)?;
             let found = node_on(k, surf, q).ok();
             if found.is_some_and(|(_, d)| d > tol) {
                 worst = worst.max(bound);
+                pieces.push((seg, bound));
                 continue;
             }
             let uv = found.map_or(uv_mid, |(uv, _)| uv);
+            let uv = if merge_close {
+                onto_lines(uv, &lines)
+            } else {
+                uv
+            };
             let depth = seg.depth + 1;
             work.push(Segment {
                 uv0: seg.uv0,
@@ -719,8 +865,232 @@ fn bound_reaching(
             continue;
         }
         worst = worst.max(bound);
+        pieces.push((seg, bound));
     }
     Ok((worst, reached.len()))
+}
+
+/// `x` moved onto the knot of `knots` within [`CLOSE_CUTS`] of their span of it, if one is: a
+/// node that close to a knot line would leave a piece of rounding's length when a later piece
+/// is cut there. Nodes are not trusted (the bound holds whatever they are).
+fn snapped(x: f64, knots: &[f64]) -> f64 {
+    let (Some(lo), Some(hi)) = (
+        knots.iter().copied().reduce(f64::min),
+        knots.iter().copied().reduce(f64::max),
+    ) else {
+        return x;
+    };
+    let near = CLOSE_CUTS * (hi - lo);
+    knots
+        .iter()
+        .copied()
+        .find(|k| (x - k).abs() <= near)
+        .unwrap_or(x)
+}
+
+/// `uv` with each coordinate [`snapped`] onto the knot lines in its direction.
+fn onto_lines(uv: Point2, lines: &[Vec<f64>; 2]) -> Point2 {
+    Point2::new(snapped(uv.x, &lines[0]), snapped(uv.y, &lines[1]))
+}
+
+/// The two halves of `seg` at the rail's middle found on the surface, where the line's middle
+/// is farther than `tol` from the rail's and the rail's middle has a foot on the surface within
+/// `tol` (the distances only steer); `None` otherwise.
+fn halved_onto_rail(
+    k: &Kernel,
+    surf: &Surface,
+    rail_at: &dyn Fn(f64) -> Result<Point3>,
+    seg: Segment,
+    tol: f64,
+    lines: &[Vec<f64>; 2],
+    rail_knots: &[f64],
+) -> Result<Option<[Segment; 2]>> {
+    let uv_mid = Point2::new(0.5 * (seg.uv0.x + seg.uv1.x), 0.5 * (seg.uv0.y + seg.uv1.y));
+    let t_mid = snapped(0.5 * (seg.t0 + seg.t1), rail_knots);
+    let q = rail_at(t_mid)?;
+    let near = surf
+        .evaluate_point(k, uv_mid)
+        .is_ok_and(|on| on.distance(q) <= tol);
+    if near {
+        return Ok(None);
+    }
+    let Ok((uv, d)) = node_on(k, surf, q) else {
+        return Ok(None);
+    };
+    if d > tol {
+        return Ok(None);
+    }
+    let uv = onto_lines(uv, lines);
+    let depth = seg.depth + 1;
+    Ok(Some([
+        Segment {
+            uv0: seg.uv0,
+            t0: seg.t0,
+            uv1: uv,
+            t1: t_mid,
+            depth,
+        },
+        Segment {
+            uv0: uv,
+            t0: t_mid,
+            uv1: seg.uv1,
+            t1: seg.t1,
+            depth,
+        },
+    ]))
+}
+
+/// Not upstream: a pcurve of the rail on the surface whose every point is proved within `tol`
+/// of the rail's point at the same parameter. It is the correspondence [`span_bound`] bounds
+/// from `a` to `b`, halved until every piece's bound is within `tol` (its new nodes the rail's
+/// middles found on the surface): on each piece the surface's parameters are linear in the
+/// rail's, so the pcurve is the degree-1 spline through the nodes. `rail_at` is the rail
+/// curve's point at a parameter. Returns the nodes in order of `t`, from `a.t` to `b.t`.
+///
+/// Every piece lies in one of the rail's spans and one of the surface's patches ([`cut`]); a
+/// node within rounding of a knot is moved onto it ([`snapped`]), the ends' surface parameters
+/// included (not their `t`: the pcurve runs over all of `[a.t, b.t]`). An end on a seam where
+/// the surface closes is tried at both sides of it, pairs whose ends differ first: a closed
+/// rim round a full turn has its two ends at one point, and its pcurve runs from one side of
+/// the seam to the other.
+///
+/// `None` where that is not proved: a piece whose bound stays above `tol` after
+/// [`MAX_HALVINGS`] halvings, more than [`MAX_SEGMENTS`] pieces, two nodes closer than
+/// [`CLOSE_CUTS`] of the interval in `t` (one knot twice to a checker), or pieces that do not
+/// join end to end in the surface's parameters (one that crosses a seam, which no single
+/// pcurve follows).
+///
+/// # Errors
+///
+/// Those of [`span_bound`].
+#[allow(clippy::too_many_arguments)]
+pub fn proved_polyline(
+    k: &Kernel,
+    surf: &Surface,
+    patches: &BezierPatches,
+    rail_at: &dyn Fn(f64) -> Result<Point3>,
+    rail: &RailSpans,
+    p: Point3,
+    a: Node,
+    b: Node,
+    tol: f64,
+) -> Result<Option<Vec<Node>>> {
+    // a NaN tolerance or interval proves nothing
+    if !(a.t < b.t && tol > 0.0) {
+        return Ok(None);
+    }
+    let rects = patches.rectangles()?;
+    let lines = knot_lines(&rects);
+    let closed = seams(k, surf, &rects, k.tolerances.zone_tol_3d)?;
+    let (a_sides, b_sides) = (
+        seam_sides(onto_lines(a.uv, &lines), &closed),
+        seam_sides(onto_lines(b.uv, &lines), &closed),
+    );
+    let mut pairs: Vec<(Point2, Point2)> = a_sides
+        .iter()
+        .flat_map(|&ua| b_sides.iter().map(move |&ub| (ua, ub)))
+        .collect();
+    // stable: the found ends first where they differ
+    pairs.sort_by_key(|(ua, ub)| ua == ub);
+    for (ua, ub) in pairs {
+        let (a, b) = (Node { t: a.t, uv: ua }, Node { t: b.t, uv: ub });
+        if let Some(nodes) = polyline_between(k, surf, patches, rail_at, rail, p, a, b, tol)? {
+            return Ok(Some(nodes));
+        }
+    }
+    Ok(None)
+}
+
+/// `uv` and, where it lies on a seam of `seams` (an end of the domain in a direction where the
+/// surface closes), the same point at the seam's other side: one to four points, `uv` first.
+fn seam_sides(uv: Point2, seams: &[Option<[f64; 2]>; 2]) -> Vec<Point2> {
+    let mut out = vec![uv];
+    for (axis, ends) in seams.iter().enumerate() {
+        let Some([lo, hi]) = *ends else {
+            continue;
+        };
+        let other = |x: f64| {
+            if x == lo {
+                Some(hi)
+            } else if x == hi {
+                Some(lo)
+            } else {
+                None
+            }
+        };
+        let mut more = Vec::new();
+        for q in &out {
+            let (x, y) = (q.x, q.y);
+            if axis == 0 {
+                if let Some(x) = other(x) {
+                    more.push(Point2::new(x, y));
+                }
+            } else if let Some(y) = other(y) {
+                more.push(Point2::new(x, y));
+            }
+        }
+        out.extend(more);
+    }
+    out
+}
+
+/// [`proved_polyline`] with its ends' surface parameters as given.
+#[allow(clippy::too_many_arguments)]
+fn polyline_between(
+    k: &Kernel,
+    surf: &Surface,
+    patches: &BezierPatches,
+    rail_at: &dyn Fn(f64) -> Result<Point3>,
+    rail: &RailSpans,
+    p: Point3,
+    a: Node,
+    b: Node,
+    tol: f64,
+) -> Result<Option<Vec<Node>>> {
+    let mut pieces = Vec::new();
+    let (worst, _) = bound_reaching_pieces(
+        k,
+        surf,
+        patches,
+        rail_at,
+        rail,
+        p,
+        a,
+        b,
+        tol,
+        &mut pieces,
+        true,
+    )?;
+    // a NaN bound proves nothing
+    if worst.is_nan() || worst > tol {
+        return Ok(None);
+    }
+    // a cut where two knot lines cross at one point leaves a piece of no length: it covers no
+    // parameter, and is dropped
+    pieces.retain(|(seg, _)| !(seg.t0 == seg.t1 && seg.uv0 == seg.uv1));
+    pieces.sort_by(|x, y| x.0.t0.total_cmp(&y.0.t0));
+    let shortest = CLOSE_CUTS * (b.t - a.t);
+    let mut nodes = vec![a];
+    for (seg, _) in &pieces {
+        let Some(last) = nodes.last() else {
+            return Ok(None);
+        };
+        // each piece starts where the one before it ended, in the rail's parameter and the
+        // surface's (the cuts and halvings share their ends exactly), and is longer than
+        // rounding in `t`
+        if seg.t0 != last.t || seg.uv0 != last.uv || seg.t1 - seg.t0 <= shortest || seg.t1.is_nan()
+        {
+            return Ok(None);
+        }
+        nodes.push(Node {
+            t: seg.t1,
+            uv: seg.uv1,
+        });
+    }
+    let ends = nodes
+        .last()
+        .is_some_and(|z| z.t == b.t && z.uv == b.uv && nodes.len() > 1);
+    Ok(ends.then_some(nodes))
 }
 
 /// The Bézier patches of `surf` that [`span_bound`] takes, decomposed once for every span a
@@ -858,7 +1228,7 @@ pub const MAX_CIRCLE_HALVINGS: usize = 40;
 
 /// One piece of [`on_circle`]'s work list: its span, its range in the span's `[0, 1]`, its
 /// homogeneous coefficients about the centre, their error and its halving depth.
-type CirclePiece = (usize, [f64; 2], [Bernstein2; 4], f64, usize);
+type CirclePiece = (usize, [f64; 2], [Bernstein2; 4], f64, f64, usize);
 
 /// What [`on_circle`] proves of a curve and a circle.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -947,23 +1317,23 @@ pub fn on_circle(
         .iter()
         .enumerate()
         .rev()
-        .map(|(i, (_, h))| (i, [0.0, 1.0], h.clone(), spans.err, 0))
+        .map(|(i, (_, h))| (i, [0.0, 1.0], h.clone(), spans.err_xyz, spans.err_w, 0))
         .collect();
     let mut pieces = 0_usize;
-    while let Some((i, [u0, u1], h, e, depth)) = work.pop() {
+    while let Some((i, [u0, u1], h, e_xyz, e_w, depth)) = work.pop() {
         k.check_cancelled(OP)?;
         pieces += 1;
         if pieces > MAX_CIRCLE_PIECES {
             return Ok(OnCircle::Unproved);
         }
-        if circle_piece_within(&h, e, normal, normal_len, radius, tol, &bi)? {
+        if circle_piece_within(&h, e_xyz, e_w, normal, normal_len, radius, tol, &bi)? {
             continue;
         }
         let Some(([a, b], _)) = spans.spans.get(i) else {
             return Err(failed("a span of the curve"));
         };
         for s in [0.0, 0.5, 1.0] {
-            if circle_point_outside(&h, e, s, normal, normal_len, radius, tol) {
+            if circle_point_outside(&h, e_xyz, e_w, s, normal, normal_len, radius, tol) {
                 return Ok(OnCircle::Outside(a + (u0 + s * (u1 - u0)) * (b - a)));
             }
         }
@@ -971,22 +1341,26 @@ pub fn on_circle(
             return Ok(OnCircle::Unproved);
         }
         let d = h[3].degrees().0;
-        let e = e + gamma(2 * d + 4) * (largest(&h) + e);
+        let e_xyz = e_xyz + gamma(2 * d + 4) * (largest_xyz(&h) + e_xyz);
+        let e_w = e_w + gamma(2 * d + 4) * (h[3].max_abs_coefficient() + e_w);
         let halves = h.clone().map(|c| c.split_u(0.5));
         let left = halves.clone().map(|(l, _)| l);
         let right = halves.map(|(_, r)| r);
         let m = 0.5 * (u0 + u1);
-        work.push((i, [m, u1], right, e, depth + 1));
-        work.push((i, [u0, m], left, e, depth + 1));
+        work.push((i, [m, u1], right, e_xyz, e_w, depth + 1));
+        work.push((i, [u0, m], left, e_xyz, e_w, depth + 1));
     }
     Ok(OnCircle::Within)
 }
 
-/// Whether the piece `h` (homogeneous about the centre, within `e`) is proved within `tol`
-/// of the circle's radius and plane ([`on_circle`]).
+/// Whether the piece `h` (homogeneous about the centre, coordinates within `e_xyz` and
+/// weights within `e_w`) is proved within `tol` of the circle's radius and plane
+/// ([`on_circle`]).
+#[allow(clippy::too_many_arguments)]
 fn circle_piece_within(
     h: &[Bernstein2; 4],
-    e: f64,
+    e_xyz: f64,
+    e_w: f64,
     normal: Vec3,
     normal_len: f64,
     radius: f64,
@@ -994,15 +1368,15 @@ fn circle_piece_within(
     bi: &Binomials,
 ) -> Result<bool> {
     let [hx, hy, hz, hw] = h;
-    let w_lo = hw.min_coefficient() - e;
+    let w_lo = hw.min_coefficient() - e_w;
     #[allow(clippy::neg_cmp_op_on_partial_ord)] // refuses NaN too
     if !(w_lo > 0.0) {
         return Ok(false);
     }
-    let (xx, exx) = product(hx, e, hx, e, bi)?;
-    let (yy, eyy) = product(hy, e, hy, e, bi)?;
-    let (zz, ezz) = product(hz, e, hz, e, bi)?;
-    let (ww, eww) = product(hw, e, hw, e, bi)?;
+    let (xx, exx) = product(hx, e_xyz, hx, e_xyz, bi)?;
+    let (yy, eyy) = product(hy, e_xyz, hy, e_xyz, bi)?;
+    let (zz, ezz) = product(hz, e_xyz, hz, e_xyz, bi)?;
+    let (ww, eww) = product(hw, e_w, hw, e_w, bi)?;
     let r2 = radius * radius;
     let f = xx.add(&yy, bi)?.add(&zz, bi)?.sub(&ww.scale(r2), bi)?;
     let size = xx.max_abs_coefficient()
@@ -1015,7 +1389,7 @@ fn circle_piece_within(
         .add(&hy.scale(normal.y), bi)?
         .add(&hz.scale(normal.z), bi)?;
     let n1 = normal.x.abs() + normal.y.abs() + normal.z.abs();
-    let eg = n1 * e
+    let eg = n1 * e_xyz
         + gamma(4)
             * (normal.x.abs() * hx.max_abs_coefficient()
                 + normal.y.abs() * hy.max_abs_coefficient()
@@ -1029,12 +1403,14 @@ fn circle_piece_within(
     Ok(radial <= tol && plane <= tol)
 }
 
-/// Whether the point of the piece `h` (homogeneous about the centre, within `e`) at `s` of
-/// it lies farther than `tol` from the circle's radius or plane by more than its
-/// evaluation's rounding ([`on_circle`]'s witness).
+/// Whether the point of the piece `h` (homogeneous about the centre, coordinates within
+/// `e_xyz` and weights within `e_w`) at `s` of it lies farther than `tol` from the circle's
+/// radius or plane by more than its evaluation's rounding ([`on_circle`]'s witness).
+#[allow(clippy::too_many_arguments)]
 fn circle_point_outside(
     h: &[Bernstein2; 4],
-    e: f64,
+    e_xyz: f64,
+    e_w: f64,
     s: f64,
     normal: Vec3,
     normal_len: f64,
@@ -1044,17 +1420,18 @@ fn circle_point_outside(
     let [hx, hy, hz, hw] = h;
     let d = hw.degrees().0;
     // de Casteljau rounds once per level: within gamma_(2d) of the largest coefficient
-    let eh = e + gamma(2 * d + 4) * (largest(h) + e);
+    let eh_xyz = e_xyz + gamma(2 * d + 4) * (largest_xyz(h) + e_xyz);
+    let eh_w = e_w + gamma(2 * d + 4) * (hw.max_abs_coefficient() + e_w);
     let w = hw.eval(s, 0.0);
     #[allow(clippy::neg_cmp_op_on_partial_ord)] // a NaN is no witness
-    if !(w - eh > 0.0) {
+    if !(w - eh_w > 0.0) {
         return false;
     }
     let x = Vec3::new(hx.eval(s, 0.0), hy.eval(s, 0.0), hz.eval(s, 0.0)) / w;
     let dist = x.length();
-    // |x| moves by at most (sqrt(3) eh + |x| eh) / (w - eh) for the numerators' and the
-    // weight's errors, doubled with the norms' and the products' own rounding
-    let slack = 2.0 * (2.0 * eh + dist * eh) / (w - eh) + gamma(8) * (dist + radius);
+    // |x| moves by at most (sqrt(3) eh_xyz + |x| eh_w) / (w - eh_w) for the numerators'
+    // and the weight's errors, doubled with the norms' and the products' own rounding
+    let slack = 2.0 * (2.0 * eh_xyz + dist * eh_w) / (w - eh_w) + gamma(8) * (dist + radius);
     let radial = (dist - radius).abs() - slack;
     let plane = normal.dot(x).abs() / normal_len - slack;
     radial > tol || plane > tol
@@ -1916,6 +2293,57 @@ mod circle_tests {
         );
     }
 
+    /// solidcraft#32354: a large-radius arc (`r = 12000`) far from the origin
+    /// `(100000, -200000, 50000)`, both as a single rational Bézier span and with an
+    /// interior knot requiring Bézier extraction, is proved on its circle at `tol = 1e-6`,
+    /// while a real radial bulge (`1e-4`) is still refuted as `OnCircle::Outside`.
+    #[test]
+    fn issue_32354_large_arc_far_from_origin_is_proved_and_bulge_refuted() {
+        let far = Point3::new(100_000.0, -200_000.0, 50_000.0);
+        let r = 12_000.0_f64;
+        let w = std::f64::consts::FRAC_1_SQRT_2;
+        let make_arc = |bulge: f64| -> NurbCurve {
+            let pts = vec![
+                CPoint::new(far.x + r, far.y, far.z, 1.0),
+                CPoint::new(
+                    (far.x + r + bulge) * w,
+                    (far.y + r + bulge) * w,
+                    far.z * w,
+                    w,
+                ),
+                CPoint::new(far.x, far.y + r, far.z, 1.0),
+            ];
+            NurbCurve::new(pts, 2, vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0]).unwrap()
+        };
+
+        // Single-span large arc far from origin: proved within 1e-6.
+        let single = make_arc(0.0);
+        assert_eq!(
+            on_circle(&kernel(), &single, far, Z, r, 1e-6).unwrap(),
+            OnCircle::Within
+        );
+
+        // Multi-span (interior knot of multiplicity 1 < degree 2) large arc far from origin:
+        // knot insertion on the translated curve keeps the bound tight instead of O(gamma*far^2).
+        let refined = single.insert_knot(0.5, 1).unwrap();
+        assert_eq!(
+            on_circle(&kernel(), &refined, far, Z, r, 1e-6).unwrap(),
+            OnCircle::Within
+        );
+
+        // Negative controls: real radial bulges (both single-span and refined) are refuted.
+        let bulged = make_arc(1e-3);
+        assert!(matches!(
+            on_circle(&kernel(), &bulged, far, Z, r, 1e-5).unwrap(),
+            OnCircle::Outside(_)
+        ));
+        let bulged_refined = bulged.insert_knot(0.5, 1).unwrap();
+        assert!(matches!(
+            on_circle(&kernel(), &bulged_refined, far, Z, r, 1e-5).unwrap(),
+            OnCircle::Outside(_)
+        ));
+    }
+
     /// Non-finite or degenerate circles and tolerances are refused, not answered.
     #[test]
     fn a_circle_that_is_not_finite_is_refused() {
@@ -2433,13 +2861,67 @@ mod halving_tests {
             t1: 1.0,
             depth: 0,
         };
-        let parts = cut(seg, &knot_lines(&rects), &[]).unwrap();
+        let parts = cut(seg, &knot_lines(&rects), &[], false).unwrap();
         let ends: Vec<f64> = parts.iter().map(|p| p.uv1.x).collect();
         assert_eq!(ends, [4.0 / 64.0, 5.0 / 64.0, 6.0 / 64.0, 7.0 / 64.0, 0.12]);
         assert_eq!(parts.first().unwrap().uv0.x, 0.055);
         for w in parts.windows(2) {
             assert_eq!(w[0].uv1.x, w[1].uv0.x, "the parts follow on");
         }
+    }
+
+    /// A rail knot a rounding inside a piece's end (#32511, from review): the piece is
+    /// bounded on the one rail span at its middle, so it must not reach past the knot into the
+    /// next span, however little. It was dropped as the end itself with `merge_close`, and the
+    /// sliver beyond the knot bounded on the next span's polynomial, extrapolated. It is cut
+    /// there with `merge_close` as without.
+    #[test]
+    fn a_rail_knot_within_rounding_of_a_pieces_end_still_cuts_it() {
+        let k = Kernel::default();
+        let patches = BezierPatches::of(&k, &plane(64)).unwrap();
+        let lines = knot_lines(&patches.rectangles().unwrap());
+        let seg = Segment {
+            uv0: Point2::new(0.11, 0.5),
+            t0: 0.0,
+            uv1: Point2::new(0.12, 0.5),
+            t1: 1.0,
+            depth: 0,
+        };
+        for knot in [1e-12, 1.0 - 1e-12] {
+            for merge_close in [false, true] {
+                let parts = cut(seg, &lines, &[knot], merge_close).expect("cut at the knot");
+                assert_eq!(parts.len(), 2, "{knot} {merge_close}");
+                assert_eq!((parts[0].t0, parts[0].t1), (0.0, knot));
+                assert_eq!((parts[1].t0, parts[1].t1), (knot, 1.0));
+                assert_eq!(parts[0].uv1, parts[1].uv0);
+            }
+        }
+    }
+
+    /// A pcurve's cut (`merge_close`) at a rail knot whose point in the surface's parameters lies
+    /// a rounding off a knot line is moved onto the line: otherwise a later piece from there
+    /// would cross the line a rounding from its end, and the pcurve would have two knots a
+    /// rounding apart. Without `merge_close` the point stays on the line between the ends.
+    #[test]
+    fn a_pcurve_cut_moves_onto_a_knot_line_within_rounding() {
+        let k = Kernel::default();
+        let patches = BezierPatches::of(&k, &plane(64)).unwrap();
+        let lines = knot_lines(&patches.rectangles().unwrap());
+        // just past the line u = 8 / 64 all along, crossing no line
+        let seg = Segment {
+            uv0: Point2::new(0.125 + 1e-11, 0.25),
+            t0: 0.0,
+            uv1: Point2::new(0.125 + 3e-11, 0.75),
+            t1: 1.0,
+            depth: 0,
+        };
+        let moved = cut(seg, &lines, &[0.5], true).expect("cut at the rail knot");
+        assert_eq!(moved.len(), 2);
+        assert_eq!(moved[0].uv1, Point2::new(0.125, 0.5));
+        assert_eq!((moved[0].t1, moved[1].t0), (0.5, 0.5));
+        assert_eq!(moved[0].uv1, moved[1].uv0);
+        let kept = cut(seg, &lines, &[0.5], false).expect("cut at the rail knot");
+        assert!(kept[0].uv1.x > 0.125, "{:?}", kept[0].uv1);
     }
 
     /// The rail from x = 0 to 100 crosses the 255 knot lines of a plane in 256 spans along u, and
