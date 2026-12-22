@@ -8428,7 +8428,9 @@ fn blend_running_out(
         }
         // The part as cut is kept unless it came apart and what came loose can be left
         // standing. A failure here leaves it so too, except a stop.
-        if !p.concave && !p.cut_together {
+        // What stands on a swallowed strip stands on neither face the round runs on to: it would
+        // be carried down askew, so the part coming apart is refused below.
+        if !p.concave && !p.cut_together && which != RunOutPlan::PastOverlappingStrips {
             match leaving_what_stands(out, &blended, &pieces, p) {
                 Ok(Some(standing)) => blended = standing,
                 Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
@@ -8896,14 +8898,13 @@ fn without_run_out_marks(b: &mut Brep) -> solidcore::Result<()> {
     Ok(())
 }
 
-/// The pieces of `within` that hold `p`'s inside point, each as a body. A piece is made from
+/// The pieces of `within`, each as a body with where its corners are. A piece is made from
 /// `within`'s record, which carries no attribute: each face of it takes the mark
 /// ([`RunOutMade`]) of the face of `within` it is.
 ///
 /// # Errors
-/// The kernel's errors from the record, the classification and the marks.
-fn blend_pieces(within: &Body, p: &solidcore::blend::run_out::RunOut) -> Result<Vec<Body>> {
-    let inside = [p.inside.x, p.inside.y, p.inside.z];
+/// The kernel's errors from the record and the marks.
+fn marked_pieces(within: &Body) -> Result<Vec<(Body, Vec<Vec3>)>> {
     let (record, order) = within.to_record()?;
     let marked: Vec<bool> = {
         let b = within.lock();
@@ -8917,21 +8918,36 @@ fn blend_pieces(within: &Body, p: &solidcore::blend::run_out::RunOut) -> Result<
     for region in record.material_regions() {
         let part = record.part(&[region]).map_err(|_| Error::Exception)?;
         let (piece, made) = Body::from_record(&part.brep, true)?;
+        if made.faces.len() != part.faces.len() {
+            return Err(Error::Exception);
+        }
+        let mut b = piece.lock();
+        for (&f, &from) in made.faces.iter().zip(&part.faces) {
+            if *marked.get(from as usize).ok_or(Error::Exception)? {
+                b.add_attribute(
+                    EntityRef::Face(f),
+                    Attribute::application(RUN_OUT_MADE_ID, Behavior::Copy, RunOutMade),
+                )
+                .map_err(status)?;
+            }
+        }
+        drop(b);
+        let corners = part.brep.vertices.iter();
+        let corners = corners.map(|v| Vec3::new(v.point[0], v.point[1], v.point[2]));
+        pieces.push((piece, corners.collect()));
+    }
+    Ok(pieces)
+}
+
+/// The pieces of `within` that hold `p`'s inside point, each as a body ([`marked_pieces`]).
+///
+/// # Errors
+/// The kernel's errors from the record, the classification and the marks.
+fn blend_pieces(within: &Body, p: &solidcore::blend::run_out::RunOut) -> Result<Vec<Body>> {
+    let inside = [p.inside.x, p.inside.y, p.inside.z];
+    let mut pieces = Vec::new();
+    for (piece, _) in marked_pieces(within)? {
         if piece.classify_point(inside)? == crate::PointClass::Inside {
-            let mut b = piece.lock();
-            if made.faces.len() != part.faces.len() {
-                return Err(Error::Exception);
-            }
-            for (&f, &from) in made.faces.iter().zip(&part.faces) {
-                if *marked.get(from as usize).ok_or(Error::Exception)? {
-                    b.add_attribute(
-                        EntityRef::Face(f),
-                        Attribute::application(RUN_OUT_MADE_ID, Behavior::Copy, RunOutMade),
-                    )
-                    .map_err(status)?;
-                }
-            }
-            drop(b);
             pieces.push(piece);
         }
     }
@@ -8939,33 +8955,24 @@ fn blend_pieces(within: &Body, p: &solidcore::blend::run_out::RunOut) -> Result<
 }
 
 /// The pieces of `within`, the material of `of` in a run-out's prism, that lie between the flat
-/// faces its edge ends on, each as a body; `None` where a piece reaches through one of those faces
-/// or together they are not what the blend `takes`.
+/// faces its edge ends on, each as a body ([`marked_pieces`]); `None` where a piece reaches
+/// through one of those faces or together they are not what the blend `takes`.
 ///
 /// # Errors
-/// The kernel's errors from the record and the volumes.
+/// The kernel's errors from the record, the marks and the volumes.
 fn pieces_between_ends(
     within: &Body,
     of: &Body,
     takes: &solidcore::blend::run_out::Takes,
 ) -> Result<Option<Vec<Body>>> {
-    let (record, _) = within.to_record()?;
     let mut pieces = Vec::new();
     let mut volumes = Vec::new();
-    for region in record.material_regions() {
-        let part = record.part(&[region]).map_err(|_| Error::Exception)?;
-        let corners: Vec<Vec3> = part
-            .brep
-            .vertices
-            .iter()
-            .map(|v| Vec3::new(v.point[0], v.point[1], v.point[2]))
-            .collect();
+    for (piece, corners) in marked_pieces(within)? {
         match takes.between_ends(&corners) {
             Some(true) => {}
             Some(false) => continue,
             None => return Ok(None),
         }
-        let (piece, _) = Body::from_record(&part.brep, true)?;
         volumes.push(piece.volume(1e-10)?);
         pieces.push(piece);
     }
