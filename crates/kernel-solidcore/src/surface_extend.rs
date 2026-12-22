@@ -1690,7 +1690,60 @@ fn too_long(r: &Refusal) -> bool {
 /// refusal naming the distance it builds at, else the last). A failure of the work itself
 /// ([`halts`]: it was stopped, or the kernel failed inside) ends the search there: it is the
 /// answer, and no other length is tried.
-fn searched<T>(first: f64, longest: f64, target: &str, mut attempt: impl FnMut(f64) -> Attempted<Option<T>>) -> Result<Reach<T>> {
+fn searched<T>(first: f64, longest: f64, target: &str, attempt: impl FnMut(f64) -> Attempted<Option<T>>) -> Result<Reach<T>> {
+    Ok(searched_or_unmet(first, longest, target, attempt)?)
+}
+
+/// Why an extension up to a target doesn't end on it ([`extend_if_it_reaches`]): told by where it
+/// failed, never by its words.
+enum Unmet {
+    /// The extension was built, at every length its surface carries, and the target doesn't stop
+    /// it: it isn't reached. A geometric answer.
+    Short(KernelError),
+    /// The extension can't be built or checked, or the work failed or was stopped.
+    Other(KernelError),
+}
+
+impl From<KernelError> for Unmet {
+    fn from(e: KernelError) -> Self {
+        Unmet::Other(e)
+    }
+}
+
+impl From<Unmet> for KernelError {
+    fn from(e: Unmet) -> Self {
+        match e {
+            Unmet::Short(e) | Unmet::Other(e) => e,
+        }
+    }
+}
+
+/// `body` extended naturally past the edges picked at `at` up to `limit` (a tool's surface or a
+/// whole body), as [`extend_surface`] extends it, or `None` where the extension doesn't reach it
+/// ([`Unmet::Short`]). Any other refusal or failure is an error.
+pub(crate) fn extend_if_it_reaches(body: &Body, at: &[Vec3], limit: ExtendLimit) -> Result<Option<Body>> {
+    body.require_brep("extend")?;
+    let picked = picked_edges(&crate::native::brep_record(body)?, body.size(), at)?;
+    let made = match limit {
+        ExtendLimit::UpTo(tool) => up_to_or_unmet(body, at, &picked, tool, ExtendMode::Natural),
+        ExtendLimit::UpToBody(target) => up_to_body_or_unmet(body, at, &picked, target, ExtendMode::Natural).map(|(out, _)| out),
+        _ => return Err(KernelError::Internal("extend: only an extension up to a target reaches it or not".into())),
+    };
+    match made {
+        Ok(out) => Ok(Some(out)),
+        Err(Unmet::Short(_)) if !stopped() => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+/// [`searched`], telling a target not reached because the surface carries no longer extension
+/// ([`Unmet::Short`]) from any other failure.
+fn searched_or_unmet<T>(
+    first: f64,
+    longest: f64,
+    target: &str,
+    mut attempt: impl FnMut(f64) -> Attempted<Option<T>>,
+) -> std::result::Result<Reach<T>, Unmet> {
     let mut refused = None;
     let mut past: Option<Refusal> = None;
     let mut halted: Option<KernelError> = None;
@@ -1723,12 +1776,12 @@ fn searched<T>(first: f64, longest: f64, target: &str, mut attempt: impl FnMut(f
         },
     );
     if let Some(e) = halted {
-        return Err(e);
+        return Err(e.into());
     }
-    match (found?, refused, past) {
+    match (found.map_err(KernelError::from)?, refused, past) {
         (Reach::Cut(cut), ..) => Ok(Reach::Cut(cut)),
-        (_, Some(e), _) => Err(e),
-        (Reach::Folded, None, Some(r)) => Err(short_of(r, target)),
+        (_, Some(e), _) => Err(e.into()),
+        (Reach::Folded, None, Some(r)) => Err(Unmet::Short(short_of(r, target))),
         (found, None, _) => Ok(found),
     }
 }
@@ -1799,6 +1852,11 @@ pub(crate) fn stopped() -> bool {
 /// target narrower than the extension). A side run on free is checked as it is kept, after the
 /// cut.
 fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, mode: ExtendMode) -> Result<Body> {
+    Ok(up_to_or_unmet(body, at, picked, tool, mode)?)
+}
+
+/// [`up_to`], telling a target the extension doesn't reach from any other failure.
+fn up_to_or_unmet(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, mode: ExtendMode) -> std::result::Result<Body, Unmet> {
     let longest = body.size().max(1e-6) * REACH;
     let first = first_length(body, body.record(), picked.iter().map(|(e, _)| *e), toward_tool(tool), longest);
     // the cut's first refusal (the target misses the extension), said where no length reaches it
@@ -1823,17 +1881,17 @@ fn up_to(body: &Body, at: &[Vec3], picked: &[(usize, usize)], tool: &SplitTool, 
         }
         Ok(Some((crate::record::after(cut, &long, &crate::record::counts(&[body])), free)))
     };
-    let out = match searched(first, longest, "target", attempt)? {
+    let out = match searched_or_unmet(first, longest, "target", attempt)? {
         Reach::Cut(cut) => cut,
         Reach::Missed => {
-            return Err(
-                missed.unwrap_or_else(|| KernelError::Invalid("the extension never reaches the face it extends up to (all along the edges)".into()))
-            );
+            return Err(Unmet::Short(
+                missed.unwrap_or_else(|| KernelError::Invalid("the extension never reaches the face it extends up to (all along the edges)".into())),
+            ));
         }
         Reach::Folded => {
-            return Err(KernelError::Invalid(
+            return Err(Unmet::Short(KernelError::Invalid(
                 "the extension folds over itself or leaves its surface before it reaches the face it extends up to".into(),
-            ));
+            )));
         }
     };
     let (out, free) = out;
@@ -1998,11 +2056,24 @@ fn never_meets(e: &KernelError) -> bool {
 /// it meets first, as the whole extension is: a body smaller than the extension (a lid narrower
 /// than the edge) is still reached.
 fn up_to_body(body: &Body, at: &[Vec3], picked: &[(usize, usize)], target: &Body, mode: ExtendMode) -> Result<(Body, Vec<usize>)> {
+    Ok(up_to_body_or_unmet(body, at, picked, target, mode)?)
+}
+
+/// [`up_to_body`], telling a body that doesn't stop the extension from any other failure.
+fn up_to_body_or_unmet(
+    body: &Body,
+    at: &[Vec3],
+    picked: &[(usize, usize)],
+    target: &Body,
+    mode: ExtendMode,
+) -> std::result::Result<(Body, Vec<usize>), Unmet> {
     let inside = inside_points(body)?;
     let reach = reach_of(body, at, target)?;
     let first = first_length(body, body.record(), picked.iter().map(|(e, _)| *e), toward_body(target), reach);
     let mut missed = None;
     let mut shortened = false;
+    // the whole extension was built, and neither the body nor its faces extended stop it
+    let mut unstopped = false;
     // the longest shortened extension that missed part of the body, with its sides run on free
     // and the stop's refusal: where no length is cut whole, the faces it meets first may still
     // stop it
@@ -2021,14 +2092,17 @@ fn up_to_body(body: &Body, at: &[Vec3], picked: &[(usize, usize)], target: &Body
                 Ok(None)
             }
             // the whole extension passes the body by in part: the faces it meets first stop it
-            Err(e) if never_meets(&e) => Ok(met_first(body, &long, &grown, &inside, target, e).map(|cut| Some((cut, free)))?),
+            Err(e) if never_meets(&e) => {
+                let cut = met_first(body, &long, &grown, &inside, target, e).inspect_err(|e| unstopped |= matches!(e, KernelError::Invalid(_)))?;
+                Ok(Some((cut, free)))
+            }
             Err(e) => Err(e.into()),
         }
     };
-    let found = searched(first, reach, "body", attempt);
+    let found = searched_or_unmet(first, reach, "body", attempt);
     match &found {
         Ok(Reach::Cut(_)) => {}
-        Err(e) if halts(e) => {}
+        Err(Unmet::Short(e) | Unmet::Other(e)) if halts(e) => {}
         // No length was stopped whole by the body as it is (missed in part, or a longer one
         // lengthening again failed): a body smaller than the extension (part of the longest
         // shortened one never meets it) is stopped by the faces it meets first, as where the
@@ -2042,21 +2116,27 @@ fn up_to_body(body: &Body, at: &[Vec3], picked: &[(usize, usize)], target: &Body
                         crosses_nothing_now(&cut.0, &free)?;
                         return Ok(cut);
                     }
-                    Err(e) if halts(&e) => return Err(e),
+                    Err(e) if halts(&e) => return Err(e.into()),
                     Err(_) => {}
                 }
             }
         }
     }
+    let found = found.map_err(|e| match e {
+        Unmet::Other(e) if unstopped && !halts(&e) => Unmet::Short(e),
+        e => e,
+    });
     let (out, free) = match found? {
         Reach::Cut(cut) => cut,
         Reach::Missed => {
-            return Err(missed.unwrap_or_else(|| KernelError::Invalid("part of the extension never meets the body it would extend up to".into())));
+            return Err(Unmet::Short(
+                missed.unwrap_or_else(|| KernelError::Invalid("part of the extension never meets the body it would extend up to".into())),
+            ));
         }
         Reach::Folded => {
-            return Err(KernelError::Invalid(
+            return Err(Unmet::Short(KernelError::Invalid(
                 "the extension folds over itself or leaves its surface before it reaches the body it extends up to".into(),
-            ));
+            )));
         }
     };
     // A side run on free is checked as it is kept, after the cut.
@@ -2779,15 +2859,15 @@ const CROSSING_HALVINGS: usize = 6;
 /// until they meet, and ended there: `None` where they don't, however far they can be continued.
 /// Both are continued by the same length, searched for as an extension up to a target is
 /// ([`searched`]: from a little past the least that can reach the other's bounds, at most
-/// [`REACH`] sizes of the larger), so the answer is the same whichever is `a`. It is accepted
+/// `within` and [`REACH`] sizes of the larger), so the answer is the same whichever is `a`. It is accepted
 /// only where each cuts the other all along ([`Facing::ended_at`]) and the two end on each
 /// other: continued far enough to cross twice, each could end at its own first crossing, and a
 /// length between that and the last at which they were apart has only the nearer one. The
 /// histories are over `[a.body]` and `[b.body]`.
-pub(crate) fn extend_to_meet(a: &Facing, b: &Facing) -> Result<Option<(Body, Body)>> {
+pub(crate) fn extend_to_meet(a: &Facing, b: &Facing, within: f64) -> Result<Option<(Body, Body)>> {
     let picks = |x: &Facing| picked_edges(&crate::native::brep_record(x.body)?, x.body.size(), x.at);
     let (pa, pb) = (picks(a)?, picks(b)?);
-    let longest = a.body.size().max(b.body.size()).max(1e-6) * REACH;
+    let longest = within.min(a.body.size().max(b.body.size()).max(1e-6) * REACH);
     let least = |x: &Facing, picked: &[(usize, usize)], other: &Facing| {
         first_length(x.body, x.body.record(), picked.iter().map(|(e, _)| *e), toward_body(other.body), longest)
     };
@@ -2820,6 +2900,21 @@ pub(crate) fn extend_to_meet(a: &Facing, b: &Facing) -> Result<Option<(Body, Bod
         Reach::Missed | Reach::Folded if stopped() => return Err(KernelError::Stopped("extend: stopped".into())),
         Reach::Missed | Reach::Folded => None,
     })
+}
+
+/// Whether `x`, continued past its edges, ends on `other` as it is, cut by it all along
+/// ([`Facing::ended_at`]), extended no more than `within`.
+pub(crate) fn reaches_all_along(x: &Facing, other: &Body, within: f64) -> Result<bool> {
+    let picked = picked_edges(&crate::native::brep_record(x.body)?, x.body.size(), x.at)?;
+    let longest = within.min(x.body.size().max(1e-6) * REACH);
+    let first = first_length(x.body, x.body.record(), picked.iter().map(|(e, _)| *e), toward_body(other), longest);
+    let attempt = |length: f64| -> Attempted<Option<Body>> { Ok(x.ended_at(&x.continued(&picked, length)?, other)?) };
+    match searched_or_unmet(first, longest, "other surface", attempt) {
+        Ok(Reach::Cut(_)) => Ok(true),
+        Ok(Reach::Missed | Reach::Folded) | Err(Unmet::Short(_)) if !stopped() => Ok(false),
+        Ok(_) => Err(KernelError::Stopped("extend: stopped".into())),
+        Err(e) => Err(e.into()),
+    }
 }
 
 // ---- Law extension -------------------------------------------------------------------------
