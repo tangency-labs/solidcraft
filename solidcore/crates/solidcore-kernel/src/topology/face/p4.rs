@@ -724,10 +724,14 @@ impl<'a> TrimmedFace<'a> {
     /// equal pieces no longer than the box's height in v over `counts[1]` (at least one a span);
     /// the point at the middle of each piece stands for the strip's width times the piece's
     /// length times the area element there ([`FaceSurfaceSample::jacobian`]). The areas sum to
-    /// the midpoint rule's value of the face's area, which tends to it as the counts grow.
+    /// the midpoint rule's value of the face's area, which tends to it as the counts grow. Then
+    /// the points of its trims, standing for no area ([`TrimmedFace::boundary_samples`], each
+    /// curve at twice the larger count plus one points, from 2 to 257, its ends among them):
+    /// the middles of the pieces keep half a piece from the edges, where two faces meet, and the
+    /// vertices.
     ///
     /// # Errors
-    /// Counts of zero, or failure to classify a line or evaluate the surface.
+    /// Counts of zero, or failure to classify a line, sample a trim or evaluate the surface.
     pub fn area_samples(&mut self, counts: [u32; 2]) -> Result<Vec<(Point3, f64)>> {
         let [nu, nv] = counts;
         if nu == 0 || nv == 0 {
@@ -748,6 +752,12 @@ impl<'a> TrimmedFace<'a> {
                     out.push((s.point, s.jacobian * du * dv));
                 }
             }
+        }
+        let along = nu.max(nv).saturating_mul(2).saturating_add(1).clamp(2, 257);
+        let along = u16::try_from(along).unwrap_or(257);
+        for uv in self.boundary_samples(along)? {
+            self.kernel.check_cancelled(OP)?;
+            out.push((self.sample(uv)?.point, 0.0));
         }
         Ok(out)
     }

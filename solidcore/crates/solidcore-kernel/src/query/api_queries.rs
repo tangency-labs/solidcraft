@@ -1036,7 +1036,9 @@ const AREA_SPACING_ROUNDS: usize = 40;
 /// that cutting would give more than `max` pieces, the spacing grows until it gives at most
 /// `max`, or until it is as long as the longest face, where each face is one piece. A line
 /// across a face gives one point more than its share for each further span its trims cut it
-/// into, and every face that can be sampled gives at least one point. Every point is the surface's own,
+/// into, and every face that can be sampled gives at least one point. The points of its trims
+/// come too, standing for no area (outside the count of `max`), so that the edges where faces
+/// meet and the vertices are read. Every point is the surface's own,
 /// evaluated at its parameters, not a point of a mesh. A face that cannot be opened, cut or
 /// evaluated gives none and is listed in [`AreaSamples::unsampled`].
 ///

@@ -82,7 +82,8 @@ pub struct AreaSample {
     pub face: usize,
     /// The point, on the face's own surface inside its trims, in model coordinates (mm).
     pub point: [f64; 3],
-    /// The area of the face it stands for (mm²).
+    /// The area of the face it stands for (mm²); 0 for a point of the face's trims, read so
+    /// that the edges and vertices are too.
     pub area: f64,
 }
 

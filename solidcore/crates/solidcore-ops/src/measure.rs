@@ -3618,7 +3618,7 @@ pub struct AreaSample {
     pub face: usize,
     /// The point, on the face's surface inside its trims.
     pub point: [f64; 3],
-    /// The area of the face it stands for (mm²).
+    /// The area of the face it stands for (mm²); 0 for a point of the face's trims.
     pub area: f64,
 }
 
@@ -6059,10 +6059,11 @@ pub(crate) mod tests {
 
     /// Each face's points of a 2 × 3 × 4 box, 0.45 apart: a face a × b is cut into
     /// ⌈a / 0.45⌉ × ⌈b / 0.45⌉ pieces (the sides 2, 3 and 4 into 5, 7 and 9), so the box has
-    /// 2 (5·7 + 5·9 + 7·9) = 286 points, face by face in record order. Each lies inside its face,
-    /// a side of the box (one coordinate at 0 or at the box's size, the other two strictly
-    /// between), and a face's points stand for its area a·b and centre exactly: the midpoint rule
-    /// on a plane (constant area element) with equal pieces gives both.
+    /// 2 (5·7 + 5·9 + 7·9) = 286 points with an area, face by face in record order. Each lies
+    /// inside its face, a side of the box (one coordinate at 0 or at the box's size, the other two
+    /// strictly between), and a face's points stand for its area a·b and centre exactly: the
+    /// midpoint rule on a plane (constant area element) with equal pieces gives both. The points
+    /// of its edges stand for no area, lie on the face's sides and take in its four corners.
     #[test]
     fn area_samples_cover_each_face_of_a_box_with_its_area() {
         all_fixes();
@@ -6072,10 +6073,14 @@ pub(crate) mod tests {
         let s = b.area_samples(&o, 0.45, 1_000_000).unwrap();
         assert_eq!(s.spacing, 0.45);
         assert!(s.unsampled.is_empty(), "{:?}", s.unsampled);
-        assert_eq!(s.points.len(), 286);
+        assert_eq!(s.points.iter().filter(|p| p.area > 0.0).count(), 286);
         assert!(s.points.windows(2).all(|w| w[0].face <= w[1].face));
         for f in 0..o.faces.len() {
-            let on: Vec<_> = s.points.iter().filter(|p| p.face == f).collect();
+            let (on, edge): (Vec<&AreaSample>, Vec<&AreaSample>) = s
+                .points
+                .iter()
+                .filter(|p| p.face == f)
+                .partition(|p| p.area > 0.0);
             let first = on[0].point;
             let k = (0..3)
                 .find(|&i| first[i].abs() < 1e-12 || (first[i] - size[i]).abs() < 1e-12)
@@ -6087,6 +6092,23 @@ pub(crate) mod tests {
                 for m in [i, j] {
                     assert!(p.point[m] > 0.0 && p.point[m] < size[m], "face {f}: {p:?}");
                 }
+            }
+            for p in &edge {
+                assert!((p.point[side] - level).abs() < 1e-12, "face {f}: {p:?}");
+                let at_side =
+                    |m: usize| p.point[m].abs() < 1e-12 || (p.point[m] - size[m]).abs() < 1e-12;
+                assert!(at_side(i) || at_side(j), "face {f}: {p:?}");
+            }
+            for corner in [
+                [0.0, 0.0],
+                [size[i], 0.0],
+                [0.0, size[j]],
+                [size[i], size[j]],
+            ] {
+                let found = edge.iter().any(|p| {
+                    (p.point[i] - corner[0]).abs() < 1e-12 && (p.point[j] - corner[1]).abs() < 1e-12
+                });
+                assert!(found, "face {f}: no point at its corner {corner:?}");
             }
             let area: f64 = on.iter().map(|p| p.area).sum();
             let want = size[i] * size[j];
@@ -6115,7 +6137,7 @@ pub(crate) mod tests {
         // The smallest spacing there is starts at the one the points asked for allow.
         let s = b.area_samples(&o, f64::MIN_POSITIVE, 1000).unwrap();
         assert!(
-            s.points.len() <= 1000 && s.spacing > 0.1,
+            s.points.iter().filter(|p| p.area > 0.0).count() <= 1000 && s.spacing > 0.1,
             "{} at {}",
             s.points.len(),
             s.spacing
@@ -6156,10 +6178,13 @@ pub(crate) mod tests {
             let [x, y, z] = p.point;
             let r2 = x * x + y * y;
             if body.face_plane_normal(&o, p.face).unwrap().is_none() {
-                assert!((r2 - 36.0).abs() < 1e-9 && z > 0.0 && z < 4.0, "{p:?}");
+                assert!(
+                    (r2 - 36.0).abs() < 1e-9 && (0.0..=4.0).contains(&z),
+                    "{p:?}"
+                );
             } else {
                 assert!(
-                    r2 < 36.0 && (z.abs() < 1e-12 || (z - 4.0).abs() < 1e-12),
+                    r2 < 36.0 + 1e-9 && (z.abs() < 1e-12 || (z - 4.0).abs() < 1e-12),
                     "{p:?}"
                 );
                 ends[usize::from(z > 2.0)] += p.area;
@@ -6195,7 +6220,7 @@ pub(crate) mod tests {
             .collect();
         assert!(
             top.iter()
-                .all(|p| p.point[0] * p.point[0] + p.point[1] * p.point[1] > 4.0),
+                .all(|p| p.point[0] * p.point[0] + p.point[1] * p.point[1] > 4.0 - 1e-9),
             "{top:?}"
         );
         let area: f64 = top.iter().map(|p| p.area).sum();
@@ -6204,7 +6229,8 @@ pub(crate) mod tests {
 
         let few = body.area_samples(&o, h, 60).unwrap();
         assert!(few.spacing > h, "{}", few.spacing);
-        assert!(few.points.len() <= 120, "{}", few.points.len());
+        let pieces = few.points.iter().filter(|p| p.area > 0.0).count();
+        assert!(pieces <= 120, "{pieces}");
         let sides: Vec<usize> = (0..o.faces.len())
             .filter(|&f| {
                 body.face_plane_normal(&o, f)
