@@ -81,14 +81,6 @@ pub(crate) fn plate() -> Session {
     s
 }
 
-/// Takes the default title block off the open drawing's first sheet, so a fixture that is not about
-/// its mass has no volume to wait for: the provider's last work would be their measure.
-fn without_title_block(s: &mut Session) {
-    let mut d = (**s.drawing("test").unwrap()).clone();
-    Arc::make_mut(&mut d.sheets[0]).set_title_block(None);
-    s.doc_mut().put_drawing(Arc::new(d));
-}
-
 /// [`front_and_top`]'s drawing of the design `s`.
 fn front_and_top_of(mut s: Session) -> (Session, u64, [u64; 2]) {
     run(&mut s, "drawing.create", json!({}));
@@ -151,6 +143,13 @@ pub(crate) fn in_the_model(s: &mut Session, id: &str, p: Value) -> Value {
 /// `s` saved to a file called `file` (its extension picks the form) and opened from it in a new
 /// session, with its drawing `drawing` open there.
 pub(crate) fn reopened(s: &mut Session, drawing: u64, file: &str) -> Session {
+    let mut opened = opened_from_file(s, file);
+    run(&mut opened, "drawing.open", json!({"drawing": ids::encode(drawing)}));
+    opened
+}
+
+/// [`reopened`], with no drawing opened yet.
+fn opened_from_file(s: &mut Session, file: &str) -> Session {
     // A folder of each call's own: tests run side by side in one process.
     static CALLS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
     let folder = crate::tests::Folder::new(&format!("reopened-{}", CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
@@ -158,7 +157,16 @@ pub(crate) fn reopened(s: &mut Session, drawing: u64, file: &str) -> Session {
     run(s, "file.save", json!({"path": path}));
     let mut opened = Session::default();
     run(&mut opened, "doc.open", json!({"path": path}));
-    run(&mut opened, "drawing.open", json!({"drawing": ids::encode(drawing)}));
+    opened
+}
+
+/// `s`'s design and its drawing open, saved and opened from the file in a new session: with no body
+/// weighed, as a design just opened is. `drawing.open` is asked for the drawing's identity only, as
+/// its whole inspection (the default reply, `drawing.create`'s too) weighs the title block's mass.
+fn opened_cold(s: &mut Session) -> Session {
+    let drawing = ids::encode(s.open_drawing.unwrap());
+    let mut opened = opened_from_file(s, "cold.sc");
+    run(&mut opened, "drawing.open", json!({"drawing": drawing, "reply": "short"}));
     opened
 }
 
@@ -331,7 +339,6 @@ fn stroke_editor() -> (Session, u64, u64) {
     run(&mut s, "document.units", json!({"units":"in"}));
     run(&mut s, "parameters.add", json!({"name":"Inset","expression":"1 in"}));
     let drawing = run(&mut s, "drawing.create", json!({"name":"Strokes","units":"in"}));
-    without_title_block(&mut s);
     let made = run(&mut s, "drawing.sketch.create", json!({"owner":drawing["sheets"][0]["id"]}));
     let owner = ids::decode(made["drawing"].as_str().unwrap()).unwrap();
     let sketch = ids::decode(made["sketch"].as_str().unwrap()).unwrap();
@@ -1642,8 +1649,8 @@ fn adding_a_dimension_never_waits_for_its_texts_font() {
     assert!(inspected.get("layout").is_some() && inspected["layout_why"] != json!(waits), "{inspected}");
 }
 
-/// Bodies side by side, and a drawing of them whose default title block shows their mass: none is
-/// measured yet. The session and the sheet.
+/// Bodies side by side, and a drawing of them whose default title block shows their mass, opened from
+/// its file: none is measured yet. The session and the sheet.
 fn weighed_by_the_title_block() -> (Session, u64) {
     let mut s = Session::default();
     for i in 0..4 {
@@ -1651,9 +1658,9 @@ fn weighed_by_the_title_block() -> (Session, u64) {
         let block = json!({"length": 10, "width": 10, "height": 10, "corner": [30 * i, 0, 0], "body_name": name, "operation": "new_body"});
         run(&mut s, "solid.box", block);
     }
-    run(&mut s, "drawing.create", json!({}));
+    run(&mut s, "drawing.create", json!({"reply": "short"}));
     let sheet = s.drawing("test").unwrap().sheets[0].id;
-    (s, sheet)
+    (opened_cold(&mut s), sheet)
 }
 
 /// How many bodies of the model have no volume kept yet.
@@ -1671,6 +1678,7 @@ fn mass_shown(s: &Session) -> String {
 #[test]
 fn a_title_blocks_mass_is_set_once_its_volumes_are_measured() {
     let (mut s, sheet) = weighed_by_the_title_block();
+    assert_eq!(unmeasured(&s), 4, "no body is weighed yet");
     extract(&mut s, sheet).unwrap();
     assert_eq!(unmeasured(&s), 4);
     assert_eq!(next_kind(&mut s), Some("weigh"));
@@ -1687,6 +1695,7 @@ fn a_title_blocks_mass_is_set_once_its_volumes_are_measured() {
 #[test]
 fn a_job_measures_the_volumes_beside_the_window() {
     let (mut s, sheet) = weighed_by_the_title_block();
+    assert_eq!(unmeasured(&s), 4, "no body is weighed yet");
     extract(&mut s, sheet).unwrap();
     let job = begin(&mut s).expect("the volumes wait");
     assert!(matches!(job.0, Work::Weigh(_)) && job.view().is_none());
@@ -1709,6 +1718,8 @@ fn views_are_drawn_before_the_volumes_are_measured() {
     let documents = json!({"source": ids::encode(s.drawing("test").unwrap().sources[0].id), "component": 0});
     let block = solidcraft_geom::title_block::default_block();
     run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "title_block": block, "documents": documents}));
+    let mut s = opened_cold(&mut s);
+    assert_eq!(unmeasured(&s), 1, "no body is weighed yet");
     extract(&mut s, sheet).unwrap();
     let kinds = taken(&mut s);
     assert_eq!((kinds.first(), kinds.last()), (Some(&"view"), Some(&"weigh")), "{kinds:?}");
@@ -1722,6 +1733,8 @@ fn a_pictures_bands_come_before_the_volumes() {
     let documents = json!({"source": ids::encode(s.drawing("test").unwrap().sources[0].id), "component": 0});
     let block = solidcraft_geom::title_block::default_block();
     run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "title_block": block, "documents": documents}));
+    let mut s = opened_cold(&mut s);
+    assert_eq!(unmeasured(&s), 1, "no body is weighed yet");
     extract(&mut s, sheet).unwrap();
     assert_eq!(taken(&mut s), ["view", "picture setup", "bands", "weigh"]);
     assert_eq!(unmeasured(&s), 0);
@@ -1743,10 +1756,10 @@ fn a_parts_lists_masses_are_measured_beside_the_window() {
     let sheet = d.sheets[0].id;
     s.doc_mut().put_drawing(Arc::new(d));
     run(&mut s, "drawing.table.add", json!({"sheet": ids::encode(sheet), "kind": "parts_list"}));
-    let cold = unmeasured(&s);
-    assert!(cold > 0, "nothing is weighed before the sheet is read");
+    let mut s = opened_cold(&mut s);
+    assert_eq!(unmeasured(&s), 2, "no body is weighed yet");
     let unweighed = extract(&mut s, sheet).unwrap();
-    assert_eq!(unmeasured(&s), cold, "the list weighed on the caller's thread");
+    assert_eq!(unmeasured(&s), 2, "the list weighed on the caller's thread");
     assert_eq!(next_kind(&mut s), Some("weigh"));
     let before = bytes(&unweighed.scene);
     let shown = settled(&mut s, sheet);
@@ -1760,14 +1773,17 @@ fn a_parts_lists_masses_are_measured_beside_the_window() {
 #[test]
 fn a_model_change_while_the_volumes_are_measured_leaves_the_rest_to_the_next_read() {
     let (mut s, sheet) = weighed_by_the_title_block();
+    assert_eq!(unmeasured(&s), 4, "no body is weighed yet");
     extract(&mut s, sheet).unwrap();
     let job = begin(&mut s).expect("the volumes wait");
-    let drawing = json!({"drawing": ids::encode(s.open_drawing.unwrap())});
+    // Its identity alone, as the whole inspection would weigh the new body here.
+    let drawing = json!({"drawing": ids::encode(s.open_drawing.unwrap()), "reply": "short"});
     run(&mut s, "drawing.close", json!({}));
     run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [200, 0, 0], "body_name": "Late", "operation": "new_body"}));
     run(&mut s, "drawing.open", drawing);
     // Whether the answer is taken or not, the bodies it measured stay measured.
     finish(&mut s, job.run());
+    assert!(unmeasured(&s) > 0, "the new body is not weighed yet");
     extract(&mut s, sheet).unwrap();
     assert_eq!(next_kind(&mut s), Some("weigh"), "the new body's volume is missing");
     let shown = settled(&mut s, sheet);
@@ -1790,6 +1806,7 @@ fn a_title_blocks_material_is_shown_without_weighing() {
     }
     let documents = json!({"source": ids::encode(source), "component": 0});
     run(&mut s, "drawing.sheet.set", json!({"sheet": ids::encode(sheet), "title_block": block, "documents": documents}));
+    assert_eq!(unmeasured(&s), 4, "no body is weighed yet");
     let shown = settled(&mut s, sheet);
     assert_eq!(unmeasured(&s), 4, "no volume was measured");
     assert!(next_kind(&mut s).is_none(), "and none waits to be");
@@ -1811,6 +1828,9 @@ fn held_with_a_mass() -> (Session, u64) {
     run(&mut s, "drawing.close", json!({}));
     let block = s.doc.features[0].id;
     run(&mut s, "timeline.edit", json!({"feature": block.to_string(), "set": {"height": 40}}));
+    // Its identity alone, as the whole inspection would weigh the changed body here.
+    let mut drawing = drawing;
+    drawing["reply"] = json!("short");
     run(&mut s, "drawing.open", drawing);
     (s, sheet)
 }
@@ -1821,6 +1841,7 @@ fn held_with_a_mass() -> (Session, u64) {
 fn a_held_drawings_mass_is_measured_beside_the_window() {
     for by_job in [true, false] {
         let (mut s, sheet) = held_with_a_mass();
+        assert!(unmeasured(&s) > 0, "the changed body is not weighed yet");
         let held = extract(&mut s, sheet).unwrap();
         assert_eq!(run(&mut s, "drawing.status", json!({}))["held"], json!(true));
         assert!(unmeasured(&s) > 0, "the caller's thread measured a volume");
@@ -1846,6 +1867,7 @@ fn a_held_drawings_mass_is_measured_beside_the_window() {
 #[test]
 fn a_held_drawing_exports_its_mass_from_a_scratch_copy() {
     let (mut s, sheet) = held_with_a_mass();
+    assert!(unmeasured(&s) > 0, "the changed body is not weighed yet");
     extract(&mut s, sheet).unwrap();
     let unknown = mass_shown(&s);
     assert!(unmeasured(&s) > 0);
@@ -1859,6 +1881,7 @@ fn a_held_drawing_exports_its_mass_from_a_scratch_copy() {
 #[test]
 fn settling_for_a_picker_measures_no_volume() {
     let (mut s, sheet) = weighed_by_the_title_block();
+    assert_eq!(unmeasured(&s), 4, "no body is weighed yet");
     extract(&mut s, sheet).unwrap();
     let d = s.drawing("test").unwrap().clone();
     settle(&mut s, &d);
@@ -1872,6 +1895,7 @@ fn settling_for_a_picker_measures_no_volume() {
 #[test]
 fn a_body_whose_volume_cell_was_filled_for_another_shape_is_weighed_once() {
     let (mut s, sheet) = weighed_by_the_title_block();
+    assert_eq!(unmeasured(&s), 4, "no body is weighed yet");
     extract(&mut s, sheet).unwrap();
     let unknown = mass_shown(&s);
     let state = s.model.state();
@@ -1922,19 +1946,11 @@ fn a_title_blocks_text_follows_the_model_state_alone() {
 /// The volumes are measured beside the window, so after the read none is cached yet.
 #[test]
 fn extract_measures_no_volume_on_the_callers_thread() {
-    let mut s = Session::default();
-    for i in 0..4 {
-        let name = format!("Block {i}");
-        let block = json!({"length": 10, "width": 10, "height": 10, "corner": [30 * i, 0, 0], "body_name": name, "operation": "new_body"});
-        run(&mut s, "solid.box", block);
-    }
-    run(&mut s, "drawing.create", json!({}));
-    let sheet = s.drawing("test").unwrap().sheets[0].id;
-    let cold = |s: &Session| s.model.state().bodies.iter().filter(|body| !body.has_cached_volume()).count();
-    let before = cold(&s);
+    let (mut s, sheet) = weighed_by_the_title_block();
+    let before = unmeasured(&s);
     assert_eq!(before, 4, "no body is weighed before the sheet is read");
     extract(&mut s, sheet).unwrap();
-    assert_eq!(cold(&s), before, "reading the sheet measured a volume on its own thread");
+    assert_eq!(unmeasured(&s), before, "reading the sheet measured a volume on its own thread");
 }
 
 /// Closing the drawing drops its scenes and the world states they hold, and keeps each view's lines,
@@ -7936,7 +7952,6 @@ fn sheet_sketch_provider_extract_is_read_only_and_steps_one_sketch_at_a_time() {
     run(&mut s, "sketch.finish", json!({}));
     run(&mut s, "solid.box", json!({"length":5,"width":5,"height":5}));
     let drawing = run(&mut s, "drawing.create", json!({}));
-    without_title_block(&mut s);
     let first = run(&mut s, "drawing.sketch.create", json!({"owner":drawing["sheets"][0]["id"]}));
     let first = ids::decode(first["sketch"].as_str().unwrap()).unwrap();
     let sheet = s.drawing("test").unwrap().sheets[0].id;
@@ -9709,7 +9724,6 @@ fn shaded_front(at: [f64; 2]) -> (Session, u64, u64) {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length": 100, "width": 50, "height": 20, "body_name": "Block"}));
     run(&mut s, "drawing.create", json!({}));
-    without_title_block(&mut s);
     let p = json!({"sheet": "Sheet 1", "view": "front", "scale": "1:1", "position_mm": at, "visual_style": "shaded"});
     let id = ids::decode(run(&mut s, "drawing.view.base", p)["view"].as_str().unwrap()).unwrap();
     let sheet = s.drawing("test").unwrap().sheets[0].id;
