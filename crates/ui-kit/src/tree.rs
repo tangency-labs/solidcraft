@@ -546,7 +546,9 @@ pub(crate) fn tree_row_with_badges(
         right = grounding_rect.left() - t.space_4;
         let rect = Rect::from_center_size(grounding_rect.center(), vec2(t.space_12, t.space_12));
         let ink = if hover_on == 5 { t.text } else { t.text_dim };
-        badge(ui.painter(), rect, if grounded { "lock" } else { "lock-open" }, ink);
+        let lock = if grounded { "lock" } else { "lock-open" };
+        badge(ui.painter(), rect, lock, ink);
+        solidcraft_ui_registry::publish_rect(&format!("row_grounding:{lock}:{handle}"), rect);
         out.grounding_at = Some(rect.center());
         out.grounding_clicked = click_on == 5 && (resp.clicked() || resp.secondary_clicked());
     }
