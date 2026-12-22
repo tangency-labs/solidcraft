@@ -4,7 +4,7 @@ Status: draft for discussion. Checked against main at `2ad2afeedf` on 2026-12-22
 
 The [Surfacing milestone](https://github.com/tangency-labs/solidcraft/milestone/16) and #772 say which surface tools to build, and in what order. This page is about how those tools fit together, so that each new one behaves like the rest. The rules themselves are in `.agents/skills/solidcraft-surfaces/SKILL.md`; this page gives the reasons, the shared code, the names and the defaults.
 
-Everything here is a recommendation with its reason. If you disagree, please argue with the reason. Released names and defaults stay as they are, no existing tool has to be rewritten, and open PRs aren't held up.
+Everything here is a recommendation with its reason. bherbruck has agreed to 1, 2 and 7, and to 3 for fills (#36297, 2026-12-22). 8 is still to be decided, and so are the agent rules. If you disagree, please argue with the reason. Released names and defaults stay as they are, no existing tool has to be rewritten, and open PRs aren't held up.
 
 ## Why
 
@@ -40,7 +40,7 @@ There are about thirty `surface.*` commands, from many contributors. Most work w
 
 ## Default continuity
 
-**Recommendation: a tool starts at the lowest level that does its job.**
+**Recommendation: a tool starts at the lowest level that does its job.** Agreed for fills, which start at `g0`.
 
 | What the tool does | Starts at | Today |
 |---|---|---|
@@ -69,8 +69,8 @@ For new parameters. Released names stay, so scripts keep working.
 | Picked edges, faces | `edges`, `faces` | most tools already use them |
 | How smoothly surfaces meet | `continuity` | `g0` to `g4`, one word or one per side. Match says `order` and Extend says `mode` today. |
 | Gap that may be sewn shut | `gap_tolerance` | `inspect.continuity` already says `gap_tolerance_mm`; one word with three meanings can't be reused safely, so new tools split `tolerance` |
-| Distance from the ideal shape | `fit_tolerance` | as above |
-| How far something may move | `max_movement` | as above |
+| Distance from the ideal shape, or from the face it stands in for | `fit_tolerance` | as above. Rebuild Surface's and Morph's `tolerance` is this one. |
+| How far a shape that is meant to change may move | `max_movement` | as above. Fair's `tolerance` is this one. |
 | Follow smoothly joined faces or edges | `chain` | Surface Offset has it |
 | What happens where neighbours meet | `corners` | `extended`, `mitre`, `round` or `apart` |
 | Fullness | `crown` | Patch, Boundary and Loft have it; Blend says `bulge` |
@@ -83,10 +83,11 @@ For new parameters. Released names stay, so scripts keep working.
 - *Why:* it takes any number of places, and works on edges and faces.
 - *Against:* it is a second form beside Fillet's `start`, `radius2` and `mid`, which the variable Chamfer (#23595) follows. Both of those should stay as they are.
 - *What would change it:* wanting one form for solids and surfaces. Then new tools should use Fillet's.
-- The drafts #36286 and #36280 use an earlier form and would change. #35565 uses only the plain list.
+- *Agreed*, with Fillet's and Chamfer's form staying as it is. The drafts #36286 and #36280 are changing to it. #35565 uses only the plain list.
 
 **2. Moving an edge inward: share the code, keep both commands.** Inset Surface (#36052) moves a whole outline; Surface Extend with a negative distance (#35663) moves picked edges and trims their neighbours. Both measure along the surface.
 - *Against:* two ways to shrink a sheet. If Inset gains picked edges, one command is enough.
+- *Agreed.*
 
 **3. Default continuity:** see above.
 
@@ -114,10 +115,11 @@ For new parameters. Released names stay, so scripts keep working.
 - *When to use which:* Patch to close a hole you won't touch again, or for `g3` and `g4`. A T-spline to shape the result by hand. Match when you already have a surface and want one edge to meet another.
 - *Against:* moving a tool onto a shared block can change its results, so each move is its own PR under rules 1 and 2.
 
-**7. Class-A:** see below.
+**7. Class-A:** see below. The order is agreed, with measured continuity first.
 
 **8. Who decides: one named owner, as welds have (#24180).** The maintainer names the owner, this page is the record, and kernel changes still go through the solidcore owners.
 - *Against:* one person can become a bottleneck. The maintainer may prefer to decide.
+- *Not decided yet.*
 
 ## Toward Class-A
 
