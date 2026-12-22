@@ -741,7 +741,7 @@ mod tests {
                 curvatures: [0.0, 0.0],
                 jumps: [0.0, 0.0, 0.0],
             },
-            normal_angle_deg: normal_angle.to_degrees(),
+            normal_angle_deg: normal_angle * (180.0 / std::f64::consts::PI),
         }
     }
 
