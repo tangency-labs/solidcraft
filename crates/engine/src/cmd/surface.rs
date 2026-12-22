@@ -8240,6 +8240,35 @@ mod tests {
         assert!((area(&s, "Floor") - 200.0).abs() < 1e-6, "{}", area(&s, "Floor"));
     }
 
+    /// #36215's script: a floor (z = 0, x −10…10, y 0…10) and a half-round arch of radius 5 about
+    /// z = 1 along y = 2…8, both of whose ends stop 1 above the floor, trimmed by each other with
+    /// `extend` and stitched. The circle meets the floor at x = ±√24, where the floor is cut
+    /// (2√24 × 10 kept); both ends now run on round it down to the floor, through asin(1/5) more
+    /// each, so the arch is 5 (π + 2 asin(1/5)) × 6 and the sheet 204.310. The floor's two cuts
+    /// each sew to an arch end, each split where the arch's 6 ends (2 + 2 × 3 edges on the floor,
+    /// 4 on the arch, two shared: 10). Main came down at one end only: 198.268, 9 edges.
+    #[test]
+    fn mutual_trim_extends_both_ends_of_an_arch_short_of_the_floor() {
+        let mut s = Session::default();
+        let plane = |y: f64| json!({"origin": [0, y, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]});
+        run(&mut s, "sketch.create", json!({"name": "SF", "plane": plane(10.0)}));
+        run(&mut s, "sketch.line", json!({"points": [[-10, 0], [10, 0]], "ids": ["f1"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "SF", "curves": ["f1"], "distance": 10, "body_name": "Floor"}));
+        run(&mut s, "sketch.create", json!({"name": "SW", "plane": plane(8.0)}));
+        run(&mut s, "sketch.arc.center_point", json!({"center": [0, 1], "start": [5, 1], "sweep": 180, "id": "w1"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "SW", "curves": ["w1"], "distance": 6, "body_name": "Wall"}));
+        let trim = json!({"body": "Floor", "with": "Wall", "keep": [0, 5, 0], "keep_with": [0, 5, 6], "extend": true, "stitch": true});
+        run(&mut s, "surface.trim", trim);
+        let st = s.world_state().unwrap();
+        assert!(st.body("Wall").is_none(), "sewn into the floor");
+        let l = &st.body("Floor").unwrap().body;
+        assert_eq!((l.face_count(), l.edge_count()), (2, 10), "sewn under both ends");
+        let want = 20.0 * 24.0_f64.sqrt() + 30.0 * (std::f64::consts::PI + 2.0 * 0.2_f64.det_asin());
+        assert!((area(&s, "Floor") - want).abs() < 1e-6, "{} against {want}", area(&s, "Floor"));
+    }
+
     /// The issue's loft (#32917): a sheet through four fit-point splines (x 0…100, y 0…120)
     /// and a flat wall at x = 50 longer than it (y −10…130, z ±30). The sheet is continued
     /// straight past y = 0 and y = 120 to cut the wall, which keeps its whole length below the
