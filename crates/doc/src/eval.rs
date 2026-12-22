@@ -4657,6 +4657,11 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // the target's modelled place rather than where it is shown (#31347): they rebuild once.
         "extend-up-to-shown-31347".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::Remove { .. }) {
+        // Saved models predating a removed body's sheet going with it hold that sheet still, and
+        // gave its flat for the next body of its name: they rebuild once from here.
+        "remove-sheet-with-body".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::SurfaceExtend { picks_on_bodies: false, .. }) && !(doc.occurrences.is_empty() && doc.body_offsets.is_empty()) {
         // Saved extensions in a design with placed components read their points, kept in the
         // feature's component frame, on a sheet in another component where it is modelled

@@ -6,6 +6,8 @@
 //! in one undo step, so Undo shows the rebuilt body. The open says which body differed and how.
 //! A body a link's Import feature made is shown as rebuilt instead: it is the linked file's, and a
 //! saved copy in front of it would stop its component following the file through Update Links.
+//! So is a sheet metal body: its surfaces are what it is, and its flat pattern, DXF and bend table
+//! come from them, so a saved copy in front of it would not be the part they cut.
 //! A design whose rebuild matches is left exactly as it opened.
 //!
 //! The comparison is on the exact geometry, within the bodies' own tolerances: topology counts and
@@ -497,12 +499,12 @@ fn differing<'a>(saved: &'a ModelState, rebuilt: &ModelState) -> Vec<(&'a ModelB
 
 /// What came out differently in the press-in hardware the sheets of a design's saved model keep
 /// (`saved`), against the rebuild (`rebuilt`): a stud's or standoff's length (#30852). Its body is
-/// the same shape, so nothing is kept as saved: the hardware is shown as rebuilt. The sheets of
-/// the bodies in `skip` (kept as saved) are left out. One line for each sheet and feature.
-fn hardware_differing(saved: &ModelState, rebuilt: &ModelState, doc: &Document, skip: &[&str]) -> Vec<String> {
+/// the same shape, so nothing is kept as saved: the hardware is shown as rebuilt, as its sheet
+/// always is. One line for each sheet and feature.
+fn hardware_differing(saved: &ModelState, rebuilt: &ModelState, doc: &Document) -> Vec<String> {
     let length = |l: Option<f64>| l.map_or_else(|| "none".to_string(), |l| format!("{l:.3} mm"));
     let mut said = Vec::new();
-    for sheet in saved.surface_sheets.iter().filter(|sheet| !skip.contains(&sheet.body.as_str())) {
+    for sheet in &saved.surface_sheets {
         let Some(now) = rebuilt.surface_sheets.iter().find(|s| s.body == sheet.body) else { continue };
         for (i, mark) in sheet.hardware.iter().enumerate() {
             // The same mark rebuilt: its feature's mark in the same order (the hardware list keeps the
@@ -554,9 +556,8 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
     let Ok(saved_state) = saved.final_state() else { return Vec::new() };
     let rebuilt = s.model.state();
     let changes = differing(&saved_state, &rebuilt);
-    // The press-in hardware of the sheets whose bodies match: said, and shown as rebuilt.
-    let differing_bodies: Vec<&str> = changes.iter().map(|(body, _, _)| body.name.as_str()).collect();
-    let hardware = hardware_differing(&saved_state, &rebuilt, &s.doc, &differing_bodies);
+    // The sheets' press-in hardware: said, and shown as rebuilt.
+    let hardware = hardware_differing(&saved_state, &rebuilt, &s.doc);
     if changes.is_empty() {
         return hardware;
     }
@@ -570,6 +571,8 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
     };
     // Each body as saved, frozen once. A body a link made is its linked file's: a saved copy in
     // front of it would hide what Update Links brings from the file, so it is shown as rebuilt.
+    // A sheet metal body is its surfaces (as saved, or as rebuilt now): it is shown as they build it.
+    let is_sheet = |name: &str| saved_state.surface_sheets.iter().chain(&rebuilt.surface_sheets).any(|sheet| sheet.body == name);
     let mut candidates: Vec<(&ModelBody, String, bool, Frozen)> = Vec::new();
     for (body, why, still_built) in changes {
         let why = why.unwrap_or_default();
@@ -578,6 +581,14 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
             warnings.push(format!(
                 "{} came out differently when this version of SolidCraft rebuilt the design ({why}): it is shown as rebuilt, \
                  not kept as saved, so the linked component {component} still follows its file",
+                body.name
+            ));
+            continue;
+        }
+        if is_sheet(&body.name) {
+            warnings.push(format!(
+                "{} came out differently when this version of SolidCraft rebuilt the design ({why}): it is sheet metal, so it is shown as \
+                 its surfaces build it now, not kept as saved",
                 body.name
             ));
             continue;
@@ -898,7 +909,7 @@ impl Recheck {
                     let said = solidcraft_doc::progress::watch(watched.clone(), || keep_saved_model(&mut on, saved));
                     ((*on.doc).clone(), on.model, said)
                 });
-                let hardware = if kept.is_some() { Vec::new() } else { hardware_differing(&shown, &model.state(), &design, &[]) };
+                let hardware = if kept.is_some() { Vec::new() } else { hardware_differing(&shown, &model.state(), &design) };
                 Rebuilt { model, realigned, differs, hardware, kept }
             });
             let rebuilt = rebuilt.filter(|_| !watched.is_cancelled());

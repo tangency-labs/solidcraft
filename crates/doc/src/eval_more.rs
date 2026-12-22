@@ -165,6 +165,9 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 }
             }
             st.bodies.retain(|b| !resolved_bodies.iter().any(|t| *t == b.name));
+            // Its sheet goes with it: another body made under its name later (a saved shape an older
+            // version kept as a base feature, say) is not that sheet, and has not its flat.
+            st.surface_sheets.retain(|s| !resolved_bodies.iter().any(|t| *t == s.body));
             Ok(())
         }
         _ => Err(DocError::Invalid(format!("{} is not evaluated here", f.name))),

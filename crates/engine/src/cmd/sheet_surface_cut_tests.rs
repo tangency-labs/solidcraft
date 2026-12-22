@@ -202,7 +202,7 @@ fn an_edge_flange_on_an_edge_a_flat_cut_across_a_bend_leaves_is_refused_where_it
 /// (`solidcraft-cli run`, headless) from [`cut_across_the_wall`] with a 15 high edge flange
 /// inside, `Lip`, picked at (199, 80): that release built it on the base's end at x = 200, 80
 /// long. Opened now, the design is shown as saved at first, the rebuild beside the window says the
-/// plate came out differently and keeps it as saved, and Undo shows the flange on the cut's edge
+/// plate came out differently and shows it as its surfaces build it now, the flange on the cut's edge
 /// (#25042). A file another release saved is evaluated again whatever its fingerprints
 /// (`native_cache.rs` `standing`); the edge flange's own salt, for a model kept by fingerprint, is
 /// checked in `crates/doc` (`eval_cost_tests.rs`).
@@ -218,9 +218,7 @@ fn an_edge_flange_picked_near_the_end_of_a_cut_edge_saved_by_0_67_1_says_it_came
     let saved = exact_volume(&opened);
     assert!((saved - rebuilt).abs() > 1.0, "shown as 0.67.1 saved it at first: {saved} mm³, rebuilt {rebuilt} mm³");
     let said = opened.settle_recheck(true).join(" ");
-    assert!(said.contains("Plate came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
-    assert!((exact_volume(&opened) - saved).abs() < 1e-6, "kept as saved: {}", exact_volume(&opened));
-    run(&mut opened, "edit.undo", json!({}));
+    assert!(said.contains("Plate came out differently") && said.contains("shown as its surfaces build it now"), "{said}");
     flanged_on_the_cut_edge(&mut opened, v0, c0);
 }
 
@@ -2540,7 +2538,8 @@ fn a_blind_hole_whose_floor_fills_its_rim_is_a_pocket_of_the_flat() {
 /// `sheet-slot-equal-halves-0.62.0.sc` was saved by SolidCraft 0.62.0: a 20 x 10 x 1 panel read
 /// with `sheet.recognize`, a 0.2 mm slot cut down its middle, then a flange on the edge at x = 20.
 /// 0.62.0 kept the right half as the panel. The left half is kept now, so the flange's edge is on a
-/// loose piece. Opened, the design says it came out differently and keeps what was saved.
+/// loose piece. Opened, the design says it came out differently and shows the rebuilt sheet, with the
+/// flange's failure on its feature.
 #[test]
 fn a_saved_flange_on_the_half_no_longer_kept_says_it_came_out_differently() {
     let dir = tempfile::tempdir().unwrap();
@@ -2550,8 +2549,6 @@ fn a_saved_flange_on_the_half_no_longer_kept_says_it_came_out_differently() {
     let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
     assert!(opened.to_string().contains("came out differently"), "{opened}");
     let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap_or_default();
-    assert!((volume(&mut s) - 231.562).abs() < 0.01, "kept as saved: {}", volume(&mut s));
-    run(&mut s, "edit.undo", json!({}));
     assert!(volume(&mut s) < 199.0, "rebuilt, the flange has no edge: {}", volume(&mut s));
     assert!(s.model.results.iter().any(|r| r.error.is_some()), "and says so");
 }

@@ -2729,14 +2729,15 @@ fn open(s: &mut Session, p: &Value) -> Result<Value> {
     }
     // Another build's model taken as it is is never kept as this build's, even when it evaluated
     // the features whose state a thinned file left out: its rebuild beside the window decides.
-    let keep = kept.filter(|_| !rebuild).and_then(|kept| kept.prepare(&opened));
+    let mut keep = kept.filter(|_| !rebuild).and_then(|kept| kept.prepare(&opened));
     // A kept model was kept only where the rebuild matched the file's stale model: nothing to
     // compare again. A model taken as it is is compared when its rebuild ends
     // ([`Session::settle_recheck`]).
     let compare = !rebuild && !kept_taken;
     // Nor with a model saved while its checks ran ([`solidcraft_doc::SavedModel::is_unchecked`]).
     linked.extend(solidcraft_doc::occurrence_mirror::moving_after_open(&opened.doc, Some(&opened.model.state())));
-    let reply = opened_design(s, opened, path, read_only, disk, checked, linked, file.stale.as_ref().filter(|m| compare && !m.is_unchecked()))?;
+    let saved = file.stale.as_ref().filter(|m| compare && !m.is_unchecked());
+    let reply = opened_design(s, opened, path, read_only, disk, checked, linked, saved, &mut keep)?;
     super::component_link::settle_old_links(s);
     if let Some(keep) = keep {
         keep.write(s);
@@ -3032,7 +3033,8 @@ struct OpenChecks {
 }
 
 /// `doc.open` of a design: `opened`, the design read from `path` and evaluated, takes `s`'s
-/// place, and the reply says what it is.
+/// place, and the reply says what it is. `keep`, its model for the next open, is dropped when a body
+/// came out differently from `saved`: the next open compares the two and says so again.
 #[allow(clippy::too_many_arguments)]
 fn opened_design(
     s: &mut Session,
@@ -3043,6 +3045,7 @@ fn opened_design(
     checked: OpenChecks,
     linked: Vec<String>,
     saved: Option<&solidcraft_doc::SavedModel>,
+    keep: &mut Option<KeepOpened>,
 ) -> Result<Value> {
     s.replace_design(opened);
     s.disk = disk;
@@ -3064,6 +3067,9 @@ fn opened_design(
     };
     // A saved model another build computed: a body the rebuild changed is kept as it was saved.
     let kept = saved.map(|saved| super::open_saved_model::keep_saved_model(s, saved)).unwrap_or_default();
+    if !kept.is_empty() {
+        *keep = None;
+    }
     // Built on another kernel route than this run's: what differs here (`kernel_stamp`). It opens
     // all the same.
     let kernel = solidcraft_doc::kernel_stamp::differences(s.doc.kernel.as_ref(), &s.model);

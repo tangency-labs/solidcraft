@@ -14979,8 +14979,8 @@ fn a_hem_beside_a_contour_flanges_bend_stops_where_the_bend_starts() {
 /// ends (the left wall's at one, the back wall's at both).
 /// A window shows the saved bodies at once and evaluates again only the features whose
 /// fingerprints changed (a script's open evaluates them all). The rebuild beside it says the body
-/// came out differently and keeps it as saved, and Undo shows the rebuilt one, each hem ending
-/// where the bend starts.
+/// came out differently and shows it as its surfaces build it now, each hem ending where the bend
+/// starts.
 fn opens_hems_saved_past_a_bend(fixture: &str) {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(fixture);
     let fresh = volume(&mut contour_u_with_hems(&json!([[-398.5, -159.25, 400], [0, -348.5, 400]])));
@@ -14990,9 +14990,7 @@ fn opens_hems_saved_past_a_bend(fixture: &str) {
     // 90 mm of hem at 23.8 mm³ a mm is 2142 mm³, less what the two share where they cross.
     assert!((2000.0..2142.0).contains(&(saved - fresh)), "shown as saved at first: {} mm³ more than rebuilt", saved - fresh);
     let said = s.settle_recheck(true).join(" ");
-    assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said:?}");
-    assert!((volume(&mut s) - saved).abs() < 1e-6, "kept as saved");
-    run(&mut s, "edit.undo", json!({}));
+    assert!(said.contains("came out differently") && said.contains("shown as its surfaces build it now"), "{said:?}");
     assert!(rel(volume(&mut s), fresh) < 1e-9, "rebuilt: {} mm³, not {fresh}", volume(&mut s));
     assert_hem_ends(&s, &[("left", -320.0), ("back", -370.0)], "rebuilt");
 }
@@ -15169,10 +15167,10 @@ fn a_rules_bare_lengths_are_in_the_designs_unit() {
     assert!((v - 100.0 * 60.0 * 1.27).abs() < 1e-3, "a 100 x 60 mm sheet 1.27 mm thick, not {v} mm³");
 }
 
-/// #31196: a design 0.62.0 saved with an outward return reaching the wall beside opens as it was
-/// saved and says it came out differently; Undo shows the rebuilt one, the gap off that wall.
+/// #31196: a design 0.62.0 saved with an outward return reaching the wall beside says it came out
+/// differently and opens as its surfaces build it now, the gap off that wall.
 #[test]
-fn a_saved_outward_return_opens_as_saved_and_says_it_rebuilds_differently() {
+fn a_saved_outward_return_opens_with_its_gap_and_says_it_came_out_differently() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("outward-return.sc");
     std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-outward-return-0.62.0.sc")).unwrap();
@@ -15184,8 +15182,6 @@ fn a_saved_outward_return_opens_as_saved_and_says_it_rebuilds_differently() {
         let got = run(s, "inspect.classify_points", json!({"body": "Body1", "points": [[2.2, -5, 24]]}));
         got["results"][0]["class"].as_str().unwrap_or_default().to_string()
     };
-    assert_eq!(in_return(&mut s), "inside", "kept as it was saved");
-    run(&mut s, "edit.undo", json!({}));
     assert_eq!(in_return(&mut s), "outside", "rebuilt, it keeps the gap");
 }
 
