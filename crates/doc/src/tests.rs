@@ -10512,18 +10512,19 @@ fn a_flat_round_face_gives_its_circles_centre() {
         serde_json::json!({"type": "extrude", "sketch": drawn, "profiles": {"type": "all"}, "extent": {"distance": "19"}, "operation": "new_body"}),
     );
 
-    // Each point's name and pick, and where it stands or what its refusal says.
+    // Each point's name and pick, how many loops the face picked has, and where the point stands or
+    // what its refusal says.
     let pick_edge = "a flat face gives no centre here: pick the round edge instead";
     let picks = [
-        ("Rod end", [1.0, 1.0, 19.0], Ok([0.0, 0.0, 19.0])),
-        ("Drilled end", [17.0, 0.0, 19.0], Ok([20.0, 0.0, 19.0])),
-        ("Two arcs", [61.0, 1.0, 19.0], Ok([60.0, 0.0, 19.0])),
-        ("Split rim", [101.0, 1.0, 19.0], Ok([100.0, 0.0, 19.0])),
-        ("Square with a hole", [36.0, -4.0, 19.0], Err(pick_edge)),
-        ("Half-disc", [80.0, 2.0, 19.0], Err(pick_edge)),
-        ("Rod side", [5.0, 0.0, 9.0], Err("the face is not a sphere or torus")),
+        ("Rod end", [1.0, 1.0, 19.0], 1, Ok([0.0, 0.0, 19.0])),
+        ("Drilled end", [17.0, 0.0, 19.0], 2, Ok([20.0, 0.0, 19.0])),
+        ("Two arcs", [61.0, 1.0, 19.0], 1, Ok([60.0, 0.0, 19.0])),
+        ("Split rim", [101.0, 1.0, 19.0], 1, Ok([100.0, 0.0, 19.0])),
+        ("Square with a hole", [36.0, -4.0, 19.0], 2, Err(pick_edge)),
+        ("Half-disc", [80.0, 2.0, 19.0], 1, Err(pick_edge)),
+        ("Rod side", [5.0, 0.0, 9.0], 1, Err("the face is not a sphere or torus")),
     ];
-    for (name, at, _) in &picks {
+    for (name, at, ..) in &picks {
         let face = serde_json::json!({"type": "face", "at": at});
         add_in(&mut doc, 0, name, serde_json::json!({"type": "construction_point", "def": {"type": "center", "of": face}}));
         add_in(&mut doc, 0, &format!("{name} (vertex)"), serde_json::json!({"type": "construction_point", "def": {"type": "at", "point": face}}));
@@ -10539,9 +10540,12 @@ fn a_flat_round_face_gives_its_circles_centre() {
     m.evaluate(&doc);
     let error = |name: &str| m.results.iter().find(|r| r.name == name).unwrap_or_else(|| panic!("no feature {name}")).error.clone();
     let st = m.state();
-    let split = st.bodies.iter().find(|b| b.name == "Split").expect("the split rod");
-    assert!(split.body.edge_count() >= 6, "the rim round each end is in pieces");
-    for (name, _, want) in picks {
+    for (name, at, count, want) in picks {
+        let at = Vec3::from(at);
+        let face = st.bodies.iter().find_map(|b| Some((b, crate::appearance::face_index_at(b, at)?)));
+        let loops = face.and_then(|(b, face)| b.body.topology().face_edge_loops(face)).unwrap_or_default();
+        assert_eq!(loops.len(), count, "{name}: {loops:?}");
+        assert!(name != "Split rim" || loops.iter().all(|edges| edges.len() > 1), "the rim is in pieces: {loops:?}");
         for name in [name.to_owned(), format!("{name} (vertex)")] {
             match want {
                 Ok(centre) => {

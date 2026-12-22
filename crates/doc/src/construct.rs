@@ -1371,17 +1371,21 @@ pub fn object_at_in(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelSt
 
 /// The centre of the circle that is the whole outer edge of flat face `face`, whatever holes the
 /// face has: one round edge, or its pieces where the circle is split. `None` for a face that is not
-/// flat, for another outline, and where the kernel can't certify which loop is the outer one.
+/// flat and for another outline, one only near a circle included.
 fn round_outline_centre(body: &kernel::Body, face: usize) -> Option<Vec3> {
-    if !matches!(kernel::face_surface(body, face), Some(FaceSurface::Plane { .. })) {
-        return None;
-    }
-    let outer = kernel::face_geometry(body, face).ok()?.outer;
+    let plane = body.planar_face(face)?;
     let tol = 1e-6 * (1.0 + body.size());
-    let mut circles = kernel::face_boundaries(body, face).ok()?.into_iter().nth(outer)?.into_iter().map(|e| kernel::edge_circle(body, e.edge));
-    let first = circles.next()??;
-    // A closed loop that stays on one circle goes all the way round it.
-    circles.all(|c| c.is_some_and(|c| c.center.dist(first.center) <= tol && (c.radius - first.radius).abs() <= tol)).then_some(first.center)
+    body.face_pcurves(face).ok()?.iter().find_map(|edges| {
+        let mut circles = edges.iter().map(|used| {
+            let (centre, _, radius) = kernel::datum::edge_circle(body, usize::try_from(used.edge).ok()?).ok()?;
+            Some((centre, (plane.to_local(centre), radius)))
+        });
+        let (centre, first) = circles.next()??;
+        // A closed loop that stays on one circle goes all the way round it. Holes run the other way
+        // round the face than its outer edge does.
+        let round = circles.all(|c| c.is_some_and(|(_, circle)| kernel::affine::same_circle(first, circle, tol)));
+        (round && crate::project::loop_area(edges).is_some_and(|area| area > 0.0)).then_some(centre)
+    })
 }
 
 /// Where a construction point made from the one pick `g` stands: the centre of a flat round face,
