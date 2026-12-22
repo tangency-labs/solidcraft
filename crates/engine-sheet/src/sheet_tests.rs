@@ -15786,7 +15786,7 @@ fn a_mitred_edge_flange_overhang_saved_by_0_69_0_says_it_came_out_differently() 
     use std::io::{Read as _, Write as _};
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("mitred-flange-overhang.sc");
-    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-mitred-flange-overhang-0.69.0.sc")).unwrap();
+    std::fs::copy(fixture("sheet-mitred-flange-overhang-0.69.0.sc"), &path).unwrap();
     let retagged = dir.path().join("retagged.sc");
     let mut archive = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
     let mut out = zip::ZipWriter::new(std::fs::File::create(&retagged).unwrap());
@@ -15821,7 +15821,8 @@ fn a_mitred_edge_flange_overhang_saved_by_0_69_0_says_it_came_out_differently() 
             .to_string()
     };
     for file in [path, retagged] {
-        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        let mut s = Session::default();
+        s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
         run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
         assert_eq!(s.model.recomputed, 0, "{file:?} shown as saved at once");
         assert_eq!(s.model.state().bodies[0].body.shell_count(), 2, "{file:?} saved as 2 shells");
