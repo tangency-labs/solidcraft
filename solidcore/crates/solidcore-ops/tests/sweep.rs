@@ -2418,6 +2418,79 @@ fn a_circle_over_a_round_wall_s_edge_goes_on_right_round() {
     }
 }
 
+/// The wall of radius 20 closes on itself on its near side, 35.13 degrees from the outline (in a
+/// frame where the projection runs along -y, at x = 16.357, y = 11.508), the kernel's fit as close
+/// as an app's (1e-6) or as coarse as its for a body of 75 (7.5e-5). In that frame, from y = 40:
+///
+/// - The line from (0, 30) to (19, 65), x and z, passes the top (z = 50) at x = 10.86 and the
+///   seam at z = 60.13: it goes on to its own end, (19, 65), on the near side, and is not cut.
+/// - The circle of radius 21.33 about (8.886, 39.376): the outline x = 20 cuts it at
+///   z = 39.376 ± √(21.33² − 11.114²) = 39.376 ± 18.206, that is 21.170 and 57.582, and the near
+///   part runs from the one to the other over x = 8.886 − 21.33, not cut.
+/// - The circle of radius 7 about (16, 25), all of it on the wall: from 25 ± √33 on the outline
+///   over x = 9. That about (-16, 25), away from the seam, is its mirror image.
+#[test]
+fn a_projection_past_a_round_wall_s_edge_goes_on_over_its_seam() {
+    let (b, order) = round_wall(TAU);
+    let (s, c) = 11.508f64.atan2(16.357).sin_cos();
+    // The frame turned so that its (16.357, 11.508) is the wall's (20, 0), and back.
+    let turned = |p: [f64; 3]| [p[0] * c + p[1] * s, p[1] * c - p[0] * s, p[2]];
+    let back = |p: [f64; 3]| [p[0] * c - p[1] * s, p[1] * c + p[0] * s, p[2]];
+    let dir = turned([0.0, -1.0, 0.0]);
+    let ring = |x: f64, z: f64, radius: f64| {
+        circle(turned([x, 40.0, z]), dir, turned([1.0, 0.0, 0.0]), radius)
+    };
+    let rise = 33f64.sqrt();
+    let cut_line = line(turned([0.0, 40.0, 30.0]), turned([19.0, 40.0, 65.0]));
+    for tolerance in [1e-6, 7.5e-5] {
+        for (what, seg, ends) in [
+            ("line", cut_line.clone(), [[0.0, 30.0], [19.0, 65.0]]),
+            (
+                "wide circle",
+                ring(8.886, 39.376, 21.33),
+                [[20.0, 21.170], [20.0, 57.582]],
+            ),
+            (
+                "circle over the seam",
+                ring(16.0, 25.0, 7.0),
+                [[20.0, 25.0 - rise], [20.0, 25.0 + rise]],
+            ),
+            (
+                "circle on the other side",
+                ring(-16.0, 25.0, 7.0),
+                [[-20.0, 25.0 - rise], [-20.0, 25.0 + rise]],
+            ),
+        ] {
+            let what = format!("{what} at {tolerance}");
+            let pieces = project_curves_past_face(&b, &order, 0, &[seg], dir, tolerance).unwrap();
+            let near: Vec<_> = pieces
+                .iter()
+                .filter(|p| {
+                    let on = cartesian(&p.on_face[0].0);
+                    on.iter().map(|q| back(*q)[1]).sum::<f64>() > 0.0
+                })
+                .collect();
+            assert_eq!(near.len(), 1, "{what}: {pieces:?}");
+            assert!(!near[0].cut, "{what}: {pieces:?}");
+            let whole = &near[0].whole.as_ref().expect("continued").0;
+            // The outline is found to sqrt(2 R tolerance) along the wall.
+            let graze = 1.1 * (40.0 * tolerance).sqrt();
+            for q in cartesian(whole) {
+                let y = back(q)[1];
+                assert!(y > -4.0 * graze, "{what}: near side only: {:?}", back(q));
+            }
+            let mut got = curve_ends(whole).map(back);
+            got.sort_by(|p, q| p[2].total_cmp(&q[2]));
+            for (g, w) in got.iter().zip(ends) {
+                assert!(
+                    (g[0] - w[0]).abs() < 1e-2 && (g[2] - w[1]).abs() < 3e-2,
+                    "{what}: {got:?}"
+                );
+            }
+        }
+    }
+}
+
 /// The parabola y = 100 (x - 6)² from x = 0 to 10 at z = 10 (as a Bézier: (0, 3600), (5, -2400),
 /// (10, 1600)) projected along -z onto the flat sheet x 0..6.5, y 0..100 at z = 0. On the sheet
 /// it runs from x = 5 (y = 100) through its vertex to x = 6.5; its tangent swings from one side

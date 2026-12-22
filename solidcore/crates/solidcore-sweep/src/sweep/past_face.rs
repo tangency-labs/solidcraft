@@ -23,8 +23,12 @@
 //!
 //! A closed curve that leaves the face and comes back (a circle over its edge) is closed on the
 //! extended surface too. It goes on right round, uncut, where nothing turns it; where it does
-//! turn, the part between the turns may run over the point the closed curve starts at. The
-//! projection of a closed source is cut where the source starts; it is joined there first.
+//! turn, the part between the turns may run over the point the closed curve starts at.
+//!
+//! The projection comes cut where nothing about the curve ends: where a closed source starts, and
+//! where the surface closes on itself (a cylinder's seam). The part past such a cut may lie past
+//! the face's edge whole, where no piece on the face leads to it, so the curves that run on into
+//! each other are joined first ([`join_running_on`]).
 //!
 //! A continuation that ends neither at the end of the source (its point on the projecting
 //! line through one of the source's ends), nor at a fold, nor where another of the curves
@@ -145,9 +149,7 @@ pub fn project_past_face(
     let ending = |p: Point3| ends.iter().any(|&s| off_line(p, s, dir) <= near);
     let mut continued = continued_projections(k, b, face, curve, dir, tolerance)?;
     if let Some(all) = continued.as_mut() {
-        if curve.is_closed(k, &curve.natural_interval(), tolerance)? {
-            join_over_source_start(k, all, ends[0], dir, near)?;
-        }
+        join_running_on(k, all, near)?;
     }
 
     let mut out: Vec<PastFace> = Vec::new();
@@ -303,17 +305,11 @@ fn past_the_start(
     Ok((fold != from).then(|| Extent1d::from_min_max(fold.min(from), fold.max(from))))
 }
 
-/// Joins those of `all` that run on into each other where the closed source starts (`start`):
-/// the projection is cut there though nothing about the curve is, and the part from there to a
-/// fold may lie past the face's edge whole, where no piece on the face leads to it. Curves that
-/// do not join stay as they are. Only a cancellation is an error.
-fn join_over_source_start(
-    k: &Kernel,
-    all: &mut Vec<Curve>,
-    start: Point3,
-    dir: Vec3,
-    near: f64,
-) -> Result<()> {
+/// Joins those of `all` that run on into each other: they meet within `near`, each leaving as
+/// the other arrives, where a closed source starts or the surface closes on itself. Two that only
+/// meet there (at a cone's apex) and curves that do not join stay as they are. Only a cancellation
+/// is an error.
+fn join_running_on(k: &Kernel, all: &mut Vec<Curve>, near: f64) -> Result<()> {
     let mut i = 0;
     while let Some(c) = all.get(i) {
         let mine = ends_of(k, c, c.natural_interval(), [false, false])?;
@@ -322,10 +318,7 @@ fn join_over_source_start(
             let theirs = ends_of(k, d, d.natural_interval(), [false, false])?;
             for (a, p) in mine.iter().enumerate() {
                 for (b, q) in theirs.iter().enumerate() {
-                    if off_line(p.at, start, dir) > near
-                        || p.at.distance(q.at) > near
-                        || q.out.dot(p.out) >= RUNS_ON
-                    {
+                    if p.at.distance(q.at) > near || q.out.dot(p.out) >= RUNS_ON {
                         continue;
                     }
                     let (CurveKind::BSpline(c), CurveKind::BSpline(d)) = (c.kind(), d.kind())

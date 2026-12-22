@@ -1681,7 +1681,12 @@ fn past_face_wires(
     // was made.
     for piece in crate::kernel::project_past_face(&target.body, at, &ss.plane, segs, toward)? {
         let made = piece.on_face.len();
-        let kept = first_hits(target, face, piece.on_face.into_iter().map(smooth).collect(), toward, &ss.plane, true)?;
+        let mut kept = Vec::with_capacity(made);
+        for c in first_hits(target, face, piece.on_face.into_iter().map(smooth).collect(), toward, &ss.plane, true)? {
+            if !hidden_at_middle(target, face, &c, toward, &ss.plane)? {
+                kept.push(c);
+            }
+        }
         if kept.is_empty() {
             continue;
         }
@@ -1704,6 +1709,38 @@ fn past_face_wires(
     }
     let (wires, exact) = joined_wires(curves, size * 1e-6)?;
     Ok((wires, exact, cut))
+}
+
+/// Whether the body hides the middle of `curve` (a piece of a projection along `toward` onto the
+/// face `face` of `target`) from `source`, the plane of the sketch projected: the line through it
+/// meets the body between the two, decided on the exact faces. [`first_hits`] reads the display
+/// mesh, which near the outline seen along the projection says nothing: the short piece of the far
+/// side next to it lies within the mesh's own tolerance of the near one. Where the source lies on
+/// another face than the picked one, the line goes on through that face, as there. `false` where
+/// the line misses the body or its hits are not known.
+fn hidden_at_middle(
+    target: &crate::ModelBody,
+    face: u32,
+    (curve, interval): &(solidcraft_kernel::api::record::brep::Curve, [f64; 2]),
+    toward: Vec3,
+    source: &Plane,
+) -> Result<bool> {
+    let (Some(dir), Ok(face)) = (toward.normalized(), usize::try_from(face)) else { return Ok(false) };
+    let eval = solidcraft_kernel::record_eval().curve(curve).map_err(|e| DocError::Invalid(format!("projected curve: {e}")))?;
+    let mid = eval.point(0.5 * (interval[0] + interval[1])).ok_or_else(|| DocError::Invalid("projected curve: no middle point".into()))?;
+    let size = target.body.size().max(1e-9);
+    let start = solidcraft_kernel::points::line_plane_point(source, mid, dir).unwrap_or(mid - dir * (2.0 * target.mesh().bounds().diagonal().max(1e-9)));
+    let hits = match target.body.face_hits_by_ray(start.into(), dir.into()) {
+        Ok(hits) => hits,
+        Err(e @ solidcraft_kernel::api::KernelError::Stopped(_)) => return Err(e.into()),
+        Err(_) => return Ok(false),
+    };
+    let ahead = (mid - start).dot(dir);
+    // The curve's own hit: the picked face's nearest its middle.
+    let own = hits.iter().filter(|h| h.face == face).map(|h| h.distance).min_by(|a, b| (a - ahead).abs().total_cmp(&(b - ahead).abs()));
+    let Some(own) = own else { return Ok(false) };
+    let (apart, on_source) = (size * 1e-6, 4.0 * target.display_tol());
+    Ok(hits.iter().any(|h| h.distance < own - apart && (h.face == face || h.distance > on_source)))
 }
 
 /// Of the curves a parallel projection along `toward` made on a face of `target`, the ones the

@@ -3371,6 +3371,93 @@ fn project_to_surface_past_the_edge_keeps_to_the_near_side_of_a_whole_cylinder()
     }
 }
 
+/// Past the face's edge on a cylinder of radius 20 and height 50 whose surface closes on itself on
+/// the near side, at (16.357, 11.508) (the Cylinder command's), and on an extruded circle, which
+/// closes elsewhere (#34823). Seen along y from the front, x and z:
+///
+/// - the line from (0, 30) to (19, 65) passes the top and then the seam: it goes on to (19, 65);
+/// - the circle of radius 21.33 about (8.886, 39.376) and those of radius 7 about (16, 25) and
+///   (-16, 25) run from outline to outline, z ± √(r² − (20 − |x|)²) on x = ±20;
+/// - so does the circle of radius 2.839 about (-17.261, 49.072), which crosses the outline just
+///   under the top: the short piece of its far side on the face is behind the wall, not drawn.
+///
+/// Each is one curve on the near side and nothing is reported as cut. A tilted sketch's arc over
+/// the top, crossing the outline there, has no part on the far side either.
+#[test]
+fn project_to_surface_past_the_edge_goes_over_the_seam_and_leaves_the_far_side_out() {
+    let circle = |x: f64, z: f64, r: f64| {
+        let side = 20f64.copysign(x);
+        let rise = (r * r - (side - x) * (side - x)).sqrt();
+        (("sketch.circle.center", json!({"center": [x, -z], "radius": r, "id": "c"})), [[side, z - rise], [side, z + rise]])
+    };
+    let cases = [
+        (("sketch.line", json!({"points": [[0, -30], [19, -65]], "ids": ["c"]})), [[0.0, 30.0], [19.0, 65.0]]),
+        circle(8.886, 39.376, 21.33),
+        circle(16.0, 25.0, 7.0),
+        circle(-16.0, 25.0, 7.0),
+        circle(-17.261, 49.072, 2.839),
+    ];
+    let drum = |command: bool| {
+        let mut s = Session::default();
+        if command {
+            run(&mut s, "solid.cylinder", json!({"radius": 20, "height": 50}));
+        } else {
+            run(&mut s, "sketch.create", json!({"plane": "XY"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 20}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "solid.extrude", json!({"distance": 50}));
+        }
+        s
+    };
+    // The curves are within 1e-4 of the true ones, so the outline is found to sqrt(2 R 1e-4).
+    let graze = 0.07;
+    for command in [true, false] {
+        for ((make, params), want) in &cases {
+            let mut s = drum(command);
+            // On XZ the sketch's y runs along world -Z.
+            let src = run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 40}))["sketch"].as_u64().unwrap();
+            run(&mut s, make, params.clone());
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "offset": 60}));
+            let r =
+                run(&mut s, "sketch.project_to_surface", json!({"curves": [{"sketch": src, "curve": "c"}], "face": [0, 20, 20], "past_edge": true}));
+            let what = format!("cylinder command {command}, {params}: {r}");
+            let st = s.model.state();
+            let sk = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch;
+            let ends: Vec<_> = sk.wires.iter().map(|w| (*w.pts.first().unwrap(), *w.pts.last().unwrap())).collect();
+            assert_eq!(sk.wires.len(), 1, "{what}: {ends:?}");
+            assert!(r.get("cut_at_edge").is_none(), "{what}: {ends:?}");
+            for p in &sk.wires[0].pts {
+                assert!((p.x.det_hypot(p.y) - 20.0).abs() < 1e-3 && p.y > -graze, "{what}: {p:?}");
+            }
+            let mut got = [ends[0].0, ends[0].1];
+            got.sort_by(|a, b| a.z.total_cmp(&b.z));
+            for (g, w) in got.iter().zip(want) {
+                assert!((g.x - w[0]).abs() < 1e-3 && (g.z - w[1]).abs() < 0.05, "{what}: {got:?}");
+            }
+        }
+        for tilt in [35f64, -35.0] {
+            let mut s = drum(command);
+            let (up, back) = (tilt.to_radians().cos(), tilt.to_radians().sin());
+            let plane = |y: f64| json!({"origin": [0, y, 25], "x_dir": [1, 0, 0], "y_dir": [0, back, up]});
+            let src = run(&mut s, "sketch.create", json!({"plane": plane(60.0)}))["sketch"].as_u64().unwrap();
+            // Seen along the sketch's normal, (0, -up, back), the corner of the outline and the
+            // top, (-20, 0, 50), is at 25 up - 60 back in the sketch: a circle round just under it.
+            let v = 25.0 * up - 60.0 * back - 1.0;
+            run(&mut s, "sketch.circle.center", json!({"center": [-17.3, v], "radius": 2.9, "id": "c"}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "sketch.create", json!({"plane": plane(90.0)}));
+            let r =
+                run(&mut s, "sketch.project_to_surface", json!({"curves": [{"sketch": src, "curve": "c"}], "face": [0, 20, 20], "past_edge": true}));
+            let st = s.model.state();
+            let sk = &st.sketch(s.active_sketch.unwrap()).unwrap().sketch;
+            for p in sk.wires.iter().flat_map(|w| &w.pts) {
+                assert!(p.y > -graze, "cylinder command {command}, tilted {tilt}: {p:?}: {r}");
+            }
+        }
+    }
+}
+
 /// A drum (radius 20, z 0..50) and, when `hook`, a bar standing out of its wall at z 30..35 that
 /// hangs down in front of it to z = 5, 4 thick and 6 wide. A line at z = 10, y = 40, wider than
 /// the drum, is projected onto its wall (past its edge when `past_edge`), and a pipe of 2 mm
