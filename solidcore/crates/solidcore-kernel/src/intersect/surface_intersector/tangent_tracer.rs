@@ -1228,15 +1228,16 @@ impl<'a> TangentTracer<'a> {
 
     /// Not the fork's (#33606): whether the surfaces touch around `p` in a contact of higher
     /// order, from their gaps at `r`, `r / 4` and `r / 16` both ways along some direction of
-    /// the plane of `e1` and `e2` (unit, across the normal). At such a contact the gap grows
-    /// as one power of the distance, `c s^m`, and passes the tolerance within `r` on both
-    /// sides. Surfaces that coincide around `p` and part farther out (a spline that runs
-    /// along a plane for some spans and then leaves it, #36480) pass it too, but their gap
-    /// is nothing but rounding inside the coincident region, and its order in the distance
-    /// rises towards the region's edge ([`grows_as_one_power`]); of a region too narrow for that,
-    /// more than one point is met ([`Self::meets_twice`]). Only steps that stay inside
-    /// the first surface's domain and drop inside the second's count: a step past the end of a
-    /// coincident region parts from it on one side, at the edge of a domain.
+    /// the plane of `e1` and `e2` (unit, across the normal). At such a contact the gap passes
+    /// the tolerance within `r` on both sides, falls towards `p` at least as the distance to
+    /// the power 2.5 (equal curvatures leave the third power or a higher one), and the
+    /// surfaces meet once across it. Surfaces that coincide around `p` and part farther out (a
+    /// spline that runs along a plane for some spans and then leaves it, #36480) pass the
+    /// tolerance within `r` too, but meet all across the coincident region
+    /// ([`Self::meets_twice`]); of a surface fitted to the other within the tolerance the gap
+    /// does not fall. Only steps that stay inside the first surface's domain and drop inside
+    /// the second's count: a step past the end of a coincident region parts from it on one
+    /// side, at the edge of a domain.
     ///
     /// # Errors
     ///
@@ -1268,19 +1269,36 @@ impl<'a> TangentTracer<'a> {
                 };
                 *product = ahead * behind;
             }
-            if counted && grows_as_one_power(products) {
-                return Ok(!self.meets_twice(k, p, d, r / 16.0, products, floor)?);
+            // the gap's fall from `r` to `r / 4` and on to `r / 16`, the mean of the two sides,
+            // so that a point a little off the contact changes it only in the second degree
+            let [far, mid, near] = products;
+            let (outer, inner) = ((mid / far).sqrt(), (near / mid).sqrt());
+            // (4^-2.5: the third power falls to 1/64)
+            if !counted || inner >= 1.0 / 32.0 {
+                continue;
             }
+            // Towards the edge of a coincident region the fall steepens without bound; at a
+            // contact it settles at one power, up to three powers steeper than farther out
+            // being taken for that.
+            let steeper = outer / inner;
+            let fall = smax(outer, inner);
+            let foretold = near.sqrt() * fall;
+            return Ok(if foretold > 1e3 * floor {
+                steeper < 64.0 && !self.meets_twice(k, p, d, r / 64.0, foretold, fall, floor)?
+            } else {
+                // too near rounding to look closer: one power all the way, within a quarter
+                steeper < std::f64::consts::SQRT_2
+            });
         }
         Ok(false)
     }
 
     /// Not the fork's (#36480): whether the surfaces meet at more than one point of the line
-    /// through `p` along `d`, nearer to `p` than `r`: a coincident region narrower than `r`,
-    /// where a contact along a curve meets that line once. `products` are those of
-    /// [`Self::touches_in_higher_order`], the last at `r`. The points are `p` and those at
-    /// `r / 4`, `r / 16` and so on both ways, as long as the order of the gap's growth
-    /// foretells a gap well above `floor`, its rounding; they meet where it is within `floor`.
+    /// through `p` along `d`, within `s` of `p`: a coincident region about that narrow, where
+    /// a contact along a curve meets that line once. The points are `p` and those at `s`,
+    /// `s / 4` and so on both ways, as long as the gap `foretold` there (at `s`, falling by
+    /// `fall` at each step) is well above `floor`, its rounding. The surfaces meet where the
+    /// gap is within `floor`.
     ///
     /// # Errors
     ///
@@ -1290,8 +1308,9 @@ impl<'a> TangentTracer<'a> {
         k: &Kernel,
         p: &TcPt,
         d: Vec3,
-        r: f64,
-        [_, mid, near]: [f64; 3],
+        mut s: f64,
+        mut foretold: f64,
+        fall: f64,
         floor: f64,
     ) -> Result<bool> {
         let meets = |s: f64| -> Result<usize> {
@@ -1299,13 +1318,11 @@ impl<'a> TangentTracer<'a> {
                 self.gap_along(k, p, d, s)?.is_some_and(|g| g <= floor),
             ))
         };
-        let shrink = (near / mid).sqrt();
-        let (mut s, mut foretold) = (r / 4.0, near.sqrt() * shrink);
         let mut met = meets(0.0)?;
         while met < 2 && foretold > 1e3 * floor {
             met += meets(s)? + meets(-s)?;
             s /= 4.0;
-            foretold *= shrink;
+            foretold *= fall;
         }
         Ok(met >= 2)
     }
@@ -1434,7 +1451,7 @@ impl<'a> TangentTracer<'a> {
                 break;
             }
             // a coincident region, even one narrower than the largest radius, has no gap that
-            // grows from `p` as one power of the distance; a contact of higher order has
+            // grows from `p` in both directions; a contact of higher order has
             if attempt == 3
                 || (attempt == 0 && !self.touches_in_higher_order(k, p, e1, e2, 64.0 * r)?)
             {
@@ -1624,23 +1641,6 @@ pub(crate) fn tc_tangents(c: &[TcPt], closed: bool) -> Result<(Vec<Vec3>, Vec<f6
     Ok((tan, fd))
 }
 
-/// Not the fork's (#36480): whether gaps at the distances `r`, `r / 4` and `r / 16` from a
-/// point grow as one power of the distance. `products` holds, from the farthest to the
-/// nearest, the product of the gaps on the two sides, so that a point a little off the contact
-/// (nearer on one side, farther on the other) changes the orders only in the second degree.
-///
-/// `c s^m` has the same order `m` in both intervals, and a contact of equal curvatures has
-/// `m >= 3`. A coincident region of half width `w` that the surfaces leave as `(s - w)^m`
-/// has a higher order in the inner interval: for `m = 3` and `w = r / 64` it is 3.5 against
-/// 3.1. A surface fitted to the other within the tolerance has a gap of no order at all
-/// inside.
-fn grows_as_one_power([far, mid, near]: [f64; 3]) -> bool {
-    // the order over an interval: `log4` of the gaps' ratio, halved for the two sides
-    let order = |a: f64, b: f64| 0.5 * det::ln(a / b) / det::ln(4.0);
-    let (outer, inner) = (order(far, mid), order(mid, near));
-    inner > 2.5 && inner - outer < 0.25
-}
-
 /// `r`, with any error but a cancellation (or `OutOfFuel`) as `None`.
 fn unless_cancelled<T>(r: Result<T>) -> Result<Option<T>> {
     match r {
@@ -1798,15 +1798,31 @@ mod tests {
     /// heights of that span are 0) and leaves it on both sides with equal curvature
     /// coincides with it at the origin, also where that span is narrower than the probe's
     /// largest radius (0.256) or its smallest (0.004): it was read as touching along a line.
-    /// `z = x^4` and `z = x^6` do touch along the line `x = 0` (#33606): two directions.
+    /// `z = x^4`, `z = x^6` and the rational `z = x^4 / (1 + 1000 x^2)`, whose growth falls
+    /// from the fourth power to the second away from the line, do touch along the line `x = 0`
+    /// (#33606): two directions.
     #[test]
     fn a_strip_flat_over_one_span_is_coincident_and_a_quartic_touches_along_a_line() {
-        for w in [0.3, 0.1, 0.02, 0.008, 0.002] {
+        for (w, high) in [
+            (0.3, 1.0),
+            (0.1, 1.0),
+            (0.031, 1.0),
+            (0.02, 1.0),
+            (0.008, 1.0),
+            (0.002, 1.0),
+            (0.1, 1e-3),
+            (0.031, 1e-3),
+            (0.008, 1e-3),
+        ] {
             let h = w / 2.0;
             let knots = [-1.0, -1.0, -1.0, -1.0, -0.6, -h, h, 0.6, 1.0, 1.0, 1.0, 1.0];
-            for side in [1.0, -1.0] {
-                let flat = strip(3, &knots, &[1.0, 1.0, 0.0, 0.0, 0.0, 0.0, side, side]);
-                assert_eq!(probes_at_origin(&flat), [(-1, false); 2], "w {w}, {side}");
+            for side in [high, -high] {
+                let flat = strip(3, &knots, &[high, high, 0.0, 0.0, 0.0, 0.0, side, side]);
+                assert_eq!(
+                    probes_at_origin(&flat),
+                    [(-1, false); 2],
+                    "w {w}, {high} and {side}"
+                );
             }
         }
         for p in [4, 6] {
@@ -1818,6 +1834,23 @@ mod tests {
             let line = strip(p, &knots, &heights);
             assert_eq!(probes_at_origin(&line), [(2, true); 2], "x^{p}");
         }
+        // over [-1, 1] the degree 4 Bezier values of 1, x, x^2, x^3 and x^4
+        let ones = [1.0; 5];
+        let x1 = [-1.0, -0.5, 0.0, 0.5, 1.0];
+        let x2 = [1.0, 0.0, -1.0 / 3.0, 0.0, 1.0];
+        let x3 = [-1.0, 0.5, 0.0, -0.5, 1.0];
+        let x4 = [1.0, -1.0, 1.0, -1.0, 1.0];
+        let net = (0..5)
+            .map(|i| {
+                let w = ones[i] + 1000.0 * x2[i];
+                let x = x1[i] + 1000.0 * x3[i];
+                vec![CPoint::new(x, -w, x4[i], w), CPoint::new(x, w, x4[i], w)]
+            })
+            .collect();
+        let knots = [vec![-1.0; 5], vec![1.0; 5]].concat();
+        let nurb = NurbSurface::new(net, 4, 1, knots, vec![0.0, 0.0, 1.0, 1.0]).unwrap();
+        let rational = Surface::from(BSplineSurface::from_nurb(nurb, false));
+        assert_eq!(probes_at_origin(&rational), [(2, true); 2], "rational");
     }
 
     /// #35153: two coincident patches read as coincident at the probe's first radius, as on
