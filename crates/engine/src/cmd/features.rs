@@ -9646,6 +9646,7 @@ pub(super) fn loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKind> {
         leave,
         continuity,
         rails_leaning: false,
+        measured_spacing: true,
     })
 }
 

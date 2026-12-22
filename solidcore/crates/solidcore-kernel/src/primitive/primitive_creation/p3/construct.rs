@@ -1253,6 +1253,7 @@ impl PrimitiveCreation {
                     degree,
                     approx_tol,
                     params,
+                    starts.homogeneous_spacing,
                     want_maps,
                 );
             }
@@ -1405,6 +1406,7 @@ impl PrimitiveCreation {
                     leaves,
                     approx_tol,
                     made_at.as_deref(),
+                    starts.homogeneous_spacing,
                     want_maps,
                 )?;
                 // Not upstream: a conditioned wall that folds is refused in every mode.
