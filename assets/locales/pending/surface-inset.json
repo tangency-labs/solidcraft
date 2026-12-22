@@ -11,6 +11,9 @@
     "cmd.surface_inset": "Inset Surface",
     "help.surface.inset": "Trims a surface back from its edges by a distance measured along it, keeping its shape. Use it to shrink a sheet evenly before stitching or thickening."
   },
+  "fr": {
+    "cmd.surface_inset": "Décaler la surface vers l’intérieur"
+  },
   "he": {
     "cmd.surface_inset": "הסטת משטח פנימה",
     "help.surface.inset": "גוזם משטח פנימה מקצותיו במרחק הנמדד לאורכו, תוך שמירה על צורתו. השתמשו בו כדי להקטין משטח באופן אחיד לפני תפירה או עיבוי."
