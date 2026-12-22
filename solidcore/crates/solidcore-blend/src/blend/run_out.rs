@@ -530,6 +530,52 @@ pub fn swallowed_strips(
     Ok(pairs)
 }
 
+/// The prism of each of `edges`' blends at the sizes `each`, wherever the edge ends: `None` unless
+/// all are straight convex edges between flat faces ([`straight_wedge`]). What they take together
+/// ([`RunOut::cut_together`]) is what blends that run on past their edges' ends until they leave
+/// the part take: a check of blends built otherwise, not a plan.
+///
+/// # Errors
+/// The kernel's errors from the wedges and the bounding box.
+pub fn bars(
+    k: &Kernel,
+    b: &mut Brep,
+    edges: &[EdgeId],
+    kind: RunOutKind,
+    each: &[f64],
+) -> Result<Option<Vec<RunOut>>> {
+    let size = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
+        .size()
+        .length();
+    if !(size > 0.0 && size.is_finite()) || edges.len() != each.len() {
+        return Ok(None);
+    }
+    let tolerance = (size * 1e-9).max(1e-9);
+    let mut bars = Vec::new();
+    for (&e, &d) in edges.iter().zip(each) {
+        let Some(w) = straight_wedge(k, b, e, tolerance)? else {
+            return Ok(None);
+        };
+        let (false, Some(mut p)) = (w.concave, one(&w, kind, d, size, tolerance)) else {
+            return Ok(None);
+        };
+        p.cut_together = true;
+        bars.push(p);
+    }
+    Ok(Some(bars))
+}
+
+/// Whether two parts' volumes are one, within [`SAME_VOLUME`] of them.
+#[must_use]
+pub fn same_volume(a: f64, b: f64) -> bool {
+    (a - b).abs() <= SAME_VOLUME * a.abs().max(b.abs())
+}
+
+/// The relative difference [`same_volume`] allows: a flat-faced part's volume comes out of the
+/// booleans and of the executives to a few units in the last places, a blend that stops at its
+/// edge's end where the bar runs on differs by far more.
+const SAME_VOLUME: f64 = 1e-9;
+
 /// The flat strip between the parallel edges `a` and `c`, and the corner the faces beyond it make,
 /// where bands that together reach `reach` into it overlap there. Past a full round between
 /// parallel faces there is no such corner: the blends are the executives' to refuse.

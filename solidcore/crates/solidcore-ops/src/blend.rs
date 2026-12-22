@@ -5689,6 +5689,7 @@ fn in_turns(
             .filter(|&i| turn_of.get(i).copied().flatten() == Some(t))
             .collect();
         let later = sequence.first() != Some(&t);
+        let mut cut_back = false;
         let found = with_body("blend_in_turns", &out, |k, b| {
             let (mut at, mut sizes, mut turns_for_at, mut along) =
                 (Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -5699,7 +5700,7 @@ fn in_turns(
                     if picked_on(b, e).is_none_or(|(_, p)| p != i) {
                         continue;
                     }
-                    if whole
+                    if (whole || strips > 0)
                         && later
                         && !same_ends(
                             edge_end_points(b, e)?,
@@ -5707,7 +5708,10 @@ fn in_turns(
                             edge::tolerance(b, e)?,
                         )?
                     {
-                        return Ok(Ok::<_, Error>(None));
+                        if whole {
+                            return Ok(Ok::<_, Error>(None));
+                        }
+                        cut_back = true;
                     }
                     match build {
                         TurnBuild::Blend {
@@ -5764,6 +5768,17 @@ fn in_turns(
         })??;
         let Some((at, sizes, turns_for_at, along)) = found else {
             return Ok(None);
+        };
+        // past a strip's blends, an edge they cut back ends in the crease with them: its blend is
+        // kept only where it runs on there as its bar does, not where it stops at the edge's end
+        let bars = match build {
+            TurnBuild::Blend { kind, .. } if cut_back && t >= strips => {
+                let Some(volume) = volume_less_bars(&out, kind, &at, &sizes)? else {
+                    return Ok(None);
+                };
+                Some(volume)
+            }
+            _ => None,
         };
         let turn = match build {
             TurnBuild::Sides {
@@ -5823,6 +5838,11 @@ fn in_turns(
             Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
             Err(_) => return Ok(None),
         };
+        if let Some(want) = bars {
+            if !solidcore::blend::run_out::same_volume(out.volume(1e-12)?, want) {
+                return Ok(None);
+            }
+        }
         with_body("blend_in_turns", &out, |_, b| {
             let faces = b.face_list().to_vec();
             for i in &made {
@@ -5861,6 +5881,41 @@ fn in_turns(
         Ok(Ok::<_, Error>(made))
     })??;
     Ok(Some((out, made, seen)))
+}
+
+/// The volume of `body` less the bars of its edges `at` (places in its own edge list) blended at
+/// `sizes` ([`solidcore::blend::run_out::bars`]); `None` where an edge has no bar or one of them
+/// cannot be cut.
+///
+/// # Errors
+/// The kernel's errors from the plan, the booleans and the volume.
+fn volume_less_bars(body: &Body, kind: Blend, at: &[usize], sizes: &[f64]) -> Result<Option<f64>> {
+    use solidcore::blend::run_out::{bars, RunOutKind};
+    let kind = match kind {
+        Blend::Chamfer => RunOutKind::Chamfer,
+        Blend::Round => RunOutKind::Round,
+        _ => return Ok(None),
+    };
+    let whole = body.copy()?;
+    let planned = with_body("blend_bars", &whole, |k, b| {
+        let native = b.edge_list().to_vec();
+        let picked: Option<Vec<EdgeId>> = at.iter().map(|&i| native.get(i).copied()).collect();
+        Ok(Ok::<_, Error>(match picked {
+            Some(picked) => bars(k, b, &picked, kind, sizes)?,
+            None => None,
+        }))
+    })??;
+    let Some(plans) = planned else {
+        return Ok(None);
+    };
+    let mut out = whole.copy()?;
+    for p in &plans {
+        let Some(cut) = cut_pieces_of(&out, &whole, &Prism::of(p), p)? else {
+            return Ok(None);
+        };
+        out = cut;
+    }
+    Ok(Some(out.volume(1e-12)?))
 }
 
 /// The points of `e`'s two vertices; `None` for an edge without both.
@@ -8265,9 +8320,9 @@ fn blend_running_out(
 /// The blends of narrow flat strips' two long edges that swallow them, where what they take off is
 /// known ([`RunOutPlan::PastSwallowedStrip`]): alone, or with other edges asked besides, each
 /// strip's pair first and then the others on what that left ([`in_turns`]). An edge the strips'
-/// blends take away (a strip's end) is not found again, so nothing asked is left out unsaid; a
-/// round whose edge they cut back is not built so either, its corner with them being the
-/// executives'. `None`, `body` and the kernel error noted so far as they were, where there is no
+/// blends take away (a strip's end) is not found again, so nothing asked is left out unsaid. A
+/// round whose edge they cut back is not built so, its corner with them being the executives'; a
+/// chamfer is where it runs on to leave the part ([`volume_less_bars`]). `None`, `body` and the kernel error noted so far as they were, where there is no
 /// such strip, it is not known what the blends take, or a step is refused.
 ///
 /// # Errors

@@ -727,8 +727,9 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   part's length at the section's centroid, or less only where an opening goes down into it
   (`Takes`). The part must keep its number of solids and shells; otherwise the refusal stands.
   With other edges asked besides, each strip's pair is blended first and the others on what that
-  left (ops `strips_then_the_rest`); an edge the strips' blends took away (a strip's end), or for
-  rounds cut back, leaves the refusal.
+  left (ops `strips_then_the_rest`); an edge the strips' blends took away (a strip's end) leaves
+  the refusal, as does one they cut back for a round, and for a chamfer that does not run on past
+  the crease until it leaves the part (`volume_less_bars`).
   Tests: `blend_room.rs` `both_edges_of_a_strip_blended_wider_than_it_swallow_it`,
   `an_uneven_strip_is_rounded_as_the_corner_beyond_at_every_radius_past_it`,
   `a_strip_s_edges_rounded_at_two_radii_each_get_their_own_round`,
