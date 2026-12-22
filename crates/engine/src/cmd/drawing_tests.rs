@@ -6297,11 +6297,10 @@ fn view_edge_follows_the_model_and_keeps_its_line_when_lost() {
     assert_eq!(linked_line(&s, sketch, &link), (at(90.0), false), "found again");
 }
 
-/// Finishing a model sketch by starting another edit puts the model's evaluation off. A view sketch's
-/// link follows when it catches up, whether the window hands in the model it prepared, or Project in
-/// the view's sketch is the next to read it: the edge it then links is where the model has it now.
-#[test]
-fn view_edge_follows_an_evaluation_put_off_by_the_next_edit() {
+/// A block 30 mm high on a sketched rectangle `Len` (80 mm) x 40 mm; a drawing of it, open, with its
+/// front view; and a sketch being edited on that view, linked to the block's right edge. The session,
+/// the block's own sketch, its extrude, the view's sketch and the link.
+fn view_sketch_of_a_sketched_block() -> (Session, u64, u64, u64, String) {
     let mut s = Session::default();
     run(&mut s, "parameters.add", json!({"name": "Len", "expression": "80 mm"}));
     let base = run(&mut s, "sketch.create", json!({"plane": "XY"}))["sketch"].as_u64().unwrap();
@@ -6313,28 +6312,185 @@ fn view_edge_follows_an_evaluation_put_off_by_the_next_edit() {
     let sketch = ids::decode(run(&mut s, "drawing.sketch.create", json!({"owner": view}))["sketch"].as_str().unwrap()).unwrap();
     let made = run(&mut s, "sketch.project", json!({"refs": [{"edge": [80, 0, 15]}]}));
     let link = made["links"][0]["link"].as_str().unwrap().to_string();
+    (s, base, block, sketch, link)
+}
+
+/// `Len` set to `len` in the block's own sketch `base`, which starting to edit `block` finishes: the
+/// model's evaluation is put off.
+fn lengthen_and_put_off(s: &mut Session, base: u64, block: u64, len: &str) {
+    run(s, "sketch.edit", json!({"sketch": base}));
+    run(s, "parameters.change", json!({"name": "Len", "expression": len}));
+    s.prepare_feature_edit_start(block).unwrap();
+    assert!(s.needs_sketch_finish_evaluation(), "the evaluation is put off");
+}
+
+/// Finishing a model sketch by starting another edit puts the model's evaluation off. A view sketch's
+/// link follows when it catches up, whether the window hands in the model it prepared, or Project in
+/// the view's sketch is the next to read it: the edge it then links is where the model has it now.
+#[test]
+fn view_edge_follows_an_evaluation_put_off_by_the_next_edit() {
+    let (mut s, base, block, sketch, link) = view_sketch_of_a_sketched_block();
     let at = |x: f64| [[x, 0.0], [x, 30.0]];
     assert_eq!(linked_line(&s, sketch, &link), (at(80.0), false));
 
-    let lengthen = |s: &mut Session, len: &str| {
-        run(s, "sketch.edit", json!({"sketch": base}));
-        run(s, "parameters.change", json!({"name": "Len", "expression": len}));
-        s.prepare_feature_edit_start(block).unwrap();
-        assert!(s.needs_sketch_finish_evaluation(), "the evaluation is put off");
-    };
     with_the_model(&mut s, |s| {
-        lengthen(s, "90 mm");
+        lengthen_and_put_off(s, base, block, "90 mm");
         let ready = s.ahead().refresh_sketch_model(solidcraft_doc::display_quality::DisplayQuality::Normal).unwrap();
         assert!(s.accept_refreshed_sketch_model(ready));
     });
     assert_eq!(linked_line(&s, sketch, &link), (at(90.0), false), "the prepared model takes the link along");
 
-    with_the_model(&mut s, |s| lengthen(s, "100 mm"));
+    with_the_model(&mut s, |s| lengthen_and_put_off(s, base, block, "100 mm"));
     run(&mut s, "drawing.sketch.edit", json!({"sketch": ids::encode(sketch)}));
     let made = run(&mut s, "sketch.project", json!({"refs": [{"edge": [95, 0, 0]}]}));
     let bottom = made["links"][0]["link"].as_str().unwrap();
     assert_eq!(linked_line(&s, sketch, bottom), ([[0.0, 0.0], [100.0, 0.0]], false), "Project reads the model as it is now");
     assert_eq!(linked_line(&s, sketch, &link), (at(100.0), false));
+}
+
+/// While the model's evaluation is put off, the model is still the one with the block rolled back. An
+/// edit of the view's sketch doesn't judge its link by it: the link keeps its line.
+#[test]
+fn an_edit_of_a_view_sketch_while_the_model_is_behind_loses_no_link() {
+    let (mut s, base, block, sketch, link) = view_sketch_of_a_sketched_block();
+    with_the_model(&mut s, |s| lengthen_and_put_off(s, base, block, "90 mm"));
+    run(&mut s, "drawing.sketch.edit", json!({"sketch": ids::encode(sketch)}));
+    run(&mut s, "sketch.point", json!({"point": [5, 5]}));
+    assert!(!linked_line(&s, sketch, &link).1, "not lost");
+}
+
+/// A link is judged against the finished model, never one rolled back to an earlier sketch or by the
+/// history marker: opening the block's own sketch, which builds no block, loses no link. A save then
+/// keeps it, Cancel and a Finish that changed nothing leave the drawing and the history alone, and a
+/// parameter changed meanwhile moves the link when the sketch is finished. Rolled back by the marker,
+/// the link reads suppressed and keeps its line.
+#[test]
+fn a_view_sketchs_link_is_never_judged_against_a_rolled_back_model() {
+    let folder = Folder::new("view-link-rolled-back");
+    let (mut s, base, _, sketch, link) = view_sketch_of_a_sketched_block();
+    let drawing = s.open_drawing.unwrap();
+    let at = |x: f64| ([[x, 0.0], [x, 30.0]], false);
+    let lost = |s: &Session| s.doc.drawing(drawing).unwrap().sheet_sketch(sketch).unwrap().sketch.link(&link).unwrap().lost;
+
+    with_the_model(&mut s, |s| {
+        let (kept, steps) = (s.doc.drawing(drawing).unwrap().clone(), s.undo.len());
+        let untouched = |s: &Session, when: &str| {
+            assert!(Arc::ptr_eq(s.doc.drawing(drawing).unwrap(), &kept), "{when}: the drawing is as it was");
+            assert_eq!(s.undo.len(), steps, "{when}: no step");
+        };
+        run(s, "sketch.edit", json!({"sketch": base}));
+        assert_eq!(s.doc.marker, Some(1), "the block is rolled back");
+        untouched(s, "the sketch opened");
+        let path = folder.path("open-sketch.solidcraft");
+        run(s, "file.save", json!({"path": path}));
+        let mut saved = Session::default();
+        run(&mut saved, "doc.open", json!({"path": path}));
+        assert!(!saved.doc.rolled_back() && !lost(&saved), "the file holds the finished design's link");
+        run(s, "sketch.cancel", json!({}));
+        untouched(s, "cancelled");
+        run(s, "sketch.edit", json!({"sketch": base}));
+        run(s, "sketch.finish", json!({}));
+        untouched(s, "finished with nothing changed");
+        run(s, "sketch.edit", json!({"sketch": base}));
+        run(s, "parameters.change", json!({"name": "Len", "expression": "90 mm"}));
+        assert!(!lost(s), "still open");
+        run(s, "sketch.finish", json!({}));
+    });
+    assert_eq!(linked_line(&s, sketch, &link), at(90.0), "finished, the link follows");
+
+    with_the_model(&mut s, |s| {
+        run(s, "timeline.roll_to", json!({"position": 1}));
+    });
+    assert_eq!(linked_line(&s, sketch, &link), at(90.0), "the marker moved back");
+    assert_eq!(first_link(&mut s, sketch)["status"], "suppressed");
+    with_the_model(&mut s, |s| {
+        run(s, "timeline.roll_to", json!({"position": "end"}));
+    });
+    assert_eq!(linked_line(&s, sketch, &link), at(90.0));
+    assert_eq!(first_link(&mut s, sketch)["status"], "ok");
+}
+
+/// A cylinder's rim with a notch through it is an arc, and a dimension measures from the arc's end. With
+/// the notch suppressed the rim is a whole circle, which has no end: the dimension goes, the reply says
+/// so, once, and undoing the step brings the arc back with its dimension.
+#[test]
+fn a_constraint_a_rebuilt_link_drops_is_said_and_comes_back_with_undo() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"diameter": 20, "height": 30, "body_name": "Pin"}));
+    let notch = json!({"length": 20, "width": 40, "height": 10, "corner": [5, -20, 25], "operation": "cut", "targets": ["Pin"]});
+    let notch = run(&mut s, "solid.box", notch)["feature"].clone();
+    let sheet = run(&mut s, "drawing.create", json!({}))["sheets"][0]["id"].clone();
+    let top = run(&mut s, "drawing.view.base", json!({"sheet": sheet, "view": "top", "scale": "1:1", "position_mm": [200, 150]}))["view"].clone();
+    let sketch = ids::decode(run(&mut s, "drawing.sketch.create", json!({"owner": top}))["sketch"].as_str().unwrap()).unwrap();
+    let link = run(&mut s, "sketch.project", json!({"refs": [{"edge": [-10, 0, 30]}]}))["links"][0]["link"].as_str().unwrap().to_string();
+    let mut d = (*open_one(&s)).clone();
+    let measured = |sk: &mut solidcraft_sketch::Sketch| {
+        let at = |p: &usize| sk.points[*p].pos;
+        let end = sk.link_points(&link).into_iter().find(|p| (at(p).x - 5.0).abs() < 1e-6 && at(p).y > 0.0).expect("the arc ends at the notch");
+        let mark = sk.add_point(cad_values::Vec2::new(30.0, sk.points[end].pos.y), None).unwrap();
+        sk.add_constraint(solidcraft_sketch::ConstraintKind::Distance { p: mark, q: end, value: 25.0 }, None).unwrap();
+        Ok(())
+    };
+    d.edit_sheet_sketch(&s.doc, None, sketch, measured).unwrap();
+    s.doc_mut().put_drawing(Arc::new(d));
+    let held = |s: &Session| open_one(s).sheet_sketch(sketch).unwrap().sketch.constraints.len();
+    assert_eq!(held(&s), 1);
+
+    let mut reply = Value::Null;
+    with_the_model(&mut s, |s| reply = run(s, "timeline.suppress", json!({"feature": notch, "suppressed": true})));
+    let notes = reply["view_sketch_notes"].as_array().unwrap_or_else(|| panic!("{reply}"));
+    assert_eq!(notes.len(), 1, "{reply}");
+    assert!(notes[0].as_str().unwrap().contains("removed 1 constraint on geometry that is gone"), "{reply}");
+    assert_eq!(held(&s), 0);
+
+    with_the_model(&mut s, |s| reply = run(s, "edit.undo", json!({})));
+    assert!(reply.get("view_sketch_notes").is_none(), "{reply}");
+    assert_eq!(held(&s), 1, "undone, the dimension is back");
+    with_the_model(&mut s, |s| reply = run(s, "edit.redo", json!({})));
+    assert_eq!((held(&s), reply["view_sketch_notes"].as_array().map(Vec::len)), (0, Some(1)), "{reply}");
+}
+
+/// Two bars, 15 and 10 mm, join the linked edge's top end to a fixed point 20 mm from it. At `Len` 90
+/// the ends are 30 mm apart, which the bars can't span: the sketch stays as it last solved, and the
+/// reply, the link's reading and Check Drawing each say so. The next model command doesn't say it again,
+/// and back at 80 the link is well.
+#[test]
+fn a_view_sketch_that_cant_be_solved_on_its_moved_edges_says_so() {
+    use solidcraft_sketch::ConstraintKind;
+    let (mut s, _, _, sketch) = view_sketch_of_a_box();
+    let link = run(&mut s, "sketch.project", json!({"refs": [{"edge": [80, 0, 15]}]}))["links"][0]["link"].as_str().unwrap().to_string();
+    let mut d = (*open_one(&s)).clone();
+    let bars = |sk: &mut solidcraft_sketch::Sketch| {
+        let top = sk.link_points(&link).into_iter().find(|p| sk.points[*p].pos.y > 15.0).unwrap();
+        let anchor = sk.add_point(cad_values::Vec2::new(60.0, 30.0), None).unwrap();
+        sk.points[anchor].fixed = true;
+        let joint = sk.add_point(cad_values::Vec2::new(66.875, 37.26), None).unwrap();
+        sk.add_constraint(ConstraintKind::Distance { p: top, q: joint, value: 15.0 }, None).unwrap();
+        sk.add_constraint(ConstraintKind::Distance { p: anchor, q: joint, value: 10.0 }, None).unwrap();
+        Ok(())
+    };
+    d.edit_sheet_sketch(&s.doc, None, sketch, bars).unwrap();
+    s.doc_mut().put_drawing(Arc::new(d));
+    let at = ([[80.0, 0.0], [80.0, 30.0]], false);
+
+    let mut reply = Value::Null;
+    with_the_model(&mut s, |s| reply = run(s, "parameters.change", json!({"name": "Len", "expression": "90 mm"})));
+    assert!(reply["view_sketch_notes"][0].as_str().is_some_and(|note| note.contains("can't be solved where the model has its edges now")), "{reply}");
+    assert_eq!(linked_line(&s, sketch, &link), at, "as it last solved");
+    let read = first_link(&mut s, sketch);
+    assert_eq!(read["status"], "unmeasurable", "{read}");
+    assert!(read["why"].as_str().is_some_and(|why| why.contains("can't be solved")), "{read}");
+    let checked = run(&mut s, "drawing.check", json!({}));
+    let found = |f: &Value| f["kind"] == "unmeasurable" && f["object"]["id"] == ids::encode(sketch).as_str();
+    assert!(checked["findings"].as_array().unwrap().iter().any(found), "{checked}");
+
+    with_the_model(&mut s, |s| reply = run(s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [200, 0, 0]})));
+    assert!(reply.get("view_sketch_notes").is_none(), "said once: {reply}");
+    with_the_model(&mut s, |s| {
+        run(s, "parameters.change", json!({"name": "Len", "expression": "80 mm"}));
+    });
+    assert_eq!(linked_line(&s, sketch, &link), at);
+    assert_eq!(first_link(&mut s, sketch)["status"], "ok");
 }
 
 /// A notch cut through the box's top front edge splits it in two: its link reads ambiguous, lists both

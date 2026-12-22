@@ -456,7 +456,9 @@ fn undo(s: &mut Session, _p: &Value) -> Result<Value> {
     let at = latest(&s.undo, s.history_part()).ok_or_else(|| nothing(s, "undo"))?;
     let prev = s.undo.get(at).cloned().ok_or_else(|| nothing(s, "undo"))?;
     let steps = prev.steps;
-    let now = go_to(s, prev, "edit.undo")?;
+    // What the step left: the design as the next step found it, or as it is now.
+    let after = s.undo.get(at + 1).map_or_else(|| s.doc.clone(), |next| next.doc.clone());
+    let now = go_to(s, prev, Some(&*after), "edit.undo")?;
     s.undo.remove(at);
     let label = now.label.clone();
     s.redo.push(now);
@@ -468,7 +470,7 @@ fn redo(s: &mut Session, _p: &Value) -> Result<Value> {
     let at = latest(&s.redo, s.history_part()).ok_or_else(|| nothing(s, "redo"))?;
     let next = s.redo.get(at).cloned().ok_or_else(|| nothing(s, "redo"))?;
     let steps = next.steps;
-    let now = go_to(s, next, "edit.redo")?;
+    let now = go_to(s, next, None, "edit.redo")?;
     s.redo.remove(at);
     let label = now.label.clone();
     s.undo.push(now);
@@ -546,10 +548,12 @@ fn nothing(s: &Session, what: &str) -> EngineError {
 
 /// Put the session at `snap`; returns where it was, under the same label. A drawing's step puts
 /// back only that drawing. The model's step puts back the design as it was, but keeps each
-/// drawing the design had as it is now: each part's steps are undone in that part only. Neither
+/// drawing the design had as it is now: each part's steps are undone in that part only. What a model's
+/// step undone did to view sketches, whose links follow the model, goes back with it (`after`:
+/// [`drawings_from`]). Neither
 /// opens or closes a drawing: a drawing's steps are taken while it is open, and the model's with a
 /// drawing open or not.
-fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
+fn go_to(s: &mut Session, mut snap: Snapshot, after: Option<&Document>, cmd: &str) -> Result<Snapshot> {
     // The model's evaluation as it is now goes with the step back: redoing what this undoes (or
     // undoing it again) takes the results it has.
     let was = Snapshot {
@@ -582,7 +586,7 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
             ..was.clone()
         },
         // A sheet sketch being edited stays as it is: the model's steps never end or start one.
-        None => Snapshot { doc: drawings_from(snap.doc, &s.doc, &explicit_refs), active_sheet_sketch: s.active_sheet_sketch.clone(), ..snap },
+        None => Snapshot { doc: drawings_from(snap.doc, &s.doc, after, &explicit_refs), active_sheet_sketch: s.active_sheet_sketch.clone(), ..snap },
     };
     snap.sketching_view = s.historical_sketch_owner(snap.active_sketch, snap.sketching_view);
     if s.checked_sheet_sketch_owner(&s.view_context, snap.active_sheet_sketch.as_deref(), &snap.doc).is_err() {
@@ -672,13 +676,26 @@ fn drawing_from(doc: &Arc<Document>, step: &Document, id: u64, explicit: &[(&str
 }
 
 /// The model's step `step` with each of its drawings as `now` has it, naming the bodies as the
-/// step does.
-fn drawings_from(mut step: Arc<Document>, now: &Document, explicit: &[(&str, &str)]) -> Arc<Document> {
+/// step does. A view sketch that is still as the step left it (`after`, for a step undone) goes back
+/// to how the step found it: only following the model changed it, and following back doesn't return a
+/// constraint that went with an edge.
+fn drawings_from(mut step: Arc<Document>, now: &Document, after: Option<&Document>, explicit: &[(&str, &str)]) -> Arc<Document> {
     let current = |d: &Arc<Drawing>| {
         let n = now.drawing(d.id).filter(|n| !Arc::ptr_eq(d, n))?;
-        match now.drawing_as_named_in_with(n, &step, explicit) {
+        let left = after.and_then(|after| after.drawing(d.id));
+        let mut changed = now.drawing_as_named_in_with(n, &step, explicit);
+        for found in d.sketches.iter().filter(|record| !record.sketch.links.is_empty()) {
+            let is = n.sheet_sketch(found.id).filter(|is| !Arc::ptr_eq(is, found));
+            if is.is_some()
+                && is == left.and_then(|left| left.sheet_sketch(found.id))
+                && let Some(slot) = changed.get_or_insert_with(|| (**n).clone()).sketches.iter_mut().find(|slot| slot.id == found.id)
+            {
+                *slot = found.clone();
+            }
+        }
+        match changed {
             // The step's own `Arc` when only the rename differs, so the step's design is reused.
-            Some(renamed) => (renamed != **d).then(|| Arc::new(renamed)),
+            Some(changed) => (changed != **d).then(|| Arc::new(changed)),
             None => Some(n.clone()),
         }
     };

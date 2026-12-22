@@ -2743,6 +2743,10 @@ impl SolveApp {
             r => r,
         };
         if let Ok(v) = &r {
+            // What the change took from a drawing's view sketches, which aren't on screen to show it.
+            for note in v.get("view_sketch_notes").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
+                self.set_status(note.to_string(), false);
+            }
             if id == "drawing.close" {
                 sheet_views::command_closed(self, v);
             }

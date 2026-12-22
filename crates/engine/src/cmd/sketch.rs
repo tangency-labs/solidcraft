@@ -7398,7 +7398,7 @@ fn sheet_drag_frame(s: &mut Session, p: &Value, cmd: &str, from: Vec2, to: Vec2)
     let entry = sketch_store::sheet_target(s, p, cmd)?;
     let last = match s.sheet_sketch_drag() {
         Some(last) => last.clone(),
-        None => std::sync::Arc::new(s.drawing(cmd)?.solve_sheet_sketch(&s.doc, entry.sketch)?),
+        None => std::sync::Arc::new(s.drawing(cmd)?.solve_sheet_sketch(&s.doc, None, entry.sketch)?),
     };
     let mut sk = last.sketch.clone();
     let guard = super::sketch_group::GroupGuard::new(&sk);

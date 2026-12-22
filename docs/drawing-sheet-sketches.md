@@ -707,6 +707,12 @@ picks an edge. Each one comes in as a linked curve, where the view sees the edge
 - When the edge is gone, hidden, split in two or seen end on, the link is lost. The
   curve stays where it last was, and the sketch still works. `drawing.sketch.inspect`
   and `drawing.check` give the reason. When the edge is back, the link follows again.
+- A link is judged against the finished model only. While the timeline is rolled back,
+  or an earlier sketch is open, links stay as they are. They follow when it is back.
+- An edge that changes shape can take a constraint with it, and a sketch can be
+  impossible to solve where its edges are now. The model command's reply says so in
+  `view_sketch_notes`. A sketch that can't be solved stays as it last solved, and its
+  links read `unmeasurable` with the reason. Undo brings a constraint back.
 - A linked curve lies on the view's own line, so it is never printed.
 - These are refused, with the reason: a reference that is not an edge, an edge the
   view does not draw or sees end on, a section view, a flat pattern view, a view of

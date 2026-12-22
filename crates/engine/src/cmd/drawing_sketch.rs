@@ -206,12 +206,23 @@ pub(super) fn link_source<'a>(s: &Session, sessions: &'a mut ViewSessions<'_>, d
 }
 
 /// Each link of `record`, a sketch of `d`, as the model has its edge now ([`link_source`]); none for a
-/// sheet's sketch. Read only: nothing is kept.
+/// sheet's sketch. A link found where the sketch can't be solved says so: the sketch stays as it last
+/// solved ([`follow_view_links`]). Read only: nothing is kept.
 pub(super) fn link_states(s: &Session, sessions: &mut ViewSessions<'_>, d: &Drawing, record: &SheetSketch) -> Vec<ViewLinkState> {
     let Some(view) = record.owner.view().filter(|_| !record.sketch.links.is_empty()) else { return Vec::new() };
     let mut sketch = record.sketch.clone();
-    let read =
-        link_source(s, sessions, d, view).and_then(|from| from.doc.refresh_view_links(&from.model, d, view, &mut sketch).map_err(|e| e.to_string()));
+    let read = link_source(s, sessions, d, view).and_then(|from| {
+        let mut states = from.doc.refresh_view_links(&from.model, d, view, &mut sketch).map_err(|e| e.to_string())?;
+        // Links the sketch followed are where it has them, so only one that didn't solve costs a solve.
+        if sketch != record.sketch
+            && let Err(why) = d.solve_sheet_sketch(&from.doc, Some(&from.model), record.id)
+        {
+            for state in states.iter_mut().filter(|state| state.status == Status::Ok) {
+                state.status = Status::Unmeasurable(format!("the sketch can't be solved where its edge is now: {why}"));
+            }
+        }
+        Ok(states)
+    });
     read.unwrap_or_else(|why| {
         let state =
             |link: &solidcraft_sketch::Link| ViewLinkState { link: link.id.clone(), status: Status::Unmeasurable(why.clone()), warning: None };
@@ -224,10 +235,11 @@ pub(super) fn link_states(s: &Session, sessions: &mut ViewSessions<'_>, d: &Draw
 /// marked lost and kept where it was when its edge can't be read. A model change (`model`) reaches every
 /// drawing's view sketches; otherwise only those whose record or view changed. Nothing is read for a
 /// sketch with no links. The caller puts the drawings into the design in the same step: a change is
-/// never a step of its own (`Session::refresh_sheet_fill_sources` does the same for fills). A sketch
-/// that its links' new places leave unsolvable keeps its last solved state, and its next edit says why.
-pub(crate) fn follow_view_links(s: &Session, before: &Document, model: bool) -> Vec<Arc<Drawing>> {
-    let mut changed = Vec::new();
+/// never a step of its own (`Session::refresh_sheet_fill_sources` does the same for fills). With them,
+/// what following took from the user's own work, a sentence each: the constraints on an edge that
+/// changed shape, or that a sketch can't be solved where its edges are now and stays as it last solved.
+pub(crate) fn follow_view_links(s: &Session, before: &Document, model: bool) -> (Vec<Arc<Drawing>>, Vec<String>) {
+    let (mut changed, mut notes) = (Vec::new(), Vec::new());
     for d in &s.doc.drawings {
         // Without a model change, a drawing as it was, and a sketch whose record and view are, read the same.
         let old = before.drawing(d.id).filter(|_| !model);
@@ -247,10 +259,21 @@ pub(crate) fn follow_view_links(s: &Session, before: &Document, model: bool) -> 
             let mut moved = record.sketch.clone();
             match link_source(s, &mut sessions, d, view) {
                 Ok(from) => {
+                    let Ok(states) = from.doc.refresh_view_links(&from.model, d, view, &mut moved) else { continue };
                     // Only links that moved or were lost cost a solve.
-                    if from.doc.refresh_view_links(&from.model, d, view, &mut moved).is_ok() && moved != record.sketch {
-                        let target = next.get_or_insert_with(|| (**d).clone());
-                        target.edit_sheet_sketch(&from.doc, Some(&from.model), record.id, |_| Ok(())).ok();
+                    if moved == record.sketch {
+                        continue;
+                    }
+                    let target = next.get_or_insert_with(|| (**d).clone());
+                    match target.edit_sheet_sketch(&from.doc, Some(&from.model), record.id, |_| Ok(())) {
+                        Ok(_) => {
+                            let warnings = states.into_iter().filter_map(|state| state.warning);
+                            notes.extend(warnings.map(|warning| format!("sketch `{}`: {warning}", record.name)));
+                        }
+                        Err(why) => notes.push(format!(
+                            "sketch `{}` can't be solved where the model has its edges now, so it stays as it was: {why}",
+                            record.name
+                        )),
                     }
                 }
                 Err(_) => {
@@ -269,7 +292,7 @@ pub(crate) fn follow_view_links(s: &Session, before: &Document, model: bool) -> 
             changed.push(Arc::new(next));
         }
     }
-    changed
+    (changed, notes)
 }
 
 pub(super) fn finish(s: &mut Session, p: &Value) -> Result<Value> {

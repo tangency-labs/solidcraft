@@ -1427,7 +1427,7 @@ pub fn sketch_world(s: &Session, drawing: u64, sketch: u64) -> Arc<ModelState> {
     let mut world = ModelState::default();
     let solved = match live {
         Some(live) => Ok(live.as_ref().clone()),
-        None => d.solve_sheet_sketch(&s.doc, sketch),
+        None => d.solve_sheet_sketch(&s.doc, None, sketch),
     };
     if let Ok(solved) = solved {
         world.sketches.push(Arc::new(SolvedSketch {

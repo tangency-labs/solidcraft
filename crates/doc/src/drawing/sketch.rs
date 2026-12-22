@@ -382,17 +382,23 @@ impl crate::Document {
     /// followed to its model edge as `model` (this design's) has it now: its curves moved to where
     /// the view sees the edge, in the view plane's coordinates. A link whose edge is gone, hidden,
     /// split or seen end on is marked lost and keeps its last curves: the sketch never fails
-    /// for it. Edge names are worked out once per body for the call. `Err` only for a view the
-    /// drawing doesn't have.
+    /// for it. While the timeline is rolled back `model` isn't the finished design: every link stays
+    /// as it is, and one whose edge isn't in the model reads suppressed. Edge names are worked out
+    /// once per body for the call. `Err` only for a view the drawing doesn't have.
     pub fn refresh_view_links(&self, model: &crate::Model, drawing: &Drawing, view: u64, sketch: &mut Sketch) -> Result<Vec<ViewLinkState>> {
         let basis = drawing.resolve_view(view)?.basis;
         let mut lookup = Lookup::new(self, model);
         let links = sketch.links.clone();
+        let rolled_back = self.rolled_back();
         Ok(links
             .iter()
             .map(|link| {
                 let edge = ModelEdge::from_source(&link.source).ok_or_else(|| Status::Unmeasurable("a view sketch's link names a model edge".into()));
                 let curves = edge.and_then(|edge| lookup.view_edge(&edge, &basis));
+                if rolled_back {
+                    let status = if curves.is_ok() { Status::Ok } else { Status::Suppressed };
+                    return ViewLinkState { link: link.id.clone(), status, warning: None };
+                }
                 let update = curves.and_then(|curves| sketch.update_link_detail(&link.id, &curves).map_err(|e| Status::lost(e.to_string())));
                 let (status, warning) = match update {
                     Ok(update) => (Status::Ok, crate::project::dropped_constraints(&link.source.describe(), &update)),

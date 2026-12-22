@@ -1043,6 +1043,24 @@ pub(crate) fn normalize_joint_exprs(raw: &[Option<String>], dofs: usize) -> Vec<
     out
 }
 
+/// What following the model took from view sketches ([`cmd::follow_view_links`]), until a command's
+/// reply says it (`view_sketch_notes`): a model that catches up between commands is told by the next.
+#[derive(Clone, Default)]
+struct ViewLinkNotes {
+    untold: Vec<String>,
+    /// The last model change's: a sketch that still can't be solved isn't said again by each command.
+    last: Vec<String>,
+}
+
+impl ViewLinkNotes {
+    fn add(&mut self, notes: Vec<String>, model: bool) {
+        self.untold.extend(notes.iter().filter(|note| !self.last.contains(note)).cloned());
+        if model {
+            self.last = notes;
+        }
+    }
+}
+
 /// One undo step.
 #[derive(Clone, Debug)]
 pub struct Snapshot {
@@ -1613,6 +1631,7 @@ pub struct Session {
     /// a drawing step's undo puts them back even when they had no numbers before
     /// ([`solidcraft_doc::bom::renumbered_views`]). Cleared as each outermost command starts.
     pub(crate) numbered_views: Vec<(u64, solidcraft_doc::bom::View)>,
+    view_link_notes: ViewLinkNotes,
     sketch_finish_sequence: u64,
     sketch_finish_pending: bool,
     /// The commands that leave the evaluation of their change to the next command that reads
@@ -2852,6 +2871,7 @@ impl Session {
             view_context: ViewContext::default(),
             sketch_finish_events: Default::default(),
             numbered_views: Vec::new(),
+            view_link_notes: ViewLinkNotes::default(),
             sketch_finish_sequence: 0,
             sketch_finish_pending: false,
             leaves_evaluation: &[],
@@ -3620,9 +3640,15 @@ impl Session {
 
     /// The model, or a drawing, changed from `previous`: view sketches' links follow it in the same
     /// step ([`cmd::follow_view_links`]; `model` when the model may have changed). Only the drawings
-    /// and the world cache's document key change; nothing is evaluated.
+    /// and the world cache's document key change; nothing is evaluated. A link is judged against the
+    /// finished model only: with the timeline rolled back (an earlier sketch open, say) or an
+    /// evaluation put off, links wait for the change that brings the model back.
     fn follow_view_links(&mut self, previous: &Arc<Document>, model: bool) {
-        let changed = cmd::follow_view_links(self, previous, model);
+        if self.doc.rolled_back() || self.sketch_finish_pending || self.model.is_stale() {
+            return;
+        }
+        let (changed, notes) = cmd::follow_view_links(self, previous, model);
+        self.view_link_notes.add(notes, model);
         if changed.is_empty() {
             return;
         }
@@ -6477,6 +6503,12 @@ impl Session {
                         v["failing"] = serde_json::json!(failing);
                     }
                 }
+                if outermost && live.is_none() {
+                    let notes = std::mem::take(&mut self.view_link_notes.untold);
+                    if let Some(reply) = v.as_object_mut().filter(|_| !notes.is_empty()) {
+                        reply.insert("view_sketch_notes".into(), serde_json::json!(notes));
+                    }
+                }
                 if outermost && live.is_none() && self.replacements == replacements {
                     let ignored = self.watch_kept_bodies(matches!(spec.id, "edit.undo" | "edit.redo" | "edit.restore_checkpoint"));
                     if !ignored.is_empty() {
@@ -6882,6 +6914,7 @@ impl Session {
             view_context: self.view_context.clone(),
             sketch_finish_events: Default::default(),
             numbered_views: Vec::new(),
+            view_link_notes: ViewLinkNotes::default(),
             sketch_finish_sequence: self.sketch_finish_sequence,
             sketch_finish_pending: self.sketch_finish_pending,
             leaves_evaluation: &[],
@@ -7172,6 +7205,7 @@ impl Session {
             view_context: ViewContext::default(),
             sketch_finish_events: Default::default(),
             numbered_views: Vec::new(),
+            view_link_notes: ViewLinkNotes::default(),
             sketch_finish_sequence: 0,
             sketch_finish_pending: false,
             leaves_evaluation: &[],
