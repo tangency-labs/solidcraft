@@ -25,7 +25,7 @@
 use std::sync::Arc;
 
 use serde_json::Value;
-use solidcraft_doc::{BodyName, FacePick, FeatureKind, KnotDirection, NetContinuity, NetCounts, NetData, NetKnot, NetKnots};
+use solidcraft_doc::{BodyName, FacePick, FeatureKind, KnotDirection, NetContinuity, NetCounts, NetData, NetKnot, NetKnots, NetMadeOn};
 use solidcraft_kernel::api::record::Vec3;
 
 use super::CommandSpec;
@@ -358,8 +358,10 @@ fn knot_face(s: &mut Session, cmd: &str, p: &Value) -> Result<(String, FacePick)
 /// A knot edit added as one feature, and its reply. The feature as it will be evaluated (its pick
 /// in the active component's frame, its bare lengths in the design's unit) has its pick checked
 /// on one face of the body and a removal's tolerance in range before it runs; an insertion is
-/// held to the body's own tolerance. A refusal is the feature's error and adds nothing.
-fn add_knot_edit(s: &mut Session, cmd: &str, p: &Value, model_name: String, kind: FeatureKind) -> Result<Value> {
+/// held to the body's own tolerance. A refusal is the feature's error and adds nothing. The net
+/// the knots were read on is kept with the feature (`made_on`), so a later evaluation finds their
+/// direction where an edit upstream swapped the face's u and v.
+fn add_knot_edit(s: &mut Session, cmd: &str, p: &Value, model_name: String, mut kind: FeatureKind) -> Result<Value> {
     let mut probe = kind.clone();
     super::component::to_active_frame(s, &mut probe);
     in_design_units(s, &mut probe);
@@ -369,8 +371,16 @@ fn add_knot_edit(s: &mut Session, cmd: &str, p: &Value, model_name: String, kind
         _ => return Err(bad(cmd, "the knot edit was not made")),
     };
     let mb = s.model.state().body(&model_name).ok_or_else(|| bad(cmd, format!("no body `{model_name}`")))?.clone();
-    solidcraft_doc::appearance::one_face_at(&mb, face)
+    let fi = solidcraft_doc::appearance::one_face_at(&mb, face)
         .map_err(|held| bad(cmd, solidcraft_doc::appearance::one_face_problem(&model_name, face, &held)))?;
+    // A face with no net of its own is refused by the feature, in the kernel's words.
+    if let Ok(net) = crate::kernel::nets::face_net(&mb.body, fi, usize::MAX) {
+        match &mut kind {
+            FeatureKind::SurfaceInsertKnot { made_on, .. } => *made_on = NetMadeOn::from(&net),
+            FeatureKind::SurfaceRemoveKnots { knots, made_on, .. } if !knots.is_empty() => *made_on = Some(NetMadeOn::from(&net)),
+            _ => {}
+        }
+    }
     let tolerance_mm = match written {
         Some(t) => {
             let mm = built_length(s, t.as_str()).map_err(|err| bad(cmd, format!("tolerance: {err}")))?;
@@ -393,7 +403,15 @@ fn insert_knot_edit(s: &mut Session, p: &Value) -> Result<Value> {
     let value = knot_value(p.get("value")).ok_or_else(|| bad(cmd, VALUE))?;
     let times = knot_times(p.get("times")).ok_or_else(|| bad(cmd, TIMES))?;
     let (model_name, face) = knot_face(s, cmd, p)?;
-    let kind = FeatureKind::SurfaceInsertKnot { body: BodyName::from(model_name.clone()), face, direction: knot_direction(direction), value, times };
+    let kind = FeatureKind::SurfaceInsertKnot {
+        body: BodyName::from(model_name.clone()),
+        face,
+        direction: knot_direction(direction),
+        value,
+        times,
+        // read by `add_knot_edit`, as a removal's
+        made_on: NetMadeOn::default(),
+    };
     add_knot_edit(s, cmd, p, model_name, kind)
 }
 
@@ -411,6 +429,7 @@ fn remove_knots_edit(s: &mut Session, p: &Value) -> Result<Value> {
         body: BodyName::from(model_name.clone()),
         face,
         knots: knots.into_iter().map(|(along, value, times)| NetKnot { direction: knot_direction(along), value, times }).collect(),
+        made_on: None,
         tolerance,
         continuity: match continuity {
             RebuildContinuity::Keep => NetContinuity::Keep,

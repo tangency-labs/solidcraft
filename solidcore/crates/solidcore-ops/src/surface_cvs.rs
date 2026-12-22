@@ -1469,6 +1469,52 @@ fn splice_judged(
     Ok((out, after, order))
 }
 
+/// `b` with its vertices listed in the canonical order (docs/native-brep.md: the edges' starts and
+/// ends in the edges' order, then the vertex loops', then the vertex shells'), everything else as
+/// it is. An edit takes a moved edge's direction from its face's sheet, so an edge can come out
+/// turned over ([`splice_judged`]) and its two vertices first met the other way round. A caller
+/// that keeps the edited record as the body's own puts them in order with this; one that reads
+/// the record through a kernel body gets them in order from its export.
+///
+/// # Errors
+/// [`Error::Argument`] for a vertex the record does not have, or one nothing uses.
+pub fn vertices_in_order(mut b: Brep) -> Result<Brep> {
+    let mut place: Vec<Option<u32>> = b.vertices.iter().map(|_| None).collect();
+    let mut listed = Vec::new();
+    let mut put = |v: &mut u32| -> Result<()> {
+        let old = usize::try_from(*v).map_err(|_| Error::Argument)?;
+        let at = place.get_mut(old).ok_or(Error::Argument)?;
+        *v = match *at {
+            Some(new) => new,
+            None => {
+                let new = u32::try_from(listed.len()).map_err(|_| Error::Argument)?;
+                listed.push(b.vertices.get(old).ok_or(Error::Argument)?.clone());
+                *at = Some(new);
+                new
+            }
+        };
+        Ok(())
+    };
+    for v in b.edges.iter_mut().flat_map(|e| &mut e.vertices) {
+        put(v)?;
+    }
+    for l in b.faces.iter_mut().flat_map(|f| &mut f.loops) {
+        if let Loop::Vertex { vertex } = l {
+            put(vertex)?;
+        }
+    }
+    for s in &mut b.shells {
+        if let Shell::Vertex { vertex } = s {
+            put(vertex)?;
+        }
+    }
+    if listed.len() != b.vertices.len() {
+        return Err(Error::Argument);
+    }
+    b.vertices = listed;
+    Ok(b)
+}
+
 /// Refuses `out` where `body` was a closed solid facing out and `out` is not one
 /// ([`Body::check_solid_allowing_kinks`], naming the test it fails): an edit's result
 /// contract, as an operation's ([`crate::body::finish`]) is, with the kinks a control-point
@@ -2167,6 +2213,50 @@ mod tests {
             ],
         };
         ruled(&a, &b, false).unwrap()
+    }
+
+    /// A record whose edge an edit turned over (its two vertices swapped, each use the other way
+    /// along it) lists its vertices out of the canonical order, which the record's check refuses:
+    /// a box's first edge meets vertices 0 and 1, so turned it meets 1 first. Put in order, the
+    /// record passes, every edge still ends at the points it did, and a record in order already
+    /// comes back as it was. A vertex nothing uses is an error.
+    #[test]
+    fn a_turned_edge_s_vertices_go_back_in_order() {
+        let (record, _) = crate::make_box([0.0; 3], [1.0, 2.0, 3.0])
+            .unwrap()
+            .to_record()
+            .unwrap();
+        assert_eq!(vertices_in_order(record.clone()).unwrap(), record);
+        let mut turned = record.clone();
+        assert_eq!(turned.edges[0].vertices, [0, 1]);
+        turned.edges[0].vertices.swap(0, 1);
+        for r in turned.edges[0].uses.clone() {
+            let u = use_mut(&mut turned, r.face, r.r#loop, r.position).unwrap();
+            u.forward = !u.forward;
+        }
+        for r in &mut turned.edges[0].uses {
+            r.upper = !r.upper;
+        }
+        let out_of_order = crate::record_check::validate_built(&turned).unwrap_err();
+        assert!(
+            out_of_order.0.contains("vertices out of canonical order"),
+            "{out_of_order:?}"
+        );
+        let ends = |b: &Brep| -> Vec<[[f64; 3]; 2]> {
+            let at = |v: u32| b.vertices[v as usize].point;
+            b.edges.iter().map(|e| e.vertices.map(at)).collect()
+        };
+        let fixed = vertices_in_order(turned.clone()).unwrap();
+        assert_eq!(fixed.edges[0].vertices, [0, 1]);
+        assert_eq!(ends(&fixed), ends(&turned));
+        crate::record_check::validate_built(&fixed).unwrap();
+        let loose = solidcore_record::brep::Vertex {
+            point: [0.0; 3],
+            tolerance: 1e-6,
+        };
+        let mut extra = record.clone();
+        extra.vertices.push(loose);
+        assert!(matches!(vertices_in_order(extra), Err(Error::Argument)));
     }
 
     /// A spline sheet is not rebuilt: `editable` hands the record back borrowed (not converted),

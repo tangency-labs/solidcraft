@@ -40949,12 +40949,19 @@ mod named_face_lookup_tests {
         let own = name_at(&st, "Part0", p);
         let other = name_at(&st, "Part1", Vec3::new(25.0, 5.0, 10.0));
         assert!(crate::naming::locate_face(&st, &other, p).is_some());
-        let insert =
-            FeatureKind::SurfaceInsertKnot { body: "Part0".into(), face: p.into(), direction: crate::KnotDirection::U, value: 0.5, times: 1 };
+        let insert = FeatureKind::SurfaceInsertKnot {
+            body: "Part0".into(),
+            face: p.into(),
+            direction: crate::KnotDirection::U,
+            value: 0.5,
+            times: 1,
+            made_on: Default::default(),
+        };
         let remove = FeatureKind::SurfaceRemoveKnots {
             body: "Part0".into(),
             face: p.into(),
             knots: Vec::new(),
+            made_on: None,
             tolerance: "0.01".into(),
             continuity: Default::default(),
         };

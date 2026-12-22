@@ -4437,7 +4437,9 @@ pub enum FeatureKind {
     /// more control points (Boehm's insertion), so the face moves only by rounding, within the
     /// body's tolerance by the kernel's certified bound; every edge is held where it is. Refused
     /// for a value not strictly inside its knot vector, past the degree's multiplicity, a trimmed,
-    /// rational or non-spline face.
+    /// rational or non-spline face. `made_on` is the net `direction` and `value` were read on
+    /// ([`NetMadeOn`]): a face an edit upstream hands on with u and v swapped takes the knot along
+    /// the same direction of the face, and one whose u and v can't be told is refused.
     SurfaceInsertKnot {
         body: BodyName,
         face: FacePick,
@@ -4445,6 +4447,7 @@ pub enum FeatureKind {
         value: f64,
         #[serde(default = "one_time", skip_serializing_if = "is_one_time")]
         times: u32,
+        made_on: NetMadeOn,
     },
     /// Knots removed from the net of the B-spline face at `face` of `body`
     /// (`surface.remove_knots`): with no `knots`, every knot the kernel removes within
@@ -4452,11 +4455,14 @@ pub enum FeatureKind {
     /// it is with a warning when there is none; else those knots, each `times` times, refused
     /// unless the kernel certifies the face within `tolerance` of where it was. The body's topology
     /// is kept, and the edges are held or followed as Rebuild Surface's are; `continuity` as there.
+    /// `made_on` is the net the `knots` were read on, as an inserted knot's; none without `knots`.
     SurfaceRemoveKnots {
         body: BodyName,
         face: FacePick,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         knots: Vec<NetKnot>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        made_on: Option<NetMadeOn>,
         #[walk(length = "Tolerance")]
         tolerance: Expr,
         #[serde(default, skip_serializing_if = "NetContinuity::is_keep")]
@@ -4978,7 +4984,7 @@ pub struct NetData {
 }
 
 /// A net's full knot vectors along u and v.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct NetKnots {
     pub u: Vec<f64>,
     pub v: Vec<f64>,
@@ -5015,6 +5021,20 @@ pub struct EditFaceBase {
     pub count: NetCounts,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub same_sense: Option<bool>,
+}
+
+/// The net of the face an edit that names u and v was made on: what an [`EditFaceBase`] says of
+/// it, under the same names, and its knots. A later evaluation tells from it whether the face it
+/// finds has the same u and v, them swapped, or a net on which that can't be told
+/// (`eval_net_edit::net_runs`): the sense alone does not say, since Reverse Normal turns it and
+/// keeps u and v.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct NetMadeOn {
+    pub degree: NetCounts,
+    pub count: NetCounts,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_sense: Option<bool>,
+    pub knots: NetKnots,
 }
 
 /// What a face next to a rebuilt one keeps with it across their shared edge.

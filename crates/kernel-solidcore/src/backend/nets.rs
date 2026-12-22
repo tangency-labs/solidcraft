@@ -9,7 +9,7 @@ use solidcore_ops::surface_cvs::{
     ConvertRefusal, CreaseRun as OpsRun, Direction, EdgeKind, EditLimits as OpsLimits, EditRefusal, EditReport, FaceMake, FaceNet as OpsNet,
     FieldLock as OpsLock, FieldLocks as OpsLocks, GapTrend as OpsTrend, KnotCheck as OpsKnots, KnotSkip as OpsSkip, KnotTimes as OpsKnot, Make,
     NetCheck as OpsCheck, NetRefusal, NetShape as OpsShape, RemovedKnot as OpsRemoved, convert_faces_unchecked, edit_faces_with, face_edit_net,
-    face_net_check, face_surface_net, field_face as ops_field_face, field_of_moves, offset_field,
+    face_net_check, face_surface_net, field_face as ops_field_face, field_of_moves, offset_field, vertices_in_order,
 };
 use solidcraft_kernel_api::nets::{
     BoxSide, Continuity, ConvertRefused, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceConverted, FaceEdit, FaceEdited, FaceField, FieldLock,
@@ -254,14 +254,6 @@ fn edit_body(body: &Body, edits: &[FaceEdit], l: &EditLimits) -> Result<(Body, N
         crate::KernelError::Stopped(words) => NetEditRefused::Stopped(words),
         e => NetEditRefused::Failed(e.to_string()),
     };
-    let smlib = solidcraft_smlib::Brep::from_record(&record, true).map_err(|e| failed(crate::smlib_error("net edit: SMLib", e)))?;
-    let (result, order) = crate::native::body_from_smlib_ordered(&smlib).map_err(failed)?;
-    // The topology is the body's own, so the order is the body's: anything else is a failure,
-    // not a result with no history.
-    let kept = order.is_some_and(|o| o.faces.iter().enumerate().all(|(i, f)| i == *f) && o.edges.iter().enumerate().all(|(i, e)| i == *e));
-    if !kept || result.face_count() != body.face_count() || result.edge_count() != body.edge_count() {
-        return Err(NetEditRefused::Failed("the edited body's faces or edges are not the input's".into()));
-    }
     let mut history = <crate::history::History as crate::history::BodyHistory>::identity(body);
     // the edited faces, and every face whose pcurves the edit made again: each face using an
     // edge that moved
@@ -278,8 +270,46 @@ fn edit_body(body: &Body, edits: &[FaceEdit], l: &EditLimits) -> Result<(Body, N
             f.change = crate::history::Change::Modified;
         }
     }
-    let result = result.with_history(history, &[body]).map_err(failed)?;
+    // A knot edit names its knots by u and v, so its record is the body's own as it is: every
+    // face keeps its (u, v) and its side.
+    let by_knots = asked.iter().all(|a| !matches!(a.make, Make::Refit { .. }));
+    let result = if by_knots {
+        let record = vertices_in_order(record).map_err(|e| NetEditRefused::Failed(e.to_string()))?;
+        in_place(body, record, history).map_err(failed)?
+    } else {
+        // Read back through SMLib, which uses every face of an open shell forward and so swaps u
+        // and v of one its record uses backward (a loft's, #36719).
+        let smlib = solidcraft_smlib::Brep::from_record(&record, true).map_err(|e| failed(crate::smlib_error("net edit: SMLib", e)))?;
+        let (result, order) = crate::native::body_from_smlib_ordered(&smlib).map_err(failed)?;
+        // The topology is the body's own, so the order is the body's: anything else is a failure,
+        // not a result with no history.
+        let kept = order.is_some_and(|o| o.faces.iter().enumerate().all(|(i, f)| i == *f) && o.edges.iter().enumerate().all(|(i, e)| i == *e));
+        if !kept || result.face_count() != body.face_count() || result.edge_count() != body.edge_count() {
+            return Err(NetEditRefused::Failed("the edited body's faces or edges are not the input's".into()));
+        }
+        result.with_history(history, &[body]).map_err(failed)?
+    };
     Ok((result, edited(report)))
+}
+
+/// `body` with its record replaced by `record`, an edit of it that keeps every face, edge and
+/// vertex in its place: the record taken as the body's own as it is, not read back through SMLib,
+/// so each face keeps its surface's (u, v), its label and its side in its shell. The body's own
+/// state carries over as the faces do (the numbering is the identity): its colour, paint, face
+/// sources, split lines and regularization protection, and its unchecked blend faces.
+fn in_place(body: &Body, record: solidcore_record::brep::Brep, history: crate::history::History) -> crate::Result<Body> {
+    let result = Body::from_record(record)?;
+    if result.face_count() != body.face_count() || result.edge_count() != body.edge_count() {
+        return Err(crate::KernelError::Failed("the edited body's faces or edges are not the input's".into()));
+    }
+    Ok(result
+        .with_history(history, &[body])?
+        .with_unchecked_faces(body.unchecked_faces())
+        .with_color(body.color())
+        .with_paint(body.paint().cloned())
+        .with_face_sources(body.face_sources().map(|s| std::sync::Arc::new(s.to_vec())))
+        .inherit_split_lines(&[body])
+        .inherit_regularization_protection(body))
 }
 
 /// solidcore's refusal of a conversion as the interface's.
@@ -296,12 +326,11 @@ fn convert_refused(r: ConvertRefusal) -> ConvertRefused {
 }
 
 /// The faces `faces` of `body` on their exact NURBS forms (`surface_cvs::convert_faces`), the
-/// record it makes taken as the body as it is: not read back through the kernel, whose reading
-/// would give a rational extruded circle its cylinder's label again. The faces, edges and
-/// vertices are the input's, each in its place, so the history is the identity, the converted
-/// faces Modified. The body's own state carries over as the faces do (the numbering is the
-/// identity): its colour, paint, face sources, split lines and regularization protection, and its
-/// unchecked blend faces (the conversion reads them as built, and refuses a blend face itself).
+/// record it makes taken as the body as it is ([`in_place`]): not read back through the kernel,
+/// whose reading would give a rational extruded circle its cylinder's label again. The faces,
+/// edges and vertices are the input's, each in its place, so the history is the identity, the
+/// converted faces Modified. The conversion reads the body's unchecked blend faces as built, and
+/// refuses a blend face itself.
 fn convert_body(body: &Body, faces: &[usize]) -> Result<(Body, Vec<FaceConverted>), ConvertRefused> {
     if body.is_mesh() {
         return Err(ConvertRefused::NoRecord);
@@ -314,25 +343,13 @@ fn convert_body(body: &Body, faces: &[usize]) -> Result<(Body, Vec<FaceConverted
         crate::KernelError::Stopped(words) => ConvertRefused::Stopped(words),
         e => ConvertRefused::Failed(e.to_string()),
     };
-    let result = Body::from_record(record).map_err(failed)?;
-    if result.face_count() != body.face_count() || result.edge_count() != body.edge_count() {
-        return Err(ConvertRefused::Failed("the converted body's faces or edges are not the input's".into()));
-    }
     let mut history = <crate::history::History as crate::history::BodyHistory>::identity(body);
     for r in report.iter().filter(|r| r.was != r.now) {
         if let Some(f) = history.faces.get_mut(r.face) {
             f.change = crate::history::Change::Modified;
         }
     }
-    let result = result
-        .with_history(history, &[body])
-        .map_err(failed)?
-        .with_unchecked_faces(unchecked)
-        .with_color(body.color())
-        .with_paint(body.paint().cloned())
-        .with_face_sources(body.face_sources().map(|s| std::sync::Arc::new(s.to_vec())))
-        .inherit_split_lines(&[body])
-        .inherit_regularization_protection(body);
+    let result = in_place(body, record, history).map_err(failed)?;
     let report = report.into_iter().map(|r| FaceConverted { face: r.face, was: r.was, now: r.now }).collect();
     Ok((result, report))
 }
