@@ -6640,43 +6640,55 @@ mod tests {
         }
     }
 
-    /// solidcraft#36479: the patch above with one control point lifted, so that it is curved and
-    /// an offset past its radius folds away from the corner where its normal vanishes. Where the
-    /// short search gives up at that corner first, the search in full still names the fold; and
-    /// it never answers less than the short one.
+    /// solidcraft#36479: the plane patch above with a strip bent up along its far side, whose
+    /// offset past its bend folds. The patch is searched first, and the short search gives up at
+    /// its corner, where the normal vanishes; the search in full goes on and names the strip's
+    /// fold, where the parameters are coarse enough beside the corner for its budget. It never
+    /// answers less than the short one.
     #[test]
     fn a_fold_past_a_vanishing_normal_is_named_by_the_search_in_full() {
         let square = [0.0, 0.0, 1.0];
         let linear = [0.0, 0.5, 1.0];
-        let knots = vec![1.0, 1.0, 1.0, 2.0, 2.0, 2.0];
+        let at = |i: usize, j: usize| [square[i] - square[j], 2.0 * linear[i] * linear[j]];
         let k = Kernel::default();
-        let mut only_in_full = 0;
-        for lifted in [(0, 2), (1, 1), (1, 2), (2, 0), (2, 1), (2, 2)] {
-            let net = (0..3)
-                .map(|i| {
+        let folds = |r: &Regularity| matches!(r, Regularity::Folds { .. });
+        let mut only_in_full = Vec::new();
+        for halvings in 0..=44 {
+            let w = 0.5_f64.powi(halvings);
+            // the strip's two rows, then the patch's from its far side to the corner's
+            let net: Vec<Vec<CPoint>> = (0..5)
+                .map(|row| {
                     (0..3)
                         .map(|j| {
-                            let z = if (i, j) == lifted { 1.0 } else { 0.0 };
-                            let x = square[i] - square[j];
-                            CPoint::new(x, 2.0 * linear[i] * linear[j], z, 1.0)
+                            let [x, y] = at(4_usize.saturating_sub(row).min(2), j);
+                            let (out, up) = match row {
+                                0 => (0.3, 0.5),
+                                1 => (0.3, 0.0),
+                                _ => (0.0, 0.0),
+                            };
+                            CPoint::new(x + out, y + 0.5 * out, up, 1.0)
                         })
                         .collect()
                 })
                 .collect();
-            let patch = Nurb::new(net, 2, 2, knots.clone(), knots.clone()).unwrap();
-            for d in [0.5, -0.5, 3.0, -3.0] {
-                let short = certify_regular(&k, &patch, d, None).unwrap();
-                let full = certify_regular_in_full(&k, &patch, d, None, None).unwrap();
-                println!("{lifted:?} d {d}: {short:?}, in full {full:?}");
-                let folds = |r: &Regularity| matches!(r, Regularity::Folds { .. });
+            let (m, e) = (1.0 + w, 1.0 + 2.0 * w);
+            let us = vec![1.0, 1.0, 1.0, m, m, e, e, e];
+            let vs = vec![1.0, 1.0, 1.0, m, m, m];
+            let surface = Nurb::new(net, 2, 2, us, vs).unwrap();
+            for d in [3.0, -3.0] {
+                let started = std::time::Instant::now();
+                let short = certify_regular(&k, &surface, d, None).unwrap();
+                let full = certify_regular_in_full(&k, &surface, d, None, None).unwrap();
+                println!("2^-{halvings} d {d}: {short:?}, in full {full:?}, {:?}", started.elapsed());
                 match short {
-                    Regularity::NotCertified => only_in_full += usize::from(folds(&full)),
-                    Regularity::Folds { .. } => assert!(folds(&full), "{lifted:?} d {d}: {full:?}"),
+                    Regularity::NotCertified if folds(&full) => only_in_full.push((halvings, d)),
+                    Regularity::NotCertified => {}
+                    Regularity::Folds { .. } => assert!(folds(&full), "2^-{halvings} d {d}: {full:?}"),
                     Regularity::Regular => assert_eq!(full, Regularity::Regular),
                 }
             }
         }
-        assert!(only_in_full > 0, "the short search named every fold");
+        assert!(!only_in_full.is_empty(), "the short search named every fold");
     }
 
     /// #3447 review (bherbruck): a patch one parameter step wide in v whose offset is regular
