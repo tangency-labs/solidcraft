@@ -109,22 +109,52 @@ const HOLD_SHARE: f64 = 1e-5;
 /// (a hundred-thousandth of the line's length where that is more), smooth where it can and
 /// straight between points where the line has corners. A hold line no law follows (it touches
 /// the other face, turns back along the chain, stops short of an end, or bends too often) is
-/// refused with why.
+/// refused with why, and so is one wholly past the seam, on the part of its surface cut away.
 pub fn hold_line_law(body: &Body, edges: &[Vec3], hold: &[Vec3], first: usize, at: Vec3) -> Result<RadiusSpline> {
     let _span = solidcraft_profile::span("kernel", "hold_line_law");
     body.require_brep("fillet")?;
     let start = *hold.first().ok_or_else(|| KernelError::Invalid("a hold line needs its points".into()))?;
-    let on = seam_face_point(body, edges, first)?.unwrap_or(at);
+    let face = seam_face(body, edges, first)?;
+    let on = match face {
+        Some(face) => crate::splitface::inner_points(body)?.get(face).copied().flatten().unwrap_or(at),
+        None => at,
+    };
     let law = crate::blend_smlib::hold_line_radii(body, edges, start, hold, on)?;
+    if let Some(face) = face
+        && past_the_seam(body, edges, hold, face)?
+    {
+        return Err(KernelError::Invalid(
+            "the hold line gives no round: it lies past where the surfaces meet, on the part of its surface that is cut away: draw it on the side kept"
+                .into(),
+        ));
+    }
     let length: f64 = hold.iter().zip(hold.iter().skip(1)).map(|(a, b)| a.dist(*b)).sum();
     RadiusSpline::following(&law, HOLD_TOLERANCE.max(HOLD_SHARE * length))?.ok_or_else(|| {
         KernelError::Invalid("the hold line gives no round: it bends too often for the radius to follow it: use a line with fewer bends".into())
     })
 }
 
-/// A point inside the face beside the seam edge at `edges`' first point that was sewn from body
-/// `first` of the stitch that made `body`; `None` where the stitch's history does not say.
-fn seam_face_point(body: &Body, edges: &[Vec3], first: usize) -> Result<Option<Vec3>> {
+/// Whether every point of `hold` is as near the seam at `edges` as it is the face `face` beside
+/// it: the face lies on the seam's other side, and the line on the part of its surface cut away.
+fn past_the_seam(body: &Body, edges: &[Vec3], hold: &[Vec3], face: usize) -> Result<bool> {
+    use crate::distance::{Members, point_closest};
+    let seam = crate::blend_smlib::picked_edges(body, edges)?.0;
+    let near = body.size() * 1e-9;
+    for p in hold {
+        let (Some(to_face), Some(to_seam)) = (point_closest(*p, body, Members::Faces(&[face]))?, point_closest(*p, body, Members::Edges(&seam))?)
+        else {
+            return Ok(false);
+        };
+        if to_face.distance < to_seam.distance - near {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// The face beside the seam edge at `edges`' first point that was sewn from body `first` of the
+/// stitch that made `body`; `None` where the stitch's history does not say.
+fn seam_face(body: &Body, edges: &[Vec3], first: usize) -> Result<Option<usize>> {
     use crate::history::FaceOrigin;
     let Some(history) = body.history() else { return Ok(None) };
     let Some(&pick) = edges.first() else { return Ok(None) };
@@ -138,10 +168,7 @@ fn seam_face_point(body: &Body, edges: &[Vec3], first: usize) -> Result<Option<V
             operands.next() == Some(first) && operands.all(|o| o == first)
         })
     };
-    let Some(face) = body.record().edges.get(edge).and_then(|e| e.uses.iter().map(|u| u.face as usize).find(|f| from_first(*f))) else {
-        return Ok(None);
-    };
-    Ok(crate::splitface::inner_points(body)?.get(face).copied().flatten())
+    Ok(body.record().edges.get(edge).and_then(|e| e.uses.iter().map(|u| u.face as usize).find(|f| from_first(*f))))
 }
 
 /// A straight edge between two planar faces as the variable blend sees it: the body's record,

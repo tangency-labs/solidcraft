@@ -26,7 +26,7 @@
 //! of an edge the position goes on along the edge's tangent, so it passes 0 or 1 and is cut where it
 //! does; where `A`'s surface itself ends first, the line is cut at the surface's end and the law
 //! carried on to the chain's end (the ball touches past the surface there: the chain meets the
-//! surface's side at an angle).
+//! surface's side at an angle), as it is from a line that ends on the surface's side.
 //!
 //! No recursion.
 
@@ -57,6 +57,10 @@ const OFF_END: f64 = 1e-7;
 
 /// How near a side of a surface's parameter box, as a share of the box, a (u, v) is on it.
 const AT_SIDE: f64 = 1e-9;
+
+/// How far short of the end of its surface, as a share of the chain, the line may stop and be one
+/// the surface ends: a line drawn to the surface's side.
+const TO_END: f64 = 1e-5;
 
 /// Bisections that find where the line runs off the end of its surface.
 const END_STEPS: usize = 60;
@@ -386,7 +390,7 @@ fn stations(pts: &[Vec3], n: usize) -> Vec<Vec3> {
 
 /// The stretch of the line `pts` over the surface of `on`: the points past an end of it
 /// ([`Side3::past_end`]) left out, the line cut where it crosses the end; with whether its first
-/// and its last end were so cut. A line that leaves the surface and comes back is refused, and
+/// and its last end were so cut, or lie at the surface's end as they are. A line that leaves the surface and comes back is refused, and
 /// one that never meets it.
 fn on_surface(
     k: &Kernel,
@@ -438,7 +442,21 @@ fn on_surface(
             out.insert(0, cut);
         }
     }
-    Ok(Ok((out, [from > 0, to + 1 < pts.len()])))
+    // whether the line carried on a little from `before` through its end `last` is past the end
+    let to_end = |last: Option<&Vec3>, before: Option<&Vec3>| -> Result<bool> {
+        let (Some(&last), Some(&before)) = (last, before) else {
+            return Ok(false);
+        };
+        match (last - before).unitize() {
+            Ok(on_from) => on.past_end(k, last + on_from * (TO_END / OFF_END * slack), slack),
+            Err(_) => Ok(false),
+        }
+    };
+    let ends = [
+        from > 0 || to_end(pts.first(), pts.get(1))?,
+        to + 1 < pts.len() || to_end(pts.last(), pts.iter().rev().nth(1))?,
+    ];
+    Ok(Ok((out, ends)))
 }
 
 /// The root of `f` above 0, `f(0) = f0 > 0`: bracketed by doubling from the scale's millionth,
