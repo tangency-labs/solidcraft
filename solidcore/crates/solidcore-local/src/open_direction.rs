@@ -34,13 +34,19 @@ pub enum Bound {
 
 /// A unit direction leaving a lump bounded by `bounds` without crossing any of them, or `None`
 /// where the lump closes round. `tol` bounds the sine of an angle: a direction within it of a
-/// plane runs along the plane, which does not close it. No bounds at all are open.
+/// plane runs along the plane, which does not close it. No bounds at all are open. Planes with
+/// the same normal (within `tol`) count once.
 pub fn open_direction(bounds: &[Bound], tol: f64) -> Option<Vec3> {
-    let mut normals = Vec::new();
+    let mut normals: Vec<Vec3> = Vec::new();
     let mut axes = Vec::new();
     for b in bounds {
         match *b {
-            Bound::Plane { n } => normals.push(n.normalized()?),
+            Bound::Plane { n } => {
+                let n = n.normalized()?;
+                if !normals.iter().any(|m| (n - *m).len() <= tol) {
+                    normals.push(n);
+                }
+            }
             Bound::Axis { a } => axes.push(a.normalized()?),
             Bound::Closed => return None,
         }
@@ -75,6 +81,7 @@ pub fn open_direction(bounds: &[Bound], tol: f64) -> Option<Vec3> {
 #[cfg(test)]
 mod tests {
     use super::{open_direction, Bound};
+    use crate::math::det::{cos, sin};
     use crate::math::Vec3;
 
     fn plane(x: f64, y: f64, z: f64) -> Bound {
@@ -160,5 +167,51 @@ mod tests {
         assert_eq!(open_direction(&sides, 1e-9), None);
         sides.remove(0);
         assert!(open_direction(&sides, 1e-9).is_some());
+    }
+
+    /// A boss whose faces are cut into thousands of coplanar facets has few distinct normals:
+    /// the answer is the box's, and it comes at once.
+    #[test]
+    fn a_boss_of_many_coplanar_facets_is_as_quick_as_a_box() {
+        let faces = [
+            plane(1.0, 0.0, 0.0),
+            plane(-1.0, 0.0, 0.0),
+            plane(0.0, 1.0, 0.0),
+            plane(0.0, -1.0, 0.0),
+            plane(0.0, 0.0, 1.0),
+            plane(0.0, 0.0, -1.0),
+        ];
+        let many = |skip: Option<usize>| -> Vec<Bound> {
+            faces
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| Some(*i) != skip)
+                .flat_map(|(_, b)| std::iter::repeat_n(*b, 300))
+                .collect()
+        };
+        let start = std::time::Instant::now();
+        assert_eq!(open_direction(&many(None), 1e-9), None);
+        assert!(open_direction(&many(Some(4)), 1e-9).is_some_and(|d| d.z > 0.5));
+        assert!(start.elapsed().as_secs_f64() < 1.0, "{:?}", start.elapsed());
+    }
+
+    /// A round boss of a thousand sides short of its top is open upward however many different
+    /// faces it has; one of over 128 sides with its top still closes round.
+    #[test]
+    fn a_boss_of_a_thousand_distinct_faces_still_gets_its_open_direction() {
+        let sides = |n: usize| -> Vec<Bound> {
+            (0..n)
+                .map(|i| {
+                    let t = std::f64::consts::TAU * i as f64 / n as f64;
+                    plane(cos(t), sin(t), 0.0)
+                })
+                .chain([plane(0.0, 0.0, -1.0)])
+                .collect()
+        };
+        assert!(open_direction(&sides(24), 1e-9).is_some());
+        assert!(open_direction(&sides(1000), 1e-9).is_some_and(|d| d.z > 0.5));
+        let mut closed = sides(200);
+        closed.push(plane(0.0, 0.0, 1.0));
+        assert_eq!(open_direction(&closed, 1e-9), None);
     }
 }
