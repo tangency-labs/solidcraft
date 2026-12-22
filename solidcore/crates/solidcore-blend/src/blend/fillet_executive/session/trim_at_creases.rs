@@ -2889,13 +2889,6 @@ impl FilletSession<'_> {
                 .0;
             }
             self.copy_divided_blend_face_mark(&sheet, s, &new_faces)?;
-            // #36093 review: the rounds beside a cap or corner face, for an overflow refusal of
-            // its pieces, read before any piece is deleted below: the first piece is `s` itself
-            let beside = if round_of.contains_key(&s) {
-                Vec::new()
-            } else {
-                rounds_beside(&sheet, s, &round_of, &piece_round)?
-            };
             // keep the pieces inside the target
             let mut all = vec![s];
             all.extend(new_faces);
@@ -2940,13 +2933,15 @@ impl FilletSession<'_> {
                     }
                     // #10843 (generic-blend.md §3.5): an overflow the trim cannot build is
                     // absent below the size at which the rails of the rounds it comes from
-                    // stay on their faces: the piece's own round, or the rounds beside a cap
-                    // or corner face of the sheet. That size (open) is named, as the other
-                    // refusals of an overflow name it, when each of those rounds has one;
+                    // stay on their faces: the piece's own round, or the rounds beside this
+                    // piece of a cap or corner face of the sheet, read here, where the piece is
+                    // still there (#36093 review: not the rounds of what is left of `s` after the
+                    // split, nor of a piece deleted above). That size (open) is named, as the
+                    // other refusals of an overflow name it, when each of those rounds has one;
                     // otherwise the refusal stays as it was
                     let rounds = match round_of.get(&s) {
                         Some(&i) => vec![i],
-                        None => beside.clone(),
+                        None => rounds_beside(&sheet, p, &round_of, &piece_round)?,
                     };
                     let mut fits = Vec::new();
                     for &i in &rounds {
