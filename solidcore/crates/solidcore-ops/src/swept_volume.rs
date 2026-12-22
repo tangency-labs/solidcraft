@@ -126,7 +126,7 @@ fn try_rounds_read(body: &Body) -> Result<Option<Body>> {
                 axis,
                 major,
                 minor,
-            } => Some(torus_label(*centre, *axis, *major, *minor)?),
+            } => Some(torus_label(*centre, *axis, *major, *minor, form)?),
             _ => None,
         };
         read.push((i, torus, form.clone()));
@@ -170,16 +170,30 @@ fn try_rounds_read(body: &Body) -> Result<Option<Body>> {
     Ok(Some(over))
 }
 
-/// The record's torus of these numbers, its longitude measured from any direction square to the
-/// axis (the face's parameters are its NURBS form's).
-fn torus_label(centre: [f64; 3], axis: [f64; 3], major: f64, minor: f64) -> Result<Surface> {
-    let [x, y] = crate::affine::frame_axes(axis, [1.0, 0.0, 0.0])
-        .or_else(|_| crate::affine::frame_axes(axis, [0.0, 1.0, 0.0]))?;
+/// The record's torus of these numbers, its longitude measured from the first corner of the NURBS
+/// form `form`, where that turns from.
+fn torus_label(
+    centre: [f64; 3],
+    axis: [f64; 3],
+    major: f64,
+    minor: f64,
+    form: &Surface,
+) -> Result<Surface> {
+    let Surface::RationalSpline { homogeneous, .. } = form else {
+        return Err(Error::Exception);
+    };
+    let &[x, y, z, w] = homogeneous
+        .first()
+        .and_then(|row| row.first())
+        .ok_or(Error::Exception)?;
+    let corner = [x / w, y / w, z / w];
+    // `along` runs from the axis toward the corner, `across` square to it and the axis
+    let [across, along] = crate::affine::frame_axes(axis, kernel::slide_onto(centre, corner))?;
     Ok(Surface::Torus {
         frame: Frame {
             origin: centre,
-            x_axis: x,
-            y_axis: y,
+            x_axis: along,
+            y_axis: across,
         },
         major_radius: major,
         minor_radius: minor,
