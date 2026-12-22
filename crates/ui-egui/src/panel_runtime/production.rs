@@ -178,7 +178,12 @@ impl Product {
     fn from_instance(instance: &InstanceId) -> PanelResult<Self> {
         Self::ALL.iter().copied().find(|product| product.id() == instance.0).ok_or_else(|| error(Rule::MissingTarget, "unknown application panel"))
     }
+    /// Offered in the current context and not hidden for the window's size.
     fn available(self, app: &crate::SolveApp) -> bool {
+        self.offered(app) && !app.shell.small_window.hides(self.id())
+    }
+    /// Offered in the current context, whatever the window's size.
+    fn offered(self, app: &crate::SolveApp) -> bool {
         if !crate::plugin_workspaces::builtin_available(app, self.id()) {
             return false;
         }
@@ -190,7 +195,11 @@ impl Product {
             Self::Assistant => crate::agent_chat::shown(app) && !app.preferences.agent_chat_popped,
             Self::RenderBrowser | Self::RenderLibrary | Self::RenderInspector | Self::RenderShots => render && !crate::render_ui::focused(app),
             Self::SketchOptions => {
-                !render && (crate::sketch_palette::editing(app) || crate::sketch_palette::image_tool(app) || crate::assemble_snap::bar_shown(app))
+                !render
+                    && (crate::sketch_palette::editing(app)
+                        || crate::sketch_palette::image_tool(app)
+                        || crate::forms_prototype::card_shown(app)
+                        || crate::assemble_snap::bar_shown(app))
             }
             Self::Bom => crate::bom_panel::available(app),
             Self::DrawingSheets => {
@@ -1200,6 +1209,8 @@ fn open_bom(integration: &AppPanelRuntime, layout: &Layout, instance: InstanceId
 
 /// The owner key the panel opens once for while Assemble mode runs (no sketch has this id).
 const ASSEMBLE_OWNER: u64 = u64::MAX;
+/// The owner key the panel opens once for while a Form is edited (no sketch has this id).
+const FORM_OWNER: u64 = u64::MAX - 1;
 
 fn sync_sketch_options(app: &mut crate::SolveApp) -> PanelResult<()> {
     if !crate::plugin_workspaces::builtin_available(app, Product::SketchOptions.id()) {
@@ -1209,7 +1220,13 @@ fn sync_sketch_options(app: &mut crate::SolveApp) -> PanelResult<()> {
     let Some(state) = integration.production.clone() else { return Ok(()) };
     let mut snapshot = state.0.try_borrow_mut().map_err(|_| error(Rule::Lifecycle, "application panel visibility is borrowed"))?;
     // Assemble mode shows its snap bar in the same panel, opened once per mode as for a sketch.
-    let Some(sketch) = app.session.active_sketch.or_else(|| crate::assemble_snap::bar_shown(app).then_some(ASSEMBLE_OWNER)) else {
+    // Form mode's rows too.
+    let Some(sketch) = app
+        .session
+        .active_sketch
+        .or_else(|| crate::forms_prototype::card_shown(app).then_some(FORM_OWNER))
+        .or_else(|| crate::assemble_snap::bar_shown(app).then_some(ASSEMBLE_OWNER))
+    else {
         snapshot.sketch_owner = None;
         snapshot.sketch_placement_attempt = None;
         return Ok(());
@@ -1299,6 +1316,64 @@ fn sync_sketch_options(app: &mut crate::SolveApp) -> PanelResult<()> {
     }
 }
 
+/// A panel the window's size can hide: its instance id, icon and title, and whether it waits for
+/// the person's answer (then it shows as its button would show it).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SizedPanel {
+    pub id: &'static str,
+    pub icon: &'static str,
+    pub title_key: &'static str,
+    pub waits: bool,
+}
+
+/// The open panels the window's size bears on: each docked side column's panels with the
+/// column's width, the left side's columns before the right side's, and the History with its
+/// band's height while it is docked along the bottom.
+pub(crate) struct SizedPanels {
+    pub columns: Vec<(Vec<SizedPanel>, f32)>,
+    pub history: Option<(SizedPanel, f32)>,
+}
+
+/// The panels the window's size bears on; none before the application's panels are in the
+/// shared host.
+pub(crate) fn sized_panels(app: &crate::SolveApp) -> Option<SizedPanels> {
+    let integration = app.panel_runtime.as_ref()?;
+    integration.production.as_ref()?;
+    let layout = integration.runtime().layout().layout();
+    let registry = integration.runtime().layout().registry();
+    // The History's tab icon is the Browser's; its button shows the History bar's Play instead.
+    let icon = |product: Product| if product == Product::History { "play" } else { product.icon() };
+    let waits = |product: Product| product == Product::Assistant && app.agent_chat.awaits_answer();
+    let sized = |product: Product| SizedPanel { id: product.id(), icon: icon(product), title_key: product.title_key(), waits: waits(product) };
+    let open = |id: &InstanceId| {
+        let product = Product::from_instance(id).ok()?;
+        let instance = layout.instance(id).ok()?;
+        (instance.requested_open && product.offered(app)).then_some(product)
+    };
+    let mut sides: Vec<&Column> = layout.columns.iter().filter(|column| column.zone.side()).collect();
+    sides.sort_by_key(|column| column.zone);
+    let columns = sides
+        .into_iter()
+        .filter_map(|column| {
+            let panels: Vec<SizedPanel> = layout
+                .sections
+                .iter()
+                .filter(|section| section.column.as_ref() == Some(&column.id) && section.location.zone() == column.zone)
+                .flat_map(|section| section.tabs.iter())
+                .filter_map(open)
+                .map(sized)
+                .collect();
+            (!panels.is_empty()).then_some((panels, column.width))
+        })
+        .collect();
+    let history_height = registry.get(&PanelKind::new(Product::History.kind()).ok()?).ok()?.fixed_bottom_height.unwrap_or_else(strip_height);
+    let history_id = InstanceId::new(Product::History.id()).ok()?;
+    let history = open(&history_id)
+        .filter(|_| layout.containing(&history_id).is_ok_and(|section| section.location.zone() == Zone::Bottom))
+        .map(|product| (sized(product), history_height));
+    Some(SizedPanels { columns, history })
+}
+
 /// The History header's view icon that raises the bottom row to the 2D Timeline's standard height (the 2D icon).
 pub(crate) const TIMELINE_EXPAND: &str = "timeline-expand";
 /// The view icon that lowers the row back to the one-row strip (the 1D icon).
@@ -1308,9 +1383,10 @@ pub(crate) const TIMELINE_SETTINGS: &str = "settings";
 /// The side History's ⋯ menu row that lists sketches' projections under them (T-7454).
 pub(crate) const SKETCH_CONTENTS: &str = "sketch-contents";
 
-/// The bottom History as a one-row strip: a 28-point chip and six-point inset on each side, plus the
-/// shared content slot's own symmetric two-point inset.
-fn strip_height() -> f32 {
+/// The height of a one-row strip docked along the bottom (the History, the Render shots): the
+/// strip's 28-point chip with a six-point inset on each side, and the shared content slot's own
+/// two-point inset, or a form header's height if that is more.
+pub(crate) fn strip_height() -> f32 {
     let tokens = solidcraft_theme::Tokens::get();
     tokens.form_header_height.max(tokens.space_24 + tokens.space_4 + 2.0 * tokens.space_6 + 2.0 * tokens.space_2)
 }
@@ -1343,6 +1419,20 @@ pub(super) fn history_row(integration: &AppPanelRuntime) -> (bool, bool) {
         let bottom = section.location.zone() == Zone::Bottom;
         (bottom, bottom && !section.collapsed && tall_height(section.size.height))
     })
+}
+
+/// Whether the History is open as a column at a side (at the left, or under the Browser), where
+/// it can list sketches under their features. The bottom row never does.
+pub(crate) fn history_at_side(app: &crate::SolveApp) -> bool {
+    crate::timeline::panel_open(app)
+        && app.panel_runtime.as_ref().is_some_and(|integration| {
+            integration
+                .runtime()
+                .layout()
+                .layout()
+                .containing(&InstanceId(Product::History.id().into()))
+                .is_ok_and(|section| section.location.zone() != Zone::Bottom)
+        })
 }
 
 /// Whether the History is a bottom row tall enough to be the 2D Timeline.

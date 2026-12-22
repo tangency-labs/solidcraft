@@ -1282,6 +1282,8 @@ pub struct Tokens {
     /// Hovered profile: faint tint and a bright outline.
     pub hover_profile: Color32,
     pub hover_profile_edge: Color32,
+    /// A weld bead under the pointer, picked or being moved: a see-through yellow drawn over it.
+    pub weld_lit: Color32,
     /// Selected vertex dot.
     pub sel_vertex: Color32,
     // ---- origin ----
@@ -1713,6 +1715,7 @@ impl Tokens {
             sel_profile_edge: view.sel_profile_edge,
             hover_profile: view.hover_profile,
             hover_profile_edge: view.hover_profile_edge,
+            weld_lit: view.weld_lit,
             sel_vertex: view.sel_vertex,
             origin_plane: view.origin_plane,
             origin_plane_edge: view.origin_plane_edge,

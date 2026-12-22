@@ -297,8 +297,8 @@ const MAX_PATH: usize = 64;
 /// `body.rename` take, in characters.
 const MAX_NAME_CHARS: usize = 128;
 
-/// The folders the browser lists items in, which a group or a move is in.
-const FOLDERS: [&str; 3] = ["bodies", "sketches", "construction"];
+/// The folders the browser lists items in, which a group, move or order is in (`components`: the placed sub-components).
+const GROUP_FOLDERS: [&str; 6] = ["bodies", "sketches", "construction", "welds", "weld_symbols", "components"];
 /// The folders `browser.visibility` takes whole.
 const VISIBILITY_FOLDERS: [&str; 6] = ["bodies", "sketches", "construction", "origin", "joints", "all"];
 
@@ -363,15 +363,15 @@ fn some_group<'de, D: Deserializer<'de>>(d: D) -> Result<Option<GroupId>, D::Err
     GroupId::deserialize(d).map(Some)
 }
 
-/// One of the three browser folders a group or an item list is in.
+/// One of the browser folders a group, move or item list is in.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BrowserFolder(pub String);
 
 impl<'de> Deserialize<'de> for BrowserFolder {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         match Value::deserialize(d)? {
-            Value::String(f) if FOLDERS.contains(&f.as_str()) => Ok(BrowserFolder(f)),
-            _ => Err(D::Error::custom(whole("`folder` must be bodies, sketches or construction"))),
+            Value::String(f) if GROUP_FOLDERS.contains(&f.as_str()) => Ok(BrowserFolder(f)),
+            _ => Err(D::Error::custom(whole("`folder` must be bodies, sketches, construction, welds, weld_symbols or components"))),
         }
     }
 }
@@ -381,19 +381,19 @@ impl JsonSchema for BrowserFolder {
         "BrowserFolder".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({"description": "A browser folder: bodies, sketches or construction.", "type": "string", "enum": FOLDERS})
+        json_schema!({"description": "A browser folder: bodies, sketches, construction, welds (the Welds folder), weld_symbols (the Annotations folder's weld symbols) or components (the placed sub-components).", "type": "string", "enum": GROUP_FOLDERS})
     }
 }
 
-/// `browser.order`'s folder: one of the three, or `components`, the placed sub-components.
+/// `browser.order`'s folder: one of those.
 #[derive(Clone, Debug, PartialEq)]
 pub struct OrderFolder(pub String);
 
 impl<'de> Deserialize<'de> for OrderFolder {
     fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
         match Value::deserialize(d)? {
-            Value::String(f) if f == "components" || FOLDERS.contains(&f.as_str()) => Ok(OrderFolder(f)),
-            _ => Err(D::Error::custom(whole("`folder` must be bodies, sketches or construction"))),
+            Value::String(f) if GROUP_FOLDERS.contains(&f.as_str()) => Ok(OrderFolder(f)),
+            _ => Err(D::Error::custom(whole("`folder` must be bodies, sketches, construction, welds, weld_symbols or components"))),
         }
     }
 }
@@ -404,9 +404,9 @@ impl JsonSchema for OrderFolder {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "A browser folder: bodies, sketches, construction or components.",
+            "description": "A browser folder: bodies, sketches, construction, welds, weld_symbols or components.",
             "type": "string",
-            "enum": ["bodies", "sketches", "construction", "components"]
+            "enum": GROUP_FOLDERS
         })
     }
 }
@@ -662,7 +662,7 @@ pub enum EntryKey {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BrowserGroupParams {
-    /// The folder: bodies, sketches or construction. Needed unless `parent` gives it.
+    /// The folder: bodies, sketches, construction, welds, weld_symbols or components. Needed unless `parent` gives it.
     #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
     #[schemars(with = "BrowserFolder")]
     pub folder: Option<BrowserFolder>,
@@ -946,7 +946,7 @@ impl JsonSchema for PlacementPath {
     }
 }
 
-/// `browser.expand_all` and `browser.collapse_all`'s `path`: 1 to 64 occurrence ids.
+/// `browser.expand_all`, `browser.expand_visible`, and `browser.collapse_all`'s `path`: 1 to 64 occurrence ids.
 #[derive(Clone, Debug, PartialEq)]
 pub struct FoldPath(pub Vec<u64>);
 
@@ -1095,6 +1095,17 @@ pub struct BrowserIsolateParams {
     pub clear: Option<bool>,
 }
 
+/// `browser.swap_visibility`: the app's Origin preference, for a design that keeps no Origin
+/// choice of its own.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct BrowserSwapParams {
+    /// Whether the design's Origin folder shows while the design keeps no choice of its own
+    /// (the app's Origin preference); default true.
+    #[serde(default)]
+    pub origin_shown: Option<bool>,
+}
+
 /// `browser.toggle_planes`, `browser.toggle_reference` and `browser.unisolate` take no
 /// parameters: an empty object.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -1172,6 +1183,9 @@ pub struct VisibilityState {
     /// Joints whose glyphs are hidden, by id. Present when there are any.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_joints: Vec<u64>,
+    /// Welds whose symbols are hidden, by graphic id. Present when there are any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hidden_weld_symbols: Vec<u64>,
     /// Joint origins whose triads are hidden, by name. Present when there are any.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub hidden_joint_origins: Vec<String>,
@@ -1246,6 +1260,7 @@ impl From<&solidcraft_doc::Visibility> for VisibilityState {
             hidden_sketches: v.hidden_sketches.clone(),
             shown_sketches: v.shown_sketches.clone(),
             hidden_joints: v.hidden_joints.clone(),
+            hidden_weld_symbols: v.hidden_weld_symbols.clone(),
             hidden_joint_origins: v.hidden_joint_origins.clone(),
             origin_hidden: v.origin_hidden,
             shown_component_origins: v.shown_component_origins.clone(),
@@ -1446,7 +1461,7 @@ pub struct OccurrenceEnableResult {
     pub param_warnings: Vec<String>,
 }
 
-/// The component id `browser.expand_all` and `browser.collapse_all` read: a whole number.
+/// The component id `browser.expand_all`, `browser.expand_visible`, and `browser.collapse_all` read: a whole number.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FoldComponent(pub u64);
 
@@ -1465,7 +1480,7 @@ impl JsonSchema for FoldComponent {
     }
 }
 
-/// A browser folder `browser.expand_all` and `browser.collapse_all` can scope to.
+/// A browser folder `browser.expand_all`, `browser.expand_visible`, and `browser.collapse_all` can scope to.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FoldFolder(pub &'static str);
 
@@ -1494,7 +1509,7 @@ impl JsonSchema for FoldFolder {
     }
 }
 
-/// The group id `browser.expand_all` and `browser.collapse_all` read: a whole number.
+/// The group id `browser.expand_all`, `browser.expand_visible`, and `browser.collapse_all` read: a whole number.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct FoldGroup(pub u64);
 
@@ -1513,9 +1528,11 @@ impl JsonSchema for FoldGroup {
     }
 }
 
-/// Open every row of the Browser below a row (`browser.expand_all`) or close them, the row
-/// itself staying open (`browser.collapse_all`). Display only: not saved with the design and not
-/// an undo step. Give `path` or `component`, not both; and `folder` or `group`, not both.
+/// Open every row of the Browser below a row (`browser.expand_all`), open only the visible
+/// branches while closing hidden and non-visibility rows (`browser.expand_visible`), or close
+/// them, the row itself staying open (`browser.collapse_all`). Display only: not saved with the
+/// design and not an undo step. Give `path` or `component`, not both; and `folder` or `group`,
+/// not both.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct BrowserFoldParams {
@@ -1537,16 +1554,28 @@ pub struct BrowserFoldParams {
     pub group: Option<FoldGroup>,
 }
 
-/// What `browser.expand_all` and `browser.collapse_all` return: which Browser rows start open
-/// and which closed.
+/// Rows in one fold reply. Every placement row the Browser can list may bring its six fixed
+/// rows (itself, Origin, Bodies, Sketches, Construction, Features); the rest is room for groups,
+/// patterned sketches and the document's own rows.
+pub const MAX_FOLD_KEYS: usize = 6 * solidcraft_doc::MAX_PLACEMENTS + 10_000;
+/// Keep long paths within the control client's 64 MiB reply limit. Keys contain only
+/// unescaped ASCII, so 4 MiB covers quotes, separators and the response envelope.
+pub const MAX_FOLD_KEY_BYTES: usize = 60 << 20;
+
+/// What `browser.expand_all`, `browser.expand_visible`, and `browser.collapse_all` return: which
+/// Browser rows start open and which closed.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct BrowserFoldResult {
-    /// True after `browser.expand_all`, false after `browser.collapse_all`.
+    /// True after `browser.expand_all` or `browser.expand_visible`, false after `browser.collapse_all`.
     pub open: bool,
     /// Tree keys of the rows that start open, sorted.
     pub open_by_default: Vec<String>,
     /// Tree keys of the rows that start closed (Origin, Named Views, Features…), sorted.
     pub closed_by_default: Vec<String>,
+    /// Tree keys to close (`browser.expand_visible` closes hidden and non-visibility rows so only
+    /// visible branches remain open), sorted.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub close: Vec<String>,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
