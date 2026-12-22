@@ -8,6 +8,7 @@ use cad_values::Vec2;
 use serde_json::Value;
 use solidcraft_derive::json;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel::api::{Vec3, curves::Curve as ExactCurve};
 use solidcraft_sketch::{ConstraintKind, Curve, CurveKind, LinkSource, Shape, Sketch};
 
 use super::{
@@ -2496,6 +2497,41 @@ fn a_fillet_just_past_a_side_names_the_largest_radius() {
     }
 }
 
+/// A radius refused for a square 25.4 mm (1 in) on a side, in a design of `units`: by a rounded rectangle on a copy of
+/// it, or by a fillet of its corner.
+fn radius_refused(units: &str, rounded: bool, radius: &str) -> String {
+    let mut s = Session::default();
+    s.doc_mut().units = units.into();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    let square = json!({"p0": ["0 mm", "0 mm"], "p1": ["25.4 mm", "25.4 mm"]});
+    let l = ids(&run(&mut s, "sketch.rectangle.two_point", square)["curves"]);
+    let corner = shared_corner(&sketch(&s), &l[0], &l[1]);
+    let (id, params) = if rounded {
+        ("sketch.rectangle.rounded", json!({"p0": ["0 mm", "30 mm"], "p1": ["25.4 mm", "55.4 mm"], "radius": radius}))
+    } else {
+        ("sketch.fillet", json!({"points": [corner], "radius": radius}))
+    };
+    s.execute(id, &params).expect_err("a radius past the side is refused").to_string()
+}
+
+/// A rounded rectangle refuses a radius past half its shorter side in the design's length unit: half of 25.4 mm is
+/// 12.7 mm in a millimetre design and 0.5 in in an inch design.
+#[test]
+fn a_rounded_rectangles_refused_radius_names_half_its_side_in_the_designs_unit() {
+    let (mm, inch) = (radius_refused("mm", true, "13 mm"), radius_refused("in", true, "13 mm"));
+    assert!(mm.contains("(12.700 mm)"), "{mm}");
+    assert!(inch.contains("(0.5 in)") && !inch.contains("mm"), "{inch}");
+}
+
+/// A fillet refuses a radius too large for its corner in the design's length unit: 25.5 mm needs 25.5 mm of each line,
+/// which an inch design says as 1.00393701 in, of a largest radius of 25.4 mm, which it says as 1 in.
+#[test]
+fn a_fillets_refused_radius_names_the_lengths_in_the_designs_unit() {
+    let (mm, inch) = (radius_refused("mm", false, "25.5 mm"), radius_refused("in", false, "25.5 mm"));
+    assert!(mm.contains("needs 25.500 mm of each line") && mm.contains("largest radius is 25.4 mm"), "{mm}");
+    assert!(inch.contains("needs 1.00393701 in of each line") && inch.contains("largest radius is 1 in") && !inch.contains("mm"), "{inch}");
+}
+
 /// A rectangle drawn as four separate lines (each its own points, the corners held by
 /// coincident constraints) offsets as one closed shape, every side the same way. Its lines used
 /// to be offset one by one, each to the left of the way it was drawn: both horizontals moved up
@@ -2860,6 +2896,277 @@ fn transform_turns_and_scales_a_dimensioned_rectangle() {
         run(&mut s, "edit.redo", json!({}));
         assert!(close(profiles(&s)[0], 5000.0));
     }
+}
+
+/// Leaving the plane keeps exact line IDs, releases planar dimensions, and round-trips through undo and storage.
+#[test]
+fn spatial_move_copy_lifts_a_dimensioned_rectangle_and_undo_restores_its_constraints() {
+    let mut s = new_sketch();
+    let rectangle = run(&mut s, "sketch.rectangle.two_point", json!({"p0":[0,0],"p1":[20,10]}));
+    let curves = ids(&rectangle["curves"]);
+    run(&mut s, "sketch.dimension", json!({"entities":[curves[0]],"type":"length","value":"20 mm"}));
+    run(&mut s, "sketch.dimension", json!({"entities":[curves[1]],"type":"length","value":"10 mm"}));
+    let untouched = ids(&run(&mut s, "sketch.line", json!({"points":[[40,30],[50,30]]}))["curves"])[0].clone();
+    let before = sketch(&s);
+    let json_before = s.doc.to_json();
+    let original: Vec<_> = curves.iter().map(|id| before.polyline(before.curve_index(id).unwrap())).collect();
+    let result = run(
+        &mut s,
+        "sketch.move",
+        json!({
+            "entities":curves,"spatial":{"rotation":[90,0,0],"translate":[3,4,5],"center":[0,0,0]}
+        }),
+    );
+    assert_eq!(result["promoted"], json!(curves));
+    assert!(result["removed_constraints"].as_u64().unwrap() > 0);
+    let after = sketch(&s);
+    assert!(after.view.three_d);
+    for (id, original) in curves.iter().zip(original) {
+        assert!(after.curve_index(id).is_none());
+        let wire = &after.wires[after.wire_index(id).unwrap()];
+        assert_eq!(wire.space, solidcraft_sketch::WireSpace::Component);
+        assert_eq!(wire.fit.len(), 2);
+        assert!(wire.exact.is_empty(), "a straight wire is exact through its authored endpoints");
+        assert_eq!(wire.pts, wire.fit);
+        for (actual, p) in wire.fit.iter().zip(original) {
+            assert!(actual.dist(Vec3::new(p.x + 3.0, 4.0, p.y + 5.0)) < 1e-7);
+        }
+    }
+    assert_eq!(after.polyline(after.curve_index(&untouched).unwrap()), before.polyline(before.curve_index(&untouched).unwrap()));
+    let saved = s.doc.to_json();
+    let reopened = solidcraft_doc::format::read(&saved).unwrap();
+    assert_eq!(reopened.sketch(s.active_sketch.unwrap()).unwrap().wires, after.wires);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), json_before);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.to_json(), saved);
+}
+
+/// A spatial command whose motion stays planar preserves the rectangle's dimensions and filled profile.
+#[test]
+fn spatial_move_copy_inside_the_plane_keeps_planar_dimensions_and_profiles() {
+    let mut s = new_sketch();
+    let rectangle = run(&mut s, "sketch.rectangle.two_point", json!({"p0":[10,10],"p1":[30,20]}));
+    let curves = ids(&rectangle["curves"]);
+    let width = run(&mut s, "sketch.dimension", json!({"entities":[curves[0]],"type":"length","value":"20 mm"}));
+    let result = run(
+        &mut s,
+        "sketch.move",
+        json!({
+            "entities":curves,"spatial":{"rotation":[0,0,90],"translate":[10,20,0],"center":[10,10,0]}
+        }),
+    );
+    assert_eq!(result["promoted"], json!([]));
+    assert_eq!(result["removed_constraints"], 0);
+    assert!(sketch(&s).wires.is_empty());
+    assert!(close(profiles(&s)[0], 200.0));
+    assert!(close(s.doc.eval(width["param"].as_str().unwrap(), solidcraft_doc::expr::Kind::Length).unwrap(), 20.0));
+    let first = sketch(&s).polyline(sketch(&s).curve_index(&curves[0]).unwrap());
+    assert!(first[0].dist(Vec2::new(20.0, 30.0)) < 1e-7);
+}
+
+/// A second transform rotates an existing spatial curve about its chosen endpoint without creating a new ID.
+#[test]
+fn spatial_move_copy_reuses_promoted_curve_ids_and_turns_about_the_selected_pivot() {
+    let mut s = new_sketch();
+    let line = ids(&run(&mut s, "sketch.line", json!({"points":[[10,0],[20,0]]}))["curves"])[0].clone();
+    run(&mut s, "sketch.move", json!({"entities":[line],"spatial":{"translate":[0,0,5]}}));
+    let before = sketch(&s).wires[0].fit.clone();
+    let result = run(&mut s, "sketch.move", json!({"entities":[line],"spatial":{"rotation":[0,90,0],"center":[10,0,5]}}));
+    assert_eq!(result["promoted"], json!([]));
+    let after = sketch(&s);
+    assert_eq!(after.wires.len(), 1);
+    assert_eq!(after.wires[0].id, line);
+    assert!(after.wires[0].fit[0].dist(before[0]) < 1e-7);
+    assert!(after.wires[0].fit[1].dist(Vec3::new(10.0, 0.0, -5.0)) < 1e-7);
+}
+
+#[test]
+fn spatial_promotion_keeps_a_line_exact_when_either_move_form_edits_its_endpoint() {
+    let mut s = new_sketch();
+    let line = ids(&run(&mut s, "sketch.line", json!({"points":[[10,0],[20,0]]}))["curves"])[0].clone();
+    run(&mut s, "sketch.move", json!({"entities":[line],"spatial":{"translate":[0,0,5]}}));
+    // The existing Move path reads the same two authored endpoints as spatial Move.
+    run(&mut s, "sketch.move", json!({"entities":[format!("{line}@1")],"translate":[3,0],"z":2}));
+    let after_legacy = sketch(&s);
+    let w = &after_legacy.wires[after_legacy.wire_index(&line).unwrap()];
+    assert!(w.exact.is_empty());
+    assert_eq!(w.pts, w.fit);
+    assert!(w.fit[1].dist(Vec3::new(23.0, 0.0, 7.0)) < 1e-7);
+    run(&mut s, "sketch.move", json!({"entities":[format!("{line}@1")],"spatial":{"translate":[0,2,1]}}));
+    let after_spatial = sketch(&s);
+    let w = &after_spatial.wires[after_spatial.wire_index(&line).unwrap()];
+    assert!(w.exact.is_empty());
+    assert_eq!(w.pts, w.fit);
+    assert!(w.fit[0].dist(Vec3::new(10.0, 0.0, 5.0)) < 1e-7);
+    assert!(w.fit[1].dist(Vec3::new(23.0, 2.0, 8.0)) < 1e-7);
+}
+
+/// Circle promotion retains its analytic record; unsupported geometry and malformed parameters change nothing.
+#[test]
+fn spatial_move_copy_keeps_exact_circles_and_rejects_unsupported_geometry_atomically() {
+    let mut s = new_sketch();
+    let circle = ids(&run(&mut s, "sketch.circle.center", json!({"center":[10,10],"radius":4}))["curves"])[0].clone();
+    run(&mut s, "sketch.move", json!({"entities":[circle],"spatial":{"rotation":[90,0,0]}}));
+    let wire = &sketch(&s).wires[0];
+    assert!(wire.fit.is_empty());
+    assert_eq!(wire.exact.len(), 1);
+    for exact in &wire.exact {
+        let ExactCurve::Circle { radius, frame } = &exact.curve else { panic!("an exact circle remains circular") };
+        assert!(close(*radius, 4.0));
+        assert!(Vec3::from(frame.origin).dist(Vec3::new(10.0, 0.0, 10.0)) < 1e-7);
+    }
+    let line = ids(&run(&mut s, "sketch.line", json!({"points":[[1,2],[3,4]]}))["curves"])[0].clone();
+    run(&mut s, "sketch.construction", json!({"curves":[line]}));
+    let before = s.doc.to_json();
+    for params in [
+        json!({"entities":[line],"spatial":{"translate":[0,0,1]}}),
+        json!({"entities":[circle],"translate":[1,2],"spatial":{"translate":[0,0,1]}}),
+        json!({"entities":[circle],"spatial":false}),
+        json!({"entities":[circle],"spatial":{"rotation":[0,"bad",0]}}),
+        json!({"entities":[circle],"spatial":{"translate":[0,0,1e100]}}),
+    ] {
+        assert!(s.execute("sketch.move", &params).is_err(), "{params}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+}
+
+#[test]
+fn spatial_move_copy_keeps_original_dimensions_profiles_and_exact_geometry() {
+    let mut s = new_sketch();
+    let rectangle = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0":[10,10],"p1":[30,20]}))["curves"]);
+    run(&mut s, "sketch.dimension", json!({"entities":[rectangle[0]],"type":"length","value":"20 mm"}));
+    let circle = ids(&run(&mut s, "sketch.circle.center", json!({"center":[50,10],"radius":4}))["curves"])[0].clone();
+    let mut selection = rectangle.clone();
+    selection.push(circle.clone());
+    selection.push(rectangle[0].clone());
+    let before = sketch(&s);
+    let areas = profiles(&s);
+    let saved_before = s.doc.to_json();
+    let copied = run(
+        &mut s,
+        "sketch.move",
+        json!({
+            "entities":selection,"copy":true,"spatial":{"rotation":[90,0,0],"translate":[3,4,5]}
+        }),
+    );
+    let copies = ids(&copied["curves"]);
+    assert_eq!(copies.len(), 5, "a repeated selection creates one copy");
+    assert_eq!(copied["promoted"], json!(copies));
+    assert_eq!(copied["removed_constraints"], 0);
+    assert_eq!(copied["released"], json!([]));
+    let after = sketch(&s);
+    assert_eq!(after.curves, before.curves);
+    assert_eq!(after.points, before.points);
+    assert_eq!(after.constraints, before.constraints);
+    assert_eq!(profiles(&s), areas, "the original filled profiles stay available");
+    assert_eq!(after.wires.len(), copies.len());
+    let unique: std::collections::BTreeSet<_> = copies.iter().collect();
+    assert_eq!(unique.len(), copies.len());
+    for id in &copies {
+        assert!(before.curve_index(id).is_none() && before.wire_index(id).is_none());
+    }
+    let circular_copy =
+        after.wires.iter().find(|wire| matches!(wire.exact.first().map(|piece| &piece.curve), Some(ExactCurve::Circle { .. }))).unwrap();
+    let ExactCurve::Circle { frame, radius } = &circular_copy.exact[0].curve else { panic!("the exact copy remains a circle") };
+    assert!(close(*radius, 4.0));
+    assert!(Vec3::from(frame.origin).dist(Vec3::new(53.0, 4.0, 15.0)) < 1e-7);
+    let saved = s.doc.to_json();
+    let reopened = solidcraft_doc::format::read(&saved).unwrap();
+    assert_eq!(reopened.sketch(s.active_sketch.unwrap()).unwrap().wires, after.wires);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), saved_before);
+    run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.to_json(), saved);
+}
+
+/// Copying an existing spatial curve keeps the source and its exact record, with distinct IDs.
+#[test]
+fn spatial_move_copy_duplicates_promoted_wires_and_fixed_planar_sources() {
+    let mut s = new_sketch();
+    let line = ids(&run(&mut s, "sketch.line", json!({"points":[[10,0],[20,0]]}))["curves"])[0].clone();
+    run(&mut s, "sketch.constraint.fix", json!({"entities":[format!("{line}.end")]}));
+    let before = s.doc.to_json();
+    assert!(s.execute("sketch.move", &json!({"entities":[line],"spatial":{"translate":[0,0,5]}})).is_err());
+    assert_eq!(s.doc.to_json(), before, "a fixed source cannot be moved out of its plane");
+    let first = ids(&run(&mut s, "sketch.move", json!({"entities":[line],"copy":true,"spatial":{"translate":[0,0,5]}}))["curves"])[0].clone();
+    let source = sketch(&s).wires[0].clone();
+    let copied = run(&mut s, "sketch.move", json!({"entities":[first,first],"copy":true,"spatial":{"rotation":[0,90,0],"center":[10,0,5]}}));
+    let second = ids(&copied["curves"])[0].clone();
+    assert_ne!(first, second);
+    assert_eq!(copied["promoted"], json!([]));
+    let after = sketch(&s);
+    assert_eq!(after.wires.len(), 2);
+    assert_eq!(after.wires[after.wire_index(&first).unwrap()], source);
+    assert!(after.curve_index(&line).is_some(), "the fixed planar original is retained");
+    let copy = &after.wires[after.wire_index(&second).unwrap()];
+    assert!(copy.fit[0].dist(Vec3::new(10.0, 0.0, 5.0)) < 1e-7);
+    assert!(copy.fit[1].dist(Vec3::new(10.0, 0.0, -5.0)) < 1e-7);
+    assert_eq!(copy.exact.len(), source.exact.len());
+}
+
+#[test]
+fn spatial_move_keeps_a_whole_arc_exact_without_changing_its_interval() {
+    let mut s = new_sketch();
+    let arc = ids(&run(&mut s, "sketch.arc.three_point", json!({"start":[4,0],"through":[0,4],"end":[-4,0]}))["curves"])[0].clone();
+    run(&mut s, "sketch.move", json!({"entities":[arc],"spatial":{"translate":[0,0,5]}}));
+    let initial = sketch(&s).wires[0].exact[0].clone();
+    let made = run(&mut s, "sketch.move", json!({"entities":[arc],"copy":true,"spatial":{"center":[0,0,5],"rotation":[90,0,0]}}));
+    let copy = ids(&made["curves"])[0].clone();
+    let sk = sketch(&s);
+    let original = &sk.wires[sk.wire_index(&arc).unwrap()].exact[0];
+    let exact = &sk.wires[sk.wire_index(&copy).unwrap()].exact[0];
+    assert_eq!(*original, initial);
+    assert_eq!(exact.interval, initial.interval);
+    let ExactCurve::Circle { frame, radius } = &exact.curve else { panic!("a circular arc stays analytic") };
+    assert!(close(*radius, 4.0));
+    assert!(Vec3::from(frame.origin).dist(Vec3::new(0.0, 0.0, 5.0)) < 1e-7);
+    assert!(Vec3::from(frame.y_axis).z.abs() > 0.9999999);
+}
+
+#[test]
+fn in_plane_spatial_move_keeps_planar_geometry_planar_with_an_exact_wire_selected() {
+    let mut s = new_sketch();
+    let planar = ids(&run(&mut s, "sketch.line", json!({"points":[[10,10],[20,10]]}))["curves"])[0].clone();
+    let spatial = ids(&run(&mut s, "sketch.circle.center", json!({"center":[40,10],"radius":5}))["curves"])[0].clone();
+    run(&mut s, "sketch.move", json!({"entities":[spatial],"spatial":{"translate":[0,0,5]}}));
+    let before = s.doc.to_json();
+    let reply = run(&mut s, "sketch.move", json!({"entities":[planar,spatial],"spatial":{"translate":[5,0,0]}}));
+    assert_eq!(reply["promoted"], json!([]));
+    assert_eq!(reply["curves"], json!([planar, spatial]));
+    let sk = sketch(&s);
+    let points = sk.polyline(sk.curve_index(&planar).unwrap());
+    assert!(points[0].dist(Vec2::new(15.0, 10.0)) < 1e-7);
+    let ExactCurve::Circle { frame, .. } = &sk.wires[sk.wire_index(&spatial).unwrap()].exact[0].curve else {
+        panic!("the moved wire is still a circle");
+    };
+    let expected = Vec3::new(45.0, 10.0, 5.0);
+    assert!(Vec3::from(frame.origin).dist(expected) < 1e-7);
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(s.doc.to_json(), before);
+}
+
+/// In-plane spatial copies retain the established planar Move/Copy path, not spatial wires.
+#[test]
+fn spatial_move_copy_inside_the_plane_keeps_copies_planar() {
+    let mut s = new_sketch();
+    let rectangle = ids(&run(&mut s, "sketch.rectangle.two_point", json!({"p0":[10,10],"p1":[30,20]}))["curves"]);
+    let before = sketch(&s);
+    let moved =
+        run(&mut s, "sketch.move", json!({"entities":rectangle,"copy":true,"spatial":{"rotation":[0,0,90],"translate":[50,0,0],"center":[10,10,0]}}));
+    assert_eq!(moved["promoted"], json!([]));
+    assert_eq!(moved["removed_constraints"], 0);
+    let after = sketch(&s);
+    assert!(after.wires.is_empty());
+    assert_eq!(after.curves.len(), before.curves.len() * 2);
+    for curve in &before.curves {
+        assert_eq!(after.curves[after.curve_index(&curve.id).unwrap()], *curve);
+    }
+    assert!(profiles(&s).iter().all(|area| close(*area, 200.0)));
+    let copies = ids(&moved["curves"]);
+    assert_eq!(copies.len(), 4);
+    let first = after.polyline(after.curve_index(&copies[0]).unwrap());
+    assert!(first[0].dist(Vec2::new(60.0, 10.0)) < 1e-7);
 }
 
 #[test]
@@ -6524,6 +6831,72 @@ fn fillet_releases_an_offset_with_an_arc() {
     run(&mut s, "parameters.change", json!({"name": rounded["param"], "expression": "8 mm"}));
     let (source, output) = radii(&s);
     assert!((source - 8.0).abs() < 1e-7 && ((source - output).abs() - 2.0).abs() < 1e-7, "{source} {output}");
+}
+
+/// #34674: an outline with rounded corners, offset inward by more than its corner radius, has
+/// sharp corners: the rounds are used up (retired roles of the offset's topology). Such an offset
+/// of a smooth convex outline keeps a topology, and `release_corner_offsets` released only
+/// offsets without one, so `refuse_offset_corner` refused a fillet on those corners ("is an
+/// offset, and its corners follow its source curves") and Break was the only way round it. The
+/// fillet now releases it like any other offset: each line stays parallel to its source at the
+/// offset's distance and follows the distance parameter, and the round sits in the corner.
+#[test]
+fn fillet_releases_the_sharp_corner_of_a_rounded_outlines_inset() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 30]}));
+    run(&mut s, "sketch.fillet", json!({"points": ["l1.start", "l1.end", "l2.end", "l3.end"], "radius": "1 mm"}));
+    let chain: Vec<String> = sketch(&s).curves.iter().map(|c| c.id.clone()).collect();
+    // 3 mm inside a 40 × 30 mm outline with 1 mm rounds: the lines y = 3, x = 37, y = 27 and
+    // x = 3, meeting at sharp corners.
+    let offset = run(&mut s, "sketch.offset", json!({"curves": chain, "distance": "3 mm", "side": [20, 15]}));
+    let distance = offset["param"].as_str().unwrap().to_string();
+    let out = ids(&offset["curves"]);
+    let sk = sketch(&s);
+    assert_eq!(out.len(), 4, "{offset}");
+    let topology = sk.offsets.last().and_then(|o| o.topology.as_ref()).expect("a rounded outline's offset keeps a topology");
+    assert_eq!(topology.roles.iter().filter(|role| role.retired).count(), 4, "the inset uses up every round");
+    let line = |s: &Session, id: &str| {
+        let sk = sketch(s);
+        match sk.shape(sk.curve_index(id).unwrap()).unwrap() {
+            Shape::Line { a, b } => (a, b),
+            other => panic!("{id}: {other:?}"),
+        }
+    };
+    // The bottom line (y = 3) and the left one (x = 3), which meet at (3, 3).
+    let find = |s: &Session, horizontal: bool, at: f64| {
+        out.iter()
+            .find(|id| {
+                let (a, b) = line(s, id);
+                if horizontal { (a.y - at).abs() < 1e-7 && (b.y - at).abs() < 1e-7 } else { (a.x - at).abs() < 1e-7 && (b.x - at).abs() < 1e-7 }
+            })
+            .unwrap_or_else(|| panic!("an offset line at {at}"))
+            .clone()
+    };
+    let (bottom, left) = (find(&s, true, 3.0), find(&s, false, 3.0));
+
+    let f = run(&mut s, "sketch.fillet", json!({"a": bottom, "b": left, "radius": "2 mm"}));
+    assert_eq!(f["sketch"]["solved"], json!(true), "{f}");
+    let mut released = ids(&f["offset_released"]);
+    released.sort();
+    let mut expected = out.clone();
+    expected.sort();
+    assert_eq!(released, expected, "{f}");
+    let sk = sketch(&s);
+    assert!(sk.offsets.is_empty(), "the offset association is released");
+    let arc = sk.curve_index(&ids(&f["curves"])[0]).unwrap();
+    let CurveKind::Arc { c, .. } = sk.curves[arc].kind else { panic!("a round") };
+    assert!((sk.radius(arc).unwrap() - 2.0).abs() < 1e-7);
+    // The round is tangent to y = 3 and x = 3 inside the corner, so its centre is at (5, 5).
+    assert!(sk.point(c).unwrap().dist(Vec2::new(5.0, 5.0)) < 1e-6, "{:?}", sk.point(c));
+    // The released lines follow the distance: at 4 mm they are y = 4 and x = 4.
+    for d in [3.0, 4.0] {
+        if d == 4.0 {
+            run(&mut s, "parameters.change", json!({"name": distance, "expression": "4 mm"}));
+        }
+        let ((b0, b1), (l0, l1)) = (line(&s, &bottom), line(&s, &left));
+        assert!((b0.y - d).abs() < 1e-7 && (b1.y - d).abs() < 1e-7, "{bottom} at {d}: {b0:?} {b1:?}");
+        assert!((l0.x - d).abs() < 1e-7 && (l1.x - d).abs() < 1e-7, "{left} at {d}: {l0:?} {l1:?}");
+    }
 }
 
 /// #4681: a fillet radius typed as `=name` (a leading equals sign, as in a spreadsheet) is the
@@ -11485,4 +11858,93 @@ fn only_missing_glyphs_path_text_and_whitespace_font_warn_once_through_roundtrip
     let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     let reopened_warn = reopened.model.result(sketch_id).and_then(|res| res.warning.as_deref()).unwrap_or_default();
     assert_eq!(reopened_warn, warn);
+}
+
+/// A coordinate of 1e12 is the right shape for a point, so the refusal names its size, not its
+/// shape. A scale factor outside 1e-9..1e6 is positive, so the refusal names the limits.
+#[test]
+fn a_point_or_scale_factor_out_of_range_is_named_as_out_of_range() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}));
+    let refusal = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).expect_err("refused").to_string();
+    let size = "of numbers (each below 1e9 in size)";
+    for (id, p, key) in [
+        ("sketch.move", json!({"entities": ["l1"], "translate": [1e12, 0]}), "translate"),
+        ("sketch.circle.two_point", json!({"p0": [1e12, 0], "p1": [5, 5]}), "p0"),
+    ] {
+        let err = refusal(&mut s, id, p);
+        assert!(err.contains(key) && err.contains(size), "{id}: {err}");
+    }
+    let limits = "between 1e-9 and 1e6";
+    for factor in [1e12, 1e-12, 1e6] {
+        let err = refusal(&mut s, "sketch.scale", json!({"entities": ["l1"], "factor": factor}));
+        assert!(err.contains(limits), "sketch.scale {factor}: {err}");
+        let err = refusal(&mut s, "sketch.transform", json!({"entities": ["l1"], "scale_x": factor}));
+        assert!(err.contains(limits), "sketch.transform {factor}: {err}");
+    }
+    // Not a size problem: zero, a negative and a word are still "positive".
+    for factor in [json!(0), json!(-2), json!("big")] {
+        let err = refusal(&mut s, "sketch.scale", json!({"entities": ["l1"], "factor": factor}));
+        assert!(err.contains("must be a positive number"), "{factor}: {err}");
+    }
+}
+
+/// A size the commands cannot take for being too large is refused as too large. A circle's
+/// `radius` of 1e12 said "`radius` must be a number", a slot's `width` the same, and an offset's
+/// `distance` said "must be a length expression"; each one was a number.
+#[test]
+fn a_size_too_large_for_a_sketch_command_is_refused_as_too_large_not_as_no_number() {
+    let mut s = new_sketch();
+    let c = run(&mut s, "sketch.circle.center", json!({"center": [5, 5], "radius": 2}));
+    let c1 = ids(&c["curves"])[0].clone();
+    let n = sketch(&s).curves.len();
+    let range = "must be a number between -1e9 and 1e9";
+    let cases = [
+        ("sketch.circle.center", json!({"center": [0, 0], "radius": 1e12}), format!("`radius` {range}")),
+        ("sketch.circle.center", json!({"center": [0, 0], "diameter": 1e12}), format!("`diameter` {range}")),
+        ("sketch.circle.center", json!({"center": [0, 0], "radius": "1e9"}), "radius must be less than 1e8".to_string()),
+        ("sketch.polygon.inscribed", json!({"center": [0, 0], "radius": 1e12, "sides": 6}), format!("`radius` {range}")),
+        ("sketch.slot.overall", json!({"p0": [0, 0], "p1": [20, 0], "width": 1e12}), format!("`width` {range}")),
+        ("sketch.slot.overall", json!({"p0": [0, 0], "p1": [20, 0], "width": "1e12"}), "`width` must be less than 1e9".to_string()),
+        ("sketch.offset", json!({"curves": [c1], "distance": 1e12}), format!("`distance` {range}")),
+        // What is no number is still said not to be one, and a size that is too small is still not positive.
+        ("sketch.circle.center", json!({"center": [0, 0], "radius": true}), "`radius` must be a number".to_string()),
+        ("sketch.circle.center", json!({"center": [0, 0], "radius": 0}), "radius must be positive".to_string()),
+        ("sketch.slot.overall", json!({"p0": [0, 0], "p1": [20, 0], "width": -1}), "`width` must be positive".to_string()),
+        ("sketch.offset", json!({"curves": [c1], "distance": true}), "`distance` must be a length expression".to_string()),
+    ];
+    for (cmd, p, want) in cases {
+        let e = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(e.ends_with(&want), "{cmd} {p}: {e}");
+        assert_eq!(sketch(&s).curves.len(), n, "{cmd} {p}");
+    }
+}
+
+#[test]
+fn offset_names_owning_sketch_when_given_curve_ids_from_another_sketch() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "BaseSketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40, 20]}));
+    run(&mut s, "sketch.finish", json!({}));
+
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "EmptySketch"}));
+    let err = s
+        .execute("sketch.offset", &json!({"curves": ["l2", "l4", "l1"], "distance": "2", "chain": true, "flip": false, "instances": 1}))
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("unknown curve `l2`"), "{err}");
+    assert!(err.contains("BaseSketch"), "{err}");
+    assert!(err.contains("project"), "{err}");
+
+    let missing = s.execute("sketch.offset", &json!({"curves": ["l999"], "distance": "2"})).unwrap_err().to_string();
+    assert!(missing.contains("unknown curve `l999`"), "{missing}");
+    assert!(!missing.contains("BaseSketch"), "{missing}");
+
+    // When two other sketches contain `l1`, both are named.
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "ThirdSketch"}));
+    let both = s.execute("sketch.offset", &json!({"curves": ["l1"], "distance": "2"})).unwrap_err().to_string();
+    assert!(both.contains("unknown curve `l1`"), "{both}");
+    assert!(both.contains("BaseSketch") && both.contains("EmptySketch"), "{both}");
 }

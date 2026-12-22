@@ -11,7 +11,7 @@ pub use solidcraft_viewport_gpu::view::{
     AccessMap, BlockBuilder, BlockBytes, BlockTris, DrawStats, DrawStatsHandle, Frame, GpuImage, GpuScene, GpuTarget, INSTANCE_SIZE, InstanceLook,
     InstancedMesh, LINE_SIZE, LOD_PX, LitEdges, MAX_MOTIONS, MAX_PALETTE, Material, MotionRows, Motions, MovingLayer, PBR_SIZE, Palette,
     PaletteIndex, PlannedBody, Renderer, SHARED_SIZE, SceneBlock, SceneSlot, SharedEdges, SharedTris, TRI_SIZE, TriClass, UNMOVED_SLOT, UploadError,
-    extend_runs, level_for, lifted_width, lit_line_style, placement_scale, runs_within, supersampled_size,
+    extend_runs, level_for, lifted_width, lit_line_style, placement_scale, runs_within, strip_value, supersampled_size,
 };
 
 /// The part of a picture (as texture coordinates) that `rect` shows in a window `window`: the
@@ -312,7 +312,8 @@ mod cpu_picture_tests {
         s.execute("solid.box", &serde_json::json!({"length": 20, "width": 20, "height": 20})).unwrap();
         let cam = solidcraft_engine::view::home_camera(&s).unwrap();
         // As a library card draws it (`home::cutout`): no grid or axes.
-        let guides = solidcraft_engine::view::Guides { grid: false, axes: false };
+        let guides =
+            solidcraft_engine::view::Guides { grid: false, axes: false, viewport_height_px: 0, ladder: solidcraft_engine::view::GridLadder::DEFAULT };
         let mut scene = solidcraft_engine::view::scene_with_guides(&s, &cam, &s.section, guides).unwrap();
         let backdrop = super::cpu_picture(&scene, &cam, 64, 64);
         assert_eq!(backdrop.rgba[3], 255, "with a backdrop, every pixel is opaque");

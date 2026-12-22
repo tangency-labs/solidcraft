@@ -488,7 +488,7 @@ fn check_joint(sheet: &Sheet, j: usize, joint: &Joint) -> Result<(), Refusal> {
                 Lap::Miter { gap } => gap >= 0.0 && gap.is_finite(),
                 Lap::Overlap { amount, gap, .. } => {
                     let overlap = amount.unwrap_or(sheet.thickness);
-                    if !(gap > 0.0 && gap.is_finite() && overlap > 0.0 && overlap <= sheet.thickness && overlap.is_finite()) {
+                    if !(gap > 0.0 && gap.is_finite() && overlap >= 0.0 && overlap <= sheet.thickness && overlap.is_finite()) {
                         return Err(Refusal::Joint { joint: j, why: JointRefusal::OverlapRange });
                     }
                     if !rip.turns.iter().all(|turn| turn.abs() > UNIT_TOL && turn.abs() < PI - UNIT_TOL)
