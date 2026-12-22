@@ -16,6 +16,7 @@ use std::sync::mpsc::{Receiver, Sender};
 use js_sys::{Array, Function, Object, Reflect, Uint8Array};
 use solidcraft_engine::io::vfs;
 
+use crate::disk::{LEGACY_RECOVERY, RECOVERY, RECOVERY_META};
 use crate::{disk, keep};
 use wasm_bindgen::{JsCast as _, JsValue, closure::Closure};
 use wasm_bindgen_futures::{JsFuture, spawn_local};
@@ -29,14 +30,6 @@ pub const OPFS: &str = disk::OPFS_PREFIX;
 pub const DOWNLOADS: &str = disk::DOWNLOADS_PREFIX;
 /// Files brought in from the computer.
 pub const UPLOAD: &str = "/upload/";
-/// The autosave of unsaved work (in OPFS: `recovery.sc` and `recovery.json`), named with
-/// `solidcraft_engine::io::DESIGN_EXT`.
-const RECOVERY: &str = "recovery.sc";
-/// The autosaves earlier releases kept, newest first, one per entry of
-/// `solidcraft_engine::io::LEGACY_DESIGN_EXTS` (compatibility shim, docs/compatibility.md): the
-/// newest is recovered when there is no current one.
-const LEGACY_RECOVERY: [&str; 1] = ["recovery.solidcraft"];
-const RECOVERY_META: &str = "recovery.json";
 
 /// A kept copy includes both the document and its unfinished Form revision.
 pub type KeptRevision = (u64, Option<solidcraft_engine::recovery::FormRevision>);
@@ -364,6 +357,9 @@ async fn read_all() -> Result<Vec<(String, Vec<u8>, f64)>, String> {
 /// Ask the browser to keep the storage (not evict it under pressure), then load every stored
 /// file into the engine's files.
 pub fn start(files: &Rc<Files>, suppress_recovery_after_leave: bool) {
+    // Checked as a command writes, not in `flush`: by then the command has answered that it wrote,
+    // and the recovery copy waiting in the engine's files is gone (#35267).
+    vfs::set_write_refusal(disk::own_file_refusal);
     files.suppress_recovery_after_leave.set(suppress_recovery_after_leave);
     if let Some(sm) = storage_manager().filter(|sm| has(sm, "persist"))
         && let Ok(p) = sm.persist()
@@ -471,7 +467,7 @@ pub fn persist_design(files: &Rc<Files>, path: String, bytes: Vec<u8>) -> Receiv
     let (done, reply) = std::sync::mpsc::channel();
     if let Err(error) = disk::design_save_route(&path) {
         let shown = solidcraft_ui_egui::display_user_path(&path);
-        let _ = done.send(Err(format_write_error(shown, error)));
+        let _ = done.send(Err(format_write_error(shown, &error)));
         return reply;
     }
     if let Some(why) = path.strip_prefix(OPFS).and_then(|name| disk::save_waits(&files.renaming.borrow(), name)) {
@@ -615,8 +611,7 @@ pub fn delete(files: &Rc<Files>, name: &str) {
 /// then, and if it fails, the design keeps its old name.
 pub fn rename(files: &Rc<Files>, from: &str, to: &str) -> Result<Receiver<SaveOutcome>, String> {
     let to = to.trim();
-    let reserved: Vec<&str> = [RECOVERY, RECOVERY_META].into_iter().chain(LEGACY_RECOVERY).collect();
-    if let Some(why) = disk::stored_name_refusal(to, &reserved) {
+    if let Some(why) = disk::stored_name_refusal(to, &disk::recovery_names()) {
         return Err(why);
     }
     if let Some(why) = disk::rename_kind_refusal(from, to) {
@@ -684,7 +679,7 @@ pub fn autosave(files: &Rc<Files>, session: Option<&solidcraft_engine::Session>,
         None => {
             spawn_local(async move {
                 let mut deleted = true;
-                for name in [RECOVERY, RECOVERY_META].into_iter().chain(LEGACY_RECOVERY) {
+                for name in disk::recovery_names() {
                     if let Err(error) = remove_file(name).await {
                         deleted = false;
                         files.say(format!("autosave: {error}"), true);
@@ -766,17 +761,14 @@ fn reloaded() -> bool {
     Reflect::get(&entry, &"type".into()).ok().and_then(|t| t.as_string()).is_some_and(|t| t == "reload")
 }
 
-/// A stored path for `name` that no stored file has: `name`, else `name (2)`, `name (3)`…
+/// A stored path for `name` that no stored file has ([`disk::free_stored_name`]).
 pub fn free_name(name: &str) -> String {
-    let (stem, ext) = name.rsplit_once('.').map(|(s, e)| (s.to_string(), format!(".{e}"))).unwrap_or((name.to_string(), String::new()));
-    for i in 1..1000 {
-        let n = if i == 1 { name.to_string() } else { format!("{stem} ({i}){ext}") };
-        let p = format!("{OPFS}{n}");
-        if !vfs::exists(&p) {
-            return p;
-        }
-    }
-    format!("{OPFS}{stem} ({}){ext}", js_sys::Date::now() as u64)
+    let free = disk::free_stored_name(name, |n| vfs::exists(&format!("{OPFS}{n}")));
+    let name = free.unwrap_or_else(|| {
+        let (stem, ext) = name.rsplit_once('.').map_or((name, String::new()), |(stem, ext)| (stem, format!(".{ext}")));
+        format!("{stem} ({}){ext}", js_sys::Date::now() as u64)
+    });
+    format!("{OPFS}{name}")
 }
 
 pub enum RecoveredCopy {
