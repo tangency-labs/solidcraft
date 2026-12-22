@@ -7015,11 +7015,11 @@ fn an_image_relief_a_spline_cannot_make_offers_the_mesh_in_one_click() {
     settle(&mut h, &|h| h.app.preview.error.is_some());
     let refused = h.app.preview.error.clone().unwrap();
     assert!(refused.contains("neither flat nor cylindrical"), "{refused}");
-    // The refusal scrolls into view once no field is typed in, as after a click on the ball.
-    if let Some(id) = h.ctx.memory(|m| m.focused()) {
-        h.ctx.memory_mut(|m| m.surrender_focus(id));
-    }
-    h.frames(6);
+    // As OK refuses it, which brings it into view while a field has the keys.
+    let mut dialog = h.app.dialog.take().unwrap();
+    dialog.refuse(&h.app, refused);
+    h.app.dialog = Some(dialog);
+    h.frames(20);
     h.step(&json!({"click":{"handle":"dialog:use_mesh_mode"}})).unwrap();
     h.frames(2);
     assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::ImageRelief { mesh: true, .. }), "one click takes Mesh");
