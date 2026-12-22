@@ -6003,8 +6003,12 @@ fn bisected_surface_gap_bound(
         // the same bounds, bit for bit, [`StackAhead`])
         let copies = NetCopies::new();
         let mut ahead = StackAhead::new(k);
+        // (#35649 review) a snap of a piece's ends onto a knot line is kept only within the
+        // smaller of `enough` and `over_limit`: a caller with no upper limit still needs the gap
+        // within `enough`, and a snap past it would be measured as the gap
+        let snap = enough.min(over_limit);
         let piece_on = |net: &NetSurface, a: f64, b: f64, ends: [Point2; 2]| {
-            surface_piece(cn, [a, b], net, ends, (a, b), centre, over_limit)
+            surface_piece(cn, [a, b], net, ends, (a, b), centre, snap)
         };
         while let Some((a, b, ends, depth, parent)) = stack.pop() {
             k.check_cancelled(OP)?;
@@ -14857,6 +14861,64 @@ mod tests {
         .unwrap()
         .unwrap();
         assert!(g <= limit, "{g:e} against {limit:e}");
+    }
+
+    /// (#35649 review) The steep surface of
+    /// `a_piece_on_a_steeper_surface_keeps_its_feet_within_the_budget` through the bisection a
+    /// caller with no upper limit runs (`[enough, over] = [1e-5, inf]`): the snap of the
+    /// segment's ends onto the knot line would move each `2^-10` mm, past `enough`, so the ends
+    /// keep their feet, and the segment, which lies on the plane, closes within `enough`. Before
+    /// the review the snap's budget was `over`, infinite here, and the moved ends were measured
+    /// as the gap.
+    #[test]
+    fn a_snap_without_an_upper_limit_stays_within_what_the_caller_needs() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        let k = Kernel::default();
+        let wide = 67_108_864.0; // 2^26
+        let net: Vec<Vec<CPoint>> = [0.0, 0.5, 1.0]
+            .iter()
+            .map(|&u| {
+                [0.0, 1.0]
+                    .iter()
+                    .map(|&v| CPoint::new(wide * u, v, 0.0, NOW))
+                    .collect()
+            })
+            .collect();
+        let base = NurbSurface::new(
+            net,
+            1,
+            1,
+            vec![0.0, 0.0, 0.5, 1.0, 1.0],
+            vec![0.0, 0.0, 1.0, 1.0],
+        )
+        .unwrap();
+        let s = Surface::from(BSplineSurface::from_nurb(base, false));
+        let dom = s.natural_uv_domain_with_nurb(&k).unwrap();
+        let e = 1.0 / 68_719_476_736.0; // 2^-36
+        let image = |u: f64, v: f64| Point3::new(wide * u, v, 0.0);
+        let line = Line::create_line_segment(
+            3,
+            image(0.5 - e, 0.25),
+            image(0.5 + e, 0.75),
+            Some(&crate::geom::extent1d::Extent1d::from_min_max(0.0, 1.0)),
+        )
+        .unwrap();
+        let pieces = Cell::new(0);
+        let g = bisected_surface_gap_bound(
+            &k,
+            &s,
+            &dom,
+            line.base(),
+            [0.0, 1.0],
+            0.0,
+            [1.0e-5, f64::INFINITY],
+            &pieces,
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(g.is_some_and(|g| g <= 1.0e-5), "{g:?}");
     }
 
     /// (#35649 review) The snap's budget leaves the target's own rounding to the end check: it

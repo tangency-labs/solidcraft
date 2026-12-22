@@ -2961,16 +2961,30 @@ fn tangent_offsets(
             }
         }
     }
-    Ok(Some(tangent_reach(da, sine, tol)))
+    Ok(tangent_reach(da, sine, tol))
 }
 
 /// (#35649 review) The reach from a point of an edge to the meeting of two offsets by one
-/// distance `d` tangent along the row the edge runs within `tol` of: the row's `|d| / cos θ`
-/// (`sine` the tangency tolerance's sine), rounded up, plus `tol`, the edge's distance from
-/// that row, by which the meeting can stand farther from the edge's point (each sum rounded
-/// up). Pinned by `a_tangent_reach_covers_the_edge_off_its_row`.
-fn tangent_reach(d: f64, sine: f64, tol: f64) -> f64 {
-    round_up(round_up(d.abs() / sqrt(1.0 - sine * sine)) + tol)
+/// distance `d` tangent along the row the edge runs within `tol` of: the row's reach
+/// ([`tangent_row_reach`]) plus `tol`, the edge's distance from that row, by which the meeting
+/// can stand farther from the edge's point (the sum rounded up). `None` where the row's reach
+/// has no finite bound. Pinned by `a_tangent_reach_covers_the_edge_off_its_row`.
+fn tangent_reach(d: f64, sine: f64, tol: f64) -> Option<f64> {
+    tangent_row_reach(d, sine).map(|row| round_up(row + tol))
+}
+
+/// (#35649 review) An upper bound of `|d| / cos θ`, the reach of two offsets by one distance
+/// `d` tangent within the sine `sine`: `cos θ = sqrt(1 - sine^2)` is enclosed, so the
+/// cancellation of `1 - sine^2` near a sine of 1 stays inside the bound, and `|d|` is divided
+/// by its lower end. `None` where that end is not positive or the bound is not finite.
+/// Pinned by `a_tangent_reach_encloses_the_cancellation_near_a_sine_of_one`.
+fn tangent_row_reach(d: f64, sine: f64) -> Option<f64> {
+    let cos = (Ivl::from(1.0) - Ivl::from(sine).square()).sqrt();
+    if !cos.is_positive() {
+        return None;
+    }
+    let reach = (Ivl::from(d.abs()) / cos).hi;
+    reach.is_finite().then_some(reach)
 }
 
 /// A piece's point and tangent with their rates, as the net certificates take them.
@@ -4843,13 +4857,13 @@ pub fn local_extension_reach_across(
                                         tangent_sine,
                                     )?
                                 {
-                                    return Ok(PieceBound::Value {
-                                        upper: round_up(
-                                            d.abs() / sqrt(1.0 - tangent_sine * tangent_sine),
-                                        ),
-                                        lower: 0.0,
-                                        crosses: false,
-                                    });
+                                    if let Some(upper) = tangent_row_reach(d, tangent_sine) {
+                                        return Ok(PieceBound::Value {
+                                            upper,
+                                            lower: 0.0,
+                                            crosses: false,
+                                        });
+                                    }
                                 }
                             }
                             Ok(found)
@@ -8959,10 +8973,24 @@ mod tests {
         // sin 0.5 degrees
         let sine = 0.008_726_535_498_373_935;
         let row = 0.1 / sqrt(1.0 - sine * sine);
-        let reach = tangent_reach(-0.1, sine, 1e-5);
+        let reach = tangent_reach(-0.1, sine, 1e-5).unwrap_or(f64::NAN);
         assert!(reach >= row + 1e-5, "{reach:e} against {row:e}");
         assert!(reach <= row + 1e-5 + 1e-15, "{reach:e} against {row:e}");
-        assert!(tangent_reach(0.1, sine, 0.0) >= row);
+        assert!(tangent_reach(0.1, sine, 0.0).is_some_and(|r| r >= row));
+    }
+
+    /// (#35649 review) Near a sine of 1 the denominator `1 - sine^2` cancels: with `d = 10` and
+    /// `sine = 0.9999999` the reach worked out exactly from those stored values is
+    /// 22360.6803398997..., while dividing by the rounded square root gave 22360.680339452938,
+    /// short by 4.5e-7. The enclosed denominator keeps the bound above the exact value and
+    /// close to it, with and without the edge's `tol`; at a sine of 1 there is no finite reach.
+    #[test]
+    fn a_tangent_reach_encloses_the_cancellation_near_a_sine_of_one() {
+        let row = tangent_row_reach(10.0, 0.999_999_9).unwrap_or(f64::NAN);
+        assert!(row > 22_360.680_339_89 && row < 22_360.681, "{row}");
+        let edge = tangent_reach(10.0, 0.999_999_9, 1.0e-5).unwrap_or(f64::NAN);
+        assert!(edge > 22_360.680_349_89 && edge < 22_360.681, "{edge}");
+        assert_eq!(tangent_row_reach(10.0, 1.0), None);
     }
 
     /// The R5 rounds of a 10 mm S-bend draft to opposite slopes. At height

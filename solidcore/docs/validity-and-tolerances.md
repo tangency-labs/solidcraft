@@ -463,7 +463,8 @@ The offset's loop close (`close_loop_gap` in `solidcore-offset`, #34749, #35649)
 growth of the same kind, listed here so it is not taken for a certified one. Where an offset
 face's loop is left open at a vertex by a gap of at most 64 tolerances, the vertex grows to twice
 an enclosed cover of the gap and of its distance from each face at it (`certified_gap_cover`), and
-only where the grown ball reaches nothing the vertex does not bound (`ball_is_clear`). The gap
+only where the grown ball reaches no other vertex, and no edge away from the vertex, of the
+faces that meet at it (`ball_is_clear`, which looks at those faces only). The gap
 lies between the ends of two offset intersections, which carry no δ; on the shells this closes it
 is 0.00010 to 0.00028 mm, five to fourteen times the two edges' tolerances, so the bound above
 does not hold for it. Bridging those gaps instead refuses the shells (22 of the 170 the PR

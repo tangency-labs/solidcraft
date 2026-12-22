@@ -262,6 +262,8 @@ pub(crate) fn cusps_healed(name: &str, body: &Body, detail: &str) -> Result<Opti
 /// rather than one more refusal of the wall: a stop or an internal failure, which the thinner
 /// walls pass on at once, or a failure whose code is a defect (the kernel's own mating step
 /// failed), which the first refusal's words would hide behind a wall the user should change.
+/// The shell's own result and each thinner wall's try are judged by it too, so a defect is
+/// never worded as a wall to change.
 /// Pinned by `a_defect_of_the_mated_retry_is_its_answer`.
 fn second_try_answers(e: &crate::KernelError) -> bool {
     matches!(e, crate::KernelError::Stopped(_) | crate::KernelError::Internal(_)) || crate::failure::code_for(e).is_some_and(|c| c.class == "defect")
@@ -399,8 +401,9 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
     };
     let (r, h) = match attempt(thickness) {
         Ok(done) => done,
-        // a stopped or internally failed run tries no thinner wall: that is the answer
-        Err(stop @ (crate::KernelError::Stopped(_) | crate::KernelError::Internal(_))) => return Err(stop),
+        // a stopped or internally failed run, or a defect (the mated retry's included), tries
+        // no thinner wall: that is the answer, not one more wall to change (#35649 review)
+        Err(stop) if second_try_answers(&stop) => return Err(stop),
         Err(first) => {
             let code = crate::failure::code_for(&first);
             let failure = seen.borrow().clone();
@@ -423,12 +426,13 @@ pub(crate) fn shell(b: &Body, open: &[Vec3], thickness: f64) -> Result<Body> {
                     if crate::rigor::rigor() == crate::rigor::Rigor::Fast {
                         crate::rigor::worded_by_rigor();
                     }
-                    // a stop during a thinner wall's try ends the search (taken as found) and
-                    // is the answer, not one more wall tried (#34749 review)
+                    // a stop, an internal failure or a defect during a thinner wall's try ends
+                    // the search (taken as found) and is the answer, not one more wall tried
+                    // (#34749, #35649 review)
                     let mut stopped = None;
                     let hint = thinner_shell_hint(thickness, &f, first, |t| match attempt(t) {
                         Ok(_) => true,
-                        Err(stop @ (KernelError::Stopped(_) | KernelError::Internal(_))) => {
+                        Err(stop) if second_try_answers(&stop) => {
                             stopped = Some(stop);
                             true
                         }
