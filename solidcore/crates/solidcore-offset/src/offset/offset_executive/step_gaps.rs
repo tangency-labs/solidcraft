@@ -25,7 +25,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use super::p1::{forget_seconds, OffsetExecutive, OffsetOperation};
+use super::p1::{forget_seconds, ignored_unless_defect, OffsetExecutive, OffsetOperation};
 use super::p2::OffsetNotifications;
 use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::{Curve, CurveKind};
@@ -2149,7 +2149,10 @@ fn convex_corner(
         } else {
             1.0
         };
-        let uv = eu3::normalized_evaluate_read_only(kernel, original, u, at_v0, true, false)?;
+        let end = eu3::normalized_evaluate_read_only(kernel, original, u, at_v0, true, false);
+        let Some(uv) = ignored_unless_defect(end)? else {
+            return Ok(false);
+        };
         let uv = surface
             .natural_uv_domain_with_nurb(kernel)?
             .clamp_point(Point2::new(uv.point.x, uv.point.y));
