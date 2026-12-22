@@ -206,7 +206,7 @@ impl ContextualEnvironment for Assemble {
 pub(crate) struct Form;
 
 /// The contextual tab Form opens while a Form is edited.
-pub(crate) const FORM_TAB: &str = "FORM";
+pub(crate) const FORM_TAB: &str = solidcraft_engine::ribbon::FORM_TAB;
 
 impl ContextualEnvironment for Form {
     fn mode(&self) -> Mode {

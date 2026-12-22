@@ -1417,6 +1417,70 @@ pub fn create_cross_boundary_deriv_crv(
     Ok(der)
 }
 
+/// Evaluates each compatible rational cross-section curve at its Greville abscissae and
+/// midpoints between consecutive abscissae, producing a Euclidean point grid for skin
+/// parametrisation.
+///
+/// Returns `Ok(None)` when no section is rational or the degree is zero, so non-rational
+/// skins keep control-point parametrisation unchanged. Evaluating points on the curves is
+/// invariant under rigid motions, uniform scaling, and per-section uniform weight rescaling,
+/// while distinguishing sections with identical Euclidean control polygons and differing
+/// relative weights.
+pub(crate) fn skin_sample_grid(cur: &[Curve]) -> Result<Option<Vec<Vec<Vec3>>>> {
+    let Some(first) = cur.first() else {
+        return Ok(None);
+    };
+    if !cur.iter().any(Curve::is_rational) {
+        return Ok(None);
+    }
+    let p = first.degree();
+    if p == 0 {
+        return Ok(None);
+    }
+    let n = first.n();
+    let knots = first.knots();
+    let (Some(&u_min), Some(&u_max)) = (knots.get(p), knots.get(n + 1)) else {
+        return Ok(None);
+    };
+    if !(u_min.is_finite() && u_max.is_finite() && u_max > u_min) {
+        return Ok(None);
+    }
+    let inv_p = 1.0 / p as f64;
+    let mut greville = Vec::new();
+    for j in 0..=n {
+        let mut sum = 0.0;
+        for r in 1..=p {
+            let Some(&k) = knots.get(j + r) else {
+                return Ok(None);
+            };
+            sum += k;
+        }
+        greville.push((sum * inv_p).max(u_min).min(u_max));
+    }
+    let mut params = Vec::new();
+    for (j, &g) in greville.iter().enumerate() {
+        params.push(g);
+        if let Some(&next) = greville.get(j + 1) {
+            if next > g {
+                params.push(0.5 * (g + next));
+            }
+        }
+    }
+    let mut grid = Vec::new();
+    for c in cur {
+        let mut row = Vec::new();
+        for &u in &params {
+            let side = if u <= u_min { Side::Right } else { Side::Left };
+            let mut pt = [Vec3::ZERO];
+            crate::nurbs::nurbs_crv::crv_derivs_into(c, u, side, &mut pt)?;
+            let [pt] = pt;
+            row.push(pt);
+        }
+        grid.push(row);
+    }
+    Ok(Some(grid))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
