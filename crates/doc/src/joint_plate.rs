@@ -523,7 +523,7 @@ pub(crate) fn evaluate(doc: &Document, vals: &BTreeMap<String, Value>, f: &Featu
         st.pattern_left_out.insert(f.id, left_out);
     }
     if let Some(h) = &settings.holes {
-        cut_members(st, f.id, f.component, &laid, fixing, h.d0, tap.as_ref())?;
+        cut_members(st, f.id, f.component, &laid, fixing, h.d0, tap.as_ref(), warning)?;
     }
     Ok(())
 }
@@ -576,12 +576,36 @@ pub fn fixing_of(kind: &FeatureKind) -> Result<(Fixing, Option<ScrewThread>)> {
 /// place, keeping its name and line, as a trimmed member is; a cut that removes nothing fails the
 /// plate, naming the member, and a kernel error does too, keeping its kind
 /// ([`member_cut_error`]). `id` names the threads.
+///
+/// A bolt never fails the plate for that: bolted plates were made before their members were
+/// drilled, so one that builds without its member holes still builds. A bolt drills the walls it
+/// finds, a cut the kernel can't make leaves the member as it was there, and `warning` names the
+/// member either way. A stopped rebuild still stops.
 // ponytail: one boolean a hole, so each hole's own face count catches one that cuts no metal.
 // Cutting a member's tools as one (`eval::clear_tools_as_one`) took the 90 member holes of a K
 // joint at the hole cap from 12.2 s to 7.2 s, but needs an exact miss check for each hole first
 // (a box test passes a hole past an angled member's end): say `Body::classify_points` on a point
 // solidcore gives on each hole's axis inside its wall.
-fn cut_members(st: &mut ModelState, id: u64, component: u64, laid: &[Laid], fixing: Fixing, d0: f64, tap: Option<&ScrewThread>) -> Result<()> {
+#[allow(clippy::too_many_arguments)]
+fn cut_members(
+    st: &mut ModelState,
+    id: u64,
+    component: u64,
+    laid: &[Laid],
+    fixing: Fixing,
+    d0: f64,
+    tap: Option<&ScrewThread>,
+    warning: &mut Option<String>,
+) -> Result<()> {
+    use solidcraft_kernel::KernelError;
+    // A failure a bolt's member is kept whole for: any but a stopped job's.
+    let stopped = || {
+        solidcraft_kernel::stop_token().is_some_and(|token| token.is_cancelled())
+            || solidcraft_kernel::watch::cancelled()
+            || crate::progress::cancelled()
+    };
+    let bolt = fixing == Fixing::Bolt;
+    let kept_whole = |e: &KernelError| bolt && !matches!(e, KernelError::Stopped(_)) && !stopped();
     let r = match (fixing, tap) {
         (Fixing::PlugWeld, _) => return Ok(()),
         (Fixing::Setscrew, Some(t)) => t.tap_drill().map_err(DocError::Invalid)? / 2.0,
@@ -609,11 +633,21 @@ fn cut_members(st: &mut ModelState, id: u64, component: u64, laid: &[Laid], fixi
                 far.push(solidcraft_feature_frames::frames_route::joint_plate_bore_point(h, r, h.far_wall).map_err(geometry_error)?);
             }
             if !far.is_empty() {
-                let classes = piece.body.classify_points(&far).map_err(|e| member_cut_error(&what, e))?;
-                if classes.len() != far.len() || classes.iter().any(|c| !matches!(c, solidcraft_kernel::PointClass::Inside)) {
-                    return Err(invalid(format!("a hole misses the far wall of `{name}`: check where the member lies under the plate")));
+                let missed = match piece.body.classify_points(&far) {
+                    Ok(classes) => classes.len() != far.len() || classes.iter().any(|c| !matches!(c, solidcraft_kernel::PointClass::Inside)),
+                    // Not known: the cut below drills what it finds.
+                    Err(e) if kept_whole(&e) => false,
+                    Err(e) => return Err(member_cut_error(&what, e)),
+                };
+                if missed {
+                    let note = format!("a hole misses the far wall of `{name}`: check where the member lies under the plate");
+                    if !bolt {
+                        return Err(invalid(note));
+                    }
+                    crate::eval::append_warning(warning, note);
                 }
             }
+            let (mut empty, mut uncut) = (0usize, 0usize);
             for (k, h) in holes.iter().enumerate() {
                 // A bolt passes both walls; so does a rivet or setscrew with a plate on each side,
                 // each plate fastened into the wall under it.
@@ -630,9 +664,24 @@ fn cut_members(st: &mut ModelState, id: u64, component: u64, laid: &[Laid], fixi
                 let faces = piece.body.face_count();
                 piece = match solidcraft_kernel::boolean(&piece.body, &tool.body, solidcraft_kernel::BoolOp::Cut) {
                     Ok(Some(cut)) if cut.face_count() > faces => Traced::step(cut, &[&piece, &tool]),
+                    Ok(_) if bolt => {
+                        empty = empty.saturating_add(1);
+                        piece
+                    }
                     Ok(_) => return Err(invalid(format!("a hole misses the wall of `{name}`: check where the member lies under the plate"))),
+                    Err(e) if kept_whole(&e) => {
+                        uncut = uncut.saturating_add(1);
+                        piece
+                    }
                     Err(e) => return Err(member_cut_error(&what, e)),
                 };
+            }
+            for (n, why) in [(empty, "found no wall to drill"), (uncut, "couldn't be drilled")] {
+                if n > 0 {
+                    let s = if n == 1 { "" } else { "s" };
+                    let note = format!("{n} hole{s} {why} in `{name}`: check where the member lies under the plate");
+                    crate::eval::append_warning(warning, note);
+                }
             }
             if let Some(slot) = st.bodies.get_mut(at) {
                 let line = slot.frame_member_line.clone();
