@@ -1219,7 +1219,9 @@ pub(crate) fn evaluate(
             // outline crossed where the kernel names one (of `cut`: the body's own face for a
             // whole body, traced back to it for a cut piece), and with none where it doesn't.
             let crossed = match &e {
-                kernel::KernelError::Wrapper { error, .. } if error.offset == Some(kernel::OffsetCause::LoopsCross) => Some(error.face),
+                kernel::KernelError::Wrapper { error, .. } if error.offset == Some(kernel::OffsetCause::LoopsCross) => {
+                    Some(error.face.and_then(|f| usize::try_from(f).ok()))
+                }
                 _ => None,
             };
             let crossed = crossed.filter(|_| method == PartingMethod::Enlarge);
