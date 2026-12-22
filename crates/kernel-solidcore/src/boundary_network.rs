@@ -437,7 +437,7 @@ pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body
         let zone = tolerance / 2.0;
         let mut inputs: Vec<(Option<[Vec3; 2]>, f64)> = Vec::new();
         for (c, ring) in boundary.into_iter().zip(rings) {
-            let scale = if ring { zone.max(default_tolerance(reach_of(&surface)) / 2.0) } else { zone };
+            let scale = if ring { zone.max(default_tolerance(surface.reach()) / 2.0) } else { zone };
             if let Some((ends, gap)) = input_gap(c, &made, scale, ring)? {
                 if placed.closed {
                     within_crossing(&c.label, gap)?;
@@ -565,7 +565,11 @@ fn input_curves(c: &BoundaryCurve) -> Result<Option<Vec<(solidcore_record::brep:
 /// side) when the distance is not enclosed; the ends are `None` for a `ring` (an end ring of a
 /// tube, as the kernel placed it, whose ends are one vertex). A hundredth of `zone` is the scale
 /// below which a tighter bound changes nothing: the edges' own zone tolerance for a side with two
-/// ends, and for a ring the one an open face of the tube's size has ([`reach_of`]).
+/// ends, and for a ring the one an open face of the tube's size has ([`NurbsSurface::reach`]: a
+/// tube's four corners all lie on its seam, and so say how long it is, not how wide). Held to the
+/// seam's length alone, a ring 48 times wider in radius than the tube is long (or past a radius of
+/// 480 for one shorter than 10) needed more pieces than the kernel's bound takes, and came back
+/// with the bound of the pieces it stopped at, 2.3e-4 of the radius (#35147 review).
 fn input_gap(c: &BoundaryCurve, made: &Body, zone: f64, ring: bool) -> Result<Option<(Option<[Vec3; 2]>, f64)>> {
     let Some(curves) = input_curves(c)? else {
         return Ok(None);
@@ -773,19 +777,6 @@ fn default_tolerance(size: f64) -> f64 {
     (size * 1e-6).max(1e-5)
 }
 
-/// How far the control points of `s` reach from its first one: the size of a tube, whose four
-/// corners all lie on its seam and so say how long it is, not how wide. The proof of a ring stops
-/// at a hundredth of the zone tolerance of this size, as an open side's does of its own. Held to
-/// the seam's length alone, a ring 48 times wider in radius than the tube is long (or past a
-/// radius of 480 for one shorter than 10) needed more pieces than the kernel's bound takes, and
-/// came back with the bound of the pieces it stopped at, 2.3e-4 of the radius (#35147 review).
-fn reach_of(s: &NurbsSurface) -> f64 {
-    let [nu, nv] = s.count();
-    let at = |i: usize, j: usize| s.point(i, j).project();
-    let Some(first) = at(0, 0) else { return 0.0 };
-    (0..nu).flat_map(|i| (0..nv).map(move |j| (i, j))).filter_map(|(i, j)| at(i, j)).map(|p| p.dist(first)).fold(0.0, f64::max)
-}
-
 /// The face of a network surface: its four sides from the surface's boundary rows, each split
 /// at the `corners` that lie on it (inner vertices of edge chains), the pieces edges on the side's
 /// own curve over parts of its interval. A side collapsed to a point (a three-sided patch) is left
@@ -902,7 +893,7 @@ fn face_of(s: &NurbsSurface, corners: &[Vec3], inputs: &[(Option<[Vec3; 2]>, f64
         let tolerance = side_tolerance.get(k).copied().unwrap_or(base);
         let (curve, [t0, t1]) = spline_curve(&ctrl, knots)?;
         let eval = ExactCurve::read(&curve).map_err(|e| fail(&e.to_string()))?;
-        let cuts = cuts_on(&eval, [t0, t1], corners, SIDE_CUT_MARGIN, false);
+        let cuts = cuts_on(&eval, [t0, t1], corners, SIDE_CUT_MARGIN, ring(k));
         let mut breaks = vec![t0];
         breaks.extend(cuts.iter().map(|(t, _)| *t));
         breaks.push(t1);
@@ -946,7 +937,8 @@ fn face_of(s: &NurbsSurface, corners: &[Vec3], inputs: &[(Option<[Vec3; 2]>, f64
 /// it: the search then runs from both, since the one on the far side of the ring's start from the
 /// corner only finds that start (#35147 review: no cut was found at the seam of a tube whose
 /// second ring starts a hair from it, for about half the distances tried, and the ring was proved
-/// as one piece across the seam).
+/// as one piece across the seam; and a tube whose seam is within 0.7° of a pipe rim's vertex was
+/// not split at that vertex, and shared no edge with the pipe).
 fn cuts_on(c: &ExactCurve, [t0, t1]: [f64; 2], corners: &[Vec3], margin: f64, ring: bool) -> Vec<(f64, Vec3)> {
     const SAMPLES: usize = 256;
     let margin = (t1 - t0) * margin;
@@ -1957,6 +1949,53 @@ mod tests {
         assert!(area <= want + 1e-3 && want - area <= 0.063 + 1e-3, "area {area}");
     }
 
+    /// A tube on a pipe's rim, as above, with its one line across `d` degrees round from the
+    /// rim's vertex, either way (#35147 review), and the rim's vertex at 0° and at 37°. The tube's
+    /// seam is the line, so the rim's vertex lies on the tube's bottom ring `d` from the ring's
+    /// ends, nearer them than any of the samples between ([`cuts_on`]: 256 a turn, 1.4° apart).
+    /// The ring is split there all the same: a bottom ring in two, a top ring and a seam, four
+    /// edges on three vertices, one of them the rim's own point. (From 0.7° down the search began
+    /// at the wrong end of the ring for one side or both: three edges on two vertices, and the
+    /// join was refused as sharing no edge.)
+    ///
+    /// Sewn, the rim is in two pieces both sheets share, six edges as above, open only at the
+    /// pipe's bottom and the tube's top, and the kernel's check passes it. Where the line is
+    /// nearer the vertex than the join tells points apart (`10 d < 0.01`, `d` in radians: 0.057°)
+    /// the two are one vertex and the rim one edge: five edges.
+    #[test]
+    fn a_tube_whose_seam_is_a_hair_from_a_rims_vertex_joins_the_pipe() {
+        use std::f64::consts::PI;
+        for start in [0.0, 37.0] {
+            for d in [0.001, 0.01, 0.07, 0.18, 0.5, 0.7, 2.0].into_iter().flat_map(|d| [d, -d]) {
+                let case = format!("rim from {start}°, line {d}° on");
+                let at = |deg: f64, z: f64| Vec3::new(10.0 * deg.to_radians().det_cos(), 10.0 * deg.to_radians().det_sin(), z);
+                let circle = |start: f64| Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 10.0, start: start.to_radians(), sweep: 2.0 * PI };
+                let pipe = crate::extrude_sheet(&Plane::XY, &[vec![circle(start)]], -10.0, 0.0).unwrap();
+                let rim = BoundaryCurve {
+                    label: "rim".into(),
+                    source: CurveSource::Edges { body: &pipe, at: vec![at(start + 180.0, 0.0)] },
+                    continuity: Continuity::G0,
+                    strength: 1.0,
+                };
+                let across = line3("across", at(start + d, 0.0), at(start + d, 20.0));
+                let tube = boundary_surface(&[rim, sketch("top", Plane::XY.offset(20.0), vec![circle(0.0)])], &[across])
+                    .unwrap_or_else(|e| panic!("{case}: {e}"));
+                assert_eq!((tube.edge_count(), tube.record().vertices.len()), (4, 3), "{case}: a bottom ring in two, a top ring, a seam");
+                for want in [at(start, 0.0), at(start + d, 0.0), at(start + d, 20.0)] {
+                    let near = |v: &solidcore_record::brep::Vertex| Vec3::new(v.point[0], v.point[1], v.point[2]).dist(want);
+                    let nearest = tube.record().vertices.iter().map(near).fold(f64::INFINITY, f64::min);
+                    assert!(nearest <= 2.0 * FIT_TOLERANCE, "{case}: no vertex at {want:?}, the nearest {nearest} away");
+                }
+                let joined = boundary_join(&pipe, &tube).unwrap_or_else(|e| panic!("{case}: {e}"));
+                let check = joined.smlib().unwrap().check(solidcraft_smlib::CheckLevel::All).unwrap();
+                assert!(check.is_valid(), "{case}: {check}");
+                assert_eq!(joined.face_count(), 2, "{case}");
+                assert_eq!(joined.edge_count(), if d.abs() < 0.05 { 5 } else { 6 }, "{case}: the rim shared");
+                assert_eq!(joined.open_edge_count().unwrap(), 2, "{case}: open at the pipe's bottom and the tube's top");
+            }
+        }
+    }
+
     /// Rings given out of order: circles of radius 10 at z = 0, 20 and 10, with the issue's four
     /// lines from z = 0 to 20. The kernel orders the rings along the lines, so the tube's end
     /// rings are the first and second given, and each is proved as a side: the face is the
@@ -2118,7 +2157,7 @@ mod tests {
 
     /// #35147 review: short tubes of large rings. The proof of a ring stopped at a scale read from
     /// the seam's length alone, and ran out of pieces on a ring much wider than that
-    /// ([`reach_of`]): refused from a radius of about 950 for rings 20 apart. With no lines
+    /// ([`NurbsSurface::reach`]): refused from a radius of about 950 for rings 20 apart. With no lines
     /// across, the two circles' quarter points were also two breaks each, closer than a surface
     /// tells knots apart: refused as not enclosed at 1000 and as no valid spline ("knot
     /// multiplicity") at 2000.
