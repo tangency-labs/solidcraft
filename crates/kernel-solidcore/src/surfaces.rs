@@ -4541,7 +4541,8 @@ mod tests {
         let stopped = imp::not_joined(solidcraft_smlib::Error::Cancelled("offset"), None, &one, &[0, 1]);
         assert!(matches!(stopped, Err(KernelError::Stopped(_))));
         let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
-        assert!(matches!(apart_after(KernelError::Stopped("stopped".into()), &body, &[0], 1.0, 0.01), Err(KernelError::Stopped(_))));
+        let apart = apart_after(KernelError::Stopped("stopped".into()), &body, &[0], 1.0, 0.01, OffsetRecord::Net);
+        assert!(matches!(apart, Err(KernelError::Stopped(_))));
     }
 
     /// kernel-api's morph options are a copy of solidcore's: the default the app builds (every
