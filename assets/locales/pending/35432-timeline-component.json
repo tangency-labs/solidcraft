@@ -1,0 +1,26 @@
+{
+  "en": {
+    "timeline.feature_component": "Component: {component}"
+  },
+  "ar": {
+    "timeline.feature_component": "المكوّن: {component}"
+  },
+  "de": {
+    "timeline.feature_component": "Komponente: {component}"
+  },
+  "he": {
+    "timeline.feature_component": "רכיב: {component}"
+  },
+  "ja": {
+    "timeline.feature_component": "コンポーネント: {component}"
+  },
+  "ko": {
+    "timeline.feature_component": "구성 요소: {component}"
+  },
+  "vi": {
+    "timeline.feature_component": "Cụm chi tiết: {component}"
+  },
+  "zh": {
+    "timeline.feature_component": "组件：{component}"
+  }
+}

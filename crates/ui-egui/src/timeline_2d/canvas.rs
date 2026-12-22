@@ -637,6 +637,13 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                             let err = res.and_then(|r| r.error.as_deref());
                             let warn = res.and_then(|r| r.warning.as_deref());
                             let mut tip = crate::timeline::status_tip(&f.name, f.kind.type_name(), err, warn).plain();
+                            // The feature's own component: its chip also shows in the row of each one it changes.
+                            if resp.hovered()
+                                && let Some(line) = crate::timeline::component_line(app, fid)
+                            {
+                                tip.push('\n');
+                                tip.push_str(&line);
+                            }
                             if is_suppressed {
                                 tip.push_str("\nSuppressed (excluded from 3D solid geometry rebuild)");
                             }
@@ -686,6 +693,10 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                                 accent,
                                 &t,
                             );
+                            if let Some(colour) = crate::timeline::component_colour(app, f.component) {
+                                let faded = !is_active || is_suppressed;
+                                crate::ui_kit::history_colour_bar(&grid_painter, chip_rect, crate::ui_kit::HistoryStyle::Bottom, colour, faded);
+                            }
                         }
 
                         // A right-click outside the selection selects that chip first, in the same

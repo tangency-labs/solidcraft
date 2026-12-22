@@ -2852,6 +2852,64 @@ fn component_rows_carry_the_identification_colour() {
     assert!(rows.iter().any(|(label, ..)| label.contains("Block")), "the component's row is drawn: {rows:?}");
 }
 
+/// #35432: while Component Colors is on, each feature in the bottom, the left and the 2D History
+/// has a thin bar in the colour its component's Browser row has; with it off there is none, also
+/// for a component given a colour of its own.
+#[test]
+fn history_features_carry_their_components_browser_colour() {
+    /// Whether a thin bar in `colour` is painted inside `chip`.
+    fn barred(h: &Harness, chip: egui::Rect, colour: Color32) -> bool {
+        let mut found = false;
+        for clipped in &h.shapes {
+            crate::test_support::each_shape(&clipped.shape, &mut |shape| {
+                if let egui::Shape::Rect(r) = shape {
+                    found |= r.fill == colour && r.rect.width().min(r.rect.height()) < 3.5 && chip.contains_rect(r.rect);
+                }
+            });
+        }
+        found
+    }
+    for (dock, tall) in [("bottom", false), ("left", false), ("bottom", true)] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1400, "height": 900}));
+        for (name, x) in [("Rail", 0), ("Arm", 20)] {
+            h.app.run("component.activate", json!({"component": "root"})).unwrap();
+            h.app.run("component.create", json!({"name": name})).unwrap();
+            h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [x, 0, 0], "name": format!("{name}Box")})).unwrap();
+        }
+        h.app.run("component.activate", json!({"component": "root"})).unwrap();
+        h.app.run("select.clear", json!({})).unwrap();
+        h.app.run("view.history_layout", json!({"dock": dock})).unwrap();
+        h.app.preferences.timeline_2d = tall;
+        h.settle();
+        let component = |h: &Harness, name: &str| h.app.session.doc.components.iter().find(|c| c.name == name).unwrap().id;
+        let (rail, arm) = (component(&h, "Rail"), component(&h, "Arm"));
+        let chip = |name: &str| match (dock, tall) {
+            ("left", _) => rect_of(&format!("history:feature:{name}")).unwrap(),
+            (_, true) => egui::Rect::from_center_size(handle_at(&format!("timeline_2d:{name}")).unwrap(), egui::vec2(38.0, 32.0)),
+            _ => egui::Rect::from_center_size(handle_at(&format!("timeline:{name}")).unwrap(), egui::vec2(28.0, 28.0)),
+        };
+
+        h.app.run("component.set_color", json!({"component": arm, "color": [12, 34, 56]})).unwrap();
+        h.frames(3);
+        assert!(!barred(&h, chip("ArmBox"), Color32::from_rgb(12, 34, 56)), "{dock}, 2D {tall}: no bar while Component Colors is off");
+
+        h.app.run("inspect.colored_components", json!({"enabled": true})).unwrap();
+        h.frames(3);
+        let rail_colour = component_colour_bar(&h.app, rail).expect("Rail's Browser row has a colour");
+        let arm_colour = component_colour_bar(&h.app, arm).expect("Arm's Browser row has a colour");
+        assert_ne!(rail_colour, arm_colour);
+        assert!(barred(&h, chip("RailBox"), rail_colour), "{dock}, 2D {tall}: RailBox has Rail's colour");
+        assert!(barred(&h, chip("ArmBox"), arm_colour), "{dock}, 2D {tall}: ArmBox has Arm's colour");
+        assert!(!barred(&h, chip("RailBox"), arm_colour), "{dock}, 2D {tall}: and not another component's");
+
+        h.app.run("inspect.colored_components", json!({"enabled": false})).unwrap();
+        h.frames(3);
+        assert!(!barred(&h, chip("RailBox"), rail_colour), "{dock}, 2D {tall}: the bar goes with Component Colors");
+    }
+}
+
 /// A component's body placed twice appears as two Browser rows.
 #[test]
 fn the_browser_lists_one_body_per_placement() {
