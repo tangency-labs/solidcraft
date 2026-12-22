@@ -1749,7 +1749,7 @@ fn span_proved_off(
         lift(end.uv_pd[1]) * delta_t,
     ];
     Ok(matches!(
-        sphere_span::sphere_span_image(surface, uv, [p0, d0, p1, d1], approx_tol_3d),
+        sphere_span::sphere_span_image_kept(k, surface, uv, [p0, d0, p1, d1], approx_tol_3d),
         sphere_span::SpanImage::NotCertified(sphere_span::Refusal::Off)
     ))
 }
