@@ -9178,7 +9178,7 @@ pub(crate) struct ModeDrafts {
     /// Coil: the height of the measure not shown (centre line or overall).
     coil_height_other: Option<String>,
     pub(crate) surface_directions: [Option<usize>; 2],
-    fillet_stations: Vec<crate::tool_form::draft_id::DraftId>,
+    fillet_stations: Vec<dense::FilletStation>,
 }
 
 impl ModeDrafts {
@@ -9552,25 +9552,6 @@ pub(crate) fn spline_radii(extra: &mut serde_json::Map<String, Value>, radius: &
     }
     extra.insert("knots".into(), json!([0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0]));
     vec![radius.to_string(); 4]
-}
-
-/// A variable fillet's middle radii as (position, radius expression).
-fn mid_points(extra: &serde_json::Map<String, Value>) -> Vec<(f64, String)> {
-    extra
-        .get("mid")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|m| {
-            let t = m.get(0)?.as_f64()?;
-            let r = match m.get(1)? {
-                Value::String(x) => x.clone(),
-                Value::Number(n) => n.to_string(),
-                _ => return None,
-            };
-            Some((t, r))
-        })
-        .collect()
 }
 
 pub(crate) const CHAMFER_TYPES: [&str; 3] = ["Equal Distance", "Two Distances", "Distance and Angle"];
@@ -11369,24 +11350,24 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 if lone_edges {
                     p["tangent_chain"] = json!(false);
                 }
+                // The command receives `mid` through the active fillet options below. A point
+                // selector awaiting a choice has no reference to send yet.
+                if style == Some("variable")
+                    && d.extra.get("mid").and_then(Value::as_array).is_some_and(|rows| {
+                        rows.iter().any(|row| row.get(0).and_then(|p| p.get("construct_point")).and_then(Value::as_str) == Some(""))
+                    })
+                {
+                    return Err(tr!("ui.fillet_select_point").to_owned());
+                }
                 if matches!(style, Some("variable" | "spline")) {
                     // The start radius goes at one end of the first edge (Swap Ends: the other).
                     let ends = sels(d, 0).iter().find_map(|x| match x {
-                        Sel::Edge { body, index, .. } => {
-                            st.body(body).and_then(|b| b.mesh().edges.get(*index).and_then(|e| Some((*e.first()?, *e.last()?))))
-                        }
+                        Sel::Edge { body, index, .. } => st.body(body)?.blend_ends(*index),
                         _ => None,
                     });
                     let swap = d.extra.get("swap_ends").and_then(Value::as_bool).unwrap_or(false);
-                    if let Some((a, b)) = ends {
+                    if let Some([a, b]) = ends {
                         p["start"] = pt(if swap { b } else { a });
-                    }
-                    let mids = mid_points(&d.extra);
-                    if style == Some("variable") && !mids.is_empty() {
-                        p["mid"] = json!(mids.iter().map(|(t, r)| json!([t, r])).collect::<Vec<_>>());
-                        if d.extra.get("smooth").and_then(Value::as_bool).unwrap_or(false) {
-                            p["smooth"] = json!(true);
-                        }
                     }
                 }
                 // A smooth patch's setback, typed once, goes to each of the dialog's corners; not
@@ -14739,7 +14720,16 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                             FilletStyle::Variable { radius2, mid, smooth, .. } => {
                                 d.extra.insert("type".into(), json!("variable"));
                                 d.extra.insert("radius2".into(), json!(radius2));
-                                d.extra.insert("mid".into(), json!(mid.iter().map(|(t, r)| json!([t, r])).collect::<Vec<_>>()));
+                                let stations = mid.iter().map(|station| {
+                                    use solidcraft_engine::doc::FilletPosition;
+                                    let position = match &station.0 {
+                                        FilletPosition::Fraction(t) => json!(t),
+                                        FilletPosition::Distance { distance } => json!({"distance": distance}),
+                                        FilletPosition::Point { construct_point } => json!({"construct_point": construct_point.0.to_string()}),
+                                    };
+                                    json!([position, station.1])
+                                });
+                                d.extra.insert("mid".into(), Value::Array(stations.collect()));
                                 d.extra.insert("smooth".into(), json!(smooth));
                             }
                             FilletStyle::Spline { knots, radii, .. } => {
@@ -14749,14 +14739,12 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                             }
                             FilletStyle::Constant | FilletStyle::Chord | FilletStyle::Curvature | FilletStyle::TwoDistance { .. } => {}
                         }
-                        // The start was the first edge's last point: ends swapped.
-                        let first_end = edges.first().and_then(|p| edge_pick(0, p.0)).and_then(|x| match x {
-                            Sel::Edge { body, index, .. } => crate::open_meshing::session_world(s)
-                                .body(&body)
-                                .and_then(|b| b.mesh().edges.get(index).and_then(|e| e.last().copied())),
+                        // The start is the nearer end even after the edge changes length.
+                        let ends = edges.first().and_then(|p| edge_pick(0, p.0)).and_then(|x| match x {
+                            Sel::Edge { body, index, .. } => crate::open_meshing::session_world(s).body(&body)?.blend_ends(index),
                             _ => None,
                         });
-                        let swapped = first_end.is_some_and(|e| e.dist(start.0) < 1e-6);
+                        let swapped = ends.is_some_and(|[a, b]| b.dist(start.0) < a.dist(start.0));
                         d.extra.insert("swap_ends".into(), json!(swapped));
                     }
                 }

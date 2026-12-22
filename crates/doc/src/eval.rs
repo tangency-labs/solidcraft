@@ -818,6 +818,12 @@ impl ModelBody {
         }
     }
 
+    /// The two possible starts of a variable fillet, in the same order used to
+    /// locate a distance or construction point when the feature rebuilds.
+    pub fn blend_ends(&self, edge: usize) -> Option<[Vec3; 2]> {
+        blend_ends(&self.body.edge_exact(edge)?)
+    }
+
     /// The display edges a Fillet or Chamfer with tangent propagation rounds from display edge
     /// `edge`: `edge` first, then each other edge of the body's exact tangent chain through it
     /// ([`kernel::tangent_chain_edges`], the walk the feature itself takes, which stops where a
@@ -1593,6 +1599,153 @@ fn tapered_note(tapers: &[Option<kernel::Taper>]) -> Option<String> {
     Some(format!("the radius tapers to the room on {n} of {} edges, down to {} mm", tapers.len(), show_mm(low)))
 }
 
+fn blend_ends(edge: &kernel::api::EdgeExact) -> Option<[Vec3; 2]> {
+    let [a, b] = edge.interval.map(|t| kernel::curves::curve_point(edge.parameters(), t));
+    Some([a?, b?])
+}
+
+/// A construction point follows its feature until the blend is evaluated. Copies
+/// then move the resolved point with the picked edge and the start end.
+#[derive(Clone, Copy)]
+enum MidPosition {
+    Fraction(f64),
+    Distance(f64),
+    Point(Vec3),
+}
+
+#[derive(Clone)]
+struct BlendInputs<'a> {
+    vals: &'a BTreeMap<String, Value>,
+    mid: Vec<(MidPosition, f64)>,
+}
+
+impl<'a> BlendInputs<'a> {
+    fn resolve(doc: &Document, vals: &'a BTreeMap<String, Value>, st: &ModelState, f: &Feature) -> Result<Self> {
+        use crate::construct::{GeoRef, ObjectAt, object_at_in};
+        use crate::{FilletMid, FilletPosition};
+        let mut inputs = Self { vals, mid: Vec::new() };
+        if let FeatureKind::Fillet { style: crate::FilletStyle::Variable { mid, .. }, .. } = &f.kind {
+            if mid.len() > 98 {
+                return Err(DocError::Invalid("a variable fillet takes at most 98 intermediate radii".into()));
+            }
+            for FilletMid(position, radius) in mid {
+                let at = match position {
+                    FilletPosition::Fraction(t) => MidPosition::Fraction(*t),
+                    FilletPosition::Distance { distance } => MidPosition::Distance(val(vals, distance, Kind::Length)?),
+                    FilletPosition::Point { construct_point } => {
+                        let reference = crate::ObjectRef(GeoRef::ConstructPoint { feature: *construct_point });
+                        let ObjectAt::Point(point) = object_at_in(doc, vals, st, f.component, &reference)? else {
+                            return Err(DocError::Invalid("choose a construction point for the intermediate radius".into()));
+                        };
+                        MidPosition::Point(point)
+                    }
+                };
+                inputs.mid.push((at, val(vals, radius, Kind::Length)?));
+            }
+        }
+        Ok(inputs)
+    }
+
+    fn moved(&self, m: &Mat) -> Self {
+        let mut copy = self.clone();
+        for (at, _) in &mut copy.mid {
+            if let MidPosition::Point(p) = at {
+                *p = crate::apply_point(m, *p);
+            }
+        }
+        copy
+    }
+
+    fn variable(&self, ends: [f64; 2], smooth: bool) -> Result<RadiusLaw<'_>> {
+        let mut points = vec![(0.0, ends[0]), (1.0, ends[1])];
+        for &(at, r) in &self.mid {
+            let MidPosition::Fraction(t) = at else {
+                return Ok(RadiusLaw::PerEdge { mid: &self.mid, ends, smooth });
+            };
+            points.push((t, r));
+        }
+        Ok(RadiusLaw::Shared(kernel::RadiusSpline::of_points(&points, smooth)?))
+    }
+}
+
+/// A law given by fractions or spline controls is shared. A physical distance
+/// or point needs each edge as it stands when the blend reaches it.
+enum RadiusLaw<'a> {
+    Shared(kernel::RadiusSpline),
+    PerEdge { mid: &'a [(MidPosition, f64)], ends: [f64; 2], smooth: bool },
+}
+
+impl RadiusLaw<'_> {
+    fn on_edge(&self, body: &Body, pick: Vec3, start: Vec3, along_chain: bool) -> Result<std::borrow::Cow<'_, kernel::RadiusSpline>> {
+        use kernel::curves::{arc_length, closest_point, point_at_arc_length};
+        let (mid, ends, smooth) = match self {
+            Self::Shared(law) => return Ok(std::borrow::Cow::Borrowed(law)),
+            Self::PerEdge { mid, ends, smooth } => (*mid, *ends, *smooth),
+        };
+        if along_chain {
+            return Err(DocError::Invalid(
+                "a distance or construction point needs one edge at a time: turn off Tangent Chain or use fractions".into(),
+            ));
+        }
+        let missing = || DocError::Invalid("cannot measure the picked edge for an intermediate radius".into());
+        let indices = kernel::blend_edges(body, &[pick])?;
+        let &[edge] = indices.as_slice() else { return Err(missing()) };
+        let exact = body.edge_exact(edge).ok_or_else(missing)?;
+        let curve = exact.parameters();
+        let straight = matches!(curve, kernel::api::record::brep::Curve::Line { .. });
+        let [lo, hi] = exact.interval;
+        let length = arc_length(curve, Some(exact.interval)).map_err(|_| missing())?;
+        if !(length.is_finite() && length > 0.0 && hi > lo) {
+            return Err(missing());
+        }
+        let [a, b] = blend_ends(&exact).ok_or_else(missing)?;
+        let reverse = cad_geom::vec_geom::nearest_point([(false, a), (true, b)], start).ok_or_else(missing)?;
+        let mut points = vec![(0.0, ends[0]), (1.0, ends[1])];
+        for &(at, radius) in mid {
+            let distance = match at {
+                MidPosition::Fraction(t) => t * length,
+                MidPosition::Distance(d) => d,
+                MidPosition::Point(p) => {
+                    let foot = kernel::edge_closest_point(body, edge, p)?.ok_or_else(missing)?;
+                    if foot.dist(a).min(foot.dist(b)) <= solidcraft_geom::LINEAR_TOL {
+                        return Err(DocError::Invalid("the construction point must project between the ends of the edge".into()));
+                    }
+                    if straight {
+                        foot.dist(if reverse { b } else { a })
+                    } else {
+                        let t = closest_point(curve, foot.into(), solidcraft_geom::LINEAR_TOL)
+                            .map_err(|_| missing())?
+                            .filter(|q| q.distance <= solidcraft_geom::LINEAR_TOL && lo < q.parameter && q.parameter < hi)
+                            .ok_or_else(missing)?
+                            .parameter;
+                        arc_length(curve, Some(if reverse { [t, hi] } else { [lo, t] })).map_err(|_| missing())?
+                    }
+                }
+            };
+            if !(distance > 0.0 && distance < length) {
+                return Err(DocError::Invalid(format!(
+                    "place each intermediate radius strictly between 0 and {} mm from the start",
+                    show_mm(length)
+                )));
+            }
+            // Smooth laws run by arc length. A law with slope breaks keeps the
+            // kernel curve's parameter, which need not be uniform even on a circle.
+            let fraction = if smooth || straight {
+                distance / length
+            } else {
+                let t = point_at_arc_length(curve, Some(exact.interval), reverse, distance).map_err(|_| missing())?.parameter;
+                if reverse { (hi - t) / (hi - lo) } else { (t - lo) / (hi - lo) }
+            };
+            points.push((fraction, radius));
+        }
+        points.sort_by(|a, b| a.0.total_cmp(&b.0));
+        if points.array_windows().any(|[a, b]| b.0 - a.0 < 1e-9) {
+            return Err(DocError::Invalid("place each radius at a different position along the edge".into()));
+        }
+        Ok(std::borrow::Cow::Owned(kernel::RadiusSpline::of_points(&points, smooth)?))
+    }
+}
+
 /// A round of `edges` with the radius `law` from the end nearest `start`, one blend at a time,
 /// each blend's lineage over the one before: the result and the lineage of what the last blend
 /// started from. With `tangent_chain`, each picked edge's open tangent chain takes the law
@@ -1607,7 +1760,7 @@ fn law_by_law(
     input: Traced,
     edges: &[Vec3],
     start: Vec3,
-    law: &kernel::RadiusSpline,
+    law: &RadiusLaw<'_>,
     tangent_chain: bool,
     warning: &mut Option<String>,
 ) -> Result<(kernel::Body, Traced)> {
@@ -1629,8 +1782,9 @@ fn law_by_law(
         if picked.iter().any(|e| taken.contains(e)) {
             continue;
         }
+        let law = law.on_edge(&b.body, p, start, along)?;
         let chained =
-            if along { Some(kernel::fillet_variable_spline_chain(&b.body, &kernel::tangent_chain(&b.body, &[p])?, start, law)) } else { None };
+            if along { Some(kernel::fillet_variable_spline_chain(&b.body, &kernel::tangent_chain(&b.body, &[p])?, start, &law)) } else { None };
         let made = match chained {
             Some(Ok(made)) => {
                 taken.extend(chain);
@@ -1638,7 +1792,7 @@ fn law_by_law(
             }
             Some(Err(e @ kernel::KernelError::Internal(_))) => return Err(e.into()),
             Some(Err(e)) => {
-                let made = kernel::fillet_variable_spline(&b.body, p, start, law)?;
+                let made = kernel::fillet_variable_spline(&b.body, p, start, &law)?;
                 append_warning(
                     warning,
                     format!(
@@ -1648,7 +1802,7 @@ fn law_by_law(
                 );
                 made
             }
-            None => kernel::fillet_variable_spline(&b.body, p, start, law)?,
+            None => kernel::fillet_variable_spline(&b.body, p, start, &law)?,
         };
         taken.extend(picked);
         let next = Traced::step(made, &[&b]);
@@ -18891,7 +19045,7 @@ fn left_sharp_note(blended: &Body, beyond: &kernel::Result<Vec<Vec<Vec3>>>, pick
 /// Body `mb` with blend `f` applied at `edges` (radius or distance `r`), the radii a fitted fillet
 /// used (when it reduced any) and the edges it tapered.
 fn blend_body(
-    vals: &BTreeMap<String, Value>,
+    inputs: &BlendInputs<'_>,
     f: &Feature,
     mb: &ModelBody,
     edges: &[Vec3],
@@ -18905,7 +19059,7 @@ fn blend_body(
         let nb = kernel::fillet_each(&mb.body, edges, each, turn.kernel())?;
         return Ok((Traced::step(nb.with_preserved_planar_sources(&mb.body)?, &[&mb.traced()]), None, Vec::new()));
     }
-    let (nb, from, used, tapered) = blend_raw(vals, f, mb, edges, r, warning)?;
+    let (nb, from, used, tapered) = blend_raw(inputs, f, mb, edges, r, warning)?;
     // Keeping the input's planar certificates may join faces; their history stays over the same
     // operand.
     Ok((Traced::step(nb.with_preserved_planar_sources(&mb.body)?, &[&from]), used, tapered))
@@ -18916,13 +19070,14 @@ fn blend_body(
 /// fitted fillet used and the edges it tapered. Every type, fit, corner and setback of `f` is
 /// built here, so a pattern's or a mirror's copy of a blend is the same blend (#16912).
 fn blend_raw(
-    vals: &BTreeMap<String, Value>,
+    inputs: &BlendInputs<'_>,
     f: &Feature,
     mb: &ModelBody,
     edges: &[Vec3],
     r: f64,
     warning: &mut Option<String>,
 ) -> Result<(kernel::Body, Traced, Option<Vec<f64>>, Tapered)> {
+    let vals = inputs.vals;
     // A Chamfer's corner type, held here as well as around the whole feature: a body blended on a
     // worker thread (one feature over several bodies) and a pattern's or a mirror's copy (built
     // after the feature's own scope has ended) close their corners as the feature says.
@@ -18962,13 +19117,8 @@ fn blend_raw(
             }
         }
         FeatureKind::Fillet { style: crate::FilletStyle::Chord, .. } => (kernel::fillet_chord(&mb.body, edges, r)?, input),
-        FeatureKind::Fillet { style: crate::FilletStyle::Variable { radius2, start, mid, smooth }, tangent_chain, .. } => {
-            let r2 = val(vals, radius2, Kind::Length)?;
-            let mut pts = vec![(0.0, r), (1.0, r2)];
-            for (t, e) in mid {
-                pts.push((*t, val(vals, e, Kind::Length)?));
-            }
-            let law = kernel::RadiusSpline::of_points(&pts, *smooth)?;
+        FeatureKind::Fillet { style: crate::FilletStyle::Variable { radius2, start, smooth, .. }, tangent_chain, .. } => {
+            let law = inputs.variable([r, val(vals, radius2, Kind::Length)?], *smooth)?;
             law_by_law(input, edges, start.0, &law, *tangent_chain, warning)?
         }
         FeatureKind::Fillet { style: crate::FilletStyle::Spline { start, knots, radii }, tangent_chain, .. } => {
@@ -18976,7 +19126,7 @@ fn blend_raw(
             for e in radii {
                 values.push(val(vals, e, Kind::Length)?);
             }
-            let law = crate::FilletStyle::spline(knots, values);
+            let law = RadiusLaw::Shared(crate::FilletStyle::spline(knots, values));
             law_by_law(input, edges, start.0, &law, *tangent_chain, warning)?
         }
         FeatureKind::Fillet { fit: crate::FilletFit::Taper, .. } => {
@@ -31078,6 +31228,7 @@ fn replay_planned(
                 }
                 _ => None,
             };
+            let blend = BlendInputs::resolve(doc, vals, st, src)?;
             // The edges the feature blended in this evaluation (found by name), falling back to
             // its picked points.
             let found = st.blend_edges.get(&src.id).cloned().unwrap_or_else(|| crate::plain(edges));
@@ -31116,7 +31267,7 @@ fn replay_planned(
                     // taper nothing, as one copy alone does not either.
                     (_, None) if each_r.is_none() && copy_blend_is_the_source(src) => {
                         fillet_copies_together(st, &picks, &found, mats, body.as_deref(), |mb, pts| {
-                            let (nb, from, used, tapered) = blend_raw(vals, src, mb, pts, r, &mut None)?;
+                            let (nb, from, used, tapered) = blend_raw(&blend, src, mb, pts, r, &mut None)?;
                             Ok((used.is_none() && tapered.is_empty()).then(|| from.then(nb)))
                         })
                         .map_err(|e| copied_edge_missing(e, src, f))?
@@ -31204,8 +31355,8 @@ fn replay_planned(
                         // setbacks, at the copied edges (#16912): a curvature or spline fillet's
                         // copy was a constant-radius round. Its notes are the original's.
                         _ => {
-                            let (nb, from, _, _) =
-                                blend_raw(vals, &moved_blend(src, m), &mb, &moved, r, &mut None).map_err(|e| copied_edge_missing(e, src, f))?;
+                            let (nb, from, _, _) = blend_raw(&blend.moved(m), &moved_blend(src, m), &mb, &moved, r, &mut None)
+                                .map_err(|e| copied_edge_missing(e, src, f))?;
                             // A copy blends edges the pattern's own copies made: named after the
                             // body so far.
                             from.then(nb)
@@ -36512,6 +36663,7 @@ fn eval_feature_kind(
                 let verb = if suppressed_makers.len() == 1 { "is" } else { "are" };
                 notes.push(format!("{suppressed_count} edge reference(s) skipped: {list} {verb} suppressed"));
             }
+            let blend = BlendInputs::resolve(doc, vals, st, f)?;
             let active_groups = without_smooth(st, picks, &mut notes)?;
             struct BlendGroupOut {
                 ti: usize,
@@ -36544,7 +36696,7 @@ fn eval_feature_kind(
                 let each: Option<Vec<f64>> =
                     each_r.as_ref().map(|_| edges.iter().map(|e| radius_of.get(&key(ti, e)).map_or(r, |(_, x)| *x)).collect());
                 let started = now();
-                let (nb, used, tapered) = blend_body(vals, f, mb, &edges, r, each.as_deref(), &mut note).map_err(|e| {
+                let (nb, used, tapered) = blend_body(&blend, f, mb, &edges, r, each.as_deref(), &mut note).map_err(|e| {
                     let e = with_failing_edge_hint(e, vals, f, &mb.body, picked_edges, chain, r, each.is_some(), started.elapsed());
                     let here: Vec<(Vec3, Vec3)> = resolved_picks.iter().filter(|(t, ..)| *t == ti).map(|&(_, p, q)| (p, q)).collect();
                     let e = with_moved_picks_hint(e, &here);
@@ -39830,6 +39982,51 @@ mod chain_tests {
         assert_eq!(note, format!("could not check whether the picked edge runs on smoothly into edges this fillet left sharp ({e})"));
         // A check that ran and found nothing beyond the picks still says nothing.
         assert_eq!(left_sharp_note(&mesh, &Ok(Vec::new()), 1, &fillet(Vec3::new(0.5, 0.0, 0.0), "0.1", false), false), None);
+    }
+
+    #[test]
+    fn variable_fillet_measures_each_edge_again_from_the_selected_end() {
+        // A 5 mm distance stays 5 mm on resize. The point projects to x=8
+        // from either direction. A fraction moves with the end of the edge.
+        let mid = [(MidPosition::Fraction(0.6), 2.0), (MidPosition::Distance(5.0), 3.0), (MidPosition::Point(Vec3::new(8.0, -3.0, 10.0)), 4.0)];
+        let law = RadiusLaw::PerEdge { mid: &mid, ends: [1.0, 1.0], smooth: false };
+        let start = Vec3::new(0.0, 0.0, 10.0);
+        let pick = Vec3::new(10.0, 0.0, 10.0);
+        for length in [20.0, 40.0] {
+            let body = kernel::box_solid(Vec3::ZERO, Vec3::new(length, 10.0, 10.0)).unwrap();
+            let forward = law.on_edge(&body, pick, start, false).unwrap();
+            assert_eq!(forward.knots, [0.0, 0.0, 5.0 / length, 8.0 / length, 0.6, 1.0, 1.0]);
+            assert_eq!(forward.radii, [1.0, 3.0, 4.0, 2.0, 1.0]);
+            let reversed = law.on_edge(&body, pick, Vec3::new(length, 0.0, 10.0), false);
+            if length == 20.0 {
+                // Both the point and the fraction now specify x=8.
+                assert!(reversed.is_err());
+            } else {
+                let reversed = reversed.unwrap();
+                assert_eq!(reversed.knots, [0.0, 0.0, 0.125, 0.6, 0.8, 1.0, 1.0]);
+                assert_eq!(reversed.radii, [1.0, 3.0, 2.0, 4.0, 1.0]);
+            }
+        }
+    }
+
+    #[test]
+    fn variable_fillet_distance_on_a_circle_uses_the_arc() {
+        // One sixth of a turn subtends a chord of one radius. A rational
+        // circle's parameter does not in general advance at constant speed.
+        let body = kernel::cylinder(Vec3::ZERO, Vec3::Z, 12.0, 10.0).unwrap();
+        let pick = Vec3::new(0.0, 12.0, 10.0);
+        let index = kernel::blend_edges(&body, &[pick]).unwrap()[0];
+        let exact = body.edge_exact(index).unwrap();
+        let [lo, hi] = exact.interval;
+        let start = kernel::curves::curve_point(exact.parameters(), lo).unwrap();
+        let mid = [(MidPosition::Distance(4.0 * std::f64::consts::PI), 2.0)];
+        let law = RadiusLaw::PerEdge { mid: &mid, ends: [1.0, 1.0], smooth: false };
+        let t = law.on_edge(&body, pick, start, false).unwrap().knots[2];
+        let point = kernel::curves::curve_point(exact.parameters(), lo + t * (hi - lo)).unwrap();
+        assert!((point.dist(start) - 12.0).abs() < 1e-6);
+        let law = RadiusLaw::PerEdge { mid: &mid, ends: [1.0, 1.0], smooth: true };
+        let t = law.on_edge(&body, pick, start, false).unwrap().knots[4];
+        assert!((t - 1.0 / 6.0).abs() < 1e-9);
     }
 
     fn fillet(at: Vec3, radius: &str, tangent_chain: bool) -> FeatureKind {

@@ -7918,6 +7918,74 @@ fn chord_and_variable_fillets() {
     );
 }
 
+/// A point or distance 5 mm along a 20 mm edge means the same as a quarter of the edge.
+/// After a save and a move to 10 mm, the balls' union is the symmetric cut above.
+#[test]
+fn variable_fillet_follows_a_distance_or_a_construction_point_after_reopening() {
+    let round = |position: Value| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "body_name": "B"}));
+        run(&mut s, "parameters.add", json!({"name": "station", "expression": "5 mm"}));
+        run(&mut s, "construct.point.vertex", json!({"point": {"point": [10, 5, 30]}, "name": "Mark"}));
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges": [[10, 10, 30]], "type": "variable", "radius": 2, "radius2": 2, "start": [10, 0, 30], "mid": [[position, 4]]}),
+        );
+        Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap())
+    };
+    let at_quarter = 6000.0 - volume(&mut round(json!(0.25)));
+    let mut by_distance = round(json!({"distance": "station"}));
+    let mut by_point = round(json!({"construct_point": "Mark"}));
+    for s in [&mut by_distance, &mut by_point] {
+        let cut = 6000.0 - volume(s);
+        assert!(rel(cut, at_quarter) < 1e-8, "{cut} vs {at_quarter}");
+        // Volume alone cannot tell which end is the start. At (9,y,29) the squared distance
+        // to the ball centre at u minus its squared radius is (y-u)² + (r(u)-2)² - 2.
+        // At y=5 its minimum is 4/(1+0.4²)-2 > 0. At y=u=15 the radius is 8/3, giving -14/9.
+        let state = s.model.state();
+        let body = &state.body("B").unwrap().body;
+        assert_eq!(body.classify_point([9.0, 5.0, 29.0].into()).unwrap(), solidcraft_kernel::PointClass::Outside);
+        assert_eq!(body.classify_point([9.0, 15.0, 29.0].into()).unwrap(), solidcraft_kernel::PointClass::Inside);
+    }
+    run(&mut by_distance, "parameters.change", json!({"name": "station", "expression": "1 cm"}));
+    run(
+        &mut by_point,
+        "timeline.redefine",
+        json!({"feature": "Mark", "command": "construct.point.vertex", "params": {"point": {"point": [10, 10, 30]}}}),
+    );
+    for s in [&mut by_distance, &mut by_point] {
+        let cut = 6000.0 - volume(s);
+        assert!(rel(cut, 39.541034) < 1e-4, "{cut}");
+    }
+}
+
+#[test]
+fn variable_fillet_rejects_bad_or_coincident_positions_without_changing_the_design() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 30, "name": "Block"}));
+    let before = s.doc.to_json();
+    for mid in [
+        json!([[0.5, 3], [0.5, 4]]),
+        json!([[0.5, 3], [0.5000000001, 4]]),
+        json!([[0.0000000001, 3]]),
+        json!([[0.9999999999, 3]]),
+        json!([[0.5, 3], [{"distance": "10 mm"}, 4]]),
+        json!([[{"distance": 0}, 3]]),
+        json!([[{"distance": 21}, 3]]),
+        json!([[{"distance": "2 deg"}, 3]]),
+        json!([[{"construct_point": "Missing"}, 3]]),
+        json!([[{"construct_point": "Block"}, 3]]),
+        json!([[{"distance": 10, "construct_point": "Missing"}, 3]]),
+        json!([[0.5, 3, 4]]),
+        json!(vec![[0.5, 3.0]; 101]),
+    ] {
+        let p = json!({"edges": [[10, 10, 30]], "type": "variable", "radius": 2, "radius2": 2, "start": [10, 0, 30], "mid": mid});
+        assert!(s.execute("solid.fillet", &p).is_err(), "{p}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+}
+
 /// Both distance expressions and the side swap survive a design round trip.
 #[test]
 fn two_distance_fillet_reopens_and_rebuilds() {
