@@ -1369,6 +1369,35 @@ pub fn object_at_in(doc: &Document, vals: &BTreeMap<String, Value>, st: &ModelSt
     object_at(&Ctx { doc, vals, st, depth: 0, component }, r)
 }
 
+/// The centre of the circle that is the whole outer edge of flat face `face`, whatever holes the
+/// face has: one round edge, or its pieces where the circle is split. `None` for a face that is not
+/// flat, for another outline, and where the kernel can't certify which loop is the outer one.
+fn round_outline_centre(body: &kernel::Body, face: usize) -> Option<Vec3> {
+    if !matches!(kernel::face_surface(body, face), Some(FaceSurface::Plane { .. })) {
+        return None;
+    }
+    let outer = kernel::face_geometry(body, face).ok()?.outer;
+    let tol = 1e-6 * (1.0 + body.size());
+    let mut circles = kernel::face_boundaries(body, face).ok()?.into_iter().nth(outer)?.into_iter().map(|e| kernel::edge_circle(body, e.edge));
+    let first = circles.next()??;
+    // A closed loop that stays on one circle goes all the way round it.
+    circles.all(|c| c.is_some_and(|c| c.center.dist(first.center) <= tol && (c.radius - first.radius).abs() <= tol)).then_some(first.center)
+}
+
+/// Where a construction point made from the one pick `g` stands: the centre of a flat round face,
+/// such as the end of a cylinder (#36683), else what [`point`] reads. Only the point commands take
+/// such a face: a plane or axis built from a flat face reads the face as a plane, and must not
+/// find a point in it instead.
+fn picked_centre(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
+    if let GeoRef::Face { at, name, body } = g {
+        let (b, fi, _) = face_of(ctx.st, *at, name, body)?;
+        if let Some(c) = round_outline_centre(&b.body, fi) {
+            return Ok(c);
+        }
+    }
+    point(ctx, g)
+}
+
 /// The centre of a round edge, sketch circle, sphere or torus.
 fn centre(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
     match g {
@@ -1394,6 +1423,7 @@ fn centre(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
             let (b, fi, _) = face_of(ctx.st, *at, name, body)?;
             // A lemon (a turned barrel's side, #34092) is refused, as before it was read as a torus.
             match kernel::face_surface(&b.body, fi).filter(|s| !s.is_lemon()) {
+                Some(FaceSurface::Plane { .. }) => Err(bad("a flat face gives no centre here: pick the round edge instead")),
                 Some(s) => kernel::datum::surface_centre(s).map_err(|e| worded(Asked::CentreFace, e)),
                 None => Err(bad("the face is not a sphere or torus")),
             }
@@ -2017,8 +2047,11 @@ pub(crate) fn resolve_axis(ctx: &Ctx, d: &AxisDef) -> Result<(Vec3, Vec3)> {
 
 pub(crate) fn resolve_point(ctx: &Ctx, d: &PointDef) -> Result<Vec3> {
     match d {
-        PointDef::At { point: p } => point(ctx, p),
-        PointDef::Center { of } => centre(ctx, of),
+        PointDef::At { point: p } => picked_centre(ctx, p),
+        PointDef::Center { of } => match of {
+            GeoRef::Face { .. } => picked_centre(ctx, of),
+            _ => centre(ctx, of),
+        },
         PointDef::TwoEdges { a, b } => kernel::datum::lines_closest(line(ctx, a)?, line(ctx, b)?).map_err(|e| worded(Asked::TwoEdges, e)),
         PointDef::ThreePlanes { a, b, c } => {
             let (pa, pb, pc) = (plane(ctx, a)?, plane(ctx, b)?, plane(ctx, c)?);

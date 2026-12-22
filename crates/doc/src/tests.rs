@@ -10458,3 +10458,105 @@ fn a_knife_chamfer_saved_before_rebuilds_by_the_ball() {
         }
     }
 }
+
+/// Point At Center on a flat face (#36683): a face whose whole outer edge is one circle gives the
+/// circle's centre, with a hole off its middle, with the circle drawn as two arcs and with the rim
+/// split into several edges as well. A square face with a round hole, a half-disc and a cylinder's
+/// side have none, and the flat ones say what to pick. An axis through points takes no flat face
+/// as a point.
+#[test]
+fn a_flat_round_face_gives_its_circles_centre() {
+    let mut doc = Document::new("round faces");
+    let solid = |doc: &mut Document, name: &str, kind: serde_json::Value| {
+        add_in(doc, 0, name, kind);
+        doc.features.last_mut().unwrap().body_names = vec![name.into()];
+    };
+    let rod = |x: &str, radius: &str, operation: &str| {
+        let base = [x, "0", "0"];
+        serde_json::json!({"type": "cylinder", "base": base, "axis": [0.0, 0.0, 1.0], "radius": radius, "height": "19", "operation": operation})
+    };
+    solid(&mut doc, "Rod", rod("0", "5", "new_body"));
+    solid(&mut doc, "Drilled", rod("20", "5", "new_body"));
+    add_in(&mut doc, 0, "Hole", rod("22", "1", "cut"));
+    solid(
+        &mut doc,
+        "Block",
+        serde_json::json!({"type": "box", "corner": ["35", "-5", "0"], "length": "10", "width": "10", "height": "19", "operation": "new_body"}),
+    );
+    add_in(&mut doc, 0, "Block hole", rod("40", "2", "cut"));
+    solid(&mut doc, "Split", rod("100", "5", "new_body"));
+    // The side cut in two along XZ, so the rim round each end is several edges.
+    add_in(
+        &mut doc,
+        0,
+        "Split side",
+        serde_json::json!({"type": "split_face", "faces": [[100.0, 5.0, 9.0]], "body": "Split", "plane": {"type": "origin", "name": "XZ"}}),
+    );
+    // Two arcs make one circle about (60, 0); an arc and a line make a half-disc at (80, 0).
+    let mut sketch = Sketch::new();
+    let half = |sketch: &mut Sketch, x: f64| {
+        let ends = [Vec2::new(x + 5.0, 0.0), Vec2::new(x - 5.0, 0.0)];
+        let [a, b] = ends.map(|p| sketch.add_point(p, None).unwrap());
+        sketch.add_arc(Vec2::new(x, 0.0), ends[0], ends[1], [None, Some(a), Some(b)], None).unwrap();
+        (ends, a, b)
+    };
+    let (ends, a, b) = half(&mut sketch, 60.0);
+    sketch.add_arc(Vec2::new(60.0, 0.0), ends[1], ends[0], [None, Some(b), Some(a)], None).unwrap();
+    let (_, a, b) = half(&mut sketch, 80.0);
+    sketch.add_line_pts(b, a, None).unwrap();
+    let drawn = doc.add_feature(FeatureKind::Sketch { plane: PlaneRef::Origin { name: "XY".into() }, sketch }, None).unwrap();
+    add_in(
+        &mut doc,
+        0,
+        "Drawn",
+        serde_json::json!({"type": "extrude", "sketch": drawn, "profiles": {"type": "all"}, "extent": {"distance": "19"}, "operation": "new_body"}),
+    );
+
+    // Each point's name and pick, and where it stands or what its refusal says.
+    let pick_edge = "a flat face gives no centre here: pick the round edge instead";
+    let picks = [
+        ("Rod end", [1.0, 1.0, 19.0], Ok([0.0, 0.0, 19.0])),
+        ("Drilled end", [17.0, 0.0, 19.0], Ok([20.0, 0.0, 19.0])),
+        ("Two arcs", [61.0, 1.0, 19.0], Ok([60.0, 0.0, 19.0])),
+        ("Split rim", [101.0, 1.0, 19.0], Ok([100.0, 0.0, 19.0])),
+        ("Square with a hole", [36.0, -4.0, 19.0], Err(pick_edge)),
+        ("Half-disc", [80.0, 2.0, 19.0], Err(pick_edge)),
+        ("Rod side", [5.0, 0.0, 9.0], Err("the face is not a sphere or torus")),
+    ];
+    for (name, at, _) in &picks {
+        let face = serde_json::json!({"type": "face", "at": at});
+        add_in(&mut doc, 0, name, serde_json::json!({"type": "construction_point", "def": {"type": "center", "of": face}}));
+        add_in(&mut doc, 0, &format!("{name} (vertex)"), serde_json::json!({"type": "construction_point", "def": {"type": "at", "point": face}}));
+    }
+    add_in(
+        &mut doc,
+        0,
+        "Axis",
+        serde_json::json!({"type": "construction_axis", "def": {
+            "type": "two_points", "a": {"type": "face", "at": [1.0, 1.0, 19.0]}, "b": {"type": "point", "p": [9, 9, 0]}}}),
+    );
+    let mut m = Model::new();
+    m.evaluate(&doc);
+    let error = |name: &str| m.results.iter().find(|r| r.name == name).unwrap_or_else(|| panic!("no feature {name}")).error.clone();
+    let st = m.state();
+    let split = st.bodies.iter().find(|b| b.name == "Split").expect("the split rod");
+    assert!(split.body.edge_count() >= 6, "the rim round each end is in pieces");
+    for (name, _, want) in picks {
+        for name in [name.to_owned(), format!("{name} (vertex)")] {
+            match want {
+                Ok(centre) => {
+                    assert_eq!(error(&name), None, "{name}");
+                    let feature = doc.find_feature(&name).unwrap().id;
+                    let made = st.construct.iter().find(|c| c.feature == feature).map(|c| &c.geom);
+                    let Some(crate::construct::ConstructGeom::Point(p)) = made else { panic!("{name}: {made:?}") };
+                    assert!(p.dist(Vec3::from(centre)) < 1e-9, "{name}: {p:?}, not {centre:?}");
+                }
+                Err(why) => assert!(error(&name).is_some_and(|e| e.contains(why)), "{name}: {:?}, not {why}", error(&name)),
+            }
+        }
+    }
+    assert!(error("Axis").is_some_and(|e| e.contains(pick_edge)), "{:?}", error("Axis"));
+    for name in ["Rod", "Drilled", "Hole", "Block", "Block hole", "Split", "Split side", "Drawn"] {
+        assert_eq!(error(name), None, "{name}");
+    }
+}
