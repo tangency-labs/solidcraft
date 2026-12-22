@@ -2823,6 +2823,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         keep_from_curved_level_on_the_same_face(s, &f, &mut nf);
     }
     keep_scale_thread_records(&f, &mut nf);
+    let on_its_rails = !sets_path(set, "rails_leaning") && keep_rails_leaning_for_the_same_loft(&f, &mut nf);
     if !sets_path(set, "extent.pick_clamped") {
         keep_pick_clamped_for_the_same_picks(&f, &mut nf);
     }
@@ -2958,7 +2959,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if defer && copy_sources.is_none() {
         // Evaluated with the rest of the run; its error, if any, is the batch's then.
         s.defer_edit(id);
-        return reply(cmd, TimelineEditResult { feature: id, recomputed: 0, restored: 0, failing: Vec::new(), param_warnings: Vec::new() });
+        let note = moved_onto_its_rails(s, id, on_its_rails);
+        return reply(cmd, TimelineEditResult { feature: id, recomputed: 0, restored: 0, failing: Vec::new(), note, param_warnings: Vec::new() });
     }
     s.refresh();
     // The edits of its run before it are evaluated with it: one of them failing fails the run.
@@ -2978,6 +2980,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             recomputed: s.model.last_recomputed,
             restored: s.model.last_restored,
             failing: super::newly_failing_features(s, &worked),
+            note: moved_onto_its_rails(s, id, on_its_rails),
             param_warnings: Vec::new(),
         },
     )
@@ -4852,6 +4855,16 @@ fn keep_rails_leaning_for_the_same_loft(before: &Feature, after: &mut Feature) -
     }
 }
 
+/// What an edit that `dropped` that mark says of the loft `id`: its walls follow the rails now.
+/// Nothing where its rails were taken away: with fewer than three it never leant.
+fn moved_onto_its_rails(s: &Session, id: u64, dropped: bool) -> Option<String> {
+    let loft = s.doc.feature(id).filter(|_| dropped)?;
+    let (FeatureKind::Loft { rails, .. } | FeatureKind::SurfaceLoft { rails, .. }) = &loft.kind else { return None };
+    (rails.len() > 2).then(|| {
+        format!("{} was made by an older version, a little off its guide rails: it now follows them, so its shape may move slightly", loft.name)
+    })
+}
+
 /// Is `id` a pair id Frame Member `old` gave and has since taken out (below its `next_pair`, and
 /// none of its pairs' now)? Stored references to that tube must not find another one.
 fn removed_pair_id(old: &FeatureKind, id: &str) -> bool {
@@ -6176,11 +6189,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // result its budget dropped); `s.model`'s own counters would only report the reuse (#5694).
     let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
     let unbuilt = rolled_back.then(|| format!("{name} is after the history marker, so it is not built: move the marker past it to build it"));
-    // Its rails too may have been taken away: with fewer than three it never leant.
-    let on_its_rails = on_its_rails
-        && matches!(s.doc.feature(id).map(|f| &f.kind), Some(FeatureKind::Loft { rails, .. } | FeatureKind::SurfaceLoft { rails, .. }) if rails.len() > 2);
-    let moved = on_its_rails
-        .then(|| format!("{name} was made by an older version, a little off its guide rails: it now follows them, so its shape may move slightly"));
+    let moved = moved_onto_its_rails(s, id, on_its_rails);
     let note = [unbuilt, moved].into_iter().flatten().reduce(|a, b| format!("{a}. {b}"));
     let out = TimelineRedefined {
         feature: id,

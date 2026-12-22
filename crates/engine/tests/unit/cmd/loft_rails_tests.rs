@@ -818,4 +818,20 @@ fn a_loft_along_three_rails_saved_by_0_69_0_keeps_its_shape_until_it_is_edited()
     assert!(!leaning(&s), "a changed input makes it anew");
     assert!(moved["note"].as_str().is_some_and(|n| n.contains("guide rails")), "{moved}");
     assert!((area(&mut s) - flat).abs() < 1e-6 * flat, "edited, its walls are flat: {}, wanted {flat}", area(&mut s));
+
+    // `timeline.edit` goes by the same rule: rails set as they were keep the mark, rails in another
+    // order drop it and say so. Renamed, it keeps the shape too.
+    run(&mut s, "doc.open", json!({"path": path}));
+    run(&mut s, "timeline.rename", json!({"feature": "Loft", "name": "Old loft"}));
+    run(&mut s, "timeline.rename", json!({"feature": "Old loft", "name": "Loft"}));
+    let mut rails = run(&mut s, "timeline.inspect", json!({"feature": "Loft"}))["definition"]["rails"].clone();
+    assert_eq!(rails.as_array().map(Vec::len), Some(3), "{rails}");
+    let same = run(&mut s, "timeline.edit", json!({"feature": "Loft", "set": {"rails": rails}}));
+    assert!(leaning(&s) && same.get("note").is_none(), "{same}");
+    assert!((area(&mut s) - saved).abs() < 1e-6 * saved, "the same rails set: {}", area(&mut s));
+    rails.as_array_mut().unwrap().swap(0, 1);
+    let moved = run(&mut s, "timeline.edit", json!({"feature": "Loft", "set": {"rails": rails}}));
+    assert!(!leaning(&s), "changed rails make it anew");
+    assert!(moved["note"].as_str().is_some_and(|n| n.contains("guide rails")), "{moved}");
+    assert!((area(&mut s) - flat).abs() < 1e-6 * flat, "its rails changed, its walls are flat: {}, wanted {flat}", area(&mut s));
 }
