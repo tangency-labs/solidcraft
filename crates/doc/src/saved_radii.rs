@@ -4,8 +4,7 @@
 //! Reading the file puts both on the fillet ([`Document::keep_saved_radii`]): each edge's radius
 //! and the shape of the edge, of the faces beside it and of every other face a round of the
 //! radius asked for could reach. While the fillet rounds edges of that same shape it keeps those
-//! radii, so what was made on it after still fits, whatever this
-//! version could build. Where the shape is another (an earlier step or a parameter changed it, or
+//! radii, so what was made on it after still fits, whatever this version could build. Where the shape is another (an earlier step or a parameter changed it, or
 //! another configuration row is active) the radius is solved for as a new fillet's is, and the
 //! shape coming back brings the saved radii back.
 use std::collections::{BTreeMap, BTreeSet};
@@ -371,11 +370,21 @@ fn reduces(kind: &FeatureKind) -> bool {
     matches!(kind, FeatureKind::Fillet { fit: FilletFit::Reduce, style: FilletStyle::Constant, .. })
 }
 
+/// Whether it reduces its radius to fit and keeps no saved size.
+fn bare(kind: &FeatureKind) -> bool {
+    reduces(kind) && matches!(kind, FeatureKind::Fillet { saved_radii, .. } if saved_radii.is_empty())
+}
+
 impl Document {
     /// The names of the fillets that reduce their radius to fit and keep no saved size.
     pub fn fillets_without_saved_radii(&self) -> Vec<&str> {
-        let bare = |k: &FeatureKind| reduces(k) && matches!(k, FeatureKind::Fillet { saved_radii, .. } if saved_radii.is_empty());
         self.features.iter().filter(|f| !f.suppressed && bare(&f.kind)).map(|f| f.name.as_str()).collect()
+    }
+
+    /// The names of the suppressed fillets that reduce their radius to fit and keep no saved size:
+    /// a model saved while they were suppressed has none for them.
+    pub fn suppressed_fillets_without_saved_radii(&self) -> Vec<&str> {
+        self.features.iter().filter(|f| f.suppressed && bare(&f.kind)).map(|f| f.name.as_str()).collect()
     }
 
     /// Whether any fillet reduces its radius to fit.

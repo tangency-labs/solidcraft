@@ -864,6 +864,11 @@ impl OtherRounds {
         Self { rounds, slices: part("slices"), bodies: part("bodies"), payload: part("payload") }
     }
 
+    /// Whether another build wrote the cache.
+    pub(super) fn by_another(&self) -> bool {
+        self.rounds.is_some()
+    }
+
     /// Give `doc`'s reduced fillets the radii they have here, reading the bodies they were made on
     /// from `reader`'s payload with the checks [`decode_geometry`] has. The fillets whose saved
     /// round is not all here are returned ([`Document::keep_saved_radii`]).

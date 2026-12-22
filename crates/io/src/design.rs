@@ -1274,24 +1274,31 @@ impl<R: Read + Seek> DesignContainerReader<R> {
             let _ = self.manifest_before_document();
         }
         // Only the bodies a reduced round was made on are read.
-        let kept = self.other_rounds.take().filter(|_| !signed).map(|rounds| rounds.keep(&mut self.reader, doc));
-        let (fillets, why) = match kept {
-            Some(unknown) => (unknown, "the file's model does not hold it"),
+        let kept = self.other_rounds.take().filter(|_| !signed).map(|rounds| (rounds.by_another(), rounds.keep(&mut self.reader, doc)));
+        let (by_another, fillets, why) = match kept {
+            Some((by_another, unknown)) => (by_another, unknown, "the file's model does not hold it"),
             // A design in this version's format was reduced by it, or nearly so.
             None if !self.reader.document(max_design()).is_ok_and(|bytes| older_format(&bytes)) => return,
             None => {
                 let why = if signed { "a signed file's model is not read" } else { "the file was saved without its model" };
-                (doc.fillets_without_saved_radii().into_iter().map(|n| format!("`{n}`")).collect(), why)
+                (true, doc.fillets_without_saved_radii().into_iter().map(|n| format!("`{n}`")).collect(), why)
             }
         };
-        if fillets.is_empty() {
-            return;
+        if !fillets.is_empty() {
+            doc.load_warnings.push(format!(
+                "{}: the radius is reduced to fit, and the round it was saved with is not known ({why}), so it is the largest that fits now, which can be larger than it was",
+                first_few(&fillets)
+            ));
         }
-        let shown = fillets.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
-        let more = if fillets.len() > 5 { format!(" and {} more", fillets.len() - 5) } else { String::new() };
-        doc.load_warnings.push(format!(
-            "{shown}{more}: the radius is reduced to fit, and the round it was saved with is not known ({why}), so it is the largest that fits now, which can be larger than it was"
-        ));
+        // No model has a size for a fillet that was suppressed when it was saved.
+        let suppressed: Vec<String> =
+            if by_another { doc.suppressed_fillets_without_saved_radii().into_iter().map(|n| format!("`{n}`")).collect() } else { Vec::new() };
+        if !suppressed.is_empty() {
+            doc.load_warnings.push(format!(
+                "{}: suppressed when the file was saved, so a radius it was reduced to before is not known; unsuppressed, it gets the largest that fits now, which can be larger than it was",
+                first_few(&suppressed)
+            ));
+        }
     }
 
     /// The model cache's manifest and how it stands, noting its fitted rounds when another
@@ -2137,6 +2144,12 @@ fn is_known_container(container: &Value) -> bool {
 /// A container format of ours, this build's or a later one's: `solidcraft-container/N`.
 pub(crate) fn is_container_version(format: &str) -> bool {
     format == LEGACY_VERSION || format.strip_prefix("solidcraft-container/").is_some_and(|n| n.parse::<u32>().is_ok())
+}
+
+/// The first five of `names`, and how many more there are.
+fn first_few(names: &[String]) -> String {
+    let shown = names.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+    if names.len() > 5 { format!("{shown} and {} more", names.len() - 5) } else { shown }
 }
 
 /// Whether the design in `document` was written in an earlier format than this build writes.

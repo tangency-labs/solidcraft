@@ -1746,6 +1746,29 @@ fn a_reduced_round_saved_without_its_model_says_its_size_is_not_known() {
     }
 }
 
+/// `strip-round-suppressed-0.69.0.sc` is `strip-round-reduce-0.69.0.sc` saved again by 0.69.0 with
+/// its round suppressed, so its model holds no size for it. Opening says so; unsuppressed the
+/// round gets all of the 0.4 it asks for, and the design saved by this version says nothing.
+#[test]
+fn a_reduced_round_saved_suppressed_says_its_size_is_not_known() {
+    let told =
+        |doc: &solidcraft_doc::Document| -> Vec<String> { doc.load_warnings.iter().filter(|w| w.contains("`Strip round`")).cloned().collect() };
+    let doc = read_with("strip-round-suppressed-0.69.0.sc", |_, bytes| Some(bytes));
+    let said = told(&doc);
+    assert!(matches!(&said[..], [w] if w.contains("suppressed when the file was saved") && w.contains("larger than it was")), "{said:?}");
+    let mut s = Session::new(doc);
+    run(&mut s, "timeline.suppress", json!({"feature": "Strip round", "suppressed": false}));
+    let want = 8000.0 - 20.0 * (1.0 - PI / 4.0) * 0.4 * 0.4;
+    assert!((volume(&mut s) - want).abs() < 1e-9 * want, "{} vs {want}", volume(&mut s));
+    run(&mut s, "timeline.suppress", json!({"feature": "Strip round", "suppressed": true}));
+    let again = solidcraft_io::read_design(&solidcraft_io::write_design_container(&s.doc).unwrap()).unwrap();
+    assert_eq!(told(&again), Vec::<String>::new());
+
+    // The one saved with its round built has its size, and says nothing.
+    let built = read_with("strip-round-reduce-0.69.0.sc", |_, bytes| Some(bytes));
+    assert_eq!(told(&built), Vec::<String>::new());
+}
+
 fn drafted_tray_fixture(name: &str) -> String {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(name).to_string_lossy().into_owned()
 }

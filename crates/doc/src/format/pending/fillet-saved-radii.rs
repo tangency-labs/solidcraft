@@ -11,6 +11,7 @@
 //! the shape coming back brings them back. An edit of the fillet that changes its radius, its fit
 //! or how many edges it picks drops them. An older design without a model cache, or a signed one
 //! (its signature does not cover the cache), gets none: its reduced rounds take the largest
-//! radius that fits now, and opening says so. The last release opens a design with this change
+//! radius that fits now, and opening says so, as it does for one saved suppressed, which no model
+//! has a size for. The last release opens a design with this change
 //! with a warning about the newer format, reduces every such round as it always did, and keeps
 //! the field it cannot read when saving.
