@@ -1,0 +1,1 @@
+split: a split whose Boolean merge leaves a face placed by no edge point places it by its inside where it was refused

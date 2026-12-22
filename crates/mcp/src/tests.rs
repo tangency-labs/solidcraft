@@ -3817,6 +3817,37 @@ fn screenshot_renders_a_saved_named_view() {
     assert_eq!(shot(&mut s, "iso"), iso);
 }
 
+/// The `camera` of `screenshot` names `view.apply`'s camera keys, both forms of it: agents give a
+/// camera by the point it looks from, and that renders the same picture as its angles.
+#[test]
+fn screenshot_takes_a_camera_by_its_eye_as_view_apply_does() {
+    let mut s = server();
+    let listed = call(&mut s, 1, "tools/list", json!({}));
+    let screenshot = listed["result"]["tools"].as_array().unwrap().iter().find(|t| t["name"] == "screenshot").unwrap().clone();
+    let camera = &screenshot["inputSchema"]["properties"]["camera"];
+    let published = solidcraft_engine::schema::browser::apply_camera_schema();
+    for key in camera["properties"].as_object().unwrap().keys() {
+        assert!(published["properties"].get(key).is_some(), "`{key}` is a key of view.apply's camera");
+    }
+    for key in ["eye", "up", "yaw", "pitch"] {
+        assert!(camera["properties"].get(key).is_some(), "`{key}` is listed: {camera}");
+    }
+    assert!(camera["description"].as_str().unwrap().contains("radians, not degrees"), "{camera}");
+    if !renders() {
+        return;
+    }
+    tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 40, "width": 20, "height": 10}}));
+    let shot = |s: &mut Server, camera: Value| {
+        tool(s, "screenshot", json!({"camera": camera, "width": 96, "height": 64}))["data"].as_str().unwrap_or_default().to_string()
+    };
+    let by_angles = shot(&mut s, json!({"target": [20, 10, 5], "yaw": 0, "pitch": 0, "distance": 150}));
+    let by_eye = shot(&mut s, json!({"eye": [20, -140, 5], "target": [20, 10, 5], "up": [0, 0, 1]}));
+    assert!(by_eye.starts_with("iVBORw0KGgo"), "not a PNG");
+    assert_eq!(by_eye, by_angles);
+    let with_metadata = shot(&mut s, json!({"target":[20,10,5],"yaw":0,"pitch":0,"distance":150,"eye":"metadata","position":[0,0,100]}));
+    assert_eq!(with_metadata, by_angles);
+}
+
 /// `fit: true` frames the whole model from where a camera looks: from far away and from close by
 /// in the same direction, the fitted pictures are the same; without it the far one stays far.
 #[test]
@@ -8024,6 +8055,7 @@ fn batch_dry_run_refuses_disk_writing_and_external_steps_without_touching_disk_o
         (json!({"command": "parameters.export", "params": {"path": csv_path.to_string_lossy()}}), "parameters.export"),
         (json!({"command": "assembly.bom", "params": {"path": csv_path.to_string_lossy()}}), "assembly.bom"),
         (json!({"command": "panel.open", "params": {}}), "panel.open"),
+        (json!({"command": "VIEW.QUICK_MEASURE", "params": {"on": true}}), "view.quick_measure"),
     ] {
         let r = raw_tool(&mut s, "batch", json!({"dry_run": true, "commands": [extra_box.clone(), step.clone()]}));
         assert_eq!(r["result"]["isError"], true, "{step}: {r}");
@@ -8503,6 +8535,104 @@ fn bridged_pending_wait_emits_progress_notifications_when_progress_token_supplie
     // Between reply 1 and reply 2 (no progressToken): zero progress notifications.
     assert_eq!(reply2_idx, reply1_idx + 1, "no progress notifications without progressToken: {messages:?}");
     assert!(messages[reply2_idx]["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("\"filleted\": true"));
+}
+
+/// Long bridged `batch` calls (`Request::once`) emit MCP `notifications/progress` while waiting
+/// for the app's reply when `_meta.progressToken` is supplied, preserve the reply unchanged, and
+/// emit none when `_meta.progressToken` is omitted (#32750).
+#[test]
+fn bridged_batch_emits_progress_notifications_before_reply_when_progress_token_supplied() {
+    solidcraft_engine_app::install();
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::time::{Duration, Instant};
+
+    struct ChannelWriter {
+        buf: Vec<u8>,
+        full: Arc<Mutex<Vec<u8>>>,
+        line_tx: mpsc::Sender<String>,
+    }
+    impl std::io::Write for ChannelWriter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.full.lock().unwrap().extend_from_slice(data);
+            self.buf.extend_from_slice(data);
+            while let Some(pos) = self.buf.iter().position(|&b| b == b'\n') {
+                let line: Vec<u8> = self.buf.drain(..=pos).collect();
+                if let Ok(text) = std::str::from_utf8(&line) {
+                    let trimmed = text.trim_end_matches(['\r', '\n']);
+                    if !trimmed.is_empty() {
+                        let _ = self.line_tx.send(trimmed.to_string());
+                    }
+                }
+            }
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let (line_tx, line_rx) = mpsc::channel::<String>();
+    let line_rx = Arc::new(Mutex::new(line_rx));
+    let batch_calls = AtomicUsize::new(0);
+    let (addr, _) = scripted_app(move |req| match req["method"].as_str() {
+        Some("engine.batch") => {
+            if batch_calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                let rx = line_rx.lock().unwrap();
+                let deadline = Instant::now() + Duration::from_secs(5);
+                let mut observed = 0usize;
+                while observed < 3 {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    assert!(!left.is_zero(), "timed out waiting for 3 progress notifications");
+                    let line = rx.recv_timeout(left).expect("timed out waiting for progress notification");
+                    let msg: Value = serde_json::from_str(&line).unwrap();
+                    if msg.get("method").and_then(Value::as_str) == Some("notifications/progress") {
+                        observed += 1;
+                    }
+                }
+            }
+            json!({"ok": true, "result": {"ok": true, "results": [{"ok": true, "batch_done": true}]}})
+        }
+        _ => json!({"ok": true, "result": {}}),
+    });
+
+    let mut remote = crate::Remote::connect(&addr).unwrap();
+    remote.set_progress_interval(Duration::from_millis(25));
+    let mut s = Server::new(Box::new(remote));
+
+    let steps = json!({"commands": [{"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}}]});
+    let lines = [
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "batch", "arguments": steps, "_meta": {"progressToken": "batch-1"}}}),
+        json!({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "batch", "arguments": steps}}),
+    ];
+    let input: String = lines.iter().map(|l| format!("{l}\n")).collect();
+    let output = Arc::new(Mutex::new(Vec::new()));
+    let writer = ChannelWriter { buf: Vec::new(), full: Arc::clone(&output), line_tx };
+    s.serve(std::io::Cursor::new(input), writer).unwrap();
+    let raw_output = std::mem::take(&mut *output.lock().unwrap());
+    let messages: Vec<Value> = String::from_utf8(raw_output).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+
+    let reply1_idx = messages.iter().position(|m| m.get("id") == Some(&json!(1))).expect("reply 1");
+    let reply2_idx = messages.iter().position(|m| m.get("id") == Some(&json!(2))).expect("reply 2");
+    let first_progress = &messages[..reply1_idx];
+    assert!(first_progress.len() >= 3, "expected >= 3 progress notifications during batch wait: {messages:?}");
+    let mut last = 0u64;
+    for note in first_progress {
+        assert_eq!(note["jsonrpc"], "2.0");
+        assert_eq!(note["method"], "notifications/progress");
+        assert_eq!(note["params"]["progressToken"], "batch-1");
+        let p = note["params"]["progress"].as_u64().expect("monotonic integer progress");
+        assert!(p > last, "progress must increase: {first_progress:?}");
+        last = p;
+        assert!(note["params"]["message"].as_str().is_some_and(|m| !m.is_empty()), "{note}");
+    }
+    assert_ne!(messages[reply1_idx]["result"]["isError"], true, "{}", messages[reply1_idx]);
+    assert!(messages[reply1_idx]["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("\"batch_done\": true"));
+
+    // Between reply 1 and reply 2 (no progressToken): zero progress notifications.
+    assert_eq!(reply2_idx, reply1_idx + 1, "no progress notifications without progressToken: {messages:?}");
+    assert_ne!(messages[reply2_idx]["result"]["isError"], true, "{}", messages[reply2_idx]);
+    assert!(messages[reply2_idx]["result"]["content"][0]["text"].as_str().unwrap_or_default().contains("\"batch_done\": true"));
 }
 
 /// Out-of-band MCP `notifications/cancelled` cancels a matching in-flight bridged call via
@@ -11121,6 +11251,10 @@ fn run_script_dry_run_returns_the_deltas_and_changes_nothing() {
     assert_eq!(r["error"]["command"], "file.save", "{r}");
     assert!(r["error"]["message"].as_str().is_some_and(|m| m.contains("dry run")), "{r}");
     assert!(!path.exists());
+    let r = failed_script(&mut s, json!({"dry_run": true, "source": "view.quick_measure({})"}));
+    assert_eq!(r["error"]["command"], "view.quick_measure", "{r}");
+    assert!(r["error"]["message"].as_str().is_some_and(|m| m.contains("dry run")), "{r}");
+    assert_eq!(r["steps"], json!([]), "{r}");
     // Bad arguments are refused before anything runs.
     for args in [json!({"source": "1", "dry_run": "maybe"}), json!({"code": "1"})] {
         let r = raw_tool(&mut s, "run_script", args);

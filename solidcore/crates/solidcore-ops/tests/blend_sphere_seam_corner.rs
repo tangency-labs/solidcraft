@@ -18,7 +18,7 @@
 
 mod common;
 
-use common::{kernel_copy, volume};
+use common::{all_fixes, edge_at, kernel_copy, volume};
 use solidcore::topology::edge;
 use solidcore_ops::affine::rotation;
 use solidcore_ops::boolean::boolean;
@@ -95,4 +95,101 @@ fn a_corner_on_the_spheres_seam_rounds_as_one_off_it() {
         (a_on - a_off).abs() <= 1e-6 * a_on,
         "area {a_on} vs {a_off}"
     );
+}
+
+/// The three edges that meet at the corner of [`corner_rounded`], each by a point on it.
+const AT_CORNER: [[f64; 3]; 3] = [
+    [8.0, 0.0, 49.355_850_717_012_27],
+    [0.0, 8.0, 49.355_850_717_012_27],
+    [0.0, 0.0, 60.0],
+];
+
+/// The sphere r 50 at the origin and the box 20 x 20 x 75 from it along +Z, joined, the box
+/// turned about X by `turn` degrees before the join (the sphere's axis stays on Z, so at 0 the
+/// box's upright edge leaves the sphere at its pole, at -90 on its equator); its edges through
+/// `picks` (turned with it) rounded `r`, with every fix on as the app runs.
+fn corner_rounded(turn: f64, picks: &[[f64; 3]], r: f64) -> Body {
+    all_fixes();
+    let sphere = make_sphere([0.0; 3], 50.0).unwrap();
+    let bx = make_box([0.0; 3], [20.0, 20.0, 75.0]).unwrap();
+    let a = turn.to_radians();
+    bx.transform(&rotation([0.0; 3], [1.0, 0.0, 0.0], a).unwrap())
+        .unwrap();
+    let b = boolean(sphere, bx, BooleanOp::Union).unwrap().unwrap();
+    let edges: Vec<usize> = picks
+        .iter()
+        .map(|&[x, y, z]| {
+            edge_at(
+                &b,
+                [x, y * a.cos() - z * a.sin(), y * a.sin() + z * a.cos()],
+            )
+        })
+        .collect();
+    let made = blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled).unwrap();
+    assert_eq!(made.dropped, vec![false; picks.len()]);
+    b.check_solid().unwrap();
+    assert!(b.check(CheckLevel::All).unwrap().is_valid());
+    b
+}
+
+/// The volume (within 1e-7 of it) and area (1e-6) of the rounds with the corner on the pole are
+/// those with it on the equator, off the seam: a sphere is the same all round. Gives the volume.
+fn same_at_pole_and_equator(picks: &[[f64; 3]], r: f64) -> f64 {
+    let (pole, equator) = (
+        corner_rounded(0.0, picks, r),
+        corner_rounded(-90.0, picks, r),
+    );
+    let (v, w) = (volume(&pole), volume(&equator));
+    assert!(
+        (v - w).abs() <= 1e-7 * w,
+        "{picks:?} r {r}: volume {v} vs {w}"
+    );
+    let (a, c) = (area(&pole), area(&equator));
+    assert!(
+        (a - c).abs() <= 1e-6 * c,
+        "{picks:?} r {r}: area {a} vs {c}"
+    );
+    w
+}
+
+/// A corner on the sphere's pole (tangency-labs/solidcraft#36573). The seam stops short of it, at
+/// the box's next corner, and every seam ends at the pole: turned off that next corner, it ran
+/// into the patch the three rounds share at the pole, which came out 14.74 mm^2 of 47.82 (the
+/// volume 11.64 mm^3 too large at r 4). The volumes named are 0.69.0's, which it gives with the
+/// corner on the pole, on +Y, -Y and -X alike.
+#[test]
+fn a_corner_on_the_spheres_pole_rounds_as_one_on_its_equator() {
+    for (r, want) in [(2.0, 534721.2328), (4.0, 534750.2516), (6.0, 534787.6033)] {
+        let v = same_at_pole_and_equator(&AT_CORNER, r);
+        assert!(
+            (v - want).abs() <= 1e-7 * want,
+            "r {r}: volume {v} vs {want}"
+        );
+    }
+}
+
+/// Fewer than three of the edges at the pole rounded: no patch there, and the seam is turned off
+/// the box's next corner, without which all but the two arcs are refused, as in 0.69.0.
+#[test]
+fn rounds_that_only_end_at_the_spheres_pole_build_as_on_its_equator() {
+    let [arc, other_arc, _] = AT_CORNER;
+    let next_arc = [20.0, 8.0, (50.0_f64 * 50.0 - 464.0).sqrt()];
+    let next_upright = [20.0, 0.0, 60.0];
+    for r in [2.0, 4.0, 6.0] {
+        for (picks, at_4) in [
+            (vec![arc], Some(534772.033)),
+            (vec![arc, next_arc], Some(534796.874)),
+            (vec![arc, next_arc, next_upright], Some(534695.644)),
+            (vec![arc, other_arc], None),
+            (vec![arc, next_upright], Some(534672.991)),
+        ] {
+            let v = same_at_pole_and_equator(&picks, r);
+            if let (Some(want), true) = (at_4, r == 4.0) {
+                assert!(
+                    (v - want).abs() <= 1e-7 * want,
+                    "{picks:?}: volume {v} vs {want}"
+                );
+            }
+        }
+    }
 }
