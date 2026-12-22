@@ -216,11 +216,11 @@ impl crate::walk::Walk for SheetEdgeName {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CornerJoinKind {
-    /// The panel edges meet with a gap between them.
+    /// A rip, shown as Rip: the two panels end the same distance back from the corner's diagonal,
+    /// each cut square to its own face, with the gap between them. Neither covers the other, and
+    /// no edge is beveled.
     #[default]
     Butt,
-    /// Both panels are cut at half the corner angle and meet along the diagonal.
-    Miter,
     /// One panel covers part of the other panel's thickness.
     PartialOverlap,
     /// One panel covers the other panel's whole thickness.
@@ -235,7 +235,7 @@ pub struct CornerJoinParams {
     pub covering: SheetEdgeName,
     /// The source edge of the other bend.
     pub covered: SheetEdgeName,
-    /// How the corner meets; omitted or null values keep Butt.
+    /// How the corner meets; omitted or null values are Butt, the rip.
     #[serde(default, deserialize_with = "corner_kind_or_default")]
     pub kind: CornerJoinKind,
     /// The partial overlap length. Full overlap follows the sheet's thickness.
@@ -491,6 +491,63 @@ fn notches_across(outline: &Loop2, origins: RegionOrigins, n: Vec2, s0: f64, ba:
 }
 
 impl SurfaceSheet {
+    /// The free corners of a picked flat panel, for Fillet and Chamfer. A corner runs
+    /// between the panel's two caps and belongs to two of its rim walls. This leaves
+    /// the outline, holes, reliefs and the ends of bends alone, whichever way the
+    /// panel faces. Return the exact interior pick for each edge of the placed body.
+    #[cfg(feature = "solidcore")]
+    pub fn panel_corner_edges(&self, body: &solidcraft_kernel::Body, face: usize) -> Option<Vec<(usize, Vec3)>> {
+        if self.unfolded || self.altered_by.is_some() || self.parts.len() != body.face_count() {
+            return None;
+        }
+        let SheetPart::Cap { panel, surface } = &self.parts.get(face)?.as_ref()?.part else { return None };
+        body.planar_face(face)?;
+        let topology = body.topology();
+        // Converted hole walls can be named Rim too, and a turn in a hole can be
+        // convex on the material side. Only the first loop of each cap is outer.
+        let outer_vertices = |index| {
+            topology
+                .face_edge_loops(index)
+                .and_then(|loops| loops.into_iter().next())
+                .into_iter()
+                .flatten()
+                .filter_map(move |(e, _)| topology.edge_vertices(e as usize))
+                .flatten()
+        };
+        let here: std::collections::HashSet<_> = outer_vertices(face).collect();
+        let there: std::collections::HashSet<_> = self
+            .parts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, part)| {
+                let SheetPart::Cap { panel: other, surface: side } = &part.as_ref()?.part else { return None };
+                (other == panel && side != surface).then_some(i)
+            })
+            .flat_map(outer_vertices)
+            .collect();
+        let rim = |f: u32| {
+            let part = self.parts.get(f as usize).and_then(Option::as_ref);
+            matches!(part.map(|p| &p.part), Some(SheetPart::Rim { panel: owner, .. }) if owner == panel)
+        };
+        // Exclude concave notches and smooth joins. A curved pair of faces can
+        // report several convex spans on the same edge.
+        let query = solidcraft_kernel::query::Query::of(body);
+        let mut corners = Vec::new();
+        for (edge, _) in query.sharp_convex_edges(1e-3, body.tolerance()) {
+            let Some([a, b]) = topology.edge_vertices(edge) else { continue };
+            if (here.contains(&a) && there.contains(&b) || here.contains(&b) && there.contains(&a))
+                && topology.edge_face_pair(edge).is_some_and(|faces| faces.into_iter().all(rim))
+                && query.edge_is_line(edge)
+                && let Ok(Some(point)) = solidcraft_kernel::edge_middle(body, edge)
+            {
+                corners.push((edge, point));
+            }
+        }
+        corners.sort_unstable_by_key(|pick| pick.0);
+        corners.dedup_by_key(|pick| pick.0);
+        Some(corners)
+    }
+
     /// Resolves a central edge name against this body's build provenance.
     pub fn bend_joint_for_edge_name(&self, source: &SheetEdgeName, body: &crate::ModelBody) -> Result<usize> {
         if self.unfolded || self.altered_by.is_some() || self.parts.len() != body.body.face_count() {
@@ -623,8 +680,7 @@ impl SurfaceSheet {
             return err(format!("the corner gap must be at least {min_gap} mm"));
         }
         let lap = match kind {
-            CornerJoinKind::Butt => Lap::Overlap { covering_a, amount: Some(0.0), gap },
-            CornerJoinKind::Miter => Lap::Miter { gap },
+            CornerJoinKind::Butt => Lap::Miter { gap },
             CornerJoinKind::PartialOverlap => {
                 let Some(amount) = overlap else { return err("partial overlap needs an overlap length") };
                 if !(amount.is_finite() && amount > 0.0 && amount <= self.sheet.thickness) {
@@ -1861,7 +1917,7 @@ impl SurfaceSheet {
         let f = self.fold_setup(a, b, angle, radius, flip)?;
         let n = if stays == FoldSide::Left { f.across } else { -f.across };
         match self.plan_fold(f.i, (&f.place, f.places.as_slice()), (&f.region, &f.cuts), f.line, n, &f.bend, position)? {
-            Ok(plan) => Ok(self.apply_fold(f.i, plan)),
+            Ok(plan) => Ok(self.apply_fold(&f, plan)),
             Err(why) => err(why),
         }
     }
@@ -1893,7 +1949,7 @@ impl SurfaceSheet {
         let stays = if (qn.x - qm.x) * f.across.x + (qn.y - qm.y) * f.across.y > 0.0 { FoldSide::Left } else { FoldSide::Right };
         let n = if stays == FoldSide::Left { f.across } else { -f.across };
         match self.plan_fold(f.i, (&f.place, f.places.as_slice()), (&f.region, &f.cuts), f.line, n, &f.bend, position)? {
-            Ok(plan) => Ok(self.apply_fold(f.i, plan)),
+            Ok(plan) => Ok(self.apply_fold(&f, plan)),
             Err(why) => err(why),
         }
     }
@@ -2047,7 +2103,9 @@ impl SurfaceSheet {
                 _ => None,
             })
             .collect();
-        Ok(FoldSetup { i, place, places: folded.places, region, cuts, line, across: d.perp(), bend, flat_area })
+        let piece =
+            dev.pieces.into_iter().find(|piece| piece.contains(&i)).ok_or_else(|| DocError::Invalid("the panel has no sheet piece".into()))?;
+        Ok(FoldSetup { i, piece, place, places: folded.places, region, cuts, line, across: d.perp(), bend, flat_area })
     }
 
     /// How much of the sheet lies on either side of a fold's line `x · across = from` in its
@@ -2583,6 +2641,23 @@ impl SurfaceSheet {
                 // Where it lies on the sheet's surface.
                 let w = here.point(Vec3::new(c.x, c.y, 0.0));
                 let of = if outline.iter().any(|q| q.dist(c) <= tol) { "the sheet's outline" } else { "a cut-out" };
+                // A chord spanning the opening cannot carry both pieces. Round up
+                // so that moving by the printed distance clears the corner.
+                if cut_outs {
+                    let clearance = (to_stay * 1000.0).ceil() / 1000.0;
+                    let advice = match solidcraft_kernel::affine::region_extent_along(region, n, tol) {
+                        Some((edge, _)) if s0 - clearance > edge + tol => {
+                            format!("To clear the opening, move the fold line at least {clearance:.3} mm toward the side that stays")
+                        }
+                        Some(_) => "There is too little room for the bend between the opening and the fixed edge".to_owned(),
+                        None => "Move the fold line clear of the opening".to_owned(),
+                    };
+                    return format!(
+                        "the bend zone ({ba:.3} mm wide) reaches a corner of {of} at ({:.3}, {:.3}, {:.3}). \
+                         One bend reaches separate pieces on the moving side. {advice}",
+                        w.x, w.y, w.z
+                    );
+                }
                 format!(
                     "the bend zone ({ba:.3} mm wide) reaches a corner of {of} at ({:.3}, {:.3}, {:.3}): \
                      move the fold line at least {to_fold:.3} mm toward the side that folds or {to_stay:.3} mm toward the side that stays",
@@ -3013,7 +3088,8 @@ impl SurfaceSheet {
 
     /// Makes the fold `plan` of panel `i` (see [`SurfaceSheet::add_fold`]). Returns the fold's
     /// first joint.
-    fn apply_fold(&mut self, i: usize, plan: FoldPlan) -> usize {
+    fn apply_fold(&mut self, f: &FoldSetup, plan: FoldPlan) -> usize {
+        let i = f.i;
         let FoldPlan { n, u, s0, ba, stays, stays_origin, moves, cuts, anchors, rips, moved_cuts, recesses, countersinks, loose, beads } = plan;
         let mut rip_origins = self.rip_origin_seeds();
         for (k, on_a, p) in anchors {
@@ -3106,6 +3182,14 @@ impl SurfaceSheet {
             if let Some(place) = self.places.get_mut(p) {
                 *place = None;
             }
+        }
+        // A return fold can carry the base panel with it (#32955). If the piece
+        // has lost its last placement, the stationary part of this panel still
+        // has its original chart. Other pieces have their own placements.
+        if !f.piece.iter().any(|&p| self.places.get(p).is_some_and(Option::is_some))
+            && let Some(place) = self.places.get_mut(i)
+        {
+            *place = Some(f.place);
         }
         j
     }
@@ -3229,6 +3313,9 @@ impl SurfaceSheet {
         }
         for (_, end) in &mut self.kept_ends {
             *end = !*end;
+        }
+        for (pair, _) in &mut self.junction_tears {
+            pair.swap(0, 1);
         }
         for c in &mut self.sheet.cuts {
             c.region = r(&c.region);
@@ -4750,6 +4837,7 @@ struct FoldPiece {
 /// panel's flat area.
 struct FoldSetup {
     i: usize,
+    piece: Vec<usize>,
     place: Rigid3,
     places: Vec<Option<Rigid3>>,
     region: Region2,
@@ -5760,7 +5848,6 @@ mod tests {
         for (value, expected) in [
             (serde_json::Value::Null, CornerJoinKind::Butt),
             (serde_json::json!("butt"), CornerJoinKind::Butt),
-            (serde_json::json!("miter"), CornerJoinKind::Miter),
             (serde_json::json!("partial_overlap"), CornerJoinKind::PartialOverlap),
             (serde_json::json!("full_overlap"), CornerJoinKind::FullOverlap),
         ] {
@@ -5838,7 +5925,7 @@ mod tests {
     fn corner_join_unused_overlap_is_not_evaluated() {
         use crate::walk::Walk;
 
-        for kind in [CornerJoinKind::Butt, CornerJoinKind::Miter, CornerJoinKind::FullOverlap] {
+        for kind in [CornerJoinKind::Butt, CornerJoinKind::FullOverlap] {
             let mut params = source_params();
             params.kind = kind;
             params.overlap = Some(serde_json::from_value(serde_json::json!("unused_length")).unwrap());
@@ -6081,13 +6168,12 @@ mod tests {
 
     #[test]
     fn corner_join_records_all_modes_and_covering_sides_on_the_surface_joint() {
-        for kind in [CornerJoinKind::Butt, CornerJoinKind::Miter, CornerJoinKind::PartialOverlap, CornerJoinKind::FullOverlap] {
+        for kind in [CornerJoinKind::Butt, CornerJoinKind::PartialOverlap, CornerJoinKind::FullOverlap] {
             for covering_joint in [0, 1] {
                 let mut sheet = corner_sheet();
                 sheet.set_corner_join([0, 1], covering_joint, kind, Some(1.0), None).unwrap();
                 let expected = match kind {
-                    CornerJoinKind::Butt => Lap::Overlap { covering_a: covering_joint == 0, amount: Some(0.0), gap: 0.5 },
-                    CornerJoinKind::Miter => Lap::Miter { gap: 0.5 },
+                    CornerJoinKind::Butt => Lap::Miter { gap: 0.5 },
                     CornerJoinKind::PartialOverlap => Lap::Overlap { covering_a: covering_joint == 0, amount: Some(1.0), gap: 0.5 },
                     CornerJoinKind::FullOverlap => Lap::Overlap { covering_a: covering_joint == 0, amount: None, gap: 0.5 },
                 };
@@ -6101,7 +6187,7 @@ mod tests {
         let mut sheet = corner_sheet();
         sheet.set_corner_join([0, 1], 0, CornerJoinKind::Butt, None, Some(0.8)).unwrap();
         let JointKind::Rip(rip) = &sheet.sheet.joints[2].kind else { panic!("the corner stays a rip") };
-        assert_eq!(rip.lap, Lap::Overlap { covering_a: true, amount: Some(0.0), gap: 0.8 });
+        assert_eq!(rip.lap, Lap::Miter { gap: 0.8 });
     }
 
     #[test]
@@ -6228,12 +6314,7 @@ mod tests {
 
         let gap = 0.5;
         let chord = 1e-3;
-        for (kind, overlap) in [
-            (CornerJoinKind::Butt, None),
-            (CornerJoinKind::Miter, None),
-            (CornerJoinKind::FullOverlap, None),
-            (CornerJoinKind::PartialOverlap, Some(1.0)),
-        ] {
+        for (kind, overlap) in [(CornerJoinKind::FullOverlap, None), (CornerJoinKind::PartialOverlap, Some(1.0))] {
             let (mut sheet, [covering, covered]) = unequal_corner(20.0, 20.0, std::f64::consts::FRAC_PI_4);
             sheet.set_corner_join([covering, covered], covering, kind, overlap, Some(gap)).unwrap();
             let solids = sheet.corner_panel_solids(&sheet.develop().unwrap()).unwrap();
@@ -6293,18 +6374,11 @@ mod tests {
                 for (kind, overlap, gap, cut) in [
                     (CornerJoinKind::FullOverlap, None, None, 0.0),
                     (CornerJoinKind::PartialOverlap, Some(1.0), Some(0.8), 1.0),
-                    (CornerJoinKind::Miter, None, None, 2.0 + 0.5 / 2.0_f64.sqrt()),
-                    (CornerJoinKind::Butt, None, None, 2.0),
+                    (CornerJoinKind::Butt, None, None, 2.0 + 0.5 / 2.0_f64.sqrt()),
                     (CornerJoinKind::FullOverlap, None, Some(0.8), 0.0),
                 ] {
                     sheet.set_corner_join(joints, joints[covering], kind, overlap, gap).unwrap();
-                    let cut = if kind == CornerJoinKind::Butt {
-                        2.0 + if taller == covering { 0.0 } else { gap.unwrap_or(0.5) }
-                    } else if kind != CornerJoinKind::Miter && taller != covering {
-                        2.0 + gap.unwrap_or(0.5)
-                    } else {
-                        cut
-                    };
+                    let cut = if kind != CornerJoinKind::Butt && taller != covering { 2.0 + gap.unwrap_or(0.5) } else { cut };
                     let panel = sheet.sheet.joints[joints[taller]].b.panel;
                     let corner = Vec2::new(if taller == 0 { 120.0 - cut } else { cut }, -40.0);
                     assert!(
@@ -6326,18 +6400,15 @@ mod tests {
     }
 
     #[test]
-    fn corner_join_slanted_unequal_height_modes_restore_the_original_miter_contour() {
+    fn corner_join_slanted_unequal_height_modes_restore_the_original_butt_contour() {
         for angle in [72.0_f64, 108.0] {
             for heights in [(40.0, 20.0), (20.0, 40.0)] {
                 let (mut sheet, joints) = unequal_corner(heights.0, heights.1, angle.to_radians());
                 let original = sheet.sheet.panels.clone();
                 for covering in joints {
-                    for (kind, overlap) in [
-                        (CornerJoinKind::FullOverlap, None),
-                        (CornerJoinKind::PartialOverlap, Some(1.0)),
-                        (CornerJoinKind::Butt, None),
-                        (CornerJoinKind::Miter, None),
-                    ] {
+                    for (kind, overlap) in
+                        [(CornerJoinKind::FullOverlap, None), (CornerJoinKind::PartialOverlap, Some(1.0)), (CornerJoinKind::Butt, None)]
+                    {
                         sheet.set_corner_join(joints, covering, kind, overlap, None).unwrap();
                         let folded = sheet.build().unwrap();
                         assert!(folded.face_count() > 0, "{angle} {heights:?} {covering} {kind:?}");
@@ -6347,7 +6418,7 @@ mod tests {
                         assert!((sheet.regions.iter().map(Region2::area).sum::<f64>() - area).abs() < 1e-9);
                         sheet.unfolded = false;
                         assert_eq!(sheet.build().unwrap().face_count(), folded.face_count());
-                        if kind == CornerJoinKind::Miter {
+                        if kind == CornerJoinKind::Butt {
                             for (before, after) in original.iter().zip(&sheet.sheet.panels) {
                                 assert_eq!(before.region.outer.segs.len(), after.region.outer.segs.len());
                                 for segment in &before.region.outer.segs {
@@ -6384,7 +6455,7 @@ mod tests {
 
     #[test]
     fn corner_join_record_survives_body_rebuild_unfold_and_refold() {
-        for kind in [CornerJoinKind::Butt, CornerJoinKind::Miter, CornerJoinKind::PartialOverlap, CornerJoinKind::FullOverlap] {
+        for kind in [CornerJoinKind::Butt, CornerJoinKind::PartialOverlap, CornerJoinKind::FullOverlap] {
             for covering in [0, 1] {
                 let mut sheet = corner_sheet();
                 sheet.places[0] = Some(Rigid3::IDENTITY);

@@ -318,6 +318,21 @@ impl Body {
         }
     }
 
+    /// Bounds guaranteed to contain every point of `self`, paired with whether they are exact.
+    ///
+    /// # Errors
+    /// As [`Body::exact_bounds`].
+    pub fn conservative_bounds(&self) -> Result<(cad_geom::Aabb3, bool)> {
+        self.exact_bounds().map(|bb| (bb, true))
+    }
+
+    /// Identity of the bounds cell that would be measured if [`Body::conservative_bounds`] ran
+    /// now, or `None` when bounds are already available without calling the kernel.
+    #[must_use]
+    pub fn cold_bounds_key(&self) -> Option<usize> {
+        None
+    }
+
     /// The box its kernel gives, to frame a view; empty (counted) where it gives none.
     #[must_use]
     pub fn outline_bounds(&self) -> cad_geom::Aabb3 {
@@ -1278,6 +1293,12 @@ impl Body {
     #[must_use]
     pub fn face_and_dist_at(&self, _p: Vec3, _tol: f64) -> Option<(f64, usize)> {
         unanswered("Body::face_and_dist_at", None)
+    }
+
+    /// Batched face picks are unavailable in the stub build.
+    #[must_use]
+    pub fn try_faces_at(&self, _points: &[Vec3], _tol: f64) -> Option<Vec<Option<usize>>> {
+        unanswered("Body::try_faces_at", None)
     }
 
     /// Each face's box: none in the stub build.

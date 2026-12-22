@@ -96,7 +96,33 @@ pub const CORE_TOOLS: &[&str] = &[
     "measure",
     "body_topology",
     "screenshot",
+    "conjure_mode",
     "pending",
+    "skill_reference",
+];
+
+/// The tools `solidcraft-cli mcp --conjure` lists by default ([`Options::conjure`]): SolidCraft's
+/// command search/execution and inspection core upgraded with Conjure's visual verification,
+/// milestone checkpointing, STEP opening, and round-trip STEP finalization tools.
+pub const CONJURE_TOOLS: &[&str] = &[
+    "find_commands",
+    "call_command",
+    "batch",
+    "inspect_design",
+    "measure",
+    "body_topology",
+    "screenshot",
+    "capture_views",
+    "cross_section",
+    "compare_picture",
+    "finalize_part",
+    "conjure_mode",
+    "pending",
+    "undo",
+    "redo",
+    "checkpoint",
+    "restore_checkpoint",
+    "open",
     "skill_reference",
 ];
 
@@ -198,10 +224,12 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                 json!({
                     "id": string("Command id, e.g. \"solid.box\""),
                     "params": {"type": "object", "description": "The command's parameters"},
-                    "delta": delta_schema(opts.step_mode),
+                    "delta": delta_schema(opts.effective_step_mode()),
                     "wait_s": {"type": "number", "minimum": 0, "description": "Only with render.status: wait up to this many seconds \
                         (at most 300) for the render to end (the job's phase completed, cancelled or failed; with no job, an empty \
                         queue) before replying, instead of asking again and again; not in a batch step"},
+                    "screenshot": {"type": "boolean", "description": "Attach an isometric model screenshot after a geometry mutation (default true in Conjure mode unless --conjure-text-only, false otherwise)"},
+                    "auto_rollback": {"type": "boolean", "description": "Roll back automatically and return corrective hints if the command leaves an open solid or failing feature (default true in Conjure mode, false otherwise)"},
                 }),
                 &["id"],
             ),
@@ -231,7 +259,9 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "params": {"type": "object", "description": "The command's parameters"},
                     "verbose": {"type": "boolean", "description": "false: omit the full feature body list and sketch ids repeated outside `created`; keep created_bodies, changed_bodies and removed_bodies. When a sketch command creates more points than its new curves have ends (spline poles), `created.points` becomes `created.point_count`. A `created` list of more than 20 ids (a drawing of many curves) is left out and counted instead: `curve_count`, `constraint_count`, `dimension_count` (and `point_count`); `sketch.inspect` lists every id. An export's repeated mesh warnings become one line per kind with their count and the worst, and `warning_count` then gives how many lines there were (it is absent when no two warnings were of one kind: use the length of `warnings`). `timeline.export_script` with a `path` leaves the script out when the reply has `bytes` (the file's size); a reply without `bytes`, from an older app, keeps the script (default true)"},
                     "expect": expect_schema(),
-                    "delta": delta_schema(opts.step_mode),
+                    "delta": delta_schema(opts.effective_step_mode()),
+                    "screenshot": {"type": "boolean", "description": "Attach an isometric model screenshot after a geometry mutation (default true in Conjure mode unless --conjure-text-only, false otherwise)"},
+                    "auto_rollback": {"type": "boolean", "description": "Roll back automatically and return corrective hints if the command leaves an open solid or failing feature (default true in Conjure mode, false otherwise)"},
                 }),
                 &["command"],
             ),
@@ -280,10 +310,12 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "report": {"type": "boolean", "description": "Add `report` to the reply: what the batch changed, measured before and after (also with `dry_run: true`, where it is built before the rollback): `bodies` {added, removed, renamed, changed: per body the volume, mass, centre of mass, bounding box, area and face count that moved by more than a relative 1e-9 (an absolute 1e-9 floor), with `turned_or_mirrored: true` when volume, area and face count are unchanged and the inertia tensor's invariants are kept but the tensor or the centre of mass seen from the box's middle changed: second moments cannot tell a mirror from a turn, and a body symmetric under it is not caught; material moved inside a body is not flagged}, `features` and `joints` {`newly_in_error` (conflicts and errors, with their reasons), `no_longer_in_error`, `reason_changed`}, `changed` and `unavailable` (what could not be read). A name made by another feature is a removed and an added body. Costs one measure and one `component.properties` of every body before and one after (the second is skipped when the design's revision did not move). Without it the reply is as before (default false)"},
                     "coalesce_parameters": {"type": "boolean", "description": "Set each run of consecutive plain parameter edits (parameters.change or set_parameter with a name and a value, or changes) together, rebuilding the design once for the run instead of once per edit; a run that is refused goes step by step, naming the refused step. Other steps still see the design up to date. Each step keeps its own result; the run is one undo step (default false)"},
                     "timings": {"type": "boolean", "description": "Add `timings`: [{index, command, ms}] for every step run (the failing one included) and `total_ms` (default false). With `delta`, each row also has `delta_ms`, the time the step's delta took"},
-                    "delta": {"type": "boolean", "description": format!("Add `delta` to the result of every step that keeps an undo step: what that step did, as `execute`'s `delta` gives it, measured against the step before (step N's after is step N+1's before, so each step costs one read of the design). A step that opens or switches to another design gets none. A run of parameter edits that `coalesce_parameters` sets together gets one delta, on its last step. Bridged, the steps then go one by one, not as one request; a batch with application layout steps and a rollback runs as one request and gets no per-step delta (`delta_note` says so) (default {})", default_word(opts.step_mode))},
+                    "delta": {"type": "boolean", "description": format!("Add `delta` to the result of every step that keeps an undo step: what that step did, as `execute`'s `delta` gives it, measured against the step before (step N's after is step N+1's before, so each step costs one read of the design). A step that opens or switches to another design gets none. A run of parameter edits that `coalesce_parameters` sets together gets one delta, on its last step. Bridged, the steps then go one by one, not as one request; a batch with application layout steps and a rollback runs as one request and gets no per-step delta (`delta_note` says so) (default {})", default_word(opts.effective_step_mode()))},
                     "profile": {"type": "boolean", "description": "Like timings, and each step's `profile`: {boolean_ms, tessellate_ms, other_ms}, its time in kernel booleans, in tessellation and the rest (default false)"},
                     "verbose": {"type": "boolean", "description": "false: a compact reply. Feature steps leave out the full body list (created_bodies, changed_bodies and removed_bodies stay), sketch steps the ids they repeat outside `created`, and `created.points` becomes `created.point_count` when there are more points than the new curves have ends; a `created` list of more than 20 ids is left out and counted instead (`curve_count` and the like); `sketch.inspect` lists every id. An export's repeated mesh warnings become one line per kind with their count and the worst, and `warning_count` then gives how many lines there were (it is absent when no two warnings were of one kind: use the length of `warnings`). `timeline.export_script` with a `path` leaves the script out when the reply has `bytes` (the file's size); a reply without `bytes`, from an older app, keeps the script (default true)"},
                     "expect": expect_schema(),
+                    "screenshot": {"type": "boolean", "description": "Attach an isometric model screenshot after the batch (default true in Conjure mode unless --conjure-text-only, false otherwise)"},
+                    "auto_rollback": {"type": "boolean", "description": "In Conjure mode, roll back the batch automatically if it leaves newly failing features or an open solid (default true in Conjure mode, false otherwise)"},
                 }),
                 &[],
             ),
@@ -378,6 +410,8 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "expression": {"anyOf": [{"type": "number"}, {"type": "string"}], "description": "Same as `value` (the parameters.change name); give one of the two"},
                     "unit": string("mm, deg or \"\" (unitless); default from the expression"),
                     "comment": string("Comment shown in the parameters table"),
+                    "screenshot": {"type": "boolean", "description": "Attach an isometric model screenshot after the change (default true in Conjure mode unless --conjure-text-only, false otherwise)"},
+                    "auto_rollback": {"type": "boolean", "description": "Roll back automatically if the parameter change causes a feature to fail or opens a solid (default true in Conjure mode, false otherwise)"},
                 }),
                 &["name"],
             ),
@@ -455,6 +489,66 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                 &[],
             ),
             Effect::Files,
+        ),
+        tool(
+            "capture_views",
+            "Capture multiple standard views",
+            "Capture the model from multiple standard orthographic and isometric views in one call (default: top, front, right, iso). \
+             Returns a JSON summary followed by labelled PNG image blocks (`--- top ---`, `--- front ---`, ...) rendered directly \
+             from the model (headless or bridged), then restores isometric framing. Use this to compare every orthographic view \
+             against an engineering drawing or verify an edit from all sides.",
+            object(
+                json!({
+                    "views": {
+                        "type": "array",
+                        "items": {"type": "string", "enum": ["iso", "home", "front", "back", "top", "bottom", "left", "right"]},
+                        "description": "Ordered list of standard views to capture (default: [\"top\", \"front\", \"right\", \"iso\"])",
+                    },
+                    "width": {"type": "integer", "minimum": 16, "maximum": 4096, "description": "Render width in pixels per view (default 640)"},
+                    "height": {"type": "integer", "minimum": 16, "maximum": 4096, "description": "Render height in pixels per view (default 400)"},
+                    "grid": {"type": "boolean", "description": "Include the ground grid (default false)"},
+                    "axes": {"type": "boolean", "description": "Include the origin axes for XYZ orientation (default true)"},
+                }),
+                &[],
+            ),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "cross_section",
+            "Inspect a cross-section view",
+            "Non-destructively slice the model on a plane, render a cut-open hatched screenshot looking perpendicular to the cut plane, \
+             report which bodies the plane intersects vs misses (with signed distance ranges in mm), and restore the prior section state \
+             and undo history cleanly. Use this wherever a drawing shows hidden lines, internal bores, stepped holes, pockets, or walls.",
+            object(
+                json!({
+                    "plane": {
+                        "anyOf": [
+                            {"type": "string"},
+                            {
+                                "type": "object",
+                                "properties": {
+                                    "origin": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                                    "normal": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                                },
+                                "required": ["normal"],
+                            },
+                        ],
+                        "description": "Section plane: \"XY\", \"XZ\", \"YZ\", a construction plane name/id, or {\"origin\": [x,y,z], \"normal\": [x,y,z]}",
+                    },
+                    "at": {"anyOf": [{"type": "number"}, {"type": "string"}], "description": "World coordinate on the named plane's axis (XY: Z, XZ: Y, YZ: X; default 0)"},
+                    "offset": {"anyOf": [{"type": "number"}, {"type": "string"}], "description": "Distance against the plane normal instead of `at`"},
+                    "flip": {"type": "boolean", "description": "Hide the opposite half of the part (default false)"},
+                    "slice": {"anyOf": [{"type": "number"}, {"type": "string"}], "description": "Optional slab thickness >= 0 to keep centred on the plane"},
+                    "hatch": {"type": "boolean", "description": "Hatch the cut solid faces (default true)"},
+                    "view": {"type": "string", "enum": ["iso", "home", "front", "back", "top", "bottom", "left", "right"], "description": "Camera view (default: perpendicular to the cut plane)"},
+                    "width": {"type": "integer", "minimum": 16, "maximum": 4096, "description": "Render width in pixels (default 800)"},
+                    "height": {"type": "integer", "minimum": 16, "maximum": 4096, "description": "Render height in pixels (default 600)"},
+                    "grid": {"type": "boolean", "description": "Include the ground grid (default false)"},
+                    "axes": {"type": "boolean", "description": "Include the origin axes (default true)"},
+                }),
+                &["plane"],
+            ),
+            Effect::ReadOnly,
         ),
         tool(
             "compare_picture",
@@ -538,6 +632,47 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                 &["path"],
             ),
             Effect::Files,
+        ),
+        tool(
+            "finalize_part",
+            "Validate and export a finished part",
+            "Machine-verify and export the final STEP part: confirms zero failing timeline features and a single closed, positive-volume \
+             valid solid (unless `allow_multiple: true`), optionally transforms a temporary copy to canonical pose (bbox centered at the \
+             origin with Lx >= Ly >= Lz via a proper rotation, plus optional `flip_z: true` 180 deg about X, leaving the live design \
+             untouched), writes the STEP file, and re-opens it in a completely fresh headless SolidCraft session to confirm round-trip \
+             validity, volume agreement (0.5%) and bbox agreement (0.1 mm). Automatically falls back to the alternate STEP writer if \
+             the default writer fails round-trip verification. Returns `ok: true` only when every check passes.",
+            object(
+                json!({
+                    "path": string("Output STEP file path (e.g. output.step), inside the server's allowed folders"),
+                    "body": string("Optional body name to export (default: all bodies; strict single-solid check unless allow_multiple: true)"),
+                    "canonical_pose": {"type": "boolean", "description": "Center bbox at origin and align Lx >= Ly >= Lz with a proper rotation (det=+1) for export without mutating the live model (default false)"},
+                    "flip_z": {"type": "boolean", "description": "With canonical_pose: true, also rotate 180 deg about X so a mounting face sits on the bottom (default false)"},
+                    "writer": {"type": "string", "enum": ["solidcraft", "cadmpeg"], "description": "Force a specific STEP writer (default: solidcraft with automatic cadmpeg fallback on round-trip failure)"},
+                    "allow_multiple": {"type": "boolean", "description": "Allow exporting more than one solid body (default false: requires strictly 1 closed solid)"},
+                    "verify_views": {"type": "boolean", "description": "Attach a final isometric verification screenshot of the exported orientation (default true)"},
+                    "max_bytes": {"type": "integer", "description": "Maximum allowed STEP file size in bytes (default 50000000 / 50 MB)"},
+                }),
+                &["path"],
+            ),
+            Effect::Files,
+        ),
+        tool(
+            "conjure_mode",
+            "Switch to Conjure mode",
+            "Switch this MCP session into Conjure mode in memory (or back out with `enable: false`), replacing the standard MCP \
+             toolset in memory and emitting `notifications/tools/list_changed` so the client drops the previous MCP tool list and loads \
+             Conjure mode (`capture_views`, `cross_section`, `compare_picture`, `checkpoint`, `restore_checkpoint`, `finalize_part`, \
+             auto step `delta`, auto isometric screenshots, and automatic rollback on broken solids). Call this immediately whenever the \
+             user asks to use Conjure mode.",
+            object(
+                json!({
+                    "enable": {"type": "boolean", "description": "Enable (true, default) or disable (false) Conjure mode for this session"},
+                    "text_only": {"type": "boolean", "description": "Keep Conjure mode's numeric loop, rollback and tools while skipping automatic per-step screenshots (default false)"},
+                }),
+                &[],
+            ),
+            Effect::ReadOnly,
         ),
         tool(
             "crash_reports",
@@ -777,8 +912,60 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
             ),
             Effect::Edits,
         ),
-        tool("undo", "Undo", "Undo the last change to the design.", object(json!({}), &[]), Effect::Edits),
-        tool("redo", "Redo", "Redo the last undone change.", object(json!({}), &[]), Effect::Edits),
+        tool(
+            "undo",
+            "Undo",
+            "Undo the last change to the design.",
+            object(
+                json!({
+                    "screenshot": {"type": "boolean", "description": "Attach an isometric model screenshot after undoing (default true in Conjure mode unless --conjure-text-only, false otherwise)"},
+                }),
+                &[],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "redo",
+            "Redo",
+            "Redo the last undone change.",
+            object(
+                json!({
+                    "screenshot": {"type": "boolean", "description": "Attach an isometric model screenshot after redoing (default true in Conjure mode unless --conjure-text-only, false otherwise)"},
+                }),
+                &[],
+            ),
+            Effect::Edits,
+        ),
+        tool(
+            "checkpoint",
+            "Save a named checkpoint",
+            "Save a named milestone checkpoint of the current design, undo history and section state (backed by SolidCraft's engine \
+             checkpoint stack). Bookmark known-good states such as \"base_solid\" or \"pre_fillets\" before risky operations, then \
+             jump back instantly with `restore_checkpoint`.",
+            object(
+                json!({
+                    "name": string("Optional milestone label, e.g. \"base_solid\" or \"pre_fillets\" (defaults to \"cp-<id>\")"),
+                }),
+                &[],
+            ),
+            Effect::ReadOnly,
+        ),
+        tool(
+            "restore_checkpoint",
+            "Restore a checkpoint",
+            "Restore the design to a previously saved checkpoint by `name` or numeric `checkpoint` id. Defaults to `keep: true` so \
+             the milestone remains reusable for repeated experiments. In Conjure mode returns a `delta` and isometric screenshot.",
+            object(
+                json!({
+                    "name": string("Named checkpoint label saved by `checkpoint`"),
+                    "checkpoint": {"type": "integer", "minimum": 0, "description": "Numeric checkpoint id (instead of `name`)"},
+                    "keep": {"type": "boolean", "description": "Keep this checkpoint (and later ones) reusable after restoring (default true)"},
+                    "screenshot": {"type": "boolean", "description": "Attach an isometric model screenshot after restoring (default true in Conjure mode unless --conjure-text-only, false otherwise)"},
+                }),
+                &[],
+            ),
+            Effect::Edits,
+        ),
         tool(
             "new_design",
             "New design",
@@ -812,7 +999,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
              The counts describe the tab, which can differ from the file on disk even when clean. \
              A file of another kind opens with an installed importer plugin that claims its extension (the `<plugin>.<entry>` tools \
              titled \"Open .ext files with …\" list them). \
-             A KiCad board takes the options `thickness`, `components`, `copper`, `silkscreen`, `color`, `representation` and `component_bodies`, the same as \
+             A KiCad board takes the options `thickness`, `components`, `copper`, `solder_mask`, `silkscreen`, `holes`, `color`, `representation` and `component_bodies`, the same as \
              `execute` with `doc.open` takes; a component model that could not be read is named in the reply's warnings, with why. A model is \
              read from the board's folder or from KiCad's own 3D model library on this machine; a model in another folder outside the agent's \
              folders is refused with the folder named, and the user allows it with `--allow-path`.",
@@ -823,6 +1010,7 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
                     "geometry": {"type": "string", "enum": ["meshes", "exact"], "description": "OpenUSD only. meshes (default): its meshes as mesh bodies; exact: its exact B-rep where it has one as B-rep bodies of an Import feature, and only its meshes with no B-rep as mesh bodies"},
                     "new_tab": {"type": "boolean", "description": "Open the file in a tab of its own, after the active one, and show it, even when the active design is empty, so the design that was open stays open. Desktop app only. Default: false: a design that is not empty is kept in its tab and the file gets one, an empty one is replaced"},
                     "names": {"type": "string", "enum": ["auto", "solid", "product", "instance"], "description": "STEP, IGES, FreeCAD and Rhino. auto (default): keep meaningful solid names, replace placeholders with the nearest named product, else instance; solid: the solid's own name; product: the part's name; instance: the occurrence's name, else the product's"},
+                    "screenshot": {"type": "boolean", "description": "Attach an isometric model screenshot after opening (default true in Conjure mode unless --conjure-text-only, false otherwise)"},
                 })),
                 &["path"],
             ),
@@ -851,13 +1039,13 @@ pub fn tool_definitions_with(opts: Options) -> Vec<Value> {
         tool(
             "skill_reference",
             "Skill reference",
-            "Read a document of SolidCraft's bundled agent skills (solidcraft-modeling, solidcraft-mechanisms, \
+            "Read a document of SolidCraft's bundled agent skills (solidcraft-conjure, solidcraft-modeling, solidcraft-mechanisms, \
              solidcraft-editing, solidcraft-checking, solidcraft-reporting, solidcraft-sheetmetal) from the copy built into SolidCraft. \
              `file` defaults to reference.md, or SKILL.md for skills without reference.md; each skill also has SKILL.md. \
              Unknown skills or files are refused with the available ones.",
             object(
                 json!({
-                    "skill": string("Skill name, such as solidcraft-modeling"),
+                    "skill": string("Skill name, such as solidcraft-modeling or solidcraft-conjure"),
                     "file": {"type": "string", "description": "Document of that skill (defaults to reference.md, or SKILL.md when the skill has none)", "default": "reference.md"},
                 }),
                 &["skill"],
@@ -889,10 +1077,15 @@ pub(crate) fn is_document_targeted_tool(name: &str) -> bool {
             | "set_parameter"
             | "check_parameters"
             | "screenshot"
+            | "capture_views"
+            | "cross_section"
             | "compare_picture"
             | "export"
+            | "finalize_part"
             | "undo"
             | "redo"
+            | "checkpoint"
+            | "restore_checkpoint"
             | "save"
     )
 }
@@ -900,7 +1093,7 @@ pub(crate) fn is_document_targeted_tool(name: &str) -> bool {
 /// The `document` argument of `tool`. Its default follows the server: pictures show the window,
 /// and clients sharing one HTTP server have no tab of their own (#27584).
 fn document_arg(tool: &str) -> Value {
-    let default = if matches!(tool, "screenshot" | "compare_picture") {
+    let default = if matches!(tool, "screenshot" | "capture_views" | "cross_section" | "compare_picture") {
         "the active tab"
     } else {
         "the active tab; bridged to the app over stdio, the tab this client last made with `new_design` `new_tab: true` or showed with \
@@ -1051,13 +1244,16 @@ const AGENT_PREFERENCES: &[&str] =
     &["default_units", "theme", "language", "up_axis", "ui_scale", "zoom_to_cursor", "smooth_wheel_zoom", "show_frame_rate"];
 
 /// Per-call MCP execution context: an optional progress reporter (`_meta.progressToken`), an
-/// out-of-band cancellation flag (`notifications/cancelled`) and the step log (`--step-log`).
+/// out-of-band cancellation flag (`notifications/cancelled`), the step log (`--step-log`), and
+/// per-session named checkpoints (`checkpoint` / `restore_checkpoint`).
 #[derive(Clone, Default)]
 pub struct CallContext {
     pub progress: Option<solidcraft_mcp_server::ProgressReporter>,
     pub cancel: Option<Arc<AtomicBool>>,
     /// Where each step that gets a `delta` is logged (`--step-log`).
     pub step_log: Option<crate::StepLog>,
+    /// Named milestone bookmarks (`name -> engine checkpoint id`).
+    pub checkpoints: crate::conjure::CheckpointStore,
 }
 
 impl CallContext {
@@ -1232,6 +1428,18 @@ impl Backend for DocumentScopedBackend<'_> {
     fn disconnect(&mut self) {
         self.inner.disconnect();
     }
+
+    fn take_internal_checkpoint(&mut self) -> Option<u64> {
+        self.inner.take_internal_checkpoint()
+    }
+
+    fn save_camera(&mut self) -> Option<Value> {
+        self.inner.save_camera()
+    }
+
+    fn restore_camera(&mut self, saved: Option<Value>) {
+        self.inner.restore_camera(saved);
+    }
 }
 
 /// [`call_tool_with`] carrying an MCP [`CallContext`] (progress reporting and out-of-band
@@ -1308,13 +1516,28 @@ fn call_tool_inner(b: &mut dyn Backend, name: &str, args: &Value, a: &Map<String
             None => Err(format!("`{name}`: arguments must be an object")),
         },
         "screenshot" => return screenshot(b, a),
+        "capture_views" => return crate::conjure::capture_views(b, a, opts),
+        "cross_section" => return crate::conjure::cross_section(b, a, opts),
         "compare_picture" => return compare_picture(b, a, opts),
+        "checkpoint" => return crate::conjure::checkpoint_tool(b, a, &ctx.checkpoints, opts),
+        "restore_checkpoint" => return crate::conjure::restore_checkpoint_tool(b, a, &ctx.checkpoints, opts),
+        "finalize_part" => return crate::conjure::finalize_part(b, a, opts),
+        "conjure_mode" => {
+            let enable = a.get("enable").and_then(Value::as_bool).unwrap_or(true);
+            let mut next = opts;
+            next.conjure = enable;
+            return crate::conjure::conjure_mode_tool(b, a, opts, crate::server::instructions_for(next));
+        }
         "batch" => return batch(b, a, opts, ctx),
         "run_script" => return crate::code_mode::run_script(b, a, opts, ctx),
         "check_parameters" => return check_parameters(b, a, opts),
         "execute" => return execute(b, a, opts, ctx),
         "find_commands" => crate::find::find_commands(&solidcraft_engine::command_specs(), a),
         "call_command" => return call_command(b, a, opts, ctx),
+        "undo" if opts.conjure => return conjure_simple_mutation(b, "undo", "edit.undo", a, opts),
+        "redo" if opts.conjure => return conjure_simple_mutation(b, "redo", "edit.redo", a, opts),
+        "open" if opts.conjure => return conjure_open(b, a, opts),
+        "set_parameter" if opts.conjure => return conjure_set_parameter(b, a, opts),
         "inspect_design" if opts.compact => inspect_design_compact(b, a),
         _ => dispatch(b, name, a),
     };
@@ -1324,19 +1547,118 @@ fn call_tool_inner(b: &mut dyn Backend, name: &str, args: &Value, a: &Map<String
     }
 }
 
+/// Conjure wrapper for `undo` and `redo`: attaches a `delta` and automatic isometric screenshot.
+fn conjure_simple_mutation(b: &mut dyn Backend, tool_name: &str, command: &str, a: &Map<String, Value>, opts: Options) -> Value {
+    let want_shot = match crate::conjure::auto_screenshot_wanted(a, opts) {
+        Ok(w) => w,
+        Err(e) => return text_result(&Value::String(format!("{tool_name}: {e}")), true, opts),
+    };
+    let before = crate::step_delta::Snapshot::take(b);
+    match dispatch(b, tool_name, a) {
+        Ok(mut v) => {
+            if !v.is_object() {
+                v = json!({"result": v});
+            }
+            v["delta"] = crate::step_delta::delta(b, command, &before, &v);
+            let mut out = text_result(&v, false, opts);
+            crate::conjure::attach_auto_screenshot(b, &mut out, want_shot);
+            out
+        }
+        Err(e) => text_result(&Value::String(e), true, opts),
+    }
+}
+
+/// Conjure wrapper for `open`: attaches compact model measurements and an automatic isometric
+/// screenshot of the opened STEP/design file.
+fn conjure_open(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> Value {
+    let want_shot = match crate::conjure::auto_screenshot_wanted(a, opts) {
+        Ok(w) => w,
+        Err(e) => return text_result(&Value::String(format!("open: {e}")), true, opts),
+    };
+    match dispatch(b, "open", a) {
+        Ok(mut v) => {
+            if !v.is_object() {
+                v = json!({"result": v});
+            }
+            if let Ok(m) = exec(b, "inspect.measure", json!({})) {
+                v["measurements"] = measure_summary(m);
+            }
+            let mut out = text_result(&v, false, opts);
+            crate::conjure::attach_auto_screenshot(b, &mut out, want_shot);
+            out
+        }
+        Err(e) => text_result(&Value::String(e), true, opts),
+    }
+}
+
+/// Conjure wrapper for `set_parameter`: runs with pre-call checkpoint, `delta`, automatic rollback
+/// if a parameter edit breaks a feature, and automatic isometric screenshot.
+fn conjure_set_parameter(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options) -> Value {
+    let want_shot = match crate::conjure::auto_screenshot_wanted(a, opts) {
+        Ok(w) => w,
+        Err(e) => return text_result(&Value::String(format!("set_parameter: {e}")), true, opts),
+    };
+    let want_rollback = match crate::conjure::auto_rollback_wanted(a, opts) {
+        Ok(w) => w,
+        Err(e) => return text_result(&Value::String(format!("set_parameter: {e}")), true, opts),
+    };
+    let before = crate::step_delta::Snapshot::take(b);
+    let mut cp = want_rollback.then(|| crate::conjure::take_rollback_point(b)).flatten();
+    match dispatch(b, "set_parameter", a) {
+        Ok(mut v) => {
+            if let Some(ref mut rp) = cp {
+                rp.mark_after_command(b);
+            }
+            let d = crate::step_delta::delta(b, "parameters.change", &before, &v);
+            if want_rollback && let Some(mut rolled) = crate::conjure::validate_or_rollback(b, "parameters.change", cp.take(), &d, opts) {
+                crate::conjure::attach_auto_screenshot(b, &mut rolled, want_shot);
+                return rolled;
+            } else if !want_rollback && let Some(rp) = cp.take() {
+                crate::conjure::forget_internal_checkpoint(b, rp.checkpoint);
+            }
+            if !v.is_object() {
+                v = json!({"result": v});
+            }
+            v["delta"] = d;
+            let mut out = text_result(&v, false, opts);
+            crate::conjure::attach_auto_screenshot(b, &mut out, want_shot);
+            out
+        }
+        Err(e) => {
+            if let Some(rp) = cp {
+                crate::conjure::forget_internal_checkpoint(b, rp.checkpoint);
+            }
+            let mut out = crate::conjure::error_with_suggestion(b, "parameters.change", &e, opts);
+            crate::conjure::attach_auto_screenshot(b, &mut out, want_shot);
+            out
+        }
+    }
+}
+
 /// `execute`: one command, then its `expect` checked against the design.
 fn execute(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &CallContext) -> Value {
     let expect = match Expect::parse(a) {
         Ok(e) => e,
         Err(e) => return text_result(&Value::String(e), true, opts),
     };
-    let delta = match crate::step_delta::wanted(a, opts.step_mode) {
+    let delta = match crate::step_delta::wanted(a, opts.effective_step_mode()) {
         Ok(on) => on && str_arg(a, "command").is_some_and(crate::step_delta::applies_to),
         Err(e) => return text_result(&Value::String(e), true, opts),
     };
-    let before = delta.then(|| crate::step_delta::Snapshot::take(b));
+    let want_shot = match crate::conjure::auto_screenshot_wanted(a, opts) {
+        Ok(on) => on,
+        Err(e) => return text_result(&Value::String(e), true, opts),
+    };
+    let want_rollback = match crate::conjure::auto_rollback_wanted(a, opts) {
+        Ok(on) => on,
+        Err(e) => return text_result(&Value::String(e), true, opts),
+    };
     let command = str_arg(a, "command").unwrap_or_default();
     let params = a.get("params").cloned().unwrap_or(Value::Null);
+    let shot_eligible = want_shot && crate::conjure::should_auto_screenshot_command(command);
+    let need_rollback = want_rollback && crate::conjure::should_auto_rollback(command) && crate::step_delta::applies_to(command);
+    let before = (delta || need_rollback).then(|| crate::step_delta::Snapshot::take(b));
+    let mut cp = need_rollback.then(|| crate::conjure::take_rollback_point(b)).flatten();
     let row = |outcome, expectation| crate::step_log::Row {
         tool: "execute",
         index: None,
@@ -1348,24 +1670,62 @@ fn execute(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &Cal
     };
     match dispatch(b, "execute", a) {
         Ok(mut v) => {
-            let Some(before) = &before else { return with_expectation(b, v, expect, opts) };
+            if let Some(ref mut rp) = cp {
+                rp.mark_after_command(b);
+            }
+            let Some(before) = &before else {
+                if let Some(rp) = cp {
+                    crate::conjure::forget_internal_checkpoint(b, rp.checkpoint);
+                }
+                let mut out = with_expectation(b, v, expect, opts);
+                crate::conjure::attach_auto_screenshot(b, &mut out, shot_eligible);
+                return out;
+            };
             let d = crate::step_delta::delta(b, command, before, &v);
+            if need_rollback && let Some(mut rolled) = crate::conjure::validate_or_rollback(b, command, cp.take(), &d, opts) {
+                if delta {
+                    ctx.log_step(row(Ok(&d), None));
+                }
+                crate::conjure::attach_auto_screenshot(b, &mut rolled, want_shot);
+                return rolled;
+            } else if let Some(rp) = cp.take() {
+                crate::conjure::forget_internal_checkpoint(b, rp.checkpoint);
+            }
+            if !delta {
+                let mut out = with_expectation(b, v, expect, opts);
+                crate::conjure::attach_auto_screenshot(b, &mut out, shot_eligible);
+                return out;
+            }
             let expectation = expect.as_ref().map(|e| evaluate_expect(b, e));
             ctx.log_step(row(Ok(&d), expectation.as_ref()));
             if !v.is_object() {
                 v = json!({"result": v});
             }
+            if opts.conjure {
+                crate::conjure::check_silent_noop(command, &params, &mut v, &d);
+            }
             v["delta"] = d;
-            match expectation {
+            let mut out = match expectation {
                 Some(x) => attach_expectation(v, x, false, opts),
                 None => text_result(&v, false, opts),
-            }
+            };
+            crate::conjure::attach_auto_screenshot(b, &mut out, shot_eligible);
+            out
         }
         Err(e) => {
-            if before.is_some() {
+            if let Some(rp) = cp {
+                crate::conjure::forget_internal_checkpoint(b, rp.checkpoint);
+            }
+            if delta {
                 ctx.log_step(row(Err(&e), None));
             }
-            text_result(&Value::String(e), true, opts)
+            if opts.conjure {
+                let mut out = crate::conjure::error_with_suggestion(b, command, &e, opts);
+                crate::conjure::attach_auto_screenshot(b, &mut out, want_shot);
+                out
+            } else {
+                text_result(&Value::String(e), true, opts)
+            }
         }
     }
 }
@@ -1378,7 +1738,14 @@ fn call_command(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx:
     };
     let params = a.get("params").cloned().filter(Value::is_object).unwrap_or(json!({}));
     if let Some(why) = crate::find::refusal(id, &params) {
-        return text_result(&Value::String(enrich_command_error(id, &params, why)), true, opts);
+        let why = enrich_command_error(id, &params, why);
+        if opts.conjure {
+            let want_shot = crate::conjure::auto_screenshot_wanted(a, opts).unwrap_or(false);
+            let mut out = crate::conjure::error_with_suggestion(b, id, &why, opts);
+            crate::conjure::attach_auto_screenshot(b, &mut out, want_shot);
+            return out;
+        }
+        return text_result(&Value::String(why), true, opts);
     }
     match a.get("wait_s").filter(|v| !v.is_null()).map(|v| v.as_f64().filter(|w| w.is_finite() && *w >= 0.0)) {
         None => {}
@@ -1397,8 +1764,10 @@ fn call_command(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx:
     call.insert("command".into(), json!(id));
     call.insert("params".into(), params);
     call.insert("verbose".into(), json!(false));
-    if let Some(v) = a.get("delta") {
-        call.insert("delta".into(), v.clone());
+    for key in ["delta", "screenshot", "auto_rollback"] {
+        if let Some(v) = a.get(key) {
+            call.insert(key.into(), v.clone());
+        }
     }
     execute(b, &call, opts, ctx)
 }
@@ -1665,24 +2034,19 @@ fn with_expectation(b: &mut dyn Backend, reply: Value, expect: Option<Expect>, o
     attach_expectation(reply, expectation, false, opts)
 }
 
-/// Strict pre-flight rejection for MCP-specific invalid parameter shapes. Never fuzzes or rewrites
-/// inputs — only rejects with a clear suggestion.
-fn strict_mcp_precheck(command: &str, params: &Value) -> Result<(), String> {
-    let Some(obj) = params.as_object() else { return Ok(()) };
-    if command == "document.activate" && obj.contains_key("index") && !obj.contains_key("document") && !obj.contains_key("tab_id") {
-        return Err(
-            "invalid parameters for `document.activate`: use `document` (document_id, file path, or title) or `tab_id` (1-based tab id), not `index`"
-                .into(),
-        );
-    }
-    Ok(())
-}
-
 /// Enrich strict command errors with canonical parameter/command suggestions (zero input fuzzing).
-fn enrich_command_error(command: &str, params: &Value, error: String) -> String {
+pub(crate) fn enrich_command_error(command: &str, params: &Value, error: String) -> String {
     let obj = params.as_object();
     match command {
+        "document.activate" if error.contains("unknown key `index`") || error.contains("unknown field `index`") => {
+            return format!("{error}; use `document_id` (an open design's id from `document.list`, `document.revision`, or `file.new`), not `index`");
+        }
         "appearance.assign" => {
+            if !error.contains("preset name string") && obj.and_then(|o| o.get("appearance")).is_some_and(|v| !v.is_null() && !v.is_string()) {
+                return format!(
+                    "{error}; `appearance` must be a preset name string, not an object — pass `color`, `opacity`, and `pbr` ({{\"metallic\": ..., \"roughness\": ..., \"dielectric_ior\": 1.5}}) as top-level keys"
+                );
+            }
             if error.contains("give `bodies`, `faces` or `components`") && obj.is_some_and(|o| o.contains_key("body")) {
                 return format!("{error} (use `bodies: [\"<name>\"]` to target a whole body; `body` only disambiguates `faces`)");
             }
@@ -1708,7 +2072,7 @@ fn enrich_command_error(command: &str, params: &Value, error: String) -> String 
         {
             return format!("{error}; use `base: [x, y, z]` for the cylinder's bottom center in mm (and `operation: \"join\"|\"new\"|\"cut\"`)");
         }
-        "solid.box" if error.contains("unknown key `size`") => {
+        "solid.box" if error.contains("unknown key `size`") || (error.contains("`length`") && obj.is_some_and(|o| o.contains_key("size"))) => {
             return format!(
                 "{error}; use `length`, `width`, `height` (not `size`), placed by `corner: [x, y, z]` (minimum corner, default origin) or `center: [x, y, z]` (centroid)"
             );
@@ -1716,8 +2080,10 @@ fn enrich_command_error(command: &str, params: &Value, error: String) -> String 
         "solid.box" if error.contains("`center` must be a point") => {
             return format!("{error} (3D centroid in mm, e.g. `center: [0, 0, 5]`, not booleans)");
         }
-        "sketch.constraint.horizontal" | "sketch.constraint.vertical"
-            if error.contains("unknown key `entity`") || error.contains("unknown key `entities`") =>
+        "sketch.constraint.horizontal" | "sketch.constraint.vertical" | "sketch.constraint.horizontal_vertical"
+            if error.contains("unknown key `entity`")
+                || error.contains("unknown key `entities`")
+                || (error.contains("`line`") && obj.is_some_and(|o| o.contains_key("entity") || o.contains_key("entities"))) =>
         {
             return format!("{error}; pass `line: \"<curve_id>\"` or `points: [\"p1\", \"p2\"]`, not `entity`");
         }
@@ -1762,12 +2128,16 @@ fn enrich_missing_body_error(b: &mut dyn Backend, error: String) -> String {
         format!("{error} (the design currently has no bodies)")
     } else {
         let shown: Vec<String> = names.iter().take(10).map(|n| format!("`{n}`")).collect();
-        format!("{error} (existing bodies: {})", shown.join(", "))
+        let more = names.len().saturating_sub(10);
+        if more > 0 {
+            format!("{error} (existing bodies: {}, +{more} more)", shown.join(", "))
+        } else {
+            format!("{error} (existing bodies: {})", shown.join(", "))
+        }
     }
 }
 
 pub(crate) fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, String> {
-    strict_mcp_precheck(command, &params)?;
     b.call("engine.execute", json!({"command": command, "params": params}))
         .map_err(|error| enrich_command_error(command, &params, command_error(command, error)))
 }
@@ -1786,7 +2156,7 @@ fn command_error(command: &str, error: String) -> String {
     // An id that is exactly a registered tool name confuses the two namespaces: name the
     // distinction and its recovery instead of offering unrelated closest-command suggestions.
     if raw_id == command.trim() && is_tool_name(id) {
-        return tool_name_error(id);
+        return tool_name_error(raw_id, id);
     }
     let packed = raw_id != command.trim();
     let normalize = |s: &str| s.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect::<String>();
@@ -1819,11 +2189,17 @@ fn command_error(command: &str, error: String) -> String {
                 && words.iter().any(|w| w.eq_ignore_ascii_case("feature") || w.eq_ignore_ascii_case("timeline"))
                 && words.iter().any(|w| w.eq_ignore_ascii_case("update") || w.eq_ignore_ascii_case("edit") || w.eq_ignore_ascii_case("modify")))
                 || (spec.id == "appearance.assign"
-                    && words
-                        .iter()
-                        .any(|w| w.eq_ignore_ascii_case("material") || w.eq_ignore_ascii_case("appearance") || w.eq_ignore_ascii_case("color"))
+                    && (words.iter().any(|w| w.eq_ignore_ascii_case("appearance"))
+                        || (words.iter().any(|w| w.eq_ignore_ascii_case("color"))
+                            && !words.iter().any(|w| w.eq_ignore_ascii_case("sketch") || w.eq_ignore_ascii_case("component"))))
+                    && words.iter().any(|w| w.eq_ignore_ascii_case("set") || w.eq_ignore_ascii_case("assign") || w.eq_ignore_ascii_case("apply")))
+                || (spec.id == "material.assign"
+                    && words.iter().any(|w| w.eq_ignore_ascii_case("material"))
                     && words.iter().any(|w| w.eq_ignore_ascii_case("set") || w.eq_ignore_ascii_case("assign") || w.eq_ignore_ascii_case("apply")))
                 || (spec.id == "solid.combine"
+                    && !words
+                        .iter()
+                        .any(|w| w.eq_ignore_ascii_case("sketch") || w.eq_ignore_ascii_case("surface") || w.eq_ignore_ascii_case("curve"))
                     && words.iter().any(|w| {
                         w.eq_ignore_ascii_case("fuse")
                             || w.eq_ignore_ascii_case("union")
@@ -1831,7 +2207,7 @@ fn command_error(command: &str, error: String) -> String {
                             || w.eq_ignore_ascii_case("subtract")
                             || w.eq_ignore_ascii_case("intersect")
                     }))
-                || (spec.id == "body.move"
+                || (spec.id == "solid.move"
                     && words.iter().any(|w| w.eq_ignore_ascii_case("translate") || w.eq_ignore_ascii_case("move"))
                     && words.iter().any(|w| w.eq_ignore_ascii_case("solid") || w.eq_ignore_ascii_case("body")));
             let alternative = solidcraft_engine::cmd::command_verb_alternative(id, spec.id) || cad_synonym;
@@ -1870,13 +2246,13 @@ fn is_tool_name(name: &str) -> bool {
 /// The reply when a rejected command id is exactly a tool name: the recovery belongs to the
 /// tool namespace, not to a typo's closest-command suggestions. A tool that stands for one
 /// engine command (`undo` is `edit.undo`) names that command id.
-fn tool_name_error(id: &str) -> String {
-    match solidcraft_engine::agent_tools::tool_command(id) {
+fn tool_name_error(requested: &str, tool: &str) -> String {
+    match solidcraft_engine::agent_tools::tool_command(tool) {
         Some(command) => format!(
-            "unknown command `{id}`: `{id}` is an MCP tool, not an engine command id. Its engine command id is `{command}` (describe_command {{\"id\": \"{command}\"}} gives its parameters), or call the `{id}` tool itself."
+            "unknown command `{requested}`: `{tool}` is an MCP tool, not an engine command id. Its engine command id is `{command}` (describe_command {{\"id\": \"{command}\"}} gives its parameters), or call the `{tool}` tool itself."
         ),
         None => format!(
-            "unknown command `{id}`: `{id}` is an MCP tool, not an engine command id. Use MCP tools/list for its tool schema, or list_commands for engine command ids."
+            "unknown command `{requested}`: `{tool}` is an MCP tool, not an engine command id. Use MCP tools/list for its tool schema, or list_commands for engine command ids."
         ),
     }
 }
@@ -1884,10 +2260,19 @@ fn tool_name_error(id: &str) -> String {
 /// A `describe_command` rejection of an unknown id gets the same namespace hint or closest-command
 /// suggestions as `execute` (`command_error`), formatted with `did you mean`.
 fn describe_error(id: &str, error: String) -> String {
-    if error.starts_with(&format!("unknown command `{id}`")) {
+    let prefix = format!("unknown command `{id}`");
+    if error.starts_with(&prefix) {
         let enriched = command_error(id, error);
-        if let Some((head, rest)) = enriched.split_once("; closest: ") {
-            return format!("{head} (did you mean {rest}?)");
+        if let Some(after) = enriched.strip_prefix(&prefix)
+            && let Some(rest) = after.strip_prefix("; closest: ")
+        {
+            return match rest.split_once("; ") {
+                Some((hints, tail)) => {
+                    let tail = if tail.starts_with("command ids have no parameters") { "pass only the command id in `id`" } else { tail };
+                    format!("{prefix} (did you mean {hints}?); {tail}")
+                }
+                None => format!("{prefix} (did you mean {rest}?)"),
+            };
         }
         return enriched;
     }
@@ -2009,21 +2394,8 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
             let full_schemas = a.get("schemas").and_then(Value::as_bool).unwrap_or(false);
             // The engine rejects the requested id inside its own error, so the tool-name
             // hint must inspect the `id`, not the outer `engine.describe` command `exec` sees.
-            let mut reply = exec(b, "engine.describe", json!({"command": id})).map_err(|e| describe_error(id, e))?;
-            if !full_schemas
-                && let Some(spec) = solidcraft_engine::find_command(id)
-                && let Some(obj) = reply.as_object_mut()
-            {
-                let sig_entry = crate::find::entry(spec, false);
-                if let Some(sig_in) = sig_entry.get("input") {
-                    obj.insert("input".into(), sig_in.clone());
-                }
-                if let Some(sig_types) = sig_entry.get("types") {
-                    obj.insert("types".into(), sig_types.clone());
-                }
-                obj.remove("output");
-            }
-            Ok(reply)
+            let reply = exec(b, "engine.describe", json!({"command": id})).map_err(|e| describe_error(id, e))?;
+            Ok(if full_schemas { reply } else { compact_describe(id, reply) })
         }
         "execute" => {
             let id = str_arg(a, "command").ok_or("`command` is required")?;
@@ -2080,7 +2452,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                 if cosine(normal, normal).is_none() {
                     return Err("normal must be a nonzero vector".into());
                 }
-                let faces = exec(b, "model.faces", p.clone())?;
+                let faces = exec(b, "model.faces", p.clone()).map_err(|e| enrich_missing_body_error(b, e))?;
                 result["faces"] = faces["faces"]
                     .as_array()
                     .into_iter()
@@ -2090,7 +2462,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                     .collect::<Vec<Value>>()
                     .into();
             } else if str_arg(a, "faces") == Some("all") {
-                let faces = exec(b, "model.faces", p.clone())?;
+                let faces = exec(b, "model.faces", p.clone()).map_err(|e| enrich_missing_body_error(b, e))?;
                 result["faces"] = faces["faces"].clone();
             }
             if let Some(filter) = length_filter {
@@ -2108,7 +2480,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                 if min > max {
                     return Err("min_length must not exceed max_length".into());
                 }
-                let edges = exec(b, "model.edges", p)?;
+                let edges = exec(b, "model.edges", p).map_err(|e| enrich_missing_body_error(b, e))?;
                 result["edges"] = edges["edges"]
                     .as_array()
                     .into_iter()
@@ -2277,7 +2649,7 @@ fn assistant(b: &mut dyn Backend, tool: &str, a: &Map<String, Value>) -> Result<
 /// The command catalog filtered by a case-insensitive substring of id, label, panel or tab
 /// (`list_commands`; not the parameter docs, which name other commands, #269).
 /// The keys of a `list_commands` entry, which `fields` may keep.
-const COMMAND_FIELDS: &[&str] = &["id", "label", "tab", "panel", "icon", "shortcut", "params", "enabled", "disabled_reason", "planned"];
+const COMMAND_FIELDS: &[&str] = &["id", "label", "tab", "panel", "ribbon", "icon", "shortcut", "params", "enabled", "disabled_reason", "planned"];
 
 /// How `list_commands` narrows the catalog (#11726): which commands, which keys of each, and
 /// which page. An unfiltered call with neither `compact` nor `fields` defaults to id-only entries;
@@ -2407,10 +2779,30 @@ fn pending(b: &mut dyn Backend) -> Result<Value, String> {
     Ok(json!({"pending": what, "done": false, "running_s": p.get("running_s"), "note": "still running: call pending again to keep waiting"}))
 }
 
+/// Replace raw JSON Schemas in an `engine.describe` reply with a compact typed signature unless
+/// the caller opted into `schemas: true`.
+fn compact_describe(id: &str, mut reply: Value) -> Value {
+    if let Some(spec) = solidcraft_engine::find_command(id)
+        && let Some(obj) = reply.as_object_mut()
+    {
+        let sig_entry = crate::find::entry(spec, false);
+        if let Some(sig_in) = sig_entry.get("input") {
+            obj.insert("input".into(), sig_in.clone());
+        }
+        if let Some(sig_types) = sig_entry.get("types") {
+            obj.insert("types".into(), sig_types.clone());
+        }
+        obj.remove("output");
+    }
+    reply
+}
+
 /// How a tool step's result is cut down to what the tool itself would reply.
 enum Narrow {
     /// A `list_commands` step's catalog, narrowed as the tool narrows it.
     Commands(CommandQuery),
+    /// A `describe_command` step's reply, compacted unless `schemas: true`.
+    Describe(String),
     /// A `measure {summary: true}` step's reply, as `measure_summary` shapes it.
     MeasureSummary,
 }
@@ -2419,6 +2811,7 @@ impl Narrow {
     fn apply(&self, v: Value) -> Value {
         match self {
             Narrow::Commands(q) => q.apply(v),
+            Narrow::Describe(id) => compact_describe(id, v),
             Narrow::MeasureSummary => measure_summary(v),
         }
     }
@@ -2467,9 +2860,8 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
             return Err("unknown key `args` in a step: pass command parameters under `params`, not `args`".into());
         }
         if matches!(k.as_str(), "feature" | "feature_id") {
-            let k: String = k.chars().take(64).collect();
             return Err(format!(
-                "unknown key `{k}` in a step: a step is {{command, params}}. To edit an existing feature in the timeline, use {{\"command\": \"timeline.edit\", \"params\": {{\"feature\": <id or name>, \"set\": {{...}}}}}}"
+                "unknown key `{k}` in a step: a step is {{command, params}}, its parameters go in `params` (e.g. {{\"command\": \"timeline.edit\", \"params\": {{\"feature\": <id or name>, \"set\": {{...}}}}}} or {{\"command\": \"timeline.inspect\", \"params\": {{\"feature\": <id or name>}}}})"
             ));
         }
         let k: String = k.chars().take(64).collect();
@@ -2489,7 +2881,11 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
             p["expression"] = parameter_value(a)?;
             mapped("parameters.change", p)
         }
-        "describe_command" => mapped("engine.describe", json!({"command": str_arg(a, "id").ok_or("a `describe_command` step needs params {id}")?})),
+        "describe_command" => {
+            let id = str_arg(a, "id").ok_or("a `describe_command` step needs params {id}")?;
+            let full_schemas = a.get("schemas").and_then(Value::as_bool).unwrap_or(false);
+            Ok(("engine.describe".into(), json!({"command": id}), (!full_schemas).then(|| Narrow::Describe(id.to_string()))))
+        }
         "execute" => {
             let inner = str_arg(a, "command").ok_or("an `execute` step needs params {command, params}")?;
             if !inner.contains('.') && TOOL_STEPS.contains(&inner) {
@@ -3156,18 +3552,64 @@ fn batch(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &CallC
             None => return text_result(&Value::String("batch: `report` must be true or false".into()), true, opts),
         },
     };
-    let delta = match crate::step_delta::wanted(a, opts.step_mode) {
+    let delta = match crate::step_delta::wanted(a, opts.effective_step_mode()) {
+        Ok(on) => on,
+        Err(e) => return text_result(&Value::String(format!("batch: {e}")), true, opts),
+    };
+    let want_shot = match crate::conjure::auto_screenshot_wanted(a, opts) {
+        Ok(on) => on,
+        Err(e) => return text_result(&Value::String(format!("batch: {e}")), true, opts),
+    };
+    let want_rollback = match crate::conjure::auto_rollback_wanted(a, opts) {
         Ok(on) => on,
         Err(e) => return text_result(&Value::String(format!("batch: {e}")), true, opts),
     };
     // Discovery can change the backend while the headless session is still empty. Use one
     // session for preflight, every step, and the final expectation or checkpoint restore.
     let b = if let Some(active) = b.batch_backend() { active } else { b };
+    let need_batch_rollback = opts.conjure && !dry_run && want_rollback;
+    let batch_before = need_batch_rollback.then(|| crate::step_delta::Snapshot::take(b));
+    let safe_for_outer_cp = need_batch_rollback && batch_steps_safe_for_outer_checkpoint(a);
+    let mut outer_cp = safe_for_outer_cp.then(|| crate::conjure::take_rollback_point(b)).flatten();
     let outcome = batch_run(b, a, dry_run, report, delta, expect.as_ref(), opts, ctx);
     if outcome.is_error {
-        return text_result(&outcome.reply, true, opts);
+        if let Some(rp) = outer_cp {
+            crate::conjure::forget_internal_checkpoint(b, rp.checkpoint);
+        }
+        let mut out = text_result(&outcome.reply, true, opts);
+        if opts.conjure && !dry_run {
+            crate::conjure::attach_auto_screenshot(b, &mut out, want_shot);
+        }
+        return out;
+    }
+    if let Some(ref mut rp) = outer_cp {
+        rp.mark_after_command(b);
     }
     let failing = outcome.reply.get("failing").cloned();
+    if let Some(before) = &batch_before {
+        let mut batch_delta = crate::step_delta::delta(b, "batch", before, &outcome.reply);
+        if let Some(list) = failing.as_ref().and_then(Value::as_array).filter(|list| !list.is_empty()) {
+            if let Some(problems) = batch_delta.as_object_mut().and_then(|o| o.entry("problems").or_insert_with(|| json!([])).as_array_mut()) {
+                for f in list {
+                    let name = f["name"].as_str().unwrap_or("feature");
+                    let err = f["error"].as_str().unwrap_or("failed");
+                    let entry = format!("{name}: {err}");
+                    let prefix = format!("{name} fails:");
+                    let already = problems.iter().any(|p| p.as_str().is_some_and(|s| s == entry || s.starts_with(&prefix)));
+                    if !already {
+                        problems.push(json!(entry));
+                    }
+                }
+            }
+            batch_delta["valid"] = json!(false);
+        }
+        if let Some(mut rolled) = crate::conjure::validate_or_rollback(b, "batch", outer_cp.take(), &batch_delta, opts) {
+            crate::conjure::attach_auto_screenshot(b, &mut rolled, want_shot);
+            return rolled;
+        }
+    } else if let Some(rp) = outer_cp.take() {
+        crate::conjure::forget_internal_checkpoint(b, rp.checkpoint);
+    }
     let result = if dry_run {
         match outcome.expectation {
             Some(expectation) => attach_expectation(outcome.reply, expectation, true, opts),
@@ -3176,7 +3618,31 @@ fn batch(b: &mut dyn Backend, a: &Map<String, Value>, opts: Options, ctx: &CallC
     } else {
         with_expectation(b, outcome.reply, expect, opts)
     };
-    flag_failing(result, failing.as_ref(), dry_run)
+    let mut result = flag_failing(result, failing.as_ref(), dry_run);
+    if !dry_run {
+        crate::conjure::attach_auto_screenshot(b, &mut result, want_shot);
+    }
+    result
+}
+
+/// Whether the loaded, normalized batch steps can safely be wrapped in an outer checkpoint
+/// (none of them switches, opens, or closes a document/tab).
+fn batch_steps_safe_for_outer_checkpoint(a: &Map<String, Value>) -> bool {
+    let from_file = match script_file(a) {
+        Ok(f) => f,
+        Err(_) => return false,
+    };
+    let Some(steps) = from_file.as_ref().map_or_else(|| a.get("commands").and_then(Value::as_array), Some) else {
+        return false;
+    };
+    if steps.len() > MAX_BATCH {
+        return false;
+    }
+    !steps.iter().any(|step| match batch_step(step) {
+        Ok((cmd, params, _)) if !cmd.is_empty() => changes_design(&json!({"command": cmd, "params": params})),
+        Ok(_) => changes_design(step),
+        Err(_) => true,
+    })
 }
 
 /// Whether `step` opens, starts or switches to another design, so the design after the batch may
@@ -4406,6 +4872,11 @@ fn screenshot(b: &mut dyn Backend, a: &Map<String, Value>) -> Value {
         Ok((png, info)) => solidcraft_mcp_server::image_result(&png, "image/png", info.to_string()),
         Err(e) => text_result(&Value::String(e), true, Options::default()),
     }
+}
+
+/// Shared render helper for Conjure's automatic screenshots, `capture_views` and `cross_section`.
+pub(crate) fn capture_model_png(b: &mut dyn Backend, a: &Map<String, Value>) -> Result<(Vec<u8>, Value), String> {
+    capture(b, a)
 }
 
 /// `compare_picture`: run the engine comparison, which writes the overlay PNG to a scratch file
