@@ -2278,6 +2278,7 @@ mod flush_join_loft;
 mod g2_setback_corner_saved;
 mod gltf_import;
 mod graze_side_saved;
+mod hollow_ball_trimmed_block_saved;
 mod import_component;
 mod join_copies_saved;
 mod kernel_pool;
