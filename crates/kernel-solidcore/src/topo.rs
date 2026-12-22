@@ -949,9 +949,15 @@ pub fn cylinder_face(b: &Body, face: usize) -> Option<CylinderFace> {
     if b.is_mesh() || crate::watch::cancelled() {
         return None;
     }
+    // The kernel holding the body names the face's surface: any other surface is the answer, and
+    // the record is not read for it.
+    let named = b.held_face_surface(face);
+    if named.is_some_and(|s| !matches!(s, solidcraft_kernel_api::HeldSurface::Cylinder { .. })) {
+        return None;
+    }
     let from_held = || {
         let held = b.held_body()?;
-        let crate::FaceSurface::Cylinder { origin, axis, radius } = crate::face_surface(b, face)? else { return None };
+        let crate::FaceSurface::Cylinder { origin, axis, radius } = crate::FaceSurface::from_held(named?)? else { return None };
         let internal = !b.face_sense(face)?;
         let tolerance = crate::guard("held cylinder tolerance", || Ok(held.tolerance())).ok().flatten()?;
         let extent = b.held_query()?.cylinder_axial_extent(face, tolerance)?;
