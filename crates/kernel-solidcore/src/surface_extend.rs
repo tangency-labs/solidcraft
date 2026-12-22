@@ -2756,7 +2756,7 @@ fn keeps_all_of(body: &Body, cut: &Body, tol: f64) -> Result<bool> {
 /// How two surfaces continued by one length meet ([`crossed`]).
 enum Crossed {
     /// Each ends on the other: the two, cut back.
-    Met(Body, Body),
+    Met(Box<(Body, Body)>),
     /// One doesn't cut the other all along: too short yet.
     Apart,
     /// Each is cut all along, but at two different crossings, so they end apart: too long.
@@ -2768,7 +2768,7 @@ fn crossed([a, b]: [&Facing; 2], la: &Longer, lb: &Longer) -> Result<Crossed> {
     let (Some(ea), Some(eb)) = (a.ended_at(la, &lb.body)?, b.ended_at(lb, &la.body)?) else { return Ok(Crossed::Apart) };
     let all = |x: &Body| (0..x.face_count()).collect::<Vec<usize>>();
     let gap = crate::distance::faces_closest(&ea, &all(&ea), &eb, &all(&eb))?.map_or(f64::INFINITY, |c| c.distance);
-    Ok(if gap <= (ea.size() + eb.size()) * 1e-6 + 1e-9 { Crossed::Met(ea, eb) } else { Crossed::Twice })
+    Ok(if gap <= (ea.size() + eb.size()) * 1e-6 + 1e-9 { Crossed::Met(Box::new((ea, eb))) } else { Crossed::Twice })
 }
 
 /// How many times a length at which two surfaces cross twice is halved toward the last at which
@@ -2794,12 +2794,14 @@ pub(crate) fn extend_to_meet(a: &Facing, b: &Facing) -> Result<Option<(Body, Bod
     let first = least(a, &pa, b).max(least(b, &pb, a));
     // the longest length at which they were still apart
     let mut apart = 0.0_f64;
+    // halving once found no length with one crossing: a longer one is only tried as it is
+    let mut halved = false;
     let attempt = |length: f64| -> Attempted<Option<(Body, Body)>> {
         let (mut lo, mut hi, mut at) = (if apart < length { apart } else { 0.0 }, length, length);
-        for _ in 0..=CROSSING_HALVINGS {
+        for _ in 0..=(if halved { 0 } else { CROSSING_HALVINGS }) {
             let (la, lb) = (a.continued(&pa, at)?, b.continued(&pb, at)?);
             match crossed([a, b], &la, &lb)? {
-                Crossed::Met(ea, eb) => return Ok(Some((ea, eb))),
+                Crossed::Met(met) => return Ok(Some(*met)),
                 Crossed::Apart if at >= length => {
                     apart = apart.max(length);
                     return Ok(None);
@@ -2809,10 +2811,13 @@ pub(crate) fn extend_to_meet(a: &Facing, b: &Facing) -> Result<Option<(Body, Bod
             }
             at = 0.5 * (lo + hi);
         }
+        halved = true;
         Ok(None)
     };
     Ok(match searched(first, longest, "other surface", attempt)? {
         Reach::Cut(met) => Some(met),
+        // A stop seen only as a point not found is no answer.
+        Reach::Missed | Reach::Folded if stopped() => return Err(KernelError::Stopped("extend: stopped".into())),
         Reach::Missed | Reach::Folded => None,
     })
 }
