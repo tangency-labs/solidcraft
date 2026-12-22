@@ -995,6 +995,8 @@ pub fn ellipse_directions(c: Vec2, m: Vec2, r: f64, p: Vec2) -> Option<(Vec2, Ve
 
 /// Exact rational quadratic spans of an ellipse interval. Splitting at quarter turns
 /// keeps every weight positive and includes the principal extrema as span endpoints.
+/// A span end at a whole quarter turn is the axis end itself, not its rounded cosine and sine,
+/// so a full ellipse closes on its first point and its spans meet exactly tangent.
 #[must_use]
 pub fn ellipse_spans(c: Vec2, m: Vec2, r: f64, [start, end]: [f64; 2]) -> Vec<Seg2> {
     let u = m - c;
@@ -1010,9 +1012,27 @@ pub fn ellipse_spans(c: Vec2, m: Vec2, r: f64, [start, end]: [f64; 2]) -> Vec<Se
     {
         return Vec::new();
     }
-    let v = perp(u) * (r / length);
-    let on = |t: f64| c + u * crate::det::cos(t) + v * crate::det::sin(t);
+    let v = perp(u) / length * r;
     let quarter = std::f64::consts::FRAC_PI_2;
+    // The axis end at `t`, when `t` is a whole number of quarter turns.
+    let axis_end = |t: f64| {
+        let turns = (t / quarter).round();
+        if (turns * quarter - t).abs() > 4.0 * f64::EPSILON {
+            return None;
+        }
+        let turns = turns.rem_euclid(4.0);
+        Some(if turns < 0.5 {
+            c + u
+        } else if turns < 1.5 {
+            c + v
+        } else if turns < 2.5 {
+            c - u
+        } else {
+            c - v
+        })
+    };
+    let on =
+        |t: f64| axis_end(t).unwrap_or_else(|| c + u * crate::det::cos(t) + v * crate::det::sin(t));
     let mut cuts = vec![start];
     let next = (start / quarter).floor() + 1.0;
     for i in 0..4 {
@@ -1026,6 +1046,16 @@ pub fn ellipse_spans(c: Vec2, m: Vec2, r: f64, [start, end]: [f64; 2]) -> Vec<Se
         .filter_map(|pair| {
             let [a, b] = *pair else { return None };
             let half = (b - a) * 0.5;
+            if half > 0.25 * quarter
+                && let (Some(first), Some(last)) = (axis_end(a), axis_end(b))
+            {
+                return Some(Seg2::Conic {
+                    a: first,
+                    apex: first + last - c,
+                    b: last,
+                    w: std::f64::consts::FRAC_1_SQRT_2,
+                });
+            }
             let middle = a + half;
             let w = crate::det::cos(half);
             Some(Seg2::Conic {
@@ -1133,6 +1163,51 @@ pub fn runs_along(start: Vec2, end: Vec2, a: Vec2, b: Vec2, tol: f64) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A full ellipse's four spans run between its axis ends exactly, with the corner of their
+    /// tangents as apex: a loft along rails needs the joints tangent to the last bit. An
+    /// interval's own ends still lie on the ellipse, between the same exact axis ends.
+    #[test]
+    fn an_ellipses_quarter_spans_meet_at_its_exact_axis_ends() {
+        let (c, m, r) = (Vec2::new(0.3, 5.1), Vec2::new(40.2, 7.7), 13.7);
+        let u = m - c;
+        let v = perp(u) / len2d(u) * r;
+        let ends = [c + u, c + v, c - u, c - v, c + u];
+        let expected: Vec<Seg2> = ends
+            .windows(2)
+            .filter_map(|pair| {
+                let [a, b] = *pair else { return None };
+                let w = std::f64::consts::FRAC_1_SQRT_2;
+                Some(Seg2::Conic {
+                    a,
+                    apex: a + b - c,
+                    b,
+                    w,
+                })
+            })
+            .collect();
+        assert_eq!(
+            ellipse_spans(c, m, r, [0.0, std::f64::consts::TAU]),
+            expected
+        );
+
+        let part = ellipse_spans(c, m, r, [0.4, 3.0]);
+        assert_eq!(part.len(), 2, "{part:?}");
+        let [
+            Seg2::Conic { a, b, .. },
+            Seg2::Conic {
+                a: joint, b: end, ..
+            },
+        ] = part.as_slice()
+        else {
+            panic!("{part:?}")
+        };
+        assert_eq!((*b, *joint), (c + v, c + v));
+        for (at, t) in [(*a, 0.4), (*end, 3.0)] {
+            let on = c + u * crate::det::cos(t) + v * crate::det::sin(t);
+            assert!(len2d(at - on) < 1e-12, "{at:?} {on:?}");
+        }
+    }
 
     /// A circle of radius 1 a million along the x axis meets it where its centre is 0.99999 above
     /// it, about 0.00447 either side, and misses it where the centre is 1.00001 above: the gap of
