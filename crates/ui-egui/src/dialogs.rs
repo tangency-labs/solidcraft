@@ -1257,8 +1257,13 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
         let offset = (id == crate::dialogs_offset_curve::COMMAND).then(|| crate::dialogs_offset_curve::status(&reply)).flatten();
         // The turns and pitch the helix made, which its end angle can round.
         let offset = offset.or_else(|| (id == crate::dialogs_helix::COMMAND).then(|| crate::dialogs_helix::status(&reply)).flatten());
+        // What an edit has to say of its feature: an older loft that follows its rails from now on.
+        // (One after the history marker is not built: the status of a finished command says that.)
+        let edited = (id == "timeline.redefine" && reply["rolled_back"] != json!(true))
+            .then(|| crate::tools::result_note(&reply).map(str::to_string))
+            .flatten();
         app.command_completed(&id, Ok(reply))?;
-        if let Some(why) = stop.or(offset) {
+        if let Some(why) = stop.or(offset).or(edited) {
             app.set_status(why, false);
         }
     }

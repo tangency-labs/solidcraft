@@ -4879,6 +4879,13 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // railed skin as one curve (#25084), rebuild once.
         "loft-many-rails-joined-25084".hash(&mut h);
     }
+    if let FeatureKind::Loft { rails, rails_leaning: false, .. } | FeatureKind::SurfaceLoft { rails, rails_leaning: false, .. } = &f.kind
+        && rails.len() >= 3
+    {
+        // And lofts along three or more rails predating the loft staying on its rails beside a
+        // section not square to it; one that keeps leaning (`rails_leaning`) is unchanged.
+        "loft-rails-upright".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::Loft { .. } | FeatureKind::SurfaceRevolve { .. }) {
         // Saved lofts and surface revolves predating the plane of a flat face with several loops
         // taken from the loops' summed area (solidcore#3659) rebuild once: neither calls a
@@ -23635,7 +23642,7 @@ fn feature_tools_with_constructor(
                 })
                 .collect()
         }
-        FeatureKind::Loft { sections, rails, rail_fit, centerline, connectors, leave, continuity, .. }
+        FeatureKind::Loft { sections, rails, rail_fit, centerline, connectors, leave, continuity, rails_leaning, .. }
             if sections.iter().any(|s| s.point.is_some()) =>
         {
             if centerline.is_some() {
@@ -23683,7 +23690,7 @@ fn feature_tools_with_constructor(
                     &r.outer,
                     apex,
                     &rail_polylines(doc, st, rails, f.component, start)?,
-                    kernel_rail_fit(*rail_fit),
+                    loft_rail_fit(*rail_fit, *rails_leaning, rails.len()),
                 )?
             };
             // Its sides are named by the profile's curves, its base `start`.
@@ -23884,7 +23891,7 @@ fn feature_tools_with_constructor(
             let coil = Traced::unnamed(kernel::sweep_helix(&plane, &region, *base, axis, pitch, n)?);
             Ok(vec![coil.with_recipe(tool_recipe_in(doc, f, vals, st))])
         }
-        FeatureKind::Loft { sections, rails, rail_fit, centerline, connectors, leave, continuity, .. } => {
+        FeatureKind::Loft { sections, rails, rail_fit, centerline, connectors, leave, continuity, rails_leaning, .. } => {
             let mut secs = Vec::new();
             let mut sketches = Vec::new();
             // Which segments come from the drawn curve of the segment before them, outline then
@@ -24010,7 +24017,8 @@ fn feature_tools_with_constructor(
                     // smooth sections.
                     let start = outlines.first().and_then(|(p, lp)| lp.segs.first().map(|seg| p.to_world(seg.start()))).unwrap_or_default();
                     let rails = rail_polylines(doc, st, rails, f.component, start)?;
-                    kernel::loft_with_rails_shaped(&outlines, &joins, &rails, kernel_rail_fit(*rail_fit), &shape)?
+                    let fit = loft_rail_fit(*rail_fit, *rails_leaning, rails.len());
+                    kernel::loft_with_rails_shaped(&outlines, &joins, &rails, fit, &shape)?
                 }
             };
             let roles = crate::lineage::SectionRoles {
@@ -24171,8 +24179,25 @@ fn feature_tools_with_constructor(
         // A pattern's or mirror's copy of a Surface Loft or a new Boundary Surface is a copy of the
         // sheet it builds.
         FeatureKind::SurfaceLoft { .. } | FeatureKind::SurfaceNetwork { operation: Operation::NewBody, .. } => surface_sheet_tools(doc, vals, f, st),
+        FeatureKind::Scale { bodies, body_features, .. } => Err(scale_copy_refusal(f, st, bodies, body_features)),
         _ => Err(DocError::Invalid(format!("{} cannot be patterned or mirrored yet", f.name))),
     }
+}
+
+/// Why a pattern or mirror does not copy Scale `f`, and what does the job: a copy of the scaled
+/// body is a copy of it at its scaled size (#36178). The body is named when there is one and it is
+/// still in `st`.
+fn scale_copy_refusal(f: &Feature, st: &ModelState, bodies: &[crate::BodyName], body_features: &[FeatureId]) -> DocError {
+    let mut names: Vec<&str> = bodies.iter().map(|b| b.0.as_str()).collect();
+    names.extend(body_features.iter().flat_map(|id| st.feature_body_names(id.0)));
+    names.sort_unstable();
+    names.dedup();
+    let what = match names[..] {
+        [name] if st.body(name).is_some() => format!("the body `{name}`"),
+        [_, _, ..] => "the scaled bodies".to_string(),
+        _ => "the scaled body".to_string(),
+    };
+    DocError::Invalid(format!("{} cannot be patterned or mirrored yet: pattern or mirror {what} instead", f.name))
 }
 
 /// A chain of sketch curves as 3D path segments, starting at the end nearest `start`.
@@ -24211,6 +24236,12 @@ pub(crate) fn kernel_rail_fit(fit: crate::RailFit) -> kernel::RailFit {
         crate::RailFit::Scale => kernel::RailFit::Scale,
         crate::RailFit::Stretch => kernel::RailFit::Stretch,
     }
+}
+
+/// [`kernel_rail_fit`] for a loft along `rails` guide rails; `leaning` is the loft's
+/// `rails_leaning`, which only three or more rails read.
+pub(crate) fn loft_rail_fit(fit: crate::RailFit, leaning: bool, rails: usize) -> kernel::RailFit {
+    if leaning && rails > 2 { kernel::RailFit::LeaningWarp } else { kernel_rail_fit(fit) }
 }
 
 /// A sweep's or a loft's guide rails as polylines in the feature's frame, each a chain of curves
@@ -29573,6 +29604,9 @@ fn source_tools_apart(
             !separate,
         ) {
             Ok(tools) => tools,
+            // A Scale is refused in any model. This refusal names a body that is there now; the
+            // model before the Scale can still hold one that a later feature consumed.
+            Err(e) if matches!(src.kind, FeatureKind::Scale { .. }) => return Err(e),
             // The source's own result changed the model the copy is built against: a join of
             // its own took the face its To Object points at, and the copy cannot be cut back
             // to a face that is gone. The copy is built where the source was built, against
@@ -41838,6 +41872,7 @@ mod blend_failing_edge_diagnostic_tests {
                     operation: crate::Operation::NewBody,
                     targets: Vec::new(),
                     target_features: Vec::new(),
+                    rails_leaning: false,
                 },
                 Some("LoftTest"),
             )

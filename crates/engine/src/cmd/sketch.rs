@@ -4887,6 +4887,7 @@ fn c_midpoint(s: &mut Session, p: &Value) -> Result<Value> {
     if let Some(reply) = super::sketch_3d::midpoint_3d(s, p, cmd)? {
         return Ok(reply);
     }
+    midpoint_ids_known(s, p, cmd)?;
     let p = &super::sketch_project::project_operands(s, p, cmd, &["a", "b", "point", "line"])?;
     let p = &line_stays(s, p, cmd);
     let pick = |sk: &mut Sketch| -> Result<ConstraintKind> {
@@ -4953,6 +4954,45 @@ fn c_midpoint(s: &mut Session, p: &Value) -> Result<Value> {
         }
         Ok(k)
     })
+}
+
+/// Refuses a MidPoint id that names nothing in the sketch, with the reference that names another
+/// sketch's curve or point (#29512). Ids repeat from one sketch to the next, so the command never
+/// picks the sketch itself; the refusal names one only when no other sketch has the id.
+fn midpoint_ids_known(s: &Session, p: &Value, cmd: &str) -> Result<()> {
+    // A sheet sketch takes no geometry of other sketches.
+    if s.sheet_sketching() {
+        return Ok(());
+    }
+    let target = sketch_store::target(s, p, cmd)?;
+    let sk = sketch_store::read(&s.doc, target)?;
+    // Each key, and whether it takes a curve and a point.
+    let keys = if p.get("a").is_none() && p.get("b").is_none() {
+        [("point", false, true), ("line", true, false)]
+    } else {
+        [("a", true, true), ("b", true, true)]
+    };
+    for (key, curve, point) in keys {
+        let Some(id) = p.get(key).and_then(Value::as_str) else { continue };
+        if sk.resolve_point(id).is_some() || sk.curve_index(id).is_some() || super::sketch_3d::is_3d(sk, id) {
+            continue;
+        }
+        let mut owners = s.doc.features.iter().filter(|f| f.id != target).filter_map(|f| match &f.kind {
+            FeatureKind::Sketch { sketch, .. } if curve && sketch.curve_index(id).is_some() => Some((f, "curve")),
+            FeatureKind::Sketch { sketch, .. } if point && sketch.resolve_point(id).is_some() => Some((f, "point")),
+            _ => None,
+        });
+        let how = match (owners.next(), owners.next()) {
+            (Some((f, kind)), None) => format!("sketch `{}` has it, so give it as {{\"sketch\": {}, \"{kind}\": \"{id}\"}}", f.name, f.id),
+            _ => {
+                let kind = if curve { "curve" } else { "point" };
+                format!("give a {kind} of another sketch as {{\"sketch\": <its id or name>, \"{kind}\": \"<{kind} id>\"}}")
+            }
+        };
+        let here = if p.get("sketch").is_some_and(|v| !v.is_null()) { "the sketch that `sketch` names" } else { "the sketch being edited" };
+        return Err(bad(cmd, format!("unknown sketch point or curve `{id}`: it is not in {here}; {how}")));
+    }
+    Ok(())
 }
 
 /// A point and a line picked for MidPoint, the point first: the line first instead, so the point
