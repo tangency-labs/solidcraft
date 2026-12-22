@@ -1290,6 +1290,7 @@ fn sketch_insert_inline_text_needs_no_file_permission_but_path_does() {
         transaction: None,
         sketch_exits: Vec::new(),
         view: None,
+        drawing_steps: Vec::new(),
         groups: BTreeSet::new(),
         file_folders: Vec::new(),
         file_read_folders: Vec::new(),
