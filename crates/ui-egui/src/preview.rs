@@ -40,8 +40,13 @@ use crate::SolveApp;
 use crate::gpu::{GpuScene, SceneSlot};
 use solidcraft_theme::Tokens;
 
+#[cfg(any(target_arch = "wasm32", test))]
+mod browser_gear;
+#[cfg(target_arch = "wasm32")]
+pub use browser_gear::{BrowserGearOutcome, BrowserGearPreview};
+
 /// Colours a preview is drawn with (straight sRGBA).
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, serde::Serialize, serde::Deserialize)]
 pub struct Colors {
     pub body: [u8; 4],
     /// The tool a join, cut or intersect adds, a datum plane a preview creates, and, where the
@@ -114,8 +119,9 @@ impl Colors {
             replaced_ghost: true,
             glass_new: false,
             style: 0,
-            wire_edge: c(t.text),
-            hidden_edge: c(t.text.gamma_multiply(0.35)),
+            // The view's side, not `t`'s window text (#34528).
+            wire_edge: c(crate::viewport::wire_ink()),
+            hidden_edge: c(crate::viewport::wire_ink().gamma_multiply(0.35)),
         }
     }
 
@@ -363,6 +369,8 @@ const ALIGN_EASE_MS: f64 = 200.0;
 
 #[derive(Default)]
 pub struct PreviewState {
+    #[cfg(target_arch = "wasm32")]
+    browser_gear: browser_gear::State,
     /// Align's eased move in progress, and the move its bodies are shown at now.
     align_ease: Option<AlignEase>,
     align_pose: Option<solidcraft_engine::doc::Mat>,
@@ -691,6 +699,8 @@ impl PreviewState {
     }
 
     pub(crate) fn clear(&mut self) {
+        #[cfg(target_arch = "wasm32")]
+        self.browser_gear.clear();
         self.align_ease = None;
         self.align_pose = None;
         self.retain_joint_pose = false;
@@ -934,12 +944,18 @@ impl PreviewState {
         self.fit.filter(|(setup, _)| self.stream_now == Some(*setup)).map(|(_, fit)| fit)
     }
 
-    fn poll_at(&mut self, key: u64, stream_key: Option<u64>, now: f64) {
-        self.stream_now = stream_key;
-        self.polled = Some(key);
+    /// Notes when the inputs `key` were first seen, on the frame clock `now`, for the quiet waits
+    /// of plugin previews and certified retries; `poll_at` keeps this time for the same inputs.
+    fn note_inputs(&mut self, key: u64, now: f64) {
         if self.inputs_since.is_none_or(|(k, _)| k != key) {
             self.inputs_since = Some((key, now));
         }
+    }
+
+    fn poll_at(&mut self, key: u64, stream_key: Option<u64>, now: f64) {
+        self.stream_now = stream_key;
+        self.polled = Some(key);
+        self.note_inputs(key, now);
         if self.certify_retry.is_some_and(|k| k != key) {
             self.certify_retry = None;
         }
@@ -1215,6 +1231,10 @@ fn rounds_edges(command: &str) -> bool {
 /// Keep the preview in step with the open dialog: start a computation when its inputs changed,
 /// take finished results. Called once per frame.
 pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
+    // Form mode shows its cage as the preview scene (`forms_prototype::view_scene`).
+    if crate::forms_prototype::open(app) {
+        return;
+    }
     crate::control_joint_drive::expire(app);
     if app.dialog.as_ref().and_then(crate::dialogs::transform_face::pivot_input).is_some() {
         // Pick on the unchanged model, even while a previous drag's scratch job is in flight.
@@ -1225,6 +1245,10 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         return;
     }
     step_align(app, ctx);
+    #[cfg(target_arch = "wasm32")]
+    if browser_gear::update(app, ctx) {
+        return;
+    }
     // Do not turn a half-typed joint offset into a preview refusal. In particular,
     // drawing the refusal scrolls the form away from the active editor.
     if crate::dialogs_assembly::pending_offset(app, ctx) {
@@ -1340,9 +1364,17 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
         app.dialog.as_ref().filter(|d| d.previews() && d.preview_enabled).and_then(|d| d.command())
     };
     let revision = app.session.design_revision();
+    // A plugin preview waits until its inputs stand still (#22297); a certified retry after an
+    // unretried fast refusal waits until the drag ends and inputs stand still (#29568). Both
+    // waits, and the time the inputs were last seen to change, run on the clock the frames are
+    // drawn on, so a scripted or tested run waits the same number of frames however fast the
+    // machine is (#34316). The worker's own running time, and the check that cancels obsolete
+    // joint or loft work (`poll`), stay on the wall clock.
+    let now = app.status_now_ms();
     let pv = &mut app.preview;
     pv.set_source(source, revision);
     pv.typing = !ctx.input(|i| i.pointer.any_down());
+    pv.note_inputs(key, now);
     pv.poll(key, stream_key);
     // The Join is in: a tool still building for these inputs (the window's operation turned to
     // Join as the check came in) is not waited for, the joined body being ready to show.
@@ -1352,9 +1384,6 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     insert_preview_bounds(app);
     crate::dialogs_assembly::update_alignment_order(app);
     let pv = &mut app.preview;
-    // A plugin preview waits until its inputs stand still (#22297); a certified retry after an
-    // unretried fast refusal waits until the drag ends and inputs stand still (#29568).
-    let now = crate::now_ms();
     // The inputs are noted even when their result is the one shown: a return to them restarts
     // the wait for the next change.
     let waiting_plugin = plugin.is_some() && !pv.plugin_quiet(key, now) && pv.shown_key != Some(key);
@@ -1363,7 +1392,7 @@ pub fn update(app: &mut SolveApp, ctx: &egui::Context) {
     let waiting = waiting_plugin || waiting_certify;
     if pv.running.is_none() && pv.shown_key != Some(key) && !waiting {
         let certify = pv.certify_retry.take() == Some(key);
-        pv.started = now;
+        pv.started = crate::now_ms();
         pv.running_stream_key = stream_key;
         pv.running_motion = motion_key(&cmds, app.session.revision, colors).is_some();
         pv.running_loft = shapes_loft(&cmds);
@@ -3014,6 +3043,7 @@ pub fn paint_sketches(app: &SolveApp, painter: &egui::Painter, proj: &crate::vie
                 | crate::dialogs::Kind::InsertDrawing(_)
                 | crate::dialogs::Kind::InsertAirfoil(_)
                 | crate::dialogs::Kind::Surface(crate::dialogs_surface::Surf::OffsetCurve(_))
+                | crate::dialogs::Kind::Surface(crate::dialogs_surface::Surf::Helix(_))
         ) && d.previews()
     }) {
         return;

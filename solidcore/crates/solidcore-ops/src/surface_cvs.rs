@@ -6,6 +6,7 @@
 //! and so is which control points are one point and move together (a closed surface's seam, a
 //! pole). Ops checks the record and converts.
 
+use solidcore::kernel::Kernel;
 use solidcore::nurbs::b_spline_surface::BSplineSurface;
 use solidcore::nurbs::crv_basic::Boundary;
 use solidcore::nurbs::geom::Rectangle;
@@ -19,7 +20,9 @@ pub use solidcore::nurbs::srf_basic::Direction;
 use solidcore::nurbs::srf_basic::{
     falloff_weight as kernel_falloff, FalloffShape, Surface as NurbSurface,
 };
-use solidcore::nurbs::srf_deviation::{certified_distance, certified_distance_in};
+use solidcore::nurbs::srf_deviation::{
+    certified_distance, certified_distance_in, certified_rational_distance_in,
+};
 use solidcore::nurbs::srf_match::{match_boundary, match_plane as kernel_match_plane};
 pub use solidcore::nurbs::srf_match::{MatchOrder, MatchRows, SeamBounds};
 use solidcore::nurbs::srf_rebuild::{refit, refit_budget, refit_certificate};
@@ -55,7 +58,8 @@ pub use edit::{
     edit_faces, EdgeEdited, EdgeKind, EditLimits, EditRefusal, EditReport, FaceEdited, FaceRebuild,
     NetShape, EDIT_MAX_SAMPLES,
 };
-pub use field::field_face;
+pub use field::{field_face, field_of_moves, offset_field};
+pub use solidcore::nurbs::offset_field::{Lock as FieldLock, Locks as FieldLocks, OffsetField};
 
 /// The most sample points a rebuild fits (rows times columns).
 pub const REBUILD_MAX_SAMPLES: usize = 1 << 20;
@@ -293,6 +297,32 @@ pub fn face_surface_net(
     max_points: usize,
 ) -> std::result::Result<FaceNet, NetRefusal> {
     face_spline(body, face, max_points).map(|(read, _)| read)
+}
+
+/// The control net Edit Face moves on face `face` of `body` ([`field::field_of_moves`]): a
+/// B-spline face's own, as [`face_surface_net`] reads it, or an analytic face's (a plane,
+/// cylinder, cone, sphere or torus) exact NURBS form over the face, as [`face_net`] converts it,
+/// which the edit then keeps. Edit Face is asked for by the user: the kernel never converts a face
+/// on its own. An analytic face's net has no sense of its own to the face (`same_sense` `None`).
+/// At most `max_points` points are read.
+///
+/// # Errors
+/// As [`face_surface_net`]; an analytic face with no exact NURBS form over it (a face with
+/// holes, a blend or sweep by its definition) as [`NetRefusal::NotSpline`] by its kind.
+pub fn face_edit_net(
+    body: &Brep,
+    face: usize,
+    max_points: usize,
+) -> std::result::Result<FaceNet, NetRefusal> {
+    match face_surface_net(body, face, max_points) {
+        Err(NetRefusal::NotSpline { kind }) => {
+            let sheet = face_sheet(body, face).map_err(|_| NetRefusal::NotSpline { kind })?;
+            let mut read = face_surface_net(&sheet, 0, max_points)?;
+            read.same_sense = None;
+            Ok(read)
+        }
+        read => read,
+    }
 }
 
 /// The face record `face` of `body` and the knots and net of the B-spline surface of its own it
@@ -1656,17 +1686,17 @@ pub fn move_net(
 
 /// `sheet`'s surface refitted to degrees `(deg_u, deg_v)` with `(spans_u, spans_v)` uniform
 /// spans on `[0, 1]²`, and the kernel's certified bound of how far the refit is from the
-/// surface at every parameter ([`certified_distance`]), kept when within `tol`. The surface,
+/// surface at every parameter ([`certified_refit_bound`]), kept when within `tol`. The surface,
 /// its box mapped onto `[0, 1]²`, is refitted by the kernel ([`refit`]: sampled at even steps
 /// of each parameter, four per control point each way, at most [`REBUILD_MAX_SAMPLES`] in all,
 /// and fitted by least squares through its boundary rows). [`edit_faces`] refits a body's
 /// faces the same way, each on its own box.
 ///
-/// A rational surface (an analytic face's exact form) is not rebuilt: the kernel's certified
-/// bound takes polynomial surfaces only, so a refit could not say how far it moved.
+/// A rational surface (an analytic face's exact form) is refitted the same way, to a
+/// non-rational net, and certified by the kernel's rational bound.
 ///
 /// # Errors
-/// As [`control_net`]; [`Error::Unsupported`] for a rational surface; [`Error::Argument`] for
+/// As [`control_net`]; [`Error::Argument`] for
 /// a surface on knots not clamped (a periodic one), a degree of 0 or past the record's most, no
 /// spans, fewer than two or more than 4096 control points either way, more samples (or
 /// certificate patch points, [`refit_certificate`]) than [`REBUILD_MAX_SAMPLES`], or a `tol`
@@ -1683,11 +1713,6 @@ pub fn rebuild(
     let sheet = editable(sheet)?;
     let first = first_side(&sheet)?;
     let ((u, v), points) = untrimmed(&sheet)?;
-    if points.is_rational() {
-        return Err(Error::Unsupported(
-            "a rational surface: no certified bound for its refit",
-        ));
-    }
     let degrees_ok = |d: usize| (1..=MAX_SPLINE_DEGREE).contains(&d);
     if !(degrees_ok(deg_u) && degrees_ok(deg_v) && tol.is_finite() && tol >= 0.0) {
         return Err(Error::Argument);
@@ -1718,7 +1743,7 @@ pub fn rebuild(
             return Ok(Err(Error::Argument));
         }
         let fit = refit(k, &unit, degree, spans, REBUILD_MAX_SAMPLES)?;
-        let bound = certified_distance_in(k, &unit, &fit)?;
+        let bound = certified_refit_bound(k, &unit, &fit, tol)?;
         Ok(Ok((fit, bound)))
     })??;
     let (fit, bound) = fitted;
@@ -1729,6 +1754,27 @@ pub fn rebuild(
         sheet_starting(k, BSplineSurface::from_gw_nurb(&fit), first)
     }))?;
     Ok((made, bound))
+}
+
+/// The kernel's certified bound of how far `fit` (non-rational, on `original`'s domain) is from
+/// `original` at every parameter, the one rule every refit here is kept by ([`rebuild`],
+/// [`edit_faces`]): [`certified_distance_in`] for a polynomial surface, and for a rational one
+/// [`certified_rational_distance_in`], its pieces refined until within `want` (the caller's
+/// tolerance) as far as the kernel's caps allow.
+///
+/// # Errors
+/// The kernel's bound's.
+pub(crate) fn certified_refit_bound(
+    k: &Kernel,
+    original: &NurbSurface,
+    fit: &NurbSurface,
+    want: f64,
+) -> solidcore::Result<f64> {
+    if original.is_rational() {
+        certified_rational_distance_in(k, original, fit, want)
+    } else {
+        certified_distance_in(k, original, fit)
+    }
 }
 
 /// `sheet` with the control rows next to its record edge `edge` moved so the edge meets record

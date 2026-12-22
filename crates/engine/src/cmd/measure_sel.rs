@@ -281,6 +281,26 @@ fn sketch_curve(ss: &solidcraft_doc::SolvedSketch, id: &str) -> Option<Item> {
     Some(Item { geo: Geo::Points(pts), dir, json, shape, slot: None, exact })
 }
 
+/// The length of 3D curve `w` along the curve itself, as its exact spans where it has them: a
+/// control point spline's B-spline, a fit point spline's spans, a linked curve held exactly.
+/// `None` for a curve known only as points (its polyline is then the curve).
+fn wire_curve_len(w: &solidcraft_sketch::Wire) -> Option<f64> {
+    let spans = if let Some(c) = w.control_curve() {
+        solidcraft_kernel::curve_path(&c.curve, c.interval).ok()?
+    } else if w.fit.len() >= 3 {
+        solidcraft_kernel::piece_spans(&solidcraft_kernel::PointPiece::Spline { fit: w.fit.clone(), reversed: false }).ok()??
+    } else if !w.exact.is_empty() {
+        let mut all = Vec::new();
+        for c in &w.exact {
+            all.extend(solidcraft_kernel::curve_path(&c.curve, c.interval).ok()?);
+        }
+        all
+    } else {
+        return None;
+    };
+    spans.iter().map(|s| s.length()).sum::<Option<f64>>().filter(|l| *l > 0.0)
+}
+
 /// A curve drawn in a 3D sketch, or a linked 3D curve (a wire, #14051), whose points are in world
 /// coordinates: a line measures as a line, an exact arc as its circle, and any other curve along
 /// its points. A single point is not a curve.
@@ -321,7 +341,9 @@ fn sketch_wire(sk: &solidcraft_sketch::Sketch, id: &str) -> Option<Item> {
             })
         }
         pts => {
-            json["length_mm"] = json!(polyline_len(pts));
+            // A spline measures along its own curve, not along the polyline drawn for it, which
+            // runs inside it.
+            json["length_mm"] = json!(wire_curve_len(w).unwrap_or_else(|| polyline_len(pts)));
             Some(Item { geo: Geo::Points(pts.to_vec()), dir: None, json, shape: Shape::Other, slot: None, exact: None })
         }
     }
