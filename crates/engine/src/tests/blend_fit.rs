@@ -1775,3 +1775,83 @@ fn a_chamfer_into_a_slanted_rounded_end_saved_too_big_by_0_69_0_is_said_and_rebu
     let got = volume(&mut s);
     assert!((got - want).abs() < 1e-5, "{got}, not {want}");
 }
+
+/// The bar of #36730 with its end leaning `degrees`, rounded 2 along the top, and its straight top
+/// edge chamfered 0.4 on round the end, its top drawn as one spline or as a line and a spline.
+fn slanted_rounded_bar(degrees: f64, two_curves: bool) -> Session {
+    let mut s = Session::default();
+    let lean = 30.0 * degrees.to_radians().det_tan();
+    let mut steps = vec![("sketch.create", json!({"plane": {"origin": [-20, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "S0"}))];
+    if two_curves {
+        steps.push(("sketch.line", json!({"points": [[-8, 8], [0.7925, 8]]})));
+        steps.push(("sketch.spline.control_point", json!({"points": [[0.7925, 8], [5.271, 8], [8, 11]], "degree": 2})));
+    } else {
+        steps.push(("sketch.spline.control_point", json!({"points": [[-8, 8], [-3.686, 8], [5.271, 8], [8, 11]], "degree": 2})));
+    }
+    steps.extend([
+        ("sketch.line", json!({"points": [[8, 11], [8, 0], [-8, 0], [-8, 8]]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "S0", "distance": 40, "operation": "new", "body_name": "B"})),
+        ("sketch.create", json!({"plane": {"origin": [0, 0, -5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "E"})),
+        ("sketch.line", json!({"points": [[-lean, -30], [60, -30], [60, 30], [lean, 30], [-lean, -30]]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "E", "distance": 40, "operation": "cut"})),
+        ("solid.fillet", json!({"edges": [[lean * -3.644875 / 30.0, -3.644875, 8.0]], "radius": 2})),
+        ("solid.chamfer", json!({"edges": [[-10, -8, 8]], "distance": 0.4})),
+    ]);
+    for (command, params) in steps {
+        run(&mut s, command, params);
+    }
+    s
+}
+
+/// The features that follow the chamfer of [`slanted_rounded_bar`]: a small fillet on its upper
+/// edge, and a shell open at the bar's other end.
+fn after_the_chamfer() -> [(&'static str, &'static str, serde_json::Value); 2] {
+    [
+        ("fillet", "solid.fillet", json!({"edges": [[-10, -7.6, 8]], "radius": 0.1})),
+        ("shell", "solid.shell", json!({"faces": [[-10, 0, 0]], "thickness": 0.5})),
+    ]
+}
+
+/// What follows the chamfer of #36730 builds, on the bar whose top is one spline as on the one
+/// whose top is a line and a spline, the same shape: the same volume.
+#[test]
+fn a_fillet_and_a_shell_after_a_chamfer_into_a_slanted_rounded_end_build() {
+    for degrees in [-3.0, 1.0, 3.0] {
+        for (what, command, params) in after_the_chamfer() {
+            let [one, two] = [false, true].map(|two_curves| {
+                let mut s = slanted_rounded_bar(degrees, two_curves);
+                let before = volume(&mut s);
+                run(&mut s, command, params.clone());
+                let after = volume(&mut s);
+                assert!(after < before - 1e-3, "{what} at {degrees} degrees: {before} to {after}");
+                after
+            });
+            assert!((one - two).abs() < 1e-4, "{what} at {degrees} degrees: {one}, not {two}");
+        }
+    }
+}
+
+/// The 3 degree bar with the fillet, and with the shell, saved by SolidCraft 0.69.0: each opens as
+/// saved, and once rebuilt (Undo) still has its fillet or its shell, on the chamfer of the right
+/// size.
+#[test]
+fn a_fillet_and_a_shell_after_that_chamfer_saved_by_0_69_0_rebuild() {
+    for ((what, command, params), saved) in after_the_chamfer().into_iter().zip([2672.3517058068987, 452.336510887979]) {
+        let mut two = slanted_rounded_bar(3.0, true);
+        run(&mut two, command, params);
+        let want = volume(&mut two);
+        let file = format!("src/tests/fixtures/chamfer-into-a-slanted-rounded-end-then-{what}-0.69.0.sc");
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(file);
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        assert!(rel(volume(&mut s), saved) < 1e-9, "{what}: shown as 0.69.0 saved it");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("B came out differently"), "{what}: {said}");
+        assert!(rel(volume(&mut s), saved) < 1e-9, "{what}: kept as 0.69.0 saved it");
+        run(&mut s, "edit.undo", json!({}));
+        let got = volume(&mut s);
+        assert!((got - want).abs() < 1e-4, "{what}: rebuilt {got}, not {want}");
+    }
+}

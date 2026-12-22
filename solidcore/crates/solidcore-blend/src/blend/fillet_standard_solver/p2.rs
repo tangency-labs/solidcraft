@@ -4207,8 +4207,10 @@ impl super::p1::LinearCrossSectionFsg {
             .chamfer
             .and_then(ChamferDefinition::station_setbacks)
             .is_some();
+        let mut on_net = false;
         let rolled = [rolled_on(o1), rolled_on(o2)].map(|face| match face.kind() {
             SurfaceKind::ProceduralBlend(round) if held && round.def.bound <= approx_tol_3d => {
+                on_net = true;
                 std::borrow::Cow::Owned(Surface::from(round.net.clone()))
             }
             _ => face,
@@ -4308,7 +4310,7 @@ impl super::p1::LinearCrossSectionFsg {
             );
         }
         let mut gn = GnSectionFsg::chord();
-        gn.build_chord(
+        let built = gn.build_chord(
             k,
             center_line,
             [rail1, rail2],
@@ -4317,7 +4319,13 @@ impl super::p1::LinearCrossSectionFsg {
             uv,
             offsets,
             chamfer,
-        )
+        )?;
+        // on a round's net the chamfer is its own certified net alone: its definition would end
+        // where the round's net does, and a later shell or fillet could not extend it past there
+        Ok(built.map(|made| match made.kind() {
+            SurfaceKind::ProceduralBlend(chord) if on_net => Surface::from(chord.net.clone()),
+            _ => made,
+        }))
     }
 }
 
