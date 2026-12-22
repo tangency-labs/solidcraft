@@ -670,6 +670,7 @@ const NO_MEANING: &[(&str, &str)] = &[
     ("sel_profile_edge", "selection highlight"),
     ("hover_profile", "hover highlight"),
     ("hover_profile_edge", "hover highlight"),
+    ("weld_lit", "hover highlight: a weld bead under the pointer, picked or moved, see-through over the bead"),
     ("sel_vertex", "selection highlight"),
     ("rubber_band", "the shape being drawn"),
     ("manipulator", "a drag handle, alone"),

@@ -1,0 +1,1 @@
+blend: keep unpicked spans sharp where a fillet runs past an opening
