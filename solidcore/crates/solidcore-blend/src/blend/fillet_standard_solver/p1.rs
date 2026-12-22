@@ -2947,16 +2947,12 @@ fn curves_match_param_within_tol(a: &NurbCurve, b: &NurbCurve, tol: f64) -> Resu
 }
 
 /// A degree-one spline interpolates its poles at its knots. If the skin
-/// will move a knot, take the homogeneous point at the new parameter.
-/// Even a collinear rail would otherwise change its speed. Higher degrees
-/// keep their basis. In both cases the completed skin is checked against
-/// the original, including every span between the old and new knots.
+/// moves a knot, take the homogeneous point at the new parameter to keep
+/// the rail's speed. For higher degrees only fold away empty end spans.
+/// Check the resulting skin against every span of the original rails.
 fn rail_for_skin(k: &Kernel, rail: &BSplineCurve, passes: &mut usize) -> Result<BSplineCurve> {
     let curve = rail.nurb_ref()?;
     let mut fitted = rail.clone_exact();
-    if curve.degree() != 1 {
-        return Ok(fitted);
-    }
     let mut knots = curve.knots().to_vec();
     while let Some(pair) = knots_fixup_would_move(&knots, EFF_ZERO_PARAM) {
         k.check_cancelled(OP_CIRC)?;
@@ -2964,6 +2960,35 @@ fn rail_for_skin(k: &Kernel, rail: &BSplineCurve, passes: &mut usize) -> Result<
             SolidError::blend_trace(OP_CIRC, TraceFailure::KnotUnionTooClose { knots: pair })
         })?;
         crate::nurbs::nurbs_crv::fixup_knot_vector(&mut knots, EFF_ZERO_PARAM);
+    }
+    if curve.degree() != 1 {
+        // Repair can eat the first pole or move the last knot off the
+        // end it represents. Collapse onto the actual ends and keep both
+        // endpoint poles. A shape lost inside the tiny span must still
+        // pass the full-interval check against the unmodified rail.
+        let (lo, hi) = curve.param_bounds();
+        let (Some(&end), &[first, .., last]) = (knots.last(), curve.cpts()) else {
+            return Err(defect(OP_CIRC, "a rail needs two poles and its knots"));
+        };
+        if curve.knots().first() == Some(&lo) && curve.knots().last() == Some(&hi) && lo < end {
+            let mut merged = curve.clone();
+            for (t, fixed) in merged.knots_mut().iter_mut().zip(knots) {
+                if fixed == lo {
+                    *t = lo;
+                } else if fixed == end {
+                    *t = hi;
+                }
+            }
+            if crate::nurbs::nurbs_crv::drop_empty_basis(&mut merged) {
+                let [head, .., tail] = merged.cpts_mut() else {
+                    return Err(defect(OP_CIRC, "a rail retains its two ends"));
+                };
+                *head = first;
+                *tail = last;
+                fitted.set_from_gw_nurb(Some(&merged))?;
+            }
+        }
+        return Ok(fitted);
     }
     // A first or last span can merge into its neighbour. Keep exactly
     // two clamped knots and the original pole at either end. Otherwise
@@ -3308,6 +3333,35 @@ fn collapse_point_sections(
             *slot = circle;
         }
     }
+    Ok(())
+}
+
+/// Give the halves of a split quadratic the same parameterisation as two
+/// equal arcs before interpolating sections. Scaling homogeneous Bezier
+/// poles by 1, s, s² changes t to s t / (1 - t + s t), preserving the
+/// complete edited arc and its chord bound. With s = 1/sqrt(w) toward
+/// the join, both end weights become one. The second half runs back
+/// from its own end. Circles made as two arcs already have a unit join.
+fn unit_join_weight(section: &mut BSplineCurve) -> Result<()> {
+    if ArcCounts::arcs_of(section)? != Some(2) || section.number_control_points()? != 5 {
+        return Ok(());
+    }
+    let form = ControlPointForm::EuclideanRational;
+    let (join, w) = section.control_point(form, 2)?;
+    if w == 1. {
+        return Ok(());
+    }
+    if !w.is_finite() || w <= 0. {
+        return Err(defect(
+            OP_CIRC,
+            "a split circular section has a positive join weight",
+        ));
+    }
+    for i in [1, 3] {
+        let (p, a) = section.control_point(form, i)?;
+        section.set_control_point(form, i, p, a / w.sqrt())?;
+    }
+    section.set_control_point(form, 2, join, 1.)?;
     Ok(())
 }
 
@@ -4396,7 +4450,10 @@ impl CircularCrossSectionFsg {
         let mut sections: Vec<BSplineCurve> = Vec::new();
         let mut params: Vec<f64> = Vec::new();
         for (c, t) in cross_sections.into_iter().zip(parameters_of_cross_sections) {
-            if let Some(c) = c {
+            if let Some(mut c) = c {
+                if arcs.differ() && arcs.most == 2 {
+                    unit_join_weight(&mut c)?;
+                }
                 sections.push(c);
                 params.push(t);
             }
@@ -4764,8 +4821,8 @@ impl CircularCrossSectionFsg {
                 }
                 // The chord proof at a fixed point end holds for the edited
                 // quadratic, including a mirror. Split that curve in place.
-                // Elsewhere keep WR-711's equal arcs: knot insertion leaves
-                // a different weight at the join and the skin interpolates it.
+                // Splitting retains the parameter too. Before skinning,
+                // unit_join_weight matches the equal arcs' unit join.
                 if !ball_radius_varies
                     && !self.complement
                     && arcs.most == 2
@@ -5096,6 +5153,127 @@ mod tests {
             )
             .unwrap();
             assert_eq!(knots[1], first);
+        }
+    }
+
+    #[test]
+    fn a_tiny_rail_gap_keeps_the_round_on_its_cylinder() {
+        let k = Kernel::default();
+        let fsg = CircularCrossSectionFsg {
+            approximate_arcs: false,
+            ..Default::default()
+        };
+        let (r, tol): (f64, f64) = (10., 1e-5);
+        // (t, 4t/(1+4t^2), (1-4t^2)/(1+4t^2)) in homogeneous Bernstein form:
+        // the sweep is 2 atan(2t), from a point at t = 0 through 90 degrees at 1/2.
+        let poles: [[f64; 4]; 4] = [
+            [0., 0., 1., 1.],
+            [1. / 3., 4. / 3., 1., 1.],
+            [2. / 3., 8. / 3., -1. / 3., 7. / 3.],
+            [5., 4., -3., 5.],
+        ];
+        // A gap on each side of the analytic cutoff. Both are well below
+        // the fit tolerance. Only the larger one triggers an edited split.
+        for gap in [5e-9_f64, 2e-8] {
+            let rho = r + gap;
+            let net = poles
+                .map(|[x, y, z, w]| CPoint::new(r * x, rho * y, rho * z, w))
+                .to_vec();
+            let knots = vec![0., 0., 0., 0., 1., 1., 1., 1.];
+            let mut b = BSplineCurve::from_nurb(NurbCurve::new(net, 3, knots).unwrap(), 3, true);
+            for i in 1..64 {
+                b.insert_one_knot(f64::from(i) / 64., 1).unwrap();
+            }
+            let mut a = line(p(0., 0., r), p(r, 0., r));
+            let mut centre = line(p(0., 0., 0.), p(r, 0., 0.));
+            let skin = fsg
+                .create_surface(
+                    &k,
+                    tol,
+                    FilletSolverType::ConstRadius,
+                    &mut centre,
+                    &mut a,
+                    &mut b,
+                )
+                .unwrap_or_else(|e| panic!("gap {gap:e}: {e:?}"));
+            let d = skin.natural_uv_domain();
+            let (lo, hi) = (d.min().y, d.max().y);
+            let mut worst: f64 = 0.;
+            for i in 0..=256 {
+                let u = f64::from(i) / 256.;
+                for j in 0..=16 {
+                    let v = lo + (hi - lo) * f64::from(j) / 16.;
+                    let q = skin.evaluate_point(Point2::new(u, v)).unwrap();
+                    worst = worst.max((hypot(q.y, q.z) - r).abs());
+                }
+            }
+            assert!(worst <= tol, "gap {gap:e}: {worst:e} off the cylinder");
+        }
+    }
+
+    #[test]
+    fn a_cubic_rail_with_a_short_end_span_keeps_both_ends() {
+        let k = Kernel::default();
+        let fsg = CircularCrossSectionFsg {
+            approximate_arcs: false,
+            ..Default::default()
+        };
+        // Place the short span at either end. Then put a change 500 times
+        // the tolerance in that span alone. No replacement can drop it.
+        for (middle, tip) in [([2e-13, 0.5, 0.75], 0), ([0.25, 0.5, 1. - 2e-13], 6)] {
+            for lift in [0., 0.005] {
+                let rail = |y| {
+                    let kv = [vec![0.; 4], middle.to_vec(), vec![1.; 4]].concat();
+                    let poles = kv
+                        .windows(3)
+                        .skip(1)
+                        .take(7)
+                        .enumerate()
+                        .map(|(i, w)| {
+                            let x = w.iter().sum::<f64>() / 3.;
+                            let z = if i == tip { lift } else { 0.003 * x * (1. - x) };
+                            CPoint::new(x, y, z, NOW)
+                        })
+                        .collect();
+                    BSplineCurve::from_nurb(NurbCurve::new(poles, 3, kv).unwrap(), 3, true)
+                };
+                let (mut a, mut b) = (rail(-0.02), rail(0.02));
+                let (left, right) = (a.clone_exact(), b.clone_exact());
+                let mut centre = line(p(0., 0., 1.), p(1., 0., 1.));
+                let axis = centre.clone_exact();
+                let skin = fsg.create_surface(
+                    &k,
+                    1e-5,
+                    FilletSolverType::ConstRadius,
+                    &mut centre,
+                    &mut a,
+                    &mut b,
+                );
+                if lift == 0. {
+                    let skin = skin.unwrap();
+                    assert_eq!(
+                        skin.natural_uv_domain().u_interval(),
+                        left.natural_interval()
+                    );
+                    assert!(rails_match_surface_iso_v(&skin, &left, &right, 1e-5).unwrap());
+                } else {
+                    let err = skin.unwrap_err();
+                    let knots = if tip == 0 {
+                        [0., middle[0]]
+                    } else {
+                        [middle[2], 1.]
+                    };
+                    assert_eq!(
+                        err.blend_failure(),
+                        Some(&crate::error::blend::BlendFailure::Trace(
+                            TraceFailure::KnotUnionTooClose { knots }
+                        ))
+                    );
+                    for (after, before) in [(&a, &left), (&b, &right), (&centre, &axis)] {
+                        assert_eq!(after.nurb_ref().unwrap(), before.nurb_ref().unwrap());
+                    }
+                }
+            }
         }
     }
 
