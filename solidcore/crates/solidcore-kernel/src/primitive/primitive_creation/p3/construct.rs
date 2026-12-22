@@ -72,7 +72,7 @@ use crate::curve::curve::p7::PropertyAnalysisOptions;
 use crate::curve::curve::Curve;
 use crate::error::primitive::PrimitiveFailure;
 use crate::error::sweep::SweepFailure;
-use crate::error::{ignore_status, Result, SolidError};
+use crate::error::{Result, SolidError};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::tol::ZONE_TOL_3D;
