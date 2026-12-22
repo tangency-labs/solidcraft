@@ -2849,8 +2849,11 @@ fn closed_space_sections(sections: &[SpaceLoftSection], joins: Option<&[Vec<bool
 /// first section `first` gives it: each segment's direction crossed with the section plane's
 /// normal, that direction counted counter-clockwise about the normal when the section is
 /// `closed` (so out of the region it bounds). Each segment is sampled at its middle and
-/// solidcore judges the faces through it (`Query::faces_against`); a face no sample lies on
-/// keeps its side. The history is carried through the turn.
+/// solidcore judges the faces through it (`Query::faces_judged`). A column can be cut into
+/// several faces (at a kink, or where knots of the sections nearly meet) with its middle on one
+/// of them: the others face as that one does (`record_check::turns_across_sheet`). A face joined
+/// to no judged one keeps its side, and so does every face no sample lies on in a loft a design
+/// saved before that ([`loft_on_united_knots`]). The history is carried through the turn.
 fn faced_at_section(sheet: Body, first: &crate::loft_rails::Section, closed: bool) -> Result<Body> {
     let Some(plane) = first.plane else {
         return Ok(sheet);
@@ -2879,9 +2882,7 @@ fn faced_at_section(sheet: Body, first: &crate::loft_rails::Section, closed: boo
     let accept = 4.0 * r.edges.iter().map(|e| e.tolerance).fold(r.tolerance, f64::max).max(1e-6);
     let q = solidcore_ops::query::Query::new(r);
     let judged = q.faces_judged(plane.normal(), &samples, accept);
-    // A column cut into several faces (at a kink, or knots nearly met) has its middle on one of
-    // them: the others face as it does. A loft saved before that keeps the sides it was saved
-    // with, those of the faces sampled alone turned.
+    // (a loft saved before #34057: only the judged faces turned, as it was saved)
     let turn = if solidcore_ops::sweep::knots_united() {
         judged.iter().map(|against| *against == Some(true)).collect()
     } else {
@@ -4168,6 +4169,8 @@ mod imp {
 /// Runs `f` with the Surface Lofts it makes on this thread skinned on the exact union of their
 /// sections' knots, as before tangency-labs/solidcraft#34057 (`solidcore_ops::sweep::on_united_knots`):
 /// for a loft a design saved before then, so what was made on its net (an Edit Face) still finds it.
+/// Its faces keep the sides they were saved with too: only those at the middle of a section's
+/// curves are turned to the section's side.
 pub fn loft_on_united_knots<R>(f: impl FnOnce() -> R) -> R {
     solidcore_ops::sweep::on_united_knots(f)
 }

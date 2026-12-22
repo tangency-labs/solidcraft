@@ -47,7 +47,7 @@ fn count(s: &mut Session, body: &str, at: [f64; 3]) -> (u64, u64) {
 fn outward(s: &mut Session, body: &str, at: [f64; 3]) -> [f64; 3] {
     let net = run(s, "model.control_net", json!({"body": body, "face": at}));
     let p: Vec<Vec<[f64; 3]>> = serde_json::from_value(net["control_points"].clone()).unwrap();
-    let d = |q: [f64; 3]| (0..3).map(|k| (q[k] - at[k]).powi(2)).sum::<f64>();
+    let d = |q: [f64; 3]| (0..3).map(|k| (q[k] - at[k]) * (q[k] - at[k])).sum::<f64>();
     let (i, j) = (0..p.len()).flat_map(|i| (0..p[i].len()).map(move |j| (i, j))).min_by(|a, b| d(p[a.0][a.1]).total_cmp(&d(p[b.0][b.1]))).unwrap();
     let chord = |a: [f64; 3], b: [f64; 3]| [b[0] - a[0], b[1] - a[1], b[2] - a[2]];
     let du = chord(p[i.saturating_sub(1)][j], p[(i + 1).min(p.len() - 1)][j]);
