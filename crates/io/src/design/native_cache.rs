@@ -8,6 +8,12 @@ use sha2::{Digest, Sha256};
 use solidcraft_doc::{ModelState, SavedModel};
 
 const FORMAT: &str = "solidcraft-model-cache/10";
+// Only caches with drafted walls need a reader that understands them. A reader
+// that sees the old format could turn the difference into permanent base features.
+fn model_format(records: &Value) -> &'static str {
+    if records.get("rib_draft_records").and_then(Value::as_u64) == Some(1) { "solidcraft-model-cache/10+rib-draft" } else { FORMAT }
+}
+
 const PRODUCER: &str = "solidcraft-truck-adapter/4";
 const MANIFEST: &str = "cache/model.json";
 const PAYLOAD: &str = "cache/bodies.bin";
@@ -772,7 +778,7 @@ impl Encoded {
             } else {
                 evaluation()
             },
-            format: FORMAT,
+            format: model_format(records),
             kernel: &kernel,
             model: records,
             payload: digest(&data),
@@ -834,12 +840,74 @@ pub enum CacheStanding {
 fn standing(manifest: &Value, document: &[u8]) -> Option<CacheStanding> {
     let kernel = solidcraft_kernel::persistent_cache_kernel()?;
     let is = |key: &str, value: &str| manifest.get(key).and_then(Value::as_str) == Some(value);
-    if !(is("format", FORMAT) && is("producer", PRODUCER) && is("kernel", &kernel) && is("document", &digest(document))) {
+    if !(is("format", model_format(manifest.get("model")?)) && is("producer", PRODUCER) && is("kernel", &kernel) && is("document", &digest(document)))
+    {
         return None;
     }
     let ours =
         is("evaluation", &evaluation()) && source_trusted(env!("SOLIDCRAFT_EVALUATION_SOURCE"), cfg!(any(test, feature = "trust-unknown-source")));
     Some(if ours { CacheStanding::Current } else { CacheStanding::Stale })
+}
+
+/// The fitted rounds a model cache another build wrote holds, and where the bodies they were made
+/// on are in its payload.
+#[derive(Default)]
+pub(super) struct OtherRounds {
+    /// `None` where this build wrote the cache.
+    rounds: Option<solidcraft_doc::saved_radii::RecordedRounds>,
+    slices: Value,
+    bodies: Value,
+    payload: Value,
+}
+
+impl OtherRounds {
+    /// Those of `manifest`; none where this build wrote it.
+    pub(super) fn of(manifest: &Value) -> Self {
+        let rounds = manifest.get("model").filter(|_| by_another_build(manifest)).map(solidcraft_doc::saved_radii::rounds_in_records);
+        if rounds.is_none() {
+            return Self::default();
+        }
+        let part = |k: &str| manifest.get(k).cloned().unwrap_or(Value::Null);
+        Self { rounds, slices: part("slices"), bodies: part("bodies"), payload: part("payload") }
+    }
+
+    /// Whether another build wrote the cache.
+    pub(super) fn by_another(&self) -> bool {
+        self.rounds.is_some()
+    }
+
+    /// Give `doc`'s reduced fillets the radii they have here, reading the bodies they were made on
+    /// from `reader`'s payload with the checks [`decode_geometry`] has. The fillets whose saved
+    /// round is not all here are returned ([`Document::keep_saved_radii`]).
+    pub(super) fn keep<R: Read + Seek>(&self, reader: &mut PackageReader<R>, doc: &mut Document) -> Vec<String> {
+        let Some(rounds) = &self.rounds else { return Vec::new() };
+        let mut data: Option<Option<Vec<u8>>> = None;
+        let mut read = std::collections::BTreeMap::new();
+        let mut body = |i: usize| -> Option<solidcraft_kernel::Body> {
+            let number = |v: Option<&Value>| v.and_then(Value::as_u64).and_then(|n| usize::try_from(n).ok());
+            let slice = number(self.bodies.get(i)?.get(0))?;
+            let data = data.get_or_insert_with(|| {
+                let data = reader.limited_part(PAYLOAD, max_design()).ok()?;
+                (self.payload.as_str() == Some(digest(&data).as_str())).then_some(data)
+            });
+            let data = data.as_ref()?;
+            read.entry(slice)
+                .or_insert_with(|| {
+                    let at = self.slices.get(slice)?;
+                    let (offset, length) = (number(at.get(0))?, number(at.get(1))?);
+                    decode_cached_body(data.get(offset..offset.checked_add(length)?)?)
+                })
+                .clone()
+        };
+        doc.keep_saved_radii(rounds, &mut body)
+    }
+}
+
+/// Whether another build's evaluation wrote `manifest`: not one this build saved while its checks
+/// still ran, which stands as another's ([`CacheStanding::Stale`]) though its sizes are ours.
+pub(super) fn by_another_build(manifest: &Value) -> bool {
+    let by = manifest.get("evaluation").and_then(Value::as_str).unwrap_or_default();
+    by.strip_suffix("/unchecked").unwrap_or(by) != evaluation()
 }
 
 /// The native bodies the last save encoded, by [`solidcraft_kernel::EncodedIdentity`] (#28222):
@@ -934,11 +1002,11 @@ pub(super) fn source_trusted(source: &str, in_tests: bool) -> bool {
 
 /// [`read_geometry_with`], a cache another build computed too, saying which it read.
 pub(super) fn read_geometry_any_build<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<(SavedModel, CacheStanding)> {
-    read_geometry(reader, document, true)
+    read_geometry(reader, document)
 }
 
 pub(super) fn read_geometry_with<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<SavedModel> {
-    current_only(read_geometry(reader, document, true))
+    current_only(read_geometry(reader, document))
 }
 
 fn current_only(read: Result<(SavedModel, CacheStanding)>) -> Result<SavedModel> {
@@ -948,24 +1016,14 @@ fn current_only(read: Result<(SavedModel, CacheStanding)>) -> Result<SavedModel>
     }
 }
 
-/// [`read_geometry_with`] for a reader whose document is read next: reading it runs the same
-/// migrations and validation and fails the open when they fail, so validating it here as well
-/// parsed and validated a large design twice (the model is dropped with the failed open).
-/// It reads a stale cache too ([`CacheStanding::Stale`]), and says which it read.
-pub(super) fn read_geometry_before_document<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<(SavedModel, CacheStanding)> {
-    read_geometry(reader, document, false)
-}
-
 /// The model cache and how it stands. A stale cache is decoded with every bound and check a
 /// current one has: it is the same untrusted input.
-fn read_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8], validate: bool) -> Result<(SavedModel, CacheStanding)> {
+fn read_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<(SavedModel, CacheStanding)> {
     let (manifest, standing) = read_manifest(reader, document)?;
     // Validate the small parametric metadata before decoding any geometry.
-    if validate {
-        #[cfg(test)]
-        VALIDATED.with(|n| n.set(n.get() + 1));
-        Document::from_json(std::str::from_utf8(document).map_err(invalid)?)?;
-    }
+    #[cfg(test)]
+    VALIDATED.with(|n| n.set(n.get() + 1));
+    Document::from_json(std::str::from_utf8(document).map_err(invalid)?)?;
     Ok((decode_geometry(reader, manifest)?, standing))
 }
 

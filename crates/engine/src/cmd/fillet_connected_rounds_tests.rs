@@ -1584,6 +1584,86 @@ fn fillet_preview_retries_certified_after_unretried_fast_refusal() {
     });
 }
 
+/// The rail and sleeve of #22150, its 4 mm rounds made after the through holes or before them.
+fn drilled_rail(holes_first: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":120,"width":14,"height":16,"corner":[0,38,-8],"body_name":"Rail"}));
+    run(&mut s, "solid.cylinder", json!({"radius":40,"height":18,"base":[60,0,0],"axis":"X","operation":"join","targets":["Rail"]}));
+    run(&mut s, "solid.cylinder", json!({"radius":32,"height":22,"base":[58,0,0],"axis":"X","operation":"cut","targets":["Rail"]}));
+    let holes = |s: &mut Session| {
+        for x in [8, 28, 96, 112] {
+            run(s, "solid.cylinder", json!({"radius":4,"height":20,"base":[x,45,-10],"axis":"Z","operation":"cut","targets":["Rail"]}));
+        }
+    };
+    if holes_first {
+        holes(&mut s);
+    }
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"body":"Rail","radius":4,"type":"constant","corner":"rolling","tangent_chain":true,"edges":[[60,52,-8],[60,52,8],[40,38,-8],[90,38,-8],[40,38,8]]}),
+    );
+    if !holes_first {
+        holes(&mut s);
+    }
+    s
+}
+
+/// Cutting a hole and removing a round's swept volume commute: both results are
+/// the rail-and-sleeve solid minus the same union of cutting volumes. In particular,
+/// holes crossing a contact trace do not reduce the requested R4 to the 3 mm land.
+#[test]
+fn narrow_shoulder_round_commutes_with_through_holes() {
+    let mut reference = drilled_rail(false);
+    let expected_volume = valid_volume(&mut reference, "Rail");
+    let expected = run(&mut reference, "inspect.measure", json!({"bodies":["Rail"]}));
+    assert_eq!(expected["body_count"], 1);
+    assert_eq!(expected["bodies"][0]["closed"], true);
+    let mut actual = drilled_rail(true);
+    assert!((valid_volume(&mut actual, "Rail") - expected_volume).abs() < 1e-5);
+    let measured = run(&mut actual, "inspect.measure", json!({"bodies":["Rail"]}));
+    assert_eq!(measured["body_count"], 1);
+    assert_eq!(measured["bodies"][0]["closed"], true);
+    // The sleeve retains radial extrema y,z = ±40; the rail retains
+    // x = 0,120 and the middle of its outer face y = 38 + 14.
+    // All these extrema lie outside the removed volumes.
+    for (key, expected) in [("min", [0.0, -40.0, -40.0]), ("max", [120.0, 52.0, 40.0])] {
+        for (axis, expected) in expected.into_iter().enumerate() {
+            let actual = measured["bodies"][0]["bbox"][key][axis].as_f64().unwrap();
+            assert!((actual - expected).abs() < 1e-6, "{key}[{axis}]: {actual} vs {expected}");
+        }
+    }
+    assert_eq!(measured["bodies"][0]["faces"], expected["bodies"][0]["faces"]);
+}
+
+/// The rail above, drilled before its rounds, saved by SolidCraft 0.69.0 (`solidcraft-cli run
+/// --save --allow-errors`): the rounds built at 1 mm and were then edited to 4 mm, which that
+/// release refused, so the file keeps the rail with its edges sharp. Opening shows it as saved.
+/// The rebuild now makes the rounds, says the body came out differently, and keeps the saved one;
+/// Undo shows it rounded, at the volume of the same rail rounded first and drilled after (the
+/// rounds and the holes take the same material off in either order).
+#[test]
+fn narrow_shoulder_rounds_refused_by_0_69_0_build_when_opened() {
+    let error = |s: &Session| s.model.results.iter().find_map(|r| r.error.clone());
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/tests/fixtures/narrow-shoulder-rounds-refused-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(s.model.recomputed, 0, "shown as saved at once");
+    let refused = error(&s);
+    assert!(refused.as_deref().is_some_and(|e| e.contains("a contact line leaves the face it rolls on")), "{refused:?}");
+    let saved = valid_volume(&mut s, "Rail");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Rail came out differently"), "{said}");
+    assert_eq!(error(&s), None, "the rounds build now");
+    assert!((valid_volume(&mut s, "Rail") - saved).abs() < 1e-6, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(error(&s), None);
+    let rounded = valid_volume(&mut s, "Rail");
+    let expected = valid_volume(&mut drilled_rail(false), "Rail");
+    assert!((rounded - expected).abs() < 1e-5, "{rounded} against {expected}");
+    assert!(rounded < saved - 1.0, "the rounds take material off: {rounded} against {saved}");
+}
+
 /// The cursor is 1.3 mm from B, outside A's 2 * 0.5 + 0.001 mm window.
 /// Its projected foot is only 0.8 mm from B and must not set the ghost observation.
 #[test]

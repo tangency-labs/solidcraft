@@ -1762,3 +1762,67 @@ fn perforation_holes_cut_into_the_solid_are_those_on_a_flat_panel() {
     assert_eq!(cut_holes(&panels, &material, &bends, &one, &[footprint(50.5)]), Err(HoleRefusal::KeepOut { field: 7 }));
     assert!(cut_holes(&panels, &material, &bends, &one, &[footprint(52.5)]).is_ok());
 }
+
+/// #34871: a slanted panel edge that widens into a bend's band past the bend's end, with nothing
+/// supporting it past the bend relief's width on the kept side of the tangent line, must be
+/// trimmed off by the band trim with no relief slot; cutting a relief slot through an unsupported
+/// triangular overhang would sever its tip into a loose piece. When the kept side does reach past
+/// the relief width, the slot is still cut and the band stops at the bend's end.
+#[test]
+fn slanted_overhang_unsupported_outside_band_is_trimmed_without_relief_slot() {
+    let build = |bend_end: f64| {
+        // Panel 0 widens at 45° toward the anchor y = 0: x = 100 at y = 30, x = 125 at the tangent
+        // line y = 5 (setback = R + T = 5), and x = 130 at the anchor y = 0.
+        let panel_a = Panel {
+            name: "end".into(),
+            surface: Surface::Plane,
+            region: Region2 {
+                outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(130.0, 0.0), Vec2::new(100.0, 30.0), Vec2::new(0.0, 30.0)]).ccw(),
+                holes: Vec::new(),
+            },
+        };
+        let panel_b = Panel { name: "flange".into(), surface: Surface::Plane, region: rect(0.0, -14.5, bend_end, 0.0) };
+        let b = Bend {
+            angle: FRAC_PI_2,
+            radius: 2.5,
+            toward_material: true,
+            datum: Datum::Sharp,
+            length: bend_end,
+            ends: ZoneEnds { near: (0.0, bend_end), far: (0.0, bend_end) },
+            tails: (Tail::Keep, Tail::Keep),
+            relief: (Relief::Outline, Relief::Slot { width: 2.5, depth: 1.25 }),
+            k_factor: None,
+        };
+        let sheet = Sheet {
+            thickness: 2.5,
+            k_factor: 0.44,
+            panels: vec![panel_a, panel_b],
+            joints: vec![Joint {
+                a: Anchor { panel: 0, origin: Vec2::ZERO, dir: Vec2::X },
+                b: Anchor { panel: 1, origin: Vec2::ZERO, dir: Vec2::X },
+                kind: JointKind::Bend(b),
+            }],
+            ..Sheet::default()
+        };
+        develop(&sheet, &[(0, Rigid2::IDENTITY)]).unwrap()
+    };
+
+    // Bend ends at x = 125 (where the 45° side meets the tangent line y = 5) and x = 122 (where
+    // the tangent line reaches 125 > 122 + 2.5, but the 1.25 mm relief depth reaches y = 6.25 where
+    // the slanted edge is only at x = 123.75 < 124.5): in both cases cutting the relief slot would
+    // sever the triangular overhang, so the band trim must extend past x = 130 with no relief slot.
+    for bend_end in [125.0, 122.0] {
+        let unsupported = build(bend_end);
+        let trims_a: Vec<_> = unsupported.trims.iter().filter(|tr| tr.panel == 0).collect();
+        assert_eq!(trims_a.len(), 1, "bend_end={bend_end}: no relief slot cut through unsupported overhang: {trims_a:?}");
+        let max_x = trims_a[0].region.outer.segs.iter().map(|s| s.start().x).fold(f64::NEG_INFINITY, f64::max);
+        assert!(max_x > 130.0, "bend_end={bend_end}: band trim must extend past x = 130, got {max_x}");
+    }
+
+    // Control: bend ends at x = 120 (at y = 6.25 past the relief depth, the slanted edge is at
+    // x = 123.75 > 120 + 2.5 = 122.5): the kept side supports material past the full relief
+    // footprint, so the band stops at 120 and the relief slot is cut.
+    let supported = build(120.0);
+    let trims_a: Vec<_> = supported.trims.iter().filter(|tr| tr.panel == 0).collect();
+    assert_eq!(trims_a.len(), 2, "supported panel keeps its relief slot: {trims_a:?}");
+}
