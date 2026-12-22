@@ -2273,6 +2273,7 @@ mod curvature_radius;
 mod curved_seam_round;
 mod delete_face_cone_saved;
 mod drafted_off_xy_saved;
+mod elliptic_shell_far_out_saved;
 mod fillet_cone_run_out_saved;
 mod fillet_inside_out_saved;
 mod flush_join_loft;
