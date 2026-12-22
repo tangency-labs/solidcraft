@@ -405,7 +405,7 @@ pub(super) fn planar_normal_at(b: &Body, p: Vec3) -> Option<Vec3> {
 /// The curves of a chain as one polyline in sketch coordinates, in the order listed, each run
 /// whole the way the chain goes (a spline or an ellipse arc is many segments): the first toward
 /// the second and each next one on from where the one before ends.
-fn chain_points(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec2>> {
+pub(super) fn chain_points(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec2>> {
     let mut curves: Vec<Vec<Seg2>> = Vec::with_capacity(ids.len());
     for id in ids {
         let ci = ss.sketch.curve_index(id).ok_or_else(|| DocError::Unknown(format!("curve `{id}`")))?;

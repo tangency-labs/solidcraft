@@ -25,6 +25,12 @@ Add a thin wall along an open sketch line, filled out to the faces of the part: 
 3. Click Rib. Click Curves and pick the line. Leave Direction on In plane and set Thickness to 0.25 in.
 4. Check the preview fills toward the corner; if not, turn on Flip. Click OK. A 0.25 in gusset fills the corner, centered on the bracket.
 
+#### Adjust the preview
+
+Drag the arrow across the wall to change Thickness. Drag the arrow toward the part to set Depth. Double-click the depth arrow to reverse a one-sided wall. Click either arrow and type an exact value in the box. Leave Depth empty for an automatic stop. In a Web the first line shows the controls for all the walls.
+
+The handles change the preview and the dialog together. Cancel discards the edits. Click OK to apply them as one feature.
+
 #### Tips and common mistakes
 
 - **Do** sketch an In plane rib on the plane where you want its middle. Half the thickness goes each way from that plane, so a rib sketched on an outside face hangs half off the part. With Normal, the rib grows out of the sketch plane instead, centered on the line: draw the line where the rib's middle goes, on a plane at the rib's edge.

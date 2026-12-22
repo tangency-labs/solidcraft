@@ -5,6 +5,8 @@
 //! command has its geometry, so typing a number sets the value at once; Enter applies, Tab
 //! moves on, Esc cancels.
 
+mod rib;
+
 use crate::ui_kit::BackingTooltipExt as _;
 use crate::ui_kit::{Container, Surface};
 use cad_geom::det::DetMath;
@@ -961,6 +963,10 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painter, proj
             painter.rect_filled(rect, 4.0, tk.panel);
             painter.galley(rect.min + vec2(4.0, 4.0), galley, tk.text);
         }
+    }
+    if matches!(d.kind, Kind::Rib { .. }) && rib::show(app, ui, painter, proj, &mut d).is_some() {
+        app.dialog = Some(d);
+        return;
     }
     weld_extent_arrows(app, ui, painter, proj, &mut d);
     weld_sections_view(app, ui, painter, proj, &mut d);

@@ -3235,6 +3235,45 @@ fn the_view_box_follows_the_taper_handle_and_back_to_the_arrow() {
     assert_eq!(taper(&h).as_deref(), Some("3 deg"), "the angle typed stays");
 }
 
+#[test]
+fn rib_depth_handle_preserves_width_sketch_and_cancel() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.app.run("solid.box", json!({"corner":[0,0,0],"length":40,"width":20,"height":3,"body_name":"Base"})).unwrap();
+        h.app.run("sketch.create", json!({"plane":"XY","offset":15,"name":"Route"})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[5,10],[35,10]],"ids":["line"]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.frames(4);
+        let before = h.app.session.doc.to_json();
+        let sketch = h.app.session.doc.features.last().unwrap().id;
+        for cancel in [true, false] {
+            h.app.session.selection = vec![solidcraft_engine::Sel::SketchCurve { id: "line".into(), sketch: Some(sketch) }];
+            h.app.start(command);
+            let crate::dialogs::Kind::Rib { normal, depth, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("{command}") };
+            *normal = true;
+            *depth = "8 mm".into();
+            h.frames(6);
+            assert!(crate::scenario::handle_at("thickness").is_some());
+            h.step(&json!({"drag":[{"handle":"depth"},{"world":[20,10,3]}]})).unwrap();
+            let d = h.app.dialog.as_ref().unwrap();
+            let crate::dialogs::Kind::Rib { thickness, depth, .. } = &d.kind else { panic!("{command}") };
+            let mm = |v: &str| crate::length_input::eval(&h.app.session.doc, v, solidcraft_engine::doc::expr::Kind::Length).unwrap();
+            assert_eq!((mm(thickness), mm(depth)), (2., 12.), "{command}");
+            assert_eq!(h.app.session.doc.to_json(), before);
+            if cancel {
+                h.step(&json!({"key":"Escape"})).unwrap();
+            } else {
+                h.step(&json!({"widget":"OK"})).unwrap();
+                assert!((volume(&h, "Base") - (40. * 20. * 3. + 30. * 2. * 12.)).abs() < 1e-6);
+                h.app.run("edit.undo", json!({})).unwrap();
+            }
+            assert!(h.app.dialog.is_none());
+            assert_eq!(h.app.session.doc.to_json(), before);
+        }
+    }
+}
+
 /// #31409: Rib and Web take a name as they are made, from a sketch curve selected before the
 /// window opens.
 #[test]
