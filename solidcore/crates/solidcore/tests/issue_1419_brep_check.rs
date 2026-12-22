@@ -346,12 +346,16 @@ fn mutated_bodies_report_exact_lines() {
 }
 
 /// A sphere pole moved without notification: `ValidatePointers` reuses the trimmed
-/// surface cache made while the sphere was built (as upstream does), so the moved
-/// vertex keeps its tolerance and the face loop orientation and the seam edge fail.
+/// surface cache made before the move (as upstream does), so the moved vertex keeps its
+/// tolerance and the face loop orientation and the seam edge fail. Upstream's sphere has
+/// that cache from the projection of its trims; ours keeps its face's natural sides and
+/// projects none (#18923), so the test makes it.
 #[test]
 fn moved_sphere_pole_reports_upstream_lines() {
     let mut k = Kernel::default();
     let mut b = ap::create_sphere(&mut k, origin(), 1.0).unwrap();
+    let face = b.face_list()[0];
+    solidcore::query::face::p2::note_face_surface_cache(&k, &mut b, face).unwrap();
     let pole = b.vertex_list()[0];
     b.vertex_mut(pole).unwrap().point.x += 0.1;
     let c = check(&mut k, &mut b);
