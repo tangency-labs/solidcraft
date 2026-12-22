@@ -286,6 +286,11 @@ fn ignored<T>(r: Result<T>) -> Result<Option<T>> {
     }
 }
 
+/// How far along a side of a surface's domain, as a part of its length, [`shared_boundary_end`]
+/// looks whether the side runs on along the other surface's: far enough that two circles that
+/// touch are apart by more than the tolerance.
+const SHARED_SIDE_STEP: f64 = 1.0 / 32.0;
+
 /// Not upstream (tangency-labs/solidcore#3718): the end of a trace that runs into a side of one
 /// surface's domain whose curve lies on the other surface: a boundary the two surfaces share.
 ///
@@ -303,7 +308,8 @@ fn ignored<T>(r: Result<T>) -> Result<Option<T>> {
 /// was), and the side's point there lies on a side of the other surface's domain within `tol`; ten times `tol`
 /// where `next` is a tangent or singular point, which the corrector solves to that (the
 /// issue's step lands 1.25e-5 above the circle at a tolerance of 5e-6, the surfaces' planes
-/// 5e-7 rad apart). The end is that
+/// 5e-7 rad apart). And the two sides run along each other from there: two circles that only
+/// touch there are no shared boundary, and the trace crosses. The end is that
 /// point, with both surfaces' parameters and `prev`'s tangent, the branch the trace is on (at
 /// the junction the surfaces' normals are parallel and give none), as at a junction of two
 /// traced branches ([`super::p4`]'s `end_on_previous_tangent`, #26766). `None` otherwise.
@@ -418,6 +424,44 @@ fn shared_boundary_end<'s, V: super::p4::IntersectorVirtuals<'s> + ?Sized>(
                 }
             }
             if !on_other_side {
+                continue;
+            }
+            // and the side runs on along it: two sides that only touch at this point (a round's
+            // foot circle that just reaches the foot of the boss beside it) are no boundary the
+            // surfaces share, and the trace crosses there
+            let mut runs_on = false;
+            for step in [-SHARED_SIDE_STEP, SHARED_SIDE_STEP] {
+                let mut uv = side;
+                if out.x == 0.0 {
+                    uv.x += step * (domain.max().x - domain.min().x);
+                } else {
+                    uv.y += step * (domain.max().y - domain.min().y);
+                }
+                if !domain.contains_point(uv, 0.0) {
+                    continue;
+                }
+                // a side collapsed into a point (a cone's apex) runs along nothing
+                let Some(further) =
+                    ignored(surface.evaluate_point(k, uv))?.filter(|q| q.distance(on_side) > tol)
+                else {
+                    continue;
+                };
+                let solved = super::p1::surface_local_point_solve(
+                    k,
+                    other,
+                    &other_domain,
+                    further,
+                    other_uv,
+                );
+                let Some((true, [a, b])) = ignored(solved)? else {
+                    continue;
+                };
+                for q in sides_of(&other_domain, Point2::new(a, b)) {
+                    runs_on |= ignored(other.evaluate_point(k, q))?
+                        .is_some_and(|q| q.distance(further) <= tol);
+                }
+            }
+            if !runs_on {
                 continue;
             }
             let uvs = match s {
