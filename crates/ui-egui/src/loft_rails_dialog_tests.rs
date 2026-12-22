@@ -831,3 +831,31 @@ fn a_surface_loft_that_samples_its_3d_sections_keeps_that_through_an_edit() {
         assert_eq!(says(&h), sampled, "{body}");
     }
 }
+
+/// A Surface Loft 0.69.0 saved a little off its three rails (the engine's
+/// `loft-rails-taper-0.69.0.sc`, worked out in its `loft_rails_tests.rs`) keeps its 2126.42527 mm2
+/// when Edit is accepted without a change, and the window says nothing. With two rails swapped it
+/// follows them, two flat walls of 0.375 (√7600000 + √8440000) mm2, and the window says so.
+#[test]
+fn an_older_loft_moves_onto_its_rails_only_when_its_edit_changes_them_and_says_so() {
+    let mut h = Harness::new();
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/src/tests/fixtures/loft-rails-taper-0.69.0.sc");
+    h.app.run("doc.open", json!({"path": path})).unwrap();
+    let area = |h: &mut Harness| h.app.run("inspect.measure", json!({"bodies": ["Skin"]})).unwrap()["bodies"][0]["area_mm2"].as_f64().unwrap();
+    let flat = 0.375 * (7_600_000f64.sqrt() + 8_440_000f64.sqrt());
+    for (swap, want) in [(false, 2126.425269570262), (true, flat)] {
+        h.step(&json!({"call":"ui.editFeature","params":{"feature":"Loft"}})).unwrap();
+        h.frames(8);
+        h.app.status = None;
+        if swap {
+            let d = h.app.dialog.as_mut().unwrap();
+            let first = std::mem::take(&mut d.inputs[1].items);
+            d.inputs[1].items = std::mem::replace(&mut d.inputs[2].items, first);
+        }
+        ok(&mut h);
+        let said = h.app.status.as_ref().is_some_and(|(s, ..)| s.contains("guide rails"));
+        assert_eq!(said, swap, "{:?}", h.app.status);
+        let now = area(&mut h);
+        assert!((now - want).abs() < 1e-6 * want, "swapped {swap}: {now}, wanted {want}");
+    }
+}
