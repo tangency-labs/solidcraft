@@ -152,7 +152,6 @@ fn style_bytes(s: &CloudStyle) -> [u8; STYLE_SIZE as usize] {
 pub(super) struct CloudPipes {
     layout: wgpu::BindGroupLayout,
     pipes: [wgpu::RenderPipeline; 3],
-    bead: wgpu::Buffer,
 }
 
 impl CloudPipes {
@@ -195,16 +194,7 @@ impl CloudPipes {
                 cache: None,
             })
         };
-        let indices: Vec<u8> = bead_indices().iter().flat_map(|i| i.to_le_bytes()).collect();
-        let bead = wgpu::util::DeviceExt::create_buffer_init(
-            device,
-            &wgpu::util::BufferInitDescriptor { label: Some("sc_cloud_bead"), contents: &indices, usage: wgpu::BufferUsages::INDEX },
-        );
-        CloudPipes {
-            pipes: [pipe("vs_cloud_dot", None), pipe("vs_cloud_segment", Some(wgpu::Face::Back)), pipe("vs_cloud_triangle", None)],
-            layout,
-            bead,
-        }
+        CloudPipes { pipes: [pipe("vs_cloud_dot", None), pipe("vs_cloud_segment", Some(wgpu::Face::Back)), pipe("vs_cloud_triangle", None)], layout }
     }
 }
 
@@ -216,16 +206,25 @@ struct Uploaded {
     bind: wgpu::BindGroup,
 }
 
-/// The clouds on the GPU, by id.
+/// The clouds on the GPU, by id, and the bead every segment is drawn as.
 #[derive(Default)]
-pub(super) struct CloudDraws(std::collections::HashMap<u128, Uploaded>);
+pub(super) struct CloudDraws {
+    clouds: std::collections::HashMap<u128, Uploaded>,
+    /// Made with the first cloud, and written through the queue: a buffer mapped while the
+    /// viewport's pipelines compile makes Safari wait for them, and after 15 s it gives an empty one.
+    bead: Option<wgpu::Buffer>,
+}
 
 impl CloudDraws {
     /// Upload new or changed clouds, drop removed ones, and write every style.
     pub(super) fn prepare(&mut self, device: &wgpu::Device, queue: &wgpu::Queue, pipes: &CloudPipes, clouds: &[GpuCloud]) {
-        self.0.retain(|id, _| clouds.iter().any(|c| c.id == *id));
+        self.clouds.retain(|id, _| clouds.iter().any(|c| c.id == *id));
+        if self.bead.is_none() && !clouds.is_empty() {
+            let indices: Vec<u8> = bead_indices().iter().flat_map(|i| i.to_le_bytes()).collect();
+            self.bead = super::buffer_write(device, queue, "sc_cloud_bead", &indices, wgpu::BufferUsages::INDEX);
+        }
         for c in clouds {
-            if self.0.get(&c.id).is_none_or(|u| u.version != c.version) {
+            if self.clouds.get(&c.id).is_none_or(|u| u.version != c.version) {
                 let style = device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("sc_cloud_style"),
                     size: STYLE_SIZE,
@@ -238,16 +237,16 @@ impl CloudDraws {
                     entries: &[wgpu::BindGroupEntry { binding: 3, resource: style.as_entire_binding() }],
                 });
                 let kinds = [&c.dots, &c.segments, &c.triangles].map(|bytes| upload(device, "sc_cloud", bytes, CELL_SIZE));
-                self.0.insert(c.id, Uploaded { version: c.version, kinds, style, bind });
+                self.clouds.insert(c.id, Uploaded { version: c.version, kinds, style, bind });
             }
-            if let Some(u) = self.0.get(&c.id) {
+            if let Some(u) = self.clouds.get(&c.id) {
                 queue.write_buffer(&u.style, 0, &style_bytes(&c.style));
             }
         }
     }
 
     pub(super) fn paint(&self, pass: &mut wgpu::RenderPass<'_>, pipes: &CloudPipes, tally: &Tally) {
-        for u in self.0.values() {
+        for u in self.clouds.values() {
             pass.set_bind_group(1, &u.bind, &[]);
             for (pipe, (kind, vertices)) in pipes.pipes.iter().zip(DRAWS) {
                 let Some(Some(batch)) = u.kinds.get(kind) else { continue };
@@ -255,7 +254,8 @@ impl CloudDraws {
                 for (buffer, count) in &batch.parts {
                     pass.set_vertex_buffer(0, buffer.slice(..));
                     if kind == 1 {
-                        pass.set_index_buffer(pipes.bead.slice(..), wgpu::IndexFormat::Uint16);
+                        let Some(bead) = &self.bead else { continue };
+                        pass.set_index_buffer(bead.slice(..), wgpu::IndexFormat::Uint16);
                         pass.draw_indexed(0..vertices, 0, 0..*count);
                     } else {
                         pass.draw(0..vertices, 0..*count);

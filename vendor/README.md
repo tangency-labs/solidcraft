@@ -171,6 +171,10 @@ SolidCraft changes to egui and eframe:
   for selection highlights and underlines. Tests:
   `fallback_glyphs_share_the_family_baseline` (`epaint`) and
   `fallback_faces_with_different_vertical_metrics_share_a_baseline` (`crates/ui-egui`).
+- `crates/eframe/src/web/app_runner.rs`: `AppRunner::new` waits, without blocking the page, for the
+  GPU to finish the pipelines the app made while it was created, before the first frame. Safari
+  compiles them in its GPU process, and the calls that set up the canvas wait for that process and
+  give up after 15 s.
 
 The SolidCraft 3D view uses `repaint_on_pointer_move` to skip frames for pointer motion that
 changes nothing it draws (`viewport::follow_pointer_without_frame` in `crates/ui-egui`). The
