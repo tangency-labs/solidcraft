@@ -320,7 +320,7 @@ pub(crate) fn shell_with_walls(b: &Body, open: &[Vec3], thickness: f64) -> Resul
         Ok(done) => done,
         Err(first) => {
             let code = crate::failure::code_for(&first);
-            let failure = seen.borrow().clone();
+            let failure = seen.borrow().clone().map(|f| naming_the_body_s_face(f, order.as_ref()));
             // A fast run's refusal that the evaluation drops for a certified run of the same
             // shell needs no hint: each wall tried is a whole shell, and the certified run's
             // refusal, the one shown, tries them itself. A fast run says its hint depends on its
@@ -390,7 +390,8 @@ pub(crate) fn thinner_walls(thickness: f64, largest: Option<f64>) -> Vec<f64> {
 /// thinner walls that `builds` is the one named, so the wall the message offers does work. Where
 /// none builds and the kernel refused the wall for folding, a face curving tighter than the wall
 /// is thick, the message says the wall is not the obstacle. Any other cause is the kernel's own
-/// refusal, `first`, kept as it is: a result that is not a solid at every wall is not a property
+/// refusal, `first`, kept as it is, but for a face it could not settle ([`not_settled`]), said in
+/// plain words with what to do: a result that is not a solid at every wall is not a property
 /// of the wall or of how the faces curve, and saying it is would blame valid input.
 pub(crate) fn thinner_shell_hint(thickness: f64, failure: &SmError, first: KernelError, mut builds: impl FnMut(f64) -> bool) -> KernelError {
     let largest = match failure {
@@ -414,7 +415,44 @@ pub(crate) fn thinner_shell_hint(thickness: f64, failure: &SmError, first: Kerne
              (a curve cut as many tiny flat pieces, for example); round the tight bend or rebuild the body with smoother faces"
             ))
         }
+        // (#36479) the kernel could settle neither way whether the face's offset folds: a dome's
+        // smooth tip, where the sides of its surface run together in one point
+        KernelError::Invalid(_) | KernelError::Failed(_) | KernelError::Wrapper { .. } if not_settled(failure).is_some() => {
+            let face = not_settled(failure).flatten().map_or_else(|| "a face of the body".to_owned(), |i| format!("face {i}"));
+            KernelError::Invalid(format!(
+                "shell: {face} could not be moved in by {t} mm: the kernel could not tell whether the face would fold over itself there \
+             (a dome's smooth tip can cause this), and no thinner wall it tried builds either; add that shape after the Shell, where it stays \
+             solid, or change the shape of that face"
+            ))
+        }
         other => other,
+    }
+}
+
+/// `failure` with the unsettled face it names ([`not_settled`]) numbered as the body numbers it,
+/// where the kernel's copy has its faces in another order.
+fn naming_the_body_s_face(mut failure: SmError, order: Option<&Order>) -> SmError {
+    use solidcore_ops::{Error as Ops, OffsetRefusal as Why};
+    if let SmError::Refused(Ops::OffsetRefused { face, why: Why::NotCertified { .. } })
+    | SmError::RefusedWithDiagnostic { refusal: Ops::OffsetRefused { face, why: Why::NotCertified { .. } }, .. } = &mut failure
+    {
+        *face = face.and_then(|i| match order {
+            Some(order) if order.faces.is_empty() => Some(i),
+            Some(order) => order.faces.get(i).copied(),
+            None => None,
+        });
+    }
+    failure
+}
+
+/// The face of a refusal that leaves open whether its offset folds, `None` inside where the
+/// refusal names no face; `None` for any other refusal.
+fn not_settled(failure: &SmError) -> Option<Option<usize>> {
+    use solidcore_ops::{Error as Ops, OffsetRefusal as Why};
+    match failure {
+        SmError::Refused(Ops::OffsetRefused { face, why: Why::NotCertified { .. } })
+        | SmError::RefusedWithDiagnostic { refusal: Ops::OffsetRefused { face, why: Why::NotCertified { .. } }, .. } => Some(*face),
+        _ => None,
     }
 }
 
@@ -438,6 +476,7 @@ fn shell_refusal_cause(failure: &SmError) -> String {
         r if r.not_solid_test().is_some() => NOT_SOLID.into(),
         Ops::OffsetRefused { why, .. } => match why {
             Why::Unsound { what: Unsoundness::NotManifoldSolid } => NOT_SOLID.into(),
+            Why::NotCertified { .. } => "the kernel could not tell whether a face moved in that far would fold over itself".into(),
             Why::EdgeVanishes => "an edge of the wall closes to nothing, where the wall is as thick as the part is there \
                                   (a thin crest or ridge, for example)"
                 .into(),
@@ -482,10 +521,15 @@ pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body
     let tagged = sb.tagged(0).map_err(|e| failed(NAME, "tag", e))?;
     let r = tagged.offset_faces_by_index(&picked.smlib, distance).map_err(|e| refused(NAME, None, e))?;
     let (r, h) = finish_run(NAME, b, &sb, order, r)?;
-    Ok((moved_faces(r, h, b, &picked.input), picked.input))
+    let mut moved = moved_faces(r, h, b, &picked.input);
+    if let Some(settled) = crate::swept_face::settled(NAME, b, &picked.input, Some(distance), &moved)? {
+        moved = settled;
+    }
+    Ok((moved, picked.input))
 }
 
-fn moved_faces(r: Body, history: Option<History>, input: &Body, chosen: &[usize]) -> Body {
+/// `r` with `history`, the picked faces recorded as moved (Modified).
+pub(crate) fn moved_faces(r: Body, history: Option<History>, input: &Body, chosen: &[usize]) -> Body {
     let h = history.map(|mut h| {
         for f in &mut h.faces {
             if f.change == Change::Kept && f.origins.iter().any(|o| matches!(o, FaceOrigin::Face { face, .. } if chosen.contains(face))) {
@@ -520,7 +564,13 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
         return Ok(b.unchanged_step());
     }
     let (r, h) = finish_run(NAME, b, &sb, Some(order), r)?;
-    Ok(moved_faces(r, h, b, &[chosen]).with_split_lines(b.splits.clone()).inherit_regularization_protection(b))
+    let mut moved = moved_faces(r, h, b, &[chosen]);
+    // Not turned, a flat face moves by the part of the motion along its normal.
+    let along = b.planar_face(chosen).filter(|_| angle == 0.0).map(|plane| plane.height(plane.origin + translate));
+    if let Some(settled) = crate::swept_face::settled(NAME, b, &[chosen], along, &moved)? {
+        moved = settled;
+    }
+    Ok(moved.with_split_lines(b.splits.clone()).inherit_regularization_protection(b))
 }
 
 /// [`crate::thicken`] through SMLib: the sheet `b` grown by `thickness` along its faces'

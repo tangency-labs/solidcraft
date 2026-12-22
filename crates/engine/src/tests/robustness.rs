@@ -192,8 +192,13 @@ fn shell_thicker_than_half_a_step_keeps_the_step_solid() {
 /// The steps of a 60 x 60 x 20 plate with a dome on top: a loft from a half disc of radius `r`
 /// to a point `h` over the middle of its straight side, its `tip` smooth ("tangent") or pointed.
 fn domed_plate(r: f64, h: f64, smooth: bool) -> Session {
+    domed_plate_after(r, h, smooth, None)
+}
+
+/// [`domed_plate`], with the step `then` between the plate and the dome.
+fn domed_plate_after(r: f64, h: f64, smooth: bool, then: Option<Value>) -> Session {
     let tip = if smooth { json!({"sketch": "S2", "point": "p0", "tip": "tangent"}) } else { json!({"sketch": "S2", "point": "p0"}) };
-    script(json!([
+    let mut steps = json!([
         {"command": "solid.box", "params": {"length": 60, "width": 60, "height": 20, "corner": [-30, -30, -20], "name": "A", "body_name": "A"}},
         {"command": "sketch.create", "params": {"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S1"}},
         {"command": "sketch.line", "params": {"points": [[-r, 0], [r, 0]]}},
@@ -203,7 +208,11 @@ fn domed_plate(r: f64, h: f64, smooth: bool) -> Session {
         {"command": "sketch.point", "params": {"point": [0, 0], "id": "p0"}},
         {"command": "sketch.finish", "params": {}},
         {"command": "solid.loft", "params": {"sections": [{"sketch": "S1"}, tip], "operation": "join", "targets": ["A"]}}
-    ]))
+    ]);
+    if let Some(step) = then {
+        steps.as_array_mut().unwrap().insert(1, step);
+    }
+    script(steps)
 }
 
 /// What the shell says of the wall under a dome of radius `r`, `h` high, its tip a point over the
@@ -233,18 +242,27 @@ fn says_the_wall_under_the_dome(warning: Option<&str>, r: f64, h: f64) {
 /// own, 54 x 54 x 14. At 8 it is 4 and at 20 it is 10: that hollow leaves the wall under the dome
 /// thicker than 3. With a smooth tip, whose offset is not certified, 0.69.0 refused the shell,
 /// and so does this one, at the dome's face. With a pointed tip 0.69.0 built it, so it still
-/// builds, the same hollow, and says where the wall is thicker and by how much.
+/// builds, the same hollow, and says where the wall is thicker and by how much. What the refusal
+/// advises works: the plate shelled first and the dome added after give that hollow too.
 #[test]
 fn a_shell_leaves_a_wide_dome_solid_only_where_0_69_0_did_and_says_so() {
     for smooth in [true, false] {
         for (r, h, wide) in [(2.5, 5.5, false), (5.5, 5.5, false), (8.0, 5.5, true), (20.0, 5.5, true), (20.0, 1.0, true)] {
             let mut s = domed_plate(r, h, smooth);
             let before = total_volume(&s);
-            let made = s.execute("solid.shell", &json!({"faces": [], "thickness": 3, "body": "A"}));
+            let shell = json!({"faces": [], "thickness": 3, "body": "A"});
+            let made = s.execute("solid.shell", &shell);
             let case = format!("radius {r}, {h} high, smooth {smooth}");
             if wide && smooth {
                 let said = made.map(|v| v.to_string()).expect_err(&case).to_string();
-                assert!(said.contains("the offset is refused at face"), "{case}: {said}");
+                assert!(said.contains("could not be moved in by 3 mm") && said.contains("add that shape after the Shell"), "{case}: {said}");
+                assert!(!said.contains("proved"), "{case}, in plain words: {said}");
+                let body = s.model.state().bodies[0].body.clone();
+                let (_, dome) = body.nearest_face(crate::Vec3::new(0.0, r / 2.0, h / 2.0)).unwrap();
+                assert!(said.contains(&format!("face {dome} could not be moved in")), "{case}, the dome is face {dome}: {said}");
+                let after = domed_plate_after(r, h, smooth, Some(json!({"command": "solid.shell", "params": shell})));
+                let hollow = before - total_volume(&after);
+                assert!((hollow - 54.0 * 54.0 * 14.0).abs() < 1e-6, "{case}, the dome after the shell: a hollow of {hollow}");
                 continue;
             }
             assert!(made.is_ok(), "{case}: {made:?}");
@@ -285,6 +303,47 @@ fn a_shell_saved_by_0_69_0_with_a_wide_dome_left_solid_rebuilds_the_same_and_thr
     let plate = json!({"length": 60, "width": 60, "height": 24, "corner": [-30, -30, -24], "name": "A", "body_name": "A"});
     run(&mut s, "timeline.redefine", json!({"feature": "A", "command": "solid.box", "params": plate}));
     check(&s, saved + 60.0 * 60.0 * 4.0 - 54.0 * 54.0 * 4.0, "edited");
+}
+
+/// `shell-slot-floor-past-round-0.69.0.sc`, saved by SolidCraft 0.69.0: a 60 x 40 x 12 tray with
+/// corners of radius 8 and its bottom loop rounded 3.5, a slot 15 wide cut 8 into the front down
+/// to z = 5.5, shelled 2.008 with the top open. The inside of the slot's floor is at z = 3.492,
+/// 0.008 below the axis of the inside round, so it crosses that round 2.1e-5 from the round's
+/// tangent line (#35124). Opened, the rebuild is taken with nothing said and keeps the volume
+/// 0.69.0 saved.
+///
+/// The volume in closed form, for a tray `l x w x h` with corners `c` and its bottom loop rounded
+/// `b`: `l w h - (4 - π) c² h - (1 - π/4) b² (2 (l - 2c) + 2 (w - 2c)) - π b² ((2 - π/2) c -
+/// (5/3 - π/2) b)`. The walls are the outside less its slot, minus the inside (every size inset by
+/// the wall) less the slot grown by the wall; the inside round has already taken the sliver of
+/// that slot under its axis, `A` in section. That is 8439.0382894519 mm³.
+#[test]
+fn a_shell_saved_by_0_69_0_with_a_slot_floor_just_past_the_inside_round_rebuilds_the_same() {
+    let tray = |l: f64, w: f64, h: f64, c: f64, b: f64| {
+        let straight = 2.0 * (l - 2.0 * c) + 2.0 * (w - 2.0 * c);
+        l * w * h - (4.0 - PI) * c * c * h - (1.0 - PI / 4.0) * b * b * straight - PI * b * b * ((2.0 - PI / 2.0) * c - (5.0 / 3.0 - PI / 2.0) * b)
+    };
+    let (t, floor) = (2.008_f64, 5.5_f64);
+    let (b, down) = (3.5 - t, 3.5 - (floor - t));
+    let sliver = b * down - 0.5 * (down * (b * b - down * down).sqrt() + b * b * (down / b).det_asin());
+    let outside = tray(60.0, 40.0, 12.0, 8.0, 3.5) - 15.0 * 8.0 * (12.0 - floor);
+    let slot = (15.0 + 2.0 * t) * (8.0 * (12.0 - (floor - t)) - sliver);
+    let want = outside - (tray(60.0 - 2.0 * t, 40.0 - 2.0 * t, 12.0 - t, 8.0 - t, b) - slot);
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-slot-floor-past-round-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = total_volume(&s);
+    assert!((saved - want).abs() < 1e-6, "as 0.69.0 saved it: {saved}, in closed form {want}");
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty(), "the same shape: nothing to say: {said:?}");
+    assert!(s.undo.is_empty(), "nothing kept as saved, nothing to undo");
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "every feature builds: {errors:?}");
+    let rebuilt = total_volume(&s);
+    assert!((rebuilt - want).abs() < 1e-6, "rebuilt: {rebuilt}, in closed form {want}");
+    let bad = s.model.state().bodies[0].body.validity();
+    assert!(bad.is_empty(), "{bad:?}");
 }
 
 /// A shell thicker than a small chamfer can survive (#17130, robustness seeds 12 and 324): a
