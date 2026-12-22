@@ -284,3 +284,40 @@ fn a_sweep_in_a_turned_component_redefines_from_world_directions() {
         assert!((along.x - 10.0).abs() < 1e-6 && (along.y - 20.0).abs() < 1e-6, "{active:?}: {along:?}");
     }
 }
+
+/// Numbers that match the saved ones are still the world's: in a turned and moved component, a
+/// slide saved along the component's x and redefined along (1, 0, 0) turns to the world's x, and a
+/// turn saved about the component's (10, 0, 0) and redefined about (10, 0, 0) moves there. Each is
+/// then the sweep a new one with those numbers makes.
+#[test]
+fn a_redefine_with_the_saved_numbers_is_read_in_the_world() {
+    let mut s = crate::session();
+    run(&mut s, "component.create", json!({"name": "Fixture", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Fixture:1", "translate": [100, 20, 0], "axis": [0, 0, 1], "angle": "90 deg"}));
+    run(&mut s, "solid.sphere", json!({"center": [40, 5, 5], "radius": 2, "body_name": "Ball"}));
+    let frame = s.active_component_frame();
+    let x = solidcraft_doc::apply_vector(&frame, cad_values::Vec3::X);
+    let at = solidcraft_doc::apply_point(&frame, cad_values::Vec3::X * 10.0);
+    let slide = |d: Value, name: &str| json!({"tool": "Ball", "motion": "slide", "direction": d, "distance": 30, "body_name": name});
+    let turn = |o: Value, name: &str| json!({"tool": "Ball", "motion": "turn", "axis": [0, 0, 1], "origin": o, "angle": "30 deg", "body_name": name});
+    let cases = [
+        (slide(json!([x.x, x.y, x.z]), "Slid"), slide(json!([1, 0, 0]), "Slid"), slide(json!([1, 0, 0]), "Slid new"), "Slid"),
+        (turn(json!([at.x, at.y, at.z]), "Turned"), turn(json!([10, 0, 0]), "Turned"), turn(json!([10, 0, 0]), "Turned new"), "Turned"),
+    ];
+    for (first, edit, new, name) in cases {
+        let id = run(&mut s, "solid.solid_sweep", first)["feature"].as_u64().unwrap();
+        let solidcraft_doc::FeatureKind::SolidSweep { axis, origin, .. } = &s.doc.feature(id).unwrap().kind else { panic!("no solid sweep") };
+        let saved = if name == "Slid" { solidcraft_doc::literal_dir(axis).unwrap() } else { cad_values::Vec3::X * origin[0].trim().parse().unwrap() };
+        let want = cad_values::Vec3::X * if name == "Slid" { 1.0 } else { 10.0 };
+        assert!((saved - want).len() < 1e-9, "{name}: saved {axis:?} {origin:?}");
+        run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.solid_sweep", "params": edit}));
+        run(&mut s, "solid.solid_sweep", new);
+        let world = s.world_state().unwrap();
+        let middle = |name: &str| {
+            let b = world.bodies.iter().find(|b| b.name == name).unwrap_or_else(|| panic!("no body {name}"));
+            solidcraft_kernel::measure(&b.body).unwrap().centroid
+        };
+        let (edited, made) = (middle(name), middle(&format!("{name} new")));
+        assert!((edited - made).len() < 1e-6, "{name}: {edited:?}, a new one {made:?}");
+    }
+}
