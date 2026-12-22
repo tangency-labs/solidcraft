@@ -1733,7 +1733,10 @@ impl PrimitiveCreation {
                 let mut made = Vec::new();
                 // (kept to measure a piece the face builder drops, below)
                 let whole = surface.clone();
-                ignore_status(a.surface_faces(brep, surface, domain, &mut made))?;
+                // A failed wall construction cannot yield a capped solid. Preserve
+                // its geometric cause instead of asking the cap builder to work
+                // from an empty or incomplete list of side faces.
+                a.surface_faces(brep, surface, domain, &mut made)?;
                 // not upstream: the face builder drops a piece of the wall with no width (a
                 // profile curve running along the path) and makes the rest: the sweep would
                 // lack that curve's wall, a sheet with no word of it, found by SCX's truth
