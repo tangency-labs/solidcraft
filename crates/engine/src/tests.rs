@@ -2263,9 +2263,12 @@ mod blend_fit;
 mod chamfer_open_rim_saved;
 mod chamfer_two_distance_saved;
 mod component_frames;
+mod curvature_mitre_saved;
 mod curvature_radius;
 mod curved_seam_round;
+mod delete_face_cone_saved;
 mod drafted_off_xy_saved;
+mod fillet_cone_run_out_saved;
 mod flush_join_loft;
 mod gltf_import;
 mod import_component;
@@ -2293,6 +2296,7 @@ mod sphere_lens;
 mod spiral_join;
 mod step_import_options;
 mod sweep_into_itself;
+mod thin_lens_saved;
 mod xz_plane;
 
 /// Plan area a round of radius `r` fills at the concave corner `x` where circles (c1, r1) and
@@ -9245,6 +9249,81 @@ fn unequal_chamfers() {
     assert!(s.execute("solid.chamfer", &json!({"edges": [[0, 15, 20]], "distance": 1, "distance2": 2, "angle": "30 deg"})).is_err());
 }
 
+/// #14244: where every edge at a corner is chamfered, the chamfers meet in a mitre unless
+/// `corner: chamfer` asks for the corner cut off flat. A 10 mm cube's three edges at (10, 10, 10)
+/// chamfered d = 2 (planes x + y = 18, x + z = 18, y + z = 18): the three chamfers of length
+/// L = 10 take 3 (d^2 / 2) L less the overlap at the corner, 3 d^3 / 4, so the mitre, meeting in
+/// (9, 9, 9), leaves 1000 - (60 - 6) = 946 in 9 faces. The chamfered corner is the plane
+/// x + y + z = 26 through the chamfers' edge crossings (10, 8, 8), (8, 10, 8) and (8, 8, 10): it
+/// cuts off the tetrahedron from those to (9, 9, 9), base 2 sqrt(3) (sides 2 sqrt(2)) and height
+/// 1 / sqrt(3), so 2/3 = d^3 / 12 more, and adds a tenth face.
+#[test]
+fn a_chamfers_corner_is_mitred_or_chamfered() {
+    let corner = |p: Value| {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0]}));
+        let mut c = json!({"edges": [[10, 10, 5], [10, 5, 10], [5, 10, 10]], "distance": 2, "tangent_chain": false});
+        c.as_object_mut().unwrap().extend(p.as_object().unwrap().clone());
+        run(&mut s, "solid.chamfer", c);
+        let m = run(&mut s, "inspect.measure", json!({}));
+        (s, m["total"]["volume_mm3"].as_f64().unwrap(), m["bodies"][0]["faces"].as_u64())
+    };
+    for p in [json!({}), json!({"corner": "mitre"}), json!({"corner": "miter"})] {
+        let (s, v, faces) = corner(p.clone());
+        assert!(rel(v, 946.0) < 1e-6, "{p}: {v}");
+        assert_eq!(faces, Some(9), "{p}");
+        // The default is not saved: a design reads as before without it.
+        let saved = serde_json::to_value(&s.doc.features[1]).unwrap();
+        assert!(saved.get("corner").is_none(), "{p}: {saved}");
+    }
+    let (s, v, faces) = corner(json!({"corner": "chamfer"}));
+    assert!(rel(v, 946.0 - 8.0 / 12.0) < 1e-6, "{v}");
+    assert_eq!(faces, Some(10));
+    // Saved as `corner: chamfer`; a chamfer saved without it reads as the mitre.
+    let mut saved = serde_json::to_value(&s.doc.features[1]).unwrap();
+    assert_eq!(saved["corner"], "chamfer", "{saved}");
+    let read: solidcraft_doc::Feature = serde_json::from_value(saved.clone()).unwrap();
+    assert!(matches!(read.kind, solidcraft_doc::FeatureKind::Chamfer { corner: solidcraft_doc::ChamferCorner::Chamfer, .. }), "{:?}", read.kind);
+    saved.as_object_mut().unwrap().remove("corner");
+    let read: solidcraft_doc::Feature = serde_json::from_value(saved).unwrap();
+    assert!(matches!(read.kind, solidcraft_doc::FeatureKind::Chamfer { corner: solidcraft_doc::ChamferCorner::Mitre, .. }), "{:?}", read.kind);
+    // Equal-distance chamfers only, and only the words it knows.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10}));
+    let edges = json!([[10, 10, 5], [10, 5, 10], [5, 10, 10]]);
+    for extra in [json!({"distance2": 1}), json!({"angle": "30 deg"})] {
+        let mut c = json!({"edges": edges, "distance": 2, "corner": "chamfer"});
+        c.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let e = s.execute("solid.chamfer", &c).expect_err("built").to_string();
+        assert!(e.contains("equal-distance chamfers only"), "{extra}: {e}");
+    }
+    let e = s.execute("solid.chamfer", &json!({"edges": edges, "distance": 2, "corner": "round"})).expect_err("built").to_string();
+    assert!(e.contains("unknown corner `round`"), "{e}");
+    assert_eq!(s.doc.features.len(), 1, "nothing added");
+    // An unequal chamfer given a chamfered corner by an edit builds mitred, as before, and says so.
+    run(&mut s, "solid.chamfer", json!({"edges": [[10, 10, 5]], "distance": 2, "distance2": 1, "name": "Bevel"}));
+    let before = volume(&mut s);
+    let bevel = s.doc.features.last().unwrap().id;
+    assert!(s.model.result(bevel).and_then(|r| r.warning.clone()).is_none());
+    run(&mut s, "timeline.edit", json!({"feature": "Bevel", "set": {"corner": "chamfer"}}));
+    assert!(rel(volume(&mut s), before) < 1e-9, "mitred as before");
+    let warning = s.model.result(bevel).and_then(|r| r.warning.clone()).unwrap_or_default();
+    assert!(warning.contains("equal-distance chamfers only"), "{warning}");
+    // Each body of a chamfer over two bodies (blended on worker threads) and each corner of a
+    // mirror's copy of it (built after the chamfer's own scope ends) is chamfered too: a mitred
+    // corner would leave 2/3 mm³ more.
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 0, 0], "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [20, 0, 0], "operation": "new", "body_name": "B"}));
+    let edges = json!([[10, 10, 5], [10, 5, 10], [5, 10, 10], [25, 0, 0], [30, 5, 0], [30, 0, 5]]);
+    run(&mut s, "solid.chamfer", json!({"edges": edges, "distance": 2, "tangent_chain": false, "corner": "chamfer", "name": "Corners"}));
+    let corner_cut = 54.0 + 8.0 / 12.0;
+    assert!(rel(volume(&mut s), 2000.0 - 2.0 * corner_cut) < 1e-6, "{}", volume(&mut s));
+    // Across x = 15: A's corner at (10, 10, 10) to B's at (20, 10, 10), B's at (30, 0, 0) to A's at the origin.
+    run(&mut s, "solid.mirror", json!({"features": ["Corners"], "plane": {"origin": [15, 0, 0], "normal": [1, 0, 0]}, "name": "Twin"}));
+    assert!(rel(volume(&mut s), 2000.0 - 4.0 * corner_cut) < 1e-6, "{}", volume(&mut s));
+}
+
 /// #15772: a 70 x 48 x 45 block, its top long edges chamfered 4 mm, the chamfers' edges with the
 /// top rounded 2 mm and with the sides 5 mm, then the end face's outline (the two sides, the
 /// rounds, the chamfers and the top: nine edges) rounded 2 mm, which failed. Every face along
@@ -13653,6 +13732,46 @@ fn multi_profile_extrude_names_every_body_after_body_name() {
     let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
     assert!(names.iter().all(|n| n.starts_with("Ribs")), "{names:?}");
     assert!(rel(volume(&mut s), 4500.0) < 1e-6);
+}
+
+/// A `body_name` another body already has numbers every new body after it, the first one too:
+/// not a generic BodyN for the first while the rest are `Black (3)`, `Black (4)` (#33207).
+#[test]
+fn multi_profile_extrude_numbers_every_body_when_the_body_name_is_taken() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 50, 0], "operation": "new_body", "body_name": "Black"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "R"}));
+    for x in [0, 10, 20] {
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 5, 30]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "10", "operation": "new_body", "body_name": "Black"}));
+    let mut names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    names.sort();
+    assert_eq!(names, ["Black", "Black (2)", "Black (3)", "Black (4)"], "no generic BodyN among them");
+}
+
+/// With the names stored as ["Black", "Black (2)"] and "Black" already another body's, the first
+/// output is numbered past the name the second output keeps: the second stays "Black (2)" and
+/// the first takes "Black (3)", not "Black (2)" twice.
+#[test]
+fn a_taken_first_name_is_numbered_past_the_names_stored_for_later_outputs() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 50, 0], "operation": "new_body", "body_name": "Black"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "R"}));
+    for x in [0, 10] {
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [x, 0], "p1": [x + 5, 30]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let made = run(&mut s, "solid.extrude", json!({"distance": "10", "operation": "new_body", "body_names": ["Black", "Black (2)"]}));
+    let feature = made["feature"].as_u64().unwrap();
+    let mut names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+    names.sort();
+    assert_eq!(names, ["Black", "Black (2)", "Black (3)"], "three bodies, three names");
+    // The second profile (x from 10 to 15) is the second output: it keeps its stored name.
+    let state = s.model.state();
+    let second = state.bodies.iter().filter(|b| b.feature == feature).find(|b| b.mesh().bounds().min.x > 9.0).expect("the second profile's body");
+    assert_eq!(second.name, "Black (2)", "the second output keeps the name stored for it");
 }
 
 /// Renaming one pattern copy leaves the other copies' names alone (#265).

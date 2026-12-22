@@ -3557,7 +3557,7 @@ impl Dialog {
     }
 
     /// A pick in the viewport (already accepted by the active input).
-    pub fn pick(&mut self, s: &Session, sel: Sel) {
+    pub fn pick(&mut self, s: &Session, mut sel: Sel) {
         self.drag_undo.picked();
         if transform_face::take_pivot(s, self, &sel) {
             return;
@@ -3571,6 +3571,17 @@ impl Dialog {
         }
         if self.active_input().is_some_and(|i| i.rejects(&sel)) {
             return;
+        }
+        // Align Scan takes source points even when the viewport shows them in a new placement.
+        if let Kind::ScanAlign(form) = &self.kind
+            && let Sel::PointCloudPoint { cloud, index, point } = &mut sel
+            && form.target_cloud == Some(*cloud)
+        {
+            let Some(source) = s.doc.point_clouds.iter().find(|c| c.id == *cloud).and_then(|c| c.world_point(*index)) else {
+                self.pick_refused = Some("scan_align.err_pick_target");
+                return;
+            };
+            *point = source;
         }
         // A body-or-feature input only takes features that can supply bodies, and while editing a
         // feature it cannot reference itself or a later timeline feature.
@@ -8004,7 +8015,18 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let vp = crate::agent_chat::tool_space(app, crate::shell::content_rect(app, app.viewport.rect.unwrap_or_else(|| ctx.content_rect())));
     let placement = crate::shell::editor_space(app, vp);
     let side = crate::frame::Side::Right;
-    let top = if takes_full_height(&d.kind) {
+    let window_id = egui::Id::unique(("sc_dialog", title_of(&d)));
+    // In a small window, a card that would take more than half of the view's width goes along
+    // the view's bottom instead, as wide as the view and at most half as tall: it stands on the
+    // bottom with the height it took last frame with its whole body shown, its top never above
+    // the view's middle, and its body scrolls past that. Before its first frame it has the whole
+    // lower half, so its first measure is of its contents and not of the room it was given.
+    let along_bottom = crate::small_window::card_at_bottom(ctx.content_rect().width(), placement.width(), card_width(&d));
+    let full_height = crate::ui_kit::Panel::last_full_height(ctx, window_id);
+    let top = if along_bottom {
+        let gap = crate::ui_kit::Container::for_layout(app.ui.layout, crate::ui_kit::Surface::Feature).gap();
+        (placement.bottom() - gap - full_height.unwrap_or(f32::INFINITY)).max(placement.center().y)
+    } else if takes_full_height(&d.kind) {
         crate::shell::content_rect(app, placement).top()
     } else {
         crate::shell::panel_top(app, placement, placement.bottom(), side)
@@ -8020,13 +8042,14 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let drag_bounds = crate::shell::tool_drag_rect(app, vp);
     // Endplate Connector's dialog ends above History (the shared bounds let a tool sheet cover it).
     let drag_bounds = if matches!(d.kind, Kind::EndPlate(_)) { crate::shell::bottom_readout_rect(app, drag_bounds) } else { drag_bounds };
-    let window_id = egui::Id::unique(("sc_dialog", title_of(&d)));
     let dock_key = bar_dock_key(&d);
-    let by_bar = bar_docked(app, ctx, dock_key, window_id, drag_bounds, egui::vec2(card_width(&d), 300.0));
+    // A card along the bottom docks beside the navigation bar again only once the window is large
+    // enough, and it does not follow a drag.
+    let by_bar = if along_bottom { None } else { bar_docked(app, ctx, dock_key, window_id, drag_bounds, egui::vec2(card_width(&d), 300.0)) };
     let docked = by_bar.map_or(edge, |b| b.at);
     // Held level with the bar while it sits there; dragged, it moves as any dialog does.
     let card_room = by_bar.filter(|_| moved == egui::Vec2::ZERO).map_or(drag_bounds, |b| b.room);
-    let anchor = crate::frame::offset_anchor(docked, moved, drag_bounds, side);
+    let anchor = if along_bottom { edge } else { crate::frame::offset_anchor(docked, moved, drag_bounds, side) };
     let mut keep = true;
     let mut ok = false;
     let mut applied = false;
@@ -8113,7 +8136,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let sized = matches!(d.kind, Kind::Motion(crate::dialogs_motion::Mo::Configurations { .. })).then_some(CONFIGURATIONS_SIZE);
     let body_height = if weld { Some(vp.height()) } else { sized.as_ref().and_then(|size| size.height(ctx)) };
     let panel = panel.body_height(body_height);
-    let panel = if fixed_width {
+    let panel = if along_bottom {
+        panel.width((edge.x - placement.left()).max(0.0))
+    } else if fixed_width {
         panel.width(sized.as_ref().and_then(|size| size.width(ctx)).unwrap_or_else(|| card_width(&d)).min(max_width))
     } else {
         // Translated footer actions wider than the card widen it too, so they stay in one row (#29323).
@@ -8151,7 +8176,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let mut resize = crate::card_resize::Resize::None;
     if let Kind::ConfirmDelete { with, fail, .. } = &d.kind {
         let detail = with.join(" · ");
-        let (closed, action) = crate::ui_kit::Confirm::new(egui::Id::unique(("sc_dialog", title_of(&d))), "delete", &heading)
+        let (closed, action) = crate::ui_kit::Confirm::new(window_id, "delete", &heading)
             .tone(crate::ui_kit::Tone::Danger)
             .actions("Delete", "Cancel", None)
             .detail(&detail)
@@ -8261,7 +8286,8 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
         app.viewport.dialog_rect = response.filter(|_| painted).map(|r| r.response.rect);
         settle_bar_docked(ctx, by_bar, moved, app.viewport.dialog_rect);
-        if let (Some(by), Some(rect)) = (crate::frame::dock_dropped(ctx, drag_key), app.viewport.dialog_rect) {
+        // A card along the bottom stayed where it was, so where a drag let go of it docks nothing.
+        if !along_bottom && let (Some(by), Some(rect)) = (crate::frame::dock_dropped(ctx, drag_key), app.viewport.dialog_rect) {
             let offset = crate::frame::dock_offset_of(ctx, drag_key, d.opened);
             bar_drop(app, ctx, (dock_key, drag_key), drag_bounds, rect.translate(by), offset, docked - edge);
         }
@@ -8277,6 +8303,14 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
             }
         }
         app.viewport.corner_ok = ok_enabled;
+    }
+    // A card on the bottom edge stood on last frame's height: when this frame's differs by more
+    // than a point, the next frame stands it on the edge again.
+    if along_bottom
+        && let Some(now) = crate::ui_kit::Panel::last_full_height(ctx, window_id)
+        && full_height.is_none_or(|before| (before - now).abs() > 1.0)
+    {
+        ctx.request_repaint();
     }
     if let Some(r) = app.viewport.dialog_rect {
         crate::scenario::publish_rect("dialog:outer", r);
@@ -8344,6 +8378,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // Each prompt draws only for its own dialog, so both run (`|`, not `||`).
     let preset_prompt = crate::hole_presets::name_prompt(ctx, &mut d, &mut app.preferences.hole_presets, &app.session.doc)
         | crate::personal_sheet_rules::name_prompt(ctx, &mut d, &mut app.preferences.personal_sheet_rules, &app.session.doc)
+        | crate::thread_sizes::name_prompt(ctx, &mut d, &mut app.preferences.thread_sizes, &app.session.doc)
         | opacity_card;
     crate::sheet_rule_library::run_request(app, &mut d);
     if preset_prompt {
@@ -11307,6 +11342,9 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 if lone_edges {
                     p["tangent_chain"] = json!(false);
                 }
+                if let Some(corner) = dense::chamfer_corner_param(&d.extra, *ctype == 0) {
+                    p["corner"] = json!(corner);
+                }
                 ("solid.chamfer", p)
             } else {
                 let style = d.extra.get("type").and_then(Value::as_str);
@@ -12730,6 +12768,11 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             if fillet && !dense::fillet_option_applies(&d.extra, k) {
                 continue;
             }
+            // A chamfer's Corners choice is sent as `corner` with its edges, for an equal chamfer
+            // only (`dense::chamfer_corner_param`).
+            if matches!(d.kind, Kind::Fillet { chamfer: true, .. }) && k == "corner" {
+                continue;
+            }
             if matches!(d.kind, Kind::Fillet { .. }) && k == KEPT_EDGE_RADII {
                 continue;
             }
@@ -13480,6 +13523,13 @@ thread_local! {
 /// The body face containing a point (nearest triangle).
 pub(crate) fn face_sel(s: &Session, p0: Vec3) -> Option<Sel> {
     face_sel_on(s, None, p0)
+}
+
+/// [`face_sel`] of a point already where the model shows it (a saved point a feature's own frame
+/// has placed), so a refill does not place it again.
+pub(crate) fn face_sel_shown(s: &Session, p0: Vec3) -> Option<Sel> {
+    let _world = WorldRefill::start();
+    face_sel(s, p0)
 }
 
 /// [`face_sel`], searching only the body called `only` when given (a pick saved on that body).
@@ -14610,6 +14660,12 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 && !corner.is_rolling()
             {
                 d.extra.insert("corner".into(), json!("g2"));
+            }
+            // the chamfer's own corner type, so editing it keeps it (Mitre, the default, is not sent)
+            if let FeatureKind::Chamfer { corner, .. } = &f.kind
+                && !corner.is_mitre()
+            {
+                d.extra.insert("corner".into(), json!(corner.word()));
             }
             // the fillet's own turn, so editing it keeps it: Auto, the dialog's default, is not sent
             if let FeatureKind::Fillet { turn, .. } = &f.kind {

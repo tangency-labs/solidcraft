@@ -1534,6 +1534,13 @@ solid.scale .origin Point3
 solid.shell .faces<FaceRefs>[]<FaceRef> Point3
 solid.shell .faces<FaceRefs>[]<FaceRef>.point Point3
 solid.shell .thickness LengthExpr
+solid.solid_sweep .distance LengthExpr
+solid.solid_sweep .origin PointExpr3
+solid.solid_sweep .origin<PointExpr3>.x LengthExpr
+solid.solid_sweep .origin<PointExpr3>.y LengthExpr
+solid.solid_sweep .origin<PointExpr3>.z LengthExpr
+solid.solid_sweep .origin<PointExpr3>[] LengthExpr
+solid.solid_sweep .pitch LengthExpr
 solid.sphere .center PointExpr3
 solid.sphere .center<PointExpr3>.x LengthExpr
 solid.sphere .center<PointExpr3>.y LengthExpr
@@ -1712,6 +1719,7 @@ surface.trim .keep Point3
 surface.trim .keep[] Point3
 surface.trim .keep_with Point3
 surface.trim .keep_with[] Point3
+surface.trim .keep_with[][] Point3
 surface.trim .plane<Plane>.origin PointExpr3
 surface.trim .plane<Plane>.origin<PointExpr3>.x LengthExpr
 surface.trim .plane<Plane>.origin<PointExpr3>.y LengthExpr
