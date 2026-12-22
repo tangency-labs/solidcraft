@@ -506,9 +506,10 @@ one plane (level returns on a tray's walls, whatever the walls' angle) then meet
 bisector, like the sides of a picture frame. Each panel ends on a slanted line in the flat.
 Each bend stops square where all of it keeps half the gap from that plane, at the latest at
 the end of the flange it stands on, which can leave a short stretch of that flange's edge bare.
-Returns turned opposite ways pass each other. A return that meets no other at a corner ends
-with the flange it stands on; where the flange beside that one leans in over it, the return is
-cut back until it keeps as clear of that flange as the end of the flange it stands on does.
+Returns turned opposite ways pass each other. A return that meets no other at a corner is cut
+back until it is the rule's gap from the flange beside the one it stands on, measured where their
+metal comes closest: beside 90° walls it ends a little short of its own flange, and farther back
+where the flange beside leans in over it. A return turned away from that flange ends with its own.
 Returns that can't be closed stay open with a warning, as on the base.
 A corner relief or a tear changes none of this: it leaves the flanges' closed ends as they
 are, so the returns on them close over a relieved or torn corner as over a whole one.
