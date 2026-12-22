@@ -32,6 +32,7 @@
 use std::collections::BTreeMap;
 
 use solidcraft_geom::cell::{Content, MISSING, Part, Source};
+use solidcraft_geom::date;
 use solidcraft_geom::revision::{Field, RevisionRow};
 use solidcraft_geom::title_block::{CellKind, TitleBlock};
 
@@ -330,6 +331,8 @@ impl Values<'_> {
                     _ => None,
                 }
             }
+            // A date in the drawing's format (#22084), other fields as typed.
+            Source::Revision if key == "date" => self.newest()?.field(key).map(|text| date::shown(text, d.drafting_profile().date).into_owned()),
             Source::Revision => self.newest()?.field(key).map(str::to_string),
             Source::Component => {
                 let c = self.component.component()?;

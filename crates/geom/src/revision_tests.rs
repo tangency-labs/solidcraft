@@ -161,12 +161,18 @@ fn the_title_block_and_the_table_read_the_same_fields() {
     assert_eq!(newest.field("checker"), Some(""), "nothing filled in for a person");
     assert_eq!(newest.field("mass"), None);
     // The table shows the rows not hidden, each field by the same function.
-    let rows = record.table_rows(None);
+    let rows = record.table_rows(None, Default::default());
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].key, crate::ids::encode(one));
     for f in Field::ALL {
         assert_eq!(rows[0].fields.get(f.key()).map(String::as_str), record.rows()[0].field(f.key()));
     }
+    // A drawing with another date format shows the row's ISO day in it (#22084), its other fields as typed.
+    let dotted = record.table_rows(None, crate::date::DateFormat::DayMonthYearDot);
+    let iso = record.rows()[0].field("date").unwrap();
+    assert_eq!(dotted[0].fields["date"], crate::date::shown(iso, crate::date::DateFormat::DayMonthYearDot));
+    assert_ne!(dotted[0].fields["date"], iso, "a saved ISO day: {iso}");
+    assert_eq!(dotted[0].fields["description"], rows[0].fields["description"]);
     // Laid out by the sheet table: five columns, the heading at the top.
     fn words(text: &PaperText) -> std::borrow::Cow<'_, str> {
         std::borrow::Cow::Borrowed(text.typed_text().unwrap_or_default())
@@ -188,7 +194,7 @@ fn a_record_per_sheet_numbers_each_sheet_apart() {
     assert_eq!(labels(&record), ["1", "2", "1", "3"]);
     assert_eq!(record.newest(Some(2)).unwrap().revision, "1");
     assert_eq!(record.newest(Some(9)), None);
-    assert_eq!(record.table_rows(Some(1)).len(), 3);
+    assert_eq!(record.table_rows(Some(1), Default::default()).len(), 3);
     assert_eq!(add(&mut record, None), Err(Invalid("a row has a sheet when the record is kept per sheet, and only then")));
     assert_eq!(add(&mut RevisionRecord::default(), Some(1)), Err(Invalid("a row has a sheet when the record is kept per sheet, and only then")));
 }

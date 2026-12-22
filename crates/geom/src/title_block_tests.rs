@@ -16,7 +16,7 @@ fn field(source: Source, key: &str) -> Part {
 }
 
 fn text(cap_mm: f64, align: CellAlign, fit: Fit, parts: Vec<Part>) -> CellKind {
-    CellKind::Text(TextCell { content: Content(parts), cap_mm, align, fit, image: None, mass_unit: None })
+    CellKind::Text(TextCell { content: Content(parts), cap_mm, align, fit, image: None, mass_unit: None, date_format: false })
 }
 
 fn sheet_layout(profile: &DrawingBorderProfile, size: PaperSize, orientation: Orientation) -> SheetLayout {
@@ -86,7 +86,8 @@ fn the_compact_block_is_the_old_built_in_block() {
     compact.validate().unwrap();
     let field = |source, key: &str| Part::Field { source, key: key.into(), format: Format::default() };
     let sheet = vec![field(Source::Sheet, "number"), Part::Text("/".into()), field(Source::Sheet, "count")];
-    // Each cell as `default_block` wrote it before the row came in: name, rectangle, label, the text
+    // Each cell as `default_block` wrote it before the row came in, but for the date's cell, 12 mm wider
+    // since for its format, and the two before it (#22084): name, rectangle, label, the text
     // it reads (none: empty), its cap height and its alignment.
     let old: [(&str, [f64; 4], &str, Option<Vec<Part>>, f64, CellAlign); 12] = [
         ("title", [-180.0, 0.0, -68.0, 14.0], "Title", Some(vec![field(Source::Component, "name")]), 5.0, CellAlign::Start),
@@ -98,9 +99,9 @@ fn the_compact_block_is_the_old_built_in_block() {
             5.0,
             CellAlign::Left,
         ),
-        ("created_by", [-180.0, 14.0, -121.0, 24.0], "Created by", Some(vec![field(Source::Revision, "designer")]), 3.5, CellAlign::Start),
-        ("approved_by", [-121.0, 14.0, -62.0, 24.0], "Approved by", Some(vec![field(Source::Revision, "checker")]), 3.5, CellAlign::Start),
-        ("date_of_issue", [-62.0, 14.0, -30.0, 24.0], "Date of issue", Some(vec![field(Source::Revision, "date")]), 3.5, CellAlign::Left),
+        ("created_by", [-180.0, 14.0, -127.0, 24.0], "Created by", Some(vec![field(Source::Revision, "designer")]), 3.5, CellAlign::Start),
+        ("approved_by", [-127.0, 14.0, -74.0, 24.0], "Approved by", Some(vec![field(Source::Revision, "checker")]), 3.5, CellAlign::Start),
+        ("date_of_issue", [-74.0, 14.0, -30.0, 24.0], "Date of issue", Some(vec![field(Source::Revision, "date")]), 3.5, CellAlign::Left),
         ("sheet", [-30.0, 14.0, 0.0, 24.0], "Sheet", Some(sheet), 3.5, CellAlign::Centre),
         ("material", [-180.0, 24.0, -100.0, 34.0], "Material", Some(vec![field(Source::Component, "material")]), 3.5, CellAlign::Start),
         // The part's `finish` key, which shows a free property of that name when the part has no finish
@@ -705,13 +706,13 @@ fn the_built_in_blocks_lines_on_a3() {
         line(230.0, 34.0, 410.0, 34.0),
         line(230.0, 24.0, 410.0, 24.0),
         line(252.0, 59.0, 252.0, 71.0),
-        line(289.0, 24.0, 289.0, 34.0),
+        line(283.0, 24.0, 283.0, 34.0),
         line(294.0, 59.0, 294.0, 71.0),
         line(310.0, 34.0, 310.0, 59.0),
         line(324.0, 59.0, 324.0, 71.0),
+        line(336.0, 24.0, 336.0, 34.0),
         line(342.0, 10.0, 342.0, 24.0),
         line(342.0, 59.0, 342.0, 71.0),
-        line(348.0, 24.0, 348.0, 34.0),
         line(362.0, 59.0, 362.0, 71.0),
         line(380.0, 24.0, 380.0, 59.0),
         line(388.0, 59.0, 388.0, 71.0),

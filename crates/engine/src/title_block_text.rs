@@ -22,6 +22,7 @@ use solidcraft_doc::bom::{Mass, Tree};
 use solidcraft_doc::drawing::Drawing;
 use solidcraft_doc::drawing::fields::{Component, Documented, SHEET_METAL, SheetBody, SheetMetal, Values};
 use solidcraft_geom::cell::{Content, HAlign, Part, Source, Warning, place_lines, right_to_left};
+use solidcraft_geom::date::DateFormat;
 use solidcraft_geom::drawing_sheet::{LabelAlign, SheetLayout};
 use solidcraft_geom::paper::text::{Font, TextRun};
 use solidcraft_geom::title_block::{CellKind, MassUnit, TextCell, TitleBlock, TitleBlockLayout};
@@ -270,7 +271,7 @@ fn format_mass(grams: f64, unit: MassUnit) -> String {
 /// cells' values as `shown` gives them, measured in the drawing's lettering (`fonts`) where `layout`
 /// places them. A label or a value at its start or end side sits by the language's direction
 /// (#22084): at the right in Arabic or Hebrew.
-pub fn lay(block: &TitleBlock, layout: &TitleBlockLayout, fonts: &PaperFonts, shown: &[CellText], language: &str) -> Laid {
+pub fn lay(block: &TitleBlock, layout: &TitleBlockLayout, fonts: &PaperFonts, shown: &[CellText], language: &str, dates: DateFormat) -> Laid {
     let mut out = Laid::default();
     let right_to_left = right_to_left(language);
     for (cell, placed) in block.cells.iter().zip(&layout.cells) {
@@ -278,22 +279,30 @@ pub fn lay(block: &TitleBlock, layout: &TitleBlockLayout, fonts: &PaperFonts, sh
         let label = cell.label.as_ref().zip(placed.label_at);
         // A label has the width its value has below it: both are padded in from the cell's sides.
         let width = placed.value_box.size().x;
-        let label = label.map(|(label, at)| {
-            let text = crate::paper_words::resolve(language, &label.text);
+        let label =
+            label.map(|(label, at)| (crate::paper_words::resolve(language, &label.text), label.cap_mm, label.align.on_paper(right_to_left), at));
+        let hint = match (&cell.kind, &label) {
+            (CellKind::Text(text), Some((words, cap_mm, side, at))) if text.date_format && shows_a_date(&text.content) => {
+                date_hint(dates, words, *cap_mm, *side, *at, width, fonts)
+            }
+            _ => None,
+        };
+        let label = label.map(|(words, cap_mm, side, at)| {
             // The layout's place is a left label's start: a centred or a right one is across that width.
-            let side = label.align.on_paper(right_to_left);
             let across = match side {
                 HAlign::Left => 0.0,
                 HAlign::Centre => width / 2.0,
                 HAlign::Right => width,
             };
-            label_lines(&text, label.cap_mm, width, side, fonts, &mut notes).map(|lines| (lines, at + Vec2::new(across, 0.0)))
+            let cap_mm = hint.as_ref().map_or(cap_mm, |hint| hint.label_cap_mm);
+            label_lines(&words, cap_mm, width, side, fonts, &mut notes).map(|lines| (lines, at + Vec2::new(across, 0.0)))
         });
+        let hint = hint.map(|hint| Ok((hint.lines, hint.at)));
         let value = match (&cell.kind, shown.iter().find(|shown| shown.name == cell.name)) {
             (CellKind::Text(text), Some(value)) => Some(value_lines(text, placed.value_box, fonts, &value.text, right_to_left, &mut notes)),
             _ => None,
         };
-        for text in [label, value].into_iter().flatten() {
+        for text in [label, value, hint].into_iter().flatten() {
             match Outcome::from(text) {
                 Outcome::Set(text) => out.texts.push(text),
                 Outcome::Pending => out.pending = true,
@@ -303,6 +312,53 @@ pub fn lay(block: &TitleBlock, layout: &TitleBlockLayout, fonts: &PaperFonts, sh
         out.notes.extend(notes.into_iter().map(|note| (cell.name.clone(), note)));
     }
     out
+}
+
+/// Whether `content` shows a revision's date.
+fn shows_a_date(content: &Content) -> bool {
+    content.0.iter().any(|part| matches!(part, Part::Field { source: Source::Revision, key, .. } if key == "date"))
+}
+
+/// A date format's hint's cap height, in millimetres: ISO 3098-0's smallest lettering, near enough.
+const HINT_CAP_MM: f64 = 1.75;
+
+/// The least cap height a label is set at to leave its date hint room, in millimetres.
+const HINTED_LABEL_MM: f64 = 1.8;
+
+/// The least room between a cell's label and its date hint, in millimetres.
+const HINT_GAP_MM: f64 = 1.0;
+
+/// A date cell's format beside its label, and the cap height the label is set at to leave it room.
+struct DateHint {
+    lines: PaperLines,
+    at: Vec2,
+    label_cap_mm: f64,
+}
+
+/// The drawing's date format as its pattern (`DD/MM/YYYY`), small on its label's line in a cell that
+/// shows a revision's date, on the side across from the label (#22084), so whoever fills the cell in or
+/// reads it knows which format the drawing writes. It prints and exports as the cell's other text.
+///
+/// `words` is the label, at `cap_mm` on `side` from `at`, in a cell `width` wide inside its padding. A
+/// label too long to leave the hint room is set smaller, down to [`HINTED_LABEL_MM`]; past that, and in
+/// a cell without a label on one side, there is no hint, and the label is as it would be without one.
+/// The date itself never moves for it.
+fn date_hint(dates: DateFormat, words: &str, cap_mm: f64, side: HAlign, at: Vec2, width: f64, fonts: &PaperFonts) -> Option<DateHint> {
+    let across = match side {
+        HAlign::Left => HAlign::Right,
+        HAlign::Right => HAlign::Left,
+        HAlign::Centre => return None,
+    };
+    let set = |text: &str, cap: f64, side| fonts.lines(text, cap, None, &TextStyle { align: text_align(side), ..TextStyle::default() }).ok();
+    let lines = set(dates.pattern(), HINT_CAP_MM.min(cap_mm), across)?;
+    let room = width - HINT_GAP_MM - widest(&lines);
+    let label = widest(&set(words, cap_mm, side)?);
+    let label_cap_mm = if label <= room + EPS { cap_mm } else { cap_mm * room / label * (1.0 - 1e-9) };
+    if label_cap_mm < HINTED_LABEL_MM.min(cap_mm) {
+        return None;
+    }
+    let x = if across == HAlign::Left { 0.0 } else { width };
+    Some(DateHint { lines, at: at + Vec2::new(x, 0.0), label_cap_mm })
 }
 
 /// The least a value is shrunk to fit its box's width, as a part of its cap height.

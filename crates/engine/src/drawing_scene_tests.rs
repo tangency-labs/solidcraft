@@ -267,6 +267,7 @@ fn labels(record: &Sheet) -> Set {
             text_direction: crate::drawing_dimension_paper::TextDirection::Aligned,
             text_height: solidcraft_doc::drawing::DEFAULT_TEXT_MM,
             ends: Vec::new(),
+            dates: Default::default(),
         },
         &[],
         true,

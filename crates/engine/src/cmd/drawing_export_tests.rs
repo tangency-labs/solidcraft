@@ -2710,12 +2710,21 @@ fn every_word_a_drawing_prints_comes_from_its_language() {
     // symbols; Letter, Legal, ANSI and Arch are proper names, left as they are unless a language names
     // them otherwise (plan §4, slice 6).
     let sizes: Vec<&str> = PaperSize::ALL.iter().map(|size| size.label()).collect();
+    // Allowed: the pattern of the drawing's date format, beside the date's label: the same letters in every
+    // language, as the format's list shows it.
+    let pattern = solidcraft_geom::date::DateFormat::default().pattern();
     // Still to translate: words SolidCraft gives a drawing that print in English whatever its language,
     // each a named follow-up of #19884 (review.md, "Slice 3 build (G2)"). None is left: a new one goes
     // here with its reason.
     let to_translate: [(&str, &str); 0] = [];
-    let listed: Vec<&str> =
-        to_translate.iter().chain(&DESIGN_DATA).map(|(phrase, _)| *phrase).chain(TYPED).chain(sizes.iter().copied()).chain([LANGUAGE_CELL]).collect();
+    let listed: Vec<&str> = to_translate
+        .iter()
+        .chain(&DESIGN_DATA)
+        .map(|(phrase, _)| *phrase)
+        .chain(TYPED)
+        .chain(sizes.iter().copied())
+        .chain([pattern, LANGUAGE_CELL])
+        .collect();
     let (mut wrapped, mut found, mut stray) = (BTreeSet::new(), BTreeSet::new(), BTreeMap::new());
     let mut walk = |at: &str, groups: &[Group]| {
         for group in groups {

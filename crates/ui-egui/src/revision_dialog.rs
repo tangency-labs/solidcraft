@@ -7,6 +7,8 @@
 
 use serde_json::json;
 
+use solidcraft_engine::geom::date::Day;
+
 use crate::{SolveApp, tr, ui_kit};
 
 /// The window's fields while it is open.
@@ -188,12 +190,22 @@ pub fn open(app: &mut SolveApp) {
     open_on(app, Date::today());
 }
 
-/// Open the window for the drawing shown with `date` as its date (written as this computer's region
-/// writes dates) and Drawn the name given for the last row it added.
+/// Open the window for the drawing shown with `date` as its date and Drawn the name given for the
+/// last row it added. The date is written in the drawing's date format when it has chosen one
+/// (#22084), so it is saved as a day; otherwise as this computer's region writes dates.
 pub fn open_on(app: &mut SolveApp, date: Date) {
     let Some(drawing) = app.session.open_drawing else { return };
+    let format = app.session.drawing("drawing.revision.add").map(|d| d.drafting_profile().date).unwrap_or_default();
+    let in_format = || {
+        let part = |value: i64| u8::try_from(value).ok();
+        Day::new(u16::try_from(date.year).ok()?, part(date.month)?, part(date.day)?).map(|day| format.show(day))
+    };
+    let written = match format.is_iso() {
+        true => None,
+        false => in_format(),
+    };
     app.revision_dialog = Some(AddRevision {
-        date: date_for(solidcraft_ui_text::system_locale().as_deref(), date),
+        date: written.unwrap_or_else(|| date_for(solidcraft_ui_text::system_locale().as_deref(), date)),
         designer: app.preferences.revision_drawn_last.clone(),
         owner: (app.session.uid, drawing),
         ..AddRevision::default()

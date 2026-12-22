@@ -200,3 +200,29 @@ fn todays_date_is_the_systems_local_date() {
     let after = system();
     assert!(today == before || today == after, "window {today:?}, system {before:?} / {after:?}");
 }
+
+/// Dates as, in Drawing Settings, picked by a click (#22084): the drawing's profile keeps the format,
+/// and Add Drawing Revision then writes today in it, so OK saves the day as ISO.
+#[test]
+fn dates_as_sets_the_drawings_format_and_the_window_writes_today_in_it() {
+    let mut h = drawing();
+    crate::toolbar::run_file_row(&mut h.app, "drawing.set");
+    h.frames(3);
+    h.step(&json!({"click": {"handle": "dialog:Dates as"}})).unwrap();
+    h.frames(3);
+    h.step(&json!({"click": {"handle": "dialog:list:drawing_settings_dates:day_month_year_dot"}})).unwrap();
+    h.frames(3);
+    let profile = h.app.run("drawing.inspect", json!({})).unwrap()["profile"].clone();
+    assert_eq!(profile["date"], "day_month_year_dot", "{profile}");
+    // The first Esc leaves the field, the second closes Drawing Settings.
+    for _ in 0..2 {
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.frames(3);
+    }
+    open_on(&mut h.app, DAY);
+    assert_eq!(h.app.revision_dialog.as_ref().map(|w| w.date.as_str()), Some("02.12.2026"));
+    h.frames(3);
+    h.step(&json!({"widget": "OK"})).unwrap();
+    h.frames(3);
+    assert_eq!(rows(&mut h)[0]["date"], "2026-12-02", "saved as a day");
+}

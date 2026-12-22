@@ -98,7 +98,7 @@ fn labels_and_values_sit_by_the_cell_text_rule() {
     assert!(drawn.iter().all(|r| r.font == drawn[0].font && r.angle == 0.0 && !r.rtl));
     // Each label, and each value's lines in its box, which read as its text: the general tolerances'
     // note breaks between words. The projection symbol's cell has a label and no text, and a field
-    // with no value shows nothing.
+    // with no value shows nothing. The date's cell has its format too, beside the label.
     let mut values = 0;
     for cell in cells(&mut s).into_iter().filter(|c| c["text"] != "") {
         let value_box = placed(&s, cell["name"].as_str().unwrap()).value_box;
@@ -106,7 +106,8 @@ fn labels_and_values_sit_by_the_cell_text_rule() {
         assert_eq!(lines.join(" "), cell["text"], "{}", cell["name"]);
         values += lines.len();
     }
-    assert_eq!(drawn.len(), 19 + values, "{:?}", drawn.iter().map(|r| &r.text).collect::<Vec<_>>());
+    assert_eq!(drawn.iter().filter(|r| r.text == "YYYY-MM-DD").count(), 1);
+    assert_eq!(drawn.len(), 19 + 1 + values, "{:?}", drawn.iter().map(|r| &r.text).collect::<Vec<_>>());
     let d = s.drawing("test").unwrap().clone();
     let scene = build(&s, &d, sheet).unwrap().scene;
     let group = scene.groups.last().unwrap();
@@ -1233,4 +1234,192 @@ fn a_block_saved_before_starts_keeps_its_words_at_the_left_in_arabic() {
     let saved = s.drawing("test").unwrap().sheets[0].title_block.clone().unwrap();
     assert_eq!(serde_json::to_string(&saved).unwrap(), old);
     assert_eq!(crate::paper_words::in_english(&solidcraft_geom::title_block::default_block()), crate::paper_words::in_english(&saved));
+}
+
+/// A drawing's date format (#22084). A day typed in it is saved as ISO and shows in it in the title
+/// block; another format shows every saved day again; text that isn't a day shows as typed. The date
+/// cell carries the format's pattern, small, on its label's line across from the label, and prints
+/// with the block. A drawing with no format of its own writes ISO.
+#[test]
+fn a_revisions_date_shows_in_the_drawings_format_with_its_pattern_over_the_cell() {
+    let (mut s, sheet) = drawing();
+    let cell = placed(&s, "date_of_issue");
+    let label_line = cell.label_at.unwrap().y;
+    let drawn = runs(&s, sheet);
+    let hint = find(&drawn, "YYYY-MM-DD");
+    let label = find(&drawn, "Date of issue");
+    assert!((hint.origin.y - label_line).abs() < 1e-6, "on the label's line: {} vs {label_line}", hint.origin.y);
+    assert!(hint.origin.x > label.origin.x + width("Date of issue", 1.0), "across from the label");
+    assert!(hint.origin.x < cell.value_box.max.x && hint.scale < label.scale + 1e-12, "inside the cell, no larger than the label");
+    let profile = |s: &mut Session, format: &str| {
+        let mut record = run(s, "drawing.inspect", json!({}))["profile"].clone();
+        record["date"] = json!(format);
+        run(s, "drawing.set", json!({"profile": record}));
+    };
+    profile(&mut s, "day_month_year_slash");
+    let reply = run(&mut s, "drawing.revision.add", json!({"set": {"date": "21/12/2026"}}));
+    assert_eq!(reply["rows"][0]["date"], "2026-12-21", "saved as ISO: {reply}");
+    let drawn = runs(&s, sheet);
+    find(&drawn, "21/12/2026");
+    find(&drawn, "DD/MM/YYYY");
+    assert!(drawn.iter().all(|r| r.text != "YYYY-MM-DD" && r.text != "2026-12-21"));
+    profile(&mut s, "day_month_year_dot");
+    let drawn = runs(&s, sheet);
+    find(&drawn, "21.12.2026");
+    find(&drawn, "DD.MM.YYYY");
+    let row = reply["row"].clone();
+    run(&mut s, "drawing.revision.edit", json!({"row": row, "set": {"date": "TBC"}}));
+    find(&runs(&s, sheet), "TBC");
+    // A day typed in another format than the drawing's is text, kept as typed.
+    let edited = run(&mut s, "drawing.revision.edit", json!({"row": row, "set": {"date": "12/21/2026"}}));
+    assert_eq!(edited["rows"][0]["date"], "12/21/2026");
+    profile(&mut s, "iso");
+    run(&mut s, "drawing.revision.edit", json!({"row": row, "set": {"date": "2026-12-21"}}));
+    let drawn = runs(&s, sheet);
+    find(&drawn, "2026-12-21");
+    find(&drawn, "YYYY-MM-DD");
+}
+
+/// "Date of issue" as every language the app has prints it.
+const DATE_LABELS: [&str; 37] = [
+    "Ausgabedatum",
+    "Data d'emissió",
+    "Data de emisión",
+    "Data de emissão",
+    "Data di emissione",
+    "Data emiterii",
+    "Data wydania",
+    "Date d'édition",
+    "Date of issue",
+    "Datum izdavanja",
+    "Datum vydání",
+    "Fecha de emisión",
+    "Izdošanas datums",
+    "Jaulkipen-data",
+    "Julkaisupäivä",
+    "Kiadás dátuma",
+    "Ngày ban hành",
+    "Tanggal terbit",
+    "Tarikh keluaran",
+    "Udgivelsesdato",
+    "Uitgiftedatum",
+    "Utgivelsesdato",
+    "Utgivningsdatum",
+    "Yayın tarihi",
+    "Дата випуску",
+    "Дата выпуска",
+    "Дата на издаване",
+    "Датум издавања",
+    "תאריך הוצאה",
+    "تاريخ الإصدار",
+    "जारी करने की तिथि",
+    "ວັນທີອອກ",
+    "გამოცემის თარიღი",
+    "发布日期",
+    "発行日",
+    "發行日期",
+    "발행일",
+];
+
+/// The date cell of the sheet's block, as `change` leaves it.
+fn resized(s: &mut Session, change: impl FnOnce(&mut solidcraft_geom::title_block::Cell)) {
+    s.edit_drawing("test", |d| {
+        let block = std::sync::Arc::make_mut(&mut d.sheets[0]).title_block.as_mut().unwrap();
+        change(block.cells.iter_mut().find(|cell| cell.name == "date_of_issue").unwrap());
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// The built-in block's date cell, its width inside its padding on the sheet, and its label's start.
+fn date_cell() -> (f64, Vec2) {
+    let (s, _) = drawing();
+    let cell = placed(&s, "date_of_issue");
+    (cell.value_box.size().x, cell.label_at.unwrap())
+}
+
+/// In the built-in block the format stands beside the label in every language and every format, at
+/// 1.75 mm: a long label is set smaller for it, never under 1.8 mm, and the two never touch or leave
+/// the cell. Read right to left, the format is at the left.
+#[test]
+fn every_languages_date_label_leaves_its_format_room() {
+    let (wide, at) = date_cell();
+    let fonts = PaperFonts::new("", "en", true);
+    let mut set = 0;
+    for label in DATE_LABELS {
+        // A computer without a script's fonts can't set its label: nothing to measure there.
+        if fonts.lines(label, 2.5, None, &TextStyle::default()).is_err() {
+            continue;
+        }
+        set += 1;
+        for format in DateFormat::ALL {
+            for side in [HAlign::Left, HAlign::Right] {
+                let hint = date_hint(format, label, 2.5, side, at, wide, &fonts).unwrap_or_else(|| panic!("{label:?} leaves {format:?} no room"));
+                assert!((HINTED_LABEL_MM..=2.5).contains(&hint.label_cap_mm), "{label:?}: {}", hint.label_cap_mm);
+                assert!((width(format.pattern(), 1.75) - widest(&hint.lines)).abs() < 1e-9, "the format is 1.75 mm high");
+                let words = widest(&fonts.lines(label, hint.label_cap_mm, None, &TextStyle::default()).unwrap());
+                assert!(words + HINT_GAP_MM + widest(&hint.lines) <= wide + 1e-6, "{label:?} and {format:?} touch");
+                assert_eq!(hint.at, at + Vec2::new(if side == HAlign::Left { wide } else { 0.0 }, 0.0));
+            }
+        }
+    }
+    assert!(set >= 20, "only {set} labels could be set");
+    assert_eq!(date_hint(DateFormat::Iso, "Date of issue", 2.5, HAlign::Left, at, wide, &fonts).unwrap().label_cap_mm, 2.5, "English keeps its size");
+}
+
+/// In a cell too narrow for both, the format steps aside and the label is as it would be without it.
+#[test]
+fn a_date_cell_too_narrow_prints_its_label_alone() {
+    let (mut s, sheet) = drawing();
+    resized(&mut s, |cell| cell.rect_mm = [-62.0, 14.0, -30.0, 24.0]);
+    let drawn = runs(&s, sheet);
+    assert!(drawn.iter().all(|r| r.text != "YYYY-MM-DD"));
+    let (label, other) = (find(&drawn, "Date of issue"), find(&drawn, "Approved by"));
+    assert_eq!(label.scale, other.scale, "at its own size");
+}
+
+/// A block saved before the format was printed says nothing of it: it is read and saved the same, and
+/// prints no format however wide its date cell is, so an older drawing prints as it did.
+#[test]
+fn a_block_saved_before_the_format_prints_without_it() {
+    let block = solidcraft_geom::title_block::default_block();
+    let mut saved = serde_json::to_value(&block).unwrap();
+    let cells = saved["cells"].as_array_mut().unwrap();
+    let date = cells.iter_mut().find(|cell| cell["name"] == "date_of_issue").unwrap();
+    let text = date["kind"].as_object_mut().unwrap();
+    let field = text.values_mut().find_map(|v| v.as_object_mut()).unwrap_or_else(|| panic!("a text cell"));
+    assert_eq!(field.remove("date_format"), Some(json!(true)), "a new block says so");
+    let old: TitleBlock = serde_json::from_value(saved.clone()).unwrap();
+    assert_eq!(serde_json::to_value(&old).unwrap(), saved, "saved as it was read");
+    let (mut s, sheet) = drawing();
+    resized(&mut s, |cell| {
+        cell.rect_mm = [-74.0, 14.0, -30.0, 24.0];
+        if let CellKind::Text(text) = &mut cell.kind {
+            text.date_format = false;
+        }
+    });
+    assert!(runs(&s, sheet).iter().all(|r| r.text != "YYYY-MM-DD"));
+}
+
+/// Names of twenty letters stay whole in Created by and Approved by, 6 mm narrower than they were: set
+/// a little smaller where they must be, never under the smallest lettering, and never clipped.
+#[test]
+fn a_twenty_letter_name_stays_whole_in_the_name_cells() {
+    let (s, _) = drawing();
+    let fonts = PaperFonts::new("", "en", true);
+    let block = s.drawing("test").unwrap().sheets[0].title_block.clone().unwrap();
+    for name in ["created_by", "approved_by"] {
+        let cell = block.cells.iter().find(|cell| cell.name == name).unwrap();
+        let CellKind::Text(text) = &cell.kind else { panic!("{name} is text") };
+        for person in [
+            "Alexandra Montgomery",
+            "\u{41a}\u{43e}\u{43d}\u{441}\u{442}\u{430}\u{43d}\u{442}\u{438}\u{43d} \u{429}\u{435}\u{440}\u{431}\u{430}\u{43a}\u{43e}\u{432}\u{44b}",
+        ] {
+            assert_eq!(person.chars().count(), 20);
+            let mut notes = Vec::new();
+            let (lines, _) = value_lines(text, placed(&s, name).value_box, &fonts, person, false, &mut notes).unwrap();
+            assert_eq!(lines.lines.len(), 1, "{person} in {name}: on one line");
+            assert!(!notes.iter().any(|note| matches!(note, Note::Fit(Warning::Clipped))), "{person} in {name}: {notes:?}");
+        }
+    }
 }

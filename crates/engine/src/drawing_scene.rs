@@ -1516,6 +1516,8 @@ struct Lettering {
     /// The drawing's dimension text height: a change draws its dimensions again.
     text_height: f64,
     ends: Vec<Option<EndStyle>>,
+    /// How its dates show (#22084): a change sets its title block again.
+    dates: solidcraft_geom::date::DateFormat,
 }
 
 impl Lettering {
@@ -1531,6 +1533,7 @@ impl Lettering {
             text_direction: crate::drawing_dimension_paper::TextDirection::of(d),
             text_height: d.text_height,
             ends: d.sheets.iter().map(|sheet| sheet.terminator).collect(),
+            dates: d.drafting_profile().date,
         }
     }
 }
@@ -3509,7 +3512,7 @@ fn block_text(record: &Sheet, lettering: &Lettering, cells: &[CellText], wait: b
     let fonts = PaperFonts::new(&lettering.font, &lettering.language, wait);
     let (mut set, mut pending) = match (&record.title_block, record.title_block_layout().map_err(|e| bad(CMD, e.to_string()))?) {
         (Some(block), Some(placed)) => {
-            let laid = title_block_text::lay(block, &placed, &fonts, cells, &lettering.language);
+            let laid = title_block_text::lay(block, &placed, &fonts, cells, &lettering.language, lettering.dates);
             (laid.set(), laid.pending)
         }
         _ => (Set::default(), false),

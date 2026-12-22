@@ -1150,7 +1150,7 @@ fn the_browsers_revision_table_row_and_the_sheet_menu_open_its_page() {
     h.frames(3);
     assert!(revision_rows(&h).0[0].2, "Shown off hides the row");
     let drawing = h.app.session.drawing("drawing.inspect").unwrap().clone();
-    assert!(drawing.revisions.table_rows(None).is_empty(), "the table on paper leaves it out");
+    assert!(drawing.revisions.table_rows(None, Default::default()).is_empty(), "the table on paper leaves it out");
     // The mouse too: a click on the box itself, which the kit checkbox draws at the cell's left edge, its
     // square centred half its side in (`ui_kit::checks`), shows the row again.
     let cell = crate::scenario::rect_of(&format!("grid:drawing_revision_rows:{key}:shown")).expect("the Shown cell");

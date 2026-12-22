@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use solidcraft_doc::ids;
+use solidcraft_geom::date::{self, DateFormat};
 use solidcraft_geom::revision::{Field, ModelVersion, RevisionRecord, RevisionRow, Tag};
 
 use super::CommandSpec;
@@ -101,9 +102,10 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
     let request: RevisionAddParams = crate::schema::read(ADD, p)?;
     let id = s.drawing(ADD)?.clone().allocate_id(&mut s.ids).map_err(|e| bad(ADD, e.to_string()))?;
     s.edit_drawing(ADD, |d| {
+        let format = d.drafting_profile().date;
         let record = Arc::make_mut(&mut d.revisions);
         record.add(None, id).map_err(|e| bad(ADD, e.to_string()))?;
-        apply(record, id, &request.set, ADD)
+        apply(record, id, &request.set, format, ADD)
     })?;
     answer(s, ADD, RevisionsResult { row: Some(ids::encode(id)), ..Default::default() })
 }
@@ -125,12 +127,13 @@ fn revise_against(s: &mut Session, p: &Value, version: Option<ModelVersion>) -> 
     };
     let reported = version.as_ref().map(|v| VersionResult { path: v.path.clone(), change: v.change.clone() });
     let id = s.edit_drawing(REVISE, |d| {
+        let format = d.drafting_profile().date;
         let record = Arc::make_mut(&mut d.revisions);
         let id = match (request.row, new) {
             (Some(row), _) => row.0,
             (None, Some(id)) => {
                 record.add(None, id).map_err(|e| bad(REVISE, e.to_string()))?;
-                apply(record, id, &request.set.unwrap_or_default(), REVISE)?;
+                apply(record, id, &request.set.unwrap_or_default(), format, REVISE)?;
                 id
             }
             (None, None) => return Err(bad(REVISE, "no row to issue")),
@@ -145,7 +148,10 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     let request: RevisionEditParams = crate::schema::read(EDIT, p)?;
     let id = request.row.0;
     let before = row(s.drawing(EDIT)?.revisions.as_ref(), id, EDIT)?.clone();
-    s.edit_drawing(EDIT, |d| apply(Arc::make_mut(&mut d.revisions), id, &request.set, EDIT))?;
+    s.edit_drawing(EDIT, |d| {
+        let format = d.drafting_profile().date;
+        apply(Arc::make_mut(&mut d.revisions), id, &request.set, format, EDIT)
+    })?;
     let record = s.drawing(EDIT)?.revisions.clone();
     let after = row(&record, id, EDIT)?;
     let mut warnings = Vec::new();
@@ -227,8 +233,9 @@ pub(super) fn tags(record: &RevisionRecord) -> Vec<TagResult> {
     record.tags().iter().map(tag).collect()
 }
 
-/// Sets what `set` gives on row `id`.
-fn apply(record: &mut RevisionRecord, id: u64, set: &RowSet, cmd: &str) -> Result<()> {
+/// Sets what `set` gives on row `id`: a date typed in the drawing's `format` (or ISO's) as ISO, so
+/// it shows in whatever format the drawing has later (#22084); other text as typed.
+fn apply(record: &mut RevisionRecord, id: u64, set: &RowSet, format: DateFormat, cmd: &str) -> Result<()> {
     let texts = [
         (Field::Revision, &set.revision),
         (Field::Description, &set.description),
@@ -238,7 +245,8 @@ fn apply(record: &mut RevisionRecord, id: u64, set: &RowSet, cmd: &str) -> Resul
     ];
     for (field, text) in texts {
         let Some(text) = text else { continue };
-        record.set(id, field, text).map_err(|e| bad(cmd, e.to_string()))?;
+        let text = if field == Field::Date { date::stored(text, format) } else { std::borrow::Cow::Borrowed(text.as_str()) };
+        record.set(id, field, &text).map_err(|e| bad(cmd, e.to_string()))?;
     }
     if let Some(hidden) = set.hidden {
         record.hide(id, hidden).map_err(|e| bad(cmd, e.to_string()))?;

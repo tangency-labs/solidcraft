@@ -76,7 +76,7 @@ fn rows_take_the_next_revision_and_keep_what_is_typed() {
     assert_eq!(revisions(&listed(&mut s)), ["1", "2", "5"], "undo puts both back where they were");
     let record = &s.drawing("test").unwrap().revisions;
     assert_eq!(record.newest(None).map(|r| r.revision.as_str()), Some("5"), "a hidden row is still the newest");
-    assert_eq!(record.table_rows(None).len(), 2, "but the table leaves it out");
+    assert_eq!(record.table_rows(None, Default::default()).len(), 2, "but the table leaves it out");
 }
 
 /// The rows are saved with the drawing, their ids as every drawing id is written, and read back as

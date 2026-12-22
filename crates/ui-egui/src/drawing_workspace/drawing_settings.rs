@@ -5,8 +5,9 @@
 //! `engine.execute` of `drawing.set` never does.
 
 use serde_json::{Value, json};
+use solidcraft_engine::doc::drafting_profile::DraftingProfile;
 use solidcraft_engine::doc::drawing::{Drawing, Updates};
-use solidcraft_engine::geom::{cell::Projection, paper::line::LineGroup};
+use solidcraft_engine::geom::{cell::Projection, date::DateFormat, paper::line::LineGroup};
 
 use crate::SolveApp;
 use crate::ui_kit;
@@ -177,6 +178,27 @@ fn rows(ui: &mut egui::Ui, drawing: &Drawing, font_filter: &mut String, note: Op
         change = Some(("language", json!(locale.id)));
     }
     help(ui, label, "ui.drawing_settings.language_help");
+
+    let label = tr!("ui.drawing_settings.dates");
+    let profile = drawing.drafting_profile();
+    let formats = DateFormat::ALL;
+    let selected = formats.iter().position(|format| *format == profile.date);
+    let options = || {
+        formats
+            .iter()
+            .map(|format| {
+                (serde_json::to_value(format).ok().and_then(|v| v.as_str().map(str::to_string)).unwrap_or_default(), format.pattern().to_string())
+            })
+            .collect::<Vec<_>>()
+    };
+    if let Some(index) = pick(ui, label, "drawing_settings_dates", profile.date.pattern(), options, selected)
+        && let Some(format) = formats.get(index)
+        && let Ok(record) = serde_json::to_value(DraftingProfile { date: *format, ..profile.clone() })
+    {
+        // The drawing keeps a whole copy of its profile: the same copy with the new format.
+        change = Some(("profile", record));
+    }
+    help(ui, label, "ui.drawing_settings.dates_help");
 
     let label = tr!("ui.drawing_settings.updates");
     let updates = [(Updates::Automatic, "ui.drawing_panel.auto", "automatic"), (Updates::Deferred, "ui.drawing_settings.deferred", "deferred")];

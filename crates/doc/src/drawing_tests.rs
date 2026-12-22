@@ -472,6 +472,7 @@ fn full_block() -> TitleBlock {
             fit: Fit::default(),
             image: None,
             mass_unit: None,
+            date_format: false,
         };
         Cell { name: format!("cell_{i}"), rect_mm: [x, y, x + 20.0, y + 6.75], label: None, kind: CellKind::Text(value) }
     };

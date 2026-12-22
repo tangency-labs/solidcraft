@@ -5,6 +5,7 @@
 use std::sync::LazyLock;
 
 use serde::{Deserialize, Serialize};
+use solidcraft_geom::date::DateFormat;
 
 use crate::display_units::{DecimalMarker, DimensionStyle, MAX_DECIMALS, NumberFormat};
 use crate::expr::Kind;
@@ -42,6 +43,10 @@ pub struct DraftingProfile {
     /// field existed reads with none.
     #[serde(default, skip_serializing_if = "GeneralTolerance::is_none")]
     pub general_tolerance: GeneralTolerance,
+    /// How the drawing shows a day, a revision's date (#22084): ISO 8601 (`2026-12-21`) unless the
+    /// drawing chooses another. A copy saved before this field existed reads as ISO.
+    #[serde(default, skip_serializing_if = "DateFormat::is_iso")]
+    pub date: DateFormat,
 }
 
 impl Default for DraftingProfile {
@@ -90,6 +95,7 @@ impl DraftingProfile {
             tolerance_decimals: 2,
             repeat,
             general_tolerance: GeneralTolerance::None,
+            date: DateFormat::Iso,
         }
     }
 
@@ -155,10 +161,10 @@ impl DraftingProfile {
 
     /// The built-in this copy came from, when it isn't the same any more: this copy's version
     /// and the library's. Reported (the drawing check), never applied. A general tolerance is the
-    /// template's, not the built-in's, so the copy's own is no change.
+    /// template's, not the built-in's, and a date format the drawing's, so the copy's own is no change.
     pub fn differs_from_library(&self) -> Option<(u32, u32)> {
         let built_in = DraftingProfile::library().into_iter().find(|p| p.id == self.id)?;
-        let current = DraftingProfile { general_tolerance: self.general_tolerance.clone(), ..built_in };
+        let current = DraftingProfile { general_tolerance: self.general_tolerance.clone(), date: self.date, ..built_in };
         (current != *self).then_some((self.version, current.version))
     }
 }

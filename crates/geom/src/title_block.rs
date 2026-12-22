@@ -116,6 +116,10 @@ pub struct TextCell {
     /// Which mass unit `component.mass` shows in this cell (`kg` when not given).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mass_unit: Option<MassUnit>,
+    /// A date's cell prints the drawing's date format (`DD/MM/YYYY`) small beside its label (#22084). Only
+    /// a block made since that hint says so: one saved before has no such field, and prints as it did.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub date_format: bool,
 }
 
 impl TextCell {
@@ -195,17 +199,24 @@ pub fn default_block() -> TitleBlock {
     use CellAlign::{Centre, Left, Start};
     use Source::{Component, Drawing, Revision, Sheet};
     let field = |source, key: &str| Part::Field { source, key: key.into(), format: Format::default() };
-    let text = |cap_mm, align, fit, parts| CellKind::Text(TextCell { content: Content(parts), cap_mm, align, fit, image: None, mass_unit: None });
+    let text = |cap_mm, align, fit, parts| {
+        CellKind::Text(TextCell { content: Content(parts), cap_mm, align, fit, image: None, mass_unit: None, date_format: false })
+    };
     let most = |n| Fit { max_chars: Some(n), ..Fit::default() };
     let (whole, wrap) = (Fit::default(), Fit { wrap: true, ..Fit::default() });
     let title = Fit { max_chars: Some(25), wide_max_chars: Some(30), wrap: false };
     let sheet = vec![field(Source::Sheet, "number"), Part::Text("/".into()), field(Source::Sheet, "count")];
+    let mut date = text(3.5, Left, most(10), vec![field(Revision, "date")]);
+    if let CellKind::Text(cell) = &mut date {
+        cell.date_format = true;
+    }
     let cells = [
         ("title", [-180.0, 0.0, -68.0, 14.0], text(5.0, Start, title, vec![field(Component, "name")])),
         ("identification_number", [-68.0, 0.0, 0.0, 14.0], text(5.0, Left, most(16), vec![field(Drawing, "number")])),
-        ("created_by", [-180.0, 14.0, -121.0, 24.0], text(3.5, Start, most(20), vec![field(Revision, "designer")])),
-        ("approved_by", [-121.0, 14.0, -62.0, 24.0], text(3.5, Start, most(20), vec![field(Revision, "checker")])),
-        ("date_of_issue", [-62.0, 14.0, -30.0, 24.0], text(3.5, Left, most(10), vec![field(Revision, "date")])),
+        ("created_by", [-180.0, 14.0, -127.0, 24.0], text(3.5, Start, most(20), vec![field(Revision, "designer")])),
+        ("approved_by", [-127.0, 14.0, -74.0, 24.0], text(3.5, Start, most(20), vec![field(Revision, "checker")])),
+        // Wide enough for its label and the date format beside it in every language the app has.
+        ("date_of_issue", [-74.0, 14.0, -30.0, 24.0], date),
         ("sheet", [-30.0, 14.0, 0.0, 24.0], text(3.5, Centre, most(9), sheet)),
         ("material", [-180.0, 24.0, -100.0, 34.0], text(3.5, Start, whole, vec![field(Component, "material")])),
         ("finish", [-100.0, 24.0, -30.0, 34.0], text(3.5, Start, whole, vec![field(Component, "finish")])),

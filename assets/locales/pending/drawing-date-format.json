@@ -1,0 +1,38 @@
+{
+  "en": {
+    "ui.drawing_settings.dates": "Dates as",
+    "ui.drawing_settings.dates_help": "How a revision's date shows in the title block and the revision table. A date typed in this format is saved as YYYY-MM-DD, so changing the format shows every date again; other text, such as TBC, shows as typed. A new title block shows the format, small, beside the date's label, where there is room for it."
+  },
+  "ar": {
+    "ui.drawing_settings.dates": "التواريخ بصيغة",
+    "ui.drawing_settings.dates_help": "كيف يظهر تاريخ المراجعة في إطار العنوان وجدول المراجعات. يُحفظ التاريخ المكتوب بهذه الصيغة بالشكل YYYY-MM-DD، فيظهر كل تاريخ من جديد عند تغيير الصيغة؛ ويظهر أي نص آخر، مثل TBC، كما كُتب. يعرض إطار العنوان الجديد الصيغة بخط صغير بجانب تسمية التاريخ حيث يتسع المكان."
+  },
+  "de": {
+    "ui.drawing_settings.dates": "Datum als",
+    "ui.drawing_settings.dates_help": "Wie das Datum einer Revision im Schriftfeld und in der Revisionstabelle erscheint. Ein in diesem Format eingegebenes Datum wird als JJJJ-MM-TT gespeichert, sodass ein anderes Format jedes Datum neu zeigt; anderer Text, etwa TBC, bleibt wie eingegeben. Ein neues Schriftfeld zeigt das Format klein neben der Beschriftung des Datums, wo Platz dafür ist."
+  },
+  "fr": {
+    "ui.drawing_settings.dates": "Dates en",
+    "ui.drawing_settings.dates_help": "Comment la date d'une révision s'affiche dans le cartouche et le tableau des révisions. Une date saisie dans ce format est enregistrée en AAAA-MM-JJ : changer de format réaffiche toutes les dates ; un autre texte, comme TBC, reste tel que saisi. Un nouveau cartouche montre le format, en petit, à côté du libellé de la date, là où la place le permet."
+  },
+  "he": {
+    "ui.drawing_settings.dates": "תאריכים בתבנית",
+    "ui.drawing_settings.dates_help": "איך תאריך של מהדורה מוצג בטבלת הכותרת ובטבלת המהדורות. תאריך שהוקלד בתבנית זו נשמר כ-YYYY-MM-DD, כך ששינוי התבנית מציג מחדש כל תאריך; טקסט אחר, כמו TBC, מוצג כפי שהוקלד. טבלת כותרת חדשה מציגה את התבנית באותיות קטנות ליד התווית של התאריך, במקום שיש לה מקום."
+  },
+  "ja": {
+    "ui.drawing_settings.dates": "日付の形式",
+    "ui.drawing_settings.dates_help": "改訂の日付を表題欄と改訂表にどう表示するか。この形式で入力した日付は YYYY-MM-DD として保存されるため、形式を変えるとすべての日付が新しい形式で表示されます。TBC などのほかの文字は入力したとおりに表示されます。新しい表題欄では、余白があれば日付の見出しの横に形式が小さく表示されます。"
+  },
+  "ko": {
+    "ui.drawing_settings.dates": "날짜 형식",
+    "ui.drawing_settings.dates_help": "개정 날짜가 표제란과 개정 표에 표시되는 방식입니다. 이 형식으로 입력한 날짜는 YYYY-MM-DD로 저장되므로 형식을 바꾸면 모든 날짜가 새 형식으로 표시됩니다. TBC 같은 다른 텍스트는 입력한 그대로 표시됩니다. 새 표제란에는 자리가 있으면 날짜 레이블 옆에 형식이 작게 표시됩니다."
+  },
+  "vi": {
+    "ui.drawing_settings.dates": "Ngày theo dạng",
+    "ui.drawing_settings.dates_help": "Cách ngày của một lần sửa đổi hiện trong khung tên và bảng sửa đổi. Ngày gõ theo dạng này được lưu là YYYY-MM-DD, nên đổi dạng sẽ hiện lại mọi ngày theo dạng mới; văn bản khác, như TBC, hiện đúng như đã gõ. Khung tên mới hiện dạng ngày, chữ nhỏ, cạnh nhãn ngày, nếu đủ chỗ."
+  },
+  "zh": {
+    "ui.drawing_settings.dates": "日期格式",
+    "ui.drawing_settings.dates_help": "修订日期在标题栏和修订表中的显示方式。按此格式输入的日期保存为 YYYY-MM-DD，因此更改格式后所有日期都会按新格式显示；其他文本（如 TBC）按输入原样显示。新的标题栏会在日期标签旁以小字显示该格式（空间足够时）。"
+  }
+}

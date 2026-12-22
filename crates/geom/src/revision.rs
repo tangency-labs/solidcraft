@@ -407,10 +407,13 @@ impl RevisionRecord {
     }
 
     /// `sheet`'s shown rows as a revision table reads them, in order, each keyed by its id as a file
-    /// writes it.
-    pub fn table_rows(&self, sheet: Option<u64>) -> Vec<table::Row> {
-        let fields =
-            |row: &RevisionRow| Field::ALL.into_iter().filter_map(|f| Some((f.key().to_string(), row.field(f.key())?.to_string()))).collect();
+    /// writes it, a date in the drawing's `dates` format (#22084).
+    pub fn table_rows(&self, sheet: Option<u64>, dates: crate::date::DateFormat) -> Vec<table::Row> {
+        let text = |f: Field, value: &str| match f {
+            Field::Date => crate::date::shown(value, dates).into_owned(),
+            _ => value.to_string(),
+        };
+        let fields = |row: &RevisionRow| Field::ALL.into_iter().filter_map(|f| Some((f.key().to_string(), text(f, row.field(f.key())?)))).collect();
         self.rows
             .iter()
             .filter(|r| r.sheet == sheet && !r.hidden)
