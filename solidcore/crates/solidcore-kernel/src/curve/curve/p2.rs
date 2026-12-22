@@ -213,8 +213,8 @@ use crate::geom::geom_utility::p2::{
     evaluate_curve_continuity, frenet_from_derivatives, ContinuityType, CurveEval,
 };
 use crate::geom::global_solver::{
-    gaps_between_hits, resolve_object_zone_tol_3d, Branch, GlobalSolve, GlobalSolver,
-    ObjectZoneTol, PreferredSolution, SolutionPairType, SolutionRequested, SolverOperation,
+    resolve_object_zone_tol_3d, Branch, GlobalSolve, GlobalSolver, ObjectZoneTol,
+    PreferredSolution, SolutionPairType, SolutionRequested, SolverOperation,
 };
 use crate::geom::object::{NotifyOperation, ObjectRef};
 use crate::geom::solution_array::{ParameterDomains, Solution, SolutionObject, SolutionType};
@@ -4818,8 +4818,7 @@ impl<O: SolutionObject> CurvePropertyGs<'_, O> {
     /// of the two circles the plane cuts from a torus.
     ///
     /// The bound is the intersection tolerance ([`xsect_tol_3d`]), or the solve's own where that
-    /// is larger, and the curve must pass it at all of 1/4, 1/2 and 3/4 of the way
-    /// ([`gaps_between_hits`]), so a thinner stretch keeps the one solution it had. All three is
+    /// is larger, and the curve must pass it at all of 1/4, 1/2 and 3/4 of the way, so a thinner stretch keeps the one solution it had. All three is
     /// a measured choice, not a proved one: with the bound passed at the middle alone, a plane
     /// 2.02e-5 to 2.2e-5 inside a torus of tube radius 8000 gave both circles and the boolean
     /// then refused, where it had left the torus whole. It fits how a boolean places faces, by
@@ -4842,11 +4841,16 @@ impl<O: SolutionObject> CurvePropertyGs<'_, O> {
         let (k, normal) = (self.kernel, self.opt(0)?);
         let bound = xsect_tol_3d(k, SmallTopoType::NormalSize).max(self.base.tolerance_3d);
         let (t1, t2) = (sol1.start.param(0)?, sol2.start.param(0)?);
-        let gaps = gaps_between_hits(|f| {
-            let point = ignored(curve.evaluate_point(k, t1 + (t2 - t1) * f))?;
-            Ok(point.map(|p| (p.dot(normal) + offset).abs()))
-        })?;
-        Ok(gaps.is_some_and(|gaps| gaps.iter().all(|gap| *gap > bound)))
+        for f in [0.25, 0.5, 0.75] {
+            let Some(point) = ignored(curve.evaluate_point(k, t1 + (t2 - t1) * f))? else {
+                return Ok(false);
+            };
+            let gap = (point.dot(normal) + offset).abs();
+            if !(gap.is_finite() && gap > bound) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
