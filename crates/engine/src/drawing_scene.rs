@@ -4351,7 +4351,7 @@ struct Entry {
     drawn: Drawn,
     /// Centre annotations last shown with these lines, in view-local paper coordinates.
     marks: Vec<Mark>,
-    /// The saved centre annotations on this view that `marks` were built from.
+    /// What `marks` were drawn from.
     centre_key: ViewCentreKey,
     serial: u64,
     /// Its pictures' pixels, by source, carried over from its last drawing until drawn again.
@@ -4464,14 +4464,26 @@ impl Entry {
     }
 }
 
-/// Saved centre annotations on one view that feed linear dimension extension-line reach (manual
-/// centre marks, centre lines, pitch circles, and automatic mark rules).
+/// What one view's centre marks and lines are drawn from, besides its frame and the model: its saved
+/// centre annotations, its automatic marks with the kinds they follow, and the drawing's centre style.
+/// A linear dimension's extension lines start past them, so it is read again when any of it changes.
 #[derive(Clone, Debug, Default, PartialEq)]
 struct ViewCentreKey {
     marks: Vec<Arc<solidcraft_doc::drawing::centre_mark::CentreMark>>,
     lines: Vec<Arc<solidcraft_doc::drawing::centre_line::CentreLine>>,
     circles: Vec<Arc<solidcraft_doc::drawing::centre_circle::CentreCircle>>,
-    automatic: Option<solidcraft_doc::drawing::view::AutoMarks>,
+    automatic: Option<FollowedMarks>,
+    style: Option<CentreStyle>,
+}
+
+/// A view's automatic centre marks as they draw: its own rule, and the kinds it follows, which a
+/// change to a parent's or to the drawing's can change.
+type FollowedMarks = (solidcraft_doc::drawing::view::AutoMarks, solidcraft_doc::drawing::auto_marks::AutoKinds);
+
+/// View `view`'s automatic centre marks as they draw now: none while they are off.
+fn followed_marks(d: &Drawing, view: u64) -> Option<FollowedMarks> {
+    let rule = d.view(view)?.centre_marks.clone()?;
+    Some((rule, d.auto_kinds(view)))
 }
 
 impl ViewCentreKey {
@@ -4480,7 +4492,8 @@ impl ViewCentreKey {
             marks: d.centre_marks.iter().filter(|m| m.view == view).cloned().collect(),
             lines: d.centre_lines.iter().filter(|l| l.view == view).cloned().collect(),
             circles: d.centre_circles.iter().filter(|c| c.view == view).cloned().collect(),
-            automatic: d.view(view).and_then(|v| v.centre_marks.clone()),
+            automatic: followed_marks(d, view),
+            style: Some(d.centre_style()),
         }
     }
 }
@@ -4602,9 +4615,8 @@ struct Inputs {
     centre_foreign_views: Vec<u64>,
     /// Views whose flat pattern has no model edges for centre references.
     centre_flat_views: Vec<u64>,
-    /// Each view's automatic-mark rule and the kinds it follows, which a parent's or the drawing's
-    /// change can change.
-    automatic: Vec<(u64, solidcraft_doc::drawing::view::AutoMarks, solidcraft_doc::drawing::auto_marks::AutoKinds)>,
+    /// Each view's automatic marks, with the kinds they follow.
+    automatic: Vec<(u64, FollowedMarks)>,
     sketches: Vec<(u64, u64)>,
     fills: Vec<(u64, u64)>,
     /// The symbols placed on the sheet or its views, with what each draws from.
@@ -4798,12 +4810,8 @@ impl Cache {
         let circles = d.centre_circles.iter().filter(|circle| ids.contains(&circle.view)).cloned().collect();
         let frames = d.feature_frames.iter().filter(|f| ids.contains(&f.view)).cloned().collect();
         let datums = d.datum_features.iter().filter(|x| ids.contains(&x.view)).cloned().collect();
-        let automatic = d
-            .views
-            .iter()
-            .filter(|view| ids.contains(&view.id))
-            .filter_map(|view| view.centre_marks.clone().map(|rule| (view.id, rule, d.auto_kinds(view.id))))
-            .collect();
+        let automatic =
+            d.views.iter().filter(|view| ids.contains(&view.id)).filter_map(|view| Some((view.id, followed_marks(d, view.id)?))).collect();
         let images = crate::drawing_pictures::groups(d, record.id);
         let logos = crate::drawing_pictures::logo_items(d, record.id);
         let views = on.iter().map(|(id, _, centre)| (*id, serial(id), *centre)).collect();

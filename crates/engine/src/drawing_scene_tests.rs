@@ -13009,3 +13009,147 @@ fn centre_mark_add_edit_and_remove_invalidate_cached_linear_dimensions() {
     assert!((left_ext_y(&s) - 1.0).abs() < 1e-4, "after remove: {}", left_ext_y(&s));
     assert_eq!(bytes(&after_remove.scene), bytes(&built(&s, sheet).scene));
 }
+
+/// A plate 100 x 60 x 6 mm about the origin, with a hole of each diameter at each place of `holes`,
+/// drawn at 1:2 as [`front_and_top`] draws its block: the sheet, the front view (the holes seen from
+/// the side), the top view projected from it (seen face on), and each hole's upper rim.
+fn holed_plate(holes: &[(f64, f64, f64)]) -> (Session, u64, [u64; 2], Vec<usize>) {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 60, "height": 6, "corner": [-50, -30, 0], "body_name": "Plate"}));
+    for (x, y, diameter) in holes {
+        run(&mut s, "solid.hole", json!({"position": [x, y, 6], "direction": [0, 0, -1], "diameter": diameter, "targets": ["Plate"]}));
+    }
+    let state = s.model.state();
+    let mesh = state.body("Plate").unwrap().mesh();
+    let rim = |&(x, y, diameter): &(f64, f64, f64)| {
+        let on = |p: &cad_values::Vec3| (p.z - 6.0).abs() < 1e-4 && (cad_geom::det::hypot(p.x - x, p.y - y) - diameter / 2.0).abs() < 1e-3;
+        mesh.edges.iter().position(|line| !line.is_empty() && line.iter().all(on)).unwrap()
+    };
+    let rims = holes.iter().map(rim).collect();
+    let (s, sheet, views) = front_and_top_of(s);
+    (s, sheet, views, rims)
+}
+
+/// A linear dimension from a hole's centre is read again when what its view's automatic marks are
+/// drawn from changes away from the view (#32487): the drawing's centre style, the drawing's kinds, and
+/// the kinds of the view it is projected from. Its extension line then starts 1 mm past the mark as the
+/// mark is drawn, and the settled sheet is the one a one-shot build draws.
+#[test]
+fn a_centre_dimension_follows_the_style_and_the_kinds_its_marks_follow() {
+    let (mut s, sheet, [front, top], rims) = holed_plate(&[(-20.0, 0.0, 8.0), (20.0, 0.0, 12.0)]);
+    run(&mut s, "drawing.auto_center_mark.set", json!({"view": ids::encode(top), "enabled": true}));
+    let centre = |rim: usize| json!({"centre": {"body": "Plate", "index": rim}});
+    let across = json!({"linear": {"a": centre(rims[0]), "b": centre(rims[1]), "direction": "horizontal"}});
+    let added = run(&mut s, "drawing.dimension.add", json!({"view": ids::encode(top), "kind": across, "line_through_mm": [150, 250]}));
+    let dimension = ids::decode(added["dimension"].as_str().unwrap()).unwrap();
+    // How far above the hole's centre, at the view's own, the first extension line starts.
+    let starts = |s: &Session| {
+        let entry = s.drawing_scenes.dimensions.get(&dimension).expect("the dimension is kept");
+        entry.drawn.layout.lines.iter().find(|(role, _)| *role == crate::drawing_dimension_paper::LineRole::Extension).expect("extension line").1[0].y
+    };
+    settled(&mut s, sheet);
+    assert!((starts(&s) - 5.0).abs() < 1e-4, "the hole is r 2 on paper, its mark 2 mm past it: {}", starts(&s));
+
+    let (style, defaults, set) = ("drawing.center_style.set", "drawing.auto_center_mark.defaults", "drawing.auto_center_mark.set");
+    let parent = ids::encode(front);
+    for (command, params, want) in [
+        (style, json!({"extension_mm": 10}), 13.0),
+        (defaults, json!({"kinds": {"holes": false}}), 1.0),
+        (defaults, json!({"kinds": {"holes": true}}), 13.0),
+        (set, json!({"view": parent, "enabled": true, "kinds": {"holes": false}}), 1.0),
+        (set, json!({"view": parent, "enabled": true, "inherit": true}), 13.0),
+    ] {
+        run(&mut s, command, params.clone());
+        assert!(extract(&mut s, sheet).unwrap().stale_dimensions.contains(&dimension), "{command} {params} must have it read again");
+        let now = settled(&mut s, sheet);
+        assert!((starts(&s) - want).abs() < 1e-4, "after {command} {params}: {} is not {want}", starts(&s));
+        assert!(bytes(&now.scene) == bytes(&built(&s, sheet).scene), "after {command} {params}: the settled sheet is not the built one");
+    }
+}
+
+/// Whatever is changed about a drawing's centre marks, lines and pitch circles, its style and its
+/// kinds, in whatever order, the settled sheet is the one a one-shot build draws (#32487): nothing a
+/// dimension on them reads is missing from what it is kept by. The sheet has each kind of dimension
+/// that reads one: linear, between centres, pitch, chain, baseline and ordinate, on the view they are
+/// on and the one it is projected from. The same edits on every run.
+#[test]
+fn centre_dimensions_settle_as_built_after_any_run_of_edits() {
+    let holes = [(-20.0, -12.0, 8.0), (20.0, -12.0, 12.0), (20.0, 12.0, 8.0), (-20.0, 12.0, 6.0)];
+    let mut applied = 0;
+    for start in 1..=3_u64 {
+        let (mut s, sheet, [front, top], rims) = holed_plate(&holes);
+        let straight = {
+            let state = s.model.state();
+            let mesh = state.body("Plate").unwrap().mesh();
+            let along_y = |p: &cad_values::Vec3| (p.x - 50.0).abs() < 1e-6 && (p.z - 6.0).abs() < 1e-6;
+            mesh.edges.iter().position(|line| !line.is_empty() && line.iter().all(along_y)).unwrap()
+        };
+        let [parent, view] = [front, top].map(ids::encode);
+        let rim = |i: usize| json!({"body": "Plate", "index": rims[i]});
+        let centre = |i: usize| json!({"centre": rim(i)});
+        for on in [&parent, &view] {
+            run(&mut s, "drawing.auto_center_mark.set", json!({"view": on, "enabled": true}));
+        }
+        let mark =
+            |s: &mut Session, i: usize| run(s, "drawing.center_mark.add", json!({"view": view, "edge": rim(i), "overshoot_mm": 2}))["mark"].clone();
+        let marks = [mark(&mut s, 0), mark(&mut s, 1)];
+        let line = run(&mut s, "drawing.center_line.add", json!({"view": view, "a": centre(2), "b": centre(3), "overshoot_mm": 2}))["line"].clone();
+        let around = json!({"view": view, "holes": [rim(0), rim(1), rim(2), rim(3)], "overshoot_mm": 2});
+        let circle = run(&mut s, "drawing.center_circle.add", around)["circle"].clone();
+        let end = json!({"line_end": {"line": line, "end": "a"}});
+        for (on, kind) in [
+            (&view, json!({"linear": {"a": centre(0), "b": centre(1), "direction": "horizontal"}})),
+            (&view, json!({"linear": {"a": centre(3), "b": centre(0), "direction": "vertical"}})),
+            (&parent, json!({"linear": {"a": centre(0), "b": centre(1), "direction": "horizontal"}})),
+            (&view, json!({"centres": {"a": {"mark": marks[0]}, "b": {"mark": marks[1]}, "direction": "horizontal"}})),
+            (&view, json!({"centres": {"a": {"mark": marks[0]}, "b": {"line": line}}})),
+            (&view, json!({"pitch": {"circle": circle}})),
+            (&view, json!({"chain": {"points": [{"mark": marks[0]}, {"circle": circle}, end], "direction": "horizontal"}})),
+            (&view, json!({"baseline": {"origin": [-50, -30, 6], "targets": [{"mark": marks[0]}, {"circle": circle}], "direction": "horizontal"}})),
+            (&view, json!({"ordinate": {"origin": [-50, -30, 6], "targets": [{"mark": marks[1]}, end], "direction": "vertical"}})),
+        ] {
+            run(&mut s, "drawing.dimension.add", json!({"view": on, "kind": kind}));
+        }
+        let first = settled(&mut s, sheet);
+        assert!(bytes(&first.scene) == bytes(&built(&s, sheet).scene), "before any edit");
+
+        let undone_to = s.undo.len();
+        let mut seed = start;
+        let mut pick = |n: u64| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (seed >> 33) % n
+        };
+        for step in 0..40 {
+            let kinds = json!({"holes": pick(2) == 0, "rounds": pick(2) == 0, "axes": pick(2) == 0, "bolt_circles": pick(2) == 0,
+                "patterns": pick(2) == 0, "min_radius_mm": pick(5)});
+            let (on, length, one) = (if pick(2) == 0 { &parent } else { &view }, pick(21) as f64 / 2.0, pick(2) as usize);
+            let (command, params) = match pick(15) {
+                0 | 1 => ("drawing.center_style.set", json!({"extension_mm": length})),
+                2 => ("drawing.center_style.set", json!({"gap_mm": pick(3), "mark_mm": 1 + pick(4)})),
+                3 | 4 => ("drawing.auto_center_mark.defaults", json!({"kinds": kinds})),
+                5 => ("drawing.auto_center_mark.set", json!({"view": on, "enabled": true, "kinds": kinds})),
+                6 => ("drawing.auto_center_mark.set", json!({"view": on, "enabled": true, "inherit": true})),
+                7 => ("drawing.auto_center_mark.set", json!({"view": on, "enabled": false})),
+                8 => ("drawing.auto_center_mark.exclude", json!({"view": view, "edge": rim(pick(4) as usize)})),
+                9 => (
+                    "drawing.center_mark.edit",
+                    json!({"mark": marks[one], "overshoot_mm": length, "end": ["+x", "+y", "-x", "-y"][pick(4) as usize]}),
+                ),
+                10 => {
+                    let edge = if pick(2) == 0 { json!({"body": "Plate", "index": straight}) } else { Value::Null };
+                    ("drawing.center_mark.align", json!({"marks": [marks[one]], "edge": edge}))
+                }
+                11 => ("drawing.center_line.edit", json!({"line": line, "overshoot_mm": length})),
+                12 => ("drawing.center_circle.edit", json!({"circle": circle, "overshoot_mm": length})),
+                13 => ("drawing.center_mark.remove", json!({"mark": marks[one]})),
+                _ if s.undo.len() > undone_to => ("edit.undo", json!({})),
+                _ => ("edit.redo", json!({})),
+            };
+            // Refused when there is nothing to do it to: a mark removed, nothing to redo.
+            applied += usize::from(s.execute(command, &params).is_ok());
+            let now = settled(&mut s, sheet);
+            assert!(bytes(&now.scene) == bytes(&built(&s, sheet).scene), "run {start}, edit {step}: {command} {params}");
+        }
+    }
+    assert!(applied > 80, "most of the 120 edits are made: {applied}");
+}
