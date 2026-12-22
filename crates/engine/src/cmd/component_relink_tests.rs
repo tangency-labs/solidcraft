@@ -40,6 +40,33 @@ fn remove_first_hole_point(plate: &mut Session) {
     run(plate, "sketch.finish", json!({}));
 }
 
+/// A component linked already is not replaced with another link: the refusal names Relink
+/// Source, which changes the file a link reads. Extract to File, which takes no link, does not.
+#[test]
+fn replace_with_link_on_a_linked_component_names_relink() {
+    let dir = folder("linked-target");
+    let file = dir.join("board.sc");
+    part(&file, 2);
+    let mut s = Session::default();
+    let first = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+    let second = run(&mut s, "component.insert_design", json!({"path": file}))["component"].as_u64().unwrap();
+    assert_ne!(first, second);
+    let before = s.doc.clone();
+    let err = s.execute("component.replace_with_link", &json!({"component": first, "with": second})).unwrap_err().to_string();
+    assert!(err.contains("is linked to a design file already: to point it at another file, use Relink Source (component.relink)"), "{err}");
+    assert_eq!(s.doc, before, "nothing changed");
+    let err = s.execute("component.extract", &json!({"component": first, "path": dir.join("again.sc")})).unwrap_err().to_string();
+    assert!(err.ends_with("is linked to a design file already"), "{err}");
+    // Relink Source refuses the link of an imported file, so its refusal does not name it.
+    let step = dir.join("block.step");
+    step_block(&step, 10);
+    run(&mut s, "file.insert_step", json!({"path": step}));
+    let imported = *s.doc.links.iter().find(|(_, link)| !link.is_design()).expect("the STEP file is linked").0;
+    let err = s.execute("component.replace_with_link", &json!({"component": imported, "with": second})).unwrap_err().to_string();
+    assert!(err.ends_with("is linked to a design file already"), "{err}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 #[test]
 fn deleting_a_hole_point_keeps_surviving_linked_joints() {
     let dir = folder("hole-point-deletion");
