@@ -1460,16 +1460,30 @@ pub(crate) fn finish_closed(
 /// The kernel's error from the solid test.
 pub(crate) fn finish_proved(
     k: &mut Kernel,
-    mut b: Brep,
+    b: Brep,
     expect: Expect,
 ) -> solidcore::Result<Result<(Brep, Option<Outward>)>> {
+    finish_proved_or_keep(k, b, expect).map(|r| r.map_err(|(e, _)| e))
+}
+
+/// Result of finishing a body while keeping the refused `Brep` beside its error so a caller on
+/// the refusal path can inspect it without copying on the success path.
+pub(crate) type FinishOutcome = std::result::Result<(Brep, Option<Outward>), (Error, Brep)>;
+
+/// As [`finish_proved`], handing the refused `Brep` back beside its error so a caller on the
+/// refusal path can run diagnostics on it without copying on the success path.
+fn finish_proved_or_keep(
+    k: &mut Kernel,
+    mut b: Brep,
+    expect: Expect,
+) -> solidcore::Result<FinishOutcome> {
     if b.face_list().is_empty() {
-        return Ok(Err(Error::Empty));
+        return Ok(Err((Error::Empty, b)));
     }
     if !expect.solid {
         // a Roll-over's result on an input not proved outward (`Expect::valid_as`)
         if let Some(test) = invalid_as_held(k, &mut b, expect)? {
-            return Ok(Err(Error::NotSolidBecause(test)));
+            return Ok(Err((Error::NotSolidBecause(test), b)));
         }
         return Ok(Ok((b, None)));
     }
@@ -1482,18 +1496,21 @@ pub(crate) fn finish_proved(
     let outward = if closed {
         match prove_naming(k, &mut b)? {
             Ok(outward) => outward,
-            Err(test) => return Ok(Err(Error::NotSolidBecause(test))),
+            Err(test) => return Ok(Err((Error::NotSolidBecause(test), b))),
         }
     } else {
         // the topology test failed first, so it is the one named
-        return Ok(Err(Error::NotSolidBecause(if expect.touching {
-            SolidTest::NotClosedSolids
-        } else {
-            SolidTest::NotManifold
-        })));
+        return Ok(Err((
+            Error::NotSolidBecause(if expect.touching {
+                SolidTest::NotClosedSolids
+            } else {
+                SolidTest::NotManifold
+            }),
+            b,
+        )));
     };
     if let Some(test) = invalid_as_held(k, &mut b, expect)? {
-        return Ok(Err(Error::NotSolidBecause(test)));
+        return Ok(Err((Error::NotSolidBecause(test), b)));
     }
     Ok(Ok((b, Some(outward))))
 }
@@ -1642,24 +1659,35 @@ fn invalid_as_held(
 /// The kernel's error from the solid test and the validity check.
 pub fn finish_under(
     k: &mut Kernel,
-    mut b: Brep,
+    b: Brep,
     expect: Expect,
     contract: Contract,
 ) -> solidcore::Result<Result<(Brep, Option<Outward>)>> {
+    finish_under_or_keep(k, b, expect, contract).map(|r| r.map_err(|(e, _)| e))
+}
+
+/// As [`finish_under`], returning the refused `Brep` beside its error so a caller on the
+/// refusal path can inspect it without copying on the success path.
+pub(crate) fn finish_under_or_keep(
+    k: &mut Kernel,
+    mut b: Brep,
+    expect: Expect,
+    contract: Contract,
+) -> solidcore::Result<FinishOutcome> {
     if contract == Contract::Proved {
-        return finish_proved(k, b, expect);
+        return finish_proved_or_keep(k, b, expect);
     }
     if b.face_list().is_empty() {
-        return Ok(Err(Error::Empty));
+        return Ok(Err((Error::Empty, b)));
     }
     if expect.solid
         && !is_manifold_solid(&b)?
         && !(expect.touching && brep_is_closed_touching_solids(&b)?)
     {
-        return Ok(Err(Error::NotSolid));
+        return Ok(Err((Error::NotSolid, b)));
     }
     if let Some(test) = invalid_as_held(k, &mut b, expect)? {
-        return Ok(Err(Error::NotSolidBecause(test)));
+        return Ok(Err((Error::NotSolidBecause(test), b)));
     }
     Ok(Ok((b, None)))
 }

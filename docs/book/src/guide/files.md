@@ -676,6 +676,9 @@ exists is ignored, and the dialog opens in the folder you used last. The web app
 browser, so it has no folder settings. The control channel sets them with
 `ui.prefs {"designs_folder": "/home/sam/Designs", "exports_folder": "/home/sam/Prints"}`.
 
+When **Save As** can't write to the folder you chose, the message names another one to try: your
+Designs folder, or your home folder. SolidCraft doesn't remember the folder that refused the save.
+
 ## Design properties
 
 **File → Design Properties…** (also under **Document Settings** in the Browser, and on the
@@ -733,9 +736,22 @@ none, and is saved exactly as before:
   or nested more than 32 levels deep, and more than 256 keys or 256 KiB in all. Binary data
   belongs in a file next to the design.
 
-Design properties are first saved in format 21. Inserting or linking another design doesn't
-copy its properties; Save As keeps them. A command script of the design
+Design properties are first saved in format 21. A command script of the design
 (`timeline.export_script`) sets them in one step.
+
+Properties go with the design, other tools' keys included, so a PDM or PLM that keeps its link to
+a design under its own key can find it again:
+
+- **Save As** keeps them all.
+- **Inserting a design as a linked component** gives the component the design's properties, and
+  **Update Links** refreshes them when the design changes. A value typed for the component in the
+  assembly stays while it differs from the design's. Once the design has the same value, the
+  component follows the design again.
+- **Package** keeps the assembly's properties and each component's, with history and without it.
+
+Files a plugin keeps in the design (`storage@0.1`, see the plugins guide) work differently: Save
+As and Package with history keep the assembly's own, Package without history leaves them out and
+says so in its reply, and a linked design's files stay in that design's file.
 
 ## Designs in shared or synced folders
 
