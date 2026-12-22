@@ -1,0 +1,1 @@
+offset: a cone's top moved up past a notch in its rim closes the notch into a hole in the side instead of being refused (#29693)

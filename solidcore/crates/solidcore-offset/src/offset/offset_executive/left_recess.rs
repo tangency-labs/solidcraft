@@ -46,7 +46,9 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
-use super::covered_recess::{edges_across, ends_2d, orient_along, outward_normal, whole_period};
+use super::covered_recess::{
+    arc_through, edges_across, edges_with, ends_2d, orient_along, outward_normal, whole_period,
+};
 use super::open_lens::{ends, Slot};
 use super::p1::OffsetExecutive;
 use super::p2::OffsetNotifications;
@@ -58,7 +60,7 @@ use crate::geom::extent2d::Extent2d;
 use crate::intersect::api_intersectors::intersect_surfaces_within;
 use crate::kernel::Kernel;
 use crate::math::{Point2, Point3, Vec3};
-use crate::nurbs::b_spline_curve::{BSplineCurve, NurbCircleParam};
+use crate::nurbs::b_spline_curve::BSplineCurve;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::surface::cone::Cone;
 use crate::surface::surface::Surface;
@@ -108,10 +110,17 @@ fn closed_chain(b: &Brep, edges: &[EdgeId]) -> Result<Option<Vec<VertexId>>> {
             return Ok(None);
         }
         passed.push(at);
-        let Some(i) = links.iter().position(|&(s, t)| s == at || t == at) else {
+        let Some(&next) = links.iter().find(|&&(s, t)| s == at || t == at) else {
             return Ok(None);
         };
-        let (s, t) = links.swap_remove(i);
+        let mut taken = false;
+        links.retain(|&link| {
+            taken || {
+                taken = link == next;
+                !taken
+            }
+        });
+        let (s, t) = next;
         at = if s == at { t } else { s };
     }
     Ok(links.is_empty().then_some(passed))
@@ -131,50 +140,6 @@ fn slot(curve: Curve, uv: Option<Curve>, orientation: OrientType, sources: Vec<E
     }
 }
 
-/// The arc of `a`'s circle from where `a`'s slot starts to where `b`'s ends, the way `a` runs:
-/// the whole circle where the two are one point.
-fn arc_through(k: &Kernel, a: &Slot, b: &Slot, tol: f64) -> Result<Curve> {
-    let Some((frame, radius, _, _)) = a.curve.is_arc(k, 10, tol)? else {
-        return Err(missing("a rim's piece is not round"));
-    };
-    let (start, _) = ends(k, &a.curve, a.orientation)?;
-    let (_, end) = ends(k, &b.curve, b.orientation)?;
-    // the frame's angles, taken the way the loop runs
-    let middle = a
-        .curve
-        .evaluate(k, a.curve.natural_interval().evaluate(0.5), 1, true, true)?;
-    let (Some(&at), Some(&along)) = (middle.first(), middle.get(1)) else {
-        return Err(missing("a rim's piece has no tangent"));
-    };
-    let along = if a.orientation == OrientType::Same {
-        along
-    } else {
-        along * -1.0
-    };
-    let (o, x) = (frame.origin(), frame.x_axis());
-    let y = if (at - o).cross(along).dot(frame.z_axis()) > 0.0 {
-        frame.y_axis()
-    } else {
-        frame.y_axis() * -1.0
-    };
-    let angle = |p: Point3| crate::math::det::atan2((p - o).dot(y), (p - o).dot(x)).to_degrees();
-    let from = angle(start);
-    let mut to = angle(end);
-    if start.distance(end) <= tol {
-        to = from + 360.0;
-    } else if to <= from {
-        to += 360.0;
-    }
-    Ok(Curve::from(BSplineCurve::create_circle_segment(
-        3,
-        &Axis2Placement::new(o, x, y),
-        radius,
-        from,
-        to,
-        NurbCircleParam::Quadratic,
-    )?))
-}
-
 /// The rim's pieces `chain`, in the loop's order with a recess left behind between each two, as
 /// one edge, added to `joined` with the input's edges it stands for.
 fn join(
@@ -187,14 +152,25 @@ fn join(
     let (Some(first), Some(last)) = (chain.first(), chain.last()) else {
         return Err(missing("no piece of the rim beside a recess"));
     };
-    let curve = arc_through(k, first, last, tol)?;
+    let Some((frame, radius, _, _)) = first.curve.is_arc(k, 10, tol)? else {
+        return Err(missing("a rim's piece is not round"));
+    };
+    // the frame turns the way the first piece's curve runs, the loop the way its slot does
+    let along = first.orientation;
+    let (start, _) = ends(k, &first.curve, along)?;
+    let (_, end) = ends(k, &last.curve, last.orientation)?;
+    let (from, to) = match along {
+        OrientType::Same => (start, end),
+        _ => (end, start),
+    };
+    let curve = arc_through(&frame, radius, from, to, tol)?;
     let sources: Vec<EdgeuseId> = chain.into_iter().flat_map(|s| s.sources).collect();
     let mut edges = Vec::new();
     for &u in &sources {
         edges.extend(crate::topology::edgeuse::p1::edge(original, u)?);
     }
     joined.push((edges, curve.copy(k)?));
-    Ok(slot(curve, None, OrientType::Same, sources))
+    Ok(slot(curve, None, along, sources))
 }
 
 /// The closed curve in which the cone and the cylinder of `at` meet below the new plane, from the
@@ -320,11 +296,7 @@ impl OffsetExecutive {
         if !stays(w) || !stays(s) {
             return Ok(None);
         }
-        let below: Vec<EdgeId> = w_edges
-            .iter()
-            .filter(|(_, a)| a.as_slice() == [s])
-            .map(|(e, _)| *e)
-            .collect();
+        let below = edges_with(&w_edges, s);
         let chain: Vec<EdgeId> = arcs.iter().chain(&below).copied().collect();
         let Some(passed) = closed_chain(original, &chain)? else {
             return Ok(None);
@@ -466,25 +438,25 @@ impl OffsetExecutive {
         let mut holes: Vec<Option<Slot>> = recesses.iter().map(|_| None).collect();
         let mut joined = Vec::new();
         let mut loops = Vec::new();
-        for mut slots in self.offset_loops(kernel, original, face)? {
+        for slots in self.offset_loops(kernel, original, face)? {
             if !slots.iter().any(|(_, e)| recess_of(e).is_some()) {
                 loops.push(slots.into_iter().map(|(s, _)| s).collect());
                 continue;
             }
-            // from an edge that does not follow a recess: S's seam, as the rim is a closed one
-            let follows = |i: usize| {
-                let before = i.checked_sub(1).unwrap_or(slots.len() - 1);
-                slots
-                    .get(before)
-                    .is_some_and(|(_, e)| recess_of(e).is_some())
-            };
-            let start = (0..slots.len()).find(|&i| !follows(i));
+            // from an edge neither along a recess nor next after one: S's seam, as the rim is closed
+            let mut after = slots.last().is_some_and(|(_, e)| recess_of(e).is_some());
+            let start = slots.iter().position(|(_, e)| {
+                let along = recess_of(e).is_some();
+                let next_after = std::mem::replace(&mut after, along);
+                !along && !next_after
+            });
             let start = start.ok_or_else(|| missing("a side with a recess has no seam"))?;
-            slots.rotate_left(start);
+            let (before, from): (Vec<_>, Vec<_>) =
+                slots.into_iter().enumerate().partition(|&(i, _)| i < start);
             // the pieces either side of a recess in one chain, every other edge in its own
             let mut chains: Vec<Vec<Slot>> = Vec::new();
             let mut after_recess = false;
-            for (old, e) in slots {
+            for (_, (old, e)) in from.into_iter().chain(before) {
                 let of = recess_of(&e).and_then(|i| recesses.get(i).zip(holes.get_mut(i)));
                 if let Some((r, hole)) = of {
                     after_recess = true;

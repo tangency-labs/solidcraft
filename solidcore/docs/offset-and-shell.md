@@ -694,6 +694,18 @@ and a kept plane misses a kept cone or cylinder that crossed the old plane there
 proved apart from it near the vertex (`quadric::plane_apart_near`, `reach.rs`
 `corner_passes_wall`). Building these bodies is open.
 
+**A recess the moved face leaves behind** (solidcraft#29693). A round notch down through the rim
+between a cone's end and its side, the end raised: the side draws in, and past the height where
+the end's circle and the notch's part, the end is a whole disc again and the notch a hole in the side
+with one closed edge. The corners of the end, the side and the notch's wall have no image there.
+`offset_executive/left_recess.rs` decides this before any reach is taken, from the exact circles in
+the old plane and the new one (they cross in the first and lie apart in the second by more than the
+tolerance), then rebuilds the side, the end and the notch's wall round the closed curve in which the
+side and the wall meet. It is the mirror of a recess the move covers
+(`offset_executive/covered_recess.rs`, solidcraft#18252). Anything else at such a corner keeps
+the refusal that names how far the face can go (`OffsetRefusal::PastSide`): circles that touch, a
+notch whose floor the side cuts through, a side or a wall on another surface.
+
 **A given surface's side.** A face's new surface is turned to face the way its old one did by
 comparing the two normals. Upstream reads the new normal at the middle of the new surface's
 domain; for a full cylinder given to a round that point is across the axis, where the normal

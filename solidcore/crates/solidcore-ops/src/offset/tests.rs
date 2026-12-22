@@ -6628,26 +6628,40 @@ fn a_cut_balls_cap_moved_past_the_sphere_is_refused_with_the_room() {
     assert!(rel(volume(&b), before) < 1e-12);
 }
 
+/// A cone at `at`, r `base` to `top` over 50, with a notch r 1.2 cut down into its top rim from
+/// z = 50 to `floor`, its axis `top` from the cone's; the top face.
+fn notched_cone(at: [f64; 3], base: f64, top: f64, floor: f64) -> (Body, usize) {
+    let [x, y, z] = at;
+    let cone = crate::make_cone(at, base, top, 50.0).unwrap();
+    let notch = make_cylinder([x, y + top, z + floor], 1.2, 50.0 - floor).unwrap();
+    let b = crate::boolean::boolean(cone, notch, crate::BooleanOp::Subtract)
+        .unwrap()
+        .unwrap();
+    let face = through(&b, &order(&b), [x, y, z + 50.0]);
+    (b, face)
+}
+
 /// A cone r 25 to 10 over 50 with a notch r 1.2 in its top rim, its axis 10 from the cone's, at
 /// `at`. The top plane cuts both in circles, which part where 25 - 0.3 z = 10 - 1.2, at z = 54: the
-/// top rises by less than 4, and a move of 4 or more is refused naming the 4 (solidcraft#29693).
+/// top rises by less than 4, and a move of 4, where they touch, is refused naming the 4
+/// (solidcraft#29693). Past it the notch closes into a window of the side from z = 46 up
+/// (`a_cones_top_rises_past_its_rim_notch`), but not where the notch's floor is at z = 47: that
+/// cuts the window open, and any move of 4 or more is still refused.
 /// Moved down into the same cone upside down, where the notch is at the wide end (r 25, the notch's
 /// axis 25 out), the circles part where 10 + 0.3 z = 25 - 1.2, 4 below the top.
 #[test]
 fn a_cones_top_moved_past_its_rim_notch_is_refused_with_the_room() {
     all_fixes();
     for at in [[0.0, 0.0, 0.0], [300.0, -120.0, 45.0]] {
-        for (base, top, way) in [(25.0, 10.0, 1.0), (10.0, 25.0, -1.0)] {
-            let [x, y, z] = at;
-            let cone = crate::make_cone(at, base, top, 50.0).unwrap();
-            let notch = make_cylinder([x, y + top, z + 40.0], 1.2, 10.0).unwrap();
-            let b = crate::boolean::boolean(cone, notch, crate::BooleanOp::Subtract)
-                .unwrap()
-                .unwrap();
+        for (base, top, floor, moves) in [
+            (25.0, 10.0, 40.0, [4.0, 4.000_001, 4.000_01]),
+            (25.0, 10.0, 47.0, [4.0, 4.001, 8.0]),
+            (10.0, 25.0, 40.0, [-4.0, -4.001, -8.0]),
+        ] {
+            let (b, face) = notched_cone(at, base, top, floor);
             let o = order(&b);
-            let face = through(&b, &o, [x, y, z + 50.0]);
-            for d in [4.0, 4.001, 8.0] {
-                match offset_faces(&b, &o, &[face], way * d) {
+            for d in moves {
+                match offset_faces(&b, &o, &[face], d) {
                     Err(Error::OffsetRefused {
                         face: named,
                         why: crate::OffsetRefusal::PastSide { largest },
@@ -6655,10 +6669,216 @@ fn a_cones_top_moved_past_its_rim_notch_is_refused_with_the_room() {
                         assert_eq!(named, Some(face));
                         assert!((largest - 4.0).abs() < 1e-9, "{largest}");
                     }
-                    other => panic!("{at:?}, top {top}, {d}: {other:?}"),
+                    other => panic!("{at:?}, top {top}, floor {floor}, {d}: {other:?}"),
                 }
             }
         }
+    }
+}
+
+/// The cone r = 25 - 0.3 z up to `height` less a notch per entry of `notches`: the angle of its
+/// axis about the cone's in degrees, its axis' distance from the cone's, its radius and its
+/// floor's height. The whole scaled by `s`, the notches cut from `from` down.
+fn cone_with_notches(height: f64, notches: &[[f64; 4]], from: f64, s: f64) -> Body {
+    let mut b =
+        crate::make_cone([0.0; 3], 25.0 * s, (25.0 - 0.3 * height) * s, height * s).unwrap();
+    for &[angle, out, r, floor] in notches {
+        let a = angle.to_radians();
+        let foot = [out * a.cos() * s, out * a.sin() * s, floor * s];
+        let tool = make_cylinder(foot, r * s, (from - floor) * s).unwrap();
+        b = crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+    }
+    b
+}
+
+/// The top of [`cone_with_notches`] raised by `d` from z = 50, the part placed by `place`: one
+/// sound solid of the volume and the face count of the taller cone with the same notches cut
+/// into it. Its volume.
+fn raised_as_built(notches: &[[f64; 4]], d: f64, s: f64, place: &[[f64; 4]; 4]) -> f64 {
+    let b = cone_with_notches(50.0, notches, 50.0, s);
+    let built = cone_with_notches(50.0 + d, notches, 55.0 + d, s);
+    b.transform(place).unwrap();
+    built.transform(place).unwrap();
+    let o = order(&b);
+    // the top's centre, by the matrix's row-vector convention
+    let top = [0, 1, 2].map(|i| place[2][i] * 50.0 * s + place[3][i]);
+    offset_faces(&b, &o, &[through(&b, &o, top)], d * s)
+        .unwrap_or_else(|e| panic!("{notches:?} raised {d} at scale {s}: {e:?}"));
+    let (got, want) = (volume(&b), volume(&built));
+    assert!(
+        rel(got, want) < 1e-9,
+        "{notches:?} raised {d}: {got} vs {want}"
+    );
+    assert_eq!(b.counts().unwrap()[0], built.counts().unwrap()[0]);
+    assert!(b.is_manifold_solid().unwrap());
+    b.check_solid().unwrap();
+    let report = b.check(crate::CheckLevel::All).unwrap();
+    assert_eq!(report.failures, 0, "{}", report.text);
+    got
+}
+
+const IN_PLACE: [[f64; 4]; 4] = [
+    [1.0, 0.0, 0.0, 0.0],
+    [0.0, 1.0, 0.0, 0.0],
+    [0.0, 0.0, 1.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+/// The notch of solidcraft#29693: r 1.2 with its axis 10 from the cone's, down to z = 40.
+const fn rim_notch(angle: f64) -> [f64; 4] {
+    [angle, 10.0, 1.2, 40.0]
+}
+
+/// Past the height where its circle and the notch's part, z = 54, the top is a whole disc and the
+/// notch a hole through the side with one closed edge (solidcraft#29693). By hand: the
+/// frustum pi H / 3 (25² + 25 R + R²), H = 50 + d and R = 25 - 0.3 H, less what the notch takes,
+/// the same for every such H: the lens common to the two circles at each height from 40 to 54,
+/// 44.967337304547 (Simpson's rule, 20000 panels, in the angle t of z = mid - half cos t).
+#[test]
+fn a_cones_top_rises_past_its_rim_notch() {
+    all_fixes();
+    for d in [4.0001, 4.1, 5.0, 8.0, 33.0] {
+        let got = raised_as_built(&[rim_notch(90.0)], d, 1.0, &IN_PLACE);
+        let h = 50.0 + d;
+        let r = 25.0 - 0.3 * h;
+        let want = PI * h / 3.0 * (625.0 + 25.0 * r + r * r) - 44.967_337_304_547;
+        assert!(rel(got, want) < 1e-11, "{d}: {got} vs {want}");
+    }
+}
+
+/// [`a_cones_top_rises_past_its_rim_notch`] with the notch over the cone's seam (at 0 degrees),
+/// with its edge just beside it (asin(1.2 / 10) is 6.9 degrees) and right across from it.
+#[test]
+fn a_cones_top_rises_past_a_rim_notch_at_its_seam() {
+    all_fixes();
+    for angle in [0.0, 6.8, 7.5, 180.0, 353.0] {
+        raised_as_built(&[rim_notch(angle)], 8.0, 1.0, &IN_PLACE);
+    }
+}
+
+/// [`a_cones_top_rises_past_its_rim_notch`] far from the origin, turned, and 1000 and 0.01 times
+/// the size.
+#[test]
+fn a_cones_top_rises_past_its_rim_notch_wherever_it_lies() {
+    all_fixes();
+    let turned = |to: [f64; 3]| {
+        [
+            [0.8, 0.6, 0.0, 0.0],
+            [-0.36, 0.48, 0.8, 0.0],
+            [0.48, -0.64, 0.6, 0.0],
+            [to[0], to[1], to[2], 1.0],
+        ]
+    };
+    for (s, place) in [
+        (1.0, turned([0.0; 3])),
+        (1.0, turned([1e5, -2e5, 5e4])),
+        (1000.0, IN_PLACE),
+        (0.01, IN_PLACE),
+    ] {
+        raised_as_built(&[rim_notch(90.0)], 8.0, s, &place);
+    }
+}
+
+/// Several notches in one rim, each closed into a window or still open at the new height: the
+/// notch with its axis 9 out parts from the top at z = 57.33, the one 9.5 out r 1 at z = 55.
+#[test]
+fn a_cones_top_rises_past_some_or_all_of_its_rim_notches() {
+    all_fixes();
+    let later = [210.0, 9.0, 1.2, 40.0];
+    for (notches, d) in [
+        (vec![rim_notch(90.0), rim_notch(210.0)], 8.0),
+        (vec![rim_notch(0.0), rim_notch(180.0)], 8.0),
+        (
+            vec![rim_notch(30.0), rim_notch(150.0), rim_notch(270.0)],
+            8.0,
+        ),
+        (vec![rim_notch(90.0), [210.0, 9.5, 1.0, 38.0]], 9.0),
+        (vec![rim_notch(90.0), later], 5.0),
+        (vec![later, rim_notch(330.0), rim_notch(90.0)], 5.0),
+    ] {
+        raised_as_built(&notches, d, 1.0, &IN_PLACE);
+    }
+}
+
+/// A notch from the base right up through the rim, one 0.05 across and one 6 across.
+#[test]
+fn a_cones_top_rises_past_deep_thin_and_wide_rim_notches() {
+    all_fixes();
+    for (notch, d) in [
+        ([90.0, 10.0, 1.2, -1.0], 8.0),
+        ([90.0, 10.0, 0.025, 40.0], 2.0),
+        ([90.0, 10.0, 3.0, 20.0], 12.0),
+    ] {
+        raised_as_built(&[notch], d, 1.0, &IN_PLACE);
+    }
+}
+
+/// A notch r 1.2 whose axis is 1 from the cone's holds the cone's axis: the top draws in inside
+/// it from z = 82.7, where 25 - 0.3 z = 1.2 - 1, so the circles never part side by side and no
+/// window closes. The top rises, and is gone past that height, as it was before
+/// solidcraft#29693: the solid is the taller cone with the same notch.
+#[test]
+fn a_cones_top_rises_round_a_notch_that_holds_its_axis() {
+    all_fixes();
+    let notch = [90.0, 1.0, 1.2, 40.0];
+    for d in [31.0, 32.6, 33.0] {
+        let b = cone_with_notches(50.0, &[notch], 50.0, 1.0);
+        let o = order(&b);
+        // on the top beside the notch
+        let top = through(&b, &o, [-5.0, -5.0, 50.0]);
+        offset_faces(&b, &o, &[top], d).unwrap();
+        let want = volume(&cone_with_notches(50.0 + d, &[notch], 60.0 + d, 1.0));
+        assert!(
+            rel(volume(&b), want) < 1e-9,
+            "{d}: {} vs {want}",
+            volume(&b)
+        );
+    }
+}
+
+/// The top of the notched cone raised to its tip (z = 83.33) or past it has no circle left: it is
+/// refused with the reason, the body as it was.
+#[test]
+fn a_notched_cones_top_raised_past_its_tip_is_refused() {
+    all_fixes();
+    let b = cone_with_notches(50.0, &[rim_notch(90.0)], 50.0, 1.0);
+    let o = order(&b);
+    let before = volume(&b);
+    let top = through(&b, &o, [0.0, 0.0, 50.0]);
+    for d in [100.0 / 3.0, 34.0, 60.0] {
+        let r = offset_faces(&b, &o, &[top], d);
+        assert!(matches!(r, Err(Error::OffsetRefused { .. })), "{d}: {r:?}");
+        assert!(rel(volume(&b), before) < 1e-12);
+    }
+}
+
+/// A cylinder r 10 with the same notch in its rim has a side that never narrows: its top moves
+/// up and the notch stays open. V = pi 100 (50 + d) less the notch's lens (10 + d) high.
+#[test]
+fn a_cylinders_top_beside_a_rim_notch_moves_as_before() {
+    all_fixes();
+    let (big, r) = (10.0_f64, 1.2_f64);
+    // both circles pass the lens' corners: half angles a at the notch, b at the cylinder
+    let (a, b) = (
+        (r / (2.0 * big)).acos(),
+        (1.0 - r * r / (2.0 * big * big)).acos(),
+    );
+    let lens = r * r * (a - (2.0 * a).sin() / 2.0) + big * big * (b - (2.0 * b).sin() / 2.0);
+    for d in [4.0, 8.0, 100.0] {
+        let notch = make_cylinder([0.0, big, 40.0], r, 10.0).unwrap();
+        let body = crate::boolean::boolean(
+            make_cylinder([0.0; 3], big, 50.0).unwrap(),
+            notch,
+            crate::BooleanOp::Subtract,
+        )
+        .unwrap()
+        .unwrap();
+        let face = through(&body, &order(&body), [0.0, 0.0, 50.0]);
+        offset_faces(&body, &order(&body), &[face], d).unwrap();
+        let want = PI * 100.0 * (50.0 + d) - lens * (10.0 + d);
+        assert!(rel(volume(&body), want) < 1e-9, "{d}: {}", volume(&body));
     }
 }
 
