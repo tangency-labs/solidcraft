@@ -2623,7 +2623,7 @@ fn conditional_selection_fields_stop_picking_when_hidden_or_disabled() {
 
 #[test]
 fn annotated_and_reserved_lists_become_selection_fields() {
-    use crate::selection::{BODIES, EDGES, EXTERNAL_POINTS, FACES, PROFILES, SKETCH_LINES};
+    use crate::selection::{BODIES, EDGES, EXTERNAL_POINTS, FACES, PROFILES, SKETCH_LINES, SNAP_POINTS, VERTICES};
     let fields = form(&pick_schema()).expect("drawn");
     let kinds: Vec<(&str, &Kind)> = fields.iter().map(|(f, _)| (f.key.as_str(), &f.kind)).collect();
     assert_eq!(kinds[0], ("edges", &Kind::Selection { accept: EDGES, min: 1, max: None, names: false }));
@@ -2636,6 +2636,26 @@ fn annotated_and_reserved_lists_become_selection_fields() {
         matches!(form(&every).unwrap()[0].0.kind, Kind::Selection { accept, .. } if accept == PROFILES | EDGES | FACES | BODIES | EXTERNAL_POINTS | SKETCH_LINES),
         "each category is its pick kind"
     );
+    let points = json!({"type":"object","properties":{"corners":{"type":"array","minItems":2,
+        "x-solidcraft-selection":{"version":1,"accept":["vertex"]}}}});
+    assert_eq!(
+        form(&points).unwrap()[0].0.kind,
+        Kind::Selection { accept: VERTICES | SNAP_POINTS, min: 2, max: None, names: false },
+        "a vertex field takes vertices and the snap points hovering wakes (a hole's centre)"
+    );
+    // What the field's own picker takes is what the engine's check accepts: a point on no body
+    // (the origin, a sketch line's middle) as a vertex with an empty body, never a component's
+    // origin as a construction point.
+    let field = &form(&points).unwrap()[0].0;
+    let input = selection_input(field, &[]);
+    let loose = crate::viewport::Hit::Vertex { body: String::new(), point: cad_values::Vec3::new(5.0, 0.0, 0.0) };
+    assert_eq!(
+        input.accepts(&loose, None, |_, _| false),
+        Some(Sel::Vertex { body: String::new(), point: cad_values::Vec3::new(5.0, 0.0, 0.0) }),
+        "a point on no body is taken as a vertex"
+    );
+    let origin = crate::viewport::Hit::ConstructionPoint { name: solidcraft_engine::origins::key(&[1], "O"), feature: None };
+    assert_eq!(input.accepts(&origin, None, |_, _| false), None, "a component's origin is no vertex");
     // The lists the manifest reserves are selection fields without the annotation.
     let reserved = |key: &str, items: Value| {
         let mut property = json!({"type":"array"});
@@ -3604,6 +3624,9 @@ fn plugin_dialog_reopen_remembers_dragged_window_position() {
     h.app.plugin_menu.listed = vec![listed("gears", vec![entry("spur", "edit", json!([])), entry("hex", "edit", json!([]))])];
     h.app.plugin_menu.loaded = true;
     open_entry(&mut h.app, 0, 0);
+    // No preview: its answer (a refusal, the test's package has no folder) puts a status row over
+    // the fields on whichever frame it lands, on a loaded machine under the click on Cancel.
+    h.app.plugin_menu.dialogs.last_mut().unwrap().preview = false;
     h.frames(4);
     let dialog = h.app.plugin_menu.dialog().unwrap();
     let (first_serial, first_id) = (dialog.id, dialog_window_id(dialog, true));
@@ -6520,4 +6543,34 @@ fn every_plugin_dialog_message_has_text() {
     missing.sort_unstable();
     missing.dedup();
     assert!(missing.is_empty(), "no text for {missing:?}");
+}
+
+/// A plugin preview waits for its inputs to stand still on the clock the frames are drawn on, not
+/// the wall clock (#34316): a scripted run settles in the same frames however loaded the machine
+/// is, and an open plugin dialog at rest stops redrawing. On the wall clock the wait outlived the
+/// harness's simulated second, so the dialog redrew every frame of it (21 frames at rest) and the
+/// count varied with load.
+#[test]
+fn a_plugin_dialog_at_rest_stops_redrawing_on_the_frame_clock() {
+    let mut form = entry("pocket", "edit", json!([]));
+    form.input_schema = json!({"type":"object","properties":{"safe_z":{"type":"number","title":"Safe height","default":10,"unit":"mm"}}});
+    let mut h = crate::scenario::Harness::new();
+    h.app.plugin_menu.listed = vec![listed("cam", vec![form])];
+    h.app.plugin_menu.loaded = true;
+    open_entry(&mut h.app, 0, 0);
+    // The form previews, so the dialog first waits for its inputs to stand still: without that
+    // wait the settle check below would pass with nothing to settle.
+    let waiting = (0..6).filter(|_| {
+        h.frame();
+        h.app.preview.busy
+    });
+    assert!(waiting.count() > 0, "the plugin preview waits for its inputs to stand still");
+    // Each frame waits for the preview worker's answer, so only the quiet wait counts.
+    let busy = (0..30).take_while(|_| {
+        h.frames_after_preview(1);
+        h.app.preview.busy
+    });
+    assert!(busy.count() < 30, "the preview settles within 30 frames (0.5 s of frame time)");
+    let rest = h.frames_at_rest(1.0, 0.016);
+    assert!(rest <= 2, "{rest} frames drawn in a second at rest");
 }

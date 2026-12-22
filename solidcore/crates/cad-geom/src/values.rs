@@ -285,6 +285,19 @@ impl Aabb3 {
     pub fn distance_to(&self, p: Vec3) -> f64 {
         len(max(max(self.min - p, p - self.max), Vec3::ZERO))
     }
+    /// The distance between the two boxes' nearest points: 0 when they meet.
+    ///
+    /// ```
+    /// use cad_geom::Aabb3;
+    /// use cad_values::Vec3;
+    /// let a = Aabb3 { min: Vec3::ZERO, max: Vec3::new(1.0, 1.0, 1.0) };
+    /// let b = Aabb3 { min: Vec3::new(4.0, 5.0, 0.5), max: Vec3::new(6.0, 6.0, 2.0) };
+    /// assert_eq!(a.distance_to_box(&b), 5.0);
+    /// assert_eq!(a.distance_to_box(&a), 0.0);
+    /// ```
+    pub fn distance_to_box(&self, o: &Aabb3) -> f64 {
+        len(max(max(self.min - o.max, o.min - self.max), Vec3::ZERO))
+    }
     /// The box both hold: empty when they do not meet.
     #[must_use]
     pub fn intersection(&self, o: &Aabb3) -> Aabb3 {

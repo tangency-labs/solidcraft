@@ -478,7 +478,7 @@ app has replaced it: it names another port, or another app now holds that port's
 Flatpak windows, each with its own loopback, can listen on the same port number). It holds only
 the port, never the token. `solidcraft-cli mcp` with no
 arguments reads it, checks that something listens there and bridges to that app; with no app
-running, or with `--headless`, it runs a session of its own. `--connect HOST:PORT` and the
+running, or with `--headless`, it runs a session of its own. `--connect 127.0.0.1:PORT` (only an address on this machine: loopback or `localhost`) and the
 other arguments still decide first. With several windows open, the most recently started one is
 the one found; use `--connect` for another.
 
@@ -576,11 +576,13 @@ An ordinary request still runs after the client hangs up, and a change still app
 a timeout. `control.running` lists the request until the app answers it. Its reply is lost with
 the connection.
 
-`control.pending` answers only for its own connection, but both it and `control.running` add a
-`background` list while the app runs work no connection owns that holds others out: a plugin package
-job (`plugin.install`, `plugin.remove`) with its `command`, `subject` (the archive or plugin),
-`running_s` and `ends_by_itself_in_s`. Such a job is abandoned after five minutes and the next
-install or removal then runs. `control.running` answers for the whole
+`control.pending` answers for its own connection. When that has no pending request (nothing running, and no finished reply waiting to be collected), it also lists the
+requests of other connections in `others`, as `control.running` shows them. A finished reply that was
+not collected is returned first, without `others`; the next call lists them. Both it and
+`control.running` add a `background` list while the app runs work no connection owns that holds
+others out: a plugin package job (`plugin.install`, `plugin.remove`) with its `command`, `subject`
+(the archive or plugin), `running_s` and `ends_by_itself_in_s`. Such a job is abandoned after
+five minutes and the next install or removal then runs. `control.running` answers for the whole
 app, the same on every connection, at once (it never waits behind a running request, and a
 connection may ask it while it is `busy`): every request the app has been sent and has not
 answered yet, oldest first, from any connection, including one whose connection has since
@@ -608,6 +610,8 @@ advertises the `plugin.tools` command. Clients query that command only when adve
 an absent or false flag means there are no plugin tools to list or call.
 `screenshot_labels: ["bodies"]` advertises that `ui.render` supports body labels and returns
 label metadata. The bridged MCP server checks it before requesting a labelled screenshot.
+`screenshot_shown: ["isolate", "hide", "opacity"]` advertises that `ui.render` takes those keys
+for one picture; the bridged MCP server refuses them for an app that does not advertise it.
 `joint_drive: true` advertises [interactive joint driving](#driving-a-joint-interactively).
 `joint_pose: true` advertises [reading the solved joint pose](#reading-the-solved-joint-pose).
 `assistant_bridge: true` advertises the [Assistant bridge](#the-assistant-bridge).
@@ -656,9 +660,18 @@ reply without `param_check` as unchecked. The bridged MCP server asks once per c
 ### Cancelling a request
 
 `control.cancel {id?}` cancels the request the connection still waits for: the timed-out one
-`control.pending` reports (`id`, when given, must name it). A connection can only cancel its own
-requests; another id is refused with `nothing to cancel: request … is not running on this
-connection`. What happens depends on where the request is:
+`control.pending` reports (`id`, when given, must name it). Without `connection`, a connection
+cancels only its own requests; another id is refused with `nothing to cancel: request … is not
+running on this connection`. `control.cancel {connection, id?}` names a request another connection
+of the same app has running, as `control.running` lists it (`id` picks one when that connection has
+several; without it the oldest is taken): an agent that reconnected can stop what its old
+connection left running. Read the caller's own finished reply first (`control.pending`), or call from a fresh
+connection: a reply that was not collected is consumed by the call, which then answers for the caller's own request
+(`cancelled: null` with that reply when `id` is left out, a refusal when `id` names another request) and cancels nothing on the
+other connection. It ends as the request's own connection would end it, as described next.
+The reply is `{"cancelled": id, "connection", "by", "method", "outcome", "note"}`, or `nothing to
+cancel: connection N has no such request running` when it is not there, and that connection reads
+the result with its own `control.pending`. What happens depends on where the request is:
 
 - **Waiting its turn** (behind a design change that computes, a file opening, the agent cursor):
   it is removed and never runs. `{"cancelled": <id>, "method": …, "outcome": "removed", "note":
@@ -1267,7 +1280,7 @@ its length, handles `measure:gap:1`, `measure:gap:2`, … in order along the row
 | `ui.key` | `key` (egui key name, `Enter`, `Escape`…), `cmd?`, `ctrl?`, `shift?`, `alt?`, `pressed?` | By default, press and release, then release modifiers. With `pressed: true` or `false`, send only that edge; modifiers remain as given. `cmd` retains the legacy primary-modifier alias unless `ctrl` is explicit: `cmd:true, ctrl:false` sends physical Command, and both true sends Control+Command. `ui.move` can change modifiers between edges. |
 | `ui.text` | `text` | typed text |
 | `ui.screenshot` | `path?` | PNG of the window (needs a presented frame: a minimised or fully covered window answers at once with `hidden: true` and an error; use `ui.render`) |
-| `ui.render` | `path`, `width?`, `height?`, `grid?`, `axes?`, `labels?`, `supersample?` | Render of the model with the current camera (no window needed), drawn on the app's GPU device with the viewport's pipelines (the reply's `renderer`: `gpu`, or `gpu-software` on a software adapter) with the device's best anti-aliasing (on a hardware GPU up to 8x multisampling and 2x supersampling, whatever the window's Anti-aliasing setting; on a software adapter 4x multisampling; `supersample` 1 or 2 says how many times larger each way the GPU draws it before filtering it down, by default 2 on a hardware GPU and 1 on a software one), or by the CPU rasterizer in the web app and where the device cannot draw it (`renderer`: `cpu`, with a `warning`), in the window's theme (light or dark; `solidcraft-cli snapshot` keeps the light colours); cut by the section the viewport shows (`inspect.section`, an open Section Analysis dialog's preview, a sketch's Slice), with the cut face capped. The ground grid and the origin's axes are drawn as the window shows them (`ui.set` `showGrid` and `showOrigin`, `hiddenOrigin`); `grid` and `axes` (booleans) say otherwise for this render. With `labels: "bodies"`, the PNG includes callouts and the reply includes the same label information as the [MCP screenshot](mcp.md#body-labels-in-screenshots). |
+| `ui.render` | `path`, `width?`, `height?`, `grid?`, `axes?`, `labels?`, `supersample?`, `isolate?`, `hide?`, `opacity?` | Render of the model with the current camera (no window needed), drawn on the app's GPU device with the viewport's pipelines (the reply's `renderer`: `gpu`, or `gpu-software` on a software adapter) with the device's best anti-aliasing (on a hardware GPU up to 8x multisampling and 2x supersampling, whatever the window's Anti-aliasing setting; on a software adapter 4x multisampling; `supersample` 1 or 2 says how many times larger each way the GPU draws it before filtering it down, by default 2 on a hardware GPU and 1 on a software one), or by the CPU rasterizer in the web app and where the device cannot draw it (`renderer`: `cpu`, with a `warning`), in the window's theme (light or dark; `solidcraft-cli snapshot` keeps the light colours); cut by the section the viewport shows (`inspect.section`, an open Section Analysis dialog's preview, a sketch's Slice), with the cut face capped. The ground grid and the origin's axes are drawn as the window shows them (`ui.set` `showGrid` and `showOrigin`, `hiddenOrigin`); `grid` and `axes` (booleans) say otherwise for this render. With `labels: "bodies"`, the PNG includes callouts and the reply includes the same label information as the [MCP screenshot](mcp.md#body-labels-in-screenshots). `isolate`, `hide` and `opacity` show bodies differently in this picture only, drawn from a copy of the design ([MCP screenshot](mcp.md#showing-bodies-for-one-screenshot)). |
 | `ui.confirm` | `accept?`: bool | answers the Delete confirmation (shown when a delete takes other features with it or makes some fail); without `accept`, what it lists |
 | `ui.messages` | `clear?`: `true` (empty the list), `open?`: bool (show or hide the Messages window) | every status message of this run, oldest first (the last 200; a message repeated in a row is one entry with a `count`): `messages` `[{text, error, at, count}]` (`at` in ms since the Unix epoch), and whether the window is `open` (#2763) |
 | `ui.documents` | `action?`: `new`, `switch`, `close`, `close_all`, `close_others`, `duplicate` (opens a copy of tab `index`, or the shown one, right after it: "<name> copy", unsaved, same view; the tab menu's Duplicate, handle `tab_menu:ui.duplicateTab`), `move`, `quit`; `index?`; `from?`, `to?` (move); `save_indices?`: array of tab indices to tick in the grouped save prompt; `save_row?`, `discard_row?`: tab index to save or discard and close in that prompt; `force?` (close without asking); `ask?` (default true; `false` refuses a dirty `close` without opening a prompt); `answer?`: `save`, `dont_save`, `cancel` (answers "save changes?"); `open_elsewhere?`: `read_only`, `anyway`, `cancel` (answers "open elsewhere" for the first Open waiting); `changed_on_disk?`: `save_copy`, `overwrite`, `cancel` (answers "changed on disk" before a Save) | the open designs (tabs): names, unsaved flags, the drawing each has open (`drawing`: `{id, name}` or null), the active one, a pending "save changes?" prompt, `save_prompt` (null or rows with `index`, `name`, `path` (null if never saved), `selected`), whether a quit is asking, whether the active design is `read_only`, the Opens waiting for "open elsewhere" (`open_elsewhere`) and a waiting "changed on disk" (`changed_on_disk`) |
@@ -1466,6 +1479,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `frame_rate_details` (default false: with the frame rate, a frame-time graph of the frames drawn with the triangles over it, a frame-time histogram and what the GPU drew; clicking the readout switches it)
 - `free_orbit_key` (`none` (default), `alt`, `ctrl`: holding this key when a mouse orbit drag starts makes that drag the other orbit style, free where the orbit is turntable and turntable where `free_orbit` is on, for the whole drag while `nav_drag_keeps_mode` is on (off: the keys held at each moment decide); a key the mouse mapping already needs for the orbit, such as Alt in the Maya mapping, does nothing; #20917)
 - `roll_key` (`none` (default), `alt`, `ctrl`: holding this key when a mouse orbit drag starts makes that drag roll the view about the line of sight through the orbit point, as far as the pointer goes around that point, like a dial, for the whole drag while `nav_drag_keeps_mode` is on; a key the mouse mapping already needs for the orbit does nothing; while it is the same key as `free_orbit_key`, the free-orbit key wins and this does nothing; #22691)
+- `level_key` (`none` (default), `alt`, `ctrl`, or a key's name, such as `K`, `7`, `Space` or `F7`: while this key is held during a free orbit mouse drag or a two-finger trackpad orbit, the orbit turns sideways about the world's up axis and keeps the horizon level, easing out a roll the view had as the pointer moves; up and down still go on over the top; let go, it is a free orbit again, whatever `nav_drag_keeps_mode` says; a key that the mouse mapping needs, that is a command's shortcut (alone or with Shift), or that `free_orbit_key` or `roll_key` has is refused with an error naming what has it, and one taken later does nothing; #29141)
 - `graphics_adapter` (exact card name, or empty for Automatic; applies after restart; `WGPU_ADAPTER_NAME` takes precedence)
 - `graphics_backend` (native Graphics API: `auto` by default; Windows: `dx12`, `vulkan`, `gl`; macOS: `metal`; Linux: `vulkan`, `gl`. Saved before graphics initialization and applied on restart. Existing manual comma lists are preserved until an explicit API change. `{"button":"restart_graphics"}` asks about unsaved designs, then restarts with the saved API; unavailable in the browser or under an explicit launch override.)
 - `ground_shadow_follows_model` (Graphics, default false): raised models cast their ground shadow on the origin ground plane; true restores the shadow below the lowest visible body. Both modes keep the shadow below bodies extending beneath the origin, and follow the selected up axis.
@@ -1492,7 +1506,9 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `keyboard_profile` (`solidcraft` (default), `fusion`, `inventor`, `nx`, `onshape`, `solidworks`: the keys of another CAD tool under the user's own; a name this version doesn't know keeps SolidCraft's keys; [keyboard profiles](book/src/guide/shortcuts.md#keyboard-profiles), #15302)
 - `language` (`en`, `ar`, `ja`, `de`, `fr`, `he`, `ko`, `ms`, `ru`, `uk`, `zh`; see [localization](localization.md))
 - `length_decimals`
+- `library_favorites` (default empty: the material library entries the user starred with `library.entry.favorite`, by qualified id `<library id>/<entry id>`, at most 256; a starred appearance entry is in `render_library_favorites`, by its look; an entry that can't be read today stays kept; `ui.prefs` refuses a list with a row that is no qualified id or more than 256; no page reset clears them, #12982)
 - `library_places` (default empty: the user's library places, used after the built-in library and My Library in this order, at most 64, each `{"place": {"kind": "library" | "folder", "path": "…"}, "read_only": bool}`; `library.places.*` changes them one at a time and checks each change, and `ui.prefs` refuses a list that breaks the same rule (a row that doesn't read, more than 64, a folder listed twice or as My Library, the built-in library); a folder outside the caller's allowed folders is refused; no page reset clears them, #12982)
+- `library_recent` (default empty: the library entries copied into a design with `material.assign` or `appearance.assign` `entry`, newest first, by qualified id, at most 32; `ui.prefs` refuses a list with a row that is no qualified id or more than 32; no page reset clears them, #12982)
 - `line_drag_draws_one` (default false: in the Line tool, a press, a drag and the release draw one line from the press to the release and end there, snapping as clicks do; clicks still chain, and a drag under 24 points is a click; off, a drag places a point where it is let go, #7247)
 - `line_hover_tangent_arc` (default false: in the Line tool, after a segment, moving away from the chain's last point and resting back on it for about a third of a second makes the next click a tangent arc, and the same again goes back to lines; off, resting there does nothing, #9489)
 - `logo_accent` (bool, default false: the application bar's logo in shades of the theme's accent instead of the theme's logo colours)
@@ -1823,3 +1839,13 @@ the close and keeps every remaining tab open, including tabs already saved succe
 `engine.execute` save commands continue to require paths and never open pickers.
 With `ui.prefs {"save_prompt_one_at_a_time":true}`, the previous individual prompts
 are used instead (default: false). One unsaved target always uses the original prompt.
+
+Command catalogue entries (`engine.commands`, `solidcraft-cli commands`, and MCP
+`list_commands` with `compact: false`) include `ribbon`, a list of default built-in
+placements `{tab, group, label, in_menu}`. Names are English captions; `in_menu`
+marks a group menu entry rather than a promoted button. For example, `sketch.create`
+includes Model › Sketch › New Sketch, and `parameters.change` includes Configure.
+An empty list means the command has no ribbon placement. These defaults precede
+user customisation and responsive overflow. The existing `label`, `tab`, and
+`panel` fields retain the command's own label and legacy categories; they do not
+describe ribbon placement. MCP field projections can omit `ribbon`.

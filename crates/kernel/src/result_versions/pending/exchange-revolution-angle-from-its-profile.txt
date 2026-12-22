@@ -1,0 +1,1 @@
+exchange: a surface of revolution read from a file, or recognised in a spline face, whose profile crosses the axis or whose plane misses it converts its angles from the profile and not from its X axis (#33479)
