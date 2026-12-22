@@ -2443,9 +2443,8 @@ mod text_color_tests {
         );
 
         let sketch_id = s.active_sketch.unwrap();
-        let state = s.model.state();
-        let sketch = state.sketch(sketch_id).unwrap();
-        let source = &sketch.sketch.link(&link).unwrap().source;
+        // The design holds the colour: the model's solved copy may have an older one.
+        let source = &s.doc.sketch(sketch_id).unwrap().link(&link).unwrap().source;
 
         match source {
             LinkSource::Text { color, .. } => {
@@ -2483,9 +2482,8 @@ mod text_color_tests {
         );
 
         let sketch_id = s.active_sketch.unwrap();
-        let state = s.model.state();
-        let sketch = state.sketch(sketch_id).unwrap();
-        let source = &sketch.sketch.link(&link).unwrap().source;
+        // The design holds the colour: the model's solved copy may have an older one.
+        let source = &s.doc.sketch(sketch_id).unwrap().link(&link).unwrap().source;
 
         match source {
             LinkSource::Text { color, .. } => {

@@ -515,3 +515,30 @@ fn a_sketch_colour_is_set_cleared_undone_and_redone() {
     s.execute("edit.redo", &json!({})).unwrap();
     assert_eq!(s.doc.sketch_color(sketch), Some(own));
 }
+
+/// #28108: a text's colour is only display. A new one is drawn at once, from the design, while
+/// neither the sketch nor the extrude made from it is built again.
+#[test]
+fn a_new_text_colour_is_drawn_without_building_the_model_again() {
+    let mut s = Session::default();
+    s.execute("sketch.create", &json!({"plane": "XY", "name": "Label"})).unwrap();
+    let text = s.execute("sketch.text", &json!({"text": "I", "at": [0, 0], "height": 10, "color": [255, 0, 0]})).unwrap();
+    let link = text["link"].as_str().unwrap().to_owned();
+    let sketch = s.active_sketch.unwrap();
+    s.execute("sketch.finish", &json!({})).unwrap();
+    s.execute("solid.extrude", &json!({"sketch": "Label", "profiles": [0], "distance": 2})).unwrap();
+    s.execute("browser.visibility", &json!({"visible": true, "items": [sketch]})).unwrap();
+    let drawn = |s: &Session, [r, g, b]: [u8; 3]| {
+        let scene = scene(s, &Camera::default()).unwrap();
+        scene.lines.iter().any(|line| line.color == Rgb(r, g, b))
+    };
+    let (red, blue) = ([255, 0, 0], [0, 0, 255]);
+    assert!(drawn(&s, red) && !drawn(&s, blue));
+
+    s.execute("sketch.edit", &json!({"sketch": "Label"})).unwrap();
+    s.execute("sketch.edit_text", &json!({"link": link, "color": blue})).unwrap();
+    assert_eq!(s.model.last_recomputed, 0, "a colour built the sketch again");
+    s.execute("sketch.finish", &json!({})).unwrap();
+    assert_eq!(s.model.last_recomputed, 0, "a colour built the extrude again");
+    assert!(drawn(&s, blue) && !drawn(&s, red), "the finished sketch shows the new colour");
+}
