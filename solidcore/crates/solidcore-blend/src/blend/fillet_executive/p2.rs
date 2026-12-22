@@ -580,6 +580,7 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
             global_merge: false,
             trimming: true,
             classification: true,
+            keep_in_fills: false,
         };
         // the fork's (WR-631): no cliff overflow, no open ends yet
         self.cliff_overflow = false;

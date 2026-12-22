@@ -4373,6 +4373,15 @@ impl<'target> FilletSession<'target> {
         self.executive.options.piecewise_merge = do_piecewise_merge;
     }
 
+    /// Not upstream: whether `DoFilleting` also keeps the pins and holes standing in the band
+    /// of a concave round, which fills the corner over them: a pin's own walls cut the round,
+    /// and a hole's walls are continued up to it. Without it such a feature is left to the
+    /// merge, which may take it out with no error. `SetFilletParameters` resets it, so set it
+    /// after preparing the edges.
+    pub fn set_keep_features_in_fills(&mut self, keep: bool) {
+        self.executive.options.keep_in_fills = keep;
+    }
+
     /// `SmEdge::GetBlendEdgeuse` of a target edge.
     ///
     /// # Errors
