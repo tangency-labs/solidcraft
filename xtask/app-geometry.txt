@@ -721,7 +721,6 @@ crates/engine/src/drawing_dimension_paper.rs:placed components=2
 crates/engine/src/drawing_dimension_paper.rs:radial normalized=2
 crates/engine/src/drawing_dimension_paper.rs:stop_at_base dot=1,normalized=1
 crates/engine/src/drawing_revision_paper.rs:tag_group components=2
-crates/engine/src/drawing_scene.rs:Assembly::add_cut_mark components=5,sqrt=1
 crates/engine/src/drawing_scene.rs:Assembly::add_mark components=2
 crates/engine/src/drawing_scene.rs:cutting_line_strokes components=3,sqrt=1
 crates/engine/src/drawing_scene.rs:hit components=5

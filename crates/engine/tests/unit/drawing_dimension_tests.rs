@@ -171,6 +171,7 @@ impl Fixture {
             last_good: None,
             from_model: None,
             text_height: None,
+            text_direction: None,
             length_format: None,
             first_end: None,
             second_end: None,
@@ -315,7 +316,7 @@ fn a_circle_and_an_arc_read_their_radius_and_diameter() {
     );
     run(&mut f.s, "solid.fillet", json!({"edges": [[80, 20, 30]], "radius": 5, "body": "Box"}));
     let (front, right) = (f.front, f.right);
-    let radial = |edge: &ModelEdge, diameter| DimensionKind::Radial { edge: edge.clone(), diameter };
+    let radial = |edge: &ModelEdge, diameter| DimensionKind::Radial { edge: edge.clone(), diameter, linear: None };
     let (hole, arc) = (f.round([40.0, 0.0, 15.0], 6.0), f.round([75.0, 0.0, 25.0], 5.0));
     let across = f.add(front, radial(&hole, true), None);
     let half = f.add(front, radial(&hole, false), None);
@@ -405,7 +406,7 @@ fn a_variable_fillets_end_arcs_read_their_radius_face_on() {
         json!({"edges": [[40, 0, 30]], "type": "variable", "radius": 5, "mid": [[0.5, 5]], "radius2": 3, "start": [0, 0, 30], "body": "Box"}),
     );
     let right = f.right;
-    let radial = |edge: &ModelEdge| DimensionKind::Radial { edge: edge.clone(), diameter: false };
+    let radial = |edge: &ModelEdge| DimensionKind::Radial { edge: edge.clone(), diameter: false, linear: None };
     let near = |p: Vec3, q: [f64; 3]| p.dist(Vec3::new(q[0], q[1], q[2])) <= shown;
     for (a, b, centre, radius, text) in [
         ([80.0, 0.0, 27.0], [80.0, 3.0, 30.0], [80.0, 3.0, 27.0], 3.0, "R3.00"),
@@ -680,7 +681,7 @@ fn a_suppressed_or_failed_feature_is_not_lost() {
 }
 
 fn radial(edge: &ModelEdge, diameter: bool) -> DimensionKind {
-    DimensionKind::Radial { edge: edge.clone(), diameter }
+    DimensionKind::Radial { edge: edge.clone(), diameter, linear: None }
 }
 
 /// The box's two ends read 80 between them, exactly, across the view or along it, and 80 over cos 45°

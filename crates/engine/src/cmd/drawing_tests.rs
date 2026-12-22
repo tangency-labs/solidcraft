@@ -1681,6 +1681,160 @@ fn inspect_lists_everything_on_each_sheet() {
     assert_eq!(lists(&reply["sheets"][1]), one(&there), "the other sheet's are kept");
 }
 
+/// One record of each kind a sheet shows, each made by its own command (the balloon written in, as
+/// inspect's test does, so it needs no part): three views of a 100 x 10 x 100 mm plate with three holes
+/// on a 30 mm pitch circle, and on the front view or the sheet one record of each other kind. The
+/// session and each record by its kind; the view's is the top view, which nothing is projected from.
+fn one_of_each_kind() -> (Session, Vec<(drawing::RecordKind, u64)>) {
+    use drawing::RecordKind;
+    use solidcraft_doc::drawing::balloon::Balloon;
+    use solidcraft_doc::drawing::dimension::ModelEdge;
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 100, "width": 10, "height": 100, "body_name": "Plate"}));
+    let holes = [[80.0, 50.0], [50.0, 80.0], [20.0, 50.0]];
+    for (i, [x, z]) in holes.iter().enumerate() {
+        let name = format!("Hole {}", i + 1);
+        let hole = json!({"radius": 4, "height": 12, "base": [x, -1, z], "axis": "Y", "operation": "cut", "targets": ["Plate"], "name": name});
+        run(&mut s, "solid.cylinder", hole);
+    }
+    let rims: Vec<usize> = {
+        let state = s.model.state();
+        let mesh = state.body("Plate").unwrap().mesh();
+        let rim = |[x, z]: &[f64; 2]| {
+            let centre = cad_values::Vec3::new(*x, 0.0, *z);
+            mesh.edges.iter().position(|line| line.iter().all(|p| (p.dist(centre) - 4.0).abs() < 1e-6)).unwrap()
+        };
+        holes.iter().map(rim).collect()
+    };
+    let (mut s, [front, _, top]) = crate::cmd::drawing_view::tests::three_views_of(s);
+    let mut d = (**s.drawing("test").unwrap()).clone();
+    let balloon = d.allocate_id(&mut ids::IdSource::seeded(32740)).unwrap();
+    let edge = ModelEdge { body: "Plate".into(), origin_feature: s.doc.features[0].id, name: "edge".into(), path: vec![1] };
+    d.balloons.add([Arc::new(Balloon { id: balloon, view: front, edge, at: [20.0, 20.0], parts_list: None, along: None, tip: None })]);
+    d.validate().unwrap();
+    s.doc_mut().put_drawing(Arc::new(d));
+
+    let (view, sheet) = (ids::encode(front), ids::encode(s.drawing("test").unwrap().sheets[0].id));
+    let hole = |at: usize| json!({"body": "Plate", "index": rims[at]});
+    let folder = Folder::new("drawing-record-kinds");
+    let picture = folder.path("logo.png");
+    std::fs::write(&picture, crate::drawing_pictures::tests::png(4, 2)).unwrap();
+    let row = run(&mut s, "drawing.revision.add", json!({"set": {}}))["row"].clone();
+    let stroke = json!([{"stroke": {"path": [{"type": "line", "a": [0, 0], "b": [8, 0]}], "line": "visible"}}]);
+    let symbol = run(&mut s, "drawing.symbol.define", json!({"name": "Mark", "pieces": stroke}))["symbol"].clone();
+    let frame = json!({"view": view, "controls": {"edge": [50, 0, 100]}, "at": [40, 40], "characteristic": "flatness", "tolerance_mm": 0.05});
+    let datum = json!({"view": view, "controls": {"edge": [50, 0, 100]}, "at": [0, 30]});
+    let line = json!({"view": view, "a": [0, 0, 0], "b": [100, 0, 0], "overshoot_mm": 2.0});
+    let circle = json!({"view": view, "holes": [hole(0), hole(1), hole(2)], "overshoot_mm": 2.0});
+    let id = |v: &Value| ids::decode(v.as_str().unwrap()).unwrap();
+    // The record `command` made, under `key` in its reply.
+    let mut made = |command: &str, params: Value, key: &str| id(&run(&mut s, command, params)[key]);
+    let mut records = vec![
+        (RecordKind::View, top),
+        (RecordKind::Balloon, balloon),
+        (RecordKind::Dimension, made("drawing.dimension.add", json!({"view": view, "kind": {"length": {"edge": [50, 0, 100]}}}), "dimension")),
+        (RecordKind::Note, made("drawing.note.add", json!({"anchor": {"sheet": sheet}, "at": [20, 20], "content": "General"}), "note")),
+        (RecordKind::CentreMark, made("drawing.center_mark.add", json!({"view": view, "edge": hole(0), "overshoot_mm": 2.0}), "mark")),
+        (RecordKind::CentreLine, made("drawing.center_line.add", line, "line")),
+        (RecordKind::CentreCircle, made("drawing.center_circle.add", circle, "circle")),
+        (RecordKind::PlacedSymbol, made("drawing.symbol.place", json!({"symbol": symbol, "anchor": {"sheet": sheet}, "at": [20, 20]}), "placement")),
+        (RecordKind::SheetImage, made("drawing.image.add", json!({"sheet": sheet, "file": picture, "rect_mm": [10, 10, 30, 20]}), "image")),
+        (RecordKind::RevisionTag, made("drawing.revision.tag.add", json!({"row": row, "sheet": sheet, "at": [40.0, 40.0]}), "tag")),
+        (RecordKind::FeatureFrame, made("drawing.gdt.frame.add", frame, "frame")),
+        (RecordKind::DatumFeature, made("drawing.gdt.datum.add", datum, "datum")),
+        (RecordKind::Table, made("drawing.table.add", json!({"sheet": sheet, "kind": "parts_list"}), "table")),
+    ];
+    let sketch = run(&mut s, "drawing.sketch.create", json!({"owner": sheet}))["sketch"].clone();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [15, 10], "p1": [55, 30]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let boundary = run(&mut s, "drawing.fill.profiles", json!({"sketch": sketch}))["fill_profiles"]["boundaries"][0].clone();
+    let paint = json!({"sketch": sketch, "boundary": boundary, "paint": {"kind": "solid"}});
+    let fill = run(&mut s, "drawing.sketch.fill", paint)["fills"][0]["fill"].clone();
+    records.extend([(RecordKind::Sketch, id(&sketch)), (RecordKind::Fill, id(&fill))]);
+    (s, records)
+}
+
+/// Each kind of record a sheet shows is named by its own kind, and is deleted and moved as it was before
+/// one list of kinds said so (#32740). `selection.delete` takes every selectable one, each into its own
+/// list, in one undo step, and refuses a sheet sketch, a fill and an id no record has in the same words.
+/// `drawing.object.move` moves each that has a place of its own and leaves a centre annotation, a sketch
+/// and a fill where they are, each saying why, in one undo step.
+#[test]
+fn delete_and_move_treat_each_kind_as_before() {
+    use drawing::RecordKind;
+    let (mut s, records) = one_of_each_kind();
+    let d = s.drawing("test").unwrap().clone();
+    for &(kind, id) in &records {
+        assert_eq!(d.record_kind(id), Some(kind), "{}", ids::encode(id));
+        assert_eq!(d.has_object(id), kind.selectable(), "{kind:?}");
+    }
+    let encoded = |id: u64| json!(ids::encode(id));
+
+    // Moved by its own place, or left where it is, saying why.
+    let stays = |kind: RecordKind| match kind {
+        RecordKind::CentreMark | RecordKind::CentreLine | RecordKind::CentreCircle => Some("it sits on what it marks: it moves with its view"),
+        RecordKind::Sketch | RecordKind::Fill => Some("a sheet sketch or fill moves by editing its sketch"),
+        RecordKind::View
+        | RecordKind::Dimension
+        | RecordKind::Balloon
+        | RecordKind::Note
+        | RecordKind::PlacedSymbol
+        | RecordKind::SheetImage
+        | RecordKind::RevisionTag
+        | RecordKind::FeatureFrame
+        | RecordKind::DatumFeature
+        | RecordKind::Table => None,
+    };
+    let placed: Vec<&(RecordKind, u64)> = records.iter().filter(|(kind, _)| *kind != RecordKind::View).collect();
+    let objects: Vec<Value> = placed.iter().map(|(_, id)| encoded(*id)).collect();
+    let moved: Vec<Value> = placed.iter().filter(|(kind, _)| stays(*kind).is_none()).map(|(_, id)| encoded(*id)).collect();
+    let not_moved: Vec<Value> =
+        placed.iter().filter_map(|(kind, id)| stays(*kind).map(|why| json!({"object": ids::encode(*id), "why": why}))).collect();
+    let steps = s.undo.len();
+    let reply = run(&mut s, "drawing.object.move", json!({"objects": objects, "by_mm": [5, 0]}));
+    assert_eq!((&reply["moved"], &reply["not_moved"]), (&json!(moved), &json!(not_moved)), "{reply}");
+    assert_eq!(s.undo.len(), steps + 1, "one undo step for them all");
+    run(&mut s, "edit.undo", json!({}));
+    let nothing = refused(&mut s, "drawing.object.move", json!({"objects": [ids::encode(d.sheets[0].id)], "by_mm": [5, 0]}));
+    assert!(nothing.contains(&format!("the drawing open has nothing {} on its sheets to move", ids::encode(d.sheets[0].id))), "{nothing}");
+
+    // Deleted, each into the reply's list for its kind, or refused.
+    let list = |kind: RecordKind| match kind {
+        RecordKind::View => "views",
+        RecordKind::Dimension => "dimensions",
+        RecordKind::Balloon => "balloons",
+        RecordKind::Note => "notes",
+        RecordKind::CentreMark => "centre_marks",
+        RecordKind::CentreLine => "centre_lines",
+        RecordKind::CentreCircle => "centre_circles",
+        RecordKind::PlacedSymbol => "placed_symbols",
+        RecordKind::SheetImage => "images",
+        RecordKind::RevisionTag => "tags",
+        RecordKind::FeatureFrame => "feature_frames",
+        RecordKind::DatumFeature => "datum_features",
+        RecordKind::Table => "tables",
+        RecordKind::Sketch => "sketches",
+        RecordKind::Fill => "fills",
+    };
+    let drawing = ids::encode(d.id);
+    let item = |id: u64| json!({"type": "drawing", "drawing": drawing, "object": ids::encode(id)});
+    let (selectable, kept): (Vec<&(RecordKind, u64)>, Vec<&(RecordKind, u64)>) = records.iter().partition(|(kind, _)| kind.selectable());
+    let items: Vec<Value> = selectable.iter().map(|(_, id)| item(*id)).collect();
+    let steps = s.undo.len();
+    let deleted = run(&mut s, "selection.delete", json!({"items": items}));
+    assert_eq!(s.undo.len(), steps + 1, "one undo step for them all");
+    for (kind, id) in &selectable {
+        assert_eq!(deleted[list(*kind)], json!([ids::encode(*id)]), "{kind:?}: {deleted}");
+    }
+    let after = s.drawing("test").unwrap().clone();
+    assert!(selectable.iter().all(|(_, id)| after.record_kind(*id).is_none()), "{deleted}");
+    assert!(kept.iter().all(|(kind, id)| after.record_kind(*id) == Some(*kind)), "the sketch and its fill stay");
+    for id in kept.iter().map(|(_, id)| *id).chain([d.sheets[0].id]) {
+        let why = refused(&mut s, "selection.delete", json!({"items": [item(id)]}));
+        assert!(why.contains(&format!("the drawing open has no selectable object {}", ids::encode(id))), "{why}");
+    }
+}
+
 /// Base views come in id order whatever order they were added in, and a view looking any other way
 /// than a named one is `Custom`. A chain as deep as a chain goes is listed whole, top to bottom, and
 /// the many-view drawing a record allows answers.

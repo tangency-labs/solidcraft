@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::Vec3;
 use serde_json::{Value, json};
+use solidcraft_doc::drawing::RecordKind;
 use solidcraft_doc::{FeatureKind, ids};
 
 use super::{CommandSpec, sketch_store};
@@ -167,35 +168,31 @@ fn delete_in_drawing(s: &mut Session, p: &Value, items: &[Sel]) -> Result<Value>
         if *drawing != open.id {
             return Err(bad(cmd, format!("{} isn't the drawing open", ids::encode(*drawing))));
         }
-        if open.view(*object).is_some() {
-            views.insert(*object);
-        } else if open.dimension(*object).is_some() {
-            dimensions.push(*object);
-        } else if open.balloons.by_id(*object).is_some() {
-            balloons.push(*object);
-        } else if let Some(note) = open.notes.by_id(*object) {
-            super::drawing_note::refuse_format(note, cmd)?;
-            notes.push(*object);
-        } else if open.centre_mark(*object).is_some() {
-            centre_marks.push(*object);
-        } else if open.centre_line(*object).is_some() {
-            centre_lines.push(*object);
-        } else if open.centre_circle(*object).is_some() {
-            centre_circles.push(*object);
-        } else if open.revision_tag(*object).is_some() {
-            tags.push(*object);
-        } else if open.placed_symbols.by_id(*object).is_some() {
-            placed.push(*object);
-        } else if open.sheet_images.by_id(*object).is_some() {
-            images.push(*object);
-        } else if open.feature_frame(*object).is_some() {
-            frames.push(*object);
-        } else if open.datum_feature(*object).is_some() {
-            datums.push(*object);
-        } else if open.tables.by_id(*object).is_some() {
-            tables.push(*object);
-        } else {
-            return Err(bad(cmd, format!("the drawing open has no selectable object {}", ids::encode(*object))));
+        match open.record_kind(*object) {
+            Some(RecordKind::View) => {
+                views.insert(*object);
+            }
+            Some(RecordKind::Dimension) => dimensions.push(*object),
+            Some(RecordKind::Balloon) => balloons.push(*object),
+            Some(RecordKind::Note) => {
+                if let Some(note) = open.notes.by_id(*object) {
+                    super::drawing_note::refuse_format(note, cmd)?;
+                }
+                notes.push(*object);
+            }
+            Some(RecordKind::CentreMark) => centre_marks.push(*object),
+            Some(RecordKind::CentreLine) => centre_lines.push(*object),
+            Some(RecordKind::CentreCircle) => centre_circles.push(*object),
+            Some(RecordKind::RevisionTag) => tags.push(*object),
+            Some(RecordKind::PlacedSymbol) => placed.push(*object),
+            Some(RecordKind::SheetImage) => images.push(*object),
+            Some(RecordKind::FeatureFrame) => frames.push(*object),
+            Some(RecordKind::DatumFeature) => datums.push(*object),
+            Some(RecordKind::Table) => tables.push(*object),
+            // A sheet sketch and its fills aren't selected: they go by editing the sketch.
+            Some(RecordKind::Sketch | RecordKind::Fill) | None => {
+                return Err(bad(cmd, format!("the drawing open has no selectable object {}", ids::encode(*object))));
+            }
         }
     }
     if views.is_empty()

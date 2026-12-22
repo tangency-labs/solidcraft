@@ -1,0 +1,42 @@
+{
+  "en": {
+    "ui.drawing_panel.cutting_line": "Cutting line",
+    "ui.drawing_panel.flip_direction": "Flip direction",
+    "ui.drawing_panel.show_cutting_line": "Show cutting line"
+  },
+  "ar": {
+    "ui.drawing_panel.cutting_line": "خط القطع",
+    "ui.drawing_panel.flip_direction": "قلب الاتجاه",
+    "ui.drawing_panel.show_cutting_line": "إظهار خط القطع"
+  },
+  "de": {
+    "ui.drawing_panel.cutting_line": "Schnittlinie",
+    "ui.drawing_panel.flip_direction": "Richtung umkehren",
+    "ui.drawing_panel.show_cutting_line": "Schnittlinie anzeigen"
+  },
+  "he": {
+    "ui.drawing_panel.cutting_line": "קו חיתוך",
+    "ui.drawing_panel.flip_direction": "היפוך כיוון",
+    "ui.drawing_panel.show_cutting_line": "הצגת קו חיתוך"
+  },
+  "ja": {
+    "ui.drawing_panel.cutting_line": "切断線",
+    "ui.drawing_panel.flip_direction": "方向を反転",
+    "ui.drawing_panel.show_cutting_line": "切断線を表示"
+  },
+  "ko": {
+    "ui.drawing_panel.cutting_line": "절단선",
+    "ui.drawing_panel.flip_direction": "방향 반전",
+    "ui.drawing_panel.show_cutting_line": "절단선 표시"
+  },
+  "vi": {
+    "ui.drawing_panel.cutting_line": "Đường cắt",
+    "ui.drawing_panel.flip_direction": "Đổi chiều hướng",
+    "ui.drawing_panel.show_cutting_line": "Hiện đường cắt"
+  },
+  "zh": {
+    "ui.drawing_panel.cutting_line": "剖切线",
+    "ui.drawing_panel.flip_direction": "反转方向",
+    "ui.drawing_panel.show_cutting_line": "显示剖切线"
+  }
+}

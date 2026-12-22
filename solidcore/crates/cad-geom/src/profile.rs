@@ -95,10 +95,23 @@ impl Similarity2 {
     /// The image of the point `p`.
     #[must_use]
     pub fn apply(&self, p: Vec2) -> Vec2 {
+        self.turned(p) + self.shift
+    }
+
+    /// `d` turned and scaled, not moved.
+    fn turned(&self, d: Vec2) -> Vec2 {
         Vec2::new(
-            self.cos * p.x - self.sin * p.y,
-            self.sin * p.x + self.cos * p.y,
-        ) + self.shift
+            self.cos * d.x - self.sin * d.y,
+            self.sin * d.x + self.cos * d.y,
+        )
+    }
+
+    /// The unit direction the map takes the direction `d` to. The shift plays no part, so a far
+    /// one costs no digits. `None` where the image of `d` is no longer than
+    /// [`EPS`](crate::vec_geom::EPS) or isn't finite.
+    #[must_use]
+    pub fn unit_way(&self, d: Vec2) -> Option<Vec2> {
+        self.turned(d).normalized()
     }
 
     /// The point [`Self::apply`] takes to `p`: moved back, turned back and scaled back.
@@ -1619,6 +1632,32 @@ mod tests {
                     "{scale} {angle}: {p:?} -> {back:?}"
                 );
             }
+        }
+    }
+
+    /// Fuzz (#32741): the way a direction takes is a unit vector turned by the map's angle, at any
+    /// scale and however far the map moves things; a direction of no length, one the map shrinks to
+    /// nothing and one that isn't a number have none.
+    #[test]
+    fn a_similarity_turns_a_direction_and_keeps_it_a_unit() {
+        let mut rng = crate::test_rng::Rng::new(0x3274_1002);
+        for case in 0..4000 {
+            let (scale, angle) = (rng.wide(), rng.range(-7.0, 7.0));
+            let map = Similarity2::new(scale, angle, rng.point(1e12)).unwrap();
+            let from = rng.range(-3.0, 3.0);
+            let way = map.unit_way(Vec2::from_angle(from)).unwrap();
+            assert!((way.len() - 1.0).abs() <= 1e-12, "case {case}: length");
+            let want = Vec2::from_angle(from + angle);
+            assert!(way.dist(want) <= 1e-12, "case {case}: {way:?} for {want:?}");
+        }
+        let map = Similarity2::new(1e-6, 1.0, Vec2::ZERO).unwrap();
+        for lost in [
+            Vec2::ZERO,
+            Vec2::new(1e-6, 0.0),
+            Vec2::new(f64::NAN, 1.0),
+            Vec2::new(f64::INFINITY, 0.0),
+        ] {
+            assert_eq!(map.unit_way(lost), None, "{lost:?}");
         }
     }
 

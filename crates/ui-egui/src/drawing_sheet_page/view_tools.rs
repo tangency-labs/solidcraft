@@ -4,17 +4,18 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::Vec2;
-use egui::{Align2, PointerButton, Rect, Stroke, pos2};
+use egui::{Align2, PointerButton, Pos2, Rect, Stroke, pos2};
 use serde_json::json;
 use solidcraft_engine::{
     Sel,
     cmd::DimensionDrag,
     doc::{drawing::Drawing, ids::encode},
-    drawing_scene::{self, BalloonState, CentreState, SheetObject},
+    drawing_scene::{self, BalloonState, CentreState, CutState, SheetObject},
     geom::{Aabb2, paper::ObjectKind, prelude::*},
 };
 use solidcraft_theme::Tokens;
 
+use super::grips::{self, Sheet};
 use super::{HOVER_BAND, Marks, OnScreen, text_snap::TextSnap};
 use crate::drawing_workspace::edge_pick::RELAYOUT_PX;
 use crate::{SolveApp, drawing_workspace};
@@ -22,10 +23,9 @@ use crate::{SolveApp, drawing_workspace};
 #[derive(Default)]
 pub(super) struct State {
     drag: Option<Drag>,
-    /// A selected detail's region being reshaped on its parent.
-    region: Option<super::detail_region::Drag>,
-    /// An end of the selected centre mark or centre line being dragged along its line.
-    centre: Option<super::centre_ends::Drag>,
+    /// A grip of the record selected alone being dragged ([`grips`]): a section's cutting line, a
+    /// detail's region, a placed symbol, a centre mark's or line's end.
+    grip: Option<grips::Live>,
     /// The box round a dimension's text on paper, as of a revision: looked up once while the
     /// pointer stays over that dimension with the Dimension tool in hand ([`over_text`]).
     text_box: Option<(u64, u64, Vec<Aabb2>)>,
@@ -115,6 +115,19 @@ struct Drag {
 /// Hit radius on screen (px) for grabbing a balloon's leader arrow tip.
 const BALLOON_TIP_HIT_PX: f32 = 8.0;
 
+/// The lines a table snaps to on `sheet` of `drawing`, placed or dragged (#32740): the drawing border's
+/// inside, the title block and every other table on it (all but `except`, the one moving), from the boxes
+/// the sheet drew. Placing and dragging both snap by these, so a table lands where a drag would put it.
+/// The border and the block are the sheet's as drawn: its zones can move them in (#26830).
+pub(crate) fn table_snap_lines(drawing: &Drawing, sheet: u64, objects: &[SheetObject], except: Option<u64>) -> cad_geom::EdgeSnap {
+    let drawn = drawing.sheets.iter().find(|record| record.id == sheet).and_then(|record| drawing.resolved_sheet(record).ok());
+    let space = drawn.as_ref().and_then(|sheet| sheet.drawing_space().ok());
+    // The title block is drawn with the border, not as an object of its own, so its box comes from the sheet.
+    let block = drawn.as_ref().and_then(|sheet| sheet.title_block_outline().ok().flatten());
+    let tables = objects.iter().filter(|o| Some(o.object) != except && o.kind.is_table()).map(|o| o.bounds_mm);
+    cad_geom::EdgeSnap::new(space.into_iter().chain(block).chain(tables))
+}
+
 fn view_at(objects: &[SheetObject], point: Vec2, at: OnScreen) -> Option<u64> {
     drawing_scene::hit(objects, point, HOVER_BAND / at.scale).filter(|hit| hit.kind == ObjectKind::View).map(|hit| hit.object)
 }
@@ -169,12 +182,14 @@ fn origin(app: &SolveApp, response: &egui::Response, at: OnScreen, objects: &[Sh
     Some((view_at(objects, pointer, at)?, pointer))
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(super) fn owns_drag(
     app: &SolveApp,
     response: &egui::Response,
     at: OnScreen,
     drawing: &Drawing,
     objects: &[SheetObject],
+    cuts: &[CutState],
     stale: &[u64],
     balloons: &[BalloonState],
     centres: &[CentreState],
@@ -193,15 +208,13 @@ pub(super) fn owns_drag(
         && !drawing_workspace::placing_break(app)
         && !drawing_workspace::placing_parts_list(app)
         && ((!tool && app.drawing_workspace.page.view_tools.drag.is_some())
-            || (!tool && app.drawing_workspace.page.view_tools.region.is_some())
-            || (!tool && super::detail_region::owns(app, response, at, drawing, objects, stale))
-            || (!tool && app.drawing_workspace.page.view_tools.centre.is_some())
-            || (!tool && super::centre_ends::owns(app, response, at, drawing, centres, stale))
+            || (!tool && app.drawing_workspace.page.view_tools.grip.is_some())
+            || (!tool && grips::owns(app, response, at, Sheet { drawing, objects, cuts, centres, stale }))
             || dragging_dimension()
             || (response.dragged_by(PointerButton::Primary)
                 && ((!tool
                     && (origin(app, response, at, objects).is_some()
-                        || selected_origin(app, response, at, objects).is_some()
+                        || selected_origin(app, response, at, objects, cuts).is_some()
                         || balloon_tip_origin(app, response, at, drawing, balloons).is_some()))
                     || placed_origin(app, response, at, objects)
                         .is_some_and(|(hit, pointer)| !tool || in_tool(app, &hit, pointer, HOVER_BAND / at.scale)))))
@@ -216,24 +229,9 @@ fn in_tool(app: &SolveApp, hit: &drawing_scene::Hit, point: Vec2, band: f64) -> 
 }
 
 /// Whether `kind` is placed on a sheet by a place of its own, so a drag moves it by itself
-/// (`drawing.object.move`): a dimension's text, a note (hole and hardware callouts are notes), a
-/// balloon, a GD&T frame or datum feature, a table, a revision tag, an image and a view's label. A
-/// view drags by its own drag, which snaps; a centre mark or line sits on what it marks; a sheet
-/// sketch moves by editing it; the sheet's borders and title block stay put.
+/// (`drawing.object.move`), as the workspace's table of kinds says ([`drawing_workspace::kinds::drags_alone`]).
 pub(super) fn placed(kind: ObjectKind) -> bool {
-    matches!(
-        kind,
-        ObjectKind::Dimension
-            | ObjectKind::Note
-            | ObjectKind::Balloon
-            | ObjectKind::FeatureFrame
-            | ObjectKind::DatumFeature
-            | ObjectKind::PartsList
-            | ObjectKind::RevisionTable
-            | ObjectKind::RevisionTag
-            | ObjectKind::SheetImage
-            | ObjectKind::ViewLabel
-    )
+    drawing_workspace::kinds::drags_alone(kind)
 }
 
 /// The dimensions among `items` that a sheet drag by `way` lays out where they go, each alone
@@ -353,16 +351,25 @@ pub(super) fn dragging_dimension() -> bool {
     crate::dim_view::dragged().is_some_and(|item| !matches!(item, crate::dim_view::Dragged::Sketch(_) | crate::dim_view::Dragged::Plane { .. }))
 }
 
-/// A selected object of the sheet a drag starts on, and where on paper.
-fn selected_origin(app: &SolveApp, response: &egui::Response, at: OnScreen, objects: &[SheetObject]) -> Option<(u64, Vec2)> {
+/// A selected object of the sheet a drag starts on, by its line (a section's cutting line on its
+/// parent) or its box, and where on paper.
+fn selected_origin(app: &SolveApp, response: &egui::Response, at: OnScreen, objects: &[SheetObject], cuts: &[CutState]) -> Option<(u64, Vec2)> {
     let screen = response.ctx.input(|input| input.pointer.press_origin())?;
     if crate::shell::covered(app, screen) {
         return None;
     }
     let pointer = at.paper(screen);
-    let hit = drawing_scene::hit(objects, pointer, HOVER_BAND / at.scale)?;
-    let chosen = app.session.selection.iter().any(|s| matches!(s, Sel::Drawing { object, .. } if *object == hit.object));
-    chosen.then_some((hit.object, pointer))
+    let band = HOVER_BAND / at.scale;
+    let chosen = |hit: &drawing_scene::Hit| is_selected(app, hit.object);
+    let hit = drawing_scene::hit_sheet(objects, cuts, pointer, band)
+        .filter(chosen)
+        .or_else(|| drawing_scene::hit(objects, pointer, band).filter(chosen))?;
+    Some((hit.object, pointer))
+}
+
+/// Whether the sheet's `object` is selected, alone or with others.
+pub(super) fn is_selected(app: &SolveApp, object: u64) -> bool {
+    app.session.selection.iter().any(|s| matches!(s, Sel::Drawing { object: one, .. } if *one == object))
 }
 
 /// What placed on the sheet a drag starts on ([`placed`]), and where on paper.
@@ -406,8 +413,8 @@ pub(super) fn over_text(app: &mut SolveApp, id: u64, point: Vec2, band: f64) -> 
 pub(super) fn clear(app: &mut SolveApp) -> bool {
     let tools = &mut app.drawing_workspace.page.view_tools;
     tools.snap = None;
-    let region = tools.region.take().is_some();
-    tools.drag.take().is_some() || region
+    let grip = tools.grip.take().is_some();
+    tools.drag.take().is_some() || grip
 }
 
 /// The objects of drawing `drawing` selected now.
@@ -441,7 +448,8 @@ pub(super) fn box_select(
     canvas: Rect,
     free: bool,
 ) {
-    if !free || app.drawing_workspace.page.view_tools.drag.is_some() || app.drawing_workspace.page.view_tools.region.is_some() {
+    let tools = &app.drawing_workspace.page.view_tools;
+    if !free || tools.drag.is_some() || tools.grip.is_some() {
         app.viewport.boxsel = None;
         return;
     }
@@ -497,6 +505,8 @@ pub(super) struct Canvas<'a> {
     pub drawing: &'a Drawing,
     pub sheet: u64,
     pub objects: &'a [SheetObject],
+    /// Each section's cutting line as the sheet draws it ([`drawing_scene::SheetView::cuts`]).
+    pub cuts: &'a [CutState],
     /// The views drawn out of date ([`drawing_scene::SheetView::stale`]).
     pub stale: &'a [u64],
     pub balloons: &'a [BalloonState],
@@ -506,6 +516,19 @@ pub(super) struct Canvas<'a> {
 }
 
 impl Canvas<'_> {
+    fn sheet(&self) -> Sheet<'_> {
+        Sheet { drawing: self.drawing, objects: self.objects, cuts: self.cuts, centres: self.centres, stale: self.stale }
+    }
+
+    /// When `object` is a table, snap the drag just begun from it onto the drawing border's inside,
+    /// the title block and the other tables, by the placing tool's rule and band. The targets are
+    /// worked out once, here, from the boxes the sheet already drew ([`crate::dim_view::snap_drag`]).
+    fn snap_table(&self, object: u64) {
+        let Some(moving) = self.objects.iter().find(|o| o.object == object && o.kind.is_table()).map(|o| o.bounds_mm) else { return };
+        let lines = table_snap_lines(self.drawing, self.sheet, self.objects, Some(object));
+        crate::dim_view::snap_drag(lines, moving, super::TABLE_SNAP_BAND / self.at.scale);
+    }
+
     /// Whether the press that starts this drag is on something placed on the sheet other than a
     /// detail's outline: a note, a dimension, a table, a view's label.
     fn placed_annotation(&self, app: &SolveApp) -> bool {
@@ -525,9 +548,8 @@ impl Canvas<'_> {
     pub(super) fn show(self, app: &mut SolveApp, ui: &mut egui::Ui, placing: bool) {
         if !self.interactive {
             app.drawing_workspace.page.view_tools.drag = None;
-            app.drawing_workspace.page.view_tools.region = None;
+            app.drawing_workspace.page.view_tools.grip = None;
             app.drawing_workspace.page.view_tools.live.clear();
-            app.drawing_workspace.page.view_tools.centre = None;
             return;
         }
         let mut state = std::mem::take(&mut app.drawing_workspace.page.view_tools);
@@ -539,33 +561,26 @@ impl Canvas<'_> {
         let navigating = matches!(app.viewport.nav, Some(crate::viewport::NavMode::Pan | crate::viewport::NavMode::Zoom));
         if navigating {
             state.drag = None;
-            state.region = None;
+            state.grip = None;
             state.snap = None;
-            state.centre = None;
             if dragging_dimension() {
                 crate::dim_view::drag_end();
             }
         }
+        // Inside a selected detail's region, on no handle, a note or dimension placed there is still the drag's.
+        let placed_under = self.response.drag_started_by(PointerButton::Primary) && self.placed_annotation(app);
         if placing && !tool {
             state.drag = None;
-            state.region = None;
-            state.centre = None;
+            state.grip = None;
         } else if !navigating
             && !tool
             && self.response.drag_started_by(PointerButton::Primary)
-            && let Some(end) = super::centre_ends::start(app, self.response, self.at, self.drawing, self.centres, self.stale)
+            && let Some(live) = grips::start(app, self.response, self.at, self.sheet(), placed_under)
         {
-            // A drag on a grip of the selected centre mark or line sets how far that end runs.
-            state.centre = Some(end);
-        } else if !navigating
-            && !tool
-            && self.response.drag_started_by(PointerButton::Primary)
-            && let Some(region) = super::detail_region::start(app, self.response, self.at, self.drawing, self.objects, self.stale)
-            // Inside the region, on no handle, a note or dimension placed there is still the drag's.
-            && !(region.moves() && self.placed_annotation(app))
-        {
-            // A drag on the selected detail's region reshapes it, before the parent under it moves.
-            state.region = Some(region);
+            // A grip of what is selected alone (a section's cutting line, a detail's region, a
+            // placed symbol, a centre mark's or line's end), or a section's cutting line, before what
+            // lies under it.
+            state.grip = Some(live);
         } else if !navigating
             && !tool
             && self.response.drag_started_by(PointerButton::Primary)
@@ -575,7 +590,7 @@ impl Canvas<'_> {
             // A drag on a detail's outline on its parent takes the detail and moves its region, never
             // the detail's own label beside it.
             crate::viewport::select(app, Some(pick(self.drawing.id, hit.object)), false, false);
-            state.region = super::detail_region::start(app, self.response, self.at, self.drawing, self.objects, self.stale);
+            state.grip = grips::start(app, self.response, self.at, self.sheet(), false);
         } else if !navigating
             && !tool
             && self.response.drag_started_by(PointerButton::Primary)
@@ -589,7 +604,7 @@ impl Canvas<'_> {
         } else if !navigating
             && !tool
             && self.response.drag_started_by(PointerButton::Primary)
-            && let Some((_, pointer)) = selected_origin(app, self.response, self.at, self.objects)
+            && let Some((_, pointer)) = selected_origin(app, self.response, self.at, self.objects, self.cuts)
             && let Some(items) = Some(self.group(app)).filter(|items| items.len() > 1)
         {
             // A drag from one of several selected things moves them all together by the pointer's
@@ -610,6 +625,7 @@ impl Canvas<'_> {
             // One dimension's text snaps as it goes ([`TextSnap`]).
             state.snap = (hit.kind == ObjectKind::Dimension).then(|| TextSnap::ask(app, hit.object, pointer, Vec2::ZERO)).flatten();
             self.begin_preview(app, vec![(dragged(&hit), Vec2::ZERO)], pointer);
+            self.snap_table(hit.object);
         } else if tool {
             // Nothing else of the sheet's own with the tool in hand: its clicks are picks.
             state.drag = None;
@@ -629,24 +645,23 @@ impl Canvas<'_> {
             let only = sole_selected_balloon(app, self.drawing);
             let hit = hover
                 .and_then(|point| {
-                    balloon_tip_at(self.balloons, only, point, self.at)
-                        .map(|(id, _)| id)
-                        .or_else(|| drawing_scene::hit(self.objects, self.at.paper(point), HOVER_BAND / self.at.scale).map(|hit| hit.object))
+                    balloon_tip_at(self.balloons, only, point, self.at).map(|(id, _)| id).or_else(|| {
+                        drawing_scene::hit_sheet(self.objects, self.cuts, self.at.paper(point), HOVER_BAND / self.at.scale).map(|hit| hit.object)
+                    })
                 })
                 .filter(|object| self.drawing.has_object(*object));
             crate::viewport::select(app, hit.map(|object| pick(self.drawing.id, object)), add, toggle);
         }
 
-        if let Some(region) = state.region {
-            state.region = super::detail_region::drag(app, ui, self.response, self.at, region);
-        }
-        if let Some(end) = state.centre.take() {
-            state.centre = super::centre_ends::drag(app, ui, self.response, self.at, end);
+        if let Some(live) = state.grip.take() {
+            state.grip = grips::follow(app, ui, self.response, self.at, live);
         }
         if !tool {
             let hover = self.response.hover_pos().filter(|point| !crate::shell::covered(app, *point));
-            super::detail_region::paint(app, ui, self.painter, self.at, self.drawing, self.objects, self.stale, state.region, hover);
-            super::centre_ends::paint(app, ui, self.painter, self.at, self.drawing, self.centres, self.stale, state.centre.as_ref(), hover);
+            let refused = grips::paint(app, ui, self.painter, self.at, self.sheet(), state.grip.as_ref(), hover);
+            if let (Some(words), Some(pointer)) = (refused, hover) {
+                say_beside(app, self.painter, self.free, pointer, &words);
+            }
         }
         if dragging_dimension() {
             if crate::dim_view::preview().is_some() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
@@ -661,6 +676,7 @@ impl Canvas<'_> {
                     let paper = self.at.paper(pointer);
                     let free = ui.input(|input| input.modifiers.alt);
                     let to = state.snap.as_mut().map_or(paper, |snap| snap.pointer(paper, self.at, free));
+                    crate::dim_view::hold_snap(crate::prefs::suppress_sketch_snap_held(app, mods));
                     crate::dim_view::drag_to(app, to);
                     // Moved across what it measures, its line snaps on that side: asked again where it is now,
                     // with the way the sheet shows but hasn't moved yet.
@@ -878,6 +894,45 @@ impl Canvas<'_> {
     }
 }
 
+/// The widest a refusal's words run before they wrap (screen points).
+const WORDS_WIDTH: f32 = 320.0;
+
+/// `words` in the error colour on a plate beside the pointer, wrapped to the room there, within `free`
+/// and clear of the panels over it (the options of what is selected are one).
+fn say_beside(app: &SolveApp, painter: &egui::Painter, free: Rect, pointer: Pos2, words: &str) {
+    let t = Tokens::get();
+    let usable = crate::shell::host_usable_in(app, Some(free)).ok();
+    let mut open = usable.iter().flat_map(|usable| &usable.free).map(|piece| crate::panel_runtime::egui_rect(*piece));
+    let room = open.find(|piece| piece.contains(pointer)).unwrap_or(free);
+    let width = (room.width() - 2.0 * t.space_8).clamp(1.0, WORDS_WIDTH);
+    let galley = wrapped(painter, words, width, t.error);
+    let plate = crate::dim_view::beside_pointer(pointer, galley.size() + egui::Vec2::splat(2.0 * t.space_4), free, usable.as_ref());
+    painter.rect_filled(plate, t.space_4, t.panel);
+    // A right-aligned galley lies left of its position.
+    painter.galley(plate.min + egui::Vec2::splat(t.space_4) - egui::vec2(galley.rect.left(), 0.0), galley, t.error);
+    crate::scenario::publish_rect("sheet:refused", plate);
+}
+
+/// `words` wrapped to `width`. egui would wrap right-to-left words, which come in display order, from
+/// their end, so their lines are cut here ([`solidcraft_ui_text::bidi::first_line`]) and lie against
+/// the right.
+fn wrapped(painter: &egui::Painter, words: &str, width: f32, colour: egui::Color32) -> std::sync::Arc<egui::Galley> {
+    let font = egui::FontId::proportional(Tokens::get().font_label);
+    if !solidcraft_ui_text::bidi::has_rtl(words) {
+        return painter.layout(words.to_owned(), font, colour, width);
+    }
+    let fits = |line: &str| painter.layout_no_wrap(line.to_owned(), font.clone(), colour).size().x <= width;
+    let (mut rest, mut lines) = (words, Vec::new());
+    while !rest.is_empty() {
+        let (line, left) = solidcraft_ui_text::bidi::first_line(rest, fits);
+        lines.push(line);
+        rest = left;
+    }
+    let mut job = egui::text::LayoutJob::simple(lines.join("\n"), font, colour, f32::INFINITY);
+    job.halign = egui::Align::RIGHT;
+    painter.layout_job(job)
+}
+
 /// Sets the grab/grabbing cursor when hovering or dragging a sole-selected balloon's arrow tip,
 /// leaving the arrow tip itself unobstructed on the sheet.
 pub(super) fn set_balloon_tip_cursor(ui: &egui::Ui, hovering_tip: bool) {
@@ -885,5 +940,53 @@ pub(super) fn set_balloon_tip_cursor(ui: &egui::Ui, hovering_tip: bool) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     } else if hovering_tip {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    }
+}
+
+#[cfg(test)]
+mod words_tests {
+    use super::*;
+
+    /// A refusal's plate stays within the free part of the sheet and clear of a panel over it,
+    /// wherever the pointer is on the sheet, and never lies over the pointer (#32741).
+    #[test]
+    fn a_refusals_plate_stays_in_the_free_area_and_off_the_pointer() {
+        use crate::panel_runtime::{logical_rect, resolve_usable_region};
+        let free = Rect::from_min_max(pos2(240.0, 160.0), pos2(1270.0, 660.0));
+        let full = Rect::from_min_max(pos2(950.0, 160.0), pos2(1270.0, 660.0));
+        let short = Rect::from_min_max(pos2(950.0, 160.0), pos2(1270.0, 420.0));
+        for panels in [vec![], vec![full], vec![short]] {
+            let covers: Vec<_> = panels.iter().copied().map(logical_rect).collect();
+            let usable = resolve_usable_region(logical_rect(free), &covers).unwrap();
+            for size in [egui::vec2(30.0, 20.0), egui::vec2(328.0, 40.0), egui::vec2(328.0, 130.0)] {
+                for step in 0..=440 {
+                    let pointer = free.min + free.size() * egui::vec2((step % 21) as f32 / 20.0, (step / 21) as f32 / 20.0);
+                    if panels.iter().any(|panel| panel.contains(pointer)) {
+                        continue;
+                    }
+                    let plate = crate::dim_view::beside_pointer(pointer, size, free, Some(&usable));
+                    let case = format!("{pointer:?} {size:?} beside {panels:?}: {plate:?}");
+                    assert!(free.expand(0.01).contains_rect(plate), "{case}");
+                    assert!(!panels.iter().any(|panel| panel.shrink(0.01).intersects(plate)), "{case}");
+                    assert!(!plate.contains(pointer), "{case}");
+                }
+            }
+        }
+    }
+
+    /// Wrapped right-to-left words read from the top row down.
+    #[test]
+    fn wrapped_right_to_left_words_keep_their_reading_order() {
+        let ctx = egui::Context::default();
+        let logical = "אחת שתיים שלוש ארבע חמש שש שבע שמונה";
+        let mut shown = None;
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            shown = Some(wrapped(ui.painter(), &solidcraft_ui_text::bidi::visual(logical), 90.0, egui::Color32::RED));
+        });
+        out.textures_delta.clear();
+        let galley = shown.unwrap();
+        assert!(galley.rows.len() > 1 && galley.size().x <= 90.0, "{} rows, {:?}", galley.rows.len(), galley.size());
+        let read: Vec<&str> = galley.text().lines().flat_map(|line| line.split(' ').rev()).collect();
+        assert_eq!(read, logical.split(' ').collect::<Vec<_>>());
     }
 }

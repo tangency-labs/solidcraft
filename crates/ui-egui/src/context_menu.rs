@@ -1296,6 +1296,7 @@ fn tool(app: &SolveApp, id: &str, label: &str, enabled: bool) -> Item {
 /// The sheet's menu in the Drawing workspace, laid out as a sketch's: what the selection takes
 /// (Edit, Delete), the tools, then Undo and Redo.
 fn drawing_items(app: &SolveApp) -> Vec<Item> {
+    use solidcraft_engine::doc::drawing::view::ViewKind;
     use solidcraft_engine::doc::ids::encode;
     let mut v = Vec::new();
     let drawing = app.session.drawing("drawing.inspect").ok();
@@ -1318,6 +1319,31 @@ fn drawing_items(app: &SolveApp) -> Vec<Item> {
             v.push(
                 tool(app, "drawing.view.section.planned", "Section View", drawing.can_section(*one).is_ok()).with(json!({"parent": encode(*one)})),
             );
+            // A section flips from its menu (and its cutting line's) as by a double-click on an
+            // arrow: one `drawing.view.edit` of its line (#32740).
+            if let Some(ViewKind::Section { line, .. }) = drawing.view(*one).map(|view| &view.kind)
+                && crate::drawing_workspace::kinds::grips(drawing, *one).is_some()
+            {
+                let flipped = line.flipped();
+                let params = flipped.as_ref().map_or(json!({}), |line| crate::drawing_workspace::section::line_edit(*one, line));
+                let mut item = cmd(app, "drawing.view.edit", tr!(app, "ui.drawing_panel.flip_direction")).with(params).on(flipped.is_ok());
+                item.icon = "pattern_flip".into();
+                v.push(item);
+            }
+            // A full section's straight cutting line lines up on the sheet (#33230), one undo step each.
+            if let Some(ViewKind::Section { line, .. }) = drawing.view(*one).map(|view| &view.kind)
+                && line.points().len() == 2
+            {
+                for (to, key, icon) in [
+                    ("horizontal", "ui.drawing_section.make_horizontal", "c_horizontal"),
+                    ("vertical", "ui.drawing_section.make_vertical", "c_vertical"),
+                    ("parent_centre", "ui.drawing_section.through_view_centre", "c_midpoint"),
+                ] {
+                    let mut item = cmd(app, "drawing.view.edit", app.tr_by_id(key)).with(json!({"view": encode(*one), "set": {"line_align": to}}));
+                    item.icon = icon.into();
+                    v.push(item);
+                }
+            }
             // A right-click on one of the view's model lines leaves that line's body out of it.
             if let Some((view, shown)) = app.menu.drawing_line.as_ref().filter(|(view, _)| view == one) {
                 v.push(

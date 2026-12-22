@@ -1,0 +1,56 @@
+{
+  "en": {
+    "ui.drawing_centre_line_tool.axis": "A hole's side: a center line along its axis.",
+    "ui.drawing_centre_line_tool.part_round": "Pick a whole hole or shaft from the side: this outline is only part of a round.",
+    "ui.drawing_panel.auto_centre_marks": "Automatic center marks"
+  },
+  "en-GB": {
+    "ui.drawing_centre_line_tool.axis": "A hole's side: a centre line along its axis.",
+    "ui.drawing_panel.auto_centre_marks": "Automatic centre marks"
+  },
+  "ar": {
+    "ui.drawing_centre_line_tool.axis": "جانب ثقب: خط مركز على امتداد محوره.",
+    "ui.drawing_centre_line_tool.part_round": "اختر ثقبًا أو عمودًا كاملًا من الجانب: هذا المخطط جزء من شكل دائري فقط.",
+    "ui.drawing_panel.auto_centre_marks": "علامات المركز التلقائية"
+  },
+  "de": {
+    "ui.drawing_centre_line_tool.axis": "Seite einer Bohrung: eine Mittellinie entlang ihrer Achse.",
+    "ui.drawing_centre_line_tool.part_round": "Wählen Sie eine ganze Bohrung oder Welle von der Seite: Diese Kontur ist nur ein Teil einer Rundung.",
+    "ui.drawing_panel.auto_centre_marks": "Automatische Mittelpunktmarken"
+  },
+  "es": {
+    "ui.drawing_centre_line_tool.axis": "Lado de un agujero: una línea central a lo largo de su eje.",
+    "ui.drawing_centre_line_tool.part_round": "Selecciona un agujero o eje completo de lado: este contorno es solo parte de una forma redonda.",
+    "ui.drawing_panel.auto_centre_marks": "Marcas de centro automáticas"
+  },
+  "fr": {
+    "ui.drawing_centre_line_tool.axis": "Côté d'un trou : une ligne d'axe le long de son axe.",
+    "ui.drawing_centre_line_tool.part_round": "Choisissez un trou ou un arbre entier vu de côté : ce contour n'est qu'une partie d'une forme ronde.",
+    "ui.drawing_panel.auto_centre_marks": "Repères de centre automatiques"
+  },
+  "he": {
+    "ui.drawing_centre_line_tool.axis": "צד של חור: קו מרכז לאורך הציר שלו.",
+    "ui.drawing_centre_line_tool.part_round": "בחרו חור או ציר שלם מהצד: קו המתאר הזה הוא רק חלק מצורה עגולה.",
+    "ui.drawing_panel.auto_centre_marks": "סימני מרכז אוטומטיים"
+  },
+  "ja": {
+    "ui.drawing_centre_line_tool.axis": "穴の側面: 軸に沿った中心線を引きます。",
+    "ui.drawing_centre_line_tool.part_round": "穴または軸全体を側面から選んでください。この輪郭は丸みの一部だけです。",
+    "ui.drawing_panel.auto_centre_marks": "自動中心マーク"
+  },
+  "ko": {
+    "ui.drawing_centre_line_tool.axis": "구멍의 측면: 축을 따라 중심선을 그립니다.",
+    "ui.drawing_centre_line_tool.part_round": "구멍이나 축 전체를 측면에서 선택하세요. 이 윤곽선은 둥근 형상의 일부일 뿐입니다.",
+    "ui.drawing_panel.auto_centre_marks": "자동 중심 표시"
+  },
+  "vi": {
+    "ui.drawing_centre_line_tool.axis": "Cạnh của lỗ: một đường tâm dọc theo trục của nó.",
+    "ui.drawing_centre_line_tool.part_round": "Hãy chọn cả lỗ hoặc trục nhìn từ bên cạnh: đường bao này chỉ là một phần của hình tròn.",
+    "ui.drawing_panel.auto_centre_marks": "Dấu tâm tự động"
+  },
+  "zh": {
+    "ui.drawing_centre_line_tool.axis": "孔的侧面：沿其轴线的中心线。",
+    "ui.drawing_centre_line_tool.part_round": "请从侧面选取完整的孔或轴：此轮廓只是圆形的一部分。",
+    "ui.drawing_panel.auto_centre_marks": "自动中心标记"
+  }
+}

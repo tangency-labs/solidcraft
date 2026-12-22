@@ -11,6 +11,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use serde_json::Value;
+use solidcraft_doc::drawing::RecordKind;
 use solidcraft_doc::drawing::table::Place;
 use solidcraft_doc::ids;
 use solidcraft_kernel::api::Vec2;
@@ -117,64 +118,78 @@ fn move_objects(s: &mut Session, p: &Value) -> Result<Value> {
     let staged = d.clone();
 
     let mut texts = Vec::new();
-    for &id in objects.iter().filter(|id| original.view(**id).is_none()) {
+    for &id in &objects {
         if moved.contains(&id) {
             continue;
         }
-        let went = if let Some(dimension) = original.dimension(id) {
-            match way(Some(dimension.view)) {
-                None => true,
-                Some(way) => match super::drawing_dimension::DimensionDrag::of(s, &staged, id, MOVE).and_then(|drag| drag.place(way)) {
-                    Ok(placed) => {
-                        texts.push((id, placed));
-                        true
-                    }
-                    Err(EngineError::BadParams { msg, .. }) => {
-                        stays(id, &msg);
-                        continue;
-                    }
-                    Err(other) => return Err(other),
-                },
+        // Each kind's record is in its own list, where `record_kind` found it.
+        let went = match original.record_kind(id) {
+            // Moved above, with what sits on it.
+            Some(RecordKind::View) => continue,
+            Some(RecordKind::Dimension) => {
+                let Some(dimension) = original.dimension(id) else { continue };
+                match way(Some(dimension.view)) {
+                    None => true,
+                    Some(way) => match super::drawing_dimension::DimensionDrag::of(s, &staged, id, MOVE).and_then(|drag| drag.place(way)) {
+                        Ok(placed) => {
+                            texts.push((id, placed));
+                            true
+                        }
+                        Err(EngineError::BadParams { msg, .. }) => {
+                            stays(id, &msg);
+                            continue;
+                        }
+                        Err(other) => return Err(other),
+                    },
+                }
             }
-        } else if let Some(note) = original.notes.by_id(id) {
-            // Part of its sheet's format, as drawing.note.edit refuses to move it (#34775).
-            if note.format {
-                stays(id, "it is part of its sheet's format: apply another template to change it");
-                continue;
+            Some(RecordKind::Note) => {
+                let Some(note) = original.notes.by_id(id) else { continue };
+                // Part of its sheet's format, as drawing.note.edit refuses to move it (#34775).
+                if note.format {
+                    stays(id, "it is part of its sheet's format: apply another template to change it");
+                    continue;
+                }
+                way(note.anchor.view()).is_none_or(|way| nudge(&mut d.notes, original.notes.index_of(id), |n| n.at = shifted(n.at, way)))
             }
-            way(note.anchor.view()).is_none_or(|way| nudge(&mut d.notes, original.notes.index_of(id), |n| n.at = shifted(n.at, way)))
-        } else if let Some(balloon) = original.balloons.by_id(id) {
-            way(Some(balloon.view)).is_none_or(|way| nudge(&mut d.balloons, original.balloons.index_of(id), |b| b.at = shifted(b.at, way)))
-        } else if let Some(frame) = original.feature_frame(id) {
-            way(Some(frame.view)).is_none_or(|way| nudge(&mut d.feature_frames, original.feature_frames.index_of(id), |f| f.at = shifted(f.at, way)))
-        } else if let Some(datum) = original.datum_feature(id) {
-            way(Some(datum.view)).is_none_or(|way| nudge(&mut d.datum_features, original.datum_features.index_of(id), |x| x.at = shifted(x.at, way)))
-        } else if let Some(placed) = original.placed_symbols.by_id(id) {
-            way(placed.anchor.view())
-                .is_none_or(|way| nudge(&mut d.placed_symbols, original.placed_symbols.index_of(id), |p| p.at = shifted(p.at, way)))
-        } else if original.tables.by_id(id).is_some() {
-            nudge(&mut d.tables, original.tables.index_of(id), |table| {
+            Some(RecordKind::Balloon) => original.balloons.by_id(id).is_some_and(|balloon| {
+                way(Some(balloon.view)).is_none_or(|way| nudge(&mut d.balloons, original.balloons.index_of(id), |b| b.at = shifted(b.at, way)))
+            }),
+            Some(RecordKind::FeatureFrame) => original.feature_frame(id).is_some_and(|frame| {
+                way(Some(frame.view))
+                    .is_none_or(|way| nudge(&mut d.feature_frames, original.feature_frames.index_of(id), |f| f.at = shifted(f.at, way)))
+            }),
+            Some(RecordKind::DatumFeature) => original.datum_feature(id).is_some_and(|datum| {
+                way(Some(datum.view))
+                    .is_none_or(|way| nudge(&mut d.datum_features, original.datum_features.index_of(id), |x| x.at = shifted(x.at, way)))
+            }),
+            Some(RecordKind::PlacedSymbol) => original.placed_symbols.by_id(id).is_some_and(|placed| {
+                way(placed.anchor.view())
+                    .is_none_or(|way| nudge(&mut d.placed_symbols, original.placed_symbols.index_of(id), |p| p.at = shifted(p.at, way)))
+            }),
+            Some(RecordKind::Table) => nudge(&mut d.tables, original.tables.index_of(id), |table| {
                 table.place = match table.place {
                     Place::At(at) => Place::At(shifted(at, by)),
                     Place::Anchor { corner, offset_mm } => Place::Anchor { corner, offset_mm: shifted(offset_mm, by) },
                 }
-            })
-        } else if original.sheet_images.by_id(id).is_some() {
-            nudge(&mut d.sheet_images, original.sheet_images.index_of(id), |image| {
+            }),
+            Some(RecordKind::SheetImage) => nudge(&mut d.sheet_images, original.sheet_images.index_of(id), |image| {
                 let [x0, y0, x1, y1] = image.rect_mm;
                 image.rect_mm = [x0 + by.x, y0 + by.y, x1 + by.x, y1 + by.y];
-            })
-        } else if original.revisions.tags().iter().any(|tag| tag.id == id) {
-            Arc::make_mut(&mut d.revisions).edit_tag(id, |tag| tag.at = shifted(tag.at, by)).map_err(|e| bad(MOVE, e.to_string()))?;
-            true
-        } else if original.centre_mark(id).is_some() || original.centre_line(id).is_some() || original.centre_circle(id).is_some() {
-            stays(id, "it sits on what it marks: it moves with its view");
-            continue;
-        } else if original.sketches.iter().any(|sketch| sketch.id == id) || original.fills.iter().any(|fill| fill.id == id) {
-            stays(id, "a sheet sketch or fill moves by editing its sketch");
-            continue;
-        } else {
-            return Err(bad(MOVE, format!("the drawing open has nothing {} on its sheets to move", ids::encode(id))));
+            }),
+            Some(RecordKind::RevisionTag) => {
+                Arc::make_mut(&mut d.revisions).edit_tag(id, |tag| tag.at = shifted(tag.at, by)).map_err(|e| bad(MOVE, e.to_string()))?;
+                true
+            }
+            Some(RecordKind::CentreMark | RecordKind::CentreLine | RecordKind::CentreCircle) => {
+                stays(id, "it sits on what it marks: it moves with its view");
+                continue;
+            }
+            Some(RecordKind::Sketch | RecordKind::Fill) => {
+                stays(id, "a sheet sketch or fill moves by editing its sketch");
+                continue;
+            }
+            None => return Err(bad(MOVE, format!("the drawing open has nothing {} on its sheets to move", ids::encode(id)))),
         };
         if went {
             moved.push(id);

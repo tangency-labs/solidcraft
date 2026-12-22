@@ -111,6 +111,8 @@ nix = { workspace = true }
 winreg = { workspace = true }
 
 [dev-dependencies]
+# Property tests of the sheet grips' pure maths (#32741), as kernel-solidcore's booleans have.
+proptest = { version = "1", default-features = false, features = ["std"] }
 # Every command family installed when a test binary loads (engine-app's `test-support`), so no
 # test has to call solidcraft_engine_app::install() itself.
 solidcraft-engine-app = { workspace = true, features = ["test-support"] }

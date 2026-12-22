@@ -1257,6 +1257,43 @@ fn a_sections_label_reads_its_letter_twice_about_a_dash() {
     d.validate().unwrap();
 }
 
+/// A section's label saves its cutting line only when it is hidden (#32740). A drawing saved before
+/// then marks its sections whose label shows and whose letter is hidden, which drew no line, and no
+/// other view; the marks are saved and read back. A build that doesn't know the key sets the marked
+/// section aside, opens the rest and keeps the section through a save.
+#[test]
+fn an_older_drawings_sections_with_a_hidden_letter_keep_their_cutting_line_hidden() {
+    let (mut d, mut id_source, [front, _, top]) = three();
+    let cuts: Vec<u64> = (0..3)
+        .map(|k| add(&mut d, &mut id_source, section(front), ViewPlace::At([100.0 + 50.0 * f64::from(k), 60.0]), ViewOverrides::default()))
+        .collect();
+    for id in cuts.iter().copied().chain([top]) {
+        d.give_letter(id).unwrap();
+        view_mut(&mut d, id).label.as_mut().unwrap().show_letter = id == cuts[0];
+    }
+    view_mut(&mut d, cuts[2]).label.as_mut().unwrap().shown = false;
+    let saved = d.to_json().unwrap();
+    assert!(!saved.contains("show_cutting_line"), "a line that shows saves nothing: {saved}");
+
+    let mut older: Value = serde_json::from_str(&saved).unwrap();
+    let before: Vec<String> = DRAWING.pending_names().into_iter().filter(|name| name != "section-cutting-line-shown").collect();
+    older["format_pending"] = json!(before);
+    let opened = Drawing::from_json(&older.to_string()).unwrap();
+    let line = |id: u64| opened.view(id).unwrap().label.as_ref().unwrap().show_cutting_line;
+    assert_eq!([line(cuts[0]), line(cuts[1]), line(cuts[2]), line(top)], [true, false, true, true]);
+    let saved = opened.to_json().unwrap();
+    assert_eq!(Drawing::from_json(&saved).unwrap(), opened, "saved and read back");
+
+    // As the last release reads the marked section: with a key it doesn't know, in a newer format.
+    let mut newer: Value = serde_json::from_str(&saved.replace("show_cutting_line", "a_later_key")).unwrap();
+    newer["format"] = json!(DRAWING.format_string(DRAWING.current() + 1));
+    let rest = Drawing::from_json(&newer.to_string()).unwrap();
+    assert!(rest.view(cuts[1]).is_none(), "the marked section is set aside");
+    assert!([front, top, cuts[0], cuts[2]].iter().all(|&id| rest.view(id).is_some()), "the rest opens");
+    let kept: Value = serde_json::from_str(&rest.to_json().unwrap()).unwrap();
+    assert_eq!(kept["views"], newer["views"], "and the section is kept through a save");
+}
+
 /// A section view keeps its rules on reading: placed at a point, a line that keeps the cutting line's
 /// rules, a parent the drawing has, no unknown field.
 #[test]
@@ -1907,6 +1944,68 @@ fn a_detail_boundary_switches_shape_keeping_its_centre_and_size() {
     assert_eq!(square.switched(), circle);
     let wide = DetailBoundary::Rectangle { min: [0.0, 0.0], max: [10.0, 4.0] };
     assert_eq!(wide.switched(), DetailBoundary::Circle { centre: [5.0, 2.0], radius: 5.0 });
+}
+
+/// A section flipped to look the other way keeps its details round the same model point (#32740),
+/// whichever way its line runs, and so do the details of a view projected from it across a level or
+/// upright line (across a slanted one that view looks another way); a second flip gives back the
+/// regions. A line only moved, or turned another way, leaves them on its plane.
+#[test]
+fn a_flipped_section_keeps_its_details_round_the_same_model_point() {
+    let regions = [DetailBoundary::Circle { centre: [12.0, 4.0], radius: 3.0 }, DetailBoundary::Rectangle { min: [5.0, -2.0], max: [15.0, 8.0] }];
+    let middle = |region: DetailBoundary| match region {
+        DetailBoundary::Circle { centre, .. } => Vec2::from(centre),
+        DetailBoundary::Rectangle { min, max } => (Vec2::from(min) + Vec2::from(max)) * 0.5,
+    };
+    let size = |region: DetailBoundary| match region {
+        DetailBoundary::Circle { radius, .. } => Vec2::new(radius, radius) * 2.0,
+        DetailBoundary::Rectangle { min, max } => Vec2::from(max) - Vec2::from(min),
+    };
+    let line = |a: [f64; 2], b: [f64; 2]| CuttingLine::new(SectionKind::Full, vec![a.into(), b.into()], ArrowSide::Right).unwrap();
+    for (a, b) in [([-30.0, 5.0], [30.0, 5.0]), ([7.0, -30.0], [7.0, 30.0]), ([-30.0, -10.0], [30.0, 25.0])] {
+        let (mut d, mut id_source, front) = front();
+        let kind = ViewKind::Section { parent: front, line: line(a, b) };
+        let cut = add(&mut d, &mut id_source, kind, ViewPlace::At([320.0, 60.0]), ViewOverrides::default());
+        let side = add(&mut d, &mut id_source, projected(cut, ProjectedSide::Above), ViewPlace::At([320.0, 160.0]), ViewOverrides::default());
+        let mut details = Vec::new();
+        let slanted = a[0] != b[0] && a[1] != b[1];
+        for parent in [cut, side].into_iter().take(if slanted { 1 } else { 2 }) {
+            for boundary in regions {
+                let kind = ViewKind::Detail { parent, boundary, border: false };
+                details.push((parent, add(&mut d, &mut id_source, kind, ViewPlace::At([60.0, 60.0]), scaled("2:1"))));
+            }
+        }
+        let cut_along = |d: &mut Drawing, to: CuttingLine| {
+            d.keeping_details(cut, |d| -> Result<()> {
+                let ViewKind::Section { line, .. } = &mut view_mut(d, cut).kind else { panic!("a section") };
+                *line = to;
+                Ok(())
+            })
+            .unwrap();
+        };
+        let region = |d: &Drawing, id: u64| match d.view(id).unwrap().kind {
+            ViewKind::Detail { boundary, .. } => boundary,
+            _ => panic!("a detail"),
+        };
+        let shown = |d: &Drawing| -> Vec<(Vec3, Vec2)> {
+            let point = |parent: u64, id: u64| d.resolve_view(parent).unwrap().basis.to_world(middle(region(d, id)));
+            details.iter().map(|(parent, id)| (point(*parent, *id), size(region(d, *id)))).collect()
+        };
+        let same = |a: &[(Vec3, Vec2)], b: &[(Vec3, Vec2)]| a.iter().zip(b).all(|(a, b)| (a.0 - b.0).len() < 1e-9 && (a.1 - b.1).len() < 1e-9);
+        let regions_of = |d: &Drawing| details.iter().map(|(_, id)| region(d, *id)).collect::<Vec<_>>();
+        let (first, saved) = (shown(&d), regions_of(&d));
+        cut_along(&mut d, line(a, b).flipped().unwrap());
+        assert!(same(&shown(&d), &first), "{a:?} to {b:?}: round the same model points: {:?}", shown(&d));
+        assert_ne!(regions_of(&d), saved, "{a:?} to {b:?}: on the other side of their planes");
+        cut_along(&mut d, line(a, b));
+        assert!(same(&shown(&d), &first), "{a:?} to {b:?}: flipped back");
+        let turned = line([-30.0, 0.0], [0.0, 30.0]);
+        for to in [line([a[0] + 1.0, a[1] + 2.0], [b[0] + 1.0, b[1] + 2.0]), turned] {
+            let before = regions_of(&d);
+            cut_along(&mut d, to);
+            assert_eq!(regions_of(&d), before, "{a:?} to {b:?}: a line moved or turned leaves its details' regions");
+        }
+    }
 }
 
 fn parallel_breaks() -> ViewBreaks {

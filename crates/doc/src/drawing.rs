@@ -519,9 +519,10 @@ pub struct OnSheet {
 }
 
 impl OnSheet {
-    /// Every kind's ids. The struct is taken apart field by field, so a new kind does not compile until
-    /// it is listed here, and [`OnSheet::is_empty`] and [`OnSheet::contains`] count it.
-    fn kinds(&self) -> [&[u64]; 15] {
+    /// Every kind's ids, each with the kind of record they are. The struct is taken apart field by field,
+    /// so a new kind does not compile until it is listed here, and [`OnSheet::is_empty`],
+    /// [`OnSheet::contains`] and every reader of the kinds (the Browser's rows) count it.
+    pub fn by_kind(&self) -> [(RecordKind, &[u64]); 15] {
         let OnSheet {
             views,
             dimensions,
@@ -540,32 +541,78 @@ impl OnSheet {
             datum_features,
         } = self;
         [
-            views,
-            dimensions,
-            balloons,
-            images,
-            tags,
-            tables,
-            notes,
-            centre_marks,
-            centre_lines,
-            centre_circles,
-            sketches,
-            fills,
-            placed_symbols,
-            feature_frames,
-            datum_features,
+            (RecordKind::View, views.as_slice()),
+            (RecordKind::Dimension, dimensions.as_slice()),
+            (RecordKind::Balloon, balloons.as_slice()),
+            (RecordKind::SheetImage, images.as_slice()),
+            (RecordKind::RevisionTag, tags.as_slice()),
+            (RecordKind::Table, tables.as_slice()),
+            (RecordKind::Note, notes.as_slice()),
+            (RecordKind::CentreMark, centre_marks.as_slice()),
+            (RecordKind::CentreLine, centre_lines.as_slice()),
+            (RecordKind::CentreCircle, centre_circles.as_slice()),
+            (RecordKind::Sketch, sketches.as_slice()),
+            (RecordKind::Fill, fills.as_slice()),
+            (RecordKind::PlacedSymbol, placed_symbols.as_slice()),
+            (RecordKind::FeatureFrame, feature_frames.as_slice()),
+            (RecordKind::DatumFeature, datum_features.as_slice()),
         ]
     }
 
     /// Nothing is on the sheet.
     pub fn is_empty(&self) -> bool {
-        self.kinds().iter().all(|ids| ids.is_empty())
+        self.by_kind().iter().all(|(_, ids)| ids.is_empty())
     }
 
     /// Whether `object` is on the sheet, of any kind.
     pub fn contains(&self, object: u64) -> bool {
-        self.kinds().iter().any(|ids| ids.contains(&object))
+        self.by_kind().iter().any(|(_, ids)| ids.contains(&object))
+    }
+}
+
+/// What a drawing id names among the records a sheet shows ([`Drawing::record_kind`]): one kind for
+/// each list of them. Each layer says what a user can do with each kind in an exhaustive `match`, so a
+/// new kind does not compile until every layer has said it: here whether a click selects it, the
+/// engine how it moves and is deleted, the UI how it is edited and dragged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RecordKind {
+    View,
+    Dimension,
+    Balloon,
+    Note,
+    CentreMark,
+    CentreLine,
+    CentreCircle,
+    PlacedSymbol,
+    SheetImage,
+    RevisionTag,
+    FeatureFrame,
+    DatumFeature,
+    Table,
+    Sketch,
+    Fill,
+}
+
+impl RecordKind {
+    /// Whether a click on a sheet selects it, so a selection holds it ([`Drawing::has_object`]): every
+    /// kind but a sheet sketch and its fills, which are changed by editing the sketch.
+    pub fn selectable(self) -> bool {
+        match self {
+            RecordKind::View
+            | RecordKind::Dimension
+            | RecordKind::Balloon
+            | RecordKind::Note
+            | RecordKind::CentreMark
+            | RecordKind::CentreLine
+            | RecordKind::CentreCircle
+            | RecordKind::PlacedSymbol
+            | RecordKind::SheetImage
+            | RecordKind::RevisionTag
+            | RecordKind::FeatureFrame
+            | RecordKind::DatumFeature
+            | RecordKind::Table => true,
+            RecordKind::Sketch | RecordKind::Fill => false,
+        }
     }
 }
 
@@ -943,21 +990,30 @@ impl Drawing {
         [dimension.first_end, dimension.second_end].map(|own| own.unwrap_or(sheets))
     }
 
-    /// Whether `id` names an object a sheet shows.
+    /// Whether `id` names an object a sheet shows that a click selects ([`RecordKind::selectable`]).
     pub fn has_object(&self, id: u64) -> bool {
-        self.view(id).is_some()
-            || self.dimension(id).is_some()
-            || self.balloons.by_id(id).is_some()
-            || self.centre_mark(id).is_some()
-            || self.centre_line(id).is_some()
-            || self.centre_circle(id).is_some()
-            || self.notes.by_id(id).is_some()
-            || self.placed_symbols.by_id(id).is_some()
-            || self.sheet_images.by_id(id).is_some()
-            || self.revision_tag(id).is_some()
-            || self.feature_frames.by_id(id).is_some()
-            || self.datum_features.by_id(id).is_some()
-            || self.tables.by_id(id).is_some()
+        self.record_kind(id).is_some_and(RecordKind::selectable)
+    }
+
+    /// The kind of record a sheet shows that `id` names, by the list it is in; none for any other id
+    /// (the drawing's, a sheet's, a source's, an image file's, a symbol's, a pattern's, a revision's).
+    pub fn record_kind(&self, id: u64) -> Option<RecordKind> {
+        self.view(id)
+            .map(|_| RecordKind::View)
+            .or_else(|| self.dimension(id).map(|_| RecordKind::Dimension))
+            .or_else(|| self.balloons.by_id(id).map(|_| RecordKind::Balloon))
+            .or_else(|| self.centre_mark(id).map(|_| RecordKind::CentreMark))
+            .or_else(|| self.centre_line(id).map(|_| RecordKind::CentreLine))
+            .or_else(|| self.centre_circle(id).map(|_| RecordKind::CentreCircle))
+            .or_else(|| self.notes.by_id(id).map(|_| RecordKind::Note))
+            .or_else(|| self.placed_symbols.by_id(id).map(|_| RecordKind::PlacedSymbol))
+            .or_else(|| self.sheet_images.by_id(id).map(|_| RecordKind::SheetImage))
+            .or_else(|| self.revision_tag(id).map(|_| RecordKind::RevisionTag))
+            .or_else(|| self.feature_frames.by_id(id).map(|_| RecordKind::FeatureFrame))
+            .or_else(|| self.datum_features.by_id(id).map(|_| RecordKind::DatumFeature))
+            .or_else(|| self.tables.by_id(id).map(|_| RecordKind::Table))
+            .or_else(|| self.sheet_sketch(id).map(|_| RecordKind::Sketch))
+            .or_else(|| self.fills.iter().any(|fill| fill.id == id).then_some(RecordKind::Fill))
     }
 
     /// Revision tag `id`. The drawing's record keeps its tags in the order they were added.

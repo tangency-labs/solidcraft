@@ -88,6 +88,19 @@ pub fn radial_through(centre: Vec2, at: Vec2, half: f64) -> Option<([Vec2; 2], f
     Some(([at - reach, at + reach], unit.angle()))
 }
 
+/// The two sides along `way` of the circle round `centre` through `rim`: the centre a radius back
+/// and a radius on along it, the ends a diameter shown as a linear dimension measures between.
+/// `None` for a `way` of no length, a rim on the centre, or a value that isn't finite.
+#[must_use]
+pub fn sides_along(centre: Vec2, rim: Vec2, way: Vec2) -> Option<[Vec2; 2]> {
+    let radius = centre.dist(rim);
+    if !(centre.is_finite() && radius.is_finite() && radius > 0.0) {
+        return None;
+    }
+    let reach = way.normalized()? * radius;
+    Some([centre - reach, centre + reach])
+}
+
 /// How far a pointer that went `by` takes the end of the straight stroke from `from` out through
 /// `end`, along the stroke's own way: a move across the stroke takes it nowhere, one back towards
 /// `from` is negative. With [`moved_along`], a centre mark's arm or a centre line's end dragged on
@@ -110,6 +123,49 @@ pub fn moved_along(from: Vec2, end: Vec2, by: f64) -> Option<Vec2> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A circle's sides along x, along y and along a slant, each a radius from the centre; no sides
+    /// for a way of no length, a rim on the centre, or a value that isn't finite.
+    #[test]
+    fn a_circles_sides_lie_a_radius_either_way_along_the_way() {
+        let centre = Vec2::new(10.0, 20.0);
+        let rim = Vec2::new(10.0, 23.0);
+        assert_eq!(
+            sides_along(centre, rim, Vec2::new(5.0, 0.0)),
+            Some([Vec2::new(7.0, 20.0), Vec2::new(13.0, 20.0)])
+        );
+        assert_eq!(
+            sides_along(centre, rim, Vec2::new(0.0, -1.0)),
+            Some([Vec2::new(10.0, 23.0), Vec2::new(10.0, 17.0)])
+        );
+        let [a, b] = sides_along(centre, Vec2::new(15.0, 20.0), Vec2::new(3.0, 4.0)).unwrap();
+        assert!(
+            a.dist(Vec2::new(7.0, 16.0)) < TOL && b.dist(Vec2::new(13.0, 24.0)) < TOL,
+            "{a:?} {b:?}"
+        );
+        assert_eq!(
+            sides_along(centre, rim, Vec2::ZERO),
+            None,
+            "a way of no length"
+        );
+        assert_eq!(
+            sides_along(centre, centre, Vec2::new(1.0, 0.0)),
+            None,
+            "a rim on the centre"
+        );
+        for bad in [f64::NAN, f64::INFINITY] {
+            assert_eq!(
+                sides_along(centre, Vec2::new(bad, 0.0), Vec2::new(1.0, 0.0)),
+                None,
+                "rim {bad}"
+            );
+            assert_eq!(
+                sides_along(Vec2::new(bad, 0.0), rim, Vec2::new(1.0, 0.0)),
+                None,
+                "centre {bad}"
+            );
+        }
+    }
 
     const TOL: f64 = 1e-6;
 
@@ -302,5 +358,56 @@ mod tests {
             assert_eq!(moved_along(from, end, bad), None);
             assert_eq!(moved_along(from, Vec2::new(0.0, bad), 1.0), None);
         }
+    }
+
+    /// Fuzz (#32741): for circles from tiny to huge anywhere, and any way, both sides lie a radius
+    /// from the centre on a line along the way, either side of it; no sides only for a way of no
+    /// length or a rim on the centre, and none for a value that isn't a number.
+    #[test]
+    fn a_circles_sides_lie_a_radius_either_way_for_any_circle_and_way() {
+        let mut rng = crate::test_rng::Rng::new(0x3274_1002);
+        for case in 0..4000 {
+            let centre = rng.point(1e4);
+            let size = rng.wide();
+            let rim = centre + rng.point(size);
+            let wide = rng.wide();
+            let way = rng.point(wide);
+            let radius = centre.dist(rim);
+            match sides_along(centre, rim, way) {
+                Some([back, on]) => {
+                    let tol = 1e-9 * (1.0 + centre.len() + radius);
+                    assert!(
+                        (back.dist(centre) - radius).abs() <= tol,
+                        "case {case}: back side"
+                    );
+                    assert!(
+                        (on.dist(centre) - radius).abs() <= tol,
+                        "case {case}: on side"
+                    );
+                    let unit = way.normalized().unwrap();
+                    assert!(
+                        (on - back).dot(unit) > 0.0,
+                        "case {case}: sides along the way"
+                    );
+                    assert!(
+                        (on - back).cross(unit).abs() <= tol,
+                        "case {case}: sides off the way"
+                    );
+                }
+                None => assert!(
+                    radius == 0.0 || way.normalized().is_none(),
+                    "case {case}: no sides"
+                ),
+            }
+        }
+        let nan = Vec2::new(f64::NAN, 0.0);
+        let one = Vec2::new(1.0, 0.0);
+        assert_eq!(sides_along(nan, one, one), None);
+        assert_eq!(sides_along(Vec2::ZERO, nan, one), None);
+        assert_eq!(sides_along(Vec2::ZERO, one, nan), None);
+        assert_eq!(
+            sides_along(Vec2::ZERO, Vec2::new(f64::INFINITY, 0.0), one),
+            None
+        );
     }
 }

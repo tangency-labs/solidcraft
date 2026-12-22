@@ -707,6 +707,8 @@ pub fn tr_engine_error(error: &str) -> String {
             "This geometry comes after the sketch in the timeline. Choose earlier geometry or use a later sketch.",
             "sketch.error.geometry_later_in_timeline",
         ),
+        ("a half section's cutting line turns away from its arrows", "diagnostic.cutting_line_half_turn"),
+        ("an offset section's legs all run the same way as its first", "diagnostic.cutting_line_legs"),
     ] {
         if text == english {
             return tr_by_id(id).to_string();

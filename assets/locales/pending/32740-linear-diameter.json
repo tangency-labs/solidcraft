@@ -1,0 +1,62 @@
+{
+  "en": {
+    "ui.drawing_panel.shown_as": "Shown as",
+    "ui.drawing_panel.shown_as_horizontal": "Horizontal",
+    "ui.drawing_panel.shown_as_leader": "Leader",
+    "ui.drawing_panel.shown_as_vertical": "Vertical"
+  },
+  "ar": {
+    "ui.drawing_panel.shown_as": "يُعرض بشكل",
+    "ui.drawing_panel.shown_as_horizontal": "أفقي",
+    "ui.drawing_panel.shown_as_leader": "خط إشارة",
+    "ui.drawing_panel.shown_as_vertical": "رأسي"
+  },
+  "de": {
+    "ui.drawing_panel.shown_as": "Darstellung",
+    "ui.drawing_panel.shown_as_horizontal": "Horizontal",
+    "ui.drawing_panel.shown_as_leader": "Hinweislinie",
+    "ui.drawing_panel.shown_as_vertical": "Vertikal"
+  },
+  "es": {
+    "ui.drawing_panel.shown_as": "Mostrar como",
+    "ui.drawing_panel.shown_as_horizontal": "Horizontal",
+    "ui.drawing_panel.shown_as_leader": "Directriz",
+    "ui.drawing_panel.shown_as_vertical": "Vertical"
+  },
+  "fr": {
+    "ui.drawing_panel.shown_as": "Affichage",
+    "ui.drawing_panel.shown_as_horizontal": "Horizontal",
+    "ui.drawing_panel.shown_as_leader": "Ligne de rappel",
+    "ui.drawing_panel.shown_as_vertical": "Vertical"
+  },
+  "he": {
+    "ui.drawing_panel.shown_as": "הצגה כ",
+    "ui.drawing_panel.shown_as_horizontal": "אופקי",
+    "ui.drawing_panel.shown_as_leader": "קו הפניה",
+    "ui.drawing_panel.shown_as_vertical": "אנכי"
+  },
+  "ja": {
+    "ui.drawing_panel.shown_as": "表示方法",
+    "ui.drawing_panel.shown_as_horizontal": "水平",
+    "ui.drawing_panel.shown_as_leader": "引出線",
+    "ui.drawing_panel.shown_as_vertical": "垂直"
+  },
+  "ko": {
+    "ui.drawing_panel.shown_as": "표시 방식",
+    "ui.drawing_panel.shown_as_horizontal": "수평",
+    "ui.drawing_panel.shown_as_leader": "지시선",
+    "ui.drawing_panel.shown_as_vertical": "수직"
+  },
+  "vi": {
+    "ui.drawing_panel.shown_as": "Hiển thị dạng",
+    "ui.drawing_panel.shown_as_horizontal": "Ngang",
+    "ui.drawing_panel.shown_as_leader": "Đường dẫn",
+    "ui.drawing_panel.shown_as_vertical": "Dọc"
+  },
+  "zh": {
+    "ui.drawing_panel.shown_as": "显示为",
+    "ui.drawing_panel.shown_as_horizontal": "水平",
+    "ui.drawing_panel.shown_as_leader": "引线",
+    "ui.drawing_panel.shown_as_vertical": "竖直"
+  }
+}

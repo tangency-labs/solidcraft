@@ -123,6 +123,7 @@ pub(crate) fn plate() -> Drawing {
             last_good: None,
             from_model: None,
             text_height: None,
+            text_direction: None,
             length_format: None,
             first_end: None,
             second_end: None,
@@ -746,6 +747,78 @@ fn a_sheet_goes_with_everything_on_it() {
     moved.validate().unwrap();
     moved.remove_sheet(assembly);
     assert!(moved.validate().unwrap_err().to_string().contains("parent"), "{:?}", moved.validate());
+}
+
+/// A click selects every kind of record a sheet shows but a sheet sketch and a fill (#32740). A record is
+/// named by the kind of its list, an id no such record has is none, and `has_object` is the two together.
+/// The engine's tests make one record of every kind.
+#[test]
+fn each_record_list_names_its_own_kind() {
+    let selects = |kind: RecordKind| match kind {
+        RecordKind::View
+        | RecordKind::Dimension
+        | RecordKind::Balloon
+        | RecordKind::Note
+        | RecordKind::CentreMark
+        | RecordKind::CentreLine
+        | RecordKind::CentreCircle
+        | RecordKind::PlacedSymbol
+        | RecordKind::SheetImage
+        | RecordKind::RevisionTag
+        | RecordKind::FeatureFrame
+        | RecordKind::DatumFeature
+        | RecordKind::Table => true,
+        RecordKind::Sketch | RecordKind::Fill => false,
+    };
+    let every = [
+        RecordKind::View,
+        RecordKind::Dimension,
+        RecordKind::Balloon,
+        RecordKind::Note,
+        RecordKind::CentreMark,
+        RecordKind::CentreLine,
+        RecordKind::CentreCircle,
+        RecordKind::PlacedSymbol,
+        RecordKind::SheetImage,
+        RecordKind::RevisionTag,
+        RecordKind::FeatureFrame,
+        RecordKind::DatumFeature,
+        RecordKind::Table,
+        RecordKind::Sketch,
+        RecordKind::Fill,
+    ];
+    for kind in every {
+        assert_eq!(kind.selectable(), selects(kind), "{kind:?}");
+    }
+    let d = plate();
+    let balloon = d.balloons.iter().next().unwrap().id;
+    let named = [
+        (d.views[0].id, Some(RecordKind::View)),
+        (d.dimensions[0].id, Some(RecordKind::Dimension)),
+        (balloon, Some(RecordKind::Balloon)),
+        (d.id, None),
+        (d.sheets[0].id, None),
+        (d.sources[0].id, None),
+        (0, None),
+    ];
+    for (id, kind) in named {
+        assert_eq!(d.record_kind(id), kind, "{}", ids::encode(id));
+        assert_eq!(d.has_object(id), kind.is_some(), "{}", ids::encode(id));
+    }
+}
+
+/// What is on a sheet is listed by kind, each list under the kind of record it holds (#32740): the
+/// Browser reads its rows from these.
+#[test]
+fn what_is_on_a_sheet_is_listed_by_kind() {
+    let d = plate();
+    let on = d.on_sheet(d.sheets[0].id);
+    for (kind, ids) in on.by_kind() {
+        assert!(ids.iter().all(|id| d.record_kind(*id) == Some(kind)), "{kind:?}: {ids:?}");
+    }
+    let count = |kind: RecordKind| on.by_kind().iter().find(|(of, _)| *of == kind).map_or(0, |(_, ids)| ids.len());
+    assert_eq!([count(RecordKind::View), count(RecordKind::Dimension), count(RecordKind::Balloon)], [3, 3, 1]);
+    assert_eq!(on.by_kind().iter().map(|(_, ids)| ids.len()).sum::<usize>(), 7, "nothing else: {on:?}");
 }
 
 /// A list edited by number keeps its other items in order, and refuses a number past its end, one
