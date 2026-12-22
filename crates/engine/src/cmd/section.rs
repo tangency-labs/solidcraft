@@ -448,6 +448,12 @@ const SECTION_JOIN: f64 = 1e-6;
 /// each body, on the exact faces. Reads only: the section on show stays as it is.
 fn measure(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.section.measure";
+    // A length that can't be read is refused: read as left out, it would measure another plane.
+    for key in ["offset", "at"] {
+        if p.get(key).is_some_and(|v| !v.is_null()) && expr(p, key).is_none() {
+            return Err(bad(cmd, format!("`{key}` must be a length or an expression")));
+        }
+    }
     let (origin, normal, _) = moved_plane(s, p, cmd)?;
     let cut = Plane::from_normal(origin, normal)
         .filter(|c| c.origin.is_finite() && c.x.is_finite() && c.y.is_finite())

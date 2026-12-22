@@ -5316,6 +5316,8 @@ fn a_section_is_measured_from_the_exact_faces_and_shows_nothing() {
         json!({}),
         json!({"plane": "XY", "bodies": ["Nobody"]}),
         json!({"plane": "XY", "at": 1, "offset": 1}),
+        json!({"plane": "XY", "at": [5]}),
+        json!({"plane": "XY", "offset": f64::MAX}),
         json!({"plane": {"normal": [0, 0, 0]}}),
         json!({"plane": {"origin": [0, 0, 0], "normal": [0, 0, 1]}, "at": 1}),
     ] {
