@@ -1,0 +1,1 @@
+offset: a curve ending beside a sphere's pole, past the intersection tolerance, keeps its own longitude there, and a face whose edges meet at a pole and a hair beside it is saved the right way round, so a box cut whose edge passes 0.00002 mm beside a 10 m sphere's axis builds (#29854)

@@ -3584,3 +3584,104 @@ fn a_bore_recut_coaxially_at_its_own_radius_keeps_the_block() {
         "volume {got} vs {want}"
     );
 }
+
+/// #29854: a box taken out of a sphere, with its near face `h` short of the sphere's axis, so
+/// that face's circle passes `h` beside both poles, where the box's other near face ends its
+/// meridian. A point that near a pole was read as the pole and took the longitude of the
+/// circle's tangent, 1.4 `h` away: the trim left the circle (Tests #11 and #7), or turned back
+/// on itself. The volume is that of the three quarters less half the slab of thickness `h`.
+#[test]
+fn a_box_cut_beside_a_spheres_poles_keeps_three_quarters_of_it() {
+    let cases = [
+        (10.0, 3e-5),
+        (100.0, 3e-5),
+        (100.0, 1e-4),
+        (1000.0, 1e-4),
+        // the issue's own, and rows that built before
+        (10_000.0, 2e-5),
+        (10_000.0, 1e-3),
+        (100.0, 1e-5),
+        (100.0, 0.2),
+    ];
+    for (r, h) in cases {
+        let (l, w) = (2.0 * r, 2.0 * r + h);
+        let boxes = [
+            ("as the issue", Point3::new(0.0, -h, -l), l, w),
+            ("mirrored", Point3::new(-l, -h, -l), l, w),
+            ("turned a quarter", Point3::new(-h, 0.0, -l), w, l),
+        ];
+        // (at 1e-5 only the issue's side is sound, before and after)
+        for (side, corner, x, y) in boxes.into_iter().take(if h > 1e-5 { 3 } else { 1 }) {
+            let case = format!("R {r}, h {h}, {side}");
+            let mut k = Kernel::default();
+            let sphere = api::create_sphere(&mut k, Point3::ZERO, r).unwrap();
+            let tool = api::create_box(&mut k, corner, x, y, 2.0 * l).unwrap();
+            let mut left =
+                boolean_difference(&mut k, sphere, tool).unwrap_or_else(|e| panic!("{case}: {e}"));
+            let check = check_brep(&mut k, &mut left, CheckLevel::Level2).unwrap();
+            assert!(check.is_valid(), "{case}: {check:?}");
+            let want = PI * r * r * r - PI / 2.0 * (r * r * h - h * h * h / 3.0);
+            let got = volume_of(&k, &mut left);
+            assert!((got / want - 1.0).abs() < 1e-10, "{case}: {got} vs {want}");
+        }
+    }
+}
+
+/// #29854, on a surface of revolution that closes at a point: the box cut of
+/// [`a_box_cut_beside_a_spheres_poles_keeps_three_quarters_of_it`] from an ellipsoid half as high
+/// as it is wide (its volume is the sphere's times that half).
+#[test]
+fn a_box_cut_beside_an_ellipsoids_tips_keeps_three_quarters_of_it() {
+    for r in [10.0, 100.0] {
+        for h in [3e-5, 1e-4, 0.2] {
+            let mut k = Kernel::default();
+            let whole = half_ellipsoid(&mut k, r, r / 2.0);
+            let corner = Point3::new(-2.0 * r, -h, -r);
+            let (l, w) = (2.0 * r, 2.0 * r + h);
+            let tool = api::create_box(&mut k, corner, l, w, 2.0 * r).unwrap();
+            let mut left = boolean_difference(&mut k, whole, tool)
+                .unwrap_or_else(|e| panic!("R {r}, h {h}: {e}"));
+            let check = check_brep(&mut k, &mut left, CheckLevel::Level2).unwrap();
+            assert!(check.is_valid(), "R {r}, h {h}: {check:?}");
+            let want = (PI * r * r * r - PI / 2.0 * (r * r * h - h * h * h / 3.0)) / 2.0;
+            let got = volume_of(&k, &mut left);
+            assert!(
+                (got / want - 1.0).abs() < 1e-10,
+                "R {r}, h {h}: {got} vs {want}"
+            );
+        }
+    }
+}
+
+/// The ellipsoid of revolution about Z with semi-axes `a` and `c`: the sweep of half an ellipse.
+fn half_ellipsoid(k: &mut Kernel, a: f64, c: f64) -> Brep {
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let p = |x: f64, z: f64| Point3::new(x, 0.0, z);
+    let control = [p(0.0, -c), p(a, -c), p(a, 0.0), p(a, c), p(0.0, c)];
+    let arc = Curve::from(
+        BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 2,
+            control_points: &control,
+            form: BSplineCurveForm::default(),
+            knot_multiplicities: &[3, 2, 3],
+            knots: &[0.0, 1.0, 2.0],
+            knot_type: KnotType::default(),
+            weights: Some(&[1.0, w, 1.0, w, 1.0]),
+            trim: None,
+        })
+        .unwrap(),
+    );
+    let axis = Curve::from(
+        solidcore::primitive::api_curves::create_line_segment(p(0.0, c), p(0.0, -c)).unwrap(),
+    );
+    create_rotational_sweep(
+        k,
+        &[Some(&arc), Some(&axis)],
+        Point3::ZERO,
+        Vec3::Z,
+        360.0,
+        true,
+    )
+    .unwrap()
+}

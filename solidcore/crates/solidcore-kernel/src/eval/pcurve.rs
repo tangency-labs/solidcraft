@@ -1826,10 +1826,18 @@ impl On {
             };
             // Start after a pole junction if there is one: from there continuity fixes the
             // offsets up to the next pole.
-            let at_pole: Vec<bool> = ends
-                .iter()
-                .map(|(s, _)| Ok(self.pole(*s, tol)?.get(d).copied().unwrap_or(false)))
-                .collect::<Result<_>>()?;
+            // A junction is at a pole where either of the two ends that meet there is: the
+            // parameter of that end is free, whatever the other's is (#29854: an edge ending on
+            // a sphere's pole, the next one starting 2e-5 beside it, half a turn round).
+            let pole = |uv: [f64; 2]| -> Result<bool> {
+                Ok(self.pole(uv, tol)?.get(d).copied().unwrap_or(false))
+            };
+            let starts: Vec<bool> = ends.iter().map(|&(s, _)| pole(s)).collect::<Result<_>>()?;
+            let stops: Vec<bool> = ends.iter().map(|&(_, e)| pole(e)).collect::<Result<_>>()?;
+            let at_pole: Vec<bool> = (stops.last().into_iter().chain(&stops))
+                .zip(&starts)
+                .map(|(&before, &start)| before || start)
+                .collect();
             let first = at_pole.iter().position(|&p| p).unwrap_or(0);
             let order: Vec<usize> = (first..n).chain(0..first).collect();
             let mut shift = vec![0.0; n];

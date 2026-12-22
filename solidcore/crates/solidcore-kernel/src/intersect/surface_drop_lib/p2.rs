@@ -72,7 +72,7 @@
 //!   the seam from its curve, out of a drop domain that ends there ([`keep_seam_side`]).
 //! - **A point near a pole.** Not upstream (#29854): a drop point the singularity test
 //!   reads as singular is on the pole only within the larger of the drop's tolerance and
-//!   the zone tolerance of it ([`only_at_a_pole`]), as a drop's start is (#32208).
+//!   the intersection tolerance of it ([`only_at_a_pole`]).
 //! - **Not ported here.** The `SM_DEBUG_CODE` blocks, the `SM_ASSERT`s and the
 //!   messages (`MSG` at 2000 control points).
 
@@ -389,15 +389,17 @@ fn is_singularity_with_poles(
 }
 
 /// Not upstream (#29854): the singularity test's answer `found` for `uv`, kept only where
-/// the surface point lies within the larger of `tol` and the zone tolerance of a pole
-/// ([`start_at_a_pole`], the test of a drop's start). `poles` are the surface's singular
-/// sides and their points, when known.
+/// the surface point lies within the larger of `tol` and the intersection tolerance (twice
+/// the zone tolerance) of a pole, to the rounding of the pole's coordinates
+/// ([`start_at_a_pole`] measures it, as at a drop's start). A boolean joins a corner that near
+/// a pole to the pole's vertex, so the curve ends on the pole there. `poles` are the surface's
+/// singular sides and their points, when known.
 ///
 /// The test also reads a point as singular by its derivatives alone, in a band that grows
 /// with the surface: on a sphere of radius 100 it holds points 1.5e-4 from the pole. The
 /// drop gives a point on a pole the parameter of its curve's tangent, as the pole is one
-/// point; off the pole that moves it: the end of a circle passing 2e-5 beside a sphere's
-/// pole went to the longitude of its tangent, a quarter turn and 2.8e-5 away.
+/// point; off the pole that moves it: the end of a circle passing 3e-5 beside a sphere's
+/// pole went to the longitude of its tangent, a quarter turn and 4.2e-5 away.
 ///
 /// # Errors
 ///
@@ -415,19 +417,25 @@ fn only_at_a_pole(
     if !found.singular || found.direction == SurfParamType::Neither {
         return Ok(answer);
     }
-    let tol = max2(tol, ZONE_TOL_3D);
-    let at_pole = if let Some((sides, points)) = poles {
-        start_at_a_pole(k, surface, uv, sides, points, tol)?
+    let known = if poles.is_some() {
+        None
     } else {
-        // no pole to measure from: the answer stands
-        let Some(s) = ignored(surface.get_singularities(k, true, false))? else {
-            return Ok(answer);
-        };
-        let Some(points) = s.pole_points.filter(|_| s.singular != SS_NONE) else {
-            return Ok(answer);
-        };
-        start_at_a_pole(k, surface, uv, s.singular, &points, tol)?
+        ignored(surface.get_singularities(k, true, false))?
     };
+    let found_poles = known
+        .as_ref()
+        .and_then(|s| s.pole_points.as_ref().map(|points| (s.singular, points)));
+    let Some((sides, points)) = poles.or(found_poles).filter(|(sides, _)| *sides != SS_NONE) else {
+        // no pole to measure from: the answer stands
+        return Ok(answer);
+    };
+    let far = [SS_UMIN, SS_VMIN, SS_UMAX, SS_VMAX]
+        .into_iter()
+        .zip(points)
+        .filter(|(side, _)| sides & side != 0)
+        .fold(0.0, |m, (_, pole)| max2(m, pole.max_dimension()));
+    let reach = max2(tol, 2.0 * ZONE_TOL_3D) + EFF_ZERO * (1.0 + far);
+    let at_pole = start_at_a_pole(k, surface, uv, sides, points, reach)?;
     Ok(if at_pole {
         answer
     } else {

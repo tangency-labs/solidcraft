@@ -636,3 +636,27 @@ fn edge_index_blends_match_point_picks_and_reject_bad_indices() {
     assert_eq!(c.fillet_variable_edge(999, [0.0; 3], 1, &knots, &[3.0, 1.0]).err(), Some(Error::Argument));
     assert_eq!(c.fillet_variable_chain_edges(&[999], [0.0; 3], 1, &knots, &[3.0, 1.0]).err(), Some(Error::Argument));
 }
+
+/// #29854: a box taken out of a 10 m sphere, its near face 2e-5 short of the sphere's axis,
+/// survives the record a design keeps. The meridian ends on the sphere's pole and the circle
+/// starts 2e-5 beside it, half a turn round: the loop was written clockwise, and the body read
+/// back failed "Test #3 Loop Orientation". The volume is three quarters of the sphere less half
+/// the slab of thickness 2e-5.
+#[test]
+fn a_box_cut_beside_a_spheres_poles_survives_its_record() {
+    let (r, h) = (10_000.0, 2e-5);
+    let l = 2.0 * r;
+    let sphere = Brep::make_sphere([0.0; 3], r).unwrap();
+    let tool = Brep::make_box([0.0, -h, -l], [l, l + h, 2.0 * l]).unwrap();
+    let cut = sphere.boolean(&tool, BooleanOp::Subtract).unwrap().unwrap();
+    let pi = std::f64::consts::PI;
+    let want = pi * r * r * r - pi / 2.0 * (r * r * h - h * h * h / 3.0);
+    let record = cut.to_native().unwrap();
+    for trusted in [true, false] {
+        let back = Brep::from_record(&record, trusted).unwrap();
+        let report = back.check(CheckLevel::All).unwrap();
+        assert_eq!(report.failures, 0, "trusted {trusted}: {}", report.text);
+        assert_close(volume(&back), want, 1e-10, "volume read back");
+        assert_eq!(back.counts().unwrap(), cut.counts().unwrap());
+    }
+}
