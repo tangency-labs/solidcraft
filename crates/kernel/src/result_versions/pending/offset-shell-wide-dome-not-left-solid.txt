@@ -1,0 +1,1 @@
+offset: a closed inward shell leaves a feature solid only where its footprint is no wider than two walls, so the wall under a low, wide dome is no longer left thicker than asked: the shell is refused there (#36479)

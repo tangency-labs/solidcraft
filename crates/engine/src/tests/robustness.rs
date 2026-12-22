@@ -189,6 +189,63 @@ fn shell_thicker_than_half_a_step_keeps_the_step_solid() {
     assert!(v.ok() && matches!(v.smlib, Some(solidcraft_kernel::SmlibCheck::Valid)), "{v:?}");
 }
 
+/// The steps of a 60 x 60 x 20 plate with a dome on top: a loft from a half disc of radius `r`
+/// to a point `h` over the middle of its straight side, its `tip` smooth ("tangent") or pointed.
+fn domed_plate(r: f64, h: f64, smooth: bool) -> Session {
+    let tip = if smooth { json!({"sketch": "S2", "point": "p0", "tip": "tangent"}) } else { json!({"sketch": "S2", "point": "p0"}) };
+    script(json!([
+        {"command": "solid.box", "params": {"length": 60, "width": 60, "height": 20, "corner": [-30, -30, -20], "name": "A", "body_name": "A"}},
+        {"command": "sketch.create", "params": {"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S1"}},
+        {"command": "sketch.line", "params": {"points": [[-r, 0], [r, 0]]}},
+        {"command": "sketch.arc.three_point", "params": {"start": [r, 0], "through": [0, r], "end": [-r, 0]}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "sketch.create", "params": {"plane": {"origin": [0, 0, h], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "S2"}},
+        {"command": "sketch.point", "params": {"point": [0, 0], "id": "p0"}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.loft", "params": {"sections": [{"sketch": "S1"}, tip], "operation": "join", "targets": ["A"]}}
+    ]))
+}
+
+/// #36479: a dome on a plate stays solid in a shell of 3 only where its footprint is no wider
+/// than two walls. The widest circle in a half disc of radius `r` has radius `r / 2`: at 5.5
+/// that is 2.75, so the dome holds no cavity and the hollow is the plate's own, 54 x 54 x 14. At
+/// 8 it is 4 and at 20 it is 10: that hollow would leave the wall under the dome up to 8.5
+/// thick, so the shell is refused, with a smooth tip as in 0.69.0, and with a pointed one,
+/// which 0.69.0 built too thick.
+#[test]
+fn a_shell_leaves_a_dome_solid_only_where_it_is_no_wider_than_two_walls() {
+    for smooth in [true, false] {
+        for (r, h, solid) in [(2.5, 5.5, true), (5.5, 5.5, true), (8.0, 5.5, false), (20.0, 5.5, false), (20.0, 1.0, false)] {
+            let mut s = domed_plate(r, h, smooth);
+            let before = total_volume(&s);
+            let made = s.execute("solid.shell", &json!({"faces": [], "thickness": 3, "body": "A"}));
+            let case = format!("radius {r}, {h} high, smooth {smooth}");
+            if solid {
+                assert!(made.is_ok(), "{case}: {made:?}");
+                let hollow = before - total_volume(&s);
+                assert!((hollow - 54.0 * 54.0 * 14.0).abs() < 1e-6, "{case}: a hollow of {hollow}");
+            } else {
+                let said = made.map(|v| v.to_string()).expect_err(&case).to_string();
+                assert!(said.contains("the offset is refused at face"), "{case}: {said}");
+            }
+        }
+    }
+}
+
+/// `shell-low-dome-pointed-0.69.0.sc`, saved by SolidCraft 0.69.0: that plate with the pointed
+/// dome of radius 20, 5.5 high, shelled 3. 0.69.0 left the dome solid, up to 8.5 thick
+/// (32327.917 mm³). The design opens showing the part it was saved with.
+#[test]
+fn a_shell_saved_by_0_69_0_with_a_wide_dome_left_solid_opens_as_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-low-dome-pointed-0.69.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert!((total_volume(&s) - 32327.91730631626).abs() < 1e-6, "as saved: {}", total_volume(&s));
+    let said = s.settle_recheck(true);
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    panic!("PROBE said {said:?} errors {errors:?} volume {} undo {}", total_volume(&s), s.undo.len());
+}
+
 /// A shell thicker than a small chamfer can survive (#17130, robustness seeds 12 and 324): a
 /// 0.5 chamfer between two faces at a right angle is 0.5 √2 wide, its inset narrows by
 /// 2 t tan 22.5° and closes at t = 0.854. At a wall of 2 it has no inset, so the cavity is

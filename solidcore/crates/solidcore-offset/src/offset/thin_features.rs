@@ -27,7 +27,10 @@
 //! only where that certificate holds, or the room test finds no cavity in it ([`feature_wall_room`] shows no witness: the
 //! room test proves a cavity, it does not prove there is none; it asks for a thousandth of the
 //! wall beyond it, so a feature a few micrometres wider than two walls is still one the wall
-//! fills, where a shell keeps a cavity from 1e-4 on), and the whole result stands
+//! fills, where a shell keeps a cavity from 1e-4 on), and only where the wall under its
+//! footprint is then no thicker than asked ([`thicker_under_a_cap`]: a low dome wider than two
+//! walls has no room of its own, but the hollow of the body rises into it,
+//! solidcraft#36479); and the whole result stands
 //! only if every step builds; otherwise the caller's refusal stands. The features with a face
 //! whose inset collapses come off together, first, before one shell of what is left
 //! (solidcore#3353).
@@ -49,7 +52,7 @@ use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3};
 use crate::offset::offset_executive::consumed::{beyond_shoulder, plane, within_width};
 use crate::offset::offset_executive::p2::{inset_face_collapses, shell_brep_simple, ShellOptions};
-use crate::offset::wall_room::{feature_wall_room, WallRoom};
+use crate::offset::wall_room::{feature_wall_room, thicker_under_a_cap, WallRoom};
 use crate::primitive::api_primitives::create_sphere;
 use crate::query::distance_bound::face_distance_lower_bound;
 use crate::surface::surface::SurfaceKind;
@@ -590,8 +593,16 @@ fn steps(k: &Kernel, b: &Brep, wall: f64) -> Result<Vec<Vec<Vec<FaceId>>>> {
 /// cap on the footprint. `None` when it does not come off, when the feature does not come off
 /// as a closed solid (the wall room test is for one, so such a feature shows no room and the
 /// search goes on to the next candidate), or has room for a cavity of `wall`. The room is
-/// not looked for where the certificate shows there is none ([`proved_thin`]).
-fn take_off(k: &mut Kernel, b: &Brep, faces: &[FaceId], wall: f64) -> Result<Option<(Brep, Brep)>> {
+/// not looked for where the certificate shows there is none ([`proved_thin`]). `None` too when
+/// the wall under its footprint would be thicker than asked ([`thicker_under_a_cap`]); not asked
+/// of a dome whose inset is a `void` of its own, which the shell cuts out ([`dome_void`]).
+fn take_off(
+    k: &mut Kernel,
+    b: &Brep,
+    faces: &[FaceId],
+    wall: f64,
+    void: bool,
+) -> Result<Option<(Brep, Brep)>> {
     // the footprint capped with its plane (the module's claim holds over a planar one only):
     // where it is a hole in one planar face, that face's own plane, since a plane fitted to the
     // hole's edges can lie too far off the face for the cap's rim to come out; over any other
@@ -617,6 +628,7 @@ fn take_off(k: &mut Kernel, b: &Brep, faces: &[FaceId], wall: f64) -> Result<Opt
     };
     base.refresh_cached_topology();
     feature.refresh_cached_topology();
+    let capped = base.clone_standing_for_self_keeping_definitions()?;
     remove_cap_rims(k, b, &mut base, faces)?;
     // a feature that does not come off as a closed solid has no wall room to show (the room
     // test needs one), so it is not one taken off; the search goes on to the next candidate
@@ -630,26 +642,36 @@ fn take_off(k: &mut Kernel, b: &Brep, faces: &[FaceId], wall: f64) -> Result<Opt
     }
     // a feature with room for a cavity is not one the wall fills
     Ok(match feature_wall_room(k, &mut feature, &[], wall)? {
-        WallRoom::NotShown { .. } => Some((base, feature)),
+        WallRoom::NotShown { .. }
+            if void || !thicker_under_a_cap(k, b, faces, &capped, &caps(b, &capped, faces), wall)? =>
+        {
+            Some((base, feature))
+        }
         _ => None,
     })
 }
 
+/// The caps of `base` (`b` with the feature `faces` taken off): its faces that `b` did not
+/// have, and those whose id was a feature face's.
+fn caps(b: &Brep, base: &Brep, faces: &[FaceId]) -> Vec<FaceId> {
+    let had: BTreeSet<FaceId> = b.faces().ids().collect();
+    base.faces()
+        .ids()
+        .filter(|f| !had.contains(f) || faces.contains(f))
+        .collect()
+}
+
 /// `base` (`b` with the feature `faces` taken off by [`take_off`]) with the rims of its caps
 /// taken out where a cap and the face beside it lie on one surface, so that face runs on
-/// across the footprint (module docs). A cap is a face of `base` that `b` did not have, or one
-/// whose id was a feature face's. A rim stays where taking it out would grow a tolerance
+/// across the footprint (module docs; [`caps`]). A rim stays where taking it out would grow a tolerance
 /// (`remove_topological_joins`), and `base` stays as it was where the removal is refused.
 ///
 /// # Errors
 ///
 /// A cancellation, or an unported step, of the removal.
 fn remove_cap_rims(k: &mut Kernel, b: &Brep, base: &mut Brep, faces: &[FaceId]) -> Result<()> {
-    let had: BTreeSet<FaceId> = b.faces().ids().collect();
-    let (caps, supports): (Vec<FaceId>, Vec<FaceId>) = base
-        .faces()
-        .ids()
-        .partition(|f| !had.contains(f) || faces.contains(f));
+    let caps = caps(b, base, faces);
+    let supports: Vec<FaceId> = base.faces().ids().filter(|f| !caps.contains(f)).collect();
     if caps.is_empty() {
         return Ok(());
     }
@@ -716,7 +738,7 @@ fn taking_off(k: &mut Kernel, b: &Brep, options: ShellOptions) -> Result<Option<
                 },
                 _ => None,
             };
-            let Some((base, feature)) = take_off(k, &current, &faces, wall)? else {
+            let Some((base, feature)) = take_off(k, &current, &faces, wall, void.is_some())? else {
                 continue;
             };
             voids.extend(void);
