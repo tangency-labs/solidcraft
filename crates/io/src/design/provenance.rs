@@ -989,7 +989,7 @@ fn check_key_hashes(key: &SignedPublicKey) -> std::result::Result<(), String> {
 /// the subkey that made the signature, if a subkey did (empty otherwise): their revocations and
 /// their newest binding's expiry count, and no other subkey's do.
 fn check_key_state(key: &SignedPublicKey, signer: &[&pgp::composed::SignedPublicSubKey]) -> std::result::Result<(), String> {
-    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|since| since.as_secs()).unwrap_or_default();
+    let now = web_time::SystemTime::now().duration_since(web_time::UNIX_EPOCH).map(|since| since.as_secs()).unwrap_or_default();
     // The primary key's revocation: the parser puts the revocation signatures (the 0x20
     // ones) there and nothing else.
     if !key.details.revocation_signatures.is_empty() {
