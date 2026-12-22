@@ -10177,6 +10177,68 @@ mod tests {
         assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
     }
 
+    /// #28775: `offset-revolved-spline-0.65.0.sc`, written by the 0.65.0 release CLI: a spline
+    /// (control points `(-10, 2) (-10, 4) (-5, 6) (5, 6) (10, 4) (10, 2)` on XY) surface-revolved
+    /// 60° about x, and its face offset by 0.5 mm. 0.65.0 offset the face as a fitted general net; it
+    /// now offsets as the profile's offset turned. Both are within tolerance of `S + d n`, so the
+    /// design opens showing what it saved, the rebuild beside the window refuses nothing, and the
+    /// offset it keeps (and the one Undo shows, where it came out differently) lies where the
+    /// saved one does.
+    #[test]
+    fn an_offset_of_a_revolved_spline_saved_by_0_65_0_opens_the_same() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-revolved-spline-0.65.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        let saved = bbox(&s, "Offset");
+        let near = |a: &solidcraft_geom::Aabb3, b: &solidcraft_geom::Aabb3| (a.min - b.min).length().max((a.max - b.max).length());
+        // the profile is symmetric about x = 0, so at its widest point (on the y axis, where the
+        // turn starts) the face's normal is radial: the offset's widest point is 0.5 farther from
+        // the axis or nearer to it
+        let turned = bbox(&s, "Turned");
+        assert!(((saved.max.y - turned.max.y).abs() - 0.5).abs() < 1e-3, "shown as saved: {saved:?} over {turned:?}");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("failed") && !said.contains("refused"), "{said}");
+        assert!(near(&bbox(&s, "Offset"), &saved) < 1e-4, "kept as saved: {:?} vs {saved:?}", bbox(&s, "Offset"));
+        if said.contains("came out differently") {
+            run(&mut s, "edit.undo", json!({}));
+            assert!(near(&bbox(&s, "Offset"), &saved) < 1e-4, "rebuilt: {:?} vs {saved:?}", bbox(&s, "Offset"));
+        }
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// #28777: `spline-shell-0.69.0.sc`, written by the 0.69.0 release CLI with "Certify geometry"
+    /// on: a closed spline outline extruded 10 mm and shelled 1 mm, whose offset walls are stored
+    /// with their definition and the bound 0.69.0 proved, which left the certificate's rounding
+    /// out. The certificate counts it now and proves a larger bound for the same walls: the file
+    /// still opens with them read as they were saved, and the rebuild keeps the solid.
+    #[test]
+    fn a_certified_spline_shell_saved_by_0_69_0_opens_the_same() {
+        use solidcraft_kernel::api::record::brep::{Surface, blend::BlendDefinition};
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/spline-shell-0.69.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        assert!(s.doc.certify_geometry);
+        let shell = |s: &Session| s.world_state().unwrap().body("Wall").unwrap().body.clone();
+        let saved = shell(&s);
+        let offset =
+            |surface: &Surface| matches!(surface, Surface::Blend { definition } if matches!(definition.as_ref(), BlendDefinition::Offset(_)));
+        assert!(saved.record().faces.iter().any(|face| offset(&face.surface)), "an offset wall is stored by its definition");
+        // the kernel's own form of the body: every wall's definition read, its bound proved
+        assert!(saved.is_manifold_solid().unwrap(), "{:?}", saved.is_manifold_solid());
+        let was = volume(&s, "Wall");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("failed") && !said.contains("refused"), "{said}");
+        // where the rebuild came out differently the saved solid is shown again: Undo gives the rebuilt
+        // one, so what is checked below is always the rebuild
+        if said.contains("came out differently") {
+            run(&mut s, "edit.undo", json!({}));
+        }
+        let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+        assert!(errors.is_empty(), "the rebuild fails: {errors:?}");
+        assert!((volume(&s, "Wall") - was).abs() < 1e-6 * was, "{} vs {was}", volume(&s, "Wall"));
+        assert!(shell(&s).is_manifold_solid().unwrap());
+    }
+
     /// `thicken-cut-moved-part-0.62.0.sc`: the cut of
     /// `thicken_cuts_and_joins_a_solid_in_a_placed_component_where_it_is_shown`, made before the
     /// block's part was moved 7 mm along x and saved by SolidCraft 0.62.0, which cut the block at
