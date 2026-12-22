@@ -7133,7 +7133,9 @@ fn a_refused_solid_with_a_cavity_comes_in_as_surfaces() {
     assert!(!can.face_origin.contains(&45));
     assert!(imp.warnings.iter().any(|w| w.contains("'Can': imported as surfaces: ")), "{:?}", imp.warnings);
     assert!(imp.warnings.iter().any(|w| w.contains("'Can': left out: ") && w.contains("face #45")), "{:?}", imp.warnings);
-    assert!(!imp.warnings.iter().any(|w| w.contains("not imported")), "{:?}", imp.warnings);
+    // Only the lid is not imported: the recovery read left it out, so it is named; the solid is not lost.
+    let lost: Vec<&str> = imp.warnings.iter().map(String::as_str).filter(|w| w.contains("not imported")).collect();
+    assert_eq!(lost, ["solid 'Can': face #45 not imported: excluded while recovering the remaining faces"], "{:?}", imp.warnings);
     // The bottom, the wall and the cavity's ball.
     let mut kept = can.face_origin.clone();
     kept.sort_unstable();
@@ -13009,6 +13011,40 @@ mod kept_decode_on_threads {
             assert!(crate::step_in::store::DECODED_ON_HELPERS.load(Ordering::Relaxed) > helpers_before, "no B-rep was decoded on a helper thread");
         }
     }
+}
+
+/// A spline profile keeps its knot parameter even when the boundary window is
+/// unwrapped to another period. A complete ring torus has V=2π²Rr², A=4π²Rr.
+#[test]
+fn spline_revolution_trim_box_uses_the_retained_profile_domain() {
+    use std::f64::consts::PI;
+    let w = std::f64::consts::FRAC_1_SQRT_2;
+    let points = [(9., 0.), (9., 2.), (7., 2.), (5., 2.), (5., 0.), (5., -2.), (7., -2.), (9., -2.), (9., 0.)];
+    let mut text = String::from(HEAD);
+    text += "#1=CARTESIAN_POINT('',(0.,0.,0.));\n#2=DIRECTION('',(0.,0.,1.));\n#3=DIRECTION('',(1.,0.,0.));\n#4=AXIS2_PLACEMENT_3D('',#1,#2,#3);\n";
+    for (i, (x, z)) in points.iter().enumerate() {
+        text += &format!("#{}=CARTESIAN_POINT('',({x},0.,{z}));\n", 101 + i);
+    }
+    text += "#100=(BOUNDED_CURVE()B_SPLINE_CURVE(2,(#101,#102,#103,#104,#105,#106,#107,#108,#109),.UNSPECIFIED.,.T.,.F.)B_SPLINE_CURVE_WITH_KNOTS((3,2,2,2,3),(10.,11.,12.,13.,14.),.UNSPECIFIED.)CURVE()GEOMETRIC_REPRESENTATION_ITEM()";
+    text += &format!("RATIONAL_B_SPLINE_CURVE((1.,{w:.16},1.,{w:.16},1.,{w:.16},1.,{w:.16},1.))REPRESENTATION_ITEM(''));\n");
+    text += "#5=AXIS1_PLACEMENT('',#1,#2);\n#6=SURFACE_OF_REVOLUTION('',#100,#5);\n#7=VERTEX_POINT('',#101);\n#8=CIRCLE('',#4,9.);\n#9=EDGE_CURVE('',#7,#7,#100,.T.);\n#10=EDGE_CURVE('',#7,#7,#8,.T.);\n";
+    text += "#11=ORIENTED_EDGE('',*,*,#10,.T.);\n#12=ORIENTED_EDGE('',*,*,#9,.T.);\n#13=ORIENTED_EDGE('',*,*,#10,.F.);\n#14=ORIENTED_EDGE('',*,*,#9,.F.);\n#15=EDGE_LOOP('',(#11,#12,#13,#14));\n#16=FACE_OUTER_BOUND('',#15,.T.);\n#17=ADVANCED_FACE('',(#16),#6,.T.);\n#18=CLOSED_SHELL('',(#17));\n#19=MANIFOLD_SOLID_BREP('Ring',#18);\n#20=ADVANCED_BREP_SHAPE_REPRESENTATION('',(#19),#80);\n";
+    text += &context(80, "(LENGTH_UNIT()NAMED_UNIT(*)SI_UNIT(.MILLI.,.METRE.))");
+    text += TAIL;
+    assert_closed_measures(&text, 2. * PI * PI * 7. * 4., 4. * PI * PI * 7. * 2., &[], false);
+}
+
+/// Recovery must identify an unreadable face even when the rest of the solid imports.
+#[test]
+fn an_unbuildable_step_face_is_named_in_recovery_warnings() {
+    let text = WASHER.replace("#50=CARTESIAN_POINT('',(0.0,0.0,0.0));", "#50=CARTESIAN_POINT('',(0.0,0.0,-5.0));");
+    let imported = step_import(&text).unwrap();
+    assert!(imported.bodies.iter().any(|b| !b.closed));
+    assert!(
+        imported.warnings.iter().any(|w| w.contains("face #") && (w.contains("not imported") || w.contains("left out"))),
+        "{:?}",
+        imported.warnings,
+    );
 }
 
 /// Exact circular rims on a rational periodic wall exercise seam splitting with
