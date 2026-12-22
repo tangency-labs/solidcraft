@@ -610,6 +610,7 @@ enum Work {
         revision: u64,
         tries: u8,
         kept: Arc<KeptResults>,
+        evaluated: ComputedModel,
         answers: Option<Arc<ReadAnswers>>,
     },
     /// Run on a copy; the reply comes from there.
@@ -713,6 +714,7 @@ impl ControlJob {
                 revision: ahead.revision,
                 tries: ahead.tries,
                 kept: ahead.kept,
+                evaluated: ahead.evaluated,
                 answers: ahead.answers,
             },
             done: ahead.done,
@@ -905,7 +907,8 @@ impl Steps {
 
 /// An evaluation ahead: its worker's channel, what it keeps, how far it has got, and the answers
 /// of the readings it computed ([`reads_ahead`]).
-type Evaluation = (Receiver<Option<Value>>, Arc<KeptResults>, Arc<Steps>, Option<Arc<ReadAnswers>>);
+type ComputedModel = Arc<std::sync::Mutex<Option<solidcraft_engine::Evaluated>>>;
+type Evaluation = (Receiver<Option<Value>>, Arc<KeptResults>, Arc<Steps>, Option<Arc<ReadAnswers>>, ComputedModel);
 
 /// Evaluate `commands` ahead on a copy of the session, on a worker (with the folder scope
 /// `request` names, stopping early once `ticket` is cancelled). What it computes is kept for the
@@ -941,6 +944,8 @@ fn evaluate_ahead_for(
         }
         (answers, copy, reads)
     });
+    let evaluated = ComputedModel::default();
+    let computed = evaluated.clone();
     let rx = spawn(scope, progress_of(ticket), move || {
         let mut ok = true;
         if let Some((answers, mut copy, reads)) = reading {
@@ -949,11 +954,14 @@ fn evaluate_ahead_for(
             counting.now.store(0, Ordering::Relaxed);
         }
         if ok && !commands.is_empty() {
-            let _ = ahead.evaluate_counting(&commands, &counting.now);
+            let result = ahead.evaluate_counting(&commands, &counting.now).ok();
+            if let Ok(mut model) = computed.lock() {
+                *model = result;
+            }
         }
         None
     })?;
-    Some((rx, kept, steps, answers))
+    Some((rx, kept, steps, answers, evaluated))
 }
 
 /// Start computing a design change ahead, for the design as it is now: on the window's own
@@ -976,9 +984,9 @@ fn begin_ahead_for(
     reads: Vec<(String, Value)>,
     tries: u8,
 ) -> Option<(Work, Receiver<Option<Value>>, Arc<Steps>)> {
-    let (rx, kept, steps, answers) =
+    let (rx, kept, steps, answers, evaluated) =
         evaluate_ahead_for(session, language, &req.method, &req.params, req.chat_turn.is_some(), &req.ticket, commands.clone(), reads)?;
-    Some((Work::Ahead { commands, doc: session.doc.clone(), revision: session.revision, tries, kept, answers }, rx, steps))
+    Some((Work::Ahead { commands, doc: session.doc.clone(), revision: session.revision, tries, kept, evaluated, answers }, rx, steps))
 }
 
 impl SolveApp {
@@ -1192,9 +1200,23 @@ impl SolveApp {
 
     /// [`SolveApp::run_with_kept`], with the answers of the readings computed ahead at hand too
     /// ([`ReadAnswers`]).
-    pub(crate) fn run_with_ahead<R>(&mut self, kept: Arc<KeptResults>, answers: Option<Arc<ReadAnswers>>, run: impl FnOnce(&mut SolveApp) -> R) -> R {
+    pub(crate) fn run_with_ahead<R>(
+        &mut self,
+        kept: Arc<KeptResults>,
+        evaluated: ComputedModel,
+        answers: Option<Arc<ReadAnswers>>,
+        run: impl FnOnce(&mut SolveApp) -> R,
+    ) -> R {
+        // Offer every worker result even if the bounded cache has evicted it.
+        // Adoption visits the timeline but reuses its geometry instead of rebuilding it.
+        if let Ok(mut model) = evaluated.lock()
+            && let Some(model) = model.take()
+        {
+            self.session.prime(&model);
+        }
         let before = std::mem::replace(&mut self.read_answers, answers);
         let r = self.run_with_kept(Some(kept), run);
+        self.session.unprime();
         self.read_answers = before;
         r
     }
@@ -1211,6 +1233,7 @@ pub struct Ahead {
     done: Receiver<Option<Value>>,
     /// What it computes, for the run once the pointer is there.
     pub(crate) kept: Arc<KeptResults>,
+    pub(crate) evaluated: ComputedModel,
     /// When it started (ms).
     pub(crate) started: f64,
     /// The command, as the toolbar names it.
@@ -1252,10 +1275,10 @@ impl Ahead {
         tries: u8,
     ) -> Option<Ahead> {
         let label = label(app, &reads.first().or(commands.first())?.0);
-        let (done, kept, steps, answers) =
+        let (done, kept, steps, answers, evaluated) =
             evaluate_ahead_for(&app.session, &app.preferences.language, method, request, in_chat_turn, ticket, commands.clone(), reads)?;
         let (doc, revision) = (app.session.doc.clone(), app.session.revision);
-        Some(Ahead { done, kept, started: crate::now_ms(), label, steps, commands, doc, revision, tries, answers })
+        Some(Ahead { done, kept, started: crate::now_ms(), label, steps, commands, doc, revision, tries, answers, evaluated })
     }
 
     /// A person's edit went first (as for [`Work::Ahead`]): this was computed for another design.
@@ -1911,8 +1934,8 @@ impl SolveApp {
         let job = ControlJob { label: label(self, &first), req, work, done: rx, started: crate::now_ms(), steps: Some(steps) };
         if within_wait(self, &job.done).is_some() {
             // Computed within the wait: it runs now, as before, finding what was computed.
-            let Work::Ahead { kept, answers, .. } = job.work else { return Some(job.req) };
-            self.run_with_ahead(kept, answers, |app| app.run_control(ctx, job.req));
+            let Work::Ahead { kept, evaluated, answers, .. } = job.work else { return Some(job.req) };
+            self.run_with_ahead(kept, evaluated, answers, |app| app.run_control(ctx, job.req));
             return None;
         }
         job.req.ticket.computing(false);
@@ -2255,7 +2278,7 @@ impl SolveApp {
             let _ = job.req.reply.send(stopped_reply(&job.label, false));
             return;
         }
-        let Work::Ahead { commands, doc, revision, tries, kept, answers } = job.work else { return };
+        let Work::Ahead { commands, doc, revision, tries, kept, evaluated, answers } = job.work else { return };
         let s = &self.session;
         let same = Arc::ptr_eq(&s.doc, &doc);
         if !shows_design(s, &doc) {
@@ -2279,7 +2302,7 @@ impl SolveApp {
         let mut req = job.req;
         let (tap, tapped) = std::sync::mpsc::channel();
         let reply_to = std::mem::replace(&mut req.reply, tap);
-        self.run_with_ahead(kept, answers, |app| app.run_control(ctx, req));
+        self.run_with_ahead(kept, evaluated, answers, |app| app.run_control(ctx, req));
         self.agent_replies.push((tapped, reply_to));
         self.forward_agent_replies();
     }
@@ -2516,7 +2539,7 @@ impl SolveApp {
                     let _ = job.req.reply.send(stopped_reply(&job.label, false));
                     continue;
                 }
-                let Work::Ahead { commands, doc, revision, tries, kept, answers } = job.work else { continue };
+                let Work::Ahead { commands, doc, revision, tries, kept, evaluated, answers } = job.work else { continue };
                 let same = Arc::ptr_eq(&slot.session.doc, &doc);
                 if !shows_design(&slot.session, &doc) {
                     let _ = job.req.reply.send(design_replaced(&job.label));
@@ -2538,6 +2561,11 @@ impl SolveApp {
                 // The change computed beside the window is applied on it: a frame stuck in that
                 // names it (#29140), as `run_control` names the shown tab's.
                 let _named = crate::frame_watch::background_request(frame_watch, &job.req);
+                if let Ok(mut model) = evaluated.lock()
+                    && let Some(model) = model.take()
+                {
+                    slot.session.prime(&model);
+                }
                 slot.session.model.keep(Some(kept));
                 let reply = crate::control::handle_background_slot(
                     slot,
@@ -2546,6 +2574,7 @@ impl SolveApp {
                     &job.req,
                 );
                 slot.session.model.keep(None);
+                slot.session.unprime();
                 bg.read_answers = None;
                 let _ = job.req.reply.send(reply);
             }
@@ -3246,11 +3275,17 @@ fn offload_background_chat_control(
     let Some((work, rx, steps)) = begin_ahead_for(&slot.session, &bg.preferences.language, &req, commands, reads, 0) else { return Some(req) };
     let job = ControlJob { label: label_for(&bg.preferences.language, &first), req, work, done: rx, started: crate::now_ms(), steps: Some(steps) };
     if within_wait_duration(apply_off_thread, &job.done).is_some() {
-        let Work::Ahead { kept, answers, .. } = job.work else { return Some(job.req) };
+        let Work::Ahead { kept, evaluated, answers, .. } = job.work else { return Some(job.req) };
         bg.read_answers = answers;
+        if let Ok(mut model) = evaluated.lock()
+            && let Some(model) = model.take()
+        {
+            slot.session.prime(&model);
+        }
         slot.session.model.keep(Some(kept));
         let reply = crate::control::handle_background_slot(slot, bg, shared_chat, &job.req);
         slot.session.model.keep(None);
+        slot.session.unprime();
         bg.read_answers = None;
         let _ = job.req.reply.send(reply);
         return None;
