@@ -824,53 +824,39 @@ pub fn solid_gap_at(
     remaining: &mut usize,
 ) -> Result<BodyGap> {
     guard("solid_gap_at", || {
-        use cad_geom::interval::{Interval, round_up};
         if a.is_mesh() || b.is_mesh() {
             return Err(KernelError::Invalid("a solid gap requires two B-rep bodies".into()));
         }
-        let ([local_a, local_b], rounding) =
-            cad_geom::affine::recenter_pair(frame_a, frame_b).map_err(|_| KernelError::Invalid("invalid contact placement".into()))?;
-        let width = precision - 2.0 * rounding;
-        if !(width.is_finite() && width > 0.0 && cutoff >= 0.0) {
-            return Err(KernelError::Invalid("a gap needs sufficient precision for the placement and a non-negative cutoff".into()));
-        }
-        let bounds = |body: &Body, frame| -> Result<Aabb3> {
-            let bb = body.exact_bounds()?;
-            let (lo, hi) = solidcore_ops::affine::transformed_box(frame, bb.min.into(), bb.max.into()).map_err(|e| failed(&e))?;
-            Ok(Aabb3 { min: Vec3::from(lo), max: Vec3::from(hi) }.inflated_outward(2.0 * body.tolerance()))
-        };
-        let (box_a, box_b) = (bounds(a, &local_a)?, bounds(b, &local_b)?);
-        if cutoff.is_finite() && !box_a.inflated_outward(cutoff).meets(&box_b.inflated_outward(rounding)) {
-            return Ok(BodyGap::Apart);
+        let placement = solidcore_ops::contact::GapPlacement::new(frame_a, frame_b, precision, cutoff)
+            .map_err(|_| KernelError::Invalid("a gap needs valid placements, sufficient precision and a non-negative cutoff".into()))?;
+        if cutoff.is_finite() {
+            if placement.boxes_apart((a.exact_bounds()?, a.tolerance()), (b.exact_bounds()?, b.tolerance())).map_err(|e| failed(&e))? {
+                return Ok(BodyGap::Apart);
+            }
         }
         if *remaining == 0 {
             return Ok(BodyGap::WorkLimit);
         }
+        let [local_a, local_b] = placement.frames;
         let a = crate::transform_matrix(a, local_a)?;
         let b = crate::transform_matrix(b, local_b)?;
         let (Some(a), Some(b)) = (exact_body(&a)?, exact_body(&b)?) else {
             return Err(KernelError::Invalid("a solid gap requires two B-rep bodies".into()));
         };
-        let limit = if rounding > 0.0 && cutoff.is_finite() { round_up(cutoff + rounding) } else { cutoff };
-        let gap = match a.0.solid_gap(&b.0, width, limit, remaining) {
+        let gap = match a.0.solid_gap(&b.0, placement.width, placement.cutoff, remaining) {
             Ok(Some(gap)) => gap,
             Ok(None) => return Ok(BodyGap::Apart),
             Err(solidcore_ops::Error::ContactUndecided { .. } | solidcore_ops::Error::OutOfFuel { .. }) => return Ok(BodyGap::WorkLimit),
             Err(solidcore_ops::Error::Cancelled) => return Err(KernelError::Stopped("gap measurement cancelled".into())),
             Err(e) => return Err(failed(&e)),
         };
-        let Some([p, q]) = gap.witness else {
+        if gap.witness.is_none() {
             return Ok(BodyGap::WorkLimit);
-        };
-        let bound = Interval { lo: gap.lower, hi: gap.upper };
-        let bound = if rounding > 0.0 { bound.add(Interval { lo: -rounding, hi: rounding }) } else { bound };
-        if bound.lo > cutoff {
-            return Ok(BodyGap::Apart);
         }
-        let [x, y, z, _] = frame_a[3];
-        let origin = Vec3::new(x, y, z);
-        let distance = if bound.lo <= 0.0 && bound.hi <= precision { 0.0 } else { bound.hi.min(cutoff) };
-        Ok(BodyGap::Within { distance, at: [Vec3::from(p) + origin, Vec3::from(q) + origin] })
+        Ok(match placement.answer(gap) {
+            Some((distance, at)) => BodyGap::Within { distance, at: at.map(Vec3::from) },
+            None => BodyGap::Apart,
+        })
     })
 }
 

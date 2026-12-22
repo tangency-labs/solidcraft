@@ -5,6 +5,9 @@
 //! tolerance on as the caller gives it and reads the kernel's verdict; it computes no
 //! distance or plane test of its own.
 
+use cad_geom::affine::{recenter_pair, translated_point, Matrix};
+use cad_geom::interval::{round_down, round_up, Interval};
+use cad_geom::Aabb3;
 use solidcore::geom::certified::Verdict;
 use solidcore::kernel::Kernel;
 use solidcore::query::contact::{self as c, Contact, Prepared};
@@ -32,6 +35,101 @@ pub struct Gap {
     pub upper: f64,
     /// A point on each operand at most `upper` apart, when known (the first on this body).
     pub witness: Option<[[f64; 3]; 2]>,
+}
+
+/// The common local frame and rounding allowance for a placed gap query.
+pub struct GapPlacement {
+    /// The two body placements, relative to the first translation.
+    pub frames: [Matrix; 2],
+    /// Maximum width of the local solid gap search.
+    pub width: f64,
+    /// Cutoff for the local search, including placement rounding.
+    pub cutoff: f64,
+    origin: [f64; 3],
+    rounding: f64,
+    precision: f64,
+    world_cutoff: f64,
+}
+
+impl GapPlacement {
+    /// Prepare a gap query at the given world precision and cutoff.
+    ///
+    /// # Errors
+    /// Invalid frames or precision too small for the rounding of the relative translation.
+    pub fn new(a: &Matrix, b: &Matrix, precision: f64, cutoff: f64) -> Result<Self> {
+        let (frames, rounding) = recenter_pair(a, b).map_err(|_| Error::Argument)?;
+        let width = if rounding == 0.0 {
+            precision
+        } else {
+            round_down(precision - 2.0 * rounding)
+        };
+        if !(width.is_finite() && width > 0.0 && cutoff >= 0.0) {
+            return Err(Error::Argument);
+        }
+        let [x, y, z, _] = a[3];
+        Ok(Self {
+            frames,
+            width,
+            cutoff: if rounding > 0.0 && cutoff.is_finite() {
+                round_up(cutoff + rounding)
+            } else {
+                cutoff
+            },
+            origin: [x, y, z],
+            rounding,
+            precision,
+            world_cutoff: cutoff,
+        })
+    }
+
+    /// Whether the placed boxes, each widened for its body's tolerance, prove
+    /// that the gap exceeds the cutoff.
+    ///
+    /// # Errors
+    /// An invalid transformed box.
+    pub fn boxes_apart(&self, a: (Aabb3, f64), b: (Aabb3, f64)) -> Result<bool> {
+        let placed = |(bb, tolerance): (Aabb3, f64), frame: &Matrix| -> Result<Aabb3> {
+            let bb = bb.inflated_outward(2.0 * tolerance);
+            let (lo, hi) = crate::affine::transformed_box(frame, bb.min.into(), bb.max.into())?;
+            Ok(Aabb3 {
+                min: lo.into(),
+                max: hi.into(),
+            })
+        };
+        Ok(self.world_cutoff.is_finite()
+            && !placed(a, &self.frames[0])?
+                .inflated_outward(self.world_cutoff)
+                .meets(&placed(b, &self.frames[1])?.inflated_outward(self.rounding)))
+    }
+
+    /// Read the local gap at the world cutoff and restore its world witness points.
+    pub fn answer(&self, gap: Gap) -> Option<(f64, [[f64; 3]; 2])> {
+        let bound = Interval {
+            lo: gap.lower,
+            hi: gap.upper,
+        };
+        let bound = if self.rounding > 0.0 {
+            bound.add(Interval {
+                lo: -self.rounding,
+                hi: self.rounding,
+            })
+        } else {
+            bound
+        };
+        let at = gap.witness?;
+        if bound.lo > self.world_cutoff {
+            return None;
+        }
+        let distance = if bound.lo <= 0.0 && bound.hi <= self.precision {
+            0.0
+        } else {
+            bound.hi.min(self.world_cutoff)
+        };
+        Some((
+            distance,
+            at.map(|point| translated_point(point, self.origin)),
+        ))
+    }
 }
 
 /// Run a contact search with the caller's remaining kernel polls. An explicit
