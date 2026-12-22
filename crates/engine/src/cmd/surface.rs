@@ -7940,9 +7940,9 @@ mod tests {
         run(&mut s, "parameters.add", json!({"name": "H", "expression": "10", "unit": "mm"}));
         sheet(&mut s, "XY", "Sheet", [0.0, 0.0], [20.0, 20.0]);
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Foot"}));
-        run(&mut s, "sketch.line", json!({"points": [[27, 0], [47, 0]]}));
+        run(&mut s, "sketch.line", json!({"points": [[27, 0], [47, 0]], "ids": ["l"]}));
         run(&mut s, "sketch.finish", json!({}));
-        run(&mut s, "surface.extrude", json!({"sketch": "Foot", "distance": "H", "body_name": "Wall"}));
+        run(&mut s, "surface.extrude", json!({"sketch": "Foot", "curves": ["l"], "distance": "H", "body_name": "Wall"}));
         let made = run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[20, 10, 0]], "up_to": {"body": "Wall", "vertex": [27, 0, 10]}}));
         let id = made["feature"].as_u64().unwrap();
         assert!((area(&s, "Sheet") - 540.0).abs() < 1e-9, "{}", area(&s, "Sheet"));
