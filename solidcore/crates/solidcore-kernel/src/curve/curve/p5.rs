@@ -138,7 +138,7 @@ use crate::geom::vector3d::{acos, sqrt, Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::math::det;
 use crate::math::{max2, BIG_DOUBLE, EFF_ZERO, EFF_ZERO_SQ, EFF_ZERO_SQRT, PI};
-use crate::nurbs::b_spline_curve::p2::ArcData;
+use crate::nurbs::b_spline_curve::p2::{stays_on_line, ArcData};
 use crate::nurbs::b_spline_curve::speed::SpanSpeed;
 use crate::nurbs::b_spline_curve::{BSplineCurve, GapFix};
 use crate::nurbs::b_spline_surface::SurfParamType;
@@ -953,7 +953,12 @@ impl Curve {
         } // end for each sample point.
 
         // Either it's all within tol, or we're calculating pOptActualDeviation.
-        let ret = !want_deviation || out.deviation < tol;
+        let mut ret = !want_deviation || out.deviation < tol;
+        // the points looked at say it may be linear; a B-spline's whole length says whether it
+        // is (not upstream: tangency-labs/solidcraft#36318)
+        if let (true, CurveKind::BSpline(c)) = (ret, self.kind()) {
+            ret = stays_on_line(c, start_pt, base_vec, tol)?;
+        }
         if ret {
             out.linear = true;
             out.line_point = start_pt;

@@ -1711,6 +1711,26 @@ impl SavedModel {
         }
     }
 
+    /// The features of `doc` that this model has built and that fail in `model`, the same design
+    /// evaluated by this build, with the state this model has just before the first of them
+    /// (#36318). None when there is none, or when that state was not kept.
+    #[must_use]
+    pub fn no_longer_building(&self, doc: &Document, model: &Model) -> Option<(Vec<u64>, Arc<ModelState>)> {
+        let features = self.records.get("features")?.as_array()?;
+        let built = |r: &Json| r.get("skipped").and_then(Json::as_bool) == Some(false) && r.get("errored").and_then(Json::as_bool) != Some(true);
+        let failing: Vec<(usize, u64)> = doc
+            .features
+            .iter()
+            .enumerate()
+            .filter(|(i, f)| features.get(*i).is_some_and(built) && model.result(f.id).is_some_and(|r| r.error.is_some()))
+            .map(|(i, f)| (i, f.id))
+            .collect();
+        let before = features.get(..failing.first()?.0)?.iter().rev().find(|r| built(r))?;
+        let state = usize::try_from(before.get("state")?.as_u64()?).ok()?;
+        let state = self.states().ok()?.get(state)?.clone();
+        Some((failing.into_iter().map(|(_, id)| id).collect(), state))
+    }
+
     /// This model with fewer states, for a design file without room for all of them (#3220): the
     /// final state (what the design shows, kept whatever it costs), then the others, the slowest
     /// feature's first (the ones opening would take longest to evaluate again; of equal ones the

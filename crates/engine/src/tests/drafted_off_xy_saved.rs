@@ -73,3 +73,56 @@ fn a_drafted_extrude_off_xy_saved_by_0_67_1_is_rebuilt_with_plane_and_cone_walls
         assert!(rel(v, exact) < 1e-9, "{body}: {v} against the closed form {exact}");
     }
 }
+
+/// `extrude-spline-side-narrow-bump-0.69.0.sc` was saved by SolidCraft 0.69.0 (#36318): a profile
+/// 8 x 4 whose top side is a control point spline of 201 points 0.04 apart on a straight line,
+/// point 71 raised 0.3, extruded 10. 0.69.0 looked at a few points of the spline, took it for a
+/// line and built a flat wall: 320.0 mm3, the bump lost. Opened now (the make family's pending
+/// result version), Body1 is said to have come out differently and is kept as saved; Undo shows
+/// the rebuilt one with the bump: a control point raised `h` adds `h` times the spacing to the
+/// profile, 0.3 x 0.04 x 10 = 0.12 mm3.
+#[test]
+fn an_extrusion_saved_flat_over_a_narrow_bump_by_0_69_0_is_said_and_rebuilds_with_it() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extrude-spline-side-narrow-bump-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let volume = |s: &mut Session| body_volumes(s).into_iter().find(|(n, _)| n == "Body1").map(|(_, v)| v).unwrap();
+    assert!((volume(&mut opened) - 320.0).abs() < 1e-6, "shown as 0.69.0 saved it");
+    assert_eq!(faces_of(&mut opened, "Body1", "spline"), 0);
+    assert!(opened.rechecking(), "the saved extrusion must be rechecked");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!(said.contains("a flat side now follows the curve it was drawn with; volume 320.000 mm³ saved, 320.120 mm³ rebuilt"), "{said}");
+    assert!((volume(&mut opened) - 320.0).abs() < 1e-6, "kept as 0.69.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = volume(&mut opened);
+    assert!((rebuilt - 320.12).abs() < 1e-6, "{rebuilt}");
+    assert_eq!(faces_of(&mut opened, "Body1", "spline"), 1, "the wall follows the bump");
+}
+
+/// `extrude-spline-side-narrow-bump-filleted-0.69.0.sc`: the design above with the lost bump's
+/// top edge rounded 0.5, which 0.69.0 built because the wall was flat: 320 less the round's
+/// (1 - pi/4) 0.5^2 along 8. On the bump the round does not fit (0.69.0 refuses it too where it
+/// kept a bump). Opened now, the saved body is kept, round and all; the open says that the side
+/// follows its curve now and that the fillet can't be rebuilt, and why. The body kept takes more
+/// features: a 1 x 1 x 1 corner cut from it.
+#[test]
+fn a_fillet_on_a_bump_lost_by_0_69_0_is_kept_as_saved_and_said() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extrude-spline-side-narrow-bump-filleted-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = 320.0 - (1.0 - PI / 4.0) * 0.25 * 8.0;
+    let volume = |s: &mut Session| body_volumes(s).into_iter().map(|(_, v)| v).sum::<f64>();
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "shown as 0.69.0 saved it");
+    assert!(opened.rechecking(), "the saved extrusion must be rechecked");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently") && said.contains("The body as it was saved is kept"), "{said}");
+    assert!(said.contains("a flat side now follows the curve it was drawn with"), "{said}");
+    assert!(said.contains("Fillet1 can't be rebuilt in this version (") && said.contains("does not fit"), "{said}");
+    assert!((volume(&mut opened) - saved).abs() < 1e-6, "kept as 0.69.0 saved it");
+    assert_eq!(faces_of(&mut opened, "Body1", "cylinder"), 1, "with its round");
+    run(&mut opened, "solid.box", json!({"length": 1, "width": 1, "height": 1, "corner": [0, -4, 0]}));
+    let tool = opened.model.state().bodies.iter().find(|b| b.name != "Body1").unwrap().name.clone();
+    run(&mut opened, "solid.combine", json!({"target": "Body1", "tools": [tool], "operation": "cut"}));
+    assert!((volume(&mut opened) - (saved - 1.0)).abs() < 1e-6, "the kept body takes a cut");
+}

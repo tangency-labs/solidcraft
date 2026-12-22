@@ -20,7 +20,9 @@
 //! held another way (a plane by another of its points) still matches while a moved hole, a mirrored
 //! feature or a body turned in place does not. Members are found near a point through a grid of
 //! their sample points, so the comparison stays near linear in the number of faces. Rounding that
-//! differs between builds and operating systems stays far inside the tolerances.
+//! differs between builds and operating systems stays far inside the tolerances. A body whose points
+//! all match but has a face held another way is compared by volume too: a narrow bump can lie
+//! between the points.
 
 use cad_geom::det::DetMath;
 use solidcraft_doc::display_quality::DisplayQuality;
@@ -35,6 +37,14 @@ use std::sync::{Arc, Condvar, Mutex};
 const LABEL: &str = "Keep Saved Model";
 /// The least distance two vertices may be apart and still be one (mm), whatever their tolerances.
 const BASE_TOL: f64 = 1e-6;
+
+/// How far a measured volume may be off, relative to it: a hundred times the accuracy it is
+/// integrated at.
+const VOLUME_TOL: f64 = 1e-6;
+/// What a body whose flat side came back curved between the points looked at is said to differ by.
+const FOLLOWS_ITS_CURVE: &str = "a flat side now follows the curve it was drawn with";
+/// The same where no flat side came back curved.
+const CHANGED_SHAPE: &str = "one of its faces changed shape";
 /// How many rim points of a face its inside points are spread towards.
 const MAX_SPREAD: usize = 4;
 /// How many nearby members a point is put to the exact solve against, one at a time, before all.
@@ -479,7 +489,31 @@ fn changed_face(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body, tol: f
             }
         }
     }
-    None
+    // A face held another way can still bulge between the points looked at (#36318: a narrow bump
+    // in a wall).
+    if on.is_none() || !volume_changed(a, b) {
+        return None;
+    }
+    let flat = |body: &solidcraft_kernel::Body, i: usize| {
+        matches!(
+            solidcraft_kernel::face_surface_kind(body, i),
+            solidcraft_kernel::FaceSurfaceKind::Analytic(solidcraft_kernel::FaceSurface::Plane { .. })
+        )
+    };
+    let curved = (0..a.face_count()).filter(|i| flat(a, *i) && !flat(b, *i)).count();
+    Some(if curved == 0 { CHANGED_SHAPE } else { FOLLOWS_ITS_CURVE }.to_string())
+}
+
+/// Whether the volumes of `a` and `b` differ by more than either is known to: each body's boundary
+/// lies within its tolerance of where it should (its area times that), and each volume is
+/// integrated to 1e-8 of itself, taken as [`VOLUME_TOL`]. A body that cannot be measured cannot
+/// tell. Both measurements are kept with their bodies.
+fn volume_changed(a: &solidcraft_kernel::Body, b: &solidcraft_kernel::Body) -> bool {
+    let known = |body: &solidcraft_kernel::Body| {
+        solidcraft_kernel::measure_mass(body).ok().map(|m| (m.volume, m.area * body_tolerance(body) + VOLUME_TOL * m.volume.abs()))
+    };
+    let (Some((x, dx)), Some((y, dy))) = (known(a), known(b)) else { return false };
+    (x - y).abs() > dx + dy
 }
 
 /// The bodies a design's saved model has, each with how the rebuild in `rebuilt` differs from it:
@@ -553,7 +587,28 @@ fn linked_component(doc: &Document, body: &ModelBody) -> Option<String> {
 pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<String> {
     let Ok(saved_state) = saved.final_state() else { return Vec::new() };
     let rebuilt = s.model.state();
-    let changes = differing(&saved_state, &rebuilt);
+    let mut changes = differing(&saved_state, &rebuilt);
+    // A feature the saved model has built and the rebuild has not: said with its reason, and a
+    // body whose face changed shape under it is said to differ by that, not by its absence.
+    let mut broken: Vec<String> = Vec::new();
+    if !changes.is_empty()
+        && let Some((ids, before)) = saved.no_longer_building(&s.doc, &s.model)
+    {
+        if let Some(first) = ids.first() {
+            let now = s.model.state_before(*first);
+            for (body, why, _) in &mut changes {
+                if let Some(under) = before.body(&body.name).and_then(|then| difference(then, now.body(&body.name)))
+                    && [FOLLOWS_ITS_CURVE, CHANGED_SHAPE].iter().any(|what| under.starts_with(what))
+                {
+                    *why = Some(under);
+                }
+            }
+        }
+        for r in ids.iter().filter_map(|id| s.model.result(*id)) {
+            let error = r.error.as_deref().unwrap_or_default();
+            broken.push(format!("{} can't be rebuilt in this version ({error}). A body kept as it was saved still has it", r.name));
+        }
+    }
     // The press-in hardware of the sheets whose bodies match: said, and shown as rebuilt.
     let differing_bodies: Vec<&str> = changes.iter().map(|(body, _, _)| body.name.as_str()).collect();
     let hardware = hardware_differing(&saved_state, &rebuilt, &s.doc, &differing_bodies);
@@ -692,6 +747,7 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
             k.body, k.why, k.base
         ));
     }
+    warnings.extend(broken);
     warnings
 }
 
