@@ -3385,8 +3385,8 @@ fn a_capsule_cut_by_a_leaning_plane_keeps_the_dome_up_to_the_inner_wall() {
     }
 }
 
-/// How many trims `b` holds on spheres, each proved within its edge's tolerance of the edge's
-/// curve over the whole interval.
+/// Every edge on a sphere of `b` holds its trim there (one for each mated pair of edge uses),
+/// proved within the edge's tolerance of its curve over the whole interval. Returns how many.
 fn sphere_trims_proved(b: &Body) -> usize {
     use solidcore::surface::surface::SurfaceKind;
     use solidcore::topology::edgeuse::p1::face;
@@ -3394,15 +3394,16 @@ fn sphere_trims_proved(b: &Body) -> usize {
 
     let k = Kernel::default();
     let record = b.lock();
-    let mut proved = 0;
+    let (mut proved, mut uses) = (0, 0);
     for (eu, data) in record.edgeuses().iter() {
-        let Some(trim) = data.uv_trim_curve.as_ref() else {
-            continue;
-        };
         let on = record.face(face(&record, eu).unwrap().unwrap()).unwrap();
         if !matches!(on.surface.as_ref().unwrap().kind(), SurfaceKind::Sphere(_)) {
             continue;
         }
+        uses += 1;
+        let Some(trim) = data.uv_trim_curve.as_ref() else {
+            continue;
+        };
         let tolerance = record.edge(data.edge.unwrap()).unwrap().tolerance;
         let bound = raised_trim_bound(&k, &record, eu, trim, tolerance, true).unwrap();
         assert!(
@@ -3411,6 +3412,7 @@ fn sphere_trims_proved(b: &Body) -> usize {
         );
         proved += 1;
     }
+    assert_eq!(2 * proved, uses, "an edge on a sphere lost its trim");
     proved
 }
 
