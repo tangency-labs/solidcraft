@@ -43,7 +43,8 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new("surface.rebuild", "Reb
          tangent or curvature continuous stays so) | g0 (position only)",
         feature_common_doc!(),
         ". Refits each picked untrimmed B-spline \
-         face to the degree and spans asked for, keeping the body's faces and edges, and refuses where the kernel \
+         face (one that keeps its offset, from its certified net) to the degree and spans asked for, keeping the body's \
+         faces and edges, and refuses where the kernel \
          cannot certify the refit within the tolerance (code past_tolerance), a neighbour that is not rebuilt \
          cannot keep the edge (held_edge), the face is trimmed, rational or no spline (trimmed, rational, \
          not_spline). → the feature's result, plus body, tolerance_mm, faces [{face, face_name, before {degree {u,v}, \

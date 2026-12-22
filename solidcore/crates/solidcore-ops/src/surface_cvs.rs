@@ -51,11 +51,13 @@ use solidcore::surface::side::BoxSide;
 
 mod edit;
 mod field;
+mod offset_nets;
 pub use edit::{
     edit_faces, EdgeEdited, EdgeKind, EditLimits, EditRefusal, EditReport, FaceEdited, FaceRebuild,
     NetShape, EDIT_MAX_SAMPLES,
 };
 pub use field::{field_face, field_of_moves, offset_field};
+pub use offset_nets::{keep_offset_definitions, keeps_offset, on_offset_nets};
 pub use solidcore::nurbs::offset_field::{Lock as FieldLock, Locks as FieldLocks, OffsetField};
 
 /// The most sample points a rebuild fits (rows times columns).

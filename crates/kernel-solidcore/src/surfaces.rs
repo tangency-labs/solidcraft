@@ -28,7 +28,7 @@ use solidcraft_kernel_api::refusals::NoCroppedSlab;
 use crate::body::Body;
 use crate::history::{Change, EdgeOrigin, EdgeProv, FaceOrigin, FaceProv, History};
 use crate::loft_shape::{self, LoftPoint, LoftShape, LoftShown, Pins};
-use crate::{KernelError, OffsetKeptApart, Result, record};
+use crate::{KernelError, OffsetKeptApart, OffsetRecord, Result, record};
 
 impl Body {
     /// A surface body: some shell does not close (an edge bounds a face on one side only),
@@ -1508,22 +1508,28 @@ pub fn thicken_opposite_sides(body: &Body, thickness: f64) -> Result<(Body, Hist
 /// its surface's offset by `distance` along its normal, and stitched where their offsets meet
 /// within `tolerance` (neighbours meeting smoothly stay joined; across a sharp edge they come
 /// apart): see [`crate::offset_surface`]. A distance of zero copies the faces. Each face is the
-/// offset of the one it came from.
+/// offset of the one it came from. A spline face's offset is a net fitted to it, as it is for
+/// every operation that offsets faces on its way ([`OffsetRecord::Net`]).
+pub fn offset_faces(body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<Body> {
+    offset_faces_kept(body, picked, distance, tolerance, OffsetRecord::Net)
+}
+
+/// [`offset_faces`], each spline face's offset kept as `record` says.
 ///
-/// Each face keeps its offset as its definition: the face it came from, the distance and the net's
+/// Under [`OffsetRecord::Definition`] each face keeps its offset as its definition: the face it came from, the distance and the net's
 /// bound off the exact offset, proved, or with "Certify geometry" off ([`crate::rigor`]) sampled
 /// and the face unchecked ([`Body::unchecked_faces`]); a picked face built so goes in with its bound
 /// as stated, never proved on the way (#32919). A face whose offset has no certified sheet it can keep (a
 /// crease inside it, or a knot where it is only C0) is a net fitted to the offset, as every offset face was before, and says so
 /// ([`Body::fitted_faces`]).
-pub fn offset_faces(body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<Body> {
+pub(crate) fn offset_faces_kept(body: &Body, picked: &[usize], distance: f64, tolerance: f64, record: OffsetRecord) -> Result<Body> {
     let r = body.record();
     if distance == 0.0 {
         return taken(body, r, &picked.iter().map(|f| (*f, false)).collect::<Vec<_>>());
     }
     // SMLib offsets along the surface's normal, which its import turns to the face's side.
     let unchecked = body.unchecked_faces();
-    let moved = picked.iter().map(|f| imp::offset_face(r, *f, distance, unchecked.contains(f))).collect::<Result<Vec<_>>>()?;
+    let moved = picked.iter().map(|f| imp::offset_face(r, *f, distance, unchecked.contains(f), record)).collect::<Result<Vec<_>>>()?;
     let (parts, offsets) = Parts::joined(&moved.iter().map(|(m, _, _)| m).collect::<Vec<_>>())?;
     let c = parts.canonical()?;
     // each offset's unchecked and fitted faces, as faces of the joined record
@@ -1594,11 +1600,18 @@ fn fitted_after_stitch(joined: &Brep, sewn: &Brep, h: Option<&History>, fitted: 
 /// or three share an edge, or any other error of its own) is moved apart with the smooth ones,
 /// and said: one [`OffsetKeptApart`] each, with the body. So nothing the face-by-face offset
 /// (`corners: "apart"`, 0.66.0) builds is refused (#32959); only a stop or cancel, or the
-/// face-by-face offset's own refusal, is an error.
-pub fn offset_faces_joined(body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<(Body, Vec<OffsetKeptApart>)> {
+/// face-by-face offset's own refusal, is an error. `record`: what the faces offset face by face
+/// keep (`offset_faces_kept`); a joined sheet's keep their definition always.
+pub fn offset_faces_joined(
+    body: &Body,
+    picked: &[usize],
+    distance: f64,
+    tolerance: f64,
+    record: OffsetRecord,
+) -> Result<(Body, Vec<OffsetKeptApart>)> {
     let r = body.record();
     if distance == 0.0 {
-        return Ok((offset_faces(body, picked, distance, tolerance)?, Vec::new()));
+        return Ok((offset_faces_kept(body, picked, distance, tolerance, record)?, Vec::new()));
     }
     // the picked faces in components joined by the edges they share; where they cannot be
     // grouped, all of them moved apart, said
@@ -1607,7 +1620,7 @@ pub fn offset_faces_joined(body: &Body, picked: &[usize], distance: f64, toleran
     });
     let components = match components {
         Ok(components) => components,
-        Err(e) => return apart_after(e, body, picked, distance, tolerance),
+        Err(e) => return apart_after(e, body, picked, distance, tolerance, record),
     };
     let mut made: Vec<Body> = Vec::with_capacity(components.len());
     let mut smooth: Vec<usize> = Vec::new();
@@ -1645,11 +1658,11 @@ pub fn offset_faces_joined(body: &Body, picked: &[usize], distance: f64, toleran
     // With no sharp edge joined anywhere, the face-by-face offset of every picked face, exactly
     // as `corners: "apart"` gives it; otherwise the other components' faces in one such offset.
     if made.is_empty() {
-        return Ok((offset_faces(body, picked, distance, tolerance)?, kept_apart));
+        return Ok((offset_faces_kept(body, picked, distance, tolerance, record)?, kept_apart));
     }
     if !smooth.is_empty() {
         smooth.sort_unstable();
-        made.push(offset_faces(body, &smooth, distance, tolerance)?);
+        made.push(offset_faces_kept(body, &smooth, distance, tolerance, record)?);
     }
     if made.len() == 1 {
         return Ok((made.pop().ok_or_else(|| failed("offset: no faces were offset"))?, kept_apart));
@@ -1660,7 +1673,7 @@ pub fn offset_faces_joined(body: &Body, picked: &[usize], distance: f64, toleran
     let pieces = made.iter().map(|m| (m.record().clone(), m.history().map(|h| h.faces.clone()).unwrap_or_default())).collect();
     match sheet_of(pieces, false, &[body]).and_then(|sheet| marked_side_by_side(sheet, &made)) {
         Ok(sheet) => Ok((sheet, kept_apart)),
-        Err(e) => apart_after(e, body, picked, distance, tolerance),
+        Err(e) => apart_after(e, body, picked, distance, tolerance, record),
     }
 }
 
@@ -1697,10 +1710,17 @@ fn marked_side_by_side(sheet: Body, made: &[Body]) -> Result<Body> {
 /// The faces `picked` of `body` moved apart by `distance` ([`offset_faces`]) after the joined
 /// offset of them stopped on `e` outside any one component: one note for all of them with `e`'s
 /// words. A stop or cancel passes through.
-fn apart_after(e: KernelError, body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<(Body, Vec<OffsetKeptApart>)> {
+fn apart_after(
+    e: KernelError,
+    body: &Body,
+    picked: &[usize],
+    distance: f64,
+    tolerance: f64,
+    record: OffsetRecord,
+) -> Result<(Body, Vec<OffsetKeptApart>)> {
     let mut note = unless_stopped(e)?;
     note.faces = picked.to_vec();
-    Ok((offset_faces(body, picked, distance, tolerance)?, vec![note]))
+    Ok((offset_faces_kept(body, picked, distance, tolerance, record)?, vec![note]))
 }
 
 /// The joined offset's error `e` as the note for faces moved apart ([`OffsetKeptApart::JOIN_FAILED`],
@@ -3684,12 +3704,17 @@ mod imp {
     /// the offset built with "Certify geometry" off and not proved (#32919). `unchecked`: `f` was
     /// built so itself, and goes in with its bound as stated. With them, the faces the record
     /// holds as a net fitted to the offset (a crease inside the face), each with its fit's
-    /// tolerance (`solidcraft_smlib::Brep::fitted_faces`).
-    pub(super) fn offset_face(r: &Brep, f: usize, d: f64, unchecked: bool) -> Result<(Brep, Vec<usize>, Vec<(usize, f64)>)> {
+    /// tolerance (`solidcraft_smlib::Brep::fitted_faces`). `keep`: whether a spline face's
+    /// offset is kept as its definition or only as a net fitted to it.
+    pub(super) fn offset_face(r: &Brep, f: usize, d: f64, unchecked: bool, keep: OffsetRecord) -> Result<(Brep, Vec<usize>, Vec<(usize, f64)>)> {
         let one = Parts::of(r, &[(f, false)])?.canonical()?;
         let sheet = if unchecked { SmBrep::from_record_unchecked(&one.brep, true, &[0]) } else { SmBrep::from_record(&one.brep, true) }
             .map_err(sm("offset"))?;
-        let moved = sheet.offset_sheet(d).map_err(|e| offset_refused(d, e))?;
+        let moved = match keep {
+            OffsetRecord::Net => sheet.offset_sheet(d),
+            OffsetRecord::Definition => sheet.offset_sheet_defined(d),
+        }
+        .map_err(|e| offset_refused(d, e))?;
         if !crate::validation::skipped() {
             let check = moved.check(CheckLevel::All).map_err(sm("offset"))?;
             if !check.is_valid() {

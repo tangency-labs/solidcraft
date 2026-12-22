@@ -2246,8 +2246,8 @@ pub fn offset_surface(_body: &Body, _faces: &[usize], _distance: f64, _tolerance
     refused("offset")
 }
 
-/// Faces `faces` of `body` offset by `distance`, their sharp edges as `corners` says, with the
-/// faces moved apart that could not be joined.
+/// Faces `faces` of `body` offset by `distance`, their sharp edges as `corners` says and their
+/// offsets kept as `record` says, with the faces moved apart that could not be joined.
 ///
 /// # Errors
 /// Always, in the stub build.
@@ -2257,6 +2257,7 @@ pub fn offset_surface_with(
     _distance: f64,
     _tolerance: f64,
     _corners: solidcraft_kernel_api::OffsetCorners,
+    _record: solidcraft_kernel_api::OffsetRecord,
 ) -> Result<(Body, Vec<solidcraft_kernel_api::OffsetKeptApart>)> {
     refused("offset")
 }

@@ -111,7 +111,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_offset")
         .contract(&OFFSET_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("faces: [[x,y,z]] (points on the faces); body?; distance: expr (signed, along the faces' normals; 0 copies the faces); chain?: bool (each pick's whole smooth chain of faces); tolerance?: expr (how far apart the offsets of two neighbouring faces may lie along their shared edge and still be joined into one edge, default 0.01 mm; it does not change any face's shape; faces across a sharp edge are joined exactly, without it); corners?: extended|apart (default extended: picked faces that turn sharply across an edge they share move as one sheet, each extended until the offsets meet or trimmed where they cross; faces it cannot join (facing different ways, three on one edge, a face left with nothing) move apart, with a warning naming them; apart: each face moves on its own and they come apart there, as features saved before it build). Every face moves to its offset: a sphere stays a sphere, and a spline face keeps its offset as its definition, its net within the body's tolerance of the exact offset (proved; with Certify geometry off, sampled until proved). A spline face whose offset has no certified net it can keep (a crease inside it, or a knot where it is only C0, as a revolved spline has) is fitted to its offset instead, as before, and inspect.face_kernel_info says so. An offset that would fold a face over is refused. A new surface body; stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)", feature_common_doc!())),
+        .params(concat!("faces: [[x,y,z]] (points on the faces); body?; distance: expr (signed, along the faces' normals; 0 copies the faces); chain?: bool (each pick's whole smooth chain of faces); tolerance?: expr (how far apart the offsets of two neighbouring faces may lie along their shared edge and still be joined into one edge, default 0.01 mm; it does not change any face's shape; faces across a sharp edge are joined exactly, without it); corners?: extended|apart (default extended: picked faces that turn sharply across an edge they share move as one sheet, each extended until the offsets meet or trimmed where they cross; faces it cannot join (facing different ways, three on one edge, a face left with nothing) move apart, with a warning naming them; apart: each face moves on its own and they come apart there, as features saved before it build). Every face moves to its offset: a sphere stays a sphere, and a spline face keeps its offset as its definition, its net within the body's tolerance of the exact offset (proved; with Certify geometry off, sampled until proved). A spline face whose offset has no certified net it can keep (a crease inside it, or a knot where it is only C0, as a revolved spline has) is fitted to its offset instead, as before, and inspect.face_kernel_info says so. An offset saved before definitions were kept stays the fitted net it was, redefined or not: make it again to have them. An Edit Face of a kept offset takes freeform: true. An offset that would fold a face over is refused. A new surface body; stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)", feature_common_doc!())),
     CommandSpec::new("surface.midsurface", "Midsurface", crate::checked!("surface.midsurface", midsurface)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_midsurface")
@@ -690,6 +690,21 @@ pub(super) fn surface_loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKin
     })
 }
 
+/// Sets an Offset Surface's `keeps_definition` (#32919): a new one keeps each spline face's offset
+/// as its definition; a redefine keeps what the feature had, so what was built later on a net saved
+/// before still finds that net.
+fn offset_record(s: &Session, mut kind: FeatureKind) -> FeatureKind {
+    let old = s.redefining.and_then(|id| s.doc.feature(id)).map(|f| &f.kind);
+    let had = match old {
+        Some(FeatureKind::SurfaceOffset { keeps_definition, .. }) => Some(*keeps_definition),
+        _ => None,
+    };
+    if let FeatureKind::SurfaceOffset { keeps_definition, .. } = &mut kind {
+        *keeps_definition = had.unwrap_or(true);
+    }
+    kind
+}
+
 /// Sets `shown_pick` on an Offset Surface, Ruled, Untrim or Patch by edges being made: true when
 /// its source is placed apart from the component the feature is made in (without a body named,
 /// any body). An edit that keeps the body and picks keeps what the feature had, so one saved with
@@ -750,7 +765,9 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
         stays_surface: stays_surface(p, cmd)?,
         corners: Some(offset_corners(p, cmd)?),
         shown_pick: false,
+        keeps_definition: true,
     };
+    let kind = offset_record(s, kind);
     add_feature(s, p, pick_frame(s, kind))
 }
 

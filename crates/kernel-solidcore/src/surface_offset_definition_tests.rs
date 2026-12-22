@@ -1,7 +1,9 @@
 //! #32919: a spline face's offset keeps its offset as its definition (the base, the distance and
-//! a bound), and a face whose offset has no certified sheet builds as before, named fitted.
+//! a bound), and a face whose offset has no certified sheet builds as before, named fitted. That is
+//! asked for ([`OffsetRecord::Definition`]): a plain offset is the fitted net it always was.
 
-use super::*;
+use super::offset_surface as plain_offset;
+use super::{Body, OffsetCorners, OffsetRecord, Result, offset_surface_with};
 use crate::face_debug::{BlendKind, face_debug};
 use crate::measure;
 use crate::rigor::{Rigor, with_rigor};
@@ -9,6 +11,12 @@ use cad_geom::det::DetMath;
 use solidcore_record::Vec3;
 use solidcraft_geom::bspline::NurbsSurface;
 use solidcraft_geom::prelude::*;
+
+/// The faces `faces` of `body` offset each on its own, keeping their definitions: a new Surface
+/// Offset's faces.
+fn offset_surface(body: &Body, faces: &[usize], distance: f64, tolerance: f64) -> Result<Body> {
+    offset_surface_with(body, faces, distance, tolerance, OffsetCorners::Apart, OffsetRecord::Definition).map(|(b, _)| b)
+}
 
 /// A bicubic dome over the square [0, 30]²: its four inner control points 6 up, its rim on z = 0.
 fn dome() -> Body {
@@ -253,26 +261,101 @@ fn planes_and_degenerate_distances_are_unchanged() {
     assert_eq!(offset_surface(&b, &[top], 0.0, 0.01).unwrap().face_count(), 1);
 }
 
-/// A solid's spline face moved by -0.25 keeps its offset as its definition too: the solid offset
-/// finishes with the certified sheets the sheet offset does. The dome thickened by 2 is the solid;
-/// its dome face, moved into it by 0.25, has the dome's 4 × 4 net as its base, and so has its far
-/// face (itself the dome's offset by 2), moved 0.25 back towards the dome: 1.75 in all, never an
-/// offset of its own net. The volume is main's (1405.0653, main 4ed2dc8a70). (A grow by 0.25, 0.5
-/// or 1 is refused by the writer's fit on main too.)
+/// Without [`OffsetRecord::Definition`] every offset is the net it was before #32919: the dome
+/// moved 2 by [`plain_offset`], and with either corners under [`OffsetRecord::Net`], is one spline
+/// face, the same record each time, that states no definition and is named fitted. Its area is the
+/// kept offset's, each within the dome's tolerance of the one exact offset. A solid offset (a
+/// Combine's clearance) keeps nothing either: the dome thickened by 2 and moved by -0.25 has
+/// main's volume (1405.0653, main 4ed2dc8a70), and neither of its freeform faces a definition.
 #[test]
-fn a_solid_offset_keeps_its_spline_faces_definitions() {
-    let slab = crate::thicken(&dome(), 2.0, false).unwrap();
+fn an_offset_not_asked_for_its_definition_is_the_net_it_was() {
+    use solidcore_record::brep::Surface;
+    let base = dome();
+    let plain = plain_offset(&base, &[0], 2.0, 0.01).unwrap();
+    assert!(matches!(plain.record().faces[0].surface, Surface::Spline { .. } | Surface::RationalSpline { .. }));
+    assert!(plain.record().faces[0].nurbs.is_none());
+    let info = face_debug(&plain, 0).unwrap();
+    assert_eq!((info.blend, info.offset), (None, None), "{info:?}");
+    assert_eq!(plain.fitted_faces().len(), 1);
+    for corners in [OffsetCorners::Apart, OffsetCorners::Extended] {
+        let (net, notes) = offset_surface_with(&base, &[0], 2.0, 0.01, corners, OffsetRecord::Net).unwrap();
+        assert!(notes.is_empty());
+        assert_eq!(net.record(), plain.record(), "{corners:?}");
+    }
+    let kept = offset_surface(&base, &[0], 2.0, 0.01).unwrap();
+    let (a, b) = (measure(&plain).unwrap().area, measure(&kept).unwrap().area);
+    assert!((a - b).abs() <= 1e-6 * a, "{a} fitted, {b} kept");
+
+    let slab = crate::thicken(&base, 2.0, false).unwrap();
     assert!(!slab.is_surface(), "a solid slab");
     let moved = crate::offset_solid(&slab, -0.25, false).unwrap();
-    let mut on_dome: Vec<f64> = (0..moved.face_count())
-        .filter_map(|f| face_debug(&moved, f).and_then(|info| info.offset))
-        .filter(|of| of.base.points == [4, 4])
-        .map(|of| of.distance.abs())
-        .collect();
-    on_dome.sort_by(f64::total_cmp);
-    assert_eq!(on_dome, [0.25, 1.75], "the dome's face and the far face, the dome's by 2 - 0.25");
+    assert!((0..moved.face_count()).all(|f| face_debug(&moved, f).is_some_and(|info| info.offset.is_none())));
     let volume = measure(&moved).unwrap().volume;
     assert!((volume - 1405.0653).abs() <= 1e-6 * 1405.0653, "main's volume, {volume}");
+}
+
+/// The net of face 0 of `b`, the one it lies on or, for a kept offset, the one beside its
+/// definition.
+fn net(b: &Body) -> solidcore_record::brep::Surface {
+    let f = &b.record().faces[0];
+    f.nurbs.clone().unwrap_or_else(|| f.surface.clone())
+}
+
+/// A kept offset is read and edited on its certified net, and only the edited face gives its
+/// definition up (#32919). The dome moved 2 reads as that very net, said to stand for an offset;
+/// the net is bit for bit the same built again. A field lifting one inner control point by 1 moves
+/// that point of the net by 1 and no other, and the face is then a plain spline; two such faces
+/// in one body, the other keeps its definition. The same with "Certify geometry" off, where the
+/// face left alone stays unchecked, never refused for want of a proof.
+#[test]
+fn a_kept_offset_is_edited_on_its_certified_net() {
+    use crate::backend::Solidcore;
+    use solidcraft_kernel_api::ControlNets;
+    use solidcraft_kernel_api::nets::{FieldLock, FieldLocks, MAX_NET_POINTS, PointMove};
+    let base = dome();
+    for rigor in [Rigor::Certified, Rigor::Fast] {
+        with_rigor(rigor, || {
+            let off = offset_surface(&base, &[0], 2.0, 0.01).unwrap();
+            assert_eq!(net(&off), net(&offset_surface(&base, &[0], 2.0, 0.01).unwrap()), "{rigor:?}: the same net again");
+            let read = Solidcore.face_net(&off, 0, MAX_NET_POINTS).unwrap();
+            assert!(read.offset && !read.trimmed && read.editable.is_ok(), "{rigor:?}: {read:?}");
+            assert!(!Solidcore.face_net(&base, 0, MAX_NET_POINTS).unwrap().offset, "the dome is its own net");
+            let g0 = FieldLocks { u_min: FieldLock::G0, u_max: FieldLock::G0, v_min: FieldLock::G0, v_max: FieldLock::G0 };
+            let lift = [PointMove { at: [1, 1], by: [0.0, 0.0, 1.0] }];
+
+            // beside a second offset, of a dome 100 away
+            let far = crate::transform_matrix(&base, [[1., 0., 0., 0.], [0., 1., 0., 0.], [0., 0., 1., 0.], [100., 0., 0., 1.]]).unwrap();
+            let domes = crate::surfaces::stitch(&[&base, &far], 0.01).unwrap();
+            let two = offset_surface(&domes, &[0, 1], 2.0, 0.01).unwrap();
+            assert_eq!(two.face_count(), 2);
+            let offsets = |b: &Body| (0..b.face_count()).filter(|&f| face_debug(b, f).unwrap().offset.is_some()).collect::<Vec<_>>();
+            assert_eq!(offsets(&two), [0, 1], "{rigor:?}");
+            let field = Solidcore.face_field(&two, 0, &lift, g0).unwrap();
+            let edited = Solidcore.field_face(&two, 0, &field).unwrap();
+            assert_eq!(offsets(&edited), [1], "{rigor:?}: only the edited face is a plain spline");
+            let still: &[usize] = if rigor == Rigor::Fast { &[1] } else { &[] };
+            assert_eq!(edited.unchecked_faces(), still, "{rigor:?}");
+            let (was, now) = (Solidcore.face_net(&two, 0, MAX_NET_POINTS).unwrap(), Solidcore.face_net(&edited, 0, MAX_NET_POINTS).unwrap());
+            assert!(!now.offset && was.points.len() == now.points.len());
+            // (an edit may hand the net back turned over: compared as sets of points)
+            let gone = was.points.iter().filter(|p| !now.points.iter().any(|q| (0..3).all(|k| (p[k] - q[k]).abs() < 1e-9))).collect::<Vec<_>>();
+            let [p] = gone.as_slice() else { panic!("{rigor:?}: one point moved: {gone:?}") };
+            assert!(now.points.iter().any(|q| (p[0] - q[0]).abs() + (p[1] - q[1]).abs() + (p[2] + 1.0 - q[2]).abs() < 1e-9), "{rigor:?}: up by 1");
+        });
+    }
+}
+
+/// Fair takes a kept offset as its net too, and leaves a definition to a face it does not change.
+#[test]
+fn a_kept_offset_is_faired_as_its_net() {
+    // a small distance, for a net well inside Fair's size limit
+    let off = offset_surface(&dome(), &[0], 0.05, 0.01).unwrap();
+    assert!(face_debug(&off, 0).unwrap().offset.is_some(), "kept as an offset");
+    let (faired, report) = crate::fair_faces(&off, &[0], &crate::FairOptions::new(1.0, 1, true, 1.0).unwrap()).unwrap();
+    assert_eq!(faired.face_count(), 1);
+    assert!(report.energy_after <= report.energy_before);
+    let changed = net(&faired) != net(&off);
+    assert_eq!(face_debug(&faired, 0).unwrap().offset.is_none(), changed, "a plain spline exactly where it changed");
 }
 
 /// The creased face of [`a_creased_spline_face_builds_as_before_reported_as_fitted`] with a plane
@@ -294,19 +377,19 @@ fn a_joined_offset_keeps_its_exact_faces_and_its_pieces_fitted_marks() {
     let wall = crate::surfaces::extrude_sheet(&xy, &[vec![line((60.0, 0.0), (60.0, -20.0))]], 0.0, 30.0).unwrap();
     let base = crate::surfaces::stitch(&[&ridge(12.00002), &wall], 0.01).unwrap();
     assert_eq!(base.face_count(), 2);
-    let (out, apart) = crate::offset_surface_with(&base, &[0, 1], 2.0, 0.01, crate::OffsetCorners::Extended).unwrap();
+    let (out, apart) = offset_surface_with(&base, &[0, 1], 2.0, 0.01, OffsetCorners::Extended, OffsetRecord::Definition).unwrap();
     assert!(apart.is_empty(), "joined, nothing moved apart: {apart:?}");
     assert!(out.fitted_faces().is_empty(), "{:?}", out.fitted_faces());
     let creased = (0..2).find(|&f| !is_plane(&out.record().faces[f].surface)).unwrap();
     let info = face_debug(&out, creased).unwrap();
     assert_eq!((info.offset.map(|of| of.distance.abs()), info.proved), (Some(2.0), Some(true)), "{info:?}");
-    assert_eq!(crate::offset_surface(&base, &[0, 1], 2.0, 0.01).unwrap().fitted_faces().len(), 1, "face by face it is fitted");
+    assert_eq!(offset_surface(&base, &[0, 1], 2.0, 0.01).unwrap().fitted_faces().len(), 1, "face by face it is fitted");
 
     let l = crate::surfaces::extrude_sheet(&xy, &[vec![line((150.0, 50.0), (100.0, 0.0)), line((100.0, 0.0), (180.0, 0.0))]], 0.0, 30.0).unwrap();
     let both = crate::surfaces::stitch(&[&ridge(12.00002), &l], 0.01).unwrap();
     assert_eq!(both.face_count(), 3);
     let alone = (0..3).find(|&f| !is_plane(&both.record().faces[f].surface)).unwrap();
-    let (out, apart) = crate::offset_surface_with(&both, &[0, 1, 2], 2.0, 0.01, crate::OffsetCorners::Extended).unwrap();
+    let (out, apart) = offset_surface_with(&both, &[0, 1, 2], 2.0, 0.01, OffsetCorners::Extended, OffsetRecord::Definition).unwrap();
     assert!(apart.is_empty(), "{apart:?}");
     let fitted = out.fitted_faces();
     let [(f, tol)] = fitted.as_slice() else { panic!("one fitted face: {fitted:?}") };

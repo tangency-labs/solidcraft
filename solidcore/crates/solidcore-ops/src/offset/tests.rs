@@ -10,8 +10,9 @@ use solidcore::query::api_queries::{edge_closest_point, face_bounding_box};
 
 use super::{local_events, Decided, EventKind, LocalEvents, Unclassified};
 use super::{
-    offset_faces, offset_faces_with, offset_sheet, offset_sheet_with, offset_solid, shell,
-    shell_with, thicken, thicken_closed, transform_face, transform_face_with, Motion,
+    offset_faces, offset_faces_with, offset_sheet, offset_sheet_defined, offset_sheet_with,
+    offset_solid, shell, shell_with, thicken, thicken_closed, transform_face, transform_face_with,
+    Motion,
 };
 use crate::blend::{blend, Blend, Corners};
 use crate::session::{self, run};
@@ -19602,8 +19603,9 @@ fn arched_sheet() -> Body {
 /// #32919 (review of solidcraft#32957): giving a finished offset's faces their certified sheets
 /// never refuses the offset. An error in that step, forced here once the faces are on their
 /// sheets, gives back the offset as it was before the step: the same record and the same bytes as
-/// the offset the step never ran on (the one built before #32919), for a sheet under either
-/// contract and for a solid. That holds for a plain status and for a curve drop that gave up,
+/// the offset the step never ran on (the one built before #32919, which a plain
+/// [`offset_sheet_with`] still gives), under either contract. That holds for a plain status and for
+/// a curve drop that gave up,
 /// which the kernel's own fallbacks pass on. A cancel, an empty fuel tank and an unported step
 /// still end the call, the body as it came in.
 #[test]
@@ -19614,17 +19616,17 @@ fn a_failed_certified_sheet_step_gives_back_the_offset_it_was_given() {
     type Offset = fn(&Body) -> crate::Result<()>;
     type Fails = fn() -> SolidError;
     all_fixes();
-    let slab = || {
-        let b = arched_sheet();
-        thicken(&b, 2.0, false).unwrap();
-        b
-    };
-    let cases: [(&str, fn() -> Body, Offset); 3] = [
-        ("sheet, proved", arched_sheet, |b| offset_sheet(b, 2.0)),
-        ("sheet, closed", arched_sheet, |b| {
-            offset_sheet_with(b, 2.0, Contract::Closed)
-        }),
-        ("solid", slab, |b| offset_solid(b, -0.25, false)),
+    let cases: [(&str, Offset, Offset); 2] = [
+        (
+            "sheet, proved",
+            |b| offset_sheet_defined(b, 2.0, Contract::Proved),
+            |b| offset_sheet(b, 2.0),
+        ),
+        (
+            "sheet, closed",
+            |b| offset_sheet_defined(b, 2.0, Contract::Closed),
+            |b| offset_sheet_with(b, 2.0, Contract::Closed),
+        ),
     ];
     let recovered: [Fails; 2] = [
         || SolidError::sm_err("test: seams_onto_iso_curves"),
@@ -19642,12 +19644,16 @@ fn a_failed_certified_sheet_step_gives_back_the_offset_it_was_given() {
         },
         || SolidError::unported("test", "test"),
     ];
-    for (name, input, offset) in cases {
+    for (name, offset, plain) in cases {
+        let input = arched_sheet;
         let certified = input();
         offset(&certified).unwrap_or_else(|e| panic!("{name}: {e:?}"));
         let before = input();
         sheets(SheetsTest::NotTried, || offset(&before))
             .unwrap_or_else(|e| panic!("{name}, before #32919: {e:?}"));
+        let asked_plain = input();
+        plain(&asked_plain).unwrap_or_else(|e| panic!("{name}, plain: {e:?}"));
+        same_body(&asked_plain, &before);
         // the step has something to undo: it takes faces off their implicit offsets
         let implicit = implicit_offsets(&before);
         assert!(implicit_offsets(&certified) < implicit, "{name}");

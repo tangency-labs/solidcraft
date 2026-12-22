@@ -3,8 +3,8 @@
 //! its definition (the base, the distance and the bound;
 //! [`crate::surface::offset_definition`]), so the body's writer stores the face as that
 //! definition rather than a fitted net of no stated kind. The shell does it inside the
-//! executive ([`OffsetExecutive::replace_implicit_offsets`]); a closed thicken, a sheet offset
-//! and a solid offset do it here, on the executive's result, through one function.
+//! executive ([`OffsetExecutive::replace_implicit_offsets`]); a closed thicken and a sheet
+//! offset asked to keep its definitions do it here, on the executive's result, through one function.
 
 use crate::error::{EntityRef, Result};
 use crate::geom::attribute::AttributeStore;

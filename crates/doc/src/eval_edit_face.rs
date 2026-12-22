@@ -110,11 +110,19 @@ pub(super) fn eval(f: &Feature, st: &mut ModelState, warning: &mut Option<String
     let i = st.bodies.iter().position(|b| &b.name == body).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
     let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
     let fi = followed_face(body, &mb, face.0)?;
-    // An analytic face is taken on its exact form only where Convert to freeform was picked.
-    if !freeform && let Err(NetRefused::NotSpline { kind }) = kernel::nets::face_net(&mb.body, fi, usize::MAX) {
-        return Err(DocError::Invalid(format!(
-            "Edit Face can't follow its face: it is now a {kind} surface; edit it again with Convert to freeform (not_spline)"
-        )));
+    // An analytic face is taken on its exact form, and an offset on its certified net, only where
+    // Convert to freeform was picked.
+    if !freeform {
+        let kind = match kernel::nets::face_net(&mb.body, fi, usize::MAX) {
+            Err(NetRefused::NotSpline { kind }) => Some(format!("a {kind} surface")),
+            Ok(net) if net.offset => Some("kept as an offset of another surface".to_owned()),
+            _ => None,
+        };
+        if let Some(kind) = kind {
+            return Err(DocError::Invalid(format!(
+                "Edit Face can't follow its face: it is now {kind}; edit it again with Convert to freeform (not_spline)"
+            )));
+        }
     }
     let net = kernel::nets::edit_net(&mb.body, fi, usize::MAX)
         .map_err(|why| DocError::Invalid(format!("Edit Face can't follow its face: {} ({})", changed_face(&why), why.code())))?;

@@ -637,7 +637,7 @@ impl Writer {
         if !fast.is_empty() {
             r["unchecked_faces"] = json!(fast);
         }
-        // The faces held as a net fitted to an offset the kernel could not keep, each with its
+        // The faces held as a net fitted to an offset the kernel did not keep, each with its
         // fit's tolerance: the application's to keep, as the unchecked faces are (#32919).
         let fitted = b.body.fitted_faces();
         if !fitted.is_empty() {

@@ -1475,6 +1475,26 @@ pub fn offset_sheet(body: &Body, distance: f64) -> Result<()> {
 /// # Errors
 /// Those of [`offset_sheet`], the result's under `contract`.
 pub fn offset_sheet_with(body: &Body, distance: f64, contract: Contract) -> Result<()> {
+    offset_sheet_finished(body, distance, contract, |_, made, _| Ok(made))
+}
+
+/// [`offset_sheet_with`], each spline face's offset on its certified sheet, keeping its
+/// definition: its base, distance and bound (solidcraft#32919). A face with no certified sheet it
+/// can keep is as [`offset_sheet_with`] leaves it.
+///
+/// # Errors
+/// Those of [`offset_sheet_with`].
+pub fn offset_sheet_defined(body: &Body, distance: f64, contract: Contract) -> Result<()> {
+    offset_sheet_finished(body, distance, contract, certified_sheets)
+}
+
+/// [`offset_sheet_with`], its result finished by `finish` under the input's tolerance.
+fn offset_sheet_finished(
+    body: &Body,
+    distance: f64,
+    contract: Contract,
+    finish: impl Fn(&mut Kernel, Brep, f64) -> solidcore::Result<Brep>,
+) -> Result<()> {
     if !distance_ok(distance) {
         return Err(Error::Argument);
     }
@@ -1482,7 +1502,7 @@ pub fn offset_sheet_with(body: &Body, distance: f64, contract: Contract) -> Resu
         let expect = Expect::under(k, b, proof, contract)?;
         let tolerance = b.tolerance();
         match offset_brep_simple(k, b, offset_options(distance))
-            .and_then(|made| certified_sheets(k, made, tolerance))
+            .and_then(|made| finish(k, made, tolerance))
         {
             Ok(made) => match contract {
                 Contract::Proved => replace_keeping(k, b, made, expect, kept),
@@ -1584,8 +1604,8 @@ fn sheet_status(e: SolidError, index: &dyn Fn(EntityRef) -> Option<RecordEntity>
 /// shrunk): the convex edges extended until the moved faces meet, or (`round`) rounded with
 /// `distance` as the radius, which leaves every point of the result's surface `distance` from
 /// the body's (`SmApiOffsetBrepFull` with the results merged). A solid gives a closed manifold solid
-/// (the plain call's contract, [`finish_closed`]: a face with no certified sheet stays an offset
-/// surface). Each spline face's offset is its certified sheet, keeping its definition (#32919).
+/// (the plain call's contract, [`finish_closed`]: its faces are offset surfaces, as
+/// [`thicken`]'s are).
 ///
 /// # Errors
 /// [`Error::Argument`] for a distance not finite, zero or past 1e6, or a body that is not a
@@ -1602,7 +1622,6 @@ pub fn offset_solid(body: &Body, distance: f64, round: bool) -> Result<()> {
             extend_convex_edges: !round,
             ..offset_options(distance)
         };
-        let tolerance = b.tolerance();
         let mut outset = |k: &mut Kernel, x: &mut Brep| match offset_by_shell(k, x, options) {
             Ok(Some(made)) => Ok(made),
             Ok(None) => offset_brep_simple(k, x, options),
@@ -1629,7 +1648,7 @@ pub fn offset_solid(body: &Body, distance: f64, round: bool) -> Result<()> {
             }
             made => made,
         };
-        match made.and_then(|made| certified_sheets(k, made, tolerance)) {
+        match made {
             Ok(made) => replace_closed(k, b, made, Expect::SOLID),
             Err(e) => Ok(Err(status(e, &in_list(b)))),
         }

@@ -350,6 +350,34 @@ pub(crate) fn body_from_smlib_ordered(brep: &solidcraft_smlib::Brep) -> Result<(
     Ok((body.with_fitted_faces(fitted), Some(order)))
 }
 
+/// The body of `record`, what an edit of `body`'s faces `edited` made of its record on its offset
+/// faces' nets ([`on_offset_nets`]), with [`body_from_smlib_ordered`]'s order. Each offset face the
+/// edit left on its net keeps its definition again, in `record` too; one `body` has unchecked goes
+/// in with its bound as stated and comes out unchecked, never refused for want of a proof
+/// (#32919). The record's faces and edges are in `body`'s order.
+///
+/// [`on_offset_nets`]: solidcore_ops::surface_cvs::on_offset_nets
+pub(crate) fn body_from_edited_record(
+    body: &Body,
+    record: &mut solidcore_record::brep::Brep,
+    edited: &[usize],
+    what: &str,
+) -> Result<(Body, Option<solidcraft_smlib::history::Order>)> {
+    let kept = solidcore_ops::surface_cvs::keep_offset_definitions(body.record(), record, edited);
+    let unchecked: Vec<usize> = body.unchecked_faces().into_iter().filter(|f| kept.contains(f)).collect();
+    let smlib = solidcraft_smlib::Brep::from_record_unchecked(record, true, &unchecked).map_err(|e| crate::smlib_error(what, e))?;
+    let (result, order) = body_from_smlib_ordered(&smlib)?;
+    if unchecked.is_empty() {
+        return Ok((result, order));
+    }
+    // SMLib's own answer, wherever its order put each face, with or without this thread's rigor
+    let marks = match &order {
+        Some(order) => smlib.unchecked_faces(order).map_err(|e| crate::smlib_error(what, e))?,
+        None => unchecked,
+    };
+    Ok((result.with_unchecked_faces(marks), order))
+}
+
 /// With healing off, a complete trusted import (or its copy) keeps the record's
 /// face and edge order. A form that re-shares touching edges is numbered separately.
 fn complete_record_import(record: &solidcore_record::brep::Brep, brep: &solidcraft_smlib::Brep) -> bool {

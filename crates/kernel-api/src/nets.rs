@@ -18,6 +18,9 @@ pub const MAX_NET_POINTS: usize = 1 << 16;
 pub struct FaceNet {
     /// Whether the surface is rational: then `weights` holds each point's weight.
     pub rational: bool,
+    /// Whether the face is kept as an offset of another surface and this is the certified net that
+    /// stands for it: an edit of the net leaves the face a plain spline, no longer that offset.
+    pub offset: bool,
     /// Whether the face is less than its surface's whole natural box. The net is the whole
     /// surface's all the same.
     pub trimmed: bool,
@@ -72,7 +75,8 @@ pub enum NetRefused {
         faces: usize,
     },
     /// The face is not on a B-spline surface of its own: a plane, an analytic surface, a blend or
-    /// a sweep by its definition. `kind` names the surface (`plane`, `cylinder`, `blend`, ...).
+    /// a sweep by its definition (but for an offset, read on its net: [`FaceNet::offset`]). `kind`
+    /// names the surface (`plane`, `cylinder`, `blend`, ...).
     #[error("the face is a {kind} surface, not a B-spline surface, so it has no control net")]
     NotSpline {
         /// The kind of surface the face is on.
@@ -679,6 +683,7 @@ mod tests {
     fn a_point_is_found_by_its_u_and_v_index_and_none_past_the_net() {
         let net = FaceNet {
             rational: false,
+            offset: false,
             trimmed: false,
             same_sense: Some(true),
             degree: [1, 1],

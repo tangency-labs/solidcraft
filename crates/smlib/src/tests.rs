@@ -231,6 +231,7 @@ const ANSWERING: &[&str] = &[
     "stitch_at_requested_tolerance",
     "stitch_uncovered",
     "offset_sheet",
+    "offset_sheet_defined",
     "offset_sheet_joined",
     "turns_sharply",
     "classify_point",
@@ -425,6 +426,7 @@ fn every_entry_point_answers() {
     says("stitch_at_requested_tolerance", sheet.stitch_at_requested_tolerance(0.1));
     says("stitch_uncovered", sheet.stitch_uncovered(0.1));
     says("offset_sheet", sheet.offset_sheet(1.0));
+    says("offset_sheet_defined", sheet.offset_sheet_defined(1.0));
     says("offset_sheet_joined", sheet.offset_sheet_joined(1.0));
     assert!(sheet.offset_sheet_joined(f64::NAN).is_err());
     says("turns_sharply", sheet.turns_sharply(1.0));
