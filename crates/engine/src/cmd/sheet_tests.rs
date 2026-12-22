@@ -6729,6 +6729,88 @@ fn fold_raises_a_collar_round_an_opening_tab_by_tab() {
     assert!(rel(volume(&mut s), before) < 1e-9, "unfolded {} vs {before}", volume(&mut s));
 }
 
+/// #32955: the first fold leaves a notch across its bend and up the standing flange.
+/// Its top is 30 + 5 − (2.5 + 0.44 × 2.5) π/4 = 32.17257 mm above the base.
+/// A return with inside radius 6.2 needs another (6.2 + 0.44 × 2.5) π/4 above it.
+fn notched_flange(length: f64) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    for points in [json!([[0, 0], [length, 0], [length, 60], [0, 60]]), json!([[30, 10], [70, 10], [70, 30], [30, 30]])] {
+        run(&mut s, "sketch.line", json!({"points":points, "closed":true}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"base":true,"sketch":"Sketch1","profiles":[0]}));
+    run(&mut s, "sheet.fold", json!({"points":[[40,0,2.5],[40,30,2.5]],"radius":"2.5 mm","fixed":[10,10,2.5]}));
+    s
+}
+
+fn return_fold(z: f64) -> Value {
+    // The face in #32955 is at x = 40 − (2.5 + 0.44 × 2.5) π/4 + 2.5.
+    let x = 39.672_566_611_769;
+    json!({"points":[[x,0,z],[x,30,z]],"radius":"6.2 mm"})
+}
+
+#[test]
+fn fold_across_a_notched_flange_names_the_split_and_the_way_clear() {
+    let mut s = notched_flange(100.0);
+    let before = s.doc.to_json();
+    for (z, distance) in [(34.0, "3.906"), (37.9, "0.006")] {
+        let e = s.execute("sheet.fold", &return_fold(z)).unwrap_err().to_string();
+        assert!(e.contains("separate pieces") && e.contains(&format!("{distance} mm toward the side that stays")), "{e}");
+        assert!(!e.contains("toward the side that folds"), "{e}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+    let mut fixed_strips = return_fold(34.0);
+    fixed_strips["stays"] = json!("left");
+    let e = s.execute("sheet.fold", &fixed_strips).unwrap_err().to_string();
+    assert!(e.contains("more than one piece on its fixed side"), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+    // Move by exactly the amount printed in the refusal.
+    run(&mut s, "sheet.fold", return_fold(37.906));
+    assert!(one_valid_shell(&s));
+    // Flat volume plus 40 and 60 mm of quarter turns, each adding π/2 × 2.5² × (0.5 − 0.44) per mm.
+    let want = 13_058.904_862_25;
+    assert!((volume(&mut s) - want).abs() < 0.01);
+}
+
+#[test]
+fn fold_does_not_suggest_moving_the_zone_past_the_end_of_a_notched_flange() {
+    // Only 9 mm of material above the opening for an 11.467 mm bend.
+    let mut s = notched_flange(79.0);
+    let mut fold = return_fold(34.0);
+    fold["stays"] = json!("right");
+    let e = s.execute("sheet.fold", &fold).unwrap_err().to_string();
+    assert!(e.contains("separate pieces") && e.contains("too little room"), "{e}");
+    assert!(!e.contains("move the fold line"), "{e}");
+}
+
+#[test]
+fn fold_across_the_two_strips_of_a_notched_flange() {
+    let mut s = notched_flange(100.0);
+    let top = bbox(&mut s)["max"][2].as_f64().unwrap();
+    let fold = return_fold(26.4);
+    let x = fold["points"][0][0].as_f64().unwrap();
+    run(&mut s, "sheet.fold", fold);
+    assert!(one_valid_shell(&s));
+    // The base moved. Both ends of the top edge of the flange stayed in place.
+    let state = s.model.state();
+    let body = &state.bodies[0].body;
+    for y in [0.0, 60.0] {
+        assert!(
+            (0..body.vertex_count())
+                .filter_map(|v| body.vertex_point(v))
+                .any(|p| { (p.x - x).abs() < 5e-7 && (p.y - y).abs() < 5e-7 && (p.z - top).abs() < 5e-7 }),
+            "fixed corner missing at ({x}, {y}, {top})"
+        );
+    }
+    // This time both quarter turns span 40 mm. The flat blank holds (100 × 60 − 40 × 20) × 2.5 mm³.
+    let want = 13_047.123_889_80;
+    let actual = volume(&mut s);
+    assert!((actual - want).abs() < 0.01, "the two strips keep their material: {actual} vs {want}");
+    run(&mut s, "sheet.unfold", json!({}));
+    assert!((volume(&mut s) - 13000.0).abs() < 0.01);
+}
+
 /// The collar as #11903 draws it, each slit ending on the bend line: the slit's end lies in the
 /// bend zone, so the fold is refused naming that corner and how far to move the line, whichever
 /// side the fixed point lies on (on the tab's side, the other side's own reason, not that the
@@ -12387,12 +12469,12 @@ fn flange_segments_refuse_what_is_not_a_partition() {
             json!({"type":"base","sketch":"Base","segments":[{"from":0,"to":1}]}),
             "segments is only for edge flanges (a base or contour flange has no edge to divide)",
         ),
-        (edge(json!("x")), "edges[0].segments must list segments {from, to, angle?, height?, flip?}"),
+        (edge(json!("x")), "edges[0].segments must list segments {from, to, angle?, height?, flip?, relief?}"),
         (edge(json!([])), "edges[0].segments must list 1…64 segments"),
         (edge(Value::Array(many)), "edges[0].segments must list 1…64 segments"),
         (
             edge(json!([{"from":0,"to":0.5,"radius":"1 mm"},{"from":0.5,"to":1}])),
-            "edges[0].segments[0]: unknown key `radius` (a segment takes from, to, angle, height and flip)",
+            "edges[0].segments[0]: unknown key `radius` (a segment takes from, to, angle, height, flip and relief)",
         ),
         (edge(json!([{"to":0.5},{"from":0.5,"to":1}])), "edges[0].segments[0].from must be a fraction from 0 to 1"),
         (edge(json!([{"from":-0.1,"to":0.5},{"from":0.5,"to":1}])), "edges[0].segments[0].from must be a fraction from 0 to 1"),
@@ -12447,6 +12529,62 @@ fn flange_segments_refuse_what_is_not_a_partition() {
         )
         .unwrap_err();
     assert_eq!(error.to_string(), "not supported yet: segments on a curved edge (pick a straight edge of the sheet)");
+}
+
+/// Every way a junction relief can be wrong is refused with a message naming the edge and segment,
+/// and the design stays as it was: a relief is a request for a manufacturable flat pattern, so one
+/// that cannot be cut refuses the feature rather than shipping an unrelieved part (FR-13).
+#[test]
+fn flange_segment_reliefs_refuse_what_cannot_be_cut() {
+    let mut s = Session::default();
+    al2_base(&mut s);
+    let before = s.doc.to_json();
+    // A right-angle edge of the 200 mm side: 90° bends both, so the same-bend merge is exercised by
+    // the plain pair, and the narrow stretch by the third case.
+    let edge = |segments: Value| json!({"type":"edge","edges":[{"point":[100,0,2],"segments":segments}],"height":"20 mm","angle":"90 deg"});
+    let pair = |relief: Value| {
+        json!([{"from":0,"to":0.5,"angle":"90 deg","height":"20 mm","relief":relief},
+               {"from":0.5,"to":1,"angle":"90 deg","height":"15 mm"}])
+    };
+    for (params, want) in [
+        (edge(pair(json!({"width":"2 mm"}))), "edges[0].segments[0].relief needs a shape (straight, rectangular, obround, tear or notch)"),
+        (edge(pair(json!({"shape":"square"}))), "edges[0].segments[0].relief.shape must be straight, rectangular, obround, tear or notch"),
+        (
+            edge(pair(json!({"shape":"round"}))),
+            "edges[0].segments[0].relief.shape: a round relief is a closed hole and does not part the junction; use obround with a depth of half its width",
+        ),
+        (edge(pair(json!({"shape":"straight","width":"0.005 mm"}))), "edges[0].segments[0].relief.width 0.005 mm is below 0.01 mm"),
+        (edge(pair(json!({"shape":"straight","depth":"-1 mm"}))), "edges[0].segments[0].relief.depth must be at least 0"),
+        (
+            edge(json!([{"from":0,"to":0.5,"angle":"90 deg","height":"20 mm"},
+                        {"from":0.5,"to":1,"angle":"90 deg","height":"15 mm","relief":{"shape":"straight"}}])),
+            "edges[0].segments[1].relief: the last segment of an edge has no junction after it (put the relief on the segment that ends at the junction)",
+        ),
+        (
+            edge(json!([{"from":0,"to":0.5,"angle":"90 deg","height":"20 mm","relief":{"shape":"straight"}},
+                        {"from":0.5,"to":1,"angle":"90 deg","height":"20 mm"}])),
+            "edges[0].segments[0].relief: segments 1 and 2 are one bend (same angle, height and side), so there is no junction after segment 1",
+        ),
+        (
+            edge(pair(json!({"shape":"straight","depth":"100 mm"}))),
+            "edges[0].segments[0].relief: a depth of 100.000 mm is deeper than the material inboard of the junction (97.000 mm)",
+        ),
+        (
+            edge(pair(json!({"shape":"obround","depth":"0.5 mm"}))),
+            "edges[0].segments[0].relief: an obround relief needs a depth of at least half its width (1.000 mm)",
+        ),
+        (
+            edge(json!([{"from":0,"to":0.9925,"angle":"90 deg","height":"20 mm","relief":{"shape":"straight","width":"4 mm"}},
+                        {"from":0.9925,"to":1,"angle":"90 deg","height":"15 mm"}])),
+            "edges[0].segments[0].relief is 4.000 mm wide, wider than segment 2 (1.500 mm); make the segment wider or the relief narrower",
+        ),
+    ] {
+        let error = s.execute("sheet.flange", &params).unwrap_err();
+        let text = error.to_string();
+        let msg = text.strip_prefix("invalid parameters for `sheet.flange`: ").unwrap_or(&text);
+        assert_eq!(msg, want, "{params}");
+        assert_eq!(s.doc.to_json(), before, "{params}: the design is unchanged");
+    }
 }
 
 /// The spec's example: three segments (90°/20 mm, 90°/15 mm, 45°/15 mm) on one edge. Three bends,
@@ -13002,7 +13140,7 @@ fn flange_segments_a_sliver_only_edge_builds_the_whole_edge() {
             let solidcraft_doc::FeatureKind::SheetFlange { edges, .. } = &mut f.kind else { continue };
             for e in edges.iter_mut() {
                 if !e.segments.is_empty() {
-                    let at = |from: f64, to: f64| solidcraft_doc::FlangeSegment { from, to, angle: None, height: None, flip: None };
+                    let at = |from: f64, to: f64| solidcraft_doc::FlangeSegment { from, to, angle: None, height: None, flip: None, relief: None };
                     e.segments = vec![at(0.0, 2.5e-10), at(2.5e-10, 5e-10), at(5e-10, 7.5e-10), at(7.5e-10, 1e-9)];
                 }
             }
@@ -13062,7 +13200,7 @@ fn flange_segments_stored_bounds_outside_the_partition_are_refused() {
                     if !e.segments.is_empty() {
                         e.segments = list
                             .iter()
-                            .map(|&(from, to)| solidcraft_doc::FlangeSegment { from, to, angle: None, height: None, flip: None })
+                            .map(|&(from, to)| solidcraft_doc::FlangeSegment { from, to, angle: None, height: None, flip: None, relief: None })
                             .collect();
                     }
                 }
@@ -14584,6 +14722,133 @@ fn flange_set_backs_follow_parameters_and_bad_ones_are_refused() {
         let error = s.execute("sheet.flange", &p).unwrap_err().to_string();
         assert!(error.contains(why), "{p}: {error}");
         assert_eq!(s.doc.features.len(), features, "{p}");
+    }
+}
+
+/// A 100 x 60 plate drawn with `hole` (a closed polyline, or a circle by center and radius) near its
+/// edge along y 0, and a 26 mm flange set inside on that edge (2 mm sheet, R 2, K 0.44). The bend's
+/// axis lies R + T = 4 inside both surfaces, at y 4, z −2: the plate's surface (its top) meets the
+/// bend at its tangent line, y 4, and the sharp runs along the edge, y 0.
+fn plate_with_hole_by_a_flange(s: &mut Session, hole: Value) {
+    run(s, "sheet.manage_rules", json!({"name": "T", "thickness": "2 mm", "active": true, "bend_radius": "2 mm", "k_factor": 0.44}));
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(s, "sketch.line", json!({"points": [[0, 0], [100, 0], [100, 60], [0, 60]], "closed": true}));
+    match hole.get("center") {
+        Some(_) => run(s, "sketch.circle.center", hole),
+        None => run(s, "sketch.line", hole),
+    };
+    run(s, "sketch.finish", json!({}));
+    run(s, "sheet.flange", json!({"type": "base", "sketch": "Base", "profiles": [{"point": [10, 30]}]}));
+    run(s, "sheet.flange", json!({"type": "edge", "height": 26, "angle": 90, "position": "inside", "edges": [[30, 0, 0]]}));
+}
+
+/// The point `rho` from the bend's axis (y 4, z −2) on the ray `deg` degrees round from the plate
+/// toward the flange, `x` along the bend.
+fn on_the_bend(x: f64, deg: f64, rho: f64) -> solidcraft_kernel::api::Vec3 {
+    let phi = deg.to_radians();
+    solidcraft_kernel::api::Vec3::new(x, 4.0 - rho * phi.det_sin(), -2.0 + rho * phi.det_cos())
+}
+
+/// A slot drawn through the plate where the flange's bend runs (x 50 to 56, from y 10 down to y 1,
+/// past the bend's tangent line at y 4) runs on into the bend, square through the sheet: the
+/// plate's surface holds it up to 3 past the tangent line, which the ray atan(3/4) = 36.87° round
+/// the bend meets, so the bend is cut through on every ray short of that, at every depth, and
+/// whole past it. Before, the bend kept its material there and the slot stopped at the tangent
+/// line.
+#[test]
+fn a_slot_drawn_where_a_flanges_bend_runs_is_cut_on_through_the_bend() {
+    use solidcraft_kernel::PointClass::{Inside, Outside};
+    let mut s = Session::default();
+    plate_with_hole_by_a_flange(&mut s, json!({"points": [[50, 1], [56, 1], [56, 10], [50, 10]], "closed": true}));
+    let body = &s.model.state().bodies[0].body;
+    let at = |p: solidcraft_kernel::api::Vec3| body.classify_point(p).unwrap();
+    // Through the plate, and beside it.
+    assert_eq!((at(solidcraft_kernel::api::Vec3::new(53.0, 6.0, 1.0)), at(solidcraft_kernel::api::Vec3::new(48.0, 6.0, 1.0))), (Outside, Inside));
+    for rho in [2.1, 3.0, 3.9] {
+        assert_eq!(
+            (at(on_the_bend(53.0, 20.0, rho)), at(on_the_bend(53.0, 36.0, rho)), at(on_the_bend(53.0, 38.0, rho)), at(on_the_bend(48.0, 20.0, rho))),
+            (Outside, Outside, Inside, Inside),
+            "{rho} from the bend's axis"
+        );
+    }
+}
+
+/// A round hole drawn through the plate where the flange's bend runs (Ø4 at (60, 3)) runs on into
+/// the bend square through the sheet, as the plate's surface holds it: the ray atan(1/2) = 26.57°
+/// round the bend meets the plate's surface 2 past the tangent line (y 2), where the circle is
+/// 2√3/2 = 1.732 either side of x 60. So on that ray, at every depth, the bend is cut through
+/// within 1.70 of x 60 and whole 1.76 from it.
+#[test]
+fn a_round_hole_drawn_where_a_flanges_bend_runs_is_cut_on_through_the_bend() {
+    use solidcraft_kernel::PointClass::{Inside, Outside};
+    let mut s = Session::default();
+    plate_with_hole_by_a_flange(&mut s, json!({"center": [60, 3], "radius": 2}));
+    let body = &s.model.state().bodies[0].body;
+    let at = |p: solidcraft_kernel::api::Vec3| body.classify_point(p).unwrap();
+    assert_eq!(at(solidcraft_kernel::api::Vec3::new(60.0, 4.5, 1.0)), Outside);
+    let deg = 0.5f64.det_atan().to_degrees();
+    for rho in [2.1, 3.0, 3.9] {
+        assert_eq!(
+            (at(on_the_bend(58.3, deg, rho)), at(on_the_bend(61.7, deg, rho)), at(on_the_bend(58.24, deg, rho)), at(on_the_bend(61.76, deg, rho))),
+            (Outside, Outside, Inside, Inside),
+            "{rho} from the bend's axis"
+        );
+        // Its deepest point is 3 past the tangent line, on the ray 36.87° round.
+        assert_eq!((at(on_the_bend(60.0, 36.0, rho)), at(on_the_bend(60.0, 38.0, rho))), (Outside, Inside), "{rho} from the bend's axis");
+    }
+}
+
+/// `sheet-slot-under-bend-0.66.0.sc` is the slot above, saved with its model by the 0.66.0
+/// release, before a hole drawn where a bend runs was cut on through it: 16470.478 mm³, the bend
+/// whole under the slot. Cut on, the bend loses the 6 mm wide wedge between radii 2 and 4 short of
+/// the ray atan(3/4), 6 · atan(3/4)/2 · (4² − 2²) = 23.166 mm³. A window shows the saved model at
+/// once and rebuilds it beside the window, keeping each feature's saved result while its kernel
+/// result numbers are this build's and its fingerprint matches. 0.66.0's numbers are older, so its
+/// sheet is rebuilt; the same file with its results numbered as this build numbers them (a build
+/// after 0.66.0 and before the slot was cut on) is rebuilt only by the sheet kinds'
+/// `"sheet-cut-under-bend-20684"` salt. Either way the body came out differently, so the saved one
+/// is kept and said; Undo shows the cut bend.
+#[test]
+fn a_slot_under_a_bend_saved_by_0_66_0_says_it_came_out_differently() {
+    use std::io::{Read as _, Write as _};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("slot-under-bend.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-slot-under-bend-0.66.0.sc")).unwrap();
+    // The same file with each feature's result tag at this build's numbers.
+    let retagged = dir.path().join("retagged.sc");
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+    let mut out = zip::ZipWriter::new(std::fs::File::create(&retagged).unwrap());
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let name = entry.name().unwrap().to_string();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        if name == "cache/model.json" {
+            let mut cache: Value = serde_json::from_slice(&data).unwrap();
+            for feature in cache["model"]["features"].as_array_mut().unwrap() {
+                for (family, number) in feature["results"].as_object_mut().unwrap() {
+                    let family = solidcraft_kernel::result_versions::Family::named(family).unwrap();
+                    *number = json!(solidcraft_kernel::result_versions::version(family));
+                }
+            }
+            data = serde_json::to_vec(&cache).unwrap();
+        }
+        out.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        out.write_all(&data).unwrap();
+    }
+    out.finish().unwrap();
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap_or_default();
+    let saved = 16470.478;
+    let cut = 6.0 * 0.75f64.det_atan() / 2.0 * (4.0 * 4.0 - 2.0 * 2.0);
+    for file in [path, retagged] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
+        assert_eq!(s.model.recomputed, 0, "{file:?} shown as saved at once");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{file:?}: {said:?}");
+        assert!((volume(&mut s) - saved).abs() < 0.01, "{file:?} kept as saved: {}", volume(&mut s));
+        run(&mut s, "edit.undo", json!({}));
+        assert!((volume(&mut s) - (saved - cut)).abs() < 0.01, "{file:?} rebuilt, the bend cut under the slot: {}", volume(&mut s));
     }
 }
 

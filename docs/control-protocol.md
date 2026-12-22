@@ -478,7 +478,7 @@ app has replaced it: it names another port, or another app now holds that port's
 Flatpak windows, each with its own loopback, can listen on the same port number). It holds only
 the port, never the token. `solidcraft-cli mcp` with no
 arguments reads it, checks that something listens there and bridges to that app; with no app
-running, or with `--headless`, it runs a session of its own. `--connect HOST:PORT` and the
+running, or with `--headless`, it runs a session of its own. `--connect 127.0.0.1:PORT` (only an address on this machine: loopback or `localhost`) and the
 other arguments still decide first. With several windows open, the most recently started one is
 the one found; use `--connect` for another.
 
@@ -576,11 +576,13 @@ An ordinary request still runs after the client hangs up, and a change still app
 a timeout. `control.running` lists the request until the app answers it. Its reply is lost with
 the connection.
 
-`control.pending` answers only for its own connection, but both it and `control.running` add a
-`background` list while the app runs work no connection owns that holds others out: a plugin package
-job (`plugin.install`, `plugin.remove`) with its `command`, `subject` (the archive or plugin),
-`running_s` and `ends_by_itself_in_s`. Such a job is abandoned after five minutes and the next
-install or removal then runs. `control.running` answers for the whole
+`control.pending` answers for its own connection. When that has no pending request (nothing running, and no finished reply waiting to be collected), it also lists the
+requests of other connections in `others`, as `control.running` shows them. A finished reply that was
+not collected is returned first, without `others`; the next call lists them. Both it and
+`control.running` add a `background` list while the app runs work no connection owns that holds
+others out: a plugin package job (`plugin.install`, `plugin.remove`) with its `command`, `subject`
+(the archive or plugin), `running_s` and `ends_by_itself_in_s`. Such a job is abandoned after
+five minutes and the next install or removal then runs. `control.running` answers for the whole
 app, the same on every connection, at once (it never waits behind a running request, and a
 connection may ask it while it is `busy`): every request the app has been sent and has not
 answered yet, oldest first, from any connection, including one whose connection has since
@@ -658,9 +660,18 @@ reply without `param_check` as unchecked. The bridged MCP server asks once per c
 ### Cancelling a request
 
 `control.cancel {id?}` cancels the request the connection still waits for: the timed-out one
-`control.pending` reports (`id`, when given, must name it). A connection can only cancel its own
-requests; another id is refused with `nothing to cancel: request … is not running on this
-connection`. What happens depends on where the request is:
+`control.pending` reports (`id`, when given, must name it). Without `connection`, a connection
+cancels only its own requests; another id is refused with `nothing to cancel: request … is not
+running on this connection`. `control.cancel {connection, id?}` names a request another connection
+of the same app has running, as `control.running` lists it (`id` picks one when that connection has
+several; without it the oldest is taken): an agent that reconnected can stop what its old
+connection left running. Read the caller's own finished reply first (`control.pending`), or call from a fresh
+connection: a reply that was not collected is consumed by the call, which then answers for the caller's own request
+(`cancelled: null` with that reply when `id` is left out, a refusal when `id` names another request) and cancels nothing on the
+other connection. It ends as the request's own connection would end it, as described next.
+The reply is `{"cancelled": id, "connection", "by", "method", "outcome", "note"}`, or `nothing to
+cancel: connection N has no such request running` when it is not there, and that connection reads
+the result with its own `control.pending`. What happens depends on where the request is:
 
 - **Waiting its turn** (behind a design change that computes, a file opening, the agent cursor):
   it is removed and never runs. `{"cancelled": <id>, "method": …, "outcome": "removed", "note":
@@ -1468,6 +1479,7 @@ One setting per line, sorted by name. A change that adds a setting adds its own 
 - `frame_rate_details` (default false: with the frame rate, a frame-time graph of the frames drawn with the triangles over it, a frame-time histogram and what the GPU drew; clicking the readout switches it)
 - `free_orbit_key` (`none` (default), `alt`, `ctrl`: holding this key when a mouse orbit drag starts makes that drag the other orbit style, free where the orbit is turntable and turntable where `free_orbit` is on, for the whole drag while `nav_drag_keeps_mode` is on (off: the keys held at each moment decide); a key the mouse mapping already needs for the orbit, such as Alt in the Maya mapping, does nothing; #20917)
 - `roll_key` (`none` (default), `alt`, `ctrl`: holding this key when a mouse orbit drag starts makes that drag roll the view about the line of sight through the orbit point, as far as the pointer goes around that point, like a dial, for the whole drag while `nav_drag_keeps_mode` is on; a key the mouse mapping already needs for the orbit does nothing; while it is the same key as `free_orbit_key`, the free-orbit key wins and this does nothing; #22691)
+- `level_key` (`none` (default), `alt`, `ctrl`, or a key's name, such as `K`, `7`, `Space` or `F7`: while this key is held during a free orbit mouse drag or a two-finger trackpad orbit, the orbit turns sideways about the world's up axis and keeps the horizon level, easing out a roll the view had as the pointer moves; up and down still go on over the top; let go, it is a free orbit again, whatever `nav_drag_keeps_mode` says; a key that the mouse mapping needs, that is a command's shortcut (alone or with Shift), or that `free_orbit_key` or `roll_key` has is refused with an error naming what has it, and one taken later does nothing; #29141)
 - `graphics_adapter` (exact card name, or empty for Automatic; applies after restart; `WGPU_ADAPTER_NAME` takes precedence)
 - `graphics_backend` (native Graphics API: `auto` by default; Windows: `dx12`, `vulkan`, `gl`; macOS: `metal`; Linux: `vulkan`, `gl`. Saved before graphics initialization and applied on restart. Existing manual comma lists are preserved until an explicit API change. `{"button":"restart_graphics"}` asks about unsaved designs, then restarts with the saved API; unavailable in the browser or under an explicit launch override.)
 - `ground_shadow_follows_model` (Graphics, default false): raised models cast their ground shadow on the origin ground plane; true restores the shadow below the lowest visible body. Both modes keep the shadow below bodies extending beneath the origin, and follow the selected up axis.
@@ -1827,3 +1839,13 @@ the close and keeps every remaining tab open, including tabs already saved succe
 `engine.execute` save commands continue to require paths and never open pickers.
 With `ui.prefs {"save_prompt_one_at_a_time":true}`, the previous individual prompts
 are used instead (default: false). One unsaved target always uses the original prompt.
+
+Command catalogue entries (`engine.commands`, `solidcraft-cli commands`, and MCP
+`list_commands` with `compact: false`) include `ribbon`, a list of default built-in
+placements `{tab, group, label, in_menu}`. Names are English captions; `in_menu`
+marks a group menu entry rather than a promoted button. For example, `sketch.create`
+includes Model › Sketch › New Sketch, and `parameters.change` includes Configure.
+An empty list means the command has no ribbon placement. These defaults precede
+user customisation and responsive overflow. The existing `label`, `tab`, and
+`panel` fields retain the command's own label and legacy categories; they do not
+describe ribbon placement. MCP field projections can omit `ribbon`.

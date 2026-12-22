@@ -79,7 +79,7 @@ serde_json = { workspace = true }
 # The Windows launcher (src/bundle_stub.rs) leaves Ctrl+C to the app through a safe API (already in
 # the tree through the app).
 [target.'cfg(windows)'.dependencies]
-signal-hook = { version = "0.4.5", default-features = false }
+signal-hook = { workspace = true, default-features = false }
 
 [dev-dependencies]
 # Every command family installed when a test binary loads (engine-app's `test-support`), so no
@@ -89,7 +89,7 @@ solidcraft-engine-app = { workspace = true, features = ["test-support"] }
 image = { workspace = true }
 # Tests measure meshes at their own tolerances.
 solidcraft-kernel = { workspace = true }
-wat = "1"
+wat = { workspace = true }
 # The naming corpus opens design files without their model cache to compare kernels.
 zip = { workspace = true }
 
