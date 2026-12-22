@@ -5467,6 +5467,11 @@ fn export_with_threads_modelled(s: &mut Session, p: &Value, which: &crate::schem
 /// says so). Each must be a body as the design places it, the names `inspect.measure` lists: one
 /// that is none is refused, naming it, rather than left out of the file without a word.
 fn named_bodies(s: &Session, cmd: &str, p: &Value) -> Result<Vec<String>> {
+    // Saving preserves unknown inputs, but an export (including one beside a native
+    // save) would use the geometry built without them and could replace a good file.
+    if s.doc.newer_file.as_ref().is_some_and(|file| file.any_unread_field_in("features", |_| true)) {
+        return Err(bad(cmd, "update SolidCraft before exporting: this version could not read all the feature inputs"));
+    }
     let bodies = string_list(cmd, p, "bodies")?;
     if !bodies.is_empty() {
         let world = s.world_state()?;
@@ -9401,6 +9406,48 @@ Shape { geometry Box { size 2 2 2 } }",
         assert!(session.execute("file.save", &json!({})).is_err(), "the next save would replace the original through its backup");
         assert_eq!(std::fs::read(&source).unwrap(), original);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Simulate a reader one version behind a new Parting Draft input. A native save
+    /// preserves it, but a derivative of the visible solid would lose its taper.
+    #[test]
+    fn unread_parting_draft_input_protects_the_parameter_and_sibling_exports() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("mold.sc");
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length":40,"width":30,"height":30,"corner":[-20,-15,-10]})).unwrap();
+        s.execute("parameters.add", &json!({"name":"back","expression":"6 deg"})).unwrap();
+        s.execute("solid.parting_draft", &json!({"plane":"XY","angle":3,"method":"shrink"})).unwrap();
+        let mut file: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        file["format"] = json!(solidcraft_doc::format::format_string(solidcraft_doc::format::FORMAT + 1));
+        let open = |v: &Value| Session::opened(Document::from_json(&v.to_string()).unwrap(), None);
+        // A newer version by itself is fine.
+        open(&file).execute("file.export", &json!({"path":path.with_extension("step")})).unwrap();
+        file["features"][1]["future_angle"] = json!("2 * back");
+        file["future_metadata"] = json!("front");
+        let mut opened = open(&file);
+        opened.execute("parameters.add", &json!({"name":"front","expression":"3 deg"})).unwrap();
+        opened.execute("parameters.rename", &json!({"name":"front","new_name":"top_angle"})).unwrap();
+        let rename = json!({"name":"back","new_name":"tilt"});
+        let err = opened.execute("parameters.rename", &rename).unwrap_err();
+        assert!(err.to_string().contains("unread input"), "{err}");
+        for ext in ["step", "stl", "3mf"] {
+            let sibling = path.with_extension(ext);
+            std::fs::write(&sibling, b"previous export").unwrap();
+            let err = opened.execute("file.export", &json!({"path":sibling})).unwrap_err();
+            assert!(err.to_string().contains("feature inputs"), "{err}");
+        }
+        let reply = opened.execute("file.save_as", &json!({"path":path,"also_export":["step","stl","3mf"]})).unwrap();
+        let exports = reply["also_exported"].as_array().unwrap();
+        assert_eq!(exports.len(), 3);
+        assert!(exports.iter().all(|e| e["error"].as_str().is_some_and(|s| s.contains("feature inputs"))), "{reply}");
+        for ext in ["step", "stl", "3mf"] {
+            assert_eq!(std::fs::read(path.with_extension(ext)).unwrap(), b"previous export");
+        }
+        let saved = solidcraft_io::read_design(&std::fs::read(path).unwrap()).unwrap();
+        let raw: Value = serde_json::from_str(&saved.to_json()).unwrap();
+        assert_eq!(raw["features"][1]["future_angle"], "2 * back");
+        assert_eq!(raw["params"][0]["name"], "back");
     }
 
     #[test]
