@@ -5737,6 +5737,44 @@ fn a_failed_save_leaves_the_drawing_file_as_it_was() {
     assert_eq!((saved.name.as_str(), saved.sources[0].path.as_deref()), ("Renamed", Some("bracket.scprt")));
 }
 
+/// Putting the drawing files back removes the file the save made, not a link to it, leaves a file
+/// that can't be read as it was, and says nothing of a file the save never changed.
+#[cfg(unix)]
+#[test]
+fn a_failed_save_keeps_a_drawing_files_link_and_what_it_cannot_read() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let folder = Folder::new("drawing-file-failed-save-unix");
+    let (part, taken) = (folder.path("bracket.scprt"), folder.path("taken.scprt"));
+    let (held, link, target) = (folder.path("held"), folder.path("bracket.scdwg"), folder.path("held/bracket.scdwg"));
+    std::fs::create_dir(&held).unwrap();
+    std::fs::create_dir(&taken).unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+    let mut s = design();
+    run(&mut s, "file.save_as", json!({"path": part}));
+    run(&mut s, "drawing.create", json!({"name": "Bracket drawing"}));
+    run(&mut s, "drawing.save_file", json!({"path": link}));
+    run(&mut s, "file.save", json!({}));
+    let mode = |path: &str, mode: u32| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+
+    std::fs::remove_file(&target).unwrap();
+    refused(&mut s, "file.save_as", json!({"path": taken}));
+    assert!(std::fs::symlink_metadata(&link).is_ok_and(|m| m.file_type().is_symlink()), "the link stays");
+    assert!(!std::path::Path::new(&target).exists(), "the file the save made is gone");
+
+    run(&mut s, "file.save", json!({}));
+    let before = std::fs::read(&target).unwrap();
+    run(&mut s, "drawing.set", json!({"name": "Renamed"}));
+    mode(&target, 0o200);
+    refused(&mut s, "file.save_as", json!({"path": taken}));
+    mode(&target, 0o600);
+    assert_eq!(std::fs::read(&target).unwrap(), before, "a file that can't be read is not written over");
+
+    mode(&held, 0o500);
+    let why = refused(&mut s, "file.save", json!({}));
+    mode(&held, 0o700);
+    assert!(!why.contains("could not be put back"), "{why}");
+}
+
 /// The web app renames a stored drawing file: the design that keeps its drawing there saves to
 /// the new file from then on, not to the old name again.
 #[test]
