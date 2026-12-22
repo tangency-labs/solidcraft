@@ -527,7 +527,7 @@ fn exact_class(k: &Kernel, surface: &Surface, tolerance: f64) -> Result<Option<E
         return Ok(net::Net::of(k, surface, tolerance)?.map(|n| Exact::Net(std::rc::Rc::new(n))));
     };
     let equation = support.implicit();
-    let Some(form) = crate::blend::fillet_section::station::as_b_spline(k, surface)? else {
+    let Some(form) = as_b_spline(k, surface)? else {
         return Ok(None);
     };
     if !implicit::lies_on(&form, &equation)? {
@@ -4011,7 +4011,7 @@ fn kept_rail_corner(
     let Some(surface) = crate::topology::face::p2::surface(b, face)? else {
         return Ok(None);
     };
-    let Some(form) = crate::blend::fillet_section::station::as_b_spline(k, surface)? else {
+    let Some(form) = as_b_spline(k, surface)? else {
         return Ok(None);
     };
     if !net.keeps_trim_parameters(&form) {
@@ -5154,7 +5154,7 @@ fn form_gap_from(k: &Kernel, surface: &Surface, class: &Surface) -> Result<Optio
     let Some(support) = AnalyticSupport::of(class) else {
         return Ok(Some(0.0));
     };
-    let Some(form) = crate::blend::fillet_section::station::as_b_spline(k, surface)? else {
+    let Some(form) = as_b_spline(k, surface)? else {
         return Ok(None);
     };
     let equation = support.implicit();
@@ -7271,13 +7271,10 @@ mod tests {
     /// The round's exact rational form with no analytic label: its bare net.
     fn bare_net(k: &Kernel, b: &Brep, round: FaceId) -> Surface {
         Surface::from(
-            crate::blend::fillet_section::station::as_b_spline(
-                k,
-                b.face(round).unwrap().surface.as_ref().unwrap(),
-            )
-            .unwrap()
-            .unwrap()
-            .into_owned(),
+            as_b_spline(k, b.face(round).unwrap().surface.as_ref().unwrap())
+                .unwrap()
+                .unwrap()
+                .into_owned(),
         )
     }
 
@@ -9456,9 +9453,7 @@ mod tests {
         let bound = |base: f64, top: f64, delta: [f64; 2]| {
             let cone =
                 Surface::from(ap::create_cone_surface(&k, Point3::ZERO, base, top, 100.0).unwrap());
-            let form = crate::blend::fillet_section::station::as_b_spline(&k, &cone)
-                .unwrap()
-                .unwrap();
+            let form = as_b_spline(&k, &cone).unwrap().unwrap();
             let equation = AnalyticSupport::of(&cone).unwrap().implicit();
             implicit::distance_bound(&form, &equation, delta).unwrap()
         };
