@@ -311,6 +311,15 @@ mod tests {
     use crate::surface::procedural_blend::BlendDefinitionInput;
     use crate::surface::surface::Surface;
 
+    /// The radius `r0` to `r1` along `[0, 1]`, one radius all along where they are equal.
+    fn law_of([r0, r1]: [f64; 2]) -> BSplineCurve {
+        let [a, b] = [r0, r1].map(|r| Point3::new(r, 0.0, 0.0));
+        if r0 == r1 {
+            return BSplineCurve::create_degenerate_curve(3, a).unwrap();
+        }
+        BSplineCurve::create_line_segment(3, a, b).unwrap()
+    }
+
     /// A ball of radius `r0` to `r1` rolling 20 along the edge of a wedge of `degrees`, on
     /// `bow` off the line of its centres at the leader's middle; its supports as planes, or as
     /// the same planes' B-splines, which the closed form does not read. Its net is S's own.
@@ -361,12 +370,7 @@ mod tests {
         } else {
             BSplineCurve::create_line_segment(3, c0 + Vec3::new(0.0, bow, 0.0), c1).unwrap()
         };
-        let law = BSplineCurve::create_line_segment(
-            3,
-            Point3::new(r0, 0.0, 0.0),
-            Point3::new(r1, 0.0, 0.0),
-        )
-        .unwrap();
+        let law = law_of([r0, r1]);
         let net = cone_net(rails[0], rails[1], [c0, c1]);
         let input = BlendDefinitionInput {
             supports: [&supports[0], &supports[1]],
@@ -425,7 +429,7 @@ mod tests {
         .unwrap()
     }
 
-    const CASES: [(f64, [f64; 2]); 7] = [
+    const CASES: [(f64, [f64; 2]); 8] = [
         (90.0, [4.0, 6.0]),
         (90.0, [4.9, 5.1]),
         (90.0, [6.0, 4.0]),
@@ -433,6 +437,8 @@ mod tests {
         (60.0, [1.0, 5.0]),
         (150.0, [1.0, 8.0]),
         (120.0, [3.0, 3.001]),
+        // one radius all along: the cone is a cylinder
+        (90.0, [3.0, 3.0]),
     ];
 
     /// The closed form's value and partials are the general system's, solved on the same planes
@@ -558,6 +564,89 @@ mod tests {
                     assert!(gap < 1.0e-12, "{degrees} {radii:?} at {t}: {gap:e}");
                 }
             }
+        }
+    }
+
+    /// A ball whose radius comes to nothing at an end, or that stands on two planes folded shut or
+    /// opened flat, has no closed form. Between two radii above 0 a linear law has none that is
+    /// not; and a radius cannot change as fast as the centre moves, where the balls have no
+    /// envelope: the centre stands the radius off both planes, so it would move square to both,
+    /// which only planes that are parallel allow.
+    #[test]
+    fn a_ball_of_no_size_or_between_parallel_planes_has_no_closed_form() {
+        let k = Kernel::default();
+        // the definition of a ball of these radii, its centres and planes where they belong
+        let ball = |degrees: f64, [r0, r1]: [f64; 2]| {
+            let mut def = rolled(&k, 90.0, [4.0, 6.0], true, 0.0).definition().clone();
+            let half = 0.5 * degrees.to_radians();
+            let (sin, cos) = (crate::math::det::sin(half), crate::math::det::cos(half));
+            for (support, up) in def.supports.iter_mut().zip([1.0, -1.0]) {
+                **support = Surface::from(Plane::new(
+                    Vec3::ZERO,
+                    Vec3::new(cos, up * sin, 0.0),
+                    Vec3::new(0.0, 0.0, up),
+                    Vec2::new(1.0, 1.0),
+                    &Extent2d::from_bounds(-40.0, -40.0, 80.0, 40.0),
+                ));
+            }
+            let line = |a: Vec3, b: Vec3| BSplineCurve::create_line_segment(3, a, b).unwrap();
+            let centre = |r: f64, z: f64| Vec3::new(r / sin, 0.0, z);
+            def.leader = line(centre(r0, 0.0), centre(r1, 20.0));
+            def.law = Some(law_of([r0, r1]));
+            LinearBall::of(&def)
+        };
+        for (degrees, radii) in CASES {
+            assert!(ball(degrees, radii).is_some(), "{degrees} {radii:?}");
+        }
+        for (degrees, radii) in [
+            (90.0, [4.0, 0.0]),
+            (90.0, [0.0, 4.0]),
+            (90.0, [4.0, -1.0]),
+            (0.05, [1.0, 2.0]),
+            (179.95, [1.0, 2.0]),
+        ] {
+            assert!(ball(degrees, radii).is_none(), "{degrees} {radii:?}");
+        }
+    }
+
+    /// The bound a lift gives its callers has the net's rounding in it: the lift of the round's
+    /// contact line on the blend is the lift on its net and that distance more. A net off its
+    /// definition by more than rounding is refused.
+    #[test]
+    fn a_lift_on_the_blend_is_its_nets_and_the_rounding() {
+        use crate::curve::curve::Curve;
+        use crate::geom::extent1d::Extent1d;
+        use crate::surface::surface::exact_pieces::certified_lift;
+        let k = Kernel::default();
+        for (degrees, radii) in CASES {
+            let mut own = rolled(&k, degrees, radii, true, 0.0);
+            let stated = own.exact_net().unwrap().distance;
+            assert!(stated > 0.0);
+            let net = own.net().copy();
+            let at = |s: f64| {
+                net.evaluate(Point2::new(s, 0.0), 0, 0, EvaluateFlags::default())
+                    .unwrap()[0][0]
+            };
+            let rail = Curve::from(BSplineCurve::create_line_segment(3, at(0.0), at(1.0)).unwrap());
+            let trim = Curve::from(
+                BSplineCurve::create_line_segment(2, Vec3::ZERO, Point3::new(1.0, 0.0, 0.0))
+                    .unwrap(),
+            );
+            let along = Extent1d::from_min_max(0.0, 1.0);
+            let lift = |on: &Surface| certified_lift(&k, on, &trim, &rail, along, 1.0e-6);
+            let plain = lift(&Surface::from(net.copy())).unwrap();
+            let whole = lift(&Surface::from(own.clone())).unwrap();
+            assert!(
+                whole >= plain + stated && whole <= plain + 1.01 * stated + 1.0e-15,
+                "{degrees} {radii:?}: {whole:e} of {plain:e} and {stated:e}"
+            );
+            let place = crate::geom::axis2_placement::Axis2Placement::from_stored(
+                Vec3::new(0.0, 1.0e-8, 0.0),
+                Vec3::X,
+                Vec3::Y,
+            );
+            own.net_mut().transform(&place, None).unwrap();
+            assert!(lift(&Surface::from(own)).is_err(), "{degrees} {radii:?}");
         }
     }
 
