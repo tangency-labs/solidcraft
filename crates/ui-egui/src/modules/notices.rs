@@ -152,7 +152,7 @@ impl Notices {
                 if *error {
                     n.severity = Severity::Error;
                 }
-                if app.status_undo {
+                if app.offers_undo() {
                     n.action("undo", message("Undo"), ActionRef::Command { id: "edit.undo".into(), params: Some(serde_json::json!({})) }, None, None);
                 } else {
                     if app.status_save_sc {

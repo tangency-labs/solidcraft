@@ -2603,6 +2603,29 @@ fn a_slot_made_by_filleting_names_both_ends_it_uses_up() {
     assert!(area.len() == 1 && close(area[0], 100.0 + std::f64::consts::PI * 25.0), "{area:?}");
 }
 
+/// #35963: a later corner of the same call may name, as `a`, the construction line an earlier one
+/// leaves. When it uses that line up too, the reply names only the user's own line, with the
+/// construction line that is in the sketch at the end.
+#[test]
+fn a_used_up_lines_construction_line_is_one_the_sketch_has() {
+    // The id the construction line gets, from the same first corner alone.
+    let mut s = new_sketch();
+    let l = outline_with_a_short_wall(&mut s);
+    let f = run(&mut s, "sketch.fillet", json!({"a": l[0], "b": l[1], "radius": 5}));
+    let first = f["used_up_lines"][0]["construction"].as_str().unwrap().to_string();
+    let mut s = new_sketch();
+    let l = outline_with_a_short_wall(&mut s);
+    let f = run(&mut s, "sketch.fillet", json!({"points": [{"a": l[0], "b": l[1]}, {"a": first, "b": l[2]}], "radius": 5}));
+    let sk = sketch(&s);
+    assert!(sk.curve_index(&first).is_none(), "the second corner used it up: {f}");
+    let used = f["used_up_lines"].as_array().unwrap();
+    assert_eq!(used.len(), 1, "one line of the user's went: {f}");
+    assert_eq!(used[0]["line"], json!(l[1]), "{f}");
+    let left = used[0]["construction"].as_str().unwrap();
+    assert!(sk.curve_index(left).is_some_and(|c| sk.curves[c].construction), "`{left}` is in the sketch: {f}");
+    assert!(!f["warning"].as_str().unwrap().contains(&first), "{f}");
+}
+
 /// A radius refused for a square 25.4 mm (1 in) on a side, in a design of `units`: by a rounded rectangle on a copy of
 /// it, or by a fillet of its corner.
 fn radius_refused(units: &str, rounded: bool, radius: &str) -> String {

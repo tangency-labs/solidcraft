@@ -4107,11 +4107,18 @@ struct UsedUp {
 
 impl UsedUp {
     /// Taken from every corner's outcome. Of the constraints that went with the lines, only those
-    /// in `held` (in the sketch before the fillet) are named.
+    /// in `held` (in the sketch before the fillet) are named. A construction line one corner left
+    /// and a later one used up is not a line of the user's: the entry it stood in for takes what
+    /// the later corner left in its place.
     fn of(kept: &mut [CornerKept], held: &std::collections::BTreeSet<String>) -> Self {
         let mut out = Self::default();
         for k in kept {
-            out.lines.append(&mut k.used_up);
+            for used in k.used_up.drain(..) {
+                match out.lines.iter_mut().find(|l| l.construction.as_ref() == Some(&used.line)) {
+                    Some(earlier) => earlier.construction = used.construction,
+                    None => out.lines.push(used),
+                }
+            }
             out.released.extend(k.dropped.drain(..).filter(|(id, _)| held.contains(id)).map(|(id, kind)| json!({"id": id, "kind": kind})));
         }
         out

@@ -5295,6 +5295,20 @@ impl SolveApp {
         self.status_is_tool_hint = false;
         self.status_undo = false;
         self.status_save_sc = false;
+        self.notice_frame.status_history = self.undo_history();
+    }
+
+    /// The history Undo goes through now: the design's session and, in it, the open drawing or
+    /// the model ([`solidcraft_engine::Session::history_part`]).
+    fn undo_history(&self) -> (u64, Option<u64>) {
+        (self.session.uid, self.session.history_part())
+    }
+
+    /// Whether the status message offers Undo now. Undo takes back the last step of what is open,
+    /// so a message offers it only while the design and the drawing (or the model) it is about are:
+    /// opening another one changes no revision, which is what [`Self::drop_stale_undo`] goes by.
+    pub(crate) fn offers_undo(&self) -> bool {
+        self.status_undo && self.notice_frame.status_history == self.undo_history()
     }
 
     /// [`Self::set_status`] for a warning that must not be missed: it stays until dismissed.
@@ -7528,7 +7542,8 @@ fn used_up_status(app: &mut SolveApp, language: solidcraft_ui_text::Locale, v: &
         msg.push(' ');
         msg.push_str(&language.format("sketch.fillet_used_up_released", &[("names", &names)]));
     }
-    app.set_status(msg, false);
+    // Shown as built: it carries line ids, which can be any text.
+    app.set_localized_status(msg, false);
     app.status_undo = true;
 }
 
