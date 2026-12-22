@@ -1428,7 +1428,9 @@ fn collapsed_face_radius(
 
 /// Not upstream (WR-346): the extended offset's refusal of collapsed face `face`, whose
 /// offset by `distance` is no surface and which the offset cannot close across:
-/// [`OffsetFailure::Collapses`] with the radius [`collapsed_face_radius`] reports.
+/// [`OffsetFailure::Collapses`] with the radius [`collapsed_face_radius`] reports, or
+/// (solidcore#3772) for a plane, which has no radius to report,
+/// [`OffsetFailure::NarrowerThanWall`].
 fn collapses(
     kernel: &Kernel,
     original: &Brep,
@@ -1436,6 +1438,18 @@ fn collapses(
     distance: f64,
     displacement: Option<f64>,
 ) -> SolidError {
+    let planar = original
+        .face(face)
+        .ok()
+        .and_then(|f| f.surface.as_ref())
+        .is_some_and(|s| matches!(s.kind(), crate::surface::surface::SurfaceKind::Plane(_)));
+    if planar {
+        return Failure::new(
+            OP_EXTENDED,
+            OffsetFailure::NarrowerThanWall { face, distance },
+        )
+        .into_error();
+    }
     let radius = collapsed_face_radius(kernel, original, face, distance, displacement);
     Failure::new(
         OP_EXTENDED,
@@ -5752,10 +5766,7 @@ fn shell_difference_with(
         // original on error remains in its caller slot; other may already have
         // been consumed before a late cache/inverse-transform error (p4).
         Ok(true) => present(primary.take(), OP_SHELL, DIFFERENCE_RESULT_MISSING),
-        Ok(false) => Err(SolidError::invalid_input(
-            OP_SHELL,
-            "Difference did not assign its result",
-        )),
+        Ok(false) => Err(defect(OP_SHELL, DIFFERENCE_RESULT_UNASSIGNED, SM_ERR)),
         Err(error) => Err(error),
     }
 }
@@ -6372,6 +6383,10 @@ const DIFFERENCE_OPERAND_MISSING: &str = "an operand of the shell's difference i
 const DIFFERENCE_RESULT_MISSING: &str = "the difference reported its result in its first \
                                          operand, which holds none, though it puts its result \
                                          there when it reports one";
+/// Why the difference that assigns no result is the kernel's fault.
+const DIFFERENCE_RESULT_UNASSIGNED: &str = "the shell's difference assigned no result, though \
+                                            the kernel's own Boolean is given both operands in \
+                                            place just before";
 
 /// `sm_OrderEdgeusesByBrep`: `edgeuses` ordered by `brep` (its faces, each face's
 /// two face uses, their edge uses), not by identity: the B-rep order is walked from
@@ -10047,6 +10062,29 @@ mod tests {
             "an operand of the shell's difference is not there",
         );
         defect(difference(Some(source_brep()), true), "which holds none");
+        let unassigned = {
+            let original = source_brep();
+            let mut fixture = NotificationFixture::new(&original);
+            let mut input = Some(original);
+            let shell = Brep::new();
+            let mut kernel = Kernel::default();
+            shell_difference_with(
+                &mut kernel,
+                &mut input,
+                shell,
+                0.25,
+                1.0e-6,
+                &mut fixture.context(),
+                |_, _, _, _, _| Ok(false),
+            )
+            .unwrap_err()
+        };
+        assert!(unassigned.is_defect(), "{unassigned}");
+        assert_eq!(unassigned.sm_status(), Some(SM_ERR));
+        assert!(
+            unassigned.to_string().contains("assigned no result"),
+            "{unassigned}"
+        );
         // squeezing a collapsed face's end edge out of an offset B-rep that is not there
         let mut kernel = Kernel::default();
         let original = source_brep();

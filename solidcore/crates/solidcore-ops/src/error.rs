@@ -381,10 +381,14 @@ pub enum Error {
     },
     /// An extension that cannot run as far as asked (a weight of the extended surface would
     /// vanish, a pole, an apex or a full turn is reached, or its length there cannot be
-    /// measured to the kernel's stop): the longest distance proved to work, when there is one.
+    /// measured to the kernel's stop; a trimmed face's offset folds or leaves its surface, or
+    /// its grown trim runs past the surface's continuation or across its own outline): the
+    /// longest distance proved to work, when there is one, and why, as the kernel says it.
     TooFar {
         /// The longest distance that works.
         largest: Option<f64>,
+        /// Why the distance is too far.
+        why: ExtendRefusal,
     },
     /// An offset whose distance from its curve, measured at stations along it, strays from the
     /// distance asked by more than the tolerance: the tolerance and the worst found.
@@ -437,6 +441,14 @@ pub enum Error {
         lower: f64,
         /// A pair of points, one on each boundary, is this far apart.
         upper: f64,
+    },
+    /// A round would lose a hole or a boss standing inside its band (`blend::band_features`):
+    /// the kernel does not keep it yet, so the round is refused rather than drop it.
+    BandFeatureLost {
+        /// A hole or a boss.
+        kind: crate::blend::BandFeatureKind,
+        /// The middle of its rim on the face the round rolls on.
+        at: [f64; 3],
     },
     /// The application cancelled the call.
     Cancelled,
@@ -493,6 +505,21 @@ pub enum Error {
     /// one class (`docs/booleans.md` §8). The operation refuses rather than return a body
     /// that keeps or drops a face set wholesale. Status `SM_ERR`.
     LoopLeftOpen(OpenLoop),
+    /// A Boolean operand self-intersects: two non-adjacent faces of that operand (`face_a`,
+    /// `face_b`) cross transversely in their interiors at `at` (the kernel's
+    /// `BooleanFailure::OperandSelfIntersects`). The diagnostic explains a Boolean refusal.
+    /// The face indices are the operand's face indices in the kernel's B-rep. `in_other`
+    /// distinguishes the second operand from the first.
+    OperandSelfIntersects {
+        /// The first crossing face (lower index).
+        face_a: usize,
+        /// The second crossing face (higher index).
+        face_b: usize,
+        /// Whether the self-intersecting operand is the second (`other`) operand.
+        in_other: bool,
+        /// A point on the crossing in model space.
+        at: [f64; 3],
+    },
     /// A Boolean of two manifold solids kept faces that bound no material: every region of
     /// the result is void, so its volume is 0 though faces are left (the kernel's
     /// `BooleanFailure::ResultBoundsNoMaterial`, `solid_result_holds`, solidcraft#31708).
@@ -753,6 +780,7 @@ impl Error {
             Error::Exception => "Exception",
             Error::Invariant { .. } => "Invariant",
             Error::ContactUndecided { .. } => "ContactUndecided",
+            Error::BandFeatureLost { .. } => "BandFeatureLost",
             Error::Cancelled => "Cancelled",
             Error::OutOfFuel { .. } => "OutOfFuel",
             Error::DefinitionNotCertified { .. } => "DefinitionNotCertified",
@@ -762,6 +790,7 @@ impl Error {
             Error::AxisNormalToProfile => "AxisNormalToProfile",
             Error::SectionLayersDiffer { .. } => "SectionLayersDiffer",
             Error::LoopLeftOpen(..) => "LoopLeftOpen",
+            Error::OperandSelfIntersects { .. } => "OperandSelfIntersects",
             Error::ResultBoundsNoMaterial => "ResultBoundsNoMaterial",
             Error::Record(..) => "Record",
             Error::Internal(..) => "Internal",
@@ -862,7 +891,7 @@ impl Error {
             }
             Error::RoundsCross { fit, .. } => at_most(*fit, Radius),
             Error::RoomRunsOut { largest, .. } => at_most(Some(*largest), Radius),
-            Error::TooFar { largest } => at_most(*largest, Distance),
+            Error::TooFar { largest, .. } => at_most(*largest, Distance),
             Error::RoundTooSmall { edge, smallest, .. } => {
                 resize(*smallest, Radius, Bound::AtLeast, true, Some(*edge))
             }
@@ -939,6 +968,7 @@ impl Error {
                 // resolution (a collapse) or only near one width (walls meeting across, which
                 // build again past it); a smaller draft angle
                 OffsetRefusal::Collapses { .. }
+                | OffsetRefusal::NarrowerThanWall { .. }
                 | OffsetRefusal::WallsMeetAcross { .. }
                 | OffsetRefusal::SheetFaceVanishes { .. }
                 | OffsetRefusal::SheetOffsetEmpty { .. }
@@ -987,6 +1017,7 @@ impl Error {
             | Error::RailPastTolerance { .. }
             | Error::Exception
             | Error::ContactUndecided { .. }
+            | Error::BandFeatureLost { .. }
             | Error::Cancelled
             | Error::DefinitionNotCertified { .. }
             | Error::Reentered
@@ -995,6 +1026,7 @@ impl Error {
             | Error::AxisNormalToProfile
             | Error::SectionLayersDiffer { .. }
             | Error::LoopLeftOpen(..)
+            | Error::OperandSelfIntersects { .. }
             | Error::LawCornerWhereItCloses { .. }
             | Error::Record(..)
             | Error::EdgeNotBlendable { .. }
@@ -1058,6 +1090,12 @@ pub enum OffsetRefusal {
         distance: f64,
         /// The radius of curvature the face attains on the displaced side.
         radius: f64,
+    },
+    /// (solidcore#3772) The face is a plane narrower than the wall: its offset by `distance`
+    /// closes up before it is built, and the faces beside it could not be mated across it.
+    NarrowerThanWall {
+        /// The offset distance asked for (signed).
+        distance: f64,
     },
     /// The wall reaches half the width between two opposite planar faces (a square boss inset
     /// by half its width): the material between them has no offset left. `largest` is half
@@ -1298,6 +1336,12 @@ impl std::fmt::Display for OffsetRefusal {
                 "its offset by {} collapses (a radius of curvature {})",
                 Length(*distance),
                 Length(*radius)
+            ),
+            OffsetRefusal::NarrowerThanWall { distance } => write!(
+                f,
+                "the face is narrower than the wall: its offset by {} closes up, and the \
+                 faces beside it could not be made to meet across it",
+                Length(*distance)
             ),
             OffsetRefusal::WallsMeetAcross { largest, .. } => write!(
                 f,
@@ -1997,7 +2041,9 @@ impl std::fmt::Display for Error {
             Error::PastTolerance { bound } => {
                 write!(f, "the change would move the curve by up to {bound}")
             }
-            Error::TooFar { largest } => write!(f, "too far to extend (largest {largest:?})"),
+            Error::TooFar { largest, why } => {
+                write!(f, "too far to extend ({why:?}, largest {largest:?})")
+            }
             Error::Exception => write!(f, "solidcore raised an internal exception"),
             Error::Invariant {
                 class,
@@ -2019,6 +2065,16 @@ impl std::fmt::Display for Error {
                 f,
                 "contact with body {other} is undecided: the boundary distance is in [{lower}, {upper}]"
             ),
+            Error::BandFeatureLost { kind, at: [x, y, z] } => {
+                let what = match kind {
+                    crate::blend::BandFeatureKind::Hole => "hole",
+                    crate::blend::BandFeatureKind::Boss => "boss",
+                };
+                write!(
+                    f,
+                    "the round would remove the {what} inside its band at ({x}, {y}, {z}), which it cannot keep yet: round it smaller, or make the {what} after the round"
+                )
+            }
             Error::Cancelled => write!(f, "cancelled"),
             Error::OutOfFuel { op, spent, limit } => write!(
                 f,
@@ -2036,6 +2092,20 @@ impl std::fmt::Display for Error {
             // one message for both: which a cut reaches first can differ by platform
             Error::LoopLeftOpen(_) => f.write_str(
                 solidcore::error::boolean::BooleanFailure::LOOP_LEFT_OPEN,
+            ),
+            Error::OperandSelfIntersects {
+                face_a,
+                face_b,
+                in_other,
+                at: [x, y, z],
+            } => write!(
+                f,
+                "an operand self-intersects: faces {face_a} and {face_b} of {} cross at ({x:.4}, {y:.4}, {z:.4})",
+                if *in_other {
+                    "the second operand"
+                } else {
+                    "the first operand"
+                },
             ),
             Error::ResultBoundsNoMaterial => f.write_str(
                 solidcore::error::boolean::BooleanFailure::RESULT_BOUNDS_NO_MATERIAL,
@@ -2261,6 +2331,27 @@ fn typed(e: SolidError) -> Error {
             Error::Refused {
                 operation: e.operation(),
                 reason: BooleanFailure::SCREW_WALL_EDGE_RUN,
+            }
+        }
+        // an operand self-intersects: two non-adjacent faces cross transversely
+        e if matches!(
+            e.boolean_failure(),
+            Some(BooleanFailure::OperandSelfIntersects { .. })
+        ) =>
+        {
+            match e.boolean_failure() {
+                Some(&BooleanFailure::OperandSelfIntersects {
+                    face_a,
+                    face_b,
+                    in_other,
+                    at,
+                }) => Error::OperandSelfIntersects {
+                    face_a: face_a.index() as usize,
+                    face_b: face_b.index() as usize,
+                    in_other,
+                    at: [at.x, at.y, at.z],
+                },
+                _ => Error::Status(e.sm_status().unwrap_or(SM_ERR)),
             }
         }
         // a Boolean whose intersection loop is left open across the cut, by its type
@@ -3365,11 +3456,26 @@ mod remedy_tests {
             ),
             (Error::PastTolerance { bound: 0.1 }, None),
             (
-                Error::TooFar { largest: Some(4.0) },
+                Error::TooFar {
+                    largest: Some(4.0),
+                    why: ExtendRefusal::PastPole,
+                },
                 Some(closed(4.0, Distance, Bound::AtMost, None)),
             ),
-            (Error::TooFar { largest: None }, SOME_SIZE),
-            (Error::TooFar { largest: Some(0.0) }, None),
+            (
+                Error::TooFar {
+                    largest: None,
+                    why: ExtendRefusal::Folds,
+                },
+                SOME_SIZE,
+            ),
+            (
+                Error::TooFar {
+                    largest: Some(0.0),
+                    why: ExtendRefusal::OverATurn,
+                },
+                None,
+            ),
             (
                 Error::RoundTooSmall {
                     edge: 3,
@@ -3441,6 +3547,15 @@ mod remedy_tests {
                     needed: 0.1,
                     limit: 0.01,
                 }),
+                None,
+            ),
+            (
+                Error::OperandSelfIntersects {
+                    face_a: 24,
+                    face_b: 35,
+                    in_other: false,
+                    at: [15.1415, -2.5903, 2.0],
+                },
                 None,
             ),
             // a Boolean of solids keeping faces with every region void: the kernel's fault
@@ -3730,7 +3845,7 @@ mod remedy_tests {
         }
     }
 
-    /// Each variant's remedy, as its doc comment says; the rows name all 75 variants.
+    /// Each variant's remedy, as its doc comment says; the rows name all 76 variants.
     #[test]
     fn every_variant_says_what_to_do_about_it() {
         let rows = rows();
@@ -3741,7 +3856,7 @@ mod remedy_tests {
             .iter()
             .map(|(e, _)| std::mem::discriminant(e))
             .collect();
-        assert_eq!(variants.len(), 75);
+        assert_eq!(variants.len(), 76);
     }
 
     /// A variant that carries the kernel's kind has that kind's remedy, whatever the kind.
