@@ -1640,7 +1640,9 @@ fn law_by_law(
         };
         let made = match chained {
             Some(Ok(made)) => {
-                taken.extend(chain);
+                if along {
+                    taken.extend(chain);
+                }
                 made
             }
             // The single-edge fallback builds a circular section, so it cannot honour a higher order.
@@ -18903,6 +18905,20 @@ fn left_sharp_note(blended: &Body, beyond: &kernel::Result<Vec<Vec<Vec3>>>, pick
     ))
 }
 
+/// Build an original fillet and its copies with the same section at each edge's own radius.
+fn fillet_at_radii(
+    body: &kernel::Body,
+    edges: &[Vec3],
+    radii: &[f64],
+    turn: kernel::FilletTurn,
+    continuity: Option<kernel::Continuity>,
+) -> kernel::Result<kernel::Body> {
+    match continuity {
+        Some(g) => kernel::fillet_smooth(body, edges, radii, false, g),
+        None => kernel::fillet_each(body, edges, radii, turn),
+    }
+}
+
 /// Body `mb` with blend `f` applied at `edges` (radius or distance `r`), the radii a fitted fillet
 /// used (when it reduced any) and the edges it tapered.
 fn blend_body(
@@ -18917,10 +18933,7 @@ fn blend_body(
     // Each edge at its own radius, in one blend (checked by the caller: constant, exact, rolling,
     // mitred, the picked edges alone).
     if let (FeatureKind::Fillet { turn, continuity, .. }, Some(each)) = (&f.kind, each) {
-        let nb = match continuity {
-            Some(g) => kernel::fillet_smooth(&mb.body, edges, each, false, *g)?,
-            None => kernel::fillet_each(&mb.body, edges, each, turn.kernel())?,
-        };
+        let nb = fillet_at_radii(&mb.body, edges, each, turn.kernel(), *continuity)?;
         return Ok((Traced::step(nb.with_preserved_planar_sources(&mb.body)?, &[&mb.traced()]), None, Vec::new()));
     }
     let (nb, from, used, tapered) = blend_raw(vals, f, mb, edges, r, warning)?;
@@ -31155,20 +31168,20 @@ fn replay_planned(
                 && per_instance.is_none()
                 && match (&src.kind, st.fitted.get(&src.id).cloned()) {
                     // At the radii the original was fitted to, each copy's edge with its radius.
-                    (FeatureKind::Fillet { turn, .. }, Some(used)) => {
+                    (FeatureKind::Fillet { turn, continuity, .. }, Some(used)) => {
                         let radii: Vec<f64> = (0..found.len()).map(|i| used.get(i).copied().unwrap_or(r)).collect();
                         fillet_copies_together(st, &picks, &found, mats, body.as_deref(), |mb, pts| {
                             let all: Vec<f64> = radii.iter().copied().cycle().take(pts.len()).collect();
-                            Ok(Some(mb.traced().then(kernel::fillet_each(&mb.body, pts, &all, turn.kernel())?)))
+                            Ok(Some(mb.traced().then(fillet_at_radii(&mb.body, pts, &all, turn.kernel(), *continuity)?)))
                         })
                         .map_err(|e| copied_edge_missing(e, src, f))?
                     }
-                    (FeatureKind::Fillet { turn, .. }, None) if each_r.as_ref().is_some_and(|all| all.len() == edges.len()) => {
+                    (FeatureKind::Fillet { turn, continuity, .. }, None) if each_r.as_ref().is_some_and(|all| all.len() == edges.len()) => {
                         let all = each_r.as_deref().unwrap_or(&[]);
                         let radii: Vec<f64> = (0..found.len()).map(|i| all.get(i).copied().unwrap_or(r)).collect();
                         fillet_copies_together(st, &picks, &found, mats, body.as_deref(), |mb, pts| {
                             let all: Vec<f64> = radii.iter().copied().cycle().take(pts.len()).collect();
-                            Ok(Some(mb.traced().then(kernel::fillet_each(&mb.body, pts, &all, turn.kernel())?)))
+                            Ok(Some(mb.traced().then(fillet_at_radii(&mb.body, pts, &all, turn.kernel(), *continuity)?)))
                         })
                         .map_err(|e| copied_edge_missing(e, src, f))?
                     }
@@ -31240,13 +31253,15 @@ fn replay_planned(
                     let Some(mb) = st.bodies.get(ti).cloned() else { continue };
                     let nb = match (&src.kind, st.fitted.get(&src.id)) {
                         // A copy is congruent to the original: the radius it was reduced to first.
-                        (FeatureKind::Fillet { turn, .. }, Some(used)) => {
+                        (FeatureKind::Fillet { turn, continuity, .. }, Some(used)) => {
                             let used: Vec<f64> = idx.iter().map(|i| used.get(*i).copied().unwrap_or(r)).collect();
-                            mb.traced()
-                                .then(kernel::fillet_each(&mb.body, &moved, &used, turn.kernel()).map_err(|e| copied_edge_missing(e.into(), src, f))?)
+                            mb.traced().then(
+                                fillet_at_radii(&mb.body, &moved, &used, turn.kernel(), *continuity)
+                                    .map_err(|e| copied_edge_missing(e.into(), src, f))?,
+                            )
                         }
                         // A copy of a fillet with per-edge radii pairs each copied edge with its radius.
-                        (FeatureKind::Fillet { turn, .. }, None) if each_r.is_some() => {
+                        (FeatureKind::Fillet { turn, continuity, .. }, None) if each_r.is_some() => {
                             // Before its fillet has run (a pattern placed ahead of it): the radii
                             // pair with the picks, so their count is checked as the fillet checks it.
                             let all = each_r.as_deref().unwrap_or(&[]);
@@ -31258,8 +31273,10 @@ fn replay_planned(
                                 )));
                             }
                             let used: Vec<f64> = idx.iter().map(|i| all.get(*i).copied().unwrap_or(r)).collect();
-                            mb.traced()
-                                .then(kernel::fillet_each(&mb.body, &moved, &used, turn.kernel()).map_err(|e| copied_edge_missing(e.into(), src, f))?)
+                            mb.traced().then(
+                                fillet_at_radii(&mb.body, &moved, &used, turn.kernel(), *continuity)
+                                    .map_err(|e| copied_edge_missing(e.into(), src, f))?,
+                            )
                         }
                         // Otherwise the copy is the same blend, with its type, fit, corners and
                         // setbacks, at the copied edges (#16912): a curvature or spline fillet's

@@ -4097,7 +4097,7 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
 /// Retain the old representation for the default and for constant-radius G2 sections.
 pub(super) fn fillet_continuity(p: &Value, cmd: &str, curvature: bool) -> Result<Option<solidcraft_kernel::Continuity>> {
     use solidcraft_kernel::{Construction, Continuity};
-    let Some(value) = p.get("continuity") else {
+    let Some(value) = p.get("continuity").filter(|v| !v.is_null()) else {
         return Ok(None);
     };
     let g = crate::params::continuity(cmd, Some(value), "`continuity`", Construction::Fillet)?;
@@ -4261,6 +4261,8 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, solidcraft_doc::EDGE_RADII_TAKE));
     }
     let mut continuity = fillet_continuity(p, cmd, matches!(style, solidcraft_doc::FilletStyle::Curvature))?;
+    // Legacy curvature commands accept a turn, which their own corner construction ignores.
+    let smooth_turn = p.get("continuity").is_some_and(|g| !g.is_null()) && matches!(turn, solidcraft_doc::FilletTurn::Swept);
     let style = if style.is_constant() && continuity == Some(solidcraft_kernel::Continuity::G2) && edge_radii.is_empty() {
         continuity = None;
         solidcraft_doc::FilletStyle::Curvature
@@ -4268,7 +4270,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         style
     };
     if (continuity.is_some() || matches!(style, solidcraft_doc::FilletStyle::Curvature))
-        && (!fit.is_exact() || !corner.is_rolling() || !setbacks.is_empty() || matches!(turn, solidcraft_doc::FilletTurn::Swept))
+        && (!fit.is_exact() || !corner.is_rolling() || !setbacks.is_empty() || smooth_turn)
     {
         return Err(bad(cmd, "a smooth section needs exact fit without a swept turn or a separate corner patch"));
     }

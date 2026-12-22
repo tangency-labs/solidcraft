@@ -146,8 +146,9 @@ pub mod axes;
 mod blends;
 #[cfg(feature = "solidcore")]
 pub use blends::{
-    chamfer_vertices, fillet_chord, fillet_g2, fillet_g2_corners, fillet_g2_with_g2_corners, fillet_radii, fillet_tapered, fillet_two_distances,
-    fillet_variable, fillet_variable_points, fillet_variable_spline, fillet_variable_spline_chain,
+    chamfer_vertices, fillet_chord, fillet_g2, fillet_g2_corners, fillet_g2_with_g2_corners, fillet_radii, fillet_smooth, fillet_smooth_distances,
+    fillet_smooth_law, fillet_tapered, fillet_two_distances, fillet_variable, fillet_variable_points, fillet_variable_spline,
+    fillet_variable_spline_chain,
 };
 #[cfg(feature = "solidcore")]
 mod closest;

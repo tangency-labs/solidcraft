@@ -10017,16 +10017,22 @@ const KEPT_MARGINS: &str = "kept_margins";
 /// An edited fillet's own radius per edge, as `for_feature` keeps it in the dialog.
 const KEPT_EDGE_RADII: &str = "kept_edge_radii";
 
+fn retains_edge_radii(extra: &serde_json::Map<String, Value>, radius: &str, chain: bool) -> bool {
+    !extra.get("tangent_chain").and_then(Value::as_bool).unwrap_or(chain)
+        && !extra.contains_key("fit")
+        && !extra.contains_key("corner")
+        && extra.get(KEPT_EDGE_RADII).and_then(|k| k.get("radius")).and_then(Value::as_str) == Some(radius)
+}
+
 /// The `edge_radii` an edited fillet keeps with the picked `edges`: each edge its own, a newly
 /// picked one the window's radius. `None` once the Radius field is changed (one radius for all),
 /// with another type or smooth corners, or with Tangent Chain.
 fn kept_edge_radii(d: &Dialog, radius: &str, lone_edges: bool, edges: &Value) -> Option<Value> {
-    let kept = d.extra.get(KEPT_EDGE_RADII)?;
     let constant = d.extra.get("type").and_then(Value::as_str).is_none_or(|t| t == "constant");
-    let chain = !lone_edges && d.extra.get("tangent_chain").and_then(Value::as_bool).unwrap_or(true);
-    if !constant || chain || d.extra.contains_key("fit") || d.extra.contains_key("corner") || kept.get("radius")?.as_str() != Some(radius) {
+    if !constant || !retains_edge_radii(&d.extra, radius, !lone_edges) {
         return None;
     }
+    let kept = d.extra.get(KEPT_EDGE_RADII)?;
     let point = |v: &Value| Some(Vec3::new(v.get(0)?.as_f64()?, v.get(1)?.as_f64()?, v.get(2)?.as_f64()?));
     let kept = kept.get("edges")?.as_array()?;
     let radii = edges.as_array()?.iter().map(|e| {

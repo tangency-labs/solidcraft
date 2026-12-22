@@ -1855,6 +1855,19 @@ mod tests {
     /// Surface Fillet (#769): two crossing sheets are cut at their seam, sewn into the first
     /// body, and the seam rounded with an exact quarter cylinder.
     #[test]
+    fn surface_fillet_continuity_reads_explicit_g1_as_the_tangent_default() {
+        let mut s = Session::default();
+        sheet(&mut s, "XY", "A", [-10., -10.], [10., 10.]);
+        sheet(&mut s, "XZ", "B", [-10., -10.], [10., 10.]);
+        run(&mut s, "surface.fillet", json!({"a":{"body":"A","point":[0,5,0]},"b":{"body":"B","point":[0,0,5]},"radius":2,"continuity":null}));
+        let mut file: serde_json::Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        file["features"].as_array_mut().unwrap().last_mut().unwrap()["continuity"] = json!("g1");
+        let doc = solidcraft_doc::Document::from_json(&file.to_string()).unwrap();
+        assert!(matches!(doc.features.last().unwrap().kind, solidcraft_doc::FeatureKind::SurfaceFillet { continuity: None, .. }));
+        assert!((area(&Session::new(doc), "A") - area(&s, "A")).abs() < 1e-6);
+    }
+
+    #[test]
     fn surface_fillet_rounds_the_seam_of_two_crossing_sheets() {
         let mut s = Session::default();
         // A in the XY plane (x -10..10, y -10..10); B in the XZ plane (x -10..10, z -10..10).

@@ -16,6 +16,14 @@ use crate::schema::tests::{assert_keys, assert_strict_keeps_todays_errors, confo
 use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 
 #[test]
+fn surface_fillet_continuity_schema_includes_g2_alias() {
+    use crate::schema::surface_fillet::SurfaceFilletTypeParam;
+    let schema = schemars::schema_for!(SurfaceFilletTypeParam);
+    assert_eq!(schema.get("enum"), Some(&json!(["constant", "chord", "curvature", "g2"])));
+    assert_eq!(serde_json::from_value::<SurfaceFilletTypeParam>(json!("G2")).unwrap(), SurfaceFilletTypeParam::Curvature);
+}
+
+#[test]
 fn schemas_and_the_key_check_agree() {
     assert_keys(
         input_schema_for::<MoveParams>(),

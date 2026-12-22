@@ -51,6 +51,36 @@ fn held_body(
     held_checked(body, op, check, |k, h| ask(k, h).map(|r| r.map(|made| (made, ())))).map(|r| r.map(|(b, ())| b))
 }
 
+/// Smooth sections with per-edge radii or chord widths.
+///
+/// # Errors
+/// The kernel's refusal if the requested section cannot be built.
+pub fn fillet_smooth(body: &Body, edges: &[Vec3], sizes: &[f64], chord: bool, g: crate::Continuity) -> Result<Body> {
+    match which(OpKind::Fillet) {
+        Which::Solidcore => adapter::fillet_smooth(body, edges, sizes, chord, g),
+    }
+}
+
+/// Smooth sections with two face setbacks.
+///
+/// # Errors
+/// The kernel's refusal if the requested section cannot be built.
+pub fn fillet_smooth_distances(body: &Body, edges: &[Vec3], distances: [f64; 2], flip: bool, g: crate::Continuity) -> Result<Body> {
+    match which(OpKind::Fillet) {
+        Which::Solidcore => adapter::fillet_smooth_distances(body, edges, distances, flip, g),
+    }
+}
+
+/// Smooth sections with a radius law on one edge or an open chain.
+///
+/// # Errors
+/// The kernel's refusal if the requested section cannot be built.
+pub fn fillet_smooth_law(body: &Body, edges: &[Vec3], start: Vec3, spline: &RadiusSpline, g: crate::Continuity) -> Result<Body> {
+    match which(OpKind::Fillet) {
+        Which::Solidcore => adapter::fillet_smooth_law(body, edges, start, spline, g),
+    }
+}
+
 /// Curvature-continuous (G2) fillets of the edges nearest `edges`: each section a G2 blend curve
 /// between the round's contact lines, not a circle ([`adapter::fillet_g2`]).
 ///

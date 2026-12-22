@@ -270,8 +270,7 @@ pub(super) fn fillet_option_applies(extra: &serde_json::Map<String, Value>, key:
 /// tapered to fit, rolls past the edge whatever it says (#30612). The one place that decides
 /// where the toggle is live: a kind of fillet that learns to keep its edges is added here.
 pub(super) fn keep_edges_applies(extra: &serde_json::Map<String, Value>) -> bool {
-    extra.get("type").and_then(Value::as_str).is_none_or(|t| t == "constant")
-        && extra.get("fit").and_then(Value::as_str).is_none_or(|fit| fit == "exact")
+    fillet_option_applies(extra, "fit") && extra.get("fit").and_then(Value::as_str).is_none_or(|fit| fit == "exact")
 }
 
 /// A fillet's Corners row (`corner`) and, with a smooth patch, its Setback (`setbacks`, one
@@ -1367,7 +1366,8 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                 let help = crate::dialogs_surface::continuity_help(levels, note);
                 solidcraft_ui_intent::continuity::field("fi_continuity", "Continuity", &mut level, levels, &help, |field| render(host, [field]));
                 if matches!(rtype, FILLET_CONSTANT | FILLET_CURVATURE) {
-                    rtype = if level == 2 { FILLET_CURVATURE } else { FILLET_CONSTANT };
+                    // Per-edge sizes need Constant plus an explicit order, even at G2.
+                    rtype = if level == 2 && !super::retains_edge_radii(&d.extra, radius, *chain) { FILLET_CURVATURE } else { FILLET_CONSTANT };
                 }
                 if level > 1 && rtype != FILLET_CURVATURE {
                     d.extra.insert("continuity".into(), json!(Continuity::from_order(level).unwrap_or(saved)));
@@ -3864,6 +3864,32 @@ mod tests {
     }
 
     #[test]
+    fn fillet_continuity_keeps_per_edge_radii_and_overflow_on_edit() {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":1400,"height":1000}));
+        sample(&mut h);
+        h.app
+            .run(
+                "solid.fillet",
+                json!({"edges":[[5,0,5],[5,10,5]],"radius":"1","edge_radii":["1","2"],
+            "tangent_chain":false,"continuity":"g2","overflow":"roll_past"}),
+            )
+            .unwrap();
+        let id = h.app.session.doc.features.last().unwrap().id;
+        h.app.edit_feature(id);
+        h.frames(4);
+        for g in ["g2", "g3"] {
+            if g == "g3" {
+                choose(&mut h, "Continuity", "Curvature change (G3)");
+            }
+            let p = redefined(&h);
+            assert_eq!(p["continuity"], g, "{p}");
+            assert_eq!(p["edge_radii"], json!(["1", "2"]), "{p}");
+            assert_eq!(p["overflow"], "roll_past", "{p}");
+        }
+    }
+
+    #[test]
     fn fillet_continuity_follows_the_size_across_types() {
         let mut h = fillet_harness();
         choose(&mut h, "Continuity", "Curvature change (G3)");
@@ -4050,6 +4076,9 @@ mod tests {
         };
         assert!(with(&[]));
         assert!(with(&[("type", "constant"), ("fit", "exact")]));
+        for g in ["g2", "g3", "g4"] {
+            assert!(!with(&[("type", "constant"), ("continuity", g)]), "{g}");
+        }
         for t in ["variable", "chord", "curvature", "spline", "two_distance"] {
             assert!(!with(&[("type", t)]), "{t}");
         }

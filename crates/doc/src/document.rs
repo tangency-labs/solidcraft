@@ -1540,7 +1540,7 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "FilletStyle::is_constant")]
         style: FilletStyle,
         /// The section's contact order. Without a choice the legacy curvature type is G2 and the other types are G1.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, deserialize_with = "fillet_continuity", skip_serializing_if = "Option::is_none")]
         continuity: Option<Continuity>,
         /// What to do when the radius is too large for the geometry around the edges.
         #[serde(default, skip_serializing_if = "FilletFit::is_exact")]
@@ -4573,7 +4573,7 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "SurfaceFilletType::is_default")]
         section: SurfaceFilletType,
         /// The section's contact order. Without a choice the legacy curvature type is G2 and the other types are G1.
-        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[serde(default, deserialize_with = "fillet_continuity", skip_serializing_if = "Option::is_none")]
         continuity: Option<Continuity>,
     },
     /// A chamfer between two surface bodies (#769): as [`FeatureKind::SurfaceFillet`], the two
@@ -5287,6 +5287,11 @@ impl PatchContinuity {
     pub fn is_g0(&self) -> bool {
         self.all == Continuity::G0 && self.edges.iter().all(|e| e.g == Continuity::G0)
     }
+}
+
+fn fillet_continuity<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<Continuity>, D::Error> {
+    // Native files and timeline edits use the same representation as the creation commands.
+    Ok(Option::<Continuity>::deserialize(d)?.filter(|g| *g != Continuity::G1))
 }
 
 fn patch_g0() -> Continuity {

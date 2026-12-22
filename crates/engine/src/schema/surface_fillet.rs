@@ -100,10 +100,17 @@ pub struct SurfaceFilletParams {
 /// Surface Fillet's cross-section, as the handler spells it (any case; `g2` is `curvature`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "lowercase")]
+#[schemars(transform = surface_fillet_alias)]
 pub enum SurfaceFilletTypeParam {
     Constant,
     Chord,
     Curvature,
+}
+
+fn surface_fillet_alias(schema: &mut schemars::Schema) {
+    if let Some(values) = schema.get_mut("enum").and_then(Value::as_array_mut) {
+        values.push(Value::from("g2"));
+    }
 }
 
 impl<'de> Deserialize<'de> for SurfaceFilletTypeParam {
