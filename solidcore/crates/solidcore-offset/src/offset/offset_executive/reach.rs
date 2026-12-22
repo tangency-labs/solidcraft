@@ -53,6 +53,7 @@ use crate::nurbs::b_spline_surface::p1::SurfParamType;
 use crate::nurbs::b_spline_surface::p2::IsoCurveOptions;
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::crv_basic::Curve as NlCurve;
+use crate::nurbs::knots::Side;
 use crate::nurbs::math::{CPoint, NOW, NOZ};
 use crate::nurbs::nurbs_crv::create_bez_segments;
 use crate::surface::extend::{round_the_axis, ExtendedSides, SideExtension};
@@ -295,13 +296,20 @@ const TUBE_SHARE: f64 = 0.49;
 /// along its end tangent (#36429). So does a torus held as a revolution or a B-spline
 /// ([`as_torus`]), which is what an earlier move leaves it as. Its two ends share the turn its
 /// tube leaves open ([`TUBE_SHARE`]): an end that ran past the other would lap it, and the face
-/// moved to it would be cut twice. Not for a shell's walls, whose rounds end straight (#32441).
+/// moved to it would be cut twice. Not for a shell's walls, whose rounds end straight (#32441),
+/// and not where a moved face runs on smoothly into a face beside it (`round` false,
+/// [`carries_round`]): then as [`extended_by_margin`].
 ///
 /// # Errors
 ///
 /// Those of [`extended_by_margin`]; for a torus only a cancellation.
-pub(super) fn carried_on_by_margin(k: &Kernel, base: &Surface, margin: f64) -> Result<Surface> {
-    if margin == 0.0 {
+pub(super) fn carried_on_by_margin(
+    k: &Kernel,
+    base: &Surface,
+    margin: f64,
+    round: bool,
+) -> Result<Surface> {
+    if margin == 0.0 || !round {
         return extended_by_margin(k, base, margin);
     }
     let Some(torus) = as_torus(k, base)? else {
@@ -327,6 +335,84 @@ pub(super) fn carried_on_by_margin(k: &Kernel, base: &Surface, margin: f64) -> R
         Some(grown) => carried_round(k, &grown, &axis, margin),
         None => Ok(grown),
     }
+}
+
+/// The largest angle, in degrees, between a moved face and one beside it that counts as running
+/// on smoothly ([`carries_round`]): the angle Offset Face takes a blend beside it by.
+const SMOOTH_DEG: f64 = crate::offset::offset_faces::TANGENCY_TOL_DEG;
+
+/// Where along an edge the two faces' normals are compared ([`carries_round`]).
+const SMOOTH_AT: [f64; 3] = [0.25, 0.5, 0.75];
+
+/// Whether a local operation that moves the faces `moved` of `b` carries a torus that stays on
+/// round its tube ([`carried_on_by_margin`]): only where each moved face meets every face beside
+/// it that stays at an angle. A round that is tangent to the moved face turns back into the part
+/// past their edge, so carried on it cuts the moved face's new surface a second time inside, and
+/// a wall is built there (a block's top moved in below the rounds round it, their corners quarter
+/// tori). An edge whose angle cannot be read counts as smooth.
+///
+/// # Errors
+///
+/// Those of the topology's queries; a cancellation.
+pub(super) fn carries_round(k: &Kernel, b: &Brep, moved: &[FaceId]) -> Result<bool> {
+    for &face in moved {
+        for e in crate::topology::face::p4::edges(b, face, None, false, None)? {
+            for beside in edge::faces(b, e, None)? {
+                if moved.contains(&beside) {
+                    continue;
+                }
+                match meet_at_an_angle(k, b, e, [face, beside]) {
+                    Ok(true) => {}
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Ok(false) | Err(_) => return Ok(false),
+                }
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the surfaces of the faces `faces` of edge `e` are more than [`SMOOTH_DEG`] apart at
+/// each of [`SMOOTH_AT`] along it, whichever way their normals point.
+///
+/// # Errors
+///
+/// Those of the evaluations and drops.
+fn meet_at_an_angle(k: &Kernel, b: &Brep, e: EdgeId, faces: [FaceId; 2]) -> Result<bool> {
+    use crate::surface::surface::p4::NoObject;
+    use crate::surface::surface::p5::DropPointOptions;
+    let limit = det::cos(SMOOTH_DEG.to_radians());
+    let Some(curve) = edge::curve(b, e)? else {
+        return Ok(false);
+    };
+    let interval = edge::interval(b, e)?;
+    for t in SMOOTH_AT {
+        let p = curve.evaluate_point(k, interval.evaluate(t))?;
+        let mut normals = Vec::new();
+        for face in faces {
+            let Some(surface) = crate::topology::face::p2::surface(b, face)? else {
+                return Ok(false);
+            };
+            let domain = surface.natural_uv_domain_with_nurb(k)?;
+            let on = surface.drop_point::<NoObject>(k, p, &domain, &DropPointOptions::default())?;
+            if !on.success {
+                return Ok(false);
+            }
+            normals.push(
+                surface
+                    .evaluate_normal(k, on.result_uv, Side::Left, Side::Left)?
+                    .unitize()?,
+            );
+        }
+        let [a, c] = normals.as_slice() else {
+            return Ok(false);
+        };
+        // (a cosine that is not a number is not an angle)
+        if !(a.dot(*c).abs() < limit) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The torus `surface` is, or is the offset of, and its minor radius; `None` where it is held as
@@ -4467,13 +4553,15 @@ pub fn local_extension_reach(
         &[],
         tangency_tol_radians,
         bounds,
+        true,
     )
 }
 
 /// [`local_extension_reach`] where the move leaves out the faces `bands` (each with its two
 /// neighbours: a band the move closes, `set_eliminated_bands`): across an edge onto such a
 /// band, the surface met is the band's other neighbour's, which the face's new surface meets
-/// directly once the band is gone (solidcraft#19904).
+/// directly once the band is gone (solidcraft#19904). `round`: whether the operation carries
+/// tori on round their tubes ([`carries_round`]).
 ///
 /// # Errors
 ///
@@ -4488,6 +4576,7 @@ pub fn local_extension_reach_across(
     bands: &[(FaceId, [FaceId; 2])],
     tangency_tol_radians: f64,
     bounds: &mut EdgeBounds,
+    round: bool,
 ) -> Result<Option<LocalReach>> {
     let tangent_sine = det::sin(tangency_tol_radians.abs().min(crate::math::PI / 2.0));
     let tolerance = b.tolerance();
@@ -5056,7 +5145,7 @@ pub fn local_extension_reach_across(
     if !horizons.is_empty() {
         let face = own_face.ok_or_else(uncertified)?;
         let given: Vec<(FaceId, &Surface)> = moved.iter().chain(kept).copied().collect();
-        let within = extension_within(k, b, face, &given, &found, tolerance)?;
+        let within = extension_within(k, b, face, &given, &found, tolerance, round)?;
         // a decision taken where the extension could leave its ball has no bound here
         if !horizons
             .iter()
@@ -5108,6 +5197,7 @@ fn extension_within(
     given: &[(FaceId, &Surface)],
     found: &LocalReach,
     tolerance: f64,
+    round: bool,
 ) -> Result<Option<impl Fn(Vec3) -> f64>> {
     let Some(surface) = crate::topology::face::p2::surface(b, face)? else {
         return Ok(None);
@@ -5118,7 +5208,8 @@ fn extension_within(
         .find(|(f, _)| *f == face)
         .map_or(surface, |(_, s)| *s);
     // the executive's margin for the face (`record_extension_reach`) and its extension
-    let extension = carried_on_by_margin(k, new, (found.reach + found.shift).max(tolerance))?;
+    let extension =
+        carried_on_by_margin(k, new, (found.reach + found.shift).max(tolerance), round)?;
     let extended_domain = extension.natural_uv_domain_with_nurb(k)?;
     let net_box = |s: &Surface, d: &Extent2d| -> Result<Option<[f64; 6]>> {
         Ok(s.calculate_bounding_box(k, d, [true, false, false], false)?
@@ -9607,7 +9698,7 @@ mod tests {
             reach: 1.0,
             ..LocalReach::default()
         };
-        let within = extension_within(&k, &b, top, &[], &found, b.tolerance())
+        let within = extension_within(&k, &b, top, &[], &found, b.tolerance(), true)
             .unwrap()
             .unwrap();
         let centre = Vec3::new(0.5, 1.0, 3.0);

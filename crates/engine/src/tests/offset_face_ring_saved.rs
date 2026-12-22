@@ -75,3 +75,40 @@ fn a_ring_0_69_0_ran_on_as_a_cone_is_a_ring_when_opened() {
     assert!(rel(volume(&mut s), ring(-2.0)) < 1e-9, "the rebuild: {}", volume(&mut s));
     assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
 }
+
+/// A 30 x 24 x 20 block, its upright edges rounded by `side` and then its top's edges by `top`,
+/// or a pocket of that outline, 8 deep in a block, with its floor rounded the same way.
+fn rounded_all_round(pocket: bool, side: f64, top: f64) -> Session {
+    let mut s = Session::default();
+    let (x, y, z, at) = if pocket { (-15.0, -12.0, -2.0, [0.0, -12.0, -8.0]) } else { (0.0, 0.0, 9.0, [15.0, 0.0, 20.0]) };
+    if pocket {
+        run(&mut s, "solid.box", json!({"corner": [-40, -40, -30], "length": 80, "width": 80, "height": 30, "body_name": "A"}));
+        run(&mut s, "solid.box", json!({"corner": [x, y, -8], "length": 30, "width": 24, "height": 20, "operation": "cut", "targets": ["A"]}));
+    } else {
+        run(&mut s, "solid.box", json!({"corner": [x, y, 0], "length": 30, "width": 24, "height": 20, "body_name": "A"}));
+    }
+    let upright = json!([[x, y, z], [x + 30.0, y, z], [x + 30.0, y + 24.0, z], [x, y + 24.0, z]]);
+    run(&mut s, "solid.fillet", json!({"edges": upright, "radius": side}));
+    run(&mut s, "solid.fillet", json!({"edges": [at], "radius": top, "tangent_chain": true}));
+    s
+}
+
+/// #36429: Transform Face on a face with rounds all round it, whose corners are quarter tori
+/// tangent to it, is refused, as up to 0.69.1, and the part stays as it was. With the corners
+/// carried on round their tubes too it left them standing over the moved face, walled off
+/// (13022.707 for the block moved in by 1.5, where the top sliced off is 12978.987).
+#[test]
+fn a_face_with_rounds_all_round_it_is_not_moved_out_from_under_them() {
+    for (pocket, side, top, moves) in
+        [(false, 4.5, 3.0, vec![-1.5, -0.3]), (false, 1.5, 1.0, vec![-0.3]), (true, 4.5, 3.0, vec![-0.9, -1.5]), (true, 3.0, 1.0, vec![-0.3])]
+    {
+        for d in moves {
+            let mut s = rounded_all_round(pocket, side, top);
+            let before = volume(&mut s);
+            let (face, up) = if pocket { ([0.0, 0.0, -8.0], -d) } else { ([15.0, 12.0, 20.0], d) };
+            let e = s.execute("solid.transform_face", &json!({"face": face, "translate": [0, 0, up]}));
+            assert!(e.is_err(), "pocket {pocket}, rounds {side} and {top}, moved {d}: {}", volume(&mut s));
+            assert!(rel(volume(&mut s), before) < 1e-12, "pocket {pocket}, rounds {side} and {top}, moved {d}");
+        }
+    }
+}

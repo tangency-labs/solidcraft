@@ -1871,7 +1871,7 @@ pub(super) fn work_out_mates_ahead(
         if solidcore_kernel::works_alone(kernel) {
             return Ok(());
         }
-        let local = exec.operation() == OffsetOperation::LocalOperation;
+        let round = exec.carries_round;
         let Some(made) = solidcore_kernel::work_out_beside(kernel, mates.len(), |wk, i| {
             let mate = mates.get(i)?;
             // the extensions as the mate holds them: copies of the executive's, each with
@@ -1885,7 +1885,7 @@ pub(super) fn work_out_mates_ahead(
             {
                 let copy = match extension {
                     Some(made) => made.clone(),
-                    None => super::p1::extension_of(wk, surface, margin, local)
+                    None => super::p1::extension_of(wk, surface, margin, round)
                         .ok()?
                         .clone(),
                 };

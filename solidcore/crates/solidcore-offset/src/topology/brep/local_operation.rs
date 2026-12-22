@@ -1986,6 +1986,7 @@ fn local_operation_on(
         executive.set_thread_reach(reach, rounded_seam_joined);
     }
     executive.set_local_surfaces(&all_faces, new_list, &moved);
+    executive.find_carries_round(k, b)?;
     executive.set_eliminated_bands(&bands);
     // the shell faces get copied without being offset: none
     executive.set_shell_faces(&[]);
