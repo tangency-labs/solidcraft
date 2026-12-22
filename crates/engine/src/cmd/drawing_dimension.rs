@@ -37,8 +37,8 @@ use solidcraft_sketch::{PaperFonts, TextStyle};
 use super::CommandSpec;
 use super::drawing_view::{check_drawn, drawn_warning};
 use crate::drawing_dimension_paper::{
-    Drag, GAP_MM, LineRole, NotDragged, ORIGIN_TEXT, OnPaper, PART_OFFSET_MM, SET_STEP_MM, Text, TextDirection, dragged_with, half_of, laid_out,
-    paper_group, set_dimension_text,
+    Drag, GAP_MM, LineRole, NotDragged, ORIGIN_TEXT, OnPaper, SET_STEP_MM, Text, TextDirection, dragged_with, half_of, laid_out, paper_group,
+    set_dimension_text,
 };
 use crate::drawing_scene::{NO_PLACE, ShapeNow, moved};
 use crate::drawing_view::Room;
@@ -196,8 +196,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
             "dimension: its id → {dimension, unit?: its line's unit direction on the sheet, across: [{at_mm, kind, steps?, fraction?}], \
              along: [{at_mm, kind: centre}]}: where its text's centre snaps while it is dragged, in paper mm from the sheet's lower-left \
-             corner, across its line (along unit turned a quarter left) and along it. Across: part_offset, 10 mm past the outermost \
-             point it measures; spacing (steps 1 to 3), whole 7 mm spacings either side of each parallel dimension line beside it on the \
+             corner, across its line (along unit turned a quarter left) and along it. Across: part_offset, the drawing's dimension spacing (10 mm \
+             unless drawing.dimension_spacing.set changes it) past the outermost point it measures; spacing (steps 1 to 3), whole 7 mm spacings either side of each parallel dimension line beside it on the \
              sheet; fraction ([num, den]: 1/2, 1/3, 2/3, 1/4, 3/4) of the gap between two of them next to each other. Along: centre, the \
              middle between its extension lines. Only a linear, length, cylinder, silhouettes, faces, flat distance or flat length dimension's text is dragged along \
              a line: the others have none. Put its text there with drawing.dimension.edit's text_to_mm. Read-only; no model is evaluated.",
@@ -1777,7 +1777,8 @@ fn snaps_on_sheet(s: &Session, d: &Drawing, dimension: &Dimension) -> Result<Opt
     };
     // The spacing a set's lines keep at this dimension's text height.
     let spacing = crate::drawing_dimension_paper::stack_mm_for(crate::drawing_dimension_paper::text_height_mm(d, dimension));
-    let distances = Distances { part_offset: PART_OFFSET_MM, spacing, gap: GAP_MM };
+    // It stands off the part as far as this drawing places a new dimension.
+    let distances = Distances { part_offset: d.dimension_spacing().offset_mm, spacing, gap: GAP_MM };
     Ok(own.and_then(|(lines, extensions, text)| {
         let snaps =
             cad_geom::dimension_snap::snaps(Drawn { line: *lines.first()?, extensions: &extensions, outline: &outline, text }, &others, distances)?;

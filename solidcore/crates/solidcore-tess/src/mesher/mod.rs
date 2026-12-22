@@ -44,6 +44,7 @@
 )]
 use solidcore::math::det;
 
+mod ball_seeds;
 pub(crate) mod cdt;
 pub(crate) mod collar;
 pub(crate) mod coons;
@@ -4261,7 +4262,35 @@ fn plan_face_split(
             return Err(fail("a loop's node is missing"));
         }
         let mpolys: Vec<&[[f64; 2]]> = mranges.iter().filter_map(|r| muv.get(r.clone())).collect();
-        let (seeds, whole) = mesh_seeds(s, bbox, h, &mpolys, fast, &pos, shape.size_at);
+        // A ball asked for no size function or facet angle is seeded at the side its chord asks for, so there is
+        // next to nothing left to refine; any other surface by the lattice.
+        let rings: Vec<(Vec3, f64, f64)> = caps
+            .iter()
+            .filter_map(|c| {
+                let pole = *fixed.get(*c.copies.first()?)?;
+                let ends = [*fixed.get(c.before)?, *fixed.get(c.after)?];
+                let radius = ends.iter().map(|p| p.dist(pole)).fold(0.0, f64::max);
+                let side = ring_sides.iter().filter_map(|&(i, j)| {
+                    let (a, b) = (*pos.get(i as usize)?, *pos.get(j as usize)?);
+                    (a.dist(pole) <= 1.5 * radius).then(|| a.dist(b))
+                });
+                Some((pole, radius, side.fold(0.0, f64::max)))
+            })
+            .collect();
+        let round = match (shape.size_at, rules.turn) {
+            (None, None) => ball_seeds::ball(s, bbox, tol).and_then(|ball| {
+                ball_seeds::seeds(s, &ball, bbox, h, tol, &mpolys, &pos, &rings).map(|seeds| (ball, seeds))
+            }),
+            _ => None,
+        };
+        let ball = round.as_ref().map(|(ball, _)| *ball);
+        // Its triangles are flipped to the ball's before any is judged ([`shape`]): in (u, v), where
+        // the ball runs slower toward its poles, they are long there and sag for their shape alone.
+        let refine = ball.is_none().then_some(MAX_MESH_REFINE);
+        let (seeds, whole) = match round {
+            Some((_, seeds)) => (seeds, true),
+            None => mesh_seeds(s, bbox, h, &mpolys, fast, &pos, shape.size_at),
+        };
         let eval = |u: f64, v: f64| {
             s.derivs(u, v).map(crate::vec::k3)
                 .map(|(p, su, sv)| (p, su.cross(sv).normalized()))
@@ -4273,7 +4302,7 @@ fn plan_face_split(
             turn: rules.turn,
             scale: fast,
         };
-        let meshed = cdt::mesh(&muv, &mranges, &seeds, &sag, shape.size_at, MAX_MESH_REFINE)
+        let meshed = cdt::mesh(&muv, &mranges, &seeds, &sag, shape.size_at, refine)
             .ok_or_else(|| fail("boundary crosses itself"))?;
         let mut limits: Vec<crate::ShapeLimit> = Vec::new();
         if !whole {
@@ -4339,6 +4368,16 @@ fn plan_face_split(
             Sides::Exhausted => Some(crate::ShapeLimit::Rounds),
             Sides::EdgeNodes => Some(crate::ShapeLimit::EdgeNodes),
         };
+        // How far a flat point lies off the surface: from the point of its parameters, or off a ball
+        // itself, where those of a side's middle lie beside it near a pole, not under it.
+        let off = |q: [f64; 2], x: Vec3| match ball {
+            Some(ball) => ball.off(x),
+            None => point(q).map_or(0.0, |s| s.dist(x)),
+        };
+        let middle_off = |q: [f64; 2], [a, b, c]: [Vec3; 3]| match ball {
+            Some(ball) => ball.depth(a, b, c),
+            None => off(q, (a + b + c) * (1.0 / 3.0)),
+        };
         // A curved face refined to the chord alone (#25950): no angle to reach, so no triangle
         // is split for being sharp and no side for being encroached on.
         let chord_only = !planar && shape.curved == crate::CurvedFaces::Chord;
@@ -4350,6 +4389,8 @@ fn plan_face_split(
             budget: MAX_MESH_REFINE.saturating_sub(meshed.extra.len()),
             whole: whole_sides,
             project: &project,
+            off: &off,
+            middle_off: &middle_off,
         };
         // Shaped whole: the fans kept as they are, the rings split in the face where they must,
         // the face's own boundary sides on their edges.
