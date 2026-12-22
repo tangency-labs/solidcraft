@@ -12768,6 +12768,7 @@ fn blend_at_slot_to_hexagon_foot(kind: Blend) {
         1,
         true,
         [solidcore_ops::sweep::LoftLeave::default(); 2],
+        false,
     )
     .unwrap();
     let plate = make_box([-40., -25., -10.], [80., 50., 10.]).unwrap();
