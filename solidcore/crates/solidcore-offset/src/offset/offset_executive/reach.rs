@@ -280,6 +280,9 @@ pub(crate) fn extended_by_margin(k: &Kernel, base: &Surface, margin: f64) -> Res
     Ok(made.surface)
 }
 
+/// How many reaches round a torus's tube are tried, each shorter than the last.
+const ROUND_TRIES: usize = 8;
+
 /// `base` extended as [`extended_by_margin`] does, for a local operation (Offset Face,
 /// Transform Face), where a face that stays carries on to meet the one that moves: a torus
 /// carries on round its own tube, as a cylinder or a sphere carries on as itself, not straight
@@ -305,17 +308,19 @@ pub(super) fn carried_on_by_margin(k: &Kernel, base: &Surface, margin: f64) -> R
             asked,
         )
     };
-    match round(margin) {
-        Err(SolidError::ExtendRefused {
-            distance: Some(reached),
-            ..
-        }) if reached > 0.0 && reached < margin => match round(reached) {
-            Err(SolidError::ExtendRefused { .. }) => extended_by_margin(k, base, margin),
-            made => Ok(made?.surface),
-        },
-        Err(SolidError::ExtendRefused { .. }) => extended_by_margin(k, base, margin),
-        made => Ok(made?.surface),
+    let mut asked = margin;
+    for _ in 0..ROUND_TRIES {
+        match round(asked) {
+            Err(SolidError::ExtendRefused { distance, .. }) => {
+                // as far as the refusal says it goes, else half as far
+                asked = distance
+                    .filter(|&d| d > 0.0 && d < 0.99 * asked)
+                    .unwrap_or(0.5 * asked);
+            }
+            made => return Ok(made?.surface),
+        }
     }
+    extended_by_margin(k, base, margin)
 }
 
 /// A lower bound of the distance from each extended side of `base`'s B-spline to the same

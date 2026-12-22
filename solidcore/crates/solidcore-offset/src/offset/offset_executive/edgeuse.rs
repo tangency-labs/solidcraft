@@ -1885,7 +1885,9 @@ pub(super) fn work_out_mates_ahead(
             {
                 let copy = match extension {
                     Some(made) => made.clone(),
-                    None => super::p1::extension_of(wk, surface, margin, local).ok()?.clone(),
+                    None => super::p1::extension_of(wk, surface, margin, local)
+                        .ok()?
+                        .clone(),
                 };
                 if copy.face().ok()?.is_some() {
                     return None;
