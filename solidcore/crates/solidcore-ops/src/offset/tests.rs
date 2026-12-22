@@ -10230,6 +10230,107 @@ mod drafts {
         assert!(failed.is_empty(), "{}", failed.join("\n"));
     }
 
+    /// #33059: a top at most a tolerance wide and longer than that closes to a ridge along its
+    /// middle line, wherever the block stands and however it is turned. Each end wall used to keep
+    /// the corner of one side or the other, by the order its short edge closed: on a top with
+    /// a diagonal under 0.00002 the two corners across it were glued, and the ridge, on one side,
+    /// was off the other wall by more than its own length allows.
+    /// (The block, then per top its width, the angle atan((b - width) / 2c), and its faces.)
+    #[test]
+    fn four_sides_drafted_until_the_top_is_a_strip_within_a_tolerance_wide_end_in_a_ridge() {
+        all_fixes();
+        let blocks = [
+            (
+                [30.000_005, 30.0, 20.0],
+                vec![
+                    (6.0e-6, 0.643_501_012_793_277_5, 5),
+                    (7.0e-6, 0.643_500_996_793_275, 5),
+                    (9.9e-6, 0.643_500_950_393_265_6, 5),
+                    (10.01e-6, 0.643_500_948_633_265_1, 6),
+                ],
+            ),
+            (
+                [30.000_002, 30.0, 20.0],
+                vec![(9.9e-6, 0.643_500_950_393_265_6, 5)],
+            ),
+            (
+                [0.300_005, 0.3, 0.2],
+                vec![(9.9e-6, 0.643_485_268_605_104_2, 5)],
+            ),
+            (
+                [30_000.000_005, 30_000.0, 20_000.0],
+                vec![(9.9e-6, 0.643_501_108_634_884_3, 5)],
+            ),
+            (
+                [30.0, 20.0, 20.0],
+                vec![(10.01e-6, 0.463_647_408_800_786_1, 6)],
+            ),
+        ];
+        let places = [
+            [0.0; 3],
+            [1000.0, -2000.0, 500.0],
+            [0.14, 0.6, -0.87],
+            [-97.09, 51.12, -50.09],
+            [40.53, -0.7, -77.16],
+        ];
+        let mut failed = Vec::new();
+        for (size, tops) in &blocks {
+            let [a, w, h] = *size;
+            for &(top, angle, faces) in tops {
+                let s = (w - top) / (2.0 * h);
+                let want = a * w * h - s * h * h * (a + w) + 4.0 / 3.0 * s * s * h * h * h;
+                for (c, turned) in places.iter().flat_map(|&c| [(c, false), (c, true)]) {
+                    let at = format!("{a} x {w} x {h}, top {top} at {c:?}, turned {turned}");
+                    let b = match draft_to_a_turned_top(*size, c, angle, turned) {
+                        Ok(b) => b,
+                        Err(e) => {
+                            failed.push(format!("{at}: {e:?}"));
+                            continue;
+                        }
+                    };
+                    let report = b.check(crate::CheckLevel::All).unwrap();
+                    let (got, v) = (b.counts().unwrap()[0], volume(&b));
+                    if !(report.is_valid() && got == faces && rel(v, want) < 1e-9) {
+                        failed.push(format!("{at}: {got} faces, {v} for {want} {}", report.text));
+                    }
+                }
+            }
+        }
+        assert!(failed.is_empty(), "{}", failed.join("\n"));
+    }
+
+    /// [`draft_to_a_top`], the block first turned (`turned`) about its corner `c` by the turn that
+    /// takes z to (2, 1, 2) / 3, x to (1, 2, -2) / 3 and y to (-2, 2, 1) / 3.
+    fn draft_to_a_turned_top(
+        size: [f64; 3],
+        c: [f64; 3],
+        angle: f64,
+        turned: bool,
+    ) -> Result<crate::Body, Error> {
+        if !turned {
+            return draft_to_a_top(size, c, angle);
+        }
+        let [a, w, h] = size;
+        let b = make_box([0.0; 3], [a, w, h]).unwrap();
+        let o = order(&b);
+        let sides = [
+            side(&b, &o, 0, 0.0),
+            side(&b, &o, 0, a),
+            side(&b, &o, 1, 0.0),
+            side(&b, &o, 1, w),
+        ];
+        let (one, two) = (1.0 / 3.0, 2.0 / 3.0);
+        b.transform(&[
+            [one, two, -two, 0.0],
+            [-two, two, one, 0.0],
+            [two, one, two, 0.0],
+            [c[0], c[1], c[2], 1.0],
+        ])
+        .unwrap();
+        let up = [two, one, two];
+        draft(&b, &o, &sides, c, up, up, angle).map(|()| b)
+    }
+
     /// A block's four sides drafted about its base until the top face is 0.00002 wide: twice the
     /// tolerance, so its corners across the sliver are two tolerances apart and stay four vertices,
     /// for the blocks 0.6 x 0.4 x 0.25, 60 x 40 x 25 and

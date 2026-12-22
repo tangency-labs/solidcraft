@@ -993,6 +993,9 @@ impl OffsetExecutive {
         let mut gone_eus: BTreeSet<EdgeuseId> = BTreeSet::new();
         let body = notifications.result_brep;
         for &face in &gone_list {
+            centre_closed_strip(kernel, b, face, &gone, notifications)?;
+        }
+        for &face in &gone_list {
             for e in face4::edges(b, face, None, false, None)? {
                 gone_eus.extend(edge::edgeuses(b, e, None, None)?);
             }
@@ -2051,6 +2054,116 @@ fn closes_to_nothing(kernel: &Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
         }
     }
     Ok(true)
+}
+
+/// Not upstream (#33059): the faces left round offset face `strip`, which closed to nothing
+/// with its two short sides squeezed out (`gone`: the faces that closed), are made to meet on
+/// its middle line. Its two long sides stand up to the tolerance apart, and each neighbour ends
+/// at its own side: left there, the ridge they become is one neighbour's side, and lies the
+/// whole width off the other one, and each end wall's corner is at either side by the order the
+/// sides closed. The ridge's tolerance then grew past its length on a strip as short as
+/// 0.0000149, and two end walls' corners on opposite sides were glued along the ridge. On the
+/// middle line every neighbour is at most half the width off, inside the tolerance.
+///
+/// Every edge along one of the strip's sides becomes the middle line, and every vertex at one of
+/// its corners the middle line's end there: at a side or a corner is within a quarter of the
+/// width there, as the stitch reads a vertex standing on another. Nothing is done where the two
+/// sides are one to rounding ([`contact_reach`]), where either is curved, or where the face has
+/// other sides left.
+///
+/// # Errors
+///
+/// Those of the topology queries, the curve queries and the curve's setting.
+fn centre_closed_strip(
+    kernel: &mut Kernel,
+    b: &mut Brep,
+    strip: FaceId,
+    gone: &BTreeSet<FaceId>,
+    notifications: &mut OffsetNotifications<'_>,
+) -> Result<()> {
+    let sides = face4::edges(b, strip, None, false, None)?;
+    let [one, other] = sides[..] else {
+        return Ok(());
+    };
+    let (Some([a0, a1]), Some([c0, c1])) = (
+        straight_ends(kernel, b, one)?,
+        straight_ends(kernel, b, other)?,
+    ) else {
+        return Ok(());
+    };
+    // the other side's ends in the order of this one's
+    let [c0, c1] = if (a1 - a0).dot(c1 - c0) < 0.0 {
+        [c1, c0]
+    } else {
+        [c0, c1]
+    };
+    let ends = [
+        (a0, c0, a0 + (c0 - a0) * 0.5),
+        (a1, c1, a1 + (c1 - a1) * 0.5),
+    ];
+    let size = [a0, a1, c0, c1]
+        .iter()
+        .fold(0.0, |most, p| max2(most, p.max_dimension()));
+    let one_to_rounding = ends
+        .iter()
+        .all(|(a, c, _)| a.distance(*c) <= contact_reach(0.0, size));
+    if one_to_rounding {
+        return Ok(());
+    }
+    let middle = |p: Point3| {
+        ends.iter()
+            .find(|(a, c, _)| p.distance(*a).min(p.distance(*c)) < a.distance(*c) / 4.0)
+            .map(|&(_, _, mid)| mid)
+    };
+    for f in bp1::faces(b, None)? {
+        if gone.contains(&f) {
+            continue;
+        }
+        for e in face4::edges(b, f, None, false, None)? {
+            let Some([start, end]) = straight_ends(kernel, b, e)? else {
+                continue;
+            };
+            let (Some(from), Some(to)) = (middle(start), middle(end)) else {
+                continue;
+            };
+            if from.distance(to) <= EFF_ZERO {
+                continue;
+            }
+            let line = BSplineCurve::create_line_segment(3, from, to)?;
+            let ivl = line.natural_interval();
+            set_edge_curve(kernel, b, e, line, notifications)?;
+            edge::set_interval(b, e, &ivl)?;
+        }
+        for v in face4::vertices(b, f, None, false, None)? {
+            let at = b.vertex(v)?.point;
+            if let Some(mid) = middle(at) {
+                b.vertex_mut(v)?.point = mid;
+                // a check holds an edge's end within half the vertex's tolerance: the end
+                // walls' edges still end at the strip's corners
+                let holds = 2.0 * contact_reach(at.distance(mid), size);
+                crate::topology::vertex::set_tolerance(b, v, holds, true, true)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// The ends of edge `e`'s curve over its interval, `None` where it is not straight to rounding
+/// or has no curve.
+///
+/// # Errors
+///
+/// Those of the topology and the curve queries.
+fn straight_ends(kernel: &Kernel, b: &Brep, e: EdgeId) -> Result<Option<[Point3; 2]>> {
+    let Some(trimmed) = edge::create_trimmed_nurbs_curve(kernel, b, e)? else {
+        return Ok(None);
+    };
+    let ivl = trimmed.natural_interval();
+    let start = trimmed.evaluate_point(kernel, ivl.min())?;
+    let end = trimmed.evaluate_point(kernel, ivl.max())?;
+    let size = max2(start.max_dimension(), end.max_dimension());
+    let straight = squeezes_to_its_vertex(&trimmed, contact_reach(EFF_ZERO, size))?;
+    Ok(straight.then_some([start, end]))
 }
 
 /// (#1126) Whether an edge on `curve` whose two vertices met at a gap may be squeezed into
