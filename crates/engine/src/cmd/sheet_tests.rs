@@ -6729,6 +6729,88 @@ fn fold_raises_a_collar_round_an_opening_tab_by_tab() {
     assert!(rel(volume(&mut s), before) < 1e-9, "unfolded {} vs {before}", volume(&mut s));
 }
 
+/// #32955: the first fold leaves a notch across its bend and up the standing flange.
+/// Its top is 30 + 5 − (2.5 + 0.44 × 2.5) π/4 = 32.17257 mm above the base.
+/// A return with inside radius 6.2 needs another (6.2 + 0.44 × 2.5) π/4 above it.
+fn notched_flange(length: f64) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane":"XY"}));
+    for points in [json!([[0, 0], [length, 0], [length, 60], [0, 60]]), json!([[30, 10], [70, 10], [70, 30], [30, 30]])] {
+        run(&mut s, "sketch.line", json!({"points":points, "closed":true}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "sheet.flange", json!({"base":true,"sketch":"Sketch1","profiles":[0]}));
+    run(&mut s, "sheet.fold", json!({"points":[[40,0,2.5],[40,30,2.5]],"radius":"2.5 mm","fixed":[10,10,2.5]}));
+    s
+}
+
+fn return_fold(z: f64) -> Value {
+    // The face in #32955 is at x = 40 − (2.5 + 0.44 × 2.5) π/4 + 2.5.
+    let x = 39.672_566_611_769;
+    json!({"points":[[x,0,z],[x,30,z]],"radius":"6.2 mm"})
+}
+
+#[test]
+fn fold_across_a_notched_flange_names_the_split_and_the_way_clear() {
+    let mut s = notched_flange(100.0);
+    let before = s.doc.to_json();
+    for (z, distance) in [(34.0, "3.906"), (37.9, "0.006")] {
+        let e = s.execute("sheet.fold", &return_fold(z)).unwrap_err().to_string();
+        assert!(e.contains("separate pieces") && e.contains(&format!("{distance} mm toward the side that stays")), "{e}");
+        assert!(!e.contains("toward the side that folds"), "{e}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+    let mut fixed_strips = return_fold(34.0);
+    fixed_strips["stays"] = json!("left");
+    let e = s.execute("sheet.fold", &fixed_strips).unwrap_err().to_string();
+    assert!(e.contains("more than one piece on its fixed side"), "{e}");
+    assert_eq!(s.doc.to_json(), before);
+    // Move by exactly the amount printed in the refusal.
+    run(&mut s, "sheet.fold", return_fold(37.906));
+    assert!(one_valid_shell(&s));
+    // Flat volume plus 40 and 60 mm of quarter turns, each adding π/2 × 2.5² × (0.5 − 0.44) per mm.
+    let want = 13_058.904_862_25;
+    assert!((volume(&mut s) - want).abs() < 0.01);
+}
+
+#[test]
+fn fold_does_not_suggest_moving_the_zone_past_the_end_of_a_notched_flange() {
+    // Only 9 mm of material above the opening for an 11.467 mm bend.
+    let mut s = notched_flange(79.0);
+    let mut fold = return_fold(34.0);
+    fold["stays"] = json!("right");
+    let e = s.execute("sheet.fold", &fold).unwrap_err().to_string();
+    assert!(e.contains("separate pieces") && e.contains("too little room"), "{e}");
+    assert!(!e.contains("move the fold line"), "{e}");
+}
+
+#[test]
+fn fold_across_the_two_strips_of_a_notched_flange() {
+    let mut s = notched_flange(100.0);
+    let top = bbox(&mut s)["max"][2].as_f64().unwrap();
+    let fold = return_fold(26.4);
+    let x = fold["points"][0][0].as_f64().unwrap();
+    run(&mut s, "sheet.fold", fold);
+    assert!(one_valid_shell(&s));
+    // The base moved. Both ends of the top edge of the flange stayed in place.
+    let state = s.model.state();
+    let body = &state.bodies[0].body;
+    for y in [0.0, 60.0] {
+        assert!(
+            (0..body.vertex_count())
+                .filter_map(|v| body.vertex_point(v))
+                .any(|p| { (p.x - x).abs() < 5e-7 && (p.y - y).abs() < 5e-7 && (p.z - top).abs() < 5e-7 }),
+            "fixed corner missing at ({x}, {y}, {top})"
+        );
+    }
+    // This time both quarter turns span 40 mm. The flat blank holds (100 × 60 − 40 × 20) × 2.5 mm³.
+    let want = 13_047.123_889_80;
+    let actual = volume(&mut s);
+    assert!((actual - want).abs() < 0.01, "the two strips keep their material: {actual} vs {want}");
+    run(&mut s, "sheet.unfold", json!({}));
+    assert!((volume(&mut s) - 13000.0).abs() < 0.01);
+}
+
 /// The collar as #11903 draws it, each slit ending on the bend line: the slit's end lies in the
 /// bend zone, so the fold is refused naming that corner and how far to move the line, whichever
 /// side the fixed point lies on (on the tab's side, the other side's own reason, not that the

@@ -895,24 +895,13 @@ fn read_input(path: &str, InputOptions { check, validation, fail_on_import_warni
     }
     let bytes = solidcraft_engine::io::limits::read(path, solidcraft_engine::io::limits::Kind::Design).map_err(|e| format!("{path}: {e}"))?;
     if solidcraft_engine::io::is_design_container(&bytes) {
-        // As Open (and `bench-open`) reads it: with the model the file keeps, so a design saved
-        // with its model is not evaluated again (a 226-feature design took two minutes to open
-        // for a one-line export). The model is taken only when every feature's fingerprint
-        // matches; otherwise the timeline is evaluated as before.
-        // A file with provenance gives no model: it is evaluated from its timeline, never from a
-        // cache the signature does not cover (as `doc.open`). Read from the bytes already read, so
-        // the model and that decision come from one file.
-        let (doc, saved) = solidcraft_engine::io::read_design_with_model(&bytes).map_err(|e| format!("{path}: {e}"))?;
-        // `--profile` (or SOLIDCRAFT_PROFILE) records the evaluation, as before the model was taken.
-        // Asked of this command, not read off the process-wide profiler, which a kernel case
-        // running beside it switches on too.
-        let saved = if profiling::asked() { None } else { saved };
-        for warning in
-            solidcraft_engine::cmd::component_link_open_warning(&doc, path).into_iter().chain(doc.newer_file.iter().flat_map(|file| file.warnings()))
-        {
+        // Only this command's profiling request disables reuse. A kernel case running
+        // beside it can also switch on the process-wide profiler.
+        let (mut session, warnings) =
+            Session::opened_container_at(&bytes, path, validation, !profiling::asked()).map_err(|e| format!("{path}: {e}"))?;
+        for warning in warnings {
             warn(&warning);
         }
-        let mut session = Session::opened_at_validating(doc, saved.as_ref(), Some(path), validation);
         // As a window's `doc.open` sets it: the file's stamp, so `doc.info`'s `disk` says what
         // was read from the file, on the command line as in the window (#30605).
         session.disk = solidcraft_engine::io::design_lock::stamp(path);
@@ -2947,6 +2936,36 @@ mod tests {
             .unwrap();
         assert!(s.model.last_recomputed > 0, "evaluated while profiling");
         assert_eq!(volume(&s).to_bits(), volume(&built).to_bits());
+    }
+
+    /// With no model in the file, the first `--in` evaluates it. Later runs and
+    /// `doc.open` can take that evaluation without changing the source file (#29965).
+    #[test]
+    fn a_design_without_a_model_reuses_the_cli_rebuild() {
+        #[cfg(feature = "solidcore")]
+        let _profiler = super::kernel_cases::profiler_lock();
+        solidcraft_engine::use_import_cache_dir(std::env::temp_dir().join(format!("solidcraft-cli-test-imports-{}", std::process::id())));
+        let file = Temp(std::env::temp_dir().join(format!("solidcraft-rebuild-{}.sc", std::process::id())));
+        let path = file.0.to_string_lossy();
+        let open = || read_session(&path, solidcraft_engine::schema::ParamCheck::Strict, solidcraft_engine::kernel::Validation::default()).unwrap();
+        let mut built = solidcraft_engine_app::session();
+        built.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        built.execute("file.save_as", &json!({"path": path, "cache": false})).unwrap();
+        let bytes = std::fs::read(&file.0).unwrap();
+        assert!(solidcraft_engine::io::read_design_geometry(&bytes).is_none());
+        assert!(open().model.recomputed > 0);
+        solidcraft_engine::wait_for_kept_designs();
+        let again = open();
+        assert_eq!(again.model.recomputed, 0, "the second --in takes the kept model");
+        assert_eq!(again.disk.unwrap().len as usize, bytes.len());
+        let volume = solidcraft_engine::kernel::measure(&again.model.state().bodies[0].body).unwrap().volume;
+        assert!((volume - 6000.0).abs() < 1e-6);
+        let mut desktop = solidcraft_engine_app::session();
+        desktop.execute("doc.open", &json!({"path": path})).unwrap();
+        assert_eq!(desktop.model.recomputed, 0, "Open can reuse the same rebuild");
+        assert_eq!(std::fs::read(&file.0).unwrap(), bytes);
+        let _asked = super::profiling::asked_for_test();
+        assert!(open().model.recomputed > 0, "profiling still measures the rebuild");
     }
 
     /// A STEP file loads with SMLib's check of its parts ended, so `eval` reports what the check
