@@ -158,7 +158,7 @@ impl DependencyGraph {
                 FeatureKind::ConstructionPlane { plane } => {
                     collect_plane_prereqs(plane, &mut prereqs, &name_to_id, &body_producers);
                 }
-                FeatureKind::ConstructionAxis { def } => {
+                FeatureKind::ConstructionAxis { def, .. } => {
                     collect_axis_prereqs(def, &mut prereqs, &name_to_id, &body_producers);
                 }
                 FeatureKind::ConstructionPoint { def } => {
@@ -661,12 +661,16 @@ fn collect_plane_prereqs(plane: &PlaneRef, prereqs: &mut BTreeSet<u64>, name_to_
             collect_geo_prereqs(b, prereqs, name_to_id, body_producers);
             collect_geo_prereqs(c, prereqs, name_to_id, body_producers);
         }
-        PlaneRef::Tangent { face, .. } | PlaneRef::AlongPath { path: face, .. } => {
+        PlaneRef::Tangent { face, reference, point, .. } => {
             collect_geo_prereqs(face, prereqs, name_to_id, body_producers);
+            for r in [reference, point].into_iter().flatten() {
+                collect_geo_prereqs(r, prereqs, name_to_id, body_producers);
+            }
         }
         PlaneRef::Sketch { sketch } => {
             prereqs.insert(sketch.0);
         }
+        PlaneRef::AlongPath { path, .. } => collect_geo_prereqs(path, prereqs, name_to_id, body_producers),
         _ => {}
     }
 }
@@ -722,7 +726,7 @@ fn collect_point_prereqs(def: &PointDef, prereqs: &mut BTreeSet<u64>, name_to_id
         PointDef::At { point } | PointDef::Center { of: point } | PointDef::AlongPath { path: point, .. } => {
             collect_geo_prereqs(point, prereqs, name_to_id, body_producers);
         }
-        PointDef::TwoEdges { a, b } | PointDef::EdgeAndPlane { edge: a, plane: b } => {
+        PointDef::TwoEdges { a, b } | PointDef::EdgeAndPlane { edge: a, plane: b, .. } => {
             collect_geo_prereqs(a, prereqs, name_to_id, body_producers);
             collect_geo_prereqs(b, prereqs, name_to_id, body_producers);
         }
@@ -764,6 +768,7 @@ fn collect_link_source_prereqs(
         | LinkSource::Body { body }
         | LinkSource::Vertex { body, .. }
         | LinkSource::Iso { body, .. }
+        | LinkSource::Helix { body, .. }
         | LinkSource::Spun { body, .. } => {
             if let Some(&id) = body_producers.get(body.as_str()) {
                 prereqs.insert(id);
