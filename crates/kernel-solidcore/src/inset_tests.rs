@@ -254,7 +254,7 @@ fn small_sheets_with_slanted_edges_inset_to_their_smaller_shape() {
     let cases: [(Vec<(f64, f64)>, f64, (f64, f64), f64); 3] = [
         (vec![(0.0, 0.0), (10.0, 0.0), (0.0, 7.5)], 1.0, (2.5, 2.5), 13.5),
         (vec![(0.0, 0.0), (20.0, 0.0), (15.0, 10.0), (5.0, 10.0)], 1.0, (10.0, 5.0), 120.0 - 8.0 * 5f64.sqrt()),
-        (vec![turned(-2.0, -1.0), turned(2.0, -1.0), turned(0.0, 2.0)], 0.1, (0.0, 0.0), 6.0 * (1.0 - 0.1 / inner).powi(2)),
+        (vec![turned(-2.0, -1.0), turned(2.0, -1.0), turned(0.0, 2.0)], 0.1, (0.0, 0.0), 6.0 * (1.0 - 0.1 / inner).det_powi(2)),
     ];
     for (outline, distance, keep, want) in cases {
         for scale in [1.0, 0.5, 0.1] {
