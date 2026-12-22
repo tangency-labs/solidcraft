@@ -334,7 +334,8 @@ fn on_surface(body: &solidcraft_kernel::Body, face: usize, edges_of: &[Vec<usize
 /// Whether face `face` of `body` is a plane, cylinder, cone, sphere or torus: one that agrees with
 /// another of its kind at points spread over it is the same surface, and cannot bulge between them.
 fn analytic(body: &solidcraft_kernel::Body, face: usize) -> bool {
-    matches!(solidcraft_kernel::face_surface_kind(body, face), solidcraft_kernel::FaceSurfaceKind::Analytic(_))
+    // A lemon (a turned barrel's side, #34092) is held as a spline and is checked as one.
+    matches!(solidcraft_kernel::face_surface_kind(body, face), solidcraft_kernel::FaceSurfaceKind::Analytic(s) if !s.is_lemon())
 }
 
 /// Whether face `i` of `a` and face `m` of `b` have the same area by the kernel's exact boundary
@@ -616,7 +617,7 @@ pub(crate) fn keep_saved_model(s: &mut Session, saved: &SavedModel) -> Vec<Strin
                 removed.remove(&body.name);
             }
             let removed: Vec<BodyName> = removed.into_iter().map(BodyName).collect();
-            match keep_body(&mut doc, body, &removed, frozen) {
+            match keep_body(&mut doc, &before.doc, body, &removed, frozen) {
                 Ok(k) => kept.push(Kept { index: i, why: why.clone(), ..k }),
                 Err(e) => {
                     warnings.push(not_kept(&body.name, why, &e.to_string()));
@@ -709,8 +710,10 @@ struct Kept {
 
 /// Put the saved `body` (`frozen`) in `doc` where the history marker is, as adding a feature
 /// does: a Remove feature for the rebuilt body and its newly separated pieces, and a base
-/// feature with its B-rep. All or nothing: on an error `doc` is as it was.
-fn keep_body(doc: &mut Document, body: &ModelBody, removed: &[BodyName], frozen: &Frozen) -> crate::Result<Kept> {
+/// feature with its B-rep. A body that had no material of its own took its copy seed's in
+/// `opened` (the design as it opened); the base feature makes it no copy any more, so that
+/// material becomes its own. All or nothing: on an error `doc` is as it was.
+fn keep_body(doc: &mut Document, opened: &Document, body: &ModelBody, removed: &[BodyName], frozen: &Frozen) -> crate::Result<Kept> {
     let (step, records) = match &frozen.payload {
         FrozenPayload::Records(r) => (std::sync::Arc::from(""), Some(r.clone())),
         FrozenPayload::Step(st) => (st.clone(), None),
@@ -748,6 +751,14 @@ fn keep_body(doc: &mut Document, body: &ModelBody, removed: &[BodyName], frozen:
         map.entry(old.clone()).and_modify(|previous| *previous = None).or_insert(new);
     }
     map.retain(|_, new| new.is_some());
+    if !opened.materials.contains_key(&body.name)
+        && let Some(material) = opened.resolved_body_material(&body.name)
+    {
+        next.materials.insert(body.name.clone(), material.to_string());
+        if opened.material_from_file(&body.name) {
+            next.file_materials.insert(body.name.clone(), material.to_string());
+        }
+    }
     *doc = next;
     Ok(Kept { index: 0, body: body.name.clone(), why: String::new(), base: base_name, base_id: base, map })
 }
