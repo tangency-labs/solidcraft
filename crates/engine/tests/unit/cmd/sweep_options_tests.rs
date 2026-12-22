@@ -497,6 +497,11 @@ fn a_closed_surface_sweep_along_an_edge_stays_a_surface() {
         let area = measure(&s, name).area;
         assert!((area - 160.0 * PI).abs() < 160.0 * PI * 1e-6, "{name}: {area}");
     }
+    // A design this build saves keeps what each sweep was asked for when it opens again.
+    let again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    for (name, want) in [("Default", (true, false)), ("Asked", (true, false)), ("Solid", (false, true))] {
+        assert_eq!(kind(&again, name), want, "{name} reopened");
+    }
     let volume = measure(&s, "Solid").volume;
     assert!((volume - 80.0 * PI).abs() < 80.0 * PI * 1e-6, "{volume}");
     let err = s.execute("solid.combine", &json!({"target": "Cyl", "tools": ["Default"], "operation": "cut"})).unwrap_err().to_string();
@@ -541,7 +546,10 @@ fn a_closed_sweep_along_an_edge_saved_by_0_69_0_keeps_its_solid() {
     let answer = s.execute("timeline.redefine", &json!({"feature": "RingSweep", "command": "surface.sweep", "params": asked}));
     let cut = s.doc.features.iter().find(|f| f.name == "Groove").unwrap().id;
     let error = match answer {
-        Ok(_) => s.model.result(cut).unwrap().error.clone().unwrap_or_default(),
+        Ok(_) => {
+            assert_eq!(kind(&s, "Ring"), (true, false), "asked to stay a surface");
+            s.model.result(cut).unwrap().error.clone().unwrap_or_default()
+        }
         Err(e) => e.to_string(),
     };
     assert!(error.contains("Ring is a surface body: Stitch it into a solid first."), "{error}");
