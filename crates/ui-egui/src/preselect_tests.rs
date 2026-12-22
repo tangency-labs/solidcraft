@@ -1732,6 +1732,39 @@ fn press_pull_on_a_flat_along_a_pin_carries_the_round_on() {
     assert!((got - want).abs() < 1e-6, "{got} vs {want}");
 }
 
+/// Press Pull on faces with other faces beside them (#20226), outwards and inwards: a face between
+/// rounded edges keeps the rounds whole, and several faces picked at once all move, their shared
+/// edge with them.
+#[test]
+fn press_pull_moves_rounded_and_several_faces_both_ways() {
+    let block = |length: f64, height: f64, round: bool| {
+        let mut app = app_with(json!([{"command": "solid.box", "params": {"length": length, "width": 30, "height": height}}]));
+        if round {
+            app.run("solid.fillet", json!({"edges": [[length / 2.0, 0, height], [length / 2.0, 30, height]], "radius": 3})).unwrap();
+        }
+        app
+    };
+    let volume = |app: &mut SolveApp| app.run("inspect.measure", json!({})).unwrap()["total"]["volume_mm3"].as_f64().unwrap();
+    for by in [2.0, -2.0] {
+        for round in [true, false] {
+            let mut app = block(40.0, 20.0, round);
+            let mut picks = vec![face(&app, Vec3::new(20.0, 15.0, 20.0))];
+            if !round {
+                picks.push(face(&app, Vec3::new(40.0, 15.0, 10.0)));
+            }
+            let mut d = start(&mut app, picks, "solid.press_pull");
+            *d.primary().unwrap().2 = format!("{by} mm");
+            let (command, params) = apply_commands(&app, &d).unwrap()[0].clone();
+            assert_eq!(command, "solid.offset_face");
+            app.run(&command, params).unwrap();
+            // The same solid drawn at its new size, rounds and all.
+            let mut want = block(if round { 40.0 } else { 40.0 + by }, 20.0 + by, round);
+            let (got, want) = (volume(&mut app), volume(&mut want));
+            assert!((got - want).abs() < 1e-6, "by {by}, round {round}: {got} vs {want}");
+        }
+    }
+}
+
 /// Which picks Press Pull moves (#20226): flat faces of one solid. Faces of two bodies (Offset Face
 /// takes one body's), an open body's and a profile are extruded as before.
 #[test]
