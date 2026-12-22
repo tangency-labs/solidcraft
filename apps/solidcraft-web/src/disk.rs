@@ -826,6 +826,22 @@ mod tests {
         assert_eq!(design_save_route("/disk/unknown/part.sc"), Ok(WriteTo::Disk));
     }
 
+    /// #35267: a design saved as "recovery" went into the file the autosave uses, and was deleted
+    /// with it once it had no unsaved changes.
+    #[test]
+    fn a_design_is_not_saved_under_a_name_the_app_keeps_for_itself() {
+        let (kept, kept_meta) = (crate::keep::design_file("p1-a1"), crate::keep::meta_file("p1-a1"));
+        for name in ["recovery.sc", "recovery.json", "recovery.solidcraft", &kept, &kept_meta] {
+            assert!(design_save_route(&format!("{OPFS_PREFIX}{name}")).is_err(), "`{name}` is refused");
+        }
+        for name in ["recovery (2).sc", "recovery copy.sc", "keep-notes.sc", "plate.sc"] {
+            assert_eq!(design_save_route(&format!("{OPFS_PREFIX}{name}")), Ok(WriteTo::Opfs), "`{name}` is a design's own name");
+        }
+        // Only browser storage holds the app's files: elsewhere the names are free.
+        assert_eq!(design_save_route("/disk/18f-2a/recovery.sc"), Ok(WriteTo::Disk));
+        assert_eq!(design_save_route("/downloads/recovery.sc"), Ok(WriteTo::Download));
+    }
+
     #[test]
     fn only_unreferenced_handles_unused_for_long_are_forgotten() {
         let keep: std::collections::HashSet<String> = ["recent".to_string()].into();
