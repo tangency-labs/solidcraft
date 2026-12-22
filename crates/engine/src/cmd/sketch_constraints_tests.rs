@@ -4447,3 +4447,38 @@ fn constraints_project_preselected_external_edges_and_vertices() {
         panic!("expected spline");
     }
 }
+
+/// A fit point spline has no curvature at its ends, so Smooth to a trimmed ellipse is refused and
+/// the ellipse stays 30 by 20 (solved, it could come out flat, as a line). With tangent handles the
+/// spline's end bends to the ellipse, and the ellipse stays about as it was.
+#[test]
+fn smooth_to_a_trimmed_ellipse_does_not_flatten_it() {
+    let half_axes = |s: &Session| {
+        let k = sketch(s);
+        let axes = k.curves.iter().find_map(|c| match c.kind {
+            solidcraft_sketch::CurveKind::EllipticalArc { c, m, r, .. } => Some((k.point(c)?.dist(k.point(m)?), r)),
+            _ => None,
+        });
+        axes.expect("the trimmed ellipse")
+    };
+    // The part of the ellipse above y = 6, whose ends are at x = -12 and 12.
+    for x in [-12.0, 12.0] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [15, 0], "minor_radius": 10, "axes": false}));
+        run(&mut s, "sketch.line", json!({"points": [[-12, 6], [12, 6]], "connect": false}));
+        run(&mut s, "sketch.trim", json!({"curve": "e1", "at": [0, -10]}));
+        let k = sketch(&s);
+        let arc = k.curves.iter().find(|c| matches!(c.kind, solidcraft_sketch::CurveKind::EllipticalArc { .. })).unwrap().id.clone();
+        let out = run(&mut s, "sketch.spline.fit_point", json!({"points": [[x, 6], [x * 1.3, 1], [x * 1.4, -6]]}));
+        let spline = ids(&out["curves"]).remove(0);
+        for (a, b) in [(&spline, &arc), (&arc, &spline)] {
+            let why = s.execute("sketch.constraint.curvature", &json!({"a": a, "b": b})).unwrap_err().to_string();
+            assert!(why.contains("tangent handles"), "{why}");
+            assert_eq!(half_axes(&s), (15.0, 10.0), "the ellipse stays");
+        }
+        run(&mut s, "sketch.spline.handles", json!({"curve": spline}));
+        run(&mut s, "sketch.constraint.curvature", json!({"a": spline, "b": arc}));
+        let (major, minor) = half_axes(&s);
+        assert!((major - 15.0).abs() < 0.5 && (minor - 10.0).abs() < 0.5, "at x = {x}: {major} by {minor}");
+    }
+}
