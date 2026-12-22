@@ -500,6 +500,7 @@ pub mod family_support {
     pub use super::sketch_store::{active as active_sketch, read as read_sketch};
 }
 mod socket_reach;
+mod solid_sweep;
 mod split_files;
 pub mod state;
 mod surface;
@@ -545,6 +546,29 @@ pub(crate) fn newly_failing_features(s: &Session, worked: &BTreeSet<u64>) -> Vec
             let error = r.error.as_ref()?;
             worked.contains(&r.id).then(|| FailingFeature { feature: r.name.clone(), error: error.clone() })
         })
+        .collect()
+}
+
+/// The joints (mates and constraints too) the solve cannot apply now, by id: a joint whose face,
+/// edge or origin no longer exists. Empty without joints, so a design without them pays nothing.
+pub(crate) fn failing_joint_ids(s: &Session) -> BTreeSet<u64> {
+    if s.doc.assembly.joints.is_empty() {
+        return BTreeSet::new();
+    }
+    solidcraft_doc::joints::solve(&s.doc, &s.model.state()).errors.into_iter().map(|(id, ..)| id).collect()
+}
+
+/// The joints the solve cannot apply now that it could before (`before`: [`failing_joint_ids`] from
+/// before the change), with why, as `joint.solve` reports them in `errors`.
+pub(crate) fn newly_failing_joints(s: &Session, before: &BTreeSet<u64>) -> Vec<crate::schema::joints::JointProblem> {
+    if s.doc.assembly.joints.is_empty() {
+        return Vec::new();
+    }
+    let sol = solidcraft_doc::joints::solve(&s.doc, &s.model.state());
+    sol.errors
+        .into_iter()
+        .filter(|(id, ..)| !before.contains(id))
+        .map(|(joint, name, why)| crate::schema::joints::JointProblem::plain(joint, name, why))
         .collect()
 }
 
@@ -818,6 +842,7 @@ impl CommandSpec {
             label: self.label,
             tab: self.tab,
             panel: self.panel,
+            ribbon: crate::ribbon::placements(self.id),
             icon: self.icon,
             shortcut: self.shortcut,
             params: self.params,
@@ -832,9 +857,13 @@ impl CommandSpec {
 #[derive(Clone, Debug, Serialize, schemars::JsonSchema)]
 pub struct CommandInfo {
     pub id: &'static str,
+    /// The command’s own label, not its ribbon caption.
     pub label: &'static str,
     pub tab: &'static str,
+    /// The command’s category, not its ribbon placement.
     pub panel: &'static str,
+    /// Default built-in ribbon placements; empty when absent from the ribbon.
+    pub ribbon: Vec<crate::ribbon::Placement>,
     pub icon: &'static str,
     pub shortcut: Option<&'static str>,
     pub params: &'static str,
@@ -969,6 +998,7 @@ fn gather_command_specs() -> Vec<&'static CommandSpec> {
     v.extend(family("cam"));
     v.extend(cell_grid::COMMANDS.iter());
     v.extend(living_hinge::COMMANDS.iter());
+    v.extend(solid_sweep::COMMANDS.iter());
     v.extend(tab_slot::COMMANDS.iter());
     v.extend(mesh::COMMANDS.iter());
     v.extend(construct_auto::COMMANDS.iter());
