@@ -11082,3 +11082,63 @@ fn issue_33643_rectangular_trimmed_surface_honours_senses() {
         assert!(faces[0].forward, "expected outward face normal");
     }
 }
+
+/// A small cylinder written to STEP and read back passes the kernel's check wherever it stands
+/// (#35560): at the origin upright and tilted, and moved 1,000, 5,000 and 10,000 from it along
+/// axes given by small integers. Read back far out, its cylinder's polar circle is rebuilt from
+/// points about 1e4 out, whose rounding over the radius 0.1 turns each quarter's span up to
+/// 1.2e-9 degrees; the converter did not flag such a span exact, so the reader kept the circle's
+/// drifted knots instead of the form's quarters, past `SmSurfOfRevolution` Test #7's tolerance.
+#[test]
+fn a_small_cylinder_far_from_the_origin_reads_back_from_step_valid() {
+    use solidcore_ops::check::CheckLevel;
+    let (r, h) = (0.1, 0.1);
+    let unit = |v: [f64; 3]| {
+        let n = det::hypot(det::hypot(v[0], v[1]), v[2]);
+        [v[0] / n, v[1] / n, v[2] / n]
+    };
+    let cross = |a: [f64; 3], b: [f64; 3]| [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let dirs = [
+        [1.0, 2.0, 2.0],
+        [2.0, -3.0, 6.0],
+        [-4.0, 1.0, 8.0],
+        [3.0, 4.0, -12.0],
+        [6.0, -2.0, -3.0],
+        [-2.0, -6.0, 9.0],
+        [7.0, 4.0, -4.0],
+        [1.0, -8.0, 4.0],
+        [-9.0, 2.0, 6.0],
+        [8.0, 1.0, 4.0],
+    ];
+    let mut placements = vec![([0.0; 3], [0.0, 0.0, 1.0]), ([0.0; 3], unit(dirs[0]))];
+    for d in [1000.0, 5000.0, 10000.0] {
+        for (i, &axis) in dirs.iter().enumerate() {
+            let o = unit(dirs[(i + 3) % dirs.len()]);
+            placements.push(([o[0] * d, o[1] * d, o[2] * d], unit(axis)));
+        }
+    }
+    let mut failed = Vec::new();
+    for (origin, z) in placements {
+        let x = unit(cross(z, if z[0].abs() < 0.9 { [1.0, 0.0, 0.0] } else { [0.0, 1.0, 0.0] }));
+        let y = cross(z, x);
+        let c = solidcore_ops::make_cylinder([0.0; 3], r, h).unwrap();
+        c.transform(&[[x[0], x[1], x[2], 0.0], [y[0], y[1], y[2], 0.0], [z[0], z[1], z[2], 0.0], [origin[0], origin[1], origin[2], 1.0]]).unwrap();
+        let (record, _) = c.to_record().unwrap();
+        let body = crate::write::product::ExportBody {
+            name: "pin".into(),
+            record: &record,
+            color: None,
+            faces: Vec::new(),
+            layer: String::new(),
+            material: None,
+        };
+        let text = crate::write::product::bodies(vec![body], &crate::write::product::Header::default()).unwrap();
+        let s = one_solid(&p21::parse(&text).unwrap());
+        let (back, _) = solidcore_ops::Body::from_record(&s.brep, false).unwrap();
+        let check = back.check(CheckLevel::All).unwrap();
+        if check.failures != 0 {
+            failed.push(format!("{origin:?} {z:?}: {}", check.text));
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+}
