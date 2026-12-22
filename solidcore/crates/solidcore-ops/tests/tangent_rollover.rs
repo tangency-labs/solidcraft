@@ -5617,7 +5617,7 @@ fn the_dip_fill_oracle_is_the_square_corner_s_closed_form() {
 fn a_round_past_a_dipping_arch_partway_rolls_on_its_edge_there() {
     fixes();
     for r in [9.0, 8.5] {
-        dipping_arch_round(arched_l(12.0, -2.0), -2.0, r);
+        dipping_arch_round(&arched_l(12.0, -2.0), -2.0, r);
     }
 }
 
@@ -5628,7 +5628,7 @@ fn a_round_past_a_dipping_arch_partway_rolls_on_its_edge_there() {
 fn a_round_rolls_partway_on_a_dipping_arch_drawn_the_other_way_round() {
     fixes();
     for r in [9.0, 8.5] {
-        dipping_arch_round(arched_l_run(12.0, -2.0, true), -2.0, r);
+        dipping_arch_round(&arched_l_run(12.0, -2.0, true), -2.0, r);
     }
 }
 
@@ -5642,7 +5642,7 @@ fn a_round_past_a_dipping_arch_read_from_a_record_rolls_partway_on_its_edge() {
     let (record, _) = arched_l(12.0, -2.0).to_record().unwrap();
     for r in [9.0, 8.5] {
         let (b, _) = Body::from_record(&record, true).unwrap();
-        dipping_arch_round(b, -2.0, r);
+        dipping_arch_round(&b, -2.0, r);
     }
 }
 
@@ -5656,7 +5656,7 @@ fn a_round_rolls_partway_on_an_arch_that_dips_just_under_its_rail() {
     fixes();
     for bump in [-1.2, -1.05] {
         for reversed in [false, true] {
-            dipping_arch_round(arched_l_run(12.0, bump, reversed), bump, 9.0);
+            dipping_arch_round(&arched_l_run(12.0, bump, reversed), bump, 9.0);
         }
     }
 }
@@ -5789,7 +5789,7 @@ fn ride_after_refusal(b: &Body, edges: &[usize], r: f64) {
 
 /// [`a_round_past_a_dipping_arch_partway_rolls_on_its_edge_there`] at radius `r` on `b`, an
 /// [`arched_l`] 12 high whose arch dips by `-bump`.
-fn dipping_arch_round(b: Body, bump: f64, r: f64) {
+fn dipping_arch_round(b: &Body, bump: f64, r: f64) {
     use solidcore::intersect::point_class::PointClassType;
     use solidcore::query::api_queries::{
         edge_closest_point, face_bounding_box, face_classify_uv, surface_closest_point,
@@ -5801,12 +5801,12 @@ fn dipping_arch_round(b: Body, bump: f64, r: f64) {
     let before = b.volume(1e-10).unwrap();
     // the L of `a_round_wider_than_an_arched_wall_rolls_on_its_curved_top_edge`
     assert_eq!(b.counts().unwrap(), [8, 18, 12]);
-    ride_after_refusal(&b, &[edge_at(&b, [2.0, 10.0, 2.0])], r);
+    ride_after_refusal(b, &[edge_at(b, [2.0, 10.0, 2.0])], r);
     let report = b.check(CheckLevel::All).unwrap();
     assert!(report.is_valid(), "{report}");
     assert_eq!(b.solid_count().unwrap(), 1);
     assert_eq!(b.counts().unwrap(), [12, 28, 18], "R{r}, dip {bump}");
-    let (k, mut brep) = common::kernel_copy(&b);
+    let (k, mut brep) = common::kernel_copy(b);
     // the arch's edge stays an edge at its middle, between the arch and the round: neither of
     // its faces is a plane. The edge there is the rail the round's piece on the edge's pipe was
     // traced to, so it lies on the arch's edge within the solver's fit (1e-5) and twice the
@@ -5824,7 +5824,7 @@ fn dipping_arch_round(b: Body, bump: f64, r: f64) {
                 .distance;
             (e, d)
         })
-        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .min_by(|a, b| a.1.total_cmp(b.1))
         .unwrap();
     let zone = solidcore::topology::edge::tolerance(&brep, middle).unwrap();
     assert!(
