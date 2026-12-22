@@ -7410,6 +7410,77 @@ fn a_draft_angle_of_zero_is_refused_naming_the_angles_a_draft_takes() {
     }
 }
 
+/// #36557: the 30° tangents touch the cylinder at z = 15, 5√3 mm either side of centre.
+/// At z = 0 they are 10√3 mm either side. The section is a trapezoid of area 225√3
+/// plus the circular segment above it (120° sector less the triangle of area 25√3).
+#[test]
+fn tangent_draft_fills_both_undercuts_of_a_horizontal_cylinder() {
+    let mut s = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
+    run(&mut s, "parameters.add", json!({"name":"slope","expression":"30 deg"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 10], "axis": "X", "body_name": "Roll"}));
+    run(&mut s, "solid.draft", json!({"faces": [[10, 10, 10]], "angle": "slope", "neutral": "XY", "tangent": true}));
+    let want = 20.0 * (200.0 * 3.0_f64.sqrt() + 100.0 * std::f64::consts::PI / 3.0);
+    let got = body_volume(&s, "Roll");
+    assert!((got - want).abs() < 1e-9 * want, "{got} vs {want}");
+
+    // At zero the lower half becomes a rectangle, the upper half stays a semicircle.
+    let mut again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    run(&mut again, "parameters.change", json!({"name":"slope","expression":"0 deg"}));
+    let want = 20.0 * (200.0 + 50.0 * std::f64::consts::PI);
+    let got = body_volume(&again, "Roll");
+    assert!((got - want).abs() < 1e-9 * want, "{got} vs {want}");
+}
+
+/// At 0° the reflect line is the equator. Pulling down from XY leaves the lower hemisphere
+/// and fills the space above it to a cylinder one radius tall.
+#[test]
+fn tangent_draft_accepts_zero_and_a_pull_opposite_the_plane_normal() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 10, "center": [0, 0, -10], "body_name": "Ball"}));
+    run(&mut s, "solid.draft", json!({"faces": [[0, 10, -10]], "angle": 0, "neutral": "XY", "pull": [0, 0, -1], "tangent": true}));
+    let want = 5000.0 * std::f64::consts::PI / 3.0;
+    let got = body_volume(&s, "Ball");
+    assert!((got - want).abs() < 1e-9 * want, "{got} vs {want}");
+}
+
+/// The mid-plane cuts the ring in half. Both flanks add a tangent triangle less
+/// a sector. The centroid of the symmetric section still travels 2π times the major radius.
+#[test]
+fn tangent_draft_keeps_the_other_side_of_a_ring() {
+    use std::f64::consts::PI;
+    let mut s = Session::default();
+    run(&mut s, "solid.torus", json!({"major": 20, "minor": 5, "body_name": "Ring"}));
+    run(&mut s, "solid.draft", json!({"faces": [[0, 25, 0]], "angle": "30 deg", "neutral": "XY", "tangent": true}));
+    let want = 40.0 * PI * 25.0 * (PI + 1.0 / 3.0_f64.sqrt() - PI / 6.0);
+    let got = body_volume(&s, "Ring");
+    assert!((got - want).abs() < 1e-9 * want, "{got} vs {want}");
+}
+
+#[test]
+fn tangent_draft_rejects_an_axial_cylinder_without_tilting_it() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "body_name": "Roll"}));
+    let before = s.doc.to_json();
+    let result = s.execute("solid.draft", &json!({"faces": [[0,10,10]], "angle": "5 deg", "neutral": "XY", "tangent": true}));
+    let error = result.unwrap_err().to_string();
+    assert!(error.contains("across the cylinder"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
+}
+
+#[test]
+fn tangent_draft_refuses_bad_angles_and_pull_directions_before_adding_a_feature() {
+    let mut s = Session::default();
+    run(&mut s, "solid.sphere", json!({"radius": 10, "center": [0, 0, 10], "body_name": "Ball"}));
+    let before = (s.doc.features.len(), body_volume(&s, "Ball"));
+    for (key, value) in [("angle", json!("-1 deg")), ("angle", json!(90)), ("pull", json!([0, 0, 0])), ("pull", json!([1, 0, 1]))] {
+        let mut p = json!({"faces": [[0, 10, 10]], "angle": 5, "neutral": "XY", "tangent": true});
+        p[key] = value;
+        let error = s.execute("solid.draft", &p).unwrap_err().to_string();
+        assert!(error.contains(&format!("`{key}`")), "{p}: {error}");
+        assert_eq!((s.doc.features.len(), body_volume(&s, "Ball")), before);
+    }
+}
+
 /// #1126: the short flat wall of a teardrop outline drafted past the angle where its bottom edge
 /// closes ends in a point where its two sides meet, as the report expects. The outline is a circle
 /// of radius 20 and its two tangents from (0, 40), cut by the wall at y = 40 - h, h = 5 sqrt(3)

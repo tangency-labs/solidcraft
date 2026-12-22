@@ -83,6 +83,7 @@ pub mod space_section;
 pub mod strip;
 pub mod surf;
 pub mod symmetry;
+pub mod tangent_draft;
 pub mod torus_view;
 pub mod values;
 pub mod vec_geom;

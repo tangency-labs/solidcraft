@@ -188,6 +188,7 @@ pub use sheet_surface_profile::PROFILE_OFF_PLANE;
 pub use surface_sheets::SurfaceSheets;
 mod surface_sheets;
 mod symmetric_thicken_skin_names;
+mod tangent_draft;
 pub mod text_params;
 pub mod thread_forms;
 pub mod tolerance;
