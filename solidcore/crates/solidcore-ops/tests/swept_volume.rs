@@ -2207,6 +2207,7 @@ fn all_fixes() {
 /// [`a_torus_carried_along_a_line_keeps_its_holes_track`]. Checked with the kernel's fixes off, as
 /// these tests run, and on, as the app runs.
 #[test]
+#[allow(clippy::disallowed_methods)] // the volumes to compare with, not ops computing them
 fn a_standing_ring_moved_a_little_is_whole() {
     let circle = Curve::Arc {
         center: [0.0, 3.0, 0.0],
