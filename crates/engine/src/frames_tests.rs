@@ -3802,6 +3802,17 @@ fn given_picks_are_matched_to_the_saved_ones_by_point() {
     let near = v(1.0 + 2e-10, 0.0, 0.0);
     assert_eq!(from(&[near, a], &[a, near], &[IDENTITY]), [Some(1), Some(0)]);
     assert_eq!(from(&[near], &[a, near], &[IDENTITY]), [Some(1)]);
+    // the nearest pair goes first: `off` is nearest `near` (1e-10 for 3e-10 to `a`), which `near`
+    // itself takes, so `off` goes to `a`; and a third pick at `a` finds none left
+    let (near, off) = (v(1.0 + 4e-10, 0.0, 0.0), v(1.0 + 3e-10, 0.0, 0.0));
+    assert_eq!(from(&[off, near], &[a, near], &[IDENTITY]), [Some(0), Some(1)]);
+    assert_eq!(from(&[a, a, a], &[a, near], &[IDENTITY]), [Some(0), Some(1), None]);
+    // one point picked 5,000 times and once more in the edit, beside another pick: each saved
+    // one is matched once, in order, without the 25,005,000 pairs there are between them
+    let many = [vec![b; 5000], vec![c]].concat();
+    let more = [vec![c], vec![b; 5001]].concat();
+    let want: Vec<Option<usize>> = std::iter::once(Some(5000)).chain((0..5000).map(Some)).chain([None]).collect();
+    assert_eq!(from(&more, &many, &[IDENTITY]), want);
     // shown 1 mm along x, `a` is where `b` is saved: the frame most are found in holds for all,
     // and the first one where they tie
     let mut along = IDENTITY;
@@ -3817,7 +3828,6 @@ fn given_picks_are_matched_to_the_saved_ones_by_point() {
     let back = mat_inverse(&far).unwrap();
     let world = [a, b, c].map(|p| apply_point(&far, p));
     let saved = world.map(|p| apply_point(&back, p));
-    let KeptPicks { from, shown } = match_saved_picks(&[world[2], world[0]], &saved, &[far]);
-    assert_eq!(from, [Some(2), Some(0)]);
-    assert!(shown.iter().zip(&world).all(|(p, q)| p.dist(*q) < 1e-6), "{shown:?}");
+    let KeptPicks { from, frame } = match_saved_picks(&[world[2], world[0]], &saved, &[IDENTITY, far]);
+    assert_eq!((from, frame), (vec![Some(2), Some(0)], far));
 }

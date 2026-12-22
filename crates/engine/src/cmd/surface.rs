@@ -7280,6 +7280,115 @@ mod tests {
         }
     }
 
+    /// An edit of a Surface Extend whose distance varies along an edge (#34041) in a part that is
+    /// moved: its `from` is saved on the sheet, and read where it is shown, as the picks are. The
+    /// 20 × 20 sheet's edge x = 20 by 2 at (20, 0) to 12 at (20, 20), the line x = 22 + y / 2, and
+    /// y = 20 by 5: 22 wide at y = 0 and 34.5 at y = 25, (22 + 34.5) / 2 · 25 = 706.25. Started
+    /// from the other end it would be x = 32 − y / 2: (32 + 19.5) / 2 · 25 = 643.75. So it is with
+    /// the part moved by (0, −100, 0), where the sheet's own (20, 0) read as a world point is the
+    /// sheet's (20, 100), nearest (20, 20); and moved and turned ([`quarter_turned_part`]: the
+    /// sheet's (x, y) shown at (37 − y, x − 12)), where it is the sheet's (12, 17), nearest
+    /// (20, 20) too. The box left as it is, through edits that change nothing, reorder the picks,
+    /// and add x = 0 at the box's 5 (5 · 25 = 125 more: 831.25), twice; reopened the same.
+    #[test]
+    fn extend_edit_keeps_the_end_a_varying_distance_starts_from_in_a_moved_part() {
+        let moved = |active: &str| {
+            let mut s = Session::default();
+            run(&mut s, "component.create", json!({"name": "Part", "grounded": false}));
+            sheet_20(&mut s);
+            run(&mut s, "component.activate", json!({"component": "root"}));
+            run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "space": "world", "translate": [0, -100, 0]}));
+            run(&mut s, "component.activate", json!({"component": "Part"}));
+            let frame = s.active_component_frame();
+            run(&mut s, "component.activate", json!({"component": active}));
+            (s, frame)
+        };
+        const PICKS: [[f64; 3]; 3] = [[20.0, 10.0, 0.0], [10.0, 20.0, 0.0], [0.0, 10.0, 0.0]];
+        for (turned, active) in [(false, "Part"), (false, "root"), (true, "Part"), (true, "root")] {
+            let (mut s, frame) = if turned { quarter_turned_part(sheet_20, active) } else { moved(active) };
+            let edges = |order: &[usize]| Value::Array(order.iter().map(|&k| shown_at(&frame, PICKS[k])).collect());
+            let distance = json!([{"start": 2, "end": 12, "from": shown_at(&frame, [20.0, 0.0, 0.0])}, 5]);
+            run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": edges(&[0, 1]), "distance": distance, "name": "Each"}));
+            let check = |s: &Session, what: &str, want: f64, edge: usize| {
+                let what = format!("turned {turned}, {active} active, {what}");
+                let (got, _) = own_area_and_box(s, "Sheet");
+                assert!((got - want).abs() < 1e-6, "{what}: area {got} for {want}");
+                let f = s.doc.features.iter().find(|f| f.name == "Each").unwrap();
+                let FeatureKind::SurfaceExtend { tapers, .. } = &f.kind else { panic!("an extension") };
+                let [t] = tapers.as_slice() else { panic!("{what}: one varying distance: {tapers:?}") };
+                assert!(t.edge == edge && t.from.0.dist(cad_values::Vec3::new(20.0, 0.0, 0.0)) < 1e-9, "{what}: {t:?}");
+            };
+            check(&s, "made", 706.25, 0);
+            for (what, order, distance, want, edge) in [
+                ("nothing changed", &[0usize, 1][..], "2", 706.25, 0),
+                ("reordered", &[1, 0], "2", 706.25, 1),
+                ("one added", &[1, 0, 2], "5", 831.25, 1),
+                ("nothing changed again", &[1, 0, 2], "5", 831.25, 1),
+            ] {
+                let params = json!({"body": "Sheet", "edges": edges(order), "distance": distance});
+                let reply = run(&mut s, "timeline.redefine", json!({"feature": "Each", "command": "surface.extend", "params": params}));
+                check(&s, what, want, edge);
+                assert!(reply.get("warning").is_none(), "{what}: {reply}");
+            }
+            check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()), "reopened", 831.25, 1);
+        }
+    }
+
+    /// The names of a Surface Extend's distances through an edit that leaves one that varies along
+    /// its edge (#34041), the box left at 5, on the 20 × 20 sheet:
+    /// - x = 20 by 5, y = 20 by 10 and x = 0 from 5 at (0, 0) to 8 at (0, 20), the line
+    ///   x = −5 − 3 · y / 20: 30 wide at y = 0 and 25 + 9.5 at y = 30, (30 + 34.5) / 2 · 30 =
+    ///   967.5. With y = 20's pick taken away, 30 wide to 25 + 8: (30 + 33) / 2 · 20 = 630. Both
+    ///   starts left are 5, but x = 0's is still its own and keeps its name, and so does its end.
+    /// - y = 20 by 5 and x = 20 from 5 at (20, 0) to 8 at (20, 20), x = 25 + 3 · y / 20: 28.75 wide
+    ///   at y = 25, (25 + 28.75) / 2 · 25 = 671.875. That is one 5 for both, saved with no list: an
+    ///   edit that changes nothing saves none either, and with y = 20's pick taken away
+    ///   ((25 + 28) / 2 · 20 = 530) the 5 keeps its name.
+    #[test]
+    fn extend_distances_keep_their_names_beside_a_varying_one() {
+        let parts = |s: &Session| {
+            let f = s.doc.features.iter().find(|f| f.name == "Each").unwrap();
+            let FeatureKind::SurfaceExtend { distance, edge_distances, tapers, .. } = &f.kind else { panic!("an extension") };
+            let starts: Vec<String> = std::iter::once(distance).chain(edge_distances).map(|e| e.to_string()).collect();
+            let ends: Vec<(usize, String)> = tapers.iter().map(|t| (t.edge, t.end.to_string())).collect();
+            (starts, ends, f.param_names.clone())
+        };
+        let edit = |s: &mut Session, edges: Value, want: f64| {
+            let params = json!({"body": "Sheet", "edges": edges, "distance": "5"});
+            run(s, "timeline.redefine", json!({"feature": "Each", "command": "surface.extend", "params": params}));
+            assert!((area(s, "Sheet") - want).abs() < 1e-9, "{edges}: {} for {want}", area(s, "Sheet"));
+        };
+        let (x20, y20, x0) = (json!([20, 10, 0]), json!([10, 20, 0]), json!([0, 10, 0]));
+        let end = |edge: usize| vec![(edge, "8".to_string())];
+
+        let mut s = Session::default();
+        sheet_20(&mut s);
+        let distance = json!([5, 10, {"start": 5, "end": 8, "from": [0, 0, 0]}]);
+        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [x20, y20, x0], "distance": distance, "name": "Each"}));
+        assert!((area(&s, "Sheet") - 967.5).abs() < 1e-9, "{}", area(&s, "Sheet"));
+        let (starts, ends, names) = parts(&s);
+        assert_eq!((starts, ends), (vec!["5".to_string(), "10".into(), "5".into()], end(2)));
+        let named: std::collections::BTreeSet<&String> = names[..4].iter().filter(|n| !n.is_empty()).collect();
+        assert_eq!(named.len(), 4, "four distances, four names: {names:?}");
+        edit(&mut s, json!([x20, x0]), 630.0);
+        let (starts, ends, after) = parts(&s);
+        assert_eq!((starts, ends), (vec!["5".to_string(), "5".into()], end(1)));
+        assert_eq!(after[..3], [names[0].clone(), names[2].clone(), names[3].clone()], "{names:?}");
+
+        let mut s = Session::default();
+        sheet_20(&mut s);
+        let distance = json!([5, {"start": 5, "end": 8, "from": [20, 0, 0]}]);
+        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [y20, x20], "distance": distance, "name": "Each"}));
+        assert!((area(&s, "Sheet") - 671.875).abs() < 1e-9, "{}", area(&s, "Sheet"));
+        let (_, _, names) = parts(&s);
+        for (edges, want, edge) in [(json!([y20, x20]), 671.875, 1), (json!([x20]), 530.0, 0)] {
+            edit(&mut s, edges, want);
+            let (starts, ends, after) = parts(&s);
+            assert_eq!((starts, ends), (vec!["5".to_string()], end(edge)));
+            assert_eq!(after[..2], names[..2]);
+        }
+    }
+
     /// Picks on one edge in an edit of a Surface Extend at 5 on x = 20 and 10 on y = 20 of the
     /// 20 × 20 sheet in a moved and turned part, the box left at 5: y = 20 picked at a new point
     /// instead of its old one takes the box's 5 (25 × 25 = 625), with a warning that says its 10 is

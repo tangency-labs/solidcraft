@@ -5634,4 +5634,27 @@ mod tests {
         let e = extend_surface_each(&s, &at, &varying, &law(0.0, ExtendLimit::Distance(1.0))).unwrap_err();
         assert!(e.to_string().contains("not supported yet: a distance that varies along an edge"), "{e}");
     }
+
+    /// #34041, one edge picked twice with a distance that varies along it: the 20 × 20 square's
+    /// edge y = 0 moved from 1 at (0, 0) to 2 at (20, 0), between its neighbours x = 0 and
+    /// x = 20: 400 + (1 + 2) / 2 · 20 = 430, down to y = −2. The two picks are one distance
+    /// wherever they set the same one at each end: `from` at (0, 0) or off it at (0, 1), both
+    /// nearest (0, 0), or the same line given from the other end (from 2 at (20, 0) to 1).
+    /// Refused: the line sloping the other way (from 1 at (20, 0) to 2).
+    #[test]
+    fn extend_each_takes_one_varying_distance_given_twice() {
+        let s = square20();
+        let at = [Vec3::new(5.0, 0.0, 0.0), Vec3::new(10.0, 0.0, 0.0)];
+        let (origin, off, other) = (Vec3::ZERO, Vec3::new(0.0, 1.0, 0.0), Vec3::new(20.0, 0.0, 0.0));
+        let varying = |start: f64, end: f64, from: Vec3| EdgeReach { start, end, from: Some(from) };
+        let first = varying(1.0, 2.0, origin);
+        for again in [first, varying(1.0, 2.0, off), varying(2.0, 1.0, other)] {
+            let (out, _) = extend_surface_each(&s, &at, &[first, again], &natural(1.0)).unwrap();
+            assert!(rel(area(&out), 430.0) < 1e-9, "{again:?}: {}", area(&out));
+            let bb = measure(&out).unwrap().bbox;
+            assert!((bb.min.y + 2.0).abs() < 1e-9, "{again:?}: {bb:?}");
+        }
+        let e = extend_surface_each(&s, &at, &[first, varying(1.0, 2.0, other)], &natural(1.0)).unwrap_err();
+        assert!(e.to_string().contains("picked twice with two different distances"), "{e}");
+    }
 }

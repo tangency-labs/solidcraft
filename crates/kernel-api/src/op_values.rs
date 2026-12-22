@@ -203,8 +203,20 @@ impl EdgeReach {
         self.start == self.end
     }
 
-    /// Whether the two move an edge alike: the same distances, and, where they vary along the
-    /// edge, from the same end (`from` is not read where the distance is the same all along it).
+    /// The distance at each end of an edge that runs from `a` to `z`: `start` at the one nearest
+    /// `from` (`a` where neither is nearer) and `end` at the other. `None` for a distance that
+    /// varies and has no `from`.
+    pub fn at_ends(&self, a: Vec3, z: Vec3) -> Option<(f64, f64)> {
+        if self.is_constant() {
+            return Some((self.start, self.start));
+        }
+        let from = self.from?;
+        Some(if a.dist(from) <= z.dist(from) { (self.start, self.end) } else { (self.end, self.start) })
+    }
+
+    /// Whether the two are given alike: the same distances, and, where they vary along the edge,
+    /// the same `from` (it is not read where the distance is the same all along the edge). Two
+    /// that differ here may still move one edge alike: compare [`EdgeReach::at_ends`] for that.
     pub fn same_as(&self, other: &EdgeReach) -> bool {
         self.start == other.start && self.end == other.end && (self.is_constant() || self.from == other.from)
     }

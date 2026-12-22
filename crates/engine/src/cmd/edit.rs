@@ -5244,8 +5244,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     // a stored length) keeps each pick's own distance, and one that varies along its edge,
     // whatever picks are added, taken away or reordered (matched by point, as #34044's Surface
     // Offset does), and a new pick takes the box's; each goes as a stored length so that a bare
-    // number stays millimetres in a design of other units. An edit that changes the box moves
-    // every edge by the new distance.
+    // number stays millimetres in a design of other units. A varying distance's `from` is saved
+    // with the picks and given back where they are shown, as the constructor reads both. An edit
+    // that changes the box moves every edge by the new distance.
     let mut extend_box_kept = false;
     let mut extend_picks = None;
     if let FeatureKind::SurfaceExtend { distance, edge_distances, tapers, edges, body, picks_on_bodies, up_to: None, .. } = &old.kind
@@ -5271,7 +5272,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
                 let Some(i) = *from else { return stored_length(distance) };
                 let start = i.checked_sub(1).and_then(|k| edge_distances.get(k)).unwrap_or(distance);
                 match tapers.iter().find(|t| t.edge == i) {
-                    Some(t) => json!({"start": stored_length(start), "end": stored_length(&t.end), "from": [t.from.0.x, t.from.0.y, t.from.0.z]}),
+                    Some(t) => {
+                        let from = solidcraft_doc::apply_point(&kept.frame, t.from.0);
+                        json!({"start": stored_length(start), "end": stored_length(&t.end), "from": [from.x, from.y, from.z]})
+                    }
                     None => stored_length(start),
                 }
             };
@@ -5871,12 +5875,14 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let extend_kept = extend_picks.as_ref().map(|(_, kept)| kept.from.as_slice());
     // `surface.extend` saves no list of distances that are all the same. Those an edit keeps stay
-    // a list even so: each is still its own pick's, with a name that expressions may read.
+    // a list even so, a varying one's `start` too: each is still its own pick's, with a name that
+    // expressions may read. (A feature with no list has one distance, and one name, for them all.)
     if extend_box_kept
         && extend_kept.is_some_and(|kept| kept.iter().any(Option::is_some))
-        && let FeatureKind::SurfaceExtend { distance, edge_distances, tapers, edges, .. } = &mut new.kind
+        && let (FeatureKind::SurfaceExtend { edge_distances: was, .. }, FeatureKind::SurfaceExtend { distance, edge_distances, edges, .. }) =
+            (&old.kind, &mut new.kind)
+        && !was.is_empty()
         && edge_distances.is_empty()
-        && tapers.is_empty()
     {
         *edge_distances = vec![distance.clone(); edges.len().saturating_sub(1)];
     }
@@ -6221,7 +6227,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
 /// `kept` which saved ones they are, both in the world; `trial` holds the model before the
 /// feature. As `dropped_face_distances` does for Surface Offset's faces (#34044), when that lands.
 fn dropped_edge_distances(trial: &Session, old: &FeatureKind, given: &[cad_values::Vec3], kept: &crate::frames::KeptPicks) -> Option<String> {
-    let FeatureKind::SurfaceExtend { distance, edge_distances, tapers, body, .. } = old else { return None };
+    let FeatureKind::SurfaceExtend { distance, edge_distances, tapers, edges, body, .. } = old else { return None };
     let new: Vec<cad_values::Vec3> = given.iter().zip(&kept.from).filter(|(_, from)| from.is_none()).map(|(p, _)| *p).collect();
     let still: std::collections::BTreeSet<usize> = kept.from.iter().flatten().copied().collect();
     // a stored bare number is millimetres, whatever the design's units
@@ -6234,8 +6240,12 @@ fn dropped_edge_distances(trial: &Session, old: &FeatureKind, given: &[cad_value
             None => (start != distance).then(|| length(start)),
         }
     };
-    let gone: Vec<(String, cad_values::Vec3)> =
-        (0..kept.shown.len()).filter(|i| !still.contains(i)).filter_map(|i| Some((own(i)?, kept.shown[i]))).collect();
+    let gone: Vec<(String, cad_values::Vec3)> = edges
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| !still.contains(i))
+        .filter_map(|(i, at)| Some((own(i)?, solidcraft_doc::apply_point(&kept.frame, at.0))))
+        .collect();
     if new.is_empty() || gone.is_empty() {
         return None;
     }
@@ -6276,6 +6286,7 @@ fn edited_extend_picks(old: &FeatureKind, new: &FeatureKind) -> Option<Vec<Optio
 /// the others, "End distance" for a varying one's far end) by the pick it is set on, so that its
 /// name, and the expressions that read it, go with the pick when an edit reorders the picks, and
 /// a name whose pick is taken away lands on no other. `kept` names the saved pick each new pick is.
+/// With no list saved, "Distance" is every pick's and stays so, whichever pick comes first.
 fn key_extend_distances(
     old: &FeatureKind,
     new: &FeatureKind,
@@ -6283,7 +6294,10 @@ fn key_extend_distances(
     keys: &mut [(String, solidcraft_doc::expr::Kind)],
     kept: &[Option<usize>],
 ) {
-    let (FeatureKind::SurfaceExtend { tapers: old_tapers, .. }, FeatureKind::SurfaceExtend { tapers, .. }) = (old, new) else { return };
+    let (FeatureKind::SurfaceExtend { edge_distances: was, tapers: old_tapers, .. }, FeatureKind::SurfaceExtend { tapers, .. }) = (old, new) else {
+        return;
+    };
+    let of_first = !was.is_empty();
     let key_of = |pick: Option<usize>, end: bool| {
         let end = if end { ".end" } else { "" };
         pick.map_or_else(|| format!("{EDGE_DISTANCE}.new{end}"), |i| format!("{EDGE_DISTANCE}{i}{end}"))
@@ -6292,7 +6306,7 @@ fn key_extend_distances(
         let (mut edge, mut taper) = (0, 0);
         for (key, _) in keys.iter_mut() {
             match key.as_str() {
-                "Distance" => *key = key_of(pick(0), false),
+                "Distance" if of_first => *key = key_of(pick(0), false),
                 "Edge distance" => {
                     edge += 1;
                     *key = key_of(pick(edge), false);

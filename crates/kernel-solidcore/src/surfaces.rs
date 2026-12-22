@@ -1639,7 +1639,7 @@ pub fn extend(body: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
 /// nearest its `from` to `end` at the other moves the line through the edge's two ends, each
 /// moved square to the edge by its own: every point of the edge then moves by the distance that
 /// runs linearly between the two. The corners are where consecutive lines meet, as before. Two
-/// picks of one edge with different reaches are refused. Where the reaches are not all one
+/// picks of one edge that move it differently are refused. Where the reaches are not all one
 /// constant, a moved loop that turns an edge over (a new edge running against its old one, or of
 /// no length) is refused rather than built folded.
 pub fn extend_each(body: &Body, at: &[Vec3], reaches: &[EdgeReach]) -> Result<Body> {
@@ -1658,11 +1658,26 @@ pub fn extend_each(body: &Body, at: &[Vec3], reaches: &[EdgeReach]) -> Result<Bo
     let n = du.cross(dv).normalized().ok_or_else(|| invalid("a planar face with no normal"))?;
     let [b::Loop::Edges { edges: rim }] = face.loops.as_slice() else { return Err(invalid("not supported yet: extending a surface with holes")) };
     let chosen: Vec<usize> = at.iter().map(|p| edge_near(body, *p).ok_or_else(|| invalid(format!("no edge at {p}")))).collect::<Result<_>>()?;
+    // A straight edge's ends in the order its loop runs through them; `None` for a curved one.
+    let line_ends = |e: &b::Edge, forward: bool| -> Option<(Vec3, Vec3)> {
+        let b::Curve::Line { start, end } = e.curve else { return None };
+        let at_t = |t: f64| v3(start) + (v3(end) - v3(start)) * t;
+        Some(if forward { (at_t(e.interval[0]), at_t(e.interval[1])) } else { (at_t(e.interval[1]), at_t(e.interval[0])) })
+    };
+    // Whether two reaches move edge `e` alike: the same distance at each of its ends.
+    let alike = |e: usize, x: &EdgeReach, y: &EdgeReach| {
+        x.same_as(y)
+            || rim
+                .iter()
+                .find(|u| u.edge as usize == e)
+                .and_then(|u| line_ends(r.edges.get(e)?, u.forward))
+                .is_some_and(|(a, z)| x.at_ends(a, z).is_some_and(|ends| y.at_ends(a, z) == Some(ends)))
+    };
     // each chosen edge's reach; one edge picked twice takes one reach
     let mut reach_of: Vec<(usize, EdgeReach, Vec3)> = Vec::new();
     for ((e, reach), p) in chosen.iter().zip(reaches).zip(at) {
         match reach_of.iter().find(|(f, _, _)| f == e) {
-            Some((_, given, _)) if !given.same_as(reach) => {
+            Some((_, given, _)) if !alike(*e, given, reach) => {
                 return Err(invalid(format!("the edge at {p} is picked twice with two different distances: give each edge one")));
             }
             Some(_) => {}
@@ -1675,9 +1690,7 @@ pub fn extend_each(body: &Body, at: &[Vec3], reaches: &[EdgeReach]) -> Result<Bo
     let mut lines = Vec::with_capacity(m);
     for u in rim {
         let e = r.edges.get(u.edge as usize).ok_or_else(|| invalid("an edge reference"))?;
-        let b::Curve::Line { start, end } = e.curve else { return Err(invalid("not supported yet: extending a surface with curved edges")) };
-        let at_t = |t: f64| v3(start) + (v3(end) - v3(start)) * t;
-        let (a, z) = if u.forward { (at_t(e.interval[0]), at_t(e.interval[1])) } else { (at_t(e.interval[1]), at_t(e.interval[0])) };
+        let (a, z) = line_ends(e, u.forward).ok_or_else(|| invalid("not supported yet: extending a surface with curved edges"))?;
         let d = (z - a).normalized().ok_or_else(|| invalid("a zero-length edge"))?;
         // Outward: right of the edge seen along the normal (the face is on its left).
         let out = d.cross(n);
@@ -1686,9 +1699,8 @@ pub fn extend_each(body: &Body, at: &[Vec3], reaches: &[EdgeReach]) -> Result<Bo
             None => lines.push((a + out * 0.0, d)),
             Some((_, reach, _)) if reach.is_constant() => lines.push((a + out * reach.start, d)),
             Some((_, reach, p)) => {
-                // `start` at the end nearest `from`: the line through both ends, each moved by its own
-                let from = reach.from.ok_or_else(|| invalid(format!("the edge at {p} needs the point its distance starts from")))?;
-                let (at_a, at_z) = if a.dist(from) <= z.dist(from) { (reach.start, reach.end) } else { (reach.end, reach.start) };
+                // the line through both ends, each moved by its own distance
+                let (at_a, at_z) = reach.at_ends(a, z).ok_or_else(|| invalid(format!("the edge at {p} needs the point its distance starts from")))?;
                 let (a2, z2) = (a + out * at_a, z + out * at_z);
                 let d2 = (z2 - a2).normalized().ok_or_else(|| invalid(format!("the edge at {p} would shrink to nothing")))?;
                 lines.push((a2, d2));
