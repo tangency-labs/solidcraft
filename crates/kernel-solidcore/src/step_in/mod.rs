@@ -1828,6 +1828,48 @@ impl Reader {
         }
     }
 
+    /// The product definitions that no product in `roots` reaches through the assembly usages, in id order, and
+    /// whether some of them are components of one another in a loop (the rest hang off a missing or looping parent).
+    fn products_no_root_reaches(&self, roots: &[u64]) -> (Vec<u64>, bool) {
+        let child_of = |nauo: &u64| self.ex.get(*nauo).and_then(|e| e.params().get(4)).and_then(Param::as_ref_id);
+        let mut reached: HashSet<u64> = roots.iter().copied().collect();
+        let mut todo: Vec<u64> = roots.to_vec();
+        while let Some(pd) = todo.pop() {
+            for child in self.children.get(&pd).into_iter().flatten().filter_map(child_of) {
+                if reached.insert(child) {
+                    todo.push(child);
+                }
+            }
+        }
+        let mut left: Vec<u64> =
+            self.ex.entities.iter().filter(|(id, e)| e.name() == "PRODUCT_DEFINITION" && !reached.contains(id)).map(|(id, _)| *id).collect();
+        left.sort();
+        // Peel the definitions with no component left among them: whatever cannot be peeled lies in or under a loop.
+        let inside: HashSet<u64> = left.iter().copied().collect();
+        let mut open: HashMap<u64, usize> = left.iter().map(|&pd| (pd, 0)).collect();
+        let mut parents: HashMap<u64, Vec<u64>> = HashMap::new();
+        for &pd in &left {
+            for child in self.children.get(&pd).into_iter().flatten().filter_map(child_of).filter(|c| inside.contains(c)) {
+                *open.entry(pd).or_default() += 1;
+                parents.entry(child).or_default().push(pd);
+            }
+        }
+        let mut ready: Vec<u64> = open.iter().filter(|(_, n)| **n == 0).map(|(pd, _)| *pd).collect();
+        let mut peeled = 0usize;
+        while let Some(pd) = ready.pop() {
+            peeled += 1;
+            for parent in parents.get(&pd).into_iter().flatten() {
+                if let Some(n) = open.get_mut(parent) {
+                    *n -= 1;
+                    if *n == 0 {
+                        ready.push(*parent);
+                    }
+                }
+            }
+        }
+        (left, peeled < inside.len())
+    }
+
     fn node(&mut self, pd: u64, local: M4, world: M4, path: &[String], instance: Option<&str>, depth: usize, stack: &mut Vec<u64>) -> StepNode {
         let name = self.product_name(pd);
         let mut node = StepNode {
@@ -2531,6 +2573,17 @@ impl LiveReading {
         let mut roots: Vec<u64> =
             ex.entities.iter().filter(|(id, e)| e.name() == "PRODUCT_DEFINITION" && !child_pds.contains(id)).map(|(id, _)| *id).collect();
         roots.sort();
+        // A product that no top-level product reaches (its parent is missing, or it and its parent are components of
+        // one another) is never walked: say its structure is left out (its solids still come in).
+        let (cut_off, in_loop) = rd.products_no_root_reaches(&roots);
+        if let Some(&first) = cut_off.first() {
+            let n = cut_off.len();
+            let looping = if in_loop { ", and some of them are components of one another" } else { "" };
+            rd.warn(format!(
+                "{n} product definition(s) are not reachable from any top-level product{looping} (first #{first}, \"{}\"): their assembly structure is left out and their solids come in without it",
+                rd.product_name(first)
+            ));
+        }
         let templates = rd.mapped_template_products(&roots);
         let identity = IDENTITY;
         let mut tree = Vec::new();
