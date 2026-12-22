@@ -510,7 +510,8 @@ fn side_left_at_crossing(
 
 /// (not upstream, solidcraft#32232) Whether the walls across the two edge uses of an offset
 /// face that meet at a contact (given as a crossing: its point, its place on the face and
-/// the edge uses) meet only beyond the face ([`OffsetExecutive::walls_meet_beyond`]).
+/// the edge uses) are not proved to meet under the face
+/// ([`OffsetExecutive::walls_meet_beyond`]).
 type WallsPart<'a> = dyn FnMut(&mut Brep, &Crossing) -> Result<bool> + 'a;
 
 /// (not upstream, solidcraft#32232) What a local operation tells
@@ -529,19 +530,26 @@ struct Touches<'a> {
 /// that touches the top from beyond. In the top's plane the edge and the rim then lie within
 /// rounding of tangent: the intersection finds them touching at one point, or crossing at
 /// two points far apart for the hair between them (`2 sqrt(2 r d)` for a rim of radius `r`
-/// and a hair `d`: 7e-4 at radius 5000 for one rounding of its coordinates), or not at all.
-/// Which of these it finds is not the body's doing, and the walls are the same in all three:
-/// under the face they stay apart. So where the walls are not proved to meet under the face
+/// and a hair `d`: 7e-4 at radius 5000 for one rounding of its coordinates). Which of the
+/// two it finds is not the body's doing, and the walls are the same in both: under the face
+/// they stay apart. So where the walls are not proved to meet under the face
 /// (`touches.walls_part`), the contacts of their two edge uses are one touch, at the middle
 /// of them along each edge, as the boolean takes a line a hair inside a circle for one
-/// touching point at the chord's middle. The two edges must pass within the face's tolerance
+/// touching point at the chord's middle. Where the intersection finds no contact, there is
+/// none to join, and the loops stay two.
+///
+/// The question is asked of every contact, most of which are crossings the routine cuts as
+/// before. So it never fails one: an error of its evaluations (a cancellation or spent work
+/// budget apart, which pass through) reads as walls that are not such, and the contacts
+/// stay as found. The two edges must pass within the face's tolerance
 /// of each other there (`inp.zone_tol`, within which the face rebuilt from the loops'
 /// stretches joins their ends), inside both: a touch at a vertex of a loop is left as found,
 /// and refused as before.
 ///
 /// # Errors
 ///
-/// Those of the evaluations and of `touches.walls_part`.
+/// Those of the contacts' own evaluations; a cancellation or spent work budget
+/// ([`SolidError::is_cancelled`]).
 fn touches_of_parting_walls(
     kernel: &Kernel,
     b: &mut Brep,
@@ -552,6 +560,7 @@ fn touches_of_parting_walls(
     let mut merged: Vec<LoopContact> = Vec::new();
     let mut touching: Vec<bool> = Vec::new();
     for (first, c) in contacts.iter().enumerate() {
+        kernel.check_cancelled(OP)?;
         let same = |other: &&LoopContact| other.a == c.a && other.b == c.b;
         if contacts.iter().take(first).any(|other| same(&other)) {
             continue;
@@ -584,7 +593,13 @@ fn touches_of_parting_walls(
             uv: Point2::new(uv.x, uv.y),
             edgeuses,
         };
-        if inside && (touches.walls_part)(b, &touch)? {
+        let parting = inside
+            && match (touches.walls_part)(b, &touch) {
+                Ok(parting) => parting,
+                Err(e) if e.is_cancelled() => return Err(e),
+                Err(_) => false,
+            };
+        if parting {
             merged.push(middle);
             touching.push(true);
         } else {
@@ -604,7 +619,7 @@ fn touches_of_parting_walls(
 /// at a loop vertex is refused (`SM_ERR_BAD_INTERSECTIONS`) and the rest cut the loops.
 ///
 /// (not upstream, solidcraft#32232) With `touches` given (a local operation's face of more
-/// than one loop), the contacts of two edge uses whose walls are proved to meet only beyond
+/// than one loop), the contacts of two edge uses whose walls are not proved to meet under
 /// the face are one touch that is not refused ([`touches_of_parting_walls`]): it cuts both
 /// edge uses as a crossing does, and its number is listed in `touches`, for the caller to
 /// join the two loops there.
@@ -1711,8 +1726,9 @@ impl OffsetExecutive {
             // other there: a hole's wall, carried up with a moved top, leaving through the
             // side that narrows as it is carried up. The stitch alone cannot close them;
             // each is cut where the two meet once the face's stretches are sorted.
-            // (solidcraft#32232) The walls at a touch are proved to meet only there, on
-            // their edges, as walls that part do: each is split at it and neither is cut
+            // (solidcraft#32232) The walls at a touch meet only there, on their edges, as far
+            // as their enclosed meeting tells, as walls that part do: each is split at it and
+            // neither is cut
             let mut parted = true;
             for (node, crossing) in crossings.iter().enumerate() {
                 if touches.contains(&index_i64(node)?) {
@@ -2546,10 +2562,10 @@ impl OffsetExecutive {
     }
 
     /// (not in the fork, solidcraft#32232) Whether the walls across the two edge uses that
-    /// touch at `crossing` hang from offset face `f` on one side of it and are proved to meet
-    /// only beyond the face, on its other side ([`super::reach::walls_meet_beyond_face`]):
-    /// under the face they stay apart, so solid remains on both sides of the touch. One wall
-    /// across each edge use is asked for; `false` where that, the side or the proof fails.
+    /// touch at `crossing` hang from offset face `f` on one side of it and are not proved to
+    /// meet on that side, under the face ([`super::reach::walls_meet_beyond_face`]): they
+    /// stay apart there, so solid remains on both sides of the touch. One wall face across
+    /// each edge use is asked for; `false` where that, the side or the decision fails.
     ///
     /// # Errors
     ///

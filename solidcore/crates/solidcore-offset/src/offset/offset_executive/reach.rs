@@ -699,24 +699,32 @@ pub(super) fn plane_cylinder_apart_near_edge(
 }
 
 /// (not in the fork, solidcraft#32232) Whether two walls that hang from the face `face`, on
-/// its side away from `beyond`, meet only beyond it: no point of both is proved to lie under
-/// the face. A hole's wall and a side drafted until its edge with the face touches the hole's
-/// rim are such walls: they meet in an ellipse that touches the face from beyond at the point
-/// where the rims touch (`at`), so under the face the two stay apart and solid remains on
-/// both sides of that point.
+/// its side away from `beyond`, meet only beyond it as far as can be told: their meeting is
+/// enclosed, and no point of it is proved to lie under the face. A hole's wall and a side
+/// drafted until its edge with the face touches the hole's rim are such walls: they meet in
+/// an ellipse that touches the face from beyond at the point where the rims touch (`at`), so
+/// under the face the two stay apart and solid remains on both sides of that point.
 ///
 /// Decided for a plane face, one wall a plane ([`proved_plane`]) and the other a cylinder on
-/// its own equation ([`exact_class`], with `tolerance`), in rounded interval arithmetic: the
-/// least height of the walls' meeting over the face, along `beyond`
-/// ([`quadric::plane_cylinder_rise`]), is not proved under the face by more than the rounding
-/// two copies of one geometry differ by (`within_contact_tol` at a tolerance of zero,
-/// `docs/booleans.md` section 6, with the largest coordinate of `at` for the size). A meeting
-/// proved to dip under the face passes through the body there, however little, and the walls
-/// are cut along it as before. The meeting must also rise more than the contact tolerance
-/// over its least height (a wall along the face meets the cylinder in a curve along it), and
-/// the plane wall must make more than the kernel's angle for parallel directions with the
-/// cylinder's axis: nearer it the two walls are tangent as far as the kernel tells, and meet
-/// along a line. `false` for any other faces, or where a step is not decided.
+/// its own equation ([`exact_class`], with `tolerance`), in rounded interval arithmetic, from
+/// the least height of the walls' meeting over the face, along `beyond`
+/// ([`quadric::plane_cylinder_rise`]):
+/// - its enclosure reaches no farther under the face than the contact tolerance, so a
+///   meeting too wide an enclosure says nothing of is not taken;
+/// - its upper end is not under the face by more than the rounding of the walls: two copies
+///   of one geometry differ by the rounding `within_contact_tol` allows at a tolerance of
+///   zero (`docs/booleans.md` section 6, with the largest coordinate of `at` for the size),
+///   and a wall moved by that much moves the height by `|u|` times it
+///   ([`quadric::Rise::gain`]: a side leaning 0.2 per unit of height turns a hair between
+///   the rims into a dip five times as deep). A meeting proved to dip deeper passes through
+///   the body there, however little, and the walls are cut along it as before;
+/// - it rises more than the contact tolerance over its least height (a wall along the face
+///   meets the cylinder in a curve along it);
+/// - the plane wall makes more than the kernel's angle for parallel directions with the
+///   cylinder's axis: nearer it the two walls are tangent as far as the kernel tells, and
+///   meet along a line.
+///
+/// `false` for any other faces, or where a step is not decided.
 ///
 /// # Errors
 ///
@@ -729,19 +737,17 @@ pub(crate) fn walls_meet_beyond_face(
     at: Vec3,
     tolerance: f64,
 ) -> Result<bool> {
-    let Some(top) = proved_plane(k, face, tolerance)? else {
+    let Some(top) = proved_plane(k, face, exact_class(k, face, tolerance)?)? else {
         return Ok(false);
     };
     let (mut side, mut bore) = (None, None);
     for wall in walls {
-        if let Some(Exact::Quadric(q @ Implicit::Cone { tan_angle: 0.0, .. })) =
-            exact_class(k, wall, tolerance)?
-        {
-            bore = Some(q);
-        } else if let Some(plane) = proved_plane(k, wall, tolerance)? {
-            side = Some(plane);
-        } else {
-            return Ok(false);
+        match exact_class(k, wall, tolerance)? {
+            Some(Exact::Quadric(q @ Implicit::Cone { tan_angle: 0.0, .. })) => bore = Some(q),
+            class => match proved_plane(k, wall, class)? {
+                Some(plane) => side = Some(plane),
+                None => return Ok(false),
+            },
         }
     }
     let (Some(side), Some(bore)) = (side, bore) else {
@@ -763,21 +769,23 @@ pub(crate) fn walls_meet_beyond_face(
     let contact = crate::geom::tol::contact_tol_3d(k);
     let size = at.x.abs().max(at.y.abs()).max(at.z.abs());
     let sine = det::sin(crate::geom::tol::ANG_TOL_DEG.to_radians());
+    let dip = -rise.least.hi / rise.gain.max(1.0);
     Ok(rise.steep > sine
-        && crate::geom::tol::within_contact_tol(-rise.least.hi, 0.0, size)
+        && rise.least.lo >= -contact
+        && crate::geom::tol::within_contact_tol(dip, 0.0, size)
         && rise.swing.lo > contact)
 }
 
-/// The plane `surface` is proved to be: its label's, with its form proved on it
-/// ([`exact_class`]), or, of a surface kept as a bare net (a moved plane face is one once the
-/// local operation has extended it), the plane that net is proved to lie on
-/// ([`implicit::plane_of_net`]). `None` for any other surface.
+/// The plane a surface of exact class `class` ([`exact_class`]) is proved to be: its
+/// label's, with its form proved on it, or, of a surface kept as a bare net (a moved plane
+/// face is one once the local operation has extended it), the plane that net is proved to
+/// lie on ([`implicit::plane_of_net`]). `None` for any other surface.
 ///
 /// # Errors
 ///
-/// Those of the surface's exact class and of its form.
-fn proved_plane(k: &Kernel, surface: &Surface, tolerance: f64) -> Result<Option<Tangent>> {
-    match exact_class(k, surface, tolerance)? {
+/// Those of the surface's form.
+fn proved_plane(k: &Kernel, surface: &Surface, class: Option<Exact>) -> Result<Option<Tangent>> {
+    match class {
         Some(Exact::Plane(plane)) => Ok(Some(plane)),
         Some(Exact::Net(_)) => {
             let Some(form) = crate::blend::fillet_section::station::as_b_spline(k, surface)? else {
@@ -6205,12 +6213,35 @@ mod tests {
         assert!(rise(0.0, foot_in, leaning_in, bore(Vec3::Z, 0.0)).is_none());
         assert!(rise(1.0, foot_in, Vec3::ZERO, bore(Vec3::Z, 0.0)).is_none());
         assert!(rise(f64::NAN, foot_in, leaning_in, bore(Vec3::Z, 0.0)).is_none());
+        // sizes past what a square holds, a radius whose square is zero, and no numbers:
+        // nothing is enclosed
+        let sized = |radius: f64, far: f64| {
+            let q = Implicit::Cone {
+                origin: Vec3::new(50.0, 20.0, 0.0),
+                axis: Vec3::Z,
+                radius,
+                tan_angle: 0.0,
+            };
+            quadric::plane_cylinder_rise(top(1.0), (foot_in * far, leaning_in), &q)
+        };
+        for (radius, far) in [
+            (1e200, 1.0),
+            (1e-200, 1.0),
+            (f64::INFINITY, 1.0),
+            (5.0, f64::INFINITY),
+            (f64::NAN, 1.0),
+        ] {
+            assert!(sized(radius, far).is_none(), "{radius} {far}");
+        }
+        // the height moves five times as far as the hole's wall: u = (-5, 0, 0)
+        let r = rise(1.0, foot_in, leaning_in, bore(Vec3::Z, 0.0)).unwrap();
+        assert!((r.gain - 5.0).abs() < 1e-14, "{}", r.gain);
     }
 
     /// The same hole, top and side as surfaces: the walls meet only beyond the top where the
     /// side leans in going up and the body is under the top. The side through a point `e`
     /// inside the rim dips `e / 0.2` under the top: the walls pass through each other there,
-    /// unless the dip is within the rounding of the surfaces (32 roundings of the largest
+    /// unless `e` is within the rounding of the surfaces (32 roundings of the largest
     /// coordinate, 2e-13 at 55), and a side that stops short of the rim does not reach the
     /// wall under the top either. Leaning out, or with the body over
     /// the top, the meeting lies in the body; a side along the axis is tangent to the wall,

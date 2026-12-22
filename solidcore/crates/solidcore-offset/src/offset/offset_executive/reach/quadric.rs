@@ -782,6 +782,10 @@ pub(super) struct Rise {
     pub least: Ivl,
     /// Half the range of its heights: it reaches `least` plus twice this.
     pub swing: Ivl,
+    /// An upper bound of `|u|`, how far a height moves for each unit the cylinder's wall
+    /// (or the plane, across the cylinder) moves: the rounding of the walls' points counts
+    /// that many times in `least`.
+    pub gain: f64,
     /// A lower bound of the sine of the angle between the first plane and the cylinder's axis.
     pub steep: f64,
 }
@@ -847,12 +851,14 @@ pub(super) fn plane_cylinder_rise(
     if !(rho_sq.lo > 0.0 && rho_sq.hi <= (i(4.0) * r * r).lo) {
         return None;
     }
-    let swing = rho_sq.sqrt() * dot(u, u).sqrt() / out_length;
+    let slope = dot(u, u).sqrt() / out_length;
+    let swing = rho_sq.sqrt() * slope;
     let least = base / out_length - swing;
-    let steep = along.mig() / (normal_length * dot(a, a).sqrt()).hi;
+    let steep = (i(along.mig()) / (normal_length * dot(a, a).sqrt())).lo;
     (least.is_finite() && swing.is_finite() && steep.is_finite()).then_some(Rise {
         least,
         swing,
+        gain: slope.hi,
         steep,
     })
 }
