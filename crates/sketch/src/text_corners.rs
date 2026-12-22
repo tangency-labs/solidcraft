@@ -99,7 +99,8 @@ fn find_corner(loops: &[Vec<Seg2>], noise: f64, height: f64) -> Result<Option<Te
 }
 
 /// How many bodies the glyph extrudes to, its profiles found as a sketch's are; `None` when it
-/// has none or the kernel refuses them.
+/// has none, the kernel refuses them or a body fails the check a feature's result has to pass: a
+/// step may leave that check to the end of the feature, so it is made here.
 fn bodies(loops: &[Vec<Seg2>], height: f64) -> Result<Option<usize>> {
     let geom: Vec<LinkGeom> = loops.iter().flatten().filter_map(LinkGeom::from_seg).collect();
     let source = LinkSource::Text {
@@ -120,8 +121,16 @@ fn bodies(loops: &[Vec<Seg2>], height: f64) -> Result<Option<usize>> {
     if regions.is_empty() {
         return Ok(None);
     }
-    match solidcraft_kernel::extrude(&Plane::XY, &regions, 0.0, height) {
-        Ok(bodies) => Ok(Some(bodies.len())),
+    let checked = solidcraft_kernel::extrude(&Plane::XY, &regions, 0.0, height).and_then(|bodies| {
+        for body in &bodies {
+            if solidcraft_kernel::failing_check(body)?.gate()?.is_some() {
+                return Ok(None);
+            }
+        }
+        Ok(Some(bodies.len()))
+    });
+    match checked {
+        Ok(bodies) => Ok(bodies),
         Err(e) if matches!(e, KernelError::Stopped(_)) || crate::cancel::is_cancelled() || solidcraft_kernel::api::watch::cancelled() => {
             Err(SketchError::Invalid("the text was stopped".into()))
         }
