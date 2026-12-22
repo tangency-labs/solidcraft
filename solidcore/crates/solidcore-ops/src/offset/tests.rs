@@ -6679,12 +6679,13 @@ fn a_cones_top_moved_past_its_rim_notch_is_refused_with_the_room() {
 /// The cone r = 25 - 0.3 z up to `height` less a notch per entry of `notches`: the angle of its
 /// axis about the cone's in degrees, its axis' distance from the cone's, its radius and its
 /// floor's height. The whole scaled by `s`, the notches cut from `from` down.
+#[allow(clippy::disallowed_methods)] // a closed form's angles, not ops geometry
 fn cone_with_notches(height: f64, notches: &[[f64; 4]], from: f64, s: f64) -> Body {
     let mut b =
         crate::make_cone([0.0; 3], 25.0 * s, (25.0 - 0.3 * height) * s, height * s).unwrap();
     for &[angle, out, r, floor] in notches {
         let a = angle.to_radians();
-        let foot = [out * a.cos() * s, out * a.sin() * s, floor * s];
+        let foot = [out * det::cos(a) * s, out * det::sin(a) * s, floor * s];
         let tool = make_cylinder(foot, r * s, (from - floor) * s).unwrap();
         b = crate::boolean::boolean(b, tool, crate::BooleanOp::Subtract)
             .unwrap()
@@ -6857,15 +6858,15 @@ fn a_notched_cones_top_raised_past_its_tip_is_refused() {
 /// A cylinder r 10 with the same notch in its rim has a side that never narrows: its top moves
 /// up and the notch stays open. V = pi 100 (50 + d) less the notch's lens (10 + d) high.
 #[test]
+#[allow(clippy::disallowed_methods)] // a closed form's angles, not ops geometry
 fn a_cylinders_top_beside_a_rim_notch_moves_as_before() {
     all_fixes();
     let (big, r) = (10.0_f64, 1.2_f64);
     // both circles pass the lens' corners: half angles a at the notch, b at the cylinder
-    let (a, b) = (
-        (r / (2.0 * big)).acos(),
-        (1.0 - r * r / (2.0 * big * big)).acos(),
-    );
-    let lens = r * r * (a - (2.0 * a).sin() / 2.0) + big * big * (b - (2.0 * b).sin() / 2.0);
+    let a = det::acos(r / (2.0 * big));
+    let b = det::acos(1.0 - r * r / (2.0 * big * big));
+    let segment = |r: f64, half: f64| r * r * (half - det::sin(2.0 * half) / 2.0);
+    let lens = segment(r, a) + segment(big, b);
     for d in [4.0, 8.0, 100.0] {
         let notch = make_cylinder([0.0, big, 40.0], r, 10.0).unwrap();
         let body = crate::boolean::boolean(
