@@ -571,17 +571,28 @@ pub fn one_sided<E>(
         length,
         work: 0,
     };
-    for f in &fields {
-        // only where some piece reaches: every piece lies in the box of its trims
-        let [du, dv] = f.domain;
-        let reaches = (0..pieces.len()).any(|i| {
-            let held = trims
+    // every piece lies in the box of its trims: one that meets no patch is not on this surface
+    let boxes: Vec<[Ivl; 2]> = (0..pieces.len())
+        .map(|i| {
+            trims
                 .iter()
                 .filter(|t| t.piece == i)
                 .map(|t| t.held)
-                .reduce(|[a, b], [c, d]| [a.hull(c), b.hull(d)]);
-            held.is_none_or(|[u, v]| meets(u, du) && meets(v, dv))
-        });
+                .reduce(|[a, b], [c, d]| [a.hull(c), b.hull(d)])
+                .unwrap_or([Ivl::whole(); 2])
+        })
+        .collect();
+    let on = |[u, v]: &[Ivl; 2], [du, dv]: [[f64; 2]; 2]| meets(*u, du) && meets(*v, dv);
+    let off = boxes
+        .iter()
+        .position(|b| !fields.iter().any(|f| on(b, f.domain)));
+    if let Some(i) = off {
+        return Err(unproved(Unproved::Inside(i)));
+    }
+    for f in &fields {
+        // only where some piece reaches
+        let [du, dv] = f.domain;
+        let reaches = boxes.iter().any(|b| on(b, f.domain));
         if !reaches {
             continue;
         }
@@ -717,6 +728,23 @@ mod tests {
         ));
         // sorted the wrong way round it is no proof either
         assert!(cut_at(&plain, 0.25).is_err());
+    }
+
+    /// A piece whose trims lie off the surface is not proved.
+    #[test]
+    fn a_piece_off_the_surface_is_refused() {
+        let slide = Motion::Slide {
+            by: [1.0, 0.0, 0.0],
+        };
+        let pieces = [Piece {
+            along_normal: true,
+            trims: rectangle([2.0, 3.0], [0.0, 1.0]),
+        }];
+        let r = one_sided(&ridge(0.0), &slide, &pieces, 2e-6, |_| Ok::<_, ()>(None));
+        assert!(
+            matches!(r, Err(Failed::Unproved(Unproved::Inside(0)))),
+            "{r:?}"
+        );
     }
 
     /// The bump beside the crest has a closed characteristic of its own, inside the very grid cell

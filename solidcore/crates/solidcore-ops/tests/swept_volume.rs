@@ -2001,6 +2001,40 @@ fn a_spline_bar_screwed_through_a_rod() {
     );
 }
 
+/// A bar whose top is a cubic with a bump four knot spans of 0.0008 wide, inside one cell of the
+/// trace's grid: the trace loses the bump's own characteristics, so a piece of the top moves both
+/// ways. The proof of the cut pieces refuses it; without it the cut would build, and be wrong.
+#[test]
+fn a_bar_with_a_bump_the_trace_cannot_see_is_refused() {
+    let mut knots = vec![0.0; 4];
+    knots.extend((-3..=3).map(|i| 9.5 / 96.0 + f64::from(i) * 0.0008));
+    knots.extend([1.0; 4]);
+    let points = (0..11)
+        .map(|i| {
+            let g = (knots[i + 1] + knots[i + 2] + knots[i + 3]) / 3.0;
+            let bump = if i == 5 { 0.03 } else { 0.0 };
+            [4.0 + 8.0 * g, -8.0, 1.0 + 0.8 * g * (1.0 - g) + bump, 1.0]
+        })
+        .collect();
+    let line = |start, end| Curve::Line { start, end };
+    let section = vec![
+        Curve::Nurbs {
+            degree: 3,
+            points,
+            knots,
+        },
+        line([12.0, -8.0, 1.0], [12.0, -8.0, -1.0]),
+        line([12.0, -8.0, -1.0], [4.0, -8.0, -1.0]),
+        line([4.0, -8.0, -1.0], [4.0, -8.0, 1.0]),
+    ];
+    let along = [0.0, 1.0, 0.0];
+    let bar = extrude(&section, along, 16.0, 0.0, DraftCorner::Curvature, true).unwrap();
+    let rod = make_cylinder([0.0; 3], 5.0, 20.0).unwrap();
+    let motion = screw_from(&bar, -90.0, 1350.0, 6.0);
+    let r = screw_cut(&rod, &bar, &motion);
+    assert!(matches!(r, Err(Error::Unsupported(_))), "{r:?}");
+}
+
 /// The bar brep-bench calls creased: corners `a u + b v + h n` for `h` in {-4, 0, 4}, `a` from
 /// `10 + |h| tan 2°` to `13 - |h| tan 2°`, `|b| <= 2 - |h| tan 2°`, with `u = x`,
 /// `v = (0, cos 20°, -sin 20°)`, `n = (0, sin 20°, cos 20°)`: a loft at degree 1 through its
