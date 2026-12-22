@@ -1138,10 +1138,15 @@ impl FilletBrep {
         let tolerance = solver.solver().approx_tol_3d;
         let ang_tol = solver.solver().ang_tol_rad;
         // Not upstream (#16948): on an unbounded curve (the line of an edge read from a record)
-        // the length is the edge's. Against the curve's own every two rail ends are one, and the
-        // piece is traced from the first of them past the others to the end of its surfaces
+        // the length is the edge's, for a blend that rides an edge partway. Against the curve's
+        // own every two rail ends are one, and the piece is traced from the first of them past the
+        // others to the end of its surfaces. Other blends keep the curve's own: a round whose edge
+        // goes on tangentially into an edge that is not rounded is refused by that
+        // (`1207-fillet-bar-top-edge-after-boss-arc-round-partial-chain`), and with the edge's
+        // length it would end in a step there
+        let rides = solver.solver().ridden_edges.iter().any(|e| !e.is_empty());
         let scale = match edge_ivl {
-            Some(on_edge) if !ivl.is_bounded() => on_edge.length(),
+            Some(on_edge) if rides && !ivl.is_bounded() => on_edge.length(),
             _ => ivl.length(),
         };
 
