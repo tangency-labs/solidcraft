@@ -83,9 +83,23 @@ impl Card<'_> {
     }
 }
 
+/// The room for the notice drawn at `last` in the last frame, in `free`: while the pointer is on it, it stays where
+/// it is although what was below it went (a finished operation's row, a notice that timed out). A button that
+/// dropped away under the pointer would miss the click. Where its place isn't free any more, it moves.
+fn kept_room(free: Rect, place: toast::Place, last: Rect, pointer: Option<egui::Pos2>) -> Option<Rect> {
+    let anchored = match place {
+        toast::Place::Corner => last.right() - free.right(),
+        toast::Place::Centre => last.center().x - free.center().x,
+    };
+    let stays =
+        pointer.is_some_and(|p| last.contains(p)) && anchored.abs() < 0.5 && last.top() >= free.top() - 0.5 && last.bottom() < free.bottom() - 0.5;
+    stays.then(|| Rect::from_min_max(free.min, egui::pos2(free.right(), last.bottom())))
+}
+
 /// The notices of `module` (only `only`, where given), each a toast, stacked up from the bottom of
-/// `free`. Where `fallback` is given, the whole stack goes there instead unless every toast fits
-/// in `free` (a corner below a tool's window can be too short for all of them, #27918).
+/// `free`; one the pointer is on keeps its place while that is free (`kept_room`). Where `fallback`
+/// is given, the whole stack goes there instead unless every toast fits in `free` (a corner below a
+/// tool's window can be too short for all of them, #27918).
 #[allow(clippy::too_many_arguments)]
 pub fn stack<'a>(
     ui: &Ui,
@@ -164,11 +178,18 @@ pub fn stack<'a>(
     };
     let mut shown = Vec::new();
     let mut activated = false;
+    let pointer = ui.input(|i| i.pointer.hover_pos());
+    let frame = ui.ctx().cumulative_frame_nr();
     for card in &cards {
         let (labels, tips) = card.extras();
         let extras =
             toast::Extras { close: card.close_handle.as_deref(), card_hint: card.card_hint.as_deref(), countdown: card.countdown, tips: &tips };
-        let painted = toast::show(ui, free, place, card.text.clone(), card.lead, &labels, extras);
+        let drawn = egui::Id::unique(("sc_notice_drawn", card.name));
+        let last = ui.data(|d| d.get_temp::<(Rect, u64)>(drawn)).filter(|(_, at)| frame.saturating_sub(*at) <= 1);
+        let kept = last.and_then(|(last, _)| kept_room(free, place, last, pointer));
+        // A notice that grew may not fit there.
+        let kept = kept.filter(|room| toast::height(ui, *room, place, card.text.clone(), &labels, extras).is_some());
+        let painted = toast::show(ui, kept.unwrap_or(free), place, card.text.clone(), card.lead, &labels, extras);
         match card.name {
             "computing" => ui.ctx().request_repaint_after(Duration::from_millis(100)),
             "stand_up" => ui.ctx().request_repaint_after(Duration::from_millis(500)),
@@ -176,6 +197,7 @@ pub fn stack<'a>(
             _ => {}
         }
         let Some(toast) = painted else { continue };
+        ui.data_mut(|d| d.insert_temp(drawn, (toast.rect, frame)));
         let clicked = if toast.closed {
             card.close
         } else if toast.card_clicked {

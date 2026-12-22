@@ -1335,4 +1335,64 @@ mod tests {
         assert_eq!(healing.steps, None, "one item: the stripe says it runs");
         assert!(healing.cancelling && !healing.cancellable());
     }
+
+    /// A window with the stand-up note over the rows of two operations that just ended (as after opening a file, one
+    /// row alone fits beside the navigation bar), and where the note's "Don't ask again" is. The rows go [`FADE_MS`] later.
+    fn note_over_rows() -> (crate::scenario::Harness, egui::Pos2) {
+        let mut h = crate::scenario::Harness::new();
+        h.frames(3);
+        h.app.stand_up = Some(vec!["Part".into()]);
+        h.app.stand_up_note = true;
+        h.frames(3);
+        let low = crate::scenario::handle_at("stand_up:never").expect("the note");
+        let now = frame_ms(&h.ctx);
+        h.app.operations.update(vec![row("open", None), row("mesh", None)], now);
+        h.frames(2);
+        let at = crate::scenario::handle_at("stand_up:never").expect("the note");
+        assert!(at.y < low.y - ROW / 2.0, "the rows lift the note: {low:?}, {at:?}");
+        (h, at)
+    }
+
+    fn until_the_rows_went(h: &mut crate::scenario::Harness) {
+        for _ in 0..60 {
+            if h.app.operations.is_empty() {
+                break;
+            }
+            h.frame();
+        }
+        h.frames(2);
+        assert!(h.app.operations.rect.is_none(), "the rows went");
+    }
+
+    /// The rows below a note go while the pointer is on the note's button (#36935): the button stays under the
+    /// pointer, so the click is its. It used to drop into their place, and the click missed it.
+    #[test]
+    fn a_note_the_pointer_is_on_stays_when_the_rows_below_it_go() {
+        let (mut h, at) = note_over_rows();
+        h.call("ui.move", json!({"x": at.x, "y": at.y}));
+        until_the_rows_went(&mut h);
+        assert_eq!(crate::scenario::handle_at("stand_up:never"), Some(at));
+        h.call("ui.click", json!({"x": at.x, "y": at.y}));
+        h.frames(3);
+        assert!(h.app.stand_up.is_none(), "clicked");
+        assert!(!h.app.preferences.offer_stand_up);
+    }
+
+    /// The note takes the rows' place once the pointer leaves it, and rows that come up under the pointer lift it: they
+    /// never overlap.
+    #[test]
+    fn a_note_takes_the_rows_place_and_makes_room_for_new_ones() {
+        let (mut h, at) = note_over_rows();
+        h.call("ui.move", json!({"x": at.x, "y": at.y}));
+        until_the_rows_went(&mut h);
+        h.call("ui.move", json!({"x": 700.0, "y": 300.0}));
+        let low = crate::scenario::handle_at("stand_up:never").unwrap();
+        assert!(low.y > at.y + ROW / 2.0, "down in the rows' place: {at:?}, {low:?}");
+        h.call("ui.move", json!({"x": low.x, "y": low.y}));
+        let now = frame_ms(&h.ctx);
+        h.app.operations.update(vec![row("save", None), row("check", None)], now);
+        h.frames(2);
+        let (panel, note) = (h.app.operations.rect.unwrap(), crate::scenario::rect_of("toast:stand_up").unwrap());
+        assert!(note.bottom() <= panel.top(), "{note:?} over {panel:?}");
+    }
 }
