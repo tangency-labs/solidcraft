@@ -2275,6 +2275,7 @@ mod gltf_import;
 mod graze_side_saved;
 mod import_component;
 mod join_copies_saved;
+mod joined_loft_foot_saved;
 mod kernel_pool;
 mod kicad_import;
 mod large_step_import;
