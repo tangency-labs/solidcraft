@@ -601,31 +601,93 @@ fn other_keep_void(operation: BooleanOperation) -> Option<bool> {
 /// classified by a later patch is visited again, so the order of the list does not matter; a
 /// patch whose partner is still unclassified when a pass classifies nothing more is left to the
 /// ray, as before.
+/// Side membership sets mirroring [`Faces`]'s keep/delete lists during
+/// [`resolve_tangent_patches`] so partner classification lookups stay O(log F) while keeping
+/// the underlying `Vec`s in bit-for-bit identical order.
+struct FaceClassSets {
+    keep: BTreeSet<FaceId>,
+    delete: BTreeSet<FaceId>,
+    other_keep: BTreeSet<FaceId>,
+    other_delete: BTreeSet<FaceId>,
+}
+
+/// Outcome of inspecting one [`TangentPatch`]: either settled (optionally naming the newly
+/// classified `(is_other, face)` so patches waiting on it can wake), or still pending on the
+/// given `(reverse, partner_face)` key.
+enum PatchStep {
+    Settled(Option<(bool, FaceId)>),
+    Waiting((bool, FaceId)),
+}
+
 fn resolve_tangent_patches(
     kernels: &BooleanKernels<'_>,
     state: &mut ManifoldState,
     faces: &mut Faces,
     marks: (MarkType, MarkType),
 ) {
-    let mut pending = std::mem::take(&mut faces.tangent_patches);
-    loop {
-        let count = pending.len();
-        pending.retain(|&patch| !resolve_tangent_patch(kernels, state, faces, marks, patch));
-        if pending.len() == count {
-            break;
+    let patches = std::mem::take(&mut faces.tangent_patches);
+    if patches.is_empty() {
+        return;
+    }
+    let mut sets = FaceClassSets {
+        keep: faces.keep.iter().copied().collect(),
+        delete: faces.delete.iter().copied().collect(),
+        other_keep: faces.other_keep.iter().copied().collect(),
+        other_delete: faces.other_delete.iter().copied().collect(),
+    };
+    let mut waiting: BTreeMap<(bool, FaceId), Vec<usize>> = BTreeMap::new();
+    let mut ready_next_pass: BTreeSet<usize> = BTreeSet::new();
+
+    for (idx, &patch) in patches.iter().enumerate() {
+        match resolve_tangent_patch(kernels, state, faces, &mut sets, marks, patch) {
+            PatchStep::Settled(Some((classified_other, classified_face))) => {
+                // Patches waiting on `classified_face` have `reverse == !classified_other`;
+                // every index already recorded in `waiting` precedes `idx`, so it belongs to
+                // the next pass (matching a pass-by-pass `retain` sweep).
+                if let Some(woken) = waiting.remove(&(!classified_other, classified_face)) {
+                    ready_next_pass.extend(woken);
+                }
+            }
+            PatchStep::Settled(None) => {}
+            PatchStep::Waiting(key) => {
+                waiting.entry(key).or_default().push(idx);
+            }
+        }
+    }
+
+    while !ready_next_pass.is_empty() {
+        let mut current_pass = std::mem::take(&mut ready_next_pass);
+        while let Some(idx) = current_pass.pop_first() {
+            let Some(&patch) = patches.get(idx) else {
+                continue;
+            };
+            if let PatchStep::Settled(Some((classified_other, classified_face))) =
+                resolve_tangent_patch(kernels, state, faces, &mut sets, marks, patch)
+            {
+                if let Some(woken) = waiting.remove(&(!classified_other, classified_face)) {
+                    for w in woken {
+                        if w > idx {
+                            current_pass.insert(w);
+                        } else {
+                            ready_next_pass.insert(w);
+                        }
+                    }
+                }
+            }
         }
     }
 }
 
-/// One patch of [`resolve_tangent_patches`]: whether it is settled (classified, or never to be
-/// classified here); `false` while its partner is unclassified.
+/// One patch of [`resolve_tangent_patches`]: classifies its source face if its partner is
+/// already classified, or returns the partner key it is waiting on.
 fn resolve_tangent_patch(
     kernels: &BooleanKernels<'_>,
     state: &mut ManifoldState,
     faces: &mut Faces,
+    sets: &mut FaceClassSets,
     marks: (MarkType, MarkType),
     patch: TangentPatch,
-) -> bool {
+) -> PatchStep {
     let TangentPatch {
         reverse,
         pf,
@@ -633,30 +695,31 @@ fn resolve_tangent_patch(
         keep,
     } = patch;
     let Some(keep_copy) = keep else {
-        return true;
+        return PatchStep::Settled(None);
     };
     let (source_marked, partner_kept, partner_deleted) = if reverse {
         (
             state
                 .other_marks
                 .is_marked(kernels.other(), Entity::Face(of), marks.1),
-            faces.keep.contains(&pf),
-            faces.delete.contains(&pf),
+            sets.keep.contains(&pf),
+            sets.delete.contains(&pf),
         )
     } else {
         (
             state
                 .primary_marks
                 .is_marked(kernels.primary, Entity::Face(pf), marks.0),
-            faces.other_keep.contains(&of),
-            faces.other_delete.contains(&of),
+            sets.other_keep.contains(&of),
+            sets.other_delete.contains(&of),
         )
     };
     if source_marked {
-        return true;
+        return PatchStep::Settled(None);
     }
     if !partner_kept && !partner_deleted {
-        return false;
+        let partner = if reverse { pf } else { of };
+        return PatchStep::Waiting((reverse, partner));
     }
     let keep_source = keep_copy != partner_kept;
     if reverse {
@@ -666,20 +729,25 @@ fn resolve_tangent_patch(
         if keep_source {
             faces.kept_patches.push((of, pf));
             faces.other_keep.push(of);
+            sets.other_keep.insert(of);
         } else {
             faces.other_delete.push(of);
+            sets.other_delete.insert(of);
         }
+        PatchStep::Settled(Some((true, of)))
     } else {
         state
             .primary_marks
             .mark(kernels.primary, Entity::Face(pf), marks.0);
         if keep_source {
             faces.keep.push(pf);
+            sets.keep.insert(pf);
         } else {
             faces.delete.push(pf);
+            sets.delete.insert(pf);
         }
+        PatchStep::Settled(Some((false, pf)))
     }
-    true
 }
 
 /// Not upstream (#21931): the region a face `f` of the other body is made in when
@@ -5394,6 +5462,97 @@ mod tests {
         assert_eq!(faces.other_delete, [q2]);
         assert_eq!(faces.kept_patches, [(q1, kept)]);
         assert!(faces.tangent_patches.is_empty());
+        kernels
+            .mark_action(|contexts| lock.release(contexts))
+            .unwrap();
+    }
+
+    /// Reverse-order dependency chain and mixed forward/backward wakes match pass-by-pass
+    /// fixed-point order while resolving in O((P + F) log(P + F)) time (#35730).
+    #[test]
+    fn resolve_tangent_patches_matches_pass_order_on_reverse_chain() {
+        let mut first = Kernel::default();
+        let mut second = Kernel::default();
+        first.context.set_doing_boolean(true);
+        let mut kernels = BooleanKernels {
+            primary: &mut first,
+            other: Some(&mut second),
+        };
+        let mut lock = kernels
+            .mark_action(|contexts| MarkLock::new_pair(contexts, 0, 1))
+            .unwrap();
+        kernels
+            .mark_action(|contexts| lock.new_mark(contexts))
+            .unwrap();
+        let marks = (lock.mark_type1(), lock.mark_type2());
+
+        // Chain of alternating primary <-> other patches stored in reverse dependency order,
+        // plus an unresolvable patch, a `keep: None` patch, and a forward wake in pass 1.
+        let n = 500u32;
+        let mut patches = Vec::new();
+        for i in (0..n).rev() {
+            let p_cur = FaceId::from_index(i + 1);
+            let p_next = FaceId::from_index(i + 2);
+            let q_cur = FaceId::from_index(i + 1);
+            // p_cur depends on q_cur (reverse = false), q_cur depends on p_next (reverse = true)
+            patches.push(TangentPatch {
+                reverse: false,
+                pf: p_cur,
+                of: q_cur,
+                keep: Some(true),
+            });
+            patches.push(TangentPatch {
+                reverse: true,
+                pf: p_next,
+                of: q_cur,
+                keep: Some(true),
+            });
+        }
+        // Extra forward-wake pair: once p_1 resolves, q_extra (placed after it) wakes in the same pass.
+        let q_extra = FaceId::from_index(n + 10);
+        patches.push(TangentPatch {
+            reverse: true,
+            pf: FaceId::from_index(1),
+            of: q_extra,
+            keep: Some(false),
+        });
+        patches.push(TangentPatch {
+            reverse: false,
+            pf: FaceId::from_index(n + 20),
+            of: FaceId::from_index(n + 20),
+            keep: None,
+        });
+        patches.push(TangentPatch {
+            reverse: true,
+            pf: FaceId::from_index(n + 30),
+            of: FaceId::from_index(n + 31),
+            keep: Some(true),
+        });
+
+        let seed = FaceId::from_index(n + 1);
+        let mut state = ManifoldState::default();
+        let mut faces = Faces {
+            keep: vec![seed],
+            tangent_patches: patches,
+            ..Faces::default()
+        };
+        resolve_tangent_patches(&kernels, &mut state, &mut faces, marks);
+
+        // Seed is kept; each reverse=true patch with keep=true deletes q_i, which causes the
+        // reverse=false patch with keep=true to keep p_i in strict descending order n..=1.
+        let mut expected_keep = vec![seed];
+        for i in (1..=n).rev() {
+            expected_keep.push(FaceId::from_index(i));
+        }
+        let expected_other_delete: Vec<FaceId> = (1..=n).rev().map(FaceId::from_index).collect();
+        assert_eq!(faces.keep, expected_keep);
+        assert!(faces.delete.is_empty());
+        assert_eq!(faces.other_delete, expected_other_delete);
+        // p_1 is kept and keep=false -> q_extra is kept with partner p_1.
+        assert_eq!(faces.other_keep, vec![q_extra]);
+        assert_eq!(faces.kept_patches, vec![(q_extra, FaceId::from_index(1))]);
+        assert!(faces.tangent_patches.is_empty());
+
         kernels
             .mark_action(|contexts| lock.release(contexts))
             .unwrap();
