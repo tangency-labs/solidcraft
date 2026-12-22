@@ -227,8 +227,9 @@ pub struct RailLoftOptions {
     pub max_wires: usize,
     /// Whether stations warped along three or more rails lean where their guided points lie
     /// across the loft's direction, as they did before that was mended (the walls beside such a
-    /// section then tilt off it): for a caller that keeps the shape of a loft it made then. Off,
-    /// every station's guided points land on the rails.
+    /// section then tilt off it), and the wires are spaced as they were then
+    /// ([`SkinStarts::homogeneous_spacing`]): for a caller that keeps the shape of a loft it made
+    /// then. Off, every station's guided points land on the rails.
     pub leaning_warp: bool,
 }
 
@@ -2322,7 +2323,10 @@ fn skin_of(
     let starts = if rails >= 3 && !opts.leaning_warp {
         SkinStarts::MATCHED
     } else {
-        SkinStarts::default()
+        SkinStarts {
+            homogeneous_spacing: opts.leaning_warp,
+            ..SkinStarts::default()
+        }
     };
     skin_through(k, &curves, opts.degree, opts.cap, starts)
 }

@@ -568,6 +568,7 @@ pub fn create_skin(k: &Kernel, profiles: &[BSplineCurve]) -> Result<BSplineSurfa
             deriv_surfs: Some([None, None]), // derivative surfaces
             degree: 3,
             section_params: None,
+            homogeneous_spacing: false,
         },
     )
 }

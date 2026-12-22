@@ -30,7 +30,7 @@ pub enum RailFit {
     Stretch,
     /// A loft along three or more rails as it was made before its stations were kept on the rails
     /// beside a section that is not square to the loft: they lean there, and the walls tilt off
-    /// the section. Only for lofts in designs saved then, to keep their shape. Three or more rails
+    /// the section. Its sections are spaced as they were then too (#33625). Only for lofts in designs saved then, to keep their shape. Three or more rails
     /// fix the size both ways; with fewer this is [`RailFit::Scale`].
     LeaningWarp,
 }

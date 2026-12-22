@@ -203,6 +203,11 @@ pub struct SkinStarts {
     /// from angles a quarter turn apart joins the point at angle θ on one to θ + 90° on the
     /// other: a hyperboloid of one sheet, not a cylinder.
     pub align_circle_seams: bool,
+    /// The sections are spaced as before #33625, by the distances between their homogeneous
+    /// control points, which moves a skin through arcs or conics with where it lies: for a
+    /// caller that keeps the shape of a loft it made then. No effect at an end that is not
+    /// [`SkinEnd::Free`], nor where the sections are spaced by their planes.
+    pub homogeneous_spacing: bool,
 }
 
 impl SkinStarts {
@@ -210,6 +215,7 @@ impl SkinStarts {
     pub const MATCHED: Self = Self {
         matched: true,
         align_circle_seams: true,
+        homogeneous_spacing: false,
     };
 }
 
@@ -218,6 +224,7 @@ impl Default for SkinStarts {
         Self {
             matched: false,
             align_circle_seams: true,
+            homogeneous_spacing: false,
         }
     }
 }
@@ -728,6 +735,7 @@ fn prepared(
     maps: Option<&mut [Option<KnotMap>]>,
     riders: &mut Vec<Curve>,
     exact: bool,
+    homogeneous_spacing: bool,
 ) -> Result<Vec<f64>> {
     let compatible = |all: &mut [Curve], maps: Option<&mut [Option<KnotMap>]>| {
         if exact {
@@ -781,6 +789,7 @@ fn prepared(
     let ts: Vec<f64> = match params {
         Some(p) if p.len() == cur.len() => p.to_vec(),
         Some(_) => return Err(bad("one skinning parameter for each section")),
+        None if homogeneous_spacing => crate::nurbs::srf_adv::p4::homogeneous_params(cur)?,
         None => {
             if let Some(pts) = crate::nurbs::srf_adv::p4::skin_sample_grid(cur)? {
                 interp_params(&pts, ParamMethod::ChordLength, DataDir::U)?
@@ -806,7 +815,8 @@ fn prepared(
 /// wrapped on the sections' knots it was made on (no two distinct ones closer than that
 /// resolution, which the wrap's knot fix-up would move), and the maps say where they are. At `section_params`
 /// or, with `None`, the chord-length
-/// parameters; `degree`, `approx_tol` and `want_maps` as
+/// parameters (as before #33625 with `homogeneous_spacing`); `degree`, `approx_tol` and
+/// `want_maps` as
 /// [`skinned_surface_with_end_tangents`] takes them.
 ///
 /// The free skin's ends follow its interpolant, which on sections that step far sideways for a
@@ -828,6 +838,7 @@ pub(crate) fn skinned_surface_with_chord_ends(
     degree: usize,
     approx_tol: f64,
     section_params: Option<&[f64]>,
+    homogeneous_spacing: bool,
     want_maps: bool,
 ) -> Result<(BSplineSurface, Option<Vec<Option<KnotMap>>>)> {
     let sections = cross_sections.len();
@@ -853,6 +864,7 @@ pub(crate) fn skinned_surface_with_chord_ends(
         maps.as_deref_mut(),
         &mut Vec::new(),
         true,
+        homogeneous_spacing,
     )?;
     // (two sections or more, checked above; [`prepared`] keeps one curve per section)
     let k = sections.saturating_sub(1);
@@ -1090,7 +1102,7 @@ pub(crate) fn skin_with_end_tangents(
             riders.push(drafted_rider(section, unit, angle * toward)?);
         }
     }
-    let ts = prepared(cur, params, maps, &mut riders, false)?;
+    let ts = prepared(cur, params, maps, &mut riders, false, false)?;
 
     // The derivative field of an end: each control point's own derivative, homogeneous (the
     // section's point moved by it, less the point: the weight does not change across the end).
@@ -1472,7 +1484,7 @@ pub(crate) fn skin_leaving(
         .checked_sub(1)
         .filter(|k| *k >= 1)
         .ok_or_else(|| SolidError::invalid_input(OP_LEAVE, "a loft end needs two sections"))?;
-    let ts = prepared(cur, params, maps, &mut Vec::new(), false)?;
+    let ts = prepared(cur, params, maps, &mut Vec::new(), false, false)?;
     let not_today = || SolidError::PortInvariant {
         operation: OP_LEAVE,
         reason: "today's skin is a skin through the compatible sections, in u",
@@ -2088,7 +2100,8 @@ mod tests {
         let far = 0.5 + 2.0 * res;
         let sections = [bowed(0.0, 0.5), bowed(1.0, 0.5 + 1e-9), bowed(3.0, far)];
         let (s, maps) =
-            skinned_surface_with_chord_ends(&sections, [true, false], 2, 0.0, None, true).unwrap();
+            skinned_surface_with_chord_ends(&sections, [true, false], 2, 0.0, None, false, true)
+                .unwrap();
         let (u, _) = s.knots(SurfParamType::U, None).unwrap();
         let (v, _) = s.knots(SurfParamType::V, None).unwrap();
         let along = [0.0, 0.5, far, 1.0];
@@ -2104,16 +2117,23 @@ mod tests {
     /// The chord end condition's checks of its sections name their cause.
     #[test]
     fn chord_ends_refuse_one_section_and_coincident_sections_by_name() {
-        let one =
-            skinned_surface_with_chord_ends(&[bowed(0.0, 0.5)], [true, false], 2, 0.0, None, false)
-                .unwrap_err();
+        let one = skinned_surface_with_chord_ends(
+            &[bowed(0.0, 0.5)],
+            [true, false],
+            2,
+            0.0,
+            None,
+            false,
+            false,
+        )
+        .unwrap_err();
         assert_eq!(
             one.sweep_failure(),
             Some(&SweepFailure::LoftChordEndSections { sections: 1 })
         );
         let same = [bowed(0.0, 0.5), bowed(1.0, 0.5), bowed(1.0, 0.5)];
-        let e =
-            skinned_surface_with_chord_ends(&same, [false, true], 2, 0.0, None, false).unwrap_err();
+        let e = skinned_surface_with_chord_ends(&same, [false, true], 2, 0.0, None, false, false)
+            .unwrap_err();
         assert_eq!(e.kind(), crate::error::ErrorKind::InvalidInput, "{e}");
         assert_eq!(
             e.sweep_failure(),
