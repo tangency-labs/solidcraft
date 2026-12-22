@@ -1246,6 +1246,11 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
     } else if d.editing.is_none() && matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::SplitFace { .. })) {
         prepared.coalesce_undo("Split Face");
     }
+    // Drive Joints in All-joints mode can drive several joints at once (#27124): coalesce into
+    // one Undo step so one Undo restores the whole mechanism pose.
+    if matches!(d.kind, Kind::Assembly(crate::dialogs_assembly::Asm::Drive { all_joints: true, .. })) {
+        prepared.coalesce_undo("Drive Joints");
+    }
     let revision = app.session.revision;
     let replies = app.session.accept_commands(prepared).map_err(|e| e.to_string())?;
     // Before the replies, so a notice one of them raises keeps its own Undo.

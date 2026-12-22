@@ -1,0 +1,72 @@
+{
+  "en": {
+    "drive.mode_one": "One joint",
+    "drive.mode_all": "All joints",
+    "drive.filter": "Filter",
+    "drive.filter_placeholder": "Filter joints by name",
+    "drive.filter_empty": "No matching joints"
+  },
+  "fr": {
+    "drive.mode_one": "Une liaison",
+    "drive.mode_all": "Toutes les liaisons",
+    "drive.filter": "Filtrer",
+    "drive.filter_placeholder": "Filtrer les liaisons par nom",
+    "drive.filter_empty": "Aucune liaison correspondante"
+  },
+  "ar": {
+    "drive.mode_one": "مفصل واحد",
+    "drive.mode_all": "جميع المفاصل",
+    "drive.filter": "تصفية",
+    "drive.filter_placeholder": "تصفية المفاصل حسب الاسم",
+    "drive.filter_empty": "لا توجد مفاصل مطابقة"
+  },
+  "de": {
+    "drive.mode_one": "Ein Gelenk",
+    "drive.mode_all": "Alle Gelenke",
+    "drive.filter": "Filter",
+    "drive.filter_placeholder": "Gelenke nach Namen filtern",
+    "drive.filter_empty": "Keine passenden Gelenke"
+  },
+  "es": {
+    "drive.mode_one": "Una unión",
+    "drive.mode_all": "Todas las uniones",
+    "drive.filter": "Filtrar",
+    "drive.filter_placeholder": "Filtrar uniones por nombre",
+    "drive.filter_empty": "No hay uniones coincidentes"
+  },
+  "he": {
+    "drive.mode_one": "מפרק אחד",
+    "drive.mode_all": "כל המפרקים",
+    "drive.filter": "סינון",
+    "drive.filter_placeholder": "סנן מפרקים לפי שם",
+    "drive.filter_empty": "אין מפרקים תואמים"
+  },
+  "ja": {
+    "drive.mode_one": "1 つのジョイント",
+    "drive.mode_all": "すべてのジョイント",
+    "drive.filter": "フィルター",
+    "drive.filter_placeholder": "名前でジョイントを絞り込む",
+    "drive.filter_empty": "一致するジョイントがありません"
+  },
+  "ko": {
+    "drive.mode_one": "단일 조인트",
+    "drive.mode_all": "모든 조인트",
+    "drive.filter": "필터",
+    "drive.filter_placeholder": "이름으로 조인트 필터링",
+    "drive.filter_empty": "일치하는 조인트 없음"
+  },
+  "vi": {
+    "drive.mode_one": "Một khớp",
+    "drive.mode_all": "Tất cả các khớp",
+    "drive.filter": "Lọc",
+    "drive.filter_placeholder": "Lọc khớp theo tên",
+    "drive.filter_empty": "Không có khớp phù hợp"
+  },
+  "zh": {
+    "drive.mode_one": "单个关节",
+    "drive.mode_all": "所有关节",
+    "drive.filter": "筛选",
+    "drive.filter_placeholder": "按名称筛选关节",
+    "drive.filter_empty": "没有匹配的关节"
+  }
+}

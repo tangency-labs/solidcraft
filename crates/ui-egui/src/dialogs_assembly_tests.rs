@@ -4499,13 +4499,26 @@ fn edit_joint_from_drive_joints_keeps_its_two_sides() {
     assert_eq!(d.inputs[1].items.len(), 1, "the second side keeps its pick");
 }
 
+fn drive_form(joint: usize) -> Asm {
+    Asm::Drive {
+        joint,
+        values: Vec::new(),
+        drafts: Default::default(),
+        all_joints: false,
+        filter: String::new(),
+        edited: Vec::new(),
+        pose_generation: 0,
+        focus: true,
+    }
+}
+
 /// A rigid joint has nothing to drive: Drive Joints won't start on it.
 #[test]
 fn drive_preset_refuses_a_rigid_joint() {
     let mut app = two_boxes();
     let at = |o: &str| json!({"occurrence": o, "point": [25, 10, 5], "z": [1, 0, 0]});
     app.run("joint.create", json!({"type": "rigid", "a": at("A"), "b": at("B"), "name": "Glue"})).unwrap();
-    let mut k = Asm::Drive { joint: 0, values: Vec::new(), focus: true, drafts: Default::default() };
+    let mut k = drive_form(0);
     let e = preset(&app.session, &mut k, &json!({"joint": "Glue"})).unwrap_err();
     assert!(e.contains("rigid"), "{e}");
 }
@@ -4545,7 +4558,7 @@ fn drive_filters_fully_constrained_joints_and_explains_when_picked() {
         Kind::Assembly(Asm::Drive { joint, .. }) => assert_eq!(h.app.session.doc.assembly.joints[*joint].id, rail),
         k => panic!("{k:?}"),
     }
-    let mut k = Asm::Drive { joint: 2, values: Vec::new(), focus: true, drafts: Default::default() };
+    let mut k = drive_form(2);
     let err = preset(&h.app.session, &mut k, &json!({"joint": "Hinge"})).unwrap_err();
     assert!(err.contains("fully constrained"), "{err}");
 
@@ -4611,7 +4624,7 @@ fn drive_lists_a_joint_inside_a_flexible_subassembly() {
     assert_ne!(joint.a.part(), joint.b.part());
 
     assert_eq!(drivable(&h.app.session), [0]);
-    let mut k = Asm::Drive { joint: 0, values: Vec::new(), focus: true, drafts: Default::default() };
+    let mut k = drive_form(0);
     preset(&h.app.session, &mut k, &json!({"joint": "Hinge", "values": [45]})).unwrap();
     h.app.start("joint.drive");
     h.frames(4);
@@ -4648,7 +4661,7 @@ fn drive_reports_all_constrained_and_suppressed_joints() {
     h.app.dialog = None;
     let hinge = h.app.session.doc.assembly.joints[0].id;
     h.app.run("joint.edit", json!({"joint": hinge, "suppressed": true})).unwrap();
-    let mut k = Asm::Drive { joint: 0, values: Vec::new(), focus: true, drafts: Default::default() };
+    let mut k = drive_form(0);
     let err = preset(&h.app.session, &mut k, &json!({"joint": "Hinge"})).unwrap_err();
     assert!(err.contains("suppressed"), "{err}");
 
@@ -4658,6 +4671,202 @@ fn drive_reports_all_constrained_and_suppressed_joints() {
     let err = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
     assert!(err.contains("Hinge") && err.contains("suppressed"), "{err}");
     assert!(crate::scenario::handle_at("drive:edit_joint").is_none());
+}
+
+/// Drive Joints All-joints mode (#27124): remembers the switch across runs, drives multiple
+/// joints in one OK / one Undo step, and leaves the model untouched on Cancel.
+#[test]
+fn drive_all_joints_switch_remembered_and_applies_as_one_undo() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("component.create", json!({"name": "C"})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [60, 0, 0]})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let at = |o: &str, x: f64| json!({"occurrence": o, "point": [x, 10, 5], "z": [1, 0, 0]});
+    h.app.run("joint.create", json!({"type": "revolute", "a": at("A", 25.0), "b": at("B", 25.0), "name": "Hinge"})).unwrap();
+    h.app.run("joint.create", json!({"type": "slider", "a": at("A", 40.0), "b": at("C", 40.0), "name": "Rail"})).unwrap();
+    let hinge = h.app.session.doc.assembly.joints.iter().find(|j| j.name == "Hinge").unwrap().id;
+    let rail = h.app.session.doc.assembly.joints.iter().find(|j| j.name == "Rail").unwrap().id;
+
+    // Default is One joint.
+    h.app.start("joint.drive");
+    h.frames(2);
+    assert!(!h.app.ui.drive_joints_all);
+    match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Assembly(Asm::Drive { all_joints, .. }) => assert!(!*all_joints),
+        k => panic!("{k:?}"),
+    }
+
+    // Switch to All joints and verify it is remembered across prefs save/load.
+    h.step(&json!({"click": {"handle": "dialog::All joints"}})).unwrap();
+    h.frames(2);
+    assert!(h.app.ui.drive_joints_all);
+    let saved = h.app.prefs();
+    let mut restored = SolveApp::new(Session::default(), Services::default());
+    restored.load_prefs(&saved);
+    assert!(restored.ui.drive_joints_all, "All joints switch must persist in prefs");
+
+    // Reopening Drive Joints starts directly in All joints mode.
+    h.app.dialog = None;
+    h.app.start("joint.drive");
+    h.frames(2);
+    match &h.app.dialog.as_ref().unwrap().kind {
+        Kind::Assembly(Asm::Drive { all_joints, .. }) => assert!(*all_joints),
+        k => panic!("{k:?}"),
+    }
+    assert!(crate::scenario::handle_at(&format!("drive_slider:{hinge}:0")).is_some());
+    assert!(crate::scenario::handle_at(&format!("drive_slider:{rail}:0")).is_some());
+
+    // Edit both joints in All joints mode.
+    if let Some(d) = h.app.dialog.as_mut()
+        && let Kind::Assembly(Asm::Drive { drafts, edited, .. }) = &mut d.kind
+    {
+        drafts.insert(hinge, vec!["35 deg".into()]);
+        set_drive_edited(edited, hinge, vec!["35 deg".into()]);
+        drafts.insert(rail, vec!["15 mm".into()]);
+        set_drive_edited(edited, rail, vec!["15 mm".into()]);
+    }
+    let d = h.app.dialog.clone().unwrap();
+    let cmds = apply_commands(&h.app, &d).unwrap();
+    assert_eq!(cmds.len(), 2, "{cmds:?}");
+    assert_eq!(cmds[0].1["joint"], json!(hinge));
+    assert_eq!(cmds[1].1["joint"], json!(rail));
+
+    // Switching to One joint, resetting Hinge back to 0 deg, and returning to All joints
+    // updates the existing edited entry rather than leaving a stale 35 deg command.
+    h.step(&json!({"click": {"handle": "dialog::One joint"}})).unwrap();
+    h.frames(2);
+    if let Some(d) = h.app.dialog.as_mut()
+        && let Kind::Assembly(Asm::Drive { values, .. }) = &mut d.kind
+    {
+        *values = vec!["0 deg".into()];
+    }
+    h.step(&json!({"click": {"handle": "dialog::All joints"}})).unwrap();
+    h.frames(2);
+    let d_reset = h.app.dialog.clone().unwrap();
+    let cmds_reset = apply_commands(&h.app, &d_reset).unwrap();
+    let hinge_cmd = cmds_reset.iter().find(|(_, p)| p["joint"] == json!(hinge)).unwrap();
+    assert_eq!(hinge_cmd.1["values"][0], json!("0 deg"), "returning to 0 deg must update edited: {cmds_reset:?}");
+
+    // Restore original dialog edits (35 deg / 15 mm) for the Cancel and OK assertions below.
+    h.app.dialog = Some(d.clone());
+
+    // Cancel leaves both joints untouched.
+    h.app.dialog = None;
+    h.app.preview.clear();
+    let val_of = |app: &SolveApp, id: u64| app.session.doc.assembly.joints.iter().find(|j| j.id == id).unwrap().values[0];
+    assert!(val_of(&h.app, hinge).abs() < 1e-6);
+    assert!(val_of(&h.app, rail).abs() < 1e-6);
+
+    // OK applies both joints in a single undoable step.
+    crate::dialogs::run_dialog(&mut h.app, &d).unwrap();
+    assert!((val_of(&h.app, hinge).to_degrees() - 35.0).abs() < 1e-3);
+    assert!((val_of(&h.app, rail) - 15.0).abs() < 1e-3);
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(val_of(&h.app, hinge).abs() < 1e-6, "single undo must restore Hinge");
+    assert!(val_of(&h.app, rail).abs() < 1e-6, "single undo must restore Rail");
+}
+
+/// Drive Joints All-joints mode (#27124): coupled joints follow the preview pose and per-joint
+/// stop messages attach to the stopped joint's row.
+#[test]
+fn drive_all_joints_syncs_coupled_pose_and_per_row_stop() {
+    let mut app = four_bar();
+    app.ui.drive_joints_all = true;
+    let crank = app.session.doc.assembly.joints.iter().find(|j| j.name == "Crank").unwrap().id;
+    let rocker = app.session.doc.assembly.joints.iter().find(|j| j.name == "Rocker").unwrap().id;
+    app.start("joint.drive");
+    let mut d = app.dialog.clone().unwrap();
+    let colors = crate::preview::Colors::from_tokens(&solidcraft_theme::Tokens::get());
+
+    // Drive Crank: closed-loop Rocker must follow via sync_drive_pose without being added to edited.
+    if let Kind::Assembly(Asm::Drive { drafts, edited, .. }) = &mut d.kind {
+        drafts.insert(crank, vec!["20 deg".into()]);
+        set_drive_edited(edited, crank, vec!["20 deg".into()]);
+    }
+    let b = world_preview(&app.session, &apply_commands(&app, &d).unwrap(), colors).unwrap().unwrap();
+    assert!(b.stopped_joints.is_empty(), "{:?}", b.stopped_joints);
+    let pose = crate::preview::JointPose { source: Some("joint.drive"), generation: 1, joints: b.joints };
+    if let Kind::Assembly(Asm::Drive { drafts, edited, .. }) = &mut d.kind {
+        sync_drive_pose(&app.session, &pose, edited, drafts);
+        assert_eq!(edited.len(), 1, "coupled follower must not be added to edited");
+        let rocker_text = drafts.get(&rocker).and_then(|v| v.first()).cloned().unwrap_or_default();
+        assert!(!rocker_text.is_empty() && rocker_text != "0 deg", "Rocker must follow Crank: {rocker_text:?}");
+    }
+
+    // Sub-tenth synchronized angle precision is preserved in editable drafts (not rounded to tenths).
+    let mut fine_pose = pose;
+    fine_pose.generation = 2;
+    fine_pose.joints.iter_mut().find(|j| j.joint == rocker).unwrap().values[0].value = 0.149;
+    if let Kind::Assembly(Asm::Drive { drafts, edited, .. }) = &mut d.kind {
+        sync_drive_pose(&app.session, &fine_pose, edited, drafts);
+        assert_eq!(drafts.get(&rocker).and_then(|v| v.first()).map(String::as_str), Some("0.149 deg"));
+    }
+
+    // Drive Rocker past its toggle position: stopped_joints records the loop stop under Rocker's id.
+    if let Kind::Assembly(Asm::Drive { drafts, edited, .. }) = &mut d.kind {
+        drafts.insert(rocker, vec!["100 deg".into()]);
+        set_drive_edited(edited, rocker, vec!["100 deg".into()]);
+    }
+    let b = world_preview(&app.session, &apply_commands(&app, &d).unwrap(), colors).unwrap().unwrap();
+    let why = b.stopped_joints.iter().find(|(id, _)| *id == rocker).and_then(|(_, r)| drive_row_stop(r)).unwrap();
+    assert!(why.starts_with("Stopped at ") && why.contains("can't close any further"), "{why}");
+}
+
+/// Drive Joints All-joints mode (#27124): multi-DOF joints show a slider per coordinate and the
+/// name filter narrows the visible joint rows.
+#[test]
+fn drive_all_joints_multi_dof_and_name_filter() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = two_boxes();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    h.app.run("component.create", json!({"name": "C"})).unwrap();
+    h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [60, 0, 0]})).unwrap();
+    h.app.run("component.activate", json!({"component": "root"})).unwrap();
+    let at = |o: &str, x: f64| json!({"occurrence": o, "point": [x, 10, 5], "z": [1, 0, 0]});
+    h.app.run("joint.create", json!({"type": "cylindrical", "a": at("A", 25.0), "b": at("B", 25.0), "name": "Piston"})).unwrap();
+    h.app.run("joint.create", json!({"type": "revolute", "a": at("A", 40.0), "b": at("C", 40.0), "name": "Épaule"})).unwrap();
+    let piston = h.app.session.doc.assembly.joints.iter().find(|j| j.name == "Piston").unwrap().id;
+    let shoulder = h.app.session.doc.assembly.joints.iter().find(|j| j.name == "Épaule").unwrap().id;
+
+    h.app.ui.drive_joints_all = true;
+    h.app.start("joint.drive");
+    h.frames(3);
+    assert!(crate::scenario::handle_at(&format!("drive_slider:{piston}:0")).is_some());
+    assert!(crate::scenario::handle_at(&format!("drive_slider:{piston}:1")).is_some());
+    assert!(crate::scenario::handle_at(&format!("drive_slider:{shoulder}:0")).is_some());
+
+    // Filter to "piston": Shoulder hides while both Piston DOFs remain.
+    if let Some(d) = h.app.dialog.as_mut()
+        && let Kind::Assembly(Asm::Drive { filter, .. }) = &mut d.kind
+    {
+        *filter = "piston".into();
+    }
+    h.frames(3);
+    assert!(crate::scenario::handle_at(&format!("drive_slider:{piston}:0")).is_some());
+    assert!(crate::scenario::handle_at(&format!("drive_slider:{piston}:1")).is_some());
+    assert!(crate::scenario::handle_at(&format!("drive_slider:{shoulder}:0")).is_none());
+
+    // Unicode case-insensitive filter: "épaule" matches "Épaule".
+    if let Some(d) = h.app.dialog.as_mut()
+        && let Kind::Assembly(Asm::Drive { filter, .. }) = &mut d.kind
+    {
+        *filter = "épaule".into();
+    }
+    h.frames(3);
+    assert!(crate::scenario::handle_at(&format!("drive_slider:{shoulder}:0")).is_some());
+    assert!(crate::scenario::handle_at(&format!("drive_slider:{piston}:0")).is_none());
+
+    // Non-matching filter shows the empty-filter hint.
+    if let Some(d) = h.app.dialog.as_mut()
+        && let Kind::Assembly(Asm::Drive { filter, .. }) = &mut d.kind
+    {
+        *filter = "nomatch".into();
+    }
+    h.frames(3);
+    let text = harness_text(&h);
+    assert!(text.iter().any(|t| t.contains("No matching joints")), "{text:?}");
 }
 
 /// Motion Trace on the four-bar: a pick on the coupler and the first joint (the crank) driven a

@@ -174,6 +174,14 @@ pub enum Asm {
         joint: usize,
         values: Vec<String>,
         drafts: std::collections::BTreeMap<u64, Vec<String>>,
+        /// Show a slider for every drivable joint at once (#27124).
+        all_joints: bool,
+        /// Case-insensitive name filter in All joints mode.
+        filter: String,
+        /// Joints edited in All joints mode, in edit order (last edited applied last).
+        edited: Vec<(u64, Vec<String>)>,
+        /// Last preview pose generation synced into coupled rows.
+        pose_generation: u64,
         focus: bool,
     },
     MotionLink {
@@ -571,7 +579,20 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
         "joint.rigid_group" => (Asm::RigidGroup { whole_components: Vec::new() }, vec![SelInput::new("Components", BODIES, true)]),
         "joint.drive" => {
             let joint = picked_drive_joint(app);
-            (Asm::Drive { joint, values: current_values(s, joint), focus: true, drafts: Default::default() }, vec![])
+            let all_joints = app.ui.drive_joints_all && drivable(s).contains(&joint);
+            (
+                Asm::Drive {
+                    joint,
+                    values: current_values(s, joint),
+                    drafts: Default::default(),
+                    all_joints,
+                    filter: String::new(),
+                    edited: Vec::new(),
+                    pose_generation: 0,
+                    focus: true,
+                },
+                vec![],
+            )
         }
         "motion.trace" => (Asm::Trace(Box::new(trace::form(s, picked_joint(app, false)))), vec![SelInput::new("Point", SNAPS, false)]),
         "joint.motion_link" => {
@@ -619,10 +640,13 @@ pub fn start(app: &SolveApp, id: &str) -> Option<(Kind, Vec<SelInput>)> {
 /// Joints takes `joint` (id or name) and `values` (numbers: degrees or millimetres; text: an
 /// expression), as `joint.drive` does. Nothing is driven until OK.
 pub fn preset(s: &Session, k: &mut Asm, p: &Value) -> Result<(), String> {
-    let Asm::Drive { joint, values, .. } = k else { return Err(format!("{} takes no params yet", k.title())) };
+    let Asm::Drive { joint, values, all_joints, .. } = k else { return Err(format!("{} takes no params yet", k.title())) };
     let o = p.as_object().ok_or("`params` must be an object")?;
     if let Some(key) = o.keys().find(|k| !matches!(k.as_str(), "joint" | "values")) {
         return Err(format!("unknown param `{key}` (Drive Joints takes joint, values)"));
+    }
+    if o.contains_key("joint") || o.contains_key("values") {
+        *all_joints = false;
     }
     if let Some(v) = o.get("joint") {
         let key = match v {
@@ -1337,7 +1361,16 @@ pub fn occurrence_bounds(s: &Session, occs: &[u64]) -> Aabb3 {
 pub fn drive_joint(app: &SolveApp, id: u64) -> Option<Dialog> {
     let joint = app.session.doc.assembly.joints.iter().position(|j| j.id == id)?;
     Some(Dialog::new(
-        Kind::Assembly(Asm::Drive { joint, values: current_values(&app.session, joint), focus: true, drafts: Default::default() }),
+        Kind::Assembly(Asm::Drive {
+            joint,
+            values: current_values(&app.session, joint),
+            drafts: Default::default(),
+            all_joints: false,
+            filter: String::new(),
+            edited: Vec::new(),
+            pose_generation: 0,
+            focus: true,
+        }),
         vec![],
     ))
 }
@@ -2342,19 +2375,22 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
         Asm::RigidGroup { whole_components } => {
             keep_held_whole_picks(whole_components, sel_items(inputs, 0));
         }
-        Asm::Drive { joint, values, drafts, focus } => {
+        Asm::Drive { joint, values, drafts, all_joints, filter, edited, pose_generation, focus } => {
             let s = &app.session;
             let list = drivable(s);
             // A rigid, suppressed, or fully constrained (0 DOF) joint cannot be driven: say why,
             // and offer Edit Joint / Edit Constraint when applicable (#6981). Nothing is driven
-            // (no preview, OK stays off) until a drivable joint is chosen.
-            let blocked = s
-                .doc
-                .assembly
-                .joints
-                .get(*joint)
-                .filter(|_| !list.contains(joint))
-                .map(|j| (j.id, drive_blocked_message(j), j.suppressed, j.constraint.is_some()));
+            // (no preview, OK stays off) until a drivable joint is chosen or All joints is picked.
+            let blocked = (!*all_joints)
+                .then(|| {
+                    s.doc
+                        .assembly
+                        .joints
+                        .get(*joint)
+                        .filter(|_| !list.contains(joint))
+                        .map(|j| (j.id, drive_blocked_message(j), j.suppressed, j.constraint.is_some()))
+                })
+                .flatten();
             if let Some((id, why, suppressed, is_constraint)) = &blocked {
                 let mut edit = false;
                 host.show([Field::hint("drive_blocked", why)]);
@@ -2378,6 +2414,76 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 }
                 return false;
             }
+            let mut mode_all = *all_joints;
+            host.show([Field::binary("drive_mode", "", &mut mode_all, [tr!("drive.mode_one"), tr!("drive.mode_all")])]);
+            if mode_all != *all_joints {
+                *all_joints = mode_all;
+                app.ui.drive_joints_all = mode_all;
+                if mode_all {
+                    if list.contains(joint)
+                        && let Some(cur_joint) = s.doc.assembly.joints.get(*joint)
+                    {
+                        if !values.is_empty() {
+                            drafts.insert(cur_joint.id, values.clone());
+                            if *values != current_values(s, *joint) || edited.iter().any(|(id, _)| *id == cur_joint.id) {
+                                set_drive_edited(edited, cur_joint.id, values.clone());
+                            }
+                        }
+                    } else if let Some(&first) = list.first() {
+                        *joint = first;
+                    }
+                    *pose_generation = app.preview.pose.as_ref().map_or(0, |p| p.generation);
+                } else {
+                    if !list.contains(joint)
+                        && let Some(&first) = list.first()
+                    {
+                        *joint = first;
+                    }
+                    *values = s.doc.assembly.joints.get(*joint).and_then(|j| drafts.get(&j.id).cloned()).unwrap_or_else(|| current_values(s, *joint));
+                }
+            }
+            if *all_joints {
+                if let Some(pose) = app.preview.pose.as_ref()
+                    && pose.generation != *pose_generation
+                {
+                    *pose_generation = pose.generation;
+                    sync_drive_pose(&app.session, pose, edited, drafts);
+                }
+                if list.len() > 1 {
+                    host.show([Field::text("drive_filter", tr!("drive.filter"), filter, tr!("drive.filter_placeholder"))]);
+                }
+                let needle = filter.trim().to_lowercase();
+                let mut shown_any = false;
+                for &idx in &list {
+                    let Some(j) = app.session.doc.assembly.joints.get(idx).cloned() else { continue };
+                    if !needle.is_empty() && !j.name.to_lowercase().contains(&needle) {
+                        continue;
+                    }
+                    shown_any = true;
+                    let mut row_values = drafts.get(&j.id).cloned().unwrap_or_else(|| current_values(&app.session, idx));
+                    if row_values.len() != j.kind.dofs().len() {
+                        row_values = current_values(&app.session, idx);
+                    }
+                    let before = row_values.clone();
+                    enter |= show_drive_dofs(app, host, &j, &mut row_values, None, true);
+                    if row_values != before {
+                        drafts.insert(j.id, row_values.clone());
+                        set_drive_edited(edited, j.id, row_values);
+                    } else {
+                        drafts.entry(j.id).or_insert(row_values);
+                    }
+                    if let Some(why) =
+                        app.preview.stopped_joints.iter().rev().find(|(id, _)| *id == j.id).and_then(|(_, reply)| drive_row_stop(reply))
+                    {
+                        host.show([Field::hint(&format!("drive_stopped_{}", j.id), &why)]);
+                    }
+                }
+                if !shown_any {
+                    host.show([Field::hint("drive_filter_empty", tr!("drive.filter_empty"))]);
+                }
+                host.show([Field::toggle("drive_ghost", "Show ghost", &mut app.preferences.drive_joints_ghost)]);
+                return enter;
+            }
             let labels: Vec<String> = list.iter().filter_map(|i| s.doc.assembly.joints.get(*i)).map(|j| joint_choice(&j.name, j.kind)).collect();
             let refs: Vec<&str> = labels.iter().map(String::as_str).collect();
             // On a non-drivable joint the box shows none of the drivable joints until one is chosen.
@@ -2398,45 +2504,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
                 return false;
             }
             let Some(j) = s.doc.assembly.joints.get(*joint).cloned() else { return false };
-            for (i, v) in values.iter_mut().enumerate() {
-                let angle = j.kind.is_angle(i);
-                let unit_kind = if angle { ValueKind::Angle } else { ValueKind::Length };
-                let name = j.kind.dofs().get(i).copied().unwrap_or("value");
-                let label = capital(name);
-                let key = format!("drive_{}_{}", j.id, name);
-                enter |= if i == 0 {
-                    host.show([Field::control(&key, Control::FocusedExpression { id: "sc_drive_value", label: &label, value: v, select_all: focus })])
-                } else {
-                    host.show([Field::expr(&key, &label, v, "")])
-                };
-                // A slider over the limits (or a turn, or ±100 mm).
-                let (lo, hi) = match j.limits.get(i).copied().flatten() {
-                    Some((a, b)) => (a.min(b), a.max(b)),
-                    None if angle => (-std::f64::consts::PI, std::f64::consts::PI),
-                    None => (-100.0, 100.0),
-                };
-                let cur = crate::length_input::eval(&s.doc, v, unit_kind).ok().filter(|x| x.is_finite()).unwrap_or(0.0);
-                let (mut shown, scale) = if angle { (cur.to_degrees(), 1f64.to_degrees()) } else { (cur, 1.0) };
-                let mut changed = false;
-                host.show([Field::control(
-                    &format!("{key}_slider"),
-                    Control::Scrub { value: &mut shown, range: lo * scale..=hi * scale, target: &format!("drive_slider:{i}"), changed: &mut changed },
-                )]);
-                if changed {
-                    *v = if angle { format!("{shown:.1} deg") } else { crate::length_input::model(&s.doc, shown) };
-                }
-                // The slider's range: the joint's limits, or the default span when it has none.
-                let limited = j.limits.get(i).copied().flatten().is_some();
-                let fmt = |x: f64| {
-                    if !angle {
-                        return crate::prefs::show_mm(app, x, 1);
-                    }
-                    let (x, unit) = (x.to_degrees(), "°");
-                    if x.fract().abs() < 1e-6 { format!("{x:.0}{unit}") } else { format!("{x:.1}{unit}") }
-                };
-                let range_text = format!("{} … {}{}", fmt(lo), fmt(hi), if limited { "  (limits)" } else { "  (no limits)" });
-                host.show([Field::hint(&format!("{key}_range"), &range_text)]);
-            }
+            enter |= show_drive_dofs(app, host, &j, values, Some(focus), false);
             // The preview drove the joint: where it stopped short, and why (a closed loop or a
             // contact set), so the values asked for are not taken for where it is.
             if let Some(why) = app.preview.stopped.as_ref().and_then(drive_stop) {
@@ -4256,14 +4324,26 @@ pub fn commands(app: &SolveApp, k: &Asm, inputs: &[SelInput]) -> Result<Vec<(Str
             }
             cmd("joint.rigid_group", json!({ "occurrences": occs }))
         }
-        Asm::Drive { joint, values, .. } => {
+        Asm::Drive { joint, values, all_joints, edited, .. } => {
             let list = drivable(s);
-            let j = s.doc.assembly.joints.get(*joint).ok_or_else(|| drive_empty_message(s).to_string())?;
-            // A rigid, suppressed, or 0-DOF joint has nothing to drive: the dialog says why (#6981).
-            if !list.contains(joint) {
-                return Err(drive_blocked_message(j));
+            if *all_joints {
+                if list.is_empty() {
+                    return Err(drive_empty_message(s).to_string());
+                }
+                let ok_ids: std::collections::BTreeSet<u64> = list.iter().filter_map(|&i| s.doc.assembly.joints.get(i).map(|j| j.id)).collect();
+                edited
+                    .iter()
+                    .filter(|(id, _)| ok_ids.contains(id))
+                    .map(|(id, vals)| ("joint.drive".into(), json!({"joint": id, "values": vals})))
+                    .collect()
+            } else {
+                let j = s.doc.assembly.joints.get(*joint).ok_or_else(|| drive_empty_message(s).to_string())?;
+                // A rigid, suppressed, or 0-DOF joint has nothing to drive: the dialog says why (#6981).
+                if !list.contains(joint) {
+                    return Err(drive_blocked_message(j));
+                }
+                cmd("joint.drive", json!({"joint": j.id, "values": values}))
             }
-            cmd("joint.drive", json!({"joint": j.id, "values": values}))
         }
         Asm::MotionLink { a, b, ia, ib, ratio, offset, editing, .. } => {
             let js = &s.doc.assembly.joints;
@@ -4360,6 +4440,20 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
         Ok(preview) => preview,
         Err(error) => return Some(Err(error.to_string())),
     };
+    let stopped_joints: Vec<(u64, Value)> = cmds
+        .iter()
+        .zip(&preview.replies)
+        .filter_map(|((c, p), r)| {
+            if c != "joint.drive" {
+                return None;
+            }
+            let stop = r["stopped_by_loop"].is_object()
+                || r["stopped_by_contact"].is_object()
+                || r["unconnected"].is_string()
+                || r.get("held").and_then(Value::as_array).is_some_and(|h| !h.is_empty());
+            stop.then(|| p.get("joint").and_then(Value::as_u64).map(|id| (id, r.clone()))).flatten()
+        })
+        .collect();
     let stopped = cmds
         .iter()
         .zip(&preview.replies)
@@ -4423,6 +4517,7 @@ pub fn world_preview(s: &Session, cmds: &[(String, Value)], colors: Colors) -> O
             });
         }
         built.stopped = stopped;
+        built.stopped_joints = stopped_joints;
         built.placed = placed;
         built.plugin_view = plugin_view;
         if plugin {
@@ -4500,6 +4595,110 @@ pub fn drive_stop(reply: &Value) -> Option<String> {
     }
     let c = reply.get("stopped_by_contact").filter(|v| v.is_object())?;
     Some(tr!("drive.stopped_by_contact", value = &at, a = &name(&c["a"]), b = &name(&c["b"])))
+}
+
+/// Record a joint edit at the end of `edited`, so the most recently dragged joint is applied last.
+fn set_drive_edited(edited: &mut Vec<(u64, Vec<String>)>, id: u64, values: Vec<String>) {
+    edited.retain(|(existing, _)| *existing != id);
+    edited.push((id, values));
+}
+
+/// Sync coupled joints (motion links, closed loops) in All-joints mode from the latest preview pose
+/// without disturbing the joint currently being edited or reformatting unchanged expressions.
+fn sync_drive_pose(
+    s: &Session,
+    pose: &crate::preview::JointPose,
+    edited: &[(u64, Vec<String>)],
+    drafts: &mut std::collections::BTreeMap<u64, Vec<String>>,
+) {
+    let active = edited.last().map(|(id, _)| *id);
+    for reached in &pose.joints {
+        if Some(reached.joint) == active {
+            continue;
+        }
+        let Some((idx, j)) = s.doc.assembly.joints.iter().enumerate().find(|(_, j)| j.id == reached.joint) else {
+            continue;
+        };
+        let entry = drafts.entry(j.id).or_insert_with(|| current_values(s, idx));
+        if entry.len() != j.kind.dofs().len() {
+            *entry = current_values(s, idx);
+        }
+        for (i, nv) in reached.values.iter().enumerate() {
+            let Some(slot) = entry.get_mut(i) else { continue };
+            let angle = j.kind.is_angle(i);
+            let unit_kind = if angle { ValueKind::Angle } else { ValueKind::Length };
+            let cur =
+                crate::length_input::eval(&s.doc, slot, unit_kind).ok().filter(|x| x.is_finite()).map(|x| if angle { x.to_degrees() } else { x });
+            if cur.is_none_or(|c| (c - nv.value).abs() > 1e-3) {
+                *slot = if angle { num(nv.value, "deg") } else { crate::length_input::model(&s.doc, nv.value) };
+            }
+        }
+    }
+}
+
+/// Render the expression box, scrub slider and range hint for each DOF of a driven joint.
+fn show_drive_dofs(
+    app: &SolveApp,
+    host: &mut impl ToolBody,
+    j: &solidcraft_engine::doc::joints::Joint,
+    values: &mut [String],
+    mut focus: Option<&mut bool>,
+    all_joints: bool,
+) -> bool {
+    let s = &app.session;
+    let dofs = j.kind.dofs();
+    let mut enter = false;
+    for (i, v) in values.iter_mut().enumerate() {
+        let angle = j.kind.is_angle(i);
+        let unit_kind = if angle { ValueKind::Angle } else { ValueKind::Length };
+        let name = dofs.get(i).copied().unwrap_or("value");
+        let label =
+            if all_joints { if dofs.len() == 1 { j.name.clone() } else { format!("{} · {}", j.name, capital(name)) } } else { capital(name) };
+        let key = format!("drive_{}_{}", j.id, name);
+        enter |= if let Some(sel_all) = focus.as_deref_mut().filter(|_| i == 0) {
+            host.show([Field::control(&key, Control::FocusedExpression { id: "sc_drive_value", label: &label, value: v, select_all: sel_all })])
+        } else {
+            host.show([Field::expr(&key, &label, v, "")])
+        };
+        // A slider over the limits (or a turn, or ±100 mm).
+        let (lo, hi) = match j.limits.get(i).copied().flatten() {
+            Some((a, b)) => (a.min(b), a.max(b)),
+            None if angle => (-std::f64::consts::PI, std::f64::consts::PI),
+            None => (-100.0, 100.0),
+        };
+        let cur = crate::length_input::eval(&s.doc, v, unit_kind).ok().filter(|x| x.is_finite()).unwrap_or(0.0);
+        let (mut shown, scale) = if angle { (cur.to_degrees(), 1f64.to_degrees()) } else { (cur, 1.0) };
+        let mut changed = false;
+        let target = if all_joints { format!("drive_slider:{}:{i}", j.id) } else { format!("drive_slider:{i}") };
+        host.show([Field::control(
+            &format!("{key}_slider"),
+            Control::Scrub { value: &mut shown, range: lo * scale..=hi * scale, target: &target, changed: &mut changed },
+        )]);
+        if changed {
+            *v = if angle { format!("{shown:.1} deg") } else { crate::length_input::model(&s.doc, shown) };
+        }
+        // The slider's range: the joint's limits, or the default span when it has none.
+        let limited = j.limits.get(i).copied().flatten().is_some();
+        let fmt = |x: f64| {
+            if !angle {
+                return crate::prefs::show_mm(app, x, 1);
+            }
+            let (x, unit) = (x.to_degrees(), "°");
+            if x.fract().abs() < 1e-6 { format!("{x:.0}{unit}") } else { format!("{x:.1}{unit}") }
+        };
+        let range_text = format!("{} … {}{}", fmt(lo), fmt(hi), if limited { "  (limits)" } else { "  (no limits)" });
+        host.show([Field::hint(&format!("{key}_range"), &range_text)]);
+    }
+    enter
+}
+
+/// Stop/limit message for a single joint row in All-joints mode (#27124).
+fn drive_row_stop(reply: &Value) -> Option<String> {
+    if let Some(why) = drive_stop(reply) {
+        return Some(why);
+    }
+    let why = reply.get("held")?.as_array()?.iter().find_map(|h| h.get("why").and_then(Value::as_str))?;
+    Some(capital(why))
 }
 
 // ---- overlay ----

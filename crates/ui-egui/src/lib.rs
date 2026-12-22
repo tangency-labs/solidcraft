@@ -687,6 +687,8 @@ pub struct UiState {
     pub tool_cursor: bool,
     /// The colours picked last in any colour picker, newest first (#9234); kept between runs.
     pub recent_colors: Vec<[u8; 3]>,
+    /// Drive Joints opens showing sliders for all drivable joints at once (#27124); kept between runs.
+    pub drive_joints_all: bool,
 }
 
 impl UiState {
@@ -770,6 +772,7 @@ impl Default for UiState {
             agent_cursor: Default::default(),
             tool_cursor: false,
             recent_colors: Vec::new(),
+            drive_joints_all: false,
         }
     }
 }
@@ -2176,6 +2179,7 @@ impl SolveApp {
             "ground_shadow": self.ui.ground_shadow,
             "agent_cursor": self.ui.agent_cursor,
             "recent_colors": self.ui.recent_colors,
+            "drive_joints_all": self.ui.drive_joints_all,
             "personal_materials": self.personal_materials,
             "preferences": self.preferences,
             "view_gizmo": self.view_gizmo.stored(),
@@ -2340,6 +2344,9 @@ impl SolveApp {
             .and_then(Value::as_array)
             .map(|a| a.iter().filter_map(|c| serde_json::from_value::<[u8; 3]>(c.clone()).ok()).take(recent_colors::MAX_RECENT_COLORS).collect())
             .unwrap_or_default();
+        if let Some(all) = flag("drive_joints_all") {
+            self.ui.drive_joints_all = all;
+        }
         panel_runtime::load_preferences(self, &v);
         // Loaded preferences are the person's own; the organization's policy still sets its
         // settings. A load without preferences leaves the kept choices as they were.

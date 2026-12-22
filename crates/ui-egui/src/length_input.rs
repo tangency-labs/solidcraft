@@ -406,10 +406,11 @@ pub(crate) fn fields<'a>(doc: &Document, kind: &'a mut crate::dialogs::Kind) -> 
         },
         D::Assembly(k) => match k {
             Asm::Joint(f) => f.length_fields(),
-            Asm::Drive { joint, values, drafts, .. } => {
+            Asm::Drive { joint, values, drafts, edited, .. } => {
                 let mut fields = Vec::new();
                 for (joint, values) in std::iter::once((doc.assembly.joints.get(*joint), values))
                     .chain(drafts.iter_mut().map(|(id, values)| (doc.assembly.joints.iter().find(|j| j.id == *id), values)))
+                    .chain(edited.iter_mut().map(|(id, values)| (doc.assembly.joints.iter().find(|j| j.id == *id), values)))
                 {
                     if let Some(joint) = joint {
                         fields.extend(values.iter_mut().enumerate().filter_map(|(i, v)| (!joint.kind.is_angle(i)).then_some(v)));
