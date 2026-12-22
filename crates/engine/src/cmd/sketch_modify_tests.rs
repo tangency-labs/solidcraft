@@ -2695,6 +2695,55 @@ fn a_point_that_would_stop_a_sheets_fillet_from_solving_is_let_go() {
     }
 }
 
+/// #35963: a point on the wall stands at x = `run`, the length of a block's edge that another
+/// sketch measures. The block's own sketch is then dragged from 30 to 28 wide, which leaves the
+/// measuring sketch as it was stored, at 30: the fillet decides with the 28 its own solve uses. The
+/// wall's far end is fixed at x = 30, so the point at 28 cannot be on it: it is let go and named, and
+/// the sketch solves. With the block left at 30 the point stays held.
+#[test]
+fn a_fillet_lets_a_point_go_by_the_values_its_own_solve_uses() {
+    for (width, goes) in [(28.0, true), (30.0, false)] {
+        let mut s = new_sketch();
+        let block = s.active_sketch.unwrap();
+        let base = json!({"points": [[0, 0], [30, 0], [30, 20], [0, 20]], "closed": true, "ids": ["b1", "b2", "b3", "b4"]});
+        run(&mut s, "sketch.line", base);
+        run(&mut s, "sketch.constraint.horizontal", json!({"line": "b1"}));
+        run(&mut s, "sketch.constraint.vertical", json!({"line": "b2"}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"sketch": block, "distance": 5}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        let measuring = s.active_sketch.unwrap();
+        let run_length = run(&mut s, "sketch.dimension", json!({"entities": [{"edge": [15, 0, 0]}], "driven": true, "name": "run"}));
+        assert!(close(run_length["measured"].as_f64().unwrap(), 30.0), "{run_length}");
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY"}));
+        let outline = s.active_sketch.unwrap();
+        let l = outline_with_a_short_wall(&mut s);
+        run(&mut s, "sketch.constraint.vertical", json!({"line": l[1]}));
+        run(&mut s, "sketch.constraint.fix", json!({"entities": [format!("{}.end", l[1])]}));
+        run(&mut s, "sketch.point", json!({"point": ["run", "2"], "id": "held"}));
+        let held = run(&mut s, "sketch.constraint.coincident", json!({"a": "held", "b": l[1]}))["constraint"].clone();
+        run(&mut s, "sketch.finish", json!({}));
+        if goes {
+            run(&mut s, "sketch.edit", json!({"sketch": block}));
+            run(&mut s, "sketch.move_point", json!({"point": "b2.start", "to": [width, 0]}));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        run(&mut s, "sketch.edit", json!({"sketch": outline}));
+        // What makes the case: the measurement stored with the design is not the model's.
+        let kept = s.doc.sketch(measuring).unwrap().driven_dimensions()[0].2.unwrap();
+        let live = s.model.state().driven_params()["run"].v;
+        assert!(close(kept, 30.0) && close(live, width), "stored {kept}, live {live}");
+        let f = run(&mut s, "sketch.fillet", json!({"a": l[0], "b": l[1], "radius": 5}));
+        assert_eq!(f["sketch"]["solved"], true, "{width}: {f}");
+        let released = if goes { json!([{"id": held, "kind": "Coincident"}]) } else { Value::Null };
+        assert_eq!(f["released"], released, "{width}: {f}");
+        let sk = sketch(&s);
+        let at = sk.point(sk.resolve_point("held").unwrap()).unwrap();
+        assert!(at.dist(Vec2::new(width, 2.0)) < 1e-6, "{width}: {at:?}");
+    }
+}
+
 /// #35963: the end of the floor's offset, 3 below it, is held on the wall's line. The fillet cuts
 /// the floor back to x = 25 and the offset with it, so holding that end at the wall would tilt the
 /// wall, or conflict where the wall is fixed upright. It is let go and named, the offset ends at

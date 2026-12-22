@@ -4032,7 +4032,10 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
     let on_sheet = s.sheet_sketching();
     // The design sketch edited, whose features' offset-boundary profiles a released offset freezes.
     let design_sketch = if on_sheet { None } else { Some(sketch_store::target(s, p, cmd)?) };
+    // The values the edit's own solve takes, for the trials of `release_holds_that_block`.
+    let live_driven = (!on_sheet && !s.model.results.is_empty()).then(|| s.model.state().driven_params());
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
+        let stored = sk.driving_values();
         for q in &corners {
             refuse_group_corner(sk, q, cmd)?;
         }
@@ -4077,7 +4080,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
             cons.extend(c);
             arcs.push(sk.curves.get(arc).map(|c| c.id.clone()).unwrap_or_default());
         }
-        release_holds_that_block(doc, sk, &mut kept);
+        release_holds_that_block(doc, live_driven.as_ref(), &stored, sk, &mut kept);
         // A later corner that uses up a line takes the tangency an earlier one put on it.
         cons.retain(|id| sk.constraints.iter().any(|c| c.id == *id));
         let used_up = UsedUp::of(&mut kept, &held);
@@ -4315,9 +4318,16 @@ fn retarget_line_hold(kind: &mut ConstraintKind, from: usize, to: usize) -> bool
 /// solving or put its geometry elsewhere, like the used-up line's other constraints. A radius may
 /// miss the line's length by the join tolerance, and the corner moves by as much: fixed points can
 /// leave it no room to. And an offset of a side the fillet cut is cut back with it, which takes
-/// along an end of it that was held on the line. The trials solve as the edit itself will, with the
-/// offsets refreshed.
-fn release_holds_that_block(doc: &solidcraft_doc::Document, sk: &mut Sketch, kept: &mut [CornerKept]) {
+/// along an end of it that was held on the line. The trials solve as the edit itself will: with the
+/// offsets refreshed, from the values the sketch was solved for (`stored`), for the ones the model
+/// has now (`live_driven`: what its driven dimensions measure, `None` on a sheet).
+fn release_holds_that_block(
+    doc: &solidcraft_doc::Document,
+    live_driven: Option<&std::collections::BTreeMap<String, solidcraft_doc::expr::Value>>,
+    stored: &solidcraft_sketch::DrivingValues,
+    sk: &mut Sketch,
+    kept: &mut [CornerKept],
+) {
     use solidcraft_doc::expr::Value as Amount;
     type Places = std::collections::BTreeMap<String, Vec2>;
     let carried: std::collections::BTreeMap<String, &'static str> = kept.iter_mut().flat_map(|k| k.carried.drain(..)).collect();
@@ -4325,18 +4335,17 @@ fn release_holds_that_block(doc: &solidcraft_doc::Document, sk: &mut Sketch, kep
         return;
     }
     // A sheet's dimensions hold expressions of their own, already worked out in the sketch.
-    let (mut values, _) = doc.param_values();
+    let (mut values, _) = doc.param_values_with(live_driven);
     for c in &sk.constraints {
         if let (Some(name), Some(value)) = (&c.param, c.kind.value()) {
             values.entry(name.clone()).or_insert(if c.kind.is_angle() { Amount::angle(value) } else { Amount::length(value) });
         }
     }
-    let stored = sk.driving_values();
     let places = |sk: &Sketch| -> Places { sk.points.iter().map(|p| (p.id.clone(), p.pos)).collect() };
     let solved = |mut trial: Sketch| -> Option<Places> {
         trial.detach_offset_points().ok()?;
         trial.refresh_offsets().ok()?;
-        let report = doc.solve_sketch_with_analysis(&values, &mut trial, &stored, None, solidcraft_sketch::Analysis::StatusOnly).ok()?;
+        let report = doc.solve_sketch_with_analysis(&values, &mut trial, stored, None, solidcraft_sketch::Analysis::StatusOnly).ok()?;
         report.keeps_orientation().then(|| places(&trial))
     };
     // Room for the corner's own move, a join tolerance at most, to be shared out differently.
