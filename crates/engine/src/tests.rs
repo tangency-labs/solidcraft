@@ -9325,6 +9325,47 @@ fn a_chamfers_corner_is_mitred_or_chamfered() {
     assert!(rel(volume(&mut s), 2000.0 - 4.0 * corner_cut) < 1e-6, "{}", volume(&mut s));
 }
 
+/// #36390: a 5 mm chamfer along the 60 mm top edge of a 1 mm step on a wider block. Cut past the
+/// step's foot, as every chamfer was before `overflow` and as one without it is, it takes the
+/// whole triangle, 5 x 5 / 2 x 60 = 750, partly from the floor beside the step; keeping the foot
+/// it runs from 5 in on the step's top to the foot, 5 x 1 / 2 x 60 = 150, and the floor stays. A
+/// mirror's copy of it is cut the same. Only `keep_edges` is saved.
+#[test]
+fn a_chamfer_wider_than_its_step_keeps_the_foot_only_when_asked() {
+    let block = 60.0 * 60.0 * 19.0 + 60.0 * 20.0;
+    for (overflow, taken) in [(None, 750.0), (Some("roll_past"), 750.0), (Some("keep_edges"), 150.0), (Some("Keep_Edges"), 150.0)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner": [0, 0, 0], "length": 60, "width": 60, "height": 19}));
+        run(&mut s, "solid.box", json!({"corner": [0, 20, 19], "length": 60, "width": 20, "height": 1, "operation": "join"}));
+        let mut p = json!({"edges": [[25, 40, 20]], "distance": 5, "name": "Bevel"});
+        if let Some(o) = overflow {
+            p["overflow"] = json!(o);
+        }
+        run(&mut s, "solid.chamfer", p);
+        assert!(rel(volume(&mut s), block - taken) < 1e-9, "{overflow:?}: {}", volume(&mut s));
+        let bevel = s.doc.features.last().unwrap();
+        assert!(s.model.result(bevel.id).is_some_and(|r| r.warning.is_none()), "{overflow:?}");
+        let mut saved = serde_json::to_value(bevel).unwrap();
+        let kept = taken < 200.0;
+        assert_eq!(saved.get("overflow"), kept.then(|| json!("keep_edges")).as_ref(), "{overflow:?}: {saved}");
+        for (word, read_as) in [
+            (kept, saved.clone()),
+            (false, {
+                saved.as_object_mut().unwrap().remove("overflow");
+                saved
+            }),
+        ] {
+            let read: solidcraft_doc::Feature = serde_json::from_value(read_as).unwrap();
+            let want = if word { solidcraft_doc::FilletOverflow::KeepEdges } else { solidcraft_doc::FilletOverflow::RollPast };
+            assert!(matches!(read.kind, solidcraft_doc::FeatureKind::Chamfer { overflow, .. } if overflow == want), "{overflow:?}: {:?}", read.kind);
+        }
+        run(&mut s, "solid.mirror", json!({"features": ["Bevel"], "plane": {"origin": [0, 30, 0], "normal": [0, 1, 0]}, "name": "Twin"}));
+        assert!(rel(volume(&mut s), block - 2.0 * taken) < 1e-9, "{overflow:?} mirrored: {}", volume(&mut s));
+        let e = s.execute("solid.chamfer", &json!({"edges": [[0, 0, 5]], "distance": 1, "overflow": "keep"})).expect_err("built").to_string();
+        assert!(e.contains("unknown overflow `keep`"), "{e}");
+    }
+}
+
 /// #15772: a 70 x 48 x 45 block, its top long edges chamfered 4 mm, the chamfers' edges with the
 /// top rounded 2 mm and with the sides 5 mm, then the end face's outline (the two sides, the
 /// rounds, the chamfers and the top: nine edges) rounded 2 mm, which failed. Every face along

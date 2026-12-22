@@ -3044,6 +3044,40 @@ fn a_fillet_that_cannot_keep_its_edges_rolls_past_and_says_so() {
     assert_eq!(fell_back, rolled, "the fallback is the roll_past body");
 }
 
+/// The same for a chamfer keeping its edges (#36390), in its own words.
+#[test]
+fn a_chamfer_that_cannot_keep_its_edges_cuts_past_and_says_so() {
+    let chamfer = |overflow| {
+        let (mut doc, _) = plate_doc();
+        let kind = FeatureKind::Chamfer {
+            edges: vec![Position(Vec3::new(0.0, 0.0, 10.0))],
+            distance: "3".into(),
+            distance2: None,
+            angle: None,
+            flip: false,
+            body: None,
+            tangent_chain: true,
+            measure: crate::ChamferMeasure::NEW,
+            corner: crate::ChamferCorner::Mitre,
+            overflow,
+        };
+        let id = doc.add_feature(kind, None).unwrap();
+        let mut m = Model::new();
+        m.evaluate(&doc);
+        no_errors(&m);
+        let warning = m.result(id).and_then(|r| r.warning.clone());
+        let record = m.state().bodies.first().map(|b| b.body.try_record().unwrap().clone()).unwrap();
+        (warning, record)
+    };
+    let (past_warning, past) = chamfer(crate::FilletOverflow::RollPast);
+    assert_eq!(past_warning, None);
+    crate::eval::KEEP_EDGES_FAIL.with(|f| f.set(true));
+    let (fell_back_warning, fell_back) = chamfer(crate::FilletOverflow::KeepEdges);
+    crate::eval::KEEP_EDGES_FAIL.with(|f| f.set(false));
+    assert_eq!(fell_back_warning.as_deref(), Some(crate::eval::KEEP_EDGES_CHAMFER_CUT_PAST));
+    assert_eq!(fell_back, past, "the fallback is the roll_past body");
+}
+
 #[test]
 fn box_fillet_cut_timeline() {
     let (mut doc, _) = plate_doc();
@@ -10391,6 +10425,7 @@ fn knife_chamfer_doc(d: f64, measure: crate::ChamferMeasure) -> Document {
             tangent_chain: true,
             measure,
             corner: crate::ChamferCorner::Mitre,
+            overflow: crate::FilletOverflow::NEW_CHAMFER,
         },
         None,
     )

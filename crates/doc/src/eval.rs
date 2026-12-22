@@ -18846,6 +18846,11 @@ fn blend_raw(
         FeatureKind::Chamfer { corner, .. } => Some(kernel::chamfer_corner_scope(corner.kernel())),
         _ => None,
     };
+    // And what it does at the far edge of a face it is bigger than (#36390), for the same reason.
+    let _overflow_scope = match &f.kind {
+        FeatureKind::Chamfer { overflow, .. } => Some(kernel::fillet_overflow_scope(overflow.kernel())),
+        _ => None,
+    };
     let input = mb.traced();
     let (mut used, mut tapered) = (None, Vec::new());
     // The blended body, and the lineage of what the last blend started from.
@@ -34316,6 +34321,9 @@ fn bodies_centre(st: &ModelState, bodies: &[crate::BodyName]) -> Result<Vec3> {
 /// instead (#30466).
 pub const KEEP_EDGES_ROLLED_PAST: &str = "Couldn't keep the edge here, so the round rolls past it.";
 
+/// [`KEEP_EDGES_ROLLED_PAST`], for a chamfer (#36390).
+pub const KEEP_EDGES_CHAMFER_CUT_PAST: &str = "Couldn't keep the edge here, so the chamfer cuts past it.";
+
 #[cfg(test)]
 thread_local! {
     /// Tests: a fillet keeping its edges fails before the kernel is asked, as one the kernel
@@ -34395,6 +34403,7 @@ fn eval_feature(
         } else {
             kernel::FilletOverflow::RollPast
         })),
+        FeatureKind::Chamfer { overflow, .. } => Some(kernel::fillet_overflow_scope(overflow.kernel())),
         _ => None,
     };
     // How a Chamfer measures its sizes: exactly, or as chamfers saved before were built (a knife
@@ -34411,7 +34420,8 @@ fn eval_feature(
     };
     // A fillet keeping the edges past its faces that fails where rolling past them builds rolls
     // past, saying so: keeping the edge never refuses a fillet that built before (#30466).
-    let keeping_edges = matches!(&f.kind, FeatureKind::Fillet { overflow: crate::FilletOverflow::KeepEdges, fit, style, .. } if fit.is_exact() && style.is_constant());
+    let keeping_edges = matches!(&f.kind, FeatureKind::Fillet { overflow: crate::FilletOverflow::KeepEdges, fit, style, .. } if fit.is_exact() && style.is_constant())
+        || matches!(&f.kind, FeatureKind::Chamfer { overflow: crate::FilletOverflow::KeepEdges, .. });
     // The snapshot is shallow: every body's geometry, mesh and caches are shared (`Arc`), so it
     // costs a reference count and a name per body, not a copy of the geometry (#30466: 50
     // fillets beside 400 bodies time the same with and without it, within the run's noise).
@@ -34431,10 +34441,20 @@ fn eval_feature(
         let _rolling = kernel::fillet_overflow_scope(kernel::FilletOverflow::RollPast);
         let (mut rolled_st, mut rolled_warning) = (st0, warning0);
         JOINED_TARGETS.with(|n| n.borrow_mut().clear());
+        // A Chamfer's own choice is held again around each of its blends ([`blend_raw`]), so the
+        // retry is of the chamfer that cuts past.
+        let mut past = f.clone();
+        let note = match &mut past.kind {
+            FeatureKind::Chamfer { overflow, .. } => {
+                *overflow = crate::FilletOverflow::RollPast;
+                KEEP_EDGES_CHAMFER_CUT_PAST
+            }
+            _ => KEEP_EDGES_ROLLED_PAST,
+        };
         let rolled = eval_feature_kind(
             doc,
             vals,
-            f,
+            &past,
             &mut rolled_st,
             &mut rolled_warning,
             import_report,
@@ -34449,7 +34469,7 @@ fn eval_feature(
         if rolled.is_ok() {
             *st = rolled_st;
             *warning = rolled_warning;
-            append_warning(warning, KEEP_EDGES_ROLLED_PAST.to_string());
+            append_warning(warning, note.to_string());
             result = rolled;
         }
     }
@@ -39867,6 +39887,7 @@ mod chain_tests {
                 tangent_chain: false,
                 measure: crate::ChamferMeasure::NEW,
                 corner: crate::ChamferCorner::Mitre,
+                overflow: crate::FilletOverflow::NEW_CHAMFER,
             };
             let last = doc.add_feature(chamfer, None).unwrap();
             let mut m = Model::new();
@@ -39911,6 +39932,7 @@ mod chain_tests {
             tangent_chain: false,
             measure: crate::ChamferMeasure::NEW,
             corner: crate::ChamferCorner::Mitre,
+            overflow: crate::FilletOverflow::NEW_CHAMFER,
         };
         let last = doc.add_feature(chamfer, None).unwrap();
         let saved = EdgeRef { dir: Vec3::X, min: Vec3::ZERO, max: Vec3::new(40.0, 40.0, 10.0) };
@@ -39986,6 +40008,7 @@ mod chain_tests {
             tangent_chain: false,
             measure: crate::ChamferMeasure::NEW,
             corner: crate::ChamferCorner::Mitre,
+            overflow: crate::FilletOverflow::NEW_CHAMFER,
         };
         let warning = build(socket, bevel).0.unwrap_or_default();
         assert!(warning.starts_with("2 edges that the picked edge runs on into smoothly are still sharp"), "{warning}");

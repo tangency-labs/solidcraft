@@ -11895,6 +11895,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 tangent_chain: false,
                 measure: crate::ChamferMeasure::NEW,
                 corner: crate::ChamferCorner::Mitre,
+                overflow: crate::FilletOverflow::NEW_CHAMFER,
             },
             Some("BaseChamfer"),
         )
@@ -12023,6 +12024,7 @@ fn shared_evaluation_reuses_component_local_parametric_features_across_joint_dri
                 tangent_chain: false,
                 measure: crate::ChamferMeasure::NEW,
                 corner: crate::ChamferCorner::Mitre,
+                overflow: crate::FilletOverflow::NEW_CHAMFER,
             },
             Some("ArmChamfer"),
         )
@@ -12647,6 +12649,7 @@ fn bench_placement_reuse_parametric() {
                     tangent_chain: false,
                     measure: crate::ChamferMeasure::NEW,
                     corner: crate::ChamferCorner::Mitre,
+                    overflow: crate::FilletOverflow::NEW_CHAMFER,
                 },
                 Some(&format!("Chamfer{i}")),
             )
@@ -19562,6 +19565,7 @@ fn a_chamfer_of_many_lost_edge_names_looks_each_name_up_a_fixed_number_of_times(
                 tangent_chain: false,
                 measure: crate::ChamferMeasure::NEW,
                 corner: crate::ChamferCorner::Mitre,
+                overflow: crate::FilletOverflow::NEW_CHAMFER,
             },
             Some("Chamfer1"),
         )
@@ -20951,6 +20955,7 @@ fn twin_chamfer(doc: &mut Document, comp: u64, p: Vec3, name: String) -> u64 {
             tangent_chain: false,
             measure: crate::ChamferMeasure::NEW,
             corner: crate::ChamferCorner::Mitre,
+            overflow: crate::FilletOverflow::NEW_CHAMFER,
         },
         "Cham",
         None,
