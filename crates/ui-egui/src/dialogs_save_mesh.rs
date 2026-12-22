@@ -1100,9 +1100,7 @@ fn app_rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut SaveMesh) {
         let tip = tr!("ui.send_app_remove_tip", app = &t.name);
         host.show([Field::action("sm_app_remove", tr!("ui.send_app_remove"), true, &mut remove).with_help(&tip)]);
         if remove {
-            app.preferences.app_targets.retain(|a| a.id != t.id);
-            k.slicer = app.preferences.app_targets.first().map(|a| a.id.clone()).unwrap_or_default();
-            preselect_app_format(app, k);
+            remove_app(app, k, &t.id);
         }
     }
     let Some(t) = chosen.filter(|t| app.preferences.app_targets.iter().any(|a| a.id == t.id)) else { return };
@@ -1240,8 +1238,17 @@ fn add_app(app: &mut SolveApp, k: &mut SaveMesh, form: &AddApp) -> Result<(), St
     target.check().map_err(|why| refused(&why))?;
     k.slicer = target.id.clone();
     k.app.format = target.default_format.clone();
-    app.preferences.app_targets.insert(0, target);
+    // The list is edited in this window alone, so Cancel in an open Preferences keeps the app.
+    crate::prefs::remember_send_choice(app, |p| p.app_targets.insert(0, target.clone()));
     Ok(())
+}
+
+/// Take the app `id` off the list, in what Cancel in an open Preferences puts back too, and
+/// choose the first one left.
+fn remove_app(app: &mut SolveApp, k: &mut SaveMesh, id: &str) {
+    crate::prefs::remember_send_choice(app, |p| p.app_targets.retain(|a| a.id != id));
+    k.slicer = app.preferences.app_targets.first().map(|a| a.id.clone()).unwrap_or_default();
+    preselect_app_format(app, k);
 }
 
 /// Run `file.send_to_app` and report what happened. The program is not waited for here, so the
@@ -1921,6 +1928,47 @@ mod tests {
         assert_eq!(p.send_formats.get("orca").map(String::as_str), Some("3mf"));
         assert_eq!(p.slicer_copy_folders.get("D/part.scd").map(String::as_str), Some("D/prints"));
         assert!(p.slicer_copy_overwrite && p.slicer_separate_objects, "Cancel keeps overwrite and separate objects");
+    }
+
+    /// #36109 review: the list of apps is edited in the Send to App window alone, so an app added or
+    /// removed there while Preferences is open stays added or removed through its Cancel, a save
+    /// while it is open writes it, and Apply stays off. Before, Cancel put back the list that
+    /// Preferences opened with: an added app was lost with everything filled in for it, the app a
+    /// Send had remembered was no longer in the list, and a removed app came back.
+    #[test]
+    fn cancel_in_preferences_keeps_an_app_added_or_removed_in_send_to_app() {
+        use serde_json::json;
+        crate::i18n::install();
+        let ids = |app: &SolveApp| app.preferences.app_targets.iter().map(|t| t.id.clone()).collect::<Vec<_>>();
+        let apply = |h: &mut crate::scenario::Harness| h.call("ui.prefs", json!({}))["result"]["apply_enabled"].clone();
+        let program = std::env::current_exe().unwrap().to_string_lossy().into_owned();
+        let form = |name: &str| AddApp { program: program.clone(), name: name.into(), ..AddApp::default() };
+        let mut h = crate::scenario::Harness::new();
+        let mut k = send_window(&mut h);
+        k.app = AppMode { on: true, format: "3mf".into(), adding: None };
+        add_app(&mut h.app, &mut k, &form("Old")).unwrap();
+
+        h.call("ui.prefs", json!({"open": "Layout"}));
+        h.frames(2);
+        add_app(&mut h.app, &mut k, &form("New")).unwrap();
+        remember_choices(&mut h.app, &k);
+        let added = apply(&mut h);
+        let held = crate::prefs::held_overlay(&h.app).expect("Preferences is open");
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        assert!(!h.app.prefs_window.shell.open && h.app.prefs_window.shell.snapshot().is_none(), "Cancel closed Preferences");
+        assert_eq!(ids(&h.app), ["new", "old"], "Cancel keeps the app added in Send to App");
+        assert_eq!(h.app.preferences.send_app, "new", "and the app remembered is in the list");
+        assert_eq!(held["preferences"]["app_targets"][0]["id"], json!("new"), "a save while Preferences is open writes it");
+        assert_eq!(added, json!(false), "it is no Preferences edit, so Apply stays off");
+
+        h.call("ui.prefs", json!({"open": "Layout"}));
+        h.frames(2);
+        remove_app(&mut h.app, &mut k, "new");
+        assert_eq!(k.slicer, "old", "the first app left is chosen");
+        let removed = apply(&mut h);
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        assert_eq!(ids(&h.app), ["old"], "Cancel does not bring a removed app back");
+        assert_eq!(removed, json!(false));
     }
 
     /// With a recommended slicer the person never changed, the saved settings leave the slicer out.

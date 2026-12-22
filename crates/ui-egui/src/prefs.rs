@@ -2296,11 +2296,11 @@ impl Snapshot {
 }
 
 /// Store a choice the Send to Slicer window remembers for its next Send (the slicer, its format,
-/// the design's copy folder, overwrite, separate objects, the app to open). It goes into the live
-/// settings and, while Preferences is open, into what its Cancel puts back as well: Cancel keeps
-/// it and a save while the dialog is open writes it, while an edit made in Preferences and never
-/// applied is still reverted (#36109 review). The slicer, the one of them a policy can recommend,
-/// goes through [`remember_send_slicer`].
+/// the design's copy folder, overwrite, separate objects, the app to open) or the list of apps it
+/// alone edits. It goes into the live settings and, while Preferences is open, into what its
+/// Cancel puts back as well: Cancel keeps it and a save while the dialog is open writes it, while
+/// an edit made in Preferences and never applied is still reverted (#36109 review). The slicer,
+/// the one of them a policy can recommend, goes through [`remember_send_slicer`].
 pub(crate) fn remember_send_choice(app: &mut SolveApp, set: impl Fn(&mut Prefs)) {
     set(&mut app.preferences);
     if let Some(snapshot) = app.prefs_window.shell.snapshot_mut() {
