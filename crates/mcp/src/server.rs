@@ -836,14 +836,7 @@ impl Tools for Agent {
 
     fn list(&mut self) -> Vec<Value> {
         self.listed = self.options();
-        let mut tools = tool_definitions_with(self.listed);
-        if self.listed.conjure && self.listed.core_tools {
-            let include_assistant = self.backend.has_ui() && self.app_options.is_some() && !self.listed.in_app_assistant;
-            tools.retain(|t| t["name"].as_str().is_some_and(|n| CONJURE_TOOLS.contains(&n) || (include_assistant && ASSISTANT_TOOLS.contains(&n))));
-        } else if self.listed.core_tools {
-            let include_assistant = self.backend.has_ui() && self.app_options.is_some() && !self.listed.in_app_assistant;
-            tools.retain(|t| t["name"].as_str().is_some_and(|n| CORE_TOOLS.contains(&n) || (include_assistant && ASSISTANT_TOOLS.contains(&n))));
-        }
+        let mut tools = self.builtin_definitions();
         // Every installed, enabled plugin's entries, read afresh: a plugin turned off or removed
         // since the last listing is gone from this one.
         tools.extend(crate::plugin_tools::definitions(self.backend.as_mut()));
@@ -857,6 +850,18 @@ impl Tools for Agent {
         } else {
             tool_definitions_with(self.listed).into_iter().find(|t| t["name"].as_str() == Some(name))
         }
+    }
+
+    fn builtin_definitions(&mut self) -> Vec<Value> {
+        let mut tools = tool_definitions_with(self.listed);
+        if self.listed.conjure && self.listed.core_tools {
+            let include_assistant = self.backend.has_ui() && self.app_options.is_some() && !self.listed.in_app_assistant;
+            tools.retain(|t| t["name"].as_str().is_some_and(|n| CONJURE_TOOLS.contains(&n) || (include_assistant && ASSISTANT_TOOLS.contains(&n))));
+        } else if self.listed.core_tools {
+            let include_assistant = self.backend.has_ui() && self.app_options.is_some() && !self.listed.in_app_assistant;
+            tools.retain(|t| t["name"].as_str().is_some_and(|n| CORE_TOOLS.contains(&n) || (include_assistant && ASSISTANT_TOOLS.contains(&n))));
+        }
+        tools
     }
 
     fn call(&mut self, name: &str, args: &Value) -> Value {

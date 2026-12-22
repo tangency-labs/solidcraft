@@ -189,7 +189,8 @@ pub use modelling::{
     loft_to_point_with_rails, loft_with_rails, mirror_symmetric, mutual_trim, offset_faces, revolve, revolve_joining_arcs,
     revolve_joining_arcs_and_curves, revolve_whole, revolve_whole_sides, shell, sphere, split_body, split_body_by_faces,
     split_body_by_sheet_where_it_cuts, split_faces, split_faces_where_crossed, split_faces_with_map, sweep, sweep_helix, sweep_helix_radial,
-    sweep_point_path_with, sweep_whole_sides, sweep_with, swept_volume, thicken, torus, transform_face, trim_keep, union_all, wedge,
+    sweep_point_path_with, sweep_whole_sides, sweep_with, swept_volume, swept_volume_along, thicken, torus, transform_face, trim_keep, union_all,
+    wedge,
 };
 
 /// The solid a set of faces stands for ([`face_set_tool`]).
@@ -272,7 +273,7 @@ pub use solidcraft_kernel_api::watch;
 /// kernel-api's value types the application names at the root, in every build: the same items the
 /// solidcore adapter re-exports, so the stub build has them too.
 pub use solidcraft_kernel_api::{
-    ChamferSide, Construction, Continuity, DraftCorner, EndChamfer, ErrorCode, FilletOverflow, FilletTurn, OffsetCause, OffsetCorners,
+    ChamferCorner, ChamferSide, Construction, Continuity, DraftCorner, EndChamfer, ErrorCode, FilletOverflow, FilletTurn, OffsetCause, OffsetCorners,
     OffsetKeptApart, RailFit, SweepOrientation, TrimKeep,
 };
 /// What a body's check found, kernel-api's, in every build.
@@ -341,6 +342,32 @@ pub fn chamfers_as_before_scope(as_before: bool) -> ChamfersAsBeforeScope {
     {
         let _ = as_before;
         ChamfersAsBeforeScope
+    }
+}
+
+/// What [`chamfer_corner_scope`] holds: this thread's chamfers close their corners as it says
+/// until it is dropped.
+#[cfg(feature = "solidcore")]
+pub type ChamferCornerScope = solidcraft_kernel_solidcore::ChamferCornerScope;
+/// What [`chamfer_corner_scope`] holds (the stub build makes no chamfer).
+#[cfg(not(feature = "solidcore"))]
+#[derive(Debug)]
+pub struct ChamferCornerScope;
+
+/// Every equal chamfer this thread makes until the returned scope is dropped closes a corner
+/// where every edge meeting it is chamfered as `corner` says (#14244): the chamfer faces meeting
+/// in a point ([`ChamferCorner::Mitre`], also with none held, as chamfers were built before the
+/// choice) or the corner cut off flat ([`ChamferCorner::Facet`]).
+#[must_use = "the corner type holds only while the scope is kept"]
+pub fn chamfer_corner_scope(corner: ChamferCorner) -> ChamferCornerScope {
+    #[cfg(feature = "solidcore")]
+    {
+        solidcraft_kernel_solidcore::chamfer_corner_scope(corner)
+    }
+    #[cfg(not(feature = "solidcore"))]
+    {
+        let _ = corner;
+        ChamferCornerScope
     }
 }
 
