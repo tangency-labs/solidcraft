@@ -532,7 +532,8 @@ pub(crate) fn grazing_cut_face(
         return None;
     }
     let names = test_names(detail)?;
-    if !matches!(names.as_slice(), [name] if matches_named_test(name, &["SmBSplineCurve::Test #13 Bad CurveCusp"])) {
+    // The edge's trims on its two faces draw the same tip, so the check may refuse both.
+    if names.is_empty() || !names.iter().all(|name| matches_named_test(name, &["SmBSplineCurve::Test #13 Bad CurveCusp"])) {
         return None;
     }
     let history = body.history()?;
