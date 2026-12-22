@@ -4762,6 +4762,10 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved flanges predating a return turned outward keeping the rule's gap off the wall
         // beside (#31196) rebuild once, so a design that comes out differently says so.
         "sheet-return-gap-31196".hash(&mut h);
+        // Saved edge flanges predating unsupported slanted overhangs past a bend end being trimmed
+        // without slicing a loose piece off a mitred corner (#34871) rebuild once, so a design
+        // that comes out differently says so.
+        "sheet-mitred-flange-overhang-34871".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::TabSlot { .. } | FeatureKind::FrameEndPlate { mating: Some(_), .. }) {
         // Saved tabs and slots, and end plates with a Mating Surface, predating a face that stands
