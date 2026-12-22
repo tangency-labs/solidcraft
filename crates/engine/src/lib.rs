@@ -6862,6 +6862,17 @@ impl Session {
         Session { drawing_scenes: self.drawing_scenes.shown_copy(self.open_drawing), ..self.scratch() }
     }
 
+    /// Keeps the views a [`Session::scratch_as_shown`] copy drew while it read the drawing open beside
+    /// the window, so what didn't change isn't drawn again. Nothing once this session has moved on.
+    pub fn take_drawing_read(&mut self, read: Session) {
+        drawing_scene::take_read(self, read);
+    }
+
+    /// Whether the drawing open is deferred and the model has moved on from its last update.
+    pub fn drawing_is_held(&self) -> bool {
+        self.drawing("drawing.check").is_ok_and(|d| drawing_scene::held(self, d))
+    }
+
     /// [`Session::scratch`] to draw a picture of the view from, with what the view shows that a
     /// scratch copy leaves out: the poses and the joint drag a preview shows, the surface analysis
     /// and its curves (with the Thickness measurements already kept, which the window's thread
