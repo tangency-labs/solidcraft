@@ -1624,11 +1624,32 @@ fn moved_within(body: &Body, record: &brep::Brep, picks: &[Pick], distance: f64,
         [p] => Some(*p),
         _ => None,
     };
-    let sheet = match way {
-        Moving::Back => sheet.shrink_sheet(&points, reach, distance),
-        Moving::IntoHole => sheet.extend_hole(&points, reach, distance),
-    }
-    .map_err(|e| moved_error(e, one, distance, way, holes))?;
+    let trim = |points: &[[f64; 3]]| match way {
+        Moving::Back => sheet.shrink_sheet(points, reach, distance),
+        Moving::IntoHole => sheet.extend_hole(points, reach, distance),
+    };
+    let sheet = match trim(&points) {
+        Ok(out) => out,
+        Err(e) => {
+            // Which of several edges is not supported: the first that is refused so alone, of those
+            // next to no other edge picked (edges that follow one another move together, and one
+            // refused alone may build with the next). Work stopped while asking is a stop, not that
+            // refusal.
+            let at = match &e {
+                solidcraft_smlib::Error::Unported(_) if one.is_none() => {
+                    let alone: Vec<Vec3> =
+                        edges.iter().zip(&middles).filter(|(e, _)| !next_to_another(record, **e, &edges)).map(|(_, m)| *m).collect();
+                    first_refused(&alone, |p| match trim(&[[p.x, p.y, p.z]]) {
+                        Err(solidcraft_smlib::Error::Unported(_)) => Ok(true),
+                        Err(e) if crate::smlib_stopped(&e) => Err(failed("extend", e)),
+                        _ => Ok(false),
+                    })?
+                }
+                _ => one,
+            };
+            return Err(moved_error(e, at, distance, way, holes));
+        }
+    };
     let (out, order) = body_from_smlib_ordered(&sheet)?;
     let history = match (ob, order) {
         (Some(ob), Some(or)) => sheet.history().map_err(|e| failed("history", e))?.history(&[ob], &or).ok().map(|mut h| {
@@ -3161,6 +3182,25 @@ fn keeps_far_edge(body: &Body, long: &Body, faces: &BTreeSet<usize>, cut: &Body,
     Ok(false)
 }
 
+/// Whether the edge `e` follows, or is followed by, another of `edges` round a loop of its face.
+fn next_to_another(r: &brep::Brep, e: usize, edges: &[usize]) -> bool {
+    r.faces.iter().flat_map(|f| &f.loops).any(|l| {
+        let brep::Loop::Edges { edges: round } = l else { return false };
+        let picked = |u: &brep::OrientedEdge| u.edge as usize != e && edges.contains(&(u.edge as usize));
+        round.iter().zip(round.iter().cycle().skip(1)).any(|(a, b)| (a.edge as usize == e && picked(b)) || (b.edge as usize == e && picked(a)))
+    })
+}
+
+/// The first of `points` that `refused` answers yes for; its error ends the search.
+fn first_refused(points: &[Vec3], refused: impl Fn(Vec3) -> Result<bool>) -> Result<Option<Vec3>> {
+    for p in points {
+        if refused(*p)? {
+            return Ok(Some(*p));
+        }
+    }
+    Ok(None)
+}
+
 fn failed(what: &str, e: impl crate::Cause) -> KernelError {
     crate::smlib_error(format!("SMLib extend: {what}"), e)
 }
@@ -3926,6 +3966,17 @@ mod tests {
         let bb = measure(&out).unwrap().bbox;
         assert!((bb.min.x + 5.0 / run).abs() < 1e-6 && (bb.min.z + 0.375 * 5.0 / run).abs() < 1e-6, "flat: {bb:?}");
         assert!(rel(area(&out), area(&cut) + 50.0) < 1e-4, "{} vs {} + 50", area(&out), area(&cut)); // (measured on meshes)
+    }
+
+    /// Asking which of several edges is refused: the first that is; none where none is alone; and
+    /// work stopped while asking ends the search as a stop, not as the refusal.
+    #[test]
+    fn the_search_for_the_refused_edge_stops_when_the_work_does() {
+        let points = [1.0, 2.0, 3.0].map(|x| Vec3::new(x, 0.0, 0.0));
+        assert_eq!(first_refused(&points, |p| Ok(p.x > 1.5)).unwrap(), Some(points[1]));
+        assert_eq!(first_refused(&points, |_| Ok(false)).unwrap(), None);
+        let e = first_refused(&points, |p| if p.x < 1.5 { Ok(false) } else { Err(KernelError::Stopped("extend".into())) }).unwrap_err();
+        assert!(matches!(e, KernelError::Stopped(_)), "{e:?}");
     }
 
     /// The floor of #30988, 0…20 × 0…20 in z = 0.

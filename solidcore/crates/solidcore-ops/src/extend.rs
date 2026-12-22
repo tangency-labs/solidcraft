@@ -481,7 +481,8 @@ pub fn extend_sheet_measured(
 ///   record's list; the kernel's refusal of an edge given twice as its calls are worded;
 /// - [`Error::Unsupported`] (with what): a sheet of no face or of several faces, and the
 ///   kernel's refusals of the face ([`shrink_trim`]: a seam, an edge curve it cannot offset, a
-///   picked edge with a corner within it, an edge that runs on smoothly into one not picked);
+///   picked edge with a corner within it, an edge that runs on smoothly into one not picked that
+///   the moved one never meets);
 /// - [`Error::TooFar`], with the kernel's reason and the longest distance that builds where one
 ///   does: a moved edge reaching the face's far side (it passes a neighbour's far end, the
 ///   neighbours meet before it, or it crosses the face's other edges, a hole's included), or a
@@ -502,6 +503,16 @@ pub fn shrink_sheet(sheet: &Body, order: &Order, edges: &[usize], distance: f64)
 /// closed is its offset folding; and [`Error::Argument`] for an edge of the face's outline
 /// ([`extend_sheet`] grows the face past it).
 pub fn extend_hole(sheet: &Body, order: &Order, edges: &[usize], distance: f64) -> Result<Body> {
+    // the first loop is the outline (the kernel would refuse its edge too, as a call gone wrong)
+    if order.faces.len() == 1 {
+        let loops = sheet.face_loops(order, 0)?;
+        if loops
+            .first()
+            .is_some_and(|outline| edges.iter().any(|e| outline.contains(e)))
+        {
+            return Err(Error::Argument);
+        }
+    }
     moved_within(
         "extend_hole",
         sheet,

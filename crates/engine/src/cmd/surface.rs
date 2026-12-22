@@ -6557,6 +6557,25 @@ mod tests {
         s
     }
 
+    /// `extend-negative-0.69.2.sc` was saved by the 0.69.2 release CLI: a 20 x 20 sheet whose side
+    /// x = 20 is extended by `d`, set to -2 mm afterwards, which 0.69.2 refused ("the extension
+    /// distance must be positive"), leaving 400 mm². This build pulls the side back: 18 x 20 = 360.
+    /// Opened, the sheet is kept as saved, said to have come out differently, and Undo shows it
+    /// rebuilt; `d` = 2 mm then gives the 440 it always did.
+    #[test]
+    fn an_extension_by_a_negative_parameter_saved_by_0_69_2_says_it_came_out_differently() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/extend-negative-0.69.2.sc");
+        let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut opened, "doc.open", json!({"path": path}));
+        let said = opened.settle_recheck(true).join(" ");
+        assert!(said.contains("Sheet came out differently"), "{said}");
+        assert!((area(&opened, "Sheet") - 400.0).abs() < 1e-6, "kept as saved: {}", area(&opened, "Sheet"));
+        run(&mut opened, "edit.undo", json!({}));
+        assert!((area(&opened, "Sheet") - 360.0).abs() < 1e-6, "rebuilt: {}", area(&opened, "Sheet"));
+        run(&mut opened, "parameters.change", json!({"name": "d", "expression": "2 mm"}));
+        assert!((area(&opened, "Sheet") - 440.0).abs() < 1e-6, "{}", area(&opened, "Sheet"));
+    }
+
     /// `extend-lofted-edge-curvature-0.67.0.sc` was saved by the SolidCraft 0.67.0 release CLI
     /// from [`fit_point_loft`] with its last section's edge (y = 120, picked at (30, 120, 10))
     /// extended 12 mm in Curvature mode. 0.67.0 extended it at its middle only: the far edge lies
@@ -7364,6 +7383,32 @@ mod tests {
         assert!((area(&s, "Sheet") - (800.0 - 25.0 * pi)).abs() < 1e-6, "kept as saved: {}", area(&s, "Sheet"));
         run(&mut s, "edit.undo", json!({}));
         assert!((area(&s, "Sheet") - (800.0 - 9.0 * pi)).abs() < 1e-6, "rebuilt here: {}", area(&s, "Sheet"));
+    }
+
+    /// An L sheet, the 20 x 20 square less its corner past (10, 10), 300 mm². Its edge y = 10 ends
+    /// at the inner corner, whose other side is lengthened to meet the moved edge: pulled back 2,
+    /// 300 - 2 x 10 = 280, and with the side x = 20, the two meeting at (18, 8), 18 x 8 below it and
+    /// 10 x 12 above: 264. By 10 or more it reaches the sheet's far side, y = 0 (the column beside it
+    /// goes on past it): refused, naming the longest.
+    #[test]
+    fn extend_by_a_negative_distance_lengthens_the_side_at_an_inner_corner() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "L"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 10], [10, 10], [10, 20], [0, 20]], "closed": true}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.patch", json!({"sketch": "L", "body_name": "Sheet"}));
+        assert!((area(&s, "Sheet") - 300.0).abs() < 1e-9, "{}", area(&s, "Sheet"));
+        for (edges, want) in [(json!([[15, 10, 0]]), 280.0), (json!([[20, 5, 0], [15, 10, 0]]), 264.0)] {
+            run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": edges, "distance": -2}));
+            assert!((area(&s, "Sheet") - want).abs() < 1e-9, "{edges}: {}", area(&s, "Sheet"));
+            run(&mut s, "edit.undo", json!({}));
+        }
+        let before = s.doc.features.len();
+        for d in [-10, -25] {
+            let e = s.execute("surface.extend", &json!({"body": "Sheet", "edges": [[15, 10, 0]], "distance": d})).unwrap_err().to_string();
+            assert!(e.contains("it would reach the far side of the face") && e.contains("it builds at a distance of -9.9999"), "{d}: {e}");
+        }
+        assert_eq!(s.doc.features.len(), before);
     }
 
     /// #32273's quarter cylinder "Sheet" (R 10, 10 high, the arc from (10, 0) to (0, 10) extruded up z);

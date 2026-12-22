@@ -132,7 +132,8 @@ impl Brep {
     /// face and its edges carrying the tags of those they are. A point near no edge is
     /// [`crate::Error::NoMatch`]; a distance that reaches the face's far side, or a curved edge
     /// whose offset folds, is [`crate::Error::ExtendTooFar`] with the longest that builds; a sheet
-    /// of several faces is [`crate::Error::Unported`].
+    /// of several faces, and an edge that runs on smoothly into one not picked that never meets the
+    /// moved edge, are [`crate::Error::Unported`].
     pub fn shrink_sheet(&self, points: &[[f64; 3]], tolerance: f64, distance: f64) -> Result<Brep> {
         let r = core::trim::shrink_sheet(self.core(), points, tolerance, distance).map(Brep::made_core);
         trace::made("shrink_sheet", &[self], &r, || {
