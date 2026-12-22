@@ -167,7 +167,7 @@ pub fn chains_among(
     tangency: f64,
 ) -> Result<Vec<usize>> {
     let mut dsu = ChainDsu::new(edges.len());
-    let mut ends: Vec<[Option<VertexId>; 2]> = Vec::with_capacity(edges.len());
+    let mut ends: Vec<[Option<VertexId>; 2]> = Vec::new();
     let mut vertex_counts: HashMap<VertexId, usize> = HashMap::new();
     let mut edge_index: HashMap<EdgeId, usize> = HashMap::with_capacity(edges.len());
     for (i, &e) in edges.iter().enumerate() {
