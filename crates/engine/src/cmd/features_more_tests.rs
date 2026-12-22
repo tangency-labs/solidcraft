@@ -9080,13 +9080,13 @@ fn a_connector_is_offered_on_3d_sections_of_a_spline_and_lines() {
                 run(&mut s, "sketch.create", json!({"name": name, "plane": {"origin": [0, y, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}}));
             }
             let mut draw = |curve: &str, points: &[[i32; 2]]| {
-                let (id, p) =
-                    if space { (format!("sketch.{curve}3d"), raised(points, y)) } else { (format!("sketch.{curve}"), json!({"points": points})) };
+                let id = if space { format!("sketch.{curve}3d") } else { format!("sketch.{curve}") };
+                let p = if space { raised(points, y) } else { json!({"points": points}) };
                 curves.extend(made(run(&mut s, &id, p)));
             };
             if y == 0 {
                 draw("line", &line);
-                draw("spline", &spline);
+                draw(if space { "spline" } else { "spline.fit_point" }, &spline);
             } else {
                 draw("line", &polyline);
             }
@@ -9107,8 +9107,9 @@ fn a_connector_is_offered_on_3d_sections_of_a_spline_and_lines() {
                 let at = json!({"section": section, "curve": pair[section]["curves"][curve], "fraction": fraction});
                 let h = run(&mut s, "surface.loft.handles", json!({"params": params, "at": at}));
                 assert_eq!(h["problems"], json!([]), "{h}");
-                offered.push(points(&h["proposed"]));
-                let new: Vec<Value> = h["proposed"].as_array().unwrap().iter().map(|p| json!({"curve": p["curve"], "at": p["fraction"]})).collect();
+                offered.push(points(&h["proposed"]["points"]));
+                let new: Vec<Value> =
+                    h["proposed"]["points"].as_array().unwrap().iter().map(|p| json!({"curve": p["curve"], "at": p["fraction"]})).collect();
                 params["connectors"].as_array_mut().unwrap().push(json!(new));
                 run(&mut s, "surface.loft", params);
             }
