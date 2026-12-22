@@ -1177,6 +1177,12 @@ fn a_sheet_recognition_saved_by_0_69_0_rebuilds_with_missing_material_warning() 
     // An unrelated edit keeps the compatibility marker; changing the recognition opts in.
     run(&mut rebuilt, "timeline.edit", json!({"feature": id, "set": {}}));
     assert!(!rebuilt.doc.feature(id).unwrap().require_sheet_faces);
+    // So does sending its own definition back, as its window does on OK with nothing changed.
+    let FeatureKind::SheetRecognize { body, .. } = &rebuilt.doc.feature(id).unwrap().kind else { unreachable!() };
+    let own = json!({"feature": id, "command": "sheet.recognize", "params": {"body": body.0.clone(), "rule": "T1"}});
+    run(&mut rebuilt, "timeline.redefine", own);
+    assert!(!rebuilt.doc.feature(id).unwrap().require_sheet_faces);
+    assert!((volume(&mut rebuilt) - expected).abs() < 1e-5);
     run(&mut rebuilt, "sheet.manage_rules", json!({"name": "Other", "thickness": "1 mm", "bend_radius": "1 mm"}));
     for (command, params) in [
         ("timeline.edit", json!({"feature": id, "set": {"rule": "Other"}})),
