@@ -8049,7 +8049,8 @@ pub fn rolled_off_other_face(
 /// section is carried along the edge's line as a prism as long as the body each way. On a
 /// convex edge, of the body's material within the prism, the pieces that hold the plan's point
 /// inside the blend are cut away, any other piece the prism meets further
-/// along its line kept ([`cut_running_out`]); on a concave edge the like pieces of the air
+/// along its line kept ([`cut_running_out`]), and an edge whose band went with an earlier
+/// edge's piece of the same prism is done; on a concave edge the like pieces of the air
 /// within it are added, as far as one of the edge's faces, moved out, stands behind them
 /// ([`fill_running_out`]). `which` names the plan: after the kernel refused, or before the
 /// executives where an edge ends on a narrow flat face turning into a curved one, or where a
@@ -8129,8 +8130,22 @@ fn blend_running_out(
     } else {
         None
     };
+    // of several convex edges, whether each one's band is in the part as it was: two on one
+    // line carry one prism, and where their bands meet behind what parts the edges, the piece
+    // the first cuts away is the second's too
+    let mut in_part = vec![false; plans.len()];
+    if plans.len() > 1 {
+        for (held, p) in in_part.iter_mut().zip(&plans) {
+            let at = [p.inside.x, p.inside.y, p.inside.z];
+            *held = !p.concave && snapshot.classify_point(at)? == crate::PointClass::Inside;
+        }
+    }
     let mut out = snapshot;
-    for p in &plans {
+    for (p, in_part) in plans.iter().zip(in_part) {
+        let at = [p.inside.x, p.inside.y, p.inside.z];
+        if in_part && !p.cut_together && out.classify_point(at)? == crate::PointClass::Outside {
+            continue;
+        }
         let prism = Prism::of(p);
         if let Some(before) = before.as_ref().filter(|_| p.cut_together) {
             let Some(cut) = cut_pieces_of(&out, before, &prism, p)? else {

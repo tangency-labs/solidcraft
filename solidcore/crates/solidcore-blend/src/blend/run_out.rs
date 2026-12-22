@@ -17,8 +17,8 @@
 //! their sections' reaches of each other get no plan: their prisms would cut into each other's
 //! band, which the blend executives settle and the prisms do not. Two edges on one line between
 //! faces in the same two planes, at one size, carry one prism and are planned
-//! (tangency-labs/solidcraft#12316); where their pieces of it meet, the application finds the
-//! second's band already cut and refuses.
+//! (tangency-labs/solidcraft#12316); where their pieces of it meet (behind a round notch
+//! shallower than the blend is wide), the first convex edge's cut takes the second's band too.
 //!
 //! [`plan_past_swallowed_edges`] plans a convex chain whose mitred bands swallow a short edge of
 //! it, the prisms cut together from the part as it was ([`RunOut::cut_together`]): the mitre of
