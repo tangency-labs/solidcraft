@@ -374,7 +374,7 @@ impl Caches {
 }
 
 /// How many counters [`WorkCounters`] holds.
-const COUNTERS: usize = 92;
+const COUNTERS: usize = 93;
 
 /// Counts taken from a kernel's [`WorkCounters`] ([`WorkCounters::take_counted`]): each
 /// counter that was not zero, by its place in the struct, with its count. Kept per answer
@@ -416,6 +416,7 @@ pub struct WorkCounters {
     containment_edge_drops: Cell<u64>,
     loop_walks: Cell<u64>,
     loop_walk_edge_uses: Cell<u64>,
+    measure_copies: Cell<u64>,
     target_record_seedings: Cell<u64>,
     classification_snapshots: Cell<u64>,
     orient_boxes: Cell<u64>,
@@ -667,6 +668,13 @@ impl WorkCounters {
     #[must_use]
     pub fn loop_walk_edge_uses(&self) -> u64 {
         self.loop_walk_edge_uses.get()
+    }
+
+    /// Copies of whole B-reps made to measure their faces on
+    /// (`query::api_queries::FaceMeasure`). Not the fork's.
+    #[must_use]
+    pub fn measure_copies(&self) -> u64 {
+        self.measure_copies.get()
     }
 
     /// Seedings of a fillet session's notification records over every entity of its target
@@ -1273,6 +1281,7 @@ impl WorkCounters {
         self.containment_edge_drops.set(0);
         self.loop_walks.set(0);
         self.loop_walk_edge_uses.set(0);
+        self.measure_copies.set(0);
         self.target_record_seedings.set(0);
         self.classification_snapshots.set(0);
         self.orient_boxes.set(0);
@@ -1758,6 +1767,7 @@ impl WorkCounters {
             containment_edge_drops,
             loop_walks,
             loop_walk_edge_uses,
+            measure_copies,
             target_record_seedings,
             classification_snapshots,
             orient_boxes,
@@ -1852,6 +1862,7 @@ impl WorkCounters {
             containment_edge_drops,
             loop_walks,
             loop_walk_edge_uses,
+            measure_copies,
             target_record_seedings,
             classification_snapshots,
             orient_boxes,
@@ -1977,6 +1988,12 @@ impl WorkCounters {
     pub(crate) fn add_loop_walk_edge_use(&self) {
         self.loop_walk_edge_uses
             .set(self.loop_walk_edge_uses.get().saturating_add(1));
+    }
+
+    /// Counts one copy of a B-rep to measure faces on.
+    pub(crate) fn add_measure_copy(&self) {
+        self.measure_copies
+            .set(self.measure_copies.get().saturating_add(1));
     }
 
     /// Counts one seeding of a fillet session's records over its whole target.

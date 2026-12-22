@@ -103,7 +103,7 @@ pub use ray::RayPreparation;
 pub(crate) use ray::RaySurfaceContext;
 pub use ray::{
     BrepFaceServices, CurveFaceObject, CurveFaceServices, FaceCaches, KeptFaceCaches,
-    LiveBrepObjects, SideObject, SidedFaceServices,
+    LiveBrepObjects, SideObject, SidedBrepObjects, SidedFaceServices,
 };
 
 use core::cell::OnceCell;

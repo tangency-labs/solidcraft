@@ -47,7 +47,7 @@ use crate::topology::brep_cache::{BrepCache, BrepObjects, CacheObject};
 use crate::topology::{Brep, BrepEdit, FaceId};
 
 const OP: &str = "query::brep::ray::live";
-fn borrow_conflict(_: impl core::fmt::Debug) -> SolidError {
+pub(super) fn borrow_conflict(_: impl core::fmt::Debug) -> SolidError {
     SolidError::invalid_input(OP, "recursive topology borrow during ray solve")
 }
 
@@ -299,7 +299,7 @@ impl<'a, 'i> LiveBrepObjects<'a, 'i> {
 
     /// [`LiveBrepObjects::new`] with the face caches earlier solves of the same
     /// unchanged B-rep made ([`BrepFaceServices::with_caches`]).
-    fn with_face_caches(
+    pub(crate) fn with_face_caches(
         brep: BrepEdit<'a>,
         identity: &'a BrepIdentity<'i>,
         cache: Option<&'a BrepCache>,
@@ -331,7 +331,7 @@ impl<'a, 'i> LiveBrepObjects<'a, 'i> {
     }
 
     /// The face caches made so far, for [`LiveBrepObjects::with_face_caches`].
-    fn into_face_caches(self) -> FaceCaches {
+    pub(crate) fn into_face_caches(self) -> FaceCaches {
         self.faces.into_caches()
     }
 }
@@ -339,7 +339,7 @@ impl<'a, 'i> LiveBrepObjects<'a, 'i> {
 /// Live topology objects for the topology solver over one mutable B-rep (see
 /// [`LiveBrepObjects::new`]).
 pub struct LiveBrepObjects<'a, 'i> {
-    faces: BrepFaceServices<'a>,
+    pub(super) faces: BrepFaceServices<'a>,
     identity: &'a BrepIdentity<'i>,
     cache: Option<&'a BrepCache>,
     /// The evaluation copy of each edge curve, made on first read, by arena slot: `None`
@@ -582,7 +582,7 @@ impl TopologyObjects<CacheObject> for LiveBrepObjects<'_, '_> {
     }
 }
 
-struct LiveSurfaceContext<'a, 'b, 'i>(&'a LiveBrepObjects<'b, 'i>);
+pub(super) struct LiveSurfaceContext<'a, 'b, 'i>(pub(super) &'a LiveBrepObjects<'b, 'i>);
 impl core::fmt::Debug for LiveSurfaceContext<'_, '_, '_> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("LiveSurfaceContext").finish_non_exhaustive()
@@ -826,7 +826,7 @@ impl<'a> BrepFaceServices<'a> {
 
     /// [`BrepFaceServices::cache`] with its handles mapped by `map`: one copy of the
     /// kept cache, made directly in the caller's handle space.
-    fn cache_mapped<P: Copy + PartialEq>(
+    pub(super) fn cache_mapped<P: Copy + PartialEq>(
         &self,
         k: &Kernel,
         face: FaceId,
@@ -911,7 +911,7 @@ impl<'a> BrepFaceServices<'a> {
     /// (`face_surface_cache`), until a solve's [`BrepFaceServices::cache_mapped`]
     /// builds it. The state is read from the kept cache in place, as a copy of it
     /// mapped by `map` would answer it ([`SurfaceCache::mapped_state`]).
-    fn cache_state_mapped<P: Copy + PartialEq>(
+    pub(super) fn cache_state_mapped<P: Copy + PartialEq>(
         &self,
         k: &Kernel,
         face: FaceId,

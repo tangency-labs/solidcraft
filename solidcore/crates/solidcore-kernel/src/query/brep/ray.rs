@@ -26,6 +26,8 @@ pub use live::{
     BrepFaceServices, CurveFaceObject, CurveFaceServices, FaceCaches, LiveBrepObjects, SideObject,
     SidedFaceServices,
 };
+mod sided;
+pub use sided::SidedBrepObjects;
 
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
