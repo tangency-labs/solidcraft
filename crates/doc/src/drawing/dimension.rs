@@ -813,6 +813,9 @@ fn check_point_along(point: &ModelPoint, direction: Option<LinearDirection>) -> 
             check_body(&point.body, point.origin_feature, &point.path)?;
             // A corner of one named edge is the end of it no other edge reaches, saved as such (#30320).
             let alone = point.end_of_first == Some(EdgeEnd::Alone);
+            require(point.extreme.is_some() || point.extreme_along.is_none(), || {
+                "only an outermost point has a direction it was picked along".into()
+            })?;
             // The middle of one named straight edge (#32542).
             let midpoint = point.end_of_first == Some(EdgeEnd::Midpoint);
             if point.extreme.is_some() {
@@ -821,6 +824,9 @@ fn check_point_along(point: &ModelPoint, direction: Option<LinearDirection>) -> 
                 })?;
                 require(direction.is_some_and(|d| !matches!(d, LinearDirection::Aligned)), || {
                     "an outermost point of a circle or an arc is on a dimension measured horizontally, vertically or along a direction".into()
+                })?;
+                require(point.extreme_along.is_none_or(|d| (Vec3::from(d).length() - 1.0).abs() <= 1e-6), || {
+                    "the direction an outermost point was picked along is a unit direction".into()
                 })?;
             } else if point.centre {
                 require(point.edges.len() == 1, || "a centre is of one named circle or arc".into())?;
@@ -1677,7 +1683,7 @@ impl Document {
         // A corner of one edge is the end of it no other edge reaches (#30320), saved as such.
         let alone = !centre && !midpoint && edges.len() == 1;
         let end_of_first = if midpoint { Some(EdgeEnd::Midpoint) } else { alone.then_some(EdgeEnd::Alone) };
-        let point = BodyPoint { body, origin_feature, edges, centre, end_of_first, extreme: None, path: path.to_vec() };
+        let point = BodyPoint { body, origin_feature, edges, centre, end_of_first, extreme: None, extreme_along: None, path: path.to_vec() };
         // A midpoint is found as it will be read: the middle of one whole straight edge.
         if midpoint && let Err(status) = Lookup::new(self, model).corner(&point) {
             let why = match status {
@@ -1746,6 +1752,7 @@ impl Document {
                 centre: false,
                 end_of_first: None,
                 extreme: Some(side),
+                extreme_along: Some([along.x, along.y, along.z]),
                 path: path.to_vec(),
             };
             let found = lookup.extreme(&point, side, Some(along));
@@ -3037,7 +3044,8 @@ impl<'a> Lookup<'a> {
 
     /// The outermost point `point` names (#28247): of the circle or arc its one named edge is (or
     /// the one circle its pieces lie on), the point that lies least far (`Low`) or farthest
-    /// (`High`) along the unit direction `along`, read from the exact curve. Unmeasurable where
+    /// (`High`) along the unit direction `along`, taken the way it was picked when the record saves
+    /// that (`extreme_along`, #36404), read from the exact curve. Unmeasurable where
     /// there is no direction (a dimension measured aligned), where the direction runs along the
     /// circle's axis (every point of it is as far), or where the edge doesn't reach that point.
     fn extreme(&mut self, point: &BodyPoint, side: Extreme, along: Option<Vec3>) -> std::result::Result<(Vec3, bool), Status> {
@@ -3064,11 +3072,28 @@ impl<'a> Lookup<'a> {
                 "edge `{name}`'s circle is square to the direction measured: every point of it is as far along it"
             )));
         }
-        let outermost = cad_geom::cylinder::circle_extreme(circle.center.into(), Vec3::from(circle.axis).into(), circle.radius, way.into())
-            .ok_or_else(|| {
-                Status::Unmeasurable(format!("edge `{name}`'s circle is square to the direction measured: every point of it is as far along it"))
-            })?;
-        let outermost = Vec3::from(outermost);
+        let centre = circle.center;
+        let farthest = |way: Vec3| {
+            cad_geom::cylinder::circle_extreme(circle.center.into(), Vec3::from(circle.axis).into(), circle.radius, way.into()).map(Vec3::from)
+        };
+        let square =
+            || Status::Unmeasurable(format!("edge `{name}`'s circle is square to the direction measured: every point of it is as far along it"));
+        let mut outermost = farthest(way).ok_or_else(square)?;
+        // The side is the one it was picked on, however its view is turned since (#36404): the
+        // points the two directions lead to are compared, not the directions, whose part along the
+        // axis says nothing about the side.
+        if let Some(picked) = point.extreme_along.map(Vec3::from) {
+            let picked = farthest(apply_vector(&back, if side == Extreme::High { picked } else { -picked }));
+            let same_way = picked.and_then(|p| solidcraft_kernel::direction_cosine((outermost - centre).into(), (p - centre).into())).unwrap_or(0.0);
+            if same_way.abs() <= 1e-6 {
+                return Err(Status::Unmeasurable(format!(
+                    "edge `{name}`'s outermost point was picked along a direction square to the one measured now: neither side of its circle is that point"
+                )));
+            }
+            if same_way < 0.0 {
+                outermost = farthest(-way).ok_or_else(square)?;
+            }
+        }
         let tol = surface_tolerance(b);
         let on = found.pieces.iter().any(|&(e, _)| solidcraft_kernel::edge_distance(&b.body, e, outermost).ok().flatten().is_some_and(|d| d <= tol));
         if !on {
