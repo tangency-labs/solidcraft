@@ -35,6 +35,11 @@ use super::{CacheEntry, EvalCache, FeatureResult, KeptSlot, ModelBody, ModelStat
 #[derive(Default)]
 pub(super) struct Saved {
     pub state: Arc<ModelState>,
+    /// The whole state the next cached one is charged beyond (#27041): the one charged last
+    /// before the feature, which may lie before `state` when the features between cached none.
+    /// Put back with `state`, so the bodies between are charged once the pass caches a state
+    /// again (#34422 review).
+    pub charged: Arc<ModelState>,
     pub reserved: std::collections::BTreeSet<String>,
     pub out_len: usize,
     pub reuse: bool,
@@ -648,6 +653,7 @@ mod tests {
     fn saved() -> Saved {
         Saved {
             state: Arc::new(ModelState::default()),
+            charged: Arc::new(ModelState::default()),
             reserved: Default::default(),
             out_len: 0,
             reuse: false,

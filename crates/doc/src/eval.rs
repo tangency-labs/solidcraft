@@ -12226,7 +12226,7 @@ impl Model {
                 let s = refused.saved;
                 start = refused.index;
                 state = s.state;
-                charged_base = state.clone();
+                charged_base = s.charged;
                 reserved = s.reserved;
                 out.truncate(s.out_len);
                 reuse = s.reuse;
@@ -12645,6 +12645,7 @@ impl Model {
                         Some((after, inputs)) => {
                             let saved = overlap::Saved {
                                 state: state.clone(),
+                                charged: charged_base.clone(),
                                 reserved: reserved.clone(),
                                 out_len: out.len(),
                                 reuse: reuse_in,
@@ -13002,6 +13003,7 @@ impl Model {
                     // it, takes the evaluation back to: the loop's state before this feature.
                     let saved = overlap::Saved {
                         state: state.clone(),
+                        charged: charged_base.clone(),
                         reserved: reserved.clone(),
                         out_len: out.len(),
                         reuse: reuse_in,
