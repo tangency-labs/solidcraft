@@ -2058,6 +2058,191 @@ fn a_round_wider_than_a_low_step_keeps_its_foot_or_rolls_past_it_onto_the_floor(
     }
 }
 
+/// #36291: a 0.4 x 0.4 pin on a step 0.2 high, 0.5 to 0.9 from the step's top edge, inside the
+/// strip a round of 1 rolled past the step's foot takes off, and a 0.5 x 2 block on a step 0.5
+/// high, 0.75 to 1.25 from the edge, inside the strip a chamfer of 2 keeping the foot takes off.
+/// Both were left hanging in the air, a second solid. What stands there keeps the material
+/// under it: the part stays one solid, less what the blend takes off a bare step but for the
+/// column under the footprint, the pin's in the middle of the step or flush with its end. At
+/// `u` past where it leaves the top (1 from the edge) the round has dropped
+/// `1 - sqrt(1 - u^2)`, less than the step's height under all of the pin (`u` from 0.1 to 0.5);
+/// at `x` from the edge the chamfer has dropped `h (1 - x / d)`. A pocket 0.1 deep beside the
+/// pin, as far from the edge, is cut through as before: of its 0.4 x 0.4 only what the round
+/// takes under the pocket's floor goes, the drop less 0.1 where that is over 0 (from
+/// `u = sqrt(0.19)`). A peg on the step's side wall alone loses all that holds it to the round
+/// and comes loose, two pieces: the pin beside it stays joined all the same. (The round's tool,
+/// which closes through the air past the side wall, takes a nick of the peg's foot too.) A pin
+/// 0.2 to 0.6 from the edge at its middle stands over the point the blend's piece is found by:
+/// `u` from 0.4 to 0.8, the drop the step's whole height from 0.6. A block 0.4 to 0.9 from the
+/// edge there, under the chamfer, keeps `2 int 0.5 (1 - x / 2) = 0.3375`.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+#[test]
+fn what_stands_on_a_low_step_within_a_wide_blend_stays_joined() {
+    all_fixes();
+    // the area under a circle of radius 1 from its top's height: the integral of the drop
+    let dropped = |u: f64| u - 0.5 * (u * (1.0 - u * u).sqrt() + u.asin());
+    let step = |h: f64| {
+        prism(
+            &[
+                (0.0, 0.0),
+                (20.0, 0.0),
+                (20.0, 10.0),
+                (10.0, 10.0),
+                (10.0, 10.0 + h),
+                (0.0, 10.0 + h),
+            ],
+            20.0,
+        )
+    };
+    let block = |x: (f64, f64), y: (f64, f64), z: (f64, f64)| {
+        let line = |a: (f64, f64), b: (f64, f64)| sweep::Curve::Line {
+            start: [a.0, a.1, z.0],
+            end: [b.0, b.1, z.0],
+        };
+        let ring = [(x.0, y.0), (x.1, y.0), (x.1, y.1), (x.0, y.1)];
+        let sides: Vec<_> = (0..4).map(|i| line(ring[i], ring[(i + 1) % 4])).collect();
+        sweep::extrude(
+            &sides,
+            [0.0, 0.0, 1.0],
+            z.1 - z.0,
+            0.0,
+            sweep::DraftCorner::default(),
+            true,
+        )
+        .unwrap()
+    };
+    let joined = |a: Body, b: Body, op| boolean::boolean(a, b, op).unwrap().unwrap();
+    let union = BooleanOp::Union;
+    let round = step_round_taken(1.0, 0.2, false) * 20.0;
+    let pin_column = 0.4 * (dropped(0.5) - dropped(0.1));
+    let u = 0.19_f64.sqrt();
+    let under_pocket = 0.4 * ((dropped(0.5) - dropped(u)) - 0.1 * (0.5 - u));
+    let pocket_strip = 0.4 * (dropped(0.5) - dropped(0.1));
+    let middle_column = 0.4 * (dropped(0.6) - dropped(0.4) + 0.2 * 0.2);
+    // out from the foot by 0.1 at 45 degrees, `out` across and up, then on to 0.2 at 45 degrees
+    // from the edge: how far past the side wall the round's tool runs, over the peg's height
+    let out = 0.1 * std::f64::consts::FRAC_1_SQRT_2;
+    let (low, high) = (0.05, 0.15);
+    let slope = out / (0.2 + out);
+    let peg_nick = 0.5 * (out * out - low * low)
+        + out * (high - out)
+        + 0.5 * slope * (high - out) * (high - out);
+    for (label, kind, h, size, overflow, stands, pocket, solids, want_taken) in [
+        (
+            "pin, round",
+            Blend::Round,
+            0.2,
+            1.0,
+            EdgeOverflow::RollPast,
+            ((9.1, 9.5), (5.0, 5.4)),
+            false,
+            1,
+            round - pin_column,
+        ),
+        (
+            "pin flush with the end, round",
+            Blend::Round,
+            0.2,
+            1.0,
+            EdgeOverflow::RollPast,
+            ((9.1, 9.5), (0.0, 0.4)),
+            false,
+            1,
+            round - pin_column,
+        ),
+        (
+            "pin and pocket, round",
+            Blend::Round,
+            0.2,
+            1.0,
+            EdgeOverflow::RollPast,
+            ((9.1, 9.5), (5.0, 5.4)),
+            true,
+            1,
+            round - pin_column - pocket_strip + under_pocket,
+        ),
+        (
+            "pin, and a peg nothing holds, round",
+            Blend::Round,
+            0.2,
+            1.0,
+            EdgeOverflow::RollPast,
+            ((9.1, 9.5), (5.0, 5.4)),
+            false,
+            2,
+            round - pin_column + peg_nick,
+        ),
+        (
+            "pin at the middle of the edge, round",
+            Blend::Round,
+            0.2,
+            1.0,
+            EdgeOverflow::RollPast,
+            ((9.4, 9.8), (9.8, 10.2)),
+            false,
+            1,
+            round - middle_column,
+        ),
+        (
+            "block at the middle of the edge, chamfer",
+            Blend::Chamfer,
+            0.5,
+            2.0,
+            EdgeOverflow::KeepEdges,
+            ((9.1, 9.6), (9.0, 11.0)),
+            false,
+            1,
+            20.0 * 0.5 * 2.0 * 0.5 - 0.3375,
+        ),
+        (
+            "block, chamfer",
+            Blend::Chamfer,
+            0.5,
+            2.0,
+            EdgeOverflow::KeepEdges,
+            ((8.75, 9.25), (5.0, 7.0)),
+            false,
+            1,
+            20.0 * 0.5 * 2.0 * 0.5 - 0.25,
+        ),
+    ] {
+        let top = 10.0 + h;
+        // (the section is in xy, extruded along z: what stands is along y from the step's top)
+        let mut b = joined(
+            step(h),
+            block(stands.0, (top - 0.05, top + 3.0), stands.1),
+            union,
+        );
+        if pocket {
+            b = joined(
+                b,
+                block((9.1, 9.5), (top - 0.1, top + 1.0), (12.0, 12.4)),
+                BooleanOp::Subtract,
+            );
+        }
+        if solids == 2 {
+            // on the step's side wall alone, clear of the floor and the top
+            b = joined(b, block((9.9, 10.5), (10.05, 10.15), (14.0, 15.0)), union);
+        }
+        let before = b.volume(1e-12).unwrap();
+        let e = edge_at(&b, [10.0, top, 10.0]);
+        let options = BlendOptions {
+            edge_overflow: overflow,
+            ..BlendOptions::default()
+        };
+        blend_with(&b, kind, &[e], &[size], &[], Corners::Filled, options)
+            .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: {report}");
+        assert_eq!(b.solid_count().unwrap(), solids, "{label}");
+        let taken = before - b.volume(1e-12).unwrap();
+        assert!(
+            (taken - want_taken).abs() < 1e-8 * before,
+            "{label}: took {taken}, not {want_taken}"
+        );
+    }
+}
+
 /// The section a round (or with `chamfer`, a chamfer) of size `r` on both edges of a 45 degree
 /// strip takes off, the strip cut `c` back along both sides of the corner of a top (y = 20) and
 /// a front (x = 0), the bands into the strip together wider than it.
@@ -2286,16 +2471,21 @@ fn a_corner_of_rounds_does_not_swallow_a_cut_its_ball_would_reach() {
     }
 }
 
-/// The part of tangency-labs/solidcraft#36506: a block 50 x 30 x 10 with a step 25 x 30 x 4 on it,
-/// its top edge at x = 25 chamfered 6 keeping the step's foot. A pin standing on the strip that
-/// takes off (x from 19 to 25) was cut from the part and left loose in the air. With a pin or a
-/// post there, on the step's top, on its side or on the floor of a pocket, or a bridge's foot,
-/// whole within the strip or running out of it at its end, the chamfer goes the way of one rolled past: the same body,
-/// or the same refusal and the body as it was. A hole in the strip, or a pin beside it, does not
-/// matter: the chamfer takes the triangle 6 x 4 / 2 along the step's 30, less the hole's share.
+/// The part of tangency-labs/solidcraft#36506 and #36778: a block 50 x 30 x 10 with a step
+/// 25 x 30 x 4 on it, its top edge at x = 25 blended 6. What stands on the strip that takes off
+/// was left loose in the air. It keeps the material under it. A chamfer keeping the step's foot is
+/// the plane z = 10 + (25 - x) 4 / 6, so at x = 21 it has dropped 4 / 3 on average under a pin of
+/// radius 1, and under a foot 2 x 2, a post's at the strip's end or a bridge's whose other foot
+/// is on the top (whole in one piece either way, the foot was cut short). A hole or a pin beside
+/// the strip changes nothing but the hole's share. A pin on the floor of a pocket in the strip
+/// cannot be held: the chamfer goes the way of one rolled past, the same answer and body. Under
+/// the pin a round has dropped `6 - sqrt(36 - u^2)`, `u` from where it leaves the top: 6 from the
+/// edge rolled past, `sqrt(36 - 4)` keeping the foot.
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
 #[test]
-fn a_chamfer_keeping_a_step_s_foot_never_cuts_loose_what_stands_on_it() {
+fn a_blend_wider_than_a_step_never_cuts_loose_what_stands_on_it() {
     use solidcore_ops::boolean::boolean;
+    use std::f64::consts::PI;
     all_fixes();
     let union = |a: Body, b: Body| boolean(a, b, BooleanOp::Union).unwrap().unwrap();
     let less = |a: Body, b: Body| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
@@ -2307,86 +2497,84 @@ fn a_chamfer_keeping_a_step_s_foot_never_cuts_loose_what_stands_on_it() {
         )
     };
     let pin = |x: f64, z: f64| make_cylinder([x, 10.0, z], 1.0, 18.0 - z).unwrap();
-    let pocket = || make_box([19.5, 8.0, 13.0], [4.0, 4.0, 3.0]).unwrap();
-    let chamfered = |b: &Body, edge_overflow: EdgeOverflow| {
+    let bar = |x: f64, y: f64, z: f64, l: f64| make_box([x, y, z], [l, 2.0, 18.0 - z]).unwrap();
+    let blended = |b: &Body, kind: Blend, edge_overflow: EdgeOverflow| {
         let b = b.copy().unwrap();
         let options = BlendOptions {
             edge_overflow,
             ..BlendOptions::default()
         };
         let e = edge_at(&b, [25.0, 15.0, 14.0]);
-        let r = blend_with(
-            &b,
-            Blend::Chamfer,
-            &[e],
-            &[6.0],
-            &[],
-            Corners::Filled,
-            options,
-        );
+        let r = blend_with(&b, kind, &[e], &[6.0], &[], Corners::Filled, options);
         (r.map(|_| ()).map_err(|e| format!("{e:?}")), b)
     };
-    for (what, b) in [
-        ("pin", union(step(), pin(21.0, 13.0))),
-        (
-            "post at the strip's end",
-            union(
-                step(),
-                make_box([20.0, 0.0, 13.0], [2.0, 2.0, 5.0]).unwrap(),
-            ),
+    let took = |what: &str, b: &Body, kind: Blend, overflow: EdgeOverflow| {
+        let (r, made) = blended(b, kind, overflow);
+        assert_eq!(r, Ok(()), "{what}");
+        assert!(made.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        assert_eq!(made.solid_count().unwrap(), 1, "{what}");
+        b.volume(1e-12).unwrap() - made.volume(1e-12).unwrap()
+    };
+    let bridge = union(
+        union(
+            union(step(), bar(20.0, 9.0, 13.0, 2.0)),
+            bar(10.0, 9.0, 13.0, 2.0),
         ),
-        (
-            "peg on the side",
-            union(
-                step(),
-                make_box([24.0, 9.0, 11.0], [4.0, 2.0, 1.0]).unwrap(),
-            ),
-        ),
-        ("bridge with one foot on the strip", {
-            let bar = |x: f64, z: f64, l: f64| make_box([x, 9.0, z], [l, 2.0, 18.0 - z]).unwrap();
-            let feet = union(union(step(), bar(20.0, 13.0, 2.0)), bar(10.0, 13.0, 2.0));
-            union(feet, bar(10.0, 17.0, 12.0))
-        }),
-        (
-            "pin in a pocket",
-            union(less(step(), pocket()), pin(21.5, 12.5)),
-        ),
-    ] {
-        let (past, past_body) = chamfered(&b, EdgeOverflow::RollPast);
-        let (kept, kept_body) = chamfered(&b, EdgeOverflow::KeepEdges);
-        assert_eq!(kept, past, "{what}");
-        assert!(
-            kept_body.to_record().unwrap().0 == past_body.to_record().unwrap().0,
-            "{what}: not the body rolled past gives"
-        );
-        if what == "pin" {
-            assert!(kept.is_err(), "{what}: main refuses it");
-            let (was, is) = (b.volume(1e-12).unwrap(), kept_body.volume(1e-12).unwrap());
-            assert!((is - was).abs() < 1e-9 * was, "{what}: the body changed");
-        }
-    }
-    // the hole of radius 1 at x = 21, 3 deep (z from 11): the chamfer's plane there is at
-    // z = 10 + (25 - x) 4 / 6, 12.6667 on the hole's axis and above its floor all across it, so
-    // pi (14 - 12.6667) of the triangle was air already
+        bar(10.0, 9.0, 17.0, 12.0),
+    );
     let hole = make_cylinder([21.0, 10.0, 11.0], 1.0, 5.0).unwrap();
     let full = 0.5 * 6.0 * 4.0 * 30.0;
     for (what, b, want) in [
         ("plain", step(), full),
+        ("pin", union(step(), pin(21.0, 13.0)), full - PI * 4.0 / 3.0),
         (
-            "hole",
-            less(step(), hole),
-            full - std::f64::consts::PI * 4.0 / 3.0,
+            "post at the strip's end",
+            union(step(), bar(20.0, 0.0, 13.0, 2.0)),
+            full - 4.0 * 4.0 / 3.0,
         ),
+        ("bridge", bridge, full - 4.0 * 4.0 / 3.0),
+        ("hole", less(step(), hole), full - PI * 4.0 / 3.0),
         ("pin beside", union(step(), pin(17.5, 13.0)), full),
     ] {
-        let before = b.volume(1e-12).unwrap();
-        let (r, made) = chamfered(&b, EdgeOverflow::KeepEdges);
-        assert_eq!(r, Ok(()), "{what}");
-        assert!(made.check(CheckLevel::All).unwrap().is_valid(), "{what}");
-        let took = before - made.volume(1e-12).unwrap();
-        assert!((took - want).abs() < 1e-6, "{what}: {took} vs {want}");
-        let regions = made.to_record().unwrap().0.material_regions().len();
-        assert_eq!(regions, 1, "{what}");
+        let got = took(what, &b, Blend::Chamfer, EdgeOverflow::KeepEdges);
+        assert!((got - want).abs() < 1e-6, "{what}: {got} vs {want}");
+    }
+    let pocket = make_box([19.5, 8.0, 13.0], [4.0, 4.0, 3.0]).unwrap();
+    let in_pocket = union(less(step(), pocket), pin(21.5, 12.5));
+    let (past, past_body) = blended(&in_pocket, Blend::Chamfer, EdgeOverflow::RollPast);
+    let (kept, kept_body) = blended(&in_pocket, Blend::Chamfer, EdgeOverflow::KeepEdges);
+    assert_eq!(kept, past, "pin in a pocket");
+    assert!(
+        kept_body.to_record().unwrap().0 == past_body.to_record().unwrap().0,
+        "pin in a pocket: not the body rolled past gives"
+    );
+    for (overflow, reach) in [
+        (EdgeOverflow::RollPast, 6.0),
+        (EdgeOverflow::KeepEdges, 32.0_f64.sqrt()),
+    ] {
+        // over the pin's disc, x = 21 + sin(a): chords 2 cos(a) long, by the midpoint rule
+        // (exact to rounding here: the integrand is smooth and periodic)
+        let n = 400_u32;
+        let h = PI / f64::from(n);
+        let column: f64 = (0..n)
+            .map(|i| {
+                let a = -0.5 * PI + (f64::from(i) + 0.5) * h;
+                let u = 21.0 + a.sin() - (25.0 - reach);
+                2.0 * a.cos() * a.cos() * (6.0 - (36.0 - u * u).sqrt()) * h
+            })
+            .sum();
+        let what = format!("round, {overflow:?}");
+        let bare = took(&what, &step(), Blend::Round, overflow);
+        let stood = took(
+            &what,
+            &union(step(), pin(21.0, 13.0)),
+            Blend::Round,
+            overflow,
+        );
+        assert!(
+            (bare - stood - column).abs() < 1e-6,
+            "{what}: {bare} less {stood}, not {column}"
+        );
     }
 }
 

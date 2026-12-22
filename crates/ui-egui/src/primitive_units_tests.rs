@@ -1475,6 +1475,25 @@ fn a_point_selected_in_the_open_sketch_still_places_the_sphere_when_the_sketch_e
 }
 
 #[test]
+fn a_point_kept_from_a_finished_sketch_is_not_taken_for_the_open_sketchs() {
+    // Finish Sketch leaves the picked point named with its sketch. Started from the next sketch,
+    // which has a point of the same id, the sphere goes to the picked point.
+    use solidcraft_engine::Sel;
+    let mut h = design("mm");
+    let marks = h.app.run("sketch.create", json!({"plane": "XY", "offset": 20, "name": "Marks"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.point", json!({"point": [12, 7], "id": "m"})).unwrap();
+    h.app.session.selection = vec![Sel::SketchPoint { id: "m".into() }];
+    h.app.run("sketch.finish", json!({})).unwrap();
+    assert_eq!(h.app.session.selection, [Sel::SketchPoint { id: format!("{marks}:m") }]);
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Other"})).unwrap();
+    h.app.run("sketch.point", json!({"point": [40, 40], "id": "m"})).unwrap();
+    h.app.session.selection = vec![Sel::SketchPoint { id: format!("{marks}:m") }];
+    h.app.start("solid.sphere");
+    h.frames(3);
+    assert_eq!(sent(&h)["center"], json!([12.0, 7.0, 20.0]));
+}
+
+#[test]
 fn a_point_selected_in_a_reopened_sketch_places_box_sphere_torus_and_wedge() {
     // Reopening an earlier sketch sets a restore marker, so finishing it clears the selection;
     // the selected sketch point is kept to place the started primitive.

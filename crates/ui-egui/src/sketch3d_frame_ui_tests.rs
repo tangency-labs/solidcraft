@@ -716,8 +716,8 @@ fn create3d_in_the_sketch_panel_menu_opens_a_3d_sketch_with_3d_line_and_no_plane
     assert!(h.app.tool.as_ref().is_some_and(|t| t.cmd == "sketch.line3d"), "and 3D Line running: {:?}", h.app.status);
     assert_eq!(h.app.session.undo.len(), undo + 1, "as one undo step");
     assert_eq!(h.app.settled_cam(), before, "the view does not turn: there is no plane to face");
-    let hint = tr!(h.app, "sketch.hint.create3d").to_owned();
-    assert_eq!(h.app.status.as_ref().map(|status| status.0.as_str()), Some(hint.as_str()), "the hint says how to leave the plane");
+    let hint = tr!(h.app, "sketch.hint.line3d_plane", plane = "XY").to_string();
+    assert_eq!(h.app.status.as_ref().map(|status| status.0.as_str()), Some(hint.as_str()), "the hint names the plane and the key that changes it");
     // The box's top-face vertices are off the plane the sketch rests on: the line keeps them.
     for p in OFF_PLANE {
         h.step(&json!({"click": {"world": p}})).unwrap();
@@ -1263,6 +1263,44 @@ fn the_3d_line_tool_on_a_tilted_sketch_plane_draws_on_it_until_tab() {
     h.step(&json!({"key": "Tab"})).unwrap();
     assert_eq!(plane_name(&h), Some("XY"));
     assert_eq!(status(&h), Some(tr!(h.app, "sketch.hint.line3d_plane", plane = "XY").to_string()));
+}
+
+/// In a turned component the drawing planes are the component's own, as the axis snap's X, Y and Z
+/// are: a sketch on its XY plane starts on XY, and Tab's planes hold its axes, not the model's.
+#[test]
+fn the_3d_line_tools_planes_follow_a_turned_component() {
+    let mut h = crate::scenario::Harness::new();
+    let component = h.app.run("component.create", json!({"name":"Part"})).unwrap()["component"].as_u64().unwrap();
+    let occurrence = h.app.session.doc.occurrence_of(component).unwrap().id;
+    h.app.run("occurrence.ground", json!({"occurrence":occurrence,"grounded":false})).unwrap();
+    h.app.run("occurrence.move", json!({"occurrence":occurrence,"axis":[1,0,0],"angle":"30 deg","capture":true})).unwrap();
+    h.app.run("component.activate", json!({"component":component,"occurrence":occurrence})).unwrap();
+    h.app.session.visibility.origin_hidden = Some(true);
+    h.call("ui.view", json!({"view":"home"}));
+    h.frames(3);
+    h.app.start("sketch.create3d");
+    h.frames(2);
+    let sketch = h.app.session.active_sketch.unwrap();
+    assert_eq!(plane_name(&h), Some("XY"), "{:?}", status(&h));
+    // The component's Y and Z after 30 degrees about X, by hand: (0, cos, sin) and (0, -sin, cos).
+    let (cos, sin) = (3.0_f64.sqrt() / 2.0, 0.5);
+    let normals = [("XY", Vec3::new(0.0, -sin, cos)), ("YZ", Vec3::X), ("ZX", Vec3::new(0.0, cos, sin))];
+    let pos = off_centre(&h, -80.0, 40.0);
+    let _ = click_on_plane(&mut h, pos);
+    for ((name, _), (dx, dy)) in normals.iter().zip([(60.0, 50.0), (90.0, -60.0), (-40.0, -90.0)]) {
+        assert_eq!(plane_name(&h), Some(*name));
+        let pos = off_centre(&h, dx, dy);
+        let _ = click_on_plane(&mut h, pos);
+        h.step(&json!({"key": "Tab"})).unwrap();
+    }
+    h.step(&json!({"key": "Escape"})).unwrap();
+    let state = crate::open_meshing::session_world(&h.app.session);
+    let wires = &state.sketch(sketch).unwrap().sketch.wires;
+    assert_eq!(wires.len(), 3, "{:?}", status(&h));
+    for (wire, (name, normal)) in wires.iter().zip(normals) {
+        let run = wire.fit[1] - wire.fit[0];
+        assert!(run.len() > 1.0 && run.dot(normal).abs() < 1e-9 * run.len(), "{name}: {run:?}");
+    }
 }
 
 /// A point `along` an axis from `from` that shows at least 100 px from it on screen, and a screen

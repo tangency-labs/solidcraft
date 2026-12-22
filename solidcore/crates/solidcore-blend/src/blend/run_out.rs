@@ -38,7 +38,6 @@
 //! tangency-labs/solidcraft#22821).
 
 use crate::blend::carried_face::{face_normal_at, plane_normal};
-use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::blend::straight_wedge::{straight_wedge, StraightWedge};
 use crate::error::SolidError;
 use crate::eval::Frame;
@@ -46,7 +45,7 @@ use crate::geom::tol::{brep_approx_tol_3d, brep_zone_tol_3d, SmallTopoType};
 use crate::math::det;
 use crate::math::Vec2;
 use crate::math::EFF_ZERO;
-use crate::prism::profile::{halves, point_of, Region2, H2};
+use crate::prism::profile::{halves, height, point_of, Region2, H2};
 use crate::prism::sheet::planar_face_regions;
 use crate::query::api_queries::face_bounding_box;
 use crate::query::brep::{calculate_bounding_box, BoundingBoxOptions};
@@ -152,6 +151,9 @@ pub struct RunOut {
     /// How far the section reaches from the edge along each face: how far a concave edge's
     /// faces are moved out to back its fill.
     pub reach: f64,
+    /// How far in from the edge the blend's band runs on each of the edge's faces; `None` for a
+    /// face narrower than the band ([`plan_past_narrow_side`]).
+    pub bands: [Option<f64>; 2],
     /// The tolerance the points are found within: a billionth of the part's size.
     pub tolerance: f64,
     /// Whether the edge is one of a convex chain whose mitred bands swallow an edge of it
@@ -159,6 +161,87 @@ pub struct RunOut {
     /// as it was before any of them is cut, and all are cut, so a piece a neighbour's cut took
     /// part of is still the blend's.
     pub cut_together: bool,
+}
+
+/// One of a convex edge's flat faces that holds the whole blend's band
+/// (tangency-labs/solidcraft#36291): what the part has standing on it within the band.
+#[derive(Debug, Clone)]
+pub struct BandFace {
+    /// The face's plane: x along the edge from its start, y into the face.
+    pub frame: Frame,
+    /// The levels along the frame's normal (`x × y`) from the face's plane out, past the whole
+    /// section.
+    pub outside: [f64; 2],
+    /// The levels, or the distances in from the edge, from past the whole section on one side
+    /// of the face's plane, or of the edge, to past it on the other.
+    pub across: [f64; 2],
+    /// How far in from the edge the band runs.
+    pub width: f64,
+}
+
+impl RunOut {
+    /// The faces of the edge that hold the band ([`RunOut::bands`]), as planes.
+    #[must_use]
+    pub fn band_faces(&self) -> Vec<BandFace> {
+        let Some((_, along)) = self.x.cross(self.y).length_and_unit() else {
+            return Vec::new();
+        };
+        let into = self.backs.map(|q| {
+            let d = q - self.origin;
+            (d - along * d.dot(along)).length_and_unit().map(|(_, u)| u)
+        });
+        let [Some(i0), Some(i1)] = into else {
+            return Vec::new();
+        };
+        let deep = 4.0 * self.reach;
+        [(self.bands[0], i0, i1), (self.bands[1], i1, i0)]
+            .into_iter()
+            .filter_map(|(band, i, other)| {
+                Some(BandFace {
+                    frame: Frame {
+                        origin: [self.origin.x, self.origin.y, self.origin.z],
+                        x_axis: [along.x, along.y, along.z],
+                        y_axis: [i.x, i.y, i.z],
+                    },
+                    // the material of a convex edge lies on the other face's side of this one
+                    outside: if along.cross(i).dot(other) < 0.0 {
+                        [0.0, deep]
+                    } else {
+                        [-deep, 0.0]
+                    },
+                    across: [-deep, deep],
+                    width: band?,
+                })
+            })
+            .collect()
+    }
+}
+
+/// The regions, in `frame`'s coordinates, of `b`'s faces that lie in the frame's plane within
+/// `tolerance`, read exactly ([`planar_face_regions`]).
+///
+/// # Errors
+/// The kernel's errors from the topology walk and the read.
+pub fn regions_in_plane(
+    k: &Kernel,
+    b: &mut Brep,
+    frame: &Frame,
+    tolerance: f64,
+) -> Result<Vec<Region2>> {
+    let mut there = Vec::new();
+    for f in b.face_list().to_vec() {
+        let mut level = true;
+        for e in face_edges(b, f)? {
+            let ends = [edge::start_vertex(b, e)?, edge::end_vertex(b, e)?];
+            for v in ends.into_iter().flatten() {
+                level = level && height(frame, vertex::point(b, v)?).abs() <= tolerance;
+            }
+        }
+        if level && plane_normal(k, b, f, tolerance)?.is_some() {
+            there.push(f);
+        }
+    }
+    Ok(planar_face_regions(k, b, frame, tolerance, |f, _| Ok(there.contains(&f)))?.regions)
 }
 
 /// A slab of the part behind one of a concave edge's faces, square to that face's outward
@@ -1071,6 +1154,11 @@ fn past_narrow_side(
         inside: to3(inside2) + along * half,
         face_point: to3(mid) + along * half,
         reach: t.max(width),
+        bands: if n == 0 {
+            [None, Some(contact)]
+        } else {
+            [Some(contact), None]
+        },
         ..*round
     }))
 }
@@ -1079,9 +1167,8 @@ fn past_narrow_side(
 /// plain run-out, for the frame and the prism's extent): the chamfer runs from `d` in along the
 /// edge's wider face to the narrow face's far edge, the triangle of the edge, that contact and
 /// that far edge taken off. `None` where no face beside the edge is narrower than `d` with a
-/// straight concave far edge spanning it, the other face does not hold the contact line, the
-/// chamfer would not lie within the wedge of the two faces, or something stands on what it
-/// takes off either face ([`stands_on_strip`]).
+/// straight concave far edge spanning it, the other face does not hold the contact line, or the
+/// chamfer would not lie within the wedge of the two faces.
 fn chamfer_keeping_far_edge(
     k: &Kernel,
     b: &mut Brep,
@@ -1130,13 +1217,6 @@ fn chamfer_keeping_far_edge(
     )? {
         return Ok(None);
     }
-    // a pin or boss on the strip taken off would be cut from the part and left loose, or left
-    // overhanging where it stands on more than the strip
-    for (face, into, depth) in [(kept_face, a_in3, d), (narrow_face, f_in3, width)] {
-        if stands_on_strip(k, b, w, face, into, depth, tolerance)? {
-            return Ok(None);
-        }
-    }
     let dir = |v: Vec3| [v.dot(plain.x), v.dot(plain.y)];
     let (a_in, f_in) = (dir(a_in3), dir(f_in3));
     let t0 = [a_in[0] * d, a_in[1] * d];
@@ -1159,52 +1239,13 @@ fn chamfer_keeping_far_edge(
         inside: to3(centroid) + along,
         face_point: to3(face_mid) + along,
         reach: d.max(width),
+        bands: if n == 0 {
+            [None, Some(d)]
+        } else {
+            [Some(d), None]
+        },
         ..*plain
     }))
-}
-
-/// Points read along each edge of a face for whether it enters a strip of it, its ends included.
-const STRIP_SAMPLES: usize = 64;
-
-/// Whether something of the part stands on the strip of the flat `face` of `w` from the edge to
-/// `depth` in along `into`: a concave edge of the face (a pin's or a boss's foot, not a hole's or
-/// a slot's rim) has a point within the strip, more than `tolerance` from its sides and ends.
-///
-/// # Errors
-/// The kernel's errors from the topology walk, the edges' curves and their concavity.
-fn stands_on_strip(
-    k: &Kernel,
-    b: &mut Brep,
-    w: &StraightWedge,
-    face: FaceId,
-    into: Vec3,
-    depth: f64,
-    tolerance: f64,
-) -> Result<bool> {
-    let length = (w.end - w.start).length();
-    let inside = |x: f64, most: f64| x > tolerance && x < most - tolerance;
-    for e in face_edges(b, face)? {
-        if e == w.edge {
-            continue;
-        }
-        let mut enters = false;
-        if let Some(curve) = edge::curve(b, e)? {
-            let span = edge::interval(b, e)?;
-            for i in 0..=STRIP_SAMPLES {
-                #[allow(clippy::cast_precision_loss)]
-                let t = span.evaluate(i as f64 / STRIP_SAMPLES as f64);
-                let p = curve.evaluate_point(k, t)? - w.start;
-                if inside(p.dot(w.along), length) && inside(p.dot(into), depth) {
-                    enters = true;
-                    break;
-                }
-            }
-        }
-        if enters && is_concave_edge(k, b, e)? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 /// `section` run the other way round ([`RunOutSection::PastSide`] only; others unchanged).
@@ -1415,6 +1456,7 @@ fn one(w: &StraightWedge, kind: RunOutKind, d: f64, size: f64, tolerance: f64) -
         concave: w.concave,
         backs: [mid + i0 * (reach * 0.01), mid + i1 * (reach * 0.01)],
         reach,
+        bands: [Some(reach); 2],
         tolerance,
         cut_together: false,
     })
