@@ -82,17 +82,23 @@ fn components(app: &mut SolveApp, parent: u64) -> Option<Vec<ComponentChoice>> {
             ComponentChoice { label: names.join(" / "), path, cut: true }
         })
         .collect();
+    tell_apart(&mut choices);
+    Some(choices)
+}
+
+/// Adds the ids of its placements to every label that more than one choice has: the whole path, as
+/// two copies of a part hold its children under the same ids.
+fn tell_apart(choices: &mut [ComponentChoice]) {
     let mut label_counts = std::collections::BTreeMap::new();
-    for choice in &choices {
+    for choice in choices.iter() {
         *label_counts.entry(choice.label.clone()).or_insert(0usize) += 1;
     }
-    for choice in &mut choices {
+    for choice in choices {
         if label_counts.get(&choice.label).copied().unwrap_or_default() > 1 {
-            let occurrence = choice.path.last().copied().unwrap_or_default();
-            choice.label = format!("{} ({})", choice.label, ids::encode(occurrence));
+            let path: Vec<_> = choice.path.iter().map(|&id| ids::encode(id)).collect();
+            choice.label = format!("{} ({})", choice.label, path.join(" / "));
         }
     }
-    Some(choices)
 }
 
 fn tr(id: &'static str) -> &'static str {
@@ -396,6 +402,19 @@ mod tests {
         assert_eq!(hatch.bodies.len(), 1);
         assert_eq!(set.bodies[hatch.bodies[0].shown].path, [first]);
         assert!(!hatch.bodies[0].strokes.is_empty());
+    }
+
+    /// A part under two placements with one name: the placements' ids tell the two rows apart, as
+    /// the part's own id is the same in both. A label of its own stays as it is.
+    #[test]
+    fn choices_with_one_name_are_told_apart_by_their_whole_path() {
+        let choice = |path: &[u64], label: &str| ComponentChoice { path: path.to_vec(), label: label.into(), cut: true };
+        let mut choices = [choice(&[2, 7], "Arm / Pin"), choice(&[3, 7], "Arm / Pin"), choice(&[4], "Base")];
+        tell_apart(&mut choices);
+        let id = ids::encode;
+        assert_eq!(choices[0].label, format!("Arm / Pin ({} / {})", id(2), id(7)));
+        assert_eq!(choices[1].label, format!("Arm / Pin ({} / {})", id(3), id(7)));
+        assert_eq!(choices[2].label, "Base");
     }
 
     #[test]

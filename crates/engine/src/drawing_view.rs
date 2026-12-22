@@ -902,7 +902,8 @@ pub fn not_cut_yet(view: &ResolvedView) -> Option<&'static str> {
 /// hatches nothing and keeps each part whole or takes it all away. A section is refused for it as
 /// it is made; a model change that leaves a saved line cutting nothing draws the placeholder. A view
 /// with nothing to measure for another reason, or with a part it can't cut (a mesh, a failed cut),
-/// is not judged here.
+/// is not judged here. With every part left out of the cut, the line isn't what is wrong, and the
+/// reason says so.
 pub fn cuts_nothing(s: &Session, drawing: &Drawing, id: u64) -> Option<&'static str> {
     let view = drawn_view(s, drawing, id).ok()?;
     let shown = shown_by(&mut ViewSessions::new(s), &view);
@@ -911,6 +912,12 @@ pub fn cuts_nothing(s: &Session, drawing: &Drawing, id: u64) -> Option<&'static 
         Ok((set, _)) => set.cut.is_empty() && set.uncut.is_none() && set.bodies.iter().any(|b| !b.reference),
         Err(_) => false,
     };
+    if misses
+        && let (Some(cut), Ok(set)) = (&view.cut, &shown)
+        && set.of_view(&view).bodies.iter().filter(|b| !b.reference).all(|b| cut.line.excludes_occurrence(&b.path))
+    {
+        return Some("every component is left out of the cut: choose at least one to cut");
+    }
     misses.then_some("the cutting line doesn't cross any part of the parent view: draw it across the view")
 }
 

@@ -6197,6 +6197,26 @@ fn a_section_line_that_misses_its_parent_is_refused() {
     create(&mut s, SECTION, json!({"parent": parent, "line": beside}));
 }
 
+/// With every component left out of the cut, a line that crosses them is refused for that, not for
+/// where it runs; with one left in, the section is made. A line that misses them all is still
+/// refused for the line when a component is left in.
+#[test]
+fn a_section_that_leaves_every_component_out_says_so() {
+    let (s, _) = two_cubes();
+    let (mut s, [front, ..]) = three_views_of(s);
+    let parent = ids::encode(front);
+    let read = s.execute("drawing.view.inspect", &json!({"view": parent})).unwrap();
+    let paths: BTreeSet<Vec<u64>> = read["bodies"].as_array().unwrap().iter().map(|b| serde_json::from_value(b["path"].clone()).unwrap()).collect();
+    assert_eq!(paths.len(), 2);
+    let line = |z: f64| json!({"kind": "full", "points": [[-100.0, z], [100.0, z]], "arrows": "right"});
+    let all: Vec<_> = paths.iter().cloned().collect();
+    let why = create_refused(&mut s, SECTION, json!({"parent": parent, "line": line(5.0), "excluded_occurrences": all}));
+    assert!(why.contains("every component is left out of the cut") && !why.contains("cutting line"), "{why}");
+    let why = create_refused(&mut s, SECTION, json!({"parent": parent, "line": line(500.0), "excluded_occurrences": all[..1]}));
+    assert!(why.contains("doesn't cross any part of the parent view"), "{why}");
+    create(&mut s, SECTION, json!({"parent": parent, "line": line(5.0), "excluded_occurrences": all[..1]}));
+}
+
 /// Seeded random cutting lines drawn on the sheet (`line_mm`). Each value is good seven times in
 /// eight (points across the front view, a full cut, a real side) and hostile otherwise, so calls
 /// reach both the command and its refusals: none panics, not even inside the command; a refusal
