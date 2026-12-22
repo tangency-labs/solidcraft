@@ -52,10 +52,12 @@ fn reduce(curve: b::Curve, interval: [f64; 2], budget: f64) -> Res<(b::Curve, f6
                 // it needs its points, and the record holds them
                 Err(Error::PastTolerance { .. } | Error::Refused { .. }) if before <= b::MAX_SPLINE_CONTROLS => Ok((curve, 0.0)),
                 Err(Error::PastTolerance { bound }) => Err(unsupported(format!(
-                    "an edge spline of {before} control points cannot be reduced to the {MAX_POINTS} the record holds within {budget:e} of it: the knots taken out to reach that move it up to {bound:e}"
+                    "an edge spline of {before} control points, more than the {} the record holds, cannot be reduced to {MAX_POINTS} within {budget:e} of it: the knots taken out to reach that move it up to {bound:e}",
+                    b::MAX_SPLINE_CONTROLS,
                 ))),
                 Err(Error::Refused { reason, .. }) => Err(unsupported(format!(
-                    "an edge spline of {before} control points cannot be reduced to the {MAX_POINTS} the record holds: {reason}"
+                    "an edge spline of {before} control points, more than the {} the record holds, cannot be reduced to {MAX_POINTS}: {reason}",
+                    b::MAX_SPLINE_CONTROLS,
                 ))),
                 Err(e) => Err(invalid(format!("edge spline to reduce ({e})"))),
             }

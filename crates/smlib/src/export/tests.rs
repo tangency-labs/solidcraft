@@ -1063,7 +1063,7 @@ mod long_spline_tests {
         assert!(count(&curve) > b::MAX_SPLINE_CONTROLS);
         let budget = 1e-300;
         let e = long_spline::within_cap(curve, None, [0.0, 1.0], budget).err().unwrap().to_string();
-        assert!(e.contains("cannot be reduced"), "{e}");
+        assert!(e.contains("cannot be reduced") && e.contains(&format!("the {} the record holds", b::MAX_SPLINE_CONTROLS)), "{e}");
         let said: f64 = e.rsplit(' ').next().map(|w| w.trim_end_matches(')')).and_then(|w| w.parse().ok()).unwrap();
         assert!(said > budget, "{e}");
     }
