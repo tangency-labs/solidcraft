@@ -887,3 +887,31 @@ fn an_offset_face_naming_its_body_is_mirrored_where_that_body_is_now() {
     assert!((m.volume - 41_600.0).abs() < 1e-3, "{}", m.volume);
     assert!((m.bbox.min.x - 18.0).abs() < 1e-6 && (m.bbox.max.x - 122.0).abs() < 1e-6, "{:?}", m.bbox);
 }
+
+#[test]
+fn joined_mirror_saved_piece_survives_merging_and_rebuild() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"corner": [2, 0, 0], "length": 2, "width": 4, "height": 3, "body_name": "Block", "name": "Seed"}));
+    run(&mut s, "solid.mirror", json!({"bodies": ["Block"], "plane": "YZ", "combine": true, "name": "Twin"}));
+    assert!(s.model.state().body("Block (2)").is_some());
+    run(&mut s, "solid.offset_face", json!({"body": "Block (2)", "faces": [[-4, 2, 1]], "distance": 1, "name": "Grow"}));
+    run(&mut s, "solid.combine", json!({"target": "Block", "tools": ["Block (2)"], "operation": "join", "name": "Together"}));
+    // The seed now crosses the mirror plane. Its union with its reflection spans
+    // x = -3..3, y = 0..4, z = 0..3. Growing the left wall by 1 adds 12 mm³.
+    run(&mut s, "timeline.edit", json!({"feature": "Seed", "set": {"corner": [-1, 0, 0], "length": "4"}}));
+    for _ in 0..2 {
+        // Cold replay must resolve the saved copy name too, without rewriting it.
+        s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        run(&mut s, "timeline.compute_all", json!({}));
+        for name in ["Twin", "Grow", "Together"] {
+            let feature = s.doc.features.iter().find(|f| f.name == name).unwrap();
+            assert_eq!(s.model.result(feature.id).unwrap().error, None, "{name}");
+        }
+        let state = s.model.state();
+        assert_eq!(state.bodies.len(), 1);
+        let body = &state.body("Block").unwrap().body;
+        assert!(body.is_manifold_solid().unwrap());
+        let measured = solidcraft_kernel::measure(body).unwrap();
+        assert!((measured.volume - 84.0).abs() < 1e-6, "{}", measured.volume);
+    }
+}

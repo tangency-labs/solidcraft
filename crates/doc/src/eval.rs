@@ -2032,6 +2032,8 @@ pub struct ModelState {
     /// a cosmetic marking, and `model.threads` lists them beside the cosmetic ones (#26387).
     pub modelled_threads: BTreeMap<u64, Vec<ThreadInfo>>,
     pub bodies: Vec<ModelBody>,
+    /// Stored names of joined mirror pieces now contained in their source body.
+    pub(crate) merged_mirror_pieces: BTreeMap<String, String>,
     /// Shared between states: a feature that does not change a sketch keeps it as it was.
     pub sketches: Vec<Arc<SolvedSketch>>,
     /// The other placements of each component sketch (by sketch feature id), in a world state:
@@ -2299,6 +2301,7 @@ impl ModelState {
             sketch_copies,
             body_counter,
             reserved_body_names,
+            merged_mirror_pieces,
             surface_sheets,
             construct,
             frame_members,
@@ -2345,6 +2348,7 @@ impl ModelState {
             sketch_copies: sketch_copies.clone(),
             body_counter: *body_counter,
             reserved_body_names: reserved_body_names.clone(),
+            merged_mirror_pieces: merged_mirror_pieces.clone(),
             surface_sheets: surface_sheets.clone(),
             construct: construct.clone(),
             frame_members: frame_members.clone(),
@@ -34631,6 +34635,36 @@ fn eval_feature(
         }
         std::borrow::Cow::Borrowed(_) => f,
     };
+    // Resolve only names a joined mirror actually absorbed, never arbitrary numbered copies.
+    // Keep the saved feature untouched so a later edit that separates the pieces restores it.
+    let mut resolved = f.clone();
+    let resolve = |name: &mut crate::BodyName| {
+        if st.body(name).is_none()
+            && let Some(base) = st.merged_mirror_pieces.get(name.0.as_str())
+            && st.body(base).is_some()
+        {
+            *name = base.clone().into();
+        }
+    };
+    match &mut resolved.kind {
+        FeatureKind::OffsetFace { body: Some(body), .. } => resolve(body),
+        FeatureKind::Combine { target, tools, operation, .. } => {
+            resolve(target);
+            for tool in tools.iter_mut() {
+                resolve(tool);
+            }
+            if matches!(operation, Operation::Join | Operation::NewBody)
+                && matches!(&f.kind, FeatureKind::Combine { target: old_target, tools: old_tools, .. } if old_tools.iter().all(|tool| tool != old_target) && (old_target != target || old_tools != tools))
+            {
+                tools.retain(|tool| tool != target);
+                if tools.is_empty() {
+                    return Ok(());
+                }
+            }
+        }
+        _ => {}
+    }
+    let f = &resolved;
     let _plain = crate::name_lookup::plain_face_names(f.plain_face_names);
     // What a Fillet's rounds do at the far edge of a face they are bigger than (#30466): keep it
     // or roll past it, as the feature says, for a constant round of the radius asked (a radius
@@ -36342,6 +36376,16 @@ fn eval_feature_kind(
                 for (p, res) in prepped.into_iter().zip(results) {
                     match res? {
                         MirrorOut::Combined(parts) => {
+                            // Older joined mirrors stored a name for a disconnected reflected
+                            // piece. If the exact union now has one region, that piece belongs to
+                            // the retained source. Only recognise this mirror's stored copy names.
+                            if parts.len() == 1 {
+                                for name in &f.body_names {
+                                    if split_unique_suffix(name).is_some_and(|(base, _)| base == p.mb.name) {
+                                        st.merged_mirror_pieces.insert(name.clone(), p.mb.name.clone());
+                                    }
+                                }
+                            }
                             let was_surface = p.mb.is_surface();
                             let threads = copied_threads(st, &p.mb.name, &p.mb.name, f.id, &p.own, true)?;
                             copy_modelled_threads(st, &p.mb.name, &p.mb.name, f.id, &p.own, true)?;
