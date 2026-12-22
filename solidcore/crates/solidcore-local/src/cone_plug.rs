@@ -82,6 +82,11 @@ pub struct Plug {
     pub beyond: Vec<Vec3>,
     /// Whether the points [`Plug::beyond`] are air (a kept underside), not material.
     pub beyond_air: bool,
+    /// The cone past a deleted floor its apex lies beyond, from the floor to the apex, as a
+    /// profile like [`Plug::profile`]: material the caller takes away once the plug is added, so
+    /// that the cone stops at whatever other faces of the body it meets. `None` where the cone
+    /// needs nothing past the end plane.
+    pub cut: Option<Vec<[f64; 2]>>,
 }
 
 /// The plug that runs the cone `cones` lie on (one surface: the faces beside the rim) on to its
@@ -93,9 +98,9 @@ pub struct Plug {
 ///
 /// The plug is the region inside the walls and outside the cone, from the rim down to the end
 /// plane. With the apex short of the end plane it is the cylinder with a conical dent; with the
-/// apex past a kept end plane it is a ring whose inside is the cone, and the hole goes through.
-/// `None` when the faces are not that shape, the cone is not a hole's (convex), or the apex lies
-/// past a deleted floor (the cone would run on into the material under it).
+/// apex past the end plane it is a ring whose inside is the cone: past a kept underside the hole
+/// goes through, and past a deleted floor the cone runs on into the material under it, which is
+/// [`Plug::cut`]. `None` when the faces are not that shape or the cone is not a hole's (convex).
 #[must_use]
 pub fn plug(
     cones: &[Cone],
@@ -188,12 +193,14 @@ pub fn plug(
     {
         return None;
     }
-    let profile = if h_end < -tol {
+    let (profile, cut) = if h_end < -tol {
         // the apex inside the wall's run: the cylinder with a conical dent
-        vec![[0.0, h_end], [r, h_end], [r, h_rim], [0.0, 0.0]]
-    } else if h_end > tol && end.kept {
-        // the apex past the underside: a ring whose inside is the cone
-        vec![[h_end * slope, h_end], [r, h_end], [r, h_rim]]
+        (vec![[0.0, h_end], [r, h_end], [r, h_rim], [0.0, 0.0]], None)
+    } else if h_end > tol {
+        // the apex past the end: a ring whose inside is the cone, which runs on past a floor
+        let inner = h_end * slope;
+        let cut = (!end.kept).then(|| vec![[0.0, 0.0], [inner, h_end], [0.0, h_end]]);
+        (vec![[inner, h_end], [r, h_end], [r, h_rim]], cut)
     } else {
         return None;
     };
@@ -224,6 +231,7 @@ pub fn plug(
         middle,
         beyond,
         beyond_air: end.kept,
+        cut,
         profile,
         origin: v,
         x,
@@ -323,11 +331,14 @@ mod tests {
             "{:?}",
             p.profile
         );
-        // a floor deleted under it would let the cone run on into the plate: not this plug
-        assert_eq!(
-            plug(&[cone], &rims, &walls, &[underside(false)], &[], 1e-9),
-            None
-        );
+        assert_eq!(p.cut, None);
+        // a floor deleted under it lets the cone run on into the plate: the same ring, and the
+        // cone from the floor (1 wide) to its apex to take away
+        let p = plug(&[cone], &rims, &walls, &[underside(false)], &[], 1e-9).unwrap();
+        assert!(near(&p.profile, &[[1.0, 1.0], [3.0, 1.0], [3.0, 3.0]]));
+        assert!(!p.beyond_air);
+        let cut = p.cut.unwrap();
+        assert!(near(&cut, &[[0.0, 0.0], [1.0, 1.0], [0.0, 1.0]]), "{cut:?}");
     }
 
     /// A blind hole's floor deleted with its wall ends the plug the same way.
@@ -336,6 +347,7 @@ mod tests {
         let (cone, rims, walls) = hole_chamfer();
         let p = plug(&[cone], &rims, &walls, &[underside(false)], &[], 1e-9).unwrap();
         assert_eq!(p.profile.len(), 4);
+        assert_eq!(p.cut, None);
         // a floor and a kept face at the end together are not one end
         assert_eq!(
             plug(
