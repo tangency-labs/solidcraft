@@ -456,6 +456,100 @@ fn mjcf_writes_collision_shapes() {
     assert_near(&shape.numbers("size"), &[0.005, 0.005, 0.005], "half sizes");
 }
 
+/// A route asked for as a tendon is a spatial tendon through a site at each anchor, each site in
+/// the body of the part its anchor is on. At the pose written and at another, the tendon's length
+/// (its sites' distances, posed as MuJoCo poses the bodies) is the route's polyline through its
+/// anchors as `route.list` places them. A route not asked for is not written.
+#[test]
+fn checker_a_route_is_a_tendon_through_sites_on_its_parts() {
+    let mut s = hinge();
+    let anchors = json!([{"occurrence": "LeafA", "point": [5, 5, 5]}, {"occurrence": "LeafB", "point": [30, 6, 2]}, {"occurrence": "LeafB", "point": [42, 1, 7]}]);
+    run(&mut s, "route.create", json!({"name": "Tendon", "anchors": anchors}));
+    run(
+        &mut s,
+        "route.create",
+        json!({"name": "Lead", "anchors": [{"occurrence": "LeafA", "point": [1, 1, 1]}, {"occurrence": "LeafB", "point": [30, 1, 1]}]}),
+    );
+    let polyline = |s: &mut Session| -> f64 {
+        let listed = run(s, "route.list", json!({}));
+        let route = listed["routes"].as_array().unwrap().iter().find(|r| r["name"] == "Tendon").unwrap().clone();
+        let at: Vec<[f64; 3]> = route["anchors"].as_array().unwrap().iter().map(|a| serde_json::from_value(a["at"].clone()).unwrap()).collect();
+        at.windows(2).map(|w| (0..3).map(|k| (w[1][k] - w[0][k]) * (w[1][k] - w[0][k])).sum::<f64>().sqrt()).sum::<f64>() * 1e-3
+    };
+    let options = solidcraft_io::MjcfOptions { tendons: Some(vec!["Tendon".into()]), ..Default::default() };
+    let p = solidcraft_io::mjcf_with(&s.doc, &s.doc.painted(&s.model.state()), "t", &options).unwrap();
+    assert!(p.warnings.is_empty(), "{:?}", p.warnings);
+    let m = Model::read(&p.xml);
+    let tendon: Vec<&str> = m.within("spatial", "site").iter().map(|e| e.get("site")).collect();
+    assert_eq!(tendon.len(), 3, "{}", p.xml);
+    assert_eq!(m.all("spatial").count(), 1, "only the route asked for: {}", p.xml);
+    let length = |q: &[(&str, f64)]| -> f64 {
+        let at: Vec<[f64; 3]> = tendon
+            .iter()
+            .map(|name| {
+                let site = m.all("site").find(|e| e.get("name") == *name).unwrap_or_else(|| panic!("no site {name}"));
+                match site.parent.map(|i| &m.0[i]) {
+                    Some(body) if body.tag == "body" => m4_apply(&m.frame(body.get("name"), q), site.three("pos")),
+                    _ => site.three("pos"),
+                }
+            })
+            .collect();
+        at.windows(2).map(|w| (0..3).map(|k| (w[1][k] - w[0][k]) * (w[1][k] - w[0][k])).sum::<f64>().sqrt()).sum()
+    };
+    let here = polyline(&mut s);
+    assert!((length(&[]) - here).abs() < 1e-9, "{} m, route {here} m", length(&[]));
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 40}));
+    let there = polyline(&mut s);
+    assert!((there - here).abs() > 1e-4, "the pose changes the route: {here} {there}");
+    let turned = length(&[("Hinge", 40f64.to_radians())]);
+    assert!((turned - there).abs() < 1e-9, "{turned} m, route {there} m");
+    // Asked for by a name no route has: a warning.
+    let options = solidcraft_io::MjcfOptions { tendons: Some(vec!["Nothing".into()]), ..Default::default() };
+    let p = solidcraft_io::mjcf_with(&s.doc, &s.doc.painted(&s.model.state()), "t", &options).unwrap();
+    assert!(p.warnings.iter().any(|w| w.contains("`Nothing`")), "{:?}", p.warnings);
+    // An anchor whose linked source changed under it is broken, as `route.list` says: the route
+    // is left out, with a warning.
+    let source = solidcraft_doc::routes::RouteSource {
+        link: 999,
+        fingerprint: Some("gone".into()),
+        configuration: None,
+        configuration_identity: None,
+        records_sha256: Some("gone".into()),
+        payload_is_file: false,
+    };
+    let route = s.doc_mut().cable_routes.iter_mut().find(|r| r.name == "Tendon").unwrap();
+    route.anchors[1].sources = vec![source];
+    let options = solidcraft_io::MjcfOptions { tendons: Some(vec!["Tendon".into()]), ..Default::default() };
+    let p = solidcraft_io::mjcf_with(&s.doc, &s.doc.painted(&s.model.state()), "t", &options).unwrap();
+    assert_eq!(Model::read(&p.xml).all("spatial").count(), 0, "{}", p.xml);
+    assert!(p.warnings.iter().any(|w| w.contains("`Tendon`") && w.contains("broken")), "{:?}", p.warnings);
+}
+
+/// Site names are one namespace: a route named `Cable` beside a frame named `Cable_0` gives its
+/// anchors sites of other names, and the tendon names its own sites.
+#[test]
+fn a_tendons_sites_keep_clear_of_frame_site_names() {
+    let mut s = two_cubes();
+    joint(&mut s, "revolute", "Turn", json!([]));
+    let b = occ(&s, "B");
+    run(&mut s, "joint.origin", json!({"name": "Cable_0", "occurrence": b, "face": [5, 5, 20], "export_frame": true}));
+    run(
+        &mut s,
+        "route.create",
+        json!({"name": "Cable", "anchors": [{"occurrence": "A", "point": [1, 1, 1]}, {"occurrence": "B", "point": [2, 2, 2]}]}),
+    );
+    let options = solidcraft_io::MjcfOptions { tendons: Some(Vec::new()), ..Default::default() };
+    let p = solidcraft_io::mjcf_with(&s.doc, &s.doc.painted(&s.model.state()), "t", &options).unwrap();
+    let m = Model::read(&p.xml);
+    let sites: Vec<&str> = m.all("site").map(|e| e.get("name")).filter(|n| !n.is_empty()).collect();
+    let unique: std::collections::BTreeSet<&&str> = sites.iter().collect();
+    assert_eq!(unique.len(), sites.len(), "{}", p.xml);
+    assert!(sites.contains(&"Cable_0"), "{sites:?}");
+    let refs: Vec<&str> = m.within("spatial", "site").iter().map(|e| e.get("site")).collect();
+    assert_eq!(refs.len(), 2, "{}", p.xml);
+    assert!(refs.iter().all(|r| sites.contains(r) && *r != "Cable_0"), "{refs:?} {sites:?}");
+}
+
 #[test]
 fn mjcf_writes_a_frame_as_a_site() {
     let m = Model::of(&tool_frame());

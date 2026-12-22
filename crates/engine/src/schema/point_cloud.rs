@@ -6,6 +6,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
+use solidcraft_doc::ids::ObjectId;
 use solidcraft_doc::point_cloud::{Filter, MAX_COORD, MAX_FILTERS, MAX_NAMES, POINT_SIZE};
 
 use super::check::whole;
@@ -82,7 +83,8 @@ pub struct PointCloudInsertParams {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct PointCloudInsertResult {
     /// The cloud's id.
-    pub cloud: u64,
+    #[schemars(with = "u64")]
+    pub cloud: ObjectId,
     /// Its name in the design.
     pub name: String,
     /// How many points it has.
@@ -160,7 +162,8 @@ pub struct PointCloudEditParams {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct PointCloudEditResult {
     /// The cloud that was edited, by id.
-    pub cloud: u64,
+    #[schemars(with = "u64")]
+    pub cloud: ObjectId,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -374,7 +377,8 @@ pub struct PointCloudReloadParams {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct PointCloudReloadResult {
     /// The cloud's id.
-    pub cloud: u64,
+    #[schemars(with = "u64")]
+    pub cloud: ObjectId,
     /// How many points it has now.
     pub points: usize,
     /// How many segments it has now.
@@ -397,7 +401,8 @@ pub struct PointCloudDeleteParams {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct PointCloudDeleteResult {
     /// The cloud that was deleted, by id.
-    pub deleted: u64,
+    #[schemars(with = "u64")]
+    pub deleted: ObjectId,
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
@@ -422,7 +427,8 @@ pub struct PointCloudListResult {
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct PointCloudInfo {
     /// The cloud's id.
-    pub cloud: u64,
+    #[schemars(with = "u64")]
+    pub cloud: ObjectId,
     /// Its name in the design.
     pub name: String,
     /// The file it was read from (its name only).

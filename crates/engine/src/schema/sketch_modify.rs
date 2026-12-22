@@ -44,7 +44,7 @@ use super::check::whole;
 use super::motion::require;
 use super::sketch_ends::SketchTarget;
 use super::sketch_shapes::Created;
-use super::types::{Direction2, LengthExpr, Move2, Point2, Point3, StringList};
+use super::types::{Direction2, LengthExpr, Move2, Move3, Point2, Point3, StringList};
 use crate::params::{self, expr, num, str_};
 
 /// The most copies a pattern makes, as `sketch.pattern.*` and the handlers' limits have it.
@@ -362,7 +362,7 @@ fn trim_required(schema: &mut Schema) {
 
 impl TrimParams {
     fn read(p: &Value) -> Read<Self> {
-        let at = PickPoint::read(p, "at", "`at` must be a point [x, y]")?;
+        let at = PickPoint::read(p, "at", "`at` must be a point [x, y] of numbers (each below 1e9 in size)")?;
         let sketch = sketch_of(p)?;
         let curve = text(p, "curve", "`curve` must be a curve id")?;
         Ok(TrimParams { curve, at, sketch })
@@ -453,7 +453,7 @@ impl BreakParams {
         };
         let sketch = sketch_of(p)?;
         let curve = text(p, "curve", "`curve` must be a curve id")?;
-        let at = if points.is_some() { None } else { point(p, "at", "`at` must be a point [x, y]")? };
+        let at = if points.is_some() { None } else { point(p, "at", "`at` must be a point [x, y] of numbers (each below 1e9 in size)")? };
         Ok(BreakParams { curve, at, points, sketch })
     }
 }
@@ -544,7 +544,7 @@ impl ExtendParams {
             let sketch = sketch_of(p)?;
             return Ok(ExtendParams { curve: None, curves: Some(ids), at, sketch });
         }
-        let at = PickPoint::read(p, "at", "`at` must be a point [x, y]")?.map(ExtendAt::End);
+        let at = PickPoint::read(p, "at", "`at` must be a point [x, y] of numbers (each below 1e9 in size)")?.map(ExtendAt::End);
         let sketch = sketch_of(p)?;
         let curve = text(p, "curve", "`curve` must be a curve id")?;
         Ok(ExtendParams { curve, curves: None, at, sketch })
@@ -566,6 +566,10 @@ impl ExtendParams {
 #[derive(Debug, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = fillet_required)]
 pub struct FilletParams {
+    /// Pick on a circle: the side retained when rounding it with a line.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Point2")]
+    pub at: Option<Vec2>,
     /// The radius: a number in mm or a length expression, above 0.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[schemars(with = "LengthExpr")]
@@ -599,7 +603,8 @@ impl FilletParams {
             Some(_) => return Err("`end` must be \"start\" or \"end\"".into()),
         };
         let sketch = sketch_of(p)?;
-        Ok(FilletParams { radius, corners, end, sketch })
+        let at = p.get("at").map(|_| params::req_vec2("sketch.fillet", p, "at").map_err(|e| e.to_string())).transpose()?;
+        Ok(FilletParams { at, radius, corners, end, sketch })
     }
 }
 
@@ -812,7 +817,10 @@ fn offset_required(schema: &mut Schema) {
 fn length(p: &Value, key: &str) -> Read<Option<Expr>> {
     match p.get(key) {
         None => Ok(None),
-        Some(_) => expr(p, key).map(Some).ok_or_else(|| format!("`{key}` must be a length expression")),
+        Some(v) => expr(p, key).map(Some).ok_or_else(|| {
+            let why = if params::out_of_range(Some(v)) { params::number_problem(Some(v)) } else { "must be a length expression" };
+            format!("`{key}` {why}")
+        }),
     }
 }
 
@@ -999,18 +1007,69 @@ pub struct MoveParams {
     /// Default: 0.
     #[serde(default)]
     pub z: Option<f64>,
+    /// Rigid world-space Move/Copy, instead of `translate`, `angle`, `center` and `z`.
+    /// Off-plane results become 3D curves. A move releases their planar constraints;
+    /// a copy keeps the originals and their constraints.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "SpatialMoveParams")]
+    pub spatial: Option<SpatialMoveParams>,
     /// The sketch (default: the one being edited).
     #[serde(default)]
     pub sketch: Option<SketchTarget>,
 }
 
+/// Translation and pivot are in world millimetres. The rotation is in degrees, first about
+/// world X, then Y, then Z through `center`, followed by `translate`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+#[schemars(deny_unknown_fields)]
+pub struct SpatialMoveParams {
+    /// The world offset [dx, dy, dz] in mm, applied after rotation. Default: zero.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Move3")]
+    pub translate: Option<Move3>,
+    /// Right-handed turns about world X, Y and Z in degrees. Default: zero.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "spatial_angles_schema")]
+    pub rotation: Option<Point3>,
+    /// The world pivot [x, y, z] in mm. Default: the world origin.
+    #[serde(default, deserialize_with = "super::present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "Point3")]
+    pub center: Option<Point3>,
+}
+
+fn spatial_angles_schema(generator: &mut SchemaGenerator) -> Schema {
+    let mut schema = Point3::json_schema(generator);
+    schema.insert("description".into(), json!("Three world-axis rotation angles [x, y, z] in degrees."));
+    schema
+}
+
+const SPATIAL_LEGACY_FIELDS: [&str; 4] = ["translate", "angle", "center", "z"];
+
+impl SpatialMoveParams {
+    pub(crate) fn read(p: &Value) -> Read<Option<Self>> {
+        let Some(value) = p.get("spatial") else { return Ok(None) };
+        if !value.is_object() {
+            return Err("`spatial` must be an object".into());
+        }
+        if SPATIAL_LEGACY_FIELDS.iter().any(|key| p.get(key).is_some()) {
+            return Err("give world movement in `spatial`, without `translate`, `angle`, `center` or `z` at the top level".into());
+        }
+        serde_json::from_value(value.clone()).map(Some).map_err(|e| e.to_string())
+    }
+}
+
 fn move_required(schema: &mut Schema) {
     require(schema, "entities");
+    // Advertise the same exclusion that the command applies in every parameter-check mode.
+    let legacy: Vec<_> = SPATIAL_LEGACY_FIELDS.iter().map(|key| json!({"required": ["spatial", key]})).collect();
+    schema.insert("not".into(), json!({"anyOf": legacy}));
 }
 
 impl MoveParams {
     fn read(p: &Value) -> Read<Self> {
-        let translate = point(p, "translate", "`translate` must be a move [x, y]")?;
+        let spatial = SpatialMoveParams::read(p)?;
+        let translate = point(p, "translate", "`translate` must be a move [x, y] of numbers (each below 1e9 in size)")?;
         let angle = number(p, "angle", "`angle` must be finite")?;
         let copy = flag(p, "copy")?;
         let rotate_constraints = flag(p, "rotate_constraints")?;
@@ -1018,7 +1077,7 @@ impl MoveParams {
         let sketch = sketch_of(p)?;
         let center = point_or_id(p, "center")?;
         let z = number(p, "z", "`z` must be a distance in mm")?;
-        Ok(MoveParams { entities, translate, angle, center, copy, rotate_constraints, z, sketch })
+        Ok(MoveParams { entities, translate, angle, center, copy, rotate_constraints, z, spatial, sketch })
     }
 }
 
@@ -1056,7 +1115,12 @@ impl ScaleParams {
     fn read(p: &Value) -> Read<Self> {
         let factor = match p.get("factor") {
             None => None,
-            Some(_) => Some(num(p, "factor").filter(|k| *k > 1e-9 && *k < 1e6).ok_or_else(|| "`factor` must be a positive number".to_string())?),
+            Some(_) => Some(
+                p.get("factor")
+                    .and_then(Value::as_f64)
+                    .filter(|k| params::scale_in_range(*k))
+                    .ok_or_else(|| params::scale_problem("factor", p.get("factor")))?,
+            ),
         };
         let sketch = sketch_of(p)?;
         let entities = names(p, "entities")?;
@@ -1119,15 +1183,25 @@ impl TransformParams {
     fn read(p: &Value) -> Read<Self> {
         let factor = match p.get("factor") {
             None => None,
-            Some(_) => Some(num(p, "factor").filter(|k| *k > 1e-9 && *k < 1e6).ok_or_else(|| "`factor` must be a positive number".to_string())?),
+            Some(_) => Some(
+                p.get("factor")
+                    .and_then(Value::as_f64)
+                    .filter(|k| params::scale_in_range(*k))
+                    .ok_or_else(|| params::scale_problem("factor", p.get("factor")))?,
+            ),
         };
         let axis = |key: &str| match p.get(key) {
             None => Ok(None),
-            Some(_) => num(p, key).filter(|k| *k > 1e-9 && *k < 1e6).map(Some).ok_or_else(|| format!("`{key}` must be a positive number")),
+            Some(_) => p
+                .get(key)
+                .and_then(Value::as_f64)
+                .filter(|k| params::scale_in_range(*k))
+                .map(Some)
+                .ok_or_else(|| params::scale_problem(key, p.get(key))),
         };
         let (scale_x, scale_y) = (axis("scale_x")?, axis("scale_y")?);
         let angle = number(p, "angle", "`angle` must be a number (degrees)")?;
-        let translate = point(p, "translate", "`translate` must be a move [x, y]")?;
+        let translate = point(p, "translate", "`translate` must be a move [x, y] of numbers (each below 1e9 in size)")?;
         let entities = names(p, "entities")?;
         let center = point_or_id(p, "center")?;
         let sketch = sketch_of(p)?;
@@ -1801,6 +1875,13 @@ pub struct MoveResult {
     /// vertical ones it could not keep, as `{id, kind}`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub added: Vec<Value>,
+    /// Planar entities converted to 3D curves by the spatial form, or the new IDs of their
+    /// copies. Already drawn 3D curves are not listed here. Absent for the legacy form.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub promoted: Option<Vec<String>>,
+    /// Number of released planar constraints for the spatial form. A copy releases none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub removed_constraints: Option<usize>,
     /// The sketch's solve: `{solved, dof}`.
     pub sketch: Value,
     /// Everything the call added to the sketch: `{points, curves, constraints, dimensions}`.
