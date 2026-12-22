@@ -16394,6 +16394,7 @@ fn a_sphere_cut_by_a_cylinder_touching_its_pole_passes_the_check() {
 /// (h, R) of the XY plane (R = 9.237604307, h = 0.71453118, as the issue's sketch writes them)
 /// turned a whole turn about the X axis through `(origin, 0, 0)`. `corners` replaces the
 /// computed hexagon (the issue's sketch, its corners written to nine decimals).
+#[allow(clippy::disallowed_methods)] // the test's corners, not ops computing geometry
 fn hex_prism_less_cone_ring(
     delta: f64,
     origin: f64,
@@ -16523,7 +16524,8 @@ fn a_hex_prism_whose_flats_lie_a_hair_inside_a_cone_rings_rim_is_cut() {
                     let v = cut.volume(1e-12).unwrap();
                     if !report.is_valid()
                         || cut.solid_count().unwrap() != 1
-                        || !((v - want).abs() <= 1e-6)
+                        || (v - want).abs() > 1e-6
+                        || v.is_nan()
                     {
                         failed.push(format!("{what}: {v} vs {want}, {}", report.text));
                     }
