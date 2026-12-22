@@ -14972,6 +14972,13 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         let off = |k: &str| app.ui.pick_off.iter().any(|x| x == k);
         let (selected_splines, _) = selected_spline_handles(&ss.sketch, &app.session.selection);
         let shown = solidcraft_engine::view::sketch_curves_visible(&ss.sketch);
+        // Delete takes a point's curves with it. A window or lasso must leave a point out
+        // if it leaves any of those curves out (#33163). With curves filtered out the user
+        // is picking points directly, as in a dialog that asks for points. A hidden curve
+        // (construction geometry switched off) cannot be taken at all, so its points stay
+        // pickable as before.
+        let whole_curves = app.dialog.is_none() && !bx.crossing && !off("sketch_points");
+        let mut points_on_missed_curves = std::collections::HashSet::new();
         for (i, c) in ss.sketch.curves.iter().enumerate().filter(|_| !off("sketch") && !off("sketch_curves")) {
             if accepts
                 .is_some_and(|a| a & crate::selection::CURVES == 0 && (a & crate::selection::AXES == 0 || !matches!(c.kind, CurveKind::Line { .. })))
@@ -14984,6 +14991,8 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
             }
             if box_takes_curve(app, ss, i, proj, &bx, selected_handle) {
                 out.push(Sel::SketchCurve { id: c.id.clone(), sketch: None });
+            } else if whole_curves {
+                points_on_missed_curves.extend(c.kind.point_ids());
             }
         }
         // Its 3D lines, arcs and splines, as a click takes them (window: wholly on screen and
@@ -15001,6 +15010,7 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
         for (i, p) in ss.sketch.points.iter().enumerate().filter(|_| !off("sketch") && !off("sketch_points")) {
             if accepts.is_none_or(|a| a & crate::selection::SKETCH_POINTS != 0)
                 && i != 0
+                && !points_on_missed_curves.contains(&i)
                 && visible.takes(p)
                 && bx.takes(&to2(&[ss.plane.to_world(p.pos)]))
             {
@@ -17077,6 +17087,66 @@ mod tests {
         box_select(&mut h.app, &proj, BoxSel::from_drag(screen(97.0, 3.0), screen(113.0, -3.0)), false, true);
         assert_eq!(h.app.session.selection, [Sel::ExternalSketchCurve { sketch, id }]);
         assert_eq!(crate::brush_3d::copy_strokes(&h.app).unwrap()[0].points, [[100.0, 0.0, 0.0], [110.0, 0.0, 0.0]]);
+    }
+
+    /// #33163: a window around one end of a line must not let Delete take the line.
+    #[test]
+    fn sketch_window_leaves_a_partial_line_but_takes_a_standalone_point() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let sid = h.app.session.active_sketch.unwrap();
+        h.app.run("sketch.line", json!({"points":[[10,10],[50,10]],"infer":false})).unwrap();
+        h.app.run("sketch.point", json!({"point":[15,20],"id":"solo"})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.call("ui.camera", json!({"target":[30,15,0],"distance":200}));
+        let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+        let screen = |x, y| proj.to_screen(Vec3::new(x, y, 0.0)).unwrap();
+        let (a, b) = (screen(5.0, 15.0), screen(20.0, 5.0));
+        box_select(&mut h.app, &proj, BoxSel::from_drag(a, b), false, true);
+        assert!(h.app.session.selection.is_empty(), "the end alone does not take the line");
+        box_select(&mut h.app, &proj, BoxSel::lasso(&[a, pos2(b.x, a.y), b, pos2(a.x, b.y)]), false, true);
+        assert!(h.app.session.selection.is_empty(), "a lasso also needs the whole line");
+
+        box_select(&mut h.app, &proj, BoxSel::from_drag(screen(5.0, 25.0), b), false, true);
+        assert_eq!(h.app.session.selection, [Sel::SketchPoint { id: "solo".into() }]);
+        delete_selection(&mut h.app);
+        let sk = h.app.session.doc.sketch(sid).unwrap();
+        assert!(sk.point_index("solo").is_none());
+        assert_eq!(sk.curves.len(), 1);
+        let line = Sel::SketchCurve { id: sk.curves[0].id.clone(), sketch: None };
+
+        box_select(&mut h.app, &proj, BoxSel::from_drag(b, a), false, true);
+        assert!(h.app.session.selection.contains(&line), "crossing still takes the line");
+        h.app.ui.pick_off.push("sketch_curves".into());
+        box_select(&mut h.app, &proj, BoxSel::from_drag(a, b), false, true);
+        assert!(matches!(h.app.session.selection.as_slice(), [Sel::SketchPoint { .. }]), "explicit point selection");
+    }
+
+    #[test]
+    fn sketch_window_keeps_a_shared_end_and_a_circle_centre_with_their_unpicked_curves() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+        let sid = h.app.session.active_sketch.unwrap();
+        h.app.run("sketch.line", json!({"points":[[10,10],[20,10],[50,10]],"infer":false})).unwrap();
+        h.app.run("sketch.circle.center", json!({"center":[15,30],"radius":10,"id":"ring"})).unwrap();
+        h.call("ui.view", json!({"view":"top"}));
+        h.call("ui.camera", json!({"target":[25,20,0],"distance":200}));
+        let proj = projection(&h.app, h.app.viewport.rect.unwrap());
+        let screen = |x, y| proj.to_screen(Vec3::new(x, y, 0.0)).unwrap();
+        let sk = h.app.session.doc.sketch(sid).unwrap();
+        let first = Sel::SketchCurve { id: sk.curves[0].id.clone(), sketch: None };
+        let end = Sel::SketchPoint { id: sk.points[sk.curves[0].kind.ends().unwrap().0].id.clone() };
+        let other = sk.curves[1].id.clone();
+        box_select(&mut h.app, &proj, BoxSel::from_drag(screen(7.0, 35.0), screen(23.0, 5.0)), false, true);
+        assert_eq!(h.app.session.selection, [first, end]);
+        delete_selection(&mut h.app);
+        let sk = h.app.session.doc.sketch(sid).unwrap();
+        assert_eq!(sk.curves.len(), 2);
+        assert!(sk.curve_index(&other).is_some());
+        assert!(sk.curve_index("ring").is_some());
+
+        box_select(&mut h.app, &proj, BoxSel::from_drag(screen(1.0, 45.0), screen(30.0, 15.0)), false, true);
+        assert!(matches!(h.app.session.selection.as_slice(), [Sel::SketchCurve { .. }, Sel::SketchPoint { .. }]));
     }
 
     /// #24178: a box in the sketch being edited takes its 3D lines and arcs as it takes the
