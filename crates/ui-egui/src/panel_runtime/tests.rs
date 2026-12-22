@@ -15422,6 +15422,27 @@ fn plugin_panels_unknown_widgets_draw_a_newer_host_placeholder() {
     assert!(crate::test_support::text_shapes(&output).any(|shape| shape.galley.job.text == tr!("ui.plugin_panel_newer")));
 }
 
+/// `ui_version` 3 isn't offered yet: none of such a panel's entries would run (#36013). Its panel says
+/// it needs a newer app, as 0.69.1 says, and has nothing to press. The same button in a `ui_version` 2
+/// panel is drawn.
+#[test]
+fn a_version_3_controls_panel_says_it_needs_a_newer_app() {
+    use solidcraft_engine::plugin::ui::*;
+    let button = |version: u32, more: serde_json::Value| {
+        let mut root = serde_json::json!({"control": "button", "id": "post", "label": "Post", "on_press": "show"});
+        root.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let mut panel = plugin_table_snapshot();
+        panel.ui_version = version;
+        panel.panel.layout = Layout { root: 0, nodes: vec![Node { widget: Widget::Controls(ControlsSpec { root }) }] };
+        let output = crate::test_support::frame(&crate::fonts::test_context(), Default::default(), |ui| {
+            super::plugin::draw(ui, &panel, 0, &mut Vec::new(), "in", 0);
+        });
+        crate::test_support::text_shapes(&output).map(|shape| shape.galley.job.text.clone()).collect::<Vec<_>>()
+    };
+    assert_eq!(button(3, serde_json::json!({"options": "primary"})), [tr!("ui.plugin_panel_newer")]);
+    assert_eq!(button(2, serde_json::json!({"tone": "primary"})), ["Post"]);
+}
+
 #[test]
 fn production_browser_and_history_mount_existing_content_once_and_preserve_combined_history() {
     for combined in [false, true] {

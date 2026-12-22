@@ -7,7 +7,9 @@
 > `FnOnce(&mut Ui)` is `children`, and the function's doc comment is its description. The one
 > schema is generated from those signatures with schemars. Version 2 trees are rewritten into kit
 > calls by `plugin_ui/legacy.rs`, which never grows. Sections below that describe the marker list
-> and per-version schemas are kept for history.
+> and per-version schemas are kept for history. Version 3 is built but not offered to plugins yet
+> (`craft_plugin::ui::UI_VERSION` is 2): the component interface has no `controls` widget, so none of
+> such a panel's entries would run (#36013).
 
 Status: asked for by the owner on 2026-11-28. This note replaces the hand-written widget list of
 [RFC 0015](../rfcs/0015-plugin-ui-workspaces.md) section 1 with a vocabulary generated from the UI

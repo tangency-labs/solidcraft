@@ -1734,39 +1734,36 @@ succeeds. On its next run the plugin can read that failure itself: the command
 `{"failure": null}` when there is none. List it in `runtime.commands`; it needs no command group.
 The host keeps one failure per plugin, in memory only, and forgets it when the app closes.
 
-### Panels from the UI kit itself (preview)
+### Panels from the UI kit's own controls (preview)
 
-With `"ui_version": 3`, a layout node may be a `controls` widget: a tree of calls to the app's own
-UI kit functions, drawn by exactly the code the built-in panels use. `control` names the kit
-function and the other keys are its parameters by name, read by the kit's own types. Every
-function and its parameters is listed in
-[crates/ui-kit/plugin-ui/controls.md](../crates/ui-kit/plugin-ui/controls.md) and in the JSON Schema
-[crates/ui-kit/plugin-ui/solidcraft-ui.schema.json](../crates/ui-kit/plugin-ui/solidcraft-ui.schema.json),
-both generated from the kit. The design is in [design/plugin-ui.md](design/plugin-ui.md).
+With `"ui_version": 2`, a layout node may be a `controls` widget: a tree of the app's own UI kit
+controls, drawn by the same functions as the built-in panels. The design is in
+[design/plugin-ui.md](design/plugin-ui.md), and every control with its props is in the JSON Schema
+[crates/ui-kit/plugin-ui/solidcraft-ui.v2.schema.json](../crates/ui-kit/plugin-ui/solidcraft-ui.v2.schema.json).
 
 ```json
 {"widget": {"controls": {"root":
   {"control": "column", "id": "setup", "children": [
-    {"control": "text", "id": "lesson", "text": "Coolant keeps the tool cool.", "style": {"note": "lesson"}},
-    {"control": "image", "id": "figure", "source": "pictures/coolant.png", "alt": "Coolant on a drill"},
     {"control": "checkbox", "id": "coolant", "label": "Coolant", "value": {"bind": "/coolant"}, "on_change": "set-coolant"},
-    {"control": "button", "id": "post", "label": "Post", "options": "primary", "on_press": "post"}
+    {"control": "button", "id": "post", "label": "Post", "tone": "primary", "on_press": "post"}
   ]}
 }}}
 ```
 
-Each node has a `control` and an `id` unique in the panel, and may have `enabled` (a flag or a
-binding). Any parameter may be `{"bind": "/path"}` into the panel's data. A parameter the kit
-function takes as `&mut` is the control's value: it is sent with `on_change` once per user action.
-`on_press` and `on_change` name entries in `runtime.entries`; the event's `path` is the node's id.
-An `image` reads a PNG inside the plugin's package: a relative path of plain names separated by
-`/`, no links, at most 512 KiB and 1024 pixels on a side; its `alt` text shows until it is read and
-when it can't be. A tree naming a function the app doesn't have,
-or a parameter it doesn't take, draws the "needs a newer SolidCraft" placeholder. UI version 2
-trees (`label`, `button` with `tone`, `slider` with `label`/`min`/`max`) keep working: the host
-rewrites them into kit calls with the same events and values. Their schema and Rust builders stay,
-frozen, in [solidcraft-ui.v2.schema.json](../crates/ui-kit/plugin-ui/solidcraft-ui.v2.schema.json) and
-[solidcraft_ui.rs](../crates/ui-kit/plugin-ui/solidcraft_ui.rs).
+For now a `controls` layout is declared in `plugin.json` only: the WIT `ui` records have no
+`controls` case yet, so a component's `ui-provider.describe` can't return one, and the entries of a
+plugin with such a panel don't run (#36013). Each node has a
+`control` and an `id` that is unique in the panel. A prop is a flag, a number,
+text or `{"bind": "/path"}` into the panel's data. `on_press` and `on_change` name entries in
+`runtime.entries` (entry names use dashes, like `set-coolant`); the event's `path` is the node's id, and a change carries the new value. A tree
+naming a control or prop the app doesn't have draws the "needs a newer SolidCraft" placeholder.
+Rust plugins can build the tree with the `panel!` macro in
+[crates/ui-kit/plugin-ui/solidcraft_ui.rs](../crates/ui-kit/plugin-ui/solidcraft_ui.rs). Up to 512 nodes and
+16 levels.
+
+`"ui_version": 3` is not available yet: its panels show "This panel needs a newer SolidCraft". It will
+take a tree of calls to the kit's own functions, listed in
+[crates/ui-kit/plugin-ui/controls.md](../crates/ui-kit/plugin-ui/controls.md).
 
 ## Live screens on a face
 

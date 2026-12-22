@@ -60,7 +60,7 @@ fn host<'a>(prefix: &'a str, data: &'a dyn Fn(&str) -> Option<Value>) -> Host<'a
 fn generated_plugin_ui_files_are_current() {
     let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("plugin-ui");
     let mut list = String::from(
-        "# Plugin UI controls\n\nGenerated from the kit's `#[plugin]` functions by `cargo xtask plugin-ui`. Each control is the kit function of its name; its args are the function's parameters.\n\n",
+        "# Plugin UI controls\n\nGenerated from the kit's `#[plugin]` functions by `cargo xtask plugin-ui`. Each control is the kit function of its name; its args are the function's parameters. This is `ui_version` 3, which plugins can't use yet.\n\n",
     );
     for export in KIT {
         let args: Vec<String> = export
@@ -93,7 +93,7 @@ fn generated_plugin_ui_files_are_current() {
 #[test]
 fn a_tree_outside_the_kit_is_refused_by_name() {
     assert_eq!(check(&kit_panel(), &declared), Ok(()));
-    assert_eq!(check(&legacy::upgrade(&v2_panel(), "plugin-panel:drill:main"), &declared), Ok(()));
+    assert_eq!(check(&legacy::upgrade(&v2_panel(), "plugin-panel:drill:main").unwrap(), &declared), Ok(()));
     let refused = |tree: Value| check(&tree, &declared).unwrap_err();
     assert_eq!(refused(json!({"control": "webview", "id": "a"})), Refusal::UnknownControl { control: "webview".into() });
     assert_eq!(
@@ -413,9 +413,13 @@ fn a_picture_is_drawn_when_the_host_has_it() {
 #[test]
 fn a_version_2_tree_outside_its_vocabulary_is_still_refused() {
     let entry = |name: &str| V2_ENTRIES.contains(&name);
-    let checked = |tree: Value| check(&legacy::upgrade(&tree, "plugin-panel:x:y"), &entry);
+    let checked = |tree: Value| check(&legacy::upgrade(&tree, "plugin-panel:x:y")?, &entry);
     assert_eq!(checked(v2_manifest_tree()), Ok(()));
-    assert_eq!(checked(json!({"control": "webview", "id": "a"})), Err(Refusal::UnknownControl { control: "webview".into() }));
+    // `text`, `image` and the like are kit controls, but not version 2's.
+    for control in ["webview", "text", "image", "row", "section", "text_area"] {
+        let tree = json!({"control": "column", "id": "c", "children": [{"control": control, "id": "a"}]});
+        assert_eq!(checked(tree), Err(Refusal::UnknownControl { control: control.into() }));
+    }
     assert_eq!(
         checked(json!({"control": "button", "id": "a", "label": "Go", "color": "red"})),
         Err(Refusal::UnknownProp { control: "button".into(), prop: "color".into() })
@@ -472,7 +476,7 @@ fn drawn(tree: &Value, version: u32) -> Result<usize, Refusal> {
 fn the_size_limits_count_the_tree_the_plugin_wrote() {
     let label = |index: usize| json!({"control": "label", "id": format!("n{index}"), "text": "x"});
     let slider = |index: usize| json!({"control": "slider", "id": format!("n{index}"), "label": "x", "value": 0.5});
-    let button = |index: usize| json!({"control": "button", "id": format!("n{index}"), "label": "x"});
+    let button = |index: usize| json!({"control": "button", "id": format!("n{index}"), "label": "x", "options": "normal"});
     // With the column that holds them: 512 nodes at most.
     for count in [255, 256, 510, 511] {
         assert_eq!(drawn(&column_of(count, label), 2), Ok(count), "{count} labels");

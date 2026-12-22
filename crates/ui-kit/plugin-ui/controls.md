@@ -1,6 +1,6 @@
 # Plugin UI controls
 
-Generated from the kit's `#[plugin]` functions by `cargo xtask plugin-ui`. Each control is the kit function of its name; its args are the function's parameters.
+Generated from the kit's `#[plugin]` functions by `cargo xtask plugin-ui`. Each control is the kit function of its name; its args are the function's parameters. This is `ui_version` 3, which plugins can't use yet.
 
 - **`column`**(`children`): Its children, one under the other.
 - **`line`**(`children`): Its children side by side, wrapping when the panel is narrow.

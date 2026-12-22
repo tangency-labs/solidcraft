@@ -538,7 +538,7 @@ pub fn draw(ui: &mut egui::Ui, root: &Value, version: u32, host: &Host<'_>, entr
     check_size(root, 0, &mut 0)?;
     let upgraded;
     let root = if version < VERSION {
-        upgraded = legacy::upgrade(root, host.prefix);
+        upgraded = legacy::upgrade(root, host.prefix)?;
         &upgraded
     } else {
         root
