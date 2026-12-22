@@ -16,10 +16,12 @@
 # workflow (the `ci-merge` profile there). The reference tests and the doc tests run in the merge queue, on main and nightly, not
 # on pull requests (the fast lane, in Select checks); a break there is fixed forward on main. The
 # Windows jobs (D3D12 shaders and app startup) run nightly, and in the merge queue only for a group
-# that changes what they exercise. The wasm check and browser smoke (up to 45 minutes) run nightly and in
+# that changes what they exercise. Windows Clippy (windows-check.yml, cross-checked on Linux) runs for
+# every approved pull request, merge group and batch that changes code, so no change lands that does
+# not compile for Windows. The wasm check and browser smoke (up to 45 minutes) run nightly and in
 # the merge queue for a group that touches app dependencies, the web app, assets or the browser
-# tests, not on pull requests, so pull request CI stays fast. Dependency advisories run nightly
-# and on any pull request or merge group that changes Cargo.lock or a Cargo.toml. Only main saves the build caches; pull requests restore them.
+# tests, not on pull requests, so pull request CI stays fast. Dependency checks (advisories, bans, sources) run nightly
+# and on any pull request or merge group that changes Cargo.lock, a Cargo.toml or deny.toml. Only main saves the build caches; pull requests restore them.
 # sccache is on a Blacksmith sticky disk that only main commits. So is each build job's target/
 # (WARM_TARGET below): every push to main builds them, a push the queue already tested without
 # running the tests (`warm`), and every other run starts from main's latest build and recompiles
@@ -39,9 +41,10 @@
 # Select checks, the format and repository checks and a quick compile. Adding the label (after
 # review) runs everything above, and every later push to the PR does too, except a push that only
 # merges main into a change that already passed (scripts/ci/main_merge.py): it carries that
-# result and runs the repository checks. Merge groups, the nightly run and Run workflow are not
-# pull requests and always run the full suite, except a merge group or batch of documentation only
-# (*.md and docs/, nothing a crate reads), which runs the repository checks only.
+# result and runs the repository checks. Merge groups and batches test what their diff reaches, as
+# a pull request does (scripts/ci/affected.py: the changed packages and their dependents, or the
+# whole workspace for a change that can reach every package), and a group that reaches no code runs
+# the repository checks only. The nightly run and Run workflow always run the full suite.
 # On a pull request the heavy jobs also wait for the cheap gate, Format and repository checks and
 # Native Linux Clippy (see `checks`), and are skipped when either fails: the fix's push runs them.
 # Everything else runs them side by side, as the merge queue and batches must not wait.
@@ -134,6 +137,9 @@ env:
   # `warm`); every other run mounts a clone of main's latest and never writes back.
   # scripts/ci/warm_target.py marks the files that differ from the tree the disk was built from,
   # so Cargo rebuilds only those crates and their dependents. Change this to start every disk afresh.
+  # rust-cache cleans the target directory it knows before it saves, even with cache-targets off, which
+  # deleted our crates and the index from the disk after every change of dependencies: each of these
+  # jobs points it at target/not-cached, which does not exist.
   WARM_TARGET: target-v1
   # sccache's server stops after 10 idle minutes by default, so the statistics printed after
   # the tests (often longer than that) came from a new, empty server.
@@ -141,10 +147,11 @@ env:
 
 jobs:
   dependency-advisories:
-    # Nightly and by hand: advisories, bans and sources for everything. A pull request or merge
-    # group that changes Cargo.lock or a Cargo.toml (Select checks' `deps`) checks the advisories
-    # only, so a dependency with a known vulnerability is caught before it lands, not the next
-    # morning; other pull requests skip it. `ci` requires it whenever `deps` is true.
+    # Advisories, bans (including deny.toml's build-script allow-list) and sources, nightly, by
+    # hand, and on a pull request or merge group that changes Cargo.lock, a Cargo.toml or deny.toml
+    # (Select checks' `deps`), so a dependency with a known vulnerability or a new build script is
+    # caught before it lands, not the next morning; other pull requests skip it. `ci` requires it
+    # whenever `deps` is true. docs/dependencies.md has the policy.
     name: Dependency advisories
     needs: changes
     if: ${{ !cancelled() && (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.deps == 'true') }}
@@ -156,13 +163,9 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.99.1
       - name: Install advisory scanner
         run: cargo install cargo-deny --version 0.20.2 --locked
+      # deny.toml denies unmaintained crates; they are reported, not fatal.
       - name: Check locked dependencies
-        if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
         run: cargo deny --locked check --warn unmaintained advisories bans sources
-      # deny.toml denies unmaintained crates; like the nightly, they are reported, not fatal.
-      - name: Check advisories for the changed dependencies
-        if: github.event_name != 'schedule' && github.event_name != 'workflow_dispatch'
-        run: cargo deny --locked check --warn unmaintained advisories
 
   changes:
     name: Select checks
@@ -279,22 +282,32 @@ jobs:
             packages=$(sed -n 's/^packages=//p' "$RUNNER_TEMP/ci-affected")
           }
           # Whether the NUL-separated paths in $1 (the diff $2) reach what the Windows D3D12 jobs
-          # exercise: the GPU crate and its shaders, the window runner and GPU recovery (crates/window-gpu), the app and its startup, the viewport's wgpu
-          # glue, the vendored egui, winit (its Windows event loop builds only there),
+          # exercise: the GPU crate and its shaders, the window runner and GPU recovery (crates/window-gpu),
+          # the app and its startup, the 3D view and its shaders (crates/viewport-gpu, crates/viewport-egui
+          # and any crate's .wgsl: how long they compile decides how soon the app shows a frame), the
+          # viewport's wgpu glue, the vendored egui, winit (its Windows event loop builds only there),
           # the title bar's hit test (the window chrome and the app bar's title-bar module, which
           # the app's Windows-only window procedure answers from), their scripts, the control
-          # server (its refusals, #10967), or a lockfile change that moves the graphics stack
-          # (wgpu, naga, egui, winit, windows). Pull requests and merge groups share it.
+          # server (its refusals, #10967), the code that sizes, moves and pops out windows, a changed
+          # line of app or crate code that names Windows (`cfg(windows)`, its APIs; not in tests), or
+          # a lockfile change that moves the graphics stack (wgpu, naga, egui, winit, windows). Pull
+          # requests and merge groups share it.
           windows_paths() {
             while IFS= read -r -d '' path; do
               case "$path" in
-                crates/gpu/*|crates/window-gpu/*|crates/ui-kit/src/window_chrome*|crates/ui-egui/src/titlebar.rs|vendor/winit/*|apps/solidcraft/*|crates/ui-egui/src/gpu.rs|vendor/egui/*|crates/control/src/server.rs) windows=true ;;
+                crates/gpu/*|crates/window-gpu/*|crates/viewport-gpu/*|crates/viewport-egui/*|crates/*.wgsl|crates/ui-kit/src/window_chrome*|crates/ui-egui/src/titlebar.rs|vendor/winit/*|apps/solidcraft/*|crates/ui-egui/src/gpu.rs|vendor/egui/*|crates/control/src/server.rs) windows=true ;;
+                crates/ui-kit/src/window_*|crates/control-egui/src/window.rs|crates/ui-egui/src/view_window*|crates/ui-egui/src/new_window.rs|crates/ui-egui/src/small_window.rs) windows=true ;;
                 tools/windows-*.ps1|.github/workflows/ci.yml|rust-toolchain*|.cargo/*) windows=true ;;
               esac
             done < "$1"
             if [ "$windows" = false ] && grep -qxz 'Cargo.lock' "$1" \
               && git diff "$2" -- Cargo.lock \
                 | grep -Eq '^[ +-]name = "(wgpu[a-z_-]*|naga|egui[a-z_-]*|eframe|winit|windows[a-z_-]*|d3d12)"'; then
+              windows=true
+            fi
+            # Read to the end (no -q): under pipefail, a grep that stops early fails a large diff.
+            if [ "$windows" = false ] && git diff "$2" -- 'apps/*.rs' 'crates/*.rs' ':!*tests*' \
+              | grep -E '^[+-].*(cfg.*windows|windows_sys|windows::)' > /dev/null; then
               windows=true
             fi
           }
@@ -310,8 +323,8 @@ jobs:
               esac
             done < "$1"
           }
-          # Whether the NUL-separated paths in $1 change the dependencies (Cargo.lock or any
-          # Cargo.toml: deps), and whether they reach what `cargo xtask wasm` compiles (wasm): the
+          # Whether the NUL-separated paths in $1 change the dependencies (Cargo.lock, any
+          # Cargo.toml or deny.toml: deps), and whether they reach what `cargo xtask wasm` compiles (wasm): the
           # crates below the apps, the web app, the vendored crates, the manifests and lockfile, the
           # toolchain and cargo config, and this workflow. #8227 put a native-only call in
           # crates/ui-egui and the merge queue passed it, because nothing built for wasm there.
@@ -319,7 +332,7 @@ jobs:
           deps_wasm_paths() {
             while IFS= read -r -d '' path; do
               case "$path" in
-                Cargo.lock|Cargo.toml|*/Cargo.toml) deps=true ;;
+                Cargo.lock|Cargo.toml|*/Cargo.toml|deny.toml) deps=true ;;
               esac
               case "$path" in
                 crates/*|apps/solidcraft-web/*|assets/*|xtask/*|vendor/*|solidcore/*|Cargo.lock|Cargo.toml|rust-toolchain*|.cargo/*|.github/workflows/ci.yml|docs/book/plugin-examples/*|docs/book/src/dev/plugins.md) wasm=true ;;
@@ -398,7 +411,10 @@ jobs:
             # The queue lands the very commit its merge_group run tested (Tickets' batches: the very
             # commit their batch/** push run tested). If that run passed, testing the push again
             # proves nothing new; otherwise (a merge that skipped the queue, or the API cannot
-            # answer) test everything.
+            # answer) test it. A release's batch (batch/*-release-jump) tests nothing (see
+            # release_batch), so its run does not count: the push after a release is main's canary,
+            # testing what the release changed (2026-12-20: 0.69.0's format fold broke a sheet test,
+            # its batch and main's push tested nothing, and every batch after it went red).
             # The API through curl and grep, which every runner image has.
             if [ -z "$cache_key" ]; then
               tested=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
@@ -407,7 +423,7 @@ jobs:
               if [ "${tested:-0}" -eq 0 ]; then
                 tested=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
                   "https://api.github.com/repos/$REPO/actions/workflows/ci.yml/runs?event=push&head_sha=$PUSH_SHA&status=success&per_page=100" \
-                  | grep -c '"head_branch": *"batch/' || echo 0)
+                  | grep -o '"head_branch": *"batch/[^"]*"' | grep -vc -- '-release-jump"' || true)
               fi
             fi
             # A release's version PR changes Cargo.lock (a cache key) and its batch already passed this very
@@ -420,7 +436,7 @@ jobs:
               if [ -n "$release" ]; then
                 tested=$(curl -fsS -H "Authorization: Bearer $GH_TOKEN" -H "Accept: application/vnd.github+json" \
                   "https://api.github.com/repos/$REPO/actions/workflows/ci.yml/runs?event=push&head_sha=$PUSH_SHA&status=success&per_page=100" \
-                  | grep -c '"head_branch": *"batch/' || echo 0)
+                  | grep -o '"head_branch": *"batch/[^"]*"' | grep -vc -- '-release-jump"' || true)
                 if [ "${tested:-0}" -gt 0 ]; then
                   echo "Release $release: its batch already tested $PUSH_SHA; the cache key change ($cache_key) only rebuilds the caches."
                   cache_key=
@@ -442,10 +458,17 @@ jobs:
                 | grep -o '"head_sha": *"[0-9a-f]*"' | head -n 1 | grep -o '[0-9a-f]\{40\}') \
               && [ -n "$tested" ] && git merge-base --is-ancestor "$tested" "$PUSH_SHA" \
               && git diff --no-renames --name-only -z "$tested" "$PUSH_SHA" > "$RUNNER_TEMP/ci-paths" \
-              && select_packages "$RUNNER_TEMP/ci-paths" && [ "$full" != true ] && [ -z "$packages" ]; then
+              && select_packages "$RUNNER_TEMP/ci-paths" && [ "$full" != true ]; then
               # Nothing a build reads changed since the last push to this branch whose run passed (the
-              # push before may never have run: a newer push cancels a waiting one).
-              echo "$tested..$PUSH_SHA changes no code: repository checks only."
+              # push before may never have run: a newer push cancels a waiting one): repository checks.
+              # Else the packages it reaches (scripts/ci/affected.py), as a pull request would: an
+              # untested landing (a release, a merge outside the batcher) gets its native checks.
+              if [ -z "$packages" ]; then
+                echo "$tested..$PUSH_SHA changes no code: repository checks only."
+              else
+                echo "$tested..$PUSH_SHA was not tested by a batch: native checks for the affected packages: $packages"
+                native=true
+              fi
             else
               # Code changed (or the push can't be compared): main runs everything but Windows.
               # The merge queue ran Windows for the changes that reach it, and the nightly runs it
@@ -479,33 +502,29 @@ jobs:
               if [ "$gpu_paths" = false ] && group_has_render_label "$GROUP_BASE_SHA..$GROUP_HEAD_SHA"; then
                 gpu_paths=true
               fi
-              # A group of documentation only (every path a *.md file or under docs/, the plugin
-              # example crates aside, and nothing scripts/ci/affected.py maps to a package): the
-              # repository checks only, as such a pull request gets. The full suite proves nothing new
-              # for it, and main's push after it only warms the caches.
-              docs_only=false
+              # The native checks test what the group's diff reaches, as on a pull request
+              # (scripts/ci/affected.py): the packages it changes and every package that depends on
+              # them, or the whole workspace for anything that can reach every package (Cargo.toml,
+              # Cargo.lock, ci.yml, scripts/, .cargo/, the vendored kernel, a path no package owns).
+              # The diff is every pull request in the batch and in any unlanded batch below it, so a
+              # change in one crate and its users in another are tested together. A group that
+              # reaches no code (documentation, packaging, the other workflows, the bots' scripts)
+              # runs the repository checks only, plus the wasm job when it touches the plugin guide
+              # or its examples. Main's push after the batch only warms the caches, and the nightly
+              # runs the whole suite whatever the batches selected.
               if [ -s "$RUNNER_TEMP/ci-paths" ]; then
-                docs_only=true
-                while IFS= read -r -d '' path; do
-                  case "$path" in
-                    docs/book/plugin-examples/*) docs_only=false ;;
-                    *.md|docs/*) ;;
-                    *) docs_only=false ;;
-                  esac
-                done < "$RUNNER_TEMP/ci-paths"
-              fi
-              if [ "$docs_only" = true ]; then
                 select_packages "$RUNNER_TEMP/ci-paths"
-                if [ "$full" != true ] && [ -z "$packages" ]; then
-                  echo "Documentation only: repository checks only, no native jobs."
-                  native=false
-                  windows=false
-                  gpu_paths=false
-                  deps=false
-                  wasm=false
-                fi
+              fi
+              if [ "$full" != true ] && [ -z "$packages" ]; then
+                echo "No code changed: repository checks only, no native jobs."
+                native=false
+                windows=false
+                gpu_paths=false
+                deps=false
                 full=true
                 packages=
+              elif [ "$full" != true ]; then
+                echo "Native checks for the affected packages: $packages"
               fi
             else
               windows=true
@@ -565,7 +584,7 @@ jobs:
             git diff --no-renames --name-only -z "$BASE_SHA...$HEAD_SHA" > "$RUNNER_TEMP/ci-paths"
             # Computed as for a merge group, then turned off below (the fast lane).
             windows_paths "$RUNNER_TEMP/ci-paths" "$BASE_SHA...$HEAD_SHA"
-            # The advisories run on the pull request itself (it builds nothing of ours: about two minutes, most of it installing cargo-deny);
+            # The dependency checks run on the pull request itself (they build nothing of ours: about two minutes, most of it installing cargo-deny);
             # the wasm build and browser smoke wait for the merge queue (and the nightly), so pull
             # request CI stays fast.
             deps_wasm_paths "$RUNNER_TEMP/ci-paths"
@@ -581,10 +600,11 @@ jobs:
           # The reference tests replay recipes through solidcraft-cli: needed when it, or anything
           # it depends on, is selected.
           oracle=$native
-          if [ "$EVENT_NAME" = pull_request ] && [ "$full" != true ]; then
+          if { [ "$EVENT_NAME" = pull_request ] || [ "$EVENT_NAME" = merge_group ]; } && [ "$full" != true ]; then
             case " $packages " in *" solidcraft-cli "*) ;; *) oracle=false ;; esac
           fi
-          # The pull request fast lane: Windows, the reference tests and the doc tests run on main
+          # The pull request fast lane: the Windows app and shader jobs (Windows Clippy does run), the
+          # reference tests and the doc tests run on main
           # (and the nightly), not on every pull request push; a break there is fixed forward on
           # main. Over three days of pull requests the doc tests were the only failing job 3 times
           # in about 7,900 runner-minutes, and the reference tests never were.
@@ -900,6 +920,7 @@ jobs:
       # The registry and git checkouts only: target/ is on the disk above.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
+          workspaces: ". -> target/not-cached"
           key: quick-compile
           cache-targets: "false"
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
@@ -937,6 +958,7 @@ jobs:
       # The registry and git checkouts only: target/ is on the disk above.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
+          workspaces: ". -> target/not-cached"
           key: native-clippy
           cache-targets: "false"
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
@@ -1010,6 +1032,7 @@ jobs:
       # The registry and git checkouts only: target/ is on the disk above.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
+          workspaces: ". -> target/not-cached"
           key: native-shared
           cache-targets: "false"
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
@@ -1174,6 +1197,7 @@ jobs:
       # The registry and git checkouts only: target/ is on the disk above.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
+          workspaces: ". -> target/not-cached"
           key: native-tests
           cache-targets: "false"
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
@@ -1894,6 +1918,16 @@ jobs:
       # The rig's result-number check downloads main's recorded results (another run's artifacts).
       actions: read
 
+  # The workspace compiles and passes Clippy for Windows (cross-checked on Linux): with the native
+  # checks, and on every push to main that builds (`warm`), which keeps its target/ disk current.
+  windows-check:
+    name: Windows check
+    needs: [changes, checks, clippy]
+    if: ${{ !cancelled() && needs.changes.result == 'success' && (github.event_name != 'pull_request' || (needs.checks.result == 'success' && contains(fromJSON('["success", "skipped"]'), needs.clippy.result))) && (needs.changes.outputs.native == 'true' || needs.changes.outputs.warm == 'true') }}
+    uses: ./.github/workflows/windows-check.yml
+    permissions:
+      contents: read
+
   # A build without the `usage-stats` feature (distribution packagers, universities; see
   # docs/privacy.md) compiles usage statistics out: the app and the web app build, and the app's
   # binary holds no trace of the endpoint.
@@ -1923,6 +1957,7 @@ jobs:
       # The registry and git checkouts only: target/ is on the disk above.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
+          workspaces: ". -> target/not-cached"
           key: no-usage-stats
           cache-targets: "false"
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
@@ -1966,7 +2001,7 @@ jobs:
     # commit's real run instead: the merge queue reads `ci` from the newest run of a commit, so a
     # run without a passing `ci` would block a pull request that passed (#1850, #3182, #3252).
     name: ci
-    needs: [changes, checks, checks-queue, quick-compile, clippy, clippy-queue, shared-crates, build-tests, tests, gpu-path-tests, doc-tests, oracle, windows-fxc, windows-build, windows-startup, dependency-advisories, wasm, solidcore, solidcore-tests, solidcore-standalone, kernel-rig, no-usage-stats, release-pr]
+    needs: [changes, checks, checks-queue, quick-compile, clippy, clippy-queue, shared-crates, build-tests, tests, gpu-path-tests, doc-tests, oracle, windows-fxc, windows-build, windows-startup, windows-check, dependency-advisories, wasm, solidcore, solidcore-tests, solidcore-standalone, kernel-rig, no-usage-stats, release-pr]
     if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.draft)
     runs-on: ${{ vars.CI_RUNNER || 'blacksmith-2vcpu-ubuntu-2404' }}
     permissions:
@@ -2069,6 +2104,7 @@ jobs:
           WINDOWS_FXC: ${{ needs.windows-fxc.result }}
           WINDOWS_BUILD: ${{ needs.windows-build.result }}
           WINDOWS_STARTUP: ${{ needs.windows-startup.result }}
+          WINDOWS_CHECK: ${{ needs.windows-check.result }}
           DEPS_RUN: ${{ needs.changes.outputs.deps }}
           ADVISORIES: ${{ needs.dependency-advisories.result }}
           WASM_RUN: ${{ needs.changes.outputs.wasm }}
@@ -2105,6 +2141,7 @@ jobs:
               test "$BUILD" = success
             fi
             test "$TESTS" = success
+            test "$WINDOWS_CHECK" = success
           fi
           if [ "$SHARED_RUN" = true ]; then
             test "$SHARED" = success
@@ -2128,7 +2165,7 @@ jobs:
             test "$WINDOWS_BUILD" = success
             test "$WINDOWS_STARTUP" = success
           fi
-          # Cargo.lock or a Cargo.toml changed on a pull request or in a merge group.
+          # Cargo.lock, a Cargo.toml or deny.toml changed on a pull request or in a merge group.
           if [ "$DEPS_RUN" = true ]; then
             test "$ADVISORIES" = success
           fi
@@ -2458,7 +2495,7 @@ jobs:
       # The registry and git checkouts only: solidcore/bin (its target-dir) is on the disk above.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          workspaces: "solidcore -> bin"
+          workspaces: "solidcore -> bin/not-cached"
           key: solidcore-tests
           cache-targets: "false"
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
