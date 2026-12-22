@@ -4516,14 +4516,16 @@ fn blend_impl_in(
                 // edge, as at the limit itself, not two surfaces a tolerance apart that the
                 // intersection would have to tell from one. A chamfer's bound is its offset's,
                 // not its distance's: chamfers are built at their own size, their planes meeting
-                // in one line either way
+                // in one line either way. Edges of several radii keep their own: the bound is
+                // one face's, and is no radius for the others
+                let one_size = each.iter().all(|r| each.first() == Some(r));
                 let at = match (&refused, kind) {
                     (
                         Error::TooLarge {
                             below: Some(bound), ..
                         },
                         Blend::Round,
-                    ) if bound.is_finite() && *bound > 0.0 => {
+                    ) if one_size && bound.is_finite() && *bound > 0.0 => {
                         vec![*bound; each.len()]
                     }
                     _ => each.clone(),
