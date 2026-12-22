@@ -187,7 +187,11 @@ fn a_click_takes_the_sketch_point_in_view_before_one_behind_the_part() {
         for click in clicks {
             h.step(&json!({"click": click})).unwrap();
         }
+        h.frames(2);
+        // The dialog says so while the points come from more than one sketch, and only then.
         let items = h.app.dialog.as_ref().unwrap().inputs[0].items.clone();
+        let note = crate::dialogs::hole_sketches_note(&h.app.session, h.app.dialog.as_ref().unwrap());
+        assert_eq!(note.is_some_and(|text| text.contains("Top, Bottom")), items.len() > 1, "{items:?}");
         h.step(&json!({"key": "Escape"})).unwrap();
         items
     };
