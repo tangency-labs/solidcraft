@@ -1776,6 +1776,17 @@ fn the_ribbons_revision_table_goes_on_the_sheet() {
     assert_eq!(s.drawing("test").unwrap().tables.len(), 1);
 }
 
+/// The first row placed with a revision table takes its date as any row does (#22084): one typed in
+/// the drawing's date format is saved as a day.
+#[test]
+fn a_revision_tables_first_row_saves_its_date_as_a_day() {
+    let mut s = assembly();
+    let sheet = sheet_of(&s);
+    s.execute("drawing.set", &json!({"dates": "day_month_year_slash"})).unwrap();
+    run(&mut s, REVISION_TABLE, json!({"sheet": sheet, "first": {"date": "03/04/2026"}}));
+    assert_eq!(s.drawing("test").unwrap().revisions.rows()[0].date, "2026-04-03");
+}
+
 /// A revision table placed with its first row clears the tables already on the sheet with that row
 /// in it: an empty revision table at the bottom left, then the ribbon's Revision Table with a first
 /// row. Both tables list the row, so both are a row taller; the new one stacks a gap above the
