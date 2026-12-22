@@ -3397,7 +3397,11 @@ fn editing_stages(
                 operation,
                 faces,
             )) {
-        probe_operands_self_intersection(kernels, primary, other, orig_slots).unwrap_or_default()
+        match probe_operands_self_intersection(kernels, primary, other, orig_slots) {
+            Ok(crossing) => crossing,
+            Err(error) if error.is_cancelled() => return Err(error),
+            Err(_) => None,
+        }
     } else {
         None
     };
