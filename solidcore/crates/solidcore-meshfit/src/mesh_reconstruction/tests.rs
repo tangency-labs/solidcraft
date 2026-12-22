@@ -935,16 +935,10 @@ fn triangle_orders(triangles: &[[u32; 3]]) -> Vec<Vec<[u32; 3]>> {
 /// A pyramid on a concave quadrilateral, its base split along the outside diagonal: the 10 mm2
 /// triangle lies on the 40 mm2 one and faces the other way. The two cancel to the concave
 /// quadrilateral of 30 mm2, one face (#33613). With the four sides and the apex 6 mm above, that
-/// is 5 faces on 8 edges and 5 vertices, and 30 * 6 / 3 = 60 mm3.
+/// is 5 faces on 8 edges and 5 vertices, and 30 * 6 / 3 = 60 mm3. With the fold's corner 1e-5 mm
+/// in from the diagonal the base is 5 * (8 - 1e-5) mm2; its two sides apart were refused.
 #[test]
 fn a_fold_in_a_flat_face_cancels_to_the_area_that_is_left() {
-    let positions = vec![
-        Vec3::ZERO,
-        Vec3::new(5., 8., 0.),
-        Vec3::new(10., 0., 0.),
-        Vec3::new(5., 2., 0.),
-        Vec3::new(5., 4., 6.),
-    ];
     let triangles = [
         [0, 2, 3],
         [0, 1, 2],
@@ -953,12 +947,24 @@ fn a_fold_in_a_flat_face_cancels_to_the_area_that_is_left() {
         [3, 2, 4],
         [0, 3, 4],
     ];
-    for order in triangle_orders(&triangles) {
-        let mut k = Kernel::default();
-        let result = reconstruct(&mut k, &positions, &order, 0.05).unwrap();
-        assert_eq!(result.kind, ReconstructionKind::Faceted, "{order:?}");
-        assert_eq!(topology_counts(&result.body), [5, 8, 5, 5], "{order:?}");
-        assert_volume(&mut k, &mut { result.body }, 60., 1e-7);
+    for corner in [2., 1e-5] {
+        let positions = [
+            Vec3::ZERO,
+            Vec3::new(5., 8., 0.),
+            Vec3::new(10., 0., 0.),
+            Vec3::new(5., corner, 0.),
+            Vec3::new(5., 4., 6.),
+        ];
+        for order in triangle_orders(&triangles) {
+            let name = format!("corner at {corner}: {order:?}");
+            let mut k = Kernel::default();
+            let result = reconstruct(&mut k, &positions, &order, 0.05)
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!(result.kind, ReconstructionKind::Faceted, "{name}");
+            assert_eq!(topology_counts(&result.body), [5, 8, 5, 5], "{name}");
+            assert_eq!(regions_and_shells(&mut k, &result.body), (2, 2), "{name}");
+            assert_volume(&mut k, &mut { result.body }, 10. * (8. - corner), 1e-7);
+        }
     }
 }
 
@@ -994,6 +1000,7 @@ fn a_flat_fan_about_a_point_outside_its_face_is_that_face() {
                     .unwrap_or_else(|e| panic!("{name}: {e}"));
                 assert_eq!(result.kind, ReconstructionKind::Faceted, "{name}");
                 assert_eq!(topology_counts(&result.body), [5, 8, 5, 5], "{name}");
+                assert_eq!(regions_and_shells(&mut k, &result.body), (2, 2), "{name}");
                 assert_volume(&mut k, &mut { result.body }, 200., 1e-7);
             }
         }
@@ -1036,6 +1043,11 @@ fn a_fold_over_a_hole_keeps_the_hole() {
             .unwrap_or_else(|e| panic!("{order:?}: {e}"));
         assert_eq!(result.kind, ReconstructionKind::Faceted, "{order:?}");
         assert_eq!(topology_counts(&result.body), [9, 16, 10, 10], "{order:?}");
+        assert_eq!(
+            regions_and_shells(&mut k, &result.body),
+            (2, 2),
+            "{order:?}"
+        );
         assert_volume(&mut k, &mut { result.body }, 200. - 4. / 3., 1e-7);
     }
 }
@@ -1048,7 +1060,7 @@ fn a_fold_over_a_hole_keeps_the_hole() {
 #[test]
 fn a_fold_leaves_a_face_only_where_its_net_boundary_is_simple() {
     let net = |corner: Vec3, triangles: Vec<[u32; 3]>, facing: f64| {
-        let mesh = TriMesh {
+        let mut mesh = TriMesh {
             positions: vec![
                 Vec3::ZERO,
                 Vec3::new(10., 0., 0.),
@@ -1060,7 +1072,15 @@ fn a_fold_leaves_a_face_only_where_its_net_boundary_is_simple() {
             triangles,
         };
         let all: Vec<_> = (0..mesh.triangles.len()).collect();
-        faceted::net_region(&mesh, &all, (Vec3::Z * facing, 0.), &mut 0).unwrap()
+        let plane = (Vec3::Z * facing, 0.);
+        let here = faceted::net_region(&mesh, &all, plane, &mut 0).unwrap();
+        // Far from the origin the products of the coordinates hold no square millimetre.
+        for p in &mut mesh.positions {
+            *p += Vec3::new(261_802_411., 868_228_427., 0.);
+        }
+        let there = faceted::net_region(&mesh, &all, plane, &mut 0).unwrap();
+        assert_eq!(here, there, "{corner:?}");
+        here
     };
     let up = Some((Vec3::Z, 0.));
     let down = Some((-Vec3::Z, 0.));
