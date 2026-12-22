@@ -4038,6 +4038,30 @@ impl Session {
         Self::opened_at_validating_with_repairs(doc, saved, path, validation).0
     }
 
+    /// Open the design bytes read by a headless caller (`--in`). Unlike a window,
+    /// this always uses this build's result, even if an older build saved other bodies.
+    /// A caller measuring evaluation passes `reuse: false`.
+    pub fn opened_container_at(
+        bytes: &[u8],
+        path: &str,
+        validation: solidcraft_kernel::Validation,
+        reuse: bool,
+    ) -> solidcraft_io::Result<(Self, Vec<String>)> {
+        let reuse = reuse && solidcraft_geom::env::var_os("NO_MODEL_CACHE").is_none();
+        let (doc, saved, key) = solidcraft_io::read_design_for_rebuild(bytes, reuse)?;
+        let warnings = super::design_link::component_link_open_warning(&doc, path)
+            .into_iter()
+            .chain(doc.newer_file.iter().flat_map(|file| file.warnings()))
+            .collect();
+        let kept = key.as_deref().and_then(|key| OpenedEvaluation::find(path, Some(key), false, false));
+        let model = saved.as_ref().filter(|_| reuse).or_else(|| kept.as_ref()?.model.as_ref());
+        let opened = Self::opened_at_validating(doc, model, Some(path), validation);
+        if let Some(keep) = kept.and_then(|k| k.prepare(&opened)) {
+            keep.write(&opened);
+        }
+        Ok((opened, warnings))
+    }
+
     /// Open while returning only linked source repairs; other warnings remain logged.
     pub(crate) fn opened_at_validating_with_repairs(
         doc: Document,
@@ -10571,6 +10595,13 @@ Shape { geometry Box { size 2 2 2 } }",
         assert_eq!(volumes(&scripted), volumes(&s));
         let file = solidcraft_io::read_design_file_once(&path.to_string_lossy(), None::<fn(solidcraft_io::DesignPreview)>, false).unwrap();
         assert!(file.signed && file.shown.is_none() && file.model.is_none());
+        // A provenance entry also rules out reading or keeping a local rebuild for --in.
+        let bytes = std::fs::read(&path).unwrap();
+        for _ in 0..2 {
+            let (cli, _) = Session::opened_container_at(&bytes, &path.to_string_lossy(), solidcraft_kernel::Validation::default(), true).unwrap();
+            assert!(cli.model.recomputed > 0);
+            assert_eq!(volumes(&cli), volumes(&s));
+        }
     }
 
     /// The model a design file keeps, computed by another build, as `doc.open` reads it: the
@@ -10718,6 +10749,15 @@ Shape { geometry Box { size 2 2 2 } }",
 
         // It differs: the saved model wins.
         let differs = with_stale_model(dir.path(), "differs.sc", &s.doc, &other.model.saved(&other.doc).unwrap());
+        // --in uses the timeline, then its own kept rebuild. Neither open can let
+        // the next doc.open skip comparing and keeping the older body (#29965).
+        let bytes = std::fs::read(&differs).unwrap();
+        for first in [true, false] {
+            let (cli, _) = Session::opened_container_at(&bytes, &differs.to_string_lossy(), solidcraft_kernel::Validation::default(), true).unwrap();
+            assert_eq!(cli.model.recomputed > 0, first);
+            assert_eq!(volumes(&cli), rebuilt);
+            assert!(!cli.is_dirty());
+        }
         let mut opened = Session::default();
         let reply = opened.execute("doc.open", &json!({"path": differs})).unwrap();
         let names: Vec<&str> = opened.doc.features.iter().map(|f| f.name.as_str()).collect();

@@ -389,8 +389,9 @@ pub struct BomParams {
     /// In all levels, a purchased part's contents listed under it too (default false).
     #[serde(default, deserialize_with = "show_purchased_contents")]
     pub show_purchased_contents: Option<bool>,
-    /// A part a configuration switches off (no bodies, a suppressed feature of its own) listed as
-    /// placed (default false: it counts nowhere).
+    /// A part a configuration switches off (no bodies, a suppressed feature of its own), or a
+    /// suppressed linked design with all its parts, listed as placed (default false: it counts
+    /// nowhere).
     #[serde(default, deserialize_with = "show_suppressed_parts")]
     pub show_suppressed_parts: Option<bool>,
     #[serde(default)]
