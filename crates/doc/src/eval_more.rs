@@ -412,21 +412,27 @@ pub(super) fn planar_normal_at(b: &Body, p: Vec3) -> Option<Vec3> {
 /// whole the way the chain goes (a spline or an ellipse arc is many segments): the first toward
 /// the second and each next one on from where the one before ends.
 fn chain_points(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec2>> {
-    let mut curves: Vec<Vec<Seg2>> = Vec::with_capacity(ids.len());
-    for id in ids {
+    sample_chain(ss, ids, None)
+}
+
+/// When requested, record the source curve and whether we walked it backwards for each chord.
+fn sample_chain(ss: &SolvedSketch, ids: &[String], mut sources: Option<&mut Vec<(usize, bool)>>) -> Result<Vec<Vec2>> {
+    let mut curves = Vec::with_capacity(ids.len());
+    for (index, id) in ids.iter().enumerate() {
         let ci = ss.sketch.curve_index(id).ok_or_else(|| DocError::Unknown(format!("curve `{id}`")))?;
         let segs = ss.sketch.segs(ci);
         if !segs.is_empty() {
-            curves.push(segs);
+            curves.push((index, segs));
         }
     }
     let ends = |segs: &[Seg2]| segs.first().map(Seg2::start).zip(segs.last().map(Seg2::end));
+    let steps = |s: &Seg2| if matches!(s, Seg2::Line { .. }) { 1 } else { 24 };
     let mut chain: Vec<Seg2> = Vec::new();
-    for (k, segs) in curves.iter().enumerate() {
+    for (k, (index, segs)) in curves.iter().enumerate() {
         let Some((start, end)) = ends(segs) else { continue };
         let back = match chain.last().map(Seg2::end) {
             Some(at) => end.dist(at) < start.dist(at),
-            None => curves.get(k + 1).and_then(|next| ends(next)).is_some_and(|(s, e)| start.dist(s) < 1e-6 || start.dist(e) < 1e-6),
+            None => curves.get(k + 1).and_then(|(_, next)| ends(next)).is_some_and(|(s, e)| start.dist(s) < 1e-6 || start.dist(e) < 1e-6),
         };
         let run: Vec<Seg2> = if back { segs.iter().rev().map(Seg2::reversed).collect() } else { segs.clone() };
         if let (Some(at), Some(first)) = (chain.last().map(Seg2::end), run.first())
@@ -434,12 +440,15 @@ fn chain_points(ss: &SolvedSketch, ids: &[String]) -> Result<Vec<Vec2>> {
         {
             return Err(DocError::Invalid("the rib curves are not connected end to end".into()));
         }
+        if let Some(sources) = &mut sources {
+            sources.extend(std::iter::repeat_n((*index, back), run.iter().map(steps).sum()));
+        }
         chain.extend(run);
     }
     let Some(first) = chain.first() else { return Err(DocError::Invalid("no curves".into())) };
     let mut pts = vec![first.start()];
     for s in &chain {
-        let n = if matches!(s, Seg2::Line { .. }) { 1 } else { 24 };
+        let n = steps(s);
         for k in 1..=n {
             pts.push(s.point_at(k as f64 / n as f64));
         }
@@ -975,7 +984,8 @@ fn rib_tool_normal(
     symmetric: bool,
     draft: RibDraft,
 ) -> Result<Traced> {
-    let pts = chain_points(ss, ids)?;
+    let mut sources = Vec::new();
+    let pts = sample_chain(ss, ids, (draft.angle != 0.0).then_some(&mut sources))?;
     let len: f64 = pts.windows(2).map(|w| w[0].dist(w[1])).sum();
     if !(len > 1e-9) {
         return Err(DocError::Invalid("a zero-length rib curve".into()));
@@ -1096,11 +1106,22 @@ fn rib_tool_normal(
         left.push(*p + n * (half * scale));
         right.push(*p - n * (half * scale));
     }
+    // Sampled arcs and splines produce straight chords. Their offsets cannot be matched
+    // against the original curves. Follow the band's two runs, skipping the square ends.
+    let mut owners = Vec::new();
+    if !sources.is_empty() && left.len() == pts.len() {
+        owners.extend(sources.iter().map(|&(i, back)| Some((i, !back))));
+        owners.push(None);
+        owners.extend(sources.iter().rev().map(|&(i, back)| Some((i, back))));
+        owners.push(None);
+    }
     left.extend(right.into_iter().rev());
     let mut lp = Loop2::polygon(&left);
     if lp.signed_area() < 0.0 {
         lp = lp.reversed();
+        owners.reverse();
     }
+    thin.owners = lp.segs.iter().zip(owners).filter_map(|(&s, owner)| owner.map(|(i, left)| (s, i, left))).collect();
     let region = Region2 { outer: lp, holes: Vec::new() };
     let tools = kernel::extrude(&ss.plane, std::slice::from_ref(&region), a, b)?;
     let body = tools.into_iter().next().ok_or_else(|| DocError::Invalid("the rib made no solid".into()))?;

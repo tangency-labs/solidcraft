@@ -658,6 +658,32 @@ fn rib_draft_keeps_the_sketch_thickness_and_follows_the_pull() {
 }
 
 #[test]
+fn rib_draft_tapers_both_sides_of_sampled_normal_curves() {
+    for (command, curve) in [
+        ("sketch.arc.three_point", json!({"start": [5, 8], "through": [20, 12], "end": [35, 8], "id": "s1"})),
+        ("sketch.spline.fit_point", json!({"points": [[5, 8], [12, 12], [20, 7], [28, 11], [35, 9]], "ids": ["s1"]})),
+    ] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 40, "width": 20, "height": 10, "corner": [0, 0, 0]}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "offset": 15, "name": "Over"}));
+        run(&mut s, command, curve);
+        run(&mut s, "sketch.finish", json!({}));
+        let mut params = json!({"sketch": "Over", "curves": ["s1"], "thickness": 2, "direction": "normal", "whole_curves": false});
+        let mut parallel = s.scratch();
+        run(&mut parallel, "solid.rib", params.clone());
+        params["draft"] = json!("2 deg");
+        run(&mut s, "solid.rib", params);
+        let bodies = &s.model.state().bodies;
+        assert_eq!(bodies.len(), 1);
+        assert!(bodies[0].body.validity().is_empty());
+        // The chord mitres widen both sides uniformly with depth. Over 5 mm of wall
+        // the average width increases from 2 to 2 + 5 tan(2°), with square ends.
+        let expected = 8000. + (volume(&mut parallel) - 8000.) * (1. + 2.5 * 2.0_f64.to_radians().det_tan());
+        assert!(rel(volume(&mut s), expected) < 1e-7, "{command}");
+    }
+}
+
+#[test]
 fn rib_draft_refuses_bad_angles_and_directions_without_adding_a_wall() {
     let mut s = bracket();
     let before = s.doc.to_json();
