@@ -14,14 +14,15 @@
 //! makes them one section, as picking them so would; the button says so beforehand. That is how
 //! profiles picked in a mixed order (a ring of each sketch, then a disk of each) come together
 //! without picking again. The connectors set on the canvas move with their sections, and an end's
-//! leave stays with its section while that section is still an end; a move that joins sections
-//! leaves no connectors or leaves, which no longer have a section each.
+//! continuity, leave and crown stay with its section while that section is still an end; a move
+//! that joins sections leaves none of them, as they no longer have a section each.
 
 use crate::SolveApp;
 use crate::dialogs::tool_body::{ToolBody, render};
 use crate::dialogs::{Dialog, Kind};
 use crate::dialogs_surface::{Chain, StoredSection, Surf};
 use crate::tool_form::Field;
+use solidcraft_engine::kernel::Continuity;
 use solidcraft_engine::{Sel, Session};
 
 /// The picks of each section of a Loft (indices into its Profiles picks), in loft order.
@@ -185,14 +186,17 @@ fn moved_up(n: usize, k: usize) -> Vec<usize> {
     order
 }
 
-/// Put the dialog's picks in the order `order` names, with the connectors and leaves set on the
-/// canvas carried along (or, when the order joins sections, dropped).
+/// Put the dialog's picks in the order `order` names, with the connectors and what is set for each
+/// end carried along (or, when the order joins sections, dropped).
 pub(crate) fn reorder(s: &Session, d: &mut Dialog, order: &[usize]) {
     let Some(input) = d.inputs.first_mut() else { return };
     let sections: Vec<Vec<usize>> = listed(s, &d.kind, &input.items).into_iter().map(|l| l.picks).collect();
     let next = arranged(&input.items, &sections, order);
     let joins = listed(s, &d.kind, &next).len() != sections.len();
     input.items = next;
+    if let Kind::Loft { continuity, .. } | Kind::Surface(Surf::Loft { continuity, .. }) = &mut d.kind {
+        *continuity = if joins { [Continuity::G0; 2] } else { crate::loft_handles::ends_reordered(*continuity, order, &Continuity::G0) };
+    }
     if joins {
         crate::loft_handles::forget(&mut d.extra);
     } else {

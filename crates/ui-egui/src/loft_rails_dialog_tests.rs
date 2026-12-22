@@ -10,6 +10,7 @@ use crate::viewport::Hit;
 use serde_json::json;
 use solidcraft_engine::Sel;
 use solidcraft_engine::doc::{FeatureKind, PathEntry, RailFit, SketchId, SweepRail};
+use solidcraft_engine::kernel::Continuity;
 
 /// Circles `Base` (z = 0) and `Top` (z = 40) and in `R` on XZ a rail `out` from (10, 0, 0) out to
 /// x = 15 halfway and back to (10, 0, 40); the circles' and the rail's sketch ids.
@@ -899,7 +900,15 @@ fn reversing_and_moving_loft_sections_carries_their_connectors_and_leaves() {
     d.inputs[0].items = vec![pick(low), pick(mid), pick(high)];
     d.extra.insert("connectors".into(), json!([[point(0.1), point(0.2), point(0.3)]]));
     d.extra.insert("leave".into(), json!([leave(10.0), leave(20.0)]));
+    fn ends(d: &mut crate::dialogs::Dialog) -> &mut [Continuity; 2] {
+        match &mut d.kind {
+            Kind::Loft { continuity, .. } => continuity,
+            _ => panic!("a Loft"),
+        }
+    }
+    *ends(d) = [Continuity::G1, Continuity::G2];
     click(&mut h, "dialog:loft:sections:reverse");
+    assert_eq!(*ends(h.app.dialog.as_mut().unwrap()), [Continuity::G2, Continuity::G1]);
     let d = h.app.dialog.as_ref().unwrap();
     assert_eq!(d.inputs[0].items, vec![pick(high), pick(mid), pick(low)]);
     assert_eq!(d.extra["connectors"], json!([[point(0.3), point(0.2), point(0.1)]]));
@@ -910,6 +919,7 @@ fn reversing_and_moving_loft_sections_carries_their_connectors_and_leaves() {
         json!([{"sketch": high, "profiles": [0]}, {"sketch": mid, "profiles": [0]}, {"sketch": low, "profiles": [0]}])
     );
     click(&mut h, "dialog:loft:section:3:up");
+    assert_eq!(*ends(h.app.dialog.as_mut().unwrap()), [Continuity::G2, Continuity::G0], "Mid was no end");
     let d = h.app.dialog.as_ref().unwrap();
     assert_eq!(d.inputs[0].items, vec![pick(high), pick(low), pick(mid)]);
     assert_eq!(d.extra["connectors"], json!([[point(0.3), point(0.1), point(0.2)]]));
@@ -1074,6 +1084,42 @@ fn reversing_an_edited_loft_keeps_its_whole_sketches() {
     }
 }
 
+/// Reverse Order keeps a loft's shape when its ends differ (#34781): the continuity set for an end, and the crown an
+/// edited Surface Loft keeps without showing it, go with their section. Circles of radius 10 at z = 0, tangent, and of
+/// radius 5 at z = 40.
+#[test]
+fn reversing_a_loft_with_two_different_ends_keeps_its_shape() {
+    for (command, crown) in [("solid.loft", None), ("surface.loft", None), ("surface.loft", Some([0.3, 0.0]))] {
+        let mut h = Harness::new();
+        let circle = |r: i32| [("sketch.circle.center", json!({"center": [0, 0], "radius": r}))];
+        let low = sketch_at(&mut h, "Low", 0, &circle(10));
+        let high = sketch_at(&mut h, "High", 40, &circle(5));
+        let mut loft =
+            json!({"sections": [{"sketch": low}, {"sketch": high}], "continuity": ["G1", if crown.is_some() { "G1" } else { "G0" }], "name": "Loft"});
+        if let Some(crown) = crown {
+            loft["crown"] = json!(crown);
+        }
+        h.app.run(command, loft).unwrap();
+        // The area, and the volume of a solid.
+        let size = |h: &mut Harness| {
+            let m = h.app.run("inspect.measure", json!({})).unwrap();
+            [m["total"]["area_mm2"].as_f64().unwrap(), m["total"]["volume_mm3"].as_f64().unwrap_or_default()]
+        };
+        let ends = |h: &Harness| match &h.app.session.doc.find_feature("Loft").unwrap().kind {
+            FeatureKind::Loft { continuity, .. } => (*continuity, [0.0, 0.0]),
+            FeatureKind::SurfaceLoft { continuity, crown, .. } => (*continuity, *crown),
+            other => panic!("{other:?}"),
+        };
+        let (before, ([first, last], [start, end])) = (size(&mut h), ends(&h));
+        edit(&mut h, "Loft");
+        click(&mut h, "dialog:loft:sections:reverse");
+        ok(&mut h);
+        assert_eq!(ends(&h), ([last, first], [end, start]), "{command} {crown:?}");
+        let after = size(&mut h);
+        assert!(before.iter().zip(&after).all(|(b, a)| (b - a).abs() <= 1e-6 * b.abs()), "{command} {crown:?}: {before:?} became {after:?}");
+    }
+}
+
 /// A Move Up that joins two sections of an edited loft drops the feature's own connectors and end leaves with
 /// the dialog's, so the edit is taken (#34781).
 #[test]
@@ -1097,11 +1143,15 @@ fn joining_sections_of_an_edited_loft_drops_its_connectors_and_leaves() {
     let body = crate::scenario::rect_of("dialog:body:viewport").unwrap().center();
     h.call("ui.scroll", json!({"x": body.x, "y": body.y, "delta": 1000}));
     h.frames(60);
+    if let Kind::Loft { continuity, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+        *continuity = [Continuity::G1, Continuity::G1];
+    }
     click(&mut h, "dialog:loft:section:3:up");
     assert_eq!(h.app.dialog.as_ref().unwrap().inputs[0].items, [pick(b, 0), pick(b, 1), pick(c, 0)]);
     ok(&mut h);
-    let FeatureKind::Loft { sections, connectors, leave, .. } = &h.app.session.doc.find_feature("Loft").unwrap().kind else { panic!() };
+    let FeatureKind::Loft { sections, connectors, leave, continuity, .. } = &h.app.session.doc.find_feature("Loft").unwrap().kind else { panic!() };
     assert_eq!(sections.len(), 2);
+    assert_eq!(*continuity, [Continuity::G0; 2]);
     assert!(connectors.is_empty() && leave.iter().all(Option::is_none), "{connectors:?} {leave:?}");
     assert!(h.app.session.model.results.iter().all(|r| r.error.is_none()), "{:?}", h.app.session.model.results);
 }
