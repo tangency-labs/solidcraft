@@ -1009,6 +1009,7 @@ mod tests {
 
     #[test]
     fn the_fields_make_the_frame_the_rules_take_or_say_why_not() {
+        crate::i18n::install();
         let mut draft = Draft::new(Kind::Frame);
         let standard = Standard::AsmeY14_5_2018;
         assert_eq!(draft.frame(standard).unwrap().text().unwrap(), "⏥ | 0.1");
