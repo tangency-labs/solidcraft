@@ -3164,6 +3164,18 @@ fn first_closing(
     Ok(first.filter(|x| stays.is_none_or(|s| x.abs() < s)))
 }
 
+/// Whether one of the faces `moved` is a cone that is no cylinder.
+fn moves_a_cone(k: &Kernel, b: &Brep, moved: &[FaceId]) -> Result<bool> {
+    for &f in moved {
+        if let Some(surface) = b.face(f)?.surface.as_ref() {
+            if matches!(surface.kind_with_nurb(k)?, SurfaceKind::Cone(c) if !c.is_cylinder()) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// The surface of a moved face as a family of levels, each the surface moved by a distance
 /// along the face's outward normal: a plane ([`consumed::Plane`]), or (#26099) a cylinder,
 /// its axis through `origin` along the unit `axis`, of radius `radius`, whose outward
@@ -3568,13 +3580,37 @@ impl OffsetFacesExecutive {
     fn move_by(&mut self, k: &mut Kernel, b: &mut Brep, distance: f64, tol: f64) -> Result<()> {
         let moved = marked_moved(b)?;
         let make = OffsetGeometryCreation::new(distance.abs(), tol);
-        if self.try_prepared_screw_offset(k, b, &moved, distance, tol)? {
+        let mut screw_refusal = None;
+        if self.try_prepared_screw_offset(k, b, &moved, distance, tol, &mut screw_refusal)? {
             return Ok(());
         }
+        // A thread ending on a cone is the screw offset's to move: where the general move
+        // fails too, the screw offset's reason says why, not the general move's.
+        let screw_refusal = match screw_refusal {
+            Some(refusal) if moves_a_cone(k, b, &moved)? => Some(refusal),
+            _ => None,
+        };
+        self.move_generally(k, b, &make, moved, distance, tol)
+            .map_err(|general| match screw_refusal {
+                Some(screw) if !general.is_unported_or_cancelled() => screw,
+                _ => general,
+            })
+    }
+
+    /// The faces `moved` offset by `distance` as any faces are, in one local operation.
+    fn move_generally(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        make: &OffsetGeometryCreation,
+        moved: Vec<FaceId>,
+        distance: f64,
+        tol: f64,
+    ) -> Result<()> {
         let mut faces = Vec::new();
         let mut surfaces = Vec::new();
         for f in moved {
-            let surface = ordinary_face_offset(k, b, &make, f, distance)?;
+            let surface = ordinary_face_offset(k, b, make, f, distance)?;
             faces.push(f);
             surfaces.push(surface);
         }
@@ -3586,7 +3622,8 @@ impl OffsetFacesExecutive {
     }
 
     /// Try the prepared screw operation transactionally. A refusal leaves the
-    /// existing face-offset algorithms a body in its original state.
+    /// existing face-offset algorithms a body in its original state, and is
+    /// left in `refused`.
     fn try_prepared_screw_offset(
         &mut self,
         k: &mut Kernel,
@@ -3594,6 +3631,7 @@ impl OffsetFacesExecutive {
         moved: &[FaceId],
         distance: f64,
         tol: f64,
+        refused: &mut Option<SolidError>,
     ) -> Result<bool> {
         let geometry = OffsetGeometryCreation::new(distance.abs(), tol);
         let make = &geometry;
@@ -3637,14 +3675,21 @@ impl OffsetFacesExecutive {
                 match result {
                     Ok(()) => return Ok(true),
                     Err(e) if super::screw_reach::refuses_move(&e) => return Err(e),
-                    Err(_) => {
+                    Err(e) => {
                         self.refusal = refusal;
                         self.reason = reason;
+                        *refused = Some(e);
                     }
                 }
             }
             Err(e) if super::screw_reach::refuses_move(&e) => return Err(e),
-            Ok(None) | Err(_) => {}
+            Ok(None) => {
+                *refused = Some(SolidError::invalid_input(
+                    "offset::screw_reach",
+                    "the screw offset does not recognise this thread and its ends",
+                ));
+            }
+            Err(e) => *refused = Some(e),
         }
         Ok(false)
     }

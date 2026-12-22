@@ -100,7 +100,7 @@ use crate::topology::brep::validation::{self, FailureClass};
 use crate::topology::edge::NotificationStores;
 use crate::topology::face::p2 as face_ops;
 use crate::topology::face::p4 as face4;
-use crate::topology::{Brep, EdgeId, FaceId};
+use crate::topology::{Brep, EdgeId, EdgeuseId, FaceId, VertexId};
 
 pub use crate::offset::offset_executive::p2::local_operation_simple;
 
@@ -2126,6 +2126,7 @@ fn refuse_unsound(k: &mut Kernel, b: &Brep, input: &mut InputStanding) -> Result
     };
     let what = if let Some(&(class, _)) = added.first() {
         Unsoundness::Check {
+            at: finding(&copy, &found.check, class)?,
             failures: added.iter().fold(0, |n, &(_, more)| n.saturating_add(more)),
             first: match class {
                 FailureClass::Report {
@@ -2154,6 +2155,64 @@ fn refuse_unsound(k: &mut Kernel, b: &Brep, input: &mut InputStanding) -> Result
         return Ok(());
     };
     Err(Failure::new(OP, OffsetFailure::Unsound { what }).into_error())
+}
+
+/// (not upstream) What the first report of `class` in `check` is about, on the checked body
+/// `b`, for the refusal's words.
+fn finding(
+    b: &Brep,
+    check: &validation::BrepCheck,
+    class: FailureClass,
+) -> Result<Option<crate::error::offset::CheckFinding>> {
+    let FailureClass::Report {
+        reporting_type,
+        list_index,
+        test_index,
+        owner_type,
+    } = class
+    else {
+        return Ok(None);
+    };
+    let Some(report) = check.failures().find(|r| {
+        r.reporting_type == reporting_type
+            && r.list_index == list_index
+            && r.test_index == test_index
+            && r.owner_type == owner_type
+    }) else {
+        return Ok(None);
+    };
+    // the key's low half is the object's index in its arena
+    let index = report
+        .owner
+        .and_then(|key| u32::try_from(key.0 & u64::from(u32::MAX)).ok());
+    let vertex = match index {
+        Some(i) if owner_type == 16021 => Some(VertexId::from_index(i)),
+        Some(i) if owner_type == 16016 => {
+            crate::topology::edge::start_vertex(b, EdgeId::from_index(i))?
+        }
+        Some(i) if owner_type == 16005 => match b.edgeuse(EdgeuseId::from_index(i))?.edge {
+            Some(e) => crate::topology::edge::start_vertex(b, e)?,
+            None => None,
+        },
+        Some(i) if owner_type == 16002 => {
+            match face4::edges(b, FaceId::from_index(i), None, false, None)?.first() {
+                Some(&e) => crate::topology::edge::start_vertex(b, e)?,
+                None => None,
+            }
+        }
+        _ => None,
+    };
+    let point = match vertex {
+        Some(v) => Some(b.vertex(v)?.point.to_array()),
+        None => None,
+    };
+    Ok(Some(crate::error::offset::CheckFinding {
+        list: list_index,
+        owner_type,
+        point,
+        value: report.value,
+        bound: report.tol3d,
+    }))
 }
 
 /// (not upstream) The input of a local operation as it was before anything changed, for its

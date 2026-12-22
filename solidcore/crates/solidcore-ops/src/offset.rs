@@ -480,7 +480,15 @@ fn unsound(
 ) -> Option<Unsoundness> {
     use solidcore::error::offset::Unsoundness as K;
     Some(match what {
-        K::Check { failures, first } => Unsoundness::Check { failures, first },
+        K::Check {
+            failures,
+            first,
+            at,
+        } => Unsoundness::Check {
+            failures,
+            first,
+            at,
+        },
         K::GeometryUnchecked => Unsoundness::GeometryUnchecked,
         K::LoopOrientationUndecided => Unsoundness::LoopOrientationUndecided,
         K::LoopGapNotClosable => Unsoundness::LoopGapNotClosable,

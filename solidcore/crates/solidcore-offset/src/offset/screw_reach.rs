@@ -773,6 +773,30 @@ pub fn thread_extension_reach(
         return Err(bad("thread neighbor winding exceeds its budget"));
     }
     band.winding = winding as i64;
+    // Where the move closes a land is the flanks' and the lands' alone, so it is decided
+    // here: what the ends are, and whether their crossings can be bounded, does not change
+    // the largest distance the refusal names.
+    if let Some(event) = band.first_event(1.0)? {
+        let mut magnitude = Ivl::from(0.0);
+        for rate in band
+            .flanks
+            .iter()
+            .map(|flank| flank.distance.rate)
+            .chain(radii.into_iter().map(|radius| radius.rate))
+        {
+            magnitude = Ivl::new(magnitude.lo.max(rate.mig()), magnitude.hi.max(rate.mag()));
+        }
+        let limit = event * magnitude;
+        return Err(crate::error::Failure::new(
+            ORDER_LOST,
+            crate::error::offset::OffsetFailure::SectionOrderLost {
+                faces: [first.0, second.0],
+                distance: magnitude.mid(),
+                limit: [limit.lo, limit.hi],
+            },
+        )
+        .into_error());
+    }
     let radius_max = outside
         .iter()
         .filter(|(id, _)| !outside_faces.contains(id))
@@ -1000,27 +1024,6 @@ pub fn thread_extension_reach(
         if need > 0.0 {
             cap_needs.push((id, need));
         }
-    }
-    if let Some(event) = band.first_event(1.0)? {
-        let mut magnitude = Ivl::from(0.0);
-        for rate in band
-            .flanks
-            .iter()
-            .map(|flank| flank.distance.rate)
-            .chain(radii.into_iter().map(|radius| radius.rate))
-        {
-            magnitude = Ivl::new(magnitude.lo.max(rate.mig()), magnitude.hi.max(rate.mag()));
-        }
-        let limit = event * magnitude;
-        return Err(crate::error::Failure::new(
-            ORDER_LOST,
-            crate::error::offset::OffsetFailure::SectionOrderLost {
-                faces: [first.0, second.0],
-                distance: magnitude.mid(),
-                limit: [limit.lo, limit.hi],
-            },
-        )
-        .into_error());
     }
     let roots = band.certify()?;
     for (((wall, family), flank), root) in [first, second]

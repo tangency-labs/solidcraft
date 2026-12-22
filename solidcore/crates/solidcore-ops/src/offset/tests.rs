@@ -8608,6 +8608,7 @@ fn every_other_offset_refusal_says_why_and_where() {
         (
             O::Unsound {
                 what: K::Check {
+                    at: None,
                     failures: 2,
                     first: Some((1, 4)),
                 },
@@ -8615,6 +8616,7 @@ fn every_other_offset_refusal_says_why_and_where() {
             None,
             R::Unsound {
                 what: Unsoundness::Check {
+                    at: None,
                     failures: 2,
                     first: Some((1, 4)),
                 },
@@ -8983,10 +8985,12 @@ fn an_unsound_body_names_its_entity_by_record_index() {
     let cases = [
         (
             K::Check {
+                at: None,
                 failures: 2,
                 first: Some((1, 4)),
             },
             Unsoundness::Check {
+                at: None,
                 failures: 2,
                 first: Some((1, 4)),
             },

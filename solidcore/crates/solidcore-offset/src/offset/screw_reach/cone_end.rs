@@ -324,7 +324,9 @@ pub(super) fn conical_end(
             return Ok(None);
         };
         let Some(motion) = ConeMotion::new(old, new, origin, axis)? else {
-            return Ok(None);
+            return Err(super::bad(
+                "conical thread end's new surface is not a move of its cone",
+            ));
         };
         members.insert(id);
         motions.push(motion);

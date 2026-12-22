@@ -3,6 +3,7 @@
 
 use solidcore::error::blend::BlendFailure;
 pub use solidcore::error::dome::{DomeRefusal, DomeShape};
+pub use solidcore::error::offset::CheckFinding;
 use solidcore::surface::extend::ExtendRefusal;
 use solidcore::SolidError;
 use std::borrow::Cow;
@@ -1589,6 +1590,8 @@ pub enum Unsoundness {
         failures: usize,
         /// The first failed report's reporting type and test index.
         first: Option<(i64, u64)>,
+        /// What the first failed report is about.
+        at: Option<CheckFinding>,
     },
     /// The body's pointer check failed, so its geometry was not checked.
     GeometryUnchecked,
@@ -1621,7 +1624,15 @@ impl std::fmt::Display for Unsoundness {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         use solidcore::error::offset::Unsoundness as K;
         let kernel = match *self {
-            Unsoundness::Check { failures, first } => K::Check { failures, first },
+            Unsoundness::Check {
+                failures,
+                first,
+                at,
+            } => K::Check {
+                failures,
+                first,
+                at,
+            },
             Unsoundness::GeometryUnchecked => K::GeometryUnchecked,
             Unsoundness::LoopOrientationUndecided => K::LoopOrientationUndecided,
             Unsoundness::LoopGapNotClosable => K::LoopGapNotClosable,

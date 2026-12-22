@@ -897,6 +897,22 @@ pub enum OffsetFailure {
     },
 }
 
+/// The first report of a failed check that the input did not have ([`Unsoundness::Check`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CheckFinding {
+    /// The label table the test is of: its number is read in it.
+    pub list: u64,
+    /// The type code of the object it is about.
+    pub owner_type: i64,
+    /// Where that object is on the body built: a vertex, or the start of an edge or of a
+    /// face's first edge. `None` for another object.
+    pub point: Option<[f64; 3]>,
+    /// The value the test measured.
+    pub value: f64,
+    /// What it was held to.
+    pub bound: f64,
+}
+
 /// What a local operation's or a solid offset's built body fails ([`OffsetFailure::Unsound`]).
 /// The check that fails names the entity where the reason is about one
 /// ([`Unsoundness::entity`]).
@@ -913,6 +929,8 @@ pub enum Unsoundness {
         failures: usize,
         /// The first failed report's reporting type and test index.
         first: Option<(i64, u64)>,
+        /// What the first failed report is about.
+        at: Option<CheckFinding>,
     },
     /// The body's pointer check failed, so its geometry was not checked (`AssertValid`
     /// is skipped then).
@@ -1706,7 +1724,11 @@ impl core::fmt::Display for Unsoundness {
     /// What the body built fails, without the refusal [`OffsetFailure`]'s words add.
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match *self {
-            Unsoundness::Check { failures, first } => {
+            Unsoundness::Check {
+                failures,
+                first,
+                at,
+            } => {
                 write!(
                     f,
                     "the local operation's body fails its check where its input did not \
@@ -1714,6 +1736,17 @@ impl core::fmt::Display for Unsoundness {
                 )?;
                 if let Some((reporting_type, test_index)) = first {
                     write!(f, ", the first test #{test_index} of type {reporting_type}")?;
+                }
+                if let Some(at) = at {
+                    write!(
+                        f,
+                        " in list {}, on an object of type {}",
+                        at.list, at.owner_type
+                    )?;
+                    if let Some([x, y, z]) = at.point {
+                        write!(f, " at ({x}, {y}, {z})")?;
+                    }
+                    write!(f, ": {:e} against {:e}", at.value, at.bound)?;
                 }
                 f.write_str(")")
             }
