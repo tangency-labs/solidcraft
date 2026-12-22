@@ -27,6 +27,11 @@ const MAX_WORK: usize = 50_000_000;
 /// Most exact intersections one joint drive works out: one per pair of bodies whose exact boxes
 /// meet, at each sample and bisection step.
 pub(super) const MAX_INTERSECTIONS: usize = 2048;
+/// Work the first depth search of a pair touching where a sweep starts may take before the volume the
+/// bodies share is asked ([`ContactGeometry::resting_depths`]). Flush contact no single plane parts (a
+/// block on a plate with a wall) otherwise halves the touching face until the kernel's own cap of
+/// 65,536 pieces, and still leaves the depth open (#36789).
+const QUICK_DEPTH_WORK: usize = 2048;
 /// Most pairs of outline segments one joint drive compares; flat parts past it are intersected as the
 /// others are.
 const MAX_COMPARED: usize = 500_000_000;
@@ -1192,23 +1197,37 @@ impl ContactGeometry {
         Ok((out, undecided.is_empty()))
     }
 
-    /// Enclose each pair's starting depth, in pair order, at the sweep's resolution.
+    /// Enclose each pair's depth, in pair order.
+    #[cfg(test)]
     pub(super) fn depths(&self, s: &Session, work: &mut usize, budget: usize, tolerance: Option<f64>) -> Result<Vec<ContactDepth>> {
         let placed = self.place(s)?;
         (0..self.pairs.len()).map(|i| self.depth(i, &placed, work, budget, tolerance)).collect()
     }
 
-    /// Enclose the depths of pairs the sweep still needs. Skipped pairs cost nothing.
-    pub(super) fn depths_but(
+    /// Enclose the depths of the pairs a sweep started touching, at its resolution. Skipped pairs
+    /// cost nothing. A pair [`QUICK_DEPTH_WORK`] does not decide is put to `settle`, which may bound
+    /// its depth (`[lower, upper]`) from the volume the bodies share; `None` searches in full.
+    pub(super) fn resting_depths(
         &self,
         s: &Session,
         work: &mut usize,
         budget: usize,
         tolerance: f64,
         skip: impl Fn(usize) -> bool,
+        settle: impl Fn(usize) -> Option<[f64; 2]>,
     ) -> Result<Vec<Option<ContactDepth>>> {
         let placed = self.place(s)?;
-        (0..self.pairs.len()).map(|i| if skip(i) { Ok(None) } else { self.depth(i, &placed, work, budget, Some(tolerance)).map(Some) }).collect()
+        let depth = |i: usize, work: &mut usize| -> Result<ContactDepth> {
+            let before = *work;
+            if let Some(depth) = self.depth_within(i, &placed, work, budget, Some(tolerance), QUICK_DEPTH_WORK)? {
+                return Ok(depth);
+            }
+            let Some([lower, upper]) = settle(i) else { return self.depth(i, &placed, work, budget, Some(tolerance)) };
+            let depth = ContactDepth { lower, upper, tolerance };
+            self.remember(i, &placed, depth, work.saturating_sub(before));
+            Ok(depth)
+        };
+        (0..self.pairs.len()).map(|i| if skip(i) { Ok(None) } else { depth(i, work).map(Some) }).collect()
     }
 
     /// Whether the bodies of pair `i` stand in `to` as they stood in `from` but for a turn of one
@@ -1305,6 +1324,20 @@ impl ContactGeometry {
     /// pair whose bodies stand where they stood when it was last measured, to the bit, is answered
     /// as it was then (a part held still while another moves): its work is counted all the same.
     fn depth(&self, i: usize, placed: &Placed<'_>, work: &mut usize, budget: usize, tolerance: Option<f64>) -> Result<ContactDepth> {
+        self.depth_within(i, placed, work, budget, tolerance, usize::MAX)?.ok_or_else(|| limit(OUT_OF_COLLISION_WORK))
+    }
+
+    /// [`ContactGeometry::depth`] searched with at most `most` work: `None` when that ran out while
+    /// `budget` has more.
+    fn depth_within(
+        &self,
+        i: usize,
+        placed: &Placed<'_>,
+        work: &mut usize,
+        budget: usize,
+        tolerance: Option<f64>,
+        most: usize,
+    ) -> Result<Option<ContactDepth>> {
         let Some((a, b, _, _)) = self.pairs.get(i) else { return Err(limit("invalid contact geometry pair")) };
         let (Some(ba), Some(bb), Some(fa), Some(fb)) = (self.bodies.get(*a), self.bodies.get(*b), placed.frames.get(*a), placed.frames.get(*b))
         else {
@@ -1321,29 +1354,41 @@ impl ContactGeometry {
                 return Err(limit(OUT_OF_COLLISION_WORK));
             }
             *work += cost;
-            return Ok(depth);
+            return Ok(Some(depth));
         }
-        let allowed = budget.saturating_sub(*work);
+        let left = budget.saturating_sub(*work);
+        let allowed = left.min(most);
         let mut remaining = allowed;
         let depth = solidcraft_kernel::penetration_at(&ba.body, fa, &bb.body, fb, tol, &mut remaining);
         let cost = allowed.saturating_sub(remaining);
         #[cfg(test)]
         MEASURED.with(|c| c.set(c.get() + usize::from(cost > 0)));
+        #[cfg(test)]
+        counts::depth_work(cost);
         *work += cost;
         let depth = match depth? {
             Penetration::Bracket([lower, upper]) => ContactDepth { lower, upper, tolerance: tol },
             // No depth can be ruled in or out from this pair's geometry.
             Penetration::Undecided => ContactDepth { lower: 0.0, upper: f64::INFINITY, tolerance: tol },
+            Penetration::WorkLimit if allowed < left => return Ok(None),
             Penetration::WorkLimit => {
                 *work = budget.saturating_add(1);
                 return Err(limit(OUT_OF_COLLISION_WORK));
             }
             _ => return Err(limit("unsupported contact depth result")),
         };
-        if let Ok(mut m) = self.measured.try_borrow_mut() {
+        self.remember(i, placed, depth, cost);
+        Ok(Some(depth))
+    }
+
+    /// Keep the depth of pair `i` where `placed` puts its bodies, and what it cost.
+    fn remember(&self, i: usize, placed: &Placed<'_>, depth: ContactDepth, cost: usize) {
+        if let Some((a, b, _, _)) = self.pairs.get(i)
+            && let (Some(fa), Some(fb)) = (placed.frames.get(*a), placed.frames.get(*b))
+            && let Ok(mut m) = self.measured.try_borrow_mut()
+        {
             m.insert((*a, *b), (*fa, *fb, depth, cost));
         }
-        Ok(depth)
     }
 }
 
@@ -1808,6 +1853,17 @@ pub(crate) mod counts {
         static MIDDLES: Cell<usize> = const { Cell::new(0) };
         /// Positions drives checked between a clear position and one found passing in.
         static NARROWED: Cell<usize> = const { Cell::new(0) };
+        /// Work spent searching for the depth of pairs.
+        static DEPTH_WORK: Cell<usize> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn depth_work(n: usize) {
+        DEPTH_WORK.with(|c| c.set(c.get() + n));
+    }
+
+    /// Work spent searching for the depth of pairs since the last call.
+    pub(crate) fn take_depth_work() -> usize {
+        DEPTH_WORK.with(|c| c.replace(0))
     }
 
     pub(crate) fn checked() {
