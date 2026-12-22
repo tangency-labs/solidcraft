@@ -8822,6 +8822,94 @@ fn a_surface_loft_through_3d_sketch_sections_shows_its_connectors() {
     assert!(asked["problems"][0].as_str().unwrap().contains("not supported yet"), "{asked}");
 }
 
+#[cfg(feature = "solidcore")]
+/// The handles place every outline point on its own curve, by where it was made (#34055). A is a
+/// quarter circle of radius 20 about the origin in y = 0, from (20,0,0) to (0,0,20), then a line
+/// drawn towards it, from (-10,0,20) to (0,0,20): the section runs against that line, so it meets
+/// the arc at the line's fraction 1 and ends at its 0. An arc's parameter is its angle, so an
+/// outline point at angle t is at the fraction t / 90°. B is one spline through four points, three
+/// spans of an equal share each, so its fit points are at 0, 1/3, 2/3 and 1 whatever their
+/// spacing. A connector from a third of the arc, (10√3, 0, 10), to B's second fit point shows
+/// there, by the same names.
+#[test]
+fn a_surface_loft_through_a_3d_arc_and_a_spline_labels_each_point_on_its_curve() {
+    let mut s = Session::default();
+    let h = 200f64.sqrt();
+    run(&mut s, "sketch.create3d", json!({"name": "A"}));
+    let arc = run(&mut s, "sketch.arc3d", json!({"start": [20, 0, 0], "through": [h, 0, h], "end": [0, 0, 20]}))["curves"][0].clone();
+    let line = run(&mut s, "sketch.line3d", json!({"points": [[-10, 0, 20], [0, 0, 20]]}))["curves"][0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    let fit = [[20.0, 20.0, 0.0], [17.0, 20.0, 10.0], [2.0, 20.0, 18.0], [-10.0, 20.0, 20.0]];
+    run(&mut s, "sketch.create3d", json!({"name": "B"}));
+    let spline = run(&mut s, "sketch.spline3d", json!({"points": fit}))["curves"][0].clone();
+    run(&mut s, "sketch.finish", json!({}));
+    let connectors = json!([[{"curve": arc, "at": 1.0 / 3.0}, {"curve": spline, "at": 1.0 / 3.0}]]);
+    let params = json!({"sections": [{"sketch": "A", "curves": [arc, line]}, {"sketch": "B", "curves": [spline]}], "connectors": connectors, "body_name": "L"});
+    let h = run(&mut s, "surface.loft.handles", json!({"params": params}));
+    assert_eq!(h["problems"], json!([]), "{h}");
+    let at = |p: &Value| [0, 1, 2].map(|i| p["at"][i].as_f64().unwrap());
+    let near = |p: &Value, q: [f64; 3]| at(p).iter().zip(q).all(|(a, b)| (a - b).abs() < 1e-9);
+    let outline = h["sections"][0]["outline"].as_array().unwrap();
+    assert!(outline.len() > 4, "{h}");
+    let (joint, end) = (&outline[outline.len() - 2], &outline[outline.len() - 1]);
+    for p in &outline[..outline.len() - 2] {
+        let [x, _, z] = at(p);
+        assert_eq!(p["curve"], arc, "{p}");
+        assert!((p["fraction"].as_f64().unwrap() - z.atan2(x) / std::f64::consts::FRAC_PI_2).abs() < 1e-6, "{p}");
+    }
+    assert!(near(joint, [0.0, 0.0, 20.0]) && joint["curve"] == line && joint["fraction"] == json!(1.0), "{joint}");
+    assert_eq!(joint["before"], json!({"curve": arc, "fraction": 1.0}), "{joint}");
+    assert!(near(end, [-10.0, 0.0, 20.0]) && end["curve"] == line && end["fraction"] == json!(0.0), "{end}");
+    let outline = h["sections"][1]["outline"].as_array().unwrap();
+    for (k, q) in fit.iter().enumerate() {
+        let p = outline.iter().find(|p| near(p, *q)).unwrap();
+        assert!(p["curve"] == spline && (p["fraction"].as_f64().unwrap() - k as f64 / 3.0).abs() < 1e-12, "{p}");
+    }
+    let stored = h["connectors"].as_array().unwrap().iter().find(|c| c["stored"] == json!(0)).unwrap();
+    for (p, (curve, q)) in stored["points"].as_array().unwrap().iter().zip([(&arc, [10.0 * 3f64.sqrt(), 0.0, 10.0]), (&spline, fit[1])]) {
+        assert!(near(p, q) && p["curve"] == *curve && (p["fraction"].as_f64().unwrap() - 1.0 / 3.0).abs() < 1e-9, "{p}");
+    }
+}
+
+#[cfg(feature = "solidcore")]
+/// A surface loft without connectors that builds is not warned about connectors (#34055). Through
+/// closed 3D sections, which take none yet, the handles are refused, as before, and the dialog
+/// shows nothing. Through open ones past the exact loft's 4096 pieces a section (nine 500-point
+/// splines, 4491 spans), which the loft blends instead, they are the two outlines, with no
+/// problem and no pairs.
+#[test]
+fn a_3d_surface_loft_without_connectors_reports_no_connector_problem() {
+    let mut s = Session::default();
+    let mut ids: Vec<Value> = Vec::new();
+    for (name, z) in [("Lo", 0.0), ("Hi", 30.0)] {
+        run(&mut s, "sketch.create3d", json!({"name": name}));
+        let ring = json!({"points": [[0.0, 0.0, z], [20.0, 0.0, z + 4.0], [20.0, 20.0, z], [0.0, 20.0, z + 4.0], [0.0, 0.0, z]]});
+        ids.push(run(&mut s, "sketch.line3d", ring)["curves"].clone());
+        run(&mut s, "sketch.finish", json!({}));
+    }
+    let sections = json!([{"sketch": "Lo", "curves": ids[0]}, {"sketch": "Hi", "curves": ids[1]}]);
+    let params = json!({"sections": sections, "body_name": "Closed"});
+    run(&mut s, "surface.loft", params.clone());
+    let refused = s.execute("surface.loft.handles", &json!({"params": params})).unwrap_err().to_string();
+    assert!(refused.contains("connectors and end arrows on a surface loft through 3D sketch curves"), "{refused}");
+
+    let mut ids: Vec<Vec<Value>> = Vec::new();
+    for (name, z) in [("LongLo", 0.0), ("LongHi", 30.0)] {
+        run(&mut s, "sketch.create3d", json!({"name": name}));
+        let mut section = Vec::new();
+        for k in 0..9u32 {
+            let pts: Vec<[f64; 3]> = (0..500u32).map(|i| k * 499 + i).map(|g| [f64::from(g), f64::from(g % 2), z]).collect();
+            section.push(run(&mut s, "sketch.spline3d", json!({"points": pts}))["curves"][0].clone());
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        ids.push(section);
+    }
+    let params = json!({"sections": [{"sketch": "LongLo", "curves": ids[0]}, {"sketch": "LongHi", "curves": ids[1]}], "body_name": "Long"});
+    let h = run(&mut s, "surface.loft.handles", json!({"params": params}));
+    assert_eq!((&h["problems"], &h["connectors"]), (&json!([]), &json!([])));
+    assert_eq!(h["sections"].as_array().unwrap().len(), 2);
+}
+
 /// The handles of the square-to-circle loft, worked out from the command's parameters as a
 /// dialog's preview has them: the four corners of the square, each paired by the loft with a
 /// point of the circle, every point on its section and its curve (#16528).

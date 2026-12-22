@@ -2610,34 +2610,27 @@ fn space_loft_sections(
 }
 
 /// A loft section drawn in a 3D sketch as the loft through 3D sketch curves takes it, in the
-/// frame of `component`: the path of its curves end to end, and each of its curves' own path in
-/// the curve's drawn direction (the parameter a connector's point on it is stored on), in the
-/// order the section names them.
+/// frame of `component`: the path of its curves end to end, and for each piece of the path the
+/// curve it is and whether the path runs against that curve's drawn direction (the one a
+/// connector's point on it is stored in).
 ///
 /// # Errors
 /// A section that is not one chain of curves meeting end to end, or names a curve its sketch
 /// does not have.
-pub(super) fn space_section_paths(
+pub(super) fn space_section_path(
     doc: &Document,
     st: &ModelState,
     component: u64,
     sec: &SheetSection,
-) -> Result<(kernel::PointPath, Vec<(String, kernel::PointPath)>)> {
+) -> Result<(kernel::PointPath, Vec<(String, bool)>)> {
     if sec.profiles.is_some() {
         return Err(loft_section_chain_error());
     }
     let raw = loft_section_sketch(doc, st, sec)?;
     let mapped = path_in_frame(doc, raw, component)?;
     let nowhere = Vec3::new(f64::NAN, f64::NAN, f64::NAN);
-    let path = path_points(&curves_in(mapped.as_ref(), &sec.curves), nowhere)?.ok_or_else(loft_section_chain_error)?;
-    let curves = sec
-        .curves
-        .iter()
-        .map(|id| {
-            let own = path_points(&curves_in(mapped.as_ref(), std::slice::from_ref(id)), nowhere)?.ok_or_else(loft_section_chain_error)?;
-            Ok((id.clone(), own))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    let (path, from) = super::path_points_from(&curves_in(mapped.as_ref(), &sec.curves), nowhere)?.ok_or_else(loft_section_chain_error)?;
+    let curves = from.into_iter().filter_map(|(c, reversed)| Some((sec.curves.get(c)?.clone(), reversed))).collect();
     Ok((path, curves))
 }
 

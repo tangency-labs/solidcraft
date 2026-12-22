@@ -6,7 +6,9 @@
 
 use solidcraft_kernel_api::body_values::Penetration;
 use solidcraft_kernel_api::history::History;
-use solidcraft_kernel_api::op_values::{Boundary, Frame, LoftEndFrame, LoftPoint, LoftShape, LoftShown, RadiusSpline, SpaceLoftSection, Taper};
+use solidcraft_kernel_api::op_values::{
+    Boundary, Frame, LoftEndFrame, LoftPoint, LoftShape, LoftShown, RadiusSpline, SpaceLoftPoint, SpaceLoftSection, Taper,
+};
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{BoolOp, ChamferSide, Continuity, DomeShape, DraftCorner, FilletTurn, Mesh, RailFit, TrimKeep};
 
@@ -1874,6 +1876,14 @@ pub fn piece_spans(_piece: &PointPiece) -> Result<Option<Vec<PathSeg>>> {
     refused("piece spans")
 }
 
+/// The points of `point_path_points`, each with its piece and the fraction of it.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn point_path_outline(_path: &PointPath) -> Result<Vec<SpaceLoftPoint>> {
+    refused("point path outline")
+}
+
 /// The path as one polyline: the first piece's points, then each next piece's after its first.
 ///
 /// Unanswered in the stub build ([`super::unanswered`]).
@@ -1920,16 +1930,12 @@ pub fn space_loft_curve_point(_path: &PointPath, _fraction: f64) -> Result<Optio
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn loft_space_shown(_sections: &[SpaceLoftSection], _joins: &[Vec<bool>], _connectors: &[Vec<Vec3>]) -> Result<Vec<(Option<usize>, Vec<Vec3>)>> {
+pub fn loft_space_shown(
+    _sections: &[SpaceLoftSection],
+    _joins: &[Vec<bool>],
+    _connectors: &[Vec<Vec3>],
+) -> Result<Vec<(Option<usize>, Vec<SpaceLoftPoint>)>> {
     refused("loft space shown")
-}
-
-/// The fraction of a 3D sketch curve nearest a point, as a loft connector's point stores it.
-///
-/// # Errors
-/// Always, in the stub build.
-pub fn space_loft_curve_fraction(_path: &PointPath, _point: Vec3) -> Result<Option<(f64, f64)>> {
-    refused("space loft curve fraction")
 }
 
 /// `loft_sheet_space_with_rails_joined` as designs saved before `faced` built it.

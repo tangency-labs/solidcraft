@@ -2402,7 +2402,7 @@ pub fn loft_sheet_square_ends(
     named_sheet(r, sources, &matched, all_closed, faced)
 }
 
-pub use solidcraft_kernel_api::op_values::SpaceLoftSection;
+pub use solidcraft_kernel_api::op_values::{SpaceLoftPoint, SpaceLoftSection};
 
 /// [`loft_sheet_with_rails`] for sections that include 3D sketch curves (or mixed planar and 3D
 /// sketch sections), all open, following up to 16 guide rails (`fit` saying how they reshape the
@@ -3408,12 +3408,26 @@ fn space_connected_match(
 /// The connectors a surface loft through open 3D sketch sections shows (#34055), as the loft
 /// with `connectors` (points in space, one on every section in order) pairs its sections: each
 /// given one (its place in `connectors`) and each pair of vertices the match finds by itself
-/// (`None`), with its point on every section in loft order, in space.
+/// (`None`), with its point on every section in loft order: in space, and as the piece of the
+/// section's path (of a planar section, the segment) and the fraction of it.
 ///
 /// # Errors
 /// As [`loft_sheet_space_connected`] for sections and connectors it refuses.
-pub fn loft_space_shown(sections: &[SpaceLoftSection], joins: &[Vec<bool>], connectors: &[Vec<Vec3>]) -> Result<Vec<(Option<usize>, Vec<Vec3>)>> {
+pub fn loft_space_shown(
+    sections: &[SpaceLoftSection],
+    joins: &[Vec<bool>],
+    connectors: &[Vec<Vec3>],
+) -> Result<Vec<(Option<usize>, Vec<SpaceLoftPoint>)>> {
     let (given, matched) = space_connected_match(sections, joins, connectors)?;
+    // Each span of each section: the piece it is part of, its place there and that piece's spans.
+    let mut places: Vec<Vec<(usize, usize, usize)>> = Vec::with_capacity(sections.len());
+    for (sec, spans) in sections.iter().zip(&given) {
+        let pieces: Vec<usize> = match sec {
+            SpaceLoftSection::Planar { .. } => (0..spans.spans.len()).collect(),
+            SpaceLoftSection::Space(path) => crate::point_path::path_segs_by_piece(path)?.into_iter().map(|(_, k)| k).collect(),
+        };
+        places.push(pieces.chunk_by(|a, b| a == b).flat_map(|run| run.iter().enumerate().map(|(i, k)| (*k, i, run.len()))).collect());
+    }
     matched
         .shown
         .iter()
@@ -3421,30 +3435,20 @@ pub fn loft_space_shown(sections: &[SpaceLoftSection], joins: &[Vec<bool>], conn
             let points = c
                 .points
                 .iter()
-                .zip(&given)
-                .map(|(p, sec)| {
-                    let span = sec.spans.get(p.piece).ok_or_else(|| failed("a shown loft connector lies on no piece of its section"))?;
-                    solidcore_ops::sweep::space_loft_curve_point(std::slice::from_ref(span), p.fraction)
+                .zip(given.iter().zip(&places))
+                .map(|(p, (sec, places))| {
+                    let no_piece = || failed("a shown loft connector lies on no piece of its section");
+                    let span = sec.spans.get(p.piece).ok_or_else(no_piece)?;
+                    let (piece, i, n) = places.get(p.piece).copied().ok_or_else(no_piece)?;
+                    let at = solidcore_ops::sweep::space_loft_curve_point(std::slice::from_ref(span), p.fraction)
                         .map(Vec3::from)
-                        .ok_or_else(|| failed("a shown loft connector's point does not evaluate"))
+                        .ok_or_else(|| failed("a shown loft connector's point does not evaluate"))?;
+                    Ok(SpaceLoftPoint { at, piece, fraction: (i as f64 + p.fraction) / n as f64 })
                 })
                 .collect::<Result<Vec<_>>>()?;
             Ok((c.connector, points))
         })
         .collect()
-}
-
-/// The fraction of a 3D sketch curve held as `path` (its drawn direction) nearest `point`, as a
-/// loft connector's point on it is stored (the inverse of [`space_loft_curve_point`]: each span
-/// an equal share), and how far the curve is from `point` there (solidcore's
-/// `space_loft_curve_fraction`). `None` for a curve with no spans.
-///
-/// # Errors
-/// A path whose pieces do not read, or a point that is not finite.
-pub fn space_loft_curve_fraction(path: &crate::PointPath, point: Vec3) -> Result<Option<(f64, f64)>> {
-    let spans: Vec<crate::PathSeg> = crate::point_path::path_segs_by_piece(path)?.into_iter().map(|(s, _)| s).collect();
-    solidcore_ops::sweep::space_loft_curve_fraction(&spans, point.into())
-        .map_err(|_| invalid("a loft section point is not finite, or its curve does not evaluate"))
 }
 
 /// [`loft_sheet_space_with_rails_joined`] without rails, with `connectors` (#34055): each a point
