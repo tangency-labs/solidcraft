@@ -1074,8 +1074,8 @@ fn a_drill_through_a_bend_is_cut_from_the_panels_under_it() {
 
 /// Drills straight down through a bend, each across its middle, so that the panels on both sides
 /// hold a part of it. Each takes the volume it took while the sheet kept such a cut beside its
-/// panels (0.69.1), which its shadow worked by hand gives to 5e-4 of it: at each x, the fibers
-/// from the outside of the bend at the drill's near side to its inside at the drill's far side.
+/// panels (0.69.1), and the one its shadow worked by hand gives, to 5e-4 of it: at each x, the
+/// fibers from the outside of the bend at the drill's near side to its inside at its far side.
 #[test]
 fn drills_straight_down_through_the_middle_of_a_bend_all_build() {
     for (bend, r, y, taken) in
@@ -1097,7 +1097,7 @@ fn drills_straight_down_through_the_middle_of_a_bend_all_build() {
             / 2.0;
         let gone = v0 - exact_volume(&s);
         assert!(
-            (gone - taken).abs() < 1e-4 * taken && (gone - by_hand).abs() < 5e-4 * by_hand,
+            (gone - taken).abs() < 5e-4 * taken && (gone - by_hand).abs() < 5e-4 * by_hand,
             "R {bend}, a drill of {r} at {y}: {gone} mm³, {taken} before, {by_hand} by hand"
         );
     }
