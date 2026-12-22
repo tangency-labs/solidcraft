@@ -776,6 +776,7 @@ solid.finger_joint                finger-joint geometry and command behavior: cr
 solid.living_hinge                crates/engine/tests/unit/cmd/living_hinge_tests.rs (volumes and slot counts against hand-derived values) and the planner tests in crates/feature-cell-grid/src/living_hinge/
 solid.loft.handles                read-only query of what the app draws to edit a loft's shape (crates/engine/src/cmd/features_more_tests.rs: the_square_to_circle_loft_shows_four_connectors_on_both_sections); builds no body
 solid.parting_draft               every wall drafted away from a parting plane: crates/engine/src/cmd/parting_draft_tests.rs (volumes integrated by hand from the cross-sections, face sorting and refusals)
+solid.solid_sweep                 a tool body's swept volume (along a path, slid, turned, screwed): crates/engine/tests/unit/cmd/solid_sweep_tests.rs (closed-form volumes and centroids); the kernel's in solidcore-ops tests/swept_volume.rs
 solid.tab_slot                    kernel cases in solidcore's corpus (booleans/17422-tab-slot-*), engine tests in crates/engine/tests/unit/cmd/tab_slot_tests.rs
 solid.transform_face              crates/engine/src/cmd/face_tests.rs and solidcore/crates/solidcore/tests/kernel_cases/shell/transform-face-tilt.json (tilted top, exact corner positions and volume)
 solid.vertex_chamfer              crates/kernel-solidcore/tests/vertex_chamfer.rs (closed-form volumes and areas) and crates/engine/tests/unit/cmd/vertex_chamfer_tests.rs
@@ -788,6 +789,7 @@ storage.set                       plugins: a plugin's own data in the design, no
 surface.chamfer                   tested in the engine: crates/engine/src/cmd/surface.rs (surface_chamfer_* tests); the trim, sewing and chamfer are existing kernel operations with their own cases
 surface.edit_face                 tested in the engine: crates/engine/src/cmd/edit_face_tests.rs and in solidcore: solidcore/crates/solidcore-ops/tests/face_cvs.rs; the offset field over the face's own net is kernel::nets::field_face
 surface.fillet                    tested in the engine: crates/engine/src/cmd/surface.rs (surface_fillet_* tests); the trim, sewing and fillet are existing kernel operations with their own cases
+surface.from_net                  crates/engine/src/cmd/net_edits_tests.rs and solidcore/crates/solidcore/tests/kernel_cases/surfaces/32924-from-net-*.json (rational quarter cylinder 100π, sphere octant with a pole 50π, a 64 × 64 bicubic, a net of no area refused)
 surface.loft.handles              read-only query of what the app draws to edit a surface loft's shape (crates/ui-egui/tests/scenarios/surface_loft_outline_click_unpicks.json); builds no body
 surface.midsurface                tested in the engine: crates/engine/tests/unit/schema/surface_midsurface_tests.rs and crates/engine/tests/unit/midsurface_samples_tests.rs (the pairing and sheets in crates/doc/src/midsurface.rs tests)
 surface.midsurface_analyze        read-only analysis, no geometry made: crates/engine/tests/unit/schema/surface_midsurface_tests.rs (the analysis in crates/doc/src/midsurface.rs tests)
@@ -840,6 +842,7 @@ timeline.roll_to_end              a marker move; tested in crates/engine/src/cmd
 timeline.roll_to_start            a marker move; tested in crates/engine/src/cmd/edit_tests.rs
 timeline.step_back                a marker move; tested in crates/engine/src/cmd/edit_tests.rs
 timeline.step_forward             a marker move; tested in crates/engine/src/cmd/edit_tests.rs
+timeline.use_rebuilt              shows the body the history builds: no new geometry; tested in crates/engine/src/cmd/open_kept_tests.rs
 ui.appBarCustomize                the view: opens the app bar tray (validation only when called programmatically); tested in crates/engine/src/cmd/edit_tests.rs
 ui.appBarReset                    the view: restores the app bar's default layout; tested in crates/engine/src/cmd/edit_tests.rs
 ui.assistant                      the view: camera, layout, display
@@ -907,6 +910,7 @@ view.tool.zoom                    the view: camera, layout, display
 view.toolbar_reset_all            toolbar preferences: crates/ui-egui/src/toolbar_custom.rs::reset_tests::engine_execute_resets_every_tab_without_a_dialog
 view.top                          the view: camera, layout, display
 view.visual_style                 the view: camera, layout, display
+view.wireframe                    display only: crates/ui-egui/src/keymap.rs::tests::wireframe_shortcut_restores_the_shaded_style
 view.zoom_mode                    the view: camera only: crates/ui-egui/src/nav_mode_tests.rs
 weld.create                       a weld record; its beads are built by the weld builders, graded in crates/feature-weld/src/weld_*_tests.rs, and shown apart from the model's bodies in crates/engine/src/tests.rs
 weld.delete                       removes a weld graphic record: crates/engine/src/tests.rs

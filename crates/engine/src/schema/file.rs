@@ -124,6 +124,8 @@ pub(crate) fn export_writer(value: Option<&Value>, format: Format) -> Result<Opt
 #[derive(Clone, Copy, Debug, Deserialize, JsonSchema)]
 #[serde(rename_all = "lowercase")]
 pub enum StepStructureParam {
+    /// Use the sole, untransformed top-level occurrence as the root, keeping its assembly tree.
+    Component,
     /// One product per placed body under a single assembly.
     Products,
 }
@@ -163,7 +165,11 @@ pub struct ExportStepParams {
     #[serde(default)]
     pub pmi: Option<bool>,
     /// `products` writes each placed body as a separate product named after it under one assembly.
-    /// Face names, PMI and `instance_suffix: false` are refused with `products`.
+    /// `component` exports the only top-level occurrence as the root. It must have no rotation
+    /// or translation, the design must have no root bodies, no bodies may be selected, and with
+    /// `visible_only` no body may be hidden. Face names, named selections and PMI need a flat
+    /// export, so omit them with either choice.
+    /// `instance_suffix: false` is refused with `products`.
     #[serde(default)]
     pub structure: Option<StepStructureParam>,
     /// Keep the `:1`, `:2`, ... occurrence index suffix on exported STEP assembly occurrence names.
@@ -1421,7 +1427,7 @@ impl JsonSchema for ReaderParam {
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
         json_schema!({
-            "description": "solidcraft (the default) is SolidCraft's own STEP or IGES reader, which keeps the STEP text (an IGES file is restated as STEP; a FreeCAD or Rhino file is restated as STEP by cadmpeg's STEP writer first); cadmpeg reads cadmpeg's model straight into B-rep records, with no STEP text in between (a STEP or IGES file decoded by cadmpeg's STEP or IGES decoder), to compare the two. Matching ignores case and surrounding spaces.",
+            "description": "solidcraft (the default) is SolidCraft's own STEP or IGES reader, which keeps the STEP text (an IGES file is restated as STEP; a FreeCAD or Rhino file is restated as STEP by cadmpeg's STEP writer first); cadmpeg reads cadmpeg's model straight into B-rep records, with no STEP text in between (a STEP or IGES file decoded by cadmpeg's STEP or IGES decoder), to compare the two. A Creo file is always read by cadmpeg straight into B-rep records. Matching ignores case and surrounding spaces.",
             "type": "string",
             "enum": ["solidcraft", "cadmpeg"]
         })
@@ -1718,6 +1724,10 @@ pub struct ReusedDesign {
     /// True when the tab is read-only. Left out otherwise.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
+    /// True when the tab is read-only because its file is read-only on disk, not because the open
+    /// asked for it. Left out otherwise.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub read_only_on_disk: bool,
 }
 
 /// What `doc.open` returns when it loads a design from its file.
@@ -1731,9 +1741,13 @@ pub struct OpenedDesign {
     pub errors: usize,
     /// The design's name.
     pub name: String,
-    /// Only with `read_only`: true.
+    /// Only with `read_only`, or when the file is read-only on disk: true.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_only: Option<bool>,
+    /// Only when the design opened read-only because its file is read-only on disk (a file a PDM
+    /// checked in, mode 444, or the read-only attribute on Windows): true.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_only_on_disk: Option<bool>,
     /// Only when another SolidCraft has the design open (its lock file is fresh).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub open_elsewhere: Option<OpenElsewhere>,

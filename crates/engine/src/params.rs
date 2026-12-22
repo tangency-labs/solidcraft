@@ -43,6 +43,20 @@ pub fn str_<'a>(p: &'a Value, k: &str) -> Option<&'a str> {
     p.get(k).and_then(Value::as_str)
 }
 
+/// The scale factors a sketch command accepts: more than 1e-9 and less than 1e6.
+pub fn scale_in_range(k: f64) -> bool {
+    k > 1e-9 && k < 1e6
+}
+
+/// Why a scale factor under `key` was refused: a positive number outside the limits is named as
+/// such, instead of being called "not positive".
+pub fn scale_problem(key: &str, v: Option<&Value>) -> String {
+    match v.and_then(Value::as_f64) {
+        Some(k) if k > 0.0 && k.is_finite() => format!("`{key}` must be between 1e-9 and 1e6 (more than 1e-9, less than 1e6)"),
+        _ => format!("`{key}` must be a positive number"),
+    }
+}
+
 pub fn bool_(p: &Value, k: &str) -> Option<bool> {
     p.get(k).and_then(Value::as_bool)
 }
@@ -91,7 +105,7 @@ pub fn opt_vec3(cmd: &str, p: &Value, k: &str) -> Result<Option<Vec3>> {
 }
 
 pub fn req_vec2(cmd: &str, p: &Value, k: &str) -> Result<Vec2> {
-    p.get(k).and_then(vec2).ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y]")))
+    p.get(k).and_then(vec2).ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y] of numbers (each below 1e9 in size)")))
 }
 
 pub fn req_vec3(cmd: &str, p: &Value, k: &str) -> Result<Vec3> {
@@ -110,7 +124,7 @@ pub fn move3(v: &Value) -> Option<Vec3> {
 
 /// A required move in mm, as [`move2`] reads it.
 pub fn req_move2(cmd: &str, p: &Value, k: &str) -> Result<Vec2> {
-    p.get(k).and_then(move2).ok_or_else(|| bad(cmd, format!("`{k}` must be a move [x, y]")))
+    p.get(k).and_then(move2).ok_or_else(|| bad(cmd, format!("`{k}` must be a move [x, y] of numbers (each below 1e9 in size)")))
 }
 
 /// A direction in a sketch: `[x, y]` or `{x, y}` of finite numbers. Only which way it points
@@ -370,7 +384,8 @@ pub fn continuity(cmd: &str, v: Option<&Value>, what: &str, by: kernel::Construc
     kernel::built_by(g, by).map_err(|kernel::api::NotBuilt(why)| bad(cmd, format!("{what}: {why}")))
 }
 
-/// Whether any text in `p` is shaped like a definition, `name = expression` (#4071), so the
+/// Whether any text in `p` is shaped like a definition, `name = expression` (#4071) or
+/// `(name = expression) / 2`, so the
 /// design may hold one to store once the command has run (`Document::define_inline`). Looks at
 /// most a bounded number of values deep into hostile input.
 pub fn has_definition(p: &Value) -> bool {
@@ -380,7 +395,11 @@ pub fn has_definition(p: &Value) -> bool {
         }
         *budget -= 1;
         match v {
-            Value::String(s) => s.len() <= 4096 && s.contains('=') && solidcraft_doc::expr::definition(s).is_some(),
+            Value::String(s) => {
+                use solidcraft_doc::expr::{definition, halved_definition};
+                // Also a radius typed as `(name = expression) / 2`, as a diameter is kept (#34233).
+                s.len() <= 4096 && s.contains('=') && (definition(s).is_some() || halved_definition(s).is_some())
+            }
             Value::Array(a) => a.iter().any(|x| walk(x, budget)),
             Value::Object(o) => o.values().any(|x| walk(x, budget)),
             _ => false,
@@ -450,7 +469,7 @@ mod tests {
         // Both refuse unit text; the move's message calls it a move.
         let err = req_move2(CMD, &json!({"t": "1 mm"}), "t").expect_err("unit text is refused");
         assert!(req_vec2(CMD, &json!({"t": "1 mm"}), "t").is_err(), "unit text is refused as a point too");
-        assert!(err.to_string().contains("`t` must be a move [x, y]"), "{err}");
+        assert!(err.to_string().contains("`t` must be a move [x, y] of numbers (each below 1e9 in size)"), "{err}");
     }
 
     #[test]

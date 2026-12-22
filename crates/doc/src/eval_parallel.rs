@@ -124,15 +124,15 @@ fn import_reads_key(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature,
 }
 
 enum ImportPayload {
-    Step { step: Arc<str>, digest: u64 },
+    Step { step: Arc<str>, digest: u64, closed_surface_models: bool },
     Records { records: kernel::SharedRecords, digest: u64 },
 }
 
 impl ImportPayload {
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Step { step: a, digest: da }, Self::Step { step: b, digest: db }) => {
-                da == db && a.len() == b.len() && (Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref())
+            (Self::Step { step: a, digest: da, closed_surface_models: ca }, Self::Step { step: b, digest: db, closed_surface_models: cb }) => {
+                da == db && ca == cb && a.len() == b.len() && (Arc::ptr_eq(a, b) || a.as_ref() == b.as_ref())
             }
             (Self::Records { records: a, digest: da }, Self::Records { records: b, digest: db }) => da == db && a == b,
             _ => false,
@@ -230,7 +230,8 @@ pub(super) fn prefetch_imports(
             }
             None => {
                 let d = import_digests.get(f.id, step).unwrap_or(0);
-                ((0u8, d, step.len()), ImportPayload::Step { step: step.clone(), digest: d })
+                let tag = if f.closed_surface_models { 2u8 } else { 0u8 };
+                ((tag, d, step.len()), ImportPayload::Step { step: step.clone(), digest: d, closed_surface_models: f.closed_surface_models })
             }
         };
         let existing = by_digest.get(&bucket_key).and_then(|indices| indices.iter().copied().find(|&idx| jobs[idx].payload.same(&payload)));
@@ -258,8 +259,8 @@ pub(super) fn prefetch_imports(
             return None;
         }
         match &job.payload {
-            ImportPayload::Step { step, .. } => {
-                let imp = kernel::step_import_shared_with_workers(step, inner).ok()?;
+            ImportPayload::Step { step, closed_surface_models, .. } => {
+                let imp = kernel::step_import_shared_with_workers_mode(step, inner, *closed_surface_models).ok()?;
                 if kernel::watch::cancelled() {
                     return None;
                 }
@@ -899,6 +900,7 @@ mod tests {
                         body: Some(BodyName(body_name)),
                         tangent_chain: false,
                         measure: crate::ChamferMeasure::NEW,
+                        corner: crate::ChamferCorner::Mitre,
                     },
                     Some(&format!("Chamfer{k}")),
                 )
