@@ -6,7 +6,9 @@
 //! format and its parts) and a `PENDING` list, both prefixed by the family's `list_prefix`, then a
 //! module per change file. It names the app's `Part` type, which the including module has in scope
 //! (`type Part = solidcraft_format::Part<AppError>;`), and a change file's step as `step` (a
-//! `pub fn step(v: &mut Value) -> Result<(), AppError>`, when the file has one).
+//! `pub fn step(v: &mut Value) -> Result<(), AppError>`, when the file has one), with its
+//! `pub const EACH_FEATURE: &[&str]` when it rewrites each feature by itself
+//! ([`crate::Part::each_feature`]).
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -94,7 +96,8 @@ fn parts(dir: &Path, prefix: &str, out: &mut String, mods: &mut String) -> Resul
         }
         let module = format!("{prefix}_{}", name.replace('-', "_"));
         let step = if text.contains("fn step(") { format!("Some({module}::step)") } else { "None".into() };
-        let _ = writeln!(out, "        Part {{ name: {name:?}, step: {step} }},");
+        let each = if text.contains("pub const EACH_FEATURE:") { format!("Some({module}::EACH_FEATURE)") } else { "None".into() };
+        let _ = writeln!(out, "        Part {{ name: {name:?}, step: {step}, each_feature: {each} }},");
         let _ = writeln!(mods, "#[path = {:?}]\nmod {module};", path.display().to_string());
     }
     Ok(())

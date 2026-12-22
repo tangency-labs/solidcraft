@@ -35,8 +35,9 @@ const V4: [Part<AppError>; 2] = [
             log(v, "a");
             Ok(())
         }),
+        each_feature: None,
     },
-    Part { name: "b", step: None },
+    Part { name: "b", step: None, each_feature: None },
 ];
 const V5: [Part<AppError>; 1] = [Part {
     name: "c",
@@ -44,6 +45,7 @@ const V5: [Part<AppError>; 1] = [Part {
         log(v, "c");
         Ok(())
     }),
+    each_feature: None,
 }];
 const FOLDED: [(u32, &[Part<AppError>]); 2] = [(4, &V4), (5, &V5)];
 const PENDING: [Part<AppError>; 2] = [
@@ -53,6 +55,7 @@ const PENDING: [Part<AppError>; 2] = [
             log(v, "d");
             Ok(())
         }),
+        each_feature: None,
     },
     Part {
         name: "e",
@@ -60,6 +63,7 @@ const PENDING: [Part<AppError>; 2] = [
             log(v, "e");
             Ok(())
         }),
+        each_feature: None,
     },
 ];
 const ALIASES: [Alias; 1] = [Alias { format: 5, name: "old-c", known_as: "c" }];
@@ -89,6 +93,8 @@ fn tags_and_numbers() {
     assert_eq!(FAMILY.version_of("old/3"), Some(3), "the legacy tag is read");
     assert_eq!(FAMILY.version_of("other/3"), None);
     assert_eq!(FAMILY.pending_names(), vec!["d".to_string(), "e".to_string()]);
+    let made_of_changes: Vec<u32> = (0..=7).filter(|&v| FAMILY.has_changes(v)).collect();
+    assert_eq!(made_of_changes, [4, 5, 6], "the folded formats and the pending one");
 }
 
 #[test]
@@ -123,6 +129,24 @@ fn every_step_runs_once_in_order() {
 }
 
 #[test]
+fn a_file_is_upgraded_a_feature_at_a_time_only_when_every_step_allows_it() {
+    fn step(_: &mut Value) -> Result<(), AppError> {
+        Ok(())
+    }
+    let each = |name, each_feature| Part::<AppError> { name, step: Some(step), each_feature };
+    let pending = [each("d", Some(&["rails"])), Part { name: "e", step: None, each_feature: None }, each("f", Some(&["links"]))];
+    let family = Family { formats: Formats { hand: &HAND, folded: &FOLDED, pending: &pending }, ..FAMILY };
+    let words = |version, applied: Option<&[String]>| {
+        family.each_feature_steps(version, applied).map(|steps| steps.into_iter().flat_map(|(_, words)| words).copied().collect::<Vec<_>>())
+    };
+    assert_eq!(words(5, None), Some(vec!["rails", "links"]), "in the order they run");
+    assert_eq!(words(6, Some(&["d".to_string()])), Some(vec!["links"]));
+    assert_eq!(words(6, None), Some(Vec::new()), "nothing to do");
+    assert_eq!(words(4, None), None, "`c` may look anywhere");
+    assert_eq!(words(2, None), None, "so may a hand-written step");
+}
+
+#[test]
 fn a_newer_file_is_told_by_its_number_or_an_unknown_change() {
     assert_eq!(FAMILY.newer(6, None), None);
     assert_eq!(FAMILY.newer(6, Some(&["d".to_string()])), None);
@@ -131,4 +155,22 @@ fn a_newer_file_is_told_by_its_number_or_an_unknown_change() {
     assert_eq!(FAMILY.newer(5, Some(&["old-c".to_string()])), None, "an alias of a known change");
     assert_eq!(FAMILY.newer(4, Some(&["old-c".to_string()])), Some(Newer { format: 4, reads_up_to: 6, unknown_changes: vec!["old-c".to_string()] }));
     assert_eq!(FAMILY.newer(2, Some(&["z".to_string()])), None, "a list beside a hand-written format means nothing");
+}
+
+/// `runs_change` says of each change exactly whether `upgrade` runs its step: for every format,
+/// with no list, an empty one, one naming a change and one naming it by its other spelling.
+#[test]
+fn runs_change_agrees_with_upgrade() {
+    let lists: [Option<Vec<String>>; 5] =
+        [None, Some(vec![]), Some(vec!["c".into()]), Some(vec!["old-c".into()]), Some(vec!["d".into(), "e".into()])];
+    for version in 1..=7 {
+        for list in &lists {
+            let applied = list.as_deref();
+            let ran = if version <= 6 { steps_run(version, applied) } else { Vec::new() };
+            for name in ["a", "b", "c", "d", "e", "z"] {
+                assert_eq!(FAMILY.runs_change(version, applied, name), ran.iter().any(|s| s == name), "{version} {list:?} {name}");
+            }
+        }
+    }
+    assert!(!FAMILY.runs_change(0, None, "a"), "format 0 runs nothing");
 }

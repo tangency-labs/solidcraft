@@ -54,12 +54,24 @@ impl std::error::Error for FormatError {}
 /// One JSON-level upgrade step: rewrites a file in place, or says why it can't.
 pub type Step<E> = fn(&mut Value) -> Result<(), E>;
 
+/// A step that rewrites each entry of a file's `features` by itself, and the words of which every
+/// entry it changes has one ([`Part::each_feature`]).
+pub type FeatureStep<E> = (Step<E>, &'static [&'static str]);
+
+/// A step a file needs, with its [`Part::each_feature`].
+type DueStep<E> = (Step<E>, Option<&'static [&'static str]>);
+
 /// One change to a family's file format: a file in its `v<N>/` or `pending/` folder.
 pub struct Part<E> {
     /// The file's name, which a file written while the change was pending lists.
     pub name: &'static str,
     /// How a file from before the change is rewritten as it opens, if it is.
     pub step: Option<Step<E>>,
+    /// For a step that rewrites each entry of the file's `features` by what that entry alone
+    /// says, and nothing else in the file: words of which at least one is in every entry it
+    /// changes. A large file's other entries are then never read for it
+    /// ([`Family::each_feature_steps`]). `None` for a step that may look anywhere.
+    pub each_feature: Option<&'static [&'static str]>,
 }
 
 /// Another spelling of a change name that a file of one format may carry (a build that named the
@@ -175,6 +187,12 @@ impl<E> Family<'_, E> {
         }
     }
 
+    /// Whether format `version` is made of changes, so a file's `format_pending` beside it says
+    /// which of them the file has. Beside any other format the list means nothing.
+    pub fn has_changes(&self, version: u32) -> bool {
+        self.formats.parts(version).is_some()
+    }
+
     /// What says a file of format `version` with the changes `applied` came from a newer build:
     /// a number past this build's, or a change this build doesn't have anywhere in its history
     /// (a branch's pending change may have landed at a later number). A list beside a format that
@@ -190,35 +208,67 @@ impl<E> Family<'_, E> {
 }
 
 impl<E: From<FormatError>> Family<'_, E> {
+    /// The steps that bring a file of format `version` with `applied` pending changes up to this
+    /// build's, in the order they run: the changes of its own format it doesn't have yet, when it
+    /// was written while they were pending, then those of every later format, without the ones it
+    /// has already. None for a file of this build's format or past it.
+    fn steps(&self, version: u32, applied: Option<&[String]>) -> Vec<DueStep<E>> {
+        let formats = &self.formats;
+        // A list beside a format that isn't made of changes is ignored, like any field an upgrade
+        // drops.
+        let applied = applied.filter(|_| formats.parts(version).is_some());
+        let already_applied =
+            |part: &Part<E>| applied.is_some_and(|names| names.iter().any(|name| self.canonical_applied_name(version, name) == part.name));
+        let mut due = Vec::new();
+        let mut take = |parts: &[Part<E>]| {
+            due.extend(parts.iter().filter(|part| !already_applied(part)).filter_map(|part| Some((part.step?, part.each_feature))));
+        };
+        if applied.is_some() {
+            take(formats.parts(version).unwrap_or_default());
+        }
+        for from in version.max(1)..self.current() {
+            match formats.hand.get(from as usize - 1) {
+                Some(step) => take(&[Part { name: "", step: Some(*step), each_feature: None }]),
+                None => take(formats.parts(from + 1).unwrap_or_default()),
+            }
+        }
+        due
+    }
+
     /// Whether bringing a file of format `version` with `applied` pending changes up to this
     /// build's format will actually run at least one JSON-level upgrade step.
     ///
     /// When `false`, the file's JSON already has this build's schema shape and can be deserialized
     /// directly without constructing an intermediate `serde_json::Value` tree.
     pub fn needs_upgrade(&self, version: u32, applied: Option<&[String]>) -> bool {
+        version != 0 && !self.steps(version, applied).is_empty()
+    }
+
+    /// The steps such a file needs, when every one of them rewrites the file's `features` one by
+    /// one ([`Part::each_feature`]), each with the words its features have: the file can then be
+    /// upgraded a feature at a time, without the whole of it as a `serde_json::Value`. Empty when
+    /// it needs none; `None` when a step may look anywhere in the file.
+    pub fn each_feature_steps(&self, version: u32, applied: Option<&[String]>) -> Option<Vec<FeatureStep<E>>> {
+        self.steps(version, applied).into_iter().map(|(step, words)| Some((step, words?))).collect()
+    }
+
+    /// Whether bringing a file of format `version` with `applied` pending changes up to this
+    /// build's format runs the step of the change `name`, exactly as [`Family::upgrade`] would:
+    /// for a caller that does by hand what that step does to data the upgrade doesn't see, and
+    /// must not do it twice.
+    pub fn runs_change(&self, version: u32, applied: Option<&[String]>, name: &str) -> bool {
         let formats = &self.formats;
         if version == 0 || version > self.current() {
             return false;
         }
         let applied = applied.filter(|_| formats.parts(version).is_some());
         let already_applied =
-            |part: &Part<E>| applied.is_some_and(|names| names.iter().any(|name| self.canonical_applied_name(version, name) == part.name));
-        if applied.is_some()
-            && formats.parts(version).unwrap_or_default().iter().filter(|part| !already_applied(part)).any(|part| part.step.is_some())
-        {
-            return true;
-        }
-        for from in version..self.current() {
-            match formats.hand.get(from as usize - 1) {
-                Some(_) => return true,
-                None => {
-                    if formats.parts(from + 1).unwrap_or_default().iter().filter(|part| !already_applied(part)).any(|part| part.step.is_some()) {
-                        return true;
-                    }
-                }
-            }
-        }
-        false
+            |part: &Part<E>| applied.is_some_and(|names| names.iter().any(|n| self.canonical_applied_name(version, n) == part.name));
+        let runs_in = |format: u32| {
+            formats.parts(format).unwrap_or_default().iter().any(|part| part.name == name && part.step.is_some() && !already_applied(part))
+        };
+        (applied.is_some() && runs_in(version))
+            || (version..self.current()).any(|from| formats.hand.get(from as usize - 1).is_none() && runs_in(from + 1))
     }
 
     /// Read a file's format and take its `format_pending` out of its JSON, before anything else
@@ -246,29 +296,11 @@ impl<E: From<FormatError>> Family<'_, E> {
     /// changes never run again at their later number. A file past this build's number has no
     /// steps to run.
     pub fn upgrade(&self, v: &mut Value, version: u32, applied: Option<&[String]>) -> Result<(), E> {
-        let formats = &self.formats;
         if version == 0 {
             return Err(E::from(FormatError::Invalid(format!("not a {} {} (format 0)", self.app, self.noun))));
         }
-        // A list beside a format that isn't made of changes is ignored, like any field an upgrade
-        // drops.
-        let applied = applied.filter(|_| formats.parts(version).is_some());
-        let already_applied =
-            |part: &Part<E>| applied.is_some_and(|names| names.iter().any(|name| self.canonical_applied_name(version, name) == part.name));
-        if applied.is_some() {
-            for part in formats.parts(version).unwrap_or_default().iter().filter(|part| !already_applied(part)) {
-                part.step.map_or(Ok(()), |step| step(v))?;
-            }
-        }
-        for from in version..self.current() {
-            match formats.hand.get(from as usize - 1) {
-                Some(step) => step(v)?,
-                None => {
-                    for part in formats.parts(from + 1).unwrap_or_default().iter().filter(|part| !already_applied(part)) {
-                        part.step.map_or(Ok(()), |step| step(v))?;
-                    }
-                }
-            }
+        for (step, _) in self.steps(version, applied) {
+            step(v)?;
         }
         Ok(())
     }
