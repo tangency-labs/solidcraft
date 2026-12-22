@@ -19,7 +19,7 @@ use solidcore::EntityRef;
 
 use super::{
     blend_expect, blend_impl_in, done, Asked, Blend, BlendOptions, Blended, Corners, EdgeTurn,
-    InTurn, TurnMade, TURN_MADE_ID, TURN_OVER_ANGLE,
+    InTurn, SplitEnds, TurnMade, TURN_MADE_ID, TURN_OVER_ANGLE,
 };
 use crate::body::{Body, Expect};
 use crate::boolean::{boolean_with, BooleanOp};
@@ -187,6 +187,7 @@ struct Laid<'a> {
     each: &'a [f64],
     edge_turns: &'a [EdgeTurn],
     turns: usize,
+    split: SplitEnds,
 }
 
 /// The rounds of `asked` where the event of the module doc holds, read before the executives
@@ -222,6 +223,7 @@ pub(super) fn rounds_meeting_past_a_joint(
         edges,
         each,
         edge_turns,
+        split,
     } = asked;
     let may = read_body(CALL, body, |k, b| {
         let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
@@ -299,6 +301,7 @@ pub(super) fn rounds_meeting_past_a_joint(
         each,
         edge_turns,
         turns,
+        split,
     };
     let (out, made) = match build(laid, options, expect) {
         Ok(Some(built)) => built,
@@ -335,6 +338,7 @@ fn build(
         each,
         edge_turns,
         turns,
+        split,
     } = laid;
     let contract = options.contract;
     let options = BlendOptions {
@@ -370,6 +374,7 @@ fn build(
             Corners::Filled,
             options,
             InTurn::Yes,
+            split,
         )?;
         // every edge of the turn rounded whole: a result with an edge left out or a hole left
         // open is not the body with this chain rounded
