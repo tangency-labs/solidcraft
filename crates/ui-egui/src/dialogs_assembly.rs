@@ -17,6 +17,7 @@ use egui::{Color32, Pos2, Stroke, vec2};
 use serde_json::{Value, json};
 use solidcraft_engine::Sel;
 use solidcraft_engine::Session;
+use solidcraft_engine::cmd::{automatic_joint_name, joint_name_for_kind};
 use solidcraft_engine::doc::expr::Kind as ValueKind;
 use solidcraft_engine::doc::joints::{Constraint, Coupling, JointKind, JointOrigin, Size, Snap, XRef};
 use solidcraft_engine::geom::prelude::*;
@@ -434,6 +435,8 @@ impl JointForm {
         (self.search, self.found_note, self.searched) = (None, None, None);
         self.found.clear();
         let (old, old_index) = (self.joint_kind(), self.kind);
+        let new = TYPES.get(kind).and_then(|t| JointKind::parse(t)).unwrap_or(old);
+        self.follow_kind_name(old, new, doc);
         let draft = JointValueDraft { limits: std::mem::take(&mut self.limits), dynamics: std::mem::take(&mut self.dynamics) };
         let saved = self.value_drafts.remove(&kind).unwrap_or_default();
         self.limits = saved.limits;
@@ -453,6 +456,17 @@ impl JointForm {
             }
         }
         self.value_drafts.insert(old_index, draft);
+    }
+
+    /// Edit Joint's Name field follows the type while it shows the name the joint has, or got from
+    /// a type picked here: back at the joint's own type it is the joint's own name again. A name
+    /// typed in the field, or one the user gave the joint before, stays (#36080).
+    fn follow_kind_name(&mut self, from: JointKind, to: JointKind, doc: &solidcraft_engine::doc::Document) {
+        let Some(joint) = self.editing.and_then(|id| doc.joint(id)) else { return };
+        let named = |kind| joint_name_for_kind(doc, joint, kind).unwrap_or_else(|| joint.name.clone());
+        if self.name == named(from) {
+            self.name = named(to);
+        }
     }
 
     pub(crate) fn length_fields(&mut self) -> Vec<&mut String> {
@@ -1079,14 +1093,6 @@ fn nearest_pick(own: &[&solidcraft_engine::doc::ModelBody], p: Vec3, edges: bool
         }
     }
     best.map(|(_, sel)| sel)
-}
-
-/// Default name for a new joint based on its type (e.g. "Planar Joint1", "Revolute Joint1").
-pub(crate) fn default_joint_name(doc: &solidcraft_engine::doc::Document, kind: JointKind) -> String {
-    let prefix = format!("{} Joint", kind_label(kind));
-    let names: std::collections::BTreeSet<_> = doc.assembly.joints.iter().map(|j| j.name.as_str()).collect();
-    let number = (1..=doc.assembly.joints.len().saturating_add(1)).find(|n| !names.contains(format!("{prefix}{n}").as_str())).unwrap_or(1);
-    format!("{prefix}{number}")
 }
 
 /// The Edit Joint dialog for a joint (by id). Its two sides show as the Joint dialog's do, each
@@ -2188,7 +2194,7 @@ pub fn rows(app: &mut SolveApp, host: &mut impl ToolBody, k: &mut Asm, inputs: &
             host.show([Field::choice("jt_type", "Type", &mut selected, &TYPE_LABELS)]);
             kind_icons(host, &mut selected);
             f.select_kind(selected, &app.session.doc);
-            let hint = default_joint_name(&app.session.doc, f.joint_kind());
+            let hint = automatic_joint_name(&app.session.doc, f.joint_kind());
             enter |= host.show([Field::text("name", "Name", &mut f.name, &hint)]);
             f.fit_limits(&app.session.doc);
             if !f.as_built {
@@ -3829,7 +3835,7 @@ pub(crate) fn grounded_sides(app: &SolveApp, f: &JointForm, inputs: &[SelInput])
     }
     let [a, b] = occs.as_slice() else { return None };
     let grounded = |o: u64| doc.occurrences.iter().find(|x| x.id == o && x.grounded);
-    let joint = if f.name.trim().is_empty() { default_joint_name(doc, f.joint_kind()) } else { f.name.trim().to_string() };
+    let joint = if f.name.trim().is_empty() { automatic_joint_name(doc, f.joint_kind()) } else { f.name.trim().to_string() };
     // The Unground button frees the second part, or the one that isn't the root.
     let (why, free) = match (*a, *b) {
         (0, o) | (o, 0) => {
