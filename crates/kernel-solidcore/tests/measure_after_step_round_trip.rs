@@ -79,47 +79,6 @@ fn wall_record(radius: f64) -> solidcore_record::brep::Brep {
 }
 
 #[test]
-fn trimmed_cylinder_radius_band_still_prunes() {
-    let cylinder = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 2.0, 4.0).unwrap();
-    let wall = cylinder.record().faces.iter().position(|f| matches!(f.surface, Surface::Cylinder { .. })).unwrap();
-    let mut record = cylinder.record().clone();
-    record.faces[wall].nurbs = None;
-    for edge in &mut record.edges {
-        edge.nurbs = None;
-    }
-    let band = cad_geom::cylinder::trimmed_radius_band(&record, wall, [0.0; 3], [0.0, 0.0, 1.0], 2.0, 1e-5).unwrap();
-    assert!((band.lo - (2.0 - 1e-5)).abs() < 1e-12);
-    assert!((band.hi - (2.0 + 1e-5)).abs() < 1e-12);
-    let far = cad_geom::cylinder::box_axis_distances([0.0; 3], [0.0, 0.0, 1.0], [-0.1, -0.1, 1.0], [0.1, 0.1, 2.0]).unwrap();
-    assert!(far.hi < band.lo);
-}
-
-#[test]
-fn a_seam_and_circle_on_the_cylinder_leave_the_radius_band_tight() {
-    use solidcore_record::brep::{Curve, Loop};
-    let cylinder = solidcraft_kernel::cylinder(Vec3::ZERO, Vec3::new(0.0, 0.0, 1.0), 2.0, 4.0).unwrap();
-    let mut record = cylinder.record().clone();
-    let wall = record.faces.iter().position(|f| matches!(f.surface, Surface::Cylinder { .. })).unwrap();
-    record.faces[wall].nurbs = None;
-    let mut line = false;
-    let mut circle = false;
-    for boundary in &record.faces[wall].loops {
-        if let Loop::Edges { edges } = boundary {
-            for usage in edges {
-                let edge = &mut record.edges[usage.edge as usize];
-                // Exercise the exact analytic definitions rather than their NURBS forms.
-                edge.nurbs = None;
-                line |= matches!(edge.curve, Curve::Line { .. });
-                circle |= matches!(edge.curve, Curve::Circle { .. });
-            }
-        }
-    }
-    assert!(line && circle);
-    let band = cad_geom::cylinder::trimmed_radius_band(&record, wall, [0.0; 3], [0.0, 0.0, 1.0], 2.0, 0.0).unwrap();
-    assert!((band.lo - 2.0).abs() < 1e-12 && (band.hi - 2.0).abs() < 1e-12, "{band:?}");
-}
-
-#[test]
 fn touches_within_keeps_off_cylinder_boundary_contact() {
     // Keep the exact radius-2 boundary curves, but label their supporting wall radius 1.
     // The seam at (2, 0, z) touches the box, a full unit outside that radius band.
@@ -128,8 +87,10 @@ fn touches_within_keeps_off_cylinder_boundary_contact() {
     if let Surface::Cylinder { radius, .. } = &mut face.surface {
         *radius = 1.0;
     }
-    face.nurbs = None;
     let sheet = Body::from_record(record).unwrap();
+    assert!(sheet.record().faces[0].nurbs.is_some());
+    let (built, order) = solidcore_ops::Body::from_record(sheet.record(), true).unwrap();
+    assert!(built.face_cylinder_band(&order, 0, 1e-5).unwrap().is_none());
     let other = solidcraft_kernel::box_solid(Vec3::new(2.0, -0.1, 3.9), Vec3::new(2.1, 0.1, 4.1)).unwrap();
     let tol = 1e-5;
     let faces: Vec<_> = (0..other.record().faces.len()).collect();
@@ -148,19 +109,21 @@ fn touches_within_keeps_tolerant_cylinder_boundary_contact() {
     let offset = 5e-4;
     let tolerance = 1e-3;
     let mut record = wall_record(radius + offset);
-    let face = &mut record.faces[0];
-    if let Surface::Cylinder { radius: r, .. } = &mut face.surface {
-        *r = radius;
-    }
-    face.nurbs = None;
+    let support = wall_record(radius);
+    record.faces[0].surface = support.faces[0].surface.clone();
+    record.faces[0].nurbs = support.faces[0].nurbs.clone();
     for edge in &mut record.edges {
-        edge.nurbs = None;
         edge.tolerance = tolerance;
     }
     for vertex in &mut record.vertices {
         vertex.tolerance = tolerance;
     }
     let sheet = Body::from_record(record).unwrap();
+    assert!(sheet.record().faces[0].nurbs.is_some());
+    assert!(sheet.record().edges.iter().all(|e| e.nurbs.is_some()));
+    let (built, order) = solidcore_ops::Body::from_record(sheet.record(), true).unwrap();
+    let (_, _, band) = built.face_cylinder_band(&order, 0, 1e-5).unwrap().expect("tolerant boundary must retain a band");
+    assert!(band.hi >= radius + offset && band.hi < radius + 0.01);
     let other = solidcraft_kernel::box_solid(Vec3::new(radius + offset, -0.1, 3.9), Vec3::new(radius + offset + 0.1, 0.1, 4.1)).unwrap();
     let tol = 1e-5;
     assert!(offset > tol && offset < tolerance);
@@ -189,7 +152,9 @@ fn touches_within_band_alone_rules_out_a_pair_inside_the_cylinder_box() {
     let tol = 1e-5;
     let wall_box = sheet.face_boxes().unwrap().into_iter().next().unwrap();
     let (wall_lo, wall_hi): ([f64; 3], [f64; 3]) = (wall_box.min.into(), wall_box.max.into());
-    let band = cad_geom::cylinder::trimmed_radius_band(sheet.record(), 0, [0.0; 3], [0.0, 0.0, 1.0], 2.0, tol).unwrap();
+    assert!(sheet.record().faces[0].nurbs.is_some());
+    let (built, order) = solidcore_ops::Body::from_record(sheet.record(), true).unwrap();
+    let (_, _, band) = built.face_cylinder_band(&order, 0, tol).unwrap().expect("the real NURBS-backed cylinder must have a band");
     for bounds in other.face_boxes().unwrap() {
         let (lo, hi): ([f64; 3], [f64; 3]) = (bounds.min.into(), bounds.max.into());
         let overlap = lo.iter().zip(&wall_hi).all(|(a, b)| a <= b) && wall_lo.iter().zip(&hi).all(|(a, b)| a <= b);

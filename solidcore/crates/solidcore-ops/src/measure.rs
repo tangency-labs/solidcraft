@@ -2110,7 +2110,25 @@ impl Body {
     /// An invalid record face index or the kernel's error reading its tolerance.
     pub fn face_reach_tolerance(&self, order: &Order, face: usize) -> Result<f64> {
         let f = order::face(order, face)?;
-        read_body("face_reach_tolerance", self, |_k, b| q::face_reach_tolerance(b, f))
+        read_body("face_reach_tolerance", self, |_k, b| {
+            q::face_reach_tolerance(b, f)
+        })
+    }
+
+    /// Certified cylinder band of the built face, including boundary deviations.
+    ///
+    /// # Errors
+    /// An invalid face index or a kernel query error.
+    pub fn face_cylinder_band(
+        &self,
+        order: &Order,
+        face: usize,
+        tol: f64,
+    ) -> Result<Option<([f64; 3], [f64; 3], cad_geom::interval::Interval)>> {
+        let f = order::face(order, face)?;
+        read_body("face_cylinder_band", self, |_k, b| {
+            q::face_cylinder_band(b, f, tol)
+        })
     }
 
     /// The rim of record faces `faces`: the record edges with a face of the set on one side only,

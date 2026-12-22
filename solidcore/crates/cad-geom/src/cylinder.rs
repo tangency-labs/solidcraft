@@ -3,11 +3,6 @@
 use crate::det::DetMath;
 use crate::vector::{add, cross, dot, length_squared, scaled, sub};
 
-// `f` on each pair of coordinates.
-fn pairwise<A, B, C>([ax, ay, az]: [A; 3], [bx, by, bz]: [B; 3], f: impl Fn(A, B) -> C) -> [C; 3] {
-    [f(ax, bx), f(ay, by), f(az, bz)]
-}
-
 /// Enclose distances from the line `origin + t axis` over an axis-aligned box.
 /// Every operation rounds outward. Component dependencies may widen the enclosure,
 /// especially for tilted axes; it is a bound, not a closest-point solve.
@@ -53,239 +48,17 @@ pub fn box_axis_distances(
     distance.is_finite().then_some(distance)
 }
 
-/// Prove that a box cannot come within `tol` of an infinite cylinder's surface.
-/// Only a strict separation from the outward-rounded radius band rejects it.
+/// Prove that a box lies wholly inside or wholly outside `band`, a range of distances from the
+/// line `origin + t axis`. Only a strict separation from the outward-rounded range proves it.
 #[must_use]
-pub fn box_outside_radius_band(
+pub fn box_outside_band(
     origin: [f64; 3],
     axis: [f64; 3],
-    radius: f64,
+    band: crate::interval::Interval,
     lo: [f64; 3],
     hi: [f64; 3],
-    tol: f64,
 ) -> bool {
-    use crate::interval::Interval as I;
-    if !radius.is_finite() || radius <= 0.0 || !tol.is_finite() || tol < 0.0 {
-        return false;
-    }
-    let Some(d) = box_axis_distances(origin, axis, lo, hi) else {
-        return false;
-    };
-    let band = I::point(radius).add(I { lo: -tol, hi: tol });
-    d.hi < band.lo || d.lo > band.hi
-}
-
-/// Radial enclosure of a segment, using its perpendicular projection onto the
-/// plane normal to the axis. The squared norm is a convex quadratic.
-#[must_use]
-pub fn segment_axis_distances(
-    origin: [f64; 3],
-    axis: [f64; 3],
-    a: [f64; 3],
-    b: [f64; 3],
-) -> Option<crate::interval::Interval> {
-    use crate::interval::Interval as I;
-    let project = |p: [f64; 3]| -> Option<[I; 3]> {
-        let v = pairwise(p, origin, |p, o| I::point(p).sub(I::point(o)));
-        let a = axis.map(I::point);
-        let n = a.into_iter().fold(I::ZERO, |sum, x| sum.add(x.square()));
-        if !n.is_finite() || n.lo <= 0.0 {
-            return None;
-        }
-        let along = v
-            .into_iter()
-            .zip(a)
-            .fold(I::ZERO, |sum, (v, a)| sum.add(v.mul(a)))
-            .div(n);
-        Some(pairwise(v, a, |v, a| v.sub(a.mul(along))))
-    };
-    let (u, v) = (project(a)?, project(b)?);
-    let delta = pairwise(v, u, I::sub);
-    let norm2 = |v: [I; 3]| v.into_iter().fold(I::ZERO, |sum, x| sum.add(x.square()));
-    let q = norm2(delta);
-    let numerator = u
-        .into_iter()
-        .zip(delta)
-        .fold(I::ZERO, |sum, (u, d)| sum.sub(u.mul(d)));
-    let t = if q.lo > 0.0 {
-        let t = numerator.div(q);
-        I {
-            lo: t.lo.clamp(0.0, 1.0),
-            hi: t.hi.clamp(0.0, 1.0),
-        }
-    } else {
-        I::UNIT
-    };
-    let closest = pairwise(u, delta, |u, d| u.add(d.mul(t)));
-    let minimum = norm2(closest);
-    let maximum = norm2(u).hi.max(norm2(v).hi);
-    let d = I {
-        lo: minimum.lo.max(0.0),
-        hi: maximum,
-    }
-    .sqrt();
-    d.is_finite().then_some(d)
-}
-
-/// Enclose every surface, edge and vertex witness of a labelled cylinder face.
-/// Separate NURBS surfaces are not certified by their analytic label.
-#[must_use]
-pub fn trimmed_radius_band(
-    record: &cad_values::brep::Brep,
-    face_index: usize,
-    origin: [f64; 3],
-    axis: [f64; 3],
-    radius: f64,
-    tol: f64,
-) -> Option<crate::interval::Interval> {
-    use crate::interval::Interval as I;
-    use cad_values::brep::{Curve, Loop};
-    if !radius.is_finite() || radius <= 0.0 || !tol.is_finite() || tol < 0.0 {
-        return None;
-    }
-    let face = record.faces.get(face_index)?;
-    if face.nurbs.is_some() {
-        return None;
-    }
-    let mut band = I::point(radius);
-    let point = |p| box_axis_distances(origin, axis, p, p);
-    // Every boundary counts where it lies, however far its own tolerance lets it stray from the
-    // cylinder: the exact solve measures edges and vertices there too.
-    let mut include = |d: I| band = band.hull(d);
-    for boundary in &face.loops {
-        match boundary {
-            Loop::Vertex { vertex } => {
-                let v = record.vertices.get(*vertex as usize)?;
-                include(point(v.point)?);
-            }
-            Loop::Edges { edges } => {
-                for usage in edges {
-                    let edge = record.edges.get(usage.edge as usize)?;
-                    let curve = edge.parameters();
-                    let d = match curve {
-                        Curve::Line { start, end } => {
-                            let delta = sub(*end, *start);
-                            segment_axis_distances(
-                                origin,
-                                axis,
-                                add(*start, scaled(delta, edge.interval[0])),
-                                add(*start, scaled(delta, edge.interval[1])),
-                            )?
-                        }
-                        Curve::Circle { frame, radius: r } => {
-                            let centre = point(frame.origin)?;
-                            let normal = cross(frame.x_axis, frame.y_axis);
-                            let parallel = length_squared(cross(normal, axis)) == 0.0;
-                            // For a circle normal to the line, the projected circle has
-                            // distances |d-r| .. d+r. For other planes the reverse
-                            // triangle inequality gives a conservative analytic enclosure.
-                            let low = if parallel && centre.hi < *r {
-                                I::point(*r).sub(centre).lo
-                            } else {
-                                centre.sub(I::point(*r)).lo
-                            };
-                            I {
-                                lo: low.max(0.0),
-                                hi: centre.add(I::point(*r)).hi,
-                            }
-                        }
-                        _ => {
-                            let (lo, hi) = curve_control_box(curve)?;
-                            curve_box_axis_distances(origin, axis, lo, hi)?
-                        }
-                    };
-                    include(d);
-                    for id in edge.vertices {
-                        let vertex = record.vertices.get(id as usize)?;
-                        include(point(vertex.point)?);
-                    }
-                }
-            }
-        }
-    }
-    Some(band.add(I { lo: -tol, hi: tol }))
-}
-
-/// A radial enclosure of a curve box. Convexity puts the maximum at a corner;
-/// the centre distance minus the half diagonal bounds the minimum.
-#[must_use]
-pub fn curve_box_axis_distances(
-    origin: [f64; 3],
-    axis: [f64; 3],
-    lo: [f64; 3],
-    hi: [f64; 3],
-) -> Option<crate::interval::Interval> {
-    use crate::interval::Interval as I;
-    let mut maximum: f64 = 0.0;
-    let [xs, ys, zs] = pairwise(lo, hi, |lo, hi| [lo, hi]);
-    for x in xs {
-        for y in ys {
-            for z in zs {
-                let p = [x, y, z];
-                maximum = maximum.max(box_axis_distances(origin, axis, p, p)?.hi);
-            }
-        }
-    }
-    let centre = pairwise(lo, hi, |lo, hi| I::point(lo).add(I::point(hi)).scale(0.5));
-    let centre_lo = centre.map(|x| x.lo);
-    let centre_hi = centre.map(|x| x.hi);
-    let distance = box_axis_distances(origin, axis, centre_lo, centre_hi)?;
-    let half_diagonal = lo
-        .into_iter()
-        .zip(hi)
-        .fold(I::ZERO, |sum, (lo, hi)| {
-            sum.add(I::point(hi).sub(I::point(lo)).scale(0.5).square())
-        })
-        .sqrt();
-    Some(I {
-        lo: distance.sub(half_diagonal).lo.max(0.0),
-        hi: maximum,
-    })
-}
-
-// Positive rational weights put the curve in the convex hull of its Euclidean
-// control points. Uncertified procedural curves give no bound (and never cull).
-fn curve_control_box(curve: &cad_values::brep::Curve) -> Option<([f64; 3], [f64; 3])> {
-    use crate::interval::Interval as I;
-    use cad_values::brep::Curve;
-    let points = match curve {
-        Curve::Polyline { points } | Curve::Spline { points, .. } => points.clone(),
-        Curve::RationalSpline { homogeneous, .. } => {
-            let mut points = Vec::new();
-            for &[x, y, z, w] in homogeneous {
-                if w <= 0.0 || !w.is_finite() {
-                    return None;
-                }
-                let p = [x, y, z].map(|x| I::point(x).div(I::point(w)));
-                points.push(p.map(|x| x.lo));
-                points.push(p.map(|x| x.hi));
-            }
-            points
-        }
-        Curve::Ellipse { frame, radii } => {
-            let [rx, ry] = radii.map(|r| I::point(r.abs()));
-            let reach = pairwise(frame.x_axis, frame.y_axis, |x, y| {
-                rx.mul(I::point(x.abs())).add(ry.mul(I::point(y.abs())))
-            });
-            vec![
-                pairwise(frame.origin, reach, |o, r| I::point(o).sub(r).lo),
-                pairwise(frame.origin, reach, |o, r| I::point(o).add(r).hi),
-            ]
-        }
-        _ => return None,
-    };
-    let mut lo = [f64::INFINITY; 3];
-    let mut hi = [f64::NEG_INFINITY; 3];
-    for p in points {
-        for ((l, h), x) in lo.iter_mut().zip(&mut hi).zip(p) {
-            if !x.is_finite() {
-                return None;
-            }
-            *l = l.min(x);
-            *h = h.max(x);
-        }
-    }
-    Some((lo, hi))
+    box_axis_distances(origin, axis, lo, hi).is_some_and(|d| d.hi < band.lo || d.lo > band.hi)
 }
 
 /// A point of the generator in the unit radial direction `way`, and the normal of the plane
@@ -474,6 +247,7 @@ pub fn hull_round_axis(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::interval::Interval as I;
 
     const Z: [f64; 3] = [0.0, 0.0, 1.0];
 
@@ -489,19 +263,18 @@ mod tests {
             ([5.0, 0.0, 0.0], [6.0, 1.0, 1.0], true),
         ] {
             assert_eq!(
-                box_outside_radius_band([0.0; 3], Z, 3.5, lo, hi, 0.1),
+                box_outside_band([0.0; 3], Z, I { lo: 3.4, hi: 3.6 }, lo, hi),
                 rejected
             );
         }
         // Equality at either edge of the tolerance band must survive.
         for x in [3.0, 4.0] {
-            assert!(!box_outside_radius_band(
+            assert!(!box_outside_band(
                 [0.0; 3],
                 Z,
-                3.5,
+                I { lo: 3.0, hi: 4.0 },
                 [x, 0.0, 0.0],
-                [x, 0.0, 0.0],
-                0.5
+                [x, 0.0, 0.0]
             ));
         }
     }
@@ -513,21 +286,24 @@ mod tests {
             .unwrap();
         assert!(d.lo <= 2.0_f64.sqrt() && d.lo > 2.0_f64.sqrt() - 1e-12);
         assert!(d.hi >= 8.0_f64.sqrt() && d.hi < 8.0_f64.sqrt() + 1e-12);
-        assert!(box_outside_radius_band(
+        assert!(box_outside_band(
             [0.0; 3],
             [1.0, 1.0, 0.0],
-            4.0,
+            I { lo: 3.9, hi: 4.1 },
             [2.0, 0.0, 0.0],
-            [4.0, 0.0, 0.0],
-            0.1
+            [4.0, 0.0, 0.0]
         ));
     }
 
     #[test]
     fn radius_band_uncertain_inputs_never_reject() {
         for axis in [[0.0; 3], [f64::NAN; 3], [f64::MAX; 3]] {
-            assert!(!box_outside_radius_band(
-                [0.0; 3], axis, 4.0, [0.0; 3], [1.0; 3], 0.1
+            assert!(!box_outside_band(
+                [0.0; 3],
+                axis,
+                I { lo: 3.9, hi: 4.1 },
+                [0.0; 3],
+                [1.0; 3]
             ));
         }
     }
