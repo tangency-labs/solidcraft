@@ -4344,6 +4344,37 @@ mod tests {
         trims(&mut s, &[first, second], 3140.0);
     }
 
+    /// An opening cut in a surface where the other crosses it is no gap: a base 50 x 40 with a hole
+    /// of radius 5 under the wall that trims it (half the base less half the hole is left, and the
+    /// wall 50 x 20), and a wall 50 x 20 with a notch 10 x 5 in its foot on a whole base's half.
+    #[test]
+    fn a_trim_across_a_hole_or_a_notch_says_nothing() {
+        for hole in [true, false] {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"name": "Base sketch", "plane": "XY"}));
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [50, 40]}));
+            if hole {
+                run(&mut s, "sketch.circle.center", json!({"center": [25, 20], "radius": 5}));
+            }
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "Base sketch", "profiles": [{"point": [5, 5]}], "body_name": "Base"}));
+            run(&mut s, "sketch.create", json!({"name": "Wall sketch", "plane": {"origin": [0, 20, 0], "x_dir": X, "y_dir": Z}}));
+            let rim = if hole {
+                json!([[0, 0], [50, 0], [50, 20], [0, 20]])
+            } else {
+                json!([[0, 0], [20, 0], [20, 5], [30, 5], [30, 0], [50, 0], [50, 20], [0, 20]])
+            };
+            run(&mut s, "sketch.line", json!({"points": rim, "closed": true}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.patch", json!({"sketch": "Wall sketch", "body_name": "Wall"}));
+            let trim = json!({"body": "Base", "with": "Wall", "keep": [5, 5, 0], "keep_with": [5, 20, 10], "extend": true, "stitch": true});
+            let reply = run(&mut s, "surface.trim", trim);
+            assert!(reply["warning"].is_null(), "hole {hole}: {reply}");
+            let cut = if hole { 12.5 * std::f64::consts::PI } else { 50.0 };
+            assert!((total_area(&s) - (2000.0 - cut)).abs() < 1e-3, "hole {hole}: {}", total_area(&s));
+        }
+    }
+
     /// The same three sheets drawn on the base and stitched: free are the base's far two sides and the
     /// 3 of each near one the sheets leave, and three of each sheet, 10. The Stitch names the gap
     /// after them, where SheetB is shown from a part moved 7 along x too, and one told to stay open

@@ -16,7 +16,10 @@
 //!   it in the same way.
 //!
 //! A rim with nothing waiting beyond it is open on purpose, and is no slot: an outer side, a
-//! sheet narrower or lower than the other, two sheets that only lie near each other.
+//! sheet narrower or lower than the other, two sheets that only lie near each other. Nor is a
+//! window: where the waiting edge is joined to `F` at both its ends, `F` reaches `G` on either
+//! side of the opening, which is a hole or a notch cut in `F` ([`is_window`]). A side that bows
+//! away from `G` between two ends that reach it looks the same, and is passed over with them.
 //!
 //! **No length is assumed.** A point is on a surface or a face within the tolerance of the pair:
 //! the distance the sheets were sewn at, or the two entities' own tolerances together where that
@@ -331,6 +334,30 @@ fn leaves(height: &SurfaceHeight, gap: f64, tolerance: f64) -> bool {
     height.distance > tolerance.max(LEAVES_SURFACE * gap)
 }
 
+/// Whether a waiting edge between the vertices `ends` closes off an opening of the face `edges`
+/// bound: both ends are the face's own vertices, two different ones.
+fn is_window(
+    brep: &Brep,
+    ends: [Option<VertexId>; 2],
+    edges: Option<&Vec<EdgeId>>,
+) -> Result<bool> {
+    let [Some(from), Some(to)] = ends else {
+        return Ok(false);
+    };
+    if from == to {
+        return Ok(false);
+    }
+    let (mut at_from, mut at_to) = (false, false);
+    for &e in edges.into_iter().flatten() {
+        let (start, end) = edge::start_end_vertices(brep, e)?;
+        for v in start.into_iter().chain(end) {
+            at_from |= v == from;
+            at_to |= v == to;
+        }
+    }
+    Ok(at_from && at_to)
+}
+
 /// The free edges that wait beyond a rim of another member, on its surface and along it.
 fn waiting_edges(
     k: &Kernel,
@@ -376,7 +403,7 @@ fn waiting_edges(
                     });
                 }
             }
-            if places.is_empty() {
+            if places.is_empty() || is_window(brep, g.ends, edges_of.get(&e.face))? {
                 continue;
             }
             let tos: Vec<Point3> = places.iter().map(|p| p.to).collect();
