@@ -739,7 +739,7 @@ fn recertify_in_frame(
     // the stations the pieces need, on the pieces after them and (but the first) before
     let stations = definition_stations(k, &system, [seed0, seed1], &sigma, &used)?;
     let solved: Vec<GnStation> = stations.iter().flatten().copied().collect();
-    let mut vary = varying(n, r, &solved, equal_area);
+    let mut vary = varying(n, r, &solved, equal_area, d.law.is_some());
 
     // span by span: the nets compared, then the certificate for what the bound leaves
     let mut achieved = 0.0_f64;
@@ -1217,7 +1217,7 @@ fn spans_of_definition(
             BlendFailure::SectionInputInvalid(SectionInput::SpanPastLastStation),
         ));
     }
-    let mut vary = varying(n, r, &solved, equal_area);
+    let mut vary = varying(n, r, &solved, equal_area, d.law.is_some());
     let mut spans = Vec::new();
     let mut certified = 0.0_f64;
     for (a, b) in solved.iter().zip(solved.iter().skip(1)) {

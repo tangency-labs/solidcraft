@@ -465,25 +465,44 @@ pub fn gn_wedge_cos<S: Ring + GnScalar>(
     rr: f64,
     order: usize,
 ) -> Tay<S> {
-    let mut x = Tay::zero();
+    let mut x: Tay<S> = wedge_dot([&f[0], &f[1]], v, order);
+    let inv = S::lift(1.0) / S::lift(rr);
+    for xi in &mut x.c {
+        *xi = *xi * inv;
+    }
+    x
+}
+
+/// On a radius law both feet are on the same ball. Divide the complete
+/// series by its squared radius, including the derivatives of the radius.
+pub(crate) fn law_wedge_cos<S: Ring + GnScalar, const N: usize>(
+    f: &[VSer<S>; 2],
+    v: &VSer<S>,
+    order: usize,
+) -> TayN<S, N> {
+    wedge_dot::<S, N>([&f[0], &f[1]], v, order) / wedge_dot([&f[0], &f[0]], v, order)
+}
+
+fn wedge_dot<S: Ring + GnScalar, const N: usize>(
+    f: [&VSer<S>; 2],
+    v: &VSer<S>,
+    order: usize,
+) -> TayN<S, N> {
+    let mut x = TayN::zero();
     for c in 0..3 {
-        let mut a = [Tay::<S>::zero(); 2];
+        let mut a = [TayN::<S, N>::zero(); 2];
         for (af, ff) in a.iter_mut().zip(f) {
             let (Some(fc), Some(vc)) = (ff.a.get(c), v.a.get(c)) else {
                 continue;
             };
             let mut i = 0;
-            while i <= order && i <= TAY {
+            while i <= order && i < N {
                 af.set(i, fc.at(i, 0) - vc.at(i, 0));
                 i += 1;
             }
         }
         let [a0, a1] = a;
         x = x + a0 * a1;
-    }
-    let inv = S::lift(1.0) / S::lift(rr);
-    for xi in &mut x.c {
-        *xi = *xi * inv;
     }
     x
 }

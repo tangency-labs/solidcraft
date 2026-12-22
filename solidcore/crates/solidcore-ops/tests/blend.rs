@@ -4438,6 +4438,32 @@ fn variable_radius_stations_keep_an_internal_join_in_both_directions() {
     }
 }
 
+/// A slope change exactly at the arc exit must trace the same seams
+/// for all six pick orders. The radius is 2 up to that join, then 3 at the end.
+#[test]
+fn a_radius_at_a_tangent_join_is_independent_of_pick_order() {
+    use solidcore_ops::blend::{fillet_chain_spans, fillet_variable_chain_from};
+    all_fixes();
+    for picks in three_edge_pick_orders([0, 1, 2]) {
+        let b = make_box([0.; 3], [100., 60., 30.]).unwrap();
+        let corner = edge_at(&b, [100., 0., 15.]);
+        blend(&b, Blend::Round, &[corner], &[10.], &[], Corners::Filled).unwrap();
+        let first = edge_at(&b, [45., 0., 30.]);
+        let chain = tangent_chain(&b, None, &[first], &[], HALF_DEGREE).unwrap();
+        assert_eq!(chain.members.len(), 3);
+        let edges = picks.map(|i| chain.members[i]);
+        let start = [0., 0., 30.];
+        let spans = fillet_chain_spans(&b, &b.own_order(), &edges, start).unwrap();
+        let join = spans[1].interval[1];
+        let before = volume(&b);
+        fillet_variable_chain_from(&b, &edges, start, 1, &[0., 0., join, 1., 1.], &[2., 2., 3.])
+            .unwrap();
+        assert!(b.check(CheckLevel::All).unwrap().is_valid());
+        let cut = before - volume(&b);
+        assert!((cut - 158.417522).abs() < 1e-5, "{picks:?}: {cut}");
+    }
+}
+
 /// A 90 mm line, R10 quarter circle and 50 mm line. The guide and an
 /// equivalent distance on the far line must give the same cut from either end.
 #[test]
@@ -33408,7 +33434,7 @@ fn a_chamfer_to_the_centre_named_along_a_face_not_of_its_edge_is_refused() {
 /// T-7073: the block of [`an_open_edge_whose_wedge_varies_keeps_its_chamfer_setback_everywhere`],
 /// its rim chamfered by `chamfer`, and the setbacks measured from 19 stations along the rim
 /// (clear of its ends) to the contact lines: `(low, high)` on the top, then on the cylinder.
-fn leaning_rim_setbacks(chamfer: impl Fn(&Body, usize)) -> ([f64; 2], [f64; 2]) {
+fn leaning_rim() -> (Body, usize) {
     use solidcore_ops::boolean::boolean;
     use solidcore_ops::BooleanOp;
 
@@ -33420,6 +33446,11 @@ fn leaning_rim_setbacks(chamfer: impl Fn(&Body, usize)) -> ([f64; 2], [f64; 2]) 
         .unwrap()
         .unwrap();
     let rim = edge_at(&body, [0.0, 12.0, 0.0]);
+    (body, rim)
+}
+
+fn leaning_rim_setbacks(chamfer: impl Fn(&Body, usize)) -> ([f64; 2], [f64; 2]) {
+    let (body, rim) = leaning_rim();
     // the rim before the chamfer: stations along it, clear of its ends
     let (k0, before) = kernel_copy(&body);
     let rim_id = before.edge_list()[rim];
@@ -33723,5 +33754,51 @@ fn higher_order_fillets_match_both_supports_for_each_size_law() {
                 "{g:?} {size}: {grades:?}"
             );
         }
+    }
+}
+
+#[test]
+fn smooth_law_weights_follow_the_actual_wedge() {
+    use solidcore_ops::blend::{fillet_variable_smooth, SmoothOrder};
+    all_fixes();
+    for g in [SmoothOrder::G2, SmoothOrder::G3, SmoothOrder::G4] {
+        let b = make_box([0.0; 3], [40.0, 30.0, 20.0]).unwrap();
+        let back = edge_at(&b, [20.0, 30.0, 20.0]);
+        blend(&b, Blend::Chamfer, &[back], &[5.0], &[], Corners::Filled).unwrap();
+        let a = edge_at(&b, [20.0, 25.0, 20.0]);
+        fillet_variable_smooth(&b, &[a], [0., 25., 20.], 1, &[0., 0., 1., 1.], &[1., 2.], g)
+            .unwrap();
+        // 135 degree wedge, integral of (1+t)^2 from 0 to 1 is 7/3.
+        let expected = 40. * (7. / 3.) * (2f64.sqrt() - 1. - PI / 8.);
+        let cut = 23500.0 - volume(&b);
+        assert!(
+            (cut - expected).abs() < 1e-5,
+            "{g:?}: {cut}, expected {expected}"
+        );
+    }
+}
+
+#[test]
+fn smooth_chord_wedge_does_not_replace_the_width_with_a_constant_radius() {
+    use solidcore_ops::blend::SmoothOrder;
+    for g in [SmoothOrder::G2, SmoothOrder::G3, SmoothOrder::G4] {
+        let (body, rim) = leaning_rim();
+        let result = blend(
+            &body,
+            Blend::SmoothChord(g),
+            &[rim],
+            &[1.0],
+            &[],
+            Corners::Filled,
+        );
+        assert!(
+            matches!(
+                result,
+                Err(Error::BlendFailed { .. } | Error::Unsupported(_))
+            ),
+            "{g:?}: accepted a changing wedge"
+        );
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+        edge_at(&body, [0.0, 12.0, 0.0]);
     }
 }

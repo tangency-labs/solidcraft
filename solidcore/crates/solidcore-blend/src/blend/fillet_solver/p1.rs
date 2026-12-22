@@ -435,6 +435,22 @@ impl FilletSurfaceGenerator {
         if let Self::GnSection(g) = self {
             let center =
                 center_line.ok_or_else(|| SolidError::invalid_input(OP, "NULL centre line"))?;
+            if solver_type == FilletSolverType::ConstDist {
+                let width = ball
+                    .and_then(|b| b.chord)
+                    .ok_or_else(|| SolidError::invalid_input(OP, "missing chord width"))?;
+                return g
+                    .smooth_chord(
+                        k,
+                        approx_tol_3d,
+                        center,
+                        [rail1, rail2],
+                        surfaces,
+                        uv,
+                        width,
+                    )
+                    .map(|s| (s, None));
+            }
             if solver_type == FilletSolverType::VariableRadius {
                 let ball = ball.ok_or_else(|| {
                     SolidError::invalid_input(OP, "a variable section needs a radius law")
@@ -449,7 +465,7 @@ impl FilletSurfaceGenerator {
                     surfaces,
                     uv,
                     ball,
-                    *g,
+                    g,
                 )?
                 .ok_or(SolidError::Unsupported {
                     operation: "variable fillet",

@@ -9605,43 +9605,15 @@ pub fn fillet_variable_chain_from(
     knots: &[f64],
     radii: &[f64],
 ) -> Result<()> {
-    let round = |members: &[usize]| {
-        fillet_variable_chain_from_section(
-            body,
-            members,
-            start,
-            degree,
-            knots,
-            radii,
-            RoundSection::RollingBall,
-        )
-    };
-    if degree != 1 || radii.len() < 3 || edges.len() < 3 {
-        return round(edges);
-    }
-
-    // At a change of slope exactly on a tangent join, tracing the end
-    // member first can leave an invalid seam. After rollback, try once
-    // from the member with neighbours on both sides of the run. Only
-    // the solver order changes. The path, start and law stay the same.
-    let edits = body.edits_now();
-    let refusal = match round(edges) {
-        Err(e) if e.not_solid_test().is_some() || matches!(e, Error::NotSolid) => e,
-        result => return result,
-    };
-    let spans = fillet_chain_spans(body, &body.own_order(), edges, start)?;
-    let Some(lead) = spans.iter().find(|span| {
-        let [a, b] = span.interval;
-        a > 0.0 && b < 1.0 && (knots.contains(&a) || knots.contains(&b))
-    }) else {
-        return Err(refusal);
-    };
-    if lead.index == 0 {
-        return Err(refusal);
-    }
-    let mut members = edges.to_vec();
-    members.rotate_left(lead.index);
-    crate::body::expecting_unchanged(body, edits, || round(&members))
+    fillet_variable_chain_from_section(
+        body,
+        edges,
+        start,
+        degree,
+        knots,
+        radii,
+        RoundSection::RollingBall,
+    )
 }
 
 /// [`fillet_variable_chain_from`] building the round `section` ([`RoundSection`]) along the
@@ -9738,8 +9710,28 @@ fn variable_chain_impl(
                 ids.push(e);
             }
             let [x, y, z] = start;
-            let Some(laws) =
-                FilletLaw::chain_of_radii(k, b, &ids, Vec3::new(x, y, z), degree, knots, radii)?
+            let start = Vec3::new(x, y, z);
+            // At a slope change on a tangent join, the middle member must
+            // trace both neighbouring seams before the free ends. Choose it
+            // in path order, independently of the order of the edge picks.
+            if degree == 1 && radii.len() >= 3 && ids.len() >= 3 && continuity.is_none() {
+                if let Some(spans) = FilletLaw::chain_spans(k, b, &ids, start)? {
+                    if let Some(lead) = spans.iter().position(|span| {
+                        let [a, b] = span.interval;
+                        a > 0.0 && b < 1.0 && (knots.contains(&a) || knots.contains(&b))
+                    }) {
+                        let mut ordered = Vec::with_capacity(ids.len());
+                        for span in spans.iter().skip(lead).chain(spans.iter().take(lead)) {
+                            let Some(&edge) = ids.get(span.index) else {
+                                return Ok(Err(Error::Argument));
+                            };
+                            ordered.push(edge);
+                        }
+                        ids = ordered;
+                    }
+                }
+            }
+            let Some(laws) = FilletLaw::chain_of_radii(k, b, &ids, start, degree, knots, radii)?
             else {
                 return Ok(Err(Error::Unsupported(
                     "a radius law along edges that are not one open tangent chain",

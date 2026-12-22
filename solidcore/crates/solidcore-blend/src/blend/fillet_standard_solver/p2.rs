@@ -3809,7 +3809,7 @@ impl CircularCrossSectionFsg {
             surfaces,
             uv,
             ball,
-            GnSectionFsg::circle(arcs),
+            &mut GnSectionFsg::circle(arcs),
         )
     }
 
@@ -3825,7 +3825,7 @@ impl CircularCrossSectionFsg {
         surfaces: [&Surface; 2],
         uv: [&mut BSplineCurve; 2],
         ball: &CircleBall,
-        mut gn: crate::blend::fillet_section::section::GnSectionFsg,
+        gn: &mut crate::blend::fillet_section::section::GnSectionFsg,
     ) -> Result<Option<Surface>> {
         use crate::blend::fillet_section::certificate::{curve_derivs_over, NurbsCurve};
         use crate::blend::fillet_section::definition_box::definition_enclosable;
