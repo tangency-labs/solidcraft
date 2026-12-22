@@ -263,6 +263,8 @@ fn a_creo_assembly_places_its_parts_from_their_files() {
     assert_eq!((components[1].bodies.as_slice(), components[2].bodies.as_slice()), (&[0][..], &[1][..]));
     assert_eq!(components[1].transform[3], [340.0, 408.0, 0.0, 1.0]);
     assert!(r.warnings.iter().any(|w| w.contains("SUBASM.asm") && w.contains("not found")), "{:?}", r.warnings);
+    // cadmpeg does not open the files; the import does.
+    assert!(!r.warnings.iter().chain(&imported.warnings).any(|w| w.contains("not opened")), "{:?} {:?}", r.warnings, imported.warnings);
     let bodies = imported_bodies(&imported);
     assert_eq!(bodies.len(), 2);
     for (v, counts) in bodies {
@@ -365,7 +367,7 @@ fn creo_subassemblies_shared_at_every_level_are_read_once() {
 /// still read once.
 #[test]
 fn a_creo_subassembly_first_read_too_deep_is_whole_higher_up() {
-    let last = solidcraft_kernel::IMPORT_MAX_DEPTH - 1;
+    let last = solidcraft_kernel::IMPORT_MAX_DEPTH - 2;
     let level = |k: usize| format!("LEVEL{k:02}");
     let mut files: Vec<_> = (2..last).map(|k| (format!("{}.asm", level(k)), members("ABSENT", [(&*level(k + 1), "asm"); 2]))).collect();
     files.push(("SUBASM.asm".into(), members("ABSENT", [(&*level(2), "asm"); 2])));
@@ -384,6 +386,40 @@ fn a_creo_subassembly_first_read_too_deep_is_whole_higher_up() {
     let asked = asked.lock().unwrap();
     let count = |name: &str| asked.iter().filter(|n| *n == name).count();
     assert_eq!((count("SHAREDX.asm"), count("BRACKET.prt"), count("LEVEL20.asm")), (2, 1, 1), "{asked:?}");
+}
+
+/// An assembly with a part at every one of forty levels opens as deep as an import's tree goes,
+/// 32 levels with the root's, and says what is left out. A subassembly read whole at the top does
+/// not go past that either where it is placed again further down.
+#[test]
+fn a_creo_assembly_nested_past_the_limit_opens_what_fits() {
+    let level = |k: usize| format!("LEVEL{k:02}");
+    let part = ("BRACKET", "prt");
+    let read = |top: Vec<u8>, last: usize, end: (&str, &str)| {
+        let mut files: Vec<_> = (1..last).map(|k| (format!("{}.asm", level(k)), members("ABSENT", [(&*level(k + 1), "asm"), part]))).collect();
+        files.push((format!("{}.asm", level(last)), members("ABSENT", [end, part])));
+        files.push(("SHAREDX.asm".into(), members("ABSENT", [part; 2])));
+        files.push(("BRACKET.prt".into(), TETRA_PRT.to_vec()));
+        let options = ImportOptions { siblings: Some(beside(files).0), ..ImportOptions::new("top.asm") };
+        import(&top, Format::Creo, &options).unwrap()
+    };
+    let said = |imported: &Imported, why: &str| imported.records.warnings.iter().chain(&imported.warnings).any(|w| w.contains(why));
+    // The root's part, and one of each of the levels 1 to 30, whose part is the 32nd.
+    let imported = read(members("ABSENT", [(&*level(1), "asm"), part]), 40, part);
+    assert_eq!(imported_bodies(&imported).len(), 1 + 30);
+    assert!(said(&imported, "level31.asm is nested too deeply"), "{:?} {:?}", imported.records.warnings, imported.warnings);
+    // SHAREDX's two at the top, and none of them under level 30.
+    let imported = read(members("ABSENT", [("SHAREDX", "asm"), (&*level(1), "asm")]), 30, ("SHAREDX", "asm"));
+    assert_eq!(imported_bodies(&imported).len(), 2 + 30);
+    assert!(said(&imported, "sharedx.asm is nested too deeply"), "{:?} {:?}", imported.records.warnings, imported.warnings);
+}
+
+/// A Creo file's product is named without the version number or the extension.
+#[test]
+fn a_creo_files_name_leaves_its_version_out() {
+    for (file, want) in [("plate.prt.3", "plate"), ("top.ASM.12", "top"), ("plate.prt", "plate"), ("a.b.prt", "a.b"), ("scan.3", "scan")] {
+        assert_eq!(crate::creo::stem(file).as_deref(), Some(want), "{file}");
+    }
 }
 
 /// Two subassemblies that place each other, both placed at the top: each holds the other there,

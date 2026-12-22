@@ -71,6 +71,7 @@ pub(crate) fn placed(
         externals,
         layers,
         visits: 0,
+        level: 0,
         full: false,
         warnings,
     };
@@ -96,15 +97,18 @@ pub(crate) fn placed(
         walk.children.insert(d.id.as_str(), placed);
     }
     let reached = reached(&roots, &walk.children, &walk.definitions, &walk.meshes);
-    let mut tree: Vec<StepNode> = Vec::with_capacity(roots.len() + 1);
-    for o in roots {
-        let mut stack = Vec::new();
-        tree.push(walk.node(o, &Transform::identity(), &[], false, 0, &mut stack));
-    }
     // Bodies no occurrence reaches stay where they are, under a root named after the file. Those
     // of an occurrence left out (and of everything under it) stay out, as its warning says.
     let loose: Vec<usize> = (0..read.len()).filter(|&i| read.get(i).is_some_and(|u| !reached.contains(u.body.as_str()))).collect();
-    if !loose.is_empty() {
+    let mut tree: Vec<StepNode> = Vec::with_capacity(roots.len() + 1);
+    walk.level = externals.map_or(0, |e| e.level(roots.len() + usize::from(!loose.is_empty())));
+    if walk.fits(0) {
+        for o in roots {
+            let mut stack = Vec::new();
+            tree.push(walk.node(o, &Transform::identity(), &[], false, 0, &mut stack));
+        }
+    }
+    if !loose.is_empty() && walk.level < IMPORT_MAX_DEPTH {
         let mut node = StepNode {
             name: product.to_string(),
             occurrence: None,
@@ -183,6 +187,8 @@ struct Walk<'a, 'w> {
     /// Where parts in other files are read from, when they can be.
     externals: Option<&'a crate::creo::Externals>,
     visits: usize,
+    /// How many products are above this file's own in the import's tree.
+    level: usize,
     /// The body limit was reached and said so.
     full: bool,
     warnings: &'w mut Vec<String>,
@@ -197,6 +203,22 @@ impl Walk<'_, '_> {
         if !self.full {
             self.full = true;
             self.warnings.push(format!("more than {IMPORT_MAX_BODIES} bodies: the rest are left out"));
+        }
+        false
+    }
+
+    /// Whether a product `depth` levels below this file's own fits the levels an import's tree
+    /// takes; says so when not.
+    fn fits(&mut self, depth: usize) -> bool {
+        if self.level + depth < IMPORT_MAX_DEPTH {
+            return true;
+        }
+        let why = match self.externals {
+            Some(externals) => externals.too_deep(),
+            None => "assembly nested too deeply: some components were left out".into(),
+        };
+        if self.said.insert(why.clone()) {
+            self.warnings.push(why);
         }
         false
     }
@@ -240,8 +262,8 @@ impl Walk<'_, '_> {
             children: Vec::new(),
         };
         let label = if name.is_empty() { o.id.as_str().to_string() } else { name.clone() };
-        if depth > IMPORT_MAX_DEPTH || stack.iter().any(|s| s == o.id.as_str()) {
-            self.warnings.push("assembly nested too deeply or recursive: some components were left out".into());
+        if stack.iter().any(|s| s == o.id.as_str()) {
+            self.warnings.push("assembly recursive: some components were left out".into());
             return node;
         }
         if !self.visit(1) {
@@ -317,7 +339,7 @@ impl Walk<'_, '_> {
                 }
             }
             None if external => match (self.externals, stored) {
-                (Some(externals), Some(d)) => match externals.read(d) {
+                (Some(externals), Some(d)) => match externals.read(d, self.level + depth) {
                     // The file's own components count as this file's do: a few files that place
                     // each other twice a level can stand for more of them than memory holds.
                     Ok(child) => {
@@ -333,7 +355,8 @@ impl Walk<'_, '_> {
         }
         stack.push(o.id.as_str().to_string());
         let children = self.children.get(o.prototype.as_str()).cloned().unwrap_or_default();
-        for c in children {
+        let deeper = children.is_empty() || self.fits(depth + 1);
+        for c in children.into_iter().filter(|_| deeper) {
             let child = self.node(c, &world, &path, hidden, depth + 1, stack);
             node.children.push(child);
         }

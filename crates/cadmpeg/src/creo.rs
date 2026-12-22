@@ -23,6 +23,8 @@ use crate::{Format, ImportOptions};
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Chain {
     above: Vec<String>,
+    /// How many products are above the innermost of `above` in the import's tree.
+    level: usize,
     files: Rc<RefCell<Files>>,
     /// What reading the innermost of `above` has come to so far.
     reach: Rc<RefCell<Reach>>,
@@ -60,9 +62,9 @@ struct Files {
     /// Each file read whole, by its key: what it holds, or why it was not read, and the files
     /// under it. Under one of those files it holds less, and is read again.
     read: HashMap<String, (Read, HashSet<String>)>,
-    /// Each file that a part was left out of for an assembly above it, by those assemblies and
-    /// its key: it holds this only there.
-    cut: HashMap<(Vec<String>, String), (Read, Reach)>,
+    /// Each file that a part was left out of for an assembly above it, by those assemblies, its
+    /// level in the tree and its key: it holds this only there.
+    cut: HashMap<(Vec<String>, usize, String), (Read, Reach)>,
     /// The last of `cut` for each file, which stands in once `rereads` runs out.
     last_cut: HashMap<String, Read>,
     /// How many times a file was read again.
@@ -79,11 +81,18 @@ pub(crate) struct ReadFile {
     pub sources: Vec<Source>,
     /// How many nodes the records' tree has.
     pub nodes: usize,
+    /// How many levels the tree takes where the file is placed: its one root is the node that
+    /// places it, and several are under that node.
+    height: usize,
 }
 
 /// A part's body as one body over the whole import: the key of the file that holds it, and its
 /// index among the bodies read from that file.
 pub(crate) type Source = (String, usize);
+
+fn levels(tree: &[StepNode]) -> usize {
+    tree.iter().map(|n| 1 + levels(&n.children)).max().unwrap_or(0)
+}
 
 fn count_nodes(tree: &[StepNode]) -> usize {
     tree.iter().map(|n| 1 + count_nodes(&n.children)).sum()
@@ -102,6 +111,21 @@ pub(crate) fn key(name: &str) -> String {
         Some((stem, version)) if !version.is_empty() && version.bytes().all(|b| b.is_ascii_digit()) => stem.to_string(),
         _ => lower,
     }
+}
+
+/// The note cadmpeg gives an assembly whose components are files of their own, that it does not
+/// open them: [`Externals`] does, and says which it could not.
+pub(crate) const NOT_OPENED: &str = "creo/assembly.components-external";
+
+/// The product name of the file called `name`: without its extension, nor a Creo version number
+/// after that (`plate.prt.3` is `plate`).
+pub(crate) fn stem(name: &str) -> Option<String> {
+    let path = std::path::Path::new(name);
+    let stem = std::path::Path::new(path.file_stem()?);
+    let version = path.extension().is_some_and(|e| e.to_string_lossy().bytes().all(|b| b.is_ascii_digit()));
+    let creo = stem.extension().is_some_and(|e| e.eq_ignore_ascii_case("prt") || e.eq_ignore_ascii_case("asm"));
+    let stem = if version && creo { stem.file_stem()? } else { stem.as_os_str() };
+    Some(stem.to_string_lossy().to_string())
 }
 
 /// The files a Creo assembly places, read as it asks for them.
@@ -138,9 +162,21 @@ impl Externals {
         if set.len() == bodies { set } else { (0..bodies).map(|i| (self.key().to_string(), i)).collect() }
     }
 
-    /// The file `d` (a definition stored in another file) is, or why it was not read. A file read
-    /// whole anywhere in the import is not looked up or read again.
-    pub(crate) fn read(&self, d: &ProductDefinition) -> Read {
+    /// How many products are above this file's own in the import's tree, when it has `roots` of
+    /// them: placed by another file, one root is the node that places it, and several are under it.
+    pub(crate) fn level(&self, roots: usize) -> usize {
+        self.chain.level + usize::from(self.chain.above.len() > 1 && roots != 1)
+    }
+
+    /// Say that this file's components are left out, below the levels an import's tree takes.
+    pub(crate) fn too_deep(&self) -> String {
+        self.leave_out(0, format!("{} is nested too deeply to read what it places", self.key()))
+    }
+
+    /// The file `d` (a definition stored in another file) is, placed by a node `level` levels
+    /// below the import's root, or why it was not read. A file read whole anywhere in the import
+    /// is not looked up or read again where it fits.
+    pub(crate) fn read(&self, d: &ProductDefinition, level: usize) -> Read {
         let Storage::External(document) = &d.storage else {
             return Err("the file does not say which part it is".into());
         };
@@ -162,7 +198,7 @@ impl Externals {
             return Err(format!("it is in its own file ({shown}), and no files beside the assembly can be read here"));
         };
         if self.chain.above.len() > IMPORT_MAX_DEPTH {
-            return Err(self.leave_out(0, format!("{} is nested too deeply to read the files it places", self.key())));
+            return Err(self.too_deep());
         }
         let missing = || format!("its file ({shown}) was not found beside the assembly");
         let asked = (object.to_ascii_lowercase(), ext);
@@ -179,7 +215,7 @@ impl Externals {
         if let Some(at) = self.chain.above.iter().position(|a| *a == k) {
             return Err(self.leave_out(at, format!("{k} places itself")));
         }
-        if let Some(done) = self.done(&k) {
+        if let Some(done) = self.done(&k, level) {
             return done;
         }
         // Found before but to be read here: a file that was above the one that asked, or one that
@@ -188,14 +224,15 @@ impl Externals {
             return Err(missing());
         };
         let options = ImportOptions { name: file.clone(), bodies: true, history: false, meshes: false, ..self.options.clone() };
-        let below = Chain { reach: Rc::default(), ..self.chain.clone() };
+        let below = Chain { reach: Rc::default(), level, ..self.chain.clone() };
         let read = crate::read_nested(&bytes, Format::Creo, &options, &below).map(|(imported, sources)| {
             let mut records = imported.records;
             // What cadmpeg could not bring over from the part, with the part's own warnings.
             records.warnings.extend(imported.warnings.into_iter().map(|w| format!("{file}: {w}")));
             records.invalidate_digest();
             let nodes = count_nodes(&records.tree);
-            Rc::new(ReadFile { records, sources, nodes })
+            let height = levels(&records.tree) + usize::from(records.tree.len() != 1);
+            Rc::new(ReadFile { records, sources, nodes, height })
         });
         let read = read.map_err(|e| e.to_string());
         let reach = below.reach.take();
@@ -204,7 +241,7 @@ impl Externals {
         // Left out for this file itself or one under it, a part is left out wherever this is placed.
         if reach.cut.is_some_and(|at| at < self.chain.above.len()) {
             files.last_cut.insert(k.clone(), read.clone());
-            files.cut.insert((self.chain.above.clone(), k), (read.clone(), reach));
+            files.cut.insert((self.chain.above.clone(), level, k), (read.clone(), reach));
         } else {
             files.read.entry(k).or_insert_with(|| (read.clone(), reach.within));
         }
@@ -230,17 +267,20 @@ impl Externals {
     }
 
     /// What the file `k` holds here, when it was read before and need not be read again: read
-    /// whole, with none of the assemblies above under it, or read under these same assemblies.
-    /// After [`MAX_REREADS`] any earlier read of it stands in, whose warnings say what it leaves out.
-    fn done(&self, k: &str) -> Option<Read> {
+    /// whole, with none of the assemblies above under it and few enough levels to fit `level`
+    /// levels down, or read at this same place. After [`MAX_REREADS`] any earlier read of it that
+    /// fits stands in, whose warnings say what it leaves out.
+    fn done(&self, k: &str, level: usize) -> Option<Read> {
+        let fits = |read: &Read| read.as_ref().map_or(true, |file| level + file.height <= IMPORT_MAX_DEPTH);
         let mut files = self.chain.files.borrow_mut();
         if let Some((read, within)) = files.read.get(k)
+            && fits(read)
             && !self.chain.above.iter().any(|a| within.contains(a))
         {
             self.under(k, &Reach { cut: None, within: within.clone() });
             return Some(read.clone());
         }
-        if let Some((read, reach)) = files.cut.get(&(self.chain.above.clone(), k.to_string())) {
+        if let Some((read, reach)) = files.cut.get(&(self.chain.above.clone(), level, k.to_string())) {
             self.under(k, reach);
             return Some(read.clone());
         }
@@ -249,8 +289,9 @@ impl Externals {
             files.rereads += 1;
             return None;
         }
+        drop(files);
         self.under(k, &Reach { cut: Some(0), within: HashSet::new() });
-        Some(before)
+        Some(if fits(&before) { before } else { Err(self.too_deep()) })
     }
 
     /// Count `k`, a file this one places and that came to `reach`, into what this file came to.

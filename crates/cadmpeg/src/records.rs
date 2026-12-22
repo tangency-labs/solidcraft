@@ -38,10 +38,16 @@ pub(crate) fn records_of(
     if !report.geometry_transferred() && !placed_files {
         return Err(ExchangeError::NothingToImport(format!("{name}: no geometry could be read from this {codec} file")));
     }
-    let mut warnings: Vec<String> = report.losses.iter().map(|l| format!("{}: {}", l.code, l.message)).collect();
+    let mut warnings: Vec<String> = report
+        .losses
+        .iter()
+        .map(|l| (l.code.to_string(), l))
+        .filter(|(code, _)| externals.is_none() || code != crate::creo::NOT_OPENED)
+        .map(|(code, l)| format!("{code}: {}", l.message))
+        .collect();
     decode::validated(name, codec, &mut ir, bytes, limit, &mut warnings).map_err(ExchangeError::Unreadable)?;
 
-    let product = std::path::Path::new(name).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_else(|| name.to_string());
+    let product = crate::creo::stem(name).unwrap_or_else(|| name.to_string());
     let system = system(&ir);
     let (mut records, origins, mut refused) = traced_records_with(&ir, &product, &system, colours, shown, externals);
     if records.bodies.is_empty() {
