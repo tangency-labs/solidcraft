@@ -1540,10 +1540,14 @@ fn leaning_slot_round_reports_its_curvature_limit_through_commands() {
     for radius in [2.0, 0.65] {
         let mut s = make();
         assert!((volume(&mut s) - want).abs() < want * 1e-6);
-        let error =
-            s.execute("solid.fillet", &json!({"edges": [[lean, 14.5, height]], "radius": radius, "tangent_chain": false})).unwrap_err().to_string();
+        let error = s.execute("solid.fillet", &json!({"edges": [[lean, 14.5, height]], "radius": radius, "tangent_chain": false})).unwrap_err();
         // The curvature bound is geometric; the named buildable size may include
         // the kernel's fit margin, so do not demand a radius above that margin.
+        let Some(solidcraft_kernel::BlendFit::Radius(fit)) = error.largest_fit() else {
+            panic!("no radius that fits: {error}");
+        };
+        assert!(fit > 0.0 && fit <= tip * (1.0 + 1e-6), "{fit}, bound {tip}");
+        let error = error.to_string();
         assert!(error.contains("larger than the faces beside its edges allow"), "{error}");
         assert!(error.contains("radius"), "{error}");
         assert!(error.contains("fits") || error.contains("builds at"), "{error}");
