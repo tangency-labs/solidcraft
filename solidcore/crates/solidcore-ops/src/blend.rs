@@ -5644,7 +5644,10 @@ struct Turned<'a> {
     whole: bool,
     /// Whether each turn is a blend of its own, with every route a blend asked alone has
     /// ([`InTurn::No`]; [`square_walls`]). A turn must then ask for fewer edges than the blend
-    /// it is a turn of.
+    /// it is a turn of. A later turn takes only the asked edges themselves, their ends still
+    /// `body`'s: none that an earlier turn joined to one of them for a while (the next window's
+    /// top), and it is refused where an earlier blend took part of one (two edges with less
+    /// than the blend's size of wall between them).
     alone: bool,
 }
 
@@ -5780,6 +5783,19 @@ fn in_turns(
                         )?
                     {
                         return Ok(Ok::<_, Error>(None));
+                    }
+                    // the walls taken away and given back in an earlier turn join edges in one
+                    // line and part them again, each with the marks of all: the asked edge is
+                    // the one with its own ends
+                    if alone
+                        && later
+                        && !same_ends(
+                            edge_end_points(b, e)?,
+                            ends_of.get(i).copied().flatten(),
+                            edge::tolerance(b, e)?,
+                        )?
+                    {
+                        continue;
                     }
                     match build {
                         TurnBuild::Blend {

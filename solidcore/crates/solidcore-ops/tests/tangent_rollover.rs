@@ -6899,6 +6899,167 @@ fn two_close_windows_chamfered_in_one_feature_are_right_or_untouched() {
     }
 }
 
+/// A box from x = 0 and y = -35 and z = 0 of `size`, with a window cut along z for each of
+/// `windows`: its outline in (x, y) and the z it runs between.
+fn wall_with_outlines(size: [f64; 3], windows: &[(&[[f64; 2]], [f64; 2])]) -> Body {
+    use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
+    let mut wall = make_box([0.0, -35.0, 0.0], size).unwrap();
+    for (outline, [low, high]) in windows {
+        let lines: Vec<Curve> = (0..outline.len())
+            .map(|i| {
+                let (a, b) = (outline[i], outline[(i + 1) % outline.len()]);
+                Curve::Line {
+                    start: [a[0], a[1], *low],
+                    end: [b[0], b[1], *low],
+                }
+            })
+            .collect();
+        let up = [0.0, 0.0, 1.0];
+        let tool = extrude(&lines, up, high - low, 0.0, DraftCorner::default(), true).unwrap();
+        wall = boolean(wall, tool, BooleanOp::Subtract).unwrap().unwrap();
+    }
+    wall
+}
+
+/// What a round `r` of a window's edge on x = 0 takes, cut off by the window's walls carried
+/// on: `width(x)` is the window's width at depth x. At x = r (1 - sin t) the round's section is
+/// r (1 - cos t) tall. Midpoint rule on 200000 points.
+fn round_between_walls(r: f64, width: impl Fn(f64) -> f64) -> f64 {
+    let n = 200_000_u32;
+    let step = std::f64::consts::FRAC_PI_2 / f64::from(n);
+    (0..n)
+        .map(|i| {
+            let t = (f64::from(i) + 0.5) * step;
+            let (sin, cos) = (det::sin(t), det::cos(t));
+            r * (1.0 - cos) * width(r * (1.0 - sin)) * r * cos * step
+        })
+        .sum()
+}
+
+/// Three windows in a row at one height, 0.5 and 3.141 of wall between them, the tops of the
+/// first two rounded in one feature: each takes its own round and the third window's top, which
+/// nobody picked, stays sharp. The walls between the windows, taken away and given back for the
+/// first round, had left the third's top with the mark of the second's, and it was rounded too
+/// (found in the review of solidcraft#34873).
+#[test]
+fn a_window_s_top_nobody_picked_stays_sharp_beside_two_that_are_rounded() {
+    fixes();
+    let r = 3.49;
+    let (low, high) = (11.212, 17.862);
+    let first = [
+        [-1.0, -20.0],
+        [3.4, -20.0],
+        [5.1, -18.759],
+        [5.1, -16.301],
+        [3.4, -15.06],
+        [-1.0, -15.06],
+    ];
+    let second = [
+        [-1.0, -14.56],
+        [3.56, -14.56],
+        [5.1, -14.329],
+        [5.1, -10.261],
+        [3.56, -10.03],
+        [-1.0, -10.03],
+    ];
+    let third = [
+        [-1.0, -6.889],
+        [3.55, -6.889],
+        [5.1, -5.3855],
+        [5.1, -4.0025],
+        [3.55, -2.499],
+        [-1.0, -2.499],
+    ];
+    let expected = round_between_walls(r, |x| 4.94 - 2.0 * (x - 3.4).max(0.0) * 1.241 / 1.7)
+        + round_between_walls(r, |_| 4.53);
+    let mids = [[0.0, -17.53, high], [0.0, -12.295, high]];
+    let turned = [mids[1], mids[0]];
+    for (picks, together) in [(&mids, true), (&turned, true), (&mids, false)] {
+        let what = format!("together {together} {picks:?}");
+        let b = wall_with_outlines(
+            [4.1, 47.501, 40.0],
+            &[
+                (&first, [low, high]),
+                (&second, [low, high]),
+                (&third, [low, high]),
+            ],
+        );
+        let removed = window_blends_removed(&b, picks, Blend::Round, r, together, &what)
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        println!("{what}: {removed}, expected {expected}");
+        assert!(
+            (removed - expected).abs() < 1e-6,
+            "{what}: removed {removed}, expected {expected}"
+        );
+        // the third window's top, whole and sharp
+        edge_at(&b, [0.0, -4.694, high]);
+    }
+}
+
+/// A window's top and the bottom of the window above it, `web` of wall between them, rounded in
+/// one feature. With less wall than the round's size each round takes the other's edge: refused,
+/// the part untouched. With more, the feature is what a feature per edge is, or refused. The
+/// second round was built on what the first had left of its edge, and was missing where the
+/// first one ran (found in the review of solidcraft#34873).
+#[test]
+fn two_window_rounds_across_a_thin_web_are_refused_not_built_in_part() {
+    fixes();
+    let r = 3.01;
+    let top = 13.505;
+    let lower = [
+        [-1.0, -20.0],
+        [2.31, -20.0],
+        [4.8, -18.1823],
+        [4.8, -17.3477],
+        [2.31, -15.53],
+        [-1.0, -15.53],
+    ];
+    let upper = [
+        [-1.0, -20.0],
+        [1.14, -20.0],
+        [4.8, -20.9882],
+        [4.8, -11.7918],
+        [1.14, -12.78],
+        [-1.0, -12.78],
+    ];
+    for web in [1.806, 2.9, 3.2, 5.0, 6.5] {
+        let make = || {
+            wall_with_outlines(
+                [3.8, 37.22, 42.5],
+                &[
+                    (&lower, [top - 3.19, top]),
+                    (&upper, [top + web, top + web + 3.19]),
+                ],
+            )
+        };
+        let mids = [[0.0, -17.765, top], [0.0, -16.39, top + web]];
+        let turned = [mids[1], mids[0]];
+        for picks in [&mids, &turned] {
+            let what = format!("web {web} {picks:?}");
+            let b = make();
+            let before = b.volume(1e-10).unwrap();
+            let got = window_blends_removed(&b, picks, Blend::Round, r, true, &what);
+            println!("{what}: {got:?}");
+            let Ok(removed) = got else {
+                assert!((b.volume(1e-10).unwrap() - before).abs() < 1e-9, "{what}");
+                continue;
+            };
+            assert!(web > r, "{what}: built, removed {removed}");
+            let apart: Vec<f64> = [&mids, &turned]
+                .iter()
+                .filter_map(|p| {
+                    window_blends_removed(&make(), *p, Blend::Round, r, false, &what).ok()
+                })
+                .collect();
+            println!("{what}: apart {apart:?}");
+            assert!(
+                apart.iter().any(|a| (a - removed).abs() < 1e-6),
+                "{what}: removed {removed}, a feature per edge {apart:?}"
+            );
+        }
+    }
+}
+
 /// The window's whole rim, top, bottom and both sides, 2.8 on each edge. Chamfered in one
 /// feature it takes the ring's closed form: `120 d^2 / 2` over the four edges' 120 and
 /// `4 d^3 / 3` at the four corners, where the chamfers meet in a mitre. Rounded in one feature
