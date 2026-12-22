@@ -612,6 +612,8 @@ an absent or false flag means there are no plugin tools to list or call.
 label metadata. The bridged MCP server checks it before requesting a labelled screenshot.
 `screenshot_shown: ["isolate", "hide", "opacity"]` advertises that `ui.render` takes those keys
 for one picture; the bridged MCP server refuses them for an app that does not advertise it.
+`screenshot_transparent: true` advertises that `ui.render` takes `transparent`; the bridged MCP
+server refuses it for an app that does not advertise it.
 `joint_drive: true` advertises [interactive joint driving](#driving-a-joint-interactively).
 `joint_pose: true` advertises [reading the solved joint pose](#reading-the-solved-joint-pose).
 `assistant_bridge: true` advertises the [Assistant bridge](#the-assistant-bridge).

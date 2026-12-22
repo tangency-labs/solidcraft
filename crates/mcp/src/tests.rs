@@ -4133,6 +4133,10 @@ fn bridged_screenshot_checks_for_labels_before_moving_the_view_or_writing() {
             let hide = json!({"hide": ["Shell"], "path": path});
             assert_eq!(remote.call("ui.render", hide).unwrap_err(), crate::backend::PICTURE_SHOWN_NOT_ADVERTISED);
             assert_eq!(std::fs::read(&path).unwrap(), b"existing picture");
+            // Nor a transparent background.
+            let clear = json!({"transparent": true, "path": path});
+            assert_eq!(remote.call("ui.render", clear).unwrap_err(), crate::backend::TRANSPARENT_NOT_ADVERTISED);
+            assert_eq!(std::fs::read(&path).unwrap(), b"existing picture");
         }
     }
 }

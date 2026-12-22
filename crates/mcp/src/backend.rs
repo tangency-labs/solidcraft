@@ -205,6 +205,7 @@ pub(crate) const NOT_RUNNING: &str = "no SolidCraft app is listening at";
 
 pub(crate) const BODY_LABELS_NOT_ADVERTISED: &str = "screenshot: the connected app does not advertise body labels; update it and try again";
 
+pub(crate) const TRANSPARENT_NOT_ADVERTISED: &str = "screenshot: the connected app does not take `transparent`; update it and try again";
 pub(crate) const PICTURE_SHOWN_NOT_ADVERTISED: &str = "screenshot: the connected app does not take `isolate`, `hide` and `opacity` for one picture; update it, or set them with browser.visibility and browser.opacity";
 
 /// What a call refused at the app's connection limit says (#10967): the app ran nothing, so
