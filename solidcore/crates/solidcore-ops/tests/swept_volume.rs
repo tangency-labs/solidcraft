@@ -17,7 +17,8 @@ use solidcore::math::det;
 use solidcore_ops::boolean::{boolean, BooleanOp};
 use solidcore_ops::sweep::{extrude, revolve, Curve, DraftCorner};
 use solidcore_ops::swept_volume::{
-    screw_cut, swept_volume, swept_volume_along, swept_volume_along_curve, Motion, PathPiece,
+    screw_cut, swept_volume, swept_volume_along, swept_volume_along_curve, swept_volume_moved,
+    Motion, Moves, PathPiece,
 };
 use solidcore_ops::{affine, make_box, make_cylinder, make_sphere, make_torus, Body, Error};
 
@@ -1999,6 +2000,60 @@ fn a_spline_bar_screwed_through_a_rod() {
         1_335.319_592_427,
         810.568_231_802,
     );
+}
+
+/// swept/ball-turned-while-slid: a ball of radius 1 at (5, 0, 0) turned half a turn about z
+/// while slid 25 along x, both steadily. Its centre runs along a curtate trochoid that turns no
+/// tighter than 1.75, so the solid is the tube about it with a half ball at each end:
+/// `πr²L + 4πr³/3` and `2πrL + 4πr²`, `L = ∫₀¹ √(625 − 250π sin πt + 25π²) dt` (the bench's
+/// closed form, its length 18.187140112880417 by quadrature).
+#[test]
+fn a_ball_turned_while_slid() {
+    let ball = make_sphere([5.0, 0.0, 0.0], 1.0).unwrap();
+    let moves = Moves {
+        steps: vec![
+            Motion::Turn {
+                point: [0.0; 3],
+                axis: [0.0, 0.0, 1.0],
+                angle: PI,
+            },
+            Motion::Slide {
+                by: [25.0, 0.0, 0.0],
+            },
+        ],
+    };
+    let swept = swept_volume_moved(&ball, &moves).unwrap();
+    let length = 18.187_140_112_880_417;
+    matches(
+        "ball turned while slid",
+        &swept,
+        PI * length + 4.0 * PI / 3.0,
+        TAU * length + 4.0 * PI,
+    );
+}
+
+/// The ball turned while slid, its turn's axis given at length 2: the same canal as the unit
+/// axis's, to the bit.
+#[test]
+fn a_ball_turned_about_an_axis_of_any_length_sweeps_the_unit_axis_s_canal() {
+    let ball = make_sphere([5.0, 0.0, 0.0], 1.0).unwrap();
+    let rolling = |axis: [f64; 3]| Moves {
+        steps: vec![
+            Motion::Turn {
+                point: [0.0; 3],
+                axis,
+                angle: PI,
+            },
+            Motion::Slide {
+                by: [25.0, 0.0, 0.0],
+            },
+        ],
+    };
+    let long = swept_volume_moved(&ball, &rolling([0.0, 0.0, 2.0])).unwrap();
+    let unit = swept_volume_moved(&ball, &rolling([0.0, 0.0, 1.0])).unwrap();
+    let (vl, vu) = (long.volume(1e-10).unwrap(), unit.volume(1e-10).unwrap());
+    let (al, au) = (long.area(1e-10).unwrap(), unit.area(1e-10).unwrap());
+    assert!(vl == vu && al == au, "{vl} {vu} {al} {au}");
 }
 
 /// The bar brep-bench calls creased: corners `a u + b v + h n` for `h` in {-4, 0, 4}, `a` from

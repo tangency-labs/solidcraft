@@ -3625,6 +3625,92 @@ fn a_half_space_keeping_all_of_a_body_reports_its_faces_as_the_bodys_own() {
 }
 
 #[test]
+fn half_space_part_matches_half_space_body_and_history_bit_for_bit() {
+    let block = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    let notch = box_solid(Vec3::new(4.0, -1.0, 25.0), Vec3::new(6.0, 21.0, 31.0)).unwrap();
+    let body = boolean(&block, &notch, BoolOp::Cut).unwrap().unwrap();
+
+    let below = Plane::from_normal(Vec3::new(0.0, 0.0, -5.0), Vec3::Z).unwrap();
+    let mid = Plane::from_normal(Vec3::new(0.0, 0.0, 15.0), Vec3::Z).unwrap();
+
+    for (label, plane, positive) in [("kept", &below, true), ("away", &below, false), ("cut", &mid, true)] {
+        let fast = half_space_part(&body, plane, positive).unwrap();
+        let (full, _) = half_space(&body, plane, positive).unwrap();
+        match (fast, full) {
+            (None, None) => {}
+            (Some(a), Some(b)) => {
+                assert_eq!(a.face_count(), b.face_count(), "{label}: face count");
+                assert_eq!(a.edge_count(), b.edge_count(), "{label}: edge count");
+                assert_eq!(a.face_sources(), b.face_sources(), "{label}: face_sources");
+                assert_eq!(a.history(), b.history(), "{label}: history bit-equality");
+                let ar = serde_json::to_vec(&brep_record(&a).unwrap()).unwrap();
+                let br = serde_json::to_vec(&brep_record(&b).unwrap()).unwrap();
+                assert_eq!(ar, br, "{label}: brep record bytes");
+                if label == "kept" {
+                    assert!(a.same(&b), "{label}: shared body identity");
+                }
+            }
+            (a, b) => panic!("{label}: presence mismatch: {} vs {}", a.is_some(), b.is_some()),
+        }
+    }
+}
+
+#[test]
+fn half_space_part_skips_half_box_sweep_when_wholly_on_one_side() {
+    let block = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    let below = Plane::from_normal(Vec3::new(0.0, 0.0, -5.0), Vec3::Z).unwrap();
+    let mid = Plane::from_normal(Vec3::new(0.0, 0.0, 15.0), Vec3::Z).unwrap();
+
+    let (kept, kept_builds) = crate::ops::half_box_builds_during(|| half_space_part(&block, &below, true).unwrap());
+    assert!(kept.is_some());
+    assert_eq!(kept_builds, 0, "wholly kept body must skip half_box extrusion");
+
+    let (away, away_builds) = crate::ops::half_box_builds_during(|| half_space_part(&block, &below, false).unwrap());
+    assert!(away.is_none());
+    assert_eq!(away_builds, 0, "wholly discarded body must skip half_box extrusion");
+
+    let (cut, cut_builds) = crate::ops::half_box_builds_during(|| half_space_part(&block, &mid, true).unwrap());
+    assert!(cut.is_some());
+    assert_eq!(cut_builds, 1, "crossing cut still builds half_box once");
+}
+
+#[test]
+fn half_space_part_refuses_non_finite_plane_like_half_space() {
+    let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let nan_origin = Plane { origin: Vec3::new(f64::NAN, 0.0, -5.0), ..Plane::XY };
+    let stretched = Plane { origin: Vec3::new(0.0, 0.0, -5.0), x: Vec3::new(2.0, 0.0, 0.0), y: Vec3::Y };
+    for bad in [&nan_origin, &stretched] {
+        for positive in [true, false] {
+            let expected = half_space(&body, bad, positive).unwrap_err().to_string();
+            let got = half_space_part(&body, bad, positive).unwrap_err().to_string();
+            assert_eq!(got, expected);
+        }
+    }
+}
+
+#[test]
+fn half_space_part_refuses_out_of_range_distance_like_half_space() {
+    let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+    let far = Plane::from_normal(Vec3::new(crate::build::BUILD_PARAMETER_LIMIT, 0.0, -5.0), Vec3::Z).unwrap();
+    for positive in [true, false] {
+        let expected = half_space(&body, &far, positive).unwrap_err().to_string();
+        let got = half_space_part(&body, &far, positive).unwrap_err().to_string();
+        assert_eq!(got, expected);
+    }
+}
+
+#[test]
+fn half_space_part_refuses_mesh_body_like_half_space() {
+    let mesh = mesh_body(&[Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0)], &[[0, 1, 2]]).unwrap();
+    let below = Plane::from_normal(Vec3::new(0.0, 0.0, -5.0), Vec3::Z).unwrap();
+    for positive in [true, false] {
+        let expected = half_space(&mesh, &below, positive).unwrap_err().to_string();
+        let got = half_space_part(&mesh, &below, positive).unwrap_err().to_string();
+        assert_eq!(got, expected);
+    }
+}
+
+#[test]
 fn orientation_mesh_reuses_missing_face_check_at_matching_tolerance() {
     for scale in [0.001, 1.0, 1000.0] {
         let body = box_solid(Vec3::ZERO, Vec3::new(10., 20., 30.) * scale).unwrap();
