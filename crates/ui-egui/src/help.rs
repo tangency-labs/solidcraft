@@ -386,7 +386,11 @@ fn about(app: &mut SolveApp, ctx: &egui::Context) {
                         }
                         ui_kit::section(ui, "third_party", tr!("help.third_party"), false, |ui| {
                             if ui_kit::button(ui, solidcraft_ui_text::tr_label("Copy all licences"), ui_kit::Button::Normal).clicked() {
-                                ctx.copy_text(licences::all().unwrap_or_else(|e| e.to_string()));
+                                // A text that can't be read is reported, and the clipboard keeps what it held.
+                                match licences::all() {
+                                    Ok(text) => ctx.copy_text(text),
+                                    Err(e) => app.set_status(e.to_string(), true),
+                                }
                             }
                             ui_kit::text_lines(ui, "sc_third_party", &text_or_error(licences::third_party()));
                         });
