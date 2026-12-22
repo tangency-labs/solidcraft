@@ -1,14 +1,15 @@
 //! Creo assemblies: an assembly file (`.asm`) places parts and subassemblies that are files of
 //! their own, beside it, which cadmpeg's Creo codec names but does not open. [`Externals`] reads
-//! each one the assembly places (through the caller's [`crate::Siblings`]), once per file over the
-//! whole import, as a Creo file of its own, and [`crate::assembly`] places its bodies where the assembly puts it.
+//! each one the assembly places (through the caller's [`crate::Siblings`]) as a Creo file of its
+//! own, once per file over the whole import, and [`crate::assembly`] places its bodies where the
+//! assembly puts it. Only a file whose parts depend on where it is placed is read again there.
 //!
 //! A file is found by the model name the assembly stores and the extension its kind says; the
 //! caller matches that name against the files it has. A file that places itself, directly or
 //! through its subassemblies, and nesting deeper than an import follows, are left out with why.
 
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use cadmpeg_ir::document::CadIr;
@@ -23,17 +24,49 @@ use crate::{Format, ImportOptions};
 pub(crate) struct Chain {
     above: Vec<String>,
     files: Rc<RefCell<Files>>,
+    /// What reading the innermost of `above` has come to so far.
+    reach: Rc<RefCell<Reach>>,
 }
 
+/// Most times one import reads files again because what they hold depends on where they are
+/// placed: assemblies that place each other can be reached along more paths than can be read.
+const MAX_REREADS: usize = 256;
+
+/// How what a file holds depends on the assemblies above it.
+#[derive(Clone, Debug, Default)]
+struct Reach {
+    /// The outermost of the assemblies above that a part was left out for: the one the part is,
+    /// or the first when the nesting was too deep. `None` when nothing was left out.
+    cut: Option<usize>,
+    /// The files under this one, by their keys.
+    within: HashSet<String>,
+}
+
+impl Reach {
+    fn cut_at(&mut self, above: usize) {
+        self.cut = Some(self.cut.map_or(above, |c| c.min(above)));
+    }
+}
+
+type Read = Result<Rc<ReadFile>, String>;
+
 /// The files one import has read, shared by every assembly in it: a file several of them place is
-/// looked up, read and decoded once.
+/// looked up, read and decoded once, unless where it is placed decides what it holds.
 #[derive(Debug, Default)]
 struct Files {
     /// The file each model name and extension an assembly stores was found as, by its key;
     /// `None` when there is no such file.
     found: HashMap<(String, &'static str), Option<String>>,
-    /// Each file read, by its key: what it holds, or why it was not read.
-    read: HashMap<String, Result<Rc<ReadFile>, String>>,
+    /// Each file read whole, by its key: what it holds, or why it was not read, and the files
+    /// under it. Under one of those files it holds less, and is read again.
+    read: HashMap<String, (Read, HashSet<String>)>,
+    /// Each file that a part was left out of for an assembly above it, by those assemblies and
+    /// its key: it holds this only there.
+    cut: HashMap<(Vec<String>, String), (Read, Reach)>,
+    /// The last of `cut` for each file, which stands in once `rereads` runs out.
+    last_cut: HashMap<String, Read>,
+    /// How many times a file was read again.
+    rereads: usize,
 }
 
 /// A part or assembly read from a file of its own.
@@ -104,8 +137,8 @@ impl Externals {
     }
 
     /// The file `d` (a definition stored in another file) is, or why it was not read. A file read
-    /// anywhere in the import is not looked up or read again.
-    pub(crate) fn read(&self, d: &ProductDefinition) -> Result<Rc<ReadFile>, String> {
+    /// whole anywhere in the import is not looked up or read again.
+    pub(crate) fn read(&self, d: &ProductDefinition) -> Read {
         let Storage::External(document) = &d.storage else {
             return Err("the file does not say which part it is".into());
         };
@@ -127,6 +160,7 @@ impl Externals {
             return Err(format!("it is in its own file ({shown}), and no files beside the assembly can be read here"));
         };
         if self.chain.above.len() > IMPORT_MAX_DEPTH {
+            self.chain.reach.borrow_mut().cut_at(0);
             return Err("assembly nested too deeply".into());
         }
         let missing = || format!("its file ({shown}) was not found beside the assembly");
@@ -141,19 +175,21 @@ impl Externals {
                 (k.ok_or_else(missing)?, file)
             }
         };
-        if self.chain.above.contains(&k) {
+        if let Some(at) = self.chain.above.iter().position(|a| *a == k) {
+            self.chain.reach.borrow_mut().cut_at(at);
             return Err(format!("{k} places itself"));
         }
-        if let Some(done) = self.chain.files.borrow().read.get(&k) {
-            return done.clone();
+        if let Some(done) = self.done(&k) {
+            return done;
         }
-        // Found before but not read: only a file that was above the one that asked, which is
-        // read once that one is done.
+        // Found before but to be read here: a file that was above the one that asked, or one that
+        // holds something else here.
         let Some((file, bytes)) = fresh.or_else(|| (siblings.0)(&object, ext)) else {
             return Err(missing());
         };
         let options = ImportOptions { name: file.clone(), bodies: true, history: false, meshes: false, ..self.options.clone() };
-        let read = crate::read_nested(&bytes, Format::Creo, &options, &self.chain).map(|(imported, sources)| {
+        let below = Chain { reach: Rc::default(), ..self.chain.clone() };
+        let read = crate::read_nested(&bytes, Format::Creo, &options, &below).map(|(imported, sources)| {
             let mut records = imported.records;
             // What cadmpeg could not bring over from the part, with the part's own warnings.
             records.warnings.extend(imported.warnings.into_iter().map(|w| format!("{file}: {w}")));
@@ -162,7 +198,50 @@ impl Externals {
             Rc::new(ReadFile { records, sources, nodes })
         });
         let read = read.map_err(|e| e.to_string());
-        self.chain.files.borrow_mut().read.insert(k, read.clone());
+        let reach = below.reach.take();
+        self.under(&k, &reach);
+        let mut files = self.chain.files.borrow_mut();
+        // Left out for this file itself or one under it, a part is left out wherever this is placed.
+        if reach.cut.is_some_and(|at| at < self.chain.above.len()) {
+            files.last_cut.insert(k.clone(), read.clone());
+            files.cut.insert((self.chain.above.clone(), k), (read.clone(), reach));
+        } else {
+            files.read.entry(k).or_insert_with(|| (read.clone(), reach.within));
+        }
         read
+    }
+
+    /// What the file `k` holds here, when it was read before and need not be read again: read
+    /// whole, with none of the assemblies above under it, or read under these same assemblies.
+    /// After [`MAX_REREADS`] any earlier read of it stands in, whose warnings say what it leaves out.
+    fn done(&self, k: &str) -> Option<Read> {
+        let mut files = self.chain.files.borrow_mut();
+        if let Some((read, within)) = files.read.get(k)
+            && !self.chain.above.iter().any(|a| within.contains(a))
+        {
+            self.under(k, &Reach { cut: None, within: within.clone() });
+            return Some(read.clone());
+        }
+        if let Some((read, reach)) = files.cut.get(&(self.chain.above.clone(), k.to_string())) {
+            self.under(k, reach);
+            return Some(read.clone());
+        }
+        let before = files.read.get(k).map(|(read, _)| read).or_else(|| files.last_cut.get(k)).cloned()?;
+        if files.rereads < MAX_REREADS {
+            files.rereads += 1;
+            return None;
+        }
+        self.under(k, &Reach { cut: Some(0), within: HashSet::new() });
+        Some(before)
+    }
+
+    /// Count `k`, a file this one places and that came to `reach`, into what this file came to.
+    fn under(&self, k: &str, reach: &Reach) {
+        let mut own = self.chain.reach.borrow_mut();
+        own.within.insert(k.to_string());
+        own.within.extend(reach.within.iter().cloned());
+        if let Some(at) = reach.cut.filter(|at| *at < self.chain.above.len()) {
+            own.cut_at(at);
+        }
     }
 }

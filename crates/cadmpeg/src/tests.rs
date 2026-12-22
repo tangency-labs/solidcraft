@@ -360,6 +360,63 @@ fn creo_subassemblies_shared_at_every_level_are_read_once() {
     assert!(r.warnings.iter().any(|w| w.contains("component instances")), "{:?}", r.warnings.iter().take(5).collect::<Vec<_>>());
 }
 
+/// An assembly first read 32 levels down, where its part is nested too deeply to read, and placed
+/// again at the top: the part comes in there. Every level places the next one twice, and each is
+/// still read once.
+#[test]
+fn a_creo_subassembly_first_read_too_deep_is_whole_higher_up() {
+    let last = solidcraft_kernel::IMPORT_MAX_DEPTH - 1;
+    let level = |k: usize| format!("LEVEL{k:02}");
+    let mut files: Vec<_> = (2..last).map(|k| (format!("{}.asm", level(k)), members("ABSENT", [(&*level(k + 1), "asm"); 2]))).collect();
+    files.push(("SUBASM.asm".into(), members("ABSENT", [(&*level(2), "asm"); 2])));
+    files.push((format!("{}.asm", level(last)), members("ABSENT", [("SHAREDX", "asm"); 2])));
+    files.push(("SHAREDX.asm".into(), members("ABSENT", [("BRACKET", "prt"); 2])));
+    files.push(("BRACKET.prt".into(), TETRA_PRT.to_vec()));
+    let (siblings, asked) = beside(files);
+    let options = ImportOptions { siblings: Some(siblings), ..ImportOptions::new("top.asm") };
+    let r = import(&members("SUBASM", [("SHAREDX", "asm"); 2]), Format::Creo, &options).unwrap().records;
+    // Two placements of SHAREDX at the top, with two of the part in each.
+    assert_eq!(r.bodies.iter().map(|b| b.copy_of).collect::<Vec<_>>(), [None, Some(0), Some(0), Some(0)], "{:?}", r.warnings);
+    let asked = asked.lock().unwrap();
+    let count = |name: &str| asked.iter().filter(|n| *n == name).count();
+    assert_eq!((count("SHAREDX.asm"), count("BRACKET.prt"), count("LEVEL20.asm")), (2, 1, 1), "{asked:?}");
+}
+
+/// Two subassemblies that place each other, both placed at the top: each holds the other there,
+/// whichever is read first, and only the one inside itself is left out.
+#[test]
+fn creo_subassemblies_that_place_each_other_keep_their_parts() {
+    let (siblings, _) = beside(vec![
+        ("SUBASM.asm".into(), members("ABSENT", [("SHAREDX", "asm"), ("BRACKET", "prt")])),
+        ("SHAREDX.asm".into(), members("SUBASM", [("BRACKET", "prt"); 2])),
+        ("BRACKET.prt".into(), TETRA_PRT.to_vec()),
+    ]);
+    let options = ImportOptions { siblings: Some(siblings), ..ImportOptions::new("top.asm") };
+    let r = import(&members("SUBASM", [("SHAREDX", "asm"), ("BRACKET", "prt")]), Format::Creo, &options).unwrap().records;
+    // SUBASM: SHAREDX's two and its own. SHAREDX: SUBASM's own and its two. And the top's own.
+    assert_eq!(r.bodies.len(), 3 + 3 + 1, "{:?}", r.warnings);
+    for name in ["subasm.asm places itself", "sharedx.asm places itself"] {
+        assert!(r.warnings.iter().any(|w| w.contains(name)), "{name}: {:?}", r.warnings);
+    }
+}
+
+/// Twenty-four assemblies in a ring, each placing the next two, are reached along tens of
+/// thousands of paths: the import ends, having read each once and at most 256 again.
+#[test]
+fn creo_assemblies_that_all_place_each_other_end() {
+    let ring = |k: usize| format!("RING_{:02}", k % 24);
+    let mut files: Vec<_> =
+        (0..24).map(|k| (format!("{}.asm", ring(k)), members("ABSENT", [(&*ring(k + 1), "asm"), (&*ring(k + 2), "asm")]))).collect();
+    files.push(("BRACKET.prt".into(), TETRA_PRT.to_vec()));
+    let (siblings, asked) = beside(files);
+    let options = ImportOptions { siblings: Some(siblings), ..ImportOptions::new("top.asm") };
+    let r = import(&members("ABSENT", [(&*ring(0), "asm"), ("BRACKET", "prt")]), Format::Creo, &options).unwrap().records;
+    assert_eq!(r.bodies.len(), 1, "{:?}", r.warnings);
+    // The ring, the part and the missing file, and the reads again.
+    let asked = asked.lock().unwrap().len();
+    assert!(asked > 26 && asked <= 26 + 256, "{asked}");
+}
+
 /// With no files beside it to read (the browser), an assembly has nothing to import and says why;
 /// a part with no geometry is refused too.
 #[test]
