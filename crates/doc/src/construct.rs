@@ -1425,9 +1425,12 @@ fn centre(ctx: &Ctx, g: &GeoRef) -> Result<Vec3> {
         }
         GeoRef::Face { at, name, body } => {
             let (b, fi, _) = face_of(ctx.st, *at, name, body)?;
+            // Flat on a plane, or on a spline surface that is flat (as an imported face can be).
+            if b.body.planar_face(fi).is_some() {
+                return Err(bad("a flat face gives no centre here: pick the round edge instead"));
+            }
             // A lemon (a turned barrel's side, #34092) is refused, as before it was read as a torus.
             match kernel::face_surface(&b.body, fi).filter(|s| !s.is_lemon()) {
-                Some(FaceSurface::Plane { .. }) => Err(bad("a flat face gives no centre here: pick the round edge instead")),
                 Some(s) => kernel::datum::surface_centre(s).map_err(|e| worded(Asked::CentreFace, e)),
                 None => Err(bad("the face is not a sphere or torus")),
             }
