@@ -582,6 +582,9 @@ Before you raise them:
 - **Memory:** a file is read whole, and what is built from it is held in memory beside it. Expect
   several times the file's size in RAM, more for finely detailed parts, and a long open and a slow
   view for an assembly with hundreds of thousands of faces.
+  A design saved by an older version is first brought up to the current format, which may take up to
+  4 GB for that step alone (1 GB in the browser); one that needs more is refused with a message
+  that says so.
 - **Saving:** a design keeps the text of a STEP import, compressed. A design that grows past the
   design limit is still saved (and autosaved), and the save says that the file is over the limit and
   how to raise it to open the file again. An import whose compressed text doesn't fit in a design file is refused when

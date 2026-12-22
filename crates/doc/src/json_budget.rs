@@ -20,11 +20,35 @@ use serde_json::{Map, Value, value::RawValue};
 use crate::format::{Family, MAX_REAL};
 use crate::{DocError, Result};
 
-/// Estimated heap memory budget for any untyped `serde_json::Value` tree built during file read
-/// (legacy migrations, newer-format salvage, or opaque metadata maps). Generous enough for real
-/// legacy files and large metadata arrays while stopping crafted 80× expansion bombs well before
-/// exhausting system memory.
+/// Estimated heap memory budget for an untyped `serde_json::Value` tree built during file read
+/// (newer-format salvage, or opaque metadata maps). Generous enough for real files and large
+/// metadata arrays while stopping crafted 80× expansion bombs well before exhausting system
+/// memory. An older design being upgraded gets [`upgrade_budget`], which is never less.
 pub const MAX_VALUE_MEMORY_BYTES: usize = 256 << 20;
+
+/// How many times its own size an older design's text may take as a `Value` ([`upgrade_budget`]).
+/// Designs take up to about 10 times as indented JSON and 20 times as compact JSON (lists of
+/// features, sketch lines and parameters); a crafted file takes 80 times or more.
+const UPGRADE_EXPANSION: usize = 32;
+
+/// The most memory upgrading an older design may take, however large its file: 4 GB, or 1 GB in
+/// the browser, whose whole address space is 4 GB.
+const MAX_UPGRADE_BYTES: usize = if cfg!(target_pointer_width = "64") { 4 * (1 << 30) } else { 1 << 30 };
+
+/// Estimated heap memory budget for upgrading an older design whose text is `len` bytes. It
+/// follows the text, so that a large design the last release saved, which that release read
+/// without a `Value`, is not refused for its size alone.
+pub(crate) fn upgrade_budget(len: usize) -> usize {
+    len.saturating_mul(UPGRADE_EXPANSION).clamp(MAX_VALUE_MEMORY_BYTES, MAX_UPGRADE_BYTES)
+}
+
+/// The error of a value past its budget; [`is_past_budget`] tells it from text that isn't JSON.
+const PAST_BUDGET: &str = "JSON expands past its memory budget";
+
+/// Whether [`from_str_bounded`] stopped at its budget, rather than at text it can't read.
+pub(crate) fn is_past_budget(error: &serde_json::Error) -> bool {
+    error.to_string().starts_with(PAST_BUDGET)
+}
 
 /// Tighter estimated heap memory budget for small structured sub-objects (configuration rules,
 /// material cards, face anchors, offset metadata, importer options).
@@ -44,7 +68,7 @@ const MAP_EXTRA_ENTRY_OVERHEAD: usize = 96;
 
 fn charge<E: de::Error>(remaining: &mut usize, bytes: usize) -> std::result::Result<(), E> {
     if bytes > *remaining {
-        return Err(E::custom("JSON expands past its memory budget"));
+        return Err(E::custom(PAST_BUDGET));
     }
     *remaining -= bytes;
     Ok(())
@@ -1707,6 +1731,17 @@ mod tests {
         crafted.push(']');
         assert!(from_str_bounded(&crafted, 1 << 20).unwrap_err().to_string().contains("memory budget"));
         assert!(from_str_bounded(r#"{"a":[1,2,3],"b":"ok"}"#, 1 << 20).is_ok());
+    }
+
+    #[test]
+    fn an_upgrade_may_take_more_memory_the_larger_the_design() {
+        assert_eq!(upgrade_budget(0), MAX_VALUE_MEMORY_BYTES);
+        assert_eq!(upgrade_budget(8 << 20), MAX_VALUE_MEMORY_BYTES);
+        assert_eq!(upgrade_budget(20 << 20), 640 << 20);
+        assert_eq!(upgrade_budget(usize::MAX), MAX_UPGRADE_BYTES);
+        let past = from_str_bounded("[0,1,2,3,4]", VALUE_SIZE * 8).unwrap_err();
+        assert!(is_past_budget(&past), "{past}");
+        assert!(!is_past_budget(&from_str_bounded("[0,", 1 << 20).unwrap_err()));
     }
 
     #[test]

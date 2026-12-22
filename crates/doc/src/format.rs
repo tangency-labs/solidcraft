@@ -640,9 +640,9 @@ fn parse_raw_drawings(raw: &serde_json::value::RawValue) -> RawDrawings<'_> {
 /// Current-version files that need no JSON-level upgrade steps are validated and deserialized
 /// directly from `s` without allocating an intermediate whole-document `serde_json::Value` tree.
 /// Legacy migrations and newer-format files still use `Value`, bounded by
-/// [`crate::json_budget::MAX_VALUE_MEMORY_BYTES`]: an older design is upgraded as a `Value`, then
-/// written back out as text and validated by the same streaming validator as a current one
-/// (`decode`), so every design rule exists once.
+/// [`crate::json_budget::upgrade_budget`] and [`crate::json_budget::MAX_VALUE_MEMORY_BYTES`]: an
+/// older design is upgraded as a `Value`, then written back out as text and validated by the same
+/// streaming validator as a current one (`decode`), so every design rule exists once.
 pub fn read(s: &str) -> Result<Document> {
     let header = crate::json_budget::peek_header(&DESIGN, s, true, true)?;
     if header.too_large {
@@ -684,14 +684,27 @@ pub fn read(s: &str) -> Result<Document> {
                 .map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
         return finish_decode(d, drawings, Vec::new(), &[], &[]);
     }
-    let mut v = crate::json_budget::from_str_bounded(s, crate::json_budget::MAX_VALUE_MEMORY_BYTES)
-        .map_err(|e| DocError::Invalid(format!("not a SolidCraft design: {e}")))?;
+    let mut v = older_design_value(s, crate::json_budget::upgrade_budget(s.len()))?;
     // Another program's `.json` has none of a design's marks; say that, not which field is missing.
     if v.as_object().is_some_and(|o| ["format", "name", "features"].iter().all(|mark| !o.contains_key(*mark))) {
         return Err(DocError::Invalid("not a SolidCraft design".into()));
     }
     let (version, applied) = DESIGN.take_version(&mut v)?;
     decode(v, version, applied.as_deref(), raw_drawings)
+}
+
+/// An older design as the `Value` its upgrade steps rewrite, in at most `budget` bytes of memory.
+fn older_design_value(s: &str, budget: usize) -> Result<Value> {
+    crate::json_budget::from_str_bounded(s, budget).map_err(|e| {
+        DocError::Invalid(if crate::json_budget::is_past_budget(&e) {
+            format!(
+                "this design is too large to open here: an older version of SolidCraft saved it, and updating it to this version's format would take more than {} MB of memory",
+                budget >> 20
+            )
+        } else {
+            format!("not a SolidCraft design: {e}")
+        })
+    })
 }
 
 /// Whether a design's text says a newer build saved it, read before anything else in it is.
@@ -4103,6 +4116,67 @@ mod tests {
     /// Issue #21257: current-version designs skip building a whole-document `serde_json::Value`
     /// DOM, so a large unknown field full of tiny objects (which expands ~83× in `Value`) reads
     /// directly without DOM expansion and preserves all validation and legacy upgrade behavior.
+    /// A design 0.69.0 saved opens however large it is: 18 sketches of 5,000 lines, as that
+    /// release writes them, take more memory to upgrade than the 256 MB every older design was
+    /// held to, which 0.69.0 never needed to read them.
+    #[test]
+    fn a_large_design_an_older_release_saved_opens() {
+        const LINES: usize = 5_000;
+        const SKETCHES: usize = 18;
+        let mut points = vec![r#"{"id":"origin","pos":[0.0,0.0],"fixed":true}"#.to_string()];
+        let mut curves = Vec::new();
+        for i in 0..LINES {
+            let (x, y) = ((i % 100) as f64 * 2.0, (i / 100) as f64 * 2.0);
+            points.push(format!(r#"{{"id":"p{}","pos":[{x:?},{y:?}],"fixed":false}}"#, 2 * i + 1));
+            points.push(format!(r#"{{"id":"p{}","pos":[{:?},{:?}],"fixed":false}}"#, 2 * i + 2, x + 1.234567, y + 0.5));
+            curves.push(format!(r#"{{"id":"l{}","type":"line","a":{},"b":{},"construction":false}}"#, i + 1, 2 * i + 1, 2 * i + 2));
+        }
+        let sketch = format!(
+            r#"{{"points":[{}],"curves":[{}],"constraints":[],"counters":{{"l":{LINES},"p":{}}}}}"#,
+            points.join(","),
+            curves.join(","),
+            2 * LINES
+        );
+        let features: Vec<String> = (1..=SKETCHES)
+            .map(|id| {
+                format!(
+                    r#"{{"id":{id},"name":"Sketch{id}","suppressed":false,"type":"sketch","plane":{{"type":"origin","name":"XY"}},"sketch":{sketch}}}"#
+                )
+            })
+            .collect();
+        let saved = format!(
+            r#"{{"format":"solidcraft/98","name":"Large","units":"mm","params":[],"features":[{}],"next_id":{}}}"#,
+            features.join(","),
+            SKETCHES + 1
+        );
+        assert!(DESIGN.needs_upgrade(98, None), "a 0.69.0 design takes the upgrade path this test is about");
+        let limit = crate::json_budget::MAX_VALUE_MEMORY_BYTES;
+        let past = crate::json_budget::from_str_bounded(&saved, limit).unwrap_err();
+        assert!(crate::json_budget::is_past_budget(&past), "large enough to need more than {limit} bytes: {past}");
+
+        let opened = read(&saved).unwrap();
+        assert_eq!(opened.features.len(), SKETCHES);
+        for id in 1..=SKETCHES as u64 {
+            let sketch = opened.sketch(id).unwrap();
+            assert_eq!((sketch.points.len(), sketch.curves.len()), (2 * LINES + 1, LINES));
+        }
+        assert_eq!(read(&opened.to_json()).unwrap(), opened);
+    }
+
+    /// An older design made to unpack into far more memory than any real one of its size is refused,
+    /// and so is a real one past the ceiling, saying that size is the reason.
+    #[test]
+    fn an_older_design_past_the_memory_limit_is_refused_for_its_size() {
+        let padding = vec![r#"{"":0}"#; 450_000].join(",");
+        let crafted = format!(r#"{{"format":"solidcraft/98","name":"Crafted","params":[],"features":[],"x":[{padding}]}}"#);
+        let why = read(&crafted).unwrap_err().to_string();
+        assert!(why.starts_with("this design is too large to open here") && why.ends_with("more than 256 MB of memory"), "{why}");
+        let small = r#"{"format":"solidcraft/98","name":"Small","params":[],"features":[]}"#;
+        let why = older_design_value(small, 64).unwrap_err().to_string();
+        assert!(why.starts_with("this design is too large to open here"), "{why}");
+        assert!(read(small).is_ok());
+    }
+
     #[test]
     fn direct_streaming_path_reads_current_version_without_value_dom_and_keeps_validation() {
         // The header the writer gives a current design: `format_pending` only while changes are
