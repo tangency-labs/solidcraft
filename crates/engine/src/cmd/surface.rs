@@ -4533,6 +4533,60 @@ mod tests {
         );
     }
 
+    /// #36011: a Surface Loft section that is refused is named by its place in the list and its
+    /// sketch, with the reason: its profile has a hole (a ring between two circles), or its curves
+    /// are not one chain (apart, or branching). Two plain circles, 10 and 6 in radius and 8 apart,
+    /// still loft to a frustum's wall, π(10 + 6)√(8² + 4²).
+    #[test]
+    fn a_refused_surface_loft_section_is_named_with_its_reason() {
+        let mut s = Session::default();
+        run(&mut s, "construct.plane.offset", json!({"base": "XY", "offset": 8, "name": "Mid"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Ring"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 5}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Big"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "Mid", "name": "Plain"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 6}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Lines"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]], "ids": ["a"]}));
+        run(&mut s, "sketch.line", json!({"points": [[10, 0], [20, 5]], "ids": ["up"]}));
+        run(&mut s, "sketch.line", json!({"points": [[10, 0], [20, -5]], "ids": ["down"]}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 30], [10, 30]], "ids": ["apart"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let holed = {
+            let st = s.world_state().unwrap();
+            let ring = st.sketches.iter().find(|k| k.name == "Ring").unwrap();
+            ring.profiles.iter().position(|p| !p.region.holes.is_empty()).unwrap()
+        };
+        let ring = json!({"sketch": "Ring", "profiles": [holed]});
+        let plain = json!({"sketch": "Plain", "profiles": [0]});
+        let chain = |ids: Value| json!({"sketch": "Lines", "curves": ids});
+        let hole = "its profile has a hole";
+        let apart = "its curves do not form one chain";
+        for (sections, named, why, not) in [
+            (json!([ring, plain]), "loft section 1 (sketch `Ring`)", hole, apart),
+            (json!([plain, ring]), "loft section 2 (sketch `Ring`)", hole, apart),
+            (json!([chain(json!(["a", "apart"])), plain]), "loft section 1 (sketch `Lines`)", apart, hole),
+            (json!([plain, chain(json!(["a", "up", "down"]))]), "loft section 2 (sketch `Lines`)", apart, hole),
+        ] {
+            for ends in ["g0", "g1"] {
+                let p = json!({"sections": sections, "continuity": [ends, ends]});
+                let e = s.execute("surface.loft", &p).unwrap_err().to_string();
+                assert!(e.contains(named) && e.contains(why) && !e.contains(not), "{ends} {sections}: {e}");
+            }
+            // The handles the dialog draws read the same sections.
+            let e = s.loft_handles("surface.loft", &json!({"sections": sections})).unwrap_err().to_string();
+            assert!(e.contains(named) && e.contains(why), "handles {sections}: {e}");
+        }
+        run(&mut s, "surface.loft", json!({"sections": [{"sketch": "Big", "profiles": [0]}, plain], "body_name": "Cone"}));
+        let wall = std::f64::consts::PI * 16.0 * 80f64.sqrt();
+        assert!((area(&s, "Cone") - wall).abs() < wall * 1e-6, "{} vs {wall}", area(&s, "Cone"));
+    }
+
     /// Check the command's two original rims and stitch independently made sketch caps.
     /// Keep the checks independent of how the kernel sets the G1 derivative magnitude.
     /// Ends above g0 are built the way surface lofts saved before #20545's square ends keep
@@ -5068,6 +5122,7 @@ mod tests {
         assert!(gap.contains("not connected"), "{gap}");
         let both = err(&mut s, json!({"sections": [{"sketch": "Space", "curves": [a], "profiles": [0]}, {"sketch": "Space", "curves": [b]}]}));
         assert!(both.contains("one chain"), "{both}");
+        assert!(both.contains("loft section 1 (sketch `Space`)"), "{both}");
         // A closed section, of 3D sketch curves or a planar profile, next to an open 3D one: the
         // sections must be all open or all closed, as a planar loft's must (closed 3D sections
         // together loft since #32025).
