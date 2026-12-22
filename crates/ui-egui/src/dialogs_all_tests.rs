@@ -2324,7 +2324,10 @@ fn edited_solid_sweep_in_a_turned_component_keeps_its_world_direction() {
         let id = made.id;
         for _ in 0..2 {
             let d = crate::dialogs::for_feature(&h.app, id, None).expect("the solid sweep opens for editing");
-            assert!(matches!(d.kind, Kind::SolidSweep { axis, .. } if axis == row), "{params}");
+            let saved = &h.app.session.doc.feature(id).unwrap().kind;
+            let Kind::SolidSweep { axis: shown, .. } = d.kind else { panic!("no solid sweep") };
+            let frame = crate::dialogs::feature_frame(&h.app.session, h.app.session.doc.feature(id).unwrap().component);
+            assert_eq!(shown, row, "{params}: saved {saved:?}, shown {:?}, frame {frame:?}", d.extra);
             let (command, sent) = apply_commands(&h.app, &d).unwrap().remove(0);
             let p = &sent["params"];
             assert!(near(p.get("direction").or(p.get("axis")).unwrap(), dir), "{params}: {p}");

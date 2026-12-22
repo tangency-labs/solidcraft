@@ -237,3 +237,35 @@ fn a_solid_sweep_makes_a_new_component_and_keeps_what_it_cut() {
     );
     assert_eq!(s.model.state().bodies.len(), bodies + 1, "the slot's material is kept as a body");
 }
+
+/// A sweep in a component turned a quarter turn about Z and moved is given in the world, new and
+/// edited alike: redefined with the same direction or axis it is saved the same, and one slid
+/// along -X stands on that side of its tool, whichever component is active.
+#[test]
+fn a_sweep_in_a_turned_component_redefines_from_world_directions() {
+    for active in [None, Some(0)] {
+        let mut s = crate::session();
+        run(&mut s, "component.create", json!({"name": "Fixture", "grounded": false}));
+        run(&mut s, "occurrence.move", json!({"occurrence": "Fixture:1", "translate": [100, 20, 0], "axis": [0, 0, 1], "angle": "90 deg"}));
+        run(&mut s, "solid.sphere", json!({"center": [10, 5, 5], "radius": 2, "body_name": "Ball"}));
+        let slide = json!({"tool": "Ball", "motion": "slide", "direction": [-1, 0, 0], "distance": 30, "body_name": "Slid"});
+        let turn = json!({"tool": "Ball", "motion": "turn", "axis": [0, 0, 1], "origin": [50, 0, 0], "angle": "30 deg", "body_name": "Turned"});
+        let made: Vec<_> = [slide, turn].map(|p| (run(&mut s, "solid.solid_sweep", p.clone())["feature"].as_u64().unwrap(), p)).into();
+        if let Some(component) = active {
+            run(&mut s, "component.activate", json!({"component": component}));
+        }
+        let middle = |s: &Session, name: &str| {
+            let world = s.world_state().unwrap();
+            let b = world.bodies.iter().find(|b| b.name == name).unwrap_or_else(|| panic!("no body {name}"));
+            solidcraft_kernel::measure(&b.body).unwrap().centroid
+        };
+        let before = (middle(&s, "Slid"), middle(&s, "Turned"));
+        // The ball's middle half way along: 15 back along x.
+        assert!((before.0.x + 5.0).abs() < 1e-6 && (before.0.y - 5.0).abs() < 1e-6, "{:?}", before.0);
+        for (id, params) in made {
+            run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.solid_sweep", "params": params}));
+        }
+        let after = (middle(&s, "Slid"), middle(&s, "Turned"));
+        assert!((after.0 - before.0).len() < 1e-6 && (after.1 - before.1).len() < 1e-6, "{active:?}: {before:?} {after:?}");
+    }
+}

@@ -5928,8 +5928,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         // as a new one is (a `component` net is kept as given).
         // The surface commands and Pipe take their picks in the world, as a new one does, and no
         // table row maps them: their constructors take them into the component's frame.
-        let _world = (matches!(spec.id, "construct.plane.offset" | "frame.trim" | "surface.from_net") || crate::frames::picks_stay_world(spec.id))
-            .then(crate::frames::world_geometry);
+        // A Solid Sweep's direction and axis are the world's, for a new one and an edited one.
+        let _world = (matches!(spec.id, "construct.plane.offset" | "frame.trim" | "surface.from_net" | "solid.solid_sweep")
+            || crate::frames::picks_stay_world(spec.id))
+        .then(crate::frames::world_geometry);
         spec.run_nested_continuing(&mut trial, &params)
     };
     trial.construct_only = false;
