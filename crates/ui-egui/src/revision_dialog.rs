@@ -189,6 +189,14 @@ pub fn selected(format: DateFormat, text: &str) -> Option<ui_kit::calendar::Day>
     format.typed(region().as_deref(), text).map(to_calendar)
 }
 
+/// Why the date `text` can't go into a drawing whose dates are in `format`, in words, with the format to
+/// type it in: it isn't one day there ([`DateFormat::meant`]). None when it can, a text that isn't a
+/// date (`TBC`) among them. The engine refuses it too; this says so in the app's language.
+pub fn refusal(format: DateFormat, text: &str) -> Option<String> {
+    let pattern = format.pattern()?;
+    format.meant(text).is_err().then(|| tr!("revision.date_unread", date = text.trim(), format = pattern))
+}
+
 /// A new revision row's texts when nothing else is given: dated today, Drawn the name given for the
 /// last row added (when there is one), and with `description`.
 pub fn new_row(app: &SolveApp, description: Option<&str>) -> serde_json::Value {
@@ -282,6 +290,11 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         });
     match action {
         ui_kit::Action::Ok => {
+            if let Some(why) = refusal(dates, &window.date) {
+                window.error = Some(why);
+                app.revision_dialog = Some(window);
+                return;
+            }
             let designer = window.designer.trim().to_string();
             let set = json!({
                 "description": window.description.trim(),

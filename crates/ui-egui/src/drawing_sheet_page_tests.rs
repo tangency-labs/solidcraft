@@ -1111,10 +1111,19 @@ fn a_revision_rows_date_is_picked_from_its_calendar_or_typed() {
 
     h.step(&json!({"click": {"handle": format!("calendar:revision_date:{key}:cell")}})).unwrap();
     h.frames(3);
+    h.run(&json!([{"click": {"handle": format!("calendar:revision_date:{key}:text")}}, {"key": "A", "cmd": true}, {"text": "2027-02-01"}, {"key": "Enter"}])).unwrap();
+    h.frames(3);
+    assert_eq!(dates(&h)[0], "2027-02-01", "the date typed");
+    assert_eq!(h.app.session.undo.len(), undo + 2);
+
+    // 01/02/2027 could be two days in this drawing (#22084): refused in words, and the row keeps its date.
+    h.step(&json!({"click": {"handle": format!("calendar:revision_date:{key}:cell")}})).unwrap();
+    h.frames(3);
     h.run(&json!([{"click": {"handle": format!("calendar:revision_date:{key}:text")}}, {"key": "A", "cmd": true}, {"text": "01/02/2027"}, {"key": "Enter"}])).unwrap();
     h.frames(3);
-    assert_eq!(dates(&h)[0], "01/02/2027", "the date typed");
-    assert_eq!(h.app.session.undo.len(), undo + 2);
+    assert_eq!((dates(&h)[0].as_str(), h.app.session.undo.len()), ("2027-02-01", undo + 2));
+    let status = h.app.status.clone().map(|(text, _, error)| (text, error));
+    assert!(status.is_some_and(|(text, error)| error && text.contains("01/02/2027") && text.contains("YYYY-MM-DD")));
 }
 
 /// The revision table's window shows and takes a row's date in the drawing's date format (#22084), as
@@ -1197,12 +1206,12 @@ fn a_revision_rows_date_still_takes_a_paste_or_typing() {
     h.frames(3);
     h.app.synthetic.push(egui::Event::Paste("03/03/2027".into()));
     h.frames(3);
-    assert_eq!(dates(&h)[0], "03/03/2027", "a paste writes the date");
+    assert_eq!(dates(&h)[0], "2027-03-03", "a paste writes the date, saved as a day");
     crate::ui_kit::Grid::select(&h.ctx, state, &keys[1], 1, 5);
     h.frames(3);
     h.run(&json!([{"key": "F2"}, {"key": "A", "cmd": true}, {"text": "04/04/2027"}, {"key": "Enter"}])).unwrap();
     h.frames(3);
-    assert_eq!(dates(&h)[1], "04/04/2027", "F2 then typing writes the date");
+    assert_eq!(dates(&h)[1], "2027-04-04", "F2 then typing writes the date, saved as a day");
 }
 
 /// A block pasted over two rows' Description and Designer is one undo step, and one Undo takes

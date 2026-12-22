@@ -2,7 +2,9 @@
 //! real day in ISO 8601's form (`2026-12-21`) is shown in the drawing's [`DateFormat`]. Text that is
 //! not such a day (`TBC`, `Q1 2027`) is shown as typed. A day typed in the drawing's own format
 //! (`21/12/2026`) is stored as ISO, so a drawing whose format changes shows every day it holds in
-//! the new one. No calendar library: a day is a year 1 to 9999, a month and a day that month has.
+//! the new one. Another spelling of a day (`2.12.2026`) is read too when it can mean one day only, in
+//! the drawing's order, and is otherwise refused ([`DateFormat::meant`]). No calendar library: a day
+//! is a year 1 to 9999, a month and a day that month has.
 //!
 //! A drawing saved before it had a format is in [`DateFormat::Computer`]: a date the app fills in is
 //! text in the order the computer's region writes dates ([`region_text`]), as it was then, and every
@@ -82,8 +84,49 @@ impl DateFormat {
     /// The day `text` reads as in a drawing in this format, on a computer whose region is `locale`'s:
     /// one written as [`written`](Self::written) writes it, or in ISO's form as it is stored.
     pub fn typed(self, locale: Option<&str>, text: &str) -> Option<Day> {
-        let read = if self == DateFormat::Computer { region_day(locale, text) } else { self.read(text) };
-        read.or_else(|| DateFormat::Iso.read(text))
+        match self {
+            DateFormat::Computer => region_day(locale, text).or_else(|| DateFormat::Iso.read(text)),
+            _ => self.meant(text).ok().flatten(),
+        }
+    }
+
+    /// The day someone means who types `text` in a drawing in this format: one written in it or in ISO's
+    /// form, or three numbers otherwise spelt (`2/12/2026`, `2-12-2026`, `2026/12/2`) that can mean one
+    /// day only. A year has four digits, so where it stands is certain: first, the month follows it; last,
+    /// the other two are in the format's order, or, in ISO's, which has no such order, whichever way
+    /// makes a day when only one does. None for text that isn't three numbers (`TBC`, `Q1 2027`), and for
+    /// any text in [`Computer`](Self::Computer), which keeps what is typed.
+    ///
+    /// # Errors
+    /// [`Unread`] for three numbers that are no day in this format, or could be two: never a guess.
+    pub fn meant(self, text: &str) -> Result<Option<Day>, Unread> {
+        if self == DateFormat::Computer {
+            return Ok(None);
+        }
+        if let Some(day) = self.read(text).or_else(|| DateFormat::Iso.read(text)) {
+            return Ok(Some(day));
+        }
+        let Some([a, b, c]) = three_numbers(text) else { return Ok(None) };
+        let day = |year: &str, month: &str, day: &str| {
+            let spelt = year.len() == 4 && month.len() <= 2 && day.len() <= 2;
+            if spelt { Day::new(year.parse().ok()?, month.parse().ok()?, day.parse().ok()?) } else { None }
+        };
+        let meant = match self {
+            _ if a.len() == 4 => day(a, b, c),
+            DateFormat::DayMonthYearSlash | DateFormat::DayMonthYearDot => day(c, b, a),
+            DateFormat::MonthDayYearSlash => day(c, a, b),
+            DateFormat::Iso | DateFormat::Computer => match (day(c, b, a), day(c, a, b)) {
+                (Some(one), Some(other)) if one != other => None,
+                (one, other) => one.or(other),
+            },
+        };
+        meant.map(Some).ok_or(Unread)
+    }
+
+    /// Whether `text`, what a date's cell shows, has a day written in this format or nothing at all: when
+    /// the format can stand beside it.
+    pub fn stands_by(self, text: &str) -> bool {
+        text.trim().is_empty() || text.split_whitespace().any(|word| self.read(word).is_some())
     }
 
     /// The day `text` (trimmed) writes in this format, with the digits and separators exactly as
@@ -127,6 +170,19 @@ impl Day {
         };
         ((1..=9999).contains(&year) && (1..=days).contains(&day)).then_some(Day { year, month, day })
     }
+}
+
+/// A date typed as three numbers that aren't one day in the drawing's format ([`DateFormat::meant`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Unread;
+
+/// The numbers of `text` when it is three and what separates numbers, nothing else.
+fn three_numbers(text: &str) -> Option<[&str; 3]> {
+    if !text.trim().chars().all(|c| c.is_ascii_digit() || "-/., ".contains(c)) {
+        return None;
+    }
+    let numbers: Vec<&str> = text.split(|c: char| !c.is_ascii_digit()).filter(|n| !n.is_empty()).collect();
+    numbers.try_into().ok()
 }
 
 /// `day` in ISO 8601's form, as it is stored.
@@ -185,14 +241,15 @@ pub fn shown(text: &str, format: DateFormat) -> Cow<'_, str> {
     }
 }
 
-/// What a typed date stores in a drawing whose format is `format`: a day typed in that format (or
-/// in ISO's) as ISO, other text as typed. In [`DateFormat::Computer`] a day in the region's order is
-/// such text.
-pub fn stored(text: &str, format: DateFormat) -> Cow<'_, str> {
-    match format.read(text).or_else(|| DateFormat::Iso.read(text)) {
-        Some(day) => Cow::Owned(iso(day)),
-        None => Cow::Borrowed(text),
-    }
+/// What a typed date stores in a drawing whose format is `format`: a day it means there
+/// ([`DateFormat::meant`]) as ISO, other text as typed. In [`DateFormat::Computer`] everything is such
+/// text.
+///
+/// # Errors
+/// [`Unread`] for a date that isn't one day in the drawing's format: it would be text beside days, in an
+/// order the drawing doesn't say.
+pub fn stored(text: &str, format: DateFormat) -> Result<Cow<'_, str>, Unread> {
+    Ok(format.meant(text)?.map_or(Cow::Borrowed(text), |day| Cow::Owned(iso(day))))
 }
 
 #[cfg(test)]

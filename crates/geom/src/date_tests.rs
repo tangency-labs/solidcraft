@@ -59,21 +59,68 @@ fn a_stored_day_shows_in_the_drawings_format_and_other_text_as_typed() {
     }
 }
 
-/// A day typed in the drawing's format, or in ISO's, stores as ISO; other text stores as typed.
+/// A day typed in the drawing's format, or in ISO's, stores as ISO; text that isn't a date stores as
+/// typed.
 #[test]
 fn a_typed_day_stores_as_iso() {
-    assert_eq!(stored("21/12/2026", DateFormat::DayMonthYearSlash), "2026-12-21");
-    assert_eq!(stored("12/21/2026", DateFormat::MonthDayYearSlash), "2026-12-21");
-    assert_eq!(stored("21.12.2026", DateFormat::DayMonthYearDot), "2026-12-21");
-    assert_eq!(stored("2026-12-21", DateFormat::DayMonthYearDot), "2026-12-21");
-    assert_eq!(stored(" 2026-12-21 ", DateFormat::Iso), "2026-12-21");
-    // Not this drawing's format: as typed, so nothing is guessed.
-    assert_eq!(stored("21/12/2026", DateFormat::DayMonthYearDot), "21/12/2026");
-    assert_eq!(stored("TBC", DateFormat::DayMonthYearSlash), "TBC");
-    // Stored then shown gives back what was typed in the drawing's format.
+    let stores = |text: &str, format: DateFormat| stored(text, format).unwrap().into_owned();
+    assert_eq!(stores("21/12/2026", DateFormat::DayMonthYearSlash), "2026-12-21");
+    assert_eq!(stores("12/21/2026", DateFormat::MonthDayYearSlash), "2026-12-21");
+    assert_eq!(stores("21.12.2026", DateFormat::DayMonthYearDot), "2026-12-21");
+    assert_eq!(stores("2026-12-21", DateFormat::DayMonthYearDot), "2026-12-21");
+    assert_eq!(stores(" 2026-12-21 ", DateFormat::Iso), "2026-12-21");
     for format in DateFormat::ALL {
+        for text in ["TBC", "Q1 2027", "1 May 2026", "12/2026", "2026", "", "2026-12-21 at noon"] {
+            assert_eq!(stores(text, format), text, "{format:?}");
+        }
+        // Stored then shown gives back what was typed in the drawing's format.
         let typed = format.show(day(2027, 1, 31)).unwrap();
-        assert_eq!(shown(&stored(&typed, format), format), typed, "{format:?}");
+        assert_eq!(shown(&stores(&typed, format), format), typed, "{format:?}");
+    }
+}
+
+/// A day spelt another way is read in the drawing's order when it can only be one day (#22084): one
+/// digit for a day or a month, another separator, the year first. In an ISO drawing, which has no order
+/// for a day and a month before a year, 21/12/2026 is one day and 02/12/2026 is two. What is no day in
+/// the drawing's order, or could be another, is refused: never swapped, and never kept as text.
+#[test]
+fn a_day_spelt_another_way_is_read_only_when_it_is_one_day() {
+    use DateFormat::{DayMonthYearDot, DayMonthYearSlash, Iso, MonthDayYearSlash};
+    for (text, format, meant) in [
+        ("2/12/2026", DayMonthYearSlash, Some("2026-12-02")),
+        ("02.12.2026", DayMonthYearSlash, Some("2026-12-02")),
+        ("2-12-2026", DayMonthYearDot, Some("2026-12-02")),
+        ("2/12/2026", MonthDayYearSlash, Some("2026-02-12")),
+        ("2026/12/2", MonthDayYearSlash, Some("2026-12-02")),
+        ("2026. 12. 02.", Iso, Some("2026-12-02")),
+        ("2,12,2026", DayMonthYearSlash, Some("2026-12-02")),
+        ("21/12/2026", Iso, Some("2026-12-21")),
+        ("12/21/2026", Iso, Some("2026-12-21")),
+        ("5/5/2026", Iso, Some("2026-05-05")),
+        ("02/12/2026", Iso, None),
+        ("12/21/2026", DayMonthYearSlash, None),
+        ("21/12/2026", MonthDayYearSlash, None),
+        ("31/02/2026", DayMonthYearSlash, None),
+        ("2026-02-30", Iso, None),
+        ("2/12/26", DayMonthYearSlash, None),
+        ("1.2.3", DayMonthYearDot, None),
+        ("02/12/02026", DayMonthYearSlash, None),
+    ] {
+        assert_eq!(stored(text, format).ok().as_deref(), meant, "{text} in {format:?}");
+        assert_eq!(format.typed(None, text).map(|day| Iso.show(day).unwrap()).as_deref(), meant, "{text} in {format:?}: the calendar");
+    }
+}
+
+/// The format stands beside a date written in it and beside an empty cell, for whoever fills it in, never
+/// beside a date in another form or other text.
+#[test]
+fn a_format_stands_only_by_a_date_in_it() {
+    let format = DateFormat::DayMonthYearSlash;
+    for text in ["", " ", "21/12/2026", "3 21/12/2026"] {
+        assert!(format.stands_by(text), "{text:?}");
+    }
+    for text in ["2026-12-21", "12/21/2026", "21.12.2026", "TBC"] {
+        assert!(!format.stands_by(text), "{text:?}");
     }
 }
 
@@ -123,7 +170,7 @@ fn only_the_computers_format_follows_the_computer() {
             assert_eq!(format.typed(Some(locale), "TBC"), None, "{format:?}, {locale}");
         }
     }
-    assert_eq!(DateFormat::Iso.typed(Some("en-US"), "12/02/2026"), None, "another order is not guessed at");
+    assert_eq!(DateFormat::Iso.typed(Some("en-US"), "12/02/2026"), None, "an order is not guessed at, whatever the computer's");
 }
 
 /// The computer's format keeps every date as text: stored as typed, shown as stored, with no pattern
@@ -132,7 +179,7 @@ fn only_the_computers_format_follows_the_computer() {
 fn the_computers_format_keeps_dates_as_text() {
     let format = DateFormat::Computer;
     for text in ["02/12/2026", "12/02/2026", "02.12.2026", "2026-12-02", "TBC", ""] {
-        assert_eq!((stored(text, format), shown(text, format)), (text.into(), text.into()), "{text:?}");
+        assert_eq!((stored(text, format), shown(text, format)), (Ok(text.into()), text.into()), "{text:?}");
     }
     assert_eq!((format.pattern(), format.show(day(2026, 12, 2)), format.read("2026-12-02")), (None, None, None));
     assert_eq!(serde_json::to_value(format).unwrap(), "computer");

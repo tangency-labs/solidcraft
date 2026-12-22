@@ -509,11 +509,13 @@ fn an_older_drawing_keeps_its_dates_until_a_format_is_chosen() {
     assert_eq!(s.execute("drawing.inspect", &json!({})).unwrap()["dates"], "iso", "a new drawing's");
     s.execute("drawing.table.add", &json!({"sheet": "Sheet 1", "kind": "revision"})).unwrap();
     let typed = ["21/12/2026", "12/21/2026", "2026-12-21", "TBC"];
+    dates_as(&mut s, "computer");
     for date in typed {
         add(&mut s, json!({"date": date}));
     }
-    // As a build before the format saved it: without the change in its list of them.
+    // As a build before the format saved it: with no format, and without the change in its list of them.
     let mut saved: Value = serde_json::from_str(&s.drawing("test").unwrap().to_json().unwrap()).unwrap();
+    saved.as_object_mut().unwrap().remove("dates");
     let changes = saved["format_pending"].as_array_mut().unwrap();
     changes.retain(|name| name != "drawing-dates");
     let older = Drawing::from_json(&saved.to_string()).unwrap();
@@ -547,4 +549,33 @@ fn an_older_drawing_keeps_its_dates_until_a_format_is_chosen() {
     opened.execute("drawing.open", &json!({"drawing": id})).unwrap();
     assert_eq!(opened.drawing("test").unwrap().dates, DateFormat::DayMonthYearDot, "saved and reopened");
     assert_eq!(dates(&mut opened), typed);
+}
+
+/// A date is read in the drawing's order when it can only mean one day, whatever separates it (#22084),
+/// and refused with the format to type it in when it could mean two or none there, by each command that
+/// takes a row's texts. Nothing changes then: no row, no undo step.
+#[test]
+fn a_date_that_could_be_two_days_is_refused_in_words() {
+    let mut s = drawing_session();
+    let row = add(&mut s, json!({"date": "21/12/2026"}));
+    assert_eq!(listed(&mut s)["rows"][0]["date"], "2026-12-21", "one day only");
+    dates_as(&mut s, "day_month_year_slash");
+    run(&mut s, EDIT, json!({"row": row, "set": {"date": "2.1.2027"}}));
+    assert_eq!(listed(&mut s)["rows"][0]["date"], "2027-01-02", "in the drawing's order");
+    dates_as(&mut s, "iso");
+    let set = json!({"date": "02/12/2026"});
+    for (id, p) in [
+        (ADD, json!({"set": set})),
+        ("drawing.revision", json!({"set": set})),
+        (REVISE, json!({"set": set})),
+        (EDIT, json!({"row": row, "set": set})),
+        ("drawing.revision_table", json!({"sheet": "Sheet 1", "first": set})),
+    ] {
+        // Revision Table's first row is only for a drawing with none.
+        if id == "drawing.revision_table" {
+            run(&mut s, DELETE, json!({"row": row}));
+        }
+        let why = refused(&mut s, id, p);
+        assert!(why.contains("02/12/2026") && why.contains("YYYY-MM-DD"), "{id}: {why}");
+    }
 }

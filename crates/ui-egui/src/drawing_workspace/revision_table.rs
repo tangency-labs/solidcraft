@@ -100,9 +100,13 @@ impl GridSource for Rows<'_> {
         }
     }
 
-    /// A text is checked by the record's own rule (a revision is one line) before it is sent.
+    /// A text is checked by the record's own rule (a revision is one line) before it is sent, and a date by
+    /// the drawing's format ([`revision_dialog::refusal`]).
     fn set_cell(&mut self, row: usize, col: usize, text: &str) -> Result<(), String> {
         let (Some(r), Some(field)) = (self.rows.get(row), field(col)) else { return Ok(()) };
+        if let Some(why) = revision_dialog::refusal(self.dates, text).filter(|_| field == Field::Date) {
+            return Err(why);
+        }
         self.record.clone().set(r.id, field, text).map_err(|e| e.to_string())
     }
 
@@ -230,6 +234,9 @@ pub(super) fn editor(app: &mut SolveApp, ui: &mut egui::Ui, table: u64) -> f32 {
         if out.add_row {
             app.run("drawing.revision.add", json!({"set": revision_dialog::new_row(app, None)})).map(|_| ())
         } else if let Some((row, date)) = dated {
+            if let Some(why) = revision_dialog::refusal(dates, &date) {
+                return Err(why);
+            }
             // Like a typed edit, its answer may warn that an issued revision's copy keeps what it read.
             app.run("drawing.revision.edit", json!({"row": ids::encode(row), "set": {"date": date}})).map(|reply| show_warnings(app, &reply))
         } else if let Some(row) = removed {
