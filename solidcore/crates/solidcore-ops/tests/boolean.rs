@@ -15495,6 +15495,74 @@ fn issue_32272_torus_cut_near_seam_meridian_at_scale_1000() {
     );
 }
 
+/// Two balls of radius 5 overlapping by `h` (centres `10 - h` apart) meet in a lens of
+/// volume π(4r + d)h²/12, d = 2r − h, 2r − d = h.
+fn thin_lens(h: f64) -> (Body, Body, f64) {
+    let r = 5.0;
+    let d = 2.0 * r - h;
+    let lens = PI * (4.0 * r + d) * h * h / 12.0;
+    (
+        make_sphere([0.0; 3], r).unwrap(),
+        make_sphere([d, 0.0, 0.0], r).unwrap(),
+        lens,
+    )
+}
+
+/// Balls overlapping by less than the intersection tolerance (the sum of the two zone
+/// tolerances, 2e-5) meet in a lens whose two caps lie within the tolerance of each other.
+/// At 8e-6 and 1e-5 every point of each cap lies on the other ball, its one edge, the rim, too,
+/// so neither cap was classified: both stayed with no material between them, the intersection
+/// was refused as bounding no material and the union as not closed. The caps are a coincident
+/// pair bounding material on opposite sides: the intersection is empty within the tolerance,
+/// the union is the two balls joined at the rim, 2·(4/3)πr³ less the lens, and the difference
+/// is a ball less the lens. From 2e-5 on the lens is built at its closed-form volume.
+#[test]
+fn balls_overlapping_by_less_than_the_tolerance_meet_in_nothing() {
+    all_fixes();
+    let ball = 4.0 / 3.0 * PI * 125.0;
+    for h in [8e-6, 1e-5] {
+        let (a, b, lens) = thin_lens(h);
+        let common = boolean(a, b, BooleanOp::Intersect).unwrap();
+        assert!(
+            common.is_none(),
+            "h {h:e}: the common part of a lens thinner than the tolerance is empty"
+        );
+        let (a, b, _) = thin_lens(h);
+        let u = boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+        assert!(u.is_manifold_solid().unwrap(), "h {h:e}");
+        assert!(
+            near(volume(&u), 2.0 * ball - lens),
+            "h {h:e}: {}",
+            volume(&u)
+        );
+        let (a, b, _) = thin_lens(h);
+        let d = boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+        assert!(d.is_manifold_solid().unwrap(), "h {h:e}");
+        assert!(near(volume(&d), ball - lens), "h {h:e}: {}", volume(&d));
+    }
+    // A cap whose middle lies past a face tolerance (1e-5) from the other ball is not on it
+    // over its whole extent, though its rim is: the rule must not delete it, so the common
+    // part is never the empty answer there (main refuses it; a later fix may build the lens).
+    for h in [1.2e-5, 1.5e-5] {
+        let (a, b, _) = thin_lens(h);
+        let common = boolean(a, b, BooleanOp::Intersect);
+        assert!(
+            !matches!(common, Ok(None)),
+            "h {h:e}: a cap off the other ball at its middle was deleted"
+        );
+    }
+    for h in [2e-5, 5e-5, 1e-4, 1e-3] {
+        let (a, b, lens) = thin_lens(h);
+        let common = boolean(a, b, BooleanOp::Intersect).unwrap().unwrap();
+        assert!(common.is_manifold_solid().unwrap(), "h {h:e}");
+        let v = common.volume(1e-12).unwrap();
+        assert!(
+            (v - lens).abs() <= 1e-6 * lens,
+            "h {h:e}: {v:e} against {lens:e}"
+        );
+    }
+}
+
 /// tangency-labs/solidcraft#33520: a union with a body of two solid regions. A box of 20 has a
 /// box of 5 merged into it as a region of its own (`boolean_merge`: volume 8000, two solids,
 /// the inner box's faces bounding material on both sides). United with a cylinder of radius 5
