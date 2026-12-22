@@ -760,8 +760,8 @@ fn across_the_pull(
 
 /// For face `f` on the cylinder (`origin`, `axis`) whose axis runs at a slant to the pull (neither
 /// along nor square to it): a hole or an inside round ([`Catch::Hole`], the material outside it),
-/// else nothing found. Also read for a cone about its apex and a torus about its centre whose axis
-/// the parting plane holds: the outward normal at a point of the face pointing toward the axis.
+/// else nothing found. Also read for a cone about its apex whose axis the parting plane holds: the
+/// outward normal at a point of the face pointing toward the axis.
 fn slanted_hole(
     k: &mut Kernel,
     b: &mut Brep,
@@ -805,6 +805,54 @@ fn inside_torus(
     };
     let core = centre + round * major;
     Ok(if normal.dot(at - core) < 0.0 {
+        Catch::Hole
+    } else {
+        Catch::Free
+    })
+}
+
+/// For face `f` on the torus (`centre`, `axis` in the parting plane, `major` and `minor` its
+/// radii): a hole ([`Catch::Hole`]) where its outward normal turns toward the axis, more than
+/// square to it by [`SQUARE`], at the face's point nearest the axis or at its point farthest from
+/// it (toward the first); else nothing found. Each half draws where the normal points away from
+/// the axis, as a cylinder's does, whatever side of the tube the material is on (a groove on a
+/// shaft draws; a round inside a bore doesn't). Two points, as a round's tangent edge, where the
+/// normal is square to the axis, can be either one: a round on a shaft's end edge is nearest the
+/// axis there and farthest from it on the shaft's side.
+fn torus_about_an_axis_in_the_plane(
+    k: &mut Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    (centre, axis, major, minor): (Point3, Vec3, f64, f64),
+) -> Result<Catch> {
+    let Some(axis) = unit(axis) else {
+        return Ok(Catch::Free);
+    };
+    // the direction out from the axis at `at`, and whether `normal` there leans toward the axis
+    let out = |at: Point3| {
+        let off = at - centre;
+        unit(off - axis * off.dot(axis))
+    };
+    let leans_in = |at: Point3, normal: Vec3| out(at).is_some_and(|o| normal.dot(o) < -SQUARE);
+    let Some((at, normal)) = normal_near(k, b, f, centre)? else {
+        return Ok(Catch::Free);
+    };
+    if leans_in(at, normal) {
+        return Ok(Catch::Hole);
+    }
+    let Some(way) = out(at) else {
+        return Ok(Catch::Free);
+    };
+    // well outside the ring, along the axis where `at` is and out the way it lies
+    let reach = 4.0 * (major.abs() + minor.abs());
+    if !reach.is_finite() {
+        return Ok(Catch::Free);
+    }
+    let far = centre + axis * (at - centre).dot(axis) + way * reach;
+    let Some((at, normal)) = normal_near(k, b, f, far)? else {
+        return Ok(Catch::Free);
+    };
+    Ok(if leans_in(at, normal) {
         Catch::Hole
     } else {
         Catch::Free
@@ -896,12 +944,12 @@ pub fn faces_on_side(
                 centre,
                 axis,
                 major,
-                ..
+                minor,
             }) if lie == Lie::CutThroughAxis => {
                 if along(axis, p) {
                     inside_torus(k, b, face.face, (centre, axis, major))?
                 } else {
-                    slanted_hole(k, b, face.face, (centre, axis))?
+                    torus_about_an_axis_in_the_plane(k, b, face.face, (centre, axis, major, minor))?
                 }
             }
             Some(&Analytic::Sphere { centre, .. }) if lie == Lie::CutThroughAxis => {

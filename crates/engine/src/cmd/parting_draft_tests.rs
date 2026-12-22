@@ -1987,6 +1987,44 @@ fn a_groove_on_a_shaft_parted_through_its_axis_has_natural_draft() {
     assert!(natural.iter().any(|n| n.starts_with(&format!("F{id}"))), "the groove is natural draft: {r}");
 }
 
+/// A round on a shaft's end edge, parted through the shaft's axis, is a torus about an axis in
+/// the parting plane whose point nearest the axis is its tangent edge with the end, where its
+/// normal is square to the axis: read there alone, it is neither a hole nor not one. Read also
+/// at its point farthest from the axis, it leans away from it, so it is no hole: it is a round
+/// beside the drafted end that can't follow it, as on main.
+#[test]
+fn a_round_on_a_shaft_s_end_parted_through_its_axis_is_no_hole() {
+    let mut s = Session::default();
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 60, "base": [-30, 0, 0], "axis": "X", "body_name": "Shaft", "name": "Bar"}));
+    run(&mut s, "solid.fillet", json!({"edges": [[30, 0, 10]], "radius": 2, "name": "EndRound"}));
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused").to_string();
+    assert!(e.contains("EndRound") && e.contains("can't follow") && !e.contains("may need a core"), "{e}");
+}
+
+/// A groove turned inside a bore, parted through the bore's axis: a torus about an axis in the
+/// parting plane whose normal at its bottom points toward the axis, so each half of it leans back
+/// at the plane, as the bore does: a hole or inside round that may need a core.
+#[test]
+fn a_groove_inside_a_bore_parted_through_its_axis_may_need_a_core() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 40, "center": [0, 0, 0], "body_name": "B"}));
+    run(
+        &mut s,
+        "solid.cylinder",
+        json!({"radius": 8, "height": 60, "base": [-30, 0, 0], "axis": "X", "operation": "cut", "targets": ["B"], "name": "Bore"}),
+    );
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Section"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 8], "radius": 2}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(
+        &mut s,
+        "solid.revolve",
+        json!({"sketch": "Section", "axis": "X", "angle": "360 deg", "operation": "cut", "targets": ["B"], "name": "Groove"}),
+    );
+    let e = s.execute("solid.parting_draft", &json!({"plane": "XY", "angle": 1})).expect_err("refused").to_string();
+    assert!(e.contains("that may need a core") && e.contains("Groove") && e.contains("Bore"), "{e}");
+}
+
 /// #35612 (QA, 12-21): a slot (centres ±10, width 20) extruded 15 mm with a 3° taper, parted on
 /// YZ across its length: its round ends are half-cones with the axis across the pull, which
 /// never lean back (0° at their tangent edges with the flat walls, more away from them). The
