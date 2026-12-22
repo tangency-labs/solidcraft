@@ -4334,7 +4334,13 @@ pub fn calc_end_edge_geom(
         // the smaller limit of the two.
         let first =
             end_refusal_past_side_edge(k, target, corner, solvers, fil_eu, side_eu, other_face);
-        if matches!(first, Ok(None)) && !(misses[0] && misses[1]) {
+        // Not the fork's: nor is it refused for its size where the round facing it across the
+        // side edge is this one carried on: the two meet behind the notch that parts them. A
+        // walk or evaluation that fails in telling leaves the refusal for its size standing.
+        let carried_on = matches!(first, Ok(Some(_)))
+            && facing_round_is_this_one_carried_on(k, target, pseudo, solvers, fil_eu, miss_fv)
+                .unwrap_or(false);
+        if (matches!(first, Ok(None)) || carried_on) && !(misses[0] && misses[1]) {
             // Not the fork's: the rail misses its side edge without
             // running past its far end: the side edge dips towards the round and turns back
             // short of the rail, so the round run on past the vertex never leaves the part
@@ -4349,6 +4355,8 @@ pub fn calc_end_edge_geom(
                     )?));
                 }
                 MissedEnd::Snapped => return Ok(EndEdges::Built),
+                // the size named above builds; this one's is only the same edge's estimate
+                MissedEnd::Refused(_) if carried_on => {}
                 MissedEnd::Refused(refusal) => return Ok(EndEdges::Refused(refusal)),
                 MissedEnd::NotTaken => {}
             }
@@ -4667,6 +4675,114 @@ enum MissedEnd {
     /// round dips under the edge by less than the kernel's tolerance at the crest), naming the
     /// radius whose rail the edge reaches.
     Refused(EndRefusal),
+}
+
+/// Whether the round facing the End of `miss_fv` across its side edge (its
+/// [`facing_end`](crate::blend::fillet_geom::p1::FilletVertex::facing_end)) is this End's own
+/// round carried on past the vertex: a constant round of an arc of a circle whose rail turns
+/// about that circle's axis, facing itself (the rim of a boss, a notch cut into it) or a round
+/// on another arc of the same circle that runs on along the same face with the same two sizes,
+/// each on the same side. The two are then one surface, whose rails and whose sections with the
+/// end face meet where the side edge comes nearest the rail. Any other pair (an ellipse's ends,
+/// two sizes, a chamfer of two distances turned over from one arc to the next) would leave a
+/// piece of the wall between them.
+///
+/// The kind of section is not compared: one operation gives all its edges one kind
+/// (`solidcore-ops`' `prepare` takes one `Section`), so a round never faces a chamfer here.
+///
+/// # Errors
+/// Those of the topology walks, the evaluations and the solvers (its caller reads an error as
+/// `false`).
+fn facing_round_is_this_one_carried_on(
+    k: &Kernel,
+    target: &Brep,
+    pseudo: &FilletBrep,
+    solvers: &dyn SweptSolvers,
+    fil_eu: EdgeuseId,
+    miss_fv: VertexId,
+) -> Result<bool> {
+    let Some(far) = pseudo.fillet_vertex(miss_fv)?.facing_end else {
+        return Ok(false);
+    };
+    if solvers.offset_radii_can_change(fil_eu)? {
+        return Ok(false);
+    }
+    let own = edge_of(target, fil_eu)?;
+    // the circle an edge runs on, however its curve is stored: a rim its cylinder's seam parts
+    // keeps B-spline arcs
+    let circle = |e: EdgeId| -> Result<Option<(Point3, Vec3, f64)>> {
+        let Some(curve) = edge::curve(target, e)? else {
+            return Ok(None);
+        };
+        let arc = curve.is_arc(k, 11, 1e-8)?;
+        Ok(arc.map(|(at, r, _, _)| (at.origin(), at.z_axis(), r)))
+    };
+    let Some((centre, axis, radius)) = circle(own)? else {
+        return Ok(false);
+    };
+    let solver = solvers.solver_of_edgeuse(fil_eu)?;
+    let tol = solver.approx_tol_3d;
+    let rail = edge::curve(pseudo.brep(), rail_edge_at(pseudo, miss_fv)?)?.ok_or_else(nul)?;
+    let rail_ivl = rail.natural_interval();
+    let mut turns: Option<(f64, f64)> = None;
+    for i in 0..=4 {
+        let from = rail.evaluate_point(k, rail_ivl.evaluate(0.25 * f64::from(i)))? - centre;
+        let along = from.dot(axis);
+        let out = (from - axis * along).length();
+        let (along0, out0) = *turns.get_or_insert((along, out));
+        if (along - along0).abs() > tol || (out - out0).abs() > tol {
+            return Ok(false);
+        }
+    }
+    let (start, end) = edge::start_end_vertices(target, own)?;
+    if start == Some(far) || end == Some(far) {
+        return Ok(true);
+    }
+    // each side of a blend: the face it runs along and its size there
+    let sides = |s: &FilletSolver| -> Result<[(FaceId, f64); 2]> {
+        let side = |i: usize| -> Result<(FaceId, f64)> {
+            let [eu0, eu1] = s.edgeuses;
+            let eu = if i == 0 { eu0 } else { eu1 }.ok_or_else(nul)?;
+            let slot = s.surface(i)?.ok_or_else(nul)?;
+            Ok((face_of(target, eu)?, slot.surface.offset_distance().abs()))
+        };
+        Ok([side(0)?, side(1)?])
+    };
+    let own_sides = sides(solver)?;
+    let runs_on = |other: [(FaceId, f64); 2]| {
+        let pairs = [(own_sides[0], other[0]), (own_sides[1], other[1])];
+        pairs.iter().any(|((f, _), (g, _))| f == g)
+            && pairs
+                .iter()
+                .all(|((_, r), (_, s))| (r - s).abs() <= EFF_ZERO * (1.0 + r))
+    };
+    for e in vertex::edges(target, far, None)? {
+        let on_it = circle(e)?.is_some_and(|(c, a, r)| {
+            c.distance(centre) <= tol
+                && (r - radius).abs() <= tol
+                && a.cross(axis).length() * radius <= tol
+        });
+        let Some(eu) = eu1::primary_edgeuse(target, e)?.filter(|_| on_it) else {
+            continue;
+        };
+        // the edge's solver is kept under one of its uses, on either side of either face; an
+        // edge without one is not blended
+        let radial = eu1::radial(target, eu)?;
+        let mates = [
+            eu1::mate(target, eu)?,
+            radial.map_or(Ok(None), |r| eu1::mate(target, r))?,
+        ];
+        for eu in [Some(eu), radial].into_iter().chain(mates).flatten() {
+            let Ok(other) = solvers.solver_of_edgeuse(eu) else {
+                continue;
+            };
+            let [a, b] = sides(other)?;
+            if !solvers.offset_radii_can_change(eu)? && (runs_on([a, b]) || runs_on([b, a])) {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 /// The reason of [`MissedEnd::Refused`]: an end face whose edge misses the rail by `gap`,

@@ -7396,6 +7396,174 @@ fn collinear_edges_share_a_run_out_only_as_one_prism() {
     assert_eq!(planned(&tilted, &[l, r], &[0.5, 0.5]), None);
 }
 
+/// A cylinder of radius 20, 20 high, with round notches of radius 1.5, 8 deep from the top, cut
+/// into its rim, and the rim rounded 2: the round is deeper than the notch, so its rail on the
+/// top never meets the notch's edge, and its two ends meet behind it. It was refused naming
+/// 1.49, below the notch's depth. One notch, turned about the axis so that the seams of the rim
+/// and of the notch lie elsewhere, and two, which leave two arcs of the rim.
+///
+/// At `rho` from the axis the round is `h(rho) = 2 - sqrt(4 - (rho - 18)^2)` deep below the top,
+/// and a notch spans the angle `2 acos((rho^2 + 20^2 - 1.5^2) / (40 rho))` from `rho` = 18.5 out.
+/// The rim's round is its section `4 - pi` turned about the axis (Pappus), less, for each
+/// notch, `h` over it. One notch leaves 25001.77146.
+#[test]
+fn a_rim_round_deeper_than_a_round_notch_in_the_rim_meets_itself_behind_it() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let (big_r, r, c, height) = (20.0_f64, 2.0_f64, 1.5_f64, 20.0_f64);
+    // `f` over a notch's part of the top, by the midpoint rule in v, rho = R - c + v^2: the
+    // notch's span starts as a square root of the distance, smooth in v
+    let over_notch = |f: &dyn Fn(f64) -> f64| {
+        let n = 20_000;
+        let step = c.sqrt() / f64::from(n);
+        (0..n)
+            .map(|i| {
+                let v = step * (f64::from(i) + 0.5);
+                let rho = big_r - c + v * v;
+                let half = ((rho * rho + big_r * big_r - c * c) / (2.0 * rho * big_r)).acos();
+                f(rho) * rho * 2.0 * half * 2.0 * v
+            })
+            .sum::<f64>()
+            * step
+    };
+    let depth = |rho: f64| r - (r * r - (rho - (big_r - r)).powi(2)).max(0.0).sqrt();
+    let centroid = big_r - r * (10.0 - 3.0 * PI) / (3.0 * (4.0 - PI));
+    let rounded = PI * big_r * big_r * height - (4.0 - PI) * centroid * 2.0 * PI;
+    let notch = 8.0 * over_notch(&|_| 1.0) - over_notch(&depth);
+    let rim_at = |degrees: f64| {
+        let a = degrees.to_radians();
+        [big_r * a.cos(), big_r * a.sin(), height]
+    };
+    for notches in [&[0.0][..], &[90.0], &[180.0], &[250.0], &[40.0, 200.0]] {
+        let mut b = make_cylinder([0.0; 3], big_r, height).unwrap();
+        for &at in notches {
+            let [x, y, _] = rim_at(at);
+            let drill = make_cylinder([x, y, 12.0], c, 10.0).unwrap();
+            b = boolean(b, drill, BooleanOp::Subtract).unwrap().unwrap();
+        }
+        // every piece of the rim, whatever its seam parts it into
+        let mut rim: Vec<usize> = (0..12)
+            .map(|i| edge_at(&b, rim_at(15.0 + 30.0 * f64::from(i))))
+            .collect();
+        rim.sort_unstable();
+        rim.dedup();
+        blend(&b, Blend::Round, &rim, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("notches at {notches:?}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "notches at {notches:?}: {report}");
+        let want = notches.iter().fold(rounded, |v, _| v - notch);
+        let left = volume(&b);
+        assert!(
+            (left - want).abs() <= 1e-4,
+            "notches at {notches:?}: {left}, not {want}"
+        );
+    }
+}
+
+/// The cylinder of [`a_rim_round_deeper_than_a_round_notch_in_the_rim_meets_itself_behind_it`]
+/// with its rim chamfered `a` along the top and `b` down the wall, past the notches' depth: the
+/// chamfer's ends meet behind each notch as the round's do, with two distances too, on one arc
+/// of the rim and on two. Two arcs blended unlike each other do not meet behind the notch and
+/// stay refused: two sizes, and the same two distances turned over from one arc to the next.
+///
+/// At `rho` from the axis the chamfer is `b (rho - (20 - a)) / a` deep; it takes off its section
+/// `a b / 2` turned about the axis (Pappus), less, for each notch, that depth over it.
+#[test]
+fn a_rim_chamfer_deeper_than_a_round_notch_meets_itself_and_two_unlike_blends_do_not() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let (big_r, c, height) = (20.0_f64, 1.5_f64, 20.0_f64);
+    let rim_at = |degrees: f64| {
+        let a = degrees.to_radians();
+        [big_r * a.cos(), big_r * a.sin(), height]
+    };
+    // the notched cylinder and every piece of its rim, in the order they run round it
+    let notched = |notches: &[f64]| {
+        let mut b = make_cylinder([0.0; 3], big_r, height).unwrap();
+        for &at in notches {
+            let [x, y, _] = rim_at(at);
+            let drill = make_cylinder([x, y, 12.0], c, 10.0).unwrap();
+            b = boolean(b, drill, BooleanOp::Subtract).unwrap().unwrap();
+        }
+        let mut rim: Vec<usize> = Vec::new();
+        for i in 0..12 {
+            let e = edge_at(&b, rim_at(15.0 + 30.0 * f64::from(i)));
+            if !rim.contains(&e) {
+                rim.push(e);
+            }
+        }
+        (b, rim)
+    };
+    // the midpoint rule in v, rho = R - c + v^2, as in the round's test
+    let expected = |a: f64, b: f64, notches: usize| {
+        let n = 20_000;
+        let step = c.sqrt() / f64::from(n);
+        let notch = (0..n)
+            .map(|i| {
+                let v = step * (f64::from(i) + 0.5);
+                let rho = big_r - c + v * v;
+                let half = ((rho * rho + big_r * big_r - c * c) / (2.0 * rho * big_r)).acos();
+                (8.0 - b * (rho - (big_r - a)) / a) * rho * 2.0 * half * 2.0 * v
+            })
+            .sum::<f64>()
+            * step;
+        let whole = PI * big_r * big_r * height - 0.5 * a * b * 2.0 * PI * (big_r - a / 3.0);
+        (0..notches).fold(whole, |v, _| v - notch)
+    };
+    let up = [0.0, 0.0, 1.0];
+    for (a, b) in [(2.0, 2.0), (2.0, 3.0), (3.0, 2.0)] {
+        for notches in [&[0.0][..], &[90.0], &[0.0, 180.0]] {
+            let (body, rim) = notched(notches);
+            chamfer_sides_facing(&body, &rim, a, ChamferSecond::Distance(b), up)
+                .unwrap_or_else(|e| panic!("{a} x {b}, notches at {notches:?}: {e:?}"));
+            let report = body.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{a} x {b}, {notches:?}: {report}");
+            let (left, want) = (volume(&body), expected(a, b, notches.len()));
+            assert!(
+                (left - want).abs() <= 1e-4,
+                "{a} x {b}, notches at {notches:?}: {left}, not {want}"
+            );
+        }
+    }
+
+    let (body, rim) = notched(&[0.0, 180.0]);
+    assert_eq!(rim.len(), 2, "one arc each side");
+    let before = volume(&body);
+    // the face of a piece that faces up the most, or the least: the top, or the wall
+    let face = |e: usize, top: bool| {
+        let [f, g] = edge_faces_along(&body, e, up).unwrap();
+        if (f.1 > g.1) == top {
+            f.0
+        } else {
+            g.0
+        }
+    };
+    let turned_over = chamfer_sides(
+        &body,
+        &rim,
+        &[face(rim[0], true), face(rim[1], false)],
+        2.0,
+        ChamferSecond::Distance(3.0),
+    );
+    assert!(
+        matches!(turned_over, Err(Error::NoRoom | Error::TooLarge { .. })),
+        "2 x 3 facing 3 x 2: {turned_over:?}"
+    );
+    assert_eq!(volume(&body), before, "2 x 3 facing 3 x 2");
+    for kind in [Blend::Round, Blend::Chamfer] {
+        let (body, rim) = notched(&[0.0, 180.0]);
+        let made = blend(&body, kind, &rim, &[2.0, 2.5], &[], Corners::Filled);
+        assert!(
+            matches!(made, Err(Error::NoRoom | Error::TooLarge { .. })),
+            "{kind:?} of 2 facing 2.5: {:?}",
+            made.err()
+        );
+        assert_eq!(volume(&body), before, "{kind:?} of 2 facing 2.5");
+    }
+}
+
 /// The kernel rig's fix set (SolidCraft's preset, `solidcraft_fixes.rs`), as the rig runs its
 /// entries.
 fn rig_fixes() {
