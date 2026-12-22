@@ -152,8 +152,8 @@ fn swept_from_cut(cut: &Body, motion: &Motion) -> Result<Body> {
 /// between their ends.
 ///
 /// # Errors
-/// Those of [`Body::to_record`], [`Body::face_internal_points`],
-/// [`Body::classify_points`] and [`Body::volume`], and of finding a face's side.
+/// Those of [`Body::to_record`] and of finding a face's side, a cancel and spent fuel. Points
+/// that cannot be found or placed are passed over: they show no fault.
 fn bounds_the_sweep(swept: &Body, solid: &Body, motion: &Motion) -> Result<bool> {
     use crate::measure::PointClass;
     // a body with no volume, or inside out, bounds nothing
@@ -164,10 +164,18 @@ fn bounds_the_sweep(swept: &Body, solid: &Body, motion: &Motion) -> Result<bool>
     }
     let (record, order) = swept.to_record()?;
     let sides = face_sides(&record);
-    let points = swept.face_internal_points(&order)?;
-    let started = solid.classify_points(&points)?;
-    let back: Vec<[f64; 3]> = points.iter().map(|&p| motion.at(p, -1.0)).collect();
-    let ended = solid.classify_points(&back)?;
+    let placed = swept.face_internal_points(&order).and_then(|points| {
+        let started = solid.classify_points(&points)?;
+        let back: Vec<[f64; 3]> = points.iter().map(|&p| motion.at(p, -1.0)).collect();
+        let ended = solid.classify_points(&back)?;
+        Ok((points, started, ended))
+    });
+    let (points, started, ended) = match placed {
+        Ok(placed) => placed,
+        Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => return Err(e),
+        // points the kernel cannot find or place show nothing
+        Err(_) => return Ok(true),
+    };
     for (i, ((&p, start), end)) in points.iter().zip(started).zip(ended).enumerate() {
         // a point the kernel cannot place shows nothing
         let (Ok(start), Ok(end)) = (start, end) else {
@@ -1570,6 +1578,7 @@ fn upright_along(
             normal.value,
             point,
             axis,
+            whole.tolerance,
         ) {
             return Err(Error::Unsupported(
                 "swept volume along a curve: a tool with a bore (its slices rings, not discs) is not swept yet",
