@@ -147,6 +147,7 @@ fn to_sketch(s: &mut Session, p: &Value) -> Result<Value> {
             let inverse = solidcraft_doc::mat_inverse(&s.active_component_frame()).ok_or_else(|| bad(cmd, "the target's frame is not invertible"))?;
             let change = solidcraft_doc::mat_mul(&inverse, &s.design_document().component_transform(owner));
             solidcraft_doc::reframe_plane_placements(&mut plane, &change, |_| solidcraft_doc::IDENTITY)?;
+            solidcraft_doc::map_plane_ref(&change, &mut plane);
             Some(solidcraft_doc::apply_vector(&change, by))
         }
         Some((_, by)) => Some(by),
