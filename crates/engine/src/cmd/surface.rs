@@ -6630,9 +6630,9 @@ mod tests {
                 run(&mut s, "surface.patch", json!({"sketch": format!("S{name}"), "body_name": name}));
             }
             run(&mut s, "sketch.create", json!({"plane": "XY", "name": "SW"}));
-            run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 20]]}));
+            run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 20]], "ids": ["side"]}));
             run(&mut s, "sketch.finish", json!({}));
-            run(&mut s, "surface.extrude", json!({"sketch": "SW", "distance": 5, "body_name": "W"}));
+            run(&mut s, "surface.extrude", json!({"sketch": "SW", "curves": ["side"], "distance": 5, "body_name": "W"}));
             run(&mut s, "surface.stitch", json!({"bodies": ["A", "B", "W"], "allow_open": true}));
             let st = s.world_state().unwrap();
             assert_eq!((st.bodies.len(), st.body("A").unwrap().body.face_count()), (1, 3));
