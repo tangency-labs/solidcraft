@@ -1496,8 +1496,8 @@ fn change_sheet_text(app: &mut SolveApp, target: SheetText, typed: &str, opened:
             if typed == opened.trim() {
                 return Ok(serde_json::Value::Null);
             }
-            // As the sheet shows the cell now, and the value a typed text hides; read without
-            // weighing, as `drawing.inspect` would not.
+            // As the sheet shows the cell now, and the value a typed text hides. Not from
+            // `drawing.inspect`, which weighs on this thread.
             let cells = solidcraft_engine::drawing_scene::title_cells(&mut app.session, sheet)
                 .map_err(|err| shown_error("drawing.sheet.set", &err.to_string()))?;
             let shown = cells.into_iter().find(|shown| shown.name == cell);
