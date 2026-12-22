@@ -2308,6 +2308,7 @@ mod rim_cut;
 mod robustness;
 mod round_both_pieces_saved;
 mod rounded_loft_face;
+mod shell_thin_rounds_saved;
 mod sphere_lens;
 mod spiral_join;
 mod spline_corner_side_saved;
