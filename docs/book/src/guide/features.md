@@ -437,6 +437,12 @@ Fillets and chamfers handle straight edges between planar faces, whole smooth lo
 neighbouring edges with mitred or spherical corners, and closed chains of curved edges (a rolling
 ball). See the roadmap's [known limitations](https://github.com/tangency-labs/solidcraft/blob/main/docs/roadmap-detail.md#known-limitations) for the rest.
 
+**Corners** in the Chamfer dialog shows when three or more of the picked edges meet at a corner
+and every edge that meets there is picked, such as all three edges of a box corner. It sets how the chamfers close that corner. **Mitre**, the
+default, runs the chamfers on until they meet in a point. **Chamfer** cuts the corner itself off
+with a flat face through the ends of the chamfers. A chamfered corner is made for equal-distance
+chamfers only, so the row is greyed out for a chamfer with two distances or an angle.
+
 **Continuity** in the Fillet dialog controls how the round meets the adjacent faces.
 **Tangent (G1)**, the default, uses a circular section. **Curvature (G2)** matches both
 the tangent plane and the curvature of each face along the join. Where the round meets
@@ -715,9 +721,9 @@ measured as `inspect.measure` measures a body. When the cut cannot be made, the 
 and centre are not measured (`measured_by: "not measured"`, null values, `not_measured` gives the
 cut's error), and never estimated; its deviation, area, faces and box are still given, and the
 side's total is null. `identical` is true when no region is found, and `verdict` says it in one
-line. `warnings` lists what makes the result less certain: a body whose surface does not enclose
-the volume it measures (open, or with faces that failed to import), and a cut that could not be
-made. With `color`, the faces that hold a region turn
+line. `warnings` lists what makes the result less certain: a body with faces that do not mesh
+(the comparison reads its surface without them), and a cut that could not be made. With
+`color`, the faces that hold a region turn
 red where only `a` has material and green where only `b` has, on both bodies: the faces mostly
 beyond the tolerance (a small change on a large face leaves the face alone), or, for a region
 with none, the face with the largest share.
@@ -798,7 +804,7 @@ still be added through `set`. The fields of the common features:
 | Extrude | `extent`: {`distance`, `direction`: positive\|negative\|symmetric, `distance2`, `start_offset`, `through_all`, `taper`, `taper2`, `to`, `to_offset`, `from`}; `operation`: new_body\|join\|cut\|intersect; `targets`; `profiles`; `sketch`; `thin`: {`curves`, `thickness`, `side`: center\|inside\|outside\|two_sides, `thickness2`} |
 | Revolve | `angle`, `angle2`, `symmetric`, `axis`, `to`, `operation`, `targets`, `profiles`, `sketch` |
 | Fillet | `radius`, `edges` (a point on each edge), `body`, `style`, `edge_radii` (one radius per edge) |
-| Chamfer | `distance`, `distance2` or `angle`, `flip`, `edges`, `body` |
+| Chamfer | `distance`, `distance2` or `angle`, `flip`, `edges`, `body`, `corner` (mitre\|chamfer) |
 | Box | `length`, `width`, `height`, `corner`, `operation` |
 | Cylinder | `radius`, `height`, `base`, `axis`, `operation`, `references` (an `edge` point and a `distance` each, as a hole's) |
 | Hole | `diameter`, `depth`, `position`, `direction`, `hole` (simple, drilled, counterbore, countersink), `thread`, `to`, `references` (an `edge` point and a `distance` each), `far` (a counterbore or countersink on the far side) |
@@ -816,6 +822,13 @@ A hole placed by length expressions keeps them in `at`, and one placed at a sing
 follows that point; its `position` stays the point it was given when it was made. For such a hole
 `timeline.inspect` also returns `position_now`: where the expressions or the point place it now,
 after a parameter or the sketch changed.
+
+`timeline.inspect {features}` reads several features in one call: a list of feature ids, or
+`"all"` for every feature in timeline order. It replies with `document_id` and `revision`, as
+`document.revision` gives them, and with `features`, one item per feature. Each item is what
+`timeline.inspect {feature}` gives, plus `component`: the feature's component, 0 for the root.
+`missing` lists the ids that name no feature. The list takes ids only, not names, because a name
+is looked up in the active component.
 
 Where a command takes a face as a point (`face.delete`, `solid.shell`, `solid.draft`,
 `solid.offset_face`, `solid.transform_face`, `solid.split_face`, the `faces` of `solid.replace_face`, and the `face` of
