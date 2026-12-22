@@ -2474,11 +2474,7 @@ pub(crate) fn surface_visible(
             return Err("the view break removes this point");
         }
     }
-    let target = visible
-        .bodies
-        .iter()
-        .find(|p| p.path == surface.face.path && p.body == surface.face.body)
-        .ok_or("the view excludes this face")?;
+    let target = visible.bodies.iter().find(|p| p.path == surface.face.path && p.body == surface.face.body).ok_or("the view excludes this face")?;
     for shown in &visible.bodies {
         if shown.reference && !view.reference_hides_model.value && !target.reference {
             continue;
