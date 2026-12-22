@@ -48,17 +48,25 @@ pub fn box_axis_distances(
     distance.is_finite().then_some(distance)
 }
 
-/// Prove that a box lies wholly inside or wholly outside `band`, a range of distances from the
-/// line `origin + t axis`. Only a strict separation from the outward-rounded range proves it.
-#[must_use]
-pub fn box_outside_band(
-    origin: [f64; 3],
-    axis: [f64; 3],
-    band: crate::interval::Interval,
-    lo: [f64; 3],
-    hi: [f64; 3],
-) -> bool {
-    box_axis_distances(origin, axis, lo, hi).is_some_and(|d| d.hi < band.lo || d.lo > band.hi)
+/// The range of distances from the line `origin + t axis` that a face round it keeps within.
+#[derive(Clone, Copy, Debug)]
+pub struct RadiusBand {
+    /// A point of the line.
+    pub origin: [f64; 3],
+    /// The line's direction, of any length but zero.
+    pub axis: [f64; 3],
+    /// The distances, rounded outward.
+    pub range: crate::interval::Interval,
+}
+
+impl RadiusBand {
+    /// Prove that a box lies wholly inside or wholly outside the range. Only a strict separation
+    /// from the outward-rounded distances proves it; an uncertain input never does.
+    #[must_use]
+    pub fn excludes_box(&self, lo: [f64; 3], hi: [f64; 3]) -> bool {
+        box_axis_distances(self.origin, self.axis, lo, hi)
+            .is_some_and(|d| d.hi < self.range.lo || d.lo > self.range.hi)
+    }
 }
 
 /// A point of the generator in the unit radial direction `way`, and the normal of the plane
@@ -251,6 +259,14 @@ mod tests {
 
     const Z: [f64; 3] = [0.0, 0.0, 1.0];
 
+    fn band(axis: [f64; 3], lo: f64, hi: f64) -> RadiusBand {
+        RadiusBand {
+            origin: [0.0; 3],
+            axis,
+            range: I { lo, hi },
+        }
+    }
+
     #[test]
     fn radius_band_boxes_straddling_inside_and_outside() {
         // About z, [3,4] x [0,0] has radial range [3,4].
@@ -262,20 +278,11 @@ mod tests {
             ([-1.0; 3], [1.0; 3], true), // maximum sqrt(2), inside radius 3.5
             ([5.0, 0.0, 0.0], [6.0, 1.0, 1.0], true),
         ] {
-            assert_eq!(
-                box_outside_band([0.0; 3], Z, I { lo: 3.4, hi: 3.6 }, lo, hi),
-                rejected
-            );
+            assert_eq!(band(Z, 3.4, 3.6).excludes_box(lo, hi), rejected);
         }
         // Equality at either edge of the tolerance band must survive.
         for x in [3.0, 4.0] {
-            assert!(!box_outside_band(
-                [0.0; 3],
-                Z,
-                I { lo: 3.0, hi: 4.0 },
-                [x, 0.0, 0.0],
-                [x, 0.0, 0.0]
-            ));
+            assert!(!band(Z, 3.0, 4.0).excludes_box([x, 0.0, 0.0], [x, 0.0, 0.0]));
         }
     }
 
@@ -286,25 +293,13 @@ mod tests {
             .unwrap();
         assert!(d.lo <= 2.0_f64.sqrt() && d.lo > 2.0_f64.sqrt() - 1e-12);
         assert!(d.hi >= 8.0_f64.sqrt() && d.hi < 8.0_f64.sqrt() + 1e-12);
-        assert!(box_outside_band(
-            [0.0; 3],
-            [1.0, 1.0, 0.0],
-            I { lo: 3.9, hi: 4.1 },
-            [2.0, 0.0, 0.0],
-            [4.0, 0.0, 0.0]
-        ));
+        assert!(band([1.0, 1.0, 0.0], 3.9, 4.1).excludes_box([2.0, 0.0, 0.0], [4.0, 0.0, 0.0]));
     }
 
     #[test]
     fn radius_band_uncertain_inputs_never_reject() {
         for axis in [[0.0; 3], [f64::NAN; 3], [f64::MAX; 3]] {
-            assert!(!box_outside_band(
-                [0.0; 3],
-                axis,
-                I { lo: 3.9, hi: 4.1 },
-                [0.0; 3],
-                [1.0; 3]
-            ));
+            assert!(!band(axis, 3.9, 4.1).excludes_box([0.0; 3], [1.0; 3]));
         }
     }
 

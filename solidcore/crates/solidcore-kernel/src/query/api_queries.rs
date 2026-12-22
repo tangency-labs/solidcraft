@@ -951,7 +951,7 @@ pub fn face_cylinder_band(
     brep: &Brep,
     face: FaceId,
     tol: f64,
-) -> Result<Option<([f64; 3], [f64; 3], cad_geom::interval::Interval)>> {
+) -> Result<Option<cad_geom::cylinder::RadiusBand>> {
     use crate::surface::implicit::{curve_off_bound, AnalyticSupport};
     use cad_geom::interval::Interval as I;
     let Some(surface) = crate::topology::face::surface(brep, face)? else {
@@ -966,8 +966,8 @@ pub fn face_cylinder_band(
     let origin = array(placement.origin());
     let axis = array(placement.x_axis().cross(placement.y_axis()));
     let mut boundary = 0.0_f64;
-    for edge in crate::topology::face::p4::edges(brep, face, None, false, None)? {
-        let Some(curve) = crate::topology::edge::curve(brep, edge)? else {
+    for e in crate::topology::face::p4::edges(brep, face, None, false, None)? {
+        let Some(curve) = edge::curve(brep, e)? else {
             return Ok(None);
         };
         let Some(form) = curve.b_spline_base() else {
@@ -976,7 +976,7 @@ pub fn face_cylinder_band(
         let Some(bound) = curve_off_bound(form, &support.implicit())? else {
             return Ok(None);
         };
-        let tolerance = crate::topology::edge::tolerance(brep, edge)?;
+        let tolerance = edge::tolerance(brep, e)?;
         if !tolerance.is_finite() || tolerance < 0.0 {
             return Ok(None);
         }
@@ -999,11 +999,15 @@ pub fn face_cylinder_band(
         return Ok(None);
     }
     let margin = I::point(tol).add(I::point(reach)).add(I::point(boundary));
-    let band = I::point(radius).add(I {
+    let range = I::point(radius).add(I {
         lo: -margin.hi,
         hi: margin.hi,
     });
-    Ok(band.is_finite().then_some((origin, axis, band)))
+    Ok(range.is_finite().then_some(cad_geom::cylinder::RadiusBand {
+        origin,
+        axis,
+        range,
+    }))
 }
 
 /// Interior face point (`SmApiFaceInternalPoint`). The face's line classifications run

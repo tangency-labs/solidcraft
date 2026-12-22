@@ -122,7 +122,7 @@ fn touches_within_keeps_tolerant_cylinder_boundary_contact() {
     assert!(sheet.record().faces[0].nurbs.is_some());
     assert!(sheet.record().edges.iter().all(|e| e.nurbs.is_some()));
     let (built, order) = solidcore_ops::Body::from_record(sheet.record(), true).unwrap();
-    let (_, _, band) = built.face_cylinder_band(&order, 0, 1e-5).unwrap().expect("tolerant boundary must retain a band");
+    let band = built.face_cylinder_band(&order, 0, 1e-5).unwrap().expect("tolerant boundary must retain a band").range;
     assert!(band.hi >= radius + offset && band.hi < radius + 0.01);
     let other = solidcraft_kernel::box_solid(Vec3::new(radius + offset, -0.1, 3.9), Vec3::new(radius + offset + 0.1, 0.1, 4.1)).unwrap();
     let tol = 1e-5;
@@ -154,7 +154,7 @@ fn touches_within_band_alone_rules_out_a_pair_inside_the_cylinder_box() {
     let (wall_lo, wall_hi): ([f64; 3], [f64; 3]) = (wall_box.min.into(), wall_box.max.into());
     assert!(sheet.record().faces[0].nurbs.is_some());
     let (built, order) = solidcore_ops::Body::from_record(sheet.record(), true).unwrap();
-    let (_, _, band) = built.face_cylinder_band(&order, 0, tol).unwrap().expect("the real NURBS-backed cylinder must have a band");
+    let band = built.face_cylinder_band(&order, 0, tol).unwrap().expect("the real NURBS-backed cylinder must have a band").range;
     for bounds in other.face_boxes().unwrap() {
         let (lo, hi): ([f64; 3], [f64; 3]) = (bounds.min.into(), bounds.max.into());
         let overlap = lo.iter().zip(&wall_hi).all(|(a, b)| a <= b) && wall_lo.iter().zip(&hi).all(|(a, b)| a <= b);

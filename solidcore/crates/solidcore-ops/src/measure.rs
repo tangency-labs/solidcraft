@@ -2124,7 +2124,7 @@ impl Body {
         order: &Order,
         face: usize,
         tol: f64,
-    ) -> Result<Option<([f64; 3], [f64; 3], cad_geom::interval::Interval)>> {
+    ) -> Result<Option<cad_geom::cylinder::RadiusBand>> {
         let f = order::face(order, face)?;
         read_body("face_cylinder_band", self, |_k, b| {
             q::face_cylinder_band(b, f, tol)

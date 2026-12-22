@@ -574,9 +574,8 @@ impl Body {
                 .collect::<Vec<_>>()
         };
         let (cylinders_a, cylinders_b) = (cylinders(self, boxes_a.len()), cylinders(other, boxes_b.len()));
-        let rejects = |cylinder: Option<&Option<([f64; 3], [f64; 3], cad_geom::interval::Interval)>>, bounds: &Aabb3| {
-            let Some(Some((origin, axis, band))) = cylinder else { return false };
-            cad_geom::cylinder::box_outside_band(*origin, *axis, *band, bounds.min.into(), bounds.max.into())
+        let rejects = |cylinder: Option<&Option<cad_geom::cylinder::RadiusBand>>, bounds: &Aabb3| {
+            cylinder.and_then(Option::as_ref).is_some_and(|band| band.excludes_box(bounds.min.into(), bounds.max.into()))
         };
         // Only faces with a partner whose box comes within tol can touch: the Euclidean box gap
         // is a lower bound on the exact face gap. Those faces go to one exact solve, which
