@@ -617,7 +617,8 @@ impl<T: Tools> Server<T> {
             let Some((name, after)) = tail.split_once('}') else { break };
             filled.push_str(head);
             match chosen.get(name).and_then(Value::as_str).filter(|v| name != completing && !v.is_empty()) {
-                Some(value) => filled.push_str(value),
+                // One URI component: a `/` in it must not start the next one.
+                Some(value) => filled.push_str(&value.replace('%', "%25").replace('/', "%2F")),
                 None => {
                     filled.push('{');
                     filled.push_str(name);

@@ -7941,6 +7941,8 @@ fn completion_suggests_bodies_sketches_features_commands_skills_and_prompt_args(
     };
     assert_eq!(files_of(&mut s, json!({"skill": "solidcraft-checking"})), json!(["SKILL.md", "reference/check-loop.md", "reference/porting.md"]));
     assert_eq!(files_of(&mut s, json!({"skill": "no-such-skill"})), json!([]));
+    // A `/` in the value stays part of the skill's name.
+    assert_eq!(files_of(&mut s, json!({"skill": "solidcraft-checking/no-such"})), json!([]));
     // Nothing usable chosen: every skill's files, as without `context`.
     for chosen in [json!({"skill": 5}), json!({"skill": ""}), json!({"file": "SKILL.md"})] {
         assert_eq!(files_of(&mut s, chosen.clone()), json!(all_files), "{chosen}");
