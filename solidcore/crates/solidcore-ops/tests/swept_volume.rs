@@ -40,6 +40,11 @@ fn degrees(d: f64) -> f64 {
 fn matches(name: &str, body: &Body, volume: f64, area: f64) {
     let v = body.volume(1e-10).unwrap();
     let a = body.area(1e-10).unwrap();
+    eprintln!(
+        "{name}: volume {v} ({:+.3e} of the bench's), area {a} ({:+.3e})",
+        v - volume,
+        a - area
+    );
     assert!(
         (v - volume).abs() <= 1e-6 * volume && (a - area).abs() <= 1e-6 * area,
         "{name}: volume {v} (bench {volume}), area {a} (bench {area})"
@@ -475,7 +480,39 @@ fn a_square_bar_screwed_through_a_rod() {
     );
 }
 
-/// A screw that would need a cone's characteristic off its axis is refused by name.
+/// A 2 mm square bar lying right through the axis, screwed at a lead of 6 mm through a rod of
+/// radius 5 and length 20: both its ends cut, half a turn and so 3 mm apart. At radius `ρ > 1` each
+/// end's shadow is `2 + 2 (3/π) asin(1/ρ)` high, so the two leave nothing where that is 3 or more
+/// (`ρ ≤ 2`) and `1 - (6/π) asin(1/ρ)` of every 3 mm beyond: what is left is
+/// `2π · 20 / 3 · ∫ ρ (1 - (6/π) asin(1/ρ)) dρ` over 2 to 5.
+#[test]
+fn a_bar_through_the_axis_cuts_with_both_ends() {
+    let rod = make_cylinder([0.0; 3], 5.0, 20.0).unwrap();
+    let bar = make_box([-8.0, -1.0, -3.0], [16.0, 2.0, 2.0]).unwrap();
+    let r = screw_cut(
+        &rod,
+        &bar,
+        &Motion::Screw {
+            point: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: 9.0 * PI,
+            rise: 27.0,
+        },
+    );
+    // ∫ ρ asin(1/ρ) dρ = ρ² asin(1/ρ) / 2 + √(ρ² - 1) / 2, asin(1/5) = 0.20135792079033080
+    let to_5 = 0.5 * (25.0 * 0.201_357_920_790_330_8 + det::sqrt(24.0));
+    let to_2 = 0.5 * (4.0 * PI / 6.0 + det::sqrt(3.0));
+    let left = 40.0 * PI / 3.0 * (21.0 / 2.0 - 6.0 / PI * (to_5 - to_2));
+    let v = r.unwrap().volume(1e-10).unwrap();
+    assert!((v - left).abs() < 1e-6 * left, "{v} for {left}");
+}
+
+/// A cone screwed about an axis other than its own: its characteristic, which has no closed form
+/// there, is now traced, so the old reason ("screwed") no longer applies. A screw's envelope is
+/// never certified embedded, so its swept volume is the solid united with each front face's
+/// prism, and the traced pieces of the cone are not certified to be carried clear of themselves
+/// ([`swept_volume`]'s prism check): it is still refused, by that reason ("across itself"), never
+/// built across itself.
 #[test]
 fn a_screw_off_a_cones_axis_is_refused_by_name() {
     let bit = upright_revolution(5.0, &[[0.0, -2.0], [5.0, 3.0], [0.0, 3.0]]);
@@ -489,7 +526,7 @@ fn a_screw_off_a_cones_axis_is_refused_by_name() {
         },
     );
     assert!(
-        matches!(r, Err(Error::Unsupported(why)) if why.contains("screwed")),
+        matches!(r, Err(Error::Unsupported(why)) if why.contains("across itself")),
         "{r:?}"
     );
 }
@@ -1614,6 +1651,339 @@ fn a_leaning_bull_nose_slid_sweeps_its_shadow() {
     );
 }
 
+/// The tool `body` placed at a screw's turn of `from` degrees about the z axis rising
+/// `per_turn` a turn, and the screw from there to `to` degrees.
+fn screw_from(body: &Body, from: f64, to: f64, per_turn: f64) -> Motion {
+    body.transform(&affine::rotation([0.0; 3], [0.0, 0.0, 1.0], degrees(from)).unwrap())
+        .unwrap();
+    body.transform(&affine::translation([0.0, 0.0, per_turn * from / 360.0]).unwrap())
+        .unwrap();
+    Motion::Screw {
+        point: [0.0; 3],
+        axis: [0.0, 0.0, 1.0],
+        angle: degrees(to - from),
+        rise: per_turn * (to - from) / 360.0,
+    }
+}
+
+/// swept/torus-screwed-through-rod: a wheel (a torus of radii 6 and 2, centred at (11.5, 0, 0),
+/// its axis (0, cos h, −sin h), h the helix angle at radius 5.5) screwed through the rod at a
+/// lead of 30. A torus screwed about an axis other than its own has no closed-form
+/// characteristic: it is traced.
+///
+/// The volume, derived independently by the helical shadow: the wheel passes wholly through
+/// the rod, so a point at radius ρ is cut where its ζ = z − 30θ/2π falls in the shadow's
+/// section there, of length w(ρ), and `V = π5²·20 − (2π·20/30) ∫ ρ w(ρ) dρ`; w(ρ) = 2 max ζ over
+/// the torus at radius ρ, maximised and integrated numerically (Gauss–Legendre in √(ρ − 3.5)),
+/// gives 1460.6300031715, 4e-10 from the bench's value (three kernels' agreement). The area is
+/// the bench's.
+#[test]
+fn a_torus_screwed_through_a_rod() {
+    let rod = make_cylinder([0.0; 3], 5.0, 20.0).unwrap();
+    let wheel = make_torus([0.0; 3], 6.0, 2.0).unwrap();
+    wheel.transform(&wheel_placed(5.5, 30.0, 11.5)).unwrap();
+    let screw = screw_from(&wheel, -108.0, 348.0, 30.0);
+    let grooved = screw_cut(&rod, &wheel, &screw).unwrap();
+    matches(
+        "torus screwed through a rod",
+        &grooved,
+        1_460.630_002_527,
+        791.563_222_556_3,
+    );
+}
+
+/// The wheel axis of the screwed wheels: (0, cos h, −sin h), h = atan(2π·`radius`/`lead`), the
+/// helix angle at `radius` (cos h = 1/√(1 + k²), sin h = k/√(1 + k²), k = tan h).
+fn wheel_axis(radius: f64, lead: f64) -> [f64; 3] {
+    let k = TAU * radius / lead;
+    let r = det::sqrt(1.0 + k * k);
+    [0.0, 1.0 / r, -k / r]
+}
+
+/// The map that stands a body made about the z axis at the origin on [`wheel_axis`] through
+/// (`x`, 0, 0): x kept, z onto the axis a, y onto a × x.
+fn wheel_placed(radius: f64, lead: f64, x: f64) -> [[f64; 4]; 4] {
+    let a = wheel_axis(radius, lead);
+    [
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, a[2], -a[1], 0.0],
+        [0.0, a[1], a[2], 0.0],
+        [x, 0.0, 0.0, 1.0],
+    ]
+}
+
+/// The rigid turn of brep-bench's tilted cases: (x, y, z) to x·u + y·v + z·w, u = (2, −2, 1)/3,
+/// v = (2, 1, −2)/3, w = (1, 2, 2)/3.
+const TILT: [[f64; 4]; 4] = [
+    [2.0 / 3.0, -2.0 / 3.0, 1.0 / 3.0, 0.0],
+    [2.0 / 3.0, 1.0 / 3.0, -2.0 / 3.0, 0.0],
+    [1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0, 0.0],
+    [0.0, 0.0, 0.0, 1.0],
+];
+
+/// swept/torus-screwed-through-a-tilted-rod: swept/torus-screwed-through-rod turned rigidly so
+/// that the rod's axis is w = (1, 2, 2)/3. The solid is that case's turned, so its volume and
+/// area are that case's (the bench's, and the independent shadow integral above).
+#[test]
+fn a_torus_screwed_through_a_tilted_rod() {
+    let rod = make_cylinder([0.0; 3], 5.0, 20.0).unwrap();
+    let wheel = make_torus([0.0; 3], 6.0, 2.0).unwrap();
+    wheel.transform(&wheel_placed(5.5, 30.0, 11.5)).unwrap();
+    let Motion::Screw { angle, rise, .. } = screw_from(&wheel, -108.0, 348.0, 30.0) else {
+        unreachable!()
+    };
+    rod.transform(&TILT).unwrap();
+    wheel.transform(&TILT).unwrap();
+    let screw = Motion::Screw {
+        point: [0.0; 3],
+        axis: [1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0],
+        angle,
+        rise,
+    };
+    let grooved = screw_cut(&rod, &wheel, &screw).unwrap();
+    matches(
+        "torus screwed through a tilted rod",
+        &grooved,
+        1_460.630_002_527,
+        791.563_222_556_3,
+    );
+}
+
+/// swept/v-wheel-screwed-through-rod: a wheel with a sharp 60° V rim of radius 10 about the
+/// axis through (14, 0, 0) along (0, cos h, −sin h) (h the helix angle at radius 4.5, lead 30),
+/// its tip 1 inside the rod. Its flanks are cones screwed off their axis: traced. The shadow
+/// integral of [`a_torus_screwed_through_a_rod`] over the flanks gives 1554.3809695, 2.5e-9 from
+/// the bench's value (three kernels' agreement).
+#[test]
+fn a_v_wheel_screwed_through_a_rod() {
+    let rod = make_cylinder([0.0; 3], 5.0, 20.0).unwrap();
+    let a = wheel_axis(4.5, 30.0);
+    let flank = 2.5 * TAN_30;
+    let wheel = revolve(
+        &polygon(&[
+            [4.0, 0.0, 0.0],
+            [6.5 + flank * a[0], flank * a[1], flank * a[2]],
+            [6.5 - flank * a[0], -flank * a[1], -flank * a[2]],
+        ]),
+        [14.0, 0.0, 0.0],
+        a,
+        TAU,
+        true,
+    )
+    .unwrap();
+    let screw = screw_from(&wheel, -144.0, 384.0, 30.0);
+    let grooved = screw_cut(&rod, &wheel, &screw).unwrap();
+    matches(
+        "V wheel screwed through a rod",
+        &grooved,
+        1_554.380_965_69,
+        812.521_505_271,
+    );
+}
+
+/// swept/spheroid-wheel-screwed-through-rod: an oblate spheroid (semi-axes 6, 6 and 1.5, its
+/// short axis along (0, cos h, −sin h), h the helix angle at radius 4.75, lead 30) centred at
+/// (10.5, 0, 0), its rim 0.5 inside the rod. Its meridian is a half ellipse (two rational
+/// quadratic quarters in one curve), so its surface is a spline of revolution: traced. The
+/// shadow integral of [`a_torus_screwed_through_a_rod`] over the spheroid gives 1559.4641046,
+/// 4e-12 from the bench's value.
+#[test]
+fn a_spheroid_wheel_screwed_through_a_rod() {
+    let rod = make_cylinder([0.0; 3], 5.0, 20.0).unwrap();
+    let a = wheel_axis(4.75, 30.0);
+    let c = [10.5, 0.0, 0.0];
+    let at = |r: f64, s: f64| [c[0] - r + s * a[0], c[1] + s * a[1], c[2] + s * a[2]];
+    let w = det::sqrt(0.5);
+    // the half ellipse as one curve, its two rational quarters joined at a double knot
+    let p = [
+        at(0.0, 1.5),
+        at(6.0, 1.5),
+        at(6.0, 0.0),
+        at(6.0, -1.5),
+        at(0.0, -1.5),
+    ];
+    let weights = [1.0, w, 1.0, w, 1.0];
+    let half = Curve::Nurbs {
+        degree: 2,
+        points: p
+            .iter()
+            .zip(weights)
+            .map(|(q, k)| [q[0], q[1], q[2], k])
+            .collect(),
+        knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 2.0, 2.0, 2.0],
+    };
+    let meridian = vec![
+        half,
+        Curve::Line {
+            start: at(0.0, -1.5),
+            end: at(0.0, 1.5),
+        },
+    ];
+    let wheel = revolve(&meridian, c, a, TAU, true).unwrap();
+    let screw = screw_from(&wheel, -90.0, 330.0, 30.0);
+    let grooved = screw_cut(&rod, &wheel, &screw).unwrap();
+    matches(
+        "spheroid wheel screwed through a rod",
+        &grooved,
+        1_559.464_104_565,
+        794.460_009_403,
+    );
+}
+
+/// The rod of the lead-6 screwed tools, and the screw of them from −90° to 1350°.
+fn screwed_through_at_lead_6(tool: &Body) -> Body {
+    let rod = make_cylinder([0.0; 3], 5.0, 20.0).unwrap();
+    let screw = screw_from(tool, -90.0, 1350.0, 6.0);
+    screw_cut(&rod, tool, &screw).unwrap()
+}
+
+/// swept/cone-point-screwed-through-rod: a cone along +x, its point at (4, 0, 0), opening 30°
+/// each side to its base at x = 12, screwed through the rod at a lead of 6. A cone screwed about
+/// an axis square to its own: traced. The shadow integral of [`a_torus_screwed_through_a_rod`]
+/// (lead 6) over the cone gives 1513.2456036, 7e-10 from the bench's value.
+#[test]
+fn a_cone_point_screwed_through_a_rod() {
+    let cone = revolve(
+        &polygon(&[[4.0, 0.0, 0.0], [12.0, 0.0, 8.0 * TAN_30], [12.0, 0.0, 0.0]]),
+        [0.0; 3],
+        [1.0, 0.0, 0.0],
+        TAU,
+        true,
+    )
+    .unwrap();
+    matches(
+        "cone point screwed through a rod",
+        &screwed_through_at_lead_6(&cone),
+        1_513.245_602_523,
+        878.883_038_846_7,
+    );
+}
+
+/// swept/drum-end-screwed-through-rod: a solid cylinder of radius 1.2 along +x from x = 4 to
+/// 12, screwed through the rod at a lead of 6. A cylinder screwed about an axis square to its
+/// own: traced. The shadow integral of [`a_torus_screwed_through_a_rod`] (lead 6) over the side
+/// and the end gives 1339.5489005, 1.3e-9 from the bench's value.
+#[test]
+fn a_drum_end_screwed_through_a_rod() {
+    let drum = along_x([4.0, 0.0, 0.0], 1.2, 8.0);
+    matches(
+        "drum end screwed through a rod",
+        &screwed_through_at_lead_6(&drum),
+        1_339.548_902_297,
+        904.797_492_720_3,
+    );
+}
+
+/// swept/drafted-slot-screwed-through-rod: a slot (two half discs of radius 1 about
+/// (12, ±1.5, 0) and the rectangle between) in the plane x = 12, extruded 8 along −x drafted 3°
+/// inward, screwed through the rod at a lead of 6. Its half cones are screwed off their axes:
+/// traced. The shadow integral of [`a_torus_screwed_through_a_rod`] (lead 6) over its planes,
+/// half cones and tip gives 1401.31390, 4e-8 from the bench's value (the integral's own
+/// quadrature, across the corners where the widest face changes, is the coarser of the two).
+#[test]
+fn a_drafted_slot_screwed_through_a_rod() {
+    let arc = |cy: f64, start: f64| Curve::Arc {
+        center: [12.0, cy, 0.0],
+        axis: [1.0, 0.0, 0.0],
+        reference: [0.0, 1.0, 0.0],
+        radius: 1.0,
+        start,
+        end: start + PI,
+    };
+    // round the slot counter-clockwise about +x (y toward z)
+    let slot = vec![
+        Curve::Line {
+            start: [12.0, -1.5, -1.0],
+            end: [12.0, 1.5, -1.0],
+        },
+        arc(1.5, -FRAC_PI_2),
+        Curve::Line {
+            start: [12.0, 1.5, 1.0],
+            end: [12.0, -1.5, 1.0],
+        },
+        arc(-1.5, FRAC_PI_2),
+    ];
+    let bar = extrude(
+        &slot,
+        [-1.0, 0.0, 0.0],
+        8.0,
+        degrees(3.0),
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    matches(
+        "drafted slot screwed through a rod",
+        &screwed_through_at_lead_6(&bar),
+        1_401.313_963_23,
+        896.760_893_790_3,
+    );
+}
+
+/// swept/spline-bar-screwed-through-rod: the closed uniform cubic B-spline through the bench's
+/// seven control points in the plane y = 0, extruded from y = −8 to 8, screwed through the rod
+/// at a lead of 6. A surface of extrusion of a spline has no closed-form characteristic: traced.
+/// The shadow integral of [`a_torus_screwed_through_a_rod`] (lead 6) over the bar's side gives
+/// 1335.3195943, 1.4e-9 from the bench's value.
+/// The periodic spline is given as one clamped cubic with every knot tripled (each span's
+/// Bézier points, (A + 4B + C)/6, (2B + C)/3, (B + 2C)/3, (B + 4C + D)/6 for four consecutive
+/// control points), the same curve.
+#[test]
+fn a_spline_bar_screwed_through_a_rod() {
+    let q: [[f64; 2]; 7] = [
+        [3.5, 0.0],
+        [4.5, -1.5],
+        [8.0, -1.5],
+        [12.0, -1.0],
+        [12.0, 1.0],
+        [8.0, 1.5],
+        [4.5, 1.5],
+    ];
+    let mix = |w: [f64; 4], k: usize| -> [f64; 4] {
+        let mut p = [0.0; 2];
+        for (j, wj) in w.iter().enumerate() {
+            let c = q[(k + j) % 7];
+            p[0] += wj * c[0];
+            p[1] += wj * c[1];
+        }
+        [p[0], -8.0, p[1], 1.0]
+    };
+    let mut points = Vec::new();
+    for k in 0..7 {
+        if k == 0 {
+            points.push(mix([1.0 / 6.0, 4.0 / 6.0, 1.0 / 6.0, 0.0], k));
+        }
+        points.push(mix([0.0, 2.0 / 3.0, 1.0 / 3.0, 0.0], k));
+        points.push(mix([0.0, 1.0 / 3.0, 2.0 / 3.0, 0.0], k));
+        points.push(mix([0.0, 1.0 / 6.0, 4.0 / 6.0, 1.0 / 6.0], k));
+    }
+    let mut knots = vec![0.0; 4];
+    for k in 1..7 {
+        knots.extend([f64::from(k); 3]);
+    }
+    knots.extend([7.0; 4]);
+    let section = vec![Curve::Nurbs {
+        degree: 3,
+        points,
+        knots,
+    }];
+    let bar = extrude(
+        &section,
+        [0.0, 1.0, 0.0],
+        16.0,
+        0.0,
+        DraftCorner::Curvature,
+        true,
+    )
+    .unwrap();
+    matches(
+        "spline bar screwed through a rod",
+        &screwed_through_at_lead_6(&bar),
+        1_335.319_592_427,
+        810.568_231_802,
+    );
+}
+
 /// The bar brep-bench calls creased: corners `a u + b v + h n` for `h` in {-4, 0, 4}, `a` from
 /// `10 + |h| tan 2°` to `13 - |h| tan 2°`, `|b| <= 2 - |h| tan 2°`, with `u = x`,
 /// `v = (0, cos 20°, -sin 20°)`, `n = (0, sin 20°, cos 20°)`: a loft at degree 1 through its
@@ -2391,4 +2761,158 @@ fn a_random_sweep_holds_what_its_tool_passes_through() {
     println!("built {built} of {CASES}");
     assert!(wrong.is_empty(), "{wrong:#?}");
     assert!(4 * built >= 3 * CASES, "only {built} of {CASES} built");
+}
+
+/// A torus carried along one line is a tool with a bore, though it is one face and a point inside
+/// that face can lie on its outer half. Its volume is that of the points on each line along the
+/// path: the torus's own stretch of it, the path's length `L` once, and of a gap (the hole's) no
+/// more than `L`.
+///
+/// - In the torus's plane, `L` no less than `2R`: nothing of the hole is left, so each height z
+///   fills the stadium of the disc of radius `R + w`, `w = √(r² - z²)`, and
+///   `V = 4RrL + πr²L + π(2R²r + πRr² + 4r³/3)`; the area is `dV/dr` (the boundary moves out by
+///   the change of r everywhere).
+/// - In its plane, shorter: the stadium less the hole's disc met by itself moved by `L`, a lens of
+///   `2ρ² acos(L/2ρ) - (L/2)√(4ρ² - L²)`, `ρ = R - w`; integrated over z (Gauss, 400 points; the
+///   closed form above is met to 1e-13).
+/// - Along its axis: the ring `4πRr` times `L`, and the torus `2π²Rr²`.
+/// - Aslant: a midpoint sum over 1600 by 1600 lines along the path, which agrees with the one of
+///   800 by 800 to 3e-5.
+#[test]
+fn a_torus_carried_along_a_line_keeps_its_holes_track() {
+    let whole = |big: f64, r: f64, l: f64| {
+        (
+            4.0 * big * r * l
+                + PI * r * r * l
+                + PI * (2.0 * big * big * r + PI * big * r * r + 4.0 / 3.0 * r * r * r),
+            4.0 * big * l
+                + 2.0 * PI * r * l
+                + PI * (2.0 * big * big + 2.0 * PI * big * r + 4.0 * r * r),
+        )
+    };
+    let along = |big: f64, r: f64, by: [f64; 3]| {
+        let ring = make_torus([0.0; 3], big, r).unwrap();
+        // a path drawn away from the tool: only its direction and length count
+        let start = [5.0, -2.0, 1.0];
+        let end = [0, 1, 2].map(|i| start[i] + by[i]);
+        let body = swept_volume_along_curve(&ring, &[Curve::Line { start, end }])
+            .map_err(|e| format!("{e}"))?;
+        let report = body.check(solidcore_ops::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "torus {big} / {r} by {by:?}: not valid");
+        Ok::<_, String>(body)
+    };
+    for (big, r, by, l) in [
+        (3.0, 1.0, [9.0, 0.0, 0.0], 9.0),
+        (3.0, 1.0, [0.0, -9.0, 0.0], 9.0),
+        (3.0, 1.0, [-5.4, 7.2, 0.0], 9.0),
+        (1.862, 0.514, [3.84, 0.0, 0.0], 3.84),
+    ] {
+        let (volume, area) = whole(big, r, l);
+        matches(
+            &format!("torus {big} / {r} by {by:?}"),
+            &along(big, r, by).unwrap(),
+            volume,
+            area,
+        );
+    }
+    // the last five are refused by name today, and must be right if they build
+    let (mut wrong, mut refused) = (Vec::new(), 0);
+    for (big, r, by, volume, within) in [
+        (3.0, 1.0, [2.5, 0.0, 0.0], 117.962_854_036_691_8, 1e-6),
+        (3.0, 1.0, [-1.5, 2.0, 0.0], 117.962_854_036_691_8, 1e-6),
+        (3.0, 1.0, [5.0, 0.0, 0.0], 165.925_114_690_665_9, 1e-6),
+        (40.0, 15.0, [60.0, 0.0, 0.0], 439_048.525_831_718_9, 1e-6),
+        (3.0, 1.0, [0.0, 0.0, 4.0], 48.0 * PI + 6.0 * PI * PI, 1e-6),
+        (3.0, 1.0, [0.0, 0.0, -0.5], 6.0 * PI + 6.0 * PI * PI, 1e-6),
+        (10.0, 1.0, [0.5, 0.0, 0.0], 237.389_825_574_840_1, 1e-6),
+        (0.2, 0.05, [0.0, 0.3, 0.0], 0.032_143_766_879_548_44, 1e-6),
+        (3.0, 1.0, [2.0, 0.0, 1.0], 122.421_9, 1e-4),
+        (3.0, 1.0, [6.0, 0.0, 3.0], 248.664, 1e-4),
+        (3.0, 1.0, [1.0, 0.0, 4.0], 212.348, 1e-4),
+    ] {
+        let v = match along(big, r, by) {
+            Ok(body) => body.volume(1e-10).unwrap(),
+            Err(e) if e.contains("bore") || e.contains("ramp") => {
+                refused += 1;
+                continue;
+            }
+            Err(e) => {
+                wrong.push(format!("{big} / {r} by {by:?}: {e}"));
+                continue;
+            }
+        };
+        if (v - volume).abs() > within * volume {
+            wrong.push(format!("{big} / {r} by {by:?}: {v}, expected {volume}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+    assert!(refused <= 5, "{refused} refused");
+}
+
+/// Convex tools carried along one line, level and aslant: the tool's own volume and its
+/// silhouette along the path times the path's length.
+///
+/// - A drum of radius 1 and height 2: `2π`; across, `2 · 2` a unit; for each unit of fall, `π`.
+/// - A cone of radius 2 and height 3 on its base: `4π`; across, the triangle `6`; straight down, `4π`.
+/// - A vase whose side is the parabola `ρ = (3 - z²)/2` from z = -1 to 1: `3.6π`; across, `16/3`.
+#[test]
+fn convex_tools_carried_along_a_line() {
+    let drum = make_cylinder([0.0; 3], 1.0, 2.0).unwrap();
+    let cone = upright_revolution(0.0, &[[0.0, 0.0], [2.0, 0.0], [0.0, 3.0]]);
+    let vase = revolve(
+        &[
+            Curve::Line {
+                start: [0.0, 0.0, -1.0],
+                end: [1.0, 0.0, -1.0],
+            },
+            Curve::Nurbs {
+                degree: 2,
+                points: vec![
+                    [1.0, 0.0, -1.0, 1.0],
+                    [2.0, 0.0, 0.0, 1.0],
+                    [1.0, 0.0, 1.0, 1.0],
+                ],
+                knots: vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+            },
+            Curve::Line {
+                start: [1.0, 0.0, 1.0],
+                end: [0.0, 0.0, 1.0],
+            },
+            Curve::Line {
+                start: [0.0, 0.0, 1.0],
+                end: [0.0, 0.0, -1.0],
+            },
+        ],
+        [0.0; 3],
+        [0.0, 0.0, 1.0],
+        TAU,
+        true,
+    )
+    .unwrap();
+    for (name, tool, by, volume) in [
+        ("drum", &drum, [3.0, 4.0, 0.0], 2.0 * PI + 20.0),
+        ("drum", &drum, [0.3, 0.4, 0.0], 2.0 * PI + 2.0),
+        ("drum", &drum, [0.0, 0.0, 5.0], 7.0 * PI),
+        ("drum", &drum, [10.0, 0.0, -1.0], 3.0 * PI + 40.0),
+        ("cone", &cone, [3.0, 4.0, 0.0], 4.0 * PI + 30.0),
+        ("cone", &cone, [0.0, 0.0, -5.0], 24.0 * PI),
+        ("vase", &vase, [3.0, 4.0, 0.0], 3.6 * PI + 80.0 / 3.0),
+    ] {
+        let path = Curve::Line {
+            start: [0.0; 3],
+            end: by,
+        };
+        match swept_volume_along_curve(tool, &[path]) {
+            Ok(swept) => {
+                let v = swept.volume(1e-10).unwrap();
+                assert!(
+                    (v - volume).abs() <= 1e-6 * volume,
+                    "{name} by {by:?}: {v} (closed form {volume})"
+                );
+            }
+            // no characteristic for a free-form side yet
+            Err(Error::Unsupported(why)) if name == "vase" => println!("vase: {why}"),
+            Err(e) => panic!("{name} by {by:?}: {e}"),
+        }
+    }
 }

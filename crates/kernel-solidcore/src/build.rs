@@ -1337,6 +1337,11 @@ pub(crate) fn loft_plan(sections: &[(Plane, Loop2)]) -> Result<(LoftPieces, usiz
     loft_plan_by(sections, None, Pins::default())
 }
 
+/// [`loft_plan`] with the sections' `joins`: the pieces of one drawn curve flagged as such.
+pub(crate) fn loft_plan_joined(sections: &[(Plane, Loop2)], joins: LoftJoins) -> Result<(LoftPieces, usize)> {
+    loft_plan_by(sections, joins, Pins::default())
+}
+
 /// [`loft_plan`] with the sections' `joins`, matched with `pins`.
 fn loft_plan_by(sections: &[(Plane, Loop2)], joins: LoftJoins, pins: Pins) -> Result<(LoftPieces, usize)> {
     let (reversed, numbered, loops, first) = loft_start(sections, joins, pins)?;
@@ -1366,9 +1371,10 @@ pub fn loft_with_rails_joined(sections: &[(Plane, Loop2)], joins: &[bool], rails
 }
 
 /// [`loft_with_rails_joined`] with its shape control (#16528): `shape`'s connectors pair across
-/// the sections, and its ends leave as it says (refused with rails). With one or two rails, each
-/// rail's point on a section pairs with its point on the next: the rails turn the pairing of
-/// smooth sections without cutting any.
+/// the sections, and its ends leave as it says (an end angle or strength refused with rails;
+/// ends above g0 taken along one or two rails, #7830). With one or two rails, each rail's point
+/// on a section pairs with its point on the next: the rails turn the pairing of smooth sections
+/// without cutting any.
 pub fn loft_with_rails_shaped(sections: &[(Plane, Loop2)], joins: &[bool], rails: &[Vec<Vec3>], fit: RailFit, shape: &LoftShape) -> Result<Body> {
     loft_with_rails_by(sections, Some(joins), rails, fit, shape)
 }
@@ -1402,7 +1408,8 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
             crate::smlib_sweeps::loft(&pieces, first)
         };
     }
-    loft_shape::refuse_leave_with_rails(shape, rails.len())?;
+    loft_shape::refuse_angle_with_rails(shape, rails.len())?;
+    loft_shape::refuse_ends_with_many_rails(shape, rails.len())?;
     if rails.len() > 2 {
         if !shape.connectors.is_empty() {
             return Err(loft_shape::refuse_many_rails());
@@ -1425,7 +1432,11 @@ fn loft_with_rails_by(sections: &[(Plane, Loop2)], joins: LoftJoins, rails: &[Ve
         pieces = loft_pieces_of(&loft_numbered_runs(&numbered, reversed, true, joins, pins)?);
         all = crate::smlib_sweeps::rail_curves(&pieces, rails, fit, runs)?;
     }
-    crate::smlib_sweeps::loft_curves(&pieces, first, &all, !shape.connectors.is_empty())
+    // Ends above g0 leave their sections square (or along the walls' draft), as without rails:
+    // solidcore conditions them on the skin through the sections and the rails' stations, so
+    // the loft follows the rails from the first station in (#7830).
+    let ends = loft_shape::ends(shape, first != 0)?;
+    crate::smlib_sweeps::loft_curves(&pieces, first, &all, !shape.connectors.is_empty(), ends)
 }
 
 /// The end frames of the loft [`loft_with_rails_shaped`] builds through `sections` without rails
