@@ -285,7 +285,19 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
         None => true,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`whole_curves` must be true or false"))?,
     };
-    let limit_bodies = string_list(cmd, p, "limit_bodies")?.into_iter().map(BodyName).collect();
+    let names = string_list(cmd, p, "limit_bodies")?;
+    let mut limit_bodies = Vec::with_capacity(names.len());
+    if !names.is_empty() {
+        let state = s.model.state();
+        let bodies = state.bodies_by_name();
+        let slots: std::collections::HashMap<_, _> =
+            s.doc.features.iter().flat_map(|f| f.body_names.iter().enumerate().map(move |(i, name)| ((f.id, name.as_str()), i))).collect();
+        for name in names {
+            let body = bodies.get(name.as_str()).ok_or_else(|| bad(cmd, format!("unknown limiting body `{name}`")))?;
+            let slot = slots.get(&(body.feature, name.as_str())).copied();
+            limit_bodies.push(solidcraft_doc::RibLimit { body: BodyName(name), feature: solidcraft_doc::FeatureId(body.feature), slot });
+        }
+    }
     add_feature(
         s,
         p,

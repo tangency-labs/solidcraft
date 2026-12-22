@@ -16365,7 +16365,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                 inp.items = curves.iter().map(|id| crate::selection::curve_pick(id, sketch.0, s.active_sketch)).collect();
             }
             if let Some(inp) = d.inputs.get_mut(1) {
-                inp.items = body_and_feature_sels(limit_bodies, &[]);
+                inp.items = s.doc.rib_limit_names(limit_bodies).map(|(stop, name)| Sel::Body { name: name.unwrap_or(&stop.body.0).into() }).collect();
             }
             d
         }

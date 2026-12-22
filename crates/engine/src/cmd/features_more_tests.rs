@@ -634,6 +634,90 @@ fn rib_limits_choose_the_floor_past_an_insert_and_follow_its_changes() {
     }
 }
 
+/// The floor is 118 mm from the sketch, farther than twice its 43 mm diagonal. The join
+/// absorbs the floor or leaves its name on the merged solid, depending on creation order.
+/// Either way the copy must run past the insert just as the first wall did.
+#[test]
+fn rib_limits_reach_a_distant_floor_and_replay_before_the_join() {
+    for (command, direction, floor_first) in [("solid.rib", "in_plane", false), ("solid.web", "normal", true)] {
+        let mut s = Session::default();
+        let mut boxes = [("Floor", 0), ("Insert", 100)];
+        if !floor_first {
+            boxes.reverse();
+        }
+        for (name, z) in boxes {
+            run(&mut s, "solid.box", json!({"length":30,"width":30,"height":2,"corner":[0,0,z],"body_name":name}));
+        }
+        let (plane, y) = if direction == "normal" {
+            (json!({"origin":[0,10,120],"x_dir":[1,0,0],"y_dir":[0,1,0]}), 0)
+        } else {
+            (json!({"origin":[0,10,0],"x_dir":[1,0,0],"y_dir":[0,0,1]}), 120)
+        };
+        run(&mut s, "sketch.create", json!({"plane":plane,"name":"R"}));
+        run(&mut s, "sketch.line", json!({"points":[[5,y],[25,y]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, command, json!({"sketch":"R","curves":["l1"],"direction":direction,"thickness":2,"limit_bodies":["Floor"],"name":"Divider"}));
+        let wall = 20.0 * 2.0 * (118.0 - 2.0);
+        assert_eq!(s.model.state().bodies.len(), 1);
+        assert!(rel(volume(&mut s), 3600.0 + wall) < 1e-6);
+        let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        if floor_first {
+            run(&mut s, "solid.mirror", json!({"features":["Divider"],"plane":{"origin":[0,15,0],"normal":[0,1,0]}}));
+        } else {
+            // The marker preview and reference spacing need the original wall even after a
+            // saved model is adopted. The face at y=30 minus 10 places the copy at y=20.
+            let saved = s.model.saved(&s.doc).unwrap();
+            s.model = solidcraft_doc::Model::adopt(&s.doc, &saved).unwrap();
+            let p = json!({"features":["Divider"],"dir1":[0,1,0],"count1":2,"reference1":{"face":[2,30,1]},"offset1":10});
+            let info = s.pattern_marker_info("solid.pattern.rectangular", &p).unwrap();
+            assert_eq!(info.groups.len(), 1);
+            assert_eq!(info.unavailable_members, 1);
+            run(&mut s, "solid.pattern.rectangular", p);
+        }
+        assert!(rel(volume(&mut s), 3600.0 + 2.0 * wall) < 1e-6);
+    }
+}
+
+/// Simulate a reader that renames the bodies but saves the unknown selection unchanged.
+#[test]
+fn rib_limits_follow_a_rename_even_when_a_sibling_takes_the_old_name() {
+    for siblings in [false, true] {
+        let mut s = Session::default();
+        if siblings {
+            run(&mut s, "solid.box", json!({"length":30,"width":30,"height":2,"corner":[0,0,-10],"body_name":"Seed"}));
+            run(&mut s, "solid.pattern.rectangular", json!({"bodies":["Seed"],"dir1":[0,0,1],"count1":3,"spacing1":10}));
+            let copies = s.doc.features.last().unwrap().body_names.clone();
+            assert_eq!(copies.len(), 2);
+            run(&mut s, "body.rename", json!({"body":copies[0],"name":"Floor"}));
+            run(&mut s, "body.rename", json!({"body":copies[1],"name":"Insert"}));
+        } else {
+            for (name, z) in [("Floor", 0), ("Insert", 10)] {
+                run(&mut s, "solid.box", json!({"length":30,"width":30,"height":2,"corner":[0,0,z],"body_name":name}));
+            }
+        }
+        run(&mut s, "sketch.create", json!({"plane":"YZ","offset":15,"name":"R"}));
+        run(&mut s, "sketch.line", json!({"points":[[5,20],[25,20]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.rib", json!({"sketch":"R","curves":["l1"],"thickness":2,"limit_bodies":["Floor"],"participants":["Floor"]}));
+        let old: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        run(&mut s, "body.rename", json!({"body":"Floor","name":"Base"}));
+        run(&mut s, "body.rename", json!({"body":"Insert","name":"Floor"}));
+        let mut saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        let original = &old["features"].as_array().unwrap().last().unwrap()["limit_bodies"];
+        saved["features"].as_array_mut().unwrap().last_mut().unwrap()["limit_bodies"] = original.clone();
+        let reopen = |v: &Value| Session::new(solidcraft_doc::Document::from_json(&v.to_string()).unwrap());
+        let reopened = reopen(&saved);
+        assert!(rel(body_volume(&reopened, "Base"), 1800.0 + 20.0 * 18.0 * 2.0) < 1e-6);
+        assert!(rel(body_volume(&reopened, "Floor"), 1800.0) < 1e-6);
+        // A missing slot must not fall back to a different body under the old name.
+        saved["features"].as_array_mut().unwrap().last_mut().unwrap()["limit_bodies"][0]["slot"] = json!(99);
+        let reopened = reopen(&saved);
+        let err = reopened.model.results.last().and_then(|r| r.error.as_deref()).unwrap_or_default();
+        assert!(err.contains("Floor"), "{err}");
+        assert!(rel(body_volume(&reopened, "Base"), 1800.0) < 1e-6);
+    }
+}
+
 /// A 20 mm rib ending at y = 25 runs on to the tray at y = 28, past a separate stop at y = 26.
 #[test]
 fn rib_limits_also_choose_where_extended_ends_stop() {

@@ -96,12 +96,16 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             }
             Ok(())
         }
-        FeatureKind::Rib { .. } => {
+        FeatureKind::Rib { limit_bodies, .. } => {
             // The rib is built against the bodies where its sketch is drawn: a body of another,
             // moved component is met where it is shown (#17655), whether it takes part or only
             // stops the wall.
             let shown = targets_as_shown(st, f, &["*".to_string()])?;
-            let tools = rib_tools(vals, &shown, f, None)?;
+            let tools = rib_tools(doc, vals, &shown, f, None)?;
+            if !limit_bodies.is_empty() {
+                let bounds = tools.iter().map(|tool| tool.body.exact_bounds()).collect::<std::result::Result<Vec<_>, _>>()?;
+                st.rib_bounds.insert(f.id, bounds.into());
+            }
             apply_traced(doc, st, f, tools, Operation::Join, &[])
         }
         FeatureKind::ReplaceFace { faces, target, body } => {
@@ -293,7 +297,13 @@ pub fn align_motion(doc: &Document, vals: &BTreeMap<String, Value>, kind: &Featu
 /// The walls of rib `f` (one per curve for a web), each run until it meets the bodies. `at`
 /// moves the rib's sketch first: a pattern's or mirror's copy of the rib is built again where
 /// the copy is, against the bodies there (#4593), as a hole is drilled again at each copy.
-pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Feature, at: Option<&crate::Mat>) -> Result<Vec<Traced>> {
+pub(super) fn rib_tools(
+    doc: &Document,
+    vals: &BTreeMap<String, Value>,
+    st: &ModelState,
+    f: &Feature,
+    at: Option<&crate::Mat>,
+) -> Result<Vec<Traced>> {
     let FeatureKind::Rib { sketch, curves, limit_bodies, thickness, depth, flip, web, normal, extend, whole_curves, symmetric } = &f.kind else {
         return Err(DocError::Invalid(format!("{} is not a rib", f.name)));
     };
@@ -320,20 +330,26 @@ pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Fea
     // Only the wall builders see this selection, including when rebuilding a pattern or mirror.
     // Keep the model's body order, and leave the join's participants alone.
     let mut limited;
+    let mut bounds = Aabb3::EMPTY;
     let st = if limit_bodies.is_empty() {
         st
     } else {
-        let mut wanted: std::collections::BTreeSet<_> = limit_bodies.iter().map(|name| name.0.as_str()).collect();
+        let mut wanted = std::collections::BTreeSet::new();
+        for (stop, current) in doc.rib_limit_names(limit_bodies) {
+            let name = current.ok_or_else(|| DocError::Unknown(format!("limiting body `{}`", stop.body.0)))?;
+            wanted.insert((name, stop.feature.0));
+        }
         limited = ModelState::default();
         for body in &st.bodies {
-            if wanted.remove(body.name.as_str()) {
+            if wanted.remove(&(body.name.as_str(), body.feature)) {
                 if !body.is_closed() {
                     return Err(DocError::Invalid(format!("limiting body `{}` must be a solid", body.name)));
                 }
+                bounds = bounds.union(&body.body.exact_bounds()?);
                 limited.bodies.push(body.clone());
             }
         }
-        if let Some(name) = wanted.first() {
+        if let Some((name, _)) = wanted.first() {
             return Err(DocError::Unknown(format!("limiting body `{name}`")));
         }
         &limited
@@ -350,9 +366,9 @@ pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Fea
     let mut tools = Vec::new();
     for g in &groups {
         tools.push(if *normal {
-            rib_tool_normal(st, &ss, g, t, depth, *flip, *whole_curves, *symmetric)?
+            rib_tool_normal(st, bounds, &ss, g, t, depth, *flip, *whole_curves, *symmetric)?
         } else {
-            rib_tool(st, &ss, g, t, depth, *flip, *extend, *whole_curves, *symmetric)?
+            rib_tool(st, bounds, &ss, g, t, depth, *flip, *extend, *whole_curves, *symmetric)?
         });
     }
     Ok(tools)
@@ -515,6 +531,7 @@ fn contour_profile(ss: &SolvedSketch, ids: &[String]) -> Result<(Vec<Seg2>, Vec<
 #[allow(clippy::too_many_arguments)]
 fn rib_tool(
     st: &ModelState,
+    bounds: Aabb3,
     ss: &SolvedSketch,
     ids: &[String],
     t: f64,
@@ -529,8 +546,10 @@ fn rib_tool(
     let drawn = pts.first().copied().zip(pts.last().copied());
     let meshes: Vec<_> = st.bodies.iter().map(|b| b.mesh()).collect();
     let reach = meshes.iter().map(|m| m.bounds()).fold(0.0f64, |acc, bb| acc.max((bb.max - bb.min).len()));
+    let span = cad_geom::plane_geom::span_to_bounds(&ss.plane, &pts, bounds);
+    let search = (reach * 2.0 + 1.0).max(span);
     if extend {
-        extend_rib_ends(st, ss, &mut pts, t, reach);
+        extend_rib_ends(st, ss, &mut pts, t, reach.max(span));
     }
     let (Some(a), Some(b)) = (pts.first().copied(), pts.last().copied()) else { return Err(DocError::Invalid("empty rib curve".into())) };
     let chord = (b - a).normalized().ok_or_else(|| DocError::Invalid("a closed or zero-length rib curve".into()))?;
@@ -578,7 +597,7 @@ fn rib_tool(
     let probe = |side: Vec2| {
         let (mut reached, mut nearest) = (0usize, f64::INFINITY);
         for q in along.iter().step_by((along.len() / 24).max(1)) {
-            if let Some((h, _)) = entry(*q, side, reach * 2.0 + 1.0, 0.0) {
+            if let Some((h, _)) = entry(*q, side, search, 0.0) {
                 reached += 1;
                 nearest = nearest.min(h);
             }
@@ -596,7 +615,7 @@ fn rib_tool(
     // walls that reach the body go a little into it so they merge with it, never more than
     // half through the material there, so a rib on a floor thinner than the overlap does not
     // come out below it (#16874).
-    let limit = depth.unwrap_or(reach * 2.0 + 1.0);
+    let limit = depth.unwrap_or(search);
     let step = (limit.min(reach * 2.0 + 1.0) / 400.0).max(1e-3);
     let overlap = (len / samples as f64 * 2.0).max(step * 2.0).min(t);
     // How far the wall runs across the plane from curve point `q`. The wall's end is flat across
@@ -936,6 +955,7 @@ fn extend_rib_ends(st: &ModelState, ss: &SolvedSketch, pts: &mut Vec<Vec2>, t: f
 /// curves moved along their mitres.
 fn rib_tool_normal(
     st: &ModelState,
+    bounds: Aabb3,
     ss: &SolvedSketch,
     ids: &[String],
     t: f64,
@@ -961,8 +981,8 @@ fn rib_tool_normal(
     // Where the body begins from each point of the curves, along `sign` × the sketch normal:
     // the ray's crossings of the bodies' surfaces, each span between two tested at its middle,
     // so no thin wall is stepped over (#16874).
-    let limit = reach * 2.0 + 1.0;
-    let step = (limit / 400.0).max(1e-3);
+    let step = ((reach * 2.0 + 1.0) / 400.0).max(1e-3);
+    let limit = (reach * 2.0 + 1.0).max(cad_geom::plane_geom::span_to_bounds(&ss.plane, &pts, bounds));
     let hits = |sign: f64| -> Vec<(Vec3, f64, f64)> {
         let dir = normal * sign;
         let mut out = Vec::new();

@@ -2090,6 +2090,9 @@ pub struct ModelState {
     pub(crate) moved: BTreeMap<u64, MoveRecord>,
     /// The original slots of the bodies a pattern made when individual copies were omitted.
     pattern_body_layouts: BTreeMap<u64, PatternBodyLayout>,
+    /// Bounds of each explicitly limited Rib or Web wall, in its sketch frame before the
+    /// join. A marker or a pattern distance may be requested after the stops are gone.
+    rib_bounds: BTreeMap<u64, Arc<[solidcraft_geom::Aabb3]>>,
     /// How each Frame Member feature finished its members' ends (by feature id, #4003): each body it made with its
     /// two ends, a plane cut or coped, fitted or square. A cut list reads its end angles from these.
     member_ends: BTreeMap<u64, Vec<crate::frame_corners::MemberEnds>>,
@@ -2250,6 +2253,22 @@ impl KeptSeparate {
 }
 
 impl ModelState {
+    /// Only an explicit stop needs the original wall. The joined result can no longer
+    /// tell us where the source Rib or Web ended.
+    fn limited_rib_bounds(&self, src: &Feature) -> Result<Option<&[solidcraft_geom::Aabb3]>> {
+        let FeatureKind::Rib { limit_bodies, curves, web, .. } = &src.kind else { return Ok(None) };
+        if limit_bodies.is_empty() {
+            return Ok(None);
+        }
+        let count = if *web { curves.len() } else { 1 };
+        let bounds = self
+            .rib_bounds
+            .get(&src.id)
+            .filter(|b| b.len() == count)
+            .ok_or_else(|| DocError::Invalid(format!("the original walls of {} are unavailable", src.name)))?;
+        Ok(Some(bounds))
+    }
+
     /// Measured values of every named driven sketch dimension solved up to this state (#14426).
     pub fn driven_params(&self) -> BTreeMap<String, Value> {
         let mut out = BTreeMap::new();
@@ -2296,6 +2315,7 @@ impl ModelState {
             pattern_left_out,
             moved,
             pattern_body_layouts,
+            rib_bounds,
             member_ends,
             legacy_picks,
             name_kept_by,
@@ -2342,6 +2362,7 @@ impl ModelState {
             pattern_left_out: pattern_left_out.clone(),
             moved: moved.clone(),
             pattern_body_layouts: pattern_body_layouts.clone(),
+            rib_bounds: rib_bounds.clone(),
             member_ends: member_ends.clone(),
             legacy_picks: legacy_picks.clone(),
             name_kept_by: name_kept_by.clone(),
@@ -2448,6 +2469,13 @@ impl ModelState {
             feature.hash(&mut h);
             for p in points {
                 [p.x, p.y, p.z].map(f64::to_bits).hash(&mut h);
+            }
+        }
+        for (feature, walls) in &self.rib_bounds {
+            feature.hash(&mut h);
+            walls.len().hash(&mut h);
+            for b in walls.iter() {
+                [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z].map(f64::to_bits).hash(&mut h);
             }
         }
         for (feature, radii) in &self.fitted {
@@ -8141,6 +8169,7 @@ struct ModelChange {
     /// An in-place Move's record.
     moved: Option<MoveRecord>,
     pattern_body_layout: Option<PatternBodyLayout>,
+    rib_bounds: Option<Arc<[solidcraft_geom::Aabb3]>>,
     /// A Frame Member's members' ends.
     member_ends: Option<Vec<crate::frame_corners::MemberEnds>>,
     /// Where the feature found its named faces.
@@ -8575,6 +8604,7 @@ impl ModelState {
             && self.grown_pick == before.grown_pick
             && self.pattern_left_out == before.pattern_left_out
             && self.moved == before.moved
+            && self.rib_bounds == before.rib_bounds
             && self.member_ends == before.member_ends
             && self.named_faces == before.named_faces
             && self.modelled_threads == before.modelled_threads
@@ -8637,6 +8667,7 @@ impl ModelState {
             && others_same(&self.pattern_left_out, &before.pattern_left_out, feature)
             && others_same(&self.moved, &before.moved, feature)
             && others_same(&self.pattern_body_layouts, &before.pattern_body_layouts, feature)
+            && others_same(&self.rib_bounds, &before.rib_bounds, feature)
             && others_same(&self.member_ends, &before.member_ends, feature)
             && others_same(&self.named_faces, &before.named_faces, feature)
             && others_same(&self.feature_bodies, &before.feature_bodies, feature)
@@ -8713,6 +8744,7 @@ impl ModelState {
             pattern_left_out: self.pattern_left_out.get(&feature).cloned(),
             moved: self.moved.get(&feature).cloned(),
             pattern_body_layout: self.pattern_body_layouts.get(&feature).cloned(),
+            rib_bounds: self.rib_bounds.get(&feature).cloned(),
             member_ends: self.member_ends.get(&feature).cloned(),
             named_faces: self.named_faces.get(&feature).cloned(),
             added_threads: Arc::from(added_threads.to_vec()),
@@ -8888,6 +8920,10 @@ impl ModelState {
         next.pattern_body_layouts.remove(&feature);
         if let Some(layout) = &change.pattern_body_layout {
             next.pattern_body_layouts.insert(feature, layout.clone());
+        }
+        next.rib_bounds.remove(&feature);
+        if let Some(bounds) = &change.rib_bounds {
+            next.rib_bounds.insert(feature, bounds.clone());
         }
         next.member_ends.remove(&feature);
         if let Some(e) = &change.member_ends {
@@ -26508,10 +26544,14 @@ fn pattern_seed_center(
                 }
                 bounds = bounds.union(&seed);
                 continue;
+            } else if let Some(bounds) = st.limited_rib_bounds(src)? {
+                for wall in bounds.iter() {
+                    seed = seed.union(wall);
+                }
             } else if matches!(src.kind, FeatureKind::Rib { .. }) {
                 // A rib is built against the bodies its sketch's frame shows, as its copies are.
                 let shown = targets_as_shown(st, src, &["*".to_string()])?;
-                for tool in more::rib_tools(vals, &shown, src, None)? {
+                for tool in more::rib_tools(doc, vals, &shown, src, None)? {
                     seed = seed.union(&tool.body.exact_bounds()?);
                 }
             } else {
@@ -29491,10 +29531,13 @@ fn pattern_tool_positions(
             .filter(|body| body.feature == src.id)
             .map(|body| Ok((Some(pattern_members::body_key(&body.name, &[])), pattern_markers::tool_positions(doc, st, src, &body.body)?)))
             .collect(),
-        FeatureKind::Rib { .. } => {
-            let tools = more::rib_tools(vals, st, src, None)?;
-            tools.iter().map(|tool| Ok((None, pattern_markers::tool_positions(doc, st, src, &tool.body)?))).collect()
-        }
+        FeatureKind::Rib { .. } => match st.limited_rib_bounds(src)? {
+            Some(bounds) => Ok(bounds.iter().map(|b| (None, [b.center(); 2])).collect()),
+            None => {
+                let tools = more::rib_tools(doc, vals, st, src, None)?;
+                tools.iter().map(|tool| Ok((None, pattern_markers::tool_positions(doc, st, src, &tool.body)?))).collect()
+            }
+        },
         _ => {
             let moved = pattern_source_at_faces(doc, vals, st, st, src)?;
             let tools = feature_tools_with_constructor(
@@ -30732,14 +30775,17 @@ fn replay_planned(
                 }
             }
             cut_slots = slot_stride.unwrap_or(1);
-        } else if let FeatureKind::Rib { .. } = &src.kind {
+        } else if let FeatureKind::Rib { limit_bodies, .. } = &src.kind {
             // A rib is built again at each copy of its sketch, against the bodies there (#4593):
-            // its walls run until they meet the body, which may not lie the same way there. It
-            // meets every body where its sketch's frame shows it (#17655).
+            // its walls run until they meet the body, which may not lie the same way there.
+            // An explicit limit is an input to the original join. The join can consume it or
+            // leave its name on a solid that now also includes a nearer, unselected stop.
+            let st = if limit_bodies.is_empty() { st } else { inputs.before(sources, src)? };
+            let _seed_frames = (!limit_bodies.is_empty()).then(|| ToolFrames::install(doc, src, st));
             let shown = targets_as_shown(st, src, &["*".to_string()])?;
             for placement in placements {
                 let m = transform(placement)?;
-                for t in more::rib_tools(vals, &shown, src, Some(&m))? {
+                for t in more::rib_tools(doc, vals, &shown, src, Some(&m))? {
                     // Each copy's faces are named as the rib's, with the instance.
                     copies.push(Traced { lineage: t.lineage.map(|l| l.copied(src.id, placement.instance)), body: t.body, recipe: None });
                 }
