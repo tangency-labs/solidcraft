@@ -122,6 +122,7 @@ pub use thread_forms::series_sizes;
 pub use thread_forms::tapped_thread;
 pub use thread_forms::thread_series;
 mod walk;
+pub use profile_refs::MAX_SIDED_PROFILES;
 pub use profile_refs::WHOLE_PROFILE_TOO_MANY_CURVES;
 pub use profile_refs::crossing_loop_notes;
 pub use profile_refs::profile_fallback_notes;
