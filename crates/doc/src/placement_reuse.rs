@@ -1486,6 +1486,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         made_component,
         link_faces,
         link_threads,
+        require_sheet_faces,
         profile_frame,
         kind,
     } = a;
@@ -1516,6 +1517,7 @@ fn same_feature(a: &Feature, b: &Feature) -> bool {
         && *made_component == b.made_component
         && *link_faces == b.link_faces
         && *link_threads == b.link_threads
+        && *require_sheet_faces == b.require_sheet_faces
         && match (kind, &b.kind) {
             (FeatureKind::MeshImport { file: a, meshes }, FeatureKind::MeshImport { file: b, meshes: other }) => {
                 a == b
