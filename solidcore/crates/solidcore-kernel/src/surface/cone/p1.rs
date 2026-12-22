@@ -1270,6 +1270,9 @@ impl Cone {
     /// The radius at the height `height` (`GetRadius`).
     #[must_use]
     pub fn radius(&self, height: f64) -> f64 {
+        if self.semi_angle_deg == 0.0 {
+            return self.base_radius + self.semi_angle_deg * height;
+        }
         self.base_radius + det::tan(deg2rad(self.semi_angle_deg)) * height
     }
 
@@ -1925,6 +1928,38 @@ impl Cone {
         Ok(d)
     }
 
+    /// Zero-allocation upper-triangular evaluation (`D[i][j]` for `i + j <= order`,
+    /// `order <= 3`, `flags.only_upper_half == true`), bit-for-bit identical to
+    /// [`Cone::evaluate_rows`].
+    pub(crate) fn evaluate_upper_into(
+        &self,
+        k: &Kernel,
+        uv: Point2,
+        order: usize,
+        flags: EvaluateFlags,
+        out: &mut [[Vec3; 4]; 4],
+    ) -> Result<()> {
+        if order > 0 {
+            match self.rev.base.evaluate_upper_into(uv, order, flags, out) {
+                Ok(()) => {}
+                Err(e) if e.is_unported_or_cancelled() => return Err(e),
+                Err(e) => {
+                    return Err(Failure::new(OP_EVAL, SurfaceFailure::NurbEvaluationFailed)
+                        .caused_by(e)
+                        .into_error())
+                }
+            }
+        } else {
+            *out = [[Vec3::ZERO; 4]; 4];
+        }
+        if let Some(step_uv) = ignored(self.convert_uv_from_nurbs_to_step(k, uv))? {
+            if let Some(p) = ignored(self.evaluate_step_point(step_uv))? {
+                out[0][0] = p;
+            }
+        }
+        Ok(())
+    }
+
     /// The point at the NURB parameters `uv` (`EvaluatePoint`): the STEP point of the
     /// converted parameters.
     ///
@@ -2000,8 +2035,11 @@ impl Cone {
         // evaluate expensive radius and trigonometric functions
         let v = uv.y;
         let r = self.radius(v);
-        let rv =
-            (self.radius(linear_ivl.max()) - self.radius(linear_ivl.min())) / linear_ivl.length();
+        let rv = if hv >= 1 {
+            (self.radius(linear_ivl.max()) - self.radius(linear_ivl.min())) / linear_ivl.length()
+        } else {
+            0.0
+        };
         let cos_u = det::cos(uv.x * PI / 180.0);
         let sin_u = det::sin(uv.x * PI / 180.0);
 
@@ -2058,7 +2096,9 @@ impl Cone {
         }
 
         // The formulas above are per radian; STEP U is in degrees.
-        scale_step_angular_derivatives(d, hu, hv, true, false)?;
+        if hu >= 1 {
+            scale_step_angular_derivatives(d, hu, hv, true, false)?;
+        }
         Ok(())
     }
 
@@ -2067,11 +2107,20 @@ impl Cone {
     /// # Errors
     ///
     /// None in practice (those of [`Self::evaluate_step`]).
-    pub fn evaluate_step_point(&self, uv: Point2) -> Result<Point3> {
-        self.evaluate_step(uv, 0, 0)?
-            .first()
-            .copied()
-            .ok_or(SolidError::invalid_input(OP_EVAL_STEP, "empty evaluation"))
+    pub fn evaluate_step_point(&self, mut uv: Point2) -> Result<Point3> {
+        if !self.rev.is_out_of_bounds_enabled() && !self.rev.anal_uv_domain.contains_point(uv, 0.0)
+        {
+            uv = self.rev.anal_uv_domain.clamp_point(uv);
+        }
+        let r_o = self.rev.position.origin();
+        let r_x = self.rev.position.x_axis();
+        let r_y = self.rev.position.y_axis();
+        let s_z = self.rev.position.z_axis();
+        let v = uv.y;
+        let r = self.radius(v);
+        let cos_u = det::cos(uv.x * PI / 180.0);
+        let sin_u = det::sin(uv.x * PI / 180.0);
+        Ok(r_o + r * (cos_u * r_x + sin_u * r_y) + v * s_z)
     }
 
     // ---- points ---------------------------------------------------------------------
@@ -3545,5 +3594,171 @@ mod tests {
             let kept = cone(bot, top, h).semi_angle_deg();
             assert_eq!(kept.to_bits(), atan2.to_bits(), "{bot} to {top} over {h}");
         }
+    }
+
+    #[test]
+    fn evaluate_upper_into_and_step_point_match_evaluate_rows_bit_for_bit() {
+        use crate::geom::geom_utility::p1::directional_derivs;
+        use crate::geom::vector2d::Vec2;
+        use crate::nurbs::knots::Side;
+        use crate::surface::surface::p1::{
+            evaluate_1st_derivatives, evaluate_2nd_derivatives, evaluate_directional_derivs,
+        };
+        use crate::surface::surface::Surface;
+
+        let k = k();
+        let bits3 = |v: Vec3| [v.x.to_bits(), v.y.to_bits(), v.z.to_bits()];
+        for (bot, top) in [(2.0, 2.0), (2.0, 0.0), (0.5, 3.0)] {
+            for (a0, a1) in [(0.0, 360.0), (30.0, 210.0)] {
+                for swap in [false, true] {
+                    for inside_out in [false, true] {
+                        let mut c = Cone::new_bounded(
+                            Point3::new(12.5, -7.25, 3.0),
+                            Vec3::X,
+                            Vec3::Y,
+                            bot,
+                            top,
+                            a0,
+                            a1,
+                            4.0,
+                            swap,
+                            inside_out,
+                            true,
+                        );
+                        c.make_nurb(&k).unwrap();
+                        let s = Surface::from(c.clone());
+                        let dom = c.rev.base.natural_uv_domain();
+                        let samples = [
+                            Point2::new(dom.min().x, dom.min().y),
+                            Point2::new(dom.max().x, dom.max().y),
+                            dom.evaluate(0.25, 0.5),
+                            dom.evaluate(0.73, 0.19),
+                            // Also out-of-bounds clamping and near-seam points.
+                            Point2::new(dom.min().x - 0.1, dom.max().y + 0.2),
+                            Point2::new(dom.max().x - 1.0e-13, dom.evaluate(0.5, 0.5).y),
+                        ];
+                        for uv in samples {
+                            let step_pt = c.evaluate_step_point(uv).unwrap();
+                            let step_ref = c.evaluate_step(uv, 0, 0).unwrap()[0];
+                            assert_eq!(bits3(step_pt), bits3(step_ref));
+                            for order in 0..=3 {
+                                for nzt in [false, true] {
+                                    let flags = EvaluateFlags {
+                                        u_side: Side::Left,
+                                        v_side: Side::Left,
+                                        only_upper_half: true,
+                                        non_zero_tangents: nzt,
+                                    };
+                                    let rows = c.evaluate_rows(&k, uv, order, order, flags);
+                                    let mut out = [[Vec3::ZERO; 4]; 4];
+                                    let fast =
+                                        c.evaluate_upper_into(&k, uv, order, flags, &mut out);
+                                    assert_eq!(rows.is_ok(), fast.is_ok());
+                                    if let Ok(rows) = rows {
+                                        for i in 0..=order {
+                                            for j in 0..=(order - i) {
+                                                assert_eq!(bits3(out[i][j]), bits3(rows[i][j]));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            if let Ok((p, du, dv)) =
+                                evaluate_1st_derivatives(&k, &s, uv, Side::Left, Side::Left)
+                            {
+                                let rows = s
+                                    .evaluate(
+                                        &k,
+                                        uv,
+                                        1,
+                                        1,
+                                        EvaluateFlags {
+                                            u_side: Side::Left,
+                                            v_side: Side::Left,
+                                            only_upper_half: true,
+                                            non_zero_tangents: true,
+                                        },
+                                    )
+                                    .unwrap();
+                                assert_eq!(bits3(p), bits3(rows[0][0]));
+                                assert_eq!(bits3(du), bits3(rows[1][0]));
+                                assert_eq!(bits3(dv), bits3(rows[0][1]));
+                            }
+                            if let Ok(d2) =
+                                evaluate_2nd_derivatives(&k, &s, uv, Side::Left, Side::Left)
+                            {
+                                let rows = s
+                                    .evaluate(
+                                        &k,
+                                        uv,
+                                        2,
+                                        2,
+                                        EvaluateFlags {
+                                            u_side: Side::Left,
+                                            v_side: Side::Left,
+                                            only_upper_half: true,
+                                            non_zero_tangents: true,
+                                        },
+                                    )
+                                    .unwrap();
+                                assert_eq!(bits3(d2.point), bits3(rows[0][0]));
+                                assert_eq!(bits3(d2.du), bits3(rows[1][0]));
+                                assert_eq!(bits3(d2.dv), bits3(rows[0][1]));
+                                assert_eq!(bits3(d2.duv), bits3(rows[1][1]));
+                                assert_eq!(bits3(d2.duu), bits3(rows[2][0]));
+                                assert_eq!(bits3(d2.dvv), bits3(rows[0][2]));
+                            }
+                            let dir = Vec2::new(0.6, -0.8);
+                            for order in 0..=3 {
+                                let got = evaluate_directional_derivs(
+                                    &k,
+                                    &s,
+                                    uv,
+                                    dir,
+                                    order,
+                                    Side::Left,
+                                    Side::Left,
+                                )
+                                .unwrap();
+                                let rows = s
+                                    .evaluate(
+                                        &k,
+                                        uv,
+                                        order,
+                                        order,
+                                        EvaluateFlags {
+                                            u_side: Side::Left,
+                                            v_side: Side::Left,
+                                            only_upper_half: true,
+                                            non_zero_tangents: false,
+                                        },
+                                    )
+                                    .unwrap();
+                                let flat: Vec<Vec3> = rows.into_iter().flatten().collect();
+                                let expected =
+                                    directional_derivs(dir, order, order, &flat).unwrap();
+                                assert_eq!(got.len(), expected.len());
+                                for (a, b) in got.iter().zip(&expected) {
+                                    assert_eq!(bits3(*a), bits3(*b));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn radius_preserves_signed_zero_semi_angle() {
+        let k = Kernel::default();
+        let neg_zero =
+            Cone::new_unbounded(&k, Point3::ZERO, Vec3::X, Vec3::Y, -0.0, -0.0, false, false)
+                .unwrap();
+        assert_eq!(neg_zero.radius(1.0).to_bits(), (-0.0_f64).to_bits());
+        let pos_zero =
+            Cone::new_unbounded(&k, Point3::ZERO, Vec3::X, Vec3::Y, 0.0, 0.0, false, false)
+                .unwrap();
+        assert_eq!(pos_zero.radius(1.0).to_bits(), 0.0_f64.to_bits());
     }
 }
