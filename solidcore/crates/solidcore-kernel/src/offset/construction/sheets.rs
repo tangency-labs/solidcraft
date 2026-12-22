@@ -6679,16 +6679,24 @@ mod tests {
                 let started = std::time::Instant::now();
                 let short = certify_regular(&k, &surface, d, None).unwrap();
                 let full = certify_regular_in_full(&k, &surface, d, None, None).unwrap();
-                println!("2^-{halvings} d {d}: {short:?}, in full {full:?}, {:?}", started.elapsed());
+                println!(
+                    "2^-{halvings} d {d}: {short:?}, in full {full:?}, {:?}",
+                    started.elapsed()
+                );
                 match short {
                     Regularity::NotCertified if folds(&full) => only_in_full.push((halvings, d)),
                     Regularity::NotCertified => {}
-                    Regularity::Folds { .. } => assert!(folds(&full), "2^-{halvings} d {d}: {full:?}"),
+                    Regularity::Folds { .. } => {
+                        assert!(folds(&full), "2^-{halvings} d {d}: {full:?}")
+                    }
                     Regularity::Regular => assert_eq!(full, Regularity::Regular),
                 }
             }
         }
-        assert!(!only_in_full.is_empty(), "the short search named every fold");
+        assert!(
+            !only_in_full.is_empty(),
+            "the short search named every fold"
+        );
     }
 
     /// #3447 review (bherbruck): a patch one parameter step wide in v whose offset is regular
