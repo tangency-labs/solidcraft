@@ -931,6 +931,8 @@ fn find_limits_of_a_bolt_resting_on_a_block_stops_at_once_going_in() {
     let r = run(&mut s, "joint.find_limits", json!({"joint": "J", "index": 1}));
     assert_eq!(r["touching_at_start"].as_array().map(Vec::len), Some(1), "{r}");
     assert_eq!(r["gap_method"], "brep");
+    let scale = Vec3::new(40.0, 40.0, 10.0).len();
+    assert!((num(&r["gap_tolerance_mm"]) - scale * 1.25e-7).abs() < 1e-12, "{r}");
     let v = &r["values"][0];
     let (down, up) = if v["min_by"].is_object() { ("min", "max") } else { ("max", "min") };
     let at = num(&v[down]);

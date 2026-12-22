@@ -1309,7 +1309,15 @@ fn curved_pair_gap_uses_the_solid_boundaries_at_the_cutoff() {
     let measured = geometry.gaps(&s, f64::INFINITY, &mut 0, usize::MAX).unwrap();
     assert_eq!(measured.len(), 1);
     assert!((measured[0].mm - gap).abs() <= margin, "distance {}", measured[0].mm);
-    assert!((measured[0].at.0.dist(measured[0].at.1) - gap).abs() <= margin);
+    let m = &measured[0];
+    let (a, b) = match (m.a.1.as_str(), m.b.1.as_str()) {
+        ("A:1", "B:1") => m.at,
+        ("B:1", "A:1") => (m.at.1, m.at.0),
+        names => panic!("unexpected pair {names:?}"),
+    };
+    assert!((a.dist(b) - gap).abs() <= margin);
+    assert!((a.len() - 10.0).abs() <= 1e-8, "point on A: {a:?}");
+    assert!((b.dist(Vec3::new(15.0, 20.0, 0.0)) - 10.0).abs() <= 1e-8, "point on B: {b:?}");
     let below = geometry.gaps(&s, gap - margin, &mut 0, usize::MAX).unwrap();
     assert!(below.is_empty(), "the gap is outside the lower cutoff");
     let above = geometry.gaps(&s, gap + margin, &mut 0, usize::MAX).unwrap();
