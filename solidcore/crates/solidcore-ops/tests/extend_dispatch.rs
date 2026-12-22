@@ -630,9 +630,10 @@ fn far_is_the_distance(far: &[[f64; 3]], old: &[[f64; 3]], d: f64, label: &str) 
 }
 
 /// The issue's loft (#32916), its edge at y = 120 extended 10 and 20 in every continuation:
-/// every point of the new edge lies the distance from the old edge across the surface (Natural
-/// always; Tangent and Curvature where their geodesics across the continuation's seam settle,
-/// else the middle extension with the note: the stated limit). Measured
+/// every point of the new edge lies the distance from the old edge across the surface, with no
+/// note (Tangent, and Curvature at some distances, fell back to the middle extension until the
+/// geodesics that start on the continuation's seam read the surface they run into: #37096).
+/// Measured
 /// here independently, straight: the chord to the old edge is no longer than the path across
 /// the surface (`<= d`; where the nearest point of the old edge is within it, not an end: the far
 /// edge runs on past an end to meet the side, carried along its own tangent), and short of it by
@@ -654,18 +655,8 @@ fn a_lofted_sheet_is_extended_the_distance_all_along_its_edge() {
                 extend_sheet_measured(&sheet, &order, edge, d, how, Measure::AllAlong)
                     .unwrap_or_else(|e| panic!("{d} {how:?}: {e:?}"));
             assert_eq!(out.counts().unwrap()[0], 1, "{d} {how:?}");
-            match (how, note) {
-                (_, None) => far_is_the_distance(&far_of(&out), &old, d, &format!("{d} {how:?}")),
-                // the stated limit of #32916: geodesics across the continuation's seam with
-                // the surface that do not settle keep the middle extension, said
-                (Continuation::Tangent | Continuation::Curvature, Some(n)) => {
-                    assert!(
-                        matches!(n, ExtendNote::MiddleOnly { .. }),
-                        "{d} {how:?}: {n:?}"
-                    );
-                }
-                (_, note) => panic!("{d} {how:?}: {note:?}"),
-            }
+            assert_eq!(note, None, "{d} {how:?}");
+            far_is_the_distance(&far_of(&out), &old, d, &format!("{d} {how:?}"));
             // extend_sheet asks all along
             let plain = extend_sheet(&sheet, &order, edge, d, how).unwrap();
             assert_eq!(plain.to_record().unwrap().0, out.to_record().unwrap().0);
@@ -751,9 +742,8 @@ fn edge_where(body: &Body, at: impl Fn([f64; 3]) -> bool) -> usize {
 /// differentiable, and an interpolating cubic converges too slowly across a jump in the third
 /// derivative (on the issue's sheet still 1.1e-5 off at 1025 stations, against a tenth of the
 /// tolerance): the edge was extended at its middle only, with a note. Split at every knot it is
-/// built. Tangent and Curvature are built too; where their geodesics across the continuation's
-/// seam with the surface do not converge they keep the middle extension, said in the note (a
-/// stated limit of #32916, not this test's).
+/// built, and so are Tangent and Curvature, whose geodesics start on the continuation's seam with
+/// the surface (#37096).
 #[test]
 fn a_fit_point_loft_is_extended_the_distance_across_its_knot_lines() {
     let (sheet, order) = knotted_loft();
@@ -766,16 +756,8 @@ fn a_fit_point_loft_is_extended_the_distance_across_its_knot_lines() {
                 extend_sheet_measured(&sheet, &order, edge, d, how, Measure::AllAlong)
                     .unwrap_or_else(|e| panic!("{d} {how:?}: {e:?}"));
             assert_eq!(out.counts().unwrap()[0], 1, "{d} {how:?}");
-            match (how, note) {
-                (_, None) => far_is_the_distance(&far_of(&out), &old, d, &format!("{d} {how:?}")),
-                (Continuation::Tangent | Continuation::Curvature, Some(n)) => {
-                    assert!(
-                        matches!(n, ExtendNote::MiddleOnly { .. }),
-                        "{d} {how:?}: {n:?}"
-                    );
-                }
-                (_, note) => panic!("{d} {how:?}: {note:?}"),
-            }
+            assert_eq!(note, None, "{d} {how:?}");
+            far_is_the_distance(&far_of(&out), &old, d, &format!("{d} {how:?}"));
         }
     }
 }
