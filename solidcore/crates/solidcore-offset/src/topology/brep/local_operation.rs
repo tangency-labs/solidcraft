@@ -2072,8 +2072,41 @@ fn local_operation_on(
     // outside along a line (a notch's wall tangent to it) into a region of its own, made
     // material: its void flag is read from the faces again (`p5::set_alternating_void_flags`)
     p5::set_alternating_void_flags(b)?;
+    cover_remeasured_gaps(k, b)?;
     refuse_unsound(k, b, &mut input)?;
     Ok(Some(()))
+}
+
+/// (not upstream, tangency-labs/solidcraft#36673) Raises the tolerance of each vertex whose
+/// farthest edge end lies past half of it by no more than rounding
+/// ([`vertex_tol_covering_gap`](crate::geom::tol::vertex_tol_covering_gap)'s pad).
+///
+/// Where two edges of a moved face meet at a very blunt angle (large rounds that meet each
+/// other: about 1 degree), their ends lie further apart than the body's tolerance, and the
+/// merge gives the vertex exactly twice that gap. The final gate measures the gap again on the
+/// body the faces were moved into and passes it up to half the tolerance, so the last bit of
+/// the distance decided whether the body was refused. A gap past the pad is no rounding: it
+/// is left for the gate to report.
+///
+/// # Errors
+///
+/// Those of the topology queries and of the curves' evaluation.
+fn cover_remeasured_gaps(k: &Kernel, b: &mut Brep) -> Result<()> {
+    for v in bp1::vertices(b, None)? {
+        let (at, tolerance) = {
+            let vertex = b.vertex(v)?;
+            (vertex.point, vertex.tolerance)
+        };
+        let gap = p9::farthest_end_gap(k, b, v)?;
+        if gap <= tolerance / 2.0 {
+            continue;
+        }
+        if 2.0 * gap <= crate::geom::tol::vertex_tol_covering_gap(tolerance / 2.0, at) {
+            let cover = crate::geom::tol::vertex_tol_covering_gap(gap, at);
+            crate::topology::vertex::set_tolerance(b, v, cover, true, true)?;
+        }
+    }
+    Ok(())
 }
 
 /// (not upstream) The local operation's final gate: the body it built is refused when it
