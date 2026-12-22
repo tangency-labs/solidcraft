@@ -424,6 +424,12 @@ pub fn regions_apart(regions: &[Region2], gap: f64) -> bool {
             if ra.contains(b.inside) || rb.contains(a.inside) {
                 return false;
             }
+            // Count every segment pair against `APART_BUDGET` before box-skipping so a hostile
+            // input with many segments cannot bypass the budget with billions of box checks.
+            work = work.saturating_add(a.segs.len().saturating_mul(b.segs.len()));
+            if work > APART_BUDGET {
+                return false;
+            }
             for sa in &a.segs {
                 let ba = sa.bounds();
                 for sb in &b.segs {
@@ -431,10 +437,6 @@ pub fn regions_apart(regions: &[Region2], gap: f64) -> bool {
                     if let (ExactSeg::Analytic(s1, _), ExactSeg::Analytic(s2, _)) = (sa, sb) {
                         if boxes_apart(ba, bb, gap) {
                             continue;
-                        }
-                        work = work.saturating_add(1);
-                        if work > APART_BUDGET {
-                            return false;
                         }
                         let d = exact_line_arc_distance(*s1, *s2);
                         if !d.is_finite() || d <= gap {
@@ -462,7 +464,7 @@ pub fn regions_apart(regions: &[Region2], gap: f64) -> bool {
                         };
                         let na = pa.len().saturating_sub(1);
                         let nb = pb.len().saturating_sub(1);
-                        work = work.saturating_add(na.saturating_mul(nb));
+                        work = work.saturating_add(na.saturating_mul(nb).saturating_sub(1));
                         if work > APART_BUDGET {
                             return false;
                         }

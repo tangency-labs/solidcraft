@@ -109,10 +109,42 @@ fn extrude_with(plane: &Plane, regions: &[Region2], start: f64, end: f64, one_cu
             crate::smlib_sweeps::extrude(plane, &x.pieces, Some(x.region), x.from, x.distance, 1.0, None)
         });
     }
-    let plans = extrusion_plans(plane, regions, start, end, one_curve, Ok)?;
-    let results =
-        crate::par::map_on_threads(&plans, 16, |x| crate::smlib_sweeps::extrude(plane, &x.pieces, Some(x.region), x.from, x.distance, 1.0, None));
-    results.into_iter().map(|r| r.unwrap_or_else(|| Err(KernelError::Internal("extrude worker failed".into())))).collect()
+    let (lo, hi) = check_extrude_inputs(plane, regions, start, end)?;
+    // Keep planning errors keyed by region index so a later planning failure never masks an
+    // earlier region's construction failure.
+    let plans: Vec<Result<ExtrusionPlan<'_>>> = regions
+        .iter()
+        .map(|r| {
+            region_ok(r)?;
+            let pieces = oriented(r)?;
+            let swept = match one_curve {
+                None => crate::smlib_sweeps::region_pieces(&pieces, &pieces),
+                Some(f) => whole_side_pieces(&pieces, f),
+            };
+            Ok(ExtrusionPlan { pieces: swept, region: r, from: lo, distance: hi - lo })
+        })
+        .collect();
+    let results = crate::par::map_on_threads(&plans, 16, |plan| match plan {
+        Err(e) => Err(Box::new((e.clone(), None))),
+        Ok(x) => {
+            crate::failure::clear();
+            crate::smlib_sweeps::extrude(plane, &x.pieces, Some(x.region), x.from, x.distance, 1.0, None).map_err(|e| {
+                let code = crate::failure::code_for(&e);
+                Box::new((e, code))
+            })
+        }
+    });
+    results
+        .into_iter()
+        .map(|r| match r {
+            Some(Ok(body)) => Ok(body),
+            Some(Err(err)) => {
+                let (e, code) = *err;
+                Err(crate::failure::with_code(e, code))
+            }
+            None => Err(KernelError::Internal("extrude worker failed".into())),
+        })
+        .collect()
 }
 
 /// One region of an extrusion as the kernel sweeps it: its pieces (lines continuing one another

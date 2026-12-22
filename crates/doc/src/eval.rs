@@ -22018,10 +22018,26 @@ fn centered_extrude_many(
         named_extrude(plane, region, start, end, roles, curves.as_ref())
     };
     let results: Vec<Result<Vec<Traced>>> = if regions.len() >= 4 {
-        kernel::map_on_threads(regions, 16, build_one)
-            .into_iter()
-            .map(|r| r.unwrap_or_else(|| Err(DocError::Invalid("extrude worker failed".into()))))
-            .collect()
+        kernel::map_on_threads(regions, 16, |region| {
+            kernel::failure::clear();
+            build_one(region).map_err(|e| {
+                let code = match &e {
+                    DocError::Kernel(kerr) => kernel::failure::code_for(kerr),
+                    _ => None,
+                };
+                Box::new((e, code))
+            })
+        })
+        .into_iter()
+        .map(|r| match r {
+            Some(Ok(traced)) => Ok(traced),
+            Some(Err(err)) => match *err {
+                (DocError::Kernel(kerr), code) => Err(DocError::Kernel(kernel::failure::with_code(kerr, code))),
+                (e, _) => Err(e),
+            },
+            None => Err(DocError::Kernel(solidcraft_kernel::KernelError::Internal("extrude worker failed".into()))),
+        })
+        .collect()
     } else {
         regions.iter().map(build_one).collect()
     };
