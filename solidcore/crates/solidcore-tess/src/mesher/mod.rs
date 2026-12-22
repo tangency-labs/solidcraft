@@ -360,6 +360,7 @@ fn plan_with_stations(
             kind(face.parameters()),
             eval,
             &fb.loops,
+            &fb.lines,
             &rules,
             *size,
             fb.reach,
@@ -1219,6 +1220,7 @@ fn boundary(
     let mut out = Boundary {
         loops: Vec::with_capacity(face.loops.len()),
         segments: Vec::with_capacity(face.loops.len()),
+        lines: Vec::new(),
         reach,
     };
     // Each vertex's parameters, from the first edge use of the face to start there, then any
@@ -1403,6 +1405,14 @@ fn boundary(
                         }
                     }
                 }
+            }
+            // An edge whose pcurve is a straight line in the evaluator's (u, v): one span of
+            // degree 1 on two points, under a map that keeps lines straight.
+            let straight = !matches!(map, surface::Params::Meridian(_))
+                && matches!(&oe.pcurve, brep::Curve2::Spline { knots, points }
+                    if knots.len() == 4 && points.len() == 2);
+            if straight {
+                out.lines.push(ep.clone());
             }
             end = eq.last().copied();
             ep.pop();
@@ -1671,11 +1681,14 @@ fn retraced_sides(b: &brep::Brep, fi: usize, edges: &[brep::OrientedEdge]) -> Ve
 /// A face's boundary loops, and for each loop node the edge segment that starts there: the
 /// edge, and the segment's place along it from its start vertex. `reach`: how near a pole a
 /// point of the face is taken as one (see [`poles::Face::pole`]): the tolerance of a vertex
-/// of it on a patch side collapsed to within that tolerance, else 0.
+/// of it on a patch side collapsed to within that tolerance, else 0. `lines`: the nodes of each
+/// edge use whose pcurve is a straight line in (u, v), in loop order, both ends included
+/// ([`ring_on_boundary`]).
 #[derive(Default)]
 struct Boundary {
     loops: Vec<seam::Loop>,
     segments: Vec<Vec<(u32, u32)>>,
+    lines: Vec<Vec<Vec3>>,
     reach: f64,
 }
 
@@ -2965,6 +2978,7 @@ fn plan_or_fill(
     kind: &str,
     s: &poles::Face,
     loops: &[seam::Loop],
+    lines: &[Vec<Vec3>],
     rules: &size::Rules,
     size: (f64, [f64; 2]),
     reach: f64,
@@ -2979,6 +2993,7 @@ fn plan_or_fill(
             kind,
             s,
             loops,
+            lines,
             rules,
             size,
             reach,
@@ -2999,6 +3014,7 @@ fn plan_or_fill(
                 kind,
                 s,
                 loops,
+                lines,
                 rules,
                 size,
                 reach,
@@ -3498,9 +3514,9 @@ fn ring_off_boundary(
     fixed: &[Vec3],
     ranges: &[std::ops::Range<usize>],
 ) -> Vec<SplitSide> {
-    let (Some(&c0), Some(&cm)) = (cap.copies.first(), cap.copies.last()) else {
+    if cap.copies.is_empty() {
         return Vec::new();
-    };
+    }
     let (Some(&a), Some(&b)) = (uvs.get(cap.before), uvs.get(cap.after)) else {
         return Vec::new();
     };
@@ -3557,6 +3573,15 @@ fn ring_off_boundary(
     if !cuts {
         return Vec::new();
     }
+    into_pole(cap, fixed)
+}
+
+/// The sides of `cap` from the nodes either side of its pole to the pole, each to be split at its
+/// middle on its edge, so the next plan's ring passes inside the face.
+fn into_pole(cap: &PoleCap, fixed: &[Vec3]) -> Vec<SplitSide> {
+    let (Some(&c0), Some(&cm)) = (cap.copies.first(), cap.copies.last()) else {
+        return Vec::new();
+    };
     let (Some(&first), Some(&last), Some(&before), Some(&after)) = (
         fixed.get(c0),
         fixed.get(cm),
@@ -3577,6 +3602,51 @@ fn ring_off_boundary(
             at: vec![0.5],
         },
     ]
+}
+
+/// Whether the ring of `cap` (straight in (u, v) from the node before the pole to the one after
+/// it) runs along the face's boundary by construction: the boundary from the node after the pole
+/// round to the one before it (the way that does not pass the pole) is one straight side of the
+/// polygon, that very line, and the ring has an inner node (`ring_has_inner`: without one the
+/// fan's one triangle is the whole face); or it is one edge whose pcurve is a straight line in
+/// (u, v), those two nodes its ends: its nodes, both ends included, are one of `lines`
+/// ([`Boundary::lines`]). The rest of the face then has no area. Its nodes are the edge's own
+/// points, so this asks no nearness: the edge's nodes may lie a rounding either side of the ring
+/// line (two pcurves meeting at a vertex), which [`ring_off_boundary`]'s sign test cannot read.
+fn ring_on_boundary(
+    cap: &PoleCap,
+    fixed: &[Vec3],
+    ranges: &[std::ops::Range<usize>],
+    lines: &[Vec<Vec3>],
+    ring_has_inner: impl FnOnce() -> bool,
+) -> bool {
+    let Some(r) = ranges.get(cap.lp) else {
+        return false;
+    };
+    let n = r.len();
+    if !(r.contains(&cap.after) && r.contains(&cap.before)) {
+        return false;
+    }
+    // The nodes from the one after the pole on to the one before it, in loop order.
+    let mut chain: Vec<Vec3> = Vec::new();
+    let mut k = cap.after;
+    for _ in 0..n {
+        let Some(&p) = fixed.get(k) else {
+            return false;
+        };
+        chain.push(p);
+        if k == cap.before {
+            break;
+        }
+        k = if k + 1 >= r.end { r.start } else { k + 1 };
+    }
+    if k != cap.before {
+        return false;
+    }
+    if chain.len() == 2 {
+        return ring_has_inner();
+    }
+    lines.contains(&chain)
 }
 
 /// The inner nodes of the ring of `cap`: the line in (u, v) from the boundary node before the
@@ -3882,7 +3952,8 @@ fn mesh_seeds(
 
 /// One face: boundary loops in 3D (shared edge nodes) to parameters and triangles.
 /// `size`: the face's target side length (mm) and the surface's mean speed along u and v.
-/// `reach`: how near a pole a point is taken as one ([`Boundary::reach`]). `lenient`: the last resort
+/// `reach`: how near a pole a point is taken as one ([`Boundary::reach`]). `lines`: the nodes of
+/// its edges straight in (u, v) ([`Boundary::lines`]). `lenient`: the last resort
 /// for a face no method could plan (see [`Lenient`]). `purpose`: on the mesh path every face goes
 /// to constrained Delaunay ([`cdt::mesh`]), however it suits a cheaper layout.
 #[allow(clippy::too_many_arguments)]
@@ -3891,6 +3962,7 @@ fn plan_face(
     kind: &str,
     s: &poles::Face,
     loops: &[seam::Loop],
+    lines: &[Vec<Vec3>],
     rules: &size::Rules,
     size: (f64, [f64; 2]),
     reach: f64,
@@ -4029,11 +4101,24 @@ fn plan_face(
                         ring_segments(turn, ring_angle),
                     );
                     let far = ring_too_far(cap, &fixed, reach);
-                    Ok(if far.is_empty() {
-                        ring_off_boundary(cap, &uvs, &fixed, &ranges)
-                    } else {
-                        far
-                    })
+                    if !far.is_empty() {
+                        return Ok(far);
+                    }
+                    let off = ring_off_boundary(cap, &uvs, &fixed, &ranges);
+                    // A ring on the boundary by construction, whatever the rounding of the
+                    // nodes there says: moved inward as one the boundary meets.
+                    Ok(
+                        if off.is_empty()
+                            && ring_on_boundary(cap, &fixed, &ranges, lines, || {
+                                cap_ring(s, cap, &uvs, &fixed, tol, ring_angle)
+                                    .is_ok_and(|ring| !ring.is_empty())
+                            })
+                        {
+                            into_pole(cap, &fixed)
+                        } else {
+                            off
+                        },
+                    )
                 })
                 .collect::<std::result::Result<Vec<Vec<SplitSide>>, String>>()
                 .map_err(|why| fail(&why))?
