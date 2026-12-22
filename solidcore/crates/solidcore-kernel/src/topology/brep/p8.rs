@@ -2415,34 +2415,43 @@ mod tests {
         }
     }
 
-    /// A blend's face is the net of its definition, `bound` away at most: an edge on a natural
-    /// side covers its trim against the definition, so its tolerance is at least that bound.
+    /// A natural side lies on the net its curve is read off, so keeping it raises no edge,
+    /// however far the net may be from the definition it is kept for. An edge raised to that
+    /// bound before its face is stitched pairs with whatever is that near: a screw's thin
+    /// core (`screw_sweep::a_section_with_an_edge_on_the_axis_builds_its_coil`, radius 5e-4,
+    /// walls built to 8e-4) came out open.
     #[test]
-    fn a_natural_side_on_a_blend_covers_the_nets_own_bound() {
-        for (bound, covers) in [(1e-9, false), (1e-4, true)] {
+    fn a_natural_side_on_a_definitions_net_leaves_its_edge_as_it_is() {
+        for bound in [1e-9, 1e-4] {
             let (k, mut blend) = crate::surface::extend::test_support::round_blend(1, true);
             blend.def.bound = bound;
             let surface = Surface::from(blend);
             let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
             let (made, b) = with_brep(|k, b, fenv| {
-                create_face_in_region_from_surface(k, b, None, Some(surface), &domain, fenv)
+                create_face_in_region_from_surface(k, b, None, Some(surface.clone()), &domain, fenv)
             });
             let face = made.unwrap().face;
             let edges = crate::topology::topology_traverser::face_edges(&b, face).unwrap();
             assert_eq!(edges.len(), 4);
             for e in edges {
                 let edge = b.edge(e).unwrap();
-                let trims = |&&eu: &&crate::topology::EdgeuseId| {
-                    b.edgeuse(eu).unwrap().uv_trim_curve.is_some()
-                };
-                assert_eq!(edge.edgeuses.iter().filter(trims).count(), 1, "{bound:e}");
-                // (a bound the body's tolerance holds already raises nothing)
-                assert_eq!(edge.tolerance > b.tolerance(), covers, "{bound:e}");
-                assert!(
-                    edge.tolerance >= bound,
-                    "{:e} under {bound:e}",
-                    edge.tolerance
-                );
+                assert_eq!(edge.tolerance, b.tolerance(), "{bound:e}");
+                let curve = edge.curve.as_ref().unwrap();
+                let mut trims = 0;
+                for &eu in &edge.edgeuses {
+                    let Some(trim) = b.edgeuse(eu).unwrap().uv_trim_curve.as_ref() else {
+                        continue;
+                    };
+                    trims += 1;
+                    for i in 0..=16 {
+                        let t = edge.interval.evaluate(f64::from(i) / 16.0);
+                        let uv = trim.evaluate_point(&k, t).unwrap();
+                        let on_net = surface.evaluate_point(&k, Point2::new(uv.x, uv.y)).unwrap();
+                        let off = on_net.distance(curve.evaluate_point(&k, t).unwrap());
+                        assert!(off <= 1e-12, "{bound:e}, edge {e:?} at {t}: {off:e}");
+                    }
+                }
+                assert_eq!(trims, 1, "{bound:e}");
             }
         }
     }
