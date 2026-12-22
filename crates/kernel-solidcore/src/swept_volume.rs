@@ -31,6 +31,30 @@ pub fn swept_volume(b: &Body, motion: &SolidMotion) -> Result<Body> {
     Body::from_record(record)
 }
 
+/// The swept volume of `b` carried along `path` without turning (`solidcore_ops`'
+/// `swept_volume_along_curve`: a ball's canal, a solid of revolution upright along a planar
+/// path), each span handed over as solidcore's exact curve. solidcore certifies the path first:
+/// one that bends tighter than the body or comes back within its size of itself is refused.
+///
+/// # Errors
+/// [`KernelError::Invalid`] for a body, a path or a span solidcore refuses by name (its reason
+/// kept); [`KernelError::Failed`] when the kernel cannot take the body or the build fails.
+pub fn swept_volume_along(b: &Body, path: &[crate::PathSeg]) -> Result<Body> {
+    b.require_brep("swept volume")?;
+    let form = b.ops_body().ok_or_else(|| KernelError::Failed("swept volume: the kernel could not take the body".into()))?;
+    let (ops, _) = &*form;
+    let curves = path.iter().map(crate::smlib_sweeps::path_curve).collect::<Result<Vec<_>>>()?;
+    let swept = solidcore_ops::swept_volume::swept_volume_along_curve(ops, &curves).map_err(|e| match e {
+        solidcore_ops::Error::Unsupported(why) => KernelError::Invalid(why.into()),
+        solidcore_ops::Error::Argument => {
+            KernelError::Invalid("swept volume along a path: an empty path, or one whose start gives no direction".into())
+        }
+        e => KernelError::Failed(format!("swept volume: {e}")),
+    })?;
+    let (record, _) = swept.to_record().map_err(|e| KernelError::Failed(format!("swept volume: {e}")))?;
+    Body::from_record(record)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
