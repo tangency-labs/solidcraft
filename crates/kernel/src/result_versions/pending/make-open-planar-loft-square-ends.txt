@@ -1,0 +1,1 @@
+make: surface loft with square end continuity (G1, G2 or G3) now builds on open planar curved sections instead of refusing them as non-planar (tangency-labs/solidcore#3738)

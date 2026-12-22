@@ -65,12 +65,13 @@ fn has_user_materials(s: &Session) -> std::result::Result<(), String> {
     if s.doc.user_materials.is_empty() { Err("the design defines no physical materials (material.create)".into()) } else { Ok(()) }
 }
 
-/// A new material name: 1–128 characters, not a built-in material's or another design
+/// A new material name: 1–128 bytes, no control characters, not a built-in material's or another design
 /// material's (`except`: the one being renamed).
 pub(super) fn new_name(s: &Session, cmd: &str, name: &str, except: Option<&str>) -> Result<String> {
     let name = name.trim();
-    if name.is_empty() || name.chars().count() > 128 {
-        return Err(bad(cmd, "`name` must have 1–128 characters"));
+    // What `library.export` and `library.apply` carry: no control characters, 128 bytes.
+    if name.is_empty() || name.len() > 128 || name.chars().any(char::is_control) {
+        return Err(bad(cmd, "`name` must have 1–128 bytes and no control characters"));
     }
     if MATERIALS.iter().any(|(n, ..)| n.eq_ignore_ascii_case(name)) {
         return Err(bad(cmd, format!("`{name}` is a built-in material (material.list)")));
