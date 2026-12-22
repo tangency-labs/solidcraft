@@ -1769,12 +1769,16 @@ fn edge_unit_dir_leaving(
     Ok(Some(d * (1.0 / len)))
 }
 
-/// Crossing of `curve` with `plane` nearest `anchor`, or `None` if they do not meet.
+/// Crossing of `curve` with the plane `(plane_origin, plane_unit_normal)` nearest `anchor`,
+/// or `None` if they do not meet.
+#[allow(clippy::too_many_arguments)]
 fn curve_plane_crossing(
     k: &Kernel,
     curve: &Curve,
     plane: &Surface,
     plane_domain: &crate::geom::extent2d::Extent2d,
+    plane_origin: Point3,
+    plane_unit_normal: Vec3,
     anchor: Point3,
     tol: f64,
 ) -> Result<Option<Point3>> {
@@ -1791,17 +1795,67 @@ fn curve_plane_crossing(
         tol,
     )?;
     let mut best: Option<(f64, Point3)> = None;
+    let consider = |best: &mut Option<(f64, Point3)>, p: Point3| {
+        let d = p.distance(anchor);
+        if d.is_finite() && best.is_none_or(|(b, _)| d < b) {
+            *best = Some((d, p));
+        }
+    };
     for sol in solutions.as_slice() {
         let mut ts = vec![sol.start.param(0)?];
         if sol.solution_type == SolutionType::RangeOfValues {
             ts.push(sol.end.param(0)?);
         }
         for t in ts {
-            let p = curve.evaluate_point(k, t)?;
-            let d = p.distance(anchor);
-            if d.is_finite() && best.is_none_or(|(b, _)| d < b) {
-                best = Some((d, p));
+            consider(&mut best, curve.evaluate_point(k, t)?);
+        }
+    }
+    // `global_curve_intersect` can drop a crossing that falls right on (or within floating-point
+    // roundoff of) a trimmed rail edge's endpoint—for example at the split vertex where the
+    // original rail meets its cliff-overflow extension on `end_plane`. Check the endpoints
+    // directly against the plane, and bisect any straddling sign change if no crossing was found.
+    let p0 = curve.evaluate_point(k, ivl.min())?;
+    let p1 = curve.evaluate_point(k, ivl.max())?;
+    let d0 = (p0 - plane_origin).dot(plane_unit_normal);
+    let d1 = (p1 - plane_origin).dot(plane_unit_normal);
+    for (p, sd) in [(p0, d0), (p1, d1)] {
+        if sd.is_finite() && sd.abs() <= tol {
+            consider(&mut best, p);
+        }
+    }
+    if best.is_none()
+        && d0.is_finite()
+        && d1.is_finite()
+        && ((d0 < 0.0 && d1 > 0.0) || (d0 > 0.0 && d1 < 0.0))
+    {
+        let (mut lo, mut hi) = (ivl.min(), ivl.max());
+        let mut f_lo = d0;
+        for _ in 0..64 {
+            let mid = 0.5 * (lo + hi);
+            if mid == lo || mid == hi {
+                break;
             }
+            let pm = curve.evaluate_point(k, mid)?;
+            let fm = (pm - plane_origin).dot(plane_unit_normal);
+            if !fm.is_finite() {
+                break;
+            }
+            if fm == 0.0 {
+                lo = mid;
+                hi = mid;
+                break;
+            }
+            if (f_lo < 0.0) == (fm < 0.0) {
+                lo = mid;
+                f_lo = fm;
+            } else {
+                hi = mid;
+            }
+        }
+        let pm = curve.evaluate_point(k, 0.5 * (lo + hi))?;
+        let fm = (pm - plane_origin).dot(plane_unit_normal);
+        if fm.is_finite() && fm.abs() <= tol {
+            consider(&mut best, pm);
         }
     }
     Ok(best.map(|(_, p)| p))
@@ -1818,6 +1872,8 @@ fn sheet_rail_reach_on_face(
     support_face: FaceId,
     end_plane: &Surface,
     end_domain: &crate::geom::extent2d::Extent2d,
+    end_origin: Point3,
+    end_unit_normal: Vec3,
     p_v: Point3,
     away: Vec3,
     tol: f64,
@@ -1846,7 +1902,16 @@ fn sheet_rail_reach_on_face(
                 }
             }
             let curve = edge_curve(k, sheet, e)?;
-            if let Some(hit) = curve_plane_crossing(k, &curve, end_plane, end_domain, p_v, tol)? {
+            if let Some(hit) = curve_plane_crossing(
+                k,
+                &curve,
+                end_plane,
+                end_domain,
+                end_origin,
+                end_unit_normal,
+                p_v,
+                tol,
+            )? {
                 let d = hit.distance(p_v);
                 if d.is_finite() && best_crossing.is_none_or(|(b, _)| d < b) {
                     best_crossing = Some((d, hit));
@@ -1958,7 +2023,10 @@ fn narrow_end_cap_section(
     let Some((end_origin, end_normal)) = plane_of(k, end_surf)? else {
         return Ok(None);
     };
-    let end_plane = Surface::from(Plane::from_normal(end_origin, end_normal));
+    let Ok(end_unit_normal) = end_normal.unitize() else {
+        return Ok(None);
+    };
+    let end_plane = Surface::from(Plane::from_normal(end_origin, end_unit_normal));
     let end_domain = end_plane.natural_uv_domain_with_nurb(k)?;
 
     // Both side edges of `end_face` at `v` must be sharp convex edges (same convexity as
@@ -2083,6 +2151,8 @@ fn narrow_end_cap_section(
             f_side,
             &end_plane,
             &end_domain,
+            end_origin,
+            end_unit_normal,
             p_v,
             away,
             tol,
@@ -2104,6 +2174,8 @@ fn narrow_end_cap_section(
             f_other,
             &end_plane,
             &end_domain,
+            end_origin,
+            end_unit_normal,
             p_v,
             away,
             tol,
@@ -5326,6 +5398,62 @@ mod tests {
                 (removed - 1500.0).abs() < 1e-4,
                 "square step: removed={removed} want=1500"
             );
+        }
+
+        // Mirrored short steep bevel (PR #34279 review): chamfering d = 8 on y = -10 vs y = +10
+        // of the symmetric extruded polygon must produce the identical closed-form volume 22958.5.
+        {
+            use crate::primitive::api_curves::create_line_segment;
+            use crate::primitive::primitive_creation::p1::PrimitiveCreation;
+            use crate::topology::brep::p3::new_brep;
+            let pts = [
+                [-63.0, -7.0],
+                [-61.0, -7.0],
+                [-60.0, -10.0],
+                [0.0, -10.0],
+                [0.0, 10.0],
+                [-60.0, 10.0],
+                [-61.0, 7.0],
+                [-63.0, 7.0],
+            ];
+            for (label, y_pick) in [("y=-10", -10.0_f64), ("y=+10", 10.0_f64)] {
+                let mut k = Kernel {
+                    fixes: crate::kernel::UpstreamFixes::all(),
+                    ..Kernel::default()
+                };
+                let curves: Vec<Curve> = (0..pts.len())
+                    .map(|i| {
+                        let [x0, y0] = pts[i];
+                        let [x1, y1] = pts[(i + 1) % pts.len()];
+                        Curve::from(
+                            create_line_segment(Point3::new(x0, y0, 0.0), Point3::new(x1, y1, 0.0))
+                                .unwrap(),
+                        )
+                    })
+                    .collect();
+                let mut body = new_brep(
+                    &mut k,
+                    crate::geom::tol::USE_DEFAULT,
+                    crate::geom::tol::USE_DEFAULT,
+                )
+                .unwrap();
+                PrimitiveCreation::new(body.infinite_region(), 0, true)
+                    .create_linear_sweep(&mut k, &mut body, curves, Point3::Z, 20.0, true)
+                    .unwrap();
+                body.refresh_cached_topology();
+                let e = find_edge(&k, &body, Point3::new(-30.0, y_pick, 0.0));
+                {
+                    let mut s = FilletSession::new(&mut k, &mut body).unwrap();
+                    s.prepare_constant_radius_edges(&mut k, &[e], 8.0, 0, 1, 1.0)
+                        .unwrap();
+                    s.do_fillet(&mut k).unwrap();
+                }
+                let vol = measure_volume(&k, &mut body);
+                assert!(
+                    (vol - 22958.5).abs() < 1e-4,
+                    "{label}: vol={vol:.6} != 22958.5"
+                );
+            }
         }
     }
 }
