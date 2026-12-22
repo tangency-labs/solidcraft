@@ -17836,7 +17836,11 @@ fn resolve_edges(
             .collect()
     };
     // An edge whose distance cannot be measured is not near.
-    let dist = |p, e| kernel::edge_distance(b, e, p).ok().flatten().unwrap_or(f64::INFINITY);
+    let dist = |p, e| {
+        #[cfg(test)]
+        cost_tests::count(|c| c.pick_edge_measures += 1);
+        kernel::edge_distance(b, e, p).ok().flatten().unwrap_or(f64::INFINITY)
+    };
     let (mut out, mut moved, mut lost) = (Vec::new(), 0usize, 0usize);
     for (k, &p) in pts.iter().enumerate() {
         if candidates(p, tight).into_iter().any(|e| dist(p, e) <= tight) {
