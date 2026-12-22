@@ -7664,7 +7664,8 @@ fn sequential_application_routes_refresh_after_file_new_and_same_document_model_
         assert_eq!(app.session.doc.name, "Same name");
         assert_eq!(app.panel_runtime().unwrap().environment().document.as_ref().unwrap().0, app.session.document_id);
         assert_eq!(probe.state(&a).unwrap().draft, "same instance, outgoing owner");
-        assert_eq!(probe.state(&a).unwrap().cancels, 0);
+        // No tab holds the replaced design, so its panel content is let go, once.
+        assert_eq!(probe.state(&a).unwrap().cancels, 1);
         let success = context_control(
             &mut app,
             method,
