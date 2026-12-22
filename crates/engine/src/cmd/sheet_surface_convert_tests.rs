@@ -1569,7 +1569,7 @@ fn a_mitred_corner_saved_by_0_69_1_rebuilds_with_its_34_mm_setback() {
 fn a_conversion_saved_before_keeps_its_bend_ends() {
     for (normals, angle, cut) in [(CASE_A, 26.801, 14.924436), (CASE_B, 30.317, 34.236838)] {
         let alone = bend_length(&mut converted_corner(normals, false), angle);
-        let mut s = converted_corner(normals, true);
+        let s = converted_corner(normals, true);
         let (mut old, saved) = reopened_as_saved_before(&s);
         let was = bend_length(&mut old, angle);
         assert!((alone - was - cut).abs() < 1e-3, "{angle}°: {was} against {alone}");
