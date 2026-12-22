@@ -195,7 +195,7 @@ pub enum Target {
     /// The cage of the T-spline Surface being edited: Split in Four, Finish, Cancel (#446).
     TsplineCage,
     /// A component's Bodies, Sketches or Construction folder, under the design (`scope` `c0`)
-    /// or a placement (`o:<path>`).
+    /// or a placement (`o:<path>`), or the design's Canvases folder (`c0`).
     Folder {
         component: u64,
         folder: String,
@@ -263,7 +263,7 @@ pub(crate) fn cmd(app: &SolveApp, id: &str, label: &str) -> Item {
     let info = solidcraft_engine::find_command(id).map(|c| c.info(&app.session));
     let shortcut = match id {
         "edit.undo" | "edit.redo" => crate::keymap::keys(app, id).iter().map(|key| crate::ui_kit::chord_label(key)).collect::<Vec<_>>().join(", "),
-        _ => crate::keymap::display_for(app, id).unwrap_or_default(),
+        _ => key_of(app, id),
     };
     Item {
         id: id.into(),
@@ -282,6 +282,13 @@ pub(crate) fn cmd(app: &SolveApp, id: &str, label: &str) -> Item {
         tip: None,
         ..Default::default()
     }
+}
+
+/// The key a row standing for `command` shows: the one that runs it where the view is now, from
+/// the shared lookup ([`crate::keymap::display_for`]); none when it has no key (#35620). A row never
+/// names a key of its own: the user may have given that key to another command.
+pub(crate) fn key_of(app: &SolveApp, command: &str) -> String {
+    crate::keymap::display_for(app, command).unwrap_or_default()
 }
 
 /// Apply the engine's check for the argument represented by this row.
@@ -702,12 +709,22 @@ fn isolates_nothing(app: &SolveApp, item: &Item) -> bool {
             .map(|names| names.iter().filter_map(Value::as_str).map(str::to_owned).collect())
             .unwrap_or_default(),
         "ui.isolateOccurrence" => {
-            let path: Vec<u64> = params
-                .and_then(|p| p.get("path"))
-                .and_then(Value::as_array)
-                .map(|ids| ids.iter().filter_map(Value::as_u64).collect())
-                .unwrap_or_default();
-            app.session.occurrence_bodies(&path, true).unwrap_or_default()
+            if let Some(paths) = params.and_then(|p| p.get("paths")).and_then(Value::as_array) {
+                let mut bodies = Vec::new();
+                for entry in paths {
+                    let Some(ids) = entry.as_array() else { continue };
+                    let path: Vec<u64> = ids.iter().filter_map(Value::as_u64).collect();
+                    bodies.extend(app.session.occurrence_bodies(&path, true).unwrap_or_default());
+                }
+                bodies
+            } else {
+                let path: Vec<u64> = params
+                    .and_then(|p| p.get("path"))
+                    .and_then(Value::as_array)
+                    .map(|ids| ids.iter().filter_map(Value::as_u64).collect())
+                    .unwrap_or_default();
+                app.session.occurrence_bodies(&path, true).unwrap_or_default()
+            }
         }
         _ => return false,
     };
@@ -1253,6 +1270,7 @@ fn feature_items(app: &SolveApp, id: u64) -> Vec<Item> {
     if let Some(f) = feature.filter(|_| !rule.many) {
         items.extend(crate::timeline::convert_blend_items(&f.kind, id));
         items.extend(crate::timeline::transfer_items(&f.kind, id));
+        items.extend(crate::timeline::kept_items(&app.session.doc, id));
     }
     // With the history in the browser its rows put features in timeline folders, as the
     // History's feature menu does (#7221).
@@ -1571,7 +1589,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
         v.push(cmd(app, "solid.shell", "Shell"));
         v.push(cmd(app, "solid.dome", "Dome"));
         if crate::joint_handles::selected_occurrence(app).is_some() {
-            v.push(cmd(app, "occurrence.move", "Move"));
+            v.push(cmd(app, "occurrence.move", "Move/Copy"));
         }
         // A fillet's or chamfer's face: its editor opens with the arrow and value box on the edge
         // of the face right-clicked, as a double-click there opens it (#4986), not on the
@@ -1604,7 +1622,7 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
             v.push(act("ui.sectionView", "Section View", "section").with(json!({ "face": face })));
         }
         v.push(Item::sep());
-        v.push(act("ui.appearance", "Appearance", "appearance").key("A"));
+        v.push(act("ui.appearance", "Appearance", "appearance").key(&key_of(app, "appearance.assign")));
         // The bodies of everything selected, as Show/Hide and Opacity take them.
         let touched = touched_bodies(app);
         v.push(act("ui.properties", "Properties", "measure").with(json!({ "bodies": touched })));
@@ -1825,11 +1843,11 @@ fn body_items(app: &SolveApp, bodies: &[String], browser: bool) -> Vec<Item> {
     let items = json!(bodies.iter().map(|b| json!({"type": "body", "name": b})).collect::<Vec<_>>());
     let several = rename_selected(app, bodies);
     let mut v = vec![
-        act("ui.moveBodies", "Move/Copy", "move").key("M").with(json!({ "bodies": names })).on(!locked),
+        act("ui.moveBodies", "Move/Copy", "move").key(&key_of(app, "solid.move")).with(json!({ "bodies": names })).on(!locked),
         cmd(app, "component.from_bodies", "Create Components from Bodies").with(json!({ "bodies": names })),
         Item::sep(),
         act("ui.material", "Physical Material", "material").with(json!({ "bodies": names })),
-        act("ui.appearance", "Appearance", "appearance").key("A").with(json!({ "bodies": names })),
+        act("ui.appearance", "Appearance", "appearance").key(&key_of(app, "appearance.assign")).with(json!({ "bodies": names })),
         act("ui.properties", "Properties", "measure").with(json!({ "bodies": names })),
         Item::sep(),
         act("ui.saveMesh", "Save As Mesh", "export").with(json!({ "bodies": names })),
@@ -1968,7 +1986,7 @@ fn sketch_items(app: &SolveApp, id: u64, in_viewport: bool) -> Vec<Item> {
             .with(json!({ "items": targets.iter().map(|id| json!({"type": "feature", "id": id})).collect::<Vec<_>>() }))
     };
     let mut items = vec![
-        act("ui.extrudeSketch", "Extrude", "extrude").key("E").with(json!({ "sketch": id })).on(has_profiles && !editing),
+        act("ui.extrudeSketch", "Extrude", "extrude").key(&key_of(app, "solid.extrude")).with(json!({ "sketch": id })).on(has_profiles && !editing),
         act("ui.revolveSketch", "Revolve", "revolve").with(json!({ "sketch": id })).on(has_profiles && !editing),
         Item::sep(),
         rule.one(act("ui.editSketch", "Edit Sketch", "sketch").with(json!({ "sketch": id })).on(!editing)),
@@ -2395,7 +2413,8 @@ fn turn_up_axis(occurrence: u64, enabled: bool) -> Item {
 fn bodies_hidden(app: &SolveApp) -> bool {
     let s = &app.session;
     let world = s.world_state().unwrap_or_default();
-    let groups: Vec<String> = s.doc.browser_groups.iter().filter(|g| g.folder == "bodies").map(|g| format!("/g{}", g.id)).collect();
+    let groups: Vec<String> =
+        s.doc.browser_groups.iter().filter(|g| g.folder == "bodies" || g.folder == "components").map(|g| format!("/g{}", g.id)).collect();
     s.visibility.hidden_bodies.iter().any(|b| world.body(b).is_some())
         || !s.visibility.hidden_occurrences.is_empty()
         || s.visibility.hidden_folders.iter().any(|k| k.ends_with("/bodies") || groups.iter().any(|g| k.ends_with(g.as_str())))
@@ -2472,7 +2491,7 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
         let grounded = occ.is_some_and(|o| o.grounded);
         let oid = occ.map(|o| o.id).unwrap_or(0);
         let movable = !grounded && occ.is_some() && app.session.held_by_rigid_group(oid).is_none();
-        v.push(act("ui.moveOccurrence", "Move/Copy", "move").key("M").with(json!({ "occurrence": oid })).on(movable));
+        v.push(act("ui.moveOccurrence", "Move/Copy", "move").key(&key_of(app, "solid.move")).with(json!({ "occurrence": oid })).on(movable));
         let moved = app.session.moved_uncaptured();
         let joints = &app.session.doc.assembly.joints;
         let mut placement = vec![
@@ -2535,7 +2554,7 @@ fn component_items(app: &SolveApp, id: u64, occurrence: Option<u64>) -> Vec<Item
     own.push(Item::sep());
     own.push(
         act("ui.appearance", "Appearance", "appearance")
-            .key("A")
+            .key(&key_of(app, "appearance.assign"))
             .with(if id == 0 { json!({ "bodies": names }) } else { json!({"component": id}) })
             .on(id != 0 || !bodies.is_empty()),
     );
@@ -2927,7 +2946,7 @@ fn sketch_entity_items(app: &SolveApp) -> Vec<Item> {
         v.push(act("ui.editHelix", "ui.edit_helix", "helix").with(json!({ "link": link })));
     }
     v.push(cmd(app, "sketch.move", "Move/Copy"));
-    v.push(cmd(app, "sketch.transform", "Transform").key("G"));
+    v.push(cmd(app, "sketch.transform", "Transform"));
     // Points switch too (#18448): a construction point is reference geometry a Hole leaves out.
     // The origin is the sketch's own and is not offered.
     let construction_points: Vec<&str> =
@@ -4070,8 +4089,9 @@ pub fn check_target(app: &SolveApp, target: &Target) -> Result<(), String> {
                 folder == "annotations" && (doc.annotations.planes.iter().any(|p| p.component == *id) || (*id == 0 && !doc.notes.is_empty()));
             // the design's weld folders are there while it has a weld (W41)
             let welds = ["welds", "weld_symbols"].contains(&folder.as_str()) && *id == 0 && !doc.welds.is_empty();
+            let canvases = folder == "canvases" && *id == 0 && !doc.canvases.is_empty();
             component(*id)
-                && (["bodies", "sketches", "construction"].contains(&folder.as_str()) || annotations || welds)
+                && (["bodies", "sketches", "construction"].contains(&folder.as_str()) || annotations || welds || canvases)
                 && crate::browser::scope_shows(app, scope, *id)
         }
         Target::Joint { id } => doc.assembly.joints.iter().any(|j| j.id == *id),
@@ -4497,6 +4517,7 @@ mod tests {
             "ui.groupContentsVisible",
             "ui.bodiesFolderVisible",
             "ui.sketchesFolderVisible",
+            "ui.canvasesFolderVisible",
             "ui.originAll",
             "ui.originPart",
             "ui.lookAt",

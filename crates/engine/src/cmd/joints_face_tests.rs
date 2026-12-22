@@ -1982,3 +1982,61 @@ fn a_circle_picked_on_the_rim_with_z_is_the_holes_centre_and_follows_it() {
         assert!(near(place(&s, "Pin", Vec3::new(100.0, 20.0, 0.0)), Vec3::new(hx, 20.0, 10.0)), "HX {hx}: the pin sits on the hole");
     }
 }
+
+/// A plate grounded in the design and a block mated to the plate's top face.
+fn mated_plate_and_block() -> Session {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Plate"}));
+    run(&mut s, "solid.box", json!({"length": 100, "width": 100, "height": 10, "corner": [0, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 20, "corner": [30, 40, 50]}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let plate = occ(&s, "Plate");
+    run(&mut s, "occurrence.ground", json!({"occurrence": plate, "grounded": true}));
+    let mate = json!({"type": "mate", "a": {"occurrence": "Plate", "face": [5, 5, 10]}, "b": {"occurrence": "Block", "face": [31, 41, 50]}});
+    run(&mut s, "assembly.constraint.create", mate);
+    s
+}
+
+/// Deleting the feature that made a face a mate holds leaves the mate in the design, unable to
+/// solve. `timeline.delete` and `selection.delete` (also as a dry run) name it, as they name the
+/// features left failing; a delete that breaks no mate says nothing about mates.
+#[test]
+fn deleting_the_feature_behind_a_mates_face_names_the_mate_left_failing() {
+    let mut s = mated_plate_and_block();
+    let plate_box = s.doc.find_feature("Box1").unwrap().id;
+    let block_box = s.doc.find_feature("Box2").unwrap().id;
+    let name = |r: &Value, key: &str| r[key].as_array().map(|a| a.iter().map(|j| j["name"].as_str().unwrap().to_string()).collect::<Vec<_>>());
+
+    let dry = run(&mut s, "selection.delete", json!({"items": [{"type": "feature", "id": plate_box}], "dry_run": true}));
+    assert_eq!(dry["would_fail_joints"], json!(["Mate1"]), "{dry}");
+    let done = run(&mut s, "selection.delete", json!({"items": [{"type": "feature", "id": plate_box}]}));
+    assert_eq!(done["would_fail_joints"], json!(["Mate1"]), "{done}");
+    run(&mut s, "edit.undo", json!({}));
+
+    let r = run(&mut s, "timeline.delete", json!({"feature": plate_box}));
+    assert_eq!(name(&r, "failing_joints"), Some(vec!["Mate1".to_string()]), "{r}");
+    assert!(r["failing_joints"][0]["why"].as_str().is_some_and(|w| w.contains("no longer exists")), "{r}");
+    // The reply says what `joint.solve` says, and the mate is still there.
+    let solved = run(&mut s, "joint.solve", json!({"quiet": true}));
+    assert_eq!(solved["errors"][0]["name"], "Mate1", "{solved}");
+    assert_eq!(s.doc.assembly.joints.len(), 1);
+    // A mate that already failed is not named again by the next delete.
+    let again = run(&mut s, "timeline.delete", json!({"feature": block_box}));
+    assert!(again.get("failing_joints").is_none(), "{again}");
+}
+
+/// A delete that leaves every mate working names none.
+#[test]
+fn a_delete_that_breaks_no_mate_names_none() {
+    let mut s = mated_plate_and_block();
+    run(&mut s, "component.activate", json!({"component": "Block"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [200, 200, 200], "operation": "new", "body_name": "Spare"}));
+    let spare = s.doc.find_feature("Box3").unwrap().id;
+    let r = run(&mut s, "timeline.delete", json!({"feature": spare}));
+    assert!(r.get("failing_joints").is_none(), "{r}");
+    run(&mut s, "edit.undo", json!({}));
+    let r = run(&mut s, "selection.delete", json!({"items": [{"type": "feature", "id": spare}]}));
+    assert!(r.get("would_fail_joints").is_none(), "{r}");
+}
