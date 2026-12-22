@@ -3325,8 +3325,8 @@ mod tests {
         }
     }
 
-    /// A stop that comes while a point is solved ends the call with the stop: it is never one
-    /// point's error beside measured points, at whichever of the call's polls it comes.
+    /// Each point is measured against its own face alone, all in one call; a stop is the call's
+    /// error, never one pair's.
     #[test]
     fn closest_on_faces_measures_each_point_against_its_own_face() {
         use crate::kernel::CancelToken;
@@ -3368,6 +3368,8 @@ mod tests {
         }
     }
 
+    /// A stop that comes while a point is solved ends the call with the stop: it is never one
+    /// point's error beside measured points, at whichever of the call's polls it comes.
     #[test]
     fn closest_to_points_stopped_at_a_point_is_the_calls_error() {
         use crate::kernel::CancelToken;
