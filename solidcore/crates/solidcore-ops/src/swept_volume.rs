@@ -1178,14 +1178,15 @@ pub fn swept_volume_moved(body: &Body, moves: &Moves) -> Result<Body> {
     let Some((plane, polygon, [low, high])) = kernel::planar::prism_of(&faces, &moves) else {
         return Err(unsupported_moved());
     };
-    let first = polygon.first().copied().ok_or(Error::Exception)?;
-    // measured at a corner of the section, not the plane's origin (the face's surface origin,
-    // which may lie far from the body and loosen it)
-    let tolerance = kernel::moves::tolerance(
-        &moves,
-        plane.lift(first),
-        kernel::planar::reach(&polygon, first),
-    );
+    // measured at the section's corners, not the plane's origin (the face's surface origin,
+    // which may lie far from the body and loosen it); the corner that reaches or moves furthest,
+    // so the same body gives the same tolerance whichever corner its section starts at
+    let tolerance = polygon
+        .iter()
+        .map(|&c| {
+            kernel::moves::tolerance(&moves, plane.lift(c), kernel::planar::reach(&polygon, c))
+        })
+        .fold(0.0, f64::max);
     let (loops, _error) =
         kernel::planar::region_loops(&moves, plane, &polygon, tolerance).map_err(refused)?;
     let v2 = |p: [f64; 2]| solidcore_record::Vec2 { x: p[0], y: p[1] };
