@@ -7168,6 +7168,29 @@ fn editing_a_point_along_an_edge_takes_a_newly_picked_edge() {
     assert!(at(&h).is_some_and(|p| p.dist(Vec3::new(40.0, 15.0, 20.0)) < 1e-6), "the point moves to the new edge: {:?}", at(&h));
 }
 
+#[test]
+fn preselected_sketch_tangent_chain_keeps_the_run_up_to_a_fork() {
+    let mut app = app_with(json!([
+        {"command":"sketch.create","params":{"plane":"XY","name":"Route"}},
+        {"command":"sketch.line","params":{"points":[[0,0],[10,0],[20,0],[40,0]],"ids":["a","b","straight"]}},
+        {"command":"sketch.line","params":{"points":[[20,0],[40,0.2]],"ids":["fork"]}},
+        {"command":"sketch.finish","params":{}},
+        {"command":"sketch.create","params":{"plane":"XY","name":"Other"}},
+        {"command":"sketch.line","params":{"points":[[0,0],[10,0],[20,0]],"ids":["a","other"]}},
+        {"command":"sketch.finish","params":{}}
+    ]));
+    let sketch = app.session.doc.find_feature("Route").unwrap().id;
+    app.session.selection = vec![Sel::ExternalSketchCurve { sketch, id: "a".into() }];
+    let mut d = crate::dialogs::Dialog::for_command(&app, "solid.pipe").unwrap();
+    let pick = |id| crate::selection::curve_pick(id, sketch, None);
+    assert_eq!(d.inputs[0].items, [pick("a")]);
+    d.set_input_chain(&app.session, 0, true);
+    assert_eq!(d.inputs[0].items, [pick("a"), pick("b")]);
+    d.remove_listed(&app.session, 0, 1, &pick("b"));
+    d.sync_input_chains(&app.session);
+    assert!(d.inputs[0].items.is_empty());
+}
+
 /// Plane and Point Along Path with Tangent chain on light up the whole chain they run along,
 /// the picked edge first; off, or where the chain is the edge alone, only the picked edge. Editing
 /// a saved one shows its edge and chain picked again (#26900).

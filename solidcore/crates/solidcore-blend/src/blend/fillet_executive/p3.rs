@@ -2021,6 +2021,15 @@ where
 
 /// Live operations for each corner's post-surface geometry stage.
 pub trait CornerEdgeAccess<O: ClassObject + SolutionObject + Ord>: CornerVertexAccess<O> {
+    /// Not upstream: continue the Ends' end faces as far round their axes as the traced rails
+    /// end on them, before any corner's edges are computed. `false` where the rails' ends on a
+    /// face take all of the turn it leaves open. Nothing by default.
+    ///
+    /// # Errors
+    /// Those of the rails' crossings and of the continuation.
+    fn edges_reach_rail_ends(&mut self, _k: &Kernel) -> Result<bool> {
+        Ok(true)
+    }
     /// Invoke actual tangent topology adjustment.
     ///
     /// # Errors
@@ -4589,6 +4598,12 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
         access: &mut impl CornerEdgeAccess<O>,
     ) -> Result<()> {
         crate::profile::profile_scope!(k, "blend::executive::corner_edges");
+        if !access.edges_reach_rail_ends(k)? {
+            return self.record_no_room(
+                NoRoomReason::RailLeavesFace,
+                "Fillet Error: a blend's contact line runs past the other side of the face the blend ends on (its end would take all of the turn that face leaves open: the blend is larger than the faces allow)",
+            );
+        }
         let mut index = 0;
         while let Some(corner) = self.corners.get(index).copied() {
             k.check_cancelled(OP)?;
