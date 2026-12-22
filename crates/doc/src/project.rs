@@ -6920,6 +6920,8 @@ mod projection_cache_tests {
         let expected: Vec<LinkGeom> = sketch.exact_segs(curve).unwrap().iter().map(LinkGeom::from_seg).collect::<Option<_>>().unwrap();
         let projected = project_sketch_curve(&sketch, &Plane::XY, curve, &Plane::XY).unwrap();
         assert_eq!(projected, expected);
+    }
+
     thread_local! {
         pub(super) static FAIL_EXACT_SECTION: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }

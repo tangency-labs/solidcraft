@@ -6644,10 +6644,10 @@ fn spline_osculating_circle_uses_normal_acceleration_handle_component() {
         .add_curve(CurveKind::Spline { pts: vec![start, end], control: false, degree: 5, periodic: false, nurbs: None, handles: Vec::new() }, None)
         .unwrap();
     sketch.add_spline_handles(curve).unwrap();
-    let (tangent_tip, acceleration_tip) = match &sketch.curves[curve].kind {
-        CurveKind::Spline { handles, .. } => (handles[0][0], handles[0][1]),
-        _ => unreachable!(),
-    };
+    let kind = &sketch.curves[curve].kind;
+    assert!(matches!(kind, CurveKind::Spline { .. }), "the created curve should be a spline");
+    let CurveKind::Spline { handles, .. } = kind else { return };
+    let (tangent_tip, acceleration_tip) = (handles[0][0], handles[0][1]);
     sketch.points[tangent_tip].pos = Vec2::X;
     sketch.points[acceleration_tip].pos = Vec2::Y;
 

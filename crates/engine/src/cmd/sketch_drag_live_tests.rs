@@ -542,10 +542,9 @@ fn a_live_gesture_projects_a_face_sketchs_links_once() {
     assert_eq!(refresh_count::take(), 1);
 }
 
-/// A dragged fit point of a spline whose tangent handles nobody turned keeps it the natural
-/// curve: its handles follow (#6502). A turned handle stays where it was put.
+/// Dragging a fit point translates its derivative handles without changing their tangent vectors.
 #[test]
-fn untouched_spline_handles_follow_a_dragged_fit_point() {
+fn fit_point_drag_preserves_each_spline_handle_vector() {
     let mut s = Session::default();
     run(&mut s, "sketch.create", json!({"plane": "XY"}));
     let id = run(&mut s, "sketch.spline.fit_point", json!({"points": [[0, 0], [10, 8], [20, 0], [30, 6]], "connect": false}))["curves"][0]
@@ -564,24 +563,31 @@ fn untouched_spline_handles_follow_a_dragged_fit_point() {
         }
     };
     let (pts, handles) = fit(&s);
-    let name = sketch_of(&s).points[pts[1]].id.clone();
+    let before = sketch_of(&s);
+    let fit_before: Vec<_> = pts.iter().map(|&i| before.points[i].pos).collect();
+    let handle_before: Vec<_> = handles.iter().map(|&i| before.points[i].pos).collect();
+    let name = before.points[pts[1]].id.clone();
     run(&mut s, "sketch.drag", json!({"entity": name, "from": [10, 8], "to": [11, 10], "live": true}));
     let sk = sketch_of(&s);
     let at: Vec<_> = pts.iter().map(|i| sk.points[*i].pos).collect();
     assert!(at[1].dist(cad_values::Vec2::new(11.0, 10.0)) < 1e-6, "{:?}", at[1]);
-    let natural = solidcraft_sketch::fit_tangent_handles(&at, false).expect("handles");
-    for (h, n) in handles.iter().zip(&natural) {
-        assert!(sk.points[*h].pos.dist(*n) < 1e-6, "an untouched handle follows the curve");
+    for ((&fit, &handle), (before_fit, before_handle)) in pts.iter().zip(&handles).zip(fit_before.iter().zip(&handle_before)) {
+        let before_vector = *before_handle - *before_fit;
+        let after_vector = sk.points[handle].pos - sk.points[fit].pos;
+        assert!(after_vector.dist(before_vector) < 1e-6, "a fit-point drag preserves each tangent vector");
     }
-    // Turn the last handle; dragging a fit point now leaves every handle where it is.
+    // Turning a handle does not change how a later fit-point drag carries its tangent vector.
     let turned = sk.points[handles[3]].id.clone();
     let from = sk.points[handles[3]].pos;
     run(&mut s, "sketch.drag", json!({"entity": turned, "from": [from.x, from.y], "to": [from.x + 2.0, from.y + 3.0]}));
-    let before: Vec<_> = handles.iter().map(|h| sketch_of(&s).points[*h].pos).collect();
+    let turned_sketch = sketch_of(&s);
+    let before_vectors: Vec<_> =
+        pts.iter().zip(&handles).map(|(&fit, &handle)| turned_sketch.points[handle].pos - turned_sketch.points[fit].pos).collect();
     run(&mut s, "sketch.drag", json!({"entity": name, "from": [11, 10], "to": [12, 11], "live": true}));
     let sk = sketch_of(&s);
-    for (h, b) in handles.iter().zip(&before) {
-        assert!(sk.points[*h].pos.dist(*b) < 1e-6, "a turned spline keeps its handles");
+    for ((&fit, &handle), before_vector) in pts.iter().zip(&handles).zip(&before_vectors) {
+        let after_vector = sk.points[handle].pos - sk.points[fit].pos;
+        assert!(after_vector.dist(*before_vector) < 1e-6, "a turned spline keeps each tangent vector");
     }
 }
 

@@ -6983,10 +6983,10 @@ mod spline_endpoint_derivative_tests {
             .unwrap();
         sketch.add_spline_handles(curve).unwrap();
         sketch.curves[curve].fit_parameters = Some(vec![0.0, 1e-4]);
-        let (tangent_tip, acceleration_tip) = match &sketch.curves[curve].kind {
-            CurveKind::Spline { handles, .. } => (handles[0][0], handles[0][1]),
-            _ => unreachable!(),
-        };
+        let kind = &sketch.curves[curve].kind;
+        assert!(matches!(kind, CurveKind::Spline { .. }), "the created curve should be a spline");
+        let CurveKind::Spline { handles, .. } = kind else { return };
+        let (tangent_tip, acceleration_tip) = (handles[0][0], handles[0][1]);
         sketch.points[tangent_tip].pos = sketch.points[start].pos + Vec2::X;
         sketch.points[acceleration_tip].pos = sketch.points[start].pos + Vec2::Y;
 
