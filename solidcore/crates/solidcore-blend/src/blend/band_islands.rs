@@ -66,16 +66,15 @@ impl BandSize {
         match self {
             Self::Radius(r) => band_width(r, wedge),
             // the setbacks are measured in the angle between the faces themselves
-            Self::Setbacks(size, first) => {
-                ChamferDefinition::new(size, crate::math::PI - wedge).map_or(f64::NAN, |chamfer| {
+            Self::Setbacks(size, first) => ChamferDefinition::new(size, crate::math::PI - wedge)
+                .map_or(f64::NAN, |chamfer| {
                     let [on_first, on_other] = chamfer.setbacks();
                     if face == first {
                         on_first
                     } else {
                         on_other
                     }
-                })
-            }
+                }),
         }
     }
 }

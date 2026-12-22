@@ -9119,8 +9119,7 @@ fn fillet_two_distances_once(body: &Body, edges: &[usize], size: ChamferSize) ->
                 Ok(picked) => picked,
                 Err(e) => return Ok(Err(e)),
             };
-            let Some(along) = first_faces(k, b, None, &picked, Along::Facing(UP))?
-            else {
+            let Some(along) = first_faces(k, b, None, &picked, Along::Facing(UP))? else {
                 return Ok(Err(Error::Argument));
             };
             let expect = blend_expect(k, b, contract)?;

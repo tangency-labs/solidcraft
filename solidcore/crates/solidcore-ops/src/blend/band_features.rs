@@ -77,7 +77,10 @@ pub(super) fn round_bands(
             // equal setbacks: either face is the first
             super::Blend::Chamfer => {
                 let first = edge::faces(b, e, None)?.first().copied().ok_or_else(|| {
-                    solidcore::SolidError::invalid_input("blend_band_features", "the edge has no face")
+                    solidcore::SolidError::invalid_input(
+                        "blend_band_features",
+                        "the edge has no face",
+                    )
                 })?;
                 BandSize::Setbacks(super::ChamferSize::Distances([size, size]), first)
             }
@@ -111,7 +114,12 @@ pub(super) fn round_over<T>(
     order: Option<&Order>,
     edges: &[usize],
     chamfer: bool,
-    bands: impl FnOnce(&Kernel, &mut Brep, &Order, &[EdgeId]) -> solidcore::Result<Option<Vec<BandSize>>>,
+    bands: impl FnOnce(
+        &Kernel,
+        &mut Brep,
+        &Order,
+        &[EdgeId],
+    ) -> solidcore::Result<Option<Vec<BandSize>>>,
     normal: impl Fn(&Body, &Order) -> Result<T>,
 ) -> Result<Option<T>> {
     let order = order.cloned().unwrap_or_else(|| body.own_order());

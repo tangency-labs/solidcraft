@@ -39,7 +39,11 @@ fn a_chamfer_keeps_a_pin_and_a_blind_hole_beside_the_edge() {
         for is_pin in [true, false] {
             let mut s = Session::default();
             block(&mut s, 0.0, "B");
-            if is_pin { pin(&mut s, 0.0) } else { hole(&mut s, 0.0) }
+            if is_pin {
+                pin(&mut s, 0.0)
+            } else {
+                hole(&mut s, 0.0)
+            }
             let before = volume(&mut s);
             run(&mut s, "solid.chamfer", sizes.clone());
             let added = volume(&mut s) - before;
