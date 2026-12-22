@@ -1,0 +1,1 @@
+offset: two rounds beside a short arc on a sloped wall end where they meet, by the wall's own angle (#35675)
