@@ -6680,17 +6680,19 @@ fn save_mesh(s: &mut Session, p: &Value) -> Result<Value> {
     // Read before `slicer`, so a wrong value is refused there too; a file sent to a slicer is laid
     // on its print faces whatever this says.
     let lay = lay_on_print_faces(p, cmd, format)?;
-    // (#34951) the slicer project whose print settings a 3MF keeps
-    let project = slicer_project(p, cmd)?;
-    if project.is_some() && !matches!(format, Format::ThreeMf) {
+    // (#34951) the slicer project whose print settings a 3MF keeps; a request that cannot use it
+    // (an STL, or a send to a slicer) is refused before the preset is read
+    let wants_preset = p.get("preset").is_some_and(|x| !x.is_null());
+    if wants_preset && !matches!(format, Format::ThreeMf) {
         return Err(bad(
             cmd,
             "`preset` keeps a slicer project's print settings in a 3MF file: give `format: 3mf` (or a .3mf path), or leave `preset` out",
         ));
     }
-    if project.is_some() && p.get("slicer").is_some_and(|x| !x.is_null()) {
+    if wants_preset && p.get("slicer").is_some_and(|x| !x.is_null()) {
         return Err(bad(cmd, "`preset` is not sent with `slicer` yet: save the file with `preset` and no `slicer`, then open it in the slicer"));
     }
+    let project = slicer_project(p, cmd)?;
     if let Some(spec) = str_(p, "slicer") {
         #[cfg(target_arch = "wasm32")]
         {
@@ -8078,6 +8080,28 @@ Shape { geometry Box { size 2 2 2 } }",
         for refused in ["refused.stl", "sent.3mf"] {
             assert!(!std::path::Path::new(&path(refused)).exists(), "{refused}");
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #34951 review: Save Mesh checks `preset` against the format and `slicer` before it reads
+    /// the preset, so a request it refuses never opens the file: with a preset path that does not
+    /// exist, an STL gets the format's refusal and a send the slicer's, not a read error naming
+    /// the preset.
+    #[test]
+    fn save_mesh_refuses_a_preset_it_cannot_use_before_reading_it() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-save-mesh-unread-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |n: &str| dir.join(n).to_string_lossy().to_string();
+        let missing = path("no-such-project.3mf");
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 20, "width": 10, "height": 5, "body_name": "Plate"})).unwrap();
+        let e = s.execute("file.save_mesh", &json!({"path": path("refused.stl"), "preset": missing.as_str()})).unwrap_err().to_string();
+        assert!(e.contains("in a 3MF file") && !e.contains("no-such-project"), "{e}");
+        let e = s
+            .execute("file.save_mesh", &json!({"path": path("sent.3mf"), "preset": missing.as_str(), "slicer": "no-such-slicer"}))
+            .unwrap_err()
+            .to_string();
+        assert!(e.contains("not sent with `slicer`") && !e.contains("no-such-project"), "{e}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

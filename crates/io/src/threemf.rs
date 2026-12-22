@@ -703,20 +703,17 @@ fn model_xml_built(
     (x, items)
 }
 
-/// The move that stands `objects` on a slicer's bed: their lowest point to z = 0, and the middle of
-/// their footprint to `centre` (the bed's middle) or, with none, where it is. `None` for objects
-/// with no point.
+/// The move that stands `objects` on a slicer's bed, measured on the vertices the file keeps: the
+/// corners of the triangles [`indexed`] writes, at the precision it writes them
+/// ([`cad_geom::print_bed::onto_bed_of_meshes`]). A position no written triangle uses is not
+/// in the file's triangles, so it does not move the build (#34951 review). `None` for objects
+/// with no triangle.
 fn onto_bed(objects: &[MeshObject], centre: Option<[f64; 2]>) -> Option<Vec3> {
-    let mut bounds = solidcraft_geom::Aabb3::EMPTY;
-    for p in objects.iter().flat_map(|o| o.positions.iter()) {
-        bounds.add(*p);
-    }
-    if bounds.is_empty() {
-        return None;
-    }
-    let middle = bounds.center();
-    let target = centre.map_or(middle, |[x, y]| Vec3::new(x, y, middle.z));
-    Some(target - middle + Vec3::new(0.0, 0.0, -bounds.min.z))
+    let meshes = objects.iter().map(|o| {
+        let (vertices, triangles) = indexed(o);
+        (vertices, triangles.into_iter().map(|t| t.v))
+    });
+    cad_geom::print_bed::onto_bed_of_meshes(meshes, centre)
 }
 
 /// One object `id` named `name` whose mesh holds the triangles of `members` of `objects`
@@ -3336,5 +3333,31 @@ pub(crate) mod tests {
             bounds.add(*p);
         }
         assert!((bounds.min.x - 7.0).abs() < 1e-4 && (bounds.min.y + 3.0).abs() < 1e-4 && bounds.min.z.abs() < 1e-4, "{bounds:?}");
+    }
+
+    /// #34951 review: the build is moved by the vertices the file keeps. Beside a tetrahedron, a
+    /// position no triangle uses, (1000, 0, -20), and two used only by a triangle whose first two
+    /// corners are one vertex, (-500, 0, 30) and (-500, 0, -30), are not in the file's triangles;
+    /// the tetrahedron still stands on the middle of the 256 mm bed. Measured on every position
+    /// (or on every triangle's corners), it was moved off the bed's middle and off z = 0.
+    #[test]
+    fn a_vertex_the_file_does_not_keep_does_not_move_the_build() {
+        let project = SlicerProject::read(&slicer_project(Some(r#"["0x0", "256x0", "256x256", "0x256"]"#))).unwrap();
+        let mut o = tetra("Cube");
+        o.positions.extend([Vec3::new(1000.0, 0.0, -20.0), Vec3::new(-500.0, 0.0, 30.0), Vec3::new(-500.0, 0.0, -30.0)]);
+        o.triangles.push([5, 5, 6]);
+        let bytes = write_3mf_into_project(&[o], &[], &[], None, PartsAs::Components, &project).unwrap();
+        let (read, _) = read_3mf(&bytes).unwrap();
+        let mut bounds = solidcraft_geom::Aabb3::EMPTY;
+        for o in &read {
+            for t in &o.triangles {
+                for &i in t {
+                    bounds.add(o.positions[i as usize]);
+                }
+            }
+        }
+        let centre = bounds.center();
+        assert!((centre.x - 128.0).abs() < 1e-4 && (centre.y - 128.0).abs() < 1e-4 && bounds.min.z.abs() < 1e-4, "{bounds:?}");
+        assert!((bounds.max.x - bounds.min.x - 10.0).abs() < 1e-4, "only the tetrahedron is written: {bounds:?}");
     }
 }
