@@ -12,8 +12,8 @@ use solidcraft_sketch::CurveKind;
 use super::CommandSpec;
 use crate::params::{bad, bool_, str_, string_list, vec3};
 use crate::schema::inspect::{
-    BodiesDetail, ClassifiedPoint, ClassifyPointsParams, ClassifyPointsResult, DocumentBodies, GeometryDefect, MEASURE_ITEMS_NO_PAGING,
-    TimelineDetail, TimelineFolder, TimelineRow, read_limit, read_offset,
+    BodiesDetail, BodyDistance, ClassifiedPoint, ClassifyPointsParams, ClassifyPointsResult, DistanceToBodyParams, DistanceToBodyResult,
+    DocumentBodies, GeometryDefect, MEASURE_ITEMS_NO_PAGING, TimelineDetail, TimelineFolder, TimelineRow, read_limit, read_offset,
 };
 use crate::schema::inspect::{
     BodyCount, BodyFailure, BodyFeaturesParams, BodyFigures, BodyListParams, BodyMeasurement, BodyName, BodyNames, BodyOutcome, BoundingBox,
@@ -30,6 +30,7 @@ use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
 const CLASSIFY_POINTS_CONTRACT: TypedContract<ClassifyPointsParams> = TypedContract::new();
+const DISTANCE_TO_BODY_CONTRACT: TypedContract<DistanceToBodyParams> = TypedContract::new();
 const COLORED_COMPONENTS_CONTRACT: TypedContract<ColoredComponentsParams> = TypedContract::new();
 const SURFACE_TYPES_CONTRACT: TypedContract<SurfaceTypesParams> = TypedContract::new();
 const FACE_KERNEL_INFO_CONTRACT: TypedContract<FaceKernelInfoParams> = TypedContract::new();
@@ -62,9 +63,20 @@ pub static COMMANDS: &[CommandSpec] = &[
         .output(output_schema_for::<ClassifyPointsResult>)
         .params(
             "body: name; points: 1–256 world-space [x,y,z] in mm; face?: face name or point on a face → results in input order: \
-             {class: inside|outside|on}; on also gives face (persistent name) and normal (outward unit vector). Exact trimmed geometry at the body's \
-             modelling tolerance; mesh bodies refused. At shared edges/vertices, face selects the normal, otherwise the first containing face \
-             in model.faces order",
+             {class: inside|outside|on}. Boundary results include face (persistent name) and normal (outward unit vector). Exact trimmed geometry. \
+             In a face interior the gap may reach the sum of the body and face tolerances (0.00002 mm if each is 0.00001 mm). \
+             At a vertex the sum of the body and vertex tolerances applies per axis. At shared edges/vertices, face selects the normal, \
+             otherwise the first containing face in model.faces order. Mesh bodies refused",
+        ),
+    CommandSpec::new("inspect.distance_to_body", "Distance to Body", crate::checked!("inspect.distance_to_body", distance_to_body))
+        .icon("inspect")
+        .noundo().read_only()
+        .contract(&DISTANCE_TO_BODY_CONTRACT)
+        .output(output_schema_for::<DistanceToBodyResult>)
+        .params(
+            "body: name of a closed exact body; points: 1–256 world-space [x,y,z] in mm → results in input order: \
+             {distance_mm (negative inside material, zero on the boundary at modelling tolerance, positive outside), \
+             closest (world-space point on the trimmed surface), face (persistent name from model.faces)}",
         ),
     CommandSpec::new("inspect.face_kernel_info", "Face Kernel Info", crate::checked!("inspect.face_kernel_info", face_kernel_info))
         .icon("inspect")
@@ -188,7 +200,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("material")
         .contract(&MATERIAL_ASSIGN_CONTRACT)
         .output(output_schema_for::<MaterialAssignResult>)
-        .params("bodies: [names]; material: name (Steel, Aluminum, ABS Plastic, …, or one made with material.create; `material.list`)"),
+        .params("bodies: [names]; material: name (Steel, Aluminum, ABS Plastic, …, or one made with material.create; `material.list`) | entry: a library entry's id (library.entry.list), copied into the design with its receipt in the same undo step (an old built-in material is named, not copied) → entry?, reused?"),
     CommandSpec::new("appearance.assign", "Appearance", crate::checked!("appearance.assign", appearance))
         .at("SOLID", "MODIFY")
         .icon("appearance")
@@ -198,6 +210,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(
         "bodies?: [names]; faces?: [[x,y,z] on faces] (body?: which body, default the nearest); components?: [names or ids, or occurrence names]; \
              appearance?: library name or stable starter.* ID (appearance.library), or in the app a look's name or entry ID in the kept local library (a name several looks share is refused) | color: \"#rrggbb\" or [r, g, b] (0–255), opacity? (0–1, default 1); \
+             entry?: a library appearance entry's id (library.entry.list), in place of the look keys: its look, copied with its receipt (library.entry.status); \
              name?: inert copied look label (requires color, mutually exclusive with appearance); pbr?: {metallic:0..1, roughness:0.045..1, dielectric_ior:1..3} (requires color/appearance and opacity 1); a starter ID or registered starter name resolves its recipe before color overrides; omitted pbr retains that response and pbr: null explicitly clears it. Unavailable glass recipes refuse through either selector. Other custom labels with an explicit color retain legacy scalar behavior. Neither appearance nor color (or color: null): clear, so the face follows its body, the body its component, the component its material; a clear at the exact point a face look is stored at (appearance.list) takes it away even where a rebuild left that point on no face",
     ),
     CommandSpec::new("appearance.copy", "Copy Look", crate::checked!("appearance.copy", appearance_gestures::copy)).icon("copy").noundo().key("Ctrl+Alt+C")
@@ -379,6 +392,20 @@ pub(super) fn measure_region(p: &Value, cmd: &str) -> Result<Option<(solidcraft_
     Ok(Some((bounds, inside)))
 }
 
+/// The feature that failed to build the body `name`, and its error: (feature name, error). The
+/// name may be the body's own or, for a component placed more than once, its name in a placement
+/// (`Box (Part:2)`), which the design gives it as it gives the bodies that are built (#30248).
+pub(super) fn unbuilt_body<'a>(s: &'a Session, name: &str) -> Option<(&'a str, &'a str)> {
+    let definitions = s.model.state();
+    let placements = s.doc.placements();
+    let names = |f: &solidcraft_doc::Feature| {
+        f.body_names.iter().any(|own| {
+            own == name || placements.iter().any(|(c, path, _)| *c == f.component && s.doc.world_body_name(&definitions, own, *c, path) == name)
+        })
+    };
+    s.doc.features.iter().filter(|f| !f.suppressed && names(f)).find_map(|f| Some((f.name.as_str(), s.model.result(f.id)?.error.as_deref()?)))
+}
+
 fn measure(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "inspect.measure";
     if let Some(items) = p.get("items") {
@@ -404,21 +431,10 @@ fn measure(s: &mut Session, p: &Value) -> Result<Value> {
     let mut selected: Vec<_> = st.bodies.iter().filter(|b| want.is_empty() || want.contains(&b.name)).collect();
     if !want.is_empty() && selected.len() != want.len() {
         // A body its feature failed to build is named by the feature's error, not as unknown
-        // (a Cable body at a pose its sweep failed at, #30248). The name asked for may be the
-        // body's own or, for a component placed more than once, its name in a placement
-        // (`Box (Part:2)`), which the design gives it as it gives the bodies that are built.
-        let placements = s.doc.placements();
-        let names = |f: &solidcraft_doc::Feature, name: &str| {
-            f.body_names.iter().any(|own| {
-                own == name || placements.iter().any(|(c, path, _)| *c == f.component && s.doc.world_body_name(&definitions, own, *c, path) == name)
-            })
-        };
+        // (a Cable body at a pose its sweep failed at, #30248).
         let missing = want.iter().filter(|name| !selected.iter().any(|b| &b.name == *name));
         let failed = missing.into_iter().find_map(|name| {
-            s.doc.features.iter().filter(|f| !f.suppressed && names(f, name)).find_map(|f| {
-                let error = s.model.result(f.id)?.error.as_ref()?;
-                Some(format!("body `{name}` is not built: feature `{}` failed: {error}", f.name))
-            })
+            unbuilt_body(s, name).map(|(feature, error)| format!("body `{name}` is not built: feature `{feature}` failed: {error}"))
         });
         return Err(bad(cmd, failed.unwrap_or_else(|| "unknown body name".into())));
     }
@@ -917,6 +933,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
                 let (error, warning) = (r.and_then(|r| r.error.clone()), r.and_then(|r| r.warning.clone()));
                 let error_code = r.and_then(|r| r.error_code.as_ref()).map(Into::into);
                 let note = r.and_then(solidcraft_doc::FeatureResult::info_note);
+                let notice = r.and_then(|r| r.state.kept_separate(f.id)).map(|k| super::features::kept_separate_notice(f.id, k));
                 if timeline_detail == TimelineDetail::Summary {
                     return TimelineRow::Summary(TimelineSummary {
                         id: f.id,
@@ -926,6 +943,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
                         error_code,
                         warning,
                         note,
+                        notice,
                         suppressed: f.suppressed.then_some(true),
                         rolled_back: (i >= marker).then_some(true),
                     });
@@ -940,6 +958,7 @@ fn inspect(s: &mut Session, p: &Value) -> Result<Value> {
                     error_code,
                     warning,
                     note,
+                    notice,
                     ms: r.map(|r| r.ms),
                 })
             })
@@ -1140,6 +1159,49 @@ fn classify_points(s: &mut Session, p: &Value) -> Result<Value> {
     reply(cmd, ClassifyPointsResult { body: b.name.clone(), results, param_warnings: Vec::new() })
 }
 
+fn distance_to_body(s: &mut Session, p: &Value) -> Result<Value> {
+    use solidcraft_kernel::{Members, PointClass, point_closest};
+
+    let cmd = "inspect.distance_to_body";
+    let args: DistanceToBodyParams = serde_json::from_value(p.clone()).map_err(|e| bad(cmd, e.to_string()))?;
+    if args.body.is_empty() || args.body.len() > 512 {
+        return Err(bad(cmd, "`body` must be a name of 1 to 512 bytes"));
+    }
+    let st = s.world_state()?;
+    let b = st.body(&args.body).ok_or_else(|| bad(cmd, format!("no body `{}`", args.body)))?;
+    let body = &b.body;
+    if body.is_mesh() || !encloses_volume(body) || body.face_count() == 0 {
+        return Err(bad(cmd, "signed distance requires a closed exact body with faces"));
+    }
+    let points: Vec<Vec3> = args.points.iter().map(|p| p.0).collect();
+    let classes = body.classify_points(&points)?;
+    if classes.len() != points.len() {
+        return Err(EngineError::Other(format!("{cmd}: point classification gave the wrong number of answers")));
+    }
+    // Measure against the boundary even in material, where distance to the solid itself is zero.
+    let faces: Vec<usize> = (0..body.face_count()).collect();
+    let names = solidcraft_doc::naming::face_names(b);
+    let mut results = Vec::with_capacity(points.len());
+    for (point, class) in points.into_iter().zip(classes) {
+        let hit = point_closest(point, body, Members::Faces(&faces))?
+            .filter(|hit| hit.exact && hit.distance.is_finite() && hit.distance >= 0.0 && hit.to.is_finite())
+            .ok_or_else(|| bad(cmd, "could not measure an exact distance to the body"))?;
+        let face = body
+            .face_at_point(hit.to)?
+            .and_then(|index| names.get(index))
+            .filter(|name| !name.is_empty())
+            .cloned()
+            .ok_or_else(|| bad(cmd, "could not identify a named face at the closest point"))?;
+        let distance_mm = match class {
+            PointClass::Inside => -hit.distance,
+            PointClass::Outside => hit.distance,
+            PointClass::OnBoundary => 0.0,
+        };
+        results.push(BodyDistance { distance_mm, closest: hit.to.into(), face });
+    }
+    reply(cmd, DistanceToBodyResult { body: b.name.clone(), results, param_warnings: Vec::new() })
+}
+
 fn model_faces(s: &mut Session, p: &Value) -> Result<Value> {
     let st = s.world_state()?;
     let b = body_of(&st, p, "model.faces")?;
@@ -1218,8 +1280,10 @@ fn surface_fields(kind: FaceSurfaceKind) -> SurfaceFields {
         FaceSurfaceKind::Analytic(FaceSurface::Sphere { center, radius }) => {
             SurfaceFields { sphere: Some(FaceSphere { center: center.into(), radius }), ..only(SurfaceType::Sphere) }
         }
+        // A lemon's ring radius is negative in the kernel (#34092); the reply's is more than 0, its
+        // tube then wider than its ring.
         FaceSurfaceKind::Analytic(FaceSurface::Torus { center, axis, major, minor }) => SurfaceFields {
-            torus: Some(FaceTorus { center: center.into(), axis: Vec3::from(axis).into(), major, minor }),
+            torus: Some(FaceTorus { center: center.into(), axis: Vec3::from(axis).into(), major: major.abs(), minor }),
             ..only(SurfaceType::Torus)
         },
         FaceSurfaceKind::Spline => only(SurfaceType::Spline),
@@ -1281,6 +1345,7 @@ fn commands(s: &mut Session, _p: &Value) -> Result<Value> {
                     label: entry.name,
                     tab: String::new(),
                     panel: String::new(),
+                    ribbon: Vec::new(),
                     icon: "play".into(),
                     shortcut: None,
                     params: "approval, params: declared entry inputs (engine.describe)".into(),
@@ -1311,12 +1376,24 @@ fn model_threads(s: &mut Session, _p: &Value) -> Result<Value> {
 fn physical_material(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "material.assign";
     let bodies = string_list(cmd, p, "bodies")?;
-    let material = str_(p, "material").ok_or_else(|| bad(cmd, "`material` must be a material name"))?;
-    let canonical = s.doc.material_name(material).ok_or_else(|| bad(cmd, format!("unknown material `{material}` (see material.list)")))?;
+    let entry = super::library_copy::entry_param(cmd, p)?;
+    let named = match (str_(p, "material"), entry) {
+        (Some(_), Some(_)) => return Err(bad(cmd, "give `material` or `entry`, not both")),
+        (None, None) => return Err(bad(cmd, "`material` must be a material name")),
+        (Some(material), None) => {
+            Some(s.doc.material_name(material).ok_or_else(|| bad(cmd, format!("unknown material `{material}` (see material.list)")))?)
+        }
+        (None, Some(_)) => None,
+    };
     let st = s.model.state();
     if bodies.is_empty() || bodies.iter().any(|b| st.body(b).is_none()) {
         return Err(bad(cmd, "`bodies` must list existing bodies"));
     }
+    // A library entry is copied in (or, an old built-in one, named) after the bodies are checked.
+    let (canonical, reused) = match (named, entry) {
+        (Some(name), _) => (name, None),
+        (None, id) => super::library_copy::material(s, cmd, id.unwrap_or_default())?,
+    };
     let doc = s.doc_mut();
     let assigned: std::collections::HashSet<&str> = bodies.iter().map(String::as_str).collect();
     let mut deferred_copies = Vec::new();
@@ -1336,7 +1413,7 @@ fn physical_material(s: &mut Session, p: &Value) -> Result<Value> {
             doc.materials.insert(b.to_string(), canonical.clone());
         }
     }
-    typed_reply(cmd, MaterialAssignResult { bodies, material: canonical, param_warnings: Vec::new() })
+    typed_reply(cmd, MaterialAssignResult { bodies, material: canonical, entry: entry.map(str::to_string), reused, param_warnings: Vec::new() })
 }
 
 /// A colour parameter: `"#rrggbb"` or `[r, g, b]` (0–255).
@@ -1379,7 +1456,11 @@ fn appearance_reply(cmd: &str, r: impl serde::Serialize) -> Result<Value> {
 pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
     use solidcraft_doc::appearance::FaceLook;
     let cmd = "appearance.assign";
-    let look = appearance_look_kept(cmd, p, s.appearance_library.as_deref())?;
+    let entry = super::library_copy::entry_param(cmd, p)?;
+    let look = match entry {
+        Some(entry) => Some(super::library_copy::look(s, cmd, entry, p)?),
+        None => appearance_look_kept(cmd, p, s.appearance_library.as_deref())?,
+    };
     let bodies = string_list(cmd, p, "bodies")?;
     let st = s.model.state();
     if bodies.iter().any(|b| st.body(b).is_none()) {
@@ -1544,7 +1625,8 @@ pub(super) fn appearance(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let faces = faces.iter().map(|(body, p)| FaceSpot { body: body.clone(), point: [p.x, p.y, p.z] }).collect();
     let appearance = look.as_ref().map(LookReply::from);
-    appearance_reply(cmd, AppearanceAssignResult { bodies, faces, components: comps, appearance, param_warnings: Vec::new() })
+    let entry = entry.map(str::to_string);
+    appearance_reply(cmd, AppearanceAssignResult { bodies, faces, components: comps, appearance, entry, param_warnings: Vec::new() })
 }
 
 /// Shared look parser for assignment and atomic replacement.

@@ -197,6 +197,7 @@ mod kit_gallery_tests;
 #[cfg(test)]
 mod kit_host_tests;
 mod length_input;
+mod library_picks;
 mod library_places;
 #[cfg(test)]
 mod library_places_tests;
@@ -545,6 +546,7 @@ use solidcraft_ui_intent as ui_intent;
 pub use solidcraft_ui_kit as ui_kit;
 #[cfg(test)]
 mod ui_kit_guard_tests;
+pub(crate) mod undo_merge;
 pub mod update;
 #[cfg(feature = "usage-stats")]
 pub mod usage_stats;
@@ -1019,6 +1021,10 @@ pub struct SolveApp {
     pub(crate) sketch_notices: sketch_notice::State,
     pub(crate) prepared_edit_starts: std::collections::BTreeMap<u64, String>,
     pub(crate) sketch_finish_processing: bool,
+    /// Session and sketch whose plane field is hovered.
+    pub(crate) hovered_sketch_plane: Option<(u64, u64)>,
+    /// Operation serial, session and sketch for a pending Finish from the plane field.
+    redefine_after_finish: Option<(u64, u64, u64)>,
     pub(crate) sketch_refreshes: std::collections::BTreeMap<u64, sketch_view::ModelRefresh>,
     pub(crate) stopped_sketch_refreshes: std::collections::BTreeSet<u64>,
     pub(crate) sketch_edit_sequences: std::collections::BTreeMap<u64, u64>,
@@ -1626,6 +1632,8 @@ impl SolveApp {
             sketch_edit_sequences: Default::default(),
             view_ribbons: Default::default(),
             sketch_finish_processing: false,
+            hovered_sketch_plane: None,
+            redefine_after_finish: None,
             sketch_refreshes: Default::default(),
             stopped_sketch_refreshes: Default::default(),
             view_gizmo: view_gizmo::State::default(),
@@ -2573,11 +2581,7 @@ impl SolveApp {
         selected_before: Vec<solidcraft_engine::Sel>,
         r: Result<Value, String>,
     ) -> Result<Value, String> {
-        // An Undo offered by the last toast is stale once another command changed the design.
-        if self.status_undo && revision != self.session.revision {
-            self.status_undo = false;
-            self.status = None;
-        }
+        self.drop_stale_undo(revision);
         let done = self.command_completed_with_params(id, Some(params), r);
         if done.is_ok()
             && id == "view.navigate"
@@ -2621,6 +2625,15 @@ impl SolveApp {
             }
         }
         done
+    }
+
+    /// An Undo offered by the last toast is stale once another command changed the design, which
+    /// stood at `revision` before it.
+    pub(crate) fn drop_stale_undo(&mut self, revision: u64) {
+        if self.status_undo && revision != self.session.revision {
+            self.status_undo = false;
+            self.status = None;
+        }
     }
 
     /// Host effects shared by directly executed and already evaluated commands.
@@ -2685,6 +2698,9 @@ impl SolveApp {
             r => r,
         };
         if let Ok(v) = &r {
+            if id == "drawing.close" {
+                sheet_views::command_closed(self, v);
+            }
             sheet_views::command_opened(self, id, v);
             brush_3d::forget_picks(self);
             if matches!(id, "face.delete" | "timeline.redefine")
@@ -2711,7 +2727,14 @@ impl SolveApp {
             forms_prototype::command_completed(self, id);
             if matches!(
                 id,
-                "form.prototype.create" | "form.edit" | "form.repair" | "form.surface" | "form.pipe" | "form.blend.import" | "form.edit_face"
+                "form.prototype.create"
+                    | "form.edit"
+                    | "form.repair"
+                    | "form.surface"
+                    | "form.pipe"
+                    | "form.extrude"
+                    | "form.blend.import"
+                    | "form.edit_face"
             ) {
                 forms_prototype::opened(self);
             }
@@ -3072,6 +3095,11 @@ impl SolveApp {
             // A library write read its library again: the app keeps that.
             Ok(v) if library_places::writes(id) => {
                 library_places::adopt(self);
+                Ok(v)
+            }
+            // And the user's library picks: a star, and a copy of a library entry.
+            Ok(v) if library_picks::takes(id) => {
+                library_picks::command(self, id, &v);
                 Ok(v)
             }
             // The view navigator is the app's too.
@@ -4309,8 +4337,8 @@ impl SolveApp {
         {
             self.last_command = Some((spec.id.to_string(), spec.label.to_string()));
         }
-        if matches!(id, "form.pipe" | "form.surface") {
-            forms_prototype::start_source(self, id == "form.pipe");
+        if matches!(id, "form.pipe" | "form.extrude" | "form.surface") {
+            forms_prototype::start_source(self, id);
             return;
         }
         if id == "form.edit_face" {
@@ -4333,7 +4361,10 @@ impl SolveApp {
             return;
         }
         if id == "form.prototype.create" {
-            if let Err(error) = self.run(id, json!({})) {
+            // One Form mode with two doors: the Model tab starts a solid Form, the Surface tab a
+            // surface Form. The Form's card switches it after.
+            let result = if self.ui.tab == "SURFACE" { "surface" } else { "solid" };
+            if let Err(error) = self.run(id, json!({"result": result})) {
                 self.set_status(error, true);
             }
             return;
@@ -4471,6 +4502,7 @@ impl SolveApp {
             t.spline_degree = sketch_palette::spline_degree(self);
             self.tool = Some(t);
             self.set_tool_hint(tools::hint(id));
+            sketch3d::tool_started(self);
             return;
         }
         // Insert Fastener and Standard Parts open the parts gallery first: a part is picked there,
@@ -4564,7 +4596,7 @@ impl SolveApp {
 
     /// Does starting `id` open a tool or a dialog?
     pub(crate) fn interactive(&self, id: &str) -> bool {
-        matches!(id, "form.prototype.create" | "form.pipe" | "form.surface")
+        matches!(id, "form.prototype.create" | "form.pipe" | "form.extrude" | "form.surface")
             || tools::Tool::for_command(id).is_some()
             || dialogs::Dialog::for_command(self, id).is_some()
     }
@@ -4970,16 +5002,16 @@ impl SolveApp {
     /// The camera goes where the "When a sketch ends" preference says (#7038); by default it
     /// stays where it is, however the sketch is left.
     pub fn finish_sketch(&mut self) {
-        self.leave_sketch("sketch.finish");
+        self.leave_sketch("sketch.finish", None);
     }
 
     /// Cancel Sketch (#3838): leave the sketch without its changes. When the command refuses (the
     /// undo history no longer leads back to where the sketch was opened), the sketch stays open.
     pub fn cancel_sketch(&mut self) {
-        self.leave_sketch("sketch.cancel");
+        self.leave_sketch("sketch.cancel", None);
     }
 
-    fn leave_sketch(&mut self, command: &str) {
+    fn leave_sketch(&mut self, command: &str, redefine: Option<(u64, u64)>) {
         // Finish Sketch adds a spline that is still being placed, as a right-click does (#7958);
         // a spline the command refuses keeps the sketch open with its points. Cancel Sketch
         // leaves without what was not finished.
@@ -4987,12 +5019,32 @@ impl SolveApp {
             return;
         }
         self.prepare_sketch_exit();
-        if self.session.sketch_restore_marker().is_some() {
+        let serial = operations::serial();
+        let result = if self.session.sketch_restore_marker().is_some() {
             // Finishing now restores the marker in the engine: evaluate the complete
             // command ahead so rebuilding later features stays off the window thread.
-            let _ = self.run_heavy(command, json!({}));
+            self.run_heavy_as(command, json!({}), serial)
         } else {
-            let _ = self.run(command, json!({}));
+            self.run(command, json!({}))
+        };
+        if let Some((uid, sketch)) = redefine {
+            self.redefine_after_finish = Some((serial, uid, sketch));
+            if !self.heavy_waiting(serial) {
+                self.finish_plane_change(serial, &result);
+            }
+        }
+    }
+
+    /// A Finish may run now, wait behind a dimension edit, or compute again.
+    /// Only the operation confirmed in the palette can open the plane picker.
+    fn finish_plane_change(&mut self, serial: u64, result: &Result<Value, String>) {
+        if let Some((_, uid, sketch)) = self.redefine_after_finish.take_if(|(pending, _, _)| *pending == serial)
+            && uid == self.session.uid
+            && let Ok(out) = result
+            && out.get("sketch").and_then(Value::as_u64) == Some(sketch)
+            && self.session.doc.feature(sketch).is_some()
+        {
+            browser::redefine_sketch(self, sketch);
         }
     }
 
@@ -6166,6 +6218,12 @@ impl SolveApp {
     pub fn logic(&mut self, ctx: &egui::Context) {
         // The frame starts first: a frame stuck anywhere in its logic is written down (#32464).
         frame_watch::begin(self);
+        if self.hovered_sketch_plane.is_some()
+            && !solidcraft_ui_registry::rect_of("sketch_palette:plane").is_some_and(|rect| ctx.pointer_hover_pos().is_some_and(|p| rect.contains(p)))
+        {
+            self.hovered_sketch_plane = None;
+        }
+        prefs::level_key::track(self, ctx);
         let fresh_input = take_fresh_pass_input(ctx);
         self.control_click.enabled = ctx.os() == egui::os::OperatingSystem::Mac;
         pattern_skip::update(self, ctx);
@@ -6249,6 +6307,7 @@ impl SolveApp {
         }
         prefs::apply(self, ctx);
         library_places::sync(self, ctx);
+        library_picks::sync(self);
         control_switch::tick(self, ctx.input(|i| i.time), Some(ctx));
         self.apply_look(ctx);
         self.publish_tab_accent(ctx);
@@ -6340,6 +6399,8 @@ impl SolveApp {
 
     /// Input for another viewport of the same app. Shared jobs are serviced by the root window.
     pub(crate) fn view_window_logic(&mut self, ctx: &egui::Context) {
+        // The Keep level key is read in the window that has the keyboard (#29141).
+        prefs::level_key::track(self, ctx);
         let fresh_input = take_fresh_pass_input(ctx);
         let _language = solidcraft_ui_text::scope(&self.preferences.language);
         self.now = ctx.input(|i| i.time);
@@ -6892,6 +6953,12 @@ impl SolveApp {
     }
 
     fn show_workspace(&mut self, ui: &mut egui::Ui) {
+        // Form mode's jobs run first, whichever views draw the cage: a Finish or preview started
+        // from the card in a tiled window lands there too. The view then draws the cage with the
+        // design, as it draws an open sketch (`viewport::show_view`).
+        if forms_prototype::open(self) {
+            forms_prototype::tick(self, ui.ctx());
+        }
         if view_tiles::shown(self) && (self.preferences.workspace_follows_view || !drawing_workspace::active(self)) {
             view_tiles::show(self, ui);
         } else if self.docs.views.active().kind == solidcraft_views::ViewKind::Sheet && !dialogs_sheet::flat_active(self) {
@@ -6913,11 +6980,6 @@ impl SolveApp {
             // The model view is not drawn, so no shown dimension can be double-clicked.
             dim_view::set_model_drawn(Vec::new());
             render_workspace::show(self, ui);
-        } else if self.session.forms_prototype.is_some() {
-            // Form mode draws the cage with the design around it in the main view, with the
-            // ribbon, browser and timeline as they are in a sketch.
-            dim_view::set_model_drawn(Vec::new());
-            forms_prototype::show(self, ui);
         } else {
             viewport::show(self, ui);
         }

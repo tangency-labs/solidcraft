@@ -138,7 +138,9 @@ fn curved_entry_rise(
     bb: Option<([f64; 3], [f64; 3])>,
     tol: f64,
 ) -> f64 {
-    if let Some(surf) = solidcraft_kernel::face_surface(body, face) {
+    // A lemon (a turned barrel's side, #34092) had no analytic surface before it was read as a
+    // torus: its rise is found on its exact surface, as it was then.
+    if let Some(surf) = solidcraft_kernel::face_surface(body, face).filter(|s| !s.is_lemon()) {
         return analytic_entry_rise(body, face, analytic(&surf), position, foot, normal, reach, bb, tol);
     }
     let Some(face_n) = entry_face_outward_normal(body, face, foot, None) else {
@@ -235,7 +237,9 @@ pub fn body_entry_rise(body: &Body, position: Vec3, normal: Vec3, reach: f64, to
                 }
             }
             FaceLabel::Other => {
-                if let Some(surf) = solidcraft_kernel::face_surface(body, face) {
+                // A lemon is labelled Other only by a kernel holding its body (loopback); it is
+                // read on its exact surface, as above.
+                if let Some(surf) = solidcraft_kernel::face_surface(body, face).filter(|s| !s.is_lemon()) {
                     if let FaceSurface::Plane { normal: fn_n, point } = surf {
                         let Some(rise) = k::planar_if_on_plane(arr(point), arr(fn_n.vec()), arr(position), arr(normal), reach, tol) else {
                             continue;
