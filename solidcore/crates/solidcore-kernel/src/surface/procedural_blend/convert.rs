@@ -88,7 +88,7 @@ fn to_record_at(k: &Kernel, pb: &ProceduralBlend, depth: u32) -> Result<Procedur
         Some(law) => RadiusRecord::Law(curve_record(law)?),
         None if d
             .chamfer
-            .and_then(ChamferDefinition::constant_setback)
+            .and_then(ChamferDefinition::station_setbacks)
             .is_some() =>
         {
             RadiusRecord::EqualSetback
@@ -1564,6 +1564,7 @@ pub fn corner_to_record(k: &Kernel, surface: &Surface) -> Result<CornerRecord> {
                 convex: fill.convex,
                 containment: fill.containment,
                 certified: fill.certified,
+                spring_lifts: fill.spring_lifts.clone(),
                 patch: to_u32(d.patch)?,
                 net: surface_record(&form)?,
             })
@@ -1704,7 +1705,8 @@ pub fn corner_from_record(k: &Kernel, rec: &CornerRecord) -> Result<Surface> {
                 r.convex,
                 r.containment,
                 r.certified,
-            )?;
+            )?
+            .with_spring_lifts(r.spring_lifts.clone())?;
             let mut net = Surface::from(surface_of(&r.net)?);
             net.set_corner_definition(CornerDefinition::setback(
                 std::sync::Arc::new(fill),

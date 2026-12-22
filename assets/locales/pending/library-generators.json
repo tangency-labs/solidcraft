@@ -1,0 +1,20 @@
+{
+  "ar": {
+    "ui.generator.parts_library": "ثبّت مكتبة تحتوي على مولّدات أجزاء من مكتبة الأجزاء، أو أضف حزم المولّدات إلى {folder}."
+  },
+  "en": {
+    "ui.generator.parts_library": "Install a library containing part generators from the Parts Library, or add generator packages to {folder}."
+  },
+  "he": {
+    "ui.generator.parts_library": "התקינו ספרייה הכוללת מחוללי חלקים מספריית החלקים, או הוסיפו חבילות מחוללים אל {folder}."
+  },
+  "ja": {
+    "ui.generator.parts_library": "部品ライブラリから部品ジェネレーターを含むライブラリをインストールするか、ジェネレーターパッケージを {folder} に追加してください。"
+  },
+  "vi": {
+    "ui.generator.parts_library": "Cài đặt một thư viện có bộ tạo chi tiết từ Thư viện chi tiết, hoặc thêm các gói bộ tạo vào {folder}."
+  },
+  "zh": {
+    "ui.generator.parts_library": "从零件库安装包含零件生成器的库，或将生成器包添加到 {folder}。"
+  }
+}
