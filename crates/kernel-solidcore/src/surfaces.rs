@@ -1662,14 +1662,14 @@ pub fn extend_each(body: &Body, at: &[Vec3], reaches: &[EdgeReach]) -> Result<Bo
     let mut reach_of: Vec<(usize, EdgeReach, Vec3)> = Vec::new();
     for ((e, reach), p) in chosen.iter().zip(reaches).zip(at) {
         match reach_of.iter().find(|(f, _, _)| f == e) {
-            Some((_, given, _)) if given != reach => {
+            Some((_, given, _)) if !given.same_as(reach) => {
                 return Err(invalid(format!("the edge at {p} is picked twice with two different distances: give each edge one")));
             }
             Some(_) => {}
             None => reach_of.push((*e, *reach, *p)),
         }
     }
-    let one_constant = reach_of.windows(2).all(|w| matches!(w, [a, b] if a.1 == b.1)) && reach_of.iter().all(|(_, r, _)| r.is_constant());
+    let one_constant = reach_of.windows(2).all(|w| matches!(w, [a, b] if a.1.same_as(&b.1))) && reach_of.iter().all(|(_, r, _)| r.is_constant());
     let m = rim.len();
     // Each edge as a line (point, direction along the loop), moved outward when chosen.
     let mut lines = Vec::with_capacity(m);
@@ -1704,7 +1704,18 @@ pub fn extend_each(body: &Body, at: &[Vec3], reaches: &[EdgeReach]) -> Result<Bo
     let mut parts = Parts { tolerance: r.tolerance, ..Parts::default() };
     for i in 0..m {
         let (Some(prev), Some(cur)) = (lines.get((i + m - 1) % m), lines.get(i)) else { continue };
-        parts.vertices.push(b::Vertex { point: a3(meet(*prev, *cur).unwrap_or(cur.0)), tolerance: r.tolerance });
+        let corner = match meet(*prev, *cur) {
+            Some(c) => c,
+            // reaches of their own: two moved lines that run side by side, apart, never meet (a
+            // line one reach moves parallel to a neighbour); lines that are one keep the vertex
+            None if !one_constant && (cur.0 - prev.0).cross(prev.1).length() > r.tolerance => {
+                return Err(invalid(
+                    "those distances leave an extended edge parallel to the edge beside it, so the two never meet: give other distances",
+                ));
+            }
+            None => cur.0,
+        };
+        parts.vertices.push(b::Vertex { point: a3(corner), tolerance: r.tolerance });
     }
     // Reaches of their own: every new edge must still run the way its old one did, with length;
     // otherwise the loop has turned over itself. One reach for every edge keeps what it built.

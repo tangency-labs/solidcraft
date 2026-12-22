@@ -618,6 +618,12 @@ pub struct SurfaceExtendParams {
     pub common: FeatureCommon,
 }
 
+/// Whether two lengths read as one expression, as the handler compares them (`5` and `"5"` do).
+fn same_length(a: Option<&Value>, b: Option<&Value>) -> bool {
+    let read = |v: Option<&Value>| v.and_then(|v| params::expr(&json!({ "d": v }), "d"));
+    matches!((read(a), read(b)), (Some(a), Some(b)) if a == b)
+}
+
 /// One entry of Surface Extend's `distance` (#34041): a length, or `{start, end, from}` (lengths,
 /// and a point); `Err` with what is wrong.
 fn extend_distance_entry(v: &Value) -> Result<(), String> {
@@ -638,7 +644,7 @@ fn extend_distance_entry(v: &Value) -> Result<(), String> {
             // `from` names the end `start` applies to: not read where the two are one distance
             match o.get("from") {
                 Some(p) if params::vec3(p).is_some() => Ok(()),
-                None if o.get("start") == o.get("end") => Ok(()),
+                None if same_length(o.get("start"), o.get("end")) => Ok(()),
                 _ => Err("a varying `distance` needs `from`: [x, y, z] at the end of the edge where `start` applies".into()),
             }
         }

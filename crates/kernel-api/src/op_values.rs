@@ -202,6 +202,12 @@ impl EdgeReach {
     pub fn is_constant(&self) -> bool {
         self.start == self.end
     }
+
+    /// Whether the two move an edge alike: the same distances, and, where they vary along the
+    /// edge, from the same end (`from` is not read where the distance is the same all along it).
+    pub fn same_as(&self, other: &EdgeReach) -> bool {
+        self.start == other.start && self.end == other.end && (self.is_constant() || self.from == other.from)
+    }
 }
 
 /// How far an extension goes, over a build's body `B`.

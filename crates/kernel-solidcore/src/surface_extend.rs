@@ -200,7 +200,7 @@ pub fn extend_surface_each(body: &Body, at: &[Vec3], reaches: &[EdgeReach], opts
     // One constant for every edge: main's extension, the same call.
     if let [first, rest @ ..] = reaches
         && first.is_constant()
-        && rest.iter().all(|r| r == first)
+        && rest.iter().all(|r| r.same_as(first))
     {
         return extend_surface_noted(body, at, &ExtendOptions { limit: ExtendLimit::Distance(first.start), ..*opts });
     }
@@ -5620,8 +5620,8 @@ mod tests {
         let two = extend_surface(&one, &at[1..], &law(0.0, ExtendLimit::Distance(5.0))).unwrap();
         assert_eq!((out.face_count(), out.edge_count()), (two.face_count(), two.edge_count()));
         let same = [EdgeReach::constant(4.0); 2];
-        let (each, _) = extend_surface_each(&s, &at, &same, &law(0.0, ExtendLimit::Distance(1.0))).unwrap();
-        let one = extend_surface(&s, &at, &law(0.0, ExtendLimit::Distance(4.0))).unwrap();
+        let (each, _) = extend_surface_each(&s, &at, &same, &natural(1.0)).unwrap();
+        let one = extend_surface(&s, &at, &natural(4.0)).unwrap();
         assert_eq!(format!("{:?}", each.record()), format!("{:?}", one.record()), "one constant is the extension by it");
         for bad in [EdgeReach { start: -1.0, end: 2.0, from: Some(at[0]) }, EdgeReach { start: 0.0, end: 0.0, from: Some(at[0]) }] {
             let e = extend_surface_each(&s, &at, &[bad, EdgeReach::constant(1.0)], &natural(1.0)).unwrap_err();

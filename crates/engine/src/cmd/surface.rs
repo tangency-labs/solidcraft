@@ -7062,8 +7062,10 @@ mod tests {
     /// 32.5, 25 high, (20 + 32.5) / 2 · 25 = 656.25, reaching x = 32.5. Started from the other end,
     /// (20, 20), the slanted line runs from (30, 0) to (20, 20), x = 30 − y / 2, meeting y = 25 at
     /// 17.5: (30 + 17.5) / 2 · 25 = 593.75, reaching x = 30. Saved as one `tapers` entry; reopened
-    /// the same. Refused: a distance that varies along an edge of a curved sheet (not supported
-    /// yet), and distances that turn the outline over: the trapezoid (0, 0), (20, 0), (12, 10),
+    /// the same. `{start: 5, end: "5"}` is 5 all along, with no `from` (20 × 25 = 500). Refused:
+    /// a distance that varies along an edge of a curved sheet (not supported yet), a moved edge
+    /// left parallel to its neighbour (the triangle below), and distances that turn the outline
+    /// over: the trapezoid (0, 0), (20, 0), (12, 10),
     /// (8, 10), whose sides meet at (10, 12.5), its top moved 20 (past that point) while its
     /// bottom moves 1.
     #[test]
@@ -7096,6 +7098,34 @@ mod tests {
         let varying = json!({"start": 1, "end": 3, "from": [10, 0, 0]});
         let err = c.execute("surface.extend", &json!({"body": "Strip", "edges": [[10, 0, 10]], "distance": varying})).unwrap_err().to_string();
         assert!(err.contains("not supported yet: a distance that varies along an edge"), "{err}");
+
+        // one length at both ends, written two ways, is one distance all along: no `from` needed
+        let mut one = Session::default();
+        sheet_20(&mut one);
+        run(&mut one, "surface.extend", json!({"body": "Sheet", "edges": [[20, 10, 0]], "distance": {"start": 5, "end": "5"}, "name": "One"}));
+        assert!((area(&one, "Sheet") - 500.0).abs() < 1e-9, "{}", area(&one, "Sheet"));
+        assert!(saved_feature(&one, "One").get("tapers").is_none());
+
+        // a moved edge parallel to its neighbour never meets it: the triangle (0, 0), (10, 0),
+        // (0, 10), its bottom from 1 at (0, 0) to 11 at (10, 0), runs through (0, −1) and
+        // (10, −11), parallel to the diagonal x + y = 10: refused. From 1 to 6 it is
+        // y = −1 − x / 2, meeting the diagonal at (22, −12): the triangle (0, −1), (22, −12),
+        // (0, 10), of area 22 · 11 / 2 = 121.
+        let triangle = |s: &mut Session| {
+            run(s, "sketch.create", json!({"plane": "XY", "name": "T"}));
+            run(s, "sketch.line", json!({"points": [[0, 0], [10, 0], [0, 10]], "closed": true, "infer": false}));
+            run(s, "sketch.finish", json!({}));
+            run(s, "surface.patch", json!({"sketch": "T", "body_name": "Tri"}));
+        };
+        let mut t = Session::default();
+        triangle(&mut t);
+        let err = t
+            .execute("surface.extend", &json!({"body": "Tri", "edges": [[5, 0, 0]], "distance": {"start": 1, "end": 11, "from": [0, 0, 0]}}))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("parallel to the edge beside it"), "{err}");
+        run(&mut t, "surface.extend", json!({"body": "Tri", "edges": [[5, 0, 0]], "distance": {"start": 1, "end": 6, "from": [0, 0, 0]}}));
+        assert!((area(&t, "Tri") - 121.0).abs() < 1e-9, "{}", area(&t, "Tri"));
 
         // distances that turn the outline over are refused
         let mut f = Session::default();
