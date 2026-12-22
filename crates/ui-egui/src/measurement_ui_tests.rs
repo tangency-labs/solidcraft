@@ -250,6 +250,70 @@ fn measurement_axis_distances_follow_the_upstream_centre_min_and_max_choices() {
     }
 }
 
+/// The facing sides of two 10 mm cubes, level and 12 apart; the upper cube stands 3 along x and 4
+/// along y clear of the lower one, so their nearest corners are 13 apart.
+pub(crate) fn offset_parallel_faces(h: &mut Harness) -> Vec<Sel> {
+    level_cube_faces(h, [("Low", [0.0, 0.0, 0.0], [5.0, 5.0, 10.0]), ("High", [13.0, 14.0, 22.0], [18.0, 19.0, 22.0])])
+}
+
+/// Two 10 mm cubes, each by its name, its lowest corner and a point on the level face to pick.
+fn level_cube_faces(h: &mut Harness, cubes: [(&str, [f64; 3], [f64; 3]); 2]) -> Vec<Sel> {
+    for (name, corner, _) in cubes {
+        let cube = json!({"length":10,"width":10,"height":10,"corner":corner,"operation":"new_body","body_name":name});
+        h.app.run("solid.box", cube).unwrap();
+    }
+    let st = crate::open_meshing::session_world(&h.app.session);
+    cubes
+        .into_iter()
+        .map(|(name, _, point)| {
+            let point = cad_values::Vec3::from(point);
+            let mesh = st.body(name).unwrap().mesh();
+            let level = |t: &[cad_values::Vec3; 3]| t.iter().all(|p| (p.z - point.z).abs() < 1e-9);
+            let (_, face) = mesh.triangles.iter().zip(&mesh.tri_face).find(|(t, _)| mesh.tri(t).is_some_and(|t| level(&t))).unwrap();
+            Sel::Face { body: name.into(), index: *face as usize, point }
+        })
+        .collect()
+}
+
+/// Two parallel flat faces show the distance square to them first, with the nearest points'
+/// distance under it to choose instead (#35946). Faces in one plane keep their single distance.
+#[test]
+fn parallel_faces_show_the_distance_between_their_planes_first() {
+    let measured = |faces: fn(&mut Harness) -> Vec<Sel>| {
+        let mut h = Harness::new();
+        h.app.preferences.language = "en".into();
+        h.app.home.open = false;
+        h.app.set_origin_shown(false);
+        h.app.ui.show_browser = false;
+        h.app.session.selection = faces(&mut h);
+        h.app.start("inspect.measure");
+        h.call("ui.view", json!({"view":"fit"}));
+        h
+    };
+    let mut h = measured(|h| level_cube_faces(h, [("Low", [0.0, 0.0, 0.0], [5.0, 5.0, 10.0]), ("Side", [15.0, 0.0, 0.0], [20.0, 5.0, 10.0])]));
+    let texts = painted_text(&mut h);
+    for text in ["Distance", "5.00 mm", "X: 5.00 mm"] {
+        assert!(texts.iter().any(|t| t == text), "{text}: {texts:?}");
+    }
+    assert!(crate::scenario::handle_at("measure:copy:distance").is_some(), "the one Distance row");
+    assert!(h.widget("Perpendicular distance").is_none() && h.widget("Min").is_none(), "nothing to choose: {texts:?}");
+
+    let mut h = measured(offset_parallel_faces);
+    let texts = painted_text(&mut h);
+    for text in ["Perpendicular distance", "12.00 mm", "13.00 mm", "X: 0.00 mm", "Y: 0.00 mm", "Z: 12.00 mm"] {
+        assert!(texts.iter().any(|t| t == text), "{text}: {texts:?}");
+    }
+    let [_, plane_y] = h.widget("Perpendicular distance").expect("the distance between the planes");
+    let [x, y] = h.widget("Min").expect("the nearest points' distance");
+    assert!(plane_y < y, "the distance between the planes comes first");
+    assert!(crate::scenario::handle_at("measure:copy:plane_distance").is_some(), "it can be copied, as a pair's one distance can");
+    h.call("ui.click", json!({"x":x,"y":y}));
+    let texts = painted_text(&mut h);
+    for text in ["X: 3.00 mm", "Y: 4.00 mm", "Z: 12.00 mm"] {
+        assert!(texts.iter().any(|t| t == text), "{text}: {texts:?}");
+    }
+}
+
 #[test]
 fn measurement_axis_distances_show_absolute_world_components_in_every_view() {
     for reverse in [false, true] {

@@ -643,6 +643,96 @@ fn two_bodies_measure_the_distance_between_the_bodies() {
     assert!(r.get("closest_exact").is_none(), "{r}");
 }
 
+/// A 10 mm cube with its lowest corner at `corner`, as a body of its own.
+fn cube_at(s: &mut Session, name: &str, corner: [f64; 3]) {
+    run(s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": corner, "operation": "new_body", "body_name": name}));
+}
+
+fn face_by_point(body: &str, point: [f64; 3]) -> Value {
+    json!({"type": "face", "body": body, "point": point})
+}
+
+/// Checks two flat faces, picked in either order: `gap` square to them, `nearest` between their
+/// nearest points, and which of the two is the one to read. Both planes are level (square to Z).
+fn check_level_faces(s: &mut Session, a: Value, b: Value, gap: f64, nearest: f64, read: &str) {
+    for items in [vec![a.clone(), b.clone()], vec![b.clone(), a.clone()]] {
+        let first_z = items[0]["point"][2].as_f64().unwrap();
+        let r = measure(s, items);
+        assert!(close(&r["plane_distance"], gap, 1e-9), "square to the faces: {r}");
+        assert!(close(&r["distance_mm"], nearest, 1e-9) && close(&r["min"], nearest, 1e-9), "nearest points: {r}");
+        assert_eq!(r["measure"], read, "{r}");
+        let from: Vec3 = serde_json::from_value(r["plane_from"].clone()).unwrap();
+        let to: Vec3 = serde_json::from_value(r["plane_to"].clone()).unwrap();
+        assert!((from.z - first_z).abs() < 1e-9, "it starts on the first face: {r}");
+        assert!((to.x - from.x).abs() < 1e-9 && (to.y - from.y).abs() < 1e-9, "it runs square to the faces: {r}");
+        assert!(((to.z - from.z).abs() - gap).abs() < 1e-9, "{r}");
+    }
+}
+
+/// Two parallel flat faces measure the distance between their planes beside the one between their
+/// nearest points (#35946). The upper cube stands 3 along x, 4 along y and 12 up from the lower
+/// one's top corner: the planes are 12 apart, the corners sqrt(3^2 + 4^2 + 12^2) = 13.
+#[test]
+fn parallel_flat_faces_measure_the_distance_between_their_planes() {
+    let mut s = Session::default();
+    cube_at(&mut s, "Low", [0.0, 0.0, 0.0]);
+    cube_at(&mut s, "High", [13.0, 14.0, 22.0]);
+    cube_at(&mut s, "Side", [15.0, 0.0, 0.0]);
+    let low_top = face_by_point("Low", [5.0, 5.0, 10.0]);
+    check_level_faces(&mut s, low_top.clone(), face_by_point("High", [18.0, 19.0, 22.0]), 12.0, 13.0, "plane");
+    // Faces looking the same way: the upper cube's top is 22 above, sqrt(9 + 16 + 484) from corner to corner.
+    check_level_faces(&mut s, low_top.clone(), face_by_point("High", [18.0, 19.0, 32.0]), 22.0, 509_f64.sqrt(), "plane");
+    // Over each other, the two distances are one.
+    check_level_faces(&mut s, low_top.clone(), face_by_point("Low", [5.0, 5.0, 0.0]), 10.0, 10.0, "min");
+    // In one plane, 5 apart: nothing between the planes, so the gap between the faces is the one to read.
+    check_level_faces(&mut s, low_top, face_by_point("Side", [20.0, 5.0, 10.0]), 0.0, 5.0, "min");
+}
+
+/// The same faces on a placed component (#35946). The part is moved into place, then turned half
+/// round about its own middle, so the face looking down is the one its design has on top.
+#[test]
+fn parallel_flat_faces_of_a_placed_component_measure_where_it_stands() {
+    let mut s = Session::default();
+    cube_at(&mut s, "Low", [0.0, 0.0, 0.0]);
+    cube_at(&mut s, "High", [0.0, 0.0, 0.0]);
+    run(&mut s, "component.create", json!({"name": "Part", "parent": "root", "activate": false}));
+    run(&mut s, "component.move_bodies", json!({"bodies": ["High"], "component": "Part"}));
+    run(&mut s, "occurrence.ground", json!({"occurrence": "Part:1", "grounded": false}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [13, 14, 22]}));
+    run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "axis": [1, 0, 0], "angle": "180 deg", "origin": [18, 19, 27]}));
+    check_level_faces(&mut s, face_by_point("Low", [5.0, 5.0, 10.0]), face_by_point("High", [18.0, 19.0, 22.0]), 12.0, 13.0, "plane");
+}
+
+/// Only two parallel flat faces have a distance between planes: a tilted pair, a curved face, an
+/// edge and a datum plane measure as they did (#35946). The wedge's far side runs from (10, 10)
+/// to (0, 10.5), so it comes nearest its front side (y = 0) at 10.
+#[test]
+fn other_pairs_have_no_distance_between_planes() {
+    let mut s = Session::default();
+    run(&mut s, "sketch.create", json!({"plane": "XY"}));
+    for (a, b) in [([0.0, 0.0], [10.0, 0.0]), ([10.0, 0.0], [10.0, 10.0]), ([10.0, 10.0], [0.0, 10.5]), ([0.0, 10.5], [0.0, 0.0])] {
+        run(&mut s, "sketch.line", json!({"points": [a, b]}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"distance": "5 mm", "operation": "new_body"}));
+    let wedge = body(&s);
+    run(&mut s, "solid.cylinder", json!({"base": [-20, 5, 0], "radius": 3, "height": 5, "operation": "new_body", "body_name": "Pin"}));
+    let front = face_by_point(&wedge, [5.0, 0.0, 2.5]);
+    for (other, nearest, read) in [
+        (face_by_point(&wedge, [5.0, 10.25, 2.5]), 10.0, "min"),
+        (face_by_point("Pin", [-17.0, 5.0, 2.5]), 17.0, "center"),
+        (json!({"type": "edge", "body": wedge, "point": [10, 10, 2.5]}), 10.0, "min"),
+        (json!({"type": "plane", "name": "XZ"}), 0.0, "min"),
+    ] {
+        // The pin's nearest side is measured from the wedge's left side, x = 0.
+        let from = if read == "center" { face_by_point(&wedge, [0.0, 5.0, 2.5]) } else { front.clone() };
+        let r = measure(&mut s, vec![from, other]);
+        assert!(close(&r["distance_mm"], nearest, 1e-9), "{r}");
+        assert_eq!(r["measure"], read, "{r}");
+        assert!(["plane_distance", "plane_from", "plane_to"].iter().all(|key| r.get(*key).is_none()), "{r}");
+    }
+}
+
 /// A cylinder's top circle is as long as its circumference, in the same reply: the length
 /// comes from the exact circle, not from the polyline drawn for it, which runs inside it
 /// (#9086, the report's own cylinder).

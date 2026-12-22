@@ -7475,6 +7475,8 @@ fn update_measure(app: &SolveApp, d: &mut Dialog) {
 pub enum Shown {
     /// Centre to centre, or from a round item's axis.
     Centre,
+    /// Between the planes of two parallel flat faces.
+    Plane,
     /// Closest points.
     Min,
     /// Farthest points.
@@ -7489,17 +7491,25 @@ pub(crate) fn vec3_of(v: &Value) -> Option<Vec3> {
 }
 
 /// The distance shown for a measured pair: which one, its value and its two ends. The chosen
-/// one when the result has it, otherwise the result's default (centre, else the closest).
+/// one when the result has it, otherwise the result's default (centre, the distance between two
+/// parallel faces' planes, else the closest).
 pub(crate) fn shown_distance(r: &Value, show: Option<Shown>) -> Option<(Shown, f64, Vec3, Vec3)> {
     let get = |which: Shown| -> Option<(Shown, f64, Vec3, Vec3)> {
         let (d, from, to) = match which {
             Shown::Centre => ("center_distance", "center_from", "center_to"),
+            Shown::Plane => ("plane_distance", "plane_from", "plane_to"),
             Shown::Min => ("distance_mm", "from", "to"),
             Shown::Max => ("max", "max_from", "max_to"),
         };
         Some((which, r.get(d)?.as_f64()?, vec3_of(r.get(from)?)?, vec3_of(r.get(to)?)?))
     };
-    let default = if r.get("measure").and_then(Value::as_str) == Some("center") { Shown::Centre } else { Shown::Min };
+    let default = match r.get("measure").and_then(Value::as_str) {
+        Some("center") => Shown::Centre,
+        Some("plane") => Shown::Plane,
+        _ => Shown::Min,
+    };
+    // Two flat faces list no farthest distance: one chosen for an earlier pair doesn't carry over.
+    let show = show.filter(|which| default != Shown::Plane || *which != Shown::Max);
     show.and_then(get).or_else(|| get(default)).or_else(|| get(Shown::Min))
 }
 

@@ -923,7 +923,11 @@ the top level. With two items:
 - `center_distance` (with `center_from`, `center_to`): when an item is round, from its centre
   or axis: axis to axis for parallel axes, the closest distance between the axes otherwise,
   and axis to plane, line or point;
-- `measure`: the distance the Measure panel shows first (`center` where there is one, else `min`);
+- `plane_distance` (with `plane_from`, `plane_to`): between two parallel flat faces, the distance
+  between their planes, square to them (0 for faces in one plane). `min` is longer where the faces
+  don't overlap seen square on;
+- `measure`: the distance the Measure panel shows first (`center` where there is one, `plane` for
+  two parallel flat faces in different planes whose `min` is longer than `plane_distance`, else `min`);
 - `angle_deg` between two planar faces or straight edges.
 
 With three or more items, all round (circle or arc edges, cylinder faces) and with parallel

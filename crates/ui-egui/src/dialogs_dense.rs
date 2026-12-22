@@ -2836,7 +2836,8 @@ fn measure_spacing_rows(app: &SolveApp, host: &mut impl ToolBody, sp: &Value, du
 }
 
 /// The measurement in the dialog: each item's size, then the distance (a pair of round items
-/// offers centre to centre, closest and farthest), its ΔX/Y/Z and the angle between two items;
+/// offers centre to centre, closest and farthest; two parallel flat faces, whose planes are nearer
+/// than their closest points, offer both), its ΔX/Y/Z and the angle between two items;
 /// for three or more round items, their spacing ([`measure_spacing_rows`]).
 fn measure_rows(
     app: &SolveApp,
@@ -2897,17 +2898,25 @@ fn measure_rows(
     let distance = shown_distance(r, *show);
     let current = distance.as_ref().map(|(now, ..)| *now);
     if let Some((_, distance, a, b)) = distance {
-        if r.get("center_distance").is_some() {
-            for (which, label, key) in [
+        let planes = r["measure"] == "plane";
+        let choices = if r.get("center_distance").is_some() {
+            vec![
                 (Shown::Centre, crate::quick_measure::centre_distance_label(r), "center_distance"),
                 (Shown::Min, tr("Min"), "distance_mm"),
                 (Shown::Max, tr("Max"), "max"),
-            ] {
-                if let Some(value) = r.get(key).filter(|value| value.is_number()) {
-                    rows.push((key.to_owned(), label.to_owned(), primary_mm(value), secondary_mm(value), copy_mm(value), Some(which), false));
-                }
-            }
+            ]
+        } else if planes {
+            vec![(Shown::Plane, tr!("measure.plane_distance"), "plane_distance"), (Shown::Min, tr("Min"), "distance_mm")]
         } else {
+            Vec::new()
+        };
+        let single = choices.is_empty();
+        for (which, label, key) in choices {
+            if let Some(value) = r.get(key).filter(|value| value.is_number()) {
+                rows.push((key.to_owned(), label.to_owned(), primary_mm(value), secondary_mm(value), copy_mm(value), Some(which), planes));
+            }
+        }
+        if single {
             rows.push((
                 "distance".to_owned(),
                 solidcraft_ui_text::tr_label("Distance").to_owned(),

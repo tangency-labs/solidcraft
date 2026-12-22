@@ -1,0 +1,10 @@
+{
+  "en": { "measure.plane_distance": "Perpendicular distance" },
+  "ar": { "measure.plane_distance": "المسافة العمودية" },
+  "de": { "measure.plane_distance": "Senkrechter Abstand" },
+  "he": { "measure.plane_distance": "מרחק ניצב" },
+  "ja": { "measure.plane_distance": "垂直距離" },
+  "ko": { "measure.plane_distance": "수직 거리" },
+  "vi": { "measure.plane_distance": "Khoảng cách vuông góc" },
+  "zh": { "measure.plane_distance": "垂直距离" }
+}
