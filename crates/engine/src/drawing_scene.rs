@@ -1818,7 +1818,8 @@ fn draw(
                 }
                 Err(why) => return none(Status::Failed(why)),
             };
-            let owner = |at: usize| lines.lines.get(at).map(|line| (line.shown, line.source));
+            // Each stroke names what it draws of the part, which a section's cut body numbers afresh.
+            let owner = |at: usize| lines.lines.get(at).and_then(|line| Some((line.shown, set.part_source(line.shown, line.source)?)));
             let items = std::iter::repeat_n(None, under.len()).chain(drew.into_iter().map(|at| at.and_then(owner))).collect();
             group.items.splice(0..0, under);
             // A body the hatcher refused is drawn unhatched, and the view says so.

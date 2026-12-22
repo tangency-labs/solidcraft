@@ -1109,7 +1109,7 @@ fn faceted_flange_thread_preserves_thin_crest_boundaries() {
     let (start, end) = (cylinder.start - pitch, cylinder.end + pitch);
     let base = cylinder.axis_point + cylinder.axis * start;
     let plane = Plane { origin: base, x: cylinder.axis.cross(Vec3::new(1.0, 0.0, 0.0)).normalized().unwrap(), y: *cylinder.axis };
-    let groove = kernel::sweep_helix_mesh(&plane, &section, base, *cylinder.axis, pitch, (end - start) / pitch, 48).unwrap();
+    let groove = cad_geom::helix_mesh::sweep_helix_mesh(&plane, &section, base, *cylinder.axis, pitch, (end - start) / pitch, 48).unwrap();
     let cut = kernel::faceted_boolean(body, &groove, kernel::BoolOp::Cut, pitch * 0.005).unwrap().unwrap();
     assert!(cut.validity().is_empty(), "{:?}", cut.validity());
     let before = body.mesh(&solidcraft_kernel::MeshTolerance::chord(0.001)).unwrap().measure().volume;
@@ -1299,19 +1299,27 @@ fn per_turn(a: f64, b: f64, width: impl Fn(f64) -> f64) -> f64 {
 
 #[test]
 fn modelled_external_threads_m3_to_m20() {
-    let h = |p: f64| p * 3f64.sqrt() / 2.0;
     let slope = (PI / 6.0).det_tan();
     for (d, p) in SIZES {
         let mut s = Session::default();
         let len = 4.0 * p;
         run(&mut s, "solid.cylinder", json!({"radius": d / 2.0, "height": len + 2.0, "body_name": "Shaft"}));
-        let before = volume(&mut s, "Shaft");
+        let before = exact_volume(&s, "Shaft");
         let th = run(&mut s, "solid.thread", json!({"face": [d / 2.0, 0, 1], "length": len, "modeled": true}));
         assert!(th["thread"].is_null(), "a modelled thread is real geometry, not an annotation: {th}");
-        let r_root = d / 2.0 - 5.0 * h(p) / 8.0;
-        let want = per_turn(r_root, d / 2.0, |r| p / 4.0 + 2.0 * (r - r_root) * slope) * len / p;
-        let got = before - volume(&mut s, "Shaft");
-        assert!((got - want).abs() < want * 0.03, "M{d}: removed {got}, ISO profile {want}");
+        assert_eq!(s.model.state().bodies.len(), 1, "{th}");
+        // ISO 68-1: depth h = 5H/8, root flat f = P/4, width w(x) = f + k*x,
+        // x = r - root, k = 2*tan(30°). Integrate 2π(root+x)*w(x) exactly.
+        let h = 5.0 * p * 3f64.sqrt() / 16.0;
+        let root = d / 2.0 - h;
+        let (f, k) = (p / 4.0, 2.0 * slope);
+        let turn = 2.0 * PI * (root * f * h + (root * k + f) * h * h / 2.0 + k * h.det_powi(3) / 3.0);
+        let want = turn * len / p;
+        // The start runs past the free end; the other end is inside the shaft, with
+        // no runout. The free-end and terminal half-sections of the symmetric sweep
+        // cancel exactly, so the removed volume is the ISO integral over the length.
+        let got = before - exact_volume(&s, "Shaft");
+        assert!((got - want).abs() <= 1e-9 * want, "M{d}: removed {got}, ISO profile {want}");
     }
 }
 
@@ -3277,6 +3285,48 @@ fn a_chamfered_tip_tapers_the_last_teeth() {
     }
 }
 
+/// The M10 groove stays outside radius 4 mm (basic root radius 4.188 mm). A 1.5 mm
+/// chamfer at 45° leaves radius 3.75 mm a quarter millimetre in from the far end.
+/// Only the far probe should therefore be outside, in either direction.
+#[test]
+fn thread_end_chamfer_follows_the_start_side_and_survives_reopen() {
+    use solidcraft_kernel::PointClass;
+    for (from, start, far, modeled, offset) in [(0, 0.25, 9.75, false, 0), (10, 9.75, 0.25, false, 2), (10, 9.75, 0.25, true, 0)] {
+        let mut s = Session { param_check: crate::schema::ParamCheck::Strict, ..Session::default() };
+        run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 10, "body_name": "Stud"}));
+        run(
+            &mut s,
+            "solid.thread",
+            json!({
+                "face": [5, 0, 5], "designation": "M10", "from": [5, 0, from], "offset": offset,
+                "tip": "end", "chamfer_depth": 1.5, "chamfer_angle": "45 deg", "modeled": modeled
+            }),
+        );
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        for session in [&s, &reopened] {
+            let state = session.model.state();
+            let body = &state.body("Stud").unwrap().body;
+            assert!(body.validity().is_empty());
+            assert_eq!(body.classify_point(Vec3::new(4.0, 0.0, start)).unwrap(), PointClass::Inside);
+            assert_eq!(body.classify_point(Vec3::new(4.0, 0.0, far)).unwrap(), PointClass::Outside);
+        }
+    }
+}
+
+/// A thread starting at the free top stops inside the shaft or at the collar.
+/// Neither case may silently fall back to chamfering the start.
+#[test]
+fn thread_end_chamfer_requires_a_free_far_end() {
+    for (length, modeled) in [(10, false), (25, true)] {
+        let mut s = shaft_on_collar();
+        let before = s.doc.to_json();
+        let p = json!({"face": [5, 0, 25], "designation": "M10", "from": [5, 0, 35], "length": length, "modeled": modeled, "tip": "end"});
+        let err = s.execute("solid.thread", &p).unwrap_err().to_string();
+        assert!(err.contains("far end of the thread is not a free end"), "{err}");
+        assert_eq!(s.doc.to_json(), before);
+    }
+}
+
 /// `tip: start` chamfers only the end the thread starts from: on a stud started from its top, the
 /// top is chamfered down to d3 and the bottom stays as cut. A start against a shoulder is no free
 /// end and is refused; `both` there chamfers the one free end.
@@ -4233,11 +4283,18 @@ fn a_hole_open_along_the_thread_is_not_filled_in() {
         ("counterbored", counterbored, part_way([6.0, 0.0, 5.0], [6.0, 0.0, 0.0])),
         ("cross-drilled", cross_drilled, part_way([6.0, 0.0, 15.0], [6.0, 0.0, 20.0])),
     ] {
-        let before = volume(&mut s, "Blk");
+        let before = exact_volume(&s, "Blk");
         let made = s.execute("solid.thread", &p).unwrap_or_else(|e| panic!("{what}: {e}"));
         let warning = made["feature"].as_u64().and_then(|f| s.model.result(f)).and_then(|r| r.warning.clone());
         assert!(warning.is_none(), "{what}: {warning:?}");
-        assert!(volume(&mut s, "Blk") > before + 1.0, "{what}: the hole was not filled in");
+        if what == "chamfered" {
+            // The 1 mm, 45° chamfer joins r=6 at z=19 to r=7 at z=20.
+            // At z=19.5 its exact radius is 6.5: r=6.25 is strictly in air.
+            // Narrowing the cylindrical wall must preserve this opening.
+            let state = s.model.state();
+            assert_eq!(state.body("Blk").unwrap().body.classify_point(Vec3::new(6.25, 0.0, 19.5)).unwrap(), solidcraft_kernel::PointClass::Outside);
+        }
+        assert!(exact_volume(&s, "Blk") > before + 1.0, "{what}: the hole was not filled in");
         assert!((across_crests(&s, "Blk") - minor).abs() < 1e-6, "{what}: {}", across_crests(&s, "Blk"));
     }
 }
