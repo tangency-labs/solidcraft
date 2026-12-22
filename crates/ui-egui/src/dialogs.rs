@@ -280,7 +280,7 @@ crate::dialog_descriptor::dialog_descriptors! {
         } => json!({"angle": angle, "direction_only": direction_only});
         // With a reference plane, the plane touches where the face turns towards it (#8822); with
         // a point, where the point is, following it round a smooth side (#26900).
-        TangentPlane("construct.plane.tangent", "TANGENT PLANE", [("Face", FACES, false), ("Reference plane", PLANES | PLANAR_FACES, false), ("At point", selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS, false)],
+        TangentPlane("construct.plane.tangent", "TANGENT PLANE", [("Face", FACES, false), ("Reference plane", PLANES | PLANAR_FACES, false), ("At point", selection::VERTICES | selection::POINTS | selection::CONSTRUCTION_POINTS | selection::SNAP_POINTS, false)],
             FeatureKind::ConstructionPlane { plane: PlaneRef::Tangent { angle, .. } }) {
             angle: String = "0 deg".into() => angle.as_ref().map_or_else(|| "0 deg".to_string(), ToString::to_string),
         } => json!({"angle": angle});
@@ -1256,8 +1256,13 @@ fn adopt_dialog(app: &mut SolveApp, mut prepared: solidcraft_engine::ComputedCom
         let offset = (id == crate::dialogs_offset_curve::COMMAND).then(|| crate::dialogs_offset_curve::status(&reply)).flatten();
         // The turns and pitch the helix made, which its end angle can round.
         let offset = offset.or_else(|| (id == crate::dialogs_helix::COMMAND).then(|| crate::dialogs_helix::status(&reply)).flatten());
+        // What an edit has to say of its feature: an older loft that follows its rails from now on.
+        // (One after the history marker is not built: the status of a finished command says that.)
+        let edited = (id == "timeline.redefine" && reply["rolled_back"] != json!(true))
+            .then(|| crate::tools::result_note(&reply).map(str::to_string))
+            .flatten();
         app.command_completed(&id, Ok(reply))?;
-        if let Some(why) = stop.or(offset) {
+        if let Some(why) = stop.or(offset).or(edited) {
             app.set_status(why, false);
         }
     }
@@ -18611,6 +18616,30 @@ mod construct_ask_tests {
         reopened.pick(&h.app.session, Sel::ConstructionPoint { name: "Q".into(), feature: None });
         let commands = preview_commands(&h.app, &reopened).expect("the edit forms a command");
         assert!(commands[0].1.to_string().contains("\"Q\""), "{commands:?}");
+    }
+
+    /// #36438: At point offers snap points, as Offset Plane's Through point does, and sends one as
+    /// the snap it is, so the plane follows the edge it was taken from.
+    #[test]
+    fn tangent_plane_takes_a_snap_point_at_point() {
+        use solidcraft_engine::snap::{SnapKind, SnapPoint};
+        let mut h = Harness::new();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 20, "corner": [0, 0, 0], "body_name": "B"})).unwrap();
+        h.step(&json!({"start": "construct.plane.tangent"})).unwrap();
+        h.frames(1);
+        // The middle of the front bottom edge, on the front face.
+        let middle = Vec3::new(20.0, 0.0, 0.0);
+        let edge = Sel::Edge { body: "B".into(), index: 0, point: Vec3::new(10.0, 0.0, 0.0) };
+        h.app.viewport.snapped = vec![(edge, SnapPoint { at: middle, kind: SnapKind::Middle, body: "B".into() })];
+        let d = h.app.dialog.as_mut().expect("the dialog opens");
+        d.inputs[0].items = vec![Sel::Face { body: "B".into(), index: 0, point: Vec3::new(20.0, 0.0, 10.0) }];
+        // A snap point is on no body: the row takes it only if it accepts snap points.
+        let sel = d.inputs[2].accepts(&Hit::Vertex { body: String::new(), point: middle }, None, |_, _| false).expect("At point takes a snap point");
+        d.active = 2;
+        d.pick(&h.app.session, sel);
+        assert_eq!(d.inputs[2].items.len(), 1);
+        let commands = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        assert_eq!(commands[0].1["point"]["type"], "snap", "{commands:?}");
     }
 
     /// #26900: At point is optional, so it takes no pick by itself: a reference plane picked keeps its

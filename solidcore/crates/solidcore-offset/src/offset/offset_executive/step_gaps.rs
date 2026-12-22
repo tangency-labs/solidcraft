@@ -35,6 +35,7 @@ use crate::error::{EntityRef, Failure, Result, Site, SolidError, TargetEdge, Tar
 use crate::geom::extent1d::Extent1d;
 use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
+use crate::geom::tol::contact_reach;
 use crate::kernel::Kernel;
 use crate::math::{det, max2, Point2, Point3, Vec2, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::BSplineCurve;
@@ -840,7 +841,7 @@ impl OffsetExecutive {
         let mut gone: BTreeSet<FaceId> = BTreeSet::new();
         let mut gone_orig: BTreeSet<FaceId> = BTreeSet::new();
         for &(face, _) in closed_edges {
-            if gone.contains(&face) || !face3::is_degenerate(kernel, b, face, false, None)? {
+            if gone.contains(&face) || !closes_to_nothing(kernel, b, face)? {
                 continue;
             }
             gone.insert(face);
@@ -1796,7 +1797,12 @@ impl OffsetExecutive {
             return Ok(false);
         }
         let (p, q) = (b.vertex(start)?, b.vertex(end)?);
-        let tol = max2(b.edge(e)?.tolerance, max2(p.tolerance, q.tolerance));
+        // (#32548) as long as the tolerance, to rounding, is within it: read sharply, the four
+        // sides of a square top that wide closed or stayed by their last digits
+        let tol = contact_reach(
+            max2(b.edge(e)?.tolerance, max2(p.tolerance, q.tolerance)),
+            max2(p.point.max_dimension(), q.point.max_dimension()),
+        );
         let at = p.point;
         // NaN refuses: a distance that is not finite is no closed edge
         let close = q.point.distance(at) <= tol;
@@ -1843,7 +1849,7 @@ impl OffsetExecutive {
                     of_e0 = true;
                 }
             }
-            if of_e0 && face3::is_degenerate(kernel, b, g, false, None)? {
+            if of_e0 && closes_to_nothing(kernel, b, g)? {
                 closes_a_face = true;
                 break;
             }
@@ -2013,6 +2019,38 @@ fn closed_back_across(
         return Ok(None);
     };
     Ok((once && back_edge == edge && back == this_orig).then_some(other))
+}
+
+/// Whether offset face `f` closed to nothing: `IsDegenerate`, or (not upstream, #32548) a
+/// flat face each of whose edges is within its tolerance as [`contact_reach`] reads it, which
+/// `IsDegenerate` reads sharply.
+///
+/// # Errors
+///
+/// Those of `IsDegenerate` and of the edge queries.
+fn closes_to_nothing(kernel: &Kernel, b: &mut Brep, f: FaceId) -> Result<bool> {
+    if face3::is_degenerate(kernel, b, f, false, None)? {
+        return Ok(true);
+    }
+    let flat = b
+        .face(f)?
+        .surface
+        .as_ref()
+        .is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_)));
+    let edges = face4::edges(b, f, None, false, None)?;
+    if !flat || edges.is_empty() {
+        return Ok(false);
+    }
+    for e in edges {
+        let (Some(curve), Some(v)) = (edge::curve(b, e)?, edge::start_vertex(b, e)?) else {
+            return Ok(false);
+        };
+        let reach = contact_reach(b.edge(e)?.tolerance, b.vertex(v)?.point.max_dimension());
+        if !curve.is_degenerate(kernel, reach, Some(&edge::interval(b, e)?))? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// (#1126) Whether an edge on `curve` whose two vertices met at a gap may be squeezed into
