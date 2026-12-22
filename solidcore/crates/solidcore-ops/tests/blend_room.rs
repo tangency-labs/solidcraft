@@ -2320,7 +2320,9 @@ fn a_strip_with_something_beside_it_is_not_cut_through_that() {
             );
             let left = strip_chamfer_bars()
                 .into_iter()
-                .fold(part, |p, bar| with_tool(p, bar, BooleanOp::Subtract));
+                .fold(part.copy().unwrap(), |p, bar| {
+                    with_tool(p, bar, BooleanOp::Subtract)
+                });
             let want = left.volume(1e-12).unwrap()
                 - match what {
                     "a third edge apart" => 20.0 * 4.5,
@@ -2334,6 +2336,7 @@ fn a_strip_with_something_beside_it_is_not_cut_through_that() {
             );
         }
 
+        let b = part;
         let sizes = vec![6.0; picks.len()];
         let made = blend(
             &b,
