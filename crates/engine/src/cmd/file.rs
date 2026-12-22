@@ -4624,9 +4624,22 @@ fn saved_geometry(s: &Session, design: &Document) -> Option<solidcraft_doc::Save
     s.model.saved_if_checked(design).or_else(|| s.model.saved_unchecked(design))
 }
 
-/// [`saved_geometry`] without waiting for the imports' checks ([`solidcraft_doc::Model::saved_now`]).
+/// The model of `design` to keep a copy of for the next open: [`saved_geometry`] without waiting
+/// for the imports' checks ([`solidcraft_doc::Model::saved_now`]). None when the copy could not be
+/// kept for its size.
 pub(super) fn saved_geometry_now(s: &Session, design: &Document) -> Option<(solidcraft_doc::SavedModel, solidcraft_doc::PendingChecks)> {
+    kept_copy(s, design, solidcraft_io::max_model_records())
+}
+
+/// [`saved_geometry_now`] for a copy whose records can take `limit` bytes as text.
+fn kept_copy(s: &Session, design: &Document, limit: usize) -> Option<(solidcraft_doc::SavedModel, solidcraft_doc::PendingChecks)> {
     if s.active_sketch.is_some() || s.moved_uncaptured() || s.model.state().bodies.is_empty() {
+        return None;
+    }
+    // Its sketches alone are more than a kept copy holds: making the copy took several times the
+    // memory of opening the design, and then it was not kept (#37011).
+    if !s.model.final_sketches_fit(limit) {
+        log::info!("the opened design's model is too large to keep a copy of");
         return None;
     }
     s.model.saved_now(design)
@@ -10040,6 +10053,24 @@ Shape { geometry Box { size 2 2 2 } }",
         }
         assert!(!copy.exists() && !stl.exists());
         assert_eq!(provisional.world_state().unwrap().bodies.len(), shown);
+    }
+
+    /// No copy is made of an opened model whose sketches alone are more than a copy holds
+    /// (#37011): it took several times the memory of the open, and was then not kept. One the
+    /// limit has room for is made as before.
+    #[test]
+    fn no_copy_is_made_of_a_model_whose_sketches_are_too_large_to_keep() {
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY"})).unwrap();
+        s.execute("sketch.line", &json!({"points": [[0, 0], [40, 10]]})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.box", &json!({"length": 10, "width": 20, "height": 30})).unwrap();
+        let (saved, _) = saved_geometry_now(&s, &s.doc).expect("an ordinary design is kept");
+        let sketches = saved.records["sketches"].as_array().unwrap();
+        let text: usize = sketches.iter().map(|r| serde_json::to_vec(&r["sketch"]).unwrap().len()).sum();
+        assert!(!sketches.is_empty() && text > 0);
+        assert!(kept_copy(&s, &s.doc, text).is_some(), "the sketches are just what the limit allows");
+        assert!(kept_copy(&s, &s.doc, text - 1).is_none(), "the sketches alone are past the limit");
     }
 
     /// A design whose file keeps no model this build takes (saved without one, or another build
