@@ -16534,3 +16534,79 @@ fn clean_body_boolean_failure_keeps_mains_error_unchanged() {
         "clean body failure must keep main's LoopLeftOpen error unchanged, got: {err:?}"
     );
 }
+
+/// solidcraft#29892: two tori about one axis (R 30, r 8 and R 30, r 8 or 6), the second `h` up the
+/// axis, cross in two circles about it. By hand, with the tubes' centres `h` apart, the circles
+/// lie at z = (h² + r₁² - r₂²) / (2 h) over the first's middle and at R ± w, w = √(r₁² - z²).
+/// The edges there are stored as those circles, at the origin, turned, and turned far away,
+/// where they were curves fitted to them. What the two share is the lens of the two tubes'
+/// sections turned about the axis (Pappus: the lens is symmetric about rho = R), so its volume
+/// is 2 π R times the two circular segments, r² (x - sin x) / 2 each, x = 2 asin(w / r).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn coaxial_tori_cross_in_stored_circles() {
+    use solidcore::curve::curve::CurveKind;
+
+    all_fixes();
+    let (major, r1) = (30.0, 8.0);
+    let turn = |angle| solidcore_ops::affine::rotation([0.0; 3], [1.0, 2.0, 3.0], angle).unwrap();
+    let segment = |r: f64, w: f64| {
+        let x = 2.0 * det::asin(w / r);
+        r * r * (x - det::sin(x)) / 2.0
+    };
+    for (r2, h) in [(8.0f64, 15.0f64), (6.0, 13.0)] {
+        let z = (h * h + r1 * r1 - r2 * r2) / (2.0 * h);
+        let w = (r1 * r1 - z * z).sqrt();
+        let shared = TAU * major * (segment(r1, w) + segment(r2, w));
+        let tubes = 2.0 * PI * PI * major * (r1 * r1 + r2 * r2);
+        for (at, turned) in [
+            ([0.0; 3], false),
+            ([0.0; 3], true),
+            ([1e4, -2e4, 5e3], true),
+        ] {
+            let tori = || {
+                let a = solidcore_ops::make_torus(at, major, r1).unwrap();
+                let b = solidcore_ops::make_torus([at[0], at[1], at[2] + h], major, r2).unwrap();
+                if turned {
+                    a.transform(&turn(0.7)).unwrap();
+                    b.transform(&turn(0.7)).unwrap();
+                }
+                (a, b)
+            };
+            for (op, want) in [
+                (BooleanOp::Intersect, shared),
+                (BooleanOp::Union, tubes - shared),
+            ] {
+                let what = format!("r {r2} at {at:?} turned {turned} {op:?}");
+                let (a, b) = tori();
+                let d = boolean(a, b, op).unwrap().unwrap();
+                assert!(d.is_manifold_solid().unwrap(), "{what}");
+                assert_eq!(d.check(CheckLevel::All).unwrap().failures, 0, "{what}");
+                assert_eq!(d.solid_count().unwrap(), 1, "{what}");
+                let got = volume(&d);
+                assert!((got - want).abs() <= 1e-7 * want, "{what}: {got} {want}");
+                if turned {
+                    d.transform(&turn(-0.7)).unwrap();
+                }
+                let (_, brep) = common::kernel_copy(&d);
+                let mut rings: Vec<f64> = Vec::new();
+                for e in brep.edges().ids() {
+                    let curve = brep.edge(e).unwrap().curve.as_ref().unwrap();
+                    let CurveKind::Ellipse(c) = curve.kind() else {
+                        panic!("{what}: an edge that is no stored circle");
+                    };
+                    let o = c.position().origin();
+                    let on_axis = det::hypot(o.x - at[0], o.y - at[1]) < 1e-9;
+                    if c.is_circle() && on_axis && (o.z - at[2] - z).abs() < 1e-9 {
+                        rings.push(c.x_radius());
+                    }
+                }
+                rings.sort_by(f64::total_cmp);
+                assert_eq!(rings.len(), 2, "{what}: {rings:?}");
+                for (ring, want) in rings.iter().zip([major - w, major + w]) {
+                    assert!((ring - want).abs() < 1e-9, "{what}: {ring} {want}");
+                }
+            }
+        }
+    }
+}

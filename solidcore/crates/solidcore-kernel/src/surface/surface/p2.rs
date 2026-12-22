@@ -83,7 +83,7 @@
 //!   first runs the torus's special cases (`torus_special_cases_into`, which also take a
 //!   cylinder) with the torus first and swaps the UV curves, so both orders take the same
 //!   closed form; upstream's dispatch of the first surface has no torus case, and the
-//!   torus's own takes no cylinder.
+//!   torus's own takes no cylinder and no second torus.
 //! - **Touching loops** (not upstream, WR-405, tangency-labs/solidcore#892):
 //!   `create_plane_with_3d_curves`
 //!   joins a loop touching another loop of its face at a vertex into that loop
@@ -6279,7 +6279,10 @@ pub fn base_global_surface_intersect_in<O: SolutionObject + Copy + PartialEq>(
 ///
 /// Not upstream: a cylinder takes the cone's case (an `SmCylinder` is not `SmCone_TYPE`
 /// there and goes to the general intersection), so a torus and a cylinder about one axis
-/// meet in their exact circles.
+/// meet in their exact circles. So do two tori about one axis (an `SmTorus` is not
+/// `SmSurfOfRevolution_TYPE` there), whose crossings were fitted curves
+/// (tangency-labs/solidcraft#29892). Two tori that share a stretch of their tubes keep the
+/// general intersection, which gives that region its UV curves.
 #[allow(clippy::too_many_arguments)]
 fn torus_special_cases_into(
     t: &Torus,
@@ -6325,6 +6328,15 @@ fn torus_special_cases_into(
         )?,
         SurfaceKind::Sphere(o) => revolved(o.as_ref(), out)?,
         SurfaceKind::Cone(o) => revolved(o.as_ref(), out)?,
+        SurfaceKind::Torus(o) => {
+            revolved(o.as_ref(), out)?
+                || out.curve_types.iter().any(|ty| {
+                    matches!(
+                        ty,
+                        TsectCurveType::RegionBoundary | TsectCurveType::Coincident
+                    )
+                })
+        }
         // (IntersectWithSurfOfRevolution checks the generator itself)
         SurfaceKind::SurfOfRevolution(o) => intersect_revolved_into(
             t,
@@ -11515,6 +11527,150 @@ mod order_dependence_tests {
             &[(-z, rho), (z, rho)],
         ));
         assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// The torus of radii `major` and `minor` about the axis of `at`.
+    fn torus_at(k: &Kernel, at: &Axis2Placement, major: f64, minor: f64) -> Surface {
+        Surface::from(
+            Torus::create_canonical(k, at, major, minor, TorusOptions::default(), None).unwrap(),
+        )
+    }
+
+    /// The intersection of two tori over their whole domains, `approx_tol` given or not.
+    fn torus_pair(
+        k: &Kernel,
+        a: &Surface,
+        b: &Surface,
+        approx_tol: Option<f64>,
+    ) -> SurfaceIntersection {
+        let (da, db) = (
+            a.natural_uv_domain_with_nurb(k).unwrap(),
+            b.natural_uv_domain_with_nurb(k).unwrap(),
+        );
+        a.global_surface_intersect(k, &da, b, &db, [false; 2], approx_tol, None)
+            .unwrap()
+    }
+
+    /// The general intersector's answer for the same pair, without the closed form.
+    fn torus_pair_in_general(
+        k: &Kernel,
+        a: &Surface,
+        b: &Surface,
+        approx_tol: Option<f64>,
+    ) -> SurfaceIntersection {
+        let (da, db) = (
+            a.natural_uv_domain_with_nurb(k).unwrap(),
+            b.natural_uv_domain_with_nurb(k).unwrap(),
+        );
+        base_global_surface_intersect_in::<crate::surface::surface::p4::NoObject>(
+            k, a, &da, b, &db, [false; 2], approx_tol, None, None,
+        )
+        .unwrap()
+    }
+
+    /// Two tori about one axis meet in circles about it, stored as circles, whichever comes
+    /// first and whichever way the second one's axis points. By hand, the first torus
+    /// (rho - 10)² + z² = 9 and the second (rho - R)² + (z - h)² = r²:
+    /// - R 10, r 3, h 4: z = 2, rho = 10 ± √5;
+    /// - R 10, r 2, h 4: z = (16 + 9 - 4) / 8 = 21 / 8, rho = 10 ± √(9 - (21 / 8)²);
+    /// - R 12, r 3, h 0: rho = 11, z = ±√8.
+    ///
+    /// Touching, they meet in one circle: from outside at R 10, r 3, h 6 (z = 3, rho = 10), and
+    /// from inside at R 10, r 2, h 1 (z = 3, rho = 10) and R 11, r 2, h 0 (z = 0, rho = 13).
+    #[test]
+    fn coaxial_tori_meet_in_their_exact_circles() {
+        // (R, r and h of the second torus; the circles' z and rho; how they meet)
+        type Row<'a> = ((f64, f64, f64), &'a [(f64, f64)], TsectCurveType);
+        let k = Kernel::default();
+        let first = torus(&k);
+        let (five, eight) = (5.0f64.sqrt(), 8.0f64.sqrt());
+        let (z, w) = (21.0 / 8.0, (9.0 - 21.0 * 21.0 / 64.0f64).sqrt());
+        let crossing = TsectCurveType::Crossing;
+        let tangent = TsectCurveType::Tangent;
+        let rows: [Row<'_>; 6] = [
+            (
+                (10.0, 3.0, 4.0),
+                &[(2.0, 10.0 - five), (2.0, 10.0 + five)],
+                crossing,
+            ),
+            ((10.0, 2.0, 4.0), &[(z, 10.0 - w), (z, 10.0 + w)], crossing),
+            ((12.0, 3.0, 0.0), &[(-eight, 11.0), (eight, 11.0)], crossing),
+            ((10.0, 3.0, 6.0), &[(3.0, 10.0)], tangent),
+            ((10.0, 2.0, 1.0), &[(3.0, 10.0)], tangent),
+            ((11.0, 2.0, 0.0), &[(0.0, 13.0)], tangent),
+        ];
+        // A loose bound, not a derived one, as in `typed_circle_failures`; where the circles
+        // touch, the point is good to the square root of the rounding only.
+        let bound = gamma(32) * 20.0;
+        let mut failures = Vec::new();
+        for ((major, minor, h), want, ty) in rows {
+            let bound = if ty == tangent { 1e-6 } else { bound };
+            for down in [false, true] {
+                let y = if down { -Vec3::Y } else { Vec3::Y };
+                let at = Axis2Placement::new(Point3::new(0.0, 0.0, h), Vec3::X, y);
+                let second = torus_at(&k, &at, major, minor);
+                for (order, out) in [
+                    ("first", torus_pair(&k, &first, &second, None)),
+                    ("second", torus_pair(&k, &second, &first, None)),
+                ] {
+                    let what = format!("R {major} r {minor} h {h}, down {down}, {order}");
+                    let circles = out.curves_3d.iter().all(|c| match c.kind() {
+                        CurveKind::Ellipse(e) => e.is_circle(),
+                        _ => false,
+                    });
+                    if !circles || out.curve_types != vec![ty; want.len()] {
+                        failures.push(format!("{what}: circles {circles}, {:?}", out.curve_types));
+                        continue;
+                    }
+                    let found = points(&k, &out);
+                    for (z, rho) in want {
+                        let off = |p: &Point3| det::hypot(det::hypot(p.x, p.y) - rho, p.z - z);
+                        let on = found
+                            .iter()
+                            .filter(|c| c.iter().all(|p| off(p) <= bound))
+                            .count();
+                        if on != 1 {
+                            failures.push(format!("{what}: {on} circles at z {z}, rho {rho}"));
+                        }
+                    }
+                }
+            }
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// Only tori about one axis take the closed form. Its limit is the other revolved pairs':
+    /// axes parallel, and apart by no more than a hundredth of the tolerance. Given 1e-3, a
+    /// second torus 0.9e-5 off the first's axis meets it in circles, and one 1.1e-5 off it,
+    /// or on it but tilted by a thousandth, has the general intersector's curves to the last
+    /// bit. So does a torus met by its own copy, which shares its whole surface.
+    #[test]
+    fn tori_off_one_axis_or_the_same_keep_the_general_intersection() {
+        let k = Kernel::default();
+        let first = torus(&k);
+        let tol = Some(1e-3);
+        let placed = |x: f64, z: f64, tilt: f64| {
+            let across = Vec3::new(det::cos(tilt), 0.0, det::sin(tilt));
+            let at = Axis2Placement::new(Point3::new(x, 0.0, z), across, Vec3::Y);
+            torus_at(&k, &at, 10.0, 3.0)
+        };
+        let near = torus_pair(&k, &first, &placed(0.9e-5, 4.0, 0.0), tol);
+        assert_eq!(near.curves_3d.len(), 2);
+        for c in &near.curves_3d {
+            assert!(matches!(c.kind(), CurveKind::Ellipse(_)));
+        }
+        for (what, second) in [
+            ("off the axis", placed(1.1e-5, 4.0, 0.0)),
+            ("tilted", placed(0.0, 4.0, 1e-3)),
+            ("the same torus", placed(0.0, 0.0, 0.0)),
+        ] {
+            let (got, want) = (
+                torus_pair(&k, &first, &second, tol),
+                torus_pair_in_general(&k, &first, &second, tol),
+            );
+            assert_eq!(points(&k, &got), points(&k, &want), "{what}");
+            assert_eq!(got.curve_types, want.curve_types, "{what}");
+        }
     }
 
     /// A sphere and a cylinder of its radius about one axis touch along the sphere's

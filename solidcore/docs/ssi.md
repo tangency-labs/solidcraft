@@ -323,7 +323,8 @@ flag saying whether the general intersector is still needed; when it is, `do_int
 first. Any other pair, and every B-spline, procedural blend, offset or curve-bounded surface, goes
 straight to the general intersector. A sphere takes a cylinder as it takes a cone, and a sphere,
 cone, cylinder or surface of revolution first runs the torus's cases against a torus second, with
-the UV curves swapped, so these pairs take the same closed form in either order. A surface of
+the UV curves swapped, so these pairs take the same closed form in either order. Two tori about
+one axis meet in their circles too, except where they share a stretch of their tubes. A surface of
 revolution or an extrusion first still sends a cylinder to the general intersector, though the
 cylinder first takes the closed form.
 
@@ -595,7 +596,7 @@ These are the pairs solved in closed form; every other pair is traced.
 | cylinder/cylinder | equal radii, axes meeting | two ellipses | same |
 | plane/surface of revolution | plane through the axis; square to it | the generator rotated in; circles | `surface/surf_of_revolution/p1.rs` |
 | revolution/revolution | same axis, planar generators | circles at the generators' intersections | `surf_of_revolution/p3.rs` |
-| torus/sphere, cone, cylinder or revolution | same axis, planar generators | circles at the generators' intersections, in either order | `surface/surface/p2.rs`, `torus_special_cases_into` |
+| torus/sphere, cone, cylinder, torus or revolution | same axis, planar generators | circles at the generators' intersections, in either order; two tori sharing a stretch of their tubes: the general intersector | `surface/surface/p2.rs`, `torus_special_cases_into` |
 | plane/extrusion, extrusion/extrusion or cylinder | extrusion parallel to the plane or to the other | lines along the extrusion | `surface/surf_of_extrusion/p2.rs` |
 | plane/torus | square to the axis; through it | circles; meridian circles | `surface/torus.rs` (plane side: `surface/plane/p2.rs`, WR-721) |
 
