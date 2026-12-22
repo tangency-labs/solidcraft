@@ -7031,7 +7031,7 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
         c.id.hash(&mut h);
         (std::sync::Arc::as_ptr(c.points.values()).cast::<f32>() as usize).hash(&mut h);
         [c.origin.x, c.origin.y, c.origin.z].map(f64::to_bits).hash(&mut h);
-        for col in &c.transform {
+        for col in &crate::point_clouds::previewed(app, c).transform {
             for v in col {
                 v.to_bits().hash(&mut h);
             }
@@ -8014,7 +8014,8 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
             return None;
         }
         let playing = |k: usize| app.tree.cloud_panel.as_ref().and_then(|p| p.playing(raw_cloud.id, k));
-        let cloud = crate::point_clouds::as_drawn(raw_cloud, playing);
+        let placed = crate::point_clouds::previewed(app, raw_cloud);
+        let cloud = crate::point_clouds::as_drawn(&placed, playing);
         let px = ((cloud.point_size as f32) * 0.5 + 2.0).max(6.0);
         let (a, b) = crate::pick_index::reach(proj, pos, px);
         if let Some((hit, dd)) =
@@ -14648,7 +14649,7 @@ fn usage_notice_pending(_app: &SolveApp) -> bool {
 pub(crate) fn transient_messages(app: &mut SolveApp, ui: &egui::Ui, viewport: Rect, readout: Option<Rect>) -> Vec<Rect> {
     app.record_viewport_module(ui.ctx(), "notices");
 
-    if app.computing_since().is_none() {
+    if app.computing_shown_since().is_none() {
         app.notice_frame.dismissed_computing = None;
     }
     let placement_hint = app.tool.as_ref().is_some_and(|tool| matches!(tool.cmd, "canvas.insert" | "canvas.decal"));
@@ -14659,7 +14660,7 @@ pub(crate) fn transient_messages(app: &mut SolveApp, ui: &egui::Ui, viewport: Re
     // toast and the agent's chip — where it has rows and room to draw them. A panel that cannot
     // fit must not take away the only control the toast and the chip still give.
     let panel = app.preferences.operations_panel && app.operations.rect.is_some();
-    let computing_since = app.computing_since().filter(|_| !panel);
+    let computing_since = app.computing_shown_since().filter(|_| !panel);
     let agent_computing = app.agent_computing().is_some() && !panel;
     // weld beads built off the window thread after a change: the welds drawn meanwhile are the old ones
     let welds_rebuilding = computing_since.is_none() && app.session.weld_beads_building();
@@ -15649,11 +15650,24 @@ fn points_2d(app: &SolveApp, painter: &egui::Painter, proj: &Proj, navigating: b
     }
     // No dot on a vertex of a body at 0%, which is not drawn.
     if let Some(items) = highlighted.as_deref() {
+        let preview_cloud = app.dialog.as_ref().and_then(|d| {
+            let crate::dialogs::Kind::ScanAlign(form) = &d.kind else { return None };
+            let source = app.session.doc.point_clouds.iter().find(|c| Some(c.id) == form.target_cloud)?;
+            match crate::point_clouds::previewed(app, source) {
+                std::borrow::Cow::Owned(cloud) => Some(cloud),
+                std::borrow::Cow::Borrowed(_) => None,
+            }
+        });
         for x in items {
-            if let Sel::Vertex { point, .. } | Sel::PointCloudPoint { point, .. } = x
-                && !matches!(x, Sel::Vertex { body, .. } if app.display_opacity(body) <= 0.0)
-                && let Some(p) = proj.to_screen(*point)
-            {
+            let point = match x {
+                Sel::Vertex { body, point } if app.display_opacity(body) > 0.0 => Some(*point),
+                Sel::PointCloudPoint { cloud, index, point } => match &preview_cloud {
+                    Some(c) if c.id == *cloud => c.world_point(*index),
+                    _ => Some(*point),
+                },
+                _ => None,
+            };
+            if let Some(p) = point.and_then(|point| proj.to_screen(point)) {
                 painter.circle(p, 4.0, t.sel_vertex, Stroke::new(1.5, t.sel_edge));
             }
         }
