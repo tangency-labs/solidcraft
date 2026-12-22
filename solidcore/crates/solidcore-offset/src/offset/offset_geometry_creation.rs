@@ -12837,9 +12837,11 @@ mod tests {
     #[test]
     fn a_half_replaced_mate_keeps_its_cause_and_is_passed_on() {
         // a refusal (not a defect: `ExtendedEdgeUntrimmed` is one), so its class decides
-        let refusal = || OffsetFailure::NotCertified {
+        let refusal = || OffsetFailure::Folds {
             face: FaceId::from_index(3),
             distance: 2.0,
+            largest: 1.5,
+            at: None,
         };
         let cause = failed(OP_MATE, refusal());
         assert!(cause.is_refusal());
