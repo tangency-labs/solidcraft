@@ -644,6 +644,18 @@ impl ModelBody {
         !self.is_open() && !self.is_closed_sheet()
     }
 
+    /// The body as exchange formats (STEP, IGES) should write it: a closed surface body whose
+    /// kernel record still carries a material region (`self.sheet`, #21969) gets its bounded
+    /// regions marked void so exporters write a closed-shell surface instead of a solid (#35269).
+    /// Every other body is borrowed as it is.
+    pub fn exchange_body(&self) -> std::result::Result<std::borrow::Cow<'_, Body>, solidcraft_kernel::KernelError> {
+        if self.is_closed_sheet() && !self.body.is_surface() {
+            Ok(std::borrow::Cow::Owned(self.body.as_closed_surface()?))
+        } else {
+            Ok(std::borrow::Cow::Borrowed(&self.body))
+        }
+    }
+
     fn is_open(&self) -> bool {
         let open = |b: &Body| {
             if b.is_mesh() {
@@ -671,19 +683,23 @@ impl ModelBody {
             let tol = (self.body.size() * 2e-3).max(1e-3);
             self.body.faces(tol).map(Arc::from)
         };
-        let (body, faces) = self.joint_faces.get_or_init(|| (self.body.clone(), measure()));
-        if body.same(&self.body) { faces.clone().map_err(Into::into) } else { measure().map_err(Into::into) }
+        if let Some((body, faces)) = self.joint_faces.get() {
+            return if body.same(&self.body) { faces.clone() } else { measure() }.map_err(Into::into);
+        }
+        let faces = measure();
+        if !matches!(&faces, Err(kernel::KernelError::Stopped(_))) {
+            let _ = self.joint_faces.set((self.body.clone(), faces.clone()));
+        }
+        faces.map_err(Into::into)
     }
 
     /// Face measurements ([`Body::faces`]) at chord tolerance `tol`, worked out once for this
-    /// geometry and tolerance. `Body::faces` meshes the whole body, and the viewport asks which
-    /// faces a feature changed at every rebuild of its highlight (every hover change): a picked
-    /// Move feature of a large assembly measured each moved body again each time, for seconds.
+    /// geometry and tolerance. The viewport asks which faces a feature changed at every rebuild
+    /// of its highlight (every hover change).
     ///
     /// A measurement depends on the body and the tolerance alone. Snapshots and scratch copies
     /// of this geometry share it; a geometry edit makes a new body, which is measured anew. The
-    /// last [`FACES_KEPT`] are kept. A failure is kept too: a body never changes in place, so
-    /// the same body fails the same way each time.
+    /// last [`FACES_KEPT`] are kept. A measurement that was stopped can be tried again.
     pub fn faces_at(&self, tol: f64) -> kernel::Result<Arc<[kernel::FaceInfo]>> {
         let key = tol.to_bits();
         let same = |k: &u64, body: &Body| *k == key && body.same(&self.body);
@@ -694,6 +710,9 @@ impl ModelBody {
         #[cfg(test)]
         cost_tests::count(|c| c.faces_at += 1);
         let found: kernel::Result<Arc<[kernel::FaceInfo]>> = self.body.faces(tol).map(Arc::from);
+        if matches!(&found, Err(kernel::KernelError::Stopped(_))) {
+            return found;
+        }
         if let Ok(mut list) = self.faces.lock() {
             list.retain(|(k, body, _)| !same(k, body));
             list.insert(0, (key, self.body.clone(), found.clone()));
@@ -1587,6 +1606,52 @@ fn without_unusable_fit(why: &str, limit: f64) -> String {
     }
 }
 
+/// The round of `edges` at the radii it was saved with ([`crate::SavedRadii`]), checked as each
+/// size the search for a fitting radius tries is ([`kernel::fillet_max_each`]). `None` where they
+/// no longer build: the fillet is then reduced as a new one is, so keeping them refuses nothing.
+fn fillet_as_saved(body: &kernel::Body, edges: &[Vec3], saved: &[f64], turn: kernel::FilletTurn) -> Result<Option<kernel::Body>> {
+    #[cfg(test)]
+    cost_tests::count(|c| c.blends += 1);
+    match kernel::validating(kernel::Validation::EachStep, || kernel::fillet_each(body, edges, saved, turn)).0 {
+        Ok(b) => Ok(Some(b)),
+        // A stopped evaluation is not a radius that does not build.
+        Err(e) if kernel::watch::cancelled() || crate::progress::cancelled() => Err(e.into()),
+        Err(e) => {
+            log::info!("a round no longer builds at the radius it was saved with: {e}");
+            Ok(None)
+        }
+    }
+}
+
+/// The warning of a fillet that keeps the radii `used` it was saved with, reduced from `asked`.
+fn saved_radii_note(used: &[f64], asked: f64) -> String {
+    let note = reduced_note(used, asked);
+    let note = note.split_once(", the largest").map_or(note.as_str(), |(what, _)| what);
+    format!("{note}, as it was saved; change its radius or its fit to get the largest that fits now")
+}
+
+/// The note of a fillet with rounds (`now`) of another size than they were saved with (`saved`):
+/// each one's size then and now, the least first.
+fn other_radii_note(saved: &[crate::SavedRadii], now: &[crate::saved_radii::NowRound]) -> Option<String> {
+    let (asked, changes) = crate::SavedRadii::changed(saved, now)?;
+    let (&(then, is), more) = changes.split_first()?;
+    let was = if then < asked { format!("reduced from {} mm to {} mm", show_mm(asked), show_mm(then)) } else { format!("at {} mm", show_mm(then)) };
+    let more: String = more.iter().take(3).map(|(then, is)| format!(", and another was {} mm and is {} mm", show_mm(*then), show_mm(*is))).collect();
+    Some(format!(
+        "the design was saved with this round {was}; its radius, its edges or the faces near them have changed since, so its size is worked out again, now {} mm{more}",
+        show_mm(is)
+    ))
+}
+
+/// The radii a reduced fillet was saved with, for one body it rounds.
+struct SavedForBody<'a> {
+    saved: &'a [crate::SavedRadii],
+    /// How many edges the fillet rounds on all its bodies.
+    count: usize,
+    /// The middle and shape of this body's edges, once [`blend_body`] read them.
+    shapes: Option<Vec<(Vec3, crate::saved_radii::RoundedShape)>>,
+}
+
 /// The warning of a fillet whose radius `asked` was reduced to `used` (per edge).
 fn reduced_note(used: &[f64], asked: f64) -> String {
     let mut values: Vec<f64> = used.iter().copied().filter(|r| *r < asked).collect();
@@ -1791,7 +1856,7 @@ pub(crate) fn no_closed_profiles(ss: &SolvedSketch) -> DocError {
 }
 
 /// A length in mm, without trailing zeros.
-fn show_mm(v: f64) -> String {
+pub(crate) fn show_mm(v: f64) -> String {
     let s = format!("{v:.6}");
     s.trim_end_matches('0').trim_end_matches('.').to_string()
 }
@@ -4967,6 +5032,18 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved Mirrors and Patterns of features predating copies carried by the Moves made
         // since their sources (#32379) rebuild once.
         "feature-copy-carried-by-moves-32379".hash(&mut h);
+        if matches!(
+            &f.kind,
+            FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. }
+            if features.iter().any(|id| doc.feature(id.0).is_some_and(|g| matches!(
+                &g.kind,
+                FeatureKind::Pattern { features, .. } | FeatureKind::Mirror { features, .. } if !features.is_empty()
+            )))
+        ) {
+            // Saved nested Mirrors and Patterns of features predating per-body Move undo for
+            // body-copying sources (#32727) rebuild once.
+            "nested-body-copy-undo-32727".hash(&mut h);
+        }
     }
     if matches!(f.kind, FeatureKind::Move { rotate_about: Some(_), .. }) {
         // Saved turns about an edge of a moved component, made with another component active,
@@ -5017,6 +5094,25 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         && hardware.length.as_ref().is_some_and(|e| !expr::is_literal(e))
     {
         "press-in-hardware-length-in-design-unit-30852".hash(&mut h);
+    }
+    // A Scale about a flat face's middle, a mounting plate centred on its support face and a Match
+    // with no pick (taken at its body's first face) read a face's area centroid, which was its
+    // mesh's before #34710 and moved with the chord on a face with a curved rim. So do an Align to
+    // or from a joint origin and a Combine placed by joint references, whose origins at a flat
+    // face's centre are its centroid when the face has no hole. No kernel family numbers them:
+    // saved ones rebuild once.
+    let reads_face_centroid = match &f.kind {
+        FeatureKind::Scale { about: Some(ScaleAbout::Pick { at }), .. } => matches!(at, crate::construct::GeoRef::Face { .. }),
+        FeatureKind::FramePlate { .. } => true,
+        FeatureKind::SurfaceMatch { faces, .. } => faces.is_empty(),
+        FeatureKind::Align { from_frame, to_frame, .. } => {
+            [from_frame, to_frame].into_iter().any(|frame| matches!(frame, Some(crate::AlignFrame::Origin { .. })))
+        }
+        FeatureKind::Combine { placement, .. } => !placement.is_empty(),
+        _ => false,
+    };
+    if reads_face_centroid {
+        "face-area-centroid-exact-34710".hash(&mut h);
     }
     let owned;
     let names: &[String] = match &cached {
@@ -5665,6 +5761,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         split_names,
         profile_frame,
         plate_face_history,
+        closed_surface_models,
         kind,
     } = a;
     let (
@@ -5701,6 +5798,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *split_names == b.split_names
         && *profile_frame == b.profile_frame
         && *plate_face_history == b.plate_face_history
+        && *closed_surface_models == b.closed_surface_models
         && file == file_b
         && components == components_b
         && skip == skip_b
@@ -18976,6 +19074,7 @@ fn blend_body(
     edges: &[Vec3],
     r: f64,
     each: Option<&[f64]>,
+    saved: Option<&mut SavedForBody>,
     warning: &mut Option<String>,
 ) -> Result<(Traced, Option<Vec<f64>>, Tapered)> {
     // Each edge at its own radius, in one blend (checked by the caller: constant, exact, rolling,
@@ -18983,6 +19082,18 @@ fn blend_body(
     if let (FeatureKind::Fillet { turn, .. }, Some(each)) = (&f.kind, each) {
         let nb = kernel::fillet_each(&mb.body, edges, each, turn.kernel())?;
         return Ok((Traced::step(nb.with_preserved_planar_sources(&mb.body)?, &[&mb.traced()]), None, Vec::new()));
+    }
+    // A reduced round another version saved: at the radii it had then, while it is the same round.
+    if let (FeatureKind::Fillet { turn, .. }, Some(own)) = (&f.kind, saved)
+        && let Some(now) = own.shapes.insert(crate::saved_radii::rounded_shapes(&mb.body, edges, r)?.unwrap_or_default()).get(..edges.len())
+        && let Some(radii) = crate::SavedRadii::held(own.saved, r, own.count, now)
+        && let Some(nb) = fillet_as_saved(&mb.body, edges, &radii, turn.kernel())?
+    {
+        let reduced = radii.iter().any(|x| *x < r);
+        if reduced {
+            append_warning(warning, saved_radii_note(&radii, r));
+        }
+        return Ok((Traced::step(nb.with_preserved_planar_sources(&mb.body)?, &[&mb.traced()]), reduced.then_some(radii), Vec::new()));
     }
     let (nb, from, used, tapered) = blend_raw(vals, f, mb, edges, r, warning)?;
     // Keeping the input's planar certificates may join faces; their history stays over the same
@@ -26499,7 +26610,8 @@ pub fn pattern_marker_info_within(
                 }
             }
         } else {
-            let seed = pattern_tool_positions(doc, &vals, st, component, src)?;
+            let body_undo_from = copies.first().and_then(|c| c.body_undo_from);
+            let seed = pattern_tool_positions(doc, &vals, st, component, src, body_undo_from, copier)?;
             budget(copies.len().checked_mul(seed.len()).and_then(|count| count.checked_add(markers.len() + unavailable_members)))?;
             for copy in &copies {
                 for (index, (key, anchors)) in seed.iter().enumerate() {
@@ -28741,6 +28853,10 @@ struct PatternPlacement {
     slot: PatternSlot,
     skipped: Vec<PatternMemberKey>,
     index: usize,
+    /// When `Some(from)`, a nested body-copying source (`copies_bodies_per_body`) at `depth > 0`
+    /// undoes each copied body's own Moves in `(from, top)` individually so bodies that moved
+    /// differently after the inner copier each return to where that copier saw them (#32727).
+    body_undo_from: Option<usize>,
 }
 
 impl PatternPlacement {
@@ -28855,10 +28971,15 @@ fn copy_plan<'a>(
             // A source that copies its bodies as they are now needs no carry; nested under an
             // inner copier (`within`, at depth > 0), its bodies are taken back to where that
             // copier saw them, since the enclosing carry moves its copies again (#32379 review).
-            let carried = if copies_bodies_as_they_are(src) {
-                within.filter(|_| depth > 0).and_then(|from| motion_after(doc, st, src, own, from, top)).and_then(|m| crate::mat_inverse(&m))
+            // Sources replayed body-by-body (`copies_bodies_per_body`) record `within` so each
+            // body undoes its own Moves individually even when its bodies moved differently
+            // (#32727).
+            let (carried, body_undo_from) = if copies_bodies_per_body(src) {
+                (None, within.filter(|_| depth > 0))
+            } else if copies_bodies_as_they_are(src) {
+                (within.filter(|_| depth > 0).and_then(|from| motion_after(doc, st, src, own, from, top)).and_then(|m| crate::mat_inverse(&m)), None)
             } else {
-                moves_since(doc, st, src, own, within)
+                (moves_since(doc, st, src, own, within), None)
             };
             let carried = carried_once(vals, st, src, carried);
             let carry = |m: Mat| carried.map_or(m, |c| crate::mat_mul(&m, &c));
@@ -28875,7 +28996,7 @@ fn copy_plan<'a>(
                     for (depth, scope) in scopes.iter().enumerate() {
                         scope.collect_exclusions(slot, depth, *id, &mut skipped);
                     }
-                    Some(PatternPlacement { instance, transform, slot: slot.clone(), skipped, index: k })
+                    Some(PatternPlacement { instance, transform, slot: slot.clone(), skipped, index: k, body_undo_from })
                 });
                 out.push((src, copies.collect(), mats.len()));
                 continue;
@@ -29537,6 +29658,8 @@ fn pattern_tool_positions(
     st: &ModelState,
     own: u64,
     src: &Feature,
+    body_undo_from: Option<usize>,
+    top: Option<usize>,
 ) -> Result<Vec<PatternToolAnchor>> {
     let single = Some(PatternMemberKey::Stable(PatternMemberIdentity::Single));
     let centre = |points: &[Vec3]| {
@@ -29564,6 +29687,8 @@ fn pattern_tool_positions(
                 let centre = body.body.exact_bounds()?.center();
                 let at = pattern_body_source_frame(doc, own, body, path)?;
                 let position = at.map_or(centre, |m| crate::apply_point(&m, centre));
+                let undo = body_undo_motion(doc, st, src, own, body_undo_from, top, &body.name);
+                let position = undo.map_or(position, |u| crate::apply_point(&u, position));
                 let key = pattern_members::body_key(&body.name, path.unwrap_or_default());
                 Ok((Some(key), [position; 2]))
             })
@@ -29572,7 +29697,12 @@ fn pattern_tool_positions(
             .bodies
             .iter()
             .filter(|body| body.feature == src.id)
-            .map(|body| Ok((Some(pattern_members::body_key(&body.name, &[])), pattern_markers::tool_positions(doc, st, src, &body.body)?)))
+            .map(|body| {
+                let positions = pattern_markers::tool_positions(doc, st, src, &body.body)?;
+                let undo = body_undo_motion(doc, st, src, own, body_undo_from, top, &body.name);
+                let positions = undo.map_or(positions, |u| positions.map(|p| crate::apply_point(&u, p)));
+                Ok((Some(pattern_members::body_key(&body.name, &[])), positions))
+            })
             .collect(),
         FeatureKind::Rib { .. } => {
             let tools = more::rib_tools(vals, st, src, None)?;
@@ -30330,8 +30460,22 @@ fn moves_since(doc: &Document, st: &ModelState, src: &Feature, own: u64, within:
 /// A moved copy, a frame member, a body Pattern or Mirror: a source whose copies are made of its
 /// bodies as they are when the copier runs, not of tools rebuilt where it was drawn.
 fn copies_bodies_as_they_are(src: &Feature) -> bool {
+    copies_bodies_per_body(src) || matches!(&src.kind, FeatureKind::Mirror { bodies, .. } if !bodies.is_empty())
+}
+
+/// The subset of [`copies_bodies_as_they_are`] replayed body-by-body in `replay_planned` and
+/// `pattern_tool_positions`, where each copied body can undo its own Moves individually (#32727).
+fn copies_bodies_per_body(src: &Feature) -> bool {
     matches!(&src.kind, FeatureKind::Move { copy: true, .. } | FeatureKind::FrameMember { .. })
-        || matches!(&src.kind, FeatureKind::Pattern { bodies, .. } | FeatureKind::Mirror { bodies, .. } if !bodies.is_empty())
+        || matches!(&src.kind, FeatureKind::Pattern { bodies, .. } if !bodies.is_empty())
+}
+
+/// Inverse of the Moves that moved `body` alone in `(from, top)` in `own`'s frame, bringing `body`
+/// back to where an inner copier at `from` saw it (#32727).
+fn body_undo_motion(doc: &Document, st: &ModelState, src: &Feature, own: u64, from: Option<usize>, top: Option<usize>, body: &str) -> Option<Mat> {
+    let from = from?;
+    let motion = motion_of(doc, st, src, own, from, top, &[body.to_string()])?;
+    crate::mat_inverse(&motion)
 }
 
 /// The bodies a Mirror or Pattern of features changes when it is replayed: each source's own, as
@@ -31701,13 +31845,16 @@ fn replay_planned(
                     Ok((body.clone(), at, key))
                 })
                 .collect::<Result<Vec<_>>>()?;
+            let top = doc.feature_index(f.id);
             for p in mats {
                 for (member, (mb, at, key)) in copy_list.iter().enumerate() {
                     let output = p.index.saturating_mul(copy_list.len()).saturating_add(member);
                     if !p.keeps(Some(key)) {
                         continue;
                     }
-                    let m = at.map_or(p.transform, |at| crate::mat_mul(&p.transform, &at));
+                    let undo = body_undo_motion(doc, st, src, own, p.body_undo_from, top, &mb.name);
+                    let m = undo.map_or(p.transform, |u| crate::mat_mul(&p.transform, &u));
+                    let m = at.map_or(m, |at| crate::mat_mul(&m, &at));
                     let moved = moved_copy(mb, transform_pattern_copy(&f.kind, &mb.body, m)?, p.instance);
                     let slot = if keep_output_slots { next_output.saturating_add(output) } else { output };
                     let name = copy_body_name(st, f, slot, &mb.name);
@@ -36661,6 +36808,21 @@ fn eval_feature_kind(
                 notes.push(format!("{suppressed_count} edge reference(s) skipped: {list} {verb} suppressed"));
             }
             let active_groups = without_smooth(st, picks, &mut notes)?;
+            // A reduced fillet another version saved: the radii it has for this round, and how many
+            // edges it rounds in all.
+            let saved: Option<(&[crate::SavedRadii], usize)> = match &f.kind {
+                FeatureKind::Fillet { saved_radii, fit: crate::FilletFit::Reduce, style: crate::FilletStyle::Constant, .. }
+                    if !saved_radii.is_empty() =>
+                {
+                    let mut count = 0usize;
+                    for (ti, edges) in &active_groups {
+                        let mb = st.bodies.get(*ti).ok_or_else(|| DocError::Invalid("body".into()))?;
+                        count = count.saturating_add(if chain { kernel::tangent_chain(&mb.body, edges)?.len() } else { edges.len() });
+                    }
+                    Some((saved_radii.as_slice(), count))
+                }
+                _ => None,
+            };
             struct BlendGroupOut {
                 ti: usize,
                 nb: Traced,
@@ -36669,6 +36831,8 @@ fn eval_feature_kind(
                 tapered: Tapered,
                 middles: Vec<Vec3>,
                 group_notes: Vec<String>,
+                /// The rounds of a fillet that keeps saved radii.
+                rounds: Vec<crate::saved_radii::NowRound>,
             }
             let run_group = |(ti, edges): &(usize, Vec<Vec3>)| -> Result<BlendGroupOut> {
                 let ti = *ti;
@@ -36692,7 +36856,8 @@ fn eval_feature_kind(
                 let each: Option<Vec<f64>> =
                     each_r.as_ref().map(|_| edges.iter().map(|e| radius_of.get(&key(ti, e)).map_or(r, |(_, x)| *x)).collect());
                 let started = now();
-                let (nb, used, tapered) = blend_body(vals, f, mb, &edges, r, each.as_deref(), &mut note).map_err(|e| {
+                let mut own = saved.map(|(saved, count)| SavedForBody { saved, count, shapes: None });
+                let (nb, used, tapered) = blend_body(vals, f, mb, &edges, r, each.as_deref(), own.as_mut(), &mut note).map_err(|e| {
                     let e = with_failing_edge_hint(e, vals, f, &mb.body, picked_edges, chain, r, each.is_some(), started.elapsed());
                     let here: Vec<(Vec3, Vec3)> = resolved_picks.iter().filter(|(t, ..)| *t == ti).map(|&(_, p, q)| (p, q)).collect();
                     let e = with_moved_picks_hint(e, &here);
@@ -36708,7 +36873,13 @@ fn eval_feature_kind(
                 // A pattern repeats each edge at a moved copy of a point on it: the edge's middle,
                 // never the pick, which at a vertex two edges share finds either on a copy (#16934).
                 let middles = kernel::blend_edge_middles(&mb.body, &edges)?;
-                Ok(BlendGroupOut { ti, nb, edges, used, tapered, middles, group_notes })
+                let rounds = own.map_or_else(Vec::new, |own| {
+                    let mut shapes = own.shapes.unwrap_or_default().into_iter().map(|(_, shape)| shape);
+                    let radius = |i: usize| used.as_ref().and_then(|u| u.get(i)).copied().unwrap_or(r);
+                    let round = |(i, &at): (usize, &Vec3)| crate::saved_radii::NowRound { at, shape: shapes.next(), radius: radius(i) };
+                    middles.iter().enumerate().map(round).collect()
+                });
+                Ok(BlendGroupOut { ti, nb, edges, used, tapered, middles, group_notes, rounds })
             };
             let group_results: Vec<Result<BlendGroupOut>> = if active_groups.len() > 1 {
                 kernel::map_on_threads(&active_groups, 16, run_group)
@@ -36719,8 +36890,10 @@ fn eval_feature_kind(
                 active_groups.iter().map(run_group).collect()
             };
             let mut blended = Vec::with_capacity(group_results.len());
+            let mut rounds = Vec::new();
             for res in group_results {
-                let BlendGroupOut { ti, nb, edges, used, tapered, middles, group_notes } = res?;
+                let BlendGroupOut { ti, nb, edges, used, tapered, middles, group_notes, rounds: own } = res?;
+                rounds.extend(own);
                 notes.extend(group_notes);
                 reduced |= used.is_some();
                 fitted.extend(used.unwrap_or_else(|| vec![r; edges.len()]));
@@ -36731,6 +36904,10 @@ fn eval_feature_kind(
                 }
                 found.extend(middles);
                 blended.push((ti, nb));
+            }
+            // Told once for the whole fillet, whichever of its bodies changed.
+            if let Some((saved, _)) = saved {
+                notes.extend(other_radii_note(saved, &rounds));
             }
             if !notes.is_empty() {
                 *warning = Some(notes.join("; "));
@@ -37381,7 +37558,7 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::Import { file, step, components, skip, records, body_index, .. } => {
+        FeatureKind::Import { file, step, components, skip, records, body_index } => {
             if let Some((layout, old)) = previous_import
                 && layout.append_subset(old, f, skip, st)
             {
@@ -37401,7 +37578,9 @@ fn eval_feature_kind(
                 Some((imp, digest)) => (imp.clone(), digest.clone()),
                 None => match (records, body_index) {
                     (Some(r), None) => (kernel::records_import_shared(r)?, kernel::records_digest(r)?.sha256.clone()),
-                    (None, index) => (kernel::step_import_selection_shared(step, *index)?, crate::config::payload_digest(step)),
+                    (None, index) => {
+                        (kernel::step_import_selection_shared_mode(step, *index, f.closed_surface_models)?, crate::config::payload_digest(step))
+                    }
                     (Some(_), Some(_)) => {
                         return Err(DocError::Invalid("a body_index selects from STEP text, which this import does not hold".into()));
                     }
@@ -39916,6 +40095,7 @@ mod chain_tests {
                 tangent_chain: true,
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
+                saved_radii: Vec::new(),
             },
             None,
         )
@@ -39994,6 +40174,7 @@ mod chain_tests {
             tangent_chain,
             edge_radii: Vec::new(),
             overflow: crate::FilletOverflow::RollPast,
+            saved_radii: Vec::new(),
         }
     }
 
@@ -40876,6 +41057,7 @@ mod named_face_lookup_tests {
             tangent_chain: false,
             edge_radii: Vec::new(),
             overflow: crate::FilletOverflow::RollPast,
+            saved_radii: Vec::new(),
         };
         let src = doc.add_feature(kind, None).unwrap();
         let src = doc.feature(src).unwrap();

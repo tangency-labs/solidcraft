@@ -42,6 +42,20 @@ impl Body {
         !self.is_mesh() && (topo.edges.iter().any(|e| e.uses.len() == 1) || topo.material_regions().is_empty())
     }
 
+    /// A copy of a closed body whose non-infinite regions are marked void so STEP and IGES
+    /// export it as a closed surface rather than a solid, keeping colour, paint and material.
+    /// Returns a shallow clone when the body is already a surface.
+    pub fn as_closed_surface(&self) -> Result<Body> {
+        if self.is_surface() {
+            return Ok(self.clone());
+        }
+        let mut record = self.try_record()?.clone();
+        for reg in record.regions.iter_mut().skip(1) {
+            reg.void = true;
+        }
+        Ok(Body::from_record(record)?.with_color(self.color()).with_paint(self.paint().cloned()).with_material(self.material().cloned()))
+    }
+
     /// The number of open boundary edges, read from exact topology. A face's periodic seam
     /// is used twice and is not open. Mesh bodies and topology the kernel cannot read are errors.
     pub fn open_edge_count(&self) -> Result<usize> {
@@ -1116,12 +1130,15 @@ pub fn sewn_along_whole_edges(sewn: &Body) -> Result<bool> {
 
 /// The faces of `solid` that a seam with `sheet` runs across, copied out as one surface body: the
 /// face picked at `at` ([`picked_face`]) and every face joined to it by an edge through faces
-/// the sheet cuts through ([`faces_cut`]); a face the sheet only touches (along an edge it ends
-/// on) is not cut. The faces keep `solid`'s order and the history is over `[solid]`, as
+/// the sheet cuts through ([`faces_cut`]) or the seam runs straight on into ([`Seam::runs_into`]: a
+/// sheet that only rests on the next face of a split one, or ends inside it); a face the sheet only
+/// touches (from the side cut away, or along an edge it ends on, as a wall of the pocket the sheet
+/// stands in) is not one. `kept` is the point on the part of the
+/// sheet that stays. The faces keep `solid`'s order and the history is over `[solid]`, as
 /// [`copy_faces`]'s is. `None` where the sheet cuts the picked face alone, or not even that one.
 /// With `extend`, a sheet that stops short of the picked face is first extended to it, as
 /// [`crate::mutual_trim`] extends it: a face its extension ends on or cuts through is crossed.
-pub fn faces_crossed_from(solid: &Body, sheet: &Body, at: Vec3, extend: bool) -> Result<Option<Body>> {
+pub fn faces_crossed_from(solid: &Body, sheet: &Body, at: Vec3, kept: Vec3, extend: bool) -> Result<Option<Body>> {
     solid.require_brep("faces a seam crosses")?;
     sheet.require_brep("faces a seam crosses")?;
     let start = picked_face(solid, at)?;
@@ -1148,15 +1165,33 @@ pub fn faces_crossed_from(solid: &Body, sheet: &Body, at: Vec3, extend: bool) ->
             }
         }
     }
-    if !cut.get(start).copied().unwrap_or(false) {
-        return Ok(None);
+    let seam = Seam::new(solid, sheet_now, start, kept, touch)?;
+    let mut met = cut.get(start).copied().unwrap_or(false);
+    for e in crate::surface_kind::face_edge_indices(solid, start) {
+        met = met || seam.runs_into(e, None, start)?;
+    }
+    // Where the seam only comes up to the picked face's edge (it ends on a split line, or within
+    // the touch distance past it), it is the seam of the face it runs straight on into from there:
+    // the picked face alone would take a round of no length to speak of.
+    if !met {
+        cut.fill(false);
     }
     let mut faces = vec![start];
     let mut next = 0;
     while let Some(&f) = faces.get(next) {
         next += 1;
         for n in crate::surface_kind::face_neighbours(solid, f) {
-            if cut.get(n).copied().unwrap_or(false) && !faces.contains(&n) {
+            if faces.contains(&n) {
+                continue;
+            }
+            let mut on = cut.get(n).copied().unwrap_or(false);
+            if !on {
+                let beside = crate::surface_kind::face_edge_indices(solid, n);
+                for e in crate::surface_kind::face_edge_indices(solid, f).into_iter().filter(|e| beside.contains(e)) {
+                    on = on || seam.runs_into(e, Some(f), n)?;
+                }
+            }
+            if on {
                 faces.push(n);
             }
         }
@@ -1167,6 +1202,99 @@ pub fn faces_crossed_from(solid: &Body, sheet: &Body, at: Vec3, extend: bool) ->
     faces.sort_unstable();
     let picked: Vec<(usize, bool)> = faces.into_iter().map(|f| (f, false)).collect();
     taken(solid, solid.record(), &picked).map(Some)
+}
+
+/// The seam of two faces with a sheet runs straight on where its directions in them are within
+/// this angle (radians) of each other: over a split line, or into a face that meets the other
+/// tangent.
+const STRAIGHT: f64 = 5e-3;
+
+/// A seam of `solid` with `sheet` followed over the solid's edges ([`faces_crossed_from`]).
+struct Seam<'a> {
+    solid: &'a Body,
+    sheet: &'a Body,
+    /// 1 where the sheet's kept part stands outside the solid, -1 where it lies inside.
+    side: f64,
+    touch: f64,
+    /// How far into a face the seam is followed: the longest step first, then shorter ones, for a
+    /// sheet that ends just past the edge.
+    steps: Vec<f64>,
+}
+
+impl<'a> Seam<'a> {
+    /// The seam from the face `start`, the sheet kept at `kept`.
+    fn new(solid: &'a Body, sheet: &'a Body, start: usize, kept: Vec3, touch: f64) -> Result<Self> {
+        use crate::distance::{Members, point_closest};
+        let foot = point_closest(kept, solid, Members::Faces(&[start]))?.map_or(kept, |c| c.to);
+        let inside = Self::normal(solid, start, foot)?.is_some_and(|n| solidcore_ops::seam_ends::lies_behind(kept, foot, n));
+        let mut steps = vec![solid.size().min(sheet.size()) * 1e-3];
+        while let Some(shorter) = steps.last().map(|s| s * 0.25).filter(|s| *s > touch) {
+            steps.push(shorter);
+        }
+        if steps.last().is_some_and(|s| *s > touch) {
+            steps.push(touch);
+        }
+        Ok(Seam { solid, sheet, side: if inside { -1.0 } else { 1.0 }, touch, steps })
+    }
+
+    /// The normal of a face at a point of it; none where it has none (an apex).
+    fn normal(body: &Body, face: usize, at: Vec3) -> Result<Option<Vec3>> {
+        match body.face_normal_at(face, at) {
+            Err(KernelError::Invalid(_)) => Ok(None),
+            n => n,
+        }
+    }
+
+    /// Whether the seam runs from where the sheet meets the edge `edge` on into `face` beside it:
+    /// a step on from there along both surfaces is a point of the face, off its edges, and of
+    /// the sheet, and the sheet stands there on the side it is kept on (or passes through). The
+    /// step is tried down to the touch distance, so a sheet that ends just past the edge counts. A
+    /// sheet as wide as the solid touches the solid's sides too, from the side cut away. Coming
+    /// from the face `from`, the seam must run straight on across the edge ([`STRAIGHT`]): at a
+    /// corner of the solid a sheet that does not cut the next face only rests its side on it.
+    fn runs_into(&self, edge: usize, from: Option<usize>, face: usize) -> Result<bool> {
+        use crate::distance::{Members, edges_closest, point_closest};
+        let all: Vec<usize> = (0..self.sheet.face_count()).collect();
+        let Some(meet) = edges_closest(self.solid, &[edge], self.sheet, Members::Faces(&all))?.filter(|c| c.distance <= self.touch) else {
+            return Ok(false);
+        };
+        let Some(normal) = Self::normal(self.solid, face, meet.from)? else { return Ok(false) };
+        let left = match from {
+            Some(from) => match Self::normal(self.solid, from, meet.from)? {
+                Some(n) => Some(n),
+                None => return Ok(false),
+            },
+            None => None,
+        };
+        let bounds = crate::surface_kind::face_edge_indices(self.solid, face);
+        let apart = |p: Vec3, of: &Body, to: Members| -> Result<f64> { Ok(point_closest(p, of, to)?.map_or(f64::INFINITY, |c| c.distance)) };
+        for &f in &all {
+            if apart(meet.from, self.sheet, Members::Faces(&[f]))? > self.touch {
+                continue;
+            }
+            let Some(across) = Self::normal(self.sheet, f, meet.to)? else { continue };
+            let Some(along) = solidcore_ops::seam_ends::seam_direction(across, normal) else { continue };
+            if left.is_some_and(|n| !solidcore_ops::seam_ends::seam_runs_straight_on(across, n, normal, STRAIGHT)) {
+                continue;
+            }
+            for (step, way) in self.steps.iter().flat_map(|&s| [(s, s), (s, -s)]) {
+                let near = 0.05 * step;
+                let p = meet.from + along * way;
+                // The sheet may stand off the edge by the distance it meets it within.
+                if apart(p, self.solid, Members::Faces(&[face]))? > near
+                    || apart(p, self.solid, Members::Edges(&bounds))? <= near
+                    || apart(p, self.sheet, Members::Faces(&all))? > near + meet.distance
+                {
+                    continue;
+                }
+                let out = normal * (self.side * step);
+                if apart(p + out, self.sheet, Members::Faces(&all))? <= apart(p - out, self.sheet, Members::Faces(&all))? + near {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
 }
 
 /// The open edges of a sheet a seam's cut must keep clear of ([`faces_cut`]).
@@ -6030,16 +6158,16 @@ mod tests {
         let top = Vec3::new(0.0, 3.5, 0.0);
         let slab = box_solid(Vec3::new(-15.0, -1.0, -15.0), Vec3::new(15.0, 0.0, 5.0)).unwrap();
         let ring = face_sheet(&slab, nearest_face(&slab, Vec3::new(0.0, 0.0, -5.0)).unwrap()).unwrap();
-        let taken = faces_crossed_from(&bx, &ring, top, false).unwrap().expect("four faces");
+        let taken = faces_crossed_from(&bx, &ring, top, Vec3::new(0.0, 0.0, 3.0), false).unwrap().expect("four faces");
         assert!(taken.is_surface() && taken.face_count() == 4, "{}", taken.face_count());
         let b = taken.outline_bounds();
         let near = |a: Vec3, w: Vec3| a.dist(w) < 1e-9;
         assert!(near(b.min, Vec3::new(-10.0, -5.0, -10.0)) && near(b.max, Vec3::new(10.0, 5.0, 0.0)), "{b:?}");
         let wall = box_solid(Vec3::new(-1.0, -5.0, -5.0), Vec3::new(0.0, 5.0, 5.0)).unwrap();
         let wall = face_sheet(&wall, nearest_face(&wall, Vec3::new(0.0, 0.0, 0.0)).unwrap()).unwrap();
-        assert!(faces_crossed_from(&bx, &wall, top, false).unwrap().is_none());
+        assert!(faces_crossed_from(&bx, &wall, top, Vec3::new(0.0, 0.0, 4.0), false).unwrap().is_none());
         // Nor with `extend`, which it does not need.
-        assert!(faces_crossed_from(&bx, &wall, top, true).unwrap().is_none());
+        assert!(faces_crossed_from(&bx, &wall, top, Vec3::new(0.0, 0.0, 4.0), true).unwrap().is_none());
     }
 
     /// A sheet that stops 3 above the top of a box split in two at y = 0 crosses neither half as
@@ -6053,8 +6181,8 @@ mod tests {
         let wall = box_solid(Vec3::new(-1.0, -5.0, 3.0), Vec3::new(0.0, 5.0, 8.0)).unwrap();
         let wall = face_sheet(&wall, nearest_face(&wall, Vec3::new(0.0, 0.0, 5.0)).unwrap()).unwrap();
         let pick = Vec3::new(5.0, -3.0, 0.0);
-        assert!(faces_crossed_from(&bx, &wall, pick, false).unwrap().is_none());
-        let taken = faces_crossed_from(&bx, &wall, pick, true).unwrap().expect("both halves of the top");
+        assert!(faces_crossed_from(&bx, &wall, pick, Vec3::new(0.0, 0.0, 4.0), false).unwrap().is_none());
+        let taken = faces_crossed_from(&bx, &wall, pick, Vec3::new(0.0, 0.0, 4.0), true).unwrap().expect("both halves of the top");
         assert_eq!(taken.face_count(), 2);
         let area = crate::measure(&taken).unwrap().area;
         assert!((area - 200.0).abs() < 1e-9, "{area}");
