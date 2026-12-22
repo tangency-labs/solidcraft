@@ -1568,8 +1568,20 @@ fn text_retained_cubic(
     })
 }
 
+/// How [`cubic_cleanup_corners`] replaces a stretch that is too tight.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TextCorner {
+    /// The two tangents at its ends carried on to where they meet.
+    Pointed,
+    /// Its chord. A curve that hooks back at its end can pass the segment after it, and tangents
+    /// carried on pass it too; the chord stays on the near side.
+    Flat,
+}
+
 /// Replace certified enclosures of sub-minimum-radius portions of a text cubic
 /// by sharp corners. `tolerance` is the caller's text height / 500, in model units.
+/// Points within `join` of each other are one point to the caller: every piece made here has its
+/// ends farther apart than that, a stretch being widened until it has, or the cubic is kept.
 /// The radius minimum remains the kernel's true box diagonal / 10000 (unit span).
 /// The segments in `others` (other contours, and the rest of this one that does not meet the
 /// cubic) must have disjoint control boxes at every changed stretch.
@@ -1579,16 +1591,20 @@ fn text_retained_cubic(
 pub fn cubic_cleanup_corners(
     points: [Vec2; 4],
     tolerance: f64,
+    join: f64,
     others: &[Vec<Seg2>],
+    corner: TextCorner,
 ) -> Option<Vec<Seg2>> {
     use crate::interval::Interval as I;
     if !tolerance.is_finite()
         || tolerance <= 0.0
+        || !join.is_finite()
+        || join < 0.0
         || !points.iter().all(|p| p.x.is_finite() && p.y.is_finite())
     {
         return None;
     }
-    let [_, _, _, last_point] = points;
+    let [first_point, _, _, last_point] = points;
     let original = points.map(TextHullPoint::point);
     let threshold = text_radius_threshold(original).square();
     if !threshold.is_finite() || threshold.lo <= 0.0 {
@@ -1628,9 +1644,12 @@ pub fn cubic_cleanup_corners(
     if ranges.is_empty() || ranges.iter().any(|r| !r.2) {
         return None;
     }
+    let join2 = I::point(join).square().hi;
+    let apart = |a: TextHullPoint, b: TextHullPoint| a.sub(b).norm2().lo > join2;
     // A certified bad interval can be much narrower than the modelling scale:
     // its two shoulders would then collapse into one profile vertex. Enclose
-    // it in a stretch whose endpoint separation is at least the radius minimum.
+    // it in a stretch whose endpoint separation is at least the radius minimum
+    // and more than the joining distance.
     // The deviation and contour-clearance certificates below still apply to
     // the entire expanded stretch, not just to its bad-radius subset.
     let mut expanded: Vec<(f64, f64)> = Vec::new();
@@ -1638,7 +1657,7 @@ pub fn cubic_cleanup_corners(
         let mut separated = false;
         for _ in 0..256 {
             let [a, _, _, d] = text_hull_restrict(original, lo, hi);
-            if d.sub(a).norm2().lo >= threshold.hi {
+            if d.sub(a).norm2().lo >= threshold.hi && apart(a, d) {
                 separated = true;
                 break;
             }
@@ -1649,8 +1668,20 @@ pub fn cubic_cleanup_corners(
         if !separated {
             return None;
         }
+        // What would be left of the cubic beside the stretch goes with it when its own ends
+        // would join.
+        let [a, _, _, d] = text_hull_restrict(original, lo, hi);
+        if !apart(TextHullPoint::point(first_point), a) {
+            lo = 0.0;
+        }
+        if !apart(d, TextHullPoint::point(last_point)) {
+            hi = 1.0;
+        }
         if let Some(last) = expanded.last_mut()
-            && lo <= last.1
+            && (lo <= last.1 || {
+                let [_, _, _, before] = text_hull_restrict(original, last.0, last.1);
+                !apart(before, a)
+            })
         {
             last.1 = last.1.max(hi);
         } else {
@@ -1664,17 +1695,25 @@ pub fn cubic_cleanup_corners(
         let [a, b, c, d] = text_hull_restrict(original, lo, hi);
         let (v, w) = (b.sub(a), d.sub(c));
         let determinant = v.cross(w);
-        let corner = if determinant.contains_zero() {
-            // Parallel tangents: the chord's midpoint makes two straight pieces.
-            a.add(d).scale(I::point(0.5))
-        } else {
-            a.add(v.scale(d.sub(a).cross(w).div(determinant)))
-        };
-        let corner_point = corner.mid();
         let start = if lo == cursor { end } else { a.mid() };
         // The cubic's own end stays exactly where it is: the midpoint of its enclosure can be
         // the next double, and the next segment starts at the original.
         let finish = if hi >= 1.0 { last_point } else { d.mid() };
+        // Widened stretches that ran into each other can come round to where they began.
+        let from = TextHullPoint::point(start);
+        let to = TextHullPoint::point(finish);
+        if !apart(from, to) {
+            return None;
+        }
+        // Parallel tangents never meet, and a corner that would join one of its shoulders is
+        // none: both leave the chord.
+        let pointed = (corner == TextCorner::Pointed && !determinant.contains_zero())
+            .then(|| a.add(v.scale(d.sub(a).cross(w).div(determinant))).mid())
+            .filter(|c| {
+                let c = TextHullPoint::point(*c);
+                apart(from, c) && apart(c, to)
+            });
+        let corner_point = pointed.unwrap_or(finish);
         if ![start, corner_point, finish]
             .iter()
             .all(|p| p.x.is_finite() && p.y.is_finite())
@@ -1735,10 +1774,12 @@ pub fn cubic_cleanup_corners(
             a: start,
             b: corner_point,
         });
-        out.push(Seg2::Line {
-            a: corner_point,
-            b: finish,
-        });
+        if pointed.is_some() {
+            out.push(Seg2::Line {
+                a: corner_point,
+                b: finish,
+            });
+        }
         cursor = hi;
         end = finish;
     }
@@ -1838,7 +1879,8 @@ mod tests {
         for scale in [1.0, 4.0, 16.0] {
             let p = points.map(|p| p * scale);
             let tolerance = 12.0 * scale / 500.0;
-            let result = cubic_cleanup_corners(p, tolerance, &[]).expect("certified corner");
+            let result = cubic_cleanup_corners(p, tolerance, 1e-4, &[], TextCorner::Pointed)
+                .expect("certified corner");
             assert_eq!(result.first().unwrap().start(), p[0]);
             assert_eq!(result.last().unwrap().end(), p[3]);
             for (a, b) in result.iter().zip(result.iter().skip(1)) {
@@ -1897,7 +1939,8 @@ mod tests {
             Vec2::new(12.0, 12.0),
             Vec2::new(12.0, 12.0001),
         ];
-        let cleaned = cubic_cleanup_corners(points, 0.06, &[]).expect("both tight ends");
+        let cleaned = cubic_cleanup_corners(points, 0.06, 0.0, &[], TextCorner::Pointed)
+            .expect("both tight ends");
         assert_eq!(
             cleaned
                 .iter()
@@ -1915,7 +1958,50 @@ mod tests {
             a: Vec2::new(5.9, 9.0),
             b: Vec2::new(6.1, 9.0),
         }];
-        assert!(cubic_cleanup_corners(arch, 0.024, &[nearby]).is_none());
+        assert!(cubic_cleanup_corners(arch, 0.024, 1e-4, &[nearby], TextCorner::Pointed).is_none());
+    }
+
+    /// No piece is shorter than the distance the caller joins points at, in either form: the
+    /// tight ends of the first curve lie within 1e-7 of its own ends, so its corners become
+    /// chords, and the second is like a letter's top at the default 5 mm.
+    #[test]
+    fn text_curvature_corners_leave_no_piece_the_caller_would_join() {
+        let curves = [
+            [
+                Vec2::ZERO,
+                Vec2::new(0.0001, 0.0),
+                Vec2::new(12.0, 12.0),
+                Vec2::new(12.0, 12.0001),
+            ],
+            [
+                Vec2::new(2.5, 5.1),
+                Vec2::new(2.525, 5.113),
+                Vec2::new(1.6, 4.78),
+                Vec2::new(1.605, 4.757),
+            ],
+        ];
+        let mut cut = 0;
+        for points in curves {
+            for scale in [0.5, 1.0, 2.0, 4.0] {
+                for corner in [TextCorner::Pointed, TextCorner::Flat] {
+                    let p = points.map(|p| p * scale);
+                    let Some(pieces) = cubic_cleanup_corners(p, 0.02 * scale, 2e-4, &[], corner)
+                    else {
+                        continue;
+                    };
+                    cut += 1;
+                    assert_eq!(pieces.first().map(Seg2::start), Some(p[0]));
+                    assert_eq!(pieces.last().map(Seg2::end), Some(p[3]));
+                    for (a, b) in pieces.iter().zip(pieces.iter().skip(1)) {
+                        assert_eq!(a.end(), b.start());
+                    }
+                    for s in &pieces {
+                        assert!(s.start().dist(s.end()) > 2e-4, "{scale} {corner:?}: {s:?}");
+                    }
+                }
+            }
+        }
+        assert!(cut >= 8, "{cut}");
     }
 
     /// Whatever is replaced, the pieces start and end at the cubic's own ends to the last bit, so
@@ -1931,7 +2017,9 @@ mod tests {
                 Vec2::new(12.0001, d),
                 Vec2::new(12.0, d),
             ];
-            if let Some(pieces) = cubic_cleanup_corners(points, 0.024, &[]) {
+            if let Some(pieces) =
+                cubic_cleanup_corners(points, 0.024, 1e-4, &[], TextCorner::Pointed)
+            {
                 replaced += 1;
                 assert_eq!(pieces.first().map(Seg2::start), Some(points[0]));
                 assert_eq!(pieces.last().map(Seg2::end), Some(points[3]));
@@ -1950,18 +2038,20 @@ mod tests {
             Vec2::new(12.0, 12.0),
             Vec2::new(12.0, 0.0),
         ];
-        assert!(cubic_cleanup_corners(arch, 12.0 / 500.0, &[]).is_none());
+        assert!(
+            cubic_cleanup_corners(arch, 12.0 / 500.0, 1e-4, &[], TextCorner::Pointed).is_none()
+        );
         let tight = [
             Vec2::ZERO,
             Vec2::new(12.0, 12.0),
             Vec2::new(0.02, 12.0),
             Vec2::new(12.0, 0.0),
         ];
-        assert!(cubic_cleanup_corners(tight, 1e-12, &[]).is_none());
-        assert!(cubic_cleanup_corners(tight, f64::NAN, &[]).is_none());
+        assert!(cubic_cleanup_corners(tight, 1e-12, 1e-4, &[], TextCorner::Pointed).is_none());
+        assert!(cubic_cleanup_corners(tight, f64::NAN, 1e-4, &[], TextCorner::Pointed).is_none());
         let mut invalid = tight;
         invalid[1].x = f64::INFINITY;
-        assert!(cubic_cleanup_corners(invalid, 0.024, &[]).is_none());
+        assert!(cubic_cleanup_corners(invalid, 0.024, 1e-4, &[], TextCorner::Pointed).is_none());
     }
 
     fn square(x: f64, y: f64, size: f64) -> Loop2 {

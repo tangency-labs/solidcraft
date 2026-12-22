@@ -1,0 +1,159 @@
+//! Letters the kernel refuses to extrude because a curve of theirs is too tight, given a sharp
+//! corner there. A letter the kernel takes as the font draws it is never changed.
+
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+use cad_values::{Loop2, Seg2, Vec2};
+use solidcraft_geom::prelude::*;
+use solidcraft_geom::{Ring, TextCorner};
+use solidcraft_kernel::KernelError;
+use solidcraft_kernel::api::record::Plane;
+
+use crate::link::{LinkGeom, LinkKind, LinkSource};
+use crate::model::{Result, Sketch, SketchError};
+use crate::profiles::{ENDPOINT_JOIN_TOL, find_profiles, without_text_counters};
+
+/// The ends of every piece of a cut curve lie farther apart than this, so the profile search
+/// never joins them: twice the distance it joins at, as a placed letter's points are rounded.
+const APART: f64 = 2.0 * ENDPOINT_JOIN_TOL;
+
+/// The answers of [`corner_for`] kept: a text is laid out again on every change, and a letter is
+/// the same wherever it stands. More letters than this start the store again.
+const KEPT: usize = 4096;
+
+/// The outline `loops` of one glyph with its too tight curves cut to corners that stay within
+/// `noise` of them; `None` where no curve is cut.
+pub(crate) fn cut(loops: &[Vec<Seg2>], noise: f64, corner: TextCorner) -> Option<Vec<Vec<Seg2>>> {
+    let mut any = false;
+    let mut out = Vec::with_capacity(loops.len());
+    for (index, contour) in loops.iter().enumerate() {
+        let mut others: Vec<Vec<Seg2>> = loops.iter().enumerate().filter(|(i, _)| *i != index).map(|(_, l)| l.clone()).collect();
+        let count = contour.len();
+        let mut cleaned = Vec::with_capacity(count);
+        for (at, segment) in contour.iter().enumerate() {
+            // A corner may not reach the rest of its own contour either; the two segments
+            // beside the cubic meet it at its ends.
+            let pieces = if let Seg2::Cubic { p0, p1, p2, p3 } = *segment {
+                let beside = [at, (at + 1) % count, (at + count - 1) % count];
+                others.push(contour.iter().enumerate().filter(|(i, _)| !beside.contains(i)).map(|(_, s)| *s).collect());
+                let pieces = solidcraft_geom::cubic_cleanup_corners([p0, p1, p2, p3], noise, APART, &others, corner);
+                others.pop();
+                pieces
+            } else {
+                None
+            };
+            if let Some(pieces) = pieces {
+                any = true;
+                cleaned.extend(pieces);
+            } else {
+                cleaned.push(*segment);
+            }
+        }
+        out.push(cleaned);
+    }
+    any.then_some(out)
+}
+
+/// The corners the glyph `loops`, `height` mm high, needs to extrude: `None` when the kernel
+/// takes it as it is, and when no corner helps. A cut outline is taken only when it extrudes to
+/// one body for each separate part of the glyph: a corner that passes a neighbouring curve would
+/// leave a loose sliver between the two.
+///
+/// # Errors
+/// [`SketchError::Invalid`] when the work was stopped: a stop says nothing about the glyph.
+pub(crate) fn corner_for(loops: &[Vec<Seg2>], noise: f64, height: f64) -> Result<Option<TextCorner>> {
+    static ANSWERS: OnceLock<Mutex<HashMap<Vec<u64>, Option<TextCorner>>>> = OnceLock::new();
+    let answers = ANSWERS.get_or_init(Mutex::default);
+    if !loops.iter().flatten().any(|s| matches!(s, Seg2::Cubic { .. })) {
+        return Ok(None);
+    }
+    let key = key(loops, noise, height);
+    if let Some(known) = answers.lock().ok().and_then(|a| a.get(&key).copied()) {
+        return Ok(known);
+    }
+    let answer = find_corner(loops, noise, height)?;
+    if let Ok(mut answers) = answers.lock() {
+        if answers.len() >= KEPT {
+            answers.clear();
+        }
+        answers.insert(key, answer);
+    }
+    Ok(answer)
+}
+
+fn find_corner(loops: &[Vec<Seg2>], noise: f64, height: f64) -> Result<Option<TextCorner>> {
+    let cuts = [TextCorner::Pointed, TextCorner::Flat].map(|corner| (corner, cut(loops, noise, corner)));
+    if cuts.iter().all(|(_, cut)| cut.is_none()) || bodies(loops, height)?.is_some() {
+        return Ok(None);
+    }
+    let parts = parts(loops);
+    for (corner, cut) in cuts {
+        if let Some(cut) = cut
+            && bodies(&cut, height)? == Some(parts)
+        {
+            return Ok(Some(corner));
+        }
+    }
+    Ok(None)
+}
+
+/// How many bodies the glyph extrudes to, its profiles found as a sketch's are; `None` when it
+/// has none or the kernel refuses them.
+fn bodies(loops: &[Vec<Seg2>], height: f64) -> Result<Option<usize>> {
+    let geom: Vec<LinkGeom> = loops.iter().flatten().filter_map(LinkGeom::from_seg).collect();
+    let source = LinkSource::Text {
+        text: String::new(),
+        at: Vec2::ZERO,
+        height,
+        angle: 0.0,
+        font: None,
+        style: Default::default(),
+        exprs: Default::default(),
+    };
+    let mut sketch = Sketch::default();
+    if sketch.add_link(LinkKind::Text, source, &geom).is_err() {
+        return Ok(None);
+    }
+    let profiles = without_text_counters(&sketch, find_profiles(&sketch));
+    let regions: Vec<_> = profiles.into_iter().map(|p| p.region).collect();
+    if regions.is_empty() {
+        return Ok(None);
+    }
+    match solidcraft_kernel::extrude(&Plane::XY, &regions, 0.0, height) {
+        Ok(bodies) => Ok(Some(bodies.len())),
+        Err(e) if matches!(e, KernelError::Stopped(_)) || crate::cancel::is_cancelled() || solidcraft_kernel::api::watch::cancelled() => {
+            Err(SketchError::Invalid("the text was stopped".into()))
+        }
+        Err(_) => Ok(None),
+    }
+}
+
+/// How many separate parts the glyph has: its contours that lie inside an even number of others
+/// (the holes of B lie inside one).
+fn parts(loops: &[Vec<Seg2>]) -> usize {
+    let rings: Vec<Ring<Vec2>> = loops.iter().map(|l| Loop2 { segs: l.clone() }.polyline(1e-3)).collect();
+    let starts = loops.iter().map(|l| l.first().map(Seg2::start));
+    starts
+        .enumerate()
+        .filter(|(i, start)| start.is_some_and(|p| rings.iter().enumerate().filter(|(j, ring)| j != i && ring.contains(p)).count() % 2 == 0))
+        .count()
+}
+
+/// The glyph's points and sizes to the last bit.
+fn key(loops: &[Vec<Seg2>], noise: f64, height: f64) -> Vec<u64> {
+    let mut key = vec![noise.to_bits(), height.to_bits()];
+    for contour in loops {
+        key.push(contour.len() as u64);
+        for s in contour {
+            let points = match s {
+                Seg2::Cubic { p0, p1, p2, p3 } => vec![*p0, *p1, *p2, *p3],
+                Seg2::Conic { a, apex, b, .. } => vec![*a, *apex, *b],
+                other => vec![other.start(), other.end()],
+            };
+            key.push(points.len() as u64);
+            key.extend(points.iter().flat_map(|p| [p.x.to_bits(), p.y.to_bits()]));
+        }
+    }
+    key
+}

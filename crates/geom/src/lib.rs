@@ -107,6 +107,7 @@ pub use solidcraft_math::Region2Geom;
 pub use solidcraft_math::Ring;
 pub use solidcraft_math::Seg2Geom;
 pub use solidcraft_math::Similarity2;
+pub use solidcraft_math::TextCorner;
 pub use solidcraft_math::UnitVec3;
 pub use solidcraft_math::Vec2Geom;
 pub use solidcraft_math::Vec3Geom;

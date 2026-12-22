@@ -21,7 +21,7 @@ pub use cad_geom::chord_step;
 pub use cad_geom::numbered;
 pub use cad_geom::plane_geom::PlaneGeom;
 pub use cad_geom::profile::{
-    ArcMap, Loop2Geom, MAX_DERIVATIVE_ORDER, Region2Geom, Seg2Geom, Similarity2, bezier, binom, coordinates, cubic_cleanup_chord,
+    ArcMap, Loop2Geom, MAX_DERIVATIVE_ORDER, Region2Geom, Seg2Geom, Similarity2, TextCorner, bezier, binom, coordinates, cubic_cleanup_chord,
     cubic_cleanup_corners, regions_apart,
 };
 pub use cad_geom::rigid::{Rigid2, Rigid3};
