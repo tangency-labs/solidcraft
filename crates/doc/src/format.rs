@@ -639,10 +639,12 @@ fn parse_raw_drawings(raw: &serde_json::value::RawValue) -> RawDrawings<'_> {
 ///
 /// Current-version files that need no JSON-level upgrade steps are validated and deserialized
 /// directly from `s` without allocating an intermediate whole-document `serde_json::Value` tree.
+/// An older design whose upgrade rewrites features one by one, as the last release's does, is read
+/// the same way once those features are rewritten in its text ([`upgrade_features`]).
 /// Legacy migrations and newer-format files still use `Value`, bounded by
-/// [`crate::json_budget::upgrade_budget`] and [`crate::json_budget::MAX_VALUE_MEMORY_BYTES`]: an
-/// older design is upgraded as a `Value`, then written back out as text and validated by the same
-/// streaming validator as a current one (`decode`), so every design rule exists once.
+/// [`crate::json_budget::MAX_VALUE_MEMORY_BYTES`]: an older design is upgraded as a `Value`, then
+/// written back out as text and validated by the same streaming validator as a current one
+/// (`decode`), so every design rule exists once.
 pub fn read(s: &str) -> Result<Document> {
     let header = crate::json_budget::peek_header(&DESIGN, s, true, true)?;
     if header.too_large {
@@ -662,7 +664,11 @@ pub fn read(s: &str) -> Result<Document> {
         let (version, applied) = DESIGN.take_version(&mut v)?;
         return crate::newer_file::read(v, version, applied, newer, raw_drawings);
     }
-    if !DESIGN.needs_upgrade(header.version, header.applied.as_deref()) && header.version >= 10 && !header.has_unit_word_params {
+    if let Some(steps) = DESIGN.each_feature_steps(header.version, header.applied.as_deref())
+        && header.version >= 10
+        && !header.has_unit_word_params
+    {
+        let s = &*upgrade_features(s, &steps)?;
         let drawings = match &parsed_drawings {
             None => Vec::new(),
             Some(RawDrawings::NotAList) => return Err(DocError::Invalid("damaged design: `drawings` is not a list".into())),
@@ -684,7 +690,7 @@ pub fn read(s: &str) -> Result<Document> {
                 .map_err(|e| DocError::Invalid(format!("design file: {e}")))?;
         return finish_decode(d, drawings, Vec::new(), &[], &[]);
     }
-    let mut v = older_design_value(s, crate::json_budget::upgrade_budget(s.len()))?;
+    let mut v = value_to_upgrade(s, crate::json_budget::MAX_VALUE_MEMORY_BYTES)?;
     // Another program's `.json` has none of a design's marks; say that, not which field is missing.
     if v.as_object().is_some_and(|o| ["format", "name", "features"].iter().all(|mark| !o.contains_key(*mark))) {
         return Err(DocError::Invalid("not a SolidCraft design".into()));
@@ -693,12 +699,63 @@ pub fn read(s: &str) -> Result<Document> {
     decode(v, version, applied.as_deref(), raw_drawings)
 }
 
-/// An older design as the `Value` its upgrade steps rewrite, in at most `budget` bytes of memory.
-fn older_design_value(s: &str, budget: usize) -> Result<Value> {
+/// The most memory one feature may take as a `Value` while [`upgrade_features`] rewrites it: 1 GB,
+/// for a sketch of the most points a design may hold.
+const MAX_FEATURE_VALUE_BYTES: usize = 1 << 30;
+
+/// A design's text with the features its upgrade `steps` change rewritten, and every other byte as
+/// it was: no more than one feature is held as a `Value` at a time, so a design needs little more
+/// memory than one that needs no upgrade, however large it is. A step's features are found by its
+/// words ([`solidcraft_format::Part::each_feature`]); text with a `\u` escape may spell a word
+/// another way, so a feature with one is always looked at.
+fn upgrade_features<'s>(s: &'s str, steps: &[solidcraft_format::FeatureStep<DocError>]) -> Result<std::borrow::Cow<'s, str>> {
+    #[derive(serde::Deserialize)]
+    struct Timeline<'a> {
+        #[serde(borrow, default)]
+        features: Option<&'a serde_json::value::RawValue>,
+    }
+    if steps.is_empty() {
+        return Ok(s.into());
+    }
+    let damaged = |e: serde_json::Error| DocError::Invalid(format!("design file: {e}"));
+    let timeline: Timeline = serde_json::from_str(s).map_err(damaged)?;
+    // Anything but a list is refused by the reader of the features, which says so.
+    let Some(list) = timeline.features.map(|f| f.get()).filter(|f| f.starts_with('[')) else { return Ok(s.into()) };
+    // As many as a design may hold at most: the header was read first.
+    let features: Vec<&serde_json::value::RawValue> = serde_json::from_str(list).map_err(damaged)?;
+    let mut upgraded = String::new();
+    let mut copied = 0;
+    for feature in features.into_iter().map(|f| f.get()) {
+        let escaped = feature.contains("\\u");
+        let mut due = steps.iter().filter(|(_, words)| escaped || words.iter().any(|word| feature.contains(word))).peekable();
+        if due.peek().is_none() {
+            continue;
+        }
+        let mut file = serde_json::json!({});
+        file["features"] = Value::Array(vec![value_to_upgrade(feature, MAX_FEATURE_VALUE_BYTES)?]);
+        for (step, _) in due {
+            step(&mut file)?;
+        }
+        // A feature is a slice of the design's text: where it starts is how far into it it is.
+        let start = feature.as_ptr() as usize - s.as_ptr() as usize;
+        upgraded.push_str(&s[copied..start]);
+        upgraded.push_str(&serde_json::to_string(&file["features"][0]).map_err(damaged)?);
+        copied = start + feature.len();
+    }
+    if copied == 0 {
+        return Ok(s.into());
+    }
+    upgraded.push_str(&s[copied..]);
+    Ok(upgraded.into())
+}
+
+/// The part of an older design its upgrade steps rewrite (a whole design, or one feature) as a
+/// `Value`, in at most `budget` bytes of memory.
+fn value_to_upgrade(s: &str, budget: usize) -> Result<Value> {
     crate::json_budget::from_str_bounded(s, budget).map_err(|e| {
         DocError::Invalid(if crate::json_budget::is_past_budget(&e) {
             format!(
-                "this design is too large to open here: an older version of SolidCraft saved it, and updating it to this version's format would take more than {} MB of memory",
+                "this design is too large to open here: an older version of SolidCraft saved it, and updating it to this version's format would take more than {} MB of memory. Open it in the version that saved it, and save it as smaller designs",
                 budget >> 20
             )
         } else {
@@ -1706,7 +1763,7 @@ mod tests {
             o.entry("trace").or_insert_with(|| Value::Array(Vec::new())).as_array_mut().into_iter().for_each(|t| t.push(Value::from(s)));
             Ok(())
         }
-        Part { name, step: Some(if name.starts_with('a') { step_a } else { step_b }) }
+        Part { name, step: Some(if name.starts_with('a') { step_a } else { step_b }), each_feature: None }
     }
 
     fn trace_of(v: &Value) -> Vec<&str> {
@@ -4113,12 +4170,9 @@ mod tests {
         assert_eq!(parallel, SweepOrientation::Parallel);
     }
 
-    /// Issue #21257: current-version designs skip building a whole-document `serde_json::Value`
-    /// DOM, so a large unknown field full of tiny objects (which expands ~83× in `Value`) reads
-    /// directly without DOM expansion and preserves all validation and legacy upgrade behavior.
     /// A design 0.69.0 saved opens however large it is: 18 sketches of 5,000 lines, as that
-    /// release writes them, take more memory to upgrade than the 256 MB every older design was
-    /// held to, which 0.69.0 never needed to read them.
+    /// release writes them, take more memory as a `Value` than an older design may, and 0.69.0
+    /// never needed one to read them.
     #[test]
     fn a_large_design_an_older_release_saved_opens() {
         const LINES: usize = 5_000;
@@ -4149,7 +4203,7 @@ mod tests {
             features.join(","),
             SKETCHES + 1
         );
-        assert!(DESIGN.needs_upgrade(98, None), "a 0.69.0 design takes the upgrade path this test is about");
+        assert!(DESIGN.needs_upgrade(98, None), "a 0.69.0 design has steps to run");
         let limit = crate::json_budget::MAX_VALUE_MEMORY_BYTES;
         let past = crate::json_budget::from_str_bounded(&saved, limit).unwrap_err();
         assert!(crate::json_budget::is_past_budget(&past), "large enough to need more than {limit} bytes: {past}");
@@ -4163,20 +4217,88 @@ mod tests {
         assert_eq!(read(&opened.to_json()).unwrap(), opened);
     }
 
-    /// An older design made to unpack into far more memory than any real one of its size is refused,
-    /// and so is a real one past the ceiling, saying that size is the reason.
-    #[test]
-    fn an_older_design_past_the_memory_limit_is_refused_for_its_size() {
-        let padding = vec![r#"{"":0}"#; 450_000].join(",");
-        let crafted = format!(r#"{{"format":"solidcraft/98","name":"Crafted","params":[],"features":[],"x":[{padding}]}}"#);
-        let why = read(&crafted).unwrap_err().to_string();
-        assert!(why.starts_with("this design is too large to open here") && why.ends_with("more than 256 MB of memory"), "{why}");
-        let small = r#"{"format":"solidcraft/98","name":"Small","params":[],"features":[]}"#;
-        let why = older_design_value(small, 64).unwrap_err().to_string();
-        assert!(why.starts_with("this design is too large to open here"), "{why}");
-        assert!(read(small).is_ok());
+    /// The features of format 98 the changes since rewrite, among others they leave alone. The
+    /// second link's type is spelled with an escape, which means the same.
+    fn features_the_last_release_saved() -> String {
+        let link = |id: &str, kind: &str| {
+            format!(r#"{{"id":"{id}","source":{{"type":"{kind}","sketch":1,"curve":"l1","body":"Body1","at":[1.0,2.0,3.0]}}}}"#)
+        };
+        format!(
+            r#"[{{"id":1,"type":"sketch","sketch":{{"links":[{},{},{}]}}}},
+              {{"id":2,"type":"box","length":"1e1","kept":0.1000000000000000055}},
+              {{"id":3,"type":"loft","rails":[1,2,3]}},
+              {{"id":4,"type":"surface_loft","rails":[1,2]}},
+              {{"id":5,"type":"sheet_flange","corners":[{{"covering":1,"covered":2,"kind":"butt"}}, {{"covering":1,"covered":2}}]}},
+              {{"id":6,"type":"sheet_corner_join","covering":1,"covered":2,"kind":"butt"}}, null, 7]"#,
+            link("a", "on_surface"),
+            link("b", "on\\u005fsurface"),
+            link("c", "edge")
+        )
     }
 
+    /// Upgrading a design feature by feature gives what upgrading it whole gives, and leaves the
+    /// text of every other feature as it was.
+    #[test]
+    fn upgrading_feature_by_feature_is_upgrading_the_whole_design() {
+        let steps = DESIGN.each_feature_steps(98, None).expect("every step since 0.69.0 rewrites features one by one");
+        let saved = format!(r#"{{"name":"A","features": {} ,"next_id":7}}"#, features_the_last_release_saved());
+        let by_feature = upgrade_features(&saved, &steps).unwrap();
+        let mut whole: Value = serde_json::from_str(&saved).unwrap();
+        DESIGN.upgrade(&mut whole, 98, None).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&by_feature).unwrap(), whole);
+        assert_eq!(whole["features"][0]["sketch"]["links"][1]["source"]["whole"], true, "the escaped link too");
+        assert_eq!(whole["features"][2]["rails_leaning"], true);
+        assert!(by_feature.contains(r#"{"id":2,"type":"box","length":"1e1","kept":0.1000000000000000055}"#), "{by_feature}");
+
+        let untouched = r#"{"features":[{"id":2,"type":"box"}]}"#;
+        assert!(matches!(upgrade_features(untouched, &steps), Ok(std::borrow::Cow::Borrowed(_))));
+        for odd in [r#"{"features":null}"#, r#"{"features":{"rails":1}}"#, "{}"] {
+            assert_eq!(upgrade_features(odd, &steps).unwrap(), odd);
+        }
+    }
+
+    /// The words a step's features are found by are in every feature it changes: each step alone,
+    /// on a design's features one by one, changes none without them.
+    #[test]
+    fn a_step_changes_only_features_with_its_words() {
+        let features: Vec<Value> = serde_json::from_str(&features_the_last_release_saved()).unwrap();
+        for part in FOLDED.iter().flat_map(|(_, parts)| *parts).chain(PENDING) {
+            let (Some(step), Some(words)) = (part.step, part.each_feature) else { continue };
+            for feature in &features {
+                let mut file = serde_json::json!({ "features": [feature] });
+                step(&mut file).unwrap();
+                let text = feature.to_string();
+                assert!(file["features"][0] == *feature || words.iter().any(|w| text.contains(w)), "{}: {text}", part.name);
+            }
+        }
+    }
+
+    /// Releases come before their designs grow: no change waiting for the next one may bring back
+    /// the whole design as a `Value` for a design the last release saved, which refuses large ones.
+    #[test]
+    fn a_design_the_last_release_saved_is_upgraded_feature_by_feature() {
+        let last = HAND_WRITTEN + FOLDED.len() as u32;
+        let whole: Vec<&str> = PENDING.iter().filter(|p| p.step.is_some() && p.each_feature.is_none()).map(|p| p.name).collect();
+        assert!(whole.is_empty(), "give these an EACH_FEATURE (src/format/pending/README.md): {whole:?}");
+        assert!(DESIGN.each_feature_steps(last, None).is_some());
+    }
+
+    /// A design 0.69.0 saved with a large field this build doesn't know opens without building it;
+    /// an older one, which has to be held whole, is refused past its budget, for its size.
+    #[test]
+    fn a_crafted_older_design_is_not_built_in_memory() {
+        let padding = vec![r#"{"":0}"#; 450_000].join(",");
+        let crafted = |format: u32| format!(r#"{{"format":"solidcraft/{format}","name":"Crafted","params":[],"features":[],"x":[{padding}]}}"#);
+        assert_eq!(read(&crafted(98)).unwrap().name, "Crafted");
+        let why = read(&crafted(60)).unwrap_err().to_string();
+        assert!(why.starts_with("this design is too large to open here") && why.contains("more than 256 MB of memory"), "{why}");
+        let why = value_to_upgrade(r#"{"rails":[1,2,3]}"#, 64).unwrap_err().to_string();
+        assert!(why.starts_with("this design is too large to open here"), "{why}");
+    }
+
+    /// Issue #21257: current-version designs skip building a whole-document `serde_json::Value`
+    /// DOM, so a large unknown field full of tiny objects (which expands ~83× in `Value`) reads
+    /// directly without DOM expansion and preserves all validation and legacy upgrade behavior.
     #[test]
     fn direct_streaming_path_reads_current_version_without_value_dom_and_keeps_validation() {
         // The header the writer gives a current design: `format_pending` only while changes are
