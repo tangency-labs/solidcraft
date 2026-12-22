@@ -161,7 +161,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "centerline?: {sketch, curves: [ids in order]} (one chain of lines and arcs meeting tangent, crossing or ending on the plane of every section, in the sections' order; it need not pass through the profiles: the loft follows it like a sweep along its path, the sections between staying square to it while they blend from one profile to the next; not with rails, an apex or sections that have holes); ",
             "connectors?: [[{curve: id, at: 0…1}, …]] (at most 64, each one point on every section in order, on a curve of that section's sketch at the fraction of the curve's own parameter: the walls join these points; the vertices between pair as without them; not on sections with holes, an apex or a centerline); ",
             "leave?: [null | {angle?: degrees within 85 either way (default 0, positive turns outwards), strength?: above 0 and below 3 (default 1)}, same for the last section] (how the loft leaves its first section and arrives at its last against the loft without it; not with rails, an apex or a centerline); ",
-            "continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how smoothly the loft meets the straight extrusion of its first and last section, square to the section's plane, such as the walls of a body extruded from it — g0 only passes through the section, g1 tangent, g2 curvature, g3 the change of curvature; not with rails, an apex, a centerline, connectors or an end angle or strength); ",
+            "continuity?: [g0|g1|g2|g3, g0|g1|g2|g3] (each end, default g0: how smoothly the loft meets the straight extrusion of its first and last section, square to the section's plane, such as the walls of a body extruded from it — g0 only passes through the section, g1 tangent, g2 curvature, g3 the change of curvature; with one or two rails the end leaves square and the loft follows the rails from there; not with three or more rails, an apex, a centerline, connectors or an end angle or strength); ",
             "operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started), touching?, keep_removed?: bool (as solid.extrude's), targets? (Join excludes hidden bodies from automatic targets; explicit targets or participants may include them)",
             feature_common_doc!(all_bodies_touched),
         )),
@@ -475,7 +475,7 @@ pub static COMMANDS: &[CommandSpec] = &[
             "steep_flank?: start|end (buttress threads only: the series buttress_metric and buttress_inch, and a custom S or Butt profile; default end: the steep flank of the screw's teeth faces the thread's end, the way its axis points); ",
             "starts?: 1..8 (lead = starts x pitch: that many grooves, each a turn's starts-th further round; a designation that gives the lead gives the starts); ",
             "ease_out?: expr|standard|short (modelled threads: the inner end, away from where the thread starts, fades out over this length (shorter than a turn too), its section moving out of the material as it turns; standard 2.5 P, short 1.25 P per ISO 3508; it lies past the full-form length, up to a shoulder's clearance; at a free end, inside the face; without it the groove stops square there, ending in its own profile; the start never fades: it runs off its free end, plain or chamfered (`tip`)); ",
-            "tip?: none|start|both (any thread, cosmetic or modelled: start chamfers the end the thread starts from, which must be free, both each free end the thread reaches; on a shaft ISO 4753's chamfered end, the last teeth tapering into the cone, in a hole a countersunk entry; chamfer_angle?: angle expr to the axis, default 45 deg; chamfer_depth?: expr, radial, on a shaft from the major diameter, in a hole from the minor; default for a metric shaft down to the external minor diameter d3 = d - 1.226869 P (ISO 724), the largest ISO 4753 allows, for every other thread as far past its root in proportion to its depth (1.226869 / 1.082532 of it)); ",
+            "tip?: none|start|end|both (any thread, cosmetic or modelled: start or end chamfers only the start or far end respectively, which must be free. Both chamfers each free end the thread reaches; on a shaft ISO 4753's chamfered end, the last teeth tapering into the cone, in a hole a countersunk entry; chamfer_angle?: angle expr to the axis, default 45 deg; chamfer_depth?: expr, radial, on a shaft from the major diameter, in a hole from the minor; default for a metric shaft down to the external minor diameter d3 = d - 1.226869 P (ISO 724), the largest ISO 4753 allows, for every other thread as far past its root in proportion to its depth (1.226869 / 1.082532 of it)); ",
             "extent?: full|length|up_to (default: length when `length` is given, up_to when `up_to` is, else full: the whole face); ",
             "length?: expr (from where the thread starts: the end it starts at, or `offset` in from it); ",
             "offset?: length expr (default 0: how far in from the end it starts at (`from`) the thread starts, leaving that much of the face plain, a lead-in on a bolt or a plain stretch below a hole's mouth; `length` and `up_to` are measured from there, a length past the face's far end stops there, and the runout stays at the inner end; 0 or more and shorter than the face; not with `tip: start`, whose chamfer needs a free end, and not on a taper pipe thread, whose standard diameter is set at the pipe's end or the hole's mouth); ",
@@ -1543,6 +1543,11 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         {
             (Vec::new(), solidcraft_doc::sheet::bend_edge_names(&s.model.state(), body, &solidcraft_doc::plain(bends)))
         }
+        // A patch on edges and a boundary surface through edges find them again by name when a
+        // change before them moves them (#33103).
+        FeatureKind::Patch { .. } | FeatureKind::SurfaceNetwork { .. } => {
+            (Vec::new(), solidcraft_doc::surface_edge_names(&s.doc, &s.model.state(), s.active_component, &kind))
+        }
         _ => (Vec::new(), Vec::new()),
     };
     let face_names = {
@@ -1654,6 +1659,7 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         f.edge_names = names;
         f.face_names = face_names;
         f.plain_face_names = false;
+        f.piece_face_names = false;
         f.profile_frame = profile_frame;
     }
     s.doc_mut().name_feature_inputs(id);
@@ -2154,11 +2160,12 @@ fn extrude_from(s: &mut Session, p: &Value, grouped: Option<FaceProfile>) -> Res
 /// A profile choice is advice for this call, separate from any warning on the evaluated
 /// feature. Both creation and redefinition report it alongside that warning.
 pub(super) fn append_extrude_advice(s: &Session, params: &Value, reply: &mut Value) {
-    if params.get("profiles").is_some() {
-        return;
-    }
     let Some(feature) = reply.get("feature").and_then(Value::as_u64).and_then(|id| s.doc.feature(id)) else { return };
-    if let FeatureKind::Extrude { sketch, profiles: ProfileSel::All, operation: Operation::Join, thin: None, .. } = &feature.kind
+    // Advice about the profile choice is for a call that made none; the flat-profile warning below
+    // is about what is extruded, so it also follows an explicit choice, and looks at the picked profiles only.
+    let chose_profiles = params.get("profiles").is_some();
+    if !chose_profiles
+        && let FeatureKind::Extrude { sketch, profiles: ProfileSel::All, operation: Operation::Join, thin: None, .. } = &feature.kind
         && s.model.state().sketch(sketch.0).is_some_and(has_projected_rim)
     {
         append_reply_warning(
@@ -2167,6 +2174,34 @@ pub(super) fn append_extrude_advice(s: &Session, params: &Value, reply: &mut Val
              To join the rim instead, set `profiles` to `[{\"point\":[x,y]}]` with a point between the two loops.",
         );
     }
+    // A profile with next to no area (a triangle whose sides are 40, 70 and 30 lies flat) builds
+    // as a sliver the solver's tolerance leaves, with nothing to say so (#34691).
+    if let FeatureKind::Extrude { sketch, profiles, thin: None, .. } = &feature.kind
+        && s.model.state().sketch(sketch.0).is_some_and(|ss| {
+            solidcraft_doc::profile_selection_indices(ss, profiles)
+                .is_ok_and(|picked| picked.iter().any(|&i| ss.profiles.get(i).is_some_and(is_flat_profile)))
+        })
+    {
+        append_reply_warning(
+            reply,
+            "A profile of the sketch has next to no area (its sides lie almost on a line), so the extrude makes only a sliver of it. \
+             Check the sketch's dimensions: the two shorter sides of a triangle must add up to more than the longest side.",
+        );
+    }
+}
+
+/// The most a flat profile's area squared may be, as a part of its outline's length cubed (mm).
+/// Sides that lie on a line to within the solver's tolerance leave a sliver whose width goes with
+/// the square root of its length, so its area squared goes with the length cubed: this catches
+/// flat triangles from 2 to 1400 mm long with a margin of 5 or more, and not a strip of 1000 by
+/// 0.01 mm.
+const FLAT_PROFILE_LIMIT: f64 = 1.2e-10;
+
+/// Whether `p` is flat: its sides lie on a line but for what the solver's tolerance leaves
+/// ([`FLAT_PROFILE_LIMIT`]).
+fn is_flat_profile(p: &solidcraft_sketch::Profile) -> bool {
+    let outline: f64 = p.region.outer.segs.iter().map(cad_values::Seg2::length).sum();
+    outline.is_finite() && outline > 0.0 && p.area * p.area <= FLAT_PROFILE_LIMIT * outline * outline * outline
 }
 
 /// A projected outline and its inward offset (#32645). The solved profiles must show just the
@@ -3488,8 +3523,8 @@ pub(crate) fn edge_reach(size: f64) -> f64 {
 /// means is decided on the exact curves.
 pub(super) fn edge_points(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
     let a = p.get("edges").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`edges` must be a list"))?;
-    if a.is_empty() || a.len() > 1000 {
-        return Err(bad(cmd, "select 1…1000 edges"));
+    if a.is_empty() || a.len() > crate::schema::MAX_EDGE_PICKS {
+        return Err(bad(cmd, crate::schema::edge_count_message(a.len())));
     }
     let verb = match cmd {
         "solid.chamfer" => "chamfer",
@@ -4258,6 +4293,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         tangent_chain,
         edge_radii,
         overflow,
+        saved_radii: Vec::new(),
     };
     let mut out = match &face_picked {
         Some(picked) => add_face_feature(picked, s, p, kind)?,
@@ -4292,6 +4328,16 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "give `distance2` or `angle`, not both"));
     }
     let flip = bool_(p, "flip").unwrap_or(false);
+    // How the chamfers close a corner where every edge is chamfered (#14244): a new chamfer is
+    // mitred unless asked, as every chamfer was before the option.
+    let corner = match str_(p, "corner").map(str::to_ascii_lowercase).as_deref() {
+        None | Some("mitre" | "miter") => solidcraft_doc::ChamferCorner::Mitre,
+        Some("chamfer") => solidcraft_doc::ChamferCorner::Chamfer,
+        Some(o) => return Err(bad(cmd, format!("unknown corner `{o}` (mitre or chamfer)"))),
+    };
+    if corner == solidcraft_doc::ChamferCorner::Chamfer && (distance2.is_some() || angle.is_some()) {
+        return Err(bad(cmd, solidcraft_doc::CHAMFER_CORNER_EQUAL_ONLY));
+    }
     add_feature(
         s,
         p,
@@ -4304,6 +4350,7 @@ fn chamfer(s: &mut Session, p: &Value) -> Result<Value> {
             body: picks.body.map(BodyName::from),
             tangent_chain: bool_(p, "tangent_chain").unwrap_or(true),
             measure: solidcraft_doc::ChamferMeasure::NEW,
+            corner,
         },
     )
 }
@@ -5388,6 +5435,63 @@ fn mirror_plane_into(s: &Session, kind: &mut FeatureKind, target: &solidcraft_do
     }
 }
 
+/// Whether a Circular Pattern made at the top level about a typed axis goes into the component
+/// of its `features`, so its copies follow that component. It does when the sources are cuts or
+/// joins (a primitive, extrude, revolve, or a hole) of one component and their copies can only
+/// change that component's bodies: the result is then the same as at the top level, for the model
+/// as it stands when the pattern is made. A pattern being edited stays where it is.
+fn circular_pattern_belongs_to(s: &Session, p: &Value, kind: &FeatureKind, features: &[solidcraft_doc::FeatureId], owner: u64) -> bool {
+    let FeatureKind::Pattern {
+        pattern: solidcraft_doc::PatternKind::Circular { axis_ref: None, axis_feature: None, .. },
+        bodies,
+        components,
+        occurrences,
+        join: false,
+        ..
+    } = kind
+    else {
+        return false;
+    };
+    if s.active_component != 0 || owner == 0 || s.redefining.is_some() || features.is_empty() {
+        return false;
+    }
+    if !(bodies.is_empty() && components.is_empty() && occurrences.is_empty()) {
+        return false;
+    }
+    let none_given = |key: &str| string_list(UNKNOWN_COMMAND, p, key).is_ok_and(|v| v.is_empty());
+    if !(none_given("participants") && none_given("targets")) {
+        return false;
+    }
+    let state = s.model.state();
+    let in_owner = |name: &str| state.body(name).is_some_and(|b| !b.envelope && b.component == owner);
+    let mut names_nothing = false;
+    for id in features {
+        let Some(src) = s.doc.feature(id.0) else { return false };
+        let (operation, targets): (&Operation, &[BodyName]) = match &src.kind {
+            FeatureKind::Extrude { operation, targets, .. } | FeatureKind::Revolve { operation, targets, .. } => (operation, targets.as_slice()),
+            FeatureKind::Box { operation, .. }
+            | FeatureKind::Cylinder { operation, .. }
+            | FeatureKind::Sphere { operation, .. }
+            | FeatureKind::Torus { operation, .. }
+            | FeatureKind::Cone { operation, .. }
+            | FeatureKind::Wedge { operation, .. } => (operation, &[][..]),
+            // A hole is a cut with no target field, only participants. One with a To Object or
+            // reference edge measures from other bodies, which the reach test cannot judge.
+            FeatureKind::Hole { to: None, to_ref: None, references, .. } if references.is_empty() => (&Operation::Cut, &[][..]),
+            _ => return false,
+        };
+        if src.suppressed || src.component != owner || !matches!(operation, Operation::Cut | Operation::Join) {
+            return false;
+        }
+        if !(targets.iter().all(|t| in_owner(&t.0)) && src.participants.iter().all(|n| in_owner(n))) {
+            return false;
+        }
+        names_nothing |= targets.is_empty() && src.participants.is_empty();
+    }
+    // Naming nothing, the copies take the top level's own bodies if it has any, else `owner`'s.
+    !names_nothing || !state.bodies.iter().any(|b| b.component == 0 && !b.envelope)
+}
+
 /// Add a mirror or pattern of `features`, in the component those features belong to. Its
 /// geometry replays theirs in that component's own frame, so the plane, axis and directions have
 /// to be in that frame too: a copy made from a placed component's features in another component
@@ -5411,7 +5515,11 @@ fn add_copy_of_features(
         // Features of several components keep the replay's own mapping, as before.
         _ => return add_feature_in(s, p, kind, !captured_plane),
     };
-    if !crate::frames::placed(s) {
+    let in_owner = circular_pattern_belongs_to(s, p, &kind, features, owner);
+    // The exception to the early return: components all standing at identity leave nothing to
+    // re-express, yet a pattern that belongs in its component (#33678) must still go there, for
+    // its axis to follow the component when it moves later.
+    if !in_owner && !crate::frames::placed(s) {
         return add_feature_in(s, p, kind, !captured_plane);
     }
     if owner == s.active_component {
@@ -5423,7 +5531,7 @@ fn add_copy_of_features(
     // Only features that make bodies of their own are copied in their component's frame. A join,
     // cut or round acts on bodies that may belong to other components, which replay maps itself.
     let own_bodies = features.iter().all(|f| s.model.state().bodies.iter().any(|b| b.feature == f.0));
-    if !own_bodies {
+    if !own_bodies && !in_owner {
         return add_feature_in(s, p, kind, !captured_plane);
     }
     let owner_frame = s.placed_document().component_transform(owner);
@@ -5431,8 +5539,20 @@ fn add_copy_of_features(
         .ok_or_else(|| bad(cmd, "the component holding the features to copy is in a singular frame, so the copy cannot be placed"))?;
     // From the frame the kind is in to the owner's.
     let from = if crate::frames::mapped() { s.active_component_frame() } else { solidcraft_doc::IDENTITY };
-    if !captured_plane {
-        kind.transform_geometry(&solidcraft_doc::mat_mul(&to_owner, &from));
+    let into_owner = solidcraft_doc::mat_mul(&to_owner, &from);
+    // A pattern whose component stands at identity keeps its typed text (an axis origin written
+    // with parameters).
+    if !captured_plane && !(in_owner && solidcraft_doc::is_identity(&into_owner)) {
+        let world_kind = in_owner.then(|| kind.clone());
+        kind.transform_geometry(&into_owner);
+        // An axis origin the evaluator accepts in the world can leave its range in the
+        // component's frame (1e9 is the limit). Keep the pattern at the top level then, as before.
+        if let (Some(world_kind), FeatureKind::Pattern { pattern: solidcraft_doc::PatternKind::Circular { origin, .. }, .. }) = (world_kind, &kind) {
+            let number = |e: &solidcraft_doc::Expr| e.trim().trim_end_matches("mm").trim().parse::<f64>().ok();
+            if origin.iter().any(|e| number(e).is_some_and(|v| !(v.is_finite() && v.abs() < 1e9))) {
+                return add_feature_in(s, p, world_kind, true);
+            }
+        }
         mirror_plane_into(s, &mut kind, &owner_frame);
     }
     let saved = (s.active_component, s.active_occurrence_path.take());
@@ -5468,8 +5588,12 @@ fn placed_occurrences(s: &Session, reply: &mut Value) {
     let made = pattern_occurrences_of(s, reply);
     if made.is_empty() {
         let mut doc = (*s.doc).clone();
-        if let Err(e) = solidcraft_doc::reconcile_component_patterns(&mut doc, &s.model.state()) {
-            append_reply_warning(reply, &format!("no copy was placed: {e}"));
+        let why = match solidcraft_doc::reconcile_component_patterns(&mut doc, &s.model.state()) {
+            Ok(failed) => failed.iter().map(|(id, e)| format!("component pattern {}: {e}", id.0)).collect::<Vec<_>>().join("; "),
+            Err(e) => e.to_string(),
+        };
+        if !why.is_empty() {
+            append_reply_warning(reply, &format!("no copy was placed: {why}"));
         }
     }
     reply["occurrences"] = json!(made);
@@ -5477,7 +5601,7 @@ fn placed_occurrences(s: &Session, reply: &mut Value) {
 
 /// A pattern feature, or for `components`, a Pattern that places them again as occurrences.
 /// Named components keep a managed Pattern so count changes rebuild placements (#12116), and so
-/// do picked root-level placements, each of a different component (#29369): the Pattern copies
+/// do picked root-level placements, two of one component too (#29369, #34451): the Pattern copies
 /// each component from the placement picked. Other picked placements are placed once beside
 /// themselves, and the reply says so.
 fn finish_pattern(
@@ -5607,11 +5731,11 @@ fn finish_pattern(
         return Ok(reply);
     }
     let cmd = "pattern (components)";
-    // Placements picked for a new pattern that are each a root-level placement of a different
-    // component are a pattern of those components, as the Pattern dialog sends them (#22942): a
-    // timeline feature that keeps its name and places its copies from the placements picked (its
-    // `seeds` name those that are not their component's first), so they follow them when a joint
-    // moves them (#29369). A body or feature pattern redefined into one does too (#22942); an
+    // Placements picked for a new pattern that are each a root-level placement (two of one
+    // component included, #34451) are a pattern of those components, as the Pattern dialog sends
+    // them (#22942): a timeline feature that keeps its name and places its copies from the
+    // placements picked (its `seeds` name those that are not their component's first, and every
+    // pick of a component picked twice), so they follow them when a joint moves them (#29369). A body or feature pattern redefined into one does too (#22942); an
     // edited pattern of components keeps what it is given. So does a pattern made with a component
     // placed moved or turned active: its feature goes into that component's frame, while the
     // placements it copies are at the root.
@@ -5626,6 +5750,15 @@ fn finish_pattern(
         shown_as_placed(s, paths.iter().map(|path| (format!("{path:?}"), path.as_slice())), cmd)?;
     }
     if !comps.is_empty() || picked.is_some() {
+        // Picked placements past the most a design holds are refused before the feature is added,
+        // as when they were placed once (each listing is placed once per copy): a pattern of them
+        // was refused before, and a feature added would place nothing and only warn.
+        if let Some((listed, _)) = &picked
+            && let Ok(mats) = solidcraft_doc::pattern_matrices(&s.doc, &s.model.state(), &pattern)
+            && s.doc.occurrences.len().saturating_add(listed.len().saturating_mul(mats.len())) > solidcraft_doc::MAX_OCCURRENCES
+        {
+            return Err(solidcraft_doc::DocError::Invalid("too many occurrences".into()).into());
+        }
         let (mut components, seeds) = picked.unwrap_or_default();
         for c in &comps {
             // resolve_component (main): ambiguous names error; keep managed Pattern path (#12116).
@@ -5694,16 +5827,17 @@ fn finish_pattern(
 }
 
 /// Why a pattern of picked placements made free copies instead of a pattern feature.
-const PLACED_ONCE: &str = "the copies are placed once, as free placements: only a pattern of root-level placements, each of a \
-     different component and none a copy another pattern places, made with no component placed moved or turned active, is \
-     kept as a timeline feature, so no feature is made, `name` is not used, and the copies do not follow the placements they \
-     copy when those move";
+const PLACED_ONCE: &str = "the copies are placed once, as free placements: only a pattern of root-level placements, none a \
+     copy another pattern places, made with no component placed moved or turned active, is kept as a timeline feature, so no \
+     feature is made, `name` is not used, and the copies do not follow the placements they copy when those move";
 
-/// The components of `paths` when each is a root-level placement of its component, no component
-/// is picked twice and none is a copy a pattern places, with the picked placements that are not
-/// their component's first (a Pattern's `seeds`): a pattern of those components, copying each
-/// from the placement picked (`reconcile_component_patterns`), places the same copies. `None`
-/// otherwise, or when there are none.
+/// The components of `paths` when each is a root-level placement of its component and none is a
+/// copy a pattern places, with the picked placements that are not their component's first (a
+/// Pattern's `seeds`): a pattern of those components, copying each from the placement picked
+/// (`reconcile_component_patterns`), places the same copies. A component picked twice (#34451) is
+/// listed once for each pick, and each of its picks is a seed, in the order picked
+/// ([`solidcraft_doc::Document::pattern_seed_at`]). A placement picked twice is copied once.
+/// `None` otherwise, or when there are none.
 fn root_placements(doc: &solidcraft_doc::Document, paths: &[Vec<u64>]) -> Option<(Vec<u64>, Vec<u64>)> {
     let copies: std::collections::HashSet<u64> = doc
         .features
@@ -5714,18 +5848,24 @@ fn root_placements(doc: &solidcraft_doc::Document, paths: &[Vec<u64>]) -> Option
         })
         .flatten()
         .collect();
-    let (mut components, mut seeds) = (Vec::new(), Vec::new());
+    let mut picked: Vec<(u64, u64)> = Vec::new();
     for path in paths {
         let [id] = path.as_slice() else { return None };
         let o = doc.occurrences.iter().find(|o| o.id == *id)?;
-        if o.parent != 0 || copies.contains(id) || components.contains(&o.component) {
+        if o.parent != 0 || copies.contains(id) {
             return None;
         }
-        if doc.occurrence_of(o.component).map(|first| first.id) != Some(*id) {
-            seeds.push(*id);
+        if !picked.iter().any(|(placement, _)| placement == id) {
+            picked.push((*id, o.component));
         }
-        components.push(o.component);
     }
+    let components: Vec<u64> = picked.iter().map(|(_, component)| *component).collect();
+    let twice = |component: u64| components.iter().filter(|c| **c == component).count() > 1;
+    let seeds = picked
+        .iter()
+        .filter(|(id, component)| twice(*component) || doc.occurrence_of(*component).map(|first| first.id) != Some(*id))
+        .map(|(id, _)| *id)
+        .collect();
     (!components.is_empty()).then_some((components, seeds))
 }
 
@@ -8448,7 +8588,6 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             }
         }
     }
-    let before = s.model.state();
     let reply = add_feature(
         s,
         &p,
@@ -8494,12 +8633,6 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     if off_face && measure_from == solidcraft_doc::HoleMeasure::EntryFace && reply.get("note").is_none() {
         return Err(no_face());
     }
-    if let Some(id) = reply.get("feature").and_then(Value::as_u64)
-        && let Some(f) = s.doc.feature(id)
-        && hole_needs_through_recess_check(&f.kind)
-    {
-        check_hole_through_recess(s, &before, f, cmd)?;
-    }
     Ok(reply)
 }
 
@@ -8528,30 +8661,6 @@ pub(super) fn check_hole_tip_angle_on(s: &Session, kind: &FeatureKind, cmd: &str
         }
         _ => Ok(()),
     }
-}
-
-/// Whether a hole feature needs the through-all counterbore / head-clearance exit depth check.
-pub(super) fn hole_needs_through_recess_check(kind: &FeatureKind) -> bool {
-    matches!(
-        kind,
-        FeatureKind::Hole {
-            depth: None,
-            to: None,
-            hole: solidcraft_doc::HoleKind::Counterbore { .. } | solidcraft_doc::HoleKind::Countersink { head_clearance: Some(_), .. },
-            ..
-        }
-    )
-}
-
-/// Refuse a through-all counterbore or countersink head clearance that reaches or passes the far
-/// exit face of the material it cuts (#9088).
-pub(super) fn check_hole_through_recess(
-    s: &Session,
-    before: &solidcraft_doc::ModelState,
-    feature: &solidcraft_doc::Feature,
-    cmd: &str,
-) -> Result<()> {
-    solidcraft_doc::hole_through_recess_check(&s.doc, before, feature).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// A hole's seat on its far side, where it comes out of the part (#17908): `far` as
@@ -9438,19 +9547,24 @@ pub(crate) fn loft_shape_params(p: &Value, cmd: &str, count: usize) -> Result<(V
 /// What the app draws to edit a loft's shape (#16528, [`solidcraft_doc::loft_handles`]): for the
 /// loft `command` (`solid.loft` or `surface.loft`) would make with `params`, worked out on a
 /// scratch copy of the session, so a dialog's preview and an existing feature's parameters both
-/// give it. Nothing in `s` changes.
+/// give it. With `edited`, the loft those parameters redefine, it is spaced as that one stays
+/// ([`super::edit::keep_loft_spacing`]). Nothing in `s` changes.
 pub(crate) fn loft_handles(
     s: &Session,
     command: &str,
     params: &Value,
+    edited: Option<&str>,
     at: Option<&solidcraft_doc::LoftHandleAt>,
 ) -> Result<solidcraft_doc::LoftHandles> {
     let mut scratch = s.scratch();
-    let kind = match command {
+    let mut kind = match command {
         "solid.loft" => loft_kind(&mut scratch, params)?,
         "surface.loft" => super::surface::surface_loft_kind(&mut scratch, params)?,
         _ => return Err(EngineError::Other("loft handles are for solid.loft or surface.loft".into())),
     };
+    if let Some(old) = edited.and_then(|name| s.doc.find_feature(name)) {
+        super::edit::keep_loft_spacing(&old.kind, &mut kind);
+    }
     // A section given as a body face is a sketch the copy made: evaluate it.
     scratch.refresh();
     let st = scratch.model.state();
@@ -9623,7 +9737,20 @@ pub(super) fn loft_kind(s: &mut Session, p: &Value) -> Result<FeatureKind> {
     }
     let (connectors, leave) = loft_shape_params(p, cmd, sections.len())?;
     let continuity = loft_continuity_param(p, cmd)?;
-    Ok(FeatureKind::Loft { sections, operation, targets, target_features, rails, rail_fit, centerline, connectors, leave, continuity })
+    Ok(FeatureKind::Loft {
+        sections,
+        operation,
+        targets,
+        target_features,
+        rails,
+        rail_fit,
+        centerline,
+        connectors,
+        leave,
+        continuity,
+        rails_leaning: false,
+        measured_spacing: true,
+    })
 }
 
 /// The curve ids of a centerline belong to one sketch, unlike a guide rail's.
@@ -9785,9 +9912,12 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
     let tip = match str_(p, "tip") {
         None | Some("none") => ThreadTip::None,
         Some("start") => ThreadTip::Start,
+        Some("end") => ThreadTip::End,
         Some("both") => ThreadTip::Both,
-        Some("chamfer") => return Err(bad(cmd, "tip `chamfer` is now `both` (every free end) or `start` (the end the thread starts from)")),
-        Some(t) => return Err(bad(cmd, format!("unknown tip `{t}` (none, start or both)"))),
+        Some("chamfer") => {
+            return Err(bad(cmd, "tip `chamfer` is now `both` (every free end), `start` (the start only) or `end` (the far end only)"));
+        }
+        Some(t) => return Err(bad(cmd, format!("unknown tip `{t}` (none, start, end or both)"))),
     };
     let angled = |key: &str, kind: Kind| -> Result<Option<Expr>> {
         let e = expr(p, key);
@@ -9799,7 +9929,7 @@ fn thread(s: &mut Session, p: &Value) -> Result<Value> {
     let chamfer_angle = angled("chamfer_angle", Kind::Angle)?;
     let chamfer_depth = angled("chamfer_depth", Kind::Length)?;
     if tip == ThreadTip::None && (chamfer_angle.is_some() || chamfer_depth.is_some()) {
-        return Err(bad(cmd, "`chamfer_angle` and `chamfer_depth` go with a chamfered tip (`tip: start` or `both`)"));
+        return Err(bad(cmd, "`chamfer_angle` and `chamfer_depth` go with a chamfered tip (`tip: start`, `end` or `both`)"));
     }
     if p.get("ease_in").is_some() {
         return Err(bad(

@@ -2920,6 +2920,7 @@ fn a_turn_carried_in_by_any_link_is_followed() {
         coupling: None,
         lift: Vec::new(),
         carried_cam: false,
+        offset_expr: None,
     });
     let r = run(&mut s, "joint.drive", json!({"joint": "A", "value": 720}));
     assert!(r["stopped_by_loop"].is_object(), "{r}");
@@ -2949,6 +2950,7 @@ fn a_loop_value_moves_through_whichever_link_carries_it() {
         coupling: None,
         lift: Vec::new(),
         carried_cam: false,
+        offset_expr: None,
     });
     let r = run(&mut s, "joint.drive", json!({"joint": "Crank", "value": 60}));
     assert!(r["stopped_by_loop"].is_null() && r["conflicts"].as_array().map(Vec::len) == Some(0), "{r}");
@@ -8333,6 +8335,7 @@ fn hinged_to_root(n: u64, joints: u64) -> Session {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     };
     let mut s = Session::default();
@@ -8436,6 +8439,7 @@ fn a_body_move_holds_the_most_joints_with_one_look_at_the_design() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     };
     let n = 100_000u64;
@@ -8828,6 +8832,7 @@ fn a_solve_of_the_most_conflicts_names_their_parts_from_one_look() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     };
     let mut s = Session::default();
@@ -8890,6 +8895,7 @@ fn listing_the_most_joints_looks_their_parts_up_once() {
         base_exprs: Vec::new(),
         starts_at: None,
         constraint: None,
+        center_faces: false,
         dynamics: Vec::new(),
     };
     let mut s = Session::default();
