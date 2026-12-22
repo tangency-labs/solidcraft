@@ -362,7 +362,7 @@ fn trim_required(schema: &mut Schema) {
 
 impl TrimParams {
     fn read(p: &Value) -> Read<Self> {
-        let at = PickPoint::read(p, "at", "`at` must be a point [x, y]")?;
+        let at = PickPoint::read(p, "at", "`at` must be a point [x, y] of numbers (each below 1e9 in size)")?;
         let sketch = sketch_of(p)?;
         let curve = text(p, "curve", "`curve` must be a curve id")?;
         Ok(TrimParams { curve, at, sketch })
@@ -453,7 +453,7 @@ impl BreakParams {
         };
         let sketch = sketch_of(p)?;
         let curve = text(p, "curve", "`curve` must be a curve id")?;
-        let at = if points.is_some() { None } else { point(p, "at", "`at` must be a point [x, y]")? };
+        let at = if points.is_some() { None } else { point(p, "at", "`at` must be a point [x, y] of numbers (each below 1e9 in size)")? };
         Ok(BreakParams { curve, at, points, sketch })
     }
 }
@@ -544,7 +544,7 @@ impl ExtendParams {
             let sketch = sketch_of(p)?;
             return Ok(ExtendParams { curve: None, curves: Some(ids), at, sketch });
         }
-        let at = PickPoint::read(p, "at", "`at` must be a point [x, y]")?.map(ExtendAt::End);
+        let at = PickPoint::read(p, "at", "`at` must be a point [x, y] of numbers (each below 1e9 in size)")?.map(ExtendAt::End);
         let sketch = sketch_of(p)?;
         let curve = text(p, "curve", "`curve` must be a curve id")?;
         Ok(ExtendParams { curve, curves: None, at, sketch })
@@ -817,7 +817,10 @@ fn offset_required(schema: &mut Schema) {
 fn length(p: &Value, key: &str) -> Read<Option<Expr>> {
     match p.get(key) {
         None => Ok(None),
-        Some(_) => expr(p, key).map(Some).ok_or_else(|| format!("`{key}` must be a length expression")),
+        Some(v) => expr(p, key).map(Some).ok_or_else(|| {
+            let why = if params::out_of_range(Some(v)) { params::number_problem(Some(v)) } else { "must be a length expression" };
+            format!("`{key}` {why}")
+        }),
     }
 }
 
@@ -1066,7 +1069,7 @@ fn move_required(schema: &mut Schema) {
 impl MoveParams {
     fn read(p: &Value) -> Read<Self> {
         let spatial = SpatialMoveParams::read(p)?;
-        let translate = point(p, "translate", "`translate` must be a move [x, y]")?;
+        let translate = point(p, "translate", "`translate` must be a move [x, y] of numbers (each below 1e9 in size)")?;
         let angle = number(p, "angle", "`angle` must be finite")?;
         let copy = flag(p, "copy")?;
         let rotate_constraints = flag(p, "rotate_constraints")?;
@@ -1112,7 +1115,12 @@ impl ScaleParams {
     fn read(p: &Value) -> Read<Self> {
         let factor = match p.get("factor") {
             None => None,
-            Some(_) => Some(num(p, "factor").filter(|k| *k > 1e-9 && *k < 1e6).ok_or_else(|| "`factor` must be a positive number".to_string())?),
+            Some(_) => Some(
+                p.get("factor")
+                    .and_then(Value::as_f64)
+                    .filter(|k| params::scale_in_range(*k))
+                    .ok_or_else(|| params::scale_problem("factor", p.get("factor")))?,
+            ),
         };
         let sketch = sketch_of(p)?;
         let entities = names(p, "entities")?;
@@ -1175,15 +1183,25 @@ impl TransformParams {
     fn read(p: &Value) -> Read<Self> {
         let factor = match p.get("factor") {
             None => None,
-            Some(_) => Some(num(p, "factor").filter(|k| *k > 1e-9 && *k < 1e6).ok_or_else(|| "`factor` must be a positive number".to_string())?),
+            Some(_) => Some(
+                p.get("factor")
+                    .and_then(Value::as_f64)
+                    .filter(|k| params::scale_in_range(*k))
+                    .ok_or_else(|| params::scale_problem("factor", p.get("factor")))?,
+            ),
         };
         let axis = |key: &str| match p.get(key) {
             None => Ok(None),
-            Some(_) => num(p, key).filter(|k| *k > 1e-9 && *k < 1e6).map(Some).ok_or_else(|| format!("`{key}` must be a positive number")),
+            Some(_) => p
+                .get(key)
+                .and_then(Value::as_f64)
+                .filter(|k| params::scale_in_range(*k))
+                .map(Some)
+                .ok_or_else(|| params::scale_problem(key, p.get(key))),
         };
         let (scale_x, scale_y) = (axis("scale_x")?, axis("scale_y")?);
         let angle = number(p, "angle", "`angle` must be a number (degrees)")?;
-        let translate = point(p, "translate", "`translate` must be a move [x, y]")?;
+        let translate = point(p, "translate", "`translate` must be a move [x, y] of numbers (each below 1e9 in size)")?;
         let entities = names(p, "entities")?;
         let center = point_or_id(p, "center")?;
         let sketch = sketch_of(p)?;

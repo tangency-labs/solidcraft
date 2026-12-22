@@ -1253,6 +1253,32 @@ pub struct FlangeSegment {
     /// direction and `Some(true)` the other one, whatever the feature's `flip` is.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub flip: Option<bool>,
+    /// The relief this segment asks for where it ends, at the junction with the next stretch of
+    /// the edge (`sheet`'s `JunctionRelief`). Left out: no relief, and the junction builds as
+    /// designs had it before this field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub relief: Option<FlangeRelief>,
+}
+
+/// The bend relief a segment asks for at the junction after it: a notch `width` across the
+/// junction, cut `depth` into the base past the deeper of the two bend lines, out to the nearer
+/// far edge (`sheet.flange`'s `segments[].relief`). The build refuses the feature when the notch
+/// cannot be cut where the segment stands; it never clamps one.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(deny_unknown_fields)]
+pub struct FlangeRelief {
+    /// `straight`, `rectangular`, `obround`, `tear` or `notch` (`sheet::JunctionShape`); a `round` is
+    /// refused at a junction.
+    pub shape: String,
+    /// How far across the junction the notch is (mm); the rule's `relief_width` where left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[walk(length = "Segment relief width")]
+    pub width: Option<Expr>,
+    /// How far past the deeper bend line the notch reaches into the base (mm); the rule's
+    /// `relief_depth` where left out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[walk(length = "Segment relief depth")]
+    pub depth: Option<Expr>,
 }
 
 impl Serialize for FlangeEdge {
@@ -1785,6 +1811,13 @@ pub enum FeatureKind {
         body_name_start: Option<u64>,
         features: Vec<FeatureId>,
         pattern: PatternKind,
+        /// Copy what these picked faces of `faces_body` close in (a pocket, hole or boss),
+        /// cutting or joining each copy into that body, instead of replaying features.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        faces: Vec<FacePick>,
+        /// The body `faces` are on; `None`: the one nearest the first pick.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        faces_body: Option<BodyName>,
         /// Copy these bodies (as new bodies) instead of replaying features.
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         bodies: Vec<BodyName>,
@@ -2456,6 +2489,52 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[walk(length = "Wall")]
         wall: Option<Expr>,
+        #[serde(default)]
+        operation: Operation,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        targets: Vec<BodyName>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        target_features: Vec<FeatureId>,
+    },
+    /// A solid sweep: everything a tool body passes through as it is carried along a path of
+    /// sketch curves, slid, turned about an axis or screwed along one (its swept volume), made a
+    /// new body, joined or cut like other features: a cutter's groove, a thread cut by a form
+    /// tool. The tool body itself is left as it is. The kernel builds it exactly or refuses by
+    /// name (`solidcraft_kernel::swept_volume`, `swept_volume_along`); along a path, one that
+    /// comes back within the tool's size of itself is refused, never built through itself.
+    SolidSweep {
+        /// The body carried.
+        tool: BodyName,
+        /// How it is carried.
+        #[serde(default)]
+        motion: SolidSweepMotion,
+        /// Path: the sketch whose curves the tool's points follow, without turning.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        path_sketch: Option<SketchId>,
+        /// Path: the curves, end to end.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        path: Vec<String>,
+        /// Slide: the direction; turn and screw: the axis's direction. Unitless expressions,
+        /// normalized when evaluated.
+        #[serde(with = "point_expr", default = "z_axis_expr")]
+        #[walk(direction)]
+        axis: DirExpr,
+        /// Turn and screw: a point on the axis.
+        #[serde(with = "point_expr", default = "origin_point_expr")]
+        #[walk(placement)]
+        origin: PointExpr,
+        /// Slide: how far.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Distance")]
+        distance: Option<Expr>,
+        /// Turn and screw: the turn, right-handed about the axis.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(angle = "Angle")]
+        angle: Option<Expr>,
+        /// Screw: the rise along the axis per whole turn.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[walk(length = "Pitch")]
+        pitch: Option<Expr>,
         #[serde(default)]
         operation: Operation,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -3911,8 +3990,9 @@ pub enum FeatureKind {
     },
     /// The face at `face` restored towards its surface: the inner loops at the `holes` points
     /// taken away (every one when `None`; none when empty), and with `outer` its outer boundary
-    /// back at the surface's natural bounds (an analytic surface's: the face's own span). A new
-    /// surface body; with `in_place`, a surface body's face is untrimmed where it is.
+    /// back at the surface's natural bounds (an analytic surface's: the face's own span; with
+    /// `full` too, a surface of revolution grown to its full turn and poles where it closes). A
+    /// new surface body; with `in_place`, a surface body's face is untrimmed where it is.
     SurfaceUntrim {
         // The face is picked (and named); the holes are picked by points on their edges.
         #[walk(picks_faces)]
@@ -3921,6 +4001,10 @@ pub enum FeatureKind {
         holes: Option<Vec<Position>>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         outer: bool,
+        /// With `outer`: the outer boundary full (`outer: "full"`, #34053). Absent in features
+        /// saved before, which restore the span.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        full: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         in_place: bool,
         /// The picks are where the source sheet, in another, moved component, is shown
@@ -4326,6 +4410,15 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "NetContinuity::is_keep")]
         continuity: NetContinuity,
     },
+    /// A sheet body of one face on the B-spline surface `net` gives, over the surface's whole
+    /// natural box (`surface.from_net`): the net as it was given, in the feature's component's
+    /// frame. A polynomial net's knots and points are the face's exactly; a rational one's are
+    /// the products `x·w` (one rounding each); unclamped knots are clamped first by knot insertion
+    /// (no refit). The net is data, not
+    /// expressions: it does not follow the design's parameters.
+    SurfaceFromNet {
+        net: SharedNet,
+    },
     /// The B-spline face at `face` of `body` edited in place (Edit Face, `surface.edit_face`): its
     /// surface displaced by `field`, an offset field over the face's normalised parameter box,
     /// added again every time the design is evaluated, so an upstream change to the face carries
@@ -4400,6 +4493,13 @@ pub enum FeatureKind {
         with: Option<BodyName>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
         keep_with: Vec<Position>,
+        /// A mutual trim of three or more surfaces (#34049): the surfaces after `with`, each, like
+        /// `body` and `with`, trimmed by every other.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        with_more: Vec<BodyName>,
+        /// What to keep of each of `with_more`, one list each, as `keep_with` says of `with`.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        keep_with_more: Vec<Vec<Position>>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         stitch: bool,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -4760,6 +4860,28 @@ pub struct NetCounts {
     pub v: u32,
 }
 
+/// A B-spline surface given as data, as Surface from Net saves it: `control_points[i][j]` the
+/// point (mm) of u index `i` and v index `j`, the degrees along u and v, the full knot vectors
+/// (`None`: clamped uniform, made by the kernel at each evaluation) and each point's weight for a
+/// rational surface. Saved as given, so the evaluation is a function of exactly what the user
+/// gave.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NetData {
+    pub degree: NetCounts,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub knots: Option<NetKnots>,
+    pub control_points: Vec<Vec<Vec3>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub weights: Option<Vec<Vec<f64>>>,
+}
+
+/// A net's full knot vectors along u and v.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NetKnots {
+    pub u: Vec<f64>,
+    pub v: Vec<f64>,
+}
+
 /// An Edit Face's offset field ([`FeatureKind::EditFace`]): a B-spline displacement over the
 /// face's normalised `[0, 1] x [0, 1]` parameter box, `degree` and `count` along u and v, the u
 /// and v `knots` on `[0, 1]`, and `count.u * count.v` displacement `vectors` (in mm, the body's
@@ -4778,6 +4900,10 @@ pub struct EditKnots {
     pub u: Vec<f64>,
     pub v: Vec<f64>,
 }
+
+/// A net shared by every copy of the design (undo states, previews): a net of 65 536 points is
+/// held once, as an Import's STEP text is.
+pub type SharedNet = std::sync::Arc<NetData>;
 
 /// The face an Edit Face was made on: its net's degrees and point counts along u and v, and
 /// whether the face ran with its surface's normal (`None` where it was not read).
@@ -5915,6 +6041,25 @@ fn z_axis_expr() -> DirExpr {
     dir_expr(Vec3::Z)
 }
 
+fn origin_point_expr() -> PointExpr {
+    point_expr(Vec3::new(0.0, 0.0, 0.0))
+}
+
+/// How a [`FeatureKind::SolidSweep`] carries its tool.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SolidSweepMotion {
+    /// Along the curves of a sketch, without turning.
+    #[default]
+    Path,
+    /// In a straight line.
+    Slide,
+    /// About an axis, short of a whole turn.
+    Turn,
+    /// About an axis while rising along it.
+    Screw,
+}
+
 /// Reads a box's `turn`: `null` or nothing is no turn; anything that is not a 4 x 4 matrix of
 /// numbers is refused in words that name `turn`, instead of a bare shape error.
 fn read_box_turn<'de, D: serde::Deserializer<'de>>(d: D) -> std::result::Result<Option<crate::Mat>, D::Error> {
@@ -6070,6 +6215,7 @@ impl FeatureKind {
             FeatureKind::SurfaceMidsurface { .. } => "MidsurfaceFeature",
             FeatureKind::BoundingSolid { .. } => "BoundingSolidFeature",
             FeatureKind::Pipe { .. } => "PipeFeature",
+            FeatureKind::SolidSweep { .. } => "SolidSweepFeature",
             FeatureKind::CableBody { .. } => "CableBodyFeature",
             FeatureKind::FrameEndCap { .. } => "EndCapFeature",
             FeatureKind::FrameEndPlate { .. } => "EndPlateFeature",
@@ -6124,6 +6270,7 @@ impl FeatureKind {
             FeatureKind::SurfaceMatch { .. } => "MatchFeature",
             FeatureKind::SurfaceFair { .. } => "FairFeature",
             FeatureKind::SurfaceRebuild { .. } => "RebuildFeature",
+            FeatureKind::SurfaceFromNet { .. } => "NetSurfaceFeature",
             FeatureKind::EditFace { .. } => "EditFaceFeature",
             FeatureKind::SurfaceMorph { .. } => "MorphFeature",
             FeatureKind::Stitch { .. } => "StitchFeature",
@@ -6187,6 +6334,7 @@ impl FeatureKind {
             FeatureKind::DeleteFace { .. } => "delete_face",
             FeatureKind::BoundingSolid { .. } => "bounding_solid",
             FeatureKind::Pipe { .. } => "pipe",
+            FeatureKind::SolidSweep { .. } => "solid_sweep",
             FeatureKind::CableBody { .. } => "cable_body",
             FeatureKind::FrameEndCap { .. } => "frame_end_cap",
             FeatureKind::FrameEndPlate { .. } => "frame_end_plate",
@@ -6248,6 +6396,7 @@ impl FeatureKind {
             FeatureKind::SurfaceMatch { .. } => "surface_match",
             FeatureKind::SurfaceFair { .. } => "surface_fair",
             FeatureKind::SurfaceRebuild { .. } => "surface_rebuild",
+            FeatureKind::SurfaceFromNet { .. } => "surface_from_net",
             FeatureKind::EditFace { .. } => "edit_face",
             FeatureKind::SurfaceMorph { .. } => "surface_morph",
             FeatureKind::SurfaceTrim { .. } => "surface_trim",
@@ -6342,6 +6491,7 @@ impl FeatureKind {
             "CoilFeature" => "coil",
             "CellGridFeature" => "cell_grid",
             "LivingHingeFeature" => "living_hinge",
+            "SolidSweepFeature" => "solid_sweep",
             "TabSlotFeature" => "tab_slot",
             "ShaftSplineFeature" => "shaft_spline",
             "RibFeature" | "WebFeature" => "rib",
@@ -6359,6 +6509,7 @@ impl FeatureKind {
             "MatchFeature" => "surface_match",
             "FairFeature" => "surface_fair",
             "RebuildFeature" => "surface_rebuild",
+            "NetSurfaceFeature" => "surface_from_net",
             "EditFaceFeature" => "edit_face",
             "MorphFeature" => "surface_morph",
             "StitchFeature" => "stitch",
@@ -6437,6 +6588,7 @@ impl FeatureKind {
             FeatureKind::SurfaceMidsurface { .. } => DefaultFeatureKind::Midsurface,
             FeatureKind::BoundingSolid { .. } => DefaultFeatureKind::BoundingSolid,
             FeatureKind::Pipe { .. } => DefaultFeatureKind::Pipe,
+            FeatureKind::SolidSweep { .. } => DefaultFeatureKind::SolidSweep,
             FeatureKind::CableBody { .. } => DefaultFeatureKind::CableBody,
             FeatureKind::FrameEndCap { .. } => DefaultFeatureKind::EndCap,
             FeatureKind::FrameEndPlate { .. } => DefaultFeatureKind::EndPlate,
@@ -6490,6 +6642,7 @@ impl FeatureKind {
             FeatureKind::SurfaceMatch { .. } => DefaultFeatureKind::Match,
             FeatureKind::SurfaceFair { .. } => DefaultFeatureKind::Fair,
             FeatureKind::SurfaceRebuild { .. } => DefaultFeatureKind::Rebuild,
+            FeatureKind::SurfaceFromNet { .. } => DefaultFeatureKind::NetSurface,
             FeatureKind::EditFace { .. } => DefaultFeatureKind::EditFace,
             FeatureKind::SurfaceMorph { .. } => DefaultFeatureKind::Morph,
             FeatureKind::Stitch { .. } => DefaultFeatureKind::Stitch,
@@ -6530,6 +6683,7 @@ impl FeatureKind {
             | FeatureKind::Loft { target_features, .. }
             | FeatureKind::Sweep { target_features, .. }
             | FeatureKind::Pipe { target_features, .. }
+            | FeatureKind::SolidSweep { target_features, .. }
             | FeatureKind::Emboss { target_features, .. }
             | FeatureKind::Coil { target_features, .. }
             | FeatureKind::CellGrid { target_features, .. }
@@ -6547,6 +6701,7 @@ impl FeatureKind {
             | FeatureKind::Loft { target_features, .. }
             | FeatureKind::Sweep { target_features, .. }
             | FeatureKind::Pipe { target_features, .. }
+            | FeatureKind::SolidSweep { target_features, .. }
             | FeatureKind::Emboss { target_features, .. }
             | FeatureKind::Coil { target_features, .. }
             | FeatureKind::CellGrid { target_features, .. }
@@ -6582,6 +6737,7 @@ impl FeatureKind {
             | FeatureKind::Loft { target_features, .. }
             | FeatureKind::Sweep { target_features, .. }
             | FeatureKind::Pipe { target_features, .. }
+            | FeatureKind::SolidSweep { target_features, .. }
             | FeatureKind::Emboss { target_features, .. }
             | FeatureKind::Coil { target_features, .. }
             | FeatureKind::CellGrid { target_features, .. }
@@ -6727,6 +6883,7 @@ define_default_feature_kinds!(
     Coil => ("Coil", "feature_name.Coil", Some("ui.coil")),
     CellGrid => ("CellGrid", "feature_name.CellGrid", Some("cmd.solid_cell_grid")),
     LivingHinge => ("LivingHinge", "feature_name.LivingHinge", Some("cmd.solid_living_hinge")),
+    SolidSweep => ("SolidSweep", "feature_name.SolidSweep", Some("cmd.solid_solid_sweep")),
     TabSlot => ("TabSlot", "feature_name.TabSlot", Some("cmd.solid_tab_slot")),
     ShaftSpline => ("Shaft Spline", "feature_name.Shaft Spline", Some("cmd.shaft_spline_insert")),
     Rib => ("Rib", "feature_name.Rib", Some("cmd.solid_rib")),
@@ -6745,6 +6902,7 @@ define_default_feature_kinds!(
     Match => ("Match", "feature_name.Match", Some("cmd.surface_match")),
     Fair => ("Fair", "feature_name.Fair", Some("cmd.surface_fair")),
     Rebuild => ("Rebuild", "feature_name.Rebuild", Some("cmd.surface_rebuild")),
+    NetSurface => ("NetSurface", "feature_name.NetSurface", Some("cmd.surface_from_net")),
     EditFace => ("EditFace", "feature_name.EditFace", Some("cmd.surface_edit_face")),
     Morph => ("Morph", "feature_name.Morph", Some("cmd.surface.morph")),
     Stitch => ("Stitch", "feature_name.Stitch", Some("cmd.surface_stitch")),

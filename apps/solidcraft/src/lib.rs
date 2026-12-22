@@ -54,6 +54,7 @@ mod open_documents;
 mod open_with;
 mod openaxis;
 mod own_runner;
+mod settings_file;
 mod single_instance;
 #[cfg(any(target_os = "windows", target_os = "linux", target_os = "macos"))]
 mod space_mouse;

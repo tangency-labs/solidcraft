@@ -93,6 +93,7 @@ impl FeatureKind {
             FeatureKind::Pipe { path_sketch, path, .. } | FeatureKind::Pattern { pattern: PatternKind::Path { path_sketch, path, .. }, .. } => {
                 ids(path_sketch.0, path)
             }
+            FeatureKind::SolidSweep { path_sketch: Some(path_sketch), path, .. } => ids(path_sketch.0, path),
             FeatureKind::Split { sketch: Some(s), line, curves, .. } => {
                 if s.0 == sketch && line.as_deref() == Some(curve) {
                     // `line` stays one of the pieces; the others join its chain.
