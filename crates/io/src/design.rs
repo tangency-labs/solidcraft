@@ -508,7 +508,9 @@ fn write_container(
                 fields([("meshes", Value::Array(metadata))])
             }
             // An image relief's image: a part of its own, as a canvas's; the record keeps its
-            // format, size and hash.
+            // format, size and hash. One whose image was damaged in the file it came from has none to
+            // write, and still saves: it opens again as the same failed step.
+            FeatureKind::ImageRelief { image, .. } if image.data.is_empty() => Map::new(),
             FeatureKind::ImageRelief { image, .. } => {
                 let bytes = image.data.as_bytes();
                 if !is_relief_image(image, bytes) {
@@ -752,6 +754,14 @@ fn encode_mesh(mesh: &MeshData) -> Result<Vec<u8>> {
 /// alike when it is written and when it is read.
 fn is_relief_image(image: &solidcraft_doc::ReliefImage, bytes: &[u8]) -> bool {
     image.known_format() && !bytes.is_empty() && bytes.len() <= solidcraft_doc::canvas::MAX_CANVAS_BYTES && image.holds(bytes)
+}
+
+/// Gives `image` the bytes of its `part`. A part that is missing, damaged or another image leaves it
+/// without bytes: the design opens, and the relief is the one step that fails
+/// ([`solidcraft_doc::ReliefImage::data`]).
+fn take_relief_image(image: &mut solidcraft_doc::ReliefImage, part: Option<&[u8]>) {
+    let whole = part.filter(|bytes| image.data.is_empty() && is_relief_image(image, bytes));
+    image.data = whole.map(<[u8]>::to_vec).unwrap_or_default().into();
 }
 
 fn decode_mesh(bytes: &[u8], mesh: &mut MeshData) -> Result<()> {
@@ -2291,12 +2301,9 @@ fn read_known_document<R: Read + Seek>(
                 }
             }
             FeatureKind::ImageRelief { image, .. } => {
-                let name = fref.and_then(|r| r.image_blob.as_deref()).ok_or_else(|| invalid("missing `image_blob` reference"))?;
-                let bytes = reader.blob_named(name, &image.format)?;
-                if !image.data.is_empty() || !is_relief_image(image, bytes) {
-                    return Err(invalid("an image relief's image does not match its record"));
-                }
-                image.data = bytes.to_vec().into();
+                let name = fref.and_then(|r| r.image_blob.as_deref());
+                let part = name.and_then(|name| reader.blob_named(name, &image.format).ok());
+                take_relief_image(image, part);
             }
             FeatureKind::MeshImport { meshes, .. } => {
                 for (mi, mesh) in meshes.iter_mut().enumerate() {
@@ -2408,11 +2415,8 @@ fn read_newer_document<R: Read + Seek>(
                 }
             }
             FeatureKind::ImageRelief { image, .. } => {
-                let bytes = reader.blob(value, "image_blob", &image.format)?;
-                if !image.data.is_empty() || !is_relief_image(image, bytes) {
-                    return Err(invalid("an image relief's image does not match its record"));
-                }
-                image.data = bytes.to_vec().into();
+                let part = reader.blob(value, "image_blob", &image.format).ok();
+                take_relief_image(image, part);
             }
             FeatureKind::MeshImport { meshes, .. } => {
                 for (index, mesh) in meshes.iter_mut().enumerate() {
@@ -6395,8 +6399,8 @@ mod tests {
 
     /// An image relief's image is its bytes in a part of their own (#26741), as a canvas's: the
     /// feature's record keeps the format, size and hash and names the part; the design reopens with
-    /// the bytes, a plain JSON design refuses to save it, and a part that is not the image its
-    /// record names does not open as it.
+    /// the bytes, a plain JSON design refuses to save it, and where the part is missing, damaged or
+    /// not the image its record names, the design still opens and saves, the relief without its image.
     #[test]
     fn an_image_reliefs_image_is_a_part_that_matches_its_record() {
         const PNG: &[u8] = &[
@@ -6454,8 +6458,26 @@ mod tests {
         let mut metadata = metadata;
         metadata["features"][0]["image_blob"] = dark_name.into();
         other.insert("document.json".into(), serde_json::to_vec(&metadata).unwrap());
-        let refused = crate::read_design(&package(&other)).unwrap_err().to_string();
-        assert!(refused.contains("image does not match its record"), "{refused}");
+        let mut without = doc.clone();
+        let FeatureKind::ImageRelief { image, .. } = &mut without.features[0].kind else { panic!("{:?}", without.features[0].kind) };
+        image.data = Default::default();
+        assert_eq!(crate::read_design(&package(&other)).unwrap(), without, "another image");
+        let mut damaged = entries.clone();
+        damaged.get_mut(&name).unwrap()[40] ^= 1;
+        assert_eq!(crate::read_design(&package(&damaged)).unwrap(), without, "a damaged part");
+        let mut missing = entries.clone();
+        missing.remove(&name);
+        assert_eq!(crate::read_design(&package(&missing)).unwrap(), without, "a missing part");
+        let again = write_design_container(&without).unwrap();
+        assert_eq!(crate::read_design(&again).unwrap(), without, "saved without it");
+        // the same in a file a newer build saved: that keeps the step as the file has it
+        for file in [&entries, &missing] {
+            let mut newer = file.clone();
+            newer.insert("container.json".into(), br#"{"format":"solidcraft-container/99"}"#.to_vec());
+            let read = crate::read_design(&package(&newer)).unwrap();
+            assert_eq!(read.features.len(), 1);
+            assert_eq!(matches!(read.features[0].kind, FeatureKind::ImageRelief { .. }), file.contains_key(&name));
+        }
         // One larger than a design may hold, or empty, is none either, though its hash matches.
         let of = |size: usize| {
             let bytes = vec![0; size];

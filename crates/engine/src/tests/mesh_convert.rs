@@ -2069,6 +2069,36 @@ fn a_spline_relief_refuses_what_only_a_mesh_can_be() {
     assert_eq!(s.model.state().bodies.len(), 2);
 }
 
+/// A relief whose image its design's file had lost (the reader leaves it without bytes) is the one step
+/// that fails, saying so, in both modes: the box and what comes after are there, the design saves
+/// again, and choosing the image again makes the relief.
+#[test]
+fn a_relief_whose_image_was_lost_is_the_one_step_that_fails() {
+    for mode in ["spline", "mesh"] {
+        let mut s = Session::new(Document::default());
+        run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+        let path = grey_png(8, 8, 255);
+        let params = json!({"face": [10, 10, 10], "mode": mode, "path": path, "width": 8, "resolution": 0.5});
+        let id = run(&mut s, "mesh.image_relief", params.clone())["feature"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [40, 0, 0], "body_name": "After"}));
+        let made = s.doc.clone();
+        let mut lost = Document::clone(&made);
+        let relief = lost.features.iter_mut().find(|f| f.id == id).unwrap();
+        let FeatureKind::ImageRelief { image, .. } = &mut relief.kind else { panic!("a relief") };
+        image.data = Default::default();
+        let bytes = crate::io::write_design_container(&lost).unwrap();
+        let mut reopened = Session::new(crate::io::read_design(&bytes).unwrap());
+        let failed: Vec<_> = reopened.model.results.iter().filter(|r| r.error.is_some()).map(|r| (r.id, r.error.clone().unwrap())).collect();
+        assert!(matches!(&failed[..], [(at, why)] if *at == id && why.contains("missing or damaged")), "{mode}: {failed:?}");
+        for body in ["Block", "After"] {
+            assert!(reopened.model.state().body(body).is_some(), "{mode}: {body}");
+        }
+        run(&mut reopened, "timeline.redefine", json!({"feature": id, "command": "mesh.image_relief", "params": params}));
+        assert_eq!(reopened.doc.feature(id).unwrap().kind, made.feature(id).unwrap().kind);
+        assert!(reopened.model.results.iter().all(|r| r.error.is_none()), "{mode}");
+    }
+}
+
 /// A face given by its name has the image at its middle: the top of a 20 × 30 box has it at
 /// (10, 15). A point puts it at that point.
 #[test]

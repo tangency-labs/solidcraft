@@ -1054,6 +1054,8 @@ pub struct ReliefImage {
     pub pixels: [u32; 2],
     /// FNV-1a 64 of the bytes, in hex.
     pub hash: String,
+    /// The image file's bytes. Empty where the design's file had lost them: the relief then fails to
+    /// build and says so.
     #[serde(default, skip_serializing, deserialize_with = "crate::blob::lenient")]
     pub data: crate::blob::Blob,
 }

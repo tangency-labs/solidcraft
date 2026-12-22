@@ -37448,7 +37448,9 @@ fn eval_feature_kind(
                     .ok_or_else(|| DocError::Invalid("the image relief's face is not on the body".into()))?
             };
             if image.data.is_empty() {
-                return Err(DocError::Invalid("the image relief has no image".into()));
+                return Err(DocError::Invalid(
+                    "the image relief's image is missing or damaged in the file; edit the relief and choose the image again".into(),
+                ));
             }
             let mapping = match mapping {
                 crate::ReliefMapping::Wrap => solidcraft_feature_image_relief::Mapping::Wrap,
