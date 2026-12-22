@@ -54,7 +54,7 @@ pub use build::{
     sweep, sweep_whole_sides, sweep_with,
 };
 pub use carried_section::{PathEnd, sweep_smooth};
-pub use helix::{loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, sweep_helix, sweep_helix_radial};
+pub use helix::{loft_sections_to_point, loft_to_point, loft_to_point_tangent, loft_to_point_with_rails, sweep_helix, sweep_helix_radial};
 /// solidcore's shells, thickened sheets and face moves, made by solidcore: the router's
 /// (`crates/kernel`) ask a registered kernel first.
 pub use offset_backend::transform_face;
@@ -561,6 +561,8 @@ pub use ops::behind_planes_with;
 pub use ops::half_space;
 pub use ops::half_space_body_sized;
 pub use ops::half_space_body_sized_with;
+pub use ops::half_space_part;
+pub use ops::half_space_part_with;
 pub use ops::half_space_with;
 pub use ops::intersect_prism;
 pub use ops::join_apart;
