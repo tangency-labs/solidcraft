@@ -26,6 +26,7 @@ fn body_corner(edges: &[&str]) -> BodyPoint {
         edges: edges.iter().map(|e| e.to_string()).collect(),
         centre: false,
         end_of_first: None,
+        extreme: None,
         path: Vec::new(),
     }
 }
@@ -356,6 +357,31 @@ fn the_dimensions_rules_are_kept_on_reading() {
     let one = rule(&linear_id, "the end no other edge reaches is of a corner of one named edge");
     let of_two = rule(&linear_id, "the end of the first edge is of a corner of two edges");
     assert_eq!([alone(0, false), alone(1, false), alone(2, false), alone(1, true)], [one.clone(), "read".into(), one, of_two]);
+    // One named circle or arc with `extreme`: its outermost point along the dimension's own
+    // direction (#28247), never with a centre, an end or another edge, nor on an aligned dimension.
+    let outermost = |n: usize, also: &str, direction: &str| {
+        refused(&d, |v| {
+            let linear = &mut dim(v, &linear_id)["kind"]["linear"];
+            linear["direction"] = json!(direction);
+            let b = &mut linear["b"];
+            b["edges"] = json!((0..n).map(|i| format!("F3:e{i}")).collect::<Vec<_>>());
+            b["extreme"] = json!("high");
+            match also {
+                "centre" => b["centre"] = json!(true),
+                "end" => b["end_of_first"] = json!("start"),
+                _ => {}
+            }
+        })
+    };
+    let one = rule(&linear_id, "an outermost point is of one named circle or arc");
+    let aligned =
+        rule(&linear_id, "an outermost point of a circle or an arc is on a dimension measured horizontally, vertically or along a direction");
+    let read = || "read".to_string();
+    assert_eq!(
+        [outermost(1, "", "horizontal"), outermost(1, "", "vertical"), outermost(0, "", "horizontal"), outermost(2, "", "horizontal")],
+        [read(), read(), one.clone(), one.clone()]
+    );
+    assert_eq!([outermost(1, "centre", "horizontal"), outermost(1, "end", "horizontal"), outermost(1, "", "aligned")], [one.clone(), one, aligned]);
     // A centre is of one named circle or arc, and saves as `centre`.
     let centred = |n: usize| {
         let mut v = file(&d);

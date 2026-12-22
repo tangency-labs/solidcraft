@@ -323,6 +323,7 @@ mod boundary_dialog_tests;
 pub(crate) mod display_lod;
 mod drawing_balloon_tool_panel;
 mod drawing_center_line_tool_panel;
+mod drawing_check_job;
 mod drawing_detail_tool_panel;
 pub mod drawing_jobs;
 mod drawing_parts_list_tool_panel;
@@ -498,6 +499,7 @@ mod sketch_text_move;
 pub mod sketch_tools;
 mod sketch_transform_ui;
 mod sketch_view;
+pub(crate) mod small_window;
 pub mod smart_extrude;
 #[cfg(test)]
 mod smart_extrude_ui_tests;
@@ -526,6 +528,7 @@ use solidcraft_ui_kit::theme_options;
 mod test_pictures;
 #[cfg(test)]
 mod thin_extrude_tests;
+pub mod thread_sizes;
 pub mod tickets;
 pub mod timeline;
 pub mod timeline_2d;
@@ -1085,6 +1088,10 @@ pub struct SolveApp {
     pub(crate) thickness_measuring: Option<thickness_job::Measuring>,
     /// A drawing view being drawn on a worker (see [`drawing_jobs`]).
     drawing_job: Option<drawing_jobs::Drawing>,
+    /// Check Drawing checking beside the window ([`drawing_check_job`]).
+    drawing_check: Option<drawing_check_job::Checking>,
+    /// A dropped check's worker, still running.
+    drawing_check_dropped: Option<std::sync::mpsc::Receiver<drawing_check_job::Checked>>,
     /// A drawing being read for the Insert SVG/DXF window, on a worker (see
     /// [`dialogs_insert_drawing`]); the operations panel shows it while it runs.
     pub(crate) insert_read: Option<dialogs_insert_drawing::InsertRead>,
@@ -1303,6 +1310,8 @@ pub struct SolveApp {
     pub import_options: Option<import_options::Ask>,
     /// Files waiting for the current import dialog, in the order they were received.
     pub(crate) import_options_waiting: std::collections::VecDeque<import_options::Prompt>,
+    /// The picks of several files in File > Open that wait for a file's answer.
+    pub(crate) open_picks: Vec<import_options::Pick>,
     /// A linked design waiting for the configuration chosen in its saved file.
     pub(crate) insert_design_options: Option<insert_design_options::Ask>,
     /// Keep its components, as last chosen in Insert Design's panel (`dialogs_insert_design`):
@@ -1663,6 +1672,8 @@ impl SolveApp {
             verifying: None,
             thickness_measuring: None,
             drawing_job: None,
+            drawing_check: None,
+            drawing_check_dropped: None,
             insert_read: None,
             dropped_pick: None,
             starting_drop: false,
@@ -1766,6 +1777,7 @@ impl SolveApp {
             revision_dialog: None,
             import_options: None,
             import_options_waiting: Default::default(),
+            open_picks: Vec::new(),
             insert_design_options: None,
             insert_design_keeps_components: false,
             plugin_menu: Default::default(),
@@ -2115,6 +2127,7 @@ impl SolveApp {
     }
 
     fn prefs_with_panel_layout(&self, panel_layout: Option<Value>) -> String {
+        let (browser_collapsed, browser_expanded) = browser::saved_folds(self);
         let mut v = json!({
             "dark": self.ui.dark,
             "grid": self.ui.show_grid,
@@ -2126,8 +2139,8 @@ impl SolveApp {
             "auto_project": self.session.auto_project,
             "project_construction": self.session.project_construction,
             "visual_style": self.ui.visual_style,
-            "browser_collapsed": self.tree.collapsed,
-            "browser_expanded": self.tree.expanded,
+            "browser_collapsed": browser_collapsed,
+            "browser_expanded": browser_expanded,
             "history_folds": history_folds::prefs(self),
             "recent": self.home.recent,
             "recent_opened_at": self.home.opened_at,
@@ -2216,14 +2229,13 @@ impl SolveApp {
             self.ui.visual_style = u8::try_from(s.min(3)).unwrap_or(0);
         }
         // Browser folders the user opened or closed.
+        (self.tree.collapsed, self.tree.expanded) = browser::folds_from_prefs(&v);
         let keys = |k: &str| -> std::collections::BTreeSet<String> {
             v.get(k)
                 .and_then(Value::as_array)
                 .map(|a| a.iter().take(10_000).filter_map(|x| x.as_str().map(str::to_string)).collect())
                 .unwrap_or_default()
         };
-        self.tree.collapsed = keys("browser_collapsed");
-        self.tree.expanded = keys("browser_expanded");
         history_folds::load_prefs(self, &v);
         self.home.recent = v
             .get("recent")
@@ -2962,20 +2974,20 @@ impl SolveApp {
                 self.ui.layout = layout;
             }
             if matches!(id, "browser.expand_all" | "browser.expand_visible" | "browser.collapse_all") {
-                let strings = |key: &str| -> Vec<String> {
-                    v.get(key)
-                        .and_then(Value::as_array)
-                        .map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_string)).take(10_000).collect())
-                        .unwrap_or_default()
-                };
+                // The engine bounds the lists together. Borrow every key in the
+                // accepted reply so no list is copied or silently cut short.
+                let strings = |key: &str| v.get(key).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str).collect::<Vec<_>>();
                 let open_by_default = strings("open_by_default");
                 let mut closed_by_default = strings("closed_by_default");
                 let mut close = strings("close");
                 if id == "browser.expand_visible" && !self.origin_shown() {
                     let before = closed_by_default.len();
-                    closed_by_default.retain(|k| k != "origin");
-                    if closed_by_default.len() != before && !close.iter().any(|k| k == "origin") {
-                        close.push("origin".into());
+                    closed_by_default.retain(|k| *k != "origin");
+                    // Keep `close` sorted: `apply_fold` searches it.
+                    if closed_by_default.len() != before
+                        && let Err(at) = close.binary_search(&"origin")
+                    {
+                        close.insert(at, "origin");
                     }
                 }
                 browser::apply_fold(
@@ -5550,18 +5562,19 @@ impl SolveApp {
         let _ = file_load::begin_request(self, request);
     }
 
-    /// Ask for a file to open: a design, a CAD or mesh file, or a KiCad board.
+    /// Ask for one or more files to open: designs, CAD or mesh files, or KiCad boards.
     pub fn pick_open_file(&mut self) {
-        self.pick_open(|app, path| {
-            if let Some(path) = path {
-                if app.asks_svg_placement(&path) {
-                    dialogs_insert_drawing::start_open(app, path);
+        self.pick_open_many_for(&[], |app, paths| match paths.as_slice() {
+            [] => app.file_load.home_at_start = false,
+            [path] => {
+                if app.asks_svg_placement(path) {
+                    dialogs_insert_drawing::start_open(app, path.clone());
                 } else {
-                    app.open_chosen_file(&path);
+                    app.open_chosen_file(path);
                 }
-            } else {
-                app.file_load.home_at_start = false;
             }
+            // Several: each asks what it asks when picked alone, and they open in the order picked.
+            _ => import_options::open_several(app, paths),
         });
     }
 
@@ -6265,6 +6278,7 @@ impl SolveApp {
         also_export::tick(self, ctx);
         verify_job::tick(self);
         thickness_job::tick(self, ctx);
+        drawing_check_job::tick(self, ctx);
         timeline::tick_import_checks(self, ctx);
         timeline::tick_open_rebuild(self, ctx);
         timeline::tick_feature_checks(self, ctx);
@@ -6789,6 +6803,7 @@ impl SolveApp {
             self.home.open = false;
         }
         self.ui.layout.publish(ui.ctx());
+        small_window::update(self, ui.ctx());
         self.preferences.dialog_buttons.publish(ui.ctx());
         self.preferences.toast_place.publish(ui.ctx());
         scenario::clear_handles();
@@ -6885,11 +6900,16 @@ impl SolveApp {
         self.viewport.host_windows = ui_kit::Container::host_window_regions(ui.ctx());
         viewport::refresh_layout(self, ui.ctx());
         // Before the dialog: a click on the view's OK or Cancel is for this frame's dialog.
-        if self.view_windows.child_tool_owner(self.docs.current_tab()).is_none() {
+        let tool_here = self.view_windows.child_tool_owner(self.docs.current_tab()).is_none();
+        if tool_here {
             view_confirm::show(self, ui.ctx());
-            dialogs::show(self, ui.ctx());
         } else {
             self.viewport.host_confirm = None;
+        }
+        // After the confirm, whose footprint the buttons keep clear of; before the dialog.
+        small_window::show_buttons(self, ui.ctx());
+        if tool_here {
+            dialogs::show(self, ui.ctx());
         }
         issue_report::CadInput::block(self, ui, report_input);
         params_dialog::show(self, ui.ctx());

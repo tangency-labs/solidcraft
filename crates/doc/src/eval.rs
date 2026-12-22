@@ -9217,9 +9217,9 @@ fn plane_datum_paths(p: &PlaneRef, out: &mut Vec<Vec<u64>>) {
             geo_datum_paths(b, out);
             geo_datum_paths(c, out);
         }
-        PlaneRef::Tangent { face, reference, .. } => {
+        PlaneRef::Tangent { face, reference, point, .. } => {
             geo_datum_paths(face, out);
-            if let Some(r) = reference {
+            for r in [reference, point].into_iter().flatten() {
                 geo_datum_paths(r, out);
             }
         }
@@ -9272,9 +9272,9 @@ fn plane_construction_owners(doc: &Document, comp: u64, p: &PlaneRef, out: &mut 
             geo_construction_owners(doc, comp, b, out);
             geo_construction_owners(doc, comp, c, out);
         }
-        PlaneRef::Tangent { face, reference, .. } => {
+        PlaneRef::Tangent { face, reference, point, .. } => {
             geo_construction_owners(doc, comp, face, out);
-            if let Some(r) = reference {
+            for r in [reference, point].into_iter().flatten() {
                 geo_construction_owners(doc, comp, r, out);
             }
         }
@@ -14166,6 +14166,65 @@ mod design_unit_val_tests {
     }
 }
 
+/// (#15860) A loft through three or more sections the first or last of which is a sketch point:
+/// the profiles in order on to the point, each wall through its piece of every profile and closed
+/// at the point. The base, the profile farthest from the point, names the walls; its sketch and
+/// profile are the loft's start, as for a loft of a profile to a point.
+fn loft_sections_to_point(
+    doc: &Document,
+    st: &ModelState,
+    f: &Feature,
+    sections: &[crate::LoftSection],
+    rails: &[crate::SweepRail],
+    rail_fit: crate::RailFit,
+) -> Result<Vec<Traced>> {
+    let points = sections.iter().filter(|s| s.point.is_some()).count();
+    let ends = sections.first().is_some_and(|s| s.point.is_some()) || sections.last().is_some_and(|s| s.point.is_some());
+    if points != 1 || !ends {
+        return Err(DocError::Invalid("a loft's point section must be its first or last section, and only one".into()));
+    }
+    // the profiles from the one farthest from the point on, then the point
+    let ordered: Vec<&crate::LoftSection> =
+        if sections.first().is_some_and(|s| s.point.is_some()) { sections.iter().rev().collect() } else { sections.iter().collect() };
+    let Some((pt, profiles)) = ordered.split_last() else { return Err(DocError::Invalid("a loft to a point needs a profile".into())) };
+    if pt.tip == crate::LoftTip::Tangent {
+        return Err(DocError::Invalid("not supported yet: a tangent tip on a loft of three or more sections".into()));
+    }
+    let mut secs = Vec::new();
+    // which segments go on with the drawn curve of the one before, section after section, as a
+    // loft between sections takes them (#17014)
+    let mut joins: Vec<bool> = Vec::new();
+    let mut base = None;
+    for sec in profiles {
+        let ss = require_sketch(doc, st, sec.sketch.0, "sketch")?;
+        let ss = sketch_in_feature_frame(doc, ss, f.component)?;
+        let regions = solidcraft_sketch::merge_regions(&select_profiles(&ss, &sec.profiles)?);
+        let [r] = &regions[..] else { return Err(DocError::Invalid("each loft section must be one profile".into())) };
+        refuse_loft_holes(r)?;
+        joins.extend(surface::section_joins(&ss, &r.outer.segs));
+        secs.push((ss.plane, r.outer.clone()));
+        if base.is_none() {
+            base = Some((ss.clone(), r.clone()));
+        }
+    }
+    let ps = require_sketch(doc, st, pt.sketch.0, "sketch")?;
+    let ps = sketch_in_feature_frame(doc, ps, f.component)?;
+    let id = pt.point.as_deref().unwrap_or_default();
+    let q = ps.sketch.point_by_ref(id).ok_or_else(|| DocError::Unknown(format!("point `{id}` in {}", ps.name)))?;
+    let apex = ps.plane.to_world(q.pos);
+    let Some((ss, r)) = base else { return Err(DocError::Invalid("a loft to a point needs a profile".into())) };
+    // the rails run from the end at the base, through every section on to the point (the boat
+    // hull of #15860)
+    let rails = if rails.is_empty() {
+        Vec::new()
+    } else {
+        let start = r.outer.segs.first().map(|seg| ss.plane.to_world(seg.start())).unwrap_or_default();
+        rail_polylines(doc, st, rails, f.component, start)?
+    };
+    let body = kernel::loft_sections_to_point(&secs, &joins, apex, &rails, kernel_rail_fit(rail_fit))?;
+    Ok(vec![crate::lineage::ProfileRoles::swept(Some(&ss), Some(&r)).tool(body, None)])
+}
+
 /// Collapsing the outline and its holes onto one apex cannot make a manifold solid.
 fn refuse_loft_holes(r: &Region2) -> Result<()> {
     if r.holes.is_empty() {
@@ -14410,6 +14469,20 @@ pub(crate) fn new_name(state: &mut ModelState, f: &Feature, k: usize) -> String 
             state.body_counter = state.body_counter.max(number);
         }
         return n.clone();
+    }
+    // In an Extrude, which may make several bodies, a stored name another body already has is numbered like the bodies past the stored names
+    // (`Black (2)`), not handed a generic `BodyN` while the rest are numbered after it (#33207).
+    if !f.shell_piece_order
+        && matches!(f.kind, FeatureKind::Extrude { .. })
+        && let Some(n) = f.body_names.get(k).map(|n| n.trim()).filter(|n| !n.is_empty())
+        && state.body(n).is_some()
+    {
+        // The number skips names stored for this feature's later outputs, which they take next,
+        // and names a rename freed (#4957), so no two outputs end up with one name.
+        let later = f.body_names.get(k + 1..).unwrap_or_default();
+        let free = |c: &String| state.body(c).is_none() && !state.reserved_body_names.contains(c) && !later.iter().any(|l| l.trim() == c);
+        let tries = state.bodies.len() + state.reserved_body_names.len() + f.body_names.len() + 2;
+        return (2..=tries).map(|i| disambiguated_body_name(n, i)).find(free).unwrap_or_else(|| unique_body_name(state, n));
     }
     // Bodies past the stored names (a profile added after the feature was made) are numbered
     // after the first name: `Ribs (4)` (#373). Features saved before format 14 keep `BodyN`,
@@ -18825,6 +18898,13 @@ fn blend_raw(
     r: f64,
     warning: &mut Option<String>,
 ) -> Result<(kernel::Body, Traced, Option<Vec<f64>>, Tapered)> {
+    // A Chamfer's corner type, held here as well as around the whole feature: a body blended on a
+    // worker thread (one feature over several bodies) and a pattern's or a mirror's copy (built
+    // after the feature's own scope has ended) close their corners as the feature says.
+    let _corner_scope = match &f.kind {
+        FeatureKind::Chamfer { corner, .. } => Some(kernel::chamfer_corner_scope(corner.kernel())),
+        _ => None,
+    };
     let input = mb.traced();
     let (mut used, mut tapered) = (None, Vec::new());
     // The blended body, and the lineage of what the last blend started from.
@@ -23540,8 +23620,11 @@ fn feature_tools_with_constructor(
                     "a loft to a point takes no connectors, end angle or strength: remove them, or end the loft on a profile".into(),
                 ));
             }
+            if sections.len() > 2 {
+                return loft_sections_to_point(doc, st, f, sections, rails, *rail_fit);
+            }
             // A profile lofted to a sketch point (an apex), following its guide rails if it has any.
-            let [a, b] = &sections[..] else { return Err(DocError::Invalid("not supported yet: a point section in a loft of more than two".into())) };
+            let [a, b] = &sections[..] else { return Err(DocError::Invalid("a loft to a point needs a profile and the point".into())) };
             let (prof, pt) = if a.point.is_some() { (b, a) } else { (a, b) };
             let ss = require_sketch(doc, st, prof.sketch.0, "sketch")?;
             let ss_framed = sketch_in_feature_frame(doc, ss, f.component)?;
@@ -34382,6 +34465,12 @@ fn eval_feature(
         FeatureKind::Chamfer { measure, .. } => Some(kernel::chamfers_as_before_scope(measure.as_before())),
         _ => None,
     };
+    // How a Chamfer's equal chamfers close a corner where every edge is chamfered (#14244); every
+    // other feature's chamfers, and a Chamfer saved without the choice, are mitred.
+    let _corner_scope = match &f.kind {
+        FeatureKind::Chamfer { corner, .. } => Some(kernel::chamfer_corner_scope(corner.kernel())),
+        _ => None,
+    };
     // A fillet keeping the edges past its faces that fails where rolling past them builds rolls
     // past, saying so: keeping the edge never refuses a fillet that built before (#30466).
     let keeping_edges = matches!(&f.kind, FeatureKind::Fillet { overflow: crate::FilletOverflow::KeepEdges, fit, style, .. } if fit.is_exact() && style.is_constant());
@@ -34428,6 +34517,14 @@ fn eval_feature(
     }
     for note in JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut())) {
         append_warning(warning, note);
+    }
+    // A chamfered corner is built for equal distances only (a chamfer of two distances or an
+    // angle is mitred, as before): a design that asks for one on such a chamfer says so.
+    if result.is_ok()
+        && let FeatureKind::Chamfer { corner: crate::ChamferCorner::Chamfer, distance2, angle, .. } = &f.kind
+        && (distance2.is_some() || angle.is_some())
+    {
+        append_warning(warning, crate::CHAMFER_CORNER_EQUAL_ONLY.to_string());
     }
     let Err(error @ DocError::WorldRevolveAxisOutsideSketchPlane { axis: world @ ("X" | "Y") }) = &result else {
         return result;
@@ -39831,6 +39928,7 @@ mod chain_tests {
                 body: None,
                 tangent_chain: false,
                 measure: crate::ChamferMeasure::NEW,
+                corner: crate::ChamferCorner::Mitre,
             };
             let last = doc.add_feature(chamfer, None).unwrap();
             let mut m = Model::new();
@@ -39874,6 +39972,7 @@ mod chain_tests {
             body: None,
             tangent_chain: false,
             measure: crate::ChamferMeasure::NEW,
+            corner: crate::ChamferCorner::Mitre,
         };
         let last = doc.add_feature(chamfer, None).unwrap();
         let saved = EdgeRef { dir: Vec3::X, min: Vec3::ZERO, max: Vec3::new(40.0, 40.0, 10.0) };
@@ -39948,6 +40047,7 @@ mod chain_tests {
             body: None,
             tangent_chain: false,
             measure: crate::ChamferMeasure::NEW,
+            corner: crate::ChamferCorner::Mitre,
         };
         let warning = build(socket, bevel).0.unwrap_or_default();
         assert!(warning.starts_with("2 edges that the picked edge runs on into smoothly are still sharp"), "{warning}");
