@@ -1357,7 +1357,11 @@ fn fillet_fitted(
 ) -> std::result::Result<(kernel::Body, Option<Vec<f64>>, Vec<Vec3>), kernel::KernelError> {
     #[cfg(test)]
     cost_tests::count(|c| c.blends += 1);
-    match kernel::fillet_removing(body, edges, r, turn) {
+    let blended = || kernel::fillet_removing(body, edges, r, turn);
+    // A reduced radius is searched from the size the refusal names, and the design keeps what the
+    // search ends on: the search's own size is asked for, not the size a reader is told of.
+    let made = if fit == crate::FilletFit::Reduce { kernel::with_searched_sizes(blended) } else { blended() };
+    match made {
         Ok((b, gone)) => Ok((b, None, gone)),
         // SMLib's refusal already computes the largest fitting radius from the cause's own
         // geometry (never by retrying builds): return it directly instead of running a search,

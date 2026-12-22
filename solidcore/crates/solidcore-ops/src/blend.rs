@@ -3213,15 +3213,19 @@ fn blend_impl_tried(
     // built only where that one is not. Never a search.
     // Where the rounds take a face whole, the bound itself comes first: rounds of a plate, a bar
     // or a cube at half its width across are its full round, capsule or ball, which build at the
-    // bound and nowhere past it. One blend more again.
+    // bound and nowhere past it. It is built, and named, as a refusal shows it: at six decimals,
+    // rounded down, so the size read off the refusal is the size that built (a third of 20 shown
+    // as 6.666667 is past the bound). One blend more again, and none for a caller that searches
+    // on from the size named ([`with_searched_sizes`]).
     let round_bound = below.filter(|_| kind == Blend::Round && fit == FitKind::Radius);
-    let at_the_bound = round_bound.filter(|&bound| {
-        why == Some(RoomReason::FaceConsumed)
-            && corners == Corners::Filled
-            && bound.is_finite()
-            && bound > estimate
-            && bound < asked
-    });
+    let at_the_bound = round_bound
+        .filter(|_| {
+            why == Some(RoomReason::FaceConsumed)
+                && corners == Corners::Filled
+                && !SEARCHED_SIZES.with(std::cell::Cell::get)
+        })
+        .and_then(shown_below)
+        .filter(|&size| size > estimate && size < asked);
     let under_the_bound = round_bound.and_then(|bound| candidate_under(bound, asked, estimate));
     for size in at_the_bound
         .into_iter()
@@ -3347,6 +3351,45 @@ pub fn with_estimated_sizes<T>(f: impl FnOnce() -> T) -> T {
         }
     }
     let _restore = Restore(ESTIMATED_SIZES.with(|c| c.replace(true)));
+    f()
+}
+
+/// `size` rounded down to the six decimals a refusal shows it with: the largest number of six
+/// decimals not past it, but for the rounding `size` was computed with (half of 20 comes as
+/// 9.999999999999998, and is 10). `None` where that is not a positive number.
+#[expect(
+    clippy::float_arithmetic,
+    reason = "a size as it is written, not geometry"
+)]
+fn shown_below(size: f64) -> Option<f64> {
+    let nearest: f64 = format!("{size:.6}").parse().ok()?;
+    let shown = if nearest - size > 1e-9 {
+        format!("{:.6}", nearest - 1e-6).parse().ok()?
+    } else {
+        nearest
+    };
+    (shown.is_finite() && shown > 0.0).then_some(shown)
+}
+
+thread_local! {
+    /// [`with_searched_sizes`] is running on this thread.
+    static SEARCHED_SIZES: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `f`, with a round it makes on this thread refused as too large naming the size a search for
+/// the largest that fits starts from and ends on ([`largest_that_fits`]: the next of its sizes
+/// under the bound, or the kernel's estimate), never the bound itself: for a caller that reduces
+/// a round to fit from the size its refusal names, whose result is saved with designs and so
+/// must not follow what a refusal suggests to a reader.
+pub fn with_searched_sizes<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            let before = self.0;
+            SEARCHED_SIZES.with(|c| c.set(before));
+        }
+    }
+    let _restore = Restore(SEARCHED_SIZES.with(|c| c.replace(true)));
     f()
 }
 

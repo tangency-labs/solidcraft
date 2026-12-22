@@ -112,7 +112,7 @@ pub enum Error {
     /// estimate once, with the blend's own contract, and name it only where it builds; a
     /// round whose refusal has a bound, `below`, is built first at the size next under the
     /// bound that [`crate::largest_that_fits`] takes, which is named where it builds, and before
-    /// that at the bound itself where the rounds take a face whole), or the
+    /// that at the bound itself, to six decimals, where the rounds take a face whole), or the
     /// size is the kernel's estimate of the largest that fits, not shown to build (building is
     /// not monotone in the size, so the estimate itself can be refused).
     TooLarge {

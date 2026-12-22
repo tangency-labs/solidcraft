@@ -1,1 +1,0 @@
-blend: a fillet past half a part's width with fit "reduce" starts from the size the refusal names, now half the width itself (a 20 mm cube asked at 10.001 is reduced to 10, the ball, where it was 9.99) (#36206)
