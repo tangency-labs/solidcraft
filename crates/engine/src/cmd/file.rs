@@ -3359,9 +3359,12 @@ fn write(
     }
     check_design_name(cmd, path)?;
     // A folder that is gone (a scratch folder the system cleared, a drive taken away) is named,
-    // rather than answered with the bare operating-system error of the write (#33816).
+    // rather than answered with the bare operating-system error of the write (#33816). A host's
+    // save (a browser's) writes nothing here: its folders are the host's own, not this disk's.
     #[cfg(not(target_arch = "wasm32"))]
-    if let Some(folder) = missing_save_folder(path) {
+    if !host_saving(s)
+        && let Some(folder) = missing_save_folder(path)
+    {
         return Err(bad(cmd, format!("the folder {folder} no longer exists: give another `path` (file.save_as), or create the folder")));
     }
     check_plugin_data_destination(s, path, true)?;
@@ -7045,6 +7048,20 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
         let error = s.execute("file.save", &json!({})).unwrap_err().to_string();
         assert!(error.contains("no longer exists"), "{error}");
+    }
+
+    /// A host's save (a browser's) into one of the host's own folders is prepared: the folder is not
+    /// looked for on this disk, where the same path is still refused (#33816).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn a_host_save_does_not_look_for_its_folder_on_this_disk() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        let params = json!({"path": "/solidcraft-host-only/abc123/part.sc"});
+        let (_, bytes) = s.scratch().prepare_host_save("file.save_as", &params).unwrap();
+        assert!(!bytes.is_empty());
+        let error = s.execute("file.save_as", &params).unwrap_err().to_string();
+        assert!(error.contains("/solidcraft-host-only/abc123 no longer exists"), "{error}");
     }
 
     /// A design path that is a link into a deleted folder names that folder too, and a folder
