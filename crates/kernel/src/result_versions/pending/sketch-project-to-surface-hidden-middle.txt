@@ -1,0 +1,1 @@
+sketch: Project to Surface keeps a curve whole when something in front of the face hides the middle of its near side, where it was refused, and keeps it whole in a design saved before curves were cut to the near side (#34822)
