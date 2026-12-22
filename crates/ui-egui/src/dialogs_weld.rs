@@ -1853,7 +1853,7 @@ fn make_all(app: &mut SolveApp, d: &mut Dialog, keep_open: bool) -> bool {
         row.1 = state.panel.clone();
     }
     let rows = state.mixed.rows.clone();
-    let (start_doc, start) = (app.session.doc.clone(), crate::agent_chat::UndoMark::of(&app.session.undo));
+    let (start_doc, start) = (app.session.doc.clone(), crate::undo_merge::UndoMark::of(&app.session.undo));
     let mut made = Vec::new();
     let mut failed = None;
     for (k, row) in rows.iter().enumerate() {
@@ -1871,7 +1871,7 @@ fn make_all(app: &mut SolveApp, d: &mut Dialog, keep_open: bool) -> bool {
     }
     if made.len() > 1 {
         let label = app.session.undo.last().map(|s| s.label.clone()).unwrap_or_default();
-        crate::agent_chat::merge_undo(&mut app.session.undo, &start_doc, &start, &label);
+        crate::undo_merge::merge_undo(&mut app.session.undo, &start_doc, &start, &label);
     }
     let Kind::Weld(state) = &mut d.kind else { return false };
     for id in &made {
