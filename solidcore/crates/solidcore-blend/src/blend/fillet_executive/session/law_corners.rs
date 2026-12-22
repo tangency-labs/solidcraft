@@ -567,9 +567,8 @@ impl FilletSession<'_> {
                     }
                     crossing = curve_between(k, curve, start, end, tol)?;
                 }
-                let crossing = match crossing {
-                    Some(crossing) => crossing,
-                    None => return Err(not_found(i, why_no_crossing(k, &found.curves_3d, tol)?)),
+                let Some(crossing) = crossing else {
+                    return Err(not_found(i, why_no_crossing(k, &found.curves_3d, tol)?));
                 };
                 let copy = crossing.copy(k)?;
                 [crossing, copy]
