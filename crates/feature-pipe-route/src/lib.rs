@@ -1,5 +1,5 @@
-//! The pipe route planner behind the `route.*` commands (`route.rs`): a route is a 3D centreline
-//! of straight segments plus the fittings named on it, and the plan is the pieces a butt-welded
+//! The pipe route planner behind the `pipe_route.*` commands: a route is a 3D centreline of
+//! straight segments plus the fittings named on it, and the plan is the pieces a butt-welded
 //! line is built from, the way a routing tool builds a route assembly:
 //! - a 90° elbow at every square corner, a tee where three segments meet (two of them in line);
 //! - a reducer, a valve, a cap or a weld where the route names one;
@@ -7,8 +7,9 @@
 //!
 //! Sizes: Sch 10S, Sch 40 and Sch 80 pipe by NPS, ASME B16.9 butt-weld fittings (long and short
 //! radius elbows, straight and reducing tees, concentric reducers, caps). Pipe outside diameters
-//! and walls are ASME B36.10 and B36.19; the copper sizes are ASTM B280 ACR tube with EN 1254
-//! end-feed bends, and the stainless sizes are EN 10253-4 tube.
+//! and walls are ASME B36.10 and B36.19; the stainless tube is EN 10253-4 and the copper tube is
+//! EN 1057 metric tube with EN 1254 end-feed fittings. A tube size goes by the NPS of its nominal
+//! bore: 22 mm copper is NPS 3/4 (DN 20), 28 mm copper NPS 1 (DN 25).
 //!
 //! Fitting frames (mm), the ports a fitting is placed by:
 //! - elbow: port A at the origin, the pipe coming in along +X, the bend turning to +Y; port B at
@@ -17,17 +18,23 @@
 //! - reducer: large port at the origin, small port at (H, 0, 0);
 //! - cap: weld end at the origin, the closed end at (E, 0, 0).
 //!
-//! Everything here is plain arithmetic on the spec: no kernel, no session. `route.rs` turns the
-//! pieces into components, bodies and joints.
+//! This crate chooses: which fitting a node takes, its size, what it leaves of each pipe. The
+//! geometry it needs (frames, rigid motions, bend angles and setbacks) is solidcore's (`cad-geom`).
+//! No kernel and no session: the engine turns the pieces into components, bodies and joints.
 
-use cad_geom::det::DetMath;
+use cad_geom::arc_fit::corner_setback;
+use cad_geom::frame::{frame, proper_axes};
+use cad_geom::rigid::Rigid3;
+use cad_geom::vec_geom::line_point_distance;
+use cad_geom::vector::{EFF_ZERO_SQ, angle_between, direction_between, direction_cosine, directions_aligned, distance_along};
+use cad_values::Vec3;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use solidcraft_math::Vec3Geom;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub type V3 = [f64; 3];
-/// A rigid placement, row-major 3 × 4: p' = R p + t.
+/// A rigid placement as the spec and the replies write it, row-major 3 × 4: p' = R p + t.
 pub type M34 = [f64; 12];
 
 /// Points closer than this are one route node (mm).
@@ -38,6 +45,8 @@ const FIND: f64 = 0.05;
 pub const MAX_SEGMENTS: usize = 2000;
 pub const MAX_FITTINGS: usize = 2000;
 pub const MAX_VALVES: usize = 200;
+/// Two segments run straight on when their directions' cosine is within this of -1.
+const STRAIGHT: f64 = 1e-9;
 /// Coordinates beyond this are refused (mm).
 const MAX_COORD: f64 = 1e7;
 
@@ -47,12 +56,7 @@ const MAX_COORD: f64 = 1e7;
 const PIPE: &[(f64, f64, f64, f64, f64)] = &[
     (0.5, 21.34, 2.11, 2.77, 3.73),
     (0.75, 26.67, 2.11, 2.87, 3.91),
-    // 7/8 in (22.225 mm) copper tube, EN 1254 22 mm, 1.0 mm wall.
-    (0.875, 22.225, 1.0, 1.0, 1.0),
     (1.0, 33.401, 2.77, 3.378, 4.55),
-    // ASTM B280 ACR copper tube 1-1/8 in: OD 1.125 in = 28.575 mm, 1.0 mm wall. The elbow is
-    // EN 1254's 28 mm end-feed bend, R 17.0 mm.
-    (1.125, 28.575, 1.0, 1.0, 1.0),
     (1.25, 42.16, 2.77, 3.56, 4.85),
     (1.5, 48.26, 2.77, 3.68, 5.08),
     (2.0, 60.325, 2.77, 3.911, 5.54),
@@ -63,44 +67,31 @@ const PIPE: &[(f64, f64, f64, f64, f64)] = &[
 /// EN 10253-4 stainless tube ODs and walls where they differ from the NPS steel table
 /// (1 in tube is 33.7 x 1.6, not 33.401 Sch 10S).
 const EN_TUBE: &[(f64, f64, f64)] = &[(1.0, 33.7, 1.6), (2.5, 63.5, 1.65)];
+
+/// An EN 1057 copper tube size and its EN 1254 end-feed fittings (mm).
+struct Copper {
+    nps: f64,
+    od: f64,
+    wall: f64,
+    /// The 90° bend, centre to end.
+    bend: f64,
+    /// The equal tee, centre to end.
+    tee: Option<f64>,
+}
+
+/// 22 x 1.0 and 28 x 1.0 mm tube.
+const COPPER: &[Copper] =
+    &[Copper { nps: 0.75, od: 22.0, wall: 1.0, bend: 13.0, tee: None }, Copper { nps: 1.0, od: 28.0, wall: 1.0, bend: 17.0, tee: Some(15.0) }];
+/// EN 1254 reducing tee, centre to end of outlet: 28 x 28 x 22 mm.
+const COPPER_RTEE_M: &[((f64, f64), f64)] = &[((1.0, 0.75), 15.0)];
 /// B16.9 90° long radius elbow, centre to end A.
-const ELBOW_LR: &[(f64, f64)] = &[
-    (0.5, 38.1),
-    (0.75, 28.6),
-    // EN 1254 copper end-feed bends: 22 mm tube R 13.0, 28 mm tube R 17.0 mm.
-    (0.875, 13.0),
-    (1.0, 38.1),
-    (1.125, 17.0),
-    (1.25, 47.6),
-    (1.5, 57.2),
-    (2.0, 76.2),
-    (2.5, 95.3),
-    (3.0, 114.3),
-    (4.0, 152.4),
-];
+const ELBOW_LR: &[(f64, f64)] =
+    &[(0.5, 38.1), (0.75, 28.6), (1.0, 38.1), (1.25, 47.6), (1.5, 57.2), (2.0, 76.2), (2.5, 95.3), (3.0, 114.3), (4.0, 152.4)];
 /// B16.9 straight tee, centre to end of run and outlet C.
-const TEE_C: &[(f64, f64)] = &[
-    (0.5, 25.4),
-    (0.75, 28.6),
-    (1.0, 38.1),
-    // EN 1254 copper equal tee, 28 mm: centre to end 15.0 mm.
-    (1.125, 15.0),
-    (1.25, 47.6),
-    (1.5, 57.2),
-    (2.0, 63.5),
-    (2.5, 76.2),
-    (3.0, 85.9),
-    (4.0, 104.6),
-];
+const TEE_C: &[(f64, f64)] =
+    &[(0.5, 25.4), (0.75, 28.6), (1.0, 38.1), (1.25, 47.6), (1.5, 57.2), (2.0, 63.5), (2.5, 76.2), (3.0, 85.9), (4.0, 104.6)];
 /// B16.9 reducing outlet tee, centre to end of outlet M.
-const RTEE_M: &[((f64, f64), f64)] = &[
-    ((1.0, 0.75), 38.1),
-    ((1.0, 0.5), 38.1),
-    // EN 1254 reducing copper tee 28 x 28 x 22: branch centre to end 15.0 mm.
-    ((1.125, 0.875), 15.0),
-    ((2.0, 1.0), 60.5),
-    ((2.0, 1.5), 60.5),
-];
+const RTEE_M: &[((f64, f64), f64)] = &[((1.0, 0.75), 38.1), ((1.0, 0.5), 38.1), ((2.0, 1.0), 50.8), ((2.0, 1.5), 60.3)];
 /// B16.9 concentric reducer, end to end H.
 const RED_H: &[((f64, f64), f64)] = &[
     ((1.0, 0.75), 50.8),
@@ -151,9 +142,9 @@ pub enum Schedule {
     /// B36.19 Schedule 40S stainless pipe.
     #[serde(rename = "40S")]
     S40S,
-    /// ASTM B280 ACR / EN 1254 copper tube (7/8 in and 1-1/8 in, 1.0 mm wall).
-    #[serde(rename = "ACR")]
-    Acr,
+    /// EN 1057 copper tube with EN 1254 fittings: 22 x 1.0 mm (NPS 3/4) and 28 x 1.0 mm (NPS 1).
+    #[serde(rename = "EN1057")]
+    En1057,
     /// EN 10253-4 stainless tube (the sizes in `EN_TUBE`).
     #[serde(rename = "EN")]
     En,
@@ -168,22 +159,18 @@ pub enum Elbow {
     ShortRadius,
 }
 
-/// The pipe OD of NPS `n` in schedule `s`: the library size, except the EN tube sizes whose
-/// OD differs from the NPS table.
-pub fn od(n: f64, s: Schedule) -> Option<f64> {
-    match s {
-        Schedule::Acr if same(n, 0.875) => Some(22.225),
-        Schedule::Acr if same(n, 1.125) => Some(28.575),
-        Schedule::Acr => None,
-        Schedule::En => look3(EN_TUBE, n).map(|r| r.1),
-        _ if copper_only(n) => None,
-        _ => PIPE.iter().find(|r| same(r.0, n)).map(|r| r.1),
-    }
+fn copper(n: f64) -> Option<&'static Copper> {
+    COPPER.iter().find(|c| same(c.nps, n))
 }
 
-/// The copper tube sizes in `PIPE` that no steel schedule has: only `Schedule::Acr` takes them.
-fn copper_only(n: f64) -> bool {
-    same(n, 0.875) || same(n, 1.125)
+/// The pipe OD of NPS `n` in schedule `s`: the library size, except the EN tube sizes, whose OD
+/// differs from the NPS table.
+pub fn od(n: f64, s: Schedule) -> Option<f64> {
+    match s {
+        Schedule::En1057 => copper(n).map(|c| c.od),
+        Schedule::En => look3(EN_TUBE, n).map(|r| r.1),
+        Schedule::S10S | Schedule::S40 | Schedule::S80 | Schedule::S40S => PIPE.iter().find(|r| same(r.0, n)).map(|r| r.1),
+    }
 }
 
 /// The ASME B36.10/B36.19 OD of NPS `n` (reducers and caps).
@@ -192,58 +179,57 @@ pub fn od_b3610(n: f64) -> Option<f64> {
 }
 
 pub fn wall(n: f64, s: Schedule) -> Option<f64> {
+    let pipe = || PIPE.iter().find(|r| same(r.0, n));
     match s {
-        Schedule::Acr if same(n, 0.875) || same(n, 1.125) => Some(1.0),
-        Schedule::Acr => None,
+        Schedule::En1057 => copper(n).map(|c| c.wall),
         Schedule::En => look3(EN_TUBE, n).map(|r| r.2),
-        Schedule::S10S | Schedule::S40 | Schedule::S80 | Schedule::S40S => {
-            if copper_only(n) {
-                return None;
-            }
-            let r = PIPE.iter().find(|r| same(r.0, n))?;
-            Some(match s {
-                Schedule::S10S => r.2,
-                Schedule::S40 | Schedule::S40S => r.3,
-                Schedule::S80 => r.4,
-                Schedule::Acr | Schedule::En => return None,
-            })
-        }
+        Schedule::S10S => pipe().map(|r| r.2),
+        Schedule::S40 | Schedule::S40S => pipe().map(|r| r.3),
+        Schedule::S80 => pipe().map(|r| r.4),
     }
 }
 
 /// Bore of the library OD, and of the B36.10 OD.
-fn bore(n: f64, s: Schedule) -> Option<f64> {
+pub fn bore(n: f64, s: Schedule) -> Option<f64> {
     Some(od(n, s)? - 2.0 * wall(n, s)?)
 }
 
-fn bore_b3610(n: f64, s: Schedule) -> Option<f64> {
+pub fn bore_b3610(n: f64, s: Schedule) -> Option<f64> {
     Some(od_b3610(n)? - 2.0 * wall(n, s)?)
 }
 
-/// An elbow's centre to end: B16.9 long radius (1.5 D), short radius (1.0 D, from 1 in up).
-pub fn elbow_a(n: f64, e: Elbow) -> Option<f64> {
-    match e {
-        Elbow::LongRadius => look(ELBOW_LR, n),
-        Elbow::ShortRadius if n >= 1.0 && od(n, Schedule::S10S).is_some() => Some(n * 25.4),
-        Elbow::ShortRadius => None,
+/// An elbow's centre to end: B16.9 long radius (1.5 D), short radius (1.0 D, from 1 in up); a
+/// copper tube's EN 1254 bend, which has no short radius.
+pub fn elbow_a(n: f64, e: Elbow, s: Schedule) -> Option<f64> {
+    match (s, e) {
+        (Schedule::En1057, Elbow::LongRadius) => copper(n).map(|c| c.bend),
+        (Schedule::En1057, Elbow::ShortRadius) => None,
+        (_, Elbow::LongRadius) => look(ELBOW_LR, n),
+        (_, Elbow::ShortRadius) => (n >= 1.0 && od_b3610(n).is_some()).then_some(n * 25.4),
     }
 }
 
-pub fn tee_c(n: f64) -> Option<f64> {
-    look(TEE_C, n)
+/// A straight tee's centre to end.
+pub fn tee_c(n: f64, s: Schedule) -> Option<f64> {
+    if s == Schedule::En1057 { copper(n)?.tee } else { look(TEE_C, n) }
 }
 
 /// A tee's outlet length: C for a straight tee, M for a reducing outlet.
-pub fn tee_m(n: f64, nb: f64) -> Option<f64> {
-    if same(n, nb) { tee_c(n) } else { look2(RTEE_M, n, nb) }
+pub fn tee_m(n: f64, nb: f64, s: Schedule) -> Option<f64> {
+    if same(n, nb) {
+        return tee_c(n, s);
+    }
+    look2(if s == Schedule::En1057 { COPPER_RTEE_M } else { RTEE_M }, n, nb)
 }
 
-pub fn reducer_h(n1: f64, n2: f64) -> Option<f64> {
-    look2(RED_H, n1, n2)
+/// A B16.9 reducer's length. No copper reducer is in the tables.
+pub fn reducer_h(n1: f64, n2: f64, s: Schedule) -> Option<f64> {
+    if s == Schedule::En1057 { None } else { look2(RED_H, n1, n2) }
 }
 
-pub fn cap_e(n: f64) -> Option<f64> {
-    look(CAP_E, n)
+/// A B16.9 cap's length. No copper cap is in the tables.
+pub fn cap_e(n: f64, s: Schedule) -> Option<f64> {
+    if s == Schedule::En1057 { None } else { look(CAP_E, n) }
 }
 
 /// `1`, `0_75`, `2_5`: an NPS in a name.
@@ -254,119 +240,87 @@ pub fn nps_s(n: f64) -> String {
 
 /// The size tables, as `pipe_route.fittings` lists them.
 pub fn library() -> Value {
+    let steel = Schedule::S40;
     let pipes: Vec<Value> = PIPE
         .iter()
         .map(|&(n, o, w10s, w40, w80)| {
-            json!({"nps": n, "od": o, "od_b3610": od_b3610(n), "od_en": od(n, Schedule::En), "wall": {"10S": w10s, "40": w40, "80": w80,
-                   "ACR": wall(n, Schedule::Acr), "EN": wall(n, Schedule::En)}, "elbow_long_radius": look(ELBOW_LR, n),
-                   "elbow_short_radius": elbow_a(n, Elbow::ShortRadius), "tee": tee_c(n), "cap": cap_e(n)})
+            json!({"nps": n, "od": o, "od_b3610": od_b3610(n), "od_en": od(n, Schedule::En),
+                   "wall": {"10S": w10s, "40": w40, "80": w80, "EN": wall(n, Schedule::En)},
+                   "elbow_long_radius": elbow_a(n, Elbow::LongRadius, steel), "elbow_short_radius": elbow_a(n, Elbow::ShortRadius, steel),
+                   "tee": tee_c(n, steel), "cap": cap_e(n, steel)})
         })
         .collect();
-    let rt: Vec<Value> = RTEE_M.iter().map(|((a, b), m)| json!({"nps": a, "nps_branch": b, "m": m})).collect();
+    let copper: Vec<Value> = COPPER.iter().map(|c| json!({"nps": c.nps, "od": c.od, "wall": c.wall, "elbow": c.bend, "tee": c.tee})).collect();
+    let tees = |t: &[((f64, f64), f64)]| -> Vec<Value> { t.iter().map(|((a, b), m)| json!({"nps": a, "nps_branch": b, "m": m})).collect() };
     let red: Vec<Value> = RED_H.iter().map(|((a, b), h)| json!({"nps": a, "nps_small": b, "h": h})).collect();
-    json!({"pipes": pipes, "reducing_tees": rt, "reducers": red, "schedules": ["10S", "40", "40S", "80", "ACR", "EN"], "elbows": ["long_radius", "short_radius"]})
+    json!({"pipes": pipes, "reducing_tees": tees(RTEE_M), "reducers": red, "copper_tubes": copper, "copper_reducing_tees": tees(COPPER_RTEE_M),
+           "schedules": ["10S", "40", "40S", "80", "EN", "EN1057"], "elbows": ["long_radius", "short_radius"]})
 }
 
-// ---- vectors --------------------------------------------------------------------------------
+// ---- placements -----------------------------------------------------------------------------
 
-fn sub(a: V3, b: V3) -> V3 {
-    [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
-}
-fn add(a: V3, b: V3) -> V3 {
-    [a[0] + b[0], a[1] + b[1], a[2] + b[2]]
-}
-fn mul(a: V3, s: f64) -> V3 {
-    [a[0] * s, a[1] * s, a[2] * s]
-}
-pub fn dot(a: V3, b: V3) -> f64 {
-    a[0] * b[0] + a[1] * b[1] + a[2] * b[2]
-}
-fn cross(a: V3, b: V3) -> V3 {
-    [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]]
-}
-pub fn norm(a: V3) -> f64 {
-    dot(a, a).sqrt()
-}
-fn unit(a: V3) -> V3 {
-    let n = norm(a);
-    if n > 0.0 { mul(a, 1.0 / n) } else { a }
-}
-fn near(a: V3, b: V3, t: f64) -> bool {
-    norm(sub(a, b)) < t
+/// The unit direction from `a` to `b`; `None` for one point.
+pub fn direction(a: Vec3, b: Vec3) -> Option<Vec3> {
+    direction_between(a.into(), b.into()).map(Vec3::from)
 }
 
-/// The placement taking a fitting frame whose x and y point along `x` and `y` (world) to `origin`.
-fn frame(x: V3, y: V3, origin: V3) -> M34 {
-    let x = unit(x);
-    let y = unit(sub(y, mul(x, dot(x, y))));
-    let z = cross(x, y);
-    [x[0], y[0], z[0], origin[0], x[1], y[1], z[1], origin[1], x[2], y[2], z[2], origin[2]]
+fn near(a: Vec3, b: Vec3, t: f64) -> bool {
+    a.dist(b) < t
 }
 
-/// `a` after `b`.
-pub fn compose(a: &M34, b: &M34) -> M34 {
-    let mut m = [0.0; 12];
-    for r in 0..3 {
-        for c in 0..3 {
-            m[r * 4 + c] = (0..3).map(|k| a[r * 4 + k] * b[k * 4 + c]).sum();
-        }
-        m[r * 4 + 3] = (0..3).map(|k| a[r * 4 + k] * b[k * 4 + 3]).sum::<f64>() + a[r * 4 + 3];
-    }
-    m
+/// Whether a line runs straight on through a node its two segments leave along `a` and `b`.
+fn straight(a: Vec3, b: Vec3) -> bool {
+    directions_aligned(a.into(), (-b).into(), 1.0 - STRAIGHT, false)
 }
 
-pub fn apply(m: &M34, p: V3) -> V3 {
-    [m[0] * p[0] + m[1] * p[1] + m[2] * p[2] + m[3], m[4] * p[0] + m[5] * p[1] + m[6] * p[2] + m[7], m[8] * p[0] + m[9] * p[1] + m[10] * p[2] + m[11]]
+/// The placement of a fitting frame at `origin` with its x along `x` and its y toward `side`;
+/// `None` when `side` runs along `x`.
+fn placed(origin: Vec3, x: Vec3, side: Vec3) -> Option<Rigid3> {
+    let [x, y, z] = frame(x.into(), side.into())?.map(Vec3::from);
+    Some(Rigid3 { x, y, z, shift: origin })
 }
 
-fn turn(m: &M34, v: V3) -> V3 {
-    [m[0] * v[0] + m[1] * v[1] + m[2] * v[2], m[4] * v[0] + m[5] * v[1] + m[6] * v[2], m[8] * v[0] + m[9] * v[1] + m[10] * v[2]]
+/// The rigid motion `m` writes; `None` for a scale, shear or mirror (within 1e-6).
+pub fn rigid(m: &M34) -> Option<Rigid3> {
+    let [xx, yx, zx, px, xy, yy, zy, py, xz, yz, zz, pz] = *m;
+    let (axes, shift) = ([[xx, xy, xz], [yx, yy, yz], [zx, zy, zz]], Vec3::new(px, py, pz));
+    let [x, y, z] = axes.map(Vec3::from);
+    (proper_axes(axes, 1e-6) && shift.is_finite()).then_some(Rigid3 { x, y, z, shift })
 }
 
-/// Whether `m` is a rotation and translation (no scale, shear or mirror), within 1e-6.
-pub fn rigid(m: &M34) -> bool {
-    let c = |i: usize| [m[i], m[4 + i], m[8 + i]];
-    let (x, y, z) = (c(0), c(1), c(2));
-    m.iter().all(|v| v.is_finite())
-        && (norm(x) - 1.0).abs() < 1e-6
-        && (norm(y) - 1.0).abs() < 1e-6
-        && dot(x, y).abs() < 1e-6
-        && near(cross(x, y), z, 1e-6)
+/// `r` as the replies and `occurrence.move` write it.
+fn matrix(r: &Rigid3) -> M34 {
+    let [[xx, xy, xz], [yx, yy, yz], [zx, zy, zz], [px, py, pz]] = [r.x, r.y, r.z, r.shift].map(<[f64; 3]>::from);
+    [xx, yx, zx, px, xy, yy, zy, py, xz, yz, zz, pz]
 }
 
-/// The rotation taking unit `a` to unit `b` and `up_a` (square to a) to `up_b` (square to b).
-fn rot_to(a: V3, b: V3, up_a: V3, up_b: V3) -> [[f64; 3]; 3] {
-    let za = cross(a, up_a);
-    let zb = cross(b, up_b);
-    let (aa, bb) = ([a, up_a, za], [b, up_b, zb]);
-    let mut r = [[0.0; 3]; 3];
-    for (i, row) in r.iter_mut().enumerate() {
-        for (j, v) in row.iter_mut().enumerate() {
-            *v = (0..3).map(|k| bb[k][i] * aa[k][j]).sum();
-        }
-    }
-    r
+/// How far a reducer's large end runs past the outlet `joint` it is fitted onto, when that outlet
+/// is on the reducer's own line between its ends.
+fn joint_overlap(large: Vec3, small: Vec3, joint: Vec3) -> Option<f64> {
+    let d = direction(large, small)?;
+    let along = distance_along(joint.into(), large.into(), d.into());
+    (line_point_distance(large, d, joint) <= FIND && along > FIND && along < large.dist(small) - FIND).then_some(along)
 }
 
 // ---- the spec -------------------------------------------------------------------------------
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Segment {
-    pub a: V3,
-    pub b: V3,
+    pub a: Vec3,
+    pub b: Vec3,
     /// The segment's NPS (default: the route's).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nps: Option<f64>,
 }
 
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Fitting {
     /// Spans the segment between its two points.
     Reducer {
-        large: V3,
-        small: V3,
+        large: Vec3,
+        small: Vec3,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         nps: Option<f64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -375,34 +329,34 @@ pub enum Fitting {
         /// that outlet (a route built with an overlap). The reducer is held there and the
         /// overlap is recorded, not refused.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        joint: Option<V3>,
+        joint: Option<Vec3>,
     },
     /// Its ports on a and b, its spindle along up; `overlap` lets its body run past the next pipe
     /// end (a route built that way), recorded instead of refused.
     Valve {
         lib: String,
-        a: V3,
-        b: V3,
-        up: V3,
+        a: Vec3,
+        b: Vec3,
+        up: Vec3,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         overlap: bool,
     },
     /// Closes an end node.
-    Cap { at: V3 },
+    Cap { at: Vec3 },
     /// A butt weld between two straight pipes: the pipe is cut there.
-    Weld { at: V3 },
+    Weld { at: Vec3 },
     /// An end left open (a tee outlet, a weld end).
-    Open { at: V3 },
+    Open { at: Vec3 },
 }
 
 /// A valve in the route's valve library: its STEP file, its ports and spindle in its part frame;
 /// `pre` takes the STEP file's own frame to that part frame.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Valve {
     pub step: String,
-    pub port_a: V3,
-    pub port_b: V3,
-    pub up: V3,
+    pub port_a: Vec3,
+    pub port_b: Vec3,
+    pub up: Vec3,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pre: Option<M34>,
     /// Kept as given (a catalogue match, a size): not read.
@@ -423,7 +377,7 @@ pub struct Spec {
     pub elbow: Elbow,
     /// A polyline: each point to the next is a segment at the route's NPS.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub points: Vec<V3>,
+    pub points: Vec<Vec3>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub segments: Vec<Segment>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -432,7 +386,7 @@ pub struct Spec {
     pub valves: BTreeMap<String, Valve>,
     /// The end a point move holds still (default: the first segment's start).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub start: Option<V3>,
+    pub start: Option<Vec3>,
     /// The display colours of pipe, fittings and valves (`#rrggbb`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub colours: Option<BTreeMap<String, String>>,
@@ -440,7 +394,7 @@ pub struct Spec {
 
 impl Spec {
     /// The segments with their NPS filled in: the polyline's, then the listed ones.
-    pub fn all_segments(&self) -> Result<Vec<(V3, V3, f64)>, String> {
+    pub fn all_segments(&self) -> Result<Vec<(Vec3, Vec3, f64)>, String> {
         let mut out = Vec::new();
         for w in self.points.windows(2) {
             if let [a, b] = w {
@@ -470,8 +424,8 @@ impl Spec {
         if segs > MAX_SEGMENTS || self.fittings.len() > MAX_FITTINGS || self.valves.len() > MAX_VALVES {
             return Err(format!("a route takes at most {MAX_SEGMENTS} segments, {MAX_FITTINGS} fittings and {MAX_VALVES} valves"));
         }
-        let fin = |p: &V3| p.iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD);
-        let mut pts: Vec<&V3> = self.points.iter().collect();
+        let fin = |p: &Vec3| <[f64; 3]>::from(*p).iter().all(|v| v.is_finite() && v.abs() <= MAX_COORD);
+        let mut pts: Vec<&Vec3> = self.points.iter().collect();
         pts.extend(self.segments.iter().flat_map(|s| [&s.a, &s.b]));
         pts.extend(self.start.iter());
         for f in &self.fittings {
@@ -490,13 +444,13 @@ impl Spec {
                 return Err("a valve's `step` must be the path of its STEP file".into());
             }
             if let Some(m) = &v.pre
-                && !rigid(m)
+                && rigid(m).is_none()
             {
                 return Err("a valve's `pre` must be a rigid 3 × 4 matrix".into());
             }
         }
         if let Some(p) = pts.iter().find(|p| !fin(p)) {
-            return Err(format!("{p:?}: coordinates must be finite and within {MAX_COORD} mm"));
+            return Err(format!("{p}: coordinates must be finite and within {MAX_COORD} mm"));
         }
         for (_, _, n) in self.all_segments()? {
             if od(n, self.schedule).is_none() {
@@ -512,42 +466,42 @@ impl Spec {
     }
 
     /// The spec with every point and direction taken through `m`.
-    pub fn transformed(&self, m: &M34) -> Spec {
+    pub fn transformed(&self, m: &Rigid3) -> Spec {
         let mut s = self.clone();
-        let p = |v: &mut V3| *v = apply(m, *v);
+        let p = |v: &mut Vec3| *v = m.point(*v);
         s.points.iter_mut().for_each(p);
         for g in &mut s.segments {
-            g.a = apply(m, g.a);
-            g.b = apply(m, g.b);
+            g.a = m.point(g.a);
+            g.b = m.point(g.b);
         }
         if let Some(st) = &mut s.start {
-            *st = apply(m, *st);
+            *st = m.point(*st);
         }
         for f in &mut s.fittings {
             match f {
                 Fitting::Reducer { large, small, joint, .. } => {
-                    *large = apply(m, *large);
-                    *small = apply(m, *small);
+                    *large = m.point(*large);
+                    *small = m.point(*small);
                     if let Some(j) = joint {
-                        *j = apply(m, *j);
+                        *j = m.point(*j);
                     }
                 }
                 Fitting::Valve { a, b, up, .. } => {
-                    *a = apply(m, *a);
-                    *b = apply(m, *b);
-                    *up = turn(m, *up);
+                    *a = m.point(*a);
+                    *b = m.point(*b);
+                    *up = m.vector(*up);
                 }
-                Fitting::Cap { at } | Fitting::Weld { at } | Fitting::Open { at } => *at = apply(m, *at),
+                Fitting::Cap { at } | Fitting::Weld { at } | Fitting::Open { at } => *at = m.point(*at),
             }
         }
         s
     }
 
     /// Every point of the spec that a move of `old` (route nodes) takes along `delta`.
-    fn moved(&self, old: &[V3], delta: V3) -> Spec {
-        let mv = |p: &mut V3| {
+    fn moved(&self, old: &[Vec3], delta: Vec3) -> Spec {
+        let mv = |p: &mut Vec3| {
             if old.iter().any(|q| near(*p, *q, TOL)) {
-                *p = add(*p, delta);
+                *p += delta;
             }
         };
         let mut s = self.clone();
@@ -584,13 +538,13 @@ impl Spec {
 // ---- the route graph ------------------------------------------------------------------------
 
 struct Graph {
-    pts: Vec<V3>,
+    pts: Vec<Vec3>,
     /// [i, j, nps]
     edges: Vec<(usize, usize, f64)>,
 }
 
 impl Graph {
-    fn new(segs: &[(V3, V3, f64)]) -> Graph {
+    fn new(segs: &[(Vec3, Vec3, f64)]) -> Graph {
         let mut g = Graph { pts: Vec::new(), edges: Vec::new() };
         for &(a, b, n) in segs {
             let (i, j) = (g.node(a), g.node(b));
@@ -600,30 +554,36 @@ impl Graph {
         }
         g
     }
-    fn node(&mut self, p: V3) -> usize {
+    fn node(&mut self, p: Vec3) -> usize {
         if let Some(k) = self.pts.iter().position(|q| near(p, *q, TOL)) {
             return k;
         }
         self.pts.push(p);
         self.pts.len() - 1
     }
-    fn find(&self, p: V3) -> Result<usize, String> {
-        self.pts.iter().position(|q| near(p, *q, FIND)).ok_or_else(|| format!("no route node at {p:?}"))
+    fn find(&self, p: Vec3) -> Result<usize, String> {
+        self.pts.iter().position(|q| near(p, *q, FIND)).ok_or_else(|| format!("no route node at {p}"))
     }
-    fn pt(&self, k: usize) -> V3 {
+    fn pt(&self, k: usize) -> Vec3 {
         self.pts.get(k).copied().unwrap_or_default()
     }
     fn nps(&self, e: usize) -> f64 {
         self.edges.get(e).map_or(0.0, |x| x.2)
     }
     /// The edges at node k: (edge, unit direction away from k, the other node).
-    fn inc(&self, k: usize) -> Vec<(usize, V3, usize)> {
+    fn inc(&self, k: usize) -> Vec<(usize, Vec3, usize)> {
         let mut out = Vec::new();
         for (e, &(i, j, _)) in self.edges.iter().enumerate() {
-            if i == k {
-                out.push((e, unit(sub(self.pt(j), self.pt(i))), j));
+            let other = if i == k {
+                j
             } else if j == k {
-                out.push((e, unit(sub(self.pt(i), self.pt(j))), i));
+                i
+            } else {
+                continue;
+            };
+            // An edge's two nodes are apart, so it always has a direction.
+            if let Some(d) = direction(self.pt(k), self.pt(other)) {
+                out.push((e, d, other));
             }
         }
         out
@@ -667,14 +627,14 @@ pub struct Piece {
     pub lib: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub matrix: Option<M34>,
-    pub ports: Vec<V3>,
+    pub ports: Vec<Vec3>,
     pub nps: f64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub nps_small: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub a: Option<V3>,
+    pub a: Option<Vec3>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub b: Option<V3>,
+    pub b: Option<Vec3>,
     /// A pipe's cut length (mm).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub length: Option<f64>,
@@ -685,14 +645,14 @@ pub struct Piece {
     pub overlap: Option<f64>,
     /// An elbow's corner.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub corner: Option<V3>,
+    pub corner: Option<Vec3>,
     /// An elbow's bend angle in degrees (90 for a square corner).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub angle: Option<f64>,
 }
 
 impl Piece {
-    fn new(kind: Kind, nps: f64, ports: Vec<V3>) -> Piece {
+    fn new(kind: Kind, nps: f64, ports: Vec<Vec3>) -> Piece {
         Piece {
             name: String::new(),
             kind,
@@ -717,8 +677,8 @@ fn round4(x: f64) -> f64 {
 }
 
 /// A fitting's "up" when the route gives none: world Z, or world X for a vertical run.
-fn default_up(d: V3) -> V3 {
-    if d[2].abs() < 0.9 { [0.0, 0.0, 1.0] } else { [1.0, 0.0, 0.0] }
+fn default_up(d: Vec3) -> Vec3 {
+    if d.z.abs() < 0.9 { Vec3::Z } else { Vec3::X }
 }
 
 /// The pieces of the route, in build order: the spec's reducers and valves, then the node
@@ -726,6 +686,7 @@ fn default_up(d: V3) -> V3 {
 pub fn plan(spec: &Spec) -> Result<Vec<Piece>, String> {
     spec.check()?;
     let segs = spec.all_segments()?;
+    let sch = spec.schedule;
     let g = Graph::new(&segs);
     // (node, edge) → the length of the edge the fitting at that node takes; None: the whole edge.
     let mut occ: BTreeMap<(usize, usize), Option<f64>> = BTreeMap::new();
@@ -742,18 +703,14 @@ pub fn plan(spec: &Spec) -> Result<Vec<Piece>, String> {
             Fitting::Valve { a, b, .. } => (*a, *b),
         };
         let (ia, ib) = (g.find(a)?, g.find(b)?);
-        let e = g
-            .inc(ia)
-            .into_iter()
-            .find(|x| x.2 == ib)
-            .map(|x| x.0)
-            .ok_or_else(|| format!("fitting ports {a:?} {b:?} are not the ends of one segment"))?;
+        let e =
+            g.inc(ia).into_iter().find(|x| x.2 == ib).map(|x| x.0).ok_or_else(|| format!("fitting ports {a} {b} are not the ends of one segment"))?;
         occ.insert((ia, e), None);
         occ.insert((ib, e), None);
         used.insert(e);
         let (pa, pb) = (g.pt(ia), g.pt(ib));
-        let d = unit(sub(pb, pa));
-        let span = norm(sub(pb, pa));
+        let d = direction(pa, pb).ok_or_else(|| format!("fitting ports {a} {b} are one point"))?;
+        let span = pa.dist(pb);
         match f {
             Fitting::Reducer { nps, nps_small, joint, .. } => {
                 let other = |k: usize| g.inc(k).into_iter().find(|x| x.0 != e).map(|x| g.nps(x.0));
@@ -762,57 +719,46 @@ pub fn plan(spec: &Spec) -> Result<Vec<Piece>, String> {
                 if let (Some(given), Some(pipe)) = (*nps, other(ia))
                     && !same(given, pipe)
                 {
-                    return Err(format!("the reducer at {pa:?}: its large end is NPS {given} but the pipe there is NPS {pipe}"));
+                    return Err(format!("the reducer at {pa}: its large end is NPS {given} but the pipe there is NPS {pipe}"));
                 }
                 if let (Some(given), Some(pipe)) = (*nps_small, other(ib))
                     && !same(given, pipe)
                 {
-                    return Err(format!("the reducer at {pb:?}: its small end is NPS {given} but the pipe there is NPS {pipe}"));
+                    return Err(format!("the reducer at {pb}: its small end is NPS {given} but the pipe there is NPS {pipe}"));
                 }
-                let h = reducer_h(n1, n2).ok_or_else(|| format!("no {n1} × {n2} reducer in the library"))?;
+                let h = reducer_h(n1, n2, sch).ok_or_else(|| format!("no {n1} × {n2} reducer in the library"))?;
                 if (span - h).abs() > FIND {
                     return Err(format!("reducer {n1} × {n2}: its span {span:.2} mm is not its length H {h} mm"));
                 }
-                let up = default_up(d);
                 let mut pc = Piece::new(Kind::Reducer, n1, vec![pa, pb]);
-                pc.matrix = Some(frame(d, sub(up, mul(d, dot(up, d))), pa));
+                pc.matrix = placed(pa, d, default_up(d)).map(|r| matrix(&r));
                 pc.lib = Some(format!("reducer_{}x{}", nps_s(n1), nps_s(n2)));
                 pc.nps_small = Some(n2);
                 // A reducer fitted straight onto a fitting's outlet: its large end runs past
                 // that outlet, so the outlet is inside the reducer's body. Add the outlet as a
                 // contact port (the weld the route really makes) and record the overlap.
-                if let Some(j) = joint {
-                    let along = dot(sub(*j, pa), d);
-                    let off = norm(sub(sub(*j, pa), mul(d, along)));
-                    if off <= FIND && along > FIND && along < span - FIND {
-                        pc.overlap = Some(round4(along));
-                        pc.ports.push(*j);
-                    }
+                if let Some(j) = joint
+                    && let Some(along) = joint_overlap(pa, pb, *j)
+                {
+                    pc.overlap = Some(round4(along));
+                    pc.ports.push(*j);
                 }
                 pieces.push(pc);
             }
             Fitting::Valve { lib, up, overlap, .. } => {
                 let v = spec.valves.get(lib).ok_or_else(|| format!("valve `{lib}` is not in the route's `valves`"))?;
-                let ax = sub(v.port_b, v.port_a);
-                let ln = norm(ax);
-                if ln < TOL {
-                    return Err(format!("valve `{lib}`: its ports are one point"));
-                }
-                let ax = unit(ax);
-                let up_l = unit(sub(v.up, mul(ax, dot(v.up, ax))));
-                let up_w = unit(sub(*up, mul(d, dot(*up, d))));
-                if norm(up_l) < 0.5 || norm(up_w) < 0.5 {
+                let ln = v.port_a.dist(v.port_b);
+                let ax = direction(v.port_a, v.port_b).filter(|_| ln >= TOL).ok_or_else(|| format!("valve `{lib}`: its ports are one point"))?;
+                // From the valve's own ports and spindle to the route's, after `pre`.
+                let (Some(own), Some(world)) = (placed(v.port_a, ax, v.up), placed(pa, d, *up)) else {
                     return Err(format!("valve `{lib}`: its spindle (`up`) runs along its ports"));
-                }
-                let r = rot_to(ax, d, up_l, up_w);
-                let rp = [0, 1, 2].map(|i| (0..3).map(|j| r[i][j] * v.port_a[j]).sum::<f64>());
-                let t = sub(pa, rp);
-                let mut m = [r[0][0], r[0][1], r[0][2], t[0], r[1][0], r[1][1], r[1][2], t[1], r[2][0], r[2][1], r[2][2], t[2]];
+                };
+                let mut m = own.inverse().then(&world);
                 if let Some(pre) = &v.pre {
-                    m = compose(&m, pre);
+                    m = rigid(pre).ok_or("a valve's `pre` must be a rigid 3 × 4 matrix")?.then(&m);
                 }
                 let mut pc = Piece::new(Kind::Valve, g.nps(e), vec![pa, pb]);
-                pc.matrix = Some(m);
+                pc.matrix = Some(matrix(&m));
                 pc.lib = Some(lib.clone());
                 pc.step = Some(v.step.clone());
                 if (span - ln).abs() > FIND {
@@ -831,26 +777,26 @@ pub fn plan(spec: &Spec) -> Result<Vec<Piece>, String> {
         let all = g.inc(k);
         if let Some(f) = named.get(&k) {
             if let Fitting::Weld { .. } = f {
-                let straight = matches!(all.as_slice(), [x, y] if (dot(x.1, y.1) + 1.0).abs() <= 1e-9);
-                if !straight {
-                    return Err(format!("the weld at {p:?} is not between two straight segments"));
+                let in_line = matches!(all.as_slice(), [x, y] if straight(x.1, y.1));
+                if !in_line {
+                    return Err(format!("the weld at {p} is not between two straight segments"));
                 }
                 if let [x, y] = all.as_slice()
                     && !same(g.nps(x.0), g.nps(y.0))
                 {
-                    return Err(format!("the weld at {p:?} joins NPS {} and {}: a weld joins pipes of one size", g.nps(x.0), g.nps(y.0)));
+                    return Err(format!("the weld at {p} joins NPS {} and {}: a weld joins pipes of one size", g.nps(x.0), g.nps(y.0)));
                 }
                 continue;
             }
             let [(e, d, _)] = all.as_slice() else {
-                return Err(format!("the cap or open end at {p:?} is not on an end node"));
+                return Err(format!("the cap or open end at {p} is not on an end node"));
             };
             if let Fitting::Cap { .. } = f {
                 let n = g.nps(*e);
                 let mut pc = Piece::new(Kind::Cap, n, vec![p]);
-                pc.matrix = Some(frame(mul(*d, -1.0), default_up(*d), p));
+                pc.matrix = placed(p, -*d, default_up(*d)).map(|r| matrix(&r));
                 pc.lib = Some(format!("cap_{}", nps_s(n)));
-                cap_e(n).ok_or_else(|| format!("no NPS {n} cap in the library"))?;
+                cap_e(n, sch).ok_or_else(|| format!("no NPS {n} cap in the library"))?;
                 pieces.push(pc);
             }
             occ.entry((k, *e)).or_insert(Some(0.0));
@@ -858,31 +804,32 @@ pub fn plan(spec: &Spec) -> Result<Vec<Piece>, String> {
         }
         let free: Vec<_> = all.iter().filter(|x| !used.contains(&x.0)).cloned().collect();
         if all.len() == 2 && free.len() == 2 {
-            let ((e1, d1, _), (e2, d2, _)) = match free.as_slice() {
+            let ((e1, d1, o1), (e2, d2, o2)) = match free.as_slice() {
                 [x, y] => (*x, *y),
                 _ => continue,
             };
-            if (dot(d1, d2) + 1.0).abs() < 1e-9 {
+            if straight(d1, d2) {
                 continue;
             }
-            let turn = (-dot(d1, d2)).clamp(-1.0, 1.0).det_acos();
-            if !turn.is_finite() || turn <= 1e-6 || turn >= std::f64::consts::PI - 1e-6 {
-                return Err(format!("the corner at {p:?} has no bend angle (cos {:.4})", dot(d1, d2)));
-            }
+            // The turn the line makes there, from the first leg's way in to the second's way out.
+            let turn = angle_between((-d1).into(), d2.into(), EFF_ZERO_SQ).filter(|t| *t > 1e-6 && *t < std::f64::consts::PI - 1e-6);
+            let (Some(turn), Some(setback)) = (turn, corner_setback(g.pt(o1), p, g.pt(o2))) else {
+                return Err(format!("the corner at {p} has no bend angle: the line folds back on itself"));
+            };
             let n = g.nps(e1);
             if !same(g.nps(e2), n) {
-                return Err(format!("the elbow at {p:?} joins NPS {n} and {}", g.nps(e2)));
+                return Err(format!("the elbow at {p} joins NPS {n} and {}", g.nps(e2)));
             }
-            let r = elbow_a(n, spec.elbow).ok_or_else(|| format!("no NPS {n} {:?} elbow in the library", spec.elbow))?;
+            let r = elbow_a(n, spec.elbow, sch).ok_or_else(|| format!("no NPS {n} {:?} elbow in the library", spec.elbow))?;
             // The bend's ends sit at its tangent points: t = R tan(A/2) from the corner. For a
             // 90 deg elbow t = R, the B16.9 centre-to-end; a sloped leg takes the same bend cut
             // to its own angle.
-            let t = r * (turn / 2.0).det_tan();
-            if !t.is_finite() || t < 0.0 {
-                return Err(format!("the bend at {p:?} needs a tangent length beyond the library's {r} mm radius"));
+            let t = r * setback;
+            if !t.is_finite() {
+                return Err(format!("the bend at {p} needs a tangent length beyond the library's {r} mm radius"));
             }
-            let mut pc = Piece::new(Kind::Elbow, n, vec![add(p, mul(d1, t)), add(p, mul(d2, t))]);
-            pc.matrix = Some(frame(mul(d1, -1.0), d2, add(p, mul(d1, t))));
+            let mut pc = Piece::new(Kind::Elbow, n, vec![p + d1 * t, p + d2 * t]);
+            pc.matrix = placed(p + d1 * t, -d1, d2).map(|r| matrix(&r));
             pc.lib = Some(format!("elbow90_{}{}", nps_s(n), if spec.elbow == Elbow::ShortRadius { "_sr" } else { "" }));
             pc.corner = Some(p);
             pc.angle = Some(round4(turn.to_degrees()));
@@ -890,22 +837,22 @@ pub fn plan(spec: &Spec) -> Result<Vec<Piece>, String> {
             occ.insert((k, e2), Some(t));
             pieces.push(pc);
         } else if all.len() == 3 && free.len() == 3 {
-            let pair = free.iter().flat_map(|x| free.iter().map(move |y| (x, y))).find(|(x, y)| x.0 < y.0 && (dot(x.1, y.1) + 1.0).abs() < 1e-9);
+            let pair = free.iter().flat_map(|x| free.iter().map(move |y| (x, y))).find(|(x, y)| x.0 < y.0 && straight(x.1, y.1));
             let Some((r1, r2)) = pair else {
-                return Err(format!("the tee at {p:?} has no straight run"));
+                return Err(format!("the tee at {p} has no straight run"));
             };
             let Some(br) = free.iter().find(|x| x.0 != r1.0 && x.0 != r2.0) else { continue };
-            if dot(br.1, r1.1).abs() > 1e-6 {
-                return Err(format!("the tee at {p:?}: its branch is not square to its run"));
+            if direction_cosine(br.1.into(), r1.1.into(), 0.0).is_none_or(|c| c.abs() > 1e-6) {
+                return Err(format!("the tee at {p}: its branch is not square to its run"));
             }
             let (n, nb) = (g.nps(r1.0), g.nps(br.0));
             if !same(g.nps(r2.0), n) {
-                return Err(format!("the tee at {p:?} joins NPS {n} and {} on its run", g.nps(r2.0)));
+                return Err(format!("the tee at {p} joins NPS {n} and {} on its run", g.nps(r2.0)));
             }
-            let c = tee_c(n).ok_or_else(|| format!("no NPS {n} tee in the library"))?;
-            let m = tee_m(n, nb).ok_or_else(|| format!("no {n} × {nb} tee in the library"))?;
-            let mut pc = Piece::new(Kind::Tee, n, vec![add(p, mul(r1.1, c)), add(p, mul(r2.1, c)), add(p, mul(br.1, m))]);
-            pc.matrix = Some(frame(r2.1, br.1, p));
+            let c = tee_c(n, sch).ok_or_else(|| format!("no NPS {n} tee in the library"))?;
+            let m = tee_m(n, nb, sch).ok_or_else(|| format!("no {n} × {nb} tee in the library"))?;
+            let mut pc = Piece::new(Kind::Tee, n, vec![p + r1.1 * c, p + r2.1 * c, p + br.1 * m]);
+            pc.matrix = placed(p, r2.1, br.1).map(|r| matrix(&r));
             pc.lib = Some(format!("tee_{}{}", nps_s(n), if same(nb, n) { String::new() } else { format!("x{}", nps_s(nb)) }));
             if !same(nb, n) {
                 pc.nps_small = Some(nb);
@@ -917,29 +864,29 @@ pub fn plan(spec: &Spec) -> Result<Vec<Piece>, String> {
         } else if all.len() == 3 {
             // A fitting (a valve or a reducer) owns one of the three arms: no free span is left
             // for a tee, so the junction cannot be connected.
-            return Err(format!("a fitting occupies an arm of the junction at {p:?}: no tee fits there"));
+            return Err(format!("a fitting occupies an arm of the junction at {p}: no tee fits there"));
         } else if all.len() == 2 && free.len() == 1 {
             // One arm is a fitting's port: a pipe can only run straight into it.
             let Some(f) = free.first() else { continue };
             let Some(o) = all.iter().find(|x| x.0 != f.0) else { continue };
-            if (dot(f.1, o.1) + 1.0).abs() > 1e-9 {
-                return Err(format!("the fitting at {p:?} meets a pipe at an angle: no elbow fits between them"));
+            if !straight(f.1, o.1) {
+                return Err(format!("the fitting at {p} meets a pipe at an angle: no elbow fits between them"));
             }
         } else if all.len() == 2 && free.is_empty() {
             // Two fittings meet at the node: their ports must be in line.
             let (Some(a), Some(b)) = (all.first(), all.get(1)) else { continue };
-            if (dot(a.1, b.1) + 1.0).abs() > 1e-9 {
-                return Err(format!("the fittings at {p:?} meet at an angle: no elbow fits between them"));
+            if !straight(a.1, b.1) {
+                return Err(format!("the fittings at {p} meet at an angle: no elbow fits between them"));
             }
         } else if all.len() > 3 {
-            return Err(format!("{} segments meet at {p:?}", all.len()));
+            return Err(format!("{} segments meet at {p}", all.len()));
         }
     }
     // Pipes: each chain of free edges through straight-through nodes.
     let through = |k: usize| {
         let inc = g.inc(k);
         let free: Vec<_> = inc.iter().filter(|x| !used.contains(&x.0)).collect();
-        !named.contains_key(&k) && inc.len() == 2 && matches!(free.as_slice(), [x, y] if (dot(x.1, y.1) + 1.0).abs() < 1e-9)
+        !named.contains_key(&k) && inc.len() == 2 && matches!(free.as_slice(), [x, y] if straight(x.1, y.1))
     };
     let mut seen = BTreeSet::new();
     for (e0, &(i0, j0, n)) in g.edges.iter().enumerate() {
@@ -955,7 +902,7 @@ pub fn plan(spec: &Spec) -> Result<Vec<Piece>, String> {
                 steps += 1;
                 let Some(e2) = g.inc(k).into_iter().find(|x| x.0 != prev && !used.contains(&x.0)).map(|x| x.0) else { break };
                 if !same(g.nps(e2), n) {
-                    return Err(format!("the NPS changes at {:?} without a reducer", g.pt(k)));
+                    return Err(format!("the NPS changes at {} without a reducer", g.pt(k)));
                 }
                 seen.insert(e2);
                 prev = e2;
@@ -965,30 +912,20 @@ pub fn plan(spec: &Spec) -> Result<Vec<Piece>, String> {
             ends.push((k, prev));
         }
         let [(ka, ea), (kb, eb)] = ends.as_slice() else { continue };
-        let d = unit(sub(g.pt(*kb), g.pt(*ka)));
+        let Some(d) = direction(g.pt(*ka), g.pt(*kb)) else { continue };
         let take = |k: usize, e: usize| occ.get(&(k, e)).copied().flatten().unwrap_or(0.0);
-        let pa = add(g.pt(*ka), mul(d, take(*ka, *ea)));
-        let pb = sub(g.pt(*kb), mul(d, take(*kb, *eb)));
-        let ln = dot(sub(pb, pa), d);
+        let pa = g.pt(*ka) + d * take(*ka, *ea);
+        let pb = g.pt(*kb) - d * take(*kb, *eb);
+        let ln = distance_along(pb.into(), pa.into(), d.into());
         if ln < -0.01 {
             // A reducer fitted onto a fitting's outlet overlaps that outlet; the short edge
             // between the fitting's centre and the reducer's large end is the overlap, not a pipe.
             let overlap = spec.fittings.iter().any(|f| {
                 let Fitting::Reducer { large, small, joint: Some(j), .. } = f else { return false };
-                if !near(*large, g.pt(*ka), FIND) && !near(*large, g.pt(*kb), FIND) {
-                    return false;
-                }
-                let s = sub(*small, *large);
-                let l = norm(s);
-                if l <= TOL {
-                    return false;
-                }
-                let along = dot(sub(*j, *large), s) / l;
-                let off = norm(sub(sub(*j, *large), mul(unit(s), along)));
-                off <= FIND && along > FIND && along < l - FIND
+                (near(*large, g.pt(*ka), FIND) || near(*large, g.pt(*kb), FIND)) && joint_overlap(*large, *small, *j).is_some()
             });
             if !overlap {
-                return Err(format!("fittings overlap by {:.2} mm between {:?} and {:?}", -ln, g.pt(*ka), g.pt(*kb)));
+                return Err(format!("fittings overlap by {:.2} mm between {} and {}", -ln, g.pt(*ka), g.pt(*kb)));
             }
         }
         if ln > 0.01 {
@@ -1012,7 +949,7 @@ pub fn plan(spec: &Spec) -> Result<Vec<Piece>, String> {
 /// Move the route node at `at` by `delta`. With `carry`, every node beyond it (away from the
 /// route's start) moves with it, as a dragged leg does; the fittings named by those points
 /// follow. Returns the new spec and how many nodes moved.
-pub fn move_point(spec: &Spec, at: V3, delta: V3, carry: bool) -> Result<(Spec, usize), String> {
+pub fn move_point(spec: &Spec, at: Vec3, delta: Vec3, carry: bool) -> Result<(Spec, usize), String> {
     let segs = spec.all_segments()?;
     let g = Graph::new(&segs);
     let k0 = g.find(at)?;
@@ -1051,125 +988,16 @@ pub fn move_point(spec: &Spec, at: V3, delta: V3, carry: bool) -> Result<(Spec, 
             }
         }
     }
-    let old: Vec<V3> = moved.iter().map(|&k| g.pt(k)).collect();
+    let old: Vec<Vec3> = moved.iter().map(|&k| g.pt(k)).collect();
     Ok((spec.moved(&old, delta), moved.len()))
 }
 
 /// The route's nodes: every point segments meet at or end on, in order.
-pub fn nodes(spec: &Spec) -> Result<Vec<V3>, String> {
+pub fn nodes(spec: &Spec) -> Result<Vec<Vec3>, String> {
     Ok(Graph::new(&spec.all_segments()?).pts)
 }
 
-// ---- fitting geometry -----------------------------------------------------------------------
-
-/// The commands that model a fitting in its own frame, its bodies named `body`.
-pub fn fitting_commands(p: &Piece, sched: Schedule, elbow: Elbow, body: &str) -> Result<Vec<(&'static str, Value)>, String> {
-    let n = p.nps;
-    let miss = || format!("{}: no NPS {n} in the library", p.name);
-    let circle = |name: &str, dia: f64| {
-        vec![
-            ("sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": name})),
-            ("sketch.circle.center", json!({"center": [0, 0], "diameter": dia})),
-            ("sketch.finish", json!({})),
-        ]
-    };
-    let mut c = Vec::new();
-    match p.kind {
-        Kind::Elbow => {
-            // A bend of the route's own angle on the fitting's centreline radius R: the torus
-            // segment starts at the tangent point, its axis R from that point, and turns through
-            // the angle the two legs make. A 90 deg elbow is the same solid at 90 deg.
-            let r = elbow_a(n, elbow).ok_or_else(miss)?;
-            let a = p.angle.unwrap_or(90.0);
-            if !a.is_finite() || !(0.0 < a && a < 180.0) {
-                return Err(format!("{}: a bend angle must be between 0 and 180 deg", p.name));
-            }
-            let (o, i) = (od(n, sched).ok_or_else(miss)?, bore(n, sched).ok_or_else(miss)?);
-            for (k, dia, cut) in [("o", o, false), ("i", i, true)] {
-                let sk = format!("{body}_{k}");
-                c.extend(circle(&sk, dia));
-                let mut q = json!({"sketch": sk, "axis": {"origin": [0.0, r, 0.0], "dir": [0, 0, 1]}, "angle": format!("{a} deg")});
-                if let Some(m) = q.as_object_mut() {
-                    if cut {
-                        m.insert("operation".into(), json!("cut"));
-                        m.insert("targets".into(), json!([body]));
-                    } else {
-                        m.insert("body_name".into(), json!(body));
-                    }
-                }
-                c.push(("solid.revolve", q));
-            }
-        }
-        Kind::Tee => {
-            let nb = p.nps_small.unwrap_or(n);
-            let cr = tee_c(n).ok_or_else(miss)?;
-            let m = tee_m(n, nb).ok_or_else(miss)?;
-            let (o, ob, i, ib) = (
-                od(n, sched).ok_or_else(miss)?,
-                od(nb, sched).ok_or_else(miss)?,
-                bore(n, sched).ok_or_else(miss)?,
-                bore(nb, sched).ok_or_else(miss)?,
-            );
-            c.push(("solid.cylinder", json!({"diameter": o, "height": 2.0 * cr, "base": [-cr, 0, 0], "axis": [1, 0, 0], "body_name": body})));
-            c.push((
-                "solid.cylinder",
-                json!({"diameter": ob, "height": m, "base": [0, 0, 0], "axis": [0, 1, 0], "operation": "join", "targets": [body]}),
-            ));
-            c.push((
-                "solid.cylinder",
-                json!({"diameter": i, "height": 2.0 * cr, "base": [-cr, 0, 0], "axis": [1, 0, 0], "operation": "cut", "targets": [body]}),
-            ));
-            c.push((
-                "solid.cylinder",
-                json!({"diameter": ib, "height": m, "base": [0, 0, 0], "axis": [0, 1, 0], "operation": "cut", "targets": [body]}),
-            ));
-        }
-        Kind::Reducer => {
-            let n2 = p.nps_small.ok_or_else(miss)?;
-            let h = reducer_h(n, n2).ok_or_else(miss)?;
-            let (o1, o2) = (od_b3610(n).ok_or_else(miss)?, od_b3610(n2).ok_or_else(miss)?);
-            let (i1, i2) = (bore_b3610(n, sched).ok_or_else(miss)?, bore_b3610(n2, sched).ok_or_else(miss)?);
-            c.push(("solid.cone", json!({"diameter": o1, "top_diameter": o2, "height": h, "base": [0, 0, 0], "axis": [1, 0, 0], "body_name": body})));
-            c.push((
-                "solid.cone",
-                json!({"diameter": i1, "top_diameter": i2, "height": h, "base": [0, 0, 0], "axis": [1, 0, 0], "operation": "cut", "targets": [body]}),
-            ));
-        }
-        Kind::Cap => {
-            // A 2:1 elliptical head on a straight skirt: a sphere scaled to half its depth.
-            let e = cap_e(n).ok_or_else(miss)?;
-            // The cap takes the pipe's own outside diameter and bore: a Schedule EN or ACR
-            // route's tube size is not the B36.10 size.
-            let (o, i) = (od(n, sched).ok_or_else(miss)?, bore(n, sched).ok_or_else(miss)?);
-            let x0 = e - o / 4.0;
-            for (dia, nm) in [(o, body.to_string()), (i, format!("{body}_bore"))] {
-                let h = format!("{nm}_h");
-                c.push(("solid.cylinder", json!({"diameter": dia, "height": x0, "base": [0, 0, 0], "axis": [1, 0, 0], "body_name": nm})));
-                c.push(("solid.sphere", json!({"diameter": dia, "center": [x0, 0, 0], "body_name": h})));
-                c.push(("solid.scale", json!({"bodies": [h], "factors": [0.5, 1, 1], "origin": [x0, 0, 0]})));
-                c.push(("solid.combine", json!({"target": nm, "tools": [h], "operation": "join"})));
-            }
-            c.push(("solid.combine", json!({"target": body, "tools": [format!("{body}_bore")], "operation": "cut"})));
-        }
-        Kind::Pipe | Kind::Valve => return Err(format!("{}: not a fitting modelled from the library", p.name)),
-    }
-    Ok(c)
-}
-
-/// The commands that model a pipe where it is (its own frame is the route's).
-pub fn pipe_commands(p: &Piece, sched: Schedule, body: &str) -> Result<Vec<(&'static str, Value)>, String> {
-    let n = p.nps;
-    let miss = || format!("{}: no NPS {n} in the library", p.name);
-    let (a, b, ln) = (p.a.ok_or_else(miss)?, p.b.ok_or_else(miss)?, p.length.ok_or_else(miss)?);
-    let d = unit(sub(b, a));
-    Ok(vec![
-        ("solid.cylinder", json!({"diameter": od(n, sched).ok_or_else(miss)?, "height": ln, "base": a, "axis": d, "body_name": body})),
-        (
-            "solid.cylinder",
-            json!({"diameter": bore(n, sched).ok_or_else(miss)?, "height": ln, "base": a, "axis": d, "operation": "cut", "targets": [body]}),
-        ),
-    ])
-}
+// ---- the welds ------------------------------------------------------------------------------
 
 /// Which piece each piece is welded to, so that every piece is held once by one already held:
 /// (holder, piece) index pairs, the first pipe the root. Pieces touching nothing held come back

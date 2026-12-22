@@ -411,7 +411,6 @@ pub(crate) use render::render_started;
 pub(crate) use render_ui::batch_request;
 mod render_ui;
 pub(crate) mod route;
-pub(crate) mod route_plan;
 #[cfg(test)]
 mod save_refresh_tests;
 #[cfg(test)]

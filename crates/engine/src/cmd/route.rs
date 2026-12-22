@@ -6,12 +6,15 @@
 //! metadata (`io.tangencylabs.solidcraft.route`), so `pipe_route.move_point` and `pipe_route.edit` change
 //! the centreline or the spec and build the route again: pipes take their new cut lengths and the
 //! fittings their new places. `pipe_route.get` and `pipe_route.list` read routes back (the pieces, the cut
-//! list), `pipe_route.fittings` lists the sizes. The planner is `route_plan.rs`.
+//! list), `pipe_route.fittings` lists the sizes. The planner is the
+//! `solidcraft-feature-pipe-route` crate; `route_bodies.rs` models its pieces.
 
+use cad_geom::rigid::Rigid3;
+use cad_geom::vec_geom::Vec3Geom;
 use serde_json::{Map, Value, json};
 use solidcraft_doc::metadata::{DESCRIPTION, Owner};
+use solidcraft_feature_pipe_route::{self as rp, Kind, M34, Piece, Spec};
 
-use super::route_plan::{self as rp, Kind, M34, Piece, Spec};
 use super::{CommandSpec, not_in_sketch};
 use crate::params::{bad, bool_, str_, vec3};
 use crate::schema::route::{
@@ -21,6 +24,8 @@ use crate::schema::route::{
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
 
+#[path = "route_bodies.rs"]
+mod bodies;
 #[cfg(test)]
 #[path = "route_tests.rs"]
 mod tests;
@@ -36,11 +41,13 @@ const VALVE_COLOUR: &str = "#c0392b";
 macro_rules! spec_doc {
     () => {
         "name (1…64 letters, digits, - or _: the route's sub-assembly, its pieces named <name>_<kind>_<n>); nps?: the route's pipe size (0.5…4); \
-         schedule?: \"10S\"|\"40\"|\"80\" (default 40); elbow?: long_radius|short_radius (default long_radius, B16.9); points?: [[x,y,z]…] (a polyline \
+         schedule?: \"10S\"|\"40\"|\"40S\"|\"80\"|\"EN\"|\"EN1057\" (default 40; EN is EN 10253-4 stainless tube; EN1057 is copper tube, nps 0.75 \
+         its 22 mm and nps 1 its 28 mm); elbow?: long_radius|short_radius (default long_radius, B16.9); points?: [[x,y,z]…] (a polyline \
          at the route's nps) and/or segments?: [{a, b, nps?}] (branches meet at tees); fittings?: [{kind: reducer, large, small, nps?, \
          nps_small?} | {kind: valve, lib, a, b, up, overlap?} | {kind: cap, at} | {kind: weld, at} | {kind: open, at}]; valves?: {lib: \
          {step: STEP path, port_a, port_b, up, pre?: 3x4}} (ports and spindle in the valve's frame); start?: [x,y,z] (the end a point move \
-         holds still; default the first point); colours?: {pipe, fitting, valve: #rrggbb}. Points in mm, world"
+         holds still; default the first point); colours?: {pipe, fitting, valve: #rrggbb}. Points in mm, world. The design keeps a valve's STEP \
+         path, not the file"
     };
 }
 
@@ -74,7 +81,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params(concat!(
             "route: its name; then any spec field to change (",
             spec_doc!(),
-            "; the name stays): the route is built again from the changed spec → as pipe_route.create"
+            "; the name stays): the route is built again from the changed spec, each valve read again from its STEP path: with the file missing \
+         (a design opened on another machine) the edit is refused and the design kept → as pipe_route.create"
         )),
     CommandSpec::new("pipe_route.move_point", "Move Route Point", crate::checked!("pipe_route.move_point", move_point))
         .icon("move")
@@ -85,7 +93,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "route: its name; at: [x,y,z] (a route point: a corner, a branch, an end, a weld or a fitting port); delta: [dx,dy,dz] or to: [x,y,z]; \
          carry?: bool (default true: the points beyond it, away from the route's start, move with it, as a dragged leg; false: only that \
          point). The route is built again: pipes take their new cut lengths, fittings their new places, a new pipe where a fitting moved \
-         off its neighbour → as pipe_route.create, with moved_points. Joints from outside the route to its pieces do not survive the rebuild",
+         off its neighbour → as pipe_route.create, with moved_points. Each valve is read again from its STEP path: with the \
+         file missing (a design opened on another machine) the move is refused and the design kept. Joints from outside the route to its pieces do not survive the rebuild",
         ),
     CommandSpec::new("pipe_route.delete", "Delete Pipe Route", crate::checked!("pipe_route.delete", delete))
         .icon("delete")
@@ -116,9 +125,10 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&FITTINGS_CONTRACT)
         .output(output_schema_for::<RouteFittingsResult>)
         .params(
-            "→ pipes [{nps, od, od_b3610, od_en, wall {10S, 40, 80, ACR, EN}, elbow_long_radius, elbow_short_radius, tee, cap}], reducing_tees, \\
-         reducers, schedules, elbows: the sizes routes are built from (mm). ACR is ASTM B280 copper tube (1-1/8 in, OD 28.575 mm, 1.0 mm wall); \\
-         EN is EN 10253-4 stainless tube (1 in, OD 33.7 mm, 1.6 mm wall)",
+            "→ pipes [{nps, od, od_b3610, od_en, wall {10S, 40, 80, EN}, elbow_long_radius, elbow_short_radius, tee, cap}], reducing_tees, \
+         reducers, copper_tubes [{nps, od, wall, elbow, tee}], copper_reducing_tees, schedules, elbows: the sizes routes are built from (mm). \
+         EN is EN 10253-4 stainless tube (1 in, OD 33.7 mm, 1.6 mm wall); EN1057 is copper tube with EN 1254 fittings (nps 0.75: 22 x 1.0 mm, \
+         nps 1: 28 x 1.0 mm)",
         ),
 ];
 
@@ -126,27 +136,50 @@ fn nested(s: &mut Session, id: &str, p: Value) -> Result<Value> {
     super::find_command(id).ok_or_else(|| bad("route", format!("{id} is not available")))?.run_nested(s, &p)
 }
 
+/// Every point written `{x, y, z}` in `v` as `[x, y, z]`, the form a spec keeps.
+fn point_lists(v: &mut Value) {
+    if let Some(p) = v.as_object().filter(|o| o.len() == 3).and_then(|_| vec3(v)) {
+        *v = json!(p);
+        return;
+    }
+    match v {
+        Value::Array(a) => a.iter_mut().for_each(point_lists),
+        Value::Object(o) => o.values_mut().for_each(point_lists),
+        _ => {}
+    }
+}
+
 fn spec_of(cmd: &str, v: &Value) -> Result<Spec> {
     let mut v = v.clone();
     if let Some(o) = v.as_object_mut() {
         o.remove("frame");
         o.remove("route");
+        for k in ["points", "segments", "fittings", "start"] {
+            if let Some(x) = o.get_mut(k) {
+                point_lists(x);
+            }
+        }
+        // A valve's other fields stay as given.
+        for valve in o.get_mut("valves").and_then(Value::as_object_mut).into_iter().flat_map(Map::values_mut) {
+            for k in ["port_a", "port_b", "up"] {
+                if let Some(x) = valve.get_mut(k) {
+                    point_lists(x);
+                }
+            }
+        }
     }
     let spec: Spec = serde_json::from_value(v).map_err(|e| bad(cmd, format!("the route spec: {e}")))?;
     spec.check().map_err(|e| bad(cmd, e))?;
     Ok(spec)
 }
 
-fn matrix(cmd: &str, v: &Value) -> Result<M34> {
+fn frame(cmd: &str, v: &Value) -> Result<Rigid3> {
     let nums: Vec<f64> = match v {
         Value::Array(a) if a.len() == 12 => a.iter().filter_map(Value::as_f64).collect(),
         _ => Vec::new(),
     };
     let m: M34 = nums.try_into().map_err(|_| bad(cmd, "`frame` must be 12 numbers: a row-major 3x4 matrix"))?;
-    if !rp::rigid(&m) {
-        return Err(bad(cmd, "`frame` must be a rotation and translation (no scale, shear or mirror)"));
-    }
-    Ok(m)
+    rp::rigid(&m).ok_or_else(|| bad(cmd, "`frame` must be a rotation and translation (no scale, shear or mirror)"))
 }
 
 /// The route component named `name` (one that carries a route spec).
@@ -203,7 +236,7 @@ fn schedule_word(s: rp::Schedule) -> &'static str {
         rp::Schedule::S80 => "80",
         rp::Schedule::S40S => "40S",
         rp::Schedule::S10S => "10S",
-        rp::Schedule::Acr => "ACR",
+        rp::Schedule::En1057 => "EN1057",
         rp::Schedule::En => "EN",
     }
 }
@@ -285,9 +318,9 @@ fn build(s: &mut Session, cmd: &str, spec: &Spec) -> Result<Value> {
             let c = nested(s, "component.create", json!({"name": p.name, "parent": comp, "activate": true, "grounded": grounded}))?;
             let (pc, occ) = (id_of(cmd, &c, "component")?, id_of(cmd, &c, "occurrence")?);
             let cmds = if p.kind == Kind::Pipe {
-                rp::pipe_commands(p, spec.schedule, &p.name)
+                bodies::pipe_commands(p, spec.schedule, &p.name)
             } else {
-                rp::fitting_commands(p, spec.schedule, spec.elbow, &p.name)
+                bodies::fitting_commands(p, spec.schedule, spec.elbow, &p.name)
             }
             .map_err(|e| bad(cmd, e))?;
             let mut bodies = Value::Null;
@@ -364,7 +397,7 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "pipe_route.create";
     let mut spec = spec_of(cmd, p)?;
     if let Some(f) = p.get("frame").filter(|v| !v.is_null()) {
-        spec = spec.transformed(&matrix(cmd, f)?);
+        spec = spec.transformed(&frame(cmd, f)?);
     }
     if route_component(s, &spec.name).is_some() {
         return Err(bad(cmd, format!("pipe route `{}` is already in the design: pipe_route.edit or pipe_route.move_point change it", spec.name)));
@@ -399,7 +432,7 @@ fn edit(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let mut next = spec_of(cmd, &v)?;
     if let Some(f) = p.get("frame").filter(|v| !v.is_null()) {
-        next = next.transformed(&matrix(cmd, f)?);
+        next = next.transformed(&frame(cmd, f)?);
     }
     rebuild(s, cmd, comp, &next)
 }
@@ -409,13 +442,12 @@ fn move_point(s: &mut Session, p: &Value) -> Result<Value> {
     let name = route_name(cmd, p)?;
     let (comp, spec, _) = stored_spec(s, cmd, name)?;
     let at = p.get("at").and_then(vec3).ok_or_else(|| bad(cmd, "`at` must be a route point [x, y, z] in mm"))?;
-    let at = [at.x, at.y, at.z];
     let delta = match (p.get("delta").and_then(vec3), p.get("to").and_then(vec3)) {
-        (Some(d), None) => [d.x, d.y, d.z],
-        (None, Some(t)) => [t.x - at[0], t.y - at[1], t.z - at[2]],
+        (Some(d), None) => d,
+        (None, Some(t)) => t - at,
         _ => return Err(bad(cmd, "give `delta`: [dx, dy, dz] or `to`: [x, y, z], one of them")),
     };
-    if !(rp::norm(delta) > 1e-6) {
+    if !(delta.len() > 1e-6) {
         return Err(bad(cmd, "the move is no distance"));
     }
     let carry = match p.get("carry") {

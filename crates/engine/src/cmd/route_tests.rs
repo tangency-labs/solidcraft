@@ -4,7 +4,9 @@ use cad_geom::det::DetMath;
 use serde_json::{Value, json};
 use std::f64::consts::PI;
 
-use super::super::route_plan::{self as rp, Kind, Spec};
+use cad_values::Vec3;
+use solidcraft_feature_pipe_route::{self as rp, Kind, Spec};
+
 use crate::Session;
 
 fn run(s: &mut Session, id: &str, p: Value) -> Value {
@@ -86,10 +88,10 @@ fn the_run_plans_its_14_pieces_and_8_cut_lengths() {
 #[test]
 fn moving_a_corner_carries_the_leg_beyond_it() {
     let mut spec = line("a");
-    spec.start = Some([0.0, 0.0, 0.0]);
+    spec.start = Some(Vec3::ZERO);
     let before = rp::plan(&spec).unwrap();
-    let corner = [1500.0, 300.0, 0.0];
-    let (after, moved) = rp::move_point(&spec, corner, [0.0, 0.0, 100.0], true).unwrap();
+    let corner = Vec3::new(1500.0, 300.0, 0.0);
+    let (after, moved) = rp::move_point(&spec, corner, Vec3::new(0.0, 0.0, 100.0), true).unwrap();
     assert_eq!(moved, 5, "the corner and the four points beyond it toward the capped end");
     let pieces = rp::plan(&after).unwrap();
     assert_eq!(pieces.len(), 24, "the fittings and pipes are the same set");
@@ -98,7 +100,7 @@ fn moving_a_corner_carries_the_leg_beyond_it() {
     let (a, b) = (at(&before), at(&pieces));
     assert!((b[11] - a[11] - 100.0).abs() < 1e-9, "{a:?} {b:?}");
     // A move without carry leaves the points beyond it where they are.
-    let (_, one) = rp::move_point(&spec, corner, [0.0, 0.0, 10.0], false).unwrap();
+    let (_, one) = rp::move_point(&spec, corner, Vec3::new(0.0, 0.0, 10.0), false).unwrap();
     assert_eq!(one, 1);
 }
 
@@ -180,14 +182,14 @@ fn a_carried_move_of_the_anchor_moves_the_anchor_too() {
     let spec: Spec = serde_json::from_value(json!({"name": "A", "nps": 1.0, "start": [0, 0, 0],
                                                       "points": [[0, 0, 0], [1000, 0, 0], [1000, 500, 0]]}))
     .unwrap();
-    let (after, moved) = rp::move_point(&spec, [0.0, 0.0, 0.0], [10.0, 0.0, 0.0], true).unwrap();
+    let (after, moved) = rp::move_point(&spec, Vec3::ZERO, Vec3::new(10.0, 0.0, 0.0), true).unwrap();
     assert_eq!(moved, 3);
-    assert_eq!(after.start, Some([10.0, 0.0, 0.0]), "the anchor follows the node it names");
-    assert_eq!(rp::nodes(&after).unwrap()[0], [10.0, 0.0, 0.0]);
+    assert_eq!(after.start, Some(Vec3::new(10.0, 0.0, 0.0)), "the anchor follows the node it names");
+    assert_eq!(rp::nodes(&after).unwrap()[0], Vec3::new(10.0, 0.0, 0.0));
     // A second carried move from the moved anchor finds it.
-    let (again, moved) = rp::move_point(&after, [1010.0, 0.0, 0.0], [0.0, 10.0, 0.0], true).unwrap();
+    let (again, moved) = rp::move_point(&after, Vec3::new(1010.0, 0.0, 0.0), Vec3::new(0.0, 10.0, 0.0), true).unwrap();
     assert_eq!(moved, 2, "the corner and the point beyond it");
-    assert_eq!(again.start, Some([10.0, 0.0, 0.0]), "the anchor stays where the first move put it");
+    assert_eq!(again.start, Some(Vec3::new(10.0, 0.0, 0.0)), "the anchor stays where the first move put it");
 }
 
 #[test]
@@ -214,15 +216,15 @@ fn a_sloped_corner_takes_a_bend_of_its_own_angle() {
 }
 
 #[test]
-fn a_copper_acr_route_builds_its_own_tube_and_bend() {
-    // ASTM B280 ACR 1-1/8 in: 28.575 mm OD, 1.0 mm wall; EN 1254 bend R 17.0 mm.
+fn a_copper_route_builds_its_own_tube_and_bend() {
+    // EN 1057 28 x 1.0 mm tube; EN 1254 bend R 17.0 mm.
     let mut s = Session::default();
     let r =
-        run(&mut s, "pipe_route.create", json!({"name": "C", "nps": 1.125, "schedule": "ACR", "points": [[0, 0, 0], [500, 0, 0], [500, 400, 0]]}));
+        run(&mut s, "pipe_route.create", json!({"name": "C", "nps": 1.0, "schedule": "EN1057", "points": [[0, 0, 0], [500, 0, 0], [500, 400, 0]]}));
     let cut: Vec<f64> = r["cut_list"].as_array().unwrap().iter().map(|c| f(&c["length"])).collect();
     assert_eq!(cut, vec![500.0 - 17.0, 400.0 - 17.0]);
-    let ring = ring_area(28.575, 28.575 - 2.0);
-    assert!(rel(volume(&mut s, "C_pipe_1_125_1"), ring * 483.0) < 1e-3);
+    let ring = ring_area(28.0, 26.0);
+    assert!(rel(volume(&mut s, "C_pipe_1_1"), ring * 483.0) < 1e-3);
     assert!(rel(volume(&mut s, "C_elbow_1"), ring * PI / 2.0 * 17.0) < 2e-3);
 }
 
@@ -242,7 +244,7 @@ fn a_reducer_fitted_onto_a_tee_outlet_records_its_overlap() {
         let pieces = rp::plan(&serde_json::from_value(spec).unwrap()).unwrap();
         let red = pieces.iter().find(|p| p.kind == Kind::Reducer).unwrap();
         assert!((red.overlap.unwrap() - 33.5).abs() < 1e-6, "{:?}", red.overlap);
-        assert!(red.ports.iter().any(|p| (p[0] + 63.5).abs() < 1e-6), "{:?}", red.ports);
+        assert!(red.ports.iter().any(|p| (p.x + 63.5).abs() < 1e-6), "{:?}", red.ports);
         let l: Vec<f64> = lengths(&pieces).into_iter().map(|x| x.1).collect();
         assert_eq!(l.len(), 3, "{l:?}");
         assert!(l.contains(&(200.0 - 63.5)) && l.contains(&(300.0 - 63.5)) && l.contains(&(300.0 - 106.2)), "{l:?}");
@@ -389,6 +391,8 @@ fn bad_calls_leave_the_design_as_it_was() {
         ("pipe_route.move_point", json!({"route": "L", "at": [1, 2, 3], "delta": [0, 1, 0]})),
         ("pipe_route.move_point", json!({"route": "L", "at": [500, 0, 0], "delta": [0, 0, 0]})),
         ("pipe_route.move_point", json!({"route": "L", "at": [500, 400, 0], "delta": [0, -390, 0]})),
+        // A point is numbers in mm: a length with its unit is the panel's to evaluate.
+        ("pipe_route.move_point", json!({"route": "L", "at": [500, 400, 0], "delta": ["1 in", 0, 0]})),
         ("pipe_route.edit", json!({"route": "L", "nps": 9})),
         ("pipe_route.edit", json!({"route": "nope"})),
         ("pipe_route.get", json!({})),
@@ -424,22 +428,72 @@ fn the_library_lists_every_size_with_its_fittings() {
     let red = lib["reducers"].as_array().unwrap();
     assert!(red.iter().any(|r| f(&r["nps"]) == 1.25 && f(&r["nps_small"]) == 1.0 && f(&r["h"]) == 50.8));
     assert!(red.iter().any(|r| f(&r["nps"]) == 3.0 && f(&r["nps_small"]) == 2.0 && f(&r["h"]) == 88.9));
-    assert_eq!(lib["schedules"], json!(["10S", "40", "40S", "80", "ACR", "EN"]));
-    let cu28 = lib["pipes"].as_array().unwrap().iter().find(|p| f(&p["nps"]) == 1.125).unwrap();
-    assert_eq!((f(&cu28["od"]), f(&cu28["wall"]["ACR"]), f(&cu28["elbow_long_radius"])), (28.575, 1.0, 17.0));
-    let cu22 = lib["pipes"].as_array().unwrap().iter().find(|p| f(&p["nps"]) == 0.875).unwrap();
-    assert_eq!((f(&cu22["od"]), f(&cu22["elbow_long_radius"])), (22.225, 13.0));
+    assert_eq!(lib["schedules"], json!(["10S", "40", "40S", "80", "EN", "EN1057"]));
+    assert_eq!(
+        lib["copper_tubes"],
+        json!([{"nps": 0.75, "od": 22.0, "wall": 1.0, "elbow": 13.0, "tee": null}, {"nps": 1.0, "od": 28.0, "wall": 1.0, "elbow": 17.0, "tee": 15.0}])
+    );
+    assert_eq!(lib["copper_reducing_tees"], json!([{"nps": 1.0, "nps_branch": 0.75, "m": 15.0}]));
     let tube = lib["pipes"].as_array().unwrap().iter().find(|p| f(&p["nps"]) == 2.5).unwrap();
     assert_eq!((f(&tube["od_en"]), f(&tube["wall"]["EN"])), (63.5, 1.65));
 }
 
 #[test]
-fn a_copper_tube_size_is_not_a_steel_pipe_size() {
-    use rp::{Schedule, od, wall};
-    for s in [Schedule::S10S, Schedule::S40, Schedule::S40S, Schedule::S80] {
-        assert_eq!(od(1.125, s), None, "{s:?}");
-        assert_eq!(wall(0.875, s), None, "{s:?}");
+fn a_copper_route_takes_no_steel_size_or_fitting() {
+    use rp::{Elbow, Schedule, cap_e, elbow_a, od, reducer_h, tee_c, tee_m, wall};
+    let cu = Schedule::En1057;
+    assert_eq!((od(1.0, cu), wall(1.0, cu)), (Some(28.0), Some(1.0)));
+    assert_eq!((od(0.75, cu), wall(0.75, cu)), (Some(22.0), Some(1.0)));
+    assert_eq!((od(1.0, Schedule::S40), elbow_a(1.0, Elbow::LongRadius, Schedule::S40)), (Some(33.401), Some(38.1)));
+    assert_eq!((tee_c(1.0, cu), tee_m(1.0, 0.75, cu), tee_m(1.0, 0.75, Schedule::S40)), (Some(15.0), Some(15.0), Some(38.1)));
+    assert_eq!((od(2.0, cu), elbow_a(1.0, Elbow::ShortRadius, cu), reducer_h(1.0, 0.75, cu), cap_e(1.0, cu)), (None, None, None, None));
+}
+
+#[test]
+fn a_2_in_run_takes_a_reducing_tee_of_b16_9_length() {
+    // ASME B16.9 reducing outlet tees, centre to end of outlet: 2 x 2 x 1 is 2 in, 2 x 2 x 1-1/2 is
+    // 2-3/8 in (60.3 mm). The run is the straight tee's 2-1/2 in either way.
+    for (nps, m) in [(1.0, 50.8), (1.5, 60.3)] {
+        let spec = json!({"name": "T", "nps": 2.0, "segments": [{"a": [0, 0, 0], "b": [300, 0, 0]}, {"a": [300, 0, 0], "b": [600, 0, 0]},
+                          {"a": [300, 0, 0], "b": [300, 200, 0], "nps": nps}]});
+        let l: Vec<f64> = lengths(&rp::plan(&serde_json::from_value(spec).unwrap()).unwrap()).into_iter().map(|x| x.1).collect();
+        assert_eq!(l, vec![300.0 - 63.5, 300.0 - 63.5, 200.0 - m], "2 x {nps}");
     }
-    assert_eq!(od(1.125, Schedule::Acr), Some(28.575));
-    assert_eq!(od(1.0, Schedule::S40), Some(33.401));
+}
+
+#[test]
+fn create_and_edit_take_points_in_every_form_a_move_does() {
+    let mut s = Session::default();
+    // The object form of a point, in a polyline, a segment and a fitting, and the array form.
+    let p = |x: f64, y: f64| json!({"x": x, "y": y, "z": 0});
+    run(
+        &mut s,
+        "pipe_route.create",
+        json!({"name": "P", "nps": 1.0, "points": [p(0.0, 0.0), [500, 0, 0]], "start": p(0.0, 0.0),
+        "segments": [{"a": p(500.0, 0.0), "b": p(500.0, 400.0)}], "fittings": [{"kind": "cap", "at": p(500.0, 400.0)}]}),
+    );
+    let got = run(&mut s, "pipe_route.get", json!({"route": "P"}));
+    assert_eq!(got["points"], json!([[0.0, 0.0, 0.0], [500.0, 0.0, 0.0], [500.0, 400.0, 0.0]]));
+    assert_eq!(got["spec"]["start"], json!([0.0, 0.0, 0.0]), "the design keeps the array form");
+    run(&mut s, "pipe_route.edit", json!({"route": "P", "points": [p(-100.0, 0.0), p(500.0, 0.0)], "start": p(-100.0, 0.0)}));
+    let got = run(&mut s, "pipe_route.get", json!({"route": "P"}));
+    assert_eq!(got["points"][0], json!([-100.0, 0.0, 0.0]));
+}
+
+#[test]
+fn a_valve_is_placed_by_its_ports_and_its_spindle() {
+    // A valve modelled along its own Y with its spindle along Z, `pre` lifting the file 5 mm onto
+    // its port axis, set on a run along X with the spindle along -Y.
+    let spec: Spec = serde_json::from_value(json!({"name": "V", "nps": 1.0, "segments": [{"a": [0, 0, 0], "b": [300, 0, 0]},
+        {"a": [300, 0, 0], "b": [400, 0, 0]}, {"a": [400, 0, 0], "b": [700, 0, 0]}],
+        "fittings": [{"kind": "valve", "lib": "v", "a": [300, 0, 0], "b": [400, 0, 0], "up": [0, -1, 0]}],
+        "valves": {"v": {"step": "/tmp/valve.step", "port_a": [0, 10, 0], "port_b": [0, 110, 0], "up": [0, 0, 1],
+                         "pre": [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 5]}}}))
+    .unwrap();
+    let pieces = rp::plan(&spec).unwrap();
+    let m = pieces.iter().find(|p| p.kind == Kind::Valve).and_then(|p| p.matrix).unwrap();
+    // The file's Y goes to X, its Z to -Y, so its X to Z's opposite (right-handed); its origin is 10 mm
+    // before the port along the run and, lifted 5 mm along the spindle, 5 mm along -Y.
+    let want = [0.0, 1.0, 0.0, 290.0, 0.0, 0.0, -1.0, -5.0, -1.0, 0.0, 0.0, 0.0];
+    assert!(m.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9), "{m:?}");
 }

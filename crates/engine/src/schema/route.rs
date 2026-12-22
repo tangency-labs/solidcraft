@@ -2,8 +2,8 @@
 //! `pipe_route.move_point`, `pipe_route.delete`, `pipe_route.get`, `pipe_route.list` and `pipe_route.fittings`.
 //!
 //! The handlers read their parameters from the raw JSON, so each key here reads as its handler
-//! reads it. A route spec's nested points, segments, fittings and valves are the planner's own
-//! types (`crate::cmd::route_plan`), whose serde forms are the saved forms. Whether the route can
+//! reads it. The segments, fittings and valves here are the calls' forms of the planner's own types
+//! (`solidcraft_feature_pipe_route`), whose serde forms are the saved forms. Whether the route can
 //! be planned (a straight tee run, a reducer whose span is its length, a size in the table) stays
 //! the handler's to check.
 
@@ -14,8 +14,90 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::joints::OccurrenceDof;
-use super::types::Point3;
-use crate::cmd::route_plan::{Elbow, Fitting, Kind, Schedule, Segment, Valve};
+use super::types::{Direction3, Point3};
+use solidcraft_feature_pipe_route::{Elbow, Kind, Schedule};
+
+/// A straight segment of a route's centreline.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(deny_unknown_fields)]
+pub struct SegmentParam {
+    /// Its start.
+    pub a: Point3,
+    /// Its end.
+    pub b: Point3,
+    /// Its pipe size (NPS). Default: the route's.
+    #[serde(default)]
+    pub nps: Option<f64>,
+}
+
+/// A fitting the route names, by the route points it sits on.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FittingParam {
+    /// A concentric reducer along the segment between its two ends.
+    Reducer {
+        /// Its large end.
+        large: Point3,
+        /// Its small end.
+        small: Point3,
+        /// Its large size (NPS). Default: the pipe's there.
+        #[serde(default)]
+        nps: Option<f64>,
+        /// Its small size (NPS). Default: the pipe's there.
+        #[serde(default)]
+        nps_small: Option<f64>,
+        /// The fitting outlet its large end is fitted onto when it runs past that outlet; the
+        /// overlap is recorded, not refused.
+        #[serde(default)]
+        joint: Option<Point3>,
+    },
+    /// A valve from the route's `valves` along the segment between its two ports.
+    Valve {
+        /// Its key in `valves`.
+        lib: String,
+        /// Its first port.
+        a: Point3,
+        /// Its second port.
+        b: Point3,
+        /// The way its spindle points.
+        up: Direction3,
+        /// Let its body run past the next pipe's end; the overlap is recorded, not refused.
+        #[serde(default)]
+        overlap: bool,
+    },
+    /// Closes an end.
+    Cap {
+        /// The end.
+        at: Point3,
+    },
+    /// A butt weld between two straight pipes: the pipe is cut there.
+    Weld {
+        /// The cut.
+        at: Point3,
+    },
+    /// An end left open.
+    Open {
+        /// The end.
+        at: Point3,
+    },
+}
+
+/// A valve in the route's valve library. Fields beyond these are kept as given and not read.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct ValveParam {
+    /// The path of its STEP file. The design keeps the path, not the file: every edit and move of
+    /// the route reads it again, and is refused while the file is missing.
+    pub step: String,
+    /// Its first port, in its part frame.
+    pub port_a: Point3,
+    /// Its second port, in its part frame.
+    pub port_b: Point3,
+    /// The way its spindle points, in its part frame.
+    pub up: Direction3,
+    /// A rigid row-major 3 × 4 matrix from the STEP file's own frame to the part frame.
+    #[serde(default)]
+    pub pre: Option<[f64; 12]>,
+}
 
 /// Build a pipe route: a butt-welded line from centreline points and a pipe spec.
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -35,19 +117,19 @@ pub struct CreateRouteParams {
     pub elbow: Elbow,
     /// The centreline as a polyline, each point to the next a segment at the route's `nps`.
     #[serde(default)]
-    pub points: Vec<[f64; 3]>,
+    pub points: Vec<Point3>,
     /// Straight segments, each with its own size. A branch meets a run at a tee.
     #[serde(default)]
-    pub segments: Vec<Segment>,
+    pub segments: Vec<SegmentParam>,
     /// The reducers, valves, caps, welds and open ends the route names.
     #[serde(default)]
-    pub fittings: Vec<Fitting>,
+    pub fittings: Vec<FittingParam>,
     /// The valve library: each valve's STEP file, its ports and spindle in its own frame.
     #[serde(default)]
-    pub valves: BTreeMap<String, Valve>,
+    pub valves: BTreeMap<String, ValveParam>,
     /// The end a point move holds still. Default: the first point.
     #[serde(default)]
-    pub start: Option<[f64; 3]>,
+    pub start: Option<Point3>,
     /// The display colours of pipe, fittings and valves, each `#rrggbb`.
     #[serde(default)]
     pub colours: Option<BTreeMap<String, String>>,
@@ -77,19 +159,19 @@ pub struct EditRouteParams {
     pub elbow: Option<Elbow>,
     /// The centreline as a polyline.
     #[serde(default)]
-    pub points: Option<Vec<[f64; 3]>>,
+    pub points: Option<Vec<Point3>>,
     /// Straight segments, each with its own size.
     #[serde(default)]
-    pub segments: Option<Vec<Segment>>,
+    pub segments: Option<Vec<SegmentParam>>,
     /// The reducers, valves, caps, welds and open ends the route names.
     #[serde(default)]
-    pub fittings: Option<Vec<Fitting>>,
+    pub fittings: Option<Vec<FittingParam>>,
     /// The valve library.
     #[serde(default)]
-    pub valves: Option<BTreeMap<String, Valve>>,
+    pub valves: Option<BTreeMap<String, ValveParam>>,
     /// The end a point move holds still.
     #[serde(default)]
-    pub start: Option<[f64; 3]>,
+    pub start: Option<Point3>,
     /// The display colours of pipe, fittings and valves.
     #[serde(default)]
     pub colours: Option<BTreeMap<String, String>>,
@@ -321,9 +403,6 @@ pub struct PipeWalls {
     /// Schedule 80 wall, in mm.
     #[serde(rename = "80")]
     pub s80: f64,
-    /// ASTM B280 ACR copper tube wall, in mm. Null: not a copper size.
-    #[serde(rename = "ACR")]
-    pub acr: Option<f64>,
     /// EN 10253-4 stainless tube wall, in mm. Null: not an EN size.
     #[serde(rename = "EN")]
     pub en: Option<f64>,
@@ -350,6 +429,21 @@ pub struct PipeSize {
     pub tee: Option<f64>,
     /// Cap length, in mm.
     pub cap: Option<f64>,
+}
+
+/// An EN 1057 copper tube size with its EN 1254 fittings.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct CopperTube {
+    /// The size a route names it by (NPS): 0.75 for the 22 mm tube, 1 for the 28 mm.
+    pub nps: f64,
+    /// Its outside diameter, in mm.
+    pub od: f64,
+    /// Its wall, in mm.
+    pub wall: f64,
+    /// Its 90° bend, centre to end, in mm.
+    pub elbow: f64,
+    /// Its equal tee, centre to end, in mm. Null: none in this size.
+    pub tee: Option<f64>,
 }
 
 /// A reducing tee's outlet.
@@ -383,6 +477,10 @@ pub struct RouteFittingsResult {
     pub reducing_tees: Vec<ReducingTee>,
     /// The concentric reducers.
     pub reducers: Vec<ReducerSize>,
+    /// The copper tube sizes, schedule `EN1057`.
+    pub copper_tubes: Vec<CopperTube>,
+    /// The copper reducing tees.
+    pub copper_reducing_tees: Vec<ReducingTee>,
     /// The schedules' names.
     pub schedules: Vec<String>,
     /// The elbows' names.
