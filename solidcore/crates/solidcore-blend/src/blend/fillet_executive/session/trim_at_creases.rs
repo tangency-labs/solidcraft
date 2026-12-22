@@ -2141,6 +2141,50 @@ fn narrow_end_cap_section(
     Ok(found)
 }
 
+/// Whether the blend's `faces` of `sheet`, cut at `cap`, end there at one section edge that takes
+/// a flat face, tried on a copy of `sheet`. An end that does not, or a check that fails, keeps the
+/// end face's own plane; only a cancel is an error.
+#[allow(clippy::too_many_arguments)]
+fn cap_section_closes(
+    k: &mut Kernel,
+    sheet: &Brep,
+    faces: &[(FilletGeomId, Option<FaceId>)],
+    cap: &SectionEnd,
+    several: bool,
+    edge_mid: Point3,
+    tol: f64,
+    fit_tol: f64,
+    on_tol: f64,
+) -> Result<bool> {
+    let mut attempt = || -> Result<bool> {
+        let mut trial = sheet.clone_for_trial_keeping_definitions()?;
+        let mut faces: Vec<Option<FaceId>> = faces.iter().map(|&(_, f)| f).collect();
+        cut_fillet_at_open_end(
+            k,
+            &mut trial,
+            &mut faces,
+            &Surface::from(Plane::from_normal(cap.at, cap.normal)),
+            false,
+            several,
+            cap.at,
+            edge_mid,
+            tol,
+            fit_tol,
+            &mut None,
+        )?;
+        let faces: Vec<FaceId> = faces.into_iter().flatten().collect();
+        let Some(section) = section_edge(k, &trial, cap, &faces, on_tol)? else {
+            return Ok(false);
+        };
+        section_end_face(k, &mut trial, cap, section, on_tol)?;
+        Ok(true)
+    };
+    match attempt() {
+        Err(e) if !e.is_cancelled() => Ok(false),
+        tried => tried,
+    }
+}
+
 impl SessionObjects<'_> {
     /// Whether the intermediate sheet has an open G1 setback hole.
     fn has_open_setback(&self, executive: &FilletExecutive<FilletObject>) -> bool {
@@ -2247,7 +2291,11 @@ impl SessionObjects<'_> {
                         .iter()
                         .filter_map(|&(_, f)| f)
                         .collect();
-                    let narrow_cap = narrow_end_cap_section(
+                    let several = executive.took_concave_overflow_trim && !executive.roll_over_pass;
+                    let fit_tol = smos_min(solver_tol, self.target.tolerance()) * SECTION_FIT;
+                    let on_tol = 10.0 * approx.iter().fold(0.0, |tol, &a| smos_max(tol, a));
+                    // an end this cannot tell, or cannot cap, is cut by its end face as before
+                    let narrow_cap = match narrow_end_cap_section(
                         k,
                         &mut *self.target,
                         fil_edge,
@@ -2258,7 +2306,25 @@ impl SessionObjects<'_> {
                         solver_tol,
                         ang_tol,
                         tangency_tol,
-                    )?;
+                    ) {
+                        Err(e) if e.is_cancelled() => return Err(e),
+                        Ok(Some(cap))
+                            if cap_section_closes(
+                                k,
+                                &sheet,
+                                faces_of.get(&end.solver).map_or(&[][..], Vec::as_slice),
+                                &cap,
+                                several,
+                                edge_mid,
+                                solver_tol,
+                                fit_tol,
+                                on_tol,
+                            )? =>
+                        {
+                            Some(cap)
+                        }
+                        _ => None,
+                    };
                     if let Some(cap) = narrow_cap {
                         section_ends.push((cap, false));
                         section_solvers.push(end.solver);
