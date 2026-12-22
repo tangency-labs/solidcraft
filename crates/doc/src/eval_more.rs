@@ -6,6 +6,7 @@ use crate::EmbossFace;
 use crate::apply_point;
 use crate::sheet;
 use cad_geom::det::DetMath;
+use cad_geom::extrude::WallSection;
 use cad_geom::plane_geom::FaceOntoPlane;
 use cad_values::{Loop2, Seg2};
 use solidcraft_feature_sheet_metal::Rigid3;
@@ -503,7 +504,7 @@ struct RibDraft {
 }
 
 impl RibDraft {
-    fn wall(self, body: Body, profile: &crate::lineage::ProfileRoles<'_>, origin: Vec3, outward: Vec3) -> Result<Traced> {
+    fn wall(self, body: Body, profile: &crate::lineage::ProfileRoles<'_>, plane: &Plane, section: WallSection) -> Result<Traced> {
         if self.angle == 0.0 {
             return Ok(profile.tool(body, None));
         }
@@ -526,8 +527,8 @@ impl RibDraft {
         if faces.len() < 2 || !wanted.iter().all(|role| found.contains(role)) {
             return Err(unknown());
         }
-        let pull = self.pull.unwrap_or(outward);
-        let neutral = Plane::from_normal(origin, pull).ok_or_else(|| DocError::Invalid("the rib draft needs a pull direction".into()))?;
+        let (neutral, pull) =
+            section.draft_plane(plane, self.pull).ok_or_else(|| DocError::Invalid("the rib draft needs a pull direction".into()))?;
         let drafted = kernel::draft_faces(&body, &faces, &neutral, pull, self.angle)?;
         Ok(Traced::made(body, Some(roles)).then(drafted))
     }
@@ -618,9 +619,8 @@ fn rib_tool(
     }
     let finish = |body: Body, region: &Region2| {
         let profile = crate::lineage::ProfileRoles::swept(Some(ss), Some(region));
-        let (start, end) = drawn.ok_or_else(|| DocError::Invalid("empty rib curve".into()))?;
-        let outward = ss.plane.dir_to_world(if symmetric && flip { n } else { -n });
-        draft.wall(body, &profile, ss.plane.to_world(start.lerp(end, 0.5)), outward)
+        let ends = drawn.ok_or_else(|| DocError::Invalid("empty rib curve".into()))?;
+        draft.wall(body, &profile, &ss.plane, WallSection::Path { ends, direction: n, reverse: !(symmetric && flip) })
     };
     // From each point of the curves, across the plane until the body begins (or `depth`);
     // walls that reach the body go a little into it so they merge with it, never more than
@@ -1060,8 +1060,7 @@ fn rib_tool_normal(
         if sign > 0.0 { (0.0, h, probes) } else { (-h, 0.0, probes) }
     };
     let finish = |body, profile: &crate::lineage::ProfileRoles<'_>| {
-        let outward = if a == 0.0 { -normal } else { normal };
-        let traced = draft.wall(body, profile, ss.plane.origin, outward)?;
+        let traced = draft.wall(body, profile, &ss.plane, WallSection::Profile { reverse: a == 0.0 })?;
         Ok(if depth.is_none() { trim_rib_to_next_face(st, traced, &probes) } else { traced })
     };
     let half = t / 2.0;

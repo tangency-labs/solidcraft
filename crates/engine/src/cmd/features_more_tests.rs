@@ -623,6 +623,15 @@ fn rib_draft_keeps_the_sketch_thickness_and_follows_the_pull() {
             params["pull"] = pull;
         }
         run(&mut s, command, params.clone());
+        let mut saved = s.model.saved(&s.doc).unwrap();
+        assert!(saved.supports_rib_draft(&s.doc));
+        let bytes = solidcraft_io::write_design_container_with_cache(&s.doc, solidcraft_io::DesignCompression::Fast, None, Some(&saved)).unwrap();
+        let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).unwrap();
+        let manifest: Value = serde_json::from_reader(archive.by_name("cache/model.json").unwrap()).unwrap();
+        assert_eq!(manifest["format"], "solidcraft-model-cache/10+rib-draft");
+        saved.records.as_object_mut().unwrap().remove("rib_draft_records");
+        assert!(!saved.supports_rib_draft(&s.doc));
+        assert!(solidcraft_doc::Model::adopt_from_another_build(&s.doc, &saved).is_err());
         let bodies = &s.model.state().bodies;
         assert_eq!(bodies.len(), 1);
         let body = &bodies[0].body;
