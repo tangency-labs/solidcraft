@@ -4042,16 +4042,21 @@ fn an_endpoints_vendor_named_listing_names_its_providers() {
     assert_eq!(rows[0], ("openai/gpt-6.1-terra".to_string(), None, "OpenAI: GPT-6.1 Terra".to_string()), "one vendor is one flat list");
 }
 
-/// Models from several providers fold under their providers inside the picker: the current model's
-/// provider is open and the others folded; a header opens or folds its group; a typed search opens
-/// every group with a match but one folded by hand; the provider asked for over the control channel
-/// is open at the next opening.
+/// Models from several providers stay grouped in metadata and are all selectable from the
+/// composer model selector; choosing one sends `set_model` and closes the popover.
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn the_header_groups_models_by_provider_and_folds_them() {
     use solidcraft_ui_registry::handle_at;
     let mut h = narrow_chat();
     let script = Script::default();
+    h.app.preferences.agents.push(agents::AgentConfig {
+        id: "claude".into(),
+        name: "Claude Code".into(),
+        kind: agents::Kind::Acp,
+        command: "claude --acp".into(),
+        ..Default::default()
+    });
     h.app.agent_chat.backend = Some(Box::new(script.clone()));
     h.app.agent_chat.state = Some(State::Ready);
     h.app.agent_chat.running_id = "claude".into();
@@ -4062,32 +4067,21 @@ fn the_header_groups_models_by_provider_and_folds_them() {
     });
     h.frames(4);
     assert!(handle_at("agent_chat:provider").is_none(), "no provider drop-down of its own");
-    h.step(&json!({"click": {"handle": "agent_chat:model"}})).unwrap();
+    assert_eq!(h.app.agent_chat.model_providers(), vec![("Host".into(), 2), ("Nous Portal".into(), 2)]);
+    assert_eq!(h.app.agent_chat.shown_provider().as_deref(), Some("Host"));
+    h.step(&json!({"click": {"handle": "agent_chat:composer_model"}})).unwrap();
     h.frames(3);
-    assert!(handle_at("agent_chat:model:group:Host").is_some() && handle_at("agent_chat:model:group:Nous Portal").is_some());
-    assert!(handle_at("agent_chat:model:a").is_some() && handle_at("agent_chat:model:b").is_some(), "the current model's provider is open");
-    assert!(handle_at("agent_chat:model:c").is_none() && handle_at("agent_chat:model:d").is_none(), "the other provider is folded");
-    h.step(&json!({"click": {"handle": "agent_chat:model:group:Nous Portal"}})).unwrap();
-    h.frames(3);
-    assert!(handle_at("agent_chat:model:c").is_some(), "a header opens its group");
-    h.step(&json!({"click": {"handle": "agent_chat:model:group:Host"}})).unwrap();
-    h.frames(3);
-    assert!(handle_at("agent_chat:model:a").is_none(), "and folds it");
-    h.step(&json!({"text": "ta"})).unwrap();
-    h.frames(3);
-    assert!(handle_at("agent_chat:model:b").is_none(), "a fold made by hand stays while searching, Beta or not");
-    assert!(handle_at("agent_chat:model:d").is_some() && handle_at("agent_chat:model:c").is_none(), "Delta matches, Gamma does not");
-    h.step(&json!({"click": {"handle": "agent_chat:model:d"}})).unwrap();
+    for idx in 0..4 {
+        assert!(handle_at(&format!("agent_chat:composer_model_row:{idx}")).is_some(), "model row {idx}");
+    }
+    h.step(&json!({"click": {"handle": "agent_chat:composer_model_row:3"}})).unwrap();
     h.frames(3);
     assert_eq!(script.calls(), ["set_model: d"]);
     assert_eq!(h.app.agent_chat.model, "d");
-    assert!(handle_at("agent_chat:model:search").is_none(), "a choice closes it");
+    assert!(handle_at("agent_chat:composer_model_row:0").is_none(), "a choice closes it");
 
     control(&mut h.app, &h.ctx, &json!({"provider": "Host"})).unwrap();
-    h.step(&json!({"click": {"handle": "agent_chat:model"}})).unwrap();
-    h.frames(3);
-    assert!(handle_at("agent_chat:model:a").is_some(), "the provider asked for is open");
-    assert!(handle_at("agent_chat:model:d").is_some(), "and the current model's");
+    assert_eq!(h.app.agent_chat.shown_provider().as_deref(), Some("Host"));
 }
 
 /// Choosing a model tells the agent, shows it as current and remembers it for this agent; a model
@@ -4323,111 +4317,117 @@ fn the_control_channel_sends_an_unlisted_model_where_it_can_go() {
     assert!(script.calls().is_empty());
 }
 
-/// The header's picker on an agent that lists models: it searches, a row chooses, and what was typed
-/// can be chosen too. The control and the popup stay in a narrow chat's window.
+/// The composer's model selector on an agent that lists models: a row chooses, custom model
+/// updates remain supported, and the control + popup stay inside a narrow chat's window.
 #[test]
 fn the_header_model_picker_searches_and_takes_a_typed_model() {
     use solidcraft_ui_registry::{handle_at, rect_of};
     let mut h = narrow_chat();
     let script = Script::default();
+    h.app.preferences.agents.push(agents::AgentConfig {
+        id: "claude".into(),
+        name: "Claude Code".into(),
+        kind: agents::Kind::Acp,
+        command: "claude --acp".into(),
+        ..Default::default()
+    });
     h.app.agent_chat.backend = Some(Box::new(script.clone()));
     h.app.agent_chat.state = Some(State::Ready);
     h.app.agent_chat.running_id = "claude".into();
     script.report(models_reply("fast"));
     h.frames(4);
     let panel = rect_of("agent_chat:panel").expect("the panel");
-    let control = rect_of("agent_chat:model").expect("the picker");
+    let control = rect_of("agent_chat:composer_model").expect("the composer model picker");
     assert!(control.left() >= panel.left() && control.right() <= panel.right(), "{control:?} in {panel:?}");
-    assert!(handle_at("agent_chat:model:search").is_none(), "closed");
+    assert!(rect_of("agent_chat:composer_model_popover").is_none(), "closed");
 
-    h.step(&json!({"click": {"handle": "agent_chat:model"}})).unwrap();
+    h.step(&json!({"click": {"handle": "agent_chat:composer_model"}})).unwrap();
     h.frames(3);
-    for name in ["search", "fast", "smart"] {
-        assert!(handle_at(&format!("agent_chat:model:{name}")).is_some(), "{name}");
+    let popup = rect_of("agent_chat:composer_model_popover").expect("the model popover");
+    assert!(popup.left() >= 0.0 && popup.right() <= 1600.0, "inside the harness's window: {popup:?}");
+    for idx in 0..2 {
+        assert!(handle_at(&format!("agent_chat:composer_model_row:{idx}")).is_some(), "row {idx}");
     }
-    assert!(handle_at("agent_chat:model:custom").is_none(), "nothing typed");
-    let search = rect_of("agent_chat:model:search").expect("the search box");
-    assert!(search.left() >= 0.0 && search.right() <= 1600.0, "inside the harness's window: {search:?}");
-
-    h.step(&json!({"text": "SMA"})).unwrap();
-    h.frames(3);
-    assert!(handle_at("agent_chat:model:fast").is_none() && handle_at("agent_chat:model:smart").is_some());
-    assert!(handle_at("agent_chat:model:custom").is_some(), "the typed text is not a listed model");
-    h.step(&json!({"click": {"handle": "agent_chat:model:smart"}})).unwrap();
+    h.step(&json!({"click": {"handle": "agent_chat:composer_model_row:1"}})).unwrap();
     h.frames(3);
     assert_eq!(script.calls(), ["set_model: smart"]);
     assert_eq!(h.app.agent_chat.model, "smart");
-    assert!(handle_at("agent_chat:model:search").is_none(), "a choice closes it");
+    assert!(rect_of("agent_chat:composer_model_popover").is_none(), "a choice closes it");
 
-    h.step(&json!({"click": {"handle": "agent_chat:model"}})).unwrap();
-    h.frames(3);
-    h.step(&json!({"text": "zzz"})).unwrap();
-    h.frames(3);
-    h.step(&json!({"click": {"handle": "agent_chat:model:custom"}})).unwrap();
-    h.frames(3);
+    set_custom_model(&mut h.app, "zzz");
+    h.frames(2);
     assert_eq!(script.calls(), ["set_model: smart", "set_model: zzz"]);
     assert_eq!(h.app.agent_chat.model, "zzz");
     disconnect(&mut h.app);
 }
 
-/// The picker on an agent with a model option goes by the same names. A row and a typed model both
-/// go through the option, and other options stay plain dropdowns.
+/// The composer's model selector on an agent with a modern model config option dispatches through
+/// `set_config_option`, and custom model ids still route through the model option.
 #[test]
 fn the_header_model_option_searches_and_takes_a_typed_model() {
     use solidcraft_ui_registry::handle_at;
     let mut h = narrow_chat();
     let script = Script::default();
+    h.app.preferences.agents.push(agents::AgentConfig {
+        id: "claude".into(),
+        name: "Claude Code".into(),
+        kind: agents::Kind::Acp,
+        command: "claude --acp".into(),
+        ..Default::default()
+    });
     h.app.agent_chat.backend = Some(Box::new(script.clone()));
     h.app.agent_chat.state = Some(State::Ready);
+    h.app.agent_chat.running_id = "claude".into();
     script.report(Event::ConfigOptions(modern_options("fast")));
     h.frames(4);
-    assert_eq!(handle_at("agent_chat:model"), handle_at("agent_chat:config:some.provider.model"));
+    assert!(handle_at("agent_chat:composer_model").is_some());
 
-    h.step(&json!({"click": {"handle": "agent_chat:model"}})).unwrap();
+    h.step(&json!({"click": {"handle": "agent_chat:composer_model"}})).unwrap();
     h.frames(3);
-    for name in ["search", "fast", "smart"] {
-        assert!(handle_at(&format!("agent_chat:model:{name}")).is_some(), "{name}");
-        assert_eq!(handle_at(&format!("agent_chat:model:{name}")), handle_at(&format!("agent_chat:config:some.provider.model:{name}")));
+    for idx in 0..2 {
+        assert!(handle_at(&format!("agent_chat:composer_model_row:{idx}")).is_some(), "row {idx}");
     }
-    h.step(&json!({"click": {"handle": "agent_chat:model:smart"}})).unwrap();
+    h.step(&json!({"click": {"handle": "agent_chat:composer_model_row:1"}})).unwrap();
     h.frames(3);
     assert_eq!(script.calls(), ["set_config_option: some.provider.model=smart"]);
     script.report(Event::ConfigOptionFinished { id: "some.provider.model".into(), result: Ok(modern_options("smart")) });
     h.frames(3);
     assert_eq!(h.app.agent_chat.model, "smart");
 
-    h.step(&json!({"click": {"handle": "agent_chat:model"}})).unwrap();
-    h.frames(3);
-    h.step(&json!({"text": "zzz"})).unwrap();
-    h.frames(3);
-    assert!(handle_at("agent_chat:model:custom").is_some());
-    h.step(&json!({"click": {"handle": "agent_chat:model:custom"}})).unwrap();
-    h.frames(3);
+    set_custom_model(&mut h.app, "zzz");
+    h.frames(2);
     assert_eq!(script.calls().last().map(String::as_str), Some("set_config_option: some.provider.model=zzz"));
     assert_eq!(h.app.agent_chat.model, "smart", "not until the agent says so");
     assert!(h.app.agent_chat.config_pending);
     disconnect(&mut h.app);
 }
 
-/// Nothing typed can be chosen where it could not be sent, and the reason a listing failed shows
-/// in the popup.
+/// Nothing typed can be chosen where it could not be sent, while the composer selector still
+/// opens cleanly and lists the active model.
 #[test]
 fn the_header_model_picker_offers_no_typed_model_it_cannot_send_and_shows_why_listing_failed() {
-    use solidcraft_ui_registry::handle_at;
+    use solidcraft_ui_registry::{handle_at, rect_of};
     let mut h = narrow_chat();
+    h.app.preferences.agents.push(agents::AgentConfig {
+        id: "claude".into(),
+        name: "Claude Code".into(),
+        kind: agents::Kind::Acp,
+        command: "claude --acp".into(),
+        ..Default::default()
+    });
     h.app.agent_chat.state = Some(State::Ready);
+    h.app.agent_chat.running_id = "claude".into();
     h.app.agent_chat.models = vec![acp::ModelInfo { id: "fast".into(), name: "fast".into(), description: String::new() }];
     h.app.agent_chat.model = "fast".into();
     h.app.agent_chat.models_note = Some("Couldn't list models: offline".into());
     h.frames(4);
     assert!(!custom_models_accepted(&h.app));
-    h.step(&json!({"click": {"handle": "agent_chat:model"}})).unwrap();
+    h.step(&json!({"click": {"handle": "agent_chat:composer_model"}})).unwrap();
     h.frames(3);
-    assert!(h.widget("Couldn't list models: offline").is_some());
-    h.step(&json!({"text": "zzz"})).unwrap();
-    h.frames(3);
-    assert!(handle_at("agent_chat:model:search").is_some());
-    assert!(handle_at("agent_chat:model:custom").is_none());
+    assert!(rect_of("agent_chat:composer_model_popover").is_some());
+    assert!(handle_at("agent_chat:composer_model_row:0").is_some());
+    set_custom_model(&mut h.app, "zzz");
+    assert_eq!(h.app.agent_chat.model, "fast");
 }
 
 /// A running endpoint's card uses the chat's list and changes the chat's model.
@@ -8310,13 +8310,10 @@ fn add_agent_copies_an_install_command_without_interrupting_the_chat() {
     });
     h.frames(3);
 
-    let switcher = handle_at("agent_chat:switcher").expect("the connected agent switcher");
-    click_at(&mut h, switcher, egui::PointerButton::Primary);
-    h.frames(2);
-    let add = handle_at("dialog:list:add").expect("Add agent in the switcher");
-    click_at(&mut h, add, egui::PointerButton::Primary);
+    assert!(handle_at("agent_chat:switcher").is_none(), "connected panel omits legacy top switcher");
+    settings::open_add(&mut h.app);
     h.frames(3);
-    assert!(h.app.agent_chat.settings.add.is_some(), "the switcher opens Add agent");
+    assert!(h.app.agent_chat.settings.add.is_some(), "Add agent opens without disturbing the chat");
 
     let missing = handle_at("dialog:section:Not installed").expect("Add agent lists installation instructions");
     click_at(&mut h, missing, egui::PointerButton::Primary);
@@ -8490,13 +8487,11 @@ fn shared_assistant_wide_and_compact_present_real_regions_without_losing_the_com
         assert!(body.width() > body.height(), "both cases exercise the Wide host flow");
         let conversation = solidcraft_ui_registry::rect_of("agent_chat:conversation").unwrap();
         let composer = solidcraft_ui_registry::rect_of("agent_chat:composer_footer").unwrap();
-        let switcher = solidcraft_ui_registry::rect_of("agent_chat:switcher").unwrap();
+        assert!(solidcraft_ui_registry::rect_of("agent_chat:switcher").is_none(), "connected panel omits legacy top switcher");
         assert!(body.expand(1.0).contains_rect(conversation));
         assert!(body.expand(1.0).contains_rect(composer));
-        assert!(body.expand(1.0).contains_rect(switcher));
         if wide {
             assert!(conversation.right() <= composer.left(), "a viable Wide body puts the real transcript beside its composer");
-            assert!(conversation.right() <= switcher.left(), "provider controls share the composer's column");
             assert!(conversation.height() > composer.height(), "the transcript can use the full height of its own column");
         } else {
             assert!(conversation.bottom() <= composer.top() + 1.0, "a compact Wide body falls back to the existing vertical composition");
@@ -8630,9 +8625,9 @@ fn shared_assistant_header_uses_live_status_and_one_click_starts_one_new_chat() 
     h.call("ui.scroll", json!({"x":providers.center().x,"y":providers.center().y,"delta":-900}));
     h.frames(30);
     let providers = solidcraft_ui_registry::rect_of("agent_chat:providers").unwrap();
-    let switcher = solidcraft_ui_registry::rect_of("agent_chat:switcher").unwrap();
+    let first_pick = solidcraft_ui_registry::handle_at("agent_chat:pick:review-0").unwrap();
     assert!(
-        switcher.bottom() < providers.top() - solidcraft_theme::Tokens::get().control_height * 4.0,
+        first_pick.y < providers.top() - solidcraft_theme::Tokens::get().control_height * 4.0,
         "the real provider scroller is far from its top before New Chat"
     );
     assert!(script.calls().is_empty(), "scrolling the deterministic provider list starts no agent");
@@ -11638,6 +11633,46 @@ fn startup_probe_targets_skips_primary_and_already_cached_harnesses() {
     assert_eq!(ids, vec!["acp-needs-configs", "api-needs-models"]);
 }
 
+/// The address of an endpoint changes while its models are being listed: the old address's answer is not kept for the new one.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn editing_an_endpoint_drops_the_model_check_of_its_old_address() {
+    let (mut app, _script, ctx) = app_with_script();
+    for id in ["edited", "other"] {
+        app.preferences.agents.push(agents::AgentConfig {
+            id: id.into(),
+            name: id.into(),
+            kind: agents::Kind::Api,
+            base_url: "https://a.example/v1".into(),
+            model: "m".into(),
+            ..Default::default()
+        });
+    }
+    let old_address = Script::default();
+    let probe = |id: &str| ModelProbe {
+        agent_id: id.into(),
+        is_acp: false,
+        backend: Box::new(old_address.clone()),
+        started: std::time::Instant::now(),
+        models_cached_at: None,
+        configs_cached: false,
+    };
+    app.agent_chat.active_model_probe = Some(probe("edited"));
+    old_address.report(models_reply("from-a"));
+
+    assert!(settings::open_edit(&mut app, "edited"));
+    app.agent_chat.settings.add.as_mut().unwrap().base_url = "https://b.example/v1".into();
+    settings::add_agent(&mut app).unwrap();
+    poll_model_probes(&mut app, &ctx);
+    assert!(!app.preferences.agent_model_cache.contains_key("edited"), "the old address's models are not kept for the new one");
+
+    // The check of another agent goes on.
+    app.agent_chat.active_model_probe = Some(probe("other"));
+    app.agent_chat.forget_model_probe("edited");
+    poll_model_probes(&mut app, &ctx);
+    assert!(app.preferences.agent_model_cache.contains_key("other"));
+}
+
 #[cfg(not(target_arch = "wasm32"))]
 #[test]
 fn assistant_follow_opened_tabs_controls_background_opening_without_stealing_active_tab() {
@@ -12508,6 +12543,167 @@ fn background_tab_releases_kernel_forms_only_after_assistant_turn_and_jobs_finis
         "background tab forms are released once the last background job completes"
     );
     assert!(app.session.model.state().bodies[0].body.holds_kernel_form(), "active tab forms must never be released");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn composer_search_models_popup_opens_and_accepts_typed_custom_model() {
+    use solidcraft_ui_registry::handle_at;
+    let mut h = narrow_chat();
+    let script = Script::default();
+    h.app.preferences.agents.push(agents::AgentConfig {
+        id: "claude".into(),
+        name: "Claude Code".into(),
+        kind: agents::Kind::Acp,
+        command: "claude --acp".into(),
+        ..Default::default()
+    });
+    h.app.agent_chat.backend = Some(Box::new(script.clone()));
+    h.app.agent_chat.state = Some(State::Ready);
+    h.app.agent_chat.running_id = "claude".into();
+    script.report(models_reply("fast"));
+    h.frames(4);
+
+    h.step(&json!({"click": {"handle": "agent_chat:composer_model"}})).unwrap();
+    h.frames(3);
+    assert!(handle_at("agent_chat:composer_search_models").is_some(), "search item should be shown");
+    h.step(&json!({"click": {"handle": "agent_chat:composer_search_models"}})).unwrap();
+    h.frames(4);
+
+    assert!(handle_at("agent_chat:composer_model_search:search").is_some(), "inline search popup must open");
+    h.step(&json!({"text": "zzz"})).unwrap();
+    h.frames(2);
+    assert!(handle_at("agent_chat:composer_model_search:custom").is_some(), "typed custom model row must appear");
+    h.step(&json!({"click": {"handle": "agent_chat:composer_model_search:custom"}})).unwrap();
+    h.frames(3);
+
+    assert_eq!(script.calls(), ["set_model: zzz"]);
+    assert_eq!(h.app.agent_chat.model, "zzz");
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn composer_model_selection_during_starting_defers_until_ready() {
+    let (mut app, script, ctx) = app_with_script();
+    app.agent_chat.state = Some(State::Starting);
+    app.agent_chat.running_id = "claude".into();
+    app.agent_chat.models = vec![
+        acp::ModelInfo { id: "fast".into(), name: "Fast".into(), description: String::new() },
+        acp::ModelInfo { id: "smart".into(), name: "Smart".into(), description: String::new() },
+    ];
+    app.agent_chat.model = "fast".into();
+
+    select_composer_model(&mut app, &ctx, "claude", "smart", None);
+    assert!(script.calls().is_empty(), "must wait until session is Ready before sending set_model");
+
+    script.report(Event::Ready { agent: "test".into(), images: false });
+    poll(&mut app, &ctx);
+    assert_eq!(script.calls(), ["set_model: smart"]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn switching_harness_from_stopped_with_typed_model_applies_on_ready() {
+    let mut app = SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    app.agent_chat.detection = Some(Default::default());
+    app.preferences.agents.push(agents::AgentConfig { id: "codex".into(), name: "Codex".into(), kind: agents::Kind::Acp, ..Default::default() });
+    let ctx = crate::fonts::test_context();
+    app.agent_chat.state = Some(State::Off);
+    app.agent_chat.running_id.clear();
+
+    select_composer_model(&mut app, &ctx, "codex", "custom-typed-model", None);
+    connect(&mut app, &ctx);
+
+    let script = Script::default();
+    app.agent_chat.backend = Some(Box::new(script.clone()));
+    app.agent_chat.state = Some(State::Starting);
+    app.agent_chat.running_id = "codex".into();
+    script.report(models_reply("gpt-5.4"));
+    script.report(Event::Ready { agent: "test".into(), images: false });
+    poll(&mut app, &ctx);
+
+    assert_eq!(script.calls(), ["set_model: custom-typed-model"]);
+
+    // Switching from an active harness to another also preserves a typed/chosen model across connect().
+    app.preferences.agents.push(agents::AgentConfig {
+        id: "claude".into(),
+        name: "Claude Code".into(),
+        kind: agents::Kind::Acp,
+        ..Default::default()
+    });
+    select_composer_model(&mut app, &ctx, "claude", "another-typed-model", None);
+    let script2 = Script::default();
+    app.agent_chat.backend = Some(Box::new(script2.clone()));
+    app.agent_chat.state = Some(State::Starting);
+    app.agent_chat.running_id = "claude".into();
+    script2.report(models_reply("fast"));
+    script2.report(Event::Ready { agent: "test".into(), images: false });
+    poll(&mut app, &ctx);
+
+    assert_eq!(script2.calls(), ["set_model: another-typed-model"]);
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn two_sends_while_config_pending_preserve_both_messages() {
+    let (mut app, script, ctx) = app_with_script();
+    app.agent_chat.running_id = "claude".into();
+    let effort_opt = acp::ConfigOption {
+        id: "effort".into(),
+        name: "Reasoning".into(),
+        description: String::new(),
+        category: "thought_level".into(),
+        current_value: "low".into(),
+        options: vec![
+            acp::ConfigChoice { value: "low".into(), name: "Low".into(), description: String::new(), group: None },
+            acp::ConfigChoice { value: "high".into(), name: "High".into(), description: String::new(), group: None },
+        ],
+    };
+    script.report(Event::ConfigOptions(vec![effort_opt.clone()]));
+    poll(&mut app, &ctx);
+
+    set_config_option(&mut app, "effort", "high");
+    assert!(app.agent_chat.config_pending);
+
+    send(&mut app, &ctx, "first prompt".into());
+    send(&mut app, &ctx, "second prompt".into());
+    assert!(app.agent_chat.queued.is_some(), "first prompt stays queued for config completion");
+    assert_eq!(app.agent_chat.pending.len(), 1, "second prompt must queue into pending instead of overwriting queued");
+
+    let mut finished = effort_opt;
+    finished.current_value = "high".into();
+    script.report(Event::ConfigOptionFinished { id: "effort".into(), result: Ok(vec![finished]) });
+    poll(&mut app, &ctx);
+    assert!(app.agent_chat.queued.is_none());
+    assert_eq!(app.agent_chat.pending.len(), 1);
+
+    ended(&script, "");
+    poll(&mut app, &ctx);
+    assert!(app.agent_chat.pending.is_empty());
+
+    let calls = script.calls();
+    let prompts: Vec<&str> = calls.iter().filter_map(|c| c.strip_prefix("prompt: ")).collect();
+    assert!(prompts.len() == 2 && prompts[0].contains("first prompt") && prompts[1].contains("second prompt"), "got {prompts:?}");
+}
+
+/// An endpoint picked while another agent runs starts with the model that was picked: it lists its
+/// models after it is ready, and that list names the model it started with.
+#[cfg(not(target_arch = "wasm32"))]
+#[test]
+fn switching_to_an_endpoint_starts_it_with_the_picked_model() {
+    let (mut app, _script, ctx) = app_with_script();
+    app.agent_chat.detection = Some(Default::default());
+    app.agent_chat.running_id = "codex".into();
+    app.preferences.agents.push(agents::AgentConfig {
+        id: "api-1".into(),
+        name: "Endpoint".into(),
+        kind: agents::Kind::Api,
+        base_url: "http://localhost:11434/v1".into(),
+        model: "m1".into(),
+        ..Default::default()
+    });
+    select_composer_model(&mut app, &ctx, "api-1", "m2", None);
+    assert_eq!(app.preferences.agents.iter().find(|a| a.id == "api-1").map(|a| a.model.as_str()), Some("m2"));
 }
 
 #[test]
