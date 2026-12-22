@@ -1320,14 +1320,17 @@ pub(crate) fn grouped(s: &solidcraft_engine::Session, picks: &[Sel]) -> Result<V
                 let sketch = crate::dialogs::picks_sketch_in(s, std::slice::from_ref(x), None).ok_or("a picked curve is no longer in a sketch")?;
                 let ss = st.sketch(sketch).ok_or("a picked curve's sketch has not been solved")?;
                 let ends = if let Some(ci) = ss.sketch.curve_index(id) {
-                    let segs = ss.sketch.segs(ci);
+                    let segs = ss.sketch.exact_pieces(ci);
                     match (segs.first(), segs.last()) {
                         (Some(a), Some(b)) => [ss.plane.to_world(a.start()), ss.plane.to_world(b.end())],
                         _ => return Err(format!("curve `{id}` has no geometry")),
                     }
                 } else {
                     let w = ss.sketch.wire_index(id).and_then(|wi| ss.sketch.wires.get(wi)).ok_or("a picked curve is no longer in a sketch")?;
-                    match (w.pts.first(), w.pts.last()) {
+                    // A drawn line, arc or spline passes through its first and last defining
+                    // points. Included wires store their ends in the placed polyline.
+                    let ends = if w.fit.is_empty() { &w.pts } else { &w.fit };
+                    match (ends.first(), ends.last()) {
                         (Some(a), Some(b)) => [*a, *b],
                         _ => return Err(format!("curve `{id}` has no geometry")),
                     }

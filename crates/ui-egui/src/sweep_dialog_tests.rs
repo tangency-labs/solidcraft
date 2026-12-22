@@ -21,6 +21,67 @@ fn setup(h: &mut Harness) -> u64 {
 }
 
 #[test]
+fn a_browser_sketch_fills_a_sweep_or_pipe_path_with_its_curves() {
+    for command in ["solid.sweep", "surface.sweep", "solid.pipe"] {
+        let mut h = Harness::new();
+        let profile = setup(&mut h);
+        let path = h.app.run("sketch.create3d", json!({"name":"Route"})).unwrap()["sketch"].as_u64().unwrap();
+        let lines = h.app.run("sketch.line3d", json!({"points":[[0,0,0],[0,0,15],[0,0,40]]})).unwrap();
+        h.app.run("sketch.point3d", json!({"point":[10,20,30]})).unwrap();
+        h.app.run("sketch.line", json!({"points":[[10,0],[20,0]],"construction":true})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.session.selection.clear();
+        h.app.start(command);
+        h.frames(2);
+        if command != "solid.pipe" {
+            let d = h.app.dialog.as_mut().unwrap();
+            d.active = 0;
+            assert!(d.pick_sketch(&h.app.session, profile));
+            d.active = 1;
+            assert!(!d.pick_sketch(&h.app.session, profile), "the profile cannot also be the path");
+        }
+        h.step(&json!({"click":{"browser":"Route"}})).unwrap();
+        let d = h.app.dialog.as_ref().unwrap();
+        let commands = crate::dialogs::apply_commands(&h.app, d).unwrap();
+        assert_eq!(commands[0].1["path_sketch"], path, "{command}");
+        assert_eq!(commands[0].1["path"], lines["curves"], "{command}");
+        if command != "solid.pipe" {
+            let d = h.app.dialog.as_mut().unwrap();
+            d.active = 2;
+            assert!(!d.pick_sketch(&h.app.session, path), "Direction still takes just one line");
+            d.active = 3;
+            let rail = h.app.session.doc.find_feature("P").unwrap().id;
+            assert!(d.pick_sketch(&h.app.session, rail));
+            assert_eq!(d.inputs[3].items, [Sel::SketchCurve { id: "up".into(), sketch: Some(rail) }]);
+        }
+    }
+}
+
+#[test]
+fn replacing_a_path_with_a_planar_sketch_sends_all_drawn_segments_in_one_command() {
+    let mut h = Harness::new();
+    let profile = setup(&mut h);
+    let route = h.app.run("sketch.create", json!({"plane":"XZ"})).unwrap()["sketch"].as_u64().unwrap();
+    // Draw the middle last. The evaluator orders the picks by connectivity.
+    for (id, a, b) in [("first", 0, -10), ("last", -30, -40), ("middle", -30, -10)] {
+        h.app.run("sketch.line", json!({"points":[[0,a],[0,b]],"ids":[id]})).unwrap();
+    }
+    h.app.run("sketch.line", json!({"points":[[0,0],[10,0]],"construction":true})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    let mut d = crate::dialogs::Dialog::for_command(&h.app, "solid.sweep").unwrap();
+    d.active = 0;
+    assert!(d.pick_sketch(&h.app.session, profile));
+    d.active = 1;
+    assert!(d.pick_sketch(&h.app.session, h.app.session.doc.find_feature("P").unwrap().id));
+    assert!(d.pick_sketch(&h.app.session, route));
+    let (command, params) = crate::dialogs::apply_commands(&h.app, &d).unwrap().remove(0);
+    assert_eq!(params["path_sketch"], route);
+    assert_eq!(params["path"], json!(["first", "last", "middle"]));
+    h.app.session.execute(&command, &params).unwrap();
+    assert_eq!(h.app.session.model.state().bodies.len(), 1);
+}
+
+#[test]
 fn a_new_sweep_takes_its_options_from_the_dialog() {
     let mut h = Harness::new();
     let sketch = setup(&mut h);
@@ -492,11 +553,53 @@ fn edge_chain_inputs_offer_tangent_chain() {
 }
 
 #[test]
+fn double_click_toggles_only_the_connected_3d_path() {
+    let mut h = Harness::new();
+    let profile = setup(&mut h);
+    let sketch = h.app.run("sketch.create3d", json!({})).unwrap()["sketch"].as_u64().unwrap();
+    let mut lines = Vec::new();
+    // Out of order, with a reversed segment. The other line coincides in XY only.
+    for points in [[[10, 0, 30], [10, 20, 30]], [[0, 0, 0], [0, 0, 20]], [[10, 0, 30], [0, 0, 20]], [[0, 0, 21], [10, 0, 31]]] {
+        let line = h.app.run("sketch.line3d", json!({"points":points})).unwrap();
+        lines.push(line["curves"][0].as_str().unwrap().to_string());
+    }
+    h.app.run("sketch.finish", json!({})).unwrap();
+    for (command, input) in [("solid.sweep", 1), ("surface.sweep", 1), ("solid.pipe", 0), ("solid.loft", 1), ("surface.loft", 0)] {
+        let mut d = crate::dialogs::Dialog::for_command(&h.app, command).unwrap();
+        if input == 1 {
+            d.inputs[0].items = vec![Sel::Profile { sketch: profile, index: 0 }];
+        }
+        d.active = input;
+        h.app.dialog = Some(d);
+        h.app.viewport.hover = Some(Hit::SketchCurve { sketch, id: lines[2].clone(), straight: true, point: Vec3::ZERO, ink_frame: None });
+        assert!(crate::sketch_modify_ui::double_click_entities(&mut h.app), "{command}");
+        let items = &h.app.dialog.as_ref().unwrap().inputs[input].items;
+        assert_eq!(items.len(), 3, "{command}");
+        for id in &lines[..3] {
+            assert!(items.contains(&crate::selection::curve_pick(id, sketch, None)));
+        }
+        assert!(crate::sketch_modify_ui::double_click_entities(&mut h.app));
+        assert!(h.app.dialog.take().unwrap().inputs[input].items.is_empty());
+    }
+}
+
+#[test]
 fn double_click_selects_connected_sweep_path_curves() {
     let mut h = Harness::new();
     let profile = setup(&mut h);
     h.app.run("sketch.create", json!({"plane":"XZ","name":"Chain"})).unwrap();
-    h.app.run("sketch.line", json!({"points":[[0,0],[0,-20],[10,-40]],"ids":["seg1","seg2"]})).unwrap();
+    // Neither the centerline nor the construction bridge to "far" belongs to this path.
+    h.app
+        .run(
+            "sketch.line",
+            json!({
+                "points":[[-10,0],[0,0],[0,-20],[10,-40],[20,-40],[30,-40]],
+                "ids":["axis","seg1","seg2","bridge","far"]
+            }),
+        )
+        .unwrap();
+    h.app.run("sketch.centerline", json!({"curves":["axis"],"value":true})).unwrap();
+    h.app.run("sketch.construction", json!({"curves":["bridge"],"value":true})).unwrap();
     h.app.run("sketch.line", json!({"points":[[60,0],[60,10]],"ids":["lone"]})).unwrap();
     h.app.run("sketch.finish", json!({})).unwrap();
     let sketch = h.app.session.doc.find_feature("Chain").unwrap().id;
