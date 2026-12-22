@@ -1,6 +1,6 @@
 # Plugin UI from the UI kit
 
-> **UI version 3, approved 2026-12-21:** the hand-written vocabulary below (`controls.rs` markers,
+> **UI version 3, approved 2026-12-21 provided it is safe and plugins made for versions 1 and 2 keep working:** the hand-written vocabulary below (`controls.rs` markers,
 > per-version schema copies, author types) is replaced by the kit itself. A kit function marked
 > `#[plugin]` is a plugin control; the attribute (`crates/ui-kit-macros`) reads its signature:
 > text and serde-typed parameters are args by name, a `&mut T` is the value (`on_change`), a
