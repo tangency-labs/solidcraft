@@ -88,6 +88,10 @@ pub const HOLD_END_SLACK: f64 = 0.02;
 /// it is carried on to.
 const CARRY_SPAN: f64 = 1e-3;
 
+/// How many points of the law lie on a stretch it is carried on over, between its two ends: with
+/// none a smooth law leaves the last sample at another slope than the line has there.
+const CARRY_POINTS: u32 = 7;
+
 /// The most doublings that bracket a radius, and the most steps that close it.
 const MAX_BRACKET: u32 = 64;
 const MAX_CLOSE: u32 = 200;
@@ -248,7 +252,8 @@ impl FilletLaw {
         let scale = chain_scale(k, b, edges)?;
         let (line, cut) = match on_surface(k, &on, &stations(hold, HOLD_SAMPLES), OFF_END * scale)?
         {
-            Ok(line) => line,
+            // read as closely over the surface as a line that ends with it
+            Ok((line, cut)) => (stations(&line, HOLD_SAMPLES), cut),
             Err(why) => return Ok(Err(why)),
         };
         let sample = |p: Vec3| -> Result<std::result::Result<HoldPoint, HoldRefusal>> {
@@ -695,27 +700,41 @@ fn ends(
     // the way the law runs at an end is read over a share of the chain, not between two samples
     // that may be as near as the cut fell to one of them
     let apart = |a: &HoldPoint, b: &HoldPoint| (a.position - b.position).abs() >= CARRY_SPAN;
+    // the positions between 0 and `width`
+    let carried = |width: f64| {
+        (1..=CARRY_POINTS).map(move |i| width * f64::from(i) / f64::from(CARRY_POINTS + 1))
+    };
     if first.position > 0.0 {
         if first.position > HOLD_END_SLACK && !cut[0] {
             return Err("the hold line stops short of the start of the chain");
         }
         let inner = out.iter().find(|p| apart(p, &first)).unwrap_or(&last);
-        let end = along(first, *inner, 0.0);
+        let inner = *inner;
+        let mut law = vec![along(first, inner, 0.0)];
         if first.position <= HOLD_END_SLACK {
-            out.remove(0);
+            out.retain(|p| p.position > first.position);
+        } else {
+            law.extend(carried(first.position).map(|t| along(first, inner, t)));
         }
-        out.insert(0, end);
+        law.append(&mut out);
+        out = law;
     }
     if last.position < 1.0 {
         if last.position < 1.0 - HOLD_END_SLACK && !cut[1] {
             return Err("the hold line stops short of the end of the chain");
         }
         let inner = out.iter().rev().find(|p| apart(p, &last)).unwrap_or(&first);
-        let end = along(*inner, last, 1.0);
+        let inner = *inner;
         if last.position >= 1.0 - HOLD_END_SLACK {
             out.pop();
+        } else {
+            let mut on: Vec<HoldPoint> = carried(1.0 - last.position)
+                .map(|t| along(inner, last, 1.0 - t))
+                .collect();
+            on.reverse();
+            out.append(&mut on);
         }
-        out.push(end);
+        out.push(along(inner, last, 1.0));
     }
     if out
         .iter()
@@ -794,7 +813,8 @@ mod tests {
         let back: Vec<(f64, f64)> = short.iter().rev().copied().collect();
         for (pts, cut) in [(&short[..], [true, true]), (&back[..], [true, true])] {
             let law = law_cut(pts, cut).unwrap();
-            assert_eq!(law.len(), 5);
+            assert_eq!(law.len(), 5 + 2 * CARRY_POINTS as usize);
+            assert!(law.windows(2).all(|w| w[0].0 < w[1].0), "{law:?}");
             for (position, radius) in law {
                 assert!((radius - 1.0 - position).abs() < 1e-12);
             }
