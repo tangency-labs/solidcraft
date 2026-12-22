@@ -29,8 +29,8 @@
 use super::{
     b_spline_part, contains, det, distance, ignore_soft, join_through_tangent_points, max2,
     BSplineCurve, ClassObject, Curve, CurveKind, Extent1d, Extent2d, Kernel, NoObject, OffsetBrep,
-    OffsetExecutive, OffsetGeometryCreation, Point3, Result, SolutionObject, SolverOperation,
-    Surface, SurfaceIntersection, Vec3, OP_MATE, PI,
+    OffsetExecutive, OffsetGeometryCreation, Point3, Result, SolidError, SolutionObject,
+    SolverOperation, Surface, SurfaceIntersection, Vec3, OP_MATE, PI,
 };
 use crate::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
 use crate::query::curve_surface_gap::curve_surface_gap_bound_within;
@@ -109,27 +109,42 @@ impl OffsetGeometryCreation {
     }
 }
 
-/// The curves of `ssi`, the intersection of the `supports`, each run straight through every one
-/// of the `contacts` that it meets, or cut there (see the module docs). A curve whose spans to
-/// a point are not proved is left as it is: it does not meet it.
+/// The value of a step of this module, `None` where it failed: the mate then goes on with the
+/// intersection as it was found. Cancellation and a defect (the kernel's fault,
+/// [`SolidError::is_defect`]) are passed on.
+pub(super) fn as_found_unless_defect<T>(r: Result<T>) -> Result<Option<T>> {
+    match r {
+        Err(e) if e.is_cancelled() || e.is_defect() => Err(e),
+        r => Ok(r.ok()),
+    }
+}
+
+/// The curves of `found`, the intersection of the `supports`, each run straight through every
+/// one of the `contacts` that it meets, or cut there (see the module docs). A curve whose spans
+/// to a point are not proved is left as it is: it does not meet it.
+///
+/// `None` where nothing is cut, or where more curves end at the contacts than in `found`: a cut
+/// at a turn gives two halves that each run on along another curve, so one whose halves are
+/// left over was no turn (the spans' directions at the point are only as good as the spans).
 ///
 /// # Errors
 ///
 /// Those of the evaluations, the drops, the trims and the joins.
 pub(super) fn run_through_contacts(
     k: &Kernel,
-    ssi: &mut SurfaceIntersection,
+    found: &SurfaceIntersection,
     supports: Supports<'_>,
     contacts: &[Point3],
     tol: f64,
     tangency_tol_radians: f64,
-) -> Result<()> {
+) -> Result<Option<SurfaceIntersection>> {
+    let mut ssi = found.clone();
     let sine = det::sin(tangency_tol_radians.abs().min(PI / 2.0));
     let mut cut = false;
     for &contact in contacts {
         for piece in 0..ssi.curves_3d.len() {
             k.check_cancelled(OP_MATE)?;
-            let Some((halves, moved)) = halves_to(k, ssi, piece, supports, contact, tol, sine)?
+            let Some((halves, moved)) = halves_to(k, &ssi, piece, supports, contact, tol, sine)?
             else {
                 continue;
             };
@@ -148,11 +163,30 @@ pub(super) fn run_through_contacts(
             }
         }
     }
-    if cut {
-        let [(s1, _), (s2, _)] = supports;
-        join_through_tangent_points(k, ssi, [s1, s2], tol, tangency_tol_radians)?;
+    if !cut {
+        return Ok(None);
     }
-    Ok(())
+    let [(s1, _), (s2, _)] = supports;
+    join_through_tangent_points(k, &mut ssi, [s1, s2], tol, tangency_tol_radians)?;
+    let left_over = ends_at(k, &ssi, contacts, tol)? > ends_at(k, found, contacts, tol)?;
+    Ok((!left_over).then_some(ssi))
+}
+
+/// How many ends of the curves of `ssi` are at one of the `contacts`, within `tol`.
+///
+/// # Errors
+///
+/// Those of the evaluations.
+fn ends_at(k: &Kernel, ssi: &SurfaceIntersection, contacts: &[Point3], tol: f64) -> Result<usize> {
+    let mut count = 0;
+    for curve in &ssi.curves_3d {
+        let ivl = curve.natural_interval();
+        for t in [ivl.min(), ivl.max()] {
+            let end = curve.evaluate_point(k, t)?;
+            count += usize::from(contacts.iter().any(|&q| distance(end, q) <= tol));
+        }
+    }
+    Ok(count)
 }
 
 /// `value` in place of `list`'s entry `at`, or after its last.
@@ -417,7 +451,8 @@ mod tests {
     /// intersection's lines `y = 0` and `x = 0` cross. A curve that comes in on the one and
     /// leaves on the other is cut there, a piece that ends there on a hook within the
     /// tolerance loses it, and each line becomes one curve. Curves that run straight through
-    /// the point stay as they are.
+    /// the point stay as they are, and so does one that turns there with no other to run on
+    /// along.
     #[test]
     fn a_curve_turning_onto_the_other_branch_is_cut_where_the_surfaces_touch() {
         let k = Kernel::default();
@@ -464,12 +499,15 @@ mod tests {
                 .collect()
         };
 
-        let mut turned = intersection(&[
+        let found = intersection(&[
             &[(-1.0, 0.0), (0.0, 0.0), (0.0, 1.0)],
             &[(1.0, 0.0), (0.0, 0.0)],
             &[(0.0, -1.0), (0.0, -2e-6), (1e-6, -1e-6), (0.0, 0.0)],
         ]);
-        run_through_contacts(&k, &mut turned, supports, &[Point3::ZERO], tol, tangency).unwrap();
+        let through = |ssi: &SurfaceIntersection| {
+            run_through_contacts(&k, ssi, supports, &[Point3::ZERO], tol, tangency).unwrap()
+        };
+        let turned = through(&found).unwrap();
         let mut lines = ends(&turned);
         assert_eq!(lines.len(), 2, "{lines:?}");
         lines.sort_by(|a, b| a[0].y.abs().total_cmp(&b[0].y.abs()));
@@ -503,14 +541,14 @@ mod tests {
             }
         }
 
-        let mut straight = intersection(&[
+        let straight = intersection(&[
             &[(-1.0, 0.0), (0.0, 0.0), (1.0, 0.0)],
             &[(0.0, -1.0), (0.0, 1.0)],
         ]);
-        let before = ends(&straight);
-        run_through_contacts(&k, &mut straight, supports, &[Point3::ZERO], tol, tangency).unwrap();
-        assert_eq!(ends(&straight), before);
-        assert_eq!(straight.deviations, [0.0, 0.0]);
+        assert!(through(&straight).is_none());
+        // a turn whose halves run on along no other curve is kept whole
+        let alone = intersection(&[&[(-1.0, 0.0), (0.0, 0.0), (0.0, 1.0)]]);
+        assert!(through(&alone).is_none());
     }
 
     /// Two directions out of a curve run on along one another where they are opposite, whatever

@@ -9667,19 +9667,18 @@ impl OffsetGeometryCreation {
         // their offsets, and their intersection's branches cross there: the marched curves,
         // which can turn from one branch onto the other, run through that point. Where a step of
         // that fails, the intersection stays as it is.
-        let contacts =
-            self.contacts_at_ends(k, brep, &*executive, [edgeuse, other_edgeuse], tol);
-        if let Some(contacts) = ignore_soft(contacts)?.filter(|c| !c.is_empty()) {
-            let mut through = ssi.clone();
-            let run = contact_branches::run_through_contacts(
+        let contacts = self.contacts_at_ends(k, brep, &*executive, [edgeuse, other_edgeuse], tol);
+        let contacts = contact_branches::as_found_unless_defect(contacts)?.unwrap_or_default();
+        if !contacts.is_empty() {
+            let through = contact_branches::run_through_contacts(
                 k,
-                &mut through,
+                &ssi,
                 [(&s1, &domain1), (other, &domain2)],
                 &contacts,
                 tol,
                 tangency,
             );
-            if ignore_soft(run)?.is_some() {
+            if let Some(Some(through)) = contact_branches::as_found_unless_defect(through)? {
                 ssi = through;
             }
         }
