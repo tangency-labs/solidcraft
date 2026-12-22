@@ -1,85 +1,133 @@
-# Surface tools: shared jobs and names
+# Surface tools: how they fit together
 
 Status: draft for discussion. Checked against main at `2ad2afeedf` on 2026-12-22.
 
-The rules for changing a surface tool are in `.agents/skills/solidcraft-surfaces/SKILL.md`. This page holds what they refer to: the work the tools share, the names their parameters use, and what isn't settled yet.
+The [Surfacing milestone](https://github.com/tangency-labs/solidcraft/milestone/16) and #772 say which surface tools to build, and in what order. This page is about how those tools fit together, so that each new one behaves like the rest. The rules themselves are in `.agents/skills/solidcraft-surfaces/SKILL.md`; this page gives the reasons, the shared code, the names and the defaults.
+
+Everything here is a recommendation with its reason. If you disagree, please argue with the reason. Released names and defaults stay as they are, no existing tool has to be rewritten, and open PRs aren't held up.
 
 ## Why
 
-The [Surfacing milestone](https://github.com/tangency-labs/solidcraft/milestone/16) and #772 say which surface tools to build, and in what order. This page is about how those tools fit together, so that each new one behaves like the rest.
+There are about thirty `surface.*` commands, from many contributors. Most work well alone, but they don't always behave like one toolset. Surface Match, for example, rebuilds one face and drops the sheet's other faces without a warning (#36287), and `tolerance` is a sewing gap in Stitch, a fitting error in Morph and a movement limit in Fair.
 
-There are about thirty `surface.*` commands, from many contributors. Several of the rules write down what reviews already ask for: a surface that builds today keeps building, saved designs are tested, and edits keep what the window doesn't show.
+## Why each rule
 
-The rest is about new tools fitting the ones we have. Two examples of what goes wrong between tools:
+| Rule | Reason |
+|---|---|
+| 1. What builds keeps building | A saved design that stops building costs its owner more than a better method gives. Reviews already ask for it (#35202, #35842). |
+| 2. Saved designs are tested | Tests on new designs can't show that an old one moved. |
+| 3. Nothing lost without a word | A missing hole is easy to overlook until the part is made. |
+| 4. Editing keeps what the window doesn't show | A window often has one box where a script gave several values (#35565). |
+| 5. Errors say what to do | "Status 1001" gives the user nothing to try next. |
+| 6. Bodies are used where they are shown | In a moved component, where a body is stored and where it is shown differ (#31349, #31489). |
+| 7. Name a copy | A bug fixed in one copy stays in the other. |
+| 8. Name the nearest tool | Whether Surface from Net and T-spline Surface overlap came up only when both already had PRs (#32924). |
+| 9. Use the shared code | A fix there reaches every tool that calls it. |
+| 10. State the accuracy | The next tool, and the person, can't see an error that nobody reports. |
+| 11. Makes a body, changes one, or edits a feature | Later features find faces by name, so the names must survive a change. |
+| 12. Use the names, defaults and forms | Someone who knows one tool can guess the next. |
+| 13. Test or refuse by name | These are the shapes where surface tools have failed before. |
 
-- Surface Match keeps the face it rebuilds and drops the sheet's other faces without a warning (#36287). It used to lose holes and notches the same way (#34058, fixed in #34649), and a cut at a kept corner still goes (#36211 is open).
-- `tolerance` is a sewing gap in Stitch, a fitting error in Morph and a movement limit in Fair. Each is reasonable alone, but a script can't carry a value from one to the next.
+## The shared code
 
-This isn't a rewrite, and it doesn't hold up open PRs. Existing tools change when someone works on them for another reason, or in small PRs of their own.
-
-## The shared jobs
-
-Most surface tools are choices around five jobs. Start from these.
-
-| Job | Where it is | Good to know |
+| Job | Call | Not when |
 |---|---|---|
-| Extend a surface past its edge | `Surface::extended_by_distance`, `extended_sides` and `continued` in solidcore-kernel; for a whole tool, `crates/kernel-solidcore/src/surface_extend.rs` | A single flat face has its own exact path. Tools choose different kinds of continuation, some on purpose. |
-| Trim or split a sheet | `solidcore_ops::split` and `solidcore_ops::trim` | A face used as a tool runs on past its edges; a body cuts only where it is. |
-| Offset | the staged construction and the older executive, both in solidcore-offset | The older path goes once the new stages land: see `solidcore/docs/offset-and-shell.md`. |
-| Join sheets | `solidcore_ops::stitch` | Check that the edges you meant to join did join. Counting edges can mislead when a stitch splits one. |
-| Match a neighbour's tangent or curvature | `crates/kernel-solidcore/src/bridge.rs` for blends between edges, `crates/kernel-solidcore/src/fill.rs` for patches | Patches use different maths on purpose. Lofts blend their ends in `solidcore/crates/solidcore-kernel/src/sweep/section_blend.rs`. |
+| Extend | `crates/kernel-solidcore/src/surface_extend.rs` for a sheet, `Surface::extended_by_distance` for a bare surface | the surface is a cutting tool: the split already extends it |
+| Trim or split | `solidcore_ops::split` for a tool on one surface, `solidcore_ops::trim` for a body or curves | the target is a solid: use a boolean |
+| Offset | the staged construction in solidcore-offset; the older executive goes once it is replaced (`solidcore/docs/offset-and-shell.md`) | offsetting a curve along a face: use the geodesic offset |
+| Join | `solidcore_ops::stitch`, then check that each edge you meant to join did join. Counting edges can mislead when a stitch splits one (#32972). | |
+| Match a neighbour | `crates/kernel-solidcore/src/bridge.rs` between edges, `crates/kernel-solidcore/src/fill.rs` for patches | |
 
-## T-spline surfaces
+## Default continuity
 
-A T-spline Surface (`surface.tspline`, #32745) is built from its own control points, so making and shaping one uses none of the five jobs. Its maths is reached through the kernel interface (`TSplines` in kernel-api). The result is an ordinary sheet, so every other surface tool should take it.
+**Recommendation: a tool starts at the lowest level that does its job.**
 
-The jobs matter again where a T-spline meets a model. JesperWe has described plans on #32924 to attach a side to edges at touch, tangent or curvature, and to fill a hole or replace a face. See question 6.
+| What the tool does | Starts at | Today |
+|---|---|---|
+| Fills or skins from curves or edges | `g0` | Patch, Loft, Boundary Surface from a curve network |
+| Joins two sides | `g1` | Blend, Boundary Surface from a loop of sketch curves |
+| Reshapes a surface to meet another | `g2` | Match |
+
+`g3` and `g4` are always asked for. If the level can't be reached, refuse and name the level that works, or build with a warning that gives what was reached. Never give less without saying so.
+
+- **Why `g0` to fill:** there may be no neighbour to be tangent to, and higher levels fail more often. A flat Patch is an exact plane at `g0`; above it, Patch takes a different route that stops at 16 edges and refuses an edge between two faces.
+- **Why `g1` to join:** a smooth join is what the tool is for. A higher level can copy a jump in curvature from the faces beside it, though we have reasoned that and not measured it.
+- **Why `g2` to match:** the person is already improving a join.
+- **Other programs:** Alias starts its N-sided surface at position, and Alias Square and Creo's Boundary Blend start with no constraint. We found no stated default for blending or matching, and couldn't confirm NX's defaults, so `g1` and `g2` are our judgement.
+- **The case against:** `g0` leaves a crease nobody asked for. We think reporting the measured continuity (rule 10) answers that better than a default that fails more often.
+- **What would change our minds:** real patches rebuilt at `g1`, nearly all of them building, with flat ones still planes.
+
+No released default changes. Patch, Loft and curve networks leave `g0` out of the saved file, so a missing level there must go on meaning `g0`.
 
 ## Names
 
-New parameters use these. Released names stay as they are, so scripts keep working.
+For new parameters. Released names stay, so scripts keep working.
 
-| Meaning | Name | Notes |
+| Meaning | Name | Why |
 |---|---|---|
-| Picked edges, faces | `edges`, `faces` | points on them |
-| How smoothly surfaces meet | `continuity` | `g0` to `g4` |
-| Allowed error or gap | `tolerance` | the help says which: sewing gap, fitting error or movement |
-| Follow smoothly joined faces or edges | `chain` | |
-| What happens where neighbours meet | `corners` | the help lists the words |
-| Leave a closed result a surface | `stays_surface` | followed on every path through the command |
+| Picked edges, faces | `edges`, `faces` | most tools already use them |
+| How smoothly surfaces meet | `continuity` | `g0` to `g4`, one word or one per side. Match says `order` and Extend says `mode` today. |
+| Gap that may be sewn shut | `gap_tolerance` | `inspect.continuity` already says `gap_tolerance_mm`; one word with three meanings can't be reused safely, so new tools split `tolerance` |
+| Distance from the ideal shape | `fit_tolerance` | as above |
+| How far something may move | `max_movement` | as above |
+| Follow smoothly joined faces or edges | `chain` | Surface Offset has it |
+| What happens where neighbours meet | `corners` | `extended`, `mitre`, `round` or `apart` |
+| Fullness | `crown` | Patch, Boundary and Loft have it; Blend says `bulge` |
+| Leave a closed result a surface | `stays_surface` | followed on every path through the command (#36288) |
 | Keep the input body | `keep_original` | |
 
-## Sizes that vary (proposed)
+## Other recommendations
 
-This is for new distances, thicknesses and angles. Fillet keeps its own form.
+**1. A size that varies along an edge: a list of places.** `{"sizes": [{"at": [0,0,0], "size": 1}, {"at": [20,0,0], "size": 3}]}`. The size changes evenly between the places. A plain list, `[5, 10]`, still means one value per pick, and an entry in it can be one of these objects.
+- *Why:* it takes any number of places, and works on edges and faces.
+- *Against:* it is a second form beside Fillet's `start`, `radius2` and `mid`, which the variable Chamfer (#23595) follows. Both of those should stay as they are.
+- *What would change it:* wanting one form for solids and surfaces. Then new tools should use Fillet's.
+- The drafts #36286 and #36280 use an earlier form and would change. #35565 uses only the plain list.
 
-- One value: `5` or `"L/2"`.
-- One per pick, in the order of the picks: `[5, 10]`.
-- One that changes evenly between two points, in place of a value: `{"from": [0,0,0], "start": 1, "to": [20,0,0], "end": 3}`. The size is `start` at `from` and `end` at `to`. On an edge `to` is left out: it is the edge's other end.
+**2. Moving an edge inward: share the code, keep both commands.** Inset Surface (#36052) moves a whole outline; Surface Extend with a negative distance (#35663) moves picked edges and trims their neighbours. Both measure along the surface.
+- *Against:* two ways to shrink a sheet. If Inset gains picked edges, one command is enough.
 
-Three open PRs use these forms: #35565 (a list), #36286 (both) and #36280 (the even change). None has merged, so the form can still change. See the first question.
+**3. Default continuity:** see above.
+
+**4. Smooth chains: on for edges, off for faces.** Fillet and Chamfer follow edges by default; Shell and Offset don't follow faces. An edge that gets split later stays covered, while a face chain on a rounded part can take the whole skin.
+- *Against:* a script can get more edges than it picked.
+
+**5. A pick on an edge that two faces share: refuse.** `one_face_at` does this and says to pick inside one face. Otherwise the order of the faces decides.
+- *Against:* a script whose point drifts onto an edge stops working. If that turns out to be common, take the nearer face and warn.
+
+**6. T-splines that meet a model: share reading the neighbour and measuring the seam, not the solver.** T-spline Surface (`surface.tspline`, #32745) is built from its own control points, and its result is an ordinary sheet that every other tool should take. JesperWe has described plans on #32924 to attach sides to edges and fill holes. Two tools shouldn't disagree about whether a seam is `g2`.
+- *When to use which:* Patch for an opening you won't reshape, a T-spline for one you will, Match when an existing surface must keep its far side.
+- *Against:* that work is well along, so sharing should follow it and not delay it. If its neighbour reader is the better one, share that.
+
+**7. Class-A:** see below.
+
+**8. Who decides: one named owner, as welds have (#24180).** The maintainer names the owner and settles disagreements, and T-spline questions go to whoever leads that work.
+- *Against:* one person can become a bottleneck. The maintainer may prefer to decide.
 
 ## Toward Class-A
 
-The Surfacing milestone's goal is to "model free-form and class-A surfaces". Class-A means surfaces judged by their reflections and by how clean their control points are, not only by whether they fit. #772 covers the tools up to checking continuity; this section is about what comes after. Main already has a base for it: continuity up to G4 in some tools, zebra, curvature combs and maps, a continuity check (`inspect.continuity`), Rebuild Surface with a proven bound, and faces made from an exact control net.
+The milestone's goal is to "model free-form and class-A surfaces". Class-A surfaces are judged by their reflections and by how clean their control points are, not only by whether they fit.
 
-The rules above keep tools consistent, but Class-A needs more from them:
+Starting limits. A company often sets its own, so they should be easy to change.
 
-- **Light surfaces.** A person can choose the degree and spans. A tool that needs more to hold its tolerance says so instead of adding them quietly.
-- **Measured continuity.** Asking for `g2` isn't proof of it. The reply gives the gap, angle and curvature difference that were reached.
-- **Several edges at once.** Matching one side shouldn't spoil the side matched before it. This needs one solve over all the picked sides.
-- **Edits that hold.** Moving a control point keeps the continuity set at the edges, and the faces built on it follow.
-- **Quick feedback.** Shaping by eye needs a preview that keeps up with the drag.
+| Measure | Limit | Where it comes from |
+|---|---|---|
+| Gap | 0.001 mm | the tight end of the 0.01 to 0.001 mm that Alias describes, and `inspect.continuity`'s default |
+| Angle | 0.05° | Patch and Match use it; Alias says under 0.1° normally isn't visible. `inspect.continuity` allows 1° unless told otherwise, which is too loose here. |
+| Curvature | within 0.5% of the larger | what Match needs before it calls a seam `g2` |
+| Degree | at most 7, normally 5 for `g2` | the degrees Alias uses |
+| Spans | one each way on main surfaces; say so above four | Alias favours single-span surfaces; four is our guess |
 
-Only the first two are asked of new commands today (rule 10). The other three each need a design of their own.
+#772 ends with checking continuity. From there, in this order:
 
-## Open questions
+1. **Measured continuity** in every reply. Each later step needs it to show that it worked.
+2. **Light surfaces.** A person can choose the degree and spans, starting with Blend and Match, and a tool that needs more says so.
+3. **Several edges at once** in Match, so that fixing one side doesn't spoil another.
+4. **Edits that hold.** Moving a control point keeps the continuity at the edges. This builds on the solver from step 3.
+5. **Quick feedback** while dragging, once the solvers have settled.
 
-1. **The form for a size that varies.** Fillet's `start` is a point, while here it is a size, which is easy to mix up. The form also holds only two values. The open variable Chamfer (#23595) follows Fillet: `start` is a point, with `end_distance` and `mid`. New surface tools could do the same, though that form describes one edge at a time. Or the form could be a list of places, such as `[{"at": [0,0,0], "size": 1}, {"at": [20,0,0], "size": 3}]`. Where only one of several picks varies, that list would sit inside the per-pick list. This should be settled before those PRs merge.
-2. **Moving an edge inward.** Inset Surface (#36052) insets a whole outline, and Surface Extend with a negative distance (#35663) moves only the picked edges. Should they share the code that finds the new edge, and should both be commands?
-3. **Default continuity.** Patch and Loft start at `g0`, Blend at `g1` and Match at `g2`. Is each one intended?
-4. **Smooth chains.** Fillet follows them by default and Surface Offset doesn't. What should a new surface tool do?
-5. **A pick on an edge two faces share.** Rebuild Surface refuses it, and Offset takes one of the faces. Should new tools refuse?
-6. **T-splines that meet a model.** Attaching a side and filling a hole do work that Match and Patch also do. Which parts should be shared, such as reading the neighbour's tangent and curvature or measuring the gap, and when should someone pick one tool over the other?
-7. **Class-A.** Is the section above the right direction, and which part should come first?
-8. **Who decides.** Weld design decisions have one owner (#24180). Do surfaces need the same, and who?
+*Against this order:* people feel a slow preview first. If Match is already too slow to drag, step 5 should move up.
+
+Steps 2 to 5 each need a design of their own.
+
+Sources: Alias on [N-sided surfaces](https://help.autodesk.com/cloudhelp/2015/ENU/Alias-Reference/files/SurfacesBoundarysurfacesNsided.htm), [Square](https://help.autodesk.com/cloudhelp/2023/ENU/Alias-Tool-Palette-Reference/files/Surfaces-palette/GUID-936A7573-BFAC-4FE6-A07B-A537802742BA.html), [blend degrees](https://help.autodesk.com/cloudhelp/2014/ENU/Alias/files/SurfacesMultiSurfaceblendFreeformblend.htm), [Class-A](https://help.autodesk.com/cloudhelp/2024/ENU/Alias-Getting-Started/files/theory-builders/GUID-64611955-D2CC-44F2-98F0-D4F1FE931D8B.html) and [tolerances](https://help.autodesk.com/cloudhelp/2019/ENU/Alias-Tutorials/files/GUID-2FCE06EB-8EF7-4507-92F7-82A73A0DF378.htm); Creo on [boundary conditions](https://support.ptc.com/help/creo/creo_pma/r9.0/usascii/surfacing/surface/About_Defining_Boundary_Conditions.html).
