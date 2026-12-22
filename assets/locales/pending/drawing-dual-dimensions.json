@@ -62,5 +62,21 @@
     "ui.drawing_panel.second_unit_below": "下方",
     "ui.drawing_panel.second_unit_place": "位置",
     "ui.drawing_settings.second_unit_help": "第二个值由测得的长度换算，而不是由取整后的第一个值换算。角度不显示。"
+  },
+  "fr": {
+    "ui.drawing_panel.as_drawing": "Comme le dessin",
+    "ui.drawing_panel.second_unit": "Seconde unité",
+    "ui.drawing_panel.second_unit_after": "Après",
+    "ui.drawing_panel.second_unit_below": "Dessous",
+    "ui.drawing_panel.second_unit_place": "Position",
+    "ui.drawing_settings.second_unit_help": "La seconde valeur est convertie à partir de la longueur mesurée, et non de la première valeur arrondie. Les angles n'en affichent pas."
+  },
+  "hi": {
+    "ui.drawing_panel.as_drawing": "ड्रॉइंग के अनुसार",
+    "ui.drawing_panel.second_unit": "दूसरी इकाई",
+    "ui.drawing_panel.second_unit_after": "बाद में",
+    "ui.drawing_panel.second_unit_below": "नीचे",
+    "ui.drawing_panel.second_unit_place": "स्थान",
+    "ui.drawing_settings.second_unit_help": "दूसरा मान मापी गई लंबाई से बदला जाता है, पहले गोल किए गए मान से नहीं। कोण कोई दूसरा मान नहीं दिखाते।"
   }
 }

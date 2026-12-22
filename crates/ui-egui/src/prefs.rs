@@ -2843,11 +2843,14 @@ pub(crate) fn new_drawing_params_for(doc: &solidcraft_engine::doc::Document, p: 
 
 /// The `drawing.create` of a drawing the person starts in the app (the first-sheet page's cards,
 /// File › New Drawing): written in the app's language, unless it names a language or a template,
-/// which keeps its own (#19884), so its built-in words print as the app shows its own. Only these:
+/// which keeps its own (#19884), so its built-in words print as the app shows its own. A template file
+/// preferred for new drawings keeps its own language too: a company's German template makes German
+/// drawings whatever language the app is in; the built-in templates have none of their own. Only these:
 /// a script sent to the running app reaches [`new_drawing_params`] too, and makes the English
 /// drawing it makes from the command line.
 pub(crate) fn drawing_started_in_app(app: &SolveApp, mut params: Value) -> Value {
-    if let Some(given) = params.as_object_mut().filter(|given| !given.contains_key("template")) {
+    let own_language = !template::BUILT_INS.contains(&new_drawing_template(&app.session.doc, &app.preferences));
+    if let Some(given) = params.as_object_mut().filter(|given| !own_language && !given.contains_key("template")) {
         given.entry("language").or_insert_with(|| json!(solidcraft_ui_text::effective_language(&app.preferences.language)));
     }
     params
@@ -15558,6 +15561,28 @@ mod tests {
         assert_eq!(drawn("fr", json!({"language": "de"})).0, "de", "a language named wins");
         assert_eq!(drawn("fr", json!({"template": "iso-a3-part"})).0, "en", "a template named keeps its own");
         assert_eq!(drawn("fr", json!({})).1, drawn("en", json!({})).1, "no undo step of its own");
+    }
+
+    /// A template file preferred for new drawings keeps its own language (#22084): a German template's
+    /// drawing is German in a French app, as it was, while the built-in templates take the app's.
+    #[test]
+    fn a_preferred_template_file_keeps_its_language() {
+        crate::i18n::install();
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.language = "fr".into();
+        h.app.run("solid.box", json!({"length": 40, "width": 30, "height": 10})).unwrap();
+        h.app.run("drawing.create", json!({"language": "de"})).unwrap();
+        let file = h.dir.join("Zeichnung A3.scdwgt").to_string_lossy().into_owned();
+        h.app.run("drawing.template.save", json!({"path": file})).unwrap();
+        let mut started = |template: &str| {
+            h.app.run("drawing.close", json!({})).unwrap();
+            set(&mut h.app, &json!({"part_drawing_template": template})).unwrap();
+            let params = drawing_started_in_app(&h.app, json!({}));
+            h.app.run("drawing.create", params).unwrap();
+            h.app.session.drawing("test").unwrap().language.clone()
+        };
+        assert_eq!(started(&file), "de");
+        assert_eq!(started("iso-a3-part"), "fr");
     }
 
     /// A script's drawing stays English while the app is French (#19884, scripts stay `en`): run

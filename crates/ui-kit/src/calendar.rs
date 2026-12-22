@@ -27,7 +27,9 @@ impl Day {
     }
 }
 
-/// Whether `year` is a leap year.
+/// Whether `year` is a leap year. This rule and [`days_in_month`] are also in `solidcraft_geom::date`,
+/// which reads a drawing's dates: the kit draws with egui alone and doesn't depend on geom, so each has
+/// its own, and `revision_dialog` hands days between them.
 pub fn leap(year: i64) -> bool {
     (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }

@@ -3303,7 +3303,16 @@ mod tests {
             assert_eq!(place(&mut h, &tool), Some(serde_json::json!(listed)));
         }
         assert!(!tool.choose_scale("3:1"), "3:1 is typed, not listed");
-        for (typed, placed) in [("100:1", "100:1"), ("1:75", "1:75"), (" 1 : 30 ", "1:30"), ("0.04", "1:25"), ("1/8", "1:8"), ("3", "3:1")] {
+        for (typed, placed) in [
+            ("100:1", "100:1"),
+            ("1:75", "1:75"),
+            (" 1 : 30 ", "1:30"),
+            ("0.04", "1:25"),
+            ("1/8", "1:8"),
+            ("3", "3:1"),
+            ("1:2,5", "1:2.5"),
+            ("0,04", "1:25"),
+        ] {
             tool.type_scale(typed);
             assert_eq!(place(&mut h, &tool), Some(serde_json::json!(placed)), "typed {typed:?}");
         }
@@ -4183,6 +4192,88 @@ mod tests {
         assert_eq!(h.app.session.undo.len(), steps + 1);
         h.app.run("edit.undo", json!({})).unwrap();
         assert_eq!(now(&h), before);
+    }
+
+    /// Picks `option` in the drop-down of row `row`.
+    fn pick(h: &mut Harness, row: &str, option: &str) {
+        h.step(&serde_json::json!({"click": {"handle": format!("dialog:{row}")}})).unwrap();
+        h.frames(3);
+        h.step(&serde_json::json!({"click": {"handle": format!("dialog:{row}:{option}")}})).unwrap();
+        h.frames(3);
+    }
+
+    /// The settings panel's Second unit, Decimals and Place rows (#22084) each set the drawing's second
+    /// unit in one undo step. A unit only a command gives, centimetres, is listed while the drawing has it,
+    /// so it reads as itself and None takes it away.
+    #[test]
+    fn the_settings_panel_sets_the_second_unit() {
+        use serde_json::json;
+        use solidcraft_engine::doc::display_units::{AlternatePlacement, AlternateUnit};
+        let mut h = Harness::new();
+        h.app.home.open = false;
+        h.call("ui.resize", json!({"width": 1280, "height": 1600}));
+        drawing_with_a_view(&mut h).unwrap();
+        h.app.drawing_workspace.settings_open = true;
+        h.frames(4);
+        let now = |h: &Harness| h.app.session.drawing("test").unwrap().alternate_unit.clone();
+        let unit = |unit: &str, decimals, place| Some(AlternateUnit { unit: unit.into(), decimals, place });
+        assert_eq!(now(&h), None);
+        let steps = h.app.session.undo.len();
+        pick(&mut h, "Second unit", "in");
+        assert_eq!(now(&h), unit("in", 3, AlternatePlacement::Brackets));
+        pick(&mut h, "Decimals", "2");
+        assert_eq!(now(&h), unit("in", 2, AlternatePlacement::Brackets));
+        h.step(&json!({"widget": "Below"})).unwrap();
+        h.frames(3);
+        assert_eq!(now(&h), unit("in", 2, AlternatePlacement::Below));
+        pick(&mut h, "Second unit", "mm");
+        assert_eq!(now(&h), unit("mm", 1, AlternatePlacement::Below), "the place stays, the decimals start again");
+        assert_eq!(h.app.session.undo.len(), steps + 4);
+
+        h.app.run("drawing.set", json!({"alternate_unit": {"unit": "cm", "decimals": 1, "place": "brackets"}})).unwrap();
+        h.frames(3);
+        assert!(h.widget("cm").is_some(), "the row shows the unit it has");
+        pick(&mut h, "Second unit", "None");
+        assert_eq!(now(&h), None);
+        assert!(h.widget("cm").is_none(), "gone, it isn't offered");
+    }
+
+    /// The dimension panel's Second unit row (#22084) gives a dimension its own, or none, over the
+    /// drawing's, and shows one only a command gives, centimetres, as itself.
+    #[test]
+    fn the_dimension_panel_sets_its_own_second_unit() {
+        use serde_json::json;
+        use solidcraft_engine::doc::display_units::{AlternatePlacement, AlternateUnit};
+        use solidcraft_engine::doc::drawing::dimension::SecondUnit;
+        use solidcraft_engine::doc::ids;
+        let mut h = Harness::new();
+        let id = toleranced_dimension_open(&mut h, "mm", json!({"plus": 0.1, "minus": 0.2}));
+        let own = |h: &Harness| h.app.session.drawing("test").unwrap().dimension(id).unwrap().alternate_unit.clone();
+        assert_eq!(own(&h), None);
+        for (option, want) in [
+            ("in", Some(SecondUnit::Unit(AlternateUnit { unit: "in".into(), decimals: 3, place: AlternatePlacement::Brackets }))),
+            ("None", Some(SecondUnit::None)),
+            ("As drawing", None),
+        ] {
+            pick(&mut h, "Second unit", option);
+            h.step(&json!({"widget": "OK"})).unwrap();
+            h.frames(3);
+            assert_eq!(own(&h), want, "{option}");
+            h.app.drawing_workspace.options = Some(Tool::Dimension(Some(id)));
+            h.frames(4);
+        }
+        let cm = json!({"unit": "cm", "decimals": 1, "place": "brackets"});
+        h.app.run("drawing.dimension.edit", json!({"dimension": ids::encode(id), "set": {"alternate_unit": cm}})).unwrap();
+        h.app.drawing_workspace.options = None;
+        h.frames(2);
+        h.app.drawing_workspace.options = Some(Tool::Dimension(Some(id)));
+        h.frames(4);
+        assert!(h.widget("cm").is_some(), "the row shows the unit it has");
+        let steps = h.app.session.undo.len();
+        h.step(&json!({"widget": "OK"})).unwrap();
+        h.frames(3);
+        assert_eq!(h.app.session.undo.len(), steps, "OK with nothing picked keeps it");
+        assert!(matches!(own(&h), Some(SecondUnit::Unit(unit)) if unit.unit == "cm"));
     }
 
     /// The dimension panel shows and takes a tolerance in the drawing's units: 0.01 typed in an
