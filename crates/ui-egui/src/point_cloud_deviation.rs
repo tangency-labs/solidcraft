@@ -16,6 +16,7 @@ use egui::{Painter, Stroke, vec2};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use solidcraft_engine::doc::ModelState;
+use solidcraft_engine::doc::ids::ObjectId;
 use solidcraft_engine::doc::point_cloud::{ColorBy, Colors, PLAIN, PointCloud, byte, height_ramp};
 use solidcraft_engine::doc::progress::Progress;
 use solidcraft_theme::Tokens;
@@ -61,7 +62,7 @@ pub(crate) struct Report {
 /// reused), and the analysis settings.
 #[derive(Clone)]
 struct Stamp {
-    cloud: u64,
+    cloud: ObjectId,
     points: Arc<[f32]>,
     len: usize,
     origin: [u64; 3],
@@ -73,7 +74,7 @@ struct Stamp {
 }
 
 impl Stamp {
-    fn of(app: &SolveApp, cloud: u64, body: &str, tolerance: f64) -> Option<Stamp> {
+    fn of(app: &SolveApp, cloud: ObjectId, body: &str, tolerance: f64) -> Option<Stamp> {
         let c = app.session.doc.point_clouds.iter().find(|c| c.id == cloud)?;
         let state = app.session.world_state().ok()?;
         state.body(body)?;
@@ -138,7 +139,7 @@ pub(crate) struct Shown {
 
 /// The Point Cloud Deviation card.
 pub struct DeviationCard {
-    pub cloud: u64,
+    pub cloud: ObjectId,
     body: usize,
     tolerance: f64,
     run: Option<Run>,
@@ -147,7 +148,7 @@ pub struct DeviationCard {
 }
 
 impl DeviationCard {
-    pub fn new(cloud: u64) -> Self {
+    pub fn new(cloud: ObjectId) -> Self {
         DeviationCard { cloud, body: 0, tolerance: TOLERANCE, run: None, shown: None, error: None }
     }
 
@@ -431,7 +432,7 @@ pub(crate) fn probing(app: &SolveApp) -> bool {
 
 /// Whether an Align Scan preview is moving the cloud: its points are drawn where the measure did
 /// not take them, so neither the colours nor the probe answer for them.
-fn previewed(app: &SolveApp, cloud: u64) -> bool {
+fn previewed(app: &SolveApp, cloud: ObjectId) -> bool {
     crate::dialogs_scan_align::preview_cloud_transform(app, cloud).is_some()
 }
 
@@ -474,9 +475,9 @@ pub(crate) fn probe(app: &SolveApp, painter: &Painter, proj: &Proj) {
     );
     let galley = painter.layout_no_wrap(text, egui::FontId::proportional(t.font_body), t.text);
     // Beside the point, on the side of the view with more room.
-    let size = galley.size();
-    let left = if at.x > proj.rect.center().x { at.x - 12.0 - size.x } else { at.x + 12.0 };
-    let rect = egui::Rect::from_min_size(egui::pos2(left, at.y - 12.0 - size.y), size).expand(4.0);
+    let (corner, out) =
+        if at.x > proj.rect.center().x { (egui::Align2::RIGHT_BOTTOM, vec2(-12.0, -12.0)) } else { (egui::Align2::LEFT_BOTTOM, vec2(12.0, -12.0)) };
+    let rect = corner.anchor_size(at + out, galley.size()).expand(4.0);
     painter.rect_filled(rect, t.radius_sm, t.panel);
     painter.galley(rect.min + vec2(4.0, 4.0), galley, t.text);
 }
@@ -526,16 +527,16 @@ mod tests {
     use solidcraft_engine::doc::point_cloud::ColorBy;
 
     /// A cloud of `points` from an XYZ file, by id.
-    fn cloud(h: &mut crate::scenario::Harness, test: &str, points: &[[f64; 3]]) -> u64 {
+    fn cloud(h: &mut crate::scenario::Harness, test: &str, points: &[[f64; 3]]) -> super::ObjectId {
         let dir = std::env::temp_dir().join(format!("solidcraft-deviation-card-{test}-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("scan.xyz");
         let text: String = points.iter().map(|p| format!("{} {} {}\n", p[0], p[1], p[2])).collect();
         std::fs::write(&path, text).unwrap();
-        h.app.run("pointcloud.insert", json!({"path": path.to_string_lossy()})).unwrap()["cloud"].as_u64().unwrap()
+        super::ObjectId::from_json(&h.app.run("pointcloud.insert", json!({"path": path.to_string_lossy()})).unwrap()["cloud"]).unwrap()
     }
 
-    fn harness_with_box_and_cloud(test: &str) -> (crate::scenario::Harness, u64) {
+    fn harness_with_box_and_cloud(test: &str) -> (crate::scenario::Harness, super::ObjectId) {
         let mut h = crate::scenario::Harness::new();
         h.app.home.open = false;
         h.app.run("solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Box"})).unwrap();
