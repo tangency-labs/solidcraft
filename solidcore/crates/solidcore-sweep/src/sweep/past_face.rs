@@ -158,7 +158,7 @@ pub fn project_past_face(
     // (continuation index, a stretch of it, the index in `out`) for the stretches already made
     let mut made: Vec<(usize, Extent1d, usize)> = Vec::new();
     let seen = Seen { source: curve, dir };
-    for (piece, folds) in parts_between_folds(k, on, seen)? {
+    for (piece, folds) in parts_between_folds(k, on, seen, near)? {
         let ivl = piece.natural_interval();
         let mid = piece.evaluate_point(k, ivl.mid())?;
         let mut alone = |piece: Curve| -> Result<()> {
@@ -409,19 +409,35 @@ fn ends_of(k: &Kernel, c: &Curve, ivl: Extent1d, folds: [bool; 2]) -> Result<[En
 }
 
 /// Each of `on` cut where it turns back at the surface's outline seen along the projection
-/// ([`folds`]), in order, with whether each end is such a turn: a line across a whole cylinder, one circle on
-/// it, is its near half and its far half, each continued on its own side.
+/// ([`folds`]), in order, with whether each end is such a turn: a line across a whole cylinder,
+/// one circle on it, is its near half and its far half, each continued on its own side. Turns within
+/// `near` of each other along the curve are one, and one that near an end of the curve is at that
+/// end: fitted, a turn can come out as two a hair apart, with a part between them on neither side.
 fn parts_between_folds(
     k: &Kernel,
     on: Vec<Curve>,
     seen: Seen<'_>,
+    near: f64,
 ) -> Result<Vec<(Curve, [bool; 2])>> {
     let mut parts = Vec::new();
     for piece in on {
         let ivl = piece.natural_interval();
         let mut cuts = vec![(ivl.min(), false)];
-        cuts.extend(folds(k, &piece, seen)?.into_iter().map(|t| (t, true)));
-        cuts.push((ivl.max(), false));
+        for t in folds(k, &piece, seen)? {
+            match cuts.last_mut() {
+                Some((last, fold)) if closer(k, &piece, *last, t, near)? => *fold = true,
+                _ => cuts.push((t, true)),
+            }
+        }
+        // the last fold next to the piece's own end is that end
+        let mut at_end = false;
+        if let [_, .., (last, _)] = cuts.as_slice() {
+            at_end = closer(k, &piece, *last, ivl.max(), near)?;
+        }
+        if at_end {
+            cuts.pop();
+        }
+        cuts.push((ivl.max(), at_end));
         let mut made = Vec::new();
         for w in cuts.windows(2) {
             let &[(lo, from_fold), (hi, to_fold)] = w else {
@@ -446,6 +462,17 @@ fn parts_between_folds(
         parts.append(&mut made);
     }
     Ok(parts)
+}
+
+/// Whether `c` between `a` and `b` stays within `near` of where it is at `a`.
+fn closer(k: &Kernel, c: &Curve, a: f64, b: f64, near: f64) -> Result<bool> {
+    let from = c.evaluate_point(k, a)?;
+    for t in [b, 0.5 * (a + b)] {
+        if c.evaluate_point(k, t)?.distance(from) > near {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// The parameters strictly inside `c`'s interval where it turns back seen along the projection, in
