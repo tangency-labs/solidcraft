@@ -10021,7 +10021,7 @@ fn hex_prism_less_cone_ring_design(origin: f64) -> String {
 /// 12 A less the ring's part of it, integrated over the cone's radius), equal to 1e-9 relative.
 #[test]
 fn a_nut_chamfer_revolved_about_any_origin_on_the_prisms_axis_cuts_the_same_body() {
-    let want = 2655.983_705_552_185;
+    let want = 2_655.983_705_552_185;
     for origin in [0.0, 12.0, -12.0, 25.0, -25.0, 50.0, -50.0, 100.0, -100.0] {
         let doc = solidcraft_doc::Document::from_json(&hex_prism_less_cone_ring_design(origin)).unwrap();
         let mut s = Session { doc: doc.into(), ..Default::default() };

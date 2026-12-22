@@ -15,7 +15,7 @@ use super::*;
 /// either way (the lens between the crossings is 2.4e-10 deep).
 #[test]
 fn a_nut_chamfer_saved_by_0_69_0_reopens_with_its_one_crossing_moved_to_the_touch() {
-    let want = 2655.983_705_552_185;
+    let want = 2_655.983_705_552_185;
     let volume = |s: &mut Session, what: &str| {
         let m = run(s, "inspect.measure", json!({}));
         assert_eq!(m["body_count"], 1, "{what}: {m}");
