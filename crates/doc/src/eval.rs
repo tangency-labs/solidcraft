@@ -36911,7 +36911,7 @@ fn eval_sketch(
         Some(Err(_)) => fst,
         None => with_placed_copies(doc, st, fst, &doc.component_transform(f.component), &named),
     };
-    let (mut plane, face_warning) = match (anchor, plane) {
+    let (plane, face_warning) = match (anchor, plane) {
         (Some(_), plane) => doc.resolve_attached_plane_noted(vals, plane, f.component, st, &fst)?,
         // A flat face of a sheet by an older sheet name for it.
         (None, plane) if crate::sheet::plane_sheet_face(plane).is_some() => legacy_sheet_plane(doc, vals, &fst, plane, f.component)?,
@@ -36920,12 +36920,7 @@ fn eval_sketch(
             (doc.resolve_plane_in(vals, &*construction_planes_in_frame(doc, st, f.component, other)?, 0, f.component, Some(&fst))?, None)
         }
     };
-    if let Some(delta) = sketch.plane_translation {
-        plane.origin = cad_geom::affine::translated_point(plane.origin.into(), delta.into()).into();
-        if !plane.origin.is_finite() {
-            return Err(DocError::Invalid("invalid sketch plane translation".into()));
-        }
-    }
+    let plane = crate::project::translated_sketch_plane(plane, sketch)?;
     let mut sk = {
         let _sp = solidcraft_profile::span("sketch", "clone");
         sketch.clone()

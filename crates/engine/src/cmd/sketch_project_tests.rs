@@ -98,6 +98,27 @@ fn sketch_on_another_parts_plane(paste: bool) {
             id
         }
     };
+
+    let mut picks = Session::new((*s.doc).clone());
+    run(&mut picks, "solid.box", json!({"corner":[0,0,8], "length":60, "width":20, "height":10, "body_name":"Block"}));
+    // A pick on the long edge stays at its world X. The box spans Z = 8..18, so only
+    // the shifted plane at Z = 12 cuts it, not the original plane at Z = 5.
+    let destination = if paste { "root" } else { "Part" };
+    let picked = copy(&mut picks, profile, json!({"component":destination, "translate":[10,3,0]}));
+    run(&mut picks, "sketch.edit", json!({"sketch":picked}));
+    run(&mut picks, "sketch.line", json!({"points":[{"on_edge":[42,0,18]}, [32,-14]], "ids":["picked"]}));
+    run(&mut picks, "sketch.finish", json!({}));
+    let state = picks.model.state();
+    let ss = state.sketch(picked).unwrap();
+    let start = ss.plane.to_world(ss.sketch.point_by_ref("picked.start").unwrap().pos);
+    assert!(start.dist(cad_values::Vec3::new(42., 0., 5.)) < 1e-6, "{start:?}");
+
+    let section = copy(&mut picks, profile, json!({"component":destination, "translate":[10,3,7]}));
+    run(&mut picks, "sketch.edit", json!({"sketch":section}));
+    let cut = run(&mut picks, "sketch.intersect", json!({"refs":[{"body":"Block"}]}));
+    assert_eq!(ids(&cut["links"][0]["curves"]).len(), 4, "{cut}");
+    run(&mut picks, "sketch.finish", json!({}));
+
     // A translation requested before, during or after transfer stays separate from the capture.
     let in_part = copy(&mut s, profile, json!({"component":"Part", "translate":[2,3,10]}));
     let direct = copy(&mut s, profile, json!({"component":"root", "translate":[2,3,10]}));

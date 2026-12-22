@@ -77,16 +77,16 @@ fn to_sketch(s: &mut Session, p: &Value) -> Result<Value> {
     let anchored = canvas.anchor.as_ref().and_then(|a| {
         let frame = s.doc.canvas_anchor_frame(&canvas, a, &s.model.state()).ok()?;
         match s.doc.feature(a.sketch).map(|f| &f.kind) {
-            Some(solidcraft_doc::FeatureKind::Sketch { plane, .. }) => Some((plane.clone(), frame)),
+            Some(solidcraft_doc::FeatureKind::Sketch { plane, sketch }) => Some((plane.clone(), sketch.plane_translation, frame)),
             _ => None,
         }
     });
     // Image pixels -> canvas plane: width as the canvas, centred, turned and mirrored like it.
     let sc = match &anchored {
-        Some((_, [bl, br, _, _])) => (*br - *bl).len() / w as f64,
+        Some((_, _, [bl, br, _, _])) => (*br - *bl).len() / w as f64,
         None => canvas.width / w as f64,
     };
-    let placement = TracePlacement::new(&canvas, anchored.as_ref().map(|(_, k)| *k), [w, h]);
+    let placement = TracePlacement::new(&canvas, anchored.as_ref().map(|(_, _, k)| *k), [w, h]);
     let tf = |q| placement.point(q);
     let (ink, threshold) = match region {
         Some(regions) => {
@@ -137,7 +137,10 @@ fn to_sketch(s: &mut Session, p: &Value) -> Result<Value> {
         }
     }
     let name = str_(p, "name").map(str::to_string).unwrap_or_else(|| s.doc.free_sketch_name(&format!("{} sketch", canvas.name)));
-    let plane = anchored.map_or_else(|| canvas.plane.clone(), |(plane, _)| plane);
+    let (plane, translation) = match anchored {
+        Some((plane, translation, _)) => (plane, translation),
+        None => (canvas.plane.clone(), None),
+    };
     let r = super::sketch::create_sketch_with_plane(s, &json!({ "name": name }), plane, None)?;
     // `sketch.create` always reports the id of the sketch it made.
     let id = r.get("sketch").and_then(Value::as_u64).ok_or_else(|| bad(cmd, "could not start a sketch on the canvas"))?;
@@ -145,6 +148,7 @@ fn to_sketch(s: &mut Session, p: &Value) -> Result<Value> {
     let name = r.get("name").and_then(Value::as_str).map_or(name, str::to_string);
     let tol = (sc * 0.01).max(1e-6);
     let made = super::sketch::edit_solve(s, &json!({}), cmd, false, |sk, _| {
+        sk.plane_translation = translation;
         let (cs, _) = super::sketch_import::add_geometry(sk, &geom, &|q| q, 1.0, tol)?;
         Ok(cs.len())
     });
