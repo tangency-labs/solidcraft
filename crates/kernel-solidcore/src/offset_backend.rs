@@ -741,19 +741,31 @@ fn draft_picked(
 pub(crate) fn with_offsets(result: &Body, input: &Body, mut h: History, distance: f64) -> Option<History> {
     let bounds = result.exact_bounds().ok()?;
     let centre = solidcore_ops::measure::point_bounds_center([bounds.min, bounds.max].map(|p| [p.x, p.y, p.z]))?;
+    // Ask solidcore for a point on each exact trimmed result face, then its
+    // distance to the exact trimmed source face. A triangle centroid lies
+    // inside a curved support and changes with the display tessellation.
+    // One call a body: a call a face reads the whole body again for each.
+    let (at, sources): (Vec<usize>, Vec<usize>) = h
+        .faces
+        .iter()
+        .enumerate()
+        .filter_map(|(i, f)| match f.origins[..] {
+            [FaceOrigin::Face { operand: 0, face }] => Some((i, face)),
+            _ => None,
+        })
+        .unzip();
+    let asked: Vec<_> = at.iter().map(|&i| (i, centre)).collect();
+    let points = result.closest_on_faces(&asked).ok()?;
+    let pairs = sources.iter().zip(points).map(|(&face, c)| Some((face, c?.to))).collect::<Option<Vec<_>>>()?;
+    let measured = input.closest_on_faces(&pairs).ok()?;
     let mut offset = vec![false; h.faces.len()];
-    for (i, f) in h.faces.iter_mut().enumerate() {
-        let [FaceOrigin::Face { operand: 0, face }] = f.origins[..] else { continue };
-        // Ask solidcore for a point on the exact trimmed result face, then its
-        // distance to the exact trimmed source face. A triangle centroid lies
-        // inside a curved support and changes with the display tessellation.
-        let p = result.closest_to_point(&[i], &[], centre).ok()??.to;
-        let d = input.closest_to_point(&[face], &[], p).ok()??.distance;
+    for ((&i, &face), c) in at.iter().zip(&sources).zip(measured) {
+        let d = c?.distance;
         if !d.is_finite() {
             return None;
         }
         if d > distance / 2.0 {
-            *f = record::generated(vec![FaceOrigin::Offset { operand: 0, face }]);
+            h.faces[i] = record::generated(vec![FaceOrigin::Offset { operand: 0, face }]);
             offset[i] = true;
         }
     }
