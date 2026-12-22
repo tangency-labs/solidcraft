@@ -10703,3 +10703,138 @@ fn issue_33643_rectangular_trimmed_surface_honours_senses() {
         assert!(faces[0].forward, "expected outward face normal");
     }
 }
+
+/// A sector of a ring (radii 10 and 6 mm) about a tilted axis away from the origin, every edge of
+/// it written as the straight LINE between its vertices, as the bracket of #14207 is written: its
+/// top is a stair, step `k` at height `tops[k]` from the angle `stops[k]` to `stops[k + 1]`
+/// (degrees), and its bottom has one edge on each wall all the way round. Returns the file and
+/// the sector's volume.
+fn chorded_sector(stops: &[f64], tops: &[f64]) -> (p21::Exchange, f64) {
+    let (outer, inner) = (10.0, 6.0);
+    // An exact orthonormal frame (thirds) and an origin off it.
+    let (ex, ey, ez) = ([2.0 / 3.0, -2.0 / 3.0, 1.0 / 3.0], [1.0 / 3.0, 2.0 / 3.0, 2.0 / 3.0], [-2.0 / 3.0, -1.0 / 3.0, 2.0 / 3.0]);
+    let origin = [40.0, -25.0, 15.0];
+    let turned = |[x, y, z]: V| -> V { std::array::from_fn(|i| ex[i] * x + ey[i] * y + ez[i] * z) };
+    let at = |p: V| -> V { std::array::from_fn(|i| origin[i] + turned(p)[i]) };
+    let across = |t: f64| (det::cos(t.to_radians()), det::sin(t.to_radians()));
+    let n = tops.len();
+    let mut w = W::default();
+    let mut vertex = |r: f64, t: f64, z: f64| {
+        let (c, s) = across(t);
+        let p = at([r * c, r * s, z]);
+        (w.vertex(p), p)
+    };
+    // On each wall: the two ends of its bottom, and the two ends of each step.
+    let walls: Vec<_> = [outer, inner]
+        .iter()
+        .map(|&r| {
+            let bottom = [vertex(r, stops[0], 0.0), vertex(r, stops[n], 0.0)];
+            let steps: Vec<_> = (0..n).map(|k| [vertex(r, stops[k], tops[k]), vertex(r, stops[k + 1], tops[k])]).collect();
+            (bottom, steps)
+        })
+        .collect();
+    let ((ob, os), (ib, is)) = (&walls[0], &walls[1]);
+    let mut edges = std::collections::HashMap::new();
+    let mut faces = Vec::new();
+    let mut face = |w: &mut W, corners: &[(u64, V)], surface: u64, same_sense: bool| {
+        let next = corners.iter().cycle().skip(1);
+        let oes: Vec<u64> = corners
+            .iter()
+            .zip(next)
+            .map(|(&a, &b)| match edges.get(&(b.0, a.0)) {
+                Some(&e) => w.oe(e, false),
+                None => {
+                    let e = w.line_edge(a, b, true, 1.0);
+                    edges.insert((a.0, b.0), e);
+                    w.oe(e, true)
+                }
+            })
+            .collect();
+        let bound = w.bound(&oes, true, true);
+        faces.push(w.face(&[bound], surface, same_sense));
+    };
+    // The outline of a wall as seen from outside the ring: along the bottom, back over the steps.
+    let outline = |bottom: &[(u64, V); 2], steps: &[[(u64, V); 2]]| -> Vec<(u64, V)> {
+        bottom.iter().copied().chain(steps.iter().rev().flat_map(|&[a, b]| [b, a])).collect()
+    };
+    let axis = w.axis(origin, ez, ex);
+    let cylinder = [outer, inner].map(|r| w.add(format!("CYLINDRICAL_SURFACE('',#{axis},{})", real(r))));
+    face(&mut w, &outline(ob, os), cylinder[0], true);
+    let mut bore = outline(ib, is);
+    bore.reverse();
+    face(&mut w, &bore, cylinder[1], false);
+    let level = |w: &mut W, z: f64, up: f64| w.plane(at([0.0, 0.0, z]), turned([0.0, 0.0, up]), ex);
+    let radial = |w: &mut W, t: f64, forward: f64| {
+        let (c, s) = across(t);
+        w.plane(origin, turned([-s * forward, c * forward, 0.0]), ez)
+    };
+    let p = level(&mut w, 0.0, -1.0);
+    face(&mut w, &[ib[0], ib[1], ob[1], ob[0]], p, true);
+    let mut volume = 0.0;
+    for k in 0..n {
+        let p = level(&mut w, tops[k], 1.0);
+        face(&mut w, &[os[k][0], os[k][1], is[k][1], is[k][0]], p, true);
+        volume += (stops[k + 1] - stops[k]).to_radians() / 2.0 * (outer * outer - inner * inner) * tops[k];
+        if k > 0 {
+            let up = tops[k] > tops[k - 1];
+            let p = radial(&mut w, stops[k], if up { -1.0 } else { 1.0 });
+            let riser = [is[k - 1][1], os[k - 1][1], os[k][0], is[k][0]];
+            let riser = if up { riser } else { [riser[2], riser[3], riser[0], riser[1]] };
+            face(&mut w, &riser, p, true);
+        }
+    }
+    let p = radial(&mut w, stops[0], -1.0);
+    face(&mut w, &[ib[0], ob[0], os[0][0], is[0][0]], p, true);
+    let p = radial(&mut w, stops[n], 1.0);
+    face(&mut w, &[ob[1], ib[1], is[n - 1][1], os[n - 1][1]], p, true);
+    let shell = closed_shell(&mut w, &faces);
+    let solid = w.add(format!("MANIFOLD_SOLID_BREP('sector',#{shell})"));
+    (w.file_with_uncertainty(&[solid], TOL_Q), volume)
+}
+
+/// #14207: a bracket's arcs are written as the straight lines between their vertices, up to a
+/// whole radius off the cylinders they bound. Those cylinders' faces were left out ("an edge lies
+/// 0.4686 mm off the face's surface") and the parts came in open. Each such edge is the arc where
+/// its cylinder meets the plane across it, on the side the cylinder's face says. The sectors turn
+/// by a quarter, by a half (both arcs are as long), by three quarters (the arc is the longer
+/// one), and up and down stairs, where the wall lies to both sides of a step's edge. Each reads
+/// as a closed solid whose volume is the sector's, theta / 2 (R^2 - r^2) h summed over its steps:
+/// the other arc of any one edge would leave it open or far off.
+#[test]
+fn an_arc_written_as_its_chord_is_read_as_the_arc_its_faces_meet_in() {
+    for (stops, tops, arcs) in [
+        (&[0.0, 90.0][..], &[12.0][..], 4),
+        (&[20.0, 200.0], &[12.0], 4),
+        (&[-35.0, 235.0], &[12.0], 4),
+        (&[0.0, 90.0, 180.0], &[5.0, 12.0], 6),
+        (&[10.0, 80.0, 190.0, 280.0], &[12.0, 4.0, 9.0], 8),
+    ] {
+        let (file, volume) = chorded_sector(stops, tops);
+        let read = read_solids_with(&file, &FoldedTrims);
+        assert!(read.failures.is_empty(), "{stops:?}: {:?}", read.failures);
+        let s = &read.solids[0];
+        assert!(!s.sheet, "{stops:?}: {:?}", s.notes);
+        let note = format!("{arcs} straight edges across a cylinder read as the arcs they are the chords of");
+        assert!(s.notes.iter().any(|n| n == &note), "{stops:?}: {:?}", s.notes);
+        let round = s.brep.edges.iter().filter(|e| matches!(e.curve, solidcore_record::brep::Curve::Circle { .. })).count();
+        assert_eq!(round, arcs, "{stops:?}");
+        solidcore_ops::record_check::validate(&s.brep).unwrap();
+        let (body, _) = solidcore_ops::body::Body::from_record(&s.brep, false).unwrap();
+        assert!(body.is_manifold_solid().unwrap(), "{stops:?}");
+        let read = body.mass_properties(1e-8).unwrap().volume;
+        assert!((read - volume).abs() <= 1e-5 * volume, "{stops:?}: {read} vs {volume}");
+    }
+}
+
+/// A chord within what an edge's tolerance covers stays the line the file writes, so a file whose
+/// curves are drawn in short segments reads as it did: over 8 degrees the outer wall's chord lies
+/// 10 (1 - cos 4 degrees) = 0.0244 mm off it.
+#[test]
+fn a_chord_an_edge_tolerance_covers_stays_a_line() {
+    let read = read_solids_with(&chorded_sector(&[0.0, 8.0], &[12.0]).0, &FoldedTrims);
+    assert!(read.failures.is_empty(), "{:?}", read.failures);
+    let s = &read.solids[0];
+    assert!(!s.sheet, "{:?}", s.notes);
+    assert!(s.brep.edges.iter().all(|e| matches!(e.curve, solidcore_record::brep::Curve::Line { .. })), "every edge is a line");
+    assert!(!s.notes.iter().any(|n| n.contains("chords")), "{:?}", s.notes);
+}

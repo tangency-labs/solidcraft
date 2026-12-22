@@ -60,6 +60,7 @@ use crate::read::{R, Reader};
 use crate::units;
 use solidcore::math::det;
 
+mod chords;
 pub(crate) mod swept;
 
 /// Tolerance (mm) when the file states no uncertainty.
@@ -778,6 +779,8 @@ struct Builder<'b, 'a> {
     /// The faces that use each EDGE_CURVE the file gives no curve, read at the first such edge
     /// ([`Builder::faces_using`]).
     curveless_edge_faces: Option<HashMap<u64, Vec<u64>>>,
+    /// The edges the file writes as the chord of the arc they are ([`Builder::chord_arcs`]).
+    chords: HashMap<u64, chords::ChordArc>,
 }
 
 impl<'b, 'a> Builder<'b, 'a> {
@@ -805,6 +808,7 @@ impl<'b, 'a> Builder<'b, 'a> {
             #[cfg(test)]
             edge_partner_probes: 0,
             curveless_edge_faces: None,
+            chords: HashMap::new(),
         }
     }
 
@@ -857,6 +861,9 @@ impl<'b, 'a> Builder<'b, 'a> {
                 return Err(format!("edge #{id}: an edge with no curve that closes on one vertex"));
             }
             (self.curve_from_faces(id, vs, ve)?, false)
+        } else if let Some(arc) = self.chords.get(&id).filter(|_| !full) {
+            self.asm.chords_rounded += 1;
+            (arc.mapped(), false)
         } else {
             let curve = self.edge_geometry(rid(p.get(3), "edge geometry")?, 0)?;
             let mapped = map_edge(&curve, ps, pe, same_sense, closed, full, self.asm.tol).map_err(|m| format!("edge #{id}: {m}"))?;
@@ -1618,6 +1625,8 @@ impl<'b, 'a> Builder<'b, 'a> {
     /// The faces of shell `id` but those `left_out`, and whether any was left out.
     fn shell(&mut self, id: u64, left_out: &HashSet<u64>) -> R<(Vec<(u32, bool)>, bool)> {
         let (faces, flip) = shell_faces(self.ex, id)?;
+        let arcs = self.chord_arcs(&faces);
+        self.chords.extend(arcs);
         let mut out = Vec::with_capacity(faces.len());
         let mut skipped = false;
         for f in faces {
@@ -2433,29 +2442,40 @@ pub(crate) fn replicate(parent: &Curve, t: &Transform, depth: usize) -> R<Curve>
 /// The entities the EDGE_LOOPs of face entity `face` (an ADVANCED_FACE or FACE_SURFACE) use,
 /// through nested ORIENTED_EDGEs and SEAM_EDGEs to the EDGE_CURVE, in loop order.
 fn face_edge_loops(ex: &Exchange, face: &Entity) -> Vec<Vec<u64>> {
+    face_edge_uses(ex, face).into_iter().map(|l| l.into_iter().map(|(edge, _)| edge).collect()).collect()
+}
+
+/// [`face_edge_loops`], each edge with whether its loop runs from the EDGE_CURVE's start to its
+/// end, by the orientations of its ORIENTED_EDGEs and of the loop's bound.
+fn face_edge_uses(ex: &Exchange, face: &Entity) -> Vec<Vec<(u64, bool)>> {
     let mut out = Vec::new();
     let bounds = face.params().get(1).and_then(Param::as_list).unwrap_or_default();
     for bound in bounds.iter().filter_map(Param::as_ref_id) {
-        let Some(lp) = ex.get(bound).and_then(|b| b.params().get(1)).and_then(Param::as_ref_id).and_then(|l| ex.get(l)) else {
+        let Some(bound) = ex.get(bound) else { continue };
+        let Some(lp) = bound.params().get(1).and_then(Param::as_ref_id).and_then(|l| ex.get(l)) else {
             continue;
         };
+        let forward = bound.params().get(2).and_then(Param::as_bool).unwrap_or(true);
         if lp.name() != "EDGE_LOOP" {
             continue;
         }
         let uses = lp.params().get(1).and_then(Param::as_list).unwrap_or_default();
         let mut edges = Vec::new();
         for u in uses.iter().filter_map(Param::as_ref_id) {
-            let mut edge = u;
+            let (mut edge, mut along) = (u, forward);
             for _ in 0..=MAX_NESTING {
                 match ex.get(edge) {
                     Some(o) if matches!(o.name(), "ORIENTED_EDGE" | "SEAM_EDGE") => match o.params().get(3).and_then(Param::as_ref_id) {
-                        Some(inner) => edge = inner,
+                        Some(inner) => {
+                            edge = inner;
+                            along = along == o.params().get(4).and_then(Param::as_bool).unwrap_or(true);
+                        }
                         None => break,
                     },
                     _ => break,
                 }
             }
-            edges.push(edge);
+            edges.push((edge, along));
         }
         out.push(edges);
     }
