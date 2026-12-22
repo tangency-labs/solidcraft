@@ -1365,6 +1365,7 @@ mod tests {
 
     #[test]
     fn selection_preview_keeps_its_projection_and_twist_centre_until_device_loss() {
+        use solidcraft_viewport::vec::Vec3Ops as _;
         let mut h = crate::scenario::Harness::new();
         let app = &mut h.app;
         for (name, x) in [("A", 0), ("B", 80)] {
