@@ -1229,8 +1229,8 @@ impl OffsetExecutive {
             );
             match made {
                 // a section that cannot be made is no reason against a segment proved on this
-                // face: the result is judged with it
-                Err(e) if straight && !e.is_cancelled() => None,
+                // face: the result is judged with it. A defect is, and is passed on.
+                Err(e) if straight && !e.is_cancelled() && !e.is_defect() => None,
                 made => made?,
             }
         };
@@ -2109,32 +2109,38 @@ fn three_planes(planes: [(Point3, Vec3); 3]) -> Option<Point3> {
     Some(sum * (1.0 / det))
 }
 
-/// Whether the corner `v0` of `original` is convex: each of its `edges` leaves it inside the
-/// tangent plane there of each of its `faces` (each with the sign that turns its surface's
-/// normal out of the body), or along it within the angle of this `sine`, as an edge between
-/// two tangent faces does. `false` where a direction or a normal is undefined.
+/// For each of the `faces` at the corner `v0` of `original`, the sign that turns its surface's
+/// normal there out of the corner, away from where the corner's `edges` run, as
+/// [`corner_split`] turns its planes. `None` where an edge leaves `v0` outside a face's tangent
+/// plane so turned by more than the angle of this `sine` (two tangent faces share an edge
+/// along it): the corner has convex and concave edges. `None` too where a direction or a
+/// normal is undefined, or a normal is across the edges' sum.
 ///
 /// # Errors
 ///
 /// Those of the topology queries and the evaluations.
-fn convex_corner(
+fn corner_sides(
     kernel: &Kernel,
     original: &Brep,
     v0: VertexId,
     edges: &[EdgeId],
-    faces: &[(FaceId, f64)],
+    faces: &[FaceId],
     sine: f64,
-) -> Result<bool> {
+) -> Result<Option<Vec<f64>>> {
     let mut leaving = Vec::with_capacity(edges.len());
     for &e in edges {
         let Some(d) = edge_turn::leaving(kernel, original, e, v0)? else {
-            return Ok(false);
+            return Ok(None);
         };
         leaving.push(d);
     }
-    for &(f, sign) in faces {
+    let inward = leaving
+        .iter()
+        .fold(Vec3::new(0.0, 0.0, 0.0), |sum, &d| sum + d);
+    let mut signs = Vec::with_capacity(faces.len());
+    for &f in faces {
         let Some(surface) = original.face(f)?.surface.as_ref() else {
-            return Ok(false);
+            return Ok(None);
         };
         // the face's normal where one of its own two edges here ends
         let mut of_face = None;
@@ -2142,7 +2148,7 @@ fn convex_corner(
             of_face = of_face.or(edge::edgeuse_of_face(original, e, Some(f))?);
         }
         let Some(u) = of_face else {
-            return Ok(false);
+            return Ok(None);
         };
         let at_v0 = if edgeuse_vertex(original, u)? == v0 {
             0.0
@@ -2151,20 +2157,26 @@ fn convex_corner(
         };
         let end = eu3::normalized_evaluate_read_only(kernel, original, u, at_v0, true, false);
         let Some(uv) = ignored_unless_defect(end)? else {
-            return Ok(false);
+            return Ok(None);
         };
         let uv = surface
             .natural_uv_domain_with_nurb(kernel)?
             .clamp_point(Point2::new(uv.point.x, uv.point.y));
         let normal = surface.evaluate_normal(kernel, uv, Side::Left, Side::Left)?;
-        let Ok(outward) = (normal * sign).unitize() else {
-            return Ok(false);
+        let Ok(normal) = normal.unitize() else {
+            return Ok(None);
         };
-        if leaving.iter().any(|&d| outward.dot(d) > sine) {
-            return Ok(false);
+        let side = normal.dot(inward);
+        if side.abs() < EFF_ZERO {
+            return Ok(None);
         }
+        let sign = if side > 0.0 { -1.0 } else { 1.0 };
+        if leaving.iter().any(|&d| sign * normal.dot(d) > sine) {
+            return Ok(None);
+        }
+        signs.push(sign);
     }
-    Ok(true)
+    Ok(Some(signs))
 }
 
 /// How a corner of the original splits in the offset (see
@@ -4027,9 +4039,9 @@ impl OffsetExecutive {
     /// changes the operation's outcome or names an intermediate body's ids.
     /// Generalization of [`corner_split`] to a 4-face, 4-edge corner where one or more
     /// faces are curved (e.g. a chamfer blend meeting a plane, cylinder, and cone).
-    /// Like it, only at a convex corner ([`convex_corner`]): at one with a concave edge (a
-    /// block's corner a loft wall flares out from) an end inside the fourth face's offset may
-    /// be the one the offset leaves out.
+    /// Like it, only where the corner's edges are all convex, or all concave as in a pocket
+    /// ([`corner_sides`]): at one with both (a block's corner a loft wall flares out from) an end
+    /// inside the fourth face's offset may be the one the offset leaves out.
     #[allow(clippy::too_many_lines)]
     fn curved_corner_split(
         &mut self,
@@ -4087,27 +4099,13 @@ impl OffsetExecutive {
         if all_planar {
             return Ok(None);
         }
-        // out of the body: the offset's surface runs as the input's, whose normal points into
-        // the body where the face stands the other way round on it (solidcore#3776: a loft's
-        // walls, whose corner then split between the wrong two faces)
-        let mut outward_signs = Vec::with_capacity(4);
-        for &f in &faces {
-            let outside = face2::outer_faceuse(original, f)?;
-            outward_signs.push(if outside == face2::upward_faceuse(original, f)? {
-                1.0
-            } else {
-                -1.0
-            });
-        }
-        let around: Vec<(FaceId, f64)> = faces
-            .iter()
-            .copied()
-            .zip(outward_signs.iter().copied())
-            .collect();
+        // out of the corner: the offset's surface runs as the input's, whose normal points
+        // either way (solidcore#3776: a loft's walls, whose corner then split between the wrong
+        // two faces)
         let sine = det::sin(self.tangency_tol_degrees().to_radians());
-        if !convex_corner(kernel, original, v0, &edges, &around, sine)? {
+        let Some(outward_signs) = corner_sides(kernel, original, v0, &edges, &faces, sine)? else {
             return Ok(None);
-        }
+        };
 
         let mut edge_end_pts: Vec<Point3> = Vec::new();
         let mut max_margin = 0.0_f64;

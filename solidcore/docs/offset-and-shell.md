@@ -591,11 +591,11 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
 - **A corner of four faces** opens in the offset into two corners and an edge between them. Which
   two faces that edge joins, the offsets decide: each end is where three of them meet and lies
   inside the fourth (`corner_split` for four planes, `curved_corner_split` where a face is
-  curved, `step_gaps.rs`). That reading holds at a convex corner only, where every edge leaves
-  the vertex inside, or along, the tangent plane of every face (`convex_corner`), "inside" taken
-  against the face's side out of the body, not its surface's normal: a loft's walls can stand
-  reversed on their surfaces. At a corner with a concave edge the ends the edges' own offsets have
-  are kept.
+  curved, `step_gaps.rs`). That reading holds where the edges are all convex, or all concave as in
+  a pocket: every edge then leaves the vertex on one side of, or along, the tangent plane of every
+  face (`corner_sides`). "Inside" is that side, not the one a surface's normal gives: a loft's
+  walls can stand reversed on their surfaces. At a corner with convex and concave edges the ends
+  the edges' own offsets have are kept.
 - **The loop gaps** (`offset_executive/step_gaps.rs`, `close_loop_gaps`): where an input vertex's
   faces' offsets do not meet in one point, a face's loop has a gap between its two edges at the
   vertex. Where the gap's end lies on the other edge, that edge is trimmed to it and the vertex
