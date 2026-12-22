@@ -77,7 +77,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("standard: iso|asme → the drawing's GD&T standard, saved with it, and needs_attention: frames it refuses (concentricity and symmetry are ISO only). Unset, a drawing on an ISO 216 A-size first sheet reads as ISO, any other as ASME. One undo step if changed."),
     CommandSpec::new(CHOICES, "GD&T Choices", crate::checked!("drawing.gdt.choices", choices_of))
         .icon("inspect").in_drawing().noundo().doc_only().contract(&CHOICES_CONTRACT).output(output_schema_for::<ChoicesResult>)
-        .params("pick: surface (an edge or a face) | size (a size dimension); characteristic → the drawing's standard, each characteristic with why_not when the pick or standard refuses it, the options (diameter, material, projected, datums) with why_not, needs_datum, the datum letters on the drawing and the next free one. Read-only."),
+        .params("pick: surface (an edge or a face) | diameter (a cylinder's or a circular edge's diameter dimension, which also takes runout, of the surface it measures) | size (any other size dimension); characteristic → the drawing's standard, each characteristic with why_not when the pick or standard refuses it, the options (diameter, material, projected, datums) with why_not, needs_datum, the datum letters on the drawing and the next free one. Read-only."),
 ];
 
 fn json(value: impl serde::Serialize) -> Result<Value> {
@@ -130,7 +130,7 @@ fn datums(record: &Drawing, given: &[DatumRefParam], cmd: &str) -> Result<Vec<Da
 }
 
 fn check_frame(record: &Drawing, frame: &FeatureFrame, cmd: &str) -> Result<()> {
-    frame.frame(record.gdt_standard_in_use()).validate().map_err(|e| bad(cmd, e.0))?;
+    record.check_frame(frame).map_err(|e| bad(cmd, e.0))?;
     Ok(())
 }
 
@@ -423,6 +423,7 @@ fn choices_of(s: &mut Session, p: &Value) -> Result<Value> {
     let feature = match request.pick {
         PickKind::Surface => Feature::Surface,
         PickKind::Size => Feature::DerivedFeatureOfSize,
+        PickKind::Diameter => Feature::DiameterOfSize,
     };
     let found = choices(standard, feature, request.characteristic.0);
     let name = |c: Characteristic| serde_json::to_value(c).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();

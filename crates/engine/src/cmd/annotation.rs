@@ -26,10 +26,10 @@ use super::drawing_dimension::status_words;
 use crate::params::bad;
 use crate::schema::annotation::{
     ChangeResult, ChoicesParams, ChoicesResult, DatumAddParams, DatumEditParams, DatumParams, FrameAddParams, FrameEditParams, FrameParams,
-    ItemResult, KindParam, ListParams, ListResult, ModelControlsParam, PlaneAddParams, PlaneEditParams, PlaneListParams, PlaneListResult,
-    PlaneOnParam, PlaneParams, PlaneResult, ReferenceResult, StandardParams, StandardResult,
+    ItemResult, KindParam, ListParams, ListResult, ModelControlsParam, ModelPickKind, PlaneAddParams, PlaneEditParams, PlaneListParams,
+    PlaneListResult, PlaneOnParam, PlaneParams, PlaneResult, ReferenceResult, StandardParams, StandardResult,
 };
-use crate::schema::drawing_gdt::{ChoiceResult, DatumRefParam, PickKind, standard_word};
+use crate::schema::drawing_gdt::{ChoiceResult, DatumRefParam, standard_word};
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, Result, Session};
 
@@ -653,8 +653,8 @@ fn choices_of(s: &mut Session, p: &Value) -> Result<Value> {
     let request: ChoicesParams = crate::schema::read(CHOICES, p)?;
     let standard = standard_of(s, request.component);
     let feature = match request.pick {
-        PickKind::Surface => Feature::Surface,
-        PickKind::Size => Feature::DerivedFeatureOfSize,
+        ModelPickKind::Surface => Feature::Surface,
+        ModelPickKind::Size => Feature::DerivedFeatureOfSize,
     };
     let found = choices(standard, feature, request.characteristic.0);
     let name = |c: Characteristic| serde_json::to_value(c).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_default();

@@ -3984,6 +3984,46 @@ fn every_placed_annotation_drags_like_a_note() {
     assert!(h.app.session.drawing("drawing.inspect").unwrap().view(right).unwrap().label.as_ref().unwrap().offset.is_none(), "undo puts it back");
 }
 
+/// The Feature Control Frame tool on a turned part's Ø dimension (#35504): the type list offers
+/// runout there, and Finish adds the frame on the dimension.
+#[test]
+fn the_frame_tool_offers_runout_on_a_diameter_dimension() {
+    use solidcraft_engine::{doc::drawing::gdt::Controls, geom::gdt::Characteristic};
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1280, "height": 720}));
+    h.app.run("solid.cylinder", json!({"diameter": 20, "height": 40})).unwrap();
+    h.app.run("drawing.create", json!({})).unwrap();
+    let front = h.app.run("drawing.view.base", json!({"sheet": "Sheet 1", "scale": "2:1", "position_mm": [140, 180]})).unwrap()["view"].clone();
+    let dimension = h.app.run("drawing.dimension.add", json!({"view": front, "kind": {"cylinder": {"face": [10, 0, 20]}}})).unwrap();
+    let dimension = solidcraft_engine::doc::ids::decode(dimension["dimension"].as_str().unwrap()).unwrap();
+    h.app.run("drawing.gdt.datum.add", json!({"view": front, "controls": {"edge": [0, -10, 0]}, "at": [0, -60]})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.gdt"));
+    h.frames(4);
+    let (text, _) = text_of(&mut h, dimension);
+    h.step(&json!({"click": on_screen(text.x, text.y)})).unwrap();
+    h.step(&json!({"click": on_screen(230.0, 200.0)})).unwrap();
+    h.frames(4);
+    let press = |h: &mut Harness, name: &str| {
+        let at = crate::scenario::rect_of(name).unwrap_or_else(|| panic!("missing {name}")).center();
+        h.step(&json!({"click": [at.x, at.y]})).unwrap();
+        h.frames(4);
+    };
+    press(&mut h, "drawing:gdt:type");
+    h.step(&json!({"text": "runout"})).unwrap();
+    h.frames(4);
+    press(&mut h, "drawing:gdt:type:circular_runout");
+    press(&mut h, "drawing:gdt:datum:0");
+    press(&mut h, "drawing:gdt:datum:0:A");
+    press_finish(&mut h);
+    h.frames(4);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+    let frames: Vec<_> = drawing.feature_frames.iter().map(|f| (f.controls.clone(), f.characteristic)).collect();
+    assert_eq!(frames, [(Controls::Dimension(dimension), Characteristic::CircularRunout)]);
+}
+
 /// A balloon drags as a note does, its leader still on the part it numbers: one undo step, and the
 /// undo puts it back.
 #[test]

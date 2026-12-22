@@ -4,8 +4,10 @@
 //! - **What it controls** ([`Controls`]): a line of a view's model, saved by name as a dimension's
 //!   reference is: an edge (a face seen edge-on is drawn by one), or the outline of a curved face (a
 //!   cylinder seen side on); or a size dimension of the drawing, whose feature of size it controls.
-//!   An edge or an outline is a surface; a size dimension is a derived feature of size. That is the
-//!   only thing that decides [`gdt::Feature`], so the frame's grammar follows its pick.
+//!   An edge or an outline is a surface; a size dimension is a derived feature of size, except that
+//!   runout on a diameter dimension ([`is_diameter`]) controls the surface of revolution the diameter
+//!   measures (#35504). That is the only thing that decides [`gdt::Feature`], so the frame's grammar
+//!   follows its pick.
 //! - **The place** is on paper, in millimetres from its view's centre, as a balloon's is: it moves
 //!   with the view, not with the model. A frame's place is its lower-left corner; a datum's is the
 //!   middle of its box's lower side, where the leader to its triangle starts.
@@ -80,20 +82,19 @@ impl Controls {
             _ => None,
         }
     }
-
-    /// What its grammar treats it as: a surface, or a size dimension's derived feature of size.
-    pub fn feature(&self) -> Feature {
-        match self {
-            Controls::Dimension(_) => Feature::DerivedFeatureOfSize,
-            Controls::Edge { .. } | Controls::Face { .. } => Feature::Surface,
-        }
-    }
 }
 
 /// Whether a dimension of `kind` measures a size: a feature of size a frame can control. Angles and
 /// sets of dimensions do not.
 pub fn is_size(kind: &DimensionKind) -> bool {
     !matches!(kind, DimensionKind::Angle { .. } | DimensionKind::Chain { .. } | DimensionKind::Baseline { .. } | DimensionKind::Ordinate { .. })
+}
+
+/// Whether a dimension of `kind` gives the diameter of a cylinder or of a circular edge: the sizes a
+/// runout frame can sit at. A radius, a length, a sphere's or a cone's size and a cut-out of a flat
+/// pattern do not.
+pub fn is_diameter(kind: &DimensionKind) -> bool {
+    matches!(kind, DimensionKind::Cylinder { .. } | DimensionKind::Radial { diameter: true, .. })
 }
 
 /// One feature control frame on a view.
@@ -122,12 +123,16 @@ impl Record for FeatureFrame {
 }
 
 impl FeatureFrame {
-    /// The frame as [`gdt`] reads it, in `standard`.
+    /// The frame as [`gdt`] writes and draws it, in `standard`. Its dimension's kind is not looked at
+    /// here: [`Drawing::check_frame`] does, so a frame whose dimension changed is still drawn.
     pub fn frame(&self, standard: Standard) -> gdt::Frame {
         gdt::Frame {
             standard,
             characteristic: self.characteristic,
-            feature: self.controls.feature(),
+            feature: match self.controls {
+                Controls::Dimension(_) => Feature::DiameterOfSize,
+                Controls::Edge { .. } | Controls::Face { .. } => Feature::Surface,
+            },
             zone: self.zone.clone(),
             datums: self.datums.clone(),
         }
@@ -216,14 +221,27 @@ impl Drawing {
         self.feature_frames.iter().filter(|f| f.datums.iter().any(|d| d.identifier == letters)).map(|f| f.id).collect()
     }
 
+    /// What `controls` is to a frame's grammar: a surface, a diameter dimension, or another size.
+    pub fn controlled_feature(&self, controls: &Controls) -> Feature {
+        match controls {
+            Controls::Dimension(id) if self.dimension(*id).is_some_and(|d| is_diameter(&d.kind)) => Feature::DiameterOfSize,
+            Controls::Dimension(_) => Feature::DerivedFeatureOfSize,
+            Controls::Edge { .. } | Controls::Face { .. } => Feature::Surface,
+        }
+    }
+
+    /// Whether the drawing's standard and what `frame` controls allow it, and why not.
+    pub fn check_frame(&self, frame: &FeatureFrame) -> gdt::Result<()> {
+        gdt::Frame { feature: self.controlled_feature(&frame.controls), ..frame.frame(self.gdt_standard_in_use()) }.validate()
+    }
+
     /// What needs attention in the drawing's GD&T apart from lost references, in id order: frames
     /// naming a letter no datum feature has, frames whose grammar their standard or pick refuses,
     /// and datum features repeating a letter.
     pub fn gdt_findings(&self) -> Vec<Attention> {
-        let standard = self.gdt_standard_in_use();
         let mut out = Vec::new();
         for frame in &self.feature_frames {
-            if let Err(why) = frame.frame(standard).validate() {
+            if let Err(why) = self.check_frame(frame) {
                 out.push(Attention::InvalidFrame { frame: frame.id, why: why.0.into() });
             }
             for datum in &frame.datums {
