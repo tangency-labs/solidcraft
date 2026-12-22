@@ -3967,6 +3967,16 @@ impl<'target> FilletSession<'target> {
         self.objects.roll_over_ends = ends;
     }
 
+    /// Not upstream: the session builds the pieces of edges split where their ball's contact
+    /// crosses a tangent seam ([`crate::blend::contact_crossings`]). Only then do its solvers
+    /// take the roll-over's and corners' handling of a piece's end on that seam
+    /// ([`crate::blend::fillet_solver::p1::FilletSolver::seam_split`]); every other session
+    /// rolls over and builds corners as before. Off by default. Set it before
+    /// [`Self::create_corners`], which rolls the rounds over.
+    pub fn set_seam_split(&mut self, on: bool) {
+        self.executive.seam_split = on;
+    }
+
     /// Not the fork's (owner 2026-12-06: overflow builds): whether a concave blend (one that
     /// adds material) whose rail runs off its face across convex rims is trimmed by the
     /// planar walls beyond them (keep-surface overflow) instead of refused as a concave
