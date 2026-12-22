@@ -444,3 +444,48 @@ fn the_ribbons_add_drawing_revision_adds_a_row() {
     assert_eq!((revisions(&shown), shown["next"].as_str()), (vec!["1"], Some("2")), "{shown}");
     assert_eq!(shown["rows"][0]["description"], json!("First issue"), "{shown}");
 }
+
+/// Sets how the drawing's dates print.
+fn dates_as(s: &mut Session, format: &str) {
+    let mut record = s.execute("drawing.inspect", &json!({})).unwrap()["profile"].clone();
+    record["date"] = json!(format);
+    s.execute("drawing.set", &json!({"profile": record})).unwrap();
+}
+
+/// A row's date typed over in the drawing's format (#22084) is saved as a day, as a new row's is.
+#[test]
+fn a_date_edited_in_the_drawings_format_is_saved_as_a_day() {
+    let mut s = drawing_session();
+    dates_as(&mut s, "day_month_year_slash");
+    let row = add(&mut s, json!({}));
+    let edited = run(&mut s, EDIT, json!({"row": row, "set": {"date": "03/04/2026"}}));
+    assert_eq!(edited["rows"][0]["date"], "2026-04-03");
+}
+
+/// A revision issued with a date in the drawing's format (#22084) is saved with a day.
+#[test]
+fn a_date_issued_in_the_drawings_format_is_saved_as_a_day() {
+    let mut s = drawing_session();
+    dates_as(&mut s, "month_day_year_slash");
+    let issued = run(&mut s, REVISE, json!({"set": {"date": "03/04/2026"}}));
+    assert_eq!(issued["rows"][0]["date"], "2026-03-04");
+}
+
+/// The revision table on the sheet prints a saved day in the drawing's format (#22084), and in the
+/// new one when the format changes.
+#[test]
+fn the_revision_table_prints_its_dates_in_the_drawings_format() {
+    use solidcraft_geom::paper::{Item, ObjectKind};
+    let mut s = drawing_session();
+    add(&mut s, json!({"date": "2026-04-03"}));
+    s.execute("drawing.table.add", &json!({"sheet": "Sheet 1", "kind": "revision"})).unwrap();
+    for (format, printed) in [("iso", "2026-04-03"), ("day_month_year_slash", "03/04/2026"), ("day_month_year_dot", "03.04.2026")] {
+        dates_as(&mut s, format);
+        let d = s.drawing("test").unwrap().clone();
+        let scene = crate::drawing_scene::build(&s, &d, d.sheets[0].id).unwrap().scene;
+        let table = scene.groups.iter().find(|g| g.kind == ObjectKind::RevisionTable).expect("the table is on the sheet");
+        let texts: Vec<&str> =
+            table.items.iter().filter_map(|item| if let Item::Text(run) = item { Some(run.text.as_str()) } else { None }).collect();
+        assert!(texts.contains(&printed), "{format}: {texts:?}");
+    }
+}
