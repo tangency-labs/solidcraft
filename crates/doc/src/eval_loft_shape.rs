@@ -214,7 +214,7 @@ fn resolved_connector(c: usize, connector: &LoftConnector, sections: &[ShapeSect
 /// Connector `c`'s point `point` on section `s`, `sec`, as the kernel takes it: the segment the
 /// curve's point lies on, and the fraction of that segment's own parameter there (solidcore's
 /// [`kernel::loft_section_point`]).
-fn resolved(c: usize, s: usize, point: &LoftConnectorPoint, sec: &ShapeSection) -> Result<kernel::LoftPoint> {
+pub(super) fn resolved(c: usize, s: usize, point: &LoftConnectorPoint, sec: &ShapeSection) -> Result<kernel::LoftPoint> {
     let id = &point.curve;
     if !(point.at.is_finite() && (0.0..=1.0).contains(&point.at)) {
         return Err(DocError::Invalid(format!("loft connector {}'s point on section {} must be at a fraction from 0 to 1", c + 1, s + 1)));

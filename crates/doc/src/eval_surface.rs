@@ -1167,7 +1167,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             if space_connected && !connectors.is_empty() {
                 let (secs, joins) = space_loft_sections(doc, st, f, sections)?;
                 let points = space_connector_points(doc, st, f, sections, connectors)?;
-                let body = kernel::loft_sheet_space_connected(&secs, &joins, &points, *faced)?;
+                let body = kernel::loft_sheet_space_connected(&secs, &joins, &points, *faced).map_err(space_connected_failure)?;
                 let name = new_name(st, f, 0);
                 st.bodies.push(ModelBody::new(name, body, f.id));
                 stays_a_surface(st, *stays_surface);
@@ -2636,6 +2636,19 @@ pub(super) fn planar_loft_section_in(doc: &Document, raw: &SolvedSketch, compone
     Ok((ss, chain))
 }
 
+/// The error of a Surface Loft with connectors through 3D sketch sections in the user's words. A
+/// loft the kernel fails on is blended when it has no connectors ([`space_loft_blend_note`]), but
+/// the blend takes none, so what failed and what to do is said here. Its refusals, which say so
+/// themselves, and a stop are passed on.
+fn space_connected_failure(e: kernel::KernelError) -> DocError {
+    let refused = e.failed_words().is_none_or(|why| why.starts_with("not supported yet"));
+    DocError::Kernel(if refused || matches!(e, kernel::KernelError::Stopped(_)) {
+        e
+    } else {
+        e.failed_and("; the loft through the sections' own curves failed, and connectors need it: remove them, or redraw the sections so that their curves meet exactly")
+    })
+}
+
 /// Why a Surface Loft through 3D sketch sections without guide rails is blended after all, as
 /// its warning says it, from the error `e` of the loft through the sections' own curves (#32055).
 /// Main blended every such loft, so any refusal of the exact loft falls back to the blend; work
@@ -2800,7 +2813,33 @@ fn space_loft_sections(
     Ok((secs, joins))
 }
 
-/// Each of a surface loft's `connectors` as a point in space on every section (#34055), for
+/// A loft section drawn in a 3D sketch as the loft through 3D sketch curves takes it, in the
+/// frame of `component`: the path of its curves end to end, and for each piece of the path the
+/// curve it is and whether the path runs against that curve's drawn direction (the one a
+/// connector's point on it is stored in).
+///
+/// # Errors
+/// A section that is not one chain of curves meeting end to end, or names a curve its sketch
+/// does not have.
+pub(super) fn space_section_path(
+    doc: &Document,
+    st: &ModelState,
+    component: u64,
+    sec: &SheetSection,
+) -> Result<(kernel::PointPath, Vec<(String, bool)>)> {
+    if sec.profiles.is_some() {
+        return Err(loft_section_chain_error());
+    }
+    let raw = loft_section_sketch(doc, st, sec)?;
+    let mapped = path_in_frame(doc, raw, component)?;
+    let nowhere = Vec3::new(f64::NAN, f64::NAN, f64::NAN);
+    let (path, from) = super::path_points_from(&curves_in(mapped.as_ref(), &sec.curves), nowhere)?.ok_or_else(loft_section_chain_error)?;
+    let curves = from.into_iter().filter_map(|(c, reversed)| Some((sec.curves.get(c)?.clone(), reversed))).collect();
+    Ok((path, curves))
+}
+
+/// Each of a surface loft's `connectors` as a point on every section (#34055), in space and as the
+/// piece of the section it is on and the fraction of that piece (#36244), for
 /// [`kernel::loft_sheet_space_connected`]: on a section drawn in a 3D sketch, the point of its
 /// curve at the fraction `at` of that curve's parameter, in the curve's drawn direction (each
 /// span of the curve an equal share, as on a planar curve of several pieces); on a sketch curve
@@ -2815,7 +2854,7 @@ fn space_connector_points(
     f: &Feature,
     sections: &[SheetSection],
     connectors: &[crate::LoftConnector],
-) -> Result<Vec<Vec<Vec3>>> {
+) -> Result<Vec<Vec<kernel::SpaceLoftPoint>>> {
     let mut out = Vec::with_capacity(connectors.len());
     for (c, connector) in connectors.iter().enumerate() {
         if connector.points.len() != sections.len() {
@@ -2842,20 +2881,27 @@ fn space_connector_points(
                 let p = super::loft_shape::on_curve(&super::loft_shape::curve_pieces(ss, ci), point.at).ok_or_else(lost)?;
                 Ok::<_, DocError>(ss.plane.to_world(p))
             };
-            let at = if section_in_space(st, sec) {
+            let placed = if section_in_space(st, sec) {
                 let mapped = path_in_frame(doc, raw, f.component)?;
                 // A section in space can run on over curves drawn on its sketch's own plane.
-                if mapped.sketch.wire_index(id).is_some() {
+                let at = if mapped.sketch.wire_index(id).is_some() {
                     let path = path_points(&curves_in(mapped.as_ref(), std::slice::from_ref(id)), Vec3::new(f64::NAN, f64::NAN, f64::NAN))?
                         .ok_or_else(lost)?;
                     kernel::space_loft_curve_point(&path, point.at)?.ok_or_else(lost)?
                 } else {
                     on_plane(mapped.as_ref())?
-                }
+                };
+                let (_, curves) = space_section_path(doc, st, f.component, sec)?;
+                let piece = curves.iter().position(|(k, _)| k == id).ok_or_else(lost)?;
+                let against = curves.get(piece).is_some_and(|(_, against)| *against);
+                kernel::SpaceLoftPoint { at, piece, fraction: if against { 1.0 - point.at } else { point.at } }
             } else {
-                on_plane(&planar_loft_section(doc, raw, f, sec)?.0)?
+                let (ss, segs) = planar_loft_section(doc, raw, f, sec)?;
+                let at = on_plane(&ss)?;
+                let place = super::loft_shape::resolved(c, s, point, &super::loft_shape::ShapeSection { ss: &ss, segs: &segs })?;
+                kernel::SpaceLoftPoint { at, piece: place.piece, fraction: place.fraction }
             };
-            points.push(at);
+            points.push(placed);
         }
         out.push(points);
     }
