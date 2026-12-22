@@ -4149,9 +4149,10 @@ fn ruling_frame(
 
 /// Points whose convex hull holds the whole of `seam`, a cone's or cylinder's ruling between
 /// `p0` and `p2`: the two ends of a native line, and of a curve on a cone or cylinder whose
-/// own UV curve keeps its sweep parameter ([`constant_sweep_parameter`]), a ruling by its
-/// definition; every control point of a clamped B-spline with positive weights. `None` for
-/// any other curve, whose course between its ends nothing here encloses.
+/// own UV curve keeps its sweep parameter ([`constant_sweep_parameter`]) and runs along it one
+/// way only ([`runs_one_way`]), a segment of a ruling by its definition; every control point of
+/// a clamped B-spline with positive weights. `None` for any other curve, whose course between
+/// its ends nothing here encloses.
 fn ruling_hull(seam: &Curve, p0: Point3, p2: Point3) -> Option<Vec<Point3>> {
     match seam.kind() {
         CurveKind::Line(_) => Some(vec![p0, p2]),
@@ -4159,7 +4160,9 @@ fn ruling_hull(seam: &Curve, p0: Point3, p2: Point3) -> Option<Vec<Point3>> {
             let SurfaceKind::Cone(cone) = source.surface().kind() else {
                 return None;
             };
-            constant_sweep_parameter(source.uv_curve(), cone.rev.swap_uv()).map(|_| vec![p0, p2])
+            let (uv, swap) = (source.uv_curve(), cone.rev.swap_uv());
+            constant_sweep_parameter(uv, swap)?;
+            runs_one_way(uv, swap).then(|| vec![p0, p2])
         }
         CurveKind::BSpline(spline) => convex_native_net(spline)?
             .cpts()
@@ -4170,6 +4173,20 @@ fn ruling_hull(seam: &Curve, p0: Point3, p2: Point3) -> Option<Vec<Point3>> {
             })
             .collect(),
         _ => None,
+    }
+}
+
+/// Whether `uv`, a constant-angle line ([`constant_sweep_parameter`]), never turns back along
+/// the ruling: a native line, or a spline whose control points run in order along it. One that
+/// turns back can pass its ends, so they do not bound it.
+fn runs_one_way(uv: &Curve, swap_uv: bool) -> bool {
+    match uv.kind() {
+        CurveKind::Line(_) => true,
+        CurveKind::BSpline(spline) => convex_native_net(spline).is_some_and(|net| {
+            let mut at = net.cpts().iter().map(|p| if swap_uv { p.x } else { p.y });
+            at.clone().is_sorted() || at.is_sorted_by(|a, b| a >= b)
+        }),
+        _ => false,
     }
 }
 
