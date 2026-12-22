@@ -4710,18 +4710,17 @@ fn blend_routes(
                 );
             if square_runs {
                 let note = crate::session::note();
+                let asked = Asked {
+                    order,
+                    edges,
+                    each: &each,
+                    edge_turns,
+                    split,
+                };
                 match crate::attempts::run_opt("ops.blend.into_square_walls", || {
-                    round_into_wall::blend_into_walls(
-                        body, order, kind, edges, &each, options, false, split, true,
-                    )
+                    square_walls(body, asked, kind, options)
                 }) {
-                    Ok(Some(made)) => {
-                        return Ok(Blended {
-                            dropped: vec![false; edges.len()],
-                            holes: Vec::new(),
-                            made,
-                        });
-                    }
+                    Ok(Some(made)) => return Ok(made),
                     Err(
                         e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile),
                     ) => return Err(e),
@@ -4901,6 +4900,7 @@ fn crossing_in_turns(
             },
             caps: None,
             whole: kind == Blend::Chamfer,
+            alone: false,
         };
         if let Some((out, made, _)) = in_turns(body, turned, &sequence)? {
             body.take_from(&out);
@@ -5271,6 +5271,7 @@ fn pinched_wall_in_turns(
             },
             caps: None,
             whole: false,
+            alone: false,
         };
         if let Some((out, made, seen)) = in_turns(body, turned, &sequence)? {
             if !body.take_from_unchanged(&out, seen) {
@@ -5438,6 +5439,7 @@ fn turned_over_in_turns(
         },
         caps: None,
         whole: false,
+        alone: false,
     };
     match in_turns(body, turned, &[0, 1]) {
         Ok(Some((out, made, _))) => {
@@ -5554,6 +5556,7 @@ fn sides_turned_over_in_turns(
         },
         caps: None,
         whole: false,
+        alone: false,
     };
     match in_turns(body, turned, &[0, 1]) {
         Ok(Some((out, ..))) => {
@@ -5577,6 +5580,10 @@ struct Turned<'a> {
     caps: Option<f64>,
     /// (#19967) Whether a later turn takes an edge only while its ends are still `body`'s.
     whole: bool,
+    /// Whether each turn is a blend of its own, with every route a blend asked alone has
+    /// ([`InTurn::No`]; [`square_walls`]). A turn must then ask for fewer edges than the blend
+    /// it is a turn of.
+    alone: bool,
 }
 
 /// How each turn of [`in_turns`] builds its asked edges.
@@ -5651,6 +5658,7 @@ fn in_turns(
         build,
         caps,
         whole,
+        alone,
     } = turned;
     let (out, seen) = body.copy_counted()?;
     let mut ends_of = Vec::new();
@@ -5800,7 +5808,7 @@ fn in_turns(
                 &[],
                 Corners::Filled,
                 options,
-                InTurn::Yes,
+                if alone { InTurn::No } else { InTurn::Yes },
                 split,
             )
             .map(|made| made.made),
@@ -5952,6 +5960,7 @@ fn full_round_in_turns(
         },
         caps: Some(radius),
         whole: false,
+        alone: false,
     };
     match in_turns(body, turned, &[0, 1]) {
         Ok(Some((out, made, _))) => {
@@ -5965,6 +5974,86 @@ fn full_round_in_turns(
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. })) => Err(e),
         Ok(None) | Err(_) => Ok(None),
     }
+}
+
+/// The blend `kind` of `asked`, refused as running into walls all square to its face, cut off by
+/// them ([`round_into_wall::blend_into_walls`]). Edges in more than one run of joined edges (a
+/// window's top and bottom edges) are blended a run at a time on a copy of `body`, each run as a
+/// blend of its own on what the ones before it left, so the result is that of a feature per run:
+/// in the body's own edge order, whatever order they were picked in, else the other way round.
+/// `body` takes the result. `None`, `body` untouched, where no such walls are planned or a run
+/// is refused both ways.
+///
+/// # Errors
+/// A blend's cancellation, the session running out of fuel, and [`Error::ChangedMeanwhile`]
+/// where `body` changed while this was built.
+fn square_walls(
+    body: &Body,
+    asked: Asked<'_>,
+    kind: Blend,
+    options: BlendOptions,
+) -> Result<Option<Blended>> {
+    let Asked {
+        order,
+        edges,
+        each,
+        edge_turns,
+        split,
+    } = asked;
+    let blended = |made| Blended {
+        dropped: vec![false; edges.len()],
+        holes: Vec::new(),
+        made,
+    };
+    let Some(&size) = each.first() else {
+        return Ok(None);
+    };
+    let Some(run_of) = round_into_wall::separate_square_runs(body, order, edges, size)? else {
+        return Ok(round_into_wall::blend_into_walls(
+            body, order, kind, edges, each, options, false, split, true,
+        )?
+        .map(blended));
+    };
+    if each.iter().any(|&r| r != size) {
+        return Ok(None);
+    }
+    let Some(places) = native_places(body, order, edges)? else {
+        return Ok(None);
+    };
+    let mut by_place: Vec<(usize, usize)> =
+        places.iter().copied().zip(run_of.iter().copied()).collect();
+    by_place.sort_unstable();
+    let mut sequence: Vec<usize> = Vec::new();
+    for (_, run) in by_place {
+        if !sequence.contains(&run) {
+            sequence.push(run);
+        }
+    }
+    let turn_of: Vec<Option<usize>> = run_of.iter().copied().map(Some).collect();
+    let turned = Turned {
+        places: &places,
+        turn_of: &turn_of,
+        build: TurnBuild::Blend {
+            kind,
+            each,
+            edge_turns,
+            options,
+            split,
+        },
+        caps: None,
+        whole: false,
+        alone: true,
+    };
+    let backwards: Vec<usize> = sequence.iter().rev().copied().collect();
+    for sequence in [sequence, backwards] {
+        if let Some((out, made, seen)) = in_turns(body, turned, &sequence)? {
+            if !body.take_from_unchanged(&out, seen) {
+                return Err(Error::ChangedMeanwhile);
+            }
+            return Ok(Some(blended(made)));
+        }
+    }
+    Ok(None)
 }
 
 /// [`blend_impl`]'s kernel session on `body`; `crossing` as [`blend_on_body`] fills it.

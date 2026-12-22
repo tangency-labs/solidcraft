@@ -6456,6 +6456,12 @@ const CEILING: f64 = 45.0;
 /// that hangs from it, across each inner corner. `cut_at` at the thickness or more is a window
 /// with whole corners.
 fn wall_with_window(m: f64, cut_at: f64) -> Body {
+    wall_with_windows(m, cut_at, &[0.0])
+}
+
+/// [`wall_with_window`]'s wall with such a window centred at each y of `centres` (rising), the
+/// wall reaching 30 past the first and the last.
+fn wall_with_windows(m: f64, cut_at: f64, centres: &[f64]) -> Body {
     use solidcore_ops::sweep::{extrude, Curve, DraftCorner};
     let side = |x: f64| 15.0 + m * x;
     let mut half = vec![[-1.0, side(-1.0)]];
@@ -6465,25 +6471,29 @@ fn wall_with_window(m: f64, cut_at: f64) -> Body {
     } else {
         half.push([3.5, side(3.5)]);
     }
-    let mut points: Vec<[f64; 3]> = half.iter().map(|p| [p[0], -p[1], 15.0]).collect();
-    points.extend(half.iter().rev().map(|p| [p[0], p[1], 15.0]));
-    let outline: Vec<Curve> = (0..points.len())
-        .map(|i| Curve::Line {
-            start: points[i],
-            end: points[(i + 1) % points.len()],
-        })
-        .collect();
-    let window = extrude(
-        &outline,
-        [0.0, 0.0, 1.0],
-        CEILING - 15.0,
-        0.0,
-        DraftCorner::default(),
-        true,
-    )
-    .unwrap();
-    let wall = make_box([0.0, -30.0, 0.0], [WALL, 60.0, 60.0]).unwrap();
-    boolean(wall, window, BooleanOp::Subtract).unwrap().unwrap()
+    let (first, last) = (centres[0], centres[centres.len() - 1]);
+    let mut wall = make_box([0.0, first - 30.0, 0.0], [WALL, last - first + 60.0, 60.0]).unwrap();
+    for y in centres {
+        let mut points: Vec<[f64; 3]> = half.iter().map(|p| [p[0], y - p[1], 15.0]).collect();
+        points.extend(half.iter().rev().map(|p| [p[0], y + p[1], 15.0]));
+        let outline: Vec<Curve> = (0..points.len())
+            .map(|i| Curve::Line {
+                start: points[i],
+                end: points[(i + 1) % points.len()],
+            })
+            .collect();
+        let window = extrude(
+            &outline,
+            [0.0, 0.0, 1.0],
+            CEILING - 15.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        wall = boolean(wall, window, BooleanOp::Subtract).unwrap().unwrap();
+    }
+    wall
 }
 
 /// What an equal chamfer `d` of the window's outer top edge (x = 0, z = 45) takes from
@@ -6749,6 +6759,114 @@ fn a_window_round_past_its_filled_corners_builds_cut_off_by_the_window_s_walls()
             });
             assert_window_blend_cut_off(m, CORNER_CUT_AT, Blend::Round, r, expected, 1e-6);
         }
+    }
+}
+
+/// The edges at `mids` of `b` blended with the last try for square walls, in one feature or
+/// one feature each; the volume taken, the result valid, one solid, its shells as before.
+fn window_blends_removed(
+    b: &Body,
+    mids: &[[f64; 3]],
+    kind: Blend,
+    size: f64,
+    together: bool,
+    what: &str,
+) -> Result<f64, Error> {
+    let before = b.volume(1e-10).unwrap();
+    let shells = common::kernel_copy(b).1.shells().len();
+    let features: Vec<&[[f64; 3]]> = if together {
+        vec![mids]
+    } else {
+        mids.chunks(1).collect()
+    };
+    for picks in features {
+        let last_try = BlendOptions {
+            square_wall_runs: true,
+            ..BlendOptions::default()
+        };
+        let edges: Vec<usize> = picks.iter().map(|m| edge_at(b, *m)).collect();
+        let sizes = vec![size; edges.len()];
+        blend_with(b, kind, &edges, &sizes, &[], Corners::Filled, last_try)?;
+    }
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{what}: {report}");
+    assert_eq!(b.solid_count().unwrap(), 1, "{what}: solids");
+    assert_eq!(
+        common::kernel_copy(b).1.shells().len(),
+        shells,
+        "{what}: shells"
+    );
+    Ok(before - b.volume(1e-10).unwrap())
+}
+
+/// The windows' top and bottom edges blended in ONE feature take what each edge takes alone,
+/// [`window_blend_cut_off_removed`] each (the bottom edge is the top's mirror image), whatever
+/// order they are picked in, and what a feature per edge takes: on one window, and on two with
+/// 4 of wall between them. The blends lie clear of each other, so their volumes add. Built
+/// together, the walls' material given back at one edge undid the blend of the other, and the
+/// solid was wrong without a word (found in the review of solidcraft#34873).
+#[test]
+fn window_blends_of_several_edges_in_one_feature_take_what_each_takes_alone() {
+    fixes();
+    let r = 2.8;
+    let round = |x: f64| r - (r * r - (r - x) * (r - x)).max(0.0).sqrt();
+    // (a chamfer deeper than a hair past the corner cuts builds without the walls)
+    let d = 2.6001;
+    for (kind, size, each) in [
+        (
+            Blend::Round,
+            r,
+            window_blend_cut_off_removed(0.0, CORNER_CUT_AT, r, round),
+        ),
+        (
+            Blend::Chamfer,
+            d,
+            window_chamfer_cut_off_removed(0.0, CORNER_CUT_AT, d),
+        ),
+    ] {
+        for centres in [&[0.0][..], &[-17.0, 17.0]] {
+            let mut mids: Vec<[f64; 3]> = Vec::new();
+            for &y in centres {
+                mids.push([0.0, y, CEILING]);
+                mids.push([0.0, y, 15.0]);
+            }
+            let expected = each * f64::from(u32::try_from(mids.len()).unwrap());
+            let mut turned = mids.clone();
+            turned.reverse();
+            for (picks, together) in [(&mids, true), (&turned, true), (&mids, false)] {
+                let what = format!("{kind:?} windows {centres:?} together {together} {picks:?}");
+                let b = wall_with_windows(0.0, CORNER_CUT_AT, centres);
+                let removed = window_blends_removed(&b, picks, kind, size, together, &what)
+                    .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                println!("{what}: {removed}, expected {expected}");
+                assert!(
+                    (removed - expected).abs() < 1e-6,
+                    "{what}: removed {removed}, expected {expected}"
+                );
+            }
+        }
+    }
+}
+
+/// The window's whole rim, top, bottom and both sides, picked together: the edges share
+/// corners, so they are one blend, and the wall the ceiling's blend would give back holds the
+/// side edges. Refused, the part untouched, as before the last try for square walls.
+#[test]
+fn a_window_s_whole_rim_past_its_filled_corners_is_refused_untouched() {
+    fixes();
+    for kind in [Blend::Round, Blend::Chamfer] {
+        let b = wall_with_window(0.0, CORNER_CUT_AT);
+        let before = b.volume(1e-10).unwrap();
+        let rim = [
+            [0.0, 0.0, CEILING],
+            [0.0, 15.0, 30.0],
+            [0.0, 0.0, 15.0],
+            [0.0, -15.0, 30.0],
+        ];
+        let got = window_blends_removed(&b, &rim, kind, 2.8, true, "rim");
+        println!("rim {kind:?}: {got:?}");
+        assert!(got.is_err(), "{kind:?}: {got:?}");
+        assert!((b.volume(1e-10).unwrap() - before).abs() < 1e-9, "{kind:?}");
     }
 }
 

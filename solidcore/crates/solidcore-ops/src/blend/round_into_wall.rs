@@ -15,7 +15,8 @@
 
 use solidcore::blend::round_into_wall::{plan, WallColumn, WallPiece};
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
-use solidcore::{EntityRef, Vec3};
+use solidcore::topology::{edge, Brep, EdgeId};
+use solidcore::{EntityRef, Kernel, Vec3};
 
 use super::{
     blend_expect, blend_impl_in, done, edge_point, Blend, BlendOptions, Corners, InTurn, SplitEnds,
@@ -151,6 +152,10 @@ pub(super) fn blend_into_walls(
         {
             return Ok(Ok(None));
         }
+        // material given back in one face's column must not undo the blend of another's edge
+        if square_runs && column_holds_another_edge(k, b, &columns, &picked, size)? {
+            return Ok(Ok(None));
+        }
         // (T-7242) a blend refused for no room on its face is built here only where a wall
         // leans over that face: a refusal beside walls square to it stands
         if leaning_only && !columns.iter().any(WallColumn::leans) {
@@ -204,6 +209,109 @@ pub(super) fn blend_into_walls(
         return Err(Error::ChangedMeanwhile);
     }
     Ok(Some(made))
+}
+
+/// Which run of joined edges each of `edges` of `body` (through `order`) is in, as the place in
+/// `edges` of the run's first, where a blend of `size` on them runs into an open run of walls
+/// square to its face and they are more than one run: a window's top and bottom edges. `None`
+/// where no such walls are planned, an edge is concave or not found, or all are one run.
+///
+/// Such edges are built a run at a time ([`super::square_walls`]): [`build`] gives a
+/// column's material back as it was before the blend, and the column of one run's walls holds
+/// the edges of another (the box below a window's ceiling holds its sill), whose blend the
+/// material given back would undo.
+///
+/// # Errors
+/// The kernel's errors reading the edges and planning the walls.
+pub(super) fn separate_square_runs(
+    body: &Body,
+    order: Option<&crate::Order>,
+    edges: &[usize],
+    size: f64,
+) -> Result<Option<Vec<usize>>> {
+    with_body("separate_square_runs", body, |k, b| {
+        let edge_order = order.map_or_else(|| b.edge_list().to_vec(), |o| o.edges.clone());
+        let mut picked = Vec::with_capacity(edges.len());
+        for &i in edges {
+            match edge_order.get(i) {
+                Some(&e) if b.edge_list().contains(&e) => picked.push(e),
+                _ => return Ok(Ok(None)),
+            }
+        }
+        let mut ends = Vec::with_capacity(picked.len());
+        for &e in &picked {
+            if solidcore::blend::fillet_solver::p5::is_concave_edge(k, b, e)? {
+                return Ok(Ok(None));
+            }
+            ends.push([edge::start_vertex(b, e)?, edge::end_vertex(b, e)?]);
+        }
+        let mut run: Vec<usize> = (0..picked.len()).collect();
+        for (i, at) in ends.iter().enumerate() {
+            for (j, other) in ends.iter().enumerate().skip(i + 1) {
+                if !at.iter().flatten().any(|v| other.contains(&Some(*v))) {
+                    continue;
+                }
+                if let (Some(&a), Some(&c)) = (run.get(i), run.get(j)) {
+                    let (first, second) = (a.min(c), a.max(c));
+                    for r in run.iter_mut().filter(|r| **r == second) {
+                        *r = first;
+                    }
+                }
+            }
+        }
+        if run.iter().all(|&r| r == 0) {
+            return Ok(Ok(None));
+        }
+        let square = plan(k, b, &picked, size, true)?
+            .iter()
+            .any(|c| !c.half_spaces.is_empty() && !c.leans());
+        Ok(Ok::<_, Error>(square.then_some(run)))
+    })?
+}
+
+/// Whether a column of an open run of square walls (`columns`) holds part of an edge of
+/// `picked` that is not on the column's face, within the blend's `size` of its outline: the
+/// part given back in that column would undo that edge's blend ([`build`]).
+fn column_holds_another_edge(
+    k: &Kernel,
+    b: &Brep,
+    columns: &[WallColumn],
+    picked: &[EdgeId],
+    size: f64,
+) -> solidcore::Result<bool> {
+    /// Points along the edge, its ends among them.
+    const SAMPLES: u32 = 32;
+    for c in columns {
+        if c.half_spaces.is_empty() || c.leans() {
+            continue;
+        }
+        let [c0, c1, _, c3] = c.box_corners;
+        let sides = [c1 - c0, c3 - c0];
+        for &e in picked {
+            if edge::faces(b, e, None)?.contains(&c.face) {
+                continue;
+            }
+            let interval = edge::interval(b, e)?;
+            // an edge without a curve cannot be shown to stay clear
+            let Some(curve) = edge::curve(b, e)? else {
+                return Ok(true);
+            };
+            for i in 0..=SAMPLES {
+                let s = f64::from(i) / f64::from(SAMPLES);
+                let p = curve.evaluate_point(k, interval.evaluate(s))?;
+                let within = sides.iter().all(|side| {
+                    let long = side.length();
+                    let along = (p - c0).dot(*side) / long;
+                    // (a NaN is taken as within)
+                    !(along < -size || along > long + size)
+                });
+                if within {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    Ok(false)
 }
 
 // whether the tests force the build with open runs' columns to fail, to check the fallback to
