@@ -600,7 +600,7 @@ impl NurbSlot {
                 let mut k = knots.to_vec();
                 (fixup_knot_vector_observed(&mut k, EFF_ZERO_PARAM)
                     && k.iter().zip(knots).all(|(a, b)| a.to_bits() == b.to_bits()))
-                    || overfills_a_knot(&k, knots, degree)
+                    || moves_a_full_break(&k, knots, degree)
             };
             let (p, q) = nurb.degrees();
             nurb.is_compact() && fixed(nurb.u_knots(), p) && fixed(nurb.v_knots(), q)
@@ -619,29 +619,33 @@ impl From<Option<Surface>> for NurbSlot {
     }
 }
 
-/// The most times one knot repeats in `knots`.
-fn most_repeats(knots: &[f64]) -> usize {
+/// Whether the clean-up that made `fixed` of `knots` moved or merged a full break: a knot
+/// repeated `degree` times or more, where the control points of two pieces meet. The points
+/// belong to the breaks they were made for, so such a net keeps its own knots.
+fn moves_a_full_break(fixed: &[f64], knots: &[f64], degree: usize) -> bool {
+    let mut fixed = fixed.iter();
     knots
-        .chunk_by(|a, b| a == b)
-        .map(<[f64]>::len)
-        .max()
-        .unwrap_or(0)
-}
-
-/// Whether the clean-up that made `fixed` of `knots` merged two breaks into a knot that repeats
-/// more than `degree + 1` times. No basis has such a knot, so the control points no longer fit it.
-fn overfills_a_knot(fixed: &[f64], knots: &[f64], degree: usize) -> bool {
-    let most = most_repeats(fixed);
-    most > degree.saturating_add(1) && most > most_repeats(knots)
+        .chunk_by(|a, b| a.to_bits() == b.to_bits())
+        .any(|run| {
+            let moved = fixed
+                .by_ref()
+                .take(run.len())
+                .zip(run)
+                .filter(|(a, b)| a.to_bits() != b.to_bits())
+                .count();
+            moved > 0 && run.len() >= degree.max(2)
+        })
 }
 
 /// [`fixup_knot_vector`] on the knots of a net of this `degree`, left as they were where it
-/// would merge two breaks into a knot no basis has ([`overfills_a_knot`]).
+/// would move a full break ([`moves_a_full_break`]).
 fn fixup_net_knots(knots: &mut [f64], degree: usize) {
     let mut fixed = knots.to_vec();
     fixup_knot_vector(&mut fixed, EFF_ZERO_PARAM);
-    if !overfills_a_knot(&fixed, knots, degree) {
-        knots.copy_from_slice(&fixed);
+    if !moves_a_full_break(&fixed, knots, degree) {
+        for (knot, clean) in knots.iter_mut().zip(fixed) {
+            *knot = clean;
+        }
     }
 }
 
