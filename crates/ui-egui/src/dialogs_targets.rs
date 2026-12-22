@@ -158,9 +158,14 @@ fn profile_body(s: &Session, d: &Dialog) -> Option<String> {
     (inside || solidcraft_engine::joinable_body(s, &body)).then_some(body)
 }
 
-/// [`profile_body`] when it is in a component inside the active one.
-pub(crate) fn inside_body(s: &Session, d: &Dialog) -> Option<String> {
-    profile_body(s, d).filter(|body| !solidcraft_engine::joinable_body(s, body))
+/// The bodies Target Bodies fill in with when the operation is Join, or empty (All) when none
+/// apply or the user cleared Target Bodies: used by automatic operation checks so New Body, Join
+/// and Cut all probe the same target scope (#35310).
+pub(crate) fn join_default_targets(s: &Session, d: &Dialog) -> Vec<String> {
+    if d.auto_targets.cleared {
+        return Vec::new();
+    }
+    default_targets(s, d, crate::op_auto::JOIN).0
 }
 
 /// The bodies Target Bodies fill in with ([`sync`]), and among them each side's To body

@@ -534,6 +534,7 @@ impl BSplineFailure {
             | Self::ControlPointsShort { .. }
             | Self::CurvesNotCoplanar { .. }
             | Self::DegreeBelowCurrent { .. }
+            | Self::DegreeOutside { .. }
             | Self::DegreeTooLarge { .. }
             | Self::DegreeTooLowToReduce { .. }
             | Self::DerivativeCurvesMissing
@@ -571,8 +572,7 @@ impl BSplineFailure {
             | Self::NoFootWithinTolerance { .. }
             | Self::PointOffSurface { .. }
             | Self::SubdivisionCap { .. } => ErrorKind::NotWithinTolerance,
-            Self::DegreeOutside { .. }
-            | Self::EndsApart { .. }
+            Self::EndsApart { .. }
             | Self::EndsCoincide
             | Self::ExpansionChangesCounts
             | Self::Failed(_)
@@ -839,9 +839,28 @@ impl NurbsFailure {
     pub const fn kind(&self) -> ErrorKind {
         match self {
             Self::BSpline(b) => b.kind(),
+            Self::CurveDefinition
+            | Self::Degree
+            | Self::DegreeTooHigh { .. }
+            | Self::DerivativeOrder { .. }
+            | Self::Index
+            | Self::IndexOutOfRange { .. }
+            | Self::Input
+            | Self::Knots
+            | Self::KnotsDecrease { .. }
+            | Self::NoDerivativeRows
+            | Self::Storage
+            | Self::SurfaceDefinition
+            | Self::Weight
+            | Self::WeightOutOfRange { .. } => ErrorKind::InvalidInput,
+            Self::Singular | Self::ZeroDerivative => ErrorKind::Degenerate,
             Self::NotConverged => ErrorKind::NotConverged,
             Self::Parameter | Self::ParameterOutside { .. } => ErrorKind::OutsideDomain,
-            _ => ErrorKind::Failed,
+            Self::CallFailed
+            | Self::Geometry
+            | Self::Memory
+            | Self::Numerical
+            | Self::LinearSolve(_) => ErrorKind::Failed,
         }
     }
 }
@@ -1014,15 +1033,15 @@ mod tests {
     /// they are recorded with (#21871).
     #[test]
     fn b_spline_causes_have_their_class_whatever_their_status() {
+        crate::error::tests::assert_reviewed_class(&[(
+            NurbsFailure::BSpline(BSplineFailure::DegreeOutside {
+                given: 9,
+                min: 1,
+                max: 3,
+            }),
+            ErrorKind::InvalidInput,
+        )]);
         let cases = [
-            (
-                BSplineFailure::DegreeOutside {
-                    given: 9,
-                    min: 1,
-                    max: 3,
-                },
-                ErrorKind::Failed,
-            ),
             (BSplineFailure::EndsCoincide, ErrorKind::Failed),
             (BSplineFailure::ExpansionChangesCounts, ErrorKind::Failed),
             (BSplineFailure::Failed("x"), ErrorKind::Failed),
