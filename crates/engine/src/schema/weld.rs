@@ -985,6 +985,21 @@ mod tests {
         s.execute("edit.redo", &json!({})).unwrap();
         s.execute("browser.visibility", &json!({"folder":"all","visible":true})).unwrap();
         assert_eq!(whole(&s), [(true, true); 2], "Show All shows the beads with the symbols");
+        // a bead hidden alone counts as one change of Show All, and the next finds nothing
+        s.set_weld_hidden(b, true);
+        for n in [1, 0] {
+            assert_eq!(s.execute("browser.visibility", &json!({"folder":"all","visible":true})).unwrap()["changed"], json!(n));
+        }
+        // an Undo worked out ahead, as the window does it, leaves the beads to the Undo itself, so
+        // Redo still hides them
+        ask(&mut s, false);
+        s.ahead().evaluate(&[("edit.undo".into(), json!({}))]).unwrap();
+        assert_eq!(whole(&s)[1], (false, false), "worked out ahead only");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(whole(&s)[1], (true, true));
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(whole(&s)[1], (false, false));
+        s.execute("edit.undo", &json!({})).unwrap();
         // Show all (the browser's) shows a weld symbol hidden by its row's eye too (CodeRabbit on
         // #29397), counted among what it changed
         s.execute("weld.symbol.visibility", &json!({"ids":[b],"visible":false})).unwrap();

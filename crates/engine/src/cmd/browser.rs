@@ -1570,11 +1570,15 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
         }
         (None, None) => return Err(bad(cmd, "`items` or `folder` is required")),
     };
+    // Welds whose beads alone were hidden: one hidden with its symbol is counted by that.
+    let mut beads_shown = 0;
     // Showing all of a kind also shows the browser folders and groups that hold it.
     if visible && let Some(f) = str_(p, "folder") {
         if f == "all" {
             // Everything includes the folders and groups themselves, every weld symbol hidden by
             // its row's eye (#24180 W18), the beads hidden with it, and nothing is isolated.
+            let hidden = s.hidden_weld_beads();
+            beads_shown = s.doc.welds.iter().filter(|w| hidden.contains(&w.id) && !s.visibility.hidden_weld_symbols.contains(&w.id)).count();
             s.visibility.hidden_folders.clear();
             s.visibility.hidden_weld_symbols.clear();
             s.set_hidden_weld_beads(Default::default());
@@ -1602,7 +1606,7 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
         _ => {}
     }
     set_items_visible(s, &items, visible);
-    let changed = Some(before.changed(&s.visibility));
+    let changed = Some(before.changed(&s.visibility).saturating_add(beads_shown));
     s.refresh_display();
     let hidden_by_folder = if visible { still_hidden_by_folder(s, &items) } else { Vec::new() };
     let visibility = VisibilityState::from(&s.visibility);

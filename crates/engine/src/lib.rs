@@ -1807,6 +1807,9 @@ pub struct Session {
     world_cache: std::sync::Mutex<Option<WorldCache>>,
     /// The welds' beads in the view (display only), shared with this session's copies.
     weld_beads: Arc<std::sync::Mutex<weld_beads::WeldBeads>>,
+    /// The welds whose beads a copy hides, once it hid or showed some of its own: a command
+    /// evaluated ahead leaves the beads of the session it copies as they are.
+    copy_hidden_weld_beads: std::sync::Mutex<Option<std::collections::BTreeSet<u64>>>,
     overhang_plate: std::sync::Mutex<Option<view::OverhangPlate>>,
     /// The design the joints were last solved for, as the solve left it, and the model it read
     /// (see [`Session::solve_joints`]).
@@ -2856,6 +2859,7 @@ impl Session {
             play_preview: None,
             world_cache: Default::default(),
             weld_beads: Default::default(),
+            copy_hidden_weld_beads: Default::default(),
             overhang_plate: Default::default(),
             joints_settled: None,
             joint_issues: Default::default(),
@@ -6317,6 +6321,9 @@ impl Session {
                 if let Some(section) = before.section.take() {
                     self.set_section_state(section);
                 }
+                if let Some(hidden) = before.hidden_weld_beads.take() {
+                    self.set_hidden_weld_beads(hidden);
+                }
                 if changed
                     || hidden
                     || self.pending_moves != before.pending_moves
@@ -6741,6 +6748,7 @@ impl Session {
             play_preview: None,
             world_cache: std::sync::Mutex::new(self.world_cache.lock().ok().and_then(|cache| cache.clone())),
             weld_beads: self.weld_beads.clone(),
+            copy_hidden_weld_beads: std::sync::Mutex::new(self.copy_hidden_weld_beads.lock().ok().and_then(|own| own.clone())),
             overhang_plate: Default::default(),
             joints_settled: self.joints_settled.clone(),
             joint_issues: self.joint_issues.clone(),
@@ -6911,6 +6919,7 @@ impl Session {
         Session {
             stop: self.stop.clone(),
             weld_beads: Default::default(),
+            copy_hidden_weld_beads: Default::default(),
             is_copy: true,
             stamp_as: None,
             forms_prototype: None,

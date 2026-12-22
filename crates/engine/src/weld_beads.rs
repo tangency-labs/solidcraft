@@ -1366,11 +1366,24 @@ impl Session {
 
     /// Whether weld `id`'s beads are hidden (its own eye).
     pub fn weld_hidden(&self, id: u64) -> bool {
+        if let Some(own) = self.copy_hidden_weld_beads() {
+            return own.contains(&id);
+        }
         self.weld_beads.lock().is_ok_and(|held| held.hidden.contains(&id))
     }
 
     /// Hide or show weld `id`'s beads.
     pub fn set_weld_hidden(&self, id: u64, hidden: bool) {
+        if self.is_copy {
+            let mut all = self.hidden_weld_beads();
+            if hidden {
+                all.insert(id);
+            } else {
+                all.remove(&id);
+            }
+            self.set_hidden_weld_beads(all);
+            return;
+        }
         if let Ok(mut held) = self.weld_beads.lock() {
             if hidden {
                 held.hidden.insert(id);
@@ -1382,14 +1395,31 @@ impl Session {
 
     /// The welds whose own beads are hidden, as an undo step keeps them.
     pub fn hidden_weld_beads(&self) -> BTreeSet<u64> {
+        if let Some(own) = self.copy_hidden_weld_beads() {
+            return own;
+        }
         self.weld_beads.lock().map(|held| held.hidden.clone()).unwrap_or_default()
     }
 
     /// Hide the beads of exactly the welds `hidden`: what [`Session::hidden_weld_beads`] gave.
     pub fn set_hidden_weld_beads(&self, hidden: BTreeSet<u64>) {
+        if self.is_copy {
+            if let Ok(mut own) = self.copy_hidden_weld_beads.lock() {
+                *own = Some(hidden);
+            }
+            return;
+        }
         if let Ok(mut held) = self.weld_beads.lock() {
             held.hidden = hidden;
         }
+    }
+
+    /// What a copy hides of its own, once it changed that; none for a session that is no copy.
+    fn copy_hidden_weld_beads(&self) -> Option<BTreeSet<u64>> {
+        if !self.is_copy {
+            return None;
+        }
+        self.copy_hidden_weld_beads.lock().ok().and_then(|own| own.clone())
     }
 
     /// Whether the Welds folder's eye is closed.

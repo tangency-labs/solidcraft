@@ -1756,7 +1756,8 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
             || !vis.hidden_folders.is_empty()
             || !vis.hidden_origin.is_empty()
             || !vis.hidden_joints.is_empty()
-            || !vis.hidden_weld_symbols.is_empty();
+            || !vis.hidden_weld_symbols.is_empty()
+            || app.session.doc.welds.iter().any(|w| app.session.weld_hidden(w.id));
         let show_all_key = crate::keymap::display_for(app, "browser.show_all").unwrap_or_default();
         v.push(act("ui.showAll", "Show All", "eye").key(&show_all_key).on(anything_hidden));
         // Flips what shows and what is hidden, for working on the hidden parts and back.
