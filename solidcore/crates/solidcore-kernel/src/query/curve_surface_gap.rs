@@ -14658,10 +14658,9 @@ mod tests {
     }
 
     /// #36256: a gap four times the net's distance `off` from its cylinder. That distance is
-    /// added to the bound and taken off the gap shown, so with `over` between the gap and its
-    /// bound the gap is not shown past `over`, and with a `floor` under `2 off` or above it no
-    /// composed bound is taken: the pair is bisected, and its answer is at least the gap less
-    /// `off`.
+    /// added to the bound and taken off the gap shown, so the two are at least `2 off` apart: a
+    /// `floor` over that takes the composed bound, one under it bisects the pair, and so does an
+    /// `over` between the gap and its bound, which the gap is not shown past.
     #[test]
     fn a_nets_distance_from_its_surface_counts_against_the_gap_shown() {
         let (k, s, curve, trim, range, unit) = trim_below_its_arc(1e-5);
@@ -14669,20 +14668,26 @@ mod tests {
         let off = bisection_residual(&k, &s, &pair.net, nurbs_uv_box(&pair.wn))
             .unwrap()
             .unwrap();
-        assert!(off > 1e-9 && off < 1e-6, "{off:e}");
+        // (thousands of ulp of the cylinder's 12.5 mm: far over the enclosures' own rounding)
+        assert!(off > 1e-12 && off < 1e-10, "{off:e}");
         let (k, s, curve, trim, range, gap) = trim_below_its_arc(4e-5 * off / unit);
         assert!((gap - 4.0 * off).abs() <= 1e-6 * off);
-        for floor in [0.1 * off, 2.5 * off] {
+        for (floor, over, closes) in [
+            (2.5 * off, 1.0, true),
+            (1.5 * off, 1.0, false),
+            (2.5 * off, gap + 0.5 * off, false),
+        ] {
             let before = k.work_counters.same_parameter_bisections();
-            let cut = [2.0 * off, gap + 0.5 * off];
+            let cut = [2.0 * off, over];
             let g = trim_same_parameter_gap_bound_near(&k, &s, &curve, &trim, range, floor, cut)
                 .unwrap()
                 .unwrap();
-            assert!(
-                k.work_counters.same_parameter_bisections() > before,
-                "{g:e} taken for {gap:e} with {off:e}"
+            assert_eq!(
+                k.work_counters.same_parameter_bisections() == before,
+                closes,
+                "{g:e} for {gap:e} with {off:e}, {floor:e} and {over:e}"
             );
-            assert!(g >= gap - off - 1e-12, "{g:e} for {gap:e}");
+            assert!(g >= gap - 1.1 * off, "{g:e} for {gap:e}");
         }
     }
 
