@@ -4712,6 +4712,7 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
             | FeatureKind::SheetHem { .. }
             | FeatureKind::SheetPath { .. }
             | FeatureKind::SheetConvert { .. }
+            | FeatureKind::SheetRecognize { .. }
             | FeatureKind::SheetSurfaceConvert { .. }
     ) {
         // Saved bends that stop short of a sharp corner left its tip loose beside their bend relief:
