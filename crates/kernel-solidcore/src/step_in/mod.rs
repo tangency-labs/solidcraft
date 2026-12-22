@@ -440,6 +440,9 @@ struct Reader {
     read_parts: Vec<(u64, bool, M4, Vec<usize>)>,
     /// The walk stopped at [`MAX_BODIES`]: some solids were left out without a trace in the tree.
     bodies_cut: bool,
+    /// Read closed-shell `SHELL_BASED_SURFACE_MODEL` entities as closed surface bodies (`true`)
+    /// rather than legacy solids (`false`, for designs saved before #35269).
+    pub(super) closed_surface_models: bool,
 }
 
 impl Reader {
@@ -495,6 +498,7 @@ impl Reader {
             stated: Vec::new(),
             read_parts: Vec::new(),
             bodies_cut: false,
+            closed_surface_models: true,
         }
     }
 
@@ -1277,7 +1281,7 @@ impl Reader {
                 Some(part) => parallel::Source::Oriented(part.clone()),
                 None => {
                     reading.insert(item);
-                    parallel::Source::Item { item, units }
+                    if self.closed_surface_models { parallel::Source::Item { item, units } } else { parallel::Source::LegacyItem { item, units } }
                 }
             };
             sources.push((i, item, placement, Some(jobs.len())));
@@ -1311,7 +1315,8 @@ impl Reader {
                     let source = match self.oriented.get(&item) {
                         Some(part) => parallel::Source::Oriented(part.clone()),
                         None => match self.plan.get(i) {
-                            Some(p) => parallel::Source::Item { item, units: p.units },
+                            Some(p) if self.closed_surface_models => parallel::Source::Item { item, units: p.units },
+                            Some(p) => parallel::Source::LegacyItem { item, units: p.units },
                             None => continue,
                         },
                     };
@@ -1339,8 +1344,11 @@ impl Reader {
                             self.note(kind, Some(item), faces, format!("{label}: {f}"));
                         }
                         // A declared surface is open by definition; the note is for a solid or a
-                        // closed shell whose faces do not close.
-                        if !part.closed && part.refused.is_none() && !declared_open(&ex, item) {
+                        // closed shell whose faces do not close. A closed shell in a
+                        // SHELL_BASED_SURFACE_MODEL that closes is a closed surface body, not an
+                        // open body (#35269).
+                        if !part.closed && part.refused.is_none() && !declared_open(&ex, item) && !part.body.topology().open_face_shells().is_empty()
+                        {
                             self.note(IssueKind::OpenBody, Some(item), 0, format!("{label}: imported as an open body (the shell is not closed)"));
                         }
                     }
@@ -2127,14 +2135,28 @@ pub fn step_import_shared(text: &str) -> Result<std::sync::Arc<StepImport>> {
 /// slot, and each placement of a repeated part has its own. The file is parsed and walked once and
 /// only the selected occurrence is converted. A selected read is cached apart from a whole one.
 pub fn step_import_selection_shared(text: &str, body_index: Option<usize>) -> Result<std::sync::Arc<StepImport>> {
-    step_import_selection_with_workers(text, parallel::workers(), body_index)
+    step_import_selection_shared_mode(text, body_index, true)
+}
+
+/// [`step_import_selection_shared`] choosing whether closed-shell `SHELL_BASED_SURFACE_MODEL`
+/// entities stay closed surface bodies (`closed_surface_models == true`) or keep the legacy solid
+/// reading (`false`, for designs saved before #35269).
+pub fn step_import_selection_shared_mode(text: &str, body_index: Option<usize>, closed_surface_models: bool) -> Result<std::sync::Arc<StepImport>> {
+    step_import_selection_with_workers(text, parallel::workers(), body_index, closed_surface_models)
 }
 
 /// [`step_import_shared`] with at most `workers` inner worker threads for solid conversion and
 /// background checks, used when a caller decodes multiple independent imports in parallel so
 /// nested parallelism stays bounded while preserving background check semantics on native targets.
 pub fn step_import_shared_with_workers(text: &str, workers: usize) -> Result<std::sync::Arc<StepImport>> {
-    step_import_selection_with_workers(text, workers, None)
+    step_import_shared_with_workers_mode(text, workers, true)
+}
+
+/// [`step_import_shared_with_workers`] choosing whether closed-shell `SHELL_BASED_SURFACE_MODEL`
+/// entities stay closed surface bodies (`closed_surface_models == true`) or keep the legacy solid
+/// reading (`false`, for designs saved before #35269).
+pub fn step_import_shared_with_workers_mode(text: &str, workers: usize, closed_surface_models: bool) -> Result<std::sync::Arc<StepImport>> {
+    step_import_selection_with_workers(text, workers, None, closed_surface_models)
 }
 
 /// A cache-hit import refreshed to the time stamp of the file being read now: the geometry is
@@ -2174,16 +2196,21 @@ fn pinned_text(text: &str) -> std::borrow::Cow<'_, str> {
     }
 }
 
-fn step_import_selection_with_workers(text: &str, workers: usize, body_index: Option<usize>) -> Result<std::sync::Arc<StepImport>> {
+fn step_import_selection_with_workers(
+    text: &str,
+    workers: usize,
+    body_index: Option<usize>,
+    closed_surface_models: bool,
+) -> Result<std::sync::Arc<StepImport>> {
     let pinned = pinned_text(text);
-    let (key, heal) = (text_key(pinned.as_ref(), body_index), crate::heals_tolerance_defects());
+    let (key, heal) = (text_key_mode(pinned.as_ref(), body_index, closed_surface_models), crate::heals_tolerance_defects());
     if let Some(imp) = recent(key, heal) {
         return Ok(with_file_time_stamp(imp, text));
     }
     let _span = solidcraft_profile::span("import", "step.import");
     // The same bytes read under the same settings by this build before, checked: taken as kept
     // ([`store`]), not read again.
-    let stored = store::find(pinned.as_ref(), body_index, heal);
+    let stored = store::find(pinned.as_ref(), body_index, heal, closed_surface_models);
     // The pinned copy is for the keys alone: let go of it before the file is read.
     drop(pinned);
     if let Some((store, stored_key)) = &stored
@@ -2193,7 +2220,16 @@ fn step_import_selection_with_workers(text: &str, workers: usize, body_index: Op
         remember(key, heal, &imp, text.len() <= KEEP_SMALL_BYTES);
         return Ok(imp);
     }
-    LiveReading::with_selection_mode(text, workers.max(1), cfg!(target_arch = "wasm32"), body_index, Some(key), stored)?.finish_shared()
+    LiveReading::with_selection_mode_options(
+        text,
+        workers.max(1),
+        cfg!(target_arch = "wasm32"),
+        body_index,
+        Some(key),
+        stored,
+        closed_surface_models,
+    )?
+    .finish_shared()
 }
 
 /// The import the recent imports still hold for `key`, read healing its parts or not (`heal`).
@@ -2203,9 +2239,18 @@ fn recent(key: ImportKey, heal: bool) -> Option<Arc<StepImport>> {
 
 /// The cache key of a STEP text and selection: a whole read and a selected one are apart.
 fn text_key(text: &str, body_index: Option<usize>) -> ImportKey {
+    text_key_mode(text, body_index, true)
+}
+
+/// The cache key of a STEP text, selection, and closed-surface-model mode: a whole read, a
+/// selected one, and a legacy solid read are kept apart.
+fn text_key_mode(text: &str, body_index: Option<usize>, closed_surface_models: bool) -> ImportKey {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut h);
+    if !closed_surface_models {
+        "legacy-closed-surface-solid".hash(&mut h);
+    }
     (h.finish(), text.len(), body_index)
 }
 
@@ -2305,7 +2350,7 @@ pub fn step_import(text: &str) -> Result<StepImport> {
 fn step_import_with_workers(text: &str, workers: usize) -> Result<StepImport> {
     let _span = solidcraft_profile::span("import", "step.import");
     let heal = crate::heals_tolerance_defects();
-    let stored = store::find(text, None, heal);
+    let stored = store::find(text, None, heal, true);
     if let Some((store, stored_key)) = &stored
         && let Some(imp) = store::load(store.as_ref(), stored_key)
     {
@@ -2382,7 +2427,7 @@ impl StepReading {
         if let Some(imp) = recent(key, heal) {
             return Ok(StepReading { state: ReadingState::Cached(with_file_time_stamp(imp, text)) });
         }
-        let stored = store::find(pinned.as_ref(), body_index, heal);
+        let stored = store::find(pinned.as_ref(), body_index, heal, true);
         // The pinned copy is for the keys alone: let go of it before the file is read.
         drop(pinned);
         if let Some((store, stored_key)) = &stored
@@ -2449,6 +2494,18 @@ impl LiveReading {
         key: Option<ImportKey>,
         stored: Option<(Arc<dyn ImportStore>, String)>,
     ) -> Result<LiveReading> {
+        Self::with_selection_mode_options(text, workers, single, body_index, key, stored, true)
+    }
+
+    fn with_selection_mode_options(
+        text: &str,
+        workers: usize,
+        single: bool,
+        body_index: Option<usize>,
+        key: Option<ImportKey>,
+        stored: Option<(Arc<dyn ImportStore>, String)>,
+        closed_surface_models: bool,
+    ) -> Result<LiveReading> {
         let _span = solidcraft_profile::span("import", "step.read_structure");
         let watch = crate::watch::current();
         let cancelled = || watch.as_ref().is_some_and(|w| w.cancelled());
@@ -2459,6 +2516,7 @@ impl LiveReading {
             Err(e) => return Err(KernelError::Invalid(e)),
         };
         let mut rd = Reader::new(ex.clone(), workers);
+        rd.closed_surface_models = closed_surface_models;
         rd.watch = watch.clone();
         solidcraft_profile::scope("import", "step.index", || rd.index());
         // The figures the file states for its parts are about whole parts: a read of one body
