@@ -735,6 +735,31 @@ fn a_shell_over_a_cavity_saved_by_0_64_0_says_it_came_out_differently() {
     assert!(near(rebuilt, 9296.0), "{rebuilt}");
 }
 
+/// `shell-loft-both-ends-open-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: the
+/// #20595 loft (`tests/step-regressions/shell_ruled_loft_circle_to_slot.step`) shelled 3 mm
+/// inward with both end planes open, 42844.095 mm³, saved in this folder so that it names the
+/// STEP by its path in the repository. #34749 mates the seam the stitch left
+/// apart and bridges its outline's gaps, which gives this shell 42839.312 mm³: 4.8 mm³ less, on
+/// the smooth curve the walls from 2 to 4 mm follow, where 0.69.0's value sat above it
+/// (@bherbruck's check on #34749). Opened now, it shows 0.69.0's tube at first; the rebuild then
+/// says the tube came out differently and shows this build's, as an open does for a body of a
+/// linked part (`cmd/open_saved_model.rs`'s notes).
+#[test]
+fn a_loft_shelled_with_both_ends_open_saved_by_0_69_0_says_it_came_out_differently() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-loft-both-ends-open-0.69.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let near = |got: f64, want: f64| (got - want).abs() < 1e-6 * want;
+    let saved = volume(&opened);
+    assert!(near(saved, 42844.095), "shown as 0.69.0 saved it at first: {saved}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert_eq!(opened.model.state().bodies.len(), 1, "one tube");
+    let rebuilt = volume(&opened);
+    assert!(near(rebuilt, 42839.312), "rebuilt by this build: {rebuilt}");
+}
+
 /// #20595: shells of a loft from a circle to a rounded rectangle whose neighbouring side faces
 /// are tangent only within the tangency tolerance (a few tenths of a degree apart along their
 /// long edges; `tests/step-regressions/shell_ruled_loft_circle_to_slot.step`). Every wall from 1
