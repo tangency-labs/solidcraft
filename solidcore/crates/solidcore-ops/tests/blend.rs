@@ -32022,7 +32022,10 @@ mod pinched_floor {
     /// inside the corner where a top rim runs tangentially into the foot (within the reach of
     /// the two blends' crossing, acos((R - d) / (R + d)) from the tangent point): the chain was
     /// blended in two pieces there, a piece of the foot unpicked, and came out with 15 faces or
-    /// was refused.
+    /// was refused. The volumes agree within 1e-6 of each other: a round's surface is fitted on
+    /// the faces' parameterisation, and at 1/50 the radius-2 round with the post turned 37
+    /// degrees (its seam clear of every band) is 1.1e-7 of the volume off the unturned one; a
+    /// wrong solid is off by more than 1e-4 (four faces more, 3.5 mm³ of 16230 at full size).
     fn post_seam_turns_keep_the_unturned_solid(how: PostBlend) {
         all_fixes();
         let mut wrong = Vec::new();
@@ -32031,7 +32034,7 @@ mod pinched_floor {
                 .unwrap_or_else(|e| panic!("{how:?} at scale {s}, unturned: {e}"));
             for turn in [37.0, 55.0, 60.0, 70.0, 80.0, 90.0, 180.0, 200.0, 210.0, 230.0, -90.0] {
                 match post_after_second_union(s, turn, how) {
-                    Ok((v, faces)) if rel(v, reference.0) < 1e-7 && faces == reference.1 => {}
+                    Ok((v, faces)) if rel(v, reference.0) < 1e-6 && faces == reference.1 => {}
                     got => wrong.push(format!("scale {s} turn {turn}: {got:?}, unturned {reference:?}")),
                 }
             }
