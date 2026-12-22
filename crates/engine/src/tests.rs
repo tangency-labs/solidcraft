@@ -2288,6 +2288,7 @@ mod native_cad_import;
 mod nudge_slivers;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
+mod patch_half_discs_saved;
 mod path_scope;
 mod patterned_cut_saved;
 mod pleat_join;
