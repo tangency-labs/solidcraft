@@ -14,12 +14,16 @@ use solidcraft_sketch::{ConstraintKind, Curve, CurveKind, Shape, Sketch, TwoCirc
 use super::sketch::{add_c, coincident_points, dof_now, edit, ids_of, line_or_axis_ref, mark_construction, solve_current};
 use super::sketch_store;
 use super::{CommandSpec, in_sketch};
-use crate::params::{bad, bool_, expr, num, number_problem, out_of_range, req_expr, req_move2, req_vec2, str_, string_list, vec2, vec2_list};
+use crate::params::{
+    bad, bool_, expr, num, number_problem, out_of_range, req_expr, req_move2, req_vec2, scale_in_range, scale_problem, str_, string_list, vec2,
+    vec2_list,
+};
 use crate::schema::sketch_modify::{
     BreakParams, BreakResult, ChamferDistanceAngleParams, ChamferEqualParams, ChamferResult, ChamferTwoParams, CircularPatternParams, ExtendParams,
     ExtendResult, FilletParams, FilletResult, MAX_BREAK_POINTS, MAX_COPIES, MAX_INSTANCES, MAX_PATH_POINTS, MirrorParams, MirrorResult, MoveParams,
     MoveResult, OffsetBreakParams, OffsetBreakResult, OffsetParams, OffsetResult, OffsetSide, PatternResult, RectangularPatternParams, ScaleParams,
     ScaleResult, SpatialMoveParams, TransformParams, TransformResult, TrimOutcome, TrimParams, TrimPathParams, TrimPathResult, TrimResult,
+    UsedUpLine,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{Result, Session};
@@ -56,7 +60,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .at("SKETCH", "MODIFY")
         .icon("sketch_fillet")
         .enabled(in_sketch)
-        .params(concat!("point: corner shared by two curves (\"l1.end\") | points: [corners] (all rounded alike: one radius, the rest equal; a corner is a point reference or {a, b}, the two curves meeting there) | a, b: two curves meeting at a corner: lines, arcs, conics and open control point splines (two lines that share no end are first brought to where they meet: the nearer end of a line that stops short moves there, and a line that runs past is cut there, losing its shorter piece; two whole circles that cross are cut there alike, each losing its shorter piece, and both crossings are rounded); at?: [x,y] on the circle chooses the side kept when rounding a circle with a line; tangent lines and circle with arc are refused; radius: expr (two parallel lines `a`, `b` that share no end are joined by a half circle instead, alone and not in `points`: its radius is half their spacing, so `radius` is only checked and otherwise ignored; `end`: \"start\" (default) or \"end\" picks which end of line `a`'s direction it closes, and both lines are cut back to its ends; lines that do not overlap are refused, and lines on one line are refused as parallel). A corner that dimensions or constraints measure to stays as a virtual sharp corner on both curves' extensions (`virtual_corners`; the moved ones in `moved_to_virtual_corner`). A conic or control point spline side is cut back exactly to the tangent point and keeps its id (a conic's apex point moves with it; a spline keeps its degree and its knots past the cut, which becomes a knot). Refused: such a corner where it would have to stay as a virtual sharp corner (measured to, or a third curve ends there), a constraint on the cut curve other than a tangency at its far end, a held conic apex or a held spline control point that the cut moves, and a fit point spline (not supported yet). An ellipse's axis line is never a side of a corner (also for the chamfers). A corner of an offset's lines and arcs first releases that offset (also for the chamfers): its curves keep following their sources at the offset's distance, held by dimensions that keep its parameter (`offset_released`: curve ids) In a 3D sketch, `a` and `b` (alone or as `points` entries) may be two drawn 3D lines that share an end point, for a tube bend: both are shortened and a 3D arc in their plane joins them, tangent to both, its radius a dimension with a parameter of its own; what held the sharp corner holds a 3D point kept there on both lines (`virtual_corners`). Refused there, with the reason: lines that share no end point or lie in one straight line, a radius that needs a whole line, 3D arcs, 3D splines and linked curves, and 3D corners mixed with planar ones", sketch_target_doc!(), created_doc!())),
+        .params(concat!("point: corner shared by two curves (\"l1.end\") | points: [corners] (all rounded alike: one radius, the rest equal; a corner is a point reference or {a, b}, the two curves meeting there) | a, b: two curves meeting at a corner: lines, arcs, conics and open control point splines (two lines that share no end are first brought to where they meet: the nearer end of a line that stops short moves there, and a line that runs past is cut there, losing its shorter piece; two whole circles that cross are cut there alike, each losing its shorter piece, and both crossings are rounded); at?: [x,y] on the circle chooses the side kept when rounding a circle with a line; tangent lines and circle with arc are refused; radius: expr (two parallel lines `a`, `b` that share no end are joined by a half circle instead, alone and not in `points`: its radius is half their spacing, so `radius` is only checked and otherwise ignored; `end`: \"start\" (default) or \"end\" picks which end of line `a`'s direction it closes, and both lines are cut back to its ends; lines that do not overlap are refused, and lines on one line are refused as parallel). A radius that needs a line's whole length removes the line (`used_up_lines`: each with the `construction` line left in its place, if any; `released`: the constraints that went with it, as {id, kind}; `warning`), and a smaller radius later does not bring it back. A corner that dimensions or constraints measure to stays as a virtual sharp corner on both curves' extensions (`virtual_corners`; the moved ones in `moved_to_virtual_corner`). A conic or control point spline side is cut back exactly to the tangent point and keeps its id (a conic's apex point moves with it; a spline keeps its degree and its knots past the cut, which becomes a knot). Refused: such a corner where it would have to stay as a virtual sharp corner (measured to, or a third curve ends there), a constraint on the cut curve other than a tangency at its far end, a held conic apex or a held spline control point that the cut moves, and a fit point spline (not supported yet). An ellipse's axis line is never a side of a corner (also for the chamfers). A corner of an offset's lines and arcs first releases that offset (also for the chamfers): its curves keep following their sources at the offset's distance, held by dimensions that keep its parameter (`offset_released`: curve ids) In a 3D sketch, `a` and `b` (alone or as `points` entries) may be two drawn 3D lines that share an end point, for a tube bend: both are shortened and a 3D arc in their plane joins them, tangent to both, its radius a dimension with a parameter of its own; what held the sharp corner holds a 3D point kept there on both lines (`virtual_corners`). Refused there, with the reason: lines that share no end point or lie in one straight line, a radius that needs a whole line, 3D arcs, 3D splines and linked curves, and 3D corners mixed with planar ones", sketch_target_doc!(), created_doc!())),
     CommandSpec::new("sketch.chamfer.equal_distance", "Equal Distance Chamfer", crate::checked!("sketch.chamfer.equal_distance", chamfer_equal))
         .in_sketch_part()
         .contract(&CHAMFER_EQUAL_CONTRACT)
@@ -868,7 +872,7 @@ fn pick_point(v: &Value) -> Option<solidcraft_sketch::WirePick> {
 }
 
 fn req_pick_point(cmd: &str, p: &Value, k: &str) -> Result<solidcraft_sketch::WirePick> {
-    p.get(k).and_then(pick_point).ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y]")))
+    p.get(k).and_then(pick_point).ok_or_else(|| bad(cmd, format!("`{k}` must be a point [x, y] of numbers (each below 1e9 in size)")))
 }
 
 /// Resolve a `WirePick` onto the sketch plane for a 2D planar curve.
@@ -3727,6 +3731,9 @@ fn keep_side_relations(sk: &mut Sketch, line: usize) -> Result<Vec<String>> {
 struct CornerKept {
     virtual_corner: Option<String>,
     moved: Vec<String>,
+    /// The lines the fillet's radius used up, and the constraints removed with them (id, kind).
+    used_up: Vec<UsedUpLine>,
+    dropped: Vec<(String, &'static str)>,
 }
 
 /// Keep corner point `c` of curves `ca`, `cb` (whose corner ends were just moved to `na`, `nb`)
@@ -3773,7 +3780,7 @@ fn keep_corner(sk: &mut Sketch, c: usize, [(ca, na), (cb, nb)]: [(usize, usize);
         }
         Some(id)
     };
-    Ok(Some(CornerKept { virtual_corner, moved }))
+    Ok(Some(CornerKept { virtual_corner, moved, ..CornerKept::default() }))
 }
 
 /// Points at distances `da` along a and `db` along b from the corner; lines shortened to them.
@@ -4038,7 +4045,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         {
             let (arc, cons) = fillet_semicircle(sk, la, lb, far_end, cmd)?;
             let arc_id = sk.curves.get(arc).map(|c| c.id.clone()).unwrap_or_default();
-            return Ok((vec![arc_id], cons, String::new(), kept_json(Vec::new()), Vec::new()));
+            return Ok((vec![arc_id], cons, String::new(), kept_json(Vec::new()), Vec::new(), UsedUp::default()));
         }
         // A corner symmetric to another is rounded with it (#18075).
         let corners = symmetric_corners(sk, &corners, cmd);
@@ -4049,7 +4056,9 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
         let corners = cut_crossing_circles(sk, corners, cmd)?;
         let pname = if on_sheet { r_expr.to_string() } else { doc.new_model_param(&r_expr, &super::sketch::drawn_unit(doc, &r_expr))? };
         // The arcs by id: a fillet that takes a whole line removes it, which renumbers the curves.
-        let (mut arcs, mut cons, mut kept): (Vec<String>, _, _) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut arcs, mut cons, mut kept): (Vec<String>, Vec<String>, _) = (Vec::new(), Vec::new(), Vec::new());
+        // The constraints the sketch had: those the corners add among themselves are not the user's.
+        let held: std::collections::BTreeSet<String> = sk.constraints.iter().map(|c| c.id.clone()).collect();
         for q in &corners {
             let entry_far_end = match str_(q, "end") {
                 Some("end") => true,
@@ -4066,9 +4075,12 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
             cons.extend(c);
             arcs.push(sk.curves.get(arc).map(|c| c.id.clone()).unwrap_or_default());
         }
-        Ok((arcs, cons, pname, kept_json(kept), released))
+        // A later corner that uses up a line takes the tangency an earlier one put on it.
+        cons.retain(|id| sk.constraints.iter().any(|c| c.id == *id));
+        let used_up = UsedUp::of(&mut kept, &held);
+        Ok((arcs, cons, pname, kept_json(kept), released, used_up))
     })?;
-    let (curves, constraints, param, (virtual_corners, moved_to_virtual_corner), offset_released) = out;
+    let (curves, constraints, param, (virtual_corners, moved_to_virtual_corner), offset_released, used_up) = out;
     reply(
         cmd,
         FilletResult {
@@ -4079,11 +4091,54 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
             virtual_corners,
             moved_to_virtual_corner,
             offset_released,
+            warning: used_up.warning(),
+            used_up_lines: used_up.lines,
+            released: used_up.released,
             sketch: info,
             created: None,
             param_warnings: Vec::new(),
         },
     )
+}
+
+/// What a fillet's reply says of the lines its radius used up (#35963).
+#[derive(Default)]
+struct UsedUp {
+    lines: Vec<UsedUpLine>,
+    released: Vec<Value>,
+}
+
+impl UsedUp {
+    /// Taken from every corner's outcome. Of the constraints that went with the lines, only those
+    /// in `held` (in the sketch before the fillet) are named. A construction line one corner left
+    /// and a later one used up is not a line of the user's: the entry it stood in for takes what
+    /// the later corner left in its place.
+    fn of(kept: &mut [CornerKept], held: &std::collections::BTreeSet<String>) -> Self {
+        let mut out = Self::default();
+        for k in kept {
+            for used in k.used_up.drain(..) {
+                match out.lines.iter_mut().find(|l| l.construction.as_ref() == Some(&used.line)) {
+                    Some(earlier) => earlier.construction = used.construction,
+                    None => out.lines.push(used),
+                }
+            }
+            out.released.extend(k.dropped.drain(..).filter(|(id, _)| held.contains(id)).map(|(id, kind)| json!({"id": id, "kind": kind})));
+        }
+        out
+    }
+
+    fn warning(&self) -> Option<String> {
+        let names = self.lines.iter().map(|l| format!("`{}`", l.line)).collect::<Vec<_>>().join(", ");
+        match self.lines.len() {
+            0 => None,
+            1 => {
+                Some(format!("the radius needs the whole length of {names}, so that line was removed; a smaller radius later does not bring it back"))
+            }
+            _ => Some(format!(
+                "the radius needs the whole length of {names}, so those lines were removed; a smaller radius later does not bring them back"
+            )),
+        }
+    }
 }
 
 /// The two lines of a corner given as `{a, b}` when they are parallel, share no end and lie
@@ -4390,7 +4445,7 @@ fn fillet_corner(
         // The free-form corner goes first: it leaves out construction curves that end there too.
         Err(e) => {
             if let Some((arc, cons)) = super::sketch_corner_freeform::round_freeform_corner(sk, p, r, cmd)? {
-                return Ok((arc, cons, CornerKept { virtual_corner: None, moved: split_moved }));
+                return Ok((arc, cons, CornerKept { moved: split_moved, ..CornerKept::default() }));
             }
             let (arc, cons, mut kept) = round_corner(sk, p, r, opened.map(|(circle, _)| circle), cmd)?.ok_or(e)?;
             kept.moved.extend(split_moved);
@@ -4484,10 +4539,15 @@ fn fillet_corner(
         if let Some(n) = follow.as_ref().or(support.as_ref()).and_then(|name| sk.curve_index(name)) {
             cons.push(add_c(sk, ConstraintKind::Tangent { a: n, b: arc })?);
         }
-        stubs.push(id(sk, line));
+        let stub = id(sk, line);
+        kept.used_up.push(UsedUpLine { line: stub.clone(), construction: support.clone() });
+        stubs.push(stub);
     }
     let stubs: Vec<usize> = stubs.iter().filter_map(|s| sk.curve_index(s)).collect();
+    let before: Vec<(String, &'static str)> = sk.constraints.iter().map(|c| (c.id.clone(), c.kind.name())).collect();
     sk.remove_curves(&stubs);
+    let left: std::collections::BTreeSet<&str> = sk.constraints.iter().map(|c| c.id.as_str()).collect();
+    kept.dropped = before.into_iter().filter(|(id, _)| !left.contains(id.as_str())).collect();
     let arc = sk.curve_index(&arc_id).ok_or_else(|| bad(cmd, "the fillet arc is gone"))?;
     Ok((arc, cons, kept))
 }
@@ -7015,7 +7075,7 @@ fn move_copy_in_plane(s: &mut Session, p: &Value) -> Result<Value> {
 fn transform(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.transform";
     let factor = |key: &str, default: f64| match p.get(key) {
-        Some(v) => v.as_f64().filter(|k| *k > 1e-9 && *k < 1e6).ok_or_else(|| bad(cmd, format!("`{key}` must be a positive number"))),
+        Some(v) => v.as_f64().filter(|k| scale_in_range(*k)).ok_or_else(|| bad(cmd, scale_problem(key, Some(v)))),
         None => Ok(default),
     };
     let k = factor("factor", 1.0)?;
@@ -7368,7 +7428,8 @@ fn broken_at(sk: &Sketch, kind: &ConstraintKind) -> f64 {
 
 fn scale(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "sketch.scale";
-    let k = num(p, "factor").filter(|k| *k > 1e-9 && *k < 1e6).ok_or_else(|| bad(cmd, "`factor` must be a positive number"))?;
+    let k =
+        p.get("factor").and_then(Value::as_f64).filter(|k| scale_in_range(*k)).ok_or_else(|| bad(cmd, scale_problem("factor", p.get("factor"))))?;
     let (out, info) = edit(s, p, cmd, false, |sk, doc| {
         let (mut cs, ps) = entities(sk, p, cmd)?;
         let mut groups = with_groups(sk, &mut cs, &ps, true);
