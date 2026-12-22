@@ -5230,6 +5230,36 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("extend_target").or_insert_with(|| json!(true));
     }
+    // The Extend window has one distance box, which shows the first edge's (#34041): an edit that
+    // leaves it at that (as stored, or as a stored length) and keeps the same picks in the same
+    // order keeps each edge's own distance, and those that vary along their edges, each as a
+    // stored length so that a bare number stays millimetres in a design of other units; one that
+    // changes it, or the picks, moves every edge by the box's distance.
+    if let FeatureKind::SurfaceExtend { distance, edge_distances, tapers, edges, up_to: None, .. } = &old.kind
+        && !(edge_distances.is_empty() && tapers.is_empty())
+        && cid == "surface.extend"
+        && let Some(parameters) = params.as_object_mut()
+        && parameters.get("up_to").is_none_or(Value::is_null)
+        && parameters
+            .get("distance")
+            .and_then(|given| crate::params::expr(&json!({ "d": given }), "d"))
+            .is_some_and(|given| given == *distance || stored_length(distance).as_str() == Some(given.as_str()))
+        && parameters.get("edges").and_then(Value::as_array).is_none_or(|picks| {
+            picks.len() == edges.len()
+                && picks.iter().zip(edges).all(|(given, kept)| crate::params::vec3(given).is_some_and(|given| given.dist(kept.0) < 1e-9))
+        })
+    {
+        let each: Vec<Value> = (0..edges.len())
+            .map(|i| {
+                let start = i.checked_sub(1).and_then(|k| edge_distances.get(k)).unwrap_or(distance);
+                match tapers.iter().find(|t| t.edge == i) {
+                    Some(t) => json!({"start": stored_length(start), "end": stored_length(&t.end), "from": [t.from.0.x, t.from.0.y, t.from.0.z]}),
+                    None => stored_length(start),
+                }
+            })
+            .collect();
+        parameters.insert("distance".into(), Value::Array(each));
+    }
     // The Surface Offset window has no choice of corners (#32027): an edit that names none keeps
     // the feature's, and one saved before it keeps moving each face on its own.
     if let FeatureKind::SurfaceOffset { corners, .. } = &old.kind

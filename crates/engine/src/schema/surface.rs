@@ -584,9 +584,11 @@ pub struct SurfaceExtendParams {
     #[serde(default, deserialize_with = "extend_edges", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "extend_edges_schema")]
     pub edges: Option<FacePoints>,
-    /// How far the edges move.
-    #[serde(default)]
-    pub distance: Option<LengthExpr>,
+    // Kept as given: the handler reads its forms (one length, one that varies along each edge,
+    // or a list of them, one per edge), with its messages.
+    #[serde(default, deserialize_with = "extend_distance", skip_serializing_if = "Option::is_none")]
+    #[schemars(schema_with = "extend_distance_schema")]
+    pub distance: Option<Value>,
     #[serde(default, deserialize_with = "extend_mode", skip_serializing_if = "Option::is_none")]
     #[schemars(schema_with = "extend_mode_schema")]
     pub mode: Option<String>,
@@ -614,6 +616,67 @@ pub struct SurfaceExtendParams {
     pub extend_target: Option<bool>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
+}
+
+/// One entry of Surface Extend's `distance` (#34041): a length, or `{start, end, from}` (lengths,
+/// and a point); `Err` with what is wrong.
+fn extend_distance_entry(v: &Value) -> Result<(), String> {
+    match v {
+        Value::Object(o) if o.contains_key("start") || o.contains_key("end") || o.contains_key("from") => {
+            if let Some(k) = o.keys().find(|k| !matches!(k.as_str(), "start" | "end" | "from")) {
+                return Err(format!("a varying `distance` takes `start`, `end` and `from`, not `{k}`"));
+            }
+            for k in ["start", "end"] {
+                let e = o.get(k).cloned().ok_or_else(|| format!("a varying `distance` needs `{k}`"))?;
+                LengthExpr::deserialize(e).map_err(|_| format!("a varying `distance`'s `{k}` must be a number or an expression"))?;
+            }
+            match o.get("from") {
+                Some(p) if params::vec3(p).is_some() => Ok(()),
+                _ => Err("a varying `distance` needs `from`: [x, y, z] at the end of the edge where `start` applies".into()),
+            }
+        }
+        v => LengthExpr::deserialize(v.clone()).map(|_| ()).map_err(|_| "`distance` must be a number or an expression".into()),
+    }
+}
+
+/// Surface Extend's `distance`, as the handler reads it: one entry ([`extend_distance_entry`]) for
+/// every edge, or a list of them, one per point of `edges` (the handler counts them). `null` reads
+/// as left out.
+fn extend_distance<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Value>, D::Error> {
+    let v = Value::deserialize(d)?;
+    match &v {
+        Value::Null => Ok(None),
+        Value::Array(list) if list.is_empty() || list.len() > MAX_PICKS => {
+            Err(D::Error::custom(whole("a list in `distance` gives one distance per point of `edges`, in its order")))
+        }
+        Value::Array(list) => {
+            for (i, e) in list.iter().enumerate() {
+                extend_distance_entry(e).map_err(|m| D::Error::custom(whole(format!("`distance[{i}]`: {m}"))))?;
+            }
+            Ok(Some(v))
+        }
+        e => extend_distance_entry(e).map(|()| Some(v.clone())).map_err(|m| D::Error::custom(whole(m))),
+    }
+}
+
+fn extend_distance_schema(generator: &mut SchemaGenerator) -> Schema {
+    let one = generator.subschema_for::<LengthExpr>();
+    let point = point_schema(generator);
+    let varying = json!({
+        "type": "object",
+        "description": "A distance that varies along the edge: `start` at the end of the edge nearest `from`, `end` at its other end, linear between (flat sheets of one face with straight edges, natural mode, neighbours on).",
+        "properties": {"start": one.clone(), "end": one.clone(), "from": point},
+        "required": ["start", "end", "from"],
+        "additionalProperties": false
+    });
+    json_schema!({
+        "description": "How far the edges move: one length for every edge, one that varies along each edge, or a list with one of those per point of `edges`, in its order.",
+        "anyOf": [
+            one.clone(),
+            varying.clone(),
+            {"type": "array", "items": {"anyOf": [one, varying]}, "minItems": 1, "maxItems": MAX_PICKS}
+        ]
+    })
 }
 
 /// A point or a list of points, as the handler's `keep_points` reads `key`, with its message.

@@ -23,6 +23,7 @@ use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_record::brep::{self as b, Brep, Curve2};
 use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::bspline::{HPoint, NurbsSurface};
+use solidcraft_kernel_api::op_values::EdgeReach;
 use solidcraft_kernel_api::refusals::NoCroppedSlab;
 
 use crate::body::Body;
@@ -1628,6 +1629,24 @@ fn unless_stopped(e: KernelError) -> Result<OffsetKeptApart> {
 pub fn extend(body: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
     body.require_brep("extend")?;
     crate::checks::extend(distance)?;
+    let reaches = vec![EdgeReach::constant(distance); at.len()];
+    extend_each(body, at, &reaches)
+}
+
+/// [`extend`] with each picked edge moved by its own reach (tangency-labs/solidcraft#34041), one
+/// per point of `at`: a reach the same all along its edge moves the edge's line outward by it, as
+/// [`extend`] does (the same arithmetic, bit for bit); one that runs from `start` at the end
+/// nearest its `from` to `end` at the other moves the line through the edge's two ends, each
+/// moved square to the edge by its own: every point of the edge then moves by the distance that
+/// runs linearly between the two. The corners are where consecutive lines meet, as before. Two
+/// picks of one edge with different reaches are refused. Where the reaches are not all one
+/// constant, a moved loop that turns an edge over (a new edge running against its old one, or of
+/// no length) is refused rather than built folded.
+pub fn extend_each(body: &Body, at: &[Vec3], reaches: &[EdgeReach]) -> Result<Body> {
+    body.require_brep("extend")?;
+    if reaches.len() != at.len() {
+        return Err(invalid("one reach per picked edge"));
+    }
     let r = body.record();
     let [face] = r.faces.as_slice() else { return Err(invalid("not supported yet: extending a surface of more than one face")) };
     let (origin, du, dv) = match face.surface {
@@ -1639,6 +1658,18 @@ pub fn extend(body: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
     let n = du.cross(dv).normalized().ok_or_else(|| invalid("a planar face with no normal"))?;
     let [b::Loop::Edges { edges: rim }] = face.loops.as_slice() else { return Err(invalid("not supported yet: extending a surface with holes")) };
     let chosen: Vec<usize> = at.iter().map(|p| edge_near(body, *p).ok_or_else(|| invalid(format!("no edge at {p}")))).collect::<Result<_>>()?;
+    // each chosen edge's reach; one edge picked twice takes one reach
+    let mut reach_of: Vec<(usize, EdgeReach, Vec3)> = Vec::new();
+    for ((e, reach), p) in chosen.iter().zip(reaches).zip(at) {
+        match reach_of.iter().find(|(f, _, _)| f == e) {
+            Some((_, given, _)) if given != reach => {
+                return Err(invalid(format!("the edge at {p} is picked twice with two different distances: give each edge one")));
+            }
+            Some(_) => {}
+            None => reach_of.push((*e, *reach, *p)),
+        }
+    }
+    let one_constant = reach_of.windows(2).all(|w| matches!(w, [a, b] if a.1 == b.1)) && reach_of.iter().all(|(_, r, _)| r.is_constant());
     let m = rim.len();
     // Each edge as a line (point, direction along the loop), moved outward when chosen.
     let mut lines = Vec::with_capacity(m);
@@ -1649,8 +1680,20 @@ pub fn extend(body: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
         let (a, z) = if u.forward { (at_t(e.interval[0]), at_t(e.interval[1])) } else { (at_t(e.interval[1]), at_t(e.interval[0])) };
         let d = (z - a).normalized().ok_or_else(|| invalid("a zero-length edge"))?;
         // Outward: right of the edge seen along the normal (the face is on its left).
-        let shift = if chosen.contains(&(u.edge as usize)) { distance } else { 0.0 };
-        lines.push((a + d.cross(n) * shift, d));
+        let out = d.cross(n);
+        match reach_of.iter().find(|(e, _, _)| *e == u.edge as usize) {
+            // as before: an edge not chosen moved by nothing
+            None => lines.push((a + out * 0.0, d)),
+            Some((_, reach, _)) if reach.is_constant() => lines.push((a + out * reach.start, d)),
+            Some((_, reach, p)) => {
+                // `start` at the end nearest `from`: the line through both ends, each moved by its own
+                let from = reach.from.ok_or_else(|| invalid(format!("the edge at {p} needs the point its distance starts from")))?;
+                let (at_a, at_z) = if a.dist(from) <= z.dist(from) { (reach.start, reach.end) } else { (reach.end, reach.start) };
+                let (a2, z2) = (a + out * at_a, z + out * at_z);
+                let d2 = (z2 - a2).normalized().ok_or_else(|| invalid(format!("the edge at {p} would shrink to nothing")))?;
+                lines.push((a2, d2));
+            }
+        }
     }
     // Corners: where consecutive lines meet.
     let meet = |(p, d): (Vec3, Vec3), (q, e): (Vec3, Vec3)| -> Option<Vec3> {
@@ -1662,6 +1705,18 @@ pub fn extend(body: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
     for i in 0..m {
         let (Some(prev), Some(cur)) = (lines.get((i + m - 1) % m), lines.get(i)) else { continue };
         parts.vertices.push(b::Vertex { point: a3(meet(*prev, *cur).unwrap_or(cur.0)), tolerance: r.tolerance });
+    }
+    // Reaches of their own: every new edge must still run the way its old one did, with length;
+    // otherwise the loop has turned over itself. One reach for every edge keeps what it built.
+    if !one_constant {
+        for (i, (_, d)) in lines.iter().enumerate() {
+            let (Some(a), Some(z)) = (parts.vertices.get(i), parts.vertices.get((i + 1) % m)) else { continue };
+            if (v3(z.point) - v3(a.point)).dot(*d) <= r.tolerance {
+                return Err(invalid(
+                    "those distances turn the sheet's outline over itself (an edge would run backwards or shrink to nothing): give shorter or closer distances",
+                ));
+            }
+        }
     }
     for i in 0..m {
         let (Some(a), Some(z)) = (parts.vertices.get(i), parts.vertices.get((i + 1) % m)) else { continue };

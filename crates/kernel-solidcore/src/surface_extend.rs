@@ -151,6 +151,126 @@ pub fn extend_surface_noted(body: &Body, at: &[Vec3], opts: &ExtendOptions) -> R
 
 pub use solidcraft_kernel_api::op_values::TANGENT_FOLLOWS_THE_SURFACE;
 
+pub use solidcraft_kernel_api::op_values::EdgeReach;
+
+/// What a distance that varies along an edge is built on, said where it is refused elsewhere.
+const TAPER_SUPPORTED: &str = "not supported yet: a distance that varies along an edge, but on a flat sheet of one face whose edges are straight, \
+     extended naturally with its neighbours lengthened (give the edge one distance)";
+
+/// [`extend_surface_noted`] by a distance of each picked edge's own (tangency-labs/solidcraft#34041),
+/// `reaches` one per point of `at`, in its order; `opts.limit` must be a distance (its value is not
+/// read). With every reach the same constant it is [`extend_surface_noted`] by that distance, the
+/// same call. Otherwise:
+/// - a flat sheet of one face with straight edges, extended naturally with its neighbours
+///   lengthened (the exact planar extension [`extend_surface`] takes for it): every edge moved at
+///   once by its own reach, one that varies along its edge included
+///   ([`crate::surfaces::extend_each`]);
+/// - any other sheet or mode: the picks with one distance extended together, as one extension by
+///   that distance, group after group in the order each distance first appears; the result's
+///   history is over `[body]`. Two picks of one edge at two distances are refused, and so is a
+///   law extension of two edges that meet at a vertex at different distances (one strip mitres a
+///   corner at one length only: not supported yet). A reach that varies along its edge is not
+///   supported yet there.
+///
+/// A constant reach must be positive and at most a kilometre, as one distance must; one that
+/// varies runs from `start` to `end`, neither negative, not both zero, `from` naming the end
+/// `start` is at.
+pub fn extend_surface_each(body: &Body, at: &[Vec3], reaches: &[EdgeReach], opts: &ExtendOptions) -> Result<(Body, Vec<ExtendNote>)> {
+    let ExtendLimit::Distance(_) = opts.limit else {
+        return Err(KernelError::Invalid("a distance of each edge's own is for an extension by a distance".into()));
+    };
+    if reaches.len() != at.len() {
+        return Err(KernelError::Invalid(format!("{} distances for {} picked edges: give one per edge", reaches.len(), at.len())));
+    }
+    for r in reaches {
+        let ends = [r.start, r.end];
+        if r.is_constant() {
+            if !(r.start.is_finite() && r.start > 0.0) {
+                return Err(KernelError::Invalid("the extension distance must be positive".into()));
+            }
+        } else if !ends.iter().all(|d| d.is_finite() && *d >= 0.0) || ends.iter().all(|d| *d == 0.0) {
+            return Err(KernelError::Invalid("a distance that varies along an edge must not be negative at either end, nor zero at both".into()));
+        } else if !r.from.is_some_and(|p| p.is_finite()) {
+            return Err(KernelError::Invalid("a distance that varies along an edge needs a point at the end it starts from".into()));
+        }
+        if ends.iter().any(|d| *d > MAX_DISTANCE) {
+            return Err(KernelError::Invalid(format!("the extension distance must be at most {MAX_DISTANCE} mm")));
+        }
+    }
+    // One constant for every edge: main's extension, the same call.
+    if let [first, rest @ ..] = reaches
+        && first.is_constant()
+        && rest.iter().all(|r| r == first)
+    {
+        return extend_surface_noted(body, at, &ExtendOptions { limit: ExtendLimit::Distance(first.start), ..*opts });
+    }
+    body.require_brep("extend")?;
+    if at.is_empty() {
+        return Err(KernelError::Invalid("pick the edges to extend".into()));
+    }
+    if at.len() > MAX_PICKS {
+        return Err(KernelError::Invalid("too many edges picked".into()));
+    }
+    if at.iter().any(|p| !p.is_finite()) {
+        return Err(KernelError::Invalid("an edge point is not finite".into()));
+    }
+    let record = crate::native::brep_record(body)?;
+    if opts.mode == ExtendMode::Natural && opts.neighbours && plain_planar(&record) {
+        return crate::surfaces::extend_each(body, at, reaches).map(|out| (out, Vec::new()));
+    }
+    if reaches.iter().any(|r| !r.is_constant()) {
+        return Err(KernelError::Invalid(TAPER_SUPPORTED.into()));
+    }
+    // The picks by distance, each distance in the order it first appears.
+    let picked = picked_edges(&record, body.size(), at)?;
+    let mut groups: Vec<(f64, Vec<Vec3>, Vec<usize>)> = Vec::new();
+    for ((p, r), (e, _)) in at.iter().zip(reaches).zip(&picked) {
+        match groups.iter_mut().find(|(d, _, _)| *d == r.start) {
+            Some((_, points, edges)) => {
+                points.push(*p);
+                edges.push(*e);
+            }
+            None => groups.push((r.start, vec![*p], vec![*e])),
+        }
+    }
+    for (i, (_, _, edges)) in groups.iter().enumerate() {
+        for (_, points, others) in groups.iter().skip(i + 1) {
+            for e in edges {
+                if let Some(p) = others.iter().zip(points).find_map(|(f, p)| (f == e).then_some(p)) {
+                    return Err(KernelError::Invalid(format!("the edge at {p} is picked twice with two different distances: give each edge one")));
+                }
+                if opts.mode == ExtendMode::Law {
+                    for f in others {
+                        if shared_end(&record, *e, *f)?.is_some() {
+                            return Err(KernelError::Invalid(
+                                "not supported yet: a law extension of two edges that meet at a corner, at different distances (give them one distance, or extend them one at a time)"
+                                    .into(),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Group after group, each the extension by its distance of the body the one before made; the
+    // history composed back onto `body`.
+    let mut out = body.clone();
+    let mut history: Option<crate::history::History> = None;
+    let mut notes = Vec::new();
+    for (k, (d, points, _)) in groups.iter().enumerate() {
+        let (next, said) = extend_surface_noted(&out, points, &ExtendOptions { limit: ExtendLimit::Distance(*d), ..*opts })?;
+        notes.extend(said);
+        let step = next.history().cloned();
+        history = match (k, history, step) {
+            (0, _, step) => step,
+            (_, Some(before), Some(step)) => step.substituted(0, &before).map_err(|e| log::debug!("no history: {e}")).ok(),
+            _ => None,
+        };
+        out = next;
+    }
+    Ok((out.with_checked_history(history, &record::counts(&[body])), notes))
+}
+
 /// [`extend_surface`] up to a whole body (`opts.limit` [`ExtendLimit::UpToBody`]), with the target
 /// body's faces grown to meet it: where the target is smaller than the extension, so that the
 /// extension stops on the surfaces of the faces it meets first, extended, those faces grow too,
@@ -5474,5 +5594,36 @@ mod tests {
         assert!(rel(area(&up), 3500.0) < 1e-9, "{}", area(&up));
         let bb = measure(&up).unwrap().bbox;
         assert!((bb.max.x - 25.0).abs() < 1e-9, "{bb:?}");
+    }
+
+    /// #34041, each distance's edges extended after the one before (here law strips at 0°, off
+    /// the 20 × 20 square's opposite edges x = 0 by 3 and x = 20 by 5): 400 + 3 · 20 + 5 · 20 =
+    /// 560, the history of the two steps composed onto the square (its one face kept, each
+    /// strip's face new), the same as one strip after the other. Every reach one constant is the
+    /// extension by that distance; a reach that varies along an edge needs its `from`, and is not
+    /// supported off a flat sheet's straight edges extended naturally.
+    #[test]
+    fn extend_each_edge_by_its_own_distance() {
+        let s = square20();
+        let at = [Vec3::new(0.0, 10.0, 0.0), Vec3::new(20.0, 10.0, 0.0)];
+        let reaches = [EdgeReach::constant(3.0), EdgeReach::constant(5.0)];
+        let (out, notes) = extend_surface_each(&s, &at, &reaches, &law(0.0, ExtendLimit::Distance(1.0))).unwrap();
+        assert!(notes.is_empty(), "{notes:?}");
+        assert!(rel(area(&out), 560.0) < 1e-9, "{}", area(&out));
+        let h = out.history().expect("the steps' history, composed over the square");
+        assert_eq!(h.operands, 1);
+        let one = extend_surface(&s, &at[..1], &law(0.0, ExtendLimit::Distance(3.0))).unwrap();
+        let two = extend_surface(&one, &at[1..], &law(0.0, ExtendLimit::Distance(5.0))).unwrap();
+        assert_eq!((out.face_count(), out.edge_count()), (two.face_count(), two.edge_count()));
+        let same = [EdgeReach::constant(4.0); 2];
+        let (each, _) = extend_surface_each(&s, &at, &same, &law(0.0, ExtendLimit::Distance(1.0))).unwrap();
+        let one = extend_surface(&s, &at, &law(0.0, ExtendLimit::Distance(4.0))).unwrap();
+        assert_eq!(format!("{:?}", each.record()), format!("{:?}", one.record()), "one constant is the extension by it");
+        let varying = [EdgeReach { start: 1.0, end: 2.0, from: None }, EdgeReach::constant(1.0)];
+        let e = extend_surface_each(&s, &at, &varying, &natural(1.0)).unwrap_err();
+        assert!(e.to_string().contains("needs a point"), "{e}");
+        let varying = [EdgeReach { start: 1.0, end: 2.0, from: Some(at[0]) }, EdgeReach::constant(1.0)];
+        let e = extend_surface_each(&s, &at, &varying, &law(0.0, ExtendLimit::Distance(1.0))).unwrap_err();
+        assert!(e.to_string().contains("not supported yet: a distance that varies along an edge"), "{e}");
     }
 }

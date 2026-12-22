@@ -4259,8 +4259,19 @@ pub enum FeatureKind {
     SurfaceExtend {
         body: BodyName,
         edges: Vec<Position>,
+        /// The first picked edge's distance (with `edge_distances` empty, every edge's).
         #[walk(length = "Distance")]
         distance: Expr,
+        /// The distances of the picked edges after the first (#34041), one per point of `edges`
+        /// past the first, in its order. Empty, every edge moves by `distance`, as features saved
+        /// before it do (`format/pending/surface-extend-edge-distances.rs`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[walk(length = |_i: usize, _n: usize| "Edge distance")]
+        edge_distances: Vec<Expr>,
+        /// Picked edges whose distance varies along them (#34041): each from its own distance at
+        /// the end nearest `from` to `end` at the other.
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        tapers: Vec<ExtendTaper>,
         #[serde(default, skip_serializing_if = "ExtendMode::is_natural")]
         mode: ExtendMode,
         /// The law extension's angle to the surface at the edge (0: tangent), law mode only.
@@ -5127,6 +5138,17 @@ impl SplitSheet {
 pub struct FaceAt {
     pub body: BodyName,
     pub point: Position,
+}
+
+/// A Surface Extend edge whose distance varies along it (#34041): pick `edge` (an index into the
+/// feature's `edges`) moves by its own distance at the end nearest `from` and by `end` at its
+/// other end, linearly between along the edge.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct ExtendTaper {
+    pub edge: usize,
+    #[walk(length = "End distance")]
+    pub end: Expr,
+    pub from: Position,
 }
 
 /// One end of a blend: a body and the points that pick the edges of its boundary chain. With two

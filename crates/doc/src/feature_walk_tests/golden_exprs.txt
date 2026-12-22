@@ -728,6 +728,12 @@ surface_extend
   inputs:
     Distance = extend.distance (Length)
   expressions: extend.distance
+surface_extend_each
+  inputs:
+    Distance = extend.distance (Length)
+    Edge distance = extend.d2 (Length)
+    End distance = extend.end (Length)
+  expressions: extend.distance, extend.d2, extend.end
 surface_extend_to_plane
   inputs:
     Distance = extend.distance (Length)

@@ -319,6 +319,8 @@ surface_untrim
   remap_bodies: face.body
 surface_extend
   remap_bodies: body
+surface_extend_each
+  remap_bodies: body
 surface_extend_to_plane
   remap_refs: up_to.plane.base.base.feature
   remap_bodies: body
