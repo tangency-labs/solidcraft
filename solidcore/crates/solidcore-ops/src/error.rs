@@ -668,14 +668,18 @@ impl Error {
         Self::NotSolidBecause(test)
     }
 
-    /// This refusal with `why` a joint of its rounds was not built, where it is one that names
-    /// its checks.
+    /// This refusal, where it is [`Error::NotSolidBecause`] of a check that named what it found,
+    /// as [`Error::NotSolidChecked`] with that and why a joint of its rounds was not built.
     #[must_use]
-    pub(crate) fn with_unbuilt_joint(mut self, why: Option<String>) -> Self {
-        if let Error::NotSolidChecked { unbuilt_joint, .. } = &mut self {
-            *unbuilt_joint = why;
+    pub(crate) fn naming(self, checks: Option<String>, unbuilt_joint: Option<String>) -> Self {
+        match (self, checks) {
+            (Error::NotSolidBecause(test), Some(checks)) => Error::NotSolidChecked {
+                test,
+                checks,
+                unbuilt_joint,
+            },
+            (other, _) => other,
         }
-        self
     }
 
     /// The test a body failed where this is [`Error::NotSolidBecause`] or

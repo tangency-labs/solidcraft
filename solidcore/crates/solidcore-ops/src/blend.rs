@@ -9067,7 +9067,8 @@ pub fn fillet_variable_chain_from_section(
                 return Ok(Err(e));
             }
             let made = done(k, b, expect, contract)?;
-            Ok(made.map_err(|e| e.with_unbuilt_joint(trim.unbuilt_joint.take())))
+            Ok(made
+                .map_err(|e| e.naming(crate::body::take_named_checks(), trim.unbuilt_joint.take())))
         })?
     })
 }

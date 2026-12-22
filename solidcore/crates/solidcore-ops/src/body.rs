@@ -1394,9 +1394,10 @@ impl Expect {
         Expect { judge, ..self }
     }
 
-    /// `self`, a result failing the level-2 check refused as [`Error::NotSolidChecked`], which
-    /// names the tests it fails. The names are gathered only for a refusal.
+    /// `self`, a result failing the level-2 check leaving the names of the tests it fails to
+    /// [`take_named_checks`]. They are gathered only for a refusal.
     pub(crate) fn naming_checks(self) -> Expect {
+        NAMED_CHECKS.set(None);
         Expect {
             name_checks: true,
             ..self
@@ -1469,8 +1470,8 @@ pub(crate) fn finish_proved(
     }
     if !expect.solid {
         // a Roll-over's result on an input not proved outward (`Expect::valid_as`)
-        if let Some(refusal) = invalid_as_held(k, &mut b, expect)? {
-            return Ok(Err(refusal));
+        if let Some(test) = invalid_as_held(k, &mut b, expect)? {
+            return Ok(Err(Error::NotSolidBecause(test)));
         }
         return Ok(Ok((b, None)));
     }
@@ -1493,8 +1494,8 @@ pub(crate) fn finish_proved(
             SolidTest::NotManifold
         })));
     };
-    if let Some(refusal) = invalid_as_held(k, &mut b, expect)? {
-        return Ok(Err(refusal));
+    if let Some(test) = invalid_as_held(k, &mut b, expect)? {
+        return Ok(Err(Error::NotSolidBecause(test)));
     }
     Ok(Ok((b, Some(outward))))
 }
@@ -1597,6 +1598,16 @@ fn judged(k: &mut Kernel, b: &Brep, judge: FinishJudge) -> solidcore::Result<Opt
     Ok(verdict)
 }
 
+thread_local! {
+    /// What the last refusal under [`Expect::naming_checks`] on this thread found.
+    static NAMED_CHECKS: std::cell::Cell<Option<String>> = const { std::cell::Cell::new(None) };
+}
+
+/// The names of the tests the result just refused fails ([`Expect::naming_checks`]), once.
+pub(crate) fn take_named_checks() -> Option<String> {
+    NAMED_CHECKS.take()
+}
+
 /// The first three tests `c` fails, each by number, what it tests and the kind of entity.
 fn named_checks(c: &BrepCheck) -> String {
     c.failures()
@@ -1627,7 +1638,7 @@ fn invalid_as_held(
     k: &mut Kernel,
     b: &mut Brep,
     expect: Expect,
-) -> solidcore::Result<Option<Error>> {
+) -> solidcore::Result<Option<SolidTest>> {
     if !expect.valid {
         return Ok(None);
     }
@@ -1655,15 +1666,10 @@ fn invalid_as_held(
     } else {
         SolidTest::Invalid
     };
-    Ok(Some(if expect.name_checks {
-        Error::NotSolidChecked {
-            test,
-            checks: named_checks(&c),
-            unbuilt_joint: None,
-        }
-    } else {
-        Error::NotSolidBecause(test)
-    }))
+    if expect.name_checks {
+        NAMED_CHECKS.set(Some(named_checks(&c)));
+    }
+    Ok(Some(test))
 }
 
 /// [`Contract::Closed`]: a result has faces ([`Error::Empty`] if not), and a solid input gives
@@ -1694,8 +1700,8 @@ pub fn finish_under(
     {
         return Ok(Err(Error::NotSolid));
     }
-    if let Some(refusal) = invalid_as_held(k, &mut b, expect)? {
-        return Ok(Err(refusal));
+    if let Some(test) = invalid_as_held(k, &mut b, expect)? {
+        return Ok(Err(Error::NotSolidBecause(test)));
     }
     Ok(Ok((b, None)))
 }
