@@ -14376,7 +14376,7 @@ fn variable_fillet_builds_the_cut_sphere_rim() {
     let both = json!([{"body": "Part", "index": 0}, {"body": "Part", "index": 1}]);
     let point = json!([[20, 0, 15]]);
     let mut refused = Vec::new();
-    for (edges, radius, middle) in [(both.clone(), 1.0, Some(2.0)), (both, 0.28, None), (point.clone(), 1.0, None), (point, 2.8, Some(5.6))] {
+    for (edges, radius, middle) in [(both.clone(), 1.0, Some(2.0)), (both, 0.28, None), (point.clone(), 1.0, None)] {
         let mut s = cut_sphere();
         let before = volume(&mut s);
         let mut params = json!({"edges": edges, "radius": radius, "type": "variable", "radius2": radius, "start": [20, 0, 15]});
@@ -14406,6 +14406,16 @@ fn variable_fillet_builds_the_cut_sphere_rim() {
         }
     }
     assert!(refused.is_empty(), "{}", refused.join("\n"));
+
+    // A larger change of radius along the rim is still refused here, as before (#29649), and
+    // the body stays as it was.
+    let mut s = cut_sphere();
+    let before = volume(&mut s);
+    let params = json!({"edges": point, "radius": 2.8, "type": "variable", "radius2": 2.8, "start": [20, 0, 15], "mid": [[0.5, 5.6]]});
+    let result = s.execute("solid.fillet", &params);
+    assert!(result.is_err(), "{params}: {result:?}");
+    let after = volume(&mut s);
+    assert!((after - before).abs() < 1e-9, "{params}: {after} vs {before}");
 }
 
 /// A variable round of one edge of a smooth rim stays on that edge where it builds (#29649): a

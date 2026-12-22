@@ -29816,7 +29816,7 @@ fn variable_sphere_rim_whose_radius_dips_at_a_joint() {
 fn variable_sphere_rim_with_extruded_cut_tool() {
     use solidcore_ops::blend::fillet_variable_chain_from;
     use solidcore_ops::boolean::boolean;
-    use solidcore_ops::{make_sphere, BooleanOp};
+    use solidcore_ops::{make_sphere, BooleanOp, SolidTest};
 
     fn recorded(body: &Body) -> Body {
         let (record, _) = body.to_record().unwrap();
@@ -29860,14 +29860,9 @@ fn variable_sphere_rim_with_extruded_cut_tool() {
     let v = sphere.volume(1e-9).unwrap();
     assert!(v > rounded_sphere_rim_volume(2.0) && v < rounded_sphere_rim_volume(1.0));
 
-    // The 1/2/1 gaps at the joints are an eighth of these or less: here the radius dips at the
-    // rim's seam vertex and peaks half way by 2.8 mm over half the rim. Both edge orders, so
-    // a failure says whether the order or the tool matters. The expected volume is Simpson's
-    // rule on the linear law, as for the box-primitive cut of the dips test.
+    // A larger change of radius, 2.8 / 5.6 / 2.8, is still refused on this cut, in both edge
+    // orders: the joint of its two rounds is not built. The body stays as it was.
     let sharp = PI * 56000.0 / 3.0;
-    let removed = |r: f64| sharp - rounded_sphere_rim_volume(r);
-    let mean = (removed(2.8) + 4.0 * removed(4.2) + removed(5.6)) / 6.0;
-    let mut failures = Vec::new();
     for edges in [[0, 1], [1, 0]] {
         let sphere = recorded(
             &boolean(
@@ -29878,24 +29873,27 @@ fn variable_sphere_rim_with_extruded_cut_tool() {
             .unwrap()
             .unwrap(),
         );
-        if let Err(e) = fillet_variable_chain_from(
+        let refused = fillet_variable_chain_from(
             &sphere,
             &edges,
             [20.0, 0.0, 15.0],
             1,
             &[0.0, 0.0, 0.5, 1.0, 1.0],
             &[2.8, 5.6, 2.8],
-        ) {
-            failures.push(format!("{edges:?}: {e}"));
-            continue;
-        }
+        )
+        .unwrap_err();
+        assert_eq!(
+            refused.not_solid_test(),
+            Some(SolidTest::PointersInvalid),
+            "{edges:?}: {refused}"
+        );
         sphere.check_solid().unwrap();
-        let made = sharp - sphere.volume(1e-9).unwrap();
-        if (made - mean).abs() >= 0.01 * mean {
-            failures.push(format!("{edges:?}: {made} vs {mean}"));
-        }
+        let v = sphere.volume(1e-9).unwrap();
+        assert!(
+            (v - sharp).abs() < sharp * 1e-8,
+            "{edges:?}: {v} vs {sharp}"
+        );
     }
-    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 #[test]

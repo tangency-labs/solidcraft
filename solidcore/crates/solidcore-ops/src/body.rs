@@ -1189,8 +1189,17 @@ pub struct Expect {
     /// [`FinishJudge`] where it gave one ([`Expect::judged_by`]), else the level-2 check of
     /// the result.
     judge: Option<FinishJudge>,
-    /// A refusal for failing that check also names what it found ([`Expect::naming_checks`]).
-    name_checks: bool,
+    /// What a refusal for failing that check says.
+    refusal: Refusal,
+}
+
+/// What a refusal for failing the level-2 check says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Refusal {
+    /// The test the result fails.
+    Test,
+    /// Also the checks it failed ([`Expect::naming_checks`]).
+    NamedChecks,
 }
 
 impl Expect {
@@ -1229,7 +1238,7 @@ impl Expect {
                 touching: false,
                 valid: false,
                 judge: None,
-                name_checks: false,
+                refusal: Refusal::Test,
             });
         }
         // (the trims only for a body the solid test will check: past its topology test)
@@ -1242,7 +1251,7 @@ impl Expect {
             touching: false,
             valid: false,
             judge: None,
-            name_checks: false,
+            refusal: Refusal::Test,
         })
     }
 
@@ -1277,7 +1286,7 @@ impl Expect {
             touching: false,
             valid: false,
             judge: None,
-            name_checks: false,
+            refusal: Refusal::Test,
         })
     }
 
@@ -1299,7 +1308,7 @@ impl Expect {
                 touching: false,
                 valid: false,
                 judge: None,
-                name_checks: false,
+                refusal: Refusal::Test,
             }),
             Contract::Proved => Expect::of_held(k, input, proof),
         }
@@ -1330,7 +1339,7 @@ impl Expect {
                     touching: false,
                     valid: false,
                     judge: None,
-                    name_checks: false,
+                    refusal: Refusal::Test,
                 })
             }
         }
@@ -1399,7 +1408,7 @@ impl Expect {
     pub(crate) fn naming_checks(self) -> Expect {
         NAMED_CHECKS.set(None);
         Expect {
-            name_checks: true,
+            refusal: Refusal::NamedChecks,
             ..self
         }
     }
@@ -1410,7 +1419,7 @@ impl Expect {
         touching: false,
         valid: false,
         judge: None,
-        name_checks: false,
+        refusal: Refusal::Test,
     };
 
     /// A result of an operation with no solid input (a primitive, a sheet's).
@@ -1419,7 +1428,7 @@ impl Expect {
         touching: false,
         valid: false,
         judge: None,
-        name_checks: false,
+        refusal: Refusal::Test,
     };
 
     /// Whether a result must be a solid: closed, manifold, valid and facing out.
@@ -1666,7 +1675,7 @@ fn invalid_as_held(
     } else {
         SolidTest::Invalid
     };
-    if expect.name_checks {
+    if expect.refusal == Refusal::NamedChecks {
         NAMED_CHECKS.set(Some(named_checks(&c)));
     }
     Ok(Some(test))
