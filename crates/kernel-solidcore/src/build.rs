@@ -104,9 +104,15 @@ pub(crate) fn free_form_degree(s: &Seg2) -> Option<u8> {
 }
 
 fn extrude_with(plane: &Plane, regions: &[Region2], start: f64, end: f64, one_curve: Option<&dyn Fn(&Seg2, &Seg2) -> bool>) -> Result<Vec<Body>> {
-    extrusion_plans(plane, regions, start, end, one_curve, |x| {
-        crate::smlib_sweeps::extrude(plane, &x.pieces, Some(x.region), x.from, x.distance, 1.0, None)
-    })
+    if regions.len() < 4 {
+        return extrusion_plans(plane, regions, start, end, one_curve, |x| {
+            crate::smlib_sweeps::extrude(plane, &x.pieces, Some(x.region), x.from, x.distance, 1.0, None)
+        });
+    }
+    let plans = extrusion_plans(plane, regions, start, end, one_curve, Ok)?;
+    let results =
+        crate::par::map_on_threads(&plans, 16, |x| crate::smlib_sweeps::extrude(plane, &x.pieces, Some(x.region), x.from, x.distance, 1.0, None));
+    results.into_iter().map(|r| r.unwrap_or_else(|| Err(KernelError::Internal("extrude worker failed".into())))).collect()
 }
 
 /// One region of an extrusion as the kernel sweeps it: its pieces (lines continuing one another
