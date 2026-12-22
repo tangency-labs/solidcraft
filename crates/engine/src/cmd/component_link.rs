@@ -175,7 +175,8 @@ pub static COMMANDS: &[CommandSpec] = &[
          no history and keeps its bodies. A link that keeps the design's components is the exception: its components \
          are already components of this design, so they stay as ordinary components with the bodies the link read \
          and its history is not brought in (its components would come a second time; a notice says so), after every \
-         flexible occurrence is made rigid. Returns path, history (whether it came in), features, components, \
+         flexible occurrence is made rigid: warnings name the joints that removes, and say that the components, held by \
+         the link before, can now move on their own. Returns path, history (whether it came in), features, components, \
          parameters, renamed_parameters [{from, to}], nested_links, notices and warnings",
     ),
     CommandSpec::new("component.extract", "Extract to File", crate::checked!("component.extract", extract::extract))
@@ -2198,7 +2199,9 @@ fn check_link_candidate(file: &Path, own: Option<&str>, bytes: &[u8]) -> Result<
 }
 
 type FileReadKey = (PathBuf, Option<std::ffi::OsString>);
-type FileReadResult = std::result::Result<(std::sync::Arc<Vec<u8>>, FileDigests, u64), (String, Option<Vec<String>>)>;
+/// The file's bytes, its digests, the hash of its bytes, and whether it is a design with links of
+/// its own to files.
+type FileReadResult = std::result::Result<(std::sync::Arc<Vec<u8>>, FileDigests, u64, bool), (String, Option<Vec<String>>)>;
 
 /// Phase 2A reader for `update_links`: reads `file` once, queries/populates [`DIGESTS`] (keyed by
 /// `(path, stamp, bytes_hash)`), uses single-pass ZIP inspection on a cache miss to extract both
@@ -2245,11 +2248,54 @@ fn read_and_inspect_native_link(file: &Path, own: Option<&str>, need_whole: bool
             (paths, digests)
         }
     };
+    let has_links = link_paths.as_ref().is_some_and(|paths| paths.iter().any(|path| !path.is_empty()));
     // A design's links must not lead back to this design: the link then keeps its bodies.
     if let Some(paths) = link_paths {
         let _ = check_component_cycles_cached(own, file, paths, cycle_cache).map_err(link_failure)?;
     }
-    Ok((std::sync::Arc::new(bytes), sha256, bytes_hash))
+    Ok((std::sync::Arc::new(bytes), sha256, bytes_hash, has_links))
+}
+
+/// The files of the links of `file`, a linked design read as `bytes`, that it holds older bodies
+/// of: each link whose bodies the design keeps in its own file and whose file changed since the
+/// design read it. Update Links takes such a design as it was saved, without going through its
+/// links, so the design that links it says what it is behind on. One level: the nested design
+/// says the same of its own links when it is updated. A nested file is read again only when its
+/// time or size changed since it was last looked at ([`file_sha256_against`]). Nested importer
+/// links follow the same consent rule as top-level ones ([`importer_file_refusal_for`]), judged
+/// against the open design (`own`), and are neither read nor hashed until their folder is allowed.
+fn stale_nested_links(
+    file: &Path,
+    bytes: &[u8],
+    own: Option<&str>,
+    link_folders: &[PathBuf],
+    linked_files: &std::collections::BTreeSet<PathBuf>,
+) -> Vec<PathBuf> {
+    let Ok(kept) = solidcraft_io::read_design_kept_links_bytes(bytes) else {
+        return Vec::new();
+    };
+    let from = file.to_string_lossy().into_owned();
+    let from = Some(from.as_str());
+    let mut stale: Vec<PathBuf> = Vec::new();
+    for link in kept {
+        if is_cancelled() {
+            break;
+        }
+        let Some(read) = link.file_sha256 else { continue };
+        if link_refusal(from, &link.path).is_some() {
+            continue;
+        }
+        let nested = resolve(from, &link.path);
+        if link.importer && importer_file_refusal_for(own, link_folders, linked_files, &nested).is_some() {
+            continue;
+        }
+        // A file that cannot be read now is not said to be newer.
+        let now = file_sha256_against(&nested, from, link.importer, &read);
+        if now.is_some_and(|now| now != read) && !stale.contains(&nested) {
+            stale.push(nested);
+        }
+    }
+    stale
 }
 
 /// Read a configuration selector before any I/O. An explicit null follows the saved state.
@@ -2806,14 +2852,22 @@ fn update_kicad_link(
 /// unless the caller explicitly chose the file in this session. A received design can name
 /// arbitrary files, so check before reading the file or running a plugin.
 fn importer_file_refusal(s: &Session, file: &Path) -> Option<String> {
+    importer_file_refusal_for(s.path.as_deref(), &s.plugin_state.link_folders, &s.plugin_state.linked_files, file)
+}
+
+fn importer_file_refusal_for(
+    own: Option<&str>,
+    link_folders: &[PathBuf],
+    linked_files: &std::collections::BTreeSet<PathBuf>,
+    file: &Path,
+) -> Option<String> {
     let target = link_target(file);
     // The file the read opens, every link in its path followed, must be in a consented place too.
     let real = real_file(file).unwrap_or_else(|| target.clone());
     let consented = |p: &Path| {
-        inside_design_folder(s.path.as_deref(), p)
-            || s.plugin_state.link_folders.iter().any(|folder| p.starts_with(real_file(folder).unwrap_or_else(|| absolute(folder))))
+        inside_design_folder(own, p) || link_folders.iter().any(|folder| p.starts_with(real_file(folder).unwrap_or_else(|| absolute(folder))))
     };
-    let allowed = s.plugin_state.linked_files.contains(&target) || (consented(&target) && consented(&real));
+    let allowed = linked_files.contains(&target) || (consented(&target) && consented(&real));
     (!allowed).then(|| {
         format!(
             "{}: this file is outside the design's folder and its folder is not allowed yet. \
@@ -5853,10 +5907,43 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
     }
     let cycle_cache = CycleWalkCache::default();
     let read_results = map_link_work(&file_jobs, |job| read_and_inspect_native_link(&job.file, own.as_deref(), job.need_whole, &cycle_cache));
+    // A linked design with links of its own may hold bodies older than its links' files now. That
+    // is looked at on every update and never remembered with a read: the design's bytes stay the
+    // same when only a file below it changes.
+    let nested: Vec<(FileReadKey, &Path, std::sync::Arc<Vec<u8>>)> = file_jobs
+        .iter()
+        .zip(&read_results)
+        .filter_map(|(job, result)| match result {
+            Some(Ok((bytes, _, _, true))) => Some((job.key.clone(), job.file.as_path(), bytes.clone())),
+            _ => None,
+        })
+        .collect();
+    let link_folders = &s.plugin_state.link_folders;
+    let linked_files = &s.plugin_state.linked_files;
+    let nested_found = map_link_work(&nested, |(_, file, bytes)| stale_nested_links(file, bytes, own.as_deref(), link_folders, linked_files));
+    let stale_nested: std::collections::HashMap<FileReadKey, (PathBuf, Vec<PathBuf>)> = nested
+        .into_iter()
+        .zip(nested_found)
+        .filter_map(|((key, file, _), found)| Some((key, (file.to_path_buf(), found.filter(|stale| !stale.is_empty())?))))
+        .collect();
     let mut file_reads: std::collections::HashMap<FileReadKey, FileReadResult> = std::collections::HashMap::with_capacity(file_jobs.len());
     for (job, result) in file_jobs.into_iter().zip(read_results) {
         let entry = result.unwrap_or_else(|| Err(("linked file read failed".to_string(), None)));
         file_reads.insert(job.key, entry);
+    }
+    // What each link says of the older bodies its design holds, after what its update says.
+    let mut nested_warnings: Vec<Vec<String>> = vec![Vec::new(); targets.len()];
+    for (slot, target) in targets.iter().enumerate() {
+        let TargetLink::Native { cname, file, canonical, .. } = target else { continue };
+        let read_key = (canonical.clone(), file.extension().map(std::ffi::OsStr::to_os_string));
+        let Some((read, stale)) = stale_nested.get(&read_key) else { continue };
+        let design = read.display();
+        for older in stale {
+            let older = older.display();
+            nested_warnings[slot].push(format!(
+                "{cname}: {design} holds older bodies of {older}, which changed since {design} read it; open {design}, update its links and save it, then update this link again"
+            ));
+        }
     }
 
     // Phase 2B: check per-link `unchanged_read` cache and deduplicate unique sources that need evaluation.
@@ -5868,7 +5955,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
     for (slot, target) in targets.iter().enumerate() {
         let TargetLink::Native { comp, cname, link, old, file, canonical, step_mode, .. } = target else { continue };
         let read_key = (canonical.clone(), file.extension().map(std::ffi::OsStr::to_os_string));
-        let Some(Ok((bytes, sha256, bytes_hash))) = file_reads.get(&read_key) else { continue };
+        let Some(Ok((bytes, sha256, bytes_hash, _))) = file_reads.get(&read_key) else { continue };
         // A link that keeps the design's components follows where the design places them and
         // what it calls them: the bodies say nothing about that, only the file does. A link that
         // has not recorded the properties it inherited (made before they were) is read again too.
@@ -6222,7 +6309,7 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
                 }
                 let read_key = (canonical.clone(), file.extension().map(std::ffi::OsStr::to_os_string));
                 let (sha256, bytes_hash) = match file_reads.get(&read_key) {
-                    Some(Ok((_, sha256, bytes_hash))) => (sha256.current().to_string(), *bytes_hash),
+                    Some(Ok((_, sha256, bytes_hash, _))) => (sha256.current().to_string(), *bytes_hash),
                     Some(Err((e, cycle))) if go_on => {
                         failed.push(LinkFailure { component: comp, name: cname.clone(), error: e.clone(), cycle: cycle.clone() });
                         link_warnings[slot].push(format!("{cname} keeps its bodies: {e}"));
@@ -6506,6 +6593,11 @@ fn update_links(s: &mut Session, p: &Value) -> Result<Value> {
     }
     for (slot, cname, tie_before) in tie_queue {
         link_warnings[slot].extend(tie_numbered_joint_warnings(s, &cname, &tie_before));
+    }
+    for (slot, notes) in nested_warnings.into_iter().enumerate() {
+        if let Some(said) = link_warnings.get_mut(slot) {
+            said.extend(notes);
+        }
     }
     let mut warnings: Vec<String> = link_warnings.into_iter().flatten().collect();
     warnings.extend(batch_tree_warnings);
@@ -8484,19 +8576,39 @@ fn take_design(
 fn break_link(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "component.break_link";
     let comp = component_key(s, p, "component", cmd)?;
+    // Whether the link kept the design's components: they move as the link says (as one, or by
+    // the design's joints) until it is broken, and on their own afterwards (#34020).
+    let kept_components = s.doc.links.get(&comp).and_then(|link| link.tree.as_ref()).is_some_and(|tree| !tree.occurrences.is_empty());
     // A flexible occurrence's joints and its pose are on its own copy of the linked design's
     // parts. Without the link those parts are the component's own, the same in each of its
     // occurrences: every occurrence shows them as the design was saved, and the design's own
     // joints come in from its history where the history can come in.
+    let mut removed: Vec<String> = Vec::new();
     for occurrence in flexible_occurrences(s, comp) {
+        let before: Vec<(u64, String)> = s.doc.assembly.joints.iter().map(|j| (j.id, j.name.clone())).collect();
         let joints = tree::forget_placement(s.doc_mut(), comp, occurrence);
+        removed.extend(
+            before.into_iter().filter(|(id, _)| joints.contains(id) && !s.doc.assembly.joints.iter().any(|j| j.id == *id)).map(|(_, name)| name),
+        );
         s.visibility.hidden_joints.retain(|h| !joints.contains(h));
     }
     // Read again after the placements were forgotten: what the link keeps for a flexible
     // occurrence is no longer in it.
     let link = s.doc.links.get(&comp).cloned().ok_or_else(|| bad(cmd, "that component is not linked to a design"))?;
     let path = stored(s.path.as_deref(), &resolve(s.path.as_deref(), &link.path));
-    let brought = extract::break_link(s, comp, &link)?;
+    let mut brought = extract::break_link(s, comp, &link)?;
+    let name = s.doc.components.iter().find(|c| c.id == comp).map(|c| c.name.clone()).unwrap_or_default();
+    if !removed.is_empty() {
+        let list = removed.iter().map(|j| format!("`{j}`")).collect::<Vec<_>>().join(", ");
+        brought.warnings.push(format!(
+            "Break Link removed the joints that {name}'s linked design gave its flexible occurrences: {list}. Its components stay as ordinary components, without these joints"
+        ));
+    }
+    if kept_components {
+        brought.warnings.push(format!(
+            "the link no longer holds {name}'s components together: each of them can now move on its own; add joints to hold them again"
+        ));
+    }
     reply(cmd, BreakLinkResult { component: comp, path, param_warnings: Vec::new(), ..brought })
 }
 
@@ -15277,6 +15389,115 @@ mod tests {
         assert!(super::super::design_link::same_link_target(&dir.join("a.sc"), &dir.join("a.sc")));
         assert!(!super::super::design_link::same_link_target(&dir.join("a.sc"), &dir.join("b.sc")));
         assert!(!super::super::design_link::same_link_target(&dir.join("a.sc"), &dir.join("sub").join("a.sc")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A nested importer link outside the open design's folder is neither read nor hashed until
+    /// its folder is allowed, judged against the open design (not the subassembly's folder).
+    #[test]
+    fn stale_nested_importer_outside_open_design_is_not_hashed() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-nested-importer-hash-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub_dir = dir.join("sub");
+        let host_dir = dir.join("host");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+        std::fs::create_dir_all(&host_dir).unwrap();
+
+        // Put the importer file inside the subassembly's own folder (outside the open host's
+        // folder) to prove consent is judged against the open design, not the subassembly.
+        let imp_file = sub_dir.join("board.smp");
+        std::fs::write(&imp_file, b"updated-importer-bytes").unwrap();
+        let sub_path = sub_dir.join("sub.sc");
+        let mut sub = Session::default();
+        run(&mut sub, "component.create", json!({"name": "Board"}));
+        let comp = sub.doc.components.iter().find(|c| c.name == "Board").unwrap().id;
+        run(&mut sub, "solid.box", json!({"length": 10, "width": 10, "height": 5, "operation": "new", "body_name": "Pcb"}));
+        let feat = sub.doc.features.last().unwrap().id;
+        sub.doc_mut().links.insert(
+            comp,
+            DesignLink {
+                path: imp_file.to_string_lossy().into_owned(),
+                feature: feat,
+                configuration: None,
+                configuration_identity: None,
+                parameters: std::collections::BTreeMap::new(),
+                inherited: Vec::new(),
+                source_names: vec!["Pcb".into()],
+                inherited_metadata: solidcraft_doc::Metadata::default(),
+                file_sha256: Some("0000000000000000000000000000000000000000000000000000000000000000".into()),
+                step_names: None,
+                importer: Some(solidcraft_doc::LinkImporter {
+                    format: "smp.import".into(),
+                    plugin: Some("smp".into()),
+                    version: Some("0.1.0".into()),
+                    options: Value::Null,
+                }),
+                canvases: None,
+                tree: None,
+            },
+        );
+        run(&mut sub, "file.save", json!({"path": &sub_path}));
+
+        let mut host = Session { path: Some(host_dir.join("host.sc").to_string_lossy().into_owned()), ..Session::default() };
+        run(&mut host, "component.insert_design", json!({"path": &sub_path}));
+        host.plugin_state.linked_files.clear();
+
+        let _digest_guard = FILE_DIGEST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_file_digests();
+        FILE_HASH_COMPUTED.with(|n| n.replace(0));
+        let refused = run(&mut host, "component.update_links", json!({}));
+        assert_eq!(FILE_HASH_COMPUTED.with(std::cell::Cell::get), 0, "unconsented nested importer file must neither be read nor hashed: {refused}");
+        let warnings: Vec<&str> = refused["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        assert!(!warnings.iter().any(|w| w.contains("holds older bodies")), "{refused}");
+
+        // Once the open design allows the folder, the nested importer link is hashed and reported.
+        host.plugin_state.link_folders.push(sub_dir.clone());
+        clear_file_digests();
+        FILE_HASH_COMPUTED.with(|n| n.replace(0));
+        let allowed = run(&mut host, "component.update_links", json!({}));
+        assert_eq!(FILE_HASH_COMPUTED.with(std::cell::Cell::get), 1, "consented nested importer file must be hashed once: {allowed}");
+        let warnings: Vec<&str> = allowed["warnings"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
+        assert!(warnings.iter().any(|w| w.contains("holds older bodies") && w.contains("board.smp")), "{allowed}");
+        drop(_digest_guard);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// When the operation is already cancelled, the nested stale-link loop exits before hashing
+    /// any nested files.
+    #[test]
+    fn stale_nested_links_stops_before_hashing_when_cancelled() {
+        let dir = std::env::temp_dir().join(format!("solidcraft-nested-cancel-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let part1 = dir.join("part1.sc");
+        let part2 = dir.join("part2.sc");
+        let sub_path = dir.join("sub.sc");
+        save_box(&part1, 10.0);
+        save_box(&part2, 12.0);
+
+        let mut sub = Session::default();
+        run(&mut sub, "component.insert_design", json!({"path": &part1, "name": "P1"}));
+        run(&mut sub, "component.insert_design", json!({"path": &part2, "name": "P2"}));
+        run(&mut sub, "file.save", json!({"path": &sub_path}));
+
+        save_box(&part1, 20.0);
+        save_box(&part2, 24.0);
+        let bytes = std::fs::read(&sub_path).unwrap();
+        let scan = || stale_nested_links(&sub_path, &bytes, None, &[], &std::collections::BTreeSet::new());
+
+        let _digest_guard = FILE_DIGEST_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_file_digests();
+        FILE_HASH_COMPUTED.with(|n| n.replace(0));
+        let progress = std::sync::Arc::new(solidcraft_doc::progress::Progress::default());
+        progress.cancel();
+        let stale = solidcraft_doc::progress::watch(progress, scan);
+        assert_eq!(FILE_HASH_COMPUTED.with(std::cell::Cell::get), 0, "a cancelled scan must not hash nested links");
+        assert!(stale.is_empty(), "{stale:?}");
+        // Not cancelled, the same scan reads both parts and finds them newer.
+        assert_eq!(scan().len(), 2);
+        assert_eq!(FILE_HASH_COMPUTED.with(std::cell::Cell::get), 2);
+        drop(_digest_guard);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
