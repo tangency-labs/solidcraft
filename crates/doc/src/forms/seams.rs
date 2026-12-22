@@ -212,6 +212,7 @@ mod tests {
             profile: None,
             matching: None,
             frozen: Default::default(),
+            result: None,
         }
     }
 

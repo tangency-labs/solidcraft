@@ -57,7 +57,7 @@ use solidcraft_doc::drawing::centre_line::CentreLine;
 use solidcraft_doc::drawing::centre_mark::CentreMark;
 use solidcraft_doc::drawing::dimension::{Dimension, LabelKind, MAX_DECIMALS, Reference, reading_label};
 use solidcraft_doc::drawing::fold::{Axonometry, FoldFor, FoldRefusal, FoldSide, auxiliary_side};
-use solidcraft_doc::drawing::gdt::Controls;
+use solidcraft_doc::drawing::gdt::{Controls, FeatureFrame};
 use solidcraft_doc::drawing::measure::{self, AngleFrom, LinearDirection, Measured, Reading};
 use solidcraft_doc::drawing::note::Note;
 use solidcraft_doc::drawing::symbol::PlacedSymbol;
@@ -243,7 +243,7 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Drawing View Snap
             "sheet: id or name; ",
             "position_mm?: [x, y] for the copy's centre (default the sheet's centre); ",
             "with_linked?: the views lined up with it copied too, lined up with the copy (true), or not (false); ",
-            "needed when it has any → {view: the copy, sheet, views: [the copies, its first], outside?: [those whose boundary leaves the sheet's drawing space or lies over its title block]}. A copy follows none of the views it was copied from: a projected view copied alone becomes a base view, looking the way it did, with the settings it had. Each view's dimensions, balloons, notes, sketches, centre marks and centre lines are copied with it, with ids of their own. One undo step.",
+            "needed when it has any → {view: the copy, sheet, views: [the copies, its first], outside?: [those whose boundary leaves the sheet's drawing space or lies over its title block]}. A copy follows none of the views it was copied from: a projected view copied alone becomes a base view, looking the way it did, with the settings it had. Each view's dimensions, balloons, notes, sketches, centre marks, centre lines and feature control frames are copied with it, with ids of their own. Datum features are not: a datum letter names one feature. One undo step.",
         )),
     CommandSpec::new(BASE, "Base View", crate::checked!("drawing.view.base", base)).begins_edit()
         .icon("new")
@@ -1594,8 +1594,9 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
         }
     };
     let originals: Vec<u64> = std::iter::once(id).chain(linked.into_iter().filter(|_| with_linked)).collect();
-    // Each view's dimensions, balloons, notes, centre marks, centre lines, sketches and placed symbols
-    // are part of what it shows, so they are copied with it.
+    // Each view's dimensions, balloons, notes, centre marks, centre lines, sketches, placed symbols
+    // and feature control frames are part of what it shows, so they are copied with it. Its datum
+    // features stay: a second one with the same letter would name a second feature.
     let measured: Vec<u64> = record.dimensions.iter().filter(|d| originals.contains(&d.view)).map(|d| d.id).collect();
     let ballooned: Vec<u64> = record.balloons.iter().filter(|b| originals.contains(&b.view)).map(|b| b.id).collect();
     let marked: Vec<u64> = record.centre_marks.iter().filter(|m| originals.contains(&m.view)).map(|m| m.id).collect();
@@ -1604,6 +1605,7 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
     let noted: Vec<u64> = record.notes.iter().filter(|n| n.anchor.view().is_some_and(|v| originals.contains(&v))).map(|n| n.id).collect();
     let sketched: Vec<u64> = record.sketches.iter().filter(|k| k.owner.view().is_some_and(|v| originals.contains(&v))).map(|k| k.id).collect();
     let placed: Vec<u64> = record.placed_symbols.iter().filter(|p| p.anchor.view().is_some_and(|v| originals.contains(&v))).map(|p| p.id).collect();
+    let framed: Vec<u64> = record.feature_frames.iter().filter(|f| originals.contains(&f.view)).map(|f| f.id).collect();
     let mut copies = (0..originals.len()
         + measured.len()
         + ballooned.len()
@@ -1612,7 +1614,8 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
         + circled.len()
         + noted.len()
         + sketched.len()
-        + placed.len())
+        + placed.len()
+        + framed.len())
         .map(|_| record.allocate_id(&mut s.ids))
         .collect::<solidcraft_doc::Result<Vec<u64>>>()
         .map_err(|e| bad(COPY, e.to_string()))?;
@@ -1623,7 +1626,8 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
     let mut circle_copies = line_copies.split_off(lined.len());
     let mut note_copies = circle_copies.split_off(circled.len());
     let mut sketch_copies = note_copies.split_off(noted.len());
-    let placed_copies = sketch_copies.split_off(sketched.len());
+    let mut placed_copies = sketch_copies.split_off(sketched.len());
+    let frame_copies = placed_copies.split_off(placed.len());
     let copy_of = |old: u64| originals.iter().position(|o| *o == old).and_then(|i| copies.get(i)).copied();
     let sheet = s.edit_drawing(COPY, |d| {
         let (sheet, middle) = sheet_named(d, &request.sheet, COPY)?;
@@ -1768,6 +1772,20 @@ fn copy_to_sheet(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .collect();
         d.placed_symbols.add(copied);
+        let copied: Vec<Arc<FeatureFrame>> = framed
+            .iter()
+            .zip(&frame_copies)
+            .filter_map(|(old, new)| {
+                let original = d.feature_frame(*old)?;
+                // A frame on a size goes on the copy of its dimension.
+                let controls = match original.controls {
+                    Controls::Dimension(size) => Controls::Dimension(*dimension_copies.get(measured.iter().position(|m| *m == size)?)?),
+                    ref line => line.clone(),
+                };
+                Some(Arc::new(FeatureFrame { id: *new, view: copy_of(original.view)?, controls, ..original.clone() }))
+            })
+            .collect();
+        d.feature_frames.add(copied);
         Ok(sheet)
     })?;
     let first = copies.first().copied().unwrap_or_default();
@@ -1840,7 +1858,7 @@ fn base(s: &mut Session, p: &Value) -> Result<Value> {
     check_shows_bodies(&shown, &resolved, BASE)?;
     let mut fitted = false;
     if view.settings.scale.is_none() && !follows {
-        let room = Room::on(crate::drawing_view::sheet(&staged, sheet, BASE)?, BASE)?;
+        let room = Room::on(crate::drawing_view::paper(&staged, sheet, BASE)?.as_ref(), BASE)?;
         // Fitted to the box it is placed by, its overlays included.
         let drawn = crate::drawing_view::DrawnView::new(s, resolved.clone());
         let measured = crate::drawing_view::measured(&shown, &drawn).ok();
@@ -2312,7 +2330,7 @@ fn plan_standard(s: &mut Session, record: &Drawing, request: StandardParams) -> 
         off[i] = boundary.center() - centre;
     }
     let paper = crate::drawing_view::sheet(&staged, sheet, STANDARD)?;
-    let room = Room::on(paper, STANDARD)?;
+    let room = Room::on(crate::drawing_view::paper(&staged, sheet, STANDARD)?.as_ref(), STANDARD)?;
     let width = paper.sheet.size_mm().map_err(|e| bad(STANDARD, e.to_string()))?.x;
     let (side_left, side_below) = (matches!(right_side, ProjectedSide::Left), matches!(top_side, ProjectedSide::Below));
     let grid = |factor: f64| Grid { size: size.map(|s| s * factor), side_left, side_below };
@@ -2649,7 +2667,7 @@ fn flat(s: &mut Session, p: &Value) -> Result<Value> {
     let flat = crate::drawing_view::flat_from(&reply, turn, view.rotation, FLAT)?;
     if request.scale.is_none() {
         let model = flat.model;
-        let room = Room::on(crate::drawing_view::sheet(&staged, sheet, FLAT)?, FLAT)?;
+        let room = Room::on(crate::drawing_view::paper(&staged, sheet, FLAT)?.as_ref(), FLAT)?;
         let extents = Extents { model, error_mm: 0.0, bodies: 1 };
         let (scale, at) = match request.position_mm {
             Some(_) => (fit(&extents, model, position, room, FLAT)?, position),
@@ -2735,7 +2753,7 @@ fn shifted(b: Aabb2, by: Vec2) -> Aabb2 {
 /// left out: it takes no paper to keep clear of.
 fn others_on_sheet(sessions: &mut ViewSessions, staged: &Drawing, id: u64, cmd: &str) -> Result<(Vec<Aabb2>, Room)> {
     let sheet = find(staged, id, cmd)?.sheet;
-    let room = Room::on(crate::drawing_view::sheet(staged, sheet, cmd)?, cmd)?;
+    let room = Room::on(crate::drawing_view::paper(staged, sheet, cmd)?.as_ref(), cmd)?;
     let ids: Vec<u64> = staged.views.iter().filter(|v| v.sheet == sheet && v.id != id).map(|v| v.id).collect();
     let others = ids.into_iter().filter_map(|other| crate::drawing_view::on_sheet_from(sessions, staged, other, cmd).ok()).map(|on| on.boundary);
     Ok((others.collect(), room))
@@ -3010,9 +3028,9 @@ fn created_at(s: &Session, cmd: &str, id: u64, fitted: bool, placed: OnSheet) ->
     let d = s.drawing(cmd)?;
     let view = find(d, id, cmd)?;
     let (sheet_id, letter) = (view.sheet, view.label.as_ref().map(|label| label.letter.clone()));
-    let sheet = crate::drawing_view::sheet(d, sheet_id, cmd)?;
+    let sheet = crate::drawing_view::paper(d, sheet_id, cmd)?;
     let scale = d.resolve_view(id).map_err(|e| bad(cmd, e.to_string()))?.scale.value;
-    let outside = if crate::drawing_view::leaves(sheet, &placed, cmd)? { vec![(id, placed)] } else { Vec::new() };
+    let outside = if crate::drawing_view::leaves(&sheet, &placed, cmd)? { vec![(id, placed)] } else { Vec::new() };
     let reply = CreateResult {
         view: ids::encode(id),
         sheet: ids::encode(sheet_id),

@@ -31,10 +31,10 @@ solidcraft-gpu = { workspace = true }
 # Synthetic reference pictures for the compare_picture test.
 image = { workspace = true }
 # A temporary folder per test, removed when the test ends, a failure included.
-tempfile = "3.27"
+tempfile = { workspace = true }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-wat = "1"
+wat = { workspace = true }
 
 [features]
 default = ["solidcore"]
