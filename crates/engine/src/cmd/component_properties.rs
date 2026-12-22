@@ -385,6 +385,7 @@ pub(super) fn body_visual_style(s: &mut Session, p: &Value) -> Result<Value> {
         (None, Some(names)) => names,
         _ => return Err(bad(cmd, "give exactly one of `body` or `bodies`")),
     };
+    let bodies = s.body_style_targets(&bodies);
     check_display_bodies(s, cmd, &bodies)?;
     let styles = &mut s.doc_mut().body_visual_styles;
     for body in &bodies {

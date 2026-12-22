@@ -66,6 +66,27 @@ fn body_visual_style_lets_a_pick_through_a_wireframe_cover() {
     assert!((front(&mut h) - 16.).abs() < 1e-8);
 }
 
+#[test]
+fn body_visual_style_picks_wire_edges_and_vertices_in_front_of_a_shaded_face() {
+    let mut h = top_view();
+    h.app.run("solid.box", json!({"length":6,"width":6,"height":1,"corner":[2,2,15],"operation":"new","body_name":"Cover"})).unwrap();
+    h.app.run("body.visual_style", json!({"body":"Cover","style":"wireframe"})).unwrap();
+    let proj = crate::viewport::projection(&h.app, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(960., 600.)));
+    let px = |x, y| {
+        let p = proj.to_screen(Vec3::new(x, y, 16.)).unwrap();
+        [p.x, p.y]
+    };
+    let r = pick(&mut h, json!({"pixels":[px(2.,5.),px(2.,2.),px(5.,5.)],"width":960,"height":600}));
+    let hits = &r["hits"];
+    for i in [0, 1] {
+        assert_eq!(hits[i]["body"], "Cover", "{hits}");
+        assert!(hits[i]["face"].is_null());
+    }
+    assert!(hits[0]["edge"]["index"].is_number());
+    assert!(hits[1]["vertex"]["point"].is_array());
+    assert!((hits[2]["point"][2].as_f64().unwrap() - 10.).abs() < 1e-8);
+}
+
 /// Perspective and orthographic agree on the centre pixel's face and point.
 #[test]
 fn perspective_and_orthographic_agree_on_the_centre_pixel() {

@@ -810,6 +810,9 @@ fn copied_body_properties(session: &Session, names: &[String]) -> Document {
     let mut doc = Document::new(&session.doc.name);
     let state = session.model.state();
     for name in names {
+        if let Some(style) = session.doc.body_visual_styles.get(name) {
+            doc.body_visual_styles.insert(name.clone(), *style);
+        }
         if let Some(material) = session.doc.resolved_body_material(name) {
             if let Some(defined) = session.doc.user_material(material)
                 && !doc.user_materials.iter().any(|m| m.name == defined.name)
@@ -2167,6 +2170,7 @@ const SETS_A_VALUE: &[&str] = &[
     "occurrence.ground",
     "body.collision",
     "body.mass",
+    "body.visual_style",
     "component.physical_override",
     "timeline.suppress",
     "timeline.roll_to",
@@ -3886,6 +3890,17 @@ impl Session {
             Some(cell) => cell.get_or_init(compute).clone(),
             None => compute(),
         }
+    }
+
+    /// A body style belongs to the definition shown by every placement. Resolve the
+    /// placed names once per selection. Unknown names remain for the command to reject.
+    pub fn body_style_targets(&self, names: &[String]) -> Vec<String> {
+        if self.doc.occurrences.is_empty() || names.is_empty() {
+            return names.to_vec();
+        }
+        let frames = self.body_frames();
+        let definitions: std::collections::HashMap<_, _> = frames.iter().map(|(seen, own, _)| (seen, own)).collect();
+        names.iter().map(|name| definitions.get(name).copied().unwrap_or(name).clone()).collect()
     }
 
     /// When SMLib's check runs on the features evaluated: after every sweep, boolean and blend,

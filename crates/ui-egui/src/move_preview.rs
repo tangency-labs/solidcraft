@@ -62,6 +62,7 @@ struct Cached {
     document: Arc<Document>,
     revision: u64,
     names: Vec<String>,
+    definitions: Vec<String>,
     meshes: Vec<Arc<Mesh>>,
     /// The triangles of `meshes`.
     triangles: usize,
@@ -188,7 +189,7 @@ impl Cached {
         let (mut still, mut moving) = (GpuScene::default(), GpuScene::default());
         let removed = still.color(colors.removed);
         let mut bounds = Aabb3::EMPTY;
-        for ((mesh, look), name) in self.meshes.iter().zip(&self.looks).zip(&self.names) {
+        for ((mesh, look), name) in self.meshes.iter().zip(&self.looks).zip(&self.definitions) {
             let colors = Colors { style: crate::viewport::body_style(app, name), ..colors };
             draw(&mut moving, mesh, look, &IDENTITY, colors, Some(self.hidden_edges), &mut bounds);
             if !copy && colors.cut_tint && !colors.wireframe() {
@@ -391,6 +392,7 @@ impl MovePreview {
                 document: app.session.doc.clone(),
                 revision: app.session.revision,
                 names: names.clone(),
+                definitions: drawn.iter().map(|b| b.definition_name().to_owned()).collect(),
                 meshes,
                 triangles,
                 looks,
@@ -480,7 +482,7 @@ impl MovePreview {
         let mut scene = GpuScene::default();
         let removed = scene.color(colors.removed);
         let mut bounds = Aabb3::EMPTY;
-        for (((mesh, look), m), name) in cache.meshes.iter().zip(&cache.looks).zip(&motions).zip(&cache.names) {
+        for (((mesh, look), m), name) in cache.meshes.iter().zip(&cache.looks).zip(&motions).zip(&cache.definitions) {
             let colors = Colors { style: crate::viewport::body_style(app, name), ..colors };
             draw(&mut scene, mesh, look, m, colors, Some(cache.hidden_edges), &mut bounds);
             if !copy && colors.cut_tint && !colors.wireframe() {
@@ -661,6 +663,7 @@ mod tests {
             document: app.session.doc.clone(),
             revision: app.session.revision,
             names: Vec::new(),
+            definitions: Vec::new(),
             meshes: Vec::new(),
             triangles: 0,
             looks: Vec::new(),

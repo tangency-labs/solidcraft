@@ -2111,11 +2111,16 @@ pub(crate) fn body_style(app: &SolveApp, name: &str) -> u8 {
 /// The ordinary all-wireframe view still allows face picks. In a mixed view, a wire
 /// body has no face to pick or to obscure another body's edges.
 pub(crate) fn uniform_wireframe(app: &SolveApp) -> bool {
-    app.ui.visual_style == 2 && !using_body_styles(app)
+    app.ui.visual_style == 2
+        && (!using_body_styles(app)
+            || !crate::open_meshing::shown_world(app)
+                .bodies
+                .iter()
+                .any(|b| body_style(app, b.definition_name()) != 2 && app.body_drawn(&b.name) && !app.preview.effective_replaced().contains(&b.name)))
 }
 
-pub(crate) fn wire_faces_absent(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) -> bool {
-    wire_ghost(app, b) || (using_body_styles(app) && body_style(app, &b.name) == 2)
+pub(crate) fn wire_faces_absent(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, uniform: bool) -> bool {
+    wire_ghost(app, b) || (!uniform && body_style(app, b.definition_name()) == 2)
 }
 
 /// Body `b` is drawn as its edges alone because an Isolate hid it and the view shows that as
@@ -2300,7 +2305,7 @@ fn drawn_plan(
     b: &solidcraft_engine::doc::ModelBody,
     opaque: bool,
 ) -> Option<std::sync::Arc<dyn solidcraft_kernel::api::DisplayPlan>> {
-    let shaded = body_style(app, &b.name) != 2;
+    let shaded = body_style(app, b.definition_name()) != 2;
     // (a bead's plan has each strip's own normals: it is drawn from its smooth mesh; a bead that
     // is a body now is drawn from its mesh while it has its process's texture)
     (shaded && opaque && app.viewport.gpu.is_some_and(|g| g.tess) && !is_bead(app, &b.name) && bead_look(app, &b.name).is_none())
@@ -2457,7 +2462,7 @@ fn shown_as_skin(app: &SolveApp, name: &str) -> bool {
 /// The process's texture body `name` is shown with (W73), where it is a weld's bead, the open
 /// Weld panel's preview of one, or a bead converted to a body and not changed since (W78).
 fn bead_look(app: &SolveApp, name: &str) -> Option<solidcraft_engine::doc::weld_process::Look> {
-    if !app.preferences.process_textures {
+    if !app.preferences.process_textures || body_style(app, name) == 2 {
         return None;
     }
     if let Some((look, _)) = crate::dialogs_weld::preview_look(app, name) {
@@ -4673,13 +4678,13 @@ fn body_scene(
     // on the fallback path, keeping wireframe and explicit inspection styles intact.
     sc.defer_block_edges = shaded && edges && !hidden_edges && !markers && instances.edges.is_none();
     let mut thread_budget = solidcraft_engine::cosmetic_threads::Budget::default();
-    let bead_looks = if app.preferences.process_textures && shaded { s.weld_bead_looks() } else { Default::default() };
+    let bead_looks = if app.preferences.process_textures && (shaded || using_body_styles(app)) { s.weld_bead_looks() } else { Default::default() };
     let mut bead_pictures = BeadPictures::new();
     for (b, (faded, slots, copy, triangle_edge, resolved)) in shown.into_iter().zip(keyed) {
         // What an Isolate hid, shown as its edges: faint edges, no faces, never from a plan or an
         // instance (whose faces those draw).
         let wire = wire_ghost(app, b);
-        let effective = body_style(app, &b.name);
+        let effective = body_style(app, b.definition_name());
         let style = (effective != app.ui.visual_style).then_some(effective);
         let (body_shaded, body_edges, _) = style_flags(effective);
         let ink = if body_shaded { tk.body_edge } else { wire_color };
@@ -4733,8 +4738,8 @@ fn body_scene(
         let bead = bead_looks
             .get(&b.name)
             .copied()
-            .or_else(|| crate::dialogs_weld::preview_look(app, &b.name).filter(|_| app.preferences.process_textures && shaded))
-            .filter(|_| !faded && !wire && !ghosted)
+            .or_else(|| crate::dialogs_weld::preview_look(app, &b.name).filter(|_| app.preferences.process_textures))
+            .filter(|_| body_shaded && !faded && !wire && !ghosted)
             .filter(|_| slots.faces != u32::MAX && slots.face_capacity as usize >= faces && thickness_of(app, b).is_none())
             .map(|look| {
                 let mesh = drawn_mesh(app, b);
@@ -5217,7 +5222,7 @@ fn refresh_wireframe(app: &mut SolveApp, proj: &Proj, model_key: u64) {
         }
         outlines.advance(&proj.cam, crate::wireframe_silhouettes::WORK_PER_FRAME, |index| {
             let body = st.bodies.get(index)?;
-            if body_style(app, &body.name) != 2 || !app.body_drawn(&body.name) || app.preview.effective_replaced().contains(&body.name) {
+            if body_style(app, body.definition_name()) != 2 || !app.body_drawn(&body.name) || app.preview.effective_replaced().contains(&body.name) {
                 return None;
             }
             // The model scene already requested these display meshes. Reuse placements'
@@ -7760,11 +7765,12 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
         Some(t) => BodyIndices::Some(t.candidates(&bounds, |bb| ray_box(o, d, bb, bb.diagonal() * 1e-6 + 1e-9).is_some()).into_iter()),
         None => BodyIndices::All(0..st.bodies.len()),
     };
+    let wireframe = uniform_wireframe(app);
     for i in face_bodies {
         let Some(b) = st.bodies.get(i) else { continue };
         // A ghosted frame member's faces don't stop a click: it goes through to what is behind.
         // Nor do the faces of what an Isolate hid shown as wireframe: only its edges are drawn.
-        if passed_over(&b.name) || frame_ghosted(app, b) || wire_faces_absent(app, b) {
+        if passed_over(&b.name) || frame_ghosted(app, b) || wire_faces_absent(app, b, wireframe) {
             continue;
         }
         let end_faces = match &ends {
@@ -7857,7 +7863,6 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     let slack = scene_pick_slack(app);
     // Wireframe draws no faces, so nothing hides an edge or a vertex. `slack` is the body's own:
     // what counts as lying on the face in front depends on how coarsely that body is meshed.
-    let wireframe = uniform_wireframe(app);
     let hidden_edges = app.preferences.select_hidden_edges;
     let visible = |p: Vec3, slack: f64| kept(p) && (through || wireframe || hidden_from.is_none_or(|t| (p - o).dot(d) <= t + slack));
     if !crate::render_workspace::active(app) && !app.ui.pick_off.iter().any(|x| x == "sketch" || x == "sketch_curves") {
@@ -8169,7 +8174,7 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
                     || !body_shown(app, &b.name)
                     || s.body_disabled(&b.name)
                     || frame_ghosted(app, b)
-                    || wire_faces_absent(app, b)
+                    || wire_faces_absent(app, b, wireframe)
                     || bead_passes_click(app, b)
                 {
                     continue;
@@ -9244,7 +9249,11 @@ fn trim_preview_covered(app: &SolveApp, (o, d): (Vec3, Vec3), depth: f64, feedba
     };
     for i in body_tree(app, &bounds).candidates(&bounds, touches) {
         let Some(b) = st.bodies.get(i) else { continue };
-        if !app.body_drawn(&b.name) || body_style(app, &b.name) == 2 || isolate_ghost(app, &b.name).is_some() || replaced.contains(&b.name) {
+        if !app.body_drawn(&b.name)
+            || body_style(app, b.definition_name()) == 2
+            || isolate_ghost(app, &b.name).is_some()
+            || replaced.contains(&b.name)
+        {
             continue;
         }
         let classes = face_classes(app, b, &active);
@@ -10645,7 +10654,7 @@ fn wireframe_highlight_plan(
     app: &SolveApp,
     b: &solidcraft_engine::doc::ModelBody,
 ) -> Option<std::sync::Arc<dyn solidcraft_kernel::api::DisplayPlan>> {
-    if body_style(app, &b.name) != 2 || crate::render_workspace::active(app) || app.preview.effective_replaced().contains(&b.name) {
+    if body_style(app, b.definition_name()) != 2 || crate::render_workspace::active(app) || app.preview.effective_replaced().contains(&b.name) {
         return None;
     }
     app.viewport
@@ -10669,7 +10678,7 @@ fn highlight_opaque(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody, activ
     }
     let preview_doc = crate::dialogs_motion::preview_doc(app);
     let doc = preview_doc.as_deref().unwrap_or(&app.session.doc);
-    let faces_opaque = body_style(app, &b.name) == 2 || doc.face_colors(b).iter().all(|(_, l)| l.opacity >= 0.999);
+    let faces_opaque = body_style(app, b.definition_name()) == 2 || doc.face_colors(b).iter().all(|(_, l)| l.opacity >= 0.999);
     !body_faded(app, b, active_bodies)
         && !app.session.body_disabled(&b.name)
         && doc.model_body_opacity(b) * app.display_opacity(&b.name) >= 0.999
@@ -11984,7 +11993,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             if let Some(lit) = block_lit {
                 feedback.lit_edges.push(lit);
             }
-            let shaded = body_style(app, &b.name) != 2;
+            let shaded = body_style(app, b.definition_name()) != 2;
             for (ei, e) in m.edges.iter().enumerate() {
                 if m.edge_pickable(ei) && shaded && !m.shaded_edge_visible(ei) {
                     whole_body_edge_lines(&mut feedback, e, hover_edge, 1.5);
@@ -15177,7 +15186,7 @@ fn box_select(app: &mut SolveApp, proj: &Proj, bx: BoxSel, add: bool, allow_togg
             let replaced = app.preview.effective_replaced();
             let mut nearest: Option<(f64, f64)> = None;
             for (i, b) in st.bodies.iter().enumerate() {
-                if !body_shown(app, &b.name) || replaced.contains(&b.name) || frame_ghosted(app, b) || wire_faces_absent(app, b) {
+                if !body_shown(app, &b.name) || replaced.contains(&b.name) || frame_ghosted(app, b) || wire_faces_absent(app, b, false) {
                     continue;
                 }
                 let bb = bounds.get(i).map(|(_, bb)| *bb);
@@ -15468,6 +15477,7 @@ fn origin_hidden_key(app: &SolveApp, proj: &Proj) -> u64 {
     crate::sketch_display::projection_key(proj, app.viewport.pixels_per_point()).hash(&mut h);
     app.ui.visual_style.hash(&mut h);
     app.ui.use_body_styles.hash(&mut h);
+    app.session.doc.body_visual_styles.hash(&mut h);
     app.session.visibility.hidden_bodies.hash(&mut h);
     app.session.visibility.hidden_occurrences.hash(&mut h);
     app.session.visibility.disabled_occurrences.hash(&mut h);
@@ -15573,7 +15583,7 @@ fn origin_hidden_by_body(app: &SolveApp, proj: &Proj, feedback: Option<&egui::Co
     ordered.sort_by(|a, b| a.1.total_cmp(&b.1).then(a.0.cmp(&b.0)));
     for i in ordered.into_iter().map(|(i, _)| i).chain(bounds.len()..st.bodies.len()) {
         let Some(b) = st.bodies.get(i) else { continue };
-        if !app.body_drawn(&b.name) || wire_faces_absent(app, b) {
+        if !app.body_drawn(&b.name) || wire_faces_absent(app, b, false) {
             continue;
         }
         // A body a joint drag moves on the GPU hides it where the frame draws it.
@@ -20738,12 +20748,15 @@ mod tests {
             let frame = build_scene(a).merged();
             (frame.tris.len(), frame.lines.len(), frame.hidden.len())
         };
+        let proj = projection(&app, Rect::from_min_size(Pos2::ZERO, vec2(800., 600.)));
+        let initial_origin_key = origin_hidden_key(&app, &proj);
         let (faces, lines, hidden) = drawn(&app);
         assert!(faces > 0 && lines > 0 && hidden == 0);
         // Equal boxes contribute equal numbers of triangles and edge segments.
         app.run("body.visual_style", json!({"body":"A","style":"wireframe"})).unwrap();
         app.run("body.visual_style", json!({"body":"B","style":"shaded"})).unwrap();
         let mixed = scene_key(&app);
+        assert_ne!(initial_origin_key, origin_hidden_key(&app, &proj));
         assert_eq!(drawn(&app), (faces / 2, lines / 2, 0));
         app.run("view.body_styles", json!({"enabled":false})).unwrap();
         assert_ne!(scene_key(&app), mixed);
@@ -20754,8 +20767,13 @@ mod tests {
         assert_eq!(drawn(&app), (faces / 2, lines / 2, 0));
         app.run("body.visual_style", json!({"body":"B","style":"shaded_with_hidden_edges"})).unwrap();
         assert_eq!(drawn(&app), (faces / 2, lines, lines / 2));
+        assert!(!uniform_wireframe(&app));
+        app.session.visibility.hidden_bodies.push("B".into());
+        assert!(uniform_wireframe(&app));
+        app.session.visibility.hidden_bodies.clear();
         app.run("body.visual_style", json!({"body":"B","style":"inherit"})).unwrap();
         assert_eq!(drawn(&app), (0, lines, 0));
+        assert!(uniform_wireframe(&app));
     }
 
     /// #34528: Wireframe drew bodies' edges in the window's text colour, so a light view in a dark

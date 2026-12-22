@@ -3007,6 +3007,26 @@ fn a_body_copied_in_another_design_pastes_as_an_imported_body() {
     assert!(s.model.state().body("Cube (2)").is_none());
 }
 
+#[test]
+fn body_visual_style_follows_a_body_pasted_into_another_design() {
+    let mut source = Session::default();
+    let mut dest = Session::default();
+    let cube = json!({"length":2,"width":2,"height":2,"body_name":"Cube"});
+    run(&mut source, "solid.box", cube.clone());
+    run(&mut source, "solid.box", json!({"length":2,"width":2,"height":2,"corner":[5,0,0],"body_name":"Plain","operation":"new"}));
+    run(&mut source, "body.visual_style", json!({"body":"Cube","style":"wireframe"}));
+    let copy = crate::ForeignCopy::of(&source, vec!["Cube".into(), "Plain".into()], Vec::new()).unwrap();
+    run(&mut source, "body.visual_style", json!({"body":"Cube","style":"inherit"}));
+    run(&mut dest, "solid.box", cube);
+    dest.foreign_copy = Some(std::sync::Arc::new(copy));
+    let result = run(&mut dest, "component.paste_from_design", json!({"component":0}));
+    assert_eq!(result["bodies"], json!(["Cube (2)", "Plain"]));
+    assert_eq!(dest.doc.body_visual_styles.len(), 1);
+    assert_eq!(dest.doc.body_visual_styles["Cube (2)"], solidcraft_doc::BodyVisualStyle::Wireframe);
+    run(&mut dest, "edit.undo", json!({}));
+    assert!(dest.doc.body_visual_styles.is_empty());
+}
+
 /// A body pasted from another design while an exploded view moves the target component is at
 /// the world coordinates it had there once the target is shown assembled again.
 #[test]

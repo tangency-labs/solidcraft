@@ -96,6 +96,9 @@ pub(super) fn paste_from_design(s: &mut Session, p: &Value) -> Result<Value> {
     let mut assigned = Vec::new();
     for (i, seen) in copy.bodies.iter().enumerate() {
         let (Some(old), Some(new)) = (copy.names.get(i), names.get(i)) else { continue };
+        if let Some(style) = copy.doc.body_visual_styles.get(old) {
+            scratch.doc_mut().body_visual_styles.insert(new.clone(), *style);
+        }
         if let Some(material) = copy.doc.resolved_body_material(old) {
             scratch.doc_mut().materials.insert(new.clone(), material.to_string());
             assigned.push((new.clone(), material.to_string()));

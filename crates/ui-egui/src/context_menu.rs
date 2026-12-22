@@ -314,6 +314,7 @@ fn visual_style_choices(app: &SolveApp, id: &str, target: Value, current: &Value
 
 /// Mark the saved choice even while the view ignores it. A mixed selection checks no row.
 fn body_visual_style_menu(app: &SolveApp, bodies: &[String]) -> Item {
+    let bodies = app.session.body_style_targets(bodies);
     let mut styles = bodies.iter().map(|name| app.session.doc.body_visual_styles.get(name).map_or("inherit", |style| style.name()));
     let current = json!(styles.next().filter(|first| styles.all(|style| style == *first)));
     let id = "body.visual_style";

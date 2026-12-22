@@ -148,11 +148,16 @@ do the same.
 To see a shaft inside a housing, right-click the housing in the Browser and choose
 **Visual style** → **Wireframe**. The shaft stays shaded and you can pick its faces
 through the housing. To set several bodies at once, select them before opening the menu.
+All placements of the same body share its style.
 
 The design remembers these choices. Choose **Use view style** to clear a body's
 assignment. To compare the whole design in one style, turn off **Use body styles**
 in the navigation bar's **Visual Style** menu. Turn it back on to restore the mix.
 This switch starts on. Bodies without a saved choice always follow the view.
+
+Versions without body styles keep the saved choices by name. Use a version with
+body styles to rename, remove or replace a styled body. Otherwise a choice can
+lose its body or apply to a different body that reuses the name.
 
 ### Opening and closing rows
 

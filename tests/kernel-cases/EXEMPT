@@ -62,6 +62,7 @@ body.print_faces                  reports which bodies have a print face; crates
 body.remove_history               timeline bookkeeping: the body's B-rep kept as a base feature (crates/engine/src/cmd/edit_tests.rs)
 body.rename                       a body name
 body.triangle_edges               display only: which mesh bodies draw their triangle edges (crates/engine/src/cmd/component_properties_tests.rs)
+body.visual_style                 display only: individual body styles (crates/engine/src/cmd/component_properties_tests.rs)
 browser.collapse_all              the browser tree: order, groups and folding
 browser.expand_all                the browser tree: order, groups and folding
 browser.expand_visible            the browser tree: order, groups and folding
@@ -852,7 +853,7 @@ view.ambient_occlusion            the view: camera, layout, display
 view.angle_readout                the view: camera, layout, display
 view.apply                        the view: camera, layout, display
 view.back                         the view: camera, layout, display
-view.body_styles                  the view: camera, layout, display
+view.body_styles                  display only: view_body_styles_requires_a_boolean_and_leaves_saved_styles_alone (crates/engine/tests/unit/schema/view_navigation_tests.rs)
 view.bottom                       the view: camera, layout, display
 view.browser                      the view: camera, layout, display
 view.delete                       the view: camera, layout, display
@@ -934,7 +935,6 @@ window.options.use_as_default     copies pop-out presentation settings to prefer
 # new geometry command gets its line in the section above.
 [to cover]
 body.repair                       repair: the solid a refused or open part becomes
-body.visual_style                 display only: individual body styles (crates/engine/src/cmd/component_properties_tests.rs)
 component.move_sketches           assemblies: sketches moved between components
 component.revert_position         assemblies: a placement reverted
 file.export_face_dxf              writes a flat face's outline as a drawing; the numbers are checked in crates/engine/src/cmd/face_dxf_tests.rs

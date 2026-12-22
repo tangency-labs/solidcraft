@@ -1169,13 +1169,29 @@ fn body_visual_style_applies_and_clears_a_selection_in_one_undo_step() {
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc.body_visual_styles["Cover"], Shaded);
     assert!(!s.doc.body_visual_styles.contains_key("Plate"));
+    // Neither repeated style nor an already inherited choice may discard redo.
+    run(&mut s, cmd, json!({"body":"Cover","style":"shaded"}));
+    run(&mut s, cmd, json!({"body":"Plate","style":"inherit"}));
+    assert_eq!(s.undo.len(), before);
     run(&mut s, "edit.redo", json!({}));
+    assert_eq!(s.doc.body_visual_styles["Plate"], Wireframe);
     let clear = json!({"bodies":["Cover","Plate"],"style":"inherit"});
     assert_eq!(run(&mut s, cmd, clear.clone()), clear);
     assert!(s.doc.body_visual_styles.is_empty());
     run(&mut s, "edit.undo", json!({}));
     assert_eq!(s.doc.body_visual_styles["Cover"], Wireframe);
     assert_eq!(s.doc.body_visual_styles["Plate"], Wireframe);
+}
+
+#[test]
+fn body_visual_style_on_a_placed_name_updates_the_definition() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name":"K"}));
+    run(&mut s, "solid.box", json!({"body_name":"KB","length":10,"width":10,"height":10}));
+    run(&mut s, "occurrence.copy", json!({"component":"K","translate":[30,0,0]}));
+    let r = run(&mut s, "body.visual_style", json!({"body":"KB (K:2)","style":"wireframe"}));
+    assert_eq!(r["bodies"], json!(["KB"]));
+    assert_eq!(s.doc.body_visual_styles["KB"], solidcraft_doc::BodyVisualStyle::Wireframe);
 }
 
 #[test]
