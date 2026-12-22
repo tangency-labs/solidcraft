@@ -140,8 +140,8 @@ fn trimmed(op: &str, body: &Body, flat: &[(usize, Plane)], along: f64, moved: &B
     Ok(Swept::Trimmed(Box::new(crate::offset_backend::moved_faces(made, history, body, &faces))))
 }
 
-/// Whether `face` came to lie in `moved` where `by` carries it: each corner of it on a corner of
-/// the face it was, and each edge's middle on an edge. Between two walls that lean the same way
+/// Whether `face` came to lie in `moved` where `by` carries it: each corner and each edge's middle
+/// of it, carried back, on an edge of the face it was. Between two walls that lean the same way
 /// it keeps its size, so the volume agrees, but it slides sideways on its way.
 fn carried_straight(body: &Body, face: usize, by: Vec3, moved: &Body) -> Result<bool> {
     let tol = 10.0 * body.tolerance().max(moved.tolerance());
@@ -149,24 +149,19 @@ fn carried_straight(body: &Body, face: usize, by: Vec3, moved: &Body) -> Result<
         b.record().edges.iter().enumerate().filter(|(_, e)| faces_of(e).contains(&f)).map(|(i, _)| i).collect()
     };
     let edges = around(body, face);
-    let corners = |b: &Body, edges: &[usize]| -> Vec<Vec3> {
-        let r = b.record();
-        let ends = edges.iter().filter_map(|&e| r.edges.get(e)).flat_map(|e| e.vertices.iter());
-        ends.filter_map(|&v| r.vertices.get(v as usize)).map(|v| Vec3::from(v.point)).collect()
-    };
-    let was = corners(body, &edges);
-    for f in pieces(moved, face) {
-        let now = around(moved, f);
-        if corners(moved, &now).into_iter().any(|p| !was.iter().any(|w| (p - by).distance(*w) <= tol)) {
+    let record = moved.record();
+    let mut points = Vec::new();
+    for e in pieces(moved, face).into_iter().flat_map(|f| around(moved, f)) {
+        let Some(Some(middle)) = unless_stopped(crate::curvature_comb::edge_middle(moved, e))? else { return Ok(false) };
+        points.push(middle);
+        let ends = record.edges.get(e).map(|e| e.vertices.iter()).into_iter().flatten();
+        points.extend(ends.filter_map(|&v| record.vertices.get(v as usize)).map(|v| Vec3::from(v.point)));
+    }
+    for p in points {
+        let p = p - by;
+        let closest = unless_stopped(body.closest_to_point(&[], &edges, [p.x, p.y, p.z]))?.flatten();
+        if closest.is_none_or(|c| c.distance > tol) {
             return Ok(false);
-        }
-        for e in now {
-            let Some(Some(p)) = unless_stopped(crate::curvature_comb::edge_middle(moved, e))? else { return Ok(false) };
-            let p = p - by;
-            let Some(Some(c)) = unless_stopped(body.closest_to_point(&[], &edges, [p.x, p.y, p.z]))? else { return Ok(false) };
-            if p.distance(Vec3::from(c.to)) > tol {
-                return Ok(false);
-            }
         }
     }
     Ok(true)
