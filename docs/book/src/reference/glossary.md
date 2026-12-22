@@ -254,6 +254,19 @@ millimetres, so changing the view scale does not change that extension.
 - **Elsewhere:** center mark, centermark.
 - **For translators:** a mark printed on the drawing, not the mouse pointer.
 
+### child (of a feature)
+
+A feature that uses another feature's result, so that it changes or fails when that feature
+changes.
+
+The opposite is a *parent (of a feature)*. A fillet on a box's edge is a child of the box.
+
+- **In SolidCraft:** the `children` key of `timeline.relations` ("Parents and Children") and the
+  graph it opens from every feature's menu.
+- **Don't use:** dependent, dependency, consumer (in labels).
+- **Elsewhere:** child, dependent feature.
+- **For translators:** not a child component or occurrence (one placed inside another).
+
 ### circular symmetry
 
 A Form's repetition of equal sectors around an axis, so that an edit to one sector is copied
@@ -995,6 +1008,18 @@ An ordinary parameter group only organizes rows in the Parameters table without 
 - **Don't use:** parameter prefix group, dot folder, scoped parameter folder.
 - **Elsewhere:** parameter namespace, hierarchical parameters, scoped parameters.
 - **For translators:** a parameter group whose name is part of each member's formula identifier, distinct from an ordinary parameter group that only folds rows visually.
+
+### parent (of a feature)
+
+A feature, sketch or origin item whose result another feature uses.
+
+The opposite is a *child (of a feature)*. A sketch is a parent of the extrude made from it.
+
+- **In SolidCraft:** the `parents` key of `timeline.relations` ("Parents and Children") and the
+  graph it opens from every feature's menu.
+- **Don't use:** prerequisite, dependency, input (in labels).
+- **Elsewhere:** parent, reference, prerequisite.
+- **For translators:** not a parent component (the one an occurrence is placed in).
 
 ### part number
 

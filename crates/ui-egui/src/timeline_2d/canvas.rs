@@ -703,7 +703,7 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                             };
                             let is_adjacent = state.is_selection_adjacent(&dep_graph.features);
                             let sel_count = state.selected_features.len();
-                            let mut items = chip_menu_items(is_suppressed, is_adjacent, sel_count, &targets);
+                            let mut items = chip_menu_items(fid, is_suppressed, is_adjacent, sel_count, &targets);
                             if targets.as_slice() == [fid]
                                 && let Some(feature) = app.session.doc.feature(fid)
                             {
@@ -716,8 +716,9 @@ pub fn paint_timeline_2d(app: &mut SolveApp, ui: &mut Ui, floating: bool) {
                             }
                             if let Some(picked) = Menu::context_items(&resp, &items) {
                                 match picked.id.as_str() {
-                                    // The History menu's commands: Find in Browser and in-place Fillet <-> Chamfer conversion.
-                                    "ui.findBrowser" | "solid.convert_blend" => {
+                                    // The History menu's commands: Find in Browser, Parents and Children, and in-place
+                                    // Fillet <-> Chamfer conversion.
+                                    "ui.findBrowser" | "ui.relations" | "solid.convert_blend" => {
                                         crate::context_menu::run_item(app, &picked, chip_rect.left_top());
                                     }
                                     "edit" => {
@@ -2163,7 +2164,7 @@ fn paint_dotted_vertical_line(p: &egui::Painter, x: f32, y_start: f32, y_end: f3
 
 /// The right-click menu of a feature chip, acting on `targets` (the selection, or the chip alone).
 /// Find in Browser is the History menu's `ui.findBrowser`, so both find the same rows.
-fn chip_menu_items(is_suppressed: bool, is_adjacent: bool, sel_count: usize, targets: &[u64]) -> Vec<crate::ui_kit::Item> {
+fn chip_menu_items(feature: u64, is_suppressed: bool, is_adjacent: bool, sel_count: usize, targets: &[u64]) -> Vec<crate::ui_kit::Item> {
     use crate::ui_kit::Item;
     let mut items = vec![Item::action("edit", solidcraft_ui_text::tr_label("Edit Feature"), "edit")];
     if is_adjacent && sel_count >= 2 {
@@ -2183,6 +2184,8 @@ fn chip_menu_items(is_suppressed: bool, is_adjacent: bool, sel_count: usize, tar
         Item::action("suppress", solidcraft_ui_text::tr_by_id(suppress_key), suppress_icon),
         Item::action("rollback", solidcraft_ui_text::tr_label("Roll History Marker Here"), "rollback"),
         Item::action("ui.findBrowser", solidcraft_ui_text::tr_label("Find in Browser"), "list").with(serde_json::json!({ "features": targets })),
+        // It opens on one feature: off with the reason while the menu acts on several (#18626).
+        crate::relations_view::menu_item_for(feature).off_because((targets.len() > 1).then(|| tr!("timeline.select_one_feature").to_string())),
         Item::sep(),
         Item::action("delete", &delete_label, "delete"),
     ]);
@@ -2412,7 +2415,7 @@ mod tests {
         let made = h.app.run("solid.box", serde_json::json!({"length": 20, "width": 20, "height": 20, "corner": [0, 0, 0], "body_name": "Block"}));
         assert!(made.is_ok(), "{made:?}");
         let feature = h.app.session.doc.features.last().map(|f| f.id).unwrap();
-        let items = chip_menu_items(false, true, 1, &[feature]);
+        let items = chip_menu_items(feature, false, true, 1, &[feature]);
         let find = items.iter().find(|item| item.id == "ui.findBrowser").unwrap();
         crate::context_menu::run_item(&mut h.app, find, pos2(0.0, 0.0));
         h.frames(2);
