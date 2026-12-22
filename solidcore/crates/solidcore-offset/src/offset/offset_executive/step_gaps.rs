@@ -70,6 +70,11 @@ fn gap_passes_exceeded(passes: usize) -> bool {
 /// hundredth of the tolerance the bound is held to).
 const CHORD_BOUND_FLOOR: f64 = 1.0e-2;
 
+/// The fraction of a gap's tolerance that is its edges' own: the gap search takes ten times
+/// the larger of the two edges' tolerances and the approximation tolerance
+/// ([`OffsetExecutive::close_gaps_of_faces`]).
+const EDGE_OF_GAP_TOL: f64 = 0.1;
+
 fn null(reason: &'static str) -> SolidError {
     SolidError::invalid_input(OP, reason)
 }
@@ -1025,7 +1030,7 @@ impl OffsetExecutive {
     /// `CloseLoopGap(pFace, pEdgeuse, bAtStart, crVertexPoint, dTol)`: one gap closed
     /// (see [`OffsetExecutive::close_loop_gaps`]). Returns the segment added to the face's
     /// loop, its ends as the loop runs and, where it is no straight segment, its curve
-    /// (see [`Self::plane_section_bridge`]); `None` where an edge was trimmed instead.
+    /// (see [`Self::section_bridge`]); `None` where an edge was trimmed instead.
     ///
     /// Not in the fork (#21215): where the gap's end lies on the other edge at the vertex,
     /// the two edges meet at the gap's end, and that edge is trimmed to it and the vertex
@@ -1186,16 +1191,29 @@ impl OffsetExecutive {
         let exact = self.create_offset_solid();
         let straight = chord_on_surface(kernel, &ext, &ext_domain, &chord, tol, exact)?;
 
-        // The segment, from the vertex to the gap end, joined at the gap end: straight
-        // where that lies on the face's surface, else the face's section by the plane of
-        // the offset face that holds both ends (#21215).
-        let (mut segment, bridge) = if straight {
-            (chord, None)
-        } else if pinched {
+        // The segment, from the vertex to the gap end, joined at the gap end: the face's
+        // section by the offset face that holds both ends (#21215), straight where the chord
+        // lies on both or no offset face holds both ends.
+        //
+        // The chord on this face alone is not enough (solidcore#3776): on a plane it always
+        // lies. Where four faces meet at a vertex, the opened corner's edge is this face's and
+        // the holding face's, and that face closes its own gap there with the section; on a
+        // block's plane beside a loft's curved wall the chord stood 0.003 off it, two edges
+        // where there is one.
+        let section = if pinched {
             // a face's outline touches itself at the vertex: no section is sought there
-            return Err(self.loop_gap_uncertified(original, f));
+            None
         } else {
-            match self.plane_section_bridge(
+            let on_face = straight
+                && chord_on_surface(
+                    kernel,
+                    &ext,
+                    &ext_domain,
+                    &chord,
+                    EDGE_OF_GAP_TOL * tol,
+                    exact,
+                )?;
+            let made = self.section_bridge(
                 kernel,
                 original,
                 b,
@@ -1203,16 +1221,23 @@ impl OffsetExecutive {
                 &ext,
                 original_vertex,
                 [vertex_point, gap_end],
+                on_face.then_some(&chord),
                 tol,
                 notifications,
-            )? {
-                Some(c) => (c.clone(), Some(c)),
-                None => {
-                    // The bridge could not be established within tolerance. Refuse here,
-                    // before the result is judged.
-                    return Err(self.loop_gap_uncertified(original, f));
-                }
+            );
+            match made {
+                // a section that cannot be made is no reason against a segment proved on this
+                // face: the result is judged with it
+                Err(e) if straight && !e.is_cancelled() => None,
+                made => made?,
             }
+        };
+        let (mut segment, bridge) = match section {
+            Some(c) => (c.clone(), Some(c)),
+            None if straight => (chord, None),
+            // The bridge could not be established within tolerance. Refuse here, before the
+            // result is judged.
+            None => return Err(self.loop_gap_uncertified(original, f)),
         };
         curve.join_with(kernel, !at_curve_start, &mut segment, true, Some(tol))?;
 
@@ -1449,9 +1474,14 @@ impl OffsetExecutive {
     /// them, and its control polygon lies within `tol` of the plane, which bounds the curve
     /// there.
     ///
-    /// Returns `None` where no such plane holds both ends, or no single held open section
-    /// through both ends is found ([`held_section`]); a plane whose section is empty
-    /// (`IntersectFailure::NoIntersection`) is passed over for the next.
+    /// Where no plane does, a curved offset face of a face at `original_vertex` that holds
+    /// both ends gives the section, its piece between them proved within `tol` of both.
+    ///
+    /// Returns `None` where no such face holds both ends, or no single held open section
+    /// through both ends is found ([`held_section`]); a face whose section is empty
+    /// (`IntersectFailure::NoIntersection`) is passed over for the next. Returns `None` too
+    /// where `chord`, the straight segment between the ends, given where it lies on `ext`
+    /// within the edges' tolerance, lies on the holding face within it: it is the section.
     ///
     /// # Errors
     ///
@@ -1460,7 +1490,7 @@ impl OffsetExecutive {
     /// intersection's error where the intersection of a plane holding both ends fails other
     /// than by finding no section (whether that section is the bridge is not known).
     #[allow(clippy::too_many_arguments)]
-    fn plane_section_bridge(
+    fn section_bridge(
         &mut self,
         kernel: &mut Kernel,
         original: &Brep,
@@ -1469,6 +1499,7 @@ impl OffsetExecutive {
         ext: &Surface,
         original_vertex: Option<VertexId>,
         ends: [Point3; 2],
+        chord: Option<&BSplineCurve>,
         tol: f64,
         notifications: &mut OffsetNotifications<'_>,
     ) -> Result<Option<BSplineCurve>> {
@@ -1503,6 +1534,10 @@ impl OffsetExecutive {
             let off = |p: Point3| (p - origin).dot(normal).abs();
             if off(from) > tol || off(to) > tol {
                 continue;
+            }
+            let edge_tol = EDGE_OF_GAP_TOL * tol;
+            if chord.is_some() && off(from) <= edge_tol && off(to) <= edge_tol {
+                return Ok(None);
             }
             let surface = surface.clone();
             let key = (notifications.result_key_of)(EntityRef::Face(g)).key.0;
@@ -1584,6 +1619,12 @@ impl OffsetExecutive {
             let og_to = on_g(to)?;
             if !og_from || !og_to {
                 continue;
+            }
+            if let Some(c) = chord {
+                let exact = self.create_offset_solid();
+                if chord_on_surface(kernel, &g_ext, &g_dom, c, EDGE_OF_GAP_TOL * tol, exact)? {
+                    return Ok(None);
+                }
             }
             let (curves, status) = crate::intersect::api_intersectors::intersect_surfaces_within(
                 kernel,
@@ -2546,7 +2587,7 @@ fn is_no_section(e: &SolidError) -> bool {
     e.intersect_failure() == Some(&IntersectFailure::NoIntersection)
 }
 
-/// `plane_section_bridge`'s pick among the sections `curves` of a face's surface by a plane
+/// `section_bridge`'s pick among the sections `curves` of a face's surface by a plane
 /// (#21215): the one piece between `ends` that the plane holds. A candidate is an open
 /// B-spline section with both ends within `tol` of it at distinct parameters; its piece
 /// between them, run from the first end to the second, is held where its control polygon

@@ -592,11 +592,17 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   faces' offsets do not meet in one point, a face's loop has a gap between its two edges at the
   vertex. Where the gap's end lies on the other edge, that edge is trimmed to it and the vertex
   moved there (not in a local operation, whose moved faces' edges can be left behind). Otherwise
-  the gap's edge runs on to the vertex: straight where a proved bound puts the whole segment on
-  the face's extended surface, else along the face's section by the plane of another offset face
-  at the vertex that holds both ends (the offsets of a round and its side, tangent, cross a third
-  face's offset at two points: `a_tube_joined_to_a_flared_loft_shells_open_at_both_ends`,
-  `solidcore-ops/src/offset/tests.rs`). The segments no other face borders (a curved one only
+  the gap's edge runs on to the vertex along the face's section by another offset face at the
+  vertex that holds both ends, a plane before a curved one (the offsets of a round and its side,
+  tangent, cross a third face's offset at two points:
+  `a_tube_joined_to_a_flared_loft_shells_open_at_both_ends`, `solidcore-ops/src/offset/tests.rs`).
+  It is straight where a proved bound puts the whole segment on the face's extended surface and,
+  within the edges' tolerance, on the holding face too, or where no face holds both ends. Lying on
+  the face alone is not enough: a segment always lies on a plane, and where a block's plane meets
+  a loft's curved wall at an opened four-face corner it stood 0.003 off the section the wall
+  closes its own gap with, two edges for one
+  (`a_block_lofted_to_a_cylinder_its_walls_touch_shells_closed_and_open`). The segments no other
+  face borders (a curved one only
   where the border's curve is proved within tolerance of it) bound a polygon (`cap_vertex_gaps`),
   filled by its own plane face, or taken into the plane face along whose straight edge it closes
   when that face's plane holds it and the closing stretch runs from an end vertex of that edge to
