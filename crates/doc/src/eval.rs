@@ -34915,7 +34915,17 @@ fn eval_feature_kind(
                 return Err(DocError::Invalid(tab_slot::offset_plate_text(p.body.as_ref())));
             }
             let frames = tab_slot::plate_frames(doc, st, tab_plates, slot_plates)?;
-            let report = tab_slot::apply(vals, &f.kind, f.plate_face_history, &frames, st, warning)?;
+            let report = match tab_slot::apply(vals, &f.kind, f.plate_face_history, &frames, st, warning) {
+                Ok(report) => report,
+                // The plates where the assembly shows them make no joint (a part moved aside
+                // after the joint was made, #33756): the joints are found in the parts' own
+                // frames, as before. A refused `apply` wrote nothing to `st` or `warning`; a stop
+                // is passed on, and if that fails too, the placed error is the one the user sees.
+                Err(placed) if !frames.is_empty() && !tab_slot_stopped(&placed) => {
+                    tab_slot::apply(vals, &f.kind, f.plate_face_history, &BTreeMap::new(), st, warning).map_err(|_| placed)?
+                }
+                Err(e) => return Err(e),
+            };
             st.tab_slots.insert(f.id, report);
             Ok(())
         }
@@ -37875,6 +37885,15 @@ pub fn combine_tool_placement(
     // In the target's coordinates the target is at the identity, and so is the tool's copy, which
     // the Combine has already brought into them.
     place_tool(&crate::IDENTITY, &crate::IDENTITY, size, &rules)
+}
+
+/// Whether Tab and Slot's error `e` is work that was stopped (a cancel, out of fuel), no answer
+/// about the plates: not tried again in the parts' own frames.
+fn tab_slot_stopped(e: &DocError) -> bool {
+    matches!(e, DocError::Kernel(kernel::KernelError::Stopped(_)))
+        || kernel::stop_token().is_some_and(|token| token.is_cancelled())
+        || kernel::watch::cancelled()
+        || crate::progress::cancelled()
 }
 
 fn body_world(doc: &Document, mb: &ModelBody) -> Mat {

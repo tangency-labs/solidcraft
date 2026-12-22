@@ -480,6 +480,9 @@ pub struct TabSlotReport {
 ///
 /// `frames` ([`plate_frames`]): each plate placed differently is moved into the first plate's
 /// frame for the joints, with its `near` point, and its result moved back into its own.
+///
+/// It writes to `st` and `warning` only once nothing more can fail: a refused feature leaves both
+/// as they were, so the caller can try again with other `frames`.
 pub(crate) fn apply(
     vals: &BTreeMap<String, Value>,
     k: &FeatureKind,
@@ -491,6 +494,10 @@ pub(crate) fn apply(
     let FeatureKind::TabSlot { tab_plates, slot_plates, sheet_picks, .. } = k else {
         return Err(DocError::Invalid("not a tab and slot".into()));
     };
+    // What the feature says, written to `out` at the end, once it is made.
+    let out = warning;
+    let mut said = out.clone();
+    let warning = &mut said;
     if let Some(bad) = bad_plate_key(tab_plates, slot_plates) {
         return Err(DocError::Invalid(format!("tab and slot: {bad}")));
     }
@@ -657,6 +664,8 @@ pub(crate) fn apply(
     if let Some(note) = skipped_note(&report.joints) {
         append_warning(warning, note);
     }
+    // Each changed plate in its own frame, all of them before any is written.
+    let mut changed: Vec<(&String, Body, Option<Traced>)> = Vec::new();
     for (((name, made), traced), start) in names.iter().zip(plates).zip(traced).zip(&placed) {
         if made.same(start) {
             continue;
@@ -671,6 +680,9 @@ pub(crate) fn apply(
             }
             None => (made, traced),
         };
+        changed.push((name, made, traced));
+    }
+    for (name, made, traced) in changed {
         if let Some(mb) = st.bodies.iter_mut().find(|b| &b.name == name)
             && !mb.body.same(&made)
         {
@@ -682,6 +694,7 @@ pub(crate) fn apply(
             *mb = mb.remade(made);
         }
     }
+    *out = said;
     Ok(report)
 }
 
