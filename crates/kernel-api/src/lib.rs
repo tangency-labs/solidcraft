@@ -137,9 +137,10 @@ pub use kernel_case::KernelCase;
 pub use lines::Lines;
 pub use measure::{BodyMeasure, MassMeasure, Measures, TopoCounts};
 pub use mesh_fit::{MeshFit, MeshFitError};
+pub use modelling::OffsetRecord;
 pub use modelling::{
     Axis2, BoolOp, ChamferSide, DraftCorner, EndChamfer, ExtrudeSides, FilletOverflow, FilletTurn, Modelling, OffsetCorners, OffsetKeptApart,
-    OffsetRecord, OneCurve, Primitive, RevolveSides, SpaceSeg, SplitTool, SweptCurve, Taper, TrimKeep, UntrimHoles,
+    OneCurve, Primitive, RevolveSides, SpaceSeg, SplitTool, SweptCurve, Taper, TrimKeep, UntrimHoles,
 };
 pub use nets::{ControlNets, FaceNet, NetCheck, NetRefused};
 pub use picks::{CylinderFace, EdgeCircle, FacePicks};

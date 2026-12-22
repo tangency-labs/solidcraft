@@ -201,6 +201,8 @@ pub use cad_geom::vector::directions_aligned;
 pub use solidcraft_kernel_api as api;
 /// The display mesh's facet angle (`cad-mesh`'s), in every build.
 pub use solidcraft_kernel_api::DISPLAY_ANGLE;
+/// What a Surface Offset keeps of a spline face, kernel-api's, in every build.
+pub use solidcraft_kernel_api::OffsetRecord;
 /// A sweep path's segment, kernel-api's `PathSpan` under the name the applications use, in every
 /// build: the type the solidcore adapter re-exports as `PathSeg` too.
 pub use solidcraft_kernel_api::PathSpan as PathSeg;
@@ -242,7 +244,7 @@ pub use solidcraft_kernel_api::watch;
 /// solidcore adapter re-exports, so the stub build has them too.
 pub use solidcraft_kernel_api::{
     ChamferSide, Construction, Continuity, DraftCorner, EndChamfer, ErrorCode, FilletOverflow, FilletTurn, OffsetCause, OffsetCorners,
-    OffsetKeptApart, OffsetRecord, RailFit, SweepOrientation, TrimKeep,
+    OffsetKeptApart, RailFit, SweepOrientation, TrimKeep,
 };
 /// What a body's check found, kernel-api's, in every build.
 pub use solidcraft_kernel_api::{Checked, NotChecked};
