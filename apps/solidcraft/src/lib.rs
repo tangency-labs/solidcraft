@@ -2417,7 +2417,10 @@ pub fn run() -> eframe::Result {
     // starts, so the control server serves requests without waiting for a GUI frame.
     let wake = control_server::Wake::default();
     if solidcraft_engine::geom::env::var_os("WINDOW_RUNNER").is_some() {
-        log::warn!("SOLIDCRAFT_WINDOW_RUNNER is no longer used and is ignored: every start runs on the app's own window runner");
+        let note = "SOLIDCRAFT_WINDOW_RUNNER is no longer used and is ignored: every start runs on the app's own window runner";
+        // The log file, and stderr for a start from a terminal.
+        log::warn!("{note}");
+        solidcraft_engine::note!("SolidCraft: {note}");
     }
     let options = own_runner::Options {
         viewport: app_viewport(custom_titlebar)?,
