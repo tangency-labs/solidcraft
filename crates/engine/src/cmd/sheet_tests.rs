@@ -9535,6 +9535,36 @@ fn a_return_is_the_gap_from_the_walls_beside_it_at_any_angle() {
     }
 }
 
+/// A gap wider than the rule's bend relief leaves nothing of the wall loose beside a return's bend.
+/// 2 mm sheet with a gap of 3, so the bend relief is 2 wide. The return's bend stops short of the
+/// wall's drawn end by more than the relief, but not of what the corner's gap leaves of the wall, so
+/// no relief is cut there: one would leave a sliver of the wall beside the bend's end, held by nothing.
+#[test]
+fn a_gap_wider_than_the_bend_relief_leaves_no_loose_piece_beside_a_return() {
+    let (t, h) = (2.0, 25.0f64);
+    let trays = [(90.0f64, 105.0, 60.0, false), (75.0, 105.0, 60.0, false), (105.0, 120.0, 105.0, false), (120.0, 135.0, 120.0, false)];
+    for (front, left, back, inner) in trays.into_iter().chain([(45.0, 135.0, 120.0, true)]) {
+        let mut s = Session::default();
+        let rule = json!({"name": "G", "thickness": "2 mm", "k_factor": 0.5, "bend_radius": "2 mm", "gap": "3 mm", "active": true});
+        run(&mut s, "sheet.manage_rules", rule);
+        base(&mut s, 80.0, 60.0);
+        run(&mut s, "sheet.flange", json!({"edges": [[40, 0, t]], "height": h, "angle": format!("{front} deg")}));
+        run(&mut s, "sheet.flange", json!({"edges": [[0, 30, t]], "height": h, "angle": format!("{left} deg")}));
+        // The return on the front wall's far edge, turned in over the base or out from it.
+        let (sin, cos) = front.to_radians().det_sin_cos();
+        let thick = if inner { t } else { 0.0 };
+        let edge = [40.0, thick * sin - h * cos, h * sin + thick * cos];
+        run(&mut s, "sheet.flange", json!({"edges": [edge], "height": 14, "angle": format!("{back} deg")}));
+        let case = format!("walls at {front} and {left}, return at {back}");
+        assert!(no_errors_or_warnings(&s), "{case}: {:?}", s.model.results);
+        let shells = s.model.state().bodies.first().map_or(0, |b| b.body.shell_count());
+        let f = flat(&mut s);
+        assert_eq!((shells, f["outline"].as_array().map(Vec::len)), (1, Some(1)), "{case}");
+        let area = polygon_area(&outline_points(&f));
+        assert!(rel(exact_volume(&s), area * t) < 1e-6, "{case}: {} vs {area}", exact_volume(&s));
+    }
+}
+
 /// A tray 0.69.1 saved with a return 0.707 of its 1 mm gap from the walls beside says it came out
 /// differently when it opens: the return is the whole gap from them now.
 #[test]

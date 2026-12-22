@@ -727,6 +727,32 @@ fn a_bend_relief_is_cut_where_the_base_runs_on_past_the_end() {
     assert!((sb.min.x - 80.0).abs() < 1e-9 && (sb.max.x - 82.0).abs() < 1e-9 && (sb.max.y - 5.0).abs() < 1e-9 && sb.min.y < 0.0, "{sb:?}");
 }
 
+/// What a base runs on past a bend's end is what its rips leave of it. A rip along the base's side
+/// x = 0 takes 1.5 of it, so past a bend that starts at x = 3 the base runs on by 1.5, less than the
+/// slot's 2: its band takes that, and no slot is cut into metal the rip took. Past one that starts at
+/// x = 4 it runs on by 2.5, and the slot leaves 0.5 of it.
+#[test]
+fn a_bend_relief_is_measured_off_what_the_rips_leave() {
+    for (start, slotted) in [(3.0, false), (4.0, true)] {
+        let mut b = bend(FRAC_PI_2, Datum::Sharp, (start, 100.0));
+        b.relief = (Relief::Slot { width: 2.0, depth: 1.0 }, Relief::None);
+        let mut sheet = bracket(b);
+        sheet.panels.push(Panel { name: "side".into(), region: rect(-20.0, 0.0, 0.0, 60.0), ..Panel::default() });
+        let edge = |panel| Anchor { panel, origin: Vec2::new(0.0, 60.0), dir: Vec2::new(0.0, -1.0) };
+        let mut rip = Joint { a: edge(0), b: edge(2), kind: JointKind::Seam };
+        rip.kind = rip_along(&rip, 60.0, 0.0, Lap::Cut(1.5, 0.0));
+        sheet.joints.push(rip);
+        let dev = develop(&sheet, &[(0, Rigid2::IDENTITY)]).unwrap_or_default();
+        let base = dev.panels.first().and_then(Option::as_ref).map(|p| bounds(&p.region));
+        assert!(base.is_some_and(|b| (b.min.x - 1.5).abs() < 1e-9), "from {start}: {base:?}");
+        let band = dev.trims.iter().find(|t| t.panel == 0).map(|t| bounds(&t.region));
+        assert!(band.is_some_and(|b| (b.min.x < 0.0) != slotted && (b.max.y - 4.0).abs() < 1e-9), "from {start}: {band:?}");
+        let slots: Vec<Box2> = reliefs(&dev).into_iter().map(bounds).collect();
+        assert_eq!(slots.len(), usize::from(slotted), "from {start}: {slots:?}");
+        assert!(slots.iter().all(|s| (s.min.x - 2.0).abs() < 1e-9 && (s.max.x - 4.0).abs() < 1e-9), "from {start}: {slots:?}");
+    }
+}
+
 /// A torn end follows its plane tight all the way round the bend. At the corner of the floor of
 /// [`corner`], its first bend is torn against the plane halfway between the two walls (x + y =
 /// 100), from the floor's corner, where its metal touches the plane, to the wall's end, a gap of
