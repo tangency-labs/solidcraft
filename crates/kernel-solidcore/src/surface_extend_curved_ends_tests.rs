@@ -1,0 +1,153 @@
+//! Surface Extend on a curved sheet at a side whose neighbours, carried on, miss the moved side
+//! (#37051): it ends square to itself at a rounded corner, or on its neighbour at an inside one,
+//! as on a flat sheet. Areas are measured on meshes, so those are compared to 1e-3.
+
+use cad_geom::det::DetMath;
+use cad_geom::plane_geom::PlaneGeom;
+use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
+use std::f64::consts::{FRAC_PI_2, FRAC_PI_4, PI};
+
+use crate::body::Body;
+use crate::distance::{Members, point_closest};
+use crate::{ExtendLimit, ExtendMode, ExtendOptions, SplitTool, TrimKeep, extend_surface_noted, measure, patch_region};
+
+fn line(a: [f64; 2], b: [f64; 2]) -> Seg2 {
+    Seg2::Line { a: Vec2::new(a[0], a[1]), b: Vec2::new(b[0], b[1]) }
+}
+
+/// The part of `sheet`, which stands over the xz plane, inside `outline`, drawn there in x and z;
+/// `keep` is on it.
+fn cut(sheet: &Body, outline: Vec<Seg2>, keep: Vec3) -> Body {
+    let xz = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+    let tool = crate::extrude_sheet(&xz, &[outline], -40.0, 0.0).unwrap();
+    crate::trim_sheet_keep(sheet, &tool, TrimKeep::Side(keep)).unwrap()
+}
+
+/// `x` −10…10 by `z` 10…30, its lower corners rounded at 3.
+fn rounded() -> Vec<Seg2> {
+    let arc = |x: f64, start: f64| Seg2::Arc { center: Vec2::new(x, 13.0), radius: 3.0, start, sweep: FRAC_PI_2 };
+    vec![
+        line([-7.0, 10.0], [7.0, 10.0]),
+        arc(7.0, -FRAC_PI_2),
+        line([10.0, 13.0], [10.0, 30.0]),
+        line([10.0, 30.0], [-10.0, 30.0]),
+        line([-10.0, 30.0], [-10.0, 13.0]),
+        arc(-7.0, PI),
+    ]
+}
+
+/// The point of the cylinder of radius 20 about z over (x, z).
+fn on_cylinder(x: f64, z: f64) -> Vec3 {
+    Vec3::new(x, (400.0 - x * x).sqrt(), z)
+}
+
+/// The half of that cylinder over y > 0, z 0…40, cut to `outline`.
+fn cylinder(outline: Vec<Seg2>) -> Body {
+    let arc = Seg2::Arc { center: Vec2::new(0.0, 0.0), radius: 20.0, start: 0.0, sweep: PI };
+    let sheet = crate::extrude_sheet(&Plane::XY, &[vec![arc]], 0.0, 40.0).unwrap();
+    cut(&sheet, outline, on_cylinder(-3.0, 25.0))
+}
+
+fn extended(sheet: &Body, picks: &[Vec3], mode: ExtendMode, limit: ExtendLimit) -> Body {
+    let (out, notes) = extend_surface_noted(sheet, picks, &ExtendOptions { mode, limit, neighbours: true, angle: 0.0 }).unwrap();
+    assert!(notes.is_empty(), "{notes:?}");
+    assert_eq!(out.face_count(), 1);
+    out
+}
+
+fn assert_gained(out: &Body, sheet: &Body, want: f64) {
+    let (got, old) = (measure(out).unwrap().area, measure(sheet).unwrap().area);
+    assert!((got - old - want).abs() < 1e-3 * got, "{} gained, not {want}", got - old);
+}
+
+/// The side between two rounds, over x −7…7, is 40 asin(7 / 20) long on the cylinder: 2 further
+/// it gains twice that and two square sides, whichever way the sheet is continued, and up to the
+/// plane z = 8, a face on it or a block it is the top of.
+#[test]
+fn a_side_between_rounded_corners_of_a_cylinder_extends() {
+    let sheet = cylinder(rounded());
+    let side = [on_cylinder(0.0, 10.0)];
+    let plane = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 0.0, 8.0), Vec3::Z).unwrap());
+    let corners = [Vec2::new(-15.0, 0.0), Vec2::new(15.0, 0.0), Vec2::new(15.0, 25.0), Vec2::new(-15.0, 25.0)];
+    let floor = Plane::new(Vec3::new(0.0, 0.0, 8.0), Vec3::X, Vec3::Y).unwrap();
+    let floor = patch_region(&floor, &Region2 { outer: Loop2::polygon(&corners), holes: vec![] }).unwrap();
+    let face = SplitTool::Face { body: &floor, face: 0 };
+    let block = crate::box_solid(Vec3::new(-15.0, 0.0, 0.0), Vec3::new(15.0, 25.0, 8.0)).unwrap();
+    for (mode, limit) in [
+        (ExtendMode::Natural, ExtendLimit::Distance(2.0)),
+        (ExtendMode::Tangent, ExtendLimit::Distance(2.0)),
+        (ExtendMode::Curvature, ExtendLimit::Distance(2.0)),
+        (ExtendMode::Natural, ExtendLimit::UpTo(&plane)),
+        (ExtendMode::Natural, ExtendLimit::UpTo(&face)),
+        (ExtendMode::Natural, ExtendLimit::UpToBody(&block)),
+    ] {
+        let out = extended(&sheet, &side, mode, limit);
+        assert_gained(&out, &sheet, 80.0 * 0.35_f64.det_asin());
+        assert_eq!(out.edge_count(), 8);
+        assert!((measure(&out).unwrap().bbox.min.z - 8.0).abs() < 1e-6);
+    }
+}
+
+/// Both sides beside a round and the round itself, 2 further in one go: the outline there is the
+/// true offset, the round's strip on the unrolled cylinder 2 L + (π / 2) 2² / 2, with L the
+/// round's length there (x stretched by 20 / y); the lower side ends square at the other round.
+#[test]
+fn two_sides_and_the_round_between_them_extend_together() {
+    let sheet = cylinder(rounded());
+    let half = 3.0 * FRAC_PI_4.det_sin();
+    let round = on_cylinder(7.0 + half, 13.0 - half);
+    let out = extended(&sheet, &[on_cylinder(0.0, 10.0), on_cylinder(10.0, 20.0), round], ExtendMode::Natural, ExtendLimit::Distance(2.0));
+    let n = 2000;
+    let length: f64 = (0..n)
+        .map(|i| FRAC_PI_2 * (f64::from(i) + 0.5) / f64::from(n))
+        .map(|t| {
+            let x = 7.0 + 3.0 * t.det_sin();
+            3.0 * (t.det_cos().det_powi(2) / (1.0 - x * x / 400.0) + t.det_sin().det_powi(2)).sqrt()
+        })
+        .sum::<f64>()
+        * (FRAC_PI_2 / f64::from(n));
+    assert_gained(&out, &sheet, 80.0 * 0.35_f64.det_asin() + 34.0 + 2.0 * length + PI);
+}
+
+/// At an inside corner the step's side, over x 0…10, moved 2 down ends on the wall over x = 0,
+/// cut back to there: 2 · 20 asin(1 / 2) more, no side more.
+#[test]
+fn a_side_at_an_inside_corner_of_a_cylinder_extends() {
+    let sheet = cylinder(vec![
+        line([-10.0, 10.0], [0.0, 10.0]),
+        line([0.0, 10.0], [0.0, 16.0]),
+        line([0.0, 16.0], [10.0, 16.0]),
+        line([10.0, 16.0], [10.0, 30.0]),
+        line([10.0, 30.0], [-10.0, 30.0]),
+        line([-10.0, 30.0], [-10.0, 10.0]),
+    ]);
+    let out = extended(&sheet, &[on_cylinder(5.0, 16.0)], ExtendMode::Natural, ExtendLimit::Distance(2.0));
+    assert_gained(&out, &sheet, 40.0 * 0.5_f64.det_asin());
+    assert_eq!(out.edge_count(), 6);
+}
+
+/// A loft through the parabolas y = 20 − x² (0.01 + 0.0005 z) at z = 0, 20 and 40, which bend by
+/// no more than 0.05 over the sheet. Its side between two rounds moved 2 is 2 along the sheet from
+/// where it was, so no more than 2 from it in space and, along a curve bending that little, no
+/// less than 2 by 2³ · 0.05² / 24.
+#[test]
+fn a_side_between_rounded_corners_of_a_loft_extends() {
+    let bend = |z: f64| 0.01 + 0.0005 * z;
+    let on = |x: f64, z: f64| Vec3::new(x, 20.0 - x * x * bend(z), z);
+    let sections = [0.0, 20.0, 40.0].map(|z| {
+        let (low, apex) = (20.0 - 400.0 * bend(z), 20.0 + 400.0 * bend(z));
+        let parabola = Seg2::Conic { a: Vec2::new(-20.0, low), apex: Vec2::new(0.0, apex), b: Vec2::new(20.0, low), w: 1.0 };
+        (Plane::new(Vec3::new(0.0, 0.0, z), Vec3::X, Vec3::Y).unwrap(), vec![parabola])
+    });
+    let sheet = cut(&crate::loft_sheet(&sections).unwrap(), rounded(), on(-3.0, 25.0));
+    for mode in [ExtendMode::Natural, ExtendMode::Curvature] {
+        let out = extended(&sheet, &[on(0.0, 10.0)], mode, ExtendLimit::Distance(2.0));
+        assert_eq!(out.edge_count(), 8, "{mode:?}");
+        let (moved, _) = out.nearest_edge(on(0.0, 8.0), 1e-3).unwrap().unwrap();
+        for i in -3..=3 {
+            let old = on(2.0 * f64::from(i), 10.0);
+            let d = point_closest(old, &out, Members::Edges(&[moved])).unwrap().unwrap().distance;
+            assert!((2.0 - 9e-4..2.0 + 1e-5).contains(&d), "{mode:?} at {old:?}: {d}");
+        }
+    }
+}
