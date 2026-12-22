@@ -670,3 +670,55 @@ fn a_placement_moved_into_another_component_stays_hidden_in_a_state() {
     back.execute("doc.open", &json!({"path": &file})).unwrap();
     assert_eq!(back.doc.display_states[0].snapshot.visibility.hidden_occurrences, moved, "saved with the design");
 }
+
+/// A deleted body's name given to a new body: a state saved before hides nothing of the new body,
+/// as the view's own hides do. Undoing the delete brings back what the state hid.
+#[test]
+fn a_state_does_not_hide_a_new_body_that_takes_a_deleted_name() {
+    let mut s = Session::default();
+    s.execute("solid.box", &json!({"length": 4, "width": 4, "height": 4, "body_name": "Keep"})).unwrap();
+    s.execute("solid.box", &json!({"length": 2, "width": 2, "height": 2, "corner": [10, 0, 0], "body_name": "A"})).unwrap();
+    s.execute("browser.opacity", &json!({"percent": 30, "bodies": ["A"]})).unwrap();
+    hide(&mut s, &[&"A".to_string()]);
+    s.execute("display.save", &json!({"name": "No A"})).unwrap();
+    let saved = |s: &Session| {
+        (s.doc.display_states[0].snapshot.visibility.hidden_bodies.clone(), s.doc.display_states[0].snapshot.visibility.opacity.body("A"))
+    };
+
+    s.execute("selection.delete", &json!({"items": [{"type": "body", "name": "A"}]})).unwrap();
+    assert_eq!(saved(&s), (vec![], 100), "the state forgets the deleted body");
+    s.execute("edit.undo", &json!({})).unwrap();
+    assert_eq!(saved(&s), (vec!["A".to_string()], 30), "undo brings it back");
+    s.execute("edit.redo", &json!({})).unwrap();
+
+    s.execute("solid.box", &json!({"length": 2, "width": 2, "height": 2, "corner": [20, 0, 0], "body_name": "A"})).unwrap();
+    s.execute("display.apply", &json!({"state": "No A"})).unwrap();
+    assert!(s.body_visible("A"), "the new A was not there when the state was saved");
+}
+
+/// A component placed twice: a state that hides a body in both placements follows a rename of
+/// the body in each placement, once, and does not hide another body that takes the old name.
+#[test]
+fn a_state_follows_a_rename_in_every_placement_of_a_component() {
+    let mut s = Session::default();
+    let (k, _) = created(&mut s, "K");
+    s.execute("solid.box", &json!({"length": 4, "width": 4, "height": 4, "body_name": "Lid"})).unwrap();
+    s.execute("solid.box", &json!({"length": 2, "width": 2, "height": 2, "corner": [10, 0, 0], "body_name": "Base"})).unwrap();
+    s.execute("component.activate", &json!({"component": 0})).unwrap();
+    s.execute("occurrence.copy", &json!({"component": k, "translate": [0, 100, 0]})).unwrap();
+    let names = |s: &Session| s.world_state().unwrap().bodies.iter().map(|b| b.name.clone()).collect::<Vec<_>>();
+    let before = names(&s);
+    let lids: Vec<String> = before.iter().filter(|n| n.starts_with("Lid")).cloned().collect();
+    assert_eq!(lids.len(), 2, "{before:?}");
+    s.execute("browser.visibility", &json!({"items": &lids, "visible": false})).unwrap();
+    s.execute("display.save", &json!({"name": "No lids"})).unwrap();
+    s.execute("browser.visibility", &json!({"folder": "bodies", "visible": true})).unwrap();
+
+    s.execute("body.rename", &json!({"body": "Lid", "name": "Cap"})).unwrap();
+    s.execute("body.rename", &json!({"body": "Base", "name": "Lid"})).unwrap();
+    let after = names(&s);
+    let caps: Vec<String> = after.iter().filter(|n| n.starts_with("Cap")).cloned().collect();
+    assert_eq!(caps.len(), 2, "{after:?}");
+    s.execute("display.apply", &json!({"state": "No lids"})).unwrap();
+    assert_eq!(hidden(&s), sorted(&caps), "both copies of the renamed body, and not the body now called Lid: {after:?}");
+}
