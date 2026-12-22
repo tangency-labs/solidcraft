@@ -508,3 +508,86 @@ fn a_relief_small_against_its_face_is_raised() {
     let (added, _) = up(&long, [0.0, 25.0, 1000.0], [0.0, 1.0, 0.0], &rect, 0.3);
     assert!(added > 12.0 && added < 24.0 * 26.0 / 25.0, "{added}");
 }
+
+/// Whether each of `before`'s surfaces and points is in `after` as it was, and, unless the picture
+/// is `flush` with a side and so shares its edges, each of its edges too.
+fn untouched(before: &Brep, after: &Brep, flush: bool) -> bool {
+    let faces = |b: &Brep, f: &Surface| b.faces.iter().filter(|g| g.surface == *f).count();
+    let points = |b: &Brep, p: P3| b.vertices.iter().filter(|v| v.point == p).count();
+    (before.faces.iter()).all(|f| faces(before, &f.surface) == faces(after, &f.surface))
+        && (before.vertices.iter()).all(|v| points(after, v.point) == 1)
+        && (flush
+            || (before.edges.iter()).all(|e| {
+                (after.edges.iter()).any(|g| g.curve == e.curve && g.interval == e.interval)
+            }))
+}
+
+/// Pictures of 6 by 4 and 30 by 20 on plates from 100 x 100 to 2000 x 1000: in the middle, a
+/// millimetre from an edge and from a corner, and flush with them. Each adds its closed form and one
+/// face, and leaves the rest of the plate as it was.
+#[test]
+fn a_relief_anywhere_on_plates_of_any_size_leaves_the_rest() {
+    for [l, w] in [
+        [100.0, 100.0],
+        [500.0, 300.0],
+        [1000.0, 1000.0],
+        [2000.0, 1000.0],
+    ] {
+        let b = make_box([0.0; 3], [l, w, 10.0]).unwrap();
+        let before = b.to_record().unwrap().0;
+        let top = face_at(&b, [l / 3.0, w / 3.0, 10.0], [0.0, 0.0, 1.0]);
+        for size in [[6.0, 4.0], [30.0, 20.0]] {
+            let [x, y] = size.map(|s| s / 2.0);
+            for (at, flush) in [
+                ([l / 2.0, w / 2.0], false),
+                ([l / 2.0, y + 1.0], false),
+                ([l - x - 1.0, w - y - 1.0], false),
+                ([l / 2.0, y], true),
+                ([l - x, w - y], true),
+            ] {
+                let rect = Rect {
+                    centre: [at[0], at[1], 10.0],
+                    x: [1.0, 0.0, 0.0],
+                    size,
+                };
+                let what = format!("{size:?} at {at:?} on {l} x {w}");
+                let made = raised(&b, top, &rect, &fine(size[0] / 20.0, 1e-3), &|_| 1.0);
+                let (body, _, after, how) = made.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                assert_eq!(after.faces.len(), before.faces.len() + 1, "{what}");
+                assert!(untouched(&before, &after, flush), "{what}");
+                let added = size[0] * size[1] * share(how.spans[0]) * share(how.spans[1]);
+                let got = volume(&body) - l * w * 10.0;
+                assert!((got - added).abs() < 1e-3, "{what}: {got}, not {added}");
+            }
+        }
+    }
+}
+
+/// The same round cylinders from 40 to 2000 long: in the middle and a millimetre from an end.
+#[test]
+fn a_relief_anywhere_on_long_cylinders_leaves_the_rest() {
+    for (r, l) in [(25.0, 40.0), (25.0, 500.0), (25.0, 2000.0), (200.0, 1000.0)] {
+        let b = make_cylinder([0.0; 3], r, l).unwrap();
+        let before = b.to_record().unwrap().0;
+        let side = face_at(&b, [0.0, r, l / 3.0], [0.0, 1.0, 0.0]);
+        for size in [[6.0, 4.0], [30.0, 20.0]] {
+            for z in [l / 2.0, l - size[1] / 2.0 - 1.0] {
+                let rect = Rect {
+                    centre: [0.0, r, z],
+                    x: [-1.0, 0.0, 0.0],
+                    size,
+                };
+                let what = format!("{size:?} at {z} on r {r} x {l}");
+                let made = raised(&b, side, &rect, &fine(size[0] / 20.0, 1e-3), &|_| 1.0);
+                let (body, _, after, how) = made.unwrap_or_else(|e| panic!("{what}: {e:?}"));
+                assert_eq!(after.faces.len(), before.faces.len() + 1, "{what}");
+                assert!(untouched(&before, &after, false), "{what}");
+                // the spans are as long as wide, so more of them run the longer way: round
+                let [m, n] = sorted(how.spans);
+                let added = round_volume(r, 1.0, size, [n, m]);
+                let got = volume(&body) - PI * r * r * l;
+                assert!((got - added).abs() < 0.01, "{what}: {got}, not {added}");
+            }
+        }
+    }
+}

@@ -352,7 +352,10 @@ fn relief_refused(e: OpsRelief) -> ReliefRefused {
         OpsRelief::Folds => ReliefRefused::Folds,
         OpsRelief::NotSolid => ReliefRefused::NotSolid,
         OpsRelief::Kernel(e) if crate::body::ops_stopped(&e) => ReliefRefused::Stopped(e.to_string()),
-        OpsRelief::Kernel(e) => ReliefRefused::Failed(e.to_string()),
+        OpsRelief::Kernel(e) => {
+            log::warn!("a relief failed: {e}");
+            ReliefRefused::Failed(e.to_string())
+        }
     }
 }
 

@@ -27,6 +27,9 @@ const MIN_TOLERANCE: f64 = 1e-4;
 /// The most spans either way: about 60,000 control points.
 pub const MAX_SPANS: usize = 240;
 
+/// A face Spline mode does not raise.
+const NOT_THIS_FACE: &str = "the face is neither flat nor cylindrical; pick one that is";
+
 /// The relief `r` of `image` on the solid `body`, its face raised as a smooth spline.
 ///
 /// # Errors
@@ -45,7 +48,7 @@ pub fn spline_relief(body: &Body, image: &Grey, r: &Relief) -> Result<Body, Reli
         Some(FaceSurface::Plane { .. }) => {}
         Some(FaceSurface::Cylinder { .. }) if r.mapping == Mapping::Wrap => {}
         Some(FaceSurface::Cylinder { .. }) => return not("an image is projected on a flat face only"),
-        _ => return not("the face is neither flat nor cylindrical"),
+        _ => return not(NOT_THIS_FACE),
     }
     let map = FaceMap::new(body, r.face, r.anchor, r.angle, r.mapping)?;
     let (centre, x, laid) = laid(body, &map).ok_or_else(|| ReliefError::Input("the image has no direction at its centre; move it".into()))?;
@@ -82,10 +85,10 @@ pub(crate) fn laid(body: &Body, map: &FaceMap) -> Option<(Vec3, Vec3, RolledImag
     Some((centre, x, RolledImage::new(centre, normal, x, cylinder)?))
 }
 
-/// The kernel's refusal in the words of an image.
-fn refused(e: ReliefRefused) -> ReliefError {
+/// The kernel's refusal in the words of an image: what to change, never the kernel's own error.
+pub(crate) fn refused(e: ReliefRefused) -> ReliefError {
     ReliefError::NotSpline(match e {
-        ReliefRefused::Surface => "the face is neither flat nor cylindrical".into(),
+        ReliefRefused::Surface => NOT_THIS_FACE.into(),
         ReliefRefused::AllRound => "the image goes all the way round the face; make it narrower".into(),
         ReliefRefused::PastFace => "the image runs past the edge of the face or over a hole; make it smaller or move it".into(),
         ReliefRefused::TooFine { .. } => "the image has too much detail; make it narrower, or set a coarser resolution or more blur".into(),
@@ -93,7 +96,8 @@ fn refused(e: ReliefRefused) -> ReliefError {
         ReliefRefused::NotSolid => "the relief would run through another side of the body; make it lower".into(),
         ReliefRefused::Unsupported => "this build has no spline reliefs".into(),
         ReliefRefused::Stopped(words) => return ReliefError::Stopped(words),
-        e @ ReliefRefused::Failed(_) => return crate::kernel_error(e),
-        e => e.to_string(),
+        // The kernel's own words are in the log.
+        e if watch::cancelled() => return ReliefError::Stopped(e.to_string()),
+        _ => "the relief could not be made as a spline here; move the image, turn it, or change its width or height a little".into(),
     })
 }

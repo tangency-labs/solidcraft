@@ -1459,6 +1459,17 @@ fn a_spline_reads_the_image_as_the_mesh_does() {
     }
 }
 
+/// A failure of the kernel's own says what to change and offers Mesh, without the kernel's words;
+/// stopped work stays stopped.
+#[test]
+fn a_kernel_failure_says_what_to_change() {
+    use solidcraft_kernel::nets::ReliefRefused;
+    let said = spline::refused(ReliefRefused::Failed("SMLib failed (status 1001)".into())).to_string();
+    assert!(said.contains("move the image") && said.ends_with(OR_MESH), "{said}");
+    assert!(!said.contains("SMLib") && !said.contains("1001") && !said.contains("kernel"), "{said}");
+    assert!(matches!(spline::refused(ReliefRefused::Stopped("stopped".into())), ReliefError::Stopped(_)));
+}
+
 /// An image white on its left half, 20 mm wide, raised 2 mm round a cylinder of radius 25: seen from
 /// outside at +X the left is -Y. Spans of 0.5 mm do not follow the step down its middle to 2 % of the
 /// height, so they are 1/3 mm. What is raised is the half, less one and a half spans at each of its
