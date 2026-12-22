@@ -2601,9 +2601,8 @@ impl Dialog {
         }
     }
 
-    /// Is a required pick still missing after others were made? Then the next input asked for is a
-    /// pick, so no value field (the optional Offset, say) takes the keyboard yet (#25925). Combine
-    /// needs both its Target Body and its Tool Bodies.
+    /// Is a required pick still missing? Then the next input asked for is a pick, so no value
+    /// field (Combine's optional Offset, #25925; Joint's Angle, #35034) takes the keyboard yet.
     pub(crate) fn awaits_required_pick(&self) -> bool {
         match &self.kind {
             Kind::Combine { .. } => {
@@ -2611,6 +2610,7 @@ impl Dialog {
                 let required = &self.inputs[..self.inputs.len().min(2)];
                 required.iter().any(|i| i.items.is_empty()) && required.iter().any(|i| !i.items.is_empty())
             }
+            Kind::Assembly(crate::dialogs_assembly::Asm::Joint(f)) => f.awaits_required_pick(&self.inputs),
             _ => false,
         }
     }
