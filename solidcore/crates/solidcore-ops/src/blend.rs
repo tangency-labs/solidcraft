@@ -8129,6 +8129,15 @@ fn blend_running_out(
     } else {
         None
     };
+    // a chamfer that keeps the far edge never leaves a piece loose: what stood on the floor of a
+    // pocket in the strip it takes off, say (the plan sees only what stands on the faces)
+    let pieces = |b: &Body| -> Result<usize> { Ok(b.to_record()?.0.material_regions().len()) };
+    let whole = if kind == RunOutKind::Chamfer && matches!(which, RunOutPlan::PastNarrowSide { .. })
+    {
+        Some(pieces(&snapshot)?)
+    } else {
+        None
+    };
     let mut out = snapshot;
     for p in &plans {
         let prism = Prism::of(p);
@@ -8148,6 +8157,11 @@ fn blend_running_out(
             return Ok(None);
         };
         out = blended;
+    }
+    if let Some(whole) = whole {
+        if pieces(&out)? > whole {
+            return Ok(None);
+        }
     }
     // the faces holding the middle of each blend's face, the contract on them and on the
     // result, then the faces' indices in the result as it is finished

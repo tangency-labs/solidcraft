@@ -1,0 +1,1 @@
+offset: a chamfer asked to keep a step's foot is not built that way where a pin or boss stands on what it takes off, which left it loose (#36506)

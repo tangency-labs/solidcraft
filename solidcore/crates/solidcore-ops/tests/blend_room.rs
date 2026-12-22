@@ -2286,6 +2286,108 @@ fn a_corner_of_rounds_does_not_swallow_a_cut_its_ball_would_reach() {
     }
 }
 
+/// The part of tangency-labs/solidcraft#36506: a block 50 x 30 x 10 with a step 25 x 30 x 4 on it,
+/// its top edge at x = 25 chamfered 6 keeping the step's foot. A pin standing on the strip that
+/// takes off (x from 19 to 25) was cut from the part and left loose in the air. With a pin or a
+/// post there, on the step's top, on its side or on the floor of a pocket, or a bridge's foot,
+/// whole within the strip or running out of it at its end, the chamfer goes the way of one rolled past: the same body,
+/// or the same refusal and the body as it was. A hole in the strip, or a pin beside it, does not
+/// matter: the chamfer takes the triangle 6 x 4 / 2 along the step's 30, less the hole's share.
+#[test]
+fn a_chamfer_keeping_a_step_s_foot_never_cuts_loose_what_stands_on_it() {
+    use solidcore_ops::boolean::boolean;
+    all_fixes();
+    let union = |a: Body, b: Body| boolean(a, b, BooleanOp::Union).unwrap().unwrap();
+    let less = |a: Body, b: Body| boolean(a, b, BooleanOp::Subtract).unwrap().unwrap();
+    let step = || {
+        let block = make_box([0.0; 3], [50.0, 30.0, 10.0]).unwrap();
+        union(
+            block,
+            make_box([0.0, 0.0, 10.0], [25.0, 30.0, 4.0]).unwrap(),
+        )
+    };
+    let pin = |x: f64, z: f64| make_cylinder([x, 10.0, z], 1.0, 18.0 - z).unwrap();
+    let pocket = || make_box([19.5, 8.0, 13.0], [4.0, 4.0, 3.0]).unwrap();
+    let chamfered = |b: &Body, edge_overflow: EdgeOverflow| {
+        let b = b.copy().unwrap();
+        let options = BlendOptions {
+            edge_overflow,
+            ..BlendOptions::default()
+        };
+        let e = edge_at(&b, [25.0, 15.0, 14.0]);
+        let r = blend_with(
+            &b,
+            Blend::Chamfer,
+            &[e],
+            &[6.0],
+            &[],
+            Corners::Filled,
+            options,
+        );
+        (r.map(|_| ()).map_err(|e| format!("{e:?}")), b)
+    };
+    for (what, b) in [
+        ("pin", union(step(), pin(21.0, 13.0))),
+        (
+            "post at the strip's end",
+            union(
+                step(),
+                make_box([20.0, 0.0, 13.0], [2.0, 2.0, 5.0]).unwrap(),
+            ),
+        ),
+        (
+            "peg on the side",
+            union(
+                step(),
+                make_box([24.0, 9.0, 11.0], [4.0, 2.0, 1.0]).unwrap(),
+            ),
+        ),
+        ("bridge with one foot on the strip", {
+            let bar = |x: f64, z: f64, l: f64| make_box([x, 9.0, z], [l, 2.0, 18.0 - z]).unwrap();
+            let feet = union(union(step(), bar(20.0, 13.0, 2.0)), bar(10.0, 13.0, 2.0));
+            union(feet, bar(10.0, 17.0, 12.0))
+        }),
+        (
+            "pin in a pocket",
+            union(less(step(), pocket()), pin(21.5, 12.5)),
+        ),
+    ] {
+        let (past, past_body) = chamfered(&b, EdgeOverflow::RollPast);
+        let (kept, kept_body) = chamfered(&b, EdgeOverflow::KeepEdges);
+        assert_eq!(kept, past, "{what}");
+        assert!(
+            kept_body.to_record().unwrap().0 == past_body.to_record().unwrap().0,
+            "{what}: not the body rolled past gives"
+        );
+        if what == "pin" {
+            assert!(kept.unwrap_err().contains("TooLarge"), "{what}");
+        }
+    }
+    // the hole of radius 1 at x = 21, 3 deep (z from 11): the chamfer's plane there is at
+    // z = 10 + (25 - x) 4 / 6, 12.6667 on the hole's axis and above its floor all across it, so
+    // pi (14 - 12.6667) of the triangle was air already
+    let hole = make_cylinder([21.0, 10.0, 11.0], 1.0, 5.0).unwrap();
+    let full = 0.5 * 6.0 * 4.0 * 30.0;
+    for (what, b, want) in [
+        ("plain", step(), full),
+        (
+            "hole",
+            less(step(), hole),
+            full - std::f64::consts::PI * 4.0 / 3.0,
+        ),
+        ("pin beside", union(step(), pin(17.5, 13.0)), full),
+    ] {
+        let before = b.volume(1e-12).unwrap();
+        let (r, made) = chamfered(&b, EdgeOverflow::KeepEdges);
+        assert_eq!(r, Ok(()), "{what}");
+        assert!(made.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        let took = before - made.volume(1e-12).unwrap();
+        assert!((took - want).abs() < 1e-6, "{what}: {took} vs {want}");
+        let regions = made.to_record().unwrap().0.material_regions().len();
+        assert_eq!(regions, 1, "{what}");
+    }
+}
+
 /// A chamfer of a low step's top edge wider than the step is high, both ways a blend wider than
 /// its wall is asked to go. Keeping edges, it runs from its distance `d` back on the step's top to
 /// the step's foot: the side face is swallowed, the triangle of the edge, that contact and the

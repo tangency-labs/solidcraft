@@ -38,6 +38,7 @@
 //! tangency-labs/solidcraft#22821).
 
 use crate::blend::carried_face::{face_normal_at, plane_normal};
+use crate::blend::fillet_solver::p5::is_concave_edge;
 use crate::blend::straight_wedge::{straight_wedge, StraightWedge};
 use crate::error::SolidError;
 use crate::eval::Frame;
@@ -1078,8 +1079,9 @@ fn past_narrow_side(
 /// plain run-out, for the frame and the prism's extent): the chamfer runs from `d` in along the
 /// edge's wider face to the narrow face's far edge, the triangle of the edge, that contact and
 /// that far edge taken off. `None` where no face beside the edge is narrower than `d` with a
-/// straight concave far edge spanning it, the other face does not hold the contact line, or the
-/// chamfer would not lie within the wedge of the two faces.
+/// straight concave far edge spanning it, the other face does not hold the contact line, the
+/// chamfer would not lie within the wedge of the two faces, or something stands on what it
+/// takes off either face ([`stands_on_strip`]).
 fn chamfer_keeping_far_edge(
     k: &Kernel,
     b: &mut Brep,
@@ -1128,6 +1130,13 @@ fn chamfer_keeping_far_edge(
     )? {
         return Ok(None);
     }
+    // a pin or boss on the strip taken off would be cut from the part and left loose, or left
+    // overhanging where it stands on more than the strip
+    for (face, into, depth) in [(kept_face, a_in3, d), (narrow_face, f_in3, width)] {
+        if stands_on_strip(k, b, w, face, into, depth, tolerance)? {
+            return Ok(None);
+        }
+    }
     let dir = |v: Vec3| [v.dot(plain.x), v.dot(plain.y)];
     let (a_in, f_in) = (dir(a_in3), dir(f_in3));
     let t0 = [a_in[0] * d, a_in[1] * d];
@@ -1152,6 +1161,50 @@ fn chamfer_keeping_far_edge(
         reach: d.max(width),
         ..*plain
     }))
+}
+
+/// Points read along each edge of a face for whether it enters a strip of it, its ends included.
+const STRIP_SAMPLES: usize = 64;
+
+/// Whether something of the part stands on the strip of the flat `face` of `w` from the edge to
+/// `depth` in along `into`: a concave edge of the face (a pin's or a boss's foot, not a hole's or
+/// a slot's rim) has a point within the strip, more than `tolerance` from its sides and ends.
+///
+/// # Errors
+/// The kernel's errors from the topology walk, the edges' curves and their concavity.
+fn stands_on_strip(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    face: FaceId,
+    into: Vec3,
+    depth: f64,
+    tolerance: f64,
+) -> Result<bool> {
+    let length = (w.end - w.start).length();
+    let inside = |x: f64, most: f64| x > tolerance && x < most - tolerance;
+    for e in face_edges(b, face)? {
+        if e == w.edge {
+            continue;
+        }
+        let mut enters = false;
+        if let Some(curve) = edge::curve(b, e)? {
+            let span = edge::interval(b, e)?;
+            for i in 0..=STRIP_SAMPLES {
+                #[allow(clippy::cast_precision_loss)]
+                let t = span.evaluate(i as f64 / STRIP_SAMPLES as f64);
+                let p = curve.evaluate_point(k, t)? - w.start;
+                if inside(p.dot(w.along), length) && inside(p.dot(into), depth) {
+                    enters = true;
+                    break;
+                }
+            }
+        }
+        if enters && is_concave_edge(k, b, e)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// `section` run the other way round ([`RunOutSection::PastSide`] only; others unchanged).
