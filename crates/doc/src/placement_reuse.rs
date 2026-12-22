@@ -735,6 +735,7 @@ pub(super) fn placement_local_feature_in(doc: &Document, f: &Feature, before: &M
             connectors: _,
             leave: _,
             continuity: _,
+            rails_leaning: _,
         } => {
             no_attachments(f)
                 && target_features.is_empty()

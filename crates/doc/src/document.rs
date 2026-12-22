@@ -2179,6 +2179,13 @@ pub enum FeatureKind {
         /// change of curvature.
         #[serde(default = "loft_plain_continuity", skip_serializing_if = "loft_continuity_is_plain")]
         continuity: [Continuity; 2],
+        /// Along three or more guide rails the walls lean beside a section that is not square to
+        /// the loft, as designs saved before that was mended built them, so their result stays as
+        /// it was (`format/pending/loft-rails-leaning.rs`). Off for a new loft, and after
+        /// a redefine that changes what its shape is made from (its sections, rails, ends or
+        /// connectors): the loft then meets every section and follows every rail.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        rails_leaning: bool,
     },
     /// Sweep profiles along a chain of sketch curves, or along a chain of a body's edges.
     Sweep {
@@ -4159,6 +4166,13 @@ pub enum FeatureKind {
         /// lofted exactly whatever it says (#32025).
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         sampled_sections: bool,
+        /// Along three or more guide rails the walls lean beside a section that is not square to
+        /// the loft, as designs saved before that was mended built them, so their result stays as
+        /// it was (`format/pending/loft-rails-leaning.rs`). Off for a new loft, and after
+        /// a redefine that changes what its shape is made from (its sections, rails, ends or
+        /// connectors): the loft then meets every section and follows every rail.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        rails_leaning: bool,
     },
     /// The faces at `faces` copied out at a signed `distance` along their normals as a new
     /// surface body (0 copies them); `chain` takes each pick's whole smooth chain of faces;
