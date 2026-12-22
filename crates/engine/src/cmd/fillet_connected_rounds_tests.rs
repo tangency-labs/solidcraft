@@ -643,7 +643,8 @@ thread_local! {
 fn edge_points_before(s: &Session, p: &Value, cmd: &str) -> Result<EdgePicks> {
     let a = p.get("edges").and_then(Value::as_array).ok_or_else(|| bad(cmd, "`edges` must be a list"))?;
     if a.is_empty() || a.len() > 1000 {
-        return Err(bad(cmd, "select 1…1000 edges"));
+        // The words of the refusal changed with #35866; the limit did not.
+        return Err(bad(cmd, crate::schema::edge_count_message(a.len())));
     }
     let verb = match cmd {
         "solid.chamfer" => "chamfer",
@@ -1072,7 +1073,7 @@ fn edge_index_errors_come_at_the_same_pick() {
         (fillet(vec![index("Block", 0), json!({"body": "Block", "index": -1})]), "edge `index` must be a number"),
         (fillet(vec![index("Block", 1), json!([500, 500, 500]), index("Block", 2)]), "edge pick 2 of 3: no edge at [500, 500, 500]"),
         (json!({"edges": [index("Block", 0), index("Rod", 0)], "radius": 1, "body": "Rod"}), "but `body` is `Rod`"),
-        (json!({"edges": vec![index("Block", 0); 1001], "radius": 1}), "select 1…1000 edges"),
+        (json!({"edges": vec![index("Block", 0); 1001], "radius": 1}), "the selection has 1001 edges and one feature takes at most 1000"),
         (json!({"edges": [], "radius": 1}), "select 1…1000 edges"),
     ];
     for (p, says) in cases {
@@ -1083,6 +1084,40 @@ fn edge_index_errors_come_at_the_same_pick() {
     // The pick that names no edge stops the command before a later body is listed.
     let (before, after, _) = same(&s, &fillet(vec![index("Block", 0), index("Block", 999), index("Rod", 0)]), "solid.fillet");
     assert_eq!((before, after), (2, 1));
+}
+
+/// #35866: the top and bottom faces of a plate with many rounded slots stand for 1368 edges, more
+/// than one Chamfer or Fillet takes. The refusal names both numbers and the way out, in the
+/// handler and the strict schema alike, and a list of exactly the limit is still taken.
+#[test]
+fn too_many_edges_name_the_count_and_the_limit() {
+    let mut s = two_bodies();
+    let limit = crate::schema::MAX_EDGE_PICKS;
+    assert_eq!(limit, 1000);
+    for cmd in ["solid.chamfer", "solid.fillet"] {
+        let p = json!({"edges": vec![index("Block", 0); 1368], "radius": 1, "distance": 1});
+        let e = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(e.contains("the selection has 1368 edges") && e.contains("at most 1000"), "{cmd}: {e}");
+        assert!(e.contains("one face at a time"), "{cmd}: the way out: {e}");
+        let strict: Vec<String> = crate::schema::issues(cmd, &p).into_iter().map(|i| i.message).collect();
+        assert!(strict.iter().any(|m| m.contains("1368 edges") && m.contains("1000")), "{cmd}: {strict:?}");
+        let full = json!({"edges": vec![index("Block", 0); limit], "radius": 1, "distance": 1});
+        assert!(super::edge_points(&s, &full, cmd).is_ok(), "{cmd}: {limit} edges are taken");
+        let over = json!({"edges": vec![index("Block", 0); limit + 1], "radius": 1, "distance": 1});
+        let e = super::edge_points(&s, &over, cmd).map(|_| ()).unwrap_err().to_string();
+        assert!(e.contains("1001 edges") && e.contains("at most 1000"), "{cmd}: {e}");
+        // The strict schema draws the line at the same count, with the same words.
+        let about_edges =
+            |p: &Value| -> Vec<String> { crate::schema::issues(cmd, p).into_iter().map(|i| i.message).filter(|m| m.contains("edges")).collect() };
+        assert!(about_edges(&full).is_empty(), "{cmd}: {:?}", about_edges(&full));
+        let strict = about_edges(&over);
+        assert!(strict.iter().any(|m| m.contains("1001 edges") && m.contains("at most 1000")), "{cmd}: {strict:?}");
+        let strict = about_edges(&json!({"edges": [], "radius": 1, "distance": 1}));
+        assert!(strict.iter().any(|m| m.contains("select 1…1000 edges")), "{cmd}: {strict:?}");
+    }
+    // An empty list keeps its words: nothing is picked yet.
+    let e = super::edge_points(&s, &json!({"edges": [], "distance": 1}), "solid.chamfer").map(|_| ()).unwrap_err().to_string();
+    assert!(e.contains("select 1…1000 edges"), "{e}");
 }
 
 #[test]
@@ -1582,6 +1617,86 @@ fn fillet_preview_retries_certified_after_unretried_fast_refusal() {
         let ok_vol = valid_volume(&mut s, "Body1");
         assert!((ok_vol - preview_measure.volume).abs() < 1e-4, "OK {ok_vol} vs preview {}", preview_measure.volume);
     });
+}
+
+/// The rail and sleeve of #22150, its 4 mm rounds made after the through holes or before them.
+fn drilled_rail(holes_first: bool) -> Session {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length":120,"width":14,"height":16,"corner":[0,38,-8],"body_name":"Rail"}));
+    run(&mut s, "solid.cylinder", json!({"radius":40,"height":18,"base":[60,0,0],"axis":"X","operation":"join","targets":["Rail"]}));
+    run(&mut s, "solid.cylinder", json!({"radius":32,"height":22,"base":[58,0,0],"axis":"X","operation":"cut","targets":["Rail"]}));
+    let holes = |s: &mut Session| {
+        for x in [8, 28, 96, 112] {
+            run(s, "solid.cylinder", json!({"radius":4,"height":20,"base":[x,45,-10],"axis":"Z","operation":"cut","targets":["Rail"]}));
+        }
+    };
+    if holes_first {
+        holes(&mut s);
+    }
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"body":"Rail","radius":4,"type":"constant","corner":"rolling","tangent_chain":true,"edges":[[60,52,-8],[60,52,8],[40,38,-8],[90,38,-8],[40,38,8]]}),
+    );
+    if !holes_first {
+        holes(&mut s);
+    }
+    s
+}
+
+/// Cutting a hole and removing a round's swept volume commute: both results are
+/// the rail-and-sleeve solid minus the same union of cutting volumes. In particular,
+/// holes crossing a contact trace do not reduce the requested R4 to the 3 mm land.
+#[test]
+fn narrow_shoulder_round_commutes_with_through_holes() {
+    let mut reference = drilled_rail(false);
+    let expected_volume = valid_volume(&mut reference, "Rail");
+    let expected = run(&mut reference, "inspect.measure", json!({"bodies":["Rail"]}));
+    assert_eq!(expected["body_count"], 1);
+    assert_eq!(expected["bodies"][0]["closed"], true);
+    let mut actual = drilled_rail(true);
+    assert!((valid_volume(&mut actual, "Rail") - expected_volume).abs() < 1e-5);
+    let measured = run(&mut actual, "inspect.measure", json!({"bodies":["Rail"]}));
+    assert_eq!(measured["body_count"], 1);
+    assert_eq!(measured["bodies"][0]["closed"], true);
+    // The sleeve retains radial extrema y,z = ±40; the rail retains
+    // x = 0,120 and the middle of its outer face y = 38 + 14.
+    // All these extrema lie outside the removed volumes.
+    for (key, expected) in [("min", [0.0, -40.0, -40.0]), ("max", [120.0, 52.0, 40.0])] {
+        for (axis, expected) in expected.into_iter().enumerate() {
+            let actual = measured["bodies"][0]["bbox"][key][axis].as_f64().unwrap();
+            assert!((actual - expected).abs() < 1e-6, "{key}[{axis}]: {actual} vs {expected}");
+        }
+    }
+    assert_eq!(measured["bodies"][0]["faces"], expected["bodies"][0]["faces"]);
+}
+
+/// The rail above, drilled before its rounds, saved by SolidCraft 0.69.0 (`solidcraft-cli run
+/// --save --allow-errors`): the rounds built at 1 mm and were then edited to 4 mm, which that
+/// release refused, so the file keeps the rail with its edges sharp. Opening shows it as saved.
+/// The rebuild now makes the rounds, says the body came out differently, and keeps the saved one;
+/// Undo shows it rounded, at the volume of the same rail rounded first and drilled after (the
+/// rounds and the holes take the same material off in either order).
+#[test]
+fn narrow_shoulder_rounds_refused_by_0_69_0_build_when_opened() {
+    let error = |s: &Session| s.model.results.iter().find_map(|r| r.error.clone());
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/src/tests/fixtures/narrow-shoulder-rounds-refused-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    assert_eq!(s.model.recomputed, 0, "shown as saved at once");
+    let refused = error(&s);
+    assert!(refused.as_deref().is_some_and(|e| e.contains("a contact line leaves the face it rolls on")), "{refused:?}");
+    let saved = valid_volume(&mut s, "Rail");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("Rail came out differently"), "{said}");
+    assert_eq!(error(&s), None, "the rounds build now");
+    assert!((valid_volume(&mut s, "Rail") - saved).abs() < 1e-6, "kept as saved");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(error(&s), None);
+    let rounded = valid_volume(&mut s, "Rail");
+    let expected = valid_volume(&mut drilled_rail(false), "Rail");
+    assert!((rounded - expected).abs() < 1e-5, "{rounded} against {expected}");
+    assert!(rounded < saved - 1.0, "the rounds take material off: {rounded} against {saved}");
 }
 
 /// The cursor is 1.3 mm from B, outside A's 2 * 0.5 + 0.001 mm window.
