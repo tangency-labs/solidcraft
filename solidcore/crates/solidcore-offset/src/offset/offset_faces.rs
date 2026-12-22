@@ -447,6 +447,33 @@ fn face_edges(b: &Brep, f: FaceId) -> Result<Vec<EdgeId>> {
     crate::topology::face::p4::edges(b, f, None, false, None)
 }
 
+/// (not in the fork, tangency-labs/solidcraft#36575) Joins the faces the take-off extended
+/// across the edges not in `keep`, by the join every other removal uses, and keeps that only
+/// where it leaves no split of one surface: where the wider join
+/// ([`remove_splits_of_one_surface`]) finds no two faces more to join on a copy of the result.
+/// Returns whether it was kept; if not, `b` is as it came in. An error other than a
+/// cancellation of the first join is a split left, one of the second is none found.
+///
+/// # Errors
+///
+/// A cancellation or an unported call; those of the copies and the topology queries.
+fn joined_without_splits(k: &mut Kernel, b: &mut Brep, keep: &[EdgeId]) -> Result<bool> {
+    let joined = b.with_rollback(
+        |b| {
+            remove_topological_edges_and_vertices(k, b, Some(keep), None)?;
+            let faces = crate::topology::brep::p1::faces(b, None)?.len();
+            let mut probe = b.clone_standing_for_self()?;
+            match remove_splits_of_one_surface(k, &mut probe, Some(keep), None) {
+                Ok(()) => Ok(crate::topology::brep::p1::faces(&probe, None)?.len() == faces),
+                Err(e) if e.is_unported_or_cancelled() => Err(e),
+                Err(_) => Ok(true),
+            }
+        },
+        |r| matches!(r, Ok(true)),
+    );
+    Ok(crate::error::ignored(joined)?.unwrap_or(false))
+}
+
 /// (not in the fork, #22810) One contact line of `blend` from `pieces`, the outer-loop edges
 /// `IdentifyFillet` found on one of its rails: the first piece, standing for them all, when
 /// it is the only one, or when every piece has the same face across and the pieces join one
@@ -573,6 +600,12 @@ pub struct OffsetFacesExecutive {
     reason: String,
     /// `m_lFollowed`.
     followed: usize,
+    /// (not in the fork, tangency-labs/solidcraft#36575) Whether [`Self::take_off`] joins the
+    /// extended faces by the wider join at once ([`Self::follow`]'s second pass).
+    join_splits: bool,
+    /// (not in the fork, tangency-labs/solidcraft#36575) Whether [`Self::take_off`] kept the
+    /// plain join of the extended faces, where the wider one can still build a refused move.
+    joined_plainly: bool,
 }
 
 /// What a face `IdentifyFillet` found a fillet is to the face move
@@ -4177,23 +4210,30 @@ impl OffsetFacesExecutive {
                     refused,
                 ));
             }
-            // the extended faces were split where the blends had been: join them again.
-            // Not upstream (tangency-labs/solidcore#3752): a face's extension is a B-spline
-            // on its analytic surface, which comes back as that analytic only when its net has
-            // the analytic's own parameters. A cone an earlier offset rebuilt does not, so its
-            // extension stays a B-spline beside the cone face: every edge let go here is a
-            // split of one surface, and the analytic face covers the spline
-            // (`remove_splits_of_one_surface`). That call also takes out a split between two
-            // pieces of one cone, torus or surface of revolution across their sweeps
-            // (`remove_splits_of_one_sweep`): only the take-off's splits can go, because every
-            // edge from before it has MARK_BEFORE and is kept.
+            // the extended faces were split where the blends had been: join them again. Every
+            // edge from before the take-off has MARK_BEFORE and is kept.
             let mut keep = Vec::new();
             for e in crate::topology::brep::p1::edges(b, None)? {
                 if FollowedBlendMark::has(b, Some(EntityRef::Edge(e)), MARK_BEFORE) {
                     keep.push(e);
                 }
             }
-            remove_splits_of_one_surface(k, b, Some(&keep), None)?;
+            // Not upstream (tangency-labs/solidcore#3752): a face's extension is a B-spline
+            // on its analytic surface, which comes back as that analytic only when its net has
+            // the analytic's own parameters. A cone an earlier offset rebuilt does not, so its
+            // extension stays a B-spline beside the cone face, and the plain join leaves the
+            // split. There every edge let go is a split of one surface, and the analytic face
+            // covers the spline (`remove_splits_of_one_surface`). That call also joins two
+            // pieces of one cone, torus or surface of revolution across their sweeps
+            // (`remove_splits_of_one_sweep`), which turns the seam of a cylinder that is whole
+            // already and can split or lose the round put back on it: it is used only where the
+            // plain join leaves a split, or where the move is refused after the plain join
+            // (`follow`; tangency-labs/solidcraft#36575).
+            if !self.join_splits && joined_without_splits(k, b, &keep)? {
+                self.joined_plainly = true;
+            } else {
+                remove_splits_of_one_surface(k, b, Some(&keep), None)?;
+            }
             b.refresh_cached_topology();
             // as SmApiRemoveFillet's defeature: the rebuilt body valid, and taken in afresh
             let valid = {
@@ -5004,8 +5044,43 @@ impl OffsetFacesExecutive {
     }
 
     /// Steps 2 to 6 for the blends `blends` that follow the faces marked [`MARK_MOVED`],
-    /// step 4 the move `how`; every mark removed at the end.
+    /// step 4 the move `how`; every mark removed at the end ([`Self::follow_once`]).
+    ///
+    /// (not in the fork, tangency-labs/solidcraft#36575) A move refused after the plain join of
+    /// the faces extended over the mitred blends is made again from the body as it was with the
+    /// wider join ([`Self::take_off`]); that failing too, the first refusal stands.
     fn follow(
+        &mut self,
+        k: &mut Kernel,
+        b: &mut Brep,
+        blends: Vec<Followed>,
+        how: Move<'_>,
+    ) -> Result<()> {
+        self.join_splits = false;
+        self.joined_plainly = false;
+        let again = blends.clone();
+        let first = match b.with_rollback(|b| self.follow_once(k, b, blends, how), Result::is_ok) {
+            Err(e) if self.joined_plainly && !e.is_unported_or_cancelled() => e,
+            r => return r,
+        };
+        let (refusal, reason) = (self.refusal, self.reason.clone());
+        self.refusal = OffsetFacesRefusal::None;
+        self.reason.clear();
+        self.join_splits = true;
+        let second = self.follow_once(k, b, again, how);
+        self.join_splits = false;
+        match second {
+            Err(e) if !e.is_unported_or_cancelled() => {
+                self.refusal = refusal;
+                self.reason = reason;
+                Err(first)
+            }
+            r => r,
+        }
+    }
+
+    /// One pass of [`Self::follow`].
+    fn follow_once(
         &mut self,
         k: &mut Kernel,
         b: &mut Brep,

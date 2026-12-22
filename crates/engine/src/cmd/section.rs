@@ -247,7 +247,7 @@ fn change(s: &mut Session, p: &Value) -> Result<Value> {
         set_shown(s, &[twin.id], true);
         s.section_hatch = hatch;
         s.refresh_display();
-        let mut made = json!({"id": twin.id, "origin": twin.origin, "normal": twin.normal, "hatch": hatch});
+        let mut made = json!({"id": twin.id, "origin": twin.origin, "normal": arr(twin.normal), "hatch": hatch});
         if let Some(t) = s.section_slices.get(&twin.id) {
             made["slice"] = json!(t);
         }
@@ -364,7 +364,7 @@ fn reply(s: &Session, made: Value) -> Value {
     let planes: Vec<Value> = all
         .iter()
         .map(|(c, hidden)| {
-            let mut v = json!({"id": c.id, "origin": c.origin, "normal": c.normal, "hidden": hidden});
+            let mut v = json!({"id": c.id, "origin": c.origin, "normal": arr(c.normal), "hidden": hidden});
             if let Some(t) = s.section_slices.get(&c.id) {
                 v["slice"] = json!(t);
             }
@@ -427,8 +427,10 @@ fn axis_component(v: Vec3, i: usize) -> f64 {
     }
 }
 
+/// A vector as the replies give it, with plain zeros: `+ 0.0` turns a negative zero (one a plane
+/// of an older version kept) into 0.
 fn arr(v: Vec3) -> [f64; 3] {
-    [v.x, v.y, v.z]
+    [v.x + 0.0, v.y + 0.0, v.z + 0.0]
 }
 
 /// Every plane of the section by id, hidden ones included.
