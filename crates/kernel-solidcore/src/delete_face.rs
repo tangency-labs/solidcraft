@@ -2759,7 +2759,7 @@ fn delete_fillet_chain(body: &Body, selected: &BTreeSet<usize>) -> Result<Option
 mod tests {
     use cad_geom::det::DetMath;
     use solidcore_record::Vec3;
-    use solidcraft_geom::MeshGeom;
+    use solidcraft_geom::{MeshGeom, Vec3Geom as _};
 
     use super::delete_faces;
     use crate::{BoolOp, HalfSpace, boolean, box_solid, chamfer, convex_polyhedron, cylinder, fillet};
@@ -4042,7 +4042,7 @@ mod tests {
         use std::f64::consts::PI;
         let picks = |b: &crate::Body, thick: f64| {
             faces_where(b, |p| {
-                let rho = Vec3::new(p.x - 20.0, p.y - 15.0, 0.0).length();
+                let rho = Vec3::new(p.x, p.y, 0.0).distance(Vec3::new(20.0, 15.0, 0.0));
                 p.z > thick - 4.0 - 1e-9 && p.z < thick - 1.0 + 1e-9 && rho < 10.0 + 1e-3
             })
         };
@@ -4075,7 +4075,7 @@ mod tests {
         let union = |a: &crate::Body, b: &crate::Body| boolean(a, b, BoolOp::Union).unwrap().unwrap();
         let thin = blind_chamfered_hole(5.0, None);
         let picks = |b: &crate::Body| {
-            faces_where(b, |p| p.z > 1.0 - 1e-9 && p.z < 4.0 + 1e-9 && Vec3::new(p.x - 20.0, p.y - 15.0, 0.0).length() < 10.0 + 1e-3)
+            faces_where(b, |p| p.z > 1.0 - 1e-9 && p.z < 4.0 + 1e-9 && Vec3::new(p.x, p.y, 0.0).distance(Vec3::new(20.0, 15.0, 0.0)) < 10.0 + 1e-3)
         };
         let bossed = union(&thin, &cylinder(Vec3::new(20.0, 15.0, -8.0), Vec3::Z, 2.0, 8.0).unwrap());
         let err = delete_faces(&bossed, &picks(&bossed)).map(|b| b.volume_at(1e-3)).unwrap_err().to_string();
@@ -4088,7 +4088,7 @@ mod tests {
         let v = healed.volume_at(1e-6).unwrap();
         assert!((v - expected).abs() < 1e-7 * expected, "{v} vs {expected}");
         assert_eq!(cone_faces(&healed, false).len(), 1);
-        healed.history().unwrap().check(&healed, &[&double]).unwrap();
+        crate::history::BodyHistory::check(healed.history().unwrap(), &healed, &[&double]).unwrap();
     }
 
     /// The same in a 20 mm plate with a hole r 1 bored across it, its axis 2 above the cone's
