@@ -9321,6 +9321,73 @@ fn a_connector_pairs_a_planar_section_with_a_3d_sketch_section() {
     }
 }
 
+/// A connector never turns the walls over (#34055). A is the zigzag (0,0,0), (10,0,2), (20,0,0),
+/// (30,0,2) and B the same at y = 20 or -20, joined at their second points. A is drawn on a plane,
+/// in a 3D sketch, or as two lines on the plane with a 3D line after them. With the connector as
+/// without, each wall faces the same side, a Thicken goes the same way, and so does the wall once
+/// it is stitched to a loft from A the other way. From the planar A the walls face up, its
+/// direction crossed with its sketch's normal, whichever side B is on.
+#[test]
+fn a_connector_keeps_the_side_the_walls_face() {
+    let made = |first: &str, y: f64, connectors: Value| {
+        let mut s = Session::default();
+        let at_y = |y: f64| json!({"points": [[0, y, 0], [10, y, 2], [20, y, 0], [30, y, 2]]});
+        for (name, y) in [("B", y), ("C", -y)] {
+            run(&mut s, "sketch.create3d", json!({"name": name}));
+            run(&mut s, "sketch.line3d", at_y(y));
+            run(&mut s, "sketch.finish", json!({}));
+        }
+        let mut curves = vec![json!("w1"), json!("w2"), json!("w3")];
+        if first == "3D" {
+            run(&mut s, "sketch.create3d", json!({"name": "A"}));
+            run(&mut s, "sketch.line3d", at_y(0.0));
+        } else {
+            let mixed = first == "mixed";
+            run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "A"}));
+            let (points, ids) = ([[0, 0], [10, -2], [20, 0], [30, -2]], ["w1", "w2", "w3"]);
+            let lines = if mixed { 2 } else { 3 };
+            run(&mut s, "sketch.line", json!({"points": points[..=lines], "ids": ids[..lines]}));
+            if mixed {
+                run(&mut s, "sketch.options", json!({"sketch_3d": true}));
+                curves[2] = run(&mut s, "sketch.line3d", json!({"points": [[20, 0, 0], [30, 0, 2]]}))["curves"][0].clone();
+            }
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let on_a = json!({"sketch": "A", "curves": curves});
+        let to = |name: &str| json!([on_a, {"sketch": name, "curves": ["w1", "w2", "w3"]}]);
+        run(&mut s, "surface.loft", json!({"sections": to("B"), "connectors": connectors, "body_name": "Wall"}));
+        let normals = |s: &mut Session| -> Vec<[f64; 3]> {
+            let at = run(s, "inspect.classify_points", json!({"body": "Wall", "points": [[5, y / 2.0, 1], [15, y / 2.0, 1], [25, y / 2.0, 1]]}));
+            let results = at["results"].as_array().unwrap();
+            assert!(results.iter().all(|r| r["class"] == "on"), "{first} to y = {y}: {at}");
+            results.iter().map(|r| serde_json::from_value(r["normal"].clone()).unwrap()).collect()
+        };
+        let sheet = normals(&mut s);
+        run(&mut s, "surface.thicken", json!({"bodies": ["Wall"], "thickness": 1, "body_name": "Thick"}));
+        let thick = solidcraft_kernel::measure(&s.world_state().unwrap().body("Thick").unwrap().body).unwrap().bbox;
+        run(&mut s, "edit.undo", json!({}));
+        run(&mut s, "surface.loft", json!({"sections": to("C"), "body_name": "Other"}));
+        run(&mut s, "surface.stitch", json!({"bodies": ["Wall", "Other"]}));
+        let sewn = normals(&mut s);
+        (sheet, [thick.min.z, thick.max.z], sewn)
+    };
+    let on = json!({"curve": "w1", "at": 1});
+    for first in ["planar", "3D", "mixed"] {
+        for y in [20.0, -20.0] {
+            let (sheet, thick, sewn) = made(first, y, json!([]));
+            let joined = made(first, y, json!([[on, on]]));
+            let same = |a: &[[f64; 3]], b: &[[f64; 3]]| a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9);
+            assert!(same(&sheet, &joined.0), "{first} to y = {y}: {sheet:?} without, {:?} with", joined.0);
+            assert!(thick.iter().zip(joined.1).all(|(a, b)| (a - b).abs() < 1e-6), "{first} to y = {y}, thickened: {thick:?}, {:?}", joined.1);
+            assert!(same(&sewn, &joined.2), "{first} to y = {y}, stitched: {sewn:?} without, {:?} with", joined.2);
+            if first == "planar" {
+                // Each wall is a plane rising 2 over 10: its normal's z is 5 / sqrt(26).
+                assert!(sheet.iter().all(|n| (n[2] - 5.0 / 26f64.sqrt()).abs() < 1e-9), "to y = {y}: {sheet:?}");
+            }
+        }
+    }
+}
+
 /// A connector part way along a 3D arc (#34055): A is the quarter circle of radius 20 about the
 /// origin in y = 0, from (20,0,0) to (0,0,20), and B the two lines (20,20,0), (15,20,15),
 /// (0,20,20). An arc's parameter is its angle, so the point at a third of A is at 30°, (20 cos

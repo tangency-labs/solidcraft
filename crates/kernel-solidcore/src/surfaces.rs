@@ -3656,7 +3656,7 @@ pub fn loft_sheet_space_connected(
         pieces.push((curves, joined));
     }
     let runs = loft_runs(&pieces, true)?;
-    let lofted_sections: Vec<crate::loft_rails::Section> = numbered
+    let mut lofted_sections: Vec<crate::loft_rails::Section> = numbered
         .iter()
         .zip(runs)
         .map(|(numbers, runs)| {
@@ -3678,6 +3678,12 @@ pub fn loft_sheet_space_connected(
         return Err(KernelError::DegenerateStrip { section, curve, column });
     }
     let (r, sources) = imp::lofted(&lofted, [Default::default(); 2], false)?;
+    // A first section on a plane says which side the walls face, as without connectors
+    // ([`faced_at_section`]): the match keeps the way it runs.
+    if let (Some(first), Some(SpaceLoftSection::Planar { plane, segs })) = (lofted_sections.first_mut(), sections.first()) {
+        first.plane = Some(*plane);
+        first.segs.clone_from(segs);
+    }
     named_sheet(r, sources, &lofted_sections, false, faced)
 }
 
