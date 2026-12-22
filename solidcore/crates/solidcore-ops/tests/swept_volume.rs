@@ -2104,6 +2104,55 @@ fn a_square_bar_turned_a_whole_turn_sweeps_an_annulus() {
     );
 }
 
+/// A 2 × 2 × 2 box with the first `open` of its walls taken away (its ends kept): from the whole
+/// box to its two ends alone.
+fn box_without_walls(open: usize) -> Body {
+    let whole = make_box([0.0; 3], [2.0, 2.0, 2.0]).unwrap();
+    if open == 0 {
+        return whole;
+    }
+    let (record, order) = whole.to_record().unwrap();
+    // a wall: a face with corners at both heights
+    let walls: Vec<usize> = (0..record.faces.len())
+        .filter(|&i| {
+            let Some(solidcore_record::brep::Loop::Edges { edges }) = record.faces[i].loops.first()
+            else {
+                return false;
+            };
+            let heights: Vec<f64> = edges
+                .iter()
+                .map(|e| {
+                    record.vertices[record.edges[e.edge as usize].vertices[0] as usize].point[2]
+                })
+                .collect();
+            heights.iter().any(|&z| z < 1.0) && heights.iter().any(|&z| z > 1.0)
+        })
+        .collect();
+    assert_eq!(walls.len(), 4);
+    solidcore_ops::trim::remove_faces(&whole, &order, &walls[..open]).unwrap()
+}
+
+/// A body with walls missing is refused for being open, not swept as if it were filled; the
+/// whole box slid by (3, 1) sweeps `2 (4 + 2 · 3 + 2 · 1) = 24`.
+#[test]
+fn a_box_with_walls_missing_is_not_swept_as_a_solid() {
+    let moves = Moves {
+        steps: vec![Motion::Slide {
+            by: [3.0, 1.0, 0.0],
+        }],
+    };
+    let whole = swept_volume_moved(&box_without_walls(0), &moves).unwrap();
+    assert!((whole.volume(1e-10).unwrap() - 24.0).abs() < 1e-6);
+    for open in 1..=4 {
+        match swept_volume_moved(&box_without_walls(open), &moves) {
+            Err(Error::Unsupported(why)) => {
+                assert!(why.contains("not one closed solid"), "{open}: {why}");
+            }
+            other => panic!("{open} walls missing: {other:?}"),
+        }
+    }
+}
+
 /// The same bar 0.002 and 0.01 from the axis: the hole the turn leaves is far smaller than the
 /// bar, its boundary cut into pieces shorter than the gap a join may have, and is kept. With
 /// `d` its radius, volume `2π (4d + 5)` and area that plus `4π (√((d + 2)² + 1) + d)`: filled
