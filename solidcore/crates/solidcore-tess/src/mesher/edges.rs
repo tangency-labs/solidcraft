@@ -42,8 +42,26 @@ pub(crate) struct Nodes {
     pub capped: Option<(crate::EdgeCap, f64, f64)>,
 }
 
+/// How far past the tolerance, as a factor, a spline may run from a chord between the quarter points
+/// that found it within ([`strays`]). A cubic S-bend's farthest point is 1.03 times as far out as
+/// its quarter points; a bump they do not see at all is any number of times.
+const BETWEEN: f64 = 1.05;
+
+/// Whether a spline leaves the chord over `ts` that its quarter points found within `tol`, between
+/// them (#36433): a narrow bump in an otherwise straight side lies between any few points. One
+/// polynomial piece of degree 3 or less has no room for it (its distance from the chord vanishes
+/// at both ends, so the quarter points settle it), and most chords of a curved spline are such.
+/// The others are settled on the control points ([`solidcore::eval::EvalCurve::strays_from_chord`]).
+pub(crate) fn strays(curve: &CurveEval, ts: [f64; 2], chord: [Vec3; 2], tol: f64) -> bool {
+    let CurveEval::Spline(c) = curve else { return false };
+    let from = c.knots().partition_point(|k| *k <= ts[0]);
+    let broken = c.knots().get(from).is_some_and(|k| *k < ts[1]);
+    (broken || c.degree() > 3) && c.strays_from_chord(ts, chord, BETWEEN * tol)
+}
+
 /// Nodes of edge `ei` of `b` from its start to its end: every chord within the tolerance of
-/// the curve (checked at the quarter points, so an S-bend in one segment is not missed), at
+/// the curve (checked at the quarter points, so an S-bend in one segment is not missed, and
+/// between them on a spline: [`strays`]), at
 /// most `h` long, within the rules' facet angle and never spanning more than a quarter turn of
 /// the curve. The end nodes are the vertices' own points, so edges meeting at a vertex meet
 /// exactly. A curve that does not evaluate somewhere on its interval is an error naming the
@@ -88,7 +106,7 @@ pub(crate) fn sample_edge_sized(b: &brep::Brep, ei: usize, rules: &Rules, h: f64
             let along = back - front;
             let on_line = |t: f64| -> Result<Vec3> { Ok(front + along * ((t - t0) / (t1 - t0))) };
             let local = |pa: Vec3, pb: Vec3| super::size::local(h, Some(f), (pa + pb) * 0.5);
-            return bisect_at(&on_line, [t0, t1], [front, back], initial, rules, &local);
+            return bisect_at(&on_line, [t0, t1], [front, back], initial, rules, &local, &|_, _| false);
         }
         let mut pts: Vec<Vec3> = (0..=n).map(|i| front + (back - front) * (i as f64 / n as f64)).collect();
         let mut params: Vec<f64> = (0..=n).map(|i| t0 + (t1 - t0) * (i as f64 / n as f64)).collect();
@@ -108,18 +126,31 @@ pub(crate) fn sample_edge_sized(b: &brep::Brep, ei: usize, rules: &Rules, h: f64
     // A closed curve's chord between its ends is empty: start it from a few segments. An open
     // one starts whole, so an arc the tolerance leaves flat stays one segment.
     let initial: u32 = if edge.vertices[0] == edge.vertices[1] { 4 } else { 1 };
+    let strays = |ts: [f64; 2], chord: [Vec3; 2]| strays(&curve, ts, chord, rules.tol);
     match size_at {
-        None => bisect(&at, [t0, t1], [front, back], initial, rules, h),
-        Some(f) => bisect_at(&at, [t0, t1], [front, back], initial, rules, &|pa: Vec3, pb: Vec3| super::size::local(h, Some(f), (pa + pb) * 0.5)),
+        None => bisect(&at, [t0, t1], [front, back], initial, rules, h, &strays),
+        Some(f) => {
+            let local = |pa: Vec3, pb: Vec3| super::size::local(h, Some(f), (pa + pb) * 0.5);
+            bisect_at(&at, [t0, t1], [front, back], initial, rules, &local, &strays)
+        }
     }
 }
 
 /// The nodes of a curve over `[t0, t1]` by bisection: from `initial` even segments, each split
 /// until its chord is within the tolerance of the curve (checked at the quarter points), at most
 /// `h` long, within the rules' facet angle and spanning at most a quarter turn. The end nodes
-/// are `ends` themselves, not the curve's points there. `at` evaluates the curve.
-pub(crate) fn bisect(at: &impl Fn(f64) -> Result<Vec3>, ts: [f64; 2], ends: [Vec3; 2], initial: u32, rules: &Rules, h: f64) -> Result<Nodes> {
-    bisect_at(at, ts, ends, initial, rules, &|_: Vec3, _: Vec3| h)
+/// are `ends` themselves, not the curve's points there. `at` evaluates the curve; `strays` says
+/// whether it leaves a chord the quarter points found within, between them ([`strays`]).
+pub(crate) fn bisect(
+    at: &impl Fn(f64) -> Result<Vec3>,
+    ts: [f64; 2],
+    ends: [Vec3; 2],
+    initial: u32,
+    rules: &Rules,
+    h: f64,
+    strays: &dyn Fn([f64; 2], [Vec3; 2]) -> bool,
+) -> Result<Nodes> {
+    bisect_at(at, ts, ends, initial, rules, &|_: Vec3, _: Vec3| h, strays)
 }
 
 /// [`bisect`], with the longest side asked of each segment given by `h` from its two end
@@ -131,6 +162,7 @@ pub(crate) fn bisect_at(
     initial: u32,
     rules: &Rules,
     h: &dyn Fn(Vec3, Vec3) -> f64,
+    strays: &dyn Fn([f64; 2], [Vec3; 2]) -> bool,
 ) -> Result<Nodes> {
     let tol = rules.tol;
     let t_at = |i: u32| t0 + (t1 - t0) * f64::from(i) / f64::from(initial);
@@ -176,7 +208,8 @@ pub(crate) fn bisect_at(
             let quarter = bend <= QUARTER_TURN;
             short && straight && quarter && sag <= tol
         };
-        let ok = fine();
+        let seen = fine();
+        let ok = seen && !strays([a, b], [pa, pb]);
         if !done && !ok {
             stack.push(Seg { a: m, b, pa: pm, pb, mid: Some(q3), depth: sg.depth + 1 });
             stack.push(Seg { a, b: m, pa, pb: pm, mid: Some(q1), depth: sg.depth + 1 });
@@ -187,6 +220,7 @@ pub(crate) fn bisect_at(
                 let cap = if sg.depth >= MAX_DEPTH { crate::EdgeCap::Depth } else { crate::EdgeCap::Nodes };
                 let bend = 2.0 * turn(pm - pa, pb - pm);
                 let over = (sag / tol).max(if h > 0.0 { pa.dist(pb) / h } else { 0.0 }).max(bend / QUARTER_TURN);
+                let over = if seen { over.max(BETWEEN) } else { over };
                 capped = Some(match capped {
                     Some((c, _, x)) => (if c == cap { c } else { crate::EdgeCap::Nodes }, 0.0, x.max(over)),
                     None => (cap, 0.0, over),
@@ -487,6 +521,37 @@ mod tests {
             .map(|ei| sample(&cyl, ei, &thirty, f64::INFINITY).points.len() - 1)
             .sum();
         assert!(sides >= 24, "{sides}");
+    }
+
+    /// #36433: the cubic B-spline along x from 0 to 8 on `n` control points at even knots, point
+    /// `at` raised `h`, all others on the line: a bump `2 h / 3` high (a cubic basis function's
+    /// peak at even knots) and 4 spans wide.
+    fn bumped(n: usize, at: usize, h: f64) -> Curve {
+        let last = n - 3;
+        let mut knots = vec![0.0; 3];
+        knots.extend((0..=last).map(|i| 8.0 * i as f64 / last as f64));
+        knots.extend([8.0; 3]);
+        let points = (0..n).map(|i| [(knots[i + 1] + knots[i + 2] + knots[i + 3]) / 3.0, if i == at { h } else { 0.0 }, 0.0]).collect();
+        Curve::Spline { knots, points }
+    }
+
+    #[test]
+    fn a_narrow_bump_between_a_spline_s_quarter_points_is_drawn() {
+        let points = |c: &Curve, tol: f64| crate::curve_points(c, [0.0, 8.0], crate::MeshTolerance::chord(tol)).unwrap();
+        for (n, at) in [(201, 71), (201, 90), (400, 141), (499, 260)] {
+            let pts = points(&bumped(n, at, 0.3), 0.01);
+            let top = pts.iter().map(|p| p[1]).fold(0.0, f64::max);
+            assert!((top - 0.2).abs() <= 0.0105, "{n} {at}: drawn {top} high");
+            // The area under the bump is `h` times the knots' spacing, however it is cut.
+            let area: f64 = pts.windows(2).map(|w| (w[1][0] - w[0][0]) * (w[0][1] + w[1][1]) / 2.0).sum();
+            let spacing = 8.0 / (n - 3) as f64;
+            assert!((area - 0.3 * spacing).abs() < 0.0105 * 4.0 * spacing, "{n} {at}: area {area}");
+            assert!(pts.len() < 60, "{n} {at}: {} points", pts.len());
+        }
+        // A flat one is one chord, and so is one whose bump is within the tolerance.
+        assert_eq!(points(&bumped(201, 71, 0.0), 0.01).len(), 2);
+        assert_eq!(points(&bumped(201, 71, 0.0149), 0.01).len(), 2);
+        assert!(points(&bumped(201, 71, 0.017), 0.01).len() > 2);
     }
 
     /// The nodes of every edge where two curved faces meet carry their curve parameters: each
