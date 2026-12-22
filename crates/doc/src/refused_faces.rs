@@ -73,6 +73,7 @@ fn facts_or_none(facts: Result<Vec<FaceFacts>, KernelError>, cancelled: bool) ->
             | KernelError::Repair(_)
             | KernelError::Heal(_)
             | KernelError::Dome(_)
+            | KernelError::Emboss(_)
             | KernelError::WallFolds { .. }
             | KernelError::Datum(_)
             | KernelError::DegenerateStrip { .. }
