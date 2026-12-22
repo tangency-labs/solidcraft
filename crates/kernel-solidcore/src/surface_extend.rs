@@ -1168,7 +1168,17 @@ fn runs_back_through_nothing(body: &Body, out: &Body, picked: &[(usize, usize)],
 fn stopped_runs_back_through_nothing(body: &Body, out: &Body, picked: &[(usize, usize)], mode: ExtendMode) -> Result<Option<ExtendNote>> {
     match (body.face_count(), out.face_count()) {
         (1, 1) => runs_back_through_nothing(body, out, picked, mode),
-        (1, _) => crossing_verdict(off_the_face(body, out).and_then(|strips| any_crosses_the_face(&strips, body)), halts),
+        (1, faces) => crossing_verdict(
+            off_the_face(body, out).and_then(|strips| {
+                // One face is the body's: a strip taken for it (its point inside where it crosses
+                // the face) would pass untested.
+                if strips.len() + 1 != faces {
+                    return Err(failed("crossing", "a strip of the extension could not be told from the face it leaves"));
+                }
+                any_crosses_the_face(&strips, body)
+            }),
+            halts,
+        ),
         _ => Ok(None),
     }
 }
@@ -3751,15 +3761,9 @@ mod tests {
         assert_eq!(r.edges.iter().filter(|e| e.uses.len() == 2).count(), 1, "the strips share one edge");
     }
 
-    /// Tangent off an edge where the surface is flat but bends past it (#31971): the S-shaped
-    /// cubic z = 5 (2s³ + 1.5s), s = x/20, from (-10, -5) to (10, 5), its curvature 0 at x = 0,
-    /// extruded 0…10 along y, then cut at x = 0 (kept x > 0) and by the plane y + 0.2x = 10, so the
-    /// edge on x = 0 (y 0…10) is trimmed within the surface. The surface does not bend across that
-    /// edge there, but the line square to it (along x) is not straight past it: the surface
-    /// continued naturally would curl down as s³ does. Tangent runs off flat: the strip off the
-    /// edge, 5 along the surface's tangent there, (-1, 0, -0.375)/√1.140625, a flat 5 × 10, sewn on.
-    #[test]
-    fn tangent_runs_off_flat_where_the_surface_bends_only_past_the_edge() {
+    /// The S-shaped cubic sheet of [`tangent_runs_off_flat_where_the_surface_bends_only_past_the_edge`],
+    /// cut at x = 0 and by the plane y + 0.2x = 10: its edge on x = 0 is trimmed within the surface.
+    fn s_cubic_cut() -> Body {
         let v = Vec2::new;
         let s_curve = vec![Seg2::Cubic { p0: v(-10.0, 5.0), p1: v(-10.0 / 3.0, 0.0), p2: v(10.0 / 3.0, 0.0), p3: v(10.0, -5.0) }];
         let sheet = crate::extrude_sheet(&Plane::XZ, &[s_curve], 0.0, 10.0).unwrap();
@@ -3770,7 +3774,19 @@ mod tests {
         let half = SplitTool::Plane(Plane::from_normal(Vec3::ZERO, Vec3::X).unwrap());
         let cut = crate::trim(&sheet, &half, on(5.0, 5.0)).unwrap();
         let slant = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 10.0, 0.0), Vec3::new(0.2, 1.0, 0.0)).unwrap());
-        let cut = crate::trim(&cut, &slant, on(5.0, 2.0)).unwrap();
+        crate::trim(&cut, &slant, on(5.0, 2.0)).unwrap()
+    }
+
+    /// Tangent off an edge where the surface is flat but bends past it (#31971): the S-shaped
+    /// cubic z = 5 (2s³ + 1.5s), s = x/20, from (-10, -5) to (10, 5), its curvature 0 at x = 0,
+    /// extruded 0…10 along y, then cut at x = 0 (kept x > 0) and by the plane y + 0.2x = 10, so the
+    /// edge on x = 0 (y 0…10) is trimmed within the surface. The surface does not bend across that
+    /// edge there, but the line square to it (along x) is not straight past it: the surface
+    /// continued naturally would curl down as s³ does. Tangent runs off flat: the strip off the
+    /// edge, 5 along the surface's tangent there, (-1, 0, -0.375)/√1.140625, a flat 5 × 10, sewn on.
+    #[test]
+    fn tangent_runs_off_flat_where_the_surface_bends_only_past_the_edge() {
+        let cut = s_cubic_cut();
         assert_eq!(cut.face_count(), 1);
         let (out, note) =
             extend_surface_noted(&cut, &[Vec3::new(0.0, 5.0, 0.0)], &with(ExtendMode::Tangent, ExtendLimit::Distance(5.0), true)).unwrap();
@@ -4102,7 +4118,9 @@ mod tests {
         assert!(e.to_string().contains("never meets"), "{e}");
         let through = wall(&[[5.0, -1.0], [5.0, 11.0]]);
         assert!(to(&through, ExtendMode::Natural).is_err());
-        assert!(to(&stair, ExtendMode::Tangent).is_err());
+        // A plane continued tangent is itself: 5 · 15 + 5 · 18 again (#34037).
+        let out = to(&stair, ExtendMode::Tangent).unwrap();
+        assert!(rel(area(&out), 165.0) < 1e-9, "{}", area(&out));
     }
 
     /// The square 0…20 × 0…20 of #31077, its edge x = 20.
@@ -4320,17 +4338,7 @@ mod tests {
     /// grows it, one face, 5π · 25 under a lid at z = 25.
     #[test]
     fn a_trimmed_edge_runs_off_tangent_up_to_a_whole_body() {
-        let v = Vec2::new;
-        let s_curve = vec![Seg2::Cubic { p0: v(-10.0, 5.0), p1: v(-10.0 / 3.0, 0.0), p2: v(10.0 / 3.0, 0.0), p3: v(10.0, -5.0) }];
-        let sheet = crate::extrude_sheet(&Plane::XZ, &[s_curve], 0.0, 10.0).unwrap();
-        let on = |x: f64, y: f64| {
-            let s = x / 20.0;
-            Vec3::new(x, y, 5.0 * (2.0 * s * s * s + 1.5 * s))
-        };
-        let half = SplitTool::Plane(Plane::from_normal(Vec3::ZERO, Vec3::X).unwrap());
-        let cut = crate::trim(&sheet, &half, on(5.0, 5.0)).unwrap();
-        let slant = SplitTool::Plane(Plane::from_normal(Vec3::new(0.0, 10.0, 0.0), Vec3::new(0.2, 1.0, 0.0)).unwrap());
-        let cut = crate::trim(&cut, &slant, on(5.0, 2.0)).unwrap();
+        let cut = s_cubic_cut();
         let block = crate::box_solid(Vec3::new(-8.0, -5.0, -10.0), Vec3::new(-5.0, 15.0, 10.0)).unwrap();
         let tangent = |b| with(ExtendMode::Tangent, ExtendLimit::UpToBody(b), true);
         let (out, notes) = extend_surface_noted(&cut, &[Vec3::new(0.0, 5.0, 0.0)], &tangent(&block)).unwrap();
@@ -4378,6 +4386,17 @@ mod tests {
             let e = to(-4.0).unwrap_err().to_string();
             assert!(e.contains("run back through the face it extends"), "{faces}: {e}");
         }
+    }
+
+    /// A strip that can't be told from the face it leaves is said, never passed: two faces both on
+    /// the square 0…10 × 0…10 (its halves, sewn at x = 5) taken as the square and a strip off it.
+    #[test]
+    fn a_strip_taken_for_the_face_it_leaves_is_said_unchecked() {
+        let half = |x0: f64, x1: f64| floor(&[[x0, 0.0], [x1, 0.0], [x1, 10.0], [x0, 10.0]]);
+        let halves = sewn_up(&half(0.0, 5.0), &half(5.0, 10.0));
+        assert_eq!(halves.face_count(), 2);
+        let note = stopped_runs_back_through_nothing(&square(), &halves, &[], ExtendMode::Tangent).unwrap();
+        assert!(matches!(note, Some(ExtendNote::SelfCrossingUnchecked { .. })), "{note:?}");
     }
 
     /// Up to a body smaller than the extension where the whole extension folds (CodeRabbit on
