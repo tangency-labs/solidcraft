@@ -608,14 +608,13 @@ face's surface and intersects neighbouring offsets instead of filling convex edg
   within the edges' tolerance, on the holding face too. Where it lies on the face and no section
   through both ends is found it is taken as well, and the result is judged with it. A section in
   a segment's place is made to a quarter of the edges' tolerance, not of the gap's, ten times
-  wider: its ends are corners of the face, which the merge matches with the other faces'. Lying on the
-  face alone is not enough to skip the section: a segment always lies on a plane, and where a
-  block's plane meets
-  a loft's curved wall at an opened four-face corner it stood 0.003 off the section the wall
-  closes its own gap with, two edges for one
+  wider: its ends are corners of the face, which the merge matches with the other faces'. Lying
+  on the face alone is not enough to skip the section: a segment always lies on a plane, and
+  where a block's plane meets a loft's curved wall at an opened four-face corner it stood 0.003
+  off the section the wall closes its own gap with, two edges for one
   (`a_block_lofted_to_a_cylinder_its_walls_touch_shells_closed_and_open`). The segments no other
-  face borders (a curved one only
-  where the border's curve is proved within tolerance of it) bound a polygon (`cap_vertex_gaps`),
+  face borders (a curved one only where the border's curve is proved within tolerance of it)
+  bound a polygon (`cap_vertex_gaps`),
   filled by its own plane face, or taken into the plane face along whose straight edge it closes
   when that face's plane holds it and the closing stretch runs from an end vertex of that edge to
   a point inside it (with both ends inside the edge, the polygon gets its own face). At a corner of a
