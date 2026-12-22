@@ -6,7 +6,9 @@
 
 use solidcraft_kernel_api::body_values::Penetration;
 use solidcraft_kernel_api::history::History;
-use solidcraft_kernel_api::op_values::{Boundary, Frame, LoftEndFrame, LoftPoint, LoftShape, LoftShown, RadiusSpline, SpaceLoftPoint, SpaceLoftSection, Taper};
+use solidcraft_kernel_api::op_values::{
+    Boundary, Frame, LoftEndFrame, LoftPoint, LoftShape, LoftShown, RadiusSpline, SpaceLoftPoint, SpaceLoftSection, Taper,
+};
 use solidcraft_kernel_api::record::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_kernel_api::{BoolOp, ChamferSide, Continuity, DomeShape, DraftCorner, FilletTurn, Mesh, RailFit, TrimKeep};
 
@@ -1952,7 +1954,12 @@ pub fn loft_sheet_space_with_rails_joined(_sections: &[SpaceLoftSection], _joins
 ///
 /// # Errors
 /// Always, in the stub build.
-pub fn loft_sheet_space_connected(_sections: &[SpaceLoftSection], _joins: &[Vec<bool>], _connectors: &[Vec<SpaceLoftPoint>], _faced: bool) -> Result<Body> {
+pub fn loft_sheet_space_connected(
+    _sections: &[SpaceLoftSection],
+    _joins: &[Vec<bool>],
+    _connectors: &[Vec<SpaceLoftPoint>],
+    _faced: bool,
+) -> Result<Body> {
     refused("loft sheet space connected")
 }
 
