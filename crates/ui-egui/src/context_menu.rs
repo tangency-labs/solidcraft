@@ -1755,7 +1755,8 @@ fn viewport_items(app: &SolveApp) -> Vec<Item> {
             || !vis.hidden_sketches.is_empty()
             || !vis.hidden_folders.is_empty()
             || !vis.hidden_origin.is_empty()
-            || !vis.hidden_joints.is_empty();
+            || !vis.hidden_joints.is_empty()
+            || !vis.hidden_weld_symbols.is_empty();
         let show_all_key = crate::keymap::display_for(app, "browser.show_all").unwrap_or_default();
         v.push(act("ui.showAll", "Show All", "eye").key(&show_all_key).on(anything_hidden));
         // Flips what shows and what is hidden, for working on the hidden parts and back.
@@ -3305,10 +3306,7 @@ pub fn run_item(app: &mut SolveApp, item: &Item, at: Pos2) {
         // every weld picked with the one clicked (W87): all shown when any was hidden, else all hidden
         "ui.weldVisible" => {
             let ids: Vec<u64> = p.get("welds").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_u64).collect();
-            let hide = ids.iter().all(|id| !app.session.weld_hidden(*id));
-            for id in ids {
-                app.session.set_weld_hidden(id, hide);
-            }
+            crate::browser::toggle_welds(app, &ids);
         }
         // welds as bodies (W78); the ones left as they are say why. No weld named is none here, where
         // the command takes every one.
@@ -3486,11 +3484,18 @@ fn construction_visibility_item(app: &SolveApp, id: u64, name: &str) -> Item {
 /// Show/Hide (the V key): what is selected in the viewport or picked in the browser flips its
 /// visibility (bodies, faces' and edges' bodies, sketches and profiles' sketches, construction and origin planes and
 /// axes, components' bodies, canvases, joints' glyphs, named joint origins' triads). When some are shown and
-/// some hidden, all are hidden.
+/// some hidden, all are hidden. Welds, each its beads with its symbol, go by their own rule
+/// ([`crate::browser::toggle_welds`]).
 /// A clicked folder takes precedence, and toggles its own visibility without changing its items.
 pub fn toggle_visibility(app: &mut SolveApp) {
     use solidcraft_engine::doc::FeatureKind;
     if crate::browser::toggle_picked_folder(app) {
+        return;
+    }
+    // Picked welds are the only thing selected while there are any.
+    let welds = crate::browser::selected_welds(app);
+    if !welds.is_empty() {
+        crate::browser::toggle_welds(app, &welds);
         return;
     }
     let paths: Vec<Vec<u64>> =

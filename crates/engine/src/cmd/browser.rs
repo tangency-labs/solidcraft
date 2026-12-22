@@ -1574,9 +1574,10 @@ fn visibility(s: &mut Session, p: &Value) -> Result<Value> {
     if visible && let Some(f) = str_(p, "folder") {
         if f == "all" {
             // Everything includes the folders and groups themselves, every weld symbol hidden by
-            // its row's eye (#24180 W18), and nothing is isolated.
+            // its row's eye (#24180 W18), the beads hidden with it, and nothing is isolated.
             s.visibility.hidden_folders.clear();
             s.visibility.hidden_weld_symbols.clear();
+            s.set_hidden_weld_beads(Default::default());
             s.visibility.before_isolate = None;
         } else {
             let groups: Vec<String> = s

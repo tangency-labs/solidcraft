@@ -960,6 +960,31 @@ mod tests {
         assert_eq!(shown(&s), [true, true]);
         assert_eq!(s.visibility.hidden_weld_symbols, Vec::<u64>::new(), "showing both leaves the list empty");
         assert!(!saved(&s).contains("hidden_weld_symbols"), "a shown symbol saves nothing");
+        // #36094: with `beads` the whole weld goes and comes back, in one step whose undo and redo
+        // take both; a bead hidden beside a symbol already hidden is a step too
+        let whole = |s: &Session| s.doc.welds.iter().map(|w| (!s.weld_hidden(w.id), shown(s)[usize::from(w.id == b)])).collect::<Vec<_>>();
+        let ask = |s: &mut Session, visible: bool| s.execute("weld.symbol.visibility", &json!({"ids":[b],"visible":visible,"beads":true})).unwrap();
+        let depth = s.undo.len();
+        assert_eq!(ask(&mut s, false)["changed"], json!([b]));
+        assert_eq!((whole(&s), s.undo.len()), (vec![(true, true), (false, false)], depth + 1));
+        assert_eq!(ask(&mut s, false)["changed"], json!([]));
+        assert_eq!(s.undo.len(), depth + 1, "nothing changed: no undo step");
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(whole(&s), [(true, true); 2], "undo shows both");
+        s.execute("edit.redo", &json!({})).unwrap();
+        assert_eq!(whole(&s), [(true, true), (false, false)], "redo hides both");
+        s.execute("browser.visibility", &json!({"tree_folders":[format!("c0/annotations/welds/{b}")],"visible":false})).unwrap();
+        ask(&mut s, true);
+        assert_eq!((whole(&s), s.visibility.hidden_folders.len()), (vec![(true, true); 2], 0), "shown whichever way it was hidden");
+        s.execute("weld.symbol.visibility", &json!({"ids":[b],"visible":false})).unwrap();
+        let depth = s.undo.len();
+        ask(&mut s, false);
+        assert_eq!((whole(&s)[1], s.undo.len()), ((false, false), depth + 1));
+        s.execute("edit.undo", &json!({})).unwrap();
+        assert_eq!(whole(&s)[1], (true, false), "undo brings back the bead alone, as it was");
+        s.execute("edit.redo", &json!({})).unwrap();
+        s.execute("browser.visibility", &json!({"folder":"all","visible":true})).unwrap();
+        assert_eq!(whole(&s), [(true, true); 2], "Show All shows the beads with the symbols");
         // Show all (the browser's) shows a weld symbol hidden by its row's eye too (CodeRabbit on
         // #29397), counted among what it changed
         s.execute("weld.symbol.visibility", &json!({"ids":[b],"visible":false})).unwrap();
@@ -1707,8 +1732,12 @@ pub struct WeldSymbolVisibilityParams {
     pub ids: Vec<u64>,
     /// True shows their symbols, false hides them.
     pub visible: bool,
+    /// The whole weld: its beads are shown or hidden with its symbol. Whether beads show is not
+    /// saved with the design. Default: false, the symbol alone.
+    #[serde(default)]
+    pub beads: Option<bool>,
 }
-/// The welds whose symbol changed; one already as asked is left out.
+/// The welds whose symbol (or beads, with `beads`) changed; one already as asked is left out.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct WeldSymbolVisibility {
     pub changed: Vec<u64>,

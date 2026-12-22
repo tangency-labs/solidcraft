@@ -558,6 +558,7 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
         numbers: snap.numbers.clone(),
         steps: snap.steps,
         section: snap.section.as_ref().map(|_| s.section_state()),
+        hidden_weld_beads: snap.hidden_weld_beads.as_ref().map(|_| s.hidden_weld_beads()),
         evaluated: if snap.part.is_none() && s.keep_step_evaluations() && solidcraft_doc::step_evaluation_bytes() > 0 {
             s.model.kept_evaluation()
         } else {
@@ -616,6 +617,9 @@ fn go_to(s: &mut Session, mut snap: Snapshot, cmd: &str) -> Result<Snapshot> {
     let display_only = same && !moved && s.visibility != snap.visibility;
     if let Some(section) = snap.section.take() {
         s.set_section_state(section);
+    }
+    if let Some(hidden) = snap.hidden_weld_beads.take() {
+        s.set_hidden_weld_beads(hidden);
     }
     s.doc = snap.doc;
     if is_model_step {

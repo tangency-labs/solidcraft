@@ -4094,11 +4094,14 @@ pub(crate) fn merge_undo(
     let grouped: usize = undo[first..].iter().map(|s| s.steps).sum();
     // The merged step brings back the section as it was before the first step that changed it.
     let section = undo.get(first..).and_then(|merged| merged.iter().find_map(|s| s.section.clone()));
+    // And the welds' beads as they were hidden before the first step that hid or showed any.
+    let weld_beads = undo.get(first..).and_then(|merged| merged.iter().find_map(|s| s.hidden_weld_beads.clone()));
     undo.truncate(first + 1);
     if let Some(s) = undo.get_mut(first) {
         s.label = label.to_string();
         s.steps = grouped.max(1);
         s.section = s.section.take().or(section);
+        s.hidden_weld_beads = s.hidden_weld_beads.take().or(weld_beads);
     }
     steps
 }

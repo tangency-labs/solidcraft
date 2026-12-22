@@ -68,7 +68,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .params("id?: weld graphic identity (left out: the design's default look, which every symbol takes where its own leaves a part unset); look?: {colour?: [r,g,b] 0..255, line_width?: screen points 0.1..10, font?: proportional|monospace|{named: an installed font's family name}, font_size?: screen points 4..72, scales the whole symbol}, replacing the look there; left out or {}: back to the default → id?, look?"),
     CommandSpec::new("weld.symbol.visibility", "Show or Hide Weld Symbols", crate::checked!("weld.symbol.visibility", symbol_visibility))
         .icon("eye").contract(&SYMBOL_VISIBILITY).output(output_schema_for::<WeldSymbolVisibility>)
-        .params("ids: [weld graphic identity], 1..10000, each once; visible: bool → changed: [ids whose symbol changed], visible; each weld's symbol in the 3D view on its own, beside the Weld Symbols kind's eye that shows or hides them all; one undo step, none when nothing changes"),
+        .params("ids: [weld graphic identity], 1..10000, each once; visible: bool; beads?: bool, true: the whole weld, its beads with its symbol → changed: [ids that changed], visible; each weld's symbol in the 3D view on its own, beside the Weld Symbols kind's eye that shows or hides them all; one undo step, none when nothing changes"),
 ];
 /// What a symbol drawing saves with a weld.
 type Symbol = solidcraft_feature_weld::symbol_drawing::Weld;
@@ -950,6 +950,28 @@ fn symbol_visibility(s: &mut Session, p: &Value) -> Result<Value> {
                 changed.push(*id);
             }
         }
+    }
+    // The whole weld: its beads too, and a symbol hidden by its tree key (W87) shown again. The
+    // beads' own state is the view's, not the design's; the undo step carries it.
+    if params.beads.unwrap_or(false) {
+        if params.visible {
+            let keys: std::collections::HashMap<String, u64> = ids.iter().map(|id| (format!("c0/annotations/welds/{id}"), *id)).collect();
+            s.visibility.hidden_folders.retain(|k| match keys.get(k) {
+                Some(id) => {
+                    changed.push(*id);
+                    false
+                }
+                None => true,
+            });
+        }
+        for id in &ids {
+            if s.weld_hidden(*id) == params.visible {
+                s.set_weld_hidden(*id, !params.visible);
+                changed.push(*id);
+            }
+        }
+        let mut told = std::collections::HashSet::new();
+        changed.retain(|id| told.insert(*id));
     }
     serde_json::to_value(WeldSymbolVisibility { changed, visible: params.visible, param_warnings: Vec::new() }).map_err(|e| bad(CMD, e.to_string()))
 }

@@ -3977,8 +3977,8 @@ pub fn view_items(app: &SolveApp, name: &str) -> Vec<Item> {
 /// to delete it; then a row per plane of the section that is no saved section (a temporary one,
 /// or made from a face's Section View), with its eye, double-click and menu (#822).
 /// The Welds folder: every weld of the design ("W1 Fillet"), its eye showing or hiding its beads
-/// (display only, not saved), a double click opening it in the Weld panel, a right click its
-/// menu. A weld whose bead cannot be built shows why. The user's groups hold welds as any
+/// (display only, not saved) with its symbol, a double click opening it in the Weld panel, a right
+/// click its menu. A weld whose bead cannot be built shows why. The user's groups hold welds as any
 /// folder's groups hold items, or the folder lists them by type and size ([`weld_tree`], W41).
 fn weld_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut Actions) {
     keep_weld_alone(app);
@@ -4050,7 +4050,7 @@ fn weld_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut A
             hover_weld(app, id);
         }
         if r.eye {
-            app.session.set_weld_hidden(id, shown);
+            show_welds(app, &[id], !shown);
         }
         if r.clicked {
             pick_weld_row(app, id, r.how.as_ref(), weld_row_key);
@@ -4266,6 +4266,25 @@ fn weld_level(
     }
 }
 
+/// Show/Hide of welds `ids` (V, and their menu's row): all shown when the bead of any was hidden,
+/// else all hidden.
+pub(crate) fn toggle_welds(app: &mut SolveApp, ids: &[u64]) {
+    let show = ids.iter().any(|id| app.session.weld_hidden(*id));
+    show_welds(app, ids, show);
+}
+
+/// Show or hide welds `ids` whole, each one's beads and its symbol, in one undo step: V, a weld's
+/// eye and its menu.
+fn show_welds(app: &mut SolveApp, ids: &[u64], show: bool) {
+    let ids: Vec<u64> = app.session.doc.welds.iter().map(|w| w.id).filter(|id| ids.contains(id)).collect();
+    if ids.is_empty() {
+        return;
+    }
+    if let Err(why) = app.run("weld.symbol.visibility", json!({ "ids": ids, "visible": show, "beads": true })) {
+        app.set_status(why, true);
+    }
+}
+
 /// Whether weld `id` shows in a weld folder: its beads (`welds`) or its symbol (`weld_symbols`).
 fn weld_shown(app: &SolveApp, folder: &str, id: u64) -> bool {
     if folder == "welds" { !app.session.weld_hidden(id) } else { !app.session.folder_hidden(&crate::model_weld_symbols::hide_key(id)) }
@@ -4274,9 +4293,7 @@ fn weld_shown(app: &SolveApp, folder: &str, id: u64) -> bool {
 /// Show or hide welds `ids` in a weld folder, as their own eyes do.
 fn set_welds_shown(app: &mut SolveApp, folder: &str, ids: &[u64], show: bool) {
     if folder == "welds" {
-        for id in ids {
-            app.session.set_weld_hidden(*id, !show);
-        }
+        show_welds(app, ids, show);
     } else if !ids.is_empty() {
         let keys: Vec<String> = ids.iter().map(|id| crate::model_weld_symbols::hide_key(*id)).collect();
         let _ = app.run("browser.visibility", json!({ "tree_folders": keys, "visible": show }));

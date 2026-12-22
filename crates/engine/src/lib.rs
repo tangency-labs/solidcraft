@@ -1002,6 +1002,10 @@ pub struct Snapshot {
     pub numbers: Vec<(u64, solidcraft_doc::bom::View)>,
     /// The Section Analysis before a step that changed it (none: the step left it alone).
     pub section: Option<SectionState>,
+    /// The welds whose beads were hidden before a step that hid or showed some
+    /// ([`Session::hidden_weld_beads`]; none: the step left them alone). View state, as the
+    /// section: a weld's symbol is in `visibility`, so the two come back together.
+    pub hidden_weld_beads: Option<std::collections::BTreeSet<u64>>,
     /// The model's evaluation at this step, for the newest steps only
     /// ([`Session::trim_step_evaluations`]): taking the step offers it to the evaluation, so
     /// undoing an edit in the middle of a long timeline takes the results the features had
@@ -1032,6 +1036,7 @@ impl Snapshot {
             part: None,
             numbers: Vec::new(),
             section: None,
+            hidden_weld_beads: None,
             evaluated: None,
         }
     }
@@ -1056,6 +1061,7 @@ impl Snapshot {
             part: None,
             numbers: Vec::new(),
             section: None,
+            hidden_weld_beads: None,
             evaluated: None,
         }
     }
@@ -1081,6 +1087,7 @@ impl Snapshot {
             part: self.part,
             numbers: self.numbers.clone(),
             section: self.section.clone(),
+            hidden_weld_beads: self.hidden_weld_beads.clone(),
             evaluated: None,
         }
     }
@@ -5909,6 +5916,7 @@ impl Session {
         let design_before = self.design_revision.clone();
         let identity_before = self.document_id.clone();
         let section_before = self.section_state();
+        let weld_beads_before = self.hidden_weld_beads();
         // Where new geometry goes: not in the design, but a replay needs it (component.activate).
         let active_before = (self.active_component, self.active_occurrence_path.clone());
         let replacements = self.replacements;
@@ -6126,6 +6134,11 @@ impl Session {
         if sectioned {
             before.section = Some(section_before);
         }
+        // So is whether a weld's beads show, beside its symbol's in `visibility`.
+        let beads_shown = self.replacements == replacements && self.hidden_weld_beads() != weld_beads_before;
+        if beads_shown {
+            before.hidden_weld_beads = Some(weld_beads_before);
+        }
         let result = match r {
             Ok((v, live_edit)) => {
                 let mut v = if changed { self.with_created(spec.id, params, &before, v) } else { v };
@@ -6227,7 +6240,7 @@ impl Session {
                     if spec.id != "edit.restore_checkpoint" {
                         self.note_redo_changes(&previous_doc, hidden);
                     }
-                } else if sectioned && spec.undoable {
+                } else if (sectioned || beads_shown) && spec.undoable {
                     let part = before.part;
                     self.undo.push(before);
                     self.trim_undo_history();

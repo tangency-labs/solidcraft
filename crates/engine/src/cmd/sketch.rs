@@ -2165,11 +2165,14 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
     let mut after = (*s.doc).clone();
     after.marker = marker.filter(|m| *m < after.features.len());
     let section = s.undo.get(start..).unwrap_or_default().iter().find_map(|snap| snap.section.clone()).filter(|was| *was != s.section_state());
+    let hidden_weld_beads =
+        s.undo.get(start..).unwrap_or_default().iter().find_map(|snap| snap.hidden_weld_beads.clone()).filter(|was| *was != s.hidden_weld_beads());
     let changed = before != after
         || entry.pending_moves != s.pending_moves
         || entry.pending_move_records != s.pending_move_records
         || entry.visibility != s.visibility
-        || section.is_some();
+        || section.is_some()
+        || hidden_weld_beads.is_some();
     let folded_steps = s.undo.get(start..).unwrap_or_default().iter().map(|snap| snap.steps).sum::<usize>().max(1);
     s.undo.truncate(start);
     if changed {
@@ -2191,6 +2194,7 @@ fn finish_edit_history(s: &mut Session, entry: &SketchEntry, marker: Option<usiz
             part: None,
             numbers: Vec::new(),
             section,
+            hidden_weld_beads,
             evaluated: None,
         });
         s.trim_undo_history();

@@ -1380,6 +1380,18 @@ impl Session {
         }
     }
 
+    /// The welds whose own beads are hidden, as an undo step keeps them.
+    pub fn hidden_weld_beads(&self) -> BTreeSet<u64> {
+        self.weld_beads.lock().map(|held| held.hidden.clone()).unwrap_or_default()
+    }
+
+    /// Hide the beads of exactly the welds `hidden`: what [`Session::hidden_weld_beads`] gave.
+    pub fn set_hidden_weld_beads(&self, hidden: BTreeSet<u64>) {
+        if let Ok(mut held) = self.weld_beads.lock() {
+            held.hidden = hidden;
+        }
+    }
+
     /// Whether the Welds folder's eye is closed.
     pub fn welds_folder_hidden(&self) -> bool {
         self.weld_beads.lock().is_ok_and(|held| held.folder_hidden)

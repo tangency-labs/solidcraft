@@ -1893,6 +1893,69 @@ fn a_weld_rows_eye_hides_only_its_own_symbol() {
     assert!(crate::model_weld_symbols::drawn_rect(second).is_some(), "the row's eye shows it again");
 }
 
+/// #36094: V on picked welds hides each one's bead and its symbol in one undo step, and shows both
+/// again; Undo and Redo take the two together, so the next V starts from a whole weld. The row's eye
+/// in the Welds folder does the same. A symbol's own eye still hides the symbol alone, and V then
+/// hides the rest of the weld.
+#[test]
+fn v_on_a_weld_hides_its_bead_and_its_symbol_together() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.app.ui.show_browser = true;
+    let [first, second, third] = plated_base(&mut h, 3, 40.0, false)[..] else { panic!("three welds") };
+    h.frames(3);
+    // what the view draws of a weld: (its bead, its symbol)
+    let drawn = |h: &Harness, id: u64| {
+        let world = h.app.session.with_weld_beads(h.app.session.world_state().unwrap());
+        let bead = world.bodies.iter().any(|b| h.app.session.weld_of_body(&b.name) == Some(id));
+        (bead, crate::model_weld_symbols::drawn_rect(id).is_some())
+    };
+    let all = |h: &Harness| [first, second, third].map(|id| drawn(h, id));
+    let (both, none) = ((true, true), (false, false));
+    assert_eq!(all(&h), [both; 3]);
+    let key = |h: &mut Harness, key: &str| {
+        h.step(&json!({"key": key})).unwrap();
+        h.frames(2);
+    };
+    crate::browser::pick_weld(&mut h.app, first, false);
+    crate::browser::pick_weld(&mut h.app, third, true);
+    let steps = h.app.session.undo.len();
+    key(&mut h, "V");
+    assert_eq!(all(&h), [none, both, none], "the picked welds only");
+    assert_eq!(h.app.session.undo.len(), steps + 1);
+    key(&mut h, "V");
+    assert_eq!(all(&h), [both; 3]);
+    key(&mut h, "V");
+    for (command, want) in [("edit.undo", [both; 3]), ("edit.redo", [none, both, none]), ("edit.undo", [both; 3])] {
+        h.app.run(command, json!({})).unwrap();
+        h.frames(2);
+        assert_eq!(all(&h), want, "{command}");
+    }
+    // the next V after an Undo hides the whole weld again (Undo lets the selection go)
+    crate::browser::select_weld(&mut h.app, first);
+    key(&mut h, "V");
+    assert_eq!(drawn(&h, first), none);
+    key(&mut h, "V");
+    // a symbol hidden alone: the weld still shows, so V hides the rest of it
+    h.app.run("weld.symbol.visibility", json!({"ids": [first], "visible": false})).unwrap();
+    crate::browser::select_weld(&mut h.app, first);
+    h.frames(2);
+    assert_eq!(drawn(&h, first), (true, false));
+    key(&mut h, "V");
+    assert_eq!(drawn(&h, first), none);
+    key(&mut h, "V");
+    assert_eq!(drawn(&h, first), both);
+    // the eye of the weld's own row
+    h.app.tree.expanded.insert("welds".into());
+    h.settle();
+    let eye = format!("eye:W1 {}", crate::i18n::tr_dyn("ui.weld.type.fillet"));
+    for want in [none, both] {
+        click(&mut h, &eye);
+        h.frames(2);
+        assert_eq!(drawn(&h, first), want, "{eye}");
+    }
+}
+
 /// `n` plates standing on a base `pitch` mm apart, a fillet weld on each (`holes`: the base is also
 /// drilled in the gaps): the weld ids, in the plates' order.
 fn plated_base(h: &mut Harness, n: usize, pitch: f64, holes: bool) -> Vec<u64> {
