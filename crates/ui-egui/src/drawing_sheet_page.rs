@@ -899,7 +899,9 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     {
         // Twice the hover band: a corner is easier to reach than an edge.
         let band = 2.0 * HOVER_BAND / at.scale;
-        crate::drawing_workspace::parts_list::on_sheet(app, &placement_painter, at, record, point, band, response.clicked());
+        // Its corners are those of the sheet as drawn, zone strip included (#26830).
+        let resolved = drawing.resolved_sheet(record).map(std::borrow::Cow::into_owned).unwrap_or_else(|_| record.as_ref().clone());
+        crate::drawing_workspace::parts_list::on_sheet(app, &placement_painter, at, &resolved, point, band, response.clicked());
     }
     // A GD&T tool picks what it controls, then places it; an open editor draws its changes.
     let gdt_open = owns_tools && crate::drawing_workspace::gdt_open(app);
@@ -1122,6 +1124,12 @@ pub fn show(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
         "hover": hit.map(|h| json!({"object": encode(h.object), "kind": kind_name(h.kind), "on_edge": h.on_edge, "lit": lit.contains(&h.object)})),
         "error": app.drawing_workspace.page.marks.as_ref().and_then(|m| m.error.clone()),
     }));
+    // The operations under way, with their X, in the focused view only: a card beside it leaves
+    // them to that view. The sheet draws no frame-rate readout for the panel to stack on.
+    if !app.viewport.card {
+        app.frame_rate.top = None;
+        crate::operations::show(app, ui, canvas);
+    }
     // The shared toasts, as the model and render pages show them: what a command or an export or
     // print just said, which the sheet would otherwise leave unseen.
     crate::viewport::transient_messages(app, ui, canvas, None);
@@ -2402,7 +2410,7 @@ fn tessellated(shapes: Vec<egui::Shape>, clip: Rect, ppp: f32, options: egui::ep
         .into_iter()
         .filter_map(|primitive| match primitive.primitive {
             egui::epaint::Primitive::Mesh(mesh) => Some(egui::Shape::mesh(mesh)),
-            egui::epaint::Primitive::Callback(_) => None,
+            egui::epaint::Primitive::Callback(_) | egui::epaint::Primitive::Clear(_) => None,
         })
         .collect()
 }

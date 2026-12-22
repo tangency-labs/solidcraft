@@ -14643,6 +14643,133 @@ fn flange_set_backs_follow_parameters_and_bad_ones_are_refused() {
     }
 }
 
+/// A 100 x 60 plate drawn with `hole` (a closed polyline, or a circle by center and radius) near its
+/// edge along y 0, and a 26 mm flange set inside on that edge (2 mm sheet, R 2, K 0.44). The bend's
+/// axis lies R + T = 4 inside both surfaces, at y 4, z −2: the plate's surface (its top) meets the
+/// bend at its tangent line, y 4, and the sharp runs along the edge, y 0.
+fn plate_with_hole_by_a_flange(s: &mut Session, hole: Value) {
+    run(s, "sheet.manage_rules", json!({"name": "T", "thickness": "2 mm", "active": true, "bend_radius": "2 mm", "k_factor": 0.44}));
+    run(s, "sketch.create", json!({"plane": "XY", "name": "Base"}));
+    run(s, "sketch.line", json!({"points": [[0, 0], [100, 0], [100, 60], [0, 60]], "closed": true}));
+    match hole.get("center") {
+        Some(_) => run(s, "sketch.circle.center", hole),
+        None => run(s, "sketch.line", hole),
+    };
+    run(s, "sketch.finish", json!({}));
+    run(s, "sheet.flange", json!({"type": "base", "sketch": "Base", "profiles": [{"point": [10, 30]}]}));
+    run(s, "sheet.flange", json!({"type": "edge", "height": 26, "angle": 90, "position": "inside", "edges": [[30, 0, 0]]}));
+}
+
+/// The point `rho` from the bend's axis (y 4, z −2) on the ray `deg` degrees round from the plate
+/// toward the flange, `x` along the bend.
+fn on_the_bend(x: f64, deg: f64, rho: f64) -> solidcraft_kernel::api::Vec3 {
+    let phi = deg.to_radians();
+    solidcraft_kernel::api::Vec3::new(x, 4.0 - rho * phi.det_sin(), -2.0 + rho * phi.det_cos())
+}
+
+/// A slot drawn through the plate where the flange's bend runs (x 50 to 56, from y 10 down to y 1,
+/// past the bend's tangent line at y 4) runs on into the bend, square through the sheet: the
+/// plate's surface holds it up to 3 past the tangent line, which the ray atan(3/4) = 36.87° round
+/// the bend meets, so the bend is cut through on every ray short of that, at every depth, and
+/// whole past it. Before, the bend kept its material there and the slot stopped at the tangent
+/// line.
+#[test]
+fn a_slot_drawn_where_a_flanges_bend_runs_is_cut_on_through_the_bend() {
+    use solidcraft_kernel::PointClass::{Inside, Outside};
+    let mut s = Session::default();
+    plate_with_hole_by_a_flange(&mut s, json!({"points": [[50, 1], [56, 1], [56, 10], [50, 10]], "closed": true}));
+    let body = &s.model.state().bodies[0].body;
+    let at = |p: solidcraft_kernel::api::Vec3| body.classify_point(p).unwrap();
+    // Through the plate, and beside it.
+    assert_eq!((at(solidcraft_kernel::api::Vec3::new(53.0, 6.0, 1.0)), at(solidcraft_kernel::api::Vec3::new(48.0, 6.0, 1.0))), (Outside, Inside));
+    for rho in [2.1, 3.0, 3.9] {
+        assert_eq!(
+            (at(on_the_bend(53.0, 20.0, rho)), at(on_the_bend(53.0, 36.0, rho)), at(on_the_bend(53.0, 38.0, rho)), at(on_the_bend(48.0, 20.0, rho))),
+            (Outside, Outside, Inside, Inside),
+            "{rho} from the bend's axis"
+        );
+    }
+}
+
+/// A round hole drawn through the plate where the flange's bend runs (Ø4 at (60, 3)) runs on into
+/// the bend square through the sheet, as the plate's surface holds it: the ray atan(1/2) = 26.57°
+/// round the bend meets the plate's surface 2 past the tangent line (y 2), where the circle is
+/// 2√3/2 = 1.732 either side of x 60. So on that ray, at every depth, the bend is cut through
+/// within 1.70 of x 60 and whole 1.76 from it.
+#[test]
+fn a_round_hole_drawn_where_a_flanges_bend_runs_is_cut_on_through_the_bend() {
+    use solidcraft_kernel::PointClass::{Inside, Outside};
+    let mut s = Session::default();
+    plate_with_hole_by_a_flange(&mut s, json!({"center": [60, 3], "radius": 2}));
+    let body = &s.model.state().bodies[0].body;
+    let at = |p: solidcraft_kernel::api::Vec3| body.classify_point(p).unwrap();
+    assert_eq!(at(solidcraft_kernel::api::Vec3::new(60.0, 4.5, 1.0)), Outside);
+    let deg = 0.5f64.det_atan().to_degrees();
+    for rho in [2.1, 3.0, 3.9] {
+        assert_eq!(
+            (at(on_the_bend(58.3, deg, rho)), at(on_the_bend(61.7, deg, rho)), at(on_the_bend(58.24, deg, rho)), at(on_the_bend(61.76, deg, rho))),
+            (Outside, Outside, Inside, Inside),
+            "{rho} from the bend's axis"
+        );
+        // Its deepest point is 3 past the tangent line, on the ray 36.87° round.
+        assert_eq!((at(on_the_bend(60.0, 36.0, rho)), at(on_the_bend(60.0, 38.0, rho))), (Outside, Inside), "{rho} from the bend's axis");
+    }
+}
+
+/// `sheet-slot-under-bend-0.66.0.sc` is the slot above, saved with its model by the 0.66.0
+/// release, before a hole drawn where a bend runs was cut on through it: 16470.478 mm³, the bend
+/// whole under the slot. Cut on, the bend loses the 6 mm wide wedge between radii 2 and 4 short of
+/// the ray atan(3/4), 6 · atan(3/4)/2 · (4² − 2²) = 23.166 mm³. A window shows the saved model at
+/// once and rebuilds it beside the window, keeping each feature's saved result while its kernel
+/// result numbers are this build's and its fingerprint matches. 0.66.0's numbers are older, so its
+/// sheet is rebuilt; the same file with its results numbered as this build numbers them (a build
+/// after 0.66.0 and before the slot was cut on) is rebuilt only by the sheet kinds'
+/// `"sheet-cut-under-bend-20684"` salt. Either way the body came out differently, so the saved one
+/// is kept and said; Undo shows the cut bend.
+#[test]
+fn a_slot_under_a_bend_saved_by_0_66_0_says_it_came_out_differently() {
+    use std::io::{Read as _, Write as _};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("slot-under-bend.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/sheet-slot-under-bend-0.66.0.sc")).unwrap();
+    // The same file with each feature's result tag at this build's numbers.
+    let retagged = dir.path().join("retagged.sc");
+    let mut archive = zip::ZipArchive::new(std::fs::File::open(&path).unwrap()).unwrap();
+    let mut out = zip::ZipWriter::new(std::fs::File::create(&retagged).unwrap());
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).unwrap();
+        let name = entry.name().unwrap().to_string();
+        let mut data = Vec::new();
+        entry.read_to_end(&mut data).unwrap();
+        if name == "cache/model.json" {
+            let mut cache: Value = serde_json::from_slice(&data).unwrap();
+            for feature in cache["model"]["features"].as_array_mut().unwrap() {
+                for (family, number) in feature["results"].as_object_mut().unwrap() {
+                    let family = solidcraft_kernel::result_versions::Family::named(family).unwrap();
+                    *number = json!(solidcraft_kernel::result_versions::version(family));
+                }
+            }
+            data = serde_json::to_vec(&cache).unwrap();
+        }
+        out.start_file(name, zip::write::SimpleFileOptions::default()).unwrap();
+        out.write_all(&data).unwrap();
+    }
+    out.finish().unwrap();
+    let volume = |s: &mut Session| run(s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap_or_default();
+    let saved = 16470.478;
+    let cut = 6.0 * 0.75f64.det_atan() / 2.0 * (4.0 * 4.0 - 2.0 * 2.0);
+    for file in [path, retagged] {
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": file.to_string_lossy()}));
+        assert_eq!(s.model.recomputed, 0, "{file:?} shown as saved at once");
+        let said = s.settle_recheck(true).join(" ");
+        assert!(said.contains("came out differently") && said.contains("Undo shows the rebuilt one"), "{file:?}: {said:?}");
+        assert!((volume(&mut s) - saved).abs() < 0.01, "{file:?} kept as saved: {}", volume(&mut s));
+        run(&mut s, "edit.undo", json!({}));
+        assert!((volume(&mut s) - (saved - cut)).abs() < 0.01, "{file:?} rebuilt, the bend cut under the slot: {}", volume(&mut s));
+    }
+}
+
 /// `sheet.flat_pattern` reports the blank's own length × width (`blank_size_mm`), the
 /// counter-clockwise turn (`blank_angle_deg`, kept to 0.01°) that brings its length horizontal,
 /// and how its axes were chosen (`blank_axes`: `"bends"` or `"min_area"`), while keeping

@@ -6570,7 +6570,13 @@ impl FaceShrinkAccess<FilletObject> for SessionObjects<'_> {
             .intermediate
             .as_mut()
             .ok_or_else(|| invalid("intermediate body is not allocated"))?;
-        crate::topology::brep::p3::seed_records(&mut self.notification_records, body, &key_of);
+        crate::topology::brep::p3::seed_records_since(
+            &mut self.notification_records,
+            body,
+            &key_of,
+        );
+        k.work_counters
+            .add_fillet_record_visits(self.notification_records.take_visits());
         crate::topology::brep::p3::with_lent_context(k, |k, context| {
             let mut env = crate::topology::edge::NotifyEnv {
                 records: &mut self.notification_records,
@@ -7537,7 +7543,13 @@ impl SessionObjects<'_> {
             .notify_serial()
             .ok_or_else(|| invalid("intermediate body has no kernel identity"))?;
         let key_of = |entity| crate::topology::brep::p3::topology_ref(serial, entity);
-        crate::topology::brep::p3::seed_records(&mut self.notification_records, body, &key_of);
+        crate::topology::brep::p3::seed_records_since(
+            &mut self.notification_records,
+            body,
+            &key_of,
+        );
+        k.work_counters
+            .add_fillet_record_visits(self.notification_records.take_visits());
         // Set only the default for newly constructed entities. Existing faces
         // and their edges and vertices retain the zones they were built with.
         let shared = body.tolerance();
