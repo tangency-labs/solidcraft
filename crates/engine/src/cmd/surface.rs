@@ -6475,6 +6475,52 @@ mod tests {
         assert!((area(&s, "A") - 400.0).abs() < 1e-6 && (area(&s, "B") - holed).abs() < holed * 1e-3);
     }
 
+    /// One Untrim of faces on two bodies placed apart: sheet A in the root, 20 × 20 at (0, 0, 0),
+    /// and sheet B in a part, modelled there at z = 30 and shown moved by (37, -12, 5) and turned
+    /// a quarter turn, so that its own (x, y, 30) is at (37 - y, -12 + x, 35): x 17..37,
+    /// y -12..8. Both are picked where they are shown, with the root active and with the part
+    /// active. In place, each is the whole square again, 20 · 20 = 400, where it was. Copied out,
+    /// each copy is whole and lies where its sheet is shown, and the sheets keep their holes. The
+    /// same after a reopen and after Edit Feature with the picks as they were given.
+    #[test]
+    fn untrim_faces_of_two_bodies_with_one_in_a_moved_part() {
+        for (active, in_place) in [("root", true), ("root", false), ("Part", true), ("Part", false)] {
+            let what = format!("{active} active, in place {in_place}");
+            let (mut s, frame) = quarter_turned_part(|s| untrim_sheet(s, "B", 30.0, true), "root");
+            untrim_sheet(&mut s, "A", 0.0, true);
+            run(&mut s, "component.activate", json!({"component": active}));
+            let faces = json!([{"body": "A", "point": [2, 2, 0]}, {"body": "B", "point": shown_at(&frame, [2.0, 2.0, 30.0])}]);
+            let mut params = json!({"faces": faces, "in_place": in_place});
+            if !in_place {
+                params["body_names"] = json!(["A copy", "B copy"]);
+            }
+            let made = run(&mut s, "surface.untrim", params.clone());
+            assert!(made["warning"].is_null(), "{what}: {made}");
+            let check = |s: &Session, when: &str| {
+                let st = s.world_state().unwrap();
+                assert_eq!(st.bodies.len(), if in_place { 2 } else { 4 }, "{what}, {when}");
+                let whole = if in_place { ["A", "B"] } else { ["A copy", "B copy"] };
+                for (name, low, high) in [(whole[0], [0.0, 0.0, 0.0], [20.0, 20.0, 0.0]), (whole[1], [17.0, -12.0, 35.0], [37.0, 8.0, 35.0])] {
+                    let m = solidcraft_kernel::measure(&st.body(name).unwrap_or_else(|| panic!("{what}, {when}: no {name}")).body).unwrap();
+                    assert!((m.area - 400.0).abs() < 1e-6, "{what}, {when}: {name} {}", m.area);
+                    let (a, b) = (m.bbox.min, m.bbox.max);
+                    let off = [a.x - low[0], a.y - low[1], a.z - low[2], b.x - high[0], b.y - high[1], b.z - high[2]];
+                    assert!(off.iter().all(|d| d.abs() < 1e-6), "{what}, {when}: {name} {:?}", m.bbox);
+                }
+                if !in_place {
+                    let holed = holed_square();
+                    for name in ["A", "B"] {
+                        assert!((area(s, name) - holed).abs() < holed * 1e-3, "{what}, {when}: {name} {}", area(s, name)); // (measured on meshes)
+                    }
+                }
+            };
+            check(&s, "made");
+            check(&Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap()), "reopened");
+            run(&mut s, "timeline.redefine", json!({"feature": made["feature"], "command": "surface.untrim", "params": params}));
+            check(&s, "edited");
+        }
+    }
+
     /// Faces of different kinds of body in one Untrim, in place: sheet A's (z = 0, 400 − 25π) is
     /// untrimmed where it is, to 400; the solid plate's top (40 × 20 with three holes) is copied
     /// out as a new sheet, `Top`, the whole 40 · 20 = 800 rectangle, and the plate stays. Copies
