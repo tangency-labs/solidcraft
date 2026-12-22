@@ -1465,21 +1465,24 @@ fn loft_sheet_space_through_closed_sections_follows_them_exactly() {
 /// #33026). The quad of the test above, its corners alternately 4 up, with two points more on
 /// each side, drawn as a polyline a side or as one round it, to the same quad 30 higher with
 /// none: a wall a side, four strips of 20 by 30 (2400), not one for each stretch between points.
+/// The points are a fifth and seven tenths of the way along: thirds would not tell, as stretches
+/// of one length run on at one speed and share a wall whether or not they are one drawn curve.
 #[test]
 fn loft_sheet_space_runs_a_closed_sections_points_on_as_the_curve_they_are() {
     use crate::{PointPath, PointPiece, SpaceLoftSection, loft_sheet_space_with_rails_joined};
 
     let quad = [Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 0.0, 4.0), Vec3::new(20.0, 20.0, 0.0), Vec3::new(0.0, 20.0, 4.0)];
-    // Each side's points, `cuts` stretches of it, at height z.
-    let sides = |cuts: usize, z: f64| -> Vec<Vec<Vec3>> {
-        (0..4).map(|k| (0..=cuts).map(|i| quad[k].lerp(quad[(k + 1) % 4], i as f64 / cuts as f64) + Vec3::new(0.0, 0.0, z)).collect()).collect()
+    // Each side's points, these fractions of the way along it, at height z.
+    let sides = |at: &[f64], z: f64| -> Vec<Vec<Vec3>> {
+        (0..4).map(|k| at.iter().map(|t| quad[k].lerp(quad[(k + 1) % 4], *t) + Vec3::new(0.0, 0.0, z)).collect()).collect()
     };
-    let a_side_each = |cuts, z| SpaceLoftSection::Space(PointPath { pieces: sides(cuts, z).into_iter().map(PointPiece::Polyline).collect() });
-    let mut round: Vec<Vec3> = sides(3, 0.0).iter().flat_map(|s| s[..3].to_vec()).collect();
+    let a_side_each = |at: &[f64], z| SpaceLoftSection::Space(PointPath { pieces: sides(at, z).into_iter().map(PointPiece::Polyline).collect() });
+    let uneven = [0.0, 0.2, 0.7, 1.0];
+    let mut round: Vec<Vec3> = sides(&uneven, 0.0).iter().flat_map(|s| s[..3].to_vec()).collect();
     round.push(round[0]);
     let one = SpaceLoftSection::Space(PointPath { pieces: vec![PointPiece::Polyline(round)] });
-    for (what, first) in [("a polyline a side", a_side_each(3, 0.0)), ("one polyline round", one)] {
-        let b = loft_sheet_space_with_rails_joined(&[first, a_side_each(1, 30.0)], &[Vec::new(), Vec::new()], &[], RailFit::Scale).unwrap();
+    for (what, first) in [("a polyline a side", a_side_each(&uneven, 0.0)), ("one polyline round", one)] {
+        let b = loft_sheet_space_with_rails_joined(&[first, a_side_each(&[0.0, 1.0], 30.0)], &[Vec::new(), Vec::new()], &[], RailFit::Scale).unwrap();
         assert_eq!(b.face_count(), 4, "{what}: a wall a side");
         let m = measure(&b).unwrap();
         assert!(close(m.area, 2400.0, 1e-9), "{what}: area {}", m.area);
