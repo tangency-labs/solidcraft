@@ -2941,11 +2941,11 @@ impl OffsetExecutive {
                 self.set_merge_results(true);
             }
             // (not upstream) stitched, not merged, a local operation's faces keep their ids
-            let void_sides = if self.operation() == OffsetOperation::LocalOperation
+            let moved_skin = if self.operation() == OffsetOperation::LocalOperation
                 && !self.merge_results()
                 && brep_is_manifold_solid(original)?
             {
-                super::breakthrough::void_sides_of_unmoved(self, original)?
+                super::breakthrough::skin_of_moved(self, original)?
             } else {
                 BTreeMap::new()
             };
@@ -3061,9 +3061,10 @@ impl OffsetExecutive {
                 if !material.is_empty() {
                     crate::topology::brep::p5::set_alternating_void_flags(&mut result)?;
                 }
-                // (not upstream) the outer skin did not close and was dropped, and the
-                // hollows of the body were kept as the body: refused as the same skin is without one
-                if super::breakthrough::only_hollows_left(&result, &void_sides)? {
+                // (not upstream) the outer skin did not close and was dropped, and the hollows
+                // of the body or its other pieces were kept as the body: refused as the same skin
+                // alone is
+                if super::breakthrough::moved_skin_lost(&result, &moved_skin)? {
                     let what = crate::error::offset::Unsoundness::NotManifoldSolid;
                     return Err(SolidError::offset(
                         OP_EXTENDED,
