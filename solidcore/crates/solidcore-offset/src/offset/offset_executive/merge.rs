@@ -575,7 +575,8 @@ mod tests {
     fn merge_loose_cube(unify: impl FnOnce(&Kernel, &mut Brep) -> Result<()>) -> Result<Brep> {
         use super::super::attributes;
         use crate::geom::attribute::AttributeStore;
-        use crate::topology::BrepId;
+        use crate::topology::brep::p3::rebind_geometry_owners;
+        use crate::topology::{BrepId, NamingScheme};
 
         let mut k = Kernel::default();
         let mut b = new_brep(&mut k, 10.0, 1e-5).unwrap();
@@ -592,6 +593,9 @@ mod tests {
         ] {
             add_quad(&mut k, &mut b, quad);
         }
+        // the faces and their geometry named by the result identities, as the offset names its own
+        rebind_geometry_owners(&mut b, notify_ref, attributes::result_key).unwrap();
+        b.set_naming(NamingScheme::Caller);
         let result_brep = attributes::result_key(EntityRef::Brep(BrepId::from_index(0)));
         b.set_key(result_brep.key);
         let mut records = attributes::simple_records(&b);

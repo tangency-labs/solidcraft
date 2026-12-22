@@ -4,7 +4,8 @@
 //! that cylinder), each meeting the next tangentially, the chain closed or each end on a plane.
 //! The round along a line is a cylinder, along an arc a torus about the arc's axis; at each
 //! vertex both share the section, the quarter circle between the contact on the cap and the one
-//! down the side, so the chain's rounds meet smoothly with no corner to fill. An open end on a
+//! down the side, so the chain's rounds meet smoothly with no corner to fill. Two links that
+//! are pieces of one line or one arc are not such a chain: their rounds are one. An open end on a
 //! plane square to the chain ends on that section; a line's end on a plane at another angle
 //! ends on the ellipse the plane cuts from its cylinder. solidcore-ops' rounds (its
 //! `blend::exact_round::chain`) put these together into the body's record.
@@ -419,6 +420,16 @@ pub fn chain_round(chain: &Chain<'_>) -> Option<ChainRound> {
         };
         if let Some(next) = next {
             if dot(tangent(k, true)?, tangent(next, false)?) < 1.0 - 1e-9 {
+                return None;
+            }
+            // two pieces of one line or one arc (a side split in two): the general way makes
+            // one round of theirs where it can, two here would add faces to the body
+            let one_curve = match (turns.get(k)?, turns.get(next)?) {
+                (Run::Straight, Run::Straight) => true,
+                (Run::About(c, _), Run::About(d, _)) => at_most(norm(sub(*c, *d)), tol),
+                _ => false,
+            };
+            if one_curve {
                 return None;
             }
         }
