@@ -117,7 +117,7 @@ pub(crate) fn shows_tool(app: &SolveApp) -> bool {
     app.view_windows.shows_tool(app.docs.current_tab())
 }
 
-fn viewport_id(tab: u64, id: WindowId) -> ViewportId {
+pub(crate) fn viewport_id(tab: u64, id: WindowId) -> ViewportId {
     ViewportId::from_hash_of(("solidcraft-view-window", tab, id))
 }
 

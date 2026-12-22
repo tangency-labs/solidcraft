@@ -653,8 +653,10 @@ fn the_search_key_opens_the_box_in_its_own_window_only() {
         assert!(!h.app.ui.palette_open && shown(&h).is_empty(), "input in another window closes it");
     }
     to(&mut h, children[0], type_key(egui::Key::S, "s"));
-    let (_, id) = crate::documents::view_window_ids(&h.app)[0];
+    assert_eq!(shown(&h), vec![children[0]]);
+    let ids = crate::documents::view_window_ids(&h.app);
+    let (_, id) = ids.into_iter().find(|(tab, id)| crate::view_windows::viewport_id(*tab, *id) == children[0]).expect("the window is still open");
     h.app.run("tab.window.close", json!({"window": id})).unwrap();
     frame(&mut h, Vec::new());
-    assert!(!h.app.ui.palette_open, "it closes with its window");
+    assert!(!h.app.ui.palette_open, "it closes with its window: {:?} of {:?}", h.app.sbox.window, crate::documents::view_window_ids(&h.app));
 }

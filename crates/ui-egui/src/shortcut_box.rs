@@ -29,7 +29,7 @@ pub struct ShortcutBox {
     /// Fallback anchor when there is no ribbon (headless tests).
     at: Option<Pos2>,
     /// The view window the box was opened in, with its design's tab; none for the main window.
-    window: Option<(u64, WindowId)>,
+    pub(crate) window: Option<(u64, WindowId)>,
     /// The highlighted row.
     index: usize,
     /// What is typed.
