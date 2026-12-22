@@ -1747,10 +1747,14 @@ pub(crate) fn scaled_direction(d: Vec3) -> Option<Vec3> {
     if !(m.is_finite() && m > 0.0) {
         return None;
     }
-    // a subnormal largest component first moved up by `2^600`, exactly
+    // a subnormal largest component first moved up by `2^600`, exactly; one in the top binade
+    // (`2^1023` up to `f64::MAX`), whose `2^-1023` has no normal form, first halved
     let (d, m) = if m < f64::MIN_POSITIVE {
         let up = d * f64::from_bits((1023 + 600) << 52);
         (up, largest(up))
+    } else if m >= f64::from_bits(2046 << 52) {
+        let down = d * 0.5;
+        (down, largest(down))
     } else {
         (d, m)
     };

@@ -2485,7 +2485,6 @@ fn method_requires_foreground_tab(req: &crate::control::ControlRequest) -> bool 
             | "ui.panel_fixture"
             | "ui.icon_audit"
             | "document.import"
-            | "document.saved"
     ) {
         return true;
     }
@@ -3196,12 +3195,12 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
 /// itself writes (#8517). `text` is the design's JSON, the same a `.json` design file holds, and
 /// `revision` is the one `document.revision` names this state by, and `document_id` the id it
 /// gives for this design.
-pub fn export(app: &mut SolveApp) -> Result<Value, String> {
-    let revision = app.session.design_revision();
-    let design = app.session.design();
+pub fn export(session: &mut Session) -> Result<Value, String> {
+    let revision = session.design_revision();
+    let design = session.design();
     let text = String::from_utf8(solidcraft_engine::io::write_design(&design).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    let id = &app.session.document_id;
-    Ok(json!({"document_id": id, "name": design.name, "revision": revision, "dirty": app.session.is_dirty(), "format": "json", "text": text}))
+    let id = &session.document_id;
+    Ok(json!({"document_id": id, "name": design.name, "revision": revision, "dirty": session.is_dirty(), "format": "json", "text": text}))
 }
 
 /// Replace the active design with one a host kept (`document.import {text, name?}`): the text of
@@ -3233,14 +3232,14 @@ pub fn import(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
 
 /// The host saved the design at `revision` (`document.saved`): it counts as saved from there.
 /// Refused when the design has changed since.
-pub fn saved(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
+pub fn saved(session: &mut Session, p: &Value) -> Result<Value, String> {
     let revision = p.get("revision").and_then(Value::as_u64).ok_or("missing `revision`")?;
-    let now = app.session.design_revision();
+    let now = session.design_revision();
     if revision != now {
         return Err(format!("the design changed since revision {revision} (now {now})"));
     }
-    app.session.mark_saved();
-    Ok(json!({"revision": revision, "dirty": app.session.is_dirty()}))
+    session.mark_saved();
+    Ok(json!({"revision": revision, "dirty": session.is_dirty()}))
 }
 
 /// A new, empty design in its own tab. One that is already empty keeps its tab and still
@@ -7216,6 +7215,47 @@ mod tests {
         h.drop_files(egui::pos2(700.0, 400.0), dropped(&[&tetra]));
         h.settle();
         assert_eq!(h.app.docs.count(), 4, "{:?}", tab_names(&h.app));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A Creo file with a version number (`plate.prt.3`) is a CAD file wherever it comes from:
+    /// dropped on the tab bar it opens in a tab of its own, dropped on the 3D view it goes into the
+    /// design shown, and it opens again from the recent files.
+    #[test]
+    fn a_versioned_creo_file_opens_when_dropped_and_from_the_recent_files() {
+        let dir = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-creo-drop-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("plate.prt.3");
+        std::fs::write(&part, include_bytes!("../../cadmpeg/src/fixtures/creo/closed_plane_intersection_brep.prt")).unwrap();
+
+        let mut h = crate::scenario::Harness::new();
+        // A Creo file has import options, asked for first unless the preference is off.
+        h.app.preferences.ask_import_options = false;
+        h.app.home.open = false;
+        h.app.custom_titlebar = true;
+        h.call("ui.resize", json!({"width": 1400, "height": 720}));
+        h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10})).unwrap();
+        h.frames(3);
+        h.drop_files(egui::pos2(700.0, 400.0), dropped(&[&part]));
+        h.settle();
+        assert_eq!(h.app.docs.count(), 1, "{:?}", h.app.status);
+        assert_eq!(h.app.session.model.state().bodies.len(), 2, "beside the box: {:?}", h.app.status);
+
+        h.frames(3);
+        let [x, y] = h.at(&json!({"handle": "tab:new"})).unwrap();
+        h.drop_files(egui::pos2(x as f32 - 14.0, y as f32), dropped(&[&part]));
+        h.settle();
+        assert_eq!(tab_names(&h.app), ["Untitled", "plate"], "{:?}", h.app.status);
+        assert_eq!(h.app.session.model.state().bodies.len(), 1);
+
+        let mut h = crate::scenario::Harness::new();
+        h.app.preferences.ask_import_options = false;
+        let path = part.to_string_lossy().to_string();
+        h.app.home.add_recent(&path);
+        crate::home::open_recent(&mut h.app, &path);
+        h.settle();
+        assert_eq!(h.app.session.doc.name, "plate", "{:?}", h.app.status);
+        assert_eq!(h.app.session.model.state().bodies.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
