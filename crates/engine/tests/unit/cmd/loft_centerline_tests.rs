@@ -9,6 +9,7 @@ use std::f64::consts::PI;
 
 use serde_json::{Value, json};
 use solidcraft_doc::{FeatureKind, SweepRail};
+use solidcraft_geom::Vec3Geom;
 
 use crate::Session;
 
@@ -369,7 +370,7 @@ fn a_surface_loft_follows_a_3d_spline() {
     let square = spline(json!(points));
     let bent_back = spline(json!([[20, 0, 0], [h, h, 0.5], [0, 20, 0]]));
     run(&mut s, "sketch.finish", json!({}));
-    let fit = points.map(|[x, y, z]| solidcraft_kernel::Vec3::new(x, y, z));
+    let fit = points.map(|[x, y, z]| solidcraft_kernel::api::record::Vec3::new(x, y, z));
     let n = 1000;
     let length: f64 = solidcraft_geom::catmull_rom::beziers(&fit)
         .unwrap()
@@ -377,7 +378,8 @@ fn a_surface_loft_follows_a_3d_spline() {
         .map(|c| {
             let speed = |i: usize| {
                 let (t, r) = (i as f64 / n as f64, 1.0 - i as f64 / n as f64);
-                ((c[1] - c[0]) * (3.0 * r * r) + (c[2] - c[1]) * (6.0 * r * t) + (c[3] - c[2]) * (3.0 * t * t)).length()
+                let v = (c[1] - c[0]) * (3.0 * r * r) + (c[2] - c[1]) * (6.0 * r * t) + (c[3] - c[2]) * (3.0 * t * t);
+                v.dot(v).sqrt()
             };
             let inner: f64 = (1..n).map(|i| speed(i) * if i % 2 == 0 { 2.0 } else { 4.0 }).sum();
             (speed(0) + inner + speed(n)) / (3.0 * n as f64)

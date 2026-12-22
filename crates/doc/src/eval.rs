@@ -24152,7 +24152,8 @@ pub(crate) fn rail_polylines(doc: &Document, st: &ModelState, rails: &[crate::Sw
 ///
 /// With `exact_space`, curves of a 3D sketch are taken as the curves they are (a 3D line or arc
 /// exactly, a spline as its exact cubic spans), and a 3D curve known only as its points is
-/// refused by name. Without it (the solid Loft, as main builds it) a chain through 3D sketch curves is followed as the polyline through their points.
+/// refused by name. Without it (the solid Loft, as main builds it) a chain through 3D sketch
+/// curves is followed as the polyline through their points.
 pub(crate) fn centerline_segments(
     doc: &Document,
     st: &ModelState,
