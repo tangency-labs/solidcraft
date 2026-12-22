@@ -536,6 +536,42 @@ impl Stitch<'_> {
         r.map(|()| out)
     }
 
+    /// Not upstream: the infinite region of a B-rep that is the one closed solid whose
+    /// maker named a face use on its outside ([`Stitch::outside`]), read off that face use
+    /// instead of found by a ray. It is the region of the face use's shell where:
+    /// - every shell of the B-rep is a closed face-use shell (the caller has seen two
+    ///   regions and no lamina edge): one closed shell, whose two sides bound the two
+    ///   regions, the inside bounded and the outside the infinite one;
+    /// - the face use is still in the B-rep, in one of the two regions;
+    /// - that region is already the infinite one: the glue that closed the shell made it so
+    ///   from the same face use ([`InfiniteHalf::Of`]), and nothing since has moved it.
+    ///
+    /// `None` otherwise, and the stitch's end searches as upstream's does.
+    fn known_outside_region(&self, b: &Brep) -> Result<Option<RegionId>> {
+        let Some(outside) = self.outside else {
+            return Ok(None);
+        };
+        if !every_shell_closed(b)? {
+            return Ok(None);
+        }
+        let region = b
+            .faceuse(outside)
+            .ok()
+            .and_then(|faceuse| faceuse.shell)
+            .and_then(|shell| b.shell(shell).ok())
+            .and_then(|shell| shell.region);
+        let Some(region) = region else {
+            return Ok(None);
+        };
+        let regions = bp1::regions(b, None)?;
+        Ok(
+            (regions.len() == 2
+                && regions.contains(&region)
+                && b.infinite_region() == Some(region))
+            .then_some(region),
+        )
+    }
+
     #[allow(clippy::too_many_lines)] // one upstream routine
     fn do_stitching_body(
         &mut self,
@@ -1092,14 +1128,28 @@ impl Stitch<'_> {
             };
             let old = b.editing_enabled();
             b.set_editing_enabled(false);
-            let r = find_and_set_infinite_region_with_identity(
-                k,
-                b,
-                self.query_identity,
-                None,
-                void_setting,
-                None,
-            );
+            // (not upstream) one closed solid whose maker named a face use on its outside
+            // (`outside`): the region that face use bounds is the infinite one, and no ray
+            // is fired to find it again
+            let known = if regions == 2 && out.lamina_edges == 0 {
+                self.known_outside_region(b)
+            } else {
+                Ok(None)
+            };
+            let r = known.and_then(|known| match known {
+                Some(region) => {
+                    bp1::reset_infinite_region(k, b, Some(region), void_setting)?;
+                    seam_trims(k, b)
+                }
+                None => find_and_set_infinite_region_with_identity(
+                    k,
+                    b,
+                    self.query_identity,
+                    None,
+                    void_setting,
+                    None,
+                ),
+            });
             b.set_editing_enabled(old);
             r?;
         }
@@ -2144,6 +2194,52 @@ fn find_and_set_infinite_region_with_identity(
         void_setting,
         brep_bbox,
     )
+}
+
+/// Not upstream: the UV trims of the seam edges of `b` (an edge two of whose edge uses,
+/// one of each mated pair, lie on one face), each made where it is missing, as the ray
+/// search for the infinite region makes them when it asks each edge whether it is a seam
+/// (`SmEdge::IsSeam`, which evaluates both uses' trims). A stitch, or the maker of a whole
+/// sphere or torus, that takes its infinite region from a known outside face use fires no
+/// such search, and its seams keep the trims it would have left: a Boolean takes an
+/// operand face's exact trims over whole (tangency-labs/solidcore#488), and a seam check
+/// reads them. A trim that cannot be made stays missing, as the search's own failure
+/// leaves it.
+pub(crate) fn seam_trims(k: &mut Kernel, b: &mut Brep) -> Result<()> {
+    for e in bp1::edges(b, None)? {
+        // (every other edge use, one of each mated pair, as `IsSeam` counts them)
+        let uses: Vec<_> = edge::edgeuses(b, e, None, None)?
+            .into_iter()
+            .step_by(2)
+            .collect();
+        let mut faces = Vec::new();
+        for &eu in &uses {
+            faces.push(crate::topology::edgeuse::p1::face(b, eu)?);
+        }
+        for (i, &eu) in uses.iter().enumerate() {
+            let face = faces.get(i).copied().flatten();
+            let seam = face.is_some()
+                && faces
+                    .iter()
+                    .enumerate()
+                    .any(|(j, other)| j != i && *other == face);
+            if !seam {
+                continue;
+            }
+            let made = crate::topology::edgeuse::p3::get_or_create_uv_trim_curve(
+                k, b, eu, false, false, true,
+            );
+            match made {
+                Ok(fetch) => match fetch.status {
+                    Err(e) if !e.is_failed_routine() => return Err(e),
+                    _ => {}
+                },
+                Err(e) if !e.is_failed_routine() => return Err(e),
+                Err(_) => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `SmFace::IsLamina` (unit `topology.face_p3`).

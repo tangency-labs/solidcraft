@@ -24,6 +24,8 @@ pub use solidcraft_kernel_api::step_export::{StepExport, StepHeader};
 /// The header solidcore-step writes: SolidCraft as the program and system that wrote the file.
 fn product_header(h: &StepHeader) -> product::Header {
     product::Header {
+        part_number: h.part_number.clone(),
+        revision: h.revision.clone(),
         file_name: h.file_name.clone(),
         time_stamp: h.time_stamp.clone(),
         author: h.author.clone(),
@@ -73,7 +75,13 @@ pub fn step_export_products(products: &[ExportProduct], root: usize, header: &St
     }
     let list: Vec<product::ExportProduct> = products
         .iter()
-        .map(|p| product::ExportProduct { name: p.name.clone(), bodies: p.bodies.iter().map(export_body).collect(), children: p.children.clone() })
+        .map(|p| product::ExportProduct {
+            part_number: p.part_number.clone(),
+            revision: p.revision.clone(),
+            name: p.name.clone(),
+            bodies: p.bodies.iter().map(export_body).collect(),
+            children: p.children.clone(),
+        })
         .collect();
     product::products(&list, root, &product_header(header)).map_err(kernel_error)
 }
@@ -94,12 +102,23 @@ pub fn step_export_bodies_with_face_names(
     header: &StepHeader,
     face_name: impl Fn(usize, usize) -> String,
 ) -> Result<StepExport> {
+    export_bodies_keeping(bodies, header, face_name, |_, _| false)
+}
+
+/// [`step_export_bodies_with_face_names`], each edge `keep_edge` picks (by body and record edge
+/// index) written even where it is a whole sphere's seam ([`product::bodies_keeping_edges`]).
+fn export_bodies_keeping(
+    bodies: &[ExportBody],
+    header: &StepHeader,
+    face_name: impl Fn(usize, usize) -> String,
+    keep_edge: impl Fn(usize, usize) -> bool,
+) -> Result<StepExport> {
     let _span = solidcraft_profile::span("kernel", "step_export_bodies");
     for b in bodies {
         b.body.require_brep("STEP export")?;
     }
-    let written =
-        product::bodies_with_face_names(bodies.iter().map(export_body).collect(), &product_header(header), face_name).map_err(kernel_error)?;
+    let written = product::bodies_keeping_edges(bodies.iter().map(export_body).collect(), &product_header(header), face_name, keep_edge)
+        .map_err(kernel_error)?;
     let face_ids = written.face_ids.into_iter().next().ok_or_else(|| KernelError::Failed("STEP export omitted its product face map".into()))?;
     let edge_ids = written.edge_ids.into_iter().next().ok_or_else(|| KernelError::Failed("STEP export omitted its product edge map".into()))?;
     let vertex_ids = written.vertex_ids.into_iter().next().ok_or_else(|| KernelError::Failed("STEP export omitted its product vertex map".into()))?;
@@ -116,9 +135,10 @@ pub fn step_export_bodies_with_pmi(
     face_name: impl Fn(usize, usize) -> String,
     pmi: &StepPmi,
 ) -> Result<StepExport> {
-    let written = step_export_bodies_with_face_names(bodies, header, face_name)?;
-    let _span = solidcraft_profile::span("kernel", "step_export_pmi");
     let records: Vec<&Brep> = bodies.iter().map(|b| b.body.record()).collect();
+    let kept = pmi::edges_named(&records, pmi);
+    let written = export_bodies_keeping(bodies, header, face_name, |body, edge| kept.contains(&(body, edge)))?;
+    let _span = solidcraft_profile::span("kernel", "step_export_pmi");
     let text = pmi::write_pmi(&written.text, &records, &written.face_ids, &written.edge_ids, &written.vertex_ids, pmi)?;
     Ok(StepExport { text, ..written })
 }
@@ -194,6 +214,94 @@ mod tests {
         assert_eq!(text.matches("BREP_WITH_VOIDS").count(), 1, "{text}");
     }
 
+    /// #36258: whole spheres are written with a pole for their boundary instead of the seam run
+    /// out and back, wherever they are: a ball, a hollow ball and a ball void in a box. Each reads
+    /// back with its faces, volume and area, closed. A sphere face with a hole in it keeps its
+    /// edges, whether the hole misses the seam (its rim is a loop of its own) or cuts it.
+    #[test]
+    fn whole_spheres_are_written_bounded_by_a_pole_and_read_back() {
+        use std::f64::consts::PI;
+        let ball = |r: f64| crate::sphere(Vec3::ZERO, r).unwrap();
+        let cut = |a: &Body, b: &Body| crate::boolean(a, b, crate::BoolOp::Cut).unwrap().unwrap();
+        let (volume, area) = (|r: f64| 4.0 / 3.0 * PI * r * r * r, |r: f64| 4.0 * PI * r * r);
+        let cube = crate::box_solid(Vec3::new(-20.0, -20.0, -20.0), Vec3::new(20.0, 20.0, 20.0)).unwrap();
+        // A hole of radius 3 through the centre of a ball of radius 10.5 leaves a ring h high
+        // each way: 4/3 π h³, its sphere 4πRh and its wall 4πrh.
+        let (radius, r) = (10.5_f64, 3.0_f64);
+        let h = (radius * radius - r * r).sqrt();
+        let ring = (volume(h), 4.0 * PI * h * (radius + r));
+        let drill = |along: Vec3| crate::cylinder(along * -20.0, along, r, 40.0).unwrap();
+        // Each body, its volume and area, its faces and how many of them have a pole for a bound.
+        let cases = [
+            ("ball", ball(12.5), (volume(12.5), area(12.5)), 1, 1),
+            ("hollow ball", cut(&ball(12.5), &ball(10.0)), (volume(12.5) - volume(10.0), area(12.5) + area(10.0)), 2, 2),
+            ("void in a box", cut(&cube, &ball(10.0)), (64_000.0 - volume(10.0), 9600.0 + area(10.0)), 7, 1),
+            ("hole clear of the seam", cut(&ball(radius), &drill(Vec3::Y)), ring, 2, 0),
+            ("hole across the seam", cut(&ball(radius), &drill(Vec3::X)), ring, 2, 0),
+        ];
+        for (case, body, (volume, area), faces, poles) in cases {
+            let text = crate::step_export(&[&body], "test").unwrap();
+            assert_eq!(text.matches("VERTEX_LOOP(").count(), poles, "{case}: {text}");
+            let read = crate::step_import(&text).unwrap();
+            assert_eq!(read.bodies.len(), 1, "{case}");
+            assert!(read.bodies[0].closed && read.bodies[0].refused.is_none(), "{case}: {:?}", read.warnings);
+            let m = crate::measure(&read.bodies[0].body).unwrap();
+            assert_eq!(m.faces, faces, "{case}");
+            assert!((m.volume - volume).abs() < 1e-6 * volume, "{case}: volume {} for {volume}", m.volume);
+            assert!((m.area - area).abs() < 1e-6 * area, "{case}: area {} for {area}", m.area);
+        }
+    }
+
+    /// #36258: a sphere face that has any boundary besides its seam is written to the byte as it
+    /// was before whole spheres got a pole for theirs, which is how every edge is written when it
+    /// is asked for: a ball drilled clear of its seam or across it, and a ball on the end of a rod,
+    /// its rim beside the seam. A whole ball, which does change, shows the comparison can tell.
+    #[test]
+    fn spheres_with_a_hole_are_written_as_they_were() {
+        let ball = crate::sphere(Vec3::ZERO, 10.5).unwrap();
+        let rod = |along: Vec3, from: f64| crate::cylinder(along * from, along, 3.0, 40.0).unwrap();
+        let with = |tool: &Body, op: crate::BoolOp| crate::boolean(&ball, tool, op).unwrap().unwrap();
+        let cases = [
+            ("hole clear of the seam", with(&rod(Vec3::Y, -20.0), crate::BoolOp::Cut), true),
+            ("hole across the seam", with(&rod(Vec3::X, -20.0), crate::BoolOp::Cut), true),
+            ("ball on a rod", with(&rod(Vec3::Y, 0.0), crate::BoolOp::Union), true),
+            ("whole ball", ball.clone(), false),
+        ];
+        for (case, body, same) in cases {
+            let bodies = [ExportBody { name: "Ball".into(), body: &body, color: None }];
+            let written = |keep: bool| export_bodies_keeping(&bodies, &StepHeader::default(), |_, _| String::new(), |_, _| keep).unwrap().text;
+            let (now, before) = (written(false), written(true));
+            assert_eq!(now == before, same, "{case}: {now}");
+            assert_eq!(before.matches("VERTEX_LOOP(").count(), 0, "{case}");
+        }
+    }
+
+    /// A ball face's name and colour are the face's, written on it whatever bounds it. PMI on the
+    /// seam or on one of its ends has that edge or vertex to refer to: the seam is written then.
+    #[test]
+    fn a_whole_spheres_name_colour_and_seam_pmi_are_kept() {
+        let red = crate::FacePaint { face: 0, color: [1.0, 0.0, 0.0], opacity: 1.0, name: None };
+        let paint = crate::Paint { opacity: 1.0, faces: vec![red], name: None, layer: None };
+        let ball = crate::sphere(Vec3::ZERO, 5.0).unwrap().with_paint(Some(paint));
+        let bodies = [ExportBody { name: "Ball".into(), body: &ball, color: None }];
+        let export = |items: Vec<PmiItem>| {
+            let pmi = StepPmi { datums: if items.is_empty() { vec![] } else { vec![PmiDatum { label: "A".into(), items }] }, ..StepPmi::default() };
+            step_export_bodies_with_pmi(&bodies, &StepHeader::default(), |_, _| "bearing".into(), &pmi).unwrap()
+        };
+        let counts = |text: &str| ["VERTEX_LOOP(", "EDGE_CURVE("].map(|n| text.matches(n).count());
+        let edge = PmiItem::Edge(PmiEdge { body: 0, edge: 0 });
+        let vertex = PmiItem::Vertex(PmiVertex { body: 0, vertex: 1 });
+        let face = PmiItem::Face(PmiFace { body: 0, face: 0 });
+        for (items, want) in [(vec![], [1, 0]), (vec![face], [1, 0]), (vec![edge], [0, 1]), (vec![vertex], [0, 1])] {
+            let written = export(items.clone());
+            assert_eq!(counts(&written.text), want, "{items:?}: {}", written.text);
+            assert!(written.text.contains("ADVANCED_FACE('bearing',"), "{items:?}");
+            let read = crate::step_import(&written.text).unwrap();
+            let paint = read.bodies[0].body.paint().unwrap();
+            assert_eq!(paint.faces.iter().map(|f| (f.face, f.color)).collect::<Vec<_>>(), [(0, [1.0, 0.0, 0.0])], "{items:?}");
+        }
+    }
+
     /// The uncertainty a file states covers every edge and vertex of its bodies (#11997): STEP
     /// keeps no tolerance per edge, so the context's is the only place an edge's deviation goes.
     /// A body whose edge may lie 3e-3 mm off its faces (its tolerance) was written with its
@@ -263,11 +371,19 @@ mod tests {
         let shift = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 5.0, 1.0]];
         let products = vec![
             ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
                 name: "Root Ä".into(),
                 bodies: vec![ExportBody { name: "Base".into(), body: &bx, color: Some([1.0, 0.0, 0.0]) }],
                 children: vec![(1, shift, "Pin:1".into()), (1, rot90, "Pin:2".into())],
             },
-            ExportProduct { name: "Pin".into(), bodies: vec![ExportBody { name: "Shaft".into(), body: &pin, color: None }], children: vec![] },
+            ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: "Pin".into(),
+                bodies: vec![ExportBody { name: "Shaft".into(), body: &pin, color: None }],
+                children: vec![],
+            },
         ];
         let text = step_export_products(&products, 0, &StepHeader { file_name: "a.step".into(), ..Default::default() }).unwrap();
         step_validate(&text).unwrap();
@@ -289,6 +405,8 @@ mod tests {
         assert!(m[2].centroid.dist(solidcore_record::Vec3::new(50.0, 0.0, 4.0)) < 1e-3, "{:?}", m[2].centroid);
         // Recursion and bad placements are errors.
         let cyc = vec![ExportProduct {
+            part_number: String::new(),
+            revision: String::new(),
             name: "A".into(),
             bodies: vec![ExportBody { name: "B".into(), body: &bx, color: None }],
             children: vec![(0, shift, String::new())],
@@ -296,8 +414,20 @@ mod tests {
         assert!(step_export_products(&cyc, 0, &StepHeader::default()).is_err());
         let scaled = [[2.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0; 4]];
         let bad = vec![
-            ExportProduct { name: "A".into(), bodies: vec![], children: vec![(1, scaled, String::new())] },
-            ExportProduct { name: "B".into(), bodies: vec![ExportBody { name: "B".into(), body: &bx, color: None }], children: vec![] },
+            ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: "A".into(),
+                bodies: vec![],
+                children: vec![(1, scaled, String::new())],
+            },
+            ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: "B".into(),
+                bodies: vec![ExportBody { name: "B".into(), body: &bx, color: None }],
+                children: vec![],
+            },
         ];
         assert!(step_export_products(&bad, 0, &StepHeader::default()).is_err());
     }
@@ -1167,4 +1297,81 @@ mod tests {
             assert!(matches!(try_with(edit), Err(KernelError::Invalid(_))), "{what}");
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn step_single_part_metadata_roundtrip() {
+    let body = crate::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(20.0, 10.0, 5.0)).unwrap();
+    let text = step_export_bodies(
+        &[ExportBody { name: "P".into(), body: &body, color: None }],
+        &StepHeader { file_name: "P.step".into(), part_number: "PN-P-001".into(), revision: "B".into(), ..Default::default() },
+    )
+    .unwrap();
+    assert!(text.contains("PRODUCT('PN-P-001','P'"));
+    let imported = crate::step_import(&text).unwrap();
+    assert_eq!(imported.tree[0].metadata.part_number, "PN-P-001");
+    assert_eq!(imported.tree[0].metadata.revision, "B");
+}
+
+#[cfg(test)]
+#[test]
+fn step_metadata_identifiers_survive_generated_names_and_whitespace() {
+    let body = crate::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(20.0, 10.0, 5.0)).unwrap();
+    // Metadata is text: the expected values are the supplied identifiers, character for character.
+    for (part_number, revision, expected) in
+        [("BODY-1", "B", "BODY-1"), ("Solid-42", "2", "Solid-42"), ("AB\t12", "B\n2\r3", "AB\t12"), ("", "", ""), ("UNKNOWN", "ANY", "")]
+    {
+        let header = StepHeader { part_number: part_number.into(), revision: revision.into(), ..Default::default() };
+        let text = step_export_bodies(&[ExportBody { name: "Body 1".into(), body: &body, color: None }], &header).unwrap();
+        let imported = crate::step_import(&text).unwrap();
+        assert_eq!(imported.tree[0].metadata.part_number, expected);
+        assert_eq!(imported.tree[0].metadata.revision, if revision == "ANY" { "" } else { revision });
+
+        let identity = [[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]];
+        let products = [
+            ExportProduct {
+                part_number: String::new(),
+                revision: String::new(),
+                name: "Body 1".into(),
+                bodies: vec![],
+                children: vec![(1, identity, "child".into())],
+            },
+            ExportProduct {
+                part_number: part_number.into(),
+                revision: revision.into(),
+                name: "Body 1".into(),
+                bodies: vec![ExportBody { name: "Body 1".into(), body: &body, color: None }],
+                children: vec![],
+            },
+        ];
+        let text = step_export_products(&products, 0, &StepHeader::default()).unwrap();
+        let imported = crate::step_import(&text).unwrap();
+        assert_eq!(imported.tree[0].metadata.part_number, "");
+        let child = &imported.tree[0].children[0];
+        assert_eq!(child.metadata.part_number, expected);
+        assert_eq!(child.metadata.revision, if revision == "ANY" { "" } else { revision });
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn step_metadata_generated_filename_is_not_a_part_number() {
+    let body = crate::box_solid(solidcore_record::Vec3::ZERO, solidcore_record::Vec3::new(20.0, 10.0, 5.0)).unwrap();
+    for file_name in ["", "Body-1.step", "Bracket.step"] {
+        for part_number in ["", "Part", "Bracket", "Body-1"] {
+            let header = StepHeader { file_name: file_name.into(), part_number: part_number.into(), ..Default::default() };
+            let text = step_export_bodies(&[ExportBody { name: "Body-1".into(), body: &body, color: None }], &header).unwrap();
+            let imported = crate::step_import(&text).unwrap();
+            assert_eq!(imported.tree[0].metadata.part_number, part_number, "{file_name:?}");
+        }
+    }
+    // Older exports used a generated filename as both PRODUCT.id and PRODUCT.name.
+    let text = step_export_bodies(
+        &[ExportBody { name: "Body-1".into(), body: &body, color: None }],
+        &StepHeader { file_name: "Body-1.step".into(), ..Default::default() },
+    )
+    .unwrap();
+    let text = text.replace("PRODUCT('','Body-1'", "PRODUCT('Body-1','Body-1'");
+    assert_eq!(crate::step_import(&text).unwrap().tree[0].metadata.part_number, "");
 }

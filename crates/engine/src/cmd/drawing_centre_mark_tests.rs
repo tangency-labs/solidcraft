@@ -732,6 +732,17 @@ fn copying_a_view_copies_its_pitch_circle() {
     assert_eq!(run(&mut s, CIRCLE_INSPECT, json!({"circle": original["circle"]}))["status"], "ok");
 }
 
+/// A pitch circle keeps its holes when their body is renamed, as a centre mark does.
+#[test]
+fn renaming_the_body_keeps_its_pitch_circle() {
+    let (mut s, view, rims) = plate(&bolt_circle(3, 15.0));
+    let circle = run(&mut s, CIRCLE_ADD, circle_params(view, &rims))["circle"].clone();
+    crate::drawing_scene::tests::in_the_model(&mut s, "body.rename", json!({"body": "Plate", "name": "Base"}));
+    let renamed = run(&mut s, CIRCLE_INSPECT, json!({"circle": circle}));
+    assert_eq!(renamed["status"], "ok", "{renamed}");
+    assert!(renamed["record"]["holes"].as_array().unwrap().iter().all(|hole| hole["body"] == "Base"), "{renamed}");
+}
+
 const FROM_HOLES: &str = "drawing.center_marks.from_holes";
 
 /// Adding, inspecting and making pitch circles read the model, so a stale one is brought up to date
@@ -824,4 +835,60 @@ fn picked_holes_are_refused_with_nothing_changed() {
     assert!(s.execute(FROM_HOLES, &circle_params(view, &[straight])).is_err());
     assert!(s.execute(FROM_HOLES, &circle_params(view, &[rims[0], straight])).is_err());
     assert_eq!((s.drawing("test").unwrap().to_json().unwrap(), s.undo.len()), before);
+}
+
+/// A drag on one end of a centre mark or centre line runs one edit with `end`: only that end changes,
+/// in one undo step, and the same length again changes nothing. Evened out again, the drawing saves as
+/// it did before. Without `end`, every end takes the one length. A length that is no number, negative
+/// or longer than a sheet, and an end the record doesn't have, are refused with nothing changed.
+#[test]
+fn one_end_of_a_mark_or_line_edits_in_one_undo_step() {
+    const LINE_EDIT: &str = "drawing.center_line.edit";
+    let (mut s, view, edge) = fixture();
+    let mark = run(&mut s, ADD, json!({"view": ids::encode(view), "edge": {"body": "Box", "index": edge}, "overshoot_mm": 2.0}))["mark"].clone();
+    let line =
+        run(&mut s, "drawing.center_line.add", json!({"view": ids::encode(view), "a": [0, 0, 0], "b": [80, 0, 0], "overshoot_mm": 2.0}))["line"]
+            .clone();
+    let saved = |s: &Session| s.drawing("test").unwrap().to_json().unwrap();
+    let mark_record = |s: &mut Session| run(s, INSPECT, json!({"mark": mark}))["record"].clone();
+    let even = saved(&s);
+    assert!(!even.contains("end_overshoot_mm"), "{even}");
+
+    let steps = s.undo.len();
+    assert_eq!(run(&mut s, EDIT, json!({"mark": mark, "overshoot_mm": 9.0, "end": "+x"}))["changed"], json!(["end_overshoot_mm"]));
+    assert_eq!(s.undo.len(), steps + 1, "one undo step");
+    let record = mark_record(&mut s);
+    assert_eq!((&record["overshoot_mm"], &record["end_overshoot_mm"]), (&json!(2.0), &json!([9.0, 2.0, 2.0, 2.0])), "only +x");
+    assert_eq!(run(&mut s, EDIT, json!({"mark": mark, "overshoot_mm": 9.0, "end": "+x"}))["changed"], json!([]));
+    assert_eq!(s.undo.len(), steps + 1, "the same length again adds no step");
+    let uneven = saved(&s);
+
+    assert_eq!(run(&mut s, EDIT, json!({"mark": mark, "overshoot_mm": 2.0, "end": "+x"}))["changed"], json!(["end_overshoot_mm"]));
+    assert_eq!(saved(&s), even, "even again: saved as before, with no ends of their own");
+    run(&mut s, "edit.undo", json!({}));
+    assert_eq!(saved(&s), uneven, "undo puts the uneven arms back");
+
+    assert_eq!(run(&mut s, EDIT, json!({"mark": mark, "overshoot_mm": 3.0}))["changed"], json!(["overshoot_mm", "end_overshoot_mm"]));
+    let record = mark_record(&mut s);
+    assert_eq!((&record["overshoot_mm"], record.get("end_overshoot_mm")), (&json!(3.0), None), "without `end` every arm takes it");
+
+    let steps = s.undo.len();
+    assert_eq!(run(&mut s, LINE_EDIT, json!({"line": line, "overshoot_mm": 7.0, "end": "b"}))["changed"], json!(["end_overshoot_mm"]));
+    assert_eq!(s.undo.len(), steps + 1);
+    let record = run(&mut s, "drawing.center_line.inspect", json!({"line": line}))["record"].clone();
+    assert_eq!((&record["overshoot_mm"], &record["end_overshoot_mm"]), (&json!(2.0), &json!([2.0, 7.0])), "only past b");
+
+    for (cmd, params, why) in [
+        (EDIT, json!({"mark": mark, "overshoot_mm": null, "end": "+y"}), "overshoot_mm"),
+        (EDIT, json!({"mark": mark, "overshoot_mm": -1.0, "end": "+y"}), "overshoot"),
+        (EDIT, json!({"mark": mark, "overshoot_mm": 1e9, "end": "-y"}), "overshoot"),
+        (EDIT, json!({"mark": mark, "overshoot_mm": 4.0, "end": "up"}), "`end` must be one of +x, +y, -x, -y"),
+        (EDIT, json!({"mark": mark, "overshoot_mm": 4.0, "end": "a"}), "`end` must be one of +x, +y, -x, -y"),
+        (LINE_EDIT, json!({"line": line, "overshoot_mm": null, "end": "a"}), "overshoot_mm"),
+        (LINE_EDIT, json!({"line": line, "overshoot_mm": -1.0, "end": "a"}), "overshoot"),
+        (LINE_EDIT, json!({"line": line, "overshoot_mm": 1e9, "end": "b"}), "overshoot"),
+        (LINE_EDIT, json!({"line": line, "overshoot_mm": 4.0, "end": "+x"}), "`end` must be one of a, b"),
+    ] {
+        refused_without_change(&mut s, cmd, params, why);
+    }
 }

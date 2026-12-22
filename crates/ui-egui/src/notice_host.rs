@@ -7,6 +7,8 @@ pub(crate) use notices::{RETURNED_SECONDS, STATUS_MS};
 #[derive(Default)]
 pub(crate) struct NoticeFrame {
     pub(crate) status_revision: u64,
+    /// Whose history the status message is about ([`SolveApp::offers_undo`]).
+    pub(crate) status_history: (u64, Option<u64>),
     pub(crate) mouse_revision: u64,
     pub(crate) mouse_offer: Option<crate::space_mouse_offer::Offer>,
     pub(crate) pen: bool,

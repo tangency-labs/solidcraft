@@ -1613,6 +1613,7 @@ fn old_interference(s: &mut Session, p: &Value) -> Result<Value> {
     let matches = |side: &Side, name: &str| match side {
         Side::Body(n) => n == name || (use_envelopes && envelopes.standing_in(n) == name),
         Side::Occurrence(o) => path_of(name).contains(o),
+        Side::GoneBody(_) => false,
     };
     let left_out = |i: usize, j: usize| {
         let (Some(a), Some(b)) = (bodies.get(i), bodies.get(j)) else { return false };
@@ -1747,6 +1748,8 @@ fn old_interference(s: &mut Session, p: &Value) -> Result<Value> {
     s.declare_overlaps(declared);
     let reply = InterferenceResult {
         count: hits.len(),
+        total_volume_mm3: None,
+        omitted: None,
         thread_engagements,
         thread_hand_mismatches,
         interferences: hits,
@@ -1768,6 +1771,7 @@ fn old_interference(s: &mut Session, p: &Value) -> Result<Value> {
         tessellate_ms: round_ms(tessellate_ms),
         slowest,
         ms: round_ms(started.elapsed().as_secs_f64() * 1000.0),
+        note: None,
         param_warnings: Vec::new(),
     };
     serde_json::to_value(reply).map_err(|e| crate::EngineError::Other(e.to_string()))
@@ -1790,11 +1794,12 @@ fn old(s: &mut Session, p: &Value) -> Value {
 }
 
 /// The reply without what timing decides (how long things took and the threads the checks ran
-/// on), as text, so numbers compare to the bit.
+/// on), as text, so numbers compare to the bit. `note` goes too: the reference handler is kept
+/// as it was before the note, which the handler under test adds when no pair is left to check.
 fn answer(v: &Value) -> String {
     let mut v = v.clone();
     if let Some(o) = v.as_object_mut() {
-        for k in ["ms", "boolean_ms", "tessellate_ms", "slowest", "threads"] {
+        for k in ["ms", "boolean_ms", "tessellate_ms", "slowest", "threads", "note"] {
             o.remove(k);
         }
     }
@@ -2315,6 +2320,68 @@ fn a_saved_contact_follows_its_body_through_a_rename() {
     assert!(!intended.iter().any(|(a, b)| (a == "A" && b == "B") || (a == "B" && b == "A")), "the renamed D is not paired: {c}");
 }
 
+/// #32248 review: a saved side whose body was deleted is not taken by a body later renamed to its
+/// name: the side is kept as gone (listed `found: false`, removable by the name), and the renamed
+/// body's overlap is a clash.
+#[test]
+fn a_saved_side_whose_body_is_gone_is_not_taken_by_a_body_renamed_to_its_name() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "name": "BoxA", "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"corner": [5, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "B"}));
+    run(&mut s, "solid.box", json!({"corner": [0, 5, 0], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "D"}));
+    run(&mut s, "assembly.intended_contact.add", json!({"a": "A", "b": "B", "reason": "joined"}));
+    run(&mut s, "timeline.delete", json!({"feature": "BoxA"}));
+    run(&mut s, "body.rename", json!({"body": "D", "name": "A"}));
+    assert_eq!(s.doc.assembly.intended_contacts[0].a, solidcraft_doc::motion::ContactSide::GoneBody("A".into()));
+    let listed = run(&mut s, "assembly.intended_contact.list", json!({}));
+    assert_eq!((&listed["contacts"][0]["a"]["body"], &listed["contacts"][0]["a"]["found"]), (&json!("A"), &json!(false)), "{listed}");
+    let c = run(&mut s, "inspect.clearance", json!({}));
+    assert_eq!(c["intended"], Value::Null, "the renamed D is not paired: {c}");
+    assert!(c["overlaps"].as_array().unwrap().iter().any(|o| [&o["a"], &o["b"]].contains(&&json!("A"))), "its overlap is a clash: {c}");
+    let removed = run(&mut s, "assembly.intended_contact.remove", json!({"a": "A", "b": "B"}));
+    assert_eq!(removed["count"], 0, "removed by the name it had: {removed}");
+}
+
+/// #32248 review: a saved side naming a placed body (`KB (K:2)`) follows its body through a
+/// rename to `KC (K:2)`: the same placement, not every placement of the body.
+#[test]
+fn a_saved_contact_follows_a_placed_body_through_a_rename() {
+    let mut s = Session::default();
+    let k1 = run(&mut s, "component.create", json!({"name": "K"}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "KB"}));
+    let k2 = run(&mut s, "occurrence.copy", json!({"occurrence": k1}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "occurrence.move", json!({"occurrence": k2, "translate": [100, 0, 0]}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    run(&mut s, "solid.box", json!({"corner": [105, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "Pad"}));
+    run(&mut s, "solid.box", json!({"corner": [5, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "Pad2"}));
+    run(&mut s, "assembly.intended_contact.add", json!({"a": "KB (K:2)", "b": "Pad", "reason": "seated"}));
+    run(&mut s, "body.rename", json!({"body": "KB", "name": "KC"}));
+    let listed = run(&mut s, "assembly.intended_contact.list", json!({}));
+    assert_eq!((&listed["contacts"][0]["a"]["body"], &listed["contacts"][0]["a"]["found"]), (&json!("KC (K:2)"), &json!(true)), "{listed}");
+    let c = run(&mut s, "inspect.clearance", json!({}));
+    assert_eq!(c["intended"].as_array().map(Vec::len), Some(1), "{c}");
+    assert!(c["overlaps"].as_array().unwrap().iter().any(|o| [&o["a"], &o["b"]].contains(&&json!("KC"))), "the first placement is not saved: {c}");
+}
+
+/// #32248 review: `remove` reads each side as `add` does, a live body's name before an
+/// occurrence's id, so it removes the contact that text added and not another one.
+#[test]
+fn removing_an_intended_contact_reads_its_sides_as_adding_does() {
+    let mut s = Session::default();
+    let occ = run(&mut s, "component.create", json!({"name": "Wire", "grounded": false}))["occurrence"].as_u64().unwrap();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "body_name": "WireBody"}));
+    run(&mut s, "component.activate", json!({"component": 0}));
+    let named = occ.to_string();
+    run(&mut s, "solid.box", json!({"corner": [5, 0, 0], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": named}));
+    run(&mut s, "solid.box", json!({"corner": [0, 5, 0], "length": 10, "width": 10, "height": 10, "operation": "new", "body_name": "C"}));
+    run(&mut s, "assembly.intended_contact.add", json!({"a": occ, "b": "C", "reason": "by occurrence"}));
+    run(&mut s, "assembly.intended_contact.add", json!({"a": named, "b": "C", "reason": "by body"}));
+    assert_eq!(s.doc.assembly.intended_contacts.len(), 2);
+    run(&mut s, "assembly.intended_contact.remove", json!({"a": named, "b": "C"}));
+    let left: Vec<&str> = s.doc.assembly.intended_contacts.iter().map(|c| c.reason.as_str()).collect();
+    assert_eq!(left, ["by occurrence"], "the body's contact is removed, as the text added it");
+}
+
 /// #32248 review: a saved pair whose part is gone can still be removed by what was saved, and
 /// clearance says which intended pairs are saved (with their sides) and which were declared for
 /// the session only.
@@ -2333,6 +2400,17 @@ fn intended_pairs_say_where_they_were_declared_and_a_broken_one_can_be_removed()
     let by = |b: &str| c["intended"].as_array().unwrap().iter().find(|p| p["a"] == b || p["b"] == b).cloned().unwrap_or(Value::Null);
     assert_eq!(by("WireBody")["saved"], json!({"a": {"occurrence": wire}, "b": {"body": "BoardBody"}}), "{c}");
     assert!(by("CapBody")["saved"].is_null(), "declared for the session only: {c}");
+    assert_eq!((by("CapBody")["session"].as_bool(), by("WireBody")["session"].as_bool()), (Some(true), None), "{c}");
+
+    // Saved and declared for the session too: the session's reason counts, and the saved sides
+    // are still given, so the saved contact can be removed.
+    run(&mut s, "inspect.interference", json!({"exclude_pairs": [["WireBody", "BoardBody", "held for now"]]}));
+    let c = run(&mut s, "inspect.clearance", json!({}));
+    let by = |b: &str| c["intended"].as_array().unwrap().iter().find(|p| p["a"] == b || p["b"] == b).cloned().unwrap_or(Value::Null);
+    let wire_pair = by("WireBody");
+    assert_eq!(wire_pair["reason"], "held for now", "{c}");
+    assert_eq!(wire_pair["session"], true, "{c}");
+    assert_eq!(wire_pair["saved"], json!({"a": {"occurrence": wire}, "b": {"body": "BoardBody"}}), "both saved and for the session: {c}");
 
     run(&mut s, "component.delete", json!({"component": "Wire"}));
     let e = s.execute("assembly.intended_contact.remove", &json!({"a": "Nope", "b": "BoardBody"})).unwrap_err().to_string();
@@ -2382,6 +2460,34 @@ fn motion_interference_lists_a_saved_intended_pair_apart() {
     let intended = r["intended"].as_array().unwrap();
     assert_eq!(intended.len(), 1, "{r}");
     assert_eq!(intended[0]["reason"], "pressed in", "{r}");
+}
+
+/// #32248 review: a pair that a study's configuration brings in (a body suppressed in the base
+/// design) and that is saved as intended is listed under `intended` too, once.
+#[test]
+fn motion_interference_lists_an_intended_pair_a_configuration_brings_in() {
+    let mut s = pressed_pin();
+    run(
+        &mut s,
+        "solid.box",
+        json!({"corner": [0, 0, 5], "length": 4, "width": 4, "height": 10, "operation": "new", "name": "PegBox", "body_name": "Peg"}),
+    );
+    run(&mut s, "assembly.intended_contact.add", json!({"a": "Peg", "b": "BaseBody", "reason": "glued"}));
+    run(&mut s, "assembly.intended_contact.add", json!({"a": "Pin:1", "b": "Base:1", "reason": "pressed in"}));
+    run(&mut s, "config.configure", json!({"features": ["PegBox"]}));
+    run(&mut s, "config.row", json!({"name": "On", "values": {"suppress:PegBox": false}}));
+    run(&mut s, "config.row", json!({"name": "Off", "values": {"suppress:PegBox": true}}));
+    run(&mut s, "config.activate", json!({"row": "Off"}));
+    run(
+        &mut s,
+        "motion.study",
+        json!({"name": "WithPeg", "steps": 4, "keys": [{"joint": "Rail", "points": [[0, 0], [4, 5]]}], "configs": [{"step": 0, "config": "On"}]}),
+    );
+    let r = run(&mut s, "motion.interference", json!({"study": "WithPeg"}));
+    assert_eq!(r["collisions"], json!([]), "{r}");
+    let reasons: Vec<&str> = r["intended"].as_array().unwrap().iter().filter_map(|p| p["reason"].as_str()).collect();
+    assert_eq!(reasons.iter().filter(|x| **x == "glued").count(), 1, "the peg's pair, once: {r}");
+    assert_eq!(reasons.iter().filter(|x| **x == "pressed in").count(), 1, "the pin's pair, once: {r}");
 }
 
 /// #32248 review: `inspect.sweep_clearance` does not test a pair saved as intended: it lists it
