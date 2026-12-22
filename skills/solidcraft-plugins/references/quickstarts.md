@@ -3,6 +3,8 @@
 Use the current [WIT](../../../crates/craft-plugin/wit/plugin.wit) and the
 [book walkthrough](../../../docs/book/src/dev/plugins.md) for manifest and build steps.
 
+Read [the plugin skill](../SKILL.md) for permissions, budgets and package checks.
+
 ## Rust quickstart
 
 Create a `cdylib` crate with `wit-bindgen` and copy the current WIT into its `wit` folder.
