@@ -402,6 +402,14 @@ pub(super) fn retained_entries(app: &SolveApp) -> impl Iterator<Item = &Entry> {
         .iter()
         .filter(move |entry| !entry.name.as_ref().is_some_and(|name| combined.is_some_and(|preview| preview.replaced.contains(name))))
 }
+/// The context the main view does not draw itself, so Form mode draws it with the cage: the
+/// staged parts (pieces split off by Unweld, the other objects of an import as New Body) and the
+/// other Form previewed beside this one. The named entries are the design's bodies, which the
+/// main view draws.
+pub(super) fn drawn_with_form(app: &SolveApp) -> impl Iterator<Item = &Entry> {
+    retained_entries(app).filter(|entry| entry.name.is_none())
+}
+#[cfg(test)]
 pub(super) fn render_entries(app: &SolveApp) -> impl Iterator<Item = &Entry> {
     retained_entries(app).chain(
         combine_preview::ready(app)
@@ -422,38 +430,6 @@ pub(super) fn occludes(app: &SolveApp, origin: Vec3, direction: Vec3, depth: f64
     })
 }
 
-pub(super) fn append(app: &SolveApp, scene: &mut GpuScene) {
-    let tokens = Tokens::get();
-    let ghost = scene.color(tokens.text_dim.to_array());
-    for mesh in &app.forms_prototype.context.ghosts {
-        for (i, curve) in mesh.edges.iter().enumerate() {
-            if mesh.edge_visible(i) {
-                for pair in curve.windows(2) {
-                    scene.line(pair[0].to_f32(), pair[1].to_f32(), ghost, 1.0, false);
-                }
-            }
-        }
-    }
-    let edge = scene.color(tokens.body_edge.to_array());
-    for entry in render_entries(app) {
-        let color = scene.color(entry.display_color(&tokens).to_array());
-        for triangle in entry.mesh.triangle_indices() {
-            for &id in triangle {
-                if let (Some(p), Some(n)) = (entry.mesh.positions.get(id as usize), entry.mesh.normals.get(id as usize)) {
-                    scene.tri(p.to_f32(), n.to_f32(), color);
-                }
-            }
-        }
-        for (i, curve) in entry.mesh.edges.iter().enumerate() {
-            if !entry.mesh.edge_visible(i) {
-                continue;
-            }
-            for pair in curve.windows(2) {
-                scene.line(pair[0].to_f32(), pair[1].to_f32(), edge, 1.0, false);
-            }
-        }
-    }
-}
 pub(super) fn inspect(app: &SolveApp) -> serde_json::Value {
     let mut ghost_bounds = solidcraft_engine::geom::Aabb3::EMPTY;
     for p in app.forms_prototype.context.ghosts.iter().flat_map(|mesh| mesh.positions.iter()) {
@@ -482,33 +458,6 @@ pub(super) fn in_flight(app: &SolveApp) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn context_draws_protected_sharp_seams_and_hides_unprotected_seams() {
-        let mut app = SolveApp::new(Default::default(), Default::default());
-        let mesh = Mesh {
-            edges: vec![vec![Vec3::ZERO, Vec3::X], vec![Vec3::ZERO, Vec3::Y]],
-            seams: vec![true, true],
-            sharp_edges: vec![true, false],
-            ..Default::default()
-        };
-        app.forms_prototype.context.entries.push(Entry {
-            name: None,
-            index: None,
-            mesh: Arc::new(mesh),
-            color: None,
-            exact: None,
-            detached_companion: false,
-        });
-        let mut protected = GpuScene::default();
-        append(&app, &mut protected);
-        assert!(!protected.lines.is_empty());
-        let entry = &mut app.forms_prototype.context.entries[0];
-        Arc::make_mut(&mut entry.mesh).sharp_edges[0] = false;
-        let mut unprotected = GpuScene::default();
-        append(&app, &mut unprotected);
-        assert!(unprotected.lines.is_empty());
-    }
 
     #[test]
     fn browser_context_admits_small_planar_sources_and_bounds_index_inputs() {
@@ -789,6 +738,43 @@ mod tests {
         assert!(app.forms_prototype.context.pending.is_some());
         assert!(!complete(&app));
         assert_eq!(build(app.session.scratch(), None, 0.05, false).unwrap().len(), 1);
+    }
+    /// The main view draws the design's bodies; a part Unweld stages (or a multi-object import
+    /// as New Body) is in no body of the design, so Form mode's scene draws it with the cage, all
+    /// of its triangles, and none of the named bodies the main view already draws.
+    #[test]
+    fn staged_parts_are_drawn_with_the_form_in_the_main_view() {
+        let mut app = fixture();
+        preview_split(&mut app);
+        app.forms_prototype.context.entries = build(app.session.scratch(), None, 0.05, false).unwrap();
+        assert!(app.forms_prototype.context.entries.iter().any(|entry| entry.name.is_some()), "the design's box is context too");
+        let staged: usize = drawn_with_form(&app).map(|entry| entry.mesh.triangle_indices().len()).sum();
+        assert!(staged > 0, "Unweld stages a part");
+        app.viewport.gpu = Some(crate::gpu::GpuTarget {
+            format: egui_wgpu::wgpu::TextureFormat::Rgba8Unorm,
+            depth: Some(egui_wgpu::wgpu::TextureFormat::Depth32Float),
+            samples: 1,
+            tess: false,
+            oit: false,
+            edges: false,
+        });
+        let proj = crate::viewport::projection(&app, egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(900.0, 700.0)));
+        // `GpuScene::tri` adds one corner: a triangle is three of them.
+        let corner_bytes = {
+            let mut one = GpuScene::default();
+            let color = one.color(Tokens::get().body.to_array());
+            one.tri([0.0; 3], [0.0, 0.0, 1.0], color);
+            one.tris.len()
+        };
+        let drawn = |app: &mut SolveApp| {
+            super::super::view_scene(app, &proj);
+            app.preview.slot.lock().unwrap().clone().unwrap().tris.len() / corner_bytes / 3
+        };
+        let with_parts = drawn(&mut app);
+        app.forms_prototype.context.entries.clear();
+        app.forms_prototype.context.version += 1;
+        let without = drawn(&mut app);
+        assert_eq!(with_parts - without, staged, "the staged part's triangles are in the Form's scene");
     }
     #[test]
     fn a_late_companion_preview_cannot_return_after_cancel() {
