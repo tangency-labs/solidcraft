@@ -132,6 +132,7 @@ fn a_notes_branches_save_by_name_and_read_back() {
         centre: false,
         end_of_first: None,
         extreme: None,
+        extreme_along: None,
         path: vec![],
     });
     let at = d.notes.index_of(on_edge).unwrap();
