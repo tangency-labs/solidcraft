@@ -6,6 +6,123 @@ use super::*;
 use crate::Services;
 use crate::dialogs::{apply_commands, for_feature as edit_dialog};
 
+#[test]
+fn corner_join_ui_distinguishes_miter_from_butt_and_overlap() {
+    assert_eq!(corner_kind(0, ""), CornerJoinKind::Butt);
+    assert_eq!(corner_kind(1, ""), CornerJoinKind::FullOverlap);
+    assert_eq!(corner_kind(1, "1 mm"), CornerJoinKind::PartialOverlap);
+    assert_eq!(corner_kind(2, ""), CornerJoinKind::Miter);
+    assert_eq!(corner_icons(false), &CORNER_ICONS);
+    assert_eq!(corner_icons(true), &FLIPPED_CORNER_ICONS);
+    assert_ne!(corner_icon(0, false), corner_icon(2, false));
+    assert_eq!(corner_icon(2, false), corner_icons(false)[2]);
+    assert_eq!(corner_icon(2, true), corner_icons(true)[2]);
+}
+
+#[test]
+fn editing_a_two_edge_flange_discovers_its_corner() {
+    let mut session = solidcraft_engine_app::session();
+    for (command, params) in [
+        ("sketch.create", json!({"plane": "XY", "name": "Base"})),
+        ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})),
+        ("sketch.finish", json!({})),
+        ("sheet.flange", json!({"sketch": "Base"})),
+    ] {
+        session.execute(command, &params).unwrap();
+    }
+    let feature =
+        session.execute("sheet.flange", &json!({"edges": [[50, 0, 2.5], [100, 30, 2.5]], "height": 20, "name": "Walls"})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+    let app = SolveApp::new(session, Services::default());
+    let mut dialog = edit_dialog(&app, feature, None).unwrap();
+    super::discover_flange_corners(&app, &mut dialog);
+    let Kind::Sheet(Sm::Flange { corner_pairs, .. }) = &dialog.kind else { panic!("expected flange") };
+    assert_eq!(corner_pairs.len(), 1, "an edited two-edge flange offers its shared corner");
+    let commands = apply_commands(&app, &dialog).unwrap();
+    assert_eq!(commands[0].1["params"]["corners"], json!(null));
+}
+
+#[test]
+fn a_failed_flange_corner_preview_is_cached_until_its_inputs_change() {
+    let mut session = solidcraft_engine_app::session();
+    for (command, params) in [
+        ("sketch.create", json!({"plane": "XY", "name": "Base"})),
+        ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})),
+        ("sketch.finish", json!({})),
+        ("sheet.flange", json!({"sketch": "Base"})),
+    ] {
+        session.execute(command, &params).unwrap();
+    }
+    let feature =
+        session.execute("sheet.flange", &json!({"edges": [[50, 0, 2.5], [100, 30, 2.5]], "height": 20, "name": "Walls"})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+    let app = SolveApp::new(session, Services::default());
+    let mut dialog = edit_dialog(&app, feature, None).unwrap();
+    let Kind::Sheet(Sm::Flange { height, .. }) = &mut dialog.kind else { panic!("expected flange") };
+    *height = "0 mm".into();
+
+    super::discover_flange_corners(&app, &mut dialog);
+    let Kind::Sheet(Sm::Flange { corner_query, .. }) = &dialog.kind else { panic!("expected flange") };
+    let failed = corner_query.clone().expect("a failed preview query is cached");
+    super::discover_flange_corners(&app, &mut dialog);
+    let Kind::Sheet(Sm::Flange { corner_query, .. }) = &dialog.kind else { panic!("expected flange") };
+    assert_eq!(corner_query.as_deref(), Some(&*failed), "an unchanged failed preview is not retried");
+    let Kind::Sheet(Sm::Flange { height, .. }) = &mut dialog.kind else { panic!("expected flange") };
+    *height = "21 mm".into();
+    super::discover_flange_corners(&app, &mut dialog);
+    let Kind::Sheet(Sm::Flange { corner_query, .. }) = &dialog.kind else { panic!("expected flange") };
+    assert_ne!(corner_query.as_deref(), Some(&*failed), "changed inputs get a new preview query");
+}
+
+#[test]
+fn edit_flange_ui_shows_the_saved_two_edge_corner() {
+    let mut h = crate::scenario::Harness::new();
+    for (command, params) in [
+        ("sketch.create", json!({"plane": "XY", "name": "Base"})),
+        ("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [100, 60]})),
+        ("sketch.finish", json!({})),
+        ("sheet.flange", json!({"sketch": "Base"})),
+    ] {
+        h.step(&json!({"call": "engine.execute", "params": {"command": command, "params": params}})).unwrap();
+    }
+    let feature = h
+        .app
+        .session
+        .execute("sheet.flange", &json!({"edges": [[50, 0, 2.5], [50, 60, 2.5], [100, 30, 2.5]], "height": 20, "name": "Walls"}))
+        .unwrap()["feature"]
+        .as_u64()
+        .unwrap();
+    let state = h.app.session.model.state();
+    let sheet = &state.surface_sheets[0];
+    let body = state.body(&sheet.body).unwrap();
+    let mut corners = sheet
+        .corner_join_sources(body)
+        .into_iter()
+        .map(|sources| json!({"covering": sources[0], "covered": sources[1], "kind": "butt"}))
+        .collect::<Vec<_>>();
+    assert_eq!(corners.len(), 2);
+    corners.truncate(1);
+    h.app
+        .session
+        .execute(
+            "timeline.redefine",
+            &json!({
+                "feature": feature,
+                "command": "sheet.flange",
+                "params": {"edges": [[50, 0, 2.5], [50, 60, 2.5], [100, 30, 2.5]], "height": 20, "name": "Walls", "corners": corners}
+            }),
+        )
+        .unwrap();
+    h.app.session.execute("sheet.flange", &json!({"edges": [[0, 30, 2.5]], "height": 10, "name": "Later wall"})).unwrap();
+    h.step(&json!({"call": "ui.editFeature", "params": {"feature": "Walls"}})).unwrap();
+    h.frames(4);
+    let commands = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(commands[0].1["params"]["corners"].as_array().map(Vec::len), Some(1), "edit commands retain saved corners: {}", commands[0].1);
+    assert!(crate::scenario::rect_of("dialog:card_header:Corner 1").is_some(), "edit redraw shows the first saved corner");
+}
+
 /// A 100 x 60 base flange on XY (2.5 mm steel).
 fn plate(mode: crate::ui_kit::LayoutMode) -> SolveApp {
     let mut s = solidcraft_engine_app::session();

@@ -3793,7 +3793,9 @@ impl Session {
     fn authored_sketches(&self, mut w: solidcraft_doc::ModelState) -> Result<solidcraft_doc::ModelState> {
         // Sketch definitions are displayed once, at the placement currently being authored.
         if self.active_occurrence_path.is_some() && self.active_component != 0 {
-            let first = self.occurrence_placement(&self.doc.first_path(self.active_component)).map(|p| p.world).unwrap_or(solidcraft_doc::IDENTITY);
+            // Where the world state drew them: the component's first placement placed now.
+            let drawn = self.doc.first_placed_path(self.active_component);
+            let first = self.occurrence_placement(&drawn).map(|p| p.world).unwrap_or(solidcraft_doc::IDENTITY);
             let inverse = solidcraft_doc::mat_inverse(&first)
                 .ok_or_else(|| EngineError::Other(format!("the placement of component {} cannot be inverted", self.active_component)))?;
             {
@@ -5888,6 +5890,9 @@ impl Session {
         let link_observations_before = self.plugin_state.link_changes.clone();
         let link_reads_before = self.plugin_state.link_reads.clone();
         let link_read_source_before = self.plugin_state.link_read_source.clone();
+        // A file a command names for Update Links is allowed once the command has succeeded: one
+        // refused after it ran (a check below, a cancel) allows nothing more than before it.
+        let linked_files_before = self.plugin_state.linked_files.clone();
         let ids = self.ids.clone();
         let design_before = self.design_revision.clone();
         let identity_before = self.document_id.clone();
@@ -6271,6 +6276,7 @@ impl Session {
                 self.plugin_state.link_changes = link_observations_before;
                 self.plugin_state.link_reads = link_reads_before;
                 self.plugin_state.link_read_source = link_read_source_before;
+                self.plugin_state.linked_files = linked_files_before;
                 self.design_revision = design_before;
                 self.document_id = identity_before;
                 self.redo_watch = redo_watch_before;

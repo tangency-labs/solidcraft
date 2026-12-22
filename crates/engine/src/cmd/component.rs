@@ -768,6 +768,7 @@ fn activate(s: &mut Session, p: &Value) -> Result<Value> {
     };
     s.active_component = id;
     s.active_occurrence_path = path;
+    s.settle_active_placement();
     s.revision += 1;
     reply(ActivateResult { active: id, param_warnings: Vec::new() })
 }
