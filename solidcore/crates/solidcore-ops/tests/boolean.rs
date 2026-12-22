@@ -4684,6 +4684,39 @@ fn a_box_and_a_cylinder_touching_at_a_rim_point_intersect_to_nothing() {
     }
 }
 
+/// #36299: the join of a pocketed part and a fill plugging half of its arch-shaped pocket
+/// (the run-on of `round_ring_step(RingPocket::Arch, 1.0)` in `tests/blend.rs`, the first of
+/// its two unions). The point is a corner of both operands and inside the join, 1.72 mm from
+/// its nearest face. The +x ray from it, and from it moved along x, runs through a vertex of
+/// the join 4.6 mm away, where two tangent pocket-wall cylinders meet the floor cone, and
+/// stays in the material past it to the r 12 cylinder at x 6.6. The vertex's vote said
+/// outside. The +y ray from the point leaves through that r 12 cylinder at y 11.78 and meets
+/// nothing after it, so a point beyond it on that ray is outside.
+#[test]
+fn a_point_inside_a_joined_pocket_fill_is_not_outside() {
+    all_fixes();
+    let body = traced_operands("issue_36299_run_on_arch_union");
+    let (filled, fill, joined) = (body("filled"), body("fill"), body("joined"));
+    let p = [-2.3, 10.020204102886728, -12.78078257057836];
+    assert_eq!(filled.classify_point(p).unwrap(), PointClass::OnBoundary);
+    assert_eq!(fill.classify_point(p).unwrap(), PointClass::OnBoundary);
+    assert_eq!(joined.classify_point(p).unwrap(), PointClass::Inside);
+    for d in [1e-3, 0.05, 0.3, 1.0] {
+        for s in [-1.0, 1.0] {
+            let q = [p[0] + s * d, p[1], p[2]];
+            assert_eq!(
+                joined.classify_point(q).unwrap(),
+                PointClass::Inside,
+                "{q:?}"
+            );
+        }
+    }
+    assert_eq!(
+        joined.classify_point([p[0], 12.5, p[2]]).unwrap(),
+        PointClass::Outside
+    );
+}
+
 #[test]
 fn a_refused_empty_cut_names_a_vertex_of_the_body_outside_the_tool() {
     all_fixes();

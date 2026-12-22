@@ -1939,14 +1939,15 @@ fn edgeuse_region(b: &Brep, eu: EdgeuseId) -> Result<Option<RegionId>> {
 /// start ([`OrientType::Same`]) or end ([`OrientType::Opposite`]) and its known
 /// intersection `hit` with the B-rep, found by stepping `10 * GetTolerance()` along
 /// the curve and sectoring the face, the edge's radial sectors, or the faces and edges
-/// around the vertex hit (voting for the most frequent region). `None` when the vote
+/// around the vertex hit (each voting for a region). `None` when the vote
 /// finds no region.
 ///
 /// # Errors
 ///
 /// `SM_ERR` for a hit that is not a face, edge or vertex, for an edge whose sectoring
 /// finds no edge use, and for a vertex use that is neither an edge nor a loop vertex
-/// use; errors of the curve evaluations and sectoring; [`SolidError::InvalidInput`]
+/// use; (not upstream) [`QueryFailure::VertexSectorsDisagree`] for a vertex hit whose
+/// votes name more than one region; errors of the curve evaluations and sectoring; [`SolidError::InvalidInput`]
 /// where upstream dereferences null; [`SolidError::Unported`] from
 /// the sectoring callees.
 ///
@@ -2096,6 +2097,16 @@ pub fn local_curve_sector<'e>(
                 }
             }
 
+            // Not upstream (#36299): each edge's vote reads the curve against that edge's two
+            // faces alone, which bound the space round the vertex only near the edge. A curve
+            // leaving the vertex away from an edge (across the end of a seam between tangent
+            // faces, under the face that ends it) can lie on the far side of that edge's faces
+            // and still in the material, and the edge then votes for the wrong region. Votes
+            // naming more than one region say no region for certain, and the caller fires its
+            // next ray, as for a ray grazing an edge.
+            if regions.len() > 1 {
+                return Err(SolidError::query(OP, QueryFailure::VertexSectorsDisagree));
+            }
             p1::find_highest_vote(&regions, &votes)
         }
         _ => Err(SolidError::topology(OP, TopologyFailure::HitNotOnBoundary)),
@@ -2225,7 +2236,9 @@ pub(crate) fn cache_entity(object: CacheObject) -> Result<EntityRef> {
 /// `SM_ERR` when the best hit is closer than `SM_EFF_ZERO * (1 + max |start|)`, and (not
 /// upstream) [`QueryFailure::TangentAlongEdge`] when it is on a curved edge the ray grazes
 /// ([`ray_grazes_edge`]), and (not upstream) [`QueryFailure::RayAlongFace`] when it reaches
-/// a non-wire edge in the surface of one of the edge's faces, so the caller fires another ray;
+/// a non-wire edge in the surface of one of the edge's faces, and (not upstream)
+/// [`QueryFailure::VertexSectorsDisagree`] when it is on a vertex whose edges and faces vote
+/// for different regions ([`local_curve_sector`]), so the caller fires another ray;
 /// errors of the B-rep box, the solve, the classification load and [`local_curve_sector`];
 /// [`SolidError::Unported`] from the callees.
 #[allow(clippy::too_many_arguments)] // one upstream routine
