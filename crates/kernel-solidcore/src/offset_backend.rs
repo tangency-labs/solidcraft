@@ -468,9 +468,7 @@ pub(crate) fn offset_faces(b: &Body, at: &[Vec3], distance: f64) -> Result<(Body
     let r = tagged.offset_faces_by_index(&picked.smlib, distance).map_err(|e| refused(NAME, None, e))?;
     let (r, h) = finish_run(NAME, b, &sb, order, r)?;
     let mut moved = moved_faces(r, h, b, &picked.input);
-    if let [face] = picked.input[..]
-        && let Some(settled) = crate::swept_face::settled(NAME, b, face, Some(distance), &moved)?
-    {
+    if let Some(settled) = crate::swept_face::settled(NAME, b, &picked.input, Some(distance), &moved)? {
         moved = settled;
     }
     Ok((moved, picked.input))
@@ -515,7 +513,7 @@ pub fn transform_face(b: &Body, at: Vec3, translate: Vec3, origin: Vec3, axis: V
     let mut moved = moved_faces(r, h, b, &[chosen]);
     // Not turned, a flat face moves by the part of the motion along its normal.
     let along = b.planar_face(chosen).filter(|_| angle == 0.0).map(|plane| plane.height(plane.origin + translate));
-    if let Some(settled) = crate::swept_face::settled(NAME, b, chosen, along, &moved)? {
+    if let Some(settled) = crate::swept_face::settled(NAME, b, &[chosen], along, &moved)? {
         moved = settled;
     }
     Ok(moved.with_split_lines(b.splits.clone()).inherit_regularization_protection(b))

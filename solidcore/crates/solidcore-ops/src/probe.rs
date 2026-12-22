@@ -10,7 +10,7 @@ use std::collections::HashMap;
 
 use solidcore::eval::{EvalSurface, SurfaceEval};
 use solidcore::geom::tol::{brep_zone_tol_3d, size_estimate_to_zone_tol_3d, SmallTopoType};
-use solidcore::geom::vector3d::Point3;
+use solidcore::geom::vector3d::{Point3, Vec3};
 use solidcore::kernel::Kernel;
 use solidcore::mass::integrator::properties::region_material;
 use solidcore::query::brep::{face_hits_kept, BrepClassifier, KeptRays, Ray};
@@ -95,6 +95,52 @@ impl Probe<'_> {
                 })
                 .collect(),
         )
+    }
+
+    /// The least and the most layers of material the line through `through` along `direction`
+    /// runs in: from `reach` before `through`, which the caller puts outside the body, a face
+    /// met against its outward normal starts a layer and one met along it ends one. A body
+    /// whose faces do not run through each other has 0 at least and 1 at most on every line. One
+    /// that an edit ran through itself has more, or fewer: a pocket sunk past a bore takes the
+    /// bore's air away a second time, and the line has -1 there. `None` where the line does not
+    /// tell: it touches a face without crossing it, meets two at one place (an edge), or does
+    /// not end outside; or a query fails.
+    pub fn layers_along(
+        &mut self,
+        through: [f64; 3],
+        direction: [f64; 3],
+        reach: f64,
+    ) -> Option<[i32; 2]> {
+        let d = Vec3::new(direction[0], direction[1], direction[2]);
+        let length = d.length();
+        if !(length.is_finite() && length > 0.0 && reach.is_finite() && reach > 0.0) {
+            return None;
+        }
+        let d = d * (1.0 / length);
+        let start = p3(through) + d * -reach;
+        let tol = self.zone_tolerance();
+        let mut hits = self.ray_hits([start.x, start.y, start.z], [d.x, d.y, d.z])?;
+        hits.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+        if hits
+            .windows(2)
+            .any(|w| matches!(w, [a, b] if b.distance - a.distance <= 10.0 * tol))
+        {
+            return None;
+        }
+        let (mut layers, mut least, mut most) = (0, 0, 0);
+        for hit in hits {
+            let [x, y, z] = self.outward_normal(hit.face?, hit.point)?;
+            let n = Vec3::new(x, y, z);
+            let across = n.dot(d) / n.length();
+            // (also where the normal has no length)
+            if across.abs().partial_cmp(&1e-3) != Some(std::cmp::Ordering::Greater) {
+                return None;
+            }
+            layers += if across < 0.0 { 1 } else { -1 };
+            least = least.min(layers);
+            most = most.max(layers);
+        }
+        (layers == 0).then_some([least, most])
     }
 
     /// The normal of record face `face` at `p`, out of the material, as the face is used by
@@ -278,7 +324,7 @@ impl SurfaceEvaluator {
     /// The point and its first derivatives along u and v at `(u, v)`.
     #[must_use]
     pub fn derivs(&self, u: f64, v: f64) -> Option<([f64; 3], [f64; 3], [f64; 3])> {
-        let a = |v: solidcore::math::Vec3| [v.x, v.y, v.z];
+        let a = |v: Vec3| [v.x, v.y, v.z];
         self.0.derivs(u, v).map(|(p, du, dv)| (a(p), a(du), a(dv)))
     }
 

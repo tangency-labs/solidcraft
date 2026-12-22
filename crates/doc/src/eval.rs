@@ -400,7 +400,7 @@ impl ModelBody {
     /// remembers what each plane gave, so every unchanged copy of it is cut once per plane. The
     /// section has no key of its own, so no other body shares its geometry.
     pub fn section(&self, plane: &Plane) -> Result<Option<ModelBody>> {
-        self.cached_section(plane, None, || Ok(kernel::half_space(&self.body, plane, true)?.0))
+        self.cached_section(plane, None, || Ok(kernel::half_space_part(&self.body, plane, true)?))
     }
 
     /// How far a step of a cutting line may be closed on this body ([`Self::section_line`]): the
@@ -1723,6 +1723,24 @@ fn warn_short_thread(warning: &mut Option<String>, short: Option<(f64, f64)>) {
             format!("thread depth {} mm is longer than the {} mm wall; threaded along the whole wall", show_mm(depth), show_mm(wall)),
         );
     }
+}
+
+/// `(thread depth, wall length)` when a thread runs past the wall it reaches and that is worth a
+/// lasting note. A hole that leaves the part is threaded along that whole wall and is not noted:
+/// the drill goes past this last wall, or it ends exactly on the face it leaves (`exits`, a
+/// through hole, including a depth equal to the plate). A through hole may be given a thread
+/// longer than the plate (#34136). A thread that stops in a gap before another wall, or that is
+/// longer than a blind hole's own wall, is still noted (#30844).
+fn overrun_thread(depth: f64, first: f64, end: f64, walls: &[(f64, f64, Vec3)], reach: f64, exits: bool) -> Option<(f64, f64)> {
+    let wall = end - first;
+    if !(depth.is_finite() && wall.is_finite() && depth > wall + 1e-9) {
+        return None;
+    }
+    let gap_before_more = walls.iter().any(|(lo, _, _)| *lo > end + 1e-9 && *lo < reach);
+    if !gap_before_more && (exits || reach > end + 1e-6) {
+        return None;
+    }
+    Some((depth, wall))
 }
 
 /// The refusal of a sketch that makes no closed profile, saying where it is open: how many of its
@@ -4630,6 +4648,9 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // Saved tapped holes with a thread depth rebuild once (#30844): one past its wall is no
         // longer refused when cosmetic, and carries a warning when modelled.
         "thread-depth-past-wall-30844".hash(&mut h);
+        // And once more when a through hole, including one whose depth ends on the exit face,
+        // no longer keeps that warning (#34136). A mirror hashes its source, so it rebuilds too.
+        "through-thread-note-34136".hash(&mut h);
     }
     if matches!(f.kind, FeatureKind::OffsetFace { .. }) {
         // Saved Offset Faces predating the note on a thread flank moved approximately rebuild once.
@@ -6051,11 +6072,15 @@ fn mirror_source_holds_torus(doc: &Document, f: &Feature, st: &ModelState) -> bo
         (Vec::new(), false)
     };
     tools
-        || st
-            .bodies
-            .iter()
-            .filter(|b| named.contains(&b.name) || made.contains(&b.feature))
-            .any(|b| kernel::face_kinds(&b.body).iter().any(|k| matches!(k, kernel::FaceKind::Torus | kernel::FaceKind::Revolution)))
+        || st.bodies.iter().filter(|b| named.contains(&b.name) || made.contains(&b.feature)).any(|b| {
+            kernel::face_kinds(&b.body).iter().enumerate().any(|(face, kind)| match kind {
+                kernel::FaceKind::Revolution => true,
+                // a round kept by its definition is mirrored as its NURBS form, as it was before its
+                // kind was named a torus (Tickets #8049): nothing to rebuild
+                kernel::FaceKind::Torus => kernel::face_debug(&b.body, face).is_none_or(|d| d.blend.is_none()),
+                _ => false,
+            })
+        })
 }
 
 /// [`chain_fingerprint`] before the salts that need the model's bodies.
@@ -9217,9 +9242,9 @@ fn plane_datum_paths(p: &PlaneRef, out: &mut Vec<Vec<u64>>) {
             geo_datum_paths(b, out);
             geo_datum_paths(c, out);
         }
-        PlaneRef::Tangent { face, reference, .. } => {
+        PlaneRef::Tangent { face, reference, point, .. } => {
             geo_datum_paths(face, out);
-            if let Some(r) = reference {
+            for r in [reference, point].into_iter().flatten() {
                 geo_datum_paths(r, out);
             }
         }
@@ -9272,9 +9297,9 @@ fn plane_construction_owners(doc: &Document, comp: u64, p: &PlaneRef, out: &mut 
             geo_construction_owners(doc, comp, b, out);
             geo_construction_owners(doc, comp, c, out);
         }
-        PlaneRef::Tangent { face, reference, .. } => {
+        PlaneRef::Tangent { face, reference, point, .. } => {
             geo_construction_owners(doc, comp, face, out);
-            if let Some(r) = reference {
+            for r in [reference, point].into_iter().flatten() {
                 geo_construction_owners(doc, comp, r, out);
             }
         }
@@ -14164,6 +14189,65 @@ mod design_unit_val_tests {
         let got = val(&vals, "2", Kind::Length).unwrap();
         assert!((got - 2.0).abs() < 1e-12, "got {got}");
     }
+}
+
+/// (#15860) A loft through three or more sections the first or last of which is a sketch point:
+/// the profiles in order on to the point, each wall through its piece of every profile and closed
+/// at the point. The base, the profile farthest from the point, names the walls; its sketch and
+/// profile are the loft's start, as for a loft of a profile to a point.
+fn loft_sections_to_point(
+    doc: &Document,
+    st: &ModelState,
+    f: &Feature,
+    sections: &[crate::LoftSection],
+    rails: &[crate::SweepRail],
+    rail_fit: crate::RailFit,
+) -> Result<Vec<Traced>> {
+    let points = sections.iter().filter(|s| s.point.is_some()).count();
+    let ends = sections.first().is_some_and(|s| s.point.is_some()) || sections.last().is_some_and(|s| s.point.is_some());
+    if points != 1 || !ends {
+        return Err(DocError::Invalid("a loft's point section must be its first or last section, and only one".into()));
+    }
+    // the profiles from the one farthest from the point on, then the point
+    let ordered: Vec<&crate::LoftSection> =
+        if sections.first().is_some_and(|s| s.point.is_some()) { sections.iter().rev().collect() } else { sections.iter().collect() };
+    let Some((pt, profiles)) = ordered.split_last() else { return Err(DocError::Invalid("a loft to a point needs a profile".into())) };
+    if pt.tip == crate::LoftTip::Tangent {
+        return Err(DocError::Invalid("not supported yet: a tangent tip on a loft of three or more sections".into()));
+    }
+    let mut secs = Vec::new();
+    // which segments go on with the drawn curve of the one before, section after section, as a
+    // loft between sections takes them (#17014)
+    let mut joins: Vec<bool> = Vec::new();
+    let mut base = None;
+    for sec in profiles {
+        let ss = require_sketch(doc, st, sec.sketch.0, "sketch")?;
+        let ss = sketch_in_feature_frame(doc, ss, f.component)?;
+        let regions = solidcraft_sketch::merge_regions(&select_profiles(&ss, &sec.profiles)?);
+        let [r] = &regions[..] else { return Err(DocError::Invalid("each loft section must be one profile".into())) };
+        refuse_loft_holes(r)?;
+        joins.extend(surface::section_joins(&ss, &r.outer.segs));
+        secs.push((ss.plane, r.outer.clone()));
+        if base.is_none() {
+            base = Some((ss.clone(), r.clone()));
+        }
+    }
+    let ps = require_sketch(doc, st, pt.sketch.0, "sketch")?;
+    let ps = sketch_in_feature_frame(doc, ps, f.component)?;
+    let id = pt.point.as_deref().unwrap_or_default();
+    let q = ps.sketch.point_by_ref(id).ok_or_else(|| DocError::Unknown(format!("point `{id}` in {}", ps.name)))?;
+    let apex = ps.plane.to_world(q.pos);
+    let Some((ss, r)) = base else { return Err(DocError::Invalid("a loft to a point needs a profile".into())) };
+    // the rails run from the end at the base, through every section on to the point (the boat
+    // hull of #15860)
+    let rails = if rails.is_empty() {
+        Vec::new()
+    } else {
+        let start = r.outer.segs.first().map(|seg| ss.plane.to_world(seg.start())).unwrap_or_default();
+        rail_polylines(doc, st, rails, f.component, start)?
+    };
+    let body = kernel::loft_sections_to_point(&secs, &joins, apex, &rails, kernel_rail_fit(rail_fit))?;
+    Ok(vec![crate::lineage::ProfileRoles::swept(Some(&ss), Some(&r)).tool(body, None)])
 }
 
 /// Collapsing the outline and its holes onto one apex cannot make a manifold solid.
@@ -19778,7 +19862,7 @@ pub(crate) fn hole_spots<'a>(
             } else {
                 None
             };
-            return Ok((vec![HoleSpot { at: start, point: None }], dir, StartReport { moved, problem, shallow: 0 }));
+            return Ok((vec![HoleSpot { at: start, point: None }], dir, StartReport { moved, problem, shallow: 0, exits: Vec::new() }));
         }
     };
     if spots.is_empty() || spots.len() > 10_000 {
@@ -19801,6 +19885,9 @@ pub(crate) struct StartReport {
     problem: Option<String>,
     /// How many spots have a depth too small to cut anything.
     shallow: usize,
+    /// Whether each spot's drill ends on the face it leaves, in spot order. A depth equal to
+    /// the plate is a through hole (#34136). Filled when the tools are built, before the cut.
+    exits: Vec<bool>,
 }
 
 /// Whether a hole's spots that lie inside a body move back to its surface: not for the points
@@ -20377,6 +20464,7 @@ fn hole_feature_tools(
         let prefix = spot.point.map(hole_point_role);
         let free = from_position.then_some(targets.as_slice());
         let reach = hole_reach(vals, st, &spot.at, dir, &diameter, &depth, hole, far, kept_inside, mesh_scope, free, starts_inside, bore, &cut)?;
+        report.exits.push(reach.exits);
         // A depth under the kernel's resolution cuts nothing, whatever the tools' run-on above the
         // face: judged on the hole itself (its radius), never on the size of the bodies about it.
         if depth.is_some() && reach.bottom.abs() <= shallow {
@@ -23561,8 +23649,11 @@ fn feature_tools_with_constructor(
                     "a loft to a point takes no connectors, end angle or strength: remove them, or end the loft on a profile".into(),
                 ));
             }
+            if sections.len() > 2 {
+                return loft_sections_to_point(doc, st, f, sections, rails, *rail_fit);
+            }
             // A profile lofted to a sketch point (an apex), following its guide rails if it has any.
-            let [a, b] = &sections[..] else { return Err(DocError::Invalid("not supported yet: a point section in a loft of more than two".into())) };
+            let [a, b] = &sections[..] else { return Err(DocError::Invalid("a loft to a point needs a profile and the point".into())) };
             let (prof, pt) = if a.point.is_some() { (b, a) } else { (a, b) };
             let ss = require_sketch(doc, st, prof.sketch.0, "sketch")?;
             let ss_framed = sketch_in_feature_frame(doc, ss, f.component)?;
@@ -29767,6 +29858,8 @@ struct ReplayBuilt {
     instances: Vec<std::ops::Range<usize>>,
     axes: Vec<Vec<(Vec3, Vec3)>>,
     reaches: Vec<Vec<f64>>,
+    /// Whether each copy's drill ends on the face it leaves, aligned with `reaches` (#34136).
+    exits: Vec<Vec<bool>>,
     /// Extra regions read while building this source's copies (source tools before moving, or
     /// segments from a sketch point onto its surface hit): must stay clear of earlier pending cuts.
     probe_boxes: Vec<Option<solidcraft_geom::Aabb3>>,
@@ -29944,6 +30037,8 @@ struct ReplayCutEntry<'a> {
     instances: Vec<std::ops::Range<usize>>,
     axes: Vec<Vec<(Vec3, Vec3)>>,
     reaches: Vec<Vec<f64>>,
+    /// Whether each copy's drill ends on the face it leaves, aligned with `reaches`.
+    exits: Vec<Vec<bool>>,
 }
 
 /// Consecutive mutually-disjoint cut sources in [`replay`] sharing the same tool frame and target
@@ -30375,6 +30470,7 @@ fn replay_planned(
         // for material first.
         let mut axes: Vec<Vec<(Vec3, Vec3)>> = Vec::new();
         let mut reaches: Vec<Vec<f64>> = Vec::new();
+        let mut exits: Vec<Vec<bool>> = Vec::new();
         let mut probe_boxes = Vec::new();
         let mut probe_rays = Vec::new();
         if let FeatureKind::Hole { diameter, depth, hole, measure_from, far, .. } = &src.kind {
@@ -30537,6 +30633,7 @@ fn replay_planned(
                     let start = copies.len();
                     let mut on = Vec::with_capacity(count);
                     let mut reach_of = Vec::with_capacity(count);
+                    let mut exit_of = Vec::with_capacity(count);
                     for (moved_spot, prefix) in moved.by_ref().take(count) {
                         let at = starts.next().unwrap_or_else(|| hole_on_surface_in(st, moved_spot, d, hole_scope(src), from_inside));
                         if record_probes && moved_spot != at {
@@ -30557,6 +30654,7 @@ fn replay_planned(
                         let hole = &shifted;
                         reach_of.push(depth.as_ref().map_or(Ok(f64::INFINITY), |e| val(vals, e, Kind::Length))?);
                         let reach = hole_reach(vals, st, &at, d, &diameter, &depth, hole, far, !from_inside, mesh_scope, None, false, bore, &cut)?;
+                        exit_of.push(reach.exits);
                         let tools = match built.as_ref().filter(|b| movable && b.dir == d && b.depth == depth && b.reach.moves_to(&reach)) {
                             Some(b) => {
                                 let to_here = translation(at - b.at);
@@ -30596,6 +30694,7 @@ fn replay_planned(
                     instances.push(start..copies.len());
                     axes.push(on);
                     reaches.push(reach_of);
+                    exits.push(exit_of);
                 }
             }
             cut_slots = slot_stride.unwrap_or(1);
@@ -30660,7 +30759,19 @@ fn replay_planned(
                 instances.push(start..copies.len());
             }
         }
-        Ok(ReplayBuilt { copies, output_slots, output_seeds, tools_per_placement, cut_slots, instances, axes, reaches, probe_boxes, probe_rays })
+        Ok(ReplayBuilt {
+            copies,
+            output_slots,
+            output_seeds,
+            tools_per_placement,
+            cut_slots,
+            instances,
+            axes,
+            reaches,
+            exits,
+            probe_boxes,
+            probe_rays,
+        })
     }
 
     /// Resolve the operation, present targets and scope for `src` against `st`.
@@ -30719,7 +30830,7 @@ fn replay_planned(
         }
         let _frames = ToolFrames::install(doc, src, st);
         let f = &scoped;
-        let ReplayBuilt { copies, output_seeds, cut_slots, instances, axes, reaches, .. } = built;
+        let ReplayBuilt { copies, output_seeds, cut_slots, instances, axes, reaches, exits, .. } = built;
         // A Combine whose tools are all left out (their features are suppressed) changes nothing,
         // and neither do its copies.
         if copies.is_empty() && matches!(src.kind, FeatureKind::Combine { .. }) {
@@ -30778,7 +30889,7 @@ fn replay_planned(
             *total += t + (instances.len() - unsure.len());
         }
         let short = std::cell::Cell::new(None);
-        let unthreaded = hole_threads_copies(doc, vals, st, src, f.id, &axes, &reaches, &short)?;
+        let unthreaded = hole_threads_copies(doc, vals, st, src, f.id, &axes, &reaches, &exits, &short)?;
         if unthreaded > 0 {
             append_warning(warning, format!("{unthreaded} hole copies are not threaded: their walls cannot take the thread"));
         }
@@ -30841,7 +30952,7 @@ fn replay_planned(
         }
         for entry in &batch.entries {
             let short = std::cell::Cell::new(None);
-            let unthreaded = hole_threads_copies(doc, vals, st, entry.src, scoped.id, &entry.axes, &entry.reaches, &short)?;
+            let unthreaded = hole_threads_copies(doc, vals, st, entry.src, scoped.id, &entry.axes, &entry.reaches, &entry.exits, &short)?;
             if unthreaded > 0 {
                 append_warning(warning, format!("{unthreaded} hole copies are not threaded: their walls cannot take the thread"));
             }
@@ -31763,7 +31874,7 @@ fn replay_planned(
                 if let Some(bs) = new_boxes {
                     batch.tool_boxes.extend(bs);
                 }
-                batch.entries.push(ReplayCutEntry { src, mats, instances: shifted, axes: built.axes, reaches: built.reaches });
+                batch.entries.push(ReplayCutEntry { src, mats, instances: shifted, axes: built.axes, reaches: built.reaches, exits: built.exits });
                 continue;
             }
             if let Some(batch) = pending.take() {
@@ -31806,7 +31917,14 @@ fn replay_planned(
                     targets,
                     copies: built.copies,
                     tool_boxes: bs,
-                    entries: vec![ReplayCutEntry { src, mats, instances: built.instances, axes: built.axes, reaches: built.reaches }],
+                    entries: vec![ReplayCutEntry {
+                        src,
+                        mats,
+                        instances: built.instances,
+                        axes: built.axes,
+                        reaches: built.reaches,
+                        exits: built.exits,
+                    }],
                 });
                 continue;
             }
@@ -32144,7 +32262,8 @@ pub use surface::refined_symmetric_uses_half_walls;
 pub(crate) mod tab_slot;
 
 /// Cuts or lists a tapped hole's thread at `spots`, drilled along `dir` as deep as `reaches`
-/// (measured before the hole was cut). `id` names the thread's faces. A `copy` whose spot
+/// (measured before the hole was cut). `exits`, aligned with `reaches`, is true when that depth
+/// ends on the face the drill leaves. `id` names the thread's faces. A `copy` whose spot
 /// has no bore wall missed the material and is skipped; one whose wall cannot take the thread
 /// is left unthreaded and counted in the result. A thread whose depth runs past the wall it
 /// reaches threads that whole wall and sets `short` to that depth and the wall's length, for a warning.
@@ -32158,6 +32277,7 @@ fn hole_threads(
     spots: impl Iterator<Item = Vec3>,
     dir: Vec3,
     reaches: &[f64],
+    exits: &[bool],
     copy: bool,
     collect: Option<&mut TapBatch>,
     short: &std::cell::Cell<Option<(f64, f64)>>,
@@ -32183,7 +32303,7 @@ fn hole_threads(
     let ease = thread::runout(vals, ease_out)?;
     // Everything that can fail is found before anything is cut or listed, so a copy that
     // cannot take the thread is left unthreaded rather than failing the whole feature.
-    let plan = |st: &ModelState, p: Vec3, walls: Vec<(f64, f64, Vec3)>| -> Result<Tapped> {
+    let plan = |st: &ModelState, p: Vec3, walls: Vec<(f64, f64, Vec3)>, reach: f64, leaves: bool| -> Result<Tapped> {
         if pipe && walls.is_empty() {
             return Err(DocError::Invalid("no cylindrical pipe-thread wall remains".into()));
         }
@@ -32226,12 +32346,14 @@ fn hole_threads(
             // Cut from the entry, as deep as `thread_depth` or along the whole wall:
             // at a blind hole's bottom the groove stops clear of it, or fades out
             // before it with a runout. Every piece is found before any is cut. A depth past the
-            // wall it reaches threads that whole wall and is noted for a warning (#30844).
+            // wall it reaches threads that whole wall. A blind hole, or a depth that stops in a
+            // gap, notes that (#30844). A through hole, including one whose depth ends on the
+            // exit face, does not (#34136).
             let reached = stop.and_then(|s| walls.iter().rev().find(|w| s > w.0));
             if let (Some(depth), Some((_, end, _))) = (thread_depth, reached)
-                && depth > end - first + 1e-9
+                && let Some(note) = overrun_thread(depth, first, *end, &walls, reach, leaves)
             {
-                short.set(Some((depth, end - first)));
+                short.set(Some(note));
             }
             let mut on = Vec::new();
             for (lo, hi, wall) in &walls {
@@ -32258,8 +32380,8 @@ fn hole_threads(
         if let Some(depth) = thread_depth {
             let useful = |t: &ThreadInfo| (t.axis_point + t.axis * t.start - p).dot(dir).max((t.axis_point + t.axis * t.end - p).dot(dir));
             let available = threads.last().map_or(0.0, |t| useful(t) - first);
-            if depth > available + 1e-9 {
-                short.set(Some((depth, available)));
+            if let Some(note) = overrun_thread(depth, first, first + available, &walls, reach, leaves) {
+                short.set(Some(note));
             }
             // Stop `depth` past the first wall's start in the drilling direction,
             // independently of the wall probe's position and the cylinder surface's
@@ -32277,7 +32399,8 @@ fn hole_threads(
         }
         Ok(Tapped::Listed(threads))
     };
-    let spots: Vec<(Vec3, f64)> = spots.zip(reaches.iter().copied()).collect();
+    let spots: Vec<(Vec3, f64, bool)> =
+        spots.zip(reaches.iter().copied()).enumerate().map(|(i, (p, reach))| (p, reach, exits.get(i).copied().unwrap_or(false))).collect();
     // Modelled taps lying apart on one body share one cut and one check, however many copies a
     // pattern makes. Every spot is planned on the uncut model first; a spot that cannot be
     // planned, or tools that meet, leave the spots to the one-by-one loop below.
@@ -32288,12 +32411,12 @@ fn hole_threads(
             Some(caller) => caller,
             None => &mut own,
         };
-        for &(p, reach) in &spots {
+        for &(p, reach, leaves) in &spots {
             let walls = parallel_tapped_wall(st, p, dir, r, reach);
             if copy && walls.is_empty() {
                 continue;
             }
-            match plan(st, p, walls) {
+            match plan(st, p, walls, reach, leaves) {
                 Ok(Tapped::Cut(on)) => into.ons.extend(on),
                 _ => into.failed = true,
             }
@@ -32310,12 +32433,12 @@ fn hole_threads(
         }
     }
     let mut skipped = 0;
-    for (p, reach) in spots {
+    for (p, reach, leaves) in spots {
         let walls = parallel_tapped_wall(st, p, dir, r, reach);
         if copy && walls.is_empty() {
             continue;
         }
-        let done = plan(st, p, walls).and_then(|t| match t {
+        let done = plan(st, p, walls, reach, leaves).and_then(|t| match t {
             Tapped::Cut(on) => on.into_iter().try_for_each(|o| {
                 let info = o.info.clone();
                 thread::cut_with_flanks(st, o, (crate::thread_forms::ThreadTip::None, None, None), continuous_flanks, false)?;
@@ -32361,15 +32484,17 @@ fn hole_threads_copies(
     id: u64,
     axes: &[Vec<(Vec3, Vec3)>],
     reaches: &[Vec<f64>],
+    exits: &[Vec<bool>],
     short: &std::cell::Cell<Option<(f64, f64)>>,
 ) -> Result<usize> {
     let modeled = matches!(&src.kind, FeatureKind::Hole { modeled: true, .. });
     let continuous_flanks = !matches!(&src.kind, FeatureKind::Hole { half_turn_flanks: true, .. });
     if modeled && axes.len() > 1 {
         let mut batch = TapBatch::default();
-        for (on, reach) in axes.iter().zip(reaches) {
+        for (i, (on, reach)) in axes.iter().zip(reaches).enumerate() {
             if let Some((_, d)) = on.first() {
-                hole_threads(doc, vals, st, src, id, on.iter().map(|(at, _)| *at), *d, reach, true, Some(&mut batch), short)?;
+                let leaves = exits.get(i).map(Vec::as_slice).unwrap_or(&[]);
+                hole_threads(doc, vals, st, src, id, on.iter().map(|(at, _)| *at), *d, reach, leaves, true, Some(&mut batch), short)?;
             }
         }
         if !batch.failed
@@ -32381,9 +32506,10 @@ fn hole_threads_copies(
         }
     }
     let mut unthreaded = 0;
-    for (on, reach) in axes.iter().zip(reaches) {
+    for (i, (on, reach)) in axes.iter().zip(reaches).enumerate() {
         if let Some((_, d)) = on.first() {
-            unthreaded += hole_threads(doc, vals, st, src, id, on.iter().map(|(at, _)| *at), *d, reach, true, None, short)?;
+            let leaves = exits.get(i).map(Vec::as_slice).unwrap_or(&[]);
+            unthreaded += hole_threads(doc, vals, st, src, id, on.iter().map(|(at, _)| *at), *d, reach, leaves, true, None, short)?;
         }
     }
     Ok(unthreaded)
@@ -35136,7 +35262,8 @@ fn eval_feature_kind(
             // A wall that is there but cannot take the thread leaves the hole unthreaded: say so,
             // as the copies of a tapped hole do.
             let short = std::cell::Cell::new(None);
-            let unthreaded = hole_threads(doc, vals, st, f, f.id, spots.iter().map(|spot| spot.at), dir, &reaches, removed_nothing, None, &short)?;
+            let unthreaded =
+                hole_threads(doc, vals, st, f, f.id, spots.iter().map(|spot| spot.at), dir, &reaches, &report.exits, removed_nothing, None, &short)?;
             warn_short_thread(warning, short.get());
             if unthreaded > 0 {
                 // The wording follows the spot count: one unthreaded spot of several is not the

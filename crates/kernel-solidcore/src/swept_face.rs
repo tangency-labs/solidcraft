@@ -9,7 +9,7 @@
 
 use std::collections::BTreeSet;
 
-use solidcore_record::{Plane, Vec3};
+use solidcore_record::{Plane, Vec2, Vec3};
 use solidcraft_geom::Aabb3;
 use solidcraft_geom::prelude::*;
 
@@ -37,26 +37,34 @@ fn unless_stopped<T>(r: Result<T>) -> Result<Option<T>> {
     }
 }
 
-/// The body that `moved` should be, `None` where `moved` is right as it is: [`trimmed`] for a flat
-/// face that is not turned (`along`, how far it moved along its outward normal), and for one it
-/// cannot tell, or a turned one, `moved` as long as the face came to lie where it can.
+/// The body that `moved` should be, `None` where `moved` is right as it is: [`trimmed`] for flat
+/// faces that are not turned (`along`, how far they moved along their outward normals), and where
+/// that cannot tell, or for a turned one, `moved` as long as no face of it runs through another.
 ///
 /// # Errors
-/// The face ran through another face of `body` and the space it swept cannot be trimmed, or a
+/// A face ran through another face of `body` and the space it swept cannot be trimmed, or a
 /// stop.
-pub(crate) fn settled(op: &str, body: &Body, face: usize, along: Option<f64>, moved: &Body) -> Result<Option<Body>> {
-    let Some(plane) = body.planar_face(face) else { return Ok(None) };
-    if !meets_another(body, face, moved) {
+pub(crate) fn settled(op: &str, body: &Body, faces: &[usize], along: Option<f64>, moved: &Body) -> Result<Option<Body>> {
+    let Some(flat) = faces.iter().map(|&f| Some((f, body.planar_face(f)?))).collect::<Option<Vec<(usize, Plane)>>>() else { return Ok(None) };
+    let mut near = BTreeSet::new();
+    for &f in faces {
+        near.extend(met_by(body, f, faces, moved));
+    }
+    if near.is_empty() {
         return Ok(None);
     }
     if let Some(along) = along {
-        match trimmed(op, body, face, &plane, along, moved)? {
+        match trimmed(op, body, &flat, along, moved)? {
             Swept::Right => return Ok(None),
             Swept::Trimmed(body) => return Ok(Some(*body)),
             Swept::Untold => {}
         }
     }
-    if ran_through(body, face, &plane, moved)? {
+    let mut through = false;
+    for (f, plane) in &flat {
+        through = through || ran_through(body, *f, plane, moved)? || overlaps(body, *f, plane, &near, moved)?;
+    }
+    if through {
         return Err(KernelError::Invalid(format!("{op}: the face would pass through another face of the body; try a smaller distance or angle")));
     }
     Ok(None)
@@ -72,18 +80,24 @@ enum Swept {
     Untold,
 }
 
-/// The body that `moved` should be, where `moved` is `body` with its flat face `face` moved by
-/// `along` its outward normal and the face ran through, or onto, faces of `body` it is not
-/// beside. Untold where the face's neighbours do not run square to it (a drafted pocket).
+/// The body that `moved` should be, where `moved` is `body` with its flat faces `flat` moved by
+/// `along` their outward normals and one ran through, or onto, faces of `body` it is not
+/// beside. Untold where a face's neighbours do not run square to it (a drafted pocket), or two
+/// of the faces sweep one space.
 ///
 /// # Errors
 /// The move cuts the body into more pieces than it had, or a stop.
-fn trimmed(op: &str, body: &Body, face: usize, plane: &Plane, along: f64, moved: &Body) -> Result<Swept> {
-    let Some(sheet) = unless_stopped(crate::surfaces::face_sheet(body, face))? else { return Ok(Swept::Untold) };
-    let Some(swept) = unless_stopped(crate::offset_backend::thicken(&sheet, along, false))? else { return Ok(Swept::Untold) };
-    let (Some(before), Some(space), Some(after)) =
-        (unless_stopped(body.measured_volume())?, unless_stopped(swept.measured_volume())?, unless_stopped(moved.measured_volume())?)
-    else {
+fn trimmed(op: &str, body: &Body, flat: &[(usize, Plane)], along: f64, moved: &Body) -> Result<Swept> {
+    let mut spaces = Vec::with_capacity(flat.len());
+    let mut space = 0.0;
+    for (face, _) in flat {
+        let Some(sheet) = unless_stopped(crate::surfaces::face_sheet(body, *face))? else { return Ok(Swept::Untold) };
+        let Some(swept) = unless_stopped(crate::offset_backend::thicken(&sheet, along, false))? else { return Ok(Swept::Untold) };
+        let Some(volume) = unless_stopped(swept.measured_volume())? else { return Ok(Swept::Untold) };
+        space += volume;
+        spaces.push((*face, sheet, swept));
+    }
+    let (Some(before), Some(after)) = (unless_stopped(body.measured_volume())?, unless_stopped(moved.measured_volume())?) else {
         return Ok(Swept::Untold);
     };
     let same = |a: f64, b: f64| (a - b).abs() <= SWEPT_SHARE * space + BODY_SHARE * before;
@@ -91,18 +105,33 @@ fn trimmed(op: &str, body: &Body, face: usize, plane: &Plane, along: f64, moved:
         return Ok(Swept::Untold);
     }
     let how = if along < 0.0 { BoolOp::Cut } else { BoolOp::Union };
-    let Some(Some(made)) = unless_stopped(crate::boolean(body, &swept, how))? else { return Ok(Swept::Untold) };
+    let mut made: Option<Body> = None;
+    for (face, sheet, swept) in &spaces {
+        let from = made.as_ref().unwrap_or(body);
+        let Some(Some(step)) = unless_stopped(crate::boolean(from, swept, how))? else { return Ok(Swept::Untold) };
+        // A face of `body` as it is numbered in `from`.
+        let now = |f: usize| match &made {
+            None => Some(f),
+            Some(made) => made.history()?.faces.iter().position(|p| p.origins.contains(&FaceOrigin::Face { operand: 0, face: f })),
+        };
+        let named = crate::delete_face::on_neighbours(from, step, |g| source(body, *face, sheet, swept, g).and_then(now))?;
+        let Some(named) = named else { return Ok(Swept::Untold) };
+        made = Some(match &made {
+            None => named,
+            Some(prev) => crate::record::after(named, prev, &crate::record::counts(&[body])),
+        });
+    }
+    let Some(made) = made else { return Ok(Swept::Untold) };
     let Some(volume) = unless_stopped(made.measured_volume())? else { return Ok(Swept::Untold) };
-    if same(volume, after) && !lands_on_another(body, face, &plane.offset(along)) {
+    if same(volume, after) && !flat.iter().any(|(face, plane)| lands_on_another(body, *face, &plane.offset(along))) {
         return Ok(Swept::Right);
     }
     if made.material_region_count() > body.material_region_count() {
         return Err(KernelError::Invalid(format!("{op}: the face would cut the body into separate pieces; try a smaller distance")));
     }
-    let named = crate::delete_face::on_neighbours(body, made, |g| source(body, face, &sheet, &swept, g))?;
-    let Some(named) = named else { return Ok(Swept::Untold) };
-    let history = named.history().cloned();
-    Ok(Swept::Trimmed(Box::new(crate::offset_backend::moved_faces(named, history, body, &[face]))))
+    let faces: Vec<usize> = flat.iter().map(|(face, _)| *face).collect();
+    let history = made.history().cloned();
+    Ok(Swept::Trimmed(Box::new(crate::offset_backend::moved_faces(made, history, body, &faces))))
 }
 
 /// The faces of `moved` that the history says are pieces of `face`.
@@ -112,24 +141,79 @@ fn pieces(moved: &Body, face: usize) -> Vec<usize> {
     history.faces.iter().enumerate().filter(|(_, f)| f.origins.iter().any(is_face)).map(|(i, _)| i).collect()
 }
 
-/// Whether the box from `face` to where it moved meets the box of a face of `body` that is not
-/// beside it. A body whose faces have no boxes is taken to.
-fn meets_another(body: &Body, face: usize, moved: &Body) -> bool {
-    let (Some(boxes), Some(after)) = (body.face_boxes(), moved.face_boxes()) else { return true };
-    let Some(at) = boxes.get(face) else { return true };
-    let mut swept = *at;
+/// The box from `face` to where it moved. `None` where the faces have no boxes.
+fn swept_box(body: &Body, face: usize, moved: &Body) -> Option<Aabb3> {
+    let after = moved.face_boxes()?;
+    let mut swept = *body.face_boxes()?.get(face)?;
     for to in pieces(moved, face).into_iter().filter_map(|f| after.get(f)) {
         swept.add(to.min);
         swept.add(to.max);
     }
+    Some(swept)
+}
+
+/// The faces of `body`, other than the moved ones and those beside `face`, whose boxes meet the
+/// box from `face` to where it moved; all of them where the faces have no boxes.
+fn met_by(body: &Body, face: usize, faces: &[usize], moved: &Body) -> Vec<usize> {
     let beside: BTreeSet<usize> = body.record().edges.iter().map(faces_of).filter(|f| f.contains(&face)).flatten().collect();
+    let others = (0..body.face_count()).filter(|f| !faces.contains(f) && !beside.contains(f));
+    let (Some(boxes), Some(swept)) = (body.face_boxes(), swept_box(body, face, moved)) else { return others.collect() };
     let tol = body.tolerance();
     let apart = |b: &Aabb3| {
         [(b.min.x, b.max.x, swept.min.x, swept.max.x), (b.min.y, b.max.y, swept.min.y, swept.max.y), (b.min.z, b.max.z, swept.min.z, swept.max.z)]
             .iter()
             .any(|&(lo, hi, from, to)| lo > to + tol || from > hi + tol)
     };
-    boxes.iter().enumerate().any(|(f, b)| f != face && !beside.contains(&f) && !apart(b))
+    others.filter(|&f| boxes.get(f).is_none_or(|b| !apart(b))).collect()
+}
+
+/// Directions near the moved face's normal, leaning in its plane, that lines are drawn along: off
+/// the walls of the part, which mostly run along the normal.
+const LEANS: [(f64, f64); 2] = [(0.0131, 0.0173), (-0.0191, 0.0117)];
+
+/// Whether faces of `moved` run through each other where `face` moved: on a line past the moved
+/// face, or past one of the faces `near` where it comes closest to the moved one or to the middle
+/// of its way, the part takes a place away twice or fills it twice
+/// ([`solidcore_ops::probe::Probe::layers_along`]). Both leaning lines there must say so, and
+/// `body` itself must not, or it is no fault of the move.
+fn overlaps(body: &Body, face: usize, plane: &Plane, near: &BTreeSet<usize>, moved: &Body) -> Result<bool> {
+    let mut from = Vec::new();
+    for f in pieces(moved, face) {
+        from.extend(unless_stopped(moved.point_inside_face(f))?);
+        for (i, _) in moved.record().edges.iter().enumerate().filter(|(_, e)| faces_of(e).contains(&f)) {
+            from.extend(unless_stopped(crate::curvature_comb::edge_middle(moved, i))?.flatten());
+        }
+    }
+    from.extend(swept_box(body, face, moved).map(|b| (b.min + b.max) * 0.5));
+    let mut places = from.clone();
+    for &g in near {
+        for p in &from {
+            let closest = unless_stopped(body.closest_to_point(&[g], &[], [p.x, p.y, p.z]))?.flatten();
+            places.extend(closest.map(|c| Vec3::from(c.to)));
+        }
+    }
+    let reach = 2.0 * (body.size() + moved.size());
+    let twice = |b: &Body, p: Vec3, lean: (f64, f64)| -> Result<Option<bool>> {
+        let form = b.ops_body_result("a moved face's check", || KernelError::Failed("a mesh has no faces to check".into()))?;
+        let (ops, order) = &*form;
+        let along = plane.normal() + plane.dir_to_world(Vec2::new(lean.0, lean.1));
+        let layers = ops
+            .probe(order, "a moved face's check", |probe| probe.layers_along([p.x, p.y, p.z], [along.x, along.y, along.z], reach))
+            .map_err(|e| crate::body::ops_failure("a moved face's check", e))?;
+        Ok(layers.map(|[least, most]| least < 0 || most > 1))
+    };
+    for p in places {
+        let mut said = 0;
+        for lean in LEANS {
+            if unless_stopped(twice(moved, p, lean))?.flatten() == Some(true) && unless_stopped(twice(body, p, lean))?.flatten() == Some(false) {
+                said += 1;
+            }
+        }
+        if said == LEANS.len() {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether the moved face came to lie where it cannot. Where it moved into the body it takes

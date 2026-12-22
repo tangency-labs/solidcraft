@@ -474,6 +474,47 @@ fn a_drafted_or_turned_floor_through_the_underside_is_refused() {
     assert!(volume(&moved(&drafted, -4.0, 0.0).unwrap()) < volume(&drafted));
 }
 
+/// #36367 review: what the floor passes lies in the space it swept though the floor itself is back
+/// in the material. A bore (radius 1 at z 2.5) under a floor that turns 2 degrees or under
+/// drafted walls, and a ball-shaped hollow, are refused; the same moves with nothing under the
+/// floor build.
+#[test]
+fn a_floor_turned_or_drafted_past_a_bore_or_past_a_hollow_is_refused() {
+    let walls = [Vec3::new(17.0, 25.0, 12.0), Vec3::new(31.0, 25.0, 12.0)];
+    let bore = cylinder(Vec3::new(-1.0, 25.0, 2.5), Vec3::X, 1.0, 62.0).unwrap();
+    let bored = boolean(&pocketed(), &bore, BoolOp::Cut).unwrap().unwrap();
+    let draft = |b: &Body| crate::draft(b, &walls, &Plane { origin: Vec3::Z * 20.0, ..Plane::XY }, Vec3::Z, 6_f64.to_radians()).unwrap();
+    let ball = crate::sphere(Vec3::new(24.0, 25.0, 2.5), 1.5).unwrap();
+    let hollow = boolean(&pocketed(), &ball, BoolOp::Cut).unwrap().unwrap();
+    let floor = Vec3::new(24.0, 25.0, 5.0);
+    let moved = |b: &Body, by: f64, turn: f64| crate::transform_face(b, floor, Vec3::Z * by, floor, Vec3::Y, turn.to_radians());
+    for (b, by, turn) in [(&bored, -4.2, 2.0), (&draft(&bored), -4.5, 0.0), (&hollow, -4.5, 0.0)] {
+        let e = moved(b, by, turn).map(|r| r.measured_volume()).unwrap_err().to_string();
+        assert!(e.contains("the face would pass through another face of the body"), "{by} {turn}: {e}");
+    }
+    // clear of the bore and the hollow, or with neither there
+    for (b, by, turn) in
+        [(&bored, -0.5, 2.0), (&draft(&bored), -1.0, 0.0), (&hollow, -0.5, 0.0), (&pocketed(), -4.2, 2.0), (&draft(&pocketed()), -4.5, 0.0)]
+    {
+        assert!(moved(b, by, turn).is_ok(), "{by} {turn}");
+    }
+}
+
+/// #36367 review: two pockets' floors moved together past one bore. Each takes away 10 x 10 x 4.5
+/// less the 10 mm of bore it passed: 60000 - 2 x 1500 - 2 x 450 - pi x (60 - 20).
+#[test]
+fn two_floors_offset_together_past_a_bore_count_it_once() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(60.0, 50.0, 20.0)).unwrap();
+    let cut = |a: &Body, b: &Body| boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+    let pocket = |x: f64| box_solid(Vec3::new(x, 20.0, 5.0), Vec3::new(x + 10.0, 30.0, 30.0)).unwrap();
+    let bore = cylinder(Vec3::new(-1.0, 25.0, 2.5), Vec3::X, 1.0, 62.0).unwrap();
+    let b = cut(&cut(&cut(&block, &pocket(10.0)), &pocket(40.0)), &bore);
+    let r = crate::offset_faces(&b, &[Vec3::new(15.0, 25.0, 5.0), Vec3::new(45.0, 25.0, 5.0)], -4.5).unwrap();
+    let want = 60000.0 - 3000.0 - 900.0 - 40.0 * std::f64::consts::PI;
+    assert!((r.measured_volume().unwrap() - want).abs() < 1e-6, "{} not {want}", r.measured_volume().unwrap());
+    r.history().unwrap().check(&r, &[&b]).unwrap();
+}
+
 /// A narrow annular end must be picked on its exact trims, independently of the body's length
 /// (and hence the chord tolerance of the old picking mesh).
 #[test]
