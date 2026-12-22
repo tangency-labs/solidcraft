@@ -30,13 +30,16 @@ fn at_wires(plains: &[Plain], gs: &[f64]) -> Result<Vec<Point3>> {
 
 /// `station` moved so that its points guided by three or more rails (`pairs`: each guided
 /// point, at wire parameter `gs`, with its rail's point) land on the rails. `normal` is the
-/// station's plane's unit normal and `size` the loft's size (module docs).
+/// station's plane's unit normal and `size` the loft's size (module docs). `leaning` counts each
+/// guided point's part along the normal twice, as it was before that was mended, for a caller
+/// that keeps an older loft's shape.
 pub(super) fn warp_station(
     station: &[Plain],
     gs: &[f64],
     pairs: &[(Point3, Point3)],
     normal: Vec3,
     size: f64,
+    leaning: bool,
 ) -> Result<Vec<Plain>> {
     let n = pairs.len() as f64;
     let (a_sum, q_sum) = pairs
@@ -65,7 +68,11 @@ pub(super) fn warp_station(
         ss += s * s;
         st += s * t;
         tt += t * t;
-        let across = *q - q_mid - normal * d.dot(normal);
+        let across = if leaning {
+            *q - q_mid
+        } else {
+            *q - q_mid - normal * d.dot(normal)
+        };
         bs += across * s;
         bt += across * t;
     }
@@ -437,7 +444,7 @@ mod tests {
         let at = at_wires(&station, &gs).unwrap();
         let targets = [at[0], at[1] + Vec3::new(0.0, 3.0, 0.0), at[2], at[3]];
         let pairs: Vec<(Point3, Point3)> = at.iter().copied().zip(targets).collect();
-        let warped = warp_station(&station, &gs, &pairs, Vec3::Z, 20.0).unwrap();
+        let warped = warp_station(&station, &gs, &pairs, Vec3::Z, 20.0, false).unwrap();
         for (got, want) in at_wires(&warped, &gs).unwrap().iter().zip(targets) {
             assert!(got.distance(want) < 1e-9, "{got:?} against {want:?}");
         }
@@ -492,7 +499,7 @@ mod tests {
         let normal = Vec3::new(0.0, 0.5, 0.75f64.sqrt());
         for step in [Vec3::ZERO, Vec3::new(1.0, -2.0, 3.0)] {
             let pairs: Vec<(Point3, Point3)> = at.iter().map(|p| (*p, *p + step)).collect();
-            let warped = warp_station(&station, &gs, &pairs, normal, 20.0).unwrap();
+            let warped = warp_station(&station, &gs, &pairs, normal, 20.0, false).unwrap();
             for (got, from) in warped[0].points.iter().zip(&station[0].points) {
                 assert!(got.distance(*from + step) < 1e-12, "{got:?} from {from:?}");
             }

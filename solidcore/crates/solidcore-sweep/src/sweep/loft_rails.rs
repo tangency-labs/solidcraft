@@ -224,6 +224,11 @@ pub struct RailLoftOptions {
     /// The most wires, sections and stations together, the loft is skinned through: a
     /// resource bound ([`DEFAULT_MAX_WIRES`]).
     pub max_wires: usize,
+    /// Whether stations warped along three or more rails lean where their guided points lie
+    /// across the loft's direction, as they did before that was mended (the walls beside such a
+    /// section then tilt off it): for a caller that keeps the shape of a loft it made then. Off,
+    /// every station's guided points land on the rails.
+    pub leaning_warp: bool,
 }
 
 impl RailLoftOptions {
@@ -238,6 +243,7 @@ impl RailLoftOptions {
             cap: false,
             tolerance: Tolerance::Absolute(tolerance),
             max_wires: DEFAULT_MAX_WIRES,
+            leaning_warp: false,
         }
     }
 
@@ -853,7 +859,8 @@ pub fn refine_for_rails(
 /// [`loft_rails`] warps its stations (module docs): `pairs` holds each guided point, at wire
 /// parameter `gs` (the curve's index plus the fraction of its parameter range), with its rail's
 /// point; `normal` is the station's plane's normal and `size` the loft's size. The curves keep
-/// their degree, knots and weights; give them spans first ([`refine_for_rails`]).
+/// their degree, knots and weights; give them spans first ([`refine_for_rails`]). `leaning` is
+/// [`RailLoftOptions::leaning_warp`].
 ///
 /// # Errors
 ///
@@ -866,6 +873,7 @@ pub fn warp_rail_station(
     pairs: &[(Point3, Point3)],
     normal: Vec3,
     size: f64,
+    leaning: bool,
 ) -> Result<Vec<SectionCurve>> {
     let finite = |p: &Point3| p.x.is_finite() && p.y.is_finite() && p.z.is_finite();
     if !(3..=MAX_RAILS).contains(&pairs.len())
@@ -884,7 +892,7 @@ pub fn warp_rail_station(
         .unitize()
         .map_err(|_| invalid("a station's plane's normal of no length"))?;
     let plains = station.iter().map(plain_of).collect::<Result<Vec<_>>>()?;
-    Ok(warp_station(&plains, gs, pairs, normal, size)?
+    Ok(warp_station(&plains, gs, pairs, normal, size, leaning)?
         .iter()
         .map(section_curve)
         .collect())
@@ -1619,7 +1627,14 @@ impl<'a> Loft<'a> {
         }
         let moved = if pairs.len() >= 3 {
             let plains: Vec<Plain> = station.iter().map(|(c, _)| c.clone()).collect();
-            warp_station(&plains, &gs, &pairs, normal, self.size)?
+            warp_station(
+                &plains,
+                &gs,
+                &pairs,
+                normal,
+                self.size,
+                self.opts.leaning_warp,
+            )?
         } else {
             let map = match pairs.as_slice() {
                 // nothing to turn or size about: the station moves with the rail
@@ -2501,7 +2516,7 @@ mod tests {
         let gs = [0.0, 1.0, 2.0, 3.0];
         let corners: Vec<Point3> = gs.iter().map(|&g| wire_at(&refined, g)).collect();
         let half: Vec<(Point3, Point3)> = corners.iter().map(|&p| (p, p * 0.5)).collect();
-        let warped = warp_rail_station(&refined, &gs, &half, Vec3::Z, 20.0).unwrap();
+        let warped = warp_rail_station(&refined, &gs, &half, Vec3::Z, 20.0, false).unwrap();
         for (a, b) in refined.iter().zip(&warped) {
             for (p, q) in a.points.iter().zip(&b.points) {
                 assert!(
@@ -2513,15 +2528,15 @@ mod tests {
         }
         let mut pulled = half.clone();
         pulled[0].1 = Point3::new(3.0, 3.0, 0.0);
-        let warped = warp_rail_station(&refined, &gs, &pulled, Vec3::Z, 20.0).unwrap();
+        let warped = warp_rail_station(&refined, &gs, &pulled, Vec3::Z, 20.0, false).unwrap();
         for (&g, (_, q)) in gs.iter().zip(&pulled) {
             assert!(wire_at(&warped, g).distance(*q) < 1e-9);
         }
         // two rails do not warp a station
-        assert!(warp_rail_station(&refined, &gs[..2], &half[..2], Vec3::Z, 20.0).is_err());
+        assert!(warp_rail_station(&refined, &gs[..2], &half[..2], Vec3::Z, 20.0, false).is_err());
         // a normal not finite is refused, not turned into points not finite
         let nan = Vec3::new(f64::NAN, 0.0, 1.0);
-        assert!(warp_rail_station(&refined, &gs, &half, nan, 20.0).is_err());
+        assert!(warp_rail_station(&refined, &gs, &half, nan, 20.0, false).is_err());
         // a line whose knots span nothing is not a curve to refine
         let mut flat = square[0].clone();
         flat.knots = vec![0.0; 4];
