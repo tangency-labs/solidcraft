@@ -2623,7 +2623,7 @@ fn conditional_selection_fields_stop_picking_when_hidden_or_disabled() {
 
 #[test]
 fn annotated_and_reserved_lists_become_selection_fields() {
-    use crate::selection::{BODIES, EDGES, EXTERNAL_POINTS, FACES, PROFILES, SKETCH_LINES};
+    use crate::selection::{BODIES, EDGES, EXTERNAL_POINTS, FACES, PROFILES, SKETCH_LINES, SNAP_POINTS, VERTICES};
     let fields = form(&pick_schema()).expect("drawn");
     let kinds: Vec<(&str, &Kind)> = fields.iter().map(|(f, _)| (f.key.as_str(), &f.kind)).collect();
     assert_eq!(kinds[0], ("edges", &Kind::Selection { accept: EDGES, min: 1, max: None, names: false }));
@@ -2636,6 +2636,26 @@ fn annotated_and_reserved_lists_become_selection_fields() {
         matches!(form(&every).unwrap()[0].0.kind, Kind::Selection { accept, .. } if accept == PROFILES | EDGES | FACES | BODIES | EXTERNAL_POINTS | SKETCH_LINES),
         "each category is its pick kind"
     );
+    let points = json!({"type":"object","properties":{"corners":{"type":"array","minItems":2,
+        "x-solidcraft-selection":{"version":1,"accept":["vertex"]}}}});
+    assert_eq!(
+        form(&points).unwrap()[0].0.kind,
+        Kind::Selection { accept: VERTICES | SNAP_POINTS, min: 2, max: None, names: false },
+        "a vertex field takes vertices and the snap points hovering wakes (a hole's centre)"
+    );
+    // What the field's own picker takes is what the engine's check accepts: a point on no body
+    // (the origin, a sketch line's middle) as a vertex with an empty body, never a component's
+    // origin as a construction point.
+    let field = &form(&points).unwrap()[0].0;
+    let input = selection_input(field, &[]);
+    let loose = crate::viewport::Hit::Vertex { body: String::new(), point: cad_values::Vec3::new(5.0, 0.0, 0.0) };
+    assert_eq!(
+        input.accepts(&loose, None, |_, _| false),
+        Some(Sel::Vertex { body: String::new(), point: cad_values::Vec3::new(5.0, 0.0, 0.0) }),
+        "a point on no body is taken as a vertex"
+    );
+    let origin = crate::viewport::Hit::ConstructionPoint { name: solidcraft_engine::origins::key(&[1], "O"), feature: None };
+    assert_eq!(input.accepts(&origin, None, |_, _| false), None, "a component's origin is no vertex");
     // The lists the manifest reserves are selection fields without the annotation.
     let reserved = |key: &str, items: Value| {
         let mut property = json!({"type":"array"});
@@ -3604,6 +3624,9 @@ fn plugin_dialog_reopen_remembers_dragged_window_position() {
     h.app.plugin_menu.listed = vec![listed("gears", vec![entry("spur", "edit", json!([])), entry("hex", "edit", json!([]))])];
     h.app.plugin_menu.loaded = true;
     open_entry(&mut h.app, 0, 0);
+    // No preview: its answer (a refusal, the test's package has no folder) puts a status row over
+    // the fields on whichever frame it lands, on a loaded machine under the click on Cancel.
+    h.app.plugin_menu.dialogs.last_mut().unwrap().preview = false;
     h.frames(4);
     let dialog = h.app.plugin_menu.dialog().unwrap();
     let (first_serial, first_id) = (dialog.id, dialog_window_id(dialog, true));
@@ -4710,6 +4733,80 @@ mod native {
         assert!(opened(&h).is_some(), "opens when its design is back in front");
         assert!(h.app.plugin_menu.panel_runs.is_empty());
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// What a docked panel's event sends to [`run_panel`].
+    fn panel_call(event: &str, path: &str, value: Value) -> Value {
+        let event = json!({"panel": "setup", "event": event, "path": path, "row": null, "value": value});
+        json!({"approval": "reviewed", "params": event, "ui_event": event})
+    }
+
+    /// The waiting panel runs in the order they run: the event's path and its value.
+    fn waiting_panel_calls(h: &crate::scenario::Harness) -> Vec<(String, Value)> {
+        let event = |r: &solidcraft_control::ControlRequest| r.params["params"]["params"].clone();
+        h.app.control_held.iter().map(|r| (event(r)["path"].as_str().unwrap().to_owned(), event(r)["value"].clone())).collect()
+    }
+
+    /// #33497: while a change of a panel's field waits its turn, a newer change of that field
+    /// replaces it, so quick changes run the plugin once, for the latest value, and never fill
+    /// the queue.
+    #[test]
+    fn quick_changes_of_a_panel_field_wait_as_one_run_for_the_latest_value() {
+        let mut h = crate::scenario::Harness::new();
+        for step in 0..40 {
+            run_panel(&mut h.app, "sample.set".into(), panel_call("change", "/depth", json!(step))).expect("the queue never fills");
+        }
+        assert_eq!(waiting_panel_calls(&h), [("/depth".to_owned(), json!(39))]);
+        assert_eq!((h.app.plugin_menu.panel_runs.len(), h.app.plugin_menu.pending.len()), (1, 1));
+        let request = h.app.control_held.front().unwrap();
+        assert_eq!(request.params["params"]["ui_event"], request.params["params"]["params"], "the run and its event agree");
+        // Once the run has left the queue, the next change waits as a run of its own.
+        let started = h.app.control_held.pop_front().unwrap();
+        run_panel(&mut h.app, "sample.set".into(), panel_call("change", "/depth", json!(40))).unwrap();
+        assert_eq!(started.params["params"]["params"]["value"], json!(39));
+        assert_eq!(waiting_panel_calls(&h), [("/depth".to_owned(), json!(40))]);
+        assert_eq!(h.app.plugin_menu.panel_runs.len(), 2);
+    }
+
+    /// #33497: only a change waiting last in the queue is replaced, by a change of the same
+    /// field: presses, other fields, other panels, other entries, other approvals and anything
+    /// queued in between keep their runs and their order.
+    #[test]
+    fn a_panel_change_replaces_no_other_waiting_run() {
+        let mut h = crate::scenario::Harness::new();
+        let send = |h: &mut crate::scenario::Harness, command: &str, params: Value| run_panel(&mut h.app, command.into(), params).unwrap();
+        let depth = |value: i32| panel_call("change", "/depth", json!(value));
+        send(&mut h, "sample.set", depth(1));
+        send(&mut h, "sample.go", panel_call("press", "go", Value::Null));
+        send(&mut h, "sample.go", panel_call("press", "go", Value::Null));
+        send(&mut h, "sample.set", depth(2));
+        send(&mut h, "sample.set", panel_call("change", "/width", json!(3)));
+        send(&mut h, "sample.set", depth(4));
+        let expected =
+            [("/depth", json!(1)), ("go", Value::Null), ("go", Value::Null), ("/depth", json!(2)), ("/width", json!(3)), ("/depth", json!(4))];
+        assert_eq!(waiting_panel_calls(&h), expected.map(|(path, value)| (path.to_owned(), value)));
+        let mut other_panel = depth(5);
+        other_panel["params"]["panel"] = json!("tools");
+        other_panel["ui_event"]["panel"] = json!("tools");
+        send(&mut h, "sample.set", other_panel);
+        send(&mut h, "sample.other", depth(6));
+        let mut other_approval = depth(7);
+        other_approval["approval"] = json!("updated");
+        send(&mut h, "sample.other", other_approval.clone());
+        assert_eq!(h.app.control_held.len(), 9);
+        // A request of someone else's came in between.
+        let (request, _reply) = solidcraft_control::ControlRequest::new("engine.execute", json!({"command": "solid.box", "params": {}}));
+        h.app.control_held.push_back(request);
+        send(&mut h, "sample.other", other_approval.clone());
+        assert_eq!(h.app.control_held.len(), 11);
+        // A cancelled run is answered as cancelled: it takes no new value.
+        h.app.control_held.back().unwrap().ticket.cancel();
+        send(&mut h, "sample.other", other_approval.clone());
+        assert_eq!(h.app.control_held.len(), 12);
+        // Another design's change is a run of its own.
+        crate::documents::open_tab(&mut h.app, solidcraft_engine_app::session()).unwrap();
+        send(&mut h, "sample.other", other_approval);
+        assert_eq!(h.app.control_held.len(), 13);
     }
 
     /// #29069: a plugin panel action whose entry returns `invalid-input` (such as clicking an
@@ -6446,4 +6543,34 @@ fn every_plugin_dialog_message_has_text() {
     missing.sort_unstable();
     missing.dedup();
     assert!(missing.is_empty(), "no text for {missing:?}");
+}
+
+/// A plugin preview waits for its inputs to stand still on the clock the frames are drawn on, not
+/// the wall clock (#34316): a scripted run settles in the same frames however loaded the machine
+/// is, and an open plugin dialog at rest stops redrawing. On the wall clock the wait outlived the
+/// harness's simulated second, so the dialog redrew every frame of it (21 frames at rest) and the
+/// count varied with load.
+#[test]
+fn a_plugin_dialog_at_rest_stops_redrawing_on_the_frame_clock() {
+    let mut form = entry("pocket", "edit", json!([]));
+    form.input_schema = json!({"type":"object","properties":{"safe_z":{"type":"number","title":"Safe height","default":10,"unit":"mm"}}});
+    let mut h = crate::scenario::Harness::new();
+    h.app.plugin_menu.listed = vec![listed("cam", vec![form])];
+    h.app.plugin_menu.loaded = true;
+    open_entry(&mut h.app, 0, 0);
+    // The form previews, so the dialog first waits for its inputs to stand still: without that
+    // wait the settle check below would pass with nothing to settle.
+    let waiting = (0..6).filter(|_| {
+        h.frame();
+        h.app.preview.busy
+    });
+    assert!(waiting.count() > 0, "the plugin preview waits for its inputs to stand still");
+    // Each frame waits for the preview worker's answer, so only the quiet wait counts.
+    let busy = (0..30).take_while(|_| {
+        h.frames_after_preview(1);
+        h.app.preview.busy
+    });
+    assert!(busy.count() < 30, "the preview settles within 30 frames (0.5 s of frame time)");
+    let rest = h.frames_at_rest(1.0, 0.016);
+    assert!(rest <= 2, "{rest} frames drawn in a second at rest");
 }

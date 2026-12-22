@@ -6,6 +6,7 @@ use schemars::{JsonSchema, Schema, SchemaGenerator, json_schema};
 use serde::de::Error as _;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
+use solidcraft_doc::drawing::centre_line::ENDS;
 use std::borrow::Cow;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -52,6 +53,32 @@ pub struct LineParams {
 pub struct EditParams {
     pub line: LineId,
     pub overshoot_mm: f64,
+    /// The one end to set, as a drag on it does; with none, both.
+    #[serde(default)]
+    pub end: Option<LineEnd>,
+}
+
+/// One end of a centre line, by its name in [`ENDS`] (`a`, `b`): its index there.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct LineEnd(pub usize);
+
+impl<'de> Deserialize<'de> for LineEnd {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let must = || D::Error::custom(format!("must be one of {}", ENDS.join(", ")));
+        match Value::deserialize(d)? {
+            Value::String(s) => ENDS.iter().position(|end| *end == s).map(LineEnd).ok_or_else(must),
+            _ => Err(must()),
+        }
+    }
+}
+
+impl JsonSchema for LineEnd {
+    fn schema_name() -> Cow<'static, str> {
+        "DrawingCentreLineEnd".into()
+    }
+    fn json_schema(_: &mut SchemaGenerator) -> Schema {
+        json_schema!({"description": "A centre line's end: past point a or past point b", "type": "string", "enum": ENDS})
+    }
 }
 
 #[derive(Debug, Serialize, JsonSchema)]

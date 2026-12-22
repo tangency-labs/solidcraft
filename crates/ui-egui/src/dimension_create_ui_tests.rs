@@ -3025,6 +3025,48 @@ fn edit_dimensions_shows_an_extrudes_distance_to_drag_or_type() {
     assert_eq!(h.app.viewport.edit_feature, None);
 }
 
+/// A click on a value shown on the model opens its box with the value selected: typing replaces
+/// it rather than adding to it (T-7754).
+#[test]
+fn a_value_box_opened_on_the_model_selects_its_value() {
+    let (mut h, distance) = plate_values_shown();
+    for typed in ["8", "6"] {
+        let text = crate::scenario::handle_at(&format!("feature_value_text:{distance}")).unwrap();
+        h.step(&json!({"click": [text.x, text.y]})).unwrap();
+        h.frames(2);
+        assert!(crate::feature_dims::editing(), "a click on the value opens the box");
+        h.step(&json!({"text": typed})).unwrap();
+        h.step(&json!({"key": "Enter"})).unwrap();
+        h.settle();
+        assert_eq!(plate_height(&h), typed.parse::<f64>().unwrap(), "typing {typed} replaced the value, each time the box opens");
+    }
+}
+
+/// A value box on the model opened, closed with Escape before anything is typed, and opened
+/// again still has its value selected: typing 8 makes the value 8, not "12mm8" (T-7754).
+#[test]
+fn a_value_box_reopened_after_escape_selects_its_value_again() {
+    let (mut h, distance) = plate_values_shown();
+    let before = plate_height(&h);
+    assert_ne!(before, 8.0, "the plate starts at another height");
+    let open = |h: &mut Harness| {
+        let text = crate::scenario::handle_at(&format!("feature_value_text:{distance}")).unwrap();
+        h.step(&json!({"click": [text.x, text.y]})).unwrap();
+        h.frames(2);
+        assert!(crate::feature_dims::editing(), "a click on the value opens the box");
+    };
+    open(&mut h);
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.settle();
+    assert!(!crate::feature_dims::editing(), "Escape closes the box");
+    assert_eq!(plate_height(&h), before, "Escape leaves the value as it was");
+    open(&mut h);
+    h.step(&json!({"text": "8"})).unwrap();
+    h.step(&json!({"key": "Enter"})).unwrap();
+    h.settle();
+    assert_eq!(plate_height(&h), 8.0, "typing 8 into the reopened box replaced the value");
+}
+
 /// The Selection mode menu's "Show dimensions on click" row, ticked or not.
 fn dimensions_on_click_row(h: &Harness) -> crate::ui_kit::Item {
     crate::context_menu::items(&h.app, &crate::context_menu::Target::SelectionMode)
@@ -3200,6 +3242,60 @@ fn ctrl_drags_a_feature_value_free_of_the_step_and_alt_leaves_it() {
     let free = plate_height(&h);
     assert!(free > height, "the drag up raised the plate: {height} to {free}");
     assert!((free / 5.0 - (free / 5.0).round()).abs() > 1e-3, "free of the 5 mm step: {free}");
+}
+
+/// A click on a face of a body nobody named does not work its face names out on the window thread:
+/// nothing shows at first, and the values of the face's own feature once a thread has worked the
+/// names out. A click elsewhere meanwhile drops the wait.
+#[test]
+fn a_click_on_a_body_nobody_named_shows_its_values_once_the_names_are_known() {
+    use solidcraft_engine::doc::naming::{face_names, face_names_ready};
+    crate::feature_dims::cancel();
+    let plate = || {
+        let mut h = Harness::new();
+        h.app.run("select.dimensions_on_click", json!({"on": true})).unwrap();
+        h.app.run("solid.box", json!({"length": 60, "width": 40, "height": 10, "corner": [0, 0, 0], "name": "Plate"})).unwrap();
+        let hole = h.app.run("solid.hole", json!({"position": [30, 20, 10], "diameter": 8, "depth": "10 mm", "name": "Drill"})).unwrap()["feature"]
+            .as_u64()
+            .unwrap();
+        // Exact names of the cut can already be resolved when its evaluation is cached.
+        // An in-place Move retains its naming history instead of detaching it for the cache,
+        // giving the click a genuinely unnamed body while keeping the hole as the wall's maker.
+        let body = crate::open_meshing::still_world(&h.app).bodies.first().unwrap().name.clone();
+        h.app.run("solid.move", json!({"bodies": [body], "translate": [1, 0, 0]})).unwrap();
+        (h, hole)
+    };
+    // The hole's wall, found on a second plate, so nobody asks the first one for its names.
+    let (twin, made) = plate();
+    let twin = crate::open_meshing::still_world(&twin.app);
+    let wall = face_names(twin.bodies.first().unwrap())
+        .iter()
+        .position(|name| solidcraft_engine::doc::persistent_name::made_by(name) == Some(made))
+        .expect("the hole's wall");
+
+    let (mut h, hole) = plate();
+    crate::timeline::finish_naming();
+    let world = crate::open_meshing::still_world(&h.app);
+    let body = world.bodies.first().unwrap();
+    assert!(face_names_ready(body).is_none(), "the fixture must be unnamed before the click");
+    let pick = solidcraft_engine::Sel::Face { body: body.name.clone(), index: wall, point: cad_values::Vec3::new(35.0, 20.0, 5.0) };
+    h.app.session.selection = vec![pick.clone()];
+    crate::feature_dims::clicked(&mut h.app, Some(&pick), None);
+    assert!(face_names_ready(body).is_none(), "the click worked the names out");
+    assert_eq!(h.app.viewport.edit_feature, None, "nothing shows at first");
+    crate::feature_dims::show_waiting(&mut h.app);
+    assert_eq!(h.app.viewport.edit_feature, None);
+    assert!(crate::timeline::name_followed(&h.app), "a thread works the names out");
+    crate::timeline::finish_naming();
+    crate::feature_dims::show_waiting(&mut h.app);
+    assert_eq!(h.app.viewport.edit_feature, Some(hole), "then the hole's values");
+
+    let (mut h, _) = plate();
+    h.app.session.selection = vec![pick.clone()];
+    crate::feature_dims::clicked(&mut h.app, Some(&pick), None);
+    assert!(crate::feature_dims::waiting_body().is_some());
+    crate::feature_dims::clicked(&mut h.app, None, None);
+    assert_eq!(crate::feature_dims::waiting_body(), None, "a click elsewhere drops the wait");
 }
 
 /// An edge picked shows the dimensions of the feature that cut it: a hole's rim, between the
