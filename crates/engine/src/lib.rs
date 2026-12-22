@@ -5468,22 +5468,26 @@ impl Session {
             // before. What the edit asked of it is the design's sketch with the new values, and
             // the points placed by parameters are compared with where they were before the edit
             // (#23248: a rectangle's corner placed by `E`, its rounds turning over, left `E`
-            // changed and the old solid standing).
-            let asked = || {
-                let mut trial = self.doc.sketch(r.id).ok()?.clone();
+            // changed and the old solid standing). New values the sketch cannot even take (a
+            // point placed out of range, a dimension it refuses) are that error: a check that
+            // could not run lets nothing through.
+            let asked = || -> std::result::Result<_, String> {
+                let mut trial = self.doc.sketch(r.id).map_err(|e| e.to_string())?.clone();
                 let vals = self.doc.evaluation_values();
-                self.doc.apply_dimension_values(&vals, &mut trial).ok()?;
-                self.doc.apply_point_values(&vals, &mut trial).ok()?;
-                Some((own_values(&trial), placed_points(&trial)))
+                self.doc.apply_dimension_values(&vals, &mut trial).map_err(|e| e.to_string())?;
+                self.doc.apply_point_values(&vals, &mut trial).map_err(|e| e.to_string())?;
+                Ok((own_values(&trial), placed_points(&trial)))
             };
             let failed = r.error.is_some() || !k.report.keeps_orientation();
             if own_values(&k.sketch) == *before {
                 // A configuration is switched to anyway (#28994), as below.
-                if keep
-                    || !failed
-                    || asked().is_none_or(|(v, p)| v == *before && solved_geometry.get(&r.id).is_none_or(|was| p == placed_points(was)))
-                {
+                if keep || !failed {
                     continue;
+                }
+                match asked() {
+                    Err(e) => return Err(EngineError::Other(format!("sketch `{}`: {e}; the values were not changed", r.name))),
+                    Ok((v, p)) if v == *before && solved_geometry.get(&r.id).is_none_or(|was| p == placed_points(was)) => continue,
+                    Ok(_) => {}
                 }
                 let why = r.error.clone().unwrap_or_else(|| k.report.failure(|f| format!("its constraints would conflict ({f})")));
                 return Err(EngineError::Other(format!("sketch `{}`: {why}; the values were not changed", r.name)));

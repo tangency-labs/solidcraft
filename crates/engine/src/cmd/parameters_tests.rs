@@ -2702,6 +2702,28 @@ fn a_change_its_sketch_cannot_take_keeps_the_values_and_the_solid() {
     }
 }
 
+/// #23248: a value the sketch cannot even take, a corner placed by `E` out of range, is refused
+/// with that reason, single and batch: the parameter keeps its value and the solid stands, rather
+/// than the check that could not run letting the edit through.
+#[test]
+fn a_change_its_sketch_cannot_apply_keeps_the_values_and_the_solid() {
+    for many in [false, true] {
+        let mut s = Session::default();
+        run(&mut s, "parameters.add", json!({"name": "E", "expression": "3 mm", "unit": "mm"}));
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, "E"]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 5, "name": "Plate", "body_name": "Plate"}));
+        let built = volume(&mut s);
+        let change = if many { json!({"changes": {"E": "2e9 mm"}}) } else { json!({"name": "E", "expression": "2e9 mm"}) };
+        let e = err(&mut s, "parameters.change", change);
+        assert!(e.contains("out of range") && e.contains("the values were not changed"), "batch {many}: {e}");
+        let list = run(&mut s, "parameters.list", json!({}));
+        assert_eq!(row(&list, "E")["expression"], "3 mm", "batch {many}: {list}");
+        assert!(rel(volume(&mut s), built) < 1e-9, "batch {many}");
+    }
+}
+
 /// #23248 (Discussion #34973): a batch that changes E past what its sketch can take and also an
 /// independent parameter is refused whole. Neither value changes, the plate keeps its box (so
 /// the depth did not change either, which the volume alone could hide) and the sketch is not failed.
