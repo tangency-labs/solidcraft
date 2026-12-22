@@ -262,6 +262,22 @@ pub(crate) fn records_import_with_workers(records: &ImportRecords, workers: usiz
     if crate::watch::cancelled() {
         return Err(crate::watch::cancelled_error("import"));
     }
+    // A note that a body came in as surfaces was made before the body was: it goes when neither the
+    // body nor a copy of it came in. Each issue has its warning at the same place.
+    let came_in: std::collections::HashSet<u64> = records
+        .bodies
+        .iter()
+        .zip(&kept)
+        .enumerate()
+        .filter(|(_, (_, at))| at.is_some())
+        .map(|(k, (r, _))| r.copy_of.unwrap_or(k) as u64 + 1)
+        .collect();
+    let untrue: Vec<bool> =
+        report.issues.iter().map(|i| i.kind == IssueKind::ImportedAsSurfaces && i.item.is_some_and(|item| !came_in.contains(&item))).collect();
+    let mut drop = untrue.iter();
+    report.issues.retain(|_| !drop.next().is_some_and(|d| *d));
+    let mut drop = untrue.iter();
+    warnings.retain(|_| !drop.next().is_some_and(|d| *d));
     Ok(StepImport {
         tree: renumbered(&records.tree, &kept, &bodies),
         bodies,
@@ -392,7 +408,7 @@ pub fn records_from_bodies(root_name: &str, bodies: &[NativeRecordBody<'_>]) -> 
         for issue in &entry.issues {
             let detail =
                 if issue.detail.is_empty() { format!("solid '{}': {}", entry.name, issue_kind_tag(issue.kind)) } else { issue.detail.clone() };
-            record_warnings.push(record_note(Some(item), issue.kind, issue.faces, &detail));
+            record_warnings.push(record_note(Some(item), "", issue.kind, issue.faces, &detail));
             imp_warnings.push(detail.clone());
             issues.push(ImportIssue {
                 kind: issue.kind,
@@ -557,6 +573,7 @@ fn issue_kind_tag(kind: IssueKind) -> &'static str {
         IssueKind::NeedsRepair => "needs_repair",
         IssueKind::Repaired => "repaired",
         IssueKind::UnitAssumed => "unit_assumed",
+        IssueKind::PositionUnitAssumed => "position_unit_assumed",
         IssueKind::File => "file",
     }
 }
@@ -572,6 +589,7 @@ fn parse_issue_kind_tag(tag: &str) -> Option<IssueKind> {
         "needs_repair" => Some(IssueKind::NeedsRepair),
         "repaired" => Some(IssueKind::Repaired),
         "unit_assumed" => Some(IssueKind::UnitAssumed),
+        "position_unit_assumed" => Some(IssueKind::PositionUnitAssumed),
         "file" => Some(IssueKind::File),
         _ => None,
     }
@@ -579,23 +597,30 @@ fn parse_issue_kind_tag(tag: &str) -> Option<IssueKind> {
 
 /// A note for [`ImportRecords::warnings`] that the import's report reads back as an
 /// [`ImportIssue`] of `kind`, not as one more line about the file: about the body `item` (its
-/// place among the records' bodies, from 1), or about the whole file with `None`. The `.sc` JSON
-/// schema stays as it is.
-pub fn record_note(item: Option<u64>, kind: IssueKind, faces: usize, detail: &str) -> String {
+/// place among the records' bodies, from 1), or with `None` about a file: the one called `file`,
+/// for an import made of several, else the whole import (`file` empty). The `.sc` JSON schema stays
+/// as it is.
+pub fn record_note(item: Option<u64>, file: &str, kind: IssueKind, faces: usize, detail: &str) -> String {
     let tag = issue_kind_tag(kind);
     match item {
-        None => format!("[file: {tag}] {detail}"),
+        None if file.is_empty() => format!("[file: {tag}] {detail}"),
+        None => format!("[file \"{file}\": {tag}] {detail}"),
         Some(item) if faces == 0 => format!("[body #{item}: {tag}] {detail}"),
         Some(item) => format!("[body #{item}: {tag}, {faces} faces] {detail}"),
     }
 }
 
-/// What a [`record_note`] says: its body, kind, faces, the body's name and the detail. `None` for
-/// any other warning.
+/// What a [`record_note`] says: its body, kind, faces, the name of the body or the file, and the detail.
+/// `None` for any other warning.
 fn decode_issue<'a>(warning: &'a str, bodies: &[RecordBody]) -> Option<(Option<u64>, IssueKind, usize, String, &'a str)> {
     if let Some(rest) = warning.strip_prefix("[file: ") {
         let (tag, detail) = rest.split_once("] ")?;
         return Some((None, parse_issue_kind_tag(tag)?, 0, String::new(), detail));
+    }
+    if let Some(rest) = warning.strip_prefix("[file \"") {
+        let (file, rest) = rest.split_once("\": ")?;
+        let (tag, detail) = rest.split_once("] ")?;
+        return Some((None, parse_issue_kind_tag(tag)?, 0, file.to_string(), detail));
     }
     let rest = warning.strip_prefix("[body #")?;
     let (item_str, rest) = rest.split_once(": ")?;

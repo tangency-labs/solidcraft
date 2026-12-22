@@ -942,8 +942,8 @@ fn records_import_feature(read: RecordsRead, file: &str, names: StepNames) -> Re
     // A part that came in as surfaces and an assumed unit come before what the decoder says, which
     // can be hundreds of notes: a caller that shows only the first warning shows one that matters.
     let main = |w: &String| {
-        use solidcraft_kernel::IssueKind::{ImportedAsSurfaces, UnitAssumed};
-        imp.report.issues.iter().any(|i| matches!(i.kind, ImportedAsSurfaces | UnitAssumed) && i.detail == *w)
+        use solidcraft_kernel::IssueKind::{ImportedAsSurfaces, PositionUnitAssumed, UnitAssumed};
+        imp.report.issues.iter().any(|i| matches!(i.kind, ImportedAsSurfaces | UnitAssumed | PositionUnitAssumed) && i.detail == *w)
     };
     let (first, rest): (Vec<String>, Vec<String>) = imp.warnings.iter().cloned().partition(main);
     let warnings = first.into_iter().chain(decode_warnings).chain(rest).collect();

@@ -120,20 +120,39 @@ pub(crate) const NOT_OPENED: &str = "creo/assembly.components-external";
 /// cadmpeg's note that a file's length unit is not one it knows, so it took the lengths as mm.
 const UNIT_ASSUMED: &str = "creo/geometry.length-unit-assumed";
 
-/// Put what matters most about a Creo import before the hundreds of notes cadmpeg can give: that
-/// the unit was assumed, and each part that came in as an open surface. cadmpeg reads many real
-/// parts in part only, and the faces it did read are then no solid.
-pub(crate) fn say_first(imported: &mut crate::Imported) {
+/// Put what matters most about a Creo import before the hundreds of notes cadmpeg can give: whose
+/// unit was assumed, and each part that came in as an open surface. cadmpeg reads many real parts
+/// in part only, and the faces it did read are then no solid. `file` is the name of the file the
+/// import is of, and `assembly` whether its parts are files of their own.
+///
+/// Each file of an assembly has a unit of its own, so there a note names the file it is about: only
+/// that part may need scaling. An assembly file's unit is that of the places it puts its parts in.
+pub(crate) fn say_first(imported: &mut crate::Imported, file: &str, assembly: bool) {
     use solidcraft_kernel::{IssueKind, record_note};
     let records = &mut imported.records;
     let mut first = Vec::new();
-    if records.warnings.iter().chain(&imported.warnings).any(|w| w.contains(UNIT_ASSUMED)) {
-        first.push(record_note(
-            None,
-            IssueKind::UnitAssumed,
-            0,
-            "the file's length unit was not recognized, so its sizes were taken as millimeters; if it was drawn in inches, scale it by 25.4",
-        ));
+    // The file's own note starts with cadmpeg's code; a file it places has its name before that.
+    let own = imported.warnings.iter().any(|w| w.starts_with(UNIT_ASSUMED)).then_some(file);
+    let placed = records.warnings.iter().filter_map(|w| w.split_once(UNIT_ASSUMED)?.0.strip_suffix(": "));
+    let mut said = HashSet::new();
+    for name in own.into_iter().chain(placed).filter(|name| said.insert(*name)) {
+        first.push(if !assembly {
+            let detail =
+                "the file's length unit was not recognized, so its sizes were taken as millimeters; if it was drawn in inches, scale it by 25.4";
+            record_note(None, "", IssueKind::UnitAssumed, 0, detail)
+        } else if name == file || key(name).ends_with(".asm") {
+            let detail = format!(
+                "{name}: the length unit of this assembly file was not recognized, so the positions of its parts were taken as millimeters; \
+                 the sizes of the parts do not depend on it"
+            );
+            record_note(None, name, IssueKind::PositionUnitAssumed, 0, &detail)
+        } else {
+            let detail = format!(
+                "{name}: the length unit of this part was not recognized, so its sizes were taken as millimeters; \
+                 if it was drawn in inches, scale only this part by 25.4, not the whole import"
+            );
+            record_note(None, name, IssueKind::UnitAssumed, 0, &detail)
+        });
     }
     for (item, body) in (1u64..).zip(&records.bodies) {
         let Some(brep) = body.brep.as_ref().filter(|b| body.sheet || b.regions.len() <= 1) else { continue };
@@ -143,7 +162,7 @@ pub(crate) fn say_first(imported: &mut crate::Imported) {
             "{name}: came in as an open surface with {faces} face{}, not a solid; faces of the part may be missing",
             if faces == 1 { "" } else { "s" }
         );
-        first.push(record_note(Some(item), IssueKind::ImportedAsSurfaces, 0, &detail));
+        first.push(record_note(Some(item), "", IssueKind::ImportedAsSurfaces, 0, &detail));
     }
     if !first.is_empty() {
         records.warnings.splice(0..0, first);

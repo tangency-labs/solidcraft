@@ -321,7 +321,7 @@ pub fn records_noted(records: ImportRecords, imp: &StepImport, notes: Vec<String
 /// A note about a body or the file for the records' warnings: its detail alone, since the stub
 /// build makes no report of an import.
 #[must_use]
-pub fn record_note(_item: Option<u64>, _kind: IssueKind, _faces: usize, detail: &str) -> String {
+pub fn record_note(_item: Option<u64>, _file: &str, _kind: IssueKind, _faces: usize, detail: &str) -> String {
     detail.to_string()
 }
 

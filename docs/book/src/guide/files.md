@@ -139,7 +139,8 @@ cylinders, cones, tori and spheres, and B-spline surfaces; a face it cannot read
 and the import says what was not brought over. Many real parts come in incomplete this way: such
 a part is an open surface, not a solid, and the import says so first. Export it as STEP from Creo
 to get all of it. Sizes follow the file's own unit (inches, millimetres or centimetres); when
-the unit is not one of these the import takes millimetres and says so. An assembly (`.asm`) holds only where its
+the unit is not one of these the import takes millimetres and says so, naming the file when it
+is one of an assembly. An assembly (`.asm`) holds only where its
 components go: each part and subassembly is read from the file of that name in the assembly's
 folder (the latest version when several are saved, `bracket.prt.3` over `bracket.prt.2`), and a
 component whose file is not there is left out with a warning naming the file. Placing a part
