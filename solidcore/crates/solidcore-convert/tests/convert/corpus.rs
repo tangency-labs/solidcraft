@@ -12,8 +12,7 @@
     clippy::indexing_slicing
 )] // test
 
-#[path = "../../solidcore/tests/support/solidcraft_fixes.rs"]
-mod solidcraft_fixes;
+use super::solidcraft_fixes;
 
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
