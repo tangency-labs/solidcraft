@@ -467,6 +467,20 @@ pub fn face_names(b: &ModelBody) -> Arc<Vec<String>> {
     names(b).faces.clone()
 }
 
+/// Names of a body's faces when they are already worked out, else `None`. It computes nothing, so
+/// the pointer passing over a face can ask without walking the history of a body nobody has
+/// named yet (that takes seconds on a large assembly opened just now). A moved copy has its
+/// source's names.
+pub fn face_names_ready(b: &ModelBody) -> Option<Arc<Vec<String>>> {
+    let mut at = b;
+    loop {
+        if let Some(known) = at.names.names.get() {
+            return Some(known.faces.clone());
+        }
+        at = at.names.copy_of.as_deref()?;
+    }
+}
+
 /// Whether face `index`'s name follows exact history (`false`: worked out from geometry, which an
 /// upstream edit can fool).
 pub fn face_name_exact(b: &ModelBody, index: usize) -> bool {
@@ -1081,7 +1095,10 @@ pub(crate) fn geometric_names(b: &ModelBody, o: &NamingOrigin, nf: usize) -> Vec
     if matches!(o.feature.kind, FeatureKind::Combine { offset_edges: crate::OffsetEdges::Round, .. }) {
         let bounds = b.body.exact_bounds().ok();
         for (fi, name) in names.iter_mut().enumerate() {
-            let (Some(proposed), Some(surface)) = (name.as_ref(), solidcraft_kernel::face_surface(&b.body, fi)) else { continue };
+            // A lemon (a turned barrel's side, #34092) keeps its name, as before it was read as a torus.
+            let (Some(proposed), Some(surface)) = (name.as_ref(), solidcraft_kernel::face_surface(&b.body, fi).filter(|s| !s.is_lemon())) else {
+                continue;
+            };
             let inherited = inputs.iter().any(|(input, _, source_names)| {
                 source_names.iter().enumerate().any(|(source, source_name)| {
                     source_name == proposed

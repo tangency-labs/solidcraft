@@ -193,7 +193,7 @@ fn browser_strict_keeps_todays_errors() {
         ("body.rename", json!({"bodies": ["Box", 5], "name": "X"})),
         ("body.rename", json!({"bodies": "Box", "name": "X"})),
         ("browser.group", json!({})),
-        ("browser.group", json!({"folder": "components"})),
+        ("browser.group", json!({"folder": "origin"})),
         ("browser.group", json!({"folder": null})),
         ("browser.group", json!({"folder": "bodies", "parent": "x"})),
         ("browser.group", json!({"folder": "bodies", "name": long})),

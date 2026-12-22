@@ -183,6 +183,11 @@ impl From<solidcraft_format::FormatError> for IoError {
     }
 }
 
+/// What opening a drawing file as a design says. Which kind a file is comes from its name, so a
+/// drawing saved under a design's name opens once it has a drawing's (#34211).
+pub(crate) const DRAWING_NOT_A_DESIGN: &str =
+    "this file is a SolidCraft drawing, not a design: give it a .scdwg name and open that (the design it draws opens with it)";
+
 /// Detect the package signature independently of the file name.
 pub fn is_design_container(bytes: &[u8]) -> bool {
     solidcraft_format::container::is_container(bytes)
@@ -2096,7 +2101,7 @@ fn read_document<R: Read + Seek>(reader: &mut PackageReader<R>) -> Result<Docume
 /// (tests read with fewer than [`MAX_RECORD_BODIES`]).
 fn read_document_within<R: Read + Seek>(reader: &mut PackageReader<R>, record_bodies: usize) -> Result<Document> {
     if drawing::container_kind(reader)? == FileKind::Drawing {
-        return Err(IoError::Invalid("this file is a SolidCraft drawing, not a design: open it as a drawing".into()));
+        return Err(IoError::Invalid(crate::design::DRAWING_NOT_A_DESIGN.into()));
     }
     let bytes = reader.document(max_design())?;
     let container: Value = serde_json::from_slice(&reader.limited_part("container.json", 4096)?).map_err(invalid)?;
@@ -4516,6 +4521,38 @@ mod tests {
         for edge in &back.edges[..5] {
             assert!(matches!(&edge.curve, Curve::Polyline { points } if points.len() == per_edge));
         }
+        Ok(())
+    }
+
+    #[test]
+    fn a_second_save_encodes_only_the_bodies_changed_since_the_first() -> Result<()> {
+        use cad_values::Vec3;
+
+        let encoded = |model: &solidcraft_doc::SavedModel| -> Result<(usize, Vec<u8>, Vec<u8>)> {
+            let before = native_cache::ENCODED_UNIQUE.with(std::cell::Cell::get);
+            let (manifest, payload) = native_cache::encode_model(model, b"{}", usize::MAX)?;
+            Ok((native_cache::ENCODED_UNIQUE.with(std::cell::Cell::get) - before, manifest, payload))
+        };
+        let a = solidcraft_kernel::box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0))?;
+        let b = solidcraft_kernel::box_solid(Vec3::new(20.0, 0.0, 0.0), Vec3::new(30.0, 5.0, 5.0))?;
+        let model = saved_model(vec![a.clone(), b.clone()]);
+        let (first, manifest, payload) = encoded(&model)?;
+        assert_eq!(first, 2);
+        let (second, manifest_again, payload_again) = encoded(&model)?;
+        assert_eq!(second, 0, "a save of unchanged bodies encodes none of them again");
+        assert_eq!((manifest_again, payload_again), (manifest.clone(), payload.clone()), "and writes the same bytes");
+
+        // One body recoloured: only it is encoded again.
+        let recoloured = saved_model(vec![a.clone(), b.clone().with_color(Some([0.2, 0.4, 0.6]))]);
+        let (third, _, payload_recoloured) = encoded(&recoloured)?;
+        assert_eq!(third, 1);
+        assert_ne!(payload_recoloured, payload);
+
+        // The cache keeps the last save only: `b` as it was is encoded again, and the bytes are
+        // those of a save that kept nothing.
+        let (fourth, manifest_back, payload_back) = encoded(&model)?;
+        assert_eq!(fourth, 1);
+        assert_eq!((manifest_back, payload_back), (manifest, payload));
         Ok(())
     }
 

@@ -520,7 +520,18 @@ fn lex_spans(s: &str) -> Result<Vec<(Tok, usize, usize)>, DocError> {
     {
         i = cs.iter().position(|(b, _)| *b > eq).unwrap_or(cs.len());
     }
-    while let Some(&(_, c)) = cs.get(i) {
+    // So is one kept halved, `(name = expression) / 2` (a diameter kept as a radius, #34233):
+    // the bytes from the name to its `=` are left out.
+    let named = halved_definition(s).and_then(|_| {
+        let open = s.len() - s.trim_start().len();
+        let eq = s.get(open + 1..)?.find('=')? + open + 1;
+        Some(open + 1..=eq)
+    });
+    while let Some(&(byte, c)) = cs.get(i) {
+        if named.as_ref().is_some_and(|r| r.contains(&byte)) {
+            i += 1;
+            continue;
+        }
         if c.is_whitespace() {
             i += 1;
         } else if c.is_ascii_digit() || c == '.' || leading_decimal_comma(&cs, i, in_call(&parens), out.last()) {
@@ -841,7 +852,7 @@ pub fn rename_references<'a>(s: &str, lookup: &dyn Fn(&str) -> Option<&'a str>) 
 /// Render a diagnostic formula with its parameter names replaced. A definition or point
 /// member has additional user text, and an unknown function name is not safe to share.
 pub fn share_formula(s: &str, mut replace: impl FnMut(&str) -> String) -> Option<String> {
-    if definition(s).is_some() {
+    if definition(s).is_some() || halved_definition(s).is_some() {
         return None;
     }
     let spans = lex_spans(s).ok()?;
@@ -1037,6 +1048,29 @@ pub fn definition(s: &str) -> Option<(&str, &str)> {
     let name = name.strip_prefix('#').unwrap_or(name);
     // `w == 3` is not a definition: a second `=` would read as a formula marker (#4681).
     (parameter_path(name) && !rhs.starts_with('=')).then_some((name, rhs))
+}
+
+/// A diameter typed as a definition and kept as a radius, `(name = expression) / 2` (#34233):
+/// the definition's name and expression, as [`definition`] gives them. Until
+/// `Document::define_inline` stores the parameter, the text evaluates as `(expression) / 2`, and
+/// is then kept as `(name) / 2`. `None` for anything else.
+pub fn halved_definition(s: &str) -> Option<(&str, &str)> {
+    let inner = s.trim().strip_prefix('(')?.strip_suffix(") / 2")?;
+    // The parenthesis the text starts with is the one `) / 2` closes. SolidCraft writes that
+    // wrapper in ASCII; the typed text inside may use full-width parentheses, which the lexer
+    // reads as ASCII ones (`ascii_form`), so they count here too.
+    let mut depth = 0usize;
+    for c in inner.chars() {
+        match ascii_form(c) {
+            '(' => depth = depth.saturating_add(1),
+            ')' => depth = depth.checked_sub(1)?,
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    definition(inner)
 }
 
 /// The expression without the `=` that may mark it as a formula (#4681): `=w / 2` is `w / 2`.
@@ -2840,6 +2874,22 @@ mod tests {
         assert!(ev("w =").unwrap_err().to_string().contains("`w =` needs a value after the `=`"));
         for bad in ["w = = 3", "2 = 3", "w == 3", "w = 3 = 4", "= 5 ="] {
             assert!(ev(bad).is_err(), "{bad}");
+        }
+        // A diameter definition kept as a radius, `(D = 8) / 2`, is worth half its expression
+        // (#34233); only that whole shape, so other text with an `=` inside still fails.
+        assert_eq!(ev("(D = 8) / 2").ok(), Some(4.0));
+        assert_eq!(ev("(#D = (a + 4)) / 2").ok(), Some(4.0));
+        assert_eq!(halved_definition("(D = (a + 4)) / 2"), Some(("D", "(a + 4)")));
+        // Full-width parentheses inside count as the lexer reads them, and the slices stay in
+        // the text as typed.
+        assert_eq!(halved_definition("(D = (8\u{FF09}) / 2"), Some(("D", "(8\u{FF09}")));
+        assert_eq!(ev("(D = (8\u{FF09}) / 2").ok(), Some(4.0));
+        assert_eq!(halved_definition("(D = \u{FF08}8\u{FF09}) / 2"), Some(("D", "\u{FF08}8\u{FF09}")));
+        assert_eq!(ev("(D = \u{FF08}a + 4\u{FF09}) / 2").ok(), Some(4.0));
+        assert_eq!(references("(D = a * 2) / 2"), ["a"]);
+        assert_eq!(rename_reference("(a = a * 2) / 2", "a", "len"), "(a = len * 2) / 2");
+        for bad in ["(D = 8) / 3", "(D = 8) + (1) / 2", "2 * (D = 8) / 2", "(2 = 8) / 2", "(D == 8) / 2"] {
+            assert!(halved_definition(bad).is_none() && ev(bad).is_err(), "{bad}");
         }
     }
 
