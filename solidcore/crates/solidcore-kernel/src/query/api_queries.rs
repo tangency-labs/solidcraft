@@ -1044,23 +1044,12 @@ const AREA_SPACING_ROUNDS: usize = 40;
 ///
 /// # Errors
 ///
-/// [`QueryFailure::InvalidValue`] for a spacing that is not finite and above zero or a `max` of
-/// zero; [`QueryFailure::BrepWithoutFaces`]; unported dependencies, cancellation and preparation
-/// requests ([`ignored`]).
+/// [`QueryFailure::BrepWithoutFaces`]; unported dependencies, cancellation, preparation requests
+/// and port defects ([`crate::error::native_failure`]). A spacing that is not a length above zero
+/// is read as the longest face's length, and a `max` of zero as room for one piece a face: the
+/// callers refuse both first (solidcore-ops' `Body::area_samples`).
 pub fn area_samples(k: &Kernel, brep: &mut Brep, spacing: f64, max: usize) -> Result<AreaSamples> {
     use crate::topology::face::p4::TrimmedFace;
-    if !(spacing.is_finite() && spacing > 0.0) {
-        return Err(SolidError::query(
-            OP,
-            QueryFailure::InvalidValue("the spacing of area samples is not a length above zero"),
-        ));
-    }
-    if max == 0 {
-        return Err(SolidError::query(
-            OP,
-            QueryFailure::InvalidValue("area samples need room for at least one point"),
-        ));
-    }
     let faces = get_faces(brep)?;
     // Each face's lengths across u and v, none for a face that cannot be opened or evaluated.
     let mut lengths = Vec::new();
@@ -1093,6 +1082,12 @@ pub fn area_samples(k: &Kernel, brep: &mut Brep, spacing: f64, max: usize) -> Re
     // A face lu by lv long needs at least lu lv / h² pieces: the spacing at which the faces' sum
     // of those reaches `most` is where the search starts, never below the one asked for.
     let least: f64 = lengths.iter().flatten().map(|[lu, lv]| lu * lv).sum();
+    // A spacing that is no length above zero asks for nothing finer than one piece a face.
+    let spacing = if spacing.is_finite() && spacing > 0.0 {
+        spacing
+    } else {
+        longest
+    };
     let mut h = spacing.max((least / most).sqrt()).min(longest.max(spacing));
     for _ in 0..AREA_SPACING_ROUNDS {
         let n = total(h);
