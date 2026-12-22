@@ -99,3 +99,35 @@ fn editing_a_patch_on_one_profile_keeps_that_profile() {
         assert_eq!(shape(&mut h), before, "P{index}");
     }
 }
+
+/// A patch on a flat profile and a 3D loop whose loop was deleted from the sketch is not saved as a patch on the
+/// profile alone until its boundary is picked again.
+#[test]
+fn a_patch_whose_loop_was_deleted_asks_for_its_boundary() {
+    let mut h = Harness::new();
+    h.app.run("sketch.create3d", json!({"name": "S"})).unwrap();
+    h.app.run("sketch.circle.center", json!({"center": [0, 0], "radius": 5})).unwrap();
+    let made = h.app.run("sketch.line3d", json!({"points": [[20, 0, 0], [30, 0, 0], [30, 0, 10], [20, 0, 0]]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("surface.patch", json!({"sketch": "S", "profiles": [0], "profiles_3d": [0], "name": "P"})).unwrap();
+    let sketch = h.app.session.doc.find_feature("S").unwrap().id;
+    let profile = Sel::Profile { sketch, index: 0 };
+    edit(&mut h, "P");
+    let boundary = |h: &Harness| (sent(h)["profiles"].clone(), sent(h)["profiles_3d"].clone());
+    assert_eq!(boundary(&h), (json!([0]), json!([0])));
+    h.app.dialog = None;
+
+    h.app.run("sketch.edit", json!({"sketch": "S"})).unwrap();
+    h.app.run("sketch.delete", json!({"entities": made["created"]["wires"]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    edit(&mut h, "P");
+    assert_eq!(*picks(&mut h), std::slice::from_ref(&profile));
+    let refused = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
+    assert!(refused.contains("no longer in its sketch"), "{refused}");
+    // Picked again, the profile alone is what is wanted.
+    picks(&mut h).clear();
+    h.frames(2);
+    picks(&mut h).push(profile);
+    h.frames(2);
+    assert_eq!(boundary(&h), (json!([0]), Value::Null));
+}
