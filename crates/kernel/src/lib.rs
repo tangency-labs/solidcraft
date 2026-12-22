@@ -263,7 +263,7 @@ pub use solidcraft_kernel_api::op_values::{
     Frame, GapRepair, Growth, Hole, IsoLine, LoftArrowsGiven, LoftEndFrame, LoftLeave, LoftPoint, LoftShape, LoftShown, MAX_CHAIN_DEGREE,
     MAX_CHAIN_POINTS, MAX_FAIR_ITERATIONS, MAX_LOFT_RAILS, MAX_NETWORK_CURVES, MAX_TRIANGLES, MeetingEdge, MorphMapMode, MorphOptions,
     MorphProjection, OffsetFrom, OpenStretch, PLANAR_FIT_TOL, PatchReport, PatchSpec, PrismSection, RadiusSpline, RebuiltFace, RefusedFace,
-    RepairOptions, RepairReport, Ruled, RuledCorners, RuledMode, RunArc, SeamHeal, SectionNearest, SewnGap, SpaceLoftSection, Straight, StraightBy,
+    RepairOptions, RepairReport, Ruled, RuledCorners, RuledMode, RunArc, SeamHeal, SectionNearest, SewnGap, SpaceLoftPoint, SpaceLoftSection, Straight, StraightBy,
     SurfSpec, SurfaceKind, TANGENT_FOLLOWS_THE_SURFACE, Taper, ToleranceHeal, UntrimHoles, UntrimOuter,
 };
 /// The record's planar region boundaries and their history, as solidcore's adapter names them.
@@ -286,7 +286,7 @@ pub use solidcraft_kernel_api::{
 /// An import kept as records, its bodies and the cache of its digest, as values, in every build.
 pub use solidcraft_kernel_api::{ImportRecords, RecordBody, RecordMesh, RecordsDigest, SharedRecords};
 /// A sweep path through 3D sketch curves and its pieces, kernel-api's, in every build.
-pub use solidcraft_kernel_api::{PointPath, PointPiece};
+pub use solidcraft_kernel_api::{PATH_JOIN, PointPath, PointPiece};
 /// What an import made of the file's parts, over this build's check of them.
 pub type ImportReport = solidcraft_kernel_api::import::ImportReport<ImportChecks>;
 /// What a STEP import read, over this build's body and check of the parts.
