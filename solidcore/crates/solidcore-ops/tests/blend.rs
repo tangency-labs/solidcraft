@@ -32065,7 +32065,9 @@ mod pinched_floor {
                 37.0, 55.0, 60.0, 70.0, 80.0, 90.0, 180.0, 200.0, 210.0, 230.0, -90.0,
             ] {
                 match post_after_second_union(s, turn, how) {
-                    Ok((v, faces)) if rel(v, reference.0) < 1e-6 && faces == reference.1 => {}
+                    Ok((v, faces))
+                        if (v - reference.0).abs() < 1e-6 * reference.0 && faces == reference.1 => {
+                    }
                     got => wrong.push(format!(
                         "scale {s} turn {turn}: {got:?}, unturned {reference:?}"
                     )),
