@@ -592,7 +592,15 @@ fn a_dot_is_a_dash_one_nanometre_long() {
 fn weld_identification_keeps_the_shared_svg_dash_pattern() {
     use solidcraft_feature_weld::symbol_drawing::{Convention, IdentificationLine, Kind, Style, Weld, WeldSide};
     let weld = Weld {
-        arrow_side: Some(WeldSide { kind: Kind::Fillet, size: None, length_mm: None, intermittent: None, contour: None }),
+        arrow_side: Some(WeldSide {
+            kind: Kind::Fillet,
+            size: None,
+            length_mm: None,
+            intermittent: None,
+            contour: None,
+            gap_mm: None,
+            angle_deg: None,
+        }),
         other_side: None,
         all_round: false,
         field: false,
@@ -613,5 +621,7 @@ fn weld_identification_keeps_the_shared_svg_dash_pattern() {
     // as much longer, so the pattern written is [2.2, 0.8] from 0.6.
     assert!(text.contains("stroke-dasharray=\"2.2 0.8\""), "{text}");
     assert!(text.contains("stroke-dashoffset=\"0.6\""), "{text}");
-    assert!(text.contains("M0 295L7 295"), "{text}");
+    // The line stands IDENTIFICATION_GAP (0.6) lettering heights (1 mm) off the reference line
+    // (727f85f7415b: close beside it), so on the 297 mm sheet at 297 - 0.6 = 296.4.
+    assert!(text.contains("M0 296.4L7 296.4"), "{text}");
 }
