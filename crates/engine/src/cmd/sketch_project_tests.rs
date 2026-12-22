@@ -3438,7 +3438,7 @@ fn project_to_surface_past_the_edge_goes_over_the_seam_and_leaves_the_far_side_o
         }
         for tilt in [35f64, -35.0] {
             let mut s = drum(command);
-            let (up, back) = (tilt.to_radians().cos(), tilt.to_radians().sin());
+            let (up, back) = (tilt.to_radians().det_cos(), tilt.to_radians().det_sin());
             let plane = |y: f64| json!({"origin": [0, y, 25], "x_dir": [1, 0, 0], "y_dir": [0, back, up]});
             let src = run(&mut s, "sketch.create", json!({"plane": plane(60.0)}))["sketch"].as_u64().unwrap();
             // Seen along the sketch's normal, (0, -up, back), the corner of the outline and the
