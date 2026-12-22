@@ -485,6 +485,23 @@ impl JointForm {
         self.side_len(0) + self.side_len(1)
     }
 
+    /// Whether a required primary pick (Component 1 / Component 2, or both faces in Between Two
+    /// Faces mode) is still missing. While a required side is missing, no value field (such as
+    /// Angle) takes keyboard focus (#35034).
+    pub(crate) fn awaits_required_pick(&self, inputs: &[SelInput]) -> bool {
+        if self.as_built {
+            return false;
+        }
+        (0..2).any(|row| {
+            let start = self.side_start(row);
+            if self.between_faces[row] {
+                sel_items(inputs, start).is_empty() || sel_items(inputs, start + 1).is_empty()
+            } else {
+                sel_items(inputs, start).is_empty()
+            }
+        })
+    }
+
     /// Assembly constraints keep their reference geometry until converted to a plain joint.
     fn lateral_offsets(&self, doc: &solidcraft_engine::doc::Document) -> bool {
         self.editing
@@ -1204,7 +1221,12 @@ pub fn edit_link(app: &SolveApp, index: usize) -> Option<Dialog> {
         let scale = unit(is_angle(l.b, l.ib)) / unit(is_angle(l.a, l.ia));
         let pos = |id: u64| s.doc.assembly.joints.iter().position(|j| j.id == id);
         let (Some(a), Some(b)) = (pos(l.a), pos(l.b)) else { return None };
-        let offset = if is_angle(l.b, l.ib) { num(l.offset.to_degrees(), "deg") } else { crate::length_input::model(&s.doc, l.offset) };
+        // An offset typed as an expression comes back as typed, so applying keeps it following.
+        let offset = match &l.offset_expr {
+            Some(e) => e.clone(),
+            None if is_angle(l.b, l.ib) => num(l.offset.to_degrees(), "deg"),
+            None => crate::length_input::model(&s.doc, l.offset),
+        };
         let ratio = crate::dialogs_coupling::trim(l.ratio / scale);
         return Some(Dialog::new(
             Kind::Assembly(Asm::MotionLink { drafts: Default::default(), a, b, ia: l.ia, ib: l.ib, ratio, offset, editing: Some(index) }),
@@ -1672,7 +1694,7 @@ pub fn snap_of(s: &Session, sel: &Sel) -> Option<SnapPt> {
                 Some(n) => (body.as_str(), SnapPt { at: f.centroid, z: n, kind: SnapKind::FaceCenter, param: json!({"face": pt(*point)}) }),
                 None => {
                     let (at, z) = solidcraft_engine::doc::joints::round_face_end_near(&b.body, *index, *point).or_else(|| {
-                        let c = solidcraft_engine::kernel::cylinder_face(&b.body, &b.mesh(), *index)
+                        let c = solidcraft_engine::kernel::cylinder_face(&b.body, *index)
                             .or_else(|| solidcraft_engine::kernel::cylinder_face_at(&b.body, *point))?;
                         let sv = (*point - c.axis_point).dot(c.axis);
                         let (at, dir) = if (sv - c.start).abs() <= (c.end - sv).abs() { (c.start, -1.0) } else { (c.end, 1.0) };

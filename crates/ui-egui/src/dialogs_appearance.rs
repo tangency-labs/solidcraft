@@ -1773,7 +1773,7 @@ mod tests {
             h.app.run_heavy("body.rename", json!({"bodies": ["Body2"], "name": "Renamed"})).unwrap();
             h.frames(8);
             assert_eq!(h.app.session.undo.len(), before + 2);
-            assert_eq!(crate::agent_chat::merge_undo(&mut h.app.session.undo, &start_doc, &start, "Agent"), 2);
+            assert_eq!(crate::undo_merge::merge_undo(&mut h.app.session.undo, &start_doc, &start, "Agent"), 2);
             assert_eq!(h.app.session.undo.len(), before + 1);
             assert!(h.app.dialog.is_some(), "the merge leaves the Appearance dialog open");
             (h, before)

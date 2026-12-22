@@ -215,6 +215,7 @@ pub fn run<'a>(mut options: RunOptions, create: impl FnOnce(Created) -> Box<dyn 
     viewports.insert(ViewportId::ROOT, Viewport::new(ViewportIdPair::ROOT, ViewportClass::Root, options.viewport, None));
     let shared = Rc::new(RefCell::new(Shared {
         ctx: ctx.clone(),
+        began: Instant::now(),
         painter,
         viewports,
         by_window: HashMap::new(),
@@ -327,6 +328,8 @@ impl Viewport {
 /// What the loop and the immediate viewport renderer share.
 struct Shared {
     ctx: egui::Context,
+    /// When the run began: the one clock of every window ([`on_clock`]).
+    began: Instant,
     painter: Painter,
     viewports: ViewportIdMap<Viewport>,
     by_window: HashMap<WindowId, ViewportId>,
@@ -510,7 +513,7 @@ impl Shared {
         let window = viewport.window.clone()?;
         egui_winit::update_viewport_info(&mut viewport.info, &self.ctx, &window, false);
         let state = viewport.state.as_mut()?;
-        let mut input = state.take_egui_input(&window);
+        let mut input = on_clock(state.take_egui_input(&window), self.began);
         input.viewports = infos;
         if let Some(info) = input.viewports.get_mut(&id) {
             *info = viewport.info.clone();
@@ -646,18 +649,18 @@ fn largest_monitor_points(zoom: f32, event_loop: &ActiveEventLoop) -> egui::Vec2
 /// loop next waits.
 fn render_immediate(shared: &Rc<RefCell<Shared>>, immediate: ImmediateViewport<'_>) {
     let ImmediateViewport { ids, builder, mut viewport_ui_cb } = immediate;
-    let (ctx, input) = {
+    let (ctx, began, input) = {
         let Ok(mut shared) = shared.try_borrow_mut() else {
             log::warn!("An immediate viewport was shown while the windows were busy; it runs without a window this pass");
             return run_without_window(&egui::Context::default(), ImmediateViewport { ids, builder, viewport_ui_cb });
         };
         shared.viewport_for(ids, ViewportClass::Immediate, builder, None);
-        (shared.ctx.clone(), shared.take_input(ids.this))
+        (shared.ctx.clone(), shared.began, shared.take_input(ids.this))
     };
     let Some((input, _window)) = input else {
         // Nothing to paint into yet: only the output's texture changes are kept, for the
         // window's first paint.
-        let output = ctx.run_ui(windowless_input(ids.this), |ui| viewport_ui_cb(ui));
+        let output = ctx.run_ui(on_clock(windowless_input(ids.this), began), |ui| viewport_ui_cb(ui));
         match shared.try_borrow_mut() {
             Ok(mut shared) => set_aside(output, shared.viewports.get_mut(&ids.this).map(|v| &mut v.pending_delta)),
             Err(_) => set_aside(output, None),
@@ -694,6 +697,14 @@ fn set_aside(mut output: egui::FullOutput, pending: Option<&mut egui::TexturesDe
 /// on its own it would run the app's whole UI, which shows it again inside its own pass (#24651).
 fn shown_class(id: ViewportId, class: ViewportClass, callback: bool) -> ViewportClass {
     if id != ViewportId::ROOT && !callback { ViewportClass::Immediate } else { class }
+}
+
+/// `input` on the clock all windows share. `egui_winit` counts each window's time from when that
+/// window opened, but the windows share one egui context and its animations: with a clock each, a
+/// newer window's pass went back in time, and an animation both windows show ran the wrong way.
+fn on_clock(mut input: egui::RawInput, began: Instant) -> egui::RawInput {
+    input.time = Some(began.elapsed().as_secs_f64());
+    input
 }
 
 /// The input of a pass for viewport `id`, which has no window yet: no events, and default info
@@ -1231,6 +1242,27 @@ mod tests {
         assert_eq!(new_surface(false, true), NewSurface::Drawn);
         assert_eq!(new_surface(true, false), NewSurface::NoDevice, "the main window still needs its surface");
         assert_eq!(new_surface(true, true), NewSurface::Drawn);
+    }
+
+    /// Two windows show the same closed animation (the command search's list): it stays closed in
+    /// the window opened later. On its own clock, each of that window's passes went back in time
+    /// and opened it.
+    #[test]
+    fn an_animation_both_windows_show_stays_closed_in_the_newer_one() {
+        let ctx = egui::Context::default();
+        let began = Instant::now();
+        let second = egui::ViewportId::from_hash_of("a view in its own window");
+        // `egui_winit` counts from the window's opening: 20 s ago, and just now.
+        for (id, open_for) in [(egui::ViewportId::ROOT, 20.0), (second, 0.1), (egui::ViewportId::ROOT, 20.1), (second, 0.2)] {
+            let mut input = super::windowless_input(id);
+            input.time = Some(open_for);
+            let mut shown = None;
+            let mut output = ctx.run_ui(super::on_clock(input, began), |ui| {
+                shown = Some(ui.ctx().animate_bool_with_time(egui::Id::unique("list"), false, 0.12));
+            });
+            output.textures_delta.clear();
+            assert_eq!(shown, Some(0.0), "the closed list shows in {id:?}, open for {open_for} s");
+        }
     }
 
     #[test]
