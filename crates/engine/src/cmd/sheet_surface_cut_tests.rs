@@ -826,19 +826,19 @@ fn spread(s: f64, d: f64) -> f64 {
 }
 
 /// Across the tangency: a ball's centre stepped through the roll's outside face, where its fold
-/// comes to touch that face, is cut each time as the closed form says. (A step 1e-4 past the
-/// face SMLib's own boolean refuses; 2e-4 and 1e-3 past it are read within 1.5e-5 of the cut,
-/// short of this test's 1e-5: the curve through the fold's points guesses its ends' tangents.)
+/// comes to touch that face, is cut each time as the closed form says. Past the face the outline has
+/// short pieces of the ball's own edge between its folds; 0.01 mm past it one is 0.44 mm long, with
+/// none of the edge's points on it. (A step 1e-4 past the face SMLib's own boolean refuses.)
 #[test]
 fn a_ball_stepped_through_a_rolls_face_is_cut_alike_either_side() {
-    for off in [-2e-4, -1e-4, 0.0, 1e-2] {
+    for off in [-2e-4, -1e-4, 0.0, 2e-4, 1e-3, 5e-3, 1e-2, 2e-2, 0.1] {
         let d = 50.0 + off;
         let mut s = half_roll();
         let v0 = exact_volume(&s);
         run(&mut s, "solid.sphere", json!({"radius": 6, "center": [0, d, 20], "operation": "cut"}));
         let area = simpson(|phi: f64| 2.0 * spread(6.0 * phi.det_cos(), d) * 6.0 * phi.det_cos(), -PI / 2.0, PI / 2.0, 20000);
         let want = v0 - roll_prism(area);
-        assert!((exact_volume(&s) - want).abs() < 1e-5 * roll_prism(area), "{d}: {} vs {want}", exact_volume(&s));
+        assert!((exact_volume(&s) - want).abs() < 3e-6 * roll_prism(area), "{d}: {} vs {want}", exact_volume(&s));
     }
 }
 

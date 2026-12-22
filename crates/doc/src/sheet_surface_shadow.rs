@@ -954,10 +954,14 @@ pub(crate) fn shadow(
             if !edge.kind.outline(&wide) {
                 continue;
             }
-            let mut pts = vec![(a, edge.curve.point(a).ok_or_else(unread)?)];
-            pts.extend(samples.iter().filter(|(t, _)| *t > a && *t < b));
-            pts.push((b, edge.curve.point(b).ok_or_else(unread)?));
-            let (along, pts) = pts.into_iter().unzip();
+            let at = |t: f64| edge.curve.point(t).map(|p| (t, p)).ok_or_else(unread);
+            let mut inner: Vec<(f64, Vec3)> = samples.iter().filter(|(t, _)| *t > a && *t < b).copied().collect();
+            // A piece too short to hold the edge's own points is read at points of its own, not as
+            // its chord.
+            if inner.len() < 3 {
+                inner = [0.25, 0.5, 0.75].iter().map(|u| at(a + (b - a) * u)).collect::<Result<_, _>>()?;
+            }
+            let (along, pts) = std::iter::once(at(a)?).chain(inner).chain([at(b)?]).unzip();
             // On flat material the chart takes rigidly, a line or a circle is one exactly: within
             // one piece of it, or across pieces the chart takes alike (laid out flat, a hole across
             // a tangent line).
