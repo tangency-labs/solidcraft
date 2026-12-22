@@ -1077,6 +1077,9 @@ impl Model {
             if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::FrameMember { .. } | FeatureKind::FrameCope { .. })) {
                 records["round_member_records"] = json!(1);
             }
+            if doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { draft: Some(_), .. })) {
+                records["rib_draft_records"] = json!(1);
+            }
             if has_modelled_tap(doc) {
                 records["tapped_thread_records"] = json!(1);
             }
@@ -1494,6 +1497,7 @@ impl SavedModel {
                     }
                     None => BTreeMap::new(),
                 },
+                net_sheets: Default::default(),
                 origin_frames: origin_frames.clone(),
                 origin_failures: Default::default(),
                 bodies: ids("bodies", model_bodies.len())?.into_iter().filter_map(|i| model_bodies.get(i).cloned()).collect(),
@@ -1681,6 +1685,13 @@ impl SavedModel {
             }
         }
         Ok(bodies)
+    }
+
+    /// An older editor can keep the extra Rib field but cache its own fallback.
+    /// Neither adoption nor Keep Saved Model should freeze that fallback into the timeline.
+    pub fn supports_rib_draft(&self, doc: &Document) -> bool {
+        self.records.get("rib_draft_records").and_then(Json::as_u64) == Some(1)
+            || !doc.features.iter().any(|f| matches!(f.kind, FeatureKind::Rib { draft: Some(_), .. }))
     }
 
     /// Whether this model was saved while the checks of its features or imports still ran
@@ -1946,6 +1957,9 @@ impl SavedModel {
         if let Some(version) = self.records.get("tapped_thread_records") {
             records["tapped_thread_records"] = version.clone();
         }
+        if let Some(version) = self.records.get("rib_draft_records") {
+            records["rib_draft_records"] = version.clone();
+        }
         if let Some(version) = self.records.get("move_records") {
             records["move_records"] = version.clone();
         }
@@ -2054,6 +2068,9 @@ impl Model {
             && saved.records.get("round_member_records").and_then(Json::as_u64) != Some(1)
         {
             return Err(bad("saved model: member records need reevaluation"));
+        }
+        if !saved.supports_rib_draft(doc) {
+            return Err(bad("saved model: drafted walls need reevaluation"));
         }
         // A model saved before a modelled tapped hole kept its thread record lists none.
         if has_modelled_tap(doc) && saved.records.get("tapped_thread_records").and_then(Json::as_u64) != Some(1) {
@@ -2626,6 +2643,7 @@ pub(super) fn required_family(kind: &FeatureKind) -> Option<kernel::result_versi
         | FeatureKind::SurfaceBlend { .. }
         | FeatureKind::SurfaceBoundary { .. }
         | FeatureKind::SurfaceNetwork { .. }
+        | FeatureKind::SurfaceFromNet { .. }
         // Its flat sheets are planar patches (`kernel::patch_region`), sewn.
         | FeatureKind::SurfaceMidsurface { .. } => Some(Family::Make),
         FeatureKind::Unstitch { .. } | FeatureKind::SurfaceUntrim { .. } | FeatureKind::SurfaceTrim { .. } | FeatureKind::Split { .. } => {
@@ -2921,6 +2939,7 @@ mod tests {
                 tangent_chain: false,
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
+                saved_radii: Vec::new(),
             },
             None,
         )
@@ -2988,6 +3007,7 @@ mod tests {
                 tangent_chain: false,
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
+                saved_radii: Vec::new(),
             },
             None,
         )
@@ -3044,6 +3064,7 @@ mod tests {
                 tangent_chain: false,
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
+                saved_radii: Vec::new(),
             },
             None,
         )
@@ -3107,6 +3128,7 @@ mod tests {
                 tangent_chain: false,
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
+                saved_radii: Vec::new(),
             },
             None,
         )
@@ -3654,6 +3676,7 @@ mod tests {
                     tangent_chain: false,
                     edge_radii: Vec::new(),
                     overflow: crate::FilletOverflow::RollPast,
+                    saved_radii: Vec::new(),
                 },
                 None,
             )
@@ -3713,6 +3736,7 @@ mod tests {
                     tangent_chain: false,
                     edge_radii: Vec::new(),
                     overflow: crate::FilletOverflow::RollPast,
+                    saved_radii: Vec::new(),
                 },
                 None,
             )

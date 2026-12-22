@@ -4,7 +4,8 @@ use std::sync::Once;
 
 use windows_sys::Win32::Foundation::{HWND, S_OK};
 use windows_sys::Win32::Graphics::Gdi::{
-    GetDC, GetDeviceCaps, MonitorFromWindow, HMONITOR, LOGPIXELSX, MONITOR_DEFAULTTONEAREST,
+    GetDC, GetDeviceCaps, MonitorFromWindow, ReleaseDC, HMONITOR, LOGPIXELSX,
+    MONITOR_DEFAULTTONEAREST,
 };
 use windows_sys::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -72,17 +73,17 @@ pub fn dpi_to_scale_factor(dpi: u32) -> f64 {
 }
 
 pub unsafe fn hwnd_dpi(hwnd: HWND) -> u32 {
-    let hdc = unsafe { GetDC(hwnd) };
-    if hdc == 0 {
-        panic!("[winit] `GetDC` returned null!");
-    }
+    // SolidCraft: query `GetDpiForWindow` / `GetDpiForMonitor` before touching a GDI DC,
+    // release any acquired DC with `ReleaseDC`, and fall back to `BASE_DPI` instead of
+    // panicking when `GetDC` returns null.
     if let Some(GetDpiForWindow) = *GET_DPI_FOR_WINDOW {
         // We are on Windows 10 Anniversary Update (1607) or later.
-        match unsafe { GetDpiForWindow(hwnd) } {
+        return match unsafe { GetDpiForWindow(hwnd) } {
             0 => BASE_DPI, // 0 is returned if hwnd is invalid
             dpi => dpi,
-        }
-    } else if let Some(GetDpiForMonitor) = *GET_DPI_FOR_MONITOR {
+        };
+    }
+    if let Some(GetDpiForMonitor) = *GET_DPI_FOR_MONITOR {
         // We are on Windows 8.1 or later.
         let monitor = unsafe { MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) };
         if monitor == 0 {
@@ -91,22 +92,28 @@ pub unsafe fn hwnd_dpi(hwnd: HWND) -> u32 {
 
         let mut dpi_x = 0;
         let mut dpi_y = 0;
-        if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) } == S_OK {
-            dpi_x
-        } else {
-            BASE_DPI
+        if unsafe { GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) } == S_OK
+            && dpi_x > 0
+        {
+            return dpi_x;
         }
+        return BASE_DPI;
+    }
+    // We are on Vista or later.
+    if unsafe { IsProcessDPIAware() } != false.into() {
+        // If the process is DPI aware, then scaling must be handled by the application using
+        // this DPI value.
+        let hdc = unsafe { GetDC(hwnd) };
+        if hdc == 0 {
+            return BASE_DPI;
+        }
+        let dpi = unsafe { GetDeviceCaps(hdc, LOGPIXELSX as i32) };
+        unsafe { ReleaseDC(hwnd, hdc) };
+        if dpi > 0 { dpi as u32 } else { BASE_DPI }
     } else {
-        // We are on Vista or later.
-        if unsafe { IsProcessDPIAware() } != false.into() {
-            // If the process is DPI aware, then scaling must be handled by the application using
-            // this DPI value.
-            unsafe { GetDeviceCaps(hdc, LOGPIXELSX as i32) as u32 }
-        } else {
-            // If the process is DPI unaware, then scaling is performed by the OS; we thus return
-            // 96 (scale factor 1.0) to prevent the window from being re-scaled by both the
-            // application and the WM.
-            BASE_DPI
-        }
+        // If the process is DPI unaware, then scaling is performed by the OS; we thus return
+        // 96 (scale factor 1.0) to prevent the window from being re-scaled by both the
+        // application and the WM.
+        BASE_DPI
     }
 }
