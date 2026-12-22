@@ -2084,7 +2084,7 @@ mod tests {
     }
 
     /// The Timber spacings: a 6 mm screw takes the nail rules × 0.7 under steel (pitch 21, gauge
-    /// 12.6) or × 0.85 under plywood (pitch 25.5), ends 72 / 42, side 18, plywood edges 42 / 18;
+    /// 12.6, across the grain 16.8, which the presets give) or × 0.85 under plywood (pitch 25.5), ends 72 / 42, side 18, plywood edges 42 / 18;
     /// an 8 mm screw and an M16 bolt the bolt rules, unfactored, the loaded end at least 80 mm.
     /// Minimum rounds up to 0.1 mm, Typical × 1.25 to 5 mm; a steel plate's edge is a₄ under both,
     /// and the bolt rules give a plywood plate no edge rule (8.3.1.3 is for nails), so a₄ too.
@@ -2107,11 +2107,11 @@ mod tests {
             assert!(close(m.pitch, 5.0 * d) && close(m.gauge, 4.0 * d) && close(m.end(true), end) && close(m.end(false), unloaded), "{name}: {m:?}");
             assert_eq!(m.plywood_edge, None, "{name}");
         }
-        assert_eq!(timber_preset(&s, six, Preset::Minimum, PlateMaterial::Steel), Some(Spacing { edge: 18.0, pitch: 21.0, gauge: 12.6, end: 72.0 }));
-        assert_eq!(timber_preset(&s, six, Preset::Typical, PlateMaterial::Steel), Some(Spacing { edge: 18.0, pitch: 30.0, gauge: 20.0, end: 90.0 }));
+        assert_eq!(timber_preset(&s, six, Preset::Minimum, PlateMaterial::Steel), Some(Spacing { edge: 18.0, pitch: 21.0, gauge: 16.8, end: 72.0 }));
+        assert_eq!(timber_preset(&s, six, Preset::Typical, PlateMaterial::Steel), Some(Spacing { edge: 18.0, pitch: 30.0, gauge: 25.0, end: 90.0 }));
         assert_eq!(
             timber_preset(&s, six, Preset::Minimum, PlateMaterial::Plywood),
-            Some(Spacing { edge: 42.0, pitch: 25.5, gauge: 15.3, end: 72.0 })
+            Some(Spacing { edge: 42.0, pitch: 25.5, gauge: 20.4, end: 72.0 })
         );
         let m16 = row(&s, "M16");
         assert_eq!(timber_preset(&s, m16, Preset::Minimum, PlateMaterial::Steel), Some(Spacing { edge: 48.0, pitch: 80.0, gauge: 64.0, end: 112.0 }));

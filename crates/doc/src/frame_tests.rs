@@ -2605,8 +2605,10 @@ fn plywood_factor_and_edges() {
     // No steel plate note under plywood.
     let (doc, model, id) = timber_k_joint(None, &TIMBER, timber_set("5 mm", "plywood", [35.0, 21.3, 60.0, 60.0], serde_json::json!({})));
     assert!(!plate_checks(&doc, &model, id).iter().any(|c| c.text.contains("steel plate")));
-    let extra = serde_json::json!({"reach": "400"});
-    let (doc, model, id) = timber_k_joint(None, &TIMBER, timber_set("M16", "plywood", [48.0, 80.0, 64.0, 112.0], extra));
+    // M16 on the 100 mm chord breaks its side distance across the grain (4 d = 64): Warn only.
+    let mut m16 = timber_set("M16", "plywood", [48.0, 80.0, 64.0, 112.0], serde_json::json!({"reach": "400"}));
+    m16["rules"]["mode"] = "warn".into();
+    let (doc, model, id) = timber_k_joint(None, &TIMBER, m16);
     assert_eq!(error_of(&model, id), "");
     let bolts = plate_checks(&doc, &model, id);
     let note = "plywood plate edge distances: EN 1995-1-1 gives no rule for them under the bolt rules; check them by hand";
@@ -2669,7 +2671,7 @@ fn a_member_running_through_takes_the_across_grain_spacings() {
 /// A bolt's hole through timber, d + 1 (10.4.3, ?), is an Info when wider than the bolt: never
 /// passed or failed. One no wider than the bolt makes a bore it can't pass: a rule break, which
 /// Enforce refuses (Paul, 2026-12-21). Reach 400 leaves the braces room for a hole past the 112 mm
-/// end clearance.
+/// end clearance; Warn only, as M16 breaks the 100 mm chord's side distance across the grain.
 #[test]
 fn timber_bolt_hole_is_info_only() {
     use crate::joint_plate::Level;
@@ -2677,11 +2679,9 @@ fn timber_bolt_hole_is_info_only() {
         ("17", "hole 17 mm, M16: d + 1 mm = 17 mm (EN 1995-1-1 10.4.3, unconfirmed: check by hand)"),
         ("18", "hole 18 mm, M16: d + 1 mm = 17 mm (EN 1995-1-1 10.4.3, unconfirmed: check by hand)"),
     ] {
-        let (doc, model, id) = timber_k_joint(
-            None,
-            &TIMBER,
-            timber_set("M16", "steel", [50.0, 80.0, 64.0, 112.0], serde_json::json!({"hole_diameter": hole, "reach": "400"})),
-        );
+        let mut extra = timber_set("M16", "steel", [50.0, 80.0, 64.0, 112.0], serde_json::json!({"hole_diameter": hole, "reach": "400"}));
+        extra["rules"]["mode"] = "warn".into();
+        let (doc, model, id) = timber_k_joint(None, &TIMBER, extra);
         assert_eq!(error_of(&model, id), "");
         let checks = plate_checks(&doc, &model, id);
         let holes: Vec<_> = checks.iter().filter(|c| c.text.starts_with("hole")).collect();

@@ -11846,9 +11846,10 @@ fn holes_lost(s: &Session, members: &[String], before: f64, loss: f64) -> f64 {
 fn joint_plate_takes_timber() {
     use solidcraft_doc::joint_rules::{self, BoltGrade, EdgeGrade, Exc, HoleMaking, Mode, PlateMaterial, Preset, Set, SteelGrade};
     use std::f64::consts::PI;
+    // M16 breaks the 100 mm chord's side distance across the grain (4 d = 64): Warn only.
     let use_of = |bolt: &str, plate| joint_rules::Use {
         snapshot: joint_rules::snapshot(Set::Timber).unwrap(),
-        mode: Mode::Enforce,
+        mode: if bolt == "M16" { Mode::Warn } else { Mode::Enforce },
         preset: Preset::Typical,
         bolt: bolt.into(),
         bolt_grade: BoltGrade::G8_8,
@@ -11861,9 +11862,10 @@ fn joint_plate_takes_timber() {
         plate,
     };
     let cases = [
-        (json!({}), "6 mm", PlateMaterial::Steel, ["6.6 mm", "18 mm", "30 mm", "20 mm", "90 mm"], 2, 2.0 * PI * 2.1 * 2.1 * 30.0),
+        (json!({}), "6 mm", PlateMaterial::Steel, ["6.6 mm", "18 mm", "30 mm", "25 mm", "90 mm"], 2, 2.0 * PI * 2.1 * 2.1 * 30.0),
         (
-            json!({"fixing": "bolt", "sides": "one", "pilot_depth": null, "reach": 400, "edge_distance": "45", "rules": {"set": "timber", "bolt": "M16"}}),
+            json!({"fixing": "bolt", "sides": "one", "pilot_depth": null, "reach": 400, "edge_distance": "45",
+                "rules": {"set": "timber", "bolt": "M16", "mode": "warn"}}),
             "M16",
             PlateMaterial::Steel,
             ["17 mm", "45", "100 mm", "80 mm", "140 mm"],
@@ -11966,13 +11968,14 @@ fn joint_plate_timber_refuses_hostile_values() {
             false,
         ),
         (false, "a joint plate on timber isn't welded", timber(json!({"weld": {"prep": "bevel_top"}})), false),
-        // A plate edge of 60 for M16 leaves no room for a hole on a 100 mm face, even at reach
-        // 400: nothing would hold the plate there.
+        // A plate edge of 60 for M12 leaves no room for a hole on a 100 mm face, even at reach
+        // 400: nothing would hold the plate there. (M12, as M16 breaks the chord's side distance
+        // across the grain first.)
         (
             false,
             "Can't fit a hole on",
             timber(json!({"fixing": "bolt", "sides": "one", "pilot_depth": null, "reach": 400, "edge_distance": "60",
-                "rules": {"set": "timber", "bolt": "M16"}})),
+                "rules": {"set": "timber", "bolt": "M12"}})),
             false,
         ),
         (
