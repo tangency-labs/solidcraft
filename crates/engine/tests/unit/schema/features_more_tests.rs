@@ -30,6 +30,20 @@ fn bracket(level: ParamCheck) -> Session {
     )
 }
 
+/// A straight path clear of its support. The diagonal on the L bracket
+/// starts against the wall, so a tilted cap can start inside the part.
+fn above_plate(level: ParamCheck) -> Session {
+    session(
+        level,
+        &[
+            ("solid.box", json!({"corner":[0,0,-5],"length":40,"width":40,"height":5})),
+            ("sketch.create", json!({"plane":"XY","offset":10,"name":"RibSketch"})),
+            ("sketch.line", json!({"points":[[10,10],[30,10]],"ids":["l1"]})),
+            ("sketch.finish", json!({})),
+        ],
+    )
+}
+
 /// Two 20 mm cubes, `A` and `B`, overlapping where 10 ≤ x ≤ 20.
 fn boxes(level: ParamCheck) -> Session {
     session(
@@ -454,14 +468,26 @@ fn the_schemas_take_what_the_handlers_take() {
             with(&rib(), "thickness", json!("4 mm")),
             with(&rib(), "depth", json!(2)),
             with(&with(&rib(), "flip", json!(false)), "direction", json!("in_plane")),
-            with(&with(&rib(), "direction", json!("custom")), "growth", json!([0, 3, -4])),
-            with(&with(&rib(), "direction", json!("custom")), "growth", json!({"axis":"Z"})),
-            with(&with(&rib(), "direction", json!("custom")), "growth", json!({"edge":[10,20,0]})),
             with(&rib(), "curves", json!([])),
             with(&rib(), "thickness", json!("")),
             with(&rib(), "sketch", json!([1])),
         ],
     );
+    let custom = with(&rib(), "direction", json!("custom"));
+    // The Z axis and the plate's vertical edge point up. Flip them towards the plate.
+    let down = with(&custom, "flip", json!(true));
+    for command in ["solid.rib", "solid.web"] {
+        agree(
+            above_plate,
+            command,
+            input_schema_for::<RibParams>(),
+            &[
+                with(&custom, "growth", json!([0, 3, -4])),
+                with(&down, "growth", json!({"axis":"Z"})),
+                with(&down, "growth", json!({"edge":[0,0,-2.5]})),
+            ],
+        );
+    }
     agree(
         boxes,
         "solid.boundary_fill",
