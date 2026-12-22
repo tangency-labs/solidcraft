@@ -2775,6 +2775,64 @@ fn conflict_lists_the_constraints_instead_of_claiming_the_entities_are_fixed() {
     }
 }
 
+/// #36002: a refused Collinear says in plain words what keeps the two lines off one line, and
+/// still names the constraints. A horizontal and a vertical line can share a line only if one of
+/// them shrinks to a point, which the refusal used to talk about instead.
+#[test]
+fn a_refused_collinear_says_why_in_plain_words_and_names_the_constraints() {
+    let id_of = |s: &Session, f: &dyn Fn(&ConstraintKind) -> bool| sketch(s).constraints.iter().find(|c| f(&c.kind)).unwrap().id.clone();
+    let corner = || {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.line", json!({"points": [[10, 10], [50, 10], [50, 30]], "ids": ["l1", "l2"], "infer": false}));
+        s
+    };
+    let refusal = |s: &mut Session| {
+        let before = serde_json::to_value(sketch(s)).unwrap();
+        let e = refused(s, "sketch.constraint.collinear", json!({"a": "l1", "b": "l2"}));
+        assert_eq!(serde_json::to_value(sketch(s)).unwrap(), before, "the sketch does not change");
+        e
+    };
+
+    // One horizontal, one vertical, joined at a corner.
+    let mut s = corner();
+    run(&mut s, "sketch.constraint.horizontal", json!({"line": "l1"}));
+    run(&mut s, "sketch.constraint.vertical", json!({"line": "l2"}));
+    let (h, v) = (id_of(&s, &|k| matches!(k, ConstraintKind::Horizontal { .. })), id_of(&s, &|k| matches!(k, ConstraintKind::Vertical { .. })));
+    let e = refusal(&mut s);
+    assert!(
+        e.contains(&format!(
+            "that conflicts with the sketch: `l1` and `l2` cannot lie on one line while `l1` is horizontal, `l2` is vertical and they meet at a corner; it conflicts with {h} (Horizontal on `l1`), {v} (Vertical on `l2`)"
+        )),
+        "{e}"
+    );
+
+    // Held square to each other: that alone is in the way.
+    let mut s = corner();
+    run(&mut s, "sketch.constraint.perpendicular", json!({"a": "l1", "b": "l2"}));
+    let square = id_of(&s, &|k| matches!(k, ConstraintKind::Perpendicular { .. }));
+    let e = refusal(&mut s);
+    assert!(e.contains("cannot lie on one line while `l1` and `l2` are perpendicular and they meet at a corner"), "{e}");
+    assert!(e.contains(&format!("it conflicts with {square} (Perpendicular on `l1` and `l2`)")), "{e}");
+
+    // Parallel lines a dimension keeps 5 apart: the sentence names both reasons.
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[10, 10], [50, 10]], "ids": ["l1"], "infer": false}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 15], [50, 15]], "ids": ["l2"], "infer": false}));
+    run(&mut s, "sketch.constraint.parallel", json!({"a": "l1", "b": "l2"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2.start", "l1"], "value": 5}));
+    let d = id_of(&s, &|k| matches!(k, ConstraintKind::PointLineDistance { .. }));
+    let e = refusal(&mut s);
+    assert!(
+        e.contains("`l1` and `l2` cannot lie on one line while `l1` and `l2` are parallel and the distance from `l2.start` to `l1` is dimensioned;"),
+        "{e}"
+    );
+    assert!(e.contains(&format!("{d} (LinearDimension on ")), "{e}");
+
+    // Without a constraint in the way the corner opens out: Collinear is taken as before.
+    let mut s = corner();
+    run(&mut s, "sketch.constraint.collinear", json!({"a": "l1", "b": "l2"}));
+}
+
 /// #18474: a point held on a curve is named as the rest of the product names it — the glyph, the
 /// sketch report and `sketch.glyphs` all call it Coincident, so a refusal calling it anything else
 /// would send the person looking for a constraint that is not on screen under that name.
