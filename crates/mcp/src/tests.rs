@@ -7859,26 +7859,29 @@ fn prompts_list_and_get_cover_cad_workflows_and_validate_arguments() {
 
 /// The names in the `code` spans of a prompt that an agent cannot use: a word with a dot that is no
 /// command, and any other word that is neither a listed tool nor a field or value the prompts write
-/// in backticks. The ids inside a call example (`"id":"…"`, `"command":"…"`) are read too.
+/// in backticks. What a call example runs (`tool {…}`, `"id":"…"`, `"command":"…"`) is read as
+/// written, and is never taken for a field.
 fn unusable_prompt_names(text: &str, listed: &[String]) -> Vec<String> {
     const FIELDS: &[&str] = &["conflicts", "delta", "dof", "error", "fixed", "floating", "set", "warning"];
-    let mut named: Vec<String> = Vec::new();
+    let command = |n: &str| solidcraft_engine_app::find_command(n).is_some();
+    let runs = |n: &str| if n.contains('.') { command(n) } else { listed.iter().any(|t| t == n) };
+    // The string value of each `key` in a call example, with any space around the colon.
+    let values = |span: &str, key: &str| -> Vec<String> {
+        let value = |rest: &str| Some(rest.trim_start().strip_prefix(':')?.trim_start().strip_prefix('"')?.split('"').next()?.to_owned());
+        span.split(key).skip(1).filter_map(value).collect()
+    };
+    let mut unusable: Vec<String> = Vec::new();
     for span in text.split('`').skip(1).step_by(2) {
         let head = span.split([' ', '{']).next().unwrap_or_default();
-        if !head.is_empty() && head.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '.') {
-            named.push(head.to_owned());
+        let is_name = !head.is_empty() && head.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '.');
+        let is_field = !span.contains('{') && FIELDS.contains(&head);
+        if is_name && !is_field && !runs(head) {
+            unusable.push(head.to_owned());
         }
-        let compact: String = span.chars().filter(|c| !c.is_whitespace()).collect();
-        for key in ["\"id\":\"", "\"command\":\""] {
-            named.extend(compact.split(key).skip(1).filter_map(|rest| rest.split('"').next()).map(str::to_owned));
-        }
+        unusable.extend(values(span, "\"id\"").into_iter().filter(|n| !command(n)));
+        unusable.extend(values(span, "\"command\"").into_iter().filter(|n| !runs(n)));
     }
-    named.retain(|n| {
-        let usable =
-            if n.contains('.') { solidcraft_engine_app::find_command(n).is_some() } else { listed.contains(n) || FIELDS.contains(&n.as_str()) };
-        !usable
-    });
-    named
+    unusable
 }
 
 /// An agent sees only the tools a server lists, and a client such as Claude Code calls only those.
@@ -7906,28 +7909,50 @@ fn workflow_prompts_name_only_listed_tools_and_real_commands() {
             ("`parameters.lsit`", "parameters.lsit"),
             (r#"`call_command {"id":"parameters.lsit","params":{}}`"#, "parameters.lsit"),
             (r#"`batch {"commands": [{"command": "mesure"}]}`"#, "mesure"),
+            // Read as written: the server refuses an id with a space in it.
+            (r#"`call_command {"id":"parameters. change","params":{}}`"#, "parameters. change"),
+            // A field word is no tool or command to call.
+            (r#"`call_command {"id":"error","params":{}}`"#, "error"),
+            (r#"`batch {"commands":[{"command":"error"}]}`"#, "error"),
+            ("`error {}`", "error"),
         ] {
             assert_eq!(unusable_prompt_names(bad, &listed), [name], "{bad}");
         }
     }
 }
 
-/// The call `check-parameters` shows runs as written. It reports what the prompt then asks for, the
-/// bounding box and each feature's error and warning at the tried value, and changes nothing.
+/// The calls `check-parameters` shows run as written. They report what the prompt then asks for,
+/// each feature that fails or warns and the bounding box at the tried value, and change nothing.
 #[test]
-fn check_parameters_prompt_example_reports_the_tried_value_and_keeps_the_design() {
+fn check_parameters_prompt_examples_report_the_tried_values_and_keep_the_design() {
     let mut s = server();
-    tool(&mut s, "set_parameter", json!({"name": "width", "value": "40 mm"}));
+    tool(&mut s, "set_parameter", json!({"name": "width", "value": "80 mm"}));
     tool(&mut s, "call_command", json!({"id": "solid.box", "params": {"length": "width", "width": 30, "height": 20, "corner": [0, 0, 0]}}));
     let got = call(&mut s, 1, "prompts/get", json!({"name": "check-parameters", "arguments": {}}));
     let text = got["result"]["messages"][0]["content"]["text"].as_str().unwrap();
-    let example = text.split('`').find_map(|span| span.strip_prefix("batch ")).expect("the prompt shows a `batch` call");
-    let r = tool(&mut s, "batch", serde_json::from_str(example).unwrap());
+    let example = |tool: &str| -> Value {
+        let args = text.split('`').find_map(|span| span.strip_prefix(tool)).unwrap_or_else(|| panic!("the prompt shows a `{tool}` call"));
+        serde_json::from_str(args).unwrap_or_else(|e| panic!("{e}: {args}"))
+    };
+
+    let r = tool(&mut s, "call_command", example("call_command "));
+    for (i, width) in [(0, 40.0), (1, 120.0)] {
+        let tried = &r["results"][i];
+        assert_eq!(tried["ok"], true, "{r}");
+        assert!(rel(tried["metrics"]["volume_mm3"].as_f64().unwrap(), width * 30.0 * 20.0) < 1e-6, "{r}");
+        assert!(tried["diagnostics"]["failed"].is_array() && tried["diagnostics"]["warned"].is_array(), "{r}");
+    }
+
+    // The desktop app runs a dry run on a copy only when each step can run there. `inspect_design`
+    // cannot, so with it the trial would change the open design until the restore.
+    let batch = example("batch ");
+    let steps: Vec<&str> = batch["commands"].as_array().unwrap().iter().map(|c| c["command"].as_str().unwrap()).collect();
+    assert_eq!(steps, ["parameters.change", "measure"]);
+    assert_eq!(batch["verbose"], false, "replies stay small");
+    let r = tool(&mut s, "batch", batch);
     assert_eq!(r["rolled_back"], true, "{r}");
     assert!(rel(r["results"][1]["bodies"][0]["bbox"]["max"][0].as_f64().unwrap(), 120.0) < 1e-6, "{r}");
-    let timeline = r["results"][2]["timeline"].as_array().unwrap();
-    assert!(!timeline.is_empty() && timeline.iter().all(|f| f.get("error").is_some() && f.get("warning").is_some()), "{r}");
-    assert!(rel(volume(&mut s), 40.0 * 30.0 * 20.0) < 1e-9, "width is back at 40");
+    assert!(rel(volume(&mut s), 80.0 * 30.0 * 20.0) < 1e-9, "width is back at 80");
 }
 
 #[test]
