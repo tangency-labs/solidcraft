@@ -71,6 +71,9 @@ pub enum JointRefusal {
     /// A bend that turns 0 or less, or more than a half turn, or round a radius below 0 or not
     /// finite.
     BendRange,
+    /// A bend whose own K-factor is not finite, or puts its neutral arc at a radius of 0 or less:
+    /// nothing to lay flat.
+    BendNeutral,
     /// A half turn anchored at its virtual sharp, which it has none of.
     HalfTurnSharp,
     /// A bend zone whose ends are not finite.
@@ -106,6 +109,10 @@ pub enum JointRefusal {
     /// A zone's end that follows its panels' outlines where no cubic pieces are proved to follow
     /// an outline's image in the zone within the tolerance.
     OutlineFit,
+    /// What a panel's outline leaves out under a bend (a hole there, or a notch in from the
+    /// sharp) where no cubic pieces are proved to follow its image in the zone within the
+    /// tolerance.
+    CutFit,
     /// An anchor with no frame on its panel's surface.
     NoFrame,
 }

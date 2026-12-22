@@ -640,18 +640,7 @@ pub fn certified_prism_equivalent(a: &crate::Body, b: &crate::Body) -> crate::Re
     })
 }
 
-/// A uniform prism along a plane's normal, read off a body's record: its levels above the plane
-/// and its section in the plane's coordinates.
-#[derive(Clone, Debug, PartialEq)]
-pub struct PrismSection {
-    /// The levels of its bottom and its top cap above the plane (`lo < hi`).
-    pub lo: f64,
-    pub hi: f64,
-    /// Its section, exact: lines and arcs, the outer loop counter-clockwise, the holes clockwise.
-    pub region: solidcore_record::Region2,
-    /// How far the levels and section may be off the body's caps, including frame conversion.
-    pub tolerance: f64,
-}
+pub use solidcraft_kernel_api::op_values::PrismSection;
 
 /// The uniform prism `body` is along `plane`'s normal, when its record proves it one: two caps
 /// square to the normal, every other face a wall running straight between them along the

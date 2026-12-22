@@ -918,6 +918,62 @@ fn file_actions_wait_for_the_user() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// #34299: a request from the bridged MCP server names its own folders (recovery, scratch), yet
+/// the Assistant may still save into a subfolder of its working folder; a save elsewhere is still
+/// refused, and the refusal names Preferences > Assistant > Allowed folders as well as the flag.
+#[test]
+fn a_bridged_request_may_save_in_the_chat_working_folder() {
+    /// Removes the test's own folder even when an assertion fails.
+    struct Folder(std::path::PathBuf);
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let base = solidcraft_engine::io::vfs::temp_dir().join(format!("sc-agent-chat-work-{}-{nanos}", std::process::id()));
+    std::fs::create_dir(&base).expect("a folder of the test's own, not one left by another run");
+    let guard = Folder(base.clone());
+    let (work, own, elsewhere) = (base.join("work"), base.join("recovery"), base.join("elsewhere"));
+    for d in [work.join("p").join("project"), own.clone(), elsewhere.clone()] {
+        std::fs::create_dir_all(d).unwrap();
+    }
+    let target = work.join("p").join("project").join("bracket.sc");
+    let mut params = json!({"command": "file.save", "params": {"path": target.to_string_lossy()}, "allow_paths": [own.to_string_lossy()]});
+    add_chat_folders(&mut params, &work, &[" ".into()]);
+    add_chat_folders(&mut params, &work, &[]);
+    assert_eq!(params["allow_paths"], json!([own.to_string_lossy(), work.to_string_lossy()]), "kept, added once, blanks skipped");
+    let session = solidcraft_engine::Session::default();
+    let scope = crate::control::request_scope_for_request(&session, "engine.execute", &params, true).unwrap().unwrap();
+    assert!(scope.check_new(&target.to_string_lossy()).is_ok());
+    let err = scope.check_new(&elsewhere.join("bracket.sc").to_string_lossy()).unwrap_err().to_string();
+    assert!(
+        err.contains("outside the folders this agent may use")
+            && err.contains("Preferences > Assistant > Allowed folders")
+            && err.contains("--allow-path"),
+        "{err}"
+    );
+    // Outside a chat turn the same folders refuse with the flag alone.
+    let scope = crate::control::request_scope_for_request(&session, "engine.execute", &params, false).unwrap().unwrap();
+    let err = scope.check_new(&elsewhere.join("bracket.sc").to_string_lossy()).unwrap_err().to_string();
+    assert!(err.contains("--allow-path") && !err.contains("Preferences"), "{err}");
+    // A request without folders of its own gets the working folder and the configured ones.
+    let mut bare = json!({"command": "file.save", "params": {}});
+    add_chat_folders(&mut bare, &work, &[elsewhere.to_string_lossy().into_owned()]);
+    assert_eq!(bare["allow_paths"], json!([work.to_string_lossy(), elsewhere.to_string_lossy()]));
+    drop(guard);
+}
+
+/// #34299: the bridged MCP server is started with the chat's working folder as well as the
+/// configured ones, so it can read back a screenshot the app saved there for it.
+#[test]
+fn the_bridge_is_started_with_the_chat_working_folder() {
+    let paths = bridge_allow_paths(&[" /work/cad ".into(), "".into()]);
+    assert_eq!(paths, vec![working_dir(), std::path::PathBuf::from("/work/cad")]);
+    let work = working_dir().to_string_lossy().into_owned();
+    assert_eq!(bridge_allow_paths(&[work]), vec![working_dir()], "listed once");
+}
+
 /// Crash reports and app methods never run for the agent, requests outside a message don't
 /// either, and a message stops taking changes at the limit.
 #[test]
@@ -1615,6 +1671,101 @@ fn claude_code_reads_files_in_allowed_folders() {
     on_permission(&mut app, question(11, format!("Read {}", part_note.display()), Some("read"), opts(), Some(&part_note)));
     assert!(declined(11), "removing folder from Preferences revokes read access");
 
+    let _ = std::fs::remove_dir_all(&d);
+}
+
+/// Claude Code saves a tool result too long to return whole in its session's `tool-results` folder
+/// and tells the agent to read it from there: its own `Read` and `grep` may read that folder and
+/// the files right in it without asking, in its project folder only. Its other sessions' folders
+/// in the same project are its own too; anything next to them, deeper, in another project or
+/// reached by a link stays declined, as does a write there.
+#[test]
+fn claude_code_reads_back_its_saved_tool_results() {
+    let d = attachable("tool_results");
+    let claude = d.join("claude");
+    let cwd = std::path::Path::new("/Users/me/Library/Application Support/SolidCraft/agent-chat/work");
+    let project = acp::claude_project_dir(&claude, cwd).unwrap();
+    assert_eq!(project, claude.join("projects").join("-Users-me-Library-Application-Support-SolidCraft-agent-chat-work"));
+    assert_eq!(
+        acp::claude_project_dir(&claude, std::path::Path::new("/Users/Проєкт/w")).unwrap(),
+        claude.join("projects").join("-Users--------w"),
+        "one dash per UTF-16 unit, as Claude Code names it"
+    );
+    assert!(acp::claude_project_dir(&claude, &std::path::PathBuf::from(format!("/{}", "a".repeat(200)))).is_none(), "shortened with a hash");
+    let results = project.join("3392f191").join(acp::TOOL_RESULTS_FOLDER);
+    let other_session = project.join("24425b08").join(acp::TOOL_RESULTS_FOLDER);
+    let other_project = claude.join("projects").join("-Users-me-elsewhere").join("s").join(acp::TOOL_RESULTS_FOLDER);
+    for dir in [&results, &other_session, &other_project, &results.join("deeper")] {
+        std::fs::create_dir_all(dir).unwrap();
+    }
+    let saved = results.join("mcp-solidcraft-app-inspect_design-17.txt");
+    for f in
+        [&saved, &other_session.join("b.txt"), &other_project.join("c.txt"), &results.join("deeper").join("d.txt"), &project.join("3392f191.jsonl")]
+    {
+        std::fs::write(f, b"{}").unwrap();
+    }
+
+    let (mut app, script, _ctx) = app_with_script();
+    with_coding_agent(&mut app);
+    app.agent_chat.running_id = "claude-test".into();
+    app.preferences.agent_permissions.insert("claude-test".into(), agents::Mode::Ask);
+    let opts = || {
+        vec![
+            PermissionOption { id: "allow".into(), name: "Allow".into(), kind: "allow_once".into() },
+            PermissionOption { id: "no".into(), name: "Reject".into(), kind: "reject_once".into() },
+        ]
+    };
+    let answer = |key: u64| script.calls().into_iter().rev().find(|c| c.starts_with(&format!("permission: {key} ")));
+    let allowed = |key: u64| answer(key).as_deref() == Some(&*format!("permission: {key} Some(\"allow\")"));
+    let declined = |key: u64| answer(key).as_deref() == Some(&*format!("permission: {key} Some(\"no\")"));
+    let read = |key: u64, path: &std::path::Path| question(key, format!("Read {}", path.display()), Some("read"), opts(), Some(path));
+
+    on_permission(&mut app, read(1, &saved));
+    assert!(declined(1), "no project folder before the agent starts");
+    app.agent_chat.results = Some(project.clone());
+    let before = app.agent_chat.items.len();
+    on_permission(&mut app, read(2, &saved));
+    assert!(allowed(2), "its saved result, under Ask: {:?}", script.calls());
+    assert_eq!(app.agent_chat.items.len(), before, "answered at once, with nothing in the chat");
+    on_permission(&mut app, question(3, "grep \"faces\"".into(), Some("search"), opts(), Some(&results)));
+    assert!(allowed(3), "grep over the folder");
+    on_permission(&mut app, read(4, &other_session.join("b.txt")));
+    assert!(allowed(4), "an earlier session in the same working folder");
+
+    let refused = [
+        other_project.join("c.txt"),
+        results.join("deeper").join("d.txt"),
+        project.join("3392f191.jsonl"),
+        project.clone(),
+        results.join("../../3392f191.jsonl"),
+        results.join("missing.txt"),
+    ];
+    for (n, path) in refused.iter().enumerate() {
+        let key = 10 + n as u64;
+        on_permission(&mut app, read(key, path));
+        assert!(declined(key), "{}", path.display());
+    }
+    #[cfg(unix)]
+    {
+        let outside = d.join("secret.txt");
+        std::fs::write(&outside, b"x").unwrap();
+        std::os::unix::fs::symlink(&outside, results.join("link.txt")).unwrap();
+        on_permission(&mut app, read(20, &results.join("link.txt")));
+        assert!(declined(20), "a link in the folder that leads out of it");
+    }
+    let write = Question {
+        claude_tool: Some("Write".into()),
+        writes: Some(results.join("new.txt")),
+        ..question(21, format!("Write {}", results.join("new.txt").display()), Some("edit"), opts(), None)
+    };
+    on_permission(&mut app, write);
+    assert!(declined(21), "it only reads there");
+
+    app.agent_chat.running_id = "codex".into();
+    app.preferences.agent_permissions.insert("codex".into(), agents::Mode::Ask);
+    app.agent_chat.items.clear();
+    on_permission(&mut app, read(22, &saved));
+    assert!(matches!(app.agent_chat.items.last(), Some(Item::Permission { answer: None, .. })), "another agent's read goes to the user");
     let _ = std::fs::remove_dir_all(&d);
 }
 
@@ -3549,10 +3700,13 @@ done
         .collect();
     assert_eq!(sessions.len(), 2);
     let notes = [acp::SYSTEM_NOTE.to_string(), acp::system_note("Print flat side down.")];
-    for (session, note) in sessions.iter().zip(&notes) {
+    // New chat starts the bridge with the chat's working folder as well (#34299).
+    let renewed = acp::McpBridge { allow_paths: bridge_allow_paths(&[]), ..bridge.clone() };
+    let bridges = [bridge.to_json(), renewed.to_json()];
+    for ((session, note), bridge) in sessions.iter().zip(&notes).zip(&bridges) {
         assert_eq!(session.pointer("/params/systemPrompt/content/0/text").and_then(Value::as_str), Some(note.as_str()));
         assert_eq!(session["params"]["cwd"], dir.to_string_lossy().as_ref());
-        assert_eq!(session["params"]["mcpServers"], json!([bridge.to_json()]));
+        assert_eq!(session["params"]["mcpServers"], json!([bridge]));
     }
     disconnect(&mut app);
     let _ = std::fs::remove_dir_all(&dir);
@@ -5869,6 +6023,38 @@ fn a_table_cell_with_a_link_stays_in_its_column() {
     assert!(h.widget("↗ example.com").is_some(), "the link keeps its button");
 }
 
+/// #32827: a long fenced code block keeps its Copy button inside the visible chat area at the
+/// top right while scrolling through the block, instead of placing it only below the last line.
+#[test]
+fn a_long_code_blocks_copy_button_stays_visible_while_scrolling() {
+    let mut h = crate::scenario::Harness::new();
+    h.call("ui.agent_chat", json!({"open": true}));
+    h.frames(3);
+    let body: String = (1..=120).map(|i| format!("let line_{i} = {i};")).collect::<Vec<_>>().join("\n");
+    h.app.agent_chat.items.push(Item::Agent { thought: false, text: format!("Before:\n\n```rust\n{body}\n```\n\nAfter the block.") });
+    h.frames(5);
+
+    // At the bottom of the chat, Copy is visible inside the window.
+    let at_bottom = h.widget("Copy").expect("Copy button visible at bottom of long block");
+    assert!(at_bottom[1] >= 0.0 && at_bottom[1] <= 720.0, "Copy at bottom should be on-screen: {at_bottom:?}");
+
+    // Scroll up into the middle of the long code block: Copy must follow into the visible area
+    // rather than scrolling off the bottom.
+    for _ in 0..8 {
+        h.call("ui.scroll", json!({"x": at_bottom[0], "y": 300.0, "delta": 240.0}));
+        h.frames(2);
+    }
+    let mid = h.widget("Copy").expect("Copy button visible while scrolled through the middle of the block");
+    assert!(mid[1] >= 0.0 && mid[1] <= 720.0, "Copy mid-block should stay on-screen: {mid:?}");
+    // Scroll all the way to the top of the block: Copy is still reachable near the top right.
+    for _ in 0..16 {
+        h.call("ui.scroll", json!({"x": mid[0], "y": 300.0, "delta": 300.0}));
+        h.frames(2);
+    }
+    let at_top = h.widget("Copy").expect("Copy button visible at top of long block");
+    assert!(at_top[1] >= 0.0 && at_top[1] <= 720.0, "Copy at top should stay on-screen: {at_top:?}");
+}
+
 // ---- Attach selection (#2286) ----
 
 /// A 40 x 30 x 20 block, its first face and first edge as the selection would hold them, its body
@@ -7215,7 +7401,7 @@ fn attached_pictures_of_any_format_are_decoded_in_the_background() {
         h.frames(2);
         assert!(until_decoded(&mut h, &picture), "{format:?} was decoded");
         let texture = picture.decode.texture.get().and_then(|t| t.as_ref()).unwrap_or_else(|| panic!("{format:?} is a texture"));
-        assert_eq!(texture.size()[0], width as usize, "{format:?} keeps its width");
+        assert_eq!(texture.resolution()[0], width as usize, "{format:?} keeps its width");
         assert!(solidcraft_ui_registry::handle_at("agent_chat:picture:0:0").is_some(), "{format:?} has its thumbnail");
     }
     // Bytes that are no picture: the name where the thumbnail would be, and nothing breaks.
@@ -9050,7 +9236,7 @@ fn allowed_folders_preference_manages_chips_and_extends_chat_scope() {
     assert_eq!(allowed_reply["ok"], true, "configured allowed folder succeeds: {allowed_reply}");
 
     // New chat refreshes the backend's bridge allow_paths before starting the next session,
-    // dropping any folder removed in Preferences.
+    // dropping any folder removed in Preferences; the chat's working folder always comes first.
     let (mut app2, script2, _ctx2) = app_with_script();
     app2.preferences.agent_allowed_paths = vec![a_str.clone(), b_str.clone()];
     new_chat(&mut app2);
@@ -9060,7 +9246,10 @@ fn allowed_folders_preference_manages_chips_and_extends_chat_scope() {
     assert_eq!(script2.calls(), vec!["new_session".to_string(), "new_session".to_string()]);
     assert_eq!(
         script2.allow_paths(),
-        vec![vec![std::path::PathBuf::from(&a_str), std::path::PathBuf::from(&b_str)], vec![std::path::PathBuf::from(&b_str)]]
+        vec![
+            vec![working_dir(), std::path::PathBuf::from(&a_str), std::path::PathBuf::from(&b_str)],
+            vec![working_dir(), std::path::PathBuf::from(&b_str)]
+        ]
     );
 
     let _ = std::fs::remove_dir_all(&dir);

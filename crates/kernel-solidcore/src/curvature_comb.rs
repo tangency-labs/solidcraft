@@ -18,9 +18,8 @@ use crate::body::Body;
 use crate::iso::IsoLine;
 use crate::{KernelError, Result};
 
-/// Fewest and most teeth along one curve.
-pub const MIN_COMB_TEETH: usize = 2;
-pub const MAX_COMB_TEETH: usize = 2000;
+/// Fewest and most teeth along one curve, and one tooth: kernel-api's, so every build names them.
+pub use solidcraft_kernel_api::body_values::{CombTooth, MAX_COMB_TEETH, MIN_COMB_TEETH};
 
 /// Samples along each edge for the first, coarse look for the edge nearest a point.
 const PICK_SAMPLES: usize = 32;
@@ -28,16 +27,6 @@ const PICK_SAMPLES: usize = 32;
 const PICK_REFINED: usize = 8;
 /// Golden-section steps of the exact distance: the bracket shrinks to 0.618⁹⁰ ≈ 10⁻¹⁹ of a sample step.
 const PICK_STEPS: usize = 90;
-
-/// One tooth of a comb.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct CombTooth {
-    /// Where the tooth stands, on the curve.
-    pub at: Vec3,
-    /// The curvature vector there, 1/mm: towards the centre of curvature, its length the
-    /// curvature (a face's: the normal curvature along the iso line, along the surface normal).
-    pub curvature: Vec3,
-}
 
 fn check_density(density: usize) -> Result<()> {
     if (MIN_COMB_TEETH..=MAX_COMB_TEETH).contains(&density) {
@@ -160,9 +149,29 @@ fn coarse_near(body: &Body, edge: usize, at: Vec3) -> Option<(crate::EdgeCurve, 
     Some((curve, d, k))
 }
 
-/// The distance from `at` to `curve` over its interval, by golden-section search on the sample steps
-/// either side of sample `k` (the nearest of [`PICK_SAMPLES`] + 1), ends included.
+/// The distance from `at` to `curve` over its interval: beside sample `k` (the nearest of
+/// [`PICK_SAMPLES`] + 1, [`nearest_beside`]). The two ends of a closed curve are one point, so where
+/// the nearest sample is an end, `at` may lie by the curve's first step or by its last, and both are
+/// searched.
 fn nearest_on(curve: &crate::EdgeCurve, k: usize, at: Vec3) -> Option<f64> {
+    let near = nearest_beside(curve, k, at)?;
+    let other = match k {
+        0 => PICK_SAMPLES,
+        PICK_SAMPLES => 0,
+        _ => return Some(near),
+    };
+    let [t0, t1] = curve.interval();
+    let (start, end, next) = (curve.point(t0)?, curve.point(t1)?, curve.point(t0 + (t1 - t0) / PICK_SAMPLES as f64)?);
+    // ends nearer each other than the first step is long: closed, or as good as
+    if start.dist(end) < start.dist(next) {
+        return Some(nearest_beside(curve, other, at).map_or(near, |d| near.min(d)));
+    }
+    Some(near)
+}
+
+/// The distance from `at` to `curve`, by golden-section search on the sample steps either side of
+/// sample `k`, ends included.
+fn nearest_beside(curve: &crate::EdgeCurve, k: usize, at: Vec3) -> Option<f64> {
     let [t0, t1] = curve.interval();
     let step = (t1 - t0) / PICK_SAMPLES as f64;
     let mid = t0 + step * k as f64;
@@ -236,5 +245,116 @@ pub fn iso_comb(body: &Body, face: usize, line: &IsoLine, density: usize) -> Res
             }
         }
         Ok(out)
+    })
+}
+
+/// Rows across a face, and stations along each, of the first look for its smallest radius.
+const RADIUS_GRID: usize = 32;
+/// Most steps of the search that closes in on the sharpest point found by the first look.
+const RADIUS_STEPS: usize = 400;
+/// Curvatures this small (1/mm) are a face with no bend: no radius.
+const FLAT: f64 = 1e-6;
+
+/// The smallest radius of curvature the search finds on face `face` of `body`, and where: the
+/// largest principal curvature (either sign) it meets on the face's exact surface, from the
+/// surface's own partial derivatives (never from the display mesh). A blend is read on its
+/// definition, not its net; a sweep on its net, the face's geometry in the kernel (the sweep's
+/// definition gives no second derivatives). A first look samples a grid of points inside the
+/// face's trims ([`RADIUS_GRID`] rows each way); a compass search then climbs from the sharpest
+/// of them, staying inside the face, until its step is a billionth of the face's parameter
+/// extent. It is a sampled search, not a proved maximum: a bend sharper than the grid sees, away
+/// from the point it climbs from, can be missed. `None` for a face that does not bend (a plane,
+/// or every curvature under [`FLAT`]) or whose surface has no point inside its trims to sample.
+///
+/// # Errors
+/// A face the body does not have, a mesh body, or a surface the kernel cannot read.
+pub fn face_min_radius(body: &Body, face: usize) -> Result<Option<(f64, Vec3)>> {
+    use solidcore_ops::eval_surface::principal_curvatures;
+    body.require_brep("a minimum radius")?;
+    crate::guard("minimum radius", || {
+        let f = body.record().faces.get(face).ok_or_else(|| KernelError::Invalid(format!("the body has no face {face}")))?;
+        if matches!(f.parameters(), solidcore_record::brep::Surface::Plane { .. } | solidcore_record::brep::Surface::PlaneThrough { .. }) {
+            return Ok(None);
+        }
+        let surface = ExactSurface::new(f.parameters()).map_err(|err| KernelError::Failed(format!("minimum radius: {err}")))?;
+        // A blend's net only comes within a distance of its definition, which bounds no
+        // curvature: it is read on its definition, the face's exact surface.
+        let definition = match f.surface {
+            solidcore_record::brep::Surface::Blend { .. } => Some(
+                solidcore_ops::face_surface::FaceSurface::of(body.record(), face)
+                    .map_err(|err| KernelError::Failed(format!("minimum radius: {err}")))?,
+            ),
+            _ => None,
+        };
+        // The largest principal curvature at (u, v), as a magnitude, and the point there, from the
+        // first and second derivatives only: the higher partials cost more and are not read.
+        let sharpness = |u: f64, v: f64| -> Option<(f64, Vec3)> {
+            if let Some(exact) = &definition {
+                let [k1, k2] = exact.principal_curvatures([u, v]).ok()?;
+                let [x, y, z] = exact.point([u, v]).ok()?;
+                let (k, at) = (k1.abs().max(k2.abs()), Vec3::new(x, y, z));
+                return (k.is_finite() && at.is_finite()).then_some((k, at));
+            }
+            let (at, su, sv) = surface.derivs(u, v)?;
+            let (suu, suv, svv) = surface.second(u, v)?;
+            let mut d = solidcore_ops::eval_surface::Partials::default();
+            (d[0][0], d[1][0], d[0][1], d[2][0], d[1][1], d[0][2]) = (at, su, sv, suu, suv, svv);
+            let [k1, k2] = principal_curvatures(&d)?;
+            let k = k1.abs().max(k2.abs());
+            (k.is_finite() && at.is_finite()).then_some((k, at))
+        };
+        let trims = crate::iso::FaceTrims::new(body, face)?;
+        let [[u0, u1], [v0, v1]] = trims.extent();
+        if !(u1 > u0 && v1 > v0 && (u1 - u0).is_finite() && (v1 - v0).is_finite()) {
+            return Ok(None);
+        }
+        let (du, dv) = ((u1 - u0) / RADIUS_GRID as f64, (v1 - v0) / RADIUS_GRID as f64);
+        let mut best: Option<(f64, [f64; 2], Vec3)> = None;
+        let keep = |k: f64, uv: [f64; 2], at: Vec3, best: &mut Option<(f64, [f64; 2], Vec3)>| {
+            if best.is_none_or(|b| k > b.0) {
+                *best = Some((k, uv, at));
+            }
+        };
+        for row in 0..RADIUS_GRID {
+            let v = v0 + dv * (row as f64 + 0.5);
+            for (a, b) in trims.ranges(true, v)? {
+                // Each stretch of the row inside the face, its ends included.
+                let steps = (((b - a) / du).ceil() as usize).clamp(1, RADIUS_GRID);
+                for k in 0..=steps {
+                    let u = a + (b - a) * k as f64 / steps as f64;
+                    if let Some((c, at)) = sharpness(u, v) {
+                        keep(c, [u, v], at, &mut best);
+                    }
+                }
+            }
+        }
+        let Some((mut k, mut uv, mut at)) = best else { return Ok(None) };
+        // Close in: try a step each way in u and v, take the sharpest that stays in the face,
+        // halve the step when none is sharper.
+        let (mut su, mut sv) = (du, dv);
+        let stop = 1e-9;
+        for _ in 0..RADIUS_STEPS {
+            if su < (u1 - u0) * stop && sv < (v1 - v0) * stop {
+                break;
+            }
+            let mut moved = false;
+            for [mu, mv] in [[su, 0.0], [-su, 0.0], [0.0, sv], [0.0, -sv]] {
+                let q = [uv[0] + mu, uv[1] + mv];
+                // Inside the face is asked only of a sharper point: the trims cost more than a
+                // curvature.
+                if let Some((c, p)) = sharpness(q[0], q[1])
+                    && c > k
+                    && trims.contains(q, [0.0, 0.0])
+                {
+                    (k, uv, at) = (c, q, p);
+                    moved = true;
+                }
+            }
+            if !moved {
+                su *= 0.5;
+                sv *= 0.5;
+            }
+        }
+        Ok((k > FLAT).then(|| (1.0 / k, at)))
     })
 }

@@ -221,10 +221,12 @@ const CORPUS_ROWS: [(&str, usize, f64, f64, f64, f64); 116] = [
     (
         "Defeature/Platte.smb",
         0,
-        1311471.8598605434,
-        1311471.8591890652,
-        1311471.8598605327,
-        1311471.8591890545,
+        // #33612: its four cavities (radius 2.1, length 18) are read as cavities, so
+        // each value is 8 pi 2.1^2 18 = 1995.037 below the inside-out read's
+        1309476.8228618077,
+        1309476.8221903294,
+        1309476.822861797,
+        1309476.8221903187,
     ),
     (
         "Defeature/brep1.smb",

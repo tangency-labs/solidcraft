@@ -91,6 +91,7 @@
 //! | [`TopologyFailure::LoopMatesDisagree`] | `SM_ERR` |
 //! | [`TopologyFailure::LoopNotOnFace`] | `SM_ERR` |
 //! | [`TopologyFailure::LoopOrientationUndecided`] | `SM_ERR` |
+//! | [`TopologyFailure::LoopPointOffSurface`] | `SM_ERR_INVALID_INPUT` |
 //! | [`TopologyFailure::LoopRecordWithoutEdgeuse`] | `SM_ERR` |
 //! | [`TopologyFailure::LoopSplitFaceEarly`] | `SM_ERR` |
 //! | [`TopologyFailure::LoopSplitNoFace`] | `SM_ERR` |
@@ -165,7 +166,6 @@
 //! | [`TopologyFailure::RadialSweepNeedsCones`] | `SM_ERR` |
 //! | [`TopologyFailure::RadialSweepNotOutward`] | `SM_ERR` |
 //! | [`TopologyFailure::RayFoundNoRegion`] | `SM_ERR` |
-//! | [`TopologyFailure::RayHitsAtStart`] | `SM_ERR` |
 //! | [`TopologyFailure::RecipientIsVertexShell`] | `SM_ERR` |
 //! | [`TopologyFailure::RecordTypeUnknown`] | `SM_ERR` |
 //! | [`TopologyFailure::SeamSplitFailed`] | `SM_ERR` |
@@ -477,8 +477,9 @@ pub enum TopologyFailure {
     /// orientable, or it is an open sheet the closed-solid orientation does not take. Class
     /// `failed`.
     GatheredBothSides,
-    /// The nearest hit of the ray is `distance` along it, below `tolerance`: at the ray's
-    /// start or behind it. Class `failed`.
+    /// The nearest hit of a ray fired to classify a point (against a B-rep or a shell) is
+    /// `distance` along it, below `tolerance`: at the ray's start or behind it, so the hit
+    /// does not say which side the start is on. Class `failed`.
     HitAtRayStart {
         /// The ray parameter of the nearest hit.
         distance: f64,
@@ -560,6 +561,15 @@ pub enum TopologyFailure {
     /// The orientation of a face's loop is undecided: its area is zero or unresolved, or
     /// the walk that measures it failed. Class `failed`.
     LoopOrientationUndecided,
+    /// A vertex loop's point the caller gave lies on none of the pieces (with a loop, so a
+    /// face) a creased surface is split into at its creases: `gap` from the nearest, past the
+    /// tolerance (not upstream, solidcraft#31818). [`ErrorKind::InvalidInput`].
+    LoopPointOffSurface {
+        /// The point.
+        at: [f64; 3],
+        /// Its distance from the nearest piece.
+        gap: f64,
+    },
     /// A loop record of the caller's data names no edge use that was built.
     /// [`ErrorKind::InvalidInput`].
     LoopRecordWithoutEdgeuse,
@@ -796,9 +806,6 @@ pub enum TopologyFailure {
     RadialSweepNotOutward,
     /// No ray toward the B-rep's edges found the region it starts in. Class `failed`.
     RayFoundNoRegion,
-    /// The ray fired at the shell hits it at the ray's own start, so the hit does not say which
-    /// side the start is on.
-    RayHitsAtStart,
     /// The shell the caller asked to move members into is a vertex shell, which holds only its
     /// vertex, and the source has members to move. Its argument, so of kind
     /// [`ErrorKind::InvalidInput`].
@@ -1246,7 +1253,6 @@ impl TopologyFailure {
             | Self::RadialSweepNeedsCones
             | Self::RadialSweepNotOutward
             | Self::RayFoundNoRegion
-            | Self::RayHitsAtStart
             | Self::RecipientIsVertexShell
             | Self::RecordTypeUnknown { .. }
             | Self::SeamSplitFailed
@@ -1322,6 +1328,7 @@ impl TopologyFailure {
             | Self::EdgeuseWithoutEdge
             | Self::InvalidValue(_)
             | Self::LoopIndexOutOfRange { .. }
+            | Self::LoopPointOffSurface { .. }
             | Self::NearSingularTrialInvalid
             | Self::NewPrimaryNotOnEdge
             | Self::NoBrepGiven
@@ -1347,8 +1354,10 @@ impl TopologyFailure {
     }
 
     /// The failure's stable [`ErrorKind`]: [`ErrorKind::Missing`] for
-    /// [`TopologyFailure::Missing`], [`TopologyFailure::RadialFaceWithoutSurface`] and
-    /// [`TopologyFailure::RadialRimWithoutEdge`] and [`TopologyFailure::UvTrimCurveNotMade`],
+    /// [`TopologyFailure::Missing`], [`ErrorKind::InvalidInput`] for
+    /// [`TopologyFailure::RadialFaceWithoutSurface`], [`TopologyFailure::RadialRimWithoutEdge`]
+    /// and [`TopologyFailure::SurfaceWithoutNurbs`], [`ErrorKind::Failed`] for
+    /// [`TopologyFailure::UvTrimCurveNotMade`],
     /// [`ErrorKind::InvalidInput`] for
     /// [`TopologyFailure::InvalidValue`] and for a check of the caller's arguments, state or
     /// body, [`ErrorKind::Unsupported`] for a kind or configuration the routine does not
@@ -1410,7 +1419,6 @@ impl TopologyFailure {
             | Self::RadialRimsOffEndPlane
             | Self::RadialSweepNotOutward
             | Self::RayFoundNoRegion
-            | Self::RayHitsAtStart
             | Self::SeamSplitFailed
             | Self::SectionPlaneNotMade
             | Self::SheetReoriented
@@ -1424,6 +1432,7 @@ impl TopologyFailure {
             | Self::TouchPointNotClassified
             | Self::TrimBoundaryNotBuilt
             | Self::UvTrimCurvesNotMade
+            | Self::UvTrimCurveNotMade
             | Self::ZeroSurfaceTangent => ErrorKind::Failed,
             Self::AttributeSlotEmpty
             | Self::BrepSideNotOneOrTwo { .. }
@@ -1473,6 +1482,7 @@ impl TopologyFailure {
             | Self::LoopJumpsInUv
             | Self::LoopMatesDisagree
             | Self::LoopNotOnFace
+            | Self::LoopPointOffSurface { .. }
             | Self::LoopRecordWithoutEdgeuse
             | Self::LoopWithoutNormal
             | Self::LoopsMisoriented
@@ -1531,7 +1541,10 @@ impl TopologyFailure {
             | Self::VertexusesOnDifferentFaces
             | Self::VerticesNotJoinable
             | Self::VerticesShareNoRegion
-            | Self::ZeroLengthVector => ErrorKind::InvalidInput,
+            | Self::ZeroLengthVector
+            | Self::SurfaceWithoutNurbs { .. }
+            | Self::RadialFaceWithoutSurface
+            | Self::RadialRimWithoutEdge => ErrorKind::InvalidInput,
             Self::CurveEndWithoutTangent
             | Self::CurveNotBSpline { .. }
             | Self::CurveStoreFull
@@ -1547,7 +1560,6 @@ impl TopologyFailure {
             | Self::RadialSweepNeedsCones
             | Self::SurfaceDiscontinuous
             | Self::SurfaceNotTransformable { .. }
-            | Self::SurfaceWithoutNurbs { .. }
             | Self::UnorientedLoopsOnNonG1Surface
             | Self::VertexLoopInSharedFace
             | Self::VoidOwnerUndecided
@@ -1560,10 +1572,7 @@ impl TopologyFailure {
             Self::FaceNotMade { class }
             | Self::MatrixNotDecomposed { class }
             | Self::NoPlaneThroughCurves { class } => *class,
-            Self::Missing(_)
-            | Self::RadialFaceWithoutSurface
-            | Self::RadialRimWithoutEdge
-            | Self::UvTrimCurveNotMade => ErrorKind::Missing,
+            Self::Missing(_) => ErrorKind::Missing,
         }
     }
 }
@@ -1767,6 +1776,11 @@ impl core::fmt::Display for TopologyFailure {
             Self::LoopOrientationUndecided => {
                 f.write_str("a loop's orientation on the face is undecided")
             }
+            Self::LoopPointOffSurface { at: [x, y, z], gap } => write!(
+                f,
+                "the vertex loop's point ({x}, {y}, {z}) lies on no piece of the creased surface \
+                 that bounds a face: it is {gap} from the nearest"
+            ),
             Self::LoopRecordWithoutEdgeuse => f.write_str("a loop record names no built edge use"),
             Self::LoopSplitFaceEarly => f.write_str("a face was split off before its loop closed"),
             Self::LoopSplitNoFace => f.write_str("the closed loop split off no new face"),
@@ -1914,7 +1928,6 @@ impl core::fmt::Display for TopologyFailure {
             }
             Self::RadialSweepNotOutward => f.write_str("the radial sweep is not an outward solid"),
             Self::RayFoundNoRegion => f.write_str("no ray toward the edges found the region"),
-            Self::RayHitsAtStart => f.write_str("the ray hits the shell at its start"),
             Self::RecipientIsVertexShell => {
                 f.write_str("the recipient is a vertex shell and the source is not empty")
             }
@@ -2096,6 +2109,17 @@ mod tests {
     /// recorded with (#21871).
     #[test]
     fn topology_causes_have_their_class_whatever_their_status() {
+        crate::error::tests::assert_reviewed_class(&[
+            (
+                TopologyFailure::RadialFaceWithoutSurface,
+                ErrorKind::InvalidInput,
+            ),
+            (
+                TopologyFailure::RadialRimWithoutEdge,
+                ErrorKind::InvalidInput,
+            ),
+            (TopologyFailure::UvTrimCurveNotMade, ErrorKind::Failed),
+        ]);
         crate::error::tests::assert_kind_of_cause(&[
             (TopologyFailure::BinormalStaysZero, ErrorKind::Failed),
             (TopologyFailure::CoincidenceUndecided, ErrorKind::Failed),
@@ -2131,17 +2155,11 @@ mod tests {
             (TopologyFailure::NoStepInsideInterval, ErrorKind::Failed),
             (TopologyFailure::OutOfMemory("x"), ErrorKind::Failed),
             (TopologyFailure::RadialCapWithoutPlane, ErrorKind::Failed),
-            (
-                TopologyFailure::RadialFaceWithoutSurface,
-                ErrorKind::Missing,
-            ),
-            (TopologyFailure::RadialRimWithoutEdge, ErrorKind::Missing),
             (TopologyFailure::RadialRimsNotAnnulus, ErrorKind::Failed),
             (TopologyFailure::RadialRimsNotEllipses, ErrorKind::Failed),
             (TopologyFailure::RadialRimsOffEndPlane, ErrorKind::Failed),
             (TopologyFailure::RadialSweepNotOutward, ErrorKind::Failed),
             (TopologyFailure::RayFoundNoRegion, ErrorKind::Failed),
-            (TopologyFailure::RayHitsAtStart, ErrorKind::Failed),
             (TopologyFailure::SeamSplitFailed, ErrorKind::Failed),
             (TopologyFailure::SectionPlaneNotMade, ErrorKind::Failed),
             (TopologyFailure::SheetReoriented, ErrorKind::Failed),
@@ -2150,7 +2168,6 @@ mod tests {
             (TopologyFailure::TestVectorZero, ErrorKind::Failed),
             (TopologyFailure::TouchPointNotClassified, ErrorKind::Failed),
             (TopologyFailure::TrimBoundaryNotBuilt, ErrorKind::Failed),
-            (TopologyFailure::UvTrimCurveNotMade, ErrorKind::Missing),
             (TopologyFailure::UvTrimCurvesNotMade, ErrorKind::Failed),
             (TopologyFailure::ZeroSurfaceTangent, ErrorKind::Failed),
         ]);
@@ -2343,7 +2360,7 @@ mod tests {
             (
                 TopologyFailure::SurfaceWithoutNurbs { entity: None },
                 SM_ERR_NULL_POINTER,
-                K::Unsupported,
+                K::InvalidInput,
             ),
             (TopologyFailure::FaceWithoutEdges, SM_ERR, K::Unsupported),
             (TopologyFailure::VoidOwnerUndecided, SM_ERR, K::Unsupported),
@@ -2401,12 +2418,12 @@ mod tests {
             (
                 TopologyFailure::RadialFaceWithoutSurface,
                 SM_ERR_NULL_POINTER,
-                K::Missing,
+                K::InvalidInput,
             ),
             (
                 TopologyFailure::RadialRimWithoutEdge,
                 SM_ERR_NULL_POINTER,
-                K::Missing,
+                K::InvalidInput,
             ),
             (
                 TopologyFailure::RadialSweepNeedsCones,
@@ -2973,7 +2990,6 @@ mod tests {
                 SM_ERR,
                 ErrorKind::Failed,
             ),
-            (TopologyFailure::RayHitsAtStart, SM_ERR, ErrorKind::Failed),
             (
                 TopologyFailure::TrimBoundaryNotBuilt,
                 SM_ERR,
@@ -3008,7 +3024,7 @@ mod tests {
             (
                 TopologyFailure::UvTrimCurveNotMade,
                 SM_ERR_NULL_POINTER,
-                ErrorKind::Missing,
+                ErrorKind::Failed,
             ),
         ];
         for (failure, status, kind) in cases {
