@@ -2566,6 +2566,91 @@ mod tests {
         assert!(s.world_state().unwrap().body("Floor").is_none(), "a constant radius rounds the corner");
     }
 
+    /// Chord and curvature-continuous rounds (#32435) at small turns and on closed seams. A wall
+    /// (-20, -y) (0, 0) (20, -y), 10 high, on a floor, turning by an angle at the middle: the
+    /// wall mirrors in x = 0, so its two rounds have one area. A curvature-continuous round is
+    /// refused past 0.05 degrees and has equal halves under it; a chord round runs on through
+    /// every turn under 2 degrees, the halves equal. A teardrop wall (the circle of radius 10
+    /// about the origin and its tangents from (20, 0)) has one corner, at (20, 0), where its
+    /// seam closes: both types refuse it, whichever curve comes first; a round tube's seam, one
+    /// closed edge with no corner, takes both (the chord of 2 sqrt 2 on the outside is the round of
+    /// radius 2, its centre circle 12 about the axis: a quarter of the torus's inner side,
+    /// 2 pi (12 (pi / 2) - 2) 2).
+    #[test]
+    fn surface_fillet_sections_at_small_turns_and_on_closed_seams() {
+        let r2 = 2f64.sqrt();
+        for degrees in [0.01f64, 0.04, 0.06, 0.4, 1.0, 1.9] {
+            let y = 20.0 * (degrees / 2.0).to_radians().tan();
+            for kept in [10, -10] {
+                for r in [2.0, 5.0] {
+                    for (kind, radius) in [("chord", r * r2), ("curvature", r)] {
+                        let what = format!("{kind} {r}, {degrees} degrees, the floor's {kept} side");
+                        let mut s = Session::default();
+                        polyline_wall(&mut s, "W", &[[-20.0, -y], [0.0, 0.0], [20.0, -y]], 0.0, 10.0);
+                        sheet(&mut s, "XY", "F", [-20.0, -15.0], [20.0, 15.0]);
+                        let p = json!({"a": {"body": "W", "point": [-10, -y / 2.0, 8]}, "b": {"body": "F", "point": [0, kept, 0]}, "radius": radius, "type": kind});
+                        let made = s.execute("surface.fillet", &p);
+                        if kind == "curvature" && degrees > 0.05 {
+                            let e = made.expect_err(&what).to_string();
+                            assert!(e.contains("can't turn a sharp corner"), "{what}: {e}");
+                            continue;
+                        }
+                        made.unwrap_or_else(|e| panic!("{what}: {e}"));
+                        let faces = run(&mut s, "model.select", json!({"kind": "face", "body": "W"}))["matches"].as_array().cloned().unwrap();
+                        let rounds: Vec<f64> = faces.iter().filter(|f| f["type"] != "plane").map(|f| f["area"].as_f64().unwrap()).collect();
+                        // (a quarter circle is 1.571 r wide, the straight line between its ends 1.414 r)
+                        assert!(rounds.len() == 2 && (rounds[0] - rounds[1]).abs() < 1e-3 * rounds[0], "{what}: {rounds:?}");
+                        assert!(rounds[0] > 20.0 * r2 * r * 0.95 && rounds[0] < 40.0 * r, "{what}: {rounds:?}");
+                    }
+                }
+            }
+        }
+
+        let up = 5.0 * 3f64.sqrt();
+        for first in 0..3 {
+            for (floor, kind) in [([40, 20, 0], "chord"), ([0, 0, 0], "chord"), ([40, 20, 0], "curvature"), ([0, 0, 0], "curvature")] {
+                let mut s = Session::default();
+                run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Drop"}));
+                let mut curves: Vec<Value> = Vec::new();
+                for k in 0..3 {
+                    let made = match (k + first) % 3 {
+                        0 => run(&mut s, "sketch.arc.three_point", json!({"start": [5, up], "end": [5, -up], "through": [-10, 0]})),
+                        1 => run(&mut s, "sketch.line", json!({"points": [[5, -up], [20, 0]]})),
+                        _ => run(&mut s, "sketch.line", json!({"points": [[20, 0], [5, up]]})),
+                    };
+                    curves.push(made["created"]["curves"][0].clone());
+                }
+                run(&mut s, "sketch.finish", json!({}));
+                run(&mut s, "surface.extrude", json!({"sketch": "Drop", "curves": curves, "distance": 10, "body_name": "W"}));
+                sheet(&mut s, "XY", "F", [-40.0, -40.0], [60.0, 40.0]);
+                let p = json!({"a": {"body": "W", "point": [-10, 0, 7]}, "b": {"body": "F", "point": floor}, "radius": 2, "type": kind});
+                let e = s.execute("surface.fillet", &p).expect_err("a corner").to_string();
+                assert!(e.contains("can't turn a sharp corner"), "{kind}, curve {first} first, {floor:?}: {e}");
+            }
+        }
+
+        let pi = std::f64::consts::PI;
+        let round = |kind: &str, radius: f64| {
+            let mut s = Session::default();
+            run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Ring"}));
+            run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 10}));
+            run(&mut s, "sketch.finish", json!({}));
+            run(&mut s, "surface.extrude", json!({"sketch": "Ring", "distance": 10, "body_name": "W"}));
+            sheet(&mut s, "XY", "F", [-40.0, -40.0], [40.0, 40.0]);
+            run(
+                &mut s,
+                "surface.fillet",
+                json!({"a": {"body": "W", "point": [10, 0, 7]}, "b": {"body": "F", "point": [30, 0, 0]}, "radius": radius, "type": kind}),
+            );
+            // the tube above z = 2 and the floor outside radius 12
+            area(&s, "W") - 160.0 * pi - (6400.0 - 144.0 * pi)
+        };
+        let want = 2.0 * pi * (12.0 * pi / 2.0 - 2.0) * 2.0;
+        assert!((round("chord", 2.0 * r2) - want).abs() < 1e-2, "{} vs {want}", round("chord", 2.0 * r2));
+        let g2 = round("curvature", 2.0);
+        assert!(g2 > 2.0 * pi * 11.0 * 2.0 * r2 * 0.95 && g2 < want * 1.2, "{g2}");
+    }
+
     /// Surface Fillet between a surface and a solid's face (#769): the sheet standing on the box's
     /// top, radius 2, rolling on the +x side. The round is a quarter cylinder of radius 2 along the
     /// seam (length L = 10): area (pi/2) * 2 * 10 = 10 pi. The sheet is cut back by the radius (z

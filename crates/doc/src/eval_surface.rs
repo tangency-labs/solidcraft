@@ -354,7 +354,14 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let section = *section;
             let round = |body: &kernel::Body, seams: &[Vec<Vec3>]| -> Result<kernel::Body> {
                 let edges = seams.concat();
-                if section != crate::SurfaceFilletType::Constant && turns_sharply(body, seams)? {
+                let most = match section {
+                    crate::SurfaceFilletType::Constant => None,
+                    crate::SurfaceFilletType::Chord => Some(solidcraft_geom::TANGENT_CHAIN),
+                    crate::SurfaceFilletType::Curvature => Some(CURVATURE_TURN),
+                };
+                if let Some(most) = most
+                    && turns_sharply(body, seams, most)?
+                {
                     return Err(DocError::Invalid(
                         "Surface Fillet: a chord length or curvature continuous round can't turn a sharp corner of the seam yet: \
                          use a constant radius, or round the surfaces on each side of the corner separately"
@@ -2078,13 +2085,17 @@ fn round_the_seam(sewn: &Traced, round: SeamBlend<'_>) -> Result<Traced> {
     Ok(sewn.then(rounded.with_preserved_planar_sources(&sewn.body)?))
 }
 
-/// Whether a seam of `body` (each of `seams` its edges' middles) turns a sharp corner: some edge
-/// of it does not continue its first one tangentially ([`kernel::tangent_chain_edges`]).
-fn turns_sharply(body: &kernel::Body, seams: &[Vec<Vec3>]) -> Result<bool> {
-    for seam in seams.iter().filter(|seam| seam.len() > 1) {
-        let (Some(first), all) = (seam.first(), kernel::tangent_chain_edges(body, seam)?) else { continue };
-        let smooth = kernel::tangent_chain_edges(body, &[*first])?;
-        if all.iter().take(seam.len()).any(|e| !smooth.contains(e)) {
+/// The turn (radians) of a seam at a vertex past which a curvature-continuous round counts it as a
+/// corner: 0.05 degrees. Fillet's own chains run on through turns up to 2 degrees
+/// ([`solidcraft_geom::TANGENT_CHAIN`]), as a chord round does; a curvature-continuous one of two edges
+/// that turn even 0.4 degrees can come out with a piece missing.
+const CURVATURE_TURN: f64 = 0.05 * std::f64::consts::PI / 180.0;
+
+/// Whether a seam of `body` (each of `seams` its edges' middles) turns more than `most` at a
+/// vertex between two of its edges, or where it closes ([`kernel::edges_turn`]).
+fn turns_sharply(body: &kernel::Body, seams: &[Vec<Vec3>], most: f64) -> Result<bool> {
+    for seam in seams {
+        if kernel::edges_turn(body, seam)? > most {
             return Ok(true);
         }
     }
