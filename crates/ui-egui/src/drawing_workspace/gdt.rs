@@ -508,7 +508,8 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) {
         Kind::Frame => None,
     };
     let naming = own.as_ref().map_or(0, |old| app.session.drawing("drawing.inspect").map(|d| d.frames_naming(old).len()).unwrap_or(0));
-    let given = Given { standard, letters: &letters, own, naming, on_model: false };
+    let old_zones = app.session.drawing("drawing.inspect").is_ok_and(|d| d.keeps_saved_zones());
+    let given = Given { standard, letters: &letters, own, naming, on_model: false, old_zones };
     let mut action = None;
     let mut chosen = None;
     super::inset(ui, |ui| {
@@ -570,17 +571,20 @@ pub struct Given<'a> {
     pub(crate) naming: usize,
     /// On the model, not on a drawing: the words say so.
     pub(crate) on_model: bool,
+    /// A sheet keeps the border it was saved with before the standard's zones: choosing the same
+    /// standard again gives it the zones.
+    pub(crate) old_zones: bool,
 }
 
 /// The fields of a frame (type, tolerance, modifiers, datums) or a datum (its letters), then the
 /// standard, then what is wrong, if anything: the one editor the drawing's tools and the model's
-/// show. Returns the standard picked (`asme` or `iso`) when another one was; the caller sets it.
+/// show. Returns the standard picked (`asme` or `iso`) when that changes something; the caller sets it.
 pub(crate) fn fields(ui: &mut egui::Ui, draft: &mut Draft, given: &Given<'_>) -> Option<&'static str> {
     match draft.kind {
         Kind::Frame => frame_fields(ui, draft, given),
         Kind::Datum => datum_fields(ui, draft, given),
     }
-    let chosen = standard_field(ui, given.standard);
+    let chosen = standard_field(ui, given.standard, given.old_zones);
     if let Some(problem) = draft.problem(given.standard) {
         ui_kit::text(ui, &problem, ui_kit::Text::Error("drawing_gdt_problem"));
     }
@@ -876,8 +880,8 @@ fn datum_fields(ui: &mut egui::Ui, draft: &mut Draft, given: &Given<'_>) {
     }
 }
 
-/// ISO or ASME: the one picked when it is another, for the caller to set.
-fn standard_field(ui: &mut egui::Ui, standard: Standard) -> Option<&'static str> {
+/// ISO or ASME: the one picked when it is another, or the same one `again`, for the caller to set.
+fn standard_field(ui: &mut egui::Ui, standard: Standard, again: bool) -> Option<&'static str> {
     ui.separator();
     let rows = [
         ui_kit::SearchChoice { value: "asme", label: tr!("ui.drawing_gdt.standard_asme"), aliases: &["ansi", "y14.5", "us"], ..Default::default() },
@@ -909,7 +913,7 @@ fn standard_field(ui: &mut egui::Ui, standard: Standard) -> Option<&'static str>
         .inner
     });
     match picked {
-        Some(ui_kit::Picked::Listed(chosen)) if chosen != value => Some(if chosen == "iso" { "iso" } else { "asme" }),
+        Some(ui_kit::Picked::Listed(chosen)) if again || chosen != value => Some(if chosen == "iso" { "iso" } else { "asme" }),
         _ => None,
     }
 }

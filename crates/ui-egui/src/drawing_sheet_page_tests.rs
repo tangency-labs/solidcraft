@@ -9840,3 +9840,33 @@ fn a_view_wholly_in_a_dash_gap_keeps_its_empty_view_selection_fallback() {
     assert!(marks.error.is_none());
     assert!(!marks.draws(1, ObjectKind::View), "no visible dash: selection still uses the view box");
 }
+
+/// #36403: a drawing saved with ASME by 0.69.0 keeps its old border. Choosing ASME again in the
+/// frame tool's panel gives its sheets ASME's zones; once they have them, the same choice changes
+/// nothing.
+#[test]
+fn choosing_asme_again_gives_an_older_asme_drawing_its_zones() {
+    let mut h = Harness::new();
+    h.app.home.open = false;
+    h.call("ui.resize", json!({"width": 1400, "height": 900}));
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../engine/src/tests/fixtures/asme-zone-strip-0.69.0.sc");
+    h.app.run("doc.open", json!({"path": path})).unwrap();
+    h.app.run("drawing.open", json!({"drawing": "Saved ASME"})).unwrap();
+    crate::drawing_workspace::enter(&mut h.app, true).unwrap();
+    settle(&mut h);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.gdt"));
+    h.frames(4);
+    let keeps = |h: &Harness| h.app.session.drawing("drawing.inspect").unwrap().keeps_saved_zones();
+    let choose_asme = |h: &mut Harness| {
+        crate::test_support::click(h, "drawing:gdt:standard");
+        crate::test_support::click(h, "drawing:gdt:standard:asme");
+    };
+    assert!(keeps(&h), "opened with its old border");
+    choose_asme(&mut h);
+    assert!(!keeps(&h), "ASME chosen again");
+    let steps = h.app.session.undo.len();
+    choose_asme(&mut h);
+    assert_eq!(h.app.session.undo.len(), steps, "nothing left to change");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert!(keeps(&h), "undo brings the old border back");
+}
