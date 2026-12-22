@@ -334,7 +334,7 @@ impl<'a> Builder<'a> {
             without_planar_pcurves(&mut self.ir);
         }
         if self.writes.own_meshes {
-            self.own_meshes();
+            self.own_meshes()?;
         }
         if self.writes.named_bodies {
             self.keep_body_names()?;
@@ -361,8 +361,9 @@ impl<'a> Builder<'a> {
 
     /// Each body with no exact shape becomes the mesh of the definition that holds it, which
     /// takes the body's name, colour, visibility and look ([`Writes::own_meshes`]). A look bound
-    /// to the mesh itself (a render setup's textures) stays before the body's.
-    fn own_meshes(&mut self) {
+    /// to the mesh itself (a render setup's textures) stays before the body's. A mesh with a
+    /// collider is placed on its own, so its collider has something to stand on.
+    fn own_meshes(&mut self) -> Result<(), String> {
         let exact: HashSet<&BodyId> = self.ir.geometry.regions.iter().map(|r| &r.body).collect();
         let shapeless: HashMap<BodyId, Body> =
             self.ir.geometry.bodies.iter().filter(|b| !exact.contains(&b.id)).map(|b| (b.id.clone(), b.clone())).collect();
@@ -404,6 +405,7 @@ impl<'a> Builder<'a> {
             s.unproduced.retain(|b| !meshes.contains_key(b));
         }
         self.ir.geometry.bodies.retain(|b| !meshes.contains_key(&b.id));
+        self.place_colliding_meshes(&meshes, &owners, &shapeless)?;
         // The writer writes a placement of one mesh alone, both of one name, as that mesh, hidden
         // where the placement is: a hidden mesh that is all its definition holds hides the
         // definition's placements too.
@@ -425,6 +427,47 @@ impl<'a> Builder<'a> {
         for o in model.occurrences.iter_mut().filter(|o| hidden.contains(&o.prototype)) {
             o.visible = Some(false);
         }
+        Ok(())
+    }
+
+    /// Each collider of a body in `meshes` (the mesh the body became) goes on a placement of that
+    /// mesh alone: a collider stands on a body or a placement, and the writer writes a placement
+    /// of one mesh of its name as that mesh, collider and all. The mesh moves into a definition
+    /// of its own, placed with no offset in the one that held it (`owners`), named as its body
+    /// (`bodies`).
+    fn place_colliding_meshes(
+        &mut self,
+        meshes: &HashMap<BodyId, TessellationId>,
+        owners: &HashMap<BodyId, ProductDefinitionId>,
+        bodies: &HashMap<BodyId, Body>,
+    ) -> Result<(), String> {
+        use cadmpeg_ir::physics::PhysicsTarget;
+        let mut placed: HashMap<TessellationId, ProductDefinitionId> = HashMap::new();
+        for i in 0..self.ir.model.colliders.len() {
+            let Some(PhysicsTarget::Body { body }) = self.ir.model.colliders.get(i).map(|c| c.target.entity.clone()) else { continue };
+            let (Some(mesh), Some(owner)) = (meshes.get(&body), owners.get(&body)) else { continue };
+            let name = bodies.get(&body).and_then(|b| b.name.clone());
+            let key = self.ir.model.product_definitions.len();
+            let definition: ProductDefinitionId = id("product", key)?;
+            let mut own = ProductDefinition::new(definition.clone(), Storage::Embedded);
+            own.kind = Some(ProductDefinitionKind::Object);
+            own.source_name = name.clone();
+            self.owners.insert(definition.clone(), key);
+            self.ir.model.product_definitions.push(own);
+            let occurrence = self.occurrence(self.ir.model.occurrences.len(), &definition, owner, Transform::identity(), name)?;
+            placed.insert(mesh.clone(), definition);
+            if let Some(c) = self.ir.model.colliders.get_mut(i) {
+                c.target.entity = PhysicsTarget::Occurrence { occurrence };
+            }
+        }
+        for t in &mut self.ir.model.tessellations {
+            if let Some(own) = placed.get(&t.id)
+                && let Meshed::Definition { definition, .. } = &mut t.of
+            {
+                *definition = own.clone();
+            }
+        }
+        Ok(())
     }
 
     /// Each definition placed once, holding one body and placing nothing, whose body is named

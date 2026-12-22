@@ -552,6 +552,36 @@ fn a_hidden_body_of_a_meshes_only_export_stays_hidden() {
     }
 }
 
+/// In a meshes-only physics file each collider is on its body's mesh, as beside an exact shape:
+/// the frame's hull and the needle's box, the needle's once for its two placements; a body that
+/// collides as nothing has none.
+#[test]
+fn a_meshes_only_export_keeps_its_colliders_on_the_meshes() {
+    let (frame, needle) = (block(Vec3::ZERO), block(Vec3::new(5.0, 0.0, 0.0)));
+    let mut model = galvanometer(&frame, &needle, &[], 0);
+    model.structure.as_mut().unwrap().parts[1].collision = solidcraft_doc::CollisionShape::Box;
+    model.physics = Some(ExportPhysics { joints: Vec::new(), links: Vec::new() });
+    let options = ExportOptions { physics: true, meshes_only: true, ..options("design.usda") };
+    let written = |model: &ExportModel| {
+        let out = export(model, Format::Usd, &options).unwrap();
+        assert!(out.warnings.is_empty(), "{:?}", out.warnings);
+        String::from_utf8(out.bytes).unwrap()
+    };
+    let usda = written(&model);
+    let mesh = |name: &str| {
+        let at = usda.find(&format!("def Mesh \"{name}\"")).unwrap_or_else(|| panic!("{name}: {usda}"));
+        usda[at..].split("def ").nth(1).unwrap().to_string()
+    };
+    for (name, shape) in [("frame", "convexHull"), ("needle", "boundingCube")] {
+        let mesh = mesh(name);
+        assert!(mesh.contains("\"PhysicsCollisionAPI\"") && mesh.contains("\"PhysicsMeshCollisionAPI\""), "{usda}");
+        assert!(mesh.contains(&format!("physics:approximation = \"{shape}\"")), "{usda}");
+    }
+    assert_eq!(usda.matches("\"PhysicsCollisionAPI\"").count(), 2, "{usda}");
+    model.structure.as_mut().unwrap().parts[1].collision = solidcraft_doc::CollisionShape::None;
+    assert_eq!(written(&model).matches("\"PhysicsCollisionAPI\"").count(), 1);
+}
+
 /// A body with an exact B-rep whose display mesh cannot be made is written as its B-rep alone,
 /// with a warning naming it; the meshes' size cap stays fatal, and so does a failed mesh of a body
 /// with no exact shape, which has nothing else to be written as.
