@@ -624,6 +624,9 @@ enum EntryFile {
     Card(CardFile),
 }
 
+/// An entry file as read: its label, its kind folder, what it holds and the id it names.
+type ReadFile = (String, Kind, Result<EntryFile, Reason>, Option<String>);
+
 fn read_entry_file(bytes: &[u8], kind: Kind, library_id: &str) -> Result<EntryFile, Reason> {
     #[derive(Deserialize)]
     struct Shape {
@@ -663,7 +666,7 @@ fn read_library(dir: &str, listing: Listing, limits: &Limits, seen: &mut Seen) -
         Ok(header) => header,
         Err(reason) => return unavailable(reason),
     };
-    let mut read = Vec::new();
+    let mut read: Vec<ReadFile> = Vec::new();
     for kind in [Kind::Material, Kind::Appearance] {
         // Only a real folder (`vfs::dirs_in` lists no other): a link named `materials` is not one, so
         // a library can't reach outside. The writes keep the same rule (`write::real_folders`).
@@ -686,21 +689,32 @@ fn read_library(dir: &str, listing: Listing, limits: &Limits, seen: &mut Seen) -
             read.push((file_label(path), kind, state.0, state.1));
         }
     }
-    let looks = Looks::of(read.iter().filter_map(|(_, _, file, _)| match file {
-        Ok(EntryFile::Entry(entry)) => Some(entry),
-        _ => None,
-    }));
-    let mut entries: Vec<Listed> = read
-        .into_iter()
-        .map(|(label, kind, file, named)| {
-            let state = file.and_then(|file| match file {
-                EntryFile::Entry(entry) => Ok(entry),
-                EntryFile::Card(card) => card.entry(&header.id, header.provenance.clone(), |look| looks.get(look)),
-            });
-            Listed { label, kind, state, named }
-        })
-        .collect();
+    let looks = Looks::of(&header.id, &read);
+    // The library's own appearance each card uses, by its place in the list.
+    let mut uses = Vec::new();
+    let mut entries: Vec<Listed> = Vec::with_capacity(read.len());
+    for (label, kind, file, named) in read {
+        let state = file.and_then(|file| match file {
+            EntryFile::Entry(entry) => Ok(entry),
+            EntryFile::Card(card) => {
+                if let Some(look) = card.look.as_deref().filter(|look| looks.own.contains_key(*look)) {
+                    uses.push((entries.len(), look.to_string()));
+                }
+                card.entry(&header.id, header.provenance.clone(), |look| looks.get(look))
+            }
+        });
+        entries.push(Listed { label, kind, state, named });
+    }
     refuse_duplicate_entries(&mut entries);
+    // An appearance refused as a duplicate just now takes the cards that name it along.
+    for (at, look) in uses {
+        let id = format!("{}/{look}", header.id);
+        if !entries.iter().any(|l| l.kind == Kind::Appearance && l.entry().is_ok_and(|e| e.id == id))
+            && let Some(card) = entries.get_mut(at).filter(|l| l.state.is_ok())
+        {
+            card.state = Err(unusable_look(&look));
+        }
+    }
     Library { folder: Some(dir.to_string()), header: Some(header), status: Status::Available, read_only: None, entries, bytes: used }
 }
 
@@ -720,28 +734,38 @@ fn read_capped(path: &str, cap: Cap, limit: u64) -> Result<Vec<u8>, Reason> {
 /// The appearances a library's cards can name by their id within the library: its own first, so an
 /// appearance SolidCraft adds later never changes a library's cards, then the built-in ones.
 struct Looks {
-    /// `None` for an id two files have: neither is used.
+    /// `None` for one that can't be used: a card that names it is refused, never given a built-in
+    /// appearance of the same id.
     own: BTreeMap<String, Option<LibraryLook>>,
     built_in: std::cell::OnceCell<Vec<Listed>>,
 }
 impl Looks {
-    fn of<'a>(entries: impl Iterator<Item = &'a Entry>) -> Self {
+    fn of(library_id: &str, read: &[ReadFile]) -> Self {
         let mut own: BTreeMap<String, Option<LibraryLook>> = BTreeMap::new();
-        for entry in entries {
-            if let (Definition::Appearance(look), Some((_, local))) = (&entry.definition, entry.id.split_once('/')) {
-                own.entry(local.to_string()).and_modify(|twice| *twice = None).or_insert_with(|| Some(look.clone()));
+        for (_, kind, file, named) in read {
+            let Some((library, local)) = named.as_deref().and_then(|id| id.split_once('/')) else { continue };
+            if *kind != Kind::Appearance || library != library_id {
+                continue;
             }
+            let look = match file {
+                Ok(EntryFile::Entry(Entry { definition: Definition::Appearance(look), .. })) => Some(look.clone()),
+                _ => None,
+            };
+            own.entry(local.to_string()).and_modify(|twice| *twice = None).or_insert(look);
         }
         Self { own, built_in: std::cell::OnceCell::new() }
     }
     fn get(&self, local: &str) -> Result<LibraryLook, Reason> {
         match self.own.get(local) {
-            Some(Some(look)) => Ok(look.clone()),
-            Some(None) => Err(Reason::Invalid(format!("two appearances of this library are called {local}"))),
+            Some(look) => look.clone().ok_or_else(|| unusable_look(local)),
             None => built_in_look(self.built_in.get_or_init(built_in_appearances), local)
                 .map_err(|_| Reason::Invalid(format!("no appearance {local}, in this library or built in"))),
         }
     }
+}
+
+fn unusable_look(local: &str) -> Reason {
+    Reason::Invalid(format!("this library's appearance {local} can't be used"))
 }
 
 /// The id an entry file names, usable or not, when it is JSON that names one. A card file's id has

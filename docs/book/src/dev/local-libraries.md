@@ -200,7 +200,8 @@ makes the entry when it reads the file:
 - its name is the card's `designation` and its density is the card's `density`, which it must have;
 - its provenance is the library's;
 - `look` names an appearance by its id within the library's own `appearances/`, or else a built-in
-  one. It may be `null`;
+  one. It may be `null`. A card that names an appearance of its library that can't be used is
+  refused with it;
 - its revision is computed, so a change to the card, its appearance or the library's provenance gives
   the entry a new one.
 

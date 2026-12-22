@@ -1498,6 +1498,34 @@ fn a_card_file_looks_like_its_librarys_own_appearance_before_a_built_in_one() {
     assert!(matches!(refused(&library_at(dir.path()), "Own.json"), Reason::Invalid(why) if why.contains("blue")));
 }
 
+/// A card is refused with the appearance of its own library that it names, whatever is wrong with that
+/// appearance: it never gets the built-in one of the same id instead.
+#[test]
+fn a_card_file_is_refused_with_its_librarys_own_appearance() {
+    let reason = |satin: Value, extra: Option<Entry>| {
+        let dir = tempfile::tempdir().unwrap();
+        shop(dir.path(), ID);
+        put_json(&dir.path().join("appearances/Satin.json"), &satin);
+        put_json(&dir.path().join("materials/Card.json"), &card_file("card", Some("appearance-aluminum-satin")));
+        if let Some(extra) = extra {
+            put_json(&dir.path().join("materials/Extra.json"), &extra);
+        }
+        let library = library_at(dir.path());
+        assert!(library.entries().iter().any(|l| l.label() == "Steel S275.json" && l.entry().is_ok()));
+        refused(&library, "Card.json").clone()
+    };
+    let satin = serde_json::to_value(look(ID, "appearance-aluminum-satin", "Shop satin")).unwrap();
+    let unusable = Reason::Invalid("this library's appearance appearance-aluminum-satin can't be used".into());
+    // Damaged by hand, made by a newer SolidCraft, and refused because a material has its id.
+    let mut stale = satin.clone();
+    stale["definition"]["value"]["opacity"] = json!(0.5);
+    assert_eq!(reason(stale, None), unusable);
+    let mut newer = satin.clone();
+    newer["definition"]["value"]["finish"] = json!("anodised");
+    assert_eq!(reason(newer, None), unusable);
+    assert_eq!(reason(satin, Some(material(ID, "appearance-aluminum-satin", "Not a look", 1.0))), unusable);
+}
+
 /// A card file that can't be used stays listed with its reason, and the rest of the library reads.
 #[test]
 fn a_bad_card_file_is_refused_with_its_reason() {
@@ -1557,11 +1585,36 @@ fn a_card_files_entry_is_edited_copied_and_removed_by_its_revision() {
     let (after, _) = libraries.remove_entry("user.shop/removed", &revision("user.shop/removed")).unwrap();
     assert!(after.set().get("user.shop/removed").is_none() && !from.join("materials/removed.json").exists());
 
+    // Another program gave the file another id, its content the same: not the entry read either.
+    let mut renamed = card_file("stale", Some("blue"));
+    renamed["id"] = json!("renamed");
+    put_json(&from.join("materials/stale.json"), &renamed);
+    let err = libraries.remove_entry("user.shop/stale", &stale).unwrap_err();
+    assert!(err.contains("changed since it was read"), "{err}");
+    put_json(&from.join("materials/stale.json"), &card_file("stale", Some("blue")));
+
     // The appearance it names changed behind the session's back: the entry isn't the one read.
     put_json(&from.join("appearances/Blue.json"), &look(ID, "blue", "Navy"));
     let err = libraries.remove_entry("user.shop/stale", &stale).unwrap_err();
     assert!(err.contains("changed since it was read"), "{err}");
     assert!(from.join("materials/stale.json").exists());
+}
+
+/// A library with the most materials it can hold still lets one be edited: the new file waiting beside
+/// the old one isn't counted as one material too many.
+#[test]
+fn a_card_files_entry_is_edited_in_a_full_library() {
+    let dir = tempfile::tempdir().unwrap();
+    put_json(&dir.path().join("Shop.sclibrary.json"), &header(ID));
+    put_json(&dir.path().join("materials/card.json"), &card_file("card", None));
+    for i in 1..LIMITS.entries_per_kind {
+        put_json(&dir.path().join(format!("materials/m{i}.json")), &material(ID, &format!("m{i}"), &format!("M{i}"), 1.0));
+    }
+    let libraries = libraries_of(vec![row(Place::Library(path(dir.path())))]);
+    let revision = libraries.set().get("user.shop/card").unwrap().revision.clone();
+    let (after, _) = libraries.edit_entry("user.shop/card", &revision, steel(7.9), None).unwrap();
+    assert_eq!(after.set().get("user.shop/card").unwrap().definition, steel(7.9));
+    assert_eq!(library_in(&after, ID).unwrap().entries().len(), LIMITS.entries_per_kind);
 }
 
 /// Writes go only where they may, and only over the file a scan read: never the built-in library,
