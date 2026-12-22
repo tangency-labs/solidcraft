@@ -3161,6 +3161,70 @@ fn curvature_rounds_of_an_arc_and_a_line_mitre_section_by_section() {
     }
 }
 
+/// Two flat walls 10 tall and 20 long, mirror images about x = 0, meeting on Z at a turn of
+/// `turn` degrees and sewn to the flat floor on their +Y side: an open sheet. Both floor
+/// edges are rounded curvature-continuously in one call, the walls drawn from either end and
+/// the edges picked in either order. The rounds are mirror images, so their areas are equal.
+/// 0.69.0 traced their mitre, and where the trace stopped short it refused the sheet or left
+/// one round running on past the corner with no error (94.379 against 62.909 mm² at 1
+/// degree, radius 2).
+#[test]
+fn curvature_rounds_on_a_sheet_that_turns_are_mirror_images() {
+    all_fixes();
+    let line = |start: [f64; 3], end: [f64; 3]| Curve::Line { start, end };
+    for (turn, r) in [(1.9_f64, 5.0), (10.0, 2.0)] {
+        let half = 0.5 * turn.to_radians();
+        let (x, y) = (20.0 * half.cos(), 20.0 * half.sin());
+        let (left, corner, right) = ([-x, y, 0.0], [0.0; 3], [x, y, 0.0]);
+        let (back_right, back_left) = ([x, y + 20.0, 0.0], [-x, y + 20.0, 0.0]);
+        for (from_right, swapped) in [(false, false), (false, true), (true, false)] {
+            let case = format!("turn {turn}, r {r}, from right {from_right}, swapped {swapped}");
+            let walls = if from_right {
+                [line(right, corner), line(corner, left)]
+            } else {
+                [line(left, corner), line(corner, right)]
+            };
+            let walls = extrude(
+                &walls,
+                [0.0, 0.0, 1.0],
+                10.0,
+                0.0,
+                DraftCorner::default(),
+                false,
+            )
+            .unwrap();
+            let floor = solidcore_ops::sweep::planar_faces(&[
+                line(left, corner),
+                line(corner, right),
+                line(right, back_right),
+                line(back_right, back_left),
+                line(back_left, left),
+            ])
+            .unwrap();
+            let b = solidcore_ops::stitch::sew(&[&walls, &floor], 1e-6)
+                .unwrap()
+                .body;
+            let mut edges = [
+                edge_at(&b, [-0.5 * x, 0.5 * y, 0.0]),
+                edge_at(&b, [0.5 * x, 0.5 * y, 0.0]),
+            ];
+            if swapped {
+                edges.reverse();
+            }
+            blend(&b, Blend::Curvature, &edges, &[r], &[], Corners::Filled)
+                .unwrap_or_else(|e| panic!("{case}: {e:?}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+            let (_, order) = b.to_record().unwrap();
+            let rounds: Vec<f64> = (0..order.faces.len())
+                .filter(|&f| b.face_plane_normal(&order, f).unwrap().is_none())
+                .map(|f| b.face_area(&order, f, 1e-6).unwrap())
+                .collect();
+            assert_eq!(rounds.len(), 2, "{case}: {rounds:?}");
+            assert!(rel(rounds[0], rounds[1]) < 1e-5, "{case}: {rounds:?}");
+        }
+    }
+}
+
 /// #30357: a U-channel, its walls 20 thick, its outline lines and quarter arcs (R 40 inside,
 /// R 60 outside), the inner arcs drawn through three points so that each meets its two lines
 /// `kink` degrees off tangent: past it (`kink` > 0) or short of it. The inner

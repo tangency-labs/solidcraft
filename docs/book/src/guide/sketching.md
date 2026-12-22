@@ -148,7 +148,9 @@ supported yet. Chamfer cuts a corner with an arc, a conic or a spline side the s
 side is cut back exactly, on its own curve, to its point at the chamfer distance from the corner,
 and a line joins the two cut ends. Fillet and chamfer take
 several corners at once: pick the corners, set the size once, and every corner is rounded or
-cut alike in one undo step.
+cut alike in one undo step. A fillet radius that needs the whole length of a line removes that
+line, as when both ends of a slot are rounded. A message names the line and offers **Undo**,
+because a smaller radius later does not bring the line back.
 
 Line draws a chain: each click adds a segment from the last point, and a right-click or Esc
 ends the chain. A click on the chain's first point closes the outline and ends the chain; the
@@ -586,15 +588,17 @@ rests on the XY origin plane of the active component. With a 3D tool, a click in
 on the XY, YZ or ZX plane that faces the view, through the last point placed: turn the view to a
 side to draw on that side. The label beside the cursor names the plane. (A sketch on a plane you
 picked, with 3D Sketch turned on afterwards, keeps that plane for such clicks.) To land elsewhere,
-snap to a vertex, edge or face of the model or to a point already drawn in 3D,
-or finish the line, click one of its points and drag the X, Y or Z arrow.
+press Tab in 3D Line for another plane (see below), snap to a vertex, edge or face of the model or
+to a point already drawn in 3D, or finish the line, click one of its points and drag the X, Y or Z
+arrow.
 
 **3D Line** draws in a plane. A click that snaps to nothing lands on that plane, at any angle,
 as a line does in a flat sketch. In a sketch started with 3D Sketch it is the plane facing the
 view, as above, until you press Tab; on a plane you picked it starts parallel to that plane. It
 passes through the last point you clicked, or through the sketch origin before the first. Press Tab to
 step it through XY, YZ and ZX: draw the segments that lie in one plane, press Tab where the path
-turns into the next, and carry on. The status bar and a label beside the cursor name the plane.
+turns into the next, and carry on. They are the active component's planes, so in a component you
+turned they turn with it. The status bar and a label beside the cursor name the plane.
 Once you have pressed Tab the plane stays as it is after each point and while you orbit, pan or
 zoom, until you press Tab again or start the tool again. In a flat sketch, and in every other tool, Tab does what it did before.
 

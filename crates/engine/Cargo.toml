@@ -116,7 +116,7 @@ resvg = { workspace = true }
 serde = { workspace = true }
 serde_json = { workspace = true }
 sha2 = { workspace = true }
-toml_edit = "0.25"
+toml_edit = { workspace = true }
 # the generator package file (generator.toml) and its scripts
 toml = { workspace = true }
 craft-script = { workspace = true }
@@ -156,7 +156,7 @@ quick-xml = { workspace = true }
 # Writes a KiCad `.stpZ` (a zipped STEP) for the board-import tests.
 zip = { workspace = true }
 # A temporary folder per test, removed when the test ends, a failure included.
-tempfile = "3.27"
+tempfile = { workspace = true }
 
 [[example]]
 name = "render_resource_workflow"
@@ -174,19 +174,19 @@ craft-plugin-wasm = { workspace = true, optional = true }
 # Every shipped app ships stripped and carries a symbol index for its crash reports instead
 # (src/crash_symbols.rs, docs/crash-reports.md): capture the frames' addresses, read the index, and
 # demangle the names it holds.
-backtrace = "0.3"
-flate2 = "1"
-rustc-demangle = "0.1"
+backtrace = { workspace = true }
+flate2 = { workspace = true }
+rustc-demangle = { workspace = true }
 # Shared GitHub fetches for plugin installation and desktop updates. `win-system-proxy` lets the
 # Windows build use the HKCU proxy settings without changing the environment-first behaviour.
-ureq = { version = "3.4", default-features = false, features = ["rustls-no-provider", "platform-verifier", "win-system-proxy"] }
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+ureq = { workspace = true, default-features = false, features = ["rustls-no-provider", "platform-verifier", "win-system-proxy"] }
+rustls = { workspace = true, default-features = false, features = ["ring", "std", "tls12", "logging"] }
 
 [target.'cfg(any(target_arch = "x86_64", target_arch = "aarch64"))'.dev-dependencies]
 craft-plugin-wasm = { workspace = true, features = ["test-support"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
-wat = "1"
+wat = { workspace = true }
 
 # Most integration tests share one binary, tests/integration.rs, which takes each file in tests/ as
 # a module: every test binary links this crate and everything below it, which took minutes and about
