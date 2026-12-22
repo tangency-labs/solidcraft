@@ -2373,10 +2373,9 @@ fn a_mill_with_filleted_rims_is_carried() {
     let (big, high, length) = (3.0, 6.0, 9.0);
     for (r, rims) in [(1.0, &[0.0][..]), (0.4, &[0.0, 6.0])] {
         let mill = make_cylinder([0.0; 3], big, high).unwrap();
-        for &z in rims {
-            let rim = rim_at(&mill, z);
-            blend(&mill, Blend::Round, &[rim], &[r], &[], Corners::Filled).unwrap();
-        }
+        let edges: Vec<usize> = rims.iter().map(|&z| rim_at(&mill, z)).collect();
+        let radii = vec![r; edges.len()];
+        blend(&mill, Blend::Round, &edges, &radii, &[], Corners::Filled).unwrap();
         let n = rims.len() as f64;
         let corner = r * r * (big - r / 2.0) - PI * r * r / 4.0 * (big - r + 4.0 * r / (3.0 * PI));
         let volume = PI * big * big * high - n * TAU * corner;
