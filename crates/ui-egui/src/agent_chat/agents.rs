@@ -434,6 +434,7 @@ pub const OPENAI_PRESETS: &[ApiPreset] = &[
     ApiPreset { name: "Rapid-MLX", base_url: "http://localhost:8000/v1" },
     // UnoRouter serves OpenAI-compatible chat completions and GET /v1/models (#17068).
     ApiPreset { name: "UnoRouter", base_url: "https://api.unorouter.com/v1" },
+    ApiPreset { name: "Verda", base_url: "https://inference.verda.com/v1" },
 ];
 
 /// Anthropic-compatible endpoints people use. The base URL is the one their documentation calls
@@ -639,6 +640,10 @@ mod tests {
                 .iter()
                 .any(|p| p.name == "Hopscotch" && p.base_url == "https://api.hopscotchlabs.ai/v1" && key_safe_for(p.base_url))
         );
+        assert!(
+            presets(Protocol::OpenAi).iter().any(|p| p.name == "Verda" && p.base_url == "https://inference.verda.com/v1" && key_safe_for(p.base_url))
+        );
+        assert!(!presets(Protocol::Anthropic).iter().any(|p| p.name == "Verda"));
         // #11816: Google's OpenAI-compatible endpoint, with the key sent only over HTTPS.
         assert!(presets(Protocol::OpenAi).iter().any(|p| p.name == "Google Gemini"
             && p.base_url == "https://generativelanguage.googleapis.com/v1beta/openai"

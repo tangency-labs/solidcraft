@@ -126,8 +126,8 @@ fn a_rebuild_on_another_kernel_starts_the_rebuild_beside_the_window_again() {
 
 /// #28999: a fillet weld round a 36 mm branch tube on a 40 mm main, which builds that bead round
 /// the whole saddle before #28999, opens from a file another build saved with the bead built by
-/// this build, stopped where the faces open past 135°, and weld.status says so. Beads are laid on
-/// the final state on every evaluation (`Model::lay_weld_beads`), not taken from the saved model,
+/// this build, stopped where the faces open past 135°, and weld.status says so. Beads are built on
+/// the world as it is (`Session::with_weld_beads`), not taken from the saved model,
 /// so the tubes come out as saved (nothing is kept as saved) and the bead's stop is told. The bead
 /// is display only (#29046), so it is read from `Session::weld_beads`, after the bodies.
 #[test]

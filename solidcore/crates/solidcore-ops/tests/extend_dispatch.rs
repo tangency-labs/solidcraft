@@ -19,7 +19,7 @@ mod common;
 
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::extend::{
-    extend_sheet, extend_sheet_measured, Continuation, ExtendNote, Measure,
+    extend_sheet, extend_sheet_measured, Continuation, ExtendNote, ExtendRefusal, Measure,
 };
 use solidcore_ops::sweep::{extrude, loft, planar_faces, Curve, DraftCorner};
 use solidcore_ops::trim::trim_sheet;
@@ -368,8 +368,9 @@ fn a_trimmed_curved_face_grows_its_trim_across_its_surface() {
 /// in closed form, the moved top carried on to the sides at z = 15 + 2.5 sqrt 5, one face.
 /// Moved 25, the top's ends (sloping at atan(1/2) unrolled) go round the axis
 /// 25 sin(atan(1/2)) = 11.2, past the half cylinder's continuation (a quarter of its open
-/// turn, 5 pi / 2 = 7.85): refused with the kernel's reason (the fold past the top's radius of
-/// curvature, 20, is the kernel's own test on a whole cylinder).
+/// turn, 5 pi / 2 = 7.85): refused as too far, by the kernel's reason (it leaves the surface),
+/// naming no distance (the fold past the top's radius of curvature, 20, is the kernel's own test
+/// on a whole cylinder).
 #[test]
 fn a_slanted_trim_of_a_cylinder_grows_up_it() {
     let (sheet, order) = half_wall(false, SLANTED_CUT);
@@ -389,9 +390,10 @@ fn a_slanted_trim_of_a_cylinder_grows_up_it() {
         }
     }
     match extend_sheet(&sheet, &order, top, 25.0, Continuation::Natural) {
-        Err(Error::Refused { reason, .. }) => {
-            assert!(reason.contains("leaves the surface"), "{reason}");
-        }
+        Err(Error::TooFar {
+            largest: None,
+            why: ExtendRefusal::LeavesSurface,
+        }) => {}
         other => panic!("{other:?}"),
     }
     // a distance within the body's tolerance moves nothing
@@ -461,7 +463,9 @@ fn a_procedural_blend_face_grows_past_its_top_rail() {
         Err(e) => assert!(
             matches!(
                 e,
-                SolidError::InvalidInput { .. } | SolidError::NotConverged { .. }
+                SolidError::InvalidInput { .. }
+                    | SolidError::NotConverged { .. }
+                    | SolidError::ExtendRefused { .. }
             ),
             "{e:?}"
         ),
@@ -935,7 +939,7 @@ fn an_offset_that_cannot_be_built_keeps_the_middle_extension_and_says_so() {
         ),
         // the same refusal typed as too far, with the distance the offset builds to (#32982)
         Some(ExtendNote::MiddleOnly {
-            why: Error::TooFar { largest },
+            why: Error::TooFar { largest, .. },
             uniform_up_to,
         }) => assert_eq!(largest, uniform_up_to),
         other => panic!("{other:?}"),
