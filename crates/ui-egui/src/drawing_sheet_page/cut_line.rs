@@ -212,9 +212,10 @@ impl GripSet for Cut {
 
     fn release(&self) -> Result<Value, String> {
         if self.too_short() {
-            return Err(tr!("ui.drawing_section.too_short", least = &section::LEAST_MM.to_string()).to_string());
+            return Err(tr!("ui.drawing_section.too_short").to_string());
         }
-        Ok(section::line_edit(self.drawn.view, &self.line()?))
+        let line = self.line().map_err(|why| crate::i18n::tr_engine_error(&why))?;
+        Ok(section::line_edit(self.drawn.view, &line))
     }
 
     fn paint_live(&self, painter: &egui::Painter, at: OnScreen, colour: Color32) {
@@ -350,6 +351,32 @@ mod tests {
         assert!(why.contains("turns away from its arrows"), "{why}");
         let onto = half().reshape(Grip::End(2), Vec2::new(100.0, 40.0), Vec2::new(0.0, 10.0), NONE);
         assert!(onto.release().unwrap_err().contains("0.5 mm"), "an end on its corner: {:?}", onto.release());
+    }
+
+    /// The reason is in the interface language, as the words in front of it are (#32741).
+    #[test]
+    fn a_refused_drag_gives_its_reason_in_the_interface_language() {
+        use solidcraft_ui_text::{Locale, scope};
+        let steps = cut(SectionKind::Offset, &[(-20.0, 0.0), (0.0, 0.0), (0.0, -20.0), (20.0, -20.0)], ArrowSide::Left, 0.0);
+        let past = |c: Cut| c.reshape(Grip::End(0), Vec2::new(90.0, 50.0), Vec2::new(15.0, 0.0), NONE);
+        let onto = half().reshape(Grip::End(2), Vec2::new(100.0, 40.0), Vec2::new(0.0, 10.0), NONE);
+        for (refused, id) in [
+            (past(half()), "diagnostic.cutting_line_half_turn"),
+            (past(steps), "diagnostic.cutting_line_legs"),
+            (onto, "ui.drawing_section.too_short"),
+        ] {
+            let english = Locale::for_language("en").text(id);
+            assert_eq!(refused.release().unwrap_err(), english);
+            for language in ["de", "ja", "zh", "ko", "vi", "ar", "he"] {
+                let _scope = scope(language);
+                let why = refused.release().unwrap_err();
+                assert_eq!(why, Locale::for_language(language).text(id), "{language}");
+                assert_ne!(why, english, "{language}");
+            }
+        }
+        let least = format!("{} mm", section::LEAST_MM);
+        assert!(Locale::for_language("en").text("ui.drawing_section.too_short").contains(&least));
+        assert!(Locale::for_language("de").text("ui.drawing_section.too_short").contains(&least.replace('.', ",")));
     }
 
     /// A drop a hair off the other end is refused as one on it is (#32741): at 150% scale the pointer

@@ -4,6 +4,10 @@
     "ui.drawing_centre_line_tool.part_round": "Pick a whole hole or shaft from the side: this outline is only part of a round.",
     "ui.drawing_panel.auto_centre_marks": "Automatic center marks"
   },
+  "en-GB": {
+    "ui.drawing_centre_line_tool.axis": "A hole's side: a centre line along its axis.",
+    "ui.drawing_panel.auto_centre_marks": "Automatic centre marks"
+  },
   "ar": {
     "ui.drawing_centre_line_tool.axis": "جانب ثقب: خط مركز على امتداد محوره.",
     "ui.drawing_centre_line_tool.part_round": "اختر ثقبًا أو عمودًا كاملًا من الجانب: هذا المخطط جزء من شكل دائري فقط.",

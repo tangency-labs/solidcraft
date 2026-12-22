@@ -1,34 +1,50 @@
 {
   "en": {
+    "diagnostic.cutting_line_half_turn": "a half section's cutting line turns away from its arrows",
+    "diagnostic.cutting_line_legs": "an offset section's legs all run the same way as its first",
     "ui.drawing_section.refused": "Not kept: {why}",
-    "ui.drawing_section.too_short": "each part of the cutting line is at least {least} mm long on the sheet"
+    "ui.drawing_section.too_short": "each part of the cutting line is at least 0.5 mm long on the sheet"
   },
   "ar": {
+    "diagnostic.cutting_line_half_turn": "ينعطف خط القطع في المقطع النصفي بعيدًا عن أسهمه",
+    "diagnostic.cutting_line_legs": "تمتد كل أجزاء المقطع المتدرج في اتجاه جزئه الأول نفسه",
     "ui.drawing_section.refused": "لن يُحفظ: {why}",
-    "ui.drawing_section.too_short": "طول كل جزء من خط القطع لا يقل عن {least} مم على الورقة"
+    "ui.drawing_section.too_short": "طول كل جزء من خط القطع لا يقل عن 0.5 مم على الورقة"
   },
   "de": {
+    "diagnostic.cutting_line_half_turn": "die Schnittlinie eines Halbschnitts knickt von ihren Pfeilen weg ab",
+    "diagnostic.cutting_line_legs": "alle Abschnitte eines Stufenschnitts verlaufen in dieselbe Richtung wie der erste",
     "ui.drawing_section.refused": "Nicht übernommen: {why}",
-    "ui.drawing_section.too_short": "jeder Teil der Schnittlinie ist auf dem Blatt mindestens {least} mm lang"
+    "ui.drawing_section.too_short": "jeder Teil der Schnittlinie ist auf dem Blatt mindestens 0,5 mm lang"
   },
   "he": {
+    "diagnostic.cutting_line_half_turn": "קו החתך של חצי חתך פונה הרחק מהחצים שלו",
+    "diagnostic.cutting_line_legs": "כל הקטעים של חתך מדורג נמשכים באותו כיוון כמו הקטע הראשון",
     "ui.drawing_section.refused": "לא יישמר: {why}",
-    "ui.drawing_section.too_short": "אורך כל חלק של קו החיתוך הוא לפחות {least} מ״מ על הגיליון"
+    "ui.drawing_section.too_short": "אורך כל חלק של קו החיתוך הוא לפחות 0.5 מ״מ על הגיליון"
   },
   "ja": {
+    "diagnostic.cutting_line_half_turn": "半断面の切断線は、矢印と反対の側に曲がります",
+    "diagnostic.cutting_line_legs": "階段断面の各区間は、すべて最初の区間と同じ向きに進みます",
     "ui.drawing_section.refused": "保持されません: {why}",
-    "ui.drawing_section.too_short": "切断線の各部分は、シート上で {least} mm 以上の長さが必要です"
+    "ui.drawing_section.too_short": "切断線の各部分は、シート上で 0.5 mm 以上の長さが必要です"
   },
   "ko": {
+    "diagnostic.cutting_line_half_turn": "반단면의 절단선은 화살표 반대쪽으로 꺾입니다",
+    "diagnostic.cutting_line_legs": "계단 단면의 모든 구간은 첫 구간과 같은 방향으로 이어집니다",
     "ui.drawing_section.refused": "유지되지 않음: {why}",
-    "ui.drawing_section.too_short": "절단선의 각 부분은 시트에서 {least} mm 이상이어야 합니다"
+    "ui.drawing_section.too_short": "절단선의 각 부분은 시트에서 0.5 mm 이상이어야 합니다"
   },
   "vi": {
+    "diagnostic.cutting_line_half_turn": "đường cắt của mặt cắt một nửa rẽ ra xa các mũi tên của nó",
+    "diagnostic.cutting_line_legs": "mọi đoạn của mặt cắt bậc đều chạy cùng chiều với đoạn đầu tiên",
     "ui.drawing_section.refused": "Không được giữ: {why}",
-    "ui.drawing_section.too_short": "mỗi đoạn của đường cắt dài ít nhất {least} mm trên tờ"
+    "ui.drawing_section.too_short": "mỗi đoạn của đường cắt dài ít nhất 0,5 mm trên tờ"
   },
   "zh": {
+    "diagnostic.cutting_line_half_turn": "半剖的剖切线朝箭头的反方向转折",
+    "diagnostic.cutting_line_legs": "阶梯剖的各段都与第一段方向相同",
     "ui.drawing_section.refused": "不会保留：{why}",
-    "ui.drawing_section.too_short": "剖切线的每一段在图纸上至少长 {least} mm"
+    "ui.drawing_section.too_short": "剖切线的每一段在图纸上至少长 0.5 mm"
   }
 }
