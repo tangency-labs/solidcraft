@@ -831,6 +831,12 @@ enum FilletPath<'a> {
     Seam(&'a [f64]),
 }
 
+impl FilletPath<'_> {
+    fn can_add(&self, stations: &[FilletStation]) -> bool {
+        !matches!(self, Self::Seam([])) || stations.iter().all(|s| s.by == 0)
+    }
+}
+
 /// Variable and spline radii have separate field and parameter identities.
 fn variable_fillet_rows(
     host: &mut impl ToolBody,
@@ -877,6 +883,10 @@ fn variable_fillet_rows(
     let mut names = vec![tr!("ui.fillet_select_point")];
     names.extend(points.iter().map(|f| f.name.as_str()));
     stations.resize_with(n, Default::default);
+    for (station, entry) in stations.iter_mut().zip(mid) {
+        station.read(entry, &points);
+    }
+    let can_add = n < 20 && path.can_add(stations);
     let identities: Vec<_> = stations
         .iter()
         .map(|s| {
@@ -885,8 +895,7 @@ fn variable_fillet_rows(
             [heading, by, position, radius, target]
         })
         .collect();
-    for (((s, entry), [heading, by, position, radius, target]), remove) in stations.iter_mut().zip(mid).zip(&identities).zip(&mut removed) {
-        s.read(entry, &points);
+    for ((s, [heading, by, position, radius, target]), remove) in stations.iter_mut().zip(&identities).zip(&mut removed) {
         let value = match s.by {
             1 => Field::positive(position, "Distance", &mut s.distance, ""),
             2 if points.is_empty() => Field::hint(position, tr!("ui.fillet_no_point")),
@@ -913,7 +922,7 @@ fn variable_fillet_rows(
     let mut add = false;
     let previous_smooth = extra.get("smooth").and_then(Value::as_bool).unwrap_or(false);
     let mut smooth = previous_smooth;
-    fields.push(Field::action("add_mid_radius", "Add Mid Radius", n < 20, &mut add));
+    fields.push(Field::action("add_mid_radius", "Add Mid Radius", can_add, &mut add));
     if matches!(path, FilletPath::Edges(_)) {
         fields.push(Field::toggle("smooth", "ui.fillet_smooth_radius", &mut smooth));
     }
@@ -2731,7 +2740,8 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         }
         Kind::Surface(k) => {
             enter |= crate::dialogs_surface::rows(host, k, &mut d.inputs, &mut d.active, &mut d.mode_drafts);
-            if let crate::dialogs_surface::Surf::Fillet { ftype: 2, radius, .. } = k {
+            if let Kind::Surface(crate::dialogs_surface::Surf::Fillet { ftype: 2, radius, .. }) = &d.kind {
+                let occupied = crate::preview::surface_fillet_positions(app, d);
                 enter |= variable_fillet_rows(
                     host,
                     &app.session,
@@ -2740,14 +2750,14 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
                     radius,
                     &mut d.mode_drafts.fillet_stations,
                     d.editing.map(|(id, _)| id),
-                    FilletPath::Seam(&app.preview.surface_fillet_positions),
+                    FilletPath::Seam(occupied),
                     true,
                 );
             }
             // Extend's Distance drops a kept plane or face (one the dialog couldn't pick), so
             // going back to To Object needs a new pick, and a stored Each Other; the null clears
             // it from the feature.
-            if matches!(k, crate::dialogs_surface::Surf::Extend { to_object: false, each_other: false, .. })
+            if matches!(d.kind, Kind::Surface(crate::dialogs_surface::Surf::Extend { to_object: false, each_other: false, .. }))
                 && d.extra.get("up_to").is_some_and(crate::dialogs_surface::extend_dropped_by_distance)
             {
                 d.extra.insert("up_to".into(), Value::Null);
@@ -4723,6 +4733,9 @@ mod tests {
     fn surface_variable_fillet_adds_after_a_measured_position() {
         let session = Session::default();
         let row = FilletStation { by: 1, distance: "10 mm".into(), ..Default::default() };
+        assert!(!FilletPath::Seam(&[]).can_add(std::slice::from_ref(&row)));
+        assert!(FilletPath::Seam(&[]).can_add(&[FilletStation::default()]));
+        assert!(FilletPath::Seam(&[0.5]).can_add(std::slice::from_ref(&row)));
         assert_eq!(next_fillet_fraction(&session, FilletPath::Seam(&[0.5]), &[row], true, false, false), 0.75);
     }
 

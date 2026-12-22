@@ -4955,6 +4955,10 @@ fn fingerprint(doc: &Document, prev: u64, f: &Feature, vals: &BTreeMap<String, V
         // (#29606) rebuild once, so a design that comes out differently says so.
         "hem-stops-at-bend-29606".hash(&mut h);
     }
+    if matches!(f.kind, FeatureKind::SurfaceFillet { section: crate::SurfaceFilletType::Variable { .. }, .. }) {
+        // Earlier caches lack seam positions and projected guides in the feature frame.
+        "surface-fillet-sheet-positions".hash(&mut h);
+    }
     if matches!(f.kind, FeatureKind::Emboss { .. }) {
         // Saved embosses predating the normal summed about the ring's first point (#29926) rebuild once.
         "emboss-newell-local".hash(&mut h);

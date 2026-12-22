@@ -817,6 +817,9 @@ impl Writer {
             "tapered": serde_json::to_value(&st.tapered).ok()?,
             "pattern_left_out": serde_json::to_value(&st.pattern_left_out).ok()?,
         });
+        if let Some((feature, positions)) = &st.surface_fillet_positions {
+            r["surface_fillet_positions"] = json!([feature, positions.as_ref()]);
+        }
         // Only record `feature_bodies` entries that are not already implied by `b.feature == fid`
         // (i.e. modifying features like Combine/Shell/Fillet/Move, or features whose bodies were
         // later consumed), keeping pure body-creating states compact.
@@ -1544,7 +1547,19 @@ impl SavedModel {
                 },
                 fitted: decode(field("fitted")?).map_err(invalid)?,
                 tapered: decode(field("tapered")?).map_err(invalid)?,
-                surface_fillet_positions: None,
+                surface_fillet_positions: match s.get("surface_fillet_positions") {
+                    None => None,
+                    Some(v) => {
+                        if v.get(1).and_then(Json::as_array).is_none_or(|p| p.len() > 32) {
+                            return Err(bad("saved model: surface fillet positions"));
+                        }
+                        let (feature, positions): (u64, Vec<f64>) = decode(v).map_err(invalid)?;
+                        if positions.iter().any(|&t| !(t > 0.0 && t < 1.0)) {
+                            return Err(bad("saved model: surface fillet position outside the seam"));
+                        }
+                        Some((feature, positions.into()))
+                    }
+                },
                 // Older saved models have none. A design whose feature copies read them is not
                 // adopted without the `move_records` mark; any other reads none, and a copier
                 // added later changes its Moves' fingerprints, so they are evaluated again.

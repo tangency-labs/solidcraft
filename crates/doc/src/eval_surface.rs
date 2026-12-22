@@ -351,7 +351,25 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // Where a seam turns at a sharp edge of one surface, the rounds run on and meet in a
             // mitre, which carries that edge on through them: the edge is not rounded.
             // A chord or curvature-continuous round is Fillet's own of that type.
-            let inputs = BlendInputs::resolve(doc, vals, st, f)?;
+            let mut inputs = BlendInputs::resolve(doc, vals, st, f)?;
+            // Both mutual trim and a round against a solid measure on the first
+            // sheet. The guide and start hint were resolved in the feature frame.
+            let mut hint = a.point.0;
+            if let crate::SurfaceFilletType::Variable { start, .. } = section {
+                hint = start.as_ref().unwrap_or(&a.point).0;
+                let sheet = [a, b].into_iter().filter_map(|side| st.body(&side.body)).find(|m| m.body.is_surface());
+                if let Some(sheet) = sheet {
+                    let frame = doc.component_transform(f.component);
+                    let placed = body_world(doc, sheet);
+                    if placed != frame {
+                        let inverse =
+                            crate::mat_inverse(&placed).ok_or_else(|| DocError::Invalid("Surface Fillet: invalid sheet placement".into()))?;
+                        let to_sheet = crate::mat_mul(&inverse, &frame);
+                        inputs = inputs.moved(&to_sheet);
+                        hint = crate::apply_point(&to_sheet, hint);
+                    }
+                }
+            }
             let occupied = std::cell::Cell::new(None);
             let round = |body: &kernel::Body, seams: &[Vec<Vec3>]| -> Result<kernel::Body> {
                 let edges = seams.concat();
@@ -365,14 +383,13 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     crate::SurfaceFilletType::Constant => kernel::fillet_removing(body, &edges, r, kernel::FilletTurn::Mitre)?.0,
                     crate::SurfaceFilletType::Chord => kernel::fillet_chord(body, &edges, r)?,
                     crate::SurfaceFilletType::Curvature => kernel::fillet_g2(body, &edges, r)?,
-                    crate::SurfaceFilletType::Variable { radius2, start, swap_ends, .. } => {
+                    crate::SurfaceFilletType::Variable { radius2, swap_ends, .. } => {
                         let end = val(vals, radius2, Kind::Length)?;
                         if !(end.is_finite() && end > 0.0) {
                             return Err(DocError::Invalid("Surface Fillet: the end radius must be positive".into()));
                         }
                         // Interpolate smoothly to avoid a crease inside the sheet at a station.
                         let law = inputs.variable([r, end], true)?;
-                        let hint = start.as_ref().unwrap_or(&a.point).0;
                         let (indices, from) = variable_seam(body, seams, hint, *swap_ends)?;
                         let spline = law.resolve_with(|stations, smooth| {
                             let (length, positions) = kernel::fillet_stations(body, &indices, from, stations, smooth)?;

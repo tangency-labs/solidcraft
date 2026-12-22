@@ -523,6 +523,10 @@ pub struct PreviewState {
 }
 
 impl PreviewState {
+    fn seam_positions_for(&self, key: u64) -> &[f64] {
+        if self.shown_key == Some(key) && self.error.is_none() { &self.surface_fillet_positions } else { &[] }
+    }
+
     /// Tests: wait until the running preview worker has answered, and leave its result for the
     /// next frame's poll, as a frame drawn once the worker is done would find it. Whether a
     /// result then shows is decided by that poll, as in the app. False when nothing runs.
@@ -1497,6 +1501,19 @@ fn hole_review_model_view(app: &SolveApp) -> bool {
         && app.docs.views.active().kind == solidcraft_views::ViewKind::Model
         && !crate::render_workspace::active(app)
         && !crate::drawing_workspace::active(app)
+}
+
+/// The previous sheet can still be on screen while the edited seam is building.
+/// Only offer its measured positions to the dialog that produced it.
+pub(crate) fn surface_fillet_positions<'a>(app: &'a SolveApp, d: &crate::dialogs::Dialog) -> &'a [f64] {
+    let preview = &app.preview;
+    if d.preview_enabled
+        && !preview.surface_fillet_positions.is_empty()
+        && let Ok(commands) = crate::dialogs::preview_commands(app, d)
+    {
+        return preview.seam_positions_for(job_key(&commands, app.session.revision, colors(app)));
+    }
+    &[]
 }
 
 /// Whether the current proposal has a preview for these exact inputs, rather than a
@@ -4515,6 +4532,15 @@ mod tests {
     fn many_faces_are_classified_quickly() {
         let (small, big) = (classify_sheet(30), classify_sheet(60));
         assert!(small > 0 && big <= 8 * small, "900 faces measured {small} triangles, 3 600 measured {big}");
+    }
+
+    #[test]
+    fn surface_fillet_positions_wait_for_the_edited_seam() {
+        let key = |distance: u32, revision| job_key(&[("surface.fillet".into(), json!({"mid":[[{"distance":distance},2]]}))], revision, colors());
+        let preview = PreviewState { shown_key: Some(key(10, 1)), surface_fillet_positions: vec![0.25], ..Default::default() };
+        assert_eq!(preview.seam_positions_for(key(10, 1)), &[0.25]);
+        assert!(preview.seam_positions_for(key(25, 1)).is_empty());
+        assert!(preview.seam_positions_for(key(10, 2)).is_empty());
     }
 
     /// A fillet preview stands in for the body: the round, which cuts the edge away, is drawn

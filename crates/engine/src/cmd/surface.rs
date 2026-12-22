@@ -13,7 +13,7 @@ use solidcraft_kernel::{Construction, Continuity};
 
 use super::CommandSpec;
 use super::features::{add_feature, axis_param, built_length, check_expr, extent_param, feature_sketch, operation, plane_param, sketch_id};
-use crate::params::{bad, bool_, direction3, expr, expr_problem, num_any, str_, string_list, vec3};
+use crate::params::{bad, bool_, direction3, expr, expr_problem, num_any, opt_vec3, str_, string_list, vec3};
 use crate::schema::features::{FeatureResult, SurfaceSweepParams};
 use crate::schema::surface::{
     FairParams, OffsetParams, PatchParams, PatchResult, ReverseNormalParams, StitchParams, SurfaceExtendParams, SurfaceLoftParams, SurfaceTrimParams,
@@ -1227,10 +1227,7 @@ fn surface_fillet(s: &mut Session, p: &Value) -> Result<Value> {
             "variable" => {
                 let radius2 = required_expr(p, "radius2", cmd, "a variable fillet needs an end radius in `radius2`")?;
                 check_expr(s, &radius2, Kind::Length, cmd, "radius2")?;
-                let start = p
-                    .get("start")
-                    .map(|v| vec3(v).map(Position).ok_or_else(|| bad(cmd, "`start` must be a point near the start end")))
-                    .transpose()?;
+                let start = opt_vec3(cmd, p, "start")?.map(Position);
                 SurfaceFilletType::Variable {
                     radius2,
                     start,
@@ -1243,7 +1240,7 @@ fn surface_fillet(s: &mut Session, p: &Value) -> Result<Value> {
         Some(_) => return Err(bad(cmd, "`type` must be constant, chord, curvature or variable")),
     };
     if !matches!(section, SurfaceFilletType::Variable { .. })
-        && let Some(key) = ["radius2", "start", "mid", "swap_ends"].into_iter().find(|key| p.get(*key).is_some())
+        && let Some(key) = ["radius2", "start", "mid", "swap_ends"].into_iter().find(|key| p.get(*key).is_some_and(|v| *key == "mid" || !v.is_null()))
     {
         return Err(bad(cmd, format!("`{key}` requires a variable surface fillet")));
     }
@@ -1924,6 +1921,47 @@ mod tests {
     }
 
     #[test]
+    fn surface_fillet_treats_nullable_options_as_absent() {
+        let mut s = Session::default();
+        sheet(&mut s, "XY", "A", [-10., -10.], [10., 10.]);
+        sheet(&mut s, "XZ", "B", [-10., -10.], [10., 10.]);
+        let mut p = json!({"a":{"body":"A","point":[-4,6,0]},"b":{"body":"B","point":[4,0,6]},
+                           "radius":1,"start":null,"radius2":null,"swap_ends":null});
+        let mut constant = Session::new((*s.doc).clone());
+        run(&mut constant, "surface.fillet", p.clone());
+        p["type"] = json!("variable");
+        p["radius2"] = json!(2);
+        run(&mut s, "surface.fillet", p);
+    }
+
+    #[test]
+    fn surface_variable_fillet_keeps_the_guide_on_a_placed_sheet_when_reopened() {
+        let mut s = Session::default();
+        run(&mut s, "component.create", json!({"name":"Wall","grounded":false}));
+        sheet(&mut s, "XZ", "A", [-10., -10.], [10., 10.]);
+        run(&mut s, "component.activate", json!({"component":"root"}));
+        run(&mut s, "occurrence.move", json!({"occurrence":"Wall:1","space":"world","translate":[12,0,0]}));
+        sheet(&mut s, "XY", "B", [2., -10.], [22., 10.]);
+        // The middle of the seam is x=12 in the root but x=0 on the sheet.
+        run(&mut s, "construct.point.vertex", json!({"point":{"point":[12,0,0]},"name":"Guide"}));
+        run(
+            &mut s,
+            "surface.fillet",
+            json!({
+                "a":{"body":"A","point":[4,0,6]}, "b":{"body":"B","point":[4,6,0]},
+                "type":"variable","radius":1,"radius2":2,"mid":[[{"construct_point":"Guide"},1.5]]
+            }),
+        );
+        let id = s.doc.features.last().unwrap().id;
+        let saved = s.model.saved(&s.doc).unwrap();
+        let reopened = solidcraft_doc::Model::adopt(&s.doc, &saved).unwrap();
+        let state = reopened.state();
+        let stations = state.surface_fillet_positions(id).unwrap();
+        assert_eq!(stations.len(), 1);
+        assert!((stations[0] - 0.5).abs() < 1e-10);
+    }
+
+    #[test]
     fn surface_variable_radius_rejects_bad_positions_and_ambiguous_paths() {
         let mut s = Session::default();
         sheet(&mut s, "XY", "A", [-10.0, -10.0], [10.0, 10.0]);
@@ -1931,6 +1969,8 @@ mod tests {
         let base = json!({"a":{"body":"A","point":[-4,6,0]}, "b":{"body":"B","point":[4,0,6]}, "radius":1,"type":"variable","radius2":2});
         for extra in [
             json!({"radius2":null}),
+            json!({"mid":null}),
+            json!({"start":"bad"}),
             json!({"radius2":-1}),
             json!({"type":"chord"}),
             json!({"mid":[[0.5,2],[{"distance":"10 mm"},1]]}),
