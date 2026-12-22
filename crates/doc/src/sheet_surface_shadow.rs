@@ -589,29 +589,36 @@ impl Reader<'_> {
                     found.push(self.corner(&edge.curve, f, (*ta, *a), *tb)?);
                 }
             }
-            // Two corners the outline would join into one point are a fold touching the edge
-            // there, not crossing it: the wall's leaning dips past edge-on and back.
-            let one = |a: f64, b: f64| matches!((edge.curve.point(a), edge.curve.point(b)), (Some(p), Some(q)) if p.dist(q) <= self.join());
-            let mut kept: Vec<f64> = Vec::new();
-            for t in found {
-                match kept.last() {
-                    Some(&last) if one(last, t) => {
-                        kept.pop();
+            edge.corners.extend(found.into_iter().map(|t| (t, f)));
+        }
+        Ok(())
+    }
+
+    /// Takes out, in pairs, the corners of one wall that the outline would join into one point:
+    /// there a fold only touches the wall's edge, its leaning dipping past edge-on and back. The
+    /// two may lie on one edge, at the two ends of a closed edge, or on the two edges that meet at
+    /// a vertex where the fold touches.
+    fn touches(&self, edges: &mut [Edge]) {
+        let mut kept: Vec<(usize, Vec3, usize, f64)> = Vec::new();
+        for (i, edge) in edges.iter_mut().enumerate() {
+            for (t, f) in std::mem::take(&mut edge.corners) {
+                let Some(p) = edge.curve.point(t) else { continue };
+                match kept.iter().rposition(|k| k.0 == f && k.1.dist(p) <= self.join()) {
+                    Some(k) => {
+                        kept.remove(k);
                     }
-                    _ => kept.push(t),
+                    None => kept.push((f, p, i, t)),
                 }
             }
-            // A closed edge may start where the fold touches it: the two are its first and last.
-            if one(edge.span[0], edge.span[1])
-                && let [first, between @ .., last] = kept.as_slice()
-                && one(*first, *last)
-            {
-                kept = between.to_vec();
-            }
-            edge.corners.extend(kept.into_iter().map(|t| (t, f)));
         }
-        edge.corners.sort_by(|x, y| x.0.total_cmp(&y.0));
-        Ok(())
+        for (f, _, i, t) in kept {
+            if let Some(edge) = edges.get_mut(i) {
+                edge.corners.push((t, f));
+            }
+        }
+        for edge in edges {
+            edge.corners.sort_by(|x, y| x.0.total_cmp(&y.0));
+        }
     }
 
     /// Wall `f`'s surface at `p`: its normal into the hole, and the way along the surface the
@@ -887,6 +894,7 @@ pub(crate) fn shadow(
     for edge in &mut edges {
         r.corners(edge)?;
     }
+    r.touches(&mut edges);
     // Each wall's folds, from the corners where its leaning changes, to the next such corner.
     let mut folds: Vec<Piece> = Vec::new();
     for &f in walls {

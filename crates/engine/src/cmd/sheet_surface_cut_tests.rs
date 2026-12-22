@@ -2676,17 +2676,21 @@ fn an_extrude_cut_tangent_to_the_bend_line_completes() {
         run(&mut s, "sketch.finish", json!({}));
         let before = volume(&s);
         run(&mut s, "solid.extrude", json!({"distance": "9 mm", "operation": "cut"}));
-        // In the bend's yz section the material is the lower half of the annulus
-        // centred at (5, 5), radii 5 and 2.5; beyond y=5 it is a 2.5 mm web.
-        // Slice the unit cutting cylinder at y + sin(a): width 2 cos(a), dy=cos(a) da.
-        // Simpson quadrature of this exact section avoids the circle's endpoint singularity.
+        // The sheet's cut is square through its thickness: every fibre that meets the cylinder
+        // goes. In the bend, fibres are radial from the axis y = 5, z = 5, at the angle u from
+        // the fibre at the bend line, and hold the points y = 5 - r sin u, r in [2.5, 5]. At
+        // x = 30 + sin a the cylinder spans y - c .. y + c, c = cos a, so the fibres meeting it
+        // have 5 sin u >= 5 - y - c and 2.5 sin u <= 5 - y + c. A radian of the bend holds
+        // (5^2 - 2.5^2) / 2 = 9.375 mm^3 per mm of x. Past the bend line (y = 5) the 2.5 mm
+        // web loses y + c - 5 of its width. Summed over x, dx = c da (Simpson).
         let n = 8192;
         let h = PI / n as f64;
         let mut integral = 0.0;
         for i in 0..=n {
             let a = -PI / 2.0 + i as f64 * h;
-            let d = (y + a.det_sin() - 5.0).min(0.0);
-            let thickness = (25.0 - d * d).sqrt() - (6.25 - d * d).sqrt();
+            let c = a.det_cos();
+            let bend = ((5.0 - y + c) / 2.5).det_asin() - ((5.0 - y - c).max(0.0) / 5.0).det_asin();
+            let web = (y + c - 5.0).max(0.0);
             let weight = if i == 0 || i == n {
                 1.0
             } else if i % 2 == 0 {
@@ -2694,10 +2698,11 @@ fn an_extrude_cut_tangent_to_the_bend_line_completes() {
             } else {
                 4.0
             };
-            integral += weight * 2.0 * a.det_cos().det_powi(2) * thickness;
+            integral += weight * c * (9.375 * bend + 2.5 * web);
         }
         let expected = before - integral * h / 3.0;
-        assert!((volume(&s) - expected).abs() < 1e-5, "y={y}: {} vs {expected}", volume(&s));
+        // The outline's curves in the bend are fitted through points, not held exactly.
+        assert!((volume(&s) - expected).abs() < 5e-3, "y={y}: {} vs {expected}", volume(&s));
         let measure = run(&mut s, "inspect.measure", json!({}));
         assert_eq!(measure["bodies"][0]["closed"], json!(true), "{measure}");
         assert!(s.model.results.iter().all(|r| r.error.is_none()), "y={y}: {:?}", s.model.results);
