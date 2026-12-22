@@ -5501,8 +5501,8 @@ fn placement_row(d: &mut Dialog, host: &mut impl tool_body::ToolBody, app: &Solv
     }
 }
 
-/// What a Multiple hole says while its points come from more than one sketch: OK makes a Hole
-/// feature for each, and one of them may be drilled from another side of the part (#36538).
+/// What a Multiple hole says while its points come from more than one sketch: each gets a Hole
+/// feature of its own, and one of them may be drilled from another side of the part (#36538).
 pub(crate) fn hole_sketches_note(s: &Session, d: &Dialog) -> Option<String> {
     if !matches!(&d.kind, Kind::Hole { opts, .. } if opts.multiple) {
         return None;
