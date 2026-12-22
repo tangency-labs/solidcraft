@@ -26,7 +26,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .contract(&CONTRACT)
         .output(output_schema_for::<FeatureResult>)
         .params(
-            "body: surface name (the body whose face is rebuilt); faces?: [[x,y,z]] (points on that face, default: the body's first); target: body name (the body the seam must meet); edges: [[x,y,z]] (points on one edge chain of the target: the rebuilt boundary takes its place); order?: g1|g2|g3 (default g2: position and tangent plane, the curvature too, or how that curvature changes along the seam). The far boundary stays where it was, the face's holes, and notches cut into the two sides rebuilt between the ends, are cut again where they were (one that no longer fits is refused), and the body keeps its name",
+            "body: surface name (the body whose face is rebuilt); faces?: [[x,y,z]] (points on that face, default: the body's first); target: body name (the body the seam must meet); edges: [[x,y,z]] (points on one edge chain of the target: the rebuilt boundary takes its place); order?: g1|g2|g3 (default g2: position and tangent plane, the curvature too, or how that curvature changes along the seam). The far boundary stays where it was, the face's holes, and notches cut into the two sides rebuilt between the ends, are cut again where they were (one that no longer fits is refused), so is a corner cut or notch at the far boundary (one that cannot be kept is left out, as before, and named in the reply's warning), and the body keeps its name",
         ),
 ];
 
@@ -284,8 +284,8 @@ mod tests {
     #[cfg(feature = "solidcore")]
     /// The issue's sheet with the 4 × 4 trimmed out of its corner (0, 0) instead of the middle of
     /// its edge y = 0 (rectangle (−1, −1)–(4, 4)): 384 mm², 6 kernel edges; and the coplanar sheet
-    /// `Tg` whose edge x = 25 a match picks.
-    fn corner_bite(s: &mut Session) {
+    /// `Tg` whose edge x = 25 a match picks, from y = 0 to 20, or from −5 to 25 when `wide`.
+    fn corner_bite(s: &mut Session, wide: bool) {
         run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
         run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
         run(s, "sketch.finish", json!({}));
@@ -295,7 +295,8 @@ mod tests {
         run(s, "sketch.finish", json!({}));
         run(s, "surface.trim", json!({"body": "A", "curves": {"sketch": "N"}, "keep": [10, 10, 0]}));
         run(s, "sketch.create", json!({"plane": "XY", "name": "T"}));
-        run(s, "sketch.rectangle.two_point", json!({"p0": [25, 0], "p1": [35, 20]}));
+        let (y0, y1) = if wide { (-5, 25) } else { (0, 20) };
+        run(s, "sketch.rectangle.two_point", json!({"p0": [25, y0], "p1": [35, y1]}));
         run(s, "sketch.finish", json!({}));
         run(s, "surface.patch", json!({"sketch": "T", "body_name": "Tg"}));
     }
@@ -312,7 +313,7 @@ mod tests {
     #[test]
     fn surface_match_keeps_a_corner_cut_at_the_kept_side() {
         let mut s = Session::default();
-        corner_bite(&mut s);
+        corner_bite(&mut s, false);
         let (before, before_edges) = area_and_edges(&mut s);
         assert!((before - 384.0).abs() < 1e-6, "the bitten sheet: {before} mm²");
         assert_eq!(before_edges, 6);
@@ -322,6 +323,28 @@ mod tests {
         println!("#34302 corner: matched {area} mm², {edges} kernel edges");
         assert!((area - 484.0).abs() < 1e-3, "area {area}");
         assert_eq!(edges, 6, "four sides, two cut short, and the bite's two");
+    }
+
+    #[cfg(feature = "solidcore")]
+    /// #34302: a corner cut at the kept side that cannot be kept is named in the reply's warning,
+    /// and the match is built as 0.69.0 built it. The sheet of [`corner_bite`] matched to the
+    /// wider target edge x = 25 from y = −5 to 25: the rebuilt side from the kept corner (0, 0)
+    /// to (25, −5) passes below the bite's end (4, 0), so the bite has no place. 0.69.0 read the
+    /// kept side as its edge, x = 0 from y = 4 to 20, and built the plane between it and the
+    /// target's edge: the trapezoid 25·(16 + 30)/2 = 575 mm², 4 kernel edges, without the bite and
+    /// without a word. Now the same, with the warning naming the corner cut and why.
+    #[test]
+    fn surface_match_warns_of_a_corner_cut_it_cannot_keep() {
+        let mut s = Session::default();
+        corner_bite(&mut s, true);
+        let r = run(&mut s, "surface.match", json!({"body": "A", "target": "Tg", "edges": [[25, 10, 0]], "order": "g1"}));
+        let warning = r["warning"].as_str().unwrap_or_else(|| panic!("a warning: {r}"));
+        assert!(warning.contains("the corner cut at the kept side could not be kept"), "{warning}");
+        assert!(warning.contains("the rebuilt side no longer runs through its ends"), "{warning}");
+        let (area, edges) = area_and_edges(&mut s);
+        println!("#34302 lost corner: matched {area} mm², {edges} kernel edges, {warning}");
+        assert!((area - 575.0).abs() < 1e-3, "area {area}");
+        assert_eq!(edges, 4);
     }
 
     #[cfg(feature = "solidcore")]
