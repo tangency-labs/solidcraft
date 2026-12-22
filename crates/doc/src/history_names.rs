@@ -680,7 +680,7 @@ impl<'a> OperandNames<'a> {
     /// Edge name `edge` of this operand as builds before wrote it, where a face it separates has
     /// a former name by index (see [`keep_earlier_names`]).
     fn former_edge(&self, edge: &str) -> Option<String> {
-        let bare = crate::name_lookup::strip_edge_number(edge);
+        let bare = crate::piece_names::strip_edge_number(edge);
         let number = edge.get(bare.len()..)?;
         let mut changed = false;
         let mut sides: Vec<&str> = crate::name_lookup::split_top_level_bars(bare)
