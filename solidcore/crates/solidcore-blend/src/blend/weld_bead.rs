@@ -4923,6 +4923,7 @@ mod tests {
         assert_eq!(super::least_corner_point([p, q]).unwrap().y, 0.0);
         assert_eq!(super::least_corner_point([q, p]).unwrap().y, 0.0);
         let nan = Point3::new(f64::NAN, 0.0, 0.0);
-        assert_eq!(super::least_corner_point([nan, q, p]).unwrap().y, 0.0);
+        assert_eq!(super::least_corner_point([nan, q, p]), Some(p));
+        assert_eq!(super::least_corner_point([p, q, nan]), Some(p));
     }
 }

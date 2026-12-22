@@ -1672,7 +1672,7 @@ fn gaps_in_period(spans: &[[f64; 2]], a: f64, b: f64) -> Vec<(f64, f64)> {
         } else {
             a + (half - tail)
         };
-        gaps.push((wrap_w, mid));
+        gaps.push((wrap_w, if mid == b { a } else { mid }));
     }
     for w in merged.windows(2) {
         if let [x, y] = w {
@@ -2575,6 +2575,8 @@ mod tests {
 
     #[test]
     fn gaps_in_period_handles_large_wrapped_spans_and_overflow_safely() {
+        assert_eq!(gaps_in_period(&[[2.0, 8.0]], 0.0, 10.0), [(4.0, 0.0)]);
+
         let a = 1.3e308;
         let b = 1.65e308;
         let wrapped = [[1.25e308, 1.5e308], [1.3e308, 1.31e308]];
