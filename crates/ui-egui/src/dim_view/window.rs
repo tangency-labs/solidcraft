@@ -434,7 +434,10 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     by += ui.input(crate::value_step::key_tenths) as f64 / 10.0;
                 }
                 let wheel = id.with("dimwin_wheel");
-                if ui.rect_contains_pointer(row) {
+                // The dimension window also steps independently of the general stepping switch.
+                let focus_only = app.preferences.step_values && app.preferences.wheel_focused_only;
+                let wheel_over = if focus_only { r.has_focus() && r.hovered() } else { ui.rect_contains_pointer(row) };
+                if wheel_over {
                     by += crate::value_step::wheel_tenths(ui, wheel) as f64 / 10.0;
                     crate::navigation::claim_wheel(ui.ctx());
                 } else {
