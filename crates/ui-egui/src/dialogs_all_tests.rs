@@ -7013,6 +7013,9 @@ fn an_image_relief_a_spline_cannot_make_offers_the_mesh_in_one_click() {
         panic!("error {:?}, active {}", h.app.preview.error, h.app.preview.active);
     };
     settle(&mut h, &|h| h.app.preview.error.is_some());
+    let refused = h.app.preview.error.clone().unwrap();
+    assert!(refused.contains("neither flat nor cylindrical"), "{refused}");
+    h.frames(6);
     h.step(&json!({"click":{"handle":"dialog:use_mesh_mode"}})).unwrap();
     h.frames(2);
     assert!(matches!(h.app.dialog.as_ref().unwrap().kind, Kind::ImageRelief { mesh: true, .. }), "one click takes Mesh");
