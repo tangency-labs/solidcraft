@@ -8198,32 +8198,68 @@ fn pick_hits(app: &SolveApp, proj: &Proj, pos: Pos2, options: PickOptions<'_>) -
     // through bodies and wireframe, which has no faces to hide them.
     let active_sketch = crate::sketch_view::active_sketch(app);
     let selecting = app.tool.is_none() && app.dialog.is_none();
-    // What counts as lying on the face in front is that body's own mesh error, as its edges
-    // use; the scene's when the face is a section's cap.
-    let face_slack = || {
-        bestf
+    // A dialog taking points still takes one a face hides, but not while another in view is as
+    // much under the cursor: a hole meant for this side of the part went in from the other (#36538).
+    // Each point is looked at along its own ray: beside a step, the face under the cursor is not
+    // the one the point lies on.
+    if near_points.len() > 1 && !wireframe {
+        let in_view = |at: Vec3| -> Option<bool> {
+            let Some(on_screen) = proj.to_screen(at).filter(|_| kept(at)) else { return Some(false) };
+            let (o, d) = proj.ray(on_screen);
+            let depth = (at - o).dot(d);
+            let cap = crate::view_pick::section_entry(&section, o, d).filter(|(t, _)| *t < depth - slack);
+            if let Some((t, _)) = cap
+                && crate::view_pick::body_cut_at(app, &st, &bounds, o, d, t, true, app.preview.effective_replaced(), &None).is_some()
+            {
+                return Some(false);
+            }
+            for (i, b) in st.bodies.iter().enumerate() {
+                if passed_over(&b.name) || frame_ghosted(app, b) || wire_ghost(app, b) || app.session.body_disabled(&b.name) {
+                    continue;
+                }
+                // What counts as lying on a face is its body's own mesh error, as for its edges.
+                let bb = body_box(i, b);
+                let limit = depth - bb.as_ref().map_or(slack, |bb| pick_slack(bb.diagonal()));
+                if bb.is_some_and(|bb| ray_box(o, d, &bb, bb.diagonal() * 1e-6 + 1e-9).is_none_or(|t| t >= limit)) {
+                    continue;
+                }
+                let (m, place) = placed(b);
+                let index = app.viewport.pick_index.of(&m);
+                if postpone_triangle_scan(feedback, m.triangles.len(), index.is_some()) {
+                    return None;
+                }
+                if first_kept_mesh_face(&m, index.as_deref(), &place, (o, d), limit, walk_eps, |t, _| kept(o + d * t)).is_some() {
+                    return Some(false);
+                }
+            }
+            Some(true)
+        };
+        let picked =
+            hits.iter().enumerate().find_map(|(i, h)| near_points.iter().find(|(_, near, _)| same_target(near, h)).map(|(_, _, at)| (i, *at)));
+        if let Some((slot, at)) = picked
+            && !in_view(at)?
+        {
+            near_points.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+            for (_, hit, at) in near_points {
+                if scope.is_none_or(|inside| inside(&hit)) && in_view(at)? {
+                    if let Some(slot) = hits.get_mut(slot) {
+                        *slot = hit;
+                    }
+                    break;
+                }
+            }
+        }
+    }
+    if selecting && !(through || wireframe || app.preferences.reference_geometry_through_bodies) {
+        // What counts as lying on the face in front is that body's own mesh error, as its edges
+        // use; the scene's when the face is a section's cap.
+        let face_slack = bestf
             .as_ref()
             .and_then(|(_, hit)| match hit {
                 Hit::Face { body, .. } => st.bodies.iter().enumerate().find(|(_, b)| b.name == *body).and_then(|(i, b)| body_box(i, b)),
                 _ => None,
             })
-            .map_or(slack, |bb| pick_slack(bb.diagonal()))
-    };
-    // A dialog taking points still takes one a face hides, but not while another in view is as
-    // much under the cursor: a hole meant for this side of the part went in from the other (#36538).
-    if near_points.len() > 1 && !wireframe {
-        let face_slack = face_slack();
-        let picked = hits.iter().position(|h| near_points.iter().any(|(_, near, at)| same_target(near, h) && !visible(*at, face_slack)));
-        let seen = near_points
-            .into_iter()
-            .filter(|(_, hit, at)| visible(*at, face_slack) && scope.is_none_or(|inside| inside(hit)))
-            .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        if let (Some(slot), Some((_, hit, _))) = (picked.and_then(|i| hits.get_mut(i)), seen) {
-            *slot = hit;
-        }
-    }
-    if selecting && !(through || wireframe || app.preferences.reference_geometry_through_bodies) {
-        let face_slack = face_slack();
+            .map_or(slack, |bb| pick_slack(bb.diagonal()));
         hits.retain(|hit| match hit {
             Hit::SketchPoint { sketch, at, .. } | Hit::SketchMidpoint { sketch, at, .. } if Some(*sketch) != active_sketch => {
                 st.sketch(*sketch).is_some_and(|ss| visible(ss.plane.to_world(*at), face_slack))

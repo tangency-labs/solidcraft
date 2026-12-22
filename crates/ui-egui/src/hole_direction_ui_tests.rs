@@ -197,6 +197,28 @@ fn a_click_takes_the_sketch_point_in_view_before_one_behind_the_part() {
     };
     let point = |sketch: u64, id: &str| solidcraft_engine::Sel::SketchPoint { id: format!("{sketch}:{id}") };
     assert_eq!(picked(&mut h, &[near, alone]), [point(sketches[0], "t"), point(sketches[1], "alone")]);
+
+    // Beside a step both points are in view, each on its own face: the nearest wins, also with the
+    // cursor over the upper face, which the lower point lies behind.
+    h.app.run("solid.box", json!({"length": 20, "width": 30, "height": 10, "corner": [40, 0, 0], "operation": "new_body"})).unwrap();
+    h.step(&json!({"call": "ui.view", "params": {"view": "top"}})).unwrap();
+    h.settle();
+    let edge = at(&mut h, 40.0, 15.0, 20.0);
+    for (name, z, id, right) in [("Upper", 20.0, "u", -6.0), ("Lower", 10.0, "l", 2.0)] {
+        // The point `right` of the step's edge on screen.
+        let (o, x) = (at(&mut h, 40.0, 15.0, z), at(&mut h, 41.0, 15.0, z));
+        let px = 40.0 + (edge[0] + right - o[0]) / (x[0] - o[0]);
+        h.app.run("sketch.create", json!({"plane": {"origin": [0, 0, z], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": name})).unwrap();
+        h.app.run("sketch.point", json!({"point": [px, 15.0], "id": id})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        sketches.push(h.app.session.doc.find_feature(name).unwrap().id);
+    }
+    h.step(&json!({"call": "ui.view", "params": {"view": "top"}})).unwrap();
+    h.settle();
+    let edge = at(&mut h, 40.0, 15.0, 20.0);
+    assert_eq!(picked(&mut h, &[[edge[0] - 1.0, edge[1]]]), [point(sketches[3], "l")], "the nearest, on the lower face");
+    assert_eq!(picked(&mut h, &[[edge[0] - 4.0, edge[1]]]), [point(sketches[2], "u")], "the nearest, on the upper face");
+
     h.app.ui.visual_style = 2;
     h.frames(2);
     assert_eq!(picked(&mut h, &[near]), [point(sketches[1], "b")]);
