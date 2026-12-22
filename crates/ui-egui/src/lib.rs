@@ -1290,6 +1290,12 @@ pub struct SolveApp {
     /// The status message is a refused JSON save of a design with binary data in it, and offers
     /// Save as .sc, so that data is never left out.
     pub status_save_sc: bool,
+    /// The last toast is about a body kept as it was saved, and offers the rebuilt one.
+    pub status_use_rebuilt: bool,
+    /// The bodies it names, to switch those alone; empty for every kept one.
+    pub(crate) status_rebuilt_bodies: Vec<String>,
+    /// The design (by session and revision) last looked at for an edit a kept body ignores.
+    pub(crate) kept_seen: Option<(u64, u64)>,
     /// The status message that came at this time stays until it is dismissed, instead of going
     /// after a few seconds (an export that left bodies out).
     pub status_sticky_at: Option<f64>,
@@ -1781,6 +1787,9 @@ impl SolveApp {
             status_is_tool_hint: false,
             status_undo: false,
             status_save_sc: false,
+            status_use_rebuilt: false,
+            status_rebuilt_bodies: Vec::new(),
+            kept_seen: None,
             status_sticky_at: None,
             status_clock_ms: None,
             quit_requested: false,
@@ -2532,6 +2541,7 @@ impl SolveApp {
         // Every command, so a question asked before an agent's send can show what would start.
         solidcraft_engine::apps::set_targets(&self.preferences.app_targets);
         self.session.set_validation(self.preferences.validation);
+        self.session.view_up_axis = self.cam.up;
         workspace::command_receiver(self, id, &params)?;
         print_face_ui::sync(&mut self.session, &self.preferences);
         dialogs_library::sync(&mut self.session, &self.preferences);
@@ -5388,6 +5398,8 @@ impl SolveApp {
         self.status_is_tool_hint = false;
         self.status_undo = false;
         self.status_save_sc = false;
+        self.status_use_rebuilt = false;
+        self.status_rebuilt_bodies.clear();
         self.notice_frame.status_history = self.undo_history();
     }
 
@@ -5402,6 +5414,12 @@ impl SolveApp {
     /// opening another one changes no revision, which is what [`Self::drop_stale_undo`] goes by.
     pub(crate) fn offers_undo(&self) -> bool {
         self.status_undo && self.notice_frame.status_history == self.undo_history()
+    }
+
+    /// Whether the status message offers Use Rebuilt Body now: only while the design it is about is
+    /// the one open, since the button changes the open one.
+    pub(crate) fn offers_rebuilt(&self) -> bool {
+        self.status_use_rebuilt && self.notice_frame.status_history.0 == self.session.uid
     }
 
     /// [`Self::set_status`] for a warning that must not be missed: it stays until dismissed.
@@ -5587,6 +5605,7 @@ impl SolveApp {
         // notices that follow it there too.
         if let Some(summary) = timeline::import_warning_status(self, &r) {
             self.set_status(summary, false);
+            timeline::offer_rebuilt(self, &r);
             if let Some(text) = left_out {
                 print_face_ui::say_left_out(self, text, false);
             }
@@ -6355,6 +6374,7 @@ impl SolveApp {
         drawing_check_job::tick(self, ctx);
         timeline::tick_import_checks(self, ctx);
         timeline::tick_open_rebuild(self, ctx);
+        timeline::tick_kept_bodies(self);
         timeline::tick_feature_checks(self, ctx);
         edit_in_place::tick(self);
         browser_links::refresh(self, ctx, fresh_input);
