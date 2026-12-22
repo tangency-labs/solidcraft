@@ -172,6 +172,17 @@ struct KnotCrossing {
 /// for an edge.
 const KNOT_LINE_REACH: f64 = 10.0;
 
+/// [`KNOT_LINE_REACH`] along a curve that runs as `along` in the domain at the speed `speed` in
+/// space, in `u` and in `v`; at most a thousandth of the domain, for a tolerance so coarse that
+/// the reach is no longer near.
+fn knot_line_uv_reach(tol: f64, along: Vec2, speed: f64, domain: &Extent2d) -> [f64; 2] {
+    let reach = |d: f64, size: f64| (d.abs() / speed * KNOT_LINE_REACH * tol).min(size * 1e-3);
+    [
+        reach(along.x, domain.u_interval().length()),
+        reach(along.y, domain.v_interval().length()),
+    ]
+}
+
 /// One evaluation of the crossing surface (along the knot line) and the other surface.
 struct KnotEval {
     pc: Point3,
@@ -1751,10 +1762,10 @@ impl SurfaceIntersector<'_> {
         }
         let prev_tsp = self.point(prev)?.clone();
         let surfaces = [SrfIndex::First, SrfIndex::Second];
-        let reach = KNOT_LINE_REACH * self.this_approx_tol_3d / speed;
         for (s, lines) in surfaces.into_iter().zip(lines) {
             let (from, along) = (near.uv_pos(s), near.uv_deriv(s));
-            let uv_reach = [along.x, along.y].map(|d| d.abs() * reach);
+            let tol = self.this_approx_tol_3d;
+            let uv_reach = knot_line_uv_reach(tol, along, speed, at(&self.uv_domains, s));
             let Some(line) = lines.ahead_within(from, along, uv_reach) else {
                 continue;
             };
@@ -1838,7 +1849,8 @@ impl SurfaceIntersector<'_> {
             let mut moved = None;
             for (s, lines) in surfaces.into_iter().zip(&lines) {
                 let (from, along) = (start.uv_pos(s), start.uv_deriv(s));
-                let uv_reach = [along.x, along.y].map(|d| d.abs() / speed * reach);
+                let tol = self.this_approx_tol_3d;
+                let uv_reach = knot_line_uv_reach(tol, along, speed, at(&self.uv_domains, s));
                 let knots = [1.0, -1.0]
                     .into_iter()
                     .filter_map(|sign| lines.ahead_within(from, along * sign, uv_reach))
