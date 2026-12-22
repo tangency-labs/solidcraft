@@ -2348,6 +2348,22 @@ fn a_wall_picked_groove_symbol_is_the_same_turned_over_as_found_afresh() {
     assert_eq!(places(&h)[0].1, Some(turned_over));
 }
 
+/// #36197: moving a component a weld is not on asks the kernel for no joint, for a one-click
+/// groove too, which was looked for among every part.
+#[test]
+fn moving_another_component_finds_no_one_click_groove_again() {
+    let mut h = Harness::new();
+    welded_pair(&mut h, true);
+    let other = run(&mut h, "component.create", json!({"name": "Loose", "grounded": false}))["occurrence"].as_u64().unwrap();
+    run(&mut h, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [0, 200, 0], "body_name": "LooseB"}));
+    run(&mut h, "component.activate", json!({"component": "root"}));
+    let before = places(&h);
+    let calls = crate::model_weld_symbols::tie_calls();
+    run(&mut h, "occurrence.move", json!({"occurrence": other, "translate": [0, 10, 0]}));
+    assert_eq!(places(&h), before);
+    assert_eq!(crate::model_weld_symbols::tie_calls(), calls, "no joint asked for");
+}
+
 /// Prints the time `worked` takes after a change that touches no weld, with the ties kept and with
 /// them forgotten each time: `cargo test -p solidcraft-ui-egui --lib weld_symbols_bench -- --ignored
 /// --nocapture`. Run it in a `profiling` build for times that mean something.
