@@ -777,9 +777,14 @@ impl<'a> MenuItem<'a> {
         job.wrap.max_rows = 1;
         let galley = painter.layout_job(job);
         if self.show_label {
-            // A label cut short says the rest on hover, as the note on the right does.
-            if galley.elided && enabled {
-                response.clone().backing_on_hover_text(label);
+            // A label cut short says the rest on hover, as the note on the right does, also on a row
+            // that is off. Only shown: it is the row's name already, and a hover text would take the
+            // place of the description the row's own tip gives a screen reader.
+            if galley.elided {
+                response.clone().backing_on_hover_ui(|ui| {
+                    ui.set_max_width(ui.spacing().tooltip_width);
+                    ui.label(label);
+                });
             }
             painter.galley(pos2(left, r.center().y - galley.size().y / 2.0), galley, ink);
         }
@@ -1114,7 +1119,7 @@ mod tests {
     #[test]
     fn a_cut_short_label_says_the_whole_of_it_on_hover() {
         let long = "d7 (Left mounting bracket contour flange, Distance)";
-        for (label, hovered) in [(long, true), ("d7 (Flange, Distance)", false)] {
+        for (label, on, hovered) in [(long, true, true), (long, false, true), ("d7 (Flange, Distance)", true, false)] {
             let ctx = crate::test_support::context();
             ctx.global_style_mut(|style| style.interaction.tooltip_delay = 0.0);
             let row = Rect::from_min_size(egui::Pos2::ZERO, vec2(240.0, 24.0));
@@ -1129,7 +1134,7 @@ mod tests {
                 };
                 let mut output = ctx.run_ui(input, |ui| {
                     ui.scope_builder(egui::UiBuilder::new().max_rect(row), |ui| {
-                        MenuItem::new("id", label, "").show(ui);
+                        MenuItem { enabled: on, ..MenuItem::new("id", label, "") }.show(ui);
                     });
                 });
                 output.textures_delta.clear();
@@ -1147,7 +1152,7 @@ mod tests {
                     .collect();
             }
             let want: Vec<String> = if hovered { vec![label.to_owned()] } else { Vec::new() };
-            assert_eq!(texts, want, "the hover of a row labelled {label}");
+            assert_eq!(texts, want, "the hover of a row labelled {label}, on: {on}");
         }
     }
 
