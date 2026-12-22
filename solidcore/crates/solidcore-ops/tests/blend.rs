@@ -2350,6 +2350,29 @@ fn rib_with_foot_rounds(back: RibBack) -> (Body, [usize; 7]) {
     (b, [middle, a0, a1, a2, b0, b1, b2])
 }
 
+/// The centres of the ball patches of `b`, each of radius `r`, beside as many tori of the radii
+/// `major` and `r`.
+fn balls_past_tori(b: &Body, major: f64, r: f64, what: &str) -> Vec<Vec3> {
+    let (_, brep) = kernel_copy(b);
+    let (mut tori, mut balls) = (0, Vec::new());
+    for &f in brep.face_list() {
+        match brep.face(f).unwrap().surface.as_ref().unwrap().kind() {
+            SurfaceKind::Torus(t) => {
+                assert!((t.major_radius() - major).abs() < 1e-6, "{what}");
+                assert!((t.minor_radius() - r).abs() < 1e-6, "{what}");
+                tori += 1;
+            }
+            SurfaceKind::BallPatch(p) => {
+                assert!((p.radius() - r).abs() < 1e-6, "{what}");
+                balls.push(p.centre());
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(tori, balls.len(), "{what}");
+    balls
+}
+
 /// The plate's edge and the edges of a rib's back rounded together past the points where the
 /// rib's foot rounds run out on the back (`rib_with_foot_rounds`). The back closes to a point
 /// there, and the fillet was refused as fitting at no size, but the ball fits: from the plate's
@@ -2388,6 +2411,7 @@ fn rounds_past_a_foot_round_that_runs_out_on_a_rib_end_on_one_ball() {
             .unwrap_or_else(|e| panic!("{what}: {e:?}"));
         // seven rounds and the two corners' torus and ball
         assert_eq!(b.counts().unwrap(), [12 + 7 + 4, 53, 32], "{what}");
+        assert_eq!(b.to_record().unwrap().0.shells.len(), 1, "{what}");
         assert_eq!(made.dropped, vec![false; edges.len()], "{what}");
         assert!(made.holes.is_empty(), "{what}");
         assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
@@ -2396,23 +2420,8 @@ fn rounds_past_a_foot_round_that_runs_out_on_a_rib_end_on_one_ball() {
 
         let z = back.height(32.0 - r, r);
         let x = 8.0 - ((2.0 + r).powi(2) - (22.0 - z).powi(2)).sqrt();
-        let (_, brep) = kernel_copy(&b);
-        let (mut tori, mut balls) = (0, Vec::new());
-        for &f in brep.face_list() {
-            match brep.face(f).unwrap().surface.as_ref().unwrap().kind() {
-                SurfaceKind::Torus(t) => {
-                    assert!((t.major_radius() - 2.0 - r).abs() < 1e-6, "{what}");
-                    assert!((t.minor_radius() - r).abs() < 1e-6, "{what}");
-                    tori += 1;
-                }
-                SurfaceKind::BallPatch(p) => {
-                    assert!((p.radius() - r).abs() < 1e-6, "{what}");
-                    balls.push(p.centre());
-                }
-                _ => {}
-            }
-        }
-        assert_eq!((tori, balls.len()), (2, 2), "{what}");
+        let balls = balls_past_tori(&b, 2.0 + r, r, &what);
+        assert_eq!(balls.len(), 2, "{what}");
         for s in [1.0, -1.0] {
             let want = Vec3::new(s * x, 32.0 - r, z);
             assert!(
@@ -2420,6 +2429,88 @@ fn rounds_past_a_foot_round_that_runs_out_on_a_rib_end_on_one_ball() {
                 "{what}: balls at {balls:?}, one wanted at {want:?}"
             );
         }
+    }
+}
+
+/// The same corner on a convex cylinder: a bar whose flat top z = 0 runs at x = 0 into a round of
+/// radius 8, one end cut by a cylinder of radius 40, hollow or domed, askew to the bar, that
+/// passes through the end's corner (0, 0, 0) of the two and meets the top only there. The ball
+/// rolls on within the bar's round (a torus 8 - r wide), up to the ball touching the end, the
+/// bar's round and the cut: `r`, `8 - r` and 40 + r or 40 - r from the end and the two axes.
+#[test]
+fn rounds_past_a_convex_round_at_a_curved_cut_end_on_one_ball() {
+    use solidcore::geom::axis2_placement::Axis2Placement;
+    use solidcore::primitive::api_primitives::create_cylinder_on;
+
+    all_fixes();
+    let line = |a: [f64; 2], b: [f64; 2]| Curve::Line {
+        start: [a[0], 0.0, a[1]],
+        end: [b[0], 0.0, b[1]],
+    };
+    let side = 48.0_f64.sqrt();
+    let profile = [
+        line([-6.0, 0.0], [0.0, 0.0]),
+        Curve::Arc {
+            center: [0.0, 0.0, -8.0],
+            axis: [0.0, 1.0, 0.0],
+            reference: [0.0, 0.0, 1.0],
+            radius: 8.0,
+            start: 0.0,
+            end: PI / 3.0,
+        },
+        line([side, -4.0], [-6.0, -4.0]),
+        line([-6.0, -4.0], [-6.0, 0.0]),
+    ];
+    let up = Vec3::new(1.0, -2.0, 1.0).unitize().unwrap();
+    let along = Vec3::new(1.0, 1.0, 1.0).unitize().unwrap();
+    for (domed, r) in [(false, 0.5), (false, 1.0), (true, 0.5), (true, 1.0)] {
+        let what = format!("domed {domed}, r {r}");
+        let bar = extrude(
+            &profile,
+            [0.0, 1.0, 0.0],
+            8.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let on_axis = up * if domed { -40.0 } else { 40.0 };
+        let b = built(|k| {
+            let bar = kernel_copy(&bar).1;
+            let frame = Axis2Placement::new(on_axis - along * 60.0, up, along.cross(up));
+            let round = create_cylinder_on(k, &frame, 40.0, 120.0)?;
+            if domed {
+                boolean_intersection(k, bar, round)
+            } else {
+                boolean_difference(k, bar, round)
+            }
+        });
+        assert_eq!(b.counts().unwrap(), [7, 14, 9], "{what}");
+        let before = volume(&b);
+        let edges = [
+            edge_at(&b, [-3.0, 0.0, 0.0]),
+            nearest_edge(&b, [2.0, 0.0, -2.0]),
+            nearest_edge(&b, [4.0, 1.46, side - 8.0]),
+        ];
+        blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        // three rounds, the torus and the ball
+        assert_eq!(b.counts().unwrap(), [7 + 3 + 2, 26, 16], "{what}");
+        assert_eq!(b.to_record().unwrap().0.shells.len(), 1, "{what}");
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        assert!(volume(&b) < before, "{what}");
+
+        let balls = balls_past_tori(&b, 8.0 - r, r, &what);
+        let &[c] = balls.as_slice() else {
+            panic!("{what}: balls at {balls:?}")
+        };
+        assert!(c.x > 0.0 && (c.y - r).abs() < 1e-6, "{what}: {c:?}");
+        let from_round = Vec3::new(c.x, 0.0, c.z + 8.0).length();
+        assert!((from_round - (8.0 - r)).abs() < 1e-6, "{what}: {c:?}");
+        let to_axis = c - on_axis;
+        let from_cut = (to_axis - along * to_axis.dot(along)).length();
+        let want = if domed { 40.0 - r } else { 40.0 + r };
+        assert!((from_cut - want).abs() < 1e-6, "{what}: {c:?}");
     }
 }
 
