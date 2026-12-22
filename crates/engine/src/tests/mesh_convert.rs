@@ -613,6 +613,41 @@ fn convert_without_body_or_selection_is_refused() {
     assert!(s.model.state().body("Mesh").unwrap().body.is_mesh());
 }
 
+/// #34127: Convert Mesh on a body that is not a mesh names it and what it is, and changes
+/// nothing: a body it has already converted (which keeps the mesh body's name), a solid, a
+/// surface, and a full turn of a closed profile, which closes and is still a surface. Reduce Mesh
+/// names it the same way.
+#[test]
+fn convert_of_a_body_that_is_not_a_mesh_names_it_and_what_it_is() {
+    let mut s = imported_box();
+    run(&mut s, "mesh.convert", json!({"body": "Mesh", "tolerance": "0.01 mm"}));
+    run(&mut s, "solid.box", json!({"length": 5, "width": 5, "height": 5, "corner": [50, 0, 0], "body_name": "Block"}));
+    run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Sheet sketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [100, 0], "p1": [110, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.patch", json!({"sketch": "Sheet sketch", "body_name": "Sheet"}));
+    // A full turn of a closed profile: its shells close, and it is still a surface body.
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Ring sketch"}));
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0": [200, 0], "p1": [210, 10]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "surface.revolve", json!({"sketch": "Ring sketch", "axis": "Z", "body_name": "Ring"}));
+    assert!(s.model.state().body("Ring").is_some_and(|b| b.is_closed_sheet()), "the full turn is a closed surface body");
+    let before = s.doc.to_json();
+    for (command, body, says) in [
+        ("mesh.convert", "Mesh", "`Mesh` is already a solid body: there is nothing to convert"),
+        ("mesh.convert", "Block", "`Block` is already a solid body: there is nothing to convert"),
+        ("mesh.convert", "Sheet", "`Sheet` is already a surface body: there is nothing to convert"),
+        ("mesh.convert", "Ring", "`Ring` is already a surface body: there is nothing to convert"),
+        ("mesh.reduce", "Block", "`Block` is a solid body, not a mesh body"),
+        ("mesh.reduce", "Ring", "`Ring` is a surface body, not a mesh body"),
+    ] {
+        let params = if command == "mesh.reduce" { json!({"body": body, "percentage": 50}) } else { json!({"body": body}) };
+        let error = s.execute(command, &params).unwrap_err().to_string();
+        assert!(error.contains(says), "{command} {body}: {error}");
+        assert_eq!(s.doc.to_json(), before, "{command} {body}");
+    }
+}
+
 #[test]
 fn an_explicit_body_wins_over_the_selection() {
     let mut s = imported_box();
@@ -1646,6 +1681,51 @@ fn open_names_the_design_a_lock_file_belongs_to() {
     std::fs::remove_dir_all(&dir).unwrap();
 }
 
+/// #34300: opening the material library an OBJ export writes beside the mesh says what it is and
+/// that the `.obj` is the file to open, naming the one beside it, not to export STEP elsewhere.
+#[test]
+fn open_points_a_material_library_at_its_obj() {
+    let dir = std::env::temp_dir().join(format!("solidcraft-open-mtl-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let mtl = dir.join("plane.MTL");
+    std::fs::write(&mtl, b"# material library\nnewmtl Body1\nKd 0.8 0.2 0.2\n").unwrap();
+    let open = || {
+        let error = Session::default().execute("doc.open", &json!({"path": mtl.to_string_lossy()})).unwrap_err().to_string();
+        assert!(error.contains("material library") && error.contains("OBJ model"), "{error}");
+        assert!(!error.contains("export STEP") && !error.contains("importer plugin"), "{error}");
+        error
+    };
+    let error = open();
+    assert!(error.contains("Open the .obj file it goes with instead"), "{error}");
+    // A folder named like the model is not it.
+    let folder = dir.join("plane.obj");
+    std::fs::create_dir_all(&folder).unwrap();
+    let error = open();
+    assert!(error.contains("Open the .obj file it goes with instead"), "{error}");
+    // Past such a folder, the model under the other case is found (where the file system tells
+    // the two names apart).
+    let upper = dir.join("plane.OBJ");
+    if !upper.exists() {
+        std::fs::write(&upper, b"mtllib plane.MTL\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+        let error = open();
+        assert!(error.contains("Open plane.OBJ beside it instead"), "{error}");
+        std::fs::remove_file(&upper).unwrap();
+    }
+    std::fs::remove_dir_all(&folder).unwrap();
+    let obj = dir.join("plane.obj");
+    std::fs::write(&obj, b"mtllib plane.MTL\nv 0 0 0\nv 1 0 0\nv 0 1 0\nf 1 2 3\n").unwrap();
+    let error = open();
+    assert!(error.contains("Open plane.obj beside it instead"), "{error}");
+    // Outside the folders the caller may use, the scope's refusal stands and nothing is said of
+    // what lies beside it.
+    let refused = solidcraft_io::vfs::scoped(Some(Default::default()), || {
+        Session::default().execute("doc.open", &json!({"path": mtl.to_string_lossy()})).unwrap_err().to_string()
+    });
+    assert!(refused.contains("outside the folders this agent may use") && refused.contains("--allow-path"), "{refused}");
+    assert!(!refused.contains("plane.obj") && !refused.contains("material library"), "{refused}");
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
 /// #18465: a file of another CAD program (a zip as a `.f3d`, text as a `.x_t`) is not a design;
 /// Open says it does not open that kind of file, not what the design reader made of it. A design
 /// under its own extension keeps the reader's words, and a design under an odd name still opens.
@@ -1665,6 +1745,24 @@ fn open_names_an_unsupported_file_instead_of_the_design_readers_complaint() {
         assert!(error.contains(&format!("can't open .{ext} files")), "{error}");
         assert!(error.contains("export STEP") && error.contains("importer plugin") && error.contains("Preferences › Plugins"), "{error}");
     }
+    // #33751: of a file that is no design at all, the message ends at the advice, without what the
+    // design reader's first check (of embedded HDR images) made of it.
+    let html = &b"<!DOCTYPE html><html><body>x</body></html>"[..];
+    for (name, bytes) in [
+        ("page.html", html),
+        ("bom.html", b"\xef\xbb\xbf<html></html>"),
+        ("note.rtf", b"{\\rtf1 x}"),
+        ("empty.dat", b""),
+        ("binary.dat", b"\xff\xfe\x00\x01"),
+    ] {
+        let error = s.execute("doc.open", &json!({"path": write(name, bytes)})).unwrap_err().to_string();
+        assert!(error.contains("can't open .") && error.ends_with("(Preferences › Plugins)"), "{name}: {error}");
+    }
+    // A damaged design under another name still says what is wrong with it, and a DWG what to do.
+    let cut = s.execute("doc.open", &json!({"path": write("cut.bak", b"{\"format\": \"solidcraft/1\", ")})).unwrap_err().to_string();
+    assert!(cut.contains("can't open .bak files") && cut.contains("EOF while parsing"), "{cut}");
+    let dwg = s.execute("doc.open", &json!({"path": write("plan.bak2", b"AC1032\0\0\0\0")})).unwrap_err().to_string();
+    assert!(dwg.contains("this is a DWG file"), "{dwg}");
     let broken = s.execute("doc.open", &json!({"path": write("broken.sc", b"PK\x03\x04not a design")})).unwrap_err().to_string();
     assert!(!broken.contains("can't open"), "{broken}");
     for missing_native in ["missing.scprt", "missing.scasm", "missing.scdwg"] {
@@ -1877,4 +1975,23 @@ fn a_hole_on_a_mesh_body_is_refused_naming_convert_mesh() {
     let mut s = imported_box();
     let error = s.execute("solid.hole", &json!({"diameter": "4 mm", "depth": "5 mm", "position": [5, 10, 30]})).unwrap_err().to_string();
     assert!(error.contains("`Mesh` is a mesh body") && error.contains("Convert Mesh"), "{error}");
+}
+
+/// #33734: Transform Face on a mesh body names it and Convert Mesh, with the body given or not,
+/// rather than blame the picked point. A pick that misses a solid's faces still says so.
+#[test]
+fn transform_face_on_a_mesh_body_is_refused_naming_convert_mesh() {
+    let mut s = imported_box();
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [50, 0, 0], "operation": "new", "body_name": "Block"}));
+    let before = s.doc.to_json();
+    let mut refusal = |params: Value| s.execute("solid.transform_face", &params).unwrap_err().to_string();
+    for params in [json!({"body": "Mesh", "face": [5, 10, 30], "translate": [0, 0, 5]}), json!({"face": [5, 10, 30], "translate": [0, 0, 5]})] {
+        let error = refusal(params);
+        assert!(error.contains("`Mesh` is a mesh body, which has no faces; use Convert Mesh to make it a solid first"), "{error}");
+    }
+    let error = refusal(json!({"body": "Block", "face": [5, 10, 30], "translate": [0, 0, 5]}));
+    assert!(error.contains("the picked point is not on a face of `Block`"), "{error}");
+    let error = refusal(json!({"face": [200, 0, 0], "translate": [0, 0, 5]}));
+    assert!(error.contains("the picked point is not on a body face"), "{error}");
+    assert_eq!(s.doc.to_json(), before);
 }

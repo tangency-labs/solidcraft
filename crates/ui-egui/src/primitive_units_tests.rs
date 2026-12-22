@@ -1475,6 +1475,25 @@ fn a_point_selected_in_the_open_sketch_still_places_the_sphere_when_the_sketch_e
 }
 
 #[test]
+fn a_point_kept_from_a_finished_sketch_is_not_taken_for_the_open_sketchs() {
+    // Finish Sketch leaves the picked point named with its sketch. Started from the next sketch,
+    // which has a point of the same id, the sphere goes to the picked point.
+    use solidcraft_engine::Sel;
+    let mut h = design("mm");
+    let marks = h.app.run("sketch.create", json!({"plane": "XY", "offset": 20, "name": "Marks"})).unwrap()["sketch"].as_u64().unwrap();
+    h.app.run("sketch.point", json!({"point": [12, 7], "id": "m"})).unwrap();
+    h.app.session.selection = vec![Sel::SketchPoint { id: "m".into() }];
+    h.app.run("sketch.finish", json!({})).unwrap();
+    assert_eq!(h.app.session.selection, [Sel::SketchPoint { id: format!("{marks}:m") }]);
+    h.app.run("sketch.create", json!({"plane": "XY", "name": "Other"})).unwrap();
+    h.app.run("sketch.point", json!({"point": [40, 40], "id": "m"})).unwrap();
+    h.app.session.selection = vec![Sel::SketchPoint { id: format!("{marks}:m") }];
+    h.app.start("solid.sphere");
+    h.frames(3);
+    assert_eq!(sent(&h)["center"], json!([12.0, 7.0, 20.0]));
+}
+
+#[test]
 fn a_point_selected_in_a_reopened_sketch_places_box_sphere_torus_and_wedge() {
     // Reopening an earlier sketch sets a restore marker, so finishing it clears the selection;
     // the selected sketch point is kept to place the started primitive.
@@ -1713,4 +1732,27 @@ fn coil_start_angle_steps_by_ten_degrees() {
     assert_eq!(extra(&h), json!("10 deg"));
     h.step(&json!({"click":{"handle":"dialog:Start angle down"}})).unwrap();
     assert_eq!(extra(&h), json!("0 deg"));
+}
+
+/// Owner, 2026-12-17: a mode switch never relabels a value. A centre-line height is not an
+/// overall one (they differ by the section's size), so each measure keeps the height typed for
+/// it: Overall starts at the dialog's own 20 mm, and switching back finds the 30 mm typed.
+#[test]
+fn a_coil_height_measure_switch_keeps_each_measures_own_height() {
+    let mut h = design("mm");
+    h.app.dialog = Some(crate::dialogs::Dialog::for_command(&h.app, "solid.coil").unwrap());
+    h.frames(3);
+    choose(&mut h, "ui.coil_size_by", "ui.coil_by_height_pitch");
+    let height = |h: &Harness| h.app.dialog.as_ref().and_then(|d| d.extra.get("coil_height")).cloned();
+    h.app.dialog.as_mut().unwrap().extra.insert("coil_height".into(), json!("30 mm"));
+    h.frames(2);
+    choose(&mut h, "ui.coil_height_measure", "ui.coil_overall");
+    assert_eq!(height(&h), Some(json!("20 mm")), "Overall starts at its own height, not the centre line's 30");
+    h.app.dialog.as_mut().unwrap().extra.insert("coil_height".into(), json!("26 mm"));
+    h.frames(2);
+    choose(&mut h, "ui.coil_height_measure", "ui.coil_center_line");
+    assert_eq!(height(&h), Some(json!("30 mm")), "back on the centre line");
+    choose(&mut h, "ui.coil_height_measure", "ui.coil_overall");
+    assert_eq!(height(&h), Some(json!("26 mm")), "and Overall's own again");
+    assert_eq!(sent(&h)["height_measure"], "overall");
 }
