@@ -45,11 +45,14 @@ use crate::curve::curve::Curve;
 use crate::error::blend::NoRoomReason;
 use crate::error::blend::{BlendFailure, CrossingInput, FilletSetUp, SolverFailure as Solver};
 use crate::error::{Failure, SM_ERR_NULL_POINTER};
+use crate::geom::extent2d::Extent2d;
 use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::intersect::point_class::PointClassification;
 use crate::intersect::surface_intersector::p1::TsectPnt;
-use crate::math::{Point3, Vec3, EFF_ZERO_SQRT};
+use crate::math::{Point2, Point3, Vec3, EFF_ZERO_SQRT};
 use crate::nurbs::knots::Side;
+use crate::surface::surface::p4::NoObject;
+use crate::surface::surface::p5::DropPointOptions;
 use crate::surface::surface::Surface;
 use crate::topology::{FaceId, Vertex, VertexId};
 
@@ -543,6 +546,43 @@ fn rides_run(
 const RIDE_END_USE: &str = "an end of the rail of a piece that rides an edge has no vertex use \
                             in its geometry: the split that made the piece gave each rail end one";
 
+/// The parameters of `section` on side `index`'s surface.
+///
+/// # Errors
+/// `SM_ERR_NULL_POINTER` for a section with none there.
+fn crossing_uv(section: &TsectPnt, index: usize) -> Result<Point2> {
+    let uv = section
+        .uv_curve_pv
+        .get(index)
+        .and_then(|pv| pv.first())
+        .ok_or_else(|| SolidError::blend_null_defect(OP, RIDE_END_USE))?;
+    Ok(Point2::new(uv.x, uv.y))
+}
+
+/// The parameters over `domain` of the ball's `centre` on `support`, an edge's pipe moved in onto
+/// the edge ([`edge_ride`]): its foot on the pipe, which the centre lies on. The two share their
+/// parameters. `None` where `support` is no moved pipe or the centre has no foot on it.
+///
+/// # Errors
+/// Those of the drop.
+fn pipe_foot(
+    k: &Kernel,
+    support: &Surface,
+    domain: &Extent2d,
+    centre: Point3,
+) -> Result<Option<Point2>> {
+    let crate::surface::surface::SurfaceKind::OffsetSurface(moved) = support.kind() else {
+        return Ok(None);
+    };
+    let foot = moved.base_surface().drop_point::<NoObject>(
+        k,
+        centre,
+        domain,
+        &DropPointOptions::default(),
+    )?;
+    Ok(foot.success.then_some(foot.result_uv))
+}
+
 impl Recovery<'_> {
     /// Not upstream (#15767): gives rail end `to` of geometry `geom` the intersection point of
     /// `from`, the other rail's end at the same corner just solved after a roll-over: the
@@ -931,8 +971,8 @@ impl Recovery<'_> {
     /// from `guess` (`sm_CalcRailXEdge`, the solver's offsets and the rail's face put back while
     /// it runs), whose parameters are not the pipe's. The section is then solved again in the
     /// plane through the ball's centre square to the spine there, the two offsets' normals'
-    /// cross product along the trace (`sm_FindFilletTsectPnt`), and both rails' ends at the
-    /// vertex take it.
+    /// cross product along the trace (`sm_FindFilletTsectPnt`, started from the ball's two
+    /// contacts), and both rails' ends at the vertex take it.
     ///
     /// # Errors
     /// `SM_ERR_NULL_POINTER` for a missing rail, vertex use or offset surface; those of the
@@ -994,13 +1034,7 @@ impl Recovery<'_> {
                 .surface
                 .clone()
                 .into();
-            let uv = old
-                .uv_curve_pv
-                .get(index)
-                .and_then(|pv| pv.first())
-                .copied()
-                .ok_or_else(|| SolidError::blend_null_defect(OP, RIDE_END_USE))?;
-            let uv = crate::math::Point2::new(uv.x, uv.y);
+            let uv = crossing_uv(&old, index)?;
             *centre = offset.evaluate_point(self.k, uv)?;
             *normal = offset.evaluate_normal(self.k, uv, Side::Left, Side::Left)?;
         }
@@ -1012,24 +1046,42 @@ impl Recovery<'_> {
         if spine.dot(along) < 0.0 {
             spine = -spine;
         }
-        let base = |which: usize| -> Result<Surface> {
-            Ok(offset_required(self.solver.solver().surface(which)?)?
-                .surface
-                .base_surface()
-                .clone())
+        // where the ball touches each side: on the face, as the crossing was solved; on the
+        // edge, the centre's foot on the pipe about it. The support itself is that pipe moved in
+        // onto the edge, where every angle of the fan is the same point: a search for the
+        // centre's foot on it finds them all equally near and goes on cutting the fan
+        let mut feet = [Point2::UNDEF; 2];
+        let mut domains = [None; 2];
+        for (index, (foot, domain)) in feet.iter_mut().zip(domains.iter_mut()).enumerate() {
+            let slot = offset_required(self.solver.solver().surface(index)?)?;
+            let base = slot.surface.base_surface();
+            let within = base.natural_uv_domain_with_nurb(self.k)?;
+            *foot = if index == which {
+                pipe_foot(self.k, base, &within, centre)?.ok_or_else(ride_refused)?
+            } else {
+                crossing_uv(&old, index)?
+            };
+            *domain = Some(within);
+        }
+        let ([uv0, uv1], [Some(domain0), Some(domain1)]) = (feet, domains) else {
+            return Err(ride_refused());
         };
-        let (base0, base1) = (base(0)?, base(1)?);
         let mut section = TsectPnt::new();
-        crate::blend::fillet_solver::p3::find_fillet_tsect_pnt(
-            &mut *self.solver,
+        let found = self.solver.point_on_plane_solve(
             self.k,
             Some(&mut *self.target),
-            &base0,
-            &base1,
             centre,
             spine,
+            &domain0,
+            &domain1,
+            uv0,
+            uv1,
             &mut section,
         )?;
+        if !found {
+            return Err(ride_refused());
+        }
+        *section.crv_deriv_mut() = spine;
         section.curve_parameter = old.curve_parameter;
         self.fillets
             .fillet_vertexuse_mut(vu)?
@@ -1183,7 +1235,17 @@ impl Recovery<'_> {
             }
             return Ok(());
         }
-        self.segments(id, adjusted, ops)
+        // Not upstream (#16948): a ride refused partway leaves the solver on its own faces again,
+        // as each segment does behind it: what reads the solver after the refusal (the search for
+        // the radius that fits) works on them, not on the edge's pipe
+        let saved = self.solver.solver().offsets_data()?;
+        let saved_rolled_edges = self.solver.solver().rolled_edges;
+        let walked = self.segments(id, adjusted, ops);
+        if walked.is_err() && self.solver.solver().rolled_edges != saved_rolled_edges {
+            self.solver.solver_mut().set_offsets_data(&saved)?;
+            self.solver.solver_mut().rolled_edges = saved_rolled_edges;
+        }
+        walked
     }
 
     fn segments(

@@ -5647,6 +5647,130 @@ fn a_round_rolls_partway_on_an_arch_that_dips_just_under_its_rail() {
     }
 }
 
+/// The inner and the outer radius of [`dipping_ring_wall`].
+const RING: [f64; 2] = [32.36, 34.36];
+
+/// The part x > 10 of a ring wall of the radii [`RING`] on a disc floor of radius 59.36, 2 high,
+/// its top cut along x by a cubic that dips from 11.34 at y = +-35.05 to 9.2 at y = 0.
+fn dipping_ring_wall() -> Body {
+    use solidcore_ops::sweep::{extrude, Curve as Path, DraftCorner};
+    let cylinder = |r: f64, z: f64, h: f64| make_cylinder([0.0, 0.0, z], r, h).unwrap();
+    let joined = |a, b, op| boolean(a, b, op).unwrap().unwrap();
+    let mut body = joined(
+        cylinder(59.36, 0.0, 2.0),
+        cylinder(RING[1], 0.0, 20.0),
+        BooleanOp::Union,
+    );
+    body = joined(body, cylinder(RING[0], 2.0, 30.0), BooleanOp::Subtract);
+    let beside = make_box([-200.0, -100.0, -5.0], [210.0, 200.0, 60.0]).unwrap();
+    body = joined(body, beside, BooleanOp::Subtract);
+    // y is linear in the curve's parameter: the points lie at the knots' averages
+    let points = [
+        (0.0, 11.34),
+        (1.0 / 3.0, 11.24),
+        (1.0, 11.03),
+        (2.0, 10.27),
+        (3.0, 9.51),
+        (4.0, 9.1),
+        (5.0, 9.51),
+        (6.0, 10.27),
+        (7.0, 11.03),
+        (8.0 - 1.0 / 3.0, 11.24),
+        (8.0, 11.34),
+    ]
+    .iter()
+    .map(|&(u, z)| [0.0, 35.05 * (u / 4.0 - 1.0), z, 1.0])
+    .collect();
+    let mut above = vec![Path::Nurbs {
+        degree: 3,
+        points,
+        knots: vec![
+            0.0, 0.0, 0.0, 0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 8.0, 8.0, 8.0,
+        ],
+    }];
+    let corners = [
+        [0.0, 35.05, 11.34],
+        [0.0, 35.05, 30.0],
+        [0.0, -35.05, 30.0],
+        [0.0, -35.05, 11.34],
+    ];
+    above.extend(corners.windows(2).map(|ends| Path::Line {
+        start: ends[0],
+        end: ends[1],
+    }));
+    let above = extrude(
+        &above,
+        [1.0, 0.0, 0.0],
+        80.0,
+        0.0,
+        DraftCorner::Tangent,
+        true,
+    )
+    .unwrap();
+    joined(body, above, BooleanOp::Subtract)
+}
+
+/// The edge of [`dipping_ring_wall`] between the wall of radius `rho` and the floor.
+fn ring_foot(b: &Body, rho: f64) -> usize {
+    edge_at(b, [rho * 0.8, rho * 0.6, 2.0])
+}
+
+/// A round inside a curved wall whose top dips below the round's rail in its middle rolls on
+/// the top edge there. The fill is the integral of the balls' lower envelope over the floor,
+/// worked out outside the kernel in polar coordinates (Gauss-Legendre, 8 nodes in each piece of
+/// 4.5 degrees and 48 across it; 6 and 24 nodes give 1056.9597): the ball over the edge at
+/// height z touches it at sqrt(r^2 - (2 + r - z)^2) across the edge.
+#[test]
+fn a_round_inside_a_dipping_ring_wall_rolls_partway_on_its_edge() {
+    const FILL: f64 = 1_056.957_99;
+    fixes();
+    let b = dipping_ring_wall();
+    assert_eq!(b.counts().unwrap(), [11, 27, 18]);
+    let before = b.volume(1e-10).unwrap();
+    ride_after_refusal(&b, &[ring_foot(&b, RING[0])], 8.09);
+    let report = b.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{report}");
+    assert_eq!(b.solid_count().unwrap(), 1);
+    assert_eq!(b.counts().unwrap(), [14, 34, 22]);
+    let added = b.volume(1e-10).unwrap() - before;
+    assert!((added - FILL).abs() < 0.01, "{added}, not {FILL}");
+}
+
+/// Outside the same wall the ride does not hold, and the round is refused as without it, without
+/// a long search: the refused ride left the solver on the edge's pipe moved in onto the edge,
+/// where every angle of the fan is the same point, and the search for the radius that fits
+/// dropped points on it for minutes. Each step of such a drop builds curves of the pipe anew
+/// ([`singular_inversions`](solidcore_ops::fuel::singular_inversions)).
+#[test]
+fn a_ride_that_does_not_hold_outside_a_ring_wall_is_refused_without_a_long_search() {
+    fixes();
+    let b = dipping_ring_wall();
+    let foot = [ring_foot(&b, RING[1])];
+    let counts = b.counts().unwrap();
+    let round = |edge_overflow: EdgeOverflow| {
+        let options = BlendOptions {
+            edge_overflow,
+            ..BlendOptions::default()
+        };
+        let before = solidcore_ops::fuel::singular_inversions();
+        let refused = blend_with(&b, Blend::Round, &foot, &[7.39], &[], Corners::Filled, options)
+            .expect_err("the ride does not hold");
+        assert_eq!(b.counts().unwrap(), counts);
+        let work = solidcore_ops::fuel::singular_inversions() - before;
+        eprintln!("WORK {edge_overflow:?} {work}");
+        (format!("{refused:?}"), work)
+    };
+    let left = edge_rides_left();
+    let (refused, alone) = round(EdgeOverflow::default());
+    assert!(edge_rides_left() > left, "the ride left out is noted");
+    let (ridden, work) = round(EdgeOverflow::RideEdges);
+    assert_eq!(ridden, refused);
+    assert!(
+        work <= alone + 100,
+        "{work} inversions for a refused ride, {alone} for the refusal alone"
+    );
+}
+
 /// Rounds `edges` of `b` by `r` rolling on the sharp edge the rail leaves its face across
 /// ([`EdgeOverflow::RideEdges`]), after checking that this is asked for: without it the round is
 /// refused, the body stays as it is, and [`edge_rides_left`] says that a ride was left out.
