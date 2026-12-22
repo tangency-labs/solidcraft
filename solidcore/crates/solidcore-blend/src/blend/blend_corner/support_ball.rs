@@ -969,7 +969,7 @@ fn sections_through(
 ///
 /// # Errors
 ///
-/// `SM_ERR` where the corner is not as its topology made it, a base vertex lies farther
+/// `SM_ERR` where the corner is not as its topology made it, `Vs` or `Vb` lies farther
 /// than ten times the tolerance from its contact, or a section's offset point cannot be
 /// solved onto its centre; those of the evaluations and the point solves.
 pub fn place_support_ball_vertices(
@@ -995,12 +995,10 @@ pub fn place_support_ball_vertices(
             return Err(bad_input(OP_PLACE, CornerInput::VertexNotProcessed, None));
         }
     }
-    // the base's crossings are the contacts
-    for (fv, want) in [
-        (pc, geo.on_between),
-        (vs, geo.seam_on_wall),
-        (vb, geo.seam_on_floor),
-    ] {
+    // the base's crossings are the contacts, but for Pc: the rails on H cross at the contact and
+    // at its mirror image across the seam, as far from the vertex, and the base's guess can lead
+    // to either. The sections at C are solved from there, and hold only on both rounds' offsets
+    for (fv, want) in [(vs, geo.seam_on_wall), (vb, geo.seam_on_floor)] {
         if pseudo.vertex_point(fv)?.distance(want) > 10.0 * tol {
             return Err(unbuildable(OP_PLACE, CornerStep::BallContactOffVertex));
         }

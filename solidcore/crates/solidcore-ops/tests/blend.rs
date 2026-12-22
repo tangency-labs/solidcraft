@@ -2370,12 +2370,15 @@ fn rounds_past_a_foot_round_that_runs_out_on_a_rib_end_on_one_ball() {
         (RibBack::Curved, 1.4, 32.382_88),
         // as thick as the foot round, which the ball rolls on from outside
         (RibBack::Curved, 2.0, 65.514_27),
+        // here and on the ramp at 2.5 the rails' crossing is first found at its mirror image
+        (RibBack::Curved, 4.5, 319.765_05),
         (RibBack::Domed, 0.5, 3.478_70),
         (RibBack::Domed, 1.0, 13.783_32),
         (RibBack::Domed, 1.4, 26.771_00),
         (RibBack::Domed, 2.0, 53.797_16),
         (RibBack::Ramp, 1.0, 13.779_86),
         (RibBack::Ramp, 2.0, 53.388_75),
+        (RibBack::Ramp, 2.5, 82.033_27),
     ] {
         let what = format!("{back:?}, r {r}");
         let (b, edges) = rib_with_foot_rounds(back);
