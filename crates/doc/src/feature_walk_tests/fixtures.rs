@@ -362,6 +362,11 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
         ("patch", json!({"type": "patch"})),
         ("stitch", json!({"type": "stitch", "bodies": ["B"], "tolerance": "stitch.tolerance"})),
         ("thicken", json!({"type": "thicken", "bodies": ["B"], "thickness": "thicken.thickness", "operation": "new_body"})),
+        (
+            "thicken_taper",
+            json!({"type": "thicken", "bodies": ["B"], "thickness": "thicken_taper.thickness", "operation": "new_body",
+                "taper": {"from": [1, 1.5, 1.25], "to": [2, 2.5, 2.25], "to_thickness": "thicken_taper.to_thickness"}}),
+        ),
         ("surface_extrude", json!({"type": "surface_extrude", "sketch": 1, "extent": extent("surface_extrude")})),
         (
             "surface_revolve",

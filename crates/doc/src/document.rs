@@ -85,6 +85,21 @@ pub struct PlaneTrim {
     pub keep_piece: Option<PlaneTrimPiece>,
 }
 
+/// A Thicken whose thickness changes across the sheet (#34045): the feature's `thickness` at
+/// `from`, changing at a constant rate along the line to `to_thickness` at `to`, and on at that
+/// rate past them, measured along the sheet's normal. The points are in the feature's
+/// component's frame, where the slab is made.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
+pub struct ThickenTaper {
+    /// Where the thickness is the feature's `thickness`.
+    pub from: Position,
+    /// Where it is `to_thickness`.
+    pub to: Position,
+    /// The thickness at `to`; negative, as `thickness`, against the normal.
+    #[walk(length = "End thickness")]
+    pub to_thickness: Expr,
+}
+
 /// A piece of a body trim, independent of the order in which the preview lists the pieces.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, solidcraft_derive::Walk)]
 pub struct PlaneTrimPiece {
@@ -3937,6 +3952,10 @@ pub enum FeatureKind {
         body_features: Vec<FeatureId>,
         #[walk(length = "Thickness")]
         thickness: Expr,
+        /// A thickness that changes across the sheet, `thickness` at its `from` (#34045). None:
+        /// `thickness` everywhere, as features saved before it (`format/pending/thicken-taper.rs`).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        taper: Option<ThickenTaper>,
         #[serde(default)]
         symmetric: bool,
         /// Construction chosen at authoring, in source body order. A true slot

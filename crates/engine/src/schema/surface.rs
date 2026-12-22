@@ -167,8 +167,15 @@ pub struct ThickenParams {
     /// Upstream features whose live created surface bodies are thickened.
     #[serde(default)]
     pub body_features: Option<super::types::FeatureRefList<true>>,
-    /// How thick, along each surface's normal; negative: against it.
+    /// How thick, along each surface's normal; negative: against it. With `taper`: the thickness
+    /// at `taper.from`.
     pub thickness: LengthExpr,
+    /// A thickness that changes across the sheet: `thickness` at `from`, changing at a constant
+    /// rate along the line to `to_thickness` at `to`, and on at that rate past them. It must stay
+    /// on one side of zero over the whole sheet. Flat sheets only for now. Default: none,
+    /// `thickness` everywhere.
+    #[serde(default)]
+    pub taper: Option<ThickenTaperParam>,
     /// True: half the thickness each side of the surface. Default: false.
     #[serde(default)]
     pub symmetric: Option<bool>,
@@ -203,6 +210,19 @@ pub struct ThickenParams {
     pub touching: Option<TouchingParam>,
     #[serde(flatten, deserialize_with = "feature_common")]
     pub common: FeatureCommon,
+}
+
+/// Surface Thicken's `taper` (#34045): where the thickness is `thickness`, where it is
+/// `to_thickness`, and that end thickness.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct ThickenTaperParam {
+    /// Where the thickness is the command's `thickness`, in mm.
+    pub from: Point3,
+    /// Where it is `to_thickness`, in mm; not `from`.
+    pub to: Point3,
+    /// The thickness at `to`; negative, as `thickness`, against the normal, and of its sign.
+    pub to_thickness: LengthExpr,
 }
 
 /// Points on the faces to offset, 1 to 10 000, with the handler's message for anything else.

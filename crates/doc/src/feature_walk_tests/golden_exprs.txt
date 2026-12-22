@@ -659,6 +659,11 @@ thicken
   inputs:
     Thickness = thicken.thickness (Length)
   expressions: thicken.thickness
+thicken_taper
+  inputs:
+    Thickness = thicken_taper.thickness (Length)
+    End thickness = thicken_taper.to_thickness (Length)
+  expressions: thicken_taper.thickness, thicken_taper.to_thickness
 surface_extrude
   inputs:
     Distance = surface_extrude.distance (Length)

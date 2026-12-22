@@ -1397,6 +1397,7 @@ fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let thickness = required_expr(p, "thickness", cmd, "`thickness` is required")?;
     check_expr(s, &thickness, Kind::Length, cmd, "thickness")?;
+    let taper = thicken_taper(s, p, cmd)?;
     let target_features = super::features::feature_body_refs(s, p, "target_features", cmd)?;
     let symmetric = bool_(p, "symmetric").unwrap_or(false);
     let state = s.model.state();
@@ -1409,7 +1410,8 @@ fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
         })
         .collect();
     let planar: Vec<_> = forms.iter().map(|form| form.is_some_and(|(body, _)| solidcraft_doc::forms::can_build_planar_wall(body))).collect();
-    let form_half_walls = if symmetric {
+    // A varying thickness thickens the sheet as the kernel has it: no Form construction is chosen.
+    let form_half_walls = if symmetric && taper.is_none() {
         let refined: Vec<_> =
             forms.iter().zip(&planar).map(|(form, planar)| form.and_then(|(body, refined)| (refined && !planar).then_some(body))).collect();
         if refined.iter().any(Option::is_some) {
@@ -1426,18 +1428,35 @@ fn thicken_body(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         None
     };
+    let form_planar_walls = (taper.is_none() && planar.iter().any(|&wall| wall)).then_some(planar);
     let kind = FeatureKind::Thicken {
         bodies: bodies.into_iter().map(BodyName).collect(),
         body_features,
         thickness,
+        taper,
         symmetric,
         form_half_walls,
-        form_planar_walls: planar.iter().any(|&wall| wall).then_some(planar),
+        form_planar_walls,
         operation,
         targets: targets.into_iter().map(BodyName).collect(),
         target_features,
     };
     add_feature(s, p, kind)
+}
+
+/// Surface Thicken's `taper` (#34045), or none when it is absent or null: two points, not one, and
+/// the thickness at the second, a length. Whether the thickness stays on one side of zero over
+/// the sheet is the kernel's to check.
+fn thicken_taper(s: &Session, p: &Value, cmd: &str) -> Result<Option<solidcraft_doc::ThickenTaper>> {
+    let Some(taper) = p.get("taper").filter(|t| !t.is_null()) else { return Ok(None) };
+    let point = |key: &str| taper.get(key).and_then(vec3).ok_or_else(|| bad(cmd, format!("`taper.{key}` must be a point [x, y, z]")));
+    let (from, to) = (point("from")?, point("to")?);
+    if from == to {
+        return Err(bad(cmd, "`taper.from` and `taper.to` must be two different points"));
+    }
+    let to_thickness = required_expr(taper, "to_thickness", cmd, "`taper.to_thickness` is required")?;
+    check_expr(s, &to_thickness, Kind::Length, cmd, "taper.to_thickness")?;
+    Ok(Some(solidcraft_doc::ThickenTaper { from: Position(from), to: Position(to), to_thickness }))
 }
 
 fn extend(s: &mut Session, p: &Value) -> Result<Value> {
@@ -9989,6 +10008,87 @@ mod tests {
                 assert!(max > 74.9 && max < 77.1, "{max}");
             }
         }
+    }
+
+    /// The issue's sheet (#34045): 20 × 20 on XY (normal +Z), as `surface.patch` makes it.
+    fn square_sheet_20(s: &mut Session) {
+        run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [20, 20]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.patch", json!({"sketch": "S", "body_name": "Sheet"}));
+    }
+
+    /// The issue's taper: 1 thick at x = 0 rising to 3 at x = 20.
+    fn rising_1_to_3() -> Value {
+        json!({"bodies": ["Sheet"], "thickness": 1, "taper": {"from": [0, 0, 0], "to": [20, 0, 0], "to_thickness": 3}, "name": "Thicken", "body_name": "Wedge"})
+    }
+
+    /// The issue's example (#34045): the 20 × 20 sheet 1 thick at x = 0 rising to 3 at x = 20,
+    /// t = 1 + x/10, holds ∫₀²⁰∫₀²⁰ (1 + x/10) dx dy = 400 + 20·200/10 = 800 (as a constant 2
+    /// does), from z = 0 up to 3 over x = 20. The feature saves its taper and builds the same
+    /// after a save and open.
+    #[test]
+    fn thicken_a_sheet_whose_thickness_rises_across_it() {
+        let mut s = Session::default();
+        square_sheet_20(&mut s);
+        run(&mut s, "surface.thicken", rising_1_to_3());
+        assert!((volume(&s, "Wedge") - 800.0).abs() < 1e-6, "{}", volume(&s, "Wedge"));
+        let b = bbox(&s, "Wedge");
+        assert!(b.min.z.abs() < 1e-9 && (b.max.z - 3.0).abs() < 1e-9, "{b:?}");
+        let FeatureKind::Thicken { taper: Some(taper), .. } = &s.doc.find_feature("Thicken").unwrap().kind else { panic!("saved with its taper") };
+        assert_eq!((*taper.from, *taper.to, taper.to_thickness.as_str()), (cad_values::Vec3::ZERO, cad_values::Vec3::new(20.0, 0.0, 0.0), "3"));
+        let reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((volume(&reopened, "Wedge") - 800.0).abs() < 1e-6, "{}", volume(&reopened, "Wedge"));
+    }
+
+    /// The Thicken window has no taper: a redefine that names none keeps it (800), and one with
+    /// `"taper": null` takes it away, leaving 1 everywhere (20·20·1 = 400). Its end thickness is
+    /// a parameter: 5 at x = 20 makes t = 1 + x/5, ∫ = 400 + 20·200/5 = 1200.
+    #[test]
+    fn a_thickens_taper_survives_a_redefine_that_names_none() {
+        let mut s = Session::default();
+        square_sheet_20(&mut s);
+        run(&mut s, "surface.thicken", rising_1_to_3());
+        let params = json!({"bodies": ["Sheet"], "thickness": 1, "body_name": "Wedge"});
+        run(&mut s, "timeline.redefine", json!({"feature": "Thicken", "command": "surface.thicken", "params": params}));
+        assert!((volume(&s, "Wedge") - 800.0).abs() < 1e-6, "kept: {}", volume(&s, "Wedge"));
+        run(&mut s, "timeline.edit", json!({"feature": "Thicken", "set": {"taper": {"from": [0, 0, 0], "to": [20, 0, 0], "to_thickness": "5"}}}));
+        assert!((volume(&s, "Wedge") - 1200.0).abs() < 1e-6, "end thickness 5: {}", volume(&s, "Wedge"));
+        let mut params = params;
+        params["taper"] = Value::Null;
+        run(&mut s, "timeline.redefine", json!({"feature": "Thicken", "command": "surface.thicken", "params": params}));
+        assert!((volume(&s, "Wedge") - 400.0).abs() < 1e-6, "taken away: {}", volume(&s, "Wedge"));
+    }
+
+    /// A taper needs two different points; one whose thickness crosses zero on the sheet (−1 at
+    /// x = 0 to 3 at x = 20 is 0 at x = 5) is the kernel's refusal, naming its range.
+    #[test]
+    fn a_thicken_taper_through_zero_or_at_one_point_is_refused() {
+        let mut s = Session::default();
+        square_sheet_20(&mut s);
+        let mut p = rising_1_to_3();
+        p["taper"]["to"] = json!([0, 0, 0]);
+        let e = s.execute("surface.thicken", &p).unwrap_err().to_string();
+        assert!(e.contains("two different points"), "{e}");
+        let mut p = rising_1_to_3();
+        p["thickness"] = json!(-1);
+        let e = s.execute("surface.thicken", &p).map(|v| v.to_string()).unwrap_or_else(|e| e.to_string());
+        assert!(e.contains("from -1 to 3 mm") && e.contains("one side of zero"), "{e}");
+    }
+
+    /// `thicken-constant-0.69.0.sc`, saved by the 0.69.0 release CLI: the issue's 20 × 20 sheet
+    /// thickened 2 (Thicken, body Slab), before Thicken could vary. It opens with no taper and
+    /// rebuilds to 20·20·2 = 800, and saves no `taper` again.
+    #[test]
+    fn a_constant_thicken_saved_by_0_69_0_opens_unchanged() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/thicken-constant-0.69.0.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path}));
+        let f = s.doc.find_feature("Thicken").unwrap();
+        assert!(matches!(&f.kind, FeatureKind::Thicken { taper: None, .. }));
+        assert_eq!(s.model.results.iter().find(|r| r.id == f.id).and_then(|r| r.error.clone()), None);
+        assert!((volume(&s, "Slab") - 800.0).abs() < 1e-6, "{}", volume(&s, "Slab"));
+        assert!(!s.doc.to_json().contains("\"taper\""), "no taper saved");
     }
 
     /// `thicken-new-moved-part-0.63.0.sc`: a new body thickened from a sheet in a part moved 7 mm

@@ -74,6 +74,7 @@ pub use surface_trim::trim_keep;
 pub use surfaces::thicken;
 pub use surfaces::{loft_sheet_end_frames, loft_shown};
 pub use swept_volume::{swept_volume, swept_volume_along};
+pub use thicken_taper::thicken_tapered;
 #[cfg(test)]
 mod chamfer_sides_curved_tests;
 #[cfg(test)]
@@ -264,6 +265,7 @@ mod sweep_rails_tests;
 mod swept_volume;
 pub use foot_blend::foot_blend_body;
 mod text;
+mod thicken_taper;
 #[cfg(test)]
 mod thin_face_tests;
 #[cfg(test)]

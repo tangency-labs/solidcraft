@@ -247,6 +247,8 @@ patch
   profiles: 8 all
 stitch
 thicken
+thicken_taper
+  moves: taper.from[0], taper.from[1], taper.from[2], taper.to[0], taper.to[1], taper.to[2]
 surface_extrude
   moves: extent.from[0], extent.from[1], extent.from[2], extent.to[0], extent.to[1], extent.to[2]
   face points: [1, 1.5, 1.25], [2, 2.5, 2.25]
