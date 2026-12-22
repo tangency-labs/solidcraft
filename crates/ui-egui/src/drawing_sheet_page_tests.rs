@@ -11026,6 +11026,7 @@ fn a_refused_cutting_line_drag_sends_nothing_and_says_why() {
 #[test]
 fn a_refused_drags_reason_stays_in_the_free_area_at_any_window_size_and_scale() {
     let button = |pos, pressed| egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed, modifiers: egui::Modifiers::NONE };
+    let mut wrong = Vec::new();
     for language in ["de", "ar"] {
         for (width, height) in [(1280.0, 720.0), (900.0, 600.0)] {
             for scale in [1.0_f32, 1.5] {
@@ -11065,15 +11066,18 @@ fn a_refused_drags_reason_stays_in_the_free_area_at_any_window_size_and_scale() 
                 h.frame_with(vec![egui::Event::PointerMoved(to)]);
                 h.frames(2);
                 let plate = crate::scenario::rect_of("sheet:refused").unwrap_or_else(|| panic!("{case}: the reason shows, {from:?} to {to:?}"));
-                assert!(free.expand(0.5).contains_rect(plate), "{case}: {plate:?} leaves the free area {free:?}");
-                for corner in [plate.left_top(), plate.right_top(), plate.left_bottom(), plate.right_bottom()] {
-                    assert!(!crate::shell::covered(&h.app, corner), "{case}: {plate:?} is under a panel at {corner:?}");
+                // Flush against a panel is clear of it.
+                let inner = plate.shrink(0.5);
+                let corners = [inner.left_top(), inner.right_top(), inner.left_bottom(), inner.right_bottom()];
+                if !free.expand(0.5).contains_rect(plate) || corners.iter().any(|corner| crate::shell::covered(&h.app, *corner)) {
+                    wrong.push(format!("{case}: {plate:?} in {free:?}, panels {:?}", crate::shell::covered_rects(&h.app)));
                 }
                 h.frame_with(vec![button(to, false)]);
                 settle(&mut h);
             }
         }
     }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }
 /// An end dropped on the other end, or a hair beside it, is refused at 100% and at 150% display scale
 /// (#32741): the line stays as it was, and its end can still be taken hold of and moved.
