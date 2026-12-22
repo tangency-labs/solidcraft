@@ -331,23 +331,28 @@ pub fn stop_when_idle() -> bool {
     gate().stop_when_idle()
 }
 
-/// Counts one message in [`Gate::answering`] while it lives.
-struct Answering;
+/// One message counted as at work ([`requests_in_progress`]) while this lives: a transport takes
+/// it when it reads the message and lets it go once the reply is written and flushed, so the
+/// process never agrees to stop ([`stop_when_idle`]) with a message read but not answered, or
+/// answered but not delivered. [`Server::handle`] takes one of its own too, for transports that
+/// hold none.
+#[must_use = "the message counts only while its Work lives"]
+pub struct Work(());
 
-impl Answering {
-    fn start() -> Self {
+impl Work {
+    /// Count a message in. Once the process has agreed to stop, this never returns: the process
+    /// ends in a moment, and the message is not started rather than cut off.
+    pub fn begin() -> Self {
         if !gate().begin() {
-            // The process has agreed to stop and ends in a moment: this message waits for that
-            // rather than start work it would not finish.
             loop {
                 std::thread::park();
             }
         }
-        Answering
+        Work(())
     }
 }
 
-impl Drop for Answering {
+impl Drop for Work {
     fn drop(&mut self) {
         gate().end();
     }
@@ -496,6 +501,8 @@ impl<T: Tools> Server<T> {
         };
         let result = (|| -> std::io::Result<()> {
             while let Some(incoming) = read_message(&mut input, self.info.max_line)? {
+                // At work from the line read to its reply flushed, a batch's items all together.
+                let _work = Work::begin();
                 let reply = match incoming {
                     Incoming::Line(line) => self.handle_line(&line),
                     Incoming::Refused(reply) => Some(reply),
@@ -559,7 +566,7 @@ impl<T: Tools> Server<T> {
     }
 
     pub fn handle(&mut self, msg: Value) -> Option<Value> {
-        let _answering = Answering::start();
+        let _work = Work::begin();
         let reply = self.answer(msg);
         // Before the message stops counting: what it left behind is known by then.
         self.note_work();

@@ -88,6 +88,9 @@ fn looks(app: &SolveApp) -> bool {
         // A restart or an installer is next: the hand-off has closed them already.
         && app.updater.launch.is_none()
         && app.updater.at_quit.root.as_ref().is_some_and(Option::is_some)
+        // Without an update waiting only the Quick Look extensions are ended, and only macOS has
+        // them: elsewhere there is nothing to look for, and the quit stays instant.
+        && (cfg!(target_os = "macos") || update_waits(app))
 }
 
 /// Whether an update waits: a newer version is known (SolidCraft's own check, which also runs

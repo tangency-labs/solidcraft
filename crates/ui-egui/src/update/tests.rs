@@ -2439,6 +2439,8 @@ fn quitting_asks_about_programs_at_work_and_either_answer_quits() {
     for (button, ends) in [("Leave them running", false), ("End them and quit", true)] {
         let mut h = crate::scenario::Harness::new();
         at_quit::set_root(&mut h.app, Some(PathBuf::from("/Applications/SolidCraft.app")));
+        // An update waits: a release newer than this build.
+        h.app.updater.release = Some(Release { tag: "v999.0.0".into(), ..release() });
         h.app.docs.quit_chosen = true;
         h.app.quit_requested = true;
         assert!(!h.app.ready_to_quit(), "the window waits for the look");
@@ -2556,4 +2558,17 @@ fn end_them_and_quit_signals_only_what_the_question_named() {
     assert!(log.contains(&"stop 10".into()), "{log:?}");
     assert!(!log.iter().any(|l| l == "ask 10" || l == "end 10"), "never signalled: {log:?}");
     assert!(log.contains(&"ask 8".into()) && log.contains(&"ask 12".into()), "the named ones are ended: {log:?}");
+}
+
+/// With no update waiting, a quit looks for nothing except where there are Quick Look
+/// extensions to end (macOS): elsewhere the window closes at once.
+#[test]
+fn a_quit_with_no_update_waiting_looks_only_on_macos() {
+    let mut app = crate::SolveApp::new(solidcraft_engine::Session::default(), crate::Services::default());
+    at_quit::set_root(&mut app, Some(PathBuf::from("/opt/solidcraft")));
+    app.docs.quit_chosen = true;
+    app.quit_requested = true;
+    assert_eq!(at_quit::settled(&app), !cfg!(target_os = "macos"));
+    app.updater.release = Some(Release { tag: "v999.0.0".into(), ..release() });
+    assert!(!at_quit::settled(&app), "an update waits: it looks");
 }
