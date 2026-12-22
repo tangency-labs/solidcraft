@@ -114,6 +114,12 @@ pub fn boundary_patch(boundaries: &[Boundary], crown: f64, samples: usize) -> Re
     solidcraft_kernel_solidcore::boundary_patch(boundaries, crown, samples)
 }
 
+/// [`solidcraft_kernel_solidcore::crown_loop_sheet`], marking the Loft operation's family used.
+pub fn crown_loop_sheet(sheet: &Body, crown: f64) -> Result<Body> {
+    let _ = which(OpKind::Loft);
+    solidcraft_kernel_solidcore::crown_loop_sheet(sheet, crown)
+}
+
 /// [`solidcraft_kernel_solidcore::boundary_surface`], marking the Loft operation's family used.
 #[allow(clippy::too_many_arguments)]
 pub fn boundary_surface(u: &[BoundaryCurve], v: &[BoundaryCurve]) -> Result<Body> {
@@ -226,15 +232,31 @@ pub fn face_split_if_on_face(tool: &Body, target: &Body, face: usize, near: Vec3
 
 /// [`solidcraft_kernel_solidcore::untrim`], marking the Split operation's family used. Asked
 /// first of the kernel holding the body (the face named by its id), adopted over `[body]`; else
-/// solidcore's.
+/// solidcore's. A held kernel is asked for a kept or span outer boundary (its `outer`), never
+/// for a full one ([`solidcraft_kernel_api::op_values::UntrimOuter::Full`]), which solidcore's runs.
 #[allow(clippy::too_many_arguments)]
-pub fn untrim(body: &Body, face: usize, holes: UntrimHoles, outer: bool, in_place: bool) -> Result<Body> {
-    let ask = |k: &dyn solidcraft_kernel_api::HeldKernel, h: &dyn solidcraft_kernel_api::HeldBody| {
-        let id = *solidcraft_kernel_solidcore::adopt::face_ids(body, k.backend().0, &[face])?.first()?;
-        k.untrim(h, id, holes, outer, in_place)
+pub fn untrim(
+    body: &Body,
+    face: usize,
+    holes: UntrimHoles,
+    outer: impl Into<solidcraft_kernel_api::op_values::UntrimOuter>,
+    in_place: bool,
+) -> Result<Body> {
+    use solidcraft_kernel_api::op_values::UntrimOuter;
+    let outer = outer.into();
+    let held_outer = match outer {
+        UntrimOuter::Kept => Some(false),
+        UntrimOuter::Span => Some(true),
+        UntrimOuter::Full => None,
     };
-    if let Some(made) = crate::modelling::held_as(body, OpKind::Split, ask, |made| solidcraft_kernel_solidcore::adopt::made_from(made, body)) {
-        return made;
+    if let Some(held_outer) = held_outer {
+        let ask = |k: &dyn solidcraft_kernel_api::HeldKernel, h: &dyn solidcraft_kernel_api::HeldBody| {
+            let id = *solidcraft_kernel_solidcore::adopt::face_ids(body, k.backend().0, &[face])?.first()?;
+            k.untrim(h, id, holes, held_outer, in_place)
+        };
+        if let Some(made) = crate::modelling::held_as(body, OpKind::Split, ask, |made| solidcraft_kernel_solidcore::adopt::made_from(made, body)) {
+            return made;
+        }
     }
     let _ = which(OpKind::Split);
     crate::held_kernel::reran(OpKind::Split.name(), || solidcraft_kernel_solidcore::untrim(body, face, holes, outer, in_place))

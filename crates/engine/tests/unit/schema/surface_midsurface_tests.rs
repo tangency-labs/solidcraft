@@ -951,6 +951,150 @@ fn the_tolerance_is_checked_and_stored() {
     assert_eq!(stored, Some(Some("0.001 mm".to_string())));
 }
 
+/// #24285, the issue's own script: a floor 100 x 100 x 4 and two ribs 3 thick crossing, each
+/// leaning 15 degrees, their sections drawn through the points the script gives (to ten digits).
+/// Each rib's halfway plane runs through the middles of its section's bottom and top, at z = 2
+/// and z = 24, rising m across it per mm up: its sheet is 100 long and 22 sqrt(1 + m^2) up its
+/// slope, from the floor's halfway plane z = 2 to its top z = 24, whichever half of it the other
+/// rib's crossing leaves. With the floor's, 10000 + 4400 sqrt(1 + m^2) = 14555.2151938. The
+/// crossing is an X, each rib's foot a T, and no joint is left unmade.
+#[test]
+fn the_issue_24285_crossing_leaning_ribs_are_joined() {
+    let (bottom, top) = ISSUE_24285_SECTION;
+    let section = |swap: bool| {
+        let p = |u: f64, z: f64| if swap { json!([z, u]) } else { json!([u, z]) };
+        json!([p(bottom[0], 2.0), p(bottom[1], 2.0), p(top[1], 24.0), p(top[0], 24.0), p(bottom[0], 2.0)])
+    };
+    let mut s = design(&[
+        ("solid.box", json!({"length": 100, "width": 100, "height": 4, "corner": [-50, -50, 0], "body_name": "Part"})),
+        ("sketch.create", json!({"plane": {"origin": [-50, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "SRibX"})),
+        ("sketch.line", json!({"points": section(false)})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "SRibX", "distance": 100, "operation": "new", "body_name": "RibX"})),
+        ("sketch.create", json!({"plane": {"origin": [0, -50, 0], "x_dir": [0, 0, 1], "y_dir": [1, 0, 0]}, "name": "SRibY"})),
+        ("sketch.line", json!({"points": section(true)})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "SRibY", "distance": 100, "operation": "new", "body_name": "RibY"})),
+        ("solid.combine", json!({"target": "Part", "tools": ["RibX", "RibY"], "operation": "join"})),
+    ]);
+    let analysis = s.execute("surface.midsurface_analyze", &json!({"body": "Part", "max_thickness": "5 mm"})).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(joints_of(&analysis, "x").len(), 1, "{analysis}");
+    assert_eq!(joints_of(&analysis, "t").len(), 2, "{analysis}");
+    assert!(joints_of(&analysis, "not_joined").is_empty(), "{analysis}");
+    let want = issue_24285_area();
+    let (area, warning) = midsurface_area(&mut s, "Part", json!({}));
+    assert!((area - want).abs() < want * 1e-9, "{area} against {want}");
+    assert!(!warning.contains("a joint") && !warning.contains("was not moved"), "{warning}");
+}
+
+/// The section of each of #24285's ribs: its bottom corners at z = 2 and its top ones at z = 24,
+/// across the rib, as the issue's script gives them (to ten digits).
+const ISSUE_24285_SECTION: ([f64; 2], [f64; 2]) = ([-2.0888126555, 1.0170158857], [3.806069578, 6.9118981192]);
+
+/// The midsurface area of #24285's part, 10000 + 4400 sqrt(1 + m^2) = 14555.2151938 mm², derived
+/// at [`the_issue_24285_crossing_leaning_ribs_are_joined`]: m is the rise of a rib's halfway plane
+/// per mm up, from the middle of its section's bottom (z = 2) to the middle of its top (z = 24).
+fn issue_24285_area() -> f64 {
+    let (bottom, top) = ISSUE_24285_SECTION;
+    let m = (0.5 * (top[0] + top[1]) - 0.5 * (bottom[0] + bottom[1])) / 22.0;
+    10000.0 + 4400.0 * (1.0 + m * m).sqrt()
+}
+
+/// Opens the design saved at `fixture` (in `src/tests/fixtures/`) as a window does: the rebuild
+/// runs beside it and is taken by `settle_recheck`.
+fn open_saved(fixture: &str) -> Session {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(fixture);
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    opened.execute("doc.open", &json!({"path": path})).unwrap_or_else(|e| panic!("{e}"));
+    opened
+}
+
+/// The area of body `Mid`, from the kernel's measure, and the warning of the feature that made it,
+/// `Midsurface1` (empty when it has none).
+fn saved_mid(s: &Session) -> (f64, String) {
+    let state = s.model.state();
+    let mid = state.body("Mid").unwrap_or_else(|| panic!("no body Mid"));
+    let area = solidcraft_kernel::measure(&mid.body).unwrap_or_else(|e| panic!("{e}")).area;
+    let id = s.doc.find_feature("Midsurface1").map(|f| f.id).unwrap_or_else(|| panic!("no feature Midsurface1"));
+    (area, s.model.result(id).and_then(|r| r.warning.clone()).unwrap_or_default())
+}
+
+/// `midsurface-leaning-ribs-0.67.0.sc` was saved by the SolidCraft 0.67.0 release CLI from the
+/// issue's own script (#24285: the floor, the two crossing ribs leaning 15 degrees, and
+/// `surface.midsurface` with its defaults). 0.67.0 left the ribs' sheets short of the floor's
+/// sheet, the crossing and the tops: 14086.418020966352 mm², with "was not made" joints in the
+/// warning. This build makes every joint (the make family's pending result version,
+/// `make-midsurface-closing-lines.txt`), so the saved sheets are not this build's: opened, they are
+/// shown as saved, the rebuild says the midsurface came out differently and keeps them, and Undo
+/// shows them rebuilt, [`issue_24285_area`] to 1e-9 relative with no joint left unmade, as the
+/// design built fresh here.
+#[test]
+fn the_issue_24285_part_saved_by_0_67_0_says_its_midsurface_came_out_differently() {
+    let saved = 14086.418020966352;
+    let mut opened = open_saved("midsurface-leaning-ribs-0.67.0.sc");
+    let (area, warning) = saved_mid(&opened);
+    assert!((area - saved).abs() < 1e-6, "shown as 0.67.0 saved it at first: {area}");
+    assert!(warning.contains("was not made"), "the saved warning: {warning}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("Mid"), "{said}");
+    let (area, _) = saved_mid(&opened);
+    assert!((area - saved).abs() < 1e-6, "kept as saved: {area}");
+    opened.execute("edit.undo", &json!({})).unwrap_or_else(|e| panic!("{e}"));
+    let (area, warning) = saved_mid(&opened);
+    let want = issue_24285_area();
+    assert!((area - want).abs() < want * 1e-9, "rebuilt as built here: {area} against {want}");
+    assert!(!warning.contains("a joint") && !warning.contains("was not moved"), "{warning}");
+}
+
+/// `midsurface-square-tee-0.67.0.sc` was saved by the SolidCraft 0.67.0 release CLI: a floor
+/// 100 x 80 x 4 and a rib 3 thick, drawn square from z = 2 to 24 through y = 0 along x and joined
+/// to it, with `surface.midsurface` at its defaults. Every face closing a wall is square to its halfway
+/// plane, so this build makes the same sheets on the same edges: the floor's 100 x 80 at z = 2
+/// and the rib's 100 x 22 from z = 2 to 24, 10200 mm², with no note. The pending result version
+/// rebuilds it on open, and the rebuild matches what was saved: nothing comes out differently,
+/// and the body is still 10200 mm².
+#[test]
+fn a_square_tee_saved_by_0_67_0_reopens_unchanged() {
+    let mut opened = open_saved("midsurface-square-tee-0.67.0.sc");
+    let (area, warning) = saved_mid(&opened);
+    assert!((area - 10200.0).abs() < 1e-9, "shown as saved: {area}");
+    assert!(warning.is_empty(), "{warning}");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    let (area, warning) = saved_mid(&opened);
+    assert!((area - 10200.0).abs() < 1e-9, "after the rebuild: {area}");
+    assert!(warning.is_empty(), "{warning}");
+}
+
+/// #24285: a hopper, a 60 x 60 square drawn on z = 0 and extruded 30 up with its sides tapered 20
+/// degrees outward, shelled 3 inward with its top open. Each wall's halfway plane stands
+/// 1.5 / cos 20 in from its outer face, c + z tan 20 from the axis (c = 30 - 1.5 / cos 20); the
+/// floor's is z = 1.5. Every wall meets its neighbours and the floor at a slant, and ends at the
+/// rim z = 30, which is not square to it either. The floor's sheet (2 (c + 1.5 tan 20))^2, each
+/// wall's the trapezium between the floor's line and the rim, 2 / cos 20 times the integral of
+/// c + z tan 20 from 1.5 to 30. Before #24285 the joints were made but each wall stopped short of
+/// the rim by 1.5 tan 20 up its slope.
+#[test]
+fn a_hopper_of_leaning_walls_closes_on_its_halfway_planes_and_its_rim() {
+    let mut s = design(&[
+        ("sketch.create", json!({"plane": {"origin": [0, 0, 0], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "SB"})),
+        ("sketch.line", json!({"points": [[-30, -30], [30, -30], [30, 30], [-30, 30], [-30, -30]]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "SB", "distance": 30, "operation": "new", "body_name": "Part", "taper": 20})),
+        ("solid.shell", json!({"faces": [[0, 0, 30]], "thickness": 3, "direction": "inside", "body": "Part"})),
+    ]);
+    let (tan, cos) = (20.0_f64.to_radians().det_tan(), 20.0_f64.to_radians().det_cos());
+    let c = 30.0 - 1.5 / cos;
+    let side = 2.0 * (c + 1.5 * tan);
+    let floor = side * side;
+    let wall = 2.0 / cos * (c * 28.5 + tan * (900.0 - 2.25) / 2.0);
+    let want = floor + 4.0 * wall;
+    let (area, warning) = midsurface_area(&mut s, "Part", json!({"include_review_pairs": true}));
+    assert!((area - want).abs() < want * 1e-9, "{area} against {want}");
+    assert!(!warning.contains("a joint") && !warning.contains("was not moved"), "{warning}");
+}
+
 /// The R2 corners of this ribbed floor contain ball patches that the exact ray can intersect.
 /// The four opposite rib-face pairs, 3 mm apart, must remain high confidence, and the default
 /// build must produce the floor and all four rib half-sheets despite those local patches.

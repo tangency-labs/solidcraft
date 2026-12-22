@@ -1595,6 +1595,63 @@ mod tests {
         assert!(differ(&unmoved, &only_blue) > 20, "the motion shows");
     }
 
+    /// A picture laid on a body (a weld bead's texture, [`crate::view::GpuImage::moved_by`]) moves
+    /// with it: where the frame's motion moves the body, the picture covers it as it covers the
+    /// body built there, and none of it stays where the body was. A picture that names no motion
+    /// stays where it is.
+    #[test]
+    fn a_picture_on_a_body_is_drawn_where_its_motion_moves_it() {
+        let Ok(capturer) = Capturer::headless_single_sample(crate::test_env::policy()) else {
+            eprintln!("skipping: no GPU adapter");
+            return;
+        };
+        let red = [200, 30, 30, 255];
+        // Built below the middle of the view, and moved up and to the side of it.
+        let at = [-0.6, 0.0, -1.0];
+        let shift = [1.0, 0.0, 1.6];
+        let there = |p: [f32; 3]| [p[0] + shift[0], p[1] + shift[1], p[2] + shift[2]];
+        let motion: crate::view::MotionRows = [[1.0, 0.0, 0.0, shift[0]], [0.0, 1.0, 0.0, shift[1]], [0.0, 0.0, 1.0, shift[2]]];
+        // The body in green all over: its picture's four pixels are.
+        let textured = |put: &dyn Fn([f32; 3]) -> [f32; 3], slot: u32, picture_slot: u32| {
+            let scene = slotted(&[(at, red, slot)], &|_, p| put(p), &|_, n| n);
+            let corners = [[-1.0, 0.0, -0.5], [0.2, 0.0, -0.5], [-0.4, 0.0, 0.6]].map(|p: [f32; 3]| put([p[0] + at[0], p[1] + at[1], p[2] + at[2]]));
+            if let Some(sc) = scene.lock().unwrap().as_mut() {
+                sc.images.push(crate::view::GpuImage {
+                    id: 9,
+                    version: 1,
+                    size: [2, 2],
+                    rgba: Arc::new([0, 200, 0, 255].repeat(4)),
+                    corners: [[0.0; 3]; 4],
+                    opacity: 1.0,
+                    region: Some(Arc::new(vec![corners.map(|[x, y, z]| [x, y, z, 0.5, 0.5])])),
+                    moved_by: vec![picture_slot],
+                    tiled: true,
+                });
+            }
+            scene
+        };
+        let cam = Camera { distance: 6.0, ..Camera::default() };
+        let size = [64, 64];
+        let Ok(mut state) = capturer.state.lock() else { panic!("capturer state") };
+        let mut picture = |key: u64, slot: crate::view::SceneSlot, motions: crate::view::Motions| {
+            let mut f = frame(&Scene::default(), &cam, size, key, None);
+            f.slot = slot;
+            f.motions = motions;
+            capturer.picture(&mut state, &f, BACKGROUND, None, false, size).unwrap().0
+        };
+        let count = |rgba: &[u8], over: usize, under: usize| rgba.chunks(4).filter(|p| p[over] > p[under].saturating_add(60)).count();
+        let greens = |rgba: &[u8]| count(rgba, 1, 0);
+        let reds = |rgba: &[u8]| count(rgba, 0, 1);
+        let moves = || crate::view::Motions::new([(3, motion)]);
+        let expected = picture(1, textured(&there, 0, 0), crate::view::Motions::default());
+        assert!(greens(&expected) > 50 && reds(&expected) == 0, "the picture covers the body built there");
+        let moved = picture(2, textured(&|p| p, 3, 3), moves());
+        let off = expected.chunks(4).zip(moved.chunks(4)).filter(|(a, b)| a.iter().zip(b.iter()).any(|(x, y)| x.abs_diff(*y) > 8)).count();
+        assert!(off <= 4, "{off} pixels differ from the body and its picture built where the motion moves them");
+        let left = picture(3, textured(&|p| p, 3, 0), moves());
+        assert!(reds(&left) > 50 && greens(&left) > 50, "a picture that names no motion stays where it was built");
+    }
+
     /// A part drawn as placements of shared triangles moves with the motion its palette entry
     /// names, flat or smooth: placed outside the view, then tilted and moved into it, it is drawn
     /// (and lit) as the model scene draws it with the placement itself tilted and moved.
