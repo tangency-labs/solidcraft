@@ -9068,6 +9068,17 @@ enum VariableStart {
     Point([f64; 3]),
 }
 
+/// What a construction tried before the fillet session gave: a stop (a cancel, an empty fuel
+/// tank) is the call's error, any other error is `None`, so the session builds it as it would
+/// have without the try.
+fn unless_stopped<T>(tried: solidcore::Result<T>) -> solidcore::Result<Option<T>> {
+    match tried {
+        Ok(made) => Ok(Some(made)),
+        Err(e) if e.is_cancelled() || e.is_out_of_fuel() => Err(e),
+        Err(_) => Ok(None),
+    }
+}
+
 #[allow(clippy::too_many_arguments)] // the plain call's, the contract and the section
 fn fillet_variable_impl(
     body: &Body,
@@ -9162,16 +9173,19 @@ fn fillet_variable_impl(
             {
                 let edge = b.edge(e)?;
                 if let Some(curve) = edge.curve.as_ref() {
-                    let lo = curve.evaluate_point(k, edge.interval.min())?;
-                    let hi = curve.evaluate_point(k, edge.interval.max())?;
-                    let at = |p: solidcore::Point3| [p.x, p.y, p.z];
-                    let ends = if reversed {
-                        [(at(lo), r1), (at(hi), r0)]
-                    } else {
-                        [(at(lo), r0), (at(hi), r1)]
-                    };
+                    let ends = curve
+                        .evaluate_point(k, edge.interval.min())
+                        .and_then(|lo| Ok((lo, curve.evaluate_point(k, edge.interval.max())?)));
                     let tried = crate::attempts::begin("ops.variable.exact_cone");
-                    let exact = exact_round::cone_on(k, b, e, ends);
+                    let exact = ends.and_then(|(lo, hi)| {
+                        let at = |p: solidcore::Point3| [p.x, p.y, p.z];
+                        let ends = if reversed {
+                            [(at(lo), r1), (at(hi), r0)]
+                        } else {
+                            [(at(lo), r0), (at(hi), r1)]
+                        };
+                        exact_round::cone_on(k, b, e, ends)
+                    });
                     let tried = match &exact {
                         Ok(Some(_)) => Some(tried),
                         other => {
@@ -9179,7 +9193,7 @@ fn fillet_variable_impl(
                             None
                         }
                     };
-                    if let Some((rounded, made)) = exact? {
+                    if let Some((rounded, made)) = unless_stopped(exact)?.flatten() {
                         let finished = finish_under(k, rounded, expect, contract);
                         if let Some(tried) = tried {
                             match &finished {
@@ -9188,7 +9202,14 @@ fn fillet_variable_impl(
                                 Err(e) => tried.failed(e),
                             }
                         }
-                        if let Ok((r, _)) = finished? {
+                        // (a result refused as unfinished can itself be a stop)
+                        let finished = match finished {
+                            Ok(Err(e @ (Error::Cancelled | Error::OutOfFuel { .. }))) => {
+                                return Ok(Err(e));
+                            }
+                            other => unless_stopped(other)?,
+                        };
+                        if let Some(Ok((r, _))) = finished {
                             *b = r;
                             if let Some(log) = k.blend_face_log.as_mut() {
                                 log.sessions.push(

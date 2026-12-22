@@ -7400,7 +7400,9 @@ fn mirror_of_two_holes_placed_from_edges_makes_both_copies() {
 
 /// #16912: the mirror or pattern copy of a curvature or spline fillet is the same fillet, not a
 /// constant-radius round: its face is the original's kind of surface (no cylinder), so the result
-/// has twice the original's blend faces of that kind.
+/// has twice the original's blend faces of that kind. The spline fillet's radius runs linearly, 12
+/// to 3, along an edge between two flat faces, so its rolling ball's face is exactly a cone, and is
+/// built as one.
 #[test]
 fn copies_of_a_curvature_or_spline_fillet_keep_its_type() {
     let face_types = |s: &mut Session| run(s, "inspect.measure", json!({}))["bodies"][0]["face_types"].clone();
@@ -7412,18 +7414,18 @@ fn copies_of_a_curvature_or_spline_fillet_keep_its_type() {
         ("solid.mirror", json!({"features": ["Round"], "plane": {"origin": [0, 20, 0], "normal": [0, 1, 0]}})),
         ("solid.pattern.rectangular", json!({"features": ["Round"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 40})),
     ];
-    for fillet in &fillets {
+    for (fillet, kind) in fillets.iter().zip(["other", "cone"]) {
         for (id, p) in &copies {
             let mut s = Session::default();
             run(&mut s, "solid.box", json!({"length": 60, "width": 40, "height": 30, "body_name": "Box"}));
             run(&mut s, "solid.fillet", fillet.clone());
             let one = face_types(&mut s);
-            let other = one["other"].as_u64().unwrap_or(0);
-            assert!(other > 0 && one.get("cylinder").is_none(), "{fillet}: {one}");
+            let made = one[kind].as_u64().unwrap_or(0);
+            assert!(made > 0 && one.get("cylinder").is_none(), "{fillet}: {one}");
             run(&mut s, id, p.clone());
             let both = face_types(&mut s);
             assert!(both.get("cylinder").is_none(), "{id} of {fillet}: {both}");
-            assert_eq!(both["other"].as_u64(), Some(2 * other), "{id} of {fillet}: {one} then {both}");
+            assert_eq!(both[kind].as_u64(), Some(2 * made), "{id} of {fillet}: {one} then {both}");
         }
     }
 }
