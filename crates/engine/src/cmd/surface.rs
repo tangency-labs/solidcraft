@@ -2023,17 +2023,18 @@ mod tests {
     }
 
     /// A hold line where the seam meets the first sheet's side at an angle (#30367): the sheet A,
-    /// x -10..10 and y -20..20, and a wall B, z -10..10, along a line that slopes 1 in 4 or an
-    /// arc through (-10, 0), (0, 3), (10, 0), running on past both sides of A. At an end of the seam
+    /// x -10..10 and y -20..20, and a wall B, z -10..10, from one side of A to the other along a
+    /// line that slopes 1 in 4 or an arc through (-10, 0), (0, 3), (10, 0). At an end of the seam
     /// the ball touches past A's side; up to it the round's edge is the line, so A keeps what lies
-    /// beyond the line: 20 x (20 - y at its middle).
+    /// beyond the line: 20 x (20 - y at its middle). (At the line 4 off the seam's highest
+    /// point the radius reaches 9.8 at the low end; further off, the wall's 10 is too short.)
     #[test]
     fn surface_fillet_holds_the_round_where_the_seam_crosses_the_sheet_at_an_angle() {
         for (wall, command, params) in [
-            ("sloped", "sketch.line", json!({"points": [[-12, -3], [12, 3]]})),
+            ("sloped", "sketch.line", json!({"points": [[-10, -2.5], [10, 2.5]]})),
             ("arc", "sketch.arc.three_point", json!({"start": [-10, 0], "through": [0, 3], "end": [10, 0]})),
         ] {
-            for size in [2.0, 4.0, 7.0] {
+            for size in [1.0, 2.0, 4.0] {
                 for lean in [0.0, 0.8] {
                     let what = format!("{wall}, {size}, leaning {lean}");
                     let mut s = Session::default();

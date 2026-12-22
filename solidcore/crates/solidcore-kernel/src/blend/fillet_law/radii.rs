@@ -162,10 +162,8 @@ pub(super) fn chain_shares(
         let Some(&e) = edges.get(i) else {
             return Ok(None);
         };
-        let curve = b
-            .edge(e)?
-            .curve
-            .as_ref()
+        // with the edge's tolerance, which a B-spline's length is measured to
+        let curve = topo_edge::evaluation_curve(b, e)?
             .ok_or_else(|| SolidError::invalid_input(OP_CHAIN, "an edge without a curve"))?;
         let interval = topo_edge::interval(b, e)?;
         let length = curve.length(k, &interval, EFF_ZERO)?;
