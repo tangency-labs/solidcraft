@@ -407,6 +407,9 @@ pub enum Refused {
     /// The profile meets the axis elsewhere than at its ends or along one whole side of a closed
     /// profile.
     Touches,
+    /// The curve through the profile's stations reaches the axis, or crosses it, elsewhere than
+    /// at a pole: it swings past stations that lie close to the axis.
+    CurveMeetsAxis,
     /// The profile meets the axis at both ends and has fewer than three segments.
     TwoPoles,
     /// With closed ends on a partial turn: a side of the closed profile lies on the axis.

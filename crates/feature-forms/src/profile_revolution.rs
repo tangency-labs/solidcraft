@@ -150,6 +150,7 @@ fn refusal(refused: Refused) -> super::SubdivisionError {
         Refused::OffPlane => bad("the profile must lie in one half-plane beside the axis: keep it on one side of the axis, in a plane through it"),
         Refused::NearAxis => bad("a profile end, or a closed profile, lies just off the axis: put it on the axis or move it clearly away from it"),
         Refused::Touches => bad("the profile may meet the axis only at its ends, or along one whole side of a closed profile"),
+        Refused::CurveMeetsAxis => bad("the curve through the profile's points swings onto or across the axis: use more segments along the profile"),
         Refused::TwoPoles => bad("a profile that meets the axis at both ends needs at least 3 segments"),
         Refused::PoleCaps => bad("closed ends need a profile that stays off the axis: turn Close ends off, or make a full turn"),
         Refused::Settle => bad("the controls near the axis did not settle: change the segment counts"),

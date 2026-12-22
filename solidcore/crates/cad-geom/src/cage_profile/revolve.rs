@@ -477,6 +477,88 @@ fn tip_stations(
         .collect()
 }
 
+/// Whether the curve through the stations of `section` comes within `capture` of the axis
+/// anywhere but at a pole. A profile beside the axis keeps its stations off it, but the curve
+/// swings a little past them, and where they lie close to the axis it can reach or cross it.
+/// The surface at each step of the turn is that curve turned, so it would pass through the
+/// axis too.
+///
+/// The curve is a uniform cubic B-spline, and how far it lies from the axis toward `side` is
+/// the same spline over how far its controls do. A span lies among its four controls; beside a
+/// held control, which takes the mirror image of its neighbour across it as the control beyond
+/// it, the span lies among the held control and the next two on its side all the same. So when
+/// every control but a pole lies further out than `capture`, so does the curve. Otherwise each
+/// span is measured where it is nearest: its ends are stations, which lie on the profile, and
+/// between them its distance, a cubic, is least where its derivative is zero.
+fn reaches_axis(section: &Section, axis: Axis, side: Vec3, poles: [bool; 2], capture: f64) -> bool {
+    let out: Vec<f64> = section
+        .controls
+        .iter()
+        .map(|&control| (control - axis.origin).dot(side))
+        .collect();
+    let (count, closed) = (out.len(), section.closed);
+    let last = count.saturating_sub(1);
+    let [first_pole, last_pole] = poles;
+    let pole =
+        |index: usize| !closed && ((index == 0 && first_pole) || (index == last && last_pole));
+    let clear = |(index, out): (usize, &f64)| pole(index) || *out > capture;
+    if out.iter().enumerate().all(clear) {
+        return false;
+    }
+    // A sharp station, and each end of an open profile, is its own control.
+    let held = |index: usize| {
+        section.sharp.get(index) == Some(&true) || (!closed && (index == 0 || index == last))
+    };
+    // Round a closed profile the last span ends on the first station.
+    let wrapped = |index: usize| index.checked_rem(count).unwrap_or(index);
+    let at = |index: usize| out.get(wrapped(index)).copied();
+    let spans = if closed { count } else { last };
+    (0..spans).any(|from| {
+        let to = wrapped(from + 1);
+        let (Some(near), Some(far)) = (at(from), at(to)) else {
+            return false;
+        };
+        let before = if held(from) {
+            Some(2.0 * near - far)
+        } else {
+            at(from + last)
+        };
+        let after = if held(to) {
+            Some(2.0 * far - near)
+        } else {
+            at(to + 1)
+        };
+        let (Some(before), Some(after)) = (before, after) else {
+            return false;
+        };
+        dips([before, near, far, after], capture)
+    })
+}
+
+/// Whether the span of a uniform cubic B-spline whose four controls have the values `controls`
+/// comes to `capture` or below strictly between its ends.
+pub(super) fn dips(controls: [f64; 4], capture: f64) -> bool {
+    let [p0, p1, p2, p3] = controls;
+    // a + b t + c t^2 + d t^3 from t = 0 at the second control to t = 1 at the third.
+    let a = (p0 + 4.0 * p1 + p2) / 6.0;
+    let b = 0.5 * (p2 - p0);
+    let c = 0.5 * (p0 - 2.0 * p1 + p2);
+    let d = (p3 - p0 + 3.0 * (p1 - p2)) / 6.0;
+    let value = |t: f64| a + t * (b + t * (c + t * d));
+    // The roots of the derivative b + 2 c t + 3 d t^2, in the form that loses no digits when
+    // one of them is small; without a square term the second is the root of the line.
+    let discriminant = 4.0 * c * c - 12.0 * b * d;
+    if discriminant < 0.0 {
+        return false;
+    }
+    let q = -(c + c.signum() * 0.5 * discriminant.sqrt());
+    let inside = |t: &f64| *t > 0.0 && *t < 1.0;
+    [q / (3.0 * d), b / q]
+        .iter()
+        .filter(|t| inside(t))
+        .any(|&t| value(t) <= capture)
+}
+
 /// The first and the last station of the grid of rings. A pole's grid reaches `depth`
 /// stations along the profile, or to the first sharp corner when that comes sooner, or to the
 /// profile's other end; the grids of two poles leave a segment between their rims.
@@ -739,6 +821,12 @@ pub fn revolved(paths: &[Path], toward: Option<Vec3>, turn: &Turn) -> Result<Pro
             };
             section.insert(at, &new)?;
         }
+    }
+    // The stations are final: the curve through them stays off the axis, as the profile does.
+    let reach = reach_from_axis(&chain, axis.origin, axis.direction);
+    let capture = JOIN_TOLERANCE.max(AXIS_CAPTURE * reach);
+    if reaches_axis(&section, axis, side, poles, capture) {
+        return Err(Refused::CurveMeetsAxis);
     }
     let last = section.stations.len().saturating_sub(1);
     let [low, high] = if closed {
