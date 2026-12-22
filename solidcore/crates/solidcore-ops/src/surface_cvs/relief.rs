@@ -339,7 +339,7 @@ pub fn raise(
         Relief::Folds => return Err(ReliefRefused::Folds),
     };
     if with_body("relief::raise", &whole, |k, b| {
-        moved_face_meets(k, b, id, &from, &raised, spans)
+        moved_face_meets(k, b, id, &from, &raised)
     })? {
         return Err(ReliefRefused::NotSolid);
     }
