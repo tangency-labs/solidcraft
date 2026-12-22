@@ -96,7 +96,8 @@ pub static COMMANDS: &[CommandSpec] = &[
             "curves: [ids], distance: number in mm or length expression (creates an editable dimension; positive = left of the chain, or toward `side`), side?: [x,y], chain?: bool (default true: the connected chain, including ends that only coincide). A corner is trimmed back to the crossing when the offset runs past it, and extended until the offset curves intersect when the corner falls short; ",
             "direction?: one_side|symmetric (default one_side) or symmetric?: bool (the same distance each way; no `side`, whose job it takes over), ",
             "distance2?: positive length expression (Two Sides: an independent distance the other way, as for `solid.extrude`). Each side is its own offset association, listed in `sides`; flip?: bool reverses the primary side; `param`/`param2` name the driving dimensions; ",
-            "instances?: whole number or unitless expression, 1…100 (default 1): each instance after the first offsets the instance before it by the same distance again, so instance n stands n distances from the curves picked. Every instance of a side is driven by that side's own dimension, and each entry of `sides` names its `instance`; an instance the shape cannot take refuses the whole command; construction?: bool (default false): the offset curves are construction geometry",
+            "instances?: whole number or unitless expression, 1…100 (default 1): each instance after the first offsets the instance before it by the same distance again, so instance n stands n distances from the curves picked. Every instance of a side is driven by that side's own dimension, and each entry of `sides` names its `instance`; an instance the shape cannot take refuses the whole command; ",
+            "free_ends?: bool (default false): let the ends of an open line or arc chain slide along the offset while keeping its distance; construction?: bool (default false): the offset curves are construction geometry",
             sketch_target_doc!(),
             created_doc!()
         )),
@@ -5540,7 +5541,14 @@ fn offset_side(sk: &mut Sketch, cmd: &str, order: &[(usize, bool)], sources: &[(
     }
     let outputs = ids_of(sk, &made);
     if pieces.iter().all(|p| !matches!(p, Piece::Free(_))) {
-        sk.offsets.push(solidcraft_sketch::OffsetChain { sources: sources.to_vec(), outputs: outputs.clone(), distance: d, closed, topology: None });
+        sk.offsets.push(solidcraft_sketch::OffsetChain {
+            sources: sources.to_vec(),
+            outputs: outputs.clone(),
+            distance: d,
+            closed,
+            free_ends: false,
+            topology: None,
+        });
         sk.refresh_offsets()?;
     }
     Ok(Side { distance: d, curves: outputs, constraints: cons, association: None, param: None })
@@ -5811,6 +5819,7 @@ fn offset_group(
                 outputs: outputs.clone(),
                 distance: r - nr,
                 closed: true,
+                free_ends: false,
                 topology: None,
             });
             sides.push(Side { distance: r - nr, curves: outputs, constraints: Vec::new(), association: None, param: None });
@@ -6143,6 +6152,7 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
             (param, expression2.as_ref().map(|e| make(name2, e)).transpose()?)
         };
         let made: Vec<String> = std::iter::once(param.clone()).chain(param2.clone()).collect();
+        let first_offset = sk.offsets.len();
         let selection: Vec<usize> =
             ids.iter().map(|id| sk.curve_index(id).ok_or_else(|| bad(cmd, format!("unknown curve `{id}`")))).collect::<Result<_>>()?;
         let mut pending = ids.clone();
@@ -6156,6 +6166,11 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
                 return Err(bad(cmd, "offset did not consume its source selection"));
             }
             sides.extend(group);
+        }
+        if bool_(p, "free_ends").unwrap_or(false) {
+            for offset in sk.offsets.iter_mut().skip(first_offset) {
+                offset.free_ends = !offset.closed;
+            }
         }
         // The line that only touches its neighbour in the middle is snapped onto that
         // neighbour's offset here, once both exist, whichever was built first.

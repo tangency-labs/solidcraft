@@ -26,9 +26,9 @@ use crate::schema::edit::{
 };
 use crate::schema::edit::{DimensionsOnClick, DimensionsOnClickParams};
 use crate::schema::select::{
-    EdgeLoopParams, EdgeLoopResult, ParallelEdgesParams, PartialPick, SameLookParams, SelectAllParams, SelectClearParams, SelectClearResult,
-    SelectFilterParams, SelectFilterResult, SelectInvertParams, SelectItem, SelectMode, SelectSetParams, SelectSetResult, SharpEdgesParams,
-    read_item,
+    EdgeConvexity, EdgeLoopParams, EdgeLoopResult, ParallelEdgesParams, PartialPick, SameLookParams, SelectAllParams, SelectClearParams,
+    SelectClearResult, SelectFilterParams, SelectFilterResult, SelectInvertParams, SelectItem, SelectMode, SelectSetParams, SelectSetResult,
+    SharpEdgesParams, SharpEdgesResult, UnclassifiedEdge, read_item,
 };
 use crate::schema::{TypedContract, output_schema_for};
 use crate::{EngineError, PickMode, Result, Sel, Session, Snapshot};
@@ -327,8 +327,8 @@ pub static COMMANDS: &[CommandSpec] = &[
         .noundo()
         .doc_only()
         .contract(&SHARP_EDGES_CONTRACT)
-        .output(output_schema_for::<SelectSetResult>)
-        .params("angle_deg?: 1…179 (default 30), body?: solid body name (default: every shown solid body), add?: bool → selects the edges whose faces' normals turn by more than angle_deg, measured on the exact surfaces; tangent edges never"),
+        .output(output_schema_for::<SharpEdgesResult>)
+        .params("angle_deg?: 1…179 (default 30), body?: solid body name (default: every shown solid body), add?: bool, convexity?: convex | concave | any (default any: convex takes the outward corners only, the edges to break or round, concave the inward ones; sharp edges that cannot be classified are in neither and come back as unclassified: [{body, edge}]) → selects the edges whose faces' normals turn by more than angle_deg, measured on the exact surfaces; tangent edges never"),
     CommandSpec::new("select.edge_loop", "Select Edge Loop", crate::checked!("select.edge_loop", select_edge_loop))
         .icon("select")
         .noundo()
@@ -2921,9 +2921,11 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
         }
         super::features::stable_profiles(s, &mut nf.kind, false)?;
     }
-    if nf.kind.constructor_profile_sketch() != f.kind.constructor_profile_sketch() {
+    if !nf.kind.same_frame_inputs(&f.kind) {
         s.flush_deferred_edits();
-        nf.profile_frame = super::features::cross_component_profile_frame_for(s, nf.component, &nf.kind);
+        let st = s.model.state_before(id);
+        nf.profile_frame = solidcraft_doc::fill_frame_after_edit(&s.placed_document(), &st, &f, &nf.kind)
+            .unwrap_or_else(|| super::features::cross_component_profile_frame_for(s, nf.component, &nf.kind, &st));
     }
     // A body Pattern's copy names move with the bodies they copy (#12114). Names the edit gives
     // are in the order the copies are made, as they always were: they are read that way, not
@@ -2971,6 +2973,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             s.flush_deferred_edits();
             nf.face_names = solidcraft_doc::face_point_names(&s.doc, &s.model.state_before(id), &nf.kind, nf.component)?;
             nf.plain_face_names = false;
+            nf.piece_face_names = false;
         }
     }
     // Hole edits refuse out-of-range drill tip angles (#9088), matching `solid.hole` while leaving
@@ -3636,13 +3639,31 @@ fn select_sharp_edges(s: &mut Session, p: &Value) -> Result<Value> {
     // The normal angle is judged on the faces' exact surfaces at stations along each edge's own
     // curve (the continuity analysis's measure), never on the mesh.
     let tolerances = crate::kernel::ContinuityTolerances { angle_deg: TANGENT_DEG, ..Default::default() };
+    let convexity = request.convexity.unwrap_or(EdgeConvexity::Any);
+    let min_angle = TANGENT_DEG.to_radians();
     let mut items = Vec::new();
+    let mut unclassified = Vec::new();
     for body in bodies {
         let report = crate::kernel::seam_diagnostics(&body.body, &[], crate::kernel::DEFAULT_SAMPLES, tolerances)?;
+        // Classify each sharp edge three ways (outward, inward, unknown) on the exact faces at the
+        // least angle that is no tangent (the threshold itself is applied to `worst` below, on the
+        // continuity analysis's points). Edges the kernel cannot classify go to `unclassified` and
+        // never into either selection.
+        let query = (convexity != EdgeConvexity::Any).then(|| solidcraft_kernel::query::Query::of(&body.body));
+        let accept = query.is_some().then(|| (body.body.ray_tolerance().max(body.body.size() * 1e-9) * 10.0).max(1e-9));
         for seam in &report.seams {
             let worst = seam.normal_angle_deg.value;
             if seam.order.is_none() || !(worst > angle.max(TANGENT_DEG)) {
                 continue;
+            }
+            if let (Some(q), Some(accept)) = (&query, accept) {
+                let Some(outward) = q.sharp_edge_side(seam.edge, min_angle, accept) else {
+                    unclassified.push(UnclassifiedEdge { body: body.name.clone(), edge: seam.edge });
+                    continue;
+                };
+                if outward != (convexity == EdgeConvexity::Convex) {
+                    continue;
+                }
             }
             let Some(point) = seam.points.get(seam.points.len() / 2) else { continue };
             items.push(Sel::Edge { body: body.name.clone(), index: seam.edge, point: *point });
@@ -3659,7 +3680,13 @@ fn select_sharp_edges(s: &mut Session, p: &Value) -> Result<Value> {
             |body: &str, index: usize| s.selection.iter().any(|x| matches!(x, Sel::Edge { body: b, index: i, .. } if b == body && *i == index));
         items.retain(|x| !matches!(x, Sel::Edge { body, index, .. } if picked(body, *index)));
     }
-    select_set(s, &json!({"items": items, "add": add}))
+    let mut reply = select_set(s, &json!({"items": items, "add": add}))?;
+    if !unclassified.is_empty()
+        && let Some(map) = reply.as_object_mut()
+    {
+        map.insert("unclassified".into(), serde_json::to_value(&unclassified).map_err(|e| bad(CMD, e.to_string()))?);
+    }
+    Ok(reply)
 }
 
 /// `select.edge_loop`: the loop of edges around one of an edge's faces, from the body's exact
@@ -5110,6 +5137,17 @@ fn keep_rails_leaning_for_the_same_loft(before: &Feature, after: &mut Feature) -
     }
 }
 
+/// A loft saved before its sections were spaced by points on them (`measured_spacing`, #33625)
+/// keeps the spacing it was made with, whatever a redefine changes, its sections and rails too, so
+/// an edit moves only what it changes. Making the loft again gives it the new spacing.
+pub(super) fn keep_loft_spacing(before: &FeatureKind, after: &mut FeatureKind) {
+    match (before, after) {
+        (FeatureKind::Loft { measured_spacing: was, .. }, FeatureKind::Loft { measured_spacing, .. })
+        | (FeatureKind::SurfaceLoft { measured_spacing: was, .. }, FeatureKind::SurfaceLoft { measured_spacing, .. }) => *measured_spacing = *was,
+        _ => {}
+    }
+}
+
 /// What an edit that `dropped` that mark says of the loft `id`: its walls follow the rails now.
 /// Nothing where its rails were taken away: with fewer than three it never leant.
 fn moved_onto_its_rails(s: &Session, id: u64, dropped: bool) -> Option<String> {
@@ -6114,6 +6152,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     keep_from_curved_level_on_the_same_face(s, &old, &mut new);
     keep_scale_thread_records(&old, &mut new);
     let on_its_rails = keep_rails_leaning_for_the_same_loft(&old, &mut new);
+    keep_loft_spacing(&old.kind, &mut new.kind);
     keep_pick_clamped_for_the_same_picks(&old, &mut new);
     let resized = keep_saved_radii_for_the_same_round(s, &old, &mut new);
     keep_to_snapped_face_on_the_same_pick(&old, &mut new);
@@ -6263,8 +6302,9 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         if let Some((names, _)) = cap_names {
             slot.body_names = names;
         }
-        if old.kind.constructor_profile_sketch() != new.kind.constructor_profile_sketch() {
-            slot.profile_frame = new.profile_frame;
+        if !old.kind.same_frame_inputs(&new.kind) {
+            slot.profile_frame =
+                solidcraft_doc::fill_frame_after_edit(&s.placed_document(), &s.model.state_before(id), &old, &new.kind).unwrap_or(new.profile_frame);
         }
         // A frame member names its members by their lines and pairs from now on (pinned above).
         if matches!(new.kind, FeatureKind::FrameMember { .. }) {
@@ -6294,6 +6334,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         slot.edge_names = new.edge_names;
         slot.face_names = new.face_names;
         slot.plain_face_names = new.plain_face_names;
+        slot.piece_face_names = new.piece_face_names;
         slot.param_names = param_names;
         if params.get("participants").is_some() || targets_are_participants {
             slot.participants = new.participants;

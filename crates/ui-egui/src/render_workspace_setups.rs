@@ -515,6 +515,7 @@ pub(super) fn same_model_source(app: &SolveApp, document: &std::sync::Weak<solid
                 markup_images: _,
                 view_frame: _,
                 load_warnings: _,
+                faces_renumbered: _,
                 weld_touches: _,
                 body_name_log: _,
                 container_generator: _,
