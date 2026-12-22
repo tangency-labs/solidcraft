@@ -2599,9 +2599,6 @@ mod tests {
     use super::*;
     use crate::math::Vec3;
 
-    /// The write stamps hold through reads and move on every write: an accessor's
-    /// mutable borrow (even one that changes nothing), a setter, a new record, a rollback
-    /// put back in place; a copy never shares the body's stamps.
     #[test]
     fn a_panicking_keep_restores_the_original_brep() {
         for mode in ["ordinary", "untouched", "on write"] {
@@ -2622,6 +2619,9 @@ mod tests {
         }
     }
 
+    /// The write stamps hold through reads and move on every write: an accessor's
+    /// mutable borrow (even one that changes nothing), a setter, a new record, a rollback
+    /// put back in place; a copy never shares the body's stamps.
     #[test]
     fn write_stamps_move_on_every_write_and_only_then() {
         let mut k = crate::kernel::Kernel::default();
