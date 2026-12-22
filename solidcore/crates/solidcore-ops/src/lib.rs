@@ -120,6 +120,7 @@ pub mod offset_wall;
 pub mod order;
 pub mod ordered_solve;
 pub mod outline;
+pub mod outline_move;
 pub mod parameter_line;
 pub mod path_plane;
 pub mod pcurve;

@@ -10470,6 +10470,7 @@ fn an_extension_s_varying_distance_moves_with_its_sheet() {
         distance: "0".into(),
         edge_distances: Vec::new(),
         tapers: vec![ExtendTaper { edge: 0, end: "10".into(), from: Position(from) }],
+        distances_saved_with: None,
         mode: ExtendMode::Natural,
         angle: None,
         up_to: None,

@@ -1574,6 +1574,7 @@ fn extend(s: &mut Session, p: &Value) -> Result<Value> {
             distance,
             edge_distances,
             tapers,
+            distances_saved_with: None,
             mode,
             angle,
             up_to,
@@ -7431,6 +7432,31 @@ mod tests {
         }
         run(&mut s, "parameters.change", json!({"name": "reach", "expression": "8 mm"}));
         assert!((area(&s, "Sheet") - 840.0).abs() < 1e-9, "{}", area(&s, "Sheet"));
+    }
+
+    /// `surface-extend-each-changed-0.69.2.sc`: two 20 × 20 sheets, each with its edges x = 20 (of
+    /// the second, x = 120) and y = 20 extended by 5 and 10 in one feature, opened by the 0.69.2
+    /// release CLI, which reads only the first distance, and saved after it changed the distance
+    /// of `Changed` to 7. That edit moved both edges by 7: `Changed` opens as 27 × 27 = 729 with a
+    /// warning and its second distance gone, not as 27 × 30 = 810. `Kept` it left alone: 25 × 30 =
+    /// 750 when built, its distances kept and nothing said of them.
+    #[test]
+    fn a_surface_extend_whose_distance_0_69_2_changed_drops_its_other_distances() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/surface-extend-each-changed-0.69.2.sc");
+        let mut s = Session::default();
+        let opened = run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        let said = opened["warnings"].to_string();
+        assert!(said.contains("Changed: changed in an older SolidCraft") && said.contains("(5 mm, 10 mm)"), "{opened}");
+        assert!(!said.contains("Kept: changed"), "{opened}");
+        // Built from its features: the file's own bodies are what 0.69.2 built.
+        let cold = Session::new((*s.doc).clone());
+        assert!((area(&cold, "Sheet") - 729.0).abs() < 1e-9, "{}", area(&cold, "Sheet"));
+        assert!((area(&cold, "Other") - 750.0).abs() < 1e-9, "{}", area(&cold, "Other"));
+        let changed = saved_feature(&cold, "Changed");
+        assert_eq!(changed["distance"], "7");
+        assert!(changed.get("edge_distances").is_none() && changed.get("distances_saved_with").is_none(), "{changed}");
+        let kept = saved_feature(&cold, "Kept");
+        assert_eq!((&kept["edge_distances"], &kept["distances_saved_with"]["distance"]), (&json!(["10"]), &json!("5")), "{kept}");
     }
 
     /// The half cylinder trimmed by a slanted plane goes back to its span (150π) when its top

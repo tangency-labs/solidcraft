@@ -58,7 +58,7 @@ pub struct Line3 {
     pub direction: Vec3,
 }
 
-fn finite(v: Vec3) -> bool {
+pub(super) fn finite(v: Vec3) -> bool {
     v.x.is_finite() && v.y.is_finite() && v.z.is_finite()
 }
 
@@ -152,7 +152,7 @@ pub fn corner_count(operation: &'static str, n: usize) -> Result<()> {
 }
 
 /// The index after `i` among `n`, going round.
-fn next(i: usize, n: usize) -> usize {
+pub(super) fn next(i: usize, n: usize) -> usize {
     if i + 1 >= n {
         0
     } else {
@@ -161,7 +161,7 @@ fn next(i: usize, n: usize) -> usize {
 }
 
 /// The index before `i` among `n`, going round.
-fn before(i: usize, n: usize) -> usize {
+pub(super) fn before(i: usize, n: usize) -> usize {
     if i == 0 {
         n.saturating_sub(1)
     } else {
@@ -422,7 +422,7 @@ pub fn move_edge_onto_line(
     let normal = unit(first.1.cross(along))?;
     if let Some(side) = crossed(
         &moved,
-        [kp, k, k1],
+        &[kp, k, k1],
         (new_a, along, normal.cross(along)),
         zone,
     ) {
@@ -436,9 +436,9 @@ pub fn move_edge_onto_line(
 /// crosses, other than the sides beside it. Only a proper crossing counts: each side's ends lie
 /// more than `zone` either side of the other's line, so a side touching another, or one with no
 /// length (closed up by a move), crosses nothing.
-fn crossed(
+pub(super) fn crossed(
     polygon: &[Point3],
-    changed: [usize; 3],
+    changed: &[usize],
     (origin, u, w): (Point3, Vec3, Vec3),
     zone: f64,
 ) -> Option<usize> {
@@ -463,7 +463,7 @@ fn crossed(
         };
         (p > zone && q < -zone) || (p < -zone && q > zone)
     };
-    for c in changed {
+    for &c in changed {
         let Some(mine) = side(c) else { continue };
         for j in 0..n {
             if j == c || j == before(c, n) || j == next(c, n) {

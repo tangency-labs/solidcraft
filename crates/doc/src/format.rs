@@ -1093,6 +1093,10 @@ fn finish_decode(
                 d.load_warnings.push(format!("{}: {note}", feature.name));
             }
         }
+        // Distances of each pick's own that an older build edited the feature around are dropped.
+        if let Some(note) = crate::pick_distances::settle(&mut feature.kind) {
+            d.load_warnings.push(format!("{}: {note}", feature.name));
+        }
         // A circular symmetry that is not the cage's own is turned off: the Form opens without it.
         if let crate::FeatureKind::Form { definition, .. } = &mut feature.kind
             && let Some(note) = definition.turn_off_mismatched_symmetry()

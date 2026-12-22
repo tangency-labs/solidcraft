@@ -20,6 +20,7 @@ use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 
 use solidcore_ops::eval_curve::ExactCurve;
+use solidcore_ops::outline_move::{self, OutlineMove};
 use solidcore_record::brep::{self as b, Brep, Curve2};
 use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::bspline::{HPoint, NurbsSurface};
@@ -1629,83 +1630,24 @@ fn unless_stopped(e: KernelError) -> Result<OffsetKeptApart> {
 pub fn extend(body: &Body, at: &[Vec3], distance: f64) -> Result<Body> {
     body.require_brep("extend")?;
     crate::checks::extend(distance)?;
-    let reaches = vec![EdgeReach::constant(distance); at.len()];
-    extend_each(body, at, &reaches)
-}
-
-/// [`extend`] with each picked edge moved by its own reach (tangency-labs/solidcraft#34041), one
-/// per point of `at`: a reach the same all along its edge moves the edge's line outward by it, as
-/// [`extend`] does (the same arithmetic, bit for bit); one that runs from `start` at the end
-/// nearest its `from` to `end` at the other moves the line through the edge's two ends, each
-/// moved square to the edge by its own: every point of the edge then moves by the distance that
-/// runs linearly between the two. The corners are where consecutive lines meet, as before. Two
-/// picks of one edge that move it differently are refused. Where the reaches are not all one
-/// constant, a moved loop that turns an edge over (a new edge running against its old one, or of
-/// no length) is refused rather than built folded.
-pub fn extend_each(body: &Body, at: &[Vec3], reaches: &[EdgeReach]) -> Result<Body> {
-    body.require_brep("extend")?;
-    if reaches.len() != at.len() {
-        return Err(invalid("one reach per picked edge"));
-    }
     let r = body.record();
-    let [face] = r.faces.as_slice() else { return Err(invalid("not supported yet: extending a surface of more than one face")) };
-    let (origin, du, dv) = match face.surface {
-        b::Surface::Plane { origin, u_axis, v_axis } => (v3(origin), v3(u_axis), v3(v_axis)),
-        b::Surface::PlaneThrough { origin, u_point, v_point } => (v3(origin), v3(u_point) - v3(origin), v3(v_point) - v3(origin)),
-        _ => return Err(invalid("not supported yet: extending a surface that is not planar")),
-    };
+    let (plane, rim) = flat_outline(r)?;
+    let [_, du, dv] = plane;
     // The outer loop runs counter-clockwise about the surface's natural normal.
     let n = du.cross(dv).normalized().ok_or_else(|| invalid("a planar face with no normal"))?;
-    let [b::Loop::Edges { edges: rim }] = face.loops.as_slice() else { return Err(invalid("not supported yet: extending a surface with holes")) };
     let chosen: Vec<usize> = at.iter().map(|p| edge_near(body, *p).ok_or_else(|| invalid(format!("no edge at {p}")))).collect::<Result<_>>()?;
-    // A straight edge's ends in the order its loop runs through them; `None` for a curved one.
-    let line_ends = |e: &b::Edge, forward: bool| -> Option<(Vec3, Vec3)> {
-        let b::Curve::Line { start, end } = e.curve else { return None };
-        let at_t = |t: f64| v3(start) + (v3(end) - v3(start)) * t;
-        Some(if forward { (at_t(e.interval[0]), at_t(e.interval[1])) } else { (at_t(e.interval[1]), at_t(e.interval[0])) })
-    };
-    // Whether two reaches move edge `e` alike: the same distance at each of its ends.
-    let alike = |e: usize, x: &EdgeReach, y: &EdgeReach| {
-        x.same_as(y)
-            || rim
-                .iter()
-                .find(|u| u.edge as usize == e)
-                .and_then(|u| line_ends(r.edges.get(e)?, u.forward))
-                .is_some_and(|(a, z)| x.at_ends(a, z).is_some_and(|ends| y.at_ends(a, z) == Some(ends)))
-    };
-    // each chosen edge's reach; one edge picked twice takes one reach
-    let mut reach_of: Vec<(usize, EdgeReach, Vec3)> = Vec::new();
-    for ((e, reach), p) in chosen.iter().zip(reaches).zip(at) {
-        match reach_of.iter().find(|(f, _, _)| f == e) {
-            Some((_, given, _)) if !alike(*e, given, reach) => {
-                return Err(invalid(format!("the edge at {p} is picked twice with two different distances: give each edge one")));
-            }
-            Some(_) => {}
-            None => reach_of.push((*e, *reach, *p)),
-        }
-    }
-    let one_constant = reach_of.windows(2).all(|w| matches!(w, [a, b] if a.1.same_as(&b.1))) && reach_of.iter().all(|(_, r, _)| r.is_constant());
     let m = rim.len();
     // Each edge as a line (point, direction along the loop), moved outward when chosen.
     let mut lines = Vec::with_capacity(m);
     for u in rim {
         let e = r.edges.get(u.edge as usize).ok_or_else(|| invalid("an edge reference"))?;
-        let (a, z) = line_ends(e, u.forward).ok_or_else(|| invalid("not supported yet: extending a surface with curved edges"))?;
+        let b::Curve::Line { start, end } = e.curve else { return Err(invalid("not supported yet: extending a surface with curved edges")) };
+        let at_t = |t: f64| v3(start) + (v3(end) - v3(start)) * t;
+        let (a, z) = if u.forward { (at_t(e.interval[0]), at_t(e.interval[1])) } else { (at_t(e.interval[1]), at_t(e.interval[0])) };
         let d = (z - a).normalized().ok_or_else(|| invalid("a zero-length edge"))?;
         // Outward: right of the edge seen along the normal (the face is on its left).
-        let out = d.cross(n);
-        match reach_of.iter().find(|(e, _, _)| *e == u.edge as usize) {
-            // as before: an edge not chosen moved by nothing
-            None => lines.push((a + out * 0.0, d)),
-            Some((_, reach, _)) if reach.is_constant() => lines.push((a + out * reach.start, d)),
-            Some((_, reach, p)) => {
-                // the line through both ends, each moved by its own distance
-                let (at_a, at_z) = reach.at_ends(a, z).ok_or_else(|| invalid(format!("the edge at {p} needs the point its distance starts from")))?;
-                let (a2, z2) = (a + out * at_a, z + out * at_z);
-                let d2 = (z2 - a2).normalized().ok_or_else(|| invalid(format!("the edge at {p} would shrink to nothing")))?;
-                lines.push((a2, d2));
-            }
-        }
+        let shift = if chosen.contains(&(u.edge as usize)) { distance } else { 0.0 };
+        lines.push((a + d.cross(n) * shift, d));
     }
     // Corners: where consecutive lines meet.
     let meet = |(p, d): (Vec3, Vec3), (q, e): (Vec3, Vec3)| -> Option<Vec3> {
@@ -1713,34 +1655,35 @@ pub fn extend_each(body: &Body, at: &[Vec3], reaches: &[EdgeReach]) -> Result<Bo
         let cc = c.dot(c);
         (cc >= 1e-24).then(|| p + d * ((q - p).cross(e).dot(c) / cc))
     };
-    let mut parts = Parts { tolerance: r.tolerance, ..Parts::default() };
+    let mut corners = Vec::with_capacity(m);
     for i in 0..m {
         let (Some(prev), Some(cur)) = (lines.get((i + m - 1) % m), lines.get(i)) else { continue };
-        let corner = match meet(*prev, *cur) {
-            Some(c) => c,
-            // reaches of their own: two moved lines that run side by side, apart, never meet (a
-            // line one reach moves parallel to a neighbour); lines that are one keep the vertex
-            None if !one_constant && (cur.0 - prev.0).cross(prev.1).length() > r.tolerance => {
-                return Err(invalid(
-                    "those distances leave an extended edge parallel to the edge beside it, so the two never meet: give other distances",
-                ));
-            }
-            None => cur.0,
-        };
-        parts.vertices.push(b::Vertex { point: a3(corner), tolerance: r.tolerance });
+        corners.push(a3(meet(*prev, *cur).unwrap_or(cur.0)));
     }
-    // Reaches of their own: every new edge must still run the way its old one did, with length;
-    // otherwise the loop has turned over itself. One reach for every edge keeps what it built.
-    if !one_constant {
-        for (i, (_, d)) in lines.iter().enumerate() {
-            let (Some(a), Some(z)) = (parts.vertices.get(i), parts.vertices.get((i + 1) % m)) else { continue };
-            if (v3(z.point) - v3(a.point)).dot(*d) <= r.tolerance {
-                return Err(invalid(
-                    "those distances turn the sheet's outline over itself (an edge would run backwards or shrink to nothing): give shorter or closer distances",
-                ));
-            }
-        }
-    }
+    with_outline(body, plane, rim, corners)
+}
+
+/// The plane (origin and axes, whose cross is the normal the outline runs counter-clockwise
+/// about) and the outline of a flat sheet of one face without holes, for [`extend`] and
+/// [`extend_each`]; another sheet is refused.
+fn flat_outline(r: &Brep) -> Result<([Vec3; 3], &[b::OrientedEdge])> {
+    let [face] = r.faces.as_slice() else { return Err(invalid("not supported yet: extending a surface of more than one face")) };
+    let plane = match face.surface {
+        b::Surface::Plane { origin, u_axis, v_axis } => [v3(origin), v3(u_axis), v3(v_axis)],
+        b::Surface::PlaneThrough { origin, u_point, v_point } => [v3(origin), v3(u_point) - v3(origin), v3(v_point) - v3(origin)],
+        _ => return Err(invalid("not supported yet: extending a surface that is not planar")),
+    };
+    let [b::Loop::Edges { edges: rim }] = face.loops.as_slice() else { return Err(invalid("not supported yet: extending a surface with holes")) };
+    Ok((plane, rim.as_slice()))
+}
+
+/// The flat sheet `body` (its plane and outline `rim`: [`flat_outline`]) with its outline's
+/// corners at `corners`, in the outline's order: its one face, whose edges are the old ones.
+fn with_outline(body: &Body, [origin, du, dv]: [Vec3; 3], rim: &[b::OrientedEdge], corners: Vec<[f64; 3]>) -> Result<Body> {
+    let r = body.record();
+    let m = corners.len();
+    let mut parts = Parts { tolerance: r.tolerance, ..Parts::default() };
+    parts.vertices.extend(corners.into_iter().map(|point| b::Vertex { point, tolerance: r.tolerance }));
     for i in 0..m {
         let (Some(a), Some(z)) = (parts.vertices.get(i), parts.vertices.get((i + 1) % m)) else { continue };
         let curve = b::Curve::Line { start: a.point, end: z.point };
@@ -1786,6 +1729,74 @@ pub fn extend_each(body: &Body, at: &[Vec3], reaches: &[EdgeReach]) -> Result<Bo
     });
     let (result, same) = record_body(&c.brep)?;
     with_history(result, same, h, &record::counts(&[body]))
+}
+
+/// [`extend`] with each picked edge moved by its own reach (tangency-labs/solidcraft#34041), one
+/// per point of `at`: a reach the same all along its edge moves the edge's line outward by it;
+/// one that runs from `start` at the end nearest its `from` to `end` at the other moves the line
+/// through the edge's two ends, each moved square to the edge by its own. The corners are where
+/// neighbouring lines meet. Every reach the same constant is [`extend`] by it. Two picks of one
+/// edge that move it differently are refused, and so are reaches that leave no outline
+/// ([`outline_move::OutlineMove`], which computes the move).
+pub fn extend_each(body: &Body, at: &[Vec3], reaches: &[EdgeReach]) -> Result<Body> {
+    body.require_brep("extend")?;
+    if reaches.len() != at.len() {
+        return Err(invalid("one reach per picked edge"));
+    }
+    if let [first, rest @ ..] = reaches
+        && first.is_constant()
+        && rest.iter().all(|r| r.same_as(first))
+    {
+        return extend(body, at, first.start);
+    }
+    let r = body.record();
+    let (plane, rim) = flat_outline(r)?;
+    let [_, du, dv] = plane;
+    // Side `i` of the outline is `rim`'s edge `i`, from corner `i` to the one after it.
+    let corners: Vec<[f64; 3]> = rim
+        .iter()
+        .map(|u| {
+            let e = r.edges.get(u.edge as usize).ok_or_else(|| invalid("an edge reference"))?;
+            let b::Curve::Line { .. } = e.curve else { return Err(invalid("not supported yet: extending a surface with curved edges")) };
+            let [first, last] = e.vertices;
+            let at = if u.forward { first } else { last };
+            r.vertices.get(at as usize).map(|v| v.point).ok_or_else(|| invalid("a vertex reference"))
+        })
+        .collect::<Result<_>>()?;
+    let mut moves: Vec<Option<[f64; 2]>> = vec![None; rim.len()];
+    for (p, reach) in at.iter().zip(reaches) {
+        let edge = edge_near(body, *p).ok_or_else(|| invalid(format!("no edge at {p}")))?;
+        let side = rim.iter().position(|u| u.edge as usize == edge).ok_or_else(|| invalid(format!("no edge at {p}")))?;
+        let (Some(a), Some(z)) = (corners.get(side), corners.get(side + 1).or(corners.first())) else { return Err(invalid("an edge reference")) };
+        let from = match reach.from {
+            Some(from) => from,
+            // one distance all along the edge: either end is the start
+            None if reach.is_constant() => *p,
+            None => return Err(invalid(format!("the edge at {p} needs the point its distance starts from"))),
+        };
+        let ends = outline_move::SideDistance { start: reach.start, end: reach.end, from: a3(from) }.at_ends(*a, *z);
+        // one edge picked twice takes one reach
+        match moves.get_mut(side) {
+            Some(slot @ None) => *slot = Some(ends),
+            Some(Some(given)) if *given != ends => {
+                return Err(invalid(format!("the edge at {p} is picked twice with two different distances: give each edge one")));
+            }
+            _ => {}
+        }
+    }
+    let moved = outline_move::move_sides(&corners, [a3(du), a3(dv)], &moves, r.tolerance).map_err(|e| failed(format!("extend: {e}")))?;
+    let refused = match moved {
+        OutlineMove::Moved(corners) => return with_outline(body, plane, rim, corners),
+        OutlineMove::Parallel { .. } => {
+            "those distances leave an extended edge parallel to the edge beside it, so the two never meet: give other distances"
+        }
+        OutlineMove::Folds { .. } => {
+            "those distances turn the sheet's outline over itself (an edge would run backwards or shrink to nothing): give shorter or closer distances"
+        }
+        OutlineMove::Crosses { .. } => "those distances take an extended edge across another edge of the sheet: give shorter distances",
+        OutlineMove::Collapsed { .. } => "a zero-length edge",
+    };
+    Err(invalid(refused))
 }
 
 // ---- Sheets swept from sketch curves ------------------------------------------------------
