@@ -2196,14 +2196,16 @@ pub(crate) fn built_notices(app: &SolveApp, id: Option<u64>) -> Vec<WeldNotice> 
                 "stack_differs" => {
                     let word = |name: &str| told.words.iter().find(|(n, _)| *n == name).map(|(_, w)| w.as_str());
                     let (sheets, first) = (word("sheets")?, word("first")?);
-                    let (spot, count, first_count) =
-                        (format!("{:.0}", value("spot")?), format!("{:.0}", value("count")?), format!("{:.0}", value("first_count")?));
+                    let number = |name: &str| value(name).map(|v| format!("{v:.0}"));
+                    let (spot, count) = (number("spot")?, number("count")?);
+                    let (first_spot, first_count) = (number("first_spot")?, number("first_count")?);
                     let text = tr!(
                         app,
                         "ui.weld.notice.stack_differs",
                         spot = &spot,
                         sheets = sheets,
                         count = &count,
+                        first_spot = &first_spot,
                         first = first,
                         first_count = &first_count
                     );

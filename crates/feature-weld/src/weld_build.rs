@@ -183,12 +183,13 @@ pub enum WeldNotice {
     /// out by its own length and pitch or count.
     SpansNotShown,
     /// A spot weld's spots do not all go through the same sheets (#24180 W49): spot `spot`
-    /// (1-based, in the order picked) goes through `sheets`, the first spot through `first`, each
-    /// by its part's name, top sheet first. A stack of two is 2T, of three 3T. Every spot builds
+    /// (1-based, in the order picked) goes through `sheets`, spot `first_spot`, the first that joins
+    /// a stack, through `first`, each by its part's name, top sheet first. A stack of two is 2T, of three 3T. Every spot builds
     /// on its own stack all the same.
     StackDiffers {
         spot: usize,
         sheets: Vec<String>,
+        first_spot: usize,
         first: Vec<String>,
     },
     /// A row of resistance spots along an edge (#24180 W48) lies closer than ISO 14373 recommends
@@ -655,9 +656,9 @@ impl std::fmt::Display for WeldNotice {
                 }
             },
             Self::PlugGap { gap } => write!(f, "the part below the plug weld lies {gap:.2} mm under the hole: the gap is not filled"),
-            Self::StackDiffers { spot, sheets, first } => write!(
+            Self::StackDiffers { spot, sheets, first_spot, first } => write!(
                 f,
-                "spot {spot} goes through {} sheets ({}), the first spot through {} ({})",
+                "spot {spot} goes through {} sheets ({}), spot {first_spot} through {} ({})",
                 sheets.len(),
                 sheets.join(", "),
                 first.len(),
@@ -739,9 +740,14 @@ impl WeldNotice {
             WeldNotice::HoleUnderToe { joint, part } => {
                 Some(Told { code: "hole_under_toe", values: vec![("joint", *joint as f64)], words: vec![("part", part.clone())] })
             }
-            WeldNotice::StackDiffers { spot, sheets, first } => Some(Told {
+            WeldNotice::StackDiffers { spot, sheets, first_spot, first } => Some(Told {
                 code: "stack_differs",
-                values: vec![("spot", *spot as f64), ("count", sheets.len() as f64), ("first_count", first.len() as f64)],
+                values: vec![
+                    ("spot", *spot as f64),
+                    ("count", sheets.len() as f64),
+                    ("first_spot", *first_spot as f64),
+                    ("first_count", first.len() as f64),
+                ],
                 words: vec![("sheets", sheets.join(", ")), ("first", first.join(", "))],
             }),
             WeldNotice::SpotRow { rule, value, passes } => Some(Told {
@@ -8133,18 +8139,19 @@ fn resistance_spot_site(sheets: &[&Body], face: usize, at: [f64; 3], d: f64) -> 
     }
 }
 
-/// The notices of the spots whose stack, the parts named in `orders` (one per spot, top sheet
-/// first), is not the first spot's (#24180 W49).
+/// The notices of the spots whose stack, the parts named in `orders` (each spot's number and its
+/// parts, top sheet first), is not that of the first spot there (#24180 W49). A spot that joins
+/// nothing, or is left out, is not in `orders`, so the first there need not be spot 1.
 fn stack_differs(orders: &[(usize, Vec<usize>)], parts: &[(&str, &Body)]) -> Vec<WeldNotice> {
     let names = |order: &[usize]| order.iter().filter_map(|&i| parts.get(i)).map(|(name, _)| (*name).to_owned()).collect::<Vec<_>>();
-    let Some((_, first)) = orders.first() else {
+    let Some((first_spot, first)) = orders.first() else {
         return Vec::new();
     };
     orders
         .iter()
         .skip(1)
         .filter(|(_, order)| order != first)
-        .map(|(number, order)| WeldNotice::StackDiffers { spot: *number, sheets: names(order), first: names(first) })
+        .map(|(number, order)| WeldNotice::StackDiffers { spot: *number, sheets: names(order), first_spot: *first_spot, first: names(first) })
         .collect()
 }
 
