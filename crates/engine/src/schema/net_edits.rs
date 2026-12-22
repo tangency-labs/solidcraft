@@ -275,8 +275,8 @@ pub struct RebuildResult {
 }
 
 /// Convert faces of one body to their exact NURBS forms (`surface.convert_to_nurbs`): a plane,
-/// cylinder, cone, sphere or torus face put on the B-spline surface it is, on the same
-/// parameters, its edges, trim and names kept. One undo step.
+/// cylinder, cone, sphere or torus face put on the B-spline surface it is, on the net a freeform
+/// surface.edit_face moves where it has one, its edges and names kept. One undo step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ConvertParams {

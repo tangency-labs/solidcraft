@@ -101,10 +101,11 @@ pub static COMMANDS: &[CommandSpec] = &[
              point stays where it was, so model.control_net, inspect.control_net_check and the net edits read it. The net \
              is the one model.control_net gives with edit: true and surface.edit_face moves with freeform: true, so an \
              edit saved on it holds. A plane with a hole, or other than three or four edges, has none: it is converted \
-             trimmed on the rectangle around it, which the net edits refuse. A face already on a B-spline surface is left as it is (the feature's warning \
-             says how many); a blend or sweep face is refused (code definition). A later feature that makes the body \
-             again (a thicken, a boolean, a net edit) can put a converted cylinder back on its cylinder: the shape stays \
-             exact, but its control net no longer reads. → the feature's result, plus body and \
+             trimmed on the rectangle around it, which the net edits refuse. A face already on a B-spline surface is left \
+             as it is (the feature's warning says how many); a blend or sweep face is refused (code definition). A later \
+             feature that makes the body again (a thicken, a boolean, a net edit) can put a converted cylinder back on its \
+             cylinder: the shape stays exact, but its control net no longer reads (surface.edit_face takes it with \
+             freeform: true). → the feature's result, plus body and \
              faces [{face, face_name, was (plane, cylinder, …), now (spline | rational_spline), already, exact (always \
              true: no fit, no point moved), degree {u,v}, spans {u,v}, area_mm2_before, area_mm2_after}]",
         )),
