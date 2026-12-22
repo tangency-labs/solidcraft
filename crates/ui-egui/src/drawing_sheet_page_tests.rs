@@ -544,6 +544,48 @@ fn note_tool_places_text_on_the_active_sheet() {
 }
 
 #[test]
+fn drawing_canvas_places_and_moves_views_and_notes_outside_the_sheet() {
+    let (mut h, _) = plate_sheet();
+    // Leave room on both sides of A3 with the tool panel open.
+    set_navigation_zoom(&mut h.app, 0.2);
+    h.frames(3);
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.view.base"));
+    h.frames(4);
+    let before: Vec<_> = h.app.session.drawing("drawing.inspect").unwrap().views.iter().map(|v| v.id).collect();
+    h.step(&json!({"click": on_screen(-75.0, 155.0)})).unwrap();
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+    assert_eq!(drawing.views.len(), before.len() + 1);
+    let view = drawing.views.iter().find(|v| !before.contains(&v.id)).unwrap().id;
+    assert!(drawing.view_centre(view).unwrap().x < -70.0);
+    crate::drawing_workspace::close_panel(&mut h.app);
+    settle(&mut h);
+    // Pick outside the paper, drag across its border, then back out.
+    for x in [60.0, -75.0] {
+        let centre = h.app.session.drawing("drawing.inspect").unwrap().view_centre(view).unwrap();
+        h.step(&json!({"drag": [on_screen(centre.x, centre.y), on_screen(x, centre.y)], "steps": 6})).unwrap();
+        settle(&mut h);
+        assert!((h.app.session.drawing("drawing.inspect").unwrap().view_centre(view).unwrap().x - x).abs() < 2.0);
+    }
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.note"));
+    h.frames(4);
+    let field = crate::scenario::rect_of("drawing:note:text").unwrap().center();
+    h.step(&json!({"click": [field.x, field.y]})).unwrap();
+    h.step(&json!({"text": "SPARE"})).unwrap();
+    h.step(&json!({"click": on_screen(455.0, 120.0)})).unwrap();
+    let note = h.app.session.drawing("drawing.inspect").unwrap().notes[0].id;
+    crate::drawing_workspace::close_panel(&mut h.app);
+    drag_placed(&mut h, note, ObjectKind::Note, Vec2::new(-80.0, 0.0));
+    assert!(Vec2::from(h.app.session.drawing("drawing.inspect").unwrap().notes[0].at).x < 420.0);
+    drag_placed(&mut h, note, ObjectKind::Note, Vec2::new(80.0, 0.0));
+    h.app.run("drawing.note.edit", json!({"note":solidcraft_engine::doc::ids::encode(note),"set":{"content":"CHECK"}})).unwrap();
+    let read = solidcraft_engine::doc::Document::from_json(&h.app.session.doc.to_json()).unwrap();
+    let drawing = &read.drawings[0];
+    assert!(drawing.view_centre(view).unwrap().x < -70.0);
+    assert!(Vec2::from(drawing.notes.by_id(note).unwrap().at).x > 450.0);
+    assert_eq!(drawing.notes[0].content.0, [solidcraft_engine::geom::cell::Part::Text("CHECK".into())]);
+}
+
+#[test]
 fn an_open_note_editor_preserves_external_wrap_width_changes_and_saves_an_explicit_clear() {
     use solidcraft_engine::geom::cell::HAlign;
     let (mut h, _) = plate_sheet();
@@ -1777,6 +1819,27 @@ fn a_view_waiting_for_its_first_lines_says_projecting() {
     settle(&mut h);
     assert_eq!(page(&mut h)["waiting_views"], json!([]), "none waits once they are drawn");
     assert_eq!(h.app.session.evaluation_count(), evaluations, "placing and drawing the views evaluates the model no further");
+}
+
+#[test]
+fn dimension_tool_places_text_below_the_paper() {
+    let (mut h, front) = plate_sheet();
+    set_navigation_zoom(&mut h.app, 0.2);
+    h.frames(3);
+    let first = h.app.session.drawing("drawing.inspect").unwrap().dimensions[0].id;
+    assert!(crate::drawing_workspace::start(&mut h.app, "drawing.dimension"));
+    h.frames(4);
+    click_paper(&mut h, 140.0, 175.0);
+    click_paper(&mut h, 140.0, -30.0);
+    let drawing = h.app.session.drawing("drawing.inspect").unwrap();
+    assert_eq!(drawing.dimensions.len(), 2);
+    let placed = drawing.dimensions.iter().find(|dim| dim.id != first).unwrap();
+    assert_eq!(solidcraft_engine::doc::ids::encode(placed.view), front);
+    let placed = placed.id;
+    let (text, _) = text_of(&mut h, placed);
+    assert!(text.y < 0.0, "dimension text at {text:?}");
+    h.app.run("edit.undo", json!({})).unwrap();
+    assert_eq!(h.app.session.drawing("drawing.inspect").unwrap().dimensions.len(), 1);
 }
 
 #[test]
@@ -7697,7 +7760,7 @@ fn a_pictures_own_clip_reaches_its_mark() {
         let marks = Marks::of(&scene, 1, 0.01);
         let all: Vec<&Mark> = marks.iter().collect();
         let [Mark::Picture { clip, within, .. }] = all.as_slice() else { panic!("one picture: {all:?}") };
-        assert_eq!((*clip, *within), (Some(own), own.bounds()), "{object:?}");
+        assert_eq!((*clip, *within), (Some(own), Some(own.bounds())), "{object:?}");
     }
 }
 
@@ -7851,6 +7914,33 @@ fn a_moved_views_picture_follows_it_without_a_new_upload() {
     assert_eq!(meshes.len(), 1, "drawn at its new place");
     // 10 points a millimetre: 500 to 600 points.
     assert!((meshes[0].1.min.x - 500.0).abs() < 1e-3 && (meshes[0].1.max.x - 600.0).abs() < 1e-3, "{:?}", meshes[0].1);
+}
+
+#[test]
+fn model_shading_crosses_the_paper_edge_but_respects_detail_windows() {
+    let ctx = egui::Context::default();
+    let mut pictures = PictureTextures::default();
+    let first = hand_picture(7, 10, 10, true, None);
+    let clip = Clip::Rect { min: Vec2::new(-18.0, 1.0), max: Vec2::new(-13.0, 8.0) };
+    for (kind, x0, window, left, right) in [
+        (ObjectKind::View, -20.0, None, -20.0, -10.0),
+        (ObjectKind::View, -5.0, None, -5.0, 5.0),
+        (ObjectKind::View, 95.0, None, 95.0, 105.0),
+        (ObjectKind::View, -20.0, Some(clip), -18.0, -13.0),
+        (ObjectKind::SheetImage, -5.0, None, 0.0, 5.0),
+    ] {
+        let moved = SheetPicture { grid: PixelGrid { x0, ..first.grid }, ..first.clone() };
+        pictures.sync(&ctx, &[moved], 2048);
+        let rect = Aabb2 { min: Vec2::new(x0, 0.0), max: Vec2::new(x0 + 10.0, 10.0) };
+        let mut scene = picture_scene(7, rect, 1.0, window);
+        scene.groups[0].kind = kind;
+        let marks = Marks::of(&scene, 1, 0.01);
+        let meshes = textured(&painted(&ctx, &marks, &pictures));
+        assert_eq!(meshes.len(), 1, "{kind:?} at {x0}: {:?}", marks.error);
+        let b = meshes[0].1;
+        assert!((b.min.x - 10.0 * left).abs() < 1e-3 && (b.max.x - 10.0 * right).abs() < 1e-3, "{kind:?} at {x0}: {b:?}");
+    }
+    assert_eq!(pictures.uploads, 1);
 }
 
 /// The page paints in the scene's order: a fill before a picture lies under it, one after it on it.
