@@ -1,7 +1,8 @@
 //! Text styles: alignment along and up or down, letter and line spacing, a made-up italic, a bold the font lacks, and
 //! text that follows a curve of its sketch; and text measured (`TextMetrics`) by the rule that draws it.
 
-use solidcore_record::Vec2;
+use cad_geom::det::DetMath;
+use cad_values::Vec2;
 
 use super::*;
 use crate::{CurveKind, Sketch, font_data};
@@ -107,7 +108,7 @@ fn italic_without_an_italic_face_slants_and_bold_without_a_bold_face_is_an_error
     // The built-in font has neither: its I leans 12 degrees, its top moved right by the height times tan 12°.
     let upright = extent(&styled("I", &TextStyle::default(), None));
     let slanted = extent(&styled("I", &TextStyle { italic: true, ..TextStyle::default() }, None));
-    assert!((slanted.1.x - upright.1.x - 10.0 * 12_f64.to_radians().tan()).abs() < 1e-6, "{upright:?} {slanted:?}");
+    assert!((slanted.1.x - upright.1.x - 10.0 * 12_f64.to_radians().det_tan()).abs() < 1e-6, "{upright:?} {slanted:?}");
     assert!((slanted.0.x - upright.0.x).abs() < 1e-9, "the baseline stays");
     let e = text_geometry_styled(None, "I", Vec2::ZERO, 10.0, 0.0, &TextStyle { bold: true, ..TextStyle::default() }, None).unwrap_err();
     assert!(e.to_string().contains("no bold face"), "{e}");
@@ -129,6 +130,27 @@ fn bold_in_a_variable_font_sets_its_weight_axis() {
     // A font without a weight axis still has no bold to give.
     let e = text_geometry_styled(None, "l", Vec2::ZERO, 10.0, 0.0, &TextStyle { bold: true, ..TextStyle::default() }, None).unwrap_err();
     assert!(e.to_string().contains("no bold face"), "{e}");
+}
+
+/// A line with a right-to-left character is shaped; in a variable font set Bold it is shaped at the weight its outlines
+/// are drawn at, so its letters keep the bold advances and stand where they stand in a line without that character.
+#[test]
+fn bold_in_a_variable_font_keeps_its_advances_in_a_shaped_line() {
+    let file = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../look/fonts/ibm-plex-sans/IBMPlexSans-Variable.ttf");
+    let font = file.to_string_lossy().into_owned();
+    for bold in [false, true] {
+        let style = TextStyle { bold, ..TextStyle::default() };
+        let set = |text: &str| points(&text_geometry_styled(Some(&font), text, Vec2::ZERO, 10.0, 0.0, &style, None).unwrap());
+        // The Hebrew alef (which the font lacks: its missing-glyph box) makes the line a shaped one.
+        let (plain, shaped) = (set("HOH"), set("HOH\u{5d0}"));
+        assert!(shaped.len() > plain.len(), "the alef is drawn too");
+        let moved = plain.iter().zip(&shaped).map(|(p, q)| p.dist(*q)).fold(0.0, f64::max);
+        assert!(moved < 1e-9, "bold {bold}: the letters before the alef moved by {moved} mm");
+        let (data, _) = crate::font_data_styled(Some(&font), bold, false).unwrap();
+        let m = TextMetrics::new(&data, &style).unwrap();
+        let alef = m.line_width("\u{5d0}", 10.0).unwrap();
+        assert!((m.line_width("HOH\u{5d0}", 10.0).unwrap() - m.line_width("HOH", 10.0).unwrap() - alef).abs() < 1e-9, "bold {bold}");
+    }
 }
 
 #[test]
@@ -155,7 +177,7 @@ fn text_on_a_straight_path_stands_on_it_reading_left_to_right_whichever_way_it_w
 #[test]
 fn text_on_a_circle_stands_outside_it_centred_on_top_and_inside_reversed() {
     let r = 30.0;
-    let circle: Vec<Vec2> = (0..=360).map(|i| v(r * (i as f64).to_radians().cos(), r * (i as f64).to_radians().sin())).collect();
+    let circle: Vec<Vec2> = (0..=360).map(|i| v(r * (i as f64).to_radians().det_cos(), r * (i as f64).to_radians().det_sin())).collect();
     let style = TextStyle { path: Some("c".into()), align: TextAlign::Center, ..TextStyle::default() };
     let outside = styled("TOP", &style, Some(&circle));
     // Every outline point is outside the circle (but for the O dipping below its baseline), and the text is about the top.
@@ -248,7 +270,7 @@ fn the_outlines_of_styled_texts_stay_exactly_as_they_were() {
     // Pinned before `TextMetrics` took over the layout (#4813): curves and a descender; spacing, a blank line, a made-up
     // italic and an angle; a path; glyphs the font lacks (`?`, and U+FFFF, which its character map sends to `.notdef`);
     // line breaks at both ends.
-    let arc: Vec<Vec2> = (0..=90).map(|i| v(40.0 * f64::from(i).to_radians().cos(), 40.0 * f64::from(i).to_radians().sin())).collect();
+    let arc: Vec<Vec2> = (0..=90).map(|i| v(40.0 * f64::from(i).to_radians().det_cos(), 40.0 * f64::from(i).to_radians().det_sin())).collect();
     let spaced = TextStyle { italic: true, align: TextAlign::Center, letter_spacing: 0.75, line_spacing: 1.5, ..TextStyle::default() };
     let on_arc = TextStyle { align: TextAlign::Right, path: Some("arc".into()), ..TextStyle::default() };
     let missing = TextStyle { align: TextAlign::Right, letter_spacing: -0.5, ..TextStyle::default() };
@@ -278,7 +300,7 @@ fn the_outlines_of_styled_texts_stay_exactly_as_they_were() {
 #[test]
 fn on_a_closed_curve_left_alignment_starts_at_the_top() {
     let r = 30.0;
-    let circle: Vec<Vec2> = (0..=360).map(|i| v(r * (i as f64).to_radians().cos(), r * (i as f64).to_radians().sin())).collect();
+    let circle: Vec<Vec2> = (0..=360).map(|i| v(r * (i as f64).to_radians().det_cos(), r * (i as f64).to_radians().det_sin())).collect();
     let (lo, hi) = extent(&styled("START", &TextStyle { path: Some("c".into()), ..TextStyle::default() }, Some(&circle)));
     // It runs clockwise from the top: to the right of it, coming down.
     assert!(lo.x > -1.0 && hi.x > 10.0 && hi.y > r, "{lo:?} {hi:?}");
@@ -432,5 +454,50 @@ fn hostile_lines_are_measured_as_they_are_drawn_or_refused_alike() {
             left.len() == right.len() && left.iter().zip(&right).all(|(p, q)| (*p - v(*width, 0.0)).dist(*q) <= tol),
             "{line:?} {height} {style:?}"
         );
+    }
+}
+
+#[test]
+fn missing_glyphs_are_reported_once_in_order_and_formatted_cleanly() {
+    let sk = Sketch::new();
+    let make_src = |text: &str, font: Option<&str>| LinkSource::Text {
+        text: text.into(),
+        at: Vec2::ZERO,
+        height: 10.0,
+        angle: 0.0,
+        font: font.map(str::to_string),
+        style: TextStyle::default(),
+        exprs: Default::default(),
+    };
+
+    // U+2161 'Ⅱ' is absent in built-in Liberation Sans: outlines still build, and 'Ⅱ' is reported.
+    let roman = make_src("A \u{2161} B", None);
+    let (geom, missing) = sk.text_source_geometry_with_missing(&roman).unwrap();
+    assert_eq!(geom, sk.text_source_geometry(&roman).unwrap());
+    assert_eq!(missing, ['\u{2161}']);
+    assert_eq!(
+        missing_glyph_warning(None, &missing).as_deref(),
+        Some("the font Liberation Sans has no glyph for 'Ⅱ'; missing glyphs render as '?' or placeholder")
+    );
+
+    // Repeated missing characters across lines are deduplicated in first-appearance order.
+    let repeated = make_src("a\u{5b57}b\u{2161}\u{5b57}\n\u{ffff}\u{2161}\t", None);
+    let (_, missing) = sk.text_source_geometry_with_missing(&repeated).unwrap();
+    assert_eq!(missing, ['\u{5b57}', '\u{2161}', '\u{ffff}', '\t']);
+    assert_eq!(
+        missing_glyph_warning(Some("  "), &missing).as_deref(),
+        Some("the font Liberation Sans has no glyph for '字', 'Ⅱ', '\\u{ffff}', '\\t'; missing glyphs render as '?' or placeholder")
+    );
+    assert_eq!(
+        missing_glyph_warning(Some(" CustomFont "), &['\u{2161}']).as_deref(),
+        Some("the font CustomFont has no glyph for 'Ⅱ'; missing glyphs render as '?' or placeholder")
+    );
+
+    // Clean text (including normalized CRLF line breaks) reports no missing glyphs and no warning.
+    for clean in [clean_text("A\r\nB"), "SO".to_string(), String::new()] {
+        let (geom, missing) = sk.text_source_geometry_with_missing(&make_src(&clean, None)).unwrap();
+        assert_eq!(geom, sk.text_source_geometry(&make_src(&clean, None)).unwrap());
+        assert!(missing.is_empty(), "{clean:?}: {missing:?}");
+        assert_eq!(missing_glyph_warning(None, &missing), None);
     }
 }

@@ -294,6 +294,13 @@ fn catalog_clicked_material_import_renames_conflicts_and_closing_never_assigns_b
         h.step(&json!({"click":{"handle":"library:material-name"}})).unwrap();
         h.step(&json!({"key":"A","cmd":true})).unwrap();
         h.step(&json!({"text":"Copied substrate"})).unwrap();
+        h.step(&json!({"click":{"handle":"library:search"}})).unwrap();
+        h.step(&json!({"text":"substrate"})).unwrap();
+        h.step(&json!({"key":"Enter"})).unwrap();
+        h.step(&json!({"key":"Escape"})).unwrap();
+        let Some(Kind::Appearance(state)) = h.app.dialog.as_ref().map(|dialog| &dialog.kind) else { panic!("search keys closed the tool") };
+        assert!(state.local.selected.is_some(), "filtering retained the matching material");
+        assert_eq!(state.local.material_name, "Copied substrate");
         h.step(&json!({"click":{"handle":"library:material-import"}})).unwrap();
         let mut expected = original;
         expected.name = "Copied substrate".into();

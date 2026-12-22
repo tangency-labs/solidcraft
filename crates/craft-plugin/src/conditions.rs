@@ -258,7 +258,7 @@ fn parse_condition(
             "name" => serde_json::json!({"type":"string","maxLength":255}),
             "extension" => serde_json::json!({"type":"string","maxLength":32}),
             "format" => serde_json::json!({"type":"string","maxLength":161}),
-            "size" => serde_json::json!({"type":"integer","minimum":0,"maximum":crate::MAX_IMPORT_INPUT_BYTES}),
+            "size" => serde_json::json!({"type":"integer","minimum":0}),
             _ => return Err(invalid(path, "file fact is name, extension, size or format")),
         };
         let possible = |v: &Value| crate::input::check_value(&property, v).map_err(|_| invalid(path, "invalid file fact value"));

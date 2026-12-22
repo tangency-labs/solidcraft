@@ -117,6 +117,12 @@ fn export_snapshot_refuses_what_it_cannot_write() {
     // The failing fillet is named.
     let o = export(&design, &out, &["--param", "r=50 mm"]);
     assert!(String::from_utf8_lossy(&o.stderr).contains("Fillet1"), "{}", String::from_utf8_lossy(&o.stderr));
+    // A second file is named, not left out without a word.
+    let o = export(&design, &out, &["second.sc"]);
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{stderr}");
+    assert!(stderr.contains("export-snapshot takes one design, and `second.sc` is a second one"), "{stderr}");
+    assert!(!out.exists());
     let o = cli().arg("export-snapshot").arg(&design).output().unwrap();
     assert_eq!(o.status.code(), Some(1), "--out is required");
 }

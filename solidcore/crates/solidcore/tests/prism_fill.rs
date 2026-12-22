@@ -10,8 +10,8 @@
 
 use std::f64::consts::{FRAC_PI_2, PI};
 
-use solidcore::error::Reason;
 use solidcore::error::Result;
+use solidcore::error::{Bound, Failure, Reason, Remedy};
 use solidcore::math::det;
 use solidcore::math::{Point2, Vec2};
 use solidcore::prism::fill::{
@@ -69,6 +69,7 @@ struct Case {
     face: Contour,
     second_face: Option<Contour>,
     depth: Option<f64>,
+    run_out: Option<f64>,
 }
 
 impl Default for Case {
@@ -80,6 +81,7 @@ impl Default for Case {
             face: Contour::Flat,
             second_face: None,
             depth: None,
+            run_out: None,
         }
     }
 }
@@ -103,6 +105,7 @@ fn run(c: &Case) -> Result<Filled> {
         face: c.face,
         second_face: c.second_face,
         depth: c.depth,
+        run_out: c.run_out,
     };
     fill(&Kernel::default(), &section, &options)
 }
@@ -1022,10 +1025,11 @@ fn blended_toes_where_the_sides_beyond_do_not_run_along_the_chord_are_refused() 
     };
     // no common plate normal (a T- or corner joint)
     let (l, r) = v_walls(6.0, 60.0, 0.0);
-    let (why, fit) = refused(&Case {
+    let joint = Case {
         face: blended,
         ..channel(l, r)
-    });
+    };
+    let (why, fit) = refused(&joint);
     assert_eq!(
         why,
         FillFailure::BlendedToesOffChord {
@@ -1033,6 +1037,13 @@ fn blended_toes_where_the_sides_beyond_do_not_run_along_the_chord_are_refused() 
         }
     );
     assert_eq!(fit, None);
+    // no size is the way out, so the remedy is the kind's own
+    let err = run(&joint).unwrap_err();
+    assert_eq!(
+        err.failure().and_then(Failure::remedy),
+        Some(Remedy::Unsupported),
+        "{err}"
+    );
     // offset plates too far apart in level for the blend: the right one 4 lower, an overlap of 2
     // and a crest of 1 give the right blend no circle tangent to its plate and the crest's arc
     let (l0, lb) = (p(-(G / 2.0 + 8.0 * tan(30.0)), 0.0), p(-G / 2.0, -8.0));
@@ -1516,6 +1527,89 @@ fn a_face_is_checked_against_the_walls_as_built_not_as_its_chord() {
     assert!(run(&Case {
         face: Contour::Convex { height: 3.0 },
         ..over(p(-3.0, 2.0))
+    })
+    .is_ok());
+}
+
+/// A fill's fit says which way the size must move and whether the fit itself builds: a face
+/// deeper than its walls allow is held at most to the deepest that builds, and a face shallower
+/// than the smallest arc at least to that arc, and a convex face too high at most to half a
+/// circle (a bulge of exactly 1, which builds): each met at the fit itself. The fit is each
+/// refusal's remedy, though the fill's refusals are of the kind `Unsupported`.
+#[test]
+fn a_fills_fit_says_which_way_the_size_moves_and_whether_the_fit_builds() {
+    let resize = |err: SolidError| {
+        let fit = err.fit().unwrap();
+        let remedy = err.failure().and_then(Failure::remedy);
+        assert_eq!(remedy, Some(Remedy::Resize { fit: Some(fit) }), "{err}");
+        fit
+    };
+    // a concave face 4 deep in a square groove 6 wide touches the walls (3 deep): at most
+    let square = Case {
+        face: Contour::Concave { depth: 4.0 },
+        ..channel(
+            vec![line(p(-3.0, 0.0), p(-3.0, -6.0))],
+            vec![line(p(3.0, 0.0), p(3.0, -6.0))],
+        )
+    };
+    let fit = resize(run(&square).unwrap_err());
+    assert_eq!((fit.bound, fit.inclusive), (Bound::AtMost, true));
+    assert!(fit.size < 4.0);
+    assert!(run(&Case {
+        face: Contour::Concave { depth: fit.size },
+        ..square
+    })
+    .is_ok());
+    // a face 1e-4 high or deep in a groove 2000 wide, below its smallest arc (5e-4): at least
+    let wide = channel(
+        vec![line(p(-1000.0, 0.0), p(-999.0, -6.0))],
+        vec![line(p(1000.0, 0.0), p(999.0, -6.0))],
+    );
+    for face in [
+        Contour::Concave { depth: 1e-4 },
+        Contour::Convex { height: 1e-4 },
+    ] {
+        let fit = resize(
+            run(&Case {
+                face,
+                ..wide.clone()
+            })
+            .unwrap_err(),
+        );
+        assert_eq!(
+            (fit.bound, fit.inclusive),
+            (Bound::AtLeast, true),
+            "{face:?}"
+        );
+        assert!(fit.size > 1e-4, "{face:?}");
+        let at_fit = match face {
+            Contour::Concave { .. } => Contour::Concave { depth: fit.size },
+            _ => Contour::Convex { height: fit.size },
+        };
+        assert!(run(&Case {
+            face: at_fit,
+            ..wide.clone()
+        })
+        .is_ok());
+    }
+    // a convex face 4.5 high between walls whose half toe distance is less: at most
+    let (l, r) = v_walls(6.0, 60.0, 0.0);
+    let flat = Case {
+        depth_normal: Some(Vec2::new(0.0, 1.0)),
+        ..channel(l, r)
+    };
+    let fit = resize(
+        run(&Case {
+            face: Contour::Convex { height: 4.5 },
+            ..flat.clone()
+        })
+        .unwrap_err(),
+    );
+    assert_eq!((fit.bound, fit.inclusive), (Bound::AtMost, true));
+    assert!(fit.size < 4.5);
+    assert!(run(&Case {
+        face: Contour::Convex { height: fit.size },
+        ..flat
     })
     .is_ok());
 }
@@ -2237,4 +2331,104 @@ fn a_two_level_fit_the_blends_cannot_take_is_not_offered() {
         }
     );
     assert_eq!(fit, None);
+}
+
+/// A fillet's corner: the root at the origin, the legs `z` up the left wall (x = 0) and along
+/// the right one (y = 0), the face outside up and to the right.
+fn fillet_corner(z: f64) -> Case {
+    channel(
+        vec![line(p(0.0, z), p(0.0, 0.0))],
+        vec![line(p(z, 0.0), p(0.0, 0.0))],
+    )
+}
+
+#[test]
+fn a_run_out_blends_a_fillet_s_flat_face_into_both_legs() {
+    let (z, o) = (6.0, 2.0);
+    let filled = section(&Case {
+        run_out: Some(o),
+        ..fillet_corner(z)
+    });
+    // each run-out: the circle tangent to its leg's side `o` past the toe and to the chord, here
+    // of radius o (√2 + 1), meeting the chord `o` from the toe a quarter of a half turn round
+    let r = o * (2.0_f64.sqrt() + 1.0);
+    let corner = 0.5 * o * r * (1.0 - 1.0 / 2.0_f64.sqrt());
+    let sliver = 0.5 * r * r * (PI / 4.0 - det::sin(PI / 4.0));
+    close(
+        filled.region.signed_area().unwrap().value,
+        0.5 * z * z + 2.0 * (corner - sliver),
+    );
+    // the loop: two legs, and toe, side, run-out, chord, run-out, side, toe
+    assert_eq!(filled.region.outer.segs.len(), 7);
+    // it runs out to (0, z + o) and (z + o, 0), on the parts' faces
+    for end in [p(0.0, z + o), p(z + o, 0.0)] {
+        assert!(
+            filled
+                .region
+                .outer
+                .segs
+                .iter()
+                .any(|s| s.start().distance(end) < 1e-9),
+            "{end:?}"
+        );
+    }
+}
+
+#[test]
+fn a_run_out_blends_a_convex_or_concave_fillet_face_and_grows_it() {
+    let z = 6.0;
+    for face in [
+        Contour::Convex { height: 1.0 },
+        Contour::Concave { depth: 1.0 },
+    ] {
+        let sharp = area(&Case {
+            face,
+            ..fillet_corner(z)
+        });
+        let blended = area(&Case {
+            face,
+            run_out: Some(1.5),
+            ..fillet_corner(z)
+        });
+        assert!(blended > sharp, "{face:?}: {blended} <= {sharp}");
+    }
+}
+
+#[test]
+fn a_run_out_past_half_the_face_or_on_blended_toes_is_refused() {
+    // a flat face's run-out meets the chord `o` from its toe: past half the chord (z / √2) it
+    // would cross the other's
+    let (why, fit) = refused(&Case {
+        run_out: Some(5.0),
+        ..fillet_corner(6.0)
+    });
+    assert_eq!(
+        why,
+        FillFailure::BlendedToesOffChord {
+            side: FillSide::Face
+        }
+    );
+    assert_eq!(fit, None);
+    for (face, o) in [
+        (
+            Contour::ConvexBlended {
+                height: 1.0,
+                overlap: 1.0,
+            },
+            1.0,
+        ),
+        (Contour::Flat, 0.0),
+        (Contour::Flat, f64::NAN),
+    ] {
+        let err = run(&Case {
+            face,
+            run_out: Some(o),
+            ..fillet_corner(6.0)
+        })
+        .unwrap_err();
+        assert!(
+            matches!(err, SolidError::InvalidInput { .. }),
+            "{face:?} {o}: {err:?}"
+        );
+    }
 }

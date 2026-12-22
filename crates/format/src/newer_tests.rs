@@ -457,7 +457,7 @@ fn left_out_elements_go_back_as_a_search_of_the_list_did() {
 
 /// Each path is named whole, however long the names and keys in it, while the lines that name
 /// fields fit in [`NAMED_BYTES`] together. The rest are counted in one more line, when comparing
-/// and when saving.
+/// and when saving, and so are elements that can't go back.
 #[test]
 fn paths_are_named_whole_until_the_lines_fill_16_mib_then_counted() {
     // 1 MiB, as long as the longest face name a design reads back.
@@ -498,6 +498,18 @@ fn paths_are_named_whole_until_the_lines_fill_16_mib_then_counted() {
         list.pop();
     }
     let mut expected: Vec<String> = (0..15).map(|i| format!("element {i} of `{key}`")).collect();
+    expected.push("5 more fields or elements".into());
+    assert_eq!(said.restore_into(&mut saved), expected);
+
+    // Left-out elements whose long names the list already has stay out, named and then counted.
+    let mut said = NewerFile::new("App", &newer());
+    for i in 0..20 {
+        said.keep_element("params", json!({"name": format!("{i:02}{name}")}), "element of `params`".into());
+    }
+    let mut saved = json!({"params": (0..20).map(|i| json!({"name": format!("{i:02}{name}")})).collect::<Vec<_>>()});
+    let mut expected: Vec<String> = (0..15).map(|i| format!("`params` element {i:02}{name}, replaced by what was made here")).collect();
+    assert!(expected.iter().map(String::len).sum::<usize>() <= NAMED_BYTES);
+    assert!(expected.iter().map(String::len).sum::<usize>() + expected[1].len() > NAMED_BYTES);
     expected.push("5 more fields or elements".into());
     assert_eq!(said.restore_into(&mut saved), expected);
 }

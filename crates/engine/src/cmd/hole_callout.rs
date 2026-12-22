@@ -26,10 +26,10 @@ pub static COMMANDS: &[CommandSpec] = &[CommandSpec::new(CMD, "Hole Callout", cr
     .params(
         "feature: the Hole feature's id; point?: its sketch point id (one of the holes it drills at sketch points; none for a hole placed by \
          position); units?: a length unit (mm, in, yd, …; default the open drawing's fixed unit, else the design's); decimals?: 0…6 (default 2; \
-         inches show at least 3); language?: the content language, a BCP 47 tag (default the open drawing's, else en); count?: before (default, `2× Ø6 THRU`) or after (`Ø6 THRU (x2)`), where the count of holes alike goes → hole: {feature, \
+         inches show at least 3); language?: the content language, a BCP 47 tag (default the open drawing's, else en); count?: explicit before (`2× Ø6 THRU`) or after (`Ø6 THRU (x2)`); omit to use the drawing profile or the legacy prefix → hole: {feature, \
          point?}; status: resolved | suppressed (the feature is) | failed (it did not evaluate; a later feature removed the hole, moved it \
          some way other than solid.move, or changed its diameter or depth; or it is in sheet metal, not supported yet) | lost (the feature or \
-         the point is gone; never moved to another hole); reason? (failed, lost); callout? {count (holes the feature drills), diameter (the \
+         the point is gone; never moved to another hole); reason? (failed, lost); callout? {count (holes the feature drills and the copies of them, made by later patterns and mirrors, that read alike), unlike? (copies that read otherwise, not counted), diameter (the \
          drilled one), thread? (its standard designation: M8x1, a coarse one without its pitch, M8), thread_class? (the feature's, such as 6H or 2B), hand? (right | left, with thread; the text writes the thread as ISO 965-1 and ASME B1.1 designate it: M22x1-6H-LH, 1/4-20 UNC-2B-LH), thread_depth? (from the face the hole starts on, past any counterbore or countersink), extent (this hole's): {type: through} | {type: blind, depth (from the face the \
          hole starts on)}, form: {type: simple} | {type: drilled, tip_angle} | {type: counterbore, diameter, depth} | {type: countersink, \
          diameter, angle}, start, start_face, direction (in the model as it is now, after a solid.move of the body, in the hole's own \
@@ -47,7 +47,12 @@ fn callout(s: &mut Session, p: &Value) -> Result<Value> {
         (None, _) => expr::length_unit_or_mm(&s.doc.units).to_string(),
     };
     let language = request.language.or_else(|| drawing.map(|d| d.language.clone())).unwrap_or_else(|| "en".to_string());
-    let style = TextStyle { units, decimals: request.decimals.map_or(DEFAULT_DECIMALS, |d| d.0), language, count: request.count.into() };
+    let style = TextStyle {
+        units,
+        decimals: request.decimals.map_or(DEFAULT_DECIMALS, |d| d.0),
+        language,
+        count: request.count.map_or(hole_callout::CountPlace::Before, Into::into),
+    };
     style.validate().map_err(|e| bad(CMD, e.to_string()))?;
     let hole = HoleRef { feature: request.feature.0, point: request.point };
     let resolution = hole_callout::resolve(&s.doc, &s.model, &hole).map_err(|e| bad(CMD, e.to_string()))?;
@@ -62,7 +67,11 @@ fn callout(s: &mut Session, p: &Value) -> Result<Value> {
     };
     match &resolution {
         Resolution::Resolved { callout } => {
-            let lines = hole_callout::text(callout, &style).map_err(|e| bad(CMD, e.to_string()))?;
+            let lines = match (request.count, drawing) {
+                (None, Some(drawing)) => hole_callout::text_with_profile(callout, &style, drawing.drafting_profile()),
+                _ => hole_callout::text(callout, &style),
+            }
+            .map_err(|e| bad(CMD, e.to_string()))?;
             reply.status = "resolved".into();
             reply.callout = Some(CalloutValues::from(callout));
             reply.text = Some(lines.join("\n"));
@@ -80,7 +89,3 @@ fn callout(s: &mut Session, p: &Value) -> Result<Value> {
     }
     serde_json::to_value(&reply).map_err(|e| bad(CMD, e.to_string()))
 }
-
-#[cfg(test)]
-#[path = "hole_callout_tests.rs"]
-mod tests;

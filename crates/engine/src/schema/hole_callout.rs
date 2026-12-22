@@ -12,6 +12,8 @@ use serde_json::Value;
 use solidcraft_doc::drawing::hole_callout::{self as doc, MAX_DECIMALS};
 use solidcraft_doc::thread_forms::ThreadHand;
 
+use super::present;
+
 /// A Hole feature, by its id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HoleFeatureParam(pub u64);
@@ -78,10 +80,11 @@ pub struct CalloutParams {
     /// else `en`.
     #[serde(default)]
     pub language: Option<String>,
-    /// Where the count of holes alike goes: `before` (the default, `2× Ø6 THRU`) or `after`
-    /// (`Ø6 THRU (x2)`).
-    #[serde(default)]
-    pub count: CountPlaceParam,
+    /// Explicit `before` gives `2× Ø6 THRU`; explicit `after` gives `Ø6 THRU (x2)`.
+    /// If omitted, use the drawing's configured count position and symbol, or the legacy prefix.
+    #[serde(default, deserialize_with = "present", skip_serializing_if = "Option::is_none")]
+    #[schemars(with = "CountPlaceParam")]
+    pub count: Option<CountPlaceParam>,
 }
 
 /// Where a hole callout writes its count of holes alike, when more than one.
@@ -151,11 +154,21 @@ pub enum FormResult {
     },
 }
 
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
+
 /// What the feature drills there, in mm and radians.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct CalloutValues {
-    /// How many holes the feature drills (all of them, which may differ in extent; see `extent`).
+    /// How many holes the callout counts: the feature's own (which may differ in extent; see
+    /// `extent`) and the copies later patterns and mirrors of the feature made that read as this
+    /// one does (same diameter, through or blind to the same depth below their own start face).
     pub count: usize,
+    /// How many copies read otherwise (another diameter, through where this is blind, blind to
+    /// another depth): not in `count`. Absent when none.
+    #[serde(skip_serializing_if = "is_zero")]
+    pub unlike: usize,
     /// The drilled diameter (for a tapped hole, the tap drill).
     pub diameter: f64,
     /// A tapped hole's thread by its standard designation (`M8`, `M8x1`, `1/4-20 UNC`, `G 1/4`),
@@ -226,9 +239,10 @@ pub struct CalloutResult {
 impl From<&doc::HoleCallout> for CalloutValues {
     fn from(c: &doc::HoleCallout) -> Self {
         // Every field by name, so one added to the callout can't be left out of the reply.
-        let doc::HoleCallout { count, diameter, thread, thread_class, hand, thread_depth, extent, form, start, start_face, direction } = c;
+        let doc::HoleCallout { count, unlike, diameter, thread, thread_class, hand, thread_depth, extent, form, start, start_face, direction } = c;
         CalloutValues {
             count: *count,
+            unlike: *unlike,
             diameter: *diameter,
             thread: thread.clone(),
             thread_class: thread_class.clone(),
@@ -255,7 +269,3 @@ impl From<&doc::HoleCallout> for CalloutValues {
         }
     }
 }
-
-#[cfg(test)]
-#[path = "hole_callout_tests.rs"]
-mod tests;

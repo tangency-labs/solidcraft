@@ -143,22 +143,100 @@ fn a_parabola_and_its_degree_elevated_cubic_have_the_closed_form_length() {
         // int_0^0.5 of the same speed: t = s / 2
         0.5 * quadratic_root_integral(a * 0.25, b * 0.5, c)
     };
-    // asked 1e-9 wide: below the floor its rounding allows over the pieces it needs
-    // (a few 1e-9), so refused, naming that floor
-    match split.length_bound(&k, &Extent1d::from_min_max(0.0, 0.5), 1e-9) {
-        Err(SolidError::Failed(f)) => match f.reason {
-            Reason::Curve(CurveFailure::LengthBelowFloor { asked, floor, .. }) => {
-                assert_eq!(asked, 1e-9);
-                assert!(floor > 1e-9 && floor < 1e-8, "{floor}");
-            }
-            other => panic!("another reason: {other:?}"),
-        },
-        other => panic!("not refused: {other:?}"),
+    // asked 1e-9 wide: the cubic's pieces are enclosed by Simpson's rule as the parabola's
+    // are, so it needs as few, each carrying its rounding: the floor is the parabola's, a few
+    // 1e-11 over the whole curve (`a_bracket_asked_below_its_floor_is_refused_naming_it`), and
+    // the bracket reaches 1e-9 (the tangent cone alone needed so many pieces that their
+    // rounding, a few 1e-9, refused it)
+    let narrow = split
+        .length_bound(&k, &Extent1d::from_min_max(0.0, 0.5), 1e-9)
+        .unwrap();
+    assert!(narrow.upper - narrow.lower <= 1e-9, "{narrow:?}");
+    for bracket in [first_half, narrow] {
+        assert!(
+            bracket.lower <= half && half <= bracket.upper,
+            "{half} {bracket:?}"
+        );
     }
-    assert!(
-        first_half.lower <= half && half <= first_half.upper,
-        "{half} {first_half:?}"
-    );
+}
+
+/// A quarter circle of radius `r` as the rational quadratic `H0 = (r, 0, 0; 1)`, `H1 = (r s, r s,
+/// 0; s)`, `H2 = (0, r, 0; 1)` (`s = cos 45°`, homogeneous), raised to a rational cubic by
+/// elevating its homogeneous points (`Q1 = (H0 + 2 H1) / 3`, `Q2 = (2 H1 + H2) / 3`): the same
+/// curve, so its length is still `π r / 2`, now enclosed through the cubic's speed.
+#[test]
+fn a_quarter_circle_raised_to_a_rational_cubic_is_its_radius_times_its_angle() {
+    let k = Kernel::default();
+    let r = 7.5;
+    let s = std::f64::consts::FRAC_1_SQRT_2;
+    for centre in [[0.0, 0.0, 0.0], [100.0, -50.0, 20.0]] {
+        let at =
+            |x: f64, y: f64, w: f64| [w * (centre[0] + x), w * (centre[1] + y), w * centre[2], w];
+        let (h0, h1, h2) = (at(r, 0.0, 1.0), at(r, r, s), at(0.0, r, 1.0));
+        let third = |a: [f64; 4], b: [f64; 4]| [0, 1, 2, 3].map(|i| (a[i] + 2.0 * b[i]) / 3.0);
+        let cpts = [h0, third(h0, h1), third(h2, h1), h2]
+            .iter()
+            .map(|q| CPoint::new(q[0], q[1], q[2], q[3]))
+            .collect();
+        let nurb = Nurb::new(cpts, 3, vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0]).unwrap();
+        let c = Curve::from(BSplineCurve::from_gw_nurb(3, &nurb));
+        let exact = 0.5 * std::f64::consts::PI * r;
+        assert_holds(
+            &format!("rational cubic arc at {centre:?}"),
+            &c,
+            &k,
+            exact,
+            1e-8,
+        );
+    }
+}
+
+/// A helix of radius 10 rising 40 over 10 turns, as the kernel's cubic B-spline: its bracket
+/// narrows to the model's tolerance, 1e-5, where Plane Along Path places a plane by arc length.
+/// Halved by the tangent cone alone (each halving narrowing its bracket only 4 times) it reached
+/// 1e-4 at the piece cap and was refused. Its fitted length has no closed form, so the bracket is
+/// checked against an inscribed polyline of its own points, which is no longer than the curve.
+/// The longest helix the kernel makes, 124 turns, narrows the same way.
+#[test]
+fn a_helix_of_many_turns_narrows_to_the_model_tolerance() {
+    let k = Kernel::default();
+    for turns in [10.0, 124.0] {
+        let helix = curves::create_helix(&curves::HelixParams {
+            origin: Point3::new(0.0, 0.0, 0.0),
+            height: 40.0,
+            radius_start: 10.0,
+            radius_end: 10.0,
+            num_turns: turns,
+            right_handed: true,
+            tolerance: 40.0 * 1e-6,
+        })
+        .unwrap();
+        let c = Curve::from(helix);
+        let ivl = c.natural_interval();
+        let b = c.length_bound(&k, &ivl, 1e-5).unwrap();
+        println!(
+            "LEN helix {turns} turns {b:?} width={:e}",
+            b.upper - b.lower
+        );
+        assert!(b.upper - b.lower <= 1e-5, "{turns}: {b:?}");
+        let n = 20_000;
+        let (lo, hi) = (ivl.min(), ivl.max());
+        let points: Vec<Point3> = (0..=n)
+            .map(|i| {
+                c.evaluate_point(&k, lo + (hi - lo) * f64::from(i) / f64::from(n))
+                    .unwrap()
+            })
+            .collect();
+        let polyline: f64 = points.windows(2).map(|w| (w[1] - w[0]).length()).sum();
+        // (the polyline's own rounding, a few ulps of each of its n segments, far below 1e-9)
+        assert!(polyline <= b.upper + 1e-9, "{turns}: {polyline} past {b:?}");
+        // the true helix's length, which the fit is within 4e-5 of, as a coarse cross-check
+        let helix_length = turns * det::hypot(2.0 * std::f64::consts::PI * 10.0, 40.0 / turns);
+        assert!(
+            (b.lower - helix_length).abs() < 1e-3 * helix_length,
+            "{turns}: {helix_length} {b:?}"
+        );
+    }
 }
 
 /// The floor a refusal names: asked for a bracket 0 wide, a curve is halved until its widest
@@ -266,29 +344,24 @@ fn cone_arc() -> Curve {
     Curve::from(BSplineCurve::from_gw_nurb(3, &nurb))
 }
 
-/// The floor law (#14434): halving stops where the widest piece's narrowable part `g`, about
-/// `kappa c^3` for a piece of chord `c`, is no more than its rounding `r`; with `x = g / r` in
-/// `(1/8, 1]` there (a halving divides `g` by 8), the floor over a length `L` is `L (kappa
-/// r^2)^(1/3) (1 + x) / x^(1/3)`, the last factor within `[1.89, 2.25]`. So the floor goes as
-/// `r^(2/3)`. #3184 bounded a blossom level by `gamma_3 (1 + 6 K / S) 2 M`: on this arc (`p`
-/// 2, `K / S` 5) the points' rounding `375 u M`; #14434 by `gamma_(9p+3) M`, `21 u M`. Its
-/// floor is then #3184's, 9.672e-8 at 10784 pieces (measured, 3184-12), times `(21 /
-/// 375)^(2/3)`, within the ratio of the last factor's ends, `[0.84, 1.19]`; and a bracket a
-/// thousandth of the corner's tolerance (4e-5) wide, which #3184 refused, is certified.
+/// The cone frustum's quarter arc has length `π r / 2`. Certify it within `1e-9` mm,
+/// well below the model tolerance, and still refuse a zero-width request: `π r / 2`
+/// cannot be represented exactly as a binary float.
 #[test]
-fn the_cone_frustum_arc_floor_follows_the_floor_law() {
+fn the_cone_frustum_arc_certifies_its_closed_form_length() {
     let k = Kernel::default();
     let arc = cone_arc();
     let ivl = Extent1d::from_min_max(1.0, 1.25);
     let rt = 10.0 - 6.0 * det::tan(std::f64::consts::PI / 6.0);
     let exact = 0.5 * std::f64::consts::PI * rt;
-    let b = arc.length_bound(&k, &ivl, 4e-8).unwrap();
+    let width = 1e-9;
+    let b = arc.length_bound(&k, &ivl, width).unwrap();
     println!(
         "LEN cone arc exact={exact} {b:?} width={:e}",
         b.upper - b.lower
     );
     assert!(b.lower <= exact && exact <= b.upper, "{exact} not in {b:?}");
-    assert!(b.upper - b.lower <= 4e-8, "{b:?}");
+    assert!(b.upper - b.lower <= width, "{b:?}");
     let (floor, pieces) = match arc.length_bound(&k, &ivl, 0.0) {
         Err(SolidError::Failed(f)) => match f.reason {
             Reason::Curve(CurveFailure::LengthBelowFloor { floor, pieces, .. }) => (floor, pieces),
@@ -296,14 +369,34 @@ fn the_cone_frustum_arc_floor_follows_the_floor_law() {
         },
         other => panic!("not refused: {other:?}"),
     };
-    let predicted = 9.672_260_325_999_105e-8 * det::powf(21.0_f64 / 375.0, 2.0 / 3.0);
-    println!("FLOOR cone arc floor={floor:e} pieces={pieces} predicted={predicted:e}");
-    let ratio = floor / predicted;
-    assert!(
-        (0.84..=1.19).contains(&ratio),
-        "floor {floor:e}, predicted {predicted:e}"
-    );
+    println!("FLOOR cone arc floor={floor:e} pieces={pieces}");
+    assert!(floor > 0.0 && floor <= width, "floor {floor:e}");
     assert!(pieces <= MAX_PIECES, "{pieces}");
+}
+
+#[test]
+fn the_quadratic_length_limit_keeps_its_piece_budget() {
+    let k = Kernel::default();
+    let curve = spline(
+        &[[0.0, 0.0, 0.0], [0.5, 0.1, 0.0], [1.0, 0.0, 0.0]],
+        2,
+        &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    );
+    // The integral of sqrt(1 + 0.2² (1 - 2t)²) is about 1.00662723, below the limit.
+    let interval = curve.natural_interval();
+    let limit = 1.006629;
+    assert_eq!(
+        curve
+            .proved_length_at_most(&k, &interval, limit, 64)
+            .unwrap(),
+        None
+    );
+    assert_eq!(
+        curve
+            .proved_length_at_most(&k, &interval, limit, MAX_PIECES)
+            .unwrap(),
+        Some(true)
+    );
 }
 
 /// Asking whether the length is at most a limit is settled from the enclosure, where asking for a
@@ -386,4 +479,48 @@ fn a_length_limit_is_settled_from_the_enclosure_where_narrowing_to_it_is_not() {
         None,
         "a degenerate curve settles neither, and stops at the pieces allowed"
     );
+}
+
+#[test]
+fn a_length_limit_proof_observes_cancellation_during_refinement() {
+    let mut k = Kernel::default();
+    let parabola = spline(
+        &[[0.0, 0.0, 0.0], [1.0, 2.0, 0.0], [3.0, 0.0, 0.0]],
+        2,
+        &[0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+    );
+    let ivl = parabola.natural_interval();
+    // The exact length lies inside the initial chord/tangent-cone enclosure,
+    // so this limit requires refinement rather than settling at the first poll.
+    let exact = quadratic_root_integral(68.0, -56.0, 20.0);
+    let token = solidcore::kernel::CancelToken::after_polls(2);
+    k.set_cancel_token(token.clone());
+    let error = parabola
+        .proved_length_at_most(&k, &ivl, exact, MAX_PIECES)
+        .unwrap_err();
+    assert!(error.is_cancelled());
+    assert_eq!(token.polls(), Some(2));
+
+    k.clear_cancel_token();
+    // Limits below and above the exact length retain their certified answers.
+    for (limit, expected) in [(0.5 * exact, false), (2.0 * exact, true)] {
+        assert_eq!(
+            parabola
+                .proved_length_at_most(&k, &ivl, limit, MAX_PIECES)
+                .unwrap(),
+            Some(expected)
+        );
+    }
+}
+
+#[test]
+fn a_narrow_length_proof_observes_cancellation_during_refinement() {
+    let mut k = Kernel::default();
+    let arc = cone_arc();
+    let interval = Extent1d::from_min_max(1.0, 1.25);
+    let token = solidcore::kernel::CancelToken::after_polls(3);
+    k.set_cancel_token(token.clone());
+    let error = arc.length_bound(&k, &interval, 0.0).unwrap_err();
+    assert!(error.is_cancelled());
+    assert_eq!(token.polls(), Some(3));
 }

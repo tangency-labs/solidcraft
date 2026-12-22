@@ -1,6 +1,7 @@
 //! Explicit assembly Move: only the selected part's allowed joint axes are shown. Distances
 //! and angles are relative to the current drag, and each drag is one cancellable undo step.
-use solidcore_record::Vec3;
+use cad_geom::det::DetMath;
+use cad_values::Vec3;
 use solidcraft_engine::geom::prelude::*;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -31,7 +32,6 @@ pub(crate) struct Mode {
     path: Vec<u64>,
     axes: Vec<joints::MotionAxis>,
     drag: Option<Drag>,
-    radii: BTreeMap<(u64, usize), f64>,
     local_anchor: Vec3,
     doc: Arc<Document>,
 }
@@ -49,7 +49,6 @@ struct Drag {
     anchor_raw: f64,
     anchor_value: f64,
     fine: bool,
-    radius: f64,
     actual: f64,
     frames: Frames,
 }
@@ -60,7 +59,10 @@ enum Frames {
     /// release applies the last value as one `joint.drive`.
     Shown(Box<Shown>),
     /// Each frame runs `joint.drive` directly on the live design (e.g. with contact sets on).
-    Applied { step: Option<Arc<Document>>, checkpoint: Option<u64> },
+    /// `step`: the drag's undo step once a frame put it on top of the history, as the history's
+    /// length then and the design the step goes back to. The length tells it from an earlier step
+    /// that goes back to the same design: hiding or showing something leaves the design as it was.
+    Applied { step: Option<(usize, Arc<Document>)>, checkpoint: Option<u64> },
 }
 
 #[derive(Clone, Debug)]
@@ -162,15 +164,7 @@ pub(crate) fn begin(app: &mut SolveApp, occurrence: u64) -> bool {
         })
         .unwrap_or_else(|| apply_point(&world, Vec3::ZERO));
     let Some(inverse) = mat_inverse(&world) else { return false };
-    let mut mode = Mode {
-        occurrence,
-        path,
-        axes: Vec::new(),
-        drag: None,
-        radii: BTreeMap::new(),
-        local_anchor: apply_point(&inverse, anchor),
-        doc: app.session.doc.clone(),
-    };
+    let mut mode = Mode { occurrence, path, axes: Vec::new(), drag: None, local_anchor: apply_point(&inverse, anchor), doc: app.session.doc.clone() };
     mode.refresh(app);
     if mode.axes.is_empty() {
         return false;
@@ -185,8 +179,7 @@ pub(crate) fn begin(app: &mut SolveApp, occurrence: u64) -> bool {
 }
 
 impl Mode {
-    /// Reads the handles again from the design as it is now: the joint axes the part can move on
-    /// and, for each, how far the part's bodies reach from it, which its arrows are sized by.
+    /// Update the joint axes and anchor for the selected placement.
     fn refresh(&mut self, app: &SolveApp) {
         self.axes = joints::motion_axes(&app.session.doc, &app.session.model.state(), self.occurrence, &self.path);
         let anchor = apply_point(&placed_world(&app.session.doc, self.occurrence, &self.path), self.local_anchor);
@@ -194,34 +187,6 @@ impl Mode {
         for a in &mut self.axes {
             a.origin += a.axis * (anchor - a.origin).dot(a.axis);
         }
-        let names: BTreeSet<_> = app
-            .session
-            .doc
-            .body_frames_with_source(&app.session.model.state())
-            .into_iter()
-            // The copy the handles are on, when they are on one of several: another copy can be
-            // anywhere, and would size the handles by how far away it stands.
-            .filter(|(_, _, _, path, _)| if self.path.is_empty() { path.last() == Some(&self.occurrence) } else { *path == self.path })
-            .map(|(name, ..)| name)
-            .collect();
-        let world = crate::open_meshing::session_world(&app.session);
-        self.radii = self
-            .axes
-            .iter()
-            .map(|a| {
-                let mut extent = 0.0_f64;
-                for body in world.bodies.iter().filter(|b| names.contains(&b.name)) {
-                    let mesh = body.mesh();
-                    for p in mesh.positions.iter().step_by((mesh.positions.len() / 1024).max(1)) {
-                        let radius = (*p - a.origin).cross(a.axis).len();
-                        if radius.is_finite() {
-                            extent = extent.max(radius);
-                        }
-                    }
-                }
-                ((a.joint, a.index), extent)
-            })
-            .collect();
         self.doc = app.session.doc.clone();
     }
 }
@@ -396,16 +361,17 @@ fn basis(axis: Vec3) -> Option<(Vec3, Vec3)> {
 
 fn mm_per_px(proj: &Proj, origin: Vec3) -> Option<f64> {
     let c = proj.to_screen(origin)?;
-    let u = proj.ray(c).1.any_perp().normalized()?;
-    let pixels = f64::from(c.distance(proj.to_screen(origin + u)?));
+    // A camera-right step keeps the same depth, even off-centre in perspective.
+    let (right, _, _) = proj.cam.basis();
+    let pixels = f64::from(c.distance(proj.to_screen(origin + right)?));
     (pixels.is_finite() && pixels > 1e-8).then_some(1.0 / pixels)
 }
 
-fn radius(app: &SolveApp, proj: &Proj, a: &joints::MotionAxis) -> Option<f64> {
+const HANDLE_RADIUS_POINTS: f64 = 128.0;
+
+fn radius(proj: &Proj, a: &joints::MotionAxis) -> Option<f64> {
     let scale = mm_per_px(proj, a.origin)?;
-    let extent = app.viewport.joint_handles.as_ref()?.radii.get(&(a.joint, a.index)).copied().unwrap_or(0.0);
-    // Keep the arcs outside the part even when zoomed in.
-    Some((extent + scale * 18.0).max(scale * 72.0))
+    Some(scale * HANDLE_RADIUS_POINTS)
 }
 
 fn arc(proj: &Proj, a: &joints::MotionAxis, radius: f64, start: f64, sweep: f64) -> Vec<Pos2> {
@@ -413,7 +379,7 @@ fn arc(proj: &Proj, a: &joints::MotionAxis, radius: f64, start: f64, sweep: f64)
     (0..=72)
         .filter_map(|i| {
             let th = (start + f64::from(i) * sweep / 72.0).to_radians();
-            proj.to_screen(a.origin + (u * th.cos() + v * th.sin()) * radius)
+            proj.to_screen(a.origin + (u * th.det_cos() + v * th.det_sin()) * radius)
         })
         .collect()
 }
@@ -498,7 +464,7 @@ fn hit(app: &SolveApp, proj: &Proj, p: Pos2) -> Option<joints::MotionAxis> {
         .iter()
         .rev()
         .filter_map(|a| {
-            let r = radius(app, proj, a)?;
+            let r = radius(proj, a)?;
             let distance = arrows(proj, a, r).iter().map(|arrow| arrow.distance(p)).fold(f32::INFINITY, f32::min);
             (distance < 12.0).then_some((distance, a))
         })
@@ -530,7 +496,7 @@ fn polar(proj: &Proj, p: Pos2, a: &joints::MotionAxis) -> Option<(f64, f64)> {
     if q.len() < mm_per_px(proj, a.origin)? * 6.0 {
         return None;
     }
-    Some((q.dot(v).atan2(q.dot(u)), q.len()))
+    Some((q.dot(v).det_atan2(q.dot(u)), q.len()))
 }
 
 /// Starts a drag when `p` is on a handle: keeps the joint's value, where the part stands and
@@ -541,7 +507,7 @@ pub(crate) fn start_drag(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
     let initial = joints::joint_values(&app.session.doc.active_assembly().assembly).get(&axis.joint).and_then(|q| q.get(axis.index)).copied();
     let Some(initial) = initial else { return false };
     let start = if axis.angular { polar(proj, p, &axis).map(|q| q.0) } else { along(proj, p, &axis) };
-    let (Some(start), Some(radius)) = (start, radius(app, proj, &axis)) else { return false };
+    let Some(start) = start else { return false };
     let frames = if on_the_design(app) {
         let checkpoint = app.session.execute("edit.checkpoint", &json!({})).ok().and_then(|v| v["checkpoint"].as_u64());
         Frames::Applied { step: None, checkpoint }
@@ -570,7 +536,6 @@ pub(crate) fn start_drag(app: &mut SolveApp, proj: &Proj, p: Pos2) -> bool {
         anchor_raw: 0.0,
         anchor_value: 0.0,
         fine: false,
-        radius,
         actual: 0.0,
         frames,
     });
@@ -582,12 +547,12 @@ fn wrapped(angle: f64) -> f64 {
 }
 
 impl Drag {
-    fn rotate(&mut self, angle: f64, distance: f64, coarse: f64, fine: f64) -> f64 {
+    fn rotate(&mut self, angle: f64, distance: f64, radius: f64, coarse: f64, fine: f64) -> f64 {
         self.raw += wrapped(angle - self.last);
         self.last = angle;
         // Hysteresis prevents flicker at the 2-radius boundary. Rebase at a switch, so
         // moving radially changes precision without moving the part or losing its pose.
-        let next = if self.fine { distance > self.radius * 1.85 } else { distance > self.radius * 2.15 };
+        let next = if self.fine { distance > radius * 1.85 } else { distance > radius * 2.15 };
         if next != self.fine {
             self.fine = next;
             self.anchor_raw = self.raw;
@@ -616,7 +581,9 @@ pub(crate) fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
             app.viewport.joint_handles = Some(mode);
             return;
         }
-        Frames::Applied { step, .. } if step.as_ref().is_some_and(|doc| !app.session.undo.last().is_some_and(|s| Arc::ptr_eq(&s.doc, doc))) => {
+        Frames::Applied { step: Some((len, doc)), .. }
+            if !(app.session.undo.len() == *len && app.session.undo.last().is_some_and(|s| Arc::ptr_eq(&s.doc, doc))) =>
+        {
             mode.drag = Some(d);
             app.viewport.joint_handles = Some(mode);
             end_drag(app);
@@ -625,7 +592,10 @@ pub(crate) fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
         _ => {}
     }
     let amount = if d.axis.angular {
-        polar(proj, p, &d.axis).map(|(a, r)| d.rotate(a, r, app.preferences.joint_rotation_coarse, app.preferences.joint_rotation_fine))
+        polar(proj, p, &d.axis).and_then(|(a, r)| {
+            radius(proj, &d.axis)
+                .map(|handle_radius| d.rotate(a, r, handle_radius, app.preferences.joint_rotation_coarse, app.preferences.joint_rotation_fine))
+        })
     } else {
         along(proj, p, &d.axis).map(|v| v - d.start)
     };
@@ -677,7 +647,8 @@ pub(crate) fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
                             }
                             app.session.undo.push(own_step);
                         } else if pushed {
-                            *step = app.session.undo.last().map(|s| s.doc.clone());
+                            let undo = &app.session.undo;
+                            *step = undo.last().map(|s| (undo.len(), s.doc.clone()));
                         }
                         if let Ok(reply) = reply
                             && let Some(why) = crate::dialogs_assembly::drive_stop(&reply)
@@ -698,7 +669,7 @@ pub(crate) fn to(app: &mut SolveApp, proj: &Proj, p: Pos2) {
                 let delta = mat_mul(&now, &inv);
                 let (u, v) = basis(d.axis.axis).unwrap_or((Vec3::X, Vec3::Y));
                 let turn = solidcraft_engine::doc::apply_vector(&delta, u);
-                d.actual += turn.dot(v).atan2(turn.dot(u));
+                d.actual += turn.dot(v).det_atan2(turn.dot(u));
             }
         } else {
             d.actual = (apply_point(&now, Vec3::ZERO) - apply_point(&d.world, Vec3::ZERO)).dot(d.axis.axis);
@@ -768,7 +739,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
         mode.axes.clone()
     };
     for a in &axes {
-        let Some(r) = radius(app, proj, a) else { continue };
+        let Some(r) = radius(proj, a) else { continue };
         let hot = mode.drag.as_ref().is_some_and(|d| d.axis.joint == a.joint && d.axis.index == a.index)
             || hover.as_ref().is_some_and(|d| d.joint == a.joint && d.index == a.index);
         let color = if hot { tk.joint_manipulator.gamma_multiply(1.2) } else { tk.joint_manipulator };
@@ -794,8 +765,10 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
     if let Some(d) = &mode.drag {
         crate::tool_modifiers::set_manipulator_dragging(true);
         if d.axis.angular {
-            let guide = arc(proj, &d.axis, d.radius * 2.0, 0.0, 360.0);
-            painter.add(Shape::dashed_line(&guide, Stroke::new(1.2, tk.joint_manipulator), 5.0, 4.0));
+            if let Some(handle_radius) = radius(proj, &d.axis) {
+                let guide = arc(proj, &d.axis, handle_radius * 2.0, 0.0, 360.0);
+                painter.add(Shape::dashed_line(&guide, Stroke::new(1.2, tk.joint_manipulator), 5.0, 4.0));
+            }
             if let (Some(c), Some(p)) = (proj.to_screen(d.axis.origin), pointer) {
                 painter.add(Shape::dashed_line(&[c, p], Stroke::new(1.0, tk.joint_manipulator), 4.0, 4.0));
             }
@@ -859,6 +832,7 @@ pub(crate) fn show(app: &mut SolveApp, ui: &mut egui::Ui, painter: &egui::Painte
 mod tests {
     use super::*;
     use crate::{scenario::Harness, test_support::play};
+    use cad_geom::det::DetMath;
 
     fn assembly(kind: &str, axis: Vec3, reverse: bool) -> (Harness, u64) {
         let mut h = Harness::new();
@@ -897,7 +871,7 @@ mod tests {
     }
     fn angle_point(h: &Harness, axis: &joints::MotionAxis, rad: f64, deg: f64) -> Pos2 {
         let (u, v) = basis(axis.axis).unwrap();
-        projection(h).to_screen(axis.origin + (u * deg.to_radians().cos() + v * deg.to_radians().sin()) * rad).unwrap()
+        projection(h).to_screen(axis.origin + (u * deg.to_radians().det_cos() + v * deg.to_radians().det_sin()) * rad).unwrap()
     }
     fn drag_data(h: &Harness) -> &Drag {
         h.app.viewport.joint_handles.as_ref().unwrap().drag.as_ref().unwrap()
@@ -912,14 +886,13 @@ mod tests {
         h.frames(3);
         let a = h.app.viewport.joint_handles.as_ref().unwrap().axes[0].clone();
         let proj = projection(&h);
-        let r = radius(&h.app, &proj, &a).unwrap();
+        let r = radius(&proj, &a).unwrap();
         let on_handle = proj.to_screen(a.origin + a.axis * r * 0.7).unwrap();
         assert!(owns_pointer(&h.app, &proj, on_handle));
-        let near = crate::test_support::lit_alike_around(&h, on_handle, |p| owns_pointer(&h.app, &proj, p));
-        assert!(near.len() >= 2, "the handle lies over something larger than it: {near:?}");
-        move_to(&mut h, near[0]);
+        let off_handle = on_handle + vec2(0.0, 80.0);
+        assert!(!owns_pointer(&h.app, &proj, off_handle));
+        move_to(&mut h, off_handle);
         assert!(h.app.viewport.quiet_motion.is_some(), "a still view, only hovered");
-        assert!(crate::viewport::follow_pointer_without_frame(&mut h.app, &h.ctx, near[1]), "the same item, off the handles");
         assert!(!crate::viewport::follow_pointer_without_frame(&mut h.app, &h.ctx, on_handle), "onto a handle");
     }
 
@@ -928,7 +901,7 @@ mod tests {
         let (mut h, _) = assembly("revolute", Vec3::Z, false);
         assert!(!visible(&h.app));
         assert!(
-            crate::workspace::layout("ASSEMBLE", "POSITION", &solidcraft_engine::command_specs())
+            crate::workspace::layout("ASSEMBLE", "POSITION", &solidcraft_engine_app::command_specs())
                 .unwrap()
                 .0
                 .iter()
@@ -949,7 +922,8 @@ mod tests {
         h.frames(2);
         let item =
             crate::context_menu::items(&h.app, &crate::context_menu::Target::Viewport).into_iter().find(|i| i.id == "occurrence.move").unwrap();
-        assert_eq!(item.label, "Move");
+        // Named as the panel it opens for a part without joints, and as in the Browser (#33258).
+        assert_eq!(item.label, "Move/Copy");
         crate::context_menu::run_item(&mut h.app, &item, Pos2::ZERO);
         h.frames(3);
         assert!(visible(&h.app));
@@ -969,7 +943,7 @@ mod tests {
         let a = axes[0].clone();
         assert!(!a.angular && a.axis.dot(Vec3::X) > 0.999);
         let proj = projection(&h);
-        let r = radius(&h.app, &proj, &a).unwrap();
+        let r = radius(&proj, &a).unwrap();
         let start = a.origin + a.axis * r * 0.7;
         let from = proj.to_screen(start).unwrap();
         let to = proj.to_screen(start + a.axis * 30.).unwrap();
@@ -1003,7 +977,7 @@ mod tests {
             h.app.start("occurrence.move");
             h.frames(3);
             let a = h.app.viewport.joint_handles.as_ref().unwrap().axes[0].clone();
-            let r = radius(&h.app, &projection(&h), &a).unwrap();
+            let r = radius(&projection(&h), &a).unwrap();
             let from = angle_point(&h, &a, r, 180.);
             let near = angle_point(&h, &a, r, 180. + coarse * 0.7);
             let before = h.app.session.doc.to_json();
@@ -1040,7 +1014,7 @@ mod tests {
         h.app.start("occurrence.move");
         h.frames(3);
         let a = h.app.viewport.joint_handles.as_ref().unwrap().axes[0].clone();
-        let radius = radius(&h.app, &projection(&h), &a).unwrap();
+        let radius = radius(&projection(&h), &a).unwrap();
         let from = angle_point(&h, &a, radius, 180.);
         let near = angle_point(&h, &a, radius, 207.);
         pointer(&mut h, from, true);
@@ -1089,7 +1063,7 @@ mod tests {
             h.frames(3);
             let a = h.app.viewport.joint_handles.as_ref().unwrap().axes[0].clone();
             let proj = projection(&h);
-            let radius = radius(&h.app, &proj, &a).unwrap();
+            let radius = radius(&proj, &a).unwrap();
             let grab = a.origin + a.axis * radius * 1.1;
             let from = proj.to_screen(grab).unwrap();
             let to = proj.to_screen(grab + a.axis * 8.).unwrap();
@@ -1113,8 +1087,8 @@ mod tests {
         let axis = mode.axes.iter().find(|a| !a.angular).unwrap();
         let angular = mode.axes.iter().find(|a| a.angular).unwrap();
         let proj = projection(&h);
-        let r = radius(&h.app, &proj, axis).unwrap();
-        let ring = arrows(&proj, angular, radius(&h.app, &proj, angular).unwrap());
+        let r = radius(&proj, axis).unwrap();
+        let ring = arrows(&proj, angular, radius(&proj, angular).unwrap());
         let mut overlaps = 0;
         for k in -130..=130 {
             let p = proj.to_screen(axis.origin + axis.axis * r * f64::from(k) / 100.).unwrap();
@@ -1128,7 +1102,40 @@ mod tests {
     }
 
     #[test]
-    fn broad_arrowheads_are_pickable_and_rotation_stays_outside_a_zoomed_part() {
+    fn handles_keep_their_screen_size_across_zoom_levels() {
+        for kind in ["revolute", "slider"] {
+            let axis_direction = if kind == "revolute" { Vec3::Z } else { Vec3::X };
+            let (mut h, _) = assembly(kind, axis_direction, false);
+            h.app.start("occurrence.move");
+            h.frames(3);
+            let axis = h.app.viewport.joint_handles.as_ref().unwrap().axes[0].clone();
+            h.app.ui.auto_ortho_faces = false;
+            for perspective in [false, true] {
+                h.app.ui.perspective = perspective;
+                assert_eq!(h.app.view_fov() > 0.0, perspective);
+                let mut sizes = Vec::new();
+                for distance in [90.0, 200.0, 400.0] {
+                    h.app.cam.distance = distance;
+                    let proj = projection(&h);
+                    let r = radius(&proj, &axis).unwrap();
+                    let center = proj.to_screen(axis.origin).unwrap();
+                    let arrow = arrows(&proj, &axis, r).pop().unwrap();
+                    let size = if axis.angular { center.distance(arrow.shaft[0]) } else { center.distance(*arrow.shaft.last().unwrap()) / 1.3 };
+                    assert!((100.0..=145.0).contains(&size), "{kind}, perspective={perspective}, distance={distance}: {size} points");
+                    if kind == "slider" {
+                        let shaft_length = center.distance(*arrow.shaft.last().unwrap());
+                        assert!((145.0..=185.0).contains(&shaft_length), "slider shaft: {shaft_length} points");
+                        assert!(hit(&h.app, &proj, arrow.head[0]).is_some());
+                    }
+                    sizes.push(size);
+                }
+                assert!(sizes.iter().copied().fold(f32::NEG_INFINITY, f32::max) - sizes.iter().copied().fold(f32::INFINITY, f32::min) < 6.0);
+            }
+        }
+    }
+
+    #[test]
+    fn broad_arrowheads_remain_pickable_when_zoomed_in() {
         for kind in ["revolute", "slider"] {
             let (mut h, _) = assembly(kind, Vec3::Z, false);
             if kind == "slider" {
@@ -1139,9 +1146,7 @@ mod tests {
             h.frames(3);
             let axis = h.app.viewport.joint_handles.as_ref().unwrap().axes[0].clone();
             let proj = projection(&h);
-            let radius = radius(&h.app, &proj, &axis).unwrap();
-            let extent = h.app.viewport.joint_handles.as_ref().unwrap().radii[&(axis.joint, axis.index)];
-            assert!(radius > extent, "rotation must not shrink inside the selected part on zoom");
+            let radius = radius(&proj, &axis).unwrap();
             let arrows = arrows(&proj, &axis, radius);
             assert_eq!(arrows.len(), 2);
             for arrow in arrows {
@@ -1347,7 +1352,7 @@ mod tests {
         h.frames(3);
         let a = h.app.viewport.joint_handles.as_ref().unwrap().axes[0].clone();
         let proj = projection(&h);
-        let r = radius(&h.app, &proj, &a).unwrap();
+        let r = radius(&proj, &a).unwrap();
         let start = a.origin + a.axis * r * 0.7;
         let from = proj.to_screen(start).unwrap();
         let to = proj.to_screen(start + a.axis * 10.).unwrap();
@@ -1371,6 +1376,54 @@ mod tests {
         assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for the whole handle drag");
     }
 
+    /// Undo during a handle drag whose frames run on the design (contact sets on) takes the drag
+    /// back and ends it, and the edit before the drag keeps its own undo step. That edit is a new
+    /// parameter, or hiding the joint, which leaves the design as it was: its undo step goes back
+    /// to the same design as the drag's, and used to pass for the drag's own, so the drag went on
+    /// inside it and one more undo took back both.
+    #[test]
+    fn undo_during_a_handle_drag_on_the_design_leaves_the_edit_before_it_alone() {
+        for hide in [false, true] {
+            let (mut h, joint) = assembly("slider", Vec3::X, false);
+            h.app.run("contact.enable_sets", json!({"enabled":true})).unwrap();
+            let (design, shown_before) = (h.app.session.doc.clone(), h.app.session.visibility.clone());
+            if hide {
+                h.app.run("browser.visibility", json!({"items":["Guide"],"visible":false})).unwrap();
+                assert!(Arc::ptr_eq(&design, &h.app.session.doc), "hiding leaves the design as it was");
+                assert_ne!(h.app.session.visibility, shown_before, "the joint is hidden");
+            } else {
+                h.app.run("parameters.add", json!({"name":"width","expression":"10 mm"})).unwrap();
+            }
+            h.app.start("occurrence.move");
+            h.frames(3);
+            let a = h.app.viewport.joint_handles.as_ref().unwrap().axes[0].clone();
+            let proj = projection(&h);
+            let r = radius(&proj, &a).unwrap();
+            let start = a.origin + a.axis * r * 0.7;
+            let (from, to, halfway) =
+                (proj.to_screen(start).unwrap(), proj.to_screen(start + a.axis * 10.).unwrap(), proj.to_screen(start + a.axis * 5.).unwrap());
+            let value = |h: &Harness| joints::joint_values(&h.app.session.doc.assembly).get(&joint).and_then(|q| q.first()).copied();
+            let (before, undo, at_rest) = (h.app.session.doc.clone(), h.app.session.undo.len(), value(&h));
+            pointer(&mut h, from, true);
+            move_to(&mut h, to);
+            assert!(active(&h.app) && began_on(&h.app).is_none(), "the drag's frames run on the design ({hide})");
+            assert!(!Arc::ptr_eq(&h.app.session.doc, &before), "a frame moved the part ({hide})");
+            assert_eq!(h.app.session.undo.len(), undo + 1, "one undo step for the drag ({hide})");
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert!(Arc::ptr_eq(&h.app.session.doc, &before), "the undo took the drag back ({hide})");
+            move_to(&mut h, halfway);
+            pointer(&mut h, halfway, false);
+            assert_eq!(h.app.session.undo.len(), undo, "no undo step was added after the undo ({hide})");
+            assert_eq!(value(&h), at_rest, "nothing moved the part after the undo ({hide})");
+            assert!(Arc::ptr_eq(&h.app.session.doc, &before), "nor changed the design ({hide})");
+            assert!(!active(&h.app), "the undo ended the drag ({hide})");
+            h.app.run("edit.undo", json!({})).unwrap();
+            assert!(!h.app.session.doc.params.iter().any(|p| p.name == "width"), "the next undo takes back that edit ({hide})");
+            assert_eq!(h.app.session.visibility, shown_before, "the next undo takes back that edit ({hide})");
+            assert_eq!(value(&h), at_rest, "and only that edit ({hide})");
+        }
+    }
+
     /// Two flexible occurrences of one hinge design, both held still: `hinge:1` where its design
     /// has it and `hinge:2` 100 mm along Y. In the design an arm, the box (0, 8, 5)..(30, 12, 9),
     /// turns on a base about Z through (0, 10). Returns the two occurrences, the arm's own
@@ -1381,11 +1434,11 @@ mod tests {
         std::fs::create_dir_all(&folder).unwrap();
         let (base_file, arm_file, hinge_file) = (folder.join("base.sc"), folder.join("arm.sc"), folder.join("hinge.sc"));
         for (file, size, body) in [(&base_file, [40, 20, 5], "Base"), (&arm_file, [30, 4, 4], "Arm")] {
-            let mut part = solidcraft_engine::Session::default();
+            let mut part = solidcraft_engine_app::session();
             part.execute("solid.box", &json!({"length": size[0], "width": size[1], "height": size[2], "body_name": body})).unwrap();
             part.execute("file.save", &json!({"path": file})).unwrap();
         }
-        let mut design = solidcraft_engine::Session::default();
+        let mut design = solidcraft_engine_app::session();
         design.execute("component.insert_design", &json!({"path": base_file})).unwrap();
         design.execute("component.insert_design", &json!({"path": arm_file, "translate": [0, 8, 5]})).unwrap();
         let origin = |part: &str| json!({"occurrence": part, "point": [0, 10, 7], "z": [0, 0, 1]});
@@ -1433,21 +1486,31 @@ mod tests {
         let _ = std::fs::remove_dir_all(folder);
     }
 
-    /// The rotation handles are sized by the part they turn. The second hinge's arm is the box
-    /// (0, 108, 5)..(30, 112, 9) and turns about Z through (0, 110): its far corners are 30
-    /// along X and 2 along Y from the axis, sqrt(904) = 30.07 mm. The same arm in the first
-    /// hinge, (0, 8, 5)..(30, 12, 9), is another copy: it reaches sqrt(30² + 102²) = 106.3 mm
-    /// from that axis, and is not what these handles turn.
     #[test]
-    fn rotation_handles_are_sized_by_the_copy_they_turn() {
+    fn rotation_handles_stay_the_same_size_off_centre() {
         let (mut h, _, two, arm, folder) = two_hinges("radius");
         h.app.session.selection = vec![Sel::Body { name: body_at(&h, &[two, arm]) }];
+        h.call("ui.view", json!({"view":"top"}));
         h.app.start("occurrence.move");
         h.frames(3);
-        let mode = h.app.viewport.joint_handles.as_ref().unwrap();
-        let axis = &mode.axes[0];
-        let extent = mode.radii[&(axis.joint, axis.index)];
-        assert!((extent - 904.0_f64.sqrt()).abs() < 1e-3, "{extent}");
+        let axis = h.app.viewport.joint_handles.as_ref().unwrap().axes[0].clone();
+        let (right, up, _) = h.app.cam.basis();
+        h.app.ui.auto_ortho_faces = false;
+        for perspective in [false, true] {
+            h.app.ui.perspective = perspective;
+            h.app.cam.target = axis.origin - right * 16.0 - up * 23.0;
+            for distance in [90.0, 200.0, 400.0] {
+                h.app.cam.distance = distance;
+                let proj = projection(&h);
+                assert_eq!(proj.cam.fov > 0.0, perspective);
+                let center = proj.to_screen(axis.origin).unwrap();
+                assert!(proj.rect.contains(center) && center.distance(proj.rect.center()) > 20.0);
+                let r = radius(&proj, &axis).unwrap();
+                let arrow = arrows(&proj, &axis, r).pop().unwrap();
+                let size = center.distance(arrow.shaft[0]);
+                assert!((size - 128.0).abs() < 0.1, "perspective={perspective}, distance={distance}: {size} points");
+            }
+        }
         let _ = std::fs::remove_dir_all(folder);
     }
 }

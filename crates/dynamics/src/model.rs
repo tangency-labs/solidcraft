@@ -1,9 +1,10 @@
 //! What a simulation is made of: rigid bodies, joints between frames on them, force elements
 //! and the solver's settings. Everything is checked by [`Model::validate`] before a run.
 
+use cad_geom::det::DetMath;
 use serde::{Deserialize, Serialize};
-use solidcore_record::Vec3;
 use solidcraft_geom::prelude::*;
+use solidcraft_kernel_api::Vec3;
 
 use crate::math::{Mat3, Quat};
 use crate::{DynamicsError, Result};
@@ -165,7 +166,8 @@ impl Coord {
 
 /// A joint value's range (`at`'s `dof`, radians or mm): a value beyond it is stopped and held
 /// there, the rate that pushed it out taken away — a hard stop with no bounce. A drive that
-/// asks for a value beyond the range follows it to the stop and no further.
+/// asks for a value beyond the range follows it to the stop and no further. Each arrival on a
+/// limit is an impact ([`crate::Impact`]): the kinetic energy it takes is counted as dissipated.
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Stop {
     pub at: Coord,
@@ -214,6 +216,13 @@ pub enum Profile {
     Table {
         points: Vec<(f64, f64)>,
     },
+    /// A table whose segments ease: over segment `i`, at the fraction `τ` of its time, the value
+    /// has gone `a·τ + b·τ² + c·τ³` of the way to the next point, with `blends[i] = [a, b, c]`
+    /// (a segment without one is linear). Speed and acceleration are those of the cubic.
+    Eased {
+        points: Vec<(f64, f64)>,
+        blends: Vec<[f64; 3]>,
+    },
 }
 
 impl Profile {
@@ -231,7 +240,7 @@ impl Profile {
                     return (*to, 0.0, 0.0);
                 }
                 let span = to - from;
-                let (s, c) = (std::f64::consts::TAU * tau).sin_cos();
+                let (s, c) = (std::f64::consts::TAU * tau).det_sin_cos();
                 (
                     from + span * (tau - s / std::f64::consts::TAU),
                     span / duration * (1.0 - c),
@@ -240,7 +249,7 @@ impl Profile {
             }
             Profile::Harmonic { offset, amplitude, frequency, phase } => {
                 let w = std::f64::consts::TAU * frequency;
-                let (s, c) = (w * t + phase).sin_cos();
+                let (s, c) = (w * t + phase).det_sin_cos();
                 (offset + amplitude * s, amplitude * w * c, -amplitude * w * w * s)
             }
             Profile::Table { points } => {
@@ -262,6 +271,32 @@ impl Profile {
                     })
                     .unwrap_or((last.1, 0.0, 0.0))
             }
+            Profile::Eased { points, blends } => {
+                let (Some(first), Some(last)) = (points.first(), points.last()) else { return (0.0, 0.0, 0.0) };
+                if t <= first.0 {
+                    return (first.1, 0.0, 0.0);
+                }
+                if t >= last.0 {
+                    return (last.1, 0.0, 0.0);
+                }
+                points
+                    .windows(2)
+                    .enumerate()
+                    .find_map(|(i, w)| {
+                        let (a, b) = (w.first()?, w.get(1)?);
+                        (t >= a.0 && t < b.0).then(|| {
+                            let [p, q, r] = blends.get(i).copied().unwrap_or([1.0, 0.0, 0.0]);
+                            let (time, span) = (b.0 - a.0, b.1 - a.1);
+                            let tau = (t - a.0) / time;
+                            (
+                                a.1 + span * tau * (p + tau * (q + tau * r)),
+                                span / time * (p + tau * (2.0 * q + tau * 3.0 * r)),
+                                span / (time * time) * (2.0 * q + tau * 6.0 * r),
+                            )
+                        })
+                    })
+                    .unwrap_or((last.1, 0.0, 0.0))
+            }
         }
     }
 
@@ -274,11 +309,16 @@ impl Profile {
             Profile::Harmonic { offset, amplitude, frequency, phase } => {
                 fin(*offset) && fin(*amplitude) && fin(*frequency) && fin(*phase) && frequency.abs() < 1e6
             }
-            Profile::Table { points } => {
+            Profile::Table { points } | Profile::Eased { points, .. } => {
                 if points.is_empty() || points.len() > MAX_PROFILE_POINTS {
                     return Err(format!("a table needs 1 to {MAX_PROFILE_POINTS} points"));
                 }
-                points.iter().all(|(t, v)| fin(*t) && fin(*v))
+                let blends_ok = match self {
+                    Profile::Eased { blends, .. } => blends.len() < points.len() && blends.iter().flatten().all(|x| fin(*x)),
+                    _ => true,
+                };
+                blends_ok
+                    && points.iter().all(|(t, v)| fin(*t) && fin(*v))
                     && points.windows(2).all(|w| matches!((w.first(), w.get(1)), (Some(a), Some(b)) if b.0 > a.0))
             }
         };
@@ -349,6 +389,20 @@ pub enum Force {
         force: Vec3,
         #[serde(default)]
         torque: Vec3,
+    },
+    /// A compliant end-stop on a joint value, or an end-of-stroke damper (see
+    /// [`crate::StopLaw`]): a force element that acts past `position` (rad or mm), at the upper or
+    /// lower end of the value. The rigid stops of a value's range are [`Model::stops`]; a damper's
+    /// stroke usually ends at one. `reference` is the value the joint has at the start in the
+    /// numbering the position is given in, when that counts whole turns differently from the
+    /// solver (an angle: the position is moved by the whole turns between the two).
+    EndStop {
+        at: Coord,
+        bound: crate::Bound,
+        position: f64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reference: Option<f64>,
+        law: crate::StopLaw,
     },
 }
 
@@ -543,6 +597,14 @@ impl Model {
                     self.check_coord(*at).map_err(|e| bad(format!("force {i}: {e}")))?;
                     effort.validate().map_err(|e| bad(format!("force {i}: {e}")))?;
                 }
+                Force::EndStop { at, position, reference, law, .. } => {
+                    self.check_coord(*at).map_err(|e| bad(format!("force {i}: {e}")))?;
+                    let fin = |x: f64| x.is_finite() && x.abs() < MAX_MAGNITUDE;
+                    if !fin(*position) || !reference.is_none_or(fin) {
+                        return Err(bad(format!("force {i}: an end-stop's position must be finite")));
+                    }
+                    law.validate().map_err(|e| bad(format!("force {i}: {e}")))?;
+                }
             }
         }
         for (i, d) in self.drives.iter().enumerate() {
@@ -618,6 +680,13 @@ impl Settings {
             Integrator::Adaptive { rel_tol, abs_tol, min_step, max_step } => {
                 if !pos(rel_tol) || !pos(abs_tol) || !pos(min_step) || !pos(max_step) || min_step > max_step {
                     return Err(DynamicsError::InvalidSettings("tolerances and step bounds must be positive, min ≤ max".into()));
+                }
+                // No step is longer than `max_step` or crosses an output sample, so a run takes at
+                // least this many: one that can't fit the cap is refused now, as a fixed step's is,
+                // not after the cap's worth of steps.
+                let steps = (self.duration / max_step.min(self.output_interval)).ceil();
+                if !(steps < MAX_STEPS as f64) {
+                    return Err(DynamicsError::TooLarge(format!("{steps} steps at the longest step (at most {MAX_STEPS})")));
                 }
             }
         }

@@ -1,0 +1,23 @@
+{
+  "ar": {
+    "joint.keep_in_place": "إبقاء الأجزاء في مكانها"
+  },
+  "en": {
+    "joint.keep_in_place": "Keep parts in place"
+  },
+  "fr": {
+    "joint.keep_in_place": "Garder les pièces en place"
+  },
+  "he": {
+    "joint.keep_in_place": "שמור חלקים במקומם"
+  },
+  "ja": {
+    "joint.keep_in_place": "部品をその場にとどめる"
+  },
+  "vi": {
+    "joint.keep_in_place": "Giữ nguyên vị trí các chi tiết"
+  },
+  "zh": {
+    "joint.keep_in_place": "保持零件在原位"
+  }
+}

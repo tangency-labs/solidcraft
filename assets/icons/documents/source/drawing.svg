@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64">
+  <title>SolidCraft Drawing</title>
+  <path d="M17 4L40 4L52 16L52 55.5Q52 60 47.5 60L16.5 60Q12 60 12 55.5L12 8.5Q12 4 16.5 4Z" fill="#e2e8ef" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M40 4L40 13Q40 16 43 16L52 16Z" fill="#439a65" stroke="#34465b" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M18.7 20.5L33.3 20.5A1.2 1.2 0 0 1 34.5 21.7L34.5 36.3A1.2 1.2 0 0 1 33.3 37.5L18.7 37.5A1.2 1.2 0 0 1 17.5 36.3L17.5 21.7A1.2 1.2 0 0 1 18.7 20.5Z" fill="#bfe2cc" stroke="#057f45" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M22 29A4 4 0 1 0 30 29A4 4 0 1 0 22 29Z" fill="#e2e8ef" stroke="#057f45" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M40.2 20.5L45.3 20.5A1.2 1.2 0 0 1 46.5 21.7L46.5 36.3A1.2 1.2 0 0 1 45.3 37.5L40.2 37.5A1.2 1.2 0 0 1 39 36.3L39 21.7A1.2 1.2 0 0 1 40.2 20.5Z" fill="#bfe2cc" stroke="#057f45" stroke-width="3.2" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M29 44L46.5 44L46.5 54L29 54Z" fill="#bfe2cc" stroke="#057f45" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+  <path d="M29 49L46.5 49" fill="none" stroke="#057f45" stroke-width="2.55" stroke-linejoin="round" stroke-linecap="round"/>
+</svg>

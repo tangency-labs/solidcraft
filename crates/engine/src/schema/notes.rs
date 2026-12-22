@@ -2,6 +2,7 @@
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
+use solidcraft_doc::ids::ObjectId;
 
 use super::types::{Point3, present};
 
@@ -20,6 +21,13 @@ pub struct NoteAddParams {
     /// Save the note hidden: kept with the design but not drawn.
     #[serde(default)]
     pub hidden: bool,
+    /// The component it belongs to (default: the plane's, else 0, the root).
+    #[serde(default)]
+    pub component: Option<u64>,
+    /// The annotation plane it lies on (RFC 0025): listed under the plane, hidden with it and
+    /// removed with it.
+    #[serde(default)]
+    pub plane: Option<u64>,
 }
 
 /// Change a note's text, anchor, or hidden flag.
@@ -55,23 +63,31 @@ pub struct NoteListParams {}
 /// The result of `note.add` and `note.update`: the note's id.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct NoteId {
-    pub note: u64,
+    #[schemars(with = "u64")]
+    pub note: ObjectId,
 }
 
 /// The result of `note.delete`: the id that was removed.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct NoteDeleted {
-    pub deleted: u64,
+    #[schemars(with = "u64")]
+    pub deleted: ObjectId,
 }
 
 /// One note as `note.list` returns it.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct NoteItem {
-    pub id: u64,
+    #[schemars(with = "u64")]
+    pub id: ObjectId,
     /// The anchor point `[x, y, z]` (mm).
     pub anchor: [f64; 3],
     pub text: String,
     pub hidden: bool,
+    /// The component it belongs to (0 = the root).
+    pub component: u64,
+    /// The annotation plane it lies on, when it has one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plane: Option<u64>,
 }
 
 /// The result of `note.list`.

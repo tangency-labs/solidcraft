@@ -107,6 +107,7 @@ fn hang_51_extrusion_old_rounded_outset_is_refused_at_its_fold() {
         face,
         distance,
         largest,
+        ..
     })) = e.failure().map(|f| &f.reason)
     else {
         panic!("{e}");

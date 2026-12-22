@@ -1,0 +1,212 @@
+{
+ "area": "shell",
+ "bodies": {
+  "b4": {
+   "keeping_splines": false,
+   "trusted": true
+  },
+  "b5": {
+   "keeping_splines": false,
+   "trusted": true
+  }
+ },
+ "calls": [
+  {
+   "inputs": [],
+   "op": "revolve",
+   "outputs": [
+    "b1"
+   ],
+   "params": {
+    "angle": 6.283185307179586,
+    "cap": true,
+    "direction": [
+     -0.0,
+     -0.0,
+     -1.0
+    ],
+    "origin": [
+     0.0,
+     0.0,
+     0.0
+    ],
+    "profile": [
+     {
+      "line": {
+       "end": [
+        25.0,
+        0.0,
+        0.0
+       ],
+       "start": [
+        0.0,
+        0.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        10.0,
+        0.0,
+        50.0
+       ],
+       "start": [
+        25.0,
+        0.0,
+        0.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        0.0,
+        0.0,
+        50.0
+       ],
+       "start": [
+        10.0,
+        0.0,
+        50.0
+       ]
+      }
+     },
+     {
+      "line": {
+       "end": [
+        0.0,
+        0.0,
+        0.0
+       ],
+       "start": [
+        0.0,
+        0.0,
+        50.0
+       ]
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [],
+   "op": "extrude",
+   "outputs": [
+    "b3"
+   ],
+   "params": {
+    "cap": true,
+    "corner": "curvature",
+    "direction": [
+     0.0,
+     0.0,
+     1.0
+    ],
+    "distance": 10.0,
+    "draft": 0.0,
+    "profile": [
+     {
+      "arc": {
+       "axis": [
+        0.0,
+        0.0,
+        1.0
+       ],
+       "center": [
+        8.79999,
+        0.0,
+        40.0
+       ],
+       "end": 6.896285307179586,
+       "radius": 1.2,
+       "reference": [
+        1.0,
+        0.0,
+        0.0
+       ],
+       "start": 0.6131
+      }
+     }
+    ]
+   }
+  },
+  {
+   "inputs": [
+    "b5",
+    "b4"
+   ],
+   "op": "boolean_tagged",
+   "outputs": [
+    "b6"
+   ],
+   "params": {
+    "op": "subtract"
+   }
+  },
+  {
+   "code": {
+    "call": "OffsetFaces",
+    "kind": 5,
+    "operation": "offset::offset_executive::reach::local_extension_reach"
+   },
+   "inputs": [
+    "b6"
+   ],
+   "op": "offset_faces",
+   "outputs": [
+    "b7"
+   ],
+   "params": {
+    "distance": 8.0,
+    "faces": {
+     "kind": "face",
+     "picked": [
+      {
+       "at": [],
+       "index": 2
+      }
+     ],
+     "points": [
+      [
+       -1.0951416665475115,
+       -2.093699398797744,
+       50.0
+      ]
+     ],
+     "tolerance": 0.08660354037844388
+    }
+   }
+  }
+ ],
+ "case": "18301-offset-face-cone-top-past-a-hole-at-its-rim",
+ "expected": {
+  "body_count": 1,
+  "method": "The side is s(z) = 25 - 0.3 z, the hole's axis x = 8.79999, so it reaches 9.99999 and leaves the side at z0 = (25 - 9.99999) / 0.3 = 50.0000333. The body is the frustum R25 to s(58) = 7.6 over z 0..58, pi 58/3 (25^2 + 25 * 7.6 + 7.6^2) = 53009.2238174, less the hole: the full disc pi 1.2^2 (z0 - 40) up to z0, then the lens of the disc R1.2 at 8.79999 inside the circle of radius s(z) from z0 to 58 (its area by the two circular segments, integrated in 30-digit quadrature), 63.0259712 in all. V = 52946.1978461. Bound: the volume integration's 1e-9 relative (5.29e-5) plus the 1e-5 notch at the new top, the most the result's tolerance can take or leave there: area at most the chord 2h = 9.105e-3 (the rims cross at x = (7.6^2 - 1.2^2 + 8.79999^2) / 17.59998, y = +-h) times the depth 1e-5, times 58.5, the body's farthest point from the origin: 5.33e-6; 5.83e-5 in all.",
+  "source": "analytic",
+  "sources": [
+   "tangency-labs/solidcraft#18301"
+  ],
+  "tolerance": {
+   "abs_mm": 5.83e-05
+  },
+  "volume_mm3": 52946.19784613412,
+  "what": "a cone frustum (R25 at z 0, R10 at z 50) with a R1.2 blind hole from z 40 whose wall is 1e-5 from the rim (stress corpus S0561), its top face moved up 8: the hole opens through the narrowing side"
+ },
+ "expressible": true,
+ "operation_expressible": true,
+ "records": "18301-offset-face-cone-top-past-a-hole-at-its-rim.bodies.json.gz",
+ "result": [
+  {
+   "body": "Part",
+   "made": "b7"
+  }
+ ],
+ "sources": [
+  "tangency-labs/solidcraft#18301"
+ ],
+ "ungraded": [],
+ "what": "a cone frustum (R25 at z 0, R10 at z 50) with a R1.2 blind hole from z 40 whose wall is 1e-5 from the rim (stress corpus S0561), its top face moved up 8: the hole opens through the narrowing side",
+ "why_not": []
+}

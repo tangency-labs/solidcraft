@@ -1,6 +1,5 @@
+use cad_values::Vec3;
 use serde_json::json;
-use solidcore_record::Vec3;
-use solidcraft_engine::Session;
 
 use super::*;
 use crate::Services;
@@ -20,11 +19,14 @@ const COLORS: crate::preview::Colors = crate::preview::Colors {
     cut_tint: true,
     replaced_ghost: true,
     glass_new: false,
+    style: 0,
+    wire_edge: [0, 0, 0, 255],
+    hidden_edge: [0, 0, 0, 255],
 };
 
 /// A grounded plate (100 x 100 x 10, top at z 10) and a 20 mm block above it at (30, 40, 50).
 fn plate_and_block() -> SolveApp {
-    let mut s = Session::default();
+    let mut s = solidcraft_engine_app::session();
     let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
     for (name, size, corner) in [("Plate", [100, 100, 10], [0, 0, 0]), ("Block", [20, 20, 20], [30, 40, 50])] {
         run("component.activate", json!({"component": "root"}));
@@ -241,6 +243,106 @@ fn a_new_pick_after_loading_makes_a_new_rule() {
     assert_eq!(c[0].0, "assembly.constraint.create", "{c:?}");
 }
 
+/// #32769: a wrong turn into Joint should cost no extra picks on the way to Constrain.
+#[test]
+fn cancelling_joint_returns_the_preselection_to_constrain() {
+    for cancel in [json!({"key":"Escape"}), json!({"click":{"handle":"dialog:Cancel"}})] {
+        let mut h = crate::scenario::Harness::new();
+        *h.app = plate_and_block();
+        h.app.home.open = false;
+        h.call("ui.view", json!({"view":"top"}));
+        h.call("ui.view", json!({"view":"fit"}));
+        h.frames(3);
+        h.step(&json!({"click":{"world":[70,35,10]}})).unwrap();
+        h.frames(30);
+        h.step(&json!({"click":{"world":[43,51,70]},"ctrl":true})).unwrap();
+        let picks = h.app.session.selection.clone();
+        assert!(matches!(picks.as_slice(), [Sel::Face { body: a, .. }, Sel::Face { body: b, .. }] if a != b), "{picks:?}");
+        let history = (h.app.session.undo.len(), h.app.session.redo.len());
+        h.app.start("joint.create");
+        h.frames(3);
+        assert!(!h.app.session.has_selection(), "Joint owns the picks while open");
+        let joint = h.app.dialog.as_mut().unwrap();
+        assert_eq!(joint.inputs[0].items, picks[..1]);
+        assert_eq!(joint.inputs[1].items, picks[1..]);
+        // The user can change the dialog's inputs before abandoning it.
+        joint.inputs[0].items.clear();
+        h.frames(3);
+        let revision = h.app.session.revision;
+        h.step(&cancel).unwrap();
+        h.frames(2);
+        assert!(h.app.dialog.is_none(), "{cancel}");
+        assert_eq!(h.app.session.selection, picks, "{cancel}");
+        assert_eq!(h.app.highlighted(), picks, "{cancel}");
+        assert_eq!(h.app.session.revision, revision, "{cancel}");
+        assert_eq!((h.app.session.undo.len(), h.app.session.redo.len()), history);
+        h.app.start("assembly.constraint.create");
+        let constrain = h.app.dialog.as_ref().unwrap();
+        assert_eq!(constrain.inputs[0].items, picks[..1]);
+        assert_eq!(constrain.inputs[1].items, picks[1..]);
+    }
+}
+
+#[test]
+fn cancelled_preselection_respects_new_picks_and_model_changes() {
+    let mut app = plate_and_block();
+    let plate = face(&app, Vec3::new(5.0, 5.0, 10.0));
+    let block = face(&app, Vec3::new(31.0, 41.0, 50.0));
+    app.session.selection = vec![plate];
+    app.start("joint.create");
+    app.session.selection = vec![block.clone()];
+    crate::dialogs::cancel(&mut app);
+    assert_eq!(app.session.selection, vec![block], "a newer pick wins");
+    app.start("joint.create");
+    app.session.execute("edit.undo", &json!({})).unwrap();
+    assert!(!app.session.has_selection(), "Undo clears the selection");
+    crate::dialogs::cancel(&mut app);
+    assert!(!app.session.has_selection(), "Cancel must not undo the selection clear from Undo");
+}
+
+#[test]
+fn cancelled_preselection_stays_cleared_after_a_visibility_history_round_trip() {
+    let mut app = plate_and_block();
+    let hidden = app.session.visibility.hidden_origin.iter().any(|name| name == "XY");
+    app.session.execute("browser.visibility", &json!({"items":["XY"],"visible":hidden})).unwrap();
+    let design = app.session.design_token();
+    app.session.selection = vec![face(&app, Vec3::new(5.0, 5.0, 10.0))];
+    app.start("joint.create");
+    app.session.execute("edit.undo", &json!({})).unwrap();
+    app.session.execute("edit.redo", &json!({})).unwrap();
+    assert_eq!(app.session.design_token(), design);
+    crate::dialogs::cancel(&mut app);
+    assert!(!app.session.has_selection());
+}
+
+#[test]
+fn cancelled_preselection_keeps_select_all_as_a_scope() {
+    let mut app = plate_and_block();
+    // On large assemblies Select All holds a scope instead of listing every body.
+    app.session.clear_selection();
+    app.session.selection_all_bodies = true;
+    app.start("joint.as_built");
+    assert!(!app.session.has_selection());
+    crate::dialogs::cancel(&mut app);
+    assert!(app.session.all_bodies_selected());
+}
+
+#[test]
+fn cancelling_after_apply_leaves_the_consumed_preselection_cleared() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = plate_and_block();
+    h.app.session.selection = vec![face(&h.app, Vec3::new(5.0, 5.0, 10.0)), face(&h.app, Vec3::new(31.0, 41.0, 50.0))];
+    h.app.start("assembly.constraint.create");
+    h.frames(3);
+    h.step(&json!({"click":{"handle":"dialog:Apply"}})).unwrap();
+    h.frames(2);
+    assert_eq!(h.app.session.doc.assembly.joints.len(), 1);
+    assert!(h.app.dialog.is_some());
+    h.step(&json!({"click":{"handle":"dialog:Cancel"}})).unwrap();
+    assert!(h.app.dialog.is_none());
+    assert!(!h.app.session.has_selection());
+}
+
 /// Apply runs the rule and keeps the two parts: the picks clear, the first reference is active,
 /// the defaults come back (the gap typed for one rule is not the next one's).
 #[test]
@@ -273,7 +375,7 @@ fn a_datum_reference_names_its_part() {
     app.start("assembly.constraint.create");
     let mut d = app.dialog.take().unwrap();
     d.active = 0;
-    d.pick(&app.session, Sel::Plane { name: "Plate:1/XY".into() });
+    d.pick(&app.session, Sel::Plane { name: "Plate:1/XY".into(), feature: None });
     d.active = 1;
     // The block now stands on the plate's XY plane (z 0 to 20, through the plate): its top, at z 20,
     // is its own face (its bottom lies on the plate's).
@@ -377,8 +479,10 @@ fn center_mode_accepts_a_round_face_and_restores_ordinary_picking_when_switched_
     app.run("component.activate", json!({"component": "root"})).unwrap();
     let (Asm::Constrain(mut f), mut inputs) = start(&app).unwrap() else { panic!("the Constrain form") };
     let mut active = 0;
+    let round = face(&app, Vec3::new(124., 20., 5.));
+    inputs[0].items.push(round.clone());
     f.center = true;
-    sync_inputs(&app, &f, &mut inputs, &mut active);
+    switch_inputs(&app, &mut f, &mut inputs, &mut active, (false, false));
     assert_eq!(inputs.iter().map(|i| i.accept).collect::<Vec<_>>(), [PLANAR_FACES, PLANAR_FACES, SNAPS]);
     for (input, point) in inputs.iter_mut().zip([[0., 20., 5.], [100., 20., 5.], [124., 20., 5.]]) {
         input.items.push(face(&app, Vec3::from(point)));
@@ -393,15 +497,20 @@ fn center_mode_accepts_a_round_face_and_restores_ordinary_picking_when_switched_
     let dof = report["dof"].as_array().unwrap().iter().find(|d| d["occurrence"] == pin).unwrap();
     assert_eq!(dof["dof"], 4);
     f.center_pair = true;
-    sync_inputs(&app, &f, &mut inputs, &mut active);
+    switch_inputs(&app, &mut f, &mut inputs, &mut active, (true, false));
     assert_eq!(inputs.len(), 4);
     assert_eq!(active, 2, "the cylinder is not a planar face");
     assert!(inputs[2].items.is_empty());
     assert!(commands(&app, &f, &inputs).is_err());
     f.center = false;
-    sync_inputs(&app, &f, &mut inputs, &mut active);
+    switch_inputs(&app, &mut f, &mut inputs, &mut active, (true, true));
+    assert_eq!(inputs[0].items.as_slice(), std::slice::from_ref(&round), "the ordinary pick survives the planar modes");
     assert_eq!(inputs.iter().map(|i| (i.label, i.accept)).collect::<Vec<_>>(), [("Reference 1", SNAPS), ("Reference 2", SNAPS)]);
     assert!(active < inputs.len());
+    f.center = true;
+    f.center_pair = false;
+    switch_inputs(&app, &mut f, &mut inputs, &mut active, (false, true));
+    assert_eq!(inputs[2].items, [round], "the center-by-reference draft also survives");
 }
 
 /// The moving part is the one the engine moves: the second reference, or the first when the rule
@@ -413,4 +522,320 @@ fn the_freedom_line_follows_the_moving_part() {
     let r = Refs { shapes: [RefShape::Plane, RefShape::Plane], parts: [3, 7], params: None };
     assert_eq!(held_and_moving(&r, Some(Constraint::Mate)), (3, 7));
     assert_eq!(held_and_moving(&r, None), (3, 7));
+}
+
+/// Two pins added to `app`, each a 5 mm cylinder 10 mm high on its own part: one standing at
+/// (75, 20) on the plate, one above it at z 40. Their side faces fit only the round rules.
+fn add_pins(app: &mut SolveApp) {
+    let s = &mut app.session;
+    let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    for (name, z) in [("Lower pin", 10), ("Upper pin", 40)] {
+        run("component.activate", json!({"component": "root"}));
+        run("component.create", json!({ "name": name }));
+        run("solid.cylinder", json!({"radius": 5, "height": 10, "base": [75, 20, z]}));
+    }
+    run("component.activate", json!({"component": "root"}));
+}
+
+/// The Constrain dialog with the two pins' side faces picked.
+fn pins_picked(app: &mut SolveApp) {
+    app.start("assembly.constraint.create");
+    pick_again(app, [Vec3::new(80.0, 20.0, 15.0), Vec3::new(80.0, 20.0, 45.0)]);
+}
+
+/// Replace both references of the open dialog with the faces at `points`.
+fn pick_again(app: &mut SolveApp, points: [Vec3; 2]) {
+    let mut d = app.dialog.take().unwrap();
+    for (i, p) in points.into_iter().enumerate() {
+        d.active = i;
+        d.inputs[i].items.clear();
+        let pick = face(app, p);
+        d.pick(&app.session, pick);
+    }
+    app.dialog = Some(d);
+}
+
+/// A Distance applied with Apply, then the window closed. With Remember command dialog values on,
+/// the next Constrain on two faces offers Distance with its 15 mm, but not Flip, which belonged to
+/// the faces picked before (#27345). With the preference off, it offers Mate at 0 mm, as before.
+#[test]
+fn a_new_constrain_offers_the_last_rule_applied_when_remembering_values() {
+    for remember in [true, false] {
+        let mut h = crate::scenario::Harness::new();
+        *h.app = plate_and_block();
+        h.app.preferences.remember_dialog_values = remember;
+        picked(&mut h.app);
+        {
+            let f = form(&mut h.app);
+            f.rule = Some(Constraint::Distance);
+            f.offset = "15 mm".into();
+            f.flip = true;
+        }
+        h.frames(3);
+        h.step(&json!({"click": {"handle": "dialog:Apply"}})).unwrap();
+        h.frames(2);
+        assert_eq!(h.app.session.doc.assembly.joints.first().and_then(|j| j.constraint), Some(Constraint::Distance));
+        // The next rule in the same window: nothing is picked yet, so no rule is chosen.
+        assert_eq!(form(&mut h.app).rule, None, "remember {remember}");
+        h.step(&json!({"click": {"handle": "dialog:Cancel"}})).unwrap();
+        h.frames(2);
+        assert!(h.app.dialog.is_none());
+
+        picked(&mut h.app);
+        shown(&mut h.app);
+        let want = if remember { (Some(Constraint::Distance), "15 mm") } else { (Some(Constraint::Mate), "0 mm") };
+        let f = form(&mut h.app);
+        assert_eq!((f.rule, f.offset.as_str(), f.flip), (want.0, want.1, false), "remember {remember}");
+        let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+        let rule = want.0.map(Constraint::name);
+        assert_eq!((c[0].1["type"].as_str(), c[0].1["offset"].as_str(), c[0].1.get("flip")), (rule, Some(want.1), None), "{}", c[0].1);
+    }
+}
+
+/// The plate and the block in a design whose unit is `units`.
+fn plate_and_block_in(units: &str) -> SolveApp {
+    let mut app = plate_and_block();
+    app.run("document.units", json!({ "units": units })).unwrap();
+    app
+}
+
+/// The Offset starts at 0 in the design's unit, in a new dialog and after Apply, and a bare number
+/// typed there is in that unit, by OK and by Apply (#32639).
+#[test]
+fn a_new_offset_is_in_the_designs_unit() {
+    for (units, zero, mm) in [("mm", "0 mm", 2.0), ("in", "0 in", 50.8)] {
+        for button in ["dialog:OK", "dialog:Apply"] {
+            let mut h = crate::scenario::Harness::new();
+            *h.app = plate_and_block_in(units);
+            picked(&mut h.app);
+            assert_eq!(form(&mut h.app).offset, zero);
+            form(&mut h.app).rule = Some(Constraint::Distance);
+            form(&mut h.app).offset = "2".into();
+            h.frames(3);
+            h.step(&json!({"click": {"handle": button}})).unwrap();
+            h.frames(2);
+            let j = h.app.session.doc.assembly.joints.first().expect("the constraint is made");
+            assert!((j.offset - mm).abs() < 1e-9, "{button} in {units}: {} mm", j.offset);
+            if button == "dialog:Apply" {
+                assert_eq!(form(&mut h.app).offset, zero, "the next rule");
+            }
+        }
+    }
+}
+
+/// A listed constraint's offset shows in the design's unit, and OK with it unchanged keeps the
+/// exact value, also one that inches would round. An expression shows and stays as typed; a
+/// tangent's gap, which the engine keeps as text in mm, shows in the design's unit too (#32639).
+#[test]
+fn a_loaded_offset_shows_in_the_designs_unit_and_keeps_its_value() {
+    let third = 100.0 / 3.0;
+    for (units, offset, text) in [
+        ("in", json!(12.7), "0.5 in"),
+        ("in", json!(third), "1.31233595801 in"),
+        ("mm", json!(12.7), "12.7 mm"),
+        ("mm", json!(third), "33.3333333333 mm"),
+        ("in", json!("gap + 1 mm"), "gap + 1 mm"),
+    ] {
+        let mut app = plate_and_block_in(units);
+        app.run("parameters.add", json!({"name": "gap", "expression": "4 mm"})).unwrap();
+        let p = json!({"type": "distance", "a": {"occurrence": "Plate:1", "face": [5, 5, 10]}, "b": {"occurrence": "Block:1", "face": [31, 41, 50]}, "offset": offset});
+        app.run("assembly.constraint.create", p).unwrap();
+        let before = app.session.doc.assembly.joints.first().unwrap().clone();
+        app.dialog = edit_constraint(&app, before.id);
+        assert_eq!(form(&mut app).offset, text);
+        for (id, p) in apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap() {
+            app.run(&id, p).unwrap();
+        }
+        let after = app.session.doc.assembly.joints.first().unwrap();
+        assert_eq!((after.offset, &after.exprs.offset), (before.offset, &before.exprs.offset), "{text}");
+    }
+
+    let mut app = plate_and_block();
+    add_pins(&mut app);
+    app.run("document.units", json!({"units": "in"})).unwrap();
+    app.start("assembly.constraint.create");
+    pick_again(&mut app, [Vec3::new(5.0, 5.0, 10.0), Vec3::new(80.0, 20.0, 45.0)]);
+    form(&mut app).rule = Some(Constraint::Tangent);
+    form(&mut app).offset = "12.7 mm".into();
+    for (id, p) in apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap() {
+        app.run(&id, p).unwrap();
+    }
+    let before = app.session.doc.assembly.joints.first().unwrap().clone();
+    assert_eq!((before.offset, before.exprs.offset.as_deref()), (17.7, Some("12.7 mm")), "the gap and the 5 mm radius");
+    app.dialog = edit_constraint(&app, before.id);
+    assert_eq!(form(&mut app).offset, "0.5 in");
+    for (id, p) in apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap() {
+        app.run(&id, p).unwrap();
+    }
+    let after = app.session.doc.assembly.joints.first().unwrap();
+    assert_eq!((after.offset, &after.exprs.offset), (before.offset, &before.exprs.offset));
+}
+
+/// A remembered offset keeps its length when the design's unit changes before the next Constrain,
+/// and shows in the new unit; with the same unit it comes back as typed. A rule that has no offset
+/// to recall leaves the Offset at 0 in the new unit (#32639).
+#[test]
+fn a_remembered_offset_follows_a_changed_design_unit() {
+    for (rule, typed, units, want) in [
+        (Constraint::Distance, "2", "mm", "50.8 mm"),
+        (Constraint::Distance, "12.7 mm", "in", "12.7 mm"),
+        (Constraint::Mate, "0 in", "mm", "0 mm"),
+        (Constraint::Distance, "gap", "mm", "gap"),
+        (Constraint::Parallel, "0 in", "mm", "0 mm"),
+    ] {
+        let mut app = plate_and_block_in("in");
+        app.run("parameters.add", json!({"name": "gap", "expression": "4 mm"})).unwrap();
+        app.preferences.remember_dialog_values = true;
+        picked(&mut app);
+        form(&mut app).rule = Some(rule);
+        form(&mut app).offset = typed.into();
+        let d = app.dialog.take().unwrap();
+        crate::dialogs::remember(&mut app, &d);
+        app.run("document.units", json!({ "units": units })).unwrap();
+        picked(&mut app);
+        shown(&mut app);
+        let f = form(&mut app);
+        assert_eq!((f.rule, f.offset.as_str()), (Some(rule), want), "{typed} in inches, then {units}");
+    }
+}
+
+/// A Distance applied with OK is remembered too, but two pins do not fit it: the next Constrain
+/// on them offers the round rule it always offers first, Concentric, with no distance (#27345).
+/// Concentric was only the likeliest rule, so when two faces replace the picks in the same window,
+/// it offers Distance again. A rule chosen in the Type row stays when the picks change.
+#[test]
+fn a_remembered_rule_that_does_not_fit_the_picks_leaves_the_usual_rule() {
+    let mut h = crate::scenario::Harness::new();
+    *h.app = plate_and_block();
+    add_pins(&mut h.app);
+    h.app.preferences.remember_dialog_values = true;
+    picked(&mut h.app);
+    {
+        let f = form(&mut h.app);
+        f.rule = Some(Constraint::Distance);
+        f.offset = "15 mm".into();
+    }
+    h.frames(3);
+    h.step(&json!({"click": {"handle": "dialog:OK"}})).unwrap();
+    h.frames(2);
+    assert!(h.app.dialog.is_none());
+    assert_eq!(h.app.session.doc.assembly.joints.first().and_then(|j| j.constraint), Some(Constraint::Distance));
+
+    pins_picked(&mut h.app);
+    shown(&mut h.app);
+    let f = form(&mut h.app);
+    assert_eq!((f.rule, f.offset.as_str()), (Some(Constraint::Concentric), "0 mm"));
+    let c = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(c[0].1["type"].as_str(), Some("concentric"), "{}", c[0].1);
+
+    let faces = [Vec3::new(5.0, 5.0, 10.0), Vec3::new(31.0, 41.0, 50.0)];
+    pick_again(&mut h.app, faces);
+    shown(&mut h.app);
+    let f = form(&mut h.app);
+    assert_eq!((f.rule, f.offset.as_str()), (Some(Constraint::Distance), "15 mm"));
+    // Flush chosen in the Type row, then other faces picked: Flush stays.
+    form(&mut h.app).rule = Some(Constraint::Flush);
+    shown(&mut h.app);
+    pick_again(&mut h.app, [Vec3::new(95.0, 95.0, 10.0), Vec3::new(49.0, 59.0, 50.0)]);
+    shown(&mut h.app);
+    assert_eq!(form(&mut h.app).rule, Some(Constraint::Flush));
+}
+
+/// Picking a 180° semicircular slot arc (on a blind slot floor, where the floor face normal points
+/// opposite the cylinder end axis) and a round hole in the Constrain dialog offers Concentric and
+/// applies cleanly without falling back to a static Point (#30846).
+#[test]
+fn concentric_between_blind_slot_arc_and_round_hole_succeeds_in_dialog() {
+    let mut s = solidcraft_engine_app::session();
+    let mut run = |id: &str, p: Value| s.execute(id, &p).unwrap_or_else(|e| panic!("{id}: {e}"));
+    run("component.create", json!({"name": "Pegboard"}));
+    run("solid.box", json!({"length": 60, "width": 60, "height": 5, "corner": [0, 0, 20]}));
+    run("solid.cylinder", json!({"base": [30, 30, 19], "axis": [0, 0, 1], "radius": 4, "height": 7, "operation": "cut"}));
+    run("component.activate", json!({"component": "root"}));
+    run("occurrence.ground", json!({"occurrence": "Pegboard:1", "grounded": true}));
+
+    run("component.create", json!({"name": "Lower"}));
+    run("solid.box", json!({"length": 60, "width": 60, "height": 10, "corner": [50, 20, 0]}));
+    run("sketch.create", json!({"plane": {"face": [51, 21, 10]}}));
+    run("sketch.slot.center_to_center", json!({"p0": [80, 40], "p1": [80, 50], "width": 8}));
+    run("sketch.finish", json!({}));
+    run("solid.extrude", json!({"distance": 4, "direction": "negative", "operation": "cut"}));
+    run("component.activate", json!({"component": "root"}));
+
+    let mut app = SolveApp::new(s, Services::default());
+    let round_edge_at = |app: &SolveApp, centre: Vec3| -> Sel {
+        let st = app.session.world_state().unwrap();
+        for b in &st.bodies {
+            let m = b.mesh();
+            for (i, e) in m.edges.iter().enumerate() {
+                if let Some(ec) = solidcraft_engine::kernel::edge_circle(&b.body, i)
+                    && (ec.center.x - centre.x).abs() < 1e-4
+                    && (ec.center.y - centre.y).abs() < 1e-4
+                    && (ec.center.z - centre.z).abs() < 1e-4
+                {
+                    let pt = e.get(e.len() / 2).copied().unwrap_or(ec.start);
+                    return Sel::Edge { body: b.name.clone(), index: i, point: pt };
+                }
+            }
+        }
+        panic!("no circular edge centred at {centre:?}");
+    };
+
+    let slot_arc = round_edge_at(&app, Vec3::new(80.0, 50.0, 6.0));
+    let hole_rim = round_edge_at(&app, Vec3::new(30.0, 30.0, 25.0));
+
+    app.start("assembly.constraint.create");
+    let mut d = app.dialog.take().unwrap();
+    d.active = 0;
+    d.pick(&app.session, slot_arc);
+    d.active = 1;
+    d.pick(&app.session, hole_rim);
+    app.dialog = Some(d);
+    shown(&mut app);
+    assert_eq!(form(&mut app).rule, Some(Constraint::Concentric));
+
+    let cmds = apply_commands(&app, app.dialog.as_ref().unwrap()).unwrap();
+    assert_eq!(cmds[0].0, "assembly.constraint.create");
+    assert_eq!(cmds[0].1["type"], json!("concentric"));
+    for (id, p) in cmds {
+        app.run(&id, p).unwrap();
+    }
+    assert_eq!(app.session.doc.assembly.joints.len(), 1);
+    assert_eq!(app.session.doc.assembly.joints[0].constraint, Some(Constraint::Concentric));
+    let lower_occ = occ(&app, "Lower:1");
+    let t = joints::occurrence_world(&app.session.doc, lower_occ);
+    let aligned = solidcraft_engine::doc::apply_point(&t, Vec3::new(80.0, 50.0, 6.0));
+    assert!((aligned.x - 30.0).abs() < 1e-5 && (aligned.y - 30.0).abs() < 1e-5, "{aligned:?}");
+
+    // Straight-edge midpoint offered from a vertical face keeps picked_snap's +Z in Constrain
+    // (face_tied only applies to circle-centre picks).
+    let mut app_mid = plate_and_block();
+    app_mid.start("assembly.constraint.create");
+    let mut d = app_mid.dialog.take().unwrap();
+    let mid_sel = Sel::Vertex { body: "Plate:1".into(), point: Vec3::new(100.0, 20.0, 5.0) };
+    d.inputs[0].items.push(mid_sel.clone());
+    d.inputs[0].from_face.push((
+        mid_sel.clone(),
+        solidcraft_engine::snap::SnapKind::Middle,
+        solidcraft_engine::snap::SnapSource {
+            face: Some(Vec3::new(100.0, 20.0, 5.0)),
+            normal: Some(Vec3::X),
+            edge: Some(Vec3::new(100.0, 20.0, 5.0)),
+        },
+    ));
+    let other_face = face(&app_mid, Vec3::new(10.0, 20.0, 10.0));
+    d.inputs[1].items.push(other_face);
+    let [(s0, snap0), _] = picks(&app_mid, &d.inputs).expect("midpoint pick resolves");
+    assert_eq!(s0, mid_sel);
+    assert!(snap0.z.x.abs() < 1e-6 && snap0.z.y.abs() < 1e-6 && (snap0.z.z - 1.0).abs() < 1e-6, "expected +Z, got {:?}", snap0.z);
+
+    // A pointed cone picked near its apex shows its base rim (matching the engine), never the apex.
+    let mut cone_s = solidcraft_engine_app::session();
+    cone_s.execute("solid.cone", &json!({"base": [0, 0, 0], "axis": [0, 0, 1], "radius": 10, "top_radius": 0, "height": 20})).unwrap();
+    let st = cone_s.model.state();
+    let b = &st.bodies[0];
+    let cone_idx = (0..b.body.face_count()).find(|&f| solidcraft_engine::kernel::cone_face(&b.body, f).is_some()).expect("cone face");
+    let near_tip = Sel::Face { body: b.name.clone(), index: cone_idx, point: Vec3::new(1.0, 0.0, 18.0) };
+    let snap = crate::dialogs_assembly::snap_of(&cone_s, &near_tip).expect("cone snap");
+    assert!(snap.at.z.abs() < 1e-5, "pointed cone snap must lie on base rim z=0, got {:?}", snap.at);
 }

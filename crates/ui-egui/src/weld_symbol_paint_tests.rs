@@ -1,5 +1,5 @@
 use super::*;
-use solidcore_record::Vec2;
+use cad_values::Vec2;
 
 fn drawing() -> weld::Drawing {
     weld::Drawing {
@@ -73,6 +73,8 @@ fn weld_symbol_paint_rotates_text_baseline_and_flattens_arcs_for_display() {
     let text = output.shapes.iter().find_map(|s| if let Shape::Text(text) = &s.shape { Some(text) } else { None }).expect("text");
     assert!((text.angle - std::f32::consts::FRAC_PI_2).abs() < 0.001);
     assert_eq!(text.galley.job.text, "135");
+    // laid out at the size it is shown (3 mm at 2 points a mm), not scaled up from a smaller one
+    assert_eq!(text.galley.job.sections[0].format.font_id.size, 6.0);
     let paths: Vec<_> = output.shapes.iter().filter_map(|s| if let Shape::Path(path) = &s.shape { Some(path) } else { None }).collect();
     assert_eq!(paths.len(), 2);
     let arc = paths[1];
@@ -141,4 +143,15 @@ fn dashes_follow_the_pattern_start_part_way_through_it_and_refuse_a_bad_one() {
     }
     assert!(dashed(&line, stroke, &pattern(vec![1.0, 1.0], f64::NAN)).is_empty());
     assert_eq!(dashed(&[pos2(0.0, 0.0), pos2(1.0e9, 0.0)], stroke, &pattern(vec![0.001, 0.001], 0.0)).len(), 100_000);
+    // Lengths f32 cannot hold exactly leave rounding remainders too small to move along the line:
+    // such a remainder ends its dash instead of stalling the loop (a 3.5 mm weld symbol spun here).
+    let long = [pos2(0.0, 0.0), pos2(60.0, 0.0), pos2(60.0, 7.3)];
+    for step in 1..200 {
+        let (dash, gap) = (0.013 * f64::from(step), 0.007 * f64::from(step) + 0.011);
+        for phase in [0.0, 0.1, 0.35, 1.7] {
+            let count = dashed(&long, stroke, &pattern(vec![dash, gap], phase)).len() as f64;
+            let most = (67.3 / (dash + gap)).ceil() + 3.0;
+            assert!(count >= 1.0 && count <= most, "{dash} {gap} {phase}: {count} dashes, at most {most}");
+        }
+    }
 }

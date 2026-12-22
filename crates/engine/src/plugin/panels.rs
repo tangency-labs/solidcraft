@@ -40,7 +40,7 @@ pub(super) fn register_package(session: &mut Session, package: &Package) -> Resu
             approval: package.approval.clone(),
             declarations: declarations.clone(),
             data: declarations.panels.iter().map(|panel| (panel.id.clone(), ui::PanelData::default())).collect(),
-            visible: declarations.panels.iter().map(|panel| (panel.id.clone(), true)).collect(),
+            visible: declarations.panels.iter().map(|panel| (panel.id.clone(), panel.initially_visible)).collect(),
             visibility_revision: declarations.panels.iter().map(|panel| (panel.id.clone(), 0)).collect(),
         },
     );

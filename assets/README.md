@@ -32,8 +32,8 @@ assets/
 
 ## Editing and regeneration
 
-[UI artwork](icons/ui/README.md) identifies the drawing masters and their consumers.
-Read the mandatory [UI style guide](icons/ui/STYLE_GUIDE.md) before editing an icon.
+[UI artwork](../crates/look/icons/README.md) identifies the drawing masters and their consumers.
+Read the mandatory [UI style guide](../crates/look/icons/STYLE_GUIDE.md) before editing an icon.
 Edit SVG geometry and its command/UI assignments together; inspect both themes
 and small sizes. Temporary media and generated reports belong in ignored target/. Palettes and model presets are also editable Rust data.
 
@@ -76,6 +76,7 @@ source directly for its ICO encoder.
 | Platform | Resources and output paths |
 | --- | --- |
 | macOS | Composer master and paired exports; bundle installs `Assets.car` and `SolidCraft.icns` |
+| File types (Part, Assembly, Drawing, Drawing Template) | `icons/documents/`: SVG masters and their hicolor PNG, ICO and ICNS exports (`cargo xtask document-icons`), installed by every desktop package |
 | Windows executable | `solidcraft-executable.ico`: original DIB/mask representations at 16/24/32/48/64/128/256 px |
 | Windows installer | `solidcraft.ico`: PNG representations at 16/20/24/32/40/48/64/128/256 px; `SOLIDCRAFT_ICONS` override retained |
 | Linux, Nix, deb/rpm, tar, Flatpak, Snap | Copy canonical hicolor images; icon name stays `io.tangencylabs.solidcraft` |

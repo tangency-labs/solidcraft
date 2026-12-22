@@ -1,0 +1,22 @@
+{
+  "area": "shell",
+  "case": "29686-shell-bore-off-spline-seam",
+  "sources": ["tangency-labs/solidcraft#29686"],
+  "what": "The control for the blind bore at the spline seam: the same eight fit points in cyclic order starting at (0,18) instead of (30,0), the same 25 mm extrusion, bore and 0.4 mm shell.",
+  "bodies": {"b17": {"trusted": true}},
+  "records": "29686-shell-bore-off-spline-seam.bodies.json.gz",
+  "calls": [
+    {"op": "shell", "inputs": ["b17"], "params": {"open_faces": {"kind": "face", "picked": []}, "thickness": -0.4}, "outputs": ["out"]}
+  ],
+  "result": [{"made": "out"}],
+  "expected": {
+    "source": "analytic",
+    "method": "Changing the first point of the cyclic fit does not change its outline or its inward parallel. The section calculation in 29686-shell-bore-at-spline-seam therefore gives the same volume and tolerance.",
+    "body_count": 1,
+    "volume_mm3": 3072.997354,
+    "tolerance": {"abs_mm": 0.00659734457},
+    "valid_after_reimport": true
+  },
+  "expressible": true,
+  "operation_expressible": true
+}

@@ -64,3 +64,99 @@ fn refuses_a_model_without_geometry() {
     let error = read_vrml(b"#VRML V2.0 utf8\nGroup { children [ ] }\n", "empty.wrl").unwrap_err();
     assert!(error.to_string().contains("no geometry"));
 }
+
+#[test]
+fn repeated_use_shares_the_definition_payload() {
+    let source = "DEF points Coordinate { point [ 0 1 2 3 4 5 ] } USE points USE points";
+    let mut parser = Parser { tokens: tokenize(source).unwrap(), next: 0, nodes: 0, used: 0, defs: HashMap::new() };
+    let definition = parser.node(0).unwrap().unwrap();
+    let cost = parser.defs.get("points").unwrap().1;
+    let before = parser.nodes;
+    let reused = parser.node(0).unwrap().unwrap();
+    assert!(std::ptr::eq(definition.field("point").unwrap(), reused.field("point").unwrap()));
+    assert_eq!(reused.numbers("point"), Some(vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0]));
+    assert_eq!(parser.nodes, before + 1 + cost);
+    parser.nodes = MAX_NODES - 1;
+    assert!(parser.node(0).is_err(), "sharing does not remove the expanded-node limit");
+}
+
+/// A use shares its definition's node, but every walk reads the node's lists whole. One face set
+/// with a long index list stayed under the node limit however often it was used, while its
+/// walks read the list again each time: minutes of work for a file of a few megabytes.
+#[test]
+fn refuses_uses_that_repeat_too_many_tokens() {
+    let model = |indices: usize, uses: usize| {
+        let mut source =
+            String::from("#VRML V2.0 utf8\nDEF long Shape { geometry IndexedFaceSet { coord Coordinate { point [ 0 0 0 ] } coordIndex [ ");
+        source.push_str(&"-1 ".repeat(indices));
+        source.push_str("] } }\n");
+        source.push_str(&"USE long ".repeat(uses));
+        source
+    };
+    // 200 uses of 400,000 indices repeat 80 million tokens, over the 64 million allowed.
+    let error = read_vrml(model(400_000, 200).as_bytes(), "uses.wrl").unwrap_err();
+    assert!(error.to_string().contains("tokens through USE"), "{error}");
+    // A use inside a definition counts each time that definition is used.
+    let nested = format!("{}DEF ten Group {{ children [ {} ] }}\n{}", model(400_000, 0), "USE long ".repeat(10), "USE ten ".repeat(20));
+    let error = read_vrml(nested.as_bytes(), "nested.wrl").unwrap_err();
+    assert!(error.to_string().contains("tokens through USE"), "{error}");
+    // Uses under the limit read: one point for the definition and one for each use.
+    assert_eq!(read_vrml(model(100_000, 50).as_bytes(), "uses.wrl").unwrap().positions.len(), 51);
+}
+
+#[test]
+fn nested_definitions_reuse_the_same_nodes() {
+    let source = "DEF box Shape { geometry Box {} } DEF group Group { children [ USE box USE box ] } USE group";
+    let mut parser = Parser { tokens: tokenize(source).unwrap(), next: 0, nodes: 0, used: 0, defs: HashMap::new() };
+    let shape = parser.node(0).unwrap().unwrap();
+    let group = parser.node(0).unwrap().unwrap();
+    let reused = parser.node(0).unwrap().unwrap();
+    let children = group.nodes("children");
+    assert_eq!(children.len(), 2);
+    assert!(std::ptr::eq(children[0], children[1]));
+    assert!(std::ptr::eq(shape.node("geometry").unwrap(), children[0].node("geometry").unwrap()));
+    assert!(std::ptr::eq(group.field("children").unwrap(), reused.field("children").unwrap()));
+}
+
+/// A one-quad shape, 2 wide and 1 tall, inside the given `Transform` fields.
+fn quad_in(fields: &str) -> VrmlMesh {
+    let source = format!(
+        "#VRML V2.0 utf8\nTransform {{ {fields} children [ Shape {{ geometry IndexedFaceSet {{ \
+         coord Coordinate {{ point [ 0 0 0, 2 0 0, 2 1 0, 0 1 0 ] }} coordIndex [ 0, 1, 2, 3, -1 ] }} }} ] }}\n"
+    );
+    read_vrml(source.as_bytes(), "part.wrl").unwrap()
+}
+
+#[test]
+fn a_transforms_centre_and_scale_orientation_are_honoured() {
+    let has = |m: &VrmlMesh, want: Vec3| m.positions.iter().any(|p| (*p - want).len() < 1e-9);
+    // Turned a quarter about Z around (1,0,0): (0,0,0) goes to (1,-1,0) and (2,1,0) to (0,1,0).
+    let m = quad_in("center 1 0 0 rotation 0 0 1 1.5707963267948966");
+    assert!(has(&m, Vec3::new(1.0, -1.0, 0.0)) && has(&m, Vec3::new(0.0, 1.0, 0.0)), "{:?}", m.positions);
+    // A scale of 2 along x in a frame turned a quarter about Z is a stretch of the height: y doubles.
+    let m = quad_in("scale 2 1 1 scaleOrientation 0 0 1 1.5707963267948966");
+    assert!(has(&m, Vec3::new(2.0, 2.0, 0.0)) && has(&m, Vec3::new(0.0, 2.0, 0.0)), "{:?}", m.positions);
+    // The centre is where the scale is about too: (0,0,0) stays 1 away from (1,0,0) along x, then doubles to 2 away.
+    let m = quad_in("center 1 0 0 scale 2 1 1");
+    assert!(has(&m, Vec3::new(-1.0, 0.0, 0.0)) && has(&m, Vec3::new(3.0, 1.0, 0.0)), "{:?}", m.positions);
+}
+
+#[test]
+fn a_switch_draws_the_choice_that_which_choice_names() {
+    let source = |which: &str| {
+        format!(
+            "#VRML V2.0 utf8\nSwitch {{ {which} choice [ Shape {{ geometry Box {{ size 1 1 1 }} }}, \
+             Shape {{ geometry IndexedFaceSet {{ coord Coordinate {{ point [ 0 0 0, 1 0 0, 0 1 0 ] }} \
+             coordIndex [ 0, 1, 2, -1 ] }} }} ] }}\n"
+        )
+    };
+    let triangles = |which: &str| read_vrml(source(which).as_bytes(), "part.wrl").map(|m| m.triangles.len());
+    assert_eq!(triangles("").unwrap(), 12, "without whichChoice the first, as before");
+    assert_eq!(triangles("whichChoice -1").unwrap(), 12, "a negative one draws nothing in VRML; the first is kept");
+    assert_eq!(triangles("whichChoice 0").unwrap(), 12);
+    assert_eq!(triangles("whichChoice 1").unwrap(), 1, "the second choice");
+    assert!(triangles("whichChoice 2").is_err(), "a choice the switch does not have draws nothing, so no geometry");
+    for huge in ["whichChoice 600000", "whichChoice 1e300"] {
+        assert!(triangles(huge).is_err(), "{huge}: a choice far past the last draws nothing, not the first");
+    }
+}
