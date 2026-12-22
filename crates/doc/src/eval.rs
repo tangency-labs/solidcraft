@@ -1570,6 +1570,30 @@ fn without_unusable_fit(why: &str, limit: f64) -> String {
     }
 }
 
+/// The round of `edges` at the radii it was saved with ([`crate::SavedRadii`]), checked as each
+/// size the search for a fitting radius tries is ([`kernel::fillet_max_each`]). `None` where they
+/// no longer build: the fillet is then reduced as a new one is, so keeping them refuses nothing.
+fn fillet_as_saved(body: &kernel::Body, edges: &[Vec3], saved: &[f64], turn: kernel::FilletTurn) -> Result<Option<kernel::Body>> {
+    #[cfg(test)]
+    cost_tests::count(|c| c.blends += 1);
+    match kernel::validating(kernel::Validation::EachStep, || kernel::fillet_each(body, edges, saved, turn)).0 {
+        Ok(b) => Ok(Some(b)),
+        // A stopped evaluation is not a radius that does not build.
+        Err(e) if kernel::watch::cancelled() || crate::progress::cancelled() => Err(e.into()),
+        Err(e) => {
+            log::info!("a round no longer builds at the radius it was saved with: {e}");
+            Ok(None)
+        }
+    }
+}
+
+/// The warning of a fillet that keeps the radii `used` it was saved with, reduced from `asked`.
+fn saved_radii_note(used: &[f64], asked: f64) -> String {
+    let note = reduced_note(used, asked);
+    let note = note.split_once(", the largest").map_or(note.as_str(), |(what, _)| what);
+    format!("{note}, as it was saved; change its radius or its fit to get the largest that fits now")
+}
+
 /// The warning of a fillet whose radius `asked` was reduced to `used` (per edge).
 fn reduced_note(used: &[f64], asked: f64) -> String {
     let mut values: Vec<f64> = used.iter().copied().filter(|r| *r < asked).collect();
@@ -18897,6 +18921,7 @@ fn blend_body(
     edges: &[Vec3],
     r: f64,
     each: Option<&[f64]>,
+    saved: Option<&[f64]>,
     warning: &mut Option<String>,
 ) -> Result<(Traced, Option<Vec<f64>>, Tapered)> {
     // Each edge at its own radius, in one blend (checked by the caller: constant, exact, rolling,
@@ -18904,6 +18929,13 @@ fn blend_body(
     if let (FeatureKind::Fillet { turn, .. }, Some(each)) = (&f.kind, each) {
         let nb = kernel::fillet_each(&mb.body, edges, each, turn.kernel())?;
         return Ok((Traced::step(nb.with_preserved_planar_sources(&mb.body)?, &[&mb.traced()]), None, Vec::new()));
+    }
+    // A reduced round an older version saved: at the radii it had then.
+    if let (FeatureKind::Fillet { turn, .. }, Some(saved)) = (&f.kind, saved)
+        && let Some(nb) = fillet_as_saved(&mb.body, edges, saved, turn.kernel())?
+    {
+        append_warning(warning, saved_radii_note(saved, r));
+        return Ok((Traced::step(nb.with_preserved_planar_sources(&mb.body)?, &[&mb.traced()]), Some(saved.to_vec()), Vec::new()));
     }
     let (nb, from, used, tapered) = blend_raw(vals, f, mb, edges, r, warning)?;
     // Keeping the input's planar certificates may join faces; their history stays over the same
@@ -36513,6 +36545,19 @@ fn eval_feature_kind(
                 notes.push(format!("{suppressed_count} edge reference(s) skipped: {list} {verb} suppressed"));
             }
             let active_groups = without_smooth(st, picks, &mut notes)?;
+            // The radii a reduced fillet was saved with, for each body's edges: only where they are
+            // for the radius asked now and as many edges as there are.
+            let saved_groups: Vec<Option<&[f64]>> = match &f.kind {
+                FeatureKind::Fillet { saved_radii: Some(saved), fit: crate::FilletFit::Reduce, style: crate::FilletStyle::Constant, .. } => {
+                    let mut counts = Vec::with_capacity(active_groups.len());
+                    for (ti, edges) in &active_groups {
+                        let mb = st.bodies.get(*ti).ok_or_else(|| DocError::Invalid("body".into()))?;
+                        counts.push(if chain { kernel::tangent_chain(&mb.body, edges)?.len() } else { edges.len() });
+                    }
+                    saved.for_groups(r, &counts)
+                }
+                _ => Vec::new(),
+            };
             struct BlendGroupOut {
                 ti: usize,
                 nb: Traced,
@@ -36522,8 +36567,9 @@ fn eval_feature_kind(
                 middles: Vec<Vec3>,
                 group_notes: Vec<String>,
             }
-            let run_group = |(ti, edges): &(usize, Vec<Vec3>)| -> Result<BlendGroupOut> {
+            let run_group = |(gi, (ti, edges)): &(usize, &(usize, Vec<Vec3>))| -> Result<BlendGroupOut> {
                 let ti = *ti;
+                let saved = saved_groups.get(*gi).copied().flatten();
                 let Some(mb) = st.bodies.get(ti) else { return Err(DocError::Invalid("body".into())) };
                 let picked_edges: &[Vec3] = edges;
                 let picked = picked_edges.len();
@@ -36544,7 +36590,7 @@ fn eval_feature_kind(
                 let each: Option<Vec<f64>> =
                     each_r.as_ref().map(|_| edges.iter().map(|e| radius_of.get(&key(ti, e)).map_or(r, |(_, x)| *x)).collect());
                 let started = now();
-                let (nb, used, tapered) = blend_body(vals, f, mb, &edges, r, each.as_deref(), &mut note).map_err(|e| {
+                let (nb, used, tapered) = blend_body(vals, f, mb, &edges, r, each.as_deref(), saved, &mut note).map_err(|e| {
                     let e = with_failing_edge_hint(e, vals, f, &mb.body, picked_edges, chain, r, each.is_some(), started.elapsed());
                     let here: Vec<(Vec3, Vec3)> = resolved_picks.iter().filter(|(t, ..)| *t == ti).map(|&(_, p, q)| (p, q)).collect();
                     let e = with_moved_picks_hint(e, &here);
@@ -36562,13 +36608,14 @@ fn eval_feature_kind(
                 let middles = kernel::blend_edge_middles(&mb.body, &edges)?;
                 Ok(BlendGroupOut { ti, nb, edges, used, tapered, middles, group_notes })
             };
-            let group_results: Vec<Result<BlendGroupOut>> = if active_groups.len() > 1 {
-                kernel::map_on_threads(&active_groups, 16, run_group)
+            let numbered: Vec<(usize, &(usize, Vec<Vec3>))> = active_groups.iter().enumerate().collect();
+            let group_results: Vec<Result<BlendGroupOut>> = if numbered.len() > 1 {
+                kernel::map_on_threads(&numbered, 16, run_group)
                     .into_iter()
                     .map(|r| r.unwrap_or_else(|| Err(DocError::Invalid("blend worker failed".into()))))
                     .collect()
             } else {
-                active_groups.iter().map(run_group).collect()
+                numbered.iter().map(run_group).collect()
             };
             let mut blended = Vec::with_capacity(group_results.len());
             for res in group_results {
@@ -39768,6 +39815,7 @@ mod chain_tests {
                 tangent_chain: true,
                 edge_radii: Vec::new(),
                 overflow: crate::FilletOverflow::RollPast,
+                saved_radii: None,
             },
             None,
         )
@@ -39846,6 +39894,7 @@ mod chain_tests {
             tangent_chain,
             edge_radii: Vec::new(),
             overflow: crate::FilletOverflow::RollPast,
+            saved_radii: None,
         }
     }
 
@@ -40728,6 +40777,7 @@ mod named_face_lookup_tests {
             tangent_chain: false,
             edge_radii: Vec::new(),
             overflow: crate::FilletOverflow::RollPast,
+            saved_radii: None,
         };
         let src = doc.add_feature(kind, None).unwrap();
         let src = doc.feature(src).unwrap();

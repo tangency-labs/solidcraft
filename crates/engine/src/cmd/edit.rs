@@ -2826,6 +2826,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if !sets_path(set, "extent.pick_clamped") {
         keep_pick_clamped_for_the_same_picks(&f, &mut nf);
     }
+    let resized = !sets_path(set, "saved_radii") && keep_saved_radii_for_the_same_round(s, &f, &mut nf);
+    let note = resized.then(|| saved_radii_dropped_note(&f.name));
     if !sets_path(set, "extent.to_snapped_face") {
         keep_to_snapped_face_on_the_same_pick(&f, &mut nf);
     }
@@ -2958,7 +2960,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     if defer && copy_sources.is_none() {
         // Evaluated with the rest of the run; its error, if any, is the batch's then.
         s.defer_edit(id);
-        return reply(cmd, TimelineEditResult { feature: id, recomputed: 0, restored: 0, failing: Vec::new(), param_warnings: Vec::new() });
+        return reply(cmd, TimelineEditResult { feature: id, recomputed: 0, restored: 0, failing: Vec::new(), note, param_warnings: Vec::new() });
     }
     s.refresh();
     // The edits of its run before it are evaluated with it: one of them failing fails the run.
@@ -2978,6 +2980,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             recomputed: s.model.last_recomputed,
             restored: s.model.last_restored,
             failing: super::newly_failing_features(s, &worked),
+            note,
             param_warnings: Vec::new(),
         },
     )
@@ -2991,7 +2994,21 @@ type ConvertedBlend = (BlendTarget, BlendTarget, FeatureKind, Vec<String>);
 fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::result::Result<ConvertedBlend, String> {
     use solidcraft_doc::{FilletCorner, FilletFit, FilletOverflow, FilletStyle, FilletTurn};
     match kind {
-        FeatureKind::Fillet { faces, edges, radius, body, style, fit, corner, setbacks, turn, tangent_chain, edge_radii, overflow } => {
+        FeatureKind::Fillet {
+            faces,
+            edges,
+            radius,
+            body,
+            style,
+            fit,
+            corner,
+            setbacks,
+            turn,
+            tangent_chain,
+            edge_radii,
+            overflow,
+            saved_radii: _,
+        } => {
             let to = target.unwrap_or(BlendTarget::Chamfer);
             if to == BlendTarget::Fillet {
                 return Err("feature is already a fillet".into());
@@ -3078,6 +3095,7 @@ fn convert_blend_kind(kind: &FeatureKind, target: Option<BlendTarget>) -> std::r
                     tangent_chain: *tangent_chain,
                     edge_radii: Vec::new(),
                     overflow: FilletOverflow::NEW,
+                    saved_radii: None,
                 },
                 warnings,
             ))
@@ -4807,6 +4825,34 @@ fn keep_pick_clamped_for_the_same_picks(before: &Feature, after: &mut Feature) {
     }
 }
 
+/// A reduced fillet that keeps the radii an older version saved it with (`saved_radii`) keeps them
+/// through an edit or a redefine that leaves its edges, radius and fit as they were. One that
+/// changes any of those gets the largest radius that fits now. True where they were dropped.
+fn keep_saved_radii_for_the_same_round(s: &Session, before: &Feature, after: &mut Feature) -> bool {
+    let FeatureKind::Fillet { faces: f0, edges: e0, radius: r0, style: s0, fit: t0, turn: u0, tangent_chain: c0, saved_radii: Some(saved), .. } =
+        &before.kind
+    else {
+        return false;
+    };
+    let FeatureKind::Fillet { faces, edges, radius, style, fit, turn, tangent_chain, saved_radii, .. } = &mut after.kind else { return true };
+    let near = |a: cad_values::Vec3, b: cad_values::Vec3| a.dist(b) < 1e-6;
+    // The radius by its value: `5` and `5 mm` ask for the same round.
+    let length = |e: &str| super::features::built_length(s, e).ok();
+    let same = faces.len() == f0.len()
+        && faces.iter().zip(f0).all(|(a, b)| near(a.0, b.0))
+        && edges.len() == e0.len()
+        && edges.iter().zip(e0).all(|(a, b)| near(a.0, b.0))
+        && (radius == r0 || length(radius).is_some_and(|r| length(r0) == Some(r)))
+        && (&*style, &*fit, &*turn, &*tangent_chain) == (s0, t0, u0, c0);
+    *saved_radii = same.then(|| saved.clone());
+    !same
+}
+
+/// What an edit that dropped a fillet's saved radii says.
+fn saved_radii_dropped_note(name: &str) -> String {
+    format!("{name} had kept the smaller radius it was saved with; this edit changes it, so it now gets the size this version builds")
+}
+
 /// Is `id` a pair id Frame Member `old` gave and has since taken out (below its `next_pair`, and
 /// none of its pairs' now)? Stored references to that tube must not find another one.
 fn removed_pair_id(old: &FeatureKind, id: &str) -> bool {
@@ -5773,6 +5819,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     keep_from_curved_level_on_the_same_face(s, &old, &mut new);
     keep_scale_thread_records(&old, &mut new);
     keep_pick_clamped_for_the_same_picks(&old, &mut new);
+    let resized = keep_saved_radii_for_the_same_round(s, &old, &mut new);
     keep_to_snapped_face_on_the_same_pick(&old, &mut new);
     solidcraft_doc::keep_one_sided_direction(&s.model, &old, &mut new);
     // An old design's Through All keeps the side Direction names through an edit that stays
@@ -6128,10 +6175,10 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     };
     // Report the trial's rebuild, plus anything the session still had to compute itself (a kept
     // result its budget dropped); `s.model`'s own counters would only report the reuse (#5694).
-    let note = rolled_back.then(|| {
-        let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
-        format!("{name} is after the history marker, so it is not built: move the marker past it to build it")
-    });
+    let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
+    let unbuilt = rolled_back.then(|| format!("{name} is after the history marker, so it is not built: move the marker past it to build it"));
+    let resized = resized.then(|| saved_radii_dropped_note(&name));
+    let note = [unbuilt, resized].into_iter().flatten().reduce(|a, b| format!("{a}. {b}"));
     let out = TimelineRedefined {
         feature: id,
         recomputed: rebuilt + s.model.last_recomputed,

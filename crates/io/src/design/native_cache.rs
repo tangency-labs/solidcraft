@@ -842,6 +842,13 @@ fn standing(manifest: &Value, document: &[u8]) -> Option<CacheStanding> {
     Some(if ours { CacheStanding::Current } else { CacheStanding::Stale })
 }
 
+/// Whether another build's evaluation wrote `manifest`: not one this build saved while its checks
+/// still ran, which stands as another's ([`CacheStanding::Stale`]) though its sizes are ours.
+pub(super) fn by_another_build(manifest: &Value) -> bool {
+    let by = manifest.get("evaluation").and_then(Value::as_str).unwrap_or_default();
+    by.strip_suffix("/unchecked").unwrap_or(by) != evaluation()
+}
+
 /// The native bodies the last save encoded, by [`solidcraft_kernel::EncodedIdentity`] (#28222):
 /// the next save takes the bytes of a body unchanged since instead of encoding it and decoding it
 /// back again. Only the last save's bodies are kept, at most [`LAST_ENCODED_BYTES`] of them, and a
@@ -934,11 +941,11 @@ pub(super) fn source_trusted(source: &str, in_tests: bool) -> bool {
 
 /// [`read_geometry_with`], a cache another build computed too, saying which it read.
 pub(super) fn read_geometry_any_build<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<(SavedModel, CacheStanding)> {
-    read_geometry(reader, document, true)
+    read_geometry(reader, document)
 }
 
 pub(super) fn read_geometry_with<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<SavedModel> {
-    current_only(read_geometry(reader, document, true))
+    current_only(read_geometry(reader, document))
 }
 
 fn current_only(read: Result<(SavedModel, CacheStanding)>) -> Result<SavedModel> {
@@ -948,24 +955,14 @@ fn current_only(read: Result<(SavedModel, CacheStanding)>) -> Result<SavedModel>
     }
 }
 
-/// [`read_geometry_with`] for a reader whose document is read next: reading it runs the same
-/// migrations and validation and fails the open when they fail, so validating it here as well
-/// parsed and validated a large design twice (the model is dropped with the failed open).
-/// It reads a stale cache too ([`CacheStanding::Stale`]), and says which it read.
-pub(super) fn read_geometry_before_document<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<(SavedModel, CacheStanding)> {
-    read_geometry(reader, document, false)
-}
-
 /// The model cache and how it stands. A stale cache is decoded with every bound and check a
 /// current one has: it is the same untrusted input.
-fn read_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8], validate: bool) -> Result<(SavedModel, CacheStanding)> {
+fn read_geometry<R: Read + Seek>(reader: &mut PackageReader<R>, document: &[u8]) -> Result<(SavedModel, CacheStanding)> {
     let (manifest, standing) = read_manifest(reader, document)?;
     // Validate the small parametric metadata before decoding any geometry.
-    if validate {
-        #[cfg(test)]
-        VALIDATED.with(|n| n.set(n.get() + 1));
-        Document::from_json(std::str::from_utf8(document).map_err(invalid)?)?;
-    }
+    #[cfg(test)]
+    VALIDATED.with(|n| n.set(n.get() + 1));
+    Document::from_json(std::str::from_utf8(document).map_err(invalid)?)?;
     Ok((decode_geometry(reader, manifest)?, standing))
 }
 

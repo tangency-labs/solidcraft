@@ -1172,13 +1172,16 @@ fn read_preview<R: Read + Seek>(reader: &mut PackageReader<R>) -> Result<DesignP
 /// This type does not turn untrusted cached data into editable geometry.
 pub struct DesignContainerReader<R: Read + Seek> {
     reader: PackageReader<R>,
+    /// The radii the reduced fillets of a model cache another build wrote used, by feature id,
+    /// once a cache was read: [`Self::read_document`] keeps them.
+    other_radii: Option<BTreeMap<u64, Vec<f64>>>,
 }
 
 impl<'a> DesignContainerReader<Cursor<&'a [u8]>> {
     /// Inspect only bytes this process just wrote. Report the expanded opening limit separately so
     /// an oversized save can still inspect its cache and keep its provenance chain.
     pub fn from_written_bytes(bytes: &'a [u8]) -> Result<Self> {
-        Ok(Self { reader: PackageReader(Reader::with_open_limits(Cursor::new(bytes), WRITTEN_LIMITS, Some(LIMITS))?) })
+        Ok(Self { reader: PackageReader(Reader::with_open_limits(Cursor::new(bytes), WRITTEN_LIMITS, Some(LIMITS))?), other_radii: None })
     }
 
     /// Whether the directory of the just-written container exceeds a part or total opening limit.
@@ -1190,7 +1193,7 @@ impl<'a> DesignContainerReader<Cursor<&'a [u8]>> {
 impl<R: Read + Seek> DesignContainerReader<R> {
     /// Open a container (not plain JSON), enforcing the same budgets as byte IO.
     pub fn new(source: R) -> Result<Self> {
-        Ok(Self { reader: PackageReader::new(source)? })
+        Ok(Self { reader: PackageReader::new(source)?, other_radii: None })
     }
 
     /// Optional display-only data. Corruption or incompatibility is a cache miss.
@@ -1250,19 +1253,65 @@ impl<R: Read + Seek> DesignContainerReader<R> {
         native_cache::read_geometry_any_build(&mut self.reader, &document).ok()
     }
 
-    /// Consume the reader, resolving every required blob before returning a document.
+    /// Consume the reader, resolving every required blob before returning a document. A fillet
+    /// that reduces its radius to fit keeps the one it had in a model another build saved
+    /// ([`solidcraft_doc::SavedRadii`]).
     pub fn read_document(mut self) -> Result<Document> {
-        read_document(&mut self.reader)
+        let mut doc = read_document(&mut self.reader)?;
+        self.keep_saved_radii(&mut doc);
+        Ok(doc)
+    }
+
+    /// Give `doc`'s reduced fillets the radii another build's model cache in this file has for
+    /// them. A signed file's cache is not covered by its signature, so its fillets get none.
+    fn keep_saved_radii(&mut self, doc: &mut Document) {
+        if !doc.reduces_fillets() {
+            return;
+        }
+        let signed = self.has_provenance();
+        if !signed {
+            if self.other_radii.is_none() {
+                // The caller read no cache: only its manifest is read here, no body.
+                let _ = self.manifest_before_document();
+            }
+            if let Some(radii) = &self.other_radii {
+                doc.keep_saved_radii(radii);
+                return;
+            }
+        }
+        // No size to keep. A design in this version's format was reduced by it, or nearly so.
+        let older = self.reader.document(max_design()).is_ok_and(|bytes| older_format(&bytes));
+        let fillets = doc.fillets_without_saved_radii();
+        if older && !fillets.is_empty() {
+            let shown = fillets.iter().take(5).map(|n| format!("`{n}`")).collect::<Vec<_>>().join(", ");
+            let more = if fillets.len() > 5 { format!(" and {} more", fillets.len() - 5) } else { String::new() };
+            let why = if signed { "a signed file's model is not read" } else { "the file was saved without its model" };
+            let warning = format!(
+                "{shown}{more}: the radius is reduced to fit, and the size it was saved with is not known ({why}), so it is the largest that fits now, which can be larger than it was"
+            );
+            doc.load_warnings.push(warning);
+        }
+    }
+
+    /// The model cache's manifest and how it stands, noting the radii of its reduced fillets when
+    /// another build wrote it ([`Self::read_document`]).
+    fn manifest_before_document(&mut self) -> Option<(Value, CacheStanding)> {
+        if !self.has_model_cache() {
+            return None;
+        }
+        // Opening needs these same bytes for the authoritative document anyway. Point cloud
+        // properties can exceed the metadata budget of a standalone preview.
+        let document = self.reader.document(max_design()).ok()?;
+        let (manifest, standing) = native_cache::read_manifest(&mut self.reader, &document).ok()?;
+        let records = manifest.get("model").filter(|_| native_cache::by_another_build(&manifest));
+        self.other_radii = Some(records.map(solidcraft_doc::saved_radii::radii_in_records).unwrap_or_default());
+        Some((manifest, standing))
     }
 
     /// [`Self::cache_before_document`], a stale cache's bodies left unread: `Err` with its
     /// manifest, read and checked as that reads it ([`UnreadStale`]).
     fn cache_or_stale_manifest(&mut self) -> Option<std::result::Result<(solidcraft_doc::SavedModel, CacheStanding), Value>> {
-        if !self.has_model_cache() {
-            return None;
-        }
-        let document = self.reader.document(max_design()).ok()?;
-        match native_cache::read_manifest(&mut self.reader, &document).ok()? {
+        match self.manifest_before_document()? {
             (manifest, CacheStanding::Stale) => Some(Err(manifest)),
             (manifest, standing) => native_cache::decode_geometry(&mut self.reader, manifest).ok().map(|model| Ok((model, standing))),
         }
@@ -1276,13 +1325,8 @@ impl<R: Read + Seek> DesignContainerReader<R> {
 
     /// [`Self::geometry_before_document`], a stale cache too, saying which it read.
     fn cache_before_document(&mut self) -> Option<(solidcraft_doc::SavedModel, CacheStanding)> {
-        if !self.has_model_cache() {
-            return None;
-        }
-        // Opening needs these same bytes for the authoritative document anyway. Point cloud
-        // properties can exceed the metadata budget of a standalone preview.
-        let document = self.reader.document(max_design()).ok()?;
-        native_cache::read_geometry_before_document(&mut self.reader, &document).ok()
+        let (manifest, standing) = self.manifest_before_document()?;
+        native_cache::decode_geometry(&mut self.reader, manifest).ok().map(|model| (model, standing))
     }
 
     /// What this container's design is read from, as a digest: `document.json` and every other
@@ -1548,8 +1592,10 @@ pub fn read_recovery_container(bytes: &[u8]) -> Result<(Document, Option<Vec<u8>
     if !is_design_container(bytes) {
         return Ok((crate::read_design(bytes)?, None));
     }
-    let mut reader = PackageReader::new(Cursor::new(bytes))?;
-    let doc = read_document(&mut reader)?;
+    let mut container = DesignContainerReader::new(Cursor::new(bytes))?;
+    let mut doc = read_document(&mut container.reader)?;
+    container.keep_saved_radii(&mut doc);
+    let reader = &mut container.reader;
     let draft = reader.has_part(FORM_DRAFT_ENTRY).then(|| reader.limited_part(FORM_DRAFT_ENTRY, MAX_FORM_DRAFT_BYTES)).transpose()?;
     Ok((doc, draft))
 }
@@ -2091,6 +2137,17 @@ fn is_known_container(container: &Value) -> bool {
 /// A container format of ours, this build's or a later one's: `solidcraft-container/N`.
 pub(crate) fn is_container_version(format: &str) -> bool {
     format == LEGACY_VERSION || format.strip_prefix("solidcraft-container/").is_some_and(|n| n.parse::<u32>().is_ok())
+}
+
+/// Whether the design in `document` was written in an earlier format than this build writes.
+fn older_format(document: &[u8]) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Head<'a> {
+        #[serde(borrow, default)]
+        format: std::borrow::Cow<'a, str>,
+    }
+    let head = serde_json::from_slice::<Head>(document).ok();
+    head.and_then(|head| solidcraft_doc::format::version_of(&head.format)).is_some_and(|v| v < solidcraft_doc::format::FORMAT)
 }
 
 fn read_document<R: Read + Seek>(reader: &mut PackageReader<R>) -> Result<Document> {
