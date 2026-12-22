@@ -713,7 +713,8 @@ fn area(s: &mut Session, body: &str) -> f64 {
 }
 
 /// `offset-curve-smooth-edge-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI, before
-/// offset curves ran on across smooth edges (#34046), from two sheets and their offset curves:
+/// offset curves ran on across smooth edges (#34046), from two sheets, a solid and their offset
+/// curves:
 /// - the issue's sheet `W` (the line (0, 0)-(20, 0) and the quarter circle R10 about (20, 10)
 ///   extruded 10 up), whose bottom edge the 3D sketch `C` offsets 5 and 8 (links j1 and j2, the
 ///   tolerance 1e-4), lofted between them as `Strip` (StripLoft). 0.69.0 stopped each on the
@@ -722,15 +723,22 @@ fn area(s: &mut Session, body: &str) -> f64 {
 ///   whose bottom edge the 3D sketch `E` offsets 5 and 8 at the default tolerance, lofted between
 ///   the middle pieces as `Band` (BandLoft, 43.05322893751647 as saved). There 0.69.0 read the
 ///   fitted offset (6.6e-5 off the cylinder) against the face's own millionth of the body's size
-///   and cut it into three pieces each.
+///   and cut it into three pieces each;
+/// - a solid cylinder `B` (R20 about (120, 20), 20 up, no fillet, so its side has no smooth
+///   neighbour), whose bottom circle the 3D sketch `OC` offsets 5 and 8 at the default tolerance,
+///   lofted between their first pieces (w1 and w15) as `RingBand`, 81.27066 as saved. 0.69.0 cut
+///   each ring into 14 pieces and joined the last raw piece to the first across the circle's start,
+///   keeping it last: w1 is the piece after that one. Joined in the first one's place instead, every
+///   id would move on by one and the band would be the 1.79 at the start.
 ///
 /// The sketch family's pending result version (`sketch-offset-curve-across-smooth-edges.txt`)
 /// makes both sketches solve again on open. Shown as saved at first, the rebuild says the strip
 /// came out differently and keeps it (as the base feature `Strip Saved Model`); Undo shows it
 /// rebuilt: `C`'s offset 5 runs on along the
 /// quarter cylinder at z = 5, 20 + 10 π / 2 = 20 + 5 π long, and the strip between z = 5 and 8 is
-/// 3 (20 + 5 π). The lone cylinder has no smooth neighbour, so its offsets are 0.69.0's: the same
-/// six pieces, the band unchanged and not said.
+/// 3 (20 + 5 π). The lone cylinder and the solid's side have no smooth neighbour, so their offsets
+/// are 0.69.0's: the same six pieces and the same 28 under the same ids, both bands unchanged and
+/// not said.
 #[test]
 fn offset_curves_on_a_smooth_sheet_saved_by_0_69_0_say_they_came_out_differently() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-curve-smooth-edge-0.69.0.sc");
@@ -738,15 +746,20 @@ fn offset_curves_on_a_smooth_sheet_saved_by_0_69_0_say_they_came_out_differently
     opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
     run(&mut opened, "doc.open", json!({ "path": path }));
     let band = 43.053_228_937_516_47;
+    let ring_band = 81.270_660_804_490_75;
     assert!((area(&mut opened, "Strip") - 60.0).abs() < 1e-9, "shown as 0.69.0 saved it at first");
     assert!((area(&mut opened, "Band") - band).abs() < 1e-9);
+    assert!((area(&mut opened, "RingBand") - ring_band).abs() < 1e-9);
     assert!((link_length(&sketch_wires(&opened, "C"), "j1") - 20.0).abs() < 1e-6);
     let lone = sketch_wires(&opened, "E");
     assert_eq!(lone.len(), 6, "0.69.0 cut each lone offset into three pieces");
+    let ring = sketch_wires(&opened, "OC");
+    assert_eq!(ring.len(), 28, "0.69.0 cut each ring into fourteen pieces");
     let said = opened.settle_recheck(true).join(" ");
     assert!(said.contains("Strip came out differently") && said.contains("Strip Saved Model"), "{said}");
-    assert!(!said.contains("Band"), "the lone cylinder's offsets are 0.69.0's: {said}");
+    assert!(!said.contains("Band"), "the offsets on a face alone are 0.69.0's: {said}");
     assert!((area(&mut opened, "Strip") - 60.0).abs() < 1e-9, "kept as saved");
+    assert!((area(&mut opened, "RingBand") - ring_band).abs() < 1e-6, "{}", area(&mut opened, "RingBand"));
     run(&mut opened, "edit.undo", json!({}));
     let rebuilt = sketch_wires(&opened, "C");
     let across = 20.0 + 5.0 * std::f64::consts::PI;
@@ -754,12 +767,80 @@ fn offset_curves_on_a_smooth_sheet_saved_by_0_69_0_say_they_came_out_differently
     assert!((link_length(&rebuilt, "j2") - across).abs() < 2e-3, "{}", link_length(&rebuilt, "j2"));
     let strip = area(&mut opened, "Strip");
     assert!((strip - 3.0 * across).abs() < 1e-2, "rebuilt across the smooth edge: {strip}");
-    // the face with no smooth neighbour: main's offsets, piece for piece
-    let again = sketch_wires(&opened, "E");
-    assert_eq!(again.len(), lone.len());
-    for (w, was) in again.iter().zip(&lone) {
+    // the faces with no smooth neighbour: main's offsets, piece for piece
+    assert_same_wires(&sketch_wires(&opened, "E"), &lone);
+    assert_same_wires(&sketch_wires(&opened, "OC"), &ring);
+    assert!((area(&mut opened, "Band") - band).abs() < 1e-9, "{}", area(&mut opened, "Band"));
+    assert!((area(&mut opened, "RingBand") - ring_band).abs() < 1e-6, "{}", area(&mut opened, "RingBand"));
+}
+
+/// The same curves under the same ids, in the same order.
+fn assert_same_wires(now: &[solidcraft_sketch::Wire], was: &[solidcraft_sketch::Wire]) {
+    assert_eq!(now.len(), was.len());
+    for (w, was) in now.iter().zip(was) {
         assert_eq!((&w.id, &w.link, w.pts.len()), (&was.id, &was.link, was.pts.len()));
         assert!(w.pts.iter().zip(&was.pts).all(|(p, q)| p.dist(*q) < 1e-9), "{}: {:?} vs {:?}", w.id, w.pts, was.pts);
     }
-    assert!((area(&mut opened, "Band") - band).abs() < 1e-9, "{}", area(&mut opened, "Band"));
+}
+
+/// `offset-curve-smooth-ring-0.69.0.sc`, saved by the 0.69.0 release CLI too, has rings on faces
+/// that do have a smooth neighbour:
+/// - `Belt`, a sheet round a stadium (the lines (180, 0)-(200, 0) and (200, 20)-(180, 20) and the
+///   half circles R10 about (200, 10) and (180, 10), 10 up). The 3D sketch `T` offsets the bottom
+///   edge of the half circle at x = 200 by 5 (j1) and 8 (j2) at the default tolerance, which 0.69.0
+///   cut into 17 pieces each on that face: w1 to w17 and w18 to w34. `Hoop` is lofted between the
+///   first of each (w1, w18), `Chip` between the second (w2, w19). Now each runs on round the belt
+///   and closes: one curve, 40 + 20 π long, under the first id, which still lies on it, and the
+///   other ids are gone rather than given to other curves. Both bodies are said and kept as saved;
+///   Undo shows `Hoop` rebuilt all round, 3 (40 + 20 π), and no `Chip`.
+/// - `Post`, a solid cylinder (R20 about (280, 20), 300 up) with a 5 mm fillet round its top, so its
+///   side has a smooth neighbour, and a 4 mm hole through it along y at x = 285, z = 10. The 3D
+///   sketch `KC` offsets the bottom circle by 9 and 11, which stay on the side: the hole cuts each
+///   in two, the piece away from the circle's start (at x = 300) first (w1, w3) and the one across
+///   it last (w2, w4). `Collar` is lofted between w1 and w3. The hole reaches √(2² − 1²) = √3 to
+///   either side of its axis at 1 mm above and below it, so they run where x < 285 − √3, over
+///   2 (π − acos((5 − √3) / 20)) round the post, and the collar is 2 · 20 times that, 138.794 (saved
+///   138.7964). The offset went no further than the face picked, so the order, the ids and the
+///   collar are 0.69.0's.
+#[test]
+fn offset_rings_beside_a_smooth_edge_saved_by_0_69_0_keep_what_their_ids_mean() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/offset-curve-smooth-ring-0.69.0.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({ "path": path }));
+    let collar = 80.0 * (std::f64::consts::PI - ((5.0 - 3f64.sqrt()) / 20.0).det_acos());
+    let saved = area(&mut opened, "Collar");
+    assert!((saved - collar).abs() < 5e-3, "{saved} vs {collar}");
+    let hoop = area(&mut opened, "Hoop");
+    let ids = |wires: &[solidcraft_sketch::Wire]| wires.iter().map(|w| w.id.clone()).collect::<Vec<_>>();
+    let belt = sketch_wires(&opened, "T");
+    assert_eq!(belt.len(), 34, "0.69.0 cut each offset into seventeen pieces");
+    let post = sketch_wires(&opened, "KC");
+    assert_eq!(ids(&post), ["w1", "w2", "w3", "w4"]);
+    let said = opened.settle_recheck(true).join(" ");
+    for body in ["Hoop", "Chip"] {
+        assert!(said.contains(&format!("{body} came out differently")) && said.contains(&format!("{body} Saved Model")), "{body}: {said}");
+    }
+    assert!(!said.contains("Collar"), "the post's rings are 0.69.0's: {said}");
+    assert!((area(&mut opened, "Hoop") - hoop).abs() < 1e-9, "kept as saved");
+    assert!((area(&mut opened, "Collar") - saved).abs() < 1e-6, "{}", area(&mut opened, "Collar"));
+    run(&mut opened, "edit.undo", json!({}));
+    let rebuilt = sketch_wires(&opened, "T");
+    assert_eq!(ids(&rebuilt), ["w1", "w18"], "one closed curve each, under the first id");
+    let around = 40.0 + 20.0 * std::f64::consts::PI;
+    for (w, was) in rebuilt.iter().zip([&belt[0], &belt[17]]) {
+        assert_eq!(w.id, was.id);
+        // the piece the id named lies on the ring it names now: its middle is on a chord of it,
+        // both within the default tolerance (0.01) of the true offset
+        let mid = was.pts[was.pts.len() / 2];
+        let near = w.pts.windows(2).map(|s| mid.dist(s[0]) + mid.dist(s[1]) - s[0].dist(s[1])).fold(f64::INFINITY, f64::min);
+        assert!(near < 0.05, "{}: {near}", w.id);
+    }
+    assert!((link_length(&rebuilt, "j1") - around).abs() < 0.05, "{}", link_length(&rebuilt, "j1"));
+    let round = area(&mut opened, "Hoop");
+    assert!((round - 3.0 * around).abs() < 0.2, "rebuilt round the belt: {round}");
+    let m = run(&mut opened, "inspect.measure", json!({}));
+    assert!(m["bodies"].as_array().unwrap().iter().all(|b| b["name"] != "Chip"), "the pieces Chip was made from are gone: {m}");
+    assert_same_wires(&sketch_wires(&opened, "KC"), &post);
+    assert!((area(&mut opened, "Collar") - saved).abs() < 1e-6, "{}", area(&mut opened, "Collar"));
 }

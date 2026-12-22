@@ -283,13 +283,17 @@ pub fn offset_on_face_to(
                     }
                 }
             }
+            // the parts on the picked face first, each group in the source's order: a source that
+            // now runs on (an offset curve's own wire) may start on a joined face, and curve ids
+            // go by place
+            out.sort_by_key(|s| s.face != face);
             out
         }
     };
     // on a smooth region the offset is fitted within `tolerance` of the surface: a point that
     // near a face (capped, `on_face_reading`) is on it; on a face alone, main's reading
     let inside = |p: Vec3| region.holds_any(p);
-    let mut out = FaceOffset { curves: Vec::new(), deviation: 0.0, clipped: false, edge_at, stopped_at: Vec::new() };
+    let mut out = FaceOffset { curves: Vec::new(), deviation: 0.0, clipped: false, edge_at, stopped_at: Vec::new(), continued: false };
     for s in sources {
         let made = match region.offset(&s, s.range, distance, tolerance, None) {
             Ok(o) => Ok(vec![(o, s.range)]),
@@ -337,6 +341,7 @@ pub fn offset_on_face_to(
             out.curves.extend(pieces.into_iter().map(|r| (curve.clone(), r)));
         }
         if out.curves.len() > before {
+            out.continued |= s.chained;
             built_ends.extend(ends);
         }
     }

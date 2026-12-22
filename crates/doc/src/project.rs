@@ -1305,7 +1305,11 @@ fn resolve_uncached(
         LinkSource::FaceOffset { .. } => {
             let (found, size, offset) = face_offset(st, src)?;
             source = found;
-            (wires, exact) = joined_wires_in_place(offset.curves, size * 1e-6)?;
+            // Curve ids go by place. An offset of the picked source alone keeps the places it has
+            // always had, a ring's piece across its start last (a design saved before #34046
+            // builds on them); one continued onto the joined faces keeps the picked piece's first.
+            let join = if offset.continued { joined_wires_in_place } else { joined_wires };
+            (wires, exact) = join(offset.curves, size * 1e-6)?;
             Vec::new()
         }
         LinkSource::Spun { body, origin, dir } => {
@@ -1675,7 +1679,8 @@ fn joined_wires(curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 
 
 /// [`joined_wires`] with each joined wire where the earlier of the two it joins was: every wire
 /// sits where its first curve came, so the first curve's wire is the first however the others
-/// join onto it (an offset curve's picked edge, whose curve id a refresh keeps by place, #34046).
+/// join onto it (the picked edge of an offset curve continued along its tangent chain, whose curve
+/// id a refresh keeps by place, #34046).
 fn joined_wires_in_place(
     curves: Vec<(solidcraft_kernel::api::record::brep::Curve, [f64; 2])>,
     tol: f64,

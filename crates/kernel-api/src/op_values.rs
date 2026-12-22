@@ -53,7 +53,8 @@ pub struct MeetingEdge {
 /// An offset of a curve along a face (`offset_on_face`).
 #[derive(Clone, Debug, PartialEq)]
 pub struct FaceOffset {
-    /// The offset curve's pieces, each its record curve on its interval, in the source's order.
+    /// The offset curve's pieces, each its record curve on its interval: the picked face's
+    /// source first, then what it runs on along onto the joined faces, each in the source's order.
     pub curves: Vec<(brep::Curve, [f64; 2])>,
     /// The largest distance (mm) found between the curves and the ends of geodesics shot between
     /// the ones they were made through: measured, not proved.
@@ -67,6 +68,11 @@ pub struct FaceOffset {
     /// of a piece of the chain that could not be offset; and the ends of
     /// the offset where its geodesics left the faces or their outline cut it.
     pub stopped_at: Vec<Vec3>,
+    /// Some of `curves` were offset from a piece the source runs on along past the picked face (an
+    /// edge's tangent chain, or a curve's part on a joined face), so they come after the picked
+    /// source's own whichever way they meet it. Not set where only the offset's geodesics went on
+    /// onto a joined face: its curves are then the picked source's alone, in its order.
+    pub continued: bool,
     /// From an edge: the edge's point nearest the point asked, where the link finds the edge
     /// again next time (so it follows the edge as the model changes).
     pub edge_at: Option<Vec3>,

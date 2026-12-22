@@ -369,6 +369,7 @@ fn the_picked_edges_offset_comes_first_in_a_chain() {
     let face = (0..2).find(|&f| crate::iso::FaceTrims::new(&body, f).unwrap().uv_of(at, 1e-6).is_some()).unwrap();
     let r = offset_on_face(&body, face, OffsetFrom::Edge(at), 5.0, Vec3::new(at.x, at.y, 5.0), TOL).unwrap();
     assert_eq!(r.curves.len(), 2, "{r:?}");
+    assert!(r.continued, "{r:?}");
     assert!(points(&r.curves[0], 8).iter().all(|p| p.x >= 20.0 - 1e-6 && (p.z - 5.0).abs() < 1e-3), "{r:?}");
     let total: f64 = r.curves.iter().map(length).sum();
     assert!((total - (20.0 + 5.0 * PI)).abs() < 2e-3, "{total}");
@@ -393,4 +394,36 @@ fn an_offset_of_an_offset_that_runs_on_across_a_smooth_edge_runs_on_too() {
     let total: f64 = r.curves.iter().map(length).sum();
     assert!((total - (20.0 + 5.0 * PI)).abs() < 4e-3, "{total} {r:?}");
     assert!(r.curves.iter().all(|c| points(c, 16).iter().all(|p| (p.z - 8.0).abs() < 1e-3)), "{r:?}");
+    // the part on the picked plane (x <= 20) comes first, given last too: ids go by place
+    assert!(r.continued, "{r:?}");
+    let turned: Vec<_> = first.curves.iter().rev().cloned().collect();
+    assert!(points(&turned[0], 8).iter().all(|p| p.x >= 20.0 - 1e-6), "the cylinder's part first: {turned:?}");
+    let r = offset_on_face(&body, plane, OffsetFrom::Curves(&turned), 3.0, Vec3::new(10.0, 0.0, 9.0), TOL).unwrap();
+    assert!(points(&r.curves[0], 8).iter().all(|p| p.x <= 20.0 + 1e-3), "{r:?}");
+    assert!(points(&r.curves[r.curves.len() - 1], 8).iter().all(|p| p.x >= 20.0 - 1e-3), "{r:?}");
+}
+
+/// `continued` says some curves come from past the picked face's own source. The quarter cylinder
+/// R10 alone: its bottom arc offset 5 is its own. On the issue's sheet (#34046) the plane's left
+/// edge (x = 0) offset 25 has every geodesic run 20 over the plane and 5 on round the cylinder, but
+/// from the picked edge alone (its chain stops at the sheet's corners): one line up z at the arc's
+/// angle 5 / 10 = 0.5, x = 20 + 10 sin 0.5, 10 long, not continued. (A bottom edge's chain, which
+/// is, is in `the_picked_edges_offset_comes_first_in_a_chain`.)
+#[test]
+fn an_offset_from_the_picked_edge_alone_is_not_continued() {
+    let quarter = Seg2::Arc { center: Vec2::new(20.0, 10.0), radius: 10.0, start: -PI / 2.0, sweep: PI / 2.0 };
+    let lone = extrude_sheet(&Plane::XY, &[vec![quarter]], 0.0, 10.0).unwrap();
+    let at = Vec3::new(20.0 + 10.0 * (-0.5f64).det_cos(), 10.0 + 10.0 * (-0.5f64).det_sin(), 0.0);
+    let r = offset_on_face(&lone, 0, OffsetFrom::Edge(at), 5.0, Vec3::new(at.x, at.y, 5.0), TOL).unwrap();
+    assert!(!r.curves.is_empty() && !r.continued, "{r:?}");
+
+    let body = extrude_sheet(&Plane::XY, &[vec![Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) }, quarter]], 0.0, 10.0).unwrap();
+    let on_plane = Vec3::new(10.0, 0.0, 5.0);
+    let plane = (0..2).find(|&f| crate::iso::FaceTrims::new(&body, f).unwrap().uv_of(on_plane, 1e-6).is_some()).unwrap();
+    let r = offset_on_face(&body, plane, OffsetFrom::Edge(Vec3::new(0.0, 0.0, 5.0)), 25.0, on_plane, TOL).unwrap();
+    let x = 20.0 + 10.0 * 0.5f64.det_sin();
+    assert!(r.curves.iter().all(|c| points(c, 16).iter().all(|p| (p.x - x).abs() < 1e-3)), "{r:?}");
+    let total: f64 = r.curves.iter().map(length).sum();
+    assert!((total - 10.0).abs() < 2e-3, "{total}");
+    assert!(!r.continued, "{r:?}");
 }
