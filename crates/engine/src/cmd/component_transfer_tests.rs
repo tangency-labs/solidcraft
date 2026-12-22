@@ -838,6 +838,68 @@ fn move_features_refuses_a_component_shown_twice_through_its_parent() {
     }
 }
 
+/// `Parent` holds `A`, with `Bar`, and `B`, and is placed twice. Inside `Parent` both parts are
+/// placed once, so they share one frame: moving the box into `B` goes through, as in 0.69.0.
+/// `copier` is a root pattern or mirror that picked `Bar` through the second `Parent` (or none):
+/// it follows `Bar` to that `Parent`'s `B`. Every body keeps its volume and place in the world,
+/// also after reopening (#33878).
+#[test]
+fn move_features_between_two_parts_of_a_subassembly_placed_twice() {
+    for copier in ["none", "pattern", "mirror"] {
+        let mut s = Session::default();
+        let parent = run(&mut s, "component.create", json!({"name": "Parent", "parent": 0, "activate": false}));
+        let (parent, parent_occ) = (parent["component"].as_u64().unwrap(), parent["occurrence"].as_u64().unwrap());
+        let a_occ = run(&mut s, "component.create", json!({"name": "A", "parent": parent, "activate": true}))["occurrence"].as_u64().unwrap();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 5, "body_name": "Bar", "name": "Box1"}));
+        let b = run(&mut s, "component.create", json!({"name": "B", "parent": parent, "activate": false}));
+        let (b, b_occ) = (b["component"].as_u64().unwrap(), b["occurrence"].as_u64().unwrap());
+        run(&mut s, "component.activate", json!({"component": 0}));
+        let second = run(&mut s, "occurrence.copy", json!({"occurrence": parent_occ, "translate": [100, 0, 0]}));
+        let second = second["occurrence"].as_u64().or_else(|| second["occurrences"][0].as_u64()).unwrap();
+        match copier {
+            "pattern" => {
+                let st = s.model.state();
+                let name = s.doc.body_frames(&st).into_iter().find(|(_, _, path, _)| *path == [second, a_occ]).unwrap().0;
+                run(&mut s, "solid.pattern.rectangular", json!({"bodies": [name], "count1": 2, "spacing1": 30, "dir1": [0, 1, 0]}));
+            }
+            "mirror" => {
+                run(&mut s, "solid.mirror", json!({"bodies": ["Bar"], "placements": [[second, a_occ]], "plane": "YZ"}));
+            }
+            _ => {}
+        }
+        let shape = |m: &std::collections::BTreeMap<String, (u64, i64, [i64; 6])>| {
+            let mut v: Vec<(i64, [i64; 6])> = m.values().map(|(_, v, b)| (*v, *b)).collect();
+            v.sort();
+            v
+        };
+        let before = world_bodies(&s);
+        let bars: Vec<(i64, [i64; 6])> = [0, 100_000].map(|x| (1_000_000, [x, 0, 0, x + 20_000, 10_000, 5_000])).into();
+        assert!(bars.iter().all(|bar| shape(&before).contains(bar)), "{copier}: both Bars, 1000 mm³ each: {before:?}");
+        assert_eq!(before.len(), if copier == "none" { 2 } else { 3 }, "{copier}: {before:?}");
+        let r = s.execute("component.move_features", &json!({"features": ["Box1"], "component": b}));
+        assert!(r.is_ok(), "{copier}: {r:?}");
+        let after = world_bodies(&s);
+        assert_eq!(shape(&after), shape(&before), "{copier}: every body kept its volume and place in the world: {after:?}");
+        assert_eq!(after.get("Bar").map(|(c, _, _)| *c), Some(b), "{copier}: Bar belongs to B: {after:?}");
+        assert!(s.doc.features.iter().all(|f| s.model.result(f.id).is_some_and(|r| r.error.is_none())), "{copier}");
+        let picked: Vec<Vec<u64>> = s
+            .doc
+            .features
+            .iter()
+            .filter_map(|f| match &f.kind {
+                FeatureKind::Pattern { placements, .. } | FeatureKind::Mirror { placements, .. } => Some(placements.clone()),
+                _ => None,
+            })
+            .flatten()
+            .collect();
+        let expected: Vec<Vec<u64>> = if copier == "none" { vec![] } else { vec![vec![second, b_occ]] };
+        assert_eq!(picked, expected, "{copier}: picked through the second Parent's B");
+        let mut reopened = Session { doc: solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap().into(), ..Session::default() };
+        reopened.refresh();
+        assert_eq!(world_bodies(&reopened), after, "{copier}: reopened");
+    }
+}
+
 /// Moved without its body, or with the body moved from under it, a feature would break: the move
 /// is refused and nothing changes.
 #[test]
