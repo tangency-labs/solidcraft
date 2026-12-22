@@ -273,23 +273,48 @@ impl FilletSession<'_> {
             if !self.objects.target.face_list().contains(&face) {
                 continue;
             }
-            // the merge gives the target an exact copy of each fillet surface
+            // The merge can swap the parameters to orient a copied face.
             let Some(surface) = crate::topology::face::p2::surface(self.objects.target, face)?
             else {
                 continue;
             };
             let mut fillet = None;
+            let mut transposed = None;
             for (index, entry) in noted.iter().enumerate() {
-                // (a chamfer noted at its creases, #16651, by its net and definition: only
-                // those, a round by its definition is matched as before)
-                if entry.surface.approx_eq(k, surface)?
-                    || (entry.by_definition && same_procedural_blend(k, &entry.surface, surface)?)
-                {
-                    fillet = Some(index);
+                if entry.surface.approx_eq(k, surface)? {
+                    fillet = Some((index, false));
+                    break;
+                }
+                if !entry.by_definition {
+                    continue;
+                }
+                let (SurfaceKind::ProceduralBlend(before), SurfaceKind::ProceduralBlend(after)) =
+                    (entry.surface.kind(), surface.kind())
+                else {
+                    continue;
+                };
+                // On a bend the target can run along V where the solver ran along U.
+                // Compare both the net and definition in the solver's axes. Only
+                // transpose a scratch copy, at most once per target face.
+                let swapped = before.definition_map().2 != after.definition_map().2;
+                let candidate = if swapped {
+                    match &transposed {
+                        Some(copy) => copy,
+                        None => {
+                            let mut copy = surface.clone();
+                            copy.swap_uv(k)?;
+                            transposed.insert(copy)
+                        }
+                    }
+                } else {
+                    surface
+                };
+                if same_procedural_blend(k, &entry.surface, candidate)? {
+                    fillet = Some((index, swapped));
                     break;
                 }
             }
-            let Some(index) = fillet else {
+            let Some((index, swapped)) = fillet else {
                 continue;
             };
             if let Some(slot) = found.get_mut(index) {
@@ -298,7 +323,12 @@ impl FilletSession<'_> {
             let Some(entry) = noted.get(index) else {
                 continue;
             };
-            let (u_knots, v_knots) = &entry.knots;
+            // Split and trim in the target face's actual parameter directions.
+            let (u_knots, v_knots) = if swapped {
+                (&entry.knots.1, &entry.knots.0)
+            } else {
+                (&entry.knots.0, &entry.knots.1)
+            };
             let mut pieces = with_target_env_of(&mut self.objects, k, |k, b, env, _| {
                 let key_of = env.key_of;
                 let curve_ref = |e: EdgeId, kind: i64| ObjectRef {
@@ -394,8 +424,7 @@ impl FilletSession<'_> {
             if entry.by_definition && !found {
                 return Err(defect(
                     "a blend noted at its creases is not found again after the merge, so \
-                     the split would leave its crease inside one face: the merge gives the \
-                     target an exact copy of each fillet surface",
+                     the split would leave its crease inside one face",
                     SM_ERR,
                 ));
             }

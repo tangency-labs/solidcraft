@@ -4374,6 +4374,103 @@ fn variable_radius_stations_keep_an_internal_join_in_both_directions() {
     }
 }
 
+/// A 90 mm line, R10 quarter circle and 50 mm line. The guide and an
+/// equivalent distance on the far line must give the same cut from either end.
+#[test]
+fn measured_smooth_chain_preserves_order_and_radius_on_each_member() {
+    use solidcore::topology::face::p2 as face;
+    use solidcore_ops::blend::{
+        fillet_stations, fillet_variable_smooth, FilletStation, SmoothOrder,
+    };
+
+    all_fixes();
+    for (g, start, near, bend, far, guide, radii) in [
+        (
+            SmoothOrder::G3,
+            [0., 0., 30.],
+            40.,
+            90. + 5. * PI / 3.,
+            90. + 5. * PI + 25.,
+            [100., 35., 30.],
+            [2., 3., 2.2, 1.5, 2.],
+        ),
+        (
+            SmoothOrder::G4,
+            [100., 60., 30.],
+            25.,
+            50. + 10. * PI / 3.,
+            50. + 5. * PI + 50.,
+            [40., 0., 30.],
+            [2., 1.5, 2.2, 3., 2.],
+        ),
+    ] {
+        let b = make_box([0.; 3], [100., 60., 30.]).unwrap();
+        let corner = edge_at(&b, [100., 0., 15.]);
+        blend(&b, Blend::Round, &[corner], &[10.], &[], Corners::Filled).unwrap();
+        let first = edge_at(&b, [45., 0., 30.]);
+        let chain = tangent_chain(&b, None, &[first], &[], HALF_DEGREE).unwrap();
+        assert_eq!(chain.members.len(), 3);
+        let stations = [
+            FilletStation::Distance(near),
+            FilletStation::Point(guide),
+            FilletStation::Distance(far),
+            FilletStation::Distance(bend),
+            FilletStation::Point([95., 10. - 5. * 3f64.sqrt(), 30.]),
+        ];
+        let (length, positions) = fillet_stations(
+            &b,
+            &b.own_order(),
+            &chain.members,
+            start,
+            &stations,
+            false,
+            1e-6,
+        )
+        .unwrap();
+        assert!((length - 140. - 5. * PI).abs() < 1e-7);
+        assert!((positions[1].unwrap() - positions[2].unwrap()).abs() < 1e-8);
+        assert!((positions[3].unwrap() - positions[4].unwrap()).abs() < 1e-8);
+        let knots = [
+            0.,
+            0.,
+            positions[0].unwrap(),
+            positions[3].unwrap(),
+            positions[1].unwrap(),
+            1.,
+            1.,
+        ];
+        fillet_variable_smooth(&b, &chain.members, start, 1, &knots, &radii, g).unwrap();
+        let check = b.check(CheckLevel::All).unwrap();
+        assert!(check.is_valid(), "{g:?} {}", check.text);
+        // Each member splits once. The original R10 corner is G1.
+        {
+            let brep = b.kernel();
+            let orders: Vec<_> = brep
+                .face_list()
+                .iter()
+                .filter_map(|&f| {
+                    let s = face::surface(&brep, f).unwrap().unwrap();
+                    s.procedural_blend()
+                        .map(|section| section.order())
+                        .filter(|&order| order > 1)
+                })
+                .collect();
+            assert_eq!(orders, [g as u32; 6]);
+        }
+        // On these perpendicular supports the setback equals the specified radius.
+        for p in [
+            [40., 3., 30.],
+            [40., 0., 27.],
+            [93.9, 10. - 3.9 * 3f64.sqrt(), 30.],
+            [95., 10. - 5. * 3f64.sqrt(), 27.8],
+            [98.5, 35., 30.],
+            [100., 35., 28.5],
+        ] {
+            vertex_at(&b, p);
+        }
+    }
+}
+
 /// On a rational circular rim, a tenth of the length is not necessarily a
 /// tenth of the curve parameter. Only the measured row needs conversion.
 #[test]
