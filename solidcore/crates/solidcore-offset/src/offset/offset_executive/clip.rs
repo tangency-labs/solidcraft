@@ -306,3 +306,178 @@ pub(super) fn clip(
         boolean_difference(k, private, cutter)
     })?))
 }
+
+/// Orthonormal frame `(u, v, n)` with `n` the unit outward normal of `plane`.
+pub(super) fn plane_frame(plane: Plane) -> Result<(Vec3, Vec3, Vec3)> {
+    let n = plane.normal.unitize()?;
+    let reference = if n.x.abs() <= n.y.abs() && n.x.abs() <= n.z.abs() {
+        Vec3::X
+    } else if n.y.abs() <= n.z.abs() {
+        Vec3::Y
+    } else {
+        Vec3::Z
+    };
+    let u = n.cross(reference).unitize()?;
+    let v = n.cross(u).unitize()?;
+    Ok((u, v, n))
+}
+
+/// Bounds of face `f`'s control hull in `(u, v, n)` coordinates relative to `origin`.
+fn face_bounds_in_frame(
+    k: &Kernel,
+    source: &Brep,
+    f: FaceId,
+    origin: Point3,
+    u: Vec3,
+    v: Vec3,
+    n: Vec3,
+) -> Result<Option<(Vec3, Vec3)>> {
+    let mut lo = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+    let mut hi = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    if !face_hull(k, source, f, &mut |q| {
+        let (a, b) = projection(q, origin, u);
+        let (c, d) = projection(q, origin, v);
+        let (e, f) = projection(q, origin, n);
+        if ![a, b, c, d, e, f].iter().all(|x| x.is_finite()) {
+            return false;
+        }
+        lo.x = lo.x.min(a);
+        lo.y = lo.y.min(c);
+        lo.z = lo.z.min(e);
+        hi.x = hi.x.max(b);
+        hi.y = hi.y.max(d);
+        hi.z = hi.z.max(f);
+        true
+    })? {
+        return Ok(None);
+    }
+    let ok = [lo.x, lo.y, lo.z, hi.x, hi.y, hi.z]
+        .iter()
+        .all(|x| x.is_finite());
+    Ok(ok.then_some((lo, hi)))
+}
+
+/// Cut away a certified consumed protrusion `consumed` standing above `shoulder` while
+/// allowing `biting` (cavity cylinders extending across `shoulder` into `consumed`) to be
+/// trimmed cleanly down to `shoulder`. When no other face rises above `shoulder`, uses the
+/// full-width [`cutter_beyond`]; otherwise builds a strictly disjoint local box cutter on
+/// `shoulder` that clears every other above-shoulder face.
+pub(super) fn clip_protrusion(
+    k: &mut Kernel,
+    source: &Brep,
+    consumed: &BTreeSet<FaceId>,
+    biting: &BTreeSet<FaceId>,
+    shoulder: Plane,
+) -> Result<Option<Brep>> {
+    let tolerance = source.tolerance();
+    let (u, v, n) = plane_frame(shoulder)?;
+
+    // Bounding box of `consumed` in the shoulder frame.
+    let mut g_lo = Vec3::new(f64::INFINITY, f64::INFINITY, f64::INFINITY);
+    let mut g_hi = Vec3::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::NEG_INFINITY);
+    for &f in consumed {
+        k.check_cancelled(OP)?;
+        let Some((lo, hi)) = face_bounds_in_frame(k, source, f, shoulder.origin, u, v, n)? else {
+            return Ok(None);
+        };
+        g_lo.x = g_lo.x.min(lo.x);
+        g_lo.y = g_lo.y.min(lo.y);
+        g_lo.z = g_lo.z.min(lo.z);
+        g_hi.x = g_hi.x.max(hi.x);
+        g_hi.y = g_hi.y.max(hi.y);
+        g_hi.z = g_hi.z.max(hi.z);
+    }
+    if ![g_lo.x, g_lo.y, g_lo.z, g_hi.x, g_hi.y, g_hi.z]
+        .iter()
+        .all(|x| x.is_finite())
+        || g_lo.z < -tolerance
+        || g_hi.z <= tolerance
+    {
+        return Ok(None);
+    }
+
+    // Check every other face: faces not in `consumed` or `biting` that rise above `shoulder`
+    // must be horizontally disjoint from `consumed` so a local cutter cannot touch them.
+    let mut other_above = false;
+    let mut max_margin = (g_hi.x - g_lo.x)
+        .max(g_hi.y - g_lo.y)
+        .max(g_hi.z)
+        .max(tolerance);
+    for f in bp1::faces(source, None)? {
+        k.check_cancelled(OP)?;
+        if consumed.contains(&f) || biting.contains(&f) {
+            continue;
+        }
+        let Some((lo, hi)) = face_bounds_in_frame(k, source, f, shoulder.origin, u, v, n)? else {
+            return Ok(None);
+        };
+        if hi.z <= tolerance {
+            continue;
+        }
+        other_above = true;
+        // Horizontal separation in Chebyshev distance between `[g_lo, g_hi]` and `[lo, hi]`.
+        let sep_u = (lo.x - g_hi.x).max(g_lo.x - hi.x);
+        let sep_v = (lo.y - g_hi.y).max(g_lo.y - hi.y);
+        let gap = sep_u.max(sep_v);
+        if !gap.is_finite() || gap <= 4.0 * tolerance {
+            return Ok(None);
+        }
+        max_margin = max_margin.min(0.4 * gap);
+    }
+
+    // Verify no biting cylinder touches any face rising above `shoulder` outside `consumed`.
+    for &b_face in biting {
+        k.check_cancelled(OP)?;
+        for e in face4::edges(source, b_face, None, false, None)? {
+            for adj in edge::faces(source, e, None)? {
+                if adj == b_face || consumed.contains(&adj) || biting.contains(&adj) {
+                    continue;
+                }
+                let Some((_, hi)) = face_bounds_in_frame(k, source, adj, shoulder.origin, u, v, n)?
+                else {
+                    return Ok(None);
+                };
+                if hi.z > tolerance {
+                    return Ok(None);
+                }
+            }
+        }
+    }
+
+    let cutter = if other_above {
+        if !max_margin.is_finite() || max_margin <= tolerance {
+            return Ok(None);
+        }
+        let length = (g_hi.x - g_lo.x) + 2.0 * max_margin;
+        let width = (g_hi.y - g_lo.y) + 2.0 * max_margin;
+        let height = g_hi.z + max_margin;
+        if ![length, width, height]
+            .iter()
+            .all(|x| x.is_finite() && *x > 0.0)
+        {
+            return Ok(None);
+        }
+        let mut c = create_box(
+            k,
+            Point3::new(g_lo.x - max_margin, g_lo.y - max_margin, 0.0),
+            length,
+            width,
+            height,
+        )?;
+        let placement = Axis2Placement::from_stored(shoulder.origin, u, v);
+        bp5::transform(k, &mut c, &placement, None, false)?;
+        c
+    } else {
+        let Some(c) = cutter_beyond(k, source, shoulder)? else {
+            return Ok(None);
+        };
+        c
+    };
+
+    let private = source.clone_standing_for_self()?;
+    match super::cancel::privately(k, |k| boolean_difference(k, private, cutter)) {
+        Ok(cut) => Ok(Some(cut)),
+        Err(e) if e.is_unported_or_cancelled() => Err(e),
+        Err(_) => Ok(None),
+    }
+}

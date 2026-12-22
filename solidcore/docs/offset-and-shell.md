@@ -384,6 +384,20 @@ branches that are not columns along one direction, multiple attachments, cavity-
 branches, and infeasibility without an opposite plane pair still require the general arrangement and cavity rule. This event does not complete
 S3–S5 or change the existing refusal for exactly meeting planes.
 
+A second pre-offset simplification (`offset_executive/consumed.rs`) removes a protrusion standing
+on a planar shoulder before the inner offset is built (keeping the outer solid intact) either when
+opposing planar walls consume its entire cavity or when a parallel-axis cavity cylinder bites into
+the protrusion's side and its expanded inset consumes the protrusion's entire inset column. In the
+bitten-protrusion case, the certificate proves: every biting face bordering the protrusion is a
+cavity cylinder whose axis is parallel to the shoulder normal and whose trimmed boundary vertices
+reach strictly below the shoulder plane; every other wall of the protrusion is planar and vertical
+(or a cap parallel to the shoulder); positive-weight surface control hulls keep all faces of the
+protrusion inside the convex prism of its vertical walls; and every vertex of the exact 2D inset
+polygon $Q_t$ of those walls lies strictly inside the expanded hole disk of radius $R + t$ (hence,
+by convexity of the disk, all of $Q_t$ is contained inside the hole's inset down to the cavity
+floor). The inner-offset source is then simplified with a shoulder cut (using a strictly disjoint
+local cutter box when other features also rise above the same shoulder).
+
 The executive also takes out a face whose offset is empty because its neighbours' offsets
 overtake it (a face eliminated by the offset, one of the changes of topology a shell meets
 [6]), for two shapes so far.
@@ -428,6 +442,15 @@ one or more eliminated strips, its end run can still have length. Its endpoints 
 the inset of a common surviving rail face, with the provisional trims and intermediate vertices on
 or outside that plane. The merge clips the run to the intersection line of the surviving faces,
 leaving their new edge (`a_shell_drops_chamfer_strips_where_their_ends_meet_another_bevel`).
+
+The same prismatic elimination in `eliminated_strip::rails` also drops a planar strip bounded by
+one planar rail and one parallel-axis cylindrical rail (cavity or boss), with both rails straight
+and parallel to the cylinder axis within body tolerance. In the 2D cross-section perpendicular to
+the axis, the strip is eliminated when its inset corner with the planar neighbour leaves the
+cylinder's inset material side, the inset plane and inset cylinder intersect transversely on the
+strip's material side, and the strip normal lies strictly inside their convex normal wedge. The
+strip is left out and its planar and cylindrical neighbours are mated directly across it
+(`issue_34938_hole_biting_into_pad_side_builds_closed_shell`).
 
 The third shape is a band a local operation closes, a face between two faces whose three
 surfaces are planes, cylinders and cones about one axis (a ring between a countersink's cone and

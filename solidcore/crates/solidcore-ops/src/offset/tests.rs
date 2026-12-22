@@ -19608,6 +19608,187 @@ fn local_events_names_a_frustum_top_that_closes_to_a_point() {
     assert!(found.unclassified.is_empty(), "{found:?}");
 }
 
+/// tangency-labs/solidcraft#34938: a 20×20×10 block with a 3×3×2 pad at [8.5, 11.5]² × [10, 12]
+/// and a Ø2.5 hole (r = 1.25, z ∈ [5, 12]) at (10, y) biting into the pad's side y = 8.5 must
+/// build a valid closed inward shell at every hole position and wall thickness, matching the
+/// exact analytic volume both where only the pad's front strips vanish and where the expanded
+/// hole consumes the entire pad cavity.
+#[test]
+#[allow(
+    clippy::disallowed_methods,
+    reason = "analytic closed-form volume derivation in test"
+)]
+fn issue_34938_hole_biting_into_pad_side_builds_closed_shell() {
+    use std::f64::consts::PI;
+
+    all_fixes();
+
+    let build_part = |hole_y: f64| {
+        let block = make_box([0.0, 0.0, 0.0], [20.0, 20.0, 10.0]).unwrap();
+        let pad = make_box([8.5, 8.5, 10.0], [3.0, 3.0, 2.0]).unwrap();
+        let with_pad = crate::boolean::boolean(block, pad, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let hole = make_cylinder([10.0, hole_y, 5.0], 1.25, 7.0).unwrap();
+        crate::boolean::boolean(with_pad, hole, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+
+    // Analytic closed-form shell volume for r = 1.25, pad [8.5, 11.5]^2 x [10, 12], block [0, 20]^2 x [0, 10].
+    let expected_volume = |hole_y: f64, t: f64| -> f64 {
+        let r = 1.25_f64;
+        let pad_bite_area = if hole_y + r <= 8.5 {
+            0.0
+        } else {
+            let h = 8.5 - hole_y;
+            r * r * (h / r).acos() - h * (r * r - h * h).sqrt()
+        };
+        let outer = 4018.0 - 5.0 * PI * r * r - 2.0 * pad_bite_area;
+
+        let r_in = r + t;
+        let block_cavity = (20.0 - 2.0 * t).powi(2) * (10.0 - 2.0 * t) - 5.0 * PI * r_in * r_in;
+
+        let half_w = 1.5 - t;
+        let y_lo = 8.5 + t;
+        let y_hi = 11.5 - t;
+        let pad_cavity_area = if hole_y + r_in <= y_lo {
+            (2.0 * half_w) * (2.0 * half_w)
+        } else {
+            let y_at_side = hole_y + (r_in * r_in - half_w * half_w).sqrt();
+            if y_at_side >= y_hi {
+                0.0
+            } else {
+                assert!(
+                    y_at_side >= y_lo && hole_y + r_in <= y_hi,
+                    "test case ({hole_y}, {t}) outside single-arc pad cavity regime"
+                );
+                2.0 * half_w * (y_hi - hole_y)
+                    - (half_w * (r_in * r_in - half_w * half_w).sqrt()
+                        + r_in * r_in * (half_w / r_in).asin())
+            }
+        };
+        outer - (block_cavity + 2.0 * pad_cavity_area)
+    };
+
+    // Sanity-check our formula against the issue's hand-computed values.
+    assert!((expected_volume(6.0, 1.2) - 1_732.847_356_909_693_4).abs() < 1e-12);
+    assert!((expected_volume(8.0, 1.2) - 1_731.090_252_456_159_3).abs() < 1e-12);
+
+    let cases = [
+        // Table rows from #34938 at t = 1.2: clear (6, 6.5, 7), biting with surviving pad cavity (7.5),
+        // and biting with pad cavity fully consumed (8.0).
+        (6.0, 1.2),
+        (6.5, 1.2),
+        (7.0, 1.2),
+        (7.5, 1.2),
+        (8.0, 1.2),
+        // Past the strip-collapse threshold with surviving pad cavity (y = 8.0 closes at 0.218990;
+        // y = 7.5 closes at 0.577396).
+        (8.0, 0.25),
+        (8.0, 0.5),
+        (8.0, 0.8),
+        (8.0, 1.0),
+        (7.5, 0.6),
+        (7.5, 0.8),
+    ];
+
+    for (hole_y, t) in cases {
+        let body = build_part(hole_y);
+        let o = order(&body);
+        shell(&body, &o, &[], -t)
+            .unwrap_or_else(|e| panic!("hole_y={hole_y} t={t} refused: {e:?}"));
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        assert!(
+            report.is_valid(),
+            "hole_y={hole_y} t={t}: invalid body: {}",
+            report.text
+        );
+        assert_eq!(body.solid_count().unwrap(), 1, "hole_y={hole_y} t={t}");
+        let v = volume(&body);
+        let want = expected_volume(hole_y, t);
+        assert!(
+            rel(v, want) < 1e-9,
+            "hole_y={hole_y} t={t}: volume {v} vs expected {want} (rel={})",
+            rel(v, want)
+        );
+    }
+
+    // Two pads on the same top face (like acid-3 stage 6): Pad 1 at x ∈ [4.5, 7.5] is bitten
+    // 0.75 mm (hole at (6, 8) -> pad cavity fully consumed), while Pad 2 at x ∈ [12.5, 15.5] is
+    // bitten 0.25 mm (hole at (14, 7.5) -> pad cavity survives with front strips eliminated).
+    // Verifies the local shoulder cutter removes only the consumed pad without disturbing the
+    // surviving pad on the same top face.
+    {
+        let block = make_box([0.0, 0.0, 0.0], [20.0, 20.0, 10.0]).unwrap();
+        let pad1 = make_box([4.5, 8.5, 10.0], [3.0, 3.0, 2.0]).unwrap();
+        let pad2 = make_box([12.5, 8.5, 10.0], [3.0, 3.0, 2.0]).unwrap();
+        let b = crate::boolean::boolean(block, pad1, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let b = crate::boolean::boolean(b, pad2, crate::BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let h1 = make_cylinder([6.0, 8.0, 5.0], 1.25, 7.0).unwrap();
+        let h2 = make_cylinder([14.0, 7.5, 5.0], 1.25, 7.0).unwrap();
+        let b = crate::boolean::boolean(b, h1, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let b = crate::boolean::boolean(b, h2, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        let o = order(&b);
+        let t = 1.2_f64;
+        shell(&b, &o, &[], -t).unwrap_or_else(|e| panic!("two-pad shell refused: {e:?}"));
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "two-pad invalid body: {}", report.text);
+        assert_eq!(b.solid_count().unwrap(), 1);
+
+        let r = 1.25_f64;
+        let bite = |hy: f64| {
+            let h = 8.5 - hy;
+            r * r * (h / r).acos() - h * (r * r - h * h).sqrt()
+        };
+        let outer = 4000.0 + 36.0 - 2.0 * (5.0 * PI * r * r) - 2.0 * (bite(8.0) + bite(7.5));
+        let r_in = r + t;
+        let half_w = 1.5 - t;
+        let y_hi = 11.5 - t;
+        let pad2_cavity_area = 2.0 * half_w * (y_hi - 7.5)
+            - (half_w * (r_in * r_in - half_w * half_w).sqrt()
+                + r_in * r_in * (half_w / r_in).asin());
+        let cavity = (20.0 - 2.0 * t).powi(2) * (10.0 - 2.0 * t) - 2.0 * (5.0 * PI * r_in * r_in)
+            + 2.0 * pad2_cavity_area;
+        let want = outer - cavity;
+        let v = volume(&b);
+        assert!(
+            rel(v, want) < 1e-9,
+            "two-pad volume {v} vs expected {want} (rel={})",
+            rel(v, want)
+        );
+    }
+
+    // Open shell (bottom face z = 0 open) at hole_y = 8.0, t = 1.2.
+    {
+        let body = build_part(8.0);
+        let o = order(&body);
+        let bottom = face(&body, &o, |bx| bx.max().z < 1e-6);
+        let t = 1.2_f64;
+        shell(&body, &o, &[bottom], -t)
+            .unwrap_or_else(|e| panic!("open shell y=8.0 refused: {e:?}"));
+        let report = body.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "open shell invalid: {}", report.text);
+        assert_eq!(body.solid_count().unwrap(), 1);
+        // Removing bottom wall z ∈ [0, 1.2] inside [1.2, 18.8]² subtracts 17.6² × 1.2 from closed volume.
+        let want = expected_volume(8.0, t) - (20.0 - 2.0 * t).powi(2) * t;
+        let v = volume(&body);
+        assert!(
+            rel(v, want) < 1e-9,
+            "open shell volume {v} vs expected {want} (rel={})",
+            rel(v, want)
+        );
+    }
+}
+
 /// The capsule of [`capsule`] with its rim in three pieces: the side's seam turned `seam` degrees
 /// about z, and the ball turned so that its poles lie on the rim at y = -5 and y = 5 with its seam
 /// below, inside the side. Each pole and the side's seam split the rim, so for a seam near 90
