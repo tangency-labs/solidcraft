@@ -103,9 +103,34 @@ fn cross_once_at_most(a: &Hull, b: &Hull) -> bool {
     turn != 0.0
 }
 
+/// Whether `a` and `b` share an end (to within `tol`) and leave it along one line (to within
+/// `angle`), as the pieces of a smooth outline do: they touch there, which
+/// [`curve_crossings`] does not settle.
+#[must_use]
+pub fn joined_smoothly(a: &Seg2, b: &Seg2, tol: f64, angle: f64) -> bool {
+    let ends = |s: &Seg2| [(s.start(), s.start_tangent()), (s.end(), s.end_tangent())];
+    let along = |d: Vec2, e: Vec2| d.cross(e).abs() <= angle * d.len() * e.len();
+    ends(a).into_iter().any(|(p, d)| {
+        ends(b)
+            .into_iter()
+            .any(|(q, e)| p.dist(q) <= tol && along(d, e))
+    })
+}
+
+/// What [`meeting`] finds of two segments.
+enum Meeting {
+    /// The point both pass through.
+    At(Vec2),
+    /// Not within both, or not found: smaller pieces tell.
+    Open,
+    /// They meet at so flat an angle that rounding moves the point further than asked for, and
+    /// smaller pieces meet at the same angle.
+    Vague,
+}
+
 /// The point both segments pass through, by Newton's method from their middles: within both,
-/// and met to within `round`.
-fn meeting(a: &Seg2, b: &Seg2, round: f64) -> Option<Vec2> {
+/// met to within `round`, and known along them to within `tol`.
+fn meeting(a: &Seg2, b: &Seg2, round: f64, tol: f64) -> Meeting {
     let (mut t, mut s) = (0.5, 0.5);
     for _ in 0..30 {
         let (p, q) = (a.point_at(t), b.point_at(s));
@@ -114,7 +139,7 @@ fn meeting(a: &Seg2, b: &Seg2, round: f64) -> Option<Vec2> {
         let turn = da.cross(db);
         let (dt, ds) = (-gap.cross(db) / turn, -gap.cross(da) / turn);
         if !(dt.is_finite() && ds.is_finite()) {
-            return None;
+            return Meeting::Open;
         }
         if gap.len() <= round {
             // How far rounding moves the crossing along each curve, by the angle they meet at.
@@ -122,22 +147,28 @@ fn meeting(a: &Seg2, b: &Seg2, round: f64) -> Option<Vec2> {
                 let slack = (round * other.len() / turn.abs()).max(1e-9);
                 (-slack..=1.0 + slack).contains(&x)
             };
-            return (within(t, db) && within(s, da)).then_some(p);
+            return if !(within(t, db) && within(s, da)) {
+                Meeting::Open
+            } else if round * da.len() * db.len() <= tol * turn.abs() {
+                Meeting::At(p)
+            } else {
+                Meeting::Vague
+            };
         }
         t += dt;
         s += ds;
         // Far outside both: the pieces are cut smaller instead.
         if !(t.abs() < 8.0 && s.abs() < 8.0) {
-            return None;
+            return Meeting::Open;
         }
     }
-    None
+    Meeting::Open
 }
 
 /// Every point where `a` and `b` cross or one ends on the other. `None` where that is not
-/// settled: they touch, run along each other, or one of them is an arc.
+/// settled to within `tol`: they touch, run along each other, or one of them is an arc.
 #[must_use]
-pub fn curve_crossings(a: &Seg2, b: &Seg2) -> Option<Vec<Vec2>> {
+pub fn curve_crossings(a: &Seg2, b: &Seg2, tol: f64) -> Option<Vec<Vec2>> {
     let (whole_a, whole_b) = (Hull::of(a)?, Hull::of(b)?);
     let round = 64.0 * f64::EPSILON * whole_a.size().max(whole_b.size());
     let mut found: Vec<Vec2> = Vec::new();
@@ -153,11 +184,14 @@ pub fn curve_crossings(a: &Seg2, b: &Seg2) -> Option<Vec<Vec2>> {
             continue;
         }
         let met = if cross_once_at_most(&hx, &hy) {
-            meeting(&x, &y, round)
+            meeting(&x, &y, round, tol)
         } else {
-            None
+            Meeting::Open
         };
-        if let Some(p) = met {
+        if matches!(met, Meeting::Vague) {
+            return None;
+        }
+        if let Meeting::At(p) = met {
             // A crossing where the pieces were cut belongs to the pieces on both sides.
             if found.iter().all(|q| q.dist(p) > 1e-9) {
                 found.push(p);
@@ -205,7 +239,7 @@ mod tests {
                 2.0,
                 [c, 0.03 + c - 1.01 * k, 0.01 + c + (4.0 - 2.02) * k],
             );
-            let mut at: Vec<f64> = curve_crossings(&base, &other)
+            let mut at: Vec<f64> = curve_crossings(&base, &other, 1e-6)
                 .unwrap()
                 .iter()
                 .map(|p| p.x)
@@ -225,7 +259,7 @@ mod tests {
     fn curve_crossings_of_curves_that_keep_apart_are_none() {
         let low = parabola(0.0, 2.0, [0.0, 0.05, 0.0]);
         let high = parabola(0.0, 2.0, [0.001, 0.051, 0.001]);
-        assert_eq!(curve_crossings(&low, &high), Some(Vec::new()));
+        assert_eq!(curve_crossings(&low, &high, 1e-6), Some(Vec::new()));
     }
 
     /// A line meets each kind of segment where its height says; a touch, a shared stretch and an
@@ -238,23 +272,69 @@ mod tests {
             a: Vec2::new(-1.0, y),
             b: Vec2::new(3.0, y),
         };
-        let mut at = curve_crossings(&conic, &level(0.375)).unwrap();
+        let mut at = curve_crossings(&conic, &level(0.375), 1e-6).unwrap();
         at.sort_by(|p, q| p.x.total_cmp(&q.x));
         assert_eq!(at.len(), 2);
         assert!(at[0].dist(Vec2::new(0.5, 0.375)) < 1e-12);
         assert!(at[1].dist(Vec2::new(1.5, 0.375)) < 1e-12);
-        assert_eq!(curve_crossings(&conic, &level(0.6)), Some(Vec::new()));
+        assert_eq!(curve_crossings(&conic, &level(0.6), 1e-6), Some(Vec::new()));
         // Its top is at 0.5.
-        assert_eq!(curve_crossings(&conic, &level(0.5)), None);
-        assert_eq!(curve_crossings(&conic, &conic), None);
+        assert_eq!(curve_crossings(&conic, &level(0.5), 1e-6), None);
+        assert_eq!(curve_crossings(&conic, &conic, 1e-6), None);
         let arc = Seg2::Arc {
             center: Vec2::ZERO,
             radius: 1.0,
             start: 0.0,
             sweep: 1.0,
         };
-        assert_eq!(curve_crossings(&conic, &arc), None);
+        assert_eq!(curve_crossings(&conic, &arc, 1e-6), None);
         let hostile = parabola(0.0, f64::NAN, [0.0, 1.0, 0.0]);
-        assert_eq!(curve_crossings(&conic, &hostile), None);
+        assert_eq!(curve_crossings(&conic, &hostile, 1e-6), None);
+    }
+
+    /// Two lines through (0, 0) whose directions differ by the angle 1e-9 at coordinates of 1e6:
+    /// rounding (64 eps * 1e6 = 1.4e-8) moves where they cross by up to 1.4e-8 / 1e-9 = 14 along
+    /// them. That is no point to within 1e-3; to within 100 it is. The conic's straight control
+    /// polygon makes it one of the two lines.
+    #[test]
+    fn curve_crossings_known_less_well_than_asked_for_are_not_settled() {
+        let flat = parabola(-1e6, 1e6, [0.0, 0.0, 0.0]);
+        let line = Seg2::Line {
+            a: Vec2::new(-1e6, -1e-3),
+            b: Vec2::new(1e6, 1e-3),
+        };
+        assert_eq!(curve_crossings(&flat, &line, 1e-3), None);
+        let at = curve_crossings(&flat, &line, 100.0).unwrap();
+        assert_eq!(at.len(), 1);
+        assert!(at[0].x.abs() < 100.0, "{at:?}");
+    }
+
+    /// A line and an arc that starts where it ends, along it, are joined smoothly; turned by
+    /// 0.1 they are not, nor 1 apart.
+    #[test]
+    fn segments_joined_smoothly_share_an_end_and_its_direction() {
+        let line = |a: [f64; 2], b: [f64; 2]| Seg2::Line {
+            a: Vec2::new(a[0], a[1]),
+            b: Vec2::new(b[0], b[1]),
+        };
+        let first = line([0.0, 0.0], [1.0, 0.0]);
+        assert!(joined_smoothly(
+            &first,
+            &parabola(1.0, 3.0, [0.0, 0.0, 1.0]),
+            1e-6,
+            1e-6
+        ));
+        assert!(!joined_smoothly(
+            &first,
+            &line([1.0, 0.0], [2.0, 0.1]),
+            1e-6,
+            1e-6
+        ));
+        assert!(!joined_smoothly(
+            &first,
+            &line([2.0, 0.0], [3.0, 0.0]),
+            1e-6,
+            1e-6
+        ));
     }
 }

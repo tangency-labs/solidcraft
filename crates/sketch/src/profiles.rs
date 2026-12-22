@@ -7,7 +7,7 @@
 //! the innermost loop containing it, so a circle inside a rectangle gives two profiles: the
 //! rectangle with a hole, and the disc.
 
-use cad_geom::curve_crossings::{control_box, curve_crossings};
+use cad_geom::curve_crossings::{control_box, curve_crossings, joined_smoothly};
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use std::collections::HashSet;
@@ -2133,6 +2133,8 @@ const EXACT_PAIRS: usize = 100_000;
 
 /// A free-form segment (curve, segment), or a line (curve, 0).
 type SegKey = (usize, usize);
+/// A segment of a search with its key, its box, and whether it is free-form.
+type BoxedSeg = (SegKey, Seg2, Aabb2, bool);
 
 /// Where the free-form segments of a search cross each other and its lines, on the curves
 /// themselves. Their chords stray from them by up to [`SAMPLE_TOL`]: outlines nearer than that to
@@ -2150,7 +2152,7 @@ struct ExactCrossings {
 impl ExactCrossings {
     /// The crossings between the free-form segments `exact` (by curve) and between them and `lines`.
     fn new(exact: &std::collections::HashMap<usize, Vec<Seg2>>, lines: &[(usize, Seg2)], tol: f64) -> ExactCrossings {
-        let mut segs: Vec<(SegKey, Seg2, Aabb2, bool)> = Vec::new();
+        let mut segs: Vec<BoxedSeg> = Vec::new();
         let free = exact.iter().flat_map(|(ci, ex)| ex.iter().enumerate().map(|(k, seg)| ((*ci, k), *seg, true)));
         for (key, seg, free_form) in free.chain(lines.iter().map(|(ci, seg)| ((*ci, 0), *seg, false))) {
             if let Some(b) = control_box(&seg) {
@@ -2159,16 +2161,25 @@ impl ExactCrossings {
         }
         // By the boxes' left sides: a box meets only those that start before it ends.
         segs.sort_by(|a, b| a.2.min.x.total_cmp(&b.2.min.x).then(a.0.cmp(&b.0)));
+        // Two lines cross where their chords do, so a line is compared with the free-form segments
+        // alone: a drawing of lines looks at no pair, however many they are.
+        let free_form: Vec<_> = segs.iter().filter(|s| s.3).collect();
         let mut at = std::collections::HashMap::new();
         for (i, (ka, a, ba, fa)) in segs.iter().enumerate() {
-            for (kb, b, bb, fb) in segs.iter().skip(i + 1).take_while(|s| s.2.min.x <= ba.max.x) {
-                if ka.0 == kb.0 || !(*fa || *fb) || !ba.meets(bb) {
+            let later: Box<dyn Iterator<Item = &BoxedSeg>> = if *fa {
+                Box::new(segs.iter().skip(i + 1))
+            } else {
+                let before = free_form.partition_point(|s| s.2.min.x.total_cmp(&ba.min.x).then(s.0.cmp(ka)).is_le());
+                Box::new(free_form.iter().skip(before).copied())
+            };
+            for (kb, b, bb, _) in later.take_while(|s| s.2.min.x <= ba.max.x) {
+                if ka.0 == kb.0 || !ba.meets(bb) {
                     continue;
                 }
                 if at.len() >= EXACT_PAIRS {
                     return ExactCrossings { known: std::collections::HashMap::new(), at: std::collections::HashMap::new() };
                 }
-                let found = if joined_smoothly(a, b, tol) { None } else { curve_crossings(a, b) };
+                let found = if joined_smoothly(a, b, tol, TANGENT_ANGLE_TOL) { None } else { curve_crossings(a, b, tol) };
                 at.insert((*ka.min(kb), *ka.max(kb)), found);
             }
         }
@@ -2188,14 +2199,6 @@ impl ExactCrossings {
     fn points(&self) -> impl Iterator<Item = Vec2> + '_ {
         self.at.values().flatten().flatten().copied()
     }
-}
-
-/// Whether `a` and `b` share an end and leave it along one line, as the pieces of a smooth outline
-/// do: they touch there, which no search for crossings settles.
-fn joined_smoothly(a: &Seg2, b: &Seg2, tol: f64) -> bool {
-    let ends = |s: &Seg2| [(s.start(), s.start_tangent()), (s.end(), s.end_tangent())];
-    let along = |d: Vec2, e: Vec2| d.cross(e).abs() <= TANGENT_ANGLE_TOL * d.len() * e.len();
-    ends(a).into_iter().any(|(p, d)| ends(b).into_iter().any(|(q, e)| p.dist(q) <= tol && along(d, e)))
 }
 
 fn island_loops(sk: &Sketch, curves: &[usize], max_edges: usize) -> Island {
