@@ -1,0 +1,42 @@
+{
+  "en": {
+    "diagnostic.stitch_shared_edge": "{count} edges each lie along an edge that two other faces already share, the first near {at}: an edge joins only two faces, so the faces there are not all joined.",
+    "diagnostic.stitch_shared_edge_one": "1 edge lies along an edge that two other faces already share, near {at}: an edge joins only two faces, so the faces there are not all joined.",
+    "diagnostic.trim_shared_edge": "the trimmed surfaces meet along an edge that already joins two faces, near {at}: an edge joins only two, so they can't be stitched here. Turn stitch off in this Trim, then use Stitch on all the surfaces at the end"
+  },
+  "ar": {
+    "diagnostic.stitch_shared_edge": "تقع {count} حواف كل منها على حافة يشترك فيها وجهان آخران بالفعل، أولها قرب {at}: الحافة تصل وجهين فقط، لذا فالأوجه هناك ليست كلها متصلة.",
+    "diagnostic.stitch_shared_edge_one": "تقع حافة واحدة على حافة يشترك فيها وجهان آخران بالفعل، قرب {at}: الحافة تصل وجهين فقط، لذا فالأوجه هناك ليست كلها متصلة.",
+    "diagnostic.trim_shared_edge": "تلتقي الأسطح المقصوصة على حافة تصل وجهين بالفعل، قرب {at}: الحافة تصل وجهين فقط، لذا لا يمكن خياطتها هنا. أوقف الخياطة في هذا القص، ثم استخدم الخياطة على كل الأسطح في النهاية"
+  },
+  "he": {
+    "diagnostic.stitch_shared_edge": "{count} מקצועות מונחים כל אחד על מקצוע ששתי פאות אחרות כבר חולקות, הראשון ליד {at}: מקצוע מחבר שתי פאות בלבד, ולכן לא כל הפאות שם מחוברות.",
+    "diagnostic.stitch_shared_edge_one": "מקצוע אחד מונח על מקצוע ששתי פאות אחרות כבר חולקות, ליד {at}: מקצוע מחבר שתי פאות בלבד, ולכן לא כל הפאות שם מחוברות.",
+    "diagnostic.trim_shared_edge": "המשטחים החתוכים נפגשים במקצוע שכבר מחבר שתי פאות, ליד {at}: מקצוע מחבר שתי פאות בלבד, ולכן אי אפשר לתפור אותם כאן. כבו את התפירה בחיתוך הזה, ואז השתמשו בתפירה על כל המשטחים בסוף"
+  },
+  "ja": {
+    "diagnostic.stitch_shared_edge": "{count} 本のエッジが、ほかの 2 つの面がすでに共有しているエッジ上にあります（最初は {at} 付近）。1 本のエッジが結合できる面は 2 つだけなので、そこの面はすべては結合されていません。",
+    "diagnostic.stitch_shared_edge_one": "1 本のエッジが、ほかの 2 つの面がすでに共有しているエッジ上にあります（{at} 付近）。1 本のエッジが結合できる面は 2 つだけなので、そこの面はすべては結合されていません。",
+    "diagnostic.trim_shared_edge": "トリムしたサーフェスは、すでに 2 つの面を結合しているエッジ（{at} 付近）で接しています。1 本のエッジが結合できる面は 2 つだけなので、ここではステッチできません。このトリムのステッチをオフにし、最後にすべてのサーフェスをステッチしてください"
+  },
+  "vi": {
+    "diagnostic.stitch_shared_edge": "{count} cạnh nằm dọc theo cạnh mà hai mặt khác đã dùng chung, cạnh đầu tiên gần {at}: một cạnh chỉ nối hai mặt, nên các mặt ở đó không được nối hết với nhau.",
+    "diagnostic.stitch_shared_edge_one": "1 cạnh nằm dọc theo cạnh mà hai mặt khác đã dùng chung, gần {at}: một cạnh chỉ nối hai mặt, nên các mặt ở đó không được nối hết với nhau.",
+    "diagnostic.trim_shared_edge": "các bề mặt đã cắt gặp nhau dọc theo một cạnh vốn đã nối hai mặt, gần {at}: một cạnh chỉ nối hai mặt, nên không thể khâu chúng ở đây. Hãy tắt khâu trong lần cắt này, rồi dùng Khâu cho tất cả các bề mặt ở cuối"
+  },
+  "zh": {
+    "diagnostic.stitch_shared_edge": "有 {count} 条边各自位于另外两个面已共用的边上，第一条在 {at} 附近：一条边只能连接两个面，因此那里的面没有全部连接。",
+    "diagnostic.stitch_shared_edge_one": "有 1 条边位于另外两个面已共用的边上，在 {at} 附近：一条边只能连接两个面，因此那里的面没有全部连接。",
+    "diagnostic.trim_shared_edge": "修剪后的曲面在一条已连接两个面的边处相接，在 {at} 附近：一条边只能连接两个面，因此无法在此缝合。请在此修剪中关闭缝合，最后再对所有曲面使用“缝合”"
+  },
+  "de": {
+    "diagnostic.stitch_shared_edge": "{count} Kanten liegen jeweils auf einer Kante, die sich zwei andere Flächen bereits teilen, die erste nahe {at}: Eine Kante verbindet nur zwei Flächen, daher sind dort nicht alle Flächen verbunden.",
+    "diagnostic.stitch_shared_edge_one": "1 Kante liegt auf einer Kante, die sich zwei andere Flächen bereits teilen, nahe {at}: Eine Kante verbindet nur zwei Flächen, daher sind dort nicht alle Flächen verbunden.",
+    "diagnostic.trim_shared_edge": "Die getrimmten Flächen treffen sich an einer Kante, die bereits zwei Flächen verbindet, nahe {at}: Eine Kante verbindet nur zwei, daher können sie hier nicht vernäht werden. Schalten Sie das Vernähen in diesem Trimmen aus und vernähen Sie am Ende alle Flächen gemeinsam"
+  },
+  "ko": {
+    "diagnostic.stitch_shared_edge": "모서리 {count}개가 각각 다른 두 면이 이미 공유하는 모서리 위에 있습니다(첫 번째는 {at} 근처). 모서리 하나는 두 면만 연결하므로 그곳의 면이 모두 연결되지는 않았습니다.",
+    "diagnostic.stitch_shared_edge_one": "모서리 1개가 다른 두 면이 이미 공유하는 모서리 위에 있습니다({at} 근처). 모서리 하나는 두 면만 연결하므로 그곳의 면이 모두 연결되지는 않았습니다.",
+    "diagnostic.trim_shared_edge": "트림한 곡면이 이미 두 면을 연결하는 모서리({at} 근처)에서 만납니다. 모서리 하나는 두 면만 연결하므로 여기서는 재봉할 수 없습니다. 이 트림에서 재봉을 끈 다음 마지막에 모든 곡면을 재봉하세요"
+  }
+}

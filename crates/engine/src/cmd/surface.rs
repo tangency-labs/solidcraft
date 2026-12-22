@@ -3960,6 +3960,122 @@ mod tests {
         assert_eq!(cold.model.result(id).unwrap().warning.as_deref(), Some("Stitch result `A` remains open (boundary edges: 6)."));
     }
 
+    /// A 20 high sheet standing on XY from 0 (or `off`, the gap to the axis) to 40 out from the z
+    /// axis along the unit direction `along`.
+    fn sheet_from_the_z_axis(s: &mut Session, name: &str, along: [f64; 2], off: f64) {
+        let [x, y] = along;
+        let sk = format!("{name} sketch");
+        run(s, "sketch.create", json!({"name": sk, "plane": {"origin": [x * off, y * off, 0], "x_dir": [x, y, 0], "y_dir": [0, 0, 1]}}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [40.0 - off, 20]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.patch", json!({"sketch": sk, "body_name": name}));
+    }
+
+    /// Five sheets' names and directions round the z axis, each direction exactly of length 1.
+    const ROUND_THE_AXIS: [(&str, [f64; 2]); 5] = [("A", [1.0, 0.0]), ("B", [0.0, 1.0]), ("C", [-1.0, 0.0]), ("D", [0.0, -1.0]), ("E", [0.6, 0.8])];
+
+    /// What a Stitch says after its open edges where `count` edges on the z axis, middle
+    /// (0, 0, 10), lie along one two other faces share.
+    fn left_at_the_axis(count: usize) -> String {
+        let (edges, first) = if count == 1 { ("1 edge lies".to_string(), "") } else { (format!("{count} edges each lie"), "the first ") };
+        format!(
+            " {edges} along an edge that two other faces already share, {first}near (0.000, 0.000, 10.000): an edge joins only two faces, so the faces there are not all joined."
+        )
+    }
+
+    /// #24356: sheets that meet along one line. An edge joins two of them, so a Stitch says how
+    /// many edges it left along one two others share: for 3, 4 and 5 sheets the third alone, the
+    /// second pair, and the second pair and the fifth. The free edges are each sheet's other three
+    /// and the odd sheet's fourth. The first sentence is as it was, a sheet sewn in a later Stitch
+    /// says the same, and a Stitch told to stay open still says nothing.
+    #[test]
+    fn stitch_says_where_a_third_face_is_left_at_a_shared_edge() {
+        for (n, open, beside) in [(2, 6, 0), (3, 10, 1), (4, 12, 1), (5, 16, 2)] {
+            let mut s = Session::default();
+            let sheets = &ROUND_THE_AXIS[..n];
+            for (name, along) in sheets {
+                sheet_from_the_z_axis(&mut s, name, *along, 0.0);
+            }
+            let names: Vec<&str> = sheets.iter().map(|(name, _)| *name).collect();
+            let more = if beside == 0 { String::new() } else { left_at_the_axis(beside) };
+            let expected = format!("Stitch result `A` remains open (boundary edges: {open}).{more}");
+            let reply = run(&mut s, "surface.stitch", json!({"bodies": names}));
+            assert_eq!(reply["warning"], expected, "{n} sheets");
+            assert!((area(&s, "A") - 800.0 * n as f64).abs() < 1e-6, "{n} sheets: {}", area(&s, "A"));
+            let id = s.doc.features.last().unwrap().id;
+            let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            for s in [&s, &cold] {
+                assert_eq!(s.model.result(id).unwrap().warning.as_deref(), Some(expected.as_str()), "{n} sheets");
+            }
+            run(&mut s, "edit.undo", json!({}));
+            let reply = run(&mut s, "surface.stitch", json!({"bodies": names, "allow_open": true}));
+            assert!(reply["warning"].is_null(), "{n} sheets: {reply}");
+        }
+        let mut s = Session::default();
+        for (name, along) in &ROUND_THE_AXIS[..3] {
+            sheet_from_the_z_axis(&mut s, name, *along, 0.0);
+        }
+        run(&mut s, "surface.stitch", json!({"bodies": ["A", "B"]}));
+        let reply = run(&mut s, "surface.stitch", json!({"bodies": ["A", "C"]}));
+        assert_eq!(reply["warning"], format!("Stitch result `A` remains open (boundary edges: 10).{}", left_at_the_axis(1)));
+    }
+
+    /// `stitch-three-sheets-0.69.2.sc`, written by the 0.69.2 release CLI: the three sheets of
+    /// [`ROUND_THE_AXIS`]' first three directions stitched, 3 x 800 mm2. It opens as it was saved,
+    /// the rebuild finds nothing different, and only the warning's words are more once it has run
+    /// again.
+    #[test]
+    fn a_stitch_of_three_sheets_saved_by_0_69_2_opens_the_same() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/stitch-three-sheets-0.69.2.sc");
+        let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+        run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+        let id = s.doc.features.last().unwrap().id;
+        let open = "Stitch result `A` remains open (boundary edges: 10).";
+        let check = |s: &Session| {
+            assert!((area(s, "A") - 2400.0).abs() < 1e-6, "{}", area(s, "A"));
+            let result = s.model.result(id).unwrap();
+            assert!(result.error.is_none() && result.warning.as_deref().is_some_and(|w| w.starts_with(open)), "{:?}", result.warning);
+        };
+        check(&s);
+        let said = s.settle_recheck(true).join(" ");
+        assert!(!said.contains("came out differently") && !said.contains("failed"), "{said}");
+        check(&s);
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        check(&cold);
+        assert_eq!(cold.model.result(id).unwrap().warning, Some(format!("{open}{}", left_at_the_axis(1))));
+    }
+
+    /// #24356: a third sheet trimmed to the seam of two, all three stopping 3 short of the z axis.
+    /// It meets them along an edge that already joins two faces, which is why it can't be
+    /// stitched: it was said not to meet them along an edge. The same with a fourth sheet in one
+    /// Trim, where the two new ones do join each other. The refused Trim changes nothing, and what
+    /// it says to do builds: `stitch` off, then a Stitch of all of them.
+    #[test]
+    fn a_trim_that_meets_a_seam_says_the_seam_already_joins_two_faces() {
+        let refused = "the trimmed surfaces meet along an edge that already joins two faces, near (0.000, 0.000, 10.000): an edge joins only two, so \
+                       they can't be stitched here. Turn stitch off in this Trim, then use Stitch on all the surfaces at the end";
+        let (seam, c, d) = (json!([[20, 0, 10], [0, 20, 10]]), json!([-12, -16, 10]), json!([16, -12, 10]));
+        for (with, keep_with, all, open) in
+            [(json!("C"), c.clone(), json!(["A", "C"]), 10), (json!(["C", "D"]), json!([c, d]), json!(["A", "C", "D"]), 12)]
+        {
+            let mut s = Session::default();
+            for (name, along) in [("A", [1.0, 0.0]), ("B", [0.0, 1.0]), ("C", [-0.6, -0.8]), ("D", [0.8, -0.6])] {
+                sheet_from_the_z_axis(&mut s, name, along, 3.0);
+            }
+            let ab = json!({"body": "A", "with": "B", "keep": [20, 0, 10], "keep_with": [0, 20, 10], "extend": true, "stitch": true});
+            run(&mut s, "surface.trim", ab);
+            let before = s.doc.to_json();
+            let mut params = json!({"body": "A", "with": with, "keep": seam, "keep_with": keep_with, "extend": true, "stitch": true});
+            let e = s.execute("surface.trim", &params).unwrap_err().to_string();
+            assert!(e.contains(refused), "{with}: {e}");
+            assert_eq!(s.doc.to_json(), before, "{with}");
+            params["stitch"] = json!(false);
+            run(&mut s, "surface.trim", params);
+            let reply = run(&mut s, "surface.stitch", json!({"bodies": all}));
+            assert_eq!(reply["warning"], format!("Stitch result `A` remains open (boundary edges: {open}).{}", left_at_the_axis(1)), "{with}");
+        }
+    }
+
     /// Open results still succeed, but the reply and timeline say how many boundaries remain.
     #[test]
     fn stitch_reports_open_boundary_edges() {
@@ -8830,7 +8946,7 @@ mod tests {
         sheet(&mut s, "YZ", "Wall", [12.0, -10.0], [18.0, 10.0]);
         let apart = json!({"body": "Floor", "keep": [5, 5, 0], "with": "Wall", "keep_with": [0, 15, 5], "stitch": true});
         let e = s.execute("surface.trim", &apart).unwrap_err().to_string();
-        assert!(e.contains("can't be stitched"), "{e}");
+        assert!(e.contains("don't meet along an edge: they can't be stitched"), "{e}");
     }
 
     /// A wall that stops 3 short of the floor is refused until `extend` brings it down to meet

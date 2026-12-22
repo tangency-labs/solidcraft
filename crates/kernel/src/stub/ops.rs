@@ -2459,6 +2459,15 @@ pub fn faces_crossed_from(_solid: &Body, _sheet: &Body, _at: Vec3, _kept: Vec3, 
     refused("the faces a seam crosses")
 }
 
+/// The first edge of `sewn` where one of the bodies sewn meets another along an edge that already
+/// joins two faces.
+///
+/// # Errors
+/// Always, in the stub build.
+pub fn sewn_beside_shared_edge(_sewn: &Body) -> Result<Option<usize>> {
+    refused("an edge beside a shared one")
+}
+
 /// The seams two surface bodies were sewn along in `sewn`, each as its edges.
 ///
 /// # Errors

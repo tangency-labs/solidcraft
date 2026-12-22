@@ -1469,6 +1469,14 @@ impl Body {
         refused("open boundary edges")
     }
 
+    /// The edges that lie whole along an edge two other faces share.
+    ///
+    /// # Errors
+    /// Always, in the stub build: it reads no topology of its own.
+    pub fn edges_on_shared_edges(&self, _tol: f64) -> Result<Vec<usize>> {
+        refused("edges on shared edges")
+    }
+
     /// Whether the body reads back in the kernel's own form.
     ///
     /// # Errors
