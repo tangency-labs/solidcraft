@@ -1,8 +1,8 @@
 //! The blend corner's support change: three equal convex rounds at a vertex of four faces,
 //! the fourth edge there not blended, a straight tangent seam between a plane W and a
 //! cylinder Y. Round `B_W` rolls on the floor G (a plane square to Y's axis) and W, round `B_G`
-//! on G and the face H (a plane or a cylinder), round `B_Y` on H and Y. `B_W`'s rails on G and on `B_Y`'s side run apart
-//! (`B_G`'s ball touches H where `B_W`'s touches W), so the rounds' rails on G never cross: the
+//! on G and the face H (a plane or a cylinder), round `B_Y` on H and Y. `B_W`'s rails on G and
+//! on `B_Y`'s side run apart (`B_G`'s ball touches H where `B_W`'s touches W), so the rounds' rails on G never cross: the
 //! ball rolling on G and W rolls on across the seam onto Y, on G and Y, until it touches H
 //! too. There one ball touches G, H and Y, as at a Ball corner of three faces.
 //!
@@ -63,7 +63,7 @@ use crate::error::blend::{CornerInput, CornerStep, FilletSetUp, SolverFailure};
 use crate::error::{EntityRef, Result};
 use crate::geom::axis2_placement::Axis2Placement;
 use crate::geom::extent2d::Extent2d;
-use crate::geom::polynomial::solve_quartic;
+use crate::geom::revolve_plane::bernstein_roots;
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::intersect::surface_intersector::p1::SrfIndex;
 use crate::kernel::Kernel;
@@ -264,8 +264,8 @@ fn ball_at_plane(
 /// cylinder it rolls within.
 ///
 /// The squared distance from H's axis along the circle is a trigonometric polynomial of degree
-/// two in the angle from the start, so its crossings are the roots of a quartic in the tangent
-/// of half that angle. The first is then solved on the circle itself.
+/// two in the angle from the start: over half a turn, on the circle's rational form, a quartic
+/// on `[0, 1]`, whose first root is isolated. It is then solved on the circle itself.
 fn ball_at_cylinder(
     circle: &CentreCircle,
     between: &BlendQuadric,
@@ -304,23 +304,20 @@ fn ball_at_cylinder(
     let h0 = p0.dot(p0) - reach * reach + 0.5 * (pa.dot(pa) + pb.dot(pb));
     let (h1, h2) = (2.0 * p0.dot(pa), 2.0 * p0.dot(pb));
     let (h3, h4) = (0.5 * (pa.dot(pa) - pb.dot(pb)), pa.dot(pb));
-    // times (1 + u^2)^2, u = tan(t / 2)
-    let quartic = [
+    // with cos t = ((1 - s)^2 - s^2) / d, sin t = 2 s (1 - s) / d, d = (1 - s)^2 + s^2, times
+    // d^2: the quartic's Bernstein coefficients on [0, 1]
+    let crossings = bernstein_roots(&[
         h0 + h1 + h3,
-        2.0 * h2 + 4.0 * h4,
-        2.0 * h0 - 6.0 * h3,
-        2.0 * h2 - 4.0 * h4,
+        0.5 * h2 + h4,
+        h0 / 3.0 - h3,
+        0.5 * h2 - h4,
         h0 - h1 + h3,
-    ];
-    let first = solve_quartic(&quartic, EFF_ZERO)
-        .iter()
-        .copied()
-        .filter(|&u| u > 0.0)
-        .min_by(f64::total_cmp)?;
-    let whole = 1.0 + first * first;
-    let near = circle.origin
-        + e1 * (circle.major * (1.0 - first * first) / whole)
-        + e2 * (circle.major * 2.0 * first / whole);
+    ]);
+    let s = crossings.first().copied()?;
+    let rest = 1.0 - s;
+    let whole = rest * rest + s * s;
+    let (cos, sin) = ((rest * rest - s * s) / whole, 2.0 * s * rest / whole);
+    let near = circle.origin + (e1 * cos + e2 * sin) * circle.major;
     let centres = BlendQuadric {
         kind: QuadricKind::Circle,
         point: circle.origin,
@@ -618,7 +615,8 @@ pub fn classify_support_ball(
         return Ok(None);
     };
     let foot = axis_point + axis * (centre - axis_point).dot(axis);
-    if foot.distance(seam_foot) > tol {
+    // the ball rolls square to the axis: G is not to lean by the time it gets there
+    if foot.distance(seam_foot) > tol || n_floor.dot(centre - seam_centre).abs() > tol {
         return Ok(None);
     }
     let Ok(out) = across(centre - foot, axis).unitize() else {
@@ -1357,6 +1355,9 @@ mod tests {
             ([-1.0, 4.0, 1.0], [1.0, -0.4, 0.7], 1.5, true),
             ([1.0, -1.0, 0.0], [0.1, 0.0, 1.0], 4.0, false),
             ([2.0, -50.0, 0.0], [0.3, 0.0, 1.0], 53.0, false),
+            // hardly wider than the ball, which is as good as in place at the start
+            ([2.9, 0.0, 0.0], [0.0, 0.2, 1.0], 1.25, false),
+            ([3.0, 0.005, 0.0], [0.0, 0.2, 1.0], 1.01, false),
         ] {
             let at = |p: [f64; 3]| Vec3::new(p[0], p[1], p[2]);
             let h = cylinder(at(point), at(dir), radius);
@@ -1385,7 +1386,45 @@ mod tests {
             }
             met += 1;
         }
-        assert_eq!(met, 6);
+        assert_eq!(met, 8);
+    }
+
+    #[test]
+    fn the_ball_stops_just_short_of_half_a_turn() {
+        // the cylinder's offset passes `short` beyond the circle's far point (-3, 0): from
+        // there the distance to its axis grows by 3 / sqrt(26) per radian back along the circle
+        let slope = 3.0 / 26.0_f64.sqrt();
+        for short in [1e-3, 1e-5, 1e-7, 1e-9] {
+            let radius = 26.0_f64.sqrt() + short - 1.0;
+            let h = cylinder(
+                Point3::new(-8.0, -1.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+                radius,
+            );
+            let (c, _) = ball_at_cylinder(&circle(), &h, true, 1.0, TOL, TOL)
+                .unwrap_or_else(|| panic!("no ball {short} short"));
+            assert!((c.distance(h.point) - radius - 1.0).abs() < 1e-12);
+            let back = det::atan2(c.y, -c.x);
+            assert!((back * slope / short - 1.0).abs() < 1e-2, "{back}");
+        }
+    }
+
+    #[test]
+    fn the_ball_stops_at_the_first_of_two_touches_the_other_at_half_a_turn() {
+        // the centres' distance d from (-3, 8): d^2 = 82 + 18 cos t - 48 sin t, 8 at the far
+        // point t = pi, where it grows, and first at tan(t / 2) = 3 / 8
+        let first = Point3::new(165.0 / 73.0, 144.0 / 73.0, 0.0);
+        for more in [0.0, 1e-4, 1e-7, 1e-10, 1e-13, -1e-4, -1e-7, -1e-10, -1e-13] {
+            let h = cylinder(
+                Point3::new(-3.0, 8.0, 0.0),
+                Vec3::new(0.0, 0.0, 1.0),
+                7.0 + more,
+            );
+            let (c, _) = ball_at_cylinder(&circle(), &h, true, 1.0, TOL, TOL)
+                .unwrap_or_else(|| panic!("no ball at {more}"));
+            let off = c.distance(first);
+            assert!(off < 2.0 * more.abs() + 1e-12, "{more}: {off} off");
+        }
     }
 
     #[test]
