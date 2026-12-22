@@ -7187,8 +7187,11 @@ mod tests {
 
     /// A redefine from the Extend window (one distance box, the first edge's) of #34041's feature
     /// on the 20 × 20 sheet, edges x = 20 by 5 and y = 20 by 10 (750): with the box at 5 and the
-    /// same picks it keeps each edge's own (750); with 7 every edge moves 7 (27 × 27 = 729); with
-    /// the picks reordered every edge moves the box's 5 (25 × 25 = 625). A taper is kept too, in a
+    /// same picks it keeps each edge's own (750); with 7 the first edge moves 7 and the other
+    /// keeps its 10 (27 × 30 = 810); with the picks reordered each keeps its own (750); with the
+    /// edge x = 0 picked too, it takes the box's 5 (30 × 30 = 900, the issue's 5, 10 and 5); with
+    /// y = 20 no longer picked its 10 goes, and the reply's note says so (25 × 20 = 500). A taper
+    /// is kept too, in a
     /// design in centimetres as the stored bare millimetres: x = 20 from 0 at (20, 0) to 10 at
     /// (20, 20), the slanted line x = 20 + y / 2, and y = 20 by 10, the top line y = 30, meeting it
     /// at x = 35: the trapezoid 20 and 35 wide, 30 high, (20 + 35) / 2 · 30 = 825.
@@ -7203,12 +7206,26 @@ mod tests {
             run(&mut s, "timeline.redefine", json!({"feature": "Each", "command": "surface.extend", "params": params(kept, &edges)}));
             assert!((area(&s, "Sheet") - 750.0).abs() < 1e-9, "{}", area(&s, "Sheet"));
         }
-        run(&mut s, "timeline.redefine", json!({"feature": "Each", "command": "surface.extend", "params": params(json!(7), &edges)}));
-        assert!((area(&s, "Sheet") - 729.0).abs() < 1e-9, "{}", area(&s, "Sheet"));
-        run(&mut s, "edit.undo", json!({}));
-        let swapped = json!([[10, 20, 0], [20, 10, 0]]);
-        run(&mut s, "timeline.redefine", json!({"feature": "Each", "command": "surface.extend", "params": params(json!(5), &swapped)}));
-        assert!((area(&s, "Sheet") - 625.0).abs() < 1e-9, "{}", area(&s, "Sheet"));
+        let redefine = |s: &mut Session, d: Value, edges: Value| {
+            run(s, "timeline.redefine", json!({"feature": "Each", "command": "surface.extend", "params": params(d, &edges)}))
+        };
+        let cases = [
+            (json!(7), edges.clone(), 810.0, None),
+            (json!(5), json!([[10, 20, 0], [20, 10, 0]]), 750.0, None),
+            (json!(5), json!([[20, 10, 0], [10, 20, 0], [0, 10, 0]]), 900.0, None),
+            (json!(5), json!([[20, 10, 0]]), 500.0, Some("the edge picked at (10, 20, 0) is dropped")),
+        ];
+        for (d, picks, want, said) in cases {
+            let reply = redefine(&mut s, d, picks.clone());
+            assert!((area(&s, "Sheet") - want).abs() < 1e-9, "{picks}: {}", area(&s, "Sheet"));
+            let note = reply["note"].as_str().unwrap_or_default();
+            match said {
+                Some(said) => assert!(note.contains(said), "{picks}: {reply}"),
+                None => assert!(note.is_empty(), "{picks}: {reply}"),
+            }
+            run(&mut s, "edit.undo", json!({}));
+            assert!((area(&s, "Sheet") - 750.0).abs() < 1e-9, "{picks}: undone");
+        }
 
         let mut t = Session::default();
         sheet_20(&mut t);

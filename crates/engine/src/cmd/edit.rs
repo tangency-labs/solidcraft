@@ -5230,34 +5230,56 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         parameters.entry("extend_target").or_insert_with(|| json!(true));
     }
-    // The Extend window has one distance box, which shows the first edge's (#34041): an edit that
-    // leaves it at that (as stored, or as a stored length) and keeps the same picks in the same
-    // order keeps each edge's own distance, and those that vary along their edges, each as a
-    // stored length so that a bare number stays millimetres in a design of other units; one that
-    // changes it, or the picks, moves every edge by the box's distance.
+    // The Extend window has one distance box, which shows the first edge's (#34041), and the
+    // picks. What it doesn't show stays: each pick still there keeps its own distance, and one
+    // that varies along its edge (each as a stored length, so that a bare number stays
+    // millimetres in a design of other units); a new pick takes the box's distance, and so does
+    // the first pick when the box is changed. A distance of its own that goes with a pick taken
+    // away is said in the reply's note.
+    let mut extend_dropped = None;
     if let FeatureKind::SurfaceExtend { distance, edge_distances, tapers, edges, up_to: None, .. } = &old.kind
         && !(edge_distances.is_empty() && tapers.is_empty())
         && cid == "surface.extend"
         && let Some(parameters) = params.as_object_mut()
         && parameters.get("up_to").is_none_or(Value::is_null)
-        && parameters
-            .get("distance")
-            .and_then(|given| crate::params::expr(&json!({ "d": given }), "d"))
-            .is_some_and(|given| given == *distance || stored_length(distance).as_str() == Some(given.as_str()))
-        && parameters.get("edges").and_then(Value::as_array).is_none_or(|picks| {
-            picks.len() == edges.len()
-                && picks.iter().zip(edges).all(|(given, kept)| crate::params::vec3(given).is_some_and(|given| given.dist(kept.0) < 1e-9))
-        })
+        && let Some(boxed) = parameters.get("distance").cloned()
+        && let Some(given) = crate::params::expr(&json!({ "d": boxed }), "d")
+        && let Some(picks) = match parameters.get("edges") {
+            None | Some(Value::Null) => Some(edges.iter().map(|p| p.0).collect::<Vec<_>>()),
+            Some(Value::Array(a)) => a.iter().map(crate::params::vec3).collect::<Option<Vec<_>>>(),
+            Some(_) => None,
+        }
     {
-        let each: Vec<Value> = (0..edges.len())
-            .map(|i| {
-                let start = i.checked_sub(1).and_then(|k| edge_distances.get(k)).unwrap_or(distance);
-                match tapers.iter().find(|t| t.edge == i) {
-                    Some(t) => json!({"start": stored_length(start), "end": stored_length(&t.end), "from": [t.from.0.x, t.from.0.y, t.from.0.z]}),
-                    None => stored_length(start),
-                }
+        let box_kept = given == *distance || stored_length(distance).as_str() == Some(given.as_str());
+        let own = |i: usize| {
+            let start = i.checked_sub(1).and_then(|k| edge_distances.get(k)).unwrap_or(distance);
+            match tapers.iter().find(|t| t.edge == i) {
+                Some(t) => json!({"start": stored_length(start), "end": stored_length(&t.end), "from": [t.from.0.x, t.from.0.y, t.from.0.z]}),
+                None => stored_length(start),
+            }
+        };
+        let was = |p: cad_values::Vec3| edges.iter().position(|kept| kept.0.dist(p) < 1e-9);
+        let each: Vec<Value> = picks
+            .iter()
+            .enumerate()
+            .map(|(j, p)| match was(*p) {
+                Some(i) if j > 0 || box_kept => own(i),
+                _ => boxed.clone(),
             })
             .collect();
+        // the first edge's distance is the box's; any other, and an end the box doesn't show, is
+        // the pick's own
+        let gone: Vec<String> = (0..edges.len())
+            .filter(|i| *i > 0 || tapers.iter().any(|t| t.edge == *i))
+            .filter(|i| !picks.iter().enumerate().any(|(j, p)| was(*p) == Some(*i) && each[j] == own(*i)))
+            .map(|i| {
+                let p = edges[i].0;
+                format!("({}, {}, {})", p.x, p.y, p.z)
+            })
+            .collect();
+        if !gone.is_empty() {
+            extend_dropped = Some(format!("the distance of its own of the edge picked at {} is dropped with that pick", gone.join(", ")));
+        }
         parameters.insert("distance".into(), Value::Array(each));
     }
     // The Surface Offset window has no choice of corners (#32027): an edit that names none keeps
@@ -6157,6 +6179,11 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         let name = s.doc.feature(id).map(|f| f.name.clone()).unwrap_or_default();
         format!("{name} is after the history marker, so it is not built: move the marker past it to build it")
     });
+    // what a Surface Extend's redefine dropped of what its window doesn't show (#34041)
+    let note = match (note, extend_dropped) {
+        (Some(a), Some(b)) => Some(format!("{a}; {b}")),
+        (a, b) => a.or(b),
+    };
     let out = TimelineRedefined {
         feature: id,
         recomputed: rebuilt + s.model.last_recomputed,
