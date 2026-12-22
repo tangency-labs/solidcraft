@@ -443,7 +443,7 @@ fn a_panel_picture_never_leaves_its_package() {
     std::fs::create_dir_all(dir.join("pictures")).unwrap();
     std::fs::write(dir.join("pictures/ok.png"), png(8, 4)).unwrap();
     std::fs::write(root.join("secret.png"), png(8, 4)).unwrap();
-    assert_eq!(package_picture(&dir, "pictures/ok.png").unwrap().size(), [8, 4]);
+    assert_eq!(package_picture(&dir, "pictures/ok.png").unwrap().resolution(), [8, 4]);
 
     let absolute = root.join("secret.png").to_string_lossy().into_owned();
     // On Unix a backslash or a colon is an ordinary character of a name, so files with these very
