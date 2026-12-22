@@ -1091,7 +1091,10 @@ fn merge_boolean_by(
         method,
         crate::boolean::merge::p3::DependencyMerge::carrying_attributes(),
     )
+    .map(|(outcome, edges, _)| (outcome, edges))
 }
+
+type MergeOutcome = (BooleanOutcome, Vec<EdgeId>, Option<BooleanFailure>);
 
 fn merge_boolean_with_driver(
     k: &mut Kernel,
@@ -1101,7 +1104,7 @@ fn merge_boolean_with_driver(
     options: Option<MergeOptions>,
     method: MergeMethod,
     driver: crate::boolean::merge::p3::DependencyMerge,
-) -> Result<(BooleanOutcome, Vec<EdgeId>)> {
+) -> Result<MergeOutcome> {
     use crate::geom::tol::{MODEL_SIZE_ESTIMATE, UNINIT_TOL, USE_DEFAULT, ZONE_TOL_3D};
 
     struct RestoreZone<'a> {
@@ -1161,7 +1164,7 @@ fn merge_boolean_with_driver_in(
     options: Option<MergeOptions>,
     method: MergeMethod,
     mut driver: crate::boolean::merge::p3::DependencyMerge,
-) -> Result<(BooleanOutcome, Vec<EdgeId>)> {
+) -> Result<MergeOutcome> {
     // SmMerge sMerge(*pContext, pBrep1, pBrep2) (or 0, 0, &sOptions): tolerance and
     // angle 0, both computed by the constructor.
     use crate::boolean::merge::p3::BooleanDriver;
@@ -1170,6 +1173,8 @@ fn merge_boolean_with_driver_in(
     // (not upstream: WR-754) the operands' self-touch edge copies glued first
     glue_self_touching_edges(k, &mut brep1)?;
     glue_self_touching_edges(k, &mut brep2)?;
+    let primary_orig_slots = u32::try_from(brep1.faces().slot_count()).unwrap_or(u32::MAX);
+    let other_orig_slots = u32::try_from(brep2.faces().slot_count()).unwrap_or(u32::MAX);
     let mut primary = Some(brep1);
     let mut other = Some(brep2);
     driver.construct(k, &mut primary, &mut other, 0.0, 0.0, options.as_ref())?;
@@ -1181,7 +1186,7 @@ fn merge_boolean_with_driver_in(
     // m_bManifoldBoolean and m_vTI's lamina-edge control of the constructed merge
     let mut manifold = true;
     let mut lamina_edges = 0;
-    let result = if manifold_solids {
+    let outcome = if manifold_solids {
         driver.manifold_boolean(
             k,
             &mut primary,
@@ -1190,7 +1195,7 @@ fn merge_boolean_with_driver_in(
             &mut lamina_edges,
             operation,
             None,
-        )?
+        )
     } else {
         crate::boolean::merge::p3::non_manifold_boolean(
             k,
@@ -1200,7 +1205,20 @@ fn merge_boolean_with_driver_in(
             &mut manifold,
             &mut lamina_edges,
             operation,
-        )?
+        )
+    };
+    let result = match outcome {
+        Ok(res) => res,
+        Err(err) => {
+            return Err(maybe_operand_self_intersects(
+                k,
+                err,
+                primary.as_mut(),
+                other.as_mut(),
+                primary_orig_slots,
+                other_orig_slots,
+            ));
+        }
     };
     let mut result = result.ok_or_else(|| {
         SolidError::boolean_null_defect(
@@ -1221,10 +1239,117 @@ fn merge_boolean_with_driver_in(
         .unwrap_or_default();
     move_seams_off_new_edges(k, &mut result, &edges)?;
     if manifold_solids {
-        solid_result_holds(k, &mut result, operation)?;
-        faces_loops_apart(k, &mut result, &edges)?;
+        if let Err(err) = solid_result_holds(k, &mut result, operation) {
+            return Err(maybe_operand_self_intersects(
+                k,
+                err,
+                Some(&mut result),
+                other.as_mut(),
+                primary_orig_slots,
+                other_orig_slots,
+            ));
+        }
+        if let Err(err) = faces_loops_apart(k, &mut result, &edges) {
+            return Err(maybe_operand_self_intersects(
+                k,
+                err,
+                Some(&mut result),
+                other.as_mut(),
+                primary_orig_slots,
+                other_orig_slots,
+            ));
+        }
     }
-    Ok((BooleanOutcome { result, other }, edges))
+    let empty_crossing = driver
+        .engine()
+        .and_then(|engine| engine.state.empty_crossing);
+    Ok((BooleanOutcome { result, other }, edges, empty_crossing))
+}
+
+/// On a Boolean refusal path, runs a bounded probe for non-adjacent crossing faces on the
+/// surviving operand faces. Restrict the search to the original face slots. A split can narrow
+/// the trim in one of those slots, so a failed probe on the survivors leaves `err` unchanged.
+fn maybe_operand_self_intersects(
+    k: &Kernel,
+    err: SolidError,
+    primary: Option<&mut Brep>,
+    other: Option<&mut Brep>,
+    primary_orig_slots: u32,
+    other_orig_slots: u32,
+) -> SolidError {
+    use crate::query::self_intersection::{
+        face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions,
+        DEFAULT_MAX_PAIR_TESTS,
+    };
+    const MAX_FOCUS_BOXES: usize = 64;
+
+    if err.is_cancelled()
+        || err.is_port_failure()
+        || matches!(
+            err,
+            SolidError::InvalidInput { .. } | SolidError::Unported { .. }
+        )
+        || matches!(
+            err.boolean_failure(),
+            Some(BooleanFailure::NoRadialEdgeUse | BooleanFailure::OperandSelfIntersects { .. })
+        )
+    {
+        return err;
+    }
+
+    let focus_primary = match other.as_deref().map(|b| {
+        k.with_diagnostic_query(|query| {
+            face_boxes(query, b, Some(other_orig_slots), MAX_FOCUS_BOXES)
+        })
+    }) {
+        Some(Ok(boxes)) => boxes,
+        Some(Err(stop)) if stop.is_cancelled() => return stop,
+        None | Some(Err(_)) => Vec::new(),
+    };
+    let focus_other = match primary.as_deref().map(|b| {
+        k.with_diagnostic_query(|query| {
+            face_boxes(query, b, Some(primary_orig_slots), MAX_FOCUS_BOXES)
+        })
+    }) {
+        Some(Ok(boxes)) => boxes,
+        Some(Err(stop)) if stop.is_cancelled() => return stop,
+        None | Some(Err(_)) => Vec::new(),
+    };
+
+    for (brep, max_slot, focus, in_other) in [
+        (primary, primary_orig_slots, focus_primary, false),
+        (other, other_orig_slots, focus_other, true),
+    ] {
+        let Some(brep) = brep else {
+            continue;
+        };
+        let edit = brep.editing_enabled();
+        brep.set_editing_enabled(false);
+        let opts = SelfIntersectionProbeOptions::default()
+            .with_max_pair_tests(DEFAULT_MAX_PAIR_TESTS)
+            .with_max_face_slot(Some(max_slot))
+            .with_focus_boxes(focus);
+        let probed =
+            k.with_diagnostic_query(|query| find_non_adjacent_crossing(query, brep, &opts));
+        brep.set_editing_enabled(edit);
+        match probed {
+            Ok(Some(hit)) => {
+                let [face_a, face_b] = hit.faces();
+                return SolidError::boolean(
+                    OP_BOOLEAN,
+                    BooleanFailure::OperandSelfIntersects {
+                        face_a,
+                        face_b,
+                        in_other,
+                        at: hit.point(),
+                    },
+                );
+            }
+            Err(stop) if stop.is_cancelled() => return stop,
+            Ok(None) | Err(_) => {}
+        }
+    }
+    err
 }
 
 /// Not upstream (tangency-labs/solidcraft#4280): the seam of each periodic face along the
@@ -1408,6 +1533,31 @@ pub fn boolean(
     merge_boolean(k, brep1, brep2, operation, None)
 }
 
+/// Runs a Boolean for a caller that can refute an empty result from the original operands.
+/// A found crossing is evidence for that refusal and never turns an empty result into an error.
+///
+/// # Errors
+/// The same as [`boolean`].
+pub fn boolean_with_empty_crossing_diagnostic(
+    k: &mut Kernel,
+    brep1: Brep,
+    brep2: Brep,
+    operation: BooleanOperation,
+) -> Result<(Brep, Option<BooleanFailure>)> {
+    validate_boolean_operands(operation)?;
+    merge_boolean_with_driver(
+        k,
+        brep1,
+        brep2,
+        operation,
+        None,
+        MergeMethod::ByOperands,
+        crate::boolean::merge::p3::DependencyMerge::carrying_attributes()
+            .with_empty_crossing_diagnostic(),
+    )
+    .map(|(outcome, _, crossing)| (outcome.result, crossing))
+}
+
 /// Unites two B-reps (`SmApiBooleanUnion`); `brep2` is consumed.
 ///
 /// # Errors
@@ -1437,7 +1587,7 @@ pub fn boolean_union_constrained(k: &mut Kernel, brep1: Brep, brep2: Brep) -> Re
         crate::boolean::merge::p3::DependencyMerge::carrying_attributes()
             .with_constrain_mated_regions(true),
     )
-    .map(|(o, _)| o.result)
+    .map(|(o, _, _)| o.result)
 }
 
 /// Combines non-empty mutually disjoint closed manifold solids sharing the same B-rep tolerance

@@ -2494,6 +2494,59 @@ fn a_spline_keeps_its_joined_ends_and_closing_point() {
     assert_eq!(spline_places(&sk, c), vec![places[0], places[2], places[3]]);
 }
 
+/// #34855: a control point spline that shows its control polygon gives up a point too. The two
+/// polygon sides at an inner point become one side across it, the one side at a free end goes,
+/// and the other sides stay with the constraints on them.
+#[test]
+fn a_point_removed_from_a_control_spline_rebuilds_its_control_polygon() {
+    let mut sk = Sketch::new();
+    let places = [v(0.0, 0.0), v(10.0, 10.0), v(20.0, -10.0), v(30.0, 0.0), v(40.0, 0.0)];
+    let cv: Vec<usize> = places.iter().map(|q| sk.add_point(*q, None).unwrap()).collect();
+    let c = sk
+        .add_curve(CurveKind::Spline { pts: cv.clone(), control: true, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None)
+        .unwrap();
+    let sides = sk.add_spline_control_polygon(c).unwrap();
+    let last = sk.curves[sides[3]].id.clone();
+    sk.add_constraint(ConstraintKind::Horizontal { l: sides[3] }, None).unwrap();
+    let polygon = |sk: &Sketch| -> Vec<(Vec2, Vec2)> {
+        let mut out: Vec<_> = sk
+            .curves
+            .iter()
+            .filter(|l| l.spline_control_polygon_of.as_deref() == Some(sk.curves[c].id.as_str()))
+            .map(|l| {
+                let CurveKind::Line { a, b } = l.kind else { panic!("a polygon side is a line") };
+                (sk.point(a).unwrap(), sk.point(b).unwrap())
+            })
+            .collect();
+        out.sort_by(|p, q| p.0.x.total_cmp(&q.0.x));
+        out
+    };
+
+    assert_eq!(sk.remove_spline_point(c, cv[1]), Ok(true));
+    assert_eq!(spline_places(&sk, c), vec![places[0], places[2], places[3], places[4]]);
+    assert_eq!(polygon(&sk), vec![(places[0], places[2]), (places[2], places[3]), (places[3], places[4])]);
+    sk.validate_spline_handles().unwrap();
+    let kept = sk.curve_index(&last).expect("an untouched side keeps its name");
+    assert!(sk.constraints.iter().any(|k| k.kind == ConstraintKind::Horizontal { l: kept }), "and its constraint: {:?}", sk.constraints);
+
+    let start = sk.curves[c].kind.ends().unwrap().0;
+    assert_eq!(sk.remove_spline_point(c, start), Ok(true));
+    assert_eq!(polygon(&sk), vec![(places[2], places[3]), (places[3], places[4])]);
+    sk.validate_spline_handles().unwrap();
+
+    // A spline through the same control point twice, [a, b, a, c]: without b, a would follow
+    // itself and no polygon side can join them, so b stays.
+    let mut sk = Sketch::new();
+    let [a, b, c] = [v(0.0, 0.0), v(10.0, 10.0), v(20.0, 0.0)].map(|q| sk.add_point(q, None).unwrap());
+    let s = sk
+        .add_curve(CurveKind::Spline { pts: vec![a, b, a, c], control: true, degree: 2, periodic: false, nurbs: None, handles: Vec::new() }, None)
+        .unwrap();
+    sk.add_spline_control_polygon(s).unwrap();
+    let before = sk.clone();
+    assert!(sk.remove_spline_point(s, b).is_err());
+    assert_eq!(sk, before, "a refused removal changes nothing");
+}
+
 /// #755: a line drawn through a junction of a loop, but 2e-5 off it, still splits the loop. The
 /// junction lies on the loop's two curves only, so it cuts neither of them where the line
 /// crosses, and that crossing, next to the junction, was taken for one already cut there: the
