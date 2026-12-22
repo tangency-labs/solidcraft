@@ -1466,6 +1466,47 @@ fn the_mirrored_copy_of_a_reduced_round_saved_by_0_69_0_keeps_its_size() {
     assert!((volume(&mut again) - want).abs() < 1e-9 * want, "{} vs {want}", volume(&mut again));
 }
 
+/// `strip-round-reduce-patterned-0.69.0.sc`, saved by SolidCraft 0.69.0: the chamfer and rounds of
+/// `strip-round-reduce-0.69.0.sc` patterned about the block's middle onto its four uprights. Every
+/// copy keeps the saved size.
+#[test]
+fn the_patterned_copies_of_a_reduced_round_saved_by_0_69_0_keep_its_size() {
+    let (mut s, said) = opened_as_saved("strip-round-reduce-patterned-0.69.0.sc");
+    assert!(!said.contains("differently"), "{said}");
+    let r = 0.3414_f64;
+    let want = 8000.0 - 80.0 * (0.2 * 0.2 / 2.0 + 2.0 * r * r * ((PI / 8.0).det_tan() - PI / 8.0));
+    assert!((volume(&mut s) - want).abs() < 1e-9 * want, "{} vs {want}", volume(&mut s));
+    let mut again = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+    assert!((volume(&mut again) - want).abs() < 1e-9 * want, "{} vs {want}", volume(&mut again));
+}
+
+/// `reduced-prism-*-0.69.0.sc`, saved by SolidCraft 0.69.0: a prism of n sides, its corners on a
+/// circle of radius R, 31 high, its uprights rounded with fit reduce (a hexagon on 10 asked 9 and
+/// got 8.66, a pentagon on 7.7 asked 6.3 and got 6.229), then its top moved out 1. This version
+/// builds what was asked, and the pentagon's last step fails on that. Opened, the design is live
+/// (no saved body stands in for it) and has the saved size, as after an edit and its undo; a
+/// taller prism has the same section: n R^2 sin(2 pi / n) / 2 - r^2 (n tan(pi / n) - pi).
+#[test]
+fn reduced_uprights_of_a_prism_saved_by_0_69_0_keep_their_size_when_it_grows() {
+    for (file, n, circle, r) in [("6-sides-asked-9", 6.0_f64, 10.0_f64, 8.66_f64), ("5-sides-asked-6.3", 5.0, 7.7, 6.229)] {
+        let (mut s, said) = opened_as_saved(&format!("reduced-prism-{file}-offset-top-0.69.0.sc"));
+        assert!(!said.contains("differently"), "{file}: {said}");
+        let section = n / 2.0 * circle * circle * (2.0 * PI / n).det_sin() - r * r * (n * (PI / n).det_tan() - PI);
+        let is = |s: &mut Session, height: f64, when: &str| {
+            let failed: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+            assert!(failed.is_empty(), "{file}, {when}: {failed:?}");
+            let (got, want) = (volume(s), section * (height + 1.0));
+            assert!((got - want).abs() < 1e-9 * want, "{file}, {when}: {got} vs {want}");
+        };
+        assert!(s.doc.features.iter().all(|f| !f.name.contains("Saved Model")), "{file}");
+        is(&mut s, 31.0, "opened");
+        run(&mut s, "timeline.edit", json!({"feature": "Extrude1", "set": {"extent.distance": "40"}}));
+        is(&mut s, 40.0, "taller");
+        run(&mut s, "edit.undo", json!({}));
+        is(&mut s, 31.0, "undone");
+    }
+}
+
 /// `reduced-tunnel-round-*-0.69.0.sc`, saved by SolidCraft 0.69.0: the block of
 /// `tunnel-rim-round-0.69.0.sc` with its rim rounded 0.3 mm (0.7 in one) with fit reduce, which
 /// 0.69.0 cut down to 0.0039, then a face moved in 0.01 or the block shelled to 0.1. This version
