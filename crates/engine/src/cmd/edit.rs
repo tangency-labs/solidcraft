@@ -6092,6 +6092,7 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     keep_from_level_on_the_same_face(s, &old, &mut new);
     keep_from_curved_level_on_the_same_face(s, &old, &mut new);
     keep_scale_thread_records(&old, &mut new);
+    super::solid_sweep::keep_saved_axis(&trial.active_component_frame(), &old.kind, &mut new.kind);
     let on_its_rails = keep_rails_leaning_for_the_same_loft(&old, &mut new);
     keep_pick_clamped_for_the_same_picks(&old, &mut new);
     let resized = keep_saved_radii_for_the_same_round(s, &old, &mut new);

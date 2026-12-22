@@ -239,8 +239,9 @@ fn a_solid_sweep_makes_a_new_component_and_keeps_what_it_cut() {
 }
 
 /// A sweep in a component turned a quarter turn about Z and moved is given in the world, new and
-/// edited alike: redefined with the same direction or axis it is saved the same, and one slid
-/// along -X stands on that side of its tool, whichever component is active.
+/// edited alike: redefined with the same direction or axis it is saved the same to the letter, and
+/// one slid along -X stands on that side of its tool, whichever component is active. A redefine
+/// given the saved numbers, which are the component's, is a sweep along those in the world.
 #[test]
 fn a_sweep_in_a_turned_component_redefines_from_world_directions() {
     for active in [None, Some(0)] {
@@ -262,10 +263,24 @@ fn a_sweep_in_a_turned_component_redefines_from_world_directions() {
         let before = (middle(&s, "Slid"), middle(&s, "Turned"));
         // The ball's middle half way along: 15 back along x.
         assert!((before.0.x + 5.0).abs() < 1e-6 && (before.0.y - 5.0).abs() < 1e-6, "{:?}", before.0);
-        for (id, params) in made {
-            run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.solid_sweep", "params": params}));
+        let saved = |s: &Session, id: u64| match &s.doc.feature(id).unwrap().kind {
+            solidcraft_doc::FeatureKind::SolidSweep { axis, origin, .. } => (axis.clone(), origin.clone()),
+            _ => panic!("no solid sweep"),
+        };
+        for (id, params) in &made {
+            let was = saved(&s, *id);
+            for _ in 0..3 {
+                run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.solid_sweep", "params": params}));
+                assert_eq!(saved(&s, *id), was, "{active:?}: {params}");
+            }
         }
         let after = (middle(&s, "Slid"), middle(&s, "Turned"));
         assert!((after.0 - before.0).len() < 1e-6 && (after.1 - before.1).len() < 1e-6, "{active:?}: {before:?} {after:?}");
+        // The component's x is the world's y: -X is saved as (0, 1, 0), which in the world is +Y.
+        let (id, mut params) = made.into_iter().next().unwrap();
+        params["direction"] = json!([0, 1, 0]);
+        run(&mut s, "timeline.redefine", json!({"feature": id, "command": "solid.solid_sweep", "params": params}));
+        let along = middle(&s, "Slid");
+        assert!((along.x - 10.0).abs() < 1e-6 && (along.y - 20.0).abs() < 1e-6, "{active:?}: {along:?}");
     }
 }

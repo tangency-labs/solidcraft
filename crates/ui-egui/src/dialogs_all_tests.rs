@@ -2296,43 +2296,92 @@ fn edited_solid_sweep_shows_an_axis_beside_the_origin_as_saved() {
     assert!(!solid_sweep_has_saved_axis(&through) && matches!(through.kind, Kind::SolidSweep { axis: 2, .. }));
     assert!(!solid_sweep_has_saved_axis(&slide) && matches!(slide.kind, Kind::SolidSweep { axis: 1, .. }));
 }
-/// In a component turned a quarter turn about Z and moved, a sweep is saved in the component's
-/// frame. Its rows and what OK sends are the world's: a slide along +X shows X, one along -X keeps
-/// going along -X, and an axis beside the origin stays where it is, edited twice over.
-#[test]
-fn edited_solid_sweep_in_a_turned_component_keeps_its_world_direction() {
-    use crate::dialogs::SAVED_AXIS;
-    let near = |v: &Value, want: [f64; 3]| {
-        let got: Vec<f64> = v.as_array().into_iter().flatten().filter_map(Value::as_f64).collect();
-        got.len() == 3 && got.iter().zip(want).all(|(a, b)| (a - b).abs() < 1e-9)
-    };
+/// The components a sweep is edited in: placed where it is modelled, turned a quarter turn and
+/// moved, turned 37 degrees and moved inside one turned and moved itself, and the second of two
+/// placements. Each has a ball to sweep and is active.
+fn sweep_fixture(placed: &str) -> Harness {
     let mut h = Harness::new();
-    let made = h.app.run("component.create", json!({"name": "Fixture", "parent": "root", "grounded": false})).unwrap();
-    let at = made["occurrence"].as_u64().unwrap();
-    h.app.run("occurrence.move", json!({"occurrence": at, "axis": [0, 0, 1], "angle": "90 deg"})).unwrap();
-    h.app.run("occurrence.move", json!({"occurrence": at, "translate": [100, 20, 0]})).unwrap();
+    for (name, expression) in [("t", "30 deg"), ("d", "50 mm")] {
+        h.app.run("parameters.add", json!({"name": name, "expression": expression})).unwrap();
+    }
+    let create = |h: &mut Harness, name: &str| {
+        h.app.run("component.create", json!({"name": name, "grounded": false})).unwrap()["occurrence"].as_u64().unwrap()
+    };
+    let turned = |h: &mut Harness, at: u64, angle: &str, by: [f64; 3]| {
+        h.app.run("occurrence.move", json!({"occurrence": at, "axis": [0, 0, 1], "angle": angle})).unwrap();
+        h.app.run("occurrence.move", json!({"occurrence": at, "translate": by})).unwrap();
+    };
+    let outer = create(&mut h, "Outer");
+    match placed {
+        "as modelled" => {}
+        "quarter turn" => turned(&mut h, outer, "90 deg", [100.0, 20.0, 0.0]),
+        "nested" => {
+            turned(&mut h, outer, "37 deg", [100.0, 20.0, 7.0]);
+            let inner = create(&mut h, "Inner");
+            h.app.run("occurrence.move", json!({"occurrence": inner, "axis": [1, 0, 0], "angle": "23 deg"})).unwrap();
+        }
+        "second placement" => {
+            let second = h.app.run("occurrence.copy", json!({"occurrence": outer})).unwrap()["occurrence"].as_u64().unwrap();
+            turned(&mut h, second, "37 deg", [-40.0, 60.0, 3.0]);
+            h.app.run("component.activate", json!({"component": "Outer", "occurrence": second})).unwrap();
+        }
+        other => panic!("no fixture {other}"),
+    }
     h.app.run("solid.sphere", json!({"center": [10, 5, 5], "radius": 2, "body_name": "Cutter"})).unwrap();
-    let ahead = json!({"tool": "Cutter", "motion": "slide", "direction": [1, 0, 0], "distance": 30});
-    let back = json!({"tool": "Cutter", "motion": "slide", "direction": [-1, 0, 0], "distance": 30});
-    let turn = json!({"tool": "Cutter", "motion": "turn", "axis": [0, 0, 1], "origin": [50, 0, 0], "angle": "30 deg"});
-    for (params, row, dir, origin) in
-        [(ahead, 0, [1.0, 0.0, 0.0], None), (back, SAVED_AXIS, [-1.0, 0.0, 0.0], None), (turn, SAVED_AXIS, [0.0, 0.0, 1.0], Some([50.0, 0.0, 0.0]))]
-    {
-        h.app.run("solid.solid_sweep", params.clone()).unwrap();
-        let made = h.app.session.doc.features.last().unwrap();
-        assert_ne!(made.component, 0, "the sweep is the turned component's");
-        let id = made.id;
-        for _ in 0..2 {
-            let d = crate::dialogs::for_feature(&h.app, id, None).expect("the solid sweep opens for editing");
-            let saved = &h.app.session.doc.feature(id).unwrap().kind;
-            let Kind::SolidSweep { axis: shown, .. } = d.kind else { panic!("no solid sweep") };
-            let frame = crate::dialogs::feature_frame(&h.app.session, h.app.session.doc.feature(id).unwrap().component);
-            assert_eq!(shown, row, "{params}: saved {saved:?}, shown {:?}, frame {frame:?}", d.extra);
+    h
+}
+/// A sweep is saved in its component's frame; its rows and what OK sends are the world's. Edited
+/// again and again by another row only, it keeps its axis and point to the letter, expressions
+/// included, and its Axis row stands still. X picked there is the world's X.
+#[test]
+fn edited_solid_sweep_in_a_placed_component_keeps_its_axis() {
+    use crate::dialogs::SAVED_AXIS;
+    use solidcraft_engine::doc::FeatureKind;
+    let axis_of = |h: &Harness, id: u64| match &h.app.session.doc.feature(id).unwrap().kind {
+        FeatureKind::SolidSweep { axis, origin, .. } => (axis.clone(), origin.clone()),
+        _ => panic!("no solid sweep"),
+    };
+    for placed in ["as modelled", "quarter turn", "nested", "second placement"] {
+        let mut h = sweep_fixture(placed);
+        for (params, row) in [
+            (json!({"motion": "slide", "direction": [1, 0, 0], "distance": 30}), 0),
+            (json!({"motion": "slide", "direction": [-1, 0, 0], "distance": 30}), SAVED_AXIS),
+            (json!({"motion": "slide", "direction": ["cos(t)", "sin(t)", 0], "distance": 30}), SAVED_AXIS),
+            (json!({"motion": "turn", "axis": [0, 0, 1], "angle": "20 deg"}), 2),
+            (json!({"motion": "turn", "axis": [0, 0, 1], "origin": [50, 0, 0], "angle": "20 deg"}), SAVED_AXIS),
+            (json!({"motion": "turn", "axis": ["cos(t)", "sin(t)", 0], "origin": ["d", 0, 30], "angle": "20 deg"}), SAVED_AXIS),
+            (json!({"motion": "screw", "axis": [0, 0, 1], "origin": [50, 0, 0], "angle": "20 deg", "pitch": 5}), SAVED_AXIS),
+        ] {
+            let mut made = params.clone();
+            made["tool"] = json!("Cutter");
+            let id = h.app.run("solid.solid_sweep", made).unwrap()["feature"].as_u64().unwrap();
+            let saved = axis_of(&h, id);
+            for turn in 1..=4 {
+                let mut d = crate::dialogs::for_feature(&h.app, id, None).expect("the solid sweep opens for editing");
+                let component = h.app.session.doc.feature(id).unwrap().component;
+                assert_ne!(component, 0, "the sweep is the placed component's");
+                let frame = crate::dialogs::feature_frame(&h.app.session, component);
+                let Kind::SolidSweep { axis, distance, angle, .. } = &mut d.kind else { panic!("no solid sweep") };
+                assert_eq!(*axis, row, "{placed}, edit {turn}: {params}: saved {saved:?}, shown {:?}, frame {frame:?}", d.extra);
+                *distance = format!("{} mm", 20 + turn);
+                *angle = format!("{} deg", 20 + turn);
+                let (command, sent) = apply_commands(&h.app, &d).unwrap().remove(0);
+                if placed == "as modelled" && row == SAVED_AXIS {
+                    let word = |v: &Value| v.as_str().map(str::to_string);
+                    let (now, was) = (&sent["params"], &params);
+                    let key = if params.get("axis").is_some() { "axis" } else { "direction" };
+                    assert_eq!(word(&now[key][0]), word(&was[key][0]), "sent as written: {sent}");
+                }
+                h.app.run(&command, sent).unwrap();
+                assert_eq!(axis_of(&h, id), saved, "{placed}, edit {turn}: {params}");
+            }
+            let mut d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+            let Kind::SolidSweep { axis, .. } = &mut d.kind else { panic!("no solid sweep") };
+            *axis = 0;
             let (command, sent) = apply_commands(&h.app, &d).unwrap().remove(0);
-            let p = &sent["params"];
-            assert!(near(p.get("direction").or(p.get("axis")).unwrap(), dir), "{params}: {p}");
-            assert!(origin.is_none_or(|o| near(&p["origin"], o)), "{params}: {p}");
-            h.app.run(&command, sent.clone()).unwrap();
+            h.app.run(&command, sent).unwrap();
+            let d = crate::dialogs::for_feature(&h.app, id, None).unwrap();
+            assert!(matches!(d.kind, Kind::SolidSweep { axis: 0, .. }), "{placed}: X picked for {params}: {:?}", axis_of(&h, id));
         }
     }
 }

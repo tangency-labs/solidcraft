@@ -8,7 +8,7 @@
 use cad_values::Vec3;
 use serde_json::Value;
 use solidcraft_doc::expr::Kind;
-use solidcraft_doc::{BodyName, FeatureKind, SketchId, SolidSweepMotion};
+use solidcraft_doc::{BodyName, Expr, FeatureKind, Mat, SketchId, SolidSweepMotion};
 
 use super::CommandSpec;
 use super::features::{
@@ -24,6 +24,7 @@ const SOLID_SWEEP_CONTRACT: TypedContract<SolidSweepParams> = TypedContract::new
 
 const HELP: &str = concat!(
     "The kernel builds the swept volume exactly or refuses what it cannot sweep yet by name. \
+Directions, axes and origins are the world's, in a new sweep and in timeline.redefine alike. \
 tool: body (the body carried; it stays as it is); motion?: path|slide|turn|screw (default path); \
 path: path_sketch: sketch; path: [curve ids in order] (the tool's points follow the path from where the tool is, without turning: a ball, \
 or a solid of revolution upright along a path in a plane square to its axis; a path that bends tighter than the tool or comes back \
@@ -125,4 +126,38 @@ fn solid_sweep_body(s: &mut Session, p: &Value) -> Result<Value> {
             target_features,
         },
     )
+}
+
+/// An edited sweep whose direction or axis, or whose point on it, is sent back as it is shown (the
+/// saved one in the world, `frame` its component's) keeps the saved one to the letter: mapped out
+/// to the world and back it would pick up rounding at every edit, and an expression would come
+/// back written out longer.
+pub(super) fn keep_saved_axis(frame: &Mat, before: &FeatureKind, after: &mut FeatureKind) {
+    let Some(inverse) = solidcraft_doc::mat_inverse(frame).filter(|_| !solidcraft_doc::is_identity(frame)) else { return };
+    let mut shown = before.clone();
+    shown.transform_geometry(frame);
+    shown.transform_geometry(&inverse);
+    let (
+        FeatureKind::SolidSweep { axis: was_axis, origin: was_origin, .. },
+        FeatureKind::SolidSweep { axis: shown_axis, origin: shown_origin, .. },
+        FeatureKind::SolidSweep { axis, origin, .. },
+    ) = (before, &shown, after)
+    else {
+        return;
+    };
+    if same_numbers(axis, shown_axis, 1e-12) {
+        axis.clone_from(was_axis);
+    }
+    if same_numbers(origin, shown_origin, 1e-9) {
+        origin.clone_from(was_origin);
+    }
+}
+
+/// Whether `a` and `b` are the same three expressions: plain numbers to within `rounding`, any
+/// other word for word.
+fn same_numbers(a: &[Expr; 3], b: &[Expr; 3], rounding: f64) -> bool {
+    a.iter().zip(b).all(|(a, b)| match (a.trim().parse::<f64>(), b.trim().parse::<f64>()) {
+        (Ok(a), Ok(b)) => (a - b).abs() <= rounding,
+        _ => a.trim() == b.trim(),
+    })
 }

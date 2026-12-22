@@ -216,9 +216,10 @@ fn solid_sweep_motion_index(m: solidcraft_engine::doc::SolidSweepMotion) -> usiz
 /// mean the world's own axes.
 fn world_axis_index(motion: usize, d: &solidcraft_engine::doc::DirExpr, origin: &solidcraft_engine::doc::PointExpr) -> usize {
     let turns = motion >= 2;
-    // What a turned component's frame rounds in the way there and back (a cosine of 6e-17).
+    // What a moved component's frame rounds on the way there and back, as a direction and in mm.
     const ROUNDING: f64 = 1e-12;
-    if turns && !origin.iter().all(|c| c.as_str().trim().parse::<f64>().is_ok_and(|v| v.abs() <= ROUNDING)) {
+    const ROUNDING_MM: f64 = 1e-9;
+    if turns && !origin.iter().all(|c| c.as_str().trim().parse::<f64>().is_ok_and(|v| v.abs() <= ROUNDING_MM)) {
         return SAVED_AXIS;
     }
     let Some(v) = solidcraft_engine::doc::literal_dir(d) else { return SAVED_AXIS };
@@ -10870,7 +10871,11 @@ fn geometry_to_world(s: &Session, f: &mut solidcraft_engine::doc::Feature) {
         FeatureKind::Pattern { pattern: PatternKind::Rectangular { .. } | PatternKind::Circular { .. }, .. } | FeatureKind::SolidSweep { .. }
     );
     if f.component != 0 && in_component {
-        f.kind.transform_geometry(&feature_frame(s, f.component));
+        let frame = feature_frame(s, f.component);
+        // A component that isn't moved leaves a sweep's expressions as they are written.
+        if !solidcraft_engine::doc::is_identity(&frame) {
+            f.kind.transform_geometry(&frame);
+        }
     }
 }
 
