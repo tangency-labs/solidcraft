@@ -6034,6 +6034,21 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         // Preserve `unretried` for any feature so a live preview can retry certified (#29568).
         return Err(if blend || res.unretried { EngineError::of_feature(res, e) } else { EngineError::Other(e) });
     }
+    // The pieces of a joined Pattern whose copies touch keep their names when other copies are
+    // skipped: the trial has the pieces now, and is built again with the names moved.
+    if matches!(old.kind, FeatureKind::Pattern { join: true, .. }) && params.get("body_name").is_none() && params.get("body_names").is_none() {
+        let pieces = |s: &Session| {
+            let r = s.model.result(id).filter(|r| r.error.is_none() && !r.skipped)?;
+            Some((r.state.bodies.iter().filter(|b| b.feature == id).count(), r.state.pattern_body_layout(id).cloned()))
+        };
+        if let (Some((was, was_at)), Some((now, now_at))) = (pieces(s), pieces(&trial))
+            && let Some(f) = trial.doc_mut().feature_mut(id)
+            && f.move_touching_names((was, was_at.as_ref()), (now, now_at.as_ref()))
+        {
+            built_alone += trial.model.last_recomputed;
+            trial.refresh();
+        }
+    }
     // What this edit rebuilt: the trial computed the edited feature and the features after it. The
     // session's evaluation below only takes those results from what the trial kept, so its own
     // counters read as "nothing was rebuilt" (#5694).

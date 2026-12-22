@@ -7304,6 +7304,46 @@ impl Feature {
         layout?.made_slots.get(..made)
     }
 
+    /// Let the pieces of this pattern's Join keep their names, and so the later steps on them, when an
+    /// edit changes which copies are skipped while the copies touch before and after it. `before` and
+    /// `after` are the number of pieces and their layout (`None`: no copy skipped). Piece k goes
+    /// from the place of the k-th copy made to that of the k-th made now, and the two places swap
+    /// their names, so the edit back swaps them back. Whether any name moved.
+    pub fn move_touching_names(
+        &mut self,
+        before: (usize, Option<&crate::PatternBodyLayout>),
+        after: (usize, Option<&crate::PatternBodyLayout>),
+    ) -> bool {
+        if !self.pattern_names_by_place || !matches!(&self.kind, FeatureKind::Pattern { join: true, bodies, .. } if bodies.len() < 2) {
+            return false;
+        }
+        let Some(copies) = before.1.or(after.1).map(|layout| layout.copies_per_source) else { return false };
+        let places = |layout: Option<&crate::PatternBodyLayout>| layout.map_or_else(|| (0..copies).collect(), |l| l.made_slots.clone());
+        let (from, to): (Vec<usize>, Vec<usize>) = (places(before.1), places(after.1));
+        let touch = |made: usize, places: &[usize]| made > 0 && made < places.len();
+        if from == to || !touch(before.0, &from) || !touch(after.0, &to) {
+            return false;
+        }
+        let Some(len) = from.iter().chain(&to).max().map(|last| last.saturating_add(1)) else { return false };
+        for names in [&mut self.body_names, &mut self.requested_body_names] {
+            // Names no one asked for are not stored as asked for.
+            if !names.is_empty() && names.len() < len {
+                names.resize(len, String::new());
+            }
+        }
+        let mut moved = false;
+        for (&x, &y) in from.iter().take(before.0).zip(&to).filter(|(x, y)| x != y) {
+            for names in [&mut self.body_names, &mut self.requested_body_names] {
+                if x < names.len() && y < names.len() {
+                    names.swap(x, y);
+                    moved = true;
+                }
+            }
+        }
+        self.requested_body_names = Self::requests(&self.requested_body_names);
+        moved
+    }
+
     /// Store the names `made` of pieces some of whose copies touch in those of their places that
     /// hold no name yet, and give their places. `None` while none touch.
     pub fn pin_touching_names(&mut self, made: &[String], layout: Option<&crate::PatternBodyLayout>) -> Option<Vec<usize>> {

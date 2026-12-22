@@ -272,3 +272,51 @@ fn a_piece_renamed_while_the_copies_touch_keeps_its_name_when_they_are_apart() {
         }
     }
 }
+
+/// Five 40 x 40 x 5 plates, copy 2 skipped, moved together until copies 3 to 5 are one piece, which
+/// is moved up by 20. The piece keeps its name and the move when its first copy is skipped too, or
+/// skipped in place of copy 2, and once the skip is off again. Apart, name and move stay with the
+/// copy that has them. The same with the piece renamed first.
+#[test]
+fn a_piece_keeps_its_name_and_move_when_its_first_copy_is_skipped_while_the_copies_touch() {
+    let row = |skip: Value, spacing: u32| json!({"features": ["PlateBox"], "dir1": [1, 0, 0], "count1": 5, "spacing1": spacing, "join": true, "skip": skip, "name": "Row"});
+    for name in ["Plate (2)", "End"] {
+        let start = || {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0], "name": "PlateBox", "body_name": "Plate"}));
+            run(&mut s, "solid.pattern.rectangular", row(json!([2]), 100));
+            run(&mut s, "timeline.redefine", json!({"feature": "Row", "command": "solid.pattern.rectangular", "params": row(json!([2]), 40)}));
+            if name != "Plate (2)" {
+                run(&mut s, "body.rename", json!({"body": "Plate (2)", "name": name}));
+            }
+            run(&mut s, "solid.move", json!({"bodies": [name], "translate": [0, 0, 20], "name": "Lift"}));
+            s
+        };
+        // The piece moved up: its name and its two ends along x.
+        let lifted = |s: &mut Session, skip: Value, spacing: u32| {
+            run(s, "timeline.redefine", json!({"feature": "Row", "command": "solid.pattern.rectangular", "params": row(skip, spacing)}));
+            assert!(s.model.results.iter().all(|r| r.error.is_none()), "{:?}", s.model.results);
+            let m = run(s, "inspect.measure", json!({}));
+            let at = |b: &Value, end: &str, axis: usize| b["bbox"][end][axis].as_f64().unwrap().round() as i64;
+            let up: Vec<_> = m["bodies"].as_array().unwrap().iter().filter(|b| at(b, "min", 2) == 20).collect();
+            up.iter().map(|b| (b["name"].as_str().unwrap().to_string(), at(b, "min", 0), at(b, "max", 0))).collect::<Vec<_>>()
+        };
+        let is = |from: i64, to: i64| vec![(name.to_string(), from, to)];
+        // Copy 3 skipped too, the copies apart, then copy 3 back.
+        let mut s = start();
+        assert_eq!(lifted(&mut s, json!([2, 3]), 40), is(120, 200), "copy 3 skipped");
+        run(&mut s, "edit.undo", json!({}));
+        assert_eq!(lifted(&mut s, json!([2]), 100), is(200, 240), "undone and apart");
+        let mut s = start();
+        assert_eq!(lifted(&mut s, json!([2, 3]), 40), is(120, 200), "copy 3 skipped");
+        assert_eq!(lifted(&mut s, json!([2, 3]), 100), is(300, 340), "copy 3 skipped, apart");
+        assert_eq!(lifted(&mut s, json!([2]), 100), is(300, 340), "copy 3 back, apart");
+        // The skip on copy 3 off again while the copies touch, or moved there from copy 2 and back.
+        for (skip, to) in [(json!([2, 3]), is(120, 200)), (json!([3]), is(120, 200))] {
+            let mut s = start();
+            assert_eq!(lifted(&mut s, skip.clone(), 40), to, "{skip}");
+            assert_eq!(lifted(&mut s, json!([2]), 40), is(80, 200), "{skip}, then copy 3 back");
+            assert_eq!(lifted(&mut s, json!([2]), 100), is(200, 240), "{skip}, then copy 3 back, apart");
+        }
+    }
+}
