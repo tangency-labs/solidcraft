@@ -10,6 +10,7 @@
 use solidcraft_geom::prelude::*;
 use std::collections::BTreeSet;
 
+use solidcore_ops::attempts;
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_ops::eval_surface::ExactSurface;
 use solidcore_record::Vec3;
@@ -194,9 +195,11 @@ pub fn fillet_g2(body: &Body, edges: &[Vec3], radius: f64) -> Result<Body> {
 pub(crate) fn or_carried_on(plain: Result<Body>, body: &Body, edges: &[Vec3], reach: f64, blend: impl Fn(&Body) -> Result<Body>) -> Result<Body> {
     match (plain, edges) {
         (Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })), [pick]) => {
-            concave_overflow_round(body, *pick, reach, blend)?.ok_or(e)
+            attempts::run_opt("app.carried_on.concave_overflow_round", || concave_overflow_round(body, *pick, reach, blend))?.ok_or(e)
         }
-        (Err(e), [_, _, ..]) if loop_may_carry(&e) => concave_loop_round(body, edges, reach, blend)?.ok_or(e),
+        (Err(e), [_, _, ..]) if loop_may_carry(&e) => {
+            attempts::run_opt("app.carried_on.concave_loop_round", || concave_loop_round(body, edges, reach, blend))?.ok_or(e)
+        }
         (plain, _) => plain,
     }
 }
@@ -206,7 +209,11 @@ pub(crate) fn or_carried_on(plain: Result<Body>, body: &Body, edges: &[Vec3], re
 /// don't see but which show as holes in the model. A fillet either closes the solid or is
 /// refused. Faces of `input` that crossed already and that the fillet carried over unchanged
 /// (a sliver an earlier boolean left far from the rounds, #1488) are not the fillet's doing.
+/// A result whose enclosed volume is not positive is refused as too large ([`inside_out`]).
 fn closed(input: &Body, b: Body) -> Result<Body> {
+    if inside_out(input, &b) {
+        return Err(too_large("the rounds are too large for the body: they would turn it inside out"));
+    }
     let after = b.crossed_faces()?;
     if after.is_empty() {
         return Ok(b);
@@ -221,6 +228,22 @@ fn closed(input: &Body, b: Body) -> Result<Body> {
     }
 }
 
+/// Whether the blend of a solid `input` gave `b` with no positive enclosed volume: two rounds
+/// that each overflow both their faces and meet past them can come back turned inside out, with
+/// no error and no crossed face (#33882). The volume is [`crate::measure_mass`]'s, which the body
+/// keeps, so a later measure reuses it. That measure refuses a volume that is not positive; its
+/// signed volume then decides. A sheet's blend, and a body whose volume cannot be measured at
+/// all, are left to the other checks.
+fn inside_out(input: &Body, b: &Body) -> bool {
+    if input.is_mesh() || input.is_surface() {
+        return false;
+    }
+    match crate::measure_mass(b) {
+        Ok(m) => m.volume <= 0.0,
+        Err(_) => b.ops_body().and_then(|form| form.0.volume(solidcraft_smlib::MEASURE_ACCURACY).ok()).is_some_and(|v| v <= 0.0),
+    }
+}
+
 pub use solidcraft_kernel_api::FilletOverflow;
 pub use solidcraft_kernel_api::FilletTurn;
 
@@ -232,6 +255,26 @@ pub fn fillet_overflow_scope(overflow: FilletOverflow) -> solidcraft_smlib::Over
         FilletOverflow::KeepEdges => solidcraft_smlib::Overflow::KeepEdges,
         FilletOverflow::RollPast => solidcraft_smlib::Overflow::RollPast,
     })
+}
+
+pub use solidcraft_kernel_api::ChamferCorner;
+
+/// Every equal chamfer this thread makes closes a corner where every edge meeting it is
+/// chamfered as `corner` says until the returned scope is dropped (with none held,
+/// [`ChamferCorner::Mitre`], as chamfers were built before the choice, #14244).
+pub fn chamfer_corner_scope(corner: ChamferCorner) -> solidcraft_smlib::ChamferCornerScope {
+    solidcraft_smlib::chamfer_corner_scope(match corner {
+        ChamferCorner::Mitre => solidcraft_smlib::ChamferCorner::Mitre,
+        ChamferCorner::Facet => solidcraft_smlib::ChamferCorner::Facet,
+    })
+}
+
+/// Every chamfer this thread makes until the returned scope is dropped is made as chamfers saved
+/// before their sizes were measured exactly were built, where `as_before`: a knife edge (two
+/// faces tangent along it, folded back on each other) by the ball, the chord between the
+/// contacts of the ball of radius the distance. With none held, the sizes asked.
+pub fn chamfers_as_before_scope(as_before: bool) -> solidcore_ops::ChamfersAsBeforeScope {
+    solidcore_ops::chamfers_as_before(as_before)
 }
 
 /// Constant-radius fillet of the edges nearest to the given points. A radius too large for the
@@ -260,23 +303,30 @@ pub(crate) fn fillet_turning(body: &Body, edges: &[Vec3], radius: f64, turn: Fil
 pub fn fillet_removing(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
     let _span = solidcraft_profile::span("kernel", "fillet");
     body.require_brep("fillet")?;
-    match fillet_carrying(body, edges, radius, turn) {
+    let mut op = attempts::begin("app.fillet");
+    op.note("picks", &edges.len());
+    op.note("radius", &radius);
+    op.note("turn", &format_args!("{turn:?}"));
+    let out = match fillet_carrying(body, edges, radius, turn) {
         Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => Err(e),
         Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) if edges.len() > 1 => {
             if crate::watch::cancelled() {
                 return Err(crate::watch::cancelled_error("fillet"));
             }
-            or_refused(e, || lone_rounds_in_turn(body, edges, radius, turn))
+            or_refused(e, || attempts::run_opt("app.fillet.lone_rounds_in_turn", || lone_rounds_in_turn(body, edges, radius, turn)))
         }
         out => out,
-    }
+    };
+    op.end(&out);
+    out
 }
 
 /// [`fillet_removing`] in one go: SMLib's rounds of `edges`, or where it refuses them, the round
 /// of a single edge or of a closed loop carried on past its flat face.
 fn fillet_carrying(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -> Result<(Body, Vec<Vec3>)> {
-    match crate::blend_smlib::fillet_removing(body, edges, radius, turn) {
-        Ok((b, gone)) => Ok((closed(body, b)?, gone)),
+    let first = attempts::run("app.fillet.smlib", || crate::blend_smlib::fillet_removing(body, edges, radius, turn));
+    match first {
+        Ok((b, gone)) => Ok((attempts::run("app.fillet.closed_check", || closed(body, b))?, gone)),
         Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => Err(e),
         // Just past the largest round that fits, SMLib fails it as an operation (its status 1001)
         // rather than sizing it as too large, as it does the chamfer ([`chamfer_carrying_face`]).
@@ -285,15 +335,23 @@ fn fillet_carrying(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) -
                 if crate::watch::cancelled() {
                     return Err(crate::watch::cancelled_error("fillet"));
                 }
-                or_refused(e, || concave_overflow_round(body, *pick, radius, |carried| crate::blend_smlib::fillet(carried, &[*pick], radius, turn)))
-                    .map(|b| (b, Vec::new()))
+                or_refused(e, || {
+                    attempts::run_opt("app.fillet.concave_overflow_round", || {
+                        concave_overflow_round(body, *pick, radius, |carried| crate::blend_smlib::fillet(carried, &[*pick], radius, turn))
+                    })
+                })
+                .map(|b| (b, Vec::new()))
             }
             _ if loop_may_carry(&e) => {
                 if crate::watch::cancelled() {
                     return Err(crate::watch::cancelled_error("fillet"));
                 }
-                or_refused(e, || concave_loop_round(body, edges, radius, |carried| crate::blend_smlib::fillet(carried, edges, radius, turn)))
-                    .map(|b| (b, Vec::new()))
+                or_refused(e, || {
+                    attempts::run_opt("app.fillet.concave_loop_round", || {
+                        concave_loop_round(body, edges, radius, |carried| crate::blend_smlib::fillet(carried, edges, radius, turn))
+                    })
+                })
+                .map(|b| (b, Vec::new()))
             }
             _ => Err(e),
         },
@@ -376,7 +434,7 @@ fn lone_rounds_in_turn(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTur
         {
             return Ok(None);
         }
-        let (next, step_gone) = match fillet_carrying(&out, at, radius, turn) {
+        let (next, step_gone) = match attempts::run("app.fillet.lone_rounds_step", || fillet_carrying(&out, at, radius, turn)) {
             Ok(step) => step,
             Err(e) if solidcraft_smlib::stop::current().is_some_and(|s| s.is_stopped()) => {
                 return Err(if e.to_string().contains("cancelled") { e } else { crate::watch::cancelled_error("fillet") });
@@ -753,7 +811,7 @@ fn filled_past_rim_steps(body: &Body, picks: &[Vec3], reach: f64, blend: impl Fn
 
 /// What a refusal of a setback too short for its corner says before the least that builds (in
 /// mm): SMLib certifies the corner's fill convex only from that setback on ([`fillet_setback`]).
-pub const SETBACK_AT_LEAST: &str = "the smallest setback that builds is ";
+pub use solidcraft_kernel_api::op_values::SETBACK_AT_LEAST;
 
 /// [`fillet`] with corner setbacks: each `(at, distance)` sets back the corner at the vertex
 /// nearest `at`, a vertex where every edge is rounded, so its patch starts `distance` along
@@ -1016,7 +1074,7 @@ pub fn fillet_max(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn) ->
 /// largest radius the refusal of `radius` named ([`named_fit`]), tried first.
 pub fn fillet_max_why(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, hint: Option<f64>) -> Result<FitSearch> {
     let _span = solidcraft_profile::span("kernel", "fillet_max");
-    largest_that_fits(radius, hint, |r| fillet_turning(body, edges, r, turn))
+    attempts::run("app.fit.fillet_max", || largest_that_fits(radius, hint, |r| fillet_turning(body, edges, r, turn)))
 }
 
 /// [`fillet_max`] for an equal-distance chamfer of these edges: the largest distance below
@@ -1029,7 +1087,7 @@ pub fn chamfer_max(body: &Body, edges: &[Vec3], distance: f64) -> Result<Option<
 /// for [`fillet_max_why`].
 pub fn chamfer_max_why(body: &Body, edges: &[Vec3], distance: f64, hint: Option<f64>) -> Result<FitSearch> {
     let _span = solidcraft_profile::span("kernel", "chamfer_max");
-    largest_that_fits(distance, hint, |d| chamfer(body, edges, d))
+    attempts::run("app.fit.chamfer_max", || largest_that_fits(distance, hint, |d| chamfer(body, edges, d)))
 }
 
 /// The largest scale below 1 (to three significant digits) of both of a two-sided chamfer's
@@ -1040,13 +1098,16 @@ pub fn chamfer_max_why(body: &Body, edges: &[Vec3], distance: f64, hint: Option<
 /// a candidate that builds says it was its size (#18545).
 pub fn chamfer_sides_max_why(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<FitSearch> {
     let _span = solidcraft_profile::span("kernel", "chamfer_sides_max");
-    largest_that_fits(1.0, None, |scale| {
+    let a = attempts::begin("app.fit.chamfer_sides_max");
+    let out = largest_that_fits(1.0, None, |scale| {
         let side = match side {
             ChamferSide::Distance(d2) => ChamferSide::Distance(d2 * scale),
             angle => angle,
         };
         chamfer_sides_carrying_face(body, edges, d1 * scale, side, flip)
-    })
+    });
+    a.end(&out);
+    out
 }
 
 /// What [`largest_that_fits`] found (kernel-api's copy of [`solidcore_ops::FitSearch`]): the
@@ -1086,7 +1147,10 @@ fn largest_that_fits_within(size: f64, hint: Option<f64>, blend: impl Fn(f64) ->
         }
         // A candidate fits only as a body SMLib's check accepts: each is checked as it is built,
         // whatever the evaluation's validation mode (`crate::validation`).
+        let mut a = attempts::begin("app.fit.candidate");
+        a.note("size", &at);
         let outcome = crate::validation::validating(crate::Validation::EachStep, || blend(at)).0;
+        a.end(&outcome);
         // Cancelled while the candidate ran: its failure says nothing of its size.
         if crate::watch::cancelled() {
             return Err(cancelled());
@@ -1117,7 +1181,7 @@ fn largest_that_fits_within(size: f64, hint: Option<f64>, blend: impl Fn(f64) ->
 pub fn fillet_max_each(body: &Body, edges: &[Vec3], radius: f64, turn: FilletTurn, hint: Option<f64>) -> Result<Option<(Vec<f64>, Body)>> {
     let _span = solidcraft_profile::span("kernel", "fillet_max_each");
     // A search of sizes: its refusals name solidcore's estimates ([`largest_that_fits`]).
-    solidcore_ops::with_estimated_sizes(|| fillet_max_each_estimated(body, edges, radius, turn, hint))
+    attempts::run("app.fit.fillet_max_each", || solidcore_ops::with_estimated_sizes(|| fillet_max_each_estimated(body, edges, radius, turn, hint)))
 }
 
 /// [`fillet_max_each`], under [`solidcore_ops::with_estimated_sizes`].
@@ -1131,7 +1195,7 @@ fn fillet_max_each_estimated(body: &Body, edges: &[Vec3], radius: f64, turn: Fil
     let mut searches = 0;
     for g in &groups {
         let pts: Vec<Vec3> = g.iter().filter_map(|i| edges.get(*i).copied()).collect();
-        let r = match fillet_turning(body, &pts, radius, turn) {
+        let r = match attempts::run("app.fit.group_probe", || fillet_turning(body, &pts, radius, turn)) {
             Ok(_) => continue,
             Err(KernelError::TooLarge(why)) if searches < MAX_SEARCHES => {
                 searches += 1;
@@ -1440,18 +1504,30 @@ pub fn chamfer_end(body: &Body, end: &solidcraft_kernel_api::EndChamfer) -> Resu
 /// fits ([`chamfer_max_why`]) uses [`chamfer`], without it. The two-distance and
 /// distance-and-angle forms are carried on by [`chamfer_sides_carrying_face`].
 pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
-    match chamfer(body, edges, distance) {
+    let mut op = attempts::begin("app.chamfer");
+    op.note("picks", &edges.len());
+    op.note("distance", &distance);
+    let out = chamfer_carrying_face_tried(body, edges, distance);
+    op.end(&out);
+    out
+}
+
+/// [`chamfer_carrying_face`], each path it tries recorded ([`attempts`]).
+fn chamfer_carrying_face_tried(body: &Body, edges: &[Vec3], distance: f64) -> Result<Body> {
+    match attempts::run("app.chamfer.smlib", || chamfer(body, edges, distance)) {
         // Just past the largest that fits, SMLib fails the chamfer as an operation (its status
         // 1001) rather than sizing it as too large; the error kinds say no more than that.
         Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => or_refused(e, || {
             if let [pick] = edges
-                && let Some(b) = concave_overflow_round(body, *pick, distance, |carried| chamfer(carried, &[*pick], distance))?
+                && let Some(b) = attempts::run_opt("app.chamfer.concave_overflow_round", || {
+                    concave_overflow_round(body, *pick, distance, |carried| chamfer(carried, &[*pick], distance))
+                })?
             {
                 return Ok(Some(b));
             }
             // (#2695) a concave chamfer whose leg stands proud of the outside surface past the
             // walls' rims, clipped there
-            filled_past_rim(body, edges, distance, |carried| chamfer(carried, edges, distance))
+            attempts::run_opt("app.chamfer.filled_past_rim", || filled_past_rim(body, edges, distance, |carried| chamfer(carried, edges, distance)))
         }),
         plain => plain,
     }
@@ -1468,7 +1544,18 @@ pub fn chamfer_carrying_face(body: &Body, edges: &[Vec3], distance: f64) -> Resu
 /// is another body, whose edge may list its two faces the other way round, so there the chamfer
 /// is asked along that face's normal, which only that face leans along.
 pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Body> {
-    match chamfer_sides(body, edges, d1, side, flip) {
+    let mut op = attempts::begin("app.chamfer_sides");
+    op.note("picks", &edges.len());
+    op.note("d1", &d1);
+    op.note("side", &format_args!("{side:?}"));
+    let out = chamfer_sides_carrying_face_tried(body, edges, d1, side, flip);
+    op.end(&out);
+    out
+}
+
+/// [`chamfer_sides_carrying_face`], each path it tries recorded ([`attempts`]).
+fn chamfer_sides_carrying_face_tried(body: &Body, edges: &[Vec3], d1: f64, side: ChamferSide, flip: bool) -> Result<Body> {
+    match attempts::run("app.chamfer_sides.smlib", || chamfer_sides(body, edges, d1, side, flip)) {
         // As the equal chamfer: past its face SMLib refuses it as too large, and just past the
         // largest that fits it fails it as an operation (its status 1001).
         Err(e @ (KernelError::TooLarge(_) | KernelError::Failed(_) | KernelError::Wrapper { .. })) => {
@@ -1485,8 +1572,10 @@ pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: C
                 if let [pick] = edges {
                     // Deliberate: where the first face cannot be told, SMLib's refusal stands.
                     let Some(first) = first_face_normal(body, *pick, flip) else { return Ok(None) };
-                    if let Some(b) = concave_overflow_round(body, *pick, reach, |carried| {
-                        crate::blend_smlib::chamfer_sides_along(carried, &[*pick], d1, side, first)
+                    if let Some(b) = attempts::run_opt("app.chamfer_sides.concave_overflow_round", || {
+                        concave_overflow_round(body, *pick, reach, |carried| {
+                            crate::blend_smlib::chamfer_sides_along(carried, &[*pick], d1, side, first)
+                        })
                     })? {
                         return Ok(Some(b));
                     }
@@ -1496,7 +1585,9 @@ pub fn chamfer_sides_carrying_face(body: &Body, edges: &[Vec3], d1: f64, side: C
                 // same surfaces, so each edge's first face on `body` is found there by its own
                 // normal ([`first_directions`]); where it cannot be told, SMLib's refusal stands.
                 let Some(firsts) = first_directions(body, edges, flip, true) else { return Ok(None) };
-                filled_past_rim(body, edges, reach, |carried| crate::blend_smlib::chamfer_sides_each_along(carried, edges, d1, side, &firsts))
+                attempts::run_opt("app.chamfer_sides.filled_past_rim", || {
+                    filled_past_rim(body, edges, reach, |carried| crate::blend_smlib::chamfer_sides_each_along(carried, edges, d1, side, &firsts))
+                })
             })
         }
         plain => plain,
@@ -2156,6 +2247,7 @@ mod tests {
     use super::*;
     use cad_geom::det::DetMath;
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+    use std::f64::consts::PI;
 
     /// A blend refused (code kind 6) whose fallback fails a call of its own (kind 7) on the way
     /// to building nothing keeps its own code, not the fallback's (#24567's review: a round of
@@ -2309,6 +2401,36 @@ mod tests {
         assert!(m.bbox.min.dist(before.bbox.min) < 1e-6 && m.bbox.max.dist(before.bbox.max) < 1e-6, "{:?}", m.bbox);
         let valid = crate::validity(&rounded);
         assert!(valid.ok(), "{valid:?}");
+    }
+
+    /// The rim of a slot whose end arcs come within 1.14 mm of the plate's side (#33563): its
+    /// edges close on themselves in one plane as a boss's foot does, but they are convex, so the
+    /// recipe for a foot, which keeps what the round adds, does not apply. A round of 1.5 mm is
+    /// refused for its size; some turned copies of this part came back unchanged as a success.
+    #[test]
+    fn the_rim_of_a_slot_is_not_rounded_as_a_boss_s_foot() {
+        let (half, r, y, top) = (1.25, 2.69, 26.17, 20.0);
+        let mut body = crate::box_solid(Vec3::new(-30.0, -30.0, 0.0), Vec3::new(30.0, 30.0, top)).unwrap();
+        let cuts = [
+            crate::cylinder(Vec3::new(-half, y, 8.0), Vec3::Z, r, 13.0).unwrap(),
+            crate::cylinder(Vec3::new(half, y, 8.0), Vec3::Z, r, 13.0).unwrap(),
+            crate::box_solid(Vec3::new(-half, y - r, 8.0), Vec3::new(half, y + r, 21.0)).unwrap(),
+        ];
+        for cut in &cuts {
+            body = crate::boolean(&body, cut, crate::BoolOp::Cut).unwrap().unwrap();
+        }
+        // every piece of the rim (the cuts split its arcs): the two lines and points along both arcs
+        let mut rim = vec![Vec3::new(0.0, y - r, top), Vec3::new(0.0, y + r, top)];
+        for k in -4..=4 {
+            let a = (f64::from(k) * 20.0 + 5.0).to_radians();
+            for side in [1.0, -1.0] {
+                rim.push(Vec3::new(side * (half + r * a.det_cos()), y + r * a.det_sin(), top));
+            }
+        }
+        let as_foot = concave_loop_round(&body, &rim, 1.5, |b| crate::blend_smlib::fillet(b, &rim, 1.5, FilletTurn::Mitre));
+        assert!(matches!(as_foot, Ok(None)), "{:?}", as_foot.map(|b| b.is_some()));
+        let refused = fillet_removing(&body, &rim, 1.5, FilletTurn::Mitre).map(|_| ());
+        assert!(matches!(refused, Err(KernelError::TooLarge(_))), "{refused:?}");
     }
 
     /// The pick on the boss's concave base edge of [`boss_on_rounded_plate`].
@@ -3605,6 +3727,125 @@ mod tests {
             }
         }
         assert_eq!(KernelError::Failed("SMLib chamfer: operation: the blend failed (status 1001): x".into()).wrapper_status(), None);
+    }
+
+    /// The integral of `f` over `[0, b]` (Simpson).
+    fn integral(b: f64, f: impl Fn(f64) -> f64) -> f64 {
+        let n = 2000;
+        let step = b / f64::from(n);
+        let weight = |i: i32| if i == 0 || i == n { 1.0 } else { f64::from(2 + 2 * (i % 2)) };
+        (0..=n).map(|i| weight(i) * f(step * f64::from(i))).sum::<f64>() * step / 3.0
+    }
+
+    /// The area of the disc of radius `rho` on the near side of a line `gap` from its centre.
+    fn disc_within(rho: f64, gap: f64) -> f64 {
+        let past = if rho <= gap { 0.0 } else { rho * rho * (gap / rho).det_acos() - gap * (rho * rho - gap * gap).sqrt() };
+        PI * rho * rho - past
+    }
+
+    /// What a round of `f` takes off the rim of a hole of radius `r` whose axis is `gap` from the
+    /// plate's side: over the depth `f (1 - cos a)`, the disc the round leaves less the hole's.
+    fn open_rim_round(r: f64, gap: f64, f: f64) -> f64 {
+        integral(PI / 2.0, |a| (disc_within(r + f - f * a.det_sin(), gap) - disc_within(r, gap)) * f * a.det_sin())
+    }
+
+    /// `plate` less `tool`, as modelled and as a STEP file of it gives it back.
+    fn cut_and_read_back(plate: &Body, tool: &Body) -> [(&'static str, Body); 2] {
+        let built = crate::boolean(plate, tool, crate::BoolOp::Cut).unwrap().unwrap();
+        let read = crate::step_import(&crate::step_export(&[&built], "test").unwrap()).unwrap().bodies.remove(0).body;
+        [("modelled", built), ("after STEP", read)]
+    }
+
+    /// The blend of the rim through `pick` is a sound body, `taken` smaller than `body`.
+    fn assert_rim_blend(case: &str, body: &Body, pick: Vec3, taken: f64, blend: impl Fn(&Body, &[Vec3]) -> Result<Body>) {
+        let rim = tangent_chain(body, &[pick]).unwrap();
+        let blended = blend(body, &rim).unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert!(blended.validity().is_empty(), "{case}: {:?}", blended.validity());
+        let off = crate::measure(body).unwrap().volume - crate::measure(&blended).unwrap().volume;
+        assert!((off - taken).abs() < 1e-4, "{case}: {off} for {taken}");
+    }
+
+    /// Every case of #32012: the rim of a ball's pocket and of a hole open at the plate's side,
+    /// blended past that side, on either side of the plate. After STEP the blend was refused where
+    /// the rim's split lies on the stretch past the side (y > 0); the other side built.
+    #[test]
+    fn a_rim_s_blend_past_the_plate_s_side_builds_after_step_on_either_side() {
+        let r = 5.0_f64;
+        let plate = crate::box_solid(Vec3::new(-20.0, -15.0, 0.0), Vec3::new(20.0, 15.0, 10.0)).unwrap();
+        for side in [1.0, -1.0] {
+            // the pocket: its centre's y, the chamfer or round
+            for (y, size) in [(9.0, 2.0), (9.0, 1.0), (9.0, 1.1), (9.0, 3.0), (8.0, 2.0), (8.1, 2.0), (8.5, 2.0), (9.9, 2.0)] {
+                let gap = 15.0 - y;
+                let ball = crate::sphere(Vec3::new(0.0, side * y, 10.0), r).unwrap();
+                let in_ball = |z: f64| PI * (r * r - z * z);
+                // the chamfer's cone, from `r + size` on the face to `size` along the ball
+                let turn = 2.0 * (size / (2.0 * r)).det_asin();
+                let (deep, foot) = (r * turn.det_sin(), r * turn.det_cos());
+                let cone = integral(deep, |z| disc_within(r + size - (r + size - foot) * z / deep, gap) - in_ball(z));
+                // the round's ring, from `contact` on the face to where it touches the ball
+                let contact = ((r + size) * (r + size) - size * size).sqrt();
+                let ring = integral((size / (r + size)).det_acos(), |a| {
+                    (disc_within(contact - size * a.det_sin(), gap) - in_ball(size * (1.0 - a.det_cos()))) * size * a.det_sin()
+                });
+                for (from, body) in cut_and_read_back(&plate, &ball) {
+                    let pick = Vec3::new(0.0, side * (y - r), 10.0);
+                    let case = format!("pocket at y = {}, {size}, {from}", side * y);
+                    assert_rim_blend(&format!("chamfer, {case}"), &body, pick, cone, |b, e| chamfer(b, e, size));
+                    assert_rim_blend(&format!("round, {case}"), &body, pick, ring, |b, e| fillet(b, e, size));
+                }
+            }
+            let hole = crate::cylinder(Vec3::new(0.0, side * 11.0, -1.0), Vec3::Z, r, 12.0).unwrap();
+            let cone = integral(2.0, |z| disc_within(r + 2.0 - z, 4.0) - disc_within(r, 4.0));
+            for (from, body) in cut_and_read_back(&plate, &hole) {
+                let pick = Vec3::new(0.0, side * (11.0 - r), 10.0);
+                let case = format!("hole at y = {}, {from}", side * 11.0);
+                assert_rim_blend(&format!("chamfer, {case}"), &body, pick, cone, |b, e| chamfer(b, e, 2.0));
+                assert_rim_blend(&format!("round, {case}"), &body, pick, open_rim_round(r, 4.0, 2.0), |b, e| fillet(b, e, 2.0));
+            }
+        }
+    }
+
+    /// Every case of #31895: the rim of a hole open at a plate's side is two arcs, split 35.13
+    /// degrees from the side's direction. After STEP its round was refused where the longer arc
+    /// sweeps 180 to 192 degrees.
+    #[test]
+    fn an_open_hole_s_rim_rounds_after_step_whatever_its_longer_arc_sweeps() {
+        let plate = crate::box_solid(Vec3::new(-30.0, -30.0, 0.0), Vec3::new(30.0, 30.0, 10.0)).unwrap();
+        let split = 0.575_405_612_260_173_8_f64.det_atan2(0.817_868_193_157_977_1);
+        for r in [3.0, 8.0, 20.0] {
+            for sweep in [170.0_f64, 178.0, 179.9, 180.1, 182.0, 185.0, 188.0, 190.0, 192.0, 193.0, 194.0, 196.0, 200.0, 210.0] {
+                let gap = r * (PI + split - sweep.to_radians()).det_cos();
+                let hole = crate::cylinder(Vec3::new(gap - 30.0, 0.0, 6.0), Vec3::Z, r, 5.0).unwrap();
+                for (from, body) in cut_and_read_back(&plate, &hole) {
+                    let case = format!("radius {r}, longer arc {sweep} degrees, {from}");
+                    let pick = Vec3::new(gap - 30.0 + r, 0.0, 10.0);
+                    assert_rim_blend(&case, &body, pick, open_rim_round(r, gap, 0.3), |b, e| fillet(b, e, 0.3));
+                }
+            }
+        }
+        // a hole of radius 8 on an axis 7 from each side, blind and through
+        let (r, gap) = (8.0, 7.0);
+        for out in [-Vec3::X, Vec3::X, -Vec3::Y, Vec3::Y] {
+            for floor in [6.0, -1.0] {
+                let at = out * (30.0 - gap);
+                let hole = crate::cylinder(Vec3::new(at.x, at.y, floor), Vec3::Z, r, 11.0 - floor).unwrap();
+                for (from, body) in cut_and_read_back(&plate, &hole) {
+                    let case = format!("side {out:?}, from {floor} up, {from}");
+                    let on_rim = |z: f64| Vec3::new(at.x - out.x * r, at.y - out.y * r, z);
+                    for f in [0.01, 0.05, 0.1, 0.2, 0.5, 1.0] {
+                        assert_rim_blend(&format!("round {f}, {case}"), &body, on_rim(10.0), open_rim_round(r, gap, f), |b, e| fillet(b, e, f));
+                    }
+                    let cone = integral(0.5, |z| disc_within(r + 0.5 - z, gap) - disc_within(r, gap));
+                    assert_rim_blend(&format!("chamfer, {case}"), &body, on_rim(10.0), cone, |b, e| chamfer(b, e, 0.5));
+                    if floor > 0.0 {
+                        // the round at the floor fills its corner
+                        let filled =
+                            integral(PI / 2.0, |a| (disc_within(r, gap) - disc_within(r - 0.5 + 0.5 * a.det_sin(), gap)) * 0.5 * a.det_sin());
+                        assert_rim_blend(&format!("floor, {case}"), &body, on_rim(floor), -filled, |b, e| fillet(b, e, 0.5));
+                    }
+                }
+            }
+        }
     }
 
     /// A blend carried on past its flat face that fails at a step with a failed call of the

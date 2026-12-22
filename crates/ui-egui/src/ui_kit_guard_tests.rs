@@ -1171,7 +1171,7 @@ mod disclosure_artwork {
         )
         .unwrap();
         let mut expected = ColorImage::from_rgba_premultiplied([px as usize, px as usize], image.data());
-        for pixel in &mut expected.pixels {
+        for pixel in expected.pixels_mut() {
             *pixel = t.form_dim.gamma_multiply(f32::from(pixel.a()) / 255.0);
         }
         let texture = textures
@@ -1268,7 +1268,7 @@ mod disclosure_artwork {
             )
             .unwrap();
             let mut expected = ColorImage::from_rgba_premultiplied([size as usize, size as usize], expected.data());
-            for pixel in &mut expected.pixels {
+            for pixel in expected.pixels_mut() {
                 *pixel = Tokens::get().form_dim.gamma_multiply(f32::from(pixel.a()) / 255.0);
             }
             let mut textures = std::collections::HashMap::new();
@@ -1902,7 +1902,7 @@ fn package_tool_description_drives_export_options_without_desktop_widgets() {
 }
 
 const WINDOW_BODIES: &str = "render_workspace render_ui/ drawing_workspace forms_prototype/ params_dialog params_named
-    design_properties browser_canvas browser/point_clouds";
+    design_properties browser_canvas browser/point_clouds parts_gallery";
 
 /// Each production tool source has a ceiling on direct field/layout construction. A new
 /// tool module starts at zero. Counts are per function so moving a row to a helper cannot

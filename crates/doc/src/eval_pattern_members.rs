@@ -47,6 +47,7 @@ pub(super) fn source_keys(doc: &Document, vals: &BTreeMap<String, Value>, st: &M
         | FeatureKind::DeleteFace { .. }
         | FeatureKind::SheetFlange { .. }
         | FeatureKind::Stitch { form_seam: None, .. }
+        | FeatureKind::Remove { .. }
         | FeatureKind::TransformFace { .. } => Ok(vec![Some(PatternMemberKey::Stable(PatternMemberIdentity::Single))]),
         FeatureKind::Pattern { bodies, placements, .. } if !bodies.is_empty() => Ok(body_pattern_sources(st, src.id, bodies, placements)
             .into_iter()
@@ -69,7 +70,8 @@ pub(super) fn source_keys(doc: &Document, vals: &BTreeMap<String, Value>, st: &M
                 &mut None,
                 false,
             )?;
-            Ok(tool_keys(st, src, &tools))
+            // A new feature that makes one body is one member, as its copies are.
+            Ok(tool_keys(st, src, &one_body_tools(src, tools)?))
         }
     }
 }
