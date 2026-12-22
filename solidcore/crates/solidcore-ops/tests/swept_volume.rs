@@ -2434,15 +2434,15 @@ fn hollow_tools_carried_a_little_or_a_lot() {
         ],
     );
     let drilled = boolean(
-        make_box([-3.0, -2.0, 0.0], 6.0, 4.0, 3.0).unwrap(),
+        make_box([-3.0, -2.0, 0.0], [6.0, 4.0, 3.0]).unwrap(),
         make_cylinder([0.0, 0.0, -1.0], 1.0, 5.0).unwrap(),
         BooleanOp::Subtract,
     )
     .unwrap()
     .unwrap();
     let channel = boolean(
-        make_box([0.0; 3], 6.0, 4.0, 3.0).unwrap(),
-        make_box([2.0, 2.0, -1.0], 2.0, 3.0, 5.0).unwrap(),
+        make_box([0.0; 3], [6.0, 4.0, 3.0]).unwrap(),
+        make_box([2.0, 2.0, -1.0], [2.0, 3.0, 5.0]).unwrap(),
         BooleanOp::Subtract,
     )
     .unwrap()
