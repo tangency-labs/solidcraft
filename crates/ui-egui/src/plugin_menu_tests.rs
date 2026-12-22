@@ -2643,6 +2643,19 @@ fn annotated_and_reserved_lists_become_selection_fields() {
         Kind::Selection { accept: VERTICES | SNAP_POINTS, min: 2, max: None, names: false },
         "a vertex field takes vertices and the snap points hovering wakes (a hole's centre)"
     );
+    // What the field's own picker takes is what the engine's check accepts: a point on no body
+    // (the origin, a sketch line's middle) as a vertex with an empty body, never a component's
+    // origin as a construction point.
+    let field = &form(&points).unwrap()[0].0;
+    let input = selection_input(field, &[]);
+    let loose = crate::viewport::Hit::Vertex { body: String::new(), point: cad_values::Vec3::new(5.0, 0.0, 0.0) };
+    assert_eq!(
+        input.accepts(&loose, None, |_, _| false),
+        Some(Sel::Vertex { body: String::new(), point: cad_values::Vec3::new(5.0, 0.0, 0.0) }),
+        "a point on no body is taken as a vertex"
+    );
+    let origin = crate::viewport::Hit::ConstructionPoint { name: solidcraft_engine::origins::key(&[1], "O"), feature: None };
+    assert_eq!(input.accepts(&origin, None, |_, _| false), None, "a component's origin is no vertex");
     // The lists the manifest reserves are selection fields without the annotation.
     let reserved = |key: &str, items: Value| {
         let mut property = json!({"type":"array"});

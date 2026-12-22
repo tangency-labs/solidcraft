@@ -235,6 +235,9 @@ fn edit_form_takes_vertex_picks_on_a_body_that_exists() {
     assert!(form_errors(&s, &schema, &json!({"corners": corners})).is_empty(), "points clicked on the body are taken in order");
     let gone = json!([{"type":"vertex","body":"Gone","point":[0,0,0]}]);
     assert!(matches!(form_errors(&s, &schema, &json!({"corners": gone})).get("corners"), Some(crate::schema::plugin::FormFieldError::MissingPick)));
+    // A point on no body (the origin, a sketch line's middle) is its world point alone.
+    let loose = json!([{"type":"vertex","body":"","point":[0,0,0]},{"type":"vertex","body":"","point":[5,0,0]}]);
+    assert!(form_errors(&s, &schema, &json!({"corners": loose})).is_empty(), "points on no body are taken");
     let wrong_kind = json!([{"type":"vertex","body":"Plate","point":[0,0,0]}]);
     assert!(
         matches!(form_errors(&s, &schema, &json!({"faces": wrong_kind})).get("faces"), Some(crate::schema::plugin::FormFieldError::MissingPick)),
