@@ -70,11 +70,6 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                         apply_emboss_pieces(mb.traced(), pieces, signed)?
                     }
                 };
-                // Each raised piece overlaps the picked face, so it meets the body; checked all the
-                // same, as an Emboss with no picked face is below.
-                if !*deboss && let Some(n) = pieces_apart(&[&mb.body], &traced.body) {
-                    return Err(emboss_apart(Some(&mb.name), n));
-                }
                 if let Some(slot) = st.bodies.get_mut(i) {
                     *slot = mb.remade(traced);
                 }
@@ -90,11 +85,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // side of the material, a depth that stops short) used to report success and change
             // nothing. Say so: the body is compared before and after, as the command's reply does.
             let before: Vec<Body> = st.bodies.iter().map(|b| b.body.clone()).collect();
-            let named: Vec<(String, Body)> = if *deboss { Vec::new() } else { st.bodies.iter().map(|b| (b.name.clone(), b.body.clone())).collect() };
             apply_op(doc, st, f, tools, if *deboss { Operation::Cut } else { Operation::Join }, &resolved_targets)?;
-            if !*deboss {
-                refuse_raised_apart(&named, st)?;
-            }
             let unchanged = st.bodies.len() == before.len() && st.bodies.iter().zip(&before).all(|(b, old)| old.same(&b.body));
             if unchanged {
                 let what = if *deboss { "deboss" } else { "emboss" };
@@ -4321,12 +4312,12 @@ fn tag_panels(sk: &mut crate::SurfaceSheet, before: Option<&crate::SurfaceSheet>
 /// targets. `name` is the body it would leave in `n` pieces; `None` for a raised piece that would
 /// be a body of its own. Unlike an Extrude Join, an Emboss has no New Body for a separate piece, so
 /// it is never what was meant.
-fn emboss_apart(name: Option<&str>, n: usize) -> DocError {
+fn apart_message(name: Option<&str>, n: usize) -> String {
     let what = match name {
         Some(name) => format!("doesn't touch `{name}` and would leave it in {n} separate pieces"),
         None => "doesn't touch any body and would be a body of its own".to_owned(),
     };
-    DocError::Invalid(format!("emboss: the raised profile {what}; draw the profile over the body, or pick a Target Face to raise it onto"))
+    format!("emboss: the raised profile {what}; draw the profile over the body, or pick a Target Face to raise it onto")
 }
 
 /// How many pieces `made` has, when one of them holds none of the material of `olds`, the bodies
@@ -4344,22 +4335,20 @@ fn pieces_apart(olds: &[&Body], made: &Body) -> Option<usize> {
     (!pieces.iter().all(holds)).then_some(pieces.len())
 }
 
-/// Refuse an Emboss with no picked face whose Join, from the bodies `before` (name and shape) to
-/// those of `after`, leaves a piece clear of every body it changed or merged, or makes a body of
-/// its own ([`emboss_apart`]).
-fn refuse_raised_apart(before: &[(String, Body)], after: &ModelState) -> Result<()> {
-    let kept = |name: &str, body: &Body| after.body(name).is_some_and(|now| now.body.same_shape(body));
-    let olds: Vec<&Body> = before.iter().filter(|(name, body)| !kept(name, body)).map(|(_, body)| body).collect();
-    for now in &after.bodies {
-        let was = before.iter().find(|(name, _)| *name == now.name);
-        if was.is_some_and(|(_, body)| body.same_shape(&now.body)) {
-            continue;
+/// Why an Emboss that took the bodies from `before` to `after` would be refused if it were made now
+/// (#34357): its raised profile leaves a piece clear of every body it changed or merged, or makes a
+/// body of its own. `None` when every piece holds material the bodies had. Asked by the commands that
+/// make or edit an Emboss, never by a rebuild: a saved design keeps such a piece, with a warning.
+pub fn emboss_apart(before: &ModelState, after: &ModelState) -> Option<String> {
+    let kept = |b: &ModelBody| after.body(&b.name).is_some_and(|now| now.body.same_shape(&b.body));
+    let olds: Vec<&Body> = before.bodies.iter().filter(|b| !kept(b)).map(|b| &b.body).collect();
+    after.bodies.iter().find_map(|now| {
+        let was = before.body(&now.name);
+        if was.is_some_and(|b| b.body.same_shape(&now.body)) {
+            return None;
         }
-        if let Some(n) = pieces_apart(&olds, &now.body) {
-            return Err(emboss_apart(was.map(|_| now.name.as_str()), n));
-        }
-    }
-    Ok(())
+        pieces_apart(&olds, &now.body).map(|n| apart_message(was.map(|_| now.name.as_str()), n))
+    })
 }
 
 /// Join (`depth > 0`) or cut projected emboss pieces onto `body`, keeping kernel lineage across

@@ -2261,7 +2261,8 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let idx = s.doc.feature_index(id).ok_or_else(|| bad(cmd, "feature"))?;
     // In a run of edits a batch evaluates once (`Session::set_defer_edit_refreshes`), an edit whose
     // picks are read from the model evaluates the edits before it first (`flush_deferred_edits`);
-    // extrudes, frame members, captured positions and copies read it throughout, so they do.
+    // extrudes, frame members, captured positions and copies read it throughout, so they do, and so
+    // does an Emboss, whose result is checked (`refuse_emboss_apart`).
     let reads_model_throughout = matches!(
         f.kind,
         FeatureKind::Extrude { .. }
@@ -2270,6 +2271,7 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
             | FeatureKind::Pattern { .. }
             | FeatureKind::Mirror { .. }
             | FeatureKind::Move { .. }
+            | FeatureKind::Emboss { .. }
     );
     let defer = s.defers_edit_refresh() && !reads_model_throughout;
     if reads_model_throughout {
@@ -2838,6 +2840,9 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     }
     if let Some(e) = s.model.result(id).and_then(|r| r.error.clone()) {
         return Err(EngineError::Other(e));
+    }
+    if matches!(f.kind, FeatureKind::Emboss { .. }) {
+        super::features_more::refuse_emboss_apart(s, id, Some(f))?;
     }
     if let Some(sources) = copy_sources {
         let _ = super::features::copy_keeps_appearance_for(s, id, &sources, Some(&previous_copy_sources), cmd);

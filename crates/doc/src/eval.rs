@@ -14535,9 +14535,9 @@ fn track_altered_sheets(before: &ModelState, after: &mut ModelState, f: &Feature
 }
 
 /// A Join whose material meets none of its targets still joins it, to the first target as a
-/// separate piece (see `apply_traced`), and so do a Rib, a Mirror of a Rib, a raised Cell Grid and
-/// a copy of an Emboss, which join with no operation to pick (#23673; an Emboss itself is refused
-/// there, #34357): a valid body in several
+/// separate piece (see `apply_traced`), and so do an Emboss (#23375), a Rib, a Mirror of a Rib and
+/// a raised Cell Grid, which join with no operation to pick (#23673; the Emboss command refuses to
+/// make one, #34357, and a saved one is kept): a valid body in several
 /// pieces, but rarely what was meant
 /// when Join was left on by mistake. Says so when a feature's Join leaves the bodies it changed
 /// in more pieces than they had (#4434). Combine also names the separate pieces it
@@ -31509,7 +31509,7 @@ mod model_cache;
 mod more;
 pub use cable_body::{installation_now, solved_shape, swept_cable_body};
 pub use model_cache::{PendingChecks, SavedModel};
-pub use more::{align_motion, edge_flange_cut_salt};
+pub use more::{align_motion, edge_flange_cut_salt, emboss_apart};
 #[path = "eval_ancestry.rs"]
 mod ancestry;
 #[path = "eval_cell_grid.rs"]
