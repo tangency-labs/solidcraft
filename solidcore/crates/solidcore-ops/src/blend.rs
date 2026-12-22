@@ -4555,7 +4555,9 @@ fn blend_routes(
             // (not upstream) a convex round wider than a face beside its edge whose far edge is
             // concave (a low step's top edge): the round keeps that edge, or rolled past it is
             // trimmed at its crease with the floor's plane, as a round wider than its wall is
-            // asked to ([`EdgeOverflow`]: a lone round's choice, rounds of several roll past)
+            // asked to ([`EdgeOverflow`]: a lone round's choice, rounds of several roll past);
+            // rolled past, so is the round of the arc round a boss's top that sticks out of a
+            // wall by less than the radius (#22150)
             if kind == Blend::Round && in_turn == InTurn::No && !any_swept(turn, edge_turns) {
                 let keep_edges =
                     edges.len() == 1 && options.edge_overflow == EdgeOverflow::KeepEdges;
@@ -8215,12 +8217,14 @@ enum RunOutPlan {
     },
 }
 
-/// A run-out's section carried along its edge's line, as the record's planar region.
+/// A run-out's section carried along its edge's line, as the record's planar region, or turned
+/// about its edge's axis and cut off by a wall's plane.
 struct Prism {
     plane: solidcore_record::Plane,
     section: solidcore_record::Loop2,
     from: f64,
     to: f64,
+    turned: Option<solidcore::blend::run_out::Turned>,
 }
 
 impl Prism {
@@ -8301,14 +8305,80 @@ impl Prism {
             section,
             from: p.from,
             to: p.to,
+            turned: p.turned,
         }
+    }
+
+    /// The section turned a whole turn about the axis, the part of it on the outward side of the
+    /// wall's plane.
+    ///
+    /// # Errors
+    /// The kernel's errors from the revolve, the extrusion and the boolean; [`Error::Empty`]
+    /// where nothing of it lies there.
+    fn turned_body(&self, turned: &solidcore::blend::run_out::Turned) -> Result<Body> {
+        use crate::sweep::{extrude, revolve, Curve, DraftCorner};
+        use solidcore_record::Seg2;
+        let v = |p: solidcore_record::Vec3| Vec3::new(p.x, p.y, p.z);
+        let a = |p: Vec3| [p.x, p.y, p.z];
+        let (o, x, y) = (v(self.plane.origin), v(self.plane.x), v(self.plane.y));
+        let at = |p: solidcore_record::Vec2| a(o + x * p.x + y * p.y);
+        let mut profile = Vec::new();
+        for seg in &self.section.segs {
+            profile.push(match *seg {
+                Seg2::Line { a, b } => Curve::Line {
+                    start: at(a),
+                    end: at(b),
+                },
+                Seg2::Arc {
+                    center,
+                    radius,
+                    start,
+                    sweep,
+                } => {
+                    let (axis, start, end) = turned.counter_clockwise(start, sweep);
+                    Curve::Arc {
+                        center: at(center),
+                        axis: a(axis),
+                        reference: a(x),
+                        radius,
+                        start,
+                        end,
+                    }
+                }
+                _ => return Err(Error::Argument),
+            });
+        }
+        let ring = revolve(
+            &profile,
+            a(turned.centre),
+            a(turned.axis),
+            std::f64::consts::TAU,
+            true,
+        )?;
+        let [c0, c1, c2, c3] = turned.wall;
+        let wall = [(c0, c1), (c1, c2), (c2, c3), (c3, c0)].map(|(p, q)| Curve::Line {
+            start: a(p),
+            end: a(q),
+        });
+        let ahead = extrude(
+            &wall,
+            a(turned.out),
+            turned.depth,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )?;
+        crate::boolean::boolean(ring, ahead, crate::BooleanOp::Intersect)?.ok_or(Error::Empty)
     }
 
     /// The prism as a body.
     ///
     /// # Errors
-    /// The kernel's errors from the extrusion.
+    /// The kernel's errors from the extrusion, or from [`Self::turned_body`].
     fn body(&self) -> Result<Body> {
+        if let Some(turned) = &self.turned {
+            return self.turned_body(turned);
+        }
         crate::prism::extrude_planar_regions(
             &self.plane,
             &[solidcore_record::Region2 {

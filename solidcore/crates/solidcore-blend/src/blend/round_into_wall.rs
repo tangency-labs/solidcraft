@@ -31,6 +31,12 @@
 //! carried on through the face, the trim a blend that overflows a face gets
 //! ([`crate::blend::fillet_overflow`]), here across a concave edge.
 //!
+//! The face the contact line runs off can also be a bore's wall, and the wall it runs into the
+//! flat floor of that bore (solidcraft#22150: a slot's rim rounded wider than the strip of the
+//! bore between the slot and the floor). The bore is then carried on below its floor
+//! ([`WallColumn::bore`]), so the strip runs on, and the body's material below the floor is given
+//! back, out past where the round reaches. Read only where no flat face has a column.
+//!
 //! | Rust          | What                                                                 |
 //! |---------------|----------------------------------------------------------------------|
 //! | [`plan`]      | each wall loop a picked edge's blend can run into, as a column       |
@@ -140,6 +146,12 @@ pub struct WallColumn {
     /// part (the walls bound a convex piece of material, an overhang with its end), `false`
     /// where it is their union (the run wraps round a gap in the material, a window's sides).
     pub convex: bool,
+    /// The face is a bore's wall and the column the bore carried on below its floor
+    /// (solidcraft#22150): [`Self::pieces`], its circle, swept [`Self::above`] along [`Self::up`]
+    /// to the floor is cut from the body, and the body's material in the same slab within this
+    /// radius of the bore's axis is given back. [`Self::below`] and [`Self::box_corners`] are not
+    /// read then.
+    pub bore: Option<f64>,
 }
 
 /// How far from square to the face a wall's slope must be to lean over it (one minus the
@@ -776,7 +788,148 @@ fn half_space_column(
         outside: false,
         half_spaces,
         convex,
+        bore: None,
     }))
+}
+
+/// How near the loop `chain` of feet on face `f` comes to a picked edge of `f`, at [`SAMPLES`]
+/// points along each foot.
+fn nearest(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    chain: &[(EdgeId, bool)],
+    picked: &[EdgeId],
+) -> Result<f64> {
+    let mut near = f64::INFINITY;
+    for &(g, _) in chain {
+        for i in 0..=SAMPLES {
+            let p = edge_point(k, b, g, f64::from(i) / f64::from(SAMPLES))?;
+            for &q in picked {
+                if edge::faces(b, q, None)?.contains(&f) {
+                    near = near.min(edge_closest_point(k, b, q, p)?.closest.distance);
+                }
+            }
+        }
+    }
+    Ok(near)
+}
+
+/// The columns of the bore whose wall is face `f` (solidcraft#22150): one for each flat floor
+/// square to its axis that closes it all round, within the blend's reach of a picked edge of `f`
+/// ([`WallColumn::bore`]). None where `f` is no cylinder with the material outside it.
+fn bore_columns(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    picked: &[EdgeId],
+    size: f64,
+) -> Result<Vec<WallColumn>> {
+    let Some(Ruling::Axis {
+        origin,
+        axis,
+        radius,
+    }) = exact_ruling(k, b, f)?
+    else {
+        return Ok(Vec::new());
+    };
+    let mut feet = Vec::new();
+    let mut floors = Vec::new();
+    for g in face4::edges(b, f, None, false, None)? {
+        if picked.contains(&g) || !is_concave_edge(k, b, g)? {
+            continue;
+        }
+        let mut others = edge::faces(b, g, None)?;
+        others.retain(|w| *w != f);
+        let &[floor] = others.as_slice() else {
+            continue;
+        };
+        let square = match exact_ruling(k, b, floor)? {
+            Some(Ruling::Plane { normal, .. }) => normal.cross(axis).length() <= SQUARE,
+            _ => false,
+        };
+        if square && wall_faces_its_axis(k, b, f, g, origin, axis)? {
+            feet.push(g);
+            floors.push(floor);
+        }
+    }
+    if feet.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut columns = Vec::new();
+    for chain in loops(b, &feet)?.unwrap_or_default() {
+        if nearest(k, b, f, &chain, picked)? > REACH * size {
+            continue;
+        }
+        let floor = chain
+            .first()
+            .and_then(|(e, _)| feet.iter().position(|g| g == e))
+            .and_then(|i| floors.get(i).copied());
+        let Some(floor) = floor else {
+            continue;
+        };
+        let (level, up) = outward_plane(k, b, floor)?;
+        let above = ABOVE * size;
+        // the bore's centre on the floor, and a direction square to its axis
+        let at = origin + axis * (level - origin).dot(axis);
+        let seed = if up.x.abs() < 0.9 {
+            Vec3::new(1.0, 0.0, 0.0)
+        } else {
+            Vec3::new(0.0, 1.0, 0.0)
+        };
+        let Ok(reference) = (seed - up * seed.dot(up)).unitize() else {
+            continue;
+        };
+        columns.push(WallColumn {
+            face: f,
+            pieces: vec![WallPiece::Arc {
+                center: at - up * above,
+                axis: up,
+                reference,
+                radius,
+                sweep: std::f64::consts::TAU,
+            }],
+            up,
+            below: 0.0,
+            above,
+            box_corners: [at; 4],
+            at: at + reference * radius,
+            tolerance: vertex::corner::xsect_tol_3d_of_brep(k, b).max(1e-6 * size.max(1.0)),
+            outside: false,
+            half_spaces: Vec::new(),
+            convex: true,
+            bore: Some(radius + above),
+        });
+    }
+    Ok(columns)
+}
+
+/// Whether the cylinder face `f`, at the middle of its edge `g`, faces its axis (through `origin`
+/// along `axis`): a bore's wall, not a shaft's.
+fn wall_faces_its_axis(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    g: EdgeId,
+    origin: Point3,
+    axis: Vec3,
+) -> Result<bool> {
+    let Some(u0) = edge::blend_edgeuse(k, b, g)? else {
+        return Ok(false);
+    };
+    let Some(u1) = crate::topology::edgeuse::p1::radial(b, u0)? else {
+        return Ok(false);
+    };
+    let mid = b.edge(g)?.interval.evaluate(0.5);
+    let p = edge_point(k, b, g, 0.5)? - origin;
+    let away = p - axis * p.dot(axis);
+    for u in [u0, u1] {
+        let (face, normal) = crate::blend::chamfer_side::outward(k, b, u, mid)?;
+        if face == f {
+            return Ok(normal.dot(away) < 0.0);
+        }
+    }
+    Ok(false)
 }
 
 /// Each wall loop a blend of `size` on the edges `picked` runs into, as the column the
@@ -868,18 +1021,7 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Ve
             };
             for chain in found {
                 // within the blend's reach of a picked edge of this face
-                let mut near = f64::INFINITY;
-                for &(g, _) in &chain {
-                    for i in 0..=SAMPLES {
-                        let p = edge_point(k, b, g, f64::from(i) / f64::from(SAMPLES))?;
-                        for &q in picked {
-                            if edge::faces(b, q, None)?.contains(&f) {
-                                near = near.min(edge_closest_point(k, b, q, p)?.closest.distance);
-                            }
-                        }
-                    }
-                }
-                if near > REACH * size {
+                if nearest(k, b, f, &chain, picked)? > REACH * size {
                     continue;
                 }
                 let mut pieces = Vec::new();
@@ -950,8 +1092,16 @@ pub fn plan(k: &Kernel, b: &mut Brep, picked: &[EdgeId], size: f64) -> Result<Ve
                     outside,
                     half_spaces: Vec::new(),
                     convex: true,
+                    bore: None,
                 });
             }
+        }
+    }
+    // no flat face has a wall the blend runs into: a bore's wall beside a picked edge, and the
+    // bore's floor
+    if columns.is_empty() {
+        for &f in &seen {
+            columns.extend(bore_columns(k, b, f, picked, size)?);
         }
     }
     Ok(columns)

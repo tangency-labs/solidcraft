@@ -2058,6 +2058,202 @@ fn a_round_wider_than_a_low_step_keeps_its_foot_or_rolls_past_it_onto_the_floor(
     }
 }
 
+/// The volume a round `r` of the arc round the top of a round boss (radius `rho`, its axis `d`
+/// behind the flat wall it sticks out of, so its top is `rho - d < r` wide) takes off in front
+/// of the wall. The ball's centre runs round the circle of radius `rho - r`, `r` under the top, so
+/// `h` above it the boss is left within `p(h) = rho - r + sqrt(r^2 - h^2)` of its axis. In front
+/// of the wall that is the circular segment `A(p) = p^2 acos(d / p) - d sqrt(p^2 - d^2)`, nothing
+/// once `p <= d`, from `H = sqrt(r^2 - (r - (rho - d))^2)` on. So `r A(rho)` less the integral of
+/// `A(p(h))` over 0 to `H`: the midpoint rule in `t`, `h = H sin(t)`, on 20000 points.
+fn boss_round_taken(d: f64, rho: f64, r: f64) -> f64 {
+    let segment = |p: f64| {
+        if p <= d {
+            0.0
+        } else {
+            p * p * det::acos(d / p) - d * (p * p - d * d).sqrt()
+        }
+    };
+    let top = (r * r - (r - (rho - d)) * (r - (rho - d))).sqrt();
+    let n = 20_000_u32;
+    let step = std::f64::consts::FRAC_PI_2 / f64::from(n);
+    let left: f64 = (0..n)
+        .map(|i| {
+            let (sin, cos) = det::sin_cos((f64::from(i) + 0.5) * step);
+            let h = top * sin;
+            segment(rho - r + (r * r - h * h).sqrt()) * top * cos * step
+        })
+        .sum();
+    r * segment(rho) - left
+}
+
+/// Every edge of `b` through one of `points`, each once.
+fn edges_at(b: &Body, points: &[[f64; 3]]) -> Vec<usize> {
+    let mut edges: Vec<usize> = points.iter().map(|&p| edge_at(b, p)).collect();
+    edges.sort_unstable();
+    edges.dedup();
+    edges
+}
+
+/// A round past the far edge of a face it is wider than ([`EdgeOverflow::RollPast`]).
+fn roll_past() -> BlendOptions {
+    BlendOptions {
+        edge_overflow: EdgeOverflow::RollPast,
+        ..BlendOptions::default()
+    }
+}
+
+/// solidcraft#22150: a round boss sticks 2 out of a block's side (radius 10, its axis 8 behind the
+/// side, 8 tall beside a block 20 tall), and the arc round its top is rounded by more than that 2.
+/// It was refused as larger than the faces beside the edge. The ball touches the top's plane
+/// behind the block's side, so the round takes the whole top and ends on that side: the top's face
+/// goes and the round's comes (8 faces, as before), and it takes off [`boss_round_taken`]. The
+/// same turned in space.
+#[test]
+fn an_arc_round_wider_than_the_face_beside_it_takes_a_boss_top_and_ends_on_the_wall() {
+    all_fixes();
+    let third = 1.0 / 3.0;
+    let turned = [
+        [2.0 * third, 2.0 * third, third],
+        [-2.0 * third, third, 2.0 * third],
+        [third, -2.0 * third, 2.0 * third],
+    ];
+    let square = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+    for (r, frame) in [(2.2, square), (3.0, square), (5.0, square), (3.0, turned)] {
+        let label = format!("r {r} {frame:?}");
+        let boss = make_cylinder([0.0; 3], 10.0, 8.0).unwrap();
+        let block = make_box([-22.0, -15.0, 0.0], [30.0, 30.0, 20.0]).unwrap();
+        let b = boolean::boolean(boss, block, BooleanOp::Union)
+            .unwrap()
+            .unwrap();
+        let [x, y, z] = frame;
+        b.transform(&[
+            [x[0], x[1], x[2], 0.0],
+            [y[0], y[1], y[2], 0.0],
+            [z[0], z[1], z[2], 0.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ])
+        .unwrap();
+        let place = |p: [f64; 3]| [0, 1, 2].map(|i| p[0] * x[i] + p[1] * y[i] + p[2] * z[i]);
+        let (sin, cos) = det::sin_cos(0.3);
+        let rim = edges_at(
+            &b,
+            &[
+                place([10.0 * cos, 10.0 * sin, 8.0]),
+                place([10.0 * cos, -10.0 * sin, 8.0]),
+            ],
+        );
+        let before = b.volume(1e-12).unwrap();
+        let faces = b.counts().unwrap()[0];
+        let sizes = vec![r; rim.len()];
+        blend_with(
+            &b,
+            Blend::Round,
+            &rim,
+            &sizes,
+            &[],
+            Corners::Filled,
+            roll_past(),
+        )
+        .unwrap_or_else(|e| panic!("{label}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{label}: {report}");
+        assert_eq!(b.solid_count().unwrap(), 1, "{label}");
+        assert_eq!(b.counts().unwrap()[0], faces, "{label}");
+        let (got, want) = (
+            before - b.volume(1e-12).unwrap(),
+            boss_round_taken(8.0, 10.0, r),
+        );
+        assert!(
+            (got - want).abs() < 1e-7 * want,
+            "{label}: took {got}, expected {want}"
+        );
+    }
+}
+
+/// The boss of [`an_arc_round_wider_than_the_face_beside_it_takes_a_boss_top_and_ends_on_the_wall`]
+/// with a ball as wide as the boss, which has no circle to run round: refused, the part left as it
+/// was.
+#[test]
+fn an_arc_round_wider_than_the_face_beside_it_and_as_wide_as_the_boss_is_still_refused() {
+    all_fixes();
+    let boss = make_cylinder([0.0; 3], 10.0, 12.0).unwrap();
+    let block = make_box([-22.0, -15.0, 0.0], [30.0, 30.0, 20.0]).unwrap();
+    let b = boolean::boolean(boss, block, BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let (sin, cos) = det::sin_cos(0.3);
+    let rim = edges_at(
+        &b,
+        &[
+            [10.0 * cos, 10.0 * sin, 12.0],
+            [10.0 * cos, -10.0 * sin, 12.0],
+        ],
+    );
+    let before = b.volume(1e-12).unwrap();
+    let sizes = vec![10.0; rim.len()];
+    let refused = blend_with(
+        &b,
+        Blend::Round,
+        &rim,
+        &sizes,
+        &[],
+        Corners::Filled,
+        roll_past(),
+    );
+    assert!(refused.is_err());
+    assert_eq!(b.volume(1e-12).unwrap(), before);
+}
+
+/// solidcraft#22150: a blind bore (radius `R = 10`) with a groove round it, `s = 0.5` above its
+/// floor, and the groove's lower rim rounded `r` wider than the strip of the bore between them. It
+/// was refused as running into the material. The bore's wall carried on below the floor holds the
+/// ball's contact, `r - s` under the floor, and the round ends on the floor. At the height `z` over
+/// the floor it takes the ring from `R` to `R + r - sqrt(r^2 - u^2)`, `u = z - s + r`, so with
+/// `A = R + r` it takes `pi` times the integral over `u` from `r - s` to `r` of
+/// `A^2 - R^2 + r^2 - u^2 - 2 A sqrt(r^2 - u^2)`.
+#[test]
+fn a_bore_round_wider_than_the_face_beside_it_ends_on_the_bore_floor() {
+    all_fixes();
+    let (bore, s) = (10.0_f64, 0.5_f64);
+    for r in [1.0_f64, 2.0] {
+        let cut = |from: Body, at: f64, radius: f64, height: f64| {
+            let tool = make_cylinder([0.0, 0.0, at], radius, height).unwrap();
+            boolean::boolean(from, tool, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        };
+        let block = make_cylinder([0.0, 0.0, -10.0], 20.0, 22.0).unwrap();
+        let b = cut(cut(block, 0.0, bore, 12.0), s, 14.0, 4.5);
+        let rim = edges_at(&b, &[[0.0, bore, s], [0.0, -bore, s]]);
+        let before = b.volume(1e-12).unwrap();
+        let sizes = vec![r; rim.len()];
+        blend_with(
+            &b,
+            Blend::Round,
+            &rim,
+            &sizes,
+            &[],
+            Corners::Filled,
+            roll_past(),
+        )
+        .unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r {r}: {report}");
+        let a = bore + r;
+        let upto = |u: f64| {
+            (a * a - bore * bore + r * r) * u
+                - u * u * u / 3.0
+                - a * (u * (r * r - u * u).max(0.0).sqrt() + r * r * det::asin((u / r).min(1.0)))
+        };
+        let want = std::f64::consts::PI * (upto(r) - upto(r - s));
+        let got = before - b.volume(1e-12).unwrap();
+        assert!(
+            (got - want).abs() < 1e-7 * want,
+            "r {r}: took {got}, expected {want}"
+        );
+    }
+}
+
 /// The section a round (or with `chamfer`, a chamfer) of size `r` on both edges of a 45 degree
 /// strip takes off, the strip cut `c` back along both sides of the corner of a top (y = 20) and
 /// a front (x = 0), the bands into the strip together wider than it.

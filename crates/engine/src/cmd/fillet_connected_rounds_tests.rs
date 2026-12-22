@@ -1634,6 +1634,70 @@ fn a_round_past_a_mitred_slot_end_strip_rolls_onto_the_plane_beyond() {
     }
 }
 
+/// #22150: a boss of radius 3, 8 tall, stands 0.5 mm out of the side x = 6 of a block 20 tall
+/// (axis at x = 3.5), and the arc round its top is rounded 2 mm, wider than the top's 0.5. The
+/// ball's contact on the top lies 1 mm from the axis, inside the block, so the round takes the
+/// whole top and ends on the block's side. `h` over the ball's centre (z = 6) the boss is left
+/// within `p = 1 + sqrt(4 - h^2)` of its axis, in front of the side the segment
+/// `A(p) = p^2 acos(2.5 / p) - 2.5 sqrt(p^2 - 6.25)`, up to `h = sqrt(1.75)` where `p = 2.5`. The
+/// round takes `2 A(3)` less the integral of `A(p(h))` up to there, 1.3521686191. The block and
+/// the boss are `6 24 20 + 8 A(3)`. It was refused as larger than the faces beside its edges.
+#[test]
+fn a_round_wider_than_a_boss_top_takes_it_and_ends_on_the_block_side() {
+    for overflow in ["roll_past", "keep_edges"] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [6, 24]}));
+        run(&mut s, "sketch.circle.center", json!({"center": [3.5, 4], "radius": 3}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(
+            &mut s,
+            "solid.extrude",
+            json!({"sketch": "S", "profiles": [{"point": [1, 12]}, {"point": [3.5, 4]}], "distance": 20, "body_name": "Part"}),
+        );
+        run(&mut s, "solid.extrude", json!({"sketch": "S", "profiles": [{"point": [6.25, 4]}], "distance": 8, "operation": "join"}));
+        let before = valid_volume(&mut s, "Part");
+        let segment = 9.0 * (2.5_f64 / 3.0).det_acos() - 2.5 * 2.75_f64.sqrt();
+        assert!((before - (2880.0 + 8.0 * segment)).abs() < 1e-6, "{before}");
+        run(&mut s, "solid.fillet", json!({"edges": [[6.5, 4, 8]], "radius": "2 mm", "overflow": overflow, "body": "Part"}));
+        let taken = before - valid_volume(&mut s, "Part");
+        assert!((taken - 1.3521686191).abs() < 1e-6, "{overflow}: {taken}");
+    }
+}
+
+/// #22150: a slot (9 wide, ends of radius 4.5 about x = -3 and 3) cut into the wall of a bore of
+/// radius 19 about y, 0.5 mm from the bore's flat floor y = 20, and the slot's rim rounded 1 mm.
+/// The ball's contact on the bore's wall lies 0.5 mm under the floor, so along the slot's near side
+/// the round takes the whole strip and ends on the floor. It was refused as running off a face into
+/// the material. What it takes is the material above the floor farther than 1 from every point at
+/// least 20 from the bore's axis and at least 1 outside the slot, integrated apart from the kernel
+/// over the slot's rim: 6.23072 to 2e-6.
+#[test]
+fn a_slot_rim_round_wider_than_the_strip_to_the_bore_floor_ends_on_the_floor() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 20, "height": 58, "corner": [-30, 13, -31], "body_name": "Part"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 20, 0], "x_dir": [1, 0, 0], "y_dir": [0, 0, 1]}, "name": "Bore"}));
+    run(&mut s, "sketch.circle.center", json!({"center": [0, 0], "radius": 19}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Bore", "direction": "negative", "distance": 15, "operation": "cut"}));
+    run(&mut s, "sketch.create", json!({"plane": {"origin": [0, 0, 37], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "Slot"}));
+    run(&mut s, "sketch.line", json!({"points": [[-3, 20.5], [3, 20.5]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [3, 20.5], "end": [3, 29.5], "through": [7.5, 25]}));
+    run(&mut s, "sketch.line", json!({"points": [[3, 29.5], [-3, 29.5]]}));
+    run(&mut s, "sketch.arc.three_point", json!({"start": [-3, 29.5], "end": [-3, 20.5], "through": [-7.5, 25]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.extrude", json!({"sketch": "Slot", "direction": "negative", "distance": 19.7, "operation": "cut"}));
+    let before = valid_volume(&mut s, "Part");
+    let (end, corner) = (17.4570902503, 17.8905);
+    run(
+        &mut s,
+        "solid.fillet",
+        json!({"edges": [[-7.5, 25, end], [0, 20.5, 19], [6.3978, 22.0496, corner], [6.3978, 27.9504, corner], [0, 29.5, 19]], "radius": "1 mm", "body": "Part"}),
+    );
+    let taken = before - valid_volume(&mut s, "Part");
+    assert!((taken - 6.23072).abs() < 5e-5, "{taken}");
+}
+
 fn fixture(name: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(name)
 }

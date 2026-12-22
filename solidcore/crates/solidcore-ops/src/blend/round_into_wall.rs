@@ -12,6 +12,10 @@
 //! within each whole column joined back on. Inside a column the result is the part as it was;
 //! outside, the blend on the part without the walls: the blend keeps its size and stops on the
 //! walls carried on.
+//!
+//! A round on a bore's wall that runs into the bore's flat floor is built the same way
+//! (solidcraft#22150, [`WallColumn::bore`]): the bore is cut on below its floor, the round made
+//! there, and the part's material below the floor given back.
 
 use solidcore::blend::round_into_wall::{plan, WallColumn, WallPiece};
 use solidcore::geom::attribute::{ids, Attribute, AttributeHandle, AttributeHandlers, Behavior};
@@ -136,7 +140,11 @@ pub(super) fn blend_into_walls(
             }
         }
         let columns = plan(k, b, &picked, size)?;
-        if columns.is_empty() {
+        // (solidcraft#22150) a bore carried on below its floor is a round's: a chamfer past the
+        // face it runs along keeps its refusal there
+        if columns.is_empty()
+            || (kind == Blend::Chamfer && columns.iter().any(|c| c.bore.is_some()))
+        {
             return Ok(Ok(None));
         }
         // (T-7242) a blend refused for no room on its face is built here only where a wall
@@ -236,6 +244,49 @@ fn build(
     // in place of one per piece
     let mut leaning: Option<Body> = None;
     for column in columns {
+        if let Some(wide) = column.bore {
+            let slab = |radius: f64| {
+                let circle: Vec<Curve> = column
+                    .pieces
+                    .iter()
+                    .map(|piece| match curve(piece) {
+                        Curve::Arc {
+                            center,
+                            axis,
+                            reference,
+                            start,
+                            end,
+                            ..
+                        } => Curve::Arc {
+                            center,
+                            axis,
+                            reference,
+                            radius,
+                            start,
+                            end,
+                        },
+                        other => other,
+                    })
+                    .collect();
+                swept(&circle, column.up, column.above)
+            };
+            // the round reaches out past the bore below its floor too, so what is given back
+            // reaches further than what is cut
+            let given =
+                crate::boolean::boolean(snapshot.copy()?, slab(wide)?, BooleanOp::Intersect)?;
+            let Some(given) = given else {
+                return Ok(None);
+            };
+            back.push(given);
+            let profile: Vec<Curve> = column.pieces.iter().map(curve).collect();
+            let carried_on = swept(&profile, column.up, column.above)?;
+            let Some(cut) = crate::boolean::boolean(without, carried_on, BooleanOp::Subtract)?
+            else {
+                return Ok(None);
+            };
+            without = cut;
+            continue;
+        }
         let [c0, c1, c2, c3] = column.box_corners;
         let rect: Vec<Curve> = [(c0, c1), (c1, c2), (c2, c3), (c3, c0)]
             .into_iter()

@@ -1038,6 +1038,21 @@ stays on its wall, a round wider than both its faces (no ball tangent to one fac
 the other's rim), and every other configuration (a round of several, curved end faces) is trimmed
 at its crease as above. Tests: `round_past_its_wall_on_the_continued_wall.rs`.
 
+A convex round wider than a face beside its edge can also run into the wall or floor past that face's
+concave far edge. Rolled past, it is the round on the faces carried on, trimmed at its crease with the
+wall's plane, so it takes the whole narrow face and ends on the wall (solidcraft#22150):
+
+- **A boss's top.** A round boss sticks out of a flat wall by less than the radius, and the arc round
+  its flat top is rounded. The ball's contact circle on the top's plane, `rho - r` about the axis, lies
+  wholly behind the wall. The round's section is turned about the axis and cut off by the wall's plane
+  (`blend::run_out::plan_past_narrow_side`). The boss's side must hold the ball's other contact, and
+  `r < rho`. Kept edges are not built here. Test: `blend_room.rs`
+  `an_arc_round_wider_than_the_face_beside_it_takes_a_boss_top_and_ends_on_the_wall`.
+- **A bore's wall above its floor.** The rim of a slot or groove in a bore is rounded wider than the
+  strip of the bore down to its flat floor. The bore is carried on below the floor, the round built
+  there, and the body's material below the floor given back (`blend::round_into_wall`, `WallColumn::bore`).
+  Test: `blend_room.rs` `a_bore_round_wider_than_the_face_beside_it_ends_on_the_bore_floor`.
+
 A lone convex chamfer wider than a face beside its edge whose far edge is concave (a low step's
 top edge), asked to keep edges (`EdgeOverflow::KeepEdges`), keeps that far edge: it runs from its
 distance on the wider face to the far edge, the triangle of the edge, that contact and the far
