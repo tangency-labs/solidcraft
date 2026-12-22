@@ -15,6 +15,7 @@
 //! This compares shapes. A feature-by-feature compare of the two timelines (#7683) answers a
 //! different question about the same pair of designs: what was edited, not what the part became.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -87,8 +88,8 @@ const MAX_DEPTH: u8 = 8;
 const MAX_PAIRS: usize = 1_000_000;
 /// The similarity a renamed pair needs to count as the same body.
 const SIMILAR: f64 = 0.5;
-/// Triangles classified between two checks for a stop.
-const ASK_EVERY: usize = 256;
+/// Triangles measured together, between two checks for a stop.
+const ASK_EVERY: usize = 1024;
 /// What a comparison stopped part way says.
 const STOPPED: &str = "the comparison was stopped";
 
@@ -171,31 +172,10 @@ fn longest_edge(t: &Tri) -> f64 {
     t[0].dist(t[1]).max(t[1].dist(t[2])).max(t[2].dist(t[0]))
 }
 
-/// One B-rep's exact faces, with each face's box grown by how far a point on it may lie from the box.
-struct Faces<'a> {
-    query: solidcraft_kernel::query::Query<'a>,
-    /// `None` when the kernel gives no face boxes.
-    boxes: Option<Vec<Aabb3>>,
-}
-
-impl Faces<'_> {
-    /// Whether one of the faces lies within `tol` of `p`. Planes, cylinders, cones and spheres are
-    /// answered in closed form. Projecting onto a face is slow, above all for a point that isn't on
-    /// it, so only the faces left undecided are asked that way, and only where their box reaches `p`.
-    fn near(&self, p: Vec3, tol: f64) -> bool {
-        let (closest, undecided) = self.query.closest_in_ball_known(p, tol, self.query.tolerance().min(tol));
-        closest.is_some()
-            || undecided.into_iter().any(|f| {
-                let reaches = self.boxes.as_ref().and_then(|b| b.get(f)).is_none_or(|b| b.contains(p));
-                reaches && self.query.face_contains(f, p, tol)
-            })
-    }
-}
-
 /// The surface the other version's triangles are measured against.
 enum Surface<'a> {
-    /// A B-rep's exact faces, one set a body of the group, and their box grown by the tolerance.
-    Exact(Vec<Faces<'a>>, Aabb3),
+    /// The B-reps of the group, whose exact faces are asked, and their box grown by the tolerance.
+    Exact(Vec<&'a solidcraft_kernel::Body>, Aabb3),
     /// A mesh body, whose triangles are its surface.
     Mesh(TriangleTree),
 }
@@ -205,28 +185,30 @@ impl<'a> Surface<'a> {
         if body.models.iter().any(|m| m.body.is_mesh()) {
             return Surface::Mesh(tree(&body.tris));
         }
-        let faces = body
-            .models
-            .iter()
-            .map(|&m| {
-                let query = solidcraft_kernel::query::Query::of(&m.body);
-                // A face takes a point within its vertices' and edges' own tolerances too, which
-                // may lie that far outside its box.
-                let r = query.record();
-                let band = r.vertices.iter().map(|v| v.tolerance).chain(r.edges.iter().map(|e| e.tolerance)).fold(query.tolerance(), f64::max);
-                let boxes = m.body.face_boxes().map(|b| b.into_iter().map(|b| b.inflated(tol + band)).collect());
-                Faces { query, boxes }
-            })
-            .collect();
-        Surface::Exact(faces, body.bbox.inflated(tol))
+        Surface::Exact(body.models.iter().map(|m| &m.body).collect(), body.bbox.inflated(tol))
     }
 
-    /// Whether `p` lies within `tol` of the surface.
-    fn near(&self, p: Vec3, tol: f64) -> bool {
-        match self {
-            Surface::Exact(faces, reach) => reach.contains(p) && faces.iter().any(|f| f.near(p, tol)),
-            Surface::Mesh(tree) => matches!(tree.nearest(p), Some((d, _)) if d <= tol),
+    /// Whether each of `points` lies within `tol` of the surface. Many points in one call: the
+    /// kernel makes each face ready once a call, which costs far more than one point's answer.
+    fn near(&self, points: &[Vec3], tol: f64) -> Result<Vec<bool>, String> {
+        let (bodies, reach) = match self {
+            Surface::Exact(bodies, reach) => (bodies, reach),
+            Surface::Mesh(tree) => return Ok(points.iter().map(|p| matches!(tree.nearest(*p), Some((d, _)) if d <= tol)).collect()),
+        };
+        let mut near = vec![false; points.len()];
+        for body in bodies {
+            // Only what no body before this one answered, and only where this group's box reaches.
+            let open: Vec<(usize, Vec3)> =
+                points.iter().copied().enumerate().filter(|(i, p)| near.get(*i) == Some(&false) && reach.contains(*p)).collect();
+            let asked: Vec<Vec3> = open.iter().map(|(_, p)| *p).collect();
+            let found = body.points_within_faces(&asked, tol).map_err(|e| e.to_string())?;
+            for ((i, _), hit) in open.into_iter().zip(found) {
+                if let Some(slot) = near.get_mut(i) {
+                    *slot = hit;
+                }
+            }
         }
+        Ok(near)
     }
 }
 
@@ -238,54 +220,70 @@ struct Classifier<'a, 'b> {
     /// Output triangles this side may still add by splitting.
     budget: &'a mut usize,
     limited: &'a mut bool,
-    /// The caller stopped the work (its time limit, or a cancel): what is classified is incomplete.
-    stopped: bool,
-    /// Points already measured: neighbouring triangles share corners and edge midpoints.
+    /// Points already measured, and whether each is far: neighbouring triangles share corners and
+    /// edge midpoints.
     seen: HashMap<[u64; 3], bool>,
 }
 
-impl Classifier<'_, '_> {
-    fn far(&mut self, p: Vec3) -> bool {
-        let (other, tol) = (self.other, self.tol);
-        *self.seen.entry(key(p)).or_insert_with(|| !other.near(p, tol))
-    }
+/// Where a triangle is measured: its corners, its edges' midpoints and its centre.
+fn samples([a, b, c]: Tri) -> [Vec3; 7] {
+    [a, b, c, (a + b) * 0.5, (b + c) * 0.5, (c + a) * 0.5, (a + b + c) / 3.0]
+}
 
-    fn run(&mut self, tris: &[Tri], same: &mut Vec<Tri>, changed: &mut Vec<Tri>) {
-        let mut stack: Vec<(Tri, u8)> = Vec::new();
-        let mut steps = 0usize;
-        for t in tris {
-            stack.push((*t, 0));
-            while let Some((t, depth)) = stack.pop() {
-                steps = steps.wrapping_add(1);
-                if steps.is_multiple_of(ASK_EVERY) && crate::cmd::caller_cancelled() {
-                    self.stopped = true;
-                    return;
-                }
-                let [a, b, c] = t;
-                let (ab, bc, ca) = ((a + b) * 0.5, (b + c) * 0.5, (c + a) * 0.5);
-                let far = [a, b, c, ab, bc, ca, (a + b + c) / 3.0].map(|p| self.far(p));
-                let n = far.iter().filter(|f| **f).count();
-                if n == 0 {
-                    same.push(t);
-                    continue;
-                }
-                if n == far.len() {
-                    changed.push(t);
-                    continue;
-                }
-                if self.subdivide && depth < MAX_DEPTH && longest_edge(&t) > 2.0 * self.tol {
-                    if *self.budget >= 3 {
-                        *self.budget -= 3;
-                        let d = depth + 1;
-                        stack.extend([([a, ab, ca], d), ([ab, b, bc], d), ([ca, bc, c], d), ([ab, bc, ca], d)]);
-                        continue;
-                    }
-                    *self.limited = true;
-                }
-                // Too small (or no budget) to split: the centre decides.
-                if far[6] { changed.push(t) } else { same.push(t) }
+impl Classifier<'_, '_> {
+    /// Measures the points of `tris` not measured yet.
+    fn measure(&mut self, tris: &[Tri]) -> Result<(), String> {
+        if crate::cmd::caller_cancelled() {
+            return Err(STOPPED.into());
+        }
+        // Far until measured, which also keeps a shared point from being asked twice.
+        let mut new = Vec::new();
+        for p in tris.iter().flat_map(|t| samples(*t)) {
+            if let Entry::Vacant(slot) = self.seen.entry(key(p)) {
+                slot.insert(true);
+                new.push(p);
             }
         }
+        let near = self.other.near(&new, self.tol)?;
+        self.seen.extend(new.into_iter().zip(near).map(|(p, near)| (key(p), !near)));
+        Ok(())
+    }
+
+    /// Every triangle of `tris` once, then the ones split off them, and so on.
+    fn run(&mut self, tris: &[Tri], same: &mut Vec<Tri>, changed: &mut Vec<Tri>) -> Result<(), String> {
+        let mut level = tris.to_vec();
+        for depth in 0..=MAX_DEPTH {
+            let mut next = Vec::new();
+            for part in level.chunks(ASK_EVERY) {
+                self.measure(part)?;
+                for &t in part {
+                    let points = samples(t);
+                    let far = points.map(|p| self.seen.get(&key(p)).copied().unwrap_or(true));
+                    let n = far.iter().filter(|f| **f).count();
+                    if n == 0 {
+                        same.push(t);
+                        continue;
+                    }
+                    if n == far.len() {
+                        changed.push(t);
+                        continue;
+                    }
+                    if self.subdivide && depth < MAX_DEPTH && longest_edge(&t) > 2.0 * self.tol {
+                        if *self.budget >= 3 {
+                            *self.budget -= 3;
+                            let [a, b, c, ab, bc, ca, _] = points;
+                            next.extend([[a, ab, ca], [ab, b, bc], [ca, bc, c], [ab, bc, ca]]);
+                            continue;
+                        }
+                        *self.limited = true;
+                    }
+                    // Too small (or no budget) to split: the centre decides.
+                    if far[6] { changed.push(t) } else { same.push(t) }
+                }
+            }
+            level = next;
+        }
+        Ok(())
     }
 }
 
@@ -453,11 +451,8 @@ pub fn compare_versions(a: &[ModelBody], b: &[ModelBody], tolerance: Option<f64>
                 (&x.tris, &surface_b, sub_a, &mut budget_a, &mut same_a, &mut changed_a),
                 (&y.tris, &surface_a, sub_b, &mut budget_b, &mut same_b, &mut changed_b),
             ] {
-                let mut c = Classifier { other, tol, subdivide, budget, limited: &mut limited, stopped: false, seen: HashMap::new() };
-                c.run(tris, same, changed);
-                if c.stopped {
-                    return Err(STOPPED.into());
-                }
+                let mut c = Classifier { other, tol, subdivide, budget, limited: &mut limited, seen: HashMap::new() };
+                c.run(tris, same, changed)?;
             }
         }
         for (side, name, change, tris) in [
