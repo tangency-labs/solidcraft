@@ -484,22 +484,49 @@ fn a_cavity_with_a_corner_in_a_bar_stays_in_its_block_in_every_facet_order() {
     }
 }
 
-/// The same cavity on a wall of the notch, turned and written in single precision: as written
-/// its corners pass through the wall by up to a few millionths of a millimetre, the rounding of
-/// the file, and the cavity still only touches it.
+/// The same cavity on a wall of the notch, turned and written as files write it: in single
+/// precision, with 3 or 4 decimals, or with 6 significant digits (`%.6g`). As written its corners
+/// pass through the wall by up to the rounding of the file, about a thousandth of a millimetre
+/// with 3 decimals, and the cavity still only touches it.
+///
+/// The volume is 640 - 3 x 2 x 2 = 628 before rounding. Only x and y are rounded, each by at most
+/// `delta`, so a corner moves by at most `sqrt(2) delta` and a section's area changes by at most
+/// its perimeter times that: 40 for the prism over its height of 10, and 10 for the cavity over
+/// its 2. The volume moves by at most `(40 x 10 + 10 x 2) sqrt(2) delta`.
 #[test]
 fn a_cavity_that_touched_its_solid_before_the_file_was_rounded_is_not_a_crossing() {
+    // a file's name, how it rounds a coordinate, and by how much at most
+    type File<'a> = (&'a str, &'a dyn Fn(f64) -> f64, f64);
     let mut mesh = notched_prism();
     add_box(&mut mesh, [1., 5., 4.], [4., 7., 6.], false);
-    for step in 1..12 {
-        let angle = f64::from(step) * 0.5;
-        let (sin, cos) = (det::sin(angle), det::cos(angle));
-        let mut turned = mesh.clone();
-        for p in &mut turned.positions {
-            let [x, y, z] = [cos * p.x - sin * p.y, sin * p.x + cos * p.y, p.z];
-            *p = Vec3::new(f64::from(x as f32), f64::from(y as f32), z);
+    let digits = |c: f64| format!("{c:.5e}").parse::<f64>().unwrap();
+    // the largest coordinate turned is under 15, the prism's diagonal
+    let files: [File; 4] = [
+        (
+            "single precision",
+            &|c| f64::from(c as f32),
+            15. * f64::from(f32::EPSILON),
+        ),
+        ("3 decimals", &|c| (c * 1e3).round() / 1e3, 5e-4),
+        ("4 decimals", &|c| (c * 1e4).round() / 1e4, 5e-5),
+        ("6 significant digits", &digits, 15. * 5e-6),
+    ];
+    for (file, round, delta) in files {
+        for step in 1..12 {
+            let angle = f64::from(step) * 0.5;
+            let (sin, cos) = (det::sin(angle), det::cos(angle));
+            let mut turned = mesh.clone();
+            for p in &mut turned.positions {
+                let [x, y, z] = [cos * p.x - sin * p.y, sin * p.x + cos * p.y, p.z];
+                *p = Vec3::new(round(x), round(y), z);
+            }
+            let volume =
+                converted(&turned).unwrap_or_else(|e| panic!("{file}, angle {angle}: {e}"));
+            let moved = 420. * 2f64.sqrt() * delta;
+            assert!(
+                (volume - 628.).abs() <= moved,
+                "{file}, angle {angle}: {volume}"
+            );
         }
-        let volume = converted(&turned).unwrap_or_else(|e| panic!("angle {angle}: {e}"));
-        assert!((volume - 628.).abs() < 1e-4, "angle {angle}: {volume}");
     }
 }

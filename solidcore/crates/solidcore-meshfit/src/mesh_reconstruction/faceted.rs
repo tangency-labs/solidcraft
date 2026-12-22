@@ -208,6 +208,14 @@ pub(super) fn build(
     Ok(body)
 }
 
+/// How far a text file with three decimals (in millimetres) moves a coordinate: half a unit in
+/// its last place.
+const TEXT_DECIMALS_ROUNDING: f64 = 5e-4;
+
+/// How far a text file with six significant digits (`%.6g`, an ASCII STL) moves a coordinate, as
+/// a share of the coordinate: half a unit in the sixth digit.
+const TEXT_DIGITS_ROUNDING: f64 = 5e-6;
+
 /// Refuse a cavity that crosses an outer shell and lies in no other, whatever the order of the
 /// facets. One point of a cavity finds the solid that holds it ([`assign_cavities`]), and one ray
 /// from it proves it inside in the body check ([`validate`]): either speaks for the whole cavity
@@ -225,17 +233,20 @@ fn check_crossings(
         .enumerate()
         .filter_map(|(i, &v)| (v < 0.).then_some(i))
         .collect();
-    // A file in single precision (a binary STL) rounds each coordinate by at most half a unit in
-    // its last place, so a corner moves by at most the root of 3 times that, and two facets that
-    // touched pass through each other by at most twice as much. The units are those of the two
-    // facets' own coordinates: a shell far away does not make a deep crossing a touch.
+    // A file rounds each coordinate before it is read. The coarsest are text files: three
+    // decimals move a coordinate by up to half a thousandth of a millimetre, six significant
+    // digits (`%.6g`) by up to 5e-6 of its size. Single precision (a binary STL) moves it by half
+    // a unit in its last place, less than either. A corner then moves by at most the root of 3
+    // times that, and two facets that touched pass through each other by at most twice as much.
+    // The size is that of the two facets' own coordinates: a shell far away does not make a deep
+    // crossing a touch.
     let rounding = |wall: &[[f64; 3]; 3], facet: &[[f64; 3]; 3]| {
         let largest = wall
             .iter()
             .chain(facet)
             .flatten()
             .fold(0f64, |m, c| m.max(c.abs()));
-        3f64.sqrt() * f64::from(f32::EPSILON) * largest
+        2. * 3f64.sqrt() * TEXT_DECIMALS_ROUNDING.max(TEXT_DIGITS_ROUNDING * largest)
     };
     let met = met_shells(
         &mesh.positions,
