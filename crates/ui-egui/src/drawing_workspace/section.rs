@@ -223,10 +223,9 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
                 }
                 if !draft.half
                     && let Some((owner, choices)) = &draft.component_choices
+                    && *owner == parent
                 {
-                    if *owner == parent {
-                        request["excluded_occurrences"] = json!(choices.iter().filter(|c| !c.cut).map(|c| &c.path).collect::<Vec<_>>());
-                    }
+                    request["excluded_occurrences"] = json!(choices.iter().filter(|c| !c.cut).map(|c| &c.path).collect::<Vec<_>>());
                 }
                 match app.run("drawing.view.section", request) {
                     Ok(_) => {
@@ -251,10 +250,10 @@ pub(crate) fn on_sheet(app: &mut SolveApp, painter: &egui::Painter, at: OnScreen
 /// The right panel: what the next click does. True when it closes.
 pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
     let mut draft = app.drawing_workspace.section.take().unwrap_or_default();
-    if let Some(parent) = draft.start.map(|s| s.0).or(draft.parent) {
-        if draft.component_choices.as_ref().map(|(owner, _)| *owner) != Some(parent) {
-            draft.component_choices = components(app, parent).map(|choices| (parent, choices));
-        }
+    if let Some(parent) = draft.start.map(|s| s.0).or(draft.parent)
+        && draft.component_choices.as_ref().map(|(owner, _)| *owner) != Some(parent)
+    {
+        draft.component_choices = components(app, parent).map(|choices| (parent, choices));
     }
     let cancel = super::inset(ui, |ui| {
         let mut kind = usize::from(draft.half);
@@ -285,25 +284,25 @@ pub(super) fn panel(app: &mut SolveApp, ui: &mut egui::Ui) -> bool {
                 draft.profiles_only = true;
                 draft.depth_mm = None;
             }
-            if let Some((_, choices)) = &mut draft.component_choices {
-                if !choices.is_empty() {
-                    ui.label(tr!("ui.drawing_section.components_to_cut"));
-                    egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
-                        let mut excluded = Vec::<Vec<u64>>::new();
-                        for choice in choices {
-                            let inherited = excluded.iter().any(|path| choice.path.starts_with(path));
-                            let mut cut = !inherited && choice.cut;
-                            ui.push_id(&choice.path, |ui| {
-                                if ui.add_enabled(!inherited, egui::Checkbox::new(&mut cut, choice.label.as_str())).changed() {
-                                    choice.cut = cut;
-                                }
-                            });
-                            if !choice.cut {
-                                excluded.push(choice.path.clone());
+            if let Some((_, choices)) = &mut draft.component_choices
+                && !choices.is_empty()
+            {
+                ui.label(tr!("ui.drawing_section.components_to_cut"));
+                egui::ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
+                    let mut excluded = Vec::<Vec<u64>>::new();
+                    for choice in choices {
+                        let inherited = excluded.iter().any(|path| choice.path.starts_with(path));
+                        let mut cut = !inherited && choice.cut;
+                        ui.push_id(&choice.path, |ui| {
+                            if ui.add_enabled(!inherited, egui::Checkbox::new(&mut cut, choice.label.as_str())).changed() {
+                                choice.cut = cut;
                             }
+                        });
+                        if !choice.cut {
+                            excluded.push(choice.path.clone());
                         }
-                    });
-                }
+                    }
+                });
             }
         }
         ui.separator();
@@ -347,7 +346,7 @@ mod tests {
         let drawing = app.session.drawing("drawing.inspect").unwrap();
         let id = drawing.views.iter().find(|v| matches!(v.kind, ViewKind::Section { .. })).unwrap().id;
         use solidcraft_engine::drawing_view;
-        let view = drawing_view::drawn_view(&app.session, &drawing, id).unwrap();
+        let view = drawing_view::drawn_view(&app.session, drawing, id).unwrap();
         let cut = view.cut.as_ref().unwrap();
         assert_eq!(cut.line.excluded_occurrences(), &[vec![second]]);
         let shown = drawing_view::shown(&app.session);
@@ -361,7 +360,7 @@ mod tests {
         assert!(!hatch.bodies[0].strokes.is_empty());
         app.run("drawing.view.edit", json!({"view": ids::encode(id), "set": {"depth_mm": 2.0}})).unwrap();
         let drawing = app.session.drawing("drawing.inspect").unwrap();
-        let view = drawing_view::drawn_view(&app.session, &drawing, id).unwrap();
+        let view = drawing_view::drawn_view(&app.session, drawing, id).unwrap();
         assert!(!view.cut.as_ref().unwrap().line.profiles_only());
         let (set, extents) = drawing_view::measured(&shown, &view).unwrap();
         let height = |path: u64| {
@@ -380,7 +379,7 @@ mod tests {
         assert_eq!(excluded_faces, 6);
         app.run("drawing.view.edit", json!({"view": ids::encode(id), "set": {"profiles_only": true}})).unwrap();
         let drawing = app.session.drawing("drawing.inspect").unwrap();
-        let view = drawing_view::drawn_view(&app.session, &drawing, id).unwrap();
+        let view = drawing_view::drawn_view(&app.session, drawing, id).unwrap();
         let (set, extents) = drawing_view::measured(&shown, &view).unwrap();
         let excluded = set.bodies.iter().find(|b| b.path == [second]).unwrap();
         assert_eq!(set.body(excluded).unwrap().body.face_count(), excluded_faces);
