@@ -38,6 +38,8 @@
 //! Deviations: no upstream counterpart.
 
 pub mod moves;
+pub mod one_sided;
+pub mod shadow;
 pub mod traced;
 
 use crate::eval::geometry::{Curve, Frame, Surface};
@@ -228,6 +230,17 @@ impl Motion {
                 angle,
                 rise,
             } => add(mul(cross(axis, sub(p, point)), angle), mul(axis, rise)),
+        }
+    }
+
+    /// How much more the velocity is a step `e` from any point (it is affine in the point).
+    #[must_use]
+    pub fn velocity_change(&self, e: V) -> V {
+        match *self {
+            Motion::Slide { .. } => [0.0; 3],
+            Motion::Turn { axis, angle, .. } | Motion::Screw { axis, angle, .. } => {
+                mul(cross(axis, e), angle)
+            }
         }
     }
 
@@ -1606,59 +1619,47 @@ pub struct ScrewFrame {
     pub lead: f64,
 }
 
-/// How many even steps along a curved outline edge its distance from the axis is looked at
-/// ([`ScrewFrame::curve_within_reach`]).
-pub const REACH_SAMPLES: usize = 64;
-/// Bisections of a crossing of the reach on a curved outline edge.
-const REACH_BISECTIONS: usize = 60;
-/// Golden-section steps on a sampled least distance from the axis on a curved outline edge.
-const REACH_GOLDEN: usize = 80;
-
-/// One outline piece's shadow in the half-plane: its first and last points `(ρ, ζ)`, and
-/// whether it comes into the reach at its start and leaves it at its end.
+/// One outline piece's shadow in the half-plane: where it starts and ends.
 #[derive(Clone, Copy, Debug)]
 pub struct ShadowEnds {
-    /// The first point, `(ρ, ζ)`.
-    pub first: [f64; 2],
-    /// The last point, `(ρ, ζ)`.
-    pub last: [f64; 2],
-    /// Whether it comes into the reach at its start.
-    pub enters: bool,
-    /// Whether it leaves the reach at its end.
-    pub leaves: bool,
+    /// `ζ` at its first point.
+    pub first: f64,
+    /// `ζ` at its last point.
+    pub last: f64,
+    /// The corner it starts at; `None` where it comes into the reach there.
+    pub from: Option<u32>,
+    /// The corner it ends at; `None` where it leaves the reach there.
+    pub to: Option<u32>,
 }
 
 /// The shadow pieces linked into closed loops of the half-plane, each as the pieces' indices in
-/// order: a piece that ends at a corner goes on with the piece that starts there (within a
-/// thousand times `tolerance`); one that leaves the reach goes on, along the reach's edge, with
-/// the piece that comes back nearest to it the way the outline runs there (the shadow of a
-/// face's boundary taken round its outward normal runs with the shadow on its right, so along
-/// the reach's edge, where the shadow lies nearer the axis, it runs towards −ζ). `None` where
-/// the pieces do not close up, or a corner starts two pieces.
+/// order. A piece that ends at a corner goes on with the piece that starts at the same corner. One
+/// that leaves the reach goes on, along the reach's edge, with the piece that comes back
+/// nearest to it the way the outline runs there: the shadow of a face's boundary taken round its
+/// outward normal runs with the shadow on its right, so along the reach's edge, where the shadow
+/// lies nearer the axis, it runs towards −ζ. `None` where the pieces do not close up, a corner starts two
+/// pieces, or two pieces that leave go on with one that comes back: along the reach's edge the
+/// ends then do not take turns, and which belong together is not known.
 #[must_use]
-pub fn link_shadow_pieces(pieces: &[ShadowEnds], tolerance: f64) -> Option<Vec<Vec<usize>>> {
-    let near = 1e3 * tolerance;
-    let close = |a: [f64; 2], b: [f64; 2]| det::hypot(a[0] - b[0], a[1] - b[1]) <= near;
+pub fn link_shadow_pieces(pieces: &[ShadowEnds]) -> Option<Vec<Vec<usize>>> {
     let next_of = |i: usize| -> Option<usize> {
         let p = pieces.get(i)?;
-        let end = p.last;
-        if p.leaves {
-            // the comeback below `end` along the reach's edge, nearest it
-            pieces
+        let Some(corner) = p.to else {
+            // the comeback below its end along the reach's edge, nearest it
+            return pieces
                 .iter()
                 .enumerate()
-                .filter(|(_, q)| q.enters && q.first[1] < end[1] + near)
-                .max_by(|a, b| a.1.first[1].total_cmp(&b.1.first[1]))
-                .map(|(j, _)| j)
-        } else {
-            let mut found = pieces
-                .iter()
-                .enumerate()
-                .filter(|(_, q)| !q.enters && close(q.first, end));
-            let one = found.next().map(|(j, _)| j);
-            // a corner where two outline pieces start is not one loop's
-            found.next().is_none().then_some(one).flatten()
-        }
+                .filter(|(_, q)| q.from.is_none() && q.first <= p.last)
+                .max_by(|a, b| a.1.first.total_cmp(&b.1.first))
+                .map(|(j, _)| j);
+        };
+        let mut found = pieces
+            .iter()
+            .enumerate()
+            .filter(|(_, q)| q.from == Some(corner));
+        let one = found.next().map(|(j, _)| j);
+        // a corner where two outline pieces start is not one loop's
+        found.next().is_none().then_some(one).flatten()
     };
     let mut used = vec![false; pieces.len()];
     let mut loops = Vec::new();
@@ -1783,118 +1784,6 @@ impl ScrewFrame {
         };
         let (s0, s1) = (lo.max(0.0), hi.min(1.0));
         (s0 < s1).then_some([s0, s1])
-    }
-
-    /// The parts of a curved outline edge within `reach` of the axis, as fractions along the
-    /// outline: `point(f)` is the edge's point at fraction `f` along the edge itself, which runs
-    /// backwards along the outline when `reversed`. Its distance from the axis is looked at
-    /// [`REACH_SAMPLES`] even steps along it, each change bisected on the edge. Each sampled
-    /// least distance outside the reach (a sample no farther than both its neighbours) is
-    /// refined by golden section between its neighbours: where the edge dips inside the reach
-    /// between two samples (a tool that grazes the stock), that dip is a part too, its ends
-    /// bisected either side of the least point. `None` for a point `point` does not give.
-    pub fn curve_within_reach(
-        &self,
-        point: impl Fn(f64) -> Option<V>,
-        reversed: bool,
-        reach: f64,
-    ) -> Option<Vec<[f64; 2]>> {
-        let inside = |s: f64| -> Option<bool> {
-            let f = if reversed { 1.0 - s } else { s };
-            Some(self.radius(point(f)?) <= reach)
-        };
-        #[allow(clippy::cast_precision_loss)] // a fixed small count
-        let at = |i: usize| i as f64 / REACH_SAMPLES as f64;
-        let bisect = |mut a: f64, mut b: f64, a_in: bool| -> Option<f64> {
-            for _ in 0..REACH_BISECTIONS {
-                let m = 0.5 * (a + b);
-                if inside(m)? == a_in {
-                    a = m;
-                } else {
-                    b = m;
-                }
-            }
-            Some(0.5 * (a + b))
-        };
-        let mut out = Vec::new();
-        let mut was = inside(0.0)?;
-        let mut from = was.then_some(0.0);
-        for i in 1..=REACH_SAMPLES {
-            let s = at(i);
-            let now = inside(s)?;
-            if now != was {
-                let cross = bisect(at(i - 1), s, was)?;
-                if now {
-                    from = Some(cross);
-                } else if let Some(f) = from.take() {
-                    out.push([f, cross]);
-                }
-            }
-            was = now;
-        }
-        if let Some(f) = from {
-            out.push([f, 1.0]);
-        }
-        // dips inside the reach between two samples
-        let radius = |s: f64| -> Option<f64> {
-            let f = if reversed { 1.0 - s } else { s };
-            Some(self.radius(point(f)?))
-        };
-        let rs: Vec<f64> = (0..=REACH_SAMPLES)
-            .map(|i| radius(at(i)))
-            .collect::<Option<_>>()?;
-        let mut dips = Vec::new();
-        for i in 0..=REACH_SAMPLES {
-            let r = *rs.get(i)?;
-            let before = if i == 0 { None } else { rs.get(i - 1).copied() };
-            let after = rs.get(i + 1).copied();
-            if r <= reach || before.is_some_and(|b| b < r) || after.is_some_and(|a| a < r) {
-                continue;
-            }
-            let (mut a, mut b) = (at(i.saturating_sub(1)), at((i + 1).min(REACH_SAMPLES)));
-            let phi = 0.5 * (det::sqrt(5.0) - 1.0);
-            let (mut c, mut d) = (b - phi * (b - a), a + phi * (b - a));
-            let (mut rc, mut rd) = (radius(c)?, radius(d)?);
-            for _ in 0..REACH_GOLDEN {
-                if rc <= rd {
-                    b = d;
-                    (d, rd) = (c, rc);
-                    c = b - phi * (b - a);
-                    rc = radius(c)?;
-                } else {
-                    a = c;
-                    (c, rc) = (d, rd);
-                    d = a + phi * (b - a);
-                    rd = radius(d)?;
-                }
-            }
-            let least = if rc <= rd { c } else { d };
-            if radius(least)? > reach {
-                continue;
-            }
-            let lo = at(i.saturating_sub(1));
-            let hi = at((i + 1).min(REACH_SAMPLES));
-            let into = if inside(lo)? {
-                lo
-            } else {
-                bisect(lo, least, false)?
-            };
-            let out_of = if inside(hi)? {
-                hi
-            } else {
-                bisect(least, hi, true)?
-            };
-            // a flat least distance sampled twice finds the same dip twice
-            if dips.last().is_some_and(|d: &[f64; 2]| d[1] >= into) {
-                continue;
-            }
-            dips.push([into, out_of]);
-        }
-        if !dips.is_empty() {
-            out.extend(dips);
-            out.sort_by(|x, y| x[0].total_cmp(&y[0]));
-        }
-        Some(out)
     }
 
     /// How far from the axis a body with faces on `surfaces`, edges on `curves` and corners
@@ -2837,39 +2726,37 @@ mod tests {
 
     use super::*;
 
-    /// A straight edge passing 9.999 from a screw's axis, its nearest point midway between two
-    /// of the [`REACH_SAMPLES`] samples (the edge 60 long, the samples 0.94 apart): within a reach
-    /// of 10 only the 0.283 about that point, which no sample sees. It is found, to the
-    /// bisection's rounding, at `f* ± √(10² − 9.999²)/60`.
+    /// The outline's pieces linked by their corners and, where it leaves the reach, by turns along
+    /// the reach's edge.
     #[test]
-    fn an_edge_grazing_the_reach_between_two_samples_is_found() {
-        let frame = ScrewFrame::of(&Motion::Screw {
-            point: [0.0; 3],
-            axis: [0.0, 0.0, 1.0],
-            angle: 1.0,
-            rise: 1.0,
-        })
-        .unwrap();
-        #[allow(clippy::cast_precision_loss)]
-        let star = 32.5 / REACH_SAMPLES as f64;
-        let edge = |f: f64| Some([60.0 * (f - star), 9.999, 0.0]);
-        let parts = frame.curve_within_reach(edge, false, 10.0).unwrap();
-        let half = det::sqrt(100.0 - 9.999 * 9.999) / 60.0;
-        assert_eq!(parts.len(), 1, "{parts:?}");
-        let [a, b] = parts[0];
-        assert!((a - (star - half)).abs() <= 1e-12, "{a}");
-        assert!((b - (star + half)).abs() <= 1e-12, "{b}");
-        // reversed, the same part from the other end
-        let parts = frame.curve_within_reach(edge, true, 10.0).unwrap();
-        let [a, b] = parts[0];
-        assert!((a - (1.0 - star - half)).abs() <= 1e-12, "{a}");
-        assert!((b - (1.0 - star + half)).abs() <= 1e-12, "{b}");
-        // passing outside the reach, nothing
-        let wide = |f: f64| Some([60.0 * (f - star), 10.001, 0.0]);
-        assert!(frame
-            .curve_within_reach(wide, false, 10.0)
-            .unwrap()
-            .is_empty());
+    fn a_shadow_links_by_its_corners_and_its_turns_along_the_reach() {
+        let piece = |first: f64, last: f64, from: Option<u32>, to: Option<u32>| ShadowEnds {
+            first,
+            last,
+            from,
+            to,
+        };
+        let bar = [
+            piece(1.0, 1.1, None, Some(7)),
+            piece(-0.9, -1.0, None, None),
+            piece(1.1, 1.0, Some(7), None),
+        ];
+        // the second leaves with nothing below it to go on with
+        assert_eq!(link_shadow_pieces(&bar), None);
+        let bar = [
+            piece(-1.0, 0.0, None, Some(7)),
+            piece(0.0, 1.0, Some(7), None),
+        ];
+        assert_eq!(link_shadow_pieces(&bar), Some(vec![vec![0, 1]]));
+        // two that leave above one that comes back: which goes on with it is not known
+        let nested = [piece(-1.0, 2.0, None, None), piece(-2.0, 1.0, None, None)];
+        assert_eq!(link_shadow_pieces(&nested), None);
+        // corners a hair apart are told apart
+        let near = [
+            piece(0.0, 1e-9, Some(1), Some(2)),
+            piece(1e-9, 0.0, Some(3), Some(1)),
+        ];
+        assert_eq!(link_shadow_pieces(&near), None);
     }
 
     /// A degree-1 spline from (0, 0, 0) to (0, 0, 4) between two planes turns between them as the

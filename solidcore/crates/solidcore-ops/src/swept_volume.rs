@@ -35,6 +35,16 @@ pub use solidcore::sweep::swept_volume::Motion;
 /// The most tools the cut takes in turn before it is refused.
 const MAX_CUTS: usize = 256;
 
+/// Why a face's prism is refused.
+const ACROSS_ITSELF: &str =
+    "swept volume: a face this motion may carry across itself is not swept yet";
+
+/// No reach: for asking only what kind of characteristic a surface has.
+const NO_REACH: Reach<'static> = Reach {
+    points: &[],
+    bulge: 0.0,
+};
+
 fn refused(r: Refusal) -> Error {
     Error::Unsupported(r.reason())
 }
@@ -93,10 +103,15 @@ fn swept_from_cut(cut: &Body, motion: &Motion) -> Result<Body> {
         let face = sorted.record.faces.get(fi).ok_or(Error::Exception)?;
         let surface = surface_of(&face.surface)?;
         let edges = face_curves(&sorted.record, face)?;
+        // the prism's certificate holds for faces cut where the closed forms say
+        if let Err(why) = kernel::characteristic(&surface, motion, NO_REACH) {
+            if !kernel::prism_embeds(&surface, motion, &edges) {
+                return Err(Error::Unsupported(ACROSS_ITSELF));
+            }
+            return Err(refused(why));
+        }
         if !kernel::prism_embeds(&surface, motion, &edges) {
-            return Err(Error::Unsupported(
-                "swept volume: a face this motion may carry across itself is not swept yet",
-            ));
+            return Err(Error::Unsupported(ACROSS_ITSELF));
         }
         let mut mark = vec![false; sorted.front.len()];
         if let Some(m) = mark.get_mut(fi) {
@@ -476,6 +491,7 @@ fn sort(cut: &Body, motion: &Motion) -> Result<Sorted> {
         front.push(side == Side::Front);
         inside.push((*p, n));
     }
+    prove_one_sided(cut, &record, &order, &front, &shell_side, motion)?;
     Ok(Sorted {
         record,
         moved,
@@ -484,6 +500,98 @@ fn sort(cut: &Body, motion: &Motion) -> Result<Sorted> {
         inside,
         order,
     })
+}
+
+/// Proves that each face of `cut` on a surface with no closed-form characteristic moves one way
+/// all over, the way `front` sorts it from one point: its cuts were traced, and nothing but the
+/// result shows that the trace missed none ([`kernel::one_sided`]). The faces with a closed form
+/// are cut where it says.
+///
+/// # Errors
+/// [`Error::Unsupported`] with the reason the surface has no closed form, for a face not proved;
+/// a cancel or a spent budget as it comes.
+fn prove_one_sided(
+    cut: &Body,
+    record: &Record,
+    order: &solidcore_convert::brep::Order,
+    front: &[bool],
+    shell_side: &BTreeMap<usize, (usize, bool)>,
+    motion: &Motion,
+) -> Result<()> {
+    let surfaces = record
+        .faces
+        .iter()
+        .map(|f| surface_of(&f.surface))
+        .collect::<Result<Vec<_>>>()?;
+    let points: Vec<[f64; 3]> = record.vertices.iter().map(|v| v.point).collect();
+    let reach = Reach {
+        points: &points,
+        bulge: kernel::bulge(&surfaces),
+    };
+    let length = kernel::one_sided::length(kernel::traced::tolerance(reach));
+    // the pieces of one cut face: the faces on one surface in the same parameters
+    let mut sets: Vec<(Refusal, Vec<usize>)> = Vec::new();
+    for (i, surface) in surfaces.iter().enumerate() {
+        let Err(why) = kernel::characteristic(surface, motion, reach) else {
+            continue;
+        };
+        let face = record.faces.get(i).ok_or(Error::Exception)?;
+        let same = |set: &&mut (Refusal, Vec<usize>)| {
+            set.1
+                .first()
+                .and_then(|&j| record.faces.get(j))
+                .is_some_and(|f| f.surface == face.surface && f.nurbs == face.nurbs)
+        };
+        match sets.iter_mut().find(same) {
+            Some((_, set)) => set.push(i),
+            None => sets.push((why, vec![i])),
+        }
+    }
+    for (why, set) in sets {
+        let mut pieces = Vec::new();
+        let mut ids = Vec::new();
+        for &i in &set {
+            let face = record.faces.get(i).ok_or(Error::Exception)?;
+            let &(_, forward) = shell_side.get(&i).ok_or(Error::Exception)?;
+            pieces.push(kernel::one_sided::Piece {
+                // leaving the solid is moving along the outward normal
+                along_normal: front.get(i) == Some(&forward),
+                trims: face_edges(face)
+                    .map(|oe| solidcore_convert::curve2(&oe.pcurve))
+                    .collect(),
+            });
+            ids.push(*order.faces.get(i).ok_or(Error::Exception)?);
+        }
+        let face = set
+            .first()
+            .and_then(|&i| record.faces.get(i))
+            .ok_or(Error::Exception)?;
+        let on = surface_of(face.nurbs.as_ref().unwrap_or(&face.surface))?;
+        let proved = crate::session::with_body("swept_volume::one_sided", cut, |k, b| {
+            use solidcore::intersect::point_class::PointClassType;
+            let r = kernel::one_sided::one_sided(&on, motion, &pieces, length, |at| {
+                k.check_cancelled("swept_volume::one_sided")?;
+                let Some([u, v]) = at else { return Ok(None) };
+                for (n, id) in ids.iter().enumerate() {
+                    let at = solidcore::math::Point2::new(u, v);
+                    let class = solidcore::query::api_queries::face_classify_uv(k, b, *id, at)?;
+                    if class == PointClassType::Face {
+                        return Ok(Some(n));
+                    }
+                }
+                Ok(None)
+            });
+            match r {
+                Ok(_) => Ok(true),
+                Err(kernel::one_sided::Failed::Unproved(_)) => Ok(false),
+                Err(kernel::one_sided::Failed::Caller(e)) => Err(e),
+            }
+        })?;
+        if !proved {
+            return Err(refused(why));
+        }
+    }
+    Ok(())
 }
 
 /// The side of face `i` of `cut` at the first point of a grid over its parameters that lies
@@ -1434,9 +1542,9 @@ const SHADOW_DEGREE: usize = 5;
 /// half-plane by the screw sweep itself ([`crate::sweep::screw_sweep_with`]), so no screw walls
 /// are united in space. That route is taken for a tool whose outline is one loop in the
 /// half-plane (its faces of any kind: a face whose characteristic has no closed form is cut along
-/// its traced one first), each outline curve fitted through the exact projection and checked
-/// against it between the points it was fitted through; any other tool, motion or stock takes
-/// `stock` less [`swept_volume`].
+/// its traced one first), each outline curve fitted through the exact projection and proved to
+/// lie along it everywhere ([`kernel::shadow`]); any other tool, motion or stock takes `stock` less
+/// [`swept_volume`].
 ///
 /// # Errors
 /// Those of [`swept_volume`] and [`crate::boolean::boolean`]; [`Error::Empty`] when nothing of
@@ -1518,14 +1626,17 @@ fn screw_cut_by_shadow(stock: &Body, tool: &Body, motion: &Motion) -> Result<Opt
             else {
                 return Ok(None);
             };
-            for &(_, t, _) in &shadow.samples {
-                theta = [theta[0].min(t), theta[1].max(t)];
-            }
+            theta = [
+                theta[0].min(shadow.held.theta[0]),
+                theta[1].max(shadow.held.theta[1]),
+            ];
             let [enters, leaves] = kernel::clipped_ends(range);
+            let [start, end] = edge.vertices;
+            let (start, end) = if reversed { (end, start) } else { (start, end) };
             pieces.push(Piece {
                 shadow,
-                enters,
-                leaves,
+                from: (!enters).then_some(start),
+                to: (!leaves).then_some(end),
             });
         }
     }
@@ -1535,15 +1646,37 @@ fn screw_cut_by_shadow(stock: &Body, tool: &Body, motion: &Motion) -> Result<Opt
             theta = [theta[0].min(t), theta[1].max(t)];
         }
     }
+    // and what lies between them: the faces' and edges' own control points hold every angle
+    let mut faces = Vec::new();
+    for face in &record.faces {
+        if !matches!(face.surface, Surface::Plane { .. }) {
+            let on = surface_of(face.nurbs.as_ref().unwrap_or(&face.surface))?;
+            faces.push((on, face.domain));
+        }
+    }
+    let edges = record
+        .edges
+        .iter()
+        .map(|e| Ok((edge_curve(e)?, e.interval)))
+        .collect::<Result<Vec<_>>>()?;
+    let straight = record
+        .edges
+        .iter()
+        .all(|e| matches!(e.curve, solidcore_record::brep::Curve::Line { .. }));
+    match kernel::shadow::angles_held(&frame, &faces, &edges, &corners, theta, reach) {
+        Some(held) => theta = held,
+        // flat faces and straight edges span the angles of their corners, all looked at
+        None if faces.is_empty() && straight => {}
+        None => return Ok(None),
+    }
     let Some(turns) = frame.shadow_turns(theta, angle) else {
         return Ok(None);
     };
     // the tool's part within the reach starts wholly before the stock and ends wholly past it
     let mut zeta = [f64::INFINITY, f64::NEG_INFINITY];
     for piece in &pieces {
-        for &(_, _, z) in &piece.shadow.samples {
-            zeta = [zeta[0].min(z), zeta[1].max(z)];
-        }
+        let [lo, hi] = piece.shadow.held.zeta;
+        zeta = [zeta[0].min(lo), zeta[1].max(hi)];
     }
     // two bounds on its heights, its box's and its shadow's within the reach: the closer holds
     let (tool_lo, tool_hi) = tool.bounds()?;
@@ -1559,7 +1692,7 @@ fn screw_cut_by_shadow(stock: &Body, tool: &Body, motion: &Motion) -> Result<Opt
     let Some(ends) = pieces.iter().map(Piece::ends).collect::<Option<Vec<_>>>() else {
         return Ok(None);
     };
-    let Some(loops) = kernel::link_shadow_pieces(&ends, tolerance) else {
+    let Some(loops) = kernel::link_shadow_pieces(&ends) else {
         return Ok(None);
     };
     let Some(curves) = placed_loops(&frame, &pieces, &loops, theta[0])? else {
@@ -1663,20 +1796,26 @@ fn outline_edges(s: &Sorted) -> Result<Option<Vec<(usize, bool)>>> {
     Ok((!out.is_empty()).then_some(out))
 }
 
+/// The kernel's curve of `edge`, in the parameter its interval is in.
+fn edge_curve(edge: &Edge) -> Result<solidcore::eval::geometry::Curve> {
+    solidcore_convert::curve(edge.nurbs.as_ref().unwrap_or(&edge.curve)).map_err(invalid)
+}
+
 /// The parts of `edge` (as fractions along the outline, the edge running backwards along it
 /// when `reversed`) within `reach` of the frame's axis: a line's in closed form
-/// ([`kernel::ScrewFrame::within_reach`]), a curve's by the kernel's samples
-/// ([`kernel::ScrewFrame::curve_within_reach`]). `None` for a point the edge does not give.
+/// ([`kernel::ScrewFrame::within_reach`]), a curve's by its crossings, all of them isolated
+/// ([`kernel::shadow::EdgePath::within_reach`]). `None` for a curve the kernel does not take.
 fn edge_within_reach(
     frame: &kernel::ScrewFrame,
     edge: &Edge,
     reversed: bool,
     reach: f64,
 ) -> Result<Option<Vec<[f64; 2]>>> {
-    let exact = crate::eval_curve::ExactCurve::new(edge.nurbs.as_ref().unwrap_or(&edge.curve))?;
-    let point =
-        |f: f64| -> Option<[f64; 3]> { exact.at(edge.interval, f).map(|(p, _)| [p.x, p.y, p.z]) };
     if matches!(edge.curve, solidcore_record::brep::Curve::Line { .. }) {
+        let exact = crate::eval_curve::ExactCurve::new(edge.nurbs.as_ref().unwrap_or(&edge.curve))?;
+        let point = |f: f64| -> Option<[f64; 3]> {
+            exact.at(edge.interval, f).map(|(p, _)| [p.x, p.y, p.z])
+        };
         let (Some(a), Some(b)) = (point(0.0), point(1.0)) else {
             return Ok(None);
         };
@@ -1685,24 +1824,27 @@ fn edge_within_reach(
             frame.within_reach(p0, p1, reach).into_iter().collect(),
         ));
     }
-    Ok(frame.curve_within_reach(point, reversed, reach))
+    Ok(
+        kernel::shadow::EdgePath::new(frame, &edge_curve(edge)?, edge.interval)
+            .and_then(|path| path.within_reach(reversed, reach)),
+    )
 }
 
-/// One outline edge's shadow within the reach, and whether it comes into the reach at its start
-/// and leaves it at its end.
+/// One outline edge's shadow within the reach, and the corners it runs between: none where it comes
+/// into the reach at its start, or leaves it at its end.
 struct Piece {
     shadow: Shadow,
-    enters: bool,
-    leaves: bool,
+    from: Option<u32>,
+    to: Option<u32>,
 }
 
 impl Piece {
     fn ends(&self) -> Option<kernel::ShadowEnds> {
         Some(kernel::ShadowEnds {
-            first: self.first()?,
-            last: self.last()?,
-            enters: self.enters,
-            leaves: self.leaves,
+            first: self.first()?[1],
+            last: self.last()?[1],
+            from: self.from,
+            to: self.to,
         })
     }
     fn first(&self) -> Option<[f64; 2]> {
@@ -1729,7 +1871,7 @@ fn placed_loops(
     for (k, &i) in lp.iter().enumerate() {
         let p = pieces.get(i).ok_or(Error::Exception)?;
         curves.push(p.shadow.placed(frame, theta)?);
-        if p.leaves {
+        if p.to.is_none() {
             let next = lp
                 .get((k + 1) % lp.len())
                 .and_then(|&j| pieces.get(j))
@@ -1755,6 +1897,8 @@ struct Shadow {
     fit: solidcore_record::brep::Curve,
     /// Whether the shadow is the straight segment between its ends.
     straight: bool,
+    /// Every angle and height it takes, by the proof that it lies along the fit or the segment.
+    held: kernel::shadow::Held,
 }
 
 impl Shadow {
@@ -1794,9 +1938,10 @@ impl Shadow {
 }
 
 /// The helical shadow of `range` of `edge` (fractions along the loop; the edge runs backwards
-/// along it when `reversed`), fitted through more
-/// points until every exact point halfway between two of them lies within `tolerance` of the
-/// fit; `None` past [`SHADOW_MOST_POINTS`] or for a point on the axis.
+/// along it when `reversed`), fitted through more points until the exact points halfway between
+/// them lie within `tolerance` of the fit, and the whole shadow is then proved to lie along it
+/// ([`kernel::shadow::EdgePath::held`]); `None` past [`SHADOW_MOST_POINTS`] or for a point on the
+/// axis.
 fn shadow_curve(
     frame: &kernel::ScrewFrame,
     edge: &Edge,
@@ -1805,14 +1950,27 @@ fn shadow_curve(
     near: f64,
     tolerance: f64,
 ) -> Result<Option<Shadow>> {
+    let Some(path) = kernel::shadow::EdgePath::new(frame, &edge_curve(edge)?, edge.interval) else {
+        return Ok(None);
+    };
     let exact = crate::eval_curve::ExactCurve::new(edge.nurbs.as_ref().unwrap_or(&edge.curve))?;
     let at = |fraction: f64, near: f64| -> Option<(f64, f64, f64)> {
         let (p, _) = exact.at(edge.interval, fraction)?;
         frame.coordinates([p.x, p.y, p.z], near)
     };
+    let proved = |against: kernel::shadow::Against<'_>| {
+        path.held(
+            range,
+            reversed,
+            against,
+            near,
+            kernel::shadow::proof_tolerance(tolerance),
+        )
+    };
     let mut n = 8usize;
     while n <= SHADOW_MOST_POINTS {
         let (nodes, halves) = kernel::shadow_stations(n, reversed, range);
+        n = n.saturating_mul(2);
         let mut samples = Vec::with_capacity(nodes.len());
         let mut last = near;
         for &f in &nodes {
@@ -1842,16 +2000,32 @@ fn shadow_curve(
                 }
             }
         }
-        if within {
-            let flat: Vec<[f64; 2]> = samples.iter().map(|&(r, _, z)| [r, z]).collect();
-            let straight = kernel::shadow_straight(&flat, tolerance);
+        if !within {
+            continue;
+        }
+        let flat: Vec<[f64; 2]> = samples.iter().map(|&(r, _, z)| [r, z]).collect();
+        let (Some(&first), Some(&last)) = (flat.first(), flat.last()) else {
+            return Err(Error::Exception);
+        };
+        let segment = kernel::shadow_straight(&flat, tolerance)
+            .then(|| proved(kernel::shadow::Against::Segment(first, last)))
+            .flatten();
+        let straight = segment.is_some();
+        let held = match (segment, &fit) {
+            (Some(held), _) => Some(held),
+            (None, solidcore_record::brep::Curve::Spline { knots, points }) => {
+                proved(kernel::shadow::Against::Fit(knots, points))
+            }
+            _ => None,
+        };
+        if let Some(held) = held {
             return Ok(Some(Shadow {
                 samples,
                 fit,
                 straight,
+                held,
             }));
         }
-        n = n.saturating_mul(2);
     }
     Ok(None)
 }

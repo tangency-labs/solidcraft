@@ -489,6 +489,33 @@ fn a_square_bar_screwed_through_a_rod() {
     );
 }
 
+/// A 2 mm square bar lying right through the axis, screwed at a lead of 6 mm through a rod of
+/// radius 5 and length 20: both its ends cut, half a turn and so 3 mm apart. At radius `ρ > 1` each
+/// end's shadow is `2 + 2 (3/π) asin(1/ρ)` high, so the two leave nothing where that is 3 or more
+/// (`ρ ≤ 2`) and `1 - (6/π) asin(1/ρ)` of every 3 mm beyond: what is left is
+/// `2π · 20 / 3 · ∫ ρ (1 - (6/π) asin(1/ρ)) dρ` over 2 to 5.
+#[test]
+fn a_bar_through_the_axis_cuts_with_both_ends() {
+    let rod = make_cylinder([0.0; 3], 5.0, 20.0).unwrap();
+    let bar = make_box([-8.0, -1.0, -3.0], [16.0, 2.0, 2.0]).unwrap();
+    let r = screw_cut(
+        &rod,
+        &bar,
+        &Motion::Screw {
+            point: [0.0; 3],
+            axis: [0.0, 0.0, 1.0],
+            angle: 9.0 * PI,
+            rise: 27.0,
+        },
+    );
+    // ∫ ρ asin(1/ρ) dρ = ρ² asin(1/ρ) / 2 + √(ρ² - 1) / 2, asin(1/5) = 0.20135792079033080
+    let to_5 = 0.5 * (25.0 * 0.201_357_920_790_330_8 + det::sqrt(24.0));
+    let to_2 = 0.5 * (4.0 * PI / 6.0 + det::sqrt(3.0));
+    let left = 40.0 * PI / 3.0 * (21.0 / 2.0 - 6.0 / PI * (to_5 - to_2));
+    let v = r.unwrap().volume(1e-10).unwrap();
+    assert!((v - left).abs() < 1e-6 * left, "{v} for {left}");
+}
+
 /// A cone screwed about an axis other than its own: its characteristic, which has no closed form
 /// there, is now traced, so the old reason ("screwed") no longer applies. A screw's envelope is
 /// never certified embedded, so its swept volume is the solid united with each front face's
