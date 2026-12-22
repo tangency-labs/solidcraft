@@ -6983,6 +6983,11 @@ impl SolveApp {
         } else {
             viewport::show(self, ui);
         }
+        // A hidden sketch view could not handle the release. Discard its stroke before
+        // showing that view again can apply an edit at the pointer's new position.
+        if self.viewport.trim_drag && !ui.input(|i| i.pointer.primary_down()) {
+            sketch_tools::cancel_trim_drag(self);
+        }
         view_window_drag::paint_hover_outline(self, ui);
     }
 

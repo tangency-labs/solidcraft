@@ -1587,11 +1587,17 @@ fn trim_selected(sk: &mut Sketch, ci: usize, at: Vec2, construction: bool, cmd: 
     rebind_attached_points(sk, ci, &keep);
     tie(sk, &keep)?;
     if construction {
-        // As in Break, a point held halfway along the original line still bisects it.
-        if matches!(cuts.as_slice(), [cut] if cut.cutter.is_none() && cut.point.is_some_and(|p| midpoints.contains(&p)))
+        // Both halves still meet at the original midpoint, even when a crossing made the cut.
+        // The crossing may already imply equal lengths (a center rectangle's diagonals).
+        if let [(_, point)] = welds.as_slice()
+            && midpoints.contains(point)
             && let [a, b] = pieces.as_slice()
         {
-            add_c(sk, ConstraintKind::Equal { a: *a, b: *b })?;
+            let mut equal = sk.clone();
+            add_c(&mut equal, ConstraintKind::Equal { a: *a, b: *b })?;
+            if dof_now(&equal) < dof_now(sk) {
+                *sk = equal;
+            }
         }
         sk.remove_points(&welds.iter().map(|&(from, _)| from).collect::<Vec<_>>());
         let piece = sk.curves.get_mut(picked).ok_or_else(|| bad(cmd, "piece"))?;

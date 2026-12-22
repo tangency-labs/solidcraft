@@ -190,6 +190,15 @@ pub fn trim_drag_start(app: &mut SolveApp, proj: &Proj, press: Pos2) -> bool {
     true
 }
 
+pub(crate) fn cancel_trim_drag(app: &mut SolveApp) {
+    app.viewport.trim_drag = false;
+    if let Some(tool) = app.tool.as_mut().filter(|t| is_trim(t.cmd)) {
+        tool.pts.clear();
+    }
+    TRIM_LAST.with(|c| c.set(None));
+    TRIM_REMOVED.with(|r| r.borrow_mut().clear());
+}
+
 /// A drag preview and release use the active Trim variant.
 fn trim_params(tool: &Tool, mut params: Value) -> Value {
     if tool.cmd == "sketch.trim.construction" {

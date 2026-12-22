@@ -13178,9 +13178,8 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // last step; a move after the release in the same frame does not. A release outside the view
     // ends the path where it last was in the view; only a frame without a release event (the
     // button went up unseen) takes the pointer's latest position.
-    // Only the sketch's view can finish the drag. If the sketch closed mid-drag, both
-    // sides are None and the release can still clear the drag state.
-    if app.viewport.trim_drag && crate::sketch_view::active_sketch(app) == app.session.active_sketch {
+    // A passive view can draw before the sketch's view. Leave the release for the latter.
+    if app.viewport.trim_drag && crate::sketch_view::active_sketch(app).is_some() {
         let at = ui.input(|i| i.pointer.latest_pos()).filter(|p| rect.contains(*p));
         if resp.drag_stopped() || !ui.input(|i| i.pointer.primary_down()) {
             app.viewport.trim_drag = false;
