@@ -211,11 +211,27 @@ mod weld_tests {
         assert!(matches!(throat(&s), Some(solidcraft_feature_weld::symbol_drawing::Size::Throat(a)) if (a - 6.0).abs() < 1e-9));
         s.execute("parameters.change", &json!({"name": "plate", "expression": "0 mm"})).unwrap();
         assert_eq!(settings(&s), now, "a size of 0 is not taken");
+        // and the weld says so, in weld.status and on its row in the Browser
+        let id = s.doc.welds[0].id;
+        let status = |s: &mut Session| s.execute("weld.status", &json!({"id": id})).unwrap()["welds"][0].clone();
+        let entry = status(&mut s);
+        assert_eq!(entry["status"], "failed", "{entry}");
+        assert!(entry["why"].as_str().is_some_and(|w| w.contains("parameters' values")), "{entry}");
+        assert!(s.weld_problem(id).is_some_and(|w| w.contains("parameters' values")), "{:?}", s.weld_problem(id));
         let back = solidcraft_doc::format::read(&serde_json::to_string(&s.doc).unwrap()).unwrap();
         assert_eq!(back.welds, s.doc.welds);
         s.execute("edit.undo", &json!({})).unwrap();
         s.execute("edit.undo", &json!({})).unwrap();
         assert!((settings(&s).size["a"] - 3.0).abs() < 1e-9, "{:?}", settings(&s).size);
+        assert_eq!((status(&mut s)["status"].clone(), s.weld_problem(id)), (json!("built"), None), "back at values it takes");
+        // the parameter renamed: the weld's expressions name it by its new name and still follow
+        s.execute("parameters.rename", &json!({"name": "plate", "new_name": "thickness"})).unwrap();
+        assert_eq!(settings(&s).expressions["size.a"], "thickness * 0.3");
+        s.execute("parameters.change", &json!({"name": "thickness", "expression": "20 mm"})).unwrap();
+        assert!((settings(&s).size["a"] - 6.0).abs() < 1e-9, "{:?}", settings(&s).size);
+        // and not deleted while a weld is sized by it
+        let deleted = s.execute("parameters.delete", &json!({"name": "thickness"}));
+        assert!(deleted.as_ref().is_err_and(|e| e.to_string().contains("weld W1 (size.a)")), "{deleted:?}");
         let plain = crate::tests::tee_weld(&mut s, 2, json!({"size":{"a":"1.5 * 2"}}));
         s.execute("weld.create", &plain).unwrap();
         assert!(s.doc.welds[2].settings.expressions.is_empty());

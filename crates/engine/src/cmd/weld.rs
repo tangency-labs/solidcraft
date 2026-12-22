@@ -493,6 +493,13 @@ pub(crate) fn statuses_of(s: &Session, doc: solidcraft_doc::Document, cmd: &str)
                 WeldStatus::Failed(why) => (entry.status, entry.why) = (WeldStatusKind::Failed, Some(why)),
                 WeldStatus::Suppressed(why) => (entry.status, entry.why) = (WeldStatusKind::Suppressed, Some(why)),
             }
+            // sized by parameters whose values it cannot take (#24180 W35): it stands at its last
+            // numbers, so it is not built as asked
+            if let (WeldStatusKind::Built, Some(why)) = (entry.status, s.weld_not_following(w.id)) {
+                (entry.status, entry.why) = (WeldStatusKind::Failed, Some(why));
+                entry.notices.clear();
+                entry.notes.clear();
+            }
             // suppressed itself (weld.suppress, W87): found as it would build, but not built
             if suppressed {
                 (entry.status, entry.why) = (WeldStatusKind::Suppressed, Some(format!("W{number} is suppressed")));
@@ -816,12 +823,15 @@ const EDITABLE: &[&str] = &["process", "position", "quality", "wps", "filler", "
 impl Session {
     /// Welds whose fields keep expressions follow the parameters they name (#24180 W35): each
     /// expressed field is evaluated again and the weld takes the new numbers when they make valid
-    /// settings; a symbol built from the weld's settings is built again. The document is touched
-    /// only when a weld changes, so a design without such welds stays the same document.
+    /// settings; a symbol built from the weld's settings is built again. A weld that cannot take
+    /// them keeps the numbers it had and says why ([`Session::weld_not_following`]). The document
+    /// is touched only when a weld changes, so a design without such welds stays the same document.
     pub(crate) fn follow_weld_expressions(&mut self) {
         if self.doc.welds.iter().all(|w| w.settings.expressions.is_empty()) {
+            self.keep_welds_not_following(std::collections::BTreeMap::new());
             return;
         }
+        let mut refused = std::collections::BTreeMap::new();
         let doc = &self.doc;
         let followed: Vec<(usize, WeldSettings, Option<solidcraft_feature_weld::symbol_drawing::Weld>)> = doc
             .welds
@@ -833,13 +843,21 @@ impl Session {
                         solidcraft_doc::weld::ExpressedKind::Length => Kind::Length,
                         solidcraft_doc::weld::ExpressedKind::Number => Kind::Unitless,
                     };
-                    doc.eval(text, kind).ok()
-                })?;
+                    doc.eval(text, kind).map_err(|e| e.to_string())
+                });
+                let settings = match settings {
+                    Ok(settings) => settings?,
+                    Err(why) => {
+                        refused.insert(record.id, format!("it cannot take its parameters' values and keeps its last ones: {why}"));
+                        return None;
+                    }
+                };
                 let built = record.symbol.is_some() && record.symbol == record.settings.symbol().ok();
                 let symbol = if built { settings.symbol().ok() } else { record.symbol.clone() };
                 Some((index, settings, symbol))
             })
             .collect();
+        self.keep_welds_not_following(refused);
         if followed.is_empty() {
             return;
         }

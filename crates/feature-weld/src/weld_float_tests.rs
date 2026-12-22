@@ -900,6 +900,6 @@ fn a_groove_s_lengths_follow_their_expressions() {
         ..Default::default()
     };
     saved.validate().unwrap();
-    let now = saved.followed(|text, _| text.parse().ok()).unwrap();
+    let now = saved.followed(|text, _| text.parse().map_err(|_| "no number".into())).unwrap().unwrap();
     assert_eq!([now.root_gap, now.root_face, now.root_radius, now.pass_height], [1.0, 2.0, 3.0, 4.0].map(Some));
 }

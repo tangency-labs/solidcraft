@@ -1177,31 +1177,39 @@ impl WeldSettings {
     }
 
     /// These settings with each expressed field ([`WeldSettings::expressions`]) set to what `eval`
-    /// makes of its expression now (#24180 W35). `None` when nothing changes, or when an
-    /// expression does not evaluate, names a field the weld does not have, or the new values are
-    /// not valid settings: the weld then keeps the numbers it has.
-    pub fn followed(&self, eval: impl Fn(&str, ExpressedKind) -> Option<f64>) -> Option<WeldSettings> {
+    /// makes of its expression now (#24180 W35); `None` when nothing changes.
+    ///
+    /// # Errors
+    /// Why the weld cannot take its parameters' values, and so keeps the numbers it has: an
+    /// expression that does not evaluate or names a field the weld does not have, or values that
+    /// are not valid settings.
+    pub fn followed(&self, eval: impl Fn(&str, ExpressedKind) -> Result<f64, String>) -> Result<Option<WeldSettings>, String> {
         if self.expressions.is_empty() {
-            return None;
+            return Ok(None);
         }
         let mut next = self.clone();
         for (field, text) in &self.expressions {
-            let value = eval(text, expressed_kind(field)?)?;
+            let missing = || format!("the weld has no {field} for its expression {text}");
+            let value = eval(text, expressed_kind(field).ok_or_else(missing)?).map_err(|why| format!("its {field}, {text}, has no value: {why}"))?;
             let slot = match field.split_once('.') {
-                Some(("size", key)) => next.size.get_mut(key)?,
-                Some(("spans", "length_mm")) => &mut next.spans.as_mut()?.length_mm,
-                Some(("spans", "pitch_mm")) => &mut next.spans.as_mut()?.pitch_mm,
-                None if field == "density" => next.density.as_mut()?,
-                None if field == "overlap" => next.overlap.as_mut()?,
-                None if field == "root_gap" => next.root_gap.as_mut()?,
-                None if field == "root_face" => next.root_face.as_mut()?,
-                None if field == "root_radius" => next.root_radius.as_mut()?,
-                None if field == "pass_height" => next.pass_height.as_mut()?,
-                _ => return None,
+                Some(("size", key)) => next.size.get_mut(key),
+                Some(("spans", "length_mm")) => next.spans.as_mut().map(|s| &mut s.length_mm),
+                Some(("spans", "pitch_mm")) => next.spans.as_mut().map(|s| &mut s.pitch_mm),
+                None if field == "density" => next.density.as_mut(),
+                None if field == "overlap" => next.overlap.as_mut(),
+                None if field == "root_gap" => next.root_gap.as_mut(),
+                None if field == "root_face" => next.root_face.as_mut(),
+                None if field == "root_radius" => next.root_radius.as_mut(),
+                None if field == "pass_height" => next.pass_height.as_mut(),
+                _ => None,
             };
-            *slot = value;
+            *slot.ok_or_else(missing)? = value;
         }
-        (next != *self && next.validate().is_ok()).then_some(next)
+        if next == *self {
+            return Ok(None);
+        }
+        next.validate()?;
+        Ok(Some(next))
     }
 
     /// The tolerance band for `deviation` at a `joint` of these `sizes` in this weld's standard
