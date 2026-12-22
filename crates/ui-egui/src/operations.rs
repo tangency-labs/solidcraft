@@ -488,12 +488,15 @@ pub fn cancel(app: &mut SolveApp, key: &str) -> Result<(), String> {
         // Dropping the job stops its worker; the dialog stays open with its inputs.
         Cancel::Apply => app.applying = None,
         Cancel::History => {
-            app.deferred = None;
+            if let Some(job) = app.deferred.take() {
+                app.redefine_after_finish.take_if(|(serial, _, _)| *serial == job.serial);
+            }
             app.start_after_roll = None;
         }
         Cancel::HistoryQueued(n) => {
             if n < app.deferred_queue.len() {
-                app.deferred_queue.remove(n);
+                let (_, _, removed) = app.deferred_queue.remove(n);
+                app.redefine_after_finish.take_if(|(serial, _, _)| *serial == removed);
             }
         }
         Cancel::DeleteCheck => {
