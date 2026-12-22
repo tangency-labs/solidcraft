@@ -184,7 +184,7 @@ fn unsupported(reason: &'static str) -> SolidError {
 /// The orientation that runs `c` the way `old`'s curve runs in its loop: their tangents
 /// compared where `old`'s middle drops onto `c` (a whole circle put in place of an arc of
 /// it, whose own middle may lie anywhere on it).
-fn orient_along(k: &Kernel, c: &Curve, old: &Slot) -> Result<OrientType> {
+pub(super) fn orient_along(k: &Kernel, c: &Curve, old: &Slot) -> Result<OrientType> {
     let ivl = old.curve.natural_interval();
     let derivs = old.curve.evaluate(k, ivl.evaluate(0.5), 1, true, true)?;
     let (Some(at), Some(along)) = (derivs.first().copied(), derivs.get(1).copied()) else {
@@ -266,7 +266,7 @@ fn grown_on_plane(
 }
 
 /// The two ends of UV curve `c` as `o` orients it.
-fn ends_2d(k: &Kernel, c: &Curve, o: OrientType) -> Result<(Point2, Point2)> {
+pub(super) fn ends_2d(k: &Kernel, c: &Curve, o: OrientType) -> Result<(Point2, Point2)> {
     let (a, b) = ends(k, c, o)?;
     Ok((Point2::new(a.x, a.y), Point2::new(b.x, b.y)))
 }
@@ -278,7 +278,7 @@ fn ends_2d(k: &Kernel, c: &Curve, o: OrientType) -> Result<(Point2, Point2)> {
 ///
 /// [`SolidError::Unsupported`] where it does not drop as one branch from one end of the
 /// period to the other; those of the drop.
-fn whole_period(
+pub(super) fn whole_period(
     k: &mut Kernel,
     surface: &Surface,
     domain: &Extent2d,

@@ -5190,6 +5190,94 @@ fn corner_refusal(
     side_misses_face(b, [first, second], &[Some(vertex)], is_moved)
 }
 
+/// (not in the fork, solidcraft#29693) The circle in which the plane through `at` with the unit
+/// normal `n` cuts the cone `q` (a cylinder is one with `tan_angle = 0`) whose axis is square to
+/// it: its centre, its radius and the radius's change per unit of height along `n`. `None` for
+/// another surface, or an axis tilted by more than what moves a point by `tolerance` over the
+/// sizes in play.
+fn section_circle(at: Vec3, n: Vec3, q: &Implicit, tolerance: f64) -> Option<(Vec3, f64, f64)> {
+    let Implicit::Cone {
+        origin,
+        axis,
+        radius,
+        tan_angle,
+    } = *q
+    else {
+        return None;
+    };
+    let along = (at - origin).dot(n) / axis.dot(n);
+    let centre = origin + axis * along;
+    let scale = [origin, centre, at]
+        .iter()
+        .flat_map(|v| [v.x.abs(), v.y.abs(), v.z.abs()])
+        .fold(radius.abs(), f64::max);
+    let square = n.cross(axis).length() * scale <= tolerance;
+    let slope = tan_angle / axis.dot(n);
+    square.then_some((centre, radius + tan_angle * along, slope))
+}
+
+/// A kept cone and a kept cylinder that cross in a moved plane's old place and lie side by side
+/// in its new one ([`sections_apart`]): their circles in the new plane.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SectionsApart {
+    /// The way the plane moves, a unit vector.
+    pub(super) up: Vec3,
+    /// The cone's circle: its centre and radius, and the radius's change per unit of height
+    /// along `up`, below 0.
+    pub(super) side: (Vec3, f64, f64),
+    /// The cylinder's circle: its centre and radius.
+    pub(super) wall: (Vec3, f64),
+}
+
+/// (not in the fork, solidcraft#29693) Where the plane `planes[0]` moves to the parallel
+/// `planes[1]`, the cone `side` narrowing on the way and the cylinder `wall`, both square to it,
+/// are circles that cross in the old plane and lie outside each other in the new one, by more
+/// than `tolerance`, the side's still of a radius over `tolerance` ([`section_circle`]). The
+/// side's radius is linear in the height, so the two part once. `None` for anything else.
+///
+/// # Errors
+///
+/// Those of the surfaces' exact classes.
+pub(super) fn sections_apart(
+    k: &Kernel,
+    planes: [&Surface; 2],
+    side: &Surface,
+    wall: &Surface,
+    tolerance: f64,
+) -> Result<Option<SectionsApart>> {
+    let class = |s: &Surface| exact_class(k, s, tolerance);
+    let (
+        Some(Exact::Plane(old)),
+        Some(Exact::Plane(new)),
+        Some(Exact::Quadric(side)),
+        Some(Exact::Quadric(wall)),
+    ) = (class(planes[0])?, class(planes[1])?, class(side)?, class(wall)?)
+    else {
+        return Ok(None);
+    };
+    if sections_part(old, new, &side, &wall, tolerance).is_none() {
+        return Ok(None);
+    }
+    let n = new.normal;
+    let up = if n.dot(new.point - old.point) > 0.0 {
+        n
+    } else {
+        n * -1.0
+    };
+    let circle = |q: &Implicit| section_circle(new.point, up, q, tolerance);
+    let (Some(side), Some((centre, radius, straight))) = (circle(&side), circle(&wall)) else {
+        return Ok(None);
+    };
+    let between = centre - side.0;
+    let apart = (between - up * between.dot(up)).length() - side.1 - radius;
+    let left = straight == 0.0 && side.2 < 0.0 && side.1 > tolerance && apart > tolerance;
+    Ok(left.then_some(SectionsApart {
+        up,
+        side,
+        wall: (centre, radius),
+    }))
+}
+
 /// (not in the fork, solidcraft#29693) How far the plane `old` of a moved face could move towards
 /// its new plane `new` before the two kept cones `a` and `c` (a cylinder is one with
 /// `tan_angle = 0`), which cross in `old`, no longer meet in it, where `new` is at or past
@@ -5215,28 +5303,8 @@ fn sections_part(
     if old.normal.cross(n).length() > EFF_ZERO {
         return None;
     }
-    // the circle in the old plane: its centre, its radius, the radius's change per unit of height
-    let section = |q: &Implicit| match *q {
-        Implicit::Cone {
-            origin,
-            axis,
-            radius,
-            tan_angle,
-        } => {
-            let along = (old.point - origin).dot(n) / axis.dot(n);
-            let centre = origin + axis * along;
-            let scale = [origin, centre, old.point]
-                .iter()
-                .flat_map(|v| [v.x.abs(), v.y.abs(), v.z.abs()])
-                .fold(radius.abs(), f64::max);
-            let square = n.cross(axis).length() * scale <= tolerance;
-            let slope = tan_angle / axis.dot(n);
-            square.then_some((centre, radius + tan_angle * along, slope))
-        }
-        _ => None,
-    };
-    let (centre_a, ra, ma) = section(a)?;
-    let (centre_c, rc, mc) = section(c)?;
+    let (centre_a, ra, ma) = section_circle(old.point, n, a, tolerance)?;
+    let (centre_c, rc, mc) = section_circle(old.point, n, c, tolerance)?;
     let between = centre_c - centre_a;
     let d = (between - n * between.dot(n)).length();
     let crossing = (ra - rc).abs() < d && d < ra + rc;
