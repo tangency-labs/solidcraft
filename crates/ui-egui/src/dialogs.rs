@@ -515,6 +515,7 @@ crate::dialog_descriptor::dialog_descriptors! {
                 web: bool,
                 thickness: String,
                 depth: String,
+                fillet: String,
                 flip: bool,
                 /// Grow along the sketch normal rather than across the plane.
                 normal: bool,
@@ -1728,6 +1729,7 @@ impl Dialog {
                 Kind::Rib {
                     web: id == "solid.web",
                     thickness: length_default(s, "2"),
+                    fillet: String::new(),
                     depth: String::new(),
                     flip: false,
                     normal: false,
@@ -11946,7 +11948,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             ("construct.plane.at_angle", p)
         }
-        Kind::Rib { web, thickness, depth, flip, normal, extend, symmetric } => {
+        Kind::Rib { web, thickness, depth, fillet, flip, normal, extend, symmetric } => {
             need(0, "open sketch curves")?;
             let curves = sels(d, 0).curve_ids();
             let sketch = picks_sketch(app, sels(d, 0), None).ok_or("the curves must be in one sketch")?;
@@ -11957,7 +11959,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             if *symmetric {
                 p["symmetric"] = json!(true);
             }
-            put(&mut p, &[("depth", depth)]);
+            put(&mut p, &[("depth", depth), ("fillet", fillet)]);
             (if *web { "solid.web" } else { "solid.rib" }, p)
         }
         Kind::Emboss { offset_x, offset_y, angle, .. } => {
@@ -16341,11 +16343,12 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             }
             d
         }
-        FeatureKind::Rib { sketch, curves, thickness, depth, flip, web, normal, extend, symmetric, .. } => {
+        FeatureKind::Rib { sketch, curves, thickness, depth, fillet, flip, web, normal, extend, symmetric, .. } => {
             let mut d = start(if *web { "solid.web" } else { "solid.rib" })?;
             d.kind = Kind::Rib {
                 web: *web,
                 thickness: shown_expr(thickness, ValueKind::Length),
+                fillet: fillet.as_deref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),
                 depth: depth.as_deref().map(|e| shown_expr(e, ValueKind::Length)).unwrap_or_default(),
                 flip: *flip,
                 normal: *normal,

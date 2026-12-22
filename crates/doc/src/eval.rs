@@ -30875,6 +30875,9 @@ fn replay_planned(
             named.body_names = f.body_names.iter().skip(start).cloned().collect();
             apply_traced_slotted(doc, st, &named, copies, op, &targets, &output_seeds, cut_slots)?;
         }
+        if matches!(src.kind, FeatureKind::Rib { fillet: Some(_), .. }) {
+            more::round_rib_roots(vals, st, src, true)?;
+        }
         if let Some((shown, before, count, copies)) = miss_check {
             // A copy whose tool left a wall in a target took material: the cut says so itself
             // (#18396: asking the kernel about every copy was half of a design's rebuild). The

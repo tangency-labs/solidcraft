@@ -96,6 +96,7 @@ fn schemas_and_the_key_check_agree() {
             "depth",
             "direction",
             "extend",
+            "fillet",
             "flip",
             "name",
             "participants",

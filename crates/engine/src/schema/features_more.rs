@@ -85,6 +85,9 @@ pub struct RibParams {
     /// How far the wall grows. Default: until it meets the part.
     #[serde(default)]
     pub depth: Option<LengthExpr>,
+    /// Root fillet radius where the sides meet the part. Omit or set to zero for sharp roots.
+    #[serde(default)]
+    pub fillet: Option<LengthExpr>,
     /// True: the wall grows to the other side of the curves. Default: false.
     #[serde(default)]
     pub flip: Option<bool>,
