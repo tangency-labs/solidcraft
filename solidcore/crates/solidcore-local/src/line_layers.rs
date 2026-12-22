@@ -50,8 +50,9 @@ pub fn layers(direction: Vec3, met: &[(f64, Vec3)], tol: f64) -> Option<[i32; 2]
         left = rest;
         let (_, normal) = first;
         let across = normal.dot(direction);
-        if let [second, after @ ..] = rest
-            && !apart(first, second)
+        if let Some((second, after)) = rest
+            .split_first()
+            .filter(|(second, _)| !apart(first, second))
         {
             let back_to_back = normal.dot(second.1) < -BACK_TO_BACK;
             let alone = after.first().is_none_or(|next| apart(second, next));
@@ -112,7 +113,10 @@ mod tests {
         );
         let leaning = Vec3::new(0.1, 0.0, 1.0);
         assert_eq!(layers(UP, &[(1.0, DOWN), (1.0, leaning)], 1e-6), None);
-        assert_eq!(layers(UP, &[(1.0, DOWN), (1.0, DOWN), (2.0, UP)], 1e-6), None);
+        assert_eq!(
+            layers(UP, &[(1.0, DOWN), (1.0, DOWN), (2.0, UP)], 1e-6),
+            None
+        );
         assert_eq!(layers(UP, &[(1.0, DOWN)], 1e-6), None);
         assert_eq!(layers(UP, &[(f64::NAN, DOWN), (1.0, UP)], 1e-6), None);
         assert_eq!(layers(UP, &[(1.0, Vec3::ZERO), (2.0, UP)], 1e-6), None);
