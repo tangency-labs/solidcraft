@@ -1478,6 +1478,8 @@ fn base_scene_key_with_names(
         hidden.hash(&mut h);
         (app.preferences.isolate_others, isolated).hash(&mut h);
     }
+    // Mesh bodies are drawn hollow around an open Form.
+    crate::forms_prototype::open(app).hash(&mut h);
     app.dialog.as_ref().map(|d| &d.edit_source_bodies).hash(&mut h);
     app.session.visibility.hidden_occurrences.hash(&mut h);
     app.session.visibility.disabled_occurrences.hash(&mut h);
@@ -2082,11 +2084,25 @@ pub(crate) fn isolate_ghost(app: &SolveApp, name: &str) -> Option<solidcraft_eng
     (before.shown_bodies.contains(name) && !app.session.body_visible(name) && app.display_opacity(name) > 0.0).then_some(show)
 }
 
+/// Body `b` is a mesh shown around an open Form: it is drawn hollow, so the Form can be seen and
+/// picked through the scan it is modelled on.
+fn form_reference(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) -> bool {
+    crate::forms_prototype::open(app) && b.body.is_mesh()
+}
+
+/// Body `b`'s faces are left out or drawn see-through: an Isolate hid it, or it is a mesh around
+/// an open Form.
+fn hollow(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) -> bool {
+    isolate_ghost(app, &b.name).is_some() || form_reference(app, b)
+}
+
 /// Body `b` is drawn as its edges alone because an Isolate hid it and the view shows that as
-/// wireframe. A body with no edges to draw (a mesh imported without them) is drawn see-through
-/// instead, so it never vanishes. Its faces are not drawn, so they are not picked either.
+/// wireframe, or because it is a mesh around an open Form ([`form_reference`]). A body with no
+/// edges to draw (a smooth mesh) is drawn see-through instead, so it never vanishes. Its faces are
+/// not drawn, so they are not picked either.
 pub(crate) fn wire_ghost(app: &SolveApp, b: &solidcraft_engine::doc::ModelBody) -> bool {
-    isolate_ghost(app, &b.name) == Some(solidcraft_engine::schema::view_navigation::IsolateShow::Wireframe) && !b.mesh_in_place().0.edges.is_empty()
+    let wire = isolate_ghost(app, &b.name) == Some(solidcraft_engine::schema::view_navigation::IsolateShow::Wireframe) || form_reference(app, b);
+    wire && !b.mesh_in_place().0.edges.is_empty()
 }
 
 /// A bead the view draws while the Weld panel is open that is no part to pick: the panel's
@@ -4548,7 +4564,7 @@ fn body_scene(
         .iter()
         .map(|b| {
             // A disabled placement's bodies are drawn see-through, as faded ones are.
-            let faded = body_faded(app, b, &active_bodies) || isolate_ghost(app, &b.name).is_some() || app.session.body_disabled(&b.name);
+            let faded = body_faded(app, b, &active_bodies) || hollow(app, b) || app.session.body_disabled(&b.name);
             let display = app.display_opacity(&b.name);
             // (the Weld panel's preview changes colour with no edit of the design)
             let identity = match appearance.keys.get(&b.name).copied().filter(|_| !crate::dialogs_weld::is_preview(app, &b.name)) {
@@ -6896,6 +6912,8 @@ fn pick_cached_with(app: &mut SolveApp, proj: &Proj, pos: Pos2, feedback: Option
     crate::dialogs_align::faces_over_snaps(app).hash(&mut h);
     crate::hole_place::snapping(app).hash(&mut h);
     crate::drag_snap::suppressed().hash(&mut h);
+    // Picks go through the faces of a mesh body around an open Form.
+    crate::forms_prototype::open(app).hash(&mut h);
     app.session.visibility.hidden_bodies.hash(&mut h);
     app.dialog.as_ref().map(|d| &d.edit_source_bodies).hash(&mut h);
     app.session.visibility.hidden_occurrences.hash(&mut h);
@@ -9080,7 +9098,7 @@ fn trim_preview_covered(app: &SolveApp, (o, d): (Vec3, Vec3), depth: f64, feedba
     };
     for i in body_tree(app, &bounds).candidates(&bounds, touches) {
         let Some(b) = st.bodies.get(i) else { continue };
-        if !app.body_drawn(&b.name) || isolate_ghost(app, &b.name).is_some() || replaced.contains(&b.name) {
+        if !app.body_drawn(&b.name) || hollow(app, b) || replaced.contains(&b.name) {
             continue;
         }
         let classes = face_classes(app, b, &active);
@@ -12471,7 +12489,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     refresh_layout(app, ui.ctx());
     // Form mode edits its cage in this view, as a sketch is edited here: the Form's transform
     // gizmo takes its drag before the view's camera does, and the view's picks are the cage's.
-    let form = crate::forms_prototype::open(app).then(|| crate::forms_prototype::view_pre(app, ui, rect));
+    // An open dialog has the pointer instead, for its own picks and handles.
+    let form_open = crate::forms_prototype::open(app);
+    let form = form_open.then(|| crate::forms_prototype::view_pre(app, ui, rect)).flatten();
     // In Form mode the view takes clicks but no drags: a drag on the cage or its gizmo is the Form's.
     let sense = if form.is_some() { Sense::click() } else { Sense::click_and_drag() };
     let resp = ui.interact(rect, ui.scope_id().with("viewport"), sense);
@@ -12752,7 +12772,7 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
     // A part dragged in from the parts library: where it lands, and the insert on release.
     let drop_at = crate::parts_library::view_drop(app, ui, rect, &proj);
     // The Form's cage goes in this frame's preview scene.
-    if form.is_some() {
+    if form_open {
         crate::forms_prototype::view_scene(app, &proj);
     }
     // The picture may run past the view's own rectangle (the focused view of a tiled window).
@@ -12941,6 +12961,9 @@ fn show_view(app: &mut SolveApp, ui: &mut egui::Ui) {
         crate::forms_prototype::view_post(app, ui, &proj, &input, pre);
         (ui.interact(Rect::NOTHING, ui.scope_id().with("form_mode_inert"), Sense::hover()), None, false, false, false)
     } else {
+        if form_open {
+            crate::forms_prototype::view_behind_dialog(app, ui, &proj);
+        }
         (resp, hover, inside, primary_down, secondary_down)
     };
     if ui.input(|i| i.pointer.primary_pressed()) {

@@ -71,6 +71,7 @@ pub mod rigid;
 pub mod ring;
 pub mod rolling_circle;
 pub mod run;
+pub mod section;
 pub mod sheet_crossing;
 pub mod simple_region;
 pub mod simplify;

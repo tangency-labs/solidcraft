@@ -4801,7 +4801,9 @@ impl Renderer {
                 marks(TriSource::Planned),
                 solid("sc_tris_instanced", "fs_solid", None, opaque(), TriSource::Instanced),
                 marks(TriSource::Instanced),
-                solid("sc_preview_over", "fs_solid", None, pushed(wgpu::CompareFunction::LessEqual, false, FACE_BIAS), TriSource::Built),
+                // A back face it shows is an open body's inside, as in `Cut::rest`: a closed body's cut is
+                // already covered at the section plane's depth.
+                solid("sc_preview_over", "fs_solid_open", None, pushed(wgpu::CompareFunction::LessEqual, false, FACE_BIAS), TriSource::Built),
             )
         };
         let caps = || (cap(TriSource::Built), cap(TriSource::Planned), cap(TriSource::Instanced));
@@ -10850,6 +10852,48 @@ mod glass_tests {
             assert_ne!(uncapped, Some(applied), "the cap is not what a see-through wall shows, OIT {oit}");
             assert_eq!(pixel(GpuScene::default(), Some(walls(true))), Some(applied), "preview and applied cut, OIT {oit}");
         }
+    }
+
+    /// The inside of an open body the preview draws, seen through a section, looks the same with
+    /// something x-rayed in the view (a picked plane), which draws the preview's faces once more:
+    /// it is no cut face, so it takes no cut colour.
+    #[test]
+    fn an_open_previews_inside_is_no_cut_face_under_an_xray() {
+        // A sheet at z = -5 seen from behind, tilted in its shading, and a cut hiding z > 0.
+        let sheet = || {
+            let mut sc = GpuScene::default();
+            let grey = sc.color([150, 150, 160, 255]);
+            for p in [[-9.0, -9.0, -5.0], [0.0, 9.0, -5.0], [9.0, -9.0, -5.0]] {
+                sc.open_tri(p, [0.0, 0.8, -0.6], grey);
+            }
+            sc
+        };
+        // Away from the middle pixel.
+        let xray = || {
+            let mut sc = GpuScene::default();
+            let blue = sc.color([40, 80, 220, 128]);
+            for p in [[7.0, 7.0, -8.0], [9.0, 7.0, -8.0], [9.0, 9.0, -8.0]] {
+                sc.xray_tri(p, [0.0, 0.0, 1.0], blue);
+            }
+            sc
+        };
+        let pixel = |highlight| {
+            middle_pixel_with_layers(
+                wgpu::TextureFormat::Rgba8Unorm,
+                None,
+                GpuScene::default(),
+                GpuScene::default(),
+                [highlight, Some(sheet())],
+                true,
+                1,
+                [0.0, 0.0, 1.0, 0.0],
+            )
+        };
+        let Some(plain) = pixel(None) else {
+            crate::test_env::skip_unless_required(crate::test_env::required(), &"no GPU adapter");
+            return;
+        };
+        assert_eq!(pixel(Some(xray())), Some(plain));
     }
 
     /// Order-independent transparency: the same see-through layers give the same picture in

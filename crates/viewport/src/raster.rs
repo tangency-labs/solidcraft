@@ -572,27 +572,21 @@ impl Span {
     }
 }
 
-/// [`Span`] of the ray `at + dir·t`; None when the section has no planes or the ray runs
-/// alongside a plane on its hidden side.
+/// [`Span`] of the ray `at + dir·t`; None when the section has no planes or keeps no part of it.
 fn kept_span(at: Vec3, dir: Vec3, clip: &[(Vec3, f64)], margin: f64) -> Option<Span> {
     if clip.is_empty() {
         return None;
     }
-    let mut s = Span { lo: f64::NEG_INFINITY, hi: f64::INFINITY, by: None };
-    for (k, (n, d)) in clip.iter().enumerate() {
-        // n·(at + dir·t) <= d + margin: t·dn <= r.
-        let (dn, r) = (n.dot(dir), d + margin - n.dot(at));
-        if dn.abs() < 1e-12 {
-            if r < 0.0 {
-                return None;
-            }
-        } else if dn > 0.0 {
-            s.hi = s.hi.min(r / dn);
-        } else if r / dn > s.lo {
-            (s.lo, s.by) = (r / dn, Some(k));
-        }
-    }
-    Some(s)
+    let ([lo, hi], by) = section_ray_span(dir, clip.iter().map(|(n, d)| (*n, d + margin - n.dot(at))))?;
+    Some(Span { lo, hi, by })
+}
+
+/// Depth interval retained by all the section planes along a viewing or picking ray,
+/// and the index of its entry plane. Each plane supplies its normal and the remaining
+/// signed distance along that normal at the ray origin. Supplying ray-relative
+/// distances also works for a small part placed far from world zero.
+pub fn section_ray_span(dir: Vec3, planes: impl IntoIterator<Item = (Vec3, f64)>) -> Option<([f64; 2], Option<usize>)> {
+    cad_geom::section::ray_span(dir, planes.into_iter().take(crate::MAX_SECTION_PLANES))
 }
 
 /// The part of segment `p`–`q` the section keeps: what lies inside every plane (within
@@ -686,6 +680,13 @@ mod tests {
     use crate::scene::{MAX_SECTION_PLANES, SECTION_HATCH_ANGLES, SceneLine, SceneMesh};
     use cad_mesh::Mesh;
     use std::sync::Arc;
+
+    #[test]
+    fn section_ray_uses_only_the_planes_the_viewport_can_show() {
+        let visible = [(Vec3::X, 4.0); MAX_SECTION_PLANES];
+        let planes = visible.into_iter().chain([(-Vec3::X, -5.0)]);
+        assert_eq!(section_ray_span(Vec3::X, planes), Some(([f64::NEG_INFINITY, 4.0], None)));
+    }
 
     /// Lines are cut by the section in 3D: the kept piece ends on the plane.
     #[test]

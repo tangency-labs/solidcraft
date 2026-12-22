@@ -1069,7 +1069,9 @@ pub(super) fn pointer(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, input: &cr
                 .filter_map(|(i, entry)| {
                     let body = entry.name.as_ref()?;
                     let source = state.supports.iter().position(|(name, _)| name == body)?;
-                    let (distance, Some(face)) = entry.index.as_ref()?.face_hit(&entry.mesh, origin, direction)? else { return None };
+                    let (distance, Some(face)) = surface::visible_hit(app, &entry.mesh, entry.index.as_ref()?, origin, direction)? else {
+                        return None;
+                    };
                     let face = face as usize;
                     Some((distance, i, source, face))
                 })

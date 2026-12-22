@@ -137,6 +137,9 @@ fn ghosts(session: &Session) -> Result<Vec<Arc<Mesh>>, String> {
     Ok(ghosts)
 }
 
+/// The bodies around the Form that can hide it from a pick. Mesh bodies are left out: they are
+/// drawn hollow while a Form is open (`viewport::wire_ghost`), so the Form is picked through them,
+/// and they have no exact faces for the exact picks.
 fn build(session: Session, other: Option<u64>, tolerance: f64, matching: bool) -> Result<Vec<Entry>, String> {
     let Some(form) = &session.forms_prototype else { return Ok(Vec::new()) };
     let base = source(&session);
@@ -210,7 +213,7 @@ fn build(session: Session, other: Option<u64>, tolerance: f64, matching: bool) -
         }
     }
     for body in &state.bodies {
-        if Some(body.feature) == form.editing_feature || form.consumes(body.feature) || !session.body_visible(&body.name) {
+        if body.body.is_mesh() || Some(body.feature) == form.editing_feature || form.consumes(body.feature) || !session.body_visible(&body.name) {
             continue;
         }
         visible.insert(body.feature);
@@ -233,7 +236,11 @@ fn build(session: Session, other: Option<u64>, tolerance: f64, matching: bool) -
         push(mesh, exact, body.body.color(), Some(body.name.clone()), false)?;
     }
     for body in &final_state.bodies {
-        if visible_names.contains(&body.name) || hidden_names.contains(&body.name) || form.consumes(body.feature) || !session.body_visible(&body.name)
+        if body.body.is_mesh()
+            || visible_names.contains(&body.name)
+            || hidden_names.contains(&body.name)
+            || form.consumes(body.feature)
+            || !session.body_visible(&body.name)
         {
             continue;
         }
@@ -416,7 +423,9 @@ pub(super) fn render_entries(app: &SolveApp) -> impl Iterator<Item = &Entry> {
 /// handles retain their existing overlay semantics, rather than guessing triangle ownership.
 pub(super) fn occludes(app: &SolveApp, origin: Vec3, direction: Vec3, depth: f64) -> bool {
     retained_entries(app).any(|entry| {
-        let Some((hit, _)) = entry.index.as_ref().and_then(|index| index.face_hit(&entry.mesh, origin, direction)) else { return false };
+        let Some((hit, _)) = entry.index.as_ref().and_then(|index| surface::visible_hit(app, &entry.mesh, index, origin, direction)) else {
+            return false;
+        };
         // Only arithmetic roundoff at a coincident hit is allowed, independent of fit
         // tolerance, camera pixel size or a world-space geometry/display lift.
         solidcraft_kernel::form_maths::occludes(origin, depth, hit)

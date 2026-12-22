@@ -11,6 +11,33 @@ pub use kernel::{Projection, MAX_CURVES};
 
 pub use kernel::{pixel_component, pixel_distance, pixel_segment_distance};
 
+/// A section-bounded forward picking ray with depths reported from the camera.
+pub struct SectionRay(kernel::SectionRay);
+impl SectionRay {
+    /// Use the same retained depth interval as the renderer.
+    pub fn new(origin: Vec3, direction: Vec3, span: [f64; 2]) -> Option<Self> {
+        kernel::SectionRay::new(vec3(origin), vec3(direction), span).map(Self)
+    }
+    /// Start a mesh-intersection query here.
+    pub fn origin(&self) -> Vec3 {
+        record_vec3(self.0.origin)
+    }
+    /// Report a surviving local hit in the original ray's coordinates.
+    pub fn depth(&self, local: f64) -> Option<f64> {
+        self.0.depth(local)
+    }
+}
+
+/// Whether every point of the enclosed rational control hull is on the discarded side.
+pub fn section_excludes_enclosed_hull(
+    origin: Vec3,
+    normal: Vec3,
+    slack: f64,
+    controls: impl ExactSizeIterator<Item = [[f64; 2]; 4]>,
+) -> bool {
+    kernel::section_excludes_enclosed_hull(vec3(origin), vec3(normal), slack, controls)
+}
+
 /// Native UV Bernstein restrictions retaining the source coefficient enclosures.
 pub use kernel::native_face::TrimPiece;
 
