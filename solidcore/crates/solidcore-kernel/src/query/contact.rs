@@ -1115,24 +1115,21 @@ pub fn solid_gap(
             (b_box.0.to_array(), b_box.1.to_array()),
         ) == 0.0
     {
-        match (point_in(k, a, &pa, b)?, point_in(k, b, &pb, a)?) {
-            (Containment::Inside(p), _) | (_, Containment::Inside(p)) => {
-                return Ok(Contact {
-                    verdict: Verdict::Yes,
-                    lower: 0.0,
-                    upper: 0.0,
-                    witness: Some([p, p]),
-                });
-            }
-            (Containment::Outside, Containment::Outside) => {}
-            _ => {
-                return Ok(Contact {
-                    verdict: Verdict::Undecided,
-                    lower: 0.0,
-                    upper,
-                    witness,
-                })
-            }
+        let ab = point_in(k, a, &pa, b)?;
+        if let Containment::Inside(p) = ab {
+            return Ok(solid_overlap(p));
+        }
+        let ba = point_in(k, b, &pb, a)?;
+        if let Containment::Inside(p) = ba {
+            return Ok(solid_overlap(p));
+        }
+        if !matches!((ab, ba), (Containment::Outside, Containment::Outside)) {
+            return Ok(Contact {
+                verdict: Verdict::Undecided,
+                lower: 0.0,
+                upper,
+                witness,
+            });
         }
     }
     let verdict = if !done {
@@ -1148,6 +1145,15 @@ pub fn solid_gap(
         upper,
         witness,
     })
+}
+
+fn solid_overlap(p: Point3) -> Contact {
+    Contact {
+        verdict: Verdict::Yes,
+        lower: 0.0,
+        upper: 0.0,
+        witness: Some([p, p]),
+    }
 }
 
 /// Whether the depth bracket decides the answer at the caller's tolerance.

@@ -1263,7 +1263,10 @@ impl ContactGeometry {
         for (a, b, oa, ob) in &self.pairs {
             let key = member_pair(&oa.0, &ob.0);
             let closest = nearest.get(&key);
-            let reach = closest.map_or(cutoff, |g| g.mm.max(precision).min(cutoff));
+            if closest.is_some_and(|g| g.mm == 0.0) {
+                continue;
+            }
+            let reach = closest.map_or(cutoff, |g| g.mm.min(cutoff));
             let (Some(ba), Some(bb), Some(fa), Some(fb)) = (self.bodies.get(*a), self.bodies.get(*b), frames.get(*a), frames.get(*b)) else {
                 return Err(limit("invalid contact geometry pair"));
             };
