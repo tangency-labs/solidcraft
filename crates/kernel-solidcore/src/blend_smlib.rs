@@ -280,11 +280,23 @@ mod imp {
     /// stands off the edge by up to the mesh's chord, and can lie nearer another edge than its
     /// own: on a 1000 mm plate hollowed to a 0.24 mm wall (#24999), the 2 mm chord's middle of the
     /// top rim at the plate's tip lay nearer the rim of the cavity 0.24 mm in and down, and SMLib
-    /// chamfered that. `None` for an edge with no curve to evaluate: the caller keeps the
-    /// polyline's middle.
-    fn exact_middle(body: &Body, i: usize) -> Option<Vec3> {
+    /// chamfered that. `None` for an edge with no curve to evaluate: [`resolve`] keeps the
+    /// polyline's middle, [`reblend`] the middle of its kernel's points ([`sampled_middle`]).
+    pub(super) fn exact_middle(body: &Body, i: usize) -> Option<Vec3> {
         let (eval, [t0, t1]) = edge_curve(body, i)?;
         eval.point(t0 + (t1 - t0) * 0.5)
+    }
+
+    /// The middle of the points the kernel holding `body` samples along edge `i` within `chord`
+    /// ([`crate::held_query::HeldQuery::edge_points`]), for an edge with no curve to evaluate
+    /// ([`exact_middle`]): a polyline's middle, as [`reblend`] took from the body's mesh before,
+    /// read from its kernel without meshing the body. `None` for a body no other kernel holds:
+    /// its polylines ([`Body::edge_polylines`]) and its mesh's edges are sampled on the same curve
+    /// [`exact_middle`] reads, so an edge with no curve has none. `None` too for an edge its
+    /// kernel gives no points for.
+    pub(super) fn sampled_middle(body: &Body, i: usize, chord: f64) -> Option<Vec3> {
+        let points: Vec<Vec3> = body.held_query()?.edge_points(i, chord)?.into_iter().map(|(_, p)| p).collect();
+        (!points.is_empty()).then(|| crate::body::polyline_mid(&points).0)
     }
 
     /// Edge `i`'s curve to evaluate (its B-spline form where it has one) and its interval in that
@@ -454,28 +466,44 @@ mod imp {
     /// corners on and the new edges in one, with its history over `body`, the body the later
     /// round was given ([`crate::blend_corner::rebase`]), and whether each new edge (in
     /// `later`'s order) was removed whole by a larger, overflowing round. Each Turn corner keeps
-    /// the turn choice of the feature that formed or completed it.
+    /// the turn choice of the feature that formed or completed it. The edges are `base`'s by
+    /// index; where SMLib's edges are not numbered as `base`'s, each is picked by the point
+    /// halfway along its curve ([`exact_middle`]), or for an edge with no curve to evaluate, the
+    /// middle of its kernel's points ([`sampled_middle`]); an edge with neither is refused.
     fn reblend(body: &Body, what: &str, later: &crate::blend_corner::Later, turn: Turn) -> Result<(Body, Vec<bool>)> {
         let base = &later.base;
-        let mesh = base.mesh(&crate::MeshTolerance::chord((base.size() * 2e-3).max(1e-3)))?;
+        let count = base.edge_count();
         let mut indices = Vec::with_capacity(later.edges.len());
-        let mut points = Vec::with_capacity(later.edges.len());
         let mut radii = Vec::with_capacity(later.edges.len());
         let mut edge_turns = Vec::with_capacity(later.edges.len());
         for (e, r, edge_turn, group) in &later.edges {
-            let line = mesh.edges.get(*e).ok_or_else(|| failed(what, "corner", "an earlier round's edge is not in the body it was made on"))?;
-            let mid = exact_middle(base, *e).unwrap_or_else(|| crate::body::polyline_mid(line).0);
+            if *e >= count {
+                return Err(failed(what, "corner", "an earlier round's edge is not in the body it was made on"));
+            }
             indices.push(*e);
-            points.push([mid.x, mid.y, mid.z]);
             radii.push(*r);
             edge_turns.push(solidcraft_smlib::EdgeTurn { turn: smlib_turn(*edge_turn), group: *group });
         }
         sizes_ok(what, &radii)?;
         let tol = pick_tolerance(base);
+        let chord = (base.size() * 2e-3).max(1e-3);
+        let mut no_point = false;
         let (out, dropped, _) = run_with(base, what, &indices, BlendInput::Edges, |b, edge_ids| match edge_ids {
             Some(edge_ids) => b.blend_dropping_turns_edges(Blend::Round, turn, &edge_turns, edge_ids, &radii),
-            None => b.blend_dropping_turns(Blend::Round, turn, &edge_turns, &points, &radii, tol),
-        })?;
+            // The points only where SMLib's edges are not numbered as `base`'s.
+            None => {
+                let mut points = Vec::with_capacity(indices.len());
+                for (point, &e) in indices.iter().enumerate() {
+                    let Some(mid) = exact_middle(base, e).or_else(|| sampled_middle(base, e, chord)) else {
+                        no_point = true;
+                        return Err(SmError::NoMatch { point });
+                    };
+                    points.push([mid.x, mid.y, mid.z]);
+                }
+                b.blend_dropping_turns(Blend::Round, turn, &edge_turns, &points, &radii, tol)
+            }
+        })
+        .map_err(|e| if no_point { failed(what, "corner", "an earlier round's edge has no curve or points to pick it by") } else { e })?;
         // The new edges are the last of `later.edges`.
         let dropped_new = dropped.get(dropped.len().saturating_sub(later.new_count())..).map(<[bool]>::to_vec).unwrap_or_default();
         let history = out.history().and_then(|h| crate::blend_corner::rebase(h, later, body));
@@ -765,9 +793,11 @@ mod imp {
             let edge_ids = smlib_edges_for_blend(edges, order.as_ref());
             let tagged = sb.tagged(0).map_err(|e| failed(what, "tag", e))?;
             // The body's own SMLib form passed its whole check (its feature's end check, kept with
-            // its record): the blend takes it as checked rather than checking it again. Only a
-            // pass is told, and only of the form the check was of (not a shaft's copy).
-            let checked = own_form && crate::validation::known_now(body).is_some_and(|c| c.is_valid());
+            // its record), or is valid by construction (a straight prism over a region proven
+            // simple, whose step skipped the check): the blend takes it as checked rather than
+            // checking it again. Only a pass is told, and only of the form the check was of (not a
+            // shaft's copy).
+            let checked = own_form && (crate::validation::known_now(body).is_some_and(|c| c.is_valid()) || crate::validation::constructed_now(body));
             let blended = if checked { tagged.with_input_checked(|| op(&tagged, edge_ids.as_deref())) } else { op(&tagged, edge_ids.as_deref()) };
             let (r, extra) = blended.map_err(|e| crate::failure::translated(e, |e| match e {
                 SmError::Unsupported => super::unsupported(&format!("this {what}, which SMLib cannot build exactly")),
@@ -843,10 +873,8 @@ mod imp {
                     if let Some(why) = why {
                         beside = format!("{beside}: {}", why.words_for(kind));
                     }
-                    // A size solidcore built at is named as one it builds at; else its estimate of
-                    // the largest that fits.
-                    // A size solidcore built at is named as one it builds at; else its estimate of
-                    // the largest that fits, or none where that estimate was built and refused (0).
+                    // A refused estimate is only a geometric bound. Keep it out of the fit
+                    // wording parsed by the app, which offers named fits as usable sizes.
                     let fits = match kind {
                         _ if !(size > 0.0) => below.filter(|v| v.is_finite() && *v > 0.0).map(|limit| format!(
                             "; the geometry limits the {} to {} mm; a smaller size may still fail at corners",
@@ -1033,6 +1061,38 @@ mod tests {
 
     fn cube() -> Body {
         box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(20.0, 20.0, 20.0)).unwrap()
+    }
+
+    /// An earlier round's edge with no curve to evaluate is picked, where SMLib's edges are not
+    /// numbered as the body's, by the middle of the points its kernel samples along it
+    /// (`sampled_middle`), without a mesh. No kernel here holds an edge without a curve, so this
+    /// reads the points the loopback kernel gives for the 20 mm cube's 12 edges: each runs
+    /// between two corners along one axis, so its middle has that coordinate 10 and the other two
+    /// 0 or 20, and the 12 middles are the 12 such points. A body no other kernel holds samples
+    /// its edges on the same curve the exact middle reads, so it gives none.
+    #[cfg(feature = "backend-loopback")]
+    #[test]
+    fn an_edge_without_a_curve_is_picked_by_its_kernels_points() {
+        use solidcraft_geom::prelude::*;
+        let held = crate::loopback::hold(cube());
+        assert!(held.held_body().is_some(), "the loopback kernel holds the cube");
+        assert_eq!(held.edge_count(), 12);
+        let mut middles: Vec<[f64; 3]> = (0..12)
+            .map(|e| {
+                let m = imp::sampled_middle(&held, e, 0.04).expect("the loopback kernel gives the edge's points");
+                assert!(imp::exact_middle(&held, e).is_some_and(|x| x.dist(m) < 1e-12), "edge {e}: its curve's middle is the same point");
+                [m.x, m.y, m.z]
+            })
+            .collect();
+        for m in &middles {
+            let tens = m.iter().filter(|c| (*c - 10.0).abs() < 1e-12).count();
+            let ends = m.iter().filter(|c| c.abs() < 1e-12 || (*c - 20.0).abs() < 1e-12).count();
+            assert_eq!((tens, ends), (1, 2), "{m:?} is the middle of a cube edge");
+        }
+        middles.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        middles.dedup_by(|a, b| a.iter().zip(b.iter()).all(|(x, y)| (x - y).abs() < 1e-9));
+        assert_eq!(middles.len(), 12, "each edge its own middle");
+        assert_eq!(imp::sampled_middle(&cube(), 0, 0.04), None, "a body no other kernel holds");
     }
 
     fn volume(b: &Body) -> f64 {
