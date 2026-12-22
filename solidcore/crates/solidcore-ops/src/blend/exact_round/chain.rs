@@ -93,7 +93,9 @@ fn move_line_end(out: &mut r::Brep, edge: u32, from: u32, to: u32) -> Option<()>
         out.vertices.get(new[1] as usize)?.point,
     );
     let e = out.edges.get_mut(edge as usize)?;
-    e.tolerance = e.tolerance.max(solidcore::blend::exact_round::made_tolerance(out.tolerance));
+    e.tolerance = e
+        .tolerance
+        .max(solidcore::blend::exact_round::made_tolerance(out.tolerance));
     e.vertices = new;
     e.curve = r::Curve::Line { start: s, end: t };
     e.interval = [0.0, 1.0];
@@ -546,7 +548,14 @@ pub(super) fn round_chain(input: &Input<'_>, picked: &[u32], radius: f64) -> Opt
     for &f in &planes {
         let (plane, _) = input.plane(f)?;
         let mut face = out.faces.get(f as usize)?.clone();
-        super::replane(&mut face, plane, &out.edges, &out.vertices, &changed, rec.tolerance)?;
+        super::replane(
+            &mut face,
+            plane,
+            &out.edges,
+            &out.vertices,
+            &changed,
+            rec.tolerance,
+        )?;
         *out.faces.get_mut(f as usize)? = face;
     }
     touched.retain(|(f, _)| !planes.contains(f));
@@ -919,7 +928,12 @@ mod tests {
         // rational biquadratic net: about the vertical axis through its corner's centre, major
         // radius rc - r, tube centre r under the top, minor radius r; every point of it is on it
         let (rc, r) = (5.0f64, 2.0f64);
-        let centres = [[rc, rc], [40.0 - rc, rc], [rc, 30.0 - rc], [40.0 - rc, 30.0 - rc]];
+        let centres = [
+            [rc, rc],
+            [40.0 - rc, rc],
+            [rc, 30.0 - rc],
+            [40.0 - rc, 30.0 - rc],
+        ];
         let mut tori = 0;
         for f in &out.faces {
             assert!(
