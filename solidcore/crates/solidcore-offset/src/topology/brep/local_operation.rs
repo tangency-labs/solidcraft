@@ -2203,15 +2203,18 @@ fn finding(
         _ => None,
     };
     let point = match vertex {
-        Some(v) => Some(b.vertex(v)?.point.to_array()),
+        Some(v) => Some(b.vertex(v)?.point.to_array().map(|x| x as f32)),
         None => None,
     };
+    let (Ok(list), Ok(owner_type)) = (u32::try_from(list_index), i32::try_from(owner_type)) else {
+        return Ok(None);
+    };
     Ok(Some(crate::error::offset::CheckFinding {
-        list: list_index,
+        list,
         owner_type,
         point,
-        value: report.value,
-        bound: report.tol3d,
+        value: report.value as f32,
+        bound: report.tol3d as f32,
     }))
 }
 

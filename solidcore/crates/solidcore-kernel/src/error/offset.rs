@@ -897,20 +897,22 @@ pub enum OffsetFailure {
     },
 }
 
-/// The first report of a failed check that the input did not have ([`Unsoundness::Check`]).
+/// The first report of a failed check that the input did not have ([`Unsoundness::Check`]), to
+/// be read, not computed with: its figures are rounded to `f32`, so that every error that can
+/// carry it stays small.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct CheckFinding {
     /// The label table the test is of: its number is read in it.
-    pub list: u64,
+    pub list: u32,
     /// The type code of the object it is about.
-    pub owner_type: i64,
+    pub owner_type: i32,
     /// Where that object is on the body built: a vertex, or the start of an edge or of a
     /// face's first edge. `None` for another object.
-    pub point: Option<[f64; 3]>,
+    pub point: Option<[f32; 3]>,
     /// The value the test measured.
-    pub value: f64,
+    pub value: f32,
     /// What it was held to.
-    pub bound: f64,
+    pub bound: f32,
 }
 
 /// What a local operation's or a solid offset's built body fails ([`OffsetFailure::Unsound`]).
