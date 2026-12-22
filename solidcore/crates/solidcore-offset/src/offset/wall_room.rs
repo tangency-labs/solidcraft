@@ -410,9 +410,11 @@ pub(crate) fn thicker_under_a_cap(
             sample_planar_trim(k, &probe, f, domain, inward, 0, &mut samples)?;
         }
     }
-    let query = BrepQuery::of_brep(b);
+    // the closest-point solves read the body through a mutable view; its ids are `b`'s
+    let mut read = b.clone_standing_for_self_keeping_definitions()?;
+    let query = BrepQuery::of_brep(&read);
     let identity = query.effective_identity();
-    let objects = LiveBrepObjects::new(b, &identity, None)?;
+    let objects = LiveBrepObjects::new(&mut read, &identity, None)?;
     let k: &Kernel = k;
     for (mut at, inward, _) in samples {
         k.check_cancelled(OP)?;
