@@ -5687,7 +5687,9 @@ fn in_turns(
                 for &(i, e) in &off.kept {
                     match picked_on(b, e) {
                         Some((_, j)) if j == i => continue,
-                        Some((h, _)) => b.remove_attribute(EntityRef::Edge(e), h)?,
+                        Some((h, _)) => {
+                            b.remove_attribute(EntityRef::Edge(e), h)?;
+                        }
                         None => {}
                     }
                     b.add_attribute(
