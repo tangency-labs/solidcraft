@@ -4535,7 +4535,7 @@ fn blend_impl_in(
                 && !any_swept(turn, edge_turns) =>
         {
             let note = crate::session::note();
-            let code = crate::session::code_now();
+            let failed = crate::session::failed_so_far();
             let asked = Asked {
                 order,
                 edges,
@@ -4568,7 +4568,7 @@ fn blend_impl_in(
                 }
                 Ok(None) | Err(_) => {
                     crate::session::note_back(note);
-                    crate::session::code_back(code);
+                    crate::session::failure_back(failed);
                     Err(refused)
                 }
             }
