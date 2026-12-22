@@ -1418,8 +1418,8 @@ fn joint_value_preview_frames_leave_evaluations_unchanged_and_the_release_evalua
 }
 
 /// A motion link's offset can be an expression, so it can read a named joint value: the linked
-/// joint follows in every frame of a drag and on the release, and an offset that reads the value
-/// it sets is refused.
+/// joint, and what reads its own named value, follows in every frame of either kind of drag and on
+/// the release, and an offset that reads the value it sets is refused.
 #[test]
 fn joint_value_in_a_motion_link_offset_moves_the_linked_joint_in_each_frame() {
     let mut s = rail_and_reader();
@@ -1430,6 +1430,10 @@ fn joint_value_in_a_motion_link_offset_moves_the_linked_joint_in_each_frame() {
     pin(&mut s, "slider", "Lead", "Base", "LeadPart", Vec3::ZERO, Vec3::X);
     pin(&mut s, "slider", "Trail", "Base", "TrailPart", Vec3::ZERO, Vec3::X);
     run(&mut s, "joint.motion_link", json!({"a": "Lead", "b": "Trail", "ratio": 1, "offset": "slide"}));
+    run(&mut s, "parameters.name_joint_value", json!({"joint": "Trail", "name": "trail"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "TrailReader"}));
+    run(&mut s, "solid.box", json!({"length": 4, "width": 4, "height": "trail + 5 mm", "corner": [100, 50, 0], "body_name": "TrailReader"}));
     let value = |doc: &solidcraft_doc::Document, name: &str| doc.assembly.joints.iter().find(|j| j.name == name).map_or(f64::NAN, |j| j.values[0]);
     let st = s.model.state();
     let rail = s.doc.assembly.joints.iter().find(|j| j.name == "Rail").map_or(0, |j| j.id);
@@ -1437,8 +1441,32 @@ fn joint_value_in_a_motion_link_offset_moves_the_linked_joint_in_each_frame() {
     for wanted in [2.0, 7.0] {
         super::drive_preview(&mut frame, &st, rail, 0, wanted);
         assert!((value(&frame, "Trail") - value(&frame, "Lead") - wanted).abs() < 1e-6, "at {wanted}: {}", value(&frame, "Trail"));
+        assert!((frame.param_values().0["trail"].v - value(&frame, "Trail")).abs() < 1e-6, "its named value goes with it");
     }
+    // The part itself dragged: each frame is a reach.
+    let carriage = occ(&s, "Carriage");
+    let mut frame = (*s.doc).clone();
+    let mut carry = solidcraft_doc::joints::FrameCarry::default();
+    let start = solidcraft_doc::apply_point(&solidcraft_doc::joints::occurrence_world(&frame, carriage), Vec3::ZERO);
+    for d in [3.0, 6.0] {
+        let r = solidcraft_doc::joints::Reach {
+            occurrence: carriage,
+            point: Vec3::ZERO,
+            to: start + Vec3::X * d,
+            axis: None,
+            joints: None,
+            path: Vec::new(),
+            scope: Default::default(),
+        };
+        super::reach_preview(&mut frame, &st, &r, &mut carry).unwrap();
+        let rail = value(&frame, "Rail");
+        assert!((rail.abs() - d).abs() < 1e-3, "the part follows the pointer: {rail}");
+        assert!((value(&frame, "Trail") - value(&frame, "Lead") - rail).abs() < 1e-6, "at {rail}: {}", value(&frame, "Trail"));
+        assert!((frame.param_values().0["trail"].v - value(&frame, "Trail")).abs() < 1e-6, "its named value goes with it");
+    }
+    let volume = joint_value_volume(&mut s);
     run(&mut s, "joint.drive", json!({"joint": "Rail", "value": 9}));
+    assert!((joint_value_volume(&mut s) - volume - 2.0 * 16.0 * 9.0).abs() < 1e-6, "both readers are built for the release");
     assert!((value(&s.doc, "Trail") - value(&s.doc, "Lead") - 9.0).abs() < 1e-6, "{}", value(&s.doc, "Trail"));
 
     let before = s.doc.to_json();
