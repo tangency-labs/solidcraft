@@ -1,0 +1,10 @@
+{
+  "en": { "ui.pen_hold_move": "Tip held still, then moved" },
+  "ar": { "ui.pen_hold_move": "تثبيت الطرف ثم تحريكه" },
+  "de": { "ui.pen_hold_move": "Spitze still halten, dann bewegen" },
+  "he": { "ui.pen_hold_move": "החזקת החוד במקום ואז הזזה" },
+  "ja": { "ui.pen_hold_move": "ペン先を止めてから動かす" },
+  "ko": { "ui.pen_hold_move": "펜 끝을 멈췄다가 이동" },
+  "vi": { "ui.pen_hold_move": "Giữ yên đầu bút rồi di chuyển" },
+  "zh": { "ui.pen_hold_move": "笔尖按住不动后移动" }
+}
