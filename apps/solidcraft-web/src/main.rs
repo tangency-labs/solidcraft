@@ -202,6 +202,13 @@ fn suppress_recovery_after_leave(prefs: &solidcraft_ui_egui::prefs::Prefs) -> bo
     !prefs.recover_after_browser_leave && !prefs.keep_unsaved_in_browser
 }
 
+/// Seconds until the next write of the autosave. A saved design's leftover goes at once: a page
+/// closed soon after Save must not offer to recover it. A removal that failed waits its turn.
+#[cfg(any(target_arch = "wasm32", test))]
+fn autosave_wait(every: f64, since_last: f64, first_removal: bool) -> f64 {
+    if first_removal { 0.0 } else { every - since_last }
+}
+
 /// Suppress only coherent recovery from the page that left. No files are deleted: another tab
 /// may write the shared recovery while this page is starting. Reload exempts only its own prior
 /// page, identified by this tab's session storage, rather than every abandoned recovery.
@@ -897,7 +904,8 @@ mod web {
             if !remove && (desired.is_none() || self.autosaved == desired) {
                 return;
             }
-            let wait = AUTOSAVE_S - (now - self.autosaved_at);
+            // A removal that failed forgets `autosaved`.
+            let wait = crate::autosave_wait(AUTOSAVE_S, now - self.autosaved_at, remove && self.autosaved.is_some());
             if wait > 0.0 {
                 ctx.request_repaint_after(std::time::Duration::from_secs_f64(wait));
             } else {
@@ -2226,6 +2234,13 @@ mod tests {
             !autosave_given_up(&meta, b"abc", Some("a1"), None, suppress_recovery_after_leave(&prefs)),
             "turning recovery back on ignores a prior departure"
         );
+    }
+
+    #[test]
+    fn a_saved_designs_autosave_is_removed_without_waiting() {
+        assert_eq!(autosave_wait(30.0, 4.0, false), 26.0);
+        assert_eq!(autosave_wait(30.0, 4.0, true), 0.0);
+        assert!(autosave_wait(30.0, 31.0, false) <= 0.0);
     }
 
     /// With recovery explicitly disabled, a non-cached departure suppresses its own autosave offer.
