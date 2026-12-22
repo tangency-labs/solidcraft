@@ -354,6 +354,13 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let section = *section;
             let round = |body: &kernel::Body, seams: &[Vec<Vec3>]| -> Result<kernel::Body> {
                 let edges = seams.concat();
+                if section != crate::SurfaceFilletType::Constant && turns_sharply(body, seams)? {
+                    return Err(DocError::Invalid(
+                        "Surface Fillet: a chord length or curvature continuous round can't turn a sharp corner of the seam yet: \
+                         use a constant radius, or round the surfaces on each side of the corner separately"
+                            .into(),
+                    ));
+                }
                 Ok(match section {
                     crate::SurfaceFilletType::Constant => kernel::fillet_removing(body, &edges, r, kernel::FilletTurn::Mitre)?.0,
                     crate::SurfaceFilletType::Chord => kernel::fillet_chord(body, &edges, r)?,
@@ -2069,6 +2076,19 @@ fn round_the_seam(sewn: &Traced, round: SeamBlend<'_>) -> Result<Traced> {
     // The round blends an edge this feature made (the seam), so the sewn body is a stage of the
     // feature: its faces and edges are named first, and the round is named after the faces beside it.
     Ok(sewn.then(rounded.with_preserved_planar_sources(&sewn.body)?))
+}
+
+/// Whether a seam of `body` (each of `seams` its edges' middles) turns a sharp corner: some edge
+/// of it does not continue its first one tangentially ([`kernel::tangent_chain_edges`]).
+fn turns_sharply(body: &kernel::Body, seams: &[Vec<Vec3>]) -> Result<bool> {
+    for seam in seams.iter().filter(|seam| seam.len() > 1) {
+        let (Some(first), all) = (seam.first(), kernel::tangent_chain_edges(body, seam)?) else { continue };
+        let smooth = kernel::tangent_chain_edges(body, &[*first])?;
+        if all.iter().take(seam.len()).any(|e| !smooth.contains(e)) {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// Whether `e` says a blend does not build (too large, or failed in the kernel), as opposed to a

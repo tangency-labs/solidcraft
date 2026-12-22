@@ -165,7 +165,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_fillet")
         .contract(&SURFACE_FILLET_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("a, b: {body, point} (two bodies, a point [x,y,z] mm on each face: each a surface body of any number of faces (the seam runs across them, one round face per stretch of it between one face of each; a surface's own edges are not rounded, and where the seam turns at a sharp edge of one surface the rounds meet in a mitre that carries that edge on), or one of them a solid body, whose face at the point the ball rolls on; not both solids; the points pick the side of the other surface or face that is kept: the side the rolling ball stays on; a point the round would cut away is refused); radius: expr (length > 0); trim?: both|first|none (default both: each surface is cut back to the round and sewn to it, one body under a's name, b's body gone; first: only a is cut back and sewn to the round, b is left as it was; none: neither changes and the round alone is a new surface body; with a solid, both and first alike cut back only the surface and sew it to the round under the surface's name); extend?: bool (default false; true extends a surface that stops short of the other so that they meet). Where they meet along more than one seam, every seam gets its own round under the same trim (none: one new body per seam, named in the order of the rounds' face names (each round's first by name), which follow the design's history, not the seams' order: tell the bodies apart by where they lie, not by their names' order; rounds that run into each other, as a closed seam's halves or a seam's rounds across several faces, are one body); if one does not fit, nothing is made and the refusal names that seam by a point on it. Each surface must be kept in one piece (a surface cut into several pieces is refused with first or none, and with a solid under any trim); a surface that ends inside the other without cutting it through is refused. Each is cut where the other meets it, the kept pieces are sewn and the seam is rounded with an exact fillet. A solid is never changed: the round is not joined to it. One undo step; nothing is made if they don't meet, or the ball does not fit", feature_common_doc!())),
+        .params(concat!("a, b: {body, point} (two bodies, a point [x,y,z] mm on each face: each a surface body of any number of faces (the seam runs across them, one round face per stretch of it between one face of each; a surface's own edges are not rounded, and where the seam turns at a sharp edge of one surface the rounds meet in a mitre that carries that edge on), or one of them a solid body, whose face at the point the ball rolls on; not both solids; the points pick the side of the other surface or face that is kept: the side the rolling ball stays on; a point the round would cut away is refused); radius: expr (length > 0); type?: constant|chord|curvature (default constant, a circular arc of the radius; chord: a circular arc whose chord, the width across the round, is `radius`; curvature or g2: curvature-continuous with both surfaces, meeting them where a circular round of the radius would; chord and curvature are refused where the seam turns a sharp corner); trim?: both|first|none (default both: each surface is cut back to the round and sewn to it, one body under a's name, b's body gone; first: only a is cut back and sewn to the round, b is left as it was; none: neither changes and the round alone is a new surface body; with a solid, both and first alike cut back only the surface and sew it to the round under the surface's name); extend?: bool (default false; true extends a surface that stops short of the other so that they meet). Where they meet along more than one seam, every seam gets its own round under the same trim (none: one new body per seam, named in the order of the rounds' face names (each round's first by name), which follow the design's history, not the seams' order: tell the bodies apart by where they lie, not by their names' order; rounds that run into each other, as a closed seam's halves or a seam's rounds across several faces, are one body); if one does not fit, nothing is made and the refusal names that seam by a point on it. Each surface must be kept in one piece (a surface cut into several pieces is refused with first or none, and with a solid under any trim); a surface that ends inside the other without cutting it through is refused. Each is cut where the other meets it, the kept pieces are sewn and the seam is rounded with an exact fillet. A solid is never changed: the round is not joined to it. One undo step; nothing is made if they don't meet, or the ball does not fit", feature_common_doc!())),
     CommandSpec::new("surface.chamfer", "Surface Chamfer", crate::checked!("surface.chamfer", surface_chamfer)).begins_edit()
         .at("SURFACE", "MODIFY")
         .icon("surface_fillet")
@@ -2526,6 +2526,44 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(e.contains("constant, chord or curvature"), "{e}");
+    }
+
+    /// Chord and curvature-continuous rounds (#32435) along a seam of several edges. Smooth: the
+    /// two coplanar patches of `surface_fillet_rounds_across_a_sheet_of_two_coplanar_faces` crossed by
+    /// one sheet, the seam two edges of one line, give what one patch 20 long gives: the flats 160
+    /// each and, by a chord of 2 sqrt 2, 20 pi of round. Sharp: the L's corner is refused by
+    /// name, and the surfaces are as they were; a constant radius still mitres it.
+    #[test]
+    fn surface_fillet_sections_run_along_a_smooth_seam_and_refuse_a_sharp_corner() {
+        let crossed = |two: bool, radius: f64, kind: &str| {
+            let mut s = Session::default();
+            if two {
+                sheet(&mut s, "XY", "A", [-10.0, -10.0], [0.0, 10.0]);
+                sheet(&mut s, "XY", "A2", [0.0, -10.0], [10.0, 10.0]);
+                run(&mut s, "surface.stitch", json!({"bodies": ["A", "A2"], "allow_open": true}));
+            } else {
+                sheet(&mut s, "XY", "A", [-10.0, -10.0], [10.0, 10.0]);
+            }
+            sheet(&mut s, "XZ", "B", [-10.0, -10.0], [10.0, 10.0]);
+            let p = json!({"a": {"body": "A", "point": [5, 5, 0]}, "b": {"body": "B", "point": [0, 0, 5]}, "radius": radius, "type": kind});
+            run(&mut s, "surface.fillet", p);
+            area(&s, "A")
+        };
+        let chord = crossed(true, 2.0 * 2f64.sqrt(), "chord");
+        let want = 320.0 + 20.0 * std::f64::consts::PI;
+        assert!((chord - want).abs() < 1e-3, "chord: {chord} vs {want}");
+        let (one, two) = (crossed(false, 2.0, "curvature"), crossed(true, 2.0, "curvature"));
+        assert!((one - two).abs() < 1e-3, "curvature: {one} on one face, {two} across two");
+        for kind in ["chord", "curvature"] {
+            let mut s = l_on_a_floor();
+            let p = json!({"a": {"body": "L", "point": [10, 0, 5]}, "b": {"body": "Floor", "point": [10, 10, 0]}, "radius": 2, "type": kind});
+            let e = s.execute("surface.fillet", &p).unwrap_err().to_string();
+            assert!(e.contains("can't turn a sharp corner"), "{kind}: {e}");
+            assert!(s.world_state().unwrap().body("Floor").is_some(), "{kind}: nothing is made");
+        }
+        let mut s = l_on_a_floor();
+        run(&mut s, "surface.fillet", json!({"a": {"body": "L", "point": [10, 0, 5]}, "b": {"body": "Floor", "point": [10, 10, 0]}, "radius": 2}));
+        assert!(s.world_state().unwrap().body("Floor").is_none(), "a constant radius rounds the corner");
     }
 
     /// Surface Fillet between a surface and a solid's face (#769): the sheet standing on the box's
