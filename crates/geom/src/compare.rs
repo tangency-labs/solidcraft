@@ -11,6 +11,11 @@
 //! outside the other, found from where the line crosses the two surfaces. Nothing here
 //! intersects the two surfaces, so bodies that share almost every face (two versions of one
 //! part) compare as well as any others.
+//!
+//! Two B-reps are compared the same way from points of their exact faces ([`compare_samples`]):
+//! the caller samples the faces, measures each point's distance to the other body and tells which
+//! deviating points lie in it, all on the exact geometry, and measures the regions' volumes
+//! itself, from cuts or along lines whose crossings it gives ([`line_volume`]).
 
 use crate::prelude::*;
 use std::collections::{HashMap, HashSet};
@@ -739,6 +744,8 @@ enum VolumeResult {
     Done((f64, Vec3, Aabb3, Lines)),
     OverWork,
     Cancelled,
+    /// Not measured here: the caller measures the region's volume itself ([`compare_samples`]).
+    Skipped,
 }
 
 /// The lines a region's volume is integrated along: `nu` × `nv` lines along axis `k` (the box's
@@ -935,6 +942,51 @@ fn integrate(g: &LineGrid, mut hits: Vec<(u32, f64, i8, u8)>, side: Side, skippe
     VolumeResult::Done((length * du * dv, centre, found, Lines { axis: k, spacing: [du, dv], count: g.nu * nv, skipped }))
 }
 
+/// Where a line crosses the two bodies, for [`line_volume`]: each body's crossings as
+/// (coordinate along the line's axis, +1 where the line enters the body, -1 where it leaves),
+/// over the whole line, in any order; `None` for a line it could not follow, which is left out.
+pub type Crossings<'a> = &'a (dyn Fn(Vec3, usize) -> Option<[Vec<(f64, i8)>; 2]> + Sync);
+
+/// A region's volume measured along lines ([`line_volume`]).
+#[derive(Clone, Copy, Debug)]
+pub struct LineVolume {
+    /// The volume (mm³), its centre and box.
+    pub volume: f64,
+    pub center: Vec3,
+    pub bbox: Aabb3,
+    pub lines: Lines,
+}
+
+/// The volume of the material only `side`'s body has inside `bx`, from at most `max_lines` lines
+/// along the box's shortest axis, as [`compare`] measures a region's: `crossings` gives, for the
+/// line through a point along an axis (0 = X, 1 = Y, 2 = Z), where it crosses each body. `None`
+/// once `stop` fires.
+pub fn line_volume(bx: &Aabb3, side: Side, max_lines: usize, stop: Stop, crossings: Crossings) -> Option<LineVolume> {
+    let g = LineGrid::new(bx, max_lines);
+    let mut hits: Vec<(u32, f64, i8, u8)> = Vec::new();
+    let mut skipped = 0;
+    for i in 0..g.nu {
+        for j in 0..g.nv {
+            if stop() {
+                return None;
+            }
+            let Ok(line) = u32::try_from(i * g.nv + j) else { continue };
+            match crossings(from_axes(g.k, g.u(i), g.v(j), g.t0), g.k) {
+                Some(both) => {
+                    for (m, list) in both.iter().enumerate() {
+                        hits.extend(list.iter().filter(|(t, _)| t.is_finite()).map(|&(t, sign)| (line, t, sign, m as u8)));
+                    }
+                }
+                None => skipped += 1,
+            }
+        }
+    }
+    match integrate(&g, hits, side, skipped, Some(stop)) {
+        VolumeResult::Done((volume, center, bbox, lines)) => Some(LineVolume { volume, center, bbox, lines }),
+        _ => None,
+    }
+}
+
 /// Compare the closed meshes `a` and `b` (in one frame): see the module documentation.
 pub fn compare(a: &Mesh, b: &Mesh, o: &CompareOptions, each: Each) -> Comparison {
     compare_inner(a, b, o, each, None).unwrap_or_default()
@@ -1034,7 +1086,7 @@ fn regions_of(
         };
         match res {
             VolumeResult::Cancelled => None,
-            VolumeResult::OverWork => Some(None),
+            VolumeResult::OverWork | VolumeResult::Skipped => Some(None),
             VolumeResult::Done(v) => Some(Some(v)),
         }
     })?;
@@ -1066,6 +1118,85 @@ fn regions_of(
     let key = |r: &Region| if r.volume.is_finite() { r.volume } else { -1.0 };
     regions.sort_by(|x, y| key(y).total_cmp(&key(x)).then(y.max_deviation.total_cmp(&x.max_deviation)));
     Some((regions, unlisted))
+}
+
+/// A point of one body's surface for [`compare_samples`]: where it lies, the area of the
+/// surface it stands for (mm²), its face, and its distance to the other body's surface (mm).
+#[derive(Clone, Copy, Debug)]
+pub struct Sample {
+    pub point: Vec3,
+    pub area: f64,
+    pub face: u32,
+    pub distance: f64,
+}
+
+/// The samples of a closed mesh's surface as [`compare`] takes them, for [`compare_samples`] (a
+/// mesh body, whose triangles are its surface): the corners of its triangles (once each, standing
+/// for no area) and the centres of pieces at most the spacing across, the spacing coarsened from
+/// `spacing` so that there are about `max_points`; with the spacing used. Their distances are
+/// left NaN for the caller. `None` once `stop` fires.
+pub fn mesh_samples(mesh: &Mesh, spacing: f64, max_points: usize, stop: Stop) -> Option<(f64, Vec<Sample>)> {
+    let h = spacing_for(mesh, spacing, max_points.max(1), Some(stop))?;
+    // Every sample as far off as can be: all of them are kept, each once.
+    let part = deviate(mesh, &|_| f64::INFINITY, h, f64::NEG_INFINITY, f64::INFINITY, &serial, Some(stop))?;
+    Some((h, part.off.into_iter().map(|o| Sample { point: o.p, area: o.w, face: o.face, distance: f64::NAN }).collect()))
+}
+
+/// Whether points lie in the other body, for [`compare_samples`]: given `true` for points of `a`
+/// (asking about `b`) and `false` for points of `b` (asking about `a`), one answer a point, in
+/// order (`None` for a point on the other body's surface); `None` to stop the comparison.
+pub type Inside<'a> = &'a (dyn Fn(bool, &[Vec3]) -> Option<Vec<Option<bool>>> + Sync);
+
+/// Compare two bodies from points of their surfaces: `a` and `b` are each body's samples, about
+/// `spacing` apart, each with the area it stands for and its distance to the other body, measured
+/// by the caller (on the exact surfaces). Samples further than the tolerance from the other body
+/// are the deviating surface; `inside` tells which of those lie in the other body, and so which
+/// body has the material there, as [`compare`] does with a mesh; they make the regions as there.
+/// The regions' volumes are not measured here (NaN, with their surfaces' box and its centre): the
+/// caller measures them, exactly or with [`line_volume`]. `None` once `stop` fires or `inside`
+/// gives none.
+pub fn compare_samples(a: &[Sample], b: &[Sample], spacing: f64, o: &CompareOptions, each: Each, stop: Stop, inside: Inside) -> Option<Comparison> {
+    let tol = if o.tolerance.is_finite() { o.tolerance.max(0.0) } else { 0.01 };
+    let measured = |samples: &[Sample]| -> Part {
+        let mut part = Part::default();
+        for s in samples {
+            let d = s.distance;
+            part.points += 1;
+            *part.face_area.entry(s.face).or_default() += s.area;
+            part.sum += s.area * d;
+            part.weight += s.area;
+            if d > part.max {
+                part.max = d;
+                part.at = s.point;
+            }
+            if d > tol {
+                part.beyond += s.area;
+                part.off.push(Off { p: s.point, d, w: s.area, face: s.face });
+            }
+        }
+        part
+    };
+    let (mut pa, mut pb) = (measured(a), measured(b));
+    let (a_to_b, b_to_a) = (deviation(&pa), deviation(&pb));
+    let face_area = [std::mem::take(&mut pa.face_area), std::mem::take(&mut pb.face_area)];
+    let mut pts = Vec::new();
+    for (off, from_a) in [(pa.off, true), (pb.off, false)] {
+        if stop() {
+            return None;
+        }
+        let at: Vec<Vec3> = off.iter().map(|o| o.p).collect();
+        let within = if at.is_empty() { Vec::new() } else { inside(from_a, &at)? };
+        // A sample in the other body bounds material only the other has; outside it, its own.
+        pts.extend(
+            off.into_iter()
+                .zip(within)
+                .filter_map(|(o, w)| w.map(|w| Pt { off: o, from_a, side: if w == from_a { Side::OnlyInB } else { Side::OnlyInA } })),
+        );
+    }
+    let h = if spacing.is_finite() && spacing > 0.0 { spacing } else { o.spacing };
+    let cell = h.max(3.0 * tol).max(1e-6);
+    let (regions, unlisted) = regions_of(&pts, cell, o, each, Some(stop), &|_, _| VolumeResult::Skipped)?;
+    Some(Comparison { a_to_b, b_to_a, regions, unlisted, spacing: h, face_area })
 }
 
 #[cfg(test)]

@@ -135,3 +135,84 @@ fn compare_until_stops_without_running_unstarted_work() {
     // Stopped before scheduling later passes (deviate/sided/region_volume): well below full 6+ jobs.
     assert!(ran.load(Ordering::Relaxed) <= 3, "ran {} jobs", ran.load(Ordering::Relaxed));
 }
+
+/// Lines through a region measure the material only one body has from where they cross the two:
+/// a 10 mm cube `a` and a box `b` on the same footprint 8 high. In the region's box from z 7 to 11
+/// (its shortest side, so the lines run along Z), every line is in `a` from 0 to 10 and in `b`
+/// from 0 to 8, so it holds `a`'s material from 8 to 10: 10 × 10 × 2 = 200 mm³, and nothing only
+/// `b` has. The 400 lines are 0.5 apart, each at its cell's [`LINE_OFFSET`] across (not its
+/// middle), so their centre is (5 + 0.5 (0.51372 − 0.5), 5 + 0.5 (0.52718 − 0.5), 9).
+#[test]
+fn line_volume_measures_what_the_crossings_bound() {
+    let region = Aabb3 { min: Vec3::new(0.0, 0.0, 7.0), max: Vec3::new(10.0, 10.0, 11.0) };
+    let crossings = |at: Vec3, axis: usize| -> Option<[Vec<(f64, i8)>; 2]> {
+        assert_eq!(axis, 2);
+        let within = (0.0..=10.0).contains(&at.x) && (0.0..=10.0).contains(&at.y);
+        let through = |top: f64| if within { vec![(0.0, 1), (top, -1)] } else { Vec::new() };
+        Some([through(10.0), through(8.0)])
+    };
+    let a = line_volume(&region, Side::OnlyInA, 400, &|| false, &crossings).unwrap();
+    assert!((a.volume - 200.0).abs() < 1e-9, "{a:?}");
+    let centre = Vec3::new(5.0 + 0.5 * (LINE_OFFSET[0] - 0.5), 5.0 + 0.5 * (LINE_OFFSET[1] - 0.5), 9.0);
+    assert!((a.center - centre).len() < 1e-9, "{a:?}");
+    assert_eq!((a.lines.axis, a.lines.count, a.lines.skipped), (2, 400, 0), "{a:?}");
+    let b = line_volume(&region, Side::OnlyInB, 400, &|| false, &crossings).unwrap();
+    assert_eq!(b.volume, 0.0, "{b:?}");
+    // A line the crossings cannot follow is left out and counted.
+    let lost = line_volume(&region, Side::OnlyInA, 400, &|| false, &|at, axis| if at.x < 5.0 { None } else { crossings(at, axis) }).unwrap();
+    assert!((lost.volume - 100.0).abs() < 1e-9 && lost.lines.skipped == 200, "{lost:?}");
+    assert!(line_volume(&region, Side::OnlyInA, 400, &|| true, &crossings).is_none());
+}
+
+/// Samples of two surfaces make the regions as meshes do: a 10 mm cube `a` sampled on its top, and
+/// `b`, the cube with a 2 × 2 × 2 pocket at (3..5, 3..5) in its top, sampled on its top, the
+/// pocket's floor and its four walls. `a`'s top over the pocket lies 2 from `b` (the floor) and
+/// outside it; the floor lies 2 from `a` and a wall's point at height z lies 10 − z from it, both
+/// inside `a`: one region of material only `a` has, deviating by 2, on `a`'s top (face 0, 4 mm²)
+/// and `b`'s floor and walls (faces 1 and 2, 4 + 4 × 4 = 20 mm²); the rest is within the
+/// tolerance.
+#[test]
+fn compare_samples_find_the_material_only_one_body_has() {
+    // Points at the middles of 0.25 mm squares of a rectangle, `across` two axes.
+    let patch = |from: Vec3, u: Vec3, v: Vec3, n: [usize; 2], face: u32, distance: &dyn Fn(Vec3) -> f64| -> Vec<Sample> {
+        let mut out = Vec::new();
+        for i in 0..n[0] {
+            for j in 0..n[1] {
+                let point = from + u * ((i as f64 + 0.5) * 0.25) + v * ((j as f64 + 0.5) * 0.25);
+                out.push(Sample { point, area: 0.0625, face, distance: distance(point) });
+            }
+        }
+        out
+    };
+    let top = |face: u32, distance: &dyn Fn(Vec3) -> f64| patch(Vec3::new(0.0, 0.0, 10.0), Vec3::X, Vec3::Y, [40, 40], face, distance);
+    let over_pocket = |p: Vec3| (3.0..=5.0).contains(&p.x) && (3.0..=5.0).contains(&p.y);
+    let a = top(0, &|p| if over_pocket(p) { 2.0 } else { 0.0 });
+    let mut b: Vec<Sample> = top(0, &|_| 0.0).into_iter().filter(|s| !over_pocket(s.point)).collect();
+    b.extend(patch(Vec3::new(3.0, 3.0, 8.0), Vec3::X, Vec3::Y, [8, 8], 1, &|_| 2.0));
+    for (from, along) in [
+        (Vec3::new(3.0, 3.0, 8.0), Vec3::X),
+        (Vec3::new(3.0, 3.0, 8.0), Vec3::Y),
+        (Vec3::new(3.0, 5.0, 8.0), Vec3::X),
+        (Vec3::new(5.0, 3.0, 8.0), Vec3::Y),
+    ] {
+        b.extend(patch(from, along, Vec3::Z, [8, 8], 2, &|p| 10.0 - p.z));
+    }
+    // `a`'s points that deviate lie outside `b`; `b`'s lie inside `a`.
+    let inside = |from_a: bool, at: &[Vec3]| Some(vec![Some(!from_a); at.len()]);
+    let c = compare_samples(&a, &b, 0.25, &CompareOptions::default(), &serial, &|| false, &inside).unwrap();
+    assert_eq!(c.regions.len(), 1, "{:?}", c.regions);
+    let r = &c.regions[0];
+    assert_eq!(r.side, Side::OnlyInA);
+    assert_eq!(r.max_deviation, 2.0);
+    assert!((r.area_a - 4.0).abs() < 1e-9 && (r.area_b - 20.0).abs() < 1e-9, "{r:?}");
+    assert_eq!((r.faces_a.iter().map(|f| f.0).collect::<Vec<_>>(), r.faces_b.iter().map(|f| f.0).collect::<Vec<_>>()), (vec![0], vec![1, 2]));
+    assert!(r.volume.is_nan(), "not measured here: {r:?}");
+    assert_eq!((c.a_to_b.max, c.b_to_a.max, c.a_to_b.points, c.unlisted), (2.0, 2.0, 1600, 0));
+    assert!((c.a_to_b.beyond_area - 4.0).abs() < 1e-9 && (c.a_to_b.area - 100.0).abs() < 1e-9, "{:?}", c.a_to_b);
+    // The same surfaces, both within the tolerance everywhere: identical.
+    let flat = top(0, &|_| 0.0);
+    let same = compare_samples(&flat, &flat, 0.25, &CompareOptions::default(), &serial, &|| false, &inside).unwrap();
+    assert!(same.regions.is_empty() && same.unlisted == 0);
+    // A classification that gives up stops the comparison.
+    assert!(compare_samples(&a, &b, 0.25, &CompareOptions::default(), &serial, &|| false, &|_, _| None).is_none());
+}
