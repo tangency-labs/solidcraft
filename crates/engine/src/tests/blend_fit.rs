@@ -1494,10 +1494,9 @@ fn a_bottom_offset_beside_a_chamfer_round_saved_by_0_69_0_opens_unchanged() {
 #[test]
 fn a_chamfer_0_69_0_refused_under_a_post_or_across_a_slot_stays_refused_when_opened() {
     let corner = 6.4 - 0.512 / 3.0;
-    for (file, saved) in [
-        ("chamfer-under-a-post-refused-0.69.0.sc", 2000.0 - corner + 0.45),
-        ("chamfer-across-a-slot-refused-0.69.0.sc", 3000.0 - corner - 15.0),
-    ] {
+    for (file, saved) in
+        [("chamfer-under-a-post-refused-0.69.0.sc", 2000.0 - corner + 0.45), ("chamfer-across-a-slot-refused-0.69.0.sc", 3000.0 - corner - 15.0)]
+    {
         let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures").join(file);
         let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
         run(&mut s, "doc.open", json!({"path": path}));
