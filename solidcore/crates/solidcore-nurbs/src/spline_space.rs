@@ -587,6 +587,32 @@ pub fn embed<T: Linear>(from: &Space, ctrl: &[T], to: &Space) -> Result<Vec<T>> 
     Ok(h.into_iter().map(T::from_h).collect())
 }
 
+/// The matrix of [`embed`] from `from` to `to`: for each control value in `to`, the control
+/// values of `from` it combines and their coefficients, zeros left out. Column `j` is [`embed`] of
+/// the `j`-th unit vector, so the matrix carries any spline of `from` into `to` exactly as
+/// [`embed`] does (Boehm knot insertion, NURBS Book §5.2), and is refused where it is. A fill
+/// that ties one patch's boundary to another's finer one solves for the coarser points through
+/// it.
+pub fn embedding(from: &Space, to: &Space) -> Result<Vec<Vec<(usize, f64)>>> {
+    let n = from.count();
+    let mut rows: Vec<Vec<(usize, f64)>> = vec![Vec::new(); to.count()];
+    let mut unit = vec![0.0; n];
+    for j in 0..n {
+        *unit.get_mut(j).ok_or(Refusal::Index)? = 1.0;
+        let column = embed(from, &unit, to)?;
+        *unit.get_mut(j).ok_or(Refusal::Index)? = 0.0;
+        if column.len() != rows.len() {
+            return refuse(Refusal::CurveDefinition);
+        }
+        for (row, c) in rows.iter_mut().zip(column) {
+            if c != 0.0 {
+                row.push((j, c));
+            }
+        }
+    }
+    Ok(rows)
+}
+
 /// The tensor-product interpolant of the data `f(k, l)`, condition `k` of `along` and condition
 /// `l` of `across`: `along` applied to each column of data (fixed `l`), then `across` to each
 /// row of the control values found (fixed control index along). The net is `net[a][b]`, `a`
@@ -898,6 +924,42 @@ mod tests {
     use super::*;
     fn number(x: f64) -> [f64; 4] {
         [x, 2.0 * x, -x, 1.0]
+    }
+
+    /// The embedding's coefficients give the same curve: a cubic with uneven knots, refined by
+    /// breaks between and on its own, read at points across it; a space that does not hold the
+    /// other's knots is refused.
+    #[test]
+    fn embedding_gives_the_same_curve_in_the_finer_space() {
+        let from = Space::new(3, vec![0.0, 0.0, 0.0, 0.0, 0.3, 0.55, 1.0, 1.0, 1.0, 1.0]).unwrap();
+        let to = from.refined(&[0.1, 0.3, 0.42, 0.8, 0.97]).unwrap();
+        let points: Vec<[f64; 4]> = (0..from.count())
+            .map(|i| {
+                let x = i as f64;
+                [x, x * x * 0.3 - 1.0, 0.2 * x * x * x - x, 1.0 + 0.1 * x]
+            })
+            .collect();
+        let tie = embedding(&from, &to).unwrap();
+        assert_eq!(tie.len(), to.count());
+        let carried: Vec<[f64; 4]> = tie
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .fold([0.0; 4], |s, &(m, c)| s.plus(points[m].times(c)))
+            })
+            .collect();
+        for i in 0..=50 {
+            let t = f64::from(i) / 50.0;
+            let (a, b) = (
+                from.eval(&points, t, 0).unwrap(),
+                to.eval(&carried, t, 0).unwrap(),
+            );
+            for (x, y) in a.iter().zip(b) {
+                assert!((x - y).abs() <= 1e-12, "t {t}: {a:?} {b:?}");
+            }
+        }
+        let other = Space::new(3, vec![0.0, 0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0, 1.0]).unwrap();
+        assert!(embedding(&from, &other).is_err());
     }
 
     #[test]

@@ -61,7 +61,7 @@ impl Brep {
     /// that covers it is proven to reach no topology it does not bound. Every other test is
     /// [`Brep::check`]'s.
     pub fn check_stitched(&self, level: CheckLevel) -> Result<CheckReport> {
-        core::check_scoped(self.core(), level, false, solidcore_ops::check::ValidityScope::Stitched)
+        core::check_scoped(self.core(), level, solidcore_ops::check::ValidityScope::Stitched)
     }
 
     /// [`Brep::check`]'s tests of faces `faces` with their loops and of edges `edges` with the
@@ -86,8 +86,10 @@ impl Brep {
     /// [`Brep::check`] of a body nobody else reads, which it takes: the token over this thread's
     /// work ([`crate::stop`]) stops it ([`crate::Error::Cancelled`]). A check left part way may
     /// leave the body's caches half-built, so it runs only on a body it consumes.
+    ///
+    /// The check runs on this body itself, with no copy of it: nothing reads it afterwards.
     pub fn check_owned(self, level: CheckLevel) -> Result<CheckReport> {
-        core::check_with(self.core(), level, true)
+        core::check_owned(self.body, level)
     }
 }
 
