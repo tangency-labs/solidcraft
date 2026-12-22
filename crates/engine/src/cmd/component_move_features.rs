@@ -91,6 +91,8 @@ pub(super) fn move_features(s: &mut Session, p: &Value) -> Result<Value> {
                 _ => {}
             }
             f.kind.transform_geometry_with_bodies(&delta, &body_delta);
+            // A revolve's X, Y or Z is its component's own. A coil's is the design's and stays.
+            f.kind.carry_fixed_axis(&delta, &solidcraft_doc::IDENTITY, &solidcraft_doc::IDENTITY);
         } else if picks_on_bodies(&f.kind) {
             f.kind.transform_geometry_with_bodies(&solidcraft_doc::IDENTITY, &body_delta);
         }

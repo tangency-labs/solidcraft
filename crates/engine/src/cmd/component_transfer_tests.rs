@@ -712,6 +712,39 @@ fn move_features_turns_a_moves_distance_into_a_turned_component() {
     assert_eq!(world_corners(&s), [[10.0, 0.0, 0.0]], "the cube is where it was in the world");
 }
 
+/// A revolve about Z moved into a turned component stays the ring it was: its axis was the first
+/// component's Z, not the new one's. A coil's fixed Z is the design's either way.
+#[test]
+fn move_features_keeps_a_revolve_about_a_fixed_axis_where_it_was() {
+    for (command, extra) in [("solid.revolve", json!({})), ("surface.revolve", json!({})), ("solid.coil", json!({"pitch": 15, "revolutions": 2}))] {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "Profile"}));
+        run(&mut s, "sketch.rectangle.two_point", json!({"p0": [10, 0], "p1": [20, 10]}));
+        run(&mut s, "sketch.finish", json!({}));
+        let mut params = extra;
+        for (key, value) in [("sketch", json!("Profile")), ("axis", json!({"type": "world", "axis": "Z"})), ("name", json!("Turn"))] {
+            params[key] = value;
+        }
+        let turn = run(&mut s, command, params)["feature"].as_u64().unwrap();
+        let bounds = |s: &Session| {
+            let state = s.world_state().unwrap();
+            let b = state.bodies.iter().find(|b| b.feature == turn).unwrap().body.exact_bounds().unwrap();
+            [b.min.x, b.min.y, b.min.z, b.max.x, b.max.y, b.max.z]
+        };
+        let before = bounds(&s);
+        let part = run(&mut s, "component.create", json!({"name": "Part", "activate": false}))["component"].as_u64().unwrap();
+        let placed = s.doc.occurrence_of(part).map(|o| o.id).unwrap();
+        run(
+            &mut s,
+            "occurrence.move",
+            json!({"occurrence": placed, "translate": [100, 0, 0], "axis": [0, 0, 1], "angle": "90 deg", "capture": true, "move_grounded": true}),
+        );
+        run(&mut s, "component.move_features", json!({"features": ["Profile", "Turn"], "component": part}));
+        let after = bounds(&s);
+        assert!(before.iter().zip(after).all(|(a, b)| (a - b).abs() < 1e-4), "{command}: {before:?} -> {after:?}");
+    }
+}
+
 /// Moved without its body, or with the body moved from under it, a feature would break: the move
 /// is refused and nothing changes.
 #[test]

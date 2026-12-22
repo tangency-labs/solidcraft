@@ -550,6 +550,71 @@ pub(crate) fn remap_link(source: &mut solidcraft_sketch::LinkSource, ids: &BTree
     }
 }
 
+/// Whether a paste that moves its copies takes a plane along: one given by its place (an origin
+/// plane too, which a moved paste makes explicit), or found on features `ids` and `bodies` that go
+/// along. A plane on what the paste leaves behind, or on the origin's own axes and planes, stays.
+fn plane_goes_along(plane: &PlaneRef, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) -> bool {
+    // The first check bounds the nesting for the second.
+    check_plane_copied(plane, ids, bodies, 0).is_ok() && !plane_stays(plane)
+}
+
+fn plane_stays(plane: &PlaneRef) -> bool {
+    match plane {
+        PlaneRef::Datum { .. } => true,
+        PlaneRef::Offset { base, .. } | PlaneRef::Flipped { base, .. } => plane_stays(base),
+        PlaneRef::ThroughPoint { base, point } => plane_stays(base) || geo_stays(point),
+        PlaneRef::AtAngle { base, line, pivot, .. } => plane_stays(base) || [line, pivot].into_iter().flatten().any(|g| geo_stays(g)),
+        other => other.clone().refs_mut().into_iter().any(|g| geo_stays(g)),
+    }
+}
+
+fn geo_stays(g: &crate::construct::GeoRef) -> bool {
+    use crate::construct::GeoRef;
+    match g {
+        GeoRef::Origin | GeoRef::World { .. } | GeoRef::Datum { .. } => true,
+        // An origin plane a construction is made from is not made explicit.
+        GeoRef::Plane { plane } => matches!(plane, PlaneRef::Origin { .. }) || plane_stays(plane),
+        GeoRef::Snap { of, .. } => geo_stays(of),
+        _ => false,
+    }
+}
+
+impl crate::AxisRef {
+    /// Point the sketch whose line this is, or the construction axis kept as model geometry, at
+    /// its copy. (An axis kept as a construction feature is one of the feature's references.)
+    pub(crate) fn remap_owner(&mut self, ids: &BTreeMap<u64, u64>) {
+        let owner = match self {
+            Self::SketchLine { sketch: Some(sketch), .. } => sketch,
+            Self::Model { geo: crate::construct::GeoRef::Axis { feature } } => &mut feature.0,
+            _ => return,
+        };
+        if let Some(new) = ids.get(owner) {
+            *owner = *new;
+        }
+    }
+
+    /// A fixed X, Y or Z axis carried by `moved` and then seen from the frame `into` leads to: the
+    /// line it lands on, or itself when it is only slid along. Every other axis is left as it is:
+    /// it is found again on what it lies on, or moves with the feature's geometry
+    /// ([`FeatureKind::transform_geometry`]).
+    fn carry_fixed(&mut self, moved: &crate::Mat, into: &crate::Mat) {
+        let Self::World { axis } = self else { return };
+        let at = crate::apply_point(moved, cad_values::Vec3::ZERO);
+        let (dir, beside) = match axis.to_ascii_uppercase().as_str() {
+            "X" => (cad_values::Vec3::X, [at.y, at.z]),
+            "Y" => (cad_values::Vec3::Y, [at.x, at.z]),
+            "Z" => (cad_values::Vec3::Z, [at.x, at.y]),
+            _ => return,
+        };
+        let turned = crate::apply_vector(moved, dir);
+        let off = [turned.x - dir.x, turned.y - dir.y, turned.z - dir.z];
+        if beside.iter().chain(&off).all(|v| v.abs() < 1e-12) {
+            return;
+        }
+        *self = Self::Line { origin: crate::point_expr(crate::apply_point(into, at)), dir: crate::Dir(crate::apply_vector(into, turned)) };
+    }
+}
+
 impl crate::Feature {
     /// Clone identities through typed reference fields. Sketch-local entity IDs stay local.
     pub fn remap_clone(
@@ -907,6 +972,28 @@ impl crate::Feature {
 }
 
 impl crate::FeatureKind {
+    /// Whether a paste that moves its copies takes this feature along, `ids` and `bodies` being the
+    /// features and bodies that go along: a sketch or construction plane goes with its plane, any
+    /// other feature with the features it is built from.
+    pub fn goes_along(&self, ids: &BTreeMap<u64, u64>, bodies: &BTreeMap<String, String>) -> bool {
+        match self {
+            Self::Sketch { plane, .. } | Self::ConstructionPlane { plane } => plane_goes_along(plane, ids, bodies),
+            _ => self.referenced_features().iter().all(|id| ids.contains_key(id)),
+        }
+    }
+
+    /// Carry the fixed X, Y or Z axis a revolve or coil turns about, when the feature is moved. The
+    /// axis has no geometry of its own for [`Self::transform_geometry`] to move. A revolve's is its
+    /// component's, carried by `m` as its geometry is; a coil's is the design's, carried by `world`
+    /// and then seen from the coil's component (`into`).
+    pub fn carry_fixed_axis(&mut self, m: &crate::Mat, world: &crate::Mat, into: &crate::Mat) {
+        match self {
+            Self::Revolve { axis, .. } | Self::SurfaceRevolve { axis, .. } => axis.carry_fixed(m, &crate::IDENTITY),
+            Self::Coil { axis_ref: Some(axis), .. } => axis.carry_fixed(world, into),
+            _ => {}
+        }
+    }
+
     /// Rename the parameters its expressions name (`parameters`, old to new, all at once): its
     /// inputs, placements, a sketch's texts and equations, and a Capture Position's joint values.
     pub fn clone_expressions(&mut self, parameters: &BTreeMap<String, String>) {
@@ -1117,6 +1204,7 @@ mod clone_tests {
             json!({"type": "construction_axis", "def": {"type": "two_points", "a": {"type": "construct_point", "feature": 5}, "b": {"type": "point", "p": [1, 2, 3]}}}),
             json!({"type": "construction_point", "def": {"type": "edge_and_plane", "edge": {"type": "axis", "feature": 5}, "plane": origin}}),
             json!({"type": "construction_plane", "plane": {"type": "perpendicular", "plane": origin, "line": {"type": "axis", "feature": 5}}}),
+            json!({"type": "revolve", "sketch": 7, "profiles": {"type": "all"}, "axis": {"type": "model", "geo": {"type": "axis", "feature": 5}}, "angle": "360 deg"}),
         ] {
             let mut value = kind;
             value["id"] = json!(1);
