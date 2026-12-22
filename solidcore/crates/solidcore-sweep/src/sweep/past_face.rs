@@ -350,10 +350,12 @@ fn join_over_source_start(
         // a joined curve is looked at again: its other end may run on into one more
         match joined {
             Some((j, one)) => {
-                all.remove(j);
                 if let Some(c) = all.get_mut(i) {
                     *c = one;
                 }
+                // `j` is past `i`, so `i` still names the joined curve
+                let mut at = 0..all.len();
+                all.retain(|_| at.next() != Some(j));
             }
             None => i += 1,
         }
