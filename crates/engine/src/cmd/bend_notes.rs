@@ -91,7 +91,7 @@ fn add(s: &mut Session, p: &Value) -> Result<Value> {
 
 fn angles(s: &mut Session, p: &Value) -> Result<Value> {
     const CMD: &str = "sheet.bend_notes.angles";
-    let params: BendNoteAnglesParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, e.to_string()))?;
+    let params: BendNoteAnglesParams = serde_json::from_value(p.clone()).map_err(|e| bad(CMD, format!("`display` {e}")))?;
     // Asking for what it already is changes nothing (no undo step), and no body is built again.
     if let Some(display) = params.display.map(|d| d.0).filter(|d| *d != s.doc.bend_note_angles) {
         s.doc_mut().bend_note_angles = display;

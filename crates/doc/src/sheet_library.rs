@@ -377,7 +377,9 @@ fn read_json(text: &str) -> Result<ReadPack, PackError> {
         let mut fields = Vec::new();
         for (key, value) in row {
             if !known_field(key) {
-                skipped.add(key);
+                if !bend_angles(key, value.as_str().unwrap_or_default()) {
+                    skipped.add(key);
+                }
                 continue;
             }
             let text = match value {
@@ -445,6 +447,12 @@ impl Skipped {
     }
 }
 
+/// Whether a row's field says only that bend notes read bend angles, which a design has already.
+/// Every pack written up to 0.69 says how its rules' notes read theirs, now the design's setting.
+fn bend_angles(key: &str, value: &str) -> bool {
+    key.eq_ignore_ascii_case("angle_display") && matches!(value.trim(), "" | "bend")
+}
+
 /// A row's values (`fields`: name and text) as a rule, checked as a design checks a rule.
 fn pack_rule(row: usize, fields: &[(&str, String)], skipped: &mut Skipped) -> Result<PackRule, PackError> {
     let get = |key: &str| fields.iter().find(|(k, _)| k.eq_ignore_ascii_case(key)).map(|(_, v)| v.trim()).filter(|v| !v.is_empty());
@@ -459,10 +467,7 @@ fn pack_rule(row: usize, fields: &[(&str, String)], skipped: &mut Skipped) -> Re
         return Err(fail("the name must be at most 128 characters on one line".into()));
     }
     for (key, value) in fields {
-        // Every pack written up to 0.69 says how the rule's bend notes read their angles, now the
-        // design's setting. `bend` says nothing a design doesn't have already.
-        let bend_angles = key.eq_ignore_ascii_case("angle_display") && matches!(value.trim(), "" | "bend");
-        if !known_field(key) && !bend_angles {
+        if !known_field(key) && !bend_angles(key, value) {
             skipped.add(key);
         }
     }

@@ -4722,7 +4722,7 @@ fn the_designs_bend_notes_read_bend_or_included_angles() {
     // Saved with the design, and in its script.
     let mut reopened = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
     assert_eq!(bend_notes(&mut reopened), ["B1 UP 122%%d R1"]);
-    let script = run(&mut s, "timeline.export_script", json!({}))["commands"].as_array().cloned().unwrap_or_default();
+    let script = run(&mut s, "timeline.export_script", json!({}))["script"]["commands"].as_array().cloned().unwrap_or_default();
     assert!(script.contains(&json!({"command": "sheet.bend_notes.angles", "params": {"display": "included"}})), "{script:?}");
     run(&mut s, "edit.undo", json!({}));
     run(&mut s, "edit.undo", json!({}));
