@@ -3557,7 +3557,7 @@ fn blend_impl_tried(
         {
             // one size for all, or one an edge (checked: the refusal is not of the arguments)
             let each: Vec<f64> = (0..edges.len())
-                .filter_map(|i| sizes.get(i).or(sizes.first()).copied())
+                .filter_map(|i| sizes.get(i).or_else(|| sizes.first()).copied())
                 .collect();
             cut_where_refused(
                 body,
