@@ -128,10 +128,11 @@ pub fn repair_mesh(
 /// it with room to spare: "fewer than", not "or fewer", #36110 review); under that
 /// size, more work than the repair allows in one of the stages that share its work limit
 /// (splitting edges where corners meet them part way, pairing the triangles of edges that more
-/// than two share, filling holes, turning each closed shell by the shells it lies inside), or,
+/// than two share, filling holes, turning each closed shell by the shells it lies inside), more
+/// points than a facet's index can number (`u32::MAX`, the points the repair adds included), or,
 /// at any size, memory it could not reserve (each failed reservation also ends in `Limit`). The
 /// repair does not say which stopped it, so under that size the words name the work's four
-/// stages and the memory. The repair's own words say none of this.
+/// stages, the point limit and the memory. The repair's own words say none of this.
 fn limit_refusal(triangles: usize) -> String {
     if triangles > repair::MOST_TRIANGLES {
         format!(
@@ -140,7 +141,8 @@ fn limit_refusal(triangles: usize) -> String {
         )
     } else {
         format!(
-            "the mesh, of {triangles} triangles, needs more repair work than the repair's limit allows, or more memory than the repair could get: the work is to split edges where corners meet them part way, to sort out edges that more than two triangles share, to fill holes, or to turn each closed shell by the shells it lies inside; fix those in the program that made the mesh, or free some memory, before converting again"
+            "the mesh, of {triangles} triangles, needs more repair work than the repair's limit allows, more points than the repair can number ({}), or more memory than the repair could get: the work is to split edges where corners meet them part way, to sort out edges that more than two triangles share, to fill holes, or to turn each closed shell by the shells it lies inside; fix those in the program that made the mesh, or free some memory, before converting again",
+            u32::MAX
         )
     }
 }
@@ -366,6 +368,7 @@ mod tests {
         for words in [
             "100000 triangles",
             "needs more repair work than the repair's limit allows",
+            "more points than the repair can number (4294967295)",
             "to sort out edges that more than two triangles share",
             "to turn each closed shell by the shells it lies inside",
             "or more memory than the repair could get",

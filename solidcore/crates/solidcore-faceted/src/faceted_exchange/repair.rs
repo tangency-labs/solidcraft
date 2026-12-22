@@ -97,8 +97,8 @@ pub enum RepairError {
     Invalid,
     /// More triangles than [`MOST_TRIANGLES`]; more work than the repair's work limit in the
     /// stages that share it (splitting edges at corners, pairing the facets of crowded edges,
-    /// filling holes); more points than a facet's index holds; or memory a buffer could not
-    /// reserve.
+    /// filling holes, turning closed shells by the shells they lie inside); more points than a
+    /// facet's index holds; or memory a buffer could not reserve.
     #[error("the mesh is too large to repair")]
     Limit,
     /// The caller cancelled the repair.
