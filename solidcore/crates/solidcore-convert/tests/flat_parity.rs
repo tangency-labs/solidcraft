@@ -28,7 +28,9 @@ use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use solidcore::kernel::{Kernel, KernelOptions, UpstreamFixes};
-use solidcore_convert::brep::{to_kernel, to_kernel_body, to_record, Unsupported};
+use solidcore_convert::brep::{
+    to_kernel, to_kernel_body, to_kernel_unchecked, to_record, Unsupported,
+};
 use solidcore_record::brep::Brep as Record;
 
 fn corpus() -> PathBuf {
@@ -188,7 +190,16 @@ fn kind(face: &Value) -> String {
     face["surface"]["kind"].as_str().unwrap_or("?").to_owned()
 }
 
-fn one(name: &str, record: &Record, trusted: bool, fixes: UpstreamFixes, t: &mut Tally) {
+/// `unchecked`: the record faces (sorted indices) a kernel case built with "Certify geometry"
+/// off, read as SolidCraft reads them ([`to_kernel_unchecked`]), as the kernel case runner does.
+fn one(
+    name: &str,
+    record: &Record,
+    trusted: bool,
+    unchecked: &[usize],
+    fixes: UpstreamFixes,
+    t: &mut Tally,
+) {
     t.bodies += 1;
     // a sheet face used on its reverse side: the kernel uses each face of a sheet forward and
     // turns that face's surface over instead (#13640), so the record comes back with the face
@@ -209,7 +220,12 @@ fn one(name: &str, record: &Record, trusted: bool, fixes: UpstreamFixes, t: &mut
     });
     let mut k = Kernel::new(&KernelOptions::default());
     k.fixes = fixes;
-    let built = match to_kernel(&mut k, record, trusted) {
+    let read = if unchecked.is_empty() {
+        to_kernel(&mut k, record, trusted)
+    } else {
+        to_kernel_unchecked(&mut k, record, trusted, unchecked)
+    };
+    let built = match read {
         Ok((b, _)) => Ok(b),
         Err(Unsupported::NotYet(w)) if w.contains("healer") => {
             to_kernel_body(&mut k, record, trusted)
@@ -532,10 +548,19 @@ fn parity(stride: usize) {
         let short = f.strip_prefix(corpus()).unwrap_or(&f).display().to_string();
         for (id, how) in bodies {
             let record: Record = serde_json::from_value(records[&id].clone()).unwrap();
+            let unchecked: Vec<usize> = how["unchecked"]
+                .as_array()
+                .map(|a| {
+                    a.iter()
+                        .map(|i| usize::try_from(i.as_u64().unwrap()).unwrap())
+                        .collect()
+                })
+                .unwrap_or_default();
             one(
                 &format!("{short}:{id}"),
                 &record,
                 how["trusted"].as_bool().unwrap_or(true),
+                &unchecked,
                 fixes,
                 &mut t,
             );

@@ -45,7 +45,7 @@ Each case runs as the rig runs it, with the kernel's operations traced at the bo
 | `calls` | The operations in execution order: `op`, `inputs` (bodies `b<n>`), `params`, and `outputs` or `error`. Keep discarded tool construction and handled attempts too, even when their outputs do not reach the final bodies. |
 | `refused_as` | Optional string on a call with `error`: a part of the error's text the replay must give. Without it any error matches the traced refusal; with it a different failure (a blend that fails inside instead of being refused) does not. This holds for a handled refusal (`continued`) too: a different error fails the case before replay goes on to the later calls. |
 | `continued` | Optional boolean on a call with `error`. `true` means the application handled this refusal: replay must observe a refusal, continue to any later calls, and grade the final result. A handled refusal can be the last call when the application keeps an earlier body. Omitted or `false` keeps the terminal-refusal behavior. A marker after a terminal refusal is invalid. |
-| `bodies` | The operand bodies given as records: `trusted` and `keeping_splines` say how SolidCraft read each record into the kernel. |
+| `bodies` | The operand bodies given as records: `trusted` and `keeping_splines` say how SolidCraft read each record into the kernel. Optional `unchecked`, the sorted record face indices of blend faces built with "Certify geometry" off: the runner reads that body with `Body::from_record_unchecked`, as SolidCraft does, so those faces are taken with their stated bounds. |
 | `params` | The operation's arguments as SolidCraft passed them. A pick by points is `{kind, points, tolerance, picked}`: each point's pick is `{index, at}`, the entity's index in the body's list of its kind and where it is (an edge's ends, a vertex's point), or `{miss}`. |
 | `result` | The bodies the case ends with: `made` by an operation, or an `operand` carried through unchanged. |
 | `outcome` | `ran`, and for a stopped run the engine's error and the failing operation's `kernel_error`; `raw_counts`, the records' own face, edge and vertex counts. |
@@ -77,8 +77,10 @@ with its independent expected volume.
 For a hand-written case whose expected result is relative to an unchanged operand, `expected`
 may name that body with `volume_increase_over` and give `volume_increase_upper_mm3`. The runner
 measures the unchanged body and requires the result volume to be strictly greater and no more
-than that upper bound above it. Derive the bound independently from the operation's geometry;
-the measured operand is only the baseline, not an expected output value.
+than that upper bound above it. It may also give `volume_increase_lower_mm3` (finite, not negative,
+at most the upper bound): the increase must then be at least that. Derive the bounds independently
+from the operation's geometry; the measured operand is only the baseline, not an expected output
+value.
 
 ### Seam expectations
 

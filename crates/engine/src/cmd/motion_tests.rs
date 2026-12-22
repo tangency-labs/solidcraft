@@ -6658,6 +6658,38 @@ fn a_cable_body_needs_a_diameter_and_reports_a_cable_too_short_to_reach() {
     assert_eq!(stopped["samples"], checked["samples"], "{stopped}");
 }
 
+/// A pair left out by the cable body's own name: where the lid closes past the cable's reach the
+/// body is not built, so that sample has no such pair to leave out. The check still answers, and
+/// reports those samples unbuilt as it does without the exclusion (#32653).
+#[test]
+fn an_excluded_cable_body_is_still_reported_where_it_fails_to_build() {
+    let mut s = lid();
+    let made = run(&mut s, "route.create", json!({"name": "Bare", "anchors": lid_cable(false)}));
+    // Long enough at 120°, where the ties are closest, and too short with the lid shut.
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 120}));
+    run(&mut s, "route.edit", json!({"route": made["route"], "od": 3, "lengths": [45]}));
+    run(&mut s, "route.body", json!({"route": made["route"], "body_name": "Cable"}));
+    run(&mut s, "motion.study", json!({"name": "Close", "steps": 4, "keys": [{"joint": "Hinge", "points": [[0, 120], [4, 0]]}]}));
+    let plain = run(&mut s, "motion.interference", json!({"study": "Close"}));
+    assert!(plain["unbuilt"][0]["reason"].as_str().is_some_and(|r| r.contains("too short")), "{plain}");
+    // The study starts with the cable built and ends with it not built.
+    assert!(s.model.state().body("Cable").is_some());
+    let excluded = run(&mut s, "motion.interference", json!({"study": "Close", "exclude_pairs": [["Cable", "Lid"]]}));
+    assert_eq!(excluded["unbuilt"], plain["unbuilt"], "{excluded}");
+    assert_eq!(excluded["samples"], plain["samples"], "{excluded}");
+    assert_eq!(excluded["clear"], json!(false), "{excluded}");
+    // Started from a pose where the cable is not built, the name is still the design's.
+    run(&mut s, "joint.drive", json!({"joint": "Hinge", "value": 0}));
+    assert!(s.model.state().body("Cable").is_none());
+    let shut = run(&mut s, "motion.interference", json!({"study": "Close", "exclude_pairs": [["Cable", "Lid"]]}));
+    assert_eq!(shut["unbuilt"], plain["unbuilt"], "{shut}");
+    // A name of nothing in the design is refused as before, and so is one body named twice.
+    for (pair, why) in [(json!(["Nothing", "Lid"]), "names neither an occurrence nor a body"), (json!(["Cable", "Cable"]), "two different bodies")] {
+        let e = s.execute("motion.interference", &json!({"study": "Close", "exclude_pairs": [pair]})).unwrap_err().to_string();
+        assert!(e.contains(why), "{e}");
+    }
+}
+
 #[test]
 fn a_cable_body_without_lengths_rounds_its_corners_and_refuses_a_sharp_one() {
     let mut s = lid();

@@ -696,6 +696,18 @@ pub(crate) fn note() -> Note {
     NOTED.try_with(Cell::get).ok().flatten()
 }
 
+/// The failure code this thread holds for [`take_failure_code`], kept: an attempt that may
+/// fail on calls of its own takes it before, and puts it back with [`code_back`] where it gives
+/// up, so the code stays the failure the caller is answered with.
+pub(crate) fn code_now() -> Option<FailureCode> {
+    CODE.with(Cell::get)
+}
+
+/// Puts back a code taken with [`code_now`], forgetting any set since.
+pub(crate) fn code_back(c: Option<FailureCode>) {
+    CODE.with(|cell| cell.set(c));
+}
+
 /// Puts back a note taken with [`note`], forgetting what was noted since.
 pub(crate) fn note_back(n: Note) {
     let _ = NOTED.try_with(|c| c.set(n));

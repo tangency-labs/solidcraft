@@ -130,9 +130,8 @@ pub struct Material {
     pub turn: Option<[[f32; 3]; 2]>,
     /// The face is a sphere about `turn`'s point: its grooves are rings of latitude about the axis.
     pub sphere: bool,
-    /// A texture that follows a long face: its pattern in numbers (`strip_look` in
-    /// `viewport.wgsl`), drawn where the triangles carry their places on the face
-    /// ([`strip_value`]). It takes the rows of a PBR finish, so an entry has one or the other.
+    /// A texture that follows a long face: its pattern in numbers. The view does not draw it yet, so
+    /// the face is plain.
     pub strip: Option<[f32; 12]>,
 }
 
@@ -140,8 +139,8 @@ pub struct Material {
 const STRIP_STEPS: f32 = 64.0;
 
 /// A corner's place on a long face as the word its vertex carries ([`TRI_VALUE_AT`]): `along` it
-/// in millimetres (21 bits, to 32 m) and `across` it, -1 to 1 (11 bits). `viewport.wgsl` reads it
-/// back (`strip_at`) where the corner's palette entry has a [`Material::strip`].
+/// in millimetres (21 bits, to 32 m) and `across` it, -1 to 1 (11 bits). A shader reads it
+/// back where the corner's palette entry has a [`Material::strip`]; it does not yet.
 pub fn strip_value([along, across]: [f32; 2]) -> u32 {
     let s = (along * STRIP_STEPS).round().clamp(0.0, 2_097_151.0) as u32;
     // at most 2046, so the word is never all ones ([`NO_VALUE`])
@@ -170,12 +169,9 @@ impl Material {
     }
 
     /// Its texels in the material texture: base and flag, the optical parameters, then the turn
-    /// axis's point (w 1 when there is one) and direction. With a strip's pattern: flag -1, then
-    /// the pattern's twelve numbers.
+    /// axis's point (w 1 when there is one) and direction. A strip's pattern is not drawn: its face
+    /// is plain.
     fn texels(&self) -> [[f32; 4]; MATERIAL_TEXEL_ROWS as usize] {
-        if let Some([a, b, c, d, e, f, g, h, i, j, k, l]) = self.strip {
-            return [[0.0, 0.0, 0.0, -1.0], [a, b, c, d], [e, f, g, h], [i, j, k, l]];
-        }
         let [at, along] = self.turn.unwrap_or_default();
         [
             [self.base[0], self.base[1], self.base[2], if self.pbr { 1.0 } else { 0.0 }],
@@ -1373,9 +1369,10 @@ impl BlockBuilder {
         self.triangle_words(p, n, values.map(f32::to_bits), c, class);
     }
 
-    /// [`BlockBuilder::triangle`] with its corners' places on a long face ([`strip_value`]).
-    pub fn triangle_strip(&mut self, p: [[f32; 3]; 3], n: [[f32; 3]; 3], places: [u32; 3], c: PaletteIndex, class: TriClass) {
-        self.triangle_words(p, n, places, c, class);
+    /// [`BlockBuilder::triangle`] of a long face. Its corners' places ([`strip_value`]) are not
+    /// drawn, so they are left out: the shader would read them as values.
+    pub fn triangle_strip(&mut self, p: [[f32; 3]; 3], n: [[f32; 3]; 3], _places: [u32; 3], c: PaletteIndex, class: TriClass) {
+        self.triangle_words(p, n, [NO_VALUE; 3], c, class);
     }
 
     fn triangle_words(&mut self, p: [[f32; 3]; 3], n: [[f32; 3]; 3], values: [u32; 3], c: PaletteIndex, class: TriClass) {
@@ -1486,9 +1483,10 @@ impl GpuScene {
     pub fn tri_value(&mut self, p: [f32; 3], n: [f32; 3], c: PaletteIndex, value: f32) {
         push_tri(&mut self.tris, p, n, c, value.to_bits());
     }
-    /// [`GpuScene::tri`] with its place on a long face ([`strip_value`]).
-    pub fn tri_strip(&mut self, p: [f32; 3], n: [f32; 3], c: PaletteIndex, place: u32) {
-        push_tri(&mut self.tris, p, n, c, place);
+    /// [`GpuScene::tri`] on a long face: its place ([`strip_value`]) is left out, as in
+    /// [`BlockBuilder::triangle_strip`].
+    pub fn tri_strip(&mut self, p: [f32; 3], n: [f32; 3], c: PaletteIndex, _place: u32) {
+        push_tri(&mut self.tris, p, n, c, NO_VALUE);
     }
     /// [`GpuScene::open_tri`] with a value.
     pub fn open_tri_value(&mut self, p: [f32; 3], n: [f32; 3], c: PaletteIndex, value: f32) {
@@ -4354,11 +4352,10 @@ impl Renderer {
                     },
                     count: None,
                 },
-                // The palette's PBR materials (read with `textureLoad`, never filtered); a strip's
-                // pattern is read per fragment.
+                // The palette's PBR materials (read with `textureLoad`, never filtered).
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
-                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX,
                     ty: wgpu::BindingType::Texture {
                         sample_type: wgpu::TextureSampleType::Float { filterable: false },
                         view_dimension: wgpu::TextureViewDimension::D2,
@@ -9042,54 +9039,47 @@ mod glass_tests {
         }
     }
 
-    /// W73: a face with a strip's pattern draws it: darker on a ripple's stop line, in its bands'
-    /// colour with bands; a triangle without places is drawn plain. Skipped without a GPU.
+    /// A face with a strip's pattern is drawn plain, with its places or without: they must not reach
+    /// the shader, which would paint them as values. Skipped without a GPU.
     #[test]
-    fn a_strip_s_pattern_is_drawn_where_the_triangles_carry_their_places() {
-        let scene = |strip: Option<[f32; 12]>, places: bool| {
-            let p = [[-20.0, -20.0, 0.0], [20.0, -20.0, 0.0], [0.0, 20.0, 0.0]];
+    fn a_strip_s_face_is_drawn_plain() {
+        let ripple = [1.0, 20.0, 0.0, 0.0, 0.0, 3.0, 1.0, 0.0, 0.0, 0.0, 0.35, 10.0];
+        let p = [[-20.0, -20.0, 0.0], [20.0, -20.0, 0.0], [0.0, 20.0, 0.0]];
+        let places = [78.4, 118.4, 98.4].map(|s| strip_value([s, 0.0]));
+        let built = |strip: Option<[f32; 12]>| {
             let mut b = BlockBuilder::default();
-            if places {
-                // the middle of the picture at 98.4 mm, 0.92 of the way through a 20 mm ripple
-                let at = [78.4, 118.4, 98.4].map(|s| strip_value([s, 0.0]));
-                b.triangle_strip(p, [[0.0, 0.0, 1.0]; 3], at, PaletteIndex(0), TriClass::Opaque);
+            if strip.is_some() {
+                b.triangle_strip(p, [[0.0, 0.0, 1.0]; 3], places, PaletteIndex(0), TriClass::Opaque);
             } else {
                 b.triangle(p, [[0.0, 0.0, 1.0]; 3], PaletteIndex(0), TriClass::Opaque);
             }
-            let material = Material { strip, ..Default::default() };
             GpuScene {
-                palette: Arc::new(Palette::with_stable(vec![[47, 111, 191, 255]]).with_materials(vec![material])),
+                palette: Arc::new(Palette::with_stable(vec![[47, 111, 191, 255]]).with_materials(vec![Material { strip, ..Default::default() }])),
                 blocks: vec![SceneBlock { key: 3, bytes: b.freeze() }],
                 ..GpuScene::default()
             }
         };
-        let Some(plain) = middle_pixel(scene(None, false), false) else {
+        let Some(plain) = middle_pixel(built(None), false) else {
             eprintln!("skipping: no GPU adapter");
             return;
         };
-        let pixel = |strip: [f32; 12], places: bool| middle_pixel(scene(Some(strip), places), false).unwrap_or_default();
-        let ripple = [1.0, 20.0, 0.0, 0.0, 0.0, 3.0, 1.0, 0.0, 0.0, 0.0, 0.35, 10.0];
-        let line = pixel(ripple, true);
-        assert!(line[2] + 20 < plain[2], "the stop line is darker: {line:?}, plain {plain:?}");
-        let red = 0xE0_20_20 as f32;
-        let bands = [7.0, red, red, red, red, red, red, red, 0.0, 0.0, 0.35, 10.0];
-        let banded = pixel(bands, true);
-        assert!(banded[0] > banded[2], "the middle takes the bands' colour: {banded:?}");
-        assert_eq!(pixel(bands, false), plain, "no places, no pattern");
-        // see-through and highlighted faces (a ghost preview, a lit bead) show it too
-        let lit = |places: bool| {
+        assert_eq!(middle_pixel(built(Some(ripple)), false), Some(plain));
+        // see-through and highlighted faces (a ghost preview, a lit bead) too
+        let lit = |strip: Option<[f32; 12]>| {
             let mut sc = GpuScene::default();
             let palette = Arc::make_mut(&mut sc.palette);
             let slot = palette.own_entry([255, 214, 10, 150]).unwrap();
-            palette.set_material(slot, Material { strip: Some(ripple), ..Default::default() });
-            for (p, s) in [([-20.0, -20.0, 0.0], 78.4), ([20.0, -20.0, 0.0], 118.4), ([0.0, 20.0, 0.0], 98.4)] {
-                let place = if places { strip_value([s, 0.0]) } else { NO_VALUE };
-                sc.tri_strip(p, [0.0, 0.0, 1.0], slot, place);
+            palette.set_material(slot, Material { strip, ..Default::default() });
+            for (p, place) in p.into_iter().zip(places) {
+                if strip.is_some() {
+                    sc.tri_strip(p, [0.0, 0.0, 1.0], slot, place);
+                } else {
+                    sc.tri(p, [0.0, 0.0, 1.0], slot);
+                }
             }
-            middle_pixel(sc, false).unwrap_or_default()
+            middle_pixel(sc, false)
         };
-        let (with, without) = (lit(true), lit(false));
-        assert!(with[0] + 20 < without[0], "the stop line shows through: {with:?}, without {without:?}");
+        assert_eq!(lit(Some(ripple)), lit(None));
     }
 
     /// A product scene whose PBR material changes (the same blocks, another material table)

@@ -470,6 +470,19 @@ answering `step_mode: true` in its `mcp.options` reply. Off by default.
 solidcraft-cli mcp --step-mode
 ```
 
+### Conjure mode
+
+Call `conjure_mode {}` from any standard MCP session (or start with `--conjure`) to switch the session in memory into a closed visual + numeric agent loop built on SolidCraft's exact B-rep kernel, headless renderer, checkpoints, and step deltas. Calling `conjure_mode {}` replaces the active MCP toolset in memory and emits `notifications/tools/list_changed` and `notifications/prompts/list_changed` so the client drops the previous MCP tool list and loads Conjure mode:
+
+- **Automatic delta + screenshot on every mutation:** `call_command`, `execute`, `batch`, `set_parameter`, `undo`, `redo`, `open`, and `restore_checkpoint` automatically return kernel measurements (`delta` or `measurements`) and an isometric model render PNG (`source: "model"`, `grid: false`, `axes: true`). Pass `screenshot: false` on a call, call `conjure_mode {"text_only": true}`, or start with `--conjure --conjure-text-only`, to skip automatic images while keeping deltas, rollback, and Conjure tools.
+- **Automatic rollback + corrective hints:** if a mutating call or batch leaves a solid open/unmeasurable or introduces a newly failing feature, Conjure mode restores the pre-call checkpoint automatically and returns `rolled_back: true`, `failure_type`, `suggestion`, `current_measurements`, and a screenshot of the unchanged model. Silent no-op cuts/modifications that change zero bodies emit a `conjure_warning`.
+- **Focused Conjure toolset (`tools/list`):** exposes `find_commands`, `call_command`, `batch`, `inspect_design`, `measure`, `body_topology`, `screenshot`, `capture_views`, `cross_section`, `compare_picture`, `finalize_part`, `conjure_mode`, `pending`, `undo`, `redo`, `checkpoint`, `restore_checkpoint`, `open`, and `skill_reference` (plus `solidcraft-conjure` in `skill_reference`, and `conjure-part` / `conjure-edit` in `prompts/list`).
+
+```sh
+solidcraft-cli mcp --headless --conjure
+solidcraft-cli mcp --headless --conjure --conjure-text-only
+```
+
 `--step-log FILE` (or `SOLIDCRAFT_MCP_STEP_LOG=FILE`) appends one JSON line to `FILE` for every
 step that gets a `delta`, and for a step refused while a delta was asked for: what the step was
 and what it did, ready to train or evaluate a model on. Nothing leaves the machine.
@@ -1459,3 +1472,14 @@ contours. Omitting it or setting it to false preserves existing filtering.
 The interactive Trace Region card keeps its shared slider: edits apply to all
 selected regions, and additional picks inherit the current tolerance. Independent
 tolerances in this version are supplied programmatically through `regions`.
+
+Command catalogue entries (`engine.commands`, `solidcraft-cli commands`, and MCP
+`list_commands` with `compact: false`) include `ribbon`, a list of default built-in
+placements `{tab, group, label, in_menu}`. Names are English captions; `in_menu`
+marks a group menu entry rather than a promoted button. For example, `sketch.create`
+includes Model › Sketch › New Sketch, and `parameters.change` includes Configure.
+An empty list means the command has no ribbon placement. These defaults precede
+user customisation and responsive overflow. The existing `label`, `tab`, and
+`panel` fields retain the command's own label and legacy categories; they do not
+describe ribbon placement. MCP field projections can select `ribbon`, for example
+with `fields: ["id", "ribbon"]`.

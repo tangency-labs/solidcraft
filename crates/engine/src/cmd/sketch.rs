@@ -12,7 +12,7 @@ use solidcraft_sketch::{
 
 use super::drawing_dimension::tolerance_in;
 use super::{CommandSpec, in_sketch};
-use crate::params::{bad, bool_, direction2, direction3, expr, move2, num, req_expr, req_vec2, str_, string_list, vec2, vec3};
+use crate::params::{bad, bool_, direction2, direction3, expr, move2, num, number_problem, req_expr, req_vec2, str_, string_list, vec2, vec3};
 use crate::schema::drawing_dimension::ToleranceParam;
 use crate::schema::frame::SketchSolve;
 use crate::schema::sketch::{
@@ -2972,12 +2972,15 @@ pub(super) fn radius_arg(p: &Value, cmd: &str) -> Result<f64> {
     let r = match (num(p, "radius"), num(p, "diameter")) {
         (Some(r), _) => r,
         // `radius` wins over `diameter` whatever its form, so a bad one is not passed over.
-        (None, _) if p.get("radius").is_some_and(|v| !v.is_null()) => return Err(bad(cmd, "`radius` must be a number")),
+        (None, _) if p.get("radius").is_some_and(|v| !v.is_null()) => return Err(bad(cmd, format!("`radius` {}", number_problem(p.get("radius"))))),
         (None, Some(d)) => d / 2.0,
         // A value that is there but is no number is not a missing one.
         _ => {
             let given = ["radius", "diameter"].into_iter().find(|k| p.get(k).is_some_and(|v| !v.is_null()));
-            return Err(bad(cmd, given.map_or_else(|| "needs `radius` or `diameter`".to_string(), |k| format!("`{k}` must be a number"))));
+            return Err(bad(
+                cmd,
+                given.map_or_else(|| "needs `radius` or `diameter`".to_string(), |k| format!("`{k}` {}", number_problem(p.get(k)))),
+            ));
         }
     };
     if r > 1e-9 { Ok(r) } else { Err(bad(cmd, "radius must be positive")) }
@@ -2996,7 +2999,10 @@ fn circle_size(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Option<(String
     }
     let (v, e) = length_expr(s, p, key, cmd)?;
     let r = if key == "diameter" { v / 2.0 } else { v };
-    if !(r > 1e-9 && r < 1e8) {
+    if r >= 1e8 {
+        return Err(bad(cmd, "radius must be less than 1e8"));
+    }
+    if r.is_nan() || r <= 1e-9 {
         return Err(bad(cmd, "radius must be positive"));
     }
     Ok((r, e.map(|e| (e, key == "diameter"))))
@@ -3063,10 +3069,13 @@ pub(super) fn slot_width(s: &Session, p: &Value, cmd: &str) -> Result<(f64, Opti
             (w, driven.then_some(e))
         }
         // A value that is there but is no number is not a missing one.
-        Some(v) if !v.is_null() && num(p, "width").is_none() => return Err(bad(cmd, "`width` must be a number")),
+        Some(v) if !v.is_null() && num(p, "width").is_none() => return Err(bad(cmd, format!("`width` {}", number_problem(Some(v))))),
         _ => (num(p, "width").unwrap_or(0.0), None),
     };
-    if w > 1e-9 && w < 1e9 { Ok((w, driven)) } else { Err(bad(cmd, "`width` must be positive")) }
+    if w >= 1e9 {
+        return Err(bad(cmd, "`width` must be less than 1e9"));
+    }
+    if w > 1e-9 { Ok((w, driven)) } else { Err(bad(cmd, "`width` must be positive")) }
 }
 
 /// The diameter dimension on round end `cap` that a slot whose width was typed as `driven` (an
