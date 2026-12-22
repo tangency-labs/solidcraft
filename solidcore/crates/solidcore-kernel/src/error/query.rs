@@ -283,7 +283,8 @@ impl QueryFailure {
             | Self::SegmentOutsideTree
             | Self::SteppedOffOnFirstStep
             | Self::TangentAlongEdge
-            | Self::VertexSectorsDisagree => ErrorKind::Failed,
+            | Self::VertexSectorsDisagree
+            | Self::NoTrimmedCache => ErrorKind::Failed,
             Self::Defect { .. } => ErrorKind::StageFailed,
             Self::EdgeWithoutCurve
             | Self::EdgeuseOrientationUnset
@@ -308,7 +309,7 @@ impl QueryFailure {
             | Self::UvLineNotMade
             | Self::VertexuseWithoutVertex
             | Self::ZeroLengthVector => ErrorKind::InvalidInput,
-            Self::Missing(_) | Self::NoTrimmedCache => ErrorKind::Missing,
+            Self::Missing(_) => ErrorKind::Missing,
             Self::SurfaceWithoutNurbs | Self::UnsupportedObjectKind => ErrorKind::Unsupported,
         }
     }
@@ -425,6 +426,10 @@ pub(super) mod tests {
     /// recorded with (#21871).
     #[test]
     fn query_causes_have_their_class_whatever_their_status() {
+        crate::error::tests::assert_reviewed_class(&[(
+            QueryFailure::NoTrimmedCache,
+            ErrorKind::Failed,
+        )]);
         crate::error::tests::assert_kind_of_cause(&[
             (QueryFailure::BoundOverflows, ErrorKind::Failed),
             (QueryFailure::BoundaryNotIntersected, ErrorKind::Failed),
@@ -444,7 +449,6 @@ pub(super) mod tests {
             (QueryFailure::NoLoopClassifies, ErrorKind::Failed),
             (QueryFailure::NoLoopTouches, ErrorKind::Failed),
             (QueryFailure::NoStationDropped, ErrorKind::Failed),
-            (QueryFailure::NoTrimmedCache, ErrorKind::Missing),
             (QueryFailure::RayAlongFace, ErrorKind::Failed),
             (QueryFailure::RegionNotFound, ErrorKind::Failed),
             (QueryFailure::RegionWithoutShells, ErrorKind::Failed),
@@ -553,7 +557,7 @@ pub(super) mod tests {
             ),
             (F::BoundaryNotIntersected, SM_ERR, K::Failed),
             (F::NoLoopClassifies, SM_ERR, K::Failed),
-            (F::NoTrimmedCache, SM_ERR_NULL_POINTER, K::Missing),
+            (F::NoTrimmedCache, SM_ERR_NULL_POINTER, K::Failed),
             (F::UndefinedScale, SM_ERR_INVALID_INPUT, K::InvalidInput),
             (F::PolyEdgeNotContinuing, SM_ERR, K::InvalidInput),
             (F::PolyLoopEmpty, SM_ERR, K::InvalidInput),
