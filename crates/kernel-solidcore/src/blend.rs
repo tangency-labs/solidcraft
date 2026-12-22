@@ -205,7 +205,13 @@ pub fn fillet_smooth_distances(body: &Body, edges: &[Vec3], distances: [f64; 2],
 pub fn fillet_smooth_law(body: &Body, edges: &[Vec3], start: Vec3, spline: &crate::RadiusSpline, g: crate::Continuity) -> Result<Body> {
     body.require_brep("fillet")?;
     crate::checks::fillet_variable_chain(edges, start, spline)?;
-    let made = crate::blend_smlib::smooth_law(body, edges, start, spline, smooth_order(g)?)?;
+    // A variable surface fillet specifies the radius in a section normal
+    // to the seam. A rolling ball's contact circle tilts as its radius varies.
+    let section = match g {
+        crate::Continuity::G1 if body.is_surface() => solidcraft_smlib::LawSection::SquareToEdge,
+        _ => smooth_order(g)?.into(),
+    };
+    let made = crate::blend_smlib::smooth_law(body, edges, start, spline, section)?;
     if let Some(failure) = crate::validation::failing_check(&made)?.gate()? {
         return Err(KernelError::Failed(format!("the smooth variable fillet failed its geometry check: {failure}")));
     }

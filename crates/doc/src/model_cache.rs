@@ -1544,6 +1544,7 @@ impl SavedModel {
                 },
                 fitted: decode(field("fitted")?).map_err(invalid)?,
                 tapered: decode(field("tapered")?).map_err(invalid)?,
+                surface_fillet_positions: None,
                 // Older saved models have none. A design whose feature copies read them is not
                 // adopted without the `move_records` mark; any other reads none, and a copier
                 // added later changes its Moves' fingerprints, so they are evaluated again.

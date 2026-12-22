@@ -108,11 +108,12 @@ crate::dialog_descriptor::dialog_descriptors! {
             radius: String = "2 mm".into() => radius.to_string(),
             trim: usize = 0 => trim_index(trim),
             extend: bool = false => *extend,
-            ftype: usize = 0 => usize::from(*section==SurfaceFilletType::Chord),
+            ftype: usize = 0 => match section { SurfaceFilletType::Chord => 1, SurfaceFilletType::Variable { .. } => 2, _ => 0 },
             order: Continuity = Continuity::G1 => continuity.unwrap_or(if *section==SurfaceFilletType::Curvature {Continuity::G2} else {Continuity::G1}),
         } => {
             let mut p = json!({"radius": radius, "extend": extend});
             if *ftype==1 {p["type"]=json!("chord");}
+            if *ftype==2 {p["type"]=json!("variable");}
             if *ftype==0 && *order==Continuity::G2 {
                 p["type"]=json!("curvature");
             } else if *order!=Continuity::G1 {
@@ -695,10 +696,18 @@ pub(crate) fn rows(
             continuity_row(host, "Continuity", "match_order", order, &Construction::Match.offered());
         }
         Surf::Fillet { radius, trim, extend, ftype, order } => {
-            render(host, [Field::choice("fillet_type", "Type", ftype, &["Constant radius", "Chord length"])]);
+            render(host, [Field::choice("fillet_type", "Type", ftype, &["Constant radius", "Chord length", "Variable radius"])]);
             continuity_row(host, "Continuity", "fillet_order", order, &Construction::Fillet.offered());
-            let chord = *ftype == 1;
-            enter |= render(host, [Field::positive("radius", if chord { "Chord length" } else { "Radius" }, radius, "")]);
+            let label = match *ftype {
+                1 => "Chord length",
+                2 => "ui.surface_fillet_start_radius",
+                _ => "Radius",
+            };
+            let mut size = Field::positive("radius", label, radius, "");
+            if *ftype == 2 {
+                size = size.with_help(tr!("ui.surface_fillet_start_help"));
+            }
+            enter |= render(host, [size]);
             enter |= fillet_trim_rows(host, trim, extend);
         }
         Surf::Chamfer { distance, ctype, distance2, angle, flip, trim, extend } => {
@@ -1658,6 +1667,9 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
         Surf::Fillet { .. } | Surf::Chamfer { .. } => {
             let a = fillet_face(items(inputs, 0), "first")?;
             let b = fillet_face(items(inputs, 1), "second")?;
+            if matches!(k, Surf::Fillet { ftype: 2, .. }) && crate::dialogs::missing_fillet_point(extra) {
+                return Err(tr!(app, "ui.fillet_select_point").to_owned());
+            }
             let cmd = if matches!(k, Surf::Fillet { .. }) { "surface.fillet" } else { "surface.chamfer" };
             (cmd, json!({"a": a, "b": b}))
         }
@@ -1954,7 +1966,12 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
         // The Component name goes with New Component only (`dialogs_new_component::apply`).
         // A kept plane is sent above, and only while nothing else is picked in its place.
         let replaced = |k: &str| k == "plane" && matches!(cmd, "solid.split_face" | "surface.trim");
+        // Keep the variable draft while another sizing method is active.
+        let inactive = cmd == "surface.fillet" && !matches!(k, Surf::Fillet { ftype: 2, .. });
         for (k, v) in extra.iter().filter(|(k, _)| {
+            if inactive && matches!(k.as_str(), "radius2" | "mid" | "start" | "swap_ends") {
+                return false;
+            }
             !(cmd == "surface.ruled" && k.as_str() == "direction") && k.as_str() != crate::dialogs_new_component::NAME && !replaced(k)
         }) {
             m.entry(k.clone()).or_insert_with(|| v.clone());
@@ -2310,6 +2327,13 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             (Surf::simple_restore(kind)?, fill)
         }
         FeatureKind::SurfaceFillet { a, b, .. } | FeatureKind::SurfaceChamfer { a, b, .. } => {
+            if let FeatureKind::SurfaceFillet { section: SurfaceFilletType::Variable { radius2, start, swap_ends, mid }, .. } = kind {
+                crate::dialogs::restore_variable_radii(&mut kept, radius2, mid);
+                kept.insert("swap_ends".into(), json!(swap_ends));
+                if let Some(start) = start {
+                    kept.insert("start".into(), pt(start.0));
+                }
+            }
             // Each face comes back at its saved point, on its own body: the point is also the
             // side that is kept.
             let face = |f: &FaceAt| crate::dialogs::face_sel_on(s, Some(f.body.as_ref()), f.point.0);

@@ -31,6 +31,21 @@ impl BooleanOp {
     }
 }
 
+/// Cross-section of a variable fillet with a specified contact order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LawSection {
+    /// A tangent circular section perpendicular to the seam at each station.
+    SquareToEdge,
+    /// Sections matching the two faces through the requested order.
+    Smooth(crate::SmoothOrder),
+}
+
+impl From<crate::SmoothOrder> for LawSection {
+    fn from(order: crate::SmoothOrder) -> Self {
+        Self::Smooth(order)
+    }
+}
+
 /// What [`Brep::blend`] makes of each selected edge.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Blend {
@@ -779,12 +794,17 @@ impl Brep {
         degree: usize,
         knots: &[f64],
         radii: &[f64],
-        order: crate::SmoothOrder,
+        section: impl Into<LawSection>,
     ) -> Result<Brep> {
-        let r = core::blend::fillet_smooth_law(self.core(), indices, points, tolerance, start, degree, knots, radii, order).map(Brep::made_core);
+        let section = section.into();
+        let order = match section {
+            LawSection::SquareToEdge => 1,
+            LawSection::Smooth(g) => g as u32,
+        };
+        let r = core::blend::fillet_smooth_law(self.core(), indices, points, tolerance, start, degree, knots, radii, section).map(Brep::made_core);
         trace::made("fillet_smooth_law", &[self], &r, || {
             let edges = indices.map_or_else(|| trace::picks(self, PickKind::Edge, points, tolerance), traced_edge_indices);
-            json!({"edges": edges, "start": start, "degree": degree, "knots": knots, "radii": radii, "order": order as u32})
+            json!({"edges": edges, "start": start, "degree": degree, "knots": knots, "radii": radii, "order": order})
         });
         r
     }

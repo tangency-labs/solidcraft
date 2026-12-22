@@ -707,6 +707,19 @@ fn call_with_copy(
                         .ok_or_else(|| bad("edge"))
                 })
                 .collect::<Result<Vec<_>, _>>()?;
+            if op == "fillet_smooth_law" && p["order"].as_u64() == Some(1) {
+                let (start, degree, knots, radii) = law()?;
+                let r = solidcore_ops::fillet_variable_chain_from_section(
+                    &s.body,
+                    &edges,
+                    start,
+                    degree,
+                    &knots,
+                    &radii,
+                    solidcore_ops::RoundSection::SquareToEdge,
+                );
+                return Ok(in_place(Slot { order: None, ..s }, r));
+            }
             let g = match p["order"].as_u64() {
                 Some(2) => SmoothOrder::G2,
                 Some(3) => SmoothOrder::G3,

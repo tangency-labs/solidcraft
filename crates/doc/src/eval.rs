@@ -1627,7 +1627,12 @@ fn fillet_ends(body: &Body, edge: usize, pick: Vec3, chain: bool) -> Option<[Vec
     if edges.len() < 2 || kernel::tangent_chain_closes(body, pick).ok()? {
         return Some(ends);
     }
-    let path = kernel::fillet_chain_spans(body, &edges, ends[0]).ok()?;
+    chain_ends(body, &edges, ends[0])
+}
+
+/// The ends of exactly these members, in radius-law order.
+fn chain_ends(body: &Body, edges: &[usize], start: Vec3) -> Option<[Vec3; 2]> {
+    let path = kernel::fillet_chain_spans(body, edges, start).ok()?;
     let (first, last) = (path.first()?, path.last()?);
     let [a, b] = blend_ends(&body.edge_exact(first.edge)?)?;
     let [c, d] = blend_ends(&body.edge_exact(last.edge)?)?;
@@ -1647,7 +1652,9 @@ impl<'a> BlendInputs<'a> {
         use crate::construct::{GeoRef, ObjectAt, object_at_in};
         use crate::{FilletMid, FilletPosition};
         let mut inputs = Self { vals, mid: Vec::new() };
-        if let FeatureKind::Fillet { style: crate::FilletStyle::Variable { mid, .. }, .. } = &f.kind {
+        if let FeatureKind::Fillet { style: crate::FilletStyle::Variable { mid, .. }, .. }
+        | FeatureKind::SurfaceFillet { section: crate::SurfaceFilletType::Variable { mid, .. }, .. } = &f.kind
+        {
             if mid.len() > 98 {
                 return Err(DocError::Invalid("a variable fillet takes at most 98 intermediate radii".into()));
             }
@@ -1716,12 +1723,19 @@ fn station_fractions(
 
 impl RadiusLaw<'_> {
     fn on_path(&self, body: &Body, pick: Vec3, start: Vec3, along_chain: bool) -> Result<std::borrow::Cow<'_, kernel::RadiusSpline>> {
+        self.resolve_with(|stations, smooth| station_fractions(body, pick, start, along_chain, stations, smooth))
+    }
+
+    fn resolve_with(
+        &self,
+        measure: impl FnOnce(&[MidPosition], bool) -> Result<(f64, Vec<Option<f64>>)>,
+    ) -> Result<std::borrow::Cow<'_, kernel::RadiusSpline>> {
         let (mid, ends, smooth) = match self {
             Self::Shared(law) => return Ok(std::borrow::Cow::Borrowed(law)),
             Self::Measured { mid, ends, smooth } => (*mid, *ends, *smooth),
         };
         let stations: Vec<_> = mid.iter().map(|&(at, _)| at).collect();
-        let (length, fractions) = station_fractions(body, pick, start, along_chain, &stations, smooth)?;
+        let (length, fractions) = measure(&stations, smooth)?;
         let mut points = vec![(0.0, ends[0]), (1.0, ends[1])];
         for (&(_, radius), fraction) in mid.iter().zip(fractions) {
             let at = fraction.ok_or_else(|| {
@@ -2047,6 +2061,12 @@ impl ModelState {
         self.pattern_body_layouts.get(&feature)
     }
 
+    /// Measured positions from the last variable surface fillet built in this
+    /// state. Only its own live preview needs these, never a later feature.
+    pub fn surface_fillet_positions(&self, feature: u64) -> Option<&[f64]> {
+        self.surface_fillet_positions.as_ref().filter(|(id, _)| *id == feature).map(|(_, points)| points.as_ref())
+    }
+
     /// Each edge fillet `feature` tapered (a point on it) with the radius spline it was given.
     pub fn tapered(&self, feature: u64) -> Option<&[(Vec3, kernel::Taper)]> {
         self.tapered.get(&feature).map(Vec::as_slice)
@@ -2212,6 +2232,8 @@ pub struct ModelState {
     /// The radius spline of each edge a fillet tapered (a point on the edge with it, by feature
     /// id, see `FilletFit::Taper`).
     tapered: BTreeMap<u64, Vec<(Vec3, kernel::Taper)>>,
+    // The preview uses the already measured seam to suggest a free mid radius.
+    surface_fillet_positions: Option<(u64, Arc<[f64]>)>,
     /// How the pieces a join split off into bodies of their own touched the others (by feature
     /// id), for its notice.
     kept_separate: BTreeMap<u64, KeptSeparate>,
@@ -2447,6 +2469,7 @@ impl ModelState {
             named_faces,
             fitted,
             tapered,
+            surface_fillet_positions,
             kept_separate,
             split_off,
             grown_pick,
@@ -2493,6 +2516,7 @@ impl ModelState {
             named_faces: named_faces.clone(),
             fitted: fitted.clone(),
             tapered: tapered.clone(),
+            surface_fillet_positions: surface_fillet_positions.clone(),
             kept_separate: kept_separate.clone(),
             split_off: split_off.clone(),
             grown_pick: grown_pick.clone(),

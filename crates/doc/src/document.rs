@@ -623,7 +623,7 @@ impl FilletTrim {
 
 /// Surface Fillet's sizing method and legacy section. An explicit continuity selects the
 /// section independently of these sizes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Default, Serialize, Deserialize, solidcraft_derive::Walk)]
 #[serde(rename_all = "snake_case")]
 pub enum SurfaceFilletType {
     /// The contacts of a circular arc of the given radius.
@@ -634,6 +634,18 @@ pub enum SurfaceFilletType {
     /// Curvature-continuous (G2) with both surfaces, meeting them where a circular round of the
     /// radius would.
     Curvature,
+    /// One law over the entire open tangent seam. Without a start hint the
+    /// first face pick selects the nearer end. Swap reverses that choice.
+    Variable {
+        #[walk(length = "End radius")]
+        radius2: Expr,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        start: Option<Position>,
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        swap_ends: bool,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        mid: Vec<FilletMid>,
+    },
 }
 
 impl SurfaceFilletType {
@@ -4569,7 +4581,7 @@ pub enum FeatureKind {
         trim: FilletTrim,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         extend: bool,
-        /// The round's cross-section: circular (the default), by chord, or curvature-continuous.
+        /// The sizing method and legacy curvature-continuous section.
         #[serde(default, skip_serializing_if = "SurfaceFilletType::is_default")]
         section: SurfaceFilletType,
         /// The section's contact order. Without a choice the legacy curvature type is G2 and the other types are G1.

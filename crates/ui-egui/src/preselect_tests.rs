@@ -3506,6 +3506,54 @@ fn surface_fillet_and_chamfer_sizes_are_lengths_in_the_design_unit() {
     assert_eq!(crate::length_input::fields(&app.session.doc, &mut k).len(), 2);
 }
 
+#[test]
+fn surface_variable_fillet_keeps_mixed_positions_and_only_sends_active_fields() {
+    use crate::dialogs_surface::Surf;
+    use solidcraft_engine::kernel::Continuity;
+    let mut app = app_with(json!([
+        {"command":"sketch.create","params":{"plane":"XY","name":"Floor"}},
+        {"command":"sketch.rectangle.two_point","params":{"p0":[-10,-10],"p1":[10,10]}},
+        {"command":"sketch.finish","params":{}},
+        {"command":"surface.patch","params":{"sketch":"Floor","body_name":"A"}},
+        {"command":"sketch.create","params":{"plane":"XZ","name":"Wall"}},
+        {"command":"sketch.rectangle.two_point","params":{"p0":[-10,-10],"p1":[10,10]}},
+        {"command":"sketch.finish","params":{}},
+        {"command":"surface.patch","params":{"sketch":"Wall","body_name":"B"}}
+    ]));
+    let point = app.run("construct.point.vertex", json!({"point":{"point":[-4,0,1]},"name":"Guide"})).unwrap()["feature"].to_string();
+    let picks = vec![
+        Sel::Face { body: "A".into(), index: 0, point: Vec3::new(-4., 6., 0.) },
+        Sel::Face { body: "B".into(), index: 0, point: Vec3::new(4., 0., 6.) },
+    ];
+    let mut d = start(&mut app, picks, "surface.fillet");
+    app.session.doc_mut().units = "in".into();
+    let Kind::Surface(Surf::Fillet { ftype, order, trim, .. }) = &mut d.kind else { panic!() };
+    (*ftype, *order, *trim) = (2, Continuity::G4, 2);
+    d.extra.insert("radius2".into(), json!("1.5 mm"));
+    d.extra.insert("swap_ends".into(), json!(true));
+    d.extra.insert("start".into(), json!([-10.0, 0.0, 0.0]));
+    d.extra.insert("mid".into(), json!([[{"construct_point":""},"2 mm"]]));
+    assert!(apply_commands(&app, &d).is_err());
+    d.extra.insert("mid".into(), json!([[0.5,"2 mm"],[{"distance":"0.2"},"1.7 mm"],[{"construct_point":point},"2.2 mm"]]));
+    let mid = json!([[0.5,"2 mm"],[{"distance":"0.2 in"},"1.7 mm"],[{"construct_point":point},"2.2 mm"]]);
+    let params = &apply_commands(&app, &d).unwrap()[0].1;
+    assert_eq!(params["mid"], mid);
+    let id = apply(&mut app, &d);
+    let mut edit = crate::dialogs::for_feature(&app, id, None).unwrap();
+    let sent = &apply_commands(&app, &edit).unwrap()[0].1["params"];
+    for field in ["type", "continuity", "radius2", "mid", "start", "swap_ends"] {
+        assert_eq!(sent[field], params[field], "{field}");
+    }
+    let Kind::Surface(Surf::Fillet { ftype, .. }) = &mut edit.kind else { panic!() };
+    *ftype = 1;
+    let chord = &apply_commands(&app, &edit).unwrap()[0].1["params"];
+    assert_eq!(chord["type"], "chord");
+    assert_eq!(chord["continuity"], "g4");
+    for field in ["radius2", "mid", "start", "swap_ends", "smooth"] {
+        assert!(chord.get(field).is_none(), "{field}");
+    }
+}
+
 /// Surface Fillet and Surface Chamfer open a dialog that picks a face on each side (#24974): the
 /// ribbon sent them without `a` and `b`, so they always failed. Two selected faces fill the two
 /// picks, each sent as its body and point, and an edit brings both back.

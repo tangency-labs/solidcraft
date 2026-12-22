@@ -758,7 +758,7 @@ pub(crate) fn fillet_smooth_law(
     degree: usize,
     knots: &[f64],
     radii: &[f64],
-    order: crate::SmoothOrder,
+    order: crate::LawSection,
 ) -> Result<Body> {
     let edges = indices.map_or(Edges::Nearest { points, tolerance }, Edges::Native);
     fillet_variable_chain_with(body, edges, start, degree, knots, radii, Some(order))
@@ -771,7 +771,7 @@ fn fillet_variable_chain_with(
     degree: usize,
     knots: &[f64],
     radii: &[f64],
-    order: Option<crate::SmoothOrder>,
+    order: Option<crate::LawSection>,
 ) -> Result<Body> {
     if !edges.is_ok() || !start.iter().all(|x| x.is_finite()) || !law_ok(degree, knots, radii) {
         return Err(Error::Argument);
@@ -783,7 +783,16 @@ fn fillet_variable_chain_with(
     let w = copy(CALL, body)?;
     let picked = resolve_edges(CALL, &w, edges)?;
     ops(CALL, &w, || match order {
-        Some(g) => solidcore_ops::blend::fillet_variable_smooth(&w, &picked.entities, start, degree, knots, radii, g),
+        Some(crate::LawSection::Smooth(g)) => solidcore_ops::blend::fillet_variable_smooth(&w, &picked.entities, start, degree, knots, radii, g),
+        Some(crate::LawSection::SquareToEdge) => solidcore_ops::fillet_variable_chain_from_section(
+            &w,
+            &picked.entities,
+            start,
+            degree,
+            knots,
+            radii,
+            solidcore_ops::RoundSection::SquareToEdge,
+        ),
         None => solidcore_ops::fillet_variable_chain_from(&w, &picked.entities, start, degree, knots, radii),
     })?;
     Ok(w)

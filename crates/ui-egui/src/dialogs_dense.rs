@@ -780,7 +780,7 @@ impl FilletStation {
 
 /// Keep adding halfway to the end while there is room. Near the end use the widest gap, so
 /// another click never silently puts two radii at the last editable fraction.
-fn next_fillet_fraction(session: &Session, picks: &[Sel], stations: &[FilletStation], chain: bool, swap: bool, smooth: bool) -> f64 {
+fn next_fillet_fraction(session: &Session, path: FilletPath<'_>, stations: &[FilletStation], chain: bool, swap: bool, smooth: bool) -> f64 {
     let mut positions = vec![0.0];
     let mut distances = Vec::new();
     let mut guides = Vec::new();
@@ -794,7 +794,13 @@ fn next_fillet_fraction(session: &Session, picks: &[Sel], stations: &[FilletStat
     }
     // Only measure on Add, and only for active physical positions. As in the
     // command, the first selected edge determines the start for the set.
-    if !distances.is_empty() || !guides.is_empty() {
+    if let FilletPath::Seam(occupied) = path {
+        if !distances.is_empty() || !guides.is_empty() {
+            positions.extend_from_slice(occupied);
+        }
+    } else if let FilletPath::Edges(picks) = path
+        && (!distances.is_empty() || !guides.is_empty())
+    {
         let world = crate::open_meshing::session_world(session);
         let mut start = None;
         for pick in picks {
@@ -818,6 +824,13 @@ fn next_fillet_fraction(session: &Session, picks: &[Sel], stations: &[FilletStat
     positions.array_windows().max_by(|a, b| width(a).total_cmp(&width(b))).map_or(0.5, |[a, b]| (a + b) * 0.5)
 }
 
+/// A surface seam only exists during the preview. Use its measured positions
+/// instead of trimming and sewing again on the window thread.
+enum FilletPath<'a> {
+    Edges(&'a [Sel]),
+    Seam(&'a [f64]),
+}
+
 /// Variable and spline radii have separate field and parameter identities.
 fn variable_fillet_rows(
     host: &mut impl ToolBody,
@@ -827,7 +840,7 @@ fn variable_fillet_rows(
     radius: &str,
     stations: &mut Vec<FilletStation>,
     editing: Option<u64>,
-    picks: &[Sel],
+    path: FilletPath<'_>,
     chain: bool,
 ) -> bool {
     let prior_swap = extra.get("swap_ends").and_then(Value::as_bool).unwrap_or(false);
@@ -900,10 +913,10 @@ fn variable_fillet_rows(
     let mut add = false;
     let previous_smooth = extra.get("smooth").and_then(Value::as_bool).unwrap_or(false);
     let mut smooth = previous_smooth;
-    fields.extend([
-        Field::action("add_mid_radius", "Add Mid Radius", n < 20, &mut add),
-        Field::toggle("smooth", "ui.fillet_smooth_radius", &mut smooth),
-    ]);
+    fields.push(Field::action("add_mid_radius", "Add Mid Radius", n < 20, &mut add));
+    if matches!(path, FilletPath::Edges(_)) {
+        fields.push(Field::toggle("smooth", "ui.fillet_smooth_radius", &mut smooth));
+    }
     let enter = render(host, [Field::section("variable_radius", "Variable Radius", true, fields)]);
     if let Some(i) = removed.iter().position(|remove| *remove) {
         stations.remove(i);
@@ -914,7 +927,7 @@ fn variable_fillet_rows(
     }
     if let Some(i) = stations.iter().position(|s| s.by == 0 && s.fraction == 0.0) {
         let along = extra.get("tangent_chain").and_then(Value::as_bool).unwrap_or(chain);
-        let t = next_fillet_fraction(session, picks, stations, along, swap, smooth);
+        let t = next_fillet_fraction(session, path, stations, along, swap, smooth);
         if let Some(s) = stations.get_mut(i) {
             s.fraction = t;
         }
@@ -1571,7 +1584,7 @@ pub(super) fn describe(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolB
                     radius,
                     &mut d.mode_drafts.fillet_stations,
                     d.editing.map(|(id, _)| id),
-                    selection::items(&d.inputs, 0),
+                    FilletPath::Edges(selection::items(&d.inputs, 0)),
                     *chain,
                 );
             }
@@ -2718,6 +2731,19 @@ fn additional_rows(app: &mut SolveApp, d: &mut Dialog, host: &mut impl ToolBody)
         }
         Kind::Surface(k) => {
             enter |= crate::dialogs_surface::rows(host, k, &mut d.inputs, &mut d.active, &mut d.mode_drafts);
+            if let crate::dialogs_surface::Surf::Fillet { ftype: 2, radius, .. } = k {
+                enter |= variable_fillet_rows(
+                    host,
+                    &app.session,
+                    &mut d.extra,
+                    2,
+                    radius,
+                    &mut d.mode_drafts.fillet_stations,
+                    d.editing.map(|(id, _)| id),
+                    FilletPath::Seam(&app.preview.surface_fillet_positions),
+                    true,
+                );
+            }
             // Extend's Distance drops a kept plane or face (one the dialog couldn't pick), so
             // going back to To Object needs a new pick, and a stored Each Other; the null clears
             // it from the feature.
@@ -4691,6 +4717,13 @@ mod tests {
         assert_eq!(parameters(&h)["mid"], original["mid"]);
         choose(&mut h, "ui.fillet_position_by", "pattern.start_distance");
         assert_eq!(parameters(&h)["mid"][0][0], json!({"distance":"3 mm"}));
+    }
+
+    #[test]
+    fn surface_variable_fillet_adds_after_a_measured_position() {
+        let session = Session::default();
+        let row = FilletStation { by: 1, distance: "10 mm".into(), ..Default::default() };
+        assert_eq!(next_fillet_fraction(&session, FilletPath::Seam(&[0.5]), &[row], true, false, false), 0.75);
     }
 
     #[test]

@@ -165,7 +165,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_fillet")
         .contract(&SURFACE_FILLET_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("a, b: {body, point} (two bodies, a point [x,y,z] mm on each face: each a surface body of any number of faces (the seam runs across them, one round face per stretch of it between one face of each; a surface's own edges are not rounded, and where the seam turns at a sharp edge of one surface the rounds meet in a mitre that carries that edge on), or one of them a solid body, whose face at the point the ball rolls on; not both solids; the points pick the side of the other surface or face that is kept: the side the rolling ball stays on; a point the round would cut away is refused); radius: expr (length > 0); type?: constant|chord|curvature (default constant, a circular arc of the radius; chord: a circular arc whose chord, the width across the round, is `radius`; curvature or g2: curvature-continuous with both surfaces, meeting them where a circular round of the radius would); trim?: both|first|none (default both: each surface is cut back to the round and sewn to it, one body under a's name, b's body gone; first: only a is cut back and sewn to the round, b is left as it was; none: neither changes and the round alone is a new surface body; with a solid, both and first alike cut back only the surface and sew it to the round under the surface's name); extend?: bool (default false; true extends a surface that stops short of the other so that they meet). Where they meet along more than one seam, every seam gets its own round under the same trim (none: one new body per seam, named in the order of the rounds' face names (each round's first by name), which follow the design's history, not the seams' order: tell the bodies apart by where they lie, not by their names' order; rounds that run into each other, as a closed seam's halves or a seam's rounds across several faces, are one body); if one does not fit, nothing is made and the refusal names that seam by a point on it. Each surface must be kept in one piece (a surface cut into several pieces is refused with first or none, and with a solid under any trim); a surface that ends inside the other without cutting it through is refused. Each is cut where the other meets it, the kept pieces are sewn and the seam is rounded with an exact fillet. A solid is never changed: the round is not joined to it. One undo step; nothing is made if they don't meet, or the ball does not fit", feature_common_doc!())),
+        .params(concat!("a, b: {body, point} (two bodies, a point [x,y,z] mm on each face: each a surface body of any number of faces (the seam runs across them, one round face per stretch of it between one face of each; a surface's own edges are not rounded, and where the seam turns at a sharp edge of one surface the rounds meet in a mitre that carries that edge on), or one of them a solid body, whose face at the point the ball rolls on; not both solids; the points pick the side of the other surface or face that is kept: the side the rolling ball stays on; a point the round would cut away is refused); radius: expr (length > 0); continuity?: g1|g2|g3|g4 independent of size; type?: constant|chord|curvature|variable (default constant, a circular arc of the radius; chord: a circular arc whose chord, the width across the round, is `radius`; curvature or g2: curvature-continuous with both surfaces, meeting them where a circular round of the radius would; variable: radius to radius2 across one open tangent seam, start?: [x,y,z] near the start end (default a.point), swap_ends?: bool, mid?: [[fraction or {distance: length} or {construct_point: name}, radius]], interpolated smoothly); trim?: both|first|none (default both: each surface is cut back to the round and sewn to it, one body under a's name, b's body gone; first: only a is cut back and sewn to the round, b is left as it was; none: neither changes and the round alone is a new surface body; with a solid, both and first alike cut back only the surface and sew it to the round under the surface's name); extend?: bool (default false; true extends a surface that stops short of the other so that they meet). Where they meet along more than one seam, every seam gets its own round under the same trim (none: one new body per seam, named in the order of the rounds' face names (each round's first by name), which follow the design's history, not the seams' order: tell the bodies apart by where they lie, not by their names' order; rounds that run into each other, as a closed seam's halves or a seam's rounds across several faces, are one body); if one does not fit, nothing is made and the refusal names that seam by a point on it. Each surface must be kept in one piece (a surface cut into several pieces is refused with first or none, and with a solid under any trim); a surface that ends inside the other without cutting it through is refused. Each is cut where the other meets it, the kept pieces are sewn and the seam is rounded with an exact fillet. A solid is never changed: the round is not joined to it. One undo step; nothing is made if they don't meet, or the ball does not fit", feature_common_doc!())),
     CommandSpec::new("surface.chamfer", "Surface Chamfer", crate::checked!("surface.chamfer", surface_chamfer)).begins_edit()
         .at("SURFACE", "MODIFY")
         .icon("surface_fillet")
@@ -1224,10 +1224,29 @@ fn surface_fillet(s: &mut Session, p: &Value) -> Result<Value> {
             "constant" => SurfaceFilletType::Constant,
             "chord" => SurfaceFilletType::Chord,
             "curvature" | "g2" => SurfaceFilletType::Curvature,
-            _ => return Err(bad(cmd, "`type` must be constant, chord or curvature")),
+            "variable" => {
+                let radius2 = required_expr(p, "radius2", cmd, "a variable fillet needs an end radius in `radius2`")?;
+                check_expr(s, &radius2, Kind::Length, cmd, "radius2")?;
+                let start = p
+                    .get("start")
+                    .map(|v| vec3(v).map(Position).ok_or_else(|| bad(cmd, "`start` must be a point near the start end")))
+                    .transpose()?;
+                SurfaceFilletType::Variable {
+                    radius2,
+                    start,
+                    swap_ends: optional_flag(p, "swap_ends", false, cmd)?,
+                    mid: super::features::fillet_mid(s, p, true, cmd)?,
+                }
+            }
+            _ => return Err(bad(cmd, "`type` must be constant, chord, curvature or variable")),
         },
-        Some(_) => return Err(bad(cmd, "`type` must be constant, chord or curvature")),
+        Some(_) => return Err(bad(cmd, "`type` must be constant, chord, curvature or variable")),
     };
+    if !matches!(section, SurfaceFilletType::Variable { .. })
+        && let Some(key) = ["radius2", "start", "mid", "swap_ends"].into_iter().find(|key| p.get(*key).is_some())
+    {
+        return Err(bad(cmd, format!("`{key}` requires a variable surface fillet")));
+    }
     let continuity = super::features::fillet_continuity(p, cmd, section == SurfaceFilletType::Curvature)?;
     let (section, continuity) = match (section, continuity) {
         (SurfaceFilletType::Constant, Some(Continuity::G2)) => (SurfaceFilletType::Curvature, None),
@@ -1764,6 +1783,7 @@ mod tests {
     use super::*;
     use crate::Session;
     use cad_geom::det::DetMath;
+    use cad_values::Vec3;
     use serde_json::json;
 
     fn run(s: &mut Session, c: &str, p: Value) -> Value {
@@ -1865,6 +1885,78 @@ mod tests {
         let doc = solidcraft_doc::Document::from_json(&file.to_string()).unwrap();
         assert!(matches!(doc.features.last().unwrap().kind, solidcraft_doc::FeatureKind::SurfaceFillet { continuity: None, .. }));
         assert!((area(&Session::new(doc), "A") - area(&s, "A")).abs() < 1e-6);
+    }
+
+    #[test]
+    fn surface_variable_radius_survives_each_trim_and_reverses_the_whole_seam() {
+        for (trim, order, swap) in [("both", "g1", false), ("first", "g2", true), ("none", "g3", false), ("none", "g4", true)] {
+            let mut s = Session::default();
+            sheet(&mut s, "XY", "A", [-10.0, -10.0], [10.0, 10.0]);
+            sheet(&mut s, "XZ", "B", [-10.0, -10.0], [10.0, 10.0]);
+            run(
+                &mut s,
+                "surface.fillet",
+                json!({
+                    "a":{"body":"A","point":[-4,6,0]}, "b":{"body":"B","point":[4,0,6]},
+                    "type":"variable","radius":1,"radius2":2,"continuity":order,"swap_ends":swap,"trim":trim,
+                    "mid":[[0.4,1.6]], "name":"Band"
+                }),
+            );
+            let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            let st = cold.world_state().unwrap();
+            assert_eq!(
+                st.bodies.len(),
+                match trim {
+                    "both" => 1,
+                    "first" => 2,
+                    _ => 3,
+                }
+            );
+            let body = if trim == "none" { &st.bodies.last().unwrap().body } else { &st.body("A").unwrap().body };
+            assert!(body.is_surface() && body.shell_count() == 1);
+            // Each end touches the floor at its own setback. A constant round
+            // or reversing only the interpolation would miss one of these.
+            let x = if swap { 10.0 } else { -10.0 };
+            for target in [Vec3::new(x, 1., 0.), Vec3::new(-x, 2., 0.)] {
+                assert!((0..body.vertex_count()).filter_map(|i| body.vertex_point(i)).any(|p| (p - target).len() < 1e-5), "{order}: {target:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn surface_variable_radius_rejects_bad_positions_and_ambiguous_paths() {
+        let mut s = Session::default();
+        sheet(&mut s, "XY", "A", [-10.0, -10.0], [10.0, 10.0]);
+        sheet(&mut s, "XZ", "B", [-10.0, -10.0], [10.0, 10.0]);
+        let base = json!({"a":{"body":"A","point":[-4,6,0]}, "b":{"body":"B","point":[4,0,6]}, "radius":1,"type":"variable","radius2":2});
+        for extra in [
+            json!({"radius2":null}),
+            json!({"radius2":-1}),
+            json!({"type":"chord"}),
+            json!({"mid":[[0.5,2],[{"distance":"10 mm"},1]]}),
+            json!({"mid":[[{"distance":21},1]]}),
+            json!({"mid":[[{"construct_point":"Missing"},1]]}),
+            json!({"mid":[[1,2]]}),
+        ] {
+            let mut p = base.clone();
+            p.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+            assert!(s.execute("surface.fillet", &p).is_err(), "{p}");
+            assert_eq!(s.model.state().bodies.len(), 2);
+        }
+        let mut s = l_on_a_floor();
+        let p = json!({"a":{"body":"L","point":[10,0,5]}, "b":{"body":"Floor","point":[10,10,0]}, "radius":1,"type":"variable","radius2":2});
+        let err = s.execute("surface.fillet", &p).unwrap_err().to_string();
+        assert!(err.contains("open tangent seam"), "{err}");
+    }
+
+    #[test]
+    fn surface_variable_radius_keeps_the_solid_unchanged() {
+        let mut s = box_and_standing_sheet(-5.0);
+        let p = json!({"a":{"body":"S","point":[0,5,6]},"b":{"body":"Box","point":[5,5,0]},"radius":1,"radius2":2,
+            "type":"variable","continuity":"g4","start":[0,0,0],"mid":[[{"distance":6},2.5]]});
+        run(&mut s, "surface.fillet", p);
+        box_unchanged(&s);
+        assert!(s.model.state().body("S").unwrap().body.is_surface());
     }
 
     #[test]
@@ -2026,6 +2118,19 @@ mod tests {
     #[test]
     fn surface_fillet_runs_on_across_smooth_edges_of_a_surface() {
         let pi = std::f64::consts::PI;
+        let mut s = tangent_wall_on_floor();
+        run(&mut s, "surface.fillet", json!({"a": {"body": "L", "point": [10, 0, 5]}, "b": {"body": "Floor", "point": [10, 10, 0]}, "radius": 2}));
+        let rounds = 20.0 * pi + (4.0 * pi * pi + 2.0 * pi) + 10.0 * pi;
+        let walls = 8.0 * (20.0 + 5.0 * pi + 10.0);
+        // The floor inside: the 30 x 20 rectangle (x 0..30, y 0..20) less the quarter disc
+        // outside the arc (its corner square less the quarter circle, 100 - 25 pi), less the strip
+        // the rounds stand on: 2 wide along the lines (20 and 10 long) and along the arc (radius
+        // 10 down to 8: (pi/4)(100 - 64)).
+        let floor = 600.0 - (100.0 - 25.0 * pi) - 2.0 * 20.0 - 2.0 * 10.0 - (pi / 4.0) * 36.0;
+        one_surface(&s, "L", 7, walls + floor + rounds, "smooth chain");
+    }
+
+    fn tangent_wall_on_floor() -> Session {
         let mut s = Session::default();
         let sk = "L sketch";
         run(&mut s, "sketch.create", json!({"plane": "XY", "name": sk}));
@@ -2041,15 +2146,53 @@ mod tests {
         run(&mut s, "sketch.finish", json!({}));
         run(&mut s, "surface.extrude", json!({"sketch": sk, "curves": ["a", arc, "c"], "distance": 10, "body_name": "L"}));
         sheet(&mut s, "XY", "Floor", [0.0, -5.0], [40.0, 20.0]);
-        run(&mut s, "surface.fillet", json!({"a": {"body": "L", "point": [10, 0, 5]}, "b": {"body": "Floor", "point": [10, 10, 0]}, "radius": 2}));
-        let rounds = 20.0 * pi + (4.0 * pi * pi + 2.0 * pi) + 10.0 * pi;
-        let walls = 8.0 * (20.0 + 5.0 * pi + 10.0);
-        // The floor inside: the 30 x 20 rectangle (x 0..30, y 0..20) less the quarter disc
-        // outside the arc (its corner square less the quarter circle, 100 - 25 pi), less the strip
-        // the rounds stand on: 2 wide along the lines (20 and 10 long) and along the arc (radius
-        // 10 down to 8: (pi/4)(100 - 64)).
-        let floor = 600.0 - (100.0 - 25.0 * pi) - 2.0 * 20.0 - 2.0 * 10.0 - (pi / 4.0) * 36.0;
-        one_surface(&s, "L", 7, walls + floor + rounds, "smooth chain");
+        s
+    }
+
+    #[test]
+    fn surface_variable_radius_measures_across_the_arc_and_rebuilds() {
+        // A 20 mm line, a quarter of R10, then a 10 mm line. The distance
+        // and the off-seam guide both lie beyond the first member.
+        for order in ["g1", "g2", "g3", "g4"] {
+            let mut s = tangent_wall_on_floor();
+            run(&mut s, "parameters.add", json!({"name":"station","expression":"38 mm"}));
+            run(&mut s, "construct.point.vertex", json!({"point":{"point":[31,17,0]},"name":"Guide"}));
+            run(
+                &mut s,
+                "surface.fillet",
+                json!({
+                    "a":{"body":"L","point":[10,0,5]}, "b":{"body":"Floor","point":[10,10,0]},
+                    "type":"variable","radius":1,"radius2":1.5,"start":[0,0,0],"continuity":order,
+                    "mid":[[0.2,1.3],[{"distance":"station"},1.6],[{"construct_point":"Guide"},1.4]], "name":"Band"
+                }),
+            );
+            let mut s = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            let check = |s: &Session, distance: f64, guide: f64| {
+                let f = s.doc.find_feature("Band").unwrap();
+                let result = s.model.result(f.id).unwrap();
+                assert!(result.error.is_none() && result.warning.is_none(), "{order}: {:?} {:?}", result.error, result.warning);
+                let state = s.model.state();
+                let occupied = state.surface_fillet_positions(f.id).unwrap();
+                assert_eq!(occupied.len(), 3);
+                assert!(occupied[0] < occupied[1] && occupied[1] < occupied[2]);
+                let body = &state.body("L").unwrap().body;
+                assert!(body.is_surface() && body.shell_count() == 1);
+                let y = 10. + distance - 20. - 5. * std::f64::consts::PI;
+                for target in [Vec3::new(28.4, y, 0.), Vec3::new(28.6, guide, 0.)] {
+                    // A smooth station is inside a contact curve, so check the
+                    // distance to that curve rather than looking for a vertex.
+                    let miss = (0..body.edge_count())
+                        .filter_map(|i| solidcraft_kernel::edge_distance(body, i, target).unwrap())
+                        .fold(f64::INFINITY, f64::min);
+                    assert!(miss < 1e-5, "{order}: {target:?} missed by {miss} mm");
+                }
+            };
+            check(&s, 38., 17.);
+            run(&mut s, "parameters.change", json!({"name":"station","expression":"39 mm"}));
+            check(&s, 39., 17.);
+            run(&mut s, "timeline.redefine", json!({"feature":"Guide","command":"construct.point.vertex","params":{"point":{"point":[31,18,0]}}}));
+            check(&s, 39., 18.);
+        }
     }
 
     /// A closed seam across a surface's faces (#32028): a square tube (0, 0)..(20, 20), 10 high,
@@ -2563,7 +2706,7 @@ mod tests {
             .execute("surface.fillet", &json!({"a": sheet_at, "b": top_at, "radius": 2, "type": "elliptic"}))
             .unwrap_err()
             .to_string();
-        assert!(e.contains("constant, chord or curvature"), "{e}");
+        assert!(e.contains("constant, chord, curvature or variable"), "{e}");
     }
 
     /// Chord and curvature-continuous rounds (#32435) along a seam of several edges. Smooth: the

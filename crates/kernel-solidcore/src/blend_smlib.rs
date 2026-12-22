@@ -129,7 +129,7 @@ pub(crate) fn smooth_distances(body: &Body, edges: &[Vec3], distances: [f64; 2],
     imp::two_distances(body, edges, distances, flip, Some(g))
 }
 
-pub(crate) fn smooth_law(body: &Body, edges: &[Vec3], start: Vec3, spline: &RadiusSpline, g: solidcraft_smlib::SmoothOrder) -> Result<Body> {
+pub(crate) fn smooth_law(body: &Body, edges: &[Vec3], start: Vec3, spline: &RadiusSpline, g: solidcraft_smlib::LawSection) -> Result<Body> {
     imp::variable_chain(body, edges, start, spline, Some(g))
 }
 
@@ -725,7 +725,7 @@ mod imp {
         edges: &[Vec3],
         start: Vec3,
         spline: &RadiusSpline,
-        order: Option<solidcraft_smlib::SmoothOrder>,
+        order: Option<solidcraft_smlib::LawSection>,
     ) -> Result<Body> {
         body.require_brep("fillet")?;
         if !start.is_finite() {

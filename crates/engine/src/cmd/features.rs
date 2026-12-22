@@ -4112,13 +4112,12 @@ pub(super) fn fillet_continuity(p: &Value, cmd: &str, curvature: bool) -> Result
 
 /// Keep length expressions and construction references so a rebuild can locate the radius
 /// again after the edge or the point moves.
-fn fillet_mid(s: &Session, p: &Value, smooth: bool) -> Result<Vec<solidcraft_doc::FilletMid>> {
+pub(super) fn fillet_mid(s: &Session, p: &Value, smooth: bool, cmd: &str) -> Result<Vec<solidcraft_doc::FilletMid>> {
     use crate::schema::features::FilletPositionParam;
     use crate::schema::types::LengthExpr;
     use serde::Deserialize;
     use solidcraft_doc::{FilletMid, FilletPosition};
 
-    let cmd = "solid.fillet";
     let Some(rows) = p.get("mid") else { return Ok(Vec::new()) };
     let rows = rows.as_array().ok_or_else(|| bad(cmd, "`mid` must be a list of [position, radius] pairs"))?;
     // RadiusSpline takes 100 control radii. Each span after the first point adds
@@ -4212,7 +4211,7 @@ fn fillet(s: &mut Session, p: &Value) -> Result<Value> {
             let start =
                 p.get("start").and_then(vec3).ok_or_else(|| bad(cmd, "a variable fillet needs `start`: [x,y,z] near the end that takes `radius`"))?;
             let smooth = p.get("smooth").and_then(Value::as_bool).unwrap_or(false);
-            let mid = fillet_mid(s, p, smooth)?;
+            let mid = fillet_mid(s, p, smooth, cmd)?;
             solidcraft_doc::FilletStyle::Variable { radius2, start: Position(start), mid, smooth }
         }
         Some("spline") => {

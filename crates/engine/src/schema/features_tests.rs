@@ -19,8 +19,27 @@ use crate::schema::{ParamCheck, input_schema_for, output_schema_for};
 fn surface_fillet_continuity_schema_includes_g2_alias() {
     use crate::schema::surface_fillet::SurfaceFilletTypeParam;
     let schema = schemars::schema_for!(SurfaceFilletTypeParam);
-    assert_eq!(schema.get("enum"), Some(&json!(["constant", "chord", "curvature", "g2"])));
+    assert_eq!(schema.get("enum"), Some(&json!(["constant", "chord", "curvature", "variable", "g2"])));
     assert_eq!(serde_json::from_value::<SurfaceFilletTypeParam>(json!("G2")).unwrap(), SurfaceFilletTypeParam::Curvature);
+}
+
+#[test]
+fn surface_variable_fillet_schema_accepts_measured_positions() {
+    let schema = input_schema_for::<crate::schema::surface_fillet::SurfaceFilletParams>();
+    let schema = schema.as_value();
+    let mut p = json!({
+        "a":{"body":"A","point":[0,5,0]}, "b":{"body":"B","point":[0,0,5]},
+        "type":"variable","radius":1,"radius2":2,"continuity":"g4","start":[0,0,0],"swap_ends":true,
+        "mid":[[0.2,1],[{"distance":"offset"},"2 mm"],[{"construct_point":"Guide"},3]]
+    });
+    for valid in [true, false] {
+        if !valid {
+            p["mid"] = json!([[{"distance":3,"construct_point":"Guide"},2]]);
+        }
+        let issues = crate::schema::issues("surface.fillet", &p);
+        assert_eq!(issues.is_empty(), valid, "{p}: {issues:?}");
+        assert_eq!(conforms(schema, schema, &p), valid, "{p}");
+    }
 }
 
 #[test]

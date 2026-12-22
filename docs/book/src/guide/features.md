@@ -445,8 +445,8 @@ chamfers only, so the row is greyed out for a chamfer with two distances or an a
 
 In **Fillet** and **Surface Fillet**, choose **Type** to set the size and **Continuity**
 to control how the round meets each face. Switching the continuity keeps the dimensions
-you entered. A surface fillet can use a radius or a chord length. For a solid fillet you
-can also set two distances or vary the radius along the edge.
+you entered. Both tools offer a constant radius, a chord length or a variable
+radius. A solid fillet can also use two distances.
 
 - **Tangent (G1)** is the default. The round shares a tangent plane with each face.
 - **Curvature (G2)** also matches the curvature of each face along the join. Where
@@ -510,7 +510,23 @@ For example, after a 90 mm straight edge and a quarter circle of radius 10 mm,
 a distance of 120 mm places the radius about 14.29 mm along the next edge.
 Turn off **Tangent Chain** to measure each selected edge separately.
 
-**Smooth radius change** controls interpolation between positions. **Continuity**
+In **Surface Fillet**, pick a face on each side and choose **Variable radius**.
+The end nearest your first pick takes **Start radius**. Use **Swap Ends** to
+reverse the direction. Each **Mid Radius** uses the entire open tangent seam
+where the two faces meet, including any bends and all the faces it crosses.
+The radius changes smoothly between stations for G1 through G4.
+Sharp corners, closed loops and separate seams have no single open tangent
+path. Choose a constant size for those cases.
+
+For example, on a seam from x = 0 to x = 40 mm, this command places a 3 mm
+radius 10 mm from the start, a 2 mm radius halfway along, and a 1.5 mm
+radius at the projection of the construction point named Guide.
+
+```json
+{"command":"surface.fillet","params":{"a":{"body":"Floor","point":[5,8,0]},"b":{"body":"Wall","point":[5,0,8]},"type":"variable","continuity":"g4","radius":2,"radius2":1,"start":[0,0,0],"mid":[[{"distance":"10 mm"},3],[0.5,2],[{"construct_point":"Guide"},1.5]]}}
+```
+
+In **Fillet**, **Smooth radius change** controls interpolation between positions. **Continuity**
 controls how the fillet meets the adjacent faces. You can choose G3 or G4 with
 either interpolation and mix fractions, distances and points on the same chain.
 

@@ -38,6 +38,7 @@ pub use ops::ChamferSecond;
 pub use ops::EdgeTurn;
 pub use ops::Hole;
 pub use ops::HoleEdge;
+pub use ops::LawSection;
 pub use ops::MAX_POINTS;
 pub use ops::MAX_UNION_BREPS;
 pub use ops::Overflow;

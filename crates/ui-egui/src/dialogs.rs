@@ -10634,6 +10634,32 @@ pub(crate) fn report_title(d: &Dialog) -> String {
     title_of(d).to_string()
 }
 
+pub(crate) fn missing_fillet_point(extra: &Map<String, Value>) -> bool {
+    extra
+        .get("mid")
+        .and_then(Value::as_array)
+        .is_some_and(|rows| rows.iter().any(|row| row.get(0).and_then(|p| p.get("construct_point")).and_then(Value::as_str) == Some("")))
+}
+
+/// The dialog selects a construction point by its stable feature ID.
+pub(crate) fn restore_variable_radii(
+    extra: &mut Map<String, Value>,
+    radius2: &solidcraft_engine::doc::Expr,
+    mid: &[solidcraft_engine::doc::FilletMid],
+) {
+    extra.insert("radius2".into(), json!(radius2));
+    let stations = mid.iter().map(|station| {
+        use solidcraft_engine::doc::FilletPosition;
+        let position = match &station.0 {
+            FilletPosition::Fraction(t) => json!(t),
+            FilletPosition::Distance { distance } => json!({"distance": distance}),
+            FilletPosition::Point { construct_point } => json!({"construct_point": construct_point.0.to_string()}),
+        };
+        json!([position, station.1])
+    });
+    extra.insert("mid".into(), Value::Array(stations.collect()));
+}
+
 fn ink_scale_factor(app: &SolveApp, factor: &str) -> Result<f64, &'static str> {
     app.session
         .doc
@@ -11363,11 +11389,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
                 }
                 // The command receives `mid` through the active fillet options below. A point
                 // selector awaiting a choice has no reference to send yet.
-                if style == Some("variable")
-                    && d.extra.get("mid").and_then(Value::as_array).is_some_and(|rows| {
-                        rows.iter().any(|row| row.get(0).and_then(|p| p.get("construct_point")).and_then(Value::as_str) == Some(""))
-                    })
-                {
+                if style == Some("variable") && missing_fillet_point(&d.extra) {
                     return Err(tr!("ui.fillet_select_point").to_owned());
                 }
                 if matches!(style, Some("variable" | "spline")) {
@@ -14734,17 +14756,7 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                         match style {
                             FilletStyle::Variable { radius2, mid, smooth, .. } => {
                                 d.extra.insert("type".into(), json!("variable"));
-                                d.extra.insert("radius2".into(), json!(radius2));
-                                let stations = mid.iter().map(|station| {
-                                    use solidcraft_engine::doc::FilletPosition;
-                                    let position = match &station.0 {
-                                        FilletPosition::Fraction(t) => json!(t),
-                                        FilletPosition::Distance { distance } => json!({"distance": distance}),
-                                        FilletPosition::Point { construct_point } => json!({"construct_point": construct_point.0.to_string()}),
-                                    };
-                                    json!([position, station.1])
-                                });
-                                d.extra.insert("mid".into(), Value::Array(stations.collect()));
+                                restore_variable_radii(&mut d.extra, radius2, mid);
                                 d.extra.insert("smooth".into(), json!(smooth));
                             }
                             FilletStyle::Spline { knots, radii, .. } => {

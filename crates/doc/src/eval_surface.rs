@@ -351,10 +351,13 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // Where a seam turns at a sharp edge of one surface, the rounds run on and meet in a
             // mitre, which carries that edge on through them: the edge is not rounded.
             // A chord or curvature-continuous round is Fillet's own of that type.
-            let section = *section;
+            let inputs = BlendInputs::resolve(doc, vals, st, f)?;
+            let occupied = std::cell::Cell::new(None);
             let round = |body: &kernel::Body, seams: &[Vec<Vec3>]| -> Result<kernel::Body> {
                 let edges = seams.concat();
-                if let Some(g) = continuity {
+                if let Some(g) = continuity
+                    && !matches!(section, crate::SurfaceFilletType::Variable { .. })
+                {
                     let chord = matches!(section, crate::SurfaceFilletType::Chord);
                     return Ok(kernel::fillet_smooth(body, &edges, &vec![r; edges.len()], chord, *g)?);
                 }
@@ -362,9 +365,27 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                     crate::SurfaceFilletType::Constant => kernel::fillet_removing(body, &edges, r, kernel::FilletTurn::Mitre)?.0,
                     crate::SurfaceFilletType::Chord => kernel::fillet_chord(body, &edges, r)?,
                     crate::SurfaceFilletType::Curvature => kernel::fillet_g2(body, &edges, r)?,
+                    crate::SurfaceFilletType::Variable { radius2, start, swap_ends, .. } => {
+                        let end = val(vals, radius2, Kind::Length)?;
+                        if !(end.is_finite() && end > 0.0) {
+                            return Err(DocError::Invalid("Surface Fillet: the end radius must be positive".into()));
+                        }
+                        // Interpolate smoothly to avoid a crease inside the sheet at a station.
+                        let law = inputs.variable([r, end], true)?;
+                        let hint = start.as_ref().unwrap_or(&a.point).0;
+                        let (indices, from) = variable_seam(body, seams, hint, *swap_ends)?;
+                        let spline = law.resolve_with(|stations, smooth| {
+                            let (length, positions) = kernel::fillet_stations(body, &indices, from, stations, smooth)?;
+                            occupied.set(Some((f.id, positions.iter().flatten().copied().collect())));
+                            Ok((length, positions))
+                        })?;
+                        kernel::fillet_smooth_law(body, &edges, from, &spline, continuity.unwrap_or(kernel::Continuity::G1))?
+                    }
                 })
             };
-            round_seam(doc, st, f, [a, b], *trim, *extend, &round)
+            round_seam(doc, st, f, [a, b], *trim, *extend, &round)?;
+            st.surface_fillet_positions = occupied.take();
+            Ok(())
         }
         FeatureKind::SurfaceChamfer { a, b, distance, distance2, angle, flip, trim, extend } => {
             let d = val(vals, distance, Kind::Length)?;
@@ -2038,6 +2059,25 @@ fn push_rounds(st: &mut ModelState, f: &Feature, rounded: &Traced, rounds: Vec<k
         let name = new_name(st, f, k);
         st.bodies.push(ModelBody::traced_new(name, round, f.id));
     }
+}
+
+/// Only the cut edges belong to the law. A tangential continuation on one
+/// of the original sheets must never extend the measured path.
+fn variable_seam(body: &Body, seams: &[Vec<Vec3>], hint: Vec3, swap: bool) -> Result<(Vec<usize>, Vec3)> {
+    let invalid = || DocError::Invalid("Surface Fillet: variable radius needs one open tangent seam".into());
+    let [path] = seams else { return Err(invalid()) };
+    let indices = kernel::blend_edges(body, path)?;
+    if indices.len() != path.len() {
+        return Err(invalid());
+    }
+    if let [first, _, ..] = path.as_slice() {
+        let tangent = kernel::tangent_chain_edges(body, &[*first])?;
+        if !indices.iter().all(|i| tangent.contains(i)) {
+            return Err(invalid());
+        }
+    }
+    let [a, b] = chain_ends(body, &indices, hint).ok_or_else(invalid)?;
+    Ok((indices, if swap { b } else { a }))
 }
 
 /// A blend of the seams of a body sewn from two surfaces: the body, and each seam's edges, each
