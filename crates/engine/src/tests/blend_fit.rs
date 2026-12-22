@@ -1492,13 +1492,8 @@ fn uneven_curvature_rounds_saved_by_0_69_0_are_said_and_rebuild_even() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/curvature-rounds-uneven-sheet-0.69.0.sc");
     let rounds = |s: &mut Session| -> Vec<f64> {
         let faces = run(s, "model.faces", json!({"body": "W"}));
-        let mut areas: Vec<f64> = faces["faces"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter(|f| f["surface_type"] != "plane")
-            .map(|f| f["area"].as_f64().unwrap())
-            .collect();
+        let mut areas: Vec<f64> =
+            faces["faces"].as_array().unwrap().iter().filter(|f| f["surface_type"] != "plane").map(|f| f["area"].as_f64().unwrap()).collect();
         areas.sort_by(f64::total_cmp);
         assert_eq!(areas.len(), 2, "{faces}");
         areas
