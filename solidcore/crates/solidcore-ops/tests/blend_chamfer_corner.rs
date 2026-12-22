@@ -1870,6 +1870,72 @@ fn an_octahedron_s_edges_chamfered_one_at_a_time_cut_their_half_spaces() {
     );
 }
 
+/// The octahedron's sixth chamfer, the first that only the half-space cut builds, on the
+/// octahedron with something joined to it that the chamfer does not reach: it takes what it takes
+/// of the octahedron alone, and nothing of what was joined. The parts are not convex: a post on the
+/// lower tip, one on the tip at y = -10, and an arm past a gap that stands on the chamfered edge's
+/// line, held by a bridge below it. A post on the chamfer's own band is refused, the body as it
+/// was: the cut would leave it floating.
+#[test]
+fn a_chamfer_cut_as_its_half_space_leaves_what_it_does_not_reach() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+    all_fixes();
+    let d = det::sqrt(6.0);
+    let chamfer = |b: &Body, p: [f64; 3]| {
+        let e = edge_at(b, p);
+        let [(face, _), _] = solidcore_ops::edge_faces_along(b, e, [0.0, 0.0, 1.0]).unwrap();
+        solidcore_ops::chamfer_sides(b, &[e], &[face], d, ChamferSecond::Distance(d))
+    };
+    let mut body = octahedron();
+    for p in &OCTAHEDRON_EDGES[..5] {
+        let (record, _) = body.to_record().unwrap();
+        body = Body::from_record(&record, true).unwrap().0;
+        chamfer(&body, *p).unwrap();
+    }
+    let joined = |parts: &[([f64; 3], [f64; 3])]| {
+        let mut b = body.copy().unwrap();
+        for (corner, size) in parts {
+            let part = make_box(*corner, *size).unwrap();
+            b = boolean(b, part, BooleanOp::Union).unwrap().unwrap();
+        }
+        b
+    };
+    let taken = |what: &str, b: &Body| {
+        let before = b.volume(1e-12).unwrap();
+        chamfer(b, OCTAHEDRON_EDGES[5]).unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
+        assert_eq!(b.to_record().unwrap().0.shells.len(), 1, "{what}");
+        before - b.volume(1e-12).unwrap()
+    };
+    let want = taken("alone", &joined(&[]));
+    for (what, parts) in [
+        ("lower post", &[([-0.3, -0.3, -14.0], [0.6, 0.6, 8.0])][..]),
+        ("side post", &[([-0.3, -14.0, -0.3], [0.6, 8.0, 0.6])][..]),
+        (
+            "arm",
+            &[
+                ([-1.0, -1.0, -9.0], [2.0, 16.0, 2.0]),
+                ([-1.0, 13.0, -9.0], [2.0, 2.0, 6.0]),
+            ][..],
+        ),
+    ] {
+        let got = taken(what, &joined(parts));
+        assert!(
+            (got - want).abs() < 1e-9 * 1000.0,
+            "{what}: {got} vs {want}"
+        );
+    }
+    let b = joined(&[([-0.15, 4.7, 4.7], [0.3, 0.3, 6.0])]);
+    let (before, _) = b.to_record().unwrap();
+    let r = chamfer(&b, OCTAHEDRON_EDGES[5]);
+    assert!(r.is_err(), "a post on the band: {r:?}");
+    assert!(
+        b.to_record().unwrap().0 == before,
+        "a post on the band: changed"
+    );
+}
+
 /// The first face of `body` that is not one of edge `e`'s two.
 fn face_off_edge(body: &Body, e: usize) -> usize {
     let [(f, _), (g, _)] = solidcore_ops::edge_faces_along(body, e, [0.0, 0.0, 1.0]).unwrap();
@@ -1940,8 +2006,7 @@ fn an_octahedron_s_chamfers_along_a_face_not_their_edge_s_are_refused() {
 
 /// A box of length `l`, 10 wide and 10 high at the origin, `other` joined to or cut from it, its
 /// upright edge at the origin and its top edge along x = 0 chamfered 0.8, one after the other. Both
-/// run into the end of its long top edge along y = 0, so the executives refuse a chamfer of 2
-/// there; only the half-space cut could build it.
+/// run into the end of its long top edge along y = 0, chamfered next.
 fn block_with(l: f64, other: Option<(Body, solidcore_ops::BooleanOp)>) -> Body {
     let mut b = make_box([0.0; 3], [l, 10.0, 10.0]).unwrap();
     if let Some((other, op)) = other {
@@ -1971,24 +2036,28 @@ fn long_edge_chamfered(b: &Body) -> [(Body, Result<(), Error>); 2] {
     [(one, r), (two, s)]
 }
 
-/// The plain block is convex, so its long edge's chamfer is cut: with y and u = 10 - z it takes
+/// The long edge's chamfer, which the executives build: with y and u = 10 - z it takes
 /// y + u <= 2 along the block, 2 x 20 = 40, less what the two earlier chamfers had taken of that,
 /// x <= 0.8 - min(y, u): `4 (the integral over m from 0 to 0.8 of (1 - m)(0.8 - m))`, 0.938667.
 ///
 /// It takes the same of a part that is not convex where the chamfer does not reach: a U, whose
-/// other arm has an edge on the same line past a gap 5 deep, which stays as it is, and a block with
-/// a wall standing on it 5 back from the edge.
+/// other arm has an edge on the same line past a gap 5 deep, which stays as it is, a block with a
+/// wall standing on it 5 back from the edge, and one with a round post touching the chamfer's far
+/// line from outside. Where the executives refuse the chamfer, the half-space cut takes the same
+/// ([`a_chamfer_cut_as_its_half_space_leaves_what_it_does_not_reach`]).
 #[test]
-fn a_chamfer_running_into_two_earlier_ones_cuts_its_half_space() {
+fn a_chamfer_running_into_two_earlier_ones_takes_what_lies_beyond_it() {
     use solidcore_ops::BooleanOp;
     all_fixes();
     let gap = make_box([20.0, -1.0, 5.0], [3.0, 12.0, 6.0]).unwrap();
     let wall = make_box([5.0, 5.0, 10.0], [15.0, 5.0, 10.0]).unwrap();
+    let post = solidcore_ops::make_cylinder([10.0, 2.2, 9.0], 0.2, 6.0).unwrap();
     let want = 40.0 - 4.0 * (0.64 - 0.576 + 0.512 / 3.0);
     for (what, b) in [
         ("block", block_with(20.0, None)),
         ("U", block_with(30.0, Some((gap, BooleanOp::Subtract)))),
         ("wall", block_with(20.0, Some((wall, BooleanOp::Union)))),
+        ("post", block_with(20.0, Some((post, BooleanOp::Union)))),
     ] {
         let before = b.volume(1e-12).unwrap();
         let shells = b.to_record().unwrap().0.shells.len();
@@ -2015,8 +2084,7 @@ fn a_chamfer_running_into_two_earlier_ones_cuts_its_half_space() {
 /// The half-space cut takes only what the picked edge's chamfer takes, so it is not made where the
 /// part is not convex all along the edge's line, and the executives' refusal stands, the body as it
 /// was: under a post on the chamfer's band, square or round, which the cut left floating as a piece
-/// of its own, a round one also half on the band, which the cut left overhanging, and only touching
-/// its far line; across a groove past the edge's end, shallower than the chamfer, where the cut
+/// of its own, a round one also half on the band, which the cut left overhanging; across a groove past the edge's end, shallower than the chamfer, where the cut
 /// ran on under the groove and took the edge beyond it, which nobody picked; and past a step down at
 /// the edge's end, lower than the chamfer reaches, where it took the lower block's edge.
 #[test]
@@ -2040,10 +2108,6 @@ fn a_chamfer_is_not_cut_as_its_half_space_under_a_post_or_past_a_groove_or_a_ste
         (
             "round post across the chamfer's far line",
             block_with(20.0, Some((pin(2.0), BooleanOp::Union))),
-        ),
-        (
-            "round post touching the chamfer's far line",
-            block_with(20.0, Some((pin(2.2), BooleanOp::Union))),
         ),
         (
             "groove 0.5",

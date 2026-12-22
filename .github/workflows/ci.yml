@@ -137,6 +137,9 @@ env:
   # `warm`); every other run mounts a clone of main's latest and never writes back.
   # scripts/ci/warm_target.py marks the files that differ from the tree the disk was built from,
   # so Cargo rebuilds only those crates and their dependents. Change this to start every disk afresh.
+  # rust-cache cleans the target directory it knows before it saves, even with cache-targets off, which
+  # deleted our crates and the index from the disk after every change of dependencies: each of these
+  # jobs points it at target/not-cached, which does not exist.
   WARM_TARGET: target-v1
   # sccache's server stops after 10 idle minutes by default, so the statistics printed after
   # the tests (often longer than that) came from a new, empty server.
@@ -917,6 +920,7 @@ jobs:
       # The registry and git checkouts only: target/ is on the disk above.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
+          workspaces: ". -> target/not-cached"
           key: quick-compile
           cache-targets: "false"
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
@@ -954,6 +958,7 @@ jobs:
       # The registry and git checkouts only: target/ is on the disk above.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
+          workspaces: ". -> target/not-cached"
           key: native-clippy
           cache-targets: "false"
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
@@ -1027,6 +1032,7 @@ jobs:
       # The registry and git checkouts only: target/ is on the disk above.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
+          workspaces: ". -> target/not-cached"
           key: native-shared
           cache-targets: "false"
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
@@ -1191,6 +1197,7 @@ jobs:
       # The registry and git checkouts only: target/ is on the disk above.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
+          workspaces: ". -> target/not-cached"
           key: native-tests
           cache-targets: "false"
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
@@ -1950,6 +1957,7 @@ jobs:
       # The registry and git checkouts only: target/ is on the disk above.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
+          workspaces: ". -> target/not-cached"
           key: no-usage-stats
           cache-targets: "false"
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
@@ -2487,7 +2495,7 @@ jobs:
       # The registry and git checkouts only: solidcore/bin (its target-dir) is on the disk above.
       - uses: Swatinem/rust-cache@6323deb102c322ba6fcbdcafc7e3dddab59af2b6 # v2.9.2
         with:
-          workspaces: "solidcore -> bin"
+          workspaces: "solidcore -> bin/not-cached"
           key: solidcore-tests
           cache-targets: "false"
           save-if: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/develop' }}
