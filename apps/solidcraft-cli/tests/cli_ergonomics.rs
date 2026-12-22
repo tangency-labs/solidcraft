@@ -497,3 +497,20 @@ fn a_run_leaves_the_step_import_it_converted_for_the_next_one() {
     let kept = std::fs::read_dir(&cache).unwrap().flatten().filter(|e| e.path().extension().is_some_and(|x| x == "step-import")).count();
     assert_eq!(kept, 1, "the import is kept when the run has ended");
 }
+
+#[test]
+fn icon_size_that_is_not_a_whole_number_in_range_is_refused_instead_of_replaced() {
+    let scratch = Scratch::new("icon-size");
+    let png = scratch.0.join("icon.png");
+    for size in ["abc", "99999", "7", "-5", "1.5", ""] {
+        let output = cli().arg("icon").arg("--out").arg(&png).args(["--size", size]).output().unwrap();
+        assert!(!output.status.success(), "--size `{size}` was accepted");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(stderr.contains("--size must be a whole number of pixels from 8 to 2048"), "--size `{size}`: {stderr}");
+        assert!(!png.exists(), "--size `{size}` still wrote a file");
+    }
+    let output = cli().arg("icon").arg("--out").arg(&png).args(["--size", "64"]).output().unwrap();
+    assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+    let bytes = std::fs::read(&png).unwrap();
+    assert_eq!(u32::from_be_bytes(bytes[16..20].try_into().unwrap()), 64);
+}

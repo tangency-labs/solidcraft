@@ -1079,6 +1079,14 @@ pub use solidcraft_kernel_api::hlr::OUTLINE_TRIM_SAMPLES;
 /// surfaces at about 2 ms for a sphere face (#22556).
 pub const FACE_AREA_ACCURACY: f64 = 1e-8;
 
+/// The relative accuracy [`Body::face_centroid`], and so [`Body::faces`], asks solidcore for.
+/// The face list integrates every face of a body, so this one is coarser than
+/// [`FACE_AREA_ACCURACY`]: on a plate with four modeled M6x0.5 threads (258 faces, 108 of them
+/// cylinder strips between helical trims), every face's area and centroid at 1e-6 matched the
+/// 1e-8 values within 3e-15 relative and 4e-15 mm, in a seventh of the time (0.73 s against
+/// 4.9 s for all of them); 1e-5 to 1e-3 were no faster (#34711).
+pub const FACE_CENTROID_ACCURACY: f64 = 1e-6;
+
 impl Body {
     /// Whether this body's lazily placed record has been moved: a placement's geometry was
     /// needed exactly ([`crate::ops::transform_matrix`]). Derived from the move's own state, so
@@ -2652,6 +2660,42 @@ impl Body {
             .min_by(|a, b| a.0.total_cmp(&b.0))
     }
 
+    /// [`Body::face_at`] for each point in order, sharing a kernel pass across points.
+    /// A missing face is a `None` *entry*. An outer `None` asks the caller to use `face_at`
+    /// individually: the batch failed, or another kernel holds the body and must answer first.
+    pub fn try_faces_at(&self, points: &[Vec3], tol: f64) -> Option<Vec<Option<usize>>> {
+        if self.held_body().is_some() || points.iter().any(|p| !p.is_finite()) {
+            return None;
+        }
+        let form = self.ops_body()?;
+        let (ops, order) = &*form;
+        // The kernel returns a dense row per face. Bound the temporary matrix to 256k
+        // distances (or one point's column on a larger body), even on a large pattern.
+        let batch = (262_144 / order.faces.len().max(1)).clamp(1, 1024);
+        let mut out = Vec::with_capacity(points.len());
+        for chunk in points.chunks(batch) {
+            let at: Vec<_> = chunk.iter().map(|p| [p.x, p.y, p.z]).collect();
+            let rows = ops.face_distances_within(order, &at, tol).ok()?;
+            if rows.len() != order.faces.len() || rows.iter().any(|row| row.len() != chunk.len()) {
+                return None;
+            }
+            // As in face_and_dist_at, a tie keeps the first face in record order.
+            let mut nearest = vec![None; chunk.len()];
+            for (face, row) in rows.into_iter().enumerate() {
+                for (best, distance) in nearest.iter_mut().zip(row) {
+                    if let Some(d) = distance
+                        && d <= tol
+                        && best.as_ref().is_none_or(|(old, _)| d.total_cmp(old).is_lt())
+                    {
+                        *best = Some((d, face));
+                    }
+                }
+            }
+            out.extend(nearest.into_iter().map(|hit| hit.map(|(_, face)| face)));
+        }
+        Some(out)
+    }
+
     /// Each face's box, in face order ([`solidcore_ops::Body::face_boxes`]): a point further
     /// than `r` from a face's box is further than `r` from the face by [`crate::point_closest`].
     /// `None` for a mesh body, or one the kernel can't take or box.
@@ -3979,8 +4023,8 @@ impl Body {
     }
 
     /// [`Body::mesh`]'s triangles at `t`, for a caller that reads only the triangles and the face
-    /// of each ([`Body::faces`]): the same triangles to the bit, without the display edges'
-    /// flags ([`Body::flag_mesh_edges`]), which only drawing reads. Those flags measured each
+    /// of each ([`Body::mesh_face_centres`]): the same triangles to the bit, without the display
+    /// edges' flags ([`Body::flag_mesh_edges`]), which only drawing reads. Those flags measured each
     /// edge's faces along it, as much as planning the faces on a threaded body: a naming pass
     /// asking for its faces' centres paid for them on a mesh nothing draws. A mesh already kept
     /// is read as it is. Only for a body meshed from its own plan
@@ -4573,40 +4617,69 @@ impl Body {
         })
     }
 
-    /// Faces with area and centroid.
-    pub fn faces(&self, tol: f64) -> Result<Vec<FaceInfo>> {
+    /// Face properties in canonical order. Areas and centroids are integrated over the trimmed
+    /// B-rep at [`FACE_CENTROID_ACCURACY`], and planar normals come from the faces' geometry and
+    /// orientation. A mesh body gives one face measured on its stored facets. The chord argument
+    /// is retained for callers and has no effect on either measurement.
+    ///
+    /// An unmeasurable face retains its index with zero area, a zero centroid and no normal.
+    /// A partition still has its area and centroid. Cancellation and body-level errors, such as
+    /// a refused canonical export from another kernel, propagate.
+    pub fn faces(&self, _tol: f64) -> Result<Vec<FaceInfo>> {
+        if crate::watch::stopped() {
+            return Err(KernelError::Stopped("face measurement cancelled".into()));
+        }
+        let body = self.own().unwrap_or(self);
+        if let Some((points, triangles)) = body.triangle_mesh() {
+            return crate::meshbody::face_info(points, triangles).map(|face| vec![face]);
+        }
+        body.require_brep("faces")?;
+        let form = body.exact_form("faces")?;
+        let (ops, order) = &*form;
+        guard("faces", || {
+            crate::watch::under_stop(|| {
+                (0..body.record.faces.len())
+                    .map(|index| {
+                        if crate::watch::stopped() {
+                            return Err(KernelError::Stopped("face measurement cancelled".into()));
+                        }
+                        let unmeasured = FaceInfo { index, area: 0.0, centroid: Vec3::ZERO, plane_normal: None };
+                        let (area, centroid) = match body.face_centroid(index) {
+                            Ok(Some(measured)) => measured,
+                            Err(error @ KernelError::Stopped(_)) => return Err(error),
+                            Ok(None) | Err(_) => return Ok(unmeasured),
+                        };
+                        let plane_normal = match ops.face_plane_normal(order, index) {
+                            Ok(normal) => normal.map(|normal| v3(normal.value)),
+                            // A partition has area but no outward side.
+                            Err(solidcore_ops::Error::Unsupported(_)) => None,
+                            Err(error) if ops_stopped(&error) => return Err(ops_failure("flat face normal", error)),
+                            Err(_) => return Ok(unmeasured),
+                        };
+                        Ok(FaceInfo { index, area, centroid, plane_normal })
+                    })
+                    .collect()
+            })
+        })
+    }
+
+    /// Each face's centre on the mesh at chord `tol`, in face order: only for numbering the pieces
+    /// of one face, whose saved numbers were given by these centres. Where the pieces spread as far
+    /// along two axes the last bits decide the order, so an exact centroid would renumber them
+    /// (#34710). For where a face is, ask [`Body::faces`]. A face without triangles is at the origin.
+    pub fn mesh_face_centres(&self, tol: f64) -> Result<Vec<Vec3>> {
         let t = MeshTolerance::chord(tol);
         // A body whose mesh is not its own plan's (a mesh body, one another kernel holds, a placed
         // copy, one keeping its meshes) is meshed as [`Body::mesh`] meshes it.
         let m = if self.mesh_flagged_for_itself() { self.triangles(&t)? } else { self.mesh(&t)? };
-        let nf = self.face_count();
-        let mut acc: Vec<(f64, Vec3, Vec3, bool)> = vec![(0.0, Vec3::ZERO, Vec3::ZERO, true); nf];
-        for (t, f) in m.triangles.iter().zip(&m.tri_face) {
-            let Some([a, b, c]) = m.tri(t) else { continue };
-            let cr = (b - a).cross(c - a);
-            let ar = cr.len() * 0.5;
-            if let Some(slot) = acc.get_mut(*f as usize) {
-                slot.0 += ar;
-                slot.1 += (a + b + c) * (ar / 3.0);
-                if let Some(n) = cr.normalized() {
-                    if slot.2 == Vec3::ZERO {
-                        slot.2 = n;
-                    } else if slot.2.dot(n) < 1.0 - 1e-6 {
-                        slot.3 = false;
-                    }
-                }
+        let mut of_face = vec![Vec::new(); self.face_count()];
+        for (triangle, face) in m.triangle_indices().iter().zip(&m.tri_face) {
+            if let Some(triangles) = of_face.get_mut(*face as usize) {
+                triangles.push(*triangle);
             }
         }
-        Ok(acc
-            .into_iter()
-            .enumerate()
-            .map(|(index, (area, c, n, planar))| FaceInfo {
-                index,
-                area,
-                centroid: if area > 0.0 { c / area } else { Vec3::ZERO },
-                plane_normal: (planar && n != Vec3::ZERO).then_some(n),
-            })
-            .collect())
+        let centre = |triangles: &Vec<[u32; 3]>| cad_geom::mass::faceted_area_properties(&m.positions, triangles, || false);
+        Ok(of_face.iter().map(|triangles| centre(triangles).map_or(Vec3::ZERO, |(_, centre, _)| centre)).collect())
     }
 
     /// Index of the edge closest to `p` (by polyline distance).
@@ -4898,8 +4971,8 @@ impl Body {
 
     /// The area of face `face_index` and the centroid of that area, from its exact surface and
     /// trim: solidcore's one integration of the area and its first moments
-    /// ([`solidcore_ops::Body::face_centroid`]) at [`FACE_AREA_ACCURACY`]; no mesh. `None` for a
-    /// mesh body, an index out of range or a face of no area. Where an Offset Plane from a face
+    /// ([`solidcore_ops::Body::face_centroid`]) at [`FACE_CENTROID_ACCURACY`]; no mesh. `None` for
+    /// a mesh body, an index out of range or a face of no area. Where an Offset Plane from a face
     /// has its origin.
     ///
     /// # Errors
@@ -4914,10 +4987,10 @@ impl Body {
         if face_index >= self.record.faces.len() {
             return Ok(None);
         }
-        let found = guard("face centroid", || match body.face_centroid(order, face_index, FACE_AREA_ACCURACY) {
+        let found = guard("face centroid", || match body.face_centroid(order, face_index, FACE_CENTROID_ACCURACY) {
             Ok(c) if c.area > 0.0 => Ok(Some((c.area, Vec3::new(c.centroid[0], c.centroid[1], c.centroid[2])))),
             Ok(_) | Err(solidcore_ops::Error::Argument | solidcore_ops::Error::Refused { .. }) => Ok(None),
-            Err(e) => Err(KernelError::Failed(format!("face centroid: {e}"))),
+            Err(e) => Err(ops_failure("face centroid", e)),
         })?;
         if let Some(c) = found
             && let Ok(mut kept) = self.faces_measured.centroids.lock()

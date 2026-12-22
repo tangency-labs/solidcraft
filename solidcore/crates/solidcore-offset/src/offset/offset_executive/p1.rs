@@ -317,6 +317,10 @@ pub struct OffsetExecutive {
     /// strips whose inset is empty between their two rails (`eliminated_strip`), with the
     /// rails: the edges their neighbours' offsets are mated across.
     pub(super) eliminated_strips: BTreeMap<FaceId, [EdgeId; 2]>,
+    /// Extra rail edges from seam-split rails on eliminated spherical strips (`#34026`),
+    /// stored as `(kept_rail, extra_rail)` pairs in consecutive squeeze order so each
+    /// redundant two-valent seam vertex on the unmated offset sheet is collapsed before mating.
+    pub(super) eliminated_strip_extras: Vec<(EdgeId, EdgeId)>,
     /// Not upstream (solidcraft#19904): in a local operation, the bands the move closes
     /// (`set_eliminated_bands`), each with its two neighbours, also among
     /// [`Self::collapsed_faces`].
@@ -453,6 +457,7 @@ impl OffsetExecutive {
             collapsed_displacements: Vec::new(),
             open_collapsed_faces: Vec::new(),
             eliminated_strips: BTreeMap::new(),
+            eliminated_strip_extras: Vec::new(),
             eliminated_bands: Vec::new(),
             band_opposites: BTreeMap::new(),
             inverted_faces: BTreeSet::new(),
@@ -1530,7 +1535,7 @@ impl OffsetExecutive {
                 offset.offset_distance(),
                 brep.tolerance(),
             );
-            let (approximation, bound) = offset_sheet_surface(
+            let (approximation, bound, _) = offset_sheet_surface(
                 kernel,
                 offset,
                 approximation_tol_3d,
@@ -4603,6 +4608,28 @@ pub fn certified_offset_surface(
     // sheets are ([`offset_sheet_surface`]): an export of an imported degree-12 loft's offset spent
     // over a minute proving a net no one asked to be proved
     offset_sheet_surface(kernel, offset, tolerance, tolerance, kernel.uncertified())
+        .map(|(net, bound, _)| (net, bound))
+}
+
+/// [`certified_offset_surface`], and whether the net is its base's circles turned (#28775,
+/// `CertifiedOffset::circle_joints`): its every joint of full multiplicity, where the net is only
+/// `C0` in its parameter, is one of two kinds, and its normal turns across each exactly as the
+/// base's does. It is one of the base's circles, or a knot of the profile: a simple interior knot
+/// of a cubic profile becomes a full-multiplicity knot of the net along the profile, not an
+/// angular joint, and there the net holds the offset's one-sided derivatives (tangent continuous
+/// where the profile is, a crease only where the base's is). A general net's normal can turn at
+/// such a joint within its bound.
+///
+/// # Errors
+///
+/// Those of [`certified_offset_surface`].
+pub fn certified_offset_surface_with_joints(
+    kernel: &Kernel,
+    offset: &OffsetSurface,
+    tolerance: f64,
+) -> Result<(Surface, f64, bool)> {
+    // as [`certified_offset_surface`]: sampled with "Certify geometry" off
+    offset_sheet_surface(kernel, offset, tolerance, tolerance, kernel.uncertified())
 }
 
 /// [`certified_offset_surface`], or with `sampled` (a shell or a thicken with "Certify geometry"
@@ -4620,7 +4647,7 @@ fn offset_sheet_surface(
     tolerance: f64,
     coarsest: f64,
     sampled: bool,
-) -> Result<(Surface, f64)> {
+) -> Result<(Surface, f64, bool)> {
     // get SmOffsetSurface base (use extended surface if there is one)
     let base = offset
         .extended_base_surface()
@@ -4662,6 +4689,7 @@ fn offset_sheet_surface(
     let net =
         crate::nurbs::b_spline_surface::p1::BSplineSurface::from_nurb(made.surface.clone(), false);
     let distance = offset.offset_distance();
+    let circle_joints = made.circle_joints;
     if unproved {
         // the bound sampled, stated as it is: nothing proved to remember
         let sheet = crate::surface::offset_definition::sampled_sheet_surface(
@@ -4670,7 +4698,7 @@ fn offset_sheet_surface(
             distance,
             made.bound,
         )?;
-        return Ok((sheet, made.bound));
+        return Ok((sheet, made.bound, made.circle_joints));
     }
     // "Certify geometry" off (`Kernel::uncertified`): the bound the construction proved itself,
     // not proved again on the sheet. On: the bound the sheet's record states and its reader
@@ -4703,7 +4731,7 @@ fn offset_sheet_surface(
         distance,
         bound,
     )?;
-    Ok((sheet, bound))
+    Ok((sheet, bound, circle_joints))
 }
 
 /// The failure of p1 for `cause`, with the cause's status (that of the site it replaced).
@@ -8815,7 +8843,9 @@ mod tests {
             .unwrap()
             .first_deriv
             .unwrap();
-        assert_eq!(stalled.length(), 0.0);
+        // no speed there: what is left is the direction the use leaves the point in, at the
+        // length a zero tangent is given (#33566)
+        assert!(stalled.length() < 1e-10, "{stalled:?}");
         keep_source_tolerances(&k, &original, u, e, &mut result, u, e, 1e-6).unwrap();
         assert_eq!(edge::tolerance(&result, e).unwrap(), 5e-4);
         assert_eq!(vertex::tolerance(&result, start).unwrap(), 1e-3);
