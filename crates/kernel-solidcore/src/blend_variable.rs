@@ -490,10 +490,20 @@ mod tests {
         for radius in [1.0, 2.0] {
             crate::fillet(&body, &[at], radius).unwrap();
         }
-        fillet_variable(&body, at, start, 1.0, 2.0).unwrap();
-        let rounded = fillet_variable_points(&body, at, start, &[(0.0, 1.0), (0.5, 2.0), (1.0, 1.0)], false).unwrap();
-        assert!(measure(&rounded).unwrap().volume < measure(&body).unwrap().volume);
-        assert_eq!(rounded.unmeshed_faces(), 0);
+        let monotone = fillet_variable(&body, at, start, 1.0, 2.0).unwrap();
+        let cornered = fillet_variable_points(&body, at, start, &[(0.0, 1.0), (0.5, 2.0), (1.0, 1.0)], false).unwrap();
+        // The notch takes from the disc, over |x| <= a, the strip between y = y0 and the circle:
+        // cap = a sqrt(R² - a²) + R² asin(a / R) - 2 a y0, over a depth of 20. A round of radius
+        // at most 2 removes material only in the top ring 18 <= rho <= 20, 58 <= z <= 60.
+        let a = 2.4_f64;
+        let cap = a * (400.0 - a * a).sqrt() + 400.0 * (a / 20.0).det_asin() - 2.0 * a * 17.6;
+        let original = std::f64::consts::PI * 400.0 * 60.0 - 20.0 * cap;
+        let ring = std::f64::consts::PI * (400.0 - 324.0) * 2.0;
+        for rounded in [monotone, cornered] {
+            let volume = measure(&rounded).unwrap().volume;
+            assert!(volume > original - ring && volume < original, "{volume}");
+            assert_eq!(rounded.unmeshed_faces(), 0);
+        }
     }
 
     /// A radius through a middle point, smooth: the removed volume is the balls' union.

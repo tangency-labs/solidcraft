@@ -5,68 +5,6 @@
 use super::*;
 
 #[test]
-#[allow(clippy::disallowed_methods)] // the test's closed form, not ops geometry
-fn variable_radius_on_a_notched_cylinder_rim() {
-    use crate::boolean::{boolean, BooleanOp};
-    use crate::{make_box, make_cylinder};
-    use solidcore::kernel::UpstreamFixes;
-    use solidcore::query::api_queries::edge_closest_point;
-
-    crate::session::set_thread_fixes(UpstreamFixes::NAMES.iter().copied()).unwrap();
-    let notched = || {
-        let cylinder = make_cylinder([0.0; 3], 20.0, 60.0).unwrap();
-        let notch = make_box([-2.4, 17.6, 40.0], [4.8, 4.8, 20.0]).unwrap();
-        boolean(cylinder, notch, BooleanOp::Subtract)
-            .unwrap()
-            .unwrap()
-    };
-    let body = notched();
-    let picked = read_body("rim pick", &body, |k, b| {
-        let edges = b.edge_list();
-        let distances = edges
-            .iter()
-            .map(|&e| edge_closest_point(k, b, e, Vec3::new(0.0, -20.0, 60.0)))
-            .collect::<solidcore::Result<Vec<_>>>()?;
-        Ok(distances.iter().position(|p| p.closest.distance < 1e-9))
-    })
-    .unwrap()
-    .unwrap();
-    let start = [2.4, 19.8555, 60.0];
-    let built = fillet_variable_from(
-        &body,
-        picked,
-        start,
-        1,
-        &[0.0, 0.0, 0.5, 1.0, 1.0],
-        &[1.0, 2.0, 1.0],
-    );
-    // a failure says whether the same rim takes a law with no corner: the same edge of a
-    // fresh body, built the same way
-    if let Err(error) = built {
-        let smooth = fillet_variable_from(
-            &notched(),
-            picked,
-            start,
-            1,
-            &[0.0, 0.0, 1.0, 1.0],
-            &[1.0, 2.0],
-        );
-        panic!("1-2-1 mm: {error:?}; 1-2 mm with no corner: {smooth:?}");
-    }
-    assert!(body.is_manifold_solid().unwrap());
-    // The unrounded volume is pi R² H minus the notch: integrating the
-    // circular cap gives a sqrt(R²-a²) + R² asin(a/R) - 2 a y0.
-    // A round of radius <= 2 removes material only in the top annulus
-    // 18 <= rho <= 20, 58 <= z <= 60. This gives an independent enclosure.
-    let a = 2.4_f64;
-    let cap = a * (400.0 - a * a).sqrt() + 400.0 * (a / 20.0).asin() - 2.0 * a * 17.6;
-    let original = std::f64::consts::PI * 400.0 * 60.0 - 20.0 * cap;
-    let volume = body.volume(1e-8).unwrap();
-    let annulus = std::f64::consts::PI * (400.0 - 324.0) * 2.0;
-    assert!(volume > original - annulus && volume < original, "{volume}");
-}
-
-#[test]
 fn laws_are_checked_as_their_data() {
     assert!(law_ok(1, &[0.0, 0.0, 1.0, 1.0], &[1.0, 2.0]));
     assert!(!law_ok(1, &[0.0, 0.0, 1.0], &[1.0, 2.0]));
