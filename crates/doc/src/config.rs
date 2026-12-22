@@ -963,6 +963,10 @@ impl Document {
             let overlaps = self.configs.columns.iter().any(|c| match c {
                 Column::Suppress(fid) => features.contains(fid),
                 Column::SuppressJoint(jid) => joints.contains(jid),
+                Column::SuppressFolder(gid) => {
+                    let (gf, gj) = self.timeline_group_contents(*gid);
+                    gf.iter().any(|f| features.contains(f)) || gj.iter().any(|j| joints.contains(j))
+                }
                 _ => false,
             });
             if overlaps {
@@ -971,9 +975,19 @@ impl Document {
                 ));
             }
         }
-        let previous = self
-            .config_current(column)
-            .ok_or_else(|| DocError::Unknown(format!("configuration target `{}`", self.config_key(column))))?;
+        let mut previous =
+            self.config_current(column).ok_or_else(|| DocError::Unknown(format!("configuration target `{}`", self.config_key(column))))?;
+        if let Column::Suppress(fid) = column
+            && self.configs.rules.iter().any(|rule| {
+                rule.enabled
+                    && matches!(
+                        rule.effect,
+                        rules::RuleEffect::DriveSuppression { feature, .. } if feature == *fid
+                    )
+            })
+        {
+            previous = "false".to_string();
+        }
         let idx = self.configs.columns.len();
         self.configs.columns.push(column.clone());
         for row in &mut self.configs.rows {
@@ -1088,9 +1102,7 @@ impl Document {
                 _ => false,
             };
             if later_folder {
-                return Err(DocError::Invalid(
-                    "a later folder suppression column overrides this target; edit the folder instead".into(),
-                ));
+                return Err(DocError::Invalid("a later folder suppression column overrides this target; edit the folder instead".into()));
             }
         }
 
@@ -1117,7 +1129,7 @@ impl Document {
         }
         *self = next;
         Ok(trace)
-    }    
+    }
     /// Snapshot the design's current appearances for a Display State.
     pub fn capture_display_appearances(&self) -> DisplayAppearanceSnapshot {
         DisplayAppearanceSnapshot {
@@ -1126,11 +1138,11 @@ impl Document {
             faces: self.appearances.faces.clone(),
         }
     }
-    
+
     /// Apply a Display State's appearance snapshot onto the design. When `preserve_table_columns`
     /// is true (during configuration switching), appearances explicitly driven by configuration
     /// table columns take precedence over the display state.
-        pub fn apply_display_appearances(&mut self, snap: &DisplayAppearanceSnapshot, preserve_table_columns: bool) {
+    pub fn apply_display_appearances(&mut self, snap: &DisplayAppearanceSnapshot, preserve_table_columns: bool) {
         let driven_bodies: BTreeSet<&str> = if preserve_table_columns {
             self.configs
                 .columns
@@ -1180,15 +1192,8 @@ impl Document {
                 self.appearances.components.insert(*id, look.clone());
             }
         }
-        self.appearances
-            .faces
-            .retain(|face| driven_faces.iter().any(|target| target.matches(face)));
-        self.appearances.faces.extend(
-            snap.faces
-                .iter()
-                .filter(|&face| !driven_faces.iter().any(|target| target.matches(face)))
-                .cloned(),
-        );
+        self.appearances.faces.retain(|face| driven_faces.iter().any(|target| target.matches(face)));
+        self.appearances.faces.extend(snap.faces.iter().filter(|&face| !driven_faces.iter().any(|target| target.matches(face))).cloned());
     }
 
     /// Add a new Display State capturing `visibility` and the design's current appearances.

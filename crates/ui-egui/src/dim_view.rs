@@ -184,6 +184,7 @@ pub(super) struct Edit {
     /// A selection value was explicitly requested, even with persistent dimensions hidden.
     show_when_hidden: bool,
     scope: solidcraft_engine::doc::config::ConfigEditScope,
+    scope_explicit: bool,
 }
 
 /// A new [`Edit::opened`].
@@ -519,6 +520,7 @@ fn open_draft(param: String, expr: String, draft: DimensionDraft) {
             naming: None,
             show_when_hidden: false,
             scope: Default::default(),
+            scope_explicit: false,
         })
     });
     PLACEMENT.with(|preview| *preview.borrow_mut() = None);
@@ -567,6 +569,7 @@ pub fn begin_live(app: &mut SolveApp, entities: Vec<String>, pointer: Option<Pos
             naming: None,
             show_when_hidden: false,
             scope: Default::default(),
+            scope_explicit: false,
         })
     });
     PLACEMENT.with(|preview| *preview.borrow_mut() = None);
@@ -1287,6 +1290,7 @@ fn open_model(app: &mut SolveApp, d: ModelDim) -> bool {
             naming: None,
             show_when_hidden: false,
             scope: Default::default(),
+            scope_explicit: false,
         })
     });
     true
@@ -1411,6 +1415,7 @@ fn open_drawn_editor(app: &mut SolveApp, d: Drawn, show_when_hidden: bool) -> bo
             naming: None,
             show_when_hidden,
             scope: Default::default(),
+            scope_explicit: false,
         })
     });
     true
@@ -1444,6 +1449,7 @@ pub(crate) fn edit_sheet_text(target: SheetText, title: &str, text: String, at: 
             naming: None,
             show_when_hidden: false,
             scope: Default::default(),
+            scope_explicit: false,
         })
     });
 }
@@ -1554,7 +1560,8 @@ fn dimension_value_or_definition(
     let name = typed.trim();
     let definition = format!("{name} = 1");
     if solidcraft_engine::doc::expr::definition(&definition).is_none_or(|(n, _)| n != name)
-        || doc.user_parameter_namespace(name).ok().flatten().is_some()
+        || doc.user_parameter_namespace(name).is_err()
+        || doc.free_param_name(name) != name
         || doc.param(name).is_some()
         || doc.text_param(name).is_some()
         || doc.is_driven_param(name)
@@ -1649,10 +1656,12 @@ fn scoped_value_command(
     param: &str,
     typed: &str,
     scope: &solidcraft_engine::doc::config::ConfigEditScope,
+    scope_explicit: bool,
 ) -> (&'static str, serde_json::Value) {
     use solidcraft_engine::doc::config::ConfigEditScope;
     let is_rename = solidcraft_engine::doc::expr::definition(typed).is_some();
-    let use_scoped = !is_rename && !app.session.doc.configs.rows.is_empty() && !matches!(scope, ConfigEditScope::AllConfigurations);
+    let use_scoped =
+        !is_rename && !app.session.doc.configs.rows.is_empty() && (scope_explicit || !matches!(scope, ConfigEditScope::AllConfigurations));
     if use_scoped {
         let change = value_change(app, param, typed);
         ("config.scoped_edit", json!({ "param": param, "expression": change["expression"], "scope": scope }))
@@ -2477,6 +2486,7 @@ pub fn edit_param(app: &SolveApp, param: &str) {
             naming: None,
             show_when_hidden: false,
             scope: Default::default(),
+            scope_explicit: false,
         })
     });
 }
@@ -2950,9 +2960,9 @@ fn edit_box(app: &mut SolveApp, ctx: &egui::Context) {
                         && crate::browser::config_scope_selector(app, ui, "dim_view_config_scope", &mut e.scope);
                     let scope_popup_open = has_scope && egui::Popup::is_any_open(ctx);
                     if has_scope && e.scope != scope_before {
+                        e.scope_explicit = true;
                         r.request_focus();
                     }
-
                     if let Some(live) = e.live.as_mut() {
                         live.typed |= r.changed() || completed;
                     }
@@ -3131,7 +3141,7 @@ fn settle(app: &mut SolveApp, mut e: Edit, done: Option<bool>, escaped: bool) {
                 make_driving(app, constraint, &submitted)
             } else {
                 let serial = crate::operations::serial();
-                let (cmd_id, change) = scoped_value_command(app, &e.param, &submitted, &e.scope);
+                let (cmd_id, change) = scoped_value_command(app, &e.param, &submitted, &e.scope, e.scope_explicit);
                 let result = app.run_heavy_as(cmd_id, change, serial);
                 if app.heavy_waiting(serial) {
                     app.dim_waiting.push(Waiting { serial, edit: e });
@@ -3420,7 +3430,16 @@ pub fn placement_dimension_preview(app: &SolveApp) -> Option<solidcraft_engine::
 pub fn drawn() -> Vec<(String, Pos2)> {
     DRAWN.with(|d| d.borrow().iter().map(|x| (x.id.clone(), x.text.center())).collect())
 }
-
+#[test]
+fn namespace_quick_create_checks_the_destination_in_both_editors() {
+    let mut doc = solidcraft_engine::doc::Document::new("test");
+    doc.create_parameter_group("servo", None, true).unwrap();
+    for (name, valid) in [("servo.depth", true), ("missing.depth", false), ("servo", false)] {
+        let error = format!("unknown parameter `{name}`");
+        assert_eq!(crate::tool_form::unknown_variable(&doc, Some(&error)).is_some(), valid);
+        assert_eq!(dimension_value_or_definition(&doc, &doc, "d1", name, Some("5 mm")), if valid { "servo.depth = 5 mm" } else { name });
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

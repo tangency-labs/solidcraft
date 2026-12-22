@@ -1034,7 +1034,7 @@ fn activation(s: &mut Session, p: &Value, failures: Failures) -> Result<ConfigAc
     s.model.unprime_after(offered);
     settled?;
     if s.doc.configs.link_display_states
-    && let Some(cfg_id) = s.doc.configs.active_row().map(|r| r.id)
+        && let Some(cfg_id) = s.doc.configs.active_row().map(|r| r.id)
     {
         let ds_id = s
             .doc
@@ -1053,7 +1053,6 @@ fn activation(s: &mut Session, p: &Value, failures: Failures) -> Result<ConfigAc
             s.doc_mut().configs.active_display_state = None;
         }
     }
-
 
     s.config_baseline = Some((s.document_id.clone(), s.doc.clone()));
     // The row now active is built in the model itself; the one left is kept, with the one before.
@@ -1259,17 +1258,25 @@ fn scoped_edit(s: &mut Session, p: &Value) -> Result<Value> {
         ScopedConfigEdit::Param { name, expr } => Some((name.clone(), expr.clone())),
         _ => None,
     };
+    let covers_all = matches!(&scope, solidcraft_doc::config::ConfigEditScope::AllConfigurations)
+        || s.doc.configs.rows.len() <= 1
+        || matches!(
+            &scope,
+            solidcraft_doc::config::ConfigEditScope::Specify { rows }
+                if s.doc.configs.rows.iter().all(|r| rows.contains(&r.id))
+        );
     let solved = s.solved_sketches();
     let before = s.doc.clone();
-    s.doc_mut().apply_scoped_config_edit(edit, scope).map_err(|e| bad(cmd, e.to_string()))?;
+    s.doc_mut().apply_scoped_config_edit(edit, scope.clone()).map_err(|e| bad(cmd, e.to_string()))?;
     if touches_live
+        && covers_all
         && let Some((name, expr)) = &param_edit
         && let Some(flipped) = super::parameters::normalize_negative_dimension(s, name, expr)
+        && let Err(err) = s.doc_mut().apply_scoped_config_edit(ScopedConfigEdit::Param { name: name.clone(), expr: flipped }, scope)
     {
-        let _ = s.doc_mut().apply_scoped_config_edit(
-            ScopedConfigEdit::Param { name: name.clone(), expr: flipped },
-            solidcraft_doc::config::ConfigEditScope::ThisConfiguration,
-        );
+        s.doc = before;
+        s.refresh();
+        return Err(bad(cmd, err.to_string()));
     }
     if let Err(err) = s.settle_value_edit(&solved) {
         s.doc = before;
@@ -1465,7 +1472,6 @@ fn display_state(s: &mut Session, p: &Value) -> Result<Value> {
                     doc.configs.active_display_state = None;
                 }
             }
-
         }
         if p.get("name").is_none() {
             return display_state_reply(s, cmd);
@@ -1530,6 +1536,7 @@ fn display_state(s: &mut Session, p: &Value) -> Result<Value> {
     if existing_id.is_some() {
         return Err(bad(cmd, format!("display state `{name}` already exists")));
     }
+    save_active_display_state(s);
     let owner = s.doc.configs.link_display_states.then_some(active_cfg).flatten();
     let (vis, app_snap) = if let Some(from_val) = p.get("from").filter(|v| !v.is_null()) {
         let from_key = RowKey::read(from_val).ok_or_else(|| bad(cmd, "`from` must be a display state name or id"))?;

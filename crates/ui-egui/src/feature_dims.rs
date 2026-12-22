@@ -103,6 +103,7 @@ struct Edit {
     at: Pos2,
     focused: bool,
     scope: solidcraft_engine::doc::config::ConfigEditScope,
+    scope_explicit: bool,
 }
 
 /// What one model view drew: each view (a tile of a split layout) keeps its own, so a click is
@@ -618,7 +619,16 @@ pub(crate) fn click(app: &mut SolveApp, pos: Pos2) -> bool {
             _ => s.input.expression.clone(),
         };
         EDIT.with(|e| {
-            *e.borrow_mut() = Some(Edit { feature, opened: text.clone(), text, input: s.input, at, focused: false, scope: Default::default() })
+            *e.borrow_mut() = Some(Edit {
+                feature,
+                opened: text.clone(),
+                text,
+                input: s.input,
+                at,
+                focused: false,
+                scope: Default::default(),
+                scope_explicit: false,
+            })
         });
         return true;
     }
@@ -739,6 +749,7 @@ fn edit_box(app: &mut SolveApp, ui: &egui::Ui, feature: u64) {
                 let has_scope = crate::browser::config_scope_selector(app, ui, "feature_dim_config_scope", &mut edit.scope);
                 let scope_popup_open = has_scope && egui::Popup::is_any_open(&ctx);
                 if has_scope && edit.scope != scope_before {
+                    edit.scope_explicit = true;
                     r.request_focus();
                 }
 
@@ -762,7 +773,7 @@ fn edit_box(app: &mut SolveApp, ui: &egui::Ui, feature: u64) {
         let is_rename = solidcraft_engine::doc::expr::definition(&text).is_some();
         let use_scoped = !is_rename
             && !app.session.doc.configs.rows.is_empty()
-            && !matches!(edit.scope, solidcraft_engine::doc::config::ConfigEditScope::AllConfigurations);
+            && (edit.scope_explicit || !matches!(edit.scope, solidcraft_engine::doc::config::ConfigEditScope::AllConfigurations));
         let res = if use_scoped {
             app.run("config.scoped_edit", json!({ "param": edit.input.name, "expression": text, "scope": edit.scope }))
         } else {

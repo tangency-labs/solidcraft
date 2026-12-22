@@ -444,6 +444,16 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     crate::ui_kit::text(ui, error, crate::ui_kit::Text::Report("dimension_error", true));
                 }
                 let create = super::create_variable_button(ui, e.create_variable.as_ref());
+                let scope_before = e.scope.clone();
+                let has_scope = e.sheet.is_none()
+                    && e.draft.is_none()
+                    && e.driven.is_none()
+                    && crate::browser::config_scope_selector(app, ui, "dim_win_config_scope", &mut e.scope);
+                let scope_popup_open = has_scope && egui::Popup::is_any_open(ctx);
+                if has_scope && e.scope != scope_before {
+                    e.scope_explicit = true;
+                    r.request_focus();
+                }
                 // The user parameters the value names, each in its own field (#16319).
                 let row_state = parameter_fields(app, ui, id, width, e, &rows, row_error.is_some());
                 if !rows.is_empty() {
@@ -478,7 +488,7 @@ pub(super) fn show(app: &mut SolveApp, ctx: &egui::Context, e: &mut Edit, at: Po
                     || (lost_or_outside_press && press_on_reference)
                     || (left && pointer_pos.is_some_and(super::over_orientation_control))
                 {
-                    if !r.has_focus() {
+                    if !scope_popup_open && !r.has_focus() {
                         r.request_focus();
                     }
                     None
