@@ -110,12 +110,7 @@ struct Body<'a> {
 /// The triangles `body` is drawn with, for the coloured pieces; nothing is decided with them.
 fn display_triangles(body: &ModelBody) -> Vec<Tri> {
     let mesh = body.mesh();
-    let at = |i: u32| mesh.positions.get(i as usize).copied();
-    mesh.triangles
-        .iter()
-        .filter_map(|&[i, j, k]| Some([at(i)?, at(j)?, at(k)?]))
-        .filter(|t| t.iter().all(|p| p.x.is_finite() && p.y.is_finite() && p.z.is_finite()))
-        .collect()
+    mesh.triangle_indices().iter().filter_map(|t| mesh.tri(t)).filter(|t| t.iter().all(|p| p.is_finite())).collect()
 }
 
 /// The bodies of one version, grouped by name, each measured on its exact faces. `label` names
@@ -147,6 +142,9 @@ fn bodies<'a>(models: &'a [ModelBody], label: &str, limited: &mut bool) -> Resul
             area += at.area;
             weighted += at.centroid * at.area;
             bbox = bbox.union(&at.bbox);
+        }
+        if !(volume.is_finite() && area.is_finite()) {
+            return Err(format!("version {label}: body \"{name}\" is too big to measure"));
         }
         let centroid = if area > 0.0 { weighted / area } else { bbox.center() };
         out.push(Body { name: name.to_string(), models, tris, volume, area, centroid, bbox });
