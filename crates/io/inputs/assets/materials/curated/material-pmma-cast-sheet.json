@@ -1,0 +1,153 @@
+{
+  "id": "material-pmma-cast-sheet",
+  "look": "appearance-glass-clear",
+  "card": {
+    "schema_version": 2,
+    "designation": "PMMA (cast sheet)",
+    "family": "polymer",
+    "description": "Cast acrylic sheet: PLEXIGLAS GS, colourless grades 0F00 and 0Z09. The table gives typical values at 23 °C and 50 % relative humidity. The sheet is the maker's own; the copy linked is hosted by a distributor.\nHeat deflection is left off because the sheet prints two values for the two grades. Compressive yield stress is left off because its row prints no unit.",
+    "designations": [
+      "PLEXIGLAS GS"
+    ],
+    "sources": [
+      {
+        "id": "PX-2111",
+        "title": "POLYVANTIS GmbH, \"TECHNICAL INFORMATION PLEXIGLAS® Solid sheet, block, multi-skin sheet, corrugated sheet, tube and rod\", Ref. No. 211-1, 04/25",
+        "kind": "public_reference",
+        "license": "Facts cited from POLYVANTIS GmbH's public page; the page is not copied or redistributed.",
+        "reference": "https://www.voskunststoffen.nl/files/166151/datasheet%20plexiglas%20XT%20GS.pdf"
+      }
+    ],
+    "properties": [
+      {
+        "data": {
+          "kind": "density",
+          "kg_m3": 1190
+        },
+        "source_id": "PX-2111",
+        "conditions": {
+          "temperature_k": 296.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"PLEXIGLAS® GS\" column (cast sheet); row \"Density ρ\", ISO 1183; 1.19 g/cm³",
+          "method": "ISO 1183"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "tensile_strength",
+          "pa": 80000000.0
+        },
+        "source_id": "PX-2111",
+        "conditions": {
+          "temperature_k": 296.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"PLEXIGLAS® GS\" column (cast sheet); row \"Tensile strength σM\", 23 °C sub-row",
+          "method": "ISO 527-2/1B/5"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "elongation_break",
+          "ratio": 0.055
+        },
+        "source_id": "PX-2111",
+        "conditions": {
+          "temperature_k": 296.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"PLEXIGLAS® GS\" column (cast sheet); row \"Elongation at break εB\", 5.5 %",
+          "method": "ISO 527-2/1B/5"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "tensile_modulus",
+          "pa": 3300000000.0
+        },
+        "source_id": "PX-2111",
+        "conditions": {
+          "temperature_k": 296.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"PLEXIGLAS® GS\" column (cast sheet); row \"Modulus of elasticity Et (short-term value)\"",
+          "method": "ISO 527-2/1B/1"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "flexural_strength",
+          "pa": 115000000.0
+        },
+        "source_id": "PX-2111",
+        "conditions": {
+          "temperature_k": 296.15,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"PLEXIGLAS® GS\" column (cast sheet); row \"Flexural strength σbB\", specimen 80 x 10 x 4 mm3",
+          "method": "ISO 178"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "thermal_expansion",
+          "per_k": [
+            7e-05,
+            7e-05,
+            7e-05
+          ],
+          "axes": "material123"
+        },
+        "source_id": "PX-2111",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"PLEXIGLAS® GS\" column (cast sheet); \"Coefficient of linear thermal expansion α for 0 – 50 °C\"",
+          "method": "DIN 53752-A"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "thermal_conductivity",
+          "w_m_k": [
+            0.19,
+            0.19,
+            0.19
+          ],
+          "axes": "material123"
+        },
+        "source_id": "PX-2111",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"PLEXIGLAS® GS\" column (cast sheet); row \"Thermal conductivity λ\", 0.19 W/mK; no temperature printed in the row",
+          "method": "DIN 52612"
+        },
+        "basis": "typical"
+      },
+      {
+        "data": {
+          "kind": "specific_heat",
+          "j_kg_k": 1470
+        },
+        "source_id": "PX-2111",
+        "conditions": {
+          "temperature_k": null,
+          "moisture_dry_basis_kg_kg": null,
+          "strain_rate_per_s": null,
+          "state": "\"PLEXIGLAS® GS\" column (cast sheet); row \"Specific heat c\", printed 1.47 J/gK; no temperature printed in the row"
+        },
+        "basis": "typical"
+      }
+    ]
+  }
+}
