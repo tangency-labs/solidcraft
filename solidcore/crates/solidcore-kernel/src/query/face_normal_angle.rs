@@ -1283,9 +1283,6 @@ mod tests {
             let len = det::sqrt(1.0 + slope * slope);
             for swap in [false, true] {
                 for (a0, a1) in [(0.0, 90.0), (30.0, 60.0), (10.0, 200.0)] {
-                    // which of the two uses faces away from the axis: read along the axis, where
-                    // the two senses' angles differ, and the same from every other direction
-                    let mut outward_first = None;
                     for d in [
                         Vec3::Z,
                         Vec3::X,
@@ -1320,12 +1317,11 @@ mod tests {
                         }
                         let lo = angles.iter().copied().fold(PI, f64::min);
                         let hi = angles.iter().copied().fold(0.0, f64::max);
-                        let [one, other] =
-                            arc_sheet_intervals(&mut k, Surface::from(cone), d, 0.01);
-                        let first = *outward_first
-                            .get_or_insert((one[0] - lo).abs() < (other[0] - lo).abs());
-                        let (out, inward) = if first { (one, other) } else { (other, one) };
-                        for (got, want) in [(out, [lo, hi]), (inward, [PI - hi, PI - lo])] {
+                        let got = arc_sheet_intervals(&mut k, Surface::from(cone), d, 0.01);
+                        // the two senses in the helper's order, the least angle first
+                        let mut want = [[lo, hi], [PI - hi, PI - lo]];
+                        want.sort_by(|x, y| x[0].total_cmp(&y[0]));
+                        for (got, want) in got.into_iter().zip(want) {
                             assert!(
                                 (got[0] - want[0]).abs() < 1e-7 && (got[1] - want[1]).abs() < 1e-7,
                                 "{r0} {r1} {swap} [{a0}, {a1}] {d:?}: {got:?}, want {want:?}"
