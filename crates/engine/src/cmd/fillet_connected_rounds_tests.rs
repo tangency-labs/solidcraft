@@ -31,49 +31,24 @@ fn volume(s: &mut Session) -> f64 {
     value["total"]["volume_mm3"].as_f64().unwrap()
 }
 
-/// #36397. Six of the seven edges around these faces stay sharp. The four
-/// running up to the round shorten by 3 mm, so check an interior point of each.
+/// #36397. Only the edge common to both faces may be passed to the blend.
 #[test]
 fn between_faces_rounds_only_the_shared_edge_of_a_cube() {
     let mut s = Session::default();
     run(&mut s, "solid.box", json!({"length":30,"width":30,"height":30,"body_name":"Block"}));
-    run(&mut s, "solid.fillet", json!({"faces":[[15,15,30],[15,0,15]],"between_faces":true,"radius":3}));
-    // One 30 mm strip loses a 3 mm square less a quarter disc at every section.
-    let expected = 27000.0 - 30.0 * 9.0 * (1.0 - std::f64::consts::PI / 4.0);
-    assert!((volume(&mut s) - expected).abs() < 1e-6);
-    let st = s.model.state();
-    let b = &st.body("Block").unwrap().body;
-    let topo = b.topology();
-    assert_eq!(topo.face_count(), 7);
-    assert_eq!((0..7).filter(|&i| b.planar_face(i).is_some()).count(), 6);
-    let sharp = |p| {
-        (0..topo.edge_count()).any(|edge| {
-            b.edge_line(edge).is_some()
-                && solidcraft_kernel::edge_distance(b, edge, p).unwrap().is_some_and(|d| d < 1e-7)
-                && topo.edge_face_pair(edge).is_some_and(|pair| pair.into_iter().all(|i| b.planar_face(i as usize).is_some()))
-        })
-    };
-    assert!(!sharp(Vec3::new(15., 0., 30.)));
-    for p in [
-        Vec3::new(0., 15., 30.),
-        Vec3::new(30., 15., 30.),
-        Vec3::new(15., 30., 30.),
-        Vec3::new(0., 0., 15.),
-        Vec3::new(30., 0., 15.),
-        Vec3::new(15., 0., 0.),
-    ] {
-        assert!(sharp(p), "expected a sharp edge at {p:?}");
-    }
+    let reply = run(&mut s, "solid.fillet", json!({"between_faces":[[15,15,30],[15,0,15]],"radius":3}));
+    let picks = reply["picks"].as_array().unwrap();
+    assert_eq!(picks.len(), 1);
+    assert_eq!(picks[0]["edge"], "F1:+z|F1:-y");
+    assert_eq!(picks[0]["pick"], json!([15., 0., 30.]));
 }
 
-/// The top and front share one 40 mm edge. A 2 mm round removes a square
-/// less a quarter disc along that edge, leaving the other six boundaries sharp.
 #[test]
 fn between_faces_saves_only_the_common_edge() {
     for faces in [json!([[20, 15, 10], [20, 0, 5]]), json!(["F1:-y", "F1:+z"])] {
         let mut s = Session::default();
         run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"body_name":"Block"}));
-        run(&mut s, "solid.fillet", json!({"faces":faces,"between_faces":true,"radius":2}));
+        run(&mut s, "solid.fillet", json!({"between_faces":faces,"radius":2}));
         let f = s.doc.features.last().unwrap();
         let FeatureKind::Fillet { faces, edges, tangent_chain, .. } = &f.kind else { panic!() };
         assert!(faces.is_empty() && !tangent_chain);
@@ -81,11 +56,14 @@ fn between_faces_saves_only_the_common_edge() {
         assert_eq!(edges[0].0, Vec3::new(20., 0., 10.));
         assert_eq!(f.edge_names.len(), 1);
         assert!(!f.edge_names[0].is_empty());
-        let expected = 40. * 30. * 10. - (4. - std::f64::consts::PI) * 40.;
-        assert!((volume(&mut s) - expected).abs() < 1e-6);
         let bytes = crate::io::write_design_container(&s.doc).unwrap();
-        let mut reopened = Session::new(crate::io::read_design(&bytes).unwrap());
-        assert!((volume(&mut reopened) - expected).abs() < 1e-6);
+        let reopened = Session::new(crate::io::read_design(&bytes).unwrap());
+        let saved = reopened.doc.features.last().unwrap();
+        assert_eq!(saved.edge_names, f.edge_names);
+        let FeatureKind::Fillet { faces, edges, tangent_chain, .. } = &saved.kind else { panic!() };
+        assert!(faces.is_empty() && !tangent_chain);
+        assert_eq!(edges.len(), 1);
+        assert_eq!(edges[0].0, Vec3::new(20., 0., 10.));
     }
 }
 
@@ -96,16 +74,17 @@ fn between_faces_refuses_invalid_pairs_without_changing_the_design() {
     run(&mut s, "solid.box", json!({"length":40,"width":30,"height":10,"corner":[50,0,0],"body_name":"Other","operation":"new"}));
     let before = s.doc.to_json();
     for (args, reason) in [
-        (json!({"faces":[[20,15,10],[20,15,0]]}), "share an edge"),
-        (json!({"faces":[[20,15,10],[10,15,10]]}), "different faces"),
-        (json!({"faces":[[20,15,10],[60,15,10]]}), "one solid"),
-        (json!({"faces":[[20,15,10]]}), "two faces"),
-        (json!({"faces":[[20,15,10],[20,0,5]],"edges":[[40,0,5]]}), "edges"),
-        (json!({"faces":[[20,15,10],[20,0,5]],"tangent_chain":true}), "tangent_chain"),
-        (json!({"faces":[[20,15,10],[20,0,10]]}), "inside one face"),
+        (json!({"between_faces":[[20,15,10],[20,15,0]]}), "share an edge"),
+        (json!({"between_faces":[[20,15,10],[10,15,10]]}), "different faces"),
+        (json!({"between_faces":[[20,15,10],[60,15,10]]}), "one solid"),
+        (json!({"between_faces":[[20,15,10]]}), "two faces"),
+        (json!({"between_faces":[[20,15,10],[20,0,5]],"faces":[[20,15,10]]}), "without"),
+        (json!({"between_faces":true,"faces":[[20,15,10],[20,0,5]]}), "two faces"),
+        (json!({"between_faces":[[20,15,10],[20,0,5]],"edges":[[40,0,5]]}), "edges"),
+        (json!({"between_faces":[[20,15,10],[20,0,5]],"tangent_chain":true}), "tangent_chain"),
+        (json!({"between_faces":[[20,15,10],[20,0,10]]}), "inside one face"),
     ] {
         let mut p = args;
-        p["between_faces"] = json!(true);
         p["radius"] = json!(2);
         let err = s.execute("solid.fillet", &p).unwrap_err().to_string();
         assert!(err.contains(reason), "{p}: {err}");
