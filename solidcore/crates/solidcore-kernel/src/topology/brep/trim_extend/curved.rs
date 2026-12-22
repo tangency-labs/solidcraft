@@ -55,6 +55,8 @@
 //!
 //! Deviations: none (no upstream counterpart). No recursion.
 
+use core::cell::Cell;
+
 use crate::curve::curve::p2::CurveKind;
 use crate::curve::curve::Curve;
 use crate::curve::geodesic_offset::{
@@ -234,8 +236,8 @@ fn overran(e: GeodesicError) -> SolidError {
 
 /// Face `f` of `b`, on a curved surface (not a plane: [`super::extend_trim`] grows a plane's
 /// trim), with its edge `e` (on its outer loop) moved `distance` outward across the surface
-/// and its neighbouring edges carried along their geodesics to meet it, the surface continued
-/// past its box as `how` says where the new trim needs it (module docs), as a new one-face body.
+/// and its neighbouring edges carried on along the surface's parameter lines they run along, else
+/// along their geodesics, to meet it, each as one edge, the surface continued past its box as `how` says where the new trim needs it (module docs), as a new one-face body.
 /// `b` is unchanged.
 ///
 /// # Errors
@@ -254,8 +256,8 @@ fn overran(e: GeodesicError) -> SolidError {
 ///   outer loop runs along twice (a seam), a face whose outer loop does not run round it
 ///   counter-clockwise about its normal, a picked edge with a corner within it, a neighbour
 ///   that runs straight on from the picked edge, or that leaves outward and never meets the moved
-///   edge within [`REACH`] times the distance (at a shallow angle), such neighbours that meet the moved edge the wrong way round, a grown trim
-///   that the kernel's check refuses; a moved edge proved farther than the body's tolerance
+///   edge within [`REACH`] times the distance (at a shallow angle), such neighbours that meet the
+///   moved edge the wrong way round, a grown trim that the kernel's check refuses; a moved edge proved farther than the body's tolerance
 ///   from the surface;
 /// - `NotConverged`: the offset or a geodesic not within a tenth of the body's tolerance;
 /// - those of the extension ([`Surface::extended_sides`], refused past a pole, an apex or a
@@ -291,6 +293,26 @@ pub fn extend_trim_carried_on_surface(
     extended(k, b, f, e, distance, how, true)
 }
 
+/// [`extend_trim_on_surface`] with every neighbour that is no straight line kept as the edge it was
+/// and carried on along its geodesic by an edge of its own, from the old corner: for a caller whose
+/// face shares such a neighbour, up to that corner, with another face.
+///
+/// # Errors
+///
+/// As [`extend_trim_on_surface`].
+pub fn extend_trim_in_pieces_on_surface(
+    k: &mut Kernel,
+    b: &Brep,
+    f: FaceId,
+    e: EdgeId,
+    distance: f64,
+    how: Continuity,
+) -> Result<TrimExtension> {
+    let as_pieces = Carrying::AsPieces;
+    let moved = Cell::new(false);
+    extended_as(k, b, f, e, distance, how, false, as_pieces, &moved)
+}
+
 /// [`extend_trim_on_surface`], or with `carried_only` [`extend_trim_carried_on_surface`]: its
 /// neighbours carried on as one edge, or where that is refused as pieces ([`Carrying`]).
 fn extended(
@@ -303,25 +325,24 @@ fn extended(
     carried_only: bool,
 ) -> Result<TrimExtension> {
     let as_one = Carrying::AsOneEdge;
-    match extended_as(k, b, f, e, distance, how, carried_only, as_one) {
-        // the edge's own offset is too long, whatever its neighbours do
-        Err(
-            e @ SolidError::ExtendRefused {
-                refusal: ExtendRefusal::Folds,
-                ..
-            },
-        ) => Err(e),
+    let moved = Cell::new(false);
+    match extended_as(k, b, f, e, distance, how, carried_only, as_one, &moved) {
         Err(refused) => {
-            // a stop or a port defect is no refusal
-            native_failure::<()>(Err(refused))?;
+            // a stop or a port defect is no refusal, and an edge that cannot be moved is refused
+            // whatever its neighbours do
+            native_failure::<()>(Err(refused.clone()))?;
+            if !moved.get() {
+                return Err(refused);
+            }
             let as_pieces = Carrying::AsPieces;
-            extended_as(k, b, f, e, distance, how, carried_only, as_pieces)
+            extended_as(k, b, f, e, distance, how, carried_only, as_pieces, &moved)
         }
         made => made,
     }
 }
 
-/// [`extended`], the neighbours carried on as `carrying` says.
+/// [`extended`], the neighbours carried on as `carrying` says; `moved` is set once the picked edge
+/// itself has been moved.
 #[allow(clippy::too_many_arguments)]
 fn extended_as(
     k: &mut Kernel,
@@ -332,6 +353,7 @@ fn extended_as(
     how: Continuity,
     carried_only: bool,
     carrying: Carrying,
+    moved: &Cell<bool>,
 ) -> Result<TrimExtension> {
     if !(distance.is_finite() && distance > 0.0) {
         return Err(SolidError::invalid_input(
@@ -405,6 +427,7 @@ fn extended_as(
             carried_only,
             carrying,
             lines,
+            moved,
             tol,
         )
     };
@@ -877,6 +900,22 @@ fn line_of(
     } else {
         (uv.y, sv.length(), [own.min().y, own.max().y])
     };
+    // the ends' feet far off that line, by ten times the tolerance: it runs along none
+    let ends = [c.at, c.far(k)?];
+    for end in ends {
+        let (at, _) = foot(k, s, dom, end)?;
+        let at = s.evaluate_point(
+            k,
+            if held == SurfParamType::U {
+                Point2::new(uv.x, at.y)
+            } else {
+                Point2::new(at.x, uv.y)
+            },
+        )?;
+        if (at - end).length() > 10.0 * tol {
+            return Ok(None);
+        }
+    }
     let beside = sides
         .into_iter()
         .filter(|side| (side - value).abs() * speed <= tol);
@@ -946,13 +985,18 @@ impl Carry {
         let mut last = line.whole.evaluate_point(k, line.corner)?;
         let (mut stop, mut run) = (line.corner, 0.0);
         for i in 1..=LINE_STEPS {
+            let from = stop;
             stop = line.corner + (end - line.corner) * (f64::from(i) / f64::from(LINE_STEPS));
             let p = line.whole.evaluate_point(k, stop)?;
-            run += (p - last).length();
-            last = p;
-            if run >= reach {
+            let step = (p - last).length();
+            if run + step >= reach {
+                // that part of the step: a line's speed changes little over one
+                stop = from + (stop - from) * ((reach - run) / step);
+                run = reach;
                 break;
             }
+            run += step;
+            last = p;
         }
         if run <= tol {
             return Ok(None);
@@ -1010,6 +1054,11 @@ impl Corner {
         }
     }
 }
+
+/// How much farther along a neighbour's line one meeting must lie than another to be a later one:
+/// ten times the distance at which the intersector takes two curves for meeting, as where they do
+/// and where they come that near lie some way apart along them.
+const NEAR_MISS: f64 = 1e-2;
 
 /// Steps that settle where two curves meet ([`held`]).
 const HOLD_STEPS: u32 = 16;
@@ -1122,7 +1171,9 @@ fn corner(
         return at_end(dropped.parameter);
     }
     let [met, beside] = meeting(k, carry, tip.moved, from, tol)?;
-    if let Some((p, t, along)) = met {
+    // one passed nearer, just beside the moved edge's end, is the corner on its continuation
+    let nearer = |(_, _, b): (Point3, f64, f64), m: f64| carry.run(m) - carry.run(b) > NEAR_MISS;
+    if let Some((p, t, along)) = met.filter(|m| !beside.is_some_and(|b| nearer(b, m.2))) {
         let along = carry.up_to(k, along)?;
         return Ok(Some(Corner::carried(p, Some(t), along, None)));
     }
@@ -1641,6 +1692,7 @@ fn trimmed(
     carried_only: bool,
     carrying: Carrying,
     lines: [Option<SurfParamType>; 2],
+    has_moved: &Cell<bool>,
     tol: f64,
 ) -> Result<Trim> {
     let dom = on.natural_uv_domain_with_nurb(k)?;
@@ -1691,6 +1743,7 @@ fn trimmed(
         geodesic_end(k, on, &dom, &picked.curve, t, distance, side, 0.1 * tol).map_err(overran)
     };
     let ((m0, d0), (m1, d1)) = (end(t_start)?, end(t_end)?);
+    has_moved.set(true);
     // the way the moved edge leaves the picked one's start, or its end: to the right of the run
     // where the face lies to its left about `on`'s normal
     let out = |p: Point3, at_end: bool| -> Result<Vec3> {

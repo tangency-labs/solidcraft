@@ -70,9 +70,10 @@ pub struct TrimExtension {
     /// Its face, on a copy of the old face's plane.
     pub face: FaceId,
     /// Each old edge of the face and its edge in the new body (the picked edge's is the moved
-    /// edge; a straight neighbour's the lengthened edge).
+    /// edge; a neighbour's carried on as one edge the lengthened edge).
     pub edges: Vec<(EdgeId, EdgeId)>,
-    /// The straight edges added along a curved neighbour's tangent.
+    /// The edges added: along a curved neighbour's tangent (on a plane, or where a curved surface's
+    /// is not carried on as one edge), or square to the picked one at a corner.
     pub added: Vec<EdgeId>,
 }
 
@@ -811,10 +812,10 @@ fn widened(
 pub(crate) struct Built {
     /// The face.
     pub(crate) face: FaceId,
-    /// Each old edge with the edge it is now (the picked edge's the moved edge, a straight
-    /// neighbour's the lengthened one).
+    /// Each old edge with the edge it is now (the picked edge's the moved edge, that of a
+    /// neighbour carried on as one edge the lengthened one).
     pub(crate) edges: Vec<(EdgeId, EdgeId)>,
-    /// The edges added along a curved neighbour's tangent.
+    /// The edges added, neither old nor moved.
     pub(crate) added: Vec<EdgeId>,
 }
 

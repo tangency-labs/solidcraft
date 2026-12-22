@@ -463,32 +463,66 @@ fn continued(
         .into());
     }
     let distances = if has_corner(r, &grow)? { corner_distances(body, r, &grow, distance, mode)? } else { BTreeMap::new() };
-    let mut shells = Vec::new();
-    // Each grown face may add edges of its own (a neighbour kept and a piece carried on beside
-    // it); every edge the body had stays one edge, each side two faces shared shared again.
-    let mut added = 0usize;
-    for (faces, kept) in groups.iter().zip(rests) {
-        let mut pieces = Vec::new();
-        for (&f, edges) in grow.iter().filter(|(f, _)| faces.contains(f)) {
-            let alone = crate::surfaces::taken(body, r, &[(f, false)])?;
-            let points = edges.iter().map(|e| edge_middle(r, *e)).collect::<Result<Vec<_>>>()?;
-            // measured at the side's middle: the sides then run on as the surfaces' own
-            // parameter lines, where `grown` and the corner solve find them
-            let (longer, _) = match distances.get(&f) {
-                // a face moved on to meet its neighbour at a corner: refused as too far, it is
-                // refused at the distance asked, naming no distance of its own to build at
-                Some(&d) => one_face(&alone, &points, d, mode, Measure::AtMiddle).map_err(|r| match r {
-                    Refusal::TooFar { at, why, .. } => Refusal::TooFar { at, distance, why, largest: None },
-                    r => r,
-                })?,
-                None => one_face(&alone, &points, distance, mode, Measure::AtMiddle)?,
-            };
-            added = added.saturating_add(longer.edge_count().saturating_sub(alone.edge_count()));
-            pieces.push((longer.record().clone(), vec![record::from_face(0, f, Change::Modified)]));
+    // The faces grown, with the rest of their groups, and how many edges they add of their own (a
+    // rounded corner's square side); every edge the body had stays one edge, each side two faces
+    // shared shared again.
+    let regrown = |measure: Measure| -> Attempted<(Vec<Vec<Piece>>, usize)> {
+        let mut shells = Vec::new();
+        let mut added = 0usize;
+        for (faces, kept) in groups.iter().zip(&rests) {
+            let mut pieces = Vec::new();
+            for (&f, edges) in grow.iter().filter(|(f, _)| faces.contains(f)) {
+                let alone = crate::surfaces::taken(body, r, &[(f, false)])?;
+                let points = edges.iter().map(|e| edge_middle(r, *e)).collect::<Result<Vec<_>>>()?;
+                // measured at the side's middle: the sides then run on as the surfaces' own
+                // parameter lines, where `grown` and the corner solve find them
+                let (longer, _) = match distances.get(&f) {
+                    // a face moved on to meet its neighbour at a corner: refused as too far, it is
+                    // refused at the distance asked, naming no distance of its own to build at
+                    Some(&d) => one_face(&alone, &points, d, mode, measure).map_err(|r| match r {
+                        Refusal::TooFar { at, why, .. } => Refusal::TooFar { at, distance, why, largest: None },
+                        r => r,
+                    })?,
+                    None => one_face(&alone, &points, distance, mode, measure)?,
+                };
+                added = added.saturating_add(longer.edge_count().saturating_sub(alone.edge_count()));
+                pieces.push((longer.record().clone(), vec![record::from_face(0, f, Change::Modified)]));
+            }
+            pieces.extend(kept.iter().cloned());
+            shells.push(pieces);
         }
-        pieces.extend(kept);
-        shells.push(pieces);
-    }
+        Ok((shells, added))
+    };
+    let sew = |(shells, added): (Vec<Vec<Piece>>, usize)| sewn_back(body, &grow, &along, &free, shells, added);
+    let first = regrown(Measure::AtMiddle)?;
+    let added = first.1;
+    let out = match sew(first) {
+        Ok(out) => out,
+        Err(e) if halts(&e) => return Err(e.into()),
+        // A side carried on as one longer edge is shared with the face beside it only as a whole;
+        // where it leaves that face's edge past the old corner, the part up to there is still
+        // shared once the side keeps that corner.
+        Err(e) => match regrown(Measure::AtMiddleKeepingCorners) {
+            Ok(kept) if kept.1 != added => sew(kept)?,
+            Err(r) if r.halts() => return Err(r),
+            _ => return Err(e.into()),
+        },
+    };
+    Ok((out, grow.keys().copied().collect(), free.iter().map(|(f, _, _)| *f).collect(), Vec::new()))
+}
+
+/// The faces of `body`, those of `grow` grown, sewn back: `shells`, each a group of pieces that
+/// shared edges, `added` the edges the grown faces add of their own. Refused where the faces and
+/// edges are not those of `body` but for these, and the sides that run on free past a corner
+/// (`free`) or along an edge of the face next to them (`along`, [`sewn_along`]).
+fn sewn_back(
+    body: &Body,
+    grow: &BTreeMap<usize, BTreeSet<usize>>,
+    along: &[Along],
+    free: &BTreeSet<(usize, usize, u32)>,
+    shells: Vec<Vec<Piece>>,
+    added: usize,
+) -> Result<Body> {
     // Only faces that shared an edge are sewn together: an extension that reaches another part
     // of the body leaves the two as they are, each face its own.
     if !free.is_empty() {
@@ -507,9 +541,9 @@ fn continued(
         // Each side running on free past a corner adds the one edge past that corner, besides
         // those a grown face adds of its own.
         if (out.face_count(), out.edge_count()) != (body.face_count(), body.edge_count() + added + free.len()) {
-            return Err(parted().into());
+            return Err(parted());
         }
-        return Ok((out, grow.into_keys().collect(), free.iter().map(|(f, _, _)| *f).collect(), Vec::new()));
+        return Ok(out);
     }
     if along.is_empty() {
         let out = if shells.len() == 1 {
@@ -526,9 +560,9 @@ fn continued(
             crate::surfaces::sheet_of(joined, false, &[body])?
         };
         if (out.face_count(), out.edge_count()) != (body.face_count(), body.edge_count() + added) {
-            return Err(parted().into());
+            return Err(parted());
         }
-        return Ok((out, grow.into_keys().collect(), BTreeSet::new(), Vec::new()));
+        return Ok(out);
     }
     let (out, splits) = if shells.len() == 1 {
         crate::surfaces::sheet_of_split(shells.into_iter().flatten().collect(), &[body])?
@@ -545,8 +579,8 @@ fn continued(
         }
         (crate::surfaces::sheet_of(joined, false, &[body])?, splits)
     };
-    sewn_along(body, &out, &along, &grow, &splits)?;
-    Ok((out, grow.into_keys().collect(), BTreeSet::new(), Vec::new()))
+    sewn_along(body, &out, along, grow, &splits)?;
+    Ok(out)
 }
 
 /// Whether two faces `grow` names meet at a corner: a side one grows along at the end of its
@@ -3926,6 +3960,67 @@ mod tests {
         assert!(e.to_string().contains("leaves the face next to it"), "{e}");
         let e = extend_surface(&s, &side, &natural(25.0)).unwrap_err();
         assert!(e.to_string().contains("past the end"), "{e}");
+    }
+
+    /// Half the cylinder or cone about z between y = 0 on either side, `foot` wide at z = 0 and `top` at z = 20, cut
+    /// off below by the plane z = `slope` · x + 5, sewn to the disc that plane cuts out of the whole
+    /// of it: the wall's foot is half the disc's rim, which runs on past both its ends.
+    fn cut_wall_on_its_disc(foot: f64, top: f64, slope: f64) -> Body {
+        let profile = Plane::new(Vec3::ZERO, Vec3::X, Vec3::Z).unwrap();
+        let line = vec![Seg2::Line { a: Vec2::new(foot, 0.0), b: Vec2::new(top, 20.0) }];
+        let turned = |angle: f64| crate::revolve_sheet(&profile, &[line.clone()], Vec2::new(0.0, 0.0), Vec2::new(0.0, 1.0), 0.0, angle).unwrap();
+        let n = (1.0 + slope * slope).sqrt();
+        let across = Plane::new(Vec3::new(0.0, 0.0, 5.0), Vec3::new(1.0 / n, 0.0, slope / n), Vec3::Y).unwrap();
+        let corners = [[-60.0, -60.0], [60.0, -60.0], [60.0, 60.0], [-60.0, 60.0]].map(|[x, y]| Vec2::new(x, y));
+        let segs = (0..4).map(|i| Seg2::Line { a: corners[i], b: corners[(i + 1) % 4] }).collect();
+        let flat = patch_region(&across, &Region2 { outer: Loop2 { segs }, holes: vec![] }).unwrap();
+        let floor = crate::trim_sheet_keep(&flat, &turned(2.0 * PI), crate::TrimKeep::Side(Vec3::new(0.0, 0.0, 5.0))).unwrap();
+        // above the cut, on the wall's own side of the axis
+        let half = turned(PI);
+        let y = (0..half.edge_count()).map(|e| edge_middle(half.record(), e).unwrap().y).sum::<f64>();
+        let high = Vec3::new(0.0, y.signum() * (foot + (top - foot) * 0.9), 18.0);
+        let wall = crate::trim_sheet_keep(&half, &flat, crate::TrimKeep::Side(high)).unwrap();
+        sewn_up(&floor, &wall)
+    }
+
+    /// A wall whose foot is a plane's cut through its cone, that plane's disc sewn to it, its side
+    /// over x > 0 moved 3 round: the foot is a circle of the cone, a parameter line, so it runs on
+    /// along it, which is the disc's own rim, and stays sewn to it all along. The faces and edges
+    /// are as many as before, nothing goes below the disc, and the wall is 3 wider at every height:
+    /// unrolled, by the integral of r asin(3 / r) over the distance r from the apex, 3 times the
+    /// side's length but for 3^3 / 6 (1 / a - 1 / b) with a and b its ends' distances (here under
+    /// 0.05; areas are measured on meshes, to 1e-3). Carried along straight lines of the unrolled
+    /// cone the foot left the rim, by 0.07.
+    #[test]
+    fn a_cut_cone_wall_grows_along_the_rim_of_its_floor() {
+        let s = cut_wall_on_its_disc(20.0, 14.0, 0.0);
+        // the side at y = 0, x > 0, halfway up from z = 5
+        let side = [Vec3::new(20.0 - 0.3 * 12.5, 0.0, 12.5)];
+        let out = extend_surface(&s, &side, &natural(3.0)).unwrap();
+        let gain = 3.0 * 15.0 * 1.09f64.sqrt();
+        assert!((area(&out) - area(&s) - gain).abs() < 1e-3 * area(&s), "{} gained, not {gain}", area(&out) - area(&s));
+        assert_eq!((out.face_count(), edges(&out)), (2, edges(&s)));
+        let lowest = out.record().vertices.iter().map(|v| v.point[2]).fold(f64::MAX, f64::min);
+        assert!((lowest - 5.0).abs() < 1e-5, "{lowest}");
+    }
+
+    /// The same on a cylinder cut aslant, its foot half an ellipse: no parameter line, so the foot
+    /// runs on straight round the cylinder and leaves the disc's rim. The wall still grows, as it
+    /// did, sewn to the disc up to its old corner: 3 more by the side's height, 20 - 9 = 11 at
+    /// x = 16 (unrolled, a strip 3 wide whose foot starts level: the ellipse is at its highest
+    /// there), and past that corner the foot is an edge of its own, as the rim beside it is.
+    #[test]
+    fn a_wall_that_leaves_its_floor_s_rim_grows_from_its_corner() {
+        let s = cut_wall_on_its_disc(16.0, 16.0, 0.25);
+        let side = [Vec3::new(16.0, 0.0, 14.5)];
+        let out = extend_surface(&s, &side, &natural(3.0)).unwrap();
+        assert!((area(&out) - area(&s) - 33.0).abs() < 1e-3 * area(&s), "{} gained", area(&out) - area(&s));
+        assert_eq!(out.face_count(), 2);
+        let shared = |b: &Body| b.record().edges.iter().filter(|e| e.uses.len() == 2).count();
+        assert_eq!(shared(&out), shared(&s));
+        let corner =
+            out.record().vertices.iter().any(|v| (Vec3::new(v.point[0], v.point[1], v.point[2]) - Vec3::new(16.0, 0.0, 9.0)).length() < 1e-4);
+        assert!(corner, "the old corner is kept");
     }
 
     /// The cylinder wall of [`a_cylinder_wall_grows_along_part_of_an_arc`] over 0…3π/4, so that

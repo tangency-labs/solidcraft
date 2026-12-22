@@ -50,24 +50,29 @@ fn a_loft_s_side_extends_between_its_borders() {
     }
 }
 
-/// The issues' two picks, one after the other. 0.67.1 built both: 1260.781 mm² with the lower side
-/// moved second, 1506.554 mm² with the left side second. It moved the side along the surface's
-/// parameters, not by the distance all along, so the areas are near those, not the same: the strips
-/// are some 150 to 700 mm² and differ by the second order of the sheet's bend, so 1 in 100.
+/// The issues' two picks, one after the other: every side stays one edge, and the border that was
+/// not moved stays in its plane. 0.67.1 built them all, to the areas given. It moved a side by one
+/// step of the surface's parameter, not by the distance all along, so the areas are near those,
+/// not the same: they differ by the square of the sheet's bend, which rises 3 in 20, on the part
+/// added (within 1 in 200 of the whole).
 #[test]
 fn the_side_beside_an_extended_one_extends_whole() {
     let mut s = lofted();
     extend(&mut s, LEFT, "natural", 10.0);
     extend(&mut s, [20.0, 3.0, 0.0], "natural", 5.0);
-    let (area, edges, _) = shown(&mut s, "Sheet");
+    let (area, edges, [_, high]) = shown(&mut s, "Sheet");
     assert_eq!(edges, 4);
-    assert!(rel(area, 1260.781) < 0.01, "{area}");
-    let mut s = lofted();
-    extend(&mut s, [20.0, 1.0, 20.0], "natural", 10.0);
-    extend(&mut s, LEFT, "natural", 10.0);
-    let (area, edges, _) = shown(&mut s, "Sheet");
-    assert_eq!(edges, 4);
-    assert!(rel(area, 1506.554) < 0.01, "{area}");
+    assert!((high[2] - 20.0).abs() < 1e-5, "{}", high[2]);
+    assert!(rel(area, 1260.781) < 0.005, "{area}");
+    for (distance, was) in [(2.0, 931.024), (10.0, 1506.554), (18.0, 2210.755)] {
+        let mut s = lofted();
+        extend(&mut s, [20.0, 1.0, 20.0], "natural", distance);
+        extend(&mut s, LEFT, "natural", distance);
+        let (area, edges, [low, _]) = shown(&mut s, "Sheet");
+        assert_eq!(edges, 4, "{distance}");
+        assert!(low[2].abs() < 1e-5, "{distance}: {}", low[2]);
+        assert!(rel(area, was) < 0.005, "{distance}: {area}");
+    }
 }
 
 /// `surface-extend-cone-side-0.69.2.sc`, saved by SolidCraft 0.69.2 (`solidcraft-cli run --save`):
