@@ -174,6 +174,7 @@ mod loft_region_tests;
 mod loft_shape;
 #[cfg(feature = "backend-loopback")]
 pub mod loopback;
+mod match_sheet;
 mod matchsurf;
 mod measure;
 mod memory;

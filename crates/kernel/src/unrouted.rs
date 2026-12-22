@@ -371,8 +371,10 @@ pub fn fair_faces(body: &Body, faces: &[usize], opts: &FairOptions) -> Result<(B
 /// [`solidcraft_kernel_solidcore::match_surface_with_warning`], marking the OffsetFaces operation's family used,
 /// and the split family's too: a match cuts the face's holes again with Surface Trim's
 /// dropped-curve cut (#34058), and reads a kept side cut short whole through Untrim (#34302), so
-/// a change to either must rebuild a saved match as well. The warning names a trim at the kept
-/// side the match could not keep.
+/// a change to either must rebuild a saved match as well. A sheet's other faces are sewn back to
+/// the rebuilt one (#36287), as Surface Extend sews its own under the OffsetFaces family. The
+/// warning names a trim at the kept side the match could not keep, and a face of the sheet no
+/// longer joined to the rebuilt one or crossed by it.
 #[allow(clippy::too_many_arguments)]
 pub fn match_surface(body: &Body, faces: &[Vec3], target: &Body, target_pick: &[Vec3], order: Continuity) -> Result<(Body, Option<String>)> {
     let _ = which(OpKind::OffsetFaces);

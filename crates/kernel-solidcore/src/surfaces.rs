@@ -1798,14 +1798,20 @@ pub(crate) fn sheet_of(pieces: Vec<(Brep, Vec<FaceProv>)>, stitch: bool, operand
         let (body, same) = record_body(&c.brep)?;
         return Ok(record::attach(body, &counts, faces.filter(|_| same), &[]));
     }
-    let (body, sewn) = stitch_joined(&c.brep, faces)?;
+    let (body, sewn) = stitch_joined(&c.brep, faces, 0.0)?;
     Ok(record::attach(body, &counts, sewn, &[]))
 }
 
-/// The joined record `r` sewn where its faces share edges, each sewn face with the history of
-/// the face of `r` it was (from `faces`; `None` where that can't be told).
-fn stitch_joined(r: &Brep, faces: Option<Vec<FaceProv>>) -> Result<(Body, Option<Vec<FaceProv>>)> {
-    let (body, h) = imp::stitched(r, r.tolerance * 10.0, false)?;
+/// The distance the joined record `r` is sewn within: ten times its tolerance, or `reach` where
+/// that is more.
+pub(crate) fn sewing_tolerance(r: &Brep, reach: f64) -> f64 {
+    (r.tolerance * 10.0).max(reach)
+}
+
+/// The joined record `r` sewn where its faces share edges ([`sewing_tolerance`]), each sewn face
+/// with the history of the face of `r` it was (from `faces`; `None` where that can't be told).
+fn stitch_joined(r: &Brep, faces: Option<Vec<FaceProv>>, reach: f64) -> Result<(Body, Option<Vec<FaceProv>>)> {
+    let (body, h) = imp::stitched(r, sewing_tolerance(r, reach), false)?;
     // A stitched face keeps the tag of the joined record's face it was.
     let sewn = h.zip(faces).and_then(|(h, faces)| {
         h.faces
@@ -1845,7 +1851,7 @@ fn sewn_pieces(pieces: Vec<(Brep, Vec<FaceProv>)>, split: Option<f64>) -> Result
         None => c,
     };
     let faces = c.faces.iter().map(|p| owner(&offsets, *p, 0).and_then(|(k, i)| pieces.get(k)?.1.get(i).cloned())).collect();
-    let (body, faces) = stitch_joined(&c.brep, faces)?;
+    let (body, faces) = stitch_joined(&c.brep, faces, 0.0)?;
     let faces = faces.ok_or_else(|| invalid("the sewn faces can't be told apart"))?;
     Ok((body.record().clone(), faces))
 }
@@ -1863,18 +1869,20 @@ pub(crate) struct Split {
 /// them (within the sewing tolerance), as [`stitch`] splits them, and the splits made: a side
 /// sewn along part of a longer edge of another piece (Surface Extend's side lengthened along part
 /// of the edge of the face next to it, #30988). Not [`sheet_of`]'s own way: splitting there would
-/// sew pieces today's results leave apart where one's corner lies on another's edge.
-pub(crate) fn sheet_of_split(pieces: Vec<(Brep, Vec<FaceProv>)>, operands: &[&Body]) -> Result<(Body, Vec<Split>)> {
+/// sew pieces today's results leave apart where one's corner lies on another's edge. Sewn within
+/// `reach` where that is more than the pieces' own sewing tolerance ([`sewing_tolerance`]): edges
+/// known to lie that near each other.
+pub(crate) fn sheet_of_split(pieces: Vec<(Brep, Vec<FaceProv>)>, operands: &[&Body], reach: f64) -> Result<(Body, Vec<Split>)> {
     let counts = record::counts(operands);
-    let (c, faces, splits) = split_joined(&pieces)?;
-    let (body, sewn) = stitch_joined(&c.brep, faces)?;
+    let (c, faces, splits) = split_joined(&pieces, reach)?;
+    let (body, sewn) = stitch_joined(&c.brep, faces, reach)?;
     Ok((record::attach(body, &counts, sewn, &[]), splits))
 }
 
-/// [`sewn`] with [`sheet_of_split`]'s splits.
-pub(crate) fn sewn_split(pieces: Vec<(Brep, Vec<FaceProv>)>) -> Result<((Brep, Vec<FaceProv>), Vec<Split>)> {
-    let (c, faces, splits) = split_joined(&pieces)?;
-    let (body, faces) = stitch_joined(&c.brep, faces)?;
+/// [`sewn`] with [`sheet_of_split`]'s splits, and its `reach`.
+pub(crate) fn sewn_split(pieces: Vec<(Brep, Vec<FaceProv>)>, reach: f64) -> Result<((Brep, Vec<FaceProv>), Vec<Split>)> {
+    let (c, faces, splits) = split_joined(&pieces, reach)?;
+    let (body, faces) = stitch_joined(&c.brep, faces, reach)?;
     let faces = faces.ok_or_else(|| invalid("the sewn faces can't be told apart"))?;
     Ok(((body.record().clone(), faces), splits))
 }
@@ -1882,11 +1890,11 @@ pub(crate) fn sewn_split(pieces: Vec<(Brep, Vec<FaceProv>)>) -> Result<((Brep, V
 /// The pieces joined into one record, each edge split where another piece's vertex lies inside
 /// it within the tolerance [`stitch_joined`] sews at ([`without_t_junctions`]), the history of
 /// each face (`None` where that can't be told) and the splits made.
-fn split_joined(pieces: &[(Brep, Vec<FaceProv>)]) -> Result<(Canonical, Option<Vec<FaceProv>>, Vec<Split>)> {
+fn split_joined(pieces: &[(Brep, Vec<FaceProv>)], reach: f64) -> Result<(Canonical, Option<Vec<FaceProv>>, Vec<Split>)> {
     let records: Vec<&Brep> = pieces.iter().map(|(r, _)| r).collect();
     let (parts, offsets) = Parts::joined(&records)?;
     let c = parts.canonical()?;
-    let tol = c.brep.tolerance * 10.0;
+    let tol = sewing_tolerance(&c.brep, reach);
     // Each edge's faces, as the pieces' histories name them, before the splits renumber them.
     let prov = |p: usize| owner(&offsets, p, 0).and_then(|(k, i)| pieces.get(k)?.1.get(i));
     let edge_faces: Vec<Vec<usize>> = c

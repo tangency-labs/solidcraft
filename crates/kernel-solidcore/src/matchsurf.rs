@@ -27,6 +27,9 @@
 //! trim cannot be kept, the match is built as it was before those trims were carried, without
 //! it, and its warning names the trim and why: never refused where it built before, never lost
 //! without a word (#34302).
+//!
+//! The sheet's other faces are kept too, joined to the rebuilt one where its boundary still meets
+//! them ([`crate::match_sheet`], #36287).
 
 use cad_geom::det::DetMath;
 use solidcore_ops::eval_curve::ExactCurve;
@@ -79,9 +82,13 @@ const SUPPLY_BEND_REL: f64 = 1e-1;
 /// opposite keeps its place and the original surface's own frame, and the middle is shaped to
 /// stay as close to the original surface as the conditions allow, and the face's holes and the
 /// trims of its outer boundary clear of the moved side are cut in it where they were
-/// ([`keep_holes`], [`keep_side_trims`]). Its history is over `[body, target]`: the face is the
-/// body's face, modified; its edges are new. With it comes a warning where a trim at the kept
-/// side could not be kept and the face was rebuilt without it ([`lost`]), naming it and why.
+/// ([`keep_holes`], [`keep_side_trims`]). The body's other faces stay as they are, joined to the
+/// rebuilt face wherever its boundary still runs along the edges they shared
+/// ([`crate::match_sheet::put_back`]). Its history is over `[body, target]`: the face is the
+/// body's face, modified, the others kept; a one-face sheet's edges are new. With it comes a
+/// warning where a trim at the kept side could not be kept and the face was rebuilt without it
+/// ([`lost`]), naming it and why, where a face next to the rebuilt one is no longer joined to it
+/// all along their edge, and where the rebuilt face crosses another.
 pub fn match_surface_with_warning(
     body: &Body,
     faces: &[Vec3],
@@ -95,7 +102,7 @@ pub fn match_surface_with_warning(
         return Err(KernelError::Invalid("match rebuilds a surface body: this one is closed".into()));
     }
     let (record, target_record) = (body.record(), target.record());
-    let face = face_near(record, faces, body.size() * 0.05 + 1e-6)?;
+    let face = face_near(body, faces, body.size() * 0.05 + 1e-6)?;
     let original = Patch::of(record, face)?;
     let chain = bridge::chain(target, target_pick)?;
     let line = chain_polyline(target_record, &chain)?;
@@ -138,7 +145,8 @@ pub fn match_surface_with_warning(
     // same way round, which is what a stitch, a thicken or a display of the result reads. It is
     // turned where its normal at the seam's middle opposes the target's there.
     let target_normal = Patch::of(target_record, target_face)?.normal_near(mid_near).map(|(t, _)| t);
-    let opposes = |m: Vec3| target_normal.is_some_and(|t| m.dot(t) < 0.0);
+    let against = |m: Vec3, n: Option<Vec3>| n.is_some_and(|n| m.dot(n) < 0.0);
+    let opposes = |m: Vec3| against(m, target_normal);
     // The stations of the seam: what the target does there along the direction the match leaves
     // in.
     let seam = Seam {
@@ -164,6 +172,18 @@ pub fn match_surface_with_warning(
             }
         }
     };
+    if record.faces.len() > 1 {
+        // Among the sheet's other faces the rebuilt one keeps the sense it had there: read at the
+        // middle of the kept side, where the two faces share their tangent plane.
+        let sense = |r: &b::Brep, f: usize| {
+            let (n, _) = Patch::of(r, f).ok()?.normal_near(mid_far)?;
+            Some(if crate::surfaces::face_sides(r).get(f) == Some(&false) { n * -1.0 } else { n })
+        };
+        let turn = sense(sheet.record(), 0).is_some_and(|m| against(m, sense(record, face)));
+        let (out, notes) = crate::match_sheet::put_back(body, target, face, &sheet, turn)?;
+        let said: Vec<String> = warning.into_iter().chain(notes).collect();
+        return Ok((out, (!said.is_empty()).then(|| said.join("; "))));
+    }
     let history = History {
         operands: 2,
         faces: vec![crate::record::from_face(0, face, Change::Modified)],
@@ -175,12 +195,12 @@ pub fn match_surface_with_warning(
 /// Whether failure `e` is a stop rather than the match's answer: the kernel failed inside, or
 /// the work on this thread was stopped. It is passed on, never read as a trim that cannot be
 /// kept.
-fn stops(e: &KernelError) -> bool {
+pub(crate) fn stops(e: &KernelError) -> bool {
     crate::surface_extend::halts(e) || matches!(e, KernelError::Stopped(_))
 }
 
 /// The words of refusal `e`, without the "invalid input" its display puts first.
-fn reason(e: &KernelError) -> String {
+pub(crate) fn reason(e: &KernelError) -> String {
     match e {
         KernelError::Invalid(why) => why.clone(),
         e => e.to_string(),
@@ -907,9 +927,12 @@ impl Patch {
     }
 }
 
-/// The face of the record the picks lie on: they must all pick the same one, each within `reach`
-/// of its surface (a pick is a point the caller clicked).
-fn face_near(r: &b::Brep, picks: &[Vec3], reach: f64) -> Result<usize> {
+/// The face of `body` the picks lie on: they must all pick the same one, each within `reach`
+/// of its surface (a pick is a point the caller clicked). Of several faces it is the one that,
+/// as trimmed, is nearest the pick: the surfaces alone can't tell two faces on one plane apart
+/// ([`Body::face_within`]). A pick near no trimmed face (one in a hole) takes the nearest surface.
+fn face_near(body: &Body, picks: &[Vec3], reach: f64) -> Result<usize> {
+    let r = body.record();
     if picks.is_empty() || picks.len() > MAX_PICKS || picks.iter().any(|p| !p.is_finite()) {
         return Err(KernelError::Invalid(format!("pick 1 to {MAX_PICKS} points on the face to match")));
     }
@@ -921,6 +944,14 @@ fn face_near(r: &b::Brep, picks: &[Vec3], reach: f64) -> Result<usize> {
             .filter(|(d, _)| *d <= reach)
             .map(|(_, f)| f)
             .ok_or_else(|| KernelError::Invalid(format!("no face of the body passes through {p}")))?;
+        let hit = match r.faces.len() {
+            1 => hit,
+            _ => match body.face_within(*p, reach) {
+                Ok(f) => f.unwrap_or(hit),
+                Err(e) if stops(&e) => return Err(e),
+                Err(_) => hit,
+            },
+        };
         if found.is_some_and(|f| f != hit) {
             return Err(KernelError::Invalid("the picks are on different faces: match one face".into()));
         }

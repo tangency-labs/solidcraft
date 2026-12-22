@@ -736,12 +736,16 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             // Picked by a point on the face; without picks, the body's first face.
             let picked: Vec<cad_values::Vec3> = if faces.is_empty() {
                 let faces = mb.body.faces(mb.body.size() * 1e-2)?;
-                vec![faces.first().ok_or_else(|| DocError::Invalid(format!("`{body}` has no face to match")))?.centroid]
+                let first = faces.first().ok_or_else(|| DocError::Invalid(format!("`{body}` has no face to match")))?.centroid;
+                // Among several faces a point inside the first: its centroid may lie in a hole
+                // that another face fills.
+                vec![if faces.len() > 1 { mb.body.point_inside_face(0).unwrap_or(first) } else { first }]
             } else {
                 crate::plain(faces)
             };
             // A trim at the kept side the match could not keep is named in the warning: the face
-            // is rebuilt without it, as before such trims were carried (#34302).
+            // is rebuilt without it, as before such trims were carried (#34302). So is a face of
+            // the sheet no longer joined to the rebuilt one, or crossed by it (#36287).
             let (made, lost) = kernel::match_surface(&mb.body, &picked, &tb, &crate::plain(edges), *order)?;
             if let Some(lost) = lost {
                 append_warning(warning, lost);
