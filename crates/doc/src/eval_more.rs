@@ -621,7 +621,32 @@ fn rib_tool(
             } else {
                 *q
             };
-            let h = across(from, n)?;
+            let mut h = across(from, n)?;
+            // The inset probe can borrow material that is absent at the actual tip.
+            // At a plate corner the curve runs on the face, but the very first step
+            // across it leaves the part (#22902). Drop that overlap at the tip only.
+            // A line ending on a tray wall approaches it through air and keeps its
+            // full run to the floor. A requested depth is independent of the plate.
+            if depth.is_none() && (i == 0 || i == samples) && h > tol {
+                use kernel::PointClass::{OnBoundary, Outside};
+                let mut leaves_edge = false;
+                for mb in &st.bodies {
+                    if mb.body.is_mesh() || mb.body.is_surface() {
+                        continue;
+                    }
+                    let class = |p| mb.body.classify_point(ss.plane.to_world(p));
+                    if class(*q + n * h)? != Outside {
+                        leaves_edge = false;
+                        break;
+                    }
+                    if class(*q)? == OnBoundary && class(from)? == OnBoundary && class(from + n * h)? != Outside && class(*q + n * tol)? == Outside {
+                        leaves_edge = true;
+                    }
+                }
+                if leaves_edge {
+                    h = 0.0;
+                }
+            }
             // A run-on end meets the wall it reaches between two samples, where the run across the
             // plane jumps (from the far side to straight into that wall): find the jump closely, so
             // the outline does not cut a wedge off the corner there. Looked for wherever the run
@@ -712,6 +737,8 @@ fn rib_tool(
         let mut poly = side(wall, n);
         poly.extend(side(back, n * -1.0).into_iter().rev());
         let mut lp = Loop2::polygon(&poly);
+        // Where both sides end on the same corner there is no end edge.
+        lp.segs.retain(|s| s.start() != s.end());
         if lp.signed_area() < 0.0 {
             lp = lp.reversed();
         }
@@ -743,6 +770,7 @@ fn rib_tool(
     poly.extend(far.into_iter().rev());
     poly.extend(fills.0.iter().rev().copied());
     let mut lp = Loop2::polygon(&poly);
+    lp.segs.retain(|s| s.start() != s.end());
     if lp.signed_area() < 0.0 {
         lp = lp.reversed();
     }
