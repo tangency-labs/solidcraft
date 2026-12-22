@@ -69,7 +69,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_thicken")
         .contract(&THICKEN_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("bodies: [surface names]; thickness: expr (negative: against the normal); symmetric?: bool; operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started); keep_removed?: bool (a cut only: each body the cut takes material from also gives a new body of that material; default false); targets?", feature_common_doc!(all_bodies_touched))),
+        .params(concat!("bodies: [surface names]; thickness: expr (negative: against the normal; with taper: the thickness at its from); taper?: {from: [x,y,z], to: [x,y,z], to_thickness: expr} (a thickness that changes across the sheet at a constant rate from thickness at from to to_thickness at to, and on past them; the points in world coordinates, where the sheet is shown; never zero on the sheet; flat sheets only); symmetric?: bool; operation?: new|join|cut|intersect|new_component (new_component: the new body in a new component under the active one, which stays active; the feature belongs to that component), component_name?: string (with new_component: the component's name; default Component1, Component2…), new_component?: bool (true: as operation new_component; false, in timeline.redefine: take the feature out of the component it started); keep_removed?: bool (a cut only: each body the cut takes material from also gives a new body of that material; default false); targets?", feature_common_doc!(all_bodies_touched))),
     CommandSpec::new("surface.extend", "Extend", crate::checked!("surface.extend", extend)).begins_edit()
         .at("SURFACE", "EDIT")
         .icon("surface_extend")
@@ -10041,6 +10041,31 @@ mod tests {
         assert!((volume(&reopened, "Wedge") - 800.0).abs() < 1e-6, "{}", volume(&reopened, "Wedge"));
     }
 
+    /// A tapered slab's faces carry the names a constant Thicken's have (its far skin, its near one
+    /// and its four walls), one-sided and half each way, so a feature that names one finds it when
+    /// the taper is added or taken away.
+    #[test]
+    fn a_tapered_slab_names_its_faces_as_a_constant_one() {
+        for symmetric in [false, true] {
+            let names = |taper: bool| {
+                let mut s = Session::default();
+                square_sheet_20(&mut s);
+                let mut p = rising_1_to_3();
+                p["symmetric"] = json!(symmetric);
+                if !taper {
+                    p["taper"] = Value::Null;
+                }
+                run(&mut s, "surface.thicken", p);
+                let mut names = solidcraft_doc::naming::face_names(s.model.state().body("Wedge").unwrap()).to_vec();
+                names.sort();
+                names
+            };
+            let constant = names(false);
+            assert_eq!(constant.len(), 6, "{constant:?}");
+            assert_eq!(names(true), constant, "symmetric: {symmetric}");
+        }
+    }
+
     /// The Thicken window has no taper: a redefine that names none keeps it (800), and one with
     /// `"taper": null` takes it away, leaving 1 everywhere (20·20·1 = 400). Its end thickness is
     /// a parameter: 5 at x = 20 makes t = 1 + x/5, ∫ = 400 + 20·200/5 = 1200.
@@ -10088,6 +10113,10 @@ mod tests {
         run(&mut s, "timeline.redefine", json!({"feature": "Thicken", "command": "surface.thicken", "params": params}));
         assert_eq!(saved(&s), drawn, "kept as saved");
         assert!((volume(&s, "Wedge") - 800.0).abs() < 1e-6, "kept: {}", volume(&s, "Wedge"));
+        // The saved points given back, as `timeline.inspect` reports them, are not moved again.
+        params["taper"] = json!({"from": [0, 0, 0], "to": [20, 0, 0], "to_thickness": 3});
+        run(&mut s, "timeline.redefine", json!({"feature": "Thicken", "command": "surface.thicken", "params": params}));
+        assert_eq!(saved(&s), drawn, "given back as saved");
         params["taper"] = taper(5);
         run(&mut s, "timeline.redefine", json!({"feature": "Thicken", "command": "surface.thicken", "params": params}));
         assert_eq!(saved(&s), drawn, "given where it is shown");

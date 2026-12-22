@@ -73,6 +73,28 @@ fn a_negative_taper_grows_against_the_normal() {
     assert!((m.bbox.min.z + 3.0).abs() < 1e-9 && m.bbox.max.z.abs() < 1e-9, "{:?}", m.bbox);
 }
 
+/// The issue's sheet turned over (its normal −Z): a positive thickness grows along the normal, so
+/// the wedge is below the sheet, 800, z from −3 to 0.
+#[test]
+fn a_taper_follows_the_normal_of_a_sheet_turned_over() {
+    let sheet = crate::surfaces::reverse_faces(&square_sheet([0.0, 0.0], [20.0, 20.0], vec![]), &[]).unwrap();
+    let wedge = thicken_tapered(&sheet, v(0.0, 0.0, 0.0), 1.0, v(20.0, 0.0, 0.0), 3.0, false).unwrap();
+    let m = measure(&wedge).unwrap();
+    assert!(rel(m.volume, 800.0) < 1e-9, "{}", m.volume);
+    assert!((m.bbox.min.z + 3.0).abs() < 1e-9 && m.bbox.max.z.abs() < 1e-9, "{:?}", m.bbox);
+}
+
+/// Half each way with negative thicknesses, −1 to −3, is the wedge of 1 to 3: 800, z from −1.5 to
+/// 1.5.
+#[test]
+fn a_negative_symmetric_taper_puts_half_on_each_side() {
+    let sheet = square_sheet([0.0, 0.0], [20.0, 20.0], vec![]);
+    let wedge = thicken_tapered(&sheet, v(0.0, 0.0, 0.0), -1.0, v(20.0, 0.0, 0.0), -3.0, true).unwrap();
+    let m = measure(&wedge).unwrap();
+    assert!(rel(m.volume, 800.0) < 1e-9, "{}", m.volume);
+    assert!((m.bbox.min.z + 1.5).abs() < 1e-9 && (m.bbox.max.z - 1.5).abs() < 1e-9, "{:?}", m.bbox);
+}
+
 /// The points need not be on the sheet: 0 at x = −10 rising to 4 at x = 30 is the same
 /// t = 0.1·(x + 10) = 1 + x/10 on the sheet, so the same 800 (it reaches 0 only off the sheet).
 #[test]
@@ -137,10 +159,8 @@ fn a_taper_over_a_curved_or_bent_sheet_is_not_supported_yet() {
     let e = thicken_tapered(&twisted, v(0.0, 0.0, 0.0), 1.0, v(10.0, 0.0, 0.0), 2.0, false).unwrap_err();
     assert!(matches!(&e, KernelError::Invalid(m) if m.contains("not supported yet") && m.contains("curved face")), "{e}");
     let plane = Plane { origin: Vec3::ZERO, x: Vec3::X, y: Vec3::Y };
-    let segs = vec![vec![
-        Seg2::Line { a: Vec2::new(0.0, 20.0), b: Vec2::new(0.0, 0.0) },
-        Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) },
-    ]];
+    let segs =
+        vec![vec![Seg2::Line { a: Vec2::new(0.0, 20.0), b: Vec2::new(0.0, 0.0) }, Seg2::Line { a: Vec2::new(0.0, 0.0), b: Vec2::new(20.0, 0.0) }]];
     let l = crate::surfaces::extrude_sheet(&plane, &segs, 0.0, 10.0).unwrap();
     let e = thicken_tapered(&l, v(0.0, 0.0, 0.0), 1.0, v(0.0, 0.0, 10.0), 2.0, false).unwrap_err();
     assert!(matches!(&e, KernelError::Invalid(m) if m.contains("not supported yet") && m.contains("different planes")), "{e}");
@@ -159,4 +179,16 @@ fn a_taper_over_two_faces_on_one_plane() {
     assert!(rel(measure(&wedge).unwrap().volume, 1600.0) < 1e-9);
     let both = [FaceOrigin::Offset { operand: 0, face: 0 }, FaceOrigin::Offset { operand: 0, face: 1 }];
     assert_eq!(faces_from(&wedge, &both), 1, "one top, both faces' offset");
+}
+
+/// The two squares of `a_taper_over_two_faces_on_one_plane` with the second turned over: each face
+/// grows along its own normal, one up and one down, which no single plane cuts back. Refused by
+/// name, not built as one wall.
+#[test]
+fn a_taper_over_faces_turned_opposite_ways_is_not_supported_yet() {
+    let a = square_sheet([0.0, 0.0], [20.0, 20.0], vec![]);
+    let b = square_sheet([20.0, 0.0], [40.0, 20.0], vec![]);
+    let sheet = crate::surfaces::reverse_faces(&crate::stitch(&[&a, &b], 1e-6).unwrap(), &[v(30.0, 10.0, 0.0)]).unwrap();
+    let e = thicken_tapered(&sheet, v(0.0, 0.0, 0.0), 1.0, v(40.0, 0.0, 0.0), 3.0, false).unwrap_err();
+    assert!(matches!(&e, KernelError::Invalid(m) if m.contains("not supported yet") && m.contains("opposite ways")), "{e}");
 }

@@ -25,7 +25,12 @@ impl ThicknessRamp {
     /// The ramp from `from_thickness` at `from` to `to_thickness` at `to`; `None` when a point or
     /// a thickness is not finite, or the two points are one (no line to change along).
     #[must_use]
-    pub fn new(from: Vec3, from_thickness: f64, to: Vec3, to_thickness: f64) -> Option<ThicknessRamp> {
+    pub fn new(
+        from: Vec3,
+        from_thickness: f64,
+        to: Vec3,
+        to_thickness: f64,
+    ) -> Option<ThicknessRamp> {
         let finite = |v: Vec3| v.x.is_finite() && v.y.is_finite() && v.z.is_finite();
         if !(finite(from) && finite(to) && from_thickness.is_finite() && to_thickness.is_finite()) {
             return None;
@@ -36,7 +41,11 @@ impl ThicknessRamp {
             return None;
         }
         let gradient = along * ((to_thickness - from_thickness) / len2);
-        finite(gradient).then_some(ThicknessRamp { from, from_thickness, gradient })
+        finite(gradient).then_some(ThicknessRamp {
+            from,
+            from_thickness,
+            gradient,
+        })
     }
 
     /// The point the thickness is given at first.
@@ -66,7 +75,10 @@ impl ThicknessRamp {
     #[must_use]
     pub fn range(&self, reach: [f64; 2]) -> [f64; 2] {
         match self.slope() {
-            Some((_, rate)) => [self.from_thickness + rate * reach[0], self.from_thickness + rate * reach[1]],
+            Some((_, rate)) => [
+                self.from_thickness + rate * reach[0],
+                self.from_thickness + rate * reach[1],
+            ],
             None => [self.from_thickness, self.from_thickness],
         }
     }
@@ -81,7 +93,10 @@ impl ThicknessRamp {
     #[must_use]
     pub fn skin_plane(&self, origin: Vec3, normal: Vec3, c: f64) -> (Vec3, Vec3) {
         let in_plane = self.gradient - normal * self.gradient.dot(normal);
-        (origin + normal * (c * self.at(origin)), normal - in_plane * c)
+        (
+            origin + normal * (c * self.at(origin)),
+            normal - in_plane * c,
+        )
     }
 }
 
@@ -102,18 +117,33 @@ mod tests {
         assert_eq!(r.at(v(40.0, 0.0, 0.0)), 5.0);
         assert_eq!(r.at(v(0.0, 7.0, -3.0)), 1.0);
         let (dir, rate) = r.slope().unwrap();
-        assert!((dir - v(1.0, 0.0, 0.0)).len() < 1e-15 && (rate - 0.1).abs() < 1e-15, "{dir} {rate}");
+        assert!(
+            (dir - v(1.0, 0.0, 0.0)).len() < 1e-15 && (rate - 0.1).abs() < 1e-15,
+            "{dir} {rate}"
+        );
         // A sheet reaching 0..20 along +X from `from`: 1..3.
         let [low, high] = r.range([0.0, 20.0]);
-        assert!((low - 1.0).abs() < 1e-14 && (high - 3.0).abs() < 1e-14, "{low} {high}");
+        assert!(
+            (low - 1.0).abs() < 1e-14 && (high - 3.0).abs() < 1e-14,
+            "{low} {high}"
+        );
     }
 
     /// One point twice, or a point not finite, gives no ramp; equal thicknesses a flat one.
     #[test]
     fn a_ramp_needs_two_points_and_finite_values() {
-        assert_eq!(ThicknessRamp::new(v(1.0, 2.0, 3.0), 1.0, v(1.0, 2.0, 3.0), 3.0), None);
-        assert_eq!(ThicknessRamp::new(v(f64::NAN, 0.0, 0.0), 1.0, v(1.0, 0.0, 0.0), 3.0), None);
-        assert_eq!(ThicknessRamp::new(v(0.0, 0.0, 0.0), 1.0, v(1.0, 0.0, 0.0), f64::INFINITY), None);
+        assert_eq!(
+            ThicknessRamp::new(v(1.0, 2.0, 3.0), 1.0, v(1.0, 2.0, 3.0), 3.0),
+            None
+        );
+        assert_eq!(
+            ThicknessRamp::new(v(f64::NAN, 0.0, 0.0), 1.0, v(1.0, 0.0, 0.0), 3.0),
+            None
+        );
+        assert_eq!(
+            ThicknessRamp::new(v(0.0, 0.0, 0.0), 1.0, v(1.0, 0.0, 0.0), f64::INFINITY),
+            None
+        );
         let flat = ThicknessRamp::new(v(0.0, 0.0, 0.0), 2.0, v(5.0, 0.0, 0.0), 2.0).unwrap();
         assert_eq!(flat.slope(), None);
         assert_eq!(flat.range([-4.0, 9.0]), [2.0, 2.0]);
@@ -144,7 +174,10 @@ mod tests {
     #[test]
     fn only_the_ramps_part_along_the_sheet_tilts_the_skin() {
         let square = ThicknessRamp::new(v(0.0, 0.0, 0.0), 1.0, v(0.0, 0.0, 10.0), 3.0).unwrap();
-        assert_eq!(square.skin_plane(v(4.0, 4.0, 0.0), v(0.0, 0.0, 1.0), 1.0), (v(4.0, 4.0, 1.0), v(0.0, 0.0, 1.0)));
+        assert_eq!(
+            square.skin_plane(v(4.0, 4.0, 0.0), v(0.0, 0.0, 1.0), 1.0),
+            (v(4.0, 4.0, 1.0), v(0.0, 0.0, 1.0))
+        );
         let slant = ThicknessRamp::new(v(0.0, 0.0, 0.0), 1.0, v(10.0, 0.0, 10.0), 3.0).unwrap();
         let (o, m) = slant.skin_plane(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 1.0);
         assert_eq!(m, v(-0.1, 0.0, 1.0));

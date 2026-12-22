@@ -270,9 +270,10 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         // plane given by points.
         // Its tool face and curves it reads in its own component, as the whole trim was taken.
         "surface.trim" => &[("keep", Picks), ("keep_with", Picks), ("plane", Plane), ("tool", ActiveTool), ("curves", ActiveTool)],
+        // A Thicken makes its slab in the active component's frame, and a taper's points go there.
+        "surface.thicken" => &[("taper", Taper)],
         // An extension grows its sheet in the sheet's own frame, as a trim cuts it (#32918): the
         // edges go there, and what it runs up to is read from there (`K::UpTo`).
-        "surface.thicken" => &[("taper", Taper)],
         "surface.extend" => &[("edges", Picks), ("body", Body), ("up_to", UpTo)],
         // A mirror keeps the placement its bodies were picked at (`cmd::features::placed_bodies`);
         // its plane is in the active component, where the copies go.
@@ -2222,6 +2223,16 @@ fn map_local_with_input(
             if params.get("params").and_then(|p| p.get(key)).is_some_and(|given| same_coordinates(given, &saved)) {
                 inner[key] = saved;
             }
+        }
+        // A Thicken's taper given back with both points as saved (`timeline.inspect` reports them
+        // in the feature's frame) stays there too, whatever its end thickness (#34045).
+        if let (solidcraft_doc::FeatureKind::Thicken { taper: Some(saved), .. }, "surface.thicken") = (&feature.kind, cmd)
+            && let Some(given) = params.get("params").and_then(|p| p.get("taper"))
+            && [("from", saved.from.0), ("to", saved.to.0)]
+                .iter()
+                .all(|(key, at)| given.get(*key).is_some_and(|given| same_coordinates(given, &pt(*at))))
+        {
+            inner["taper"] = given.clone();
         }
         // Edit Feature gives a reference edge or circle it finds nowhere in the world back at its
         // saved point (`hole_refs::restore`, `cylinder_references_now`), which is in the feature's

@@ -217,9 +217,9 @@ pub struct ThickenParams {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct ThickenTaperParam {
-    /// Where the thickness is the command's `thickness`, in mm.
+    /// Where the thickness is the command's `thickness`: a point in world coordinates, in mm.
     pub from: Point3,
-    /// Where it is `to_thickness`, in mm; not `from`.
+    /// Where it is `to_thickness`: a point in world coordinates, in mm; not `from`.
     pub to: Point3,
     /// The thickness at `to`; negative, as `thickness`, against the normal, and of its sign.
     pub to_thickness: LengthExpr,

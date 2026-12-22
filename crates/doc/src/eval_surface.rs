@@ -310,9 +310,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 let halves = saved_for(form_half_walls, n, index);
                 let traced = if let Some((from, to, end)) = taper {
                     if form.is_some() {
-                        return Err(DocError::Invalid(
-                            "not supported yet: a thickness that varies across a Form surface; give one thickness".into(),
-                        ));
+                        return Err(DocError::Invalid("not supported yet: a thickness that varies across a Form surface; give one thickness".into()));
                     }
                     Traced::step(kernel::thicken_tapered(&source.body, from, t, to, end, *symmetric)?, &[&source])
                 } else if planar {

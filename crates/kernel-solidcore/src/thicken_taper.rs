@@ -86,6 +86,10 @@ fn flat_sheet_plane(body: &Body) -> Result<Plane> {
         if !solidcore_ops::constraint::same_plane(&plane, &other) {
             return Err(not_yet(format!("faces on different planes (faces 0 and {f})")));
         }
+        // Faces apart from each other can face opposite ways; each would grow its own way.
+        if plane.normal().dot(other.normal()) < 0.0 {
+            return Err(not_yet(format!("faces turned opposite ways (faces 0 and {f})")));
+        }
     }
     Ok(plane)
 }
@@ -94,9 +98,8 @@ fn flat_sheet_plane(body: &Body) -> Result<Plane> {
 /// front (`front`), or the face itself, moved, for the one behind a symmetric slab (as a
 /// constant symmetric Thicken records it, `behind_keeps_source`).
 fn skin_origins(faces: usize, front: bool) -> FaceProv {
-    let origins: Vec<FaceOrigin> = (0..faces)
-        .map(|face| if front { FaceOrigin::Offset { operand: 0, face } } else { FaceOrigin::Face { operand: 0, face } })
-        .collect();
+    let origins: Vec<FaceOrigin> =
+        (0..faces).map(|face| if front { FaceOrigin::Offset { operand: 0, face } } else { FaceOrigin::Face { operand: 0, face } }).collect();
     // As the constant slab records them: its far skin new (an offset), the face behind moved.
     let change = if front {
         Change::Generated
@@ -111,29 +114,33 @@ fn skin_origins(faces: usize, front: bool) -> FaceProv {
 /// `made` (a slab of `sheet`, its history over the sheet) cut back to the side of `skin` it keeps
 /// (`keep_positive`: the side the plane's normal points to), its cut face recorded as `skin`
 /// (`origins`, over the sheet), the rest as `made`'s. Where `made` has no history (the constant
-/// slab's is left out where its faces can't be measured), neither has the part, as there.
+/// slab's is left out where its faces can't be measured), or the two can't be composed, neither
+/// has the part.
 fn cut_back(sheet: &Body, made: &Body, skin: &Plane, keep_positive: bool, origins: &FaceProv) -> Result<Body> {
+    // The skin lies inside the slab, half way to its far side at most. A slab all on one side of
+    // it grew the other way: kept whole it would be a wall of the wrong thickness.
+    let [low, high] = crate::measure::levels_along_direction(made, skin.origin, skin.normal())?;
+    if !(low < 0.0 && high > 0.0) {
+        return Err(KernelError::Failed("Thicken: the slab does not reach the skin of the varying thickness".into()));
+    }
     let (part, tool) = crate::ops::half_space(made, skin, keep_positive)?;
     let part = part.ok_or_else(|| KernelError::Failed("Thicken: the skin's plane left nothing of the slab".into()))?;
-    let history = match (made.history(), part.history()) {
-        (Some(made_history), Some(cut)) => {
-            // The tool's faces, over the sheet: each one the skin (only its face in the plane
-            // reaches the part); its edges, none (the box reaches past the slab on every side).
-            let mut tool_history = History::identity(&tool);
-            for face in &mut tool_history.faces {
-                face.clone_from(origins);
-            }
-            for edge in &mut tool_history.edges {
-                edge.origins.clear();
-            }
-            let mut history = cut.clone();
-            history.substitute(1, &tool_history).map_err(crate::history::history_failed)?;
-            history.substitute(0, made_history).map_err(crate::history::history_failed)?;
-            history.renumber(&[Some(0), Some(0)], 1).map_err(crate::history::history_failed)?;
-            Some(history)
+    let history = made.history().zip(part.history()).and_then(|(made_history, cut)| {
+        // The tool's faces, over the sheet: each one the skin (only its face in the plane
+        // reaches the part); its edges, none (the box reaches past the slab on every side).
+        let mut tool_history = History::identity(&tool);
+        for face in &mut tool_history.faces {
+            face.clone_from(origins);
         }
-        _ => None,
-    };
+        for edge in &mut tool_history.edges {
+            edge.origins.clear();
+        }
+        // The operands as the cut has them, [slab, tool], the later one first so that the
+        // earlier keeps its place; then both over the one sheet.
+        let over_sheet =
+            cut.clone().substituted(1, &tool_history).and_then(|h| h.substituted(0, made_history)).and_then(|h| h.renumbered(&[Some(0), Some(0)], 1));
+        crate::boolean_record::composed(over_sheet)
+    });
     Ok(part.with_checked_history(history, &crate::record::counts(&[sheet])))
 }
 

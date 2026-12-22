@@ -387,9 +387,11 @@ pub fn thicken_opposite_sides(body: &Body, thickness: f64) -> Result<(Body, Hist
 
 /// [`solidcraft_kernel_solidcore::thicken_tapered`], marking the Thicken operation's family used:
 /// a sheet thickened `from_thickness` at `from` changing at a constant rate to `to_thickness` at
-/// `to` (tangency-labs/solidcraft#34045).
+/// `to` (tangency-labs/solidcraft#34045). The Boolean operation's too: the slab is cut back by one, so
+/// a change to what a boolean makes must rebuild a saved tapered Thicken as well.
 pub fn thicken_tapered(body: &Body, from: Vec3, from_thickness: f64, to: Vec3, to_thickness: f64, symmetric: bool) -> Result<Body> {
     let _ = which(OpKind::Thicken);
+    let _ = which(OpKind::Boolean);
     solidcraft_kernel_solidcore::thicken_tapered(body, from, from_thickness, to, to_thickness, symmetric)
 }
 
