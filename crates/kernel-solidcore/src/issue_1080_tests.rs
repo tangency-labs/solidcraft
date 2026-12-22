@@ -212,6 +212,23 @@ fn a_round_through_the_wall_into_a_cavity_opens_into_it() {
     }
 }
 
+/// A chamfer that cuts through the wall above the same cavity opens into it. With u and v the
+/// distances in from the two faces of the edge, a chamfer of c takes u + v <= c, c² / 2 of section
+/// along the 20 mm edge; the cavity (16 mm long) is u, v >= 2 there, its corner edge at u + v = 4.
+/// 3 stays clear of it; 6 passes it by the triangle (6 − 4)² / 2 = 2, which was cavity already.
+#[test]
+fn a_chamfer_through_the_wall_into_a_cavity_opens_into_it() {
+    let b = box_solid(Vec3::new(0.0, 0.0, 0.0), Vec3::new(40.0, 20.0, 20.0)).unwrap();
+    let hollow = cut(&b, [30.0, 2.0, 10.0], [38.0, 18.0, 18.0]);
+    for (c, open) in [(3.0, 0.0), (6.0, 2.0 * 16.0)] {
+        let f = crate::chamfer(&hollow, &[EDGE], c).unwrap();
+        assert!(f.validity().is_empty(), "{c}: {:?}", f.validity());
+        let want = 16000.0 - 8.0 * 16.0 * 8.0 - (0.5 * c * c * 20.0 - open);
+        let v = crate::measure(&f).unwrap().volume;
+        assert!((v - want).abs() < 1e-6, "{c}: {v} vs {want}");
+    }
+}
+
 /// A chamfer at the foot of a ring standing on a plate (major radius 17, minor 3, its centre on
 /// the plate's top): the largest that fits is 3 mm, where its line touches the ring at its foot
 /// there. Every size above is refused and that one named, past the ring's top (4.243 mm from the

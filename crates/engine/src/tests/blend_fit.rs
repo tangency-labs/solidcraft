@@ -1354,3 +1354,70 @@ fn a_reduced_strip_round_saved_by_0_69_0_says_it_came_out_differently() {
     let round = opened.model.results.iter().find(|r| r.name == "Strip round").expect("the round");
     assert!(round.error.is_none() && round.warning.is_none(), "rebuilt with nothing reduced: {:?}", round.warning);
 }
+
+/// The design of `round-into-void-reduce-0.69.0.sc`: a 40 cube with a ball of 1.5 taken out
+/// wholly inside it, 3.5 behind the front and 3.5 below the top, its top front edge then rounded
+/// 10 with fit reduce.
+fn round_into_void(s: &mut Session) {
+    run(s, "solid.box", json!({"corner": [0, 0, 0], "length": 40, "width": 40, "height": 40, "body_name": "Block"}));
+    run(s, "solid.sphere", json!({"center": [20, 3.5, 36.5], "radius": 1.5, "operation": "cut"}));
+    run(s, "solid.fillet", json!({"edges": [[20, 0, 40]], "radius": 10, "fit": "reduce", "name": "Void round"}));
+}
+
+/// The part of a ball of `big` past the round's cylinder of `r`, the ball's centre `d` off its
+/// axis (#34666): across each section the ball's disc less its overlap with the round's circle.
+fn ball_past_round(r: f64, d: f64, big: f64) -> f64 {
+    let outside = |rho: f64| {
+        if d + rho <= r {
+            return 0.0;
+        }
+        let a = ((d * d + rho * rho - r * r) / (2.0 * d * rho)).clamp(-1.0, 1.0);
+        let b = ((d * d + r * r - rho * rho) / (2.0 * d * r)).clamp(-1.0, 1.0);
+        let k = (-d + rho + r) * (d + rho - r) * (d - rho + r) * (d + rho + r);
+        PI * rho * rho - (rho * rho * a.det_acos() + r * r * b.det_acos() - 0.5 * k.max(0.0).sqrt())
+    };
+    let half = (big * big - (r - d) * (r - d)).sqrt();
+    let n = 200_000;
+    let h = 2.0 * half / f64::from(n);
+    let at = |i: i32| {
+        let s = -half + f64::from(i) * h;
+        let w = if i == 0 || i == n { 1.0 } else { f64::from(2 + 2 * (i % 2)) };
+        w * outside((big * big - s * s).max(0.0).sqrt())
+    };
+    (0..=n).map(at).sum::<f64>() * h / 3.0
+}
+
+/// SolidCraft 0.69.0 saved `round-into-void-reduce-0.69.0.sc` from the design above. It refused
+/// the round of 10 (it breaks through into the ball's void) and reduced it to 8.32. This build
+/// builds 10 with the void opening into the round (the blend family's pending result version,
+/// `blend-round-into-void.txt`). Opened, the saved block is shown as saved, the rebuild says it
+/// came out differently and keeps it, and Undo shows the round of 10.
+#[test]
+fn a_reduced_round_beside_a_void_saved_by_0_69_0_says_it_came_out_differently() {
+    let voided = 64000.0 - 4.0 / 3.0 * PI * 1.5_f64.powi(3);
+    let taken = |r: f64| 40.0 * (1.0 - PI / 4.0) * r * r;
+    let saved_want = voided - taken(8.32);
+    let past = ball_past_round(10.0, 6.5 * 2.0_f64.sqrt(), 1.5);
+    assert!(past > 1.0, "the round reaches the ball: {past}");
+    let want = voided - taken(10.0) + past;
+
+    let mut fresh = Session::default();
+    round_into_void(&mut fresh);
+    let now = volume(&mut fresh);
+    assert!((now - want).abs() < 1e-5, "the round of 10, open into the void: {now} vs {want}");
+    let round = fresh.model.results.iter().find(|r| r.name == "Void round").expect("the round");
+    assert!(round.error.is_none() && round.warning.is_none(), "nothing reduced: {:?}", round.warning);
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/round-into-void-reduce-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path.to_string_lossy()}));
+    assert!((volume(&mut opened) - saved_want).abs() < 1e-6, "shown as 0.69.0 saved it at first: {}", volume(&mut opened));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently"), "{said}");
+    assert!((volume(&mut opened) - saved_want).abs() < 1e-6, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert!((volume(&mut opened) - now).abs() < 1e-6, "rebuilt as built here: {} vs {now}", volume(&mut opened));
+    assert_eq!(feature_error(&opened, "Void round"), None);
+    let round = opened.model.results.iter().find(|r| r.name == "Void round").expect("the round");
+    assert!(round.warning.is_none(), "nothing reduced after Undo: {:?}", round.warning);
+}

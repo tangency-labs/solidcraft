@@ -2,7 +2,8 @@
 //! would break through into a void (a closed hollow inside the part, a shell of its own: a
 //! ball subtracted wholly inside it), built as the part is drawn: the blend on the part before
 //! the void was cut, the void then cut again. Where the blend's band reaches into the void, the
-//! void opens into the blend's face; elsewhere the cut gives the void back as it was.
+//! void opens into the blend's face; elsewhere the cut gives the void back as it was. Each face,
+//! edge and vertex of a void keeps the attributes it had (an application's names among them).
 //!
 //! A hollow open to the outside (a pocket behind a wall) is not a void shell, so its refusal
 //! stands.
@@ -14,6 +15,7 @@ use solidcore_record::brep as rec;
 use super::{
     blend_expect, blend_impl_in, done, edge_point, Blend, BlendOptions, Corners, InTurn, SplitEnds,
 };
+use crate::body::attribute_copies;
 use crate::session::with_body;
 use crate::{Body, BooleanOp, Error, Result};
 
@@ -28,6 +30,15 @@ struct VoidMade;
 
 impl AttributeHandlers for VoidMade {}
 
+/// A void as a solid of its own, and the record index in the part of the entity that each of the
+/// solid's faces, edges and vertices is.
+struct VoidSolid {
+    record: rec::Brep,
+    faces: Vec<usize>,
+    edges: Vec<usize>,
+    vertices: Vec<usize>,
+}
+
 /// Each void of `b` (a bounded region that is empty space, its outer shell a closed shell of
 /// faces) as a solid of its own: that shell's faces, edges and vertices, each face used the
 /// other way round (a void's shell faces out of the material around it, into the void).
@@ -36,7 +47,7 @@ impl AttributeHandlers for VoidMade {}
 /// in a hollow, its shell an inner shell of the void's region): the solid of the void's outer
 /// shell would take that material into the filled part and the cut would take it away again,
 /// so the retry is not made and the refusal stands.
-fn void_solids(b: &rec::Brep) -> Vec<rec::Brep> {
+fn void_solids(b: &rec::Brep) -> Vec<VoidSolid> {
     let mut out = Vec::new();
     for region in b.regions.iter().skip(1) {
         if !region.void {
@@ -66,7 +77,7 @@ fn void_solids(b: &rec::Brep) -> Vec<rec::Brep> {
 /// uses (backwards in a face its shell uses reversed), each edge's uses in that walk's order (a
 /// closed shell's edge has two: the primary, then the other); vertices as first met walking the
 /// edges' ends, then the vertex loops. `None` for an edge of more than two uses.
-fn shell_solid(b: &rec::Brep, faces: &[rec::OrientedFace]) -> Option<rec::Brep> {
+fn shell_solid(b: &rec::Brep, faces: &[rec::OrientedFace]) -> Option<VoidSolid> {
     let mut out_faces = Vec::with_capacity(faces.len());
     let mut used = Vec::with_capacity(faces.len());
     for (n, of) in faces.iter().enumerate() {
@@ -111,6 +122,7 @@ fn shell_solid(b: &rec::Brep, faces: &[rec::OrientedFace]) -> Option<rec::Brep> 
     // vertices in first appearance: the edges' ends, then the vertex loops
     let mut vertex_at: Vec<Option<u32>> = vec![None; b.vertices.len()];
     let mut vertices = Vec::new();
+    let mut old_vertices: Vec<usize> = Vec::new();
     let mut vertex = |old: u32| -> Option<u32> {
         let slot = vertex_at.get_mut(old as usize)?;
         if let Some(v) = *slot {
@@ -119,6 +131,7 @@ fn shell_solid(b: &rec::Brep, faces: &[rec::OrientedFace]) -> Option<rec::Brep> 
         let v = u32::try_from(vertices.len()).ok()?;
         *slot = Some(v);
         vertices.push(b.vertices.get(old as usize)?.clone());
+        old_vertices.push(old as usize);
         Some(v)
     };
     let mut edges = Vec::with_capacity(old_edges.len());
@@ -145,7 +158,7 @@ fn shell_solid(b: &rec::Brep, faces: &[rec::OrientedFace]) -> Option<rec::Brep> 
             }
         }
     }
-    Some(rec::Brep {
+    let record = rec::Brep {
         version: b.version,
         tolerance: b.tolerance,
         // the shell bounds the solid and is an inner shell of the infinite region
@@ -166,20 +179,59 @@ fn shell_solid(b: &rec::Brep, faces: &[rec::OrientedFace]) -> Option<rec::Brep> 
         faces: out_faces,
         edges,
         vertices,
+    };
+    Some(VoidSolid {
+        record,
+        faces: faces.iter().map(|of| of.face as usize).collect(),
+        edges: old_edges,
+        vertices: old_vertices,
     })
 }
 
-/// The void's solid `v` ([`void_solids`]) read back as a body; `None` where it is refused.
+/// The void's solid of record `v` ([`void_solids`]) read back as a body, with the entity each of
+/// its record's is; `None` where it is refused.
 ///
 /// # Errors
 /// A cancellation, the session running out of fuel, or [`Error::ChangedMeanwhile`], passed up
 /// as they are, never taken for a refusal.
-fn void_tool(v: &rec::Brep) -> Result<Option<Body>> {
+fn void_tool(v: &rec::Brep) -> Result<Option<(Body, crate::Order)>> {
     match Body::from_record(v, false) {
-        Ok((solid, _)) => Ok(Some(solid)),
+        Ok(made) => Ok(Some(made)),
         Err(e @ (Error::Cancelled | Error::OutOfFuel { .. } | Error::ChangedMeanwhile)) => Err(e),
         Err(_) => Ok(None),
     }
+}
+
+/// The attributes that the entities void `v` was read from carry in `part` (its record order
+/// `from`), each with the entity of the void's solid (its record order `to`) that stands for it.
+///
+/// # Errors
+/// The kernel's, from reading `part`.
+fn void_attributes(
+    part: &Body,
+    from: &crate::Order,
+    v: &VoidSolid,
+    to: &crate::Order,
+) -> Result<Vec<(EntityRef, Attribute)>> {
+    let mut pairs: Vec<(EntityRef, EntityRef)> = Vec::new();
+    pairs.extend(v.faces.iter().zip(&to.faces).filter_map(|(&i, &t)| {
+        let f = *from.faces.get(i)?;
+        Some((EntityRef::Face(f), EntityRef::Face(t)))
+    }));
+    pairs.extend(v.edges.iter().zip(&to.edges).filter_map(|(&i, &t)| {
+        let e = *from.edges.get(i)?;
+        Some((EntityRef::Edge(e), EntityRef::Edge(t)))
+    }));
+    pairs.extend(v.vertices.iter().zip(&to.vertices).filter_map(|(&i, &t)| {
+        let p = *from.vertices.get(i)?;
+        Some((EntityRef::Vertex(p), EntityRef::Vertex(t)))
+    }));
+    with_body("blend_past_voids", part, |_, b| {
+        Ok(Ok(pairs
+            .into_iter()
+            .flat_map(|(from, to)| attribute_copies(b, from).into_iter().map(move |a| (to, a)))
+            .collect()))
+    })?
 }
 
 /// The blend of `kind` and sizes `each` on the edges at `edges` of `body` (through `order`),
@@ -210,7 +262,7 @@ pub(super) fn blend_past_voids(
         let (copy, seen) = body.copy_counted()?;
         (copy, None, seen)
     };
-    let (record, _) = snapshot.to_record()?;
+    let (record, order_in_part) = snapshot.to_record()?;
     let voids = void_solids(&record);
     if voids.is_empty() {
         return Ok(None);
@@ -239,13 +291,21 @@ pub(super) fn blend_past_voids(
     let mut filled = snapshot.copy()?;
     let mut tools = Vec::with_capacity(voids.len());
     for v in &voids {
-        let Some(solid) = void_tool(v)? else {
+        let Some((solid, order_in_void)) = void_tool(&v.record)? else {
             return Ok(None);
         };
         let Some(joined) = crate::boolean::boolean(filled, solid.copy()?, BooleanOp::Union)? else {
             return Ok(None);
         };
         filled = joined;
+        // the walls the cut gives back are the part's own: they carry what the part's did
+        let kept = void_attributes(&snapshot, &order_in_part, v, &order_in_void)?;
+        with_body("blend_past_voids", &solid, |_, s| {
+            for (to, a) in kept {
+                s.add_attribute(to, a)?;
+            }
+            Ok(Ok::<_, Error>(()))
+        })??;
         tools.push(solid);
     }
     // the picked edges on the filled part, by their middles
@@ -352,10 +412,15 @@ pub(super) fn blend_past_voids(
 
 #[cfg(test)]
 mod tests {
-    use super::{void_solids, void_tool};
+    use super::super::edge_point;
+    use super::{blend_past_voids, void_solids, void_tool};
+    use crate::blend::{Blend, BlendOptions};
     use crate::cancel::{self, CancelToken};
     use crate::fuel::{self, Fuel};
+    use crate::session::with_body;
     use crate::{make_box, make_sphere, Body, BooleanOp, Error};
+    use solidcore::geom::attribute::{ids, Attribute, AttributeHandlers, Behavior};
+    use solidcore::EntityRef;
 
     /// A box 10 x 10 x 10 less a ball of radius 2 at its middle: one void.
     fn voided() -> Body {
@@ -377,20 +442,20 @@ mod tests {
         let [v] = voids.as_slice() else {
             panic!("{} voids", voids.len());
         };
-        let tool = void_tool(v).unwrap().unwrap();
+        let (tool, _) = void_tool(&v.record).unwrap().unwrap();
         let want = 32.0 * std::f64::consts::PI / 3.0;
         assert!((tool.volume(1e-10).unwrap() - want).abs() < 1e-6);
         let token = CancelToken::new();
         token.cancel();
         assert!(matches!(
-            cancel::within(&token, || void_tool(v)),
+            cancel::within(&token, || void_tool(&v.record)),
             Err(Error::Cancelled)
         ));
         assert!(matches!(
-            fuel::within(Fuel::Limit(1), || void_tool(v)),
+            fuel::within(Fuel::Limit(1), || void_tool(&v.record)),
             Err(Error::OutOfFuel { .. })
         ));
-        let mut broken = v.clone();
+        let mut broken = v.record.clone();
         broken.vertices.clear();
         assert!(matches!(void_tool(&broken), Ok(None)));
     }
@@ -410,5 +475,110 @@ mod tests {
         let (record, _) = b.to_record().unwrap();
         assert!(record.regions.iter().any(|r| r.void && r.shells.len() == 2));
         assert!(void_solids(&record).is_empty());
+    }
+    /// The mark an application puts on an entity, as SolidCraft's names are.
+    #[derive(Debug, Clone, PartialEq)]
+    struct Named(EntityRef);
+
+    impl AttributeHandlers for Named {}
+
+    /// tangency-labs/solidcraft#34856 review: a block 40 x 20 x 20 with two hollows, a box
+    /// [30, 38] x [2, 18] x [10, 18] and a cube of 4 at [5, 9]^3, its top edge at x = 40 rounded 7,
+    /// so the round reaches into the first hollow only. Every wall of both hollows is still
+    /// there and carries the attribute it had (six and six), as do the hollows' edges that the
+    /// round leaves; the first hollow's top and side, which the round cuts, too.
+    #[test]
+    fn a_void_s_walls_keep_their_attributes() {
+        const NAME: u64 = ids::USER_1 + 40;
+        let b = make_box([0.0; 3], [40.0, 20.0, 20.0]).unwrap();
+        let cut = |b, corner, size| {
+            let t = make_box(corner, size).unwrap();
+            crate::boolean::boolean(b, t, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap()
+        };
+        let b = cut(b, [30.0, 2.0, 10.0], [8.0, 16.0, 8.0]);
+        let b = cut(b, [5.0; 3], [4.0; 3]);
+        let named = |b: &Body| {
+            with_body("a test's names", b, |_, b| {
+                let mut out = Vec::new();
+                let faces = b.face_list().to_vec().into_iter().map(EntityRef::Face);
+                let edges = b.edge_list().to_vec().into_iter().map(EntityRef::Edge);
+                for e in faces.chain(edges) {
+                    for (_, a) in b.entity_attributes(e) {
+                        if a.attribute_id() == NAME {
+                            let name = a.application_value::<Named>().unwrap().0;
+                            out.push((matches!(e, EntityRef::Face(_)), name));
+                        }
+                    }
+                }
+                Ok(Ok::<_, Error>(out))
+            })
+            .unwrap()
+            .unwrap()
+        };
+        with_body("a test's names", &b, |_, b| {
+            let faces = b.face_list().to_vec().into_iter().map(EntityRef::Face);
+            let edges = b.edge_list().to_vec().into_iter().map(EntityRef::Edge);
+            for e in faces.chain(edges).collect::<Vec<_>>() {
+                b.add_attribute(e, Attribute::application(NAME, Behavior::Copy, Named(e)))?;
+            }
+            Ok(Ok::<_, Error>(()))
+        })
+        .unwrap()
+        .unwrap();
+        let before = named(&b);
+        assert_eq!(before.iter().filter(|(face, _)| *face).count(), 18);
+        let (record, order) = b.to_record().unwrap();
+        let voids = void_solids(&record);
+        assert_eq!(voids.len(), 2);
+        let walls: Vec<EntityRef> = voids
+            .iter()
+            .flat_map(|v| v.faces.iter().map(|&f| EntityRef::Face(order.faces[f])))
+            .collect();
+        assert_eq!(walls.len(), 12);
+        let edge = with_body("a test's edge", &b, |k, b| {
+            for (i, e) in b.edge_list().to_vec().into_iter().enumerate() {
+                if edge_point(k, b, e)?
+                    .is_some_and(|p| p[0] > 39.9 && p[2] > 19.9 && p[1] > 0.1 && p[1] < 19.9)
+                {
+                    return Ok(Ok::<_, Error>(i));
+                }
+            }
+            panic!("no edge there")
+        })
+        .unwrap()
+        .unwrap();
+        blend_past_voids(
+            &b,
+            None,
+            Blend::Round,
+            &[edge],
+            &[7.0],
+            BlendOptions::default(),
+        )
+        .unwrap()
+        .unwrap();
+        let after = named(&b);
+        for w in &walls {
+            assert!(
+                after.contains(&(true, *w)),
+                "{w:?} lost its name: {after:?}"
+            );
+        }
+        // the small hollow's twelve edges, and the first one's but the one the round took
+        let lost: Vec<_> = before
+            .iter()
+            .filter(|(face, e)| {
+                !face
+                    && !after.contains(&(false, *e))
+                    && voids.iter().any(|v| {
+                        v.edges
+                            .iter()
+                            .any(|&i| EntityRef::Edge(order.edges[i]) == *e)
+                    })
+            })
+            .collect();
+        assert_eq!(lost.len(), 1, "{lost:?}");
     }
 }

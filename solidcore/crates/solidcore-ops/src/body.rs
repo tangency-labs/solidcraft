@@ -1648,7 +1648,10 @@ pub fn finish_under(
 }
 
 /// Copies of each attribute `from` carries in `src`.
-fn attribute_copies(src: &Brep, from: EntityRef) -> Vec<solidcore::geom::attribute::Attribute> {
+pub(crate) fn attribute_copies(
+    src: &Brep,
+    from: EntityRef,
+) -> Vec<solidcore::geom::attribute::Attribute> {
     src.entity_attributes(from)
         .into_iter()
         .map(|(_, a)| a.make_copy())
