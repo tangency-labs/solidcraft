@@ -10,6 +10,7 @@
 pub use solidcraft_kernel_solidcore::surfaces::*;
 
 use crate::{Body, Result};
+use solidcraft_kernel_api::refusals::NoCroppedSlab;
 use solidcraft_kernel_api::{Plane, Region2, Vec3};
 use solidcraft_kernel_solidcore::adopt;
 
