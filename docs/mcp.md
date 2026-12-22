@@ -988,7 +988,7 @@ volume, mass and body count; check `ok` and `diagnostics` before applying any ca
 ```
 
 Apply the selected values separately with `parameters.change {changes}` if you intend to
-edit the design. Use `describe_command` for the input and output schemas.
+edit the design. Use `describe_command` (with `schemas: true` for the full input and output schemas).
 
 ### Body labels in screenshots
 
@@ -1469,9 +1469,9 @@ resolution option. Programmatic calls do not open the Trace Region card.
 For explicit regions, set `"keep_small_contours": true` to retain small
 contours. Omitting it or setting it to false preserves existing filtering.
 
-The interactive Trace Region card keeps its shared slider: edits apply to all
-selected regions, and additional picks inherit the current tolerance. Independent
-tolerances in this version are supplied programmatically through `regions`.
+The interactive Trace Region card shares one tolerance by default. With
+**Set tolerance per region** on, the slider edits the active region and each
+additional region starts at 20%. Programmatic calls use `regions` directly.
 
 Command catalogue entries (`engine.commands`, `solidcraft-cli commands`, and MCP
 `list_commands` with `compact: false`) include `ribbon`, a list of default built-in

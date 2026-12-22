@@ -2034,24 +2034,19 @@ fn with_expectation(b: &mut dyn Backend, reply: Value, expect: Option<Expect>, o
     attach_expectation(reply, expectation, false, opts)
 }
 
-/// Strict pre-flight rejection for MCP-specific invalid parameter shapes. Never fuzzes or rewrites
-/// inputs — only rejects with a clear suggestion.
-fn strict_mcp_precheck(command: &str, params: &Value) -> Result<(), String> {
-    let Some(obj) = params.as_object() else { return Ok(()) };
-    if command == "document.activate" && obj.contains_key("index") && !obj.contains_key("document") && !obj.contains_key("tab_id") {
-        return Err(
-            "invalid parameters for `document.activate`: use `document` (document_id, file path, or title) or `tab_id` (1-based tab id), not `index`"
-                .into(),
-        );
-    }
-    Ok(())
-}
-
 /// Enrich strict command errors with canonical parameter/command suggestions (zero input fuzzing).
-fn enrich_command_error(command: &str, params: &Value, error: String) -> String {
+pub(crate) fn enrich_command_error(command: &str, params: &Value, error: String) -> String {
     let obj = params.as_object();
     match command {
+        "document.activate" if error.contains("unknown key `index`") || error.contains("unknown field `index`") => {
+            return format!("{error}; use `document_id` (an open design's id from `document.list`, `document.revision`, or `file.new`), not `index`");
+        }
         "appearance.assign" => {
+            if !error.contains("preset name string") && obj.and_then(|o| o.get("appearance")).is_some_and(|v| !v.is_null() && !v.is_string()) {
+                return format!(
+                    "{error}; `appearance` must be a preset name string, not an object — pass `color`, `opacity`, and `pbr` ({{\"metallic\": ..., \"roughness\": ..., \"dielectric_ior\": 1.5}}) as top-level keys"
+                );
+            }
             if error.contains("give `bodies`, `faces` or `components`") && obj.is_some_and(|o| o.contains_key("body")) {
                 return format!("{error} (use `bodies: [\"<name>\"]` to target a whole body; `body` only disambiguates `faces`)");
             }
@@ -2077,7 +2072,7 @@ fn enrich_command_error(command: &str, params: &Value, error: String) -> String 
         {
             return format!("{error}; use `base: [x, y, z]` for the cylinder's bottom center in mm (and `operation: \"join\"|\"new\"|\"cut\"`)");
         }
-        "solid.box" if error.contains("unknown key `size`") => {
+        "solid.box" if error.contains("unknown key `size`") || (error.contains("`length`") && obj.is_some_and(|o| o.contains_key("size"))) => {
             return format!(
                 "{error}; use `length`, `width`, `height` (not `size`), placed by `corner: [x, y, z]` (minimum corner, default origin) or `center: [x, y, z]` (centroid)"
             );
@@ -2085,8 +2080,10 @@ fn enrich_command_error(command: &str, params: &Value, error: String) -> String 
         "solid.box" if error.contains("`center` must be a point") => {
             return format!("{error} (3D centroid in mm, e.g. `center: [0, 0, 5]`, not booleans)");
         }
-        "sketch.constraint.horizontal" | "sketch.constraint.vertical"
-            if error.contains("unknown key `entity`") || error.contains("unknown key `entities`") =>
+        "sketch.constraint.horizontal" | "sketch.constraint.vertical" | "sketch.constraint.horizontal_vertical"
+            if error.contains("unknown key `entity`")
+                || error.contains("unknown key `entities`")
+                || (error.contains("`line`") && obj.is_some_and(|o| o.contains_key("entity") || o.contains_key("entities"))) =>
         {
             return format!("{error}; pass `line: \"<curve_id>\"` or `points: [\"p1\", \"p2\"]`, not `entity`");
         }
@@ -2131,12 +2128,16 @@ fn enrich_missing_body_error(b: &mut dyn Backend, error: String) -> String {
         format!("{error} (the design currently has no bodies)")
     } else {
         let shown: Vec<String> = names.iter().take(10).map(|n| format!("`{n}`")).collect();
-        format!("{error} (existing bodies: {})", shown.join(", "))
+        let more = names.len().saturating_sub(10);
+        if more > 0 {
+            format!("{error} (existing bodies: {}, +{more} more)", shown.join(", "))
+        } else {
+            format!("{error} (existing bodies: {})", shown.join(", "))
+        }
     }
 }
 
 pub(crate) fn exec(b: &mut dyn Backend, command: &str, params: Value) -> Result<Value, String> {
-    strict_mcp_precheck(command, &params)?;
     b.call("engine.execute", json!({"command": command, "params": params}))
         .map_err(|error| enrich_command_error(command, &params, command_error(command, error)))
 }
@@ -2155,7 +2156,7 @@ fn command_error(command: &str, error: String) -> String {
     // An id that is exactly a registered tool name confuses the two namespaces: name the
     // distinction and its recovery instead of offering unrelated closest-command suggestions.
     if raw_id == command.trim() && is_tool_name(id) {
-        return tool_name_error(id);
+        return tool_name_error(raw_id, id);
     }
     let packed = raw_id != command.trim();
     let normalize = |s: &str| s.chars().filter(char::is_ascii_alphanumeric).map(|c| c.to_ascii_lowercase()).collect::<String>();
@@ -2188,11 +2189,17 @@ fn command_error(command: &str, error: String) -> String {
                 && words.iter().any(|w| w.eq_ignore_ascii_case("feature") || w.eq_ignore_ascii_case("timeline"))
                 && words.iter().any(|w| w.eq_ignore_ascii_case("update") || w.eq_ignore_ascii_case("edit") || w.eq_ignore_ascii_case("modify")))
                 || (spec.id == "appearance.assign"
-                    && words
-                        .iter()
-                        .any(|w| w.eq_ignore_ascii_case("material") || w.eq_ignore_ascii_case("appearance") || w.eq_ignore_ascii_case("color"))
+                    && (words.iter().any(|w| w.eq_ignore_ascii_case("appearance"))
+                        || (words.iter().any(|w| w.eq_ignore_ascii_case("color"))
+                            && !words.iter().any(|w| w.eq_ignore_ascii_case("sketch") || w.eq_ignore_ascii_case("component"))))
+                    && words.iter().any(|w| w.eq_ignore_ascii_case("set") || w.eq_ignore_ascii_case("assign") || w.eq_ignore_ascii_case("apply")))
+                || (spec.id == "material.assign"
+                    && words.iter().any(|w| w.eq_ignore_ascii_case("material"))
                     && words.iter().any(|w| w.eq_ignore_ascii_case("set") || w.eq_ignore_ascii_case("assign") || w.eq_ignore_ascii_case("apply")))
                 || (spec.id == "solid.combine"
+                    && !words
+                        .iter()
+                        .any(|w| w.eq_ignore_ascii_case("sketch") || w.eq_ignore_ascii_case("surface") || w.eq_ignore_ascii_case("curve"))
                     && words.iter().any(|w| {
                         w.eq_ignore_ascii_case("fuse")
                             || w.eq_ignore_ascii_case("union")
@@ -2200,7 +2207,7 @@ fn command_error(command: &str, error: String) -> String {
                             || w.eq_ignore_ascii_case("subtract")
                             || w.eq_ignore_ascii_case("intersect")
                     }))
-                || (spec.id == "body.move"
+                || (spec.id == "solid.move"
                     && words.iter().any(|w| w.eq_ignore_ascii_case("translate") || w.eq_ignore_ascii_case("move"))
                     && words.iter().any(|w| w.eq_ignore_ascii_case("solid") || w.eq_ignore_ascii_case("body")));
             let alternative = solidcraft_engine::cmd::command_verb_alternative(id, spec.id) || cad_synonym;
@@ -2239,13 +2246,13 @@ fn is_tool_name(name: &str) -> bool {
 /// The reply when a rejected command id is exactly a tool name: the recovery belongs to the
 /// tool namespace, not to a typo's closest-command suggestions. A tool that stands for one
 /// engine command (`undo` is `edit.undo`) names that command id.
-fn tool_name_error(id: &str) -> String {
-    match solidcraft_engine::agent_tools::tool_command(id) {
+fn tool_name_error(requested: &str, tool: &str) -> String {
+    match solidcraft_engine::agent_tools::tool_command(tool) {
         Some(command) => format!(
-            "unknown command `{id}`: `{id}` is an MCP tool, not an engine command id. Its engine command id is `{command}` (describe_command {{\"id\": \"{command}\"}} gives its parameters), or call the `{id}` tool itself."
+            "unknown command `{requested}`: `{tool}` is an MCP tool, not an engine command id. Its engine command id is `{command}` (describe_command {{\"id\": \"{command}\"}} gives its parameters), or call the `{tool}` tool itself."
         ),
         None => format!(
-            "unknown command `{id}`: `{id}` is an MCP tool, not an engine command id. Use MCP tools/list for its tool schema, or list_commands for engine command ids."
+            "unknown command `{requested}`: `{tool}` is an MCP tool, not an engine command id. Use MCP tools/list for its tool schema, or list_commands for engine command ids."
         ),
     }
 }
@@ -2253,10 +2260,19 @@ fn tool_name_error(id: &str) -> String {
 /// A `describe_command` rejection of an unknown id gets the same namespace hint or closest-command
 /// suggestions as `execute` (`command_error`), formatted with `did you mean`.
 fn describe_error(id: &str, error: String) -> String {
-    if error.starts_with(&format!("unknown command `{id}`")) {
+    let prefix = format!("unknown command `{id}`");
+    if error.starts_with(&prefix) {
         let enriched = command_error(id, error);
-        if let Some((head, rest)) = enriched.split_once("; closest: ") {
-            return format!("{head} (did you mean {rest}?)");
+        if let Some(after) = enriched.strip_prefix(&prefix)
+            && let Some(rest) = after.strip_prefix("; closest: ")
+        {
+            return match rest.split_once("; ") {
+                Some((hints, tail)) => {
+                    let tail = if tail.starts_with("command ids have no parameters") { "pass only the command id in `id`" } else { tail };
+                    format!("{prefix} (did you mean {hints}?); {tail}")
+                }
+                None => format!("{prefix} (did you mean {rest}?)"),
+            };
         }
         return enriched;
     }
@@ -2378,21 +2394,8 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
             let full_schemas = a.get("schemas").and_then(Value::as_bool).unwrap_or(false);
             // The engine rejects the requested id inside its own error, so the tool-name
             // hint must inspect the `id`, not the outer `engine.describe` command `exec` sees.
-            let mut reply = exec(b, "engine.describe", json!({"command": id})).map_err(|e| describe_error(id, e))?;
-            if !full_schemas
-                && let Some(spec) = solidcraft_engine::find_command(id)
-                && let Some(obj) = reply.as_object_mut()
-            {
-                let sig_entry = crate::find::entry(spec, false);
-                if let Some(sig_in) = sig_entry.get("input") {
-                    obj.insert("input".into(), sig_in.clone());
-                }
-                if let Some(sig_types) = sig_entry.get("types") {
-                    obj.insert("types".into(), sig_types.clone());
-                }
-                obj.remove("output");
-            }
-            Ok(reply)
+            let reply = exec(b, "engine.describe", json!({"command": id})).map_err(|e| describe_error(id, e))?;
+            Ok(if full_schemas { reply } else { compact_describe(id, reply) })
         }
         "execute" => {
             let id = str_arg(a, "command").ok_or("`command` is required")?;
@@ -2449,7 +2452,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                 if cosine(normal, normal).is_none() {
                     return Err("normal must be a nonzero vector".into());
                 }
-                let faces = exec(b, "model.faces", p.clone())?;
+                let faces = exec(b, "model.faces", p.clone()).map_err(|e| enrich_missing_body_error(b, e))?;
                 result["faces"] = faces["faces"]
                     .as_array()
                     .into_iter()
@@ -2459,7 +2462,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                     .collect::<Vec<Value>>()
                     .into();
             } else if str_arg(a, "faces") == Some("all") {
-                let faces = exec(b, "model.faces", p.clone())?;
+                let faces = exec(b, "model.faces", p.clone()).map_err(|e| enrich_missing_body_error(b, e))?;
                 result["faces"] = faces["faces"].clone();
             }
             if let Some(filter) = length_filter {
@@ -2477,7 +2480,7 @@ fn dispatch(b: &mut dyn Backend, name: &str, a: &Map<String, Value>) -> Result<V
                 if min > max {
                     return Err("min_length must not exceed max_length".into());
                 }
-                let edges = exec(b, "model.edges", p)?;
+                let edges = exec(b, "model.edges", p).map_err(|e| enrich_missing_body_error(b, e))?;
                 result["edges"] = edges["edges"]
                     .as_array()
                     .into_iter()
@@ -2776,10 +2779,30 @@ fn pending(b: &mut dyn Backend) -> Result<Value, String> {
     Ok(json!({"pending": what, "done": false, "running_s": p.get("running_s"), "note": "still running: call pending again to keep waiting"}))
 }
 
+/// Replace raw JSON Schemas in an `engine.describe` reply with a compact typed signature unless
+/// the caller opted into `schemas: true`.
+fn compact_describe(id: &str, mut reply: Value) -> Value {
+    if let Some(spec) = solidcraft_engine::find_command(id)
+        && let Some(obj) = reply.as_object_mut()
+    {
+        let sig_entry = crate::find::entry(spec, false);
+        if let Some(sig_in) = sig_entry.get("input") {
+            obj.insert("input".into(), sig_in.clone());
+        }
+        if let Some(sig_types) = sig_entry.get("types") {
+            obj.insert("types".into(), sig_types.clone());
+        }
+        obj.remove("output");
+    }
+    reply
+}
+
 /// How a tool step's result is cut down to what the tool itself would reply.
 enum Narrow {
     /// A `list_commands` step's catalog, narrowed as the tool narrows it.
     Commands(CommandQuery),
+    /// A `describe_command` step's reply, compacted unless `schemas: true`.
+    Describe(String),
     /// A `measure {summary: true}` step's reply, as `measure_summary` shapes it.
     MeasureSummary,
 }
@@ -2788,6 +2811,7 @@ impl Narrow {
     fn apply(&self, v: Value) -> Value {
         match self {
             Narrow::Commands(q) => q.apply(v),
+            Narrow::Describe(id) => compact_describe(id, v),
             Narrow::MeasureSummary => measure_summary(v),
         }
     }
@@ -2836,9 +2860,8 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
             return Err("unknown key `args` in a step: pass command parameters under `params`, not `args`".into());
         }
         if matches!(k.as_str(), "feature" | "feature_id") {
-            let k: String = k.chars().take(64).collect();
             return Err(format!(
-                "unknown key `{k}` in a step: a step is {{command, params}}. To edit an existing feature in the timeline, use {{\"command\": \"timeline.edit\", \"params\": {{\"feature\": <id or name>, \"set\": {{...}}}}}}"
+                "unknown key `{k}` in a step: a step is {{command, params}}, its parameters go in `params` (e.g. {{\"command\": \"timeline.edit\", \"params\": {{\"feature\": <id or name>, \"set\": {{...}}}}}} or {{\"command\": \"timeline.inspect\", \"params\": {{\"feature\": <id or name>}}}})"
             ));
         }
         let k: String = k.chars().take(64).collect();
@@ -2858,7 +2881,11 @@ fn batch_step(step: &Value) -> Result<(String, Value, Option<Narrow>), String> {
             p["expression"] = parameter_value(a)?;
             mapped("parameters.change", p)
         }
-        "describe_command" => mapped("engine.describe", json!({"command": str_arg(a, "id").ok_or("a `describe_command` step needs params {id}")?})),
+        "describe_command" => {
+            let id = str_arg(a, "id").ok_or("a `describe_command` step needs params {id}")?;
+            let full_schemas = a.get("schemas").and_then(Value::as_bool).unwrap_or(false);
+            Ok(("engine.describe".into(), json!({"command": id}), (!full_schemas).then(|| Narrow::Describe(id.to_string()))))
+        }
         "execute" => {
             let inner = str_arg(a, "command").ok_or("an `execute` step needs params {command, params}")?;
             if !inner.contains('.') && TOOL_STEPS.contains(&inner) {

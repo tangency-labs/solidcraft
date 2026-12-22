@@ -55,6 +55,7 @@ fn corner() -> ModelPoint {
         edges: vec!["e".into(), "f".into()],
         centre: false,
         end_of_first: None,
+        extreme: None,
         path: Vec::new(),
     })
 }
@@ -2439,6 +2440,7 @@ fn linear_extension_lines_clear_edge_on_rim_reach_with_gap() {
             edges: vec!["F1:rim_a".into()],
             centre: true,
             end_of_first: None,
+            extreme: None,
             path: Vec::new(),
         }),
         b: solidcraft_doc::drawing::dimension::ModelPoint::Body(solidcraft_doc::drawing::dimension::BodyPoint {
@@ -2447,6 +2449,7 @@ fn linear_extension_lines_clear_edge_on_rim_reach_with_gap() {
             edges: vec!["F1:rim_b".into()],
             centre: true,
             end_of_first: None,
+            extreme: None,
             path: Vec::new(),
         }),
         direction: LinearDirection::Horizontal,
@@ -2632,6 +2635,7 @@ fn linear_extension_lines_start_past_hole_centre_mark_ends() {
             origin_feature: 1,
             edges: vec![edge.into()],
             centre,
+            extreme: None,
             end_of_first: None,
             path: Vec::new(),
         })
