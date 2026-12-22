@@ -1696,6 +1696,7 @@ surface.morph .control_face Point3
 surface.morph .faces[] Point3
 surface.morph .tolerance LengthExpr
 surface.offset .distance LengthExpr
+surface.offset .distance[] LengthExpr
 surface.offset .faces[] Point3
 surface.offset .tolerance LengthExpr
 surface.offset_curve .face Point3

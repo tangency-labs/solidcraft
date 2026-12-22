@@ -1303,8 +1303,20 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             stays_a_surface(st, *stays_surface);
             Ok(())
         }
-        FeatureKind::SurfaceOffset { faces, body, distance, chain, tolerance, stays_surface, shown_pick, corners } => {
+        FeatureKind::SurfaceOffset { faces, body, distance, face_distances, chain, tolerance, stays_surface, shown_pick, corners } => {
             let d = val(vals, distance, Kind::Length)?;
+            // each pick's own distance (#34044), one per point of `faces`, in its order
+            let each: Option<Vec<f64>> = if face_distances.is_empty() {
+                None
+            } else if face_distances.len() != faces.len() {
+                return Err(DocError::Invalid(format!(
+                    "Offset: {} distances for {} picked faces: give one per face, in the order of the faces",
+                    face_distances.len(),
+                    faces.len()
+                )));
+            } else {
+                Some(face_distances.iter().map(|e| val(vals, e, Kind::Length)).collect::<Result<_>>()?)
+            };
             let tol = match tolerance {
                 Some(t) => val(vals, t, Kind::Length)?,
                 None => 0.01,
@@ -1314,16 +1326,53 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let (made, kept_apart) = from_shown(doc, st, f, *shown_pick, |st| {
                 let i = body_at(st, body, &crate::plain(faces))?;
                 let Some(mb) = st.bodies.get(i) else { return Err(DocError::Invalid("body".into())) };
-                let picks = if *chain { smooth_chain(mb, &crate::plain(faces)) } else { crate::plain(faces) };
+                let points = crate::plain(faces);
+                let picks = if *chain { smooth_chain(mb, &points) } else { points.clone() };
+                let face_at = |p: Vec3| {
+                    crate::appearance::face_index_at(mb, p).ok_or_else(|| DocError::Invalid(format!("Offset: no face of {} at {p}", mb.name)))
+                };
                 let mut picked: Vec<usize> = Vec::new();
                 for p in &picks {
-                    let fi = crate::appearance::face_index_at(mb, *p)
-                        .ok_or_else(|| DocError::Invalid(format!("Offset: no face of {} at {p}", mb.name)))?;
+                    let fi = face_at(*p)?;
                     if !picked.contains(&fi) {
                         picked.push(fi);
                     }
                 }
-                let (moved, kept_apart) = kernel::offset_surface_with(&mb.body, &picked, d, tol, corners)?;
+                // each picked face at its pick's distance (with `chain`, the pick's whole chain's);
+                // a face two picks give different distances is refused, naming it
+                let distances: Vec<f64> = match &each {
+                    None => vec![d; picked.len()],
+                    Some(each) => {
+                        let mut of: std::collections::BTreeMap<usize, f64> = std::collections::BTreeMap::new();
+                        for (p, dist) in points.iter().zip(each) {
+                            let reach = if *chain { smooth_chain(mb, std::slice::from_ref(p)) } else { vec![*p] };
+                            for q in reach {
+                                let fi = face_at(q)?;
+                                match of.get(&fi) {
+                                    None => {
+                                        of.insert(fi, *dist);
+                                    }
+                                    Some(given) if given == dist => {}
+                                    Some(given) => {
+                                        return Err(DocError::Invalid(format!(
+                                            "Offset: the face of {} at {q} is given two distances, {} mm and {} mm: give each face one",
+                                            mb.name,
+                                            super::show_mm(*given),
+                                            super::show_mm(*dist)
+                                        )));
+                                    }
+                                }
+                            }
+                        }
+                        picked
+                            .iter()
+                            .map(|fi| {
+                                of.get(fi).copied().ok_or_else(|| DocError::Invalid(format!("Offset: no distance for face {fi} of {}", mb.name)))
+                            })
+                            .collect::<Result<_>>()?
+                    }
+                };
+                let (moved, kept_apart) = kernel::offset_surface_each(&mb.body, &picked, &distances, tol, corners)?;
                 Ok((Traced::step(moved, &[&mb.traced()]), kept_apart))
             })?;
             // faces extended corners could not join move apart: never silently (#32027)

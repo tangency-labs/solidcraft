@@ -111,7 +111,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("surface_offset")
         .contract(&OFFSET_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(concat!("faces: [[x,y,z]] (points on the faces); body?; distance: expr (signed, along the faces' normals; 0 copies the faces); chain?: bool (each pick's whole smooth chain of faces); tolerance?: expr (how far apart the offsets of two neighbouring faces may lie along their shared edge and still be joined into one edge, default 0.01 mm; it does not change any face's shape; faces across a sharp edge are joined exactly, without it); corners?: extended|apart (default extended: picked faces that turn sharply across an edge they share move as one sheet, each extended until the offsets meet or trimmed where they cross; faces it cannot join (facing different ways, three on one edge, a face left with nothing) move apart, with a warning naming them; apart: each face moves on its own and they come apart there, as features saved before it build). Every face moves to its exact offset, none is fitted: a sphere stays a sphere, a spline face keeps its exact offset surface, and an offset that would fold a face over is refused. A new surface body; stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)", feature_common_doc!())),
+        .params(concat!("faces: [[x,y,z]] (points on the faces); body?; distance: expr | [expr, …] (signed, along the faces' normals; 0 copies the faces; a list gives each point of `faces` its own, in its order, with `chain` for the pick's whole chain: across a sharp edge two faces at different distances still meet where their offsets do, as at one distance; two faces that meet smoothly can't take different distances with corners extended, as their offsets never meet); chain?: bool (each pick's whole smooth chain of faces); tolerance?: expr (how far apart the offsets of two neighbouring faces may lie along their shared edge and still be joined into one edge, default 0.01 mm; it does not change any face's shape; faces across a sharp edge are joined exactly, without it); corners?: extended|apart (default extended: picked faces that turn sharply across an edge they share move as one sheet, each extended until the offsets meet or trimmed where they cross; faces it cannot join (facing different ways, three on one edge, a face left with nothing) move apart, with a warning naming them; apart: each face moves on its own and they come apart there, as features saved before it build). Every face moves to its exact offset, none is fitted: a sphere stays a sphere, a spline face keeps its exact offset surface, and an offset that would fold a face over is refused. A new surface body; stays_surface?: bool (default true: a result whose shells close stays a surface body, which Stitch makes a solid; false: it becomes a solid, as features saved before it keep)", feature_common_doc!())),
     CommandSpec::new("surface.midsurface", "Midsurface", crate::checked!("surface.midsurface", midsurface)).begins_edit()
         .at("SURFACE", "CREATE")
         .icon("surface_midsurface")
@@ -753,8 +753,36 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
     if faces.is_empty() || faces.len() > 10_000 {
         return Err(bad(cmd, "`faces` must list points on the faces to offset"));
     }
-    let distance = required_expr(p, "distance", cmd, "`distance` is required")?;
+    // one distance for every face, or (#34044) a list: each pick's own, in the order of `faces`
+    let face_distances = match p.get("distance") {
+        Some(Value::Array(list)) => {
+            if list.len() != faces.len() {
+                return Err(bad(
+                    cmd,
+                    format!(
+                        "`distance` lists {} distances for {} picked faces: give one per point of `faces`, in its order, or one for all",
+                        list.len(),
+                        faces.len()
+                    ),
+                ));
+            }
+            let mut each = Vec::with_capacity(list.len());
+            for (i, v) in list.iter().enumerate() {
+                let e = expr(&serde_json::json!({ "d": v }), "d").ok_or_else(|| bad(cmd, format!("`distance[{i}]` {}", expr_problem(Some(v)))))?;
+                check_expr(s, &e, Kind::Length, cmd, &format!("distance[{i}]"))?;
+                each.push(e);
+            }
+            each
+        }
+        _ => Vec::new(),
+    };
+    let distance = match face_distances.first() {
+        Some(first) => first.clone(),
+        None => required_expr(p, "distance", cmd, "`distance` is required")?,
+    };
     check_expr(s, &distance, Kind::Length, cmd, "distance")?;
+    // one expression in every entry is that distance for every face: saved as one, as before
+    let face_distances = if face_distances.iter().all(|e| *e == distance) { Vec::new() } else { face_distances };
     let tolerance = expr(p, "tolerance");
     if let Some(t) = &tolerance {
         check_expr(s, t, Kind::Length, cmd, "tolerance")?;
@@ -763,6 +791,7 @@ fn offset(s: &mut Session, p: &Value) -> Result<Value> {
         faces: faces.into_iter().map(FacePick).collect(),
         body: str_(p, "body").map(BodyName::from),
         distance,
+        face_distances,
         chain: bool_(p, "chain").unwrap_or(false),
         tolerance,
         stays_surface: stays_surface(p, cmd)?,
@@ -6284,6 +6313,235 @@ mod tests {
         let old = Session::new(solidcraft_doc::Document::from_json(&old.to_string()).unwrap());
         assert!((area(&old, "Joined") - 7200.0).abs() < 1e-9, "{}", area(&old, "Joined"));
         assert_eq!(shells(&old, "Joined"), 2);
+    }
+
+    /// Offset Surface at a distance per face (#34044), the issue's L: lines (0,0)-(20,0)-(20,20)
+    /// extruded 10, face 1 (on y = 0, facing -y) by 2 and face 2 (on x = 20, facing +x) by 4.
+    /// Face 1 lies on y = -2, face 2 on x = 24, joined where those planes meet: 24 × 10 + 22 × 10
+    /// = 460 mm², one shell. The list is saved (`face_distances`, `distance` its first) and
+    /// survives undo, redo and reopening; a parameter in one entry follows a change (w = 4 → 6:
+    /// 260 + 220 = 480); the same distance in every entry is the single distance's offset, bit for
+    /// bit, and saves no list; a feature with one distance saves none either, as before. A list
+    /// of the wrong length or an entry that isn't a length is refused, and so are two faces that
+    /// meet smoothly at different distances, by name. A redefine with one distance, the window's
+    /// (the first, unchanged), keeps the list; a new one moves every face by it.
+    #[cfg(feature = "solidcore")]
+    #[test]
+    fn offset_surface_takes_a_distance_per_face() {
+        let l = |s: &mut Session| {
+            run(s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+            run(s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 20]]}));
+            run(s, "sketch.finish", json!({}));
+            run(s, "surface.extrude", json!({"sketch": "S", "curves": ["l1", "l2"], "distance": 10, "body_name": "L"}));
+        };
+        let faces = json!([[10, 0, 5], [20, 10, 5]]);
+        let bbox = |s: &Session, name: &str| solidcraft_kernel::measure(&s.world_state().unwrap().body(name).unwrap().body).unwrap().bbox;
+        let shells = |s: &Session, name: &str| s.world_state().unwrap().body(name).unwrap().body.shell_count();
+        let mut s = Session::default();
+        l(&mut s);
+        run(&mut s, "surface.offset", json!({"body": "L", "faces": faces, "distance": [2, 4], "body_name": "O", "name": "Off"}));
+        assert!((area(&s, "O") - 460.0).abs() < 1e-9, "{}", area(&s, "O"));
+        let b = bbox(&s, "O");
+        assert!((b.min.y + 2.0).abs() < 1e-9 && (b.max.x - 24.0).abs() < 1e-9, "{b:?}");
+        assert_eq!(shells(&s, "O"), 1);
+        let saved: Value = serde_json::from_str(&s.doc.to_json()).unwrap();
+        let off = saved["features"].as_array().unwrap().iter().find(|f| f["name"] == "Off").unwrap().clone();
+        assert_eq!((off["distance"].clone(), off["face_distances"].clone()), (json!("2"), json!(["2", "4"])), "{off}");
+        // undo, redo, reopen
+        run(&mut s, "edit.undo", json!({}));
+        assert!(s.world_state().unwrap().body("O").is_none());
+        run(&mut s, "edit.redo", json!({}));
+        assert!((area(&s, "O") - 460.0).abs() < 1e-9);
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        assert!((area(&cold, "O") - 460.0).abs() < 1e-9 && shells(&cold, "O") == 1);
+
+        // a parameter in one entry follows a change
+        let mut p = Session::default();
+        l(&mut p);
+        run(&mut p, "parameters.add", json!({"name": "w", "expression": "4 mm"}));
+        run(&mut p, "surface.offset", json!({"body": "L", "faces": faces, "distance": ["2 mm", "w"], "body_name": "O"}));
+        assert!((area(&p, "O") - 460.0).abs() < 1e-9, "{}", area(&p, "O"));
+        run(&mut p, "parameters.change", json!({"name": "w", "expression": "6 mm"}));
+        assert!((area(&p, "O") - 480.0).abs() < 1e-9, "{}", area(&p, "O"));
+        assert!((bbox(&p, "O").max.x - 26.0).abs() < 1e-9);
+
+        // one distance in every entry is that distance's offset, bit for bit
+        let mut e = Session::default();
+        l(&mut e);
+        run(&mut e, "surface.offset", json!({"body": "L", "faces": faces, "distance": [3, "3 mm"], "body_name": "Each"}));
+        run(&mut e, "surface.offset", json!({"body": "L", "faces": faces, "distance": 3, "body_name": "One", "name": "One"}));
+        let st = e.world_state().unwrap();
+        let record = |name: &str| format!("{:?}", st.body(name).unwrap().body.record());
+        assert_eq!(record("Each"), record("One"));
+        let saved: Value = serde_json::from_str(&e.doc.to_json()).unwrap();
+        let one = saved["features"].as_array().unwrap().iter().find(|f| f["name"] == "One").unwrap().clone();
+        assert!(one.get("face_distances").is_none(), "a single distance saves no list: {one}");
+        run(&mut e, "surface.offset", json!({"body": "L", "faces": faces, "distance": ["3", "3"], "body_name": "Same", "name": "Same"}));
+        let saved: Value = serde_json::from_str(&e.doc.to_json()).unwrap();
+        let same = saved["features"].as_array().unwrap().iter().find(|f| f["name"] == "Same").unwrap().clone();
+        assert!(same.get("face_distances").is_none(), "one expression in every entry saves none: {same}");
+
+        // refused: the wrong length, an entry that isn't a length, nothing added
+        let before = s.doc.features.len();
+        for (distance, says) in [
+            (json!([2]), "`distance` lists 1 distances for 2 picked faces"),
+            (json!([2, 4, 6]), "`distance` lists 3 distances for 2 picked faces"),
+            (json!([2, "nope"]), "distance[1]"),
+            (json!([2, null]), "distance"),
+        ] {
+            let err = s.execute("surface.offset", &json!({"body": "L", "faces": faces, "distance": distance})).unwrap_err().to_string();
+            assert!(err.contains(says), "{distance}: {err}");
+        }
+        // two picks on one face at different distances: refused, naming the face
+        let err = s.execute("surface.offset", &json!({"body": "L", "faces": [[10, 0, 5], [5, 0, 5]], "distance": [2, 3]})).unwrap_err().to_string();
+        assert!(err.contains("is given two distances, 2 mm and 3 mm"), "{err}");
+        assert_eq!(s.doc.features.len(), before);
+
+        // faces meeting smoothly at different distances never meet: refused, naming them
+        let mut t = Session::default();
+        run(&mut t, "sketch.create", json!({"plane": "XY", "name": "T"}));
+        // a line along +x into an arc tangent to it (centre (0, 10), from (0, 0) to (10, 10))
+        let a = run(&mut t, "sketch.line", json!({"points": [[-20, 0], [0, 0]]}))["created"]["curves"][0].clone();
+        let b = run(&mut t, "sketch.arc.center_point", json!({"center": [0, 10], "start": [0, 0], "end": [10, 10]}))["created"]["curves"][0].clone();
+        run(&mut t, "sketch.finish", json!({}));
+        run(&mut t, "surface.extrude", json!({"sketch": "T", "curves": [a, b], "distance": 10, "body_name": "Tan"}));
+        let on_arc = [10.0 / 2f64.sqrt(), 10.0 - 10.0 / 2f64.sqrt(), 5.0];
+        let err = t.execute("surface.offset", &json!({"body": "Tan", "faces": [[-10, 0, 5], on_arc], "distance": [2, 4]})).unwrap_err().to_string();
+        assert!(err.contains("meet smoothly") && err.contains("never meet"), "{err}");
+        run(
+            &mut t,
+            "surface.offset",
+            json!({"body": "Tan", "faces": [[-10, 0, 5], on_arc], "distance": [2, 4], "corners": "apart", "body_name": "Apart"}),
+        );
+        assert_eq!(shells(&t, "Apart"), 2);
+
+        // a redefine with the window's one distance, the first, keeps the list; a new one is for all
+        let params = |d: Value| json!({"body": "L", "faces": faces, "distance": d, "body_name": "O"});
+        run(&mut s, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params(json!("2"))}));
+        assert!((area(&s, "O") - 460.0).abs() < 1e-9, "{}", area(&s, "O"));
+        run(&mut s, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params(json!(3))}));
+        // both faces by 3: 23 × 10 twice
+        assert!((area(&s, "O") - 460.0).abs() < 1e-9 && (bbox(&s, "O").min.y + 3.0).abs() < 1e-9, "{:?}", bbox(&s, "O"));
+
+        // an edit of `distance` alone moves every face by it, dropping the list; the same
+        // distance changes nothing
+        let mut c = Session::default();
+        l(&mut c);
+        run(&mut c, "surface.offset", json!({"body": "L", "faces": faces, "distance": [2, 4], "body_name": "O", "name": "Off"}));
+        run(&mut c, "timeline.edit", json!({"feature": "Off", "set": {"distance": "2"}}));
+        assert!((bbox(&c, "O").max.x - 24.0).abs() < 1e-9, "unchanged: {:?}", bbox(&c, "O"));
+        run(&mut c, "timeline.edit", json!({"feature": "Off", "set": {"distance": 1}}));
+        let b = bbox(&c, "O");
+        assert!((area(&c, "O") - 420.0).abs() < 1e-9 && (b.min.y + 1.0).abs() < 1e-9 && (b.max.x - 21.0).abs() < 1e-9, "{b:?}");
+    }
+
+    /// A Surface Offset's distances per face as parameters (#34044, #35565 review), on the L of
+    /// `offset_surface_takes_a_distance_per_face`: face 1 at d1 lies on y = -d1 and runs to
+    /// x = 20 + d2, face 2 at d2 on x = 20 + d2 from y = -d1, so the joined sheet has area
+    /// 10 · ((20 + d2) + (20 + d1)) = 10 · (40 + d1 + d2). `distance` is the first of
+    /// `face_distances`, so the feature's `Distance` parameter and its first `Face distance` are
+    /// one value: changing either moves face 1 and keeps them equal ([2, 4] → 460; `Distance` 5
+    /// → [5, 4], 490; first face distance 1 → [1, 4], 450); the second moves face 2 alone ([1, 6],
+    /// 470). Both in one change agree (3: [3, 6], 490) or are refused. A `timeline.edit` of the
+    /// list alone takes `distance` with it ([5, 6]: 510); one naming both must agree. A parameter
+    /// import naming both takes one value (4: [4, 6], 500) and refuses two in either row order.
+    /// A feature reading the first face distance is driven by `Distance` too. In a design in
+    /// centimetres a redefine keeping the one distance keeps [2, 4] millimetres; one with the
+    /// picks reordered moves both faces by the one distance (440).
+    #[test]
+    fn offset_surface_distances_per_face_follow_their_parameters() {
+        let mut s = Session::default();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 20]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "surface.extrude", json!({"sketch": "S", "curves": ["l1", "l2"], "distance": 10, "body_name": "L"}));
+        let faces = json!([[10, 0, 5], [20, 10, 5]]);
+        run(&mut s, "surface.offset", json!({"body": "L", "faces": faces, "distance": [2, 4], "body_name": "O", "name": "Off"}));
+        let bbox = |s: &Session| solidcraft_kernel::measure(&s.world_state().unwrap().body("O").unwrap().body).unwrap().bbox;
+        // the sheet at [d1, d2], and `distance` still the first of the list
+        let at = |s: &Session, d1: f64, d2: f64| {
+            let want = 10.0 * (40.0 + d1 + d2);
+            assert!((area(s, "O") - want).abs() < 1e-9, "[{d1}, {d2}]: area {} for {want}", area(s, "O"));
+            let b = bbox(s);
+            assert!((b.min.y + d1).abs() < 1e-9 && (b.max.x - 20.0 - d2).abs() < 1e-9, "[{d1}, {d2}]: {b:?}");
+            let f = s.doc.features.iter().find(|f| f.name == "Off").unwrap();
+            let solidcraft_doc::FeatureKind::SurfaceOffset { distance, face_distances, .. } = &f.kind else { panic!("an offset") };
+            assert_eq!(face_distances.len(), 2);
+            assert_eq!(Some(distance), face_distances.first(), "`distance` is the first of the list");
+        };
+        at(&s, 2.0, 4.0);
+        let names = s.doc.features.iter().find(|f| f.name == "Off").unwrap().param_names.clone();
+        let [distance, first, second] = [0, 1, 2].map(|k| names[k].clone());
+        assert!(!distance.is_empty() && !first.is_empty() && !second.is_empty(), "{names:?}");
+        run(&mut s, "parameters.change", json!({"name": distance, "expression": "5 mm"}));
+        at(&s, 5.0, 4.0);
+        run(&mut s, "parameters.change", json!({"name": first, "expression": "1 mm"}));
+        at(&s, 1.0, 4.0);
+        run(&mut s, "parameters.change", json!({"name": second, "expression": "6 mm"}));
+        at(&s, 1.0, 6.0);
+        run(&mut s, "parameters.change", json!({"changes": {distance.clone(): "3 mm", first.clone(): "3 mm"}}));
+        at(&s, 3.0, 6.0);
+        let err = s.execute("parameters.change", &json!({"changes": {distance.clone(): "2 mm", first.clone(): "7 mm"}})).unwrap_err().to_string();
+        assert!(err.contains("are one distance of `Off`"), "{err}");
+        at(&s, 3.0, 6.0);
+        // undo takes a parameter change back with its pair
+        run(&mut s, "edit.undo", json!({}));
+        at(&s, 1.0, 6.0);
+
+        // `timeline.edit` of the list alone: `distance` follows its first entry
+        run(&mut s, "timeline.edit", json!({"feature": "Off", "set": {"face_distances": [5, 6]}}));
+        at(&s, 5.0, 6.0);
+        let err = s.execute("timeline.edit", &json!({"feature": "Off", "set": {"distance": 1, "face_distances": [2, 6]}})).unwrap_err().to_string();
+        assert!(err.contains("`distance` is the first of `face_distances`"), "{err}");
+        run(&mut s, "timeline.edit", json!({"feature": "Off", "set": {"distance": 2, "face_distances": [2, 6]}}));
+        at(&s, 2.0, 6.0);
+
+        // an import naming both: one value is taken ([4, 6]), two are refused whichever row comes
+        // first, the design left as it was
+        let rows = |a: (&str, &str), b: (&str, &str)| json!([{"name": a.0, "expression": a.1}, {"name": b.0, "expression": b.1}]).to_string();
+        run(&mut s, "parameters.import", json!({"text": rows((distance.as_str(), "4 mm"), (first.as_str(), "4 mm"))}));
+        at(&s, 4.0, 6.0);
+        // spaces round an expression change nothing
+        run(&mut s, "parameters.import", json!({"text": rows((distance.as_str(), "4 mm"), (first.as_str(), " 4 mm "))}));
+        at(&s, 4.0, 6.0);
+        for text in [rows((distance.as_str(), "1 mm"), (first.as_str(), "7 mm")), rows((first.as_str(), "7 mm"), (distance.as_str(), "1 mm"))] {
+            let err = s.execute("parameters.import", &json!({"text": text})).unwrap_err().to_string();
+            assert!(err.contains("are one distance of `Off`"), "{text}: {err}");
+            at(&s, 4.0, 6.0);
+        }
+
+        // a feature reading only the first face distance is driven by `Distance` as well: the
+        // two are one value
+        run(&mut s, "solid.box", json!({"length": format!("{first} + 1"), "width": 5, "height": 5, "corner": [0, 50, 0]}));
+        for name in [&distance, &first] {
+            let users = run(&mut s, "parameters.users", json!({"name": name}));
+            let drives: Vec<&str> = users["drives"].as_array().unwrap().iter().filter_map(|d| d["name"].as_str()).collect();
+            assert!(drives.len() == 2 && drives.contains(&"Off"), "{name}: the offset and the box: {users}");
+        }
+
+        // a design in centimetres: the stored bare distances are millimetres, and a redefine
+        // that keeps the window's one distance (as stored, or as a length) keeps them so ([2, 4],
+        // 460), never 2 cm and 4 cm
+        let mut c = Session::default();
+        run(&mut c, "sketch.create", json!({"plane": "XY", "name": "S"}));
+        run(&mut c, "sketch.line", json!({"points": [[0, 0], [20, 0], [20, 20]]}));
+        run(&mut c, "sketch.finish", json!({}));
+        run(&mut c, "surface.extrude", json!({"sketch": "S", "curves": ["l1", "l2"], "distance": 10, "body_name": "L"}));
+        run(&mut c, "surface.offset", json!({"body": "L", "faces": faces, "distance": [2, 4], "body_name": "O", "name": "Off"}));
+        run(&mut c, "document.units", json!({"units": "cm"}));
+        at(&c, 2.0, 4.0);
+        for kept in [json!("2"), json!("2 mm")] {
+            let params = json!({"body": "L", "faces": faces, "distance": kept, "body_name": "O"});
+            run(&mut c, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}));
+            at(&c, 2.0, 4.0);
+        }
+        // the same two picks in the other order are other picks: every face by the window's one
+        // distance (2 mm: 10 · (40 + 2 + 2) = 440), never each face by the other's
+        let swapped = json!([[20, 10, 5], [10, 0, 5]]);
+        let params = json!({"body": "L", "faces": swapped, "distance": "2 mm", "body_name": "O"});
+        run(&mut c, "timeline.redefine", json!({"feature": "Off", "command": "surface.offset", "params": params}));
+        let b = bbox(&c);
+        assert!((area(&c, "O") - 440.0).abs() < 1e-9 && (b.min.y + 2.0).abs() < 1e-9 && (b.max.x - 22.0).abs() < 1e-9, "{b:?}");
     }
 
     /// A positive Offset Surface distance goes outward from the solid on a mirrored body too

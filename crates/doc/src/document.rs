@@ -4183,6 +4183,13 @@ pub enum FeatureKind {
         body: Option<BodyName>,
         #[walk(length = "Distance")]
         distance: Expr,
+        /// Each pick's own distance (#34044), one per point of `faces` in its order (with
+        /// `chain`, for the pick's whole chain); `distance` is then the first. Empty, every face
+        /// moves by `distance`, as features saved before it do
+        /// (`format/pending/surface-offset-face-distances.rs`).
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        #[walk(length = |_i: usize, _n: usize| "Face distance")]
+        face_distances: Vec<Expr>,
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         chain: bool,
         #[serde(default, skip_serializing_if = "Option::is_none")]

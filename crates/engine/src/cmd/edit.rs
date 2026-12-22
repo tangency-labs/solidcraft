@@ -2476,6 +2476,29 @@ fn edit_feature(s: &mut Session, p: &Value) -> Result<Value> {
     let set = hole_position_expressions(set, &f.kind);
     let set = box_center_field(set, &f.kind, cmd)?;
     let mut set = numbers_as_expressions(command_profiles(s, &set, &before, cmd)?, &before);
+    // A Surface Offset given a new `distance` alone moves every face by it (#34044): its list of
+    // distances per face goes, as a `timeline.redefine` with a new distance drops it.
+    if matches!(&f.kind, FeatureKind::SurfaceOffset { face_distances, .. } if !face_distances.is_empty())
+        && set.get("face_distances").is_none()
+        && set.get("distance").is_some_and(|d| Some(d) != before.get("distance"))
+        && let Some(m) = set.as_object_mut()
+    {
+        m.insert("face_distances".into(), Value::Array(Vec::new()));
+    }
+    // A new list of distances per face: `distance` is its first entry, as `surface.offset` saves
+    // it, so an edit naming only the list moves `distance` with it and one naming both agrees.
+    if matches!(&f.kind, FeatureKind::SurfaceOffset { .. })
+        && let Some(first) = set.get("face_distances").and_then(Value::as_array).and_then(|list| list.first()).cloned()
+        && let Some(m) = set.as_object_mut()
+    {
+        match m.get("distance").map(|given| *given == first) {
+            None => {
+                m.insert("distance".into(), first);
+            }
+            Some(true) => {}
+            Some(false) => return Err(bad(cmd, "`distance` is the first of `face_distances`: give the same expression, or only the list")),
+        }
+    }
     // An Align's `from`, `to` and faces are picks; they, its planes and frames and `flip` decide the stored ways again.
     let align = matches!(f.kind, FeatureKind::Align { .. });
     let align_picks = if align { super::features_more::take_align_picks(&mut set)? } else { [None, None] };
@@ -5378,6 +5401,27 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
     {
         let kept = corners.unwrap_or(solidcraft_kernel::OffsetCorners::Apart);
         parameters.entry("corners").or_insert_with(|| json!(kept));
+    }
+    // The Surface Offset window has one distance box, which shows the first pick's (#34044): an
+    // edit that leaves it at that (as stored, or as a stored length) and keeps the same picks
+    // keeps each pick's own distance, each as a stored length so that a bare number stays
+    // millimetres in a design of other units; one that changes it moves every face by the new one.
+    if let FeatureKind::SurfaceOffset { distance, face_distances, faces, .. } = &old.kind
+        && !face_distances.is_empty()
+        && cid == "surface.offset"
+        && let Some(parameters) = params.as_object_mut()
+        && parameters
+            .get("distance")
+            .and_then(|given| crate::params::expr(&json!({ "d": given }), "d"))
+            .is_some_and(|given| given == *distance || stored_length(distance).as_str() == Some(given.as_str()))
+        && parameters.get("faces").and_then(Value::as_array).is_none_or(|picks| {
+            // the same picks in the same order: each distance stays on its own face (picks moved,
+            // reordered or changed in number take the window's one distance)
+            picks.len() == faces.len()
+                && picks.iter().zip(faces).all(|(given, kept)| crate::params::vec3(given).is_some_and(|given| given.dist(kept.0) < 1e-9))
+        })
+    {
+        parameters.insert("distance".into(), Value::Array(face_distances.iter().map(stored_length).collect()));
     }
     // The Surface Offset window has no box for the tolerance: an edit that names none keeps it.
     if let FeatureKind::SurfaceOffset { tolerance: Some(tolerance), .. } = &old.kind

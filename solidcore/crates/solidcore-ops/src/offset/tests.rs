@@ -7711,12 +7711,12 @@ fn a_sheet_turns_sharply_where_two_faces_meet_at_an_angle() {
         let drop: Vec<usize> = all.iter().copied().filter(|i| !kept.contains(i)).collect();
         crate::trim::remove_faces(&b, &o, &drop).unwrap()
     };
-    assert!(super::sheet_turns_sharply(&keeping(&[top, side]), 1.0).unwrap());
-    assert!(!super::sheet_turns_sharply(&keeping(&[top]), 1.0).unwrap());
-    assert!(!super::sheet_turns_sharply(&keeping(&[top, bottom]), 1.0).unwrap());
+    assert!(super::sheet_turns_sharply(&keeping(&[top, side]), &[1.0]).unwrap());
+    assert!(!super::sheet_turns_sharply(&keeping(&[top]), &[1.0]).unwrap());
+    assert!(!super::sheet_turns_sharply(&keeping(&[top, bottom]), &[1.0]).unwrap());
     // The closed block turns at every edge.
-    assert!(super::sheet_turns_sharply(&b, 1.0).unwrap());
-    assert_eq!(super::sheet_turns_sharply(&b, 0.0), Err(Error::Argument));
+    assert!(super::sheet_turns_sharply(&b, &[1.0]).unwrap());
+    assert_eq!(super::sheet_turns_sharply(&b, &[0.0]), Err(Error::Argument));
 }
 
 #[test]

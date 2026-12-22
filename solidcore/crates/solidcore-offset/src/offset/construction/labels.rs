@@ -218,7 +218,7 @@ fn classify_cell(spec: &OffsetSpec, w_b: i32, w_sigma: i32) -> CellLabel {
                 CellLabel::Outside
             }
         }
-        OffsetSpec::Thicken { .. } => {
+        OffsetSpec::Thicken { .. } | OffsetSpec::ThickenEach { .. } => {
             if w_sigma >= 1 {
                 CellLabel::Material
             } else {
@@ -259,10 +259,12 @@ fn spec_failure_distance(spec: &OffsetSpec) -> f64 {
         OffsetSpec::Shell { thickness, .. } => *thickness,
         OffsetSpec::Thicken { d1, d2 } => (*d2 - *d1).abs(),
         OffsetSpec::SolidOffset { distance } => *distance,
-        OffsetSpec::PerFace { displacements } => displacements
-            .values()
-            .copied()
-            .fold(0.0_f64, |acc, d| acc.max(d.abs())),
+        OffsetSpec::ThickenEach { to: displacements } | OffsetSpec::PerFace { displacements } => {
+            displacements
+                .values()
+                .copied()
+                .fold(0.0_f64, |acc, d| acc.max(d.abs()))
+        }
     }
 }
 
@@ -620,6 +622,7 @@ pub fn label_arrangement(
     let is_empty_failure = match spec {
         OffsetSpec::Shell { .. } => !has_cavity || !has_material,
         OffsetSpec::Thicken { .. }
+        | OffsetSpec::ThickenEach { .. }
         | OffsetSpec::SolidOffset { .. }
         | OffsetSpec::PerFace { .. } => !has_material,
     };

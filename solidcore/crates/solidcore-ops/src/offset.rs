@@ -1474,11 +1474,13 @@ pub fn offset_sheet_with(body: &Body, distance: f64, contract: Contract) -> Resu
     })?
 }
 
-/// The faces of the sheet `body` moved by `distance` along their normals as one sheet
+/// The faces of the sheet `body` moved by `distances` along their normals as one sheet
 /// (tangency-labs/solidcraft#32027): faces meeting across a sharp edge extended until their
 /// offsets meet, or trimmed where they cross, each face on its source's exact (or certified)
-/// offset ([`construct_offset_sheet`], the `d` side of the one-sided thicken from `0` to
-/// `distance`). Faces that close (a block's six) give the offset solid. Each face of the result
+/// offset ([`construct_offset_sheet`], the `d` side of the one-sided thicken of each face from
+/// `0` to its distance). `distances` holds one distance for every face, or one per face in the
+/// body's face order, all of one sign (tangency-labs/solidcraft#34044): each face moves by its
+/// own, and across a sharp edge two faces still meet where their offsets do. Faces that close (a block's six) give the offset solid. Each face of the result
 /// carries its source face's attributes (an application's provenance). Under `contract`, as
 /// [`offset_sheet_with`].
 ///
@@ -1486,20 +1488,24 @@ pub fn offset_sheet_with(body: &Body, distance: f64, contract: Contract) -> Resu
 /// a thicken).
 ///
 /// # Errors
-/// [`Error::Argument`] for a distance not finite, zero or past 1e6; [`Error::OffsetRefused`]
+/// [`Error::Argument`] for no distance, a distance not finite, zero or past 1e6, a list neither
+/// one long nor one per face, or distances of both signs; [`Error::OffsetRefused`]
 /// with [`OffsetRefusal::SheetFaceVanishes`] (the face named), [`OffsetRefusal::SheetOffsetEmpty`]
 /// [`OffsetRefusal::SheetNonManifold`] (the edge named),
 /// [`OffsetRefusal::SheetClosedBesideOpen`] (a face of the closed set named) or
 /// [`OffsetRefusal::SheetNotJoined`] (the construction could not close the joined offset: what it
 /// found, the face and edge beside it named; a caller moves the faces apart); the
 /// construction's other refusals.
-pub fn offset_sheet_joined(body: &Body, distance: f64, contract: Contract) -> Result<()> {
-    if !distance_ok(distance) {
+pub fn offset_sheet_joined(body: &Body, distances: &[f64], contract: Contract) -> Result<()> {
+    if !sheet_distances_ok(distances) {
         return Err(Error::Argument);
     }
     with_body_proof("offset::offset_sheet_joined", body, |k, b, proof, kept| {
+        if !sheet_distances_fit(b, distances) {
+            return Ok(Err(Error::Argument));
+        }
         let expect = Expect::under(k, b, proof, contract)?;
-        match construct_offset_sheet(k, b, distance, &ConstructionOptions::default()) {
+        match construct_offset_sheet(k, b, distances, &ConstructionOptions::default()) {
             Ok(made) => match contract {
                 Contract::Proved => replace_keeping(k, b, made, expect, kept),
                 Contract::Closed => replace_closed(k, b, made, expect),
@@ -1510,29 +1516,49 @@ pub fn offset_sheet_joined(body: &Body, distance: f64, contract: Contract) -> Re
 }
 
 /// Whether two faces of `body` turn sharply across an edge they share, for an offset by
-/// `distance`: as the construction's Stage S2 classifies the edge
-/// ([`sheet_meets_sharply`]: a sampled witness, else its whole-edge tangency proof on the
-/// offsets at `distance`), read on a copy. A sheet with such an edge is one
+/// `distances` (as [`offset_sheet_joined`] takes them): as the construction's Stage S2
+/// classifies the edge ([`sheet_meets_sharply`]: a sampled witness, else its whole-edge
+/// tangency proof on the offsets at their distances), read on a copy. A sheet with such an edge is one
 /// [`offset_sheet_joined`] joins; one without is all smooth or single faces, which a
 /// face-by-face offset sews (tangency-labs/solidcraft#32027).
 ///
 /// # Errors
-/// [`Error::Argument`] for a distance not finite, zero or past 1e6; the construction's S1
-/// refusals for the faces at `distance` (a face that folds); the kernel's.
-pub fn sheet_turns_sharply(body: &Body, distance: f64) -> Result<bool> {
-    if !distance_ok(distance) {
+/// [`Error::Argument`] for distances [`offset_sheet_joined`] does not take; the construction's
+/// S1 refusals for the faces at their distances (a face that folds); the kernel's.
+pub fn sheet_turns_sharply(body: &Body, distances: &[f64]) -> Result<bool> {
+    if !sheet_distances_ok(distances) {
         return Err(Error::Argument);
     }
     let options = solidcore::offset::construction::mitres::MitreOptions::default();
     read_body("offset::sheet_turns_sharply", body, |k, b| {
+        if !sheet_distances_fit(b, distances) {
+            return Ok(Err(Error::Argument));
+        }
         let mut work = b.clone_standing_for_self_keeping_definitions()?;
         Ok(
-            match sheet_meets_sharply(k, &mut work, distance, &options) {
+            match sheet_meets_sharply(k, &mut work, distances, &options) {
                 Ok(sharp) => Ok(sharp),
                 Err(e) => Err(status(e, &in_lists(b))),
             },
         )
     })?
+}
+
+/// A joined sheet offset's distances as [`offset_sheet_joined`] takes them, before the body is
+/// read: at least one, each finite, not zero and under 1e6 in size ([`distance_ok`]), all of
+/// one sign (tangency-labs/solidcraft#34044).
+fn sheet_distances_ok(distances: &[f64]) -> bool {
+    let Some(&first) = distances.first() else {
+        return false;
+    };
+    distances
+        .iter()
+        .all(|&d| distance_ok(d) && (d > 0.0) == (first > 0.0))
+}
+
+/// Whether `distances` fit the faces of `b`: one for every face, or one per face.
+fn sheet_distances_fit(b: &Brep, distances: &[f64]) -> bool {
+    distances.len() == 1 || distances.len() == b.face_list().len()
 }
 
 /// A face's or edge's index among the faces or edges of `b`, for a call that takes no

@@ -114,6 +114,15 @@ pub enum OffsetSpec {
         /// Second signed displacement along the sheet's face normals.
         d2: f64,
     },
+    /// Thicken a sheet body one-sidedly, each face from `0` to its own signed displacement
+    /// (tangency-labs/solidcraft#34044): the per-face form of `Thicken { d1: 0, d2 }`, whose
+    /// sheets it gives exactly where every face has the same displacement. Every face of the
+    /// body is listed, and all the displacements are non-zero and of one sign (the side the
+    /// joined sheet offset extracts is then one side of every face); the caller keeps that.
+    ThickenEach {
+        /// Signed displacement per input face along its normal, all non-zero and of one sign.
+        to: BTreeMap<FaceId, f64>,
+    },
     /// Offset every face of a solid by the same signed `distance`.
     SolidOffset {
         /// Signed displacement along every face's outward normal.
@@ -124,6 +133,79 @@ pub enum OffsetSpec {
         /// Signed displacement per input face along its outward normal.
         displacements: BTreeMap<FaceId, f64>,
     },
+}
+
+/// Each face's signed distance for the joined sheet offset (tangency-labs/solidcraft#34044):
+/// the per-face one-sided thicken [`OffsetSpec::ThickenEach`] it builds, every distance
+/// non-zero and of one sign, so the side the offset is extracted from is one side of every face.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SheetDistances {
+    to: BTreeMap<FaceId, f64>,
+    side: f64,
+}
+
+impl SheetDistances {
+    /// The distances `distances` of the faces of `brep`: one for every face, or one per face in
+    /// its face-list order. One distance for every face gives the entries
+    /// `Thicken { d1: 0, d2: distance }` gives, so a joined offset at one distance is exactly
+    /// what it was before distances could differ.
+    ///
+    /// # Errors
+    ///
+    /// [`OffsetFailure::DistanceUnresolved`] for a distance not finite;
+    /// [`OffsetFailure::SheetDistancesUnfit`] (invalid input) for a list neither one long nor
+    /// one per face, or for distances not all non-zero and of one sign (the caller's
+    /// precondition: such faces are not joined as one sheet);
+    /// [`OffsetFailure::SheetWithoutFaces`] (invalid input) for a body with no faces.
+    pub fn of(brep: &Brep, distances: &[f64]) -> Result<Self> {
+        let faces = bp1::faces(brep, None)?;
+        if faces.is_empty() {
+            return Err(invalid_input(OffsetFailure::SheetWithoutFaces));
+        }
+        let each = |i: usize| match distances {
+            [one] => Some(*one),
+            _ if distances.len() == faces.len() => distances.get(i).copied(),
+            _ => None,
+        };
+        let mut to = BTreeMap::new();
+        let mut side = 0.0_f64;
+        for (i, f) in faces.iter().enumerate() {
+            let d = each(i).ok_or_else(|| unfit(faces.len(), distances.len()))?;
+            if !d.is_finite() {
+                return Err(failed(OffsetFailure::DistanceUnresolved {
+                    distance: d,
+                    resolution: 0.0,
+                }));
+            }
+            if d == 0.0 || (side != 0.0 && (d > 0.0) != (side > 0.0)) {
+                return Err(unfit(faces.len(), distances.len()));
+            }
+            if d.abs() > side.abs() {
+                side = d;
+            }
+            to.insert(*f, d);
+        }
+        Ok(Self { to, side })
+    }
+
+    /// The distance of largest size, with the sign every distance has: which side of each
+    /// face the offset is on (`Forward` for a positive one), and the distance a refusal of the
+    /// whole sheet names.
+    pub fn side(&self) -> f64 {
+        self.side
+    }
+
+    /// The distance of `face` (the side's, [`Self::side`], for a face not listed).
+    pub fn of_face(&self, face: FaceId) -> f64 {
+        self.to.get(&face).copied().unwrap_or(self.side)
+    }
+
+    /// The one-sided thicken of each face from `0` to its distance.
+    pub fn spec(&self) -> OffsetSpec {
+        OffsetSpec::ThickenEach {
+            to: self.to.clone(),
+        }
+    }
 }
 
 /// Pure options controlling Stage S2 sheet preparation and mitre tolerances.
@@ -377,6 +459,18 @@ pub(super) const OP: &str = "offset::construction::mitres";
 
 fn failed(reason: OffsetFailure) -> SolidError {
     Failure::new(OP, reason).with_status(SM_ERR).into_error()
+}
+
+/// [`OffsetFailure::SheetDistancesUnfit`]: the caller's distances for a joined sheet offset,
+/// invalid input under its own status.
+fn unfit(faces: usize, given: usize) -> SolidError {
+    invalid_input(OffsetFailure::SheetDistancesUnfit { faces, given })
+}
+
+/// The caller's input to a joined sheet offset refused as `reason` (#34044), under the
+/// cause's own status (`SM_ERR_INVALID_INPUT` for the joined offset's invalid-input causes).
+fn invalid_input(reason: OffsetFailure) -> SolidError {
+    Failure::new(OP, reason).into_error()
 }
 
 /// Extends exact analytic [`CurveKind::Line`] segments by `reach` at both ends and promotes
@@ -827,22 +921,24 @@ fn surface_normal_near(
 }
 
 /// Whether two faces of the sheet `brep` meet across an edge Stage S2 classifies sharp for the
-/// thicken from `0` to `distance` (tangency-labs/solidcraft#32027): the edges' fast sampled
-/// test ([`edges::brep_turns_sharply`]) is a witness when it finds one, and an edge it passes
-/// is classified as S2 classifies it ([`classify_edge_pair`], whose whole-edge tangency proof
-/// catches a face that tilts between the samples) on the `distance` side's sheets. A sheet with
+/// thicken of each face from `0` to its distance (tangency-labs/solidcraft#32027, #34044:
+/// `distances` as [`SheetDistances::of`] takes them): the edges' fast sampled test
+/// ([`edges::brep_turns_sharply`]) is a witness when it finds one, and an edge it passes is
+/// classified as S2 classifies it ([`classify_edge_pair`], whose whole-edge tangency proof
+/// catches a face that tilts between the samples) on the distances' side's sheets. A sheet with
 /// such an edge is one the joined sheet offset joins; one without offsets face by face.
 ///
 /// # Errors
 ///
-/// S1's refusals for the faces at `distance` (`Folds`, `NotCertified`, ...), kernel
-/// cancellation and topology errors.
+/// S1's refusals for the faces at their distances (`Folds`, `NotCertified`, ...), those of
+/// [`SheetDistances::of`], kernel cancellation and topology errors.
 pub fn sheet_meets_sharply(
     k: &Kernel,
     brep: &mut Brep,
-    distance: f64,
+    distances: &[f64],
     options: &MitreOptions,
 ) -> Result<bool> {
+    let distances = SheetDistances::of(brep, distances)?;
     if edges::brep_turns_sharply(k, brep, options.tangency_tol_rad)? {
         return Ok(true);
     }
@@ -858,12 +954,8 @@ pub fn sheet_meets_sharply(
         return Ok(false);
     }
     let tol = brep.tolerance();
-    let spec = OffsetSpec::Thicken {
-        d1: 0.0,
-        d2: distance,
-    };
-    let plan = build_offset_sheets(k, brep, &spec, options)?;
-    let side = if distance > 0.0 {
+    let plan = build_offset_sheets(k, brep, &distances.spec(), options)?;
+    let side = if distances.side() > 0.0 {
         SheetSide::Forward
     } else {
         SheetSide::Reversed
@@ -1697,7 +1789,8 @@ pub(crate) fn assemble_raw_offset_surface(
                 OffsetSpec::Shell { thickness, .. } => *thickness,
                 OffsetSpec::SolidOffset { distance } => *distance,
                 OffsetSpec::Thicken { d1, d2 } => (*d2 - *d1).abs(),
-                OffsetSpec::PerFace { displacements } => displacements
+                OffsetSpec::ThickenEach { to: displacements }
+                | OffsetSpec::PerFace { displacements } => displacements
                     .values()
                     .copied()
                     .fold(0.0_f64, |acc, d| acc.max(d.abs())),

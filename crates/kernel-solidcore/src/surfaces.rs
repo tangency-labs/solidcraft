@@ -17,7 +17,7 @@
 
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_record::brep::{self as b, Brep, Curve2};
@@ -123,6 +123,61 @@ impl Parts {
         let mut parts = Parts { tolerance: r.tolerance, ..Parts::default() };
         parts.add(r, picked)?;
         Ok(parts)
+    }
+
+    /// The faces `picked` of `r` as [`Parts::of`] gives them (`sides` being [`face_sides`] of
+    /// `r`), with only the edges and vertices they use, in first use: the record
+    /// [`Parts::canonical`] makes of them is the same, without copying the rest of `r` (for a few
+    /// faces of a large body, many times over).
+    pub(crate) fn of_used(r: &Brep, sides: &[bool], picked: &[(usize, bool)]) -> Result<Parts> {
+        let mut parts = Parts { tolerance: r.tolerance, ..Parts::default() };
+        let (mut edge_at, mut vertex_at) = (BTreeMap::new(), BTreeMap::new());
+        for &(f, turn) in picked {
+            let face = r.faces.get(f).ok_or_else(|| invalid(format!("no face {f}")))?;
+            let forward = sides.get(f).copied().unwrap_or(true) != turn;
+            let loops = face
+                .loops
+                .iter()
+                .map(|l| {
+                    Ok(match l {
+                        b::Loop::Edges { edges } => b::Loop::Edges {
+                            edges: edges
+                                .iter()
+                                .map(|u| Ok(b::OrientedEdge { edge: parts.keep_edge(r, &mut edge_at, &mut vertex_at, u.edge)?, ..u.clone() }))
+                                .collect::<Result<_>>()?,
+                        },
+                        b::Loop::Vertex { vertex } => b::Loop::Vertex { vertex: parts.keep_vertex(r, &mut vertex_at, *vertex)? },
+                    })
+                })
+                .collect::<Result<_>>()?;
+            parts.faces.push((b::Face { loops, ..face.clone() }, forward));
+        }
+        Ok(parts)
+    }
+
+    /// The part of `r`'s edge `e` ([`Parts::of_used`]), added with its vertices at its first use.
+    fn keep_edge(&mut self, r: &Brep, edge_at: &mut BTreeMap<u32, u32>, vertex_at: &mut BTreeMap<u32, u32>, e: u32) -> Result<u32> {
+        if let Some(&kept) = edge_at.get(&e) {
+            return Ok(kept);
+        }
+        let edge = r.edges.get(e as usize).ok_or_else(|| invalid("an edge reference"))?;
+        let vertices = [self.keep_vertex(r, vertex_at, edge.vertices[0])?, self.keep_vertex(r, vertex_at, edge.vertices[1])?];
+        let kept = index(self.edges.len())?;
+        self.edges.push(b::Edge { vertices, uses: Vec::new(), ..edge.clone() });
+        edge_at.insert(e, kept);
+        Ok(kept)
+    }
+
+    /// The part of `r`'s vertex `v` ([`Parts::of_used`]), added at its first use.
+    fn keep_vertex(&mut self, r: &Brep, vertex_at: &mut BTreeMap<u32, u32>, v: u32) -> Result<u32> {
+        if let Some(&kept) = vertex_at.get(&v) {
+            return Ok(kept);
+        }
+        let vertex = r.vertices.get(v as usize).ok_or_else(|| invalid("a vertex reference"))?;
+        let kept = index(self.vertices.len())?;
+        self.vertices.push(vertex.clone());
+        vertex_at.insert(v, kept);
+        Ok(kept)
     }
 
     /// Adds the faces `picked` of `r` with all of `r`'s edges and vertices, after the ones here.
@@ -1600,14 +1655,30 @@ pub fn thicken_opposite_sides(body: &Body, thickness: f64) -> Result<(Body, Hist
 /// its surface's offset by `distance` along its normal, and stitched where their offsets meet
 /// within `tolerance` (neighbours meeting smoothly stay joined; across a sharp edge they come
 /// apart): see [`crate::offset_surface`]. A distance of zero copies the faces. Each face is the
-/// offset of the one it came from.
+/// offset of the one it came from. [`offset_faces_each`] at one distance for every face.
 pub fn offset_faces(body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<Body> {
+    offset_faces_each(body, picked, &vec![distance; picked.len()], tolerance)
+}
+
+/// [`offset_faces`] with each face `picked[k]` moved by its own `distances[k]`
+/// (tangency-labs/solidcraft#34044): a face at zero is copied, and the offsets are stitched where
+/// they meet within `tolerance`, so two neighbours at different distances come apart. Every
+/// distance zero copies the faces as [`offset_faces`] at zero does.
+pub fn offset_faces_each(body: &Body, picked: &[usize], distances: &[f64], tolerance: f64) -> Result<Body> {
     let r = body.record();
-    if distance == 0.0 {
+    if distances.len() != picked.len() {
+        return Err(invalid("offset: one distance for each picked face"));
+    }
+    if distances.iter().all(|d| *d == 0.0) {
         return taken(body, r, &picked.iter().map(|f| (*f, false)).collect::<Vec<_>>());
     }
-    // SMLib offsets along the surface's normal, which its import turns to the face's side.
-    let moved = picked.iter().map(|f| imp::offset_face(r, *f, distance)).collect::<Result<Vec<_>>>()?;
+    // SMLib offsets along the surface's normal, which its import turns to the face's side; a
+    // face at zero is the face itself, alone.
+    let moved = picked
+        .iter()
+        .zip(distances)
+        .map(|(f, d)| if *d == 0.0 { Parts::of(r, &[(*f, false)])?.canonical().map(|c| c.brep) } else { imp::offset_face(r, *f, *d) })
+        .collect::<Result<Vec<_>>>()?;
     let (parts, offsets) = Parts::joined(&moved.iter().collect::<Vec<_>>())?;
     let c = parts.canonical()?;
     let (result, h) = imp::stitched_offsets(&c.brep, tolerance.max(c.brep.tolerance))?;
@@ -1636,10 +1707,28 @@ pub fn offset_faces(body: &Body, picked: &[usize], distance: f64, tolerance: f64
 /// (`corners: "apart"`, 0.66.0) builds is refused (#32959); only a stop or cancel, or the
 /// face-by-face offset's own refusal, is an error.
 pub fn offset_faces_joined(body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<(Body, Vec<OffsetKeptApart>)> {
+    offset_faces_joined_each(body, picked, &vec![distance; picked.len()], tolerance)
+}
+
+/// [`offset_faces_joined`] with each face `picked[k]` moved by its own `distances[k]`
+/// (tangency-labs/solidcraft#34044). Across a sharp edge two faces meet where their offsets do,
+/// each extended or trimmed to that edge, as at one distance (which this is, given one distance
+/// for every face). Two picked faces that meet smoothly and are given different distances are
+/// refused, naming them: their offsets lie apart along the whole edge and never meet. A component
+/// whose distances are not all of one sign (a face at zero beside moved ones, or faces moved to
+/// both sides) is moved apart, said ([`OffsetKeptApart::SIDES_DIFFER`]): the joined construction
+/// extracts one side of every face.
+pub fn offset_faces_joined_each(body: &Body, picked: &[usize], distances: &[f64], tolerance: f64) -> Result<(Body, Vec<OffsetKeptApart>)> {
     let r = body.record();
-    if distance == 0.0 {
-        return Ok((offset_faces(body, picked, distance, tolerance)?, Vec::new()));
+    if distances.len() != picked.len() {
+        return Err(invalid("offset: one distance for each picked face"));
     }
+    if distances.iter().all(|d| *d == 0.0) {
+        return Ok((offset_faces_each(body, picked, distances, tolerance)?, Vec::new()));
+    }
+    let at: BTreeMap<usize, f64> = picked.iter().copied().zip(distances.iter().copied()).collect();
+    let distance_of = |face: usize| at.get(&face).copied().unwrap_or(0.0);
+    imp::smooth_at_different_distances(r, &at)?;
     // the picked faces in components joined by the edges they share; where they cannot be
     // grouped, all of them moved apart, said
     let components = Parts::of(r, &picked.iter().map(|f| (*f, false)).collect::<Vec<_>>()).and_then(|parts| parts.shells()).map(|shells| {
@@ -1647,13 +1736,19 @@ pub fn offset_faces_joined(body: &Body, picked: &[usize], distance: f64, toleran
     });
     let components = match components {
         Ok(components) => components,
-        Err(e) => return apart_after(e, body, picked, distance, tolerance),
+        Err(e) => return apart_after(e, body, picked, distances, tolerance),
     };
     let mut made: Vec<Body> = Vec::with_capacity(components.len());
     let mut smooth: Vec<usize> = Vec::new();
     let mut kept_apart: Vec<OffsetKeptApart> = Vec::new();
     for faces in &components {
-        let joined = if faces.len() > 1 { imp::offset_sheet_joined(r, faces, distance) } else { Ok(imp::Joined::Smooth) };
+        let own: Vec<f64> = faces.iter().map(|f| distance_of(*f)).collect();
+        let joined = match own.as_slice() {
+            [_] => Ok(imp::Joined::Smooth),
+            // one side of every face, or moved apart, said
+            [first, ..] if own.iter().any(|d| *d == 0.0 || (*d > 0.0) != (*first > 0.0)) => Ok(imp::Joined::Apart(imp::sides_differ())),
+            _ => imp::offset_sheet_joined(r, faces, &own),
+        };
         // the joined sheet as a body with its history over `body`
         let joined = joined.and_then(|joined| match joined {
             imp::Joined::Made(record, provenance) => {
@@ -1683,11 +1778,12 @@ pub fn offset_faces_joined(body: &Body, picked: &[usize], distance: f64, toleran
     // With no sharp edge joined anywhere, the face-by-face offset of every picked face, exactly
     // as `corners: "apart"` gives it; otherwise the other components' faces in one such offset.
     if made.is_empty() {
-        return Ok((offset_faces(body, picked, distance, tolerance)?, kept_apart));
+        return Ok((offset_faces_each(body, picked, distances, tolerance)?, kept_apart));
     }
     if !smooth.is_empty() {
         smooth.sort_unstable();
-        made.push(offset_faces(body, &smooth, distance, tolerance)?);
+        let at: Vec<f64> = smooth.iter().map(|f| distance_of(*f)).collect();
+        made.push(offset_faces_each(body, &smooth, &at, tolerance)?);
     }
     if made.len() == 1 {
         return Ok((made.pop().ok_or_else(|| failed("offset: no faces were offset"))?, kept_apart));
@@ -1698,17 +1794,17 @@ pub fn offset_faces_joined(body: &Body, picked: &[usize], distance: f64, toleran
     let pieces = made.iter().map(|m| (m.record().clone(), m.history().map(|h| h.faces.clone()).unwrap_or_default())).collect();
     match sheet_of(pieces, false, &[body]) {
         Ok(sheet) => Ok((sheet, kept_apart)),
-        Err(e) => apart_after(e, body, picked, distance, tolerance),
+        Err(e) => apart_after(e, body, picked, distances, tolerance),
     }
 }
 
-/// The faces `picked` of `body` moved apart by `distance` ([`offset_faces`]) after the joined
-/// offset of them stopped on `e` outside any one component: one note for all of them with `e`'s
-/// words. A stop or cancel passes through.
-fn apart_after(e: KernelError, body: &Body, picked: &[usize], distance: f64, tolerance: f64) -> Result<(Body, Vec<OffsetKeptApart>)> {
+/// The faces `picked` of `body` moved apart by `distances` ([`offset_faces_each`]) after the
+/// joined offset of them stopped on `e` outside any one component: one note for all of them with
+/// `e`'s words. A stop or cancel passes through.
+fn apart_after(e: KernelError, body: &Body, picked: &[usize], distances: &[f64], tolerance: f64) -> Result<(Body, Vec<OffsetKeptApart>)> {
     let mut note = unless_stopped(e)?;
     note.faces = picked.to_vec();
-    Ok((offset_faces(body, picked, distance, tolerance)?, vec![note]))
+    Ok((offset_faces_each(body, picked, distances, tolerance)?, vec![note]))
 }
 
 /// The joined offset's error `e` as the note for faces moved apart ([`OffsetKeptApart::JOIN_FAILED`],
@@ -3695,19 +3791,21 @@ mod imp {
         Apart(OffsetKeptApart),
     }
 
-    /// The faces `picked` of `r` offset by `d` as one sheet (`SmBrep::offset_sheet_joined`), when
-    /// their faces turn sharply across an edge they share: the result's record, with each face's
-    /// history (the offset of the picked face it came from). [`Joined::Smooth`] for faces that
+    /// The faces `picked` of `r` offset as one sheet (`SmBrep::offset_sheet_joined`), each
+    /// `picked[k]` by `d[k]` (all of one sign, none zero: the caller's), when their faces turn
+    /// sharply across an edge they share: the result's record, with each face's history (the
+    /// offset of the picked face it came from). [`Joined::Smooth`] for faces that
     /// meet only smoothly, [`Joined::Apart`] for faces the construction cannot take as they are
     /// (facing different ways across a shared edge, an edge three of them share, a closed set
     /// beside an open sheet), could not join, would leave a face out of or leave nothing of
     /// ([`not_joined`]): the face-by-face offset builds those (tangency-labs/solidcraft#32959).
     /// A stop or cancel passes through; any other error is the caller's to keep apart too.
     /// Checked unless the evaluation's validation mode is off (`crate::validation`).
-    pub(super) fn offset_sheet_joined(r: &Brep, picked: &[usize], d: f64) -> Result<Joined> {
+    pub(super) fn offset_sheet_joined(r: &Brep, picked: &[usize], d: &[f64]) -> Result<Joined> {
         let one = Parts::of(r, &picked.iter().map(|f| (*f, false)).collect::<Vec<_>>())?.canonical()?;
         let (sheet, order) = crate::native::smlib_record_ordered(&one.brep)?;
-        let turns = match sheet.turns_sharply(d) {
+        let d = sheet_distances(d, order.as_ref(), &one)?;
+        let turns = match sheet.turns_sharply(&d) {
             Ok(turns) => turns,
             Err(e) => return not_joined(e, order.as_ref(), &one, picked),
         };
@@ -3734,7 +3832,7 @@ mod imp {
             }));
         }
         let tagged = sheet.tagged(0).map_err(sm("offset"))?;
-        let moved = match tagged.offset_sheet_joined(d) {
+        let moved = match tagged.offset_sheet_joined(&d) {
             Ok(moved) => moved,
             Err(e) => return not_joined(e, order.as_ref(), &one, picked),
         };
@@ -3757,6 +3855,86 @@ mod imp {
                 .collect::<Option<Vec<_>>>()
         });
         Ok(Joined::Made(record, faces))
+    }
+
+    /// The distances `d` of the faces of the record `one` (one per part, the picked faces in
+    /// order) as SMLib takes them for the sheet it imported from `one` (numbered `order`): one
+    /// distance where every face has the same (so a joined offset at one distance asks SMLib
+    /// exactly what it asked before distances could differ, #34044), else one per SMLib face in
+    /// its face order. With different distances and SMLib's numbering unknown (`order` None),
+    /// an error: the caller moves the faces apart, said.
+    fn sheet_distances(d: &[f64], order: Option<&solidcraft_smlib::history::Order>, one: &Canonical) -> Result<Vec<f64>> {
+        let Some(&first) = d.first() else { return Err(invalid("offset: no distance")) };
+        if d.iter().all(|x| *x == first) {
+            return Ok(vec![first]);
+        }
+        // SMLib's numbering unknown: a guess could give a face another's distance, so the faces
+        // move apart (the caller's note) rather than join at the wrong distances
+        let Some(order) = order else {
+            return Err(failed("offset: SMLib's faces could not be matched to the picked faces to give each its own distance"));
+        };
+        (0..one.faces.len())
+            .map(|i| {
+                canonical_index(Some(&order.faces), i)
+                    .and_then(|c| one.faces.get(c))
+                    .and_then(|part| d.get(*part))
+                    .copied()
+                    .ok_or_else(|| failed("offset: a face's distance could not be matched to the face"))
+            })
+            .collect()
+    }
+
+    /// The note for a component whose faces are not all moved to one side
+    /// ([`OffsetKeptApart::SIDES_DIFFER`]): the caller fills in its faces.
+    pub(super) fn sides_differ() -> OffsetKeptApart {
+        OffsetKeptApart {
+            faces: Vec::new(),
+            defect: OffsetKeptApart::SIDES_DIFFER.to_owned(),
+            stage: None,
+            cause: None,
+            unextended: None,
+            face: None,
+            edge: None,
+        }
+    }
+
+    /// Refuses two faces of `at` (each picked face with its distance) that share an edge of `r`,
+    /// are given different distances and meet smoothly there (tangency-labs/solidcraft#34044): their offsets
+    /// are parallel along the edge, as far apart as the distances differ, and no corner joins
+    /// them. Smooth is as the joined construction classifies the pair (`SmBrep::turns_sharply`
+    /// on the two faces alone); pairs at one distance are not looked at.
+    pub(super) fn smooth_at_different_distances(r: &Brep, at: &BTreeMap<usize, f64>) -> Result<()> {
+        let mut seen: BTreeSet<(usize, usize)> = BTreeSet::new();
+        let sides = face_sides(r);
+        for e in &r.edges {
+            let [x, y] = e.uses.as_slice() else { continue };
+            let (a, b) = (x.face.min(y.face) as usize, x.face.max(y.face) as usize);
+            let (Some(&da), Some(&db)) = (at.get(&a), at.get(&b)) else { continue };
+            if a == b || da == db || !seen.insert((a, b)) {
+                continue;
+            }
+            // the two faces alone, copying only their own edges and vertices (#35565 review)
+            let pair = Parts::of_used(r, &sides, &[(a, false), (b, false)])?.canonical()?;
+            let (sheet, _) = crate::native::smlib_record_ordered(&pair.brep)?;
+            // the larger distance's offsets: the tangency proof needs a side, either one
+            let probe = if da.abs() >= db.abs() { da } else { db };
+            let sharp = match sheet.turns_sharply(&[probe]) {
+                Ok(sharp) => sharp,
+                Err(e) if crate::smlib_stopped(&e) => return Err(sm("offset")(e)),
+                // a face whose offset cannot be made is the construction's to refuse or move apart
+                Err(_) => true,
+            };
+            if !sharp {
+                return Err(invalid(format!(
+                    "offset: faces {a} and {b} meet smoothly, so their offsets by {} mm and {} mm lie {} mm apart along the edge they share \
+                     and never meet; give them one distance, or move them apart with corners \"apart\"",
+                    crate::blend::trimmed_mm(da),
+                    crate::blend::trimmed_mm(db),
+                    crate::blend::trimmed_mm((da - db).abs())
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// An index into SMLib's numbering `list` as the canonical record's: the same where SMLib
@@ -4382,7 +4560,28 @@ mod tests {
         let stopped = imp::not_joined(solidcraft_smlib::Error::Cancelled("offset"), None, &one, &[0, 1]);
         assert!(matches!(stopped, Err(KernelError::Stopped(_))));
         let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
-        assert!(matches!(apart_after(KernelError::Stopped("stopped".into()), &body, &[0], 1.0, 0.01), Err(KernelError::Stopped(_))));
+        assert!(matches!(apart_after(KernelError::Stopped("stopped".into()), &body, &[0], &[1.0], 0.01), Err(KernelError::Stopped(_))));
+    }
+
+    /// Faces copied with only the edges and vertices they use make the record the copy of the
+    /// whole body makes (#35565 review): every ordered pair of a box's faces, as they are and with
+    /// the first turned over, adjacent (7 edges of 12) or opposite (8).
+    #[test]
+    fn faces_with_their_own_parts_make_the_record_of_the_whole_copy() {
+        let body = box_solid(Vec3::ZERO, Vec3::new(10.0, 10.0, 10.0)).unwrap();
+        let r = body.record();
+        let sides = face_sides(r);
+        for a in 0..r.faces.len() {
+            for b in (0..r.faces.len()).filter(|b| *b != a) {
+                for picked in [[(a, false), (b, false)], [(a, true), (b, false)]] {
+                    let whole = Parts::of(r, &picked).unwrap().canonical().unwrap();
+                    let used = Parts::of_used(r, &sides, &picked).unwrap();
+                    assert!(used.edges.len() <= 8 && used.edges.len() < r.edges.len(), "{picked:?}: {} edges", used.edges.len());
+                    let used = used.canonical().unwrap();
+                    assert_eq!((&used.brep, &used.faces), (&whole.brep, &whole.faces), "{picked:?}");
+                }
+            }
+        }
     }
 
     /// kernel-api's morph options are a copy of solidcore's: the default the app builds (every

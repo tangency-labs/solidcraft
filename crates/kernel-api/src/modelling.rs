@@ -294,6 +294,10 @@ impl OffsetKeptApart {
     /// [`Self::defect`] for a joined offset that stopped on an error of its own, not a stop or a
     /// cancel: [`Self::cause`] holds the error's words.
     pub const JOIN_FAILED: &'static str = "JoinFailed";
+    /// [`Self::defect`] for faces given distances of their own (tangency-labs/solidcraft#34044)
+    /// that do not all move them to one side: a face at zero beside moved ones, or faces moved
+    /// out and in. The joined construction offsets every face of a sheet to one side.
+    pub const SIDES_DIFFER: &'static str = "SidesDiffer";
 }
 
 impl std::fmt::Display for OffsetKeptApart {
@@ -321,6 +325,13 @@ impl std::fmt::Display for OffsetKeptApart {
                 );
             }
             Self::NOTHING_LEFT => return write!(f, "joined, every face's offset would be trimmed away by its neighbours'"),
+            Self::SIDES_DIFFER => {
+                return write!(
+                    f,
+                    "their distances do not all move them to one side (one is 0, or some are negative and some positive), \
+                     and faces are joined only when every one moves to the same side"
+                );
+            }
             Self::JOIN_FAILED => {
                 return match &self.cause {
                     Some(words) => write!(f, "the joined offset could not be made ({words})"),

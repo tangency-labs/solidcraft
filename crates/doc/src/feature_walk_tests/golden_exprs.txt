@@ -686,6 +686,12 @@ surface_offset
     Distance = soff.distance (Length)
     Tolerance = soff.tolerance (Length)
   expressions: soff.distance, soff.tolerance
+surface_offset_each
+  inputs:
+    Distance = soff.distance (Length)
+    Face distance = soff.d1 (Length)
+    Face distance = soff.d2 (Length)
+  expressions: soff.distance, soff.d1, soff.d2
 surface_midsurface
   inputs:
     Max thickness = smid.max_thickness (Length)

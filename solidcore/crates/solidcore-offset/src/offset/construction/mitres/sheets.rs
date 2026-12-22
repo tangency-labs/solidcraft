@@ -179,11 +179,25 @@ fn face_displacements(
                     resolution: 0.0,
                 }));
             }
-            let d_min = d1.min(*d2);
-            let d_max = d1.max(*d2);
             for &f in faces {
-                entries.push((f, SheetSide::Forward, d_max));
-                entries.push((f, SheetSide::Reversed, d_min));
+                push_thickened(&mut entries, f, *d1, *d2);
+            }
+            Ok((entries, true))
+        }
+        // Each face from `0` to its own displacement: per face, the entries
+        // `Thicken { d1: 0, d2: to[f] }` gives it (#34044).
+        OffsetSpec::ThickenEach { to } => {
+            for &f in faces {
+                let d = to.get(&f).copied().ok_or_else(|| {
+                    super::invalid_input(OffsetFailure::SheetFaceWithoutDistance { face: f })
+                })?;
+                if !d.is_finite() {
+                    return Err(failed(OffsetFailure::DistanceUnresolved {
+                        distance: d,
+                        resolution: 0.0,
+                    }));
+                }
+                push_thickened(&mut entries, f, 0.0, d);
             }
             Ok((entries, true))
         }
@@ -213,6 +227,13 @@ fn face_displacements(
             Ok((entries, false))
         }
     }
+}
+
+/// The two sheets of face `f` thickened between `d1` and `d2`: the `max` side `Forward`, the
+/// `min` side `Reversed`.
+fn push_thickened(entries: &mut Vec<DisplacementEntry>, f: FaceId, d1: f64, d2: f64) {
+    entries.push((f, SheetSide::Forward, d1.max(d2)));
+    entries.push((f, SheetSide::Reversed, d1.min(d2)));
 }
 
 /// Refuses outward offsets of a ring torus (`r_major > tol`) whose minor radius reaches
@@ -792,8 +813,11 @@ fn unmoved_face_reach(
     Ok(max_reach)
 }
 
-/// The reach of a face's sheet moved by `d`: as far past the face as the neighbours' offsets
-/// meet it ([`reach::extension_reach`], the `unmoved` faces held where they are), plus `|d|`.
+/// The reach of a face's sheet moved by `d` on `side`: as far past the face as the neighbours'
+/// offsets meet it, each neighbour at its own displacement on that side
+/// ([`reach::extension_reach_with`]; a face with none is taken as moved by `d`), plus `|d|`.
+/// With one displacement on a side, or 0 (unmoved), this is [`reach::extension_reach`] with
+/// the unmoved faces held where they are.
 ///
 /// # Errors
 ///
@@ -802,11 +826,17 @@ fn moved_face_reach(
     k: &Kernel,
     brep: &mut Brep,
     fu: FaceuseId,
-    d: f64,
-    unmoved: &[FaceId],
+    (d, side): (f64, SheetSide),
+    displacements: &BTreeMap<(FaceId, SheetSide), f64>,
     tangency_tol_rad: f64,
 ) -> Result<f64> {
-    let r = reach::extension_reach(k, brep, fu, d, unmoved, tangency_tol_rad)?;
+    // an unmoved neighbour at +0 exactly, as `extension_reach` holds it
+    let other = |nb: FaceId| match displacements.get(&(nb, side)).copied() {
+        Some(0.0) => 0.0,
+        Some(nd) => nd,
+        None => d,
+    };
+    let r = reach::extension_reach_with(k, brep, fu, d, &other, tangency_tol_rad)?;
     Ok(r.unwrap_or(0.0) + d.abs())
 }
 
@@ -931,12 +961,8 @@ pub fn build_offset_sheets(
     // Populate ALL requested displacements before building any sheet so unmoved-face reach
     // is completely independent of face iteration order.
     let mut displacements = BTreeMap::new();
-    let mut unmoved_by_side: BTreeMap<SheetSide, Vec<FaceId>> = BTreeMap::new();
     for &(f, side, d) in &entries {
         displacements.insert((f, side), d);
-        if d == 0.0 {
-            unmoved_by_side.entry(side).or_default().push(f);
-        }
     }
 
     // Each moved sheet's reach, by face and side: a thicken's unmoved twin takes it too.
@@ -967,7 +993,6 @@ pub fn build_offset_sheets(
         let signed_surf_d = face_sign * d;
 
         // Derived reach past the face for sharp-edge mitres (§5.2 of offset-and-shell.md).
-        let unmoved_slice = unmoved_by_side.get(&side).map_or(&[][..], Vec::as_slice);
         let reach_dist = if d == 0.0 {
             let own = unmoved_face_reach(
                 k,
@@ -993,8 +1018,8 @@ pub fn build_offset_sheets(
                             k,
                             brep,
                             fu,
-                            other_d,
-                            unmoved_by_side.get(&other).map_or(&[][..], Vec::as_slice),
+                            (other_d, other),
+                            &plan.displacements,
                             options.tangency_tol_rad,
                         )?;
                         moved_reaches.insert((face, other), r);
@@ -1012,7 +1037,14 @@ pub fn build_offset_sheets(
         } else if let Some(&r) = moved_reaches.get(&(face, side)) {
             r
         } else {
-            let r = moved_face_reach(k, brep, fu, d, unmoved_slice, options.tangency_tol_rad)?;
+            let r = moved_face_reach(
+                k,
+                brep,
+                fu,
+                (d, side),
+                &plan.displacements,
+                options.tangency_tol_rad,
+            )?;
             moved_reaches.insert((face, side), r);
             r
         };

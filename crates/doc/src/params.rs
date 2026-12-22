@@ -64,6 +64,37 @@ impl FeatureKind {
         v
     }
 
+    /// The input that holds the same value as input `k`, so that a change to either is a change
+    /// to both: a Surface Offset's `distance` is the first of its `face_distances` when it has
+    /// them (#34044), so its `Distance` input and its first `Face distance` are one distance.
+    pub(crate) fn paired_input(&self, k: usize) -> Option<usize> {
+        let FeatureKind::SurfaceOffset { face_distances, .. } = self else { return None };
+        if face_distances.is_empty() {
+            return None;
+        }
+        let labels: Vec<&str> = self.inputs().into_iter().map(|(label, _, _)| label).collect();
+        let distance = labels.iter().position(|l| *l == "Distance")?;
+        let first = labels.iter().position(|l| *l == "Face distance")?;
+        match k {
+            _ if k == distance => Some(first),
+            _ if k == first => Some(distance),
+            _ => None,
+        }
+    }
+
+    /// Write input `k` (as [`FeatureKind::inputs_mut`] numbers them) and the input paired with
+    /// it ([`FeatureKind::paired_input`]); false when there is no input `k`.
+    pub(crate) fn set_input(&mut self, k: usize, e: &str) -> bool {
+        let pair = self.paired_input(k);
+        let mut inputs = self.inputs_mut();
+        let Some((_, target, _)) = inputs.get_mut(k) else { return false };
+        **target = e.into();
+        if let Some((_, partner, _)) = pair.and_then(|p| inputs.get_mut(p)) {
+            **partner = e.into();
+        }
+        true
+    }
+
     /// Read-only view of [`FeatureKind::inputs_mut`]: (label, expression, kind).
     pub fn inputs(&self) -> Vec<(&'static str, String, Kind)> {
         let mut v = Vec::new();
@@ -753,10 +784,8 @@ impl Document {
         let mut next = self.clone();
         let kind = self.features.get(i).and_then(|f| f.kind.inputs().get(k).map(|x| x.2)).unwrap_or(Kind::Unitless);
         let expr_s = self.with_design_unit(expr_s, kind);
-        if let Some(f) = next.features.get_mut(i)
-            && let Some((_, e, _)) = f.kind.inputs_mut().into_iter().nth(k)
-        {
-            *e = expr_s.clone().into();
+        if let Some(f) = next.features.get_mut(i) {
+            f.kind.set_input(k, &expr_s);
         }
         if let Some(c) = comment {
             next.param_comments.insert(name.to_string(), c.to_string());
@@ -778,6 +807,8 @@ impl Document {
         }
         let mut names = BTreeSet::new();
         let mut changed = BTreeSet::new();
+        // the feature inputs written so far, by (feature index, input index)
+        let mut written: BTreeMap<(usize, usize), String> = BTreeMap::new();
         let (_, before_errors) = self.param_values();
         let mut next = self.clone();
         for (name, expression) in changes {
@@ -812,13 +843,15 @@ impl Document {
             let kind = next.features.get(i).and_then(|f| f.kind.inputs().get(k).map(|x| x.2)).unwrap_or(Kind::Unitless);
             let normalized = next.with_design_unit(expression, kind);
             let Some(feature) = next.features.get_mut(i) else { return Err(DocError::Unknown(format!("parameter `{name}`"))) };
-            let Some((_, target, _)) = feature.kind.inputs_mut().into_iter().nth(k) else {
+            let Some((_, current, _)) = feature.kind.inputs().into_iter().nth(k) else {
                 return Err(DocError::Unknown(format!("parameter `{name}`")));
             };
-            if *target != normalized {
+            if current != normalized {
                 changed.insert(name.clone());
             }
-            *target = normalized.into();
+            refuse_two_values(feature, (i, k), &normalized, &written, name)?;
+            feature.kind.set_input(k, &normalized);
+            written.insert((i, k), normalized);
         }
         let (vals, errors) = next.param_values();
         for (name, error) in errors {
@@ -1152,9 +1185,11 @@ impl Document {
         // order. Existing parameters retain their positions; new ones follow first appearance.
         let mut next = self.clone();
         let (mut vals, _) = next.param_values();
+        // the feature inputs written so far, by (feature index, input index), as in `change_params_atomic`
+        let mut written = BTreeMap::new();
         for index in ordered_rows {
             let (n, e, u, c, _) = &rows[index];
-            next.import_row(n, e, u.as_deref(), c.as_deref(), &mut vals)?;
+            next.import_row(n, e, u.as_deref(), c.as_deref(), &mut vals, &mut written)?;
         }
         for (name, .., favorite) in &rows {
             if let Some(on) = favorite {
@@ -1196,8 +1231,19 @@ impl Document {
 
     /// One imported row: the checks and change of `change_param` (a feature's parameter) or
     /// `set_param` (a user parameter, a new one taking the unit of its value) without evaluating
-    /// every parameter. `vals` are the values so far, for the units of the rows after it.
-    fn import_row(&mut self, name: &str, expr_s: &str, unit: Option<&str>, comment: Option<&str>, vals: &mut BTreeMap<String, Value>) -> Result<()> {
+    /// every parameter. `vals` are the values so far, for the units of the rows after it;
+    /// `written` the feature inputs the rows before it wrote, by (feature index, input index), so
+    /// that two names for one value ([`FeatureKind::paired_input`]) given two values are refused
+    /// whichever row comes first.
+    fn import_row(
+        &mut self,
+        name: &str,
+        expr_s: &str,
+        unit: Option<&str>,
+        comment: Option<&str>,
+        vals: &mut BTreeMap<String, Value>,
+        written: &mut BTreeMap<(usize, usize), String>,
+    ) -> Result<()> {
         if expr_s.len() > 4096 {
             return Err(DocError::Expr("expression too long".into()));
         }
@@ -1208,11 +1254,11 @@ impl Document {
         if let Some((i, k)) = hit {
             let kind = self.features.get(i).and_then(|f| f.kind.inputs().get(k).map(|x| x.2)).unwrap_or(Kind::Unitless);
             let expr_s = self.with_design_unit(expr_s, kind);
-            if let Some(f) = self.features.get_mut(i)
-                && let Some((_, e, _)) = f.kind.inputs_mut().into_iter().nth(k)
-            {
-                *e = expr_s.into();
+            if let Some(f) = self.features.get_mut(i) {
+                refuse_two_values(f, (i, k), &expr_s, written, name)?;
+                f.kind.set_input(k, &expr_s);
             }
+            written.insert((i, k), expr_s);
             if let Some(c) = comment {
                 self.param_comments.insert(name.to_string(), c.to_string());
             }
@@ -1269,6 +1315,26 @@ impl Document {
         };
         Ok(())
     }
+}
+
+/// Two names for one value ([`FeatureKind::paired_input`]) given two values in one change: input
+/// `k` of feature `i` (named `name`) about to take `value`, `written` the inputs the change has
+/// written before it, by (feature index, input index). Spaces around an expression change nothing.
+fn refuse_two_values(
+    feature: &crate::Feature,
+    (i, k): (usize, usize),
+    value: &str,
+    written: &BTreeMap<(usize, usize), String>,
+    name: &str,
+) -> Result<()> {
+    if let Some(pair) = feature.kind.paired_input(k)
+        && let Some(other) = written.get(&(i, pair))
+        && other.trim() != value.trim()
+    {
+        let partner = feature.param_names.get(pair).map_or("", String::as_str);
+        return Err(DocError::Invalid(format!("`{name}` and `{partner}` are one distance of `{}`: give it one value", feature.name)));
+    }
+    Ok(())
 }
 
 /// A named group in the Parameters window, in creation order.
@@ -2980,7 +3046,19 @@ impl Document {
                 }
             }
         };
-        propagate(&mut affected, vec![name.to_string()]);
+        // Two names for one value ([`FeatureKind::paired_input`]): a change to either is a change
+        // to both, so the other's readers are reached too (#34044).
+        let partner = self.features.iter().find_map(|f| {
+            let k = f.param_names.iter().position(|n| n == name)?;
+            f.kind.paired_input(k).and_then(|pair| f.param_names.get(pair)).filter(|n| !n.is_empty()).cloned()
+        });
+        let mut start = vec![name.to_string()];
+        if let Some(partner) = partner
+            && affected.insert(partner.clone())
+        {
+            start.push(partner);
+        }
+        propagate(&mut affected, start);
         let mut out = Vec::new();
         for f in &self.features {
             // A rule that uses it changes every sheet metal (or plastic) feature: the evaluation
