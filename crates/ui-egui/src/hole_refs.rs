@@ -676,7 +676,8 @@ pub(crate) fn params(d: &Dialog) -> Vec<Value> {
 /// to where its edge is now, found by its name (`names`) as the model finds it: sent back as a
 /// fresh pick, the saved point of an edge that has moved since would find no edge (#34880
 /// review). The origin and axes stay as saved, standing where `frame` ([`datum_world`]) puts them
-/// in the world; an edge not found keeps its point.
+/// in the world; an edge not found keeps its point. The face is looked up on the bodies `scope`
+/// names (the feature's participants), as evaluation looks it up (#34880 review).
 pub(crate) fn references_now(
     s: &Session,
     at: Vec3,
@@ -684,12 +685,14 @@ pub(crate) fn references_now(
     references: &[HoleReference],
     names: &[String],
     frame: Option<&solidcraft_engine::doc::Mat>,
+    scope: &[String],
 ) -> Vec<HoleReference> {
     let mut out = references.to_vec();
     let Some(dir) = dir else { return out };
     let st = crate::open_meshing::session_world(s);
+    let scope = solidcraft_engine::doc::scope_bodies(&st, scope);
     let lines = solidcraft_engine::doc::hole_reference::line_refs(references, names, frame);
-    let Ok(frame) = solidcraft_engine::doc::hole_reference::reference_frame_with(&st, at, dir, &lines, false) else { return out };
+    let Ok(frame) = solidcraft_engine::doc::hole_reference::reference_frame_in(&st, at, dir, &lines, false, &scope) else { return out };
     let Some(mesh) = st.body(&frame.body).map(|b| b.mesh()) else { return out };
     let mut found = frame.edges.iter();
     for r in out.iter_mut().filter(|r| r.datum.is_none() && r.circle.is_none()) {
@@ -724,9 +727,9 @@ fn component_of(s: &Session, d: &Dialog) -> u64 {
     d.editing.and_then(|(id, _)| s.doc.feature(id)).map_or(0, |f| f.component)
 }
 
-/// The bodies the feature dialog `d` edits measures its origin reference on, as evaluation reads
-/// them: a Hole's, Cylinder's or Cone's participants (a part scope expanded where it is read);
-/// none (every body) for a new feature (#34880 review).
+/// The bodies the feature dialog `d` edits measures its references on (the origin, an axis and
+/// the edges), as evaluation reads them: a Hole's, Cylinder's or Cone's participants (a part scope
+/// expanded where it is read); none (every body) for a new feature (#34880 review).
 fn origin_scope(s: &Session, d: &Dialog) -> Vec<String> {
     use solidcraft_engine::doc::FeatureKind;
     match d.editing.and_then(|(id, _)| s.doc.feature(id)) {
@@ -762,7 +765,7 @@ fn datum_place(
     }
     let distances: Option<Vec<f64>> = refs.iter().map(|r| length(&r.distance)).collect();
     let lines = solidcraft_engine::doc::hole_reference::line_refs(refs, names, frame);
-    solidcraft_engine::doc::hole_reference::reference_frame_with(&st, at, dir, &lines, false).ok()?.place(at, &distances?).ok()
+    solidcraft_engine::doc::hole_reference::reference_frame_in(&st, at, dir, &lines, false, &scope).ok()?.place(at, &distances?).ok()
 }
 
 /// The kept references measured again from the placement, when it moved away from where they put
@@ -790,8 +793,8 @@ fn keep_up(s: &Session, d: &mut Dialog) {
     // saved point of an edge a parameter moved would name another edge when sent (#34880 review)
     let names = kept_names(refs, refs.kept.len());
     let frame = datum_world(s, component_of(s, d), &refs.kept);
-    let kept = references_now(s, p, Some(dir), &refs.kept, &names, frame.as_ref());
     let scope = origin_scope(s, d);
+    let kept = references_now(s, p, Some(dir), &refs.kept, &names, frame.as_ref(), &scope);
     let shown = p;
     if unmoved {
         // the marker taken onto the face where it is now, as opening the editor takes it
@@ -818,11 +821,11 @@ fn keep_up(s: &Session, d: &mut Dialog) {
         return;
     }
     let st = crate::open_meshing::session_world(s);
+    let scope = solidcraft_engine::doc::scope_bodies(&st, &scope);
     let mut kept = kept;
     if let [r] = kept.as_mut_slice()
         && r.datum == Some(solidcraft_engine::doc::HoleDatum::Origin)
     {
-        let scope = solidcraft_engine::doc::scope_bodies(&st, &scope);
         let Ok(origin) = solidcraft_engine::doc::hole_reference::origin_frame(&st, p, dir, frame.as_ref(), &scope) else { return };
         let [x, y] = origin.offset_of(p);
         // measured in mm: written with its unit, so a design in inches reads it as measured
@@ -830,7 +833,7 @@ fn keep_up(s: &Session, d: &mut Dialog) {
         r.circle = Some(solidcraft_engine::doc::CircleOffset { x: x.into(), y: y.into() });
     } else {
         let lines = solidcraft_engine::doc::hole_reference::line_refs(&kept, &names, frame.as_ref());
-        let Ok(found) = solidcraft_engine::doc::hole_reference::reference_frame_with(&st, p, dir, &lines, false) else { return };
+        let Ok(found) = solidcraft_engine::doc::hole_reference::reference_frame_in(&st, p, dir, &lines, false, &scope) else { return };
         let ds = found.distances(p);
         for (r, d) in kept.iter_mut().zip(ds) {
             r.distance = crate::length_input::model(&s.doc, d).into();
@@ -892,13 +895,14 @@ pub(crate) fn restore(s: &Session, d: &mut Dialog, component: u64, references: &
         let at = place(d);
         let dir = at.and_then(|at| direction(s, d, at));
         let frame = datum_world(s, component, references);
+        let scope = origin_scope(s, d);
         let kept = match (at, dir) {
-            (Some(at), dir) => references_now(s, at, dir, references, names, frame.as_ref()),
+            (Some(at), dir) => references_now(s, at, dir, references, names, frame.as_ref(), &scope),
             (None, _) => references.to_vec(),
         };
         // the marker goes where the references put the hole now (an offset's expression may
         // have changed since it was saved), as an edge's restore does (#34880 review)
-        let now = at.zip(dir).and_then(|(at, dir)| datum_place(s, at, dir, &kept, names, frame.as_ref(), &origin_scope(s, d)));
+        let now = at.zip(dir).and_then(|(at, dir)| datum_place(s, at, dir, &kept, names, frame.as_ref(), &scope));
         if let Some(p) = now {
             set_place(d, p);
         }

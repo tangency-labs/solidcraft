@@ -1609,3 +1609,44 @@ fn a_formula_base_merged_into_a_referenced_cylinder_is_refused() {
     let after = serde_json::to_value(&s.doc.features.iter().find(|f| f.name == "C").unwrap().kind).unwrap();
     assert_eq!(after, before, "the refused edit leaves the cylinder as it was");
 }
+
+/// #34880 review: a hole that names no bodies, made while one is hidden, drills the shown ones
+/// (#7520), and its origin reference is measured on them too. A (20 × 40 × 10) overlaps the plate
+/// B (50 × 40 × 10), both from the origin, A made first; with A hidden, a hole picked at
+/// (10, 8, 10) and placed by the origin offset (30, 20) is drilled into B at (30, 20), and A is
+/// left whole. Before, the origin was measured on A, the first body at the pick, and the centre
+/// (30, 20), off A, was refused.
+#[test]
+fn a_hole_naming_no_body_measures_its_origin_on_the_shown_body() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 20, "width": 40, "height": 10, "corner": [0, 0, 0], "body_name": "A"}));
+    run(&mut s, "solid.box", json!({"length": 50, "width": 40, "height": 10, "corner": [0, 0, 0], "operation": "new", "body_name": "B"}));
+    run(&mut s, "browser.visibility", json!({"items": ["A"], "visible": false}));
+    let r =
+        run(&mut s, "solid.hole", json!({"position": [10, 8, 10], "depth": 4, "diameter": 5, "references": [{"origin": true, "offset": [30, 20]}]}));
+    assert_eq!(r["changed_bodies"], json!(["B"]), "{r}");
+    bore_at(&s, 30.0, 20.0, 10.0);
+    let a = solidcraft_kernel::measure(&s.model.state().body("A").unwrap().body).unwrap().volume;
+    assert!((a - 20.0 * 40.0 * 10.0).abs() < 1e-6, "the hidden body is not drilled: {a}");
+    assert_eq!(s.doc.features.last().unwrap().participants, ["B"]);
+}
+
+/// #34880 review: a hole placed in the air, taken onto the face below before its origin reference
+/// moves it, says in its reply how far its start moved, as a hole placed without references does:
+/// from (10, 8, 20) down to the plate's top at z = 10, 10 mm. The same hole without references
+/// gives the same sentence.
+#[test]
+fn a_hole_in_the_air_placed_by_the_origin_says_how_far_its_start_moved() {
+    let note = |r: &Value| r["note"].as_str().unwrap_or_default().to_string();
+    let mut s = plate();
+    let r = run(
+        &mut s,
+        "solid.hole",
+        json!({"position": [10, 8, 20], "direction": [0, 0, -1], "depth": 4, "diameter": 5, "references": [{"origin": true, "offset": [25, 20]}]}),
+    );
+    assert!(note(&r).contains("Start moved 10 mm to the first face along the axis."), "{r}");
+    bore_at(&s, 25.0, 20.0, 10.0);
+    let mut plain = plate();
+    let r = run(&mut plain, "solid.hole", json!({"position": [10, 8, 20], "direction": [0, 0, -1], "depth": 4, "diameter": 5}));
+    assert!(note(&r).contains("Start moved 10 mm to the first face along the axis."), "{r}");
+}

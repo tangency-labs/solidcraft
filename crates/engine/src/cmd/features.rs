@@ -8125,9 +8125,48 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     // then keeps. The edges must be straight edges at the given points, and cross.
     // The origin reference measures on one of the bodies the hole names (#34880 review), as
     // evaluation takes it from the hole's participants.
+    let targets = string_list(cmd, p, "targets")?;
+    // The bodies a hole that names none drills, stored as its participants below: worked out here,
+    // before its references place it, so the origin, an axis and the edges are measured on those
+    // bodies, not on a hidden body that overlaps them at the pick (#34880 review).
+    let implicit = if p.get("participants").is_some() || !targets.is_empty() {
+        None
+    } else if position_in_component && let Some(body) = str_(p, "body") {
+        Some(vec![body.to_string()])
+    } else if let Some(body) = points.as_ref().filter(|(sp, _, _)| !sp.single).and_then(|(sp, _, _)| sketch_face_body(s, sp.sketch.0)) {
+        // Holes at the points of a sketch on a body's face drill that body (#2882): a body
+        // further along, past the face, doesn't take them. Stored, so recomputes and
+        // reopening keep the same scope.
+        Some(vec![body])
+    } else if points.is_none()
+        && !off_face
+        && !position_in_component
+        && let Some(body) = body_of_other_component_at(s, position, picked.as_deref())
+    {
+        // A hole picked on a body of another component (a moved one, shown where it is
+        // placed) cuts that body: the pick is already in that body's frame, and the
+        // component's own bodies alone would leave nothing to cut.
+        Some(vec![body])
+    } else if let Some(mut shown) = shown_scope(s) {
+        // Like a cut (#3961), a hole leaves hidden bodies alone (#7520): while some are
+        // hidden, it drills the shown ones, stored so showing the others later changes
+        // nothing. The body whose face was picked is drilled though hidden (picked through
+        // Select Other, or hidden with the dialog open): it is the one the hole is for.
+        if !shown.is_empty()
+            && points.is_none()
+            && !position_in_component
+            && let Some(body) = hidden_body_picked_at(s, position, &shown)
+        {
+            shown.push(body);
+        }
+        (!shown.is_empty()).then_some(shown)
+    } else {
+        None
+    };
     let named = match string_list(cmd, p, "participants")? {
-        v if v.is_empty() => string_list(cmd, p, "targets")?,
-        v => v,
+        v if !v.is_empty() => v,
+        _ if !targets.is_empty() => targets.clone(),
+        _ => implicit.clone().unwrap_or_default(),
     };
     // A position in the air is taken onto the face its axis enters first, as evaluation snaps it,
     // before the references move it: measured from the point in the air, an origin offset would
@@ -8140,6 +8179,9 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
             solidcraft_doc::hole_entry_point(&st, scope, position, direction)
         })
         .flatten();
+    // how far the snap moved the start: evaluation reports it only for a hole without references,
+    // whose stored position is still in the air (#34880 review)
+    let snapped = entry.map(|e| e.dist(position)).filter(|d| *d > 1e-6);
     let position = entry.unwrap_or(position);
     let position = if references.is_empty() { position } else { referenced_centre(s, cmd, &references, position, direction, &named)? };
     // The diameter: given, or the tapped thread's drill as the thread service gives it, or an ISO
@@ -8325,46 +8367,16 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
         other => other,
     };
     let mut p = p.clone();
-    let targets = string_list(cmd, &p, "targets")?;
     if p.get("participants").is_none() {
-        // The bodies to drill, as `targets` (like an extrude's): its participants.
+        // The bodies to drill, as `targets` (like an extrude's), else those worked out above.
         if !targets.is_empty() {
             p["participants"] = json!(targets);
-        } else if position_in_component && let Some(body) = str_(&p, "body") {
-            p["participants"] = json!([body]);
-        } else if let Some(body) = points.as_ref().filter(|(sp, _, _)| !sp.single).and_then(|(sp, _, _)| sketch_face_body(s, sp.sketch.0)) {
-            // Holes at the points of a sketch on a body's face drill that body (#2882): a body
-            // further along, past the face, doesn't take them. Stored, so recomputes and
-            // reopening keep the same scope.
-            p["participants"] = json!([body]);
-        } else if points.is_none()
-            && !off_face
-            && !position_in_component
-            && let Some(body) = body_of_other_component_at(s, position, picked.as_deref())
-        {
-            // A hole picked on a body of another component (a moved one, shown where it is
-            // placed) cuts that body: the pick is already in that body's frame, and the
-            // component's own bodies alone would leave nothing to cut.
-            p["participants"] = json!([body]);
-        } else if let Some(mut shown) = shown_scope(s) {
-            // Like a cut (#3961), a hole leaves hidden bodies alone (#7520): while some are
-            // hidden, it drills the shown ones, stored so showing the others later changes
-            // nothing. The body whose face was picked is drilled though hidden (picked through
-            // Select Other, or hidden with the dialog open): it is the one the hole is for.
-            if !shown.is_empty()
-                && points.is_none()
-                && !position_in_component
-                && let Some(body) = hidden_body_picked_at(s, position, &shown)
-            {
-                shown.push(body);
-            }
-            if !shown.is_empty() {
-                p["participants"] = json!(shown);
-            }
+        } else if let Some(bodies) = &implicit {
+            p["participants"] = json!(bodies);
         }
     }
     let before = s.model.state();
-    let reply = add_feature(
+    let mut reply = add_feature(
         s,
         &p,
         FeatureKind::Hole {
@@ -8408,6 +8420,14 @@ pub(super) fn hole_with(s: &mut Session, p: &Value, cmd: &'static str, hardware:
     )?;
     if off_face && entry.is_none() && measure_from == solidcraft_doc::HoleMeasure::EntryFace && reply.get("note").is_none() {
         return Err(no_face());
+    }
+    // The start taken onto the face before the references moved it says how far, as a hole
+    // without references does (the command's `position` text promises it; #34880 review).
+    if let Some(d) = snapped
+        && !reply.get("note").and_then(Value::as_str).is_some_and(|n| n.contains("Start moved"))
+    {
+        let mm = format!("{d:.6}");
+        add_note(&mut reply, &format!("Start moved {} mm to the first face along the axis.", mm.trim_end_matches('0').trim_end_matches('.')));
     }
     if let Some(id) = reply.get("feature").and_then(Value::as_u64)
         && let Some(f) = s.doc.feature(id)

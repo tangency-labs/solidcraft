@@ -14307,7 +14307,7 @@ fn cylinder_references_now(s: &Session, id: u64) -> Option<Vec<Value>> {
             Some(at) => {
                 let dir = axis_now(s, &pt_expr(axis)).map(|a| turned(-a));
                 let frame = crate::hole_refs::datum_world(s, f.component, references);
-                crate::hole_refs::references_now(s, world(at), dir, references, &f.edge_names, frame.as_ref())
+                crate::hole_refs::references_now(s, world(at), dir, references, &f.edge_names, frame.as_ref(), &f.participants)
             }
             None => references.clone(),
         };
