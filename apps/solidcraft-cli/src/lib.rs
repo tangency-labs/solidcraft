@@ -2724,7 +2724,7 @@ pub(crate) fn cmd_bench_open(args: &[String]) -> Result<(), String> {
     let adopted = saved.is_some() && s.model.last_recomputed == 0;
     println!("{}", json!({"step": "evaluate", "ms": t.elapsed().as_secs_f64() * 1000.0, "adopted": adopted, "recomputed": s.model.last_recomputed}));
     for r in &s.model.results {
-        println!("{}", json!({"step": "feature", "id": r.id, "name": r.name, "ms": r.ms, "error": r.error}));
+        println!("{}", json!({"step": "feature", "id": r.id, "name": r.name, "ms": r.time_ms(), "error": r.error}));
     }
     let t = std::time::Instant::now();
     let st = s.world_state().map_err(|e| e.to_string())?;

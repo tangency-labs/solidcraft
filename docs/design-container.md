@@ -180,6 +180,9 @@ of such a design can keep different states and differ, and it is written with th
 times: a design opened from it and saved again then chooses the same states, where
 without them the features evaluated while opening would outrank the slow ones the
 file kept. Readers accept and show the times of such a cache and of older builds.
+Where a time decides what to keep (the evaluation cache in memory, the states of a
+cache over its budgets), a result without one counts as 100 ms: it outlasts results
+known to be quick and gives way to slow ones. That figure is never shown or saved.
 
 The model is the whole evaluation: every feature's result (warning, boolean
 diagnostics, whether it was skipped, its fingerprint) and the state after it
