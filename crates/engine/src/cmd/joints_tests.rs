@@ -4866,6 +4866,49 @@ fn new_joints_generate_type_prefixed_names_or_keep_custom_name() {
     assert_eq!(r3["name"], "CustomRigid");
 }
 
+/// A pick on a part inside a sub-assembly, given with the sub-assembly's occurrence: Frame (a
+/// grounded 40 x 40 x 5 plate) holds Bar, an r4 rod standing on (100, 0, 0), 20 mm tall. The
+/// joint was refused with "no cylindrical face there" alone, and with Bar's path and Frame's
+/// occurrence, with "path and occurrence disagree" alone: neither said which occurrence and path
+/// take the rod. Both say it now; the joint is still refused, then made with them.
+#[test]
+fn a_pick_inside_a_sub_assembly_names_the_occurrence_and_path_that_take_it() {
+    let mut s = Session::default();
+    run(&mut s, "component.create", json!({"name": "Frame", "parent": "root"}));
+    run(&mut s, "solid.box", json!({"length": 40, "width": 40, "height": 5, "corner": [0, 0, 0], "body_name": "Plate"}));
+    run(&mut s, "component.create", json!({"name": "Bar", "parent": "Frame"}));
+    run(&mut s, "solid.cylinder", json!({"base": [100, 0, 0], "axis": [0, 0, 1], "radius": 4, "height": 20, "operation": "new", "body_name": "Rod"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    run(&mut s, "component.create", json!({"name": "Block", "parent": "root", "grounded": false}));
+    run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [200, 0, 0], "body_name": "BlockBody"}));
+    run(&mut s, "component.activate", json!({"component": "root"}));
+    let (frame, bar) = (occ(&s, "Frame"), occ(&s, "Bar"));
+    run(&mut s, "occurrence.ground", json!({"occurrence": frame, "grounded": true}));
+    let joint = |a: Value| json!({"type": "rigid", "name": "Seat", "a": a, "b": {"occurrence": "Block", "face": [205, 5, 10]}});
+    let before = s.doc.clone();
+    let error = s.execute("joint.create", &joint(json!({"occurrence": frame, "circle": [104, 0, 20]}))).unwrap_err().to_string();
+    assert!(error.contains(&format!("is on occurrence {bar} (")), "{error}");
+    assert!(error.contains(&format!("inside occurrence {frame}")), "{error}");
+    assert!(error.contains(&format!("pass `occurrence: {bar}, path: [{frame}, {bar}]`")), "{error}");
+    assert_eq!(s.doc, before);
+    let error =
+        s.execute("joint.create", &joint(json!({"occurrence": frame, "path": [frame, bar], "circle": [104, 0, 20]}))).unwrap_err().to_string();
+    assert!(error.contains(&format!("`occurrence` is the last entry of `path` (here {bar})")), "{error}");
+    assert_eq!(s.doc, before);
+    let aligned = s
+        .execute(
+            "joint.create",
+            &joint(json!({"occurrence": frame, "circle": [104, 0, 20], "x": {"reference": {"type": "origin_axis", "axis": "X"}}})),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(!aligned.contains("pass `occurrence:"), "persistent alignment on nested path stays refused without unreachable hint: {aligned}");
+    assert_eq!(s.doc, before);
+    let r = run(&mut s, "joint.create", joint(json!({"occurrence": bar, "path": [frame, bar], "circle": [104, 0, 20]})));
+    assert_eq!(r["errors"], json!([]), "{r}");
+    assert_eq!(s.doc.assembly.joints.len(), 1);
+}
+
 /// A sub-assembly placed twice: Board (holding Header, a 10 mm cube from the origin, turned 90
 /// degrees about Z and moved 20 mm along Y in Board, so its top's centre is at (-5, 25, 10)) at
 /// the origin and again at +100 mm X, both grounded, and a free 2 mm Probe cube from the origin.

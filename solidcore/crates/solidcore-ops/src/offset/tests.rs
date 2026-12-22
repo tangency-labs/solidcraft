@@ -8140,6 +8140,68 @@ fn a_cut_loft_thickens_with_the_uncut_ones_edge_tolerances() {
     assert!(split <= uncut, "cut {split:e} mm, uncut {uncut:e} mm");
 }
 
+/// #33282: [`dome`] cut along its sides by the plane z = 10, a cut that follows no line of its
+/// net and ends on the sheet's two free edges, both pieces kept, thickens as exactly as the
+/// uncut dome, and its trims cost no more to prove than those of the cut along its joints
+/// ([`cut_dome`]). Each cut edge's offset is lifted from its UV curve extended ten of its
+/// lengths each way, and the fit of that lift tests no span shorter than a share of the whole
+/// extended curve: spans across the edge's own ends, where the extension starts and where the
+/// curve runs off the surface onto its extension, were accepted untested there, up to 1.2e-4
+/// mm off. The cut edges' offsets then missed their vertices' offsets by 1.2e-5 mm, their
+/// trims were proved by bisection to no bound, and the edges and vertices at the cut took up
+/// to 5.9e-5 mm (the uncut dome's: 3.9e-5 mm). The lift is now broken at the edge's ends.
+#[test]
+fn a_loft_cut_along_its_sides_thickens_with_the_uncut_ones_edge_tolerances() {
+    all_fixes();
+    let whole = dome();
+    let area = whole.area(1e-8).unwrap();
+    let thickened = |body: &Body| {
+        let body = body.copy().unwrap();
+        let (done, pieces) = session::counted(
+            solidcore::kernel::WorkCounters::trim_bisection_pieces,
+            || thicken(&body, -3.2, false),
+        );
+        done.unwrap();
+        (body, pieces)
+    };
+    let (uncut, _) = thickened(&whole);
+    let uncut_tolerance = largest_edge_tolerance(&uncut);
+    let (_, along_pieces) = thickened(&cut_dome(&whole));
+    let plane = crate::split::Tool {
+        surface: solidcore_record::brep::Surface::Plane {
+            origin: [0.0, 0.0, 10.0],
+            u_axis: [1.0, 0.0, 0.0],
+            v_axis: [0.0, 1.0, 0.0],
+        },
+        domain: [[-300.0, 300.0], [-300.0, 300.0]],
+    };
+    let (sides, _) = crate::split::split_faces(&whole, &order(&whole), &[0], &[plane])
+        .unwrap()
+        .unwrap();
+    assert!(sides.counts().unwrap()[0] > 1);
+    let (cut, pieces) = thickened(&sides);
+    assert!(cut.is_manifold_solid().unwrap());
+    let report = cut.check(crate::CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+    // (the cut's own edges keep the uncut dome's; a piece of a free edge at the cut ends
+    // 5e-7 mm above it, 3.92e-5 mm)
+    let split = largest_edge_tolerance(&cut);
+    assert!(
+        split <= 1.05 * uncut_tolerance,
+        "cut {split:e} mm, uncut {uncut_tolerance:e} mm"
+    );
+    let (parts, uncut_volume) = (volume(&cut), volume(&uncut));
+    let bound = split.max(uncut_tolerance) * area;
+    assert!(
+        (parts - uncut_volume).abs() <= bound,
+        "{parts} vs {uncut_volume}, bound {bound}"
+    );
+    assert!(
+        pieces <= 2 * along_pieces.max(1),
+        "{pieces} pieces to prove the trims, {along_pieces} along the joints"
+    );
+}
+
 /// #27907: [`dome`] cut by the plane x = 0 and then by the plane z = 10, thickened 1, 2, 3.2
 /// and 5 inwards (the report's four-section sheet failed at 2, 3.2 and 5; this dome at 1).
 /// The two planes do not meet on the dome (x = 0 crosses it at its top and bottom, z = 10 at

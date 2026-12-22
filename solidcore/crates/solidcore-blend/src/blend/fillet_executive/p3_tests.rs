@@ -818,6 +818,7 @@ fn state() -> FilletExecutive<Handle> {
         roll_over_pass: false,
         concave_overflow_trim: true,
         keep_edges: true,
+        split_ends_at_notches: false,
         took_concave_overflow_trim: false,
         took_edge_ride: false,
         overflow_edges: Vec::new(),

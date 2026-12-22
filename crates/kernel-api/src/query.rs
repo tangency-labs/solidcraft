@@ -278,6 +278,17 @@ pub trait Queries: Backend {
     /// exactly, nearest first, and the first face it could not test (and may reach), if any. A
     /// meeting given is certain; the untested face could come before it.
     fn query_ray_known(&self, query: &Self::Query<'_>, o: Vec3, d: Vec3, accept: f64, reach: f64) -> (Vec<(f64, usize, Vec3)>, Option<usize>);
+    /// Partial wall-segment answer; backends without certified enclosures retain uncertainty.
+    fn query_ray_known_in_segment(
+        &self,
+        query: &Self::Query<'_>,
+        o: Vec3,
+        d: Vec3,
+        accept: f64,
+        reach: f64,
+    ) -> (Vec<(f64, usize, Vec3)>, Option<usize>) {
+        self.query_ray_known(query, o, d, accept, reach)
+    }
     /// Nearest point on the body's analytic faces strictly inside the ball about `center` of
     /// radius `radius`, and the untested non-analytic faces whose enclosing boxes may enter it.
     fn query_closest_in_ball_known(

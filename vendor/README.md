@@ -4,6 +4,25 @@ Copies of third-party crates that SolidCraft builds with local fixes, wired in w
 `[patch.crates-io]` in the workspace `Cargo.toml`. They keep their own licence; changed lines
 are marked `SolidCraft:` in the source.
 
+## gerber_parser 0.5.0 and gerber-types 0.7.0 (MIT OR Apache-2.0, Nemo Andrea, Dominic Clifton, Danilo Bargen)
+
+`vendor/gerber_parser` and `vendor/gerber-types` are the two crates as published on crates.io
+(https://github.com/MakerPnP/gerber-parser, https://github.com/MakerPnP/gerber-types), the Gerber
+reader behind PCB import (`crates/io/src/gerber.rs`). `crates/io` depends on them by path, so they
+are ours to fix; changed lines are marked `SolidCraft:`. Both licence texts are in each folder.
+
+Changes from the published crates:
+- No lazy-regex: the patterns are `std::sync::LazyLock<regex::Regex>` (`src/parser.rs`), and
+  `every_pattern_compiles` builds each one; crates/io's tests call it.
+- No strum or strum_macros: gerber-types writes out the names the derives gave
+  (`variant_names!`, `src/names.rs`), and its `VariantArray` and `VariantNames` traits stand in for
+  strum's in the parser's `build_enum_map!` (`src/macros.rs`).
+- Line endings are LF throughout (some upstream files had CRLF), and a `rustfmt.toml` in each
+  crate keeps upstream's formatting (rustfmt's defaults) rather than the workspace's.
+- Left out: the examples, the playground binary, and the tests that read upstream's reference
+  files, which the published crate does not include. `tests/component_tests.rs` runs with
+  `cargo test --manifest-path vendor/gerber_parser/Cargo.toml`.
+
 ## egui 0.37.0 (MIT OR Apache-2.0, Emil Ernerfeldt and contributors)
 
 `vendor/egui` is egui's whole repository at tag 0.37.0 (commit `841a328ba2`, https://github.com/emilk/egui),
@@ -83,12 +102,13 @@ SolidCraft changes to egui and eframe:
   hit test the next pass would start with, run between passes against the last pass's widgets
   (`begin_pass` and it share `prev_pass_hits`); `WidgetHits` is exported for it. Test:
   `widget_hits_at_matches_the_next_pass`.
-- `crates/eframe/src/native/file_storage.rs`, `crates/eframe/src/lib.rs`: `save_to_disk` writes
-  the settings (`app.ron`) to a temporary file beside them, syncs it and renames it over them, so
-  the file always holds one whole save. Two windows saving at once each truncated and wrote the
-  same file, and a shorter save left the tail of a longer one behind it (#4164). A rename the
-  system refuses is tried again for up to 150 ms (Windows refuses while another process has the
-  file open). `lib.rs` re-exports `save_to_disk`, hidden, for SolidCraft's tests
+- `crates/eframe/src/native/file_storage.rs`: `save_to_disk` writes the settings (`app.ron`) to a
+  temporary file beside them, syncs it and renames it over them, so the file always holds one
+  whole save. Two windows saving at once each truncated and wrote the same file, and a shorter
+  save left the tail of a longer one behind it (#4164). A rename the system refuses is tried
+  again for up to 150 ms (Windows refuses while another process has the file open). Only eframe's
+  runner (safe graphics mode) uses it: our own runner writes the file with
+  `apps/solidcraft/src/settings_file.rs`, which its tests cover
   (`settings_saved_at_once_from_two_windows_stay_whole` in `apps/solidcraft/src/startup.rs`).
 - `crates/eframe/src/epi.rs`, `crates/eframe/src/native/run.rs`,
   `crates/eframe/src/native/winit_integration.rs`: `NativeOptions::event_loop_ready` hands the app
@@ -329,6 +349,13 @@ SolidCraft changes:
 - `src/platform_impl/macos/window_delegate.rs` (`set_visible`): a window created hidden with
   `with_active(false)` takes no focus when it is first shown, as on Windows. winit focused it, and
   the main window's focus loss cancelled the drag that takes a panel out of it.
+
+- `src/platform_impl/windows/event_loop.rs` (`WM_NCCALCSIZE`, `maximized_nccalcsize_monitor`): when
+  a maximized undecorated window's `MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONULL)`
+  returns null (for example during transient monitor disconnects or off-screen restores), fall back
+  to `MonitorFromRect(&params.rgrc[0], MONITOR_DEFAULTTONEAREST)` instead of skipping the work-area
+  clamp and leaving the `WS_THICKFRAME` overhang in the client area. Test:
+  `maximized_nccalcsize_monitor_falls_back_when_rect_misses_all_monitors`.
 
 ## occt-capi (MIT OR Apache-2.0; Open CASCADE itself LGPL-2.1-only WITH OCCT-exception-1.0)
 
