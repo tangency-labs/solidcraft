@@ -211,13 +211,14 @@ mod tests {
     }
 
     #[test]
-    fn a_folded_sliver_refusal_names_the_failed_check() {
-        // A closed pyramid with a base folded over a narrow triangle on the base plane.
+    fn a_sliver_refusal_names_the_failed_check() {
+        // A closed pyramid with an upright triangle 1e-5 mm high along one side of its base: a face
+        // of its own, thinner than the kernel tells two edges apart.
         let positions = [
             [0., 0., 0.],
             [5., 8., 0.],
             [10., 0., 0.],
-            [5., 1e-5, 0.],
+            [5., 0., 1e-5],
             [5., 4., 6.],
         ]
         .map(|[x, y, z]| Vec3::new(x, y, z));
