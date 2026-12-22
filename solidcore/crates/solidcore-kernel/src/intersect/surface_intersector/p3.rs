@@ -2823,6 +2823,12 @@ impl SurfaceIntersector<'_> {
     /// lines of either surface across which a first derivative jumps, solves for the crossing
     /// point on the earliest such line and returns its UV positions and arriving evaluation
     /// sides.
+    ///
+    /// A line met within the tolerance of `prev_tsp` is passed over: two surfaces can have
+    /// lines a rounding error apart (the offsets of two walls of one loft, 3e-7 in the
+    /// parameter), and a stop on the second right after the first's leaves a span shorter than
+    /// the tolerance, which no edge can be built on (tangency-labs/solidcraft#36654). The next
+    /// span is held to the tolerance as any other.
     fn cross_knot_line(
         &mut self,
         k: &Kernel,
@@ -2875,7 +2881,9 @@ impl SurfaceIntersector<'_> {
                         SrfIndex::First => on_uvs[0],
                         SrfIndex::Second => on_uvs[1],
                     };
-                    if line.jumps_at(k, self.surface(srf), on_uv)? {
+                    if on_pos.distance(prev_tsp.crv_pos()) > self.this_approx_tol_3d
+                        && line.jumps_at(k, self.surface(srf), on_uv)?
+                    {
                         solved_this_round = Some((on_uvs, on_pos));
                         break;
                     }
