@@ -2175,6 +2175,8 @@ impl Snapshot {
         let revision_drawn_last = std::mem::take(&mut app.preferences.revision_drawn_last);
         let library_favorites = std::mem::take(&mut app.preferences.library_favorites);
         let library_recent = std::mem::take(&mut app.preferences.library_recent);
+        // What Send to Slicer remembers is written by a Send, not the dialog: Cancel keeps it.
+        let send = SendChoices::take(&mut app.preferences);
         app.preferences = self.prefs;
         app.policy.chosen = self.policy_chosen;
         app.policy.untouched = self.policy_untouched;
@@ -2186,6 +2188,7 @@ impl Snapshot {
         app.preferences.revision_drawn_last = revision_drawn_last;
         app.preferences.library_favorites = library_favorites;
         app.preferences.library_recent = library_recent;
+        send.put(&mut app.preferences);
         app.plugin_themes.signature = None;
         crate::plugins::sync_policy(app);
         self.panel_visibility.restore(app);
@@ -2295,6 +2298,48 @@ impl Snapshot {
     }
 }
 
+/// The choices Send to Slicer remembers from its last Send (the slicer, each slicer's format, the
+/// design's copy folder, overwrite and separate objects). The Send window writes them, never the
+/// Preferences dialog, so a Send that completes while Preferences is open keeps them through
+/// Cancel and in what a save while it is open writes (#36109 review).
+struct SendChoices {
+    slicer: String,
+    formats: BTreeMap<String, String>,
+    copy_folders: BTreeMap<String, String>,
+    copy_overwrite: bool,
+    separate_objects: bool,
+}
+
+impl SendChoices {
+    fn of(p: &Prefs) -> Self {
+        Self {
+            slicer: p.send_slicer.clone(),
+            formats: p.send_formats.clone(),
+            copy_folders: p.slicer_copy_folders.clone(),
+            copy_overwrite: p.slicer_copy_overwrite,
+            separate_objects: p.slicer_separate_objects,
+        }
+    }
+
+    fn take(p: &mut Prefs) -> Self {
+        Self {
+            slicer: std::mem::take(&mut p.send_slicer),
+            formats: std::mem::take(&mut p.send_formats),
+            copy_folders: std::mem::take(&mut p.slicer_copy_folders),
+            copy_overwrite: p.slicer_copy_overwrite,
+            separate_objects: p.slicer_separate_objects,
+        }
+    }
+
+    fn put(self, p: &mut Prefs) {
+        p.send_slicer = self.slicer;
+        p.send_formats = self.formats;
+        p.slicer_copy_folders = self.copy_folders;
+        p.slicer_copy_overwrite = self.copy_overwrite;
+        p.slicer_separate_objects = self.separate_objects;
+    }
+}
+
 /// The saved-settings keys whose values the snapshot holds, as [`SolveApp::prefs`] writes them.
 /// While the dialog is open every writer of the settings file saves these instead of the live
 /// values, so a change that was never applied can't reach disk through the periodic save, a
@@ -2314,6 +2359,7 @@ pub(crate) fn held_overlay(app: &SolveApp) -> Option<serde_json::Map<String, ser
     prefs.revision_drawn_last.clone_from(&app.preferences.revision_drawn_last);
     prefs.library_favorites.clone_from(&app.preferences.library_favorites);
     prefs.library_recent.clone_from(&app.preferences.library_recent);
+    SendChoices::of(&app.preferences).put(&mut prefs);
     let mut shortcut_box = app.sbox.prefs();
     if let Some(o) = shortcut_box.as_object_mut() {
         o.insert("pinned".into(), serde_json::json!(s.favourites));
@@ -6410,6 +6456,38 @@ mod tests {
         assert_eq!(held["preferences"]["revision_drawn_last"], json!("R. Brown"), "a save while it is open writes the name");
         h.call("ui.prefs", json!({"button": "cancel"}));
         assert_eq!(h.app.preferences.revision_drawn_last, "R. Brown");
+    }
+
+    /// What Send to Slicer remembers is written by the Send window, not Preferences: every choice
+    /// a Send stores while Preferences is open stays when it is cancelled, and a save while it is
+    /// open writes it. Before #36109's review Cancel put back the snapshot's values, so the next
+    /// Send window opened with the earlier slicer, format, folder and separation.
+    #[test]
+    fn cancel_keeps_the_send_choices_stored_while_preferences_is_open() {
+        use serde_json::json;
+        let mut h = crate::scenario::Harness::new();
+        h.call("ui.prefs", json!({"open": "Layout"}));
+        h.frames(2);
+        let p = &mut h.app.preferences;
+        p.send_slicer = "orca".into();
+        p.send_formats.insert("orca".into(), "3mf".into());
+        p.slicer_copy_folders.insert("D/part.scd".into(), "D/prints".into());
+        p.slicer_copy_overwrite = true;
+        p.slicer_separate_objects = true;
+        let held = super::held_overlay(&h.app).expect("Preferences is open");
+        let saved = &held["preferences"];
+        assert_eq!(
+            [&saved["send_slicer"], &saved["send_formats"]["orca"], &saved["slicer_copy_folders"]["D/part.scd"]],
+            [&json!("orca"), &json!("3mf"), &json!("D/prints")],
+            "a save while it is open writes the Send's choices"
+        );
+        assert_eq!([&saved["slicer_copy_overwrite"], &saved["slicer_separate_objects"]], [&json!(true), &json!(true)]);
+        h.call("ui.prefs", json!({"button": "cancel"}));
+        let p = &h.app.preferences;
+        assert_eq!(p.send_slicer, "orca");
+        assert_eq!(p.send_formats.get("orca").map(String::as_str), Some("3mf"));
+        assert_eq!(p.slicer_copy_folders.get("D/part.scd").map(String::as_str), Some("D/prints"));
+        assert!(p.slicer_copy_overwrite && p.slicer_separate_objects, "Cancel keeps overwrite and separate objects");
     }
 
     #[test]
