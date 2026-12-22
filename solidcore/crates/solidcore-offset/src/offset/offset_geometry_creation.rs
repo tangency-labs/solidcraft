@@ -9665,17 +9665,24 @@ impl OffsetGeometryCreation {
 
         // (not upstream, solidcore#3776) where the edge's two faces touch at an end of it, so do
         // their offsets, and their intersection's branches cross there: the marched curves,
-        // which can turn from one branch onto the other, run through that point
+        // which can turn from one branch onto the other, run through that point. Where a step of
+        // that fails, the intersection stays as it is.
         let contacts =
-            self.contacts_at_ends(k, brep, &*executive, [edgeuse, other_edgeuse], tol)?;
-        contact_branches::run_through_contacts(
-            k,
-            &mut ssi,
-            [(&s1, &domain1), (other, &domain2)],
-            &contacts,
-            tol,
-            tangency,
-        )?;
+            self.contacts_at_ends(k, brep, &*executive, [edgeuse, other_edgeuse], tol);
+        if let Some(contacts) = ignore_soft(contacts)?.filter(|c| !c.is_empty()) {
+            let mut through = ssi.clone();
+            let run = contact_branches::run_through_contacts(
+                k,
+                &mut through,
+                [(&s1, &domain1), (other, &domain2)],
+                &contacts,
+                tol,
+                tangency,
+            );
+            if ignore_soft(run)?.is_some() {
+                ssi = through;
+            }
+        }
 
         let mut curves_3d: Vec<O> = Vec::new();
         let mut surface1_uv_curves: Vec<Option<O>> = Vec::new();

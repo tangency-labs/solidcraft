@@ -255,7 +255,10 @@ fn halves_to(
 /// Whether the directions `a` and `b`, each out of a curve's end, are opposite within `sine`:
 /// the one curve runs on along the other.
 fn runs_on(a: Vec3, b: Vec3, sine: f64) -> bool {
-    a.dot(b) < 0.0 && a.cross(b).length() <= sine * a.length() * b.length()
+    match (a.unitize(), b.unitize()) {
+        (Ok(a), Ok(b)) => a.dot(b) < 0.0 && a.cross(b).length() <= sine,
+        _ => false,
+    }
 }
 
 /// `curves` from their parameter `far` towards `near` as far as `reach` from `contact`, and from
@@ -361,7 +364,8 @@ fn half_to(
         let Some(dropped) = dropped else {
             return Ok(None);
         };
-        let on_surface = dropped.max_drop_to_surf <= tol;
+        // near enough to the surface, and the UV curve's image near enough to the span
+        let on_surface = dropped.max_drop_to_surf <= tol && dropped.max_approx_dev <= tol;
         let mut uv_curves = dropped.uv_curves.into_iter();
         let (Some(uv), None, true) = (uv_curves.next(), uv_curves.next(), on_surface) else {
             return Ok(None);
@@ -479,6 +483,11 @@ mod tests {
         }
         for (i, c) in turned.curves_3d.iter().enumerate() {
             assert!(turned.deviations[i] <= tol, "{:?}", turned.deviations);
+            // one knot vector: the three curves correspond at every parameter
+            let knots = |c: &Curve| b_spline_part(c).unwrap().unwrap().knots(None).unwrap();
+            for uvs in [&turned.surface1_uv_curves, &turned.surface2_uv_curves] {
+                assert_eq!(knots(uvs[i].as_ref().unwrap()), knots(c));
+            }
             let ivl = c.natural_interval();
             for j in 0..=16 {
                 let t = ivl.evaluate(f64::from(j) / 16.0);
@@ -502,5 +511,23 @@ mod tests {
         run_through_contacts(&k, &mut straight, supports, &[Point3::ZERO], tol, tangency).unwrap();
         assert_eq!(ends(&straight), before);
         assert_eq!(straight.deviations, [0.0, 0.0]);
+    }
+
+    /// Two directions out of a curve run on along one another where they are opposite, whatever
+    /// their lengths. One too short to have a direction runs on along none: 45 degrees off, the
+    /// cross product of two such underflows to zero.
+    #[test]
+    fn a_direction_runs_on_only_along_its_opposite() {
+        let sine = det::sin(0.5_f64.to_radians());
+        for scale in [1e-10, 1.0, 1e10] {
+            let v = |x: f64, y: f64| Vec3::new(x * scale, y * scale, 0.0);
+            assert!(runs_on(v(-1.0, 0.0), v(1.0, 0.0), sine), "{scale:e}");
+            assert!(runs_on(v(-1.0, 0.0), v(1.0, 0.008), sine), "{scale:e}");
+            assert!(!runs_on(v(-1.0, 0.0), v(1.0, 0.01), sine), "{scale:e}");
+            assert!(!runs_on(v(-1.0, 0.0), v(1.0, 1.0), sine), "{scale:e}");
+            assert!(!runs_on(v(1.0, 0.0), v(1.0, 0.0), sine), "{scale:e}");
+        }
+        let short = |x: f64, y: f64| Vec3::new(x * 1e-100, y * 1e-100, 0.0);
+        assert!(!runs_on(short(-1.0, 0.0), short(1.0, 1.0), sine));
     }
 }
