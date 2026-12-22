@@ -2259,10 +2259,13 @@ fn join_of_a_lobed_disc_pattern_is_not_refused() {
 
 mod ball_corner_delete_saved;
 mod barrel_join;
+mod bent_rod_saved;
 mod blend_fit;
+mod blend_surface_seam_saved;
 mod chamfer_open_rim_saved;
 mod chamfer_two_distance_saved;
 mod component_frames;
+mod countersink_seat_saved;
 mod curvature_mitre_saved;
 mod curvature_radius;
 mod curved_seam_round;
@@ -2270,7 +2273,9 @@ mod delete_face_cone_saved;
 mod drafted_off_xy_saved;
 mod fillet_cone_run_out_saved;
 mod flush_join_loft;
+mod g2_setback_corner_saved;
 mod gltf_import;
+mod graze_side_saved;
 mod import_component;
 mod join_copies_saved;
 mod kernel_pool;
@@ -2296,10 +2301,13 @@ mod robustness;
 mod rounded_loft_face;
 mod sphere_lens;
 mod spiral_join;
+mod step_ball_blind_hole_saved;
 mod step_import_options;
 mod sweep_into_itself;
 mod thin_lens_saved;
+mod torus_junction_saved;
 mod torus_round_used_saved;
+mod transform_face_through_saved;
 mod xz_plane;
 
 /// Plan area a round of radius `r` fills at the concave corner `x` where circles (c1, r1) and
