@@ -2485,7 +2485,6 @@ fn method_requires_foreground_tab(req: &crate::control::ControlRequest) -> bool 
             | "ui.panel_fixture"
             | "ui.icon_audit"
             | "document.import"
-            | "document.saved"
     ) {
         return true;
     }
@@ -3196,12 +3195,12 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
 /// itself writes (#8517). `text` is the design's JSON, the same a `.json` design file holds, and
 /// `revision` is the one `document.revision` names this state by, and `document_id` the id it
 /// gives for this design.
-pub fn export(app: &mut SolveApp) -> Result<Value, String> {
-    let revision = app.session.design_revision();
-    let design = app.session.design();
+pub fn export(session: &mut Session) -> Result<Value, String> {
+    let revision = session.design_revision();
+    let design = session.design();
     let text = String::from_utf8(solidcraft_engine::io::write_design(&design).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    let id = &app.session.document_id;
-    Ok(json!({"document_id": id, "name": design.name, "revision": revision, "dirty": app.session.is_dirty(), "format": "json", "text": text}))
+    let id = &session.document_id;
+    Ok(json!({"document_id": id, "name": design.name, "revision": revision, "dirty": session.is_dirty(), "format": "json", "text": text}))
 }
 
 /// Replace the active design with one a host kept (`document.import {text, name?}`): the text of
@@ -3233,14 +3232,14 @@ pub fn import(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
 
 /// The host saved the design at `revision` (`document.saved`): it counts as saved from there.
 /// Refused when the design has changed since.
-pub fn saved(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
+pub fn saved(session: &mut Session, p: &Value) -> Result<Value, String> {
     let revision = p.get("revision").and_then(Value::as_u64).ok_or("missing `revision`")?;
-    let now = app.session.design_revision();
+    let now = session.design_revision();
     if revision != now {
         return Err(format!("the design changed since revision {revision} (now {now})"));
     }
-    app.session.mark_saved();
-    Ok(json!({"revision": revision, "dirty": app.session.is_dirty()}))
+    session.mark_saved();
+    Ok(json!({"revision": revision, "dirty": session.is_dirty()}))
 }
 
 /// A new, empty design in its own tab. One that is already empty keeps its tab and still

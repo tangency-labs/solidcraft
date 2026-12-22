@@ -1979,7 +1979,7 @@ fn end_play_preview(s: &mut Session) {
 /// The driven joints (of the `given` joint values) that can move nothing, each with why: what
 /// [`cannot_move`] says, or else motion links set every value asked of the joint, from values
 /// that are not asked for themselves (a gear's driven side, keyed alone).
-fn unmoved_joints(t: &Session, sol: &joints::Solution, given: &BTreeSet<(u64, usize)>) -> Vec<UnmovedJoint> {
+pub(in crate::cmd) fn unmoved_joints(t: &Session, sol: &joints::Solution, given: &BTreeSet<(u64, usize)>) -> Vec<UnmovedJoint> {
     let ids: BTreeSet<u64> = given.iter().map(|(id, _)| *id).collect();
     ids.into_iter()
         .filter_map(|id| {
