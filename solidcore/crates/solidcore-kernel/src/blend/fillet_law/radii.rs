@@ -84,21 +84,19 @@ impl FilletLaw {
 
     /// One radius law along a tangent chain: the law of [`FilletLaw::of_radii`] running from
     /// the chain's end nearest `start` (0) to its other end (1), each edge of `edges` (of
-    /// `b`, in any order) taking the part of it that its share of the chain gives, as its edge
-    /// map. An edge's share is its parameter interval as the smooth sequence joins the chain's
-    /// curves (each stretched so the joined curve's speed agrees where two edges meet), so the
-    /// radius is one smooth function of the joined curve's parameter. An edge whose curve runs back along the chain takes the reversed law over
-    /// the mirrored part, so the radius is one function of the position along the chain and
-    /// agrees where two edges meet. Within an edge the position runs with its curve's
-    /// parameter, as it does for a law along one edge. The laws come in the order of `edges`.
+    /// `b`, in any order) taking the part of it that its share of the chain's arc length
+    /// gives, as its edge map. An edge whose curve runs back along the chain takes the
+    /// reversed law over the mirrored part, so the radius is one function of the arc length
+    /// along the chain and agrees where two edges meet (each edge's own law is then taken to
+    /// arc length by [`FilletLaw::along_arc_length`]). The laws come in the order of `edges`.
     ///
     /// `None` when `edges` are not one open chain (each edge's two vertices distinct, the
     /// edges joined end to end, no vertex on more than two of them, two ends) or an edge is
-    /// no longer than the zone tolerance or stops at an end.
+    /// no longer than the zone tolerance.
     ///
     /// # Errors
     /// Those of [`FilletLaw::of_radii`], of the edges' vertices and curves, and of the
-    /// curves' lengths and derivatives.
+    /// curves' lengths.
     pub fn chain_of_radii(
         k: &Kernel,
         b: &Brep,
@@ -111,13 +109,11 @@ impl FilletLaw {
         let Some(path) = chain_path(b, edges, start)? else {
             return Ok(None);
         };
-        // each edge's share of the chain, in the chain's order: its parameter interval as the
-        // smooth sequence joins it (`CreateSmoothEdgeSequence`), stretched so the joined
-        // curve's speed agrees where two edges meet, so the law is one function of the
-        // joined curve's parameter and as smooth along it as its own curve
+        // each edge's share of the chain, in the chain's order: its arc length, matching
+        // `FilletLaw::along_arc_length` on each edge so the radius runs smoothly by arc length
+        // across joints and is symmetric regardless of chain direction or seam splits
         let mut lengths = Vec::new();
-        let (mut stretch, mut exit_speed) = (1.0, None);
-        for &(i, reversed) in &path {
+        for &(i, _) in &path {
             let Some(&e) = edges.get(i) else {
                 return Ok(None);
             };
@@ -130,27 +126,7 @@ impl FilletLaw {
             if !(length.is_finite() && length > k.tolerances.zone_tol_3d) {
                 return Ok(None);
             }
-            let speed = |t: f64| -> Result<f64> {
-                Ok(curve
-                    .evaluate(k, t, 1, false, true)?
-                    .get(1)
-                    .copied()
-                    .map_or(0.0, Vec3::length))
-            };
-            let (lo, hi) = (speed(interval.min())?, speed(interval.max())?);
-            let (entry, exit) = if reversed { (hi, lo) } else { (lo, hi) };
-            if !(entry.is_finite() && exit.is_finite() && entry > EFF_ZERO && exit > EFF_ZERO) {
-                return Ok(None);
-            }
-            if let Some(before) = exit_speed {
-                stretch *= entry / before;
-            }
-            exit_speed = Some(exit);
-            let share = interval.length() * stretch;
-            if !(share.is_finite() && share > 0.0) {
-                return Ok(None);
-            }
-            lengths.push(share);
+            lengths.push(length);
         }
         let total: f64 = lengths.iter().sum();
         if !(total.is_finite() && total > 0.0) {
@@ -316,5 +292,115 @@ mod tests {
             FilletLaw::of_radii(1, &[0.0, 0.0, 0.5, 1.0, 1.0], &[1.0, 1.5, 2.0], false).unwrap();
         assert!(straight.corner_parameters(&edge, false).unwrap().is_empty());
         assert!(FilletLaw::of_radii(1, &[0.0, 0.0, 1.0], &[1.0, 2.0], false).is_err());
+    }
+
+    /// #35969: `chain_of_radii` divides the chain by each edge's arc length, not its raw
+    /// rational parameter width, so a circular rim split asymmetrically at a seam gives each
+    /// edge its exact angular share regardless of which end `start` picks.
+    #[test]
+    fn chain_of_radii_splits_rational_arcs_by_arc_length() {
+        use crate::curve::arc::ArcDefinition;
+        use crate::curve::curve::Curve;
+        use crate::curve::ellipse::Ellipse;
+        use crate::geom::vector3d::Point3;
+        use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
+        use crate::topology::{Edgeuse, Vertexuse};
+
+        let k = Kernel::default();
+        let a0 = 0.0;
+        let a1 = 1.45; // ~83 deg (inside one quarter-circle rational span)
+        let a2 = 5.95; // ~341 deg total (crosses 3 quarter-circle knots)
+        let arc0 = Ellipse::arc(
+            &k,
+            &ArcDefinition {
+                centre: Point3::new(0.0, 0.0, 0.0),
+                axis: Vec3::new(0.0, 0.0, 1.0),
+                reference: Vec3::new(1.0, 0.0, 0.0),
+                radius: 20.0,
+                start: a0,
+                end: a1,
+            },
+        )
+        .unwrap();
+        let arc1 = Ellipse::arc(
+            &k,
+            &ArcDefinition {
+                centre: Point3::new(0.0, 0.0, 0.0),
+                axis: Vec3::new(0.0, 0.0, 1.0),
+                reference: Vec3::new(1.0, 0.0, 0.0),
+                radius: 20.0,
+                start: a1,
+                end: a2,
+            },
+        )
+        .unwrap();
+        let c0 = Curve::from(arc0);
+        let c1 = Curve::from(arc1);
+        let ivl0 = c0.natural_interval();
+        let ivl1 = c1.natural_interval();
+
+        let mut b = Brep::new();
+        let p0 = c0.evaluate_point(&k, ivl0.min()).unwrap();
+        let p1 = c0.evaluate_point(&k, ivl0.max()).unwrap();
+        let p2 = c1.evaluate_point(&k, ivl1.max()).unwrap();
+        let v0 = b.add_vertex(p0).unwrap();
+        let v1 = b.add_vertex(p1).unwrap();
+        let v2 = b.add_vertex(p2).unwrap();
+        let mut wire_edge = |vs: VertexId, ve: VertexId, curve: Curve, ivl: Extent1d| {
+            let e = b.add_edge(vs, ve).unwrap();
+            let vu_s = b
+                .add_vertexuse_record(Vertexuse {
+                    vertex: Some(vs),
+                    ..Vertexuse::default()
+                })
+                .unwrap();
+            let vu_e = b
+                .add_vertexuse_record(Vertexuse {
+                    vertex: Some(ve),
+                    ..Vertexuse::default()
+                })
+                .unwrap();
+            let eu0 = b
+                .add_edgeuse_record(Edgeuse {
+                    edge: Some(e),
+                    vertexuse: Some(vu_s),
+                    orientation: OrientType::Same,
+                    ..Edgeuse::default()
+                })
+                .unwrap();
+            let eu1 = b
+                .add_edgeuse_record(Edgeuse {
+                    edge: Some(e),
+                    vertexuse: Some(vu_e),
+                    orientation: OrientType::Opposite,
+                    ..Edgeuse::default()
+                })
+                .unwrap();
+            let edge = b.edge_mut(e).unwrap();
+            edge.curve = Some(curve);
+            edge.interval = ivl;
+            edge.edgeuses = vec![eu0, eu1];
+            e
+        };
+        let e0 = wire_edge(v0, v1, c0, ivl0);
+        let e1 = wire_edge(v1, v2, c1, ivl1);
+
+        let want0 = (a1 - a0) / (a2 - a0);
+        let want1 = (a2 - a1) / (a2 - a0);
+        for start in [p0, p2] {
+            let laws = FilletLaw::chain_of_radii(
+                &k,
+                &b,
+                &[e0, e1],
+                start,
+                1,
+                &[0.0, 0.0, 1.0, 1.0],
+                &[1.0, 2.0],
+            )
+            .unwrap()
+            .unwrap();
+            assert!((laws[0].edge_map.length() - want0).abs() < 1e-11);
+            assert!((laws[1].edge_map.length() - want1).abs() < 1e-11);
+        }
     }
 }

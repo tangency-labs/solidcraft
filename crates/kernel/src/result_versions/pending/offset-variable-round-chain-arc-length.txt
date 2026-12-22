@@ -1,0 +1,1 @@
+offset: Move and Offset Faces' put-back of a variable round hits internal C1 knots at their exact curve parameter when building its arc-length law (#35969)

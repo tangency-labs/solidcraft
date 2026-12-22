@@ -32275,3 +32275,83 @@ fn a_cancel_during_the_chamfer_through_a_bore_stands() {
     assert_eq!(token.polls(), Some(m + 1), "polled after the cancel");
     assert_eq!(volume(&b), before, "cancelled, yet changed");
 }
+
+/// #35969: a Ø40 x 60 cylinder (seam at `SEAM_ANGLE = 0.6131`, as `solid.cylinder` builds
+/// it) with a 4.8 mm notch cut through its top rim is mirror-symmetric about the notch's
+/// centre, and its remaining rim is a two-edge tangent chain split at the cylinder's seam. A
+/// linear variable fillet from 1 to 2 mm along that rim must give the same volume whether it
+/// starts from the right side of the notch (+2.4), the left side (-2.4), or when the notch
+/// sits at x = -20.
+#[test]
+fn variable_round_along_a_notched_cylinder_rim_is_symmetric_and_seam_independent() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::{fillet_variable_chain_from, BooleanOp};
+    const SEAM: f64 = 0.6131;
+    all_fixes();
+
+    let y = (20.0_f64 * 20.0 - 2.4 * 2.4).sqrt();
+    let notched = |corner: [f64; 3]| {
+        let cyl = extrude(
+            &[Curve::Arc {
+                center: [0.0, 0.0, 0.0],
+                axis: [0.0, 0.0, 1.0],
+                reference: [1.0, 0.0, 0.0],
+                radius: 20.0,
+                start: SEAM,
+                end: SEAM + 2.0 * PI,
+            }],
+            [0.0, 0.0, 1.0],
+            60.0,
+            0.0,
+            DraftCorner::default(),
+            true,
+        )
+        .unwrap();
+        let notch = make_box(corner, [4.8, 4.8, 20.0]).unwrap();
+        boolean(cyl, notch, BooleanOp::Subtract).unwrap().unwrap()
+    };
+    let round = |corner: [f64; 3], pick: [f64; 3], start: [f64; 3]| {
+        let body = notched(corner);
+        let seed = edge_at(&body, pick);
+        let chain = tangent_chain(&body, None, &[seed], &[], 1.0e-3).unwrap();
+        assert_eq!(
+            chain.members.len(),
+            2,
+            "seam splits the notched rim into 2 edges"
+        );
+        fillet_variable_chain_from(
+            &body,
+            &chain.members,
+            start,
+            1,
+            &[0.0, 0.0, 1.0, 1.0],
+            &[1.0, 2.0],
+        )
+        .unwrap();
+        assert!(body.check(CheckLevel::All).unwrap().is_valid());
+        assert_eq!(body.solid_count().unwrap(), 1);
+        assert_eq!(body.to_record().unwrap().0.faces.len(), 9);
+        volume(&body)
+    };
+
+    let v_right = round([-2.4, 17.6, 40.0], [0.0, -20.0, 60.0], [2.4, y, 60.0]);
+    let v_left = round([-2.4, 17.6, 40.0], [0.0, -20.0, 60.0], [-2.4, y, 60.0]);
+    let v_west = round([-22.4, -2.4, 40.0], [0.0, 20.0, 60.0], [-y, 2.4, 60.0]);
+
+    assert!(
+        (v_right - v_left).abs() < 1e-8,
+        "mirror starts must match: right={v_right:.11}, left={v_left:.11}, diff={:.3e}",
+        (v_right - v_left).abs()
+    );
+    assert!(
+        (v_right - v_west).abs() < 1e-8,
+        "notch position relative to seam must not change volume: right={v_right:.11}, west={v_west:.11}, diff={:.3e}",
+        (v_right - v_west).abs()
+    );
+    // Analytic rolling-ball integral from #35969 (~75113.065 mm^3; measured 75113.06630575004
+    // vs 75113.090 / 75112.990 / 75113.108 on 0.69.0).
+    assert!(
+        (v_right - 75113.065).abs() < 0.005,
+        "volume should match analytic rolling-ball sum ~75113.065: got {v_right:.11}"
+    );
+}

@@ -9089,10 +9089,10 @@ pub fn fillet_variable_from_section(
 /// The edges of `body` at native edge-list indices `edges`, one tangent chain, rounded in one
 /// pass with one radius law along the whole chain: the law of [`fillet_variable`] running from
 /// the chain's end nearest `start` (0) to its other end (1), each edge taking the part of it
-/// its interval in the joined-curve parameterization gives, scaled by endpoint-speed ratios
-/// so speed agrees at joints (the kernel's `FilletLaw::chain_of_radii`), so the
-/// radius agrees where two edges meet and the rounds run on into each other as a constant
-/// round's do. One edge is [`fillet_variable_from`]'s round.
+/// its share of the chain's arc length gives (the kernel's `FilletLaw::chain_of_radii`), so
+/// the radius runs smoothly along the chain's length and agrees where two edges meet, and the
+/// rounds run on into each other as a constant round's do. One edge is
+/// [`fillet_variable_from`]'s round.
 ///
 /// # Errors
 /// [`Error::Argument`] for a law as [`fillet_variable`] refuses it, no edges, an index past
