@@ -1814,7 +1814,10 @@ mod tests {
     use cad_geom::det::DetMath;
     use serde_json::{Value, json};
 
-    use super::{THICKNESS_FACE_TESTS, THICKNESS_GENERAL_RAYS, THICKNESS_SLOW_RAYS, ThicknessBudget, measuring_order, spread_order};
+    use super::{
+        THICKNESS_FACE_TESTS, THICKNESS_GENERAL_RAYS, THICKNESS_SLOW_RAYS, ThicknessBudget, contract, measuring_order, spread_order,
+        thickness_incomplete,
+    };
     use crate::{Session, SurfaceAnalysis};
 
     fn boxed(s: &mut Session, size: f64) {
