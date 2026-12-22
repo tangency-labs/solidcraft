@@ -19442,6 +19442,84 @@ fn issue_34110_inward_offset_of_revolved_bezier_profile_extends_to_caps() {
     }
 }
 
+/// Regression for #34026: deep inward sharp offset (`offset_solid(-t, false)`) of a block
+/// `[-30, 30] x [-20, 20] x [0, 25]` intersected with a ball of radius `35.75` centred at
+/// `(0, 0, 12.5)`. At `t >= 4`, the inset box's corner distance
+/// `sqrt((30 - t)^2 + (20 - t)^2 + (12.5 - t)^2)` is strictly less than the offset ball's
+/// radius `35.75 - t` (e.g. `31.6899 < 31.75` at `t = 4`), so every spherical corner face
+/// disappears cleanly and the exact inward offset is the plain box
+/// `(60 - 2t) * (40 - 2t) * (25 - 2t)`: `28288` at `t = 4`, `17472` at `t = 6`, `576` at `t = 12`.
+/// At `t = 3`, the corners remain trimmed by the offset sphere (`34882.1241`).
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
+fn issue_34026_deep_inward_offset_of_ball_trimmed_block() {
+    all_fixes();
+    let make_trimmed = || {
+        let block = make_box([-30.0, -20.0, 0.0], [60.0, 40.0, 25.0]).unwrap();
+        let ball = make_sphere([0.0, 0.0, 12.5], 35.75).unwrap();
+        crate::boolean::boolean(block, ball, crate::BooleanOp::Intersect)
+            .unwrap()
+            .unwrap()
+    };
+
+    // Deep insets where the inset box fits strictly inside the offset sphere:
+    for t in [4.0, 6.0, 12.0] {
+        let b = make_trimmed();
+        offset_solid(&b, -t, false).unwrap_or_else(|e| panic!("t={t} should build: {e:?}"));
+        let report = b.check(crate::CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "t={t} invalid: {report:?}");
+        assert_eq!(b.solid_count().unwrap(), 1, "t={t} solid count");
+        assert_eq!(b.counts().unwrap(), [6, 12, 8], "t={t} plain box topology");
+        let want = (60.0 - 2.0 * t) * (40.0 - 2.0 * t) * (25.0 - 2.0 * t);
+        let got = b.volume(1e-9).unwrap();
+        assert!(
+            ((got - want) / want).abs() < 1e-6,
+            "t={t}: got {got}, want {want}"
+        );
+    }
+
+    // Positive control: at t = 3 the corners remain trimmed by the offset sphere (R = 32.75 < 33.29).
+    // Exact volume of [-27, 27] x [-17, 17] x [-9.5, 9.5] ∩ B(0, 32.75): by 8-fold octant symmetry,
+    // each octant loses area DeltaA(z) = a*b - 0.5*(a*y1 + b*x1 + rho^2*(asin(a/rho) - asin(x1/rho)))
+    // for z in [sqrt(R^2 - a^2 - b^2), c] where rho^2 = R^2 - z^2, y1 = sqrt(rho^2 - a^2),
+    // x1 = sqrt(rho^2 - b^2). Integrated via composite Simpson's rule (n = 100 vs 200 agree < 1e-9).
+    let (r3, a3, b3_half, c3) = (32.75_f64, 27.0_f64, 17.0_f64, 9.5_f64);
+    let z0 = (r3 * r3 - a3 * a3 - b3_half * b3_half).sqrt();
+    let corner_area = |z: f64| -> f64 {
+        let rho2 = r3 * r3 - z * z;
+        let rho = rho2.sqrt();
+        let y1 = (rho2 - a3 * a3).max(0.0).sqrt();
+        let x1 = (rho2 - b3_half * b3_half).max(0.0).sqrt();
+        a3 * b3_half
+            - 0.5 * (a3 * y1 + b3_half * x1 + rho2 * ((a3 / rho).asin() - (x1 / rho).asin()))
+    };
+    let simpson = |n: usize| -> f64 {
+        let h = (c3 - z0) / (n as f64);
+        let mut s = corner_area(z0) + corner_area(c3);
+        for i in 1..n {
+            let w = if i % 2 == 1 { 4.0 } else { 2.0 };
+            s += w * corner_area(z0 + (i as f64) * h);
+        }
+        8.0 * a3 * b3_half * c3 - 8.0 * s * h / 3.0
+    };
+    let want_v3 = simpson(200);
+    assert!(
+        (want_v3 - simpson(100)).abs() < 1e-9,
+        "integral convergence"
+    );
+
+    let b3 = make_trimmed();
+    offset_solid(&b3, -3.0, false).expect("t=3 should build");
+    assert!(b3.check(crate::CheckLevel::All).unwrap().is_valid());
+    assert_eq!(b3.solid_count().unwrap(), 1);
+    let v3 = b3.volume(1e-9).unwrap();
+    // Tolerance 1e-3 (2.9e-8 relative) easily rejects an incorrect radius like 32.80 (~34882.606).
+    assert!(
+        (v3 - want_v3).abs() < 1e-3,
+        "t=3 volume {v3}, expected {want_v3}"
+    );
+}
+
 /// tangency-labs/solidcraft#34111: a closed shell of a 30x20x10 block whose front top edge has a
 /// G2 curvature-continuous round (size 4) and whose other three top edges have r = 1 rounds must
 /// build at t = 1.5 as well as t = 2.0 (instead of refusing t = 1.5 as collapsing at curvature

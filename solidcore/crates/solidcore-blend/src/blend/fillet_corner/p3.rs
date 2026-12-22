@@ -350,6 +350,11 @@ pub struct FilletCorner {
     /// (`finish_nx1_end`). The executive's extended surfaces are shared by all its corners, so
     /// a face having one does not make it this corner's end face.
     pub(crate) end_face: Option<FaceId>,
+    /// Not upstream: how this End's end face was continued by its topology, before its rails
+    /// were traced
+    /// ([`reach_rail_ends`](crate::blend::fillet_corner::topology::nx1_end::reach::reach_rail_ends)).
+    pub(crate) end_extension:
+        Option<crate::blend::fillet_corner::topology::nx1_end::reach::EndExtension>,
     /// Not upstream: the ring of the Mitre turn that ends on the end face between its side
     /// edges ([`crate::blend::blend_corner::end_face_mitre`]), set by its topology on the
     /// blend corner that is one (two blended edges next to each other round a vertex of
@@ -743,6 +748,7 @@ impl FilletCorner {
             seam_short_of_rails: None,
             seam_cap: None,
             end_face: None,
+            end_extension: None,
             end_face_mitre: None,
             pinch: false,
             join_tol_deg: 0.0,
@@ -1376,11 +1382,21 @@ impl FilletCorner {
                                         reason: MIXED_CORNER_RAILS_CROSS,
                                     });
                                 }
-                                // Not upstream (SolidCraft #23136): between planes, two
-                                // chamfers' corner is closed by the plane through its
-                                // three vertices
+                                // Not upstream (SolidCraft #23136, #35737): two chamfers'
+                                // corner gets its closing face (`create_planar_surface` of
+                                // the start vertices of its fillet edges) where the faces at
+                                // the vertex other than the chamfered edges' common face are
+                                // planes. Measured with a cylinder as the common face
+                                // (#35737's hollowed quarter cylinder): the body checks and
+                                // the volume gained is the integral's within 1e-9
                                 let mut c = make(FilletCornerKind::ThreeByTwoMixed);
-                                c.chamfer = is_chamfer_corner && faces_are_planes(b, vertex)?;
+                                c.chamfer = is_chamfer_corner
+                                    && faces_off_the_common_one_are_planes(
+                                        b,
+                                        vertex,
+                                        edge_of(b, eu0)?,
+                                        edge_of(b, eu1_)?,
+                                    )?;
                                 Some(c)
                             } else if pinched_across_smooth_edges(
                                 k,
@@ -2910,12 +2926,23 @@ pub const MIXED_CORNER_OF_FOUR_EDGES: &str = "a convex and a concave round meeti
 pub const MIXED_CORNER_RAILS_CROSS: &str =
     "a corner whose edges differ in convexity, where the rails cross, is not supported (#2256)";
 
-/// Not upstream (SolidCraft #23136): whether every face at `vertex` is a plane.
+/// Not upstream (SolidCraft #23136, #35737): whether the faces at `vertex` are planes,
+/// a face that both `edge1` and `edge2` bound (their common face) left out of the test.
 ///
 /// # Errors
 /// Those of the topology reads.
-fn faces_are_planes(b: &Brep, vertex: VertexId) -> Result<bool> {
+fn faces_off_the_common_one_are_planes(
+    b: &Brep,
+    vertex: VertexId,
+    edge1: EdgeId,
+    edge2: EdgeId,
+) -> Result<bool> {
+    let of1 = edge::faces(b, edge1, None)?;
+    let of2 = edge::faces(b, edge2, None)?;
     for face in vertex_of::faces(b, vertex)? {
+        if of1.contains(&face) && of2.contains(&face) {
+            continue;
+        }
         let surface = b.face(face)?.surface.as_ref();
         if !surface.is_some_and(|s| matches!(s.kind(), SurfaceKind::Plane(_))) {
             return Ok(false);

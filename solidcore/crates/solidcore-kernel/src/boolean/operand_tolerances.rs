@@ -22,7 +22,7 @@ use crate::geom::certified::{distance, UNDERFLOW_ROOT};
 use crate::geom::extent3d::Extent3d;
 use crate::geom::tol::{
     coincidence_reach_3d, coincidence_tol_3d, size_estimate_to_zone_tol_3d, zone_reach_3d,
-    USE_DEFAULT, ZONE_TOL_3D,
+    UNINIT_TOL, USE_DEFAULT, ZONE_TOL_3D,
 };
 use crate::kernel::Kernel;
 use crate::math::Point3;
@@ -357,6 +357,59 @@ fn tightened_to_finer(k: &mut Kernel, a: &mut Brep, b: &mut Brep) -> Result<()> 
         tightened(k, coarse, need)?;
     }
     Ok(())
+}
+
+/// Whether one of `a` and `b` carries a valid sub-default zone tolerance strictly finer than the
+/// other's, so a boolean refused with [`crate::error::boolean::BooleanFailure::FaceLoopsTouch`]
+/// may be retried after tightening the coarser operand to that finer tolerance
+/// ([`tighten_coarse_to_sub_default_finer`]).
+pub(super) fn has_sub_default_finer(a: &Brep, b: &Brep) -> bool {
+    let (ta, tb) = (a.tolerance(), b.tolerance());
+    let (fine, coarse) = match ta.partial_cmp(&tb) {
+        Some(core::cmp::Ordering::Less) => (ta, tb),
+        Some(core::cmp::Ordering::Greater) => (tb, ta),
+        _ => return false,
+    };
+    fine.is_finite()
+        && fine > 0.0
+        && fine != UNINIT_TOL
+        && fine != USE_DEFAULT
+        && fine < ZONE_TOL_3D
+        && fine < coarse
+}
+
+/// Retry helper for [`crate::boolean::api_brep`]: after a boolean is refused with
+/// [`crate::error::boolean::BooleanFailure::FaceLoopsTouch`], tighten the coarser operand to
+/// the finer operand's sub-default zone tolerance when the coarser operand validates at that
+/// zone. Returns `true` when the coarser operand's tolerance was strictly lowered.
+///
+/// Keeping [`tightened_to_finer`] at `main`'s `FEATURE_MARGIN * shortest_edge` on the first try
+/// leaves ordinary joins of fine-tolerance STEP parts across nanometre/micron gaps untouched,
+/// while letting sub-default operands whose loops touch at the default zone succeed on retry
+/// regardless of operand order.
+///
+/// # Errors
+/// Those of [`valid_at_zone`] and [`tightened`].
+pub(super) fn tighten_coarse_to_sub_default_finer(
+    k: &mut Kernel,
+    a: &mut Brep,
+    b: &mut Brep,
+) -> Result<bool> {
+    if !has_sub_default_finer(a, b) {
+        return Ok(false);
+    }
+    let (coarse, fine) = match a.tolerance().partial_cmp(&b.tolerance()) {
+        Some(core::cmp::Ordering::Greater) => (a, b),
+        Some(core::cmp::Ordering::Less) => (b, a),
+        _ => return Ok(false),
+    };
+    let before = coarse.tolerance();
+    let need = fine.tolerance();
+    if valid_at_zone(k, coarse, need)? {
+        tightened(k, coarse, need)?;
+        return Ok(coarse.tolerance() < before);
+    }
+    Ok(false)
 }
 
 /// The edges of `into` that lie wholly within the tolerance of a vertex of `other`, each
@@ -893,5 +946,49 @@ mod tests {
         let near: Vec<f64> = balls.near(9.9999).iter().map(|b| b.0.x).collect();
         assert_eq!(near, vec![9.9998, 10.0, 10.0001]);
         assert!(balls.near(5.0).is_empty());
+    }
+
+    /// On the first try, `matched_tolerances` keeps `main`'s edge-length budget and leaves a
+    /// default peer untouched when the sub-default operand has long edges; the `FaceLoopsTouch`
+    /// retry helper `tighten_coarse_to_sub_default_finer` tightens the default peer to the
+    /// finer operand's zone tolerance in both operand orders.
+    #[test]
+    fn matched_tolerances_keeps_default_peer_until_finer_retry_both_orders() {
+        let mut k = Kernel::default();
+        let make_pair = |k: &mut Kernel| {
+            let mut fine = crate::primitive::api_primitives::create_box(
+                k,
+                Point3::new(0.0, 0.0, 0.0),
+                0.1,
+                0.1,
+                0.3,
+            )
+            .unwrap();
+            tightened(k, &mut fine, 1e-6).unwrap();
+            let coarse = crate::primitive::api_primitives::create_box(
+                k,
+                Point3::new(-2.0, -2.0, 0.0),
+                4.0,
+                4.0,
+                1.0,
+            )
+            .unwrap();
+            (fine, coarse)
+        };
+        let (mut fine, mut coarse) = make_pair(&mut k);
+        matched_tolerances(&mut k, &mut fine, &mut coarse).unwrap();
+        assert_eq!(fine.tolerance(), 1e-6);
+        assert_eq!(coarse.tolerance(), ZONE_TOL_3D);
+        assert!(tighten_coarse_to_sub_default_finer(&mut k, &mut fine, &mut coarse).unwrap());
+        assert_eq!(fine.tolerance(), 1e-6);
+        assert_eq!(coarse.tolerance(), 1e-6);
+
+        let (mut fine, mut coarse) = make_pair(&mut k);
+        matched_tolerances(&mut k, &mut coarse, &mut fine).unwrap();
+        assert_eq!(fine.tolerance(), 1e-6);
+        assert_eq!(coarse.tolerance(), ZONE_TOL_3D);
+        assert!(tighten_coarse_to_sub_default_finer(&mut k, &mut coarse, &mut fine).unwrap());
+        assert_eq!(fine.tolerance(), 1e-6);
+        assert_eq!(coarse.tolerance(), 1e-6);
     }
 }
