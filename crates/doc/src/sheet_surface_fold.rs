@@ -47,14 +47,29 @@ const MAX_CHAIN_PIECES: usize = (kernel::MAX_CHAIN_POINTS - 1) / CHAIN_DEGREE;
 const FIT_POINTS: usize = 32;
 /// The step (a fraction of a chain's piece) a folded edge's direction is measured over.
 const STEP: f64 = 1e-4;
+/// How far (rad) a run's way may turn at a joint and still be one curve's way there: the spans of
+/// one spline turn by rounding alone, far less, and separate curves that all but line up, as an
+/// imported outline's do, by more.
+const TURNS: f64 = 1e-8;
 
 /// A run of a cell's loop folded as one edge, and so walled by one face: a line or an arc on its
 /// own, or free-form segments that join with no corner, such as a torn end's spline spans.
 type Run = Vec<Seg2>;
 
+/// The drawn curves each segment of a run came from.
+type Sources = Vec<Option<Vec<ConvertedEdge>>>;
+
+/// A run as the sheet is built with it: the drawn curves it came from, and it folded to the
+/// surface and to a thickness into the material.
+struct Walled {
+    run: Run,
+    source: Option<Vec<ConvertedEdge>>,
+    edges: [EdgeSpec; 2],
+}
+
 /// A loop's runs (see [`Run`]), none wrapping round where the loop starts. A loop that is all
 /// one smooth curve is two.
-fn runs(segs: &[Seg2], source: &[Option<Vec<ConvertedEdge>>], work: &mut FlatWork) -> Vec<(Run, Option<Vec<ConvertedEdge>>)> {
+fn runs(segs: &[Seg2], source: &[Option<Vec<ConvertedEdge>>], work: &mut FlatWork) -> Vec<(Run, Sources)> {
     let source = if charge_sources(work, source, 2, false) { source } else { &[] };
     let free = |s: &Seg2| !matches!(s, Seg2::Line { .. } | Seg2::Arc { .. });
     let smooth = |a: &Seg2, b: &Seg2| free(a) && free(b) && a.end_tangent().dot(b.start_tangent()) > 1.0 - 1e-9;
@@ -65,14 +80,11 @@ fn runs(segs: &[Seg2], source: &[Option<Vec<ConvertedEdge>>], work: &mut FlatWor
         return [(head, 0), (tail, n / 2)]
             .into_iter()
             .filter(|(r, _)| !r.is_empty())
-            .map(|(r, start)| {
-                let tags = (start..start + r.len()).map(|k| source.get(k).cloned().flatten()).collect::<Vec<_>>();
-                (r.to_vec(), union_sources(&tags, work))
-            })
+            .map(|(r, start)| (r.to_vec(), (start..start + r.len()).map(|k| source.get(k).cloned().flatten()).collect()))
             .collect();
     };
     let mut out: Vec<Run> = Vec::new();
-    let mut tags: Vec<Vec<Option<Vec<ConvertedEdge>>>> = Vec::new();
+    let mut tags: Vec<Sources> = Vec::new();
     for k in 0..n {
         let i = (first + k) % n;
         let Some(seg) = segs.get(i) else { continue };
@@ -89,7 +101,7 @@ fn runs(segs: &[Seg2], source: &[Option<Vec<ConvertedEdge>>], work: &mut FlatWor
             }
         }
     }
-    out.into_iter().zip(tags).map(|(run, tags)| (run, union_sources(&tags, work))).collect()
+    out.into_iter().zip(tags).collect()
 }
 
 /// The point of a run `s` along it, from its start (0) to its end (1), each of its segments an
@@ -302,26 +314,22 @@ fn solid_of(
     let mut names = Vec::new();
     for (ci, c) in cells.iter().enumerate() {
         // Each run at both depths, once.
-        let runs: Vec<Vec<(Run, Option<Vec<ConvertedEdge>>)>> =
-            c.loops().enumerate().map(|(li, l)| runs(l, c.origins.loop_at(li).unwrap_or(&[]), work)).collect();
-        let edges: Vec<Vec<[EdgeSpec; 2]>> =
-            runs.iter().map(|l| l.iter().map(|(r, _)| f.edges(c.piece, r)).collect::<Result<_>>()).collect::<Result<_>>()?;
+        let runs: Vec<Vec<Walled>> =
+            c.loops().enumerate().map(|(li, l)| f.walled(c.piece, l, c.origins.loop_at(li).unwrap_or(&[]), work)).collect::<Result<_>>()?;
         let samples: Vec<Vec2> = c.loops().flatten().flat_map(|e| (0..SAMPLES).map(|k| e.point_at(k as f64 / SAMPLES as f64))).collect();
         let curved = c.loops().flatten().any(|e| !matches!(e, Seg2::Line { .. }));
         let center = c.outer.iter().map(Seg2::start).fold(Vec2::ZERO, |a, b| a + b) * (1.0 / c.outer.len().max(1) as f64);
         // The holes of perforations cut into the solid: their runs and edges at both depths.
         let holes: Vec<&ModelledHole> = c.perforations.iter().filter_map(|&k| perforations.get(k)).collect();
-        let hole_runs: Vec<Vec<(Run, Option<Vec<ConvertedEdge>>)>> = holes.iter().map(|h| self::runs(&h.outline.segs, &[], work)).collect();
-        let hole_edges: Vec<Vec<[EdgeSpec; 2]>> =
-            hole_runs.iter().map(|l| l.iter().map(|(r, _)| f.edges(c.piece, r)).collect::<Result<_>>()).collect::<Result<_>>()?;
+        let hole_runs: Vec<Vec<Walled>> = holes.iter().map(|h| f.walled(c.piece, &h.outline.segs, &[], work)).collect::<Result<_>>()?;
         // The face a thickness into the material (its loops as the flat's, about the normal
         // toward the material), and the surface (the other way round).
         for (side, depth, inside) in [(1, t, t * (1.0 - 1e-3)), (0, 0.0, t * 1e-3)] {
-            let loops: Vec<Vec<EdgeSpec>> = edges
+            let loops: Vec<Vec<EdgeSpec>> = runs
                 .iter()
-                .chain(&hole_edges)
+                .chain(&hole_runs)
                 .map(|l| -> Vec<EdgeSpec> {
-                    let v = l.iter().filter_map(|pair| pair.get(side).cloned());
+                    let v = l.iter().filter_map(|w| w.edges.get(side).cloned());
                     if side == 0 { v.rev().map(|e| e.reversed()).collect() } else { v.collect() }
                 })
                 .collect();
@@ -332,7 +340,7 @@ fn solid_of(
         }
         // Walls along runs no other cell shares; none round an open loop.
         let walled = 1 + c.holes.len();
-        for ((run, source), [bottom, top]) in runs.iter().take(walled).flatten().zip(edges.iter().take(walled).flatten()) {
+        for Walled { run, source, edges: [bottom, top] } in runs.iter().take(walled).flatten() {
             if let [e] = run.as_slice()
                 && twins.shared(|piece, p| f.at(piece, p, 0.0), ci, c, e)?
             {
@@ -352,8 +360,8 @@ fn solid_of(
             names.push(name(c.piece, FaceRole::Wall { a, b, mid, source: source.clone() }));
         }
         // A perforation's hole touches nothing else: each of its runs has a wall.
-        for ((hole, runs), edges) in holes.iter().zip(&hole_runs).zip(&hole_edges) {
-            for (k, ((run, _), [bottom, top])) in runs.iter().zip(edges).enumerate() {
+        for (hole, runs) in holes.iter().zip(&hole_runs) {
+            for (k, Walled { run, edges: [bottom, top], .. }) in runs.iter().enumerate() {
                 let (a, b) = (run_at(run, 0.0), run_at(run, 1.0));
                 let up_b = EdgeSpec::Line { a: f.at(c.piece, b, 0.0)?, b: f.at(c.piece, b, t)? };
                 let down_a = EdgeSpec::Line { a: f.at(c.piece, a, t)?, b: f.at(c.piece, a, 0.0)? };
@@ -632,6 +640,42 @@ impl Folded<'_> {
             (None, Piece::Zone(z)) => self.bent(z).map(|b| b.point(p, depth)),
         };
         got.filter(|q| q.is_finite()).ok_or_else(|| DocError::Invalid("a piece of the flat pattern has no place on the folded sheet".into()))
+    }
+
+    /// The runs of one loop of a piece, folded.
+    fn walled(&self, piece: Piece, segs: &[Seg2], source: &[Option<Vec<ConvertedEdge>>], work: &mut FlatWork) -> Result<Vec<Walled>> {
+        let mut out = Vec::new();
+        for (run, source) in runs(segs, source, work) {
+            self.follow(piece, &run, &source, work, &mut out)?;
+        }
+        Ok(out)
+    }
+
+    /// Folds a run into `out`: as one edge where one can follow it, else as one for each part of
+    /// it that turns nowhere, and where that can't be followed either, for each of its segments.
+    /// An edge turns no corner, however small, so no number of pieces brings it near a run that
+    /// does; and a run may have more segments than an edge may have pieces.
+    fn follow(&self, piece: Piece, run: &[Seg2], source: &[Option<Vec<ConvertedEdge>>], work: &mut FlatWork, out: &mut Vec<Walled>) -> Result<()> {
+        match self.edges(piece, run) {
+            Ok(edges) => {
+                out.push(Walled { run: run.to_vec(), source: union_sources(source, work), edges });
+                return Ok(());
+            }
+            Err(e) if run.len() < 2 => return Err(e),
+            Err(_) => {}
+        }
+        let turns = |a: &Seg2, b: &Seg2| a.end_tangent().dist(b.start_tangent()) > TURNS;
+        let mut corners: Vec<usize> = (1..run.len()).filter(|&i| run.get(i - 1).zip(run.get(i)).is_some_and(|(a, b)| turns(a, b))).collect();
+        if corners.is_empty() {
+            corners.extend(1..run.len());
+        }
+        corners.push(run.len());
+        let mut from = 0;
+        for to in corners {
+            self.follow(piece, run.get(from..to).unwrap_or_default(), source.get(from..to).unwrap_or_default(), work, out)?;
+            from = to;
+        }
+        Ok(())
     }
 
     /// A run of a piece's flat edges folded to the surface and to a thickness into the material: a
@@ -991,6 +1035,24 @@ mod tests {
         let f = Folded { dev: &dev, fold: Some(&folded), flat: None, t: 2.0 };
         let e = f.edges(Piece::Zone(0), &run).err().map(|e| e.to_string()).unwrap_or_default();
         assert_eq!(e, "an edge of the folded sheet bends too much to follow");
+    }
+
+    /// Such a run is folded segment by segment instead, each to an edge of its own, end to end.
+    #[test]
+    fn a_run_too_long_for_one_chain_folds_segment_by_segment() {
+        let sheet = bracket();
+        let dev = develop(&sheet, &[(0, solidcraft_feature_sheet_metal::Rigid2::IDENTITY)]).expect("the bracket develops");
+        let folded = fold(&sheet, &dev, &[Rigid3::IDENTITY]).expect("the bracket folds");
+        let [zone] = dev.zones.as_slice() else { panic!("one zone: {:?}", dev.zones) };
+        let (a, b) = (zone.near[0] + (zone.near[1] - zone.near[0]) * 0.2, zone.far[0] + (zone.far[1] - zone.far[0]) * 0.35);
+        let run: Vec<Seg2> = (0..500).map(|k| Seg2::Line { a: a.lerp(b, k as f64 / 500.0), b: a.lerp(b, (k + 1) as f64 / 500.0) }).collect();
+        let f = Folded { dev: &dev, fold: Some(&folded), flat: None, t: 2.0 };
+        let mut out = Vec::new();
+        f.follow(Piece::Zone(0), &run, &vec![None; run.len()], &mut FlatWork::new(), &mut out).expect("each segment folds");
+        assert_eq!(out.len(), 500);
+        for (k, w) in out.iter().enumerate() {
+            assert_eq!(w.run, run[k..=k]);
+        }
     }
 
     // Finding a cell edge's twin (#28138): [`Twins::shared`] goes through the lines that start in

@@ -73,6 +73,50 @@ fn a_hole_drilled_through_a_folded_sheet_is_a_cut_out_of_its_flat() {
     assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s));
 }
 
+/// Sketches a wavy outline 80 mm long, 20 mm deep below its waves, starting at (`x`, `y`): eight
+/// curves that all but line up where they meet, each turning 4e-5 rad from the one before it, as
+/// an imported outline's curves do. Returns its area.
+fn wave(s: &mut Session, name: &str, x: f64, y: f64) -> f64 {
+    run(s, "sketch.create", json!({"plane": "XY", "name": name}));
+    let mut segs = Vec::new();
+    for k in 0..8 {
+        let (x0, up) = (x + 10.0 * f64::from(k), if k % 2 == 0 { 3.0 } else { -3.0 });
+        // The way in is a hair off the way out of the curve before.
+        let (dx, dy) = if k == 0 { (10.0 / 3.0, up) } else { (10.0 / 3.0 + 1.2e-4, up * (1.0 - 4.444e-5)) };
+        let p = [[x0, y], [x0 + dx, y + dy], [x0 + 20.0 / 3.0, y + up], [x0 + 10.0, y]];
+        run(s, "sketch.spline.control_point", json!({"points": p}));
+        let [p0, p1, p2, p3] = p.map(|[x, y]| Vec2::new(x, y));
+        segs.push(Seg2::Cubic { p0, p1, p2, p3 });
+    }
+    let corners = [[x + 80.0, y], [x + 80.0, y - 20.0], [x, y - 20.0], [x, y]];
+    run(s, "sketch.line", json!({"points": corners}));
+    run(s, "sketch.finish", json!({}));
+    segs.extend(corners.windows(2).map(|w| Seg2::Line { a: Vec2::new(w[0][0], w[0][1]), b: Vec2::new(w[1][0], w[1][1]) }));
+    Region2 { outer: Loop2 { segs }, holes: Vec::new() }.area()
+}
+
+/// #35933: an outline whose curves all but line up where they meet, such as an imported one, was
+/// refused both as a sheet and as a cut in a flat one ("an edge of the folded sheet bends too much
+/// to follow"): its curves were walled as one, which turns no corner however small.
+#[test]
+fn an_outline_whose_curves_all_but_line_up_makes_a_sheet_and_cuts_one() {
+    let mut s = session();
+    rule(&mut s, "Test", T, 0.44, 2.0, 0.5);
+    let area = wave(&mut s, "Wave", 0.0, 0.0);
+    run(&mut s, "sheet.flange", json!({"sketch": "Wave", "body_name": "Plate"}));
+    assert!((exact_volume(&s) - area * T).abs() < 1e-6 * area * T, "{} vs {}", exact_volume(&s), area * T);
+
+    let mut s = plate();
+    run(&mut s, "sheet.flange", json!({"edges": [[50, 0, T]], "height": 20}));
+    let v0 = exact_volume(&s);
+    let want = v0 - wave(&mut s, "Wave", 10.0, 35.0) * T;
+    run(&mut s, "solid.extrude", json!({"sketch": "Wave", "operation": "cut", "extent": "through_all", "direction": "symmetric"}));
+    assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s));
+    run(&mut s, "sheet.unfold", json!({}));
+    run(&mut s, "sheet.refold", json!({}));
+    assert!((exact_volume(&s) - want).abs() < 1e-6 * want, "{} vs {want}", exact_volume(&s));
+}
+
 /// #32780: a base, a leg bent up from it, and on the leg an end flange folded back over the base
 /// and a side flange whose top end stands 1 mm into the end flange's thickness. The end flange's
 /// faces show that end unevenly, before any cut. A hole 2 mm deep in the base under the end
