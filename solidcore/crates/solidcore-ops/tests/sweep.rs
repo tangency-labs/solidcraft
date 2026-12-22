@@ -759,6 +759,68 @@ fn screw_sweep_meets_a_coaxial_cylinder_along_exact_helices() {
     );
 }
 
+/// A round wire coiled about a rod's axis so that it touches the rod's surface (#36481): wire
+/// radius 1 about radius 10 in a rod of radius 11 (inside, along one helix), and about radius 12
+/// (outside). A section square to the axis sweeps its area times its rise, so the wire's volume
+/// is π times its rise there; the join is the rod alone or the two together, the common part the wire
+/// or nothing.
+#[test]
+fn a_coil_that_touches_a_rod_joins_and_meets_it_by_closed_form() {
+    use solidcore_ops::boolean::{boolean, BooleanOp};
+    let (pitch, height) = (4.0, 6.0);
+    let options = ScrewSweepOptions {
+        law: None,
+        tolerance: 1e-5,
+        walls: ScrewWalls::Joined,
+    };
+    let rod_volume = PI * 121.0 * height;
+    // the wire's circle square to the axis, and in a plane through it (Pappus: its area times the
+    // way its middle goes about the axis)
+    for (turns, across) in [(0.2, true), (0.9, true), (0.2, false), (0.9, false)] {
+        let wire_volume = |middle: f64| {
+            if across {
+                PI * pitch * turns
+            } else {
+                PI * TAU * middle * turns
+            }
+        };
+        for (middle, op, want, faces) in [
+            (10.0, BooleanOp::Union, rod_volume, 3),
+            (10.0, BooleanOp::Subtract, rod_volume - wire_volume(10.0), 6),
+            (10.0, BooleanOp::Intersect, wire_volume(10.0), 3),
+            (12.0, BooleanOp::Union, rod_volume + wire_volume(12.0), 6),
+            (12.0, BooleanOp::Subtract, rod_volume, 3),
+            (12.0, BooleanOp::Intersect, 0.0, 0),
+        ] {
+            let normal = if across { Z } else { [1.0, 0.0, 0.0] };
+            let wire = [circle([0.0, middle, 0.0], normal, [0.0, 1.0, 0.0], 1.0)];
+            let coil = screw_sweep_with(&wire, [0.0; 3], Z, pitch, turns, &options).unwrap();
+            let rod = solidcore_ops::make_cylinder([0.0, 0.0, -1.0], 11.0, height).unwrap();
+            let case =
+                format!("{turns} turns about radius {middle}, across the axis {across}, {op:?}");
+            let made = boolean(rod, coil, op).unwrap_or_else(|e| panic!("{case}: {e}"));
+            let Some(made) = made else {
+                assert_eq!(want, 0.0, "{case}: nothing left");
+                continue;
+            };
+            let report = made.check(CheckLevel::All).unwrap();
+            assert!(report.is_valid(), "{case}: {}", report.text);
+            let got = made.volume(1e-9).unwrap();
+            assert!(
+                (got - want).abs() < 1e-9 * rod_volume,
+                "{case}: {got}, want {want}"
+            );
+            // no slivers along the contact: the rod's three faces, the wire's three, and at the
+            // most one more where the helix splits a wall
+            let found = made.to_record().unwrap().0.faces.len();
+            assert!(
+                (faces..=faces + 1).contains(&found),
+                "{case}: {found} faces, want {faces}"
+            );
+        }
+    }
+}
+
 /// A fine thread's tooth cut from an annulus whose bore its flanks start on. The tooth is
 /// brep-bench's fine thread with sharp crests (a bar 0.9 wide screwed past a rod at pitch 1)
 /// seen in one half-plane: past radius 4.5 it is |ζ| ≤ 0.05 - acos(4.5 / ρ) / 2π about its
