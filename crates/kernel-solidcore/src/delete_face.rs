@@ -3963,6 +3963,7 @@ mod tests {
     /// In 10.95 mm only the last 0.05 comes out. In 20 mm the tip is inside and the plain heal
     /// is right, so it is kept as it was.
     #[test]
+    #[allow(clippy::disallowed_methods)] // closed-form volumes, not geometry
     fn deleting_a_blind_chamfered_holes_wall_trims_the_cone_by_the_underside() {
         use std::f64::consts::PI;
         for thick in [5.0, 7.0, 10.95, 20.0] {
@@ -4002,6 +4003,7 @@ mod tests {
     /// shares with the cone, both all air: in the slice at height `h` over the apex the cone is a
     /// disc of radius `h` and the bore a strip of half-width `√(1 - (h - 2)²)`.
     #[test]
+    #[allow(clippy::disallowed_methods)] // closed-form volumes, not geometry
     fn deleting_a_blind_chamfered_holes_wall_trims_the_cone_by_a_hole_across_it() {
         use std::f64::consts::PI;
         let bore = cylinder(Vec3::new(-1.0, 15.0, 11.0), Vec3::X, 1.0, 42.0).unwrap();
