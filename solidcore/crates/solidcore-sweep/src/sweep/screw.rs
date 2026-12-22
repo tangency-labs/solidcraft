@@ -1030,22 +1030,38 @@ fn joined_knots(pieces: &[Stations]) -> (Vec<f64>, Vec<usize>) {
     (knots, mult)
 }
 
-/// Stitches and orients the B-rep under the identities its faces were made with.
-fn stitch(k: &mut Kernel, b: &mut Brep) -> Result<()> {
+/// Stitches and orients the B-rep under the identities its faces were made with. When `exact_tol`
+/// is `Some(t)`, matches edges strictly within `t` so turns near the tolerance boundary stay
+/// separate and thin exposed walls in `(tol, 2 * tol]` are not collapsed; otherwise uses the
+/// standard stitch.
+fn stitch(
+    k: &mut Kernel,
+    b: &mut Brep,
+    exact_tol: Option<f64>,
+    split_edges_with_vertices: bool,
+) -> Result<()> {
     use crate::query::brep::BrepIdentity;
-    use crate::topology::brep::p5::{stitch_and_orient_with_identity, StitchAndOrientOptions};
+    use crate::topology::brep::p5::{
+        stitch_and_orient_exact_sweep_with, stitch_and_orient_with_identity, StitchAndOrientOptions,
+    };
     let key_of: &dyn Fn(EntityRef) -> crate::geom::object::ObjectRef =
         &crate::topology::loopuse::notify_ref;
     let keys = |object| crate::topology::brep::p2::caller_cache_key(key_of, object);
-    stitch_and_orient_with_identity(
-        k,
-        b,
-        &StitchAndOrientOptions::default(),
-        Some(BrepIdentity {
-            keys: &keys,
-            ..BrepIdentity::default()
-        }),
-    )
+    let identity = Some(BrepIdentity {
+        keys: &keys,
+        ..BrepIdentity::default()
+    });
+    match exact_tol {
+        Some(tol) => stitch_and_orient_exact_sweep_with(
+            k,
+            b,
+            identity,
+            Some(tol),
+            split_edges_with_vertices,
+            false,
+        ),
+        None => stitch_and_orient_with_identity(k, b, &StitchAndOrientOptions::default(), identity),
+    }
 }
 
 /// The common checks of both entry points; the unit axis.
@@ -2232,6 +2248,34 @@ fn sweep(
     } else {
         overlap::arrange(k, profile, m.o, m.k, m.e, m.pitch, m.turns, tol_b)?
     };
+    let split_edges_with_vertices =
+        (meeting.is_none() && walls_layout == Walls::Joined) || axial.iter().any(|&a| a);
+    // Well-separated non-meeting turns keep the standard stitch. Near-meeting turns (within a few
+    // tolerances of touching) stitch strictly within `0.5 * tol_b` so separate turns never fuse
+    // across `tol_a + tol_b`. Meeting turns with dropped cuts (`<= tol_b`) can leave up to
+    // `tol_b + O(n eps)` between fused turns, so allow `1.25 * tol_b` when every arc spans well
+    // past `2 * tol_b`, and stay below half the shortest kept arc span otherwise so thin exposed
+    // walls are never collapsed.
+    let (z_min, z_max) = walls.iter().flat_map(|w| w.points.iter()).fold(
+        (f64::INFINITY, f64::NEG_INFINITY),
+        |(lo, hi), &p| {
+            let z = (p - m.o).dot(m.k);
+            (min2(lo, z), max2(hi, z))
+        },
+    );
+    let turns_near = m.turns > 1.0 && m.pitch.abs() - (z_max - z_min) <= 4.0 * tol_b;
+    let stitch_tol = match &meeting {
+        None if turns_near => Some(0.5 * tol_b),
+        None => None,
+        Some(section) => {
+            let min_span = section.min_arc_span();
+            Some(if min_span > 2.5 * tol_b {
+                1.25 * tol_b
+            } else {
+                (0.5 * min_span).max(0.1 * tol_b).min(1.25 * tol_b)
+            })
+        }
+    };
     let faces = match meeting {
         None => sweep_pieces(
             k,
@@ -2258,7 +2302,7 @@ fn sweep(
             )?
         }
     };
-    stitch(k, &mut brep)?;
+    stitch(k, &mut brep, stitch_tol, split_edges_with_vertices)?;
     brep.refresh_cached_topology();
     Ok(ScrewSweep { brep, walls: faces })
 }

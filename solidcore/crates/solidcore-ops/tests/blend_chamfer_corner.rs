@@ -18,10 +18,10 @@ use solidcore::boolean::api_brep::{boolean_difference, boolean_intersection, boo
 use solidcore::math::Point3;
 use solidcore::primitive::api_primitives::{create_box, create_cone, create_cylinder};
 use solidcore_ops::session;
-use solidcore_ops::sweep::{extrude, loft_to_point, Curve, DraftCorner};
+use solidcore_ops::sweep::{extrude, loft_to_point, revolve, Curve, DraftCorner};
 use solidcore_ops::{
-    blend, blend_ordered, blend_with, chamfer_sides_facing, make_box, Blend, BlendOptions, Body,
-    ChamferCorner, ChamferSecond, CheckLevel, Corners, Error, FitKind, Order,
+    blend, blend_ordered, blend_with, chamfer_sides_facing, make_box, shell, Blend, BlendOptions,
+    Body, ChamferCorner, ChamferSecond, CheckLevel, Corners, Error, FitKind, Order,
 };
 
 /// The record's edge indices (the order `blend_ordered` reads) of the edges from `a` to `b`, each
@@ -1792,4 +1792,235 @@ fn chamfers_of_a_notch_through_a_rounded_straight_rim_take_the_closed_form() {
         let (removed, _) = chamfer_notch(&b, &picks);
         assert!((removed - want).abs() <= 1e-7, "{removed} vs {want}");
     }
+}
+
+/// #35737's part: the quarter cylinder (radius 30, z from -27.5 to 0, x and y positive)
+/// hollowed 2 with its end on the plane y = 0 opened.
+fn hollow_quarter_cylinder() -> Body {
+    let p = [
+        [0.0, 0.0, 0.0],
+        [30.0, 0.0, 0.0],
+        [30.0, 0.0, -27.5],
+        [0.0, 0.0, -27.5],
+    ];
+    let profile: Vec<Curve> = (0..4)
+        .map(|i| Curve::Line {
+            start: p[i],
+            end: p[(i + 1) % 4],
+        })
+        .collect();
+    let b = revolve(
+        &profile,
+        [0.0; 3],
+        [0.0, 0.0, 1.0],
+        std::f64::consts::FRAC_PI_2,
+        true,
+    )
+    .unwrap();
+    let (record, order) = b.to_record().unwrap();
+    let open = (0..record.faces.len())
+        .find(|&f| solidcore_ops::pick::stored_face(&record, f, [15.0, 0.0, -14.25]).unwrap())
+        .unwrap();
+    shell(&b, &order, &[open], -2.0).unwrap();
+    b
+}
+
+/// #35737's edges at the inner corner (28, 0, -2): the concave arc of the cavity's wall with
+/// its ceiling, the convex upright line of the wall with the open end's rim, and the convex
+/// line of the ceiling with the rim.
+const HOLLOW_ARC: [f64; 3] = [19.798_989_873_223_33, 19.798_989_873_223_33, -2.0];
+const HOLLOW_UPRIGHT: [f64; 3] = [28.0, 0.0, -13.75];
+const HOLLOW_CEILING_LINE: [f64; 3] = [15.0, 0.0, -2.0];
+
+/// Chamfers the edges at `picks` of #35737's part 0.5 in one blend; the result, the volume the
+/// body gained, its counts and whether it checks.
+fn chamfer_hollow(picks: &[[f64; 3]]) -> (Result<(), Error>, f64, [usize; 3], bool) {
+    let b = hollow_quarter_cylinder();
+    let before = b.volume(1e-10).unwrap();
+    let edges: Vec<_> = picks.iter().map(|&p| edge_at(&b, p)).collect();
+    let r = blend(&b, Blend::Chamfer, &edges, &[0.5], &[], Corners::Filled).map(|_| ());
+    (
+        r,
+        b.volume(1e-10).unwrap() - before,
+        b.counts().unwrap(),
+        b.check(CheckLevel::All).unwrap().is_valid(),
+    )
+}
+
+/// What the chamfer 0.5 of the cavity's arc (radius 28, concave, from the rim y = 0 to the
+/// wall x = 2) adds, `ARC_ADDS`: the triangle with the corners (28, -2), (27.5, -2) and
+/// (28, -2.5) in (r, z), swept at the radius r through the angle acos(2 / r), which is the
+/// integral of (r - 27.5) r acos(2 / r) over r from 27.5 to 28.
+/// What the upright's chamfer (convex, from z = -25.5 to -2) takes, `UPRIGHT_TAKES`: 23.5
+/// times its section in (x, y), the triangle with the corners (28, 0), (28.5, 0) and
+/// (27.995535714285715, 0.4999800697558466) less the segment of the circle on its chord.
+const ARC_ADDS: f64 = 5.214_846_568_607_018;
+const UPRIGHT_TAKES: f64 = 2.928_640_141_197_417_4;
+/// Both together, their corner closed by the plane through (27.5, 0, -2), (28.5, 0, -2) and
+/// (27.995535714285715, 0.4999800697558466, -2.5), where the rails cross on the wall: the
+/// arc's wedge above that plane less the upright's prism below it.
+/// A numeric integration of the three forms gives the three values within 1e-13.
+const ARC_AND_UPRIGHT_ADD: f64 = 2.286_113_083_610_301_6;
+
+/// #35737: each of the two edges alone is chamfered, with the volumes above.
+#[test]
+fn a_hollow_quarter_cylinder_s_arc_and_upright_are_chamfered_alone() {
+    all_fixes();
+    let (r, dv, counts, valid) = chamfer_hollow(&[HOLLOW_ARC]);
+    assert!(r.is_ok() && valid, "{r:?}");
+    assert!((dv - ARC_ADDS).abs() <= 1e-9, "{dv}");
+    assert_eq!(counts, [10, 21, 14]);
+    let (r, dv, counts, valid) = chamfer_hollow(&[HOLLOW_UPRIGHT]);
+    assert!(r.is_ok() && valid, "{r:?}");
+    assert!((dv + UPRIGHT_TAKES).abs() <= 1e-9, "{dv}");
+    assert_eq!(counts, [10, 21, 14]);
+}
+
+/// #35737: the concave arc and the convex upright, chamfered together, failed where they meet
+/// (`NotFound`): the wall between them is a cylinder, and the corner's face was made between
+/// planes only. The other two faces at the corner are planes; the volume gained is
+/// `ARC_AND_UPRIGHT_ADD` within 1e-9.
+#[test]
+fn a_concave_arc_and_a_convex_line_are_chamfered_together_across_a_cylinder() {
+    all_fixes();
+    for picks in [[HOLLOW_ARC, HOLLOW_UPRIGHT], [HOLLOW_UPRIGHT, HOLLOW_ARC]] {
+        let (r, dv, counts, valid) = chamfer_hollow(&picks);
+        assert!(r.is_ok() && valid, "{r:?}");
+        assert_eq!(counts, [12, 26, 17]);
+        assert!((dv - ARC_AND_UPRIGHT_ADD).abs() <= 1e-9, "{dv}");
+    }
+}
+
+/// The same corner's arc and its ceiling's line with the rim: the sharp edge is then the
+/// upright, on the cylinder, and the corner is refused as before, the body left as it was.
+#[test]
+fn a_mixed_chamfer_corner_whose_sharp_edge_lies_on_a_cylinder_is_still_refused() {
+    all_fixes();
+    let (r, dv, counts, valid) = chamfer_hollow(&[HOLLOW_ARC, HOLLOW_CEILING_LINE]);
+    assert!(r.is_err() && valid, "{r:?}");
+    assert_eq!((dv, counts), (0.0, [9, 18, 12]));
+}
+
+/// Part of tangency-labs/solidcraft#33620: picking an existing round's end arc explicitly (either
+/// alongside the adjoining upright edge or on its own) builds the spherical corner ball via the
+/// open degenerate-pole handling in `fillet_geom/p6.rs`, while picking only the upright edge keeps
+/// the clean mitre so downstream chamfers and shells continue to build.
+#[test]
+fn issue_33620_explicit_end_arc_builds_corner_ball_while_upright_alone_keeps_mitre() {
+    use solidcore_ops::offset::shell;
+    use std::f64::consts::{FRAC_PI_4, PI};
+
+    all_fixes();
+
+    let r = 2.0_f64;
+    let arc_mid = [
+        20.0,
+        r - r * std::f64::consts::FRAC_1_SQRT_2,
+        20.0 - r + r * std::f64::consts::FRAC_1_SQRT_2,
+    ];
+    let make_first_round = || {
+        let bx = make_box([0.0, 0.0, 0.0], [20.0, 20.0, 20.0]).unwrap();
+        let e1 = edge_at(&bx, [10.0, 0.0, 20.0]);
+        blend(&bx, Blend::Round, &[e1], &[r], &[], Corners::Filled).unwrap();
+        bx
+    };
+
+    // 1. Explicit upright + end arc: builds the corner ball (7965.2861 mm³, 10 faces).
+    let bx_both = make_first_round();
+    let e_up = edge_at(&bx_both, [20.0, 0.0, 10.0]);
+    let e_arc = edge_at(&bx_both, arc_mid);
+    blend(
+        &bx_both,
+        Blend::Round,
+        &[e_up, e_arc],
+        &[r, r],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let rep = bx_both.check(CheckLevel::All).unwrap();
+    assert!(rep.is_valid(), "upright+arc invalid:\n{}", rep.text);
+    assert_eq!(bx_both.counts().unwrap()[0], 10);
+    let want_both = 8000.0 - (1.0 - FRAC_PI_4) * r * r * 36.0 - (1.0 - PI / 6.0) * r * r * r;
+    let got_both = common::volume(&bx_both);
+    assert!(
+        (got_both - want_both).abs() < 1e-6,
+        "upright+arc: got={got_both:.9} want={want_both:.9}"
+    );
+
+    // 2. Explicit end arc alone: builds the spherical ball on the arc (7980.7375 mm³).
+    let bx_arc = make_first_round();
+    let e_arc_only = edge_at(&bx_arc, arc_mid);
+    blend(
+        &bx_arc,
+        Blend::Round,
+        &[e_arc_only],
+        &[r],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let rep = bx_arc.check(CheckLevel::All).unwrap();
+    assert!(rep.is_valid(), "arc alone invalid:\n{}", rep.text);
+    let want_arc = 8000.0 - (1.0 - FRAC_PI_4) * r * r * 18.0 - (1.0 - PI / 6.0) * r * r * r;
+    let got_arc = common::volume(&bx_arc);
+    assert!(
+        (got_arc - want_arc).abs() < 1e-6,
+        "arc alone: got={got_arc:.9} want={want_arc:.9}"
+    );
+
+    // 3. Upright alone keeps the clean mitre (7966.4307 mm³, 8 faces), and both a subsequent
+    //    2 mm chamfer on the top right edge and a 1 mm open-bottom shell build cleanly.
+    let make_mitre = || {
+        let bx = make_first_round();
+        let e_up = edge_at(&bx, [20.0, 0.0, 10.0]);
+        blend(&bx, Blend::Round, &[e_up], &[r], &[], Corners::Filled).unwrap();
+        bx
+    };
+    let bx_mitre = make_mitre();
+    let rep = bx_mitre.check(CheckLevel::All).unwrap();
+    assert!(rep.is_valid(), "mitre invalid:\n{}", rep.text);
+    assert_eq!(bx_mitre.counts().unwrap()[0], 8);
+    let want_mitre = want_both + (2.0 / 3.0 - PI / 6.0) * r * r * r;
+    let got_mitre = common::volume(&bx_mitre);
+    assert!(
+        (got_mitre - want_mitre).abs() < 1e-6,
+        "mitre: got={got_mitre:.9} want={want_mitre:.9}"
+    );
+
+    // Downstream 2 mm chamfer on the top right edge.
+    let e_top_right = edge_at(&bx_mitre, [20.0, 10.0, 20.0]);
+    blend(
+        &bx_mitre,
+        Blend::Chamfer,
+        &[e_top_right],
+        &[r],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let rep = bx_mitre.check(CheckLevel::All).unwrap();
+    assert!(rep.is_valid(), "mitre + chamfer invalid:\n{}", rep.text);
+
+    // Downstream 1 mm shell open at the bottom face (z = 0).
+    let bx_shell = make_mitre();
+    let (rec, order) = bx_shell.to_record().unwrap();
+    let bottom_face = rec
+        .faces
+        .iter()
+        .enumerate()
+        .find(|(_, f)| match f.parameters() {
+            solidcore_record::brep::Surface::Plane {
+                origin,
+                u_axis,
+                v_axis,
+            } => origin[2].abs() < 1e-6 && u_axis[2].abs() < 1e-6 && v_axis[2].abs() < 1e-6,
+            _ => false,
+        })
+        .expect("bottom face")
+        .0;
+    shell(&bx_shell, &order, &[bottom_face], -1.0).unwrap();
+    let rep = bx_shell.check(CheckLevel::All).unwrap();
+    assert!(rep.is_valid(), "mitre + shell invalid:\n{}", rep.text);
+    assert_eq!(bx_shell.solid_count().unwrap(), 1);
 }
