@@ -360,6 +360,112 @@ fn transform_face_noop_records_identity_over_the_rounded_input() {
     assert!(slide.rounds().is_none());
 }
 
+/// A 60 x 50 x 20 block with a 14 x 10 pocket whose floor is at z 5 (#36367).
+fn pocketed() -> Body {
+    let block = box_solid(Vec3::ZERO, Vec3::new(60.0, 50.0, 20.0)).unwrap();
+    let pocket = box_solid(Vec3::new(17.0, 20.0, 5.0), Vec3::new(31.0, 30.0, 30.0)).unwrap();
+    boolean(&block, &pocket, BoolOp::Cut).unwrap().unwrap()
+}
+
+/// #36367: a pocket's floor moved onto or out through the underside leaves a through hole, not a
+/// pocket that hangs below the block: 60 x 50 x 20 - 14 x 10 x 20 = 57200 in 10 faces. Short of
+/// the underside it is the pocket, deeper.
+#[test]
+fn a_pockets_floor_moved_out_through_the_underside_leaves_a_through_hole() {
+    let b = pocketed();
+    let floor = Vec3::new(24.0, 25.0, 5.0);
+    for (by, want, faces) in [(-4.5, 57270.0, 11), (-5.0, 57200.0, 10), (-5.5, 57200.0, 10), (-9.0, 57200.0, 10)] {
+        // sliding the floor in its own plane as well changes nothing
+        for side in [0.0, 3.0] {
+            let r = crate::transform_face(&b, floor, Vec3::new(side, 0.0, by), floor, Vec3::Z, 0.0).unwrap();
+            assert!((r.measured_volume().unwrap() - want).abs() < 1e-7, "{by}: {}", r.measured_volume().unwrap());
+            assert_eq!(r.face_count(), faces, "{by}");
+            // every face of the result is one of the block's, the walls and the underside included
+            let h = r.history().unwrap();
+            h.check(&r, &[&b]).unwrap();
+            assert!(h.faces.iter().all(|f| matches!(f.origins[..], [FaceOrigin::Face { operand: 0, .. }])), "{by}: {h:?}");
+        }
+    }
+}
+
+/// #36367: with the floor's edge along the pocket's front wall rounded 1.5, the hole keeps what is
+/// left of the round: a 14 long bead of (1 - pi / 4) 1.5^2 in the corner, from z 5 to 6.5. The
+/// round pocket (radius 5) leaves a round hole.
+#[test]
+fn a_rounded_or_round_pockets_floor_moved_through_the_underside_leaves_a_through_hole() {
+    let quarter = std::f64::consts::FRAC_PI_4;
+    let rounded = crate::fillet(&pocketed(), &[Vec3::new(24.0, 20.0, 5.0)], 1.5).unwrap();
+    let block = box_solid(Vec3::ZERO, Vec3::new(60.0, 50.0, 20.0)).unwrap();
+    let bore = cylinder(Vec3::new(24.0, 25.0, 5.0), Vec3::Z, 5.0, 20.0).unwrap();
+    let round = boolean(&block, &bore, BoolOp::Cut).unwrap().unwrap();
+    // The floor of the rounded pocket is 8.5 wide: the ledge under the round is left, 1.5 wide.
+    let ledge = 14.0 * (1.5 * 5.0 + (1.0 - quarter) * 1.5 * 1.5);
+    for (b, want) in [(rounded, 57200.0 + ledge), (round, 60000.0 - 100.0 * quarter * 20.0)] {
+        for by in [-5.0, -5.5] {
+            let floor = Vec3::new(24.0, 25.0, 5.0);
+            let r = crate::transform_face(&b, floor, Vec3::Z * by, floor, Vec3::Z, 0.0).unwrap();
+            assert!((r.measured_volume().unwrap() - want).abs() < 1e-6, "{by}: {} not {want}", r.measured_volume().unwrap());
+        }
+    }
+}
+
+/// #36367: a floor moved past a bore under it takes away only the material there was. The bore
+/// (radius 1, along the block at z 2.5) had 14 of its length under the pocket. Offset Face runs
+/// the same operation.
+#[test]
+fn a_pockets_floor_moved_past_a_bore_counts_the_bore_once() {
+    let bore = cylinder(Vec3::new(-1.0, 25.0, 2.5), Vec3::X, 1.0, 62.0).unwrap();
+    let b = boolean(&pocketed(), &bore, BoolOp::Cut).unwrap().unwrap();
+    let floor = Vec3::new(24.0, 25.0, 5.0);
+    let want = 60000.0 - 14.0 * 10.0 * 19.5 - std::f64::consts::PI * (60.0 - 14.0);
+    let turned = crate::transform_face(&b, floor, Vec3::Z * -4.5, floor, Vec3::Z, 0.0).unwrap();
+    let offset = crate::offset_faces(&b, &[floor], -4.5).unwrap();
+    for r in [turned, offset] {
+        assert!((r.measured_volume().unwrap() - want).abs() < 1e-6, "{} not {want}", r.measured_volume().unwrap());
+        r.history().unwrap().check(&r, &[&b]).unwrap();
+    }
+}
+
+/// #36367: a boss's top moved down onto the block leaves the block, and one moved out through a
+/// plate over it is one body with the plate where they meet.
+#[test]
+fn a_bosss_top_moved_onto_the_block_or_through_a_plate() {
+    let block = box_solid(Vec3::ZERO, Vec3::new(60.0, 50.0, 20.0)).unwrap();
+    let boss = box_solid(Vec3::new(17.0, 20.0, 20.0), Vec3::new(31.0, 30.0, 26.0)).unwrap();
+    let b = boolean(&block, &boss, BoolOp::Union).unwrap().unwrap();
+    let top = Vec3::new(24.0, 25.0, 26.0);
+    let level = crate::transform_face(&b, top, Vec3::Z * -6.0, top, Vec3::Z, 0.0).unwrap();
+    assert!((level.measured_volume().unwrap() - 60000.0).abs() < 1e-6 && level.face_count() == 6);
+    // A post up the side carries a plate from z 30 to 34 over all of the block.
+    let post = box_solid(Vec3::new(50.0, 0.0, 20.0), Vec3::new(60.0, 50.0, 30.0)).unwrap();
+    let plate = box_solid(Vec3::new(0.0, 0.0, 30.0), Vec3::new(60.0, 50.0, 34.0)).unwrap();
+    let c = boolean(&boolean(&b, &post, BoolOp::Union).unwrap().unwrap(), &plate, BoolOp::Union).unwrap().unwrap();
+    let was = 60000.0 + 840.0 + 5000.0 + 12000.0;
+    for (by, more) in [(3.0, 420.0), (4.0, 560.0), (6.0, 560.0), (10.0, 14.0 * 10.0 * (4.0 + 2.0))] {
+        let r = crate::transform_face(&c, top, Vec3::Z * by, top, Vec3::Z, 0.0).unwrap();
+        assert!((r.measured_volume().unwrap() - was - more).abs() < 1e-6, "{by}: {}", r.measured_volume().unwrap() - was);
+    }
+}
+
+/// #36367: where the pocket's walls are drafted, or the floor turns, the space the floor sweeps is
+/// not its own shape, so a floor through the underside is refused in words; short of it, it moves.
+#[test]
+fn a_drafted_or_turned_floor_through_the_underside_is_refused() {
+    let walls = [Vec3::new(17.0, 25.0, 12.0), Vec3::new(31.0, 25.0, 12.0)];
+    let drafted = crate::draft(&pocketed(), &walls, &Plane { origin: Vec3::Z * 20.0, ..Plane::XY }, Vec3::Z, 0.1).unwrap();
+    let floor = Vec3::new(24.0, 25.0, 5.0);
+    let moved = |b: &Body, by: f64, angle: f64| crate::transform_face(b, floor, Vec3::Z * by, floor, Vec3::Y, angle);
+    let refused = "transform face: the face would pass through another face of the body; try a smaller distance or angle";
+    for (b, by, angle) in [(drafted.clone(), -5.5, 0.0), (pocketed(), -4.5, 0.2)] {
+        let e = moved(&b, by, angle).unwrap_err().to_string();
+        assert!(e.contains(refused), "{e}");
+    }
+    // the turned floor keeps its height at its middle line, so the volume is the flat one's
+    let turned = moved(&pocketed(), -1.0, 0.2).unwrap().measured_volume().unwrap();
+    assert!((turned - (60000.0 - 14.0 * 10.0 * 16.0)).abs() < 1e-6, "{turned}");
+    assert!(moved(&drafted, -4.0, 0.0).unwrap().measured_volume().unwrap() < drafted.measured_volume().unwrap());
+}
+
 /// A narrow annular end must be picked on its exact trims, independently of the body's length
 /// (and hence the chord tolerance of the old picking mesh).
 #[test]
