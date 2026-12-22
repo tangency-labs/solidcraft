@@ -110,6 +110,7 @@ use crate::query::r#loop::contains_uv_point;
 use crate::surface::surface::exact_pieces::{common_trim_interval, trim_unsnapped};
 use crate::surface::surface::p1::{map_to_2d, zone_tol_3d};
 use crate::surface::surface::p4::NoObject;
+use crate::surface::surface::p5::DropPointOptions;
 use crate::topology::brep::p1 as bp1;
 use crate::topology::brep::p3::{delete_face_with_body_identity, DeleteFaceOptions};
 use crate::topology::brep::p5::{make_edge_in_face, EdgeInFace};
@@ -331,6 +332,10 @@ struct CrossingInputs<'a> {
     /// itself or crosses at a vertex of the loop, the face is left as it is (no crossing),
     /// not refused.
     only_clear_crossings: bool,
+    /// When polishing shallow crossings, the offset executive and original body used to look
+    /// up the wall surfaces across each edge use so a polish never moves a crossing farther
+    /// off the walls (#33018).
+    wall_context: Option<(&'a OffsetExecutive, &'a Brep)>,
 }
 
 /// (not upstream, solidcraft#18301) Whether contact `c` (at `p`) of two loops that pass
@@ -574,12 +579,19 @@ fn cut_at_crossings_refusing_touch(
                 }
                 let (mut t_a, mut t_b) = (solution.start.param(0)?, solution.start.param(1)?);
                 if inp.polish_contacts {
-                    let edges = [
-                        edge_of(b, *at(edgeuses, aa)?)?,
-                        edge_of(b, *at(edgeuses, bb)?)?,
-                    ];
+                    let eu_a = *at(edgeuses, aa)?;
+                    let eu_b = *at(edgeuses, bb)?;
+                    let edges = [edge_of(b, eu_a)?, edge_of(b, eu_b)?];
                     let spans = [uv_a.natural_interval(), uv_b.natural_interval()];
-                    (t_a, t_b) = polished_contact(kernel, b, edges, spans, [t_a, t_b], tol_3d)?;
+                    let walls = inp.wall_context.map(|(exec, original)| PolishWalls {
+                        exec,
+                        original,
+                        face: f,
+                        edgeuses: [eu_a, eu_b],
+                        uvs: [uv_a, uv_b],
+                    });
+                    (t_a, t_b) =
+                        polished_contact(kernel, b, edges, spans, [t_a, t_b], tol_3d, walls)?;
                 }
                 contacts.push(LoopContact {
                     a: aa,
@@ -667,6 +679,17 @@ fn cut_at_crossings_refusing_touch(
     Ok(num_crossings)
 }
 
+/// Context used by [`polished_contact`] to verify that polishing a shallow loop crossing onto
+/// the two 3D edge curves brings it closer to the face and adjacent wall surfaces rather than
+/// drifting off them onto a slightly approximated 3D edge curve (#33018).
+struct PolishWalls<'a> {
+    exec: &'a OffsetExecutive,
+    original: &'a Brep,
+    face: FaceId,
+    edgeuses: [EdgeuseId; 2],
+    uvs: [&'a Curve; 2],
+}
+
 /// (not upstream, solidcraft#32075) Contact `t` of `edges` (their parameters, over `spans`,
 /// their UV trims', found in UV space within the UV tolerance) where the two edge curves meet in 3D: a
 /// crossing at a small angle is found within the tolerance across the curves, but along them
@@ -674,10 +697,12 @@ fn cut_at_crossings_refusing_touch(
 /// leaves it 1.5e-5 along the side). A local operation's walls cut where they pass through
 /// each other meet the face in one point within the body's tolerance (`cut_passing_walls`),
 /// so the contact is the curves' intersection near it (Newton's method,
-/// [`local_curve_intersect`]), kept where it is closer than the contact found and neither
-/// edge's point moves farther than `tol_3d`; otherwise the contact found. The polish only
-/// improves a contact that the operation can use as found, so it never fails it: an
-/// evaluation or solver error keeps the contact found ([`polished_or_found`]).
+/// [`local_curve_intersect`]), kept where it is closer than the contact found, neither
+/// edge's point moves farther than `tol_3d`, and (when wall surfaces are known) it lies
+/// strictly closer to the two wall surfaces than the UV crossing (#33018); otherwise the
+/// contact found. The polish only improves a contact that the operation can use as found, so
+/// it never fails it: an evaluation or solver error keeps the contact found
+/// ([`polished_or_found`]).
 ///
 /// # Errors
 ///
@@ -690,19 +715,25 @@ fn polished_contact(
     spans: [Extent1d; 2],
     t: [f64; 2],
     tol_3d: f64,
+    walls: Option<PolishWalls<'_>>,
 ) -> Result<(f64, f64)> {
     let curves = [edge_curve(b, edges[0])?, edge_curve(b, edges[1])?];
-    polished_or_found(nearer_contact(kernel, curves, spans, t, tol_3d), t)
+    polished_or_found(
+        nearer_contact(kernel, b, curves, spans, t, tol_3d, walls),
+        t,
+    )
 }
 
 /// (not upstream, solidcraft#32075) The intersection of `curves` near `t` that
 /// [`polished_contact`] keeps, or `None`.
 fn nearer_contact(
     kernel: &Kernel,
+    b: &Brep,
     [curve_a, curve_b]: [&Curve; 2],
     spans: [Extent1d; 2],
     t: [f64; 2],
     tol_3d: f64,
+    walls: Option<PolishWalls<'_>>,
 ) -> Result<Option<(f64, f64)>> {
     let (p, q) = (
         curve_a.evaluate_point(kernel, t[0])?,
@@ -713,14 +744,99 @@ fn nearer_contact(
         kernel, curve_a, &spans[0], curve_b, &spans[1], tol_3d, t[0], t[1],
     )?;
     if let Some(x) = found {
-        if x.deviation < gap
-            && curve_a.evaluate_point(kernel, x.my_param)?.distance(p) <= tol_3d
-            && curve_b.evaluate_point(kernel, x.other_param)?.distance(q) <= tol_3d
-        {
+        let pa = curve_a.evaluate_point(kernel, x.my_param)?;
+        let qb = curve_b.evaluate_point(kernel, x.other_param)?;
+        if x.deviation < gap && pa.distance(p) <= tol_3d && qb.distance(q) <= tol_3d {
+            if let Some(w) = walls {
+                let p_pol = Point3::new(
+                    0.5 * (pa.x + qb.x),
+                    0.5 * (pa.y + qb.y),
+                    0.5 * (pa.z + qb.z),
+                );
+                if !polish_improves_wall_fit(kernel, b, &w, t, p_pol)? {
+                    return Ok(None);
+                }
+            }
             return Ok(Some((x.my_param, x.other_param)));
         }
     }
     Ok(None)
+}
+
+/// Whether `p_pol` (the 3D-curve intersection point) lies strictly closer to `w.face` and the
+/// two adjacent wall surfaces of `w` than the UV crossing point on `w.face` (#33018). When the
+/// face has no surface, either side has no wall surface, or a surface drop does not succeed,
+/// returns `false` so the caller keeps the found UV contact rather than accepting an unverified
+/// polish.
+fn polish_improves_wall_fit(
+    kernel: &Kernel,
+    b: &Brep,
+    w: &PolishWalls<'_>,
+    t: [f64; 2],
+    p_pol: Point3,
+) -> Result<bool> {
+    let Some(surface_f) = b.face(w.face)?.surface.as_ref() else {
+        return Ok(false);
+    };
+    let uv3_a = w.uvs[0].evaluate_point(kernel, t[0])?;
+    let uv3_b = w.uvs[1].evaluate_point(kernel, t[1])?;
+    let p_uv_a = surface_f.evaluate_point(kernel, Point2::new(uv3_a.x, uv3_a.y))?;
+    let p_uv_b = surface_f.evaluate_point(kernel, Point2::new(uv3_b.x, uv3_b.y))?;
+    let p_uv = Point3::new(
+        0.5 * (p_uv_a.x + p_uv_b.x),
+        0.5 * (p_uv_a.y + p_uv_b.y),
+        0.5 * (p_uv_a.z + p_uv_b.z),
+    );
+    let mut surfaces = [vec![w.face], Vec::new(), Vec::new()];
+    for (slot, eu) in surfaces[1..].iter_mut().zip(w.edgeuses) {
+        for wall in w.exec.walls_across(w.original, b, w.face, eu)? {
+            for wf in edge::faces(b, wall, None)? {
+                if wf != w.face && !slot.contains(&wf) {
+                    slot.push(wf);
+                }
+            }
+        }
+    }
+    let Some(before) = surface_group_gap(kernel, b, &surfaces, p_uv)? else {
+        return Ok(false);
+    };
+    let Some(after) = surface_group_gap(kernel, b, &surfaces, p_pol)? else {
+        return Ok(false);
+    };
+    Ok(after < before)
+}
+
+/// Maximum over all face groups of the minimum 3D distance from `pt` to any surface in that
+/// group; `None` if any group has no surface with a drop result.
+fn surface_group_gap(
+    kernel: &Kernel,
+    b: &Brep,
+    groups: &[Vec<FaceId>],
+    pt: Point3,
+) -> Result<Option<f64>> {
+    let opts = DropPointOptions::default();
+    let mut worst = 0.0_f64;
+    for group in groups {
+        if group.is_empty() {
+            return Ok(None);
+        }
+        let mut best = f64::INFINITY;
+        for &wf in group {
+            let Some(surf) = b.face(wf)?.surface.as_ref() else {
+                continue;
+            };
+            let dom = surf.natural_uv_domain_with_nurb(kernel)?;
+            let dropped = surf.drop_point::<NoObject>(kernel, pt, &dom, &opts)?;
+            if dropped.success && dropped.gap.is_finite() {
+                best = best.min(dropped.gap);
+            }
+        }
+        if !best.is_finite() {
+            return Ok(None);
+        }
+        worst = worst.max(best);
+    }
+    Ok(Some(worst))
 }
 
 /// (not upstream, solidcraft#32075) The contact a polish gives (`polished`), or the contact
@@ -1507,6 +1623,7 @@ impl OffsetExecutive {
                 zone_tol,
                 only_clear_crossings: one_loop && !inverted_edge,
                 uv_tol,
+                wall_context: Some((self, original)),
             },
             &mut cuts,
         )?;
@@ -1538,6 +1655,7 @@ impl OffsetExecutive {
                             zone_tol,
                             only_clear_crossings: false,
                             uv_tol: orig_uv_tol,
+                            wall_context: None,
                         },
                         &mut orig_cuts,
                     )?;

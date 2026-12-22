@@ -4290,6 +4290,9 @@ fn raw_host_bounded_scroll_reaches_the_last_minimum_header_and_its_shared_action
     h.dispatch((0..24).map(|index| Mutation::Collapse { section: section(&format!("section-{index}")), collapsed: true }).collect()).unwrap();
     let mut raw = RawPanelHost::new(h, 2.0);
     raw.capacity.size = Size { width: 480.0, height: 320.0 };
+    // egui takes the first frame's window as measured before the zoom set above, so it is smaller
+    // than the capacity; the next frame's is not.
+    raw.frame(Vec::new(), false);
     raw.frame(Vec::new(), false);
     let before = raw.content.runtime.layout().inspect();
     let track = raw.host.frame().unwrap().controls.iter().find(|control| control.target == HostControlTarget::Scroll { horizontal: false }).unwrap();
@@ -5023,6 +5026,8 @@ fn raw_host_combined_native_dpi_and_ui_zoom_apply_scale_once_to_geometry_and_thr
     let mut raw = RawPanelHost::new(h, 1.0);
     raw.native_pixels_per_point = Some(2.0);
     raw.ctx.set_zoom_factor(1.5);
+    // The first frame's window is the one measured before the zoom.
+    raw.frame(Vec::new(), false);
     let (frame, output) = raw.frame(Vec::new(), false);
     assert_eq!(output.pixels_per_point, 3.0, "exercise native DPI and UI zoom together");
     assert_eq!(frame.layout.sections[0].outer.size, Size { width: 280.0, height: 240.0 });
