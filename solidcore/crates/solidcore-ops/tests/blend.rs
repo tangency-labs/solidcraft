@@ -31894,6 +31894,138 @@ fn issue_33398_equal_radius_flange_foot_fillet_across_prior_hub_bar_blends() {
     all_fixes();
 }
 
+/// #33409: rounding the four vertical inner corners of a pocket at the same radius (`R = 2 mm`)
+/// as an earlier round on the rectangular top pocket rim must produce a valid closed solid
+/// instead of failing with `trim_leaks`. At each top corner `(8, 8, 18)` both walls continue
+/// smoothly into the rim rounds, which meet along a concave mitre edge bending away from the
+/// vertical round; the vertical round ends cleanly at the smooth vertex instead of extending
+/// past `z = 18` into empty air. Conversely, on a convex outer box corner whose two equal-radius
+/// top rounds meet along a convex mitre edge bending into the vertical round, the vertical round
+/// still runs out cleanly past `z = 18` without a cap.
+#[test]
+fn issue_33409_pocket_vertical_corners_fillet_at_equal_radius_to_rim() {
+    use solidcore_ops::boolean::boolean;
+    use solidcore_ops::BooleanOp;
+
+    all_fixes();
+    for r in [1.0_f64, 2.0, 2.5] {
+        let outer = make_box([0.0, 0.0, 0.0], [40.0, 30.0, 20.0]).unwrap();
+        let cut = make_box([8.0, 8.0, 10.0], [24.0, 14.0, 12.0]).unwrap();
+        let body = boolean(outer, cut, BooleanOp::Subtract).unwrap().unwrap();
+
+        // Step 1: round the 4 rectangular top pocket rim edges at z = 20 with R = 2.0 mm.
+        let rim: Vec<usize> = [
+            [20.0, 8.0, 20.0],
+            [20.0, 22.0, 20.0],
+            [8.0, 15.0, 20.0],
+            [32.0, 15.0, 20.0],
+        ]
+        .into_iter()
+        .map(|p| nearest_edge(&body, p))
+        .collect();
+        blend(&body, Blend::Round, &rim, &[2.0], &[], Corners::Filled)
+            .expect("step 1 rim fillet R=2 must succeed");
+        assert!(
+            body.check(CheckLevel::All).unwrap().is_valid(),
+            "step 1 rim-filleted pocket must be valid"
+        );
+        let before = volume(&body);
+
+        // Step 2: round the 4 vertical inner pocket corners (z in [10, 18]) alone at radius `r`.
+        let corners: Vec<usize> = [
+            [8.0, 8.0, 14.0],
+            [32.0, 8.0, 14.0],
+            [32.0, 22.0, 14.0],
+            [8.0, 22.0, 14.0],
+        ]
+        .into_iter()
+        .map(|p| nearest_edge(&body, p))
+        .collect();
+        let made = blend(&body, Blend::Round, &corners, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("issue #33409 pocket corner fillet r={r} failed: {e:?}"));
+        assert!(
+            !made.made.is_empty(),
+            "r={r}: corner round must create blend faces"
+        );
+
+        let check = body.check(CheckLevel::All).unwrap();
+        assert!(
+            check.is_valid(),
+            "r={r}: rounded pocket must be valid: {}",
+            check.text
+        );
+
+        // Each of the 4 vertical concave rounds spans z in [10, 18] (height 8 mm) and is capped
+        // square at z = 18, adding exact closed-form volume 4 * (1 - pi/4) * r^2 * 8.
+        let added = volume(&body) - before;
+        let expected = 4.0 * (1.0 - std::f64::consts::FRAC_PI_4) * r * r * 8.0;
+        assert!(
+            (added - expected).abs() < 1e-4,
+            "r={r}: added volume {added:.6} vs closed form {expected:.6}"
+        );
+
+        // Pocket interior stays open; added corner fillet material is inside the solid.
+        assert_eq!(
+            body.classify_point([20.0, 15.0, 15.0]).unwrap(),
+            solidcore_ops::PointClass::Outside
+        );
+        let d = 0.08 * r;
+        for p in [
+            [8.0 + d, 8.0 + d, 14.0],
+            [32.0 - d, 8.0 + d, 14.0],
+            [32.0 - d, 22.0 - d, 14.0],
+            [8.0 + d, 22.0 - d, 14.0],
+        ] {
+            assert_eq!(
+                body.classify_point(p).unwrap(),
+                solidcore_ops::PointClass::Inside,
+                "r={r}: corner fillet material at {p:?} must be inside"
+            );
+        }
+    }
+
+    // Dual control: convex outer corner where two equal-radius R = 2 top rounds meet along a
+    // convex mitre edge bending into the vertical round must still run out past z = 18 without a
+    // cap (removing strictly more than the z in [0, 18] quarter-cylinder alone).
+    let box_body = make_box([0.0, 0.0, 0.0], [40.0, 30.0, 20.0]).unwrap();
+    let top_edges = [
+        nearest_edge(&box_body, [20.0, 0.0, 20.0]),
+        nearest_edge(&box_body, [0.0, 15.0, 20.0]),
+    ];
+    blend(
+        &box_body,
+        Blend::Round,
+        &top_edges,
+        &[2.0],
+        &[],
+        Corners::Filled,
+    )
+    .unwrap();
+    let before_convex = volume(&box_body);
+    let upright = nearest_edge(&box_body, [0.0, 0.0, 9.0]);
+    blend(
+        &box_body,
+        Blend::Round,
+        &[upright],
+        &[2.0],
+        &[],
+        Corners::Filled,
+    )
+    .expect("convex outer corner with equal-radius top rounds must run out cleanly");
+    let check_convex = box_body.check(CheckLevel::All).unwrap();
+    assert!(
+        check_convex.is_valid(),
+        "convex outer corner must be valid: {}",
+        check_convex.text
+    );
+    let removed = before_convex - volume(&box_body);
+    let capped_only = (1.0 - std::f64::consts::FRAC_PI_4) * 4.0 * 18.0;
+    assert!(
+        removed > capped_only + 0.1,
+        "convex outer corner should run out past z=18 (removed {removed:.6} vs capped-only {capped_only:.6})"
+    );
+}
+
 /// A block 10 wide and 30 tall, 10 deep, grooved by the half round of radius 5 about the middle
 /// of its top, which takes the whole top: the groove meets each side wall tangentially, two
 /// knife edges. Chamfered 3 on both faces, each distance is the straight line from the edge to
