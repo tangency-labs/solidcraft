@@ -795,6 +795,62 @@ fn file_open_with_two_designs_picked_keeps_their_order_after_the_shown_design() 
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// A file dropped on Home answers File > Open itself where the host's dialog takes several files, as
+/// the desktop's does: no dialog shows, and an SVG gets its placement window (#34522).
+#[test]
+fn a_dropped_file_never_shows_the_dialog_for_several_files() {
+    use crate::dialogs::Kind;
+    use crate::scenario::Harness;
+
+    let window = || {
+        let mut h = Harness::new();
+        let asked = std::rc::Rc::new(std::cell::Cell::new(0));
+        let (one, many) = (asked.clone(), asked.clone());
+        h.app.services.pick_open = Some(Box::new(move |_| {
+            one.set(one.get() + 1);
+            Box::pin(std::future::ready(None))
+        }));
+        h.app.services.pick_open_many = Some(Box::new(move |_| {
+            many.set(many.get() + 1);
+            Box::pin(std::future::ready(Vec::new()))
+        }));
+        (h, asked)
+    };
+    for home in [true, false] {
+        let (mut h, asked) = window();
+        let path = h.dir.join("plate.svg").to_string_lossy().into_owned();
+        std::fs::write(
+            &path,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="20mm" height="10mm" viewBox="0 0 20 10"><rect width="20" height="10"/></svg>"#,
+        )
+        .unwrap();
+        h.app.home.open = home;
+        h.app.drop_path(&path);
+        assert_eq!(asked.get(), 0, "Home {home}: no Open dialog");
+        h.step(&json!({"until": {"dialog": "InsertDrawing"}})).unwrap();
+        let Some(Kind::InsertDrawing(p)) = h.app.dialog.as_ref().map(|d| &d.kind) else { panic!("the SVG placement window is open") };
+        assert_eq!(p.path, path);
+        assert!(h.app.dropped_pick.is_none(), "the drop was taken");
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.settle();
+        h.app.start("doc.open");
+        assert_eq!(asked.get(), 1, "a later File > Open asks for its files");
+    }
+    // The other kinds of file go in without File > Open: no dialog for them either.
+    for name in ["part.solidcraft", "part.step", "part.stl", "plate.dxf", "scan.xyz", "photo.png", "board.kicad_pcb"] {
+        for home in [true, false] {
+            let (mut h, asked) = window();
+            let path = h.dir.join(name).to_string_lossy().into_owned();
+            std::fs::write(&path, "0 0 0\n").unwrap();
+            h.app.home.open = home;
+            h.app.drop_path(&path);
+            h.frames(2);
+            assert_eq!(asked.get(), 0, "{name}, Home {home}: no Open dialog");
+            assert!(h.app.dropped_pick.is_none(), "{name}, Home {home}");
+        }
+    }
+}
+
 /// A control-channel (MCP) open is answered when the file is in, with the synchronous
 /// command's reply, and the window draws frames while it waits. Commands sent meanwhile wait.
 #[test]
