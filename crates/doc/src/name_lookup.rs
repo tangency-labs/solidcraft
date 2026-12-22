@@ -3763,7 +3763,7 @@ fn cap_role_at(b: &ModelBody, plane: &cad_values::Plane, face: usize, point: Vec
     if !cad_geom::affine::directions_parallel(flat.normal().into(), normal.into(), cad_geom::affine::PARALLEL_ANGLE) {
         return None;
     }
-    let role = crate::lineage::extrude_cap_role((point - plane.origin).dot(normal));
+    let role = crate::lineage::extrude_cap_role(cad_geom::symmetry::MirrorPlane::through(plane.origin, normal)?.height(point));
     ["top", "start", "bottom"].into_iter().find(|known| *known == role)
 }
 
