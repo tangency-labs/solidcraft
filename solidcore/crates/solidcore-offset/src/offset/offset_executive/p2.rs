@@ -738,9 +738,7 @@ fn meeting_planar_insets(
     shell: bool,
     operation: &'static str,
 ) -> Result<MeetingInsets> {
-    use crate::intersect::point_class::PointClassType;
     use crate::offset::wall_room::{shell_wall_room, shell_wall_room_of_proved, WallRoom};
-    use crate::query::api_queries::face_classify_uv;
     let none = MeetingInsets {
         pairs: Vec::new(),
         cavity: false,
@@ -764,25 +762,8 @@ fn meeting_planar_insets(
             let Some(wb) = planar.get(j) else {
                 continue;
             };
-            let (a, pa, ma) = (wa.face, wa.at, wa.inward);
-            let (b, pb, mb) = (wb.face, wb.at, wb.inward);
-            let mut overlap = false;
-            for (from, normal, onto) in [(pa, ma, b), (pb, mb, a)] {
-                let Some(uv) = plane_uv(original, onto, from + normal * gap)? else {
-                    continue;
-                };
-                match face_classify_uv(kernel, original, onto, uv) {
-                    Ok(PointClassType::Face) => {
-                        overlap = true;
-                        break;
-                    }
-                    Ok(_) => {}
-                    Err(e) if e.is_operation_failure() => {}
-                    Err(e) => return Err(e),
-                }
-            }
-            if overlap {
-                pairs.push((a, b, gap));
+            if overlap_across(kernel, original, wa, wb, gap)? {
+                pairs.push((wa.face, wb.face, gap));
             }
         }
     }
@@ -796,6 +777,57 @@ fn meeting_planar_insets(
     };
     let cavity = matches!(room, WallRoom::Room { .. });
     Ok(MeetingInsets { pairs, cavity })
+}
+
+/// Whether the parallel faces `a` and `b`, `gap` apart, lie across from each other: an interior
+/// point of one projects strictly inside the other.
+fn overlap_across(
+    kernel: &Kernel,
+    original: &mut Brep,
+    a: &PlanarWall,
+    b: &PlanarWall,
+    gap: f64,
+) -> Result<bool> {
+    use crate::intersect::point_class::PointClassType;
+    use crate::query::api_queries::face_classify_uv;
+    for (from, onto) in [(a, b.face), (b, a.face)] {
+        let Some(uv) = plane_uv(original, onto, from.at + from.inward * gap)? else {
+            continue;
+        };
+        match face_classify_uv(kernel, original, onto, uv) {
+            Ok(PointClassType::Face) => return Ok(true),
+            Ok(_) => {}
+            Err(e) if e.is_operation_failure() => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(false)
+}
+
+/// Not upstream (solidcraft#36836): the pairs of planar faces of `original`, none of them in
+/// `open`, that face each other across material exactly twice `wall` apart, whether or not a
+/// cap joins them ([`meeting_planar_insets`] asks for one).
+pub(super) fn faces_meeting_across(
+    kernel: &mut Kernel,
+    original: &mut Brep,
+    open: &[FaceId],
+    wall: f64,
+) -> Result<Vec<(FaceId, FaceId)>> {
+    let planar = planar_walls(kernel, original, open, OP_SHELL)?;
+    let index = MeetingIndex::new(&planar, original.tolerance(), wall);
+    let mut pairs = Vec::new();
+    for (i, a) in planar.iter().enumerate() {
+        kernel.check_cancelled(OP_SHELL)?;
+        for (j, gap) in index.pairs_across(i) {
+            let Some(b) = planar.get(j) else {
+                continue;
+            };
+            if overlap_across(kernel, original, a, b, gap)? {
+                pairs.push((a.face, b.face));
+            }
+        }
+    }
+    Ok(pairs)
 }
 
 /// The planar faces whose insets meet on one plane, found by [`meeting_planar_insets`].
@@ -1942,18 +1974,18 @@ impl OffsetExecutive {
             options,
             faces,
             notifications,
-            OpenSplits::Joined,
+            CavityWay::Offset(OpenSplits::Joined),
         )
     }
 
-    /// [`Self::shell_brep`] with the pieces of one surface among `faces` as `splits` says.
+    /// [`Self::shell_brep`] with its cavity made as `way` says.
     fn shell_brep_as(
         kernel: &mut Kernel,
         original: Brep,
         options: ShellOptions,
         faces: &[FaceId],
         notifications: &mut OffsetNotifications<'_>,
-        splits: OpenSplits,
+        way: CavityWay,
     ) -> ShellOutcome {
         let original_key = original.key();
         // the input while the shell holds it: put in place first, so no step finds it gone
@@ -2016,8 +2048,14 @@ impl OffsetExecutive {
                 Some(copy) => copy,
                 None => &mut *original,
             };
-            let mut shell =
-                run_shell_offset(kernel, source, options, faces, notifications, splits)?;
+            let mut shell = match way {
+                CavityWay::Offset(splits) => {
+                    run_shell_offset(kernel, source, options, faces, notifications, splits)?
+                }
+                CavityWay::HalfWalls => {
+                    half_wall_cavity(kernel, source, options, faces, notifications)?
+                }
+            };
             // (not upstream, solidcore#3762) a sharp inward shell that is no manifold solid
             // where a neck narrower than two walls joins two heads (the neck's faces' insets
             // run back over the heads' faces): the cavity is made again from the body with
@@ -3043,6 +3081,23 @@ impl OffsetExecutive {
             // the body's point solves are not run for it, nor the live classification
             // whose trims, caches and tolerance growth they would leave on `result`.
             let cavities = self.inset_cavities(kernel, original, &mut result)?;
+            if self.whole_cavity
+                && super::cavity::leaves_out_a_wall(
+                    kernel,
+                    original,
+                    self.shell_faces(),
+                    &mut result,
+                    cavities.as_deref(),
+                    self.offset_distance(),
+                )?
+            {
+                return Err(failed(
+                    OP_EXTENDED,
+                    OffsetFailure::Unsound {
+                        what: crate::error::offset::Unsoundness::NotManifoldSolid,
+                    },
+                ));
+            }
             let select = cavities.is_some();
             // (not upstream, #18570) a local operation (Offset Face, Draft) keeps the body's
             // cavities: `make_manifold` with no regions given keeps every finite region and
@@ -3173,6 +3228,7 @@ impl OffsetExecutive {
                 result,
                 region,
                 self.offset_distance(),
+                self.shell_faces(),
             )? {
                 cavities.push(region);
             } else {
@@ -5115,11 +5171,11 @@ pub fn api_shell_brep_full(
         faces,
         copy,
         notifications,
-        OpenSplits::Joined,
+        CavityWay::Offset(OpenSplits::Joined),
     )
 }
 
-/// [`api_shell_brep_full`] with the pieces of one surface among `faces` as `splits` says.
+/// [`api_shell_brep_full`] with its cavity made as `way` says.
 fn api_shell_brep_full_as(
     kernel: &mut Kernel,
     original: Option<BrepRef<'_, BrepId>>,
@@ -5127,7 +5183,7 @@ fn api_shell_brep_full_as(
     faces: &[Option<FaceKey>],
     copy: &ShellCopyIdentities<'_>,
     notifications: &mut OffsetNotifications<'_>,
-    splits: OpenSplits,
+    way: CavityWay,
 ) -> Result<Brep> {
     crate::profile::profile_scope!(kernel, "offset::shell");
     let original = given(original, OP_API_SHELL, SM_ERR_INVALID_INPUT)?;
@@ -5203,7 +5259,7 @@ fn api_shell_brep_full_as(
         options,
         &working_faces,
         &mut working_notifications,
-        splits,
+        way,
     );
     let mut result = outcome.result?;
     // `shell_brep` already rewrote the port's cached topology at its hand-back, after
@@ -5475,7 +5531,14 @@ fn shell_trying_clearances(
     use crate::offset::shell_seams::Clearance;
     let refused = {
         let (mut source, mut cleared) = cleared_source(kernel, original, faces, Clearance::Holes)?;
-        match shell_of_cleared(kernel, &mut source, &mut cleared, options, faces, splits) {
+        match shell_of_cleared(
+            kernel,
+            &mut source,
+            &mut cleared,
+            options,
+            faces,
+            CavityWay::Offset(splits),
+        ) {
             Err(e) if !e.is_unported_or_cancelled() => e,
             r => return r,
         }
@@ -5486,6 +5549,33 @@ fn shell_trying_clearances(
         Ok(Err(Some(retry))) => Err(refused.with_retry("with the seams turned clear", retry)),
         _ => Err(refused),
     }
+}
+
+/// Not upstream (solidcraft#36836): the inward shell of `original` (`faces` left open) for a
+/// wall of exactly half the width between opposite planar faces
+/// ([`CavityWay::HalfWalls`]), the way for a shell [`shell_brep_simple`] refused.
+///
+/// # Errors
+///
+/// Those of [`shell_brep_simple`]; [`OffsetFailure::ShellLeavesNoCavity`] where the body has
+/// no such faces or the cavity cannot be proved.
+pub(in crate::offset) fn shell_brep_of_half_walls(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+) -> Result<Brep> {
+    use crate::offset::shell_seams::Clearance;
+    let (mut source, mut cleared) = cleared_source(kernel, original, faces, Clearance::Holes)?;
+    shell_of_cleared(
+        kernel,
+        &mut source,
+        &mut cleared,
+        options,
+        faces,
+        CavityWay::HalfWalls,
+    )
+    .map(|made| made.shell)
 }
 
 /// Try the cone and cylinder rim clearance first so a shell it can already build keeps
@@ -5531,7 +5621,14 @@ fn shell_with_rim_clearance(
         if tried == 0 {
             continue;
         }
-        match shell_of_cleared(kernel, &mut source, &mut cleared, options, faces, splits) {
+        match shell_of_cleared(
+            kernel,
+            &mut source,
+            &mut cleared,
+            options,
+            faces,
+            CavityWay::Offset(splits),
+        ) {
             // A ball whose rim another face breaks (at a block's corner) can close about its new
             // axis with a vertex off its faces: the first refusal says more than that body's.
             Ok(made) if clearance == Clearance::SpherePoles => {
@@ -5588,7 +5685,7 @@ fn shell_of_cleared(
     cleared: &mut crate::offset::shell_seams::SeamsCleared,
     options: ShellOptions,
     faces: &[FaceId],
-    splits: OpenSplits,
+    way: CavityWay,
 ) -> Result<SimpleShell> {
     let source_id = BrepId::from_index(0);
     source.set_key(attributes::original_key(EntityRef::Brep(source_id)).key);
@@ -5620,7 +5717,7 @@ fn shell_of_cleared(
             boolean_source_lists: &attributes::copy_source_lists,
         },
         &mut notifications,
-        splits,
+        way,
     )?;
     let not_restored = crate::offset::shell_seams::seams_back(kernel, &mut shell, &cleared.turned)?;
     Ok(SimpleShell {
@@ -5817,6 +5914,47 @@ fn shell_cutting_necks(
         Ok(made) if brep_is_manifold_solid(&made)? => Ok(Some(made)),
         Err(e) if e.is_cancelled() => Err(e),
         _ => Ok(None),
+    }
+}
+
+/// How a shell's cavity is made (not upstream).
+#[derive(Debug, Clone, Copy)]
+enum CavityWay {
+    /// The body's offset, with the open faces that are pieces of one surface taken so.
+    Offset(OpenSplits),
+    /// [`half_wall_cavity`], the last way for a shell the offset refused.
+    HalfWalls,
+}
+
+/// Not upstream (solidcraft#36836): the cavity [`half_walls::cavity`] makes of `original`,
+/// under the caller's notifications.
+///
+/// # Errors
+///
+/// [`OffsetFailure::ShellLeavesNoCavity`] where it makes none; its own.
+///
+/// [`half_walls::cavity`]: super::half_walls::cavity
+fn half_wall_cavity(
+    kernel: &mut Kernel,
+    original: &Brep,
+    options: ShellOptions,
+    faces: &[FaceId],
+    notifications: &mut OffsetNotifications<'_>,
+) -> Result<Brep> {
+    let mut attributed = original.clone_standing_for_self_keeping_definitions()?;
+    attributes::write_back_attributes(
+        &mut attributed,
+        notifications.original_key_of,
+        notifications.attributes,
+    )?;
+    match super::half_walls::cavity(kernel, &mut attributed, options, faces)? {
+        Some(cavity) => super::isolated::adopt(cavity, notifications),
+        None => Err(failed(
+            OP_SHELL,
+            OffsetFailure::ShellLeavesNoCavity {
+                distance: options.offset.distance,
+            },
+        )),
     }
 }
 

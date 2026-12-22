@@ -69,7 +69,7 @@ fn same_plane(a: Plane, b: Plane) -> bool {
         && a.normal.dot(b.origin - a.origin).abs() <= gamma(32) * magnitude
 }
 
-fn match_plane(b: &Brep, p: Plane) -> Result<Option<FaceId>> {
+pub(super) fn match_plane(b: &Brep, p: Plane) -> Result<Option<FaceId>> {
     let mut found = None;
     for f in bp1::faces(b, None)? {
         if plane(b, f)?.is_some_and(|q| same_plane(p, q)) {
@@ -821,7 +821,7 @@ fn tolerance_area(b: &Brep) -> f64 {
 
 /// The faces of `b` on each of `planes` (several where a cut split one), or `None` where a
 /// plane holds none.
-fn faces_on_planes(b: &Brep, planes: &[Plane]) -> Result<Option<Vec<FaceId>>> {
+pub(super) fn faces_on_planes(b: &Brep, planes: &[Plane]) -> Result<Option<Vec<FaceId>>> {
     let mut out = Vec::new();
     for &p in planes {
         let mut any = false;

@@ -44,6 +44,30 @@ pub(super) fn private_cavity(
     open: &[FaceId],
     recharted_shell_triangles: bool,
 ) -> Result<Brep> {
+    whole_private_cavity(
+        kernel,
+        source,
+        options,
+        open,
+        recharted_shell_triangles,
+        false,
+    )
+}
+
+/// [`private_cavity`]; `whole`: refused where the merge leaves out a wall of the cavity
+/// ([`super::cavity::leaves_out_a_wall`]).
+///
+/// # Errors
+///
+/// Those of [`private_cavity`], and that refusal.
+pub(super) fn whole_private_cavity(
+    kernel: &mut Kernel,
+    source: &mut Brep,
+    options: ShellOptions,
+    open: &[FaceId],
+    recharted_shell_triangles: bool,
+    whole: bool,
+) -> Result<Brep> {
     let source_owners: BTreeMap<_, _> = attributes::live_entities(source)
         .into_iter()
         .map(|entity| (entity, source.owner_identity(entity)))
@@ -83,6 +107,7 @@ pub(super) fn private_cavity(
         )?;
         let mut executive = configured_shell_executive(source, options, open);
         executive.recharted_shell_triangles = recharted_shell_triangles;
+        executive.whole_cavity = whole;
         executive.use_creator_tangency_tol(kernel);
         executive.do_solid_offset(
             kernel,

@@ -255,6 +255,9 @@ pub struct OffsetExecutive {
     shell_faces: Vec<FaceId>,
     /// The cavity source's collapsed triangles were given planar charts.
     pub(super) recharted_shell_triangles: bool,
+    /// Not upstream (solidcraft#36836): an inset that leaves out a wall of the cavity is refused
+    /// (`cavity::leaves_out_a_wall`).
+    pub(super) whole_cavity: bool,
     offset_brep: Option<Brep>,
     closing_faces: Vec<FaceId>,
     pub(super) faceuse_to_faces: Relation<FaceuseId, FaceId>,
@@ -438,6 +441,7 @@ impl OffsetExecutive {
             create_offset_solid: false,
             shell_faces: Vec::new(),
             recharted_shell_triangles: false,
+            whole_cavity: false,
             offset_brep: None,
             closing_faces: Vec::new(),
             faceuse_to_faces: Relation::default(),
