@@ -9420,6 +9420,7 @@ fn a_connector_part_way_along_a_3d_arc_is_at_its_angle() {
 /// on the XZ plane, and a 3D line drawn in the same sketch on to (30,5,6); B is the same points at y + 20 in a
 /// 3D sketch. Joining the end of `p1` to B's third vertex halves `p1` at (5,0,1) and B's last line
 /// at (25,22.5,3). Joining the middle of `p2`, (15,0,1), to that vertex halves only B's last line.
+/// The 3D line takes a connector too.
 #[test]
 fn a_connector_on_a_planar_curve_of_a_section_that_leaves_its_plane() {
     let mut s = Session::default();
@@ -9442,6 +9443,11 @@ fn a_connector_on_a_planar_curve_of_a_section_that_leaves_its_plane() {
     assert!(has_edge(&s, "Middle", [15.0, 0.0, 1.0], [20.0, 20.0, 0.0]));
     assert!(has_edge(&s, "Middle", [10.0, 0.0, 2.0], [10.0, 20.0, 2.0]));
     assert!(has_edge(&s, "Middle", [20.0, 0.0, 0.0], [25.0, 22.5, 3.0]));
+    // On the 3D line itself: its middle, (25,2.5,3), joined to the same vertex.
+    let connectors = json!([[{"curve": on, "at": 0.5}, {"curve": "w2", "at": 1}]]);
+    run(&mut s, "surface.loft", json!({"sections": sections, "connectors": connectors, "body_name": "Wire"}));
+    assert!(has_edge(&s, "Wire", [25.0, 2.5, 3.0], [20.0, 20.0, 0.0]));
+    assert!(!has_edge(&s, "Wire", [20.0, 0.0, 0.0], [20.0, 20.0, 0.0]));
 }
 
 /// Curves of a section meet up to 0.001 mm apart, and a connector on either side of such a gap is
