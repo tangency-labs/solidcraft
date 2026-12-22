@@ -179,6 +179,54 @@ fn a_pocket_a_tolerance_short_of_a_blocks_side_is_cut_on_both_sides_of_the_toler
     );
 }
 
+/// A ring cut out of a cone's base (radius 30000, height 40000) by a coaxial cylinder of radius
+/// 30000 - d, with the made bodies' own tolerances (tangency-labs/solidcraft#33013's ring):
+/// its volume is pi (4 r d^2 / 3 + 4 d^3 / 9), r = 30000 - d (pi times the integral of
+/// (30000 - 3z/4)^2 - r^2 for z up to 4d/3). At d = 0.00002, their intersection tolerance,
+/// the cone base's seam vertex (30000, 0, 0) lies exactly the tolerance off the cylinder's
+/// seam: split there, the seam
+/// tied the two circles together and the ring had no volume. With the cylinder turned a quarter
+/// about its axis its seam lies far from that vertex, and the ring is the same. The ring exactly
+/// the tolerance wide is measured, not checked in full: its two bottom circles lie the
+/// tolerance apart, as the rim edge and the block's edge do in the pocket rows above; at twice
+/// it the full check is taken too.
+#[test]
+fn a_ring_a_tolerance_wide_keeps_its_volume() {
+    all_fixes();
+    for (d, full_check) in [(0.00002, false), (0.00004, true)] {
+        let r = 30000.0 - d;
+        let exact = PI * (4.0 * r * d * d / 3.0 + 4.0 * d * d * d / 9.0);
+        for turned in [false, true] {
+            let cone = make_cone([0.0, 0.0, 0.0], 30000.0, 0.0, 40000.0).unwrap();
+            let cut = solidcore_ops::make_cylinder([0.0, 0.0, -10000.0], r, 60000.0).unwrap();
+            if turned {
+                cut.transform(&[
+                    [0.0, 1.0, 0.0, 0.0],
+                    [-1.0, 0.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                ])
+                .unwrap();
+            }
+            let ring = boolean(cone, cut, BooleanOp::Subtract)
+                .unwrap()
+                .unwrap_or_else(|| panic!("d {d} turned {turned}: the cut is empty"));
+            if full_check {
+                let report = ring.check(CheckLevel::All).unwrap();
+                assert!(report.is_valid(), "d {d} turned {turned}: {}", report.text);
+            }
+            let m = ring
+                .mass_properties(1e-8)
+                .unwrap_or_else(|e| panic!("d {d} turned {turned}: {e:?}"));
+            assert!(
+                (m.volume - exact).abs() <= 1e-6 * exact,
+                "d {d} turned {turned}: volume {} where it is {exact}",
+                m.volume
+            );
+        }
+    }
+}
+
 /// A coarse operand can carry a wide tolerance on an edge well away from the join.
 /// The copied edge lies on two planes. Its endpoint may be displaced from the edge and
 /// the third plane while the exact boundary of the box is unchanged.

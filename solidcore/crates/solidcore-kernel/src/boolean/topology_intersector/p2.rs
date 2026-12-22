@@ -159,6 +159,8 @@ use crate::math::{max2, max3, min2, Point3, BIG_DOUBLE, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
 use crate::nurbs::math::gamma;
 use crate::surface::surface::p2::TsectCurveType;
+use crate::surface::surface::p4::NoObject;
+use crate::surface::surface::p5::DropPointOptions;
 use crate::topology::brep::validation::spatial::SpatialIndex;
 use crate::topology::proto_topology::p3::Mates;
 use crate::topology::proto_topology::{
@@ -3453,8 +3455,8 @@ fn teardown_reads_freed<O: ClassObject>(mgr: &ProtoTopologyManager<O>) -> bool {
 
 /// Not upstream: splits each line edge of `edge_brep` at the drop of every vertex of
 /// `vertex_brep` that lies within the intersection tolerance of the edge (the sum of the two
-/// zone tolerances, the kernel's identity radius; at most it, to the drop's rounding) off the
-/// edge's ends, and returns the pairs
+/// zone tolerances, the kernel's identity radius; at most it, to the drop's rounding, where a
+/// face of the edge reaches the vertex) off the edge's ends, and returns the pairs
 /// (the vertex, the vertex made on the edge). A point's distance to a line, and its drop,
 /// are closed forms exact to rounding, so the decision "this vertex is on that edge" is made
 /// once, before any intersection curve is classified, and every curve through the vertex
@@ -3543,9 +3545,19 @@ fn split_edges_at_vertices<O: ClassObject + SolutionObject + Ord>(
                 // left the edge unsplit while those steps still took the vertex's curves onto it:
                 // a pocket 0.00002 short of a block's side, every tolerance 0.00002, left the
                 // block's top edge whole under the rim's use on [0.375, 0.625] of it (#27209).
+                // Only where a face of the edge reaches the vertex, though: strictly within the
+                // tolerance of one of the edge's own faces, as the pocket's rim vertex lies on
+                // the block's top. A cone base's vertex exactly the tolerance off a coaxial
+                // cylinder lies on neither of the cylinder seam's faces; split there, the base's
+                // circle was tied to the cylinder, and the ring between them, the tolerance wide,
+                // lost its volume (#33513, `a_ring_a_tolerance_wide_keeps_its_volume`). There the
+                // strict test stays.
+                let within = dropped.distance + rounding < tol
+                    || (dropped.distance - rounding <= tol
+                        && on_a_face_of(k, &*brep, e, point, tol, rounding)?);
                 if dropped.success
                     && !exact
-                    && dropped.distance - rounding <= tol
+                    && within
                     && ivl.min() < dropped.parameter
                     && dropped.parameter < ivl.max()
                 {
@@ -3586,6 +3598,44 @@ fn split_edges_at_vertices<O: ClassObject + SolutionObject + Ord>(
         }
     }
     Ok(pairs)
+}
+
+/// Not upstream (#33513): whether `point` lies strictly within `tol` of the surface of a face
+/// of edge `e`'s uses, the gap counted with `rounding`: a face of the edge reaches it. A drop
+/// that fails says no for that face.
+///
+/// # Errors
+///
+/// Cancellation.
+fn on_a_face_of<O: ClassObject + SolutionObject + Ord>(
+    k: &Kernel,
+    brep: &impl IntersectorBrepP2<O>,
+    e: O,
+    point: Point3,
+    tol: f64,
+    rounding: f64,
+) -> Result<bool> {
+    for f in brep.edge_use_faces(e)?.into_iter().flatten() {
+        let Some(Some(h)) = brep.face_surface(f) else {
+            continue;
+        };
+        let Some(surface) = brep.surface(h) else {
+            continue;
+        };
+        let gap = (|| -> Result<_> {
+            let surface = surface.clone_for_evaluation()?;
+            let domain = surface.natural_uv_domain_with_nurb(k)?;
+            let dropped =
+                surface.drop_point::<NoObject>(k, point, &domain, &DropPointOptions::default())?;
+            Ok(dropped.success.then_some(dropped.gap))
+        })();
+        match gap {
+            Ok(Some(gap)) if gap + rounding < tol => return Ok(true),
+            Err(e) if e.is_cancelled() => return Err(e),
+            Ok(_) | Err(_) => {}
+        }
+    }
+    Ok(false)
 }
 
 /// Not upstream (#15718): the pairs (an edge of `this`, an edge of `other`) of line edges
