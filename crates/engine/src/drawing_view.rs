@@ -62,6 +62,10 @@ pub use flat::{Flat, bend_dashes_mm, bend_note_items, flat, flat_from, flat_grou
 /// centre, so it can still be picked, moved and deleted.
 pub const PLACEHOLDER_MM: f64 = 20.0;
 
+/// What a view measures, which [`placed`] places it by: its extents and the box of what it shows, on
+/// its plane, or why there's nothing to measure.
+pub type Measure = std::result::Result<(Extents, Aabb2), Unmeasured>;
+
 /// How far a view reaches on its own plane, in model millimetres.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Extents {
@@ -1348,16 +1352,23 @@ pub(crate) fn view_on_sheet(s: &Session, d: &Drawing, id: u64, points_at_model: 
     Ok(ViewOnSheet { frame: through, centre, size, line_group: view.line_group.value, rotation: view.rotation, breaks })
 }
 
-/// [`on_sheet`], drawn from `sessions`: one read of several views makes each copy once.
+/// [`on_sheet`], drawn from `sessions`: one read of several views makes each copy once. A view the
+/// sheet page has drawn, and would draw so now, is placed by what that drawing measured.
 pub fn on_sheet_from(sessions: &mut ViewSessions, drawing: &Drawing, id: u64, cmd: &str) -> Result<OnSheet> {
     let view = drawn_view(sessions.placed, drawing, id).map_err(|e| bad(cmd, e.to_string()))?;
-    if let Some(of) = &view.flat {
-        return flat_on_sheet(drawing, id, &flat(sessions.placed, of, view.rotation, cmd), cmd);
-    }
     let centre = drawing.view_centre(id).map_err(|e| bad(cmd, e.to_string()))?;
-    let shown = shown_by(sessions, &view);
-    let measured = measured(&shown, &view).map(|(set, e)| (e, drawn_box(sessions, &view, &set, &e)));
-    placed(&view, measured, centre, cmd)
+    let measure = crate::drawing_scene::kept_measure(sessions.placed, sessions, drawing, id, &view);
+    let measure = measure.unwrap_or_else(|| measure_now(sessions, &view, cmd));
+    placed(&view, measure, centre, cmd)
+}
+
+/// What `view` measures from `sessions`, cutting a section and reading a flat to find it.
+fn measure_now(sessions: &mut ViewSessions, view: &DrawnView, cmd: &str) -> Measure {
+    if let Some(of) = &view.flat {
+        return flat_measured(&flat(sessions.placed, of, view.rotation, cmd));
+    }
+    let shown = shown_by(sessions, view);
+    measured(&shown, view).map(|(set, e)| (e, drawn_box(sessions, view, &set, &e)))
 }
 
 /// The box view `view` draws on its plane: what [`shows`] grows `extents` of `set`, the parts it
@@ -1379,14 +1390,14 @@ pub fn flat_on_sheet(drawing: &Drawing, id: u64, flat: &Result<Flat>, cmd: &str)
 }
 
 /// A flat pattern view's extents and what it shows, from its [`flat`]: [`placed`]'s input.
-pub fn flat_measured(flat: &Result<Flat>) -> std::result::Result<(Extents, Aabb2), Unmeasured> {
+pub fn flat_measured(flat: &Result<Flat>) -> Measure {
     let flat = flat.as_ref().map_err(|_| Unmeasured::NoFlat)?;
     Ok((Extents { model: flat.model, error_mm: 0.0, bodies: 1 }, flat.model))
 }
 
 /// A view drawing as `view` does on its sheet, from what [`measure`] and [`shows`] said of it, with the
 /// model's middle on `centre`; with nothing to measure, the placeholder.
-pub fn placed(view: &ResolvedView, measured: std::result::Result<(Extents, Aabb2), Unmeasured>, centre: Vec2, cmd: &str) -> Result<OnSheet> {
+pub fn placed(view: &ResolvedView, measured: Measure, centre: Vec2, cmd: &str) -> Result<OnSheet> {
     let (mut placed, frame) = unbroken_placement(view, measured, centre, cmd)?;
     if placed.unmeasured.is_none()
         && let Some(breaks) = &view.breaks
@@ -1398,12 +1409,7 @@ pub fn placed(view: &ResolvedView, measured: std::result::Result<(Extents, Aabb2
 }
 
 /// The original view on the sheet, before a saved break is applied to its contents.
-pub(crate) fn unbroken_placement(
-    view: &ResolvedView,
-    measured: std::result::Result<(Extents, Aabb2), Unmeasured>,
-    centre: Vec2,
-    cmd: &str,
-) -> Result<(OnSheet, ViewFrame)> {
+pub(crate) fn unbroken_placement(view: &ResolvedView, measured: Measure, centre: Vec2, cmd: &str) -> Result<(OnSheet, ViewFrame)> {
     let scale = view.scale.value;
     let (extents, shows, unmeasured) = match measured {
         Ok((extents, shows)) => (extents, shows, None),

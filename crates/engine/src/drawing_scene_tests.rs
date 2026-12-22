@@ -1149,6 +1149,7 @@ fn a_view_the_sheet_refuses_names_the_line() {
         status: Status::Drawn,
         stats: None,
         boundary: None,
+        measure: None,
         plane_box: None,
         unbroken: None,
         frame: None,
@@ -2944,6 +2945,7 @@ fn a_view_past_the_sheets_records_leaves_out_only_itself() {
             status: Status::Drawn,
             stats: None,
             boundary: None,
+            measure: None,
             plane_box: None,
             unbroken: None,
             frame: None,
@@ -3341,6 +3343,7 @@ fn a_views_box_is_what_it_draws() {
             status: Status::Drawn,
             stats: None,
             boundary: Some(boundary),
+            measure: None,
             plane_box: None,
             unbroken: None,
             frame: None,
@@ -3594,6 +3597,7 @@ fn overfill(s: &mut Session, view: u64) -> Drawn {
             status: Status::Drawn,
             stats: None,
             boundary: None,
+            measure: None,
             plane_box: None,
             unbroken: None,
             frame: None,
@@ -3969,6 +3973,7 @@ fn a_dimension_past_the_scenes_limits_is_left_out_and_says_why() {
         status: Status::Drawn,
         stats: None,
         boundary: None,
+        measure: None,
         plane_box: None,
         unbroken: None,
         frame: Some(ViewFrame::new(cad_values::Plane::XY, "1:1".parse().unwrap(), Vec2::ZERO, Vec2::ZERO).unwrap()),
@@ -4023,6 +4028,7 @@ fn a_perforated_plate_sheet_fits_all_its_diameter_dimensions() {
         status: Status::Drawn,
         stats: None,
         boundary: None,
+        measure: None,
         plane_box: None,
         unbroken: None,
         frame: Some(frame),
@@ -4147,6 +4153,7 @@ fn dimensions_share_one_font_table_and_one_left_out_adds_nothing() {
         status: Status::Drawn,
         stats: None,
         boundary: None,
+        measure: None,
         plane_box: None,
         unbroken: None,
         frame: Some(frame),
@@ -4947,6 +4954,34 @@ fn editing_a_section_before_its_first_drawing_discards_the_original_cut() {
     let hot = as_shown(&mut s, &d, sheet).unwrap();
     assert_eq!(SECTION_RUNS.get(), 1, "the new line cuts again");
     assert_eq!(bytes(&hot.scene), bytes(&built(&s, sheet).scene));
+}
+
+/// A section the page drew is placed by what that drawing measured, bit for bit as a cut places it and
+/// with no cut (#35960). One it would draw otherwise now is cut again: another line, a reason replaced
+/// since, or a cache of another drawing.
+#[test]
+fn a_section_the_page_drew_is_placed_without_cutting_it_again() {
+    use crate::drawing_view::{SECTION_RUNS, on_sheet};
+    let (mut s, sheet, [front, _]) = front_and_top();
+    let section = add_full_section(&mut s, front, 10.0);
+    settled(&mut s, sheet);
+    let cuts = |s: &Session, d: &Drawing| {
+        SECTION_RUNS.set(0);
+        (on_sheet(s, d, section, "test").unwrap(), SECTION_RUNS.get())
+    };
+    let d = s.drawing("test").unwrap().clone();
+    let (kept, runs) = cuts(&s, &d);
+    assert_eq!(runs, 0, "the page has cut it");
+    let mut staged = Drawing::clone(&d);
+    let view = staged.views.iter_mut().find(|view| view.id == section).unwrap();
+    Arc::make_mut(view).settings.scale = Some("1:1".parse().unwrap());
+    let (scaled, runs) = cuts(&s, &staged);
+    assert_eq!(runs, 1, "the page hasn't drawn it at that scale");
+    assert!(scaled.boundary.size().x > kept.boundary.size().x);
+    s.drawing_scenes.views.get_mut(&section).unwrap().retold = true;
+    assert_eq!(cuts(&s, &d), (kept, 1), "the same place, from a cut");
+    s.drawing_scenes = Default::default();
+    assert_eq!(cuts(&s, &d), (kept, 1), "the same place, with nothing drawn");
 }
 
 #[test]
@@ -8004,6 +8039,7 @@ fn a_views_sketch_holding_anything_but_strokes_is_refused_and_says_why() {
         status: Status::Drawn,
         stats: None,
         boundary: None,
+        measure: None,
         plane_box: None,
         unbroken: None,
         frame: Some(frame),
@@ -8182,6 +8218,7 @@ fn sheet_sketch_assembly_budget_names_only_the_excluded_sketch_and_can_recover()
         status: Status::Drawn,
         stats: None,
         boundary: None,
+        measure: None,
         plane_box: None,
         unbroken: None,
         frame: None,
@@ -11457,6 +11494,7 @@ fn assemble_compacts_real_views_only_when_sheet_exceeds_record_limit() {
             status: Status::Drawn,
             stats: None,
             boundary: None,
+            measure: None,
             plane_box: None,
             unbroken: None,
             frame: None,
