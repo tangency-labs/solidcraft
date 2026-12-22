@@ -424,7 +424,7 @@ pub(crate) fn take_drawn_points(app: &SolveApp, d: &mut Dialog, preselection: &[
             let Sel::SketchPoint { id } = sel else { return None };
             let (sketch, point) = id.split_once(':')?;
             let (wire, index) = point.rsplit_once(':')?;
-            (sketch.parse::<u64>().ok()? == sid).then(|| drawn(wire, index.parse().ok()?)).flatten()
+            (sketch.parse::<u64>().ok()? == ss.feature).then(|| drawn(wire, index.parse().ok()?)).flatten()
         })
         .collect();
     picks.extend(crate::sketch3d::selected(app).and_then(|(wire, index, _)| drawn(&wire, index)));
@@ -711,6 +711,7 @@ pub fn double_click_entities(app: &mut SolveApp) -> bool {
     let Some(Hit::SketchCurve { sketch, id, .. }) = app.viewport.hover.clone() else {
         return false;
     };
+    let in_hand = tool_sketch(app).is_some_and(|hand| hand.id() == sketch);
     let Some(dialog) = app.dialog.as_mut() else {
         return false;
     };
@@ -760,7 +761,7 @@ pub fn double_click_entities(app: &mut SolveApp) -> bool {
         input.toggle(items);
         return true;
     }
-    if tool_sketch(app).is_none_or(|hand| hand.id() != sketch) {
+    if !in_hand {
         return false;
     }
     // Only the commands whose first input is the shared Entities list take a chain here; Offset

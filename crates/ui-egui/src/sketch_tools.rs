@@ -2208,11 +2208,11 @@ pub fn on_click(app: &mut SolveApp, tool: &mut Tool, proj: &Proj, pos: Pos2) {
         Mode::CurveAt => {
             let curve = active_sketch(app).and_then(|active| {
                 hits.iter().find_map(|hit| match hit {
-                    Hit::SketchCurve { sketch, id, point, .. } if *sketch == active => Some((active, id.clone(), *point)),
+                    Hit::SketchCurve { sketch, id, point, .. } if *sketch == active => Some((id.clone(), *point)),
                     _ => None,
                 })
             });
-            if let Some((active, id, hit_point)) = curve {
+            if let Some((id, hit_point)) = curve {
                 let is_wire = tool_solved(app).is_some_and(|ss| ss.sketch.wire_index(&id).is_some());
                 let at_val = if is_wire && matches!(cmd, "sketch.trim" | "sketch.extend") {
                     Some(json!([hit_point.x, hit_point.y, hit_point.z]))

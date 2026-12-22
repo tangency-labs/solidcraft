@@ -2802,6 +2802,8 @@ fn view_edge_design() -> (crate::Document, crate::Model, u64, u64) {
         centre_marks: None,
         label: None,
         rotation: 0.0,
+        breaks: None,
+        name: String::new(),
     })]);
     let sketch = solidcraft_sketch::Sketch::new();
     d.sketches.push(Arc::new(SheetSketch { id: VIEW_SKETCH, owner: Owner::View(view), name: "Edges".into(), sketch, format: false }));

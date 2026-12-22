@@ -1374,7 +1374,8 @@ pub(crate) fn projection_preselection(selection: &[solidcraft_engine::Sel]) -> O
 /// `x` or `y` when the origin axis `name` is the active sketch's own x or y axis: along it, and
 /// through the sketch's origin.
 pub(crate) fn sketch_axis_of(app: &SolveApp, name: &str) -> Option<&'static str> {
-    solidcraft_engine::sketch_selection::sketch_axis(&tool_solved(app)?, name)
+    let ss = tool_solved(app)?;
+    solidcraft_engine::sketch_selection::sketch_axis(&ss, name)
 }
 
 /// An origin axis as a pick of `tool`, or None when the tool does not take it. Any pick of
@@ -1410,7 +1411,8 @@ pub(crate) fn axis_operand(app: &SolveApp, name: &str) -> Option<Value> {
 /// The sketch's own `x` / `y` that origin axis `name` lies along, unless a curve or point of the
 /// active sketch has that id.
 fn own_axis(app: &SolveApp, name: &str) -> Option<&'static str> {
-    solidcraft_engine::sketch_selection::own_axis(&tool_solved(app)?, name)
+    let ss = tool_solved(app)?;
+    solidcraft_engine::sketch_selection::own_axis(&ss, name)
 }
 
 /// An origin axis picked in the browser while a pick tool that takes it runs: the same as
