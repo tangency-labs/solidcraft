@@ -699,6 +699,59 @@ fn rib_limits_reach_a_distant_floor_and_replay_before_the_join() {
     }
 }
 
+/// The seed stands on the 10 mm floor. At the copy the top has been cut
+/// down to 5 mm. Only the floor is a stop, even where an insert crosses it.
+#[test]
+fn rib_limits_refit_copies_after_a_step_is_cut_in_the_floor() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner":[0,0,0],"length":30,"width":30,"height":10,"body_name":"Floor"}));
+        run(&mut s, "solid.box", json!({"corner":[0,0,15],"length":30,"width":30,"height":2,"body_name":"Insert"}));
+        // Two selected halves can also become one floor in the seed join.
+        let mut split = Session::default();
+        for (x, name) in [(0, "Floor"), (15, "Other")] {
+            run(&mut split, "solid.box", json!({"corner":[x,0,0],"length":15,"width":30,"height":10,"body_name":name}));
+        }
+        for design in [&mut s, &mut split] {
+            run(design, "sketch.create", json!({"plane":{"origin":[0,10,0],"x_dir":[1,0,0],"y_dir":[0,0,1]},"name":"R"}));
+            run(design, "sketch.line", json!({"points":[[5,30],[25,30]]}));
+            run(design, "sketch.finish", json!({}));
+        }
+        let mut wall = json!({"sketch":"R","curves":["l1"],"direction":"in_plane","thickness":2,"limit_bodies":["Floor"],"name":"Divider"});
+        let step = json!({"corner":[0,15,5],"length":30,"width":15,"height":5,"operation":"cut","targets":["Floor"]});
+        let mut mixed = s.scratch();
+        run(&mut mixed, command, wall.clone());
+        assert_eq!(mixed.model.state().bodies.len(), 1);
+        run(&mut mixed, "solid.box", step.clone());
+
+        let mut halves = wall.clone();
+        halves["limit_bodies"] = json!(["Floor", "Other"]);
+        run(&mut split, command, halves);
+        assert_eq!(split.model.state().bodies.len(), 1);
+        run(&mut split, "solid.box", step.clone());
+
+        wall["participants"] = json!(["Floor"]);
+        run(&mut s, command, wall);
+        run(&mut s, "solid.box", step);
+        for (copy, p) in [
+            ("solid.pattern.rectangular", json!({"features":["Divider"],"dir1":[0,1,0],"count1":2,"spacing1":10})),
+            ("solid.mirror", json!({"features":["Divider"],"plane":{"origin":[0,15,0],"normal":[0,1,0]}})),
+        ] {
+            let mut placed = s.scratch();
+            run(&mut placed, copy, p.clone());
+            // Floor 6750, seed 800, copy 1000. The independent insert is unchanged.
+            let v = body_volume(&placed, "Floor");
+            assert!(rel(v, 8550.) < 1e-6, "{command} {copy}: {v}");
+            assert!(rel(body_volume(&placed, "Insert"), 1800.) < 1e-6);
+            let mut merged = split.scratch();
+            run(&mut merged, copy, p.clone());
+            assert!(rel(body_volume(&merged, "Floor"), 8550.) < 1e-6, "{command} {copy} on joined stops");
+            let err = mixed.execute(copy, &p).unwrap_err().to_string();
+            assert!(err.contains("limiting body") && err.contains("changed"), "{err}");
+        }
+    }
+}
+
 /// Simulate a reader that renames the bodies but saves the unknown selection unchanged.
 #[test]
 fn rib_limits_follow_a_rename_even_when_a_sibling_takes_the_old_name() {

@@ -30231,6 +30231,76 @@ struct ReplayInputs<'a> {
 }
 
 impl<'a> ReplayInputs<'a> {
+    /// Refit copies on the live stops, including cuts made after the seed. Only a
+    /// join that merged a stop with a non-stop needs the original, separate solids.
+    fn rib_copy_inputs<'s>(
+        &'s self,
+        st: &ModelState,
+        sources: Option<&'s SourceStates>,
+        src: &'s Feature,
+    ) -> Result<(Option<&'s ModelState>, std::borrow::Cow<'s, Feature>)> {
+        use std::borrow::Cow;
+        let live = (None, Cow::Borrowed(src));
+        let FeatureKind::Rib { limit_bodies, .. } = &src.kind else { return Ok(live) };
+        if limit_bodies.is_empty() {
+            return Ok(live);
+        }
+        let before = self.before(sources, src)?;
+        let Some(result) = self.history.results.iter().find(|r| r.id == src.id) else {
+            return Ok((Some(before), Cow::Borrowed(src)));
+        };
+        let joined = result.state.bodies_by_name();
+        if before.bodies.iter().all(|b| joined.contains_key(b.name.as_str())) {
+            return Ok(live);
+        }
+
+        let doc = self.history.doc;
+        let limits: std::collections::HashSet<_> = doc.rib_limit_names(limit_bodies).filter_map(|(_, name)| name).collect();
+        let mut stop = false;
+        let mut other = false;
+        for body in &before.bodies {
+            if joined.get(body.name.as_str()).is_some_and(|b| b.body.same_shape(&body.body)) {
+                continue;
+            }
+            if limits.contains(body.name.as_str()) {
+                stop = true;
+            } else {
+                other = true;
+            }
+        }
+        if !stop {
+            return Ok(live);
+        }
+        if !other {
+            // Several selected stops became one. The surviving stop now includes
+            // the others, so only its current name is needed to find the support.
+            let mut copy = src.clone();
+            if let FeatureKind::Rib { limit_bodies: kept, .. } = &mut copy.kind {
+                *kept = doc
+                    .rib_limit_names(limit_bodies)
+                    .filter(|(_, name)| name.is_none_or(|n| joined.contains_key(n)))
+                    .map(|(limit, _)| limit.clone())
+                    .collect();
+                if kept.is_empty() {
+                    return Err(DocError::Invalid(format!("no limiting body of {} survived its join", src.name)));
+                }
+            }
+            return Ok((None, Cow::Owned(copy)));
+        }
+        // Neither the old stops nor the changed composite describes this copy.
+        for name in result.state.feature_body_names(src.id) {
+            if let Some(body) = joined.get(name)
+                && st.body(name).is_none_or(|now| !now.body.same_shape(&body.body))
+            {
+                return Err(DocError::Invalid(format!(
+                    "{} joined a limiting body with another solid and {name} changed afterwards. Make the copy before changing {name}.",
+                    src.name
+                )));
+            }
+        }
+        Ok((Some(before), Cow::Borrowed(src)))
+    }
+
     /// The model as it was before `src` ran: recorded for this pass, or else found in the earlier
     /// results. Earlier evaluation results also survive saved-model reloads.
     fn before<'s>(&self, sources: Option<&'s SourceStates>, src: &Feature) -> Result<&'s ModelState>
@@ -30775,17 +30845,14 @@ fn replay_planned(
                 }
             }
             cut_slots = slot_stride.unwrap_or(1);
-        } else if let FeatureKind::Rib { limit_bodies, .. } = &src.kind {
-            // A rib is built again at each copy of its sketch, against the bodies there (#4593):
-            // its walls run until they meet the body, which may not lie the same way there.
-            // An explicit limit is an input to the original join. The join can consume it or
-            // leave its name on a solid that now also includes a nearer, unselected stop.
-            let st = if limit_bodies.is_empty() { st } else { inputs.before(sources, src)? };
-            let _seed_frames = (!limit_bodies.is_empty()).then(|| ToolFrames::install(doc, src, st));
-            let shown = targets_as_shown(st, src, &["*".to_string()])?;
+        } else if let FeatureKind::Rib { .. } = &src.kind {
+            // Build each copy against the supports at its placement (#4593).
+            let (original, source) = inputs.rib_copy_inputs(st, sources, src)?;
+            let _seed_frames = original.map(|seed| ToolFrames::install(doc, src, seed));
+            let shown = targets_as_shown(original.unwrap_or(st), src, &["*".to_string()])?;
             for placement in placements {
                 let m = transform(placement)?;
-                for t in more::rib_tools(doc, vals, &shown, src, Some(&m))? {
+                for t in more::rib_tools(doc, vals, &shown, &source, Some(&m))? {
                     // Each copy's faces are named as the rib's, with the instance.
                     copies.push(Traced { lineage: t.lineage.map(|l| l.copied(src.id, placement.instance)), body: t.body, recipe: None });
                 }
