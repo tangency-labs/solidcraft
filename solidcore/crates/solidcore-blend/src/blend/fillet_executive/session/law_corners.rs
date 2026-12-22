@@ -49,7 +49,7 @@ use super::{FilletSession, SolverObject};
 use crate::blend::definition_check::{BlendFaceKind, CornerKind};
 use crate::blend::fillet_corner::p1::nurbs_curve;
 use crate::blend::law_corners::{
-    curve_between, find_law_corner_pieces, sphere_zone, LawCornerKind, LawCornerPieces,
+    arc_between, curve_between, find_law_corner_pieces, sphere_zone, LawCornerKind, LawCornerPieces,
 };
 use crate::curve::curve::{Curve, CurveKind};
 use crate::error::blend::{BlendFailure, LawCornerSearch};
@@ -93,7 +93,8 @@ fn not_found(corner: usize, what: LawCornerSearch) -> SolidError {
 }
 
 /// Which crossing search failed, none of `curves` (the sides' intersection) running between
-/// the rail points: nothing traced, closed curves only, or curves that miss a point.
+/// the rail points: nothing traced, closed curves only (no arc of one the corner's), or
+/// curves that miss a point.
 fn why_no_crossing<'a>(
     k: &Kernel,
     curves: impl IntoIterator<Item = &'a Curve>,
@@ -566,6 +567,13 @@ impl FilletSession<'_> {
                         break;
                     }
                     crossing = curve_between(k, curve, start, end, tol)?;
+                }
+                // closed crossings run both ways between the rail points
+                for curve in &found.curves_3d {
+                    if crossing.is_some() {
+                        break;
+                    }
+                    crossing = arc_between(k, curve, start, end, corner, tol)?;
                 }
                 let Some(crossing) = crossing else {
                     return Err(not_found(i, why_no_crossing(k, &found.curves_3d, tol)?));
