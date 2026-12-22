@@ -1247,7 +1247,7 @@ fn heal_by_wedge(
 /// The result of a boolean of `body` with a tool whose faces lie on faces of `body`, its history
 /// over `[body]` alone: a piece of the tool's face `g` is a piece of `body`'s face `neighbour(g)`,
 /// or new where that is `None`. `None` where the result has no history.
-fn on_neighbours(body: &Body, result: Body, neighbour: impl Fn(usize) -> Option<usize>) -> Result<Option<Body>> {
+pub(crate) fn on_neighbours(body: &Body, result: Body, neighbour: impl Fn(usize) -> Option<usize>) -> Result<Option<Body>> {
     let Some(history) = result.history().cloned() else { return Ok(None) };
     let map = |o: FaceOrigin| match o {
         FaceOrigin::Face { operand: 1, face } => neighbour(face).map(|face| FaceOrigin::Face { operand: 0, face }),
@@ -4381,6 +4381,45 @@ mod tests {
         assert!(e.contains(NO_ROUND), "{e}");
         let through = delete_faces(&chamfered, &wall).unwrap();
         cone_hole(&through, 6000.0 - 215.0 * std::f64::consts::PI / 3.0, &chamfered);
+    }
+
+    /// A countersunk screw hole cut by booleans (block 40 x 30 x 16, hole r 2, well r 4 up to
+    /// z = 1.5, a 45 degree seat between): the seat's axis and the hole's are one line only
+    /// within rounding, as each boolean computes its own. The seat moved `d` off the material
+    /// is `r + z = 5.5 - d√2`, so both its circles drop `d√2` and the ring r 2 to 4 gains
+    /// `12 pi d√2`. Past `d = √2` its apex is below the hole's edge, where the two were met on
+    /// the cone's other nappe and the offset refused. At 3.5 the seat passes the well's foot
+    /// (z = -3) and meets the underside at `R = 8.5 - 3.5√2`: the block less the hole and a
+    /// frustum from R to 2 over `R - 2`.
+    #[test]
+    fn a_countersinks_seat_moves_past_its_apex_after_booleans() {
+        use std::f64::consts::{PI, SQRT_2};
+        let cut = |a: &crate::Body, b: &crate::Body| boolean(a, b, BoolOp::Cut).unwrap().unwrap();
+        let countersink = |at: Vec3| {
+            use solidcore_record::{Loop2, Plane, Region2, Vec2};
+            use solidcraft_geom::PlaneGeom;
+            let plane = Plane::new(at, Vec3::X, Vec3::Z).unwrap();
+            let profile = [(0.0, 1.5), (4.0, 1.5), (2.0, 3.5), (0.0, 3.5)].map(|(r, z)| Vec2::new(r, z));
+            let region = Region2 { outer: Loop2::polygon(&profile), holes: vec![] };
+            crate::revolve(&plane, &[region], Vec2::ZERO, Vec2::Y, std::f64::consts::TAU).unwrap().pop().unwrap()
+        };
+        let whole = 19200.0 - 64.0 * PI;
+        let seat = |r: f64| PI * (r - 2.0) / 3.0 * (r * r + 2.0 * r + 4.0) - 4.0 * PI * (r - 2.0);
+        let before = whole - 12.0 * PI * 4.5 - seat(4.0);
+        // at the origin, and far enough from it that the axes' directions differ by more
+        // than a unit vector's rounding
+        for at in [Vec3::ZERO, Vec3::new(123.4, -57.3, 0.0)] {
+            let block = box_solid(at + Vec3::new(-20.0, -15.0, -3.0), at + Vec3::new(20.0, 15.0, 13.0)).unwrap();
+            let block = cut(&block, &cylinder(at + Vec3::new(0.0, 0.0, -5.0), Vec3::Z, 2.0, 20.0).unwrap());
+            let block = cut(&block, &cylinder(at + Vec3::new(0.0, 0.0, -3.0), Vec3::Z, 4.0, 4.5).unwrap());
+            let block = cut(&block, &countersink(at));
+            for d in [1.0, 1.4, 1.5, 2.0, 3.0, 3.5] {
+                let moved = crate::offset_faces(&block, &[at + Vec3::new(0.0, 3.0, 2.5)], d).unwrap_or_else(|e| panic!("{at:?} {d}: {e}"));
+                let expected = if d < 3.18 { before + 12.0 * PI * d * SQRT_2 } else { whole - seat(8.5 - d * SQRT_2) };
+                let v = moved.volume_at(1e-6).unwrap();
+                assert!((v - expected).abs() < 1e-8 * expected, "{at:?} {d}: {v} vs {expected}");
+            }
+        }
     }
 
     /// A drafted post's chamfer over its drafted wall: two cones, so neither is told from the

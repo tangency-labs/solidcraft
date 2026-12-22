@@ -34,6 +34,8 @@
 //! most `RAIL_PIECES` of them for each face, each halved at most `RAIL_DEPTH` times; the fold
 //! bound's boxes likewise, at most `FOLD_BOXES`, each halved at most `FOLD_DEPTH` times).
 
+use std::collections::BTreeMap;
+
 use super::ball_regular::{ball_section_at, ball_section_from, set_ball_radius};
 use super::{FilletObject, FilletSession, SessionObjects, SolverObject};
 use crate::blend::edge_support::{
@@ -273,6 +275,10 @@ impl FilletSession<'_> {
                 _ => None,
             })
             .collect();
+        // each edge's tangency, asked by every round's apart test of the faces beside it: worked
+        // out once for all the rounds (the body does not change in this loop), not once a round
+        // (a plate's face beside 408 rims has their 1632 edges: #6478)
+        let mut tangency = Tangency::default();
         for (i, &id) in ids.iter().enumerate() {
             self.objects.solver_mut(id)?.base_mut().rollover_proof = RolloverProof::AfterTrace;
             let Some(inputs) = all_inputs.get(i).and_then(Option::as_ref) else {
@@ -281,7 +287,7 @@ impl FilletSession<'_> {
             let apart = if lone {
                 Apart::No
             } else {
-                self.round_apart(k, i, ends.as_deref(), inputs, &decided)?
+                self.round_apart(k, i, ends.as_deref(), inputs, &decided, &mut tangency)?
             };
             let closed = if lone || apart != Apart::No {
                 match own_decisions.get_mut(i).and_then(Option::take) {
@@ -354,13 +360,19 @@ impl FilletSession<'_> {
                 // smooth edge onto a face that no face at an open end of its edge meets: noted
                 // with the largest radius whose rail does not
                 if !lone && !onto_edge_only {
-                    if let Some(limit) =
-                        rolled_end_unbuilt(k, on, solver, inputs, i, ends.as_deref())?
-                    {
+                    if let Some(limit) = rolled_end_unbuilt(
+                        k,
+                        on,
+                        solver,
+                        inputs,
+                        i,
+                        ends.as_deref(),
+                        &mut tangency,
+                    )? {
                         self.objects.rolled_ends_unbuilt.push((id, limit));
                     }
                 }
-                rails_wholly_past(k, on, solver, inputs, onto_edge_only)?
+                rails_wholly_past(k, on, solver, inputs, onto_edge_only, &mut tangency)?
             };
             for (rail, rollover) in rollovers.into_iter().enumerate() {
                 if let Some(rollover) = rollover {
@@ -382,7 +394,8 @@ impl FilletSession<'_> {
     /// round then lies at its ends or on the face it may roll off, and another round's band
     /// on the face beyond is a band on a face both rounds' rails lie on, which the bands'
     /// check (`geometry_bands_clear_other_rails`) compares with this round's rolled rail.
-    /// [`Apart::No`] where `ends` is `None`.
+    /// [`Apart::No`] where `ends` is `None`. `tangency` holds each edge's tangency test once
+    /// made, for the other rounds' tests on the same body.
     ///
     /// # Errors
     /// Those of the topology queries and of the tangency test.
@@ -393,6 +406,7 @@ impl FilletSession<'_> {
         ends: Option<&[Vec<VertexId>]>,
         inputs: &Inputs,
         decided: &[Decision],
+        tangency: &mut Tangency,
     ) -> Result<Apart> {
         let Some(ends) = ends else {
             return Ok(Apart::No);
@@ -409,19 +423,10 @@ impl FilletSession<'_> {
         }
         let target = &mut *self.objects.target;
         for &face in &inputs.faces {
-            for e in face_p4::edges(target, face, None, false, None)? {
+            // a tangency test that fails (an edge with no mate, as on a sheet) finds no
+            // smooth edge, as in the sections' probe ([`sides_wholly_off`])
+            for (e, _) in smooth_edges(k, target, face, inputs.tangency, tangency)? {
                 if e == inputs.edge {
-                    continue;
-                }
-                // a tangency test that fails (an edge with no mate, as on a sheet) finds no
-                // smooth edge, as in the sections' probe ([`sides_wholly_off`])
-                let tangent = probe(test_manifold_tangent_rollover(
-                    k,
-                    target,
-                    e,
-                    inputs.tangency,
-                ))?;
-                if !tangent.is_some_and(|(tangent, _)| tangent) {
                     continue;
                 }
                 let t_ends: Vec<VertexId> = edge::vertices(target, e, None)?
@@ -1095,6 +1100,79 @@ fn probe<T>(result: Result<T>) -> Result<Option<T>> {
     }
 }
 
+/// Each edge's tangency test ([`test_manifold_tangent_rollover`], probed) at a tangency
+/// tolerance (its bits), kept for one pass of [`FilletSession::roll_over_tangent_edges`]: the
+/// body does not change in that pass, while every round's tests ask it again of each edge of
+/// the faces beside it (408 rims in one face: each of the face's 1632 edges, once a round, in
+/// two tests: #6478).
+///
+/// With them, each face's smooth edges at a tolerance ([`smooth_edges`]): a round beside a face of
+/// many edges reads the few the rail may roll over, not all of them each round (#6478).
+#[derive(Default)]
+struct Tangency {
+    tests: BTreeMap<(EdgeId, u64), Option<(bool, bool)>>,
+    smooth: BTreeMap<(FaceId, u64), Vec<(EdgeId, bool)>>,
+}
+
+/// The edges of `face`, in its edge order, counted as listed ([`Kernel`]'s
+/// `rollover_edge_visits`).
+///
+/// # Errors
+/// Those of listing the face's edges.
+fn listed(k: &Kernel, target: &Brep, face: FaceId) -> Result<Vec<EdgeId>> {
+    let edges = face_p4::edges(target, face, None, false, None)?;
+    k.work_counters
+        .add_rollover_edge_visits(u64::try_from(edges.len()).unwrap_or(u64::MAX));
+    Ok(edges)
+}
+
+/// The edges of `face`, in its edge order, whose probed tangency test at `tol` ([`tangency_of`])
+/// finds the faces beside them meeting tangentially, each with the test's opposite-normals
+/// answer: listed once in the pass, as the tests are kept for it.
+///
+/// # Errors
+/// Those of listing the face's edges; [`SolidError::Unported`] and a cancellation from the tests.
+fn smooth_edges(
+    k: &Kernel,
+    target: &mut Brep,
+    face: FaceId,
+    tol: f64,
+    known: &mut Tangency,
+) -> Result<Vec<(EdgeId, bool)>> {
+    let key = (face, tol.to_bits());
+    if let Some(made) = known.smooth.get(&key) {
+        return Ok(made.clone());
+    }
+    let mut made = Vec::new();
+    for e in listed(k, target, face)? {
+        if let Some((true, opposite)) = tangency_of(k, target, e, tol, known)? {
+            made.push((e, opposite));
+        }
+    }
+    known.smooth.insert(key, made.clone());
+    Ok(made)
+}
+
+/// The probed tangency test of `e` at `tol`, from `known` when it was made in this pass.
+///
+/// # Errors
+/// [`SolidError::Unported`] and a cancellation from the test.
+fn tangency_of(
+    k: &Kernel,
+    target: &mut Brep,
+    e: EdgeId,
+    tol: f64,
+    known: &mut Tangency,
+) -> Result<Option<(bool, bool)>> {
+    let key = (e, tol.to_bits());
+    if let Some(&made) = known.tests.get(&key) {
+        return Ok(made);
+    }
+    let made = probe(test_manifold_tangent_rollover(k, target, e, tol))?;
+    known.tests.insert(key, made);
+    Ok(made)
+}
+
 /// Not upstream (T-4583): whether a rail of a round of several lies past its face all along
 /// the round's edge ([`sides_wholly_off`]), beyond a smooth far edge of that face, while it would
 /// end at an open end of the round's edge (a vertex no other round's edge has, `ends` being each
@@ -1117,6 +1195,7 @@ fn rolled_end_unbuilt(
     inputs: &Inputs,
     i: usize,
     ends: Option<&[Vec<VertexId>]>,
+    tangency: &mut Tangency,
 ) -> Result<Option<f64>> {
     let Some(ends) = ends else {
         return Ok(None);
@@ -1158,19 +1237,10 @@ fn rolled_end_unbuilt(
     let mut sides_unbuilt = [false; 2];
     for (rail, &face) in inputs.faces.iter().enumerate() {
         let mut beyond: Vec<FaceId> = Vec::new();
-        for e in face_p4::edges(target, face, None, false, None)? {
+        for (e, _) in smooth_edges(k, target, face, inputs.tangency, tangency)? {
             if e == inputs.edge {
                 continue;
             }
-            let Some((true, _)) = probe(test_manifold_tangent_rollover(
-                k,
-                target,
-                e,
-                inputs.tangency,
-            ))?
-            else {
-                continue;
-            };
             beyond.extend(
                 edge::faces(target, e, None)?
                     .into_iter()
@@ -1213,7 +1283,7 @@ fn rolled_end_unbuilt(
     }
     // a side so placed whose rail lies past its face all along the edge
     let saved = solver.base().clone();
-    let off = probe(sides_wholly_off(k, target, solver, inputs, false));
+    let off = probe(sides_wholly_off(k, target, solver, inputs, false, tangency));
     *solver.base_mut() = saved.clone();
     let Some(Some(sides)) = off? else {
         return Ok(None);
@@ -1239,7 +1309,7 @@ fn rolled_end_unbuilt(
             chamfer: inputs.chamfer,
             seam_split: inputs.seam_split,
         };
-        let off = probe(sides_wholly_off(k, target, solver, &trial, false));
+        let off = probe(sides_wholly_off(k, target, solver, &trial, false, tangency));
         *solver.base_mut() = saved.clone();
         let rolls = matches!(off?, Some(Some(ref s)) if s.wholly_off.get(rail) == Some(&true));
         if rolls {
@@ -1279,11 +1349,19 @@ fn rails_wholly_past(
     solver: &mut SolverObject,
     inputs: &Inputs,
     onto_edge_only: bool,
+    tangency: &mut Tangency,
 ) -> Result<[Option<Rollover>; 2]> {
     let none = [None, None];
     // the section solves set the solver's trace state: it is put back after the probe
     let saved = solver.base().clone();
-    let probed = probe(sides_wholly_off(k, target, solver, inputs, onto_edge_only));
+    let probed = probe(sides_wholly_off(
+        k,
+        target,
+        solver,
+        inputs,
+        onto_edge_only,
+        tangency,
+    ));
     *solver.base_mut() = saved;
     let Some(Some(sides)) = probed? else {
         return Ok(none);
@@ -1456,6 +1534,7 @@ fn sides_wholly_off(
     solver: &mut SolverObject,
     inputs: &Inputs,
     onto_edge_only: bool,
+    tangency: &mut Tangency,
 ) -> Result<Option<Sides>> {
     let Some(curve) = edge::evaluation_curve(target, inputs.edge)? else {
         return Ok(None);
@@ -1469,16 +1548,21 @@ fn sides_wholly_off(
     let mut concave: Option<bool> = None;
     let mut candidates: [Vec<Rollover>; 2] = [Vec::new(), Vec::new()];
     for (found, &face) in candidates.iter_mut().zip(&inputs.faces) {
-        for e in face_p4::edges(target, face, None, false, None)? {
+        // (#6478) a chamfer rolls over smooth edges only (below), so it reads just those
+        let edges: Vec<EdgeId> = if inputs.chamfer {
+            smooth_edges(k, target, face, inputs.tangency, tangency)?
+                .into_iter()
+                .map(|(e, _)| e)
+                .collect()
+        } else {
+            listed(k, target, face)?
+        };
+        for e in edges {
             if e == inputs.edge {
                 continue;
             }
-            let Some((tangent, opposite_normals)) = probe(test_manifold_tangent_rollover(
-                k,
-                target,
-                e,
-                inputs.tangency,
-            ))?
+            let Some((tangent, opposite_normals)) =
+                tangency_of(k, target, e, inputs.tangency, tangency)?
             else {
                 continue;
             };

@@ -534,6 +534,12 @@ opt-level = 3
 
 # Vendored crates with SolidCraft fixes (see vendor/README.md and ATTRIBUTION.md).
 [patch.crates-io]
+# wgpu 30.0.2 opens an empty Vulkan descriptor pool, which crashes older Intel drivers
+# (#10670). Use wgpu's v30 backport (gfx-rs/wgpu#10985) until the next 30.x release.
+# Keep direct users of naga on the same source as wgpu.
+wgpu = { git = "https://github.com/gfx-rs/wgpu", rev = "b658cd09d1bbf66c65bd7cdcbd74647982ed9930" }
+naga = { git = "https://github.com/gfx-rs/wgpu", rev = "b658cd09d1bbf66c65bd7cdcbd74647982ed9930" }
+
 # egui 0.38.1, vendored with `git subtree` so SolidCraft can carry its own changes (vendor/README.md).
 # egui-wgpu keeps OpenGL pipelines, resolve textures and CAD callbacks at the same safe sample count.
 ecolor = { path = "vendor/egui/crates/ecolor" }
