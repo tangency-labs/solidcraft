@@ -2875,8 +2875,10 @@ mod tests {
         }
     }
 
-    /// A sheet that ends just past a split line, or just on it, is rounded over all its length,
-    /// whichever half is picked (#32434). A sheet at y = 6 from x = 0.5 to 10 + `past`, 10 tall,
+    /// A sheet that ends just past a split line is rounded over all its length, whichever half is
+    /// picked (#32434), never over the picked half alone. Where it ends on the line, or closer past it
+    /// than faces are told apart, the half it stands on can be picked; what does not build there is
+    /// refused. A sheet at y = 6 from x = 0.5 to 10 + `past`, 10 tall,
     /// on a box 20 x 20 x 10 with its top split at x = 10, radius 0.4: the sheet keeps
     /// 10 - 0.4 of its height beside a quarter cylinder, 9.6 + 0.2 pi a mm. The last is the same on
     /// a box 1000 wide split at x = 500, the sheet from x = 25, 500 tall, radius 5: 495 + 2.5 pi.
@@ -2903,12 +2905,13 @@ mod tests {
                         run(&mut s, "construct.plane.offset", json!({"base": "XZ", "offset": 6.0 * scale, "name": "Six"}));
                         // the plane's y is -z
                         sheet(&mut s, "Six", "S", [x0, -tall], [x1, -foot]);
-                        run(
-                            &mut s,
-                            "surface.fillet",
-                            json!({"a": {"body": "S", "point": [8.0 * scale, 6.0 * scale, 0.9 * tall]},
-                                   "b": {"body": "Box", "point": [picked * scale, 19.0 * scale, 0]}, "radius": radius}),
-                        );
+                        let params = json!({"a": {"body": "S", "point": [8.0 * scale, 6.0 * scale, 0.9 * tall]},
+                            "b": {"body": "Box", "point": [picked * scale, 19.0 * scale, 0]}, "radius": radius});
+                        if let Err(e) = s.execute("surface.fillet", &params) {
+                            let close = past < 1e-3 * scale && (past > 0.0 || picked > 10.0);
+                            assert!(close, "{what}: {e}");
+                            continue;
+                        }
                         let want = (x1 - x0) * (tall - radius + radius * pi / 2.0);
                         assert!((area(&s, "S") - want).abs() < 1e-3 * scale, "{what}: {} vs {want}", area(&s, "S"));
                     }
