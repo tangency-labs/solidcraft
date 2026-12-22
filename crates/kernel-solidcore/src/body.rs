@@ -2681,11 +2681,18 @@ impl Body {
     /// (#6478): every group of faces they added or changed lies near the picks of exactly one
     /// copy (`copies`, each copy's pick points on the edges it blends), judged from both bodies'
     /// face boxes within the larger tolerance ([`cad_geom::blend_groups::blends_kept_apart`]).
+    /// Where the loose boxes of [`Body::face_boxes`] do not show the copies apart, this body's
+    /// faces that meet by them are judged again by their tight boxes.
     /// `false` when either body gives no face boxes (a mesh, or one the kernel can't box).
     pub fn blends_kept_apart_from(&self, before: &Body, copies: &[Vec<Vec3>]) -> bool {
         let (Some(old), Some(new)) = (before.face_boxes(), self.face_boxes()) else { return false };
         let tol = self.tolerance().max(before.tolerance());
-        cad_geom::blend_groups::blends_kept_apart(&old, &new, copies, tol)
+        let form = self.ops_body();
+        cad_geom::blend_groups::blends_kept_apart(&old, &new, copies, tol, |f| {
+            let (ops, order) = &**form.as_ref()?;
+            let [lo, hi] = ops.face_tight_box(order, f).ok()?;
+            Some(Aabb3 { min: v3(lo), max: v3(hi) })
+        })
     }
 
     /// Exact curves where `plane` cuts a trimmed face. A missed face has no curves.
