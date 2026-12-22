@@ -24,9 +24,10 @@
 //! chain, and the line must reach both ends of it: within [`HOLD_END_SLACK`] of the chain an end is
 //! carried on from the two samples nearest it. A line running past an end is cut there: past the end
 //! of an edge the position goes on along the edge's tangent, so it passes 0 or 1 and is cut where it
-//! does; where `A`'s surface itself ends first, the line is cut at the surface's end and the law
-//! carried on to the chain's end (the ball touches past the surface there: the chain meets the
-//! surface's side at an angle), as it is from a line that ends on the surface's side.
+//! does; where `A`'s surface itself ends first, the line is cut at the surface's end and goes on from there
+//! straight ahead in the surface's tangent plane, up to the chain's end (the ball touches past the
+//! surface there: the chain meets the surface's side at an angle), as does a line that ends on the
+//! surface's side. Where no ball touches the line so carried on, the law itself is carried on straight.
 //!
 //! No recursion.
 
@@ -88,6 +89,11 @@ pub const HOLD_END_SLACK: f64 = 0.02;
 /// it is carried on to.
 const CARRY_SPAN: f64 = 1e-3;
 
+/// How many steps a chain's length makes of a line carried on past its surface, and the most it is
+/// carried on by: twice the chain's length.
+const CARRY_STEPS: f64 = 64.0;
+const MOST_CARRIED: u32 = 128;
+
 /// How many points of the law lie on a stretch it is carried on over, between its two ends: with
 /// none a smooth law leaves the last sample at another slope than the line has there.
 const CARRY_POINTS: u32 = 7;
@@ -102,6 +108,13 @@ pub type HoldRefusal = &'static str;
 /// The part of a hold line over its surface, and whether its first and its last end are where the
 /// surface ends ([`on_surface`]).
 type OnSurface = (Vec<Vec3>, [bool; 2]);
+
+/// A point of the line the law reads, with the surface's unit normal at its end for one carried on
+/// past it ([`carried_on`]).
+type OnLine = (Vec3, Option<Vec3>);
+
+/// The ball at a point of the line, or why there is none.
+type Sampled = std::result::Result<HoldPoint, HoldRefusal>;
 
 /// One face of the round's two, as the law reads it.
 struct Side3<'a> {
@@ -256,8 +269,13 @@ impl FilletLaw {
             Ok((line, cut)) => (stations(&line, HOLD_SAMPLES), cut),
             Err(why) => return Ok(Err(why)),
         };
-        let sample = |p: Vec3| -> Result<std::result::Result<HoldPoint, HoldRefusal>> {
-            let (h, n) = on.foot(k, p)?;
+        // the ball at a point of the line: on its surface, or past its end in the tangent plane there
+        // (`past`, the unit normal at that end)
+        let sample = |p: Vec3, past: Option<Vec3>| -> Result<Sampled> {
+            let (h, n) = match past {
+                Some(n) => (p, n),
+                None => on.foot(k, p)?,
+            };
             // the side of the hold line's face the other face stands on
             let lean = other_points
                 .iter()
@@ -297,10 +315,11 @@ impl FilletLaw {
                 reach: h.distance(foot),
             }))
         };
+        let line = carried_on(k, &on, line, cut, scale / CARRY_STEPS, &sample)?;
         let mut samples: Vec<HoldPoint> = Vec::new();
-        let mut before: Option<Vec3> = None;
+        let mut before: Option<OnLine> = None;
         for p in line {
-            let at = match sample(p)? {
+            let at = match sample(p.0, p.1)? {
                 Ok(at) => at,
                 Err(why) => return Ok(Err(why)),
             };
@@ -328,15 +347,75 @@ impl FilletLaw {
     }
 }
 
+/// The line `pts` over the surface of `on`, carried on past each end that is where the surface ends
+/// (`cut`) and lies between the chain's ends: straight ahead in the surface's tangent plane, by
+/// `step`s, to the first point past an end of the chain. Not carried on where a ball touches no such
+/// point, where it turns back along the chain, or where none is past an end within
+/// [`MOST_CARRIED`] steps.
+fn carried_on(
+    k: &Kernel,
+    on: &Side3<'_>,
+    pts: Vec<Vec3>,
+    cut: [bool; 2],
+    step: f64,
+    sample: &impl Fn(Vec3, Option<Vec3>) -> Result<Sampled>,
+) -> Result<Vec<OnLine>> {
+    let within = |at: &HoldPoint| at.position > 0.0 && at.position < 1.0;
+    let on_from = |last: Option<&Vec3>, before: Option<&Vec3>| -> Result<Vec<OnLine>> {
+        let (Some(&last), Some(&before)) = (last, before) else {
+            return Ok(Vec::new());
+        };
+        let (h, n) = on.foot(k, last)?;
+        let ahead = last - before;
+        let Ok(ahead) = (ahead - n * ahead.dot(n)).unitize() else {
+            return Ok(Vec::new());
+        };
+        let (Ok(from), Ok(at)) = (sample(before, None)?, sample(last, None)?) else {
+            return Ok(Vec::new());
+        };
+        if !within(&at) {
+            return Ok(Vec::new());
+        }
+        let up = at.position > from.position;
+        let mut reached = at.position;
+        let mut out = Vec::new();
+        for i in 1..=MOST_CARRIED {
+            let p = h + ahead * (step * f64::from(i));
+            let Ok(at) = sample(p, Some(n))? else { break };
+            if at.position == reached || (at.position > reached) != up {
+                break;
+            }
+            reached = at.position;
+            out.push((p, Some(n)));
+            if !within(&at) {
+                return Ok(out);
+            }
+        }
+        Ok(Vec::new())
+    };
+    let mut line = Vec::new();
+    if cut[0] {
+        line = on_from(pts.first(), pts.get(1))?;
+        line.reverse();
+    }
+    let mut after = Vec::new();
+    if cut[1] {
+        after = on_from(pts.last(), pts.iter().rev().nth(1))?;
+    }
+    line.extend(pts.into_iter().map(|p| (p, None)));
+    line.append(&mut after);
+    Ok(line)
+}
+
 /// The law's point where the line passes the chain's end `end` (0 or 1) between its points `q`
 /// (whose sample is `from`) and `p`, by bisection. The foot on the chain runs on past the end along
 /// the tangent there, at another rate than along a curved chain, so the law has a corner at the
 /// end: a point straight between the samples to either side is off it. `None` where a point
 /// between gives no ball.
 fn passes(
-    sample: &impl Fn(Vec3) -> Result<std::result::Result<HoldPoint, HoldRefusal>>,
-    (q, from): (Vec3, HoldPoint),
-    p: Vec3,
+    sample: &impl Fn(Vec3, Option<Vec3>) -> Result<Sampled>,
+    ((q, q_past), from): (OnLine, HoldPoint),
+    (p, p_past): OnLine,
     end: f64,
 ) -> Result<Option<HoldPoint>> {
     let below = from.position < end;
@@ -344,7 +423,7 @@ fn passes(
     let mut found = None;
     for _ in 0..PASS_STEPS {
         let m = 0.5 * (a + b);
-        let Ok(at) = sample(q + (p - q) * m)? else {
+        let Ok(at) = sample(q + (p - q) * m, p_past.or(q_past))? else {
             return Ok(None);
         };
         if (at.position < end) == below {
@@ -637,8 +716,8 @@ fn position(k: &Kernel, parts: &[Part], c: Vec3, scale: f64) -> Result<Option<(f
 /// where they pass an end and carried on to an end they stop short of (module docs). `cut` says
 /// whether the line's first and last ends are where its surface ends: the round's section at the
 /// chain's end is square to the chain, so where the chain meets the surface's side at an angle
-/// the ball touches past that side, where there is no surface to hold it to. The law is carried
-/// on to that end of the chain however far it is.
+/// the ball touches past that side, where there is no surface to hold it to. Where the line could
+/// not be carried on past it ([`carried_on`]), the law is, straight, however far that end is.
 fn ends(
     mut samples: Vec<HoldPoint>,
     mut cut: [bool; 2],
