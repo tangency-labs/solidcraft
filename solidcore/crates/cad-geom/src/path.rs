@@ -401,7 +401,7 @@ impl PathSpan {
                 let far = if angle <= std::f64::consts::PI {
                     l0
                 } else {
-                    2.0 * a.dist(center)
+                    2.0 * len3(a - center)
                 };
                 if !(l0 > 0.0 && l1 > 0.0 && far * len3(gap) <= most * l0) {
                     return None;
