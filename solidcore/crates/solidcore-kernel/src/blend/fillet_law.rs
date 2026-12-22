@@ -19,7 +19,6 @@ mod arc_length;
 mod radii;
 
 pub use arc_length::ArcLengthMap;
-pub use radii::RadiusPath;
 
 /// One edge's share of a radius law, in order from the chosen end of the chain.
 #[derive(Clone, Copy, Debug)]
