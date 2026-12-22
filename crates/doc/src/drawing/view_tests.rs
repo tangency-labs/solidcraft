@@ -1258,6 +1258,34 @@ fn a_sections_label_reads_its_letter_twice_about_a_dash() {
     d.validate().unwrap();
 }
 
+/// A section saved by 0.69.0, its label's words the string `VIEW` every made label had, still reads
+/// `A-A` on the sheet and in every list (#22084): that word was never printed before a section's
+/// letters. Words of its own are, whatever the language, and another view's `VIEW` is.
+#[test]
+fn a_section_saved_before_built_in_words_reads_its_letters_alone() {
+    let mut saved = crate::drawing::tests::saved_by_0_69_0();
+    let sheet = saved["sheets"][0]["id"].clone();
+    saved["views"] = json!([
+        {"id": "1000000000001", "sheet": sheet, "kind": {"base": {"source": "0ev1rq4rt9cxc", "view": "front"}},
+         "place": {"at": [120.0, 150.0]}, "settings": {"scale": "1:2"}},
+        {"id": "1000000000002", "sheet": sheet, "place": {"at": [300.0, 150.0]},
+         "kind": {"section": {"parent": "1000000000001", "line": {"kind": "full", "points": [[-30.0, 5.0], [30.0, 5.0]], "arrows": "right"}}},
+         "label": {"letter": "A", "words": "VIEW", "scale_words": "SCALE"}},
+        {"id": "1000000000003", "sheet": sheet, "place": {"at": [120.0, 230.0]},
+         "kind": {"projected": {"parent": "1000000000001", "side": "above"}},
+         "label": {"letter": "B", "words": "VIEW", "scale_words": "SCALE"}}
+    ]);
+    let read = |saved: &Value| {
+        let d = Drawing::from_json(&saved.to_string()).unwrap();
+        let [cut, top] = ["1000000000002", "1000000000003"].map(|id| ids::decode(id).unwrap());
+        (d.label_text(cut, &english), d.view(cut).unwrap().called(&english), d.label_text(top, &english))
+    };
+    let some = |text: &str| Some(text.to_string());
+    assert_eq!(read(&saved), (some("A-A"), some("A-A"), some("VIEW B")));
+    saved["views"][1]["label"]["words"] = json!("CUT");
+    assert_eq!(read(&saved), (some("CUT A-A"), some("CUT A-A"), some("VIEW B")));
+}
+
 /// A section view keeps its rules on reading: placed at a point, a line that keeps the cutting line's
 /// rules, a parent the drawing has, no unknown field.
 #[test]

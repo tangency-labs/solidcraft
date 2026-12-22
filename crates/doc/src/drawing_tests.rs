@@ -144,6 +144,13 @@ pub(crate) fn plate() -> Drawing {
     d
 }
 
+/// The drawing SolidCraft 0.69.0 saved (`asme-zone-strip-0.69.0.sc`), as its file has it: one ANSI B
+/// sheet with the built-in title block and the part template's words over two of its cells.
+pub(crate) fn saved_by_0_69_0() -> Value {
+    let design: Value = serde_json::from_str(include_str!("../../engine/src/tests/fixtures/asme-zone-strip-0.69.0.sc")).unwrap();
+    design["drawings"][0].clone()
+}
+
 /// One A4 sheet that documents nothing, no sources: the base the caps grow from.
 fn bare() -> Drawing {
     let a4 = drawing_sheet::Sheet::standard(PaperSize::A4, Orientation::Landscape);

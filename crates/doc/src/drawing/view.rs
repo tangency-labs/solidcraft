@@ -184,6 +184,8 @@ pub const MAX_LETTERS: usize = 3;
 /// The built-in message a new label prints before its letter (`VIEW` in English), in its drawing's
 /// language as a new parts list's headings are, until typed over.
 pub const VIEW_WORDS: &str = "drawing.paper.view_label.view";
+/// What a label made before its words were a message saved in their place.
+const SAVED_VIEW_WORDS: &str = "VIEW";
 /// The built-in message a detail view's label prints before its letter when made (`DETAIL`).
 pub const DETAIL_WORDS: &str = "drawing.paper.view_label.detail";
 /// The built-in message a new label prints before its scale (`SCALE`).
@@ -237,7 +239,7 @@ impl ViewLabel {
     /// their words were built-in messages (#19884): what the drawing format's v2 step gives an older
     /// drawing's views, whose words it saved in English. That step's output never changes.
     pub fn new(letter: String) -> ViewLabel {
-        ViewLabel { words: PaperText::typed("VIEW"), scale_words: PaperText::typed("SCALE"), ..ViewLabel::given(letter) }
+        ViewLabel { words: PaperText::typed(SAVED_VIEW_WORDS), scale_words: PaperText::typed("SCALE"), ..ViewLabel::given(letter) }
     }
 }
 
@@ -756,7 +758,9 @@ impl View {
     pub fn called(&self, words: &dyn Fn(&PaperText) -> Cow<'_, str>) -> Option<String> {
         let label = self.label.as_ref()?;
         let section = matches!(self.kind, ViewKind::Section { .. });
-        let printed = if section && label.words.message() == Some(VIEW_WORDS) { Cow::Borrowed("") } else { words(&label.words) };
+        // The words every made label has: the message now, the string itself in a drawing saved before.
+        let made = label.words.message() == Some(VIEW_WORDS) || label.words.typed_text() == Some(SAVED_VIEW_WORDS);
+        let printed = if section && made { Cow::Borrowed("") } else { words(&label.words) };
         let named = if section { format!("{}-{}", label.letter, label.letter) } else { label.letter.clone() };
         Some(if printed.is_empty() { named } else { format!("{printed} {named}") })
     }
