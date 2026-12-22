@@ -4536,12 +4536,22 @@ pub fn sector_classify_curve_on(
             inside = false;
         }
 
-        // were mostly done - unless on the first pass, or if any of the angles between
-        // tangents are less than 10 degrees, or if the dMinDist is less than tolerance
+        // were mostly done - unless on the first pass (away from a common point), or if any
+        // of the angles between tangents are less than 10 degrees, or if the dMinDist is
+        // less than tolerance
         let tol_factor = 20.0; // 2.0 is too small [B606 x-hatch] (But 50 is too big: prog_test)
         let ten_deg = 10.0 * PI / 180.0;
         let two_deg = 2.0 * PI / 180.0;
-        if count == 0
+        // Not upstream (#29866): where the edge uses and the curve leave one point, their
+        // tangents there bound the sector and place the curve in it exactly. Upstream
+        // stepped on from that first reading whatever the angles, up to samples 20
+        // tolerances apart: past a small circle's half turn, or off the end of a short
+        // edge onto a cone's apex, where the samples say nothing about the crossing. A
+        // block's underside cut a cone 1.05e-4 under its apex in a circle 1.575e-4 wide;
+        // the step of 1.6e-4 put the circle's end in the other sector, and the tip lost its
+        // seam.
+        let at_crossing = !input.on_singularity && first_max_dist < curve_zone_tol_3d / 1000.0;
+        if (count == 0 && !at_crossing)
             || ang_eu1_eu2 < ten_deg
             || ang_eu1_curve < ten_deg
             || ang_eu2_curve < ten_deg
