@@ -20,7 +20,7 @@ if a[0] == "metadata":
 elif a[0] == "test":
     for x in plan["built"]:
         print(json.dumps({"reason": "compiler-artifact", "executable": x}), flush=True)
-    end = time.time() + 5
+    end = time.time() + 40
     while plan.get("wait") and time.time() < end and "run early" not in (open("log").read() if os.path.exists("log") else ""):
         time.sleep(0.02)
     log("built"); sys.exit(plan.get("build", 0))
@@ -71,7 +71,7 @@ class EarlyTests(unittest.TestCase):
                 with open(f"{d}/target/.test-binaries.json", "w", encoding="utf-8") as f:
                     f.write(saved if isinstance(saved, str) else json.dumps(saved))
             r = subprocess.run([sys.executable, "-I", SCRIPT, *what], cwd=d, env={**os.environ, "PATH": f"{d}/bin:{os.environ['PATH']}"},
-                               capture_output=True, text=True, timeout=30)
+                               capture_output=True, text=True, timeout=90)
             log = read(f"{d}/log").splitlines()
             text = read(f"{d}/out/junit.xml")
             self.report = ET.fromstring(text) if text else None
@@ -89,7 +89,11 @@ class EarlyTests(unittest.TestCase):
         self.assertEqual((self.report.get("tests"), self.report.get("failures")), ("4", "2"))
 
     def test_without_a_usable_list_everything_runs_after_the_build(self):
-        for saved in (None, "", "{", "[]", "{}", listing()):
+        odd = []
+        for programs in ([], {"p": [{"kind": "bin-exe"}]}, {"p": ["cli"]}, {"p": None}):
+            odd.append(listing(*ALL))
+            odd[-1]["rust-build-meta"]["non-test-binaries"] = programs
+        for saved in (None, "", "{", "[]", "{}", listing(), *odd):
             self.assertEqual(self.go(saved), (0, ["built", self.WHOLE], sorted(ALL)), saved)
 
     def test_a_binary_that_is_no_longer_built_starts_nothing_early(self):

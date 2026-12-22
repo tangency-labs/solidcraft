@@ -55,11 +55,10 @@ def saved_list(path=LIST):
     try:
         with open(path, encoding="utf-8") as f:
             data = json.load(f)
-        data["rust-build-meta"]["target-directory"], data["rust-build-meta"]["non-test-binaries"]
-        paths = [b["binary-path"] for b in data["rust-binaries"].values()]
+        needed(data)  # reads every field the early part uses
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
         return None
-    return data if paths else None
+    return data if data["rust-binaries"] else None
 
 
 def part(data, keep):
