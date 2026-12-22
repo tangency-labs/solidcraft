@@ -286,7 +286,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
         }
         "ui.canvasVisible" | "ui.canvasLocked" => {
             // One `canvas.edit` for each canvas, merged into one undo step.
-            let (doc, mark) = (app.session.doc.clone(), crate::agent_chat::UndoMark::of(&app.session.undo));
+            let (doc, mark) = (app.session.doc.clone(), crate::undo_merge::UndoMark::of(&app.session.undo));
             for canvas in p.get("canvases").and_then(Value::as_array).into_iter().flatten() {
                 let mut params = p.clone();
                 if let Some(params) = params.as_object_mut() {
@@ -295,7 +295,7 @@ pub(crate) fn run(app: &mut SolveApp, item: &Item, p: &Value, bodies: &[String],
                 }
                 let _ = app.run("canvas.edit", params);
             }
-            crate::agent_chat::merge_undo(&mut app.session.undo, &doc, &mark, "Edit Canvas");
+            crate::undo_merge::merge_undo(&mut app.session.undo, &doc, &mark, "Edit Canvas");
         }
         "ui.editJoint" | "ui.editJointLimits" | "ui.driveJoint" | "ui.animateJoint" => {
             if let Some(id) = id_of(p, "joint") {
