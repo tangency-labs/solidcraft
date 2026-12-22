@@ -14733,6 +14733,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             if let FeatureKind::Fillet { style, .. } = &f.kind {
                 match style {
                     FilletStyle::Constant => {}
+                    FilletStyle::AcrossChamfer => {
+                        d.extra.insert("between_faces".into(), json!(true));
+                    }
                     FilletStyle::Curvature => {
                         d.extra.insert("type".into(), json!("curvature"));
                     }
@@ -14759,7 +14762,11 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
                                 d.extra.insert("knots".into(), json!(knots));
                                 d.extra.insert("radii".into(), json!(radii));
                             }
-                            FilletStyle::Constant | FilletStyle::Chord | FilletStyle::Curvature | FilletStyle::TwoDistance { .. } => {}
+                            FilletStyle::Constant
+                            | FilletStyle::AcrossChamfer
+                            | FilletStyle::Chord
+                            | FilletStyle::Curvature
+                            | FilletStyle::TwoDistance { .. } => {}
                         }
                         // The start was the first edge's last point: ends swapped.
                         let first_end = edges.first().and_then(|p| edge_pick(0, p.0)).and_then(|x| match x {
@@ -14828,7 +14835,9 @@ fn for_feature_filled(app: &SolveApp, id: u64, marker: Option<usize>) -> Option<
             if let FeatureKind::Fillet { faces, .. } = &f.kind
                 && let Some(input) = d.inputs.first_mut()
             {
-                for (i, face) in faces.iter().enumerate() {
+                // The third face is the saved bevel, never an additional user pick.
+                let count = if d.extra.contains_key("between_faces") { 2 } else { faces.len() };
+                for (i, face) in faces.iter().take(count).enumerate() {
                     if let Some(sel) = f
                         .face_names
                         .get(i)
