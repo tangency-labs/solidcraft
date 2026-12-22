@@ -142,6 +142,81 @@ impl FilletLaw {
     }
 }
 
+impl FilletLaw {
+    /// This law as one read off its edge (a hold line's, [`FilletLaw::hold_line_radii`]): the
+    /// radius at a point of the edge is the law's at the edge's own parameter there, never at the
+    /// share of its length ([`FilletLaw::along_arc_length`]), and past its curve's ends the law
+    /// runs on straight, at the value and slope it ends with, for the length of the curve and on.
+    ///
+    /// The trace of a round runs on past the ends of its edge by up to half its length and reads
+    /// the law there. A B-spline law otherwise runs on as the cubic of its end span: a span of a
+    /// sixteenth of the edge that bends the radius by a hundredth inside it bends it by
+    /// hundreds of times that half an edge further on, and the trace finds no round there.
+    ///
+    /// # Errors
+    /// Those of the curve's canonical form and of the continuation's construction.
+    pub fn measured_along_its_edge(mut self) -> Result<Self> {
+        self.measured = true;
+        let FilletLawKind::BSpline {
+            law_curve,
+            extended_law,
+        } = &mut self.kind
+        else {
+            return Ok(self);
+        };
+        let own = law_curve.canonical()?;
+        let degree = own.degree;
+        let length = law_curve.natural_interval().length();
+        let (Some(&lo), Some(&hi)) = (own.knots.first(), own.knots.last()) else {
+            return Ok(self);
+        };
+        let (Some(&after), Some(&before)) = (own.knots.get(1), own.knots.iter().rev().nth(1))
+        else {
+            return Ok(self);
+        };
+        let (cps, last) = (&own.control_points, own.control_points.len());
+        let (Some(first), Some(second)) = (cps.first(), cps.get(1)) else {
+            return Ok(self);
+        };
+        let (Some(end), Some(inner)) = (cps.last(), last.checked_sub(2).and_then(|i| cps.get(i)))
+        else {
+            return Ok(self);
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let part = |i: usize| i as f64 / degree as f64;
+        let (rises, leaves) = (
+            (*second - *first) * (1.0 / (part(1) * (after - lo))),
+            (*end - *inner) * (1.0 / (part(1) * (hi - before))),
+        );
+        let mut points = Vec::new();
+        for i in 0..degree {
+            points.push(*first - rises * (length * (1.0 - part(i))));
+        }
+        points.extend(cps.iter().copied());
+        for i in 1..=degree {
+            points.push(*end + leaves * (length * part(i)));
+        }
+        let mut knots = vec![lo - length];
+        knots.extend(own.knots.iter().copied());
+        knots.push(hi + length);
+        let mut mults = vec![degree + 1];
+        mults.extend(own.knot_multiplicities.iter().map(|&m| m.min(degree)));
+        mults.push(degree + 1);
+        *extended_law = Some(BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree,
+            control_points: &points,
+            form: BSplineCurveForm::Unspecified,
+            knot_multiplicities: &mults,
+            knots: &knots,
+            knot_type: KnotType::Unspecified,
+            weights: None,
+            trim: None,
+        })?);
+        Ok(self)
+    }
+}
+
 /// Each edge's share of the chain `path` (of `edges`, as [`chain_path`] gives it), in the
 /// chain's order: its parameter interval as the smooth sequence joins it, stretched so the
 /// joined curve's speed agrees where two edges meet ([`FilletLaw::chain_of_radii`]). `None`
@@ -299,6 +374,41 @@ mod tests {
         for reversed in [false, true] {
             let map = chain_law_map(0.25, 0.75, reversed).unwrap();
             assert_eq!(map.length(), 0.5);
+        }
+    }
+
+    /// On its edge a law read off it is the law itself, bit for bit; past either end it goes on
+    /// straight at the radius and slope it ends with, however far, whichever way it runs.
+    #[test]
+    fn a_measured_law_runs_on_straight_past_its_edge() {
+        // a cubic of two spans, the first a tenth of the edge
+        let knots = [0.0, 0.0, 0.0, 0.0, 0.1, 1.0, 1.0, 1.0, 1.0];
+        let radii = [2.0, 2.1, 3.0, 2.5, 2.0];
+        let edge = Extent1d::from_min_max(4.0, 8.0);
+        for reversed in [false, true] {
+            let plain = FilletLaw::of_radii(3, &knots, &radii, reversed).unwrap();
+            let mut own = plain.clone();
+            let mut law = plain.measured_along_its_edge().unwrap();
+            for i in 0..=20 {
+                let t = 4.0 + 0.2 * f64::from(i);
+                let (a, b) = (
+                    law.evaluate(t, &edge, false).unwrap(),
+                    own.evaluate(t, &edge, false).unwrap(),
+                );
+                assert_eq!(a, b, "on its edge it is the law, at {t}");
+            }
+            for (end, out) in [(4.0, -1.0), (8.0, 1.0)] {
+                let [r, slope, _] = own.evaluate(end, &edge, false).unwrap();
+                for past in [1e-3, 0.5, 2.0, 4.0, 9.0] {
+                    let [got, along, bend] = law.evaluate(end + out * past, &edge, false).unwrap();
+                    let want = r + slope * out * past;
+                    assert!(
+                        (got - want).abs() < 1e-11,
+                        "{past} past {end}: {got} {want}"
+                    );
+                    assert!((along - slope).abs() < 1e-11 && bend.abs() < 1e-9);
+                }
+            }
         }
     }
 

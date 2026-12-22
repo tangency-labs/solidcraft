@@ -89,6 +89,9 @@ pub struct FilletLaw {
     pub extended: Option<BSplineCurve>,
     /// Not upstream: the round the law builds ([`RoundSection::RollingBall`] by default).
     pub section: RoundSection,
+    /// Not upstream: the law was read off its edge, each radius at the edge's own parameter
+    /// ([`FilletLaw::measured_along_its_edge`]).
+    pub measured: bool,
 }
 
 impl FilletLaw {
@@ -102,6 +105,7 @@ impl FilletLaw {
             edge_arc_length: 0.0,
             extended: None,
             section: RoundSection::RollingBall,
+            measured: false,
         }
     }
 
