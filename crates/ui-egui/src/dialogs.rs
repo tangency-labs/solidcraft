@@ -8033,9 +8033,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     // lower half, so its first measure is of its contents and not of the room it was given.
     let along_bottom = crate::small_window::card_at_bottom(ctx.content_rect().width(), placement.width(), card_width(&d));
     let full_height = crate::ui_kit::Panel::last_full_height(ctx, window_id);
+    let gap = crate::ui_kit::Container::for_layout(app.ui.layout, crate::ui_kit::Surface::Feature).gap();
     let top = if along_bottom {
-        let gap = crate::ui_kit::Container::for_layout(app.ui.layout, crate::ui_kit::Surface::Feature).gap();
-        (placement.bottom() - gap - full_height.unwrap_or(f32::INFINITY)).max(placement.center().y)
+        crate::small_window::card_top(placement, gap, full_height)
     } else if takes_full_height(&d.kind) {
         crate::shell::content_rect(app, placement).top()
     } else {
@@ -8048,18 +8048,31 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let drag_key = side.dialog_offset_key();
     let moved = crate::frame::dock_offset_of(ctx, drag_key, d.opened);
-    let edge = egui::pos2(side.anchor_x(placement), top);
     let drag_bounds = crate::shell::tool_drag_rect(app, vp);
     // Endplate Connector's dialog ends above History (the shared bounds let a tool sheet cover it).
     let drag_bounds = if matches!(d.kind, Kind::EndPlate(_)) { crate::shell::bottom_readout_rect(app, drag_bounds) } else { drag_bounds };
+    // In a window too low for the card to show a field between its header and OK, it starts higher.
+    let low = ctx.content_rect().height() < crate::small_window::FULL_LAYOUT.y;
+    let roof = ctx.content_rect().top() + crate::app_bar::HEIGHT;
+    let raised = low.then(|| {
+        // The card ends above a history docked under it, as `height_bottom` below holds it.
+        let right = side.anchor_x(placement);
+        let left = if along_bottom { placement.left() } else { right - card_width(&d) };
+        let view = crate::shell::bottom_readout_under(app, drag_bounds, egui::Rangef::new(left, right));
+        crate::small_window::raised_top(top, view, roof, gap, full_height)
+    });
+    let raised = raised.filter(|raised| *raised < top.max(drag_bounds.top()));
+    let edge = egui::pos2(side.anchor_x(placement), raised.unwrap_or(top));
+    let drag_bounds = raised.map_or(drag_bounds, |top| drag_bounds.with_min_y(drag_bounds.top().min(top)));
     let dock_key = bar_dock_key(&d);
-    // A card along the bottom docks beside the navigation bar again only once the window is large
-    // enough, and it does not follow a drag.
-    let by_bar = if along_bottom { None } else { bar_docked(app, ctx, dock_key, window_id, drag_bounds, egui::vec2(card_width(&d), 300.0)) };
+    // A card along the bottom, or a raised one, docks beside the navigation bar again only once
+    // the window is large enough, and it does not follow a drag.
+    let placed_low = along_bottom || raised.is_some();
+    let by_bar = if placed_low { None } else { bar_docked(app, ctx, dock_key, window_id, drag_bounds, egui::vec2(card_width(&d), 300.0)) };
     let docked = by_bar.map_or(edge, |b| b.at);
     // Held level with the bar while it sits there; dragged, it moves as any dialog does.
     let card_room = by_bar.filter(|_| moved == egui::Vec2::ZERO).map_or(drag_bounds, |b| b.room);
-    let anchor = if along_bottom { edge } else { crate::frame::offset_anchor(docked, moved, drag_bounds, side) };
+    let anchor = if placed_low { edge } else { crate::frame::offset_anchor(docked, moved, drag_bounds, side) };
     let mut keep = true;
     let mut ok = false;
     let mut applied = false;
@@ -8296,8 +8309,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
         app.viewport.dialog_rect = response.filter(|_| painted).map(|r| r.response.rect);
         settle_bar_docked(ctx, by_bar, moved, app.viewport.dialog_rect);
-        // A card along the bottom stayed where it was, so where a drag let go of it docks nothing.
-        if !along_bottom && let (Some(by), Some(rect)) = (crate::frame::dock_dropped(ctx, drag_key), app.viewport.dialog_rect) {
+        // A card along the bottom, or a raised one, stayed where it was, so where a drag let go of
+        // it docks nothing.
+        if !placed_low && let (Some(by), Some(rect)) = (crate::frame::dock_dropped(ctx, drag_key), app.viewport.dialog_rect) {
             let offset = crate::frame::dock_offset_of(ctx, drag_key, d.opened);
             bar_drop(app, ctx, (dock_key, drag_key), drag_bounds, rect.translate(by), offset, docked - edge);
         }
@@ -8314,9 +8328,9 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         }
         app.viewport.corner_ok = ok_enabled;
     }
-    // A card on the bottom edge stood on last frame's height: when this frame's differs by more
-    // than a point, the next frame stands it on the edge again.
-    if along_bottom
+    // A card on the bottom edge, or a raised one, stood on last frame's height: when this frame's
+    // differs by more than a point, the next frame places it again.
+    if placed_low
         && let Some(now) = crate::ui_kit::Panel::last_full_height(ctx, window_id)
         && full_height.is_none_or(|before| (before - now).abs() > 1.0)
     {
