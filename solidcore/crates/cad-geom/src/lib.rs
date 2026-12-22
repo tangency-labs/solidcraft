@@ -17,6 +17,7 @@ pub mod annotation;
 pub mod arc_fit;
 pub mod arc_plane;
 pub mod axis_geom;
+pub mod bend_clearance;
 pub mod bezier;
 pub mod blend_groups;
 pub mod box2;

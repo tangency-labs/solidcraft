@@ -3690,6 +3690,11 @@ pub enum FeatureKind {
         /// can be the template for several sheets.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         keep_body: bool,
+        /// A bend beside a rip that runs away from it ends as near the corner as keeps the rule's
+        /// gap off the panels past the rip (`format/pending/convert-panel-clearance.rs`). Off in
+        /// designs from before it, which end the bend clear of the rip's whole plane.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        panel_clearance: bool,
     },
     /// Convert a body to sheet metal (#6748): every face of the body, a solid's or a surface
     /// body's, less the faces at `skip`, each a panel of the rule's thickness, however thin the
@@ -3721,6 +3726,11 @@ pub enum FeatureKind {
         /// can be the template for several sheets.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         keep_body: bool,
+        /// A bend beside a rip that runs away from it ends as near the corner as keeps the rule's
+        /// gap off the panels past the rip (`format/pending/convert-panel-clearance.rs`). Off in
+        /// designs from before it, which end the bend clear of the rip's whole plane.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        panel_clearance: bool,
     },
     /// Recognize sheet metal (#6748): a body that is sheet metal already (a shell, a plate, an
     /// imported part) becomes the rule's sheet. Its surface is the side of the face at `face`, or

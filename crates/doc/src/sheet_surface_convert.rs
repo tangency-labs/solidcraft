@@ -50,6 +50,7 @@
 //! (neither is developable), a bend on the edge of a roll, and a shell's face that meets the
 //! sheet at a sharp edge but is not a plane (it is left out).
 
+use cad_geom::bend_clearance::{BendSweep, Obstacle, clear_from, clear_start};
 use cad_geom::det::DetMath;
 use solidcraft_geom::prelude::*;
 use solidcraft_kernel::api::topology::TopoLoop;
@@ -154,6 +155,14 @@ pub fn corner_relief(shape: ReliefShape) -> CornerRelief {
 /// carries on along the bend: both ways are exact, to a rounding.
 const ALONGSIDE: f64 = 1.0 - 1e-9;
 
+/// A rip runs away from a bend where the cosine between its way out of the corner and the bend's
+/// own way from it is below minus this: a rip square to the bend does not, however it rounds.
+const RUNS_AWAY: f64 = 1e-6;
+
+/// How far (mm) the chords a panel's round edge is read by may stray from it, when a bend is kept
+/// off the panel: as much is added to the gap.
+const PANEL_CHORD: f64 = 0.01;
+
 /// Relief sizes below this (mm) are not cut, as on a flanged sheet.
 pub(crate) const MIN_RELIEF: f64 = 0.01;
 
@@ -192,6 +201,8 @@ pub struct SurfaceConversion {
     pieces: std::sync::OnceLock<Pieces>,
     origins: Vec<RegionOrigins>,
     rip_origins: Vec<Option<ConvertedEdge>>,
+    /// Its bends end as near a corner as their neighbouring panels allow (see `settle`).
+    pub(crate) panel_clearance: bool,
 }
 
 fn err<T>(msg: impl Into<String>) -> Result<T> {
@@ -1293,7 +1304,7 @@ enum Reading {
 /// one thickness is refused, naming the thicknesses found.
 pub fn measure_sheet_body(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], to_world: &crate::Mat) -> Result<SheetMeasure> {
     let plain = crate::sheet_plain_threads::plain_threads(mb);
-    match read_surfaces(plain.as_ref().map_or(mb, |(p, _)| p), None, &[], SheetFaces::Sheet { face, skip }, &[], false, to_world)? {
+    match read_surfaces(plain.as_ref().map_or(mb, |(p, _)| p), None, &[], SheetFaces::Sheet { face, skip }, &[], false, to_world, false)? {
         Reading::Measured(m) => Ok(m),
         Reading::Converted(_) => err("the body was converted, not measured"),
     }
@@ -1306,7 +1317,7 @@ pub fn measure_sheet_body(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], to_
 pub fn recognized_gap(mb: &ModelBody, face: Option<Vec3>, skip: &[Vec3], rule: ConvertRule, to_world: &crate::Mat) -> Option<f64> {
     let plain = crate::sheet_plain_threads::plain_threads(mb);
     let source = plain.as_ref().map_or(mb, |(p, _)| p);
-    match read_surfaces(source, Some(&|_| Ok(rule)), &[], SheetFaces::Sheet { face, skip }, &[], false, to_world) {
+    match read_surfaces(source, Some(&|_| Ok(rule)), &[], SheetFaces::Sheet { face, skip }, &[], false, to_world, false) {
         Ok(Reading::Converted(c)) => c.own_gap,
         _ => None,
     }
@@ -1330,7 +1341,25 @@ pub fn convert_surfaces(
     outward: bool,
     to_world: &crate::Mat,
 ) -> Result<SurfaceConversion> {
-    match read_surfaces(mb, Some(rule), bends, faces, engrave, outward, to_world)? {
+    match read_surfaces(mb, Some(rule), bends, faces, engrave, outward, to_world, true)? {
+        Reading::Converted(c) => Ok(*c),
+        Reading::Measured(_) => err("the body was measured, not converted"),
+    }
+}
+
+/// [`convert_surfaces`] as designs saved before `format/pending/convert-panel-clearance.rs` were
+/// converted: a bend beside a rip ends clear of the rip's whole plane, however far the panel past
+/// the rip reaches.
+pub(crate) fn convert_surfaces_as_before(
+    mb: &ModelBody,
+    rule: &dyn Fn(Option<f64>) -> Result<ConvertRule>,
+    bends: &[Vec3],
+    faces: SheetFaces,
+    engrave: &[Vec3],
+    outward: bool,
+    to_world: &crate::Mat,
+) -> Result<SurfaceConversion> {
+    match read_surfaces(mb, Some(rule), bends, faces, engrave, outward, to_world, false)? {
         Reading::Converted(c) => Ok(*c),
         Reading::Measured(_) => err("the body was measured, not converted"),
     }
@@ -1346,6 +1375,7 @@ fn read_surfaces(
     engrave: &[Vec3],
     outward: bool,
     to_world: &crate::Mat,
+    panel_clearance: bool,
 ) -> Result<Reading> {
     let at = |p: Vec3| at(crate::apply_point(to_world, p));
     let b = &mb.body;
@@ -2882,7 +2912,10 @@ fn read_surfaces(
         model.cuts.push(Cut { panel, region });
     }
     let reliefs = Reliefs::of(rule);
-    let mut notes = settle(&mut model, &places, &reliefs, &|_| None, &|_| None, &|_, _| false, tol, &at, &mut Vec::new())?;
+    // A body that is sheet metal already is read as it stands: only a conversion ends its bends by
+    // its panels.
+    let panel_clearance = panel_clearance && !recognizing;
+    let mut notes = settle(&mut model, &places, &reliefs, panel_clearance, &|_| None, &|_| None, &|_, _| false, tol, &at, &mut Vec::new())?;
     // Where walls round an opening were cut on its corners' diagonals, say so.
     if let Some((panel, corner)) = opening_corners.first() {
         let p = places.get(*panel).map_or(Vec3::default(), |place| place.point(corner.extend(0.0)));
@@ -3040,6 +3073,7 @@ fn read_surfaces(
         pieces: std::sync::OnceLock::new(),
         origins: panel_origins,
         rip_origins,
+        panel_clearance,
     };
     // Converting, each face takes the rule's thickness on its material's side, whatever lies
     // behind it, so two panels' material may meet (a thin block's two sides, each the rule's
@@ -3382,6 +3416,7 @@ pub(crate) fn settle(
     sheet: &mut Sheet,
     places: &[Rigid3],
     reliefs: &Reliefs,
+    panel_clearance: bool,
     chosen: &dyn Fn([usize; 2]) -> Option<(CornerRelief, f64)>,
     shaped: &dyn Fn(usize) -> Option<BendReliefShape>,
     butt: &dyn Fn(usize, bool) -> bool,
@@ -3414,26 +3449,40 @@ pub(crate) fn settle(
     // -1 its `b` side, from the rip's two panels). A rip that carries on along the bend's edge,
     // tangent to it, runs alongside the bend rather than across its end, and cuts nothing off it.
     // A mitre keeps the bend's metal as far off its plane as the panels it parts (two returns
-    // mitred at a corner, their bends meeting there, stay its gap apart).
-    let rip_cut = |b: &BendEdge, e: usize, side: &dyn Fn(usize, usize) -> Option<f64>| -> Option<f64> {
+    // mitred at a corner, their bends meeting there, stay its gap apart). With the cut come the
+    // least it can be, what the rips that don't run away from the bend take, and the widest gap
+    // of those that do (a lapped one's too): past a rip running away, the panel may end short of
+    // its plane beside the bend (see `clear_of_panels`).
+    let rip_cut = |b: &BendEdge, e: usize, side: &dyn Fn(usize, usize) -> Option<f64>| -> Option<(f64, f64, f64)> {
         let d = (b.ends[1] - b.ends[0]).normalized()?;
         let (v, into) = if e == 0 { (b.ends[0], d) } else { (b.ends[1], -d) };
         rips.iter()
             .filter_map(|(r, ends, planes, ways)| {
                 let end = ends.iter().position(|p| near(*p, v))?;
-                if ways.get(end).is_some_and(|w| w.dot(into).abs() > ALONGSIDE) {
+                let along = ways.get(end).map(|w| w.dot(into));
+                if along.is_some_and(|c| c.abs() > ALONGSIDE) {
                     return None;
                 }
+                // The rip's way runs along its edge from start to end: out of the corner at its
+                // start, into it at its end.
+                let away = along.is_some_and(|c| if end == 0 { c < -RUNS_AWAY } else { c > RUNS_AWAY });
                 let m = planes.get(end).copied().flatten()?;
                 let rip = sheet.joints.get(*r)?;
-                let gap = match &rip.kind {
-                    JointKind::Rip(Rip { lap: Lap::Miter { gap }, .. }) => *gap,
-                    _ => 0.0,
+                // The gap the plane's cut keeps (a mitre's), and the gap the rip asks for between
+                // its panels, a lapped one's too.
+                let (gap, asked) = match &rip.kind {
+                    JointKind::Rip(Rip { lap: Lap::Miter { gap }, .. }) => (*gap, *gap),
+                    JointKind::Rip(Rip { lap: Lap::Overlap { gap, .. }, .. }) => (0.0, *gap),
+                    _ => (0.0, 0.0),
                 };
-                Some((m * side(rip.a.panel, rip.b.panel)?, gap))
+                Some((m * side(rip.a.panel, rip.b.panel)?, gap, asked, away))
             })
-            .filter_map(|(m, gap)| bend_cut(v, into, m, b.normals, b.toward, b.radius, t, gap))
-            .reduce(f64::max)
+            .filter_map(|(m, gap, asked, away)| Some((bend_cut(v, into, m, b.normals, b.toward, b.radius, t, gap)?, asked, away)))
+            .fold(None, |found, (cut, asked, away)| {
+                let (most, least, widest) = found.unwrap_or((0.0, 0.0, 0.0));
+                let (held, gapped) = if away { (0.0, asked) } else { (cut, 0.0) };
+                Some((f64::max(most, cut), f64::max(least, held), f64::max(widest, gapped)))
+            })
     };
     for k in &found {
         let notched = || k.at.map(|a| (a, a, Relief::Notch));
@@ -3483,7 +3532,7 @@ pub(crate) fn settle(
                         None
                     }
                 };
-                if let Some(s) = rip_cut(b, *e, &side) {
+                if let Some((s, ..)) = rip_cut(b, *e, &side) {
                     let a = if *e == 0 { value.0.max(s) } else { value.0.min(b.len - s) };
                     value = (a, a, Relief::Notch);
                 }
@@ -3531,7 +3580,22 @@ pub(crate) fn settle(
                     None
                 }
             };
-            if let Some(s) = rip_cut(b, e, &side) {
+            if let Some((most, least, gap)) = rip_cut(b, e, &side) {
+                let s = if panel_clearance && most > least {
+                    // Where the sheet already has the end, square across the bend (a sheet not
+                    // settled yet has it at its corner).
+                    let now = match sheet.joints.get(b.joint) {
+                        Some(Joint { kind: JointKind::Bend(bend), .. }) => {
+                            let (near, far) =
+                                if e == 0 { (bend.ends.near.0, bend.ends.far.0) } else { (b.len - bend.ends.near.1, b.len - bend.ends.far.1) };
+                            ((near - far).abs() <= 1e-9).then_some(near)
+                        }
+                        _ => None,
+                    };
+                    clear_of_panels(sheet, places, &bent, (i, e), (least, most, now), gap, tol).unwrap_or(most)
+                } else {
+                    most
+                };
                 let a = if e == 0 { s } else { b.len - s };
                 if let Some(slot) = ends.get_mut(i).and_then(|x| x.get_mut(e)) {
                     *slot = (a, a, Relief::Notch);
@@ -3577,6 +3641,122 @@ pub(crate) fn settle(
     }
     sheet.corners = corners;
     Ok(notes)
+}
+
+/// How far past its own outline the flat may carry a panel that a lap runs past its edge, in
+/// times the largest cut of the panel's rips, `M`. Each rip's stretch is moved at most `M` off the
+/// outline, so two ends to be joined there are at most `2M` apart, and the layout carries their
+/// edges on at most 4 such distances (its miter limit) from an end: `M + 4 * 2M`.
+const LAP_REACH: f64 = 9.0;
+
+/// How far off panel `p` of `sheet` its rips' laps need a bend kept, past the gap its mitres keep:
+/// how much farther than `gap` the widest overlap asks, and how far past the panel's region the
+/// metal may run (see [`LAP_REACH`]). `None` where a lap's cut is not a length.
+fn lap_growth(sheet: &Sheet, p: usize, gap: f64) -> Option<f64> {
+    let (mut asked, mut cut, mut past) = (gap, 0.0_f64, 0.0_f64);
+    for joint in &sheet.joints {
+        let JointKind::Rip(rip) = &joint.kind else { continue };
+        for (panel, on_a) in [(joint.a.panel, true), (joint.b.panel, false)] {
+            if panel != p {
+                continue;
+            }
+            if let Lap::Overlap { gap, .. } = rip.lap {
+                asked = asked.max(gap);
+            }
+            for &turn in &rip.turns {
+                let (a, b) = rip.lap.cuts(turn, sheet.thickness);
+                let c = if on_a { a } else { b };
+                if !c.is_finite() {
+                    return None;
+                }
+                cut = cut.max(c.abs());
+                past = past.max(-c);
+            }
+        }
+    }
+    let carried = if past > 1e-9 { LAP_REACH * cut } else { 0.0 };
+    Some(asked - gap + carried)
+}
+
+/// How far from its corner end `e` of bend `i` of `bent` may start, from `least` up to `most`, and
+/// keep `gap` off what stands round it. The start it has, `now`, stays where it is in that range
+/// and clear, so that a sheet settled again ends its bends where it did, though a cut since has
+/// made room for a longer one; it moves where something has come too near. What stands round it is
+/// every panel but the two the bend joins, through the sheet's thickness and as far as its laps
+/// carry it, and every other bend. `None` where that can't be told: a panel that is not flat, a
+/// seam between the bend's own two panels, or no gap to keep. Every approximation here takes more
+/// room than the metal does, so a start found here is no nearer its corner than it safely can be.
+fn clear_of_panels(
+    sheet: &Sheet,
+    places: &[Rigid3],
+    bent: &[BendEdge],
+    (i, e): (usize, usize),
+    (least, most, now): (f64, f64, Option<f64>),
+    gap: f64,
+    tol: f64,
+) -> Option<f64> {
+    let t = sheet.thickness;
+    let b = bent.get(i)?;
+    let mine = |p: usize| p == b.a.panel || p == b.b.panel;
+    // A seam that parts the bend's own two panels, where the plane is all that keeps the bend off
+    // the other.
+    let held = sheet.joints.iter().any(|j| matches!(j.kind, JointKind::Rip(_)) && mine(j.a.panel) && mine(j.b.panel));
+    if !(gap > 0.0) || held {
+        return None;
+    }
+    let sweep = |x: &BendEdge, from: Vec3, to: Vec3| -> Option<BendSweep> {
+        let (axis, face, across, turn) = bend_section(from, x.normals, x.toward, x.radius, t)?;
+        Some(BendSweep { axis, face, across, turn, inner: x.radius, outer: x.radius + t, run: to - from })
+    };
+    let clearance = gap + PANEL_CHORD;
+    let mut obstacles = Vec::new();
+    for (p, panel) in sheet.panels.iter().enumerate() {
+        if mine(p) {
+            continue;
+        }
+        if panel.surface != Surface::Plane {
+            return None;
+        }
+        let place = places.get(p)?;
+        // A panel's material lies from its surface to the thickness along its frame.
+        let outline = panel.region.outer.polyline(PANEL_CHORD);
+        let points: Vec<Vec3> = outline.iter().flat_map(|q| [place.point(q.extend(0.0)), place.point(q.extend(t))]).collect();
+        // A panel with no material of its own is nothing to keep off.
+        if !points.is_empty() {
+            obstacles.push(Obstacle { points, clearance: clearance + lap_growth(sheet, p, gap)? });
+        }
+    }
+    for (j, joint) in sheet.joints.iter().enumerate() {
+        let JointKind::Bend(bend) = &joint.kind else { continue };
+        if j == b.joint {
+            continue;
+        }
+        let zone = [bend.ends.near.0, bend.ends.near.1, bend.ends.far.0, bend.ends.far.1];
+        if let Some(x) = bent.iter().find(|x| x.joint == j) {
+            // A free end's zone may run on past the edge's end (see `outline_ends`).
+            let past = [0.0, x.len].map(|end| outline_ends(sheet, x, bend, end, tol));
+            let (lo, hi) = past.iter().flat_map(|(n, f)| [n, f]).flatten().fold((0.0_f64, x.len), |(lo, hi), (s, _)| (lo.min(*s), hi.max(*s)));
+            let [start, end] = x.ends;
+            obstacles.push(Obstacle { points: sweep(x, start, end)?.hull(lo, hi)?, clearance });
+        } else {
+            // A hem, a fold or another bend anchored at its tangent lines, whose section isn't
+            // worked out here. Every point of its metal is within `r + t` of its axis, and so is
+            // the tangent line on either panel: the metal is within `2 (r + t)` of that line. The
+            // anchor lies the setback from it.
+            let place = places.get(joint.a.panel)?;
+            let (lo, hi) = zone.iter().fold((0.0_f64, bend.length), |(lo, hi), s| (lo.min(*s), hi.max(*s)));
+            let points = [lo, hi].map(|s| place.point((joint.a.origin + joint.a.dir * s).extend(0.0))).to_vec();
+            obstacles.push(Obstacle { points, clearance: clearance + 2.0 * (bend.radius + t) + bend.setback(t) });
+        }
+    }
+    let [start, end] = b.ends;
+    let (from, to) = if e == 0 { (start, end) } else { (end, start) };
+    let own = sweep(b, from, to)?;
+    // The end is stored as a length along the whole edge, which reads back a rounding off what was
+    // put there: within `tol` of the range is in it. What is kept is what is shown clear.
+    let kept =
+        now.filter(|s| (least - tol..=most + tol).contains(s)).map(|s| s.clamp(least, most)).filter(|&s| clear_from(&own, &obstacles, s, most));
+    Some(kept.unwrap_or_else(|| clear_start(&own, &obstacles, least, most)))
 }
 
 /// Where the flat `dev` of `sheet` is cut at each bend end a tear bend relief parts (`torn`, see
@@ -4342,6 +4522,11 @@ pub struct SurfaceSheet {
     /// The beads pressed into its planar panels (see `sheet_surface_bead`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub beads: Vec<crate::SurfaceBead>,
+    /// A bend beside a rip that runs away from it ends as near the corner as keeps the gap off the
+    /// sheet's other panels (see [`settle`]): the sheet of a conversion saved with that, false on
+    /// every other.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub panel_clearance: bool,
 }
 
 /// What a face of a sheet's body was made for, by its builder: the sheet's own structure, never a
@@ -4831,6 +5016,7 @@ impl SurfaceSheet {
             recipes,
             holes: Vec::new(),
             beads: Vec::new(),
+            panel_clearance: c.panel_clearance,
         };
         for (i, source) in c.origins.iter().enumerate() {
             sheet.remember_panel_origins(i, source.clone());
@@ -5069,6 +5255,7 @@ impl SurfaceSheet {
             recipes,
             holes: Vec::new(),
             beads: Vec::new(),
+            panel_clearance: false,
         };
         let solid = sheet.build()?;
         Ok((sheet, solid))
@@ -5889,7 +6076,8 @@ impl SurfaceSheet {
         let junctions = self.junctions.clone();
         let butt = move |joint: usize, at_end: bool| butts(&junctions, joint, at_end);
         let mut torn = Vec::new();
-        self.notes = settle(&mut self.sheet, &places, &self.reliefs, &chosen, &shaped, &butt, (reach * 1e-6).max(1e-6), &at, &mut torn)?;
+        let (reliefs, clearance, tol) = (&self.reliefs, self.panel_clearance, (reach * 1e-6).max(1e-6));
+        self.notes = settle(&mut self.sheet, &places, reliefs, clearance, &chosen, &shaped, &butt, tol, &at, &mut torn)?;
         self.torn = torn;
         Ok(())
     }
@@ -6832,5 +7020,113 @@ mod tests {
             let speedup = if after == 0 { "no edge read".to_string() } else { format!("{:.1}x", before as f64 / after as f64) };
             println!("| {name}: edge readings | {before} | {after} | {speedup} |");
         }
+    }
+}
+
+#[cfg(test)]
+mod settled_again_tests {
+    use super::*;
+
+    fn rect(x0: f64, x1: f64, y0: f64, y1: f64) -> Region2 {
+        Region2 { outer: Loop2::polygon(&[Vec2::new(x0, y0), Vec2::new(x1, y0), Vec2::new(x1, y1), Vec2::new(x0, y1)]), holes: Vec::new() }
+    }
+
+    /// A floor and a wall bent along X on an edge `length` long, the floor's far side slanting
+    /// away from the bend and ripped from a third panel that stands on it (drawn with no material
+    /// of its own). A fourth panel, free, lies across the bend's far end.
+    fn corner(length: f64, gap: f64) -> (Sheet, Vec<Rigid3>) {
+        let (x, y, z) = (Vec3::new(1.0, 0.0, 0.0), Vec3::new(0.0, 1.0, 0.0), Vec3::new(0.0, 0.0, 1.0));
+        let side = 10.0_f64.det_hypot(40.0);
+        let way = Vec2::new(10.0 / side, 40.0 / side);
+        let up = Vec3::new(way.x, way.y, 0.0);
+        let inward = Vec3::new(-way.y, way.x, 0.0);
+        let places = vec![
+            Rigid3 { x, y, z, shift: Vec3::default() },
+            Rigid3 { x, y: -z, z: y, shift: Vec3::default() },
+            Rigid3 { x: up, y: -z, z: inward, shift: x * length },
+            Rigid3 { x, y, z, shift: z * 2.0 },
+        ];
+        let panel = |region: Region2| Panel { name: String::new(), surface: Surface::Plane, region };
+        let floor = Region2 {
+            outer: Loop2::polygon(&[Vec2::new(0.0, 0.0), Vec2::new(length, 0.0), Vec2::new(length + 10.0, 40.0), Vec2::new(0.0, 40.0)]),
+            holes: Vec::new(),
+        };
+        let panels =
+            vec![panel(floor), panel(rect(0.0, length, -40.0, 0.0)), panel(Region2::default()), panel(rect(length - 40.0, length, 0.0, 9.0))];
+        let anchor = |panel: usize, origin: Vec2, dir: Vec2| Anchor { panel, origin, dir };
+        let along = Vec2::new(1.0, 0.0);
+        let bend = Bend {
+            angle: std::f64::consts::FRAC_PI_2,
+            radius: 5.0,
+            toward_material: true,
+            datum: Datum::Sharp,
+            length,
+            ends: ZoneEnds { near: (0.0, length), far: (0.0, length) },
+            tails: (Tail::Keep, Tail::Keep),
+            relief: (Relief::None, Relief::None),
+            k_factor: None,
+        };
+        let corner = Vec2::new(length, 0.0);
+        let rip = Rip {
+            edges: (vec![corner, corner + Vec2::new(10.0, 40.0)], vec![Vec2::default(), Vec2::new(side, 0.0)]),
+            curves: (Vec::new(), Vec::new()),
+            turns: vec![std::f64::consts::FRAC_PI_2; 2],
+            lap: Lap::Miter { gap },
+        };
+        let joints = vec![
+            Joint { a: anchor(0, Vec2::default(), along), b: anchor(1, Vec2::default(), along), kind: JointKind::Bend(bend) },
+            Joint { a: anchor(0, corner, way), b: anchor(2, Vec2::default(), along), kind: JointKind::Rip(rip) },
+        ];
+        (Sheet { thickness: 4.0, k_factor: 0.44, panels, joints, ..Sheet::default() }, places)
+    }
+
+    /// Settles `sheet` and gives where its bend ends, along its `a` anchor.
+    fn settled(sheet: &mut Sheet, places: &[Rigid3], gap: f64) -> f64 {
+        let reliefs = Reliefs { gap, corner: CornerRelief::Notch, corner_size: 8.0, width: 2.0, depth: 1.0, shape: BendReliefShape::Rectangular };
+        settle(sheet, places, &reliefs, true, &|_| None, &|_| None, &|_, _| false, 1e-6, &|_| String::new(), &mut Vec::new())
+            .unwrap_or_else(|e| panic!("{e}"));
+        match sheet.joints.first().map(|j| &j.kind) {
+            Some(JointKind::Bend(bend)) => bend.ends.near.1,
+            _ => panic!("no bend"),
+        }
+    }
+
+    /// #35576: a bend with nothing clear short of the rip's plane ends at the plane's setback, and
+    /// stays there when the panel that held it is trimmed and the sheet settled again. Stored as
+    /// `length - most`, the setback reads back a rounding above `most` for some lengths.
+    #[test]
+    fn a_bend_held_at_the_rips_plane_stays_there_when_the_panel_beside_it_is_trimmed() {
+        let mut rounded_up = 0;
+        for gap in [1.0, 1.1, 1.2, 1.3, 1.4] {
+            for length in [40.0, 100.0, 200.0, 400.0, 800.0, 1600.0, 3200.0] {
+                let (mut sheet, places) = corner(length, gap);
+                let held = settled(&mut sheet, &places, gap);
+                // The rip's plane's own setback, as `settle` works it out.
+                let (bent, rips) = in_space(&sheet, &places);
+                let (Some(b), Some(m)) = (bent.first(), rips.first().and_then(|r| r.2.first().copied().flatten())) else { panic!("no bend or rip") };
+                let [start, end] = b.ends;
+                let into = (start - end).normalized().unwrap_or_else(|| panic!("no edge"));
+                let most = bend_cut(end, into, m, b.normals, b.toward, b.radius, sheet.thickness, gap).unwrap_or_else(|| panic!("no cut"));
+                assert!((length - held - most).abs() < 1e-9, "{length}: ends at {held}, the plane's setback is {most}");
+                if length - held > most {
+                    rounded_up += 1;
+                }
+                // Trimmed clear of the bend's end, the panel leaves room to the corner.
+                let trimmed = rect(length - 40.0, length - 30.0, 0.0, 9.0);
+                let (mut fresh, _) = corner(length, gap);
+                for s in [&mut sheet, &mut fresh] {
+                    if let Some(p) = s.panels.get_mut(3) {
+                        p.region = trimmed.clone();
+                    }
+                }
+                let open = settled(&mut fresh, &places, gap);
+                assert!(open > held + 9.0, "{length}: {open} against {held}");
+                for _ in 0..5 {
+                    let again = settled(&mut sheet, &places, gap);
+                    assert!((again - held).abs() < 1e-9, "{length}: {again} from {held}");
+                }
+            }
+        }
+        assert!(rounded_up > 0, "no length read back above the plane's setback");
     }
 }

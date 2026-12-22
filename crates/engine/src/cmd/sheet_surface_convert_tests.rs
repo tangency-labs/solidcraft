@@ -1584,6 +1584,9 @@ fn a_conversion_saved_before_keeps_its_bend_ends() {
         assert!((bend_length(&mut old, angle) - was).abs() < 1e-9, "{angle}°: redefined");
         run(&mut old, "timeline.edit", json!({"feature": feature["id"].clone(), "set": {"bends": feature["bends"].clone()}}));
         assert!((bend_length(&mut old, angle) - was).abs() < 1e-9, "{angle}°: edited");
+        // No edit sets the mark: the design stays as it was saved.
+        run(&mut old, "timeline.edit", json!({"feature": feature["id"].clone(), "set": {"panel_clearance": true}}));
+        assert!((bend_length(&mut old, angle) - was).abs() < 1e-9, "{angle}°: the mark set by an edit");
         assert!(!old.doc.to_json().contains("panel_clearance"), "{angle}°: still saved as it was");
     }
 }
