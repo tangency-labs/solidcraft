@@ -2063,9 +2063,15 @@ fn overlapping_boxes_and_a_cut_profile() -> (Harness, u64) {
 /// A To Object cut through overlapping bodies can leave the unpicked body intact (#17323).
 #[test]
 fn extrude_cut_only_cuts_the_target_bodies_picked_in_the_dialog() {
-    for (through_all, picked, hidden_left) in [(false, false, false), (false, true, false), (true, true, false), (false, false, true)] {
+    for (through_all, picked, hidden_left, visible_only) in [
+        (false, false, false, false),
+        (false, true, false, false),
+        (true, true, false, false),
+        (false, false, true, false),
+        (false, false, true, true),
+    ] {
         let (mut h, sketch) = overlapping_boxes_and_a_cut_profile();
-        h.app.preferences.extrude_visible_targets = true;
+        h.app.preferences.extrude_visible_targets = visible_only;
         if hidden_left {
             h.app.session.visibility.hidden_bodies.push("Left".into());
         }
@@ -2084,7 +2090,7 @@ fn extrude_cut_only_cuts_the_target_bodies_picked_in_the_dialog() {
             }
         }
         h.frames(2);
-        let expected = if hidden_left { vec!["Right".to_owned()] } else { vec![] };
+        let expected = if hidden_left && visible_only { vec!["Right".to_owned()] } else { vec![] };
         assert_eq!(target_bodies(&h), Some(expected), "Cut shows Target Bodies");
         if picked {
             let d = h.app.dialog.as_mut().unwrap();
@@ -2095,7 +2101,7 @@ fn extrude_cut_only_cuts_the_target_bodies_picked_in_the_dialog() {
         let undo = h.app.session.undo.len();
         h.step(&json!({"widget":"OK"})).unwrap();
         assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
-        let right_only = picked || hidden_left;
+        let right_only = picked || (hidden_left && visible_only);
         let left_volume = if right_only { 8000.0 } else { 7400.0 };
         assert!((volume(&h, "Left") - left_volume).abs() < 1e-6);
         assert!((volume(&h, "Right") - 7400.0).abs() < 1e-6);

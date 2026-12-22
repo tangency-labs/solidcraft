@@ -176,10 +176,15 @@ fn offers_visible_targets(d: &Dialog) -> bool {
     d.editing.is_none() && matches!(d.kind, Kind::Extrude { operation: crate::op_auto::CUT | crate::op_auto::JOIN, .. })
 }
 
-/// Automatic modes only need the dropdown. Select Bodies reveals the usual body/feature
-/// picker under it, keeping the input's identity for picking and command construction.
+/// A Join can start with the profile's host and To Object bodies. Show those picks
+/// without marking them as manual, so they still follow the profile and extent.
+fn show_picker(auto: &AutoTargets) -> bool {
+    auto.by_hand || (!auto.added.is_empty() && auto.key.as_ref().is_some_and(|key| !key.visible_only))
+}
+
+/// Keep the input's identity for picking and command construction.
 pub(super) fn pick_label(d: &Dialog, label: &'static str) -> Option<&'static str> {
-    if label == TARGETS && offers_visible_targets(d) { d.auto_targets.by_hand.then_some("Bodies") } else { Some(label) }
+    if label == TARGETS && offers_visible_targets(d) { show_picker(&d.auto_targets).then_some("Bodies") } else { Some(label) }
 }
 
 /// Remember the automatic choice across extrusions. A set of picked bodies belongs to one feature.
@@ -187,10 +192,10 @@ pub(super) fn extrude_row(app: &mut SolveApp, d: &mut Dialog, host: &mut impl su
     if !offers_visible_targets(d) {
         return;
     }
-    const VISIBLE: usize = 0;
-    const ALL: usize = 1;
+    const ALL: usize = 0;
+    const VISIBLE: usize = 1;
     const SELECT: usize = 2;
-    let before = if d.auto_targets.by_hand {
+    let before = if show_picker(&d.auto_targets) {
         SELECT
     } else if d.auto_targets.cleared || !app.preferences.extrude_visible_targets {
         ALL
@@ -198,7 +203,7 @@ pub(super) fn extrude_row(app: &mut SolveApp, d: &mut Dialog, host: &mut impl su
         VISIBLE
     };
     let mut mode = before;
-    let options = [tr!("dialog.extrude_visible_targets"), tr!("ui.all"), tr!("dialog.extrude_select_targets")];
+    let options = [tr!("ui.all"), tr!("dialog.extrude_visible_targets"), tr!("dialog.extrude_select_targets")];
     host.show([crate::tool_form::Field::choice("ex_targets", TARGETS, &mut mode, &options)
         .target("dialog:Target Bodies")
         .with_help(tr!("dialog.extrude_visible_targets_tip"))
@@ -218,6 +223,8 @@ pub(super) fn extrude_row(app: &mut SolveApp, d: &mut Dialog, host: &mut impl su
         d.active = at;
     } else {
         app.preferences.extrude_visible_targets = mode == VISIBLE;
+        // An explicit All clears even the host of a face Join for this feature.
+        d.auto_targets.cleared = mode == ALL;
         if d.active == at {
             d.active = 0;
         }
@@ -251,28 +258,23 @@ fn cut_scopes(s: &Session, picks: &[Sel]) -> Vec<(Option<String>, Vec<String>)> 
     sources.into_iter().zip(targets).collect()
 }
 
-/// The bodies Target Bodies fill in with ([`sync`]), and among them each side's To body
-/// ([`TO_PICKS`]).
-/// - Nothing picked to make the material from yet: none (All), until a face or profile says
-///   which body.
-/// - A Join from a face or a sketch on a shown body's face: that body; an Extrude's Join To
-///   Object adds the bodies its sides run to (#6424, #24929), each once.
-/// - Visible Bodies Only otherwise starts with the visible bodies if any are hidden.
-///   OK stores the names, so showing a body later cannot add it to the feature.
-fn default_targets(s: &Session, d: &Dialog, key: &TargetsKey) -> (Vec<String>, [Option<String>; 2]) {
-    if d.inputs.first().is_none_or(|i| i.items.is_empty()) {
-        return (Vec::new(), [None, None]);
-    }
-    // Bodies named as participants take part instead of any default.
+/// A feature without a profile waits for one. Named participants take precedence
+/// over both the profile's host and a visibility filter.
+fn uses_default_targets(s: &Session, d: &Dialog) -> bool {
     let edited = d.editing.and_then(|(id, _)| s.doc.feature(id));
-    if edited.is_some_and(|f| !f.participants.is_empty()) || d.extra.get("participants").and_then(Value::as_array).is_some_and(|p| !p.is_empty()) {
+    d.inputs.first().is_some_and(|i| !i.items.is_empty())
+        && edited.is_none_or(|f| f.participants.is_empty())
+        && d.extra.get("participants").and_then(Value::as_array).is_none_or(Vec::is_empty)
+}
+
+/// A Join from a face or a sketch on a shown body's face takes its host. An Extrude
+/// also takes the bodies its sides run to, each once (#6424, #24929). Otherwise
+/// start at All. [`sync`] applies the optional visibility filter to that scope.
+fn default_targets(s: &Session, d: &Dialog, operation: usize) -> (Vec<String>, [Option<String>; 2]) {
+    if !uses_default_targets(s, d) {
         return (Vec::new(), [None, None]);
     }
-    // All is explicit even on a face: the Join must not narrow back to the profile's host.
-    if offers_visible_targets(d) && !key.visible_only {
-        return (Vec::new(), [None, None]);
-    }
-    if key.operation == crate::op_auto::JOIN
+    if operation == crate::op_auto::JOIN
         && let Some(body) = profile_body(s, d)
     {
         let mut wanted = vec![body];
@@ -287,11 +289,6 @@ fn default_targets(s: &Session, d: &Dialog, key: &TargetsKey) -> (Vec<String>, [
             }
         }
         return (wanted, to);
-    }
-    if key.visible_only
-        && let Some(shown) = &key.shown
-    {
-        return (shown.clone(), [None, None]);
     }
     (Vec::new(), [None, None])
 }
@@ -361,7 +358,15 @@ pub(crate) fn sync(app: &SolveApp, d: &mut Dialog) {
         if d.auto_targets.key.as_ref() == Some(&key) && items == d.auto_targets.added {
             return;
         }
-        let (wanted, to) = default_targets(s, d, &key);
+        let (mut wanted, to) = default_targets(s, d, operation);
+        // Only narrow All. A Join with a profile host keeps its automatic picks.
+        if visible_only
+            && wanted.is_empty()
+            && uses_default_targets(s, d)
+            && let Some(shown) = &key.shown
+        {
+            wanted.clone_from(shown);
+        }
         if let Some(input) = d.inputs.get_mut(at) {
             input.items = wanted.iter().map(|name| Sel::Body { name: name.clone() }).collect();
         }

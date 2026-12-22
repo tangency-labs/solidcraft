@@ -718,6 +718,8 @@ fn choosing_all_explicitly_cuts_hidden_bodies_too() {
     h.frames(2);
     h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Profile { sketch: floor, index: 0 }];
     set_operation(&mut h, 2);
+    assert_eq!(extrude_params(&h)["all_bodies_touched"], true);
+    choose_targets(&mut h, "Visible Bodies Only");
     assert_eq!(target_bodies(dialog(&h)), ["Base"]);
     choose_targets(&mut h, "All");
     assert!(target_bodies(dialog(&h)).is_empty());
@@ -858,25 +860,67 @@ fn choose_targets(h: &mut Harness, mode: &str) {
 }
 
 #[test]
-fn extrude_target_dropdown_defaults_to_visible_and_remembers_all() {
+fn extrude_target_dropdown_defaults_to_all_and_remembers_visible() {
     let mut h = join_to_scene();
-    assert!(h.app.preferences.extrude_visible_targets);
+    assert!(!h.app.preferences.extrude_visible_targets);
     h.app.run("browser.visibility", json!({"items":["Target"],"visible":false})).unwrap();
     set_operation(&mut h, crate::op_auto::CUT);
+    assert_eq!(extrude_params(&h)["all_bodies_touched"], true);
+    choose_targets(&mut h, "Visible Bodies Only");
+    assert_eq!(extrude_params(&h)["targets"], json!(["Base"]));
+    let saved = serde_json::to_value(&h.app.preferences).unwrap();
+    h.app.preferences = serde_json::from_value(saved).unwrap();
+    h.app.dialog = None;
+    let sketch = floor_sketch(&mut h);
+    h.app.session.selection = vec![Sel::Profile { sketch, index: 0 }];
+    h.app.start("solid.extrude");
+    set_operation(&mut h, crate::op_auto::JOIN);
+    assert!(h.app.preferences.extrude_visible_targets);
+    assert_eq!(extrude_params(&h)["targets"], json!(["Base"]));
+    choose_targets(&mut h, "All");
+    assert!(!h.app.preferences.extrude_visible_targets);
+    assert_eq!(extrude_params(&h)["all_bodies_touched"], true);
+}
+
+#[test]
+fn extrude_face_join_defaults_to_host_until_all_is_chosen() {
+    let mut h = join_to_scene();
     assert_eq!(extrude_params(&h)["targets"], json!(["Base"]));
     choose_targets(&mut h, "All");
     assert_eq!(extrude_params(&h)["all_bodies_touched"], true);
-    let saved = serde_json::to_value(&h.app.preferences).unwrap();
-    h.app.preferences = serde_json::from_value(saved).unwrap();
     h.app.dialog = None;
     let sketch = h.app.session.doc.find_feature("Top").unwrap().id;
     h.app.session.selection = vec![Sel::Profile { sketch, index: 0 }];
     h.app.start("solid.extrude");
     set_operation(&mut h, crate::op_auto::JOIN);
-    assert_eq!(extrude_params(&h)["all_bodies_touched"], true);
-    choose_targets(&mut h, "Visible Bodies Only");
-    assert!(h.app.preferences.extrude_visible_targets);
     assert_eq!(extrude_params(&h)["targets"], json!(["Base"]));
+}
+
+/// The hidden-body notice in #28521 reads the completed preview. Switching scopes
+/// must update that same set of replaced bodies before OK.
+#[test]
+fn extrude_join_preview_follows_the_target_dropdown() {
+    let mut h = join_to_scene();
+    h.app.dialog = None;
+    h.app.run("browser.visibility", json!({"items":["Target"],"visible":false})).unwrap();
+    let sketch = floor_sketch(&mut h);
+    h.app.session.selection = vec![Sel::Profile { sketch, index: 0 }];
+    h.app.start("solid.extrude");
+    let Kind::Extrude { distance, direction, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!("extrude") };
+    *distance = "70 mm".into();
+    *direction = 0;
+    set_operation(&mut h, crate::op_auto::JOIN);
+    for mode in [None, Some("Visible Bodies Only"), Some("All")] {
+        if let Some(choice) = mode {
+            choose_targets(&mut h, choice);
+        }
+        h.settle();
+        h.frames_after_preview(3);
+        assert_eq!(h.app.preview.answer(), Some(Ok(())), "{mode:?}");
+        let replaced = h.app.preview.effective_replaced();
+        assert!(replaced.iter().any(|b| b == "Base"), "{mode:?}: {replaced:?}");
+        assert_eq!(replaced.iter().any(|b| b == "Target"), mode != Some("Visible Bodies Only"), "{mode:?}: {replaced:?}");
+    }
 }
 
 #[test]
@@ -893,7 +937,7 @@ fn extrude_select_bodies_never_falls_back_to_all_when_empty() {
     h.step(&json!({"click":{"handle":"dialog:clear:Bodies"}})).unwrap();
     h.frames(3);
     assert!(apply_commands(&h.app, dialog(&h)).is_err());
-    assert!(h.app.preferences.extrude_visible_targets);
+    assert!(!h.app.preferences.extrude_visible_targets);
     choose_targets(&mut h, "All");
     assert_eq!(extrude_params(&h)["all_bodies_touched"], true);
 }

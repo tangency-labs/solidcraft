@@ -125,17 +125,21 @@ because it replaces a face of its source body, and neither does a Form with Unwe
 still to finish.
 
 In a new Extrude **Cut** or **Join**, open **Target Bodies** under **Operation**.
+A Cut or a Join from a free sketch starts at **All**. A Join from a face or a sketch
+on a visible body starts with that body selected. **To Object** adds the bodies the
+extrusion runs to. Those picks follow the profile and extent until you change them.
 
-- **Visible Bodies Only** is the default. Hiding a component or folder excludes the bodies
-  inside it. A Join from a visible face starts with the body it belongs to. When cutting
-  faces in different parts, each cut stays in its own part. If a part has no visible
-  target, show one to continue. Showing a hidden body after OK leaves the result unchanged.
 - **All** includes hidden bodies. A Join joins every body it touches or intersects and a
-  Cut cuts every body it intersects, each time the model rebuilds.
-- **Select Bodies** opens the body picker for this feature. Pick at least one body.
-  Clearing the selection leaves the picker open.
+  Cut cuts every body it intersects, each time the model rebuilds. Choose **All** to
+  clear the automatic picks for a Join from a face.
+- **Visible Bodies Only** excludes bodies hidden directly or by a component or folder.
+  A Join from a visible face still starts with its host. When cutting faces in different
+  parts, each cut stays in its own part. If a part has no visible target, show one to
+  continue. Showing a hidden body after OK leaves the result unchanged.
+- **Select Bodies** opens the body picker for this feature. When you choose this mode,
+  pick at least one body. Clearing your selection leaves the picker open.
 
-SolidCraft remembers the last choice between **Visible Bodies Only** and **All** for
+SolidCraft remembers the last choice between **All** and **Visible Bodies Only** for
 new extrusions. Editing an existing feature shows its stored targets or **All** if it
 stored none.
 

@@ -524,7 +524,6 @@ fn ok_runs_what_the_check_chose() {
 #[test]
 fn hidden_bodies_take_no_part() {
     let mut h = cube();
-    h.app.preferences.extrude_visible_targets = true;
     h.app.run("solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 0], "body_name": "Other"})).unwrap();
     h.app.run("browser.visibility", json!({"items": ["Base"], "visible": false})).unwrap();
     // A block on the hidden cube: apart from what is shown.
@@ -532,11 +531,9 @@ fn hidden_bodies_take_no_part() {
     h.step(&json!({"start": "solid.extrude"})).unwrap();
     checked(&mut h);
     assert_eq!(op(&mut h), NEW, "the hidden cube is not joined");
-    // Choose Join and explicitly clear the visible targets to join the hidden cube too.
+    // Join picked by hand, its Target Bodies left at All, joins every body it touches: the
+    // hidden cube too. The automatic choice alone goes by what is shown.
     pick(&mut h, JOIN);
-    checked(&mut h);
-    assert_eq!(crate::dialogs::targets::bodies(h.app.dialog.as_ref().unwrap()), Some(vec!["Other".into()]));
-    crate::dialogs::targets::clear(h.app.dialog.as_mut().unwrap());
     ok(&mut h);
     let st = h.app.session.model.state();
     let volume = st.body("Base").map(|b| solidcraft_engine::doc::kernel::measure(&b.body).unwrap().volume);
@@ -553,7 +550,6 @@ fn hidden_bodies_take_no_part() {
 #[test]
 fn extrude_cut_at_all_leaves_a_mesh_as_it_is() {
     let mut h = Harness::new();
-    h.app.preferences.extrude_visible_targets = true;
     let path = h.dir.join("scan.obj");
     std::fs::write(&path, "v 0 0 0\nv 4 0 0\nv 0 4 0\nf 1 2 3\n").unwrap();
     let scan = h.app.run("file.insert_mesh", json!({"path": path})).unwrap();
@@ -572,10 +568,8 @@ fn extrude_cut_at_all_leaves_a_mesh_as_it_is() {
             *auto_op = false;
         }
     }
-    checked(&mut h);
-    assert_eq!(crate::dialogs::targets::bodies(h.app.dialog.as_ref().unwrap()), Some(vec!["Block".into()]));
-    // Explicit All still skips the mesh when a solid is cut.
-    crate::dialogs::targets::clear(h.app.dialog.as_mut().unwrap());
+    // Target Bodies at All: every body the cut touches, hidden or not, and a cut that touches a
+    // solid leaves a mesh as it is.
     let cmds = crate::dialogs::apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap();
     assert_eq!(cmds[0].1["all_bodies_touched"], json!(true));
     ok(&mut h);
