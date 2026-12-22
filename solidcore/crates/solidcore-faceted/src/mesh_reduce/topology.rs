@@ -35,10 +35,10 @@ pub(super) fn same_normal_direction(a: [f64; 3], b: [f64; 3]) -> bool {
     })
 }
 
-/// Normalized topology. Retained facet slots keep their original order and winding.
 /// Indices and, when given, corner normals after zero-area seals were retiled.
 pub(super) type Retiled = (Vec<u32>, Option<Vec<[f64; 3]>>);
 
+/// Normalized topology. Retained facet slots keep their original order and winding.
 #[derive(Debug)]
 pub(super) struct PreparedTopology {
     /// Vertices that never move: on a boundary, a normal seam, an uncertain edge,
@@ -208,10 +208,32 @@ impl Feature {
 /// Validate topology and mark endpoints of boundary, sharp and normal-seam edges.
 /// A vertex with exactly two sharp edges and no other feature edge lies inside a
 /// crease: it is not protected but may only slide along that crease.
+///
+/// Zero-area facets are dropped first, as they always were, so every mesh that
+/// reduced that way keeps its result. Only when dropping them would open a
+/// sealed edge (`MeshReductionBoundarySeal`) are the seals retiled into their
+/// neighbours instead (`retile_split_seals`).
 pub(super) fn validate_with_cancel(
     indices: &[u32],
     positions: &[[f64; 3]],
     corner_normals: Option<&[[f64; 3]]>,
+    cancel: &mut impl FnMut() -> bool,
+) -> Result<PreparedTopology> {
+    match prepare(indices, positions, corner_normals, false, cancel) {
+        Err(SolidError::MeshReductionBoundarySeal { .. }) => {
+            prepare(indices, positions, corner_normals, true, cancel)
+        }
+        result => result,
+    }
+}
+
+/// One pass of `validate_with_cancel`: with `retile` false, zero-area facets
+/// are dropped; with it true, those that seal a split edge are retiled first.
+fn prepare(
+    indices: &[u32],
+    positions: &[[f64; 3]],
+    corner_normals: Option<&[[f64; 3]]>,
+    retile: bool,
     cancel: &mut impl FnMut() -> bool,
 ) -> Result<PreparedTopology> {
     if indices.len() % 3 != 0 {
@@ -297,7 +319,7 @@ pub(super) fn validate_with_cancel(
         .and_then(|removed| removed.checked_sub(removed_degenerate_triangles))
         .ok_or_else(|| invariant("invalid normalized triangle accounting"))?;
     let mut retiled = None;
-    if !degenerate_faces.is_empty() {
+    if retile && !degenerate_faces.is_empty() {
         let mut work = buffer(indices.len())?;
         work.extend_from_slice(indices);
         let mut work_normals = match corner_normals {
@@ -1130,6 +1152,107 @@ mod tests {
         assert_eq!(
             checks, 3,
             "cancelled sorting must not keep comparing records"
+        );
+    }
+
+    /// Grid cubes with split edges, seals, cracks, holes, fans of slivers along
+    /// a border and repeated or loose slivers. Wherever dropping the zero-area
+    /// facets succeeds, the topology is exactly that of dropping them, so the
+    /// reduction is the one it always was; only a `MeshReductionBoundarySeal`
+    /// refusal reaches the retiling.
+    #[test]
+    fn meshes_that_reduce_by_dropping_slivers_keep_that_result() {
+        use super::super::tests::grid_cube;
+        use super::prepare;
+        use crate::error::SolidError;
+
+        let mut state = 0x5EED_3399u64;
+        let mut next = |n: usize| {
+            state = state
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (state >> 33) as usize % n
+        };
+        let (mut dropped_ok, mut differs, mut retiled) = (0, 0, 0);
+        for _ in 0..40 {
+            let (mut positions, mut indices) = grid_cube(4);
+            let point = |positions: &mut Vec<[f64; 3]>, a: u32, b: u32, t: f64| {
+                let [pa, pb] = [positions[a as usize], positions[b as usize]];
+                positions.push([0, 1, 2].map(|k| pa[k] + (pb[k] - pa[k]) * t));
+                positions.len() as u32 - 1
+            };
+            let mut slivers = Vec::new();
+            for _ in 0..=next(3) {
+                let faces = indices.len() / 3;
+                let t = next(faces);
+                let [a, b, c] = [0, 1, 2].map(|k| indices[3 * t + k]);
+                match next(6) {
+                    // Split a-b at its middle, sealed by (a, b, m) or not.
+                    op @ (0 | 1) => {
+                        let m = point(&mut positions, a, b, 0.5);
+                        indices.splice(3 * t..3 * t + 3, [a, m, c, m, b, c]);
+                        if op == 0 {
+                            slivers.extend([a, b, m]);
+                        }
+                    }
+                    // A hole.
+                    2 => {
+                        indices.drain(3 * t..3 * t + 3);
+                    }
+                    // A border along a-b with a fan of slivers on it.
+                    3 => {
+                        let across = (0..faces).find(|&f| {
+                            let tri = &indices[3 * f..3 * f + 3];
+                            (0..3).any(|k| tri[k] == b && tri[(k + 1) % 3] == a)
+                        });
+                        if let Some(f) = across {
+                            indices.drain(3 * f..3 * f + 3);
+                        }
+                        let m1 = point(&mut positions, a, b, 0.375);
+                        let m2 = point(&mut positions, a, b, 0.75);
+                        slivers.extend([b, a, m1, a, m2, m1, m1, m2, b]);
+                    }
+                    // The last sliver again.
+                    4 => {
+                        if let Some(last) = slivers.len().checked_sub(3) {
+                            let copy: Vec<u32> = slivers[last..].to_vec();
+                            slivers.extend(copy);
+                        }
+                    }
+                    // A loose sliver off the surface.
+                    _ => {
+                        let base = positions.len() as u32;
+                        positions.extend([[9., 9., 9.], [10., 10., 10.], [11., 11., 11.]]);
+                        slivers.extend([base, base + 2, base + 1]);
+                    }
+                }
+            }
+            indices.extend(slivers);
+            let main = prepare(&indices, &positions, None, false, &mut || false);
+            let chosen = validate_with_cancel(&indices, &positions, None, &mut || false);
+            if let Err(SolidError::MeshReductionBoundarySeal { .. }) = &main {
+                let first = prepare(&indices, &positions, None, true, &mut || false);
+                assert_eq!(format!("{chosen:?}"), format!("{first:?}"));
+                retiled += usize::from(chosen.is_ok());
+            } else {
+                assert_eq!(format!("{chosen:?}"), format!("{main:?}"));
+                if let Ok(topology) = &main {
+                    assert!(topology.retiled.is_none());
+                    if topology.removed_degenerate_triangles > 0 {
+                        dropped_ok += 1;
+                        let first = prepare(&indices, &positions, None, true, &mut || false);
+                        differs += usize::from(format!("{first:?}") != format!("{main:?}"));
+                    }
+                }
+            }
+        }
+        eprintln!("dropped {dropped_ok} (retiling first differs on {differs}), retiled {retiled}");
+        // The grid reaches every branch: meshes that reduce with slivers
+        // dropped, some of which retiling first would have changed, and meshes
+        // only retiling lets through.
+        assert!(
+            dropped_ok > 0 && differs > 0 && retiled > 0,
+            "{dropped_ok} {differs} {retiled}"
         );
     }
 }

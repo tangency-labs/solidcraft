@@ -1375,6 +1375,30 @@ mod tests {
     }
 
     #[test]
+    fn zero_area_triangles_dropped_from_an_open_mesh_are_not_retiled() {
+        let positions = [
+            [0., 0., 64.],
+            [24., 24., 64.],
+            [64., 64., 64.],
+            [48., 48., 64.],
+            [0., 64., 64.],
+        ];
+        // One triangle (0, 2, 4) with three zero-area ones along its edge 0-2.
+        // The first, (0, 1, 2), could cut it at 1, but its other edges are
+        // paired only with the other two slivers. Dropping all three leaves
+        // the open mesh whole, so they are dropped and nothing is cut.
+        let indices = [0, 1, 2, 0, 3, 1, 0, 2, 4, 1, 3, 2];
+        let result = reduce_mesh(&positions, &indices, None, 3).unwrap();
+        assert!(!result.closed);
+        assert_eq!(result.removed_degenerate_triangles, 3);
+        assert_eq!(result.reduced_triangles, 1);
+        assert_eq!(result.indices.len(), 3);
+        let [a, b, c] = [0, 1, 2].map(|k| result.positions[result.indices[k] as usize]);
+        let cross = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]);
+        assert_eq!(cross.abs() / 2.0, 2048.0);
+    }
+
+    #[test]
     fn retiled_corner_normal_stays_finite_between_extreme_opposite_normals() {
         let positions = [
             [0., 0., 0.],
@@ -1686,7 +1710,7 @@ mod tests {
     }
 
     // A closed n-by-n-by-n cube whose six faces are welded square grids.
-    fn grid_cube(n: u32) -> (Vec<[f64; 3]>, Vec<u32>) {
+    pub(super) fn grid_cube(n: u32) -> (Vec<[f64; 3]>, Vec<u32>) {
         let mut positions = Vec::new();
         let mut index = std::collections::HashMap::new();
         let mut indices = Vec::new();
