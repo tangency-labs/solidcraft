@@ -498,6 +498,12 @@ the new walls meet the round at the requested slope. It extends those walls to t
 adds the missing material and keeps the part on the far side of the plane. The contact lines
 move when you edit the angle. At 0° they follow the silhouette.
 
+Use a version that supports **Tangent** to edit and export the design. If an older version
+offers **Undo** because it kept the saved shape, close without saving and reopen the original
+in a supporting version. Saving the recovered shape can leave a fixed copy at the end of
+History. If you already saved it, go back to the version before recovery and check that
+changing the draft angle changes the final body before exporting.
+
 Use the outer cylindrical faces of a convex, uniform extrusion with a line-and-arc profile,
 a whole sphere or a ring torus. Pull perpendicular to the plane, across the extrusion or
 along the ring axis. Other shapes, including freeform faces, are refused. Scripts can set

@@ -10,7 +10,7 @@ use std::f64::consts::FRAC_PI_2;
 use cad_values::{Loop2, Plane, Region2, Seg2, Vec2, Vec3};
 
 use crate::det;
-use crate::plate_layout::{PARALLEL, line_crossings, seg_length};
+use crate::plate_layout::{PARALLEL, line_crossings, seg_length, seg_piece};
 use crate::prelude::*;
 
 /// Unit pull, in either sense of the plane normal.
@@ -97,7 +97,11 @@ fn flank(outer: &Loop2, contact: Contact, tol: f64) -> Option<Loop2> {
         .enumerate()
         .find(|(_, s)| matches!(s, Seg2::Arc { .. }) && s.distance_to(point) <= tol)?;
     let t = arc.closest_param(point);
-    let run = std::iter::once(arc.part(t, 1.0))
+    // At a seam one interval is empty. Nearby contacts need the actual parameter,
+    // since split_at would move the endpoint away from the tangent wall.
+    let run = (t < 1.0)
+        .then(|| seg_piece(arc, t, 1.0))
+        .into_iter()
         .chain(
             path.segs
                 .iter()
@@ -106,7 +110,7 @@ fn flank(outer: &Loop2, contact: Contact, tol: f64) -> Option<Loop2> {
                 .take(path.segs.len() - 1)
                 .copied(),
         )
-        .chain(std::iter::once(arc.part(0.0, t)));
+        .chain((t > 0.0).then(|| seg_piece(arc, 0.0, t)));
     let mut kept = Vec::new();
     let mut met = false;
     for mut seg in run {
@@ -125,7 +129,10 @@ fn flank(outer: &Loop2, contact: Contact, tol: f64) -> Option<Loop2> {
             };
             let Some(cut) = hit else { continue };
             met = true;
-            seg = seg.part(cut, 1.0);
+            if cut >= 1.0 {
+                continue;
+            }
+            seg = seg_piece(&seg, cut, 1.0);
         }
         // A flat bottom and its extension make a single face.
         if kept.is_empty()

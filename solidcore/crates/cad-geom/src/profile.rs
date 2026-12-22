@@ -1613,6 +1613,27 @@ mod tests {
     }
 
     #[test]
+    fn tangent_draft_meets_the_wall_at_and_near_the_circle_seam() {
+        use crate::tangent_draft::{contacts, fill};
+        let center = Vec2::new(0.0, 10.0);
+        let tol = 1e-9;
+        // At zero draft the vertical walls meet the ends of the upper semicircle.
+        // Moving the seam by 5e-10 radians leaves a 5e-9 mm piece, longer than tol.
+        for seam in [PI, 0.0, PI - 5e-10, PI + 5e-10, 1.5 * PI] {
+            let mut section = solid(Loop2::circle_from(center, 10.0, seam));
+            let lines = contacts(&section.outer, center, 10.0, 0.0, tol);
+            assert_eq!(lines.len(), 2);
+            fill(&mut section, &lines, tol).unwrap();
+            let edges = &section.outer.segs;
+            for (a, b) in edges.iter().zip(edges.iter().cycle().skip(1)) {
+                let gap = a.end().distance(b.start());
+                assert!(gap <= tol, "seam {seam}, gap {gap}");
+            }
+            assert!((section.area() - (200.0 + 50.0 * PI)).abs() < 1e-9);
+        }
+    }
+
+    #[test]
     fn tangent_draft_of_one_corner_stops_at_the_flat_base() {
         use crate::tangent_draft::{contacts, fill};
         let c = Vec2::new(4.0, 3.0);
