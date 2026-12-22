@@ -1299,6 +1299,29 @@ fn distance_angle_chamfer_builds_around_a_slanted_rounded_pocket_mouth() {
     }
 }
 
+/// `chamfer-slanted-hole-mouth-0.69.0.sc` was saved by the 0.69.0 release: a 40 x 40 x 20 block
+/// with a radius 6 hole through it, tilted 30 degrees, and a 0.5 mm, 45 degree chamfer round the
+/// hole's oval mouth. No wall there is a plane, so the angle is measured where the wall is
+/// narrowest, wherever the oval's vertices lie (#25530). The reference section that a mouth of
+/// differing plane walls shares (#29740) leaves it alone: the design rebuilds as it was saved.
+#[cfg(feature = "solidcore")]
+#[test]
+fn a_distance_angle_chamfer_on_an_oval_mouth_saved_by_0_69_0_rebuilds_as_saved() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-slanted-hole-mouth-0.69.0.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let saved = volume(&mut opened);
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(!said.contains("came out differently"), "{said}");
+    // The same mouth chamfered afresh, so the comparison does not rest on the saved result.
+    run(&mut opened, "timeline.delete", json!({"feature": "Chamfer1"}));
+    let point = [3.0, 6.0, 0.0];
+    let reply = run(&mut opened, "solid.chamfer", json!({"edges": [point], "distance": 0.5, "angle": "45 deg", "body": "Block"}));
+    assert!(reply["warning"].is_null(), "{reply}");
+    let fresh = volume(&mut opened);
+    assert!((fresh - saved).abs() <= saved * 1e-9, "{fresh} vs {saved}");
+}
+
 /// The design of `rounded-rim-over-a-hole-0.67.1.sc` (#33635): a disc of radius 20, 10 thick,
 /// a hole of radius 0.5 at (18.5, 0) cut 2 down from the top, and the top rim rounded 3. The
 /// hole stands inside the round's band (the round's face reaches 17 from the axis), and its

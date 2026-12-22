@@ -1,1 +1,1 @@
-blend: distance-and-angle chamfers share a planar reference section across tangent chains with different wall wedges (#29740)
+blend: a distance-and-angle chamfer on a tangent chain whose planar walls have different wedges, refused before, shares the first picked edge's section (#29740)

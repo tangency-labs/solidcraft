@@ -80,10 +80,10 @@ or a law r(t).
   at each pair of support feet. The local tangent planes give the radius from their wedge and
   the requested distance. As the normals approach those of an adjacent planar strip, both
   constructions give the same radius and the same end chord.
-  A distance-and-angle chain uses the parameter midpoint of its first picked member as the
-  reference section. Its offsets stay constant across the chain, including planar members with
-  different wedges:
-  the setback and angle can differ on other walls. This is a limitation of the current
+  A distance-and-angle chain whose planar members have different wedges uses the parameter
+  midpoint of its first picked member as the reference section (any other chain keeps the wedge
+  above). Its offsets stay constant across the chain, so the setback and angle can differ on
+  other walls. This is a limitation of the current
   construction, not a distance-and-angle chamfer on every member. Holding the angle at
   each member requires varying the second setback through the curved members. For a
   distance-and-angle chain the station representation must retain the reference support

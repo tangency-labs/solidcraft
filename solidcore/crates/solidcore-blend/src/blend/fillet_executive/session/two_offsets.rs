@@ -1318,8 +1318,8 @@ impl FilletSession<'_> {
     /// folds ([`unfolded_wedge`]), so their rails meet where they run on into each
     /// other. If the planar wedges require different offsets, a symmetric chamfer on
     /// the intervening curved faces keeps its setback at every station. A distance-and-angle
-    /// chain uses its first picked member at its parameter midpoint as the reference
-    /// section for all its offsets, including a pick on a rounded corner.
+    /// chain of such planar wedges uses its first picked member at its parameter midpoint as
+    /// the reference section for all its offsets, including a pick on a rounded corner.
     /// The linear
     /// section joins its rails and the solver keeps the sizes: the
     /// chamfer's surface is its definition, the
@@ -1576,8 +1576,6 @@ impl FilletSession<'_> {
         }
         let target: &mut crate::Brep = &mut *self.objects.target;
         let chains = chains_among(k, target, edges, TANGENCY)?;
-        // Preserve the picked sections before closed chains select narrower wedges.
-        let midpoint_wedges = wedges.clone();
         // an edge of a closed chain with no planar edge of its size is measured where its
         // wedge is narrowest, not at its middle, which its vertices place (#25530); an open
         // chain keeps its middles, as before (its narrowest is a separate change)
@@ -1677,9 +1675,25 @@ impl FilletSession<'_> {
             // on_chain is built in that same index order. Thus its first member
             // is the first pick on this chain, even on a rounded corner. Use
             // that pick's parameter midpoint, never a traversal-chosen planar wall.
-            if uniform && matches!(size, ChamferSize::DistanceAngle { .. }) {
+            // Only where the chain's planar members need different offsets: any other chain
+            // has one offset that holds the size, or none planar and its narrowest wedge
+            // (#25530), and keeps the chamfer it always had.
+            if uniform
+                && matches!(size, ChamferSize::DistanceAngle { .. })
+                && on_chain
+                    .iter()
+                    .any(|&i| between_planes.get(i).copied().unwrap_or(false))
+                && planar_anchor_within_tolerance(
+                    &wedges,
+                    &between_planes,
+                    size,
+                    0.5 * target.tolerance(),
+                    alike,
+                )?
+                .is_none()
+            {
                 if let Some(&reference) = on_chain.first() {
-                    wedge = midpoint_wedges
+                    wedge = wedges
                         .get(reference)
                         .copied()
                         .ok_or_else(|| defect(OP_ALONG, ONE_PER_EDGE))?;
