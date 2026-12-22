@@ -1057,6 +1057,10 @@ pub(super) fn fillet_3d(s: &mut Session, p: &Value, cmd: &str, radius: &str, cor
         virtual_corners,
         moved_to_virtual_corner: moved,
         offset_released: Vec::new(),
+        // A 3D fillet refuses a radius that needs a whole line.
+        used_up_lines: Vec::new(),
+        released: Vec::new(),
+        warning: None,
         sketch: info,
         created: None,
         param_warnings: Vec::new(),
