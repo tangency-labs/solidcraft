@@ -104,7 +104,7 @@ pub enum RepairError {
 }
 
 /// What a repair did, and what it could not put right.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct RepairReport {
     /// Triangles of the mesh given.
     pub triangles_before: usize,
@@ -147,6 +147,14 @@ pub struct RepairReport {
     /// The input can be separated into consistently wound, edge-closed shells that share edges.
     /// Only reported after an unsuccessful repair; no shell separation was attempted.
     pub shells_sharing_edges: bool,
+    /// The input is one closed, consistently wound surface that touches itself along this many
+    /// edges (each of four facets, two running either way), and not shells sharing them: the
+    /// repair cannot close it, as the facets it takes off such an edge leave holes round it.
+    /// Only reported after an unsuccessful repair.
+    pub pinched_edges: usize,
+    /// The ends of the first edge the surface touches itself along ([`Self::pinched_edges`]),
+    /// the lower corner (by x, then y, then z) first, of the edge whose lower corner is lowest.
+    pub first_pinched_edge: Option<[V3; 2]>,
 }
 
 impl RepairReport {
@@ -219,7 +227,7 @@ pub fn repair(
         };
         let points = points.as_deref().unwrap_or(positions);
         match attempt(points, &given, cancelled)? {
-            Attempt::Done(repaired, given) => break Some((repaired, *given)),
+            Attempt::Done(repaired, given) => break Some((*repaired, *given)),
             Attempt::Lost(lost) => {
                 let mut out = vec![false; rest.len()];
                 for i in lost {
@@ -258,6 +266,12 @@ pub fn repair(
     {
         repaired.report.shells_sharing_edges =
             shells_sharing_edges(positions, triangles, cancelled)?;
+        if !repaired.report.shells_sharing_edges {
+            if let Some((count, first)) = pinched_edges(positions, triangles, cancelled)? {
+                repaired.report.pinched_edges = count;
+                repaired.report.first_pinched_edge = Some(first);
+            }
+        }
     }
     Ok(repaired)
 }
@@ -407,7 +421,7 @@ struct Given {
 /// What one round of the repair comes to.
 enum Attempt {
     /// The mesh repaired, and its facets as given with what the passes made of them.
-    Done(Repaired, Box<Given>),
+    Done(Box<Repaired>, Box<Given>),
     /// The triangles (by index into those given) of closed pieces the repair would erase.
     Lost(Vec<usize>),
 }
@@ -588,7 +602,10 @@ fn attempt(
         triangles: tris,
     };
     report.triangles_after = mesh.triangles.len();
-    Ok(Attempt::Done(Repaired { mesh, report }, Box::new(given)))
+    Ok(Attempt::Done(
+        Box::new(Repaired { mesh, report }),
+        Box::new(given),
+    ))
 }
 
 /// Steps 1 (after the weld) to 6 of the repair, once, on `tris` over `points`; the report adds
@@ -1930,6 +1947,120 @@ fn shells_sharing_edges(
         }
     }
     Ok(pairs.values().all(Option::is_none))
+}
+
+/// The edges along which `triangles` over `positions`, one closed surface, touches itself
+/// (#33929): with only exactly coincident corners made one, every edge has two facets running
+/// opposite ways, but these, which have four, two running each way. How many there are and the
+/// ends of the first ([`RepairReport::first_pinched_edge`]); `None` for any other input (an open
+/// edge, an edge of three or of more than four facets, facets wound against each other, a facet
+/// of no area or one given twice).
+fn pinched_edges(
+    positions: &[V3],
+    triangles: &[Tri],
+    cancelled: &dyn Fn() -> bool,
+) -> Result<Option<(usize, [V3; 2])>, RepairError> {
+    if cancelled() {
+        return Err(RepairError::Cancelled);
+    }
+    let same = same_points(positions)?;
+    // Each edge's facets running from its lower-numbered corner and back.
+    let mut uses = HashMap::<(u32, u32), [u8; 2]>::new();
+    uses.try_reserve(triangles.len().saturating_mul(3))
+        .map_err(|_| RepairError::Limit)?;
+    let mut facets = std::collections::HashSet::new();
+    facets
+        .try_reserve(triangles.len())
+        .map_err(|_| RepairError::Limit)?;
+    let mut welded = Vec::new();
+    welded
+        .try_reserve(triangles.len())
+        .map_err(|_| RepairError::Limit)?;
+    for (i, t) in triangles.iter().enumerate() {
+        if i % 1024 == 0 && cancelled() {
+            return Err(RepairError::Cancelled);
+        }
+        let t = t.map(|c| same.get(c as usize).copied().unwrap_or(c));
+        welded.push(t);
+        let [a, b, c] = t;
+        if area_vector(positions, a, b, c) == [0.0; 3] || !facets.insert(sorted_tri(t)) {
+            return Ok(None);
+        }
+        for (a, b) in sides(t) {
+            let count = uses.entry(key(a, b)).or_default();
+            let way = usize::from(a > b);
+            match count.get_mut(way) {
+                Some(n) if *n < 2 => *n += 1,
+                _ => return Ok(None),
+            }
+        }
+    }
+    let mut pinched = Vec::new();
+    for (&(a, b), &[forth, back]) in &uses {
+        match (forth, back) {
+            (1, 1) => {}
+            (2, 2) => pinched.push((a, b)),
+            _ => return Ok(None),
+        }
+    }
+    // One surface, not shells meeting along edges: its facets are all joined across edges of
+    // two facets (union-find, by facet).
+    let mut root: Vec<usize> = (0..welded.len()).collect();
+    let mut across = HashMap::<(u32, u32), usize>::new();
+    across
+        .try_reserve(welded.len().saturating_mul(2))
+        .map_err(|_| RepairError::Limit)?;
+    for (i, &t) in welded.iter().enumerate() {
+        if i % 1024 == 0 && cancelled() {
+            return Err(RepairError::Cancelled);
+        }
+        for (a, b) in sides(t) {
+            let k = key(a, b);
+            if uses.get(&k) != Some(&[1, 1]) {
+                continue;
+            }
+            if let Some(j) = across.remove(&k) {
+                let (ri, rj) = (find_root(&mut root, i), find_root(&mut root, j));
+                if let Some(r) = root.get_mut(ri) {
+                    *r = rj;
+                }
+            } else {
+                across.insert(k, i);
+            }
+        }
+    }
+    let one = find_root(&mut root, 0);
+    if (1..welded.len()).any(|i| find_root(&mut root, i) != one) {
+        return Ok(None);
+    }
+    let at = |c: u32| positions.get(c as usize).copied();
+    let first = pinched
+        .iter()
+        .filter_map(|&(a, b)| {
+            let (p, q) = (at(a)?, at(b)?);
+            Some(if cmp_point(&p, &q).is_le() {
+                [p, q]
+            } else {
+                [q, p]
+            })
+        })
+        .min_by(|x, y| cmp_point(&x[0], &y[0]).then_with(|| cmp_point(&x[1], &y[1])));
+    Ok(first.map(|first| (pinched.len(), first)))
+}
+
+/// The root of facet `i` in a union-find, halving the path on the way.
+fn find_root(root: &mut [usize], mut i: usize) -> usize {
+    while let Some(&up) = root.get(i) {
+        if up == i {
+            break;
+        }
+        let above = root.get(up).copied().unwrap_or(up);
+        if let Some(r) = root.get_mut(i) {
+            *r = above;
+        }
+        i = up;
+    }
+    i
 }
 
 /// Why the repair refuses when the weld does: a limit stays a limit (the weld could not reserve

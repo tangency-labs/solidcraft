@@ -76,7 +76,16 @@ fn after_changes(n: usize) -> (usize, f64, f64) {
         let t = Instant::now();
         h.frame();
         frame = frame.min(t.elapsed().as_secs_f64() * 1e3);
-        let after = h.app.frame_watch.steps().iter().filter(|(name, _)| *name == "the rest of the frame").map(|(_, ms)| *ms).sum::<f64>();
+        // What came after the viewport's scene: "the rest of the frame" used to be all of it, and
+        // is now cut in three (the view's overlays, the panels, the rest), so add them up.
+        let after = h
+            .app
+            .frame_watch
+            .steps()
+            .iter()
+            .filter(|(name, _)| ["viewport overlays", "panels", "the rest of the frame"].contains(name))
+            .map(|(_, ms)| *ms)
+            .sum::<f64>();
         rest = rest.min(after);
         h.frames(2);
     }

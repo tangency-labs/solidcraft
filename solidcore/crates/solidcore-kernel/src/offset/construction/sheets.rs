@@ -80,7 +80,7 @@ use crate::nurbs::nurbs_srf::decompose_srf;
 use crate::nurbs::srf_basic::Surface as Nurb;
 
 use super::bernstein::{
-    add3, add3_bounded, cross, cross_bounded, deriv_u3, deriv_u3_bounded, deriv_v3,
+    add3, add3_bounded, basis_table, cross, cross_bounded, deriv_u3, deriv_u3_bounded, deriv_v3,
     deriv_v3_bounded, div_v1_3, div_v1_3_bounded, dot, dot_bounded, eval3, flip_v3, mul3,
     mul3_bounded, restrict3, scale3, scale3_bounded, sub3, sub3_bounded, transpose_uv3, unbounded3,
     Bernstein2, Bernstein3, Binomials, Bounded, Bounded3, MAX_DEGREE,
@@ -284,10 +284,12 @@ type Patches = (Vec<f64>, Vec<f64>, Vec<Vec<Patch>>);
 /// The index of the span of `breaks` holding `x` (the last span at its end).
 fn span_of(breaks: &[f64], x: f64) -> usize {
     let last = breaks.len().saturating_sub(2);
+    // the first span whose end is past `x`, by bisection over the rising breakpoints (a big
+    // net's offset looks one up for each of its million points): the breakpoints after the
+    // first at or before `x` (all of them for a NaN), each of which starts a span before it
     breaks
-        .windows(2)
-        .position(|w| matches!(*w, [_, b] if x < b))
-        .unwrap_or(last)
+        .get(1..)
+        .map_or(0, |ends| ends.partition_point(|&b| b <= x || x.is_nan()))
         .min(last)
 }
 
@@ -944,7 +946,36 @@ fn point_and_normal_in(
         .point_and_normal(u, v)
 }
 
+/// `work(k, i)` for every `i` in `0..n`, in item order, or the first item's error: on threads
+/// beside each other where the kernel shares items out ([`crate::beside::work_beside`]), each
+/// item's counted work then added to `k`, else one after another on `k`, stopping at the first
+/// error. The items are independent (a row of a net's points, a row of its patches'
+/// certificates), so the answers are the same either way.
+fn each_beside<T: Send>(
+    k: &Kernel,
+    n: usize,
+    work: impl Fn(&Kernel, usize) -> Result<T> + Sync,
+) -> Result<Vec<T>> {
+    if n > 1 && !crate::beside::declines(k) {
+        if let Some(made) = crate::beside::work_beside(k, n, &work) {
+            return made
+                .into_iter()
+                .map(|(answer, counted)| {
+                    k.work_counters.add_counted(&counted);
+                    answer
+                })
+                .collect::<Vec<_>>()
+                .into_iter()
+                .collect();
+        }
+    }
+    (0..n).map(|i| work(k, i)).collect()
+}
+
 /// A rational patch's weight and its two first derivatives.
+/// A point and unit normal at each point of an `N` by `N` grid.
+type PointsAndNormals<const N: usize> = [[(Vec3, Vec3); N]; N];
+
 type WeightDerivs = (Bernstein2, Bernstein2, Bernstein2);
 
 /// What [`PatchEval::point_and_normal`] evaluates on one patch, made once per patch: the
@@ -1007,6 +1038,67 @@ impl PatchEval {
             range: patch.range,
             form,
         }
+    }
+
+    /// [`Self::point_and_normal`] at every `(us[i], vs[j])` of this patch, as `out[i][j]`, each
+    /// Bernstein form evaluated on the whole grid at once ([`Bernstein2::values_on`]) rather
+    /// than by de Casteljau at each point: the same values to a few ULPs. `None` for a patch
+    /// with a pole (its own limit form, point by point) or one whose form failed; the error
+    /// of a point whose normal vanishes.
+    fn points_and_normals_on<const N: usize>(
+        &self,
+        us: &[f64; N],
+        vs: &[f64; N],
+    ) -> Option<Result<PointsAndNormals<N>>> {
+        let Ok(PatchForm::Plain { p, pu, pv, w }) = self.form.as_ref() else {
+            return None;
+        };
+        let ss: [f64; N] =
+            core::array::from_fn(|i| local(self.range, us.get(i).copied().unwrap_or(0.0), 0.0).0);
+        let ts: [f64; N] =
+            core::array::from_fn(|j| local(self.range, 0.0, vs.get(j).copied().unwrap_or(0.0)).1);
+        let grid = |b: &Bernstein2| {
+            let (du, dv) = b.degrees();
+            b.values_on(&basis_table(du, &ss)?, &basis_table(dv, &ts)?)
+        };
+        let grid3 = |b: &Bernstein3| {
+            let [x, y, z] = b;
+            Some([grid(x)?, grid(y)?, grid(z)?])
+        };
+        let (gp, gu, gv) = (grid3(p)?, grid3(pu)?, grid3(pv)?);
+        let gw = match w {
+            None => None,
+            Some((w, wu, wdv)) => Some((grid(w)?, grid(wu)?, grid(wdv)?)),
+        };
+        let at3 = |g: &[[[f64; N]; N]; 3], i: usize, j: usize| {
+            let [x, y, z] = g;
+            let pick = |a: &[[f64; N]; N]| a.get(i).and_then(|r| r.get(j)).copied();
+            Some(Vec3::new(pick(x)?, pick(y)?, pick(z)?))
+        };
+        let at1 = |a: &[[f64; N]; N], i: usize, j: usize| a.get(i).and_then(|r| r.get(j)).copied();
+        let mut out = [[(Vec3::default(), Vec3::default()); N]; N];
+        for (i, row) in out.iter_mut().enumerate() {
+            for (j, slot) in row.iter_mut().enumerate() {
+                let (p, pu, pv) = (at3(&gp, i, j)?, at3(&gu, i, j)?, at3(&gv, i, j)?);
+                let (point, au, av) = match &gw {
+                    None => (p, pu, pv),
+                    Some((w, wu, wdv)) => {
+                        let (wv, wu, wdv) = (at1(w, i, j)?, at1(wu, i, j)?, at1(wdv, i, j)?);
+                        (p * (1.0 / wv), pu * wv - p * wu, pv * wv - p * wdv)
+                    }
+                };
+                let n = au.cross(av);
+                let len = n.length();
+                if !positive(len) {
+                    return Some(Err(SolidError::Degenerate {
+                        operation: OP,
+                        entity: None,
+                    }));
+                }
+                *slot = (point, n * (1.0 / len));
+            }
+        }
+        Some(Ok(out))
     }
 
     /// The point `S` and unit normal `n` (`S_u x S_v`, normalised) of the surface at `(u, v)`
@@ -1266,6 +1358,35 @@ pub fn seam_normals_within(s: &Nurb, along_u: bool, d: f64, tol: f64) -> Result<
         return Ok(false);
     };
     patches_meet(joint_pairs(&ps, along_u, last, 0)?, along_u, d, tol, &b)
+}
+
+/// Whether every interior joint of `s` at which its net is only `C0` in its parameter (a knot
+/// of multiplicity its degree) is proved tangent continuous closely enough that the offsets of
+/// its two sides by `d` meet within half of `tol` there ([`joint_meets`], the proof
+/// [`certified_offset`] gives such a joint): then the offset of `s` is one tangent continuous
+/// surface, and a net certified for it keeps that joint as its own `C0` knot, not a crease.
+/// `true` for a net with no such joint.
+///
+/// # Errors
+///
+/// Those of the Bezier decomposition and of the proof.
+pub fn c0_joints_meet(s: &Nurb, d: f64, tol: f64) -> Result<bool> {
+    if !d.is_finite() || !positive(tol) {
+        return Ok(false);
+    }
+    let b = Binomials::new();
+    let (p, q) = s.degrees();
+    let (_, u_mults) = breakpoints(s.u_knots(), p)?;
+    let (_, v_mults) = breakpoints(s.v_knots(), q)?;
+    let (_, _, ps) = patches(s)?;
+    for (mults, deg, along_u) in [(&u_mults, p, true), (&v_mults, q, false)] {
+        for (&m, at) in mults.iter().zip(1..) {
+            if m >= deg && !joint_meets(&ps, along_u, at, d, tol, &b)? {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Whether the boundary edge `side` of `s` (and when `d != 0`, its offset `S + d N`
@@ -2558,17 +2679,21 @@ fn prove_offset_net_bound(
     let gp = offset_patches(g)?;
     let (gub, _) = breakpoints(g.u_knots(), DEGREE)?;
     let (gvb, _) = breakpoints(g.v_knots(), DEGREE)?;
-    let mut worst: f64 = 0.0;
-    for (iu, row) in gp.iter().enumerate() {
-        let (Some(&a), Some(&bb)) = (gub.get(iu), gub.get(iu + 1)) else {
+    // each row of the net's patches folded on its own, a row per item (on threads beside each
+    // other: a big net has hundreds of thousands of patches), then the rows' folds: every
+    // patch's bound is `min(whole, quarters)` wherever it can raise the fold, so the largest
+    // is the same in any order of the patches
+    let rows = each_beside(k, gp.len(), |wk, iu| -> Result<f64> {
+        let (Some(row), Some(&a), Some(&bb)) = (gp.get(iu), gub.get(iu), gub.get(iu + 1)) else {
             return Err(invalid("net u breakpoint"));
         };
         let (a, bb) = (
             breakpoint_on_base(map[0], a, &ub),
             breakpoint_on_base(map[0], bb, &ub),
         );
+        let mut worst: f64 = 0.0;
         for (iv, gpatch) in row.iter().enumerate() {
-            k.check_cancelled(OP)?;
+            wk.check_cancelled(OP)?;
             let (Some(&c), Some(&e)) = (gvb.get(iv), gvb.get(iv + 1)) else {
                 return Err(invalid("net v breakpoint"));
             };
@@ -2597,8 +2722,9 @@ fn prove_offset_net_bound(
             let forms = error_forms_for_patch(spatch, [a, bb, c, e], gpatch, d, &b)?;
             worst = include_patch_bound(worst, forms.bound(d), || forms.quarter_bound(d).0);
         }
-    }
-    Ok(worst)
+        Ok(worst)
+    })?;
+    Ok(rows.into_iter().fold(0.0, f64::max))
 }
 
 /// A net breakpoint `x` at the base's parameter `a + scale x`, as [`offset_net_bound`] reads it:
@@ -2608,10 +2734,12 @@ fn prove_offset_net_bound(
 /// is the enclosure's middle.
 fn breakpoint_on_base((a, scale): AxisMap, x: f64, breaks: &[f64]) -> f64 {
     let at = Ivl::from(a) + Ivl::from(scale) * Ivl::from(x);
+    // the first breakpoint in the enclosure, by bisection over the rising breakpoints: the
+    // first at or past its low end, if that is within its high end
     breaks
-        .iter()
+        .get(breaks.partition_point(|&t| t < at.lo))
         .copied()
-        .find(|&t| at.lo <= t && t <= at.hi)
+        .filter(|&t| at.lo <= t && t <= at.hi)
         .unwrap_or(0.5 * (at.lo + at.hi))
 }
 
@@ -2640,7 +2768,40 @@ fn include_patch_bound(worst: f64, whole: f64, quarters: impl FnOnce() -> f64) -
 /// in [`MAX_ROUNDS`] rounds or [`MAX_SPANS`] spans (a pole, or a fold the regularity
 /// test let through).
 pub fn certified_offset(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<CertifiedOffset> {
-    offset_net(k, s, d, tol, Judge::Proved)
+    offset_net(k, s, d, tol, Judge::Proved, false)?.ok_or_else(|| invalid("an unbudgeted net"))
+}
+
+/// The most knots [`offset_net`] inserts in a direction of the base, at `tol`, before
+/// [`certified_offset_within`] and [`sampled_offset_within`] fit the net to their coarsest
+/// tolerance instead: eight for each of the base's spans there, and never fewer than
+/// [`RELAX_AFTER_MIN`]. A fit that needs more is one a tolerance far finer than its surface
+/// asks for drives (an imported degree-12 loft's 1.2 mm offset fitted to a file's 1e-7 mm took
+/// 866 × 512 spans); every other fit is the one [`certified_offset`] makes.
+const RELAX_AFTER_PER_SPAN: usize = 8;
+/// The least [`RELAX_AFTER_PER_SPAN`] budget, in knots per direction.
+const RELAX_AFTER_MIN: usize = 256;
+
+/// [`certified_offset`] at `tol`, unless its net needs more knots than its budget
+/// ([`RELAX_AFTER_PER_SPAN`]): then fitted again from the start at `coarsest` (where that
+/// is coarser), whose bound the net states. `coarsest` no finer than `tol`.
+///
+/// # Errors
+///
+/// Those of [`certified_offset`].
+pub fn certified_offset_within(
+    k: &Kernel,
+    s: &Nurb,
+    d: f64,
+    tol: f64,
+    coarsest: f64,
+) -> Result<CertifiedOffset> {
+    if coarsest > tol {
+        if let Some(made) = offset_net(k, s, d, tol, Judge::Proved, true)? {
+            return Ok(made);
+        }
+        return certified_offset(k, s, d, coarsest);
+    }
+    certified_offset(k, s, d, tol)
 }
 
 /// How [`offset_net`] judges each patch of a candidate net.
@@ -2673,10 +2834,190 @@ const SAMPLES: usize = 7;
 ///
 /// A cancel or an empty fuel tank; those of [`certified_offset`].
 pub fn sampled_offset(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<(CertifiedOffset, bool)> {
-    match offset_net(k, s, d, tol, Judge::Sampled) {
+    sampled_offset_within(k, s, d, tol, tol)
+}
+
+/// Whether the offset of `s` by `d`, sampled to `tol` ([`sampled_offset`]'s net), needs more
+/// knots than its budget ([`RELAX_AFTER_PER_SPAN`]): a runaway fit, which an offset gives a
+/// coarser tolerance before it builds anything ([`certified_offset_within`]). `false` where the
+/// net cannot be made (the offset's own construction then says why).
+///
+/// # Errors
+///
+/// A cancel or an empty fuel tank.
+pub fn offset_fit_runs_away(k: &Kernel, s: &Nurb, d: f64, tol: f64) -> Result<bool> {
+    match remembered_sampled_net(k, s, d, tol) {
+        Ok(made) => Ok(made.is_none()),
+        Err(e) if e.is_cancelled() || e.is_out_of_fuel() => Err(e),
+        Err(_) => Ok(false),
+    }
+}
+
+/// The most sampled nets [`SampledNetMemo`] keeps; it is emptied when full, so memory stays
+/// bounded (a net is a few hundred thousand numbers at most: the knot budget's).
+const MOST_SAMPLED_NETS: usize = 64;
+
+/// Not upstream (#33805): the budgeted sampled nets [`offset_fit_runs_away`] fitted, by the
+/// content of the base, the distance and the tolerance ([`sampled_net_key`]), `None` for one
+/// that ran past its budget. An offset detects a runaway fit on every spline face before it
+/// builds anything, and its build then samples the same net again ([`sampled_offset_within`]);
+/// this keeps the first. A hit is the net the fit computes, so clearing it changes no result,
+/// only speed. Off when [`Kernel::memoize_curve_caches`] is false.
+#[derive(Debug, Default)]
+pub struct SampledNetMemo {
+    entries: std::collections::HashMap<crate::geom::content::ContentId, Sampled>,
+    hits: u64,
+    misses: u64,
+}
+
+/// How many nets the kernel's [`SampledNetMemo`] holds, and its hits and misses so far.
+#[must_use]
+pub fn sampled_net_memo_stats(k: &Kernel) -> (usize, u64, u64) {
+    with_sampled_nets(k, |memo| (memo.entries.len(), memo.hits, memo.misses))
+}
+
+/// What [`SampledNetMemo`] keeps of one budgeted sampled fit.
+#[derive(Debug, Clone)]
+enum Sampled {
+    /// The net, within its budget.
+    Net(CertifiedOffset),
+    /// The fit ran past its budget.
+    RanAway,
+}
+
+impl Sampled {
+    fn of(made: Option<CertifiedOffset>) -> Self {
+        made.map_or(Self::RanAway, Self::Net)
+    }
+
+    fn net(self) -> Option<CertifiedOffset> {
+        match self {
+            Self::Net(made) => Some(made),
+            Self::RanAway => None,
+        }
+    }
+}
+
+/// The remembered fit for `key`, counted as a hit or a miss.
+fn remembered(k: &Kernel, key: crate::geom::content::ContentId) -> Option<Sampled> {
+    with_sampled_nets(k, |memo| {
+        let found = memo.entries.get(&key).cloned();
+        if found.is_some() {
+            memo.hits += 1;
+        } else {
+            memo.misses += 1;
+        }
+        found
+    })
+}
+
+/// `f` on the kernel's [`SampledNetMemo`], made empty where the kernel holds none yet (or a
+/// memo of another kind, which it replaces: either is only speed).
+fn with_sampled_nets<R>(k: &Kernel, f: impl FnOnce(&mut SampledNetMemo) -> R) -> R {
+    let mut slot = k
+        .caches
+        .layer_memo
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if !slot.as_ref().is_some_and(|m| m.is::<SampledNetMemo>()) {
+        *slot = Some(Box::new(SampledNetMemo::default()));
+    }
+    let mut fresh = SampledNetMemo::default();
+    let memo = slot
+        .as_mut()
+        .and_then(|m| m.downcast_mut::<SampledNetMemo>())
+        .unwrap_or(&mut fresh);
+    f(memo)
+}
+
+/// The digest of everything a sampled offset net reads: the base's degrees, knots and control
+/// points, the distance and the tolerance. The kernel's settings are not in it: the sampled fit
+/// reads none of them (only its stop and its workers), so a shell's executive, whose kernel
+/// context differs from the detection's, finds the net the detection fitted. `None` when the
+/// kernel keeps no memos ([`Kernel::memoize_curve_caches`]).
+fn sampled_net_key(
+    k: &Kernel,
+    s: &Nurb,
+    d: f64,
+    tol: f64,
+) -> Option<crate::geom::content::ContentId> {
+    use crate::geom::content::{Content, Digest};
+    if !k.memoize_curve_caches {
+        return None;
+    }
+    let mut g = Digest::new();
+    g.tag(0x5A4E_7E75);
+    let (p, q) = s.degrees();
+    g.usize(p);
+    g.usize(q);
+    g.f64s(s.u_knots());
+    g.f64s(s.v_knots());
+    let rows = s.cpts();
+    g.usize(rows.len());
+    for row in &rows {
+        row.as_slice().content(&mut g)?;
+    }
+    g.f64(d);
+    g.f64(tol);
+    Some(g.finish())
+}
+
+/// [`offset_net`] sampled at `tol` with its knot budget, remembered ([`SampledNetMemo`]).
+fn remembered_sampled_net(
+    k: &Kernel,
+    s: &Nurb,
+    d: f64,
+    tol: f64,
+) -> Result<Option<CertifiedOffset>> {
+    let key = sampled_net_key(k, s, d, tol);
+    if let Some(hit) = key.and_then(|key| remembered(k, key)) {
+        return Ok(hit.net());
+    }
+    let made = offset_net(k, s, d, tol, Judge::Sampled, true)?;
+    if let Some(key) = key {
+        let kept = Sampled::of(made.clone());
+        with_sampled_nets(k, |memo| {
+            if memo.entries.len() >= MOST_SAMPLED_NETS {
+                memo.entries.clear();
+            }
+            memo.entries.insert(key, kept);
+        });
+    }
+    Ok(made)
+}
+
+/// [`sampled_offset`] at `tol`, fitted again at `coarsest` where its net needs more knots
+/// than its budget, as [`certified_offset_within`].
+///
+/// # Errors
+///
+/// Those of [`sampled_offset`].
+pub fn sampled_offset_within(
+    k: &Kernel,
+    s: &Nurb,
+    d: f64,
+    tol: f64,
+    coarsest: f64,
+) -> Result<(CertifiedOffset, bool)> {
+    let budgeted = coarsest > tol;
+    // the net the runaway detection sampled at `tol` before the operation built anything
+    // ([`offset_fit_runs_away`]), taken again instead of fitted twice: a budgeted fit that
+    // stays in its budget is the unbudgeted one, bit for bit
+    let first = match sampled_net_key(k, s, d, tol).and_then(|key| remembered(k, key)) {
+        Some(Sampled::Net(made)) => Ok(Some(made)),
+        Some(Sampled::RanAway) if budgeted => Ok(None),
+        _ => offset_net(k, s, d, tol, Judge::Sampled, budgeted),
+    };
+    let sampled = match first {
+        Ok(Some(made)) => Ok(made),
+        Ok(None) => offset_net(k, s, d, coarsest, Judge::Sampled, false)
+            .and_then(|made| made.ok_or_else(|| invalid("an unbudgeted net"))),
+        Err(e) => Err(e),
+    };
+    match sampled {
         Ok(made) => Ok((made, true)),
         Err(e) if e.is_cancelled() || e.is_out_of_fuel() => Err(e),
-        Err(_) => Ok((certified_offset(k, s, d, tol)?, false)),
+        Err(_) => Ok((certified_offset_within(k, s, d, tol, coarsest)?, false)),
     }
 }
 
@@ -2704,17 +3045,58 @@ fn sampled_patch_bound(
     let [a, bb, c, e] = sub;
     #[allow(clippy::cast_precision_loss)] // SAMPLES is small
     let at = |i: usize| (i as f64 + 0.5) / SAMPLES as f64;
+    // the candidate patch at every sample at once (a tensor product of basis tables), where
+    // each of its coordinates is not of a degree the tables serve, at each sample alone
+    let ts: [f64; SAMPLES] = core::array::from_fn(at);
+    let [first, _, _] = gpatch;
+    let (du, dv) = first.degrees();
+    let candidate = basis_table(du, &ts)
+        .zip(basis_table(dv, &ts))
+        .and_then(|(bu, bv)| {
+            let [x, y, z] = gpatch;
+            Some([
+                x.values_on(&bu, &bv)?,
+                y.values_on(&bu, &bv)?,
+                z.values_on(&bu, &bv)?,
+            ])
+        });
+    // the base at every sample at once where they all lie on one plain patch of it (the net's
+    // breakpoints hold the base's, so its patches lie within the base's); else point by point
+    let us: [f64; SAMPLES] = core::array::from_fn(|i| a + (bb - a) * at(i));
+    let vs: [f64; SAMPLES] = core::array::from_fn(|j| c + (e - c) * at(j));
+    let one_span = |knots: &[f64], xs: &[f64; SAMPLES]| {
+        let first = span_of(knots, xs.first().copied().unwrap_or(0.0));
+        xs.iter()
+            .all(|&x| span_of(knots, x) == first)
+            .then_some(first)
+    };
+    let base = one_span(ub, &us)
+        .zip(one_span(vb, &vs))
+        .and_then(|(iu, iv)| evals.get(iu)?.get(iv))
+        .and_then(|pe| pe.points_and_normals_on(&us, &vs))
+        .transpose()?;
     let mut exact = [[Vec3::default(); SAMPLES]; SAMPLES];
     let mut worst: f64 = 0.0;
     for (i, row) in exact.iter_mut().enumerate() {
         let s = at(i);
-        let u = a + (bb - a) * s;
+        let u = us.get(i).copied().unwrap_or(a);
         for (j, o) in row.iter_mut().enumerate() {
             let t = at(j);
-            let v = c + (e - c) * t;
-            let (point, n) = point_and_normal_in(ub, vb, evals, u, v)?;
+            let v = vs.get(j).copied().unwrap_or(c);
+            let (point, n) = match base.as_ref().and_then(|g| g.get(i)?.get(j).copied()) {
+                Some(pn) => pn,
+                None => point_and_normal_in(ub, vb, evals, u, v)?,
+            };
             *o = point + n * d;
-            let gap = (eval3(gpatch, s, t) - *o).length();
+            let on = candidate
+                .as_ref()
+                .and_then(|[x, y, z]| {
+                    let at =
+                        |g: &[[f64; SAMPLES]; SAMPLES]| g.get(i).and_then(|r| r.get(j)).copied();
+                    Some(Vec3::new(at(x)?, at(y)?, at(z)?))
+                })
+                .unwrap_or_else(|| eval3(gpatch, s, t));
+            let gap = (on - *o).length();
             if !gap.is_finite() {
                 return Err(invalid("a sampled distance is finite"));
             }
@@ -2752,9 +3134,20 @@ fn sampled_patch_bound(
     Ok((bound, splits))
 }
 
+/// One patch of a candidate net as [`offset_net`] judges it: its bound, the splits it asks
+/// for, and (proved) its certificates.
+type Judged = (f64, [Option<f64>; 2], Option<PatchProof>);
+
 /// [`certified_offset`] and [`sampled_offset`]: the net refined until every patch is within
 /// `tol`, judged as `judge` says.
-fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<CertifiedOffset> {
+fn offset_net(
+    k: &Kernel,
+    s: &Nurb,
+    d: f64,
+    tol: f64,
+    judge: Judge,
+    budgeted: bool,
+) -> Result<Option<CertifiedOffset>> {
     if !positive(d.abs()) || !positive(tol) {
         return Err(invalid("a zero offset distance or tolerance"));
     }
@@ -2793,15 +3186,30 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
     }
     let mut extra_u: Vec<f64> = Vec::new();
     let mut extra_v: Vec<f64> = Vec::new();
+    // the knots each direction may take before a budgeted fit gives up at `tol`
+    let allowed = |breaks: &[f64]| {
+        breaks
+            .len()
+            .saturating_sub(1)
+            .saturating_mul(RELAX_AFTER_PER_SPAN)
+            .max(RELAX_AFTER_MIN)
+    };
+    let (allowed_u, allowed_v) = (allowed(&sub), allowed(&svb));
     for _round in 0..MAX_ROUNDS {
         k.check_cancelled(OP)?;
+        if budgeted && (extra_u.len() > allowed_u || extra_v.len() > allowed_v) {
+            return Ok(None);
+        }
         let ku = offset_knots(&sub, &sub_mults, &smooth_u, p, &extra_u)?;
         let kv = offset_knots(&svb, &svb_mults, &smooth_v, q, &extra_v)?;
         let gu = greville(&ku);
         let gv = greville(&kv);
         let (nu_g, nv_g) = (gu.len(), gv.len());
-        let mut grid: Vec<Vec<Vec3>> = Vec::new();
-        for (i, &u) in gu.iter().enumerate() {
+        // the exact offset at the net's Greville points, a row of them per item
+        let grid: Vec<Vec<Vec3>> = each_beside(k, nu_g, |_, i| -> Result<Vec<Vec3>> {
+            let &u = gu
+                .get(i)
+                .ok_or_else(|| invalid("offset u Greville point"))?;
             let mut row = Vec::new();
             for (j, &v) in gv.iter().enumerate() {
                 let clamped = pole_clamps.iter().find_map(|&(side, q)| {
@@ -2821,21 +3229,21 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
                 };
                 row.push(pt);
             }
-            grid.push(row);
-        }
+            Ok(row)
+        })?;
         let g = interpolate(&grid, &gu, &gv, &ku, &kv, &pole_clamps, seams)?;
         let (gub, _) = breakpoints(&ku, DEGREE)?;
         let (gvb, _) = breakpoints(&kv, DEGREE)?;
         let gp = offset_patches(&g)?;
-        let mut worst: f64 = 0.0;
-        let mut split_u: Vec<f64> = Vec::new();
-        let mut split_v: Vec<f64> = Vec::new();
-        let mut proofs: Vec<PatchProof> = Vec::new();
-        for (iu, row) in gp.iter().enumerate() {
-            let (Some(&a), Some(&bb)) = (gub.get(iu), gub.get(iu + 1)) else {
+        // each patch judged, a row of them per item: its bound, the splits it asks for and
+        // (proved) its certificates
+        let judged = each_beside(k, gp.len(), |wk, iu| -> Result<Vec<Judged>> {
+            let (Some(row), Some(&a), Some(&bb)) = (gp.get(iu), gub.get(iu), gub.get(iu + 1))
+            else {
                 return Err(invalid("offset u breakpoint"));
             };
-            k.check_cancelled(OP)?;
+            wk.check_cancelled(OP)?;
+            let mut out = Vec::new();
             for (iv, gpatch) in row.iter().enumerate() {
                 let (Some(&c), Some(&e)) = (gvb.get(iv), gvb.get(iv + 1)) else {
                     return Err(invalid("offset v breakpoint"));
@@ -2846,24 +3254,36 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
                     .get(span_of(&ub, um))
                     .and_then(|r| r.get(span_of(&vb, vm)))
                     .ok_or_else(|| invalid("no base patch under an offset patch"))?;
-                let (bound, splits) = match judge {
+                out.push(match judge {
                     Judge::Proved => {
                         let proof =
                             patch_proof(spatch, [a, bb, c, e], gpatch, d, tol, &b, (um, vm))?;
-                        proofs.push(proof);
-                        (proof.bound, proof.splits)
+                        (proof.bound, proof.splits, Some(proof))
                     }
-                    Judge::Sampled => sampled_patch_bound(
-                        &ub,
-                        &vb,
-                        &evals,
-                        [a, bb, c, e],
-                        gpatch,
-                        d,
-                        tol,
-                        (um, vm),
-                    )?,
-                };
+                    Judge::Sampled => {
+                        let (bound, splits) = sampled_patch_bound(
+                            &ub,
+                            &vb,
+                            &evals,
+                            [a, bb, c, e],
+                            gpatch,
+                            d,
+                            tol,
+                            (um, vm),
+                        )?;
+                        (bound, splits, None)
+                    }
+                });
+            }
+            Ok(out)
+        })?;
+        let mut worst: f64 = 0.0;
+        let mut split_u: Vec<f64> = Vec::new();
+        let mut split_v: Vec<f64> = Vec::new();
+        let mut proofs: Vec<PatchProof> = Vec::new();
+        for row in judged {
+            for (bound, splits, proof) in row {
+                proofs.extend(proof);
                 split_u.extend(splits[0]);
                 split_v.extend(splits[1]);
                 worst = worst.max(bound);
@@ -2876,11 +3296,11 @@ fn offset_net(k: &Kernel, s: &Nurb, d: f64, tol: f64, judge: Judge) -> Result<Ce
                 Judge::Proved => record_bound(&ub, &vb, &ps, &gub, &gvb, &gp, &proofs, d, &b),
                 Judge::Sampled => None,
             };
-            return Ok(CertifiedOffset {
+            return Ok(Some(CertifiedOffset {
                 surface: g,
                 bound: worst,
                 record_bound,
-            });
+            }));
         }
         for (extra, mut add) in [(&mut extra_u, split_u), (&mut extra_v, split_v)] {
             add.sort_by(f64::total_cmp);
@@ -3609,8 +4029,8 @@ pub enum Regularity {
     Folds {
         /// The largest offset distance (magnitude) whose offset does not fold.
         largest: f64,
-        /// The point of the surface where the fold is proved, `None` where its enclosure
-        /// fails.
+        /// The point of the surface where the radius `largest` was found (the offset folds
+        /// there too, the radius being under the distance), `None` where its enclosure fails.
         at: Option<[f64; 3]>,
     },
     /// Not certified regular and no fold proved: the budget ran out (`Q` will not separate
@@ -3673,7 +4093,7 @@ pub fn certify_regular_knowing(
     s: &Nurb,
     d: f64,
     uv_box: Option<[f64; 4]>,
-    least: Option<f64>,
+    least: Option<LeastWall>,
 ) -> Result<Regularity> {
     certify_regular_on(k, s, d, uv_box, &WholeBox, least)
 }
@@ -3735,6 +4155,39 @@ type RegularityEntry = (
     Option<usize>,
 );
 
+/// `patches` in runs of [`REGULARITY_RUN`], in order (the last one shorter), each an item of
+/// [`each_beside`].
+///
+/// # Errors
+///
+/// `InvalidInput` where a run is not a part of `patches` (never).
+fn runs_of(patches: &[Patch]) -> Result<Vec<&[Patch]>> {
+    let mut runs = Vec::new();
+    let mut first = 0;
+    while first < patches.len() {
+        let last = first.saturating_add(REGULARITY_RUN).min(patches.len());
+        runs.push(
+            patches
+                .get(first..last)
+                .ok_or_else(|| invalid("a run of patches"))?,
+        );
+        first = last;
+    }
+    Ok(runs)
+}
+
+/// A patch of the surface's own as [`certify_regular_counted`] first takes it: its forms, its
+/// local net, its geometry, and whether its forms certify it.
+type PreparedPatch = (
+    RegularityForms,
+    Option<LocalNet>,
+    Option<Geometry>,
+    Result<bool>,
+);
+
+/// How many of the surface's own patches [`certify_regular_counted`] prepares as one item.
+const REGULARITY_RUN: usize = 64;
+
 /// How many splits one narrow patch of [`certify_regular_on`] is given: a box as narrow as the
 /// parameters go in one direction (#3447), and all the quarters split from it. Such a box's
 /// middle rounds to an end there, so its range is kept whole in that direction, while its forms
@@ -3747,6 +4200,25 @@ type RegularityEntry = (
 /// cap): each patch searches at most four times this many quarters, and a face with many narrow
 /// patches gives each the same room, the proof's patch budget capping the whole.
 const MAX_COLLAPSED_SPLITS: usize = 32;
+
+/// How many steps of the parameters across, in each direction, a box of [`certify_regular_on`]
+/// is at most to count as a few ([`within_few_steps`]).
+const FEW_STEPS: f64 = 16.0;
+
+/// How many boxes a few steps of the parameters across ([`within_few_steps`])
+/// [`certify_regular_on`] searches, once a box has been left uncertified, before it gives up as
+/// on a spent budget: the room [`MAX_COLLAPSED_SPLITS`] gives one narrow patch.
+const MAX_FEW_STEP_BOXES: usize = 4 * MAX_COLLAPSED_SPLITS;
+
+/// Whether the parameter box `[u0, u1, v0, v1]` is at most [`FEW_STEPS`] steps of the
+/// parameters (units in the last place at its larger end) across in both directions.
+fn within_few_steps([u0, u1, v0, v1]: [f64; 4]) -> bool {
+    let few = |a: f64, b: f64| {
+        let step = f64::EPSILON * a.abs().max(b.abs()).max(f64::MIN_POSITIVE);
+        b - a <= FEW_STEPS * step
+    };
+    few(u0, u1) && few(v0, v1)
+}
 
 /// [`certify_regular_knowing`] over the part of the parameter box `uv_box` that `face`
 /// covers: the patches proved off the face are left out, a fold counts only at a point
@@ -3765,7 +4237,7 @@ pub fn certify_regular_on(
     d: f64,
     uv_box: Option<[f64; 4]>,
     face: &dyn FaceRegion,
-    least: Option<f64>,
+    least: Option<LeastWall>,
 ) -> Result<Regularity> {
     certify_regular_counted(k, s, d, uv_box, face, least, &mut 0)
 }
@@ -3778,7 +4250,7 @@ fn certify_regular_counted(
     d: f64,
     uv_box: Option<[f64; 4]>,
     face: &dyn FaceRegion,
-    least: Option<f64>,
+    least: Option<LeastWall>,
     examined: &mut usize,
 ) -> Result<Regularity> {
     let b = Binomials::new();
@@ -3794,20 +4266,37 @@ fn certify_regular_counted(
             r
         })
     };
-    let mut stack: Vec<RegularityEntry> = Vec::new();
-    for patch in patches_in(s, uv_box)? {
-        k.check_cancelled(OP)?;
-        let forms = RegularityForms::new(&patch, d, &b)?;
-        let local_net = if forms.pole_factored {
-            None
-        } else {
-            Some(own_frame(&patch)?)
-        };
-        let geometry = if keep {
-            Some(Geometry::of(&patch, &b)?)
-        } else {
-            None
-        };
+    // each entry with, for a patch of the surface's own, whether its forms certify it, worked
+    // out with the forms (`None` for a part split off one, judged when it is taken)
+    let mut stack: Vec<(RegularityEntry, Option<Result<bool>>)> = Vec::new();
+    let patches = patches_in(s, uv_box)?;
+    // each patch's forms, its local net, its geometry and whether its forms certify it, a run
+    // of patches per item (on threads beside each other: a big net has hundreds of thousands)
+    let runs = runs_of(&patches)?;
+    let prepared = each_beside(k, runs.len(), |wk, run| -> Result<Vec<PreparedPatch>> {
+        let mine = runs.get(run).ok_or_else(|| invalid("a run of patches"))?;
+        mine.iter()
+            .map(|patch| {
+                wk.check_cancelled(OP)?;
+                let forms = RegularityForms::new(patch, d, &b)?;
+                let local_net = if forms.pole_factored {
+                    None
+                } else {
+                    Some(own_frame(patch)?)
+                };
+                let geometry = if keep {
+                    Some(Geometry::of(patch, &b)?)
+                } else {
+                    None
+                };
+                let certified = forms.certified(&b);
+                Ok((forms, local_net, geometry, certified))
+            })
+            .collect()
+    })?;
+    for (patch, (forms, local_net, geometry, certified)) in
+        patches.into_iter().zip(prepared.into_iter().flatten())
+    {
         let [u0, u1, v0, v1] = patch.range;
         let scale = (u1 - u0).max(v1 - v0);
         let inside = match face.place(patch.range, &reach(&forms, &geometry, scale)) {
@@ -3816,14 +4305,17 @@ fn certify_regular_counted(
             Place::Unknown => false,
         };
         stack.push((
-            forms.middle(),
-            forms,
-            local_net,
-            geometry,
-            patch.range,
-            inside,
-            scale,
-            None,
+            (
+                forms.middle(),
+                forms,
+                local_net,
+                geometry,
+                patch.range,
+                inside,
+                scale,
+                None,
+            ),
+            Some(certified),
         ));
         region.push((patch, inside));
     }
@@ -3840,11 +4332,18 @@ fn certify_regular_counted(
     let mut unsplittable = false;
     // each narrow patch's count of splits, its halves naming it by index
     let mut narrow_splits: Vec<usize> = Vec::new();
-    while let Some((middle, forms, local_net, geometry, range, inside, scale, patch)) = stack.pop()
+    // the boxes a few steps of the parameters across searched since a box was left uncertified
+    let mut few_steps_searched = 0usize;
+    while let Some(((middle, forms, local_net, geometry, range, inside, scale, patch), certified)) =
+        stack.pop()
     {
         k.check_cancelled(OP)?;
         *examined += 1;
-        if forms.certified(&b)? {
+        let certified = match certified {
+            Some(certified) => certified?,
+            None => forms.certified(&b)?,
+        };
+        if certified {
             continue;
         }
         let [u0, u1, v0, v1] = range;
@@ -3860,6 +4359,20 @@ fn certify_regular_counted(
         if *examined > budget {
             // the budget spent: not certified, and no fold proved
             return Ok(Regularity::NotCertified);
+        }
+        // #3767: once a box has been left uncertified the face is not proved regular, whatever the
+        // rest of the search finds, and only a fold could still be named. Next to a point where
+        // the normal vanishes, every box for thousands of steps of the parameters about it is too
+        // small for its forms to part the normal's length from zero, and none proves a fold: split
+        // down to single steps they spent the whole budget, 2-7 s a proof. Once a narrow patch's
+        // worth of boxes a few steps across ([`MAX_FEW_STEP_BOXES`]) has been searched with
+        // nothing found, the search is making no progress, and its answer is the one a spent
+        // budget gives.
+        if unsplittable && within_few_steps(range) {
+            few_steps_searched += 1;
+            if few_steps_searched > MAX_FEW_STEP_BOXES {
+                return Ok(Regularity::NotCertified);
+            }
         }
         let (split_u, split_v) = (u0 < um && um < u1, v0 < vm && vm < v1);
         // A box the parameters cannot split in one direction or in both is narrow: its forms
@@ -3983,7 +4496,7 @@ fn certify_regular_counted(
         }
         // the least middle first: a fold is found before the budget runs out along Q = 0
         quarters.sort_by(|a, b| b.0.total_cmp(&a.0));
-        stack.extend(quarters);
+        stack.extend(quarters.into_iter().map(|q| (q, None)));
     }
     let Some(fold) = fold else {
         return Ok(if unsplittable {
@@ -3993,7 +4506,7 @@ fn certify_regular_counted(
         });
     };
     let found = match least {
-        Some(largest) => largest,
+        Some(least) => least,
         None => largest_wall_on(&region, d.signum(), face, fold)?,
     };
     // The least radius found by sampling may lie far from the fold and be no less than the
@@ -4001,14 +4514,21 @@ fn certify_regular_counted(
     // the samples (where two control points meet the surface comes to a crease, and the
     // sample on it has no normal) is not seen. The fold's own point has a radius below the
     // distance on that side, so the search from there names one that is.
-    let largest = if found < d.abs() {
+    // The point named is the one whose radius is named (#33871): the fold's own point can curve
+    // far less tightly than the wall it names, and a user looking there cannot find the bend.
+    let named = if found.radius < d.abs() {
         found
     } else {
-        found.min(wall_from(&region, d.signum(), face, fold))
+        let from_fold = wall_from(&region, d.signum(), face, fold);
+        if from_fold.radius < found.radius {
+            from_fold
+        } else {
+            found
+        }
     };
-    let at = net
-        .as_ref()
-        .and_then(|n| surface_point(n, fold[0], fold[1]));
+    let largest = named.radius;
+    let [u, v] = named.at;
+    let at = net.as_ref().and_then(|n| surface_point(n, u, v));
     Ok(if largest.is_finite() {
         Regularity::Folds { largest, at }
     } else {
@@ -4122,13 +4642,14 @@ fn proved_fold(net: &Nurbs, d: f64, u: f64, v: f64) -> bool {
 /// [`SolidError::InvalidInput`] for a distance or resolution that is not finite or a
 /// negative resolution; those of the Bezier decomposition.
 pub fn proved_singular(
+    k: &Kernel,
     s: &Nurb,
     d: f64,
     uv_box: Option<[f64; 4]>,
     resolution: f64,
 ) -> Result<Option<Singular>> {
     check_reach(d, resolution)?;
-    let Some(radius) = least_wall(s, d, uv_box)? else {
+    let Some(radius) = least_wall(k, s, d, uv_box)? else {
         return Ok(None);
     };
     Ok(singular_at(radius, d, resolution))
@@ -4155,7 +4676,32 @@ pub fn check_reach(d: f64, resolution: f64) -> Result<()> {
 ///
 /// [`SolidError::InvalidInput`] for a distance that is not finite; those of the Bezier
 /// decomposition.
-pub fn least_wall(s: &Nurb, d: f64, uv_box: Option<[f64; 4]>) -> Result<Option<f64>> {
+pub fn least_wall(k: &Kernel, s: &Nurb, d: f64, uv_box: Option<[f64; 4]>) -> Result<Option<f64>> {
+    Ok(least_wall_at(k, s, d, uv_box)?.map(|least| least.radius))
+}
+
+/// A least radius of curvature on one side of a surface and the parameter point where the
+/// search found it ([`least_wall_at`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LeastWall {
+    /// The radius on that side; infinite where no point bends that way.
+    pub radius: f64,
+    /// The surface's parameters `[u, v]` where it was found.
+    pub at: [f64; 2],
+}
+
+/// [`least_wall`] with the parameter point where the radius was found, the point a fold
+/// refusal naming that radius names ([`certify_regular_knowing`]).
+///
+/// # Errors
+///
+/// Those of [`least_wall`].
+pub fn least_wall_at(
+    k: &Kernel,
+    s: &Nurb,
+    d: f64,
+    uv_box: Option<[f64; 4]>,
+) -> Result<Option<LeastWall>> {
     if !d.is_finite() {
         return Err(invalid("a distance or resolution that is not finite"));
     }
@@ -4163,7 +4709,7 @@ pub fn least_wall(s: &Nurb, d: f64, uv_box: Option<[f64; 4]>) -> Result<Option<f
     if region.is_empty() || !positive(d.abs()) {
         return Ok(None);
     }
-    largest_wall(&region, d.signum()).map(Some)
+    largest_wall(k, &region, d.signum()).map(Some)
 }
 
 /// [`proved_singular`]'s verdict for the least radius `radius` on the displaced side:
@@ -4284,9 +4830,50 @@ impl Derivatives {
 /// The smallest radius of curvature on the side `side` over `region`: a 9 x 9 sample
 /// grid per patch, then a pattern search about the smallest sample. A point where the
 /// normal vanishes says nothing of the curvature; infinite where no sample bends that way.
-fn largest_wall(region: &[Patch], side: f64) -> Result<f64> {
-    let whole: Vec<(&Patch, bool)> = region.iter().map(|p| (p, true)).collect();
-    largest_wall_among(&whole, side, &WholeBox, None)
+fn largest_wall(k: &Kernel, region: &[Patch], side: f64) -> Result<LeastWall> {
+    // each patch's least sampled radius and where, a run of patches per item (on threads
+    // beside each other: a big net has hundreds of thousands of patches, 81 samples each)
+    let runs = runs_of(region)?;
+    let sampled = each_beside(k, runs.len(), |_, run| -> Result<Vec<(f64, f64, f64)>> {
+        let mine = runs.get(run).ok_or_else(|| invalid("a run of patches"))?;
+        Ok(mine
+            .iter()
+            .map(|patch| sampled_least(&Derivatives::of(patch), side, |_, _| true))
+            .collect())
+    })?;
+    // the first patch with the least radius, as one pass over them in order takes it
+    let mut best: Option<(f64, usize, f64, f64)> = None;
+    for (i, (r, s, t)) in sampled.into_iter().flatten().enumerate() {
+        if best.is_none_or(|b| r < b.0) {
+            best = Some((r, i, s, t));
+        }
+    }
+    let (r, i, s, t) = best.ok_or_else(|| invalid("no patch"))?;
+    let patch = region.get(i).ok_or_else(|| invalid("no patch"))?;
+    Ok(descend(
+        &Derivatives::of(patch),
+        patch,
+        true,
+        &WholeBox,
+        side,
+        (r, s, t),
+    ))
+}
+
+/// The least radius on the side `side` of a patch (its derivative nets `nets`) at its 9 by 9
+/// samples where `on` holds, and where: `(r, s, t)`, `r` infinite at `(0.5, 0.5)` where none.
+fn sampled_least(nets: &Derivatives, side: f64, on: impl Fn(f64, f64) -> bool) -> (f64, f64, f64) {
+    let mut here = (f64::INFINITY, 0.5, 0.5);
+    for a in 0..=8 {
+        for c in 0..=8 {
+            let (s, t) = (f64::from(a) / 8.0, f64::from(c) / 8.0);
+            let r = nets.wall(side, s, t);
+            if r < here.0 && on(s, t) {
+                here = (r, s, t);
+            }
+        }
+    }
+    here
 }
 
 /// [`largest_wall`] over the points of `region` on `face`: each patch with whether it lies
@@ -4298,7 +4885,7 @@ fn largest_wall_on(
     side: f64,
     face: &dyn FaceRegion,
     fold: [f64; 2],
-) -> Result<f64> {
+) -> Result<LeastWall> {
     let patches: Vec<(&Patch, bool)> = region.iter().map(|(p, inside)| (p, *inside)).collect();
     largest_wall_among(&patches, side, face, Some(fold))
 }
@@ -4308,7 +4895,7 @@ fn largest_wall_among(
     side: f64,
     face: &dyn FaceRegion,
     seed: Option<[f64; 2]>,
-) -> Result<f64> {
+) -> Result<LeastWall> {
     // whether the point (s, t) of a patch is on the face
     let on = |patch: &Patch, inside: bool, s: f64, t: f64| {
         let [u0, u1, v0, v1] = patch.range;
@@ -4317,16 +4904,7 @@ fn largest_wall_among(
     let mut best: Option<(f64, Derivatives, &Patch, bool, f64, f64)> = None;
     for &(patch, inside) in region {
         let nets = Derivatives::of(patch);
-        let mut here = (f64::INFINITY, 0.5, 0.5);
-        for a in 0..=8 {
-            for c in 0..=8 {
-                let (s, t) = (f64::from(a) / 8.0, f64::from(c) / 8.0);
-                let r = nets.wall(side, s, t);
-                if r < here.0 && on(patch, inside, s, t) {
-                    here = (r, s, t);
-                }
-            }
-        }
+        let here = sampled_least(&nets, side, |s, t| on(patch, inside, s, t));
         let smallest = best.as_ref().map_or(f64::INFINITY, |b| b.0);
         if best.is_none() || here.0 < smallest {
             best = Some((here.0, nets, patch, inside, here.1, here.2));
@@ -4355,7 +4933,7 @@ fn largest_wall_among(
 /// The pattern search of [`largest_wall_among`] in `patch` (whose derivative nets are
 /// `nets`, `inside` whether it lies on the face whole) from `(r, s, t)`, the radius `r` on
 /// the side `side` at the patch's local point `(s, t)`, over the points on `face`: the least
-/// radius it reaches.
+/// radius it reaches, and the parameter point where it reaches it.
 fn descend(
     nets: &Derivatives,
     patch: &Patch,
@@ -4363,7 +4941,7 @@ fn descend(
     face: &dyn FaceRegion,
     side: f64,
     (mut r, mut s, mut t): (f64, f64, f64),
-) -> f64 {
+) -> LeastWall {
     let on = |s: f64, t: f64| {
         let [u0, u1, v0, v1] = patch.range;
         inside || face.contains(u0 + s * (u1 - u0), v0 + t * (v1 - v0))
@@ -4382,20 +4960,33 @@ fn descend(
             step *= 0.5;
         }
     }
-    r
+    let [u0, u1, v0, v1] = patch.range;
+    LeastWall {
+        radius: r,
+        at: [u0 + s * (u1 - u0), v0 + t * (v1 - v0)],
+    }
 }
 
 /// The least radius on the side `side` that the pattern search of [`largest_wall_among`]
 /// reaches from the parameter point `fold` of `region` (a point of the face where the
-/// offset is proved to fold), over the points on `face`; infinite where no patch holds it.
-fn wall_from(region: &[(Patch, bool)], side: f64, face: &dyn FaceRegion, fold: [f64; 2]) -> f64 {
+/// offset is proved to fold), over the points on `face`, and where it reaches it; infinite at
+/// `fold` where no patch holds it.
+fn wall_from(
+    region: &[(Patch, bool)],
+    side: f64,
+    face: &dyn FaceRegion,
+    fold: [f64; 2],
+) -> LeastWall {
     let [u, v] = fold;
     let holder = region.iter().find(|(p, _)| {
         let [u0, u1, v0, v1] = p.range;
         u0 < u1 && v0 < v1 && (u0..=u1).contains(&u) && (v0..=v1).contains(&v)
     });
     let Some((patch, inside)) = holder else {
-        return f64::INFINITY;
+        return LeastWall {
+            radius: f64::INFINITY,
+            at: fold,
+        };
     };
     let [u0, u1, v0, v1] = patch.range;
     let (s, t) = ((u - u0) / (u1 - u0), (v - v0) / (v1 - v0));
@@ -4407,6 +4998,33 @@ fn wall_from(region: &[(Patch, bool)], side: f64, face: &dyn FaceRegion, fold: [
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The grid evaluation of a base patch is the point-by-point one to a stated rounding
+    /// bound: on the rational quarter cylinder (r 10, 20 high) and the parabola, every point
+    /// of a 7 x 7 grid on every patch is within 1e-12 of `point_and_normal`'s (about 50 ULPs of
+    /// the coordinates) and every unit normal within 1e-12.
+    #[test]
+    fn a_base_patch_on_its_sample_grid_is_its_points_one_by_one() {
+        for s in [quarter_cylinder(), parabola(true)] {
+            let (_, _, ps) = patches(&s).unwrap();
+            for patch in ps.iter().flatten() {
+                let pe = PatchEval::of(patch);
+                let [u0, u1, v0, v1] = pe.range;
+                let us: [f64; 7] =
+                    core::array::from_fn(|i| u0 + (u1 - u0) * (i as f64 + 0.5) / 7.0);
+                let vs: [f64; 7] =
+                    core::array::from_fn(|j| v0 + (v1 - v0) * (j as f64 + 0.5) / 7.0);
+                let grid = pe.points_and_normals_on(&us, &vs).unwrap().unwrap();
+                for (i, row) in grid.iter().enumerate() {
+                    for (j, &(p, n)) in row.iter().enumerate() {
+                        let (q, m) = pe.point_and_normal(us[i], vs[j]).unwrap();
+                        assert!((p - q).length() <= 1e-12, "{p:?} {q:?}");
+                        assert!((n - m).length() <= 1e-12, "{n:?} {m:?}");
+                    }
+                }
+            }
+        }
+    }
 
     /// The quadratic Bezier `(-10, 0), (0, 10), (10, 0)` in xy extruded 20 along z
     /// (`two_spans`: a knot inserted at 1/2), u along the curve, v along z.
@@ -5451,7 +6069,11 @@ mod tests {
         let res = 1e-6;
         // the distances `a_septic_rational_patch_is_certified_as_its_cylinder` certifies
         for d in [-10.5, -9.0, 2.0] {
-            let least = least_wall(&s, d, None).unwrap();
+            let least = least_wall_at(&Kernel::default(), &s, d, None).unwrap();
+            assert_eq!(
+                least.map(|w| w.radius),
+                least_wall(&Kernel::default(), &s, d, None).unwrap()
+            );
             let searched = certify_regular(&k, &s, d, None).unwrap();
             assert_eq!(
                 certify_regular_knowing(&k, &s, d, None, least).unwrap(),
@@ -5459,20 +6081,24 @@ mod tests {
                 "{d}"
             );
             if let Regularity::Folds { largest, .. } = searched {
-                assert_eq!(least.map(f64::to_bits), Some(largest.to_bits()), "{d}");
+                assert_eq!(
+                    least.map(|w| w.radius.to_bits()),
+                    Some(largest.to_bits()),
+                    "{d}"
+                );
             }
         }
         // the collapse test at, short of and past the radius, and outwards
         for d in [-10.5, -10.0, -9.0, 2.0] {
-            let least = least_wall(&s, d, None).unwrap();
+            let least = least_wall(&Kernel::default(), &s, d, None).unwrap();
             assert_eq!(
                 least.and_then(|r| singular_at(r, d, res)),
-                proved_singular(&s, d, None, res).unwrap(),
+                proved_singular(&Kernel::default(), &s, d, None, res).unwrap(),
                 "{d}"
             );
         }
-        assert_eq!(least_wall(&s, 0.0, None).unwrap(), None);
-        assert!(least_wall(&s, f64::NAN, None).is_err());
+        assert_eq!(least_wall(&Kernel::default(), &s, 0.0, None).unwrap(), None);
+        assert!(least_wall(&Kernel::default(), &s, f64::NAN, None).is_err());
     }
 
     /// A cylinder of radius 10 offset towards its axis: by 10 the offset collapses onto
@@ -5483,29 +6109,40 @@ mod tests {
     fn a_round_offset_by_its_radius_is_proved_to_collapse() {
         let s = quarter_cylinder();
         let res = 1e-6;
-        let at = proved_singular(&s, -10.0, None, res).unwrap().unwrap();
+        let at = proved_singular(&Kernel::default(), &s, -10.0, None, res)
+            .unwrap()
+            .unwrap();
         assert!(at.collapses, "{at:?}");
         assert!((at.radius - 10.0).abs() < 1e-12, "{at:?}");
         // within the resolution either side of the radius: still a collapse
         for d in [-10.0 + 0.5e-6, -10.0 - 0.5e-6] {
             assert!(
-                proved_singular(&s, d, None, res)
+                proved_singular(&Kernel::default(), &s, d, None, res)
                     .unwrap()
                     .unwrap()
                     .collapses
             );
         }
-        assert_eq!(proved_singular(&s, -9.99, None, res).unwrap(), None);
-        let folds = proved_singular(&s, -10.5, None, res).unwrap().unwrap();
+        assert_eq!(
+            proved_singular(&Kernel::default(), &s, -9.99, None, res).unwrap(),
+            None
+        );
+        let folds = proved_singular(&Kernel::default(), &s, -10.5, None, res)
+            .unwrap()
+            .unwrap();
         assert!(
             !folds.collapses && (folds.radius - 10.0).abs() < 1e-12,
             "{folds:?}"
         );
         for d in [10.0, 25.0, 0.0] {
-            assert_eq!(proved_singular(&s, d, None, res).unwrap(), None, "{d}");
+            assert_eq!(
+                proved_singular(&Kernel::default(), &s, d, None, res).unwrap(),
+                None,
+                "{d}"
+            );
         }
-        assert!(proved_singular(&s, f64::NAN, None, res).is_err());
-        assert!(proved_singular(&s, -10.0, None, -1.0).is_err());
+        assert!(proved_singular(&Kernel::default(), &s, f64::NAN, None, res).is_err());
+        assert!(proved_singular(&Kernel::default(), &s, -10.0, None, -1.0).is_err());
     }
 
     /// A smooth order-1 polar cap (rational biquadratic with `v = 0` collapsed to an apex `P`
@@ -5925,6 +6562,43 @@ mod tests {
             examined <= 1 + 4 * MAX_COLLAPSED_SPLITS,
             "{examined} boxes examined"
         );
+    }
+
+    /// #3767: the plane patch above whose normal vanishes at its corner, over the whole unit
+    /// square of parameters from 1 (a round's corner blend in the issue: the normal vanishes
+    /// where the net repeats its end tangents). Every box within some steps of the parameters of
+    /// the corner is too small for its forms to part the normal's length from zero, so the
+    /// search split them all down to single steps and spent its 20,000-box budget before giving
+    /// the answer, `NotCertified`. It now gives that answer once a narrow patch's worth of boxes
+    /// a few steps across has been searched with nothing found.
+    #[test]
+    fn a_vanishing_normal_inside_the_domain_is_not_searched_down_to_single_steps() {
+        let square = [0.0, 0.0, 1.0];
+        let linear = [0.0, 0.5, 1.0];
+        let net = (0..3)
+            .map(|i| {
+                (0..3)
+                    .map(|j| {
+                        CPoint::new(square[i] - square[j], 2.0 * linear[i] * linear[j], 0.0, 1.0)
+                    })
+                    .collect()
+            })
+            .collect();
+        let knots = vec![1.0, 1.0, 1.0, 2.0, 2.0, 2.0];
+        let patch = Nurb::new(net, 2, 2, knots.clone(), knots).unwrap();
+        let k = Kernel::default();
+        for d in [0.5, -0.5] {
+            let mut examined = 0;
+            let started = std::time::Instant::now();
+            let got = certify_regular_counted(&k, &patch, d, None, &WholeBox, None, &mut examined)
+                .unwrap();
+            println!("d {d}: {got:?}, {examined} boxes, {:?}", started.elapsed());
+            assert_eq!(got, Regularity::NotCertified, "d {d}");
+            assert!(
+                examined < MAX_REGULARITY_PATCHES / 4,
+                "d {d}: {examined} boxes examined"
+            );
+        }
     }
 
     /// #3447 review (bherbruck): a patch one parameter step wide in v whose offset is regular
