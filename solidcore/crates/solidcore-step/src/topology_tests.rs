@@ -4104,6 +4104,33 @@ fn a_surface_model_of_open_shells_is_a_sheet() {
     assert_eq!(counts(&s.brep), [2, 1, 6, 12, 8]);
 }
 
+/// A surface model of one closed shell, in a file SolidCraft wrote (its FILE_NAME preprocessor
+/// version), is a closed surface: the shell bounds a region of its own, and that region is empty
+/// (void), so the body holds no material (#35269). In another system's file the same model is
+/// the solid the shell encloses, as other systems read it and as before. Beside an open shell, a
+/// closed shell is a solid body of its own either way
+/// ([`a_closed_shell_beside_open_shells_reads_each_open_shell_as_a_sheet`]).
+#[test]
+fn a_surface_model_of_a_closed_shell_is_a_closed_surface_only_in_our_own_file() {
+    let mut w = W::default();
+    let faces = box_faces(&mut w, [0.0; 3], [1.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+    let closed = closed_shell(&mut w, &faces);
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('skin',(#{closed}))"));
+    let foreign = w.file(&[model]);
+    let s = one_solid(&foreign);
+    assert!(!s.sheet);
+    assert_eq!(counts(&s.brep), [2, 1, 6, 12, 8]);
+    assert_eq!(s.brep.regions.len(), 2);
+    assert!(!s.brep.regions[1].void, "another system's closed shell is a solid: {:?}", s.brep.regions);
+    let mut own = foreign.clone();
+    own.preprocessor = crate::write::product::PREPROCESSOR.into();
+    let s = one_solid(&own);
+    assert!(s.sheet);
+    assert_eq!(counts(&s.brep), [2, 1, 6, 12, 8]);
+    assert_eq!(s.brep.regions.len(), 2);
+    assert!(s.brep.regions[1].void, "our closed surface's inside is empty: {:?}", s.brep.regions);
+}
+
 /// A solid with a void read with a face of its outer shell left out ([`read_solid_without`],
 /// as the import does where that face cannot be made): the outer shell is a sheet and the void,
 /// still closed, bounds its cavity, a region of its own. Its one region with the sheet made the

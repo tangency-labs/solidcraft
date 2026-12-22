@@ -7092,6 +7092,12 @@ pub struct Feature {
     /// (saved before then) names its changed plates' faces from geometry, as older builds did.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub plate_face_history: bool,
+    /// Read closed-shell `SHELL_BASED_SURFACE_MODEL` entities in an `Import` feature as closed
+    /// surface bodies rather than solids (`format/pending/import-closed-surface-models.rs`,
+    /// #35269). Set on new STEP imports; absent (`false`) in designs saved before it, which keep
+    /// `0.69.0`'s solid reading so downstream cuts and fillets rebuild unchanged.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub closed_surface_models: bool,
     /// This body Pattern reads its stored `body_names` in the order it makes its copies, as builds
     /// before #12114 read them, instead of by source and copy number. Set on the Patterns of
     /// several bodies in designs saved before then, whose stored names mean that order. The
@@ -10135,6 +10141,7 @@ impl Document {
             return Err(DocError::Invalid(format!("another feature is called `{name}`")));
         }
         let id = self.allocate_model_id()?;
+        let closed_surface_models = matches!(&kind, FeatureKind::Import { records: None, .. });
         let f = Feature {
             id,
             name,
@@ -10155,6 +10162,7 @@ impl Document {
             name_kept_by: None,
             section_face_order: false,
             plate_face_history: false,
+            closed_surface_models,
             pattern_names_in_order: false,
             made_component: None,
             link_faces: Vec::new(),

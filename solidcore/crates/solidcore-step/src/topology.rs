@@ -735,6 +735,11 @@ pub fn items(ex: &Exchange, item: u64) -> Vec<u64> {
     closed.into_iter().chain(if open.len() == 1 { vec![item] } else { open }).collect()
 }
 
+/// Whether SolidCraft wrote the file, by its FILE_NAME preprocessor version.
+fn own_file(ex: &Exchange) -> bool {
+    ex.preprocessor.trim() == crate::write::product::PREPROCESSOR
+}
+
 /// The shells of a solid item (the outer shell first, then its voids), and what kind it is.
 fn item_shells(ex: &Exchange, item: u64) -> R<(Vec<u64>, Kind)> {
     let e = entity(ex, item)?;
@@ -757,8 +762,14 @@ fn item_shells(ex: &Exchange, item: u64) -> R<(Vec<u64>, Kind)> {
                 return Err(format!("a surface model with {} shells", ids.len()));
             }
             // Its closed shells, where it has open ones too, are items of their own ([`items`]).
+            // A model of closed shells only, in a file SolidCraft wrote, is a closed surface so
+            // our own export round-trips; in another system's file it stays the solid it encloses.
             let (closed, open) = model_shells(ex, &ids);
-            Ok((if closed.is_empty() || open.is_empty() { ids } else { open }, Kind::Model))
+            match (closed.is_empty(), open.is_empty()) {
+                (false, true) if own_file(ex) => Ok((ids, Kind::Surface)),
+                (_, true) | (true, _) => Ok((ids, Kind::Model)),
+                (false, false) => Ok((open, Kind::Model)),
+            }
         }
         // A closed shell of a surface model that has open shells too ([`items`]), or a shell or
         // face no solid or model lists ([`roots`]): a model of that one shell, or of the one face.

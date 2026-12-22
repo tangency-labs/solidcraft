@@ -644,6 +644,18 @@ impl ModelBody {
         !self.is_open() && !self.is_closed_sheet()
     }
 
+    /// The body as exchange formats (STEP, IGES) should write it: a closed surface body whose
+    /// kernel record still carries a material region (`self.sheet`, #21969) gets its bounded
+    /// regions marked void so exporters write a closed-shell surface instead of a solid (#35269).
+    /// Every other body is borrowed as it is.
+    pub fn exchange_body(&self) -> std::result::Result<std::borrow::Cow<'_, Body>, solidcraft_kernel::KernelError> {
+        if self.is_closed_sheet() && !self.body.is_surface() {
+            Ok(std::borrow::Cow::Owned(self.body.as_closed_surface()?))
+        } else {
+            Ok(std::borrow::Cow::Borrowed(&self.body))
+        }
+    }
+
     fn is_open(&self) -> bool {
         let open = |b: &Body| {
             if b.is_mesh() {
@@ -5737,6 +5749,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         split_names,
         profile_frame,
         plate_face_history,
+        closed_surface_models,
         kind,
     } = a;
     let (
@@ -5773,6 +5786,7 @@ fn same_import_but_text(a: &Feature, b: &Feature) -> bool {
         && *split_names == b.split_names
         && *profile_frame == b.profile_frame
         && *plate_face_history == b.plate_face_history
+        && *closed_surface_models == b.closed_surface_models
         && file == file_b
         && components == components_b
         && skip == skip_b
@@ -37496,7 +37510,7 @@ fn eval_feature_kind(
             }
             Ok(())
         }
-        FeatureKind::Import { file, step, components, skip, records, body_index, .. } => {
+        FeatureKind::Import { file, step, components, skip, records, body_index } => {
             if let Some((layout, old)) = previous_import
                 && layout.append_subset(old, f, skip, st)
             {
@@ -37516,7 +37530,9 @@ fn eval_feature_kind(
                 Some((imp, digest)) => (imp.clone(), digest.clone()),
                 None => match (records, body_index) {
                     (Some(r), None) => (kernel::records_import_shared(r)?, kernel::records_digest(r)?.sha256.clone()),
-                    (None, index) => (kernel::step_import_selection_shared(step, *index)?, crate::config::payload_digest(step)),
+                    (None, index) => {
+                        (kernel::step_import_selection_shared_mode(step, *index, f.closed_surface_models)?, crate::config::payload_digest(step))
+                    }
                     (Some(_), Some(_)) => {
                         return Err(DocError::Invalid("a body_index selects from STEP text, which this import does not hold".into()));
                     }
