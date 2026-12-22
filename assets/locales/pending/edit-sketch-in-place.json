@@ -9,7 +9,7 @@
   },
   "de": {
     "sketch.edit_in_place": "Skizze an Ort und Stelle bearbeiten",
-    "sketch.error.geometry_later_in_timeline": "Diese Geometrie liegt im Verlauf nach der Skizze. Wählen Sie eine frühere Geometrie oder verwenden Sie eine spätere Skizze."
+    "sketch.error.geometry_later_in_timeline": "Diese Geometrie liegt im Verlauf nach der Skizze. Wähle eine frühere Geometrie oder verwende eine spätere Skizze."
   },
   "he": {
     "sketch.edit_in_place": "עריכת סקיצה במקום",

@@ -15,7 +15,7 @@
   },
   "de": {
     "ui.drawing_panel.image": "Bild einfügen",
-    "ui.drawing_image_tool.place": "Klicken Sie auf das Blatt, um das Bild zu platzieren.",
+    "ui.drawing_image_tool.place": "Klicke auf das Blatt, um das Bild zu platzieren.",
     "ui.drawing_image_tool.files": "Bilder",
     "ui.drawing_title_cell.logo": "Logo…",
     "ui.drawing_title_cell.remove_logo": "Logo entfernen"

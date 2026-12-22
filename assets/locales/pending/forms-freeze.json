@@ -10,7 +10,7 @@
   "de": {
     "cmd.form.prototype.freeze": "Formpunkte einfrieren",
     "forms.freeze.freeze": "Einfrieren",
-    "forms.freeze.help": "Eingefrorene Punkte bleiben an ihrem Platz, während Sie den Rest formen: Ziehen, weiche Auswahl und Werkzeuge lassen sie, wo sie sind, und ein Werkzeug, das einen davon bewegen müsste, wird abgelehnt. Wird die ganze Form platziert, bewegen sie sich mit.",
+    "forms.freeze.help": "Eingefrorene Punkte bleiben an ihrem Platz, während du den Rest formst: Ziehen, weiche Auswahl und Werkzeuge lassen sie, wo sie sind, und ein Werkzeug, das einen davon bewegen müsste, wird abgelehnt. Wird die ganze Form platziert, bewegen sie sich mit.",
     "forms.freeze.unfreeze": "Auftauen",
     "forms.freeze.unfreeze_all": "Alle auftauen",
     "forms.selection.frozen": "{count} eingefroren"

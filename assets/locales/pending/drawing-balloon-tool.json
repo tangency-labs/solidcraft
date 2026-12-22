@@ -18,8 +18,8 @@
   "de": {
     "ui.drawing_balloon.parts_list": "Stückliste {number} · {sheet}",
     "ui.drawing_balloon_tool.not_component": "Eine Positionsnummer braucht ein als Komponente platziertes Bauteil. Diese Kante liegt auf dem eigenen Körper der Konstruktion.",
-    "ui.drawing_balloon_tool.pick": "Klicken Sie auf eine Kante eines Bauteils in der Ansicht.",
-    "ui.drawing_balloon_tool.place": "Klicken Sie auf das Blatt, um die Positionsnummer zu platzieren.",
+    "ui.drawing_balloon_tool.pick": "Klicke auf eine Kante eines Bauteils in der Ansicht.",
+    "ui.drawing_balloon_tool.place": "Klicke auf das Blatt, um die Positionsnummer zu platzieren.",
     "ui.drawing_panel.balloon": "Positionsnummer",
     "ui.drawing_panel.number": "Nummer"
   },

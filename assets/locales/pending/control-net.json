@@ -16,7 +16,7 @@
   "de": {
     "cmd.inspect_control_net": "Kontrollnetzanalyse",
     "cmd.model_control_net": "Kontrollnetz lesen",
-    "help.inspect.control_net": "Zeichnet das Kontrollnetz von B-Spline-Flächen: die Kontrollpunkte, die die Fläche formen, und die Linien zwischen ihnen. Damit sehen Sie, wie eine Fläche aufgebaut ist und wo sich ihre Kontrollpunkte häufen.",
+    "help.inspect.control_net": "Zeichnet das Kontrollnetz von B-Spline-Flächen: die Kontrollpunkte, die die Fläche formen, und die Linien zwischen ihnen. Damit siehst du, wie eine Fläche aufgebaut ist und wo sich ihre Kontrollpunkte häufen.",
     "inspect.hint.control_net": "Kontrollnetz: Flächen anklicken",
     "ui.viewport_status_faces": "{count} Flächen"
   },

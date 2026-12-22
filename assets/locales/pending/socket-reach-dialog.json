@@ -26,7 +26,7 @@
     "dialog.socket_reach_clear": "Nichts blockiert die Nuss",
     "dialog.socket_reach_pick": "Eine Kreiskante wählen: den Rand einer Bohrung oder die obere Kante eines Schraubenkopfs oder einer Mutter",
     "dialog.socket_reach_sizes": "Durchmesser der Nuss und zu prüfende Länge angeben, beide größer als null",
-    "help.inspect.socket_reach": "Zeigt den Raum, den eine Steckschlüsselnuss um ein Verbindungselement braucht, von einer Kreiskante entlang ihrer Achse, und die Teile, die ihn blockieren. Damit prüfen Sie, ob ein Steckschlüssel eine Schraube oder Mutter erreicht, bevor die Teile gefertigt werden.",
+    "help.inspect.socket_reach": "Zeigt den Raum, den eine Steckschlüsselnuss um ein Verbindungselement braucht, von einer Kreiskante entlang ihrer Achse, und die Teile, die ihn blockieren. Damit prüfst du, ob ein Steckschlüssel eine Schraube oder Mutter erreicht, bevor die Teile gefertigt werden.",
     "dialog.socket_reach_incomplete": "Nichts im Weg der Nuss gefunden, aber einige Körper wurden nicht geprüft"
   },
   "ja": {

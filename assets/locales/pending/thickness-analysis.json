@@ -21,7 +21,7 @@
   },
   "de": {
     "cmd.inspect.thickness": "Wandstärkenanalyse",
-    "help.inspect.thickness": "Färbt jeden Volumenkörper danach, wie dick sein Material hinter jedem Punkt ist, rot, wo es dünner als das Minimum ist. Damit finden Sie Wände, die eine Verrundung, eine Bohrung oder eine Tasche zu dünn zum Drucken, Gießen oder Fräsen gemacht hat.",
+    "help.inspect.thickness": "Färbt jeden Volumenkörper danach, wie dick sein Material hinter jedem Punkt ist, rot, wo es dünner als das Minimum ist. Damit findest du Wände, die eine Verrundung, eine Bohrung oder eine Tasche zu dünn zum Drucken, Gießen oder Fräsen gemacht hat.",
     "ui.details_thickest": "Dickste",
     "ui.details_thickest_limit": "Dickste begrenzen",
     "ui.details_thickness_caption": "Flächen werden nach der Dicke des Materials hinter ihnen eingefärbt.",

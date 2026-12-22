@@ -11,11 +11,11 @@
   "de": {
     "ui.edit_in_place_banner_configuration": "Bearbeitung in {name}, Konfiguration {configuration}",
     "ui.edit_in_place_configuration_activate_failed": "{name} konnte nicht auf Konfiguration {configuration} umgestellt werden: {error}",
-    "ui.edit_in_place_configuration_dirty_open": "Speichern oder wechseln Sie {name}, bevor Sie eine andere Konfiguration direkt bearbeiten",
-    "ui.edit_in_place_configuration_missing": "Die verknüpfte Konfiguration ist nicht mehr in {name}; wählen Sie erneut eine Konfiguration",
-    "ui.edit_in_place_configuration_replaced": "Die verknüpfte Konfiguration in {name} wurde ersetzt; wählen Sie erneut eine Konfiguration",
+    "ui.edit_in_place_configuration_dirty_open": "Speichere oder wechsle {name}, bevor du eine andere Konfiguration direkt bearbeitest",
+    "ui.edit_in_place_configuration_missing": "Die verknüpfte Konfiguration ist nicht mehr in {name}; wähle erneut eine Konfiguration",
+    "ui.edit_in_place_configuration_replaced": "Die verknüpfte Konfiguration in {name} wurde ersetzt; wähle erneut eine Konfiguration",
     "ui.edit_in_place_configuration_restore_failed": "Konfiguration {configuration} in {name} konnte nicht wiederhergestellt werden: {error}",
-    "ui.edit_in_place_configuration_unmatched": "{name} enthält benutzerdefinierte gespeicherte Werte, die keiner Konfigurationszeile entsprechen. Öffnen Sie {name} direkt oder aktivieren Sie eine Konfigurationszeile, bevor Sie direkt bearbeiten."
+    "ui.edit_in_place_configuration_unmatched": "{name} enthält benutzerdefinierte gespeicherte Werte, die keiner Konfigurationszeile entsprechen. Öffne {name} direkt oder aktiviere eine Konfigurationszeile, bevor du direkt bearbeitest."
   },
   "en": {
     "ui.edit_in_place_banner_configuration": "Editing in {name}, configuration {configuration}",

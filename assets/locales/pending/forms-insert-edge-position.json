@@ -11,15 +11,15 @@
     "forms.insert.unrefined_moves": "On an unrefined Form the new loop moves the surface, so it lands where the preview shows, not exactly at the distance. To place it exactly, first refine all faces along the loop equally. The surface then moves only slightly, but an edge across the mirror plane takes a loop only in its middle."
   },
   "de": {
-    "forms.insert.cursor_help": "Klicken Sie auf eine Kante, um dort eine Kantenschleife quer zur Kante einzufügen. Abstand, etwa 25% oder 12 mm, legt die Position ab dem Ende fest, das dem Mauszeiger am nächsten ist.",
+    "forms.insert.cursor_help": "Klicke auf eine Kante, um dort eine Kantenschleife quer zur Kante einzufügen. Abstand, etwa 25% oder 12 mm, legt die Position ab dem Ende fest, das dem Mauszeiger am nächsten ist.",
     "forms.insert.distance": "Abstand",
-    "forms.insert.distance_invalid": "Geben Sie einen Abstand wie 25% oder 12 mm ein.",
-    "forms.insert.distance_range": "Wählen Sie einen Abstand zwischen 1% und 99% der Kante.",
+    "forms.insert.distance_invalid": "Gib einen Abstand wie 25% oder 12 mm ein.",
+    "forms.insert.distance_range": "Wähle einen Abstand zwischen 1% und 99% der Kante.",
     "forms.insert.lands_at": "{aim}, landet bei {place}",
     "forms.insert.position": "Position",
     "forms.insert.position_cursor": "Am Mauszeiger",
     "forms.insert.position_middle": "Mitte",
-    "forms.insert.unrefined_moves": "Bei einer nicht verfeinerten Form verschiebt die neue Kantenschleife die Fläche. Sie liegt deshalb dort, wo die Vorschau sie zeigt, und nicht genau im eingegebenen Abstand. Soll der Abstand genau stimmen, verfeinern Sie zuerst alle Flächen entlang der Schleife gleich stark. Die Fläche verschiebt sich dann nur wenig, aber eine Kante über die Spiegelebene hinweg nimmt eine Schleife nur in ihrer Mitte auf."
+    "forms.insert.unrefined_moves": "Bei einer nicht verfeinerten Form verschiebt die neue Kantenschleife die Fläche. Sie liegt deshalb dort, wo die Vorschau sie zeigt, und nicht genau im eingegebenen Abstand. Soll der Abstand genau stimmen, verfeinere zuerst alle Flächen entlang der Schleife gleich stark. Die Fläche verschiebt sich dann nur wenig, aber eine Kante über die Spiegelebene hinweg nimmt eine Schleife nur in ihrer Mitte auf."
   },
   "ar": {
     "forms.insert.cursor_help": "انقر على حافة لإدراج حلقة حواف عبرها عند تلك النقطة. تحدد المسافة، مثل 25% أو 12 mm، الموضع من الطرف الأقرب إلى المؤشر.",

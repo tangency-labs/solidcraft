@@ -8,7 +8,7 @@
     "browser.trace_regions_hint": "يضيف {modifier}+النقر منطقة أو يزيلها. يتبع {shift} إعدادات التحديد."
   },
   "de": {
-    "browser.trace_empty_hint": "Klicken Sie auf eine Form, um den ersten Bereich auszuwählen. {modifier}+Klick fügt Bereiche hinzu oder entfernt sie.",
+    "browser.trace_empty_hint": "Klicke auf eine Form, um den ersten Bereich auszuwählen. {modifier}+Klick fügt Bereiche hinzu oder entfernt sie.",
     "browser.trace_regions_hint": "{modifier}+Klick fügt einen Bereich hinzu oder entfernt ihn. {shift} folgt den Auswahleinstellungen."
   },
   "fr": {

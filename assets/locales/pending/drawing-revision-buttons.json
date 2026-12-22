@@ -22,7 +22,7 @@
   "de": {
     "cmd.drawing_revision": "Zeichnungsrevision hinzufügen",
     "cmd.drawing_revision_table": "Revisionstabelle",
-    "help.drawing.revision": "Fügt der Zeichnung eine Revisionszeile mit dem heutigen Datum hinzu, als Zeichner der zuletzt eingegebene Name. Verwenden Sie es bei jeder Änderung und Neuausgabe.",
+    "help.drawing.revision": "Fügt der Zeichnung eine Revisionszeile mit dem heutigen Datum hinzu, als Zeichner der zuletzt eingegebene Name. Verwende es bei jeder Änderung und Neuausgabe.",
     "help.drawing.revision_table": "Setzt die Revisionstabelle der Zeichnung auf dieses Blatt. Damit ist der Revisionsverlauf der Zeichnung sichtbar.",
     "revision.checked": "Geprüft",
     "revision.date": "Datum",

@@ -9,13 +9,13 @@
     "nav.level_key.unusable": "لا يمكن استخدام {key} هنا لأن SolidCraft يستخدمه. اضغط مفتاحًا آخر."
   },
   "de": {
-    "nav.level_key.help": "Halten Sie diese Taste beim Drehen gedrückt, damit die Ansicht waagerecht bleibt. Seitwärtsbewegungen drehen das Modell um die senkrechte Achse. Auf- und Abbewegungen gehen weiter über den Pol. Lassen Sie die Taste los, um wieder frei zu drehen. Die Taste darf nicht schon von den Mauseinstellungen, einem Tastenkürzel oder einer anderen Taste zum Gedrückthalten belegt sein.",
+    "nav.level_key.help": "Halte diese Taste beim Drehen gedrückt, damit die Ansicht waagerecht bleibt. Seitwärtsbewegungen drehen das Modell um die senkrechte Achse. Auf- und Abbewegungen gehen weiter über den Pol. Lass die Taste los, um wieder frei zu drehen. Die Taste darf nicht schon von den Mauseinstellungen, einem Tastenkürzel oder einer anderen Taste zum Gedrückthalten belegt sein.",
     "nav.level_key.label": "Waagerecht halten mit gehaltener Taste",
     "nav.level_key.press": "Taste drücken …",
     "nav.level_key.taken_holding": "{key} wird schon von „{setting}“ verwendet.",
     "nav.level_key.taken_mouse": "{key} wird schon von den Mauseinstellungen verwendet: {action}.",
     "nav.level_key.taken_shortcut": "{key} ist schon das Tastenkürzel für {command}.",
-    "nav.level_key.unusable": "{key} kann hier nicht verwendet werden, weil SolidCraft die Taste selbst braucht. Drücken Sie eine andere Taste."
+    "nav.level_key.unusable": "{key} kann hier nicht verwendet werden, weil SolidCraft die Taste selbst braucht. Drücke eine andere Taste."
   },
   "en": {
     "nav.level_key.help": "Hold this key while you orbit to keep the view level. Moving sideways turns the model around the vertical axis. Moving up and down still goes over the top. Let go of the key to orbit freely again. This key can't be one your mouse settings or a shortcut already use, or the same as another “while holding” key.",

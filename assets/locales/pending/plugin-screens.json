@@ -39,7 +39,7 @@
     "ui.screen_lost": "{title}: seine Fläche fehlt ({problem}); Fläche wählen und {title} auf Fläche wählen",
     "ui.screen_failed": "{title} beendet: {error}",
     "ui.screen_desktop_only": "Plugin-Bildschirme brauchen die Desktop-App",
-    "ui.screen_unplaced": "{title}: der Bildschirm passt nicht auf diese Fläche; wählen Sie eine glattere Fläche",
+    "ui.screen_unplaced": "{title}: der Bildschirm passt nicht auf diese Fläche; wähle eine glattere Fläche",
     "cmd.plugin.screen": "Plugin-Bildschirm",
     "cmd.plugin.screens": "Plugin-Bildschirme auflisten",
     "cmd.plugin.screen_run": "Plugin-Bildschirm starten"

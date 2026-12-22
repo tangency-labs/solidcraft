@@ -9,7 +9,7 @@
   },
   "de": {
     "ui.drawing_ribbon.model_dimensions_added": "Modellmaße: {added} hinzugefügt, {skipped} ausgelassen.",
-    "ui.drawing_ribbon.select_view_first": "Wählen Sie zuerst eine Ansicht auf dem Blatt aus."
+    "ui.drawing_ribbon.select_view_first": "Wähle zuerst eine Ansicht auf dem Blatt aus."
   },
   "he": {
     "ui.drawing_ribbon.model_dimensions_added": "מידות מודל: נוספו {added}, הושמטו {skipped}.",

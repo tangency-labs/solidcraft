@@ -1,7 +1,7 @@
 {
   "en": { "ui.pen_none_native": "Touch the view with a pen to see what it can do. Some systems report a pen as a finger, and then it doesn't show up here." },
   "ar": { "ui.pen_none_native": "المس العرض بقلم لترى ما يمكنه فعله. بعض الأنظمة تُبلغ عن القلم كأنه إصبع، وعندها لا يظهر هنا." },
-  "de": { "ui.pen_none_native": "Berühren Sie die Ansicht mit einem Stift, um zu sehen, was er kann. Manche Systeme melden einen Stift als Finger, dann erscheint er hier nicht." },
+  "de": { "ui.pen_none_native": "Berühre die Ansicht mit einem Stift, um zu sehen, was er kann. Manche Systeme melden einen Stift als Finger, dann erscheint er hier nicht." },
   "he": { "ui.pen_none_native": "גע בתצוגה עם עט כדי לראות מה הוא יודע לעשות. מערכות מסוימות מדווחות על עט כאצבע, ואז הוא לא מופיע כאן." },
   "ja": { "ui.pen_none_native": "ペンでビューに触れると、できることが表示されます。システムによってはペンを指として報告し、その場合ここには表示されません。" },
   "ko": { "ui.pen_none_native": "펜으로 뷰를 터치하면 펜이 할 수 있는 기능을 볼 수 있습니다. 일부 시스템은 펜을 손가락으로 보고하며, 그 경우 여기에 표시되지 않습니다." },

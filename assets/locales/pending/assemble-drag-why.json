@@ -10,9 +10,9 @@
     "ui.assemble_drag_plain_body": "{name} جسم وليس مكوّنًا. اجعله مكوّنًا (من الأجسام) لسحبه."
   },
   "de": {
-    "ui.assemble_drag_grounded": "{name} ist fixiert und bleibt daher, wo es ist. Heben Sie die Fixierung auf, um es zu ziehen.",
+    "ui.assemble_drag_grounded": "{name} ist fixiert und bleibt daher, wo es ist. Hebe die Fixierung auf, um es zu ziehen.",
     "ui.assemble_drag_held": "Dieses Teil lässt sich nicht ziehen: {why}",
-    "ui.assemble_drag_plain_body": "{name} ist ein Körper, keine Komponente. Machen Sie daraus eine Komponente (Aus Körpern), um es zu ziehen."
+    "ui.assemble_drag_plain_body": "{name} ist ein Körper, keine Komponente. Mache daraus eine Komponente (Aus Körpern), um es zu ziehen."
   },
   "he": {
     "ui.assemble_drag_grounded": "{name} מקובע, ולכן הוא נשאר במקומו. בטל את הקיבוע כדי לגרור אותו.",

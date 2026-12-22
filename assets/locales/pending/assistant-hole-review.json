@@ -22,10 +22,10 @@
     "ui.agent_hole_review_title": "مراجعة الثقب المقترح"
   },
   "de": {
-    "ui.agent_hole_review_busy": "Schließen Sie das geöffnete Werkzeug ab, um diese Vorschau zu sehen.",
+    "ui.agent_hole_review_busy": "Schließe das geöffnete Werkzeug ab, um diese Vorschau zu sehen.",
     "ui.agent_hole_review_checking": "Schnittvorschau wird berechnet…",
-    "ui.agent_hole_review_invalid": "Geben Sie Koordinaten und einen positiven Durchmesser ein. Die Tiefe kann leer oder positiv sein.",
-    "ui.agent_hole_review_model_view": "Öffnen Sie eine Modellansicht, um die Vorschau zu sehen.",
+    "ui.agent_hole_review_invalid": "Gib Koordinaten und einen positiven Durchmesser ein. Die Tiefe kann leer oder positiv sein.",
+    "ui.agent_hole_review_model_view": "Öffne eine Modellansicht, um die Vorschau zu sehen.",
     "ui.agent_hole_review_no_cut": "Der vorgeschlagene Schnitt trifft den Zielkörper nicht.",
     "ui.agent_hole_review_position": "Position und Größe in mm",
     "ui.agent_hole_review_target": "Zielkörper: {name}",

@@ -11,8 +11,8 @@
   },
   "de": {
     "ui.drawing_ribbon.check_clean": "Zeichnung prüfen hat nichts zu beheben gefunden.",
-    "ui.drawing_ribbon.check_found": "Zeichnung prüfen hat {count} zu behebende Punkte gefunden. Führen Sie drawing.check für die Liste aus.",
-    "ui.drawing_ribbon.open_drawing_first": "Öffnen Sie zuerst eine Zeichnung."
+    "ui.drawing_ribbon.check_found": "Zeichnung prüfen hat {count} zu behebende Punkte gefunden. Führe drawing.check für die Liste aus.",
+    "ui.drawing_ribbon.open_drawing_first": "Öffne zuerst eine Zeichnung."
   },
   "he": {
     "ui.drawing_ribbon.check_clean": "בדיקת השרטוט לא מצאה דבר לתיקון.",

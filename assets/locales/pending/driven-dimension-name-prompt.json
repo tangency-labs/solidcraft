@@ -13,7 +13,7 @@
   },
   "de": {
     "dialog.dimension_name_driven": "Das abhängige Maß benennen",
-    "dialog.dimension_name_driven_empty": "Geben Sie einen Namen für das Maß ein",
+    "dialog.dimension_name_driven_empty": "Gib einen Namen für das Maß ein",
     "dialog.dimension_name_driven_note": "Das abhängige Maß behält diesen Namen, und der Name wird in den Wert von {param} eingefügt.",
     "dialog.dimension_name_driven_taken": "`{name}` ist der Name des Maßes, das gerade erstellt wird"
   },

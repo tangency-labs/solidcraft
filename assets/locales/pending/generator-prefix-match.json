@@ -4,7 +4,7 @@
     "ui.generator.no_match": "لا يوجد مولّد مثبّت ينشئ رمز الطلب {code}."
   },
   "de": {
-    "ui.generator.multiple_matches": "Mehrere Generatoren passen zu diesem Code. Wählen Sie aus, welchen Sie verwenden möchten.",
+    "ui.generator.multiple_matches": "Mehrere Generatoren passen zu diesem Code. Wähle aus, welchen du verwenden möchtest.",
     "ui.generator.no_match": "Kein installierter Generator erzeugt den Bestellcode {code}."
   },
   "en": {

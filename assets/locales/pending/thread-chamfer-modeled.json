@@ -9,7 +9,7 @@
     "thread.error.chamfer_requires_modeled": "لشطف طرف السن اللولبي، فعّل خيار «مُنمذج» (modeled: true)."
   },
   "de": {
-    "thread.error.chamfer_requires_modeled": "Um das Gewindeende anzufasen, aktivieren Sie „Modelliert“ (modeled: true)."
+    "thread.error.chamfer_requires_modeled": "Um das Gewindeende anzufasen, aktiviere „Modelliert“ (modeled: true)."
   },
   "he": {
     "thread.error.chamfer_requires_modeled": "כדי ליצור שיפוע בקצה התבריג, הפעל את האפשרות „ממודל” (modeled: true)."

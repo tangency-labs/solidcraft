@@ -12,7 +12,7 @@
   "de": {
     "drive.all_constrained": "Alle Gelenke sind vollständig eingeschränkt, sodass es nichts anzutreiben gibt.",
     "drive.fully_constrained": "{joint} ist vollständig eingeschränkt (0 Freiheitsgrade): Seine Teile können sich nicht gegeneinander bewegen, sodass es nichts anzutreiben gibt.",
-    "drive.suppressed": "{joint} ist unterdrückt, sodass es nichts anzutreiben gibt. Heben Sie die Unterdrückung auf, damit es sich bewegen kann."
+    "drive.suppressed": "{joint} ist unterdrückt, sodass es nichts anzutreiben gibt. Hebe die Unterdrückung auf, damit es sich bewegen kann."
   },
   "he": {
     "drive.all_constrained": "כל המפרקים מוגבלים לחלוטין, כך שאין מה להניע.",

@@ -29,7 +29,7 @@
   },
   "de": {
     "ui.drawing_centre_line_tool.long_line": "{count} Bohrungen auf einer Linie: je ein Mittelpunktkreuz und eine Mittellinie durch sie.",
-    "ui.drawing_centre_line_tool.on_neither": "Diese Bohrung liegt weder auf der Mittellinie noch auf dem Lochkreis. Schließen Sie diese ab, um eine neue zu beginnen."
+    "ui.drawing_centre_line_tool.on_neither": "Diese Bohrung liegt weder auf der Mittellinie noch auf dem Lochkreis. Schließe diese ab, um eine neue zu beginnen."
   },
   "ko": {
     "ui.drawing_centre_line_tool.long_line": "한 줄 위의 구멍 {count}개: 각 구멍에 중심 표시, 구멍을 지나는 중심선.",

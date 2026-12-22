@@ -15,14 +15,14 @@
     "help.connect_state_unreadable": "Settings file cannot be read"
   },
   "de": {
-    "help.connect_found_note": "Die auf diesem Computer gefundenen KI-Assistenten. Verbinden fügt den SolidCraft-Server zu den Einstellungen eines Assistenten hinzu und behält die alte Datei als .bak. Starten Sie den Assistenten danach neu, damit er ihn lädt.",
+    "help.connect_found_note": "Die auf diesem Computer gefundenen KI-Assistenten. Verbinden fügt den SolidCraft-Server zu den Einstellungen eines Assistenten hinzu und behält die alte Datei als .bak. Starte den Assistenten danach neu, damit er ihn lädt.",
     "help.connect_assistant": "Assistent",
     "help.connect_state": "Status",
     "help.connect_none": "Auf diesem Computer wurde kein unterstützter Assistent gefunden.",
     "help.connect_action": "Verbinden",
     "help.connect_other": "Andere Assistenten",
-    "help.connect_other_note": "Für einen Assistenten, der nicht aufgeführt ist, fügen Sie diesen Server zu seinen MCP-Einstellungen hinzu. Die meisten Assistenten lesen diese mcpServers-Form; wo die Einstellungsdatei liegt, steht in der Dokumentation des Assistenten.",
-    "help.connect_done": "{name} ist verbunden. Starten Sie es neu, damit es den SolidCraft-Server lädt.",
+    "help.connect_other_note": "Für einen Assistenten, der nicht aufgeführt ist, füge diesen Server zu seinen MCP-Einstellungen hinzu. Die meisten Assistenten lesen diese mcpServers-Form; wo die Einstellungsdatei liegt, steht in der Dokumentation des Assistenten.",
+    "help.connect_done": "{name} ist verbunden. Starte es neu, damit es den SolidCraft-Server lädt.",
     "help.connect_state_connected": "Verbunden",
     "help.connect_state_not_connected": "Nicht verbunden",
     "help.connect_state_outdated": "Alter Pfad zu SolidCraft",

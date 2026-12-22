@@ -8,8 +8,8 @@
     "gear.preview_unavailable": "لا يستطيع المتصفح عرض معاينة لهذا الترس. لا يزال بإمكانك تطبيق إعدادات الترس."
   },
   "de": {
-    "gear.preview_too_large": "Dieser Entwurf oder diese Vorschau ist zu groß für den Browser. Sie können die Zahnradeinstellungen trotzdem anwenden.",
-    "gear.preview_unavailable": "Der Browser kann keine Vorschau dieses Zahnrads anzeigen. Sie können die Zahnradeinstellungen trotzdem anwenden."
+    "gear.preview_too_large": "Dieser Entwurf oder diese Vorschau ist zu groß für den Browser. Du kannst die Zahnradeinstellungen trotzdem anwenden.",
+    "gear.preview_unavailable": "Der Browser kann keine Vorschau dieses Zahnrads anzeigen. Du kannst die Zahnradeinstellungen trotzdem anwenden."
   },
   "he": {
     "gear.preview_too_large": "התכנון או התצוגה המקדימה גדולים מדי עבור הדפדפן. עדיין אפשר להחיל את הגדרות גלגל השיניים.",

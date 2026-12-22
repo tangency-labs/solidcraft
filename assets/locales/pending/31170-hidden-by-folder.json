@@ -6,7 +6,7 @@
     "browser.hidden_by_folder": "مخفي بواسطة المجلد {folder}. أظهر المجلد لرؤيته."
   },
   "de": {
-    "browser.hidden_by_folder": "Durch den Ordner {folder} ausgeblendet. Blenden Sie den Ordner ein, um es zu sehen."
+    "browser.hidden_by_folder": "Durch den Ordner {folder} ausgeblendet. Blende den Ordner ein, um es zu sehen."
   },
   "he": {
     "browser.hidden_by_folder": "מוסתר על ידי התיקייה {folder}. הציגו את התיקייה כדי לראות אותו."

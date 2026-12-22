@@ -8,8 +8,8 @@
   "de": {
     "forms.prototype.delete_edges": "Kanten löschen",
     "forms.prototype.delete_points": "Punkte löschen",
-    "forms.prototype.select_edges_for_tool": "Wählen Sie eine oder mehrere Formkanten aus, um dieses Werkzeug zu verwenden.",
-    "forms.prototype.select_points_for_tool": "Wählen Sie einen oder mehrere Formpunkte aus, um dieses Werkzeug zu verwenden."
+    "forms.prototype.select_edges_for_tool": "Wähle eine oder mehrere Formkanten aus, um dieses Werkzeug zu verwenden.",
+    "forms.prototype.select_points_for_tool": "Wähle einen oder mehrere Formpunkte aus, um dieses Werkzeug zu verwenden."
   },
   "ar": {
     "forms.prototype.delete_edges": "حذف الحواف",

@@ -19,9 +19,9 @@
     "update.prepare_dmg": "Herunterladen und prüfen",
     "update.quit_and_update": "Beenden und aktualisieren",
     "update.dmg_ready": "Das geprüfte Disk-Image ist bereit. Finder öffnet es, sobald SolidCraft beendet wurde.",
-    "update.dmg_step_quit": "1. Wählen Sie Beenden und aktualisieren und speichern Sie ungesicherte Entwürfe bei Nachfrage.",
-    "update.dmg_step_copy": "2. Ziehen Sie SolidCraft im Finder in Programme und ersetzen Sie die vorige Version.",
-    "update.dmg_step_reopen": "3. Öffnen Sie SolidCraft erneut aus Programme."
+    "update.dmg_step_quit": "1. Wähle Beenden und aktualisieren und speichere ungesicherte Entwürfe bei Nachfrage.",
+    "update.dmg_step_copy": "2. Ziehe SolidCraft im Finder in Programme und ersetze die vorige Version.",
+    "update.dmg_step_reopen": "3. Öffne SolidCraft erneut aus Programme."
   },
   "he": {
     "update.prepare_dmg": "הורדה ואימות",

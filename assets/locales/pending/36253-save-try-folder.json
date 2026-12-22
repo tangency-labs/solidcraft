@@ -6,7 +6,7 @@
     "ui.save_try_folder": "{error}. جرّب مجلدًا آخر، مثل {folder}"
   },
   "de": {
-    "ui.save_try_folder": "{error}. Versuchen Sie einen anderen Ordner, zum Beispiel {folder}"
+    "ui.save_try_folder": "{error}. Versuche einen anderen Ordner, zum Beispiel {folder}"
   },
   "he": {
     "ui.save_try_folder": "{error}. נסו תיקייה אחרת, למשל {folder}"

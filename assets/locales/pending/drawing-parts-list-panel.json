@@ -5,8 +5,8 @@
     "ui.drawing_parts_list.renumber": "يعيد ترقيم عناصر القائمة بدءًا من 1 دون فجوات، وتتبعها البالونات."
   },
   "de": {
-    "ui.drawing_parts_list.number": "Geben Sie eine Zahl in Millimetern ein.",
-    "ui.drawing_parts_list.place": "Klicken Sie auf das Blatt, um die Stückliste zu platzieren. Nahe einer Ecke des Rahmens rastet sie an dieser Ecke ein.",
+    "ui.drawing_parts_list.number": "Gib eine Zahl in Millimetern ein.",
+    "ui.drawing_parts_list.place": "Klicke auf das Blatt, um die Stückliste zu platzieren. Nahe einer Ecke des Rahmens rastet sie an dieser Ecke ein.",
     "ui.drawing_parts_list.renumber": "Nummeriert die Positionen der Liste ab 1 ohne Lücken neu; die Positionsnummern folgen."
   },
   "en": {

@@ -6,7 +6,7 @@
     "ui.drawing_dimension_tool.outline_no_size": "لا يوجد لهذا المحيط بُعد خاص به يمكن وضع بُعد له: اختر حافة، أو محيط أسطوانة أو مخروط أو كرة."
   },
   "de": {
-    "ui.drawing_dimension_tool.outline_no_size": "Diese Umrisslinie hat kein eigenes Maß, das sich bemaßen lässt: Wählen Sie eine Kante oder die Umrisslinie eines Zylinders, Kegels oder einer Kugel."
+    "ui.drawing_dimension_tool.outline_no_size": "Diese Umrisslinie hat kein eigenes Maß, das sich bemaßen lässt: Wähle eine Kante oder die Umrisslinie eines Zylinders, Kegels oder einer Kugel."
   },
   "he": {
     "ui.drawing_dimension_tool.outline_no_size": "לקו המתאר הזה אין מידה משלו שאפשר לסמן: בחרו קצה, או קו מתאר של גליל, חרוט או כדור."
