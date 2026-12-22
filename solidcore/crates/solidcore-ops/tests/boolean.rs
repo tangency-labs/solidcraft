@@ -8912,6 +8912,7 @@ fn a_torus_cut_a_hair_inside_its_seams_tangency_keeps_its_half() {
 /// The same plane 1.2e-5 below the top is within the intersection tolerance (2e-5) of the torus
 /// all over the ring, which no boolean can place: the torus is left whole, as before.
 #[test]
+#[allow(clippy::disallowed_methods)] // the test's closed form, not ops computing geometry
 fn a_plane_a_hair_below_a_large_toruss_top_cuts_its_ring() {
     all_fixes();
     let (major, r, base) = (30000.0, 8000.0, 7999.9999);
