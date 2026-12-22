@@ -793,6 +793,22 @@ ball's sphere. Setback: the rounds stop short and a 2n-sided hole is filled.*
   refused as unsupported, naming the vertex. Rails that cross only
   past the vertex along one edge, or behind it along both, are refused without being told
   apart.
+  When two opposite edges in a four-edge Turn are rounded and their rails cross a side
+  edge at different points, the round whose rail crosses farther from the corner runs
+  on to the face across that edge. The other rail ends where it meets the continuing
+  round on its own trimmed face. At a side edge classified as tangent by the corner's
+  Join angle, the continuing round touches the face across the edge. The side cut is a
+  tangent end (§3.1), built from the seam toward the split end. For the rail crossing,
+  the two crossings' separation gives the initial step into the retained side of the
+  seam. The mitre holds its two rail endpoints and uses the existing section solver
+  between them. The fitted curve is accepted only when the trim gap is bounded along
+  its whole length on both exact rounds.
+  Inserting such a corner can place both ends of a short one-sided cut at the same
+  point before stitching. When exactly one curve endpoint still matches that point,
+  an upper bound on the curve's length plus its matching endpoint's gap and that
+  endpoint's evaluation rounding encloses the cut in the existing vertex and edge zones. This permits squeezing the cut at the
+  point chosen during imprinting. The regression is
+  `a_round_along_a_chamfer_round_a_drafted_rounded_tray_builds` in the blend ops tests.
 - **Swept.** Each round ends on its own section in the plane through the side edge square to its
   edge; the section is revolved about the side edge through the corner's turn. Between planes at a
   straight side edge this is an exact torus segment (a horn torus touching the axis at the side

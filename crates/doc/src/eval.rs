@@ -1822,6 +1822,12 @@ impl ModelState {
         self.net_edits.get(&feature)
     }
 
+    /// What Surface from Net `feature` made in this evaluation: the face's degrees, counts and
+    /// knots, whether it closes, its poles and creases.
+    pub fn net_sheet_report(&self, feature: u64) -> Option<&kernel::nets::NetSheet> {
+        self.net_sheets.get(&feature)
+    }
+
     /// What dogbone `feature` relieved and skipped in this evaluation.
     pub fn dogbone_report(&self, feature: u64) -> Option<&crate::dogbone::DogboneReport> {
         self.dogbones.get(&feature)
@@ -2047,6 +2053,8 @@ pub struct ModelState {
     /// What each Rebuild Surface did (by feature id): each face's nets and certified bound, each
     /// edge's kind, for its result.
     pub(crate) net_edits: BTreeMap<u64, kernel::nets::NetEdited>,
+    /// What each Surface from Net made (by feature id), for its result.
+    pub(crate) net_sheets: BTreeMap<u64, kernel::nets::NetSheet>,
     /// What each living hinge cut (by feature id), for its result.
     living_hinges: BTreeMap<u64, living_hinge::HingeReport>,
     /// What each Tab and Slot did (by feature id), for its result.
@@ -2282,6 +2290,7 @@ impl ModelState {
             feature_bodies,
             parting_drafts,
             net_edits,
+            net_sheets,
             tab_slots,
             living_hinges,
             mating,
@@ -2327,6 +2336,7 @@ impl ModelState {
             feature_bodies: feature_bodies.clone(),
             parting_drafts: parting_drafts.clone(),
             net_edits: net_edits.clone(),
+            net_sheets: net_sheets.clone(),
             tab_slots: tab_slots.clone(),
             living_hinges: living_hinges.clone(),
             mating: mating.clone(),
@@ -4038,7 +4048,8 @@ impl ChainGrid2 {
 
 impl ModelState {
     /// Rough heap footprint of this state's own containers (`ModelBody` slots and metadata
-    /// collections), excluding shared `Body` geometry and `SolvedSketch` payloads.
+    /// collections, the Rebuild Surface and Surface from Net reports among them: each state holds
+    /// its own copy of those maps), excluding shared `Body` geometry and `SolvedSketch` payloads.
     fn container_bytes(&self) -> usize {
         std::mem::size_of::<Self>()
             .saturating_add(self.bodies.capacity().saturating_mul(std::mem::size_of::<ModelBody>()))
@@ -4050,6 +4061,8 @@ impl ModelState {
             .saturating_add(self.modelled_threads.values().map(Vec::len).sum::<usize>().saturating_mul(192))
             .saturating_add(self.construct.len().saturating_mul(192))
             .saturating_add(self.frame_members.capacity().saturating_mul(std::mem::size_of::<crate::frame::MemberRecord>()))
+            .saturating_add(self.net_edits_bytes())
+            .saturating_add(self.net_sheets_bytes())
     }
 
     /// Rough heap footprint, for the evaluation cache's byte budget. The bodies' B-rep
@@ -4065,6 +4078,7 @@ impl ModelState {
             + self.modelled_threads.values().map(Vec::len).sum::<usize>() * 192
             + self.construct.len() * 192
             + self.net_edits_bytes()
+            + self.net_sheets_bytes()
     }
 
     /// The heap the Rebuild Surface reports hold ([`ModelState::net_edits`]): each report's faces
@@ -4078,6 +4092,24 @@ impl ModelState {
                     .capacity()
                     .saturating_mul(std::mem::size_of::<kernel::nets::FaceEdited>())
                     .saturating_add(r.edges.capacity().saturating_mul(std::mem::size_of::<kernel::nets::EdgeEdited>()))
+                    .saturating_add(64)
+            })
+            .fold(0, usize::saturating_add)
+    }
+
+    /// The heap the Surface from Net reports hold ([`ModelState::net_sheets`]): each report's knots,
+    /// poles and creases and its node in the map. Cloned with the state, as the rebuild reports
+    /// are, so [`ModelState::added_bytes`] counts it in full too.
+    fn net_sheets_bytes(&self) -> usize {
+        self.net_sheets
+            .values()
+            .map(|r| {
+                let knots = r.knots.iter().map(Vec::capacity).fold(0, usize::saturating_add);
+                knots
+                    .saturating_mul(std::mem::size_of::<f64>())
+                    .saturating_add(r.poles.capacity().saturating_mul(std::mem::size_of::<kernel::nets::BoxSide>()))
+                    .saturating_add(r.creases.capacity().saturating_mul(std::mem::size_of::<kernel::nets::NetCrease>()))
+                    .saturating_add(std::mem::size_of::<kernel::nets::NetSheet>())
                     .saturating_add(64)
             })
             .fold(0, usize::saturating_add)
@@ -4108,6 +4140,7 @@ impl ModelState {
             + self.modelled_threads.values().map(Vec::len).sum::<usize>() * 192
             + self.construct.len() * 192
             + self.net_edits_bytes()
+            + self.net_sheets_bytes()
     }
 
     pub fn body(&self, name: &str) -> Option<&ModelBody> {
@@ -34791,6 +34824,7 @@ fn eval_feature_kind(
         | FeatureKind::SurfaceRuled { .. }
         | FeatureKind::SurfaceUntrim { .. } => surface::eval(doc, vals, f, st, warning),
         FeatureKind::SurfaceRebuild { .. } => net_edit::eval(vals, f, st, warning),
+        FeatureKind::SurfaceFromNet { .. } => net_edit::eval_from_net(f, st),
         FeatureKind::EditFace { .. } => edit_face::eval(f, st, warning),
         FeatureKind::Emboss { .. }
         | FeatureKind::Rib { .. }

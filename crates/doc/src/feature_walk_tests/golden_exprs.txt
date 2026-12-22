@@ -714,6 +714,7 @@ surface_rebuild
   inputs:
     Tolerance = srebuild.tolerance (Length)
   expressions: srebuild.tolerance
+surface_from_net
 edit_face
 surface_morph
   inputs:

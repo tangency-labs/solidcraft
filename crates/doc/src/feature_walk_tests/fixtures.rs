@@ -411,6 +411,11 @@ pub(super) fn fixtures() -> Vec<(&'static str, Value)> {
                 "tolerance": "srebuild.tolerance"}),
         ),
         (
+            "surface_from_net",
+            json!({"type": "surface_from_net", "net": {"degree": {"u": 1, "v": 1},
+                "control_points": [[[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]], [[7.0, 8.0, 9.0], [10.0, 11.0, 12.0]]]}}),
+        ),
+        (
             "edit_face",
             json!({"type": "edit_face", "body": "B", "face": o,
                 "field": {"degree": {"u": 1, "v": 1}, "count": {"u": 2, "v": 2}, "knots": {"u": [0.0, 0.0, 1.0, 1.0], "v": [0.0, 0.0, 1.0, 1.0]},

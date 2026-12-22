@@ -2433,6 +2433,15 @@ fn cmd_mcp(args: &[String]) -> Result<(), String> {
     if render_gpu && flag(args, "--connect").is_some() {
         return Err("mcp: --render-gpu installs a headless image host; a connected application owns its own device".into());
     }
+    if let Some(addr) = flag(args, "--connect") {
+        if !addr.rsplit_once(':').and_then(|(_, p)| p.parse::<u16>().ok()).is_some_and(|p| p != 0) {
+            return Err(format!("mcp: --connect wants HOST:PORT, such as 127.0.0.1:7878, not `{addr}`"));
+        }
+        // The app's token goes with the first request, so it never leaves this machine.
+        if let Some(why) = solidcraft_mcp::not_loopback(addr) {
+            return Err(format!("mcp: --connect only connects to this machine: {why}"));
+        }
+    }
     install_renderer();
     let options = solidcraft_mcp::Options::from_args_and_env(args).map_err(|e| format!("mcp: {e}"))?;
     if options.compact {
@@ -3181,6 +3190,19 @@ mod tests {
         ] {
             let err = known_args("mcp", &strs(bad), MCP_VALUED_FLAGS, MCP_SWITCH_FLAGS, false).unwrap_err();
             assert!(err.contains(expect), "{bad:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn mcp_connect_refuses_another_machine_before_connecting() {
+        for addr in ["example.com:7878", "192.168.1.10:7878", "[2001:db8::1]:7878", "0.0.0.0:7878"] {
+            let err = crate::cmd_mcp(&strs(&["--connect", addr])).unwrap_err();
+            assert!(err.contains("only connects to this machine") && err.contains(addr), "{addr}: {err}");
+        }
+        // A missing port is named as such first, whatever the host.
+        for addr in ["localhost", "127.0.0.1:0", "example.com"] {
+            let err = crate::cmd_mcp(&strs(&["--connect", addr])).unwrap_err();
+            assert!(err.contains("HOST:PORT"), "{addr}: {err}");
         }
     }
 

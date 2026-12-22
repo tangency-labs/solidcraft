@@ -57,6 +57,8 @@ pub use server::NotificationSink;
 pub use server::Server;
 pub use skill_reference::skill_file;
 pub use skill_reference::skills;
+#[cfg(not(target_arch = "wasm32"))]
+pub use solidcraft_control::client::not_loopback;
 pub use solidcraft_mcp_server::PROTOCOL_VERSION;
 pub use solidcraft_mcp_server::SUPPORTED_VERSIONS;
 pub use step_log::STEP_LOG_ENV;

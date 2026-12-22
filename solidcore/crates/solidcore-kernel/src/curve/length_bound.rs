@@ -333,7 +333,7 @@ impl Curve {
     /// line's [`Line::segment_over`](crate::curve::line::Line::segment_over), the
     /// B-spline-based kinds' evaluated ends within their degree's rounding; `None` for
     /// another kind or a line end without a bound.
-    pub(super) fn ends_with_rounding(
+    pub(crate) fn ends_with_rounding(
         &self,
         k: &Kernel,
         interval: &Extent1d,
