@@ -4096,16 +4096,20 @@ fn press_pull(s: &mut Session, p: &Value) -> Result<Value> {
     })
 }
 
-/// Edges a Fillet vertex pick adds, in topology order. Skip free boundaries and
-/// seams where a face meets itself. As with face picks, the blend drops smooth joins.
+/// Edges a Fillet vertex pick adds, in topology order. Keep the same whole
+/// edge as an edge click when a surface seam splits it, even with Tangent Chain off.
 pub fn fillet_vertex_edges(body: &solidcraft_doc::ModelBody, vertex: usize) -> Vec<usize> {
     let topology = body.body.topology();
-    (0..topology.edge_count())
-        .filter(|&edge| {
-            topology.edge_vertices(edge).is_some_and(|[a, b]| a as usize == vertex || b as usize == vertex)
-                && topology.edge_face_pair(edge).is_some_and(|[a, b]| a != b)
-        })
-        .collect()
+    let running_on = body.running_on();
+    let mut edges = std::collections::BTreeSet::new();
+    for edge in 0..topology.edge_count() {
+        if topology.edge_vertices(edge).is_some_and(|[a, b]| a as usize == vertex || b as usize == vertex)
+            && topology.edge_face_pair(edge).is_some_and(|[a, b]| a != b)
+        {
+            edges.extend(running_on.whole_edge(edge));
+        }
+    }
+    edges.into_iter().collect()
 }
 
 /// Lower a corner selection to ordinary edge picks, so naming, editing and replay
