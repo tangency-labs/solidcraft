@@ -973,6 +973,25 @@ fn joint_plate_k_plate_volume() {
     assert!((bounds.min.z - 50.0).abs() < 1e-6 && (bounds.max.z - 60.0).abs() < 1e-6, "{bounds:?}");
 }
 
+/// A bolted plate whose 30 mm hole is wider than an SHS 40x40x4 brace's flat face builds as it
+/// did before members were drilled: the brace gets no holes and the warning names it, the chord
+/// gets its holes (#31920's review: 478,794 mm³ in 0.69.0).
+#[test]
+fn joint_plate_a_bolt_wider_than_a_flat_leaves_that_member_bare() {
+    let members = [
+        (shs("SHS 100x100x5"), "XY", vec![("chord", (-500.0, 0.0), (500.0, 0.0))]),
+        (shs("SHS 40x40x4"), "XY", vec![("brace", (0.0, 0.0), (0.0, 400.0))]),
+    ];
+    let holes =
+        serde_json::json!({"reach": "200", "lines": "one", "hole_diameter": "30", "edge_distance": "40", "pitch": "90", "end_clearance": "40"});
+    let (_, model, id) = joint_design(&members, &["chord", "brace"], holes);
+    let bodies = joint_plate_bodies(&model, id);
+    let plate = bodies.iter().find(|b| b.0 == "Joint plate").unwrap_or_else(|| panic!("{bodies:?}"));
+    assert!((plate.1 - 478_794.0).abs() <= 1.0, "{bodies:?}");
+    let warning = warning_of(&model, id);
+    assert!(warning.contains("No holes fit on brace") && !warning.contains("No holes fit on chord"), "{warning}");
+}
+
 #[test]
 fn joint_plate_holes_cut_the_plate() {
     let (_, model, id) = k_joint(None, (0.0, 0.0), serde_json::json!({"lines": "one"}));
@@ -3737,7 +3756,7 @@ fn holes_stop_at_a_short_members_end() {
 /// The members' own hole size says where their holes may sit, not the plate's. On SHS 100, lines 70
 /// apart take 10 mm bores under the plate's 22 mm holes, which alone wouldn't fit the flat. On a
 /// 40 mm oak bar, lines 24 apart under 10 mm holes don't take 30 mm bores, which would break out
-/// of its sides. A bore as wide as the flat is refused.
+/// of its sides. A bore as wide as the flat leaves each member without holes, as a plate hole does.
 #[test]
 fn the_member_hole_sets_where_holes_sit() {
     let two = |gauge: &str, edge: &str, plate: &str, member: Option<&str>| {
@@ -3757,8 +3776,7 @@ fn the_member_hole_sets_where_holes_sit() {
     let oak = |extra| oak_design(vec![(bar.clone(), "XY", k_lines().to_vec())], &TIMBER, extra);
     assert_eq!(bare(&oak(two("24", "7", "10", None))), 0);
     assert_eq!(bare(&oak(two("24", "7", "10", Some("30")))), 3);
-    let (_, model, id) = k_joint(None, (0.0, 0.0), two("70", "14", "22", Some("90")));
-    assert!(error_of(&model, id).contains("a hole as wide as a member's flat face, or wider"), "{}", error_of(&model, id));
+    assert_eq!(bare(&k_joint(None, (0.0, 0.0), two("70", "14", "22", Some("90")))), 3);
 }
 
 /// Built-in set `set` in `mode` with bolt `bolt`, the set's own default grade and steel, for the
