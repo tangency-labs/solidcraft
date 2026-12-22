@@ -678,7 +678,11 @@ impl IntersectorBrepP2<FilletObject> for InsertionGeometry<'_> {
         let target = r == InsertionBody::Target && self.target.vertices().get(d).is_some();
         let result = self.with_edit(r, |b, env| {
             let mut edge = None;
-            brep::p5::combine_with_notifications(k, b, s, d, &mut edge, Some(env))?;
+            if r == InsertionBody::Intermediate {
+                brep::p5::combine_imprinted_vertices(k, b, s, d, &mut edge, env)?;
+            } else {
+                brep::p5::combine_with_notifications(k, b, s, d, &mut edge, Some(env))?;
+            }
             Ok(edge.map(|e| Self::handle(r, EntityRef::Edge(e))))
         });
         // Even a failed edit can retain partial writes. Record the

@@ -776,7 +776,7 @@ impl FilletBrep {
         corner: Option<FilletCornerId>,
         corners: CornerLookup<'_>,
         solvers: &[FilletSolver],
-        target: &Brep,
+        target: &mut Brep,
     ) -> Result<()> {
         self.calc_edge_fillet_int_fillet_with_error_info(
             k, e, corner, corners, solvers, target, None,
@@ -796,7 +796,7 @@ impl FilletBrep {
         corner: Option<FilletCornerId>,
         corners: CornerLookup<'_>,
         solvers: &[FilletSolver],
-        target: &Brep,
+        target: &mut Brep,
         error_info: Option<&mut ErrorInfo<ExecutiveErrorObject>>,
     ) -> Result<()> {
         self.calc_edge_fillet_int_fillet_with_context_and_error_info(
@@ -827,7 +827,7 @@ impl FilletBrep {
         corner: Option<FilletCornerId>,
         corners: CornerLookup<'_>,
         context: &impl super::p5::FilletEdgeContext,
-        target: &Brep,
+        target: &mut Brep,
         error_info: Option<&mut ErrorInfo<ExecutiveErrorObject>>,
     ) -> Result<()> {
         // locals: get filletSurface FilletGeoms
@@ -2639,7 +2639,14 @@ mod tests {
 
         // uses without fillet geometry
         let err = fb
-            .calc_edge_fillet_int_fillet(&k, e, None, CornerLookup::default(), &[], &Brep::new())
+            .calc_edge_fillet_int_fillet(
+                &k,
+                e,
+                None,
+                CornerLookup::default(),
+                &[],
+                &mut Brep::new(),
+            )
             .unwrap_err();
         assert_eq!(
             failure(&err),
@@ -2657,7 +2664,14 @@ mod tests {
 
         // neither end processed
         let err = fb
-            .calc_edge_fillet_int_fillet(&k, e, None, CornerLookup::default(), &[], &Brep::new())
+            .calc_edge_fillet_int_fillet(
+                &k,
+                e,
+                None,
+                CornerLookup::default(),
+                &[],
+                &mut Brep::new(),
+            )
             .unwrap_err();
         assert_eq!(code(&err), Some(SM_ERR), "{err:?}");
         assert_eq!(
@@ -2677,8 +2691,14 @@ mod tests {
         fb.fillet_vertex_mut(a)
             .unwrap()
             .set_status(FilStatus::Processed);
-        let r =
-            fb.calc_edge_fillet_int_fillet(&k, e, None, CornerLookup::default(), &[], &Brep::new());
+        let r = fb.calc_edge_fillet_int_fillet(
+            &k,
+            e,
+            None,
+            CornerLookup::default(),
+            &[],
+            &mut Brep::new(),
+        );
         assert_ne!(
             r.as_ref().err().and_then(unit_of),
             Some("blend.fillet_geom_p5"),
@@ -2690,7 +2710,14 @@ mod tests {
             .unwrap()
             .set_status(FilStatus::Processed);
         let err = fb
-            .calc_edge_fillet_int_fillet(&k, e, None, CornerLookup::default(), &[], &Brep::new())
+            .calc_edge_fillet_int_fillet(
+                &k,
+                e,
+                None,
+                CornerLookup::default(),
+                &[],
+                &mut Brep::new(),
+            )
             .unwrap_err();
         assert_eq!(code(&err), Some(SM_ERR_NULL_POINTER), "{err:?}");
     }
@@ -3024,7 +3051,7 @@ mod tests {
             None,
             CornerLookup::default(),
             &solvers,
-            &Brep::new(),
+            &mut Brep::new(),
         )
         .unwrap();
 
