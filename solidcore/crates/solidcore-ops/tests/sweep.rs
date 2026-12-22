@@ -6141,6 +6141,51 @@ fn a_revolve_whose_wall_comes_back_inside_the_tolerance_is_refused() {
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
 
+/// The ring of [`a_revolve_whose_wall_comes_back_inside_the_tolerance_is_refused`] with each edge
+/// a B-spline of degree 1 on its two ends, its inner wall's also with unequal weights: the same
+/// segments, so the same turns are refused by the same name, and one just clear of them builds
+/// the same volume, `turn * 400 pi / 9`.
+#[test]
+fn a_revolve_of_straight_splines_coming_back_inside_the_tolerance_is_refused() {
+    rig_fixes();
+    let corners = [
+        [10.0, 0.0, 0.0],
+        [30.0, 0.0, 0.0],
+        [30.0, 0.0, 20.0],
+        [10.0, 0.0, 20.0],
+    ];
+    let ring = |weight: f64| -> Vec<Curve> {
+        (0..4)
+            .map(|i| {
+                let ([ax, ay, az], [bx, by, bz]) = (corners[i], corners[(i + 1) % 4]);
+                let w = if i == 3 { weight } else { 1.0 };
+                Curve::Nurbs {
+                    degree: 1,
+                    points: vec![[ax, ay, az, 1.0], [bx, by, bz, w]],
+                    knots: vec![0.0, 0.0, 1.0, 1.0],
+                }
+            })
+            .collect()
+    };
+    for weight in [1.0, 2.0] {
+        for (deg, want_builds) in [(359.9999_f64, 359.999885), (0.0001, 0.000115)] {
+            match revolve(&ring(weight), [0.0; 3], Z, deg.to_radians(), true) {
+                Err(Error::TurnClosesInsideTolerance {
+                    distance, builds, ..
+                }) => {
+                    assert!(rel(distance, 10.0) < 1e-9, "{weight} {deg}: {distance}");
+                    assert!(rel(builds, want_builds) < 1e-12, "{weight} {deg}: {builds}");
+                }
+                other => panic!("{weight} {deg}: {:?}", other.map(|_| "a body")),
+            }
+        }
+    }
+    let body = revolve(&ring(1.0), [0.0; 3], Z, 359.99_f64.to_radians(), true).unwrap();
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    let got = body.volume(1e-8).unwrap();
+    assert!(rel(got, 359.99 * 400.0 * PI / 9.0) < 1e-7, "{got}");
+}
+
 #[test]
 fn partial_revolve_closes_a_spline_at_the_axis() {
     rig_fixes();

@@ -321,9 +321,10 @@ pub enum PrimitiveFailure {
         gap: f64,
         /// The tolerance the gap is within: the two boundaries' zone tolerances summed.
         tolerance: f64,
-        /// The angle, in degrees and rounded to six decimals away from the caller's, from which
-        /// the edge comes back farther than the tolerance: at most this near a whole turn, at
-        /// least this near none.
+        /// The angle, in degrees, on six decimals away from the caller's and with its sign, from
+        /// which the edge comes back farther than the tolerance: at most this near a whole turn,
+        /// at least this near none, either way round. 360 (with the caller's sign) when no partial
+        /// turn does: the edge's farther end is at most half the tolerance from the axis.
         builds: f64,
     },
 }
@@ -669,10 +670,17 @@ impl core::fmt::Display for PrimitiveFailure {
                     "turning {angle} degrees brings a profile edge {distance} from the axis back \
                      {gap:.7} from where it started, within the tolerance {tolerance}: "
                 )?;
-                if builds.abs() < angle.abs() {
-                    write!(f, "turn at most {builds} degrees, or a whole turn")
+                // the angle's sign is the caller's: the bound is the same either way round
+                let turn = builds.abs();
+                if turn >= 360.0 {
+                    f.write_str(
+                        "no partial turn builds: the edge is too near the axis to come back past \
+                         the tolerance",
+                    )
+                } else if turn < angle.abs() {
+                    write!(f, "turn at most {turn} degrees either way, or a whole turn")
                 } else {
-                    write!(f, "turn at least {builds} degrees")
+                    write!(f, "turn at least {turn} degrees either way")
                 }
             }
         }
@@ -919,8 +927,8 @@ mod tests {
                 SM_ERR,
                 K::InvalidInput,
                 "turning 359.9999 degrees brings a profile edge 10 from the axis back 0.0000175 from \
-                 where it started, within the tolerance 0.00002: turn at most 359.999885 degrees, or \
-                 a whole turn",
+                 where it started, within the tolerance 0.00002: turn at most 359.999885 degrees \
+                 either way, or a whole turn",
             ),
             (
                 PrimitiveFailure::TurnClosesInsideTolerance {
@@ -933,7 +941,50 @@ mod tests {
                 SM_ERR,
                 K::InvalidInput,
                 "turning 0.0001 degrees brings a profile edge 10 from the axis back 0.0000175 from \
-                 where it started, within the tolerance 0.00002: turn at least 0.000115 degrees",
+                 where it started, within the tolerance 0.00002: turn at least 0.000115 degrees \
+                 either way",
+            ),
+            (
+                PrimitiveFailure::TurnClosesInsideTolerance {
+                    angle: -0.0001,
+                    distance: 10.0,
+                    gap: 1.75e-5,
+                    tolerance: 2e-5,
+                    builds: -0.000115,
+                },
+                SM_ERR,
+                K::InvalidInput,
+                "turning -0.0001 degrees brings a profile edge 10 from the axis back 0.0000175 from \
+                 where it started, within the tolerance 0.00002: turn at least 0.000115 degrees \
+                 either way",
+            ),
+            (
+                PrimitiveFailure::TurnClosesInsideTolerance {
+                    angle: -359.9999,
+                    distance: 10.0,
+                    gap: 1.75e-5,
+                    tolerance: 2e-5,
+                    builds: -359.999885,
+                },
+                SM_ERR,
+                K::InvalidInput,
+                "turning -359.9999 degrees brings a profile edge 10 from the axis back 0.0000175 \
+                 from where it started, within the tolerance 0.00002: turn at most 359.999885 \
+                 degrees either way, or a whole turn",
+            ),
+            (
+                PrimitiveFailure::TurnClosesInsideTolerance {
+                    angle: 90.0,
+                    distance: 1e-5,
+                    gap: 1.4e-5,
+                    tolerance: 2e-5,
+                    builds: 360.0,
+                },
+                SM_ERR,
+                K::InvalidInput,
+                "turning 90 degrees brings a profile edge 0.00001 from the axis back 0.0000140 from \
+                 where it started, within the tolerance 0.00002: no partial turn builds: the edge \
+                 is too near the axis to come back past the tolerance",
             ),
             (
                 PrimitiveFailure::SweepEnclosesNoMaterial,
