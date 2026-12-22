@@ -695,7 +695,15 @@ the point (`Curve::stray_from_line`); an edge with no such enclosure gives the b
 distance. A point that no curve fixes but that lies on an edge of one operand and in a face of
 the other (a face pair's single point, a degenerate interval) is where the edge crosses the face's
 surface, known along the edge to tolerance / sin θ of that angle, which nothing encloses there: its
-region reaches as far as the capture distance looks. Two drills 1e-9 apart, the lower one 1e-9
+region reaches as far as the capture distance looks. An interval that runs along an edge does not
+cross that edge where it ends: the angle between the two is zero and would prove no reach. Where the
+run ends on an edge of the other operand, the crossing of the two edges fixes its end, and the reach
+is read from their angle (`edge_at_end`, `proto_topology/p3.rs`), at the tolerance plus the gap
+between the two edges there. A pocket of radius 0.145 whose floor lies in the bottom face of a spline
+extrusion crosses the outline there twice at a sine of 0.027, 6.8e-4 and 9.4e-3 from the
+outline's corner, each known to about 4.5e-4: three points, as on the pocket's other rim. Read as
+crossings of the edge the run lies on, all three were one point at the floor only, and the cut was
+refused. Two drills 1e-9 apart, the lower one 1e-9
 through the plate's bottom: its rim crosses the bottom at 2.8e-5 rad, twice, 1.4e-4 apart, and both
 crossings are one point with the end of the line where its wall touches the bottom, as for drills a
 hair inside. Any other point with no crossing angle has the ball of its tolerance. Two points

@@ -1,0 +1,1 @@
+make: where a run along one body's edge ends at an edge of the other, the end is known to the two edges' crossing angle, so nearby crossings in coplanar faces stay separate points and the Booleans inside these operations build (#19255)
