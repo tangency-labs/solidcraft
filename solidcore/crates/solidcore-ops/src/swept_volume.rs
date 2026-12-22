@@ -29,6 +29,7 @@ use crate::body::Body;
 use crate::split::{split_faces, Tool};
 use crate::{Error, Result};
 
+pub use solidcore::sweep::swept_volume::moves::Moves;
 pub use solidcore::sweep::swept_volume::Motion;
 
 /// The most tools the cut takes in turn before it is refused.
@@ -1226,6 +1227,33 @@ pub fn swept_volume_along_curve(body: &Body, path: &[crate::sweep::Curve]) -> Re
     let reach = kernel::revolution_reach(point, axis, &surfaces, &curves, &corners);
     canal_clear(path, reach, record.tolerance)?;
     upright_along(body, &surfaces, point, axis, start, tangent, path)
+}
+
+/// The swept volume of `body` under `moves`, a motion made of simple ones done together
+/// ([`Moves`]: a turn and a slide that roll a wheel, a turn carried round by another turn):
+/// everything it passes through. `body` is unchanged.
+///
+/// A ball keeps no orientation, so what it sweeps is its canal along its centre's path: that
+/// path (a trochoid, transcendental) is the kernel's fit, shown by a bound on the motion's
+/// derivatives to lie within a ten-millionth of the motion's size of it
+/// ([`kernel::moves::path`]), and the canal is [`swept_volume_along_curve`]'s.
+///
+/// # Errors
+/// - [`Error::Unsupported`] with the reason: a body other than a ball (its envelope under such
+///   a motion is not built yet), a motion that does not move it, a path that does not fit, and
+///   those of [`swept_volume_along_curve`];
+/// - those of [`Body::to_record`].
+pub fn swept_volume_moved(body: &Body, moves: &Moves) -> Result<Body> {
+    let (record, _) = body.to_record()?;
+    let Some((centre, radius)) = ball_of(&record) else {
+        return Err(Error::Unsupported(
+            "swept volume under moves done together: only a ball is swept yet; another solid needs its envelope, not built yet",
+        ));
+    };
+    let moves = &moves.checked().map_err(refused)?;
+    let tolerance = kernel::moves::tolerance(moves, centre, radius);
+    let (path, _error) = kernel::moves::path(moves, centre, tolerance).map_err(refused)?;
+    swept_volume_along_curve(body, &[sweep_curve(&path)?])
 }
 
 /// The kernel's certificate that the canal of a ball of `radius` along `path` is embedded: the
