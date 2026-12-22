@@ -194,7 +194,7 @@ pub const MAX_FACE_LIST: usize = 1 << 16;
 use crate::curve::curve::p2::{Curve, CurveKind};
 use crate::curve::curve::p8::CurveIntersectOptions;
 use crate::error::boolean::{
-    BooleanFailure, BooleanStage, ClassificationStep, PlacedEntity, RelateSide,
+    BooleanFailure, BooleanStage, ClassificationStep, PlacedEntity, ReachedVertex, RelateSide,
 };
 use crate::error::{Failure, Result, SolidError};
 use crate::geom::extent1d::Extent1d;
@@ -1512,6 +1512,37 @@ pub(crate) struct Growth<K> {
 /// A growth's far vertices: `(far vertex, distance lower bound, stored tolerance)` each.
 pub(crate) type Reach<K> = Vec<(Option<K>, f64, f64)>;
 
+/// The far vertices of `g`, each with its distance and the tolerance [`first_reaching`]
+/// judges it at: its stored one, or the largest of `growths` where that is larger.
+fn judged_reach<'a, K: Copy + PartialEq>(
+    g: &'a Growth<K>,
+    growths: &'a [Growth<K>],
+) -> impl Iterator<Item = (Option<K>, f64, f64)> + 'a {
+    g.reach.iter().map(|&(far, apart, stored)| {
+        let grown = growths
+            .iter()
+            .filter(|h| far == Some(h.vertex))
+            .fold(stored, |t, h| t.max(h.tolerance));
+        (far, apart, grown)
+    })
+}
+
+/// The far vertex a growth of `vertex` reaches furthest into, for the refusal's message,
+/// with the tolerance it is judged at; `None` when it has no handle.
+fn reached_far<K: Copy + PartialEq>(growths: &[Growth<K>], vertex: K) -> Option<(K, f64)> {
+    growths
+        .iter()
+        .filter(|g| g.vertex == vertex)
+        .flat_map(|g| {
+            judged_reach(g, growths).filter(|&(_, apart, far_tol)| {
+                let clear = g.tolerance + far_tol < apart;
+                !clear
+            })
+        })
+        .min_by(|a, b| (a.1 - a.2).total_cmp(&(b.1 - b.2)))
+        .and_then(|(far, _, tolerance)| far.map(|far| (far, tolerance)))
+}
+
 /// Not upstream (#15718): the first of `growths` whose grown ball would reach one of its far
 /// vertices, judged against every growth at once, with the tolerance below which it would
 /// fit ([`room_left`]); `None` when all fit. A far vertex that grows too is taken at its
@@ -1522,16 +1553,8 @@ pub(crate) fn first_reaching<K: Copy + PartialEq>(
     growths: &[Growth<K>],
 ) -> Option<(K, f64, Option<f64>)> {
     for g in growths {
-        let reach: Vec<(f64, f64)> = g
-            .reach
-            .iter()
-            .map(|&(far, apart, stored)| {
-                let grown = growths
-                    .iter()
-                    .filter(|h| far == Some(h.vertex))
-                    .fold(stored, |t, h| t.max(h.tolerance));
-                (apart, grown)
-            })
+        let reach: Vec<(f64, f64)> = judged_reach(g, growths)
+            .map(|(_, apart, grown)| (apart, grown))
             .collect();
         if !reach
             .iter()
@@ -2736,6 +2759,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                             BooleanFailure::MergedVertexReaches {
                                 needed: raised,
                                 fits_below: None,
+                                reached: None,
                             },
                         )
                         .into_error());
@@ -2750,10 +2774,25 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                 };
                 let ((b0, id0), (b1, id1)) = (entity(v0)?, entity(v1)?);
                 let growths = absorbed_pair_growths([(b0, id0, raised0), (b1, id1, raised1)])?;
-                if let Some((_, needed, fits_below)) = first_reaching(&growths) {
+                if let Some((vertex, needed, fits_below)) = first_reaching(&growths) {
+                    let point = |(side, id): (usize, VertexId)| {
+                        let b = if side == 0 { b0 } else { b1 };
+                        b.vertex(id).ok().map(|v| v.point)
+                    };
+                    let reached = reached_far(&growths, vertex).and_then(|(far, tolerance)| {
+                        Some(ReachedVertex {
+                            from: point(vertex)?,
+                            at: point(far)?,
+                            tolerance,
+                        })
+                    });
                     return Err(Failure::new(
                         OP_ABSORBED_PAIR,
-                        BooleanFailure::MergedVertexReaches { needed, fits_below },
+                        BooleanFailure::MergedVertexReaches {
+                            needed,
+                            fits_below,
+                            reached,
+                        },
                     )
                     .into_error());
                 }
@@ -2884,6 +2923,7 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
                         BooleanFailure::MergedVertexReaches {
                             needed: f64::NAN,
                             fits_below: None,
+                            reached: None,
                         },
                     )
                     .into_error());
@@ -2901,10 +2941,22 @@ impl<O: ClassObject + SolutionObject + Ord> TopologyIntersector<O> {
         growths.extend(raise_growths(&raises, &merged_with, |m, mates| {
             merged_reach(&*brep, m, mates)
         })?);
-        if let Some((_, needed, fits_below)) = first_reaching(&growths) {
+        if let Some((vertex, needed, fits_below)) = first_reaching(&growths) {
+            let point = |v: O| ClassGeometry::classification_vertex_point(&*brep, v);
+            let reached = reached_far(&growths, vertex).and_then(|(far, tolerance)| {
+                Some(ReachedVertex {
+                    from: point(vertex)?,
+                    at: point(far)?,
+                    tolerance,
+                })
+            });
             return Err(Failure::new(
                 OP_CERTIFIED_GAPS,
-                BooleanFailure::MergedVertexReaches { needed, fits_below },
+                BooleanFailure::MergedVertexReaches {
+                    needed,
+                    fits_below,
+                    reached,
+                },
             )
             .into_error());
         }
