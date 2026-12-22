@@ -104,6 +104,41 @@ fn a_loft_between_sections_sharing_an_edge_on_their_planes_common_line_is_a_wedg
     }
 }
 
+/// `loft-walls-cross-0.67.1.sc` was saved by the SolidCraft 0.67.1 release CLI: #30969's loft
+/// through three rounded rectangles at x = 70, 120 and 200 (top 97.6, 182.6 and 357.6 mm, corner
+/// radii 43, 67 and 67), whose top wall passes through itself between the first two sections. That
+/// release built it, 4,631,961.9 mm³. Opened now, the user is told the loft came out differently,
+/// the saved body is shown and kept, and Undo shows the rebuilt loft refused because its walls cross.
+#[test]
+fn a_loft_whose_walls_cross_saved_by_0_67_1_says_so_on_open() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/loft-walls-cross-0.67.1.sc");
+    let mut opened = crate::session();
+    opened.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut opened, "doc.open", json!({"path": path}));
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("came out differently") && said.contains("The body as it was saved is kept"), "{said}");
+    let refused = |s: &Session| s.model.results.iter().filter_map(|r| r.error.as_deref()).any(|e| e.contains("loft walls cross"));
+    let volumes = |s: &mut Session| -> Vec<f64> {
+        let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
+        names.iter().map(|name| run(s, "inspect.measure", json!({"bodies": [name]}))["bodies"][0]["volume_mm3"].as_f64().unwrap()).collect()
+    };
+    let as_saved = |volumes: &[f64]| matches!(volumes, [only] if (only - 4_631_961.9).abs() < 0.1);
+    // Opening forgives: the saved body is shown and kept, as a base feature. The Loft itself says
+    // why it is no longer built.
+    let shown = volumes(&mut opened);
+    assert!(as_saved(&shown), "the saved body is shown: {shown:?}");
+    assert!(refused(&opened), "the loft says its walls cross");
+    // Undo shows the rebuild instead, where the refused loft leaves no body.
+    run(&mut opened, "edit.undo", json!({}));
+    assert!(refused(&opened), "the rebuilt loft is refused");
+    let rebuilt = volumes(&mut opened);
+    assert!(rebuilt.is_empty(), "the refused loft leaves no body: {rebuilt:?}");
+    // Redo keeps the saved body again.
+    run(&mut opened, "edit.redo", json!({}));
+    let kept = volumes(&mut opened);
+    assert!(as_saved(&kept), "the saved body is kept after redo: {kept:?}");
+}
+
 /// `loft-shifted-sections-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: the
 /// three-section loft of #33625 (4 mm square at z = 1000, R 2 circle at z = 1010, 12 mm square at
 /// z = 1016). Because 0.69.0 measured rational section chord-length parameters in homogeneous space,
