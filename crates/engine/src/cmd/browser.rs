@@ -3363,7 +3363,7 @@ enum Aside {
 }
 
 /// The history marker at `marker`, and the model built to it.
-fn set_marker(s: &mut Session, marker: Option<usize>) {
+pub(super) fn set_marker(s: &mut Session, marker: Option<usize>) {
     if s.doc.marker != marker {
         let before = s.doc.clone();
         s.doc_mut().marker = marker;

@@ -368,6 +368,60 @@ fn an_edit_before_the_rebuild_ended_says_the_shape_changed() {
     crate::wait_for_kept_designs();
 }
 
+/// An edit of the feature that made a kept body sends that body's name, as its window does (Body
+/// Name shows it): the edited body stays hidden behind the kept one, never beside it, and the edit
+/// says so. A new name goes to the body shown.
+#[test]
+fn an_edit_that_names_the_body_leaves_one_body_and_says_so() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("plate.sc");
+    std::fs::write(&path, include_bytes!("../tests/fixtures/plate-chamfered-bore-0.67.0.sc")).unwrap();
+    let plate = |length: f64, name: &str| {
+        json!({"feature": "Box1", "command": "solid.box",
+            "params": {"length": length, "width": 40, "height": 10, "corner": [-20, -20, -10], "body_name": name}})
+    };
+    let one = |s: &Session, name: &str| {
+        let state = s.model.state();
+        assert_eq!(state.bodies.iter().map(|b| b.name.as_str()).collect::<Vec<_>>(), [name], "one body");
+        assert!((volume(s, name) - 15087.726).abs() < 1e-2, "as saved: {:?}", volumes(s));
+    };
+    // Rolled back to the feature, as a script may have it, and with the whole history built.
+    for marker in [None, Some(1)] {
+        let mut s = Session::default();
+        s.execute("doc.open", &json!({"path": path})).unwrap();
+        if let Some(position) = marker {
+            s.execute("timeline.rollback", &json!({"position": position})).unwrap();
+        }
+        s.execute("timeline.redefine", &plate(60.0, "Body1")).unwrap();
+        s.execute("timeline.rollback", &json!({"position": "end"})).unwrap();
+        one(&s, "Body1");
+        assert_eq!(s.take_ignored_edits(), ["Body1"], "marker {marker:?}");
+
+        // A new name: the body shown is called so, and the one behind it is still removed.
+        if marker.is_some() {
+            s.execute("timeline.rollback", &json!({"position": 1})).unwrap();
+        }
+        s.execute("timeline.redefine", &plate(70.0, "Plate")).unwrap();
+        s.execute("timeline.rollback", &json!({"position": "end"})).unwrap();
+        one(&s, "Plate");
+        assert_eq!(s.take_ignored_edits(), ["Plate"], "marker {marker:?}");
+        s.execute("timeline.edit", &json!({"feature": "Box1", "set": {"length": "60", "body_names": ["Slab"]}})).unwrap();
+        one(&s, "Slab");
+
+        let reply = s.execute("timeline.use_rebuilt", &json!({})).unwrap();
+        assert!(reply.get("failing").is_none(), "{reply}");
+        assert_eq!(volumes(&s).len(), 1);
+        // 20 mm more of the 40 x 10 section.
+        assert!((volume(&s, "Slab") - (15079.545 + 8000.0)).abs() < 1e-2, "{:?}", volumes(&s));
+    }
+    // The reply of the command itself says it.
+    let mut s = Session::default();
+    s.execute("doc.open", &json!({"path": path})).unwrap();
+    let reply = s.execute("timeline.redefine", &plate(60.0, "Body1")).unwrap();
+    assert!(warnings(&reply).contains("Body1 is kept as it was saved"), "{reply}");
+    crate::wait_for_kept_designs();
+}
+
 /// What was put on the faces of a kept body follows to the rebuilt one: a sketch on its top face
 /// with a boss, and that face's colour, though an edit made the face longer since. The fixture is a
 /// 40 x 40 x 10 plate saved by 0.67.0 whose chamfered bore this version rebuilds differently.

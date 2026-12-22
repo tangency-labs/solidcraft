@@ -8,7 +8,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Value, json};
-use solidcraft_doc::{Document, FeatureKind, ModelBody};
+use solidcraft_doc::{Document, Feature, FeatureKind, ModelBody};
 
 use super::CommandSpec;
 use super::open_saved_model::{difference, same_faces};
@@ -60,7 +60,10 @@ pub fn kept_as_saved(doc: &Document) -> Vec<KeptBody> {
         let removed = |at: usize| {
             let g = doc.features.get(at).filter(|g| !g.suppressed)?;
             let FeatureKind::Remove { bodies, .. } = &g.kind else { return None };
-            let name = bodies.iter().map(|b| b.0.as_str()).find(|b| b == body).or_else(|| bodies.iter().map(|b| b.0.as_str()).find(|b| b == file))?;
+            let names = || bodies.iter().map(|b| b.0.as_str());
+            // The rebuilt body may have been renamed since, with the history rolled back to it.
+            let only = || names().next().filter(|_| called && bodies.len() == 1);
+            let name = names().find(|b| b == body).or_else(|| names().find(|b| b == file)).or_else(only)?;
             Some((g.id, name.to_string(), g.name.strip_prefix("Remove ").is_some_and(|rest| rest.starts_with(file.as_str()))))
         };
         let remove = i.checked_sub(1).and_then(removed).filter(|(_, _, named)| called || *named);
@@ -181,6 +184,46 @@ pub(crate) fn warn(id: &str, reply: &mut Value, doc: &Document, bodies: &[String
             Some(base) => json!({ "feature": base.name, "warning": text }),
             None => json!(text),
         });
+    }
+}
+
+/// The names of the rebuilt bodies hidden behind the kept ones: what the Remove features take away.
+fn hidden_names(doc: &Document) -> BTreeSet<String> {
+    kept_as_saved(doc).into_iter().filter(|k| k.remove.is_some()).map(|k| k.rebuilt).collect()
+}
+
+/// An edit of feature `id` asks for its bodies to be called `asked`, by place. The Remove feature
+/// finds a hidden body by name, so that one keeps its name ([`pin_hidden_names`]) and the body
+/// shown for it, the kept one, takes the new name instead. Whether the feature makes a hidden body.
+pub(super) fn name_kept_instead(s: &mut Session, cmd: &str, id: u64, asked: &[&str]) -> Result<bool> {
+    let Some(f) = s.doc.feature(id).filter(|f| !f.keep_removed) else { return Ok(false) };
+    let made = f.body_names.clone();
+    let kept: Vec<KeptBody> = kept_as_saved(&s.doc).into_iter().filter(|k| k.remove.is_some() && made.contains(&k.rebuilt)).collect();
+    for k in &kept {
+        let name = made.iter().position(|n| *n == k.rebuilt).and_then(|at| asked.get(at)).map(|n| n.trim());
+        let Some(name) = name.filter(|n| !n.is_empty() && *n != k.rebuilt && *n != k.body) else { continue };
+        // The kept body is there to rename only once the whole history is built.
+        let marker = s.doc.marker;
+        super::browser::set_marker(s, None);
+        super::browser::rename_one(s, cmd, &k.body, name, false)?;
+        super::browser::set_marker(s, marker);
+    }
+    Ok(!kept.is_empty())
+}
+
+/// Give the bodies of `new` that are hidden behind a kept one the names `old` made them with.
+/// Under any other, the Remove feature would miss them, and the edited body would stand in the
+/// kept one.
+pub(super) fn pin_hidden_names(doc: &Document, old: &Feature, new: &mut Feature) {
+    let hidden = hidden_names(doc);
+    for (at, name) in old.body_names.iter().enumerate().filter(|(_, n)| hidden.contains(*n)) {
+        if new.body_names.len() <= at {
+            new.body_names.resize(at + 1, String::new());
+        }
+        if let Some(stored) = new.body_names.get_mut(at) {
+            stored.clone_from(name);
+        }
+        new.set_requested_body_name(at, old.requested_body_names.get(at).map_or("", String::as_str));
     }
 }
 
