@@ -126,8 +126,9 @@ use crate::nurbs::crv_fit::p1::{interp_given_params, interp_knot_vector};
 use crate::nurbs::knots::{KnotVector, Side};
 use crate::nurbs::math::{CPoint, NOW};
 use crate::query::distance_bound::BezierPatches;
-use crate::sweep::api_surfaces::{create_skin_primitive, SkinPrimitive};
+use crate::sweep::api_surfaces::{create_skin_primitive_with_ends, SkinPrimitive};
 use crate::sweep::loft_sections::runs::SectionCurve;
+use crate::sweep::skin_ends::{SkinEnd, SkinStarts};
 use crate::sweep::stations::{apply, rail_crossing, rail_frame, Map, RailFit};
 
 const OP: &str = "sweep::loft_rails";
@@ -2275,7 +2276,7 @@ fn skin_and_certify(
             });
         }
         wires.sort_by(|a, b| a.span.cmp(&b.span).then(a.f.total_cmp(&b.f)));
-        let skin = skin_of(k, &wires, opts)?;
+        let skin = skin_of(k, &wires, rails.len(), opts)?;
         let (bounds, failing) = certify(k, &skin, &wires, rails, tolerance)?;
         reached = bounds.iter().copied().fold(0.0_f64, |worst, bound| {
             if bound.is_finite() {
@@ -2307,10 +2308,23 @@ fn skin_and_certify(
     }
 }
 
-/// The skin through the wires.
-fn skin_of(k: &mut Kernel, wires: &[Wire], opts: &RailLoftOptions) -> Result<SkinPrimitive> {
+/// The skin through the wires, which guide `rails` rails. Warped wires (three or more rails)
+/// come started alike, so each keeps its start: moved to the start nearest the wire before, as the
+/// skin moves a planar wire whose plane turns, the walls would twist off the rails. One or two
+/// rails, and [`RailLoftOptions::leaning_warp`], keep the skin they had.
+fn skin_of(
+    k: &mut Kernel,
+    wires: &[Wire],
+    rails: usize,
+    opts: &RailLoftOptions,
+) -> Result<SkinPrimitive> {
     let curves: Vec<&[Plain]> = wires.iter().map(|w| w.curves.as_slice()).collect();
-    skin_through(k, &curves, opts.degree, opts.cap)
+    let starts = if rails >= 3 && !opts.leaning_warp {
+        SkinStarts::MATCHED
+    } else {
+        SkinStarts::default()
+    };
+    skin_through(k, &curves, opts.degree, opts.cap, starts)
 }
 
 /// The skin through wires of plain curves, in order, of `degree` across them, capped or not.
@@ -2319,6 +2333,7 @@ fn skin_through(
     wires: &[&[Plain]],
     degree: usize,
     cap: bool,
+    starts: SkinStarts,
 ) -> Result<SkinPrimitive> {
     let mut curves = Vec::new();
     let mut counts = Vec::new();
@@ -2329,7 +2344,7 @@ fn skin_through(
         }
     }
     let refs: Vec<Option<&Curve>> = curves.iter().map(Some).collect();
-    create_skin_primitive(k, &counts, &refs, degree, cap)
+    create_skin_primitive_with_ends(k, &counts, &refs, degree, cap, [SkinEnd::Free; 2], starts)
 }
 
 /// Per rail the largest bound between it and the skin over all spans between neighbouring
