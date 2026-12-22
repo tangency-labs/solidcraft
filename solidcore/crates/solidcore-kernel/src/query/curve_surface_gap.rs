@@ -5081,8 +5081,9 @@ pub(crate) struct Refine {
 
 /// [`composed_trim_gap_bound`], with `refine` each piece's ratio cut down
 /// ([`refined_ratio_bound`]) and the largest gap the cuts show kept beside the bound, over the
-/// whole range: a piece is cut no further than to within `refine.floor` of the largest gap any
-/// piece before it showed. `None` is [`composed_trim_gap_bound`] bit for bit.
+/// whole range: past `refine.target`, a piece is cut no further than to within `refine.floor` of
+/// the largest gap it or any piece before it showed. `None` is [`composed_trim_gap_bound`] bit
+/// for bit.
 ///
 /// # Errors
 ///
@@ -5334,7 +5335,9 @@ fn span_points(
 /// column, is taken to its span's Bézier points ([`span_points`]). The surface over the patch
 /// is the tensor product of its rows' and columns' curves, so taking its rows, then the
 /// columns of what they give, gives the patch's points (Piegl and Tiller, The NURBS Book, 5.3).
-/// `None` for knots that are not clamped, or an enclosure not finite.
+/// `None` for knots that are not clamped, or an enclosure not finite. (The patches of
+/// [`crate::surface::distance_bound::BezierPatches`] are rounded points with one error for the
+/// whole surface, which would end the exactness of an arc's stored points here.)
 fn net_patch(net: &Nurbs, [ku, kv]: &[Vec<f64>; 2], a: usize, b: usize) -> Option<Vec<[Ivl; 4]>> {
     // (the span's last knot index, its ends, and whether it is a Bézier segment as it stands)
     let span = |u: &[f64], p: usize, n: usize, breaks: &[f64], j: usize| {
@@ -5623,7 +5626,8 @@ fn composed_piece_bound(
 /// positive), refined where [`composed_piece_bound`]'s bound `max_m |G_m| / min_m D_m` is
 /// loose. The bound of a part of `[0, 1]` is `L = max_m (|G_m| / D_m)` over the part's
 /// coefficients (de Casteljau at the part's middle, [`split_bezier`], each coefficient a convex
-/// combination of the ones before, enclosed); the part with the largest bound is cut in two until that bound
+/// combination of the ones before, enclosed); the part with the largest bound is cut in two
+/// until that bound
 /// is at most `refine.target`, or, once the largest value at an end of a part is past the
 /// target (the end coefficients are the polynomials' values there: `|G_0| / D_0` is the ratio
 /// at the part's start, a lower bound on its largest value), within `refine.floor` of that
@@ -8585,10 +8589,11 @@ const NEAR_RATIO_PIECES: usize = 64;
 /// `enough` or to within `floor` of the largest gap its parts' ends show, the curve's slack
 /// and the net's distance to the surface added as [`structured_pair_bound`] adds them. Where
 /// that bound is at most `enough` it is the answer, as [`trim_same_parameter_gap_bound_within`]
-/// takes any bound at most `enough`; so is one past it that is within `floor` of a gap past
-/// `enough` the parts' ends show, less those same slacks (#36256), what the bisection stops at
-/// too. Elsewhere (no such structure, or a bound that has not closed) the answer is
-/// [`trim_same_parameter_gap_bound_within`]'s, without a piece budget.
+/// takes any bound at most `enough`; so is one past it, at most `over`, that is within `floor`
+/// of a gap past `enough` the parts' ends show, less those same slacks (#36256: the bisection
+/// stops within the larger of `floor` and [`CLOSE_RELATIVE`] of the gap). A gap shown past
+/// `over` is infinite, as there. Elsewhere (no such structure, or a bound that has not closed)
+/// the answer is [`trim_same_parameter_gap_bound_within`]'s, without a piece budget.
 /// The composed bound costs a few polynomial products per piece, where the bisection
 /// evaluates the pair's derivatives on hundreds of pieces for a gap near `enough`.
 ///
@@ -8632,8 +8637,11 @@ pub fn trim_same_parameter_gap_bound_near(
                             if shown.lo > over {
                                 return Ok(Some(f64::INFINITY));
                             }
-                            let closed =
-                                shown.lo > enough && (Ivl::from(bound) - shown).hi <= floor;
+                            // (a bound past `over` is of no use to the caller: the bisection
+                            // may still prove one under it)
+                            let closed = shown.lo > enough
+                                && bound <= over
+                                && (Ivl::from(bound) - shown).hi <= floor;
                             if bound <= enough || closed {
                                 return Ok(Some(bound));
                             }
@@ -14479,10 +14487,10 @@ mod tests {
     }
 
     /// A patch of degrees `p` by `q` about 70 by 60 mm, waved by 2 mm, with simple interior
-    /// knots both ways (as a STEP file's fitted spline surface has), a cubic trim across it with simple knots
-    /// of its own, and a cubic edge curve over the same range near the trim's image, `lift` off
-    /// it along `z` more at one control point: each edge point is the surface's at the trim's
-    /// Greville parameters.
+    /// knots both ways (as a STEP file's fitted spline surface has), a cubic trim across it with
+    /// simple knots of its own, and a cubic edge curve over the same range near the trim's image,
+    /// `lift` off it along `z` more at one control point: each edge point is the surface's at the
+    /// trim's Greville parameters.
     fn wavy_patch(lift: f64, [p, q]: [usize; 2]) -> (Kernel, Surface, Curve, Curve, [f64; 2]) {
         use crate::nurbs::b_spline_surface::BSplineSurface;
         use crate::nurbs::srf_basic::Surface as NurbSurface;
@@ -14572,12 +14580,11 @@ mod tests {
         }
     }
 
-    /// #36256: a gap past `enough` on a cylinder's Bézier net, where the composed bound applies
-    /// as it is: its answer is taken within `floor` of the gap, not bisected again. The trim is
-    /// the cubic along the row at `v1` with its points `δ` below it, so its image is
-    /// `δ` times the net's height off its edge at every parameter: the gap in closed form.
-    #[test]
-    fn a_gap_past_the_cutoff_is_closed_on_without_bisecting_it() {
+    /// An arc on a cylinder's side, the net's row at `v1` over half its turn, and its trim, the
+    /// cubic along that row with its points `share` of the net's height below it: the trim's
+    /// image is `gap`, `share` times that height in mm, off its edge at every parameter, in
+    /// closed form. `(kernel, surface, edge, trim, range, gap)`.
+    fn trim_below_its_arc(share: f64) -> (Kernel, Surface, Curve, Curve, [f64; 2], f64) {
         let (k, s, net, _) = side_row();
         let (v0, v1) = (net.v[0], net.v[net.v.len() - 1]);
         let row = |j: usize| -> Vec<CPoint> {
@@ -14603,7 +14610,6 @@ mod tests {
         let mut knots = vec![a; 4];
         knots.extend((1..8).map(|i| a + (b - a) * f64::from(i) / 8.0));
         knots.extend([b; 4]);
-        let share = 1e-5;
         let below = v1 - share * (v1 - v0);
         let trim: Vec<CPoint> = (0..knots.len() - 4)
             .map(|i| {
@@ -14613,7 +14619,14 @@ mod tests {
             .collect();
         let trim = NurbCurve::new(trim, 3, knots).unwrap();
         let trim = Curve::from(BSplineCurve::from_nurb(trim, 2, false));
-        let gap = share * height;
+        (k, s, curve, trim, range, share * height)
+    }
+
+    /// #36256: a gap past `enough` on a cylinder's Bézier net, where the composed bound applies
+    /// as it is: its answer is taken within `floor` of the gap, not bisected again.
+    #[test]
+    fn a_gap_past_the_cutoff_is_closed_on_without_bisecting_it() {
+        let (k, s, curve, trim, range, gap) = trim_below_its_arc(1e-5);
         let floor = 0.01 * gap;
         let before = k.work_counters.same_parameter_bisections();
         let g = trim_same_parameter_gap_bound_near(
@@ -14642,6 +14655,75 @@ mod tests {
             gap - 1e-12 <= g && g <= gap + floor + 1e-12,
             "{g:e} for {gap:e}"
         );
+    }
+
+    /// #36256: a gap four times the net's distance `off` from its cylinder. That distance is
+    /// added to the bound and taken off the gap shown, so with `over` between the gap and its
+    /// bound the gap is not shown past `over`, and with a `floor` under `2 off` or above it no
+    /// composed bound is taken: the pair is bisected, and its answer is at least the gap less
+    /// `off`.
+    #[test]
+    fn a_nets_distance_from_its_surface_counts_against_the_gap_shown() {
+        let (k, s, curve, trim, range, unit) = trim_below_its_arc(1e-5);
+        let pair = TrimPair::of(&k, &s, &curve, &trim, range).unwrap().unwrap();
+        let off = bisection_residual(&k, &s, &pair.net, nurbs_uv_box(&pair.wn))
+            .unwrap()
+            .unwrap();
+        assert!(off > 1e-9 && off < 1e-6, "{off:e}");
+        let (k, s, curve, trim, range, gap) = trim_below_its_arc(4e-5 * off / unit);
+        assert!((gap - 4.0 * off).abs() <= 1e-6 * off);
+        for floor in [0.1 * off, 2.5 * off] {
+            let before = k.work_counters.same_parameter_bisections();
+            let cut = [2.0 * off, gap + 0.5 * off];
+            let g = trim_same_parameter_gap_bound_near(&k, &s, &curve, &trim, range, floor, cut)
+                .unwrap()
+                .unwrap();
+            assert!(
+                k.work_counters.same_parameter_bisections() > before,
+                "{g:e} taken for {gap:e} with {off:e}"
+            );
+            assert!(g >= gap - off - 1e-12, "{g:e} for {gap:e}");
+        }
+    }
+
+    /// #36256: a trim that runs past a knot inside its net by 1e-11 of the span, on a flat net 1 m
+    /// long a span, its edge 1e-7 over the trim's image. The piece is moved into the span, which
+    /// may move its image by the net's speed bound (2000 mm) times the overrun: that is added to
+    /// the bound and taken off the gap shown, so the two hold the gap between them.
+    #[test]
+    fn a_piece_moved_into_its_span_shows_no_more_than_the_gap() {
+        let k = Kernel::default();
+        let pw = [0.0, 1000.0, 2000.0]
+            .iter()
+            .flat_map(|&x| [[x, 0.0, 0.0, 1.0], [x, 10.0, 0.0, 1.0]])
+            .flatten()
+            .collect();
+        let net = Nurbs {
+            p: 1,
+            q: 1,
+            nu: 3,
+            nv: 2,
+            u: vec![0.0, 0.0, 1.0, 2.0, 2.0],
+            v: vec![0.0, 0.0, 1.0, 1.0],
+            pw,
+        };
+        let (end, gap) = (1.0 + 1e-11, 1e-7);
+        let trim = segment([[0.5, 0.5, 0.0, 1.0], [end, 0.5, 0.0, 1.0]]);
+        let curve = segment([[500.0, 5.0, gap, 1.0], [1000.0 * end, 5.0, gap, 1.0]]);
+        let refine = Refine {
+            target: 0.0,
+            floor: 0.0,
+            pieces: 4,
+        };
+        let g = composed_trim_gap_bound_with(&k, &curve, &trim, &net, [0.0, 1.0], Some(refine))
+            .unwrap()
+            .unwrap();
+        let moved = 1e-8;
+        assert!(
+            0.5 * gap <= g.shown && g.shown <= gap - moved && gap + moved <= g.bound,
+            "{g:?}"
+        );
+        assert!(g.bound <= 1.5 * gap, "{g:?}");
     }
 
     /// #36256: [`net_patch`] of a rational net, cubic along `u` with a simple and a double knot
@@ -14984,7 +15066,11 @@ mod tests {
     /// holds in integers, and the largest is below `2^53`.
     #[test]
     fn binomials_are_exact_up_to_the_near_degree() {
-        let at = |n: usize, k: usize| binomial(n, k).unwrap() as u64;
+        let at = |n: usize, k: usize| {
+            let c = binomial(n, k).unwrap();
+            assert_eq!(c.fract(), 0.0);
+            c as u64
+        };
         for n in 1..=NEAR_MAX_DEGREE {
             assert_eq!((at(n, 0), at(n, n)), (1, 1));
             for k in 1..n {
