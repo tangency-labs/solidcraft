@@ -103,7 +103,8 @@ pub static COMMANDS: &[CommandSpec] = &[
              that distance of a sharp convex edge (counted in `near_edge`, not `below_min`, and drawn in the body's own \
              colour); limits given as expressions follow the parameters they name; clear?: true turns the analysis off. \
              Measured on the exact faces within a bounded amount of work (in the desktop app, beside the window; Esc stops \
-             it). → method, for each body measured/unmeasured/near_edge counts, thinnest and thickest ({thickness, point, \
+             it). → complete (false: some points or bodies were not checked, so below_min 0 is no pass; incomplete says \
+             which), method, for each body measured/unmeasured/near_edge counts, thinnest and thickest ({thickness, point, \
              face, center? in ball mode}), below_min/above_max counts, overall thinnest and thickest places, and left_out",
         ),
     CommandSpec::new("inspect.analysis", "View Analysis", crate::checked!("inspect.analysis", analysis))
@@ -386,6 +387,39 @@ fn curvature_map(s: &mut Session, p: &Value) -> Result<Value> {
     set(s, p, SurfaceAnalysis::Curvature { radius })
 }
 
+/// What a Thickness analysis did not check, a sentence for each reason (#36377): bodies it checked
+/// at only some of their points, those it has no numbers for, those past the most one call
+/// measures and those still being measured. Empty when it checked every shown body whole.
+fn thickness_incomplete(bodies: &[contract::BodyThickness], left_out: &[String], measuring: &[String]) -> Vec<String> {
+    /// The most bodies one sentence names.
+    const NAMED: usize = 8;
+    let named = |names: &[&str]| {
+        let more = names.len().saturating_sub(NAMED);
+        let first = names.iter().take(NAMED).copied().collect::<Vec<_>>().join(", ");
+        if more > 0 { format!("{first} and {more} more") } else { first }
+    };
+    let partly: Vec<&contract::BodyThickness> = bodies.iter().filter(|b| b.not_measured.is_some()).collect();
+    let mut out = Vec::new();
+    if !partly.is_empty() {
+        let (measured, not): (usize, usize) = partly.iter().fold((0, 0), |(m, n), b| (m + b.measured, n + b.unmeasured));
+        out.push(format!(
+            "{not} of {} points were not measured on {}: a thin wall there is not in `below_min` or `thinnest` (check a piece of the body at a time)",
+            measured + not,
+            named(&partly.iter().map(|b| b.body.as_str()).collect::<Vec<_>>())
+        ));
+    }
+    let skipped: Vec<&str> = bodies.iter().filter(|b| b.skipped.is_some()).map(|b| b.body.as_str()).collect();
+    if !skipped.is_empty() {
+        out.push(format!("nothing was measured on {} (`skipped` says why)", named(&skipped)));
+    }
+    for (names, why) in [(left_out, "past the bodies one call measures"), (measuring, "still being measured: run the command again")] {
+        if !names.is_empty() {
+            out.push(format!("{}: {why}", named(&names.iter().map(String::as_str).collect::<Vec<_>>())));
+        }
+    }
+    out
+}
+
 /// `inspect.thickness`: shade each shown solid body by the thickness of material behind its
 /// faces, and say where it is thinnest and thickest. Each thickness is measured on the body's
 /// exact faces, at points of its display mesh ([`Session::thickness_map`]), within a bounded
@@ -404,6 +438,8 @@ fn thickness(s: &mut Session, p: &Value) -> Result<Value> {
             SurfaceAnalysis::Thickness { min: DEFAULT_THICKNESS, max: None, method: crate::ThicknessMethod::Ray, focus: false, edge_margin: 0.0 },
         );
         let result = contract::ThicknessResult {
+            complete: None,
+            incomplete: Vec::new(),
             analysis,
             method: crate::ThicknessMethod::Ray,
             bodies: Vec::new(),
@@ -485,8 +521,20 @@ fn thickness(s: &mut Session, p: &Value) -> Result<Value> {
         .filter_map(|b| b.thickest.as_ref().map(|t| (b, t)))
         .max_by(|(_, a), (_, b)| a.thickness.total_cmp(&b.thickness))
         .map(|(b, t)| contract::BodyPlace { body: b.body.clone(), thickness: t.thickness, point: t.point, face: t.face, center: t.center });
-    serde_json::to_value(contract::ThicknessResult { analysis, method, bodies, left_out, measuring, thinnest, thickest, param_warnings: Vec::new() })
-        .map_err(|e| bad(cmd, e.to_string()))
+    let incomplete = thickness_incomplete(&bodies, &left_out, &measuring);
+    let result = contract::ThicknessResult {
+        complete: Some(incomplete.is_empty()),
+        incomplete,
+        analysis,
+        method,
+        bodies,
+        left_out,
+        measuring,
+        thinnest,
+        thickest,
+        param_warnings: Vec::new(),
+    };
+    serde_json::to_value(result).map_err(|e| bad(cmd, e.to_string()))
 }
 
 /// The thinnest wall a Thickness analysis looks for when none is given (mm).
@@ -3071,6 +3119,42 @@ mod tests {
         let body = thickness_of(&mut s, json!({}));
         assert_eq!(body["body"], "Wall");
         assert!(body["skipped"].is_string() && body["measured"].as_u64() == Some(0) && body["thinnest"].is_null(), "{body}");
+        let out = s.execute("inspect.thickness", &json!({})).unwrap();
+        assert_eq!((&out["complete"], &out["incomplete"]), (&json!(false), &json!(["nothing was measured on Wall (`skipped` says why)"])), "{out}");
+    }
+
+    /// A check that ran out of its work says so at the top of its reply (#36377): a 210 x 210 x 6
+    /// plate with 20 x 20 holes of 6, and one of 3.8 between two of them at (105, 100), which leaves
+    /// 10 / 2 - 3 - 1.9 = 0.1 mm walls. Too many points for one run, so some are not measured, and the
+    /// reply is `complete: false` with how many, the body's own counts. A plain box is checked
+    /// whole; with the analysis turned off there is nothing to say.
+    #[test]
+    fn a_thickness_check_that_ran_out_of_work_says_it_is_incomplete() {
+        let mut s = Session::default();
+        s.execute("solid.box", &json!({"length": 20, "width": 20, "height": 5, "body_name": "Whole"})).unwrap();
+        let whole = s.execute("inspect.thickness", &json!({"min": 1})).unwrap();
+        assert!(whole["complete"] == json!(true) && whole.get("incomplete").is_none(), "{whole}");
+        let off = s.execute("inspect.thickness", &json!({"clear": true})).unwrap();
+        assert!(off.get("complete").is_none(), "{off}");
+
+        let mut s = Session::default();
+        s.execute("sketch.create", &json!({"plane": "XY", "name": "S"})).unwrap();
+        s.execute("sketch.rectangle.two_point", &json!({"p0": [0, 0], "p1": [210, 210]})).unwrap();
+        for i in 0..20 {
+            for j in 0..20 {
+                s.execute("sketch.circle.center", &json!({"center": [10 + 10 * i, 10 + 10 * j], "radius": 3})).unwrap();
+            }
+        }
+        s.execute("sketch.circle.center", &json!({"center": [105, 100], "radius": 1.9})).unwrap();
+        s.execute("sketch.finish", &json!({})).unwrap();
+        s.execute("solid.extrude", &json!({"sketch": "S", "profiles": [{"point": [1, 1]}], "distance": 6, "body_name": "Plate"})).unwrap();
+        let out = s.execute("inspect.thickness", &json!({"min": 0.12})).unwrap();
+        let body = &out["bodies"][0];
+        let (measured, not) = (body["measured"].as_u64().unwrap(), body["unmeasured"].as_u64().unwrap());
+        assert!(body["not_measured"].is_string() && not > 0, "{body}");
+        assert_eq!(out["complete"], json!(false));
+        let why = out["incomplete"][0].as_str().unwrap();
+        assert!(why.starts_with(&format!("{not} of {} points were not measured on Plate", measured + not)), "{why}");
     }
 
     /// Rolling ball on a 4 mm plate: away from sharp outer edges every point reads 4 mm (equal to
