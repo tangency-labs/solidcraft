@@ -1292,6 +1292,12 @@ pub struct SolveApp {
     /// The status message is a refused JSON save of a design with binary data in it, and offers
     /// Save as .sc, so that data is never left out.
     pub status_save_sc: bool,
+    /// The last toast is about a body kept as it was saved, and offers the rebuilt one.
+    pub status_use_rebuilt: bool,
+    /// The bodies it names, to switch those alone; empty for every kept one.
+    pub(crate) status_rebuilt_bodies: Vec<String>,
+    /// The design (by session and revision) last looked at for an edit a kept body ignores.
+    pub(crate) kept_seen: Option<(u64, u64)>,
     /// The status message that came at this time stays until it is dismissed, instead of going
     /// after a few seconds (an export that left bodies out).
     pub status_sticky_at: Option<f64>,
@@ -1783,6 +1789,9 @@ impl SolveApp {
             status_is_tool_hint: false,
             status_undo: false,
             status_save_sc: false,
+            status_use_rebuilt: false,
+            status_rebuilt_bodies: Vec::new(),
+            kept_seen: None,
             status_sticky_at: None,
             status_clock_ms: None,
             quit_requested: false,
@@ -2534,6 +2543,7 @@ impl SolveApp {
         // Every command, so a question asked before an agent's send can show what would start.
         solidcraft_engine::apps::set_targets(&self.preferences.app_targets);
         self.session.set_validation(self.preferences.validation);
+        self.session.view_up_axis = self.cam.up;
         workspace::command_receiver(self, id, &params)?;
         print_face_ui::sync(&mut self.session, &self.preferences);
         dialogs_library::sync(&mut self.session, &self.preferences);
@@ -2740,8 +2750,10 @@ impl SolveApp {
             }
             sheet_views::command_opened(self, id, v);
             brush_3d::forget_picks(self);
+            // What an edit says of the feature it changed: a Delete Face's own message, or the
+            // reply's note.
             if matches!(id, "face.delete" | "timeline.redefine")
-                && let Some(note) = delete::grown_note(self, v)
+                && let Some(note) = delete::grown_note(self, v).or_else(|| v.get("note").and_then(Value::as_str).map(str::to_string))
             {
                 self.set_status(note, false);
             }
@@ -3905,6 +3917,13 @@ impl SolveApp {
                 return;
             }
             _ => {}
+        }
+        // Set Current View as Home captures the on-screen camera, like the ViewCube menu's
+        // `ui.setHome` action (#35165), leaving the active tool and ribbon tab untouched.
+        // Programmatic `view.set_home` still takes an explicit camera.
+        if id == "view.set_home" {
+            view_gizmo::set_home(self);
+            return;
         }
         // A display toggle leaves the current modelling tool and camera in place, and the ribbon
         // where it is: F6, the navigation bar and the navigator never went through `start`, so
@@ -5276,19 +5295,23 @@ impl SolveApp {
     /// model (a plane inside a body stays visible), even when the browser hides it — except the
     /// origin planes for Project ([`SolveApp::picking_project_geometry`], #10778), which keep a
     /// hidden Origin hidden. While a dialog picks an axis ([`SolveApp::picking_axis`]) the origin
-    /// axes are shown the same way (#28555); the planes stay as they are. Measure (#31093) and
-    /// Joint (#32218) never bring a hidden Origin back.
+    /// axes are shown the same way (#28555); the planes stay as they are. Measure (#31093),
+    /// Joint (#32218), and Joint Origin (#35040) never bring a hidden Origin back.
     pub fn origin_visible(&self) -> bool {
         self.origin_shown() || ((self.picking_plane() || self.picking_axis()) && !self.keeps_hidden_origin())
     }
 
     /// Does the open dialog leave a hidden Origin completely hidden (planes, axes and origin
-    /// point)? Measure (#31093) and Joint (#32218) both accept planes and axes among their picks,
-    /// so without this they would force a hidden Origin back into the view whenever opened.
+    /// point)? Measure (#31093), Joint (#32218), and Joint Origin (#35040) all accept planes and
+    /// axes among their picks, so without this they would force a hidden Origin back into the view
+    /// whenever opened.
     fn keeps_hidden_origin(&self) -> bool {
-        self.dialog
-            .as_ref()
-            .is_some_and(|d| matches!(d.kind, dialogs::Kind::Measure { .. } | dialogs::Kind::Assembly(dialogs_assembly::Asm::Joint(_))))
+        self.dialog.as_ref().is_some_and(|d| {
+            matches!(
+                d.kind,
+                dialogs::Kind::Measure { .. } | dialogs::Kind::Assembly(dialogs_assembly::Asm::Joint(_) | dialogs_assembly::Asm::JointOrigin { .. })
+            )
+        })
     }
 
     /// Is a dialog waiting for an axis: one whose active input takes origin axes (Circular
@@ -5323,8 +5346,8 @@ impl SolveApp {
     }
 
     /// Does the open dialog take origin planes without bringing hidden ones back? Project
-    /// (#10778), Measure (#25368), and Joint (#32218), whose picks accept origin planes and axes
-    /// without forcing a hidden Origin visible.
+    /// (#10778), Measure (#25368), Joint (#32218), and Joint Origin (#35040), whose picks accept
+    /// origin planes and axes without forcing a hidden Origin visible.
     pub fn keeps_hidden_origin_planes(&self) -> bool {
         self.picking_project_geometry() || self.keeps_hidden_origin()
     }
@@ -5384,6 +5407,8 @@ impl SolveApp {
         self.status_is_tool_hint = false;
         self.status_undo = false;
         self.status_save_sc = false;
+        self.status_use_rebuilt = false;
+        self.status_rebuilt_bodies.clear();
         self.notice_frame.status_history = self.undo_history();
     }
 
@@ -5398,6 +5423,12 @@ impl SolveApp {
     /// opening another one changes no revision, which is what [`Self::drop_stale_undo`] goes by.
     pub(crate) fn offers_undo(&self) -> bool {
         self.status_undo && self.notice_frame.status_history == self.undo_history()
+    }
+
+    /// Whether the status message offers Use Rebuilt Body now: only while the design it is about is
+    /// the one open, since the button changes the open one.
+    pub(crate) fn offers_rebuilt(&self) -> bool {
+        self.status_use_rebuilt && self.notice_frame.status_history.0 == self.session.uid
     }
 
     /// [`Self::set_status`] for a warning that must not be missed: it stays until dismissed.
@@ -5583,6 +5614,7 @@ impl SolveApp {
         // notices that follow it there too.
         if let Some(summary) = timeline::import_warning_status(self, &r) {
             self.set_status(summary, false);
+            timeline::offer_rebuilt(self, &r);
             if let Some(text) = left_out {
                 print_face_ui::say_left_out(self, text, false);
             }
@@ -6351,6 +6383,7 @@ impl SolveApp {
         drawing_check_job::tick(self, ctx);
         timeline::tick_import_checks(self, ctx);
         timeline::tick_open_rebuild(self, ctx);
+        timeline::tick_kept_bodies(self);
         timeline::tick_feature_checks(self, ctx);
         edit_in_place::tick(self);
         browser_links::refresh(self, ctx, fresh_input);
@@ -6610,6 +6643,7 @@ impl SolveApp {
         self.synthetic_input(raw);
         finite_input(raw);
         self.hold_click_after_typing(raw);
+        self.hold_second_primary_gesture(raw);
         self.held_click.extend(later);
         issue_report::hold_input(self, raw);
         self.pointers.hold_tool_tap(!self.held_click.is_empty() || raw.events.iter().any(issue_report::typing));
@@ -6646,6 +6680,30 @@ impl SolveApp {
                 self.held_pen_release = self.pen_release.take();
                 self.held_pen_line_press = self.viewport.pen_line_press.take();
             }
+        }
+    }
+
+    /// With the Dimension tool on, a frame takes one whole Primary gesture: a press that follows
+    /// a Primary release in the same frame (a slow frame) waits for the next frame, with the
+    /// events after it. Each value drag is then handled in its own frame, in order, and its press
+    /// is matched against the values as the frame before drew them: two drags batched in one
+    /// frame were paired press to release out of order, and the second press was matched against
+    /// where the first value had been before it moved (#29997 review).
+    fn hold_second_primary_gesture(&mut self, raw: &mut egui::RawInput) {
+        if !self.held_click.is_empty() || !self.tool.as_ref().is_some_and(|t| t.kind == tools::Kind::Dimension) {
+            return;
+        }
+        let mut released = false;
+        let second = raw.events.iter().position(|e| match e {
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: true, .. } => released,
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. } => {
+                released = true;
+                false
+            }
+            _ => false,
+        });
+        if let Some(i) = second {
+            self.held_click = raw.events.split_off(i);
         }
     }
 
@@ -7849,6 +7907,7 @@ const STARTED_WITH_VALUES: &[&str] = &[
     "view.perspective",
     "view.render_focus",
     "view.scale_bar",
+    "view.set_home",
     "view.shots_strip",
 ];
 

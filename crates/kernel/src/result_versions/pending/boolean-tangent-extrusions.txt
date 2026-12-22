@@ -1,0 +1,1 @@
+boolean: distinguish a shared tangent edge from overlapping walls on parallel extrusions of quadratic splines (#32311)
