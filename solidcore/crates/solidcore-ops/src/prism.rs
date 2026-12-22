@@ -911,6 +911,24 @@ pub fn extrude_planar_regions(
     )
 }
 
+/// The solid of the kernel's `region` in `frame`'s coordinates from level `lo` to level `hi`
+/// ([`extrude::extrude_region`]).
+///
+/// # Errors
+/// The kernel's errors from the extrusion; [`Error::Empty`], [`Error::NotSolid`].
+pub(crate) fn extrude_in_frame(
+    frame: &Frame,
+    region: &kp::Region2,
+    lo: f64,
+    hi: f64,
+) -> Result<Body> {
+    let made = run("extrude_in_frame", |k| {
+        let b = extrude::extrude_region(k, frame, region, lo, hi)?;
+        Ok(Out(finish(k, b, Expect::SOLID)?))
+    })?;
+    made.0.map(Body::new)
+}
+
 /// A uniform prism along a plane's normal, as [`prism_section`] proves it.
 #[derive(Clone, Debug, PartialEq)]
 pub struct PrismSection {

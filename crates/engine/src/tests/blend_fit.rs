@@ -1479,3 +1479,57 @@ fn a_bottom_offset_beside_a_chamfer_round_saved_by_0_69_0_opens_unchanged() {
     let got = volume(&mut opened);
     assert!((got - want).abs() < 1e-6, "{got} vs {want}");
 }
+
+/// `fillet-pin-on-low-step-0.69.0.sc` was saved by SolidCraft 0.69.0 (#36291): a step 10 x 10 and
+/// 0.2 high on a 20 x 10 x 20 block, a pin 0.4 x 0.4 x 3 on it 0.5 to 0.9 from its top edge, and
+/// that edge rounded 1. The round rolls past the step's foot and took all the material under the
+/// pin, which was saved floating, a second solid. Opened now (the blend family's pending result
+/// version), Body1 is said to have come out differently and is kept as saved; Undo shows the
+/// rebuilt one, in one piece.
+///
+/// The volume: at `u` past where the round leaves the step's top it has dropped `1 - sqrt(1 - u^2)`,
+/// down to the floor at `u = 0.6`, and from there to the side it takes the step's 0.2. So a bare
+/// step loses `(int_0^0.6 + 0.4 x 0.2) x 10`, and the column kept under the pin, `u` from 0.1 to
+/// 0.5, is `0.4 int_0.1^0.5`.
+#[test]
+fn a_pin_left_floating_by_a_round_saved_by_0_69_0_is_said_and_rebuilds_joined() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/fillet-pin-on-low-step-0.69.0.sc");
+    let pieces = |s: &Session| s.model.state().bodies.iter().find(|b| b.name == "Body1").map(|b| b.body.material_region_count());
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({"path": path}));
+    assert_eq!(pieces(&opened), Some(2), "shown as 0.69.0 saved it");
+    assert!(opened.rechecking(), "the saved round must be rechecked");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Body1 came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert_eq!(pieces(&opened), Some(2), "kept as 0.69.0 saved it");
+    run(&mut opened, "edit.undo", json!({}));
+    assert_eq!(pieces(&opened), Some(1), "the pin stands on the round");
+    let dropped = |u: f64| u - 0.5 * (u * (1.0 - u * u).sqrt() + u.det_asin());
+    let want = 4020.48 - 10.0 * (dropped(0.6) + 0.4 * 0.2) + 0.4 * (dropped(0.5) - dropped(0.1));
+    let got = volume(&mut opened);
+    assert!((got - want).abs() < 1e-6, "{got}, not {want}");
+}
+
+/// #36291: a peg on the side of a step 0.2 high, 0.05 clear of the floor, is held by nothing but
+/// the side wall. A round of 1 on the step's top edge takes that whole wall, so the peg comes
+/// loose whatever is kept: the round is built, and its reply says Body1 is in two pieces. The same
+/// round without the peg leaves one piece and says nothing of it.
+#[test]
+fn a_round_that_cuts_a_peg_loose_is_built_and_says_so() {
+    for (peg, pieces) in [(true, 2), (false, 1)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 20, "width": 10, "height": 20, "corner": [0, 0, 0]}));
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 0.2, "corner": [0, 0, 20]}));
+        let mut tools = vec!["Body2"];
+        if peg {
+            run(&mut s, "solid.box", json!({"length": 2, "width": 0.4, "height": 0.1, "corner": [10, 5, 20.05]}));
+            tools.push("Body3");
+        }
+        run(&mut s, "solid.combine", json!({"target": "Body1", "tools": tools, "operation": "join"}));
+        let reply = run(&mut s, "solid.fillet", json!({"edges": [[10, 2, 20.2]], "radius": 1}));
+        let state = s.model.state();
+        assert_eq!(state.body("Body1").unwrap().body.material_region_count(), pieces, "{reply}");
+        let warning = reply["warning"].as_str().unwrap_or_default();
+        assert_eq!(warning.contains("Body1 is now 2 separate pieces"), peg, "{reply}");
+    }
+}
