@@ -4,7 +4,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cad_values::Vec2;
-use egui::{Align2, PointerButton, Rect, Stroke, pos2};
+use egui::{Align2, PointerButton, Pos2, Rect, Stroke, pos2};
 use serde_json::json;
 use solidcraft_engine::{
     Sel,
@@ -658,7 +658,10 @@ impl Canvas<'_> {
         }
         if !tool {
             let hover = self.response.hover_pos().filter(|point| !crate::shell::covered(app, *point));
-            grips::paint(app, ui, self.painter, self.at, self.sheet(), state.grip.as_ref(), hover);
+            let refused = grips::paint(app, ui, self.painter, self.at, self.sheet(), state.grip.as_ref(), hover);
+            if let (Some(words), Some(pointer)) = (refused, hover) {
+                say_beside(self.painter, self.free, pointer, &words);
+            }
         }
         if dragging_dimension() {
             if crate::dim_view::preview().is_some() && ui.input(|input| input.key_pressed(egui::Key::Escape)) {
@@ -891,6 +894,48 @@ impl Canvas<'_> {
     }
 }
 
+/// The widest a refusal's words run before they wrap (screen points).
+const WORDS_WIDTH: f32 = 320.0;
+
+/// `words` in the error colour on a plate beside the pointer, wrapped and kept within `free`, the part
+/// of the sheet no panel covers.
+fn say_beside(painter: &egui::Painter, free: Rect, pointer: Pos2, words: &str) {
+    let t = Tokens::get();
+    let width = (free.width() - 2.0 * t.space_8).clamp(1.0, WORDS_WIDTH);
+    let galley = wrapped(painter, words, width, t.error);
+    let plate = beside(pointer, galley.size() + egui::Vec2::splat(2.0 * t.space_4), free);
+    painter.rect_filled(plate, t.space_4, t.panel);
+    // A right-aligned galley lies left of its position.
+    painter.galley(plate.min + egui::Vec2::splat(t.space_4) - egui::vec2(galley.rect.left(), 0.0), galley, t.error);
+    crate::scenario::publish_rect("sheet:refused", plate);
+}
+
+/// `words` wrapped to `width`. Right-to-left words come in display order
+/// ([`solidcraft_ui_text::bidi`]), so wrapping cuts them from their end: their rows are put back in
+/// reading order, against the right.
+fn wrapped(painter: &egui::Painter, words: &str, width: f32, colour: egui::Color32) -> std::sync::Arc<egui::Galley> {
+    let font = egui::FontId::proportional(Tokens::get().font_label);
+    let galley = painter.layout(words.to_owned(), font.clone(), colour, width);
+    if galley.rows.len() < 2 || !solidcraft_ui_text::bidi::has_rtl(words) {
+        return galley;
+    }
+    let rows: Vec<String> = galley.rows.iter().rev().map(|row| row.text().trim().to_owned()).collect();
+    let mut job = egui::text::LayoutJob::simple(rows.join("\n"), font, colour, f32::INFINITY);
+    job.halign = egui::Align::RIGHT;
+    painter.layout_job(job)
+}
+
+/// Where a plate of `size` goes for `pointer`: below it and to its right, moved left or above it to
+/// stay within `free`.
+fn beside(pointer: Pos2, size: egui::Vec2, free: Rect) -> Rect {
+    let gap = Tokens::get().space_8;
+    let below = pointer.y + gap;
+    let top = if below + size.y <= free.bottom() { below } else { pointer.y - gap - size.y };
+    let within = |at: f32, from: f32, to: f32| at.min(to).max(from);
+    let left = within(pointer.x + gap, free.left(), free.right() - size.x);
+    Rect::from_min_size(pos2(left, within(top, free.top(), free.bottom() - size.y)), size)
+}
+
 /// Sets the grab/grabbing cursor when hovering or dragging a sole-selected balloon's arrow tip,
 /// leaving the arrow tip itself unobstructed on the sheet.
 pub(super) fn set_balloon_tip_cursor(ui: &egui::Ui, hovering_tip: bool) {
@@ -898,5 +943,41 @@ pub(super) fn set_balloon_tip_cursor(ui: &egui::Ui, hovering_tip: bool) {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grabbing);
     } else if hovering_tip {
         ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+    }
+}
+
+#[cfg(test)]
+mod words_tests {
+    use super::*;
+
+    /// A refusal's plate stays within the free part of the sheet wherever the pointer is, and never
+    /// lies over the pointer when there is room above or below it (#32741).
+    #[test]
+    fn a_refusals_plate_stays_in_the_free_area_and_off_the_pointer() {
+        let free = Rect::from_min_max(pos2(240.0, 160.0), pos2(530.0, 430.0));
+        for size in [egui::vec2(30.0, 20.0), egui::vec2(280.0, 70.0), egui::vec2(290.0, 130.0)] {
+            for step in 0..=400 {
+                let pointer = free.min + free.size() * egui::vec2((step % 21) as f32 / 20.0, (step / 21) as f32 / 19.0);
+                let plate = beside(pointer, size, free);
+                assert!(free.expand(0.01).contains_rect(plate), "{pointer:?} {size:?}: {plate:?}");
+                let gap = Tokens::get().space_8;
+                let room = pointer.y + gap + size.y <= free.bottom() || pointer.y - gap - size.y >= free.top();
+                assert!(!room || !plate.contains(pointer), "{pointer:?} {size:?}: {plate:?}");
+            }
+        }
+    }
+
+    /// Wrapped right-to-left words read from the top row down.
+    #[test]
+    fn wrapped_right_to_left_words_keep_their_reading_order() {
+        let ctx = egui::Context::default();
+        let mut rows = Vec::new();
+        let mut out = ctx.run_ui(egui::RawInput::default(), |ui| {
+            let words = solidcraft_ui_text::bidi::visual("אחת שתיים שלוש ארבע חמש שש שבע שמונה");
+            rows = wrapped(ui.painter(), &words, 90.0, egui::Color32::RED).rows.iter().map(|row| row.text()).collect();
+        });
+        out.textures_delta.clear();
+        assert!(rows.len() > 1, "{rows:?}");
+        assert!(rows.first().is_some_and(|row| row.contains("אחת")) && rows.last().is_some_and(|row| row.contains("שמונה")), "{rows:?}");
     }
 }

@@ -10,7 +10,7 @@
 //! the drag with nothing sent. The workspace's table of kinds says which record shows which grips
 //! ([`kinds::grips`]).
 use cad_values::Vec2;
-use egui::{Align2, CursorIcon, Modifiers, PointerButton, Pos2, Rect, Stroke, StrokeKind, vec2};
+use egui::{CursorIcon, Modifiers, PointerButton, Pos2, Rect, Stroke, StrokeKind, vec2};
 use serde_json::Value;
 use solidcraft_engine::{
     Sel,
@@ -240,10 +240,18 @@ fn follow_set<S: GripSet>(app: &mut SolveApp, ui: &egui::Ui, response: &egui::Re
     None
 }
 
-/// The grips of the record selected alone, its shape while a grip drags it, and the refusal's words
-/// beside the pointer while the drawing would refuse that shape.
-pub(super) fn paint(app: &SolveApp, ui: &egui::Ui, painter: &egui::Painter, at: OnScreen, sheet: Sheet, live: Option<&Live>, hover: Option<Pos2>) {
-    let Some(shown) = shown(app, sheet) else { return };
+/// The grips of the record selected alone and its shape while a grip drags it. Returns the refusal's
+/// words while the drawing would refuse that shape, for the page to show beside the pointer.
+pub(super) fn paint(
+    app: &SolveApp,
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    at: OnScreen,
+    sheet: Sheet,
+    live: Option<&Live>,
+    hover: Option<Pos2>,
+) -> Option<String> {
+    let shown = shown(app, sheet)?;
     match (shown, live) {
         (Shown::Cut(set), Some(Live::Cut(drag))) => paint_set(ui, painter, at, &set, Some(drag), hover),
         (Shown::Region(set), Some(Live::Region(drag))) => paint_set(ui, painter, at, &set, Some(drag), hover),
@@ -256,18 +264,22 @@ pub(super) fn paint(app: &SolveApp, ui: &egui::Ui, painter: &egui::Painter, at: 
     }
 }
 
-fn paint_set<S: GripSet>(ui: &egui::Ui, painter: &egui::Painter, at: OnScreen, shown: &S, drag: Option<&Drag<S>>, hover: Option<Pos2>) {
+fn paint_set<S: GripSet>(
+    ui: &egui::Ui,
+    painter: &egui::Painter,
+    at: OnScreen,
+    shown: &S,
+    drag: Option<&Drag<S>>,
+    hover: Option<Pos2>,
+) -> Option<String> {
     let tk = Tokens::get();
     let drag = drag.filter(|drag| drag.from.object() == shown.object());
     let set = drag.map_or(shown, |drag| &drag.live);
-    if let Some(drag) = drag {
+    let refused = drag.and_then(|drag| {
         let refused = drag.live.release().err();
         drag.live.paint_live(painter, at, if refused.is_some() { tk.error } else { tk.accent });
-        if let (Some(why), Some(pointer)) = (refused, hover) {
-            let words = tr!("ui.drawing_section.refused", why = &why);
-            painter.text(pointer + vec2(tk.space_8, tk.space_8), Align2::LEFT_TOP, words, egui::FontId::proportional(tk.font_label), tk.error);
-        }
-    }
+        refused.map(|why| tr!("ui.drawing_section.refused", why = &why))
+    });
     let under = drag.map(|drag| drag.grip).or_else(|| hover.and_then(|p| grip_at(set, at, p)));
     for handle in set.handles(at) {
         let p = at.screen(handle.at);
@@ -299,4 +311,5 @@ fn paint_set<S: GripSet>(ui: &egui::Ui, painter: &egui::Painter, at: OnScreen, s
         };
         ui.ctx().set_cursor_icon(cursor);
     }
+    refused
 }
