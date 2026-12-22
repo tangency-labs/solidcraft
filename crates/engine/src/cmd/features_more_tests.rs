@@ -9325,26 +9325,36 @@ fn a_connector_pairs_a_planar_section_with_a_3d_sketch_section() {
 /// (30,0,2) and B the same at y = 20 or -20, joined at their second points. A is drawn on a plane,
 /// in a 3D sketch, or as two lines on the plane with a 3D line after them. With the connector as
 /// without, each wall faces the same side, a Thicken goes the same way, and so does the wall once
-/// it is stitched to a loft from A the other way. From the planar A the walls face up, its
-/// direction crossed with its sketch's normal, whichever side B is on.
+/// it is stitched to a loft from A the other way. Each section is drawn from either end as well
+/// (`back`: A, B), and the match may turn B round. From the planar A the walls face up, its
+/// direction crossed with its sketch's normal, whichever side B is on and way it runs; drawn from
+/// its other end, they face down.
 #[test]
 fn a_connector_keeps_the_side_the_walls_face() {
-    let made = |first: &str, y: f64, connectors: Value| {
+    let made = |first: &str, y: f64, back: [bool; 2], connectors: Value| {
         let mut s = Session::default();
-        let at_y = |y: f64| json!({"points": [[0, y, 0], [10, y, 2], [20, y, 0], [30, y, 2]]});
+        let turned = |mut points: Vec<Value>, back: bool| {
+            if back {
+                points.reverse();
+            }
+            points
+        };
+        let at_y =
+            |y: f64, back: bool| json!({"points": turned(vec![json!([0, y, 0]), json!([10, y, 2]), json!([20, y, 0]), json!([30, y, 2])], back)});
         for (name, y) in [("B", y), ("C", -y)] {
             run(&mut s, "sketch.create3d", json!({"name": name}));
-            run(&mut s, "sketch.line3d", at_y(y));
+            run(&mut s, "sketch.line3d", at_y(y, back[1]));
             run(&mut s, "sketch.finish", json!({}));
         }
         let mut curves = vec![json!("w1"), json!("w2"), json!("w3")];
         if first == "3D" {
             run(&mut s, "sketch.create3d", json!({"name": "A"}));
-            run(&mut s, "sketch.line3d", at_y(0.0));
+            run(&mut s, "sketch.line3d", at_y(0.0, back[0]));
         } else {
             let mixed = first == "mixed";
             run(&mut s, "sketch.create", json!({"plane": "XZ", "name": "A"}));
-            let (points, ids) = ([[0, 0], [10, -2], [20, 0], [30, -2]], ["w1", "w2", "w3"]);
+            let points = turned(vec![json!([0, 0]), json!([10, -2]), json!([20, 0]), json!([30, -2])], back[0]);
+            let ids = ["w1", "w2", "w3"];
             let lines = if mixed { 2 } else { 3 };
             run(&mut s, "sketch.line", json!({"points": points[..=lines], "ids": ids[..lines]}));
             if mixed {
@@ -9371,18 +9381,27 @@ fn a_connector_keeps_the_side_the_walls_face() {
         let sewn = normals(&mut s);
         (sheet, [thick.min.z, thick.max.z], sewn)
     };
-    let on = json!({"curve": "w1", "at": 1});
+    // The second point of a section, (10, _, 2), on the curve that ends there.
+    let on = |back: bool| json!({"curve": if back { "w2" } else { "w1" }, "at": 1});
     for first in ["planar", "3D", "mixed"] {
         for y in [20.0, -20.0] {
-            let (sheet, thick, sewn) = made(first, y, json!([]));
-            let joined = made(first, y, json!([[on, on]]));
-            let same = |a: &[[f64; 3]], b: &[[f64; 3]]| a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9);
-            assert!(same(&sheet, &joined.0), "{first} to y = {y}: {sheet:?} without, {:?} with", joined.0);
-            assert!(thick.iter().zip(joined.1).all(|(a, b)| (a - b).abs() < 1e-6), "{first} to y = {y}, thickened: {thick:?}, {:?}", joined.1);
-            assert!(same(&sewn, &joined.2), "{first} to y = {y}, stitched: {sewn:?} without, {:?} with", joined.2);
-            if first == "planar" {
-                // Each wall is a plane rising 2 over 10: its normal's z is 5 / sqrt(26).
-                assert!(sheet.iter().all(|n| (n[2] - 5.0 / 26f64.sqrt()).abs() < 1e-9), "to y = {y}: {sheet:?}");
+            for back in [[false, false], [false, true], [true, false], [true, true]] {
+                // The mixed A is drawn one way only: its 3D line comes last.
+                if first == "mixed" && back[0] {
+                    continue;
+                }
+                let label = format!("{first} to y = {y}, from the other end {back:?}");
+                let (sheet, thick, sewn) = made(first, y, back, json!([]));
+                let joined = made(first, y, back, json!([[on(back[0]), on(back[1])]]));
+                let same = |a: &[[f64; 3]], b: &[[f64; 3]]| a.iter().flatten().zip(b.iter().flatten()).all(|(a, b)| (a - b).abs() < 1e-9);
+                assert!(same(&sheet, &joined.0), "{label}: {sheet:?} without, {:?} with", joined.0);
+                assert!(thick.iter().zip(joined.1).all(|(a, b)| (a - b).abs() < 1e-6), "{label}, thickened: {thick:?}, {:?}", joined.1);
+                assert!(same(&sewn, &joined.2), "{label}, stitched: {sewn:?} without, {:?} with", joined.2);
+                if first == "planar" {
+                    // Each wall is a plane rising 2 over 10: its normal's z is 5 / sqrt(26).
+                    let up = if back[0] { -5.0 } else { 5.0 } / 26f64.sqrt();
+                    assert!(sheet.iter().all(|n| (n[2] - up).abs() < 1e-9), "{label}: {sheet:?}");
+                }
             }
         }
     }
