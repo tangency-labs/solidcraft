@@ -13,11 +13,14 @@ fn variable_radius_on_a_notched_cylinder_rim() {
     use solidcore::query::api_queries::edge_closest_point;
 
     crate::session::set_thread_fixes(UpstreamFixes::NAMES.iter().copied()).unwrap();
-    let cylinder = make_cylinder([0.0; 3], 20.0, 60.0).unwrap();
-    let notch = make_box([-2.4, 17.6, 40.0], [4.8, 4.8, 20.0]).unwrap();
-    let body = boolean(cylinder, notch, BooleanOp::Subtract)
-        .unwrap()
-        .unwrap();
+    let notched = || {
+        let cylinder = make_cylinder([0.0; 3], 20.0, 60.0).unwrap();
+        let notch = make_box([-2.4, 17.6, 40.0], [4.8, 4.8, 20.0]).unwrap();
+        boolean(cylinder, notch, BooleanOp::Subtract)
+            .unwrap()
+            .unwrap()
+    };
+    let body = notched();
     let picked = read_body("rim pick", &body, |k, b| {
         let edges = b.edge_list();
         let distances = edges
@@ -28,15 +31,28 @@ fn variable_radius_on_a_notched_cylinder_rim() {
     })
     .unwrap()
     .unwrap();
-    fillet_variable_from(
+    let start = [2.4, 19.8555, 60.0];
+    let built = fillet_variable_from(
         &body,
         picked,
-        [2.4, 19.8555, 60.0],
+        start,
         1,
         &[0.0, 0.0, 0.5, 1.0, 1.0],
         &[1.0, 2.0, 1.0],
-    )
-    .unwrap();
+    );
+    // a failure says whether the same rim takes a law with no corner: the same edge of a
+    // fresh body, built the same way
+    if let Err(error) = built {
+        let smooth = fillet_variable_from(
+            &notched(),
+            picked,
+            start,
+            1,
+            &[0.0, 0.0, 1.0, 1.0],
+            &[1.0, 2.0],
+        );
+        panic!("1-2-1 mm: {error:?}; 1-2 mm with no corner: {smooth:?}");
+    }
     assert!(body.is_manifold_solid().unwrap());
     // The unrounded volume is pi R² H minus the notch: integrating the
     // circular cap gives a sqrt(R²-a²) + R² asin(a/R) - 2 a y0.

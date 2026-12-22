@@ -9680,8 +9680,21 @@ fn fillet_variable_impl(
                     "a radius law across seams requires one open chain: split a closed loop at a physical end",
                 )));
                 };
+                // A piece with a corner inside it reads the law in its parameter
+                // (`FilletLaw::along_arc_length` declines it). The other pieces must too:
+                // read along arc length, their radius would change at another rate where
+                // the pieces meet, and the two rounds would end on different circles of
+                // one ball, leaving the body open.
+                let cornered = !law.corner_parameters(&edge.interval, false)?.is_empty();
                 laws.into_iter()
-                    .map(|law| law.with_section(section))
+                    .map(|law| {
+                        let law = law.with_section(section);
+                        if cornered {
+                            law.keeping_parameter()
+                        } else {
+                            law
+                        }
+                    })
                     .collect()
             };
             // (#24765) a closed edge whose law has a corner where the edge closes: the round's two
