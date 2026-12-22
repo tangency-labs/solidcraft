@@ -30977,6 +30977,14 @@ fn replay_planned(
     let keep_output_slots =
         output_slots && plan.iter().any(|(_, active, all)| active.len() < *all || active.iter().any(|copy| !copy.skipped.is_empty()));
     let number_members = output_slots && produced.is_some();
+    // Copies of a Combine change the pattern's bodies and make none, so they take no output slot
+    // (#31067). A pattern that joins its copies names the pieces the join leaves, in their order,
+    // so beside a Combine it keeps no slots.
+    let combines = plan.iter().any(|(src, _, _)| matches!(src.kind, FeatureKind::Combine { .. }));
+    let keeps_layout = keep_output_slots && !(combines && matches!(f.kind, FeatureKind::Pattern { join: true, .. }));
+    // Names an older build stored one after another, without the places of skipped copies, are
+    // read in that order (`Feature::pattern_names_in_order`).
+    let names_in_order = keeps_layout && f.pattern_names_in_order;
     let mut next_output = 0usize;
     let mut made_slots = Vec::new();
     let mut first_member = 1;
@@ -31588,7 +31596,7 @@ fn replay_planned(
                     let m = at.map_or(p.transform, |at| crate::mat_mul(&p.transform, &at));
                     let moved = moved_copy(mb, transform_pattern_copy(&f.kind, &mb.body, m)?, p.instance);
                     let slot = if keep_output_slots { next_output.saturating_add(output) } else { output };
-                    let name = copy_body_name(st, f, slot, &mb.name);
+                    let name = copy_body_name(st, f, if names_in_order { made_slots.len() } else { slot }, &mb.name);
                     if number_members && let Some((named, _)) = &mut produced {
                         record_pattern_output(named, &name, output, placements_per_copy * copy_list.len(), first_member);
                     }
@@ -31926,9 +31934,9 @@ fn replay_planned(
         }
         if keep_output_slots || number_members {
             let slots: Vec<_> = built.output_slots.iter().map(|slot| next_output.saturating_add(*slot)).collect();
-            next_output = next_output.saturating_add(placement_count.saturating_mul(built.tools_per_placement));
-            made_slots.extend_from_slice(&slots);
-            let per_copy = placements_per_copy * built.tools_per_placement;
+            let tools_per_placement = built.tools_per_placement;
+            let name_slots: Vec<_> = if names_in_order { (made_slots.len()..).take(slots.len()).collect() } else { slots.clone() };
+            let per_copy = placements_per_copy * tools_per_placement;
             let before = st.bodies.len();
             let output_slots = std::mem::take(&mut built.output_slots);
             // A Combine copy whose target this pattern copies too changes that instance's copy of
@@ -31942,7 +31950,11 @@ fn replay_planned(
                 }
             } else if !built.copies.is_empty() {
                 let _frames = ToolFrames::install(doc, src, st);
-                apply_traced_with(doc, st, &scoped, built.copies, op, &targets, &[], &slots, &built.output_seeds, 1)?;
+                apply_traced_with(doc, st, &scoped, built.copies, op, &targets, &[], &name_slots, &built.output_seeds, 1)?;
+            }
+            if !matches!(src.kind, FeatureKind::Combine { .. }) || op == Operation::NewBody || st.bodies.len() > before {
+                next_output = next_output.saturating_add(placement_count.saturating_mul(tools_per_placement));
+                made_slots.extend_from_slice(&slots);
             }
             stay_surfaces(st, src, op, before);
             if let Some((named, _)) = &mut produced
@@ -31979,7 +31991,7 @@ fn replay_planned(
     if let Some(batch) = pending.take() {
         flush_cut_batch(doc, vals, f, st, &inputs, own, batch, &mut missed, &mut total, warning, sources)?;
     }
-    if keep_output_slots {
+    if keeps_layout {
         st.pattern_body_layouts.insert(f.id, PatternBodyLayout { copies_per_source: next_output, made_slots });
     }
     record(&mut previous, &mut produced, st);

@@ -6606,7 +6606,9 @@ fn an_outer_pattern_of_a_plate_pattern_and_its_combine_still_says_the_cut_misses
         run(&mut s, "solid.cylinder", json!({"radius": 5, "height": 20, "base": [20, 20, -5], "operation": "new_body", "body_name": "Peg"}));
         run(&mut s, "solid.combine", json!({"target": "Plate", "tools": ["Peg"], "operation": "cut", "keep_tools": keep_tools, "name": "PegCut"}));
         let r = run(&mut s, "solid.pattern.rectangular", json!({"features": ["Inner", "PegCut"], "dir1": [0, 1, 0], "count1": 2, "spacing1": 100}));
-        assert_eq!(r["warning"], "1 of 1 cut copies remove no material", "{what}: {r}");
+        let told = r["warning"].as_str().unwrap_or_default();
+        assert!(told.contains("1 of 1 cut copies remove no material"), "{what}: {r}");
+        assert!(told.contains("copies only the copies `Inner` made, not `PlateBox` itself"), "{what}: {r}");
         let bodies = named_volumes(&mut s);
         assert!(rel(bodies["Plate"], 8000.0 - 125.0 * PI) < 1e-6, "{what}: {bodies:?}");
         assert_eq!(bodies.values().filter(|v| rel(**v, 8000.0) < 1e-9).count(), 4, "{what}: {bodies:?}");
