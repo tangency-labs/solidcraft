@@ -779,6 +779,26 @@ fn rib_and_web_set_independent_distances_on_both_sides() {
 }
 
 #[test]
+fn rib_second_distance_follows_a_parameter_rename_in_an_older_editor() {
+    for command in ["solid.rib", "solid.web"] {
+        let mut s = bracket();
+        s.doc_mut().set_param("gap", "1 mm", Some("mm"), None).unwrap();
+        run(&mut s, command, json!({"sketch":"RibSketch","curves":["l1"],"thickness":1,"thickness2":"2 * gap"}));
+        // The older editor sees the stored parameters but does not walk thickness2.
+        let mut doc = (*s.doc).clone();
+        let solidcraft_doc::FeatureKind::Rib { thickness2, .. } = &mut doc.features.last_mut().unwrap().kind else { unreachable!() };
+        let preserved = thickness2.take();
+        doc.rename_param("gap", "clearance").unwrap();
+        doc.set_param("clearance", "1.5 mm", Some("mm"), None).unwrap();
+        let solidcraft_doc::FeatureKind::Rib { thickness2, .. } = &mut doc.features.last_mut().unwrap().kind else { unreachable!() };
+        *thickness2 = preserved;
+        let mut reopened = Session::new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
+        // Area 200 times (1 + 2 × 1.5), on the 7500 mm³ bracket.
+        assert!(rel(volume(&mut reopened), 8300.0) < 1e-8, "{command}");
+    }
+}
+
+#[test]
 fn rib_with_a_depth_and_web() {
     let mut s = bracket();
     run(&mut s, "solid.rib", json!({"sketch": "RibSketch", "curves": ["l1"], "thickness": 4, "depth": 2}));

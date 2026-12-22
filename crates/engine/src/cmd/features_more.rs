@@ -293,6 +293,15 @@ fn rib_like(s: &mut Session, p: &Value, cmd: &str, web: bool) -> Result<Value> {
         None => true,
         Some(v) => v.as_bool().ok_or_else(|| bad(cmd, "`whole_curves` must be true or false"))?,
     };
+    // Older editors preserve thickness2 but cannot rewrite its expression when a
+    // stored user parameter is renamed. Keep such expressions on a model dimension
+    // they already update, just as for driven sketch dimensions.
+    let thickness2 = match thickness2 {
+        Some(e) if solidcraft_doc::expr::references(&e).iter().any(|name| s.doc.param(name).is_some_and(|p| !p.model)) => {
+            Some(s.doc_mut().new_model_param(&e, "mm")?.into())
+        }
+        other => other,
+    };
     add_feature(
         s,
         p,

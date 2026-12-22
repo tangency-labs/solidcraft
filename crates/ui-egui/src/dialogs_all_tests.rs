@@ -1653,6 +1653,15 @@ fn rib_and_web_send_both_wall_distances() {
         let p = apply_commands(&h.app, &d).unwrap()[0].1.clone();
         assert_eq!(p["thickness"], "1 mm");
         assert_eq!(p["thickness2"], "2 mm");
+
+        h.app.run("document.units", json!({"units": "in"})).unwrap();
+        if let Kind::Rib { thickness, thickness2, .. } = &mut d.kind {
+            *thickness = "1".into();
+            *thickness2 = "2".into();
+        }
+        let p = apply_commands(&h.app, &d).unwrap()[0].1.clone();
+        assert_eq!(p["thickness"], "1 in", "{command}");
+        assert_eq!(p["thickness2"], "2 in", "{command}");
     }
 }
 

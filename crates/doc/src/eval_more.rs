@@ -317,7 +317,7 @@ pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Fea
             return Err(DocError::Invalid("the second rib thickness must be positive".into()));
         }
         if !*normal {
-            ss.plane = ss.plane.offset(0.5 * (t - other));
+            ss.plane = ss.plane.wall_midplane(t, other);
         }
         (total, [t, other])
     } else {
