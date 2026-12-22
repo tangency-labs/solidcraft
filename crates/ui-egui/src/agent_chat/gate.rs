@@ -149,12 +149,22 @@ fn close_discards(params: &Value) -> bool {
     !matches!(params.get("discard"), None | Some(Value::Null) | Some(Value::Bool(false)))
 }
 
+/// Whether an export with `params` also reads a second file: `preset`, a slicer project whose print
+/// settings it copies into the file it writes (`file.export_3mf`, `file.save_mesh`). "Always allow"
+/// remembers it under a key of its own, so an answer given for writing an export never covers
+/// reading another file into it (#36103 review).
+fn reads_preset(id: &str, params: &Value) -> bool {
+    id.starts_with("file.") && params.get("preset").is_some_and(|preset| !preset.is_null())
+}
+
 /// The key "Always allow" remembers for the command `id` (registered) run with `params`.
 fn approval_key(id: &str, params: &Value) -> String {
     if id == "assembly.propagate" && propagate_writes(params) {
         PROPAGATE_WRITE_KEY.into()
     } else if id == "document.close" && close_discards(params) {
         CLOSE_DISCARD_KEY.into()
+    } else if reads_preset(id, params) {
+        format!("{id} (reads a preset)")
     } else {
         id.into()
     }
@@ -480,6 +490,14 @@ pub fn command_as(id: &str, params: &Value, undo_left: usize, reach: Reach) -> V
         let shown =
             |key: &str| params.get(key).and_then(Value::as_str).unwrap_or_default().chars().filter(|c| !c.is_control()).take(200).collect::<String>();
         return Verdict::Ask(format!("{id}: update and save the designs under {} that link {}", shown("root"), shown("path")));
+    }
+    // An export into a slicer project reads one file and writes another: the question says which.
+    if reads_preset(id, params) {
+        let shown = |key: &str| {
+            let text = params.get(key).and_then(Value::as_str).unwrap_or("?");
+            text.chars().filter(|c| !c.is_control()).take(200).collect::<String>()
+        };
+        return Verdict::Ask(with_slicer(format!("{id}: write {}, with the print settings read from {}", shown("path"), shown("preset"))));
     }
     if let Some(p) = names_a_file(id, params) {
         return Verdict::Ask(with_slicer(format!("{id}: {p}")));
@@ -1461,6 +1479,34 @@ mod tests {
         }
         // The command itself is judged the same way whatever was remembered.
         assert!(matches!(request("engine.execute", &real, 0), Verdict::Ask(_)));
+    }
+
+    /// #36103 review: "Always allow" for an export is not an answer for one that also reads a
+    /// slicer project and copies its print settings into the file: the two have their own keys,
+    /// alone and in a batch, and the question names the file read and the file written, whatever
+    /// the preset's name looks like.
+    #[test]
+    fn always_allow_for_an_export_does_not_cover_one_that_reads_a_preset() {
+        solidcraft_engine_app::install();
+        for id in ["file.export_3mf", "file.save_mesh"] {
+            let step = |params: Value| json!({"command": id, "params": params});
+            let with_preset = format!("{id} (reads a preset)");
+            for plain in [json!({"path": "out.3mf"}), json!({"path": "out.3mf", "preset": null})] {
+                assert_eq!(asking_keys("engine.execute", &step(plain.clone()), 0), [id], "{plain}");
+            }
+            for preset in ["mine.3mf", "/home/u/projects/mine.3mf", "mine"] {
+                let params = json!({"path": "out.3mf", "preset": preset});
+                assert_eq!(asking_keys("engine.execute", &step(params.clone()), 0), [with_preset.as_str()], "{params}");
+                let batch = json!({"commands": [step(json!({"path": "plain.3mf"})), step(params.clone())]});
+                assert_eq!(asking_keys("engine.batch", &batch, 0), [id, with_preset.as_str()], "{params}");
+                assert!(
+                    matches!(exec(id, params.clone()), Verdict::Ask(q) if q.contains("write out.3mf") && q.contains(&format!("read from {preset}"))),
+                    "{params}"
+                );
+            }
+            let spelled = json!({"id": format!(" {} ", id.to_uppercase()), "params": {"path": "out.3mf", "preset": "mine.3mf"}});
+            assert_eq!(tool_key("engine.execute", &spelled), with_preset);
+        }
     }
 
     /// Closing a design and throwing away its unsaved changes asks every agent, an agent program

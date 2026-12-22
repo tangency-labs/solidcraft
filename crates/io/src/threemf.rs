@@ -850,6 +850,11 @@ fn package(model: &str, thumbnail: Option<&[u8]>, settings: &[(&str, &[u8])]) ->
 /// Where a Bambu Studio or OrcaSlicer project keeps its printer, filament and process settings
 /// (JSON).
 const PROJECT_SETTINGS: &str = "Metadata/project_settings.config";
+/// Settings that tell a project's print settings from other JSON: the names of its printer, process
+/// and filament presets, and a value of each that every project gives. A project that Bambu Studio
+/// or OrcaSlicer saves holds all of them; one is enough, so a trimmed or older one still reads.
+const PRINT_SETTING_KEYS: [&str; 7] =
+    ["printer_settings_id", "print_settings_id", "filament_settings_id", "printable_area", "nozzle_diameter", "layer_height", "filament_type"];
 /// The project's slicer client header (and, once sliced, its plates' results).
 const SLICE_INFO: &str = "Metadata/slice_info.config";
 /// The namespace of Bambu Studio's model metadata, which OrcaSlicer writes too.
@@ -883,7 +888,7 @@ impl SlicerProject {
     ///
     /// [`IoError::Invalid`] for a file that is not a 3MF package, one with no print settings (a
     /// model that a slicer exported, or another program wrote) or settings that are not a JSON
-    /// object with something in it, and one whose model names no slicer.
+    /// object with a print setting in it, and one whose model names no slicer.
     pub fn read(bytes: &[u8]) -> Result<Self> {
         if let Err(e) = crate::limits::check(crate::limits::Kind::Step, bytes.len() as u64) {
             return bad(format!("the preset: {e}"));
@@ -899,11 +904,11 @@ impl SlicerProject {
         };
         let json: serde_json::Value = serde_json::from_slice(&settings)
             .map_err(|e| IoError::Invalid(format!("3MF: the preset's {PROJECT_SETTINGS} is not a slicer's settings (JSON): {e}")))?;
-        // `null`, a list, a number, a string or an empty object parse as JSON too, but hold no
-        // printer, filament or process settings to write into the project
-        if !json.as_object().is_some_and(|settings| !settings.is_empty()) {
+        // `null`, a list, a number, a string or an object of something else parse as JSON too, but
+        // hold no printer, filament or process settings to write into the project
+        if !json.as_object().is_some_and(holds_print_settings) {
             return bad(format!(
-                "the preset has no print settings ({PROJECT_SETTINGS} holds no settings): open it in Bambu Studio or OrcaSlicer and save it as a project (File > Save Project), not as an exported model"
+                "the preset has no print settings ({PROJECT_SETTINGS} holds no printer, filament or process settings): open it in Bambu Studio or OrcaSlicer and save it as a project (File > Save Project), not as an exported model"
             ));
         }
         let (application, version) = model_head(&mut zip)?;
@@ -918,6 +923,17 @@ impl SlicerProject {
         };
         Ok(Self { settings, application, version, bed_centre: bed_centre(&json), client })
     }
+}
+
+/// Whether `settings` holds a print setting ([`PRINT_SETTING_KEYS`]) with a value.
+fn holds_print_settings(settings: &serde_json::Map<String, serde_json::Value>) -> bool {
+    use serde_json::Value;
+    PRINT_SETTING_KEYS.iter().filter_map(|key| settings.get(*key)).any(|value| match value {
+        Value::String(s) => !s.trim().is_empty(),
+        Value::Array(list) => !list.is_empty(),
+        Value::Number(_) => true,
+        Value::Null | Value::Bool(_) | Value::Object(_) => false,
+    })
 }
 
 /// The root model's `Application` and `BambuStudio:3mfVersion` metadata. Only the model's start is
@@ -3343,13 +3359,23 @@ pub(crate) mod tests {
     }
 
     /// #34951 review: print settings that parse as JSON but are not an object (`null`, a list, a
-    /// number, a string), or are an empty one, hold no printer, filament or process settings, so the
+    /// number, a string), or are one with no print setting in it, hold no printer, filament or process settings, so the
     /// preset is refused as one with none, saying how to save a project. Before, it was read, and an export wrote those
     /// bytes as the project's settings. The same project with its own settings still reads.
     #[test]
     fn a_preset_whose_settings_are_not_an_object_is_refused() {
         let good = slicer_project(None);
-        for settings in ["null", "[]", "[1, 2]", "3", "\"layer_height\"", "{}", " { } "] {
+        for settings in [
+            "null",
+            "[]",
+            "[1, 2]",
+            "3",
+            "\"layer_height\"",
+            "{}",
+            " { } ",
+            r#"{"title": "Lid", "plates": [1, 2]}"#,
+            r#"{"layer_height": null, "printer_settings_id": " ", "printable_area": []}"#,
+        ] {
             let mut from = zip::ZipArchive::new(Cursor::new(good.as_slice())).unwrap();
             let mut zip = zip::ZipWriter::new(Cursor::new(Vec::new()));
             for i in 0..from.len() {
@@ -3364,7 +3390,9 @@ pub(crate) mod tests {
             let bytes = zip.finish().unwrap().into_inner();
             let err = SlicerProject::read(&bytes).unwrap_err().to_string();
             assert!(
-                err.contains("no print settings") && err.contains("holds no settings") && err.contains("File > Save Project"),
+                err.contains("no print settings")
+                    && err.contains("holds no printer, filament or process settings")
+                    && err.contains("File > Save Project"),
                 "{settings}: {err}"
             );
         }
