@@ -25,6 +25,8 @@ thread_local! {
     static SIZES: Cell<(egui::Vec2, egui::Vec2)> = const { Cell::new(WINDOW_SIZES) };
     /// Each view window's Search commands box: its place, and the top layer there.
     static SEARCH: RefCell<HashMap<egui::ViewportId, SearchBox>> = RefCell::default();
+    /// The windows whose last frame drew the opened Search commands box.
+    static SEARCH_OPEN_IN: RefCell<Vec<egui::ViewportId>> = RefCell::default();
     /// The windows whose last frame drew the context menu.
     static MENU_IN: RefCell<Vec<egui::ViewportId>> = RefCell::default();
 }
@@ -39,6 +41,18 @@ fn search_box(ctx: &egui::Context) -> Option<SearchBox> {
         let rect = m.area_rect(egui::Id::unique("sc_sbox"))?;
         Some((rect, m.layer_id_at(rect.center()).map(|layer| layer.id)))
     })
+}
+
+/// Whether `ctx`'s current window shows the opened Search commands box, which floats over the rest
+/// (closed, it is part of the ribbon, in the background).
+fn search_is_open_in(ctx: &egui::Context) -> bool {
+    let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("sc_sbox"));
+    ctx.graphics(|g| g.get(layer).is_some_and(|list| list.next_idx().0 > 0))
+}
+
+/// Whether Search commands is open in the main window, and in the view window `child`.
+fn search_open(h: &Harness, child: egui::ViewportId) -> (bool, bool) {
+    (h.app.ui.palette_open, SEARCH_OPEN_IN.with(|s| s.borrow().contains(&child)))
 }
 
 fn info(focused: bool) -> egui::ViewportInfo {
@@ -76,6 +90,14 @@ fn install_renderer_with_output(observe: impl Fn(egui::ViewportId, &egui::Platfo
             if let Some(found) = search_box(ui.ctx()) {
                 SEARCH.with(|s| s.borrow_mut().insert(id, found));
             }
+            let open = search_is_open_in(ui.ctx());
+            SEARCH_OPEN_IN.with(|s| {
+                let mut s = s.borrow_mut();
+                s.retain(|w| *w != id);
+                if open {
+                    s.push(id);
+                }
+            });
             let drawn = context_menu_area(ui.ctx());
             MENU_IN.with(|m| {
                 let mut m = m.borrow_mut();
@@ -97,6 +119,7 @@ fn windows(n: usize) -> (Harness, Vec<egui::ViewportId>) {
     FOCUSED.with(|f| *f.borrow_mut() = None);
     SIZES.set(WINDOW_SIZES);
     SEARCH.with(|s| s.borrow_mut().clear());
+    SEARCH_OPEN_IN.with(|s| s.borrow_mut().clear());
     let mut h = Harness::new();
     h.ctx.set_embed_viewports(false);
     install_renderer();
@@ -669,62 +692,33 @@ fn the_search_field_is_on_top_and_clickable_in_every_window() {
             to(&mut h, vec![egui::Event::PointerMoved(pos)]);
             to(&mut h, vec![button(true)]);
             to(&mut h, vec![button(false)]);
-            assert!(h.app.ui.palette_open, "a click on the field at {pos:?} opens the search in {target:?}, {sizes:?}");
             for _ in 0..12 {
                 frame(&mut h, Vec::new());
             }
+            let only_there = (target.is_none(), target.is_some());
+            assert_eq!(search_open(&h, child), only_there, "a click on the field at {pos:?} opens the search in {target:?} only, {sizes:?}");
             on_top(&h, "open");
             let mut esc = type_key(egui::Key::Escape, "");
             esc.retain(|event| matches!(event, egui::Event::Key { .. }));
             to(&mut h, esc);
-            assert!(!h.app.ui.palette_open, "Esc closes the search in {target:?}, {sizes:?}");
             for i in 0..12 {
                 frame(&mut h, Vec::new());
                 on_top(&h, &format!("{i} frames after closing"));
             }
+            assert_eq!(search_open(&h, child), (false, false), "Esc closes the search in {target:?}, {sizes:?}");
         }
     }
-}
-
-/// Whether `ctx`'s current window shows the opened Search commands box, which floats over the rest
-/// (closed, it is part of the ribbon, in the background).
-fn search_is_open_in(ctx: &egui::Context) -> bool {
-    let layer = egui::LayerId::new(egui::Order::Foreground, egui::Id::unique("sc_sbox"));
-    ctx.graphics(|g| g.get(layer).is_some_and(|list| list.next_idx().0 > 0))
 }
 
 /// Search commands belongs to the window its key was pressed in: it opens, takes the typing and
 /// closes there, and the other window's stays as it is.
 #[test]
 fn search_commands_opens_types_and_closes_only_in_the_window_with_the_keyboard() {
-    thread_local! {
-        static OPEN_IN_CHILD: RefCell<bool> = const { RefCell::new(false) };
-    }
     let (mut h, children) = windows(1);
     let child = children[0];
-    egui::Context::set_immediate_viewport_renderer(move |ctx, viewport| {
-        let id = viewport.ids.this;
-        let focused = FOCUSED.with(|f| *f.borrow()) == Some(id);
-        let mut raw = egui::RawInput {
-            viewport_id: id,
-            screen_rect: Some(egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 700.0))),
-            time: Some(ctx.input(|i| i.time)),
-            focused,
-            events: PENDING.with(|p| p.borrow_mut().remove(&id).unwrap_or_default()),
-            ..Default::default()
-        };
-        raw.viewports.insert(id, info(focused));
-        let mut cb = viewport.viewport_ui_cb;
-        let mut out = ctx.run_ui(raw, |ui| {
-            cb(ui);
-            let open = search_is_open_in(ui.ctx());
-            OPEN_IN_CHILD.with(|o| *o.borrow_mut() = open);
-        });
-        out.textures_delta.clear();
-    });
     // Long enough for the box to finish opening or closing.
     let settle = |h: &mut Harness| (0..20).for_each(|_| frame(h, Vec::new()));
-    let open = |h: &Harness| (h.app.ui.palette_open, OPEN_IN_CHILD.with(|o| *o.borrow()));
+    let open = |h: &Harness| search_open(h, child);
     let type_in = |h: &mut Harness, window: Option<egui::ViewportId>, events: Vec<egui::Event>| {
         FOCUSED.with(|f| *f.borrow_mut() = window);
         frame(h, Vec::new());
