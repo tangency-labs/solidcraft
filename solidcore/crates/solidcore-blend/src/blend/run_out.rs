@@ -737,10 +737,16 @@ pub fn plan_past_narrow_side(
     k: &Kernel,
     b: &mut Brep,
     edges: &[EdgeId],
+    kind: RunOutKind,
     each: &[f64],
     keep_edges: bool,
 ) -> Result<Option<Vec<RunOut>>> {
     if edges.is_empty() || edges.len() != each.len() {
+        return Ok(None);
+    }
+    // a chamfer rolled past is main's: its face carried on under the chamfer, the wall beyond
+    // keeping a shelf (`docs/generic-blend.md` section 3.4)
+    if kind == RunOutKind::Chamfer && !keep_edges {
         return Ok(None);
     }
     let size = calculate_bounding_box(k, &mut *b, BoundingBoxOptions::default())?
@@ -759,10 +765,14 @@ pub fn plan_past_narrow_side(
         if w.concave {
             return Ok(None);
         }
-        let Some(round) = one(&w, RunOutKind::Round, r, size, tolerance) else {
+        let Some(plain) = one(&w, kind, r, size, tolerance) else {
             return Ok(None);
         };
-        let Some(p) = past_narrow_side(k, b, &w, &round, r, keep_edges, tolerance)? else {
+        let planned = match kind {
+            RunOutKind::Round => past_narrow_side(k, b, &w, &plain, r, keep_edges, tolerance)?,
+            RunOutKind::Chamfer => chamfer_keeping_far_edge(k, b, &w, &plain, r, tolerance)?,
+        };
+        let Some(p) = planned else {
             return Ok(None);
         };
         wedges.push(w);
@@ -1061,6 +1071,86 @@ fn past_narrow_side(
         face_point: to3(mid) + along * half,
         reach: t.max(width),
         ..*round
+    }))
+}
+
+/// [`plan_past_narrow_side`] for one edge `w` chamfered `d` keeping the far edge (`plain` its
+/// plain run-out, for the frame and the prism's extent): the chamfer runs from `d` in along the
+/// edge's wider face to the narrow face's far edge, the triangle of the edge, that contact and
+/// that far edge taken off. `None` where no face beside the edge is narrower than `d` with a
+/// straight concave far edge spanning it, the other face does not hold the contact line, or the
+/// chamfer would not lie within the wedge of the two faces.
+fn chamfer_keeping_far_edge(
+    k: &Kernel,
+    b: &mut Brep,
+    w: &StraightWedge,
+    plain: &RunOut,
+    d: f64,
+    tolerance: f64,
+) -> Result<Option<RunOut>> {
+    let mut narrow = None;
+    for (i, (&face, &into)) in w.faces.iter().zip(&w.into).enumerate() {
+        let Some((ow, width)) = far_side(k, b, w, face, into, tolerance)? else {
+            continue;
+        };
+        if width < d - tolerance {
+            if narrow.is_some() {
+                return Ok(None);
+            }
+            narrow = Some((i, ow, width));
+        }
+    }
+    let Some((n, far, width)) = narrow else {
+        return Ok(None);
+    };
+    if !far.concave {
+        return Ok(None);
+    }
+    let ([kept_face, narrow_face], [a_in3, f_in3]) = if n == 0 {
+        ([w.faces[1], w.faces[0]], [w.into[1], w.into[0]])
+    } else {
+        (w.faces, w.into)
+    };
+    if !far.faces.contains(&narrow_face) {
+        return Ok(None);
+    }
+    let length = (w.end - w.start).length();
+    let inset = d.min(length * 0.5);
+    if !holds_contact_line(
+        k,
+        b,
+        w,
+        kept_face,
+        a_in3,
+        [inset, length - inset],
+        d,
+        tolerance,
+    )? {
+        return Ok(None);
+    }
+    let dir = |v: Vec3| [v.dot(plain.x), v.dot(plain.y)];
+    let (a_in, f_in) = (dir(a_in3), dir(f_in3));
+    let t0 = [a_in[0] * d, a_in[1] * d];
+    let foot = [f_in[0] * width, f_in[1] * width];
+    // counterclockwise in the frame
+    let turn = t0[0] * foot[1] - t0[1] * foot[0];
+    let corners = if turn > 0.0 {
+        [[0.0, 0.0], t0, foot]
+    } else if turn < 0.0 {
+        [[0.0, 0.0], foot, t0]
+    } else {
+        return Ok(None);
+    };
+    let to3 = |p: [f64; 2]| plain.origin + plain.x * p[0] + plain.y * p[1];
+    let along = plain.x.cross(plain.y) * (length * 0.5);
+    let centroid = [(t0[0] + foot[0]) / 3.0, (t0[1] + foot[1]) / 3.0];
+    let face_mid = [(t0[0] + foot[0]) * 0.5, (t0[1] + foot[1]) * 0.5];
+    Ok(Some(RunOut {
+        section: RunOutSection::Triangle(corners),
+        inside: to3(centroid) + along,
+        face_point: to3(face_mid) + along,
+        reach: d.max(width),
+        ..*plain
     }))
 }
 
