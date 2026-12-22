@@ -3539,8 +3539,16 @@ fn edge_direction<O: ClassObject>(
 /// so its two crossings 1.4e-4 apart are one point with the end of the line the two touch
 /// along). Of several crossings the one known worst counts. Not upstream
 /// (tangency-labs/solidcore#3339): an edge `along` marks (the interval runs along that seam,
-/// [`runs_along_seam`]) is not crossed there and gives no crossing. Any other point has the ball
-/// of its tolerance.
+/// [`runs_along_seam`]) is not crossed there and gives no crossing. Not upstream
+/// (tangency-labs/solidcraft#32231): nor does an edge whose own curve the crossing one is (a
+/// lamina's edge run against the other B-rep), where that curve crosses an edge of the other
+/// B-rep there: the two edges fix the point. Their curves are the edges' own, with no
+/// intersection curve's error between them, and the chords from the crossing may prove a reach
+/// where the tangents do not ([`Curve::crossing_reach_by_chords`]). An intersection curve has
+/// the tangents' bound alone: a boss 1.5e-5 past the edge of a half torus's flat face
+/// (tangency-labs/solidcraft#18274) crosses that edge twice, and is joined at one point. Where
+/// the curve crosses only a face, the edge's own curve proves no reach and leaves `limit`, as
+/// for a point with no curve. Any other point has the ball of its tolerance.
 #[allow(clippy::too_many_arguments)] // the point, what fixes it and how well
 fn crossing_region<O: ClassObject>(
     k: &Kernel,
@@ -3566,11 +3574,24 @@ fn crossing_region<O: ClassObject>(
     // (the crossing curve and its parameter, `None` for a face's surface; the edge and its
     // parameter, the edge's classification)
     let mut crossings = Vec::new();
+    // (whether the crossing curve is one B-rep's edge and crosses the other's)
+    let mut between_edges = false;
     if let Some((curve, t)) = crossing.and_then(|(c, t)| geometry.curve(c).map(|c| (c, t))) {
+        let own = |pc| crossing.is_some_and(|(c, _)| on_edge_curve(geometry, pc, c));
+        // (the other B-rep's edge, where the curve crosses one)
+        let crossed = [(edge1, pc1), (edge2, pc2)]
+            .into_iter()
+            .zip(along)
+            .any(|((edge, pc), along)| edge.is_some() && !along && !own(pc));
         for ((edge, pc), along) in [(edge1, pc1), (edge2, pc2)].into_iter().zip(along) {
             // (not upstream, tangency-labs/solidcore#3339: an interval running along a seam
             // ends where it leaves it, not where it crosses it)
             if along {
+                continue;
+            }
+            // (not upstream, tangency-labs/solidcraft#32231: a curve does not cross itself)
+            if crossed && own(pc) {
+                between_edges = true;
                 continue;
             }
             if let Some((e, s)) = edge {
@@ -3593,9 +3614,13 @@ fn crossing_region<O: ClassObject>(
             continue;
         };
         let reach = match curve {
-            Some((curve, t)) => curve
-                .crossing_reach(k, t, edge, s, position, tolerance)?
-                .map_or(limit, |reach| reach.min(limit)),
+            Some((curve, t)) => {
+                let mut reach = curve.crossing_reach(k, t, edge, s, position, tolerance)?;
+                if reach.is_none() && between_edges {
+                    reach = curve.crossing_reach_by_chords(k, t, edge, s, position, tolerance)?;
+                }
+                reach.map_or(limit, |reach| reach.min(limit))
+            }
             None => limit,
         };
         if worst.is_none_or(|(_, old, _, _)| reach > old) {
@@ -4029,7 +4054,7 @@ mod tests {
     use crate::error::SM_ERR;
     use crate::geom::extent2d::Extent2d;
     use crate::intersect::point_class::PointClassType;
-    use crate::math::{Point2, Point3};
+    use crate::math::{det, Point2, Point3};
     use crate::nurbs::b_spline_surface_n_lib::p2::OrientType;
     use crate::surface::surface::Surface;
     use crate::surface::volume::Volume;
@@ -4188,8 +4213,10 @@ mod tests {
         fn edge_interval(&self, _edge: H) -> Option<Extent1d> {
             Some(self.curves.first()?.natural_interval())
         }
-        fn edge_curve(&self, _edge: H) -> Option<Option<H>> {
-            Some(Some(H(0, ClassObjectKind::Curve)))
+        /// Edge `10 + i` is on curve `i`, every other one on curve 0.
+        fn edge_curve(&self, edge: H) -> Option<Option<H>> {
+            let i = edge.0.saturating_sub(10);
+            Some(Some(H(i, ClassObjectKind::Curve)))
         }
         fn topology_tolerance(&self, _topo: H) -> Option<f64> {
             Some(1e-5)
@@ -4312,6 +4339,49 @@ mod tests {
                 ));
             }
             Ok(())
+        }
+    }
+
+    /// Two edges cross at 30 degrees (tangency-labs/solidcraft#32231), known along either to
+    /// `1e-5 / sin 30 = 2e-5`: whichever edge's own curve ends an interval there, the region
+    /// reaches that far, as where no curve does. The own curve counted as crossing its edge
+    /// gave the capture distance. It still does where the curve is in a face of the other
+    /// B-rep, or both edges are on it: nothing there says at what angle the edge is crossed.
+    #[test]
+    fn an_edge_s_own_curve_does_not_cross_it_where_it_crosses_another_edge() {
+        let k = Kernel::default();
+        let mut pool = Pool::new();
+        let p = Point3::new(5.0, 0.0, 0.0);
+        let (sin, cos) = det::sin_cos(30.0_f64.to_radians());
+        let d = Vec3::new(cos, sin, 0.0);
+        pool.curves
+            .push(Curve::from(Line::from_points(p - d, p + d, 3)));
+        let on_edge = |i: usize| {
+            let mut pc = PointClassification::new(1e-5);
+            pc.set_class_object(PointClassType::Edge, Some(edg(10 + i)));
+            pc.set_t_param(0.5, false);
+            pc
+        };
+        let mut on_face = PointClassification::new(1e-5);
+        on_face.set_class_object(PointClassType::Face, Some(H(60, ClassObjectKind::Face)));
+        let limit = 1e-2;
+        let half = |own: Option<usize>, pc1: &PointClassification<H>, pc2: &_| {
+            let crossing = own.map(|i| (H(i, ClassObjectKind::Curve), 0.5));
+            let region =
+                crossing_region(&k, &pool, crossing, [false; 2], pc1, pc2, p, 1e-5, limit).unwrap();
+            0.5 * (region.b - region.a).length()
+        };
+        for own in [None, Some(0), Some(1)] {
+            let found = half(own, &on_edge(0), &on_edge(1));
+            assert!((2e-5..2.001e-5).contains(&found), "{own:?}: {found}");
+        }
+        for found in [
+            half(Some(0), &on_edge(0), &on_face),
+            half(Some(1), &on_face, &on_edge(1)),
+            half(None, &on_edge(0), &on_face),
+            half(Some(0), &on_edge(0), &on_edge(0)),
+        ] {
+            assert!((found - limit).abs() < 1e-12, "{found}");
         }
     }
 
