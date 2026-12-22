@@ -26909,7 +26909,11 @@ fn pattern_mats_in_parent<'a>(doc: &Document, feature_component: u64, src_parent
 /// moves, and retain copies of a suppressed or rolled-back Pattern for later reactivation.
 /// Surviving copies keep their occurrence ids. Chained component patterns (`features: [...]`)
 /// place copies of all active occurrences belonging to their referenced pattern features.
-pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Result<()> {
+///
+/// A pattern whose placements cannot be worked out keeps the copies it has, as does one that
+/// copies it, and the others are still placed: the failed patterns are returned, each with its
+/// reason. An error is a design past its limits; `doc` is then partly placed, to be dropped.
+pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Result<Vec<(FeatureId, DocError)>> {
     let marker = doc.marker.unwrap_or(doc.features.len());
     // The values the features are built with, as `pattern_matrices` reads them when the copies
     // are first placed: a bare number is in the design's unit (#8523).
@@ -26953,9 +26957,17 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
     }
     // Active occurrences (seeds + generated) belonging to each reconciled pattern feature.
     let mut pattern_all_occurrences: std::collections::HashMap<u64, Vec<u64>> = std::collections::HashMap::new();
-    let mut errors = Vec::new();
+    let mut failed = Vec::new();
+    // The failed patterns, and the ones that copy them.
+    let mut kept = std::collections::HashSet::new();
     for PlanEntry { feature_id, inactive, kind, pattern, feature_component } in plans {
         if inactive {
+            continue;
+        }
+        // What it copies is not known while a pattern it copies fails: placing it from nothing
+        // would remove its copies.
+        if matches!(&kind, ComponentPatternPlan::Chained { features } if features.iter().any(|f| kept.contains(&f.0))) {
+            kept.insert(feature_id);
             continue;
         }
         let seed = match &kind {
@@ -26967,10 +26979,9 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
         };
         let mats = match pattern_transforms(doc, &vals, st, feature_component, &pattern, seed) {
             Ok(mats) => mats,
-            // Keep updating unrelated patterns, but preserve the reason for the caller
-            // to report rather than silently retaining the failed pattern's placements.
             Err(e) => {
-                errors.push(format!("component pattern {feature_id}: {e}"));
+                kept.insert(feature_id);
+                failed.push((FeatureId(feature_id), e));
                 continue;
             }
         };
@@ -27140,7 +27151,7 @@ pub fn reconcile_component_patterns(doc: &mut Document, st: &ModelState) -> Resu
         }
         pattern_all_occurrences.insert(feature_id, full);
     }
-    if errors.is_empty() { Ok(()) } else { Err(DocError::Invalid(errors.join("; "))) }
+    Ok(failed)
 }
 
 /// [`Document::add_occurrence`] for a component pattern's new copy, through `batch`, gathered
@@ -32366,6 +32377,7 @@ pub use shaft_spline::{shaft_radius_at, spline_start_at};
 #[path = "eval_surface.rs"]
 mod surface;
 pub use surface::refined_symmetric_uses_half_walls;
+pub use surface::surface_edge_names;
 #[path = "eval_tab_slot.rs"]
 pub(crate) mod tab_slot;
 
@@ -34562,6 +34574,16 @@ fn bodies_centre(st: &ModelState, bodies: &[crate::BodyName]) -> Result<Vec3> {
 /// instead (#30466).
 pub const KEEP_EDGES_ROLLED_PAST: &str = "Couldn't keep the edge here, so the round rolls past it.";
 
+/// What a Fillet or Chamfer that left `body` in more pieces says (#36291).
+fn came_apart_note(body: &str, pieces: usize) -> String {
+    format!("{body} is now {pieces} separate pieces: this feature cut away what joined them.")
+}
+
+/// How many separate solids each body is, by name, read from its topology.
+fn pieces_of_bodies(st: &ModelState) -> BTreeMap<String, usize> {
+    st.bodies.iter().filter(|b| !b.body.is_mesh()).map(|b| (b.name.clone(), b.body.material_region_count())).collect()
+}
+
 #[cfg(test)]
 thread_local! {
     /// Tests: a fillet keeping its edges fails before the kernel is asked, as one the kernel
@@ -34658,6 +34680,7 @@ fn eval_feature(
     // A fillet keeping the edges past its faces that fails where rolling past them builds rolls
     // past, saying so: keeping the edge never refuses a fillet that built before (#30466).
     let keeping_edges = matches!(&f.kind, FeatureKind::Fillet { overflow: crate::FilletOverflow::KeepEdges, fit, style, .. } if fit.is_exact() && style.is_constant());
+    let pieces_before = matches!(&f.kind, FeatureKind::Fillet { .. } | FeatureKind::Chamfer { .. }).then(|| pieces_of_bodies(st));
     // The snapshot is shallow: every body's geometry, mesh and caches are shared (`Arc`), so it
     // costs a reference count and a name per body, not a copy of the geometry (#30466: 50
     // fillets beside 400 bodies time the same with and without it, within the run's noise).
@@ -34701,6 +34724,13 @@ fn eval_feature(
     }
     for note in JOINED_TARGETS.with(|n| std::mem::take(&mut *n.borrow_mut())) {
         append_warning(warning, note);
+    }
+    if let (Ok(()), Some(before)) = (&result, pieces_before) {
+        for (body, pieces) in pieces_of_bodies(st) {
+            if before.get(&body).is_some_and(|&was| was > 0 && pieces > was) {
+                append_warning(warning, came_apart_note(&body, pieces));
+            }
+        }
     }
     // A chamfered corner is built for equal distances only (a chamfer of two distances or an
     // angle is mitred, as before): a design that asks for one on such a chamfer says so.
