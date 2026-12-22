@@ -11600,6 +11600,33 @@ fn opens_a_bolted_joint_plate_saved_with_whole_members(fixture: &str) {
     assert_eq!(plate_holes(&opened, "Joint plate"), plate_holes(&fresh, "Joint plate"));
 }
 
+/// `joint-plate-bolted-stage-7b.sc`, written by the CLI of a build of stage 7b (#31998), which
+/// numbers its kernel results as this version does: the final stage's layout moves the plate's
+/// holes, so its salt has the plate evaluated again on open, the rebuild says so, and Undo shows
+/// the holes where this build lays them out (#21885).
+#[test]
+fn a_joint_plate_saved_by_stage_7b_gets_this_layouts_holes() {
+    let (mut fresh, members) = joint_plate_members(
+        Session::default(),
+        &[("Chord", "SHS 100x100x5", &[[[-500, 0], [500, 0]]]), ("Braces", "SHS 100x100x5", &[[[0, 0], [300, 300]]])],
+    );
+    let mut p = joint_plate_args(&fresh, &members);
+    p["lines"] = json!("one");
+    run(&mut fresh, "frame.joint_plate", p);
+    let laid = plate_holes(&fresh, "Joint plate");
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/joint-plate-bolted-stage-7b.sc");
+    let mut opened = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut opened, "doc.open", json!({ "path": path }));
+    let saved = plate_holes(&opened, "Joint plate");
+    assert_ne!(saved, laid, "this layout moves the holes");
+    let said = opened.settle_recheck(true).join(" ");
+    assert!(said.contains("Joint plate came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert_eq!(plate_holes(&opened, "Joint plate"), saved, "kept as saved");
+    run(&mut opened, "edit.undo", json!({}));
+    assert_eq!(plate_holes(&opened, "Joint plate"), laid);
+}
+
 /// The (x, y) of each bore through body `name`'s faces (its axis upright, as a plate on the XY
 /// chord's top face has them), to 0.01 mm, sorted.
 fn plate_holes(s: &Session, name: &str) -> Vec<(i64, i64)> {
@@ -11632,9 +11659,8 @@ fn a_bolted_joint_plate_saved_before_its_member_holes_says_its_members_came_out_
 
 /// `joint-plate-bolted-stage-5.sc`, written by the CLI of a build of stage 5 (before the weld
 /// runs), which numbers its kernel results as this version does: its saved results have no weld
-/// runs. Opened, it is shown as saved, then the check that rebuilds an opened design brings the
-/// runs back, the plate coming out the same, so nothing is said (#21885). Stage 6's salt in the
-/// plate's fingerprint also keeps anything else from reusing those saved results.
+/// runs. Opened, it is shown as saved; the rebuilt plate, behind Undo, has them (#21885). Stage
+/// 6's salt in the plate's fingerprint keeps anything from reusing those saved results.
 #[test]
 fn a_joint_plate_saved_before_its_weld_runs_gets_them_on_open() {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/joint-plate-bolted-stage-5.sc");
@@ -11642,8 +11668,10 @@ fn a_joint_plate_saved_before_its_weld_runs_gets_them_on_open() {
     run(&mut opened, "doc.open", json!({ "path": path }));
     assert!(opened.model.state().joint_welds.is_empty(), "shown as saved at first, no weld runs");
     let said = opened.settle_recheck(true).join(" ");
-    // The plate itself comes out the same: nothing to say.
-    assert!(!said.contains("came out differently"), "{said}");
+    // This stage's layout moves the plate's holes and outline, so the rebuild says the plate came
+    // out differently and keeps it as saved, its runs with it; Undo shows the rebuilt plate.
+    assert!(said.contains("Joint plate came out differently"), "{said}");
+    run(&mut opened, "edit.undo", json!({}));
     let st = opened.model.state();
     assert!(st.joint_welds.iter().any(|w| w.plate == "Joint plate"), "{:?}", st.joint_welds);
 }
@@ -11691,8 +11719,10 @@ fn bolted_plates_saved_by_0_69_0_reopen_with_their_members_drilled() {
 #[test]
 fn a_bolted_plate_past_a_slanted_end_saved_by_0_69_0_still_builds() {
     let (holes, warning) = opens_a_plate_saved_by_0_69_0("joint-plate-brace-cut-on-a-slant-0.69.0.sc", ["Rail", "Leg"]);
-    // The leg: one hole through both walls and one through the near wall alone.
-    assert!(holes.iter().zip([2.0, 1.5]).all(|(h, w)| (h / w - 1.0).abs() < 0.01), "{holes:?} holes");
+    // The leg: one hole through both walls and one through the near wall and the part of the far
+    // wall the slant leaves under it, where this stage's layout, clear of the members' faces,
+    // puts it (1.5 holes before it).
+    assert!(holes.iter().zip([2.0, 1.7]).all(|(h, w)| (h / w - 1.0).abs() < 0.01), "{holes:?} holes");
     assert_eq!(warning.as_deref(), Some("a hole misses the far wall of `Leg`: check where the member lies under the plate"));
 }
 
