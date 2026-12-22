@@ -1543,6 +1543,11 @@ pub(super) fn add_feature_in(s: &mut Session, p: &Value, kind: FeatureKind, worl
         {
             (Vec::new(), solidcraft_doc::sheet::bend_edge_names(&s.model.state(), body, &solidcraft_doc::plain(bends)))
         }
+        // A patch on edges and a boundary surface through edges find them again by name when a
+        // change before them moves them (#33103).
+        FeatureKind::Patch { .. } | FeatureKind::SurfaceNetwork { .. } => {
+            (Vec::new(), solidcraft_doc::surface_edge_names(&s.doc, &s.model.state(), s.active_component, &kind))
+        }
         _ => (Vec::new(), Vec::new()),
     };
     let face_names = {
