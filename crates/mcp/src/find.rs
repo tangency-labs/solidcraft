@@ -99,7 +99,7 @@ pub(crate) fn find_commands(specs: &[&CommandSpec], a: &Map<String, Value>) -> R
 
 /// One match: the id, the label, the parameters as a signature with the named types it uses,
 /// and the start of the parameter notes (all of them with `detail`).
-fn entry(spec: &CommandSpec, detail: bool) -> Value {
+pub(crate) fn entry(spec: &CommandSpec, detail: bool) -> Value {
     let mut e = json!({"id": spec.id, "label": spec.label});
     if spec.planned.is_some() {
         e["planned"] = json!(true);

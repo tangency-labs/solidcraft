@@ -74,6 +74,7 @@ form
   inputs:
     Fit tolerance = form.tolerance (Length)
   expressions: form.tolerance
+surface_tspline
 dogbone
   inputs:
     Bit Diameter = dogbone.diameter (Length)
@@ -93,6 +94,21 @@ frame_gusset
     Outer Tip Clip = gusset.clip (Length)
     Joint Offset = gusset.offset (Length)
   expressions: gusset1.angle, gusset1.offset, gusset2.angle, gusset2.offset, gusset.leg1, gusset.leg2, gusset.thickness, gusset.relief, gusset.clip, gusset.offset, 0, 0, 0, 0, 0, 0
+frame_joint_plate
+  inputs:
+    Angle = jp1.angle (Angle)
+    Offset = jp1.offset (Length)
+    Reach = jp.member_reach (Length)
+    Reach = jp.reach (Length)
+    Thickness = jp.thickness (Length)
+    Corner Cut-back = jp.cutback (Length)
+    Edge Set-back = jp.setback (Length)
+    Hole Diameter = jp.hole_diameter (Length)
+    Edge Distance = jp.edge_distance (Length)
+    Pitch = jp.pitch (Length)
+    Gauge = jp.gauge (Length)
+    End Clearance = jp.end_clearance (Length)
+  expressions: jp1.angle, jp1.offset, jp.member_reach, jp.reach, jp.thickness, jp.cutback, jp.setback, jp.hole_diameter, jp.edge_distance, jp.pitch, jp.gauge, jp.end_clearance, 0, 0, 0
 body_transfer
 sketch
   inputs:
@@ -350,6 +366,12 @@ draft
     Angle = draft_neutral.angle (Angle)
     Offset = draft_neutral.offset (Length)
   expressions: draft.angle, draft_neutral.angle, draft_neutral.offset, 0, 0, 0
+parting_draft
+  inputs:
+    Angle = parting_plane.angle (Angle)
+    Offset = parting_plane.offset (Length)
+    Angle = parting_draft.angle (Angle)
+  expressions: parting_plane.angle, parting_plane.offset, parting_draft.angle, 0, 0, 0
 construction_plane
   inputs:
     Angle = cplane.angle (Angle)
@@ -420,6 +442,12 @@ pipe
     Wall = pipe.wall (Length)
   expressions: pipe.diameter, pipe.wall
 cable_body
+solid_sweep
+  inputs:
+    Distance = solid_sweep.distance (Length)
+    Angle = solid_sweep.angle (Angle)
+    Pitch = solid_sweep.pitch (Length)
+  expressions: solid_sweep.distance, solid_sweep.angle, solid_sweep.pitch, solid_sweep.ax, 0, 1, solid_sweep.x, solid_sweep.y, solid_sweep.z
 frame_member
   inputs:
     Height = 40 (Length)
@@ -487,6 +515,15 @@ cell_grid
     Margin = cell_grid.margin (Length)
     Depth = cell_grid.depth (Length)
   expressions: cell_grid.sides, cell_grid.size, cell_grid.web, cell_grid.angle, cell_grid.margin, cell_grid.depth, cell_grid.x, cell_grid.y, cell_grid.z
+living_hinge
+  inputs:
+    Slot length = living_hinge.slot_length (Length)
+    Bridge = living_hinge.bridge (Length)
+    Row spacing = living_hinge.row_spacing (Length)
+    Slot width = living_hinge.slot_width (Length)
+    Angle = living_hinge.angle (Angle)
+    Margin = living_hinge.margin (Length)
+  expressions: living_hinge.slot_length, living_hinge.bridge, living_hinge.row_spacing, living_hinge.slot_width, living_hinge.angle, living_hinge.margin, living_hinge.x, living_hinge.y, living_hinge.z
 tab_slot
   inputs:
     Tabs Per Stretch = tab_slot.count (Unitless)
@@ -673,6 +710,12 @@ surface_fair
   inputs:
     Tolerance = sfair.tolerance (Length)
   expressions: sfair.tolerance
+surface_rebuild
+  inputs:
+    Tolerance = srebuild.tolerance (Length)
+  expressions: srebuild.tolerance
+surface_from_net
+edit_face
 surface_morph
   inputs:
     Scale factor = smorph.scale (Unitless)

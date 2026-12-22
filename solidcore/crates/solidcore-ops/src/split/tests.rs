@@ -252,6 +252,53 @@ fn body_by_a_tool_ending_inside_is_refused() {
     assert!(rel(volume(&b), 1000.0) < 1e-12);
 }
 
+/// A closed B-spline tube, radius 3 about the vertical through (5, 5) (its circle nine
+/// rational points, weights 1 and √½), from z = −2 to 12, as a face tool against the cube: its
+/// ends are outside the cube, and the only sides of its box that meet the cube's inside are
+/// u = 0 and u = 1, its seam, the line through (8, 5), where the surface closes on itself.
+/// Nothing is there to continue, so the tool is as it is, not continued past no side (which
+/// the adapter would refuse for a round as not continued past its own edges).
+#[test]
+fn a_tube_meeting_the_body_only_along_its_seam_is_as_it_is() {
+    let h = std::f64::consts::FRAC_1_SQRT_2;
+    let ring = [
+        (3.0, 0.0, 1.0),
+        (3.0, 3.0, h),
+        (0.0, 3.0, 1.0),
+        (-3.0, 3.0, h),
+        (-3.0, 0.0, 1.0),
+        (-3.0, -3.0, h),
+        (0.0, -3.0, 1.0),
+        (3.0, -3.0, h),
+        (3.0, 0.0, 1.0),
+    ];
+    // column i of the net is the ring's point i, at z = -2 and 12, weighted
+    let homogeneous = ring
+        .iter()
+        .map(|&(x, y, w)| {
+            [-2.0, 12.0]
+                .iter()
+                .map(|&z| [(5.0 + x) * w, (5.0 + y) * w, z * w, w])
+                .collect()
+        })
+        .collect();
+    let tube = Tool {
+        surface: RecordSurface::RationalSpline {
+            u_knots: vec![
+                0.0, 0.0, 0.0, 0.25, 0.25, 0.5, 0.5, 0.75, 0.75, 1.0, 1.0, 1.0,
+            ],
+            v_knots: vec![0.0, 0.0, 1.0, 1.0],
+            homogeneous,
+        },
+        domain: [[0.0, 1.0], [0.0, 1.0]],
+    };
+    let (b, o) = cube();
+    assert_eq!(
+        face_tool(&tube, &b, &o, &[], true).unwrap(),
+        Reached::AsItIs
+    );
+}
+
 /// A tool that ends in a face of the body cuts it through all the same: the plane x = 3 with
 /// one edge in the cube's bottom, its top, its side y = 0 or its side y = 10 and reaching over
 /// the cube elsewhere, then with all four edges in those faces (the cube's own section). An
@@ -298,6 +345,78 @@ fn body_by_a_tool_ending_on_edges() {
         assert!(rel(volume(part), 60.0) < 1e-9, "{}", volume(part));
         assert_eq!(part.counts().unwrap(), [5, 9, 6]);
     }
+}
+
+/// A 40 mm cube with the upper 30 x 20 mm corner removed, cut from the inside edge
+/// (x, z) = (10, 20). At the bottom exit x, the right piece is a trapezoid of widths
+/// 30 and 40 - x, height 20, extruded 40. Reversing the sheet exchanges the pieces.
+#[test]
+fn body_by_a_sheet_starting_at_a_concave_edge() {
+    use crate::boolean::{boolean, BooleanOp};
+    use crate::sweep::{planar_faces, Curve};
+
+    let block = make_box([0.0; 3], [40.0; 3]).unwrap();
+    let notch = make_box([10.0, -5.0, 20.0], [35.0, 50.0, 25.0]).unwrap();
+    let body = boolean(block, notch, BooleanOp::Subtract).unwrap().unwrap();
+    for x in [20.0, 30.0, 10.0] {
+        let right = (30.0 + 40.0 - x) / 2.0 * 20.0 * 40.0;
+        for (y, other_y, front) in [(-5.0, 45.0, right), (45.0, -5.0, 40000.0 - right)] {
+            let corners = [
+                [10.0, y, 20.0],
+                [x, y, 0.0],
+                [x, other_y, 0.0],
+                [10.0, other_y, 20.0],
+            ];
+            let edges = [0, 1, 2, 3].map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 4],
+            });
+            let sheet = planar_faces(&edges).unwrap();
+            let (a, b) = split_body_by_sheet(&body, &sheet, &sheet.own_order(), 0)
+                .unwrap()
+                .expect("the sheet crosses the block from the inside edge to the bottom");
+            valid("back", &a);
+            valid("front", &b);
+            assert!(rel(volume(&a), 40000.0 - front) < 1e-9, "{}", volume(&a));
+            assert!(rel(volume(&b), front) < 1e-9, "{}", volume(&b));
+        }
+    }
+}
+
+/// Join the two bottom rims of a stepped bore. The cut frees a frustum of height 30
+/// and radii 16 and 7, less the bore of radius 7 running through it.
+#[test]
+fn body_by_a_sheet_between_concave_circular_edges() {
+    use crate::boolean::{boolean, BooleanOp};
+    use crate::sweep::{loft_sheet, Curve};
+    use std::f64::consts::{PI, TAU};
+
+    let mut body = make_box([-30.0, -30.0, 0.0], [60.0; 3]).unwrap();
+    for (radius, z) in [(16.0, 40.0), (7.0, 10.0)] {
+        let tool = crate::make_cylinder([0.0, 0.0, z], radius, 65.0 - z).unwrap();
+        body = boolean(body, tool, BooleanOp::Subtract).unwrap().unwrap();
+    }
+    let ring = |radius, z| {
+        vec![Curve::Arc {
+            center: [0.0, 0.0, z],
+            axis: Z,
+            reference: X,
+            radius,
+            start: 0.0,
+            end: TAU,
+        }]
+    };
+    let (sheet, _) = loft_sheet(&[ring(16.0, 40.0), ring(7.0, 10.0)], 1).unwrap();
+    let (a, b) = split_body_by_sheet(&body, &sheet, &sheet.own_order(), 0)
+        .unwrap()
+        .expect("the sheet joins both rims");
+    valid("back", &a);
+    valid("front", &b);
+    let whole = 216000.0 - PI * (20.0 * 16.0 * 16.0 + 30.0 * 7.0 * 7.0);
+    let annulus = PI * (10.0 * (16.0 * 16.0 + 16.0 * 7.0 + 7.0 * 7.0) - 30.0 * 7.0 * 7.0);
+    let (va, vb) = (volume(&a), volume(&b));
+    assert!(rel(va, annulus) < 1e-9);
+    assert!(rel(vb, whole - annulus) < 1e-9);
 }
 
 /// A tool leaning 60 degrees on the cube's bottom and ending in it, at x = 3 leaning towards
@@ -902,6 +1021,27 @@ fn a_strip_of_a_closed_curve_copies_the_faces_cache_once_for_its_start_points() 
     assert_eq!(made, [1]);
     assert!(rel(area(&cut), whole) < 1e-9);
     assert_eq!(copies, 6, "one copy of the face's cache for each strip");
+}
+
+/// The sheet of the test above, split by the same six strips (#26359). Each strip leaves an
+/// edge in the face, so the face's trimmed cache is made again for the next one, and each
+/// of the six built the surface's decomposition from its whole net before implanting the
+/// boundary. The surface keeps the decomposition its second build makes, and the later
+/// caches start from it.
+#[test]
+fn a_face_cut_by_strips_in_turn_builds_the_surfaces_decomposition_twice() {
+    let (b, o) = canopy(20, 30);
+    let whole = area(&b);
+    let tools = window(6);
+    let (r, builds) = crate::session::counted(
+        solidcore::kernel::WorkCounters::derived_cache_tree_builds,
+        || split_faces(&b, &o, &[0], &tools),
+    );
+    let (cut, made) = r.unwrap().expect("the strips cut the sheet");
+    valid("canopy", &cut);
+    assert_eq!(made, [1]);
+    assert!(rel(area(&cut), whole) < 1e-9);
+    assert_eq!(builds, 2, "the first build is noted, the second kept");
 }
 
 /// The faceted body of `a_faceted_body_cut_on_its_flat_top_splits`: a 20 x 20 x 5 slab with a

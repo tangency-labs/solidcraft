@@ -237,6 +237,8 @@ fn component_pattern(comps: usize, count: usize) -> Document {
     let mut doc = Document::new("pattern");
     let ids: Vec<u64> = (0..comps).map(|k| doc.add_component(Some(&format!("C{k}")), 0).unwrap_or_else(|e| panic!("{e}"))).collect();
     let kind = FeatureKind::Pattern {
+        faces: Vec::new(),
+        faces_body: None,
         body_name_template: None,
         body_name_start: None,
         features: Vec::new(),
@@ -268,6 +270,7 @@ fn component_pattern(comps: usize, count: usize) -> Document {
         placements: Vec::new(),
         components: ids,
         occurrences: Vec::new(),
+        seeds: Vec::new(),
         join: false,
         blend_copies_together: false,
     };
@@ -325,6 +328,8 @@ fn an_inactive_pattern_placement_does_not_count() {
         doc.occurrences.push(occurrence(copy, a, b, "A:2"));
         doc.next_id = copy + 1;
         let kind = FeatureKind::Pattern {
+            faces: Vec::new(),
+            faces_body: None,
             body_name_template: None,
             body_name_start: None,
             features: Vec::new(),
@@ -356,6 +361,7 @@ fn an_inactive_pattern_placement_does_not_count() {
             placements: Vec::new(),
             components: vec![a],
             occurrences: vec![copy],
+            seeds: Vec::new(),
             join: false,
             blend_copies_together: false,
         };
@@ -461,6 +467,8 @@ fn placed_pattern(comps: usize, count: usize) -> Document {
         spacing_list2: Vec::new(),
     };
     let kind = FeatureKind::Pattern {
+        faces: Vec::new(),
+        faces_body: None,
         body_name_template: None,
         body_name_start: None,
         features: Vec::new(),
@@ -469,6 +477,7 @@ fn placed_pattern(comps: usize, count: usize) -> Document {
         placements: Vec::new(),
         components: ids,
         occurrences: made,
+        seeds: Vec::new(),
         join: false,
         blend_copies_together: false,
     };

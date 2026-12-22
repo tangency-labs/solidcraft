@@ -82,6 +82,18 @@ thread_local! {
 #[derive(Debug)]
 pub struct OverflowScope {
     before: Overflow,
+    /// [`solidcore_ops::edges_kept`] when the scope was made.
+    kept_at: u64,
+}
+
+impl OverflowScope {
+    /// Whether a blend made on this thread since the scope was made kept edges
+    /// ([`solidcore_ops::edges_kept`]). Where none did, every blend made meanwhile ran as it runs
+    /// with [`Overflow::RollPast`]: [`Overflow::KeepEdges`] changed nothing.
+    #[must_use]
+    pub fn kept_edges(&self) -> bool {
+        solidcore_ops::edges_kept() != self.kept_at
+    }
 }
 
 impl Drop for OverflowScope {
@@ -92,13 +104,59 @@ impl Drop for OverflowScope {
 
 /// This thread's blends take `overflow` until the returned scope is dropped.
 pub fn overflow_scope(overflow: Overflow) -> OverflowScope {
-    OverflowScope { before: OVERFLOW.with(|o| o.replace(overflow)) }
+    OverflowScope { before: OVERFLOW.with(|o| o.replace(overflow)), kept_at: solidcore_ops::edges_kept() }
 }
 
 /// The [`Overflow`] this thread's blends take now.
 #[must_use]
 pub fn overflow() -> Overflow {
     OVERFLOW.with(std::cell::Cell::get)
+}
+
+/// How equal chamfers close a corner where every edge meeting it is chamfered (#14244), for every
+/// chamfer made on this thread while a [`ChamferCornerScope`] is held: with none held,
+/// [`ChamferCorner::Mitre`], as chamfers were built before the choice
+/// (solidcore-ops' `ChamferCorner`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ChamferCorner {
+    /// The chamfer faces run on until they meet in a point.
+    #[default]
+    Mitre,
+    /// The corner is cut off by a flat face through the points where the chamfers' edges cross.
+    Facet,
+}
+
+thread_local! {
+    static CHAMFER_CORNER: std::cell::Cell<ChamferCorner> = const { std::cell::Cell::new(ChamferCorner::Mitre) };
+}
+
+/// The [`ChamferCorner`] this thread's chamfers take until it is dropped, when the one before it
+/// is back ([`chamfer_corner_scope`]).
+#[must_use = "the corner type holds only while the scope is kept"]
+#[derive(Debug)]
+pub struct ChamferCornerScope {
+    before: ChamferCorner,
+    // Not `Send`: dropped on another thread, it would restore that thread's corner type and
+    // leave this one's as the scope set it.
+    _this_thread: std::marker::PhantomData<std::rc::Rc<()>>,
+}
+
+impl Drop for ChamferCornerScope {
+    fn drop(&mut self) {
+        CHAMFER_CORNER.with(|c| c.set(self.before));
+    }
+}
+
+/// This thread's chamfers close their corners as `corner` says until the returned scope is
+/// dropped.
+pub fn chamfer_corner_scope(corner: ChamferCorner) -> ChamferCornerScope {
+    ChamferCornerScope { before: CHAMFER_CORNER.with(|c| c.replace(corner)), _this_thread: std::marker::PhantomData }
+}
+
+/// The [`ChamferCorner`] this thread's chamfers take now.
+#[must_use]
+pub fn chamfer_corner() -> ChamferCorner {
+    CHAMFER_CORNER.with(std::cell::Cell::get)
 }
 
 /// How two rounds turn where they meet at a sharp side edge on a face they share (the rounds along

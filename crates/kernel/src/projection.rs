@@ -293,6 +293,17 @@ pub fn meet_at_shared_ends(geom: Vec<OutlinePiece>, gap: f64) -> Vec<OutlinePiec
     }
 }
 
+/// The pieces, each conic that is an arc of a circle as that arc, and arcs of one circle that
+/// follow each other joined, a whole turn into the circle.
+pub fn round_conics(geom: Vec<OutlinePiece>) -> Vec<OutlinePiece> {
+    match which(OpKind::Projection) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.round_conics(geom),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("projection::round_conics", geom),
+    }
+}
+
 /// The pieces, those that coincide within `tol` drawn once.
 pub fn drop_coincident(geom: Vec<OutlinePiece>, tol: f64) -> Vec<OutlinePiece> {
     match which(OpKind::Projection) {
@@ -300,6 +311,17 @@ pub fn drop_coincident(geom: Vec<OutlinePiece>, tol: f64) -> Vec<OutlinePiece> {
         Which::Solidcore => Solidcore.drop_coincident(geom, tol),
         #[cfg(not(feature = "solidcore"))]
         Which::Stub => unanswered("projection::drop_coincident", geom),
+    }
+}
+
+/// Indexes of the straight pieces whose ends lie strictly inside two different other pieces,
+/// in order. `None` when nothing is removed.
+pub fn interior_line_indexes(geom: &[OutlinePiece], tol: f64) -> Option<Vec<usize>> {
+    match which(OpKind::Projection) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.interior_line_indexes(geom, tol),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => unanswered("projection::interior_line_indexes", None),
     }
 }
 

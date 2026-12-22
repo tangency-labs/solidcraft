@@ -67,6 +67,13 @@ pub(crate) mod cell_grid {
     mod tests;
 }
 #[path = "."]
+pub(crate) mod living_hinge {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::living_hinge::*;
+    #[path = "living_hinge_tests.rs"]
+    mod tests;
+}
+#[path = "."]
 pub(crate) mod clearance {
     #[allow(unused_imports)]
     pub use solidcraft_engine::schema::clearance::*;
@@ -702,6 +709,13 @@ pub(crate) mod surface_ruled {
     #[allow(unused_imports)]
     pub use solidcraft_engine::schema::surface_ruled::*;
     #[path = "surface_ruled_tests.rs"]
+    mod tests;
+}
+#[path = "."]
+pub(crate) mod surface_tspline {
+    #[allow(unused_imports)]
+    pub use solidcraft_engine::schema::surface_tspline::*;
+    #[path = "surface_tspline_tests.rs"]
     mod tests;
 }
 #[path = "."]
