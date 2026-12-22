@@ -151,7 +151,8 @@ fn grade_curved_params(seg: &Curve, mut pars: Vec<f64>, tol: f64) -> Result<Vec<
             };
             if let Some(adj) = adj {
                 let limit = MAX_CHORD_RATIO * adj.max(min_ref);
-                if chord > limit && next.len() + 2 <= MAX_GRADED_PTS {
+                let remaining = pars.len().saturating_sub(idx + 1);
+                if chord > limit && next.len() + 1 + remaining <= MAX_GRADED_PTS {
                     let mid = 0.5 * (t0 + t1);
                     if mid > t0 && mid < t1 {
                         next.push(mid);
@@ -2138,6 +2139,45 @@ mod tests {
             max_mid_err < 1e-3,
             "swept surface bowed off the 30 mm straight span by {max_mid_err} mm"
         );
+    }
+
+    #[test]
+    fn grade_curved_params_respects_max_graded_pts_cap() {
+        // Gentle curved span with many alternating short and long parameter intervals
+        // near `MAX_GRADED_PTS`: splits must stop before the remaining unprocessed
+        // endpoints would push the total station count past `MAX_GRADED_PTS`.
+        let seg = crv(
+            &[
+                [0.0, 0.0, 0.0],
+                [30.0, 2.0, 0.0],
+                [70.0, 2.0, 0.0],
+                [100.0, 0.0, 0.0],
+            ],
+            3,
+            vec![0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0],
+        );
+        let initial_len = MAX_GRADED_PTS - 8;
+        let mut raw = Vec::new();
+        let mut acc = 0.0_f64;
+        raw.push(0.0);
+        for i in 0..(initial_len - 1) {
+            acc += if i % 2 == 0 { 1.0 } else { 10.0 };
+            raw.push(acc);
+        }
+        let pars: Vec<f64> = raw.into_iter().map(|v| v / acc).collect();
+        let graded = grade_curved_params(&seg, pars.clone(), 1e-3).unwrap();
+        assert!(
+            graded.len() <= MAX_GRADED_PTS,
+            "graded stations {} exceeded MAX_GRADED_PTS ({MAX_GRADED_PTS})",
+            graded.len()
+        );
+        assert!(graded.windows(2).all(|w| w[0] < w[1]));
+        for &orig in &pars {
+            assert!(
+                graded.iter().any(|&t| (t - orig).abs() < 1e-14),
+                "lost original parameter {orig}"
+            );
+        }
     }
 
     fn triangle() -> Vec<Curve> {

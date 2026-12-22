@@ -1095,10 +1095,9 @@ impl BSplineCurve {
 
         // For every curve, add knots and weights to joined curve arrays
         for (ii, seg) in segments.iter_mut().enumerate() {
-            let orig_degree = seg.degree()?;
             let orig_rational = seg.is_rational()?;
             // 1st make all curves the same degree
-            if orig_degree < max_degree {
+            if seg.degree()? < max_degree {
                 seg.degree_elevate(max_degree)?;
             }
 
@@ -1221,16 +1220,34 @@ impl BSplineCurve {
                 return Err(invalid(OP_JOIN, "segments not end to end"));
             }
 
-            // Keep an elevated straight segment collinear when its start point is
-            // snapped to the previous segment's end: replacing only seg_pts[0] after
-            // degree elevation leaves the interior points on the unshifted line and
-            // introduces a spurious bend (tangency-labs/solidcraft#36175).
-            if ii > 0 && orig_degree == 1 && !orig_rational && seg_deg > 1 {
+            // Keep a straight first Bézier span collinear when its start point is
+            // snapped to the previous segment's end: replacing only seg_pts[0] on a
+            // degree-elevated straight segment leaves the interior control points on
+            // the unshifted line and introduces a spurious bend (tangency-labs/solidcraft#36175).
+            // Checking the control polygon geometrically keeps repeated joins on the
+            // same in-place-elevated segments identical.
+            if ii > 0 && !orig_rational && seg_deg > 1 {
                 let delta = last_point - first_pt;
-                if delta.length() > 0.0 && seg_pts.len() > seg_deg {
-                    for (k, pt) in seg_pts.iter_mut().enumerate().take(seg_deg).skip(1) {
-                        let weight = (seg_deg - k) as f64 / seg_deg as f64;
-                        *pt += delta * weight;
+                if delta.length() > 0.0
+                    && seg_pts.len() > seg_deg
+                    && seg_knot_mult.get(1).copied().unwrap_or(0) >= seg_deg
+                {
+                    if let Some(&span_end) = seg_pts.get(seg_deg) {
+                        let span_scale = 1.0 + first_pt.length() + span_end.length();
+                        let straight_tol = 1e-10 * span_scale;
+                        let first_span_linear = (1..seg_deg).all(|k| {
+                            seg_pts.get(k).is_some_and(|&pt| {
+                                let frac = k as f64 / seg_deg as f64;
+                                let on_line = first_pt + (span_end - first_pt) * frac;
+                                (pt - on_line).length() <= straight_tol
+                            })
+                        });
+                        if first_span_linear {
+                            for (k, pt) in seg_pts.iter_mut().enumerate().take(seg_deg).skip(1) {
+                                let weight = (seg_deg - k) as f64 / seg_deg as f64;
+                                *pt += delta * weight;
+                            }
+                        }
                     }
                 }
             }
@@ -2458,6 +2475,24 @@ mod tests {
         let mid = joined.evaluate_point(1.5).unwrap();
         assert!((mid.x - (3.8 - 0.5 * eps)).abs() < 1e-12, "{mid:?}");
         assert!((mid.y - 15.0).abs() < 1e-12, "{mid:?}");
+
+        // Calling `create_by_joining` a second time on the same segments (now already
+        // degree-elevated in place) must preserve the exact same straight geometry.
+        assert_eq!(segs[1].degree().unwrap(), 3);
+        let joined_again = BSplineCurve::create_by_joining(&mut segs, None).unwrap();
+        let nl_again = joined_again.gw_nurb().unwrap();
+        let lsegs_again = nl_again.linear_segs(1e-7).unwrap();
+        assert_eq!(lsegs_again.len(), 2);
+        assert!(lsegs_again[1].linear);
+        for i in 0_u32..=20 {
+            let t = 2.0 * f64::from(i) / 20.0;
+            let p1 = joined.evaluate_point(t).unwrap();
+            let p2 = joined_again.evaluate_point(t).unwrap();
+            assert!(
+                p1.distance(p2) < 1e-13,
+                "t={t}: repeated join diverged: {p1:?} vs {p2:?}"
+            );
+        }
     }
 
     /// #33569: the quartic Bezier x(t) = t - 27 t (t - 1/3)(t - 2/3)(t - 1), with x control
