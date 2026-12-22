@@ -831,10 +831,11 @@ fn session_refusal_in(
             let why = reason.and_then(room_reason);
             let site = s.error_site();
             let face = site.face.and(site.at).map(|p| [p.x, p.y, p.z]);
-            // the open bound of the fit the session noted, which is not always the fit a
-            // typed refusal carries
+            // the bound of the fit the session noted (open, or closed at the fit itself), which
+            // is not always the fit a typed refusal carries
             let below = s
                 .fit_open_limit()
+                .or_else(|| s.fit_closed_limit())
                 .filter(|_| s.fit_size().is_some_and(|noted| noted.size == fit.size));
             let refusal = Refusal::TooLarge {
                 size: fit.size,

@@ -132,7 +132,9 @@ pub enum Error {
         builds: bool,
         /// The kernel's open bound the size was taken under, where its refusal has one (the
         /// size at which a rail of the blend first reaches a boundary of its face, say): no
-        /// size at or past it fits. The kernel's estimate is this less its fit margin.
+        /// size at or past it fits. The kernel's estimate is this less its fit margin. Or a
+        /// closed bound, where the estimate is the bound itself (the radius of a face the ball
+        /// rolls inside): no size past it fits, and with `size` 0 it was built at and refused.
         below: Option<f64>,
     },
     /// A blend whose surface the kernel could not certify within its tolerance in the work a

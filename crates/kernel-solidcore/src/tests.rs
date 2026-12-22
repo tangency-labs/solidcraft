@@ -4615,15 +4615,9 @@ fn a_crease_cut_keeps_an_operands_unchecked_round_unchecked() {
     assert!(unchecked.iter().all(|f| blends.contains(f)), "unchecked {unchecked:?}, blend faces {blends:?}");
 }
 
-/// A round larger than a narrow concave round on its tangent chain is refused at once, naming
-/// that round's radius. A stem whose outline has three slight inward kinks (3, 5 and 9 degrees
-/// where its arcs meet) is joined into a bulged bar and its six corners are rounded at 2: at the
-/// kinks those rounds are concave faces 0.1 to 0.3 mm wide. A ball of 8 or of 5 does not roll
-/// inside a round of 2, so the round of the stem's foot does not fit them. The kernel found no
-/// ball on those three edges and let them pass; it went on for 18 s to refuse two of the chain's
-/// bands as overlapping, with 0.158 mm as the radius that fits.
-#[test]
-fn a_foot_round_wider_than_a_narrow_concave_round_on_its_chain_is_refused_naming_it() {
+/// A stem whose outline has three slight inward kinks, joined into a bulged bar (#19949): the
+/// outline's segments, its six corners in order, and the body before any corner is rounded.
+fn stem_on_a_bulged_bar() -> (Vec<Seg2>, [[f64; 2]; 6], Body) {
     let bar_plane = Plane { origin: Vec3::new(0.0, 0.0, 3.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
     let bar_loop = Loop2 {
         segs: vec![
@@ -4677,14 +4671,52 @@ fn a_foot_round_wider_than_a_narrow_concave_round_on_its_chain_is_refused_naming
         },
     ];
     let stem_plane = Plane { origin: Vec3::new(0.0, 0.0, 65.0), ..Plane::XY };
-    let stem = extrude(&stem_plane, &[Region2 { outer: Loop2 { segs }, holes: vec![] }], -55.0, 0.0).unwrap().remove(0);
+    let stem = extrude(&stem_plane, &[Region2 { outer: Loop2 { segs: segs.clone() }, holes: vec![] }], -55.0, 0.0).unwrap().remove(0);
     let body = boolean(&bar, &stem, BoolOp::Union).unwrap().unwrap();
+    (segs, corners, body)
+}
+
+/// A round larger than a narrow concave round on its tangent chain is refused at once, naming
+/// that round's radius. A stem whose outline has three slight inward kinks (3, 5 and 9 degrees
+/// where its arcs meet) is joined into a bulged bar and its six corners are rounded at 2: at the
+/// kinks those rounds are concave faces 0.1 to 0.3 mm wide. A ball of 8 or of 5 does not roll
+/// inside a round of 2, so the round of the stem's foot does not fit them. The kernel found no
+/// ball on those three edges and let them pass; it went on for 18 s to refuse two of the chain's
+/// bands as overlapping, with 0.158 mm as the radius that fits.
+#[test]
+fn a_foot_round_wider_than_a_narrow_concave_round_on_its_chain_is_refused_naming_it() {
+    let (segs, corners, body) = stem_on_a_bulged_bar();
+    // Derivation from the sketch, independent of the blend solver: for this CCW outline,
+    // a negative cross product of incoming/outgoing unit tangents is a concave corner.
+    // An arc's CCW tangent is (-(y-cy), x-cx); the line's is b-a. These are the three
+    // inward kinks rounded at R2. In a horizontal normal section each resulting round
+    // has curvature +1/2 toward the foot ball, hence 1-r/2 < 0 for R5 and R8.
+    // At R2 the offset collapses; it is not a verified fitting radius to advertise.
+    let tangent = |segment: &Seg2, point: [f64; 2]| {
+        let (x, y) = match segment {
+            Seg2::Arc { center, .. } => (-(point[1] - center.y), point[0] - center.x),
+            Seg2::Line { a, b } => (b.x - a.x, b.y - a.y),
+            _ => panic!("this sketch contains only circular arcs and a line"),
+        };
+        let length = x.det_hypot(y);
+        [x / length, y / length]
+    };
+    let concave: Vec<_> = corners
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &point)| {
+            let a = tangent(&segs[(i + segs.len() - 1) % segs.len()], point);
+            let b = tangent(&segs[i], point);
+            (a[0] * b[1] - a[1] * b[0] < 0.0).then_some(i)
+        })
+        .collect();
+    assert_eq!(concave, vec![0, 3, 5], "three concave R2 supports on the foot chain");
     let picks: Vec<Vec3> = corners.iter().map(|c| Vec3::new(c[0], c[1], 45.0)).collect();
     let body = fillet(&body, &picks, 2.0).unwrap();
     let chain = tangent_chain(&body, &[Vec3::new(-0.85, -15.48, 19.32)]).unwrap();
     assert_eq!(chain.len(), 14, "the foot: six sides, six corner rounds and the bar's seam twice");
     // solidcore's estimate is the narrow round's own 2 mm, which is itself refused there: the
-    // refusal says where and why and names no size, rather than one that does not build.
+    // refusal says where and why, names no size that builds, and gives 2 mm as the limit.
     for r in [8.0, 5.0] {
         let start = std::time::Instant::now();
         let estimated = solidcore_ops::with_estimated_sizes(|| fillet(&body, &chain, r));
@@ -4695,9 +4727,69 @@ fn a_foot_round_wider_than_a_narrow_concave_round_on_its_chain_is_refused_naming
         assert!(matches!(estimated, Err(KernelError::TooLarge(_))), "{r}");
         let Err(KernelError::TooLarge(why)) = refused else { panic!("{r}: refused as too large") };
         assert!(why.contains("the rolling ball does not fit a face it rolls on"), "{r}: {why}");
+        assert!(why.contains("at the edge at"), "the refused round must be located: {why}");
+        assert!(why.contains("the geometry limits the radius to 2 mm"), "{r}: {why}");
         assert_eq!(named_fit(&why), None, "{r}: {why}");
     }
     assert!(matches!(fillet(&body, &chain, 2.0), Err(KernelError::TooLarge(_))), "2 mm itself is refused");
+}
+
+/// The same foot rounds once the three concave corners are rounded wider than the ball: at R10
+/// there and R2 on the convex corners, the ball of 8 the test above sees refused fits every
+/// face of the chain (1 - 8 / 10 > 0) and its round builds, one closed body (#19949).
+///
+/// The material a round adds, to leading order in its radius r, is r^2 C with
+/// C = the integral along the foot of tan(a / 2) - a / 2, a the angle between the outward
+/// normals of the wall and the bar: a round between two planes adds that section. The bar is
+/// y^2 + (z - 3)^2 = rho(x)^2 with rho = sqrt(92.5^2 - x^2) - 70, so C needs only the sketches:
+/// 7.911. The round falls short of r^2 C by a share that grows with r, since the bar curves away
+/// from the ball: under 3% at 1 mm, under 20% at 8 mm.
+#[test]
+fn a_foot_round_builds_once_the_concave_rounds_on_its_chain_are_wider_than_it() {
+    let (segs, corners, body) = stem_on_a_bulged_bar();
+    let mut c = 0.0;
+    // `p` a point of the outline, `t` its unit tangent (counterclockwise), `ds` the step along it
+    let mut add = |p: [f64; 2], t: [f64; 2], ds: f64| {
+        let arc = (92.5 * 92.5 - p[0] * p[0]).sqrt();
+        let rho = arc - 70.0;
+        let h = (rho * rho - p[1] * p[1]).sqrt();
+        let bar = [rho * p[0] / arc, p[1], h];
+        let length = (bar[0] * bar[0] + bar[1] * bar[1] + bar[2] * bar[2]).sqrt();
+        let a = ((bar[0] * t[1] - bar[1] * t[0]) / length).det_acos();
+        let rise = (-rho * p[0] / arc * t[0] - p[1] * t[1]) / h;
+        c += ((a / 2.0).det_tan() - a / 2.0) * (1.0 + rise * rise).sqrt() * ds;
+    };
+    const STEPS: usize = 500;
+    for seg in &segs {
+        for i in 0..STEPS {
+            let u = (i as f64 + 0.5) / STEPS as f64;
+            match *seg {
+                Seg2::Line { a, b } => {
+                    let d = [b.x - a.x, b.y - a.y];
+                    let length = (d[0] * d[0] + d[1] * d[1]).sqrt();
+                    add([a.x + u * d[0], a.y + u * d[1]], [d[0] / length, d[1] / length], length / STEPS as f64);
+                }
+                Seg2::Arc { center, radius, start, sweep } => {
+                    let (sin, cos) = (start + u * sweep).det_sin_cos();
+                    add([center.x + radius * cos, center.y + radius * sin], [-sin, cos], radius * sweep / STEPS as f64);
+                }
+                _ => panic!("this sketch contains only circular arcs and a line"),
+            }
+        }
+    }
+    assert!((c - 7.911).abs() < 1e-3, "the foot's leading-order volume: {c}");
+    let at = |which: [usize; 3]| which.map(|i| Vec3::new(corners[i][0], corners[i][1], 45.0));
+    let body = fillet(&body, &at([0, 3, 5]), 10.0).unwrap();
+    let body = fillet(&body, &at([1, 2, 4]), 2.0).unwrap();
+    let before = body.volume_at(1e-6).unwrap();
+    let chain = tangent_chain(&body, &[Vec3::new(-0.85, -15.48, 19.32)]).unwrap();
+    for (r, short) in [(1.0, 0.03), (8.0, 0.2)] {
+        let rounded = fillet(&body, &chain, r).unwrap();
+        assert_eq!(rounded.shell_count(), 1, "{r}");
+        assert!(rounded.validity().is_empty(), "{r}: {:?}", rounded.validity());
+        let share = (rounded.volume_at(1e-6).unwrap() - before) / (r * r * c);
+        assert!(share < 1.0 && share > 1.0 - short, "{r}: {share} of the leading-order volume");
+    }
 }
 
 /// Issue #19602: Boolean cut of a block with a 3.6° tilted jamb less a cylinder.

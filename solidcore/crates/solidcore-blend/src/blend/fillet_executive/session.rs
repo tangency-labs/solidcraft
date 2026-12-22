@@ -4007,6 +4007,14 @@ impl<'target> FilletSession<'target> {
         self.executive.fit_open_limit()
     }
 
+    /// Not the fork's (SolidCraft #19949): the fit of [`Self::fit_size`] where it is itself a
+    /// closed bound of the geometry (`FilletExecutive::fit_closed_limit`): no size past it
+    /// builds. `None` where the fit is not such a bound.
+    #[must_use]
+    pub fn fit_closed_limit(&self) -> Option<f64> {
+        self.executive.fit_closed_limit()
+    }
+
     /// `GetFitRadius`, `GetFitEdge`, `GetFitKind` (the fork's, tangency-labs/smlib#79
     /// a3d6d81): with a refusal as too large ([`ErrorInfo::no_room_reason`]), the largest
     /// size that builds the refused blend and its edge, computed from the refusal's cause;

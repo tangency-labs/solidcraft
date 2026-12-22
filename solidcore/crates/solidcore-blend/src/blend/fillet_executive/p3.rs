@@ -750,8 +750,9 @@ pub struct FilletExecutive<O> {
     pub fit_kind: FitKind,
     /// Not the fork's (SolidCraft #27832): the open bound [`Self::fit_radius`] was taken from
     /// (`NoteOpenFit`'s `dLimit`, in the fit's own units), before the fit margin came off it;
-    /// `< 0` where the fit is no open bound less its margin. Read it with
-    /// [`Self::fit_open_limit`].
+    /// `< 0` where the fit is no such bound. Equal to [`Self::fit_radius`] where that is a
+    /// closed bound of the geometry (#19949). Read it with [`Self::fit_open_limit`] or
+    /// [`Self::fit_closed_limit`].
     pub fit_open_limit: f64,
     /// `m_dFitSetBack` (the fork's, smlib#104 f1d81f4; `-1` from the constructor): with a
     /// setback corner refused as too short for a convex fill ([`FilletErrorType::NoRoom`]),
@@ -801,6 +802,15 @@ impl<O: Copy> FilletExecutive<O> {
     pub fn fit_open_limit(&self) -> Option<f64> {
         (self.fit_radius >= 0.0 && self.fit_open_limit > self.fit_radius)
             .then_some(self.fit_open_limit)
+    }
+
+    /// Not the fork's (SolidCraft #19949): the noted fit where it is itself a bound of the
+    /// geometry, no margin taken off: the radius of a face that a larger ball does not fit. No
+    /// size past it builds; whether it builds itself is the rest of the blend's to say. `None`
+    /// where the fit noted is not such a bound.
+    #[must_use]
+    pub fn fit_closed_limit(&self) -> Option<f64> {
+        (self.fit_radius > 0.0 && self.fit_open_limit == self.fit_radius).then_some(self.fit_radius)
     }
 
     /// The largest size that builds the refused blend, when the refusal's cause has one
@@ -5117,6 +5127,11 @@ impl<O: ClassObject + SolutionObject + Ord> FilletExecutive<O> {
                         0.0
                     };
                     self.note_fit_radius(size, Some(fit.edge), FitKind::Radius);
+                    // (#19949) a closed bound is the face's own radius: kept as one, so a
+                    // refusal whose build at it fails can still say what limits the ball
+                    if worst.check == BallCheck::NotEnclosed && open == 0.0 && size > 0.0 {
+                        self.fit_open_limit = size;
+                    }
                 }
             } else if !worst.ball
                 && !worst.law
