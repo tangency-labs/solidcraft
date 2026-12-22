@@ -64,6 +64,38 @@ use crate::mesh_decisions::{module_files, relative, test_only, type_name};
 
 pub const LIST: &str = "xtask/app-geometry.txt";
 
+/// Crates the owner let grow, each to a ceiling: one a line, `<crate dir> <lines> <operations>
+/// owner <YYYY-MM-DD> #<PR> <why>`, `#` lines comments. A listed crate's lines in [`LIST`] may
+/// grow up to its ceiling (and the all-crates total by as much); every other crate stays
+/// shrink-only. Tracked debt: each line names the follow-up that moves the maths to solidcore.
+pub const EXCEPTIONS: &str = "xtask/app_geometry_owner_exceptions.txt";
+
+/// The owner's ceilings, [`EXCEPTIONS`]: each crate's most lines and operations.
+type Ceilings = BTreeMap<String, (usize, usize)>;
+
+/// Reads [`EXCEPTIONS`]: a line without a crate, two counts, `owner`, a date and a PR fails.
+fn parse_exceptions(text: &str) -> Result<Ceilings, String> {
+    let mut out = Ceilings::new();
+    for (n, line) in text.lines().enumerate().map(|(n, l)| (n + 1, l.trim())) {
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let w: Vec<&str> = line.split_whitespace().collect();
+        let count = |i: usize| w.get(i).and_then(|v| v.parse::<usize>().ok());
+        let dated = w.get(4).is_some_and(|d| d.len() == 10 && d.as_bytes()[4] == b'-' && d.as_bytes()[7] == b'-');
+        let (Some(lines), Some(ops), Some(&"owner"), true, Some(pr)) = (count(1), count(2), w.get(3), dated, w.get(5)) else {
+            return Err(format!("{EXCEPTIONS}:{n}: want `<crate dir> <lines> <operations> owner <YYYY-MM-DD> #<PR> <why>`"));
+        };
+        if !pr.starts_with('#') || w.len() < 7 {
+            return Err(format!("{EXCEPTIONS}:{n}: name the PR (`#123`) and why"));
+        }
+        if out.insert(w[0].to_string(), (lines, ops)).is_some() {
+            return Err(format!("{EXCEPTIONS}:{n}: {} is listed twice", w[0]));
+        }
+    }
+    Ok(out)
+}
+
 /// The operations of one site, by name, with how often each is used.
 pub type Ops = BTreeMap<&'static str, usize>;
 
@@ -212,6 +244,11 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
         return Ok(());
     }
     let text = std::fs::read_to_string(root.join(LIST)).map_err(|e| format!("{LIST}: {e}"))?;
+    let ceilings = match std::fs::read_to_string(root.join(EXCEPTIONS)) {
+        Ok(t) => parse_exceptions(&t)?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ceilings::new(),
+        Err(e) => return Err(format!("{EXCEPTIONS}: {e}")),
+    };
     let base = match base(root, base_ref.as_deref(), &crates) {
         Ok(b) => {
             println!("app-geometry: judging what this tree adds to {}", b.rev);
@@ -226,7 +263,7 @@ pub fn run(root: &Path, args: &[&str]) -> Result<(), String> {
     };
     let dirs: Vec<&str> = crates.iter().map(|c| c.dir.as_str()).collect();
     let judged = Base { sites: base.as_ref().map(|b| &b.sites), list: base.as_ref().and_then(|b| b.list.as_deref()) };
-    println!("{}", grade(&text, &found, judged, &dirs).map_err(|e| format!("{LIST}: {e}"))?);
+    println!("{}", grade(&text, &found, judged, &dirs, &ceilings).map_err(|e| format!("{LIST}: {e}"))?);
     Ok(())
 }
 
@@ -602,8 +639,9 @@ fn moved_in(listed: &[Line<'_>], before: &[Line<'_>], dirs: &[&str]) -> (BTreeMa
 /// moved in with their files, site names unchanged ([`moved_in`]); then the lines and operations of
 /// all crates together must not outnumber the base's. A site the base
 /// already had that `list` does not name is reported, and a listed site that is not found or does
-/// less than its line says is a warning; neither fails. Without a base, the list is the base.
-fn grade(list: &str, found: &BTreeMap<String, Ops>, base: Base<'_>, dirs: &[&str]) -> Result<String, String> {
+/// less than its line says is a warning; neither fails. Without a base, the list is the base. A
+/// crate in `ceilings` ([`EXCEPTIONS`]) may hold up to its ceiling, and the total grows by as much.
+fn grade(list: &str, found: &BTreeMap<String, Ops>, base: Base<'_>, dirs: &[&str], ceilings: &Ceilings) -> Result<String, String> {
     let listed = parse_list(list)?;
     let by_site: BTreeMap<&str, &BTreeMap<String, usize>> = listed.iter().map(|(s, o)| (*s, o)).collect();
     let (mut failures, mut from_main, mut notes) = (Vec::new(), Vec::new(), Vec::new());
@@ -649,10 +687,17 @@ fn grade(list: &str, found: &BTreeMap<String, Ops>, base: Base<'_>, dirs: &[&str
         let (moved, raised) = moved_in(&listed, &before, dirs);
         failures.extend(raised);
         let before = per_crate(&before, dirs);
+        let (mut extra_lines, mut extra_ops) = (0, 0);
+        for (krate, (max_lines, max_ops)) in ceilings {
+            let (was_lines, was_ops) = before.get(krate).copied().unwrap_or_default();
+            extra_lines += max_lines.saturating_sub(was_lines);
+            extra_ops += max_ops.saturating_sub(was_ops);
+        }
         for (krate, (lines, ops)) in &now {
             let (was_lines, was_ops) = before.get(krate).copied().unwrap_or_default();
             let (in_lines, in_ops) = moved.get(krate).copied().unwrap_or_default();
-            if *lines > was_lines + in_lines || *ops > was_ops + in_ops {
+            let (max_lines, max_ops) = ceilings.get(krate).copied().unwrap_or_default();
+            if *lines > (was_lines + in_lines).max(max_lines) || *ops > (was_ops + in_ops).max(max_ops) {
                 failures.push(format!(
                     "GREW: {krate}'s lines in {LIST} went from {was_lines} lines and {was_ops} operations to {lines} and {ops}: a line may not move to another crate (unless with its file, its site name unchanged) or be added"
                 ));
@@ -660,7 +705,7 @@ fn grade(list: &str, found: &BTreeMap<String, Ops>, base: Base<'_>, dirs: &[&str
         }
         let total = |n: &BTreeMap<String, (usize, usize)>| n.values().fold((0, 0), |(l, o), (a, b)| (l + a, o + b));
         let ((lines, ops), (was_lines, was_ops)) = (total(&now), total(&before));
-        if lines > was_lines || ops > was_ops {
+        if lines > was_lines + extra_lines || ops > was_ops + extra_ops {
             failures.push(format!(
                 "GREW: all crates' lines in {LIST} went from {was_lines} lines and {was_ops} operations to {lines} and {ops}: a line that moves with its file leaves its old crate"
             ));
@@ -762,7 +807,7 @@ mod tests {
 
     #[test]
     fn listed_sites_pass_and_counts_are_per_crate() {
-        let ok = grade(LISTED, &found(&BOTH), at(&base(&BOTH), Some(LISTED)), &DIRS).unwrap();
+        let ok = grade(LISTED, &found(&BOTH), at(&base(&BOTH), Some(LISTED)), &DIRS, &Ceilings::new()).unwrap();
         assert!(ok.contains("doc 1, ui-egui 1"), "{ok}");
         assert_eq!(crate_of("crates/kernel/services/src/a.rs:f", &DIRS), "crates/kernel/services");
         assert_eq!(crate_of("crates/kernel/src/a.rs:f", &DIRS), "crates/kernel");
@@ -771,9 +816,9 @@ mod tests {
     #[test]
     fn a_site_the_branch_adds_fails() {
         let now = found(&["crates/doc/src/a.rs:tilt", "crates/ui-egui/src/b.rs:near", "crates/doc/src/a.rs:pick"]);
-        let e = grade(LISTED, &now, at(&base(&BOTH), None), &DIRS).unwrap_err();
+        let e = grade(LISTED, &now, at(&base(&BOTH), None), &DIRS, &Ceilings::new()).unwrap_err();
         assert!(e.contains("NEW: crates/doc/src/a.rs:pick"), "{e}");
-        let e = grade(LISTED, &now, Base::default(), &DIRS).unwrap_err();
+        let e = grade(LISTED, &now, Base::default(), &DIRS, &Ceilings::new()).unwrap_err();
         assert!(e.contains("NEW: crates/doc/src/a.rs:pick"), "without a base the list is the base: {e}");
     }
 
@@ -781,15 +826,44 @@ mod tests {
     fn a_listed_site_that_gains_operations_fails() {
         let mut now = found(&BOTH);
         now.insert("crates/doc/src/a.rs:tilt".into(), ops(&[("dot", 2)]));
-        let e = grade(LISTED, &now, at(&base(&BOTH), Some(LISTED)), &DIRS).unwrap_err();
+        let e = grade(LISTED, &now, at(&base(&BOTH), Some(LISTED)), &DIRS, &Ceilings::new()).unwrap_err();
         assert!(e.contains("GAINED: crates/doc/src/a.rs:tilt") && e.contains("dot 2 (listed 1)"), "{e}");
         now.insert("crates/doc/src/a.rs:tilt".into(), ops(&[("dot", 1), ("sqrt", 1)]));
-        let e = grade(LISTED, &now, at(&base(&BOTH), Some(LISTED)), &DIRS).unwrap_err();
+        let e = grade(LISTED, &now, at(&base(&BOTH), Some(LISTED)), &DIRS, &Ceilings::new()).unwrap_err();
         assert!(e.contains("sqrt 1 (listed 0)"), "{e}");
         // doing less only asks for a lower line
         let listed = "crates/doc/src/a.rs:tilt dot=3\ncrates/ui-egui/src/b.rs:near dot=1\n";
-        let ok = grade(listed, &found(&BOTH), at(&base(&BOTH), Some(listed)), &DIRS).unwrap();
+        let ok = grade(listed, &found(&BOTH), at(&base(&BOTH), Some(listed)), &DIRS, &Ceilings::new()).unwrap();
         assert!(ok.contains("warning: LOWER: crates/doc/src/a.rs:tilt"), "{ok}");
+    }
+
+    #[test]
+    fn an_owner_ceiling_lets_only_its_crate_grow_and_only_to_it() {
+        // ui-egui gains a line the base did not have
+        let grown = "crates/doc/src/a.rs:tilt dot=1\ncrates/ui-egui/src/b.rs:aim dot=1\ncrates/ui-egui/src/b.rs:near dot=1\n";
+        let now = found(&["crates/doc/src/a.rs:tilt", "crates/ui-egui/src/b.rs:near", "crates/ui-egui/src/b.rs:aim"]);
+        let all = base(&["crates/doc/src/a.rs:tilt", "crates/ui-egui/src/b.rs:near", "crates/ui-egui/src/b.rs:aim"]);
+        let ceilings = parse_exceptions("# why\ncrates/ui-egui 2 2 owner 2026-12-20 #35311 tracked debt: move to solidcore\n").unwrap();
+        let r = grade(grown, &now, at(&all, Some(LISTED)), &DIRS, &ceilings);
+        assert!(r.is_ok(), "within its ceiling: {r:?}");
+        let e = grade(grown, &now, at(&all, Some(LISTED)), &DIRS, &Ceilings::new()).unwrap_err();
+        assert!(e.contains("GREW: crates/ui-egui's") && e.contains("GREW: all crates'"), "{e}");
+        // past the ceiling fails
+        let low = parse_exceptions("crates/ui-egui 1 1 owner 2026-12-20 #35311 tracked debt\n").unwrap();
+        let e = grade(grown, &now, at(&all, Some(LISTED)), &DIRS, &low).unwrap_err();
+        assert!(e.contains("GREW: crates/ui-egui's"), "{e}");
+        // an unlisted crate still fails GREW, with another crate's ceiling in place
+        let doc_grown = "crates/doc/src/a.rs:pick dot=1\ncrates/doc/src/a.rs:tilt dot=1\ncrates/ui-egui/src/b.rs:near dot=1\n";
+        let now = found(&["crates/doc/src/a.rs:tilt", "crates/doc/src/a.rs:pick", "crates/ui-egui/src/b.rs:near"]);
+        let all = base(&["crates/doc/src/a.rs:tilt", "crates/doc/src/a.rs:pick", "crates/ui-egui/src/b.rs:near"]);
+        let e = grade(doc_grown, &now, at(&all, Some(LISTED)), &DIRS, &ceilings).unwrap_err();
+        assert!(e.contains("GREW: crates/doc's"), "{e}");
+        assert!(!e.contains("GREW: crates/ui-egui's"), "{e}");
+        // a line without owner, date, PR and why is refused
+        assert!(parse_exceptions("crates/ui-egui 2 2\n").is_err());
+        assert!(parse_exceptions("crates/ui-egui 2 2 owner today #1 x\n").is_err());
+        assert!(parse_exceptions("crates/ui-egui 2 2 owner 2026-12-20 35311 x\n").is_err());
+        assert!(parse_exceptions("crates/ui-egui 2 2 owner 2026-12-20 #35311\n").is_err());
     }
 
     #[test]
@@ -797,20 +871,26 @@ mod tests {
         // the function moved from doc to ui-egui, and its line with it
         let moved = "crates/ui-egui/src/b.rs:near dot=1\ncrates/ui-egui/src/b.rs:tilt dot=1\n";
         let now = found(&["crates/ui-egui/src/b.rs:near", "crates/ui-egui/src/b.rs:tilt"]);
-        let e = grade(moved, &now, at(&base(&BOTH), Some(LISTED)), &DIRS).unwrap_err();
+        let e = grade(moved, &now, at(&base(&BOTH), Some(LISTED)), &DIRS, &Ceilings::new()).unwrap_err();
         assert!(e.contains("GREW: crates/ui-egui's lines") && e.contains("from 1 lines"), "{e}");
         // a rename inside its crate keeps the crate's count
         let renamed = "crates/doc/src/a.rs:tilt_to dot=1\ncrates/ui-egui/src/b.rs:near dot=1\n";
         let now = found(&["crates/doc/src/a.rs:tilt_to", "crates/ui-egui/src/b.rs:near"]);
-        assert!(grade(renamed, &now, at(&base(&BOTH), Some(LISTED)), &DIRS).is_ok());
+        assert!(grade(renamed, &now, at(&base(&BOTH), Some(LISTED)), &DIRS, &Ceilings::new()).is_ok());
         // raising a line's count in the ledger fails too
         let raised = "crates/doc/src/a.rs:tilt dot=2\ncrates/ui-egui/src/b.rs:near dot=1\n";
-        let e = grade(raised, &found(&BOTH), at(&base(&BOTH), Some(LISTED)), &DIRS).unwrap_err();
+        let e = grade(raised, &found(&BOTH), at(&base(&BOTH), Some(LISTED)), &DIRS, &Ceilings::new()).unwrap_err();
         assert!(e.contains("GREW: crates/doc's"), "{e}");
         // a base ledger in the old format holds no totals
         assert!(
-            grade(moved, &found(&["crates/ui-egui/src/b.rs:near", "crates/ui-egui/src/b.rs:tilt"]), at(&base(&BOTH), Some("a.rs:x dot\n")), &DIRS)
-                .is_ok()
+            grade(
+                moved,
+                &found(&["crates/ui-egui/src/b.rs:near", "crates/ui-egui/src/b.rs:tilt"]),
+                at(&base(&BOTH), Some("a.rs:x dot\n")),
+                &DIRS,
+                &Ceilings::new()
+            )
+            .is_ok()
         );
     }
 
@@ -819,50 +899,50 @@ mod tests {
         // a.rs moved from doc to ui-egui, its function's name and line unchanged
         let moved = "crates/ui-egui/src/a.rs:tilt dot=1\ncrates/ui-egui/src/b.rs:near dot=1\n";
         let now = found(&["crates/ui-egui/src/a.rs:tilt", "crates/ui-egui/src/b.rs:near"]);
-        let ok = grade(moved, &now, at(&base(&BOTH), Some(LISTED)), &DIRS).unwrap();
+        let ok = grade(moved, &now, at(&base(&BOTH), Some(LISTED)), &DIRS, &Ceilings::new()).unwrap();
         assert!(ok.contains("ui-egui 2"), "{ok}");
         // a new site in the crate it moved to still fails
         let added = "crates/ui-egui/src/a.rs:tilt dot=1\ncrates/ui-egui/src/b.rs:near dot=1\ncrates/ui-egui/src/c.rs:pick dot=1\n";
         let now = found(&["crates/ui-egui/src/a.rs:tilt", "crates/ui-egui/src/b.rs:near", "crates/ui-egui/src/c.rs:pick"]);
-        let e = grade(added, &now, at(&base(&BOTH), Some(LISTED)), &DIRS).unwrap_err();
+        let e = grade(added, &now, at(&base(&BOTH), Some(LISTED)), &DIRS, &Ceilings::new()).unwrap_err();
         assert!(e.contains("GREW: crates/ui-egui's lines") && e.contains("GREW: all crates'"), "{e}");
         // so does a copy whose line also stays where it was, even when another line goes to pay for it
         let kept = "crates/doc/src/a.rs:tilt dot=1\ncrates/ui-egui/src/a.rs:tilt dot=1\ncrates/ui-egui/src/b.rs:near dot=1\n";
         let now = found(&["crates/doc/src/a.rs:tilt", "crates/ui-egui/src/a.rs:tilt", "crates/ui-egui/src/b.rs:near"]);
-        let e = grade(kept, &now, at(&base(&BOTH), Some(LISTED)), &DIRS).unwrap_err();
+        let e = grade(kept, &now, at(&base(&BOTH), Some(LISTED)), &DIRS, &Ceilings::new()).unwrap_err();
         assert!(e.contains("GREW: all crates'"), "{e}");
         let three = "crates/doc/src/a.rs:tilt dot=1\ncrates/doc/src/c.rs:pick dot=1\ncrates/ui-egui/src/b.rs:near dot=1\n";
         let at_base = base(&["crates/doc/src/a.rs:tilt", "crates/doc/src/c.rs:pick", "crates/ui-egui/src/b.rs:near"]);
-        let e = grade(kept, &now, at(&at_base, Some(three)), &DIRS).unwrap_err();
+        let e = grade(kept, &now, at(&at_base, Some(three)), &DIRS, &Ceilings::new()).unwrap_err();
         assert!(e.contains("GREW: crates/ui-egui's lines"), "{e}");
         // and a moved line with more operations, even when another line in its new crate goes
         let raised = "crates/ui-egui/src/a.rs:tilt dot=2\n";
         let now: BTreeMap<String, Ops> = [("crates/ui-egui/src/a.rs:tilt".to_string(), ops(&[("dot", 2)]))].into();
-        let e = grade(raised, &now, at(&base(&BOTH), Some(LISTED)), &DIRS).unwrap_err();
+        let e = grade(raised, &now, at(&base(&BOTH), Some(LISTED)), &DIRS, &Ceilings::new()).unwrap_err();
         assert!(e.contains("GREW: crates/ui-egui/src/a.rs:tilt moved in from crates/doc/src/a.rs:tilt") && e.contains("dot 2 (was 1)"), "{e}");
     }
 
     #[test]
     fn a_site_already_at_the_base_only_reports() {
         let now = found(&["crates/doc/src/a.rs:tilt", "crates/ui-egui/src/b.rs:near", "crates/doc/src/c.rs:merged"]);
-        let ok = grade(LISTED, &now, at(&base(&["crates/doc/src/c.rs:merged"]), None), &DIRS).unwrap();
+        let ok = grade(LISTED, &now, at(&base(&["crates/doc/src/c.rs:merged"]), None), &DIRS, &Ceilings::new()).unwrap();
         assert!(ok.contains("UNLISTED: crates/doc/src/c.rs:merged"), "{ok}");
     }
 
     #[test]
     fn a_stale_listed_site_warns_but_passes() {
-        let ok = grade(LISTED, &found(&["crates/doc/src/a.rs:tilt"]), at(&base(&BOTH), None), &DIRS).unwrap();
+        let ok = grade(LISTED, &found(&["crates/doc/src/a.rs:tilt"]), at(&base(&BOTH), None), &DIRS, &Ceilings::new()).unwrap();
         assert!(ok.contains("warning: STALE: crates/ui-egui/src/b.rs:near"), "{ok}");
-        assert!(grade(LISTED, &found(&["crates/doc/src/a.rs:tilt"]), Base::default(), &DIRS).is_ok());
+        assert!(grade(LISTED, &found(&["crates/doc/src/a.rs:tilt"]), Base::default(), &DIRS, &Ceilings::new()).is_ok());
     }
 
     #[test]
     fn the_list_is_sorted_with_counted_operations() {
-        assert!(grade("b.rs:near dot=1\na.rs:tilt dot=1\n", &found(&["a.rs:tilt", "b.rs:near"]), Base::default(), &DIRS).is_err());
-        assert!(grade("a.rs:tilt\n", &found(&["a.rs:tilt"]), Base::default(), &DIRS).is_err());
-        let e = grade("a.rs:tilt dot\n", &found(&["a.rs:tilt"]), Base::default(), &DIRS).unwrap_err();
+        assert!(grade("b.rs:near dot=1\na.rs:tilt dot=1\n", &found(&["a.rs:tilt", "b.rs:near"]), Base::default(), &DIRS, &Ceilings::new()).is_err());
+        assert!(grade("a.rs:tilt\n", &found(&["a.rs:tilt"]), Base::default(), &DIRS, &Ceilings::new()).is_err());
+        let e = grade("a.rs:tilt dot\n", &found(&["a.rs:tilt"]), Base::default(), &DIRS, &Ceilings::new()).unwrap_err();
         assert!(e.contains("is not `<op>=<count>`"), "{e}");
-        assert!(grade("a.rs:tilt dot=0\n", &found(&["a.rs:tilt"]), Base::default(), &DIRS).is_err());
+        assert!(grade("a.rs:tilt dot=0\n", &found(&["a.rs:tilt"]), Base::default(), &DIRS, &Ceilings::new()).is_err());
     }
 
     #[test]

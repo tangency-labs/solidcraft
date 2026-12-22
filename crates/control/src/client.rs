@@ -6,7 +6,7 @@
 //! anything an app adds to its parameters, is the caller's.
 
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -35,6 +35,20 @@ const CAPABILITIES_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How long connecting to the app may take.
 const CONNECT_TIMEOUT: Duration = Duration::from_millis(800);
+
+/// Why `addr` (`host:port`) is not an address on this machine, or `None` when it is: a loopback
+/// IP (`127.0.0.1`, `[::1]`) or `localhost`. An app's control channel listens on loopback only,
+/// and a client sends the app's token with its first request, so a client never connects anywhere
+/// else.
+pub fn not_loopback(addr: &str) -> Option<String> {
+    let loopback = match addr.parse::<SocketAddr>() {
+        Ok(sa) => sa.ip().is_loopback(),
+        Err(_) => addr.rsplit_once(':').is_some_and(|(host, _)| host.eq_ignore_ascii_case("localhost")),
+    };
+    (!loopback).then(|| {
+        format!("`{addr}` is not on this machine: the app listens on 127.0.0.1 only, so connect to 127.0.0.1:PORT (or [::1]:PORT, localhost:PORT)")
+    })
+}
 
 /// How often a long wait is reported ([`Connection::with_progress`]).
 const PROGRESS_EVERY: Duration = Duration::from_secs(30);
@@ -197,6 +211,8 @@ pub struct Connection {
     document: &'static str,
     addr: String,
     port: u16,
+    /// Looks `addr` up, once for each socket opened ([`Connection::open_stream`]).
+    resolve: fn(&str) -> std::io::Result<Vec<SocketAddr>>,
     conn: Option<(BufReader<TcpStream>, TcpStream)>,
     /// Counts the connections made, so a caller can tell a fresh one from the one it asked.
     serial: u64,
@@ -237,6 +253,7 @@ impl Connection {
             document: "design",
             addr: addr.to_string(),
             port,
+            resolve: |addr| Ok(addr.to_socket_addrs()?.collect()),
             conn: None,
             serial: 0,
             next_id: 1,
@@ -351,29 +368,55 @@ impl Connection {
         }
     }
 
-    /// Connect afresh. Failing to reach the app at all is `NotConnected`, so [`Connection::explain`]
-    /// can tell it from a connection lost during a call.
+    /// Look the address up with `resolve` instead of the system (tests: a `localhost` that a hosts
+    /// file points at another machine).
+    #[doc(hidden)]
+    pub fn set_resolver(&mut self, resolve: fn(&str) -> std::io::Result<Vec<SocketAddr>>) {
+        self.resolve = resolve;
+    }
+
+    /// Open a new socket to the app. Every socket that carries the app's token is opened here: the
+    /// address is resolved once, and only a resolved address that is loopback is connected to, so a
+    /// `localhost` mapped to another machine never gets the token.
     ///
     /// # Errors
-    /// `NotConnected` when nothing listens at the address (or it does not resolve).
-    pub fn connect(&mut self) -> std::io::Result<()> {
-        self.disconnect();
+    /// `NotConnected` when the address is not on this machine, does not resolve, or nothing listens
+    /// there.
+    pub fn open_stream(&self) -> std::io::Result<TcpStream> {
         let not_connected = |e: std::io::Error| std::io::Error::new(std::io::ErrorKind::NotConnected, e);
+        if let Some(why) = not_loopback(&self.addr) {
+            return Err(not_connected(std::io::Error::new(std::io::ErrorKind::InvalidInput, why)));
+        }
         let mut last = std::io::Error::new(std::io::ErrorKind::NotFound, format!("cannot resolve {}", self.addr));
-        for sa in self.addr.to_socket_addrs().map_err(not_connected)? {
+        for sa in (self.resolve)(&self.addr).map_err(not_connected)? {
+            if !sa.ip().is_loopback() {
+                last = std::io::Error::new(std::io::ErrorKind::InvalidInput, format!("{} resolves to {sa}, not this machine", self.addr));
+                continue;
+            }
             match TcpStream::connect_timeout(&sa, CONNECT_TIMEOUT) {
                 Ok(s) => {
                     s.set_nodelay(true).ok();
-                    s.set_read_timeout(Some(READ_TIMEOUT)).ok();
-                    let read = s.try_clone()?;
-                    self.conn = Some((BufReader::new(read), s));
-                    self.serial += 1;
-                    return Ok(());
+                    return Ok(s);
                 }
                 Err(e) => last = e,
             }
         }
         Err(not_connected(last))
+    }
+
+    /// Connect afresh. Failing to reach the app at all is `NotConnected`, so [`Connection::explain`]
+    /// can tell it from a connection lost during a call.
+    ///
+    /// # Errors
+    /// As [`Connection::open_stream`].
+    pub fn connect(&mut self) -> std::io::Result<()> {
+        self.disconnect();
+        let s = self.open_stream()?;
+        s.set_read_timeout(Some(READ_TIMEOUT)).ok();
+        let read = s.try_clone()?;
+        self.conn = Some((BufReader::new(read), s));
+        self.serial += 1;
+        Ok(())
     }
 
     /// See whether the app is there now; the error says why not. The connection doesn't stay

@@ -45,7 +45,7 @@
   "expected": {
     "body_count": 1,
     "faces": 10,
-    "method": "slot: centres 40 apart, width 20, area A = 40*20 + pi*10^2 = 1114.159; extruded 10; the rim rounded R3 takes off (1 - pi/4)*9 = 1.9314 mm2 of section along its centroid path 2*40 + 2*pi*(10 - 0.2234*3) (Pappus), 266.302 mm3, so V0 = 10873.857; after the first offset V1 = V0 + 5*A = 16444.653; V = V1 + 5*A = 22015.45; top at z 20; faces as before: bottom, 2 flat and 2 cylindrical sides, top, 4 rounds = 10",
+    "method": "slot: centres 40 apart, width 20, area A = 40*20 + pi*10^2 = 1114.159; extruded 10; the rim rounded R3 takes off (1 - pi/4)*9 = 1.9314 mm2 of section along its centroid path 2*40 + 2*pi*(10 - 0.2234*3) (Pappus), 267.736 mm3, so V0 = 10873.857; after the first offset V1 = V0 + 5*A = 16444.653; V = V1 + 5*A = 22015.45; top at z 20; faces as before: bottom, 2 flat and 2 cylindrical sides, top, 4 rounds = 10",
     "source": "analytic",
     "sources": [
       "tangency-labs/solidcore#3752"

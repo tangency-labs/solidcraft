@@ -692,6 +692,61 @@ pub fn eased_pose(from: &Matrix, to: &Matrix, centre: [f64; 3], t: f64) -> Matri
     ]
 }
 
+/// Whether the axis-aligned bounding box `min..=max` straddles or touches the plane through
+/// `origin` with normal `normal` (within `tol` along `normal`).
+#[must_use]
+pub fn aabb_straddles_plane(
+    min: [f64; 3],
+    max: [f64; 3],
+    origin: [f64; 3],
+    normal: [f64; 3],
+    tol: f64,
+) -> bool {
+    let mut lo_d = f64::INFINITY;
+    let mut hi_d = f64::NEG_INFINITY;
+    for &x in &[min[0], max[0]] {
+        for &y in &[min[1], max[1]] {
+            for &z in &[min[2], max[2]] {
+                let d = vector::dot(vector::sub([x, y, z], origin), normal);
+                lo_d = lo_d.min(d);
+                hi_d = hi_d.max(d);
+            }
+        }
+    }
+    lo_d <= tol && hi_d >= -tol
+}
+
+/// Proper rigid-body 3×4 transform (`[[f64; 4]; 3]`, row-major `[R | t]` for `solid.move`) that
+/// translates the center of `min..=max` to `[0, 0, 0]` and permutes/signs axes so extents satisfy
+/// `Lx >= Ly >= Lz` with `det(R) = +1` (never a reflection). When `flip_z` is `true`, applies an
+/// additional 180° rotation about the new X axis (`Y -> -Y`, `Z -> -Z`).
+#[must_use]
+pub fn canonical_pose_matrix(min: [f64; 3], max: [f64; 3], flip_z: bool) -> [[f64; 4]; 3] {
+    let ext = vector::sub(max, min);
+    let center = vector::scaled(vector::add(min, max), 0.5);
+    let mut axes = [
+        (0usize, ext[0], [1.0, 0.0, 0.0]),
+        (1usize, ext[1], [0.0, 1.0, 0.0]),
+        (2usize, ext[2], [0.0, 0.0, 1.0]),
+    ];
+    axes.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let r0 = axes[0].2;
+    let mut r1 = axes[1].2;
+    let mut r2 = axes[2].2;
+    if vector::triple_product(r0, r1, r2) < 0.0 {
+        r2 = vector::scaled(r2, -1.0);
+    }
+    if flip_z {
+        r1 = vector::scaled(r1, -1.0);
+        r2 = vector::scaled(r2, -1.0);
+    }
+    [
+        [r0[0], r0[1], r0[2], -vector::dot(r0, center)],
+        [r1[0], r1[1], r1[2], -vector::dot(r1, center)],
+        [r2[0], r2[1], r2[2], -vector::dot(r2, center)],
+    ]
+}
+
 #[cfg(test)]
 mod eased_pose_tests {
     use super::*;
