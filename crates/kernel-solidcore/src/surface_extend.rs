@@ -4088,8 +4088,8 @@ mod tests {
     /// Up to a whole body: a square sheet extended in x under a stair of two risers, x = 15 for
     /// y < 5 and x = 18 for y > 5, stops on each: 5 * 15 + 5 * 18 = 165. Up to a wall over half of
     /// the edge, the wall's plane x = 15, extended, stops the other half too (#31077): 10 * 15. A
-    /// wall beside the extension is met nowhere, and refused; so are a tangent extension and a
-    /// body through the sheet.
+    /// wall beside the extension is met nowhere, and refused; so is a body through the sheet.
+    /// Tangent, up to the stair, gives the 165 too.
     #[test]
     fn extends_up_to_every_face_of_a_whole_body() {
         let s = square();

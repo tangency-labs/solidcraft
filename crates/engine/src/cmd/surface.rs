@@ -7249,8 +7249,8 @@ mod tests {
     /// #30989: a trimmed edge of a curved sheet extends up to a target too. The half cylinder
     /// cut flat at z = 15, its top extended up to the plane z = 25, to a face of a block whose
     /// underside is z = 25 (its plane), and to the whole block: each the half cylinder 25 high,
-    /// π · 10 · 25 = 250π, one face. The plane and the face in every mode (the cylinder continued
-    /// along its rulings is itself); the whole body Natural only, as for any edge.
+    /// π · 10 · 25 = 250π, one face, in every mode: the cylinder continued along its rulings is
+    /// itself (#34037 for the whole block, Tangent and Curvature).
     #[test]
     fn extend_a_trimmed_edge_of_a_half_cylinder_up_to_a_target() {
         let want = 250.0 * std::f64::consts::PI;
@@ -7269,8 +7269,8 @@ mod tests {
         for mode in ["natural", "tangent", "curvature"] {
             asks.push(json!({"body": "Half", "edges": [top], "mode": mode, "up_to": {"origin": [0, 0, 25], "normal": [0, 0, 1]}}));
             asks.push(json!({"body": "Half", "edges": [top], "mode": mode, "up_to": {"body": "Lid", "point": [0, 0, 25]}}));
+            asks.push(json!({"body": "Half", "edges": [top], "mode": mode, "up_to": {"body": "Lid"}}));
         }
-        asks.push(json!({"body": "Half", "edges": [top], "up_to": {"body": "Lid"}}));
         for ask in asks {
             run(&mut s, "surface.extend", ask.clone());
             let a = area(&s, "Half");
