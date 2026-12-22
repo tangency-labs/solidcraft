@@ -302,8 +302,7 @@ pub struct ToleranceGaps {
 /// `SmBrep::ValidateAndUpdateTolerances(bValidateOnly, ...)` reporting into `rep`: whether
 /// it succeeded (false for an end without vertex, upstream's `SM_ERR`) and the outputs. Unless `validate_only`, a vertex with a bad
 /// vertex/edge or vertex/face gap (over half its tolerance, WR-679; upstream: over the
-/// whole of it) grows to twice its larger gap and the rounding of measuring it again
-/// ([`tol::vertex_tol_covering_gap`], not upstream), and an edge with an edge/face gap over its
+/// whole of it) grows to twice its larger gap, and an edge with an edge/face gap over its
 /// tolerance grows to twice the gap when the gap is under the B-rep's box diagonal / 800,
 /// before the gaps are reported.
 pub(super) fn validate_and_update(
@@ -660,22 +659,15 @@ fn validate_and_update_body(
                     out.violated_or_updated = true;
                     grew_or_violated = true;
                     if !validate_only {
-                        // The check of the finished body measures the gap again, through other
-                        // evaluations, so the tolerance covers that rounding too: twice the
-                        // gap alone fails it by a unit in the last place (#32351).
-                        let gap = edge_gap.unwrap_or(0.0).max(face_gap.unwrap_or(0.0));
-                        let cover = tol::vertex_tol_covering_gap(gap, b.vertex(v)?.point);
+                        let gap = 2.0 * edge_gap.unwrap_or(0.0).max(face_gap.unwrap_or(0.0));
                         // A tolerance grows to absorb a rounding or intersection gap, not a
                         // misplaced vertex: growth may pass the large/small size ratio of the
                         // body (Test #82) only up to `GROWTH_PAST_RATIO` times it, and the
                         // pointer check then keeps the vertex only if its ball reaches no
                         // topology it does not bound (validity rule 7). A gap needing more is
                         // left over its vertex for the check to report.
-                        // The limit is on twice the gap itself, not on its rounding.
-                        let grown = tol::zone_tol3d(k, cover);
-                        let needed = tol::zone_tol3d(k, 2.0 * gap);
-                        if needed < GROWTH_PAST_RATIO * tol::LARGE_SMALL_SIZE_RATIO * b.tolerance()
-                        {
+                        let grown = tol::zone_tol3d(k, gap);
+                        if grown < GROWTH_PAST_RATIO * tol::LARGE_SMALL_SIZE_RATIO * b.tolerance() {
                             tvertex::set_tolerance(b, v, grown, true, true)?;
                         }
                     }

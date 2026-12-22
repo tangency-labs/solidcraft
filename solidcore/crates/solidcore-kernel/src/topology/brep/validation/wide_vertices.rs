@@ -8,21 +8,58 @@
 
 use super::assert_valid::{CheckLevel, ToleranceGaps};
 use crate::error::{Result, SolidError};
-use crate::geom::tol::LARGE_SMALL_SIZE_RATIO;
+use crate::geom::tol::{vertex_tol_covering_gap, LARGE_SMALL_SIZE_RATIO};
 use crate::kernel::Kernel;
 use crate::topology::brep::p1;
 use crate::topology::{edge, Brep, EdgeId, VertexId};
 use crate::Point3;
 
 /// The tolerance update a boolean's result gets (`validate_and_update_tolerances` at level 2,
-/// tolerances only grown), after [`centre_wide_vertices`].
+/// tolerances only grown), after [`centre_wide_vertices`]. A vertex the update grows also
+/// covers the rounding of measuring its gap again ([`cover_remeasurement`]): the result is
+/// written to its record, read back and checked, which measures the gap through other
+/// evaluations.
 ///
 /// # Errors
 /// Those of [`centre_wide_vertices`] and [`super::assert_valid::validate_and_update_tolerances`].
 pub fn update_tolerances_after_boolean(k: &mut Kernel, b: &mut Brep) -> Result<ToleranceGaps> {
     centre_wide_vertices(k, b)?;
+    let before = p1::vertices(b, None)?
+        .into_iter()
+        .map(|v| b.vertex(v).map(|x| (v, x.tolerance)))
+        .collect::<Result<Vec<_>>>()?;
     // (not upstream) the faces the update found clean on a body before are skipped
-    super::assert_valid::update_tolerances_remembering(k, b, CheckLevel::Level2 as u8)
+    let gaps = super::assert_valid::update_tolerances_remembering(k, b, CheckLevel::Level2 as u8)?;
+    cover_remeasurement(b, &before)?;
+    Ok(gaps)
+}
+
+/// Pads each vertex tolerance grown since `before` to twice its gap (half the tolerance) plus
+/// the rounding of measuring that gap again ([`vertex_tol_covering_gap`]): twice the gap alone
+/// fails the check by a unit in the last place. A vertex that only grew to an edge's tolerance
+/// has no gap of its own behind that value and keeps it.
+fn cover_remeasurement(b: &mut Brep, before: &[(VertexId, f64)]) -> Result<()> {
+    for &(v, was) in before {
+        let vertex = b.vertex(v)?;
+        let (grown, at) = (vertex.tolerance, vertex.point);
+        if grown <= was {
+            continue;
+        }
+        let mut from_edge = false;
+        for e in crate::topology::vertex::edges(b, v, None)? {
+            from_edge |= b.edge(e)?.tolerance.to_bits() == grown.to_bits();
+        }
+        if !from_edge {
+            crate::topology::vertex::set_tolerance(
+                b,
+                v,
+                vertex_tol_covering_gap(grown / 2.0, at),
+                true,
+                true,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Moves each vertex of `b` whose tolerance SMLib's check refuses (not under

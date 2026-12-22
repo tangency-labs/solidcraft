@@ -33520,6 +33520,7 @@ fn cone_boss_round_beside_bore_rim() {
         let expected =
             unbored * scale * scale * scale - PI * bore_radius * bore_radius * 32.0 * scale;
         let _ = solidcore_ops::session::take_failure_detail();
+        let _ = solidcore_ops::session::take_check_findings();
         match bored_cone_boss(turned, far, scale, bore_radius, hole_first) {
             Ok(body) => {
                 let report = body.check(CheckLevel::All).unwrap();
@@ -33539,8 +33540,9 @@ fn cone_boss_round_beside_bore_rim() {
                 }
             }
             Err(error) => failures.push(format!(
-                "{case}: {error}: {:?}",
-                solidcore_ops::session::take_failure_detail()
+                "{case}: {error}: {:?}, check: {:?}",
+                solidcore_ops::session::take_failure_detail(),
+                solidcore_ops::session::take_check_findings()
             )),
         }
     }
