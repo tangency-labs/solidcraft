@@ -1372,6 +1372,8 @@ solid.extrude .to2.plane<Plane>.origin<PointExpr3>.z LengthExpr
 solid.extrude .to2.plane<Plane>.origin<PointExpr3>[] LengthExpr
 solid.extrude .to_offset LengthExpr
 solid.extrude .to_offset2 LengthExpr
+solid.fillet .between_faces[]<FaceRef> Point3
+solid.fillet .between_faces[]<FaceRef>.point Point3
 solid.fillet .distance LengthExpr
 solid.fillet .distance2 LengthExpr
 solid.fillet .edge_radii[] LengthExpr
