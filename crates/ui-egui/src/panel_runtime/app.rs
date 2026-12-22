@@ -2049,6 +2049,8 @@ impl AppPanelRuntime {
                     preferred_extent: preferred_extent.filter(|_| shown),
                     extent_priority: 0,
                 },
+                // The declared height is the plugin's, not the user's: a later one may replace it.
+                default_extent: preferred_extent.filter(|_| shown),
             });
             if !shown {
                 continue;

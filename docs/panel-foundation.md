@@ -131,6 +131,9 @@ all-collapsed stacks.
 
 Expanded dock sizing can declare `preferred_extent` on the stack axis. An
 omitted preference remains None; saved legacy size does not imply a new override.
+Plugin panels record a claimed opening height separately from a user's choice:
+a changed manifest default replaces that claimed height, while resizing clears its
+provenance. Older saved instances without the marker keep their stored extent.
 After reserving every presented minimum, allocation processes `extent_priority`
 tiers highest-first, compressing requested surplus proportionally within a tier
 when necessary. Older/common preferences use rank 0; nonexplicit members receive
