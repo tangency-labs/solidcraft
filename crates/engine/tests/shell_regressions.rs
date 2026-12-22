@@ -732,7 +732,8 @@ fn a_shell_over_a_cavity_saved_by_0_64_0_says_it_came_out_differently() {
 /// is -0.07, so nothing of the ridge is left at the root's inset, and less further out.
 #[test]
 fn a_modelled_m12_rod_shell_keeps_a_sealed_cavity() {
-    let cavity_area = std::f64::consts::PI * (6.0 - 5.0 * 3.0_f64.sqrt() / 16.0 * 1.75 - 1.2_f64).powi(2);
+    let core = 6.0 - 5.0 * 3.0_f64.sqrt() / 16.0 * 1.75 - 1.2;
+    let cavity_area = std::f64::consts::PI * core * core;
     // closed, the cavity ends 1.2 short of both caps; with the bottom open it runs out there
     for (faces, height, shells) in [(json!([]), 14.0 - 2.4, 2), (json!([[0, 0, 0]]), 14.0 - 1.2, 1)] {
         let mut s = crate::session();
