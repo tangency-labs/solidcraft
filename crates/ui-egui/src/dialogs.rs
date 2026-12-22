@@ -1698,7 +1698,10 @@ impl Dialog {
                 Kind::Revolve { angle: "360 deg".into(), operation: 0, axis: None },
                 vec![SelInput::new("Profile", PROFILES | PLANAR_FACES, true), SelInput::new("Axis", AXIS_PICKS, false)],
             ),
-            "solid.fillet" => Dialog::new(fillet_kind(&fillet_radius_default(app), false), vec![SelInput::new("Edges", EDGES | FACES, true)]),
+            "solid.fillet" => Dialog::new(
+                fillet_kind(&fillet_radius_default(app), false),
+                vec![SelInput::new("Edges", EDGES | FACES | selection::VERTICES, true).tip("ui.fillet_edges_tip")],
+            ),
             "solid.chamfer" => Dialog::new(fillet_kind(&length_default(s, "1"), true), vec![SelInput::new("Edges", EDGES | FACES, true)]),
             "solid.vertex_chamfer" => {
                 let (kind, inputs) = Kind::simple_start(id)?;
@@ -2312,16 +2315,13 @@ impl Dialog {
                     inp.multi = !inp.items.is_empty();
                 }
                 retain_profile_list_sketch(&d.kind, inp, sel);
-                if matches!(d.kind, Kind::Fillet { .. }) {
-                    for x in crate::viewport::grouped_selection(s, sel) {
-                        if !d.picked_edges.iter().any(|y| selection::same_item(y, &x)) {
-                            d.picked_edges.push(x);
-                        }
-                    }
-                }
                 // Fillets and chamfers take an edge with its tangent chain, as a pick does.
                 let picked = match (&d.kind, sel) {
-                    (Kind::Fillet { chain, .. }, _) => fillet_edges(s, sel, *chain),
+                    (Kind::Fillet { chain, .. }, _) => {
+                        let (seeds, picked) = fillet_pick(s, sel, *chain);
+                        add_fillet_picks(&mut d.picked_edges, seeds);
+                        picked
+                    }
                     // One item per edge: a click selects all the pieces of an edge a seam splits,
                     // the clicked one first, and Measure takes that one.
                     (Kind::Measure { .. }, Sel::Edge { .. })
@@ -3699,15 +3699,22 @@ impl Dialog {
         // print faces: a click on one takes it out, not the other pieces of its surface in.
         let sel = if measure { crate::viewport::measurement_selection(s, &sel) } else { sel };
         let chain = matches!(self.kind, Kind::Fillet { chain: true, .. });
-        let single = if self.picks_whole() { crate::viewport::picked_selection(s, &sel) } else { vec![sel.clone()] };
-        // Tangent chain: an edge brings the edges that continue it smoothly.
-        let picked = if chain { fillet_edges(s, &sel, true) } else { single.clone() };
+        let is_fillet = matches!(self.kind, Kind::Fillet { .. }) && self.active == 0;
+        let (seeds, picked) = if is_fillet {
+            fillet_pick(s, &sel, chain)
+        } else {
+            let single = if self.picks_whole() { crate::viewport::picked_selection(s, &sel) } else { vec![sel.clone()] };
+            (Vec::new(), single)
+        };
+        if is_fillet && matches!(sel, Sel::Vertex { .. }) && picked.is_empty() {
+            self.pick_refused = Some("ui.fillet_vertex_no_edges");
+            return;
+        }
         // Extrude and revolve take profiles of one sketch; both lofts take sections
         // from several sketches and must keep their pick order.
         if let Some(inp) = self.inputs.get_mut(self.active) {
             retain_profile_sketch(&self.kind, inp, &sel);
         }
-        let is_fillet = matches!(self.kind, Kind::Fillet { .. }) && self.active == 0;
         // A body picked into Target Bodies is a choice by hand.
         targets::stop_choosing(self);
         clear_hole_saved_targets(self, self.active);
@@ -3718,11 +3725,7 @@ impl Dialog {
             if picked.iter().all(|p| inp.items.iter().any(|x| selection::same_item(x, p))) {
                 self.picked_edges.retain(|x| !picked.iter().any(|p| selection::same_item(x, p)));
             } else {
-                for p in single {
-                    if !self.picked_edges.iter().any(|x| selection::same_item(x, &p)) {
-                        self.picked_edges.push(p);
-                    }
-                }
+                add_fillet_picks(&mut self.picked_edges, seeds);
             }
         }
         // Split Face's tool: a plane, a face or a planar sketch's curve is the one pick, as
@@ -3939,14 +3942,9 @@ impl Dialog {
                 break;
             }
             if is_fillet {
-                if !self.picked_edges.iter().any(|y| selection::same_item(y, &x)) {
-                    self.picked_edges.push(x.clone());
-                }
-                for y in fillet_edges(s, &x, chain) {
-                    if !inp.items.iter().any(|z| selection::same_item(z, &y)) {
-                        inp.items.push(y);
-                    }
-                }
+                let (seeds, picked) = fillet_pick(s, &x, chain);
+                add_fillet_picks(&mut self.picked_edges, seeds);
+                add_fillet_picks(&mut inp.items, picked);
             } else if !inp.items.iter().any(|y| selection::same_item(y, &x)) {
                 inp.items.push(x);
             } else if inp.chain == Some(true)
@@ -4183,6 +4181,42 @@ impl Dialog {
         }
         self.sync_thread(s);
     }
+}
+
+/// An edge picked directly, by either of its vertices or along a tangent chain counts once.
+fn add_fillet_picks(items: &mut Vec<Sel>, picks: impl IntoIterator<Item = Sel>) {
+    for pick in picks {
+        if !items.iter().any(|item| selection::same_item(item, &pick)) {
+            items.push(pick);
+        }
+    }
+}
+
+/// The hand-picked edges and the selection including any tangent chains. A vertex in Fillet
+/// selects the edges meeting there as one click, leaving each edge individually editable.
+fn fillet_pick(s: &Session, sel: &Sel, chain: bool) -> (Vec<Sel>, Vec<Sel>) {
+    let Sel::Vertex { body, point } = sel else {
+        let seeds = crate::viewport::picked_selection(s, sel);
+        let picked = fillet_edges(s, sel, chain);
+        return (seeds, picked);
+    };
+    let state = crate::open_meshing::session_world(s);
+    let Some(b) = state.body(body) else { return Default::default() };
+    let Some(vertex) = solidcraft_engine::doc::naming::vertex_index_at(b, *point) else { return Default::default() };
+    // Keep an interior point on each exact edge. The vertex itself would be an ambiguous edge pick.
+    let seeds: Option<Vec<_>> = solidcraft_engine::fillet_vertex_edges(b, vertex)
+        .into_iter()
+        .map(|index| {
+            let point = solidcraft_engine::doc::kernel::edge_middle(&b.body, index).ok()??;
+            Some(Sel::Edge { body: body.clone(), index, point })
+        })
+        .collect();
+    let Some(seeds) = seeds else { return Default::default() };
+    let mut picked = seeds.clone();
+    if chain {
+        add_fillet_picks(&mut picked, seeds.iter().flat_map(|edge| fillet_edges(s, edge, true)));
+    }
+    (seeds, picked)
 }
 
 /// The edges a Fillet or Chamfer pick stands for: its tangent chain when `chain` is on, else

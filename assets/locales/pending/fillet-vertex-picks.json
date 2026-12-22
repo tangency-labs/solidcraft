@@ -1,0 +1,34 @@
+{
+  "en": {
+    "ui.fillet_edges_tip": "Pick an edge, a face to round its boundary, or a vertex to round the edges that meet there.",
+    "ui.fillet_vertex_no_edges": "Fillet found no edges to round at this vertex. Pick an edge or another vertex."
+  },
+  "ar": {
+    "ui.fillet_edges_tip": "اختر حافة، أو وجهًا لتدوير حدوده، أو رأسًا لتدوير الحواف التي تلتقي عنده.",
+    "ui.fillet_vertex_no_edges": "لم يُعثر على حواف يمكن تدويرها عند هذا الرأس. اختر حافة أو رأسًا آخر."
+  },
+  "de": {
+    "ui.fillet_edges_tip": "Wählen Sie eine Kante, eine Fläche zum Abrunden ihrer Randkanten oder einen Eckpunkt zum Abrunden der dort zusammentreffenden Kanten.",
+    "ui.fillet_vertex_no_edges": "An diesem Eckpunkt wurden keine Kanten zum Abrunden gefunden. Wählen Sie eine Kante oder einen anderen Eckpunkt."
+  },
+  "he": {
+    "ui.fillet_edges_tip": "בחרו צלע, פאה לעיגול הצלעות המקיפות אותה או קודקוד לעיגול הצלעות הנפגשות בו.",
+    "ui.fillet_vertex_no_edges": "לא נמצאו צלעות לעיגול בקודקוד הזה. בחרו צלע או קודקוד אחר."
+  },
+  "ja": {
+    "ui.fillet_edges_tip": "エッジを選択します。面を選ぶとその境界のエッジが、頂点を選ぶとそこに集まるエッジが丸められます。",
+    "ui.fillet_vertex_no_edges": "この頂点には丸められるエッジがありません。エッジまたは別の頂点を選択してください。"
+  },
+  "ko": {
+    "ui.fillet_edges_tip": "모서리를 선택하세요. 면을 선택하면 그 경계의 모서리를, 꼭짓점을 선택하면 그곳에서 만나는 모서리를 둥글게 만듭니다.",
+    "ui.fillet_vertex_no_edges": "이 꼭짓점에는 둥글게 만들 수 있는 모서리가 없습니다. 모서리나 다른 꼭짓점을 선택하세요."
+  },
+  "vi": {
+    "ui.fillet_edges_tip": "Chọn một cạnh, một mặt để bo tròn các cạnh biên hoặc một đỉnh để bo tròn các cạnh gặp nhau tại đó.",
+    "ui.fillet_vertex_no_edges": "Không tìm thấy cạnh nào có thể bo tròn tại đỉnh này. Hãy chọn một cạnh hoặc một đỉnh khác."
+  },
+  "zh": {
+    "ui.fillet_edges_tip": "选择一条边进行圆角处理。选择面可对其边界倒圆角，选择顶点可对相交于该点的各条边倒圆角。",
+    "ui.fillet_vertex_no_edges": "在此顶点未找到可以倒圆角的边。请选择一条边或另一个顶点。"
+  }
+}

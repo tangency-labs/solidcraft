@@ -1236,6 +1236,19 @@ fn lower_and_uppers() -> (Session, u64) {
     (s, under)
 }
 
+#[test]
+fn fillet_vertex_picks_follow_the_placed_body() {
+    // Both blocks have a corner at their local origin. Only Cap has a corner 50 mm up.
+    let mut s = two_parts(0.0, [0.0, 0.0, 50.0]);
+    run(&mut s, "solid.fillet", json!({"vertices": [[0, 0, 50]], "radius": 1}));
+    assert_eq!(blend_body(&s).as_deref(), Some("Cap block"));
+    let edges = blend_edges(&s);
+    assert_eq!(edges.len(), 3);
+    for mid in [Vec3::new(20., 0., 0.), Vec3::new(0., 15., 0.), Vec3::new(0., 0., 5.)] {
+        assert!(edges.contains(&mid), "{edges:?}");
+    }
+}
+
 /// A world pick on an edge of a moved part finds that part, though another part has an edge at
 /// the same point in its own frame, and the blend keeps the body it found.
 #[test]

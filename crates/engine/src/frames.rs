@@ -215,7 +215,7 @@ fn table(id: &str) -> &'static [(&'static str, K)] {
         "solid.coil" => &[("base", Make), ("center", Make), ("axis", Axis)],
         // A fillet by faces picks faces; a variable or spline fillet's `start` lies near an end of
         // its edges, in their frame; a corner setback's `vertex` is a corner of the body.
-        "solid.fillet" => &[("edges", Picks), ("faces", Picks), ("start", Plane), ("setbacks", Picks), ("body", Body)],
+        "solid.fillet" => &[("vertices", Picks), ("edges", Picks), ("faces", Picks), ("start", Plane), ("setbacks", Picks), ("body", Body)],
         "solid.chamfer" => &[("edges", Picks), ("body", Body)],
         "solid.vertex_chamfer" => &[("vertices", Picks), ("body", Body)],
         // Press-in hardware drills its mounting hole as a hole does (`features::hole_with`).
@@ -2382,11 +2382,12 @@ fn map_local_with_input(
                     position.as_array().is_some_and(|coordinates| coordinates.iter().any(Value::is_string))
                         || (body.is_some() && crate::params::vec3(position).is_some_and(|p| frame_at(s, world, &m.f, p, None, None).is_none()))
                 })));
-    if id == "solid.vertex_chamfer"
+    if matches!(id, "solid.vertex_chamfer" | "solid.fillet")
         && obj.get("body").is_none_or(Value::is_null)
         && let Some(verts) = obj.get("vertices").and_then(Value::as_array)
         && (1..=1000).contains(&verts.len())
     {
+        let verb = if id == "solid.fillet" { "round" } else { "chamfer" };
         let mut owners: Vec<String> = Vec::new();
         for item in verts {
             let pick_body = item.get("body").and_then(Value::as_str);
@@ -2399,7 +2400,7 @@ fn map_local_with_input(
             };
             if names.len() > 1 {
                 let list = crate::cmd::and_list(&names, 4);
-                refuse(format!("[{}, {}, {}] lies on {} bodies, {list}: name the one to chamfer with `body`", p.x, p.y, p.z, names.len()));
+                refuse(format!("[{}, {}, {}] lies on {} bodies, {list}: name the one to {verb} with `body`", p.x, p.y, p.z, names.len()));
                 return None;
             }
             if let [owner] = names.as_slice()
@@ -2410,7 +2411,7 @@ fn map_local_with_input(
         }
         if owners.len() > 1 {
             let list = crate::cmd::and_list(&owners, 4);
-            refuse(format!("the picks lie on {} bodies, {list}: chamfer each body in a command of its own, naming it with `body`", owners.len()));
+            refuse(format!("the picks lie on {} bodies, {list}: {verb} each body in a command of its own, naming it with `body`", owners.len()));
             return None;
         }
         if let [owner] = owners.as_slice()

@@ -1416,10 +1416,16 @@ pub struct MirrorParams {
     pub common: FeatureCommon,
 }
 
-/// Faces or edges, and the size the fillet's `type` needs ([`fillet_size`]).
+/// Faces, edges or vertices, and the size the fillet's `type` needs ([`fillet_size`]).
 fn fillet_selection(schema: &mut Schema) {
     fillet_size(schema);
-    schema.insert("anyOf".into(), json!([{"required": ["faces"]}, {"required": ["edges"]}]));
+    schema.insert(
+        "oneOf".into(),
+        json!([
+            {"required": ["vertices"], "not": {"anyOf": [{"required": ["edges"]}, {"required": ["faces"]}, {"required": ["edge_radii"]}]}},
+            {"anyOf": [{"required": ["faces"]}, {"required": ["edges"]}], "not": {"required": ["vertices"]}}
+        ]),
+    );
 }
 
 /// Round edges of a body: a constant radius by default, or a chord, a curvature-continuous
@@ -1427,6 +1433,10 @@ fn fillet_selection(schema: &mut Schema) {
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields, transform = fillet_selection)]
 pub struct FilletParams {
+    /// Pick the edges meeting at each vertex on one body. The fillet stores the selected
+    /// edges. Use separately from faces, edges and edge_radii.
+    #[serde(default)]
+    pub vertices: Option<super::vertex_chamfer::VertexPoints>,
     /// Faces whose boundary edges are found again on replay.
     #[serde(default)]
     pub faces: Option<FaceRefs>,

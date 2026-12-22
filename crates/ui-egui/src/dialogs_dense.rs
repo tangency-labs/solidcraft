@@ -4143,6 +4143,56 @@ mod tests {
         h.frames(3);
     }
 
+    #[test]
+    fn fillet_preselected_vertex_supplies_distinct_edges_even_with_an_edge_already_picked() {
+        let mut h = Harness::new();
+        sample(&mut h);
+        let edges = corner_edges(&h, 3);
+        let vertex = Sel::Vertex { body: "Body1".into(), point: Vec3::new(10.0, 0.0, 5.0) };
+        h.app.session.selection = vec![edges[0].clone(), vertex.clone()];
+        let mut d = Dialog::for_command(&h.app, "solid.fillet").unwrap();
+        assert_eq!(d.inputs[0].items.len(), 3);
+        assert!(edges.iter().all(|edge| d.inputs[0].items.contains(edge)));
+        // The seeds are the individual edges. Removing one survives a chain toggle.
+        d.pick(&h.app.session, edges[0].clone());
+        let Kind::Fillet { chain, .. } = &mut d.kind else { panic!("Fillet") };
+        *chain = false;
+        d.sync_fillet_chain(&h.app.session);
+        assert_eq!(d.inputs[0].items.len(), 2);
+        assert!(!d.inputs[0].items.contains(&edges[0]));
+        d.take_box(&h.app.session, vec![vertex.clone()], false);
+        assert_eq!(d.inputs[0].items.len(), 3);
+        d.pick(&h.app.session, vertex);
+        assert!(d.inputs[0].items.is_empty());
+        d.pick(&h.app.session, Sel::Vertex { body: "Body1".into(), point: Vec3::new(5.0, 0.0, 5.0) });
+        assert_eq!(d.pick_refused, Some("ui.fillet_vertex_no_edges"));
+        assert!(d.inputs[0].items.is_empty());
+        let chamfer = Dialog::for_command(&h.app, "solid.chamfer").unwrap();
+        assert_eq!(chamfer.inputs[0].items, edges[..1]);
+    }
+
+    #[test]
+    fn fillet_clicking_a_vertex_with_chain_off_offers_corner_setback() {
+        let mut h = Harness::new();
+        h.call("ui.resize", json!({"width":1400,"height":1000}));
+        sample(&mut h);
+        h.call("ui.view", json!({"view":"iso"}));
+        h.call("ui.view", json!({"view":"fit"}));
+        h.step(&json!({"start":"solid.fillet"})).unwrap();
+        h.frames(4);
+        h.step(&json!({"click":{"handle":"dialog:Tangent Chain"}})).unwrap();
+        h.step(&json!({"click":{"world":[10,0,5]}})).unwrap();
+        h.frames(3);
+        let p = parameters(&h);
+        assert_eq!(p["tangent_chain"], false);
+        assert_eq!(p["edges"].as_array().unwrap().len(), 3);
+        assert_eq!(p["body"], "Body1");
+        choose(&mut h, "ui.corners", "Curvature (G2)");
+        let Some(Dialog { kind: Kind::Fillet { setback, .. }, .. }) = h.app.dialog.as_mut() else { panic!("Fillet") };
+        *setback = Some("3 mm".into());
+        assert_eq!(parameters(&h)["setbacks"], json!([{"vertex": [10.0, 0.0, 5.0], "distance": "3 mm"}]));
+    }
+
     /// Corners shows only once three rounded edges meet at a corner; Curvature (a smooth patch) writes
     /// `corner: g2`, its Setback (untouched: the command's 1.5 × radius) goes to that corner as
     /// `setbacks`, and Tangent (a rolling ball) writes neither.

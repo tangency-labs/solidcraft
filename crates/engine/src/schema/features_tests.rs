@@ -303,6 +303,7 @@ fn schemas_and_the_key_check_agree() {
             "tangent_chain",
             "turn",
             "type",
+            "vertices",
         ],
     );
     assert_keys(
