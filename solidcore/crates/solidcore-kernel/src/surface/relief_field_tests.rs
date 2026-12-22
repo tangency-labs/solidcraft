@@ -41,6 +41,7 @@ fn fit(cell: f64, tolerance: f64, max_spans: usize) -> ReliefFit {
         max_spans,
         base_tolerance: 1e-6,
         outward: Vec3::new(0.0, 0.0, 1.0),
+        laid: None,
     }
 }
 
@@ -287,4 +288,82 @@ fn an_outline_is_the_rectangle_or_the_box_round_it() {
         [63.0, 2.0]
     )
     .is_none());
+}
+
+/// A picture turned on a cylinder has its sides aslant in the box cut for it. The step at them is no
+/// detail of the picture's: at every angle it is made on the first spans tried, raised whole from
+/// four spans inside its sides and not at all from one span outside them. One too narrow for those
+/// spans gets finer ones, until its middle stands at its height.
+#[test]
+fn a_picture_turned_on_a_cylinder_slopes_down_at_its_own_sides() {
+    let (radius, long) = (25.0, 60.0);
+    let on = wall(radius, 1.0, long).on;
+    let centre = Vec3::new(radius, 0.0, 7.0);
+    let ground = Ground::Cylinder {
+        origin: on.origin,
+        axis: on.axis,
+        radius,
+    };
+    for (size, cell, narrow) in [([40.0, 26.0], 0.5, false), ([30.0, 1.5], 1.0, true)] {
+        for degrees in [0.0, 3.0, 5.0, 10.0, 45.0, 80.0, 90.0, 183.0_f64] {
+            let (s, c) = (
+                det::sin(degrees.to_radians()),
+                det::cos(degrees.to_radians()),
+            );
+            let laid = Laid {
+                centre,
+                x: Vec3::new(0.0, c, s),
+                size,
+            };
+            let corners = outline(&ground, centre, laid.x, size).unwrap().corners;
+            let start = det::atan2(corners[0].y, corners[0].x);
+            let patch = CylinderPatch {
+                on,
+                corner: corners[0],
+                sweep: -2.0 * start,
+                rise: corners[2].z - corners[0].z,
+                round_first: true,
+            };
+            // how far inside the picture's nearest side a point of the cylinder is
+            let inside = |p: Vec3| {
+                let (a, b) = (radius * det::atan2(p.y, p.x), p.z - centre.z);
+                let (x, y) = (a * c + b * s, b * c - a * s);
+                (size[0] * 0.5 - x.abs()).min(size[1] * 0.5 - y.abs())
+            };
+            let height = |p: Vec3| if inside(p) > -1e-9 { 1.0 } else { 0.0 };
+            let fit = ReliefFit {
+                outward: Vec3::new(1.0, 0.0, 0.0),
+                laid: Some(laid),
+                ..fit(cell, 1e-3, 240)
+            };
+            let base = ReliefBase::Cylinder(patch);
+            let (raised, spans, off) = made(&base, &fit, &height);
+            assert!(off < 1e-3, "{degrees}: {off}");
+            let box_long = 2.0 * -start * radius;
+            let across = u32::try_from(spans[0]).unwrap();
+            let span = box_long / f64::from(across);
+            if !narrow {
+                assert!((span - cell).abs() < 0.02, "{degrees}: spans of {span}");
+            }
+            let middle = at(&raised, 0.5, 0.5);
+            assert!(
+                (det::hypot(middle.x, middle.y) - radius - 1.0).abs() < 0.01,
+                "{degrees}: {middle:?}"
+            );
+            for i in 1..60_u32 {
+                for j in 1..60_u32 {
+                    let (a, b) = (f64::from(i) / 60.0, f64::from(j) / 60.0);
+                    let (p, q) = (patch.frame(a, b).0, at(&raised, a, b));
+                    let (deep, up) = (inside(p), det::hypot(q.x, q.y) - radius);
+                    assert!(up > -1e-3 && up < 1.0 + 1e-3, "{degrees}: {up} at {p:?}");
+                    // a span aslant is up to the square root of 2 longer
+                    if deep < -1.5 * span {
+                        assert!(up.abs() < 1e-5, "{degrees}: {up} at {p:?}");
+                    } else if !narrow && deep > 4.5 * span {
+                        assert!((up - 1.0).abs() < 1e-3, "{degrees}: {up} at {p:?}");
+                    }
+                }
+            }
+        }
+    }
 }

@@ -62,7 +62,7 @@ fn raised(
 ) -> Result<(Body, Order, Brep, Raised), ReliefRefused> {
     let (_, order) = b.to_record()?;
     let (cut, piece) = cut(b, &order, face, rect)?;
-    let (record, how) = raise(&cut.to_record()?.0, piece, fine, height)?;
+    let (record, how) = raise(&cut.to_record()?.0, piece, rect, fine, height)?;
     let (body, order) = Body::from_record(&record, true)?;
     let report = body.check(CheckLevel::All)?;
     assert!(report.is_valid(), "{}", report.text);
@@ -290,6 +290,48 @@ fn a_relief_lies_across_a_cylinders_seam() {
         let (body, ..) = raised(&b, side, &rect, &fine(2.0, 1e-3), &|_| 1.0).unwrap();
         let whole = PI * 625.0 * 40.0 + round_volume(25.0, 1.0, size, [10, 10]);
         close(volume(&body), whole, 1e-5 * 400.0);
+    }
+}
+
+/// A plain picture turned on a cylinder is raised as it is straight, whatever the angle: its own sides
+/// are no detail that needs finer spans, and it adds the same volume (its spans, and so its slope, are
+/// the same size to a hundredth; the box round it is what grows).
+#[test]
+fn a_plain_picture_is_raised_alike_at_every_angle_on_a_cylinder() {
+    let (r, size) = (25.0, [40.0, 26.0]);
+    let centre = [r, 0.0, 30.0];
+    let mut straight = None;
+    for degrees in [0.0, 3.0, 5.0, 10.0, 30.0, 45.0, 87.0, 90.0_f64] {
+        let (s, c) = degrees.to_radians().sin_cos();
+        let b = make_cylinder([0.0; 3], r, 60.0).unwrap();
+        let side = face_at(&b, centre, [1.0, 0.0, 0.0]);
+        let rect = Rect {
+            centre,
+            x: [0.0, c, s],
+            size,
+        };
+        // white on the picture, nothing past its sides
+        let white = |p: P3| {
+            let (a, z) = (r * p[1].atan2(p[0]), p[2] - 30.0);
+            let (x, y) = (a * c + z * s, z * c - a * s);
+            if x.abs() < size[0] / 2.0 + 1e-6 && y.abs() < size[1] / 2.0 + 1e-6 {
+                1.0
+            } else {
+                0.0
+            }
+        };
+        let (body, _, _, how) = raised(&b, side, &rect, &fine(0.5, 0.02), &white).unwrap();
+        // the spans asked: none made finer
+        let around = size[0] * c + size[1] * s;
+        let most = f64::from(u32::try_from(how.spans[0].max(how.spans[1])).unwrap());
+        let long = around.max(size[0] * s + size[1] * c);
+        assert!((most - long / 0.5).abs() < 1.01, "{degrees}: {how:?}");
+        let added = volume(&body) - PI * r * r * 60.0;
+        let first = *straight.get_or_insert(added);
+        assert!(
+            (added / first - 1.0).abs() < 0.01,
+            "{degrees}: {added}, not {first}"
+        );
     }
 }
 

@@ -13,7 +13,7 @@ use solidcore::query::moved_face::moved_face_meets;
 use solidcore::surface::cylinder_circle::Cylinder;
 pub use solidcore::surface::relief_field::MIN_SPANS;
 use solidcore::surface::relief_field::{
-    outline, relief, Ground, Outline, OutlineSide, Relief, ReliefBase, ReliefFit,
+    outline, relief, Ground, Laid, Outline, OutlineSide, Relief, ReliefBase, ReliefFit,
 };
 use solidcore::surface::side::BoxSide;
 use solidcore::topology::brep::seam_turn::turn_seam_away;
@@ -292,10 +292,10 @@ fn cut_out(
         .map(|f| (made, f)))
 }
 
-/// The body record `body` with face `face` (a rectangle [`cut`] made) raised along its outward
+/// The body record `body` with face `face` (what [`cut`] cut out for `rect`) raised along its outward
 /// normal by `height`, asked at points of the face and below 0 where it sinks: the same faces,
-/// edges and vertices, that face on the raised surface. Its outer three spans on each side slope
-/// down to its edges.
+/// edges and vertices, that face on the raised surface. Over about three spans inside each of
+/// `rect`'s sides it slopes down to the face's own surface, turned or not.
 ///
 /// # Errors
 /// [`ReliefRefused::PastFace`] for a cylinder's rectangle that reaches a round edge of its face,
@@ -304,6 +304,7 @@ fn cut_out(
 pub fn raise(
     body: &Brep,
     face: usize,
+    rect: &Rect,
     fine: &Fineness,
     height: &dyn Fn([f64; 3]) -> f64,
 ) -> Result<(Brep, Raised), ReliefRefused> {
@@ -323,6 +324,11 @@ pub fn raise(
         max_spans: fine.max_spans,
         base_tolerance: body.tolerance,
         outward: v3(outward),
+        laid: Some(Laid {
+            centre: v3(rect.centre),
+            x: v3(rect.x),
+            size: rect.size,
+        }),
     };
     let made = run("relief::raise", |k| {
         relief(k, &surface, &fit, &|p| height(a3(p)))

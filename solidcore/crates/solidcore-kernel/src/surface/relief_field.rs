@@ -12,8 +12,14 @@
 //! relief meets its surroundings with the surface's own boundary, tangent plane and curvature, and
 //! the height falls to nothing over the outer three spans.
 //!
-//! How close the field is to the heights is measured, at nine points in each span inside those
-//! outer three; the spans are made finer until it is within the tolerance asked, or the most spans
+//! A picture turned on a cylinder lies aslant in the box cut for it ([`outline`]), so its own sides
+//! run across the spans. It falls to nothing there too ([`Laid`]): each coefficient counts by how
+//! far inside the picture its node is, not at all up to one span from the side and whole from two.
+//! On a side that runs along the knots those are the coefficients the lock leaves, so a picture is
+//! raised alike at every angle, and nothing past it is raised but the foot of that slope.
+//!
+//! How close the field is to the heights is measured, at nine points in each span where every
+//! coefficient counts whole (inside the outer three, and clear of a turned picture's slope); the spans are made finer until it is within the tolerance asked, or the most spans
 //! allowed do not reach it ([`Relief::TooFine`]).
 //!
 //! The surface raised is a polynomial one ([`ReliefBase::Surface`]) or a patch of a cylinder
@@ -26,6 +32,8 @@
 //! `r d^4 / 384` short ([`arc_off`]), and spans are divided until that is within an eighth of
 //! `base_tolerance`. The arcs of the patch's outline are cut out as the same kind of spline
 //! ([`OutlineSide::spline`]), so they run along the relief's sides at the surface's own pace.
+
+use std::f64::consts::TAU;
 
 use crate::error::{Result, SolidError};
 use crate::kernel::Kernel;
@@ -58,6 +66,20 @@ pub struct ReliefFit {
     pub base_tolerance: f64,
     /// The way heights rise, along the normal in the middle of the surface.
     pub outward: Vec3,
+    /// The rectangle the heights are of, where the surface is a cylinder's patch: its box when it
+    /// is turned ([`outline`]). `None` for the whole surface, as a flat one always is.
+    pub laid: Option<Laid>,
+}
+
+/// A rectangle laid on a surface, lengths kept ([`outline`]).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Laid {
+    /// Its centre, on the surface.
+    pub centre: Vec3,
+    /// The way its width runs there, along the surface.
+    pub x: Vec3,
+    /// Its width and height.
+    pub size: [f64; 2],
 }
 
 /// A relief made ([`relief`]), or why not.
@@ -199,6 +221,35 @@ impl CylinderPatch {
         )
     }
 
+    /// How far inside `laid`'s nearest side the node `(i, j)` of a grid of `spans` on the patch is,
+    /// counted in spans: along a side's own normal a span is as long as that way crosses the grid.
+    fn inside(&self, laid: &Laid, spans: [usize; 2]) -> Result<impl Fn(f64, f64) -> f64> {
+        let (out, round) = self.on.frame_at(laid.centre);
+        let x = unit(laid.x - out * laid.x.dot(out))
+            .ok_or_else(|| invalid("a rectangle with no direction along the surface"))?;
+        let (c, s) = (x.dot(round), x.dot(self.on.axis));
+        let [w, h] = laid.size;
+        let (from, across) = self.on.frame_at(self.corner);
+        let start = det::atan2(out.dot(across), out.dot(from));
+        let low = self.on.height(laid.centre) - self.on.height(self.corner);
+        let (fu, fv) = (number(spans[0])?, number(spans[1])?);
+        let (around, along) = if self.round_first { (fu, fv) } else { (fv, fu) };
+        let (turn, rise) = (self.sweep / around, self.rise / along);
+        let (a, b) = (turn * self.on.radius, rise);
+        let (cell_w, cell_h) = (det::hypot(a * c, b * s), det::hypot(a * s, b * c));
+        let (radius, round_first) = (self.on.radius, self.round_first);
+        Ok(move |i: f64, j: f64| {
+            let (i, j) = if round_first { (i, j) } else { (j, i) };
+            let angle = turn * i - start;
+            // the box is under a turn, so the nearer way round is the one it goes
+            let p = radius * (angle - TAU * (angle / TAU).round());
+            let q = rise * j - low;
+            let (along_w, along_h) = (p * c + q * s, q * c - p * s);
+            let from_w = (w * 0.5 - along_w.abs()) / cell_w;
+            from_w.min((h * 0.5 - along_h.abs()) / cell_h)
+        })
+    }
+
     /// The patch as a polynomial surface within `tolerance` of the cylinder ([the module](self)),
     /// on `spans` uniform spans round it, each divided evenly into as many as that takes.
     fn polynomial(&self, spans: usize, tolerance: f64) -> Result<Surface> {
@@ -291,11 +342,48 @@ fn weights(t: f64) -> [f64; 4] {
     ]
 }
 
-/// The field of `height` on `s` with `spans` spans each way ([the module](self)).
+/// How much each coefficient of a field of `spans` counts, by its row and column: 0 where the lock
+/// holds it, and where `laid` is turned on a cylinder by how far inside it the coefficient's node is
+/// ([the module](self)).
+fn shares(s: &ReliefBase, spans: [usize; 2], laid: Option<&Laid>) -> Result<Vec<Vec<f64>>> {
+    /// A node this share of a span from a place is there: a box's corners are cut to a tolerance.
+    const THERE: f64 = 1e-6;
+    let [su, sv] = spans;
+    let (rows, cols) = (su + DEGREE, sv + DEGREE);
+    let locks = Locks::all(Lock::G2);
+    let inside = match (s, laid) {
+        (ReliefBase::Cylinder(c), Some(laid)) => Some(c.inside(laid, spans)?),
+        _ => None,
+    };
+    let share = |i: usize, j: usize| -> Result<f64> {
+        if locks.holds((i, j), (rows, cols)) {
+            return Ok(0.0);
+        }
+        let Some(inside) = &inside else {
+            return Ok(1.0);
+        };
+        // the coefficient at index i is at node i - 1, and the lock holds the first
+        let past = inside(number(i - 1)?, number(j - 1)?) - 1.0;
+        Ok(if past < THERE {
+            0.0
+        } else if past > 1.0 - THERE {
+            1.0
+        } else {
+            past
+        })
+    };
+    (0..rows)
+        .map(|i| (0..cols).map(|j| share(i, j)).collect())
+        .collect()
+}
+
+/// The field of `height` on `s` with `spans` spans each way, its coefficients counted by `shares`
+/// ([the module](self)).
 fn field(
     k: &Kernel,
     s: &ReliefBase,
     spans: [usize; 2],
+    shares: &[Vec<f64>],
     sense: f64,
     height: &dyn Fn(Vec3) -> f64,
 ) -> Result<OffsetField> {
@@ -327,19 +415,22 @@ fn field(
             .ok_or_else(|| invalid("a node outside the grid"))
     };
     let (rows, cols) = (su + DEGREE, sv + DEGREE);
-    let locks = Locks::all(Lock::G2);
-    let vectors = (0..rows)
-        .map(|i| {
-            (0..cols)
-                .map(|j| {
-                    if locks.holds((i, j), (rows, cols)) {
+    let vectors = shares
+        .iter()
+        .enumerate()
+        .map(|(i, row)| {
+            row.iter()
+                .enumerate()
+                .map(|(j, &share)| {
+                    if share == 0.0 {
                         return Ok(Vec3::new(0.0, 0.0, 0.0));
                     }
                     // the point of the net at index i is at node i - 1
                     let across = |j: usize| -> Result<Vec3> {
                         Ok((node(i - 1, j)? * 8.0 - node(i - 2, j)? - node(i, j)?) * (1.0 / 6.0))
                     };
-                    Ok((across(j - 1)? * 8.0 - across(j - 2)? - across(j)?) * (1.0 / 6.0))
+                    let whole = (across(j - 1)? * 8.0 - across(j - 2)? - across(j)?) * (1.0 / 6.0);
+                    Ok(whole * share)
                 })
                 .collect::<Result<Vec<_>>>()
         })
@@ -352,23 +443,33 @@ fn field(
     })
 }
 
-/// The farthest `f` is from `height` along the normal, at three by three points in each span
-/// inside the outer three; stops at the first past `enough`.
+/// The farthest `f` is from `height` along the normal, at three by three points in each span whose
+/// coefficients all count whole in `shares`. Where there is no such span the picture is too narrow
+/// for these spans to raise it to its height anywhere, and every span is looked at.
 fn deviation(
     k: &Kernel,
     s: &ReliefBase,
     f: &OffsetField,
     spans: [usize; 2],
+    shares: &[Vec<f64>],
     sense: f64,
     height: &dyn Fn(Vec3) -> f64,
 ) -> Result<f64> {
     const AT: [f64; 3] = [1.0 / 6.0, 0.5, 5.0 / 6.0];
     let [su, sv] = spans;
     let (fu, fv) = (number(su)?, number(sv)?);
+    let whole = |i: usize, j: usize| {
+        let mut rows = shares.iter().skip(i).take(DEGREE + 1);
+        rows.all(|row| row.iter().skip(j).take(DEGREE + 1).all(|&s| s == 1.0))
+    };
+    let none = !(0..su).any(|i| (0..sv).any(|j| whole(i, j)));
     let mut worst = 0.0_f64;
-    for i in DEGREE..su.saturating_sub(DEGREE) {
+    for i in 0..su {
         k.check_cancelled(OP)?;
-        for j in DEGREE..sv.saturating_sub(DEGREE) {
+        for j in 0..sv {
+            if !(none || whole(i, j)) {
+                continue;
+            }
             for ta in AT {
                 let wa = weights(ta);
                 for tb in AT {
@@ -467,8 +568,9 @@ pub fn relief(
     let mut cell = fit.cell;
     loop {
         let (spans, cut) = of(cell)?;
-        let f = field(k, s, spans, sense, height)?;
-        let off = deviation(k, s, &f, spans, sense, height)?;
+        let shares = shares(s, spans, fit.laid.as_ref())?;
+        let f = field(k, s, spans, &shares, sense, height)?;
+        let off = deviation(k, s, &f, spans, &shares, sense, height)?;
         if off <= fit.tolerance {
             let base = s.polynomial(spans, fit.base_tolerance)?;
             let raised = f.apply(&base)?;

@@ -1495,6 +1495,25 @@ fn a_spline_relief_round_a_cylinder_follows_its_image() {
     }
 }
 
+/// A plain white image turned a little on a cylinder has no more detail than it has straight (its own
+/// sides are none), so it is made at the resolution asked and adds the same volume.
+#[test]
+fn a_plain_image_turned_on_a_cylinder_is_a_spline_at_every_angle() {
+    let rod = cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 25.0, 60.0).unwrap();
+    let whole = std::f64::consts::PI * 625.0 * 60.0;
+    let anchor = v(25.0, 0.0, 30.0);
+    let white = flat(600, 400, 1.0);
+    let mut straight = None;
+    for degrees in [0.0, 3.0, 5.0, 10.0, 20.0, 45.0, 90.0_f64] {
+        let r =
+            Relief { face: face_at(&rod, anchor), anchor, width: 40.0, height: 1.0, resolution: 0.4, angle: degrees.to_radians(), ..top_relief() };
+        let made = spline_relief(&rod, &white, &r).unwrap_or_else(|e| panic!("{degrees}: {e}"));
+        let added = solidcraft_kernel::measure(&made).unwrap().volume - whole;
+        let first = *straight.get_or_insert(added);
+        assert!((added / first - 1.0).abs() < 0.01, "turned {degrees}: {added}, not {first}");
+    }
+}
+
 /// A relief stopped while it is made says it was stopped, in both modes, not that the image is wrong.
 #[test]
 fn a_stopped_relief_says_so() {

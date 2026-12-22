@@ -394,8 +394,9 @@ fn raised_body(
     .map_err(failed)??;
     let (cut, mut history, piece) = cut;
     let fine = Fineness { cell: fine.cell, tolerance: fine.tolerance, max_spans: fine.max_spans };
-    let (record, how) =
-        crate::guard(NAME, || Ok(crate::watch::under_stop(|| raise(cut.record(), piece, &fine, height)))).map_err(failed)?.map_err(relief_refused)?;
+    let (record, how) = crate::guard(NAME, || Ok(crate::watch::under_stop(|| raise(cut.record(), piece, &rect, &fine, height))))
+        .map_err(failed)?
+        .map_err(relief_refused)?;
     let smlib = solidcraft_smlib::Brep::from_record(&record, true).map_err(|e| failed(crate::smlib_error(NAME, e)))?;
     let (result, order) = crate::native::body_from_smlib_ordered(&smlib).map_err(failed)?;
     let same = order.is_some_and(|o| o.faces.iter().enumerate().all(|(i, f)| i == *f) && o.edges.iter().enumerate().all(|(i, e)| i == *e));
