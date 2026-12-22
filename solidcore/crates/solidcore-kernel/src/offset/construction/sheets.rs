@@ -5515,7 +5515,7 @@ fn certify_regular_counted(
 /// The fold of the offset of `s` by `d` that `least`, what a search for the least radius found
 /// ([`least_wall_at`] for the same `d`), already shows: the radius is under the distance at a point
 /// of `face` (`None`: the box searched is the face), and the offset is proved to fold
-/// ([`proved_fold`]) there or at another point of the face the search names ([`LeastWall::fold`]).
+/// ([`proved_fold`]) there, past one of its two radii or both.
 /// It names the radius and point [`certify_regular_on`] looks for once its own search has proved a
 /// fold, without that search. `None` says nothing: the face may still fold.
 #[must_use]
@@ -5525,16 +5525,14 @@ pub fn fold_at_least_wall(
     face: Option<&dyn FaceRegion>,
     least: LeastWall,
 ) -> Option<Regularity> {
-    let on = |[u, v]: [f64; 2]| face.is_none_or(|face| face.contains(u, v));
-    if !(least.radius < d.abs() && on(least.at)) {
+    let [u, v] = least.at;
+    if !(least.radius < d.abs() && face.is_none_or(|face| face.contains(u, v))) {
         return None;
     }
     let net = witness_net(s).ok()?;
-    let folds = |[u, v]: [f64; 2]| proved_fold(&net, d, u, v);
-    if !(folds(least.at) || least.fold.is_some_and(|p| folds(p) && on(p))) {
+    if !proved_fold(&net, d, u, v) {
         return None;
     }
-    let [u, v] = least.at;
     Some(Regularity::Folds {
         largest: least.radius,
         at: surface_point(&net, u, v),
@@ -5786,11 +5784,6 @@ pub struct LeastWall {
     pub radius: f64,
     /// The surface's parameters `[u, v]` where it was found.
     pub at: [f64; 2],
-    /// The sample where the offset by the distance asked for folds most clearly, if any: it is past
-    /// one of the two radii there and not past the other. At [`LeastWall::at`] it can be past both
-    /// (the tip of a small bump), where the offset is turned about and no fold shows. Sampled, not
-    /// proved.
-    pub fold: Option<[f64; 2]>,
 }
 
 /// [`least_wall`] with the parameter point where the radius was found, the point a fold
@@ -5812,7 +5805,7 @@ pub fn least_wall_at(
     if region.is_empty() || !positive(d.abs()) {
         return Ok(None);
     }
-    largest_wall(k, &region, d).map(Some)
+    largest_wall(k, &region, d.signum()).map(Some)
 }
 
 /// [`proved_singular`]'s verdict for the least radius `radius` on the displaced side:
@@ -5979,60 +5972,38 @@ fn wall_of(bend: Option<(f64, f64)>, side: f64) -> f64 {
     }
 }
 
-/// The smallest radius of curvature on the side of the distance `d` over `region`, and the sample
-/// where the offset by `d` folds most clearly ([`LeastWall::fold`]): a 9 x 9 sample
+/// The smallest radius of curvature on the side `side` over `region`: a 9 x 9 sample
 /// grid per patch, then a pattern search about the smallest sample. A point where the
 /// normal vanishes says nothing of the curvature; infinite where no sample bends that way.
-fn largest_wall(k: &Kernel, region: &[Patch], d: f64) -> Result<LeastWall> {
+fn largest_wall(k: &Kernel, region: &[Patch], side: f64) -> Result<LeastWall> {
     // each patch's least sampled radius and where, a run of patches per item (on threads
     // beside each other: a big net has hundreds of thousands of patches, 81 samples each)
     let runs = runs_of(region)?;
     let tables = wall_tables(region.iter());
-    let sampled = each_beside(k, runs.len(), |_, run| -> Result<Vec<PatchSamples>> {
+    let sampled = each_beside(k, runs.len(), |_, run| -> Result<Vec<(f64, f64, f64)>> {
         let mine = runs.get(run).ok_or_else(|| invalid("a run of patches"))?;
         Ok(mine
             .iter()
-            .map(|patch| sampled_least(&Derivatives::of(patch), &tables, d, |_, _| true))
+            .map(|patch| sampled_least(&Derivatives::of(patch), &tables, side, |_, _| true))
             .collect())
     })?;
     // the first patch with the least radius, as one pass over them in order takes it
     let mut best: Option<(f64, usize, f64, f64)> = None;
-    let mut deepest: Option<(f64, usize, f64, f64)> = None;
-    for (i, found) in sampled.into_iter().flatten().enumerate() {
-        let (r, s, t) = found.least;
+    for (i, (r, s, t)) in sampled.into_iter().flatten().enumerate() {
         if best.is_none_or(|b| r < b.0) {
             best = Some((r, i, s, t));
-        }
-        if let Some((q, s, t)) = found.fold {
-            if deepest.is_none_or(|b| q < b.0) {
-                deepest = Some((q, i, s, t));
-            }
         }
     }
     let (r, i, s, t) = best.ok_or_else(|| invalid("no patch"))?;
     let patch = region.get(i).ok_or_else(|| invalid("no patch"))?;
-    let least = descend(
+    Ok(descend(
         &Derivatives::of(patch),
         patch,
         true,
         &WholeBox,
-        d.signum(),
+        side,
         (r, s, t),
-    );
-    let fold = deepest.and_then(|(_, i, s, t)| {
-        let [u0, u1, v0, v1] = region.get(i)?.range;
-        Some([u0 + s * (u1 - u0), v0 + t * (v1 - v0)])
-    });
-    Ok(LeastWall { fold, ..least })
-}
-
-/// What [`sampled_least`] finds on a patch.
-struct PatchSamples {
-    /// The least radius on the distance's side and where: `(r, s, t)`, `r` infinite at
-    /// `(0.5, 0.5)` where no sample bends that way.
-    least: (f64, f64, f64),
-    /// The least `(1 - k1 d)(1 - k2 d)` below 0 and where, where a sample has one.
-    fold: Option<(f64, f64, f64)>,
+    ))
 }
 
 /// The samples per direction of the wall search on a patch, its sides included.
@@ -6049,42 +6020,33 @@ fn wall_tables<'a>(patches: impl Iterator<Item = &'a Patch>) -> GridTables<WALL_
     GridTables::up_to(highest_degree(patches), &wall_samples())
 }
 
-/// The least radius on the side of the distance `d` of a patch (its derivative nets `nets`) and the
-/// clearest fold of its offset by `d`, at its 9 by 9 samples (`tables`' parameters,
-/// [`wall_tables`]) where `on` holds.
+/// The least radius on the side `side` of a patch (its derivative nets `nets`) at its 9 by 9
+/// samples (`tables`' parameters, [`wall_tables`]) where `on` holds, and where: `(r, s, t)`, `r`
+/// infinite at `(0.5, 0.5)` where none.
 fn sampled_least(
     nets: &Derivatives,
     tables: &GridTables<WALL_SAMPLES>,
-    d: f64,
+    side: f64,
     on: impl Fn(f64, f64) -> bool,
-) -> PatchSamples {
-    let mut found = PatchSamples {
-        least: (f64::INFINITY, 0.5, 0.5),
-        fold: None,
-    };
+) -> (f64, f64, f64) {
+    let mut here = (f64::INFINITY, 0.5, 0.5);
     let bends = nets.bends_on(tables);
     let at = wall_samples();
     for (a, &s) in at.iter().enumerate() {
         for (c, &t) in at.iter().enumerate() {
-            let bend = match &bends {
-                Some(grid) => grid.get(a).and_then(|row| row.get(c)).copied().flatten(),
-                None => nets.at(s, t).principal_curvatures(),
+            let r = match &bends {
+                Some(grid) => wall_of(
+                    grid.get(a).and_then(|row| row.get(c)).copied().flatten(),
+                    side,
+                ),
+                None => nets.wall(side, s, t),
             };
-            let r = wall_of(bend, d.signum());
-            let q = bend.map_or(1.0, |(k1, k2)| (1.0 - k1 * d) * (1.0 - k2 * d));
-            let nearer = r < found.least.0;
-            let deeper = q < found.fold.map_or(0.0, |f| f.0);
-            if (nearer || deeper) && on(s, t) {
-                if nearer {
-                    found.least = (r, s, t);
-                }
-                if deeper {
-                    found.fold = Some((q, s, t));
-                }
+            if r < here.0 && on(s, t) {
+                here = (r, s, t);
             }
         }
     }
-    found
+    here
 }
 
 /// [`largest_wall`] over the points of `region` on `face`: each patch with whether it lies
@@ -6116,7 +6078,7 @@ fn largest_wall_among(
     let mut best: Option<(f64, Derivatives, &Patch, bool, f64, f64)> = None;
     for &(patch, inside) in region {
         let nets = Derivatives::of(patch);
-        let here = sampled_least(&nets, &tables, side, |s, t| on(patch, inside, s, t)).least;
+        let here = sampled_least(&nets, &tables, side, |s, t| on(patch, inside, s, t));
         let smallest = best.as_ref().map_or(f64::INFINITY, |b| b.0);
         if best.is_none() || here.0 < smallest {
             best = Some((here.0, nets, patch, inside, here.1, here.2));
@@ -6176,7 +6138,6 @@ fn descend(
     LeastWall {
         radius: r,
         at: [u0 + s * (u1 - u0), v0 + t * (v1 - v0)],
-        fold: None,
     }
 }
 
@@ -6199,7 +6160,6 @@ fn wall_from(
         return LeastWall {
             radius: f64::INFINITY,
             at: fold,
-            fold: None,
         };
     };
     let [u0, u1, v0, v1] = patch.range;
@@ -6584,12 +6544,12 @@ mod tests {
         }
     }
 
-    /// A distance past both radii at the least radius' point turns the offset about there, so that
-    /// point proves no fold; the search's own fold does. The bowl
+    /// A distance past both radii at the least radius' point turns the offset about there, which
+    /// folds it as one past the lesser radius alone does. The bowl
     /// `z = x^2 / 4 + y^2 / 6` over `|x|, |y| <= 5` has the radii 2 and 3 at its middle, and offset
-    /// by 4 towards their centres it folds only away from it.
+    /// by 4 towards their centres it is past both there.
     #[test]
-    fn a_tip_past_both_radii_folds_beside_it() {
+    fn a_tip_past_both_radii_folds() {
         let k = Kernel::default();
         // (t - 1/2) 10 squared, by its Bernstein coefficients: 25, -25, 25
         let line = [(-5.0, 25.0), (0.0, -25.0), (5.0, 25.0)];
@@ -6604,18 +6564,12 @@ mod tests {
         // S_u x S_v points up, to the centres
         let least = least_wall_at(&k, &s, 4.0, None).unwrap().unwrap();
         assert!((least.radius - 2.0).abs() < 1e-9, "{least:?}");
-        let tip = LeastWall {
-            fold: None,
-            ..least
-        };
-        assert_eq!(fold_at_least_wall(&s, 4.0, None, tip), None);
         let folds = fold_at_least_wall(&s, 4.0, None, least);
         assert_eq!(folds, Some(certify_regular(&k, &s, 4.0, None).unwrap()));
         assert!(matches!(folds, Some(Regularity::Folds { largest, .. }) if largest < 2.0 + 1e-9));
-        // under both radii nothing folds, and between them the middle itself does
+        // under both radii nothing folds, and between them the middle does
         let at = |d: f64| least_wall_at(&k, &s, d, None).unwrap().unwrap();
         assert_eq!(fold_at_least_wall(&s, 1.9, None, at(1.9)), None);
-        assert_eq!(at(1.9).fold, None);
         assert!(fold_at_least_wall(&s, 2.5, None, at(2.5)).is_some());
     }
 
