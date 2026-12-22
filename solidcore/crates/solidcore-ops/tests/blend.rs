@@ -2940,6 +2940,262 @@ fn a_round_along_a_tunnel_side_sliver_builds_where_its_ball_crosses_a_climbing_s
     }
 }
 
+/// A slab whose end wall at x = 4 leans 2 degrees off upright, with a tunnel along x through
+/// it and its floor: straight sides 4.9 apart up to z 2.05, then a half-round arch. Returns it
+/// and a point on the arch's edge on the leaning wall.
+fn arch_into_a_leaning_wall() -> (Body, [f64; 3]) {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    let (length, height, lean) = (4.0, 8.0, 2.0_f64.to_radians().tan());
+    let (w, s, x) = (2.45, 2.05, -1.0);
+    let corners = [
+        [0.0, -6.0, 0.0],
+        [length, -6.0, 0.0],
+        [length + height * lean, -6.0, height],
+        [0.0, -6.0, height],
+    ];
+    let slab_profile: Vec<Curve> = (0..4)
+        .map(|i| Curve::Line {
+            start: corners[i],
+            end: corners[(i + 1) % 4],
+        })
+        .collect();
+    let slab = extrude(
+        &slab_profile,
+        [0.0, 1.0, 0.0],
+        12.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let tunnel_profile = [
+        Curve::Line {
+            start: [x, w, -1.0],
+            end: [x, w, s],
+        },
+        Curve::Arc {
+            center: [x, 0.0, s],
+            axis: [1.0, 0.0, 0.0],
+            reference: [0.0, 1.0, 0.0],
+            radius: w,
+            start: 0.0,
+            end: PI,
+        },
+        Curve::Line {
+            start: [x, -w, s],
+            end: [x, -w, -1.0],
+        },
+        Curve::Line {
+            start: [x, -w, -1.0],
+            end: [x, w, -1.0],
+        },
+    ];
+    let tunnel = extrude(
+        &tunnel_profile,
+        [1.0, 0.0, 0.0],
+        length + 3.0,
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let body = boolean(slab, tunnel, BooleanOp::Subtract).unwrap().unwrap();
+    let top = s + w;
+    (body, [length + top * lean, 0.0, top])
+}
+
+/// How far the faces `made` of `b` are from a round of radius `r` rolled on `part` (the body
+/// before it), at those of 9 x 9 places on each face's surface that its trim holds: across the
+/// face the surface bends at 1/r (the worst miss, times r), and the ball's centre, r in from the
+/// surface, is r from a face of `part`, as the ball touches the faces it rolls on (the worst
+/// miss, mm). At half the places of each face or more it must be r from two of them: a contact
+/// past the end of the face it is on, as beside a mitred end, has none there to be measured to.
+/// (Not the distance from `part` as a whole: inside it, near an edge's end, the centre is nearer
+/// to the faces beyond than to those the ball rolls on.)
+fn round_misses(b: &Body, part: &Body, made: &[usize], r: f64) -> (f64, f64) {
+    use solidcore_ops::face_surface::FaceSurface;
+    let (part_record, part_order) = part.to_record().unwrap();
+    let (record, order) = b.to_record().unwrap();
+    assert!(!made.is_empty(), "r {r}");
+    let distance = |body: &Body, order: &_, f: usize, p: [f64; 3]| {
+        body.closest_to_point(order, &[f], &[], p)
+            .unwrap()
+            .unwrap()
+            .distance
+    };
+    let mut worst: (f64, f64) = (0.0, 0.0);
+    for &f in made {
+        let round = FaceSurface::of(&record, f).unwrap();
+        let [du, dv] = round.domain();
+        let (mut held, mut on_two) = (0, 0);
+        for i in 1..=9 {
+            for j in 1..=9 {
+                let at = |d: [f64; 2], k: i32| d[0] + (d[1] - d[0]) * f64::from(k) / 10.0;
+                let uv = [at(du, i), at(dv, j)];
+                let (p, n) = (round.point(uv).unwrap(), round.normal(uv).unwrap());
+                if distance(b, &order, f, p) > 1e-7 {
+                    continue; // past the face's edges
+                }
+                held += 1;
+                let k = round.principal_curvatures(uv).unwrap();
+                let bend = k
+                    .iter()
+                    .map(|k| (k.abs() - 1.0 / r).abs())
+                    .fold(f64::INFINITY, f64::min);
+                // the least two misses over the part's faces, on the side touching one closest
+                let [first, second] = [-1.0, 1.0]
+                    .map(|s| {
+                        let c = [0, 1, 2].map(|x| p[x] + s * r * n[x]);
+                        let mut off: Vec<f64> = (0..part_record.faces.len())
+                            .map(|g| (distance(part, &part_order, g, c) - r).abs())
+                            .collect();
+                        off.sort_by(f64::total_cmp);
+                        [off[0], off[1]]
+                    })
+                    .into_iter()
+                    .min_by(|a, b| a[0].total_cmp(&b[0]))
+                    .unwrap();
+                on_two += i32::from(second < 1e-9);
+                worst = (worst.0.max(bend * r), worst.1.max(first));
+            }
+        }
+        assert!(
+            held >= 20 && 2 * on_two >= held,
+            "r {r}: face {f}: {held} places on it, {on_two} with the ball on two faces"
+        );
+    }
+    worst
+}
+
+/// A tunnel whose arch runs down, tangent, into its straight sides, cut through a wall leaning
+/// 2 degrees (shaped after a part from the app). The arch and the two side edges meeting it are
+/// one tangent chain, rounded r 0.1 to 0.3 as one face, and the result is a true round. This
+/// part's rails run on smoothly, so a round over such a chain stays whole; one whose rails turn
+/// is in [`a_round_is_split_where_a_mitred_end_turns_its_rail`].
+#[test]
+fn a_round_of_an_arch_running_into_a_leaning_wall_is_a_true_round() {
+    all_fixes();
+    for r in [0.1, 0.2, 0.3] {
+        let (b, on_arch) = arch_into_a_leaning_wall();
+        let arch = solidcore_ops::pick::edges(&b, &[on_arch], 0.01)
+            .unwrap()
+            .unwrap()[0];
+        let chain = tangent_chain(&b, None, &[arch], &[], 2.0_f64.to_radians()).unwrap();
+        assert_eq!(chain.members.len(), 3, "r {r}: {chain:?}");
+        let before = volume(&b);
+        let made = blend(&b, Blend::Round, &chain.members, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("r {r}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "r {r}: {report}");
+        assert!(volume(&b) < before, "r {r}: nothing taken off");
+        let worst = round_misses(&b, &arch_into_a_leaning_wall().0, &made.made, r);
+        // (measured: 1e-13 and 1e-14 at most; rounding, with room to spare)
+        assert!(
+            worst.0 < 1e-9,
+            "r {r}: a face bends {:e} of 1/r off the round's",
+            worst.0
+        );
+        assert!(
+            worst.1 < 1e-9,
+            "r {r}: a ball centre is {:e} mm off r from the part",
+            worst.1
+        );
+    }
+}
+
+/// A bar along x, 16 wide and 10 high, its top one smooth sheet: level up to y = 0, then a
+/// parabola bending down (one quadratic, so its curvature jumps at y = 0 inside the face, a
+/// loft's), its end cut along the plane x = z tan(lean) + y tan(skew). Returns it and a point
+/// on the end's top edge.
+fn bar_with_a_bending_top(lean: f64, skew: f64) -> (Body, [f64; 3]) {
+    use solidcore_ops::{boolean::boolean, BooleanOp};
+    let line = |start: [f64; 3], end: [f64; 3]| Curve::Line { start, end };
+    let section = |x: f64| {
+        let top = Curve::Nurbs {
+            degree: 2,
+            points: vec![
+                [x, -8.0, 10.0, 1.0],
+                [x, -4.0, 10.0, 1.0],
+                [x, 4.0, 10.0, 1.0],
+                [x, 8.0, 4.0, 1.0],
+            ],
+            knots: vec![0.0, 0.0, 0.0, 0.5, 1.0, 1.0, 1.0],
+        };
+        vec![
+            top,
+            line([x, 8.0, 4.0], [x, 8.0, 0.0]),
+            line([x, 8.0, 0.0], [x, -8.0, 0.0]),
+            line([x, -8.0, 0.0], [x, -8.0, 10.0]),
+        ]
+    };
+    let bar = solidcore_ops::sweep::loft(&[section(-20.0), section(20.0)], 1, true).unwrap();
+    let (t, k) = (det::tan(lean.to_radians()), det::tan(skew.to_radians()));
+    let (y, low, high) = (-12.0, -5.0, 25.0);
+    let beyond = [
+        [y * k + low * t, y, low],
+        [60.0, y, low],
+        [60.0, y, high],
+        [y * k + high * t, y, high],
+    ];
+    let beyond: Vec<Curve> = (0..4)
+        .map(|i| line(beyond[i], beyond[(i + 1) % 4]))
+        .collect();
+    let tool = extrude(
+        &beyond,
+        [k, 1.0, 0.0],
+        24.0 * (1.0 + k * k).sqrt(),
+        0.0,
+        DraftCorner::default(),
+        true,
+    )
+    .unwrap();
+    let body = boolean(bar, tool, BooleanOp::Subtract).unwrap().unwrap();
+    (body, [10.0 * t - 4.0 * k, -4.0, 10.0])
+}
+
+/// A round along the mitred end (20 degrees) of a bar whose top bends inside one smooth face.
+/// Where the top's curvature jumps, the ball's contact on it, running across the bend at an
+/// angle, turns: the round's rail has a kink there
+/// ([`solidcore::surface::procedural_blend::ProceduralBlend::rail_creases`]). As one face the
+/// round left a body the check refuses for that kink alone, so it was refused at every radius;
+/// split at the kink it is two faces, each a true round, on a valid body.
+///
+/// With the end leaning 30 degrees instead of mitred the rail turns too, but the check takes the
+/// body as it is, so the round stays the one face it was.
+#[test]
+fn a_round_is_split_where_a_mitred_end_turns_its_rail() {
+    all_fixes();
+    for (lean, skew, r, faces) in [
+        (0.0, 20.0, 0.3, 2),
+        (0.0, 20.0, 1.0, 2),
+        (30.0, 0.0, 1.0, 1),
+    ] {
+        let at = format!("lean {lean} skew {skew} r {r}");
+        let (b, on_end) = bar_with_a_bending_top(lean, skew);
+        let edge = nearest_edge(&b, on_end);
+        let chain = tangent_chain(&b, None, &[edge], &[], 2.0_f64.to_radians()).unwrap();
+        assert_eq!(chain.members, [edge], "{at}: one edge under one face");
+        let before = volume(&b);
+        let made = blend(&b, Blend::Round, &chain.members, &[r], &[], Corners::Filled)
+            .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+        let report = b.check(CheckLevel::All).unwrap();
+        assert!(report.is_valid(), "{at}: {report}");
+        assert!(volume(&b) < before, "{at}: nothing taken off");
+        assert_eq!(made.made.len(), faces, "{at}");
+        let worst = round_misses(&b, &bar_with_a_bending_top(lean, skew).0, &made.made, r);
+        assert!(
+            worst.0 < 1e-9,
+            "{at}: a face bends {:e} of 1/r off",
+            worst.0
+        );
+        assert!(
+            worst.1 < 1e-9,
+            "{at}: a ball centre is {:e} mm off",
+            worst.1
+        );
+    }
+}
+
 /// The plate of [`a_window_rim_round_runs_through_its_near_tangent_joins`]: 240 x 10 x 160
 /// (y 0..10), a window cut through it along y whose outline, in (x, z), is two cubic splines
 /// of nine control points each on clamped uniform knots, meeting at x = 0 at z = 60 and
