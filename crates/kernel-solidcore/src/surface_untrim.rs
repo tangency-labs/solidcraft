@@ -633,8 +633,8 @@ mod tests {
 
     /// A half ring (minor radius 3, bent at radius 10) whose two ends are sewn to two holes of a
     /// 40 × 20 plate: with one hole picked, only that hole goes, though the ring is sewn to both.
-    /// The plate keeps the other hole (800 − 9π) and the ring its wall (π · 10 · 2π · 3 = 60π):
-    /// 800 + 51π. Free are the plate's four sides and the ring's end at the hole taken away; with
+    /// The plate keeps the other hole (800 − 9π) and the ring its wall (π · 10 · 2π · 3 = 60π²):
+    /// 1363.902. Free are the plate's four sides and the ring's end at the hole taken away; with
     /// the outer boundary restored, the hole kept is rebuilt too, so its rim and the ring's end
     /// there are free as well. The ring's face is the one named.
     #[test]
@@ -650,7 +650,8 @@ mod tests {
         assert!(b.is_surface() && b.face_count() == 2);
         assert_eq!((inner_loops(&b), free_edges(&b)), (2, 4), "the ring is sewn to both holes");
         let a = face_at(&b, Vec3::new(2.0, 2.0, 0.0));
-        let want = 800.0 + 51.0 * PI;
+        let ring_wall = 60.0 * PI * PI;
+        let want = 800.0 - 9.0 * PI + ring_wall;
         for (outer, free) in [(UntrimOuter::Kept, 5), (UntrimOuter::Span, 7)] {
             let (out, freed) = untrim_noted(&b, a, UntrimHoles::At(&[Vec3::new(10.0, 13.0, 0.0)]), outer, true).unwrap();
             assert_eq!(freed, vec![1 - a], "{outer:?}");
@@ -658,10 +659,10 @@ mod tests {
             let area = measure(&out).unwrap().area;
             assert!(rel(area, want) < 1e-3, "{outer:?}: {area} vs {want}"); // (measured on meshes)
         }
-        // Every hole asked for: both go, 800 + 60π.
+        // Every hole asked for: both go, 800 + 60π².
         let (out, freed) = untrim_noted(&b, a, UntrimHoles::All, UntrimOuter::Kept, true).unwrap();
         assert_eq!((freed, inner_loops(&out), free_edges(&out)), (vec![1 - a], 0, 6));
-        assert!(rel(measure(&out).unwrap().area, 800.0 + 60.0 * PI) < 1e-3);
+        assert!(rel(measure(&out).unwrap().area, 800.0 + ring_wall) < 1e-3);
     }
 
     /// Two half discs (y ≥ 10 and y ≤ 10) filling the hole, both on the plane, sewn to the square
