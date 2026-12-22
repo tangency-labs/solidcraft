@@ -690,6 +690,36 @@ fn a_range_outside_the_body_is_refused() {
     assert!(why.contains("0 mm to 30 mm"), "{why}");
 }
 
+/// What a refused stack says about lengths is in the design's own unit: the body reaches 25.4 mm along Z, which an inch
+/// design calls 1 in, and a millimetre design still says 25.4 mm.
+#[test]
+fn a_refused_stack_names_its_lengths_in_the_designs_unit() {
+    let reach = |units: &str| {
+        let mut s = mesh_session(&[boxed([0., 0., 0.], [10., 20., 25.4])]);
+        s.doc_mut().units = units.into();
+        s
+    };
+    let outside = json!({"body": "Mesh", "plane": "XY", "from": "40 mm", "to": "50 mm", "spacing": "5 mm"});
+    let many = json!({"body": "Mesh", "plane": "XY", "spacing": "0.1 mm", "max_sections": 10});
+    let mut s = reach("mm");
+    let why = refusal(&mut s, outside.clone());
+    assert!(why.contains("(40 mm to 50 mm)") && why.contains("reaches from 0 mm to 25.4 mm"), "{why}");
+    let why = refusal(&mut s, many.clone());
+    assert!(why.contains("every 0.1 mm are more than") && why.contains("a spacing of at least 2.822 mm fits"), "{why}");
+    let mut s = reach("in");
+    let why = refusal(&mut s, outside);
+    assert!(why.contains("reaches from 0 in to 1 in") && why.contains("(1.57480315 in to 1.96850394 in)") && !why.contains("mm"), "{why}");
+    let why = refusal(&mut s, many);
+    assert!(
+        why.contains("every 0.00393701 in are more than") && why.contains("a spacing of at least 0.11110236 in fits") && !why.contains("mm"),
+        "{why}"
+    );
+    let mut thin = mesh_session(&[boxed([0., 0., 0.], [10., 20., 0.0015])]);
+    thin.doc_mut().units = "in".into();
+    let why = refusal(&mut thin, json!({"body": "Mesh", "plane": "XY", "spacing": "1 mm"}));
+    assert!(why.contains("only 0.00005906 in thick") && !why.contains("mm"), "{why}");
+}
+
 /// A thin last slab runs on through the end plane only where the mesh goes on there. Two boxes
 /// (z 0…6.5 and 15…20) cut from 0.001 to 7 every 3 mm: the planes are 0.001, 3.001, 6.001 and 7,
 /// and 7 misses the mesh (in the gap). The slab of 6.001 stops at 7 (0.999 mm), not 3.999 mm on
