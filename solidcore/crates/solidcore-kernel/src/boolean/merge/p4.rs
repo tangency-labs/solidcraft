@@ -133,6 +133,10 @@ pub struct ManifoldState {
     pub primary_marks: Marks,
     /// Traversal marks of the other operand.
     pub other_marks: Marks,
+    /// The caller can refute an empty result using the original operands.
+    pub(crate) diagnose_empty: bool,
+    /// Evidence saved before deleting the faces of a possibly empty result.
+    pub(crate) empty_crossing: Option<BooleanFailure>,
 }
 
 impl Default for ManifoldState {
@@ -149,6 +153,8 @@ impl Default for ManifoldState {
             other_components: Vec::new(),
             primary_marks: Marks::default(),
             other_marks: Marks::default(),
+            diagnose_empty: false,
+            empty_crossing: None,
         }
     }
 }
@@ -3602,6 +3608,7 @@ fn editing_stages(
     operation: BooleanOperation,
     lock: &MarkLock,
     faces: &mut Faces,
+    orig_slots: [u32; 2],
 ) -> Result<bool> {
     // Mixed solid/sheet booleans deliberately retain lower-dimensional faces.
     // Record the operand contract before selection and deletion change topology.
@@ -3747,6 +3754,27 @@ fn editing_stages(
             &mut keep_wires,
         )?;
     }
+    // Keep diagnostic evidence for the existing refusal, while the faces are still present.
+    // The remaining merge can still refuse for another reason or produce a valid result.
+    let crossing = if open_loop.is_some()
+        || (state.diagnose_empty
+            && should_probe_before_delete(
+                kernels,
+                primary,
+                other,
+                solid_operands,
+                options.cookie_cutter,
+                operation,
+                faces,
+            )) {
+        match probe_operands_self_intersection(kernels, primary, other, orig_slots) {
+            Ok(crossing) => crossing,
+            Err(error) if error.is_cancelled() => return Err(error),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
     if !options.cookie_cutter && operation != BooleanOperation::ExtractSeparate {
         if matches!(
             operation,
@@ -3886,6 +3914,9 @@ fn editing_stages(
         }
     }
     if let Some(conflict) = open_loop {
+        if let Some(crossing) = crossing {
+            return Err(SolidError::boolean(OP, crossing));
+        }
         return Err(SolidError::boolean(
             OP,
             BooleanFailure::LoopLeftOpenAcrossCut {
@@ -3896,6 +3927,7 @@ fn editing_stages(
             },
         ));
     }
+    state.empty_crossing = crossing.filter(|_| primary.face_list().is_empty());
     Ok(false)
 }
 
@@ -3957,6 +3989,7 @@ fn manifold_boolean_transformed(
 ) -> Result<bool> {
     let a = operand(primary)?;
     let b = operand(other)?;
+    state.empty_crossing = None;
     kernels.primary.check_cancelled(OP)?;
     if let Some(other_kernel) = kernels.other.as_deref() {
         other_kernel.check_cancelled(OP)?;
@@ -3984,8 +4017,9 @@ fn manifold_boolean_transformed(
     // This outer scope matches sTempXfm's lifetime: every Result exit from the
     // complete operation (including imprint, extraction and deletion) first
     // leaves its mark/edit scopes, then restores only surviving operands.
+    let inverse_shift = transform.inverse_placement();
     let mut environment = (kernels, intersector, attributes, kept);
-    transform.run(
+    let outcome = transform.run(
         primary,
         other,
         &mut environment,
@@ -4016,7 +4050,203 @@ fn manifold_boolean_transformed(
                 scale_tol,
             )
         },
-    )
+    );
+    if let Some(crossing) = state.empty_crossing.as_mut() {
+        untransform_crossing(crossing, inverse_shift.as_ref());
+    }
+    match outcome {
+        Err(err) => Err(untransform_self_intersection_point(
+            err,
+            inverse_shift.as_ref(),
+        )),
+        ok => ok,
+    }
+}
+
+/// Maps the crossing point of a [`BooleanFailure::OperandSelfIntersects`] error from the
+/// temporary shifted frame back to model space when `inverse` is present.
+fn untransform_self_intersection_point(
+    err: SolidError,
+    inverse: Option<&Axis2Placement>,
+) -> SolidError {
+    let Some(crossing @ BooleanFailure::OperandSelfIntersects { .. }) = err.boolean_failure()
+    else {
+        return err;
+    };
+    let mut crossing = *crossing;
+    untransform_crossing(&mut crossing, inverse);
+    SolidError::boolean(err.operation(), crossing)
+}
+
+fn untransform_crossing(crossing: &mut BooleanFailure, inverse: Option<&Axis2Placement>) {
+    if let (BooleanFailure::OperandSelfIntersects { at, .. }, Some(inverse)) = (crossing, inverse) {
+        *at = inverse.transform_point(*at);
+    }
+}
+
+/// Maximum number of vertices tested when checking whether an about-to-be-empty solid
+/// difference/intersection would be refused as `EmptyRefuted`.
+const MAX_EMPTY_WITNESS_CHECKS: usize = 256;
+
+/// True when `editing_stages` is already guaranteed to fail on main: either `open_loop` was
+/// proved, or `delete_faces` will delete every face of `primary` (with no face of `other`
+/// kept) for a solid difference/intersection while a vertex of an operand proves material.
+#[allow(clippy::too_many_arguments)]
+fn should_probe_before_delete(
+    kernels: &BooleanKernels<'_>,
+    primary: &mut Brep,
+    other: &mut Brep,
+    solid_operands: bool,
+    cookie_cutter: bool,
+    operation: BooleanOperation,
+    faces: &Faces,
+) -> bool {
+    if !solid_operands
+        || cookie_cutter
+        || !matches!(
+            operation,
+            BooleanOperation::Difference | BooleanOperation::Intersection
+        )
+        || !faces.other_keep.is_empty()
+        || faces.delete.len() < primary.face_list().len()
+        || primary.face_list().is_empty()
+        || kernels
+            .primary
+            .cancel_token()
+            .is_some_and(crate::kernel::CancelToken::counts_polls)
+        || kernels
+            .other()
+            .cancel_token()
+            .is_some_and(crate::kernel::CancelToken::counts_polls)
+    {
+        return false;
+    }
+    let delete_set: BTreeSet<FaceId> = faces.delete.iter().copied().collect();
+    if !primary.face_list().iter().all(|f| delete_set.contains(f)) {
+        return false;
+    }
+    empty_result_refuted_by_vertex(kernels, primary, other, operation).unwrap_or(false)
+}
+
+/// Checks whether a vertex of `primary` (or `other` for intersection) lies strictly on the
+/// kept side of the other operand, matching `solidcore-ops`'s `EmptyRefuted` condition.
+fn empty_result_refuted_by_vertex(
+    kernels: &BooleanKernels<'_>,
+    primary: &mut Brep,
+    other: &mut Brep,
+    operation: BooleanOperation,
+) -> Result<bool> {
+    let want_solid = operation == BooleanOperation::Intersection;
+    if vertex_on_side(kernels.primary, primary, kernels.other(), other, want_solid)? {
+        return Ok(true);
+    }
+    if want_solid {
+        return vertex_on_side(kernels.other(), other, kernels.primary, primary, true);
+    }
+    Ok(false)
+}
+
+fn vertex_on_side(
+    from_k: &Kernel,
+    from: &Brep,
+    against_k: &Kernel,
+    against: &mut Brep,
+    want_solid: bool,
+) -> Result<bool> {
+    let body_tol = crate::geom::tol::brep_zone_tol_3d(
+        from_k,
+        from,
+        crate::geom::tol::SmallTopoType::NormalSize,
+    );
+    let query = BrepQuery::of_brep(against);
+    for &v in from.vertex_list().iter().take(MAX_EMPTY_WITNESS_CHECKS) {
+        against_k.check_cancelled(OP)?;
+        let Ok(vd) = from.vertex(v) else {
+            continue;
+        };
+        let tol = if vd.tolerance.is_finite() && vd.tolerance > 0.0 {
+            crate::geom::tol::zone_tol3d(from_k, vd.tolerance).max(body_tol)
+        } else {
+            body_tol
+        };
+        let located = ignored(against_k.with_held_trim_raise_ref(|k| {
+            p1::classify_point_editing_disabled(k, &query, against, vd.point, tol, true)
+        }))?;
+        if let Some(c) = located {
+            if c.point_class() == PointClassType::Region {
+                if let Some(EntityRef::Region(r)) = c.object() {
+                    let is_void = void(against, r)?;
+                    let is_solid = is_void == 0;
+                    let is_outside = is_void == 1;
+                    if (want_solid && is_solid) || (!want_solid && is_outside) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Runs the bounded non-adjacent face self-intersection probe on `primary` then `other` (with
+/// `editing_enabled` temporarily cleared so face trim queries succeed). The scratch copies
+/// keep any trim edits made by the query away from the work the merge still has to do.
+fn probe_operands_self_intersection(
+    kernels: &BooleanKernels<'_>,
+    primary: &Brep,
+    other: &Brep,
+    [primary_orig_slots, other_orig_slots]: [u32; 2],
+) -> Result<Option<BooleanFailure>> {
+    use crate::query::self_intersection::{
+        face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions,
+        DEFAULT_MAX_PAIR_TESTS,
+    };
+
+    const MAX_FOCUS_BOXES: usize = 64;
+    let mut primary = primary.clone_for_trial_keeping_definitions()?;
+    let mut other = other.clone_for_trial_keeping_definitions()?;
+    primary.set_editing_enabled(false);
+    other.set_editing_enabled(false);
+
+    let focus_primary = kernels.other().with_diagnostic_query(|query| {
+        face_boxes(query, &other, Some(other_orig_slots), MAX_FOCUS_BOXES)
+    })?;
+    let focus_other = kernels.primary.with_diagnostic_query(|query| {
+        face_boxes(query, &primary, Some(primary_orig_slots), MAX_FOCUS_BOXES)
+    })?;
+    for (kernel, operand, original_slots, focus, in_other) in [
+        (
+            &*kernels.primary,
+            &mut primary,
+            primary_orig_slots,
+            focus_primary,
+            false,
+        ),
+        (
+            kernels.other(),
+            &mut other,
+            other_orig_slots,
+            focus_other,
+            true,
+        ),
+    ] {
+        let options = SelfIntersectionProbeOptions::default()
+            .with_max_pair_tests(DEFAULT_MAX_PAIR_TESTS)
+            .with_max_face_slot(Some(original_slots))
+            .with_focus_boxes(focus);
+        if let Some(hit) = kernel
+            .with_diagnostic_query(|query| find_non_adjacent_crossing(query, operand, &options))?
+        {
+            let [face_a, face_b] = hit.faces();
+            return Ok(Some(BooleanFailure::OperandSelfIntersects {
+                face_a,
+                face_b,
+                in_other,
+                at: hit.point(),
+            }));
+        }
+    }
+    Ok(None)
 }
 
 /// One move of the temporary scope's operand `brep` (`is_other`): the shift, `Transform(sXfm)`
@@ -4087,6 +4317,10 @@ fn manifold_boolean_translated(
     kernels.doing_boolean(true);
     let edit_a = a.editing_enabled();
     let edit_b = b.editing_enabled();
+    let orig_slots = [
+        u32::try_from(a.faces().slot_count()).unwrap_or(u32::MAX),
+        u32::try_from(b.faces().slot_count()).unwrap_or(u32::MAX),
+    ];
     a.set_editing_enabled(true);
     b.set_editing_enabled(true);
     let mut local_lock = MarkLock::unbound();
@@ -4127,6 +4361,7 @@ fn manifold_boolean_translated(
         operation,
         lock,
         &mut faces,
+        orig_slots,
     );
     if matches!(result, Ok(true)) {
         // Clear() disables restoring the other's editing flag. Deletion and
