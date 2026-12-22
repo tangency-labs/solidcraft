@@ -1087,6 +1087,7 @@ pub fn solid_gap(
         ));
     }
     k.check_cancelled(CALL)?;
+    let _exact = NetScope::exact(k);
     // The face boxes used to choose an origin can miss the interior of a
     // ruled face. Only the enclosing ray boxes can rule out containment.
     let enclosing = |body: &Brep| -> Result<_> {
