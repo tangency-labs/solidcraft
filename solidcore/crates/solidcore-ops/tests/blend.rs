@@ -2229,7 +2229,7 @@ enum RibBack {
     Curved,
     /// The cylinder of radius 55 along x, within the rib, its axis at `RIB_DOME_AXIS`.
     Domed,
-    /// The plane rising at 10 degrees.
+    /// The plane rising at 20 degrees.
     Ramp,
 }
 
@@ -2252,7 +2252,7 @@ impl RibBack {
                 az + ((55.0 - d).powi(2) - (y - ay).powi(2)).sqrt()
             }
             Self::Ramp => {
-                let (sin, cos) = det::sin_cos(PI / 18.0);
+                let (sin, cos) = det::sin_cos(PI / 9.0);
                 20.0 + ((32.0 - y) * sin - d) / cos
             }
         }
@@ -2270,7 +2270,7 @@ impl RibBack {
                 ay + (55.0_f64.powi(2) - (z - az).powi(2)).sqrt()
             }
             Self::Ramp => {
-                let (sin, cos) = det::sin_cos(PI / 18.0);
+                let (sin, cos) = det::sin_cos(PI / 9.0);
                 32.0 - (z - 20.0) * cos / sin
             }
         }
@@ -2360,7 +2360,7 @@ fn rib_with_foot_rounds(back: RibBack) -> (Body, [usize; 7]) {
 ///
 /// The volume removed is the part no ball of radius `r` inside the body reaches, integrated
 /// without the kernel over columns of the body (midpoint rule at steps 0.04, 0.02, 0.01 and
-/// 0.005, the error falling by 2^1.5 at each halving, extrapolated): good to 1e-4.
+/// 0.005, the error falling by 2^1.5 at each halving, extrapolated): good to 2e-5.
 #[test]
 fn rounds_past_a_foot_round_that_runs_out_on_a_rib_end_on_one_ball() {
     all_fixes();
@@ -2368,23 +2368,28 @@ fn rounds_past_a_foot_round_that_runs_out_on_a_rib_end_on_one_ball() {
         (RibBack::Curved, 0.5, 4.179_43),
         (RibBack::Curved, 1.0, 16.614_24),
         (RibBack::Curved, 1.4, 32.382_88),
+        // as thick as the foot round, which the ball rolls on from outside
+        (RibBack::Curved, 2.0, 65.514_27),
         (RibBack::Domed, 0.5, 3.478_70),
         (RibBack::Domed, 1.0, 13.783_32),
         (RibBack::Domed, 1.4, 26.771_00),
-        (RibBack::Ramp, 1.0, 11.843_59),
-        // as thick as the foot round, which the ball rolls on from outside
-        (RibBack::Ramp, 2.0, 43.285_73),
+        (RibBack::Domed, 2.0, 53.797_16),
+        (RibBack::Ramp, 1.0, 13.779_86),
+        (RibBack::Ramp, 2.0, 53.388_75),
     ] {
         let what = format!("{back:?}, r {r}");
         let (b, edges) = rib_with_foot_rounds(back);
         let before = volume(&b);
+        assert_eq!(b.counts().unwrap(), [12, 28, 18], "{what}");
         let made = blend(&b, Blend::Round, &edges, &[r], &[], Corners::Filled)
             .unwrap_or_else(|e| panic!("{what}: {e:?}"));
+        // seven rounds and the two corners' torus and ball
+        assert_eq!(b.counts().unwrap(), [12 + 7 + 4, 53, 32], "{what}");
         assert_eq!(made.dropped, vec![false; edges.len()], "{what}");
         assert!(made.holes.is_empty(), "{what}");
         assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{what}");
         let got = before - volume(&b);
-        assert!((got - removed).abs() < 1e-3, "{what}: {got} removed");
+        assert!((got - removed).abs() < 1e-4, "{what}: {got} removed");
 
         let z = back.height(32.0 - r, r);
         let x = 8.0 - ((2.0 + r).powi(2) - (22.0 - z).powi(2)).sqrt();
