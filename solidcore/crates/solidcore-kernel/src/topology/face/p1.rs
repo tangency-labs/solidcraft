@@ -1459,6 +1459,30 @@ pub fn set_surface(
     store_surface(k, b, f, this, surface, delete_current)
 }
 
+/// The face's surface replaced by `surface`, which is the face's surface at the same
+/// parameters over the face's box and only reaches further (a continuation keeping its
+/// parameters with a source bound of 0, `Surface::extended_sides_keeping_parameters`), with no
+/// notification: nothing the face's loops, edge uses and vertex uses keep about the surface
+/// (their UV trim curves, gaps and tolerances) changes, so nothing is dropped. The face's
+/// domain stays the box it had: the face covers what it covered, and a face marked
+/// rectangularly trimmed (its domain read as its bounds) stays true. Not upstream.
+///
+/// # Errors
+///
+/// [`SolidError::NotFound`] for a dangling id; [`SolidError::Unported`] from making the NURB.
+pub fn set_surface_continued(
+    k: &Kernel,
+    b: &mut Brep,
+    f: FaceId,
+    this: ObjectRef,
+    surface: Surface,
+) -> Result<()> {
+    let domain = b.face(f)?.uv_domain;
+    store_surface(k, b, f, this, surface, true)?;
+    b.face_mut(f)?.uv_domain = domain;
+    Ok(())
+}
+
 /// [`set_surface`] notified through the caller's `env`: `SM_NO_CHANGE_GEOMETRY` carries
 /// `surface_refs` (the new and the old surface's identities, `None` for a surface
 /// without one) as its first and third data arguments; the second

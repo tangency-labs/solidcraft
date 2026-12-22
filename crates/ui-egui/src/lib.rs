@@ -1021,6 +1021,9 @@ pub struct SolveApp {
     pub(crate) panel_layout_preferences: panel_runtime::PanelLayoutPreferences,
     pub blur: blur::State,
     pub(crate) blur_session: blur::Session,
+    /// Draws the still drawing sheet once into a texture on the window's GPU (#32723): None without a
+    /// device, or where the window's target is sRGB.
+    pub(crate) mesh_pictures: Option<gpu::mesh_picture::MeshPictures>,
     pub(crate) viewport_status: ui_kit::StatusPresentation,
     pub(crate) viewport_status_fixture: viewport_status_fixture::Fixture,
     pub(crate) forms_prototype: Box<forms_prototype::State>,
@@ -1652,6 +1655,7 @@ impl SolveApp {
             panel_layout_preferences: panel_runtime::PanelLayoutPreferences::default(),
             viewport_status: Default::default(),
             blur: Default::default(),
+            mesh_pictures: None,
             blur_session: Default::default(),
             viewport_status_fixture: Default::default(),
             forms_prototype: Default::default(),
@@ -2041,6 +2045,8 @@ impl SolveApp {
     /// views uploaded went with the old device, so their scenes are built again now and wait in
     /// their upload slots until the new pipelines take them ([`Self::adopt_wgpu`]).
     pub fn device_replaced(&mut self) {
+        // Its pictures were drawn on the old device: the sheet paints its meshes until the new one.
+        self.mesh_pictures = None;
         documents::forget_view_uploads(self);
         self.view_windows.forget_uploads();
         self.viewport.gpu_preparing = true;
@@ -2061,6 +2067,9 @@ impl SolveApp {
         if built.msaa_fallback {
             self.msaa_compatibility = true;
         }
+        // Both runners make the window's renderer with egui-wgpu's default options but for its
+        // samples (own_runner.rs, eframe), which a picture doesn't take.
+        self.mesh_pictures = gpu::mesh_picture::MeshPictures::new(rs, egui_wgpu::RendererOptions::default());
         let (installed, stats, tess_ready) = solidcraft_viewport_egui::adopt(rs, built.built);
         self.viewport.gpu = Some(installed);
         self.viewport.gpu_preparing = false;
@@ -2922,6 +2931,14 @@ impl SolveApp {
                         }
                     } else {
                         self.ui.show_grid = v.get("on").and_then(Value::as_bool).unwrap_or(!self.ui.show_grid);
+                    }
+                }
+                "view.quick_measure" => {
+                    self.preferences.quick_measure = v.get("on").and_then(Value::as_bool).unwrap_or(!self.preferences.quick_measure);
+                    // A command commits this setting independently of Preferences. The Graphics
+                    // tile edits the live draft only. Cancel and automatic saves use this snapshot.
+                    if let Some(snapshot) = self.prefs_window.shell.snapshot_mut() {
+                        snapshot.prefs.quick_measure = self.preferences.quick_measure;
                     }
                 }
                 "view.ground_shadow" if v.get("mode").is_none() => {
@@ -3916,6 +3933,13 @@ impl SolveApp {
             }
             _ => {}
         }
+        // Set Current View as Home captures the on-screen camera, like the ViewCube menu's
+        // `ui.setHome` action (#35165), leaving the active tool and ribbon tab untouched.
+        // Programmatic `view.set_home` still takes an explicit camera.
+        if id == "view.set_home" {
+            view_gizmo::set_home(self);
+            return;
+        }
         // A display toggle leaves the current modelling tool and camera in place, and the ribbon
         // where it is: F6, the navigation bar and the navigator never went through `start`, so
         // command search and the VIEW tab's menus must not move the tab either (#10540).
@@ -3931,6 +3955,7 @@ impl SolveApp {
                 | "view.spin"
                 | "view.wireframe"
                 | "view.grid"
+                | "view.quick_measure"
                 | "view.ground_shadow"
                 | "view.navigation_bar"
                 | "view.browser"
@@ -6634,6 +6659,7 @@ impl SolveApp {
         self.synthetic_input(raw);
         finite_input(raw);
         self.hold_click_after_typing(raw);
+        self.hold_second_primary_gesture(raw);
         self.held_click.extend(later);
         issue_report::hold_input(self, raw);
         self.pointers.hold_tool_tap(!self.held_click.is_empty() || raw.events.iter().any(issue_report::typing));
@@ -6670,6 +6696,30 @@ impl SolveApp {
                 self.held_pen_release = self.pen_release.take();
                 self.held_pen_line_press = self.viewport.pen_line_press.take();
             }
+        }
+    }
+
+    /// With the Dimension tool on, a frame takes one whole Primary gesture: a press that follows
+    /// a Primary release in the same frame (a slow frame) waits for the next frame, with the
+    /// events after it. Each value drag is then handled in its own frame, in order, and its press
+    /// is matched against the values as the frame before drew them: two drags batched in one
+    /// frame were paired press to release out of order, and the second press was matched against
+    /// where the first value had been before it moved (#29997 review).
+    fn hold_second_primary_gesture(&mut self, raw: &mut egui::RawInput) {
+        if !self.held_click.is_empty() || !self.tool.as_ref().is_some_and(|t| t.kind == tools::Kind::Dimension) {
+            return;
+        }
+        let mut released = false;
+        let second = raw.events.iter().position(|e| match e {
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: true, .. } => released,
+            egui::Event::PointerButton { button: egui::PointerButton::Primary, pressed: false, .. } => {
+                released = true;
+                false
+            }
+            _ => false,
+        });
+        if let Some(i) = second {
+            self.held_click = raw.events.split_off(i);
         }
     }
 
@@ -6808,6 +6858,10 @@ impl SolveApp {
     /// Lay out the whole window.
     pub fn ui(&mut self, ui: &mut egui::Ui) {
         frame_watch::ui_begins(self);
+        // Each drawing asks for its rings again: a layout re-pass whose pointer moved to another
+        // row asks for that row's face alone, not both ([`refused_part::next_frame`]).
+        self.viewport.refused_ring_drawn = true;
+        self.viewport.refused_ring_next.clear();
         let host = self.view_windows.current_window();
         let opening_host = self.view_windows.opening_host(Some(host));
         plugins::tick(self, ui.ctx(), false);
@@ -7873,6 +7927,7 @@ const STARTED_WITH_VALUES: &[&str] = &[
     "view.perspective",
     "view.render_focus",
     "view.scale_bar",
+    "view.set_home",
     "view.shots_strip",
 ];
 

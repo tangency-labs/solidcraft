@@ -1255,23 +1255,33 @@ fn a_closed_spline_bounded_by_a_vertex_at_its_pole_is_the_whole_surface() {
     let around = [[1.0, 0.0], [1.0, 1.0], [0.0, 1.0], [-1.0, 1.0], [-1.0, 0.0], [-1.0, -1.0], [0.0, -1.0], [1.0, -1.0], [1.0, 0.0]];
     let up = [[0.0, -1.0], [1.0, -1.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
     let weight = |k: usize| if k.is_multiple_of(2) { 1.0 } else { FRAC_1_SQRT_2 };
-    let ellipsoid = |w: &mut W, row_weight: &dyn Fn(usize, usize) -> f64| {
+    let solid_weighted = |at: &[V], swap: bool, row_weight: &dyn Fn(usize, usize) -> f64| {
+        let mut w = W::default();
         let mut rows = Vec::new();
         let mut weights = Vec::new();
-        for (i, [x, y]) in around.iter().enumerate() {
-            let pts: Vec<u64> = up.iter().map(|[r, z]| w.pt([a * x * r, a * y * r, c * z])).collect();
+        let (nu, nv, flags, mult, knots) = if swap {
+            (up.len(), around.len(), ".F.,.T.", "(3,2,3),(3,2,2,2,3)", "(0.,1.,2.),(0.,1.,2.,3.,4.)")
+        } else {
+            (around.len(), up.len(), ".T.,.F.", "(3,2,2,2,3),(3,2,3)", "(0.,1.,2.,3.,4.),(0.,1.,2.)")
+        };
+        for u in 0..nu {
+            let mut pts = Vec::new();
+            let mut ws = Vec::new();
+            for v in 0..nv {
+                let (i, j) = if swap { (v, u) } else { (u, v) };
+                let [x, y] = around[i];
+                let [r, z] = up[j];
+                pts.push(w.pt([a * x * r, a * y * r, c * z]));
+                ws.push(real(row_weight(i, j)));
+            }
             rows.push(format!("({})", list(&pts)));
-            weights.push(format!("({})", (0..up.len()).map(|j| real(row_weight(i, j))).collect::<Vec<_>>().join(",")));
+            weights.push(format!("({})", ws.join(",")));
         }
-        w.add(format!(
-            "(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,2,({}),.UNSPECIFIED.,.T.,.F.,.F.)B_SPLINE_SURFACE_WITH_KNOTS((3,2,2,2,3),(3,2,3),(0.,1.,2.,3.,4.),(0.,1.,2.),.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE())",
+        let surface = w.add(format!(
+            "(BOUNDED_SURFACE()B_SPLINE_SURFACE(2,2,({}),.UNSPECIFIED.,{flags},.F.)B_SPLINE_SURFACE_WITH_KNOTS({mult},{knots},.UNSPECIFIED.)GEOMETRIC_REPRESENTATION_ITEM()RATIONAL_B_SPLINE_SURFACE(({}))REPRESENTATION_ITEM('')SURFACE())",
             rows.join(","),
             weights.join(",")
-        ))
-    };
-    let solid_weighted = |at: &[V], row_weight: &dyn Fn(usize, usize) -> f64| {
-        let mut w = W::default();
-        let surface = ellipsoid(&mut w, row_weight);
+        ));
         let bounds: Vec<u64> = at
             .iter()
             .map(|&p| {
@@ -1280,24 +1290,26 @@ fn a_closed_spline_bounded_by_a_vertex_at_its_pole_is_the_whole_surface() {
                 w.add(format!("FACE_BOUND('',#{l},.T.)"))
             })
             .collect();
-        let face = w.face(&bounds, surface, true);
+        let face = w.face(&bounds, surface, !swap);
         let shell = closed_shell(&mut w, &[face]);
         let solid = w.add(format!("MANIFOLD_SOLID_BREP('ellipsoid',#{shell})"));
         w.file(&[solid])
     };
-    let solid = |at: &[V]| solid_weighted(at, &|i, j| weight(i) * weight(j));
     let (south, north) = ([0.0, 0.0, -c], [0.0, 0.0, c]);
-    let expected = 4.0 / 3.0 * PI * a * a * c;
-    for at in [vec![south], vec![north], vec![south, north]] {
-        let s = one_solid(&solid(&at));
-        assert_eq!(counts(&s.brep), [2, 1, 1, 1, 2], "{at:?}");
-        let (volume, check) = volume_and_check(&s);
-        assert!((volume - expected).abs() < 1e-6 * expected, "{at:?}: {volume} against {expected}");
-        assert!(check.is_valid(), "{at:?}: {check:?}");
+    for swap in [false, true] {
+        let solid = |at: &[V]| solid_weighted(at, swap, &|i, j| weight(i) * weight(j));
+        let expected = 4.0 / 3.0 * PI * a * a * c;
+        for at in [vec![south], vec![north], vec![south, north], vec![]] {
+            let s = one_solid(&solid(&at));
+            assert_eq!(counts(&s.brep), [2, 1, 1, 1, 2], "{at:?}");
+            let (volume, check) = volume_and_check(&s);
+            assert!((volume - expected).abs() < 1e-6 * expected, "{at:?}: {volume} against {expected}");
+            assert!(check.is_valid(), "{at:?}: {check:?}");
+        }
+        let r = read_solids(&solid(&[[a, 0.0, 0.0]]));
+        assert!(r.solids.is_empty());
+        assert!(r.failures.iter().any(|f| f.message.contains("a face without an edge loop")), "{:?}", r.failures);
     }
-    let r = read_solids(&solid(&[[a, 0.0, 0.0]]));
-    assert!(r.solids.is_empty());
-    assert!(r.failures.iter().any(|f| f.message.contains("a face without an edge loop")), "{:?}", r.failures);
     // The first line's weights 1e-310, the last's 5e8 and 8e8 (each in the reader's range):
     // their ratios overflow.
     let apart = |i: usize, j: usize| match i {
@@ -1311,7 +1323,7 @@ fn a_closed_spline_bounded_by_a_vertex_at_its_pole_is_the_whole_surface() {
         }
         _ => weight(i) * weight(j),
     };
-    let r = read_solids(&solid_weighted(&[south], &apart));
+    let r = read_solids(&solid_weighted(&[south], false, &apart));
     assert!(r.solids.is_empty(), "a surface whose ends' weights are in no common ratio is not closed");
     assert!(r.failures.iter().any(|f| f.message.contains("a face without an edge loop")), "{:?}", r.failures);
 }
@@ -4102,6 +4114,33 @@ fn a_surface_model_of_open_shells_is_a_sheet() {
     let s = one_solid(&w.file(&[model]));
     assert!(!s.sheet);
     assert_eq!(counts(&s.brep), [2, 1, 6, 12, 8]);
+}
+
+/// A surface model of one closed shell, in a file SolidCraft wrote (its FILE_NAME preprocessor
+/// version), is a closed surface: the shell bounds a region of its own, and that region is empty
+/// (void), so the body holds no material (#35269). In another system's file the same model is
+/// the solid the shell encloses, as other systems read it and as before. Beside an open shell, a
+/// closed shell is a solid body of its own either way
+/// ([`a_closed_shell_beside_open_shells_reads_each_open_shell_as_a_sheet`]).
+#[test]
+fn a_surface_model_of_a_closed_shell_is_a_closed_surface_only_in_our_own_file() {
+    let mut w = W::default();
+    let faces = box_faces(&mut w, [0.0; 3], [1.0; 3], BoxStyle::default(), &mut |_, _| Vec::new());
+    let closed = closed_shell(&mut w, &faces);
+    let model = w.add(format!("SHELL_BASED_SURFACE_MODEL('skin',(#{closed}))"));
+    let foreign = w.file(&[model]);
+    let s = one_solid(&foreign);
+    assert!(!s.sheet);
+    assert_eq!(counts(&s.brep), [2, 1, 6, 12, 8]);
+    assert_eq!(s.brep.regions.len(), 2);
+    assert!(!s.brep.regions[1].void, "another system's closed shell is a solid: {:?}", s.brep.regions);
+    let mut own = foreign.clone();
+    own.preprocessor = crate::write::product::PREPROCESSOR.into();
+    let s = one_solid(&own);
+    assert!(s.sheet);
+    assert_eq!(counts(&s.brep), [2, 1, 6, 12, 8]);
+    assert_eq!(s.brep.regions.len(), 2);
+    assert!(s.brep.regions[1].void, "our closed surface's inside is empty: {:?}", s.brep.regions);
 }
 
 /// A solid with a void read with a face of its outer shell left out ([`read_solid_without`],

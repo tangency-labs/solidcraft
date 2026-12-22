@@ -1105,17 +1105,7 @@ fn merge_boolean_with_driver(
     method: MergeMethod,
     driver: crate::boolean::merge::p3::DependencyMerge,
 ) -> Result<MergeOutcome> {
-    use crate::geom::tol::{MODEL_SIZE_ESTIMATE, UNINIT_TOL, USE_DEFAULT, ZONE_TOL_3D};
-
-    struct RestoreZone<'a> {
-        kernel: &'a mut Kernel,
-        previous: f64,
-    }
-    impl Drop for RestoreZone<'_> {
-        fn drop(&mut self) {
-            self.kernel.tolerances.zone_tol_3d = self.previous;
-        }
-    }
+    use crate::geom::tol::{MODEL_SIZE_ESTIMATE, USE_DEFAULT, ZONE_TOL_3D};
 
     // A model with its own finer scale can supply the scale of a default operand
     // that cuts it. Leave the sizing of two default operands to the caller.
@@ -1130,6 +1120,85 @@ fn merge_boolean_with_driver(
         && k.tolerances.zone_tol_3d == ZONE_TOL_3D
     {
         crate::boolean::operand_tolerances::size_default_peer(k, &mut brep1, &mut brep2)?;
+    }
+
+    // Only snapshot operands when one carries a sub-default tolerance strictly finer than the
+    // other's: ordinary booleans pay no snapshot cost, and only a `FaceLoopsTouch` refusal
+    // retries after tightening the coarser operand to the finer one's tolerance.
+    let retry_backup = if crate::boolean::operand_tolerances::has_sub_default_finer(&brep1, &brep2)
+    {
+        let ub = k.upstream_ub_passed.clone();
+        match (brep1.snapshot(), brep2.snapshot()) {
+            (Ok(s1), Ok(s2)) => Some((s1, s2, ub, driver.fresh_copy())),
+            (Err(e), _) | (_, Err(e)) if e.is_unported_or_cancelled() => return Err(e),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    match run_merge_boolean_with_driver(k, brep1, brep2, operation, options, method, driver) {
+        Ok(res) => Ok(res),
+        Err(err)
+            if matches!(err.boolean_failure(), Some(BooleanFailure::FaceLoopsTouch))
+                && retry_backup.is_some() =>
+        {
+            let Some((s1, s2, ub, retry_driver)) = retry_backup else {
+                return Err(err);
+            };
+            k.upstream_ub_passed = ub;
+            let mut retry1 = Brep::new();
+            retry1.restore(s1);
+            let mut retry2 = Brep::new();
+            retry2.restore(s2);
+            if crate::boolean::operand_tolerances::tighten_coarse_to_sub_default_finer(
+                k,
+                &mut retry1,
+                &mut retry2,
+            )? {
+                match run_merge_boolean_with_driver(
+                    k,
+                    retry1,
+                    retry2,
+                    operation,
+                    options,
+                    method,
+                    retry_driver,
+                ) {
+                    Ok(res) => return Ok(res),
+                    Err(retry_err) if retry_err.is_unported_or_cancelled() => {
+                        return Err(retry_err);
+                    }
+                    Err(_) => {}
+                }
+            }
+            Err(err)
+        }
+        Err(err) => Err(err),
+    }
+}
+
+/// Runs one attempt of [`merge_boolean_with_driver`] under its zone-tolerance and trim-refit
+/// scopes.
+fn run_merge_boolean_with_driver(
+    k: &mut Kernel,
+    brep1: Brep,
+    brep2: Brep,
+    operation: BooleanOperation,
+    options: Option<MergeOptions>,
+    method: MergeMethod,
+    driver: crate::boolean::merge::p3::DependencyMerge,
+) -> Result<MergeOutcome> {
+    use crate::geom::tol::{UNINIT_TOL, USE_DEFAULT};
+
+    struct RestoreZone<'a> {
+        kernel: &'a mut Kernel,
+        previous: f64,
+    }
+    impl Drop for RestoreZone<'_> {
+        fn drop(&mut self) {
+            self.kernel.tolerances.zone_tol_3d = self.previous;
+        }
     }
 
     // Curve intersection and trim classification use the kernel's zone for
