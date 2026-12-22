@@ -255,7 +255,6 @@ pub fn hull_round_axis(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::interval::Interval as I;
 
     const Z: [f64; 3] = [0.0, 0.0, 1.0];
 
@@ -263,7 +262,7 @@ mod tests {
         RadiusBand {
             origin: [0.0; 3],
             axis,
-            range: I { lo, hi },
+            range: crate::interval::Interval { lo, hi },
         }
     }
 
