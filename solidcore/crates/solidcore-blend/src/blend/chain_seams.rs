@@ -152,9 +152,9 @@ pub fn sphere_seam_turns_off_chain(
 /// the widest gap the face's vertices leave round the axis: there it crosses the face's edges
 /// between their vertices, as a seam that meets a round's edge in its middle (a tangent seam,
 /// which the session builds). The turn splits the edges it crosses ([`turn_seams`]); the caller
-/// adds the chain's pieces to the chain. A sphere takes no turn where such a corner lies on its
-/// axis (a pole, tangency-labs/solidcraft#36573): the seam ends there at every angle, so the turn
-/// cannot take it off the corner, and only puts it into the middle of one of the rounds there.
+/// adds the chain's pieces to the chain. A sphere takes no turn where a vertex of the chain lies
+/// on its axis (a pole, tangency-labs/solidcraft#36573): a seam ends there at every angle, so one
+/// that stopped short of it at another corner would be turned onto it, into the middle of a round.
 /// Nor where that gap is under twice
 /// [`SEAM_CLEARANCE_DEG`], or another face lies on the turned sphere already. A seam through
 /// a vertex of two edges besides it (a round's edge split at the seam) is not a corner and
@@ -200,8 +200,9 @@ pub fn sphere_seam_turns_off_corners(
         for &e in &edges {
             let (start, end) = edge::start_end_vertices(b, e)?;
             for v in [start, end].into_iter().flatten() {
-                if let Some(a) = angle_about(&position, vertex::point(b, v)?) {
-                    windows.push((a, 0.0));
+                match angle_about(&position, vertex::point(b, v)?) {
+                    Some(a) => windows.push((a, 0.0)),
+                    None => corner_on_axis |= chain_vertices.contains(&v),
                 }
             }
             if chain.contains(&e)
@@ -217,10 +218,8 @@ pub fn sphere_seam_turns_off_corners(
                 }
             }
             for v in [start, end].into_iter().flatten() {
-                if chain_vertices.contains(&v) && vertex::edges(b, v, None)?.len() >= 4 {
-                    seam_at_corner = true;
-                    corner_on_axis |= angle_about(&position, vertex::point(b, v)?).is_none();
-                }
+                seam_at_corner |=
+                    chain_vertices.contains(&v) && vertex::edges(b, v, None)?.len() >= 4;
             }
         }
         if !seam_at_corner || corner_on_axis {

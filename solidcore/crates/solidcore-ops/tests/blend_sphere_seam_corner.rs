@@ -18,7 +18,7 @@
 
 mod common;
 
-use common::{edge_at, kernel_copy, volume};
+use common::{all_fixes, edge_at, kernel_copy, volume};
 use solidcore::topology::edge;
 use solidcore_ops::affine::rotation;
 use solidcore_ops::boolean::boolean;
@@ -97,11 +97,12 @@ fn a_corner_on_the_spheres_seam_rounds_as_one_off_it() {
     );
 }
 
-/// The sphere r 50 at the origin and the box 20 x 20 x 75 from it along +Z, joined, the pair
+/// The sphere r 50 at the origin and the box 20 x 20 x 75 from it along +Z, joined, the box
 /// turned about X by `turn` degrees before the join (the sphere's axis stays on Z, so at 0 the
 /// box's upright edge leaves the sphere at its pole, at -90 on its equator); the three edges that
-/// meet where it does rounded `r`.
+/// meet where it does rounded `r`, with every fix on as the app runs.
 fn corner_rounded(turn: f64, r: f64) -> Body {
+    all_fixes();
     let sphere = make_sphere([0.0; 3], 50.0).unwrap();
     let bx = make_box([0.0; 3], [20.0, 20.0, 75.0]).unwrap();
     let a = turn.to_radians();
@@ -124,18 +125,23 @@ fn corner_rounded(turn: f64, r: f64) -> Body {
     b
 }
 
-/// A corner on the sphere's pole (tangency-labs/solidcraft#36573). The seam ends at the pole
-/// whichever way the sphere is turned about its axis, so no turn takes it off that corner; turned,
-/// it ran into the middle of the round beside the corner, whose patch came out 14.74 mm^2 of
-/// 47.82 (the volume 11.64 mm^3 too large at r 4). The same solid with the corner on the equator,
-/// off the seam, is that solid turned: the same volume and area.
+/// A corner on the sphere's pole (tangency-labs/solidcraft#36573). The seam stops short of it, at
+/// the box's next corner, and every seam ends at the pole: turned off that next corner, it ran
+/// into the middle of the round beside the pole, whose corner patch came out 14.74 mm^2 of 47.82
+/// (the volume 11.64 mm^3 too large at r 4). A sphere is the same all round, so the box leaving it
+/// on the equator, off the seam, gives the same volume and area. The volumes named are 0.69.0's,
+/// which it gives with the corner on the pole, on +Y, -Y and -X alike.
 #[test]
 fn a_corner_on_the_spheres_pole_rounds_as_one_on_its_equator() {
-    for r in [2.0, 4.0, 6.0] {
+    for (r, want) in [(2.0, 534721.2328), (4.0, 534750.2516), (6.0, 534787.6033)] {
         let (pole, equator) = (corner_rounded(0.0, r), corner_rounded(-90.0, r));
         let (v, w) = (volume(&pole), volume(&equator));
-        assert!((v - w).abs() <= 1e-7 * v, "r {r}: volume {v} vs {w}");
+        assert!((v - w).abs() <= 1e-7 * w, "r {r}: volume {v} vs {w}");
+        assert!(
+            (w - want).abs() <= 1e-7 * want,
+            "r {r}: volume {w} vs {want}"
+        );
         let (a, c) = (area(&pole), area(&equator));
-        assert!((a - c).abs() <= 1e-6 * a, "r {r}: area {a} vs {c}");
+        assert!((a - c).abs() <= 1e-6 * c, "r {r}: area {a} vs {c}");
     }
 }
