@@ -275,9 +275,66 @@ fn an_inset_that_would_reach_the_edges_and_bad_inputs_are_refused() {
     assert!(e.to_string().contains("not supported yet"), "{e}");
 }
 
+/// Small sheets with slanted edges, whose offsets run out of the plane's own box near the corners:
+/// each inset is the polygon with every side moved in. A 10 x 7.5 right triangle (inscribed
+/// circle 2.5) inset 1 is the triangle 0.6 its size, 37.5 x 0.36 = 13.5. A trapezoid 20 and 10
+/// wide, 10 high (150 in area, 30 + 10 sqrt 5 round, the cotangents of its half angles adding to
+/// 2 sqrt 5) inset 1 is 120 - 8 sqrt 5. The triangle (-2, -1), (2, -1), (0, 2) turned 0.3 rad
+/// (area 6, 4 + 2 sqrt 13 round, so its inscribed circle is 12 / (4 + 2 sqrt 13)) inset 0.1 is
+/// 6 (1 - 0.1 / that)^2. Each also at a hundredth of the size.
+#[test]
+fn small_sheets_with_slanted_edges_inset_to_their_smaller_shape() {
+    let turned = |x: f64, y: f64| (x * 0.3f64.det_cos() - y * 0.3f64.det_sin(), x * 0.3f64.det_sin() + y * 0.3f64.det_cos());
+    let inner = 12.0 / (4.0 + 2.0 * 13f64.sqrt());
+    let cases: [(Vec<(f64, f64)>, f64, (f64, f64), f64); 3] = [
+        (vec![(0.0, 0.0), (10.0, 0.0), (0.0, 7.5)], 1.0, (2.5, 2.5), 13.5),
+        (vec![(0.0, 0.0), (20.0, 0.0), (15.0, 10.0), (5.0, 10.0)], 1.0, (10.0, 5.0), 120.0 - 8.0 * 5f64.sqrt()),
+        (vec![turned(-2.0, -1.0), turned(2.0, -1.0), turned(0.0, 2.0)], 0.1, (0.0, 0.0), 6.0 * (1.0 - 0.1 / inner).det_powi(2)),
+    ];
+    for (outline, distance, keep, want) in cases {
+        for scale in [1.0, 0.5, 0.1] {
+            let at: Vec<(f64, f64)> = outline.iter().map(|&(x, y)| (x * scale, y * scale)).collect();
+            let keep = Vec3::new(keep.0 * scale, keep.1 * scale, 0.0);
+            let cut = inset_face(&sheet(&at, vec![]), 0, distance * scale, &[keep], TOL).unwrap_or_else(|e| panic!("{outline:?} x {scale}: {e}"));
+            let want = want * scale * scale;
+            assert!((area(&cut) - want).abs() < 1e-4, "{outline:?} x {scale}: {} vs {want}", area(&cut));
+            assert_eq!(cut.face_count(), 1);
+        }
+    }
+}
+
+/// A round wall of radius 100 and height 20 has no point more than 10 from a rim along it, so an
+/// inset of 10.005 (nearer 10 than a thousandth) is refused, not a band 0.01 high kept; 9.99
+/// keeps the band 0.02 high there is. On a quarter wall of radius 20, a point 2.0005 along it
+/// from its straight edge is clear of an inset of 2, though the edge is only 40 sin(0.050013) =
+/// 1.9997 away in space; a point 1.9995 along is not.
+#[test]
+fn a_point_near_the_limit_is_measured_along_a_curved_face() {
+    let tube = extrude_sheet(&Plane::XY, &[Loop2::circle(Vec2::ZERO, 100.0).segs], 0.0, 20.0).unwrap();
+    let keep = [Vec3::new(100.0, 0.0, 10.0)];
+    // The offsets of a 628 mm rim are fitted a little past TOL; two of them within `fit` move the
+    // band's area by 0.13 at most.
+    let fit = 1e-4;
+    let e = inset_face(&tube, 0, 10.005, &keep, fit).unwrap_err();
+    assert!(e.to_string().contains("reach the face's edges"), "{e}");
+    let cut = inset_face(&tube, 0, 9.99, &keep, fit).unwrap();
+    let want = 200.0 * PI * 0.02;
+    assert!((area(&cut) - want).abs() < 2.0 * 200.0 * PI * fit, "{} vs {want}", area(&cut));
+
+    let arc = Seg2::Arc { center: Vec2::ZERO, radius: 20.0, start: 0.0, sweep: PI / 2.0 };
+    let wall = extrude_sheet(&Plane::XY, &[vec![arc]], 0.0, 20.0).unwrap();
+    let at = |along: f64| Vec3::new(20.0 * (along / 20.0).det_cos(), 20.0 * (along / 20.0).det_sin(), 10.0);
+    assert!(at(2.0005).dist(at(0.0)) < 2.0);
+    let cut = inset_face(&wall, 0, 2.0, &[at(2.0005)], TOL).unwrap();
+    let want = (10.0 * PI - 4.0) * 16.0;
+    assert!((area(&cut) - want).abs() < 1e-3, "{} vs {want}", area(&cut));
+    let e = inset_face(&wall, 0, 2.0, &[at(1.9995)], TOL).unwrap_err();
+    assert!(e.to_string().contains("reach the face's edges"), "{e}");
+}
+
 /// The two checks that accept an inset, on the record of a 40 × 20 rectangle and its inset by 5.
 fn checked(r: &solidcore_record::brep::Brep, cut: &solidcore_record::brep::Brep) -> [Result<()>; 2] {
-    [crate::inset::keeps_inside(r, 50.0, &[Vec3::new(20.0, 10.0, 0.0)], 5.0, true, &[]), crate::inset::reaches_no_edge(r, 50.0, cut, 5.0, &[])]
+    [crate::inset::keeps_inside(r, 50.0, &[Vec3::new(20.0, 10.0, 0.0)], 5.0, None, &[]), crate::inset::reaches_no_edge(r, 50.0, cut, 5.0, &[])]
 }
 
 /// An edge the kernel can't measure (here one whose interval is empty) fails both checks: it
