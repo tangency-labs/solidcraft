@@ -1948,12 +1948,12 @@ mod tests {
 
         let past = Ivl::new(0.75, 1.0 + 1e-9);
         let ([bu, _], [fu, fv]) = face.evaluated([past, inside], [1e-6; 2]);
-        assert!(fu >= 1e-6 + 1e-9 && fu < 1e-6 + 1.01e-9, "{fu:e}");
+        assert!((1e-6 + 1e-9..1e-6 + 1.01e-9).contains(&fu), "{fu:e}");
         assert_eq!(fv, 1e-6);
         assert_eq!(bu.hi, past.hi);
 
         let ([_, bv], [_, fv]) = face.evaluated([inside, Ivl::new(1.5, 1.625)], [0.125; 2]);
-        assert!(fv >= 0.75 && fv < 0.75 + 1e-12, "{fv}");
+        assert!((0.75..0.75 + 1e-12).contains(&fv), "{fv}");
         assert_eq!((bv.lo, bv.hi), (1.0, 1.625));
     }
 
