@@ -5942,9 +5942,9 @@ fn partial_revolve_closes_both_ends_of_a_bowed_spline() {
     assert!(rel(volume, expected) < 1e-9, "{volume} != {expected}");
 }
 
-/// A profile edge parallel to the axis at r = 1e-3 leaves a bore of that radius. Without opt-in
-/// fixes the bore's trims were fitted again and came out with zero length, so the body failed its
-/// check (#31024); its face now keeps its own sides.
+/// A profile edge parallel to the axis at r = 1e-3 leaves a bore of that radius. #31024 reported
+/// that such a body fails its check without opt-in fixes. It has the closed volume and passes
+/// the check, with trims fitted again as well as with the face's own sides.
 #[test]
 fn a_bore_a_thousandth_wide_revolves_without_opt_in_fixes() {
     use solidcore_ops::session;
