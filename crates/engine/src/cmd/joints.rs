@@ -131,7 +131,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("motion_link")
         .contract(&MOTION_LINK_CONTRACT)
         .output(output_schema_for::<MotionLinkResult>)
-        .params("a, b: joints; ratio (b = ratio · a + offset): b's units per a's (mm per deg for an angle driving a distance); offset?: in b's units (deg for an angle, mm for a distance, or an expression); ia?, ib?: value indices (default 0); link?: index (put this link in place of that motion link, as the gear and cam commands do) → link: the link's index, as joint.list numbers them"),
+        .params("a, b: joints; ratio (b = ratio · a + offset): b's units per a's (mm per deg for an angle driving a distance); offset?: in b's units (deg for an angle, mm for a distance, or an expression the offset then follows; joint.list gives it as offset_expr); ia?, ib?: value indices (default 0); link?: index (put this link in place of that motion link, as the gear and cam commands do) → link: the link's index, as joint.list numbers them"),
     CommandSpec::new("joint.gear", "Gear", crate::checked!("joint.gear", gear)).begins_edit()
         .at("SOLID", "ASSEMBLE")
         .icon("gear")
@@ -398,6 +398,39 @@ fn recouple(s: &mut Session) {
     if !changed.is_empty() {
         set_recoupled(s.doc_mut(), changed);
     }
+    let offsets = relinked_offsets(&s.doc);
+    if !offsets.is_empty() {
+        let doc = s.doc_mut();
+        for (i, o) in offsets {
+            if let Some(l) = doc.assembly.links.get_mut(i) {
+                l.offset = o;
+            }
+        }
+    }
+}
+
+/// The plain motion links whose offset expression now gives another offset than the one stored:
+/// (index, new offset, in b's stored units). One that can't be worked out (its parameter gone)
+/// keeps its offset; `joint.list` says why.
+fn relinked_offsets(doc: &Document) -> Vec<(usize, f64)> {
+    if doc.assembly.links.iter().all(|l| l.offset_expr.is_none()) {
+        return Vec::new();
+    }
+    let params = joints::Params::new(doc);
+    doc.assembly.links.iter().enumerate().filter_map(|(i, l)| link_offset(doc, &params, l)?.ok().filter(|o| *o != l.offset).map(|o| (i, o))).collect()
+}
+
+/// What link `l`'s offset expression gives now (radians for an angle, mm for a length), or why it
+/// can't be worked out; `None` when it has no expression.
+fn link_offset(doc: &Document, params: &joints::Params, l: &MotionLink) -> Option<std::result::Result<f64, String>> {
+    let e = l.offset_expr.as_deref()?;
+    let angle = doc.assembly.joints.iter().find(|j| j.id == l.b).is_some_and(|j| j.kind.is_angle(l.ib));
+    let kind = if angle { Kind::Angle } else { Kind::Length };
+    Some(match params.eval(e, kind) {
+        Ok(v) if v.is_finite() && v.abs() < solidcraft_doc::format::MAX_REAL => Ok(v),
+        Ok(v) => Err(format!("offset `{e}` gives {v}")),
+        Err(err) => Err(format!("offset `{e}`: {err}")),
+    })
 }
 
 /// The coupled motion links whose ratio or cam table came out otherwise: (index, new ones).
@@ -3712,12 +3745,14 @@ fn motion_link(s: &mut Session, p: &Value) -> Result<Value> {
         return Err(bad(cmd, "the linked joints need moving values at those indices"));
     }
     // In b's units, like its values and limits (stored in radians for an angle).
+    // An expression is kept with it, so the offset follows the parameters it names (#34095).
     let offset = match p.get("offset") {
         Some(v) => value(s, v, is_angle(s, b, ib), cmd)?,
         None => 0.0,
     };
+    let offset_expr = typed(p.get("offset"));
     let ratio = ratio * ratio_scale(s, a, ia, b, ib);
-    let l = MotionLink { a, ia, b, ib, ratio, offset, coupling: None, lift: Vec::new(), carried_cam: false };
+    let l = MotionLink { a, ia, b, ib, ratio, offset, coupling: None, lift: Vec::new(), carried_cam: false, offset_expr };
     let replace = validate_motion_link_slot(s, p, cmd, &l)?;
     // Add the link, or put it in place of link `link`, as the coupling commands do. The offset is
     // the one typed, for a plain link keeps exactly what it was given, new or replacing.
@@ -3815,7 +3850,15 @@ fn gear(s: &mut Session, p: &Value) -> Result<Value> {
         internal: bool_(p, "internal").unwrap_or(false),
         reverse: reverse(p),
     };
-    reply(cmd, couple(s, p, cmd, MotionLink { a, ia, b, ib, ratio: 1.0, offset: 0.0, coupling: Some(c), lift: Vec::new(), carried_cam: false })?)
+    reply(
+        cmd,
+        couple(
+            s,
+            p,
+            cmd,
+            MotionLink { a, ia, b, ib, ratio: 1.0, offset: 0.0, coupling: Some(c), lift: Vec::new(), carried_cam: false, offset_expr: None },
+        )?,
+    )
 }
 
 /// `joint.rack_pinion`: a joint that turns and a joint that slides, given in either order, move
@@ -3829,7 +3872,15 @@ fn rack_pinion(s: &mut Session, p: &Value) -> Result<Value> {
         _ => None,
     };
     let c = Coupling::RackPinion { radius: size_param_or(s, p, "radius", cmd, old.as_ref())?, reverse: reverse(p) };
-    reply(cmd, couple(s, p, cmd, MotionLink { a, ia, b, ib, ratio: 1.0, offset: 0.0, coupling: Some(c), lift: Vec::new(), carried_cam: false })?)
+    reply(
+        cmd,
+        couple(
+            s,
+            p,
+            cmd,
+            MotionLink { a, ia, b, ib, ratio: 1.0, offset: 0.0, coupling: Some(c), lift: Vec::new(), carried_cam: false, offset_expr: None },
+        )?,
+    )
 }
 
 /// `joint.screw`: a turn drives a travel of `pitch` for each turn, between a joint that turns
@@ -3855,7 +3906,15 @@ fn screw(s: &mut Session, p: &Value) -> Result<Value> {
         _ => None,
     };
     let c = Coupling::Screw { pitch: size_param_or(s, p, "pitch", cmd, old.as_ref())?, reverse: reverse(p) };
-    reply(cmd, couple(s, p, cmd, MotionLink { a, ia, b, ib, ratio: 1.0, offset: 0.0, coupling: Some(c), lift: Vec::new(), carried_cam: false })?)
+    reply(
+        cmd,
+        couple(
+            s,
+            p,
+            cmd,
+            MotionLink { a, ia, b, ib, ratio: 1.0, offset: 0.0, coupling: Some(c), lift: Vec::new(), carried_cam: false, offset_expr: None },
+        )?,
+    )
 }
 
 /// `joint.cam`: the follower's joint `b`, a slider or a revolute, follows the outline of a cam
@@ -3911,7 +3970,7 @@ fn cam_cmd(s: &mut Session, p: &Value) -> Result<Value> {
         None => cam_profile(s, p, cmd)?,
     };
     let mut c = Cam { profile, follower, tip, reverse: false };
-    let probe = MotionLink { a, ia: 0, b, ib: 0, ratio: 1.0, offset: 0.0, coupling: None, lift: Vec::new(), carried_cam: false };
+    let probe = MotionLink { a, ia: 0, b, ib: 0, ratio: 1.0, offset: 0.0, coupling: None, lift: Vec::new(), carried_cam: false, offset_expr: None };
     let st = s.model.state();
     let side = cam::default_reverse(&s.doc, &st, &probe, &c).map_err(|e| bad(cmd, e.to_string()))?;
     // `flip` left out when replacing a cam link: it keeps riding from the side it rides from now.
@@ -5025,9 +5084,10 @@ fn link_info(s: &Session, st: &solidcraft_doc::ModelState, l: &MotionLink) -> Li
         offset,
         unit: if angle { ValueUnit::Deg } else { ValueUnit::Mm },
         coupling: l.coupling.clone(),
+        offset_expr: l.offset_expr.clone(),
         error: match &l.coupling {
             Some(_) => joints::coupling_values(&s.doc, st, l).and_then(|r| r.err()).map(|e| e.to_string()),
-            None => None,
+            None => link_offset(&s.doc, &joints::Params::new(&s.doc), l).and_then(|r| r.err()),
         },
         lift: cam.then(|| lift_info(l, angle)),
         carried_cam: l.carried_cam,

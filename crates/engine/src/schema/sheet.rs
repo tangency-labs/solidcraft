@@ -54,7 +54,7 @@ impl JsonSchema for CornerJoinType {
         "CornerJoinType".into()
     }
     fn json_schema(_: &mut SchemaGenerator) -> Schema {
-        json_schema!({"type": "string", "enum": ["butt", "miter", "partial_overlap", "full_overlap"]})
+        json_schema!({"type": "string", "enum": ["butt", "partial_overlap", "full_overlap"]})
     }
 }
 
@@ -66,10 +66,11 @@ pub struct CornerJoinParams {
     pub covering: SheetRimName,
     /// The central edge name of the covered flange.
     pub covered: SheetRimName,
-    /// Butt by default, including an explicit null; Miter cuts both panels along the diagonal.
+    /// Butt by default, including an explicit null: a rip, with both flanges cut back square from
+    /// the corner's diagonal by half the gap.
     #[serde(default)]
     pub kind: Option<CornerJoinType>,
-    /// Partial overlap's distance. Ignored by Butt, Miter and Full Overlap.
+    /// Partial overlap's distance. Ignored by Butt and Full Overlap.
     #[serde(default)]
     pub overlap: Option<LengthExpr>,
     /// Clearance between the flanges. Default: the sheet rule's gap.
@@ -90,10 +91,11 @@ pub struct FlangeCornerParams {
     pub covering: SheetRimName,
     /// The source rim of the covered flange.
     pub covered: SheetRimName,
-    /// Butt by default, including an explicit null; Miter cuts both panels along the diagonal.
+    /// Butt by default, including an explicit null: a rip, with both flanges cut back square from
+    /// the corner's diagonal by half the gap.
     #[serde(default)]
     pub kind: Option<CornerJoinType>,
-    /// Partial overlap's distance. Ignored by Butt, Miter and Full Overlap.
+    /// Partial overlap's distance. Ignored by Butt and Full Overlap.
     #[serde(default)]
     pub overlap: Option<LengthExpr>,
     /// Clearance between the flanges. Default: the sheet rule's gap.
