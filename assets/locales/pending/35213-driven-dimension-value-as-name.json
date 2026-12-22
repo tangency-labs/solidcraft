@@ -6,7 +6,7 @@
     "dialog.dimension_name_driven_value": "`{value}` قيمة وليست اسمًا. البُعد المُشتق يقيس فقط. لإعطائه قيمة، استخدم أولًا «{command}» من قائمة النقر بالزر الأيمن الخاصة به."
   },
   "de": {
-    "dialog.dimension_name_driven_value": "`{value}` ist ein Wert, kein Name. Ein abhängiges Maß misst nur. Um ihm einen Wert zu geben, verwenden Sie zuerst „{command}“ in seinem Rechtsklick-Menü."
+    "dialog.dimension_name_driven_value": "`{value}` ist ein Wert, kein Name. Ein abhängiges Maß misst nur. Um ihm einen Wert zu geben, verwende zuerst „{command}“ in seinem Rechtsklick-Menü."
   },
   "he": {
     "dialog.dimension_name_driven_value": "`{value}` הוא ערך, לא שם. מידה מונעת רק מודדת. כדי לתת לה ערך, השתמש תחילה ב„{command}” בתפריט הלחיצה הימנית שלה."

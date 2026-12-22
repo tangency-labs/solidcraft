@@ -10,9 +10,9 @@
     "ui.panel_host.restore_pending": "{subject}: تعذرت استعادة التخطيط المحفوظ. اختر «{reset}» لاستخدام التخطيط الافتراضي."
   },
   "de": {
-    "ui.panel_host.placement_failed": "{subject}: Dieses Panel kann nicht dorthin verschoben werden. Wählen Sie „{reset}“, um das Standardlayout wiederherzustellen.",
+    "ui.panel_host.placement_failed": "{subject}: Dieses Panel kann nicht dorthin verschoben werden. Wähle „{reset}“, um das Standardlayout wiederherzustellen.",
     "ui.panel_host.refusal": "{subject}: {reason}",
-    "ui.panel_host.restore_pending": "{subject}: Das gespeicherte Layout konnte nicht wiederhergestellt werden. Wählen Sie „{reset}“, um das Standardlayout zu verwenden."
+    "ui.panel_host.restore_pending": "{subject}: Das gespeicherte Layout konnte nicht wiederhergestellt werden. Wähle „{reset}“, um das Standardlayout zu verwenden."
   },
   "es": {
     "ui.panel_host.placement_failed": "{subject}: Este panel no se puede mover allí. Elige «{reset}» para restaurar la disposición predeterminada.",

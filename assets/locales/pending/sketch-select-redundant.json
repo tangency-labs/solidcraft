@@ -5,7 +5,7 @@
   },
   "de": {
     "sketch.select_redundant": "Redundante wählen ({count})",
-    "sketch.select_redundant_tip": "Wählt Bedingungen aus, die sich aus anderen ergeben. Prüfen Sie die Auswahl und entfernen Sie sie mit Löschen."
+    "sketch.select_redundant_tip": "Wählt Bedingungen aus, die sich aus anderen ergeben. Prüfe die Auswahl und entferne sie mit Löschen."
   },
   "en": {
     "sketch.select_redundant": "Select redundant constraints ({count})",
