@@ -4131,8 +4131,8 @@ fn extend_dialog_builds_a_law_extension_at_an_angle_and_reopens_it() {
 }
 
 /// Round corners and a fixed direction (#34043) have no row in the Extend window: OK on the
-/// unchanged window rebuilds the same feature with both, an angle put in takes the direction's
-/// place and keeps the corners, and Continue drops both.
+/// unchanged window rebuilds the same feature with both. The Angle row is empty while a direction
+/// stands; an angle put in, 30° or 0°, takes its place and keeps the corners. Continue drops both.
 #[test]
 fn the_extend_window_keeps_a_law_extensions_corners_and_direction() {
     let mut h = law_sheet();
@@ -4150,13 +4150,18 @@ fn the_extend_window_keeps_a_law_extensions_corners_and_direction() {
     h.step(&json!({"widget":"OK"})).unwrap();
     assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
     assert_eq!(last_extend(&h), made);
-    edit(&mut h);
-    type_extend(&mut h, "5 mm", "30 deg");
-    h.step(&json!({"widget":"OK"})).unwrap();
-    assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
-    let saved = last_extend(&h);
-    assert_eq!((&saved["corners"], &saved["angle"]), (&json!("round"), &json!("30 deg")));
-    assert!(saved.get("direction").is_none(), "{saved}");
+    for angle in ["30 deg", "0 deg"] {
+        edit(&mut h);
+        assert_eq!(extend_values(&h).3, "", "a direction stands instead");
+        type_extend(&mut h, "5 mm", angle);
+        h.step(&json!({"widget":"OK"})).unwrap();
+        assert!(h.app.dialog.is_none(), "{:?}", h.app.session.log);
+        let saved = last_extend(&h);
+        assert_eq!((&saved["corners"], &saved["angle"]), (&json!("round"), &json!(angle)));
+        assert!(saved.get("direction").is_none(), "{saved}");
+        h.app.run("edit.undo", json!({})).unwrap();
+        assert_eq!(last_extend(&h), made);
+    }
     edit(&mut h);
     choose_in(&mut h, "Type", "ui.extend_continue");
     h.step(&json!({"widget":"OK"})).unwrap();

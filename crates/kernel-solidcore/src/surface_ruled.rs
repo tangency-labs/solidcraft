@@ -411,7 +411,7 @@ fn planned(body: &Body, at: &[Vec3], r: &Ruled, handles: &[Option<Vec<Vec3>>], r
             // the direction and runs back beside it (a circle's rim pushed sideways in its plane,
             // a cylinder's edge turning past its axis; [`solidcore_ops::ruled_strip::turns_back`]).
             if let RuledMode::Direction(v) = mode {
-                match solidcore_ops::ruled_strip::turns_back(|f| Some(a3(point_tangent(&base, f)?.1.normalized()?.cross(v)))) {
+                match solidcore_ops::ruled_strip::turns_back(&base.knots, &base.ctrl, a3(v)) {
                     None => return Err(KernelError::Invalid("a strip's edge can't be evaluated".into())),
                     Some(true) => {
                         return Err(KernelError::Invalid(

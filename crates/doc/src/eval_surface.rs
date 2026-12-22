@@ -495,6 +495,10 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 crate::ExtendMode::Curvature => kernel::ExtendMode::Curvature,
                 crate::ExtendMode::Law => kernel::ExtendMode::Law,
             };
+            // A law extension is saved with an angle or a direction. One with both was given its
+            // angle by a release that could not read the direction (0.69.0 and before) and kept it
+            // as it was: the angle is the later one, and what that release showed.
+            let direction = direction.filter(|_| angle.is_none());
             // Law only (0: tangent to the surface); the other modes keep no angle.
             let angle = match angle {
                 Some(a) => val(vals, a, Kind::Angle)?,

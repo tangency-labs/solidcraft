@@ -236,7 +236,8 @@ fn extend_meeting(body: &Body, at: &[Vec3], opts: &ExtendOptions, notes: &mut Ve
         }
         _ => {}
     }
-    if opts.mode == ExtendMode::Law && ruling_angle(opts.angle).is_none() {
+    // A direction stands instead of the angle, which is not read then.
+    if opts.mode == ExtendMode::Law && opts.direction.is_none() && ruling_angle(opts.angle).is_none() {
         return Err(KernelError::Invalid("the law extension's angle must lie between -90° and 90°".into()));
     }
     // Two picks, counted before any is looked for on the body.
@@ -2904,7 +2905,8 @@ fn reference_face(body: &Body, record: &brep::Brep, edges: &BTreeSet<usize>, fac
 fn law_between(body: &Body, record: &brep::Brep, picks: &LawChains, rule: &Ruled, opts: &ExtendOptions) -> Result<Body> {
     let strips = each_chain(picks, |chain| {
         match opts.limit {
-            ExtendLimit::Distance(_) | ExtendLimit::UpTo(_) => off_the_body(body, picks, chain, rule)?,
+            ExtendLimit::Distance(d) => off_the_body(body, picks, chain, rule, Some(d))?,
+            ExtendLimit::UpTo(_) => off_the_body(body, picks, chain, rule, None)?,
             _ => {}
         }
         match opts.limit {
@@ -2940,7 +2942,7 @@ fn law_between(body: &Body, record: &brep::Brep, picks: &LawChains, rule: &Ruled
 fn law_on_boundary(body: &Body, record: &brep::Brep, picks: &LawChains, rule: &Ruled, limit: ExtendLimit) -> Result<(Body, Vec<usize>)> {
     let along = matches!(rule.mode, RuledMode::Direction(_));
     if along {
-        each_chain(picks, |chain| off_the_body(body, picks, chain, rule))?;
+        each_chain(picks, |chain| off_the_body(body, picks, chain, rule, None))?;
     }
     let mut met = BTreeSet::new();
     let strips = match limit {
@@ -3096,7 +3098,11 @@ const PROBE_HALVINGS: usize = 8;
 /// whether it lies on the body. A probe that does not build (it folds sooner, on a tightly
 /// curved edge) is halved while its inside stays clear of its edge by more than the tolerance:
 /// one that never builds proves nothing, and the strip asked for answers for itself.
-fn off_the_body(body: &Body, picks: &LawChains, chain: &LawChain, rule: &Ruled) -> Result<()> {
+///
+/// A face narrower than half the probe is passed over by it, so a strip `distance` long, shorter
+/// than the probe, is asked itself too, within the body's own tolerance: near its edge the
+/// probe's would take in strips that only leave the face at a small angle.
+fn off_the_body(body: &Body, picks: &LawChains, chain: &LawChain, rule: &Ruled, distance: Option<f64>) -> Result<()> {
     let mut reach = body.size().max(1e-6) * PROBE_REACH;
     let tol = far_tolerance(body.size(), reach);
     let mut built = law_strip(body, picks, chain, rule, reach);
@@ -3107,12 +3113,27 @@ fn off_the_body(body: &Body, picks: &LawChains, chain: &LawChain, rule: &Ruled) 
         reach /= 2.0;
         built = law_strip(body, picks, chain, rule, reach);
     }
-    let Ok(probe) = built else { return Ok(()) };
-    for f in 0..probe.face_count() {
-        if body.face_at(probe.point_inside_face(f)?, tol).is_some() {
-            let other = if matches!(rule.mode, RuledMode::Direction(_)) { "direction" } else { "angle or reference face" };
-            return Err(KernelError::Invalid(format!("the law strip would lie on a face of the body beside the picked edges: use another {other}")));
+    let on_a_face = |strip: &Body, tol: f64| -> Result<bool> {
+        for f in 0..strip.face_count() {
+            if body.face_at(strip.point_inside_face(f)?, tol).is_some() {
+                return Ok(true);
+            }
         }
+        Ok(false)
+    };
+    let mut lies = match &built {
+        Ok(probe) => on_a_face(probe, tol)?,
+        Err(_) => false,
+    };
+    let near = on_tolerance(body, body);
+    if let Some(d) = distance.filter(|d| !lies && *d < reach && d / 2.0 > PROBE_CLEARANCE * near)
+        && let Ok(strip) = law_strip(body, picks, chain, rule, d)
+    {
+        lies = on_a_face(&strip, near)?;
+    }
+    if lies {
+        let other = if matches!(rule.mode, RuledMode::Direction(_)) { "direction" } else { "angle or reference face" };
+        return Err(KernelError::Invalid(format!("the law strip would lie on a face of the body beside the picked edges: use another {other}")));
     }
     Ok(())
 }
@@ -5347,16 +5368,35 @@ mod tests {
         }
     }
 
+    /// On a face narrower than the probe: off the top edge y = 20 of a plate 20 × 20 × 0.01, 0.005
+    /// long, at −90° from the top, or straight down: on the side face, refused. At 90° it stands
+    /// up off the plate, 20 × 0.005 = 0.1 mm²; at −89° it leaves the side face, the same area.
+    #[test]
+    fn a_law_strip_on_a_face_narrower_than_the_probe_refused() {
+        let plate = crate::box_solid(Vec3::ZERO, Vec3::new(20.0, 20.0, 0.01)).unwrap();
+        let at = [Vec3::new(10.0, 20.0, 0.01)];
+        let top = Some(Vec3::new(10.0, 10.0, 0.01));
+        let short = ExtendLimit::Distance(0.005);
+        for opts in [law_from(-90.0, short, top), law_along(Vec3::new(0.0, 0.0, -1.0), short)] {
+            let e = extend_surface_noted(&plate, &at, &opts).unwrap_err();
+            assert!(e.to_string().contains("would lie on a face"), "{e}");
+        }
+        for deg in [90.0, -89.0] {
+            let (out, _) = extend_surface_noted(&plate, &at, &law_from(deg, short, top)).unwrap();
+            assert!(rel(area(&out), 0.1) < 1e-6, "{deg}: {}", area(&out));
+        }
+    }
+
     /// The issue's fixed direction: 10 mm along +Z off the adjacent edges x = 20 and y = 20, two
     /// upright strips of 20 × 10 meeting at the corner: 400 + 200 + 200 = 800 mm², the square's
-    /// own outline, 10 high. The direction's length is not read. Up to z = 7: 680. On a curve: the
+    /// own outline, 10 high. The direction's length is not read, nor is an angle beside it. Up to z = 7: 680. On a curve: the
     /// half cylinder's top rim (radius 10, 20 high) up by 5 is the cylinder on, 10π · 25.
     #[test]
     fn law_strips_along_a_direction() {
         let s = square20();
         let corner = [Vec3::new(20.0, 10.0, 0.0), Vec3::new(10.0, 20.0, 0.0)];
-        for up in [Vec3::Z, Vec3::new(0.0, 0.0, 3.0)] {
-            let out = extend_surface(&s, &corner, &law_along(up, ExtendLimit::Distance(10.0))).unwrap();
+        for (up, angle) in [(Vec3::Z, 0.0), (Vec3::new(0.0, 0.0, 3.0), f64::NAN)] {
+            let out = extend_surface(&s, &corner, &ExtendOptions { angle, ..law_along(up, ExtendLimit::Distance(10.0)) }).unwrap();
             assert_eq!(out.face_count(), 3);
             assert!(rel(area(&out), 800.0) < 1e-9, "{}", area(&out));
             let bb = measure(&out).unwrap().bbox;
@@ -5539,7 +5579,7 @@ mod tests {
         // its own reasons, which are not this check's).
         let edges = edges_at(b.record(), b.size(), &at).unwrap();
         let picks = law_chains(b.record(), &at, &edges).unwrap();
-        off_the_body(&b, &picks, &picks.chains[0], &law_rulings(&law_from(0.0, ExtendLimit::Distance(1.0), top)).unwrap()).unwrap();
+        off_the_body(&b, &picks, &picks.chains[0], &law_rulings(&law_from(0.0, ExtendLimit::Distance(1.0), top)).unwrap(), None).unwrap();
         if let Err(e) = extend_surface_noted(&b, &at, &law_from(0.0, ExtendLimit::Distance(3e-4), top)) {
             assert!(!e.to_string().contains("would lie on a face of the body"), "{e}");
         }

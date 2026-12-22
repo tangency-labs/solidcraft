@@ -6194,6 +6194,25 @@ mod tests {
     }
 
     #[cfg(feature = "solidcore")]
+    /// #34043: 0.69.0 opens a design with a direction, cannot read it and keeps it; an angle given
+    /// there is saved beside it, and stands: the 10 mm square's strip at 30°, 5 long, is 2.5 high
+    /// (along the kept +Z it would be 5), as that release showed it.
+    #[test]
+    fn an_angle_saved_beside_a_direction_stands() {
+        let mut s = Session::default();
+        square_sheet(&mut s);
+        run(&mut s, "surface.extend", json!({"body": "Sheet", "edges": [[10, 5, 0]], "mode": "law", "distance": 5, "direction": [0, 0, 1]}));
+        assert!((own_area_and_box(&s, "Sheet").1.max.z - 5.0).abs() < 1e-9);
+        match s.doc.features.last_mut().map(|f| &mut f.kind) {
+            Some(FeatureKind::SurfaceExtend { angle, .. }) => *angle = Some("30 deg".into()),
+            k => panic!("{k:?}"),
+        }
+        let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+        let (a, b) = own_area_and_box(&cold, "Sheet");
+        assert!((a - 150.0).abs() < 1e-9 && (b.max.z - 2.5).abs() < 1e-9, "{a} {b:?}");
+    }
+
+    #[cfg(feature = "solidcore")]
     /// #34043: a direction is given where the sheet is shown and kept in the sheet's frame, with
     /// its edges. The 10 mm square in a part moved and turned a quarter turn about z, extended
     /// with the root active 5 mm along the part's own (0.6, 0, 0.8) off its x = 10 edge: 150 mm²

@@ -1927,10 +1927,11 @@ pub fn commands(app: &SolveApp, k: &Surf, inputs: &[SelInput], extra: &Map<Strin
             m.remove("corners");
             m.remove("direction");
         }
-        // Its kept direction (#34043) stands instead of the angle: an angle put in drops it.
+        // Its kept direction (#34043) stands instead of the angle, whose row is left empty then:
+        // an angle put in, 0° too, drops it.
         if cmd == "surface.extend" && m.contains_key("direction") {
-            let untouched = m.get("angle").and_then(Value::as_str).is_none_or(|a| a.trim() == EXTEND_ANGLE);
-            m.remove(if untouched { "angle" } else { "direction" });
+            let empty = m.get("angle").and_then(Value::as_str).is_none_or(|a| a.trim().is_empty());
+            m.remove(if empty { "angle" } else { "direction" });
         }
     }
     if matches!(k, Surf::SplitFace { .. }) {
@@ -2341,7 +2342,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             }
             return Some((Kind::Surface(k), ins, extra));
         }
-        FeatureKind::SurfaceExtend { body, edges, face, corners, direction, up_to, neighbours, picks_on_bodies, .. } => {
+        FeatureKind::SurfaceExtend { body, edges, angle, face, corners, direction, up_to, neighbours, picks_on_bodies, .. } => {
             // The dialog edits the edges, the distance or the plane, face or body they go up to, the
             // continuity, and a law extension with its angle; the rest is kept as it was.
             let mut extra = Map::new();
@@ -2361,7 +2362,7 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
             if *corners == RuledCorners::Round {
                 extra.insert("corners".into(), json!("round"));
             }
-            if let Some(d) = direction {
+            if let Some(d) = direction.filter(|_| angle.is_none()) {
                 extra.insert("direction".into(), pt(solidcraft_engine::doc::apply_vector(&saved(body.as_ref()), d.0)));
             }
             // The plane, face or body shows in the To Object input; one that can't be picked here is
@@ -2402,7 +2403,11 @@ pub fn for_feature(app: &SolveApp, kind: &FeatureKind, frame: &Mat, face_names: 
                 }
                 _ => {}
             }
-            let k = Surf::simple_restore(kind)?;
+            let mut k = Surf::simple_restore(kind)?;
+            // A kept direction stands instead of an angle: the row is empty until one is put in.
+            if let (true, Surf::Extend { angle, .. }) = (extra.contains_key("direction"), &mut k) {
+                angle.clear();
+            }
             let mut ins = inputs(&k);
             if let Some(inp) = ins.first_mut() {
                 // Each edge on the sheet, in its frame: not an edge of another body that lies at

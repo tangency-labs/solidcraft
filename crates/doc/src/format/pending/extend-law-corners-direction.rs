@@ -6,4 +6,5 @@
 //! as before. The last release opens a design that has them with a warning about the newer
 //! format, keeps the keys as raw data it cannot read, and saves them back as they were
 //! (`crates/doc/src/newer_file.rs`); until then it mitres the corners, builds at an angle of 0
-//! where there is a direction, and refuses several chains, as it always did.
+//! where there is a direction, and refuses several chains, as it always did. An angle given there
+//! is saved beside the direction it kept: it stands, and the direction is not used.
