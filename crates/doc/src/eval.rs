@@ -25355,7 +25355,12 @@ fn source_pattern_transforms(
                     let ps = require_sketch(doc, st, path_sketch.0, "path sketch")?;
                     let mapped = path_in_frame(doc, ps, component)?;
                     let ps = mapped.as_ref();
-                    (kernel::PathSeg::flattened(&path_segments(ps, path, Vec3::new(f64::NAN, f64::NAN, f64::NAN))?), ps.plane.normal())
+                    let segs = kernel::PathSeg::flattened(&path_segments(ps, path, Vec3::new(f64::NAN, f64::NAN, f64::NAN))?);
+                    // A 3D sketch's curves lie in the plane they were drawn in, not the sketch's.
+                    // A path that leaves every plane keeps the sketch's normal, as it always has.
+                    let in_3d = path.iter().any(|id| ps.sketch.wire_index(id).is_some());
+                    let own = if in_3d { kernel::path_plane_normal(&segs, 1e-6) } else { None };
+                    (segs, own.unwrap_or_else(|| ps.plane.normal()))
                 }
             };
             if *flip {
