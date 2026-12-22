@@ -19100,7 +19100,8 @@ fn turned_about(kind: &FeatureKind) -> Option<&AxisRef> {
 /// Revolve takes a world axis: the plane passes through the origin, and the axis runs square to
 /// its normal. Each is held to its own tolerance.
 pub fn world_axis_in_plane(plane: &Plane, direction: Vec3) -> bool {
-    plane.height(Vec3::ZERO).abs() <= 1e-9 && direction.dot(plane.normal()).abs() <= 1e-9
+    let origin = plane.height(Vec3::ZERO);
+    origin.abs() <= 1e-9 && (plane.height(direction) - origin).abs() <= 1e-9
 }
 
 #[cfg(test)]
