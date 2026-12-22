@@ -422,7 +422,7 @@ pub static COMMANDS: &[CommandSpec] = &[
         .enabled(in_sketch)
         .contract(&DELETE_CONTRACT)
         .output(output_schema_for::<DeleteResult>)
-        .params(concat!("entities: [curve, point, constraint, group, 3D curve or link ids] (a link's id deletes its curves and points; a group's id or its axis line ungroups the group; its last member takes the group and its axis with it; every member of the group open for Edit Group Contents closes it first, so the curves drawn in it go too); preserve_projection_link?: bool (default false: break what remains of a partially deleted projection into normal geometry; but true when the delete takes the last piece cut from a projected edge: that edge's hidden source goes too, and the link stays for its other edges). With true, leave deleted source edges out and keep the rest linked where identifiable; otherwise break it off (listed in `broken_links` with why)", sketch_target_doc!())),
+        .params(concat!("entities: [curve, point, constraint, group, 3D curve or link ids] (a link's id deletes its curves and points; a group's id or its axis line ungroups the group; its last member takes the group and its axis with it; every member of the group open for Edit Group Contents closes it first, so the curves drawn in it go too); preserve_projection_link?: bool (default false: break what remains of a partially deleted projection or text into normal geometry; but true when the delete takes the last piece cut from a projected edge: that edge's hidden source goes too, and the link stays for its other edges). With true, leave deleted source edges out and keep the rest linked where identifiable; otherwise break it off (listed in `broken_links` with why)", sketch_target_doc!())),
     CommandSpec::new("sketch.detach_point", "Detach Sketch Point", crate::checked!("sketch.detach_point", detach_point))
         .icon("c_coincident")
         .enabled(in_sketch)
@@ -6797,14 +6797,10 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
             })
             .collect();
         let pids: Vec<String> = points.iter().filter_map(|q| sk.points.get(*q).map(|x| x.id.clone())).collect();
-        // Linked geometry from the model, by its entity count before the delete (#5098).
+        // Linked geometry (from the model, or a text's outlines), by its entity count before the
+        // delete (#5098).
         let size = |sk: &Sketch, id: &str| sk.link_curves(id).len() + sk.link_points(id).len();
-        let linked: Vec<(String, usize)> = sk
-            .links
-            .iter()
-            .filter(|l| !matches!(l.source, solidcraft_sketch::LinkSource::Text { .. }))
-            .map(|l| (l.id.clone(), size(sk, &l.id)))
-            .collect();
+        let linked: Vec<(String, usize)> = sk.links.iter().map(|l| (l.id.clone(), size(sk, &l.id))).collect();
         sk.remove_curves(&curves);
         let pidx: Vec<usize> = pids.iter().filter_map(|id| sk.point_index(id)).collect();
         sk.remove_points(&pidx);
@@ -6818,9 +6814,9 @@ pub(super) fn sketch_delete(s: &mut Session, p: &Value) -> Result<Value> {
                 link.curve_edges = rest.unwrap_or_default();
             }
         }
-        // Part of a link deleted that its source edges cannot leave out: the rest is broken off
-        // where it is. Still linked, the next refresh would rebuild the whole link, deleted
-        // curves and all, as normal geometry.
+        // Part of a link deleted that its source cannot leave out (its edges, or a text's words):
+        // the rest is broken off where it is. Still linked, the next refresh would rebuild the
+        // whole link, deleted curves and all, as normal geometry.
         for (id, before) in &linked {
             if sk.link(id).is_some() && !kept.contains(id) && size(sk, id) < *before {
                 sk.break_link(id)?;
