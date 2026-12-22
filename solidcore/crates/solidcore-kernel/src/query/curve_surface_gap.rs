@@ -13811,6 +13811,165 @@ mod tests {
         assert!(sampled <= g && g <= enough, "{g:e} for {sampled:e}");
     }
 
+    /// A bicubic patch about 70 by 60 mm, waved by 2 mm, with simple interior knots both ways
+    /// (as a STEP file's fitted spline surface has), a cubic trim across it with simple knots
+    /// of its own, and a cubic edge curve over the same range near the trim's image, `lift` off
+    /// it along `z` more at one control point: each edge point is the surface's at the trim's
+    /// Greville parameters.
+    fn wavy_patch(lift: f64) -> (Kernel, Surface, Curve, Curve, [f64; 2]) {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::srf_basic::Surface as NurbSurface;
+        let k = Kernel::default();
+        let clamped_knots = |lo: f64, inner: &[f64], hi: f64| {
+            let mut u = vec![lo; 4];
+            u.extend_from_slice(inner);
+            u.extend([hi; 4]);
+            u
+        };
+        let greville = |u: &[f64], i: usize| (u[i + 1] + u[i + 2] + u[i + 3]) / 3.0;
+        let u = clamped_knots(0.0, &[1.0, 2.5, 4.0, 5.0], 7.0);
+        let v = clamped_knots(0.0, &[2.0, 3.0, 4.5], 6.0);
+        let net = (0..u.len() - 4)
+            .map(|i| {
+                (0..v.len() - 4)
+                    .map(|j| {
+                        let (x, y) = (10.0 * greville(&u, i), 10.0 * greville(&v, j));
+                        let z = if (i + j) % 2 == 0 { 2.0 } else { -2.0 };
+                        CPoint::new(x, y, z, 1.0)
+                    })
+                    .collect()
+            })
+            .collect();
+        let s = NurbSurface::new(net, 3, 3, u, v).unwrap();
+        let s = Surface::from(BSplineSurface::from_nurb(s, false));
+        let range = [0.0, 1.0];
+        let inner: Vec<f64> = (1..40).map(|i| f64::from(i) / 40.0).collect();
+        let t = clamped_knots(0.0, &inner, 1.0);
+        let n = t.len() - 4;
+        let uv: Vec<Point2> = (0..n)
+            .map(|i| {
+                let g = greville(&t, i);
+                Point2::new(0.5 + 6.0 * g, 0.75 + 4.5 * g * g)
+            })
+            .collect();
+        let trim = uv.iter().map(|p| CPoint::new(p.x, p.y, 0.0, 1.0)).collect();
+        let edge = uv
+            .iter()
+            .enumerate()
+            .map(|(i, &p)| {
+                let q = s.evaluate_point(&k, p).unwrap();
+                let up = if i == n / 3 { lift } else { 0.0 };
+                CPoint::new(q.x, q.y, q.z + up, 1.0)
+            })
+            .collect();
+        let made = |points: Vec<CPoint>, dim| {
+            let c = NurbCurve::new(points, 3, t.clone()).unwrap();
+            Curve::from(BSplineCurve::from_nurb(c, dim, false))
+        };
+        let (edge, trim) = (made(edge, 3), made(trim, 2));
+        (k, s, edge, trim, range)
+    }
+
+    /// #36256: an edge on a spline surface whose net has interior knots, neither a chain of
+    /// Bézier patches, is bounded by [`trim_same_parameter_gap_bound_near`] without bisecting
+    /// it, for a cutoff above its gap (the bound at most that cutoff) and for one below it (the
+    /// bound within `floor` of the gap); never under the gap sampled at equal parameters.
+    #[test]
+    fn an_edge_on_a_spline_surface_with_interior_knots_is_bounded_without_bisecting_it() {
+        for lift in [0.0, 0.05] {
+            let (k, s, edge, trim, range) = wavy_patch(lift);
+            let (_, _, net) = trim_data(&k, &s, &edge, &trim, range);
+            assert!(!bezier_chain(&net.u, net.p, net.nu) && !bezier_chain(&net.v, net.q, net.nv));
+            let sampled = sampled_same_parameter_gap(&k, &s, &edge, &trim, range);
+            assert!(sampled > 1e-3, "{sampled:e}");
+            let floor = 0.01 * sampled;
+            for (enough, most) in [
+                (1.05 * sampled, 1.05 * sampled),
+                // (the samples' own miss of the largest gap is far below a hundredth of `floor`)
+                (0.5 * sampled, sampled + 1.01 * floor),
+            ] {
+                let before = k.work_counters.same_parameter_bisections();
+                let cut = [enough, f64::INFINITY];
+                let g = trim_same_parameter_gap_bound_near(&k, &s, &edge, &trim, range, floor, cut)
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(
+                    k.work_counters.same_parameter_bisections(),
+                    before,
+                    "bisected: {g:e} for {sampled:e} against {enough:e}"
+                );
+                assert!(sampled <= g && g <= most, "{g:e} for {sampled:e}");
+            }
+        }
+    }
+
+    /// #36256: a gap past `enough` on a cylinder's Bézier net, where the composed bound applies
+    /// as it is: its answer is taken within `floor` of the gap, not bisected again. The trim is
+    /// the cubic along the row at `v1` with its points `δ` below it, so its image is
+    /// `δ` times the net's height off its edge at every parameter: the gap in closed form.
+    #[test]
+    fn a_gap_past_the_cutoff_is_closed_on_without_bisecting_it() {
+        let (k, s, net, _) = side_row();
+        let (v0, v1) = (net.v[0], net.v[net.v.len() - 1]);
+        let row = |j: usize| -> Vec<CPoint> {
+            (0..net.nu)
+                .map(|i| {
+                    let q = &net.pw[4 * (2 * i + j)..4 * (2 * i + j + 1)];
+                    CPoint::new(q[0], q[1], q[2], q[3])
+                })
+                .collect()
+        };
+        let height = {
+            let (a, b) = (&net.pw[..4], &net.pw[4..8]);
+            let d: f64 = (0..3)
+                .map(|c| det::powi(b[c] / b[3] - a[c] / a[3], 2))
+                .sum();
+            d.sqrt()
+        };
+        let curve = NurbCurve::new(row(1), net.p, net.u.clone()).unwrap();
+        let curve = Curve::from(BSplineCurve::from_nurb(curve, 3, false));
+        let (u0, u1) = (net.u[0], net.u[net.u.len() - 1]);
+        let range = [u0 + 0.3 * (u1 - u0), u0 + 0.8 * (u1 - u0)];
+        let [a, b] = range;
+        let mut knots = vec![a; 4];
+        knots.extend((1..8).map(|i| a + (b - a) * f64::from(i) / 8.0));
+        knots.extend([b; 4]);
+        let share = 1e-5;
+        let below = v1 - share * (v1 - v0);
+        let trim: Vec<CPoint> = (0..knots.len() - 4)
+            .map(|i| {
+                let g = (knots[i + 1] + knots[i + 2] + knots[i + 3]) / 3.0;
+                CPoint::new(g, below, 0.0, 1.0)
+            })
+            .collect();
+        let trim = NurbCurve::new(trim, 3, knots).unwrap();
+        let trim = Curve::from(BSplineCurve::from_nurb(trim, 2, false));
+        let gap = share * height;
+        let floor = 0.01 * gap;
+        let before = k.work_counters.same_parameter_bisections();
+        let g = trim_same_parameter_gap_bound_near(
+            &k,
+            &s,
+            &curve,
+            &trim,
+            range,
+            floor,
+            [0.5 * gap, 1.0],
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            k.work_counters.same_parameter_bisections(),
+            before,
+            "bisected: {g:e} for {gap:e}"
+        );
+        // (the parameters' rounding, a few ulp of 50 mm, under the gap of 5e-4 mm)
+        assert!(
+            gap - 1e-12 <= g && g <= gap + floor + 1e-12,
+            "{g:e} for {gap:e}"
+        );
+    }
+
     /// #17740: [`bezier_segment`] of a clamped cubic with simple and double knots: each
     /// segment's ends and middle (de Casteljau on the enclosures' middles) are the curve's
     /// points there, within rounding, and a Bézier chain's segments are its own points.
