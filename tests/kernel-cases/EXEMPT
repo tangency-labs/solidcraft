@@ -941,6 +941,7 @@ inspect.parameter_sweep           inspect: results rebuilt over a parameter rang
 inspect.section                   inspect: the number or curves it reports
 inspect.section.delete            display: saved Section Analyses; crates/engine/src/tests.rs saved sections
 inspect.section.list              display: saved Section Analyses; crates/engine/src/tests.rs saved sections
+inspect.section.measure           read-only section measure: solidcore-ops prism tests and crates/engine/src/tests.rs saved sections
 inspect.section.rename            display: saved Section Analyses; crates/engine/src/tests.rs saved sections
 inspect.section.save              display: saved Section Analyses; crates/engine/src/tests.rs saved sections
 inspect.section.show              display: saved Section Analyses; crates/engine/src/tests.rs saved sections
