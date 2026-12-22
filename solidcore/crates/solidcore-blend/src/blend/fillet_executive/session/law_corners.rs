@@ -92,6 +92,25 @@ fn not_found(corner: usize, what: LawCornerSearch) -> SolidError {
     SolidError::blend(OP, BlendFailure::LawCornerNotFound { corner, what })
 }
 
+/// Which crossing search failed, none of `curves` (the sides' intersection) running between
+/// the rail points: nothing traced, closed curves only, or curves that miss a point.
+fn why_no_crossing<'a>(
+    k: &Kernel,
+    curves: impl IntoIterator<Item = &'a Curve>,
+    tol: f64,
+) -> Result<LawCornerSearch> {
+    let mut why = LawCornerSearch::CrossingNotTraced;
+    for curve in curves {
+        let ivl = curve.natural_interval();
+        let start = curve.evaluate_point(k, ivl.min())?;
+        if !start.closer_than(tol, curve.evaluate_point(k, ivl.max())?) {
+            return Ok(LawCornerSearch::Crossing);
+        }
+        why = LawCornerSearch::CrossingClosed;
+    }
+    Ok(why)
+}
+
 /// Why a face split from a law round has a surface: the split gives each face a piece of
 /// the round's surface, which the face had (a face without one is not split).
 const SPLIT_FACE_SURFACE: &str = "a face split from a round at its law corners has no surface: \
@@ -423,7 +442,7 @@ impl FilletSession<'_> {
         let target = &mut *self.objects.target;
         let of = faces_of_pieces(k, target, faces.iter().copied(), kept)?;
 
-        // each corner's rail points: the ends of the edge its two faces share
+        // each corner's rail points: the ends of the edge its two faces share there
         let mut tol = kept.tol_3d;
         let mut rails = Vec::new();
         // (`of` holds a face per piece, one more than the corners: each corner lies between
@@ -432,15 +451,23 @@ impl FilletSession<'_> {
         for (i, (corner, (&before, &after))) in kept.corners.iter().zip(sides).enumerate() {
             let mut ends = (Point3::ZERO, Point3::ZERO);
             if corner.kind != LawCornerKind::Matching {
-                let mut shared = None;
+                // the two faces of a round closing on itself in two pieces share a second
+                // edge, where it closes: the corner's is the one on the corner's ball
+                let off = |p: Point3| ((p - corner.centre).length() - corner.radius).abs();
+                let mut nearest = None;
                 for e in face_edges(target, before)? {
-                    if edge::faces(target, e, None)?.contains(&after) {
-                        shared = Some(e);
-                        break;
+                    if !edge::faces(target, e, None)?.contains(&after) {
+                        continue;
+                    }
+                    let (start, end) = edge_ends(target, e)?;
+                    let away = off(start).max(off(end));
+                    if nearest.is_none_or(|(best, _, _)| away < best) {
+                        nearest = Some((away, e, (start, end)));
                     }
                 }
-                let shared = shared.ok_or_else(|| not_found(i, LawCornerSearch::SharedEdge))?;
-                ends = edge_ends(target, shared)?;
+                let (_, shared, rail_ends) =
+                    nearest.ok_or_else(|| not_found(i, LawCornerSearch::SharedEdge))?;
+                ends = rail_ends;
                 tol = tol.max(edge::tolerance(target, shared)?);
             }
             rails.push(ends);
@@ -540,7 +567,10 @@ impl FilletSession<'_> {
                     }
                     crossing = curve_between(k, curve, start, end, tol)?;
                 }
-                let crossing = crossing.ok_or_else(|| not_found(i, LawCornerSearch::Crossing))?;
+                let crossing = match crossing {
+                    Some(crossing) => crossing,
+                    None => return Err(not_found(i, why_no_crossing(k, &found.curves_3d, tol)?)),
+                };
                 let copy = crossing.copy(k)?;
                 [crossing, copy]
             };
