@@ -1365,6 +1365,30 @@ fn a_hole_to_a_slanted_exit_face_leaves_no_wedge_across_it() {
     }
 }
 
+/// A flange just past a slanted exit face, nearer than the face rises across the bore, is not the
+/// hole's to cut: the longer run past the face is not taken there.
+#[test]
+fn a_hole_to_a_slanted_exit_face_keeps_a_flange_just_past_it() {
+    for (extent, flange) in [(json!({"to": [20, 15, 15]}), "join"), (json!({"depth": 15}), "join"), (json!({"depth": 15}), "new")] {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane": "XY", "name": "Wedge"})).unwrap();
+        // The exit face is y = x - 5; the hole drills +Y at x = 20.
+        run(&mut s, "sketch.line", json!({"points": [[10, 0], [30, 0], [30, 25], [10, 5]], "closed": true})).unwrap();
+        run(&mut s, "solid.extrude", json!({"sketch": "Wedge", "distance": 30, "operation": "new"})).unwrap();
+        // A flange 1 mm past the exit at the axis: joined to the part beside the bore, or a body of its own.
+        if flange == "join" {
+            run(&mut s, "solid.box", json!({"length": 3, "width": 9, "height": 3, "corner": [14, 8, 5], "operation": "join"})).unwrap();
+        }
+        run(&mut s, "solid.box", json!({"length": 12, "width": 1, "height": 20, "corner": [14, 16, 5], "operation": flange})).unwrap();
+        let mut p = json!({"position": [20, 0, 15], "diameter": 6});
+        for (key, value) in extent.as_object().unwrap() {
+            p[key.as_str()] = value.clone();
+        }
+        run(&mut s, "solid.hole", p).unwrap();
+        assert!(solid_at(&s, Vec3::new(18.0, 16.5, 15.0)), "{extent}, {flange}: the flange past the exit is drilled");
+    }
+}
+
 /// #17908: a far seat goes where the hole comes out for the last time along its axis: through two
 /// plates with a gap between them, on the lower plate's underside, not the upper plate's.
 #[test]
