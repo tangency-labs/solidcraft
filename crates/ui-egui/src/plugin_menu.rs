@@ -3460,22 +3460,26 @@ fn dialog_window_id(dialog: &EntryDialog, remember_position: bool) -> egui::Id {
     if remember_position { id.with((dialog.plugin.id.as_str(), dialog.entry.as_str(), dialog.session)) } else { id.with(dialog.id) }
 }
 
+struct DockedCard<'a> {
+    panel: ui_kit::Panel<'a>,
+    drag_key: String,
+    moved: egui::Vec2,
+    docked: egui::Pos2,
+    vp: egui::Rect,
+    drag_bounds: egui::Rect,
+}
+
 /// The docked feature card a dialog is drawn in, where built-in tools draw theirs: the card, its
 /// drag key, how far it was dragged and where it docks. None when the view has no room for one.
 /// The drag belongs to the window: with "remember position" a reopened entry keeps it.
-fn docked_card<'a>(
-    app: &SolveApp,
-    ctx: &egui::Context,
-    window_id: egui::Id,
-    title: &'a str,
-) -> Option<(ui_kit::Panel<'a>, String, egui::Vec2, egui::Pos2)> {
+fn docked_card<'a>(app: &SolveApp, ctx: &egui::Context, window_id: egui::Id, title: &'a str) -> Option<DockedCard<'a>> {
     let vp = crate::agent_chat::tool_space(app, crate::shell::content_rect(app, app.viewport.rect.unwrap_or_else(|| ctx.content_rect())));
     if !vp.is_finite() || !vp.is_positive() {
         return None;
     }
-    let placement = crate::shell::editor_space(app, vp);
-    let side = crate::frame::Side::Right;
-    let docked = egui::pos2(side.anchor_x(placement), crate::shell::panel_top(app, placement, placement.bottom(), side));
+    let side = crate::shell::dialog_side(app);
+    let placement = crate::shell::dialog_placement(app, vp, side);
+    let docked = egui::pos2(side.anchor_x(placement), crate::shell::dialog_top(app, placement, placement.bottom(), side));
     let drag_key = format!("sc_plugin_dialog_{:x}", window_id.value());
     let moved = crate::frame::dock_offset_of(ctx, &drag_key, window_id.value());
     let drag_bounds = crate::shell::tool_drag_rect(app, vp);
@@ -3494,13 +3498,13 @@ fn docked_card<'a>(
     let shortfall = ctx.data_mut(|d| d.remove_temp::<f32>(ui_kit::Panel::choice_shortfall_key(grow_key)));
     let room = (vp.width() - t.space_24 - t.form_card_width - label_grow).max(0.0);
     let choice_grow = shortfall.map_or(0.0, |lacking| (grown + lacking - label_grow).clamp(0.0, t.form_card_width.min(room)));
-    let max_width = (docked.x - drag_bounds.left()).max(crate::frame::DIALOG_MIN_W);
+    let max_width = crate::shell::dialog_max_width(side, docked.x, drag_bounds);
     let width = (t.form_card_width + label_grow + choice_grow).min(max_width);
     ctx.data_mut(|d| d.insert_temp(grown_key, width - t.form_card_width));
     let panel = ui_kit::Panel::new(title, window_id, anchor, drag_bounds, side, ui_kit::Panel::feature_frame(ctx, app.ui.layout, side))
         .width(width)
         .grow_label(grow_key);
-    Some((panel, drag_key, moved, docked))
+    Some(DockedCard { panel, drag_key, moved, docked, vp, drag_bounds })
 }
 
 /// Where a docked card keeps how much wider than a plain card it was last drawn.
@@ -3640,7 +3644,7 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
         }
     };
     let (closed, action) = match docked_card {
-        Some((panel, drag_key, moved, docked)) => {
+        Some(DockedCard { panel, drag_key, moved, docked, vp, drag_bounds }) => {
             let host = ToolHost::new(panel, header, actions, &drag_key, moved, docked);
             let mut shown = (false, ui_kit::Action::None);
             let mut open = true;
@@ -3653,7 +3657,14 @@ fn show_dialog(app: &mut SolveApp, ctx: &egui::Context, dialog: &mut EntryDialog
             settle_docked_card(ctx, window_id);
             // Under the name a built-in tool's docked card goes by.
             if let Some(card) = card {
-                crate::scenario::publish_rect("dialog:outer", card.response.rect);
+                let rect = card.response.rect;
+                crate::scenario::publish_rect("dialog:outer", rect);
+                if let Some(by) = crate::frame::dock_dragging_by(ctx, &drag_key) {
+                    crate::shell::show_dialog_dock_preview(app, ctx, vp, drag_bounds, rect.translate(by), false, false);
+                }
+                if let Some(by) = crate::frame::dock_dropped(ctx, &drag_key) {
+                    crate::shell::try_dialog_edge_drop(app, ctx, vp, drag_bounds, &drag_key, rect.translate(by), false);
+                }
             }
             (shown.0 || !open, shown.1)
         }

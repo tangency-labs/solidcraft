@@ -7861,18 +7861,19 @@ pub(crate) fn bar_docked(
     window: egui::Id,
     bounds: egui::Rect,
     guess: egui::Vec2,
+    side: crate::frame::Side,
 ) -> Option<BarDocked> {
-    let side = app.preferences.dialog_dock.get(key).and_then(|s| crate::canvas::BarDock::from_pref(s))?;
+    let bar_side = app.preferences.dialog_dock.get(key).and_then(|s| crate::canvas::BarDock::from_pref(s))?;
     let bar = crate::canvas::nav_bar_in(ctx, bounds)?;
     let drawn = ctx.memory(|m| m.area_rect(window)).map_or(guess, |r| r.size());
     // Placed for its whole height: a card held short by the room below its top would stay short.
     let wanted = crate::ui_kit::Panel::wanted_height(ctx, window);
-    let r = crate::canvas::dialog_by_bar(bar, bounds, side, drawn + egui::vec2(0.0, wanted))?;
+    let r = crate::canvas::dialog_by_bar(bar, bounds, bar_side, drawn + egui::vec2(0.0, wanted))?;
     // The card keeps its surface's gap from the bottom of its room.
     let gap = crate::ui_kit::Container::new(ctx, crate::ui_kit::Surface::Feature).gap();
     let room =
         if bar.center().y < bounds.center().y { bounds } else { egui::Rect::from_min_max(bounds.min, egui::pos2(bounds.right(), r.bottom() + gap)) };
-    Some(BarDocked { at: egui::pos2(r.right(), r.top().max(bounds.top())), drawn, wanted, window, room })
+    Some(BarDocked { at: egui::pos2(side.anchor_x(r), r.top().max(bounds.top())), drawn, wanted, window, room })
 }
 
 /// After a dialog docked beside the bar is drawn at `rect`: placed for another size (it grew or
@@ -7901,17 +7902,21 @@ pub(crate) fn bar_drop(
     dropped: egui::Rect,
     offset: egui::Vec2,
     shift: egui::Vec2,
-) {
-    let Some(bar) = crate::canvas::nav_bar_in(ctx, bounds) else { return };
+) -> bool {
+    let Some(bar) = crate::canvas::nav_bar_in(ctx, bounds) else { return false };
     // The dialog moves to its new place on the next frame, with no input to wake it.
     ctx.request_repaint();
     match crate::canvas::BarDock::beside(bar, dropped, crate::canvas::DIALOG_DOCK_SNAP) {
         Some(side) => {
             app.preferences.dialog_dock.insert(key.to_owned(), crate::canvas::BarDock::pref(Some(side)).to_owned());
             crate::frame::set_dock_offset(ctx, drag_key, egui::Vec2::ZERO);
+            true
         }
-        None if app.preferences.dialog_dock.remove(key).is_some() => crate::frame::set_dock_offset(ctx, drag_key, offset + shift),
-        None => {}
+        None if app.preferences.dialog_dock.remove(key).is_some() => {
+            crate::frame::set_dock_offset(ctx, drag_key, offset + shift);
+            false
+        }
+        None => false,
     }
 }
 
@@ -8023,29 +8028,31 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     }
     let t = Tokens::get();
     let vp = crate::agent_chat::tool_space(app, crate::shell::content_rect(app, app.viewport.rect.unwrap_or_else(|| ctx.content_rect())));
-    let placement = crate::shell::editor_space(app, vp);
-    let side = crate::frame::Side::Right;
+    // Empty/hostile viewport geometry cannot provide a safe window rectangle.
+    if !vp.is_finite() || !vp.is_positive() {
+        app.dialog = Some(d);
+        return;
+    }
+    let right_placement = crate::shell::editor_space(app, vp);
     let window_id = egui::Id::unique(("sc_dialog", title_of(&d)));
     // In a small window, a card that would take more than half of the view's width goes along
     // the view's bottom instead, as wide as the view and at most half as tall: it stands on the
     // bottom with the height it took last frame with its whole body shown, its top never above
     // the view's middle, and its body scrolls past that. Before its first frame it has the whole
     // lower half, so its first measure is of its contents and not of the room it was given.
-    let along_bottom = crate::small_window::card_at_bottom(ctx.content_rect().width(), placement.width(), card_width(&d));
+    let along_bottom = crate::small_window::card_at_bottom(ctx.content_rect().width(), right_placement.width(), card_width(&d));
+    let side = if along_bottom { crate::frame::Side::Right } else { crate::shell::dialog_side(app) };
+    let placement = if along_bottom { right_placement } else { crate::shell::dialog_placement(app, vp, side) };
+    let full_height_dialog = takes_full_height(&d.kind);
     let full_height = crate::ui_kit::Panel::last_full_height(ctx, window_id);
     let top = if along_bottom {
         let gap = crate::ui_kit::Container::for_layout(app.ui.layout, crate::ui_kit::Surface::Feature).gap();
         (placement.bottom() - gap - full_height.unwrap_or(f32::INFINITY)).max(placement.center().y)
-    } else if takes_full_height(&d.kind) {
+    } else if full_height_dialog {
         crate::shell::content_rect(app, placement).top()
     } else {
-        crate::shell::panel_top(app, placement, placement.bottom(), side)
+        crate::shell::dialog_top(app, placement, placement.bottom(), side)
     };
-    // Empty/hostile viewport geometry cannot provide a safe window rectangle.
-    if !vp.is_finite() || !vp.is_positive() {
-        app.dialog = Some(d);
-        return;
-    }
     let drag_key = side.dialog_offset_key();
     let moved = crate::frame::dock_offset_of(ctx, drag_key, d.opened);
     let edge = egui::pos2(side.anchor_x(placement), top);
@@ -8055,7 +8062,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let dock_key = bar_dock_key(&d);
     // A card along the bottom docks beside the navigation bar again only once the window is large
     // enough, and it does not follow a drag.
-    let by_bar = if along_bottom { None } else { bar_docked(app, ctx, dock_key, window_id, drag_bounds, egui::vec2(card_width(&d), 300.0)) };
+    let by_bar = if along_bottom { None } else { bar_docked(app, ctx, dock_key, window_id, drag_bounds, egui::vec2(card_width(&d), 300.0), side) };
     let docked = by_bar.map_or(edge, |b| b.at);
     // Held level with the bar while it sits there; dragged, it moves as any dialog does.
     let card_room = by_bar.filter(|_| moved == egui::Vec2::ZERO).map_or(drag_bounds, |b| b.room);
@@ -8141,7 +8148,7 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
     let grow_key = egui::Id::unique(("sc_dialog_label_grow", raw_title));
     let label_grow = ctx.data(|data| data.get_temp::<f32>(grow_key)).unwrap_or(0.0).min((vp.width() - t.space_24 - card_width(&d)).max(0.0));
     let panel = crate::ui_kit::Panel::new(&heading, window_id, anchor, card_room, side, frame);
-    let max_width = (edge.x - drag_bounds.left()).max(crate::frame::DIALOG_MIN_W);
+    let max_width = crate::shell::dialog_max_width(side, anchor.x, drag_bounds);
     // The configuration table's card is resized by its edges, like the Parameters card (T-693).
     let sized = matches!(d.kind, Kind::Motion(crate::dialogs_motion::Mo::Configurations { .. })).then_some(CONFIGURATIONS_SIZE);
     let body_height = if weld { Some(vp.height()) } else { sized.as_ref().and_then(|size| size.height(ctx)) };
@@ -8297,9 +8304,17 @@ pub fn show(app: &mut SolveApp, ctx: &egui::Context) {
         app.viewport.dialog_rect = response.filter(|_| painted).map(|r| r.response.rect);
         settle_bar_docked(ctx, by_bar, moved, app.viewport.dialog_rect);
         // A card along the bottom stayed where it was, so where a drag let go of it docks nothing.
-        if !along_bottom && let (Some(by), Some(rect)) = (crate::frame::dock_dropped(ctx, drag_key), app.viewport.dialog_rect) {
-            let offset = crate::frame::dock_offset_of(ctx, drag_key, d.opened);
-            bar_drop(app, ctx, (dock_key, drag_key), drag_bounds, rect.translate(by), offset, docked - edge);
+        if !along_bottom && let Some(rect) = app.viewport.dialog_rect {
+            if let Some(by) = crate::frame::dock_dragging_by(ctx, drag_key) {
+                crate::shell::show_dialog_dock_preview(app, ctx, vp, drag_bounds, rect.translate(by), full_height_dialog, true);
+            }
+            if let Some(by) = crate::frame::dock_dropped(ctx, drag_key) {
+                let offset = crate::frame::dock_offset_of(ctx, drag_key, d.opened);
+                let dropped = rect.translate(by);
+                if !bar_drop(app, ctx, (dock_key, drag_key), drag_bounds, dropped, offset, docked - edge) {
+                    crate::shell::try_dialog_edge_drop(app, ctx, vp, drag_bounds, drag_key, dropped, full_height_dialog);
+                }
+            }
         }
         // OK and Cancel in the view's corner do what the dialog's own do (#6709).
         if app.issue_report.draft.is_none() {

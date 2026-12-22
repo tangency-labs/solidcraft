@@ -500,3 +500,279 @@ fn redefine_sketch_docks_beside_the_navigation_bar() {
     let again = open(&mut h);
     assert!(level(again), "opens docked again: {again:?}");
 }
+
+/// Drag the open dialog's title to `to` (top-left corner of the card) and leave the pointer held down.
+fn hold_dialog_at(h: &mut crate::scenario::Harness, to: egui::Pos2) -> egui::Pos2 {
+    let from = h.app.viewport.dialog_rect.unwrap();
+    let title = crate::scenario::handle_at("dialog:title").unwrap();
+    let end = title + (to - from.min);
+    h.call("ui.move", serde_json::json!({"x": title.x, "y": title.y}));
+    h.app.synthetic.push(egui::Event::PointerButton {
+        pos: title,
+        button: egui::PointerButton::Primary,
+        pressed: true,
+        modifiers: Default::default(),
+    });
+    h.frame();
+    for step in 1..=8 {
+        let t = step as f32 / 8.0;
+        let p = title.lerp(end, t);
+        h.app.synthetic.push(egui::Event::PointerMoved(p));
+        h.frame();
+    }
+    end
+}
+
+fn release_pointer(h: &mut crate::scenario::Harness, pos: egui::Pos2) {
+    h.app.synthetic.push(egui::Event::PointerButton { pos, button: egui::PointerButton::Primary, pressed: false, modifiers: Default::default() });
+    h.frames(8);
+}
+
+fn left_browser_rect(app: &crate::SolveApp) -> egui::Rect {
+    crate::shell::left_panels(app).into_iter().reduce(|a, b| a.union(b)).expect("a left-side Browser panel")
+}
+
+/// Dragging any command dialog near the right edge of the Browser shows a live snap preview,
+/// docks it there on release, remembers that side across commands and restarts, and dragging it
+/// back to the right edge restores the default right side.
+#[test]
+fn dragging_command_dialog_beside_browser_snaps_and_remembers_for_all_dialogs() {
+    use crate::scenario::Harness;
+    use serde_json::json;
+    for mode in [crate::ui_kit::LayoutMode::Floating, crate::ui_kit::LayoutMode::Docked] {
+        let mut h = Harness::new();
+        h.call("ui.set", json!({"layout": mode}));
+        h.call("ui.resize", json!({"width": 1600.0, "height": 900.0}));
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.app.run("solid.extrude", json!({"distance": 10})).unwrap();
+        h.frames(6);
+
+        let browser = left_browser_rect(&h.app);
+        h.step(&json!({"start": "solid.extrude"})).unwrap();
+        h.frames(8);
+        let rest_right = h.app.viewport.dialog_rect.unwrap();
+        assert_eq!(h.app.preferences.dialog_side, "");
+        assert!(rest_right.center().x > h.app.viewport.rect.unwrap().center().x, "{mode:?}: default opens right: {rest_right:?}");
+
+        // Hold Extrude within the cross-side snap zone just right of the Browser.
+        let end = hold_dialog_at(&mut h, egui::pos2(browser.right() + 24.0, rest_right.top() + 40.0));
+        let preview = crate::scenario::rect_of("dialog:snap_preview").expect("snap preview beside Browser");
+        assert!(preview.left() >= browser.right() - 0.5, "{mode:?}: preview clears Browser {browser:?}: {preview:?}");
+        assert!(preview.left() <= browser.right() + 24.0, "{mode:?}: preview hugs Browser {browser:?}: {preview:?}");
+
+        release_pointer(&mut h, end);
+        let docked_left = h.app.viewport.dialog_rect.unwrap();
+        assert_eq!(h.app.preferences.dialog_side, "left", "{mode:?}: remembered left side");
+        assert!(docked_left.left() >= browser.right() - 0.5, "{mode:?}: docked left clears Browser {browser:?}: {docked_left:?}");
+        assert!(docked_left.left() <= browser.right() + 24.0, "{mode:?}: docked left hugs Browser {browser:?}: {docked_left:?}");
+
+        // Another command opens beside the Browser automatically.
+        h.step(&json!({"key": "Escape"})).unwrap();
+        h.frames(3);
+        h.step(&json!({"start": "solid.shell"})).unwrap();
+        h.frames(8);
+        let shell_left = h.app.viewport.dialog_rect.unwrap();
+        assert!(
+            shell_left.left() >= browser.right() - 0.5 && shell_left.left() <= browser.right() + 24.0,
+            "{mode:?}: shell opens beside Browser: {shell_left:?}"
+        );
+
+        // Saved preferences restore the left-docked side in a fresh session.
+        let saved = h.app.prefs();
+        let mut h2 = Harness::new();
+        h2.app.load_prefs(&saved);
+        h2.call("ui.set", json!({"layout": mode}));
+        h2.call("ui.resize", json!({"width": 1600.0, "height": 900.0}));
+        h2.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h2.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+        h2.app.run("sketch.finish", json!({})).unwrap();
+        h2.frames(6);
+        let browser2 = left_browser_rect(&h2.app);
+        h2.step(&json!({"start": "solid.extrude"})).unwrap();
+        h2.frames(8);
+        let reopened_left = h2.app.viewport.dialog_rect.unwrap();
+        assert_eq!(h2.app.preferences.dialog_side, "left");
+        assert!(
+            reopened_left.left() >= browser2.right() - 0.5 && reopened_left.left() <= browser2.right() + 24.0,
+            "{mode:?}: fresh session keeps left dock: {reopened_left:?}"
+        );
+
+        // Dragging back near the right viewport edge previews and restores Right for all dialogs.
+        let vp = h2.app.viewport.rect.unwrap();
+        let end = hold_dialog_at(&mut h2, egui::pos2(vp.right() - reopened_left.width() - 20.0, reopened_left.top() + 30.0));
+        let preview = crate::scenario::rect_of("dialog:snap_preview").expect("snap preview on right edge");
+        assert!((preview.right() - vp.right()).abs() <= 24.0, "{mode:?}: right preview hugs edge {vp:?}: {preview:?}");
+        release_pointer(&mut h2, end);
+        assert_eq!(h2.app.preferences.dialog_side, "", "{mode:?}: restored default right side");
+        h2.step(&json!({"key": "Escape"})).unwrap();
+        h2.frames(3);
+        h2.step(&json!({"start": "solid.shell"})).unwrap();
+        h2.frames(8);
+        let shell_right = h2.app.viewport.dialog_rect.unwrap();
+        assert!(shell_right.center().x > vp.center().x, "{mode:?}: next command opens right again: {shell_right:?}");
+    }
+}
+
+/// Dropping a dialog outside the snap zones floats only that dialog without changing `dialog_side`;
+/// dragging straight down along the same edge also floats smoothly instead of snapping back.
+#[test]
+fn dropping_command_dialog_away_from_browser_floats_only_that_dialog() {
+    use crate::scenario::Harness;
+    use serde_json::json;
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width": 1600.0, "height": 900.0}));
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.app.run("solid.extrude", json!({"distance": 10})).unwrap();
+    h.frames(6);
+
+    let browser = left_browser_rect(&h.app);
+    h.step(&json!({"start": "solid.extrude"})).unwrap();
+    h.frames(8);
+    let rest_right = h.app.viewport.dialog_rect.unwrap();
+
+    // Drag to left half clearly away from Browser: no snap preview, floats, global side unchanged.
+    let unsnapped = egui::pos2(browser.right() + 140.0, rest_right.top() + 80.0);
+    let end = hold_dialog_at(&mut h, unsnapped);
+    assert!(crate::scenario::rect_of("dialog:snap_preview").is_none(), "no snap preview outside snap zone");
+    release_pointer(&mut h, end);
+    let floated = h.app.viewport.dialog_rect.unwrap();
+    assert!((floated.min - unsnapped).length() < 4.0, "floats where dropped: {unsnapped:?} -> {floated:?}");
+    assert_eq!(h.app.preferences.dialog_side, "");
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(3);
+    h.step(&json!({"start": "solid.extrude"})).unwrap();
+    h.frames(8);
+    assert!((h.app.viewport.dialog_rect.unwrap().min - rest_right.min).length() < 2.0, "reopening opens right");
+
+    // Dock left explicitly by dropping beside Browser.
+    let left_docked = drop_dialog_at(&mut h, egui::pos2(browser.right() + 10.0, rest_right.top()));
+    assert_eq!(h.app.preferences.dialog_side, "left");
+
+    // Drag straight down 180px along the Browser edge: must float there, not snap back to the top.
+    let lower = egui::pos2(left_docked.left(), left_docked.top() + 180.0);
+    let end = hold_dialog_at(&mut h, lower);
+    assert!(crate::scenario::rect_of("dialog:snap_preview").is_none(), "vertical drag along same edge has no snap-back preview");
+    release_pointer(&mut h, end);
+    let floated_lower = h.app.viewport.dialog_rect.unwrap();
+    assert!((floated_lower.min - lower).length() < 4.0, "stays dragged down along Browser: {lower:?} -> {floated_lower:?}");
+    assert_eq!(h.app.preferences.dialog_side, "left");
+
+    // Drag to the center: floats there without changing the remembered left side.
+    let center = egui::pos2(760.0, 260.0);
+    let floated_center = drop_dialog_at(&mut h, center);
+    assert!((floated_center.min - center).length() < 4.0, "floats in center: {center:?} -> {floated_center:?}");
+    assert_eq!(h.app.preferences.dialog_side, "left");
+
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(3);
+    h.step(&json!({"start": "solid.shell"})).unwrap();
+    h.frames(8);
+    let shell = h.app.viewport.dialog_rect.unwrap();
+    assert!((shell.left() - left_docked.left()).abs() < 2.0, "next command opens docked left again: {left_docked:?} -> {shell:?}");
+}
+
+/// A left-docked command dialog moves right immediately when the Browser widens, keeping its gap.
+#[test]
+fn left_docked_dialog_follows_browser_width_changes() {
+    use crate::scenario::Harness;
+    use serde_json::json;
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width": 1600.0, "height": 900.0}));
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.frames(6);
+
+    let browser_before = left_browser_rect(&h.app);
+    h.step(&json!({"start": "solid.extrude"})).unwrap();
+    h.frames(8);
+    let rest = h.app.viewport.dialog_rect.unwrap();
+    let docked_before = drop_dialog_at(&mut h, egui::pos2(browser_before.right() + 12.0, rest.top()));
+    assert_eq!(h.app.preferences.dialog_side, "left");
+
+    h.app
+        .run_panel_command(
+            "panel.resize",
+            &json!({"target": {"type": "column", "id": "panel-column-browser"}, "size": {"width": 380, "height": 600}, "thickness_only": true}),
+        )
+        .unwrap();
+    h.frames(6);
+    let browser_after = left_browser_rect(&h.app);
+    let docked_after = h.app.viewport.dialog_rect.unwrap();
+    assert!(browser_after.right() > browser_before.right() + 40.0, "Browser widened: {browser_before:?} -> {browser_after:?}");
+    assert!(docked_after.left() >= browser_after.right() - 0.5, "dialog cleared widened Browser: {browser_after:?} vs {docked_after:?}");
+    assert!(docked_after.left() > docked_before.left() + 40.0, "dialog shifted right with Browser: {docked_before:?} -> {docked_after:?}");
+}
+
+/// With `dialog_side == "left"`, docking a specific tool beside the navigation bar still anchors
+/// properly on the left side and keeps the global `dialog_side` as `"left"` for other tools.
+#[test]
+fn left_docked_dialog_works_with_navigation_bar_docking() {
+    use crate::scenario::Harness;
+    use serde_json::json;
+    let mut h = Harness::new();
+    h.call("ui.resize", json!({"width": 1600.0, "height": 900.0}));
+    h.app.preferences.dialog_side = "left".into();
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+    h.app.run("sketch.finish", json!({})).unwrap();
+    h.frames(6);
+
+    let browser = left_browser_rect(&h.app);
+    h.step(&json!({"start": "solid.extrude"})).unwrap();
+    h.frames(8);
+    let rest = h.app.viewport.dialog_rect.unwrap();
+    let bar = crate::scenario::rect_of("nav:outer").expect("the navigation bar");
+    let docked = drop_dialog_at(&mut h, egui::pos2(bar.left() - rest.width() - 20.0, bar.bottom() - rest.height() - 10.0));
+    assert!(
+        (docked.right() - (bar.left() - 8.0)).abs() < 2.0 && (docked.bottom() - bar.bottom()).abs() < 2.0,
+        "docked left of bar {bar:?}: {docked:?}"
+    );
+    assert_eq!(h.app.preferences.dialog_side, "left");
+
+    h.step(&json!({"key": "Escape"})).unwrap();
+    h.frames(3);
+    h.step(&json!({"start": "solid.shell"})).unwrap();
+    h.frames(8);
+    let shell = h.app.viewport.dialog_rect.unwrap();
+    assert!(shell.left() >= browser.right() - 0.5 && shell.left() <= browser.right() + 24.0, "other tool stays beside Browser: {shell:?}");
+}
+
+/// With `dialog_side == "left"`, dialogs stay inside a 640x480 viewport in both layout modes.
+#[test]
+fn dialog_side_left_fits_inside_640x480_viewport() {
+    use crate::scenario::Harness;
+    use serde_json::json;
+    for mode in [crate::ui_kit::LayoutMode::Floating, crate::ui_kit::LayoutMode::Docked] {
+        let mut h = Harness::new();
+        h.call("ui.set", json!({"layout": mode}));
+        h.app.preferences.dialog_side = "left".into();
+        h.call("ui.resize", json!({"width": 640.0, "height": 480.0}));
+        h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+        h.app.run("sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [10, 10]})).unwrap();
+        h.app.run("sketch.finish", json!({})).unwrap();
+        h.step(&json!({"start": "solid.extrude"})).unwrap();
+        h.frames(8);
+        let dialog = h.app.viewport.dialog_rect.unwrap();
+        let viewport = h.app.viewport.rect.unwrap();
+        assert!(viewport.expand(1.0).contains_rect(dialog), "{mode:?}: dialog {dialog:?} outside {viewport:?}");
+    }
+}
+
+/// With `dialog_side == "left"`, a zero-size viewport does not panic.
+#[test]
+fn dialog_side_left_zero_size_viewport_does_not_panic() {
+    use crate::scenario::Harness;
+    use serde_json::json;
+    let mut h = Harness::new();
+    h.app.preferences.dialog_side = "left".into();
+    h.call("ui.resize", json!({"width": 0.0, "height": 0.0}));
+    h.app.run("sketch.create", json!({"plane": "XY"})).unwrap();
+    h.step(&json!({"start": "solid.extrude"})).unwrap();
+    h.frames(3);
+    assert!(h.app.dialog.is_some());
+}

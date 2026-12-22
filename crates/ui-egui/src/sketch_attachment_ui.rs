@@ -384,9 +384,10 @@ pub fn panel(app: &mut SolveApp, ctx: &egui::Context) {
         app.tree.redefine_draft = Some(draft);
         return;
     }
-    let side = crate::frame::Side::Right;
-    let top = crate::shell::panel_top(app, viewport, viewport.bottom(), side);
-    let edge = egui::pos2(side.anchor_x(viewport), top);
+    let side = crate::shell::dialog_side(app);
+    let placement = crate::shell::dialog_placement(app, viewport, side);
+    let top = crate::shell::dialog_top(app, placement, placement.bottom(), side);
+    let edge = egui::pos2(side.anchor_x(placement), top);
     let moved = crate::frame::dock_offset(ctx, "sc_redefine");
     let drag_bounds = crate::shell::tool_drag_rect(app, viewport);
     let by_bar = crate::dialogs::bar_docked(
@@ -396,6 +397,7 @@ pub fn panel(app: &mut SolveApp, ctx: &egui::Context) {
         egui::Id::unique("sc_redefine"),
         drag_bounds,
         egui::vec2(crate::frame::DIALOG_MIN_W, 200.0),
+        side,
     );
     let docked = by_bar.map_or(edge, |b| b.at);
     let card_room = by_bar.filter(|_| moved == egui::Vec2::ZERO).map_or(drag_bounds, |b| b.room);
@@ -421,9 +423,17 @@ pub fn panel(app: &mut SolveApp, ctx: &egui::Context) {
     });
     app.viewport.dialog_rect = response.filter(|_| painted).map(|r| r.response.rect);
     crate::dialogs::settle_bar_docked(ctx, by_bar, moved, app.viewport.dialog_rect);
-    if let (Some(by), Some(rect)) = (crate::frame::dock_dropped(ctx, "sc_redefine"), app.viewport.dialog_rect) {
-        let offset = crate::frame::dock_offset(ctx, "sc_redefine");
-        crate::dialogs::bar_drop(app, ctx, ("sketch.redefine", "sc_redefine"), drag_bounds, rect.translate(by), offset, docked - edge);
+    if let Some(rect) = app.viewport.dialog_rect {
+        if let Some(by) = crate::frame::dock_dragging_by(ctx, "sc_redefine") {
+            crate::shell::show_dialog_dock_preview(app, ctx, viewport, drag_bounds, rect.translate(by), false, true);
+        }
+        if let Some(by) = crate::frame::dock_dropped(ctx, "sc_redefine") {
+            let offset = crate::frame::dock_offset(ctx, "sc_redefine");
+            let dropped = rect.translate(by);
+            if !crate::dialogs::bar_drop(app, ctx, ("sketch.redefine", "sc_redefine"), drag_bounds, dropped, offset, docked - edge) {
+                crate::shell::try_dialog_edge_drop(app, ctx, viewport, drag_bounds, "sc_redefine", dropped, false);
+            }
+        }
     }
     if let Some(rect) = app.viewport.dialog_rect {
         crate::scenario::publish_rect("dialog:outer", rect);

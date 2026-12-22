@@ -47,6 +47,11 @@ macro_rules! unpaged_preferences {
             /// the bar. Set by dropping a dialog by its title next to the bar, removed by dragging it
             /// away; no Preferences page shows or resets it, like a panel's place.
             dialog_dock: std::collections::BTreeMap<String, String> = Default::default();
+            /// Which side of the workspace command dialogs dock on: `"left"` (beside the Browser/History)
+            /// or empty / `"right"` (default, at the view's right edge, #8168). Set by dragging any
+            /// command dialog beside the Browser or back to the right edge; no Preferences page shows
+            /// or resets it.
+            dialog_side: String = String::new();
             /// The user has agreed to Open with EasyPrint uploading a model to Printables' servers.
             easyprint_consent: bool = false;
             /// Read with double Esc no longer finishing a sketch by default. Missing (false) only in
