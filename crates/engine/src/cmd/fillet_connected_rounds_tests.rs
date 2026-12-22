@@ -1684,3 +1684,42 @@ fn an_offset_face_beside_a_round_saved_by_0_69_0_opens_unchanged() {
     let expected = 4200.0 - 20.0 * (4.0 - std::f64::consts::PI);
     assert!((total_volume(&mut opened) - expected).abs() < 1e-6, "{}", total_volume(&mut opened));
 }
+
+/// #36578: a curvature-continuous round at the feet of two bosses, r 8 and r 3 with their axes
+/// 6 apart, just under the size that reaches past the smaller one. The intersection of the round
+/// with the small boss runs almost along the plate at its end: a trace that turned a corner on a
+/// knot line there stopped at once, as if the rest was a curve of its own, and the round was
+/// refused.
+///
+/// The bosses stand where the report has them: with the small one at exactly (-4.8, 3.6), 0.9989
+/// was refused before that corner was turned too. The volumes are 0.69.0's. Less the plate and the bosses (130047.375, exact below), they are
+/// one multiple of the radius squared, which a round's section is.
+#[test]
+fn a_g2_round_at_the_feet_of_two_close_bosses_builds_just_under_the_small_boss() {
+    let (big, small, apart) = (8.0_f64, 3.0_f64, 6.0_f64);
+    let lens = small * small * ((apart * apart + small * small - big * big) / (2.0 * apart * small)).det_acos()
+        + big * big * ((apart * apart + big * big - small * small) / (2.0 * apart * big)).det_acos()
+        - 0.5 * ((small + big - apart) * (apart + small - big) * (apart - small + big) * (apart + small + big)).sqrt();
+    let bare = 80.0 * 80.0 * 20.0 + 10.0 * (std::f64::consts::PI * (big * big + small * small) - lens);
+    let mut per_square = Vec::new();
+    for (radius, released) in [(0.99, 130_057.250_1), (0.998, 130_057.413_83), (0.9985, 130_057.424_11), (0.9989, 130_057.432_33)] {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"corner":[-40,-40,0], "length":80, "width":80, "height":20, "body_name":"Block"}));
+        run(&mut s, "solid.cylinder", json!({"base":[0,0,20], "radius":8, "height":10, "operation":"join", "targets":["Block"]}));
+        run(
+            &mut s,
+            "solid.cylinder",
+            json!({"base":[-4.799999852084013,3.6000001972213083,20], "radius":3, "height":10, "operation":"join", "targets":["Block"]}),
+        );
+        run(
+            &mut s,
+            "solid.fillet",
+            json!({"edges":[[6.399999802778684,-4.800000262961745,20]], "radius":radius, "body":"Block", "type":"curvature"}),
+        );
+        let built = volume(&mut s);
+        assert!((built - released).abs() < 1e-3, "radius {radius}: {built}, 0.69.0 {released}");
+        per_square.push((built - bare) / (radius * radius));
+    }
+    let (least, most) = per_square.iter().fold((f64::MAX, f64::MIN), |(a, b), &x| (a.min(x), b.max(x)));
+    assert!(most - least < 1e-3 * most, "{per_square:?}");
+}
