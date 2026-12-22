@@ -10844,7 +10844,7 @@ fn proofs_cannot_change(kind: &FeatureKind, error: &DocError) -> bool {
     import_decode
         || matches!(
             error,
-            DocError::Kernel(K::Invalid(_) | K::TooLarge(_) | K::WallFolds { .. })
+            DocError::Kernel(K::Invalid(_) | K::ProfileCrossesAxis { .. } | K::TooLarge(_) | K::WallFolds { .. })
                 | DocError::Unknown(_)
                 | DocError::Reselect { .. }
                 | DocError::LostProjections { .. }
@@ -23527,11 +23527,12 @@ fn feature_tools_with_constructor(
                     curves.find_free_form(s).is_some_and(|id| curves.find_free_form(t).is_some_and(|other| other == id))
                 };
                 let revolve = |plane: &Plane, regions: &[Region2], o: Vec2, d: Vec2, angle: f64| {
-                    if *join_profile_curves {
+                    let made = if *join_profile_curves {
                         kernel::revolve_joining_arcs_and_curves(plane, regions, o, d, angle, &one_curve)
                     } else {
                         kernel::revolve_joining_arcs(plane, regions, o, d, angle)
-                    }
+                    };
+                    made.map_err(|e| crossing_in_design_unit(doc, e))
                 };
                 return revolve_to_plane(&ss, &regions, (o, d), target, &revolve).map_err(|e| {
                     let why = match e {
@@ -23577,7 +23578,7 @@ fn feature_tools_with_constructor(
                 curves.find_free_form(s).is_some_and(|id| curves.find_free_form(t).is_some_and(|other| other == id))
             };
             let revolve = |plane: &Plane, regions: &[Region2], o: Vec2, d: Vec2, angle: f64| {
-                if *join_profile_curves {
+                let made = if *join_profile_curves {
                     kernel::revolve_joining_arcs_and_curves(plane, regions, o, d, angle, &one_curve)
                 } else if *join_profile_arcs {
                     kernel::revolve_joining_arcs(plane, regions, o, d, angle)
@@ -23585,7 +23586,8 @@ fn feature_tools_with_constructor(
                     kernel::revolve_whole(plane, regions, o, d, angle)
                 } else {
                     kernel::revolve(plane, regions, o, d, angle)
-                }
+                };
+                made.map_err(|e| crossing_in_design_unit(doc, e))
             };
             let axis_w = ss.plane.dir_to_world(d);
             let origin_w = ss.plane.to_world(o);
@@ -33672,6 +33674,18 @@ fn plane_out_of_range(units: &str) -> String {
     let unit = expr::length_unit_or_mm(units);
     let scale = expr::unit_info(unit).map_or(1.0, |(_, scale)| scale);
     format!("the plane is out of range (it must be less than {} {unit} from the profile)", (kernel::BUILD_PARAMETER_LIMIT / scale).round())
+}
+
+/// The refusal of a revolve whose profile crosses the axis, with its lengths in the design's own
+/// unit; any other error as it is.
+fn crossing_in_design_unit(doc: &Document, error: kernel::KernelError) -> kernel::KernelError {
+    let kernel::KernelError::ProfileCrossesAxis { past, near } = error else { return error };
+    // `design_length` gives the unit, and the number with the unit after it.
+    let show = |v: f64| {
+        let (unit, text) = doc.design_length(v);
+        (text.trim_end_matches(unit.as_str()).trim_end().to_string(), unit)
+    };
+    kernel::KernelError::Invalid(kernel::api::error::crossing_words(past, near, &show))
 }
 
 /// If the target contains the axis, revolve directly to its first crossing. Otherwise sweep to

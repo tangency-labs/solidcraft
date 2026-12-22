@@ -1168,11 +1168,15 @@ fn save_drawing_file_as(app: &mut SolveApp, id: u64, file: &str) {
         match app.run("drawing.save_file", params) {
             Ok(saved) => {
                 let written = saved["path"].as_str().unwrap_or(&path).to_string();
+                crate::save_job::save_as_ended(app, &written, None);
                 app.home.add_recent(&written);
                 let name = std::path::Path::new(&written).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(written);
                 app.set_localized_status(tr!(app, "drawing.file_saved", name = &name), false);
             }
-            Err(error) => app.set_status(error, true),
+            Err(error) => match crate::save_job::save_as_ended(app, &path, Some(&error)) {
+                Some(folder) => crate::save_job::say_try_folder(app, &error, &folder),
+                None => app.set_status(error, true),
+            },
         }
     });
 }

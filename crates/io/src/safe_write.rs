@@ -550,6 +550,10 @@ fn remove_old_temps(path: &Path) {
     }
 }
 
+/// What every [`WriteDenied`] message says, so a caller holding only the text can tell a refused
+/// save from any other failure.
+pub const WRITE_DENIED: &str = "it is read-only or you don't have permission";
+
 /// A save the file or its folder refuses: no permission to write there. It travels
 /// inside an `io::Error` of kind `PermissionDenied`, so a caller can tell it from any other
 /// failure and show its message as it is (it already names the file).
@@ -560,7 +564,7 @@ pub struct WriteDenied {
 
 impl std::fmt::Display for WriteDenied {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "can't write {}: it is read-only or you don't have permission", self.path.display())
+        write!(f, "can't write {}: {WRITE_DENIED}", self.path.display())
     }
 }
 
