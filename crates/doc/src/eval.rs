@@ -23868,6 +23868,10 @@ fn feature_tools_with_constructor(
             };
             let base = &base;
             let k = direction.normalized().ok_or_else(|| DocError::Invalid("coil axis".into()))?;
+            // Only a coil that makes its own body names its faces. Designs saved before it did
+            // name a joined or cut coil's faces by their places in the finished body, which can't
+            // be worked out from the coil alone (`with_numbered_names`), so those keep the numbers.
+            let own_body = feature_operation(f) == Some(Operation::NewBody);
             // Reversed grows the coil against its axis and keeps its hand: it turns about the
             // reversed axis as well as climbing along it, where a negated pitch would mirror it.
             let k = if *reversed { -k } else { k };
@@ -23903,9 +23907,12 @@ fn feature_tools_with_constructor(
                 // Clockwise changes rotation; negating pitch keeps the chosen propagation direction.
                 let pitch = if *clockwise { -p } else { p };
                 kernel::require_unfolded_screw_section(&ss.plane, region, *base, axis, pitch)?;
+                let body = kernel::sweep_helix(&ss.plane, region, *base, axis, pitch, n)?;
+                if !own_body {
+                    return Ok(unnamed(vec![body]));
+                }
                 // Its ends are `start` and `end`, its sides named by their sketch curves, as a
                 // sweep's are: a sketch on an end attaches by that name (#19178).
-                let body = kernel::sweep_helix(&ss.plane, region, *base, axis, pitch, n)?;
                 return Ok(vec![crate::lineage::ProfileRoles::swept(Some(&ss), Some(region)).tool(body, None)]);
             }
             let d = match diameter {
@@ -23965,10 +23972,10 @@ fn feature_tools_with_constructor(
                 }
             };
             let region = Region2 { outer, holes: Vec::new() };
+            let body = kernel::sweep_helix(&plane, &region, *base, axis, pitch, n)?;
             // Its ends are `start` and `end`, as a sweep's are; its sides, drawn from no sketch,
             // stay named from geometry (#19178).
-            let coil =
-                crate::lineage::ProfileRoles::swept(None, Some(&region)).tool(kernel::sweep_helix(&plane, &region, *base, axis, pitch, n)?, None);
+            let coil = if own_body { crate::lineage::ProfileRoles::swept(None, Some(&region)).tool(body, None) } else { Traced::unnamed(body) };
             Ok(vec![coil.with_recipe(tool_recipe_in(doc, f, vals, st))])
         }
         FeatureKind::Loft { sections, rails, rail_fit, centerline, connectors, leave, continuity, rails_leaning, .. } => {

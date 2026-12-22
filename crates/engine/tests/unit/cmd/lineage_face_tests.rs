@@ -449,6 +449,31 @@ fn a_round_on_a_coil_saved_under_numbered_names_opens() {
     assert!((opened.centroid - made.centroid).len() < 1e-6, "{:?} is not {:?}", opened.centroid, made.centroid);
 }
 
+/// `coil-joined-and-cut-rounds-0.69.0.sc` was saved by the SolidCraft 0.69.0 release CLI: `Post`, a
+/// cylinder with a coil joined to it and a 0.5 mm round on an edge of the coil's start, and `Rod`,
+/// one with such a coil cut from it and a round on an edge of the cut's start. A joined or cut
+/// coil's faces are numbered by their places in the finished body (`F2:face:11|F2:face:9` is the
+/// first round's edge), which the coil alone can't give, so they keep those names: both rounds
+/// build again and the bodies are as they were saved (bherbruck on #34715).
+#[test]
+fn rounds_on_a_joined_and_a_cut_coil_saved_by_0_69_0_open() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/coil-joined-and-cut-rounds-0.69.0.sc");
+    let mut s = crate::session();
+    s.open_stale = Some(Box::new(|_| panic!("nothing view-only is shown")));
+    run(&mut s, "doc.open", json!({"path": path.to_string_lossy()}));
+    let volumes = |s: &Session| -> Vec<(String, f64)> {
+        s.model.state().bodies.iter().map(|b| (b.name.clone(), solidcraft_kernel::measure(&b.body).unwrap().volume)).collect()
+    };
+    let saved = volumes(&s);
+    assert_eq!(saved.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), ["Post", "Rod"]);
+    let said = s.settle_recheck(true).join(" ");
+    no_errors(&s);
+    assert!(!said.contains("came out differently"), "{said}");
+    for ((name, was), (_, now)) in saved.iter().zip(volumes(&s)) {
+        assert!((now - was).abs() < 1e-6 * was, "{name}: {now} mm³, saved {was} mm³");
+    }
+}
+
 /// A round on the edge between a pipe's end and its wall, saved under the names builds before
 /// #14897 gave the pipe's faces (`F2:face:<k>`, the face's number in the body the pipe built) and
 /// opened again: the round is on the same end. `operation` is how the pipe is made; with no body
