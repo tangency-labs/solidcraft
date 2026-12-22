@@ -6207,6 +6207,108 @@ fn planar_faces_single_loop_off_origin_sliver_with_sub_tolerance_gap() {
     }
 }
 
+/// Moving all sections of a loft together by any rigid translation must produce the exact same
+/// solid (same volume and surface area), including mixed non-rational (square) and rational
+/// (circle) sections (#33625).
+#[test]
+fn issue_33625_loft_volume_is_invariant_under_translation() {
+    let sections_at = |shift: [f64; 3]| -> Vec<Vec<Curve>> {
+        let [dx, dy, dz] = shift;
+        let sq = |hw: f64, z: f64| {
+            polygon(&[
+                [dx + hw, dy - hw, dz + z],
+                [dx + hw, dy + hw, dz + z],
+                [dx - hw, dy + hw, dz + z],
+                [dx - hw, dy - hw, dz + z],
+            ])
+        };
+        let circle_quarters = |r: f64, z: f64| -> Vec<Curve> {
+            (0..4)
+                .map(|i| Curve::Arc {
+                    center: [dx, dy, dz + z],
+                    axis: Z,
+                    reference: [1.0, 0.0, 0.0],
+                    radius: r,
+                    start: f64::from(i) * FRAC_PI_2,
+                    end: f64::from(i + 1) * FRAC_PI_2,
+                })
+                .collect()
+        };
+        vec![sq(2.0, 0.0), circle_quarters(2.0, 10.0), sq(6.0, 16.0)]
+    };
+
+    let shifts = [
+        [0.0, 0.0, 0.0],
+        [0.0, 0.0, 60.0],
+        [0.0, 0.0, -8.0],
+        [0.0, 0.0, -16.0],
+        [0.0, 0.0, 1000.0],
+        [500.0, -300.0, 1000.0],
+    ];
+
+    // 1. Exact #33625 case: degree-2 capped loft.
+    let mut base: Option<(f64, f64)> = None;
+    for &shift in &shifts {
+        let body = loft(&sections_at(shift), 2, true)
+            .unwrap_or_else(|e| panic!("loft deg=2 shift={shift:?}: {e:?}"));
+        let chk = body.check(CheckLevel::All).unwrap();
+        assert!(chk.is_valid(), "loft deg=2 shift={shift:?}:\n{}", chk.text);
+        let vol = body.volume(1e-7).unwrap();
+        let area = body.area(1e-7).unwrap();
+        match base {
+            None => base = Some((vol, area)),
+            Some((v0, a0)) => {
+                assert!(
+                    (vol - v0).abs() <= 1e-7 * v0,
+                    "loft deg=2 shift={shift:?}: vol={vol:.9} vs origin vol={v0:.9}"
+                );
+                assert!(
+                    (area - a0).abs() <= 1e-7 * a0,
+                    "loft deg=2 shift={shift:?}: area={area:.9} vs origin area={a0:.9}"
+                );
+            }
+        }
+    }
+
+    // 2. Conditioned loft (`loft_leaving`, which computes parameters via `sweep::skin_ends`).
+    let leaves = [
+        LoftLeave {
+            angle: 0.0,
+            strength: 1.2,
+        },
+        LoftLeave {
+            angle: 0.0,
+            strength: 1.0,
+        },
+    ];
+    let mut base_leave: Option<(f64, f64)> = None;
+    for &shift in &shifts {
+        let body = loft_leaving(&sections_at(shift), 3, true, leaves)
+            .unwrap_or_else(|e| panic!("loft_leaving shift={shift:?}: {e:?}"));
+        let chk = body.check(CheckLevel::All).unwrap();
+        assert!(
+            chk.is_valid(),
+            "loft_leaving shift={shift:?}:\n{}",
+            chk.text
+        );
+        let vol = body.volume(1e-7).unwrap();
+        let area = body.area(1e-7).unwrap();
+        match base_leave {
+            None => base_leave = Some((vol, area)),
+            Some((v0, a0)) => {
+                assert!(
+                    (vol - v0).abs() <= 1e-7 * v0,
+                    "loft_leaving shift={shift:?}: vol={vol:.9} vs origin vol={v0:.9}"
+                );
+                assert!(
+                    (area - a0).abs() <= 1e-7 * a0,
+                    "loft_leaving shift={shift:?}: area={area:.9} vs origin area={a0:.9}"
+                );
+            }
+        }
+    }
+}
+
 use solidcore_ops::sweep::loft_strip_without_area;
 
 /// A sheet loft's strip has no area where a curve and the matched curve of the next section lie

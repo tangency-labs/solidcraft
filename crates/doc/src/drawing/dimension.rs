@@ -1221,7 +1221,7 @@ impl Document {
         // One round surface may be split across several faces.
         let mut rounds: Vec<(Curved, Vec<usize>)> = Vec::new();
         for (f, curved) in curved_of(b).into_iter().enumerate() {
-            let Some(surface @ (Curved::Cylinder(_) | Curved::Sphere(_))) = curved else { continue };
+            let Some(surface @ (Curved::Cylinder(_) | Curved::Sphere(_) | Curved::Torus(_))) = curved else { continue };
             if b.body.face_sense(f) != Some(true) {
                 continue;
             }
@@ -1230,7 +1230,11 @@ impl Document {
                 None => rounds.push((surface, vec![f])),
             }
         }
-        for (i, (surface, faces)) in rounds.iter().enumerate() {
+        // Tori last, so a torus only bounds the body where it reaches past every other face: a
+        // rounded rim meets the cylinder below it at that cylinder's tangent, and the cylinder keeps it.
+        let torus_last = |(_, (surface, _)): &(usize, &(Curved, Vec<usize>))| matches!(surface, Curved::Torus(_));
+        let ordered = rounds.iter().enumerate().filter(|r| !torus_last(r)).chain(rounds.iter().enumerate().filter(torus_last));
+        for (i, (surface, faces)) in ordered {
             if let Curved::Sphere(sphere) = surface {
                 let offset = |point: Vec3| solidcraft_kernel::affine::distance_along([0.0; 3], along.into(), point.into());
                 if let Some(from) = sphere_tangent(b, frame, *sphere, faces, -along, tol).map(offset)
@@ -1239,6 +1243,22 @@ impl Document {
                     low = Some((faces[0], from, Some(i)));
                 }
                 if let Some(to) = sphere_tangent(b, frame, *sphere, faces, along, tol).map(offset)
+                    && high.is_none_or(|(_, at, _)| to > at + tol)
+                {
+                    high = Some((faces[0], to, Some(i)));
+                }
+                continue;
+            }
+            if let Curved::Torus(torus) = surface {
+                // A torus's tangents are read only along a way square to its axis.
+                let offset = |point: Vec3| solidcraft_kernel::affine::distance_along([0.0; 3], along.into(), point.into());
+                let tangent = |way: Vec3| torus_tangent(b, frame, *torus, faces, way, tol).ok().flatten().map(offset);
+                if let Some(from) = tangent(-along)
+                    && low.is_none_or(|(_, at, _)| from < at - tol)
+                {
+                    low = Some((faces[0], from, Some(i)));
+                }
+                if let Some(to) = tangent(along)
                     && high.is_none_or(|(_, at, _)| to > at + tol)
                 {
                     high = Some((faces[0], to, Some(i)));
@@ -1269,7 +1289,10 @@ impl Document {
             }
         }
         let (Some((low, _, low_round)), Some((high, _, high_round))) = (low, high) else { return Ok(None) };
-        if low_round.is_none() && high_round.is_none() || low_round.is_some() && low_round == high_round {
+        // A cylinder or sphere bounding both ends has its own size dimension; a torus has none for
+        // its widest size (a turned barrel's side, #34092), so its two tangents bound it.
+        let sized = |round: usize| rounds.get(round).is_some_and(|(surface, _)| !matches!(surface, Curved::Torus(_)));
+        if low_round.is_none() && high_round.is_none() || low_round.is_some_and(sized) && low_round == high_round {
             return Ok(None);
         }
         let face = |f: usize| self.face_reference(model, &EdgePick::Index { body: b.name.clone(), index: f }, path).ok();
@@ -1963,11 +1986,30 @@ fn sphere_tangent(b: &ModelBody, frame: &Mat, sphere: Sphere, faces: &[usize], w
     faces.iter().any(|&f| b.body.point_lies_on_face(f, point, tol).is_ok_and(|p| p.is_some())).then(|| apply_point(frame, point))
 }
 
+/// The point where the faces `faces` of `b` on torus `torus` (placed by `frame`, which is rigid)
+/// reach farthest along the unit `way` of the design's frame, at a tangent square to it
+/// ([`cad_geom::torus_view::tangents_along`]): the farthest of the torus's four such tangents that
+/// lies on one of them. None when none does. `way` must be square to the torus's axis.
+fn torus_tangent(b: &ModelBody, frame: &Mat, torus: Torus, faces: &[usize], way: Vec3, tol: f64) -> std::result::Result<Option<Vec3>, Status> {
+    let local_way = apply_vector(&mat_inverse(frame).ok_or_else(|| Status::lost("its occurrence flattens it"))?, way);
+    let tangents =
+        cad_geom::torus_view::tangents_along(torus.center, torus.axis, torus.major, torus.minor, local_way, 1e-6).map_err(|why| match why {
+            cad_geom::torus_view::NoTubeCircle::Leans => {
+                Status::Unmeasurable("a rounded edge of a round part is measured to only along a direction square to its axis".into())
+            }
+            cad_geom::torus_view::NoTubeCircle::NoDirection => Status::Unmeasurable("the rounded edge's axis has no direction".into()),
+        })?;
+    let on = |point: Vec3| faces.iter().any(|&f| b.body.point_lies_on_face(f, point, tol).is_ok_and(|p| p.is_some()));
+    Ok(tangents.into_iter().map(|(_, point)| point).find(|&point| on(point)).map(|point| apply_point(frame, point)))
+}
+
 /// A face a `faces` dimension measures to ([`Lookup::bound`]).
 enum Bound {
     Flat(OnPlane),
     Round(OnCylinder),
     Sphere(OnSurface, Sphere),
+    /// The outside of a torus, such as a turned barrel's curved side (#34092).
+    Torus(OnSurface, Torus),
 }
 
 impl Bound {
@@ -1975,27 +2017,32 @@ impl Bound {
         match self {
             Bound::Flat(flat) => flat.exact,
             Bound::Round(round) => round.exact,
-            Bound::Sphere(on, _) => on.exact,
+            Bound::Sphere(on, _) | Bound::Torus(on, _) => on.exact,
         }
     }
 
     /// A reference point for choosing the opposite face's tangent: on a plane, on a cylinder's
-    /// axis or at a sphere's centre.
+    /// axis or at a sphere's or torus's centre.
     fn origin(&self) -> Vec3 {
         match self {
             Bound::Flat(flat) => flat.origin,
             Bound::Round(round) => round.cylinder.origin,
             Bound::Sphere(on, sphere) => apply_point(&on.frame, sphere.center),
+            Bound::Torus(on, torus) => apply_point(&on.frame, torus.center),
         }
     }
 
     /// The plane this face bounds a dimension along the unit `along` with, from `other` (a point
     /// on it and its normal), and its ends on the view through `basis`. A round's tangent plane
-    /// is square to `along` and its points must lie on the round.
+    /// is square to `along` and its points must lie on the round. A sphere or torus with a
+    /// tangent on both sides takes the one away from `other`; when `other` is level with its
+    /// centre (the same face picked twice, for its widest size), `first` (the dimension's first
+    /// face) takes the one back along `along` and the second the one ahead.
     fn side(
         &self,
         other: &Bound,
         along: Vec3,
+        first: bool,
         face: &ModelFace,
         basis: &Plane,
         state: &ModelState,
@@ -2019,22 +2066,42 @@ impl Bound {
             Bound::Sphere(on, sphere) => {
                 let b = state.bodies.get(on.body).ok_or_else(|| Status::lost("its body no longer exists"))?;
                 let tangent = |way| sphere_tangent(b, &on.frame, *sphere, &on.faces, way, on.tol).map(|point| (point, way));
-                let gap = solidcraft_kernel::affine::distance_along(self.origin().into(), along.into(), other.origin().into());
-                // A trim can leave just one tangent, even when the other face is level with
-                // the centre or lies between that centre and the surviving tangent.
-                let side = match (tangent(-along), tangent(along)) {
-                    (Some(low), Some(_)) if gap > on.tol => low,
-                    (Some(_), Some(high)) if gap < -on.tol => high,
-                    (Some(side), None) | (None, Some(side)) => side,
-                    _ => {
-                        return Err(Status::Unmeasurable(format!(
-                            "face `{}` has no unique spherical tangent square to the direction in this view",
-                            face.name
-                        )));
-                    }
-                };
+                let side = self.away_from(other, along, first, on, tangent(-along), tangent(along)).ok_or_else(|| {
+                    Status::Unmeasurable(format!("face `{}` has no unique spherical tangent square to the direction in this view", face.name))
+                })?;
                 Ok((side, [side.0; 2]))
             }
+            Bound::Torus(on, torus) => {
+                let b = state.bodies.get(on.body).ok_or_else(|| Status::lost("its body no longer exists"))?;
+                let tangent = |way| torus_tangent(b, &on.frame, *torus, &on.faces, way, on.tol).map(|point| point.map(|point| (point, way)));
+                let side = self
+                    .away_from(other, along, first, on, tangent(-along)?, tangent(along)?)
+                    .ok_or_else(|| Status::Unmeasurable(format!("face `{}` has no tangent square to the direction in this view on it", face.name)))?;
+                Ok((side, [side.0; 2]))
+            }
+        }
+    }
+
+    /// Of a round's tangents `low` (back along `along`) and `high` (ahead), the one this face
+    /// bounds a dimension with from `other`: the one away from it, or the only one a trim leaves,
+    /// even when `other` is level with the centre or lies between that centre and the surviving
+    /// tangent. With both and `other` level with the centre, `first` takes `low`, the other `high`.
+    fn away_from(
+        &self,
+        other: &Bound,
+        along: Vec3,
+        first: bool,
+        on: &OnSurface,
+        low: Option<(Vec3, Vec3)>,
+        high: Option<(Vec3, Vec3)>,
+    ) -> Option<(Vec3, Vec3)> {
+        let gap = solidcraft_kernel::affine::distance_along(self.origin().into(), along.into(), other.origin().into());
+        let same = gap.abs() <= on.tol && self.origin().dist(other.origin()) <= on.tol;
+        match (low, high) {
+            (Some(low), Some(_)) if gap > on.tol || (same && first) => Some(low),
+            (Some(_), Some(high)) if gap < -on.tol || same => Some(high),
+            (Some(side), None) | (None, Some(side)) => Some(side),
+            _ => None,
         }
     }
 }
@@ -3035,8 +3102,8 @@ impl<'a> Lookup<'a> {
                 basis.x * on_view.x + basis.y * on_view.y
             }
         };
-        let (a_side, a_points) = on_a.side(&on_b, along, a, basis, &self.state)?;
-        let (b_side, b_points) = on_b.side(&on_a, along, b, basis, &self.state)?;
+        let (a_side, a_points) = on_a.side(&on_b, along, true, a, basis, &self.state)?;
+        let (b_side, b_points) = on_b.side(&on_a, along, false, b, basis, &self.state)?;
         let measured = measure::between_faces(basis, a_side, b_side, direction).map_err(|e| Status::Unmeasurable(e.0.to_string()))?;
         Ok(Found::new(measured, [a_points, b_points].concat(), on_a.exact() && on_b.exact()))
     }
@@ -3044,7 +3111,7 @@ impl<'a> Lookup<'a> {
     /// The flat face `face` names, or its outside round surface. Every face of the body on that
     /// surface must face out, so the tangent cannot come from a cavity.
     fn bound(&mut self, face: &ModelFace) -> std::result::Result<Bound, Status> {
-        let isnt = || Status::Unmeasurable(format!("face `{}` isn't flat or on the outside of a cylinder or sphere", face.name));
+        let isnt = || Status::Unmeasurable(format!("face `{}` isn't flat or on the outside of a cylinder, sphere or torus", face.name));
         match self.on_plane(face) {
             Ok(flat) => return Ok(Bound::Flat(flat)),
             Err(Status::Unmeasurable(_)) => {}
@@ -3052,17 +3119,21 @@ impl<'a> Lookup<'a> {
         }
         let bound = match self.on_cylinder(face) {
             Ok(round) => Bound::Round(round),
-            Err(Status::Unmeasurable(_)) => {
-                let (on, sphere) = self
-                    .on_surface(face, "sphere", |c| if let Curved::Sphere(s) = c { Some(*s) } else { None })
-                    .map_err(|e| if matches!(e, Status::Unmeasurable(_)) { isnt() } else { e })?;
-                Bound::Sphere(on, sphere)
-            }
+            Err(Status::Unmeasurable(_)) => match self.on_surface(face, "sphere", |c| if let Curved::Sphere(s) = c { Some(*s) } else { None }) {
+                Ok((on, sphere)) => Bound::Sphere(on, sphere),
+                Err(Status::Unmeasurable(_)) => {
+                    let (on, torus) = self
+                        .on_surface(face, "torus", |c| if let Curved::Torus(t) = c { Some(*t) } else { None })
+                        .map_err(|e| if matches!(e, Status::Unmeasurable(_)) { isnt() } else { e })?;
+                    Bound::Torus(on, torus)
+                }
+                Err(other) => return Err(other),
+            },
             Err(other) => return Err(other),
         };
         let (body, faces) = match &bound {
             Bound::Round(on) => (on.body, &on.faces),
-            Bound::Sphere(on, _) => (on.body, &on.faces),
+            Bound::Sphere(on, _) | Bound::Torus(on, _) => (on.body, &on.faces),
             Bound::Flat(_) => return Ok(bound),
         };
         let b = self.state.bodies.get(body).ok_or_else(|| Status::lost("its body no longer exists"))?;
