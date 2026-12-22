@@ -1,0 +1,50 @@
+{
+  "en": {
+    "diagnostic.more_gap_left_open": "1 more such gap is left open.",
+    "diagnostic.more_gaps_left_open": "{count} more such gaps are left open.",
+    "diagnostic.side_left_short": "The side of `{body}` near {at} stops up to {width} mm short of `{other}`: the gap between them is left open.",
+    "diagnostic.sides_left_short": "The sides of `{body}` near {at} and of `{other}` near {other_at} stop up to {width} mm short of each other: the gap between them is left open."
+  },
+  "ar": {
+    "diagnostic.more_gap_left_open": "تبقى فجوة أخرى مماثلة مفتوحة.",
+    "diagnostic.more_gaps_left_open": "عدد الفجوات المماثلة الأخرى التي تبقى مفتوحة: {count}.",
+    "diagnostic.side_left_short": "يتوقف جانب `{body}` قرب {at} قبل `{other}` بمسافة تصل إلى {width} مم: تبقى الفجوة بينهما مفتوحة.",
+    "diagnostic.sides_left_short": "يتوقف جانب `{body}` قرب {at} وجانب `{other}` قرب {other_at} قبل أن يلتقيا بمسافة تصل إلى {width} مم: تبقى الفجوة بينهما مفتوحة."
+  },
+  "he": {
+    "diagnostic.more_gap_left_open": "עוד רווח אחד כזה נשאר פתוח.",
+    "diagnostic.more_gaps_left_open": "עוד {count} רווחים כאלה נשארים פתוחים.",
+    "diagnostic.side_left_short": "הצד של `{body}` ליד {at} נעצר עד {width} מ״מ לפני `{other}`: הרווח ביניהם נשאר פתוח.",
+    "diagnostic.sides_left_short": "הצד של `{body}` ליד {at} והצד של `{other}` ליד {other_at} נעצרים עד {width} מ״מ זה מזה: הרווח ביניהם נשאר פתוח."
+  },
+  "ja": {
+    "diagnostic.more_gap_left_open": "同様の隙間がほかに 1 か所開いたままです。",
+    "diagnostic.more_gaps_left_open": "同様の隙間がほかに {count} か所開いたままです。",
+    "diagnostic.side_left_short": "`{body}` の {at} 付近の辺は `{other}` まで最大 {width} mm 届いていません。間の隙間は開いたままです。",
+    "diagnostic.sides_left_short": "`{body}` の {at} 付近の辺と `{other}` の {other_at} 付近の辺は、互いに最大 {width} mm 届いていません。間の隙間は開いたままです。"
+  },
+  "vi": {
+    "diagnostic.more_gap_left_open": "Còn 1 khe hở tương tự vẫn để mở.",
+    "diagnostic.more_gaps_left_open": "Còn {count} khe hở tương tự vẫn để mở.",
+    "diagnostic.side_left_short": "Cạnh bên của `{body}` gần {at} còn cách `{other}` tới {width} mm: khe hở giữa chúng vẫn để mở.",
+    "diagnostic.sides_left_short": "Cạnh bên của `{body}` gần {at} và của `{other}` gần {other_at} còn cách nhau tới {width} mm: khe hở giữa chúng vẫn để mở."
+  },
+  "zh": {
+    "diagnostic.more_gap_left_open": "另有 1 处类似的间隙仍然敞开。",
+    "diagnostic.more_gaps_left_open": "另有 {count} 处类似的间隙仍然敞开。",
+    "diagnostic.side_left_short": "`{body}` 在 {at} 附近的一侧距 `{other}` 最多还差 {width} mm：两者之间的间隙仍然敞开。",
+    "diagnostic.sides_left_short": "`{body}` 在 {at} 附近的一侧与 `{other}` 在 {other_at} 附近的一侧彼此最多还差 {width} mm：两者之间的间隙仍然敞开。"
+  },
+  "de": {
+    "diagnostic.more_gap_left_open": "1 weiterer solcher Spalt bleibt offen.",
+    "diagnostic.more_gaps_left_open": "{count} weitere solche Spalte bleiben offen.",
+    "diagnostic.side_left_short": "Die Seite von `{body}` nahe {at} endet bis zu {width} mm vor `{other}`: Der Spalt dazwischen bleibt offen.",
+    "diagnostic.sides_left_short": "Die Seiten von `{body}` nahe {at} und von `{other}` nahe {other_at} enden bis zu {width} mm voneinander entfernt: Der Spalt dazwischen bleibt offen."
+  },
+  "ko": {
+    "diagnostic.more_gap_left_open": "이런 틈이 1개 더 열린 채로 남습니다.",
+    "diagnostic.more_gaps_left_open": "이런 틈이 {count}개 더 열린 채로 남습니다.",
+    "diagnostic.side_left_short": "{at} 근처의 `{body}` 가장자리가 `{other}`에 최대 {width} mm 못 미칩니다. 둘 사이의 틈이 열린 채로 남습니다.",
+    "diagnostic.sides_left_short": "{at} 근처의 `{body}` 가장자리와 {other_at} 근처의 `{other}` 가장자리가 서로 최대 {width} mm 못 미칩니다. 둘 사이의 틈이 열린 채로 남습니다."
+  }
+}

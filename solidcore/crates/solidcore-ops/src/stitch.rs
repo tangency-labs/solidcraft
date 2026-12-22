@@ -1,8 +1,9 @@
 //! Sewing and merging: a body's faces sewn along the vertices and edges that coincide within a
 //! tolerance, then oriented; several bodies gathered into one and sewn ([`gather`], [`sew`]);
 //! the edges one face uses ([`open_edges`]); the edges lying on one two other faces share, which
-//! an edge of at most two faces leaves apart ([`edges_on_shared_edges`]); and faces merged across
-//! the edges between them ([`merge_faces`], [`merge_faces_with`]).
+//! an edge of at most two faces leaves apart ([`edges_on_shared_edges`]); the narrow slots left
+//! open between the sheets sewn ([`open_slots`]); and faces merged across the edges between them
+//! ([`merge_faces`], [`merge_faces_with`]).
 //!
 //! A stitch is `SmBrep::StitchFaces` at the caller's tolerance, once, then
 //! `SmBrep::OrientTrimmedSurfaces`: outward where the faces close into a solid, else only made to
@@ -33,6 +34,8 @@
 //! that keeps its input copies it first ([`Body::copy`]); [`gather`] and [`sew`] copy their
 //! bodies themselves and leave them unchanged. While a failure callback is installed, the body
 //! is written before the call, so a failure reports it as it came in.
+
+use std::collections::BTreeMap;
 
 use solidcore::curve::curve::CurveKind;
 use solidcore::curve::proximity::Overlap;
@@ -259,6 +262,87 @@ pub struct EdgeOnShared {
     pub edge: usize,
     /// The edge of two other faces it lies along, the first such in record order.
     pub shared: usize,
+}
+
+/// A side of a sheet that stops short of another sheet ([`open_slots`]), in record indices.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ShortSide {
+    /// The free edge.
+    pub edge: usize,
+    /// Its face.
+    pub face: usize,
+    /// A point of the edge at the gap.
+    pub at: Point3,
+}
+
+/// A narrow slot left open between two sheets of a sewn body ([`open_slots`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OpenSlot {
+    /// The side that stops short of `other`.
+    pub short: ShortSide,
+    /// The face it stops short of, a record index.
+    pub other: usize,
+    /// That face's own side, where it stops short of the first as well.
+    pub other_short: Option<ShortSide>,
+    /// The widest gap found.
+    pub gap: f64,
+}
+
+/// The slots `body` (`order` its record's) leaves open between faces of different sheets, where a
+/// free side of one stops short of the other along the line they were to meet on
+/// ([`solidcore::query::open_slots::open_slots`], which says what counts as one). `sheets` gives
+/// each face's sheet by its record index; a face it has none for is not asked about. `reach` is
+/// the distance the body was sewn at. The body is only read.
+///
+/// # Errors
+/// [`Error::Argument`] for a `reach` that is not finite and at least 0; the kernel's error.
+pub fn open_slots(
+    body: &Body,
+    order: &Order,
+    sheets: &[Option<usize>],
+    reach: f64,
+) -> Result<Vec<OpenSlot>> {
+    const CALL: &str = "stitch::open_slots";
+    if !(reach.is_finite() && reach >= 0.0) {
+        return Err(Error::Argument);
+    }
+    let members: Vec<(FaceId, usize)> = order
+        .faces
+        .iter()
+        .zip(sheets)
+        .filter_map(|(f, sheet)| sheet.map(|s| (*f, s)))
+        .collect();
+    let faces: BTreeMap<FaceId, usize> = order
+        .faces
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (*f, i))
+        .collect();
+    let edges: BTreeMap<EdgeId, usize> = order
+        .edges
+        .iter()
+        .enumerate()
+        .map(|(i, e)| (*e, i))
+        .collect();
+    let side = |s: &solidcore::query::open_slots::ShortSide| {
+        Some(ShortSide {
+            edge: *edges.get(&s.edge)?,
+            face: *faces.get(&s.face)?,
+            at: s.at,
+        })
+    };
+    with_body(CALL, body, |k, b| {
+        let found = solidcore::query::open_slots::open_slots(k, b, &members, reach)?;
+        let named = found.iter().filter_map(|s| {
+            Some(OpenSlot {
+                short: side(&s.short)?,
+                other: *faces.get(&s.other)?,
+                other_short: s.other_short.as_ref().and_then(side),
+                gap: s.gap,
+            })
+        });
+        Ok(Ok(named.collect()))
+    })?
 }
 
 /// An edge of one face or more with what [`edges_on_shared_edges`] asks of it.

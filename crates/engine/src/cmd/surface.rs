@@ -4142,6 +4142,240 @@ mod tests {
         on_the_circle(said);
     }
 
+    /// A rectangle `a` by `b` from `origin` along `x` and `y`.
+    fn rectangle(s: &mut Session, name: &str, [origin, x, y]: [[f64; 3]; 3], a: f64, b: f64) {
+        let sk = format!("{name} sketch");
+        run(s, "sketch.create", json!({"name": sk, "plane": {"origin": origin, "x_dir": x, "y_dir": y}}));
+        run(s, "sketch.rectangle.two_point", json!({"p0": [0, 0], "p1": [a, b]}));
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.patch", json!({"sketch": sk, "body_name": name}));
+    }
+
+    /// A curve drawn by `command` on the plane at `origin` along `x` and `y`, extruded by `distance`.
+    fn wall(s: &mut Session, name: &str, [origin, x, y]: [[f64; 3]; 3], (command, params): (&str, Value), distance: f64) {
+        let sk = format!("{name} sketch");
+        run(s, "sketch.create", json!({"name": sk, "plane": {"origin": origin, "x_dir": x, "y_dir": y}}));
+        let curves = run(s, command, params)["created"]["curves"].clone();
+        run(s, "sketch.finish", json!({}));
+        run(s, "surface.extrude", json!({"sketch": sk, "curves": curves, "distance": distance, "body_name": name}));
+    }
+
+    const X: [f64; 3] = [1.0, 0.0, 0.0];
+    const Y: [f64; 3] = [0.0, 1.0, 0.0];
+    const Z: [f64; 3] = [0.0, 0.0, 1.0];
+
+    /// A base 50 square at z 0 and two sheets 17 high from z 3, in the planes y 0 and x 0, each 3
+    /// short of the z axis (#37038).
+    fn base_and_two_sheets(s: &mut Session) {
+        rectangle(s, "Base", [[-10.0, -10.0, 0.0], X, Y], 50.0, 50.0);
+        rectangle(s, "SheetA", [[3.0, 0.0, 3.0], X, Z], 37.0, 17.0);
+        rectangle(s, "SheetB", [[0.0, 40.0, 3.0], [0.0, -1.0, 0.0], Z], 37.0, 17.0);
+    }
+
+    /// The one gap `text` names: the sides that stop short, each with its point, and the width.
+    fn gap_named(text: &str) -> (Vec<(String, [f64; 3])>, f64) {
+        use solidcraft_doc::slot_text::{LeftOpenText, left_open_parts};
+        let point = |at: &str| -> [f64; 3] {
+            let numbers: Vec<f64> = at.trim_matches(['(', ')']).split(", ").map(|v| v.parse().unwrap()).collect();
+            numbers.try_into().unwrap()
+        };
+        let found = left_open_parts(text).unwrap_or_else(|| panic!("{text}"));
+        assert_eq!(left_open_parts(found.after), None, "one gap, named once: {text}");
+        let (mut sides, width) = match found.said {
+            LeftOpenText::One { body, at, width, .. } => (vec![(body.to_string(), point(at))], width),
+            LeftOpenText::Both { body, at, other, other_at, width } => {
+                (vec![(body.to_string(), point(at)), (other.to_string(), point(other_at))], width)
+            }
+            LeftOpenText::More(_) => panic!("{text}"),
+        };
+        sides.sort_by(|a, b| a.0.cmp(&b.0));
+        (sides, width.parse().unwrap())
+    }
+
+    fn total_area(s: &Session) -> f64 {
+        s.world_state().unwrap().bodies.iter().map(|b| solidcraft_kernel::measure(&b.body).unwrap().area).sum()
+    }
+
+    /// #37038: SheetB trimmed to a base SheetA is already sewn to. Both sheets grow down to the base
+    /// (40 x 40, and 2 of 37 x 20: 3080) and neither to the z axis, so both sides, middles
+    /// (3, 0, 10) and (0, 3, 10), stay 3 from the corner of the base. The Trim says so once, stitched
+    /// or not, from a cold start too, and the first Trim, which leaves nothing open, says nothing.
+    #[test]
+    fn a_trim_names_the_two_sides_it_leaves_short_of_a_corner() {
+        for stitch in [true, false] {
+            let mut s = Session::default();
+            base_and_two_sheets(&mut s);
+            let first = json!({"body": "Base", "with": "SheetA", "keep": [20, 20, 0], "keep_with": [20, 0, 12], "extend": true, "stitch": true});
+            let reply = run(&mut s, "surface.trim", first);
+            assert!(reply["warning"].is_null(), "{reply}");
+            let second = json!({"body": "Base", "with": "SheetB", "keep": [[20, 20, 0], [20, 0, 12]], "keep_with": [0, 20, 12], "extend": true, "stitch": stitch});
+            let reply = run(&mut s, "surface.trim", second);
+            let said = reply["warning"].as_str().unwrap_or_else(|| panic!("{reply}"));
+            let (sides, width) = gap_named(said);
+            assert_eq!(sides, [("Base".to_string(), [3.0, 0.0, 10.0]), ("SheetB".to_string(), [0.0, 3.0, 10.0])], "{said}");
+            assert_eq!(width, 3.0, "{said}");
+            assert!((total_area(&s) - 3080.0).abs() < 1e-6, "{}", total_area(&s));
+            let id = s.doc.features.last().unwrap().id;
+            let cold = Session::new(solidcraft_doc::Document::from_json(&s.doc.to_json()).unwrap());
+            assert_eq!(cold.model.result(id).unwrap().warning.as_deref(), Some(said), "stitch {stitch}");
+        }
+    }
+
+    /// #37039: SheetA leans 15 degrees and grows to x 0, where its side meets SheetB's plane from
+    /// (0, 0, 0) up. SheetB's side at y 3 is crossed only above z 3 / tan 15, so a triangle stays open
+    /// under it, 3 wide at its foot: 3 x (3 / tan 15) / 2 of area. The widest place asked about is a
+    /// little up the side. Picked the other way round the Trim says the same.
+    #[test]
+    fn a_trim_names_a_side_that_reaches_only_in_part() {
+        let lean = 15.0_f64.to_radians();
+        for swap in [false, true] {
+            let mut s = Session::default();
+            rectangle(&mut s, "SheetA", [[3.0, 0.0, 0.0], X, [0.0, lean.sin(), lean.cos()]], 37.0, 20.0 / lean.cos());
+            rectangle(&mut s, "SheetB", [[0.0, 40.0, 0.0], [0.0, -1.0, 0.0], Z], 37.0, 20.0);
+            let (a, b) = (json!([20.0, 10.0 * lean.tan(), 10.0]), json!([0, 20, 10]));
+            let (body, with, keep, keep_with) = if swap { ("SheetB", "SheetA", b, a) } else { ("SheetA", "SheetB", a, b) };
+            let reply = run(
+                &mut s,
+                "surface.trim",
+                json!({"body": body, "with": with, "keep": keep, "keep_with": keep_with, "extend": true, "stitch": true}),
+            );
+            let said = reply["warning"].as_str().unwrap_or_else(|| panic!("{reply}"));
+            let (sides, width) = gap_named(said);
+            let [(short, [x, y, z])] = &sides[..] else { panic!("{said}") };
+            assert!(short == "SheetB" && *x == 0.0 && *y == 3.0 && *z < 3.0 / lean.tan(), "{said}");
+            assert_eq!(width, 3.0, "{said}");
+            // SheetB is 37 x 20 less what is behind SheetA above the triangle; SheetA is 40 wide.
+            let behind = 0.5 * (20.0 - 3.0 / lean.tan()) * (20.0 * lean.tan() - 3.0);
+            let want = 40.0 * 20.0 / lean.cos() + 740.0 - behind;
+            assert!((total_area(&s) - want).abs() < 1e-3, "{} for {want}", total_area(&s));
+        }
+    }
+
+    /// #37039: a base whose side at y 3 touches a curved sheet at one point, (20, 3, 0), and is left
+    /// there. The sheet runs back to y 0 at x 0 and 40, so the gap is 3 wide at its ends. An arc, and
+    /// a cubic with inner points 4 out, whose middle is at 3/4 of that. The base stays 40 x 37.
+    #[test]
+    fn a_trim_names_a_side_that_only_touches_a_curved_sheet() {
+        for curve in [
+            ("sketch.arc.three_point", json!({"start": [0, 0], "end": [40, 0], "through": [20, 3]})),
+            ("sketch.spline.control_point", json!({"points": [[0, 0], [10, 4], [30, 4], [40, 0]]})),
+        ] {
+            let command = curve.0;
+            let mut s = Session::default();
+            rectangle(&mut s, "Base", [[0.0, 3.0, 0.0], X, Y], 40.0, 37.0);
+            wall(&mut s, "SheetA", [[0.0, 0.0, -5.0], X, Y], curve, 25.0);
+            let trim = json!({"body": "Base", "with": "SheetA", "keep": [20, 20, 0], "keep_with": [20, 3, 10], "extend": true, "stitch": false});
+            let reply = run(&mut s, "surface.trim", trim);
+            let said = reply["warning"].as_str().unwrap_or_else(|| panic!("{command}: {reply}"));
+            let (sides, width) = gap_named(said);
+            let [(short, [_, y, z])] = &sides[..] else { panic!("{command}: {said}") };
+            assert!(short == "Base" && *y == 3.0 && *z == 0.0, "{command}: {said}");
+            assert_eq!(width, 3.0, "{command}: {said}");
+            assert!((area(&s, "Base") - 1480.0).abs() < 1e-6, "{command}: {}", area(&s, "Base"));
+        }
+    }
+
+    /// #37041: a base arched 4 over 50 and two flat sheets 3 short of the corner x 0, y 0, where the
+    /// base is at z 4 - R + sqrt(R^2 - 15^2), R = 641 / 8. The first sheet's side ends a few
+    /// hundredths over the base there. The gap named is at that corner, and no wider than 0.1.
+    #[test]
+    fn a_list_trim_names_a_gap_of_hundredths_at_a_curved_base() {
+        let mut s = Session::default();
+        let arch = ("sketch.arc.three_point", json!({"start": [0, 0], "end": [50, 0], "through": [25, 4]}));
+        wall(&mut s, "Base", [[-10.0, 40.0, 0.0], X, Z], arch, 50.0);
+        rectangle(&mut s, "SheetA", [[3.0, 0.0, 8.0], X, Z], 37.0, 12.0);
+        rectangle(&mut s, "SheetB", [[0.0, 40.0, 8.0], [0.0, -1.0, 0.0], Z], 37.0, 12.0);
+        let trim = json!({"body": "Base", "with": ["SheetA", "SheetB"], "keep": [20, 20, 3.84],
+            "keep_with": [[20, 0, 14], [0, 20, 14]], "extend": true, "stitch": true});
+        let reply = run(&mut s, "surface.trim", trim);
+        let said = reply["warning"].as_str().unwrap_or_else(|| panic!("{reply}"));
+        let (sides, width) = gap_named(said);
+        let r = 641.0_f64 / 8.0;
+        let corner = [0.0, 0.0, 4.0 - r + (r * r - 225.0).sqrt()];
+        assert!(sides.iter().all(|(_, at)| at.iter().zip(corner).all(|(a, c)| (a - c).abs() < 0.5)), "{said}");
+        assert!(width > 0.01 && width < 0.1, "{said}");
+    }
+
+    /// Trims that leave no gap, or one nobody asked to close, say nothing. The corner of #37038 closed
+    /// by one Trim of all three: 40 x 40 and 2 of 40 x 20. A sheet beside a lower one, whose side
+    /// stands free above it: 40 x 20 and 40 x 12. A sheet narrower than the base it is grown down to:
+    /// 20 x 20, and 50 x 30 of the base. And SheetB left 3 short of SheetA by a Trim without Extend:
+    /// 40 x 40, 40 x 20 and 37 x 20.
+    #[test]
+    fn a_trim_that_leaves_no_gap_says_nothing() {
+        let back = [0.0, -1.0, 0.0];
+        let trims = |s: &mut Session, params: &[Value], area: f64| {
+            for p in params {
+                let reply = run(s, "surface.trim", p.clone());
+                assert!(reply["warning"].is_null(), "{p}: {reply}");
+            }
+            assert!((total_area(s) - area).abs() < 1e-6, "{} for {area}", total_area(s));
+        };
+        let mut s = Session::default();
+        base_and_two_sheets(&mut s);
+        let all = json!({"body": "Base", "with": ["SheetA", "SheetB"], "keep": [20, 20, 0], "keep_with": [[20, 0, 12], [0, 20, 12]], "extend": true, "stitch": true});
+        trims(&mut s, &[all], 3200.0);
+
+        let mut s = Session::default();
+        rectangle(&mut s, "SheetA", [[3.0, 0.0, 0.0], X, Z], 37.0, 20.0);
+        rectangle(&mut s, "Low", [[0.0, 40.0, 0.0], back, Z], 50.0, 12.0);
+        trims(
+            &mut s,
+            &[json!({"body": "SheetA", "with": "Low", "keep": [20, 0, 8], "keep_with": [0, 20, 8], "extend": true, "stitch": true})],
+            1280.0,
+        );
+
+        let mut s = Session::default();
+        rectangle(&mut s, "Base", [[0.0; 3], X, Y], 50.0, 40.0);
+        rectangle(&mut s, "Narrow", [[15.0, 10.0, 3.0], X, Z], 20.0, 17.0);
+        trims(
+            &mut s,
+            &[json!({"body": "Narrow", "with": "Base", "keep": [25, 10, 8], "keep_with": [25, 30, 0], "extend": true, "stitch": false})],
+            1900.0,
+        );
+
+        let mut s = Session::default();
+        rectangle(&mut s, "Base", [[-10.0, -10.0, 0.0], X, Y], 50.0, 50.0);
+        rectangle(&mut s, "SheetA", [[-10.0, 0.0, -5.0], X, Z], 50.0, 25.0);
+        rectangle(&mut s, "SheetB", [[0.0, 40.0, -5.0], back, Z], 37.0, 25.0);
+        let first = json!({"body": "Base", "with": "SheetA", "keep": [20, 20, 0], "keep_with": [20, 0, 12], "extend": false, "stitch": true});
+        let second =
+            json!({"body": "Base", "with": "SheetB", "keep": [[20, 20, 0], [20, 0, 12]], "keep_with": [0, 20, 12], "extend": false, "stitch": true});
+        trims(&mut s, &[first, second], 3140.0);
+    }
+
+    /// The same three sheets drawn on the base and stitched: free are the base's far two sides and the
+    /// 3 of each near one the sheets leave, and three of each sheet, 10. The Stitch names the gap
+    /// after them, where SheetB is shown from a part moved 7 along x too, and one told to stay open
+    /// says nothing.
+    #[test]
+    fn a_stitch_names_the_gap_it_leaves_at_a_corner() {
+        for moved in [0.0, 7.0] {
+            let mut s = Session::default();
+            rectangle(&mut s, "Base", [[0.0, 0.0, 0.0], X, Y], 40.0, 40.0);
+            rectangle(&mut s, "SheetA", [[3.0, 0.0, 0.0], X, Z], 37.0, 20.0);
+            if moved != 0.0 {
+                run(&mut s, "component.create", json!({"name": "SidePart", "grounded": false}));
+            }
+            rectangle(&mut s, "SheetB", [[-moved, 40.0, 0.0], [0.0, -1.0, 0.0], Z], 37.0, 20.0);
+            if moved != 0.0 {
+                run(&mut s, "component.activate", json!({"component": "root"}));
+                run(&mut s, "occurrence.move", json!({"occurrence": "SidePart:1", "space": "world", "translate": [moved, 0, 0]}));
+            }
+            let mut params = json!({"bodies": ["Base", "SheetA", "SheetB"]});
+            let reply = run(&mut s, "surface.stitch", params.clone());
+            let said = reply["warning"].as_str().unwrap_or_else(|| panic!("{reply}"));
+            assert!(said.starts_with("Stitch result `Base` remains open (boundary edges: 10). The sides of "), "{said}");
+            let (sides, width) = gap_named(said);
+            assert_eq!(sides, [("SheetA".to_string(), [3.0, 0.0, 10.0]), ("SheetB".to_string(), [0.0, 3.0, 10.0])], "{said}");
+            assert_eq!(width, 3.0, "{said}");
+            run(&mut s, "edit.undo", json!({}));
+            params["allow_open"] = json!(true);
+            let reply = run(&mut s, "surface.stitch", params);
+            assert!(reply["warning"].is_null(), "{reply}");
+        }
+    }
+
     /// Open results still succeed, but the reply and timeline say how many boundaries remain.
     #[test]
     fn stitch_reports_open_boundary_edges() {

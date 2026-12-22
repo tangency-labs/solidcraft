@@ -23,6 +23,7 @@ use solidcore_ops::eval_curve::ExactCurve;
 use solidcore_record::brep::{self as b, Brep, Curve2};
 use solidcore_record::{Plane, Region2, Seg2, Vec2, Vec3};
 use solidcraft_geom::bspline::{HPoint, NurbsSurface};
+use solidcraft_kernel_api::op_values::OpenSlot;
 use solidcraft_kernel_api::refusals::NoCroppedSlab;
 
 use crate::body::Body;
@@ -1027,6 +1028,37 @@ pub fn sewn_beside_shared_edge(sewn: &Body) -> Result<Option<usize>> {
     };
     let between = |a: &[usize], b: &[usize]| a.iter().any(|x| b.iter().any(|y| x != y));
     Ok(on.into_iter().find(|on| between(&from(on.edge), &from(on.shared))).map(|on| on.edge))
+}
+
+/// The narrow gaps a body sewn from several (by [`stitch`] or [`stitch_at_requested_tolerance`] at
+/// `tol`, whose history it carries) leaves open between two of them, where a side of one stops
+/// short of the other along the line they were to meet on
+/// ([`solidcore_ops::stitch::open_slots`], which says what counts as one: an ordinary rim, a
+/// sheet narrower or lower than its neighbour, or two that lie near each other are none). A gap
+/// inside one of the bodies is that body's own and is not listed, nor is one at a face whose
+/// body the history does not say.
+///
+/// # Errors
+/// [`KernelError::Failed`] for a mesh body and the kernel's failure; [`KernelError::Stopped`]
+/// where the work was stopped.
+pub fn sewn_open_slots(sewn: &Body, tol: f64) -> Result<Vec<OpenSlot>> {
+    const WHAT: &str = "gaps a stitch leaves open";
+    let form = sewn.ops_body_result(WHAT, || failed(format!("{WHAT}: a mesh body has none")))?;
+    let (body, order) = &*form;
+    let sheets: Vec<Option<usize>> = (0..order.faces.len()).map(|f| sewn_from(sewn, f)).collect();
+    let found = crate::watch::under_stop(|| solidcore_ops::stitch::open_slots(body, order, &sheets, pairing_distance(sewn.size(), tol)))
+        .map_err(|e| crate::body::ops_failure(WHAT, e))?;
+    let sheet = |face: usize| sheets.get(face).copied().flatten();
+    let at = |side: &solidcore_ops::stitch::ShortSide| Vec3::new(side.at.x, side.at.y, side.at.z);
+    let named = found.iter().filter_map(|s| {
+        Some(OpenSlot {
+            short: (sheet(s.short.face)?, at(&s.short)),
+            other: sheet(s.other)?,
+            other_short: s.other_short.as_ref().map(at),
+            width: s.gap,
+        })
+    });
+    Ok(named.collect())
 }
 
 /// The seams of a surface body sewn from two (by [`stitch`], whose history it carries): each
@@ -6278,6 +6310,73 @@ mod tests {
 
     fn moved(body: &Body, by: Vec3) -> Body {
         crate::transform(body, by, Vec3::ZERO, Vec3::Z, 0.0).unwrap()
+    }
+
+    /// The square of a corner's floor, `len` on a side at z 0, one of whose corners is the origin.
+    fn floor_at_the_corner(len: f64) -> Body {
+        let block = box_solid(Vec3::ZERO, Vec3::new(len, len, 0.1 * len)).unwrap();
+        face_sheet(&block, nearest_face(&block, Vec3::new(0.5 * len, 0.5 * len, 0.0)).unwrap()).unwrap()
+    }
+
+    /// The gaps left between `sheets` sewn together: which stops short of which, whether both do,
+    /// and how wide.
+    fn gaps_between(sheets: &[&Body]) -> Vec<(usize, usize, bool, f64)> {
+        let sewn = stitch(sheets, 0.0).unwrap();
+        let slots = sewn_open_slots(&sewn, 0.0).unwrap();
+        slots.iter().map(|s| (s.short.0, s.other, s.other_short.is_some(), s.width)).collect()
+    }
+
+    /// Two sheets 20 high stand on a floor 40 square, in the planes that meet on the z axis (#37038).
+    /// The one that stops `gap` short of the axis leaves a gap of just that width: to the other's
+    /// side where that one reaches, and to the corner of the floor where both stop short. It is
+    /// found at every size, far from the origin, and whatever the order of the sheets.
+    #[test]
+    fn a_side_that_stops_short_of_a_corner_is_found_at_every_size() {
+        for (scale, at) in [(1.0, 0.0), (0.01, 0.0), (100.0, 0.0), (1.0, 5000.0)] {
+            let (len, high, gap) = (40.0 * scale, 20.0 * scale, 3.0 * scale);
+            let to = Vec3::new(at, at, at);
+            let floor = moved(&floor_at_the_corner(len), to);
+            let whole = moved(&sheet_on_the_z_axis(0.0, len, 0.0, high), to);
+            let short = |deg: f64, x: f64, y: f64| moved(&sheet_on_the_z_axis(deg, len - gap, 0.0, high), Vec3::new(at + x, at + y, at));
+            let (a, b) = (short(0.0, gap, 0.0), short(90.0, 0.0, gap));
+            for (sheets, one, other, both) in [
+                ([&floor, &whole, &b], 2, 1, false),
+                ([&b, &whole, &floor], 0, 1, false),
+                ([&floor, &a, &b], 1, 2, true),
+                ([&b, &floor, &a], 0, 2, true),
+            ] {
+                let found = gaps_between(&sheets);
+                let [(s, o, too, width)] = found[..] else { panic!("scale {scale} at {at}: {found:?}") };
+                assert!((s, o) == (one, other) || (both && (o, s) == (one, other)), "scale {scale} at {at}: {found:?}");
+                assert_eq!(too, both, "scale {scale} at {at}: {found:?}");
+                assert!((width - gap).abs() < 1e-6 * len, "scale {scale} at {at}: {width}");
+            }
+        }
+    }
+
+    /// What is open on purpose is no gap: a closed corner's rims; a sheet lower or narrower than its
+    /// neighbour, whose side runs across the other's; two sheets a little apart side by side, or in
+    /// one plane; a sheet that stops further away than its own side is long (25 from the axis, 20
+    /// high); and a gap one body came with.
+    #[test]
+    fn sides_that_are_open_on_purpose_are_no_gap() {
+        let floor = floor_at_the_corner(40.0);
+        let sheet = |deg, len, high| sheet_on_the_z_axis(deg, len, 0.0, high);
+        let (a, b) = (sheet(0.0, 40.0, 20.0), sheet(90.0, 40.0, 20.0));
+        let short = moved(&sheet(90.0, 37.0, 20.0), Vec3::new(0.0, 3.0, 0.0));
+        let one_body = stitch(&[&floor, &a, &short], 0.0).unwrap();
+        for (what, sheets) in [
+            ("a closed corner", vec![floor.clone(), a.clone(), b.clone()]),
+            ("a lower sheet", vec![floor.clone(), a.clone(), sheet(90.0, 40.0, 12.0)]),
+            ("a narrower sheet", vec![floor.clone(), a.clone(), sheet(90.0, 30.0, 20.0)]),
+            ("two side by side", vec![a.clone(), moved(&a, Vec3::new(0.0, 1.0, 0.0))]),
+            ("two in one plane", vec![a.clone(), moved(&a, Vec3::new(41.0, 0.0, 0.0))]),
+            ("one far off", vec![floor.clone(), a.clone(), moved(&sheet(90.0, 15.0, 20.0), Vec3::new(0.0, 25.0, 0.0))]),
+            ("a gap of one body", vec![one_body, moved(&floor, Vec3::new(0.0, 0.0, -30.0))]),
+        ] {
+            let found = gaps_between(&sheets.iter().collect::<Vec<_>>());
+            assert!(found.is_empty(), "{what}: {found:?}");
+        }
     }
 
     /// The edges of a stitch's result that lie along one two other faces share (#24356), sheets

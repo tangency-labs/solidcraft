@@ -43,6 +43,7 @@ pub mod r#loop;
 pub mod moved_face;
 pub mod normal;
 pub mod offset_wall;
+pub mod open_slots;
 pub mod path_plane;
 mod planar_disjoint;
 pub mod point_identity;
@@ -62,7 +63,8 @@ pub mod vertex_meet;
 pub mod walls_square;
 
 pub use face_surface::{
-    face_line_hits, face_surface_feet, face_surface_intersect, FaceLineHit, SurfaceFoot,
+    face_line_hits, face_surface_feet, face_surface_heights, face_surface_intersect, FaceLineHit,
+    SurfaceFoot, SurfaceHeight,
 };
 pub use line_meeting::{
     distance_across_surface, line_unit_direction, nearer_line_meeting, nearest_line_hit,

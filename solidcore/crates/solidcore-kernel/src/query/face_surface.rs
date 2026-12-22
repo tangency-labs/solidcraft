@@ -8,6 +8,7 @@
 //! |------|----------|
 //! | [`face_surface_intersect`] | `SmSurface::GlobalSurfaceIntersect` on a face's surface |
 //! | [`face_surface_feet`] | not upstream: `SmSurface::GlobalPointSolve` (minimize) on a face's surface, untrimmed |
+//! | [`face_surface_heights`] | not upstream: the same solve, the offset along the normal at the nearest point |
 //! | [`face_line_hits`], [`FaceLineHit`] | not upstream: `SmFace::GlobalLineIntersect` over the whole line, each place once |
 //!
 //! Deviations: this convenience entry point binds the arena face and its trimmed
@@ -242,6 +243,22 @@ fn surface_foot(
     tolerance: f64,
     p: Point3,
 ) -> Result<Option<SurfaceFoot>> {
+    let Some((foot, normal)) = nearest_on(k, surface, domain, tolerance, p)? else {
+        return Ok(None);
+    };
+    let along = (p - foot.point).cross(normal).length();
+    Ok((along <= tolerance).then_some(foot))
+}
+
+/// The point of `surface` over `domain` nearest `p`, held on a side or not, and the unit normal
+/// there; `None` where the solve finds none.
+fn nearest_on(
+    k: &Kernel,
+    surface: &Surface,
+    domain: &Extent2d,
+    tolerance: f64,
+    p: Point3,
+) -> Result<Option<(SurfaceFoot, Vec3)>> {
     let solutions = surface.global_point_solve_point_test_off::<NoObject>(
         k,
         None,
@@ -269,8 +286,57 @@ fn surface_foot(
         return Ok(None);
     };
     let normal = surface.evaluate_normal(k, foot.uv, Side::Left, Side::Left)?;
-    let along = (p - foot.point).cross(normal).length();
-    Ok((along <= tolerance).then_some(foot))
+    Ok(Some((foot, normal)))
+}
+
+/// How a point lies to a face's surface continued ([`face_surface_heights`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct SurfaceHeight {
+    /// The point's distance from the tangent plane at the surface's nearest point.
+    pub height: f64,
+    /// Its distance from that nearest point.
+    pub distance: f64,
+    /// The unit normal of the surface there.
+    pub normal: Vec3,
+}
+
+/// For each of `points`, its height over face `id`'s surface continued: the surface as
+/// [`face_surface_feet`] takes it, and past a side of a B-spline's domain, where the surface has
+/// no more definition, the tangent plane at the side's nearest point. That plane holds the
+/// straight continuation of the surface past the side, so a point the continuation runs through
+/// has no height, where [`face_surface_feet`] has no foot for it. `None` where the solve finds
+/// no nearest point.
+///
+/// # Errors
+/// Those of [`face_surface_feet`].
+pub fn face_surface_heights(
+    k: &Kernel,
+    brep: &Brep,
+    id: FaceId,
+    points: &[Point3],
+) -> Result<Vec<Option<SurfaceHeight>>> {
+    let stored = face::surface(brep, id)?
+        .ok_or_else(|| {
+            SolidError::query(
+                "query::face_surface_heights",
+                QueryFailure::FaceWithoutSurface,
+            )
+        })?
+        .clone_for_evaluation()?;
+    let surface = untrimmed(k, stored, points)?;
+    let domain = surface.natural_uv_domain_with_nurb(k)?;
+    let tolerance = face::tolerance(brep, id)?;
+    points
+        .iter()
+        .map(|&p| {
+            let nearest = nearest_on(k, &surface, &domain, tolerance, p)?;
+            Ok(nearest.map(|(foot, normal)| SurfaceHeight {
+                height: (p - foot.point).dot(normal).abs(),
+                distance: foot.distance,
+                normal,
+            }))
+        })
+        .collect()
 }
 
 #[cfg(test)]
