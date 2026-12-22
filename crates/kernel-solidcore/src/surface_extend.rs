@@ -1510,12 +1510,15 @@ fn said(n: solidcraft_smlib::trim::ExtendNote, at: Vec3) -> Option<ExtendNote> {
 }
 
 /// Why the edge's offset across the surface was not built, in words: the kernel's own reason
-/// where it gives one (the offset folds over itself, leaves the surface, …).
+/// where it gives one (the offset folds over itself, leaves the surface, …). A distance too far
+/// for the offset is said by its typed reason, in [`reason`]'s words: the clause a refusal past
+/// the surface's own bounds ends with ([`too_far`] says the offset's own four in a sentence of
+/// their own, with the distance), which reads inside the note's brackets.
 fn offset_refusal(why: &solidcore_ops::Error) -> String {
     match why {
         solidcore_ops::Error::Refused { reason, .. } => (*reason).to_string(),
         solidcore_ops::Error::Unsupported(what) | solidcore_ops::Error::Unported(what) => format!("not supported yet: {what}"),
-        solidcore_ops::Error::TooFar { .. } => "the edge's offset across the surface does not reach that far".into(),
+        solidcore_ops::Error::TooFar { why, .. } => reason(*why).into(),
         solidcore_ops::Error::NoEffect => "the distance is within the body's tolerance, too short to measure all along the edge".into(),
         e => e.to_string(),
     }
@@ -3123,6 +3126,43 @@ mod tests {
         // the faces of a corner refused together: no one edge named
         let corner = Refusal::TooFar { at: None, distance: 25.0, why: ExtendRefusal::PastPole, largest: None }.error().to_string();
         assert!(corner.contains("cannot be extended 25 mm past the edges: it would run past a pole"), "{corner}");
+    }
+
+    /// An edge extended at its middle only, its offset across the surface too far for it, says
+    /// the offset's own reason (fold, leaves the surface, past the continuation, across the
+    /// outline, …), typed since #32982, in the words its refusal uses ([`reason`]), not one
+    /// sentence for all of them; the longest distance the offset builds to stays the note's.
+    /// Before #32982 the offset's fold and leaving came as the kernel's text; 0.68.0 said "the
+    /// offset leaves the surface" there.
+    #[test]
+    fn a_middle_only_note_says_why_the_offset_is_too_far() {
+        let at = Vec3::new(17.0, 23.0, 5.0);
+        for (why, says) in [
+            (ExtendRefusal::Folds, "the moved edge's offset folds over itself, past its radius of curvature on the surface"),
+            (ExtendRefusal::LeavesSurface, "the moved edge's offset leaves the surface"),
+            (ExtendRefusal::PastContinuation, "the grown trim runs past the surface's continuation"),
+            (ExtendRefusal::CrossesOutline, "the grown trim crosses the face's own outline"),
+            (ExtendRefusal::PastPole, "it would run past a pole of its surface"),
+            (ExtendRefusal::PastApex, "it would run past the apex of its cone"),
+            (ExtendRefusal::OverATurn, "it would wrap round its surface past a full turn"),
+            (ExtendRefusal::WeightVanishes, "a weight of the extended surface would not stay positive"),
+            (ExtendRefusal::NotExact, "its length across the side can't be measured to the kernel's tolerance that far"),
+            (ExtendRefusal::LengthNotMet, "its length can't be certified to the kernel's tolerance"),
+        ] {
+            for largest in [None, Some(8.5)] {
+                let too_far = solidcore_ops::Error::TooFar { largest, why };
+                assert_eq!(offset_refusal(&too_far), says, "{why:?}");
+                let note = solidcraft_smlib::trim::ExtendNote::MiddleOnly { uniform_up_to: largest, why: too_far };
+                assert_eq!(said(note, at), Some(ExtendNote::MiddleOnly { at, uniform_up_to: largest, why: says.into() }), "{why:?}");
+            }
+        }
+        // the other reasons as they were
+        let refused = solidcore_ops::Error::Refused { operation: "offset", reason: "the offset does not settle" };
+        assert_eq!(offset_refusal(&refused), "the offset does not settle");
+        assert_eq!(
+            offset_refusal(&solidcore_ops::Error::NoEffect),
+            "the distance is within the body's tolerance, too short to measure all along the edge"
+        );
     }
 
     /// The distance an extension builds at is the kernel's bound (a full turn, a pole), and one
