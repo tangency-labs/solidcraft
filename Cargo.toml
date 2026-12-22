@@ -129,7 +129,8 @@ solidcore-nurbs = { path = "solidcore/crates/solidcore-nurbs" }
 solidcore-record = { path = "solidcore/crates/solidcore-record" }
 # The modelling layer (solidcore's layers §1, "Ops"): the record-level calls SolidCraft makes into the
 # kernel, converting through solidcore-convert.
-solidcore-ops = { path = "solidcore/crates/solidcore-ops" }
+# `all-fixes`: every kernel call runs with solidcore's fixes, the first of a process included.
+solidcore-ops = { path = "solidcore/crates/solidcore-ops", features = ["all-fixes"] }
 # Records to kernel bodies and back (solidcore's layers §1, "Convert"): stage A, the feature crates' converters name it.
 solidcore-convert = { path = "solidcore/crates/solidcore-convert" }
 # STEP import and export (vendored with solidcore): the Part 21 parser is solidcore-record's.

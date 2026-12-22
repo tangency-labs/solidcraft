@@ -732,6 +732,9 @@ pub(crate) struct ViewPre {
     tool_active: bool,
     gizmo_hot: bool,
     dragging_gizmo: bool,
+    /// The gizmo's shapes, taken off the view's layer where its input ran: [`view_post`] paints
+    /// them again after the view's background and model, which would otherwise cover them.
+    gizmo: Vec<egui::epaint::ClippedShape>,
 }
 /// The Form's part of the main view before its camera input (`viewport::show_view`). `None` while
 /// a dialog has the pointer: the view then picks for it, and [`view_behind_dialog`] draws the cage.
@@ -773,6 +776,8 @@ pub(crate) fn view_pre(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect) 
         && hit_position.is_some_and(|p| oriented_triad(app).is_some_and(|t| crate::gizmo::contains_pointer(&before, &t, p)));
     // On the view's own layer, so the cards and panels over the view cover it.
     let painter = ui.painter().clone();
+    let layer = painter.layer_id();
+    let gizmo_from = ui.ctx().graphics_mut(|g| g.entry(layer).next_idx().0);
     let dragging_gizmo = if busy || tool_active || selecting_region || escape {
         false
     } else if geometry_first && app.forms_prototype.gizmo_drag.is_none() {
@@ -783,13 +788,28 @@ pub(crate) fn view_pre(app: &mut SolveApp, ui: &mut egui::Ui, rect: egui::Rect) 
     } else {
         show_gizmo(app, ui, &painter, &before)
     };
-    Some(ViewPre { busy, escape, insertion_active, tool_active, gizmo_hot, dragging_gizmo })
+    // The gizmo's input runs here, before the view's camera; its picture waits for the view's
+    // background and model, which are painted after this on the same layer.
+    let gizmo = ui.ctx().graphics_mut(|g| {
+        let list = g.entry(layer);
+        let mut taken = Vec::new();
+        for i in gizmo_from..list.next_idx().0 {
+            list.mutate_shape(egui::layers::ShapeIdx(i), |s| {
+                let shape = std::mem::replace(&mut s.shape, egui::Shape::Noop);
+                let mut moved = s.clone();
+                moved.shape = shape;
+                taken.push(moved);
+            });
+        }
+        taken
+    });
+    Some(ViewPre { busy, escape, insertion_active, tool_active, gizmo_hot, dragging_gizmo, gizmo })
 }
 /// The Form's part of the main view after its camera input: picking the cage, dragging, regions,
 /// tools and the overlays drawn over the view (`viewport::show_view`). The main view's own
 /// picking is off meanwhile: its picks are the cage's.
 pub(crate) fn view_post(app: &mut SolveApp, ui: &mut egui::Ui, proj: &crate::viewport::Proj, input: &crate::navigation::CameraInput, pre: ViewPre) {
-    let ViewPre { busy, escape, insertion_active, tool_active, gizmo_hot, dragging_gizmo } = pre;
+    let ViewPre { busy, escape, insertion_active, tool_active, gizmo_hot, dragging_gizmo, gizmo } = pre;
     let proj = *proj;
     let block_region_result = busy
         || tool_active
@@ -894,7 +914,7 @@ pub(crate) fn view_post(app: &mut SolveApp, ui: &mut egui::Ui, proj: &crate::vie
         || extrusion::active(app)
         || transform_job::active(app);
     app.forms_prototype.hover = input.hover.filter(|_| input.inside && !hover_blocked).and_then(|p| surface::nearest(app, &proj, p));
-    paint_view(app, ui, &proj);
+    paint_view(app, ui, &proj, gizmo);
     selection::paint_region(app, ui);
     tool_panel::pointer(app, ui, &proj, input);
     if insertion_active && !busy {
@@ -914,13 +934,24 @@ pub(crate) fn view_behind_dialog(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj)
     transform_job::tick(app, ui.ctx());
     live_cad::restore_fixed_profile_handles(app);
     app.forms_prototype.hover = None;
-    paint_view(app, ui, proj);
+    paint_view(app, ui, proj, Vec::new());
 }
-/// The cage's own overlays over the main view, and its surface where no graphics card draws it.
-fn paint_view(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
+/// The cage's surface where no graphics card draws it, the gizmo's shapes ([`ViewPre::gizmo`]) and
+/// the cage's own overlays over the main view.
+fn paint_view(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj, gizmo: Vec<egui::epaint::ClippedShape>) {
     if app.viewport.gpu.is_none() {
         render_cpu(app, ui, proj);
     }
+    // The gizmo over the view's background and model (on the GPU or above), under the cage's
+    // overlays as in the Form's own view, and on the view's layer under the cards.
+    let layer = ui.layer_id();
+    ui.ctx().graphics_mut(|g| {
+        let list = g.entry(layer);
+        for shape in gizmo {
+            let at = list.add(shape.clip_rect, egui::Shape::Noop);
+            list.mutate_shape(at, |s| *s = shape);
+        }
+    });
     surface::overlay(app, ui, proj);
     soft_selection::paint(app, ui, proj);
     transform_feedback::paint(app, ui, proj);
@@ -1543,6 +1574,9 @@ fn render_cpu(app: &mut SolveApp, ui: &egui::Ui, proj: &Proj) {
     let Some(form) = &app.session.forms_prototype else { return };
     let ghost = extrusion::preview(app);
     let tokens = Tokens::get();
+    for entry in context::drawn_with_form(app) {
+        fallback(ui, proj, &entry.mesh, entry.display_color(&tokens));
+    }
     if let Some(preview) = combine_preview::ready(app) {
         for entry in preview.entries.iter().filter(|entry| entry.name.as_ref().is_none_or(|name| app.session.body_visible(name))) {
             fallback(ui, proj, &entry.mesh, entry.display_color(&tokens));
@@ -1624,6 +1658,26 @@ pub(crate) fn view_scene(app: &mut SolveApp, proj: &Proj) {
                     if mesh.edge_visible(i) {
                         for pair in curve.windows(2) {
                             scene.line(pair[0].to_f32(), pair[1].to_f32(), ghost_color, 1.0, false);
+                        }
+                    }
+                }
+            }
+            // Staged parts and a previewed companion Form are not the design's bodies: the main
+            // view draws none of them, so they go in the Form's scene, as in the Form's own view.
+            for entry in context::drawn_with_form(app) {
+                let color = scene.color(entry.display_color(&tokens).to_array());
+                for triangle in entry.mesh.triangle_indices() {
+                    for &id in triangle {
+                        if let (Some(p), Some(n)) = (entry.mesh.positions.get(id as usize), entry.mesh.normals.get(id as usize)) {
+                            scene.tri(p.to_f32(), n.to_f32(), color);
+                            bounds.add(*p);
+                        }
+                    }
+                }
+                for (i, curve) in entry.mesh.edges.iter().enumerate() {
+                    if entry.mesh.edge_visible(i) {
+                        for pair in curve.windows(2) {
+                            scene.line(pair[0].to_f32(), pair[1].to_f32(), edge_color, 1.0, false);
                         }
                     }
                 }
@@ -2421,6 +2475,71 @@ mod tests {
         assert_eq!(form.inspect()["undo"].as_u64(), Some(undo + 1));
         h.app.session.execute("form.prototype.undo", &json!({})).unwrap();
         assert_eq!(h.app.session.forms_prototype.as_ref().unwrap().definition(), source);
+    }
+
+    /// The gizmo's input runs before the main view's camera, but its picture is painted after the
+    /// view's background (and the model drawn over it): painted where its input ran, the
+    /// background mesh covered it on the same layer while its handles still took drags.
+    #[test]
+    fn the_gizmo_is_painted_over_the_main_views_background() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[20,20,1],"segments":[4,4,1],"levels":0})).unwrap();
+        h.app.forms_prototype.elements.insert(Element::Vertex(12));
+        selection::sync(&mut h.app);
+        h.app.forms_prototype.pick = Pick::Face;
+        settle(&mut h);
+        assert!(oriented_triad(&h.app).is_some(), "a picked point shows the gizmo");
+        let view = h.app.viewport.rect.unwrap();
+        let background = h
+            .shapes
+            .iter()
+            .position(|s| {
+                matches!(&s.shape, egui::Shape::Mesh(mesh)
+                    if mesh.vertices.first().is_some_and(|v| v.pos == view.left_top())
+                        && mesh.vertices.get(2).is_some_and(|v| v.pos == view.right_bottom()))
+            })
+            .expect("the view's background mesh");
+        // The gizmo's centre ball: a 6 px disc with a grey rim (`gizmo::show_with`).
+        let ball = h
+            .shapes
+            .iter()
+            .position(|s| {
+                matches!(&s.shape, egui::Shape::Circle(c)
+                    if c.radius == 6.0 && c.stroke == egui::Stroke::new(1.5, egui::Color32::from_gray(60)) && view.contains(c.center))
+            })
+            .expect("the gizmo is painted");
+        assert!(background < ball, "the gizmo (shape {ball}) is painted after the view's background (shape {background})");
+    }
+
+    /// Form jobs run whichever views draw the cage: Finish on the card of a tiled window starts its
+    /// worker there, and its result lands without the window going back to one view.
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn finish_on_the_card_of_a_tiled_window_lands() {
+        let mut h = crate::scenario::Harness::new();
+        h.app.home.open = false;
+        h.app.run("tab.view.layout", json!({"layout":"side_by_side","window":0})).unwrap();
+        h.app.run("form.prototype.create", json!({"primitive":"face","dimensions":[12,12,1],"segments":[2,2,1],"levels":0})).unwrap();
+        settle(&mut h);
+        assert!(crate::view_tiles::shown(&h.app), "the window shows its views tiled");
+        let features = h.app.session.doc.features.len();
+        crate::test_support::click(&mut h, "forms_finish");
+        assert!(app_finishing(&h.app), "the card's Finish starts its worker: {:?}", h.app.status);
+        for _ in 0..20 {
+            if h.app.session.forms_prototype.is_none() {
+                break;
+            }
+            wait_for_workers(&mut h.app);
+            h.frame();
+        }
+        assert!(h.app.session.forms_prototype.is_none(), "Finish landed in the tiled window: {:?}", h.app.status);
+        assert!(crate::view_tiles::shown(&h.app), "still tiled");
+        assert_eq!(h.app.session.doc.features.len(), features + 1, "the Form feature was added");
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    fn app_finishing(app: &SolveApp) -> bool {
+        (app.forms_prototype.pending.is_some() && finish::pending_label(app) == "forms.prototype.fitting") || app.session.forms_prototype.is_none()
     }
 
     #[test]
