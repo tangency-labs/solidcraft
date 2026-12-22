@@ -12849,8 +12849,7 @@ fn rectangular_pattern_total_length_refuses_component_selectors() {
     assert_eq!(body_boxes(&mut s), before);
 }
 
-/// An invalid legacy component pattern must not prevent a later pattern placing
-/// its copies: a 10 mm part at offsets 30 and 60 has its far face at 70.
+/// An invalid legacy component pattern must not prevent a later pattern placing its copies.
 #[test]
 fn rectangular_pattern_total_length_invalid_component_does_not_block_others() {
     let mut s = Session::default();
@@ -12866,10 +12865,16 @@ fn rectangular_pattern_total_length_invalid_component_does_not_block_others() {
         *distance1 = solidcraft_doc::PatternDistance::CountTotal;
         *extent1 = Some("59.74 mm".into());
     }
-    let error = solidcraft_doc::reconcile_component_patterns(Arc::make_mut(&mut s.doc), &s.model.state()).unwrap_err();
-    assert!(error.to_string().contains("total length requires body or feature seeds"), "{error}");
-    let boxes = body_boxes(&mut s);
-    assert!((boxes.iter().map(|b| b[1][0]).fold(f64::NEG_INFINITY, f64::max) - 70.0).abs() < 1e-6, "{boxes:?}");
+    // Through the app's own refresh: the next pattern places its copy at y = 50, and the design
+    // keeps the seed, the failed pattern's copy at x = 20 and the sound one's at 30 and 60.
+    let reply = run(&mut s, "solid.pattern.rectangular", json!({"components":["Part"],"dir1":[0,1,0],"count1":2,"spacing1":50}));
+    assert_eq!(reply["occurrences"].as_array().map(Vec::len), Some(1), "{reply}");
+    let corners: Vec<[f64; 2]> = body_boxes(&mut s).iter().map(|b| [b[0][0], b[0][1]]).collect();
+    let want = [[0.0, 0.0], [0.0, 50.0], [20.0, 0.0], [30.0, 0.0], [60.0, 0.0]];
+    assert_eq!(corners.len(), want.len(), "{corners:?}");
+    for (got, want) in corners.iter().zip(want) {
+        assert!((got[0] - want[0]).abs() < 1e-6 && (got[1] - want[1]).abs() < 1e-6, "{corners:?}");
+    }
 }
 
 /// Failed transforms must reach the command reply, including for the pre-existing
