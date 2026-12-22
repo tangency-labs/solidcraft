@@ -20,13 +20,6 @@
 //! otherwise the faces stay as they were. It is decided from the input's geometry, before
 //! anything is offset.
 //!
-//! The joined copy can still be refused where the pieces are not. Take a block's round split
-//! along its middle, with a wall so thick that the offsets of the two walls beside the round
-//! cross each other before they reach it: the whole round is refused, and each piece's wall is
-//! bridged where the round begins. So where the cavity of the joined copy is refused, or the
-//! join itself fails, the cavity is made from the faces as they were picked, as it was before
-//! the join (`joined_cavity` in `p2.rs`). Only a cancellation is passed on.
-//!
 //! Bounds: no recursion; each open face is tried at most once.
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -62,10 +55,9 @@ struct Met {
     held: bool,
 }
 
-/// A copy of `source` with the faces of `open` (the faces an inward shell of `source` with the
-/// wall `wall` > 0 keeps open) that the module's rule makes one joined, and the faces of `open`
-/// left on it; `None` where none are joined. `source` is left as it came: where the cavity of
-/// the copy is refused, the caller makes it from `source` and `open` as they were.
+/// Joins the faces of `open` (the faces an inward shell of `source` with the wall `wall` > 0
+/// keeps open) that the module's rule makes one, in `source`, and takes the faces that went out
+/// of `open`. Whether any did.
 ///
 /// # Errors
 ///
@@ -74,52 +66,49 @@ struct Met {
 /// faces as they were.
 pub(super) fn join(
     k: &mut Kernel,
-    source: &Brep,
-    open: &[FaceId],
+    source: &mut Brep,
+    open: &mut Vec<FaceId>,
     wall: f64,
-) -> Result<Option<(Brep, Vec<FaceId>)>> {
+) -> Result<bool> {
     if splits(k, source, open)?.is_empty() {
-        return Ok(None);
+        return Ok(false);
     }
-    // the crossings are read on a copy too: reading them can fill in the body's trims
-    let mut body = source.clone_standing_for_self_keeping_definitions()?;
-    let mut faces = open.to_vec();
     let mut tried: BTreeSet<FaceId> = BTreeSet::new();
     let mut changed = false;
-    let before = crossings(k, &mut body, &faces, wall)?;
+    let before = crossings(k, source, open, wall)?;
     for met in &before {
         k.check_cancelled(OP)?;
         // a face tried with another wall or another piece is not tried again
         if tried.contains(&met.open) {
             continue;
         }
-        let (pieces, edges) = piece(&splits(k, &body, &faces)?, met.open);
+        let (pieces, edges) = piece(&splits(k, source, open)?, met.open);
         tried.extend(&pieces);
         if edges.is_empty() {
             continue;
         }
-        let axis = body
+        let axis = source
             .face(met.wall)?
             .surface
             .as_ref()
             .and_then(cone_equation)
             .map(|cone| cone.axis);
-        let mut trial = body.clone_standing_for_self_keeping_definitions()?;
-        if !ignored(joined(k, &mut trial, &faces, met.open, axis))?.unwrap_or(false) {
+        let mut trial = source.clone_standing_for_self_keeping_definitions()?;
+        if !ignored(joined(k, &mut trial, open, met.open, axis))?.unwrap_or(false) {
             continue;
         }
-        let now: Vec<FaceId> = faces
+        let now: Vec<FaceId> = open
             .iter()
             .copied()
             .filter(|&f| trial.face(f).is_ok())
             .collect();
         if improves(&before, &crossings(k, &mut trial, &now, wall)?, &pieces) {
-            body = trial;
-            faces = now;
+            *source = trial;
+            *open = now;
             changed = true;
         }
     }
-    Ok(changed.then_some((body, faces)))
+    Ok(changed)
 }
 
 /// Whether the crossings `after` on the faces `pieces` joined are better held than `before`: no
