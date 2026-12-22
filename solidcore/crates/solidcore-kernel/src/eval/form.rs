@@ -916,6 +916,29 @@ pub fn extent(
     loops: &[Vec<(&Curve, [f64; 2], bool)>],
     reach: f64,
 ) -> Result<Option<[[f64; 2]; 2]>, EvalError> {
+    extent_of(label, loops, reach, false)
+}
+
+/// [`extent`] of a face whose loops are known to run the right way round: the face is on their
+/// left in (u, v), and a loop through two poles turns past each the way that keeps it there, so a
+/// lune wider than half a turn keeps its width. [`extent`] takes the nearest way round instead,
+/// because from the face alone a wide lune and a narrow one whose loop is written the wrong way
+/// round are the same; who calls this has settled which of the two it is.
+pub fn extent_by_side(
+    label: &Surface,
+    loops: &[Vec<(&Curve, [f64; 2], bool)>],
+    reach: f64,
+) -> Result<Option<[[f64; 2]; 2]>, EvalError> {
+    extent_of(label, loops, reach, true)
+}
+
+/// [`extent`], or with `sided` [`extent_by_side`].
+fn extent_of(
+    label: &Surface,
+    loops: &[Vec<(&Curve, [f64; 2], bool)>],
+    reach: f64,
+    sided: bool,
+) -> Result<Option<[[f64; 2]; 2]>, EvalError> {
     let mut refused = None;
     // On a cylinder or cone the box depends on which loop is placed first: a hole across the
     // seam, placed before the loop that goes round the axis, pulls the box a turn to the wrong
@@ -927,7 +950,7 @@ pub fn extent(
             .map(|l| {
                 // The raw box: a circle round the axis at one height has no height but a turn's width.
                 let mut ignored = None;
-                extent_raw(label, std::slice::from_ref(l), reach, &mut ignored)
+                extent_raw(label, std::slice::from_ref(l), reach, sided, &mut ignored)
                     .map_or(0.0, |(lo, hi)| (hi[0] - lo[0]).max(0.0))
             })
             .collect();
@@ -943,27 +966,28 @@ pub fn extent(
             .iter()
             .filter_map(|i| loops.get(*i).cloned())
             .collect();
-        let out = extent_in(label, &ordered, reach, &mut refused);
+        let out = extent_in(label, &ordered, reach, sided, &mut refused);
         return match refused {
             Some(e) => Err(e),
             None => Ok(out),
         };
     }
-    let out = extent_in(label, loops, reach, &mut refused);
+    let out = extent_in(label, loops, reach, sided, &mut refused);
     match refused {
         Some(e) => Err(e),
         None => Ok(out),
     }
 }
 
-/// [`extent`]'s body: the classifier's refusal goes to `refused`.
+/// [`extent_of`]'s body: the classifier's refusal goes to `refused`.
 fn extent_in(
     label: &Surface,
     loops: &[Vec<(&Curve, [f64; 2], bool)>],
     reach: f64,
+    sided: bool,
     refused: &mut Option<EvalError>,
 ) -> Option<[[f64; 2]; 2]> {
-    let (lo, hi) = extent_raw(label, loops, reach, refused)?;
+    let (lo, hi) = extent_raw(label, loops, reach, sided, refused)?;
     (lo[0] < hi[0] && lo[1] < hi[1]).then_some([[lo[0], hi[0]], [lo[1], hi[1]]])
 }
 
@@ -973,6 +997,7 @@ fn extent_raw(
     label: &Surface,
     loops: &[Vec<(&Curve, [f64; 2], bool)>],
     reach: f64,
+    sided: bool,
     refused: &mut Option<EvalError>,
 ) -> Option<([f64; 2], [f64; 2])> {
     let eval = SurfaceEval::new(label).ok()?;
@@ -1241,10 +1266,12 @@ fn extent_raw(
         // half a turn wide (a half sphere whose rim is a meridian circle, both its halves a lune
         // of the same width) shows no width of its own: the nearest branch past each pole is a
         // tie that rounding settles, and either half could come out. It turns the way the
-        // face's side says too.
+        // face's side says too, and so does every such loop known to run the right way round
+        // (`sided`), however wide its lune is.
         wraps |= on_pole;
         let by_side = crossings + usize::from(wraps) >= 2
-            && (half
+            && (sided
+                || half
                 || l.iter().enumerate().any(|(i, (c, t, f))| {
                     l.iter()
                         .skip(i + 1)

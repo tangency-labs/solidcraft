@@ -19,6 +19,7 @@ use crate::environment::Environment;
 use crate::pbr;
 
 mod ao;
+pub mod bead_texture;
 pub use ao::GroundAo;
 mod cell_occlusion;
 mod clouds;
@@ -1030,6 +1031,10 @@ pub struct GpuScene {
     /// that comes back unchanged keeps its buffers: a design changing one body at a time (an
     /// agent adding bodies over MCP) uploads only the blocks that changed, not the whole model.
     pub blocks: Vec<SceneBlock>,
+    /// Pictures laid on this scene's faces the way reference images are, placed with the scene
+    /// (a dragged layer's move with it): the weld beads' process textures ([`bead_texture`]).
+    /// Uploaded with the scene, so drawing a frame costs no upload.
+    pub images: Vec<GpuImage>,
 }
 
 impl GpuScene {
@@ -1614,6 +1619,13 @@ pub struct GpuImage {
     /// and up the left edge). A decal's face, without a hole cut after it (#25562). `None`: the
     /// whole quad.
     pub region: Option<Arc<Vec<[[f32; 5]; 3]>>>,
+    /// The motion slot of the body under each triangle of `region`, in their order: a picture on a
+    /// body the frame draws moved ([`Frame::motions`]) moves with it. Empty: none of it moves.
+    pub moved_by: Vec<u32>,
+    /// The picture repeats along its width past `s` 0 to 1 (a weld bead's texture,
+    /// [`bead_texture`]), drawn with mip levels so it fades, not shimmers, as it gets smaller.
+    /// Off: a reference image, clamped to its edges.
+    pub tiled: bool,
 }
 
 /// Texture dimensions are adapter limits, independently of the source image's tracing grid.
@@ -1621,8 +1633,8 @@ fn canvas_image_bytes_fit([w, h]: [u32; 2], bytes: usize, limit: u32) -> bool {
     w != 0 && h != 0 && w <= limit && h <= limit && (w as usize).checked_mul(h as usize).and_then(|pixels| pixels.checked_mul(4)) == Some(bytes)
 }
 
-/// Image vertex: position (3 × f32), uv (2 × f32), opacity (f32).
-const IMG_SIZE: usize = 24;
+/// Image vertex: position (3 × f32), uv (2 × f32), opacity (f32), motion slot (u32).
+const IMG_SIZE: usize = 28;
 
 /// An image's triangles as vertices ([`IMG_SIZE`] bytes each): its whole quad on its four
 /// corners as given (a plugin screen's tile on a curved face need not be flat), or the triangles
@@ -1636,13 +1648,18 @@ fn image_vertices(img: &GpuImage) -> Vec<u8> {
             for v in c[k].iter().chain(&uv[k]).chain(std::iter::once(&img.opacity)) {
                 bytes.extend_from_slice(&v.to_le_bytes());
             }
+            bytes.extend_from_slice(&UNMOVED_SLOT.to_le_bytes());
         }
         return bytes;
     };
     let mut bytes = Vec::with_capacity(tris.len() * 3 * IMG_SIZE);
-    for [x, y, z, s, t] in tris.iter().flatten() {
-        for v in [*x, *y, *z, *s, 1.0 - t, img.opacity] {
-            bytes.extend_from_slice(&v.to_le_bytes());
+    for (i, tri) in tris.iter().enumerate() {
+        let motion = img.moved_by.get(i).copied().unwrap_or(UNMOVED_SLOT);
+        for [x, y, z, s, t] in tri {
+            for v in [*x, *y, *z, *s, 1.0 - t, img.opacity] {
+                bytes.extend_from_slice(&v.to_le_bytes());
+            }
+            bytes.extend_from_slice(&motion.to_le_bytes());
         }
     }
     bytes
@@ -2738,6 +2755,8 @@ struct GlassSource {
 
 #[derive(Default, Clone)]
 struct Batches {
+    /// The scene's own images ([`GpuScene::images`]).
+    images: Vec<SceneImage>,
     projection: Option<Arc<ground_shadow::Projection>>,
     /// The scene key whose last upload was refused by the device, and why: the same key is not
     /// retried on every repaint frame (preventing a tight-loop GPU OOM storm), and a later failure
@@ -2932,6 +2951,19 @@ impl Batches {
         {
             self.uploads = UploadStats::default();
             self.projection = sc.projected_shadow.clone();
+            // A picture that comes back with its id and version keeps its texture.
+            let before = std::mem::take(&mut self.images);
+            for img in &sc.images {
+                let kept = before.iter().find(|i| i.id == img.id && i.version == img.version).map(|i| i.bind.clone());
+                let Some(bind) = kept.or_else(|| bgl.image.bind(device, queue, img)) else { continue };
+                let bytes = image_vertices(img);
+                if let Some(quad) = (!bytes.is_empty()).then(|| upload(device, "sc_scene_image", &bytes, IMG_SIZE)).flatten() {
+                    self.images.push(SceneImage { id: img.id, version: img.version, bind, quad });
+                }
+            }
+            if upload_refused() {
+                return;
+            }
             self.shadow_fallback = sc.projected_shadow.as_ref().and_then(|p| upload(device, "sc_shadow_fallback", &p.fallback, TRI_SIZE));
             if upload_refused() {
                 return;
@@ -4088,6 +4120,75 @@ pub(crate) struct Group0 {
     /// Group 3 of the instanced edge pipelines (their segments), where the renderer draws
     /// instanced edges ([`edges`]).
     pub edges: Option<wgpu::BindGroupLayout>,
+    /// Group 1 of the image pipeline and its samplers (clamped, repeating along): what a scene's
+    /// own images ([`GpuScene::images`]) are bound with.
+    pub image: ImageBinding,
+}
+
+/// How an image's picture is bound for the image pipeline: its group's layout, the sampler of a
+/// reference image (clamped to its edges) and that of a tiled one (repeating along, mip mapped).
+#[derive(Clone)]
+pub(crate) struct ImageBinding {
+    pub layout: wgpu::BindGroupLayout,
+    pub clamped: wgpu::Sampler,
+    pub tiled: wgpu::Sampler,
+}
+
+impl ImageBinding {
+    /// `img`'s picture uploaded, bound with its sampler; `None` when the device can't take it.
+    /// A tiled picture gets its mip levels ([`bead_texture::mip_levels`]).
+    fn bind(&self, device: &wgpu::Device, queue: &wgpu::Queue, img: &GpuImage) -> Option<wgpu::BindGroup> {
+        let [w, h] = img.size;
+        if !canvas_image_bytes_fit(img.size, img.rgba.len(), device.limits().max_texture_dimension_2d) {
+            return None;
+        }
+        let levels = if img.tiled { bead_texture::mip_levels(img.size, &img.rgba) } else { Vec::new() };
+        let tex = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("sc_image"),
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: u32::try_from(levels.len()).unwrap_or(1).max(1),
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let first = [(img.size, img.rgba.as_slice())];
+        let all: Vec<([u32; 2], &[u8])> = if levels.is_empty() { first.to_vec() } else { levels.iter().map(|(s, p)| (*s, p.as_slice())).collect() };
+        for (mip, ([lw, lh], pixels)) in all.into_iter().enumerate() {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &tex,
+                    mip_level: u32::try_from(mip).unwrap_or(0),
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                pixels,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * lw), rows_per_image: Some(lh) },
+                wgpu::Extent3d { width: lw, height: lh, depth_or_array_layers: 1 },
+            );
+        }
+        let view = tex.create_view(&Default::default());
+        let sampler = if img.tiled { &self.tiled } else { &self.clamped };
+        Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("sc_image"),
+            layout: &self.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(sampler) },
+            ],
+        }))
+    }
+}
+
+/// A scene's own image on the GPU ([`GpuScene::images`]): its picture's bind (kept while its id
+/// and version stay) and its triangles.
+#[derive(Clone)]
+struct SceneImage {
+    id: u64,
+    version: u64,
+    bind: wgpu::BindGroup,
+    quad: Batch,
 }
 
 impl Group0 {
@@ -4527,7 +4628,7 @@ impl Renderer {
             bind_group_layouts: &[Some(&bgl), Some(&image_bgl)],
             immediate_size: 0,
         });
-        const IA: [wgpu::VertexAttribute; 3] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32];
+        const IA: [wgpu::VertexAttribute; 4] = wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x2, 2 => Float32, 3 => Uint32];
         let image = || {
             device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
                 label: Some("sc_image"),
@@ -4692,6 +4793,15 @@ impl Renderer {
             label: Some("sc_image"),
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
+            ..Default::default()
+        });
+        // A weld bead's picture repeats along the bead and is mip mapped ([`GpuImage::tiled`]).
+        let tile_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("sc_image_tiled"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
         let ss_module =
@@ -5020,8 +5130,8 @@ impl Renderer {
                 frames: 0,
                 lowered: false,
                 image: image.join(),
-                image_bgl,
-                sampler,
+                image_bgl: image_bgl.clone(),
+                sampler: sampler.clone(),
                 textures: Default::default(),
                 quads: Vec::new(),
                 cloud_pipes: cloud_pipes.join(),
@@ -5081,6 +5191,7 @@ impl Renderer {
                     environment: environment.clone(),
                     motions: motions.view().clone(),
                     edges: edge_layout.clone(),
+                    image: ImageBinding { layout: image_bgl.clone(), clamped: sampler.clone(), tiled: tile_sampler },
                 },
                 motions,
                 bind,
@@ -5569,6 +5680,7 @@ fn picture_key(cb: &Frame, temporal_occlusion: bool) -> u64 {
         img.size.hash(&mut h);
         img.corners.iter().flatten().for_each(|v| v.to_bits().hash(&mut h));
         img.opacity.to_bits().hash(&mut h);
+        img.tiled.hash(&mut h);
         match &img.region {
             Some(r) => {
                 r.len().hash(&mut h);
@@ -5894,37 +6006,8 @@ impl Renderer {
         res.textures.retain(|id, _| cb.images.iter().any(|i| i.id == *id));
         res.quads.clear();
         for img in &cb.images {
-            let [w, h] = img.size;
-            if !canvas_image_bytes_fit(img.size, img.rgba.len(), device.limits().max_texture_dimension_2d) {
-                continue;
-            }
             if res.textures.get(&img.id).is_none_or(|t| t.0 != img.version) {
-                let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
-                let tex = device.create_texture(&wgpu::TextureDescriptor {
-                    label: Some("sc_image"),
-                    size,
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: wgpu::TextureDimension::D2,
-                    format: wgpu::TextureFormat::Rgba8Unorm,
-                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                    view_formats: &[],
-                });
-                queue.write_texture(
-                    wgpu::TexelCopyTextureInfo { texture: &tex, mip_level: 0, origin: wgpu::Origin3d::ZERO, aspect: wgpu::TextureAspect::All },
-                    &img.rgba,
-                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(4 * w), rows_per_image: Some(h) },
-                    size,
-                );
-                let view = tex.create_view(&Default::default());
-                let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("sc_image"),
-                    layout: &res.image_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&view) },
-                        wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&res.sampler) },
-                    ],
-                });
+                let Some(bind) = res.uniform_bgl.image.bind(device, queue, img) else { continue };
                 res.textures.insert(img.id, (img.version, bind));
             }
             let bytes = image_vertices(img);
@@ -6422,6 +6505,25 @@ impl Renderer {
                 pass.set_pipeline(&res.image);
                 pass.set_bind_group(1, bind, &[]);
                 for (buffer, count) in &q.parts {
+                    pass.set_vertex_buffer(0, buffer.slice(..));
+                    pass.draw(0..*count, 0..1);
+                    tally.triangles(*count, 1);
+                }
+            }
+        }
+        // The scenes' own images (weld beads' textures), each with its scene's bind: a dragged
+        // layer's are placed with it. In a product picture too: they are the beads' look.
+        let moved = res.pic.moving_on.then(|| (&res.pic.moving, scene_bind(&res.pic.moving, &res.moving_bind)));
+        for (scene, bind) in [Some((m, scene_bind(m, &res.bind))), moved, Some((pv, scene_bind(pv, &res.bind)))].into_iter().flatten() {
+            // (a surface analysis colours the faces itself: nothing lies over its colours)
+            if scene.images.is_empty() || cb.analysis[0] != 0.0 {
+                continue;
+            }
+            pass.set_pipeline(&res.image);
+            pass.set_bind_group(0, bind, &[]);
+            for img in &scene.images {
+                pass.set_bind_group(1, &img.bind, &[]);
+                for (buffer, count) in &img.quad.parts {
                     pass.set_vertex_buffer(0, buffer.slice(..));
                     pass.draw(0..*count, 0..1);
                     tally.triangles(*count, 1);
@@ -7177,10 +7279,8 @@ mod tests {
         use super::*;
         let mut palette = Palette::with_stable(vec![[10, 20, 30, 255]]);
         // The finish entry 0 already has: the face's own finish is another one.
-        let held =
-            Material { base: [0.1, 0.1, 0.1], metallic: 0.0, roughness: 0.5, ior: 1.5, pbr: true, two_sided: false, turn: None, sphere: false };
-        let finish =
-            Material { base: [0.2, 0.3, 0.4], metallic: 1.0, roughness: 0.1, ior: 1.5, pbr: true, two_sided: false, turn: None, sphere: false };
+        let held = Material { base: [0.1, 0.1, 0.1], metallic: 0.0, roughness: 0.5, ior: 1.5, pbr: true, ..Material::default() };
+        let finish = Material { base: [0.2, 0.3, 0.4], metallic: 1.0, roughness: 0.1, ior: 1.5, pbr: true, ..Material::default() };
         palette.set_material(PaletteIndex(0), held);
         let before = palette.materials()[0];
         assert_ne!(before, finish, "the test writes another finish");
@@ -8242,7 +8342,17 @@ mod tests {
     }
 
     fn image(version: u64) -> super::GpuImage {
-        super::GpuImage { id: 1, version, size: [2, 2], rgba: std::sync::Arc::new(vec![0; 16]), corners: [[0.0; 3]; 4], opacity: 1.0, region: None }
+        super::GpuImage {
+            id: 1,
+            version,
+            size: [2, 2],
+            rgba: std::sync::Arc::new(vec![0; 16]),
+            corners: [[0.0; 3]; 4],
+            opacity: 1.0,
+            region: None,
+            moved_by: Vec::new(),
+            tiled: false,
+        }
     }
 
     /// An image draws its whole quad, or only the triangles of its region, each corner at its
@@ -8252,6 +8362,7 @@ mod tests {
         let floats = |bytes: Vec<u8>| -> Vec<[f32; 6]> {
             let (vertices, rest) = bytes.as_chunks::<{ super::IMG_SIZE }>();
             assert!(rest.is_empty(), "whole vertices only");
+            assert!(vertices.iter().all(|v| v[24..] == [0; 4]), "a picture on no moving body names no motion");
             vertices.iter().map(|v| std::array::from_fn(|k| f32::from_le_bytes([v[4 * k], v[4 * k + 1], v[4 * k + 2], v[4 * k + 3]]))).collect()
         };
         let mut img = image(1);
@@ -8965,8 +9076,7 @@ mod glass_tests {
             let mut b = BlockBuilder::default();
             // In z = 0, its normal away from the eye at +Z.
             b.triangle([[-20.0, -20.0, 0.0], [20.0, -20.0, 0.0], [0.0, 20.0, 0.0]], [[0.0, 0.0, -1.0]; 3], PaletteIndex(0), TriClass::Pbr);
-            let material =
-                Material { base: [0.6, 0.6, 0.6], metallic: 0.0, roughness: 0.6, ior: 1.5, pbr: true, two_sided, turn: None, sphere: false };
+            let material = Material { base: [0.6, 0.6, 0.6], metallic: 0.0, roughness: 0.6, ior: 1.5, pbr: true, two_sided, ..Material::default() };
             GpuScene {
                 palette: Arc::new(Palette::with_stable(vec![[150, 150, 150, 255]]).with_materials(vec![material])),
                 blocks: vec![SceneBlock { key: 3, bytes: b.freeze() }],
@@ -8998,6 +9108,80 @@ mod glass_tests {
         assert_eq!((word(0, TRI_COLOR_AT), word(3, TRI_COLOR_AT)), (5, 6));
         assert_eq!([0, 1, 2].map(|k| f32::from_bits(word(k, TRI_VALUE_AT))), [-1.0, 0.0, 1.0]);
         assert_eq!([3, 4, 5].map(|k| word(k, TRI_VALUE_AT)), [NO_VALUE; 3]);
+    }
+
+    /// W73: a weld bead's texture is a picture laid over its face the way a decal is
+    /// ([`GpuScene::images`], [`bead_texture`]): darker on a ripple's stop line, in its bands'
+    /// colour with bands; a face without it is drawn plain; a see-through face (a ghost preview)
+    /// shows it too. Skipped without a GPU.
+    ///
+    /// The same numbers and the same point as when every face shader drew the texture: the middle
+    /// of the picture at 98.4 mm along, 0.92 of the way through a 20 mm ripple, where the stop
+    /// line is inked fully (`smoothstep(0.74, 0.89, f) * (1 - smoothstep(0.95, 1, f))` is 1).
+    /// The line covers 0.62 of the face in black (the face's brightness 0.39 is past 0.28), so
+    /// the blue channel loses about 0.62 of itself, well over 20 of 255 (`bead_texture`'s own
+    /// test pins the coverage). The bands' red covers 0.8 of the face's blue. Without the image
+    /// nothing changes, as without places before.
+    #[test]
+    fn a_bead_s_texture_is_drawn_as_a_picture_over_its_face() {
+        let p = [[-20.0_f32, -20.0, 0.0], [20.0, -20.0, 0.0], [0.0, 20.0, 0.0]];
+        let along = [78.4_f32, 118.4, 98.4];
+        let image = |numbers: [f32; 12], face: [u8; 3]| {
+            let tile = bead_texture::bake(&numbers, face);
+            let tri = [0, 1, 2].map(|k| {
+                let [s, t] = tile.uv([along[k], 0.0]);
+                [p[k][0], p[k][1], p[k][2], s, t]
+            });
+            GpuImage {
+                id: bead_texture::tile_key(&numbers, face),
+                version: 1,
+                size: tile.size,
+                rgba: tile.rgba,
+                corners: [[0.0; 3]; 4],
+                opacity: 1.0,
+                region: Some(Arc::new(vec![tri])),
+                moved_by: Vec::new(),
+                tiled: true,
+            }
+        };
+        let scene = |numbers: Option<[f32; 12]>, rgba: [u8; 4], class: TriClass| {
+            let mut b = BlockBuilder::default();
+            b.triangle(p, [[0.0, 0.0, 1.0]; 3], PaletteIndex(0), class);
+            GpuScene {
+                palette: Arc::new(Palette::with_stable(vec![rgba])),
+                blocks: vec![SceneBlock { key: 3, bytes: b.freeze() }],
+                images: numbers.map(|n| image(n, [rgba[0], rgba[1], rgba[2]])).into_iter().collect(),
+                ..GpuScene::default()
+            }
+        };
+        let blue = [47, 111, 191, 255];
+        let Some(plain) = middle_pixel(scene(None, blue, TriClass::Opaque), false) else {
+            eprintln!("skipping: no GPU adapter");
+            return;
+        };
+        let pixel = |numbers: [f32; 12]| middle_pixel(scene(Some(numbers), blue, TriClass::Opaque), false).unwrap_or_default();
+        let ripple = [1.0, 20.0, 0.0, 0.0, 0.0, 3.0, 1.0, 0.0, 0.0, 0.0, 0.35, 10.0];
+        let line = pixel(ripple);
+        assert!(line[2] + 20 < plain[2], "the stop line is darker: {line:?}, plain {plain:?}");
+        let red = 0xE0_20_20 as f32;
+        let banded = pixel([7.0, red, red, red, red, red, red, red, 0.0, 0.0, 0.35, 10.0]);
+        assert!(banded[0] > banded[2], "the middle takes the bands' colour: {banded:?}");
+        // a ghost preview's see-through bead shows it too
+        let ghost = [255, 214, 10, 150];
+        let see_through = |numbers: Option<[f32; 12]>| middle_pixel(scene(numbers, ghost, TriClass::Glass), false).unwrap_or_default();
+        let (with, without) = (see_through(Some(ripple)), see_through(None));
+        assert!(with[0] + 20 < without[0], "the stop line shows on a see-through bead: {with:?}, without {without:?}");
+    }
+
+    /// A tiled picture repeats along: a point a whole picture further along the bead reads the
+    /// same place on it.
+    #[test]
+    fn a_bead_tile_repeats_along_the_bead() {
+        let tile = bead_texture::bake(&[1.0, 2.0, 0.1, 0.5, 0.2, 2.0, 0.8, 0.0, 0.0, 0.0, 0.35, 4.0], [120, 120, 120]);
+        let [s0, t0] = tile.uv([3.0, 0.25]);
+        let [s1, t1] = tile.uv([3.0 + tile.length_mm, 0.25]);
+        assert!((s1 - s0 - 1.0).abs() < 1e-5 && t0 == t1, "{s0} {s1}");
+        assert!((t0 - 0.625).abs() < 1e-6);
     }
 
     /// A product scene whose PBR material changes (the same blocks, another material table)
@@ -9040,6 +9224,61 @@ mod glass_tests {
         let edited = take(&mut r, 2, scene(material(0.6)));
         assert_eq!(edited.geometry, 0, "a material edit uploads no geometry: {edited:?}");
         assert_eq!(edited.palette, u64::from(MATERIAL_TEXEL_ROWS * PALETTE_WIDTH * 16), "one row of materials (its texel rows): {edited:?}");
+    }
+
+    /// A PBR face takes its own material whatever row of the palette its entry is in: past the
+    /// first row (2048 entries) it is drawn as it is in the first, as built triangles and as a
+    /// placement of shared ones, and not as the entry in the same column of the first row.
+    #[test]
+    fn a_material_past_the_palettes_first_row_is_the_entry_s_own() {
+        let p = [[-20.0_f32, -20.0, 0.0], [20.0, -20.0, 0.0], [0.0, 20.0, 0.0]];
+        let mesh = cad_mesh::Mesh {
+            positions: p.map(|[x, y, z]| Vec3::new(f64::from(x), f64::from(y), f64::from(z))).to_vec(),
+            normals: vec![Vec3::new(0.0, 0.0, 1.0); 3],
+            triangles: vec![[0, 1, 2]],
+            tri_face: vec![0],
+            ..Default::default()
+        };
+        let tris = Arc::new(SharedTris::new(&mesh));
+        let finish = |base: [f32; 3]| Material { base, metallic: 0.0, roughness: 0.6, ior: 1.5, pbr: true, ..Default::default() };
+        let (blue, red) = (finish([0.05, 0.1, 0.8]), finish([0.8, 0.05, 0.05]));
+        // Entry `at` is blue and every other one red.
+        let scene = |at: u32, placed: bool| {
+            let entries = 2 * PALETTE_WIDTH as usize;
+            let mut materials = vec![red; entries];
+            materials[at as usize] = blue;
+            let mut sc = GpuScene {
+                palette: Arc::new(Palette::with_stable(vec![[128, 128, 128, 255]; entries]).with_materials(materials)),
+                ..GpuScene::default()
+            };
+            if placed {
+                let mut inst = InstancedMesh {
+                    key: 1,
+                    tris: tris.clone(),
+                    instances: Vec::new(),
+                    look: InstanceLook::Pbr,
+                    levels: Vec::new(),
+                    closed: true,
+                    edges: None,
+                };
+                inst.place([[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0]], PaletteIndex(at));
+                sc.instanced = vec![inst];
+            } else {
+                let mut b = BlockBuilder::default();
+                b.triangle(p, [[0.0, 0.0, 1.0]; 3], PaletteIndex(at), TriClass::Pbr);
+                sc.blocks = vec![SceneBlock { key: 3, bytes: b.freeze() }];
+            }
+            sc
+        };
+        for placed in [false, true] {
+            let Some(first) = middle_pixel(scene(5, placed), false) else {
+                eprintln!("skipping: no GPU adapter");
+                return;
+            };
+            assert!(first[2] > first[0].saturating_add(60), "placed {placed}: blue in the first row: {first:?}");
+            let past = middle_pixel(scene(PALETTE_WIDTH + 5, placed), false);
+            assert_eq!(past, Some(first), "placed {placed}: and past it");
+        }
     }
 
     /// #20870: what a section's crossing count, fill and cap draw of a block

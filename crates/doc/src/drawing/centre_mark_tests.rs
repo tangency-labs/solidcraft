@@ -34,6 +34,7 @@ fn marked() -> (Drawing, u64) {
         view,
         edge: ModelEdge { body: "Part".into(), origin_feature: 1, name: "rim".into(), path: vec![7] },
         overshoot_mm: 2.0,
+        end_overshoot_mm: None,
     })]);
     (d, id)
 }
@@ -55,10 +56,18 @@ fn with_symbols_and_centres() -> (Drawing, [u64; 3]) {
             edges: vec![name.into()],
             centre: true,
             end_of_first: None,
+            extreme: None,
             path: vec![7],
         })
     };
-    d.add_centre_lines([Arc::new(CentreLine { id: line, view: d.views[0].id, a: point("rim-a"), b: point("rim-b"), overshoot_mm: 2.0 })]);
+    d.add_centre_lines([Arc::new(CentreLine {
+        id: line,
+        view: d.views[0].id,
+        a: point("rim-a"),
+        b: point("rim-b"),
+        overshoot_mm: 2.0,
+        end_overshoot_mm: None,
+    })]);
     let symbol = d.allocate_id(&mut ids).unwrap();
     d.symbols.add([Arc::new(Symbol {
         id: symbol,
@@ -179,10 +188,18 @@ fn centre_line_records_round_trip_and_follow_sheet_lifecycle() {
             edges: vec![name.into()],
             centre: true,
             end_of_first: None,
+            extreme: None,
             path: vec![7],
         })
     };
-    d.add_centre_lines([Arc::new(CentreLine { id, view: d.views[0].id, a: point("rim-a"), b: point("rim-b"), overshoot_mm: 2.0 })]);
+    d.add_centre_lines([Arc::new(CentreLine {
+        id,
+        view: d.views[0].id,
+        a: point("rim-a"),
+        b: point("rim-b"),
+        overshoot_mm: 2.0,
+        end_overshoot_mm: None,
+    })]);
     d.validate().unwrap();
     let reopened = Drawing::from_json(&d.to_json().unwrap()).unwrap();
     assert_eq!(reopened, d);
@@ -251,5 +268,60 @@ fn a_newer_centre_annotation_is_set_aside_and_kept() {
         assert!(notice.iter().any(|entry| entry.starts_with(kind)), "{key}: {notice:?}");
         let saved: Value = serde_json::from_str(&opened.to_json().unwrap()).unwrap();
         assert_eq!(saved[key], future[key], "{key}: the record goes back as it was");
+    }
+}
+
+/// A centre mark's arms and a centre line's ends can each run their own length past the hole, as a
+/// drag on the sheet sets them. Uneven ends save and read back as they were. Ends that are even
+/// again save no `end_overshoot_mm`, so the file is as before and the last release reads it. Ends
+/// evened at a new length make that the shared one. A length that isn't finite, is negative or is
+/// longer than a sheet is refused in any slot.
+#[test]
+fn each_end_runs_its_own_length_and_saves_only_when_the_ends_differ() {
+    let (mut d, [mark, line, _]) = with_symbols_and_centres();
+    let even = d.to_json().unwrap();
+    assert!(!even.contains("end_overshoot_mm"), "{even}");
+    assert_eq!((d.centre_mark(mark).unwrap().ends(), d.centre_line(line).unwrap().ends()), ([2.0; 4], [2.0; 2]));
+
+    Arc::make_mut(&mut d.centre_marks[0]).set_end(0, 9.0);
+    Arc::make_mut(&mut d.centre_lines[0]).set_end(1, 7.0);
+    let m = d.centre_mark(mark).unwrap();
+    assert_eq!((m.overshoot_mm, m.end_overshoot_mm, m.ends()), (2.0, Some([9.0, 2.0, 2.0, 2.0]), [9.0, 2.0, 2.0, 2.0]));
+    let l = d.centre_line(line).unwrap();
+    assert_eq!((l.overshoot_mm, l.end_overshoot_mm, l.ends()), (2.0, Some([2.0, 7.0]), [2.0, 7.0]));
+    d.validate().unwrap();
+    let uneven = d.to_json().unwrap();
+    let reopened = Drawing::from_json(&uneven).unwrap();
+    assert_eq!(reopened, d);
+    assert_eq!(reopened.centre_mark(mark).unwrap().end_overshoot_mm, Some([9.0, 2.0, 2.0, 2.0]));
+    assert_eq!(reopened.centre_line(line).unwrap().end_overshoot_mm, Some([2.0, 7.0]));
+
+    // Evened out again: no ends of their own, and the saved drawing is the one from before.
+    let mut evened = d.clone();
+    Arc::make_mut(&mut evened.centre_marks[0]).set_end(0, 2.0);
+    Arc::make_mut(&mut evened.centre_lines[0]).set_end(1, 2.0);
+    assert_eq!((evened.centre_marks[0].end_overshoot_mm, evened.centre_lines[0].end_overshoot_mm), (None, None));
+    assert_eq!(evened.to_json().unwrap(), even);
+
+    // Every arm moved to 5 mm, one by one: 5 mm is now the shared length, with no ends of their own.
+    let mut longer = d.clone();
+    for arm in 0..4 {
+        Arc::make_mut(&mut longer.centre_marks[0]).set_end(arm, 5.0);
+    }
+    assert_eq!((longer.centre_marks[0].overshoot_mm, longer.centre_marks[0].end_overshoot_mm), (5.0, None));
+
+    for bad in [f64::NAN, f64::INFINITY, -1.0, MAX_SIDE_MM + 1.0] {
+        for arm in 0..4 {
+            let mut refused = d.clone();
+            Arc::make_mut(&mut refused.centre_marks[0]).set_end(arm, bad);
+            let error = refused.validate().unwrap_err().to_string();
+            assert!(error.contains("overshoot"), "arm {arm} at {bad}: {error}");
+        }
+        for end in 0..2 {
+            let mut refused = d.clone();
+            Arc::make_mut(&mut refused.centre_lines[0]).set_end(end, bad);
+            let error = refused.validate().unwrap_err().to_string();
+            assert!(error.contains("overshoot"), "end {end} at {bad}: {error}");
+        }
     }
 }
