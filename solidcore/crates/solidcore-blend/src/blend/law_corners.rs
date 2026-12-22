@@ -55,16 +55,21 @@
 //! on a failed cast has no counterpart. No loop depends on input beyond the pieces and
 //! knots given.
 
+use crate::curve::curve::p1::GlobalPointSolveOptions;
 use crate::curve::curve::Curve;
 use crate::error::blend::trace::defect;
 use crate::error::blend::{SolverFailure, TraceFailure};
 use crate::error::{Result, SolidError};
+use crate::geom::extent1d::Extent1d;
+use crate::geom::global_solver::{SolutionRequested, SolverOperation};
 use crate::geom::vector2d::Point2;
 use crate::kernel::Kernel;
 use crate::math::{Point3, Vec3, EFF_ZERO, EFF_ZERO_SQRT};
 use crate::nurbs::b_spline_curve::{BSplineCurve, KnotType};
+use crate::nurbs::b_spline_curve_n_lib::TrimMode;
 use crate::nurbs::b_spline_surface::{BSplineSurface, BSplineSurfaceForm, CanonicalSurfaceData};
 use crate::surface::ball_patch::BallPatch;
+use crate::surface::surface::p4::NoObject;
 use crate::surface::surface::Surface;
 
 const OP_CLASSIFY: &str = "blend::law_corners::LawCornerPieces::classify";
@@ -426,7 +431,9 @@ pub fn sphere_zone(
 }
 
 /// `sm_CurveBetween` (7babe17): a copy of `curve` running from `from` to `to` (reversed
-/// if it runs the other way), `None` when its ends are not those points within `tol`.
+/// if it runs the other way), trimming a longer crossing to those points.
+/// Returns `None` when either point is off the curve by more than `tol`, or when a closed
+/// curve does not start at one of them.
 ///
 /// # Errors
 ///
@@ -443,11 +450,46 @@ pub fn curve_between(
     let end = curve.evaluate_point(k, ivl.max())?;
     let forward = start.closer_than(tol, from) && end.closer_than(tol, to);
     let backward = start.closer_than(tol, to) && end.closer_than(tol, from);
-    if !forward && !backward {
-        return Ok(None);
-    }
     let mut copy = curve.copy(k)?;
-    if !forward {
+    let reverse = if forward || backward {
+        !forward
+    } else if start.closer_than(tol, end) {
+        // a closed crossing runs between the points both ways round, and nothing here says which
+        return Ok(None);
+    } else {
+        // SSI ends at the pieces' domain boundaries, which need not be the
+        // topological rail points. Invert those points on the crossing itself;
+        // never replace the crossing by a chord or move a rail to fit it.
+        let parameter = |point: Point3| -> Result<Option<f64>> {
+            let solutions = curve.global_point_solve(
+                k,
+                &ivl,
+                SolverOperation::Minimize,
+                point,
+                tol,
+                SolutionRequested::Single,
+                &GlobalPointSolveOptions::<NoObject>::default(),
+            )?;
+            let Some(solution) = solutions.as_slice().first() else {
+                return Ok(None);
+            };
+            let t = solution.start.param(0)?;
+            Ok(curve
+                .evaluate_point(k, t)?
+                .closer_than(tol, point)
+                .then_some(t))
+        };
+        let (Some(a), Some(b)) = (parameter(from)?, parameter(to)?) else {
+            return Ok(None);
+        };
+        if a == b {
+            return Ok(None);
+        }
+        let mut part = Extent1d::from_min_max(a.min(b), a.max(b));
+        copy.trim(k, &mut part, TrimMode::Notify)?;
+        b < a
+    };
+    if reverse {
         let natural = copy.natural_interval();
         copy.reverse_parameterization(k, &natural)?;
     }

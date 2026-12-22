@@ -33400,3 +33400,40 @@ fn a_cancel_during_the_chamfer_through_a_bore_stands() {
     assert_eq!(token.polls(), Some(m + 1), "polled after the cancel");
     assert_eq!(volume(&b), before, "cancelled, yet changed");
 }
+
+/// #29648: the command's cone is a half section revolved clockwise about z.
+/// Its tiny variable rim round must build, including the peak halfway round.
+#[test]
+fn a_cones_top_rim_builds_with_a_small_variable_round() {
+    use solidcore_ops::sweep::revolve;
+
+    all_fixes();
+    let line = |start, end| Curve::Line { start, end };
+    let section = [
+        line([0.0; 3], [25.0, 0.0, 0.0]),
+        line([25.0, 0.0, 0.0], [10.0, 0.0, 50.0]),
+        line([10.0, 0.0, 50.0], [0.0, 0.0, 50.0]),
+        line([0.0, 0.0, 50.0], [0.0; 3]),
+    ];
+    let body = revolve(&section, [0.0; 3], [0.0, 0.0, -1.0], 2.0 * PI, true).unwrap();
+    let rim = edge_at(&body, [0.0, -10.0, 50.0]);
+    fillet_variable_from(
+        &body,
+        rim,
+        [10.0, 0.0, 50.0],
+        1,
+        &[0.0, 0.0, 0.5, 1.0, 1.0],
+        &[0.14, 0.28, 0.14],
+    )
+    .unwrap();
+    assert!(body.check(CheckLevel::All).unwrap().is_valid());
+    assert_eq!(body.solid_count().unwrap(), 1);
+    // The unrounded frustum has V = pi*h*(R² + R*r + r²)/3.
+    // A radius at most 0.28 cannot reach the section 1 mm below the rim:
+    // its meridian setback is r*cot(atan(50/15)/2) < 0.38 mm.
+    // Hence the lower 49 mm frustum (top radius 10.3) remains intact.
+    let original = PI * 50.0 / 3.0 * (25.0 * 25.0 + 25.0 * 10.0 + 10.0 * 10.0);
+    let rounded = volume(&body);
+    let lower = PI * 49.0 / 3.0 * (25.0 * 25.0 + 25.0 * 10.3 + 10.3 * 10.3);
+    assert!(rounded > lower && rounded < original, "{rounded}");
+}
