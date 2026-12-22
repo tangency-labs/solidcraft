@@ -22,14 +22,14 @@
     "diagnostic.edge_made_by": "حافة أنشأتها {features}"
   },
   "he": {
-    "diagnostic.edge_between_faces": "הקצה שבו {first} פוגשת את {second}",
-    "diagnostic.edge_deleted_source": "קצה מתכונה שנמחקה",
+    "diagnostic.edge_between_faces": "המקצוע שבו {first} פוגשת את {second}",
+    "diagnostic.edge_deleted_source": "מקצוע מתכונה שנמחקה",
     "diagnostic.edge_face_base": "פאת הבסיס של {feature}",
     "diagnostic.edge_face_bottom": "הפאה התחתונה של {feature}",
     "diagnostic.edge_face_end": "פאת הסיום של {feature}",
     "diagnostic.edge_face_side": "הפאה הצדדית של {feature}",
     "diagnostic.edge_face_start": "פאת ההתחלה של {feature}",
     "diagnostic.edge_face_top": "הפאה העליונה של {feature}",
-    "diagnostic.edge_made_by": "קצה שנוצר על ידי {features}"
+    "diagnostic.edge_made_by": "מקצוע שנוצר על ידי {features}"
   }
 }
