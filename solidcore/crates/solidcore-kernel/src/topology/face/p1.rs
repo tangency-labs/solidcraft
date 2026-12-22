@@ -214,6 +214,7 @@ use crate::surface::surface::p7::drop_vectors_at;
 use crate::surface::surface::{Surface, SurfaceKind};
 use crate::topology::brep::p2::{self as brep_p2, OldSurface};
 use crate::topology::brep::p3 as brep_p3;
+use crate::topology::brep::p4 as brep_p4;
 use crate::topology::edgeuse::p1 as eu1;
 use crate::topology::edgeuse::p3 as eu3;
 use crate::topology::face::p2 as fp2;
@@ -2023,6 +2024,12 @@ fn shrink_geometry_notifying(
             }
         }
     }
+
+    // Not upstream (solidcraft#32125): a plane keeps its own bounds across a face too thin
+    // for `SmSurface` test #6, as in the B-rep's shrink. Its rectangular-trim flag is reset
+    // below: a plane's trim does not keep its parameterization, so its UV trims are removed
+    // with their notice.
+    brep_p4::keep_plane_strip_boundaries_apart(k, surface, &surf_domain, &mut min, &mut max)?;
 
     // set the (revised) face domain
     let mut new_domain = Extent2d::from_points(min, max);

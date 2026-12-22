@@ -359,5 +359,5 @@ fn create(s: &mut Session, p: &Value) -> Result<Value> {
     }
     j.constraint = Some(c);
     j.center_faces = bool_(p, "center_faces") == Some(true);
-    add_joint(s, j, &q)
+    add_joint(s, j, &q, cmd)
 }

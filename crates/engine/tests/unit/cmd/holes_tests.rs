@@ -99,6 +99,47 @@ fn a_modelled_thread_keeps_the_through_hole_and_its_group() {
     assert!(close(&h["diameter"], 6.0) && h.get("thread").is_none(), "{h}");
 }
 
+/// `within` keeps the holes whose entry point is in a box and the groups count
+/// those only; without it the reply is as it was. A malformed box is refused, never ignored.
+#[test]
+fn within_keeps_the_holes_entered_in_a_box() {
+    let mut s = crate::session();
+    plate(&mut s);
+    run(&mut s, "solid.hole", json!({"position": [10, 20, 10], "diameter": 6}));
+    run(&mut s, "solid.hole", json!({"position": [30, 20, 10], "diameter": 6}));
+    run(&mut s, "solid.hole", json!({"position": [50, 20, 10], "diameter": 4}));
+    let all = run(&mut s, "inspect.holes", json!({}));
+    assert_eq!(holes(&all).len(), 3, "{all}");
+    assert!(all.get("outside_within").is_none(), "{all}");
+
+    // x from 5 to 35: the first two; the z range is wide.
+    let r = run(&mut s, "inspect.holes", json!({"within": {"min": [5, 0, 0], "max": [35, 40, 20]}}));
+    assert_eq!(holes(&r).len(), 2, "{r}");
+    assert!(holes(&r).iter().all(|h| close(&h["diameter"], 6.0)), "{r}");
+    assert_eq!(r["outside_within"], 1, "{r}");
+    let groups = r["groups"].as_array().cloned().unwrap_or_default();
+    assert_eq!(groups.len(), 1, "the 4 mm hole's group is gone: {r}");
+    assert_eq!((groups[0]["quantity"].as_u64(), groups[0]["holes"].as_array().map(Vec::len)), (Some(2), Some(2)), "{r}");
+    // Each kept hole is the one the unfiltered call gave.
+    for h in holes(&r) {
+        assert!(holes(&all).contains(&h), "{h}");
+    }
+    // A box that holds none lists none.
+    let none = run(&mut s, "inspect.holes", json!({"within": {"min": [100, 0, 0], "max": [110, 10, 10]}}));
+    assert!(holes(&none).is_empty() && none["groups"] == json!([]) && none["outside_within"] == 3, "{none}");
+    // The entry is on the top face, z = 10: a box under it keeps none.
+    let below = run(&mut s, "inspect.holes", json!({"within": {"min": [0, 0, 0], "max": [60, 40, 9]}}));
+    assert!(holes(&below).is_empty(), "{below}");
+    for bad in [
+        json!({"within": {"min": [0, 0, 0]}}),
+        json!({"within": {"min": [9, 0, 0], "max": [1, 5, 5]}}),
+        json!({"within": [0, 0, 0]}),
+        json!({"within": null}),
+    ] {
+        assert!(s.execute("inspect.holes", &bad).is_err(), "{bad}");
+    }
+}
+
 #[test]
 fn a_modelled_thread_with_half_turn_faces_groups_two_separate_holes() {
     let mut s = crate::session();
@@ -823,4 +864,52 @@ fn a_hole_cut_open_by_a_pocket_wall_keeps_its_place_and_depth() {
         assert!((hole["depth"].as_f64().unwrap() - 8.0).abs() < 1e-6, "{out}");
         assert_eq!(hole["source_feature"]["name"], name, "{out}");
     }
+}
+
+/// #2470: a modeled `solid.thread` on a shackle, a U-bow swept along a line, an arc and a line,
+/// with two eyes joined at its ends and a pin bore cut through them, overflowed a 1 MiB stack
+/// on 0.30.1. The solidcore kernel (#11351) and the 8 MiB app main stack (#15711) fixed it. This
+/// builds the same 13 steps on an 8 MiB thread, as the app runs them; 1 MiB would trip unrelated
+/// fillet certification (#15438). A stack overflow aborts the test process, so a regression
+/// fails the run loudly.
+#[test]
+fn a_modelled_thread_in_a_shackle_bore_builds_on_the_app_stack() {
+    let script: Value = json!({"commands": [
+        {"command": "sketch.create", "params": {"plane": "XZ", "name": "path"}},
+        {"command": "sketch.line", "params": {"points": [[17, 0], [17, 48.5]], "ids": ["leg_r"]}},
+        {"command": "sketch.arc.center_point", "params": {"center": [0, 48.5], "start": [17, 48.5], "end": [-17, 48.5], "id": "bow"}},
+        {"command": "sketch.line", "params": {"points": [[-17, 48.5], [-17, 0]], "ids": ["leg_l"]}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "sketch.create", "params": {"plane": "XY", "name": "section"}},
+        {"command": "sketch.circle.center", "params": {"center": [17, 0], "diameter": 13}},
+        {"command": "sketch.finish", "params": {}},
+        {"command": "solid.sweep", "params": {"sketch": "section", "path_sketch": "path", "path": ["leg_r", "bow", "leg_l"], "operation": "new", "body_name": "Shackle"}},
+        {"command": "solid.cylinder", "params": {"diameter": "32 mm", "height": "16.12 mm", "axis": "X", "base": [8.94, 0, 0], "operation": "join", "targets": ["Shackle"]}},
+        {"command": "solid.cylinder", "params": {"diameter": "32 mm", "height": "16.12 mm", "axis": "X", "base": [-25.06, 0, 0], "operation": "join", "targets": ["Shackle"]}},
+        {"command": "solid.cylinder", "params": {"diameter": "16 mm", "height": "52.12 mm", "axis": "X", "base": [-26.06, 0, 0], "operation": "cut", "targets": ["Shackle"]}}
+    ]});
+    let thread = json!({"commands": [
+        {"command": "solid.thread", "params": {"face": [-17, 0, 8], "length": "16.12 mm", "modeled": true}}
+    ]});
+    std::thread::Builder::new()
+        .name("app_stack".into())
+        .stack_size(8 << 20)
+        .spawn(move || {
+            let mut s = crate::session();
+            let volume = |s: &Session| {
+                let st = s.model.state();
+                assert_eq!(st.bodies.len(), 1, "one body, the shackle");
+                let shackle = st.body("Shackle").expect("the shackle");
+                assert!(shackle.is_closed(), "the shackle is a closed solid");
+                solidcraft_kernel::measure(&shackle.body).expect("the shackle measures").volume
+            };
+            s.run_script(&script).expect("the shackle builds");
+            let plain = volume(&s);
+            s.run_script(&thread).expect("the thread builds");
+            let threaded = volume(&s);
+            assert!((threaded - plain).abs() > 1.0, "the thread is cut into the bore: {plain} mm3 before, {threaded} mm3 after");
+        })
+        .expect("spawn a thread with an 8 MiB stack")
+        .join()
+        .expect("the shackle script panicked on an 8 MiB stack");
 }
