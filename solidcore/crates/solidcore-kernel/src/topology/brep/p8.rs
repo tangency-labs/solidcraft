@@ -2208,8 +2208,8 @@ mod tests {
         );
     }
 
-    /// Every kind of face off a plane keeps its natural sides with a proof over the whole
-    /// interval, its seam once on each side of the period and a pole's side included.
+    /// A cylinder, a cone, a sphere and a torus keep their natural sides with a proof over the
+    /// whole interval, the seam once on each side of the period and a pole's side included.
     #[test]
     fn natural_sides_are_kept_and_proved_over_their_whole_edges() {
         use crate::surface::cone::Cone;
@@ -2283,6 +2283,126 @@ mod tests {
         let surface = Surface::from(BSplineSurface::from_nurb(net, false));
         let domain = Extent2d::from_points(Point2::new(-1.0, -1.0), Point2::new(0.1, 0.1));
         keeps_its_four_sides_proved("a net to 0.1", &surface, &domain);
+    }
+
+    /// The iso curves of an offset surface are fits with a parameter of their own, so the UV
+    /// sides are not exact trims of these edges: none is kept over an edge that does not cover
+    /// it. The samples can only show that a trim is off its edge.
+    #[test]
+    fn a_side_whose_curve_is_a_fit_keeps_no_trim_its_edge_does_not_cover() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::nurbs::math::{CPoint, NOW};
+        use crate::nurbs::srf_basic::Surface as Net;
+        use crate::surface::offset_surface::{OffsetSurface, SS_UNKNOWN};
+
+        let knots = || vec![0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let row = |x: f64, lift: f64| {
+            vec![
+                CPoint::new(x, 0.0, lift, NOW),
+                CPoint::new(x, 1.0, 3.0 + lift, NOW),
+                CPoint::new(x, 4.0, lift, NOW),
+            ]
+        };
+        let net = Net::new(
+            vec![row(0.0, 0.0), row(1.0, 2.0), row(4.0, 0.0)],
+            2,
+            2,
+            knots(),
+            knots(),
+        )
+        .unwrap();
+        let base = Surface::from(BSplineSurface::from_nurb(net, false));
+        let k = Kernel::default();
+        let surface = Surface::from(OffsetSurface::new(&k, 0.25, base, true, SS_UNKNOWN).unwrap());
+        let (made, b) = with_brep(|k, b, fenv| {
+            create_face_in_region_from_surface(k, b, None, Some(surface.clone()), &unit_box(), fenv)
+        });
+        let face = made.unwrap().face;
+        let edges = crate::topology::topology_traverser::face_edges(&b, face).unwrap();
+        assert_eq!(edges.len(), 4);
+        for e in edges {
+            let edge = b.edge(e).unwrap();
+            let curve = edge.curve.as_ref().unwrap();
+            for &eu in &edge.edgeuses {
+                let Some(trim) = b.edgeuse(eu).unwrap().uv_trim_curve.as_ref() else {
+                    continue;
+                };
+                for i in 0..=16 {
+                    let t = edge.interval.evaluate(f64::from(i) / 16.0);
+                    let uv = trim.evaluate_point(&k, t).unwrap();
+                    let on_face = surface.evaluate_point(&k, Point2::new(uv.x, uv.y)).unwrap();
+                    let off = on_face.distance(curve.evaluate_point(&k, t).unwrap());
+                    assert!(
+                        off <= edge.tolerance,
+                        "edge {e:?} at {t}: {off:e} against {:e}",
+                        edge.tolerance
+                    );
+                }
+            }
+        }
+    }
+
+    /// A blend's face is the net of its definition, `bound` away at most: an edge on a natural
+    /// side covers its trim against the definition, so its tolerance is at least that bound.
+    #[test]
+    fn a_natural_side_on_a_blend_covers_the_nets_own_bound() {
+        use crate::nurbs::b_spline_surface::BSplineSurface;
+        use crate::surface::procedural_blend::{BlendDefinitionInput, ProceduralBlend};
+
+        let k = Kernel::default();
+        let square = |z: f64| {
+            BSplineSurface::create_bilinear_surface(
+                Point3::new(0.0, 0.0, z),
+                Point3::new(10.0, 0.0, z),
+                Point3::new(0.0, 10.0, z),
+                Point3::new(10.0, 10.0, z),
+            )
+            .unwrap()
+        };
+        let line = BSplineCurve::create_line_segment(
+            3,
+            Point3::new(0.0, 0.0, 0.0),
+            Point3::new(1.0, 0.0, 0.0),
+        )
+        .unwrap();
+        let (s0, s1) = (Surface::from(square(0.0)), Surface::from(square(1.0)));
+        for (bound, covers) in [(1e-9, false), (1e-4, true)] {
+            let input = BlendDefinitionInput {
+                supports: [&s0, &s1],
+                sides: [1.0, -1.0],
+                offsets: [2.0, 2.0],
+                law: None,
+                order: 1,
+                thumbweight: 0.0,
+                leader: &line,
+                seeds: [&line, &line],
+                bound,
+                chamfer: None,
+            };
+            let blend = ProceduralBlend::create(&k, &square(0.0), &input, |_, w| w < 1.0).unwrap();
+            let surface = Surface::from(blend);
+            let domain = surface.natural_uv_domain_with_nurb(&k).unwrap();
+            let (made, b) = with_brep(|k, b, fenv| {
+                create_face_in_region_from_surface(k, b, None, Some(surface), &domain, fenv)
+            });
+            let face = made.unwrap().face;
+            let edges = crate::topology::topology_traverser::face_edges(&b, face).unwrap();
+            assert_eq!(edges.len(), 4);
+            for e in edges {
+                let edge = b.edge(e).unwrap();
+                let trims = |&&eu: &&crate::topology::EdgeuseId| {
+                    b.edgeuse(eu).unwrap().uv_trim_curve.is_some()
+                };
+                assert_eq!(edge.edgeuses.iter().filter(trims).count(), 1, "{bound:e}");
+                // (a bound the body's tolerance holds already raises nothing)
+                assert_eq!(edge.tolerance > b.tolerance(), covers, "{bound:e}");
+                assert!(
+                    edge.tolerance >= bound,
+                    "{:e} under {bound:e}",
+                    edge.tolerance
+                );
+            }
+        }
     }
 
     #[test]
