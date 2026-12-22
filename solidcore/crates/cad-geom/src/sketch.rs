@@ -397,6 +397,20 @@ pub fn segs_reach(segs: &[Seg2], pad: f64) -> Option<(Vec2, Vec2)> {
         .then_some((low, high))
 }
 
+/// Whether a point [`seg_point_at`] computes on `s` can lie within `near` of a point on `other`:
+/// `false` only when the boxes round them ([`segs_reach`], the one of `other` grown by `near`)
+/// are apart, so no point of `s` comes that close to `other`. `true` when either has no box, as
+/// nothing can then be ruled out.
+pub fn segs_may_meet(s: &Seg2, other: &Seg2, near: f64) -> bool {
+    let (Some((low, high)), Some((other_low, other_high))) = (
+        segs_reach(std::slice::from_ref(s), 0.0),
+        segs_reach(std::slice::from_ref(other), near),
+    ) else {
+        return true;
+    };
+    low.x <= other_high.x && other_low.x <= high.x && low.y <= other_high.y && other_low.y <= high.y
+}
+
 /// The plane through `origin` with the given axes, re-orthonormalised; `None` if degenerate.
 pub fn plane_new(origin: Vec3, x: Vec3, y: Vec3) -> Option<Plane> {
     let x = unit3(x)?;
@@ -1430,6 +1444,62 @@ mod tests {
         assert_eq!(segs_reach(&[], 0.0), None);
         assert_eq!(segs_reach(&[huge], 0.0), None);
         assert_eq!(segs_reach(&segs[..1], f64::NAN), None);
+    }
+
+    /// A zigzag cubic span from (0, -10) to (10, 10) reaches only 0 <= x <= 10: a short line at
+    /// x = 1000 inside its height cannot meet it, nor one far above it; a line across it can, so
+    /// can one 0.5 past its hull's corner within 1, and a piece without a box rules nothing out.
+    #[test]
+    fn segs_may_meet_rules_out_only_pieces_whose_boxes_are_apart() {
+        let v = Vec2::new;
+        let span = Seg2::Cubic {
+            p0: v(0.0, -10.0),
+            p1: v(3.0, -10.0),
+            p2: v(7.0, 10.0),
+            p3: v(10.0, 10.0),
+        };
+        let line = |a: Vec2, b: Vec2| Seg2::Line { a, b };
+        assert!(!segs_may_meet(
+            &span,
+            &line(v(1000.0, 3.0), v(1002.0, 3.0)),
+            1e-6
+        ));
+        assert!(!segs_may_meet(
+            &span,
+            &line(v(5.0, 100.0), v(7.0, 100.0)),
+            1e-6
+        ));
+        assert!(segs_may_meet(
+            &span,
+            &line(v(5.0, -30.0), v(5.0, 30.0)),
+            1e-6
+        ));
+        assert!(segs_may_meet(
+            &span,
+            &line(v(10.5, 10.5), v(12.0, 12.0)),
+            1.0
+        ));
+        assert!(!segs_may_meet(
+            &span,
+            &line(v(10.5, 10.5), v(12.0, 12.0)),
+            0.1
+        ));
+        let circle = Seg2::Arc {
+            center: v(20.0, 0.0),
+            radius: 9.0,
+            start: 0.0,
+            sweep: 1.0,
+        };
+        assert!(segs_may_meet(&span, &circle, 1.5));
+        assert!(!segs_may_meet(&span, &circle, 0.5));
+        let nan = line(v(f64::NAN, 0.0), v(1.0, 0.0));
+        assert!(segs_may_meet(&span, &nan, 1e-6));
+        assert!(segs_may_meet(&nan, &span, 1e-6));
+        assert!(segs_may_meet(
+            &span,
+            &line(v(1000.0, 3.0), v(1002.0, 3.0)),
+            f64::NAN
+        ));
     }
 
     /// A plane at (1, 2, 3) with x along world y and y along world z: sketch (2, 5) is
