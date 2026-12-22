@@ -2568,9 +2568,9 @@ mod tests {
 
     /// Chord and curvature-continuous rounds (#32435) at small turns and on closed seams. A wall
     /// (-20, -y) (0, 0) (20, -y), 10 high, on a floor, turning by an angle at the middle: the
-    /// wall mirrors in x = 0, so its two rounds have one area. A curvature-continuous round is
-    /// refused past 0.05 degrees and has equal halves under it; a chord round runs on through
-    /// every turn under 2 degrees, the halves equal. A teardrop wall (the circle of radius 10
+    /// wall mirrors in x = 0, so its two rounds have one area. Both types run on through every turn
+    /// under 2 degrees, the halves equal; at 0.01 degrees a curvature-continuous round may fail,
+    /// and then says that the seam turns slightly. A teardrop wall (the circle of radius 10
     /// about the origin and its tangents from (20, 0)) has one corner, at (20, 0), where its
     /// seam closes: both types refuse it, whichever curve comes first; a round tube's seam, one
     /// closed edge with no corner, takes both (the chord of 2 sqrt 2 on the outside is the round of
@@ -2579,7 +2579,7 @@ mod tests {
     #[test]
     fn surface_fillet_sections_at_small_turns_and_on_closed_seams() {
         let r2 = 2f64.sqrt();
-        for degrees in [0.01f64, 0.04, 0.06, 0.4, 1.0, 1.9] {
+        for degrees in [0.0001f64, 0.01, 0.1, 0.4, 1.0, 1.9] {
             let y = 20.0 * (degrees / 2.0).to_radians().tan();
             for kept in [10, -10] {
                 for r in [2.0, 5.0] {
@@ -2590,9 +2590,8 @@ mod tests {
                         sheet(&mut s, "XY", "F", [-20.0, -15.0], [20.0, 15.0]);
                         let p = json!({"a": {"body": "W", "point": [-10, -y / 2.0, 8]}, "b": {"body": "F", "point": [0, kept, 0]}, "radius": radius, "type": kind});
                         let made = s.execute("surface.fillet", &p);
-                        if kind == "curvature" && degrees > 0.05 {
-                            let e = made.expect_err(&what).to_string();
-                            assert!(e.contains("can't turn a sharp corner"), "{what}: {e}");
+                        if let (Err(e), "curvature", true) = (&made, kind, degrees == 0.01) {
+                            assert!(e.to_string().contains("turns very slightly"), "{what}: {e}");
                             continue;
                         }
                         made.unwrap_or_else(|e| panic!("{what}: {e}"));

@@ -354,14 +354,7 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
             let section = *section;
             let round = |body: &kernel::Body, seams: &[Vec<Vec3>]| -> Result<kernel::Body> {
                 let edges = seams.concat();
-                let most = match section {
-                    crate::SurfaceFilletType::Constant => None,
-                    crate::SurfaceFilletType::Chord => Some(solidcraft_geom::TANGENT_CHAIN),
-                    crate::SurfaceFilletType::Curvature => Some(CURVATURE_TURN),
-                };
-                if let Some(most) = most
-                    && turns_sharply(body, seams, most)?
-                {
+                if section != crate::SurfaceFilletType::Constant && turns_sharply(body, seams, solidcraft_geom::TANGENT_CHAIN)? {
                     return Err(DocError::Invalid(
                         "Surface Fillet: a chord length or curvature continuous round can't turn a sharp corner of the seam yet: \
                          use a constant radius, or round the surfaces on each side of the corner separately"
@@ -371,7 +364,19 @@ pub(super) fn eval(doc: &Document, vals: &BTreeMap<String, Value>, f: &Feature, 
                 Ok(match section {
                     crate::SurfaceFilletType::Constant => kernel::fillet_removing(body, &edges, r, kernel::FilletTurn::Mitre)?.0,
                     crate::SurfaceFilletType::Chord => kernel::fillet_chord(body, &edges, r)?,
-                    crate::SurfaceFilletType::Curvature => kernel::fillet_g2(body, &edges, r)?,
+                    crate::SurfaceFilletType::Curvature => match kernel::fillet_g2(body, &edges, r) {
+                        Err(e)
+                            if !matches!(e, kernel::KernelError::Stopped(_))
+                                && turns_sharply(body, seams, SMOOTH_TURN)?
+                                && !turns_sharply(body, seams, SLIGHT_TURN)? =>
+                        {
+                            return Err(DocError::Invalid(format!(
+                                "Surface Fillet: the seam turns very slightly between two of its edges, and a curvature continuous round \
+                                 can't follow that yet: use a constant radius or a chord length, or make the edges meet tangent ({e})"
+                            )));
+                        }
+                        made => made?,
+                    },
                 })
             };
             round_seam(doc, st, f, [a, b], *trim, *extend, &round)
@@ -2085,11 +2090,14 @@ fn round_the_seam(sewn: &Traced, round: SeamBlend<'_>) -> Result<Traced> {
     Ok(sewn.then(rounded.with_preserved_planar_sources(&sewn.body)?))
 }
 
-/// The turn (radians) of a seam at a vertex past which a curvature-continuous round counts it as a
-/// corner: 0.05 degrees. Fillet's own chains run on through turns up to 2 degrees
-/// ([`solidcraft_geom::TANGENT_CHAIN`]), as a chord round does; a curvature-continuous one of two edges
-/// that turn even 0.4 degrees can come out with a piece missing.
-const CURVATURE_TURN: f64 = 0.05 * std::f64::consts::PI / 180.0;
+/// The turn (radians) of a seam at a vertex under which its edges run on smoothly: rounding, not a
+/// turn somebody drew.
+const SMOOTH_TURN: f64 = 1e-6;
+
+/// The turn (0.05 degrees, in radians) up to which a curvature-continuous round can fail for the
+/// turn alone: between [`SMOOTH_TURN`] and this its refusal says so. At a larger turn a failure has
+/// another cause (a radius that does not fit), and the kernel's reason stands.
+const SLIGHT_TURN: f64 = 0.05 * std::f64::consts::PI / 180.0;
 
 /// Whether a seam of `body` (each of `seams` its edges' middles) turns more than `most` at a
 /// vertex between two of its edges, or where it closes ([`kernel::edges_turn`]).
