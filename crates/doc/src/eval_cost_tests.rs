@@ -188,6 +188,17 @@ pub(crate) fn count(f: impl FnOnce(&mut Counts)) {
 
 thread_local! {
     static WRITTEN: Cell<usize> = const { Cell::new(0) };
+    static FAILED_CENTROIDS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Whether the next exact face centre asked on this thread fails, as a kernel call stopped
+/// mid-way does (taken once).
+pub(super) fn centroid_fails() -> bool {
+    FAILED_CENTROIDS.with(|c| {
+        let failing = c.get() > 0;
+        c.set(c.get().saturating_sub(1));
+        failing
+    })
 }
 
 /// A feature written out on this thread to be fingerprinted.
@@ -689,6 +700,24 @@ fn a_face_centre_origin_asks_the_kernel_only_for_its_own_curved_face() {
         assert!(apply_point(&frame, Vec3::ZERO).dist(Vec3::new(0.0, 0.0, 12.0)) < 1e-9);
     });
     assert_eq!(work.exact_centroids, 1, "{work:?}");
+}
+
+/// A face's exact centre whose kernel call fails (a rebuild stopped mid-way) gets no answer and
+/// keeps none: the next ask calls the kernel again and finds it, so the mesh's centre never
+/// stands in for it in this body or the snapshots that share it.
+#[test]
+fn a_face_centre_a_failed_ask_is_found_on_the_next_ask() {
+    let pin = ModelBody::new("Pin".into(), kernel::cylinder(Vec3::ZERO, Vec3::Z, 2.0, 10.0).unwrap(), 0);
+    let top = pin.joint_faces().unwrap().iter().position(|f| f.plane_normal.is_some_and(|n| n.dist(Vec3::Z) < 1e-9)).expect("the pin's top");
+    FAILED_CENTROIDS.with(|c| c.set(1));
+    let snapshot = pin.clone();
+    let work = counted(|| assert_eq!(snapshot.plane_centroid(top), None));
+    assert_eq!(work.exact_centroids, 1, "{work:?}");
+    let work = counted(|| {
+        let c = pin.plane_centroid(top).expect("the exact centre once not stopped");
+        assert!(c.dist(Vec3::new(0.0, 0.0, 10.0)) < 1e-9, "{c:?}");
+    });
+    assert_eq!(work.exact_centroids, 1, "asked again, not the stopped answer: {work:?}");
 }
 
 /// The summed area of `body`'s faces as [`ModelBody::faces_at`] measures them at `tol`.

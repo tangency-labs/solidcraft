@@ -708,9 +708,20 @@ impl ModelBody {
         }
         #[cfg(test)]
         cost_tests::count(|c| c.exact_centroids += 1);
-        let found = match self.body.face_centroid(face) {
+        #[cfg(test)]
+        let asked = if cost_tests::centroid_fails() {
+            Err(kernel::KernelError::Failed("face centroid: stopped".into()))
+        } else {
+            self.body.face_centroid(face)
+        };
+        #[cfg(not(test))]
+        let asked = self.body.face_centroid(face);
+        let found = match asked {
             Ok(Some((_, c))) if c.is_finite() => Some(c),
-            _ => None,
+            Ok(_) => None,
+            // A rebuild stopped while the kernel integrated: no answer, and none kept, so the next
+            // ask finds the exact centre instead of the mesh's standing in for it.
+            Err(_) => return None,
         };
         if let Ok(mut kept) = self.plane_centroids.lock() {
             if !kept.as_ref().is_some_and(|(body, _)| body.same(&self.body)) {
