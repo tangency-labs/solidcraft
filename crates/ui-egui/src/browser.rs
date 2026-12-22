@@ -902,6 +902,18 @@ pub fn toggle_sketches_folder(app: &mut SolveApp, component: u64, scope: &str) {
     let _ = app.run("browser.visibility", json!({ "tree_folders": [format!("{scope}/sketches")], "contents": true, "visible": show }));
 }
 
+/// Whether the Canvases folder and every canvas in it show. If they do, Alt-click on the folder's
+/// eye and the folder's menu hide them all. If not, they show them all (#29121).
+pub(crate) fn canvases_folder_shown(app: &SolveApp) -> bool {
+    !app.session.folder_hidden(CANVASES) && app.session.doc.canvases.iter().all(|c| c.visible)
+}
+
+/// Show every canvas, or hide them all when all of them show, as one undo step (#29121).
+pub fn toggle_canvases_folder(app: &mut SolveApp) {
+    let show = !canvases_folder_shown(app);
+    let _ = app.run("browser.visibility", json!({ "tree_folders": [CANVASES], "contents": true, "visible": show }));
+}
+
 pub fn group_name(app: &SolveApp, id: ObjectId) -> Option<String> {
     find_group(app, id).map(|g| g.name.clone())
 }
@@ -1001,13 +1013,26 @@ pub(crate) fn sketches_to_parts_item(sketches: Vec<String>) -> Item {
     Item::action("component.move_sketches.to_parts", "Move Sketches to Their Parts", "move").with(json!({ "sketches": ids }))
 }
 
-/// The menu of a folder row (Bodies, Sketches, Construction).
+/// The menu of the Canvases folder.
+fn canvases_folder_items(app: &SolveApp) -> Vec<Item> {
+    // Every canvas at once; Alt-click on the folder's eye does the same (#29121).
+    let label = if canvases_folder_shown(app) { tr!("browser.canvases_hide_all") } else { tr!("browser.canvases_show_all") };
+    let mut contents = Item::action("ui.canvasesFolderVisible", label, "eye");
+    // The tip names no kind of item, so it is the Bodies folder's.
+    contents.tip = Some(tr!("browser.bodies_all_tip").into());
+    vec![Item::action("ui.folderVisible", "Show/Hide", "eye").key("V").with(json!({ "key": CANVASES })), contents]
+}
+
+/// The menu of a folder row (Bodies, Sketches, Construction, Canvases).
 pub fn folder_items(app: &SolveApp, component: u64, folder: &str, scope: &str) -> Vec<Item> {
     if folder == "annotations" {
         return crate::model_annotations::folder_items(app, component);
     }
     if folder == "welds" || folder == "weld_symbols" {
         return weld_folder_items(app, folder);
+    }
+    if folder == "canvases" {
+        return canvases_folder_items(app);
     }
     if folder == "origin" {
         return vec![Item::action("ui.folderVisible", "Show/Hide", "eye").key("V").with(json!({"key":format!("{scope}/origin")}))];
@@ -1750,21 +1775,80 @@ pub(crate) fn toggle_fold(app: &mut SolveApp, key: &str, default: bool) {
 /// Apply Expand All / Expand All Visible / Collapse All to the rows the command listed, whichever
 /// way each starts. They count as folded by hand: the next Find in Browser leaves them as they
 /// are.
-pub fn apply_fold(app: &mut SolveApp, open: bool, open_by_default: &[String], closed_by_default: &[String], close: &[String]) {
-    app.tree.found_rows.retain(|(row, _)| !open_by_default.contains(row) && !closed_by_default.contains(row) && !close.contains(row));
+pub fn apply_fold<K: AsRef<str>>(app: &mut SolveApp, open: bool, open_by_default: &[K], closed_by_default: &[K], close: &[K]) {
+    // The command sorts each list. Avoid rescanning the entire reply for every
+    // row temporarily opened by Find in Browser.
+    app.tree.found_rows.retain(|(row, _)| {
+        let absent = |keys: &[K]| keys.binary_search_by(|key| key.as_ref().cmp(row.as_str())).is_err();
+        absent(open_by_default) && absent(closed_by_default) && absent(close)
+    });
     let searching = app.tree.search.on();
     for key in open_by_default.iter().chain(closed_by_default) {
+        let key = key.as_ref();
         set_open(app, key, false, open);
         if !open && searching {
             app.tree.search.close(key);
         }
     }
     for key in close {
+        let key = key.as_ref();
         set_open(app, key, false, false);
         if searching {
             app.tree.search.close(key);
         }
     }
+}
+
+/// The most the preferences keep of the Browser's folds: the JSON text of the row keys of both
+/// sets together, each with its quotes and comma. The web app keeps the preferences in the
+/// browser's local storage, which takes about 5 MB for the whole site and refuses a value that
+/// does not fit: with it every other setting would stop being saved (#33144). Folds over this
+/// size stay as they are while the app runs; they are not saved, so the next start shows the
+/// Browser's rows as they start.
+pub(crate) const SAVED_FOLD_BYTES: usize = 1 << 20;
+
+/// Whether `keys` are within [`SAVED_FOLD_BYTES`] as JSON, where a quote or backslash takes two
+/// characters and a control character up to six.
+fn folds_fit<'a>(mut keys: impl Iterator<Item = &'a str>) -> bool {
+    let saved = |key: &str| {
+        key.bytes().fold(3_usize, |size, byte| {
+            size.saturating_add(match byte {
+                b'"' | b'\\' => 2,
+                0..=0x1f => 6,
+                _ => 1,
+            })
+        })
+    };
+    keys.try_fold(SAVED_FOLD_BYTES, |left, key| left.checked_sub(saved(key))).is_some()
+}
+
+/// The folds the preferences keep, closed rows first: every one, or none when they are over
+/// [`SAVED_FOLD_BYTES`], so what is saved is never a part of them. [`folds_from_prefs`] restores
+/// by the same rule.
+pub(crate) fn saved_folds(app: &SolveApp) -> (&BTreeSet<String>, &BTreeSet<String>) {
+    static NONE: BTreeSet<String> = BTreeSet::new();
+    static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let (collapsed, expanded) = (&app.tree.collapsed, &app.tree.expanded);
+    if folds_fit(collapsed.iter().chain(expanded).map(String::as_str)) {
+        return (collapsed, expanded);
+    }
+    if !SAID.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        log::warn!(
+            "preferences: the Browser's {} folds are over {SAVED_FOLD_BYTES} bytes and are not saved",
+            collapsed.len().saturating_add(expanded.len())
+        );
+    }
+    (&NONE, &NONE)
+}
+
+/// The folds saved in the preferences `v`, closed rows first. Lists over [`SAVED_FOLD_BYTES`]
+/// (an earlier version saved every fold) restore none, as [`saved_folds`] saves none.
+pub(crate) fn folds_from_prefs(v: &Value) -> (BTreeSet<String>, BTreeSet<String>) {
+    let keys = |list: &str| v.get(list).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
+    if !folds_fit(keys("browser_collapsed").chain(keys("browser_expanded"))) {
+        return Default::default();
+    }
+    (keys("browser_collapsed").map(str::to_owned).collect(), keys("browser_expanded").map(str::to_owned).collect())
 }
 
 /// Everything a frame's rows want done, applied after drawing.
@@ -4800,7 +4884,15 @@ fn canvas_rows(app: &mut SolveApp, rows: &mut Rows<'_>, depth: usize, acts: &mut
         toggle(app, key, start_open);
     }
     if r.eye {
-        toggle_folder(app, CANVASES);
+        // Alt-click (Option on macOS) shows or hides every canvas in the folder (#29121).
+        if rows.ui().input(|i| i.modifiers.alt) {
+            toggle_canvases_folder(app);
+        } else {
+            toggle_folder(app, CANVASES);
+        }
+    }
+    if let Some(p) = r.secondary {
+        acts.menu = Some((p, Target::Folder { component: 0, folder: "canvases".into(), scope: "c0".into() }));
     }
     if !open {
         return;
@@ -4953,7 +5045,7 @@ pub struct CanvasPanel {
     pub points: Vec<[f64; 2]>,
     /// Trace Region: how far a colour may differ from the clicked one (percent, 0 to 100).
     pub tolerance: f64,
-    /// Trace Region: Transient selection state, with one shared tolerance in the interactive card.
+    /// Trace Region: the card shares one tolerance by default and can edit each region separately.
     pub(crate) trace_state: crate::browser_canvas::TraceState,
     /// Undo depth when the panel opened.
     pub(crate) depth: usize,

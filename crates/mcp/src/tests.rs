@@ -6174,10 +6174,12 @@ fn batch_steps_may_name_tools() {
             {"command": "list_commands", "params": {"filter": "solid.box"}},
             {"command": "execute", "params": {"command": "solid.sphere", "params": {"radius": 2, "center": [100, 0, 0]}}},
             {"command": "describe_command", "params": {"id": "solid.box"}},
+            {"command": "describe_command", "params": {"id": "solid.box", "schemas": true}},
         ]}),
     );
-    assert_eq!(r["completed"], 5, "{r}");
-    assert!(r["results"][4]["input"]["properties"].get("operation").is_some(), "{r}");
+    assert_eq!(r["completed"], 6, "{r}");
+    assert!(r["results"][4]["input"].is_string(), "{r}");
+    assert!(r["results"][5]["input"]["properties"].get("operation").is_some(), "{r}");
     let ids: Vec<&str> = r["results"][2].as_array().unwrap().iter().filter_map(|c| c["id"].as_str()).collect();
     assert!(!ids.is_empty() && ids.iter().all(|id| id.contains("solid.box")), "{ids:?}");
     assert!(volume(&mut s) > 4000.0);
@@ -9831,6 +9833,49 @@ fn bridged_calls_without_document_act_on_the_tab_this_client_turned_to() {
     assert!(said.contains("no longer open") && said.contains("made-2"), "{said}");
 }
 
+/// A hosts file can point `localhost` at another machine: neither the calls nor the subscription,
+/// which opens a socket of its own, goes there, so the token stays on this machine. The
+/// subscription goes to the app here when the name also resolves to it.
+#[test]
+fn a_remapped_localhost_never_gets_the_subscription() {
+    use crate::Backend;
+    use std::io::{BufRead, Write};
+    use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+
+    static LOOKUPS: AtomicUsize = AtomicUsize::new(0);
+    static PORT: AtomicU16 = AtomicU16::new(0);
+
+    let mut r = crate::Remote::new("localhost:7878", Some("secret"));
+    r.set_resolver(|_| {
+        LOOKUPS.fetch_add(1, Ordering::SeqCst);
+        Ok(vec![([192, 0, 2, 1], 7878).into()])
+    });
+    let err = r.try_connect().unwrap_err().to_string();
+    assert!(err.contains("resolves to 192.0.2.1:7878, not this machine"), "{err}");
+    assert_eq!(LOOKUPS.load(Ordering::SeqCst), 1);
+    assert!(matches!(r.subscribe_changes(Box::new(|_| {})), crate::SubscribeOutcome::Unavailable));
+    assert_eq!(LOOKUPS.load(Ordering::SeqCst), 2, "the subscription resolves through the checked connect");
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    PORT.store(port, Ordering::SeqCst);
+    let app = std::thread::spawn(move || {
+        let (stream, _) = listener.accept().unwrap();
+        let mut line = String::new();
+        std::io::BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
+        writeln!(&stream, "{}", json!({"ok": false, "error": "unknown method `control.subscribe`"})).unwrap();
+        serde_json::from_str::<Value>(&line).unwrap()
+    });
+    let mut r = crate::Remote::new(&format!("localhost:{port}"), Some("secret"));
+    r.set_resolver(|_| {
+        let port = PORT.load(Ordering::SeqCst);
+        Ok(vec![([192, 0, 2, 1], port).into(), ([127, 0, 0, 1], port).into()])
+    });
+    assert!(matches!(r.subscribe_changes(Box::new(|_| {})), crate::SubscribeOutcome::Unsupported));
+    let asked = app.join().unwrap();
+    assert_eq!((&asked["method"], &asked["token"]), (&json!("control.subscribe"), &json!("secret")));
+}
+
 #[test]
 fn remote_control_subscribe_pushes_changes_without_idle_revision_polling() {
     use std::io::{BufRead, Write};
@@ -11159,11 +11204,43 @@ fn strict_mcp_suggestions_guide_common_agent_mistakes_without_fuzzing() {
     // Unknown command ranking: dot-prefix, namespace primary verb, CAD synonyms, solidcraft. prefix, describe parity.
     assert!(err_text(&mut s, "execute", json!({"command": "sketch.line.two_point", "params": {}})).contains("closest: `sketch.line`"));
     assert!(err_text(&mut s, "execute", json!({"command": "body.appearance", "params": {}})).contains("closest: `appearance.assign`"));
+    assert!(err_text(&mut s, "execute", json!({"command": "material.set", "params": {}})).contains("closest: `material.assign`"));
     assert!(err_text(&mut s, "execute", json!({"command": "solid.fuse", "params": {}})).contains("closest: `solid.combine`"));
+    assert!(err_text(&mut s, "execute", json!({"command": "body.move", "params": {}})).contains("closest: `solid.move`"));
+    assert!(err_text(&mut s, "execute", json!({"command": "solid.translate", "params": {}})).contains("closest: `solid.move`"));
     assert!(err_text(&mut s, "execute", json!({"command": "feature.update", "params": {}})).contains("closest: `timeline.edit`"));
     assert!(err_text(&mut s, "execute", json!({"command": "solidcraft.skill_reference", "params": {}})).contains("is an MCP tool"));
+    let e = err_text(&mut s, "execute", json!({"command": "solidcraft.undo", "params": {}}));
+    assert!(e.starts_with("unknown command `solidcraft.undo`") && e.contains("`edit.undo`"), "{e}");
+    let e = err_text(&mut s, "execute", json!({"command": "sketch.color.set", "params": {}}));
+    assert!(!e.contains("appearance.assign"), "{e}");
+    let e = err_text(&mut s, "execute", json!({"command": "component.color.set", "params": {}}));
+    assert!(!e.contains("appearance.assign"), "{e}");
+    let e = err_text(&mut s, "execute", json!({"command": "sketch.intersect.body", "params": {}}));
+    assert!(e.contains("closest: `sketch.intersect`") && !e.contains("solid.combine"), "{e}");
     assert!(err_text(&mut s, "describe_command", json!({"id": "timeline.update"})).contains("did you mean `timeline.edit`"));
     assert!(err_text(&mut s, "describe_command", json!({"id": "body.set_appearance"})).contains("did you mean `appearance.assign`"));
+    let e = err_text(&mut s, "describe_command", json!({"id": "solid.box{length:1}"}));
+    assert!(e.contains("did you mean `solid.box`") && !e.contains("in `params`"), "{e}");
+
+    // End-to-end MCP tools/call: misspelled tool suggests closest tool; core_tools suggests call_command (not execute).
+    let r = call(&mut s, 901, "tools/call", json!({"name": "list_command", "arguments": {}}));
+    let msg = r["error"]["message"].as_str().unwrap_or_default();
+    assert!(msg.contains("did you mean `list_commands`") && !msg.contains("list.command"), "{r}");
+    let mut cs = core_server();
+    let r = call(&mut cs, 902, "tools/call", json!({"name": "timeline.edit", "arguments": {}}));
+    let msg = r["error"]["message"].as_str().unwrap_or_default();
+    assert!(msg.contains("call_command") && !msg.contains("execute"), "{r}");
+
+    // document.activate with `index` points to `document_id` (not non-existent `document`/`tab_id`).
+    let e = err_text(&mut s, "execute", json!({"command": "document.activate", "params": {"index": 0}}));
+    assert!(e.contains("document_id") && !e.contains("tab_id"), "{e}");
+
+    // Batch describe_command shares the compact default and `schemas: true` opt-in.
+    let b_compact = tool(&mut s, "batch", json!({"commands": [{"command": "describe_command", "params": {"id": "solid.box"}}]}));
+    assert!(b_compact["results"][0]["input"].is_string(), "{b_compact}");
+    let b_full = tool(&mut s, "batch", json!({"commands": [{"command": "describe_command", "params": {"id": "solid.box", "schemas": true}}]}));
+    assert!(b_full["results"][0]["input"]["properties"].is_object(), "{b_full}");
 
     // Dotted feature.field on set_parameter (direct and batch) errors with timeline.inspect / timeline.edit hint,
     // while valid namespaced user parameters (e.g. `servo.width`) succeed in both.
@@ -11183,7 +11260,7 @@ fn strict_mcp_suggestions_guide_common_agent_mistakes_without_fuzzing() {
     let servo_width = listed["parameters"].as_array().and_then(|ps| ps.iter().find(|p| p["name"] == "servo.width"));
     assert_eq!(servo_width.and_then(|p| p["value"].as_f64()), Some(35.0), "{listed}");
 
-    // Batch preflight enriches strict parameter rejections without fuzzing.
+    // Batch preflight and run_script enrich strict parameter rejections without fuzzing.
     let e = err_text(
         &mut s,
         "batch",
@@ -11194,13 +11271,37 @@ fn strict_mcp_suggestions_guide_common_agent_mistakes_without_fuzzing() {
     let e = err_text(&mut s, "batch", json!({"commands": [{"command": "solid.box", "params": {"center": [0, 0, 5], "size": [40, 30, 10]}}]}));
     assert!(e.contains("unknown key `size`") && e.contains("length") && e.contains("width") && e.contains("height"), "{e}");
 
-    // Appearance object under `appearance` is strictly rejected instead of silently clearing to null.
+    let e = err_text(&mut s, "execute", json!({"command": "solid.box", "params": {"center": [0, 0, 5], "size": [40, 30, 10]}}));
+    assert!(e.contains("length") && e.contains("width") && e.contains("height"), "{e}");
+
+    tool(&mut s, "execute", json!({"command": "sketch.create", "params": {"plane": "XY"}}));
+    let e = err_text(&mut s, "execute", json!({"command": "sketch.constraint.horizontal", "params": {"entity": "l1"}}));
+    assert!(e.contains("pass `line:") && e.contains("not `entity`"), "{e}");
+    tool(&mut s, "execute", json!({"command": "sketch.finish", "params": {}}));
+
+    let e = err_text(&mut s, "run_script", json!({"source": "solid.box({center: [0, 0, 5], size: [40, 30, 10]});"}));
+    assert!(e.contains("unknown key `size`") && e.contains("length") && e.contains("width") && e.contains("height"), "{e}");
+
+    // Appearance object under `appearance` is strictly rejected across execute, call_command, and batch.
     tool(&mut s, "execute", json!({"command": "solid.box", "params": {"length": 10, "width": 10, "height": 10}}));
     let e = err_text(&mut s, "execute", json!({"command": "appearance.assign", "params": {"bodies": ["Body1"], "appearance": {"color": "#2f353d"}}}));
     assert!(e.contains("preset name string") && e.contains("top-level keys"), "{e}");
+    let e =
+        err_text(&mut cs, "call_command", json!({"id": "appearance.assign", "params": {"bodies": ["Body1"], "appearance": {"color": "#2f353d"}}}));
+    assert!(e.contains("preset name string") && e.contains("top-level keys"), "{e}");
+    let e = err_text(
+        &mut s,
+        "batch",
+        json!({"commands": [{"command": "appearance.assign", "params": {"bodies": ["Body1"], "appearance": {"color": "#2f353d"}}}]}),
+    );
+    assert!(e.contains("preset name string") && e.contains("top-level keys"), "{e}");
 
-    // Missing body in body_topology lists existing bodies.
+    // Missing body in body_topology lists existing bodies on both unfiltered and filtered paths.
     let e = err_text(&mut s, "body_topology", json!({"body": "Cube"}));
+    assert!(e.contains("no body `Cube`") && e.contains("existing bodies: `Body1`"), "{e}");
+    let e = err_text(&mut s, "body_topology", json!({"body": "Cube", "face_normal": [0, 0, 1]}));
+    assert!(e.contains("no body `Cube`") && e.contains("existing bodies: `Body1`"), "{e}");
+    let e = err_text(&mut s, "body_topology", json!({"body": "Cube", "edges": {"min_length": 1}}));
     assert!(e.contains("no body `Cube`") && e.contains("existing bodies: `Body1`"), "{e}");
 
     // Degree-valued FOV on screenshot is rejected with a radians hint.

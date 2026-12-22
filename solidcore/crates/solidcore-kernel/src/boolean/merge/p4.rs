@@ -133,6 +133,10 @@ pub struct ManifoldState {
     pub primary_marks: Marks,
     /// Traversal marks of the other operand.
     pub other_marks: Marks,
+    /// The caller can refute an empty result using the original operands.
+    pub(crate) diagnose_empty: bool,
+    /// Evidence saved before deleting the faces of a possibly empty result.
+    pub(crate) empty_crossing: Option<BooleanFailure>,
 }
 
 impl Default for ManifoldState {
@@ -149,6 +153,8 @@ impl Default for ManifoldState {
             other_components: Vec::new(),
             primary_marks: Marks::default(),
             other_marks: Marks::default(),
+            diagnose_empty: false,
+            empty_crossing: None,
         }
     }
 }
@@ -2321,6 +2327,403 @@ fn strip_region(
     })
 }
 
+/// Whether `s` is a plane, a cone or cylinder, a sphere or a torus: a surface whose distance from
+/// another such is smooth and of low order ([`on_boundary_pair_deleted`]).
+fn analytic_surface(s: &crate::surface::surface::Surface) -> bool {
+    use crate::surface::surface::p2::SurfaceKind;
+    matches!(
+        s.kind(),
+        SurfaceKind::Plane(_)
+            | SurfaceKind::Cone(_)
+            | SurfaceKind::Sphere(_)
+            | SurfaceKind::Torus(_)
+    )
+}
+
+/// Not upstream: whether face `f` of `source` leaves every one of its edges tangent to a face of
+/// `opposite`: a point stepped into it from the middle of each edge (a twentieth of the face's
+/// extent) lies on a face of `opposite` whose normal is within
+/// [`crate::query::edge::SECTOR_CLEAR_ANGLE`] of the face's. That is how the caps of two balls
+/// overlapping by a little more than a face tolerance meet the other ball along their rim, and
+/// only such a face is placed by its inside ([`p1::face_inside_region`]) in
+/// [`classify_remaining`]: a face whose edges lie on the other body's boundary for another reason
+/// (an edge of it shared with a coincident face, a face crossing the other's at an angle) is
+/// left to the rest of the classification, as before. `false` where any step, classification,
+/// drop or evaluation does not answer.
+///
+/// # Errors
+///
+/// A cancellation or an unported step of the classifications and evaluations.
+fn touches_tangentially(
+    source_k: &Kernel,
+    opposite_k: &Kernel,
+    query: &BrepQuery<'_>,
+    source: &Brep,
+    f: FaceId,
+    opposite: &mut Brep,
+) -> Result<bool> {
+    use crate::geom::global_solver::SolverOperation;
+    use crate::nurbs::knots::Side;
+    use crate::surface::surface::p4::NoObject;
+    use crate::surface::surface::p5::DropPointOptions;
+    use crate::topology::edgeuse::p2::{evaluate_binormal_step_off, StepOffOptions};
+    let Some(surface) = source.face(f)?.surface.as_ref() else {
+        return Ok(false);
+    };
+    let edges = traverser::face_edges(source, f)?;
+    let mut extent = Extent3d::new();
+    for &e in &edges {
+        let record = source.edge(e)?;
+        let Some(curve) = record.curve.as_ref() else {
+            return Ok(false);
+        };
+        for ii in 0..=8u32 {
+            extent.add_point(
+                curve.evaluate_point(source_k, record.interval.evaluate(f64::from(ii) / 8.0))?,
+            );
+        }
+    }
+    let size = if extent.is_defined() {
+        (extent.max() - extent.min()).length()
+    } else {
+        0.0
+    };
+    if edges.is_empty() || !(size.is_finite() && size > 0.0) {
+        return Ok(false);
+    }
+    let cos_clear = det::cos(crate::query::edge::SECTOR_CLEAR_ANGLE);
+    let options = StepOffOptions {
+        ok_to_make_uv_trim_curve: false,
+        ..StepOffOptions::default()
+    };
+    let mut scratch = source.clone_sharing_surface_caches();
+    for &e in &edges {
+        let Some(edgeuse) = edge::edgeuse_of_face(source, e, Some(f))? else {
+            return Ok(false);
+        };
+        let interval = source.edge(e)?.interval;
+        let Some(q) = ignored(evaluate_binormal_step_off(
+            source_k,
+            &mut scratch,
+            edgeuse,
+            interval.evaluate(0.5),
+            0.05 * size,
+            &options,
+        ))?
+        else {
+            return Ok(false);
+        };
+        let Some(located) = ignored(p1::classify_point_editing_disabled(
+            opposite_k,
+            query,
+            opposite,
+            q.point,
+            crate::math::EFF_ZERO,
+            true,
+        ))?
+        else {
+            return Ok(false);
+        };
+        let (PointClassType::Face, Some(EntityRef::Face(g))) =
+            (located.point_class(), located.object())
+        else {
+            return Ok(false);
+        };
+        let Some(other_surface) = opposite.face(g)?.surface.as_ref() else {
+            return Ok(false);
+        };
+        let domain = other_surface.natural_uv_domain_with_nurb(opposite_k)?;
+        let Some(drop) = ignored(other_surface.drop_point::<NoObject>(
+            opposite_k,
+            q.point,
+            &domain,
+            &DropPointOptions {
+                operation: SolverOperation::Normalize,
+                ..DropPointOptions::default()
+            },
+        ))?
+        else {
+            return Ok(false);
+        };
+        if !drop.success {
+            return Ok(false);
+        }
+        let Some(normal) = ignored(other_surface.evaluate_normal(
+            opposite_k,
+            drop.result_uv,
+            Side::Left,
+            Side::Left,
+        ))?
+        else {
+            return Ok(false);
+        };
+        let Some(own) = ignored(surface.evaluate_normal(source_k, q.uv, Side::Left, Side::Left))?
+        else {
+            return Ok(false);
+        };
+        let along = normal.unitize_or_z().dot(own.unitize_or_z());
+        if along.is_nan() || along.abs() < cos_clear {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Not upstream: whether face `f` of `source`, which [`classify_remaining`] could not place
+/// in a region of `opposite` (every edge point it tried lies on `opposite`'s boundary), lies
+/// on a face of `opposite` over its whole extent, the two a coincident pair that `operation`
+/// deletes ([`coincident_keep`]). Two balls that overlap by less than the intersection
+/// tolerance meet in a lens whose two caps lie within the tolerance of each other everywhere:
+/// each cap's one edge, the rim, is on the other ball, and so is every point of it. Read as a
+/// coincident pair bounding material on opposite sides, the intersection and the union delete
+/// both caps, the intersection leaving nothing (a lens thinner than the tolerance) and the
+/// union the two balls joined at the rim; left unclassified, both stayed with no material
+/// between them and the result was refused (`ResultBoundsNoMaterial`).
+///
+/// The face is read over its whole extent: at a 5 × 5 grid of its surface parameters across
+/// its UV domain, the middle among them, that lie inside its trims, and at points stepped into
+/// it from each edge (a twentieth, three twentieths and three tenths of its extent, at a
+/// quarter, half and three quarters along). At least one grid point must lie inside the face.
+/// Every sample inside must classify to a face of `opposite` whose normal there is within
+/// [`crate::query::edge::SECTOR_CLEAR_ANGLE`] of the face's, read with the face uses pointing
+/// the same way, and the pair must read as deleted. The reading fails closed: a step off an
+/// edge, a classification, a drop onto the other surface or an evaluation that does not give
+/// its answer, a sample in a region, on an edge or a vertex, a normal not parallel, or a pair
+/// the operation keeps (keeping one of the two needs the coincidence repair) leaves the face
+/// unclassified, as before.
+///
+/// Only analytic surfaces are read so, the face's and every partner's (a plane, a cone or
+/// cylinder, a sphere or a torus): the distance from one to the other is then a smooth
+/// function of low order over the face, which no fold or ripple between the samples can
+/// take past the tolerance unseen, as a free-form surface's can. A free-form face, or a
+/// sample on a free-form face of `opposite`, leaves the face unclassified, as before.
+///
+/// # Errors
+///
+/// A cancellation or an unported step of the classifications and evaluations.
+fn on_boundary_pair_deleted(
+    source_k: &Kernel,
+    opposite_k: &Kernel,
+    query: &BrepQuery<'_>,
+    source: &Brep,
+    f: FaceId,
+    opposite: &mut Brep,
+    operation: BooleanOperation,
+) -> Result<bool> {
+    use crate::geom::global_solver::SolverOperation;
+    use crate::intersect::point_class::PointClassification;
+    use crate::math::Point2;
+    use crate::nurbs::knots::Side;
+    use crate::query::face::p1::{point_3d_classify_at, Point3dClassifyOptions};
+    use crate::surface::surface::p4::NoObject;
+    use crate::surface::surface::p5::DropPointOptions;
+    use crate::topology::edgeuse::p2::{evaluate_binormal_step_off, StepOffOptions};
+    if !matches!(
+        operation,
+        BooleanOperation::Union | BooleanOperation::Intersection | BooleanOperation::Difference
+    ) {
+        return Ok(false);
+    }
+    // the face use whose normal is the surface's
+    let (fu_a, fu_b) = face::faceuses(source, f)?;
+    let mut source_fu = None;
+    for fu in [fu_a, fu_b].into_iter().flatten() {
+        if eu::faceuse_orientation(source, fu)? == OrientType::Same {
+            source_fu = Some(fu);
+        }
+    }
+    let Some(source_fu) = source_fu else {
+        return Ok(false);
+    };
+    let Some(surface) = source.face(f)?.surface.as_ref() else {
+        return Ok(false);
+    };
+    if !analytic_surface(surface) {
+        return Ok(false);
+    }
+    let uv_domain = source.face(f)?.uv_domain;
+    let edges = traverser::face_edges(source, f)?;
+    // the face's extent, from points along its edges
+    let mut extent = Extent3d::new();
+    for &e in &edges {
+        let record = source.edge(e)?;
+        let Some(curve) = record.curve.as_ref() else {
+            return Ok(false);
+        };
+        for ii in 0..=8u32 {
+            let p =
+                curve.evaluate_point(source_k, record.interval.evaluate(f64::from(ii) / 8.0))?;
+            extent.add_point(p);
+        }
+    }
+    let size = if extent.is_defined() {
+        (extent.max() - extent.min()).length()
+    } else {
+        0.0
+    };
+    if !(size.is_finite() && size > 0.0) {
+        return Ok(false);
+    }
+    let tau = source.face(f)?.tolerance;
+    let mut scratch = source.clone_sharing_surface_caches();
+    // the samples: surface parameters on the face, inside its trims
+    let mut samples: Vec<Point2> = Vec::new();
+    let inside = |scratch: &mut Brep, point: Point3| -> Result<Option<bool>> {
+        let mut pc = PointClassification::new(tau);
+        Ok(ignored(point_3d_classify_at(
+            source_k,
+            scratch,
+            f,
+            point,
+            tau,
+            true,
+            &mut pc,
+            Point3dClassifyOptions::default(),
+        ))?
+        .map(|at| at.is_some() && pc.point_class() == PointClassType::Face))
+    };
+    let mut on_grid = 0usize;
+    for iu in 0..5u32 {
+        for iv in 0..5u32 {
+            let (fu, fv) = ((f64::from(iu) + 0.5) / 5.0, (f64::from(iv) + 0.5) / 5.0);
+            let uv = uv_domain.evaluate(fu, fv);
+            let Some(point) = ignored(surface.evaluate_point(source_k, uv))? else {
+                return Ok(false);
+            };
+            match inside(&mut scratch, point)? {
+                None => return Ok(false),
+                Some(false) => {}
+                Some(true) => {
+                    on_grid += 1;
+                    samples.push(uv);
+                }
+            }
+        }
+    }
+    if on_grid == 0 {
+        return Ok(false);
+    }
+    let options = StepOffOptions {
+        ok_to_make_uv_trim_curve: false,
+        ..StepOffOptions::default()
+    };
+    for &e in &edges {
+        let Some(edgeuse) = edge::edgeuse_of_face(source, e, Some(f))? else {
+            return Ok(false);
+        };
+        let interval = source.edge(e)?.interval;
+        for t in [0.25, 0.5, 0.75] {
+            for fraction in [0.05, 0.15, 0.3] {
+                let Some(q) = ignored(evaluate_binormal_step_off(
+                    source_k,
+                    &mut scratch,
+                    edgeuse,
+                    interval.evaluate(t),
+                    fraction * size,
+                    &options,
+                ))?
+                else {
+                    return Ok(false);
+                };
+                match inside(&mut scratch, q.point)? {
+                    None => return Ok(false),
+                    Some(false) => {}
+                    Some(true) => samples.push(q.uv),
+                }
+            }
+        }
+    }
+    let cos_clear = det::cos(crate::query::edge::SECTOR_CLEAR_ANGLE);
+    let pf_regions = region_pair(source, source_fu)?;
+    for uv in samples {
+        let Some(point) = ignored(surface.evaluate_point(source_k, uv))? else {
+            return Ok(false);
+        };
+        let Some(source_normal) =
+            ignored(surface.evaluate_normal(source_k, uv, Side::Left, Side::Left))?
+        else {
+            return Ok(false);
+        };
+        let source_normal = source_normal.unitize_or_z();
+        let Some(located) = ignored(p1::classify_point_editing_disabled(
+            opposite_k,
+            query,
+            opposite,
+            point,
+            crate::math::EFF_ZERO,
+            true,
+        ))?
+        else {
+            return Ok(false);
+        };
+        let (PointClassType::Face, Some(EntityRef::Face(g))) =
+            (located.point_class(), located.object())
+        else {
+            return Ok(false);
+        };
+        let Some(other_surface) = opposite.face(g)?.surface.as_ref() else {
+            return Ok(false);
+        };
+        if !analytic_surface(other_surface) {
+            return Ok(false);
+        }
+        let domain = other_surface.natural_uv_domain_with_nurb(opposite_k)?;
+        let Some(drop) = ignored(other_surface.drop_point::<NoObject>(
+            opposite_k,
+            point,
+            &domain,
+            &DropPointOptions {
+                operation: SolverOperation::Normalize,
+                ..DropPointOptions::default()
+            },
+        ))?
+        else {
+            return Ok(false);
+        };
+        if !drop.success {
+            return Ok(false);
+        }
+        let Some(normal) = ignored(other_surface.evaluate_normal(
+            opposite_k,
+            drop.result_uv,
+            Side::Left,
+            Side::Left,
+        ))?
+        else {
+            return Ok(false);
+        };
+        let along = normal.unitize_or_z().dot(source_normal);
+        if along.is_nan() || along.abs() < cos_clear {
+            return Ok(false);
+        }
+        // the face use of `g` whose normal points the way the source face use's does
+        let (fu_a, fu_b) = face::faceuses(opposite, g)?;
+        let wanted = if along > 0.0 {
+            OrientType::Same
+        } else {
+            OrientType::Opposite
+        };
+        let mut found = None;
+        for fu in [fu_a, fu_b].into_iter().flatten() {
+            if eu::faceuse_orientation(opposite, fu)? == wanted {
+                found = Some(fu);
+            }
+        }
+        let Some(opposite_fu) = found else {
+            return Ok(false);
+        };
+        let of_regions = region_pair(opposite, opposite_fu)?;
+        let first_equal = void(source, pf_regions.0)? == void(opposite, of_regions.0)?;
+        let second_equal = void(source, pf_regions.1)? == void(opposite, of_regions.1)?;
+        let same_side = first_equal && second_equal;
+        let non_solid = first_equal && !second_equal;
+        if coincident_keep(operation, same_side, non_solid, None) != Some(false) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn classify_remaining(
     kernels: &BooleanKernels<'_>,
     primary: &mut Brep,
@@ -2434,7 +2837,37 @@ fn classify_remaining(
                     break;
                 }
             }
+            // Not upstream: a face whose every edge point lies on `opposite`'s boundary, and
+            // which leaves its edges tangent to a face of `opposite` (`touches_tangentially`),
+            // takes the region its inside lies in (`p1::face_inside_region`).
+            if region.is_none()
+                && touches_tangentially(source_k, opposite_k, &query, source, f, opposite)?
+            {
+                region = p1::face_inside_region(opposite_k, &query, opposite, source, f)?;
+            }
             let Some(region) = region else {
+                // Not upstream: a face whose every edge point lies on `opposite`'s boundary
+                // and whose inside lies on a face of `opposite` within the tolerance, the two
+                // a coincident pair the operation deletes (`on_boundary_pair_deleted`).
+                if on_boundary_pair_deleted(
+                    source_k, opposite_k, &query, source, f, opposite, operation,
+                )? {
+                    if reverse {
+                        traverser::collect_faces(
+                            source_k,
+                            source,
+                            source_marks,
+                            Some(f),
+                            mark,
+                            &mut collected,
+                            None,
+                            None,
+                        )?;
+                        faces.other_delete.extend(collected);
+                    } else {
+                        faces.delete.extend(collected);
+                    }
+                }
                 continue;
             };
             if reverse {
@@ -3312,6 +3745,7 @@ fn editing_stages(
     operation: BooleanOperation,
     lock: &MarkLock,
     faces: &mut Faces,
+    orig_slots: [u32; 2],
 ) -> Result<bool> {
     // Mixed solid/sheet booleans deliberately retain lower-dimensional faces.
     // Record the operand contract before selection and deletion change topology.
@@ -3457,6 +3891,27 @@ fn editing_stages(
             &mut keep_wires,
         )?;
     }
+    // Keep diagnostic evidence for the existing refusal, while the faces are still present.
+    // The remaining merge can still refuse for another reason or produce a valid result.
+    let crossing = if open_loop.is_some()
+        || (state.diagnose_empty
+            && should_probe_before_delete(
+                kernels,
+                primary,
+                other,
+                solid_operands,
+                options.cookie_cutter,
+                operation,
+                faces,
+            )) {
+        match probe_operands_self_intersection(kernels, primary, other, orig_slots) {
+            Ok(crossing) => crossing,
+            Err(error) if error.is_cancelled() => return Err(error),
+            Err(_) => None,
+        }
+    } else {
+        None
+    };
     if !options.cookie_cutter && operation != BooleanOperation::ExtractSeparate {
         if matches!(
             operation,
@@ -3596,6 +4051,9 @@ fn editing_stages(
         }
     }
     if let Some(conflict) = open_loop {
+        if let Some(crossing) = crossing {
+            return Err(SolidError::boolean(OP, crossing));
+        }
         return Err(SolidError::boolean(
             OP,
             BooleanFailure::LoopLeftOpenAcrossCut {
@@ -3606,6 +4064,7 @@ fn editing_stages(
             },
         ));
     }
+    state.empty_crossing = crossing.filter(|_| primary.face_list().is_empty());
     Ok(false)
 }
 
@@ -3667,6 +4126,7 @@ fn manifold_boolean_transformed(
 ) -> Result<bool> {
     let a = operand(primary)?;
     let b = operand(other)?;
+    state.empty_crossing = None;
     kernels.primary.check_cancelled(OP)?;
     if let Some(other_kernel) = kernels.other.as_deref() {
         other_kernel.check_cancelled(OP)?;
@@ -3694,8 +4154,9 @@ fn manifold_boolean_transformed(
     // This outer scope matches sTempXfm's lifetime: every Result exit from the
     // complete operation (including imprint, extraction and deletion) first
     // leaves its mark/edit scopes, then restores only surviving operands.
+    let inverse_shift = transform.inverse_placement();
     let mut environment = (kernels, intersector, attributes, kept);
-    transform.run(
+    let outcome = transform.run(
         primary,
         other,
         &mut environment,
@@ -3726,7 +4187,203 @@ fn manifold_boolean_transformed(
                 scale_tol,
             )
         },
-    )
+    );
+    if let Some(crossing) = state.empty_crossing.as_mut() {
+        untransform_crossing(crossing, inverse_shift.as_ref());
+    }
+    match outcome {
+        Err(err) => Err(untransform_self_intersection_point(
+            err,
+            inverse_shift.as_ref(),
+        )),
+        ok => ok,
+    }
+}
+
+/// Maps the crossing point of a [`BooleanFailure::OperandSelfIntersects`] error from the
+/// temporary shifted frame back to model space when `inverse` is present.
+fn untransform_self_intersection_point(
+    err: SolidError,
+    inverse: Option<&Axis2Placement>,
+) -> SolidError {
+    let Some(crossing @ BooleanFailure::OperandSelfIntersects { .. }) = err.boolean_failure()
+    else {
+        return err;
+    };
+    let mut crossing = *crossing;
+    untransform_crossing(&mut crossing, inverse);
+    SolidError::boolean(err.operation(), crossing)
+}
+
+fn untransform_crossing(crossing: &mut BooleanFailure, inverse: Option<&Axis2Placement>) {
+    if let (BooleanFailure::OperandSelfIntersects { at, .. }, Some(inverse)) = (crossing, inverse) {
+        *at = inverse.transform_point(*at);
+    }
+}
+
+/// Maximum number of vertices tested when checking whether an about-to-be-empty solid
+/// difference/intersection would be refused as `EmptyRefuted`.
+const MAX_EMPTY_WITNESS_CHECKS: usize = 256;
+
+/// True when `editing_stages` is already guaranteed to fail on main: either `open_loop` was
+/// proved, or `delete_faces` will delete every face of `primary` (with no face of `other`
+/// kept) for a solid difference/intersection while a vertex of an operand proves material.
+#[allow(clippy::too_many_arguments)]
+fn should_probe_before_delete(
+    kernels: &BooleanKernels<'_>,
+    primary: &mut Brep,
+    other: &mut Brep,
+    solid_operands: bool,
+    cookie_cutter: bool,
+    operation: BooleanOperation,
+    faces: &Faces,
+) -> bool {
+    if !solid_operands
+        || cookie_cutter
+        || !matches!(
+            operation,
+            BooleanOperation::Difference | BooleanOperation::Intersection
+        )
+        || !faces.other_keep.is_empty()
+        || faces.delete.len() < primary.face_list().len()
+        || primary.face_list().is_empty()
+        || kernels
+            .primary
+            .cancel_token()
+            .is_some_and(crate::kernel::CancelToken::counts_polls)
+        || kernels
+            .other()
+            .cancel_token()
+            .is_some_and(crate::kernel::CancelToken::counts_polls)
+    {
+        return false;
+    }
+    let delete_set: BTreeSet<FaceId> = faces.delete.iter().copied().collect();
+    if !primary.face_list().iter().all(|f| delete_set.contains(f)) {
+        return false;
+    }
+    empty_result_refuted_by_vertex(kernels, primary, other, operation).unwrap_or(false)
+}
+
+/// Checks whether a vertex of `primary` (or `other` for intersection) lies strictly on the
+/// kept side of the other operand, matching `solidcore-ops`'s `EmptyRefuted` condition.
+fn empty_result_refuted_by_vertex(
+    kernels: &BooleanKernels<'_>,
+    primary: &mut Brep,
+    other: &mut Brep,
+    operation: BooleanOperation,
+) -> Result<bool> {
+    let want_solid = operation == BooleanOperation::Intersection;
+    if vertex_on_side(kernels.primary, primary, kernels.other(), other, want_solid)? {
+        return Ok(true);
+    }
+    if want_solid {
+        return vertex_on_side(kernels.other(), other, kernels.primary, primary, true);
+    }
+    Ok(false)
+}
+
+fn vertex_on_side(
+    from_k: &Kernel,
+    from: &Brep,
+    against_k: &Kernel,
+    against: &mut Brep,
+    want_solid: bool,
+) -> Result<bool> {
+    let body_tol = crate::geom::tol::brep_zone_tol_3d(
+        from_k,
+        from,
+        crate::geom::tol::SmallTopoType::NormalSize,
+    );
+    let query = BrepQuery::of_brep(against);
+    for &v in from.vertex_list().iter().take(MAX_EMPTY_WITNESS_CHECKS) {
+        against_k.check_cancelled(OP)?;
+        let Ok(vd) = from.vertex(v) else {
+            continue;
+        };
+        let tol = if vd.tolerance.is_finite() && vd.tolerance > 0.0 {
+            crate::geom::tol::zone_tol3d(from_k, vd.tolerance).max(body_tol)
+        } else {
+            body_tol
+        };
+        let located = ignored(against_k.with_held_trim_raise_ref(|k| {
+            p1::classify_point_editing_disabled(k, &query, against, vd.point, tol, true)
+        }))?;
+        if let Some(c) = located {
+            if c.point_class() == PointClassType::Region {
+                if let Some(EntityRef::Region(r)) = c.object() {
+                    let is_void = void(against, r)?;
+                    let is_solid = is_void == 0;
+                    let is_outside = is_void == 1;
+                    if (want_solid && is_solid) || (!want_solid && is_outside) {
+                        return Ok(true);
+                    }
+                }
+            }
+        }
+    }
+    Ok(false)
+}
+
+/// Runs the bounded non-adjacent face self-intersection probe on `primary` then `other` (with
+/// `editing_enabled` temporarily cleared so face trim queries succeed). The scratch copies
+/// keep any trim edits made by the query away from the work the merge still has to do.
+fn probe_operands_self_intersection(
+    kernels: &BooleanKernels<'_>,
+    primary: &Brep,
+    other: &Brep,
+    [primary_orig_slots, other_orig_slots]: [u32; 2],
+) -> Result<Option<BooleanFailure>> {
+    use crate::query::self_intersection::{
+        face_boxes, find_non_adjacent_crossing, SelfIntersectionProbeOptions,
+        DEFAULT_MAX_PAIR_TESTS,
+    };
+
+    const MAX_FOCUS_BOXES: usize = 64;
+    let mut primary = primary.clone_for_trial_keeping_definitions()?;
+    let mut other = other.clone_for_trial_keeping_definitions()?;
+    primary.set_editing_enabled(false);
+    other.set_editing_enabled(false);
+
+    let focus_primary = kernels.other().with_diagnostic_query(|query| {
+        face_boxes(query, &other, Some(other_orig_slots), MAX_FOCUS_BOXES)
+    })?;
+    let focus_other = kernels.primary.with_diagnostic_query(|query| {
+        face_boxes(query, &primary, Some(primary_orig_slots), MAX_FOCUS_BOXES)
+    })?;
+    for (kernel, operand, original_slots, focus, in_other) in [
+        (
+            &*kernels.primary,
+            &mut primary,
+            primary_orig_slots,
+            focus_primary,
+            false,
+        ),
+        (
+            kernels.other(),
+            &mut other,
+            other_orig_slots,
+            focus_other,
+            true,
+        ),
+    ] {
+        let options = SelfIntersectionProbeOptions::default()
+            .with_max_pair_tests(DEFAULT_MAX_PAIR_TESTS)
+            .with_max_face_slot(Some(original_slots))
+            .with_focus_boxes(focus);
+        if let Some(hit) = kernel
+            .with_diagnostic_query(|query| find_non_adjacent_crossing(query, operand, &options))?
+        {
+            let [face_a, face_b] = hit.faces();
+            return Ok(Some(BooleanFailure::OperandSelfIntersects {
+                face_a,
+                face_b,
+                in_other,
+                at: hit.point(),
+            }));
+        }
+    }
+    Ok(None)
 }
 
 /// One move of the temporary scope's operand `brep` (`is_other`): the shift, `Transform(sXfm)`
@@ -3797,6 +4454,10 @@ fn manifold_boolean_translated(
     kernels.doing_boolean(true);
     let edit_a = a.editing_enabled();
     let edit_b = b.editing_enabled();
+    let orig_slots = [
+        u32::try_from(a.faces().slot_count()).unwrap_or(u32::MAX),
+        u32::try_from(b.faces().slot_count()).unwrap_or(u32::MAX),
+    ];
     a.set_editing_enabled(true);
     b.set_editing_enabled(true);
     let mut local_lock = MarkLock::unbound();
@@ -3837,6 +4498,7 @@ fn manifold_boolean_translated(
         operation,
         lock,
         &mut faces,
+        orig_slots,
     );
     if matches!(result, Ok(true)) {
         // Clear() disables restoring the other's editing flag. Deletion and

@@ -460,6 +460,57 @@ pub struct Tree<O> {
     /// the curve or surface) keeps the solve's own tolerance in a single minimum's cull
     /// ([`crate::geom::global_solver::GlobalSolver::cull_tolerance`]).
     boxes_hold_pieces: bool,
+    /// (not upstream, #32127) The height below the top node once a global solve has checked
+    /// it ([`Tree::checked_height`]), so the next solve over the same tree need not walk it
+    /// again. Every `&mut self` method of a tree forgets it first: the child links can change
+    /// only there, as a tree's fields are private to this module.
+    height: HeightMemo,
+}
+
+/// [`Tree::height`]: the top node and the height below it, once checked. Not part of what a
+/// tree is: two trees that differ only here are equal. A copy with the same nodes and links (a
+/// clone, a curve cache's tree retagged for a caller) shares the cell, so a height one of them
+/// checks serves the others; a `&mut self` method gives its tree a cell of its own.
+struct HeightMemo(std::sync::OnceLock<Arc<HeightCell>>);
+
+/// Shows nothing of the cell, as equality reads nothing of it: a tree a solve has checked
+/// prints as it did before, so a read-only solve leaves a tree that prints as a fresh copy.
+impl std::fmt::Debug for HeightMemo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HeightMemo")
+    }
+}
+
+/// The checked top node and the height below it.
+type HeightCell = std::sync::OnceLock<(NodeId, usize)>;
+
+impl Clone for HeightMemo {
+    fn clone(&self) -> Self {
+        let shared = std::sync::OnceLock::new();
+        let _ = shared.set(Arc::clone(self.cell()));
+        Self(shared)
+    }
+}
+
+impl PartialEq for HeightMemo {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+impl HeightMemo {
+    const fn new() -> Self {
+        Self(std::sync::OnceLock::new())
+    }
+
+    /// The cell this tree and its same-link copies share, made on first use.
+    fn cell(&self) -> &Arc<HeightCell> {
+        self.0.get_or_init(|| Arc::new(HeightCell::new()))
+    }
+
+    fn forget(&mut self) {
+        *self = Self::new();
+    }
 }
 
 /// C `int` expression `1 << count` widened to `ULONG` (sign-extended, as on
@@ -550,6 +601,7 @@ impl<O> Tree<O> {
         parents: Vec<BezierAux1d>,
         owner_curve: Option<O>,
     ) {
+        self.height.forget();
         self.curve_data = if spans.is_empty() && parents.is_empty() {
             None
         } else {
@@ -611,6 +663,8 @@ impl<O> Tree<O> {
             owner_surface: None,
             surface_boxes_exact: self.surface_boxes_exact,
             boxes_hold_pieces: self.boxes_hold_pieces,
+            // The same nodes, child links and top: the same height.
+            height: self.height.clone(),
         })
     }
 
@@ -618,6 +672,7 @@ impl<O> Tree<O> {
     /// (`SmSurfaceCache::GetSurface`, reported by [`Tree::owner_object`] for surface
     /// cache trees).
     pub fn set_owner_surface(&mut self, owner_surface: Option<O>) {
+        self.height.forget();
         self.owner_surface = owner_surface;
     }
 
@@ -680,6 +735,7 @@ impl<O: Copy + PartialEq> Tree<O> {
             owner_surface: None,
             surface_boxes_exact: false,
             boxes_hold_pieces: false,
+            height: HeightMemo::new(),
         }
     }
 
@@ -790,6 +846,7 @@ impl<O: Copy + PartialEq> Tree<O> {
 
     /// Sets the owner (`SetOwnerObject`).
     pub fn set_owner_object(&mut self, owner: Option<TreeOwner>) {
+        self.height.forget();
         self.owner = owner;
     }
 
@@ -804,6 +861,7 @@ impl<O: Copy + PartialEq> Tree<O> {
     /// surface a local solve evaluates: no surface keeps a procedural definition or a
     /// fitted net.
     pub fn set_surface_boxes_exact(&mut self, exact: bool) {
+        self.height.forget();
         self.surface_boxes_exact = exact;
     }
 
@@ -820,6 +878,7 @@ impl<O: Copy + PartialEq> Tree<O> {
     /// solve evaluates over that node: a cache sets it when its spans or patches are exact
     /// pieces of the curve's or surface's NURB, not fits of it.
     pub fn set_boxes_hold_pieces(&mut self, exact: bool) {
+        self.height.forget();
         self.boxes_hold_pieces = exact;
     }
 
@@ -929,6 +988,8 @@ impl<O: Copy + PartialEq> Tree<O> {
             owner_surface: self.owner_surface.map(map_surface).transpose()?.flatten(),
             surface_boxes_exact: self.surface_boxes_exact,
             boxes_hold_pieces: self.boxes_hold_pieces,
+            // The same nodes, child links and top: the same height.
+            height: self.height.clone(),
         })
     }
 
@@ -942,6 +1003,7 @@ impl<O: Copy + PartialEq> Tree<O> {
 
     /// The node `id`, mutable.
     pub fn node_mut(&mut self, id: NodeId) -> Result<&mut TreeNode<O>> {
+        self.height.forget();
         self.nodes.get_mut(id.0).ok_or(SolidError::InvalidInput {
             operation: "geom::tree::Tree::node_mut",
             reason: "node id out of range",
@@ -958,6 +1020,7 @@ impl<O: Copy + PartialEq> Tree<O> {
 
     /// The object-list item `id`, mutable.
     pub fn list_mut(&mut self, id: ListId) -> Result<&mut ObjectList<O>> {
+        self.height.forget();
         self.lists.get_mut(id.0).ok_or(SolidError::InvalidInput {
             operation: "geom::tree::Tree::list_mut",
             reason: "object list id out of range",
@@ -967,13 +1030,43 @@ impl<O: Copy + PartialEq> Tree<O> {
     /// Appends `node` to the node arena and returns its id (upstream
     /// `m_sNodeMgr.GetNewElement()` followed by field initialisation).
     pub fn add_node(&mut self, node: TreeNode<O>) -> NodeId {
+        self.height.forget();
         self.nodes.push(node);
         NodeId(self.nodes.len() - 1)
     }
 
     /// Makes `top` the top node (upstream assigns `m_pTopNode`).
     pub fn set_top_node(&mut self, top: Option<NodeId>) {
+        self.height.forget();
         self.top = top;
+    }
+
+    /// (not upstream, #32127) The height below `top` that `measure` gives, kept while the tree
+    /// is unchanged: the first check of the top node measures it, and later checks of the same
+    /// top node take that height until a `&mut self` method runs. A failed measure (cyclic
+    /// links, a stopped proof) is not kept, and neither is a node other than the first one
+    /// checked.
+    ///
+    /// Returns the height, and whether it was the kept one (`measure` did not run).
+    ///
+    /// # Errors
+    ///
+    /// `measure`'s.
+    pub fn checked_height(
+        &self,
+        top: NodeId,
+        measure: impl FnOnce() -> Result<usize>,
+    ) -> Result<(usize, bool)> {
+        let cell = self.height.cell();
+        if let Some((at, height)) = cell.get() {
+            if *at == top {
+                return Ok((*height, true));
+            }
+            return Ok((measure()?, false));
+        }
+        let height = measure()?;
+        let _ = cell.set((top, height));
+        Ok((height, false))
     }
 
     /// The top node id, or an error for an empty tree (upstream dereferences
@@ -1005,6 +1098,7 @@ impl<O: Copy + PartialEq> Tree<O> {
         id: NodeId,
         operation: &'static str,
     ) -> Result<&mut SurfaceAux<O>> {
+        self.height.forget();
         match &mut self.node_mut(id)?.data {
             NodeData::Surface(a) => Ok(a),
             NodeData::None | NodeData::ObjectList(_) | NodeData::Curve(_) => {
@@ -1071,6 +1165,7 @@ impl<O: Copy + PartialEq> Tree<O> {
         object: Option<O>,
         geom_type: NodeGeomType,
     ) -> Result<()> {
+        self.height.forget();
         self.add_to_spatial_tree_at(extent, object, geom_type, 0)
     }
 
@@ -1083,6 +1178,7 @@ impl<O: Copy + PartialEq> Tree<O> {
         depth: usize,
     ) -> Result<()> {
         const OP: &str = "geom::tree::Tree::add_to_spatial_tree";
+        self.height.forget();
         let top = self.top_id(OP)?;
 
         // rebuild the tree with a larger box when the extent sticks out
@@ -1241,6 +1337,7 @@ impl<O: Copy + PartialEq> Tree<O> {
     /// one of that node's ancestors (`RmFromSpatialTree`). Returns whether it
     /// was found and removed; `false` for a tree that is not an object tree.
     pub fn rm_from_spatial_tree(&mut self, extent: &Extent3d, object: Option<O>) -> Result<bool> {
+        self.height.forget();
         let Some(top) = self.top else {
             return Ok(false);
         };
@@ -1459,6 +1556,7 @@ impl<O: Copy + PartialEq> Tree<O> {
     /// is outside and its sibling inside. Stops at the first unchanged parent.
     pub fn propagate_to_parents(&mut self, node: NodeId) -> Result<()> {
         const OP: &str = "geom::tree::Tree::propagate_to_parents";
+        self.height.forget();
         let mut cur = node;
         for _ in 0..=self.nodes.len() {
             let n = *self.node(cur)?;
@@ -1726,6 +1824,67 @@ mod tests {
 
     fn unit_box() -> Extent3d {
         ext([0.0; 3], [1.0; 3])
+    }
+
+    #[test]
+    fn a_tree_keeps_its_checked_height_until_it_changes() {
+        let mut t: Tree<u32> = Tree::new_spatial(&ext([0.0; 3], [10.0; 3]));
+        for i in 0..30u32 {
+            let x = f64::from(i) * 0.3;
+            t.add_to_spatial_tree(
+                &ext([x, 0.0, 0.0], [x + 0.1, 0.1, 0.1]),
+                Some(i),
+                NodeGeomType::Default,
+            )
+            .unwrap();
+        }
+        let top = t.top_node().unwrap();
+        let measured = std::cell::Cell::new(0);
+        let measure = || {
+            measured.set(measured.get() + 1);
+            Ok(4)
+        };
+        assert_eq!(t.checked_height(top, measure).unwrap(), (4, false));
+        assert_eq!(t.checked_height(top, measure).unwrap(), (4, true));
+        assert_eq!(measured.get(), 1, "an unchanged tree is measured once");
+        // Another node is measured each time; the kept one stays.
+        let other_node = NodeId(t.nodes().len() - 1);
+        assert_ne!(other_node, top);
+        assert_eq!(t.checked_height(other_node, || Ok(9)).unwrap(), (9, false));
+        assert_eq!(t.checked_height(top, measure).unwrap(), (4, true));
+        // A failed measure is not kept.
+        let fresh: Tree<u32> = t.clone();
+        let mut other = fresh.clone();
+        other.set_top_node(Some(top));
+        assert!(other
+            .checked_height(top, || Err(SolidError::InvalidInput {
+                operation: "test",
+                reason: "cyclic"
+            }))
+            .is_err());
+        assert_eq!(other.checked_height(top, measure).unwrap(), (4, false));
+        // What a tree is does not include what it kept.
+        assert_eq!(fresh, Tree::clone(&other));
+        // Any change forgets it: here a node added, and a node lent out mutably.
+        t.add_to_spatial_tree(&ext([5.0; 3], [5.1; 3]), Some(99), NodeGeomType::Default)
+            .unwrap();
+        // A copy with the same links shares what either checks: a curve cache hands each caller
+        // its tree retagged, and the height one caller's solve checked serves the next.
+        let copy = t.clone();
+        assert_eq!(
+            copy.checked_height(top, measure).unwrap(),
+            (4, false),
+            "the added node made the copy measure again"
+        );
+        assert_eq!(copy.checked_height(top, || Ok(7)).unwrap(), (4, true));
+        let retagged: Tree<u64> = t
+            .retag_curve_tree(None)
+            .unwrap_or_else(|| t.map_objects(|o| Ok(u64::from(o))).unwrap());
+        assert_eq!(retagged.checked_height(top, measure).unwrap(), (4, true));
+        assert_eq!(t.checked_height(top, measure).unwrap(), (4, true));
+        let _ = t.node_mut(top).unwrap();
+        assert_eq!(t.checked_height(top, measure).unwrap(), (4, false));
+        assert_eq!(measured.get(), 4);
     }
 
     #[test]
