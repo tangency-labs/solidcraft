@@ -1179,7 +1179,7 @@ fn a_sheet_recognition_saved_by_0_69_0_rebuilds_with_missing_material_warning() 
     run(&mut rebuilt, "timeline.edit", json!({"feature": id, "set": {}}));
     assert!(!rebuilt.doc.feature(id).unwrap().require_sheet_faces);
     // So does sending its own definition back, as its window does on OK with nothing changed.
-    let FeatureKind::SheetRecognize { body, .. } = &rebuilt.doc.feature(id).unwrap().kind else { unreachable!() };
+    let FeatureKind::SheetRecognize { body, .. } = &rebuilt.doc.feature(id).unwrap().kind else { panic!("not the recognition") };
     let own = json!({"feature": id, "command": "sheet.recognize", "params": {"body": body.0.clone(), "rule": "T1"}});
     run(&mut rebuilt, "timeline.redefine", own);
     assert!(!rebuilt.doc.feature(id).unwrap().require_sheet_faces);
