@@ -31648,6 +31648,81 @@ fn a_block_shelled_open_through_a_round_thinner_than_its_wall_builds() {
     }
 }
 
+/// A prism with a sharp corner, that corner's edge rounded steeply (2 to 5 over 8 long at 40
+/// degrees, and others whose smaller radius is little more than the wall), shelled inward with
+/// its top, its bottom, the side across from the round or one beside it open. The wall's round
+/// is the cone of the balls about the same centres with the wall off their radii. Its apex cuts
+/// the net the round's face is a piece of, though not the face, and the shell was refused for
+/// it: "an edge of the wall closes to nothing".
+///
+/// The cavity is the triangle in by the wall on each side that is not open, over the height
+/// between the walls, less what those balls leave at its corner ([`rolling_ball_cut`]). With
+/// the side beside the round open its wall ends square where the round leaves that side, `r /
+/// tan(half the angle)` from the corner at each height: the cavity gains the strip as deep as
+/// the wall from there to the far side's wall.
+#[test]
+fn a_prism_with_a_steep_round_on_its_sharp_edge_shells() {
+    all_fixes();
+    let side = 60.0;
+    for (degrees, length, r0, r1, wall) in [
+        (40.0_f64, 8.0, 2.0, 5.0, 1.5),
+        (40.0, 8.0, 5.0, 2.0, 1.5),
+        (40.0, 8.0, 1.6, 5.0, 1.0),
+        (40.0, 20.0, 2.0, 4.0, 1.9),
+        (60.0, 8.0, 5.0, 2.0, 1.5),
+        (60.0, 20.0, 1.6, 5.0, 1.5),
+        (90.0, 8.0, 2.0, 4.0, 1.9),
+    ] {
+        let angle = degrees.to_radians();
+        let (sin, cos) = angle.sin_cos();
+        let half = 0.5 * angle;
+        let corners = [[0.0; 3], [side, 0.0, 0.0], [side * cos, side * sin, 0.0]];
+        let outline: Vec<Curve> = (0..3)
+            .map(|i| Curve::Line {
+                start: corners[i],
+                end: corners[(i + 1) % 3],
+            })
+            .collect();
+        let up = [0.0, 0.0, 1.0];
+        let normals = [[0.0, -1.0, 0.0], [-sin, cos, 0.0]];
+        let across = side * half.cos();
+        // the triangle `depth` deep from the sharp corner
+        let triangle = |depth: f64| depth * depth * half.tan();
+        let r = |z: f64| r0 + (r1 - r0) * z / length;
+        for open in ["top", "bottom", "far side", "side beside"] {
+            let case =
+                format!("{degrees} degrees, {length} long, {r0} to {r1}, wall {wall}, {open} open");
+            let b = &extrude(&outline, up, length, 0.0, DraftCorner::default(), true).unwrap();
+            let e = edge_at(b, [0.0, 0.0, 0.5 * length]);
+            fillet_variable_from(b, e, [0.0; 3], 1, &[0.0, 0.0, 1.0, 1.0], &[r0, r1]).unwrap();
+            let body = triangle(across) * length
+                - rolling_ball_cut([0.0; 3], up, length, normals, true, [r0, r1]);
+            let on = |depth: f64, z: f64| [depth * half.cos(), depth * half.sin(), z];
+            let (at, low, high, far) = match open {
+                "top" => (on(0.6 * side, length), wall, length, wall),
+                "bottom" => (on(0.6 * side, 0.0), 0.0, length - wall, wall),
+                "far side" => (on(across, 0.5 * length), wall, length - wall, 0.0),
+                _ => ([0.6 * side, 0.0, 0.5 * length], wall, length - wall, wall),
+            };
+            let (_, order) = b.to_record().unwrap();
+            let face = b.face_at(&order, at, 0.1).unwrap().unwrap();
+            solidcore_ops::shell(b, &order, &[face], -wall)
+                .unwrap_or_else(|e| panic!("{case}: {e}"));
+            assert!(b.check(CheckLevel::All).unwrap().is_valid(), "{case}");
+            let less = [r(low) - wall, r(high) - wall];
+            let mut cavity = triangle(across - wall / half.sin() - far) * (high - low)
+                - rolling_ball_cut([0.0; 3], up, high - low, normals, true, less);
+            if open == "side beside" {
+                let to_far = (across - wall) / half.cos() - 0.5 * wall * half.tan();
+                let from_round = r(0.5 * (low + high)) / half.tan();
+                cavity += wall * (to_far - from_round) * (high - low);
+            }
+            let (got, want) = (volume(b), body - cavity);
+            assert!(rel(got, want) < 1e-9, "{case}: volume {got} vs {want}");
+        }
+    }
+}
+
 /// A variable round of a linear law on a straight edge between planes is its rolling ball's
 /// envelope, a right circular cone about the balls' centres' line, built in closed form
 /// (`exact_round::cone`): on brep-bench's cube edge (1 to 2, and the same from the edge's other
