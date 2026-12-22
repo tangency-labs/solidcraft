@@ -189,6 +189,47 @@ fn shell_thicker_than_half_a_step_keeps_the_step_solid() {
     assert!(v.ok() && matches!(v.smlib, Some(solidcraft_kernel::SmlibCheck::Valid)), "{v:?}");
 }
 
+/// `shell-slot-floor-past-round-0.69.0.sc`, saved by SolidCraft 0.69.0: a 60 x 40 x 12 tray with
+/// corners of radius 8 and its bottom loop rounded 3.5, a slot 15 wide cut 8 into the front down
+/// to z = 5.5, shelled 2.008 with the top open. The inside of the slot's floor is at z = 3.492,
+/// 0.008 below the axis of the inside round, so it crosses that round 2.1e-5 from the round's
+/// tangent line (#35124). Opened, the rebuild is taken with nothing said and keeps the volume
+/// 0.69.0 saved.
+///
+/// The volume in closed form, for a tray `l x w x h` with corners `c` and its bottom loop rounded
+/// `b`: `l w h - (4 - π) c² h - (1 - π/4) b² (2 (l - 2c) + 2 (w - 2c)) - π b² ((2 - π/2) c -
+/// (5/3 - π/2) b)`. The walls are the outside less its slot, minus the inside (every size inset by
+/// the wall) less the slot grown by the wall; the inside round has already taken the sliver of
+/// that slot under its axis, `A` in section. That is 8439.0382894519 mm³.
+#[test]
+fn a_shell_saved_by_0_69_0_with_a_slot_floor_just_past_the_inside_round_rebuilds_the_same() {
+    let tray = |l: f64, w: f64, h: f64, c: f64, b: f64| {
+        let straight = 2.0 * (l - 2.0 * c) + 2.0 * (w - 2.0 * c);
+        l * w * h - (4.0 - PI) * c * c * h - (1.0 - PI / 4.0) * b * b * straight - PI * b * b * ((2.0 - PI / 2.0) * c - (5.0 / 3.0 - PI / 2.0) * b)
+    };
+    let (t, floor) = (2.008_f64, 5.5_f64);
+    let (b, down) = (3.5 - t, 3.5 - (floor - t));
+    let sliver = b * down - 0.5 * (down * (b * b - down * down).sqrt() + b * b * (down / b).det_asin());
+    let outside = tray(60.0, 40.0, 12.0, 8.0, 3.5) - 15.0 * 8.0 * (12.0 - floor);
+    let slot = (15.0 + 2.0 * t) * (8.0 * (12.0 - (floor - t)) - sliver);
+    let want = outside - (tray(60.0 - 2.0 * t, 40.0 - 2.0 * t, 12.0 - t, 8.0 - t, b) - slot);
+
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/shell-slot-floor-past-round-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = total_volume(&s);
+    assert!((saved - want).abs() < 1e-6, "as 0.69.0 saved it: {saved}, in closed form {want}");
+    let said = s.settle_recheck(true);
+    assert!(said.is_empty(), "the same shape: nothing to say: {said:?}");
+    assert!(s.undo.is_empty(), "nothing kept as saved, nothing to undo");
+    let errors: Vec<_> = s.model.results.iter().filter_map(|r| r.error.clone()).collect();
+    assert!(errors.is_empty(), "every feature builds: {errors:?}");
+    let rebuilt = total_volume(&s);
+    assert!((rebuilt - want).abs() < 1e-6, "rebuilt: {rebuilt}, in closed form {want}");
+    let bad = s.model.state().bodies[0].body.validity();
+    assert!(bad.is_empty(), "{bad:?}");
+}
+
 /// A shell thicker than a small chamfer can survive (#17130, robustness seeds 12 and 324): a
 /// 0.5 chamfer between two faces at a right angle is 0.5 √2 wide, its inset narrows by
 /// 2 t tan 22.5° and closes at t = 0.854. At a wall of 2 it has no inset, so the cavity is
