@@ -2215,6 +2215,7 @@ mod import_component;
 mod kernel_pool;
 mod kicad_import;
 mod large_step_import;
+mod lid_block_cavity_saved;
 mod loft_ring;
 mod loft_spacing;
 mod mirror_placed;
