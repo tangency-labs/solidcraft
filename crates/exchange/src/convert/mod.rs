@@ -82,12 +82,18 @@ fn card_properties(card: &ValidatedCard) -> Vec<MaterialProperty> {
         .properties
         .iter()
         .map(|p| {
-            // The snapshot's kinds and conditions are card schema 1's. A schema 2 or 3 kind, or a
-            // value the snapshot's conditions can't qualify (one direction, or one product form or
-            // thickness range), is a kind this version doesn't know: `Other`, never the value
+            // The snapshot's kinds and conditions are card schema 1's. A later schema's kind, or a
+            // value the snapshot's conditions can't qualify (one direction, product form or place in a
+            // casting, or a range of size or temperature), is a kind this version doesn't know: `Other`, never the value
             // without what it holds for.
             let c = &p.conditions;
-            let qualified = c.direction.is_some() || c.product_form.is_some() || c.thickness_min_m.is_some() || c.thickness_max_m.is_some();
+            let sizes = [c.thickness_min_m, c.thickness_max_m, c.diameter_min_m, c.diameter_max_m, c.area_min_m2, c.area_max_m2];
+            let qualified = c.direction.is_some()
+                || c.product_form.is_some()
+                || c.temperature_max_k.is_some()
+                || c.casting_class.is_some()
+                || c.casting_location.is_some()
+                || sizes.iter().any(Option::is_some);
             let property = if qualified {
                 Property::Other
             } else {
@@ -124,7 +130,11 @@ fn card_properties(card: &ValidatedCard) -> Vec<MaterialProperty> {
                     | PropertyData::BearingUltimateStrength { .. }
                     | PropertyData::BearingYieldStrength { .. }
                     | PropertyData::CompressionModulus { .. }
-                    | PropertyData::ShearModulus { .. } => Property::Other,
+                    | PropertyData::ShearModulus { .. }
+                    | PropertyData::ReductionOfArea { .. }
+                    | PropertyData::PoissonRatio { .. }
+                    | PropertyData::SecondaryModulus { .. }
+                    | PropertyData::SecondaryCompressionModulus { .. } => Property::Other,
                 }
             };
             let c = &p.conditions;
