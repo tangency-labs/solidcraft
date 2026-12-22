@@ -4,6 +4,7 @@ use crate::dialogs::{Dialog, Kind};
 use crate::scenario::Harness;
 use cad_values::Vec3;
 use serde_json::json;
+use solidcraft_engine::Sel;
 use solidcraft_engine::geom::prelude::*;
 
 const JOIN: usize = 1;
@@ -561,6 +562,42 @@ fn two_sides_into_the_box_cut() {
     let mut h = box_with_top_extrude(false);
     choose(&mut h, "Direction", "Two Sides");
     assert_eq!(settled(&mut h).1, CUT, "the second side goes into the box");
+}
+
+/// Set the typed fields of an open Two Sides extrude: Distance, Distance 2 and the offset of To
+/// Object 2.
+fn type_sides(h: &mut Harness, sides: [&str; 3]) {
+    let Some(Dialog { kind: Kind::Extrude { distance, distance2, to_offset2, .. }, .. }) = &mut h.app.dialog else { panic!("extrude dialog") };
+    for (field, text) in [distance, distance2, to_offset2].into_iter().zip(sides) {
+        *field = text.into();
+    }
+    h.frames(2);
+}
+
+/// Two Sides: a sign that turns a side over, or an offset that carries To Object 2's end over the
+/// sketch, decides the operation again. The Cut chosen for the second side into the box does not
+/// stay on an extrude that is wholly above it.
+#[test]
+fn two_sides_turned_away_from_the_box_join_again() {
+    let mut h = box_with_top_extrude(false);
+    choose(&mut h, "Direction", "Two Sides");
+    for (distance, distance2, op) in
+        [("10 mm", "5 mm", CUT), ("10 mm", "-15 mm", JOIN), ("-5 mm", "-15 mm", CUT), ("10 mm", "-15 mm", JOIN), ("10 mm", "5 mm", CUT)]
+    {
+        type_sides(&mut h, [distance, distance2, ""]);
+        assert_eq!(settled(&mut h).1, op, "{distance} and {distance2}");
+    }
+
+    let d = h.app.dialog.as_mut().unwrap();
+    crate::dialogs::set_object(&mut d.inputs, &mut d.active, crate::dialogs::TO_OBJECT2, true);
+    let underside = Sel::Plane { name: "XY".into(), feature: None };
+    d.inputs.iter_mut().find(|i| i.label == crate::dialogs::TO_OBJECT2).unwrap().items = vec![underside];
+    // The box's underside is 10 mm below the sketch: an offset of -2 mm ends 8 mm below it and one
+    // of -25 mm 15 mm above it.
+    for (offset, op) in [("", CUT), ("-2 mm", CUT), ("-25 mm", JOIN), ("-2 mm", CUT)] {
+        type_sides(&mut h, ["10 mm", "5 mm", offset]);
+        assert_eq!(settled(&mut h).1, op, "To Object 2 with offset {offset:?}");
+    }
 }
 
 /// An Operation chosen by hand stays through every later change.
