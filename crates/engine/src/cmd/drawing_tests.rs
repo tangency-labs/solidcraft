@@ -2505,6 +2505,31 @@ fn sheet_pattern_snapshots_preserve_duplicates_phase_units_and_references() {
 }
 
 #[test]
+fn a_sheet_fill_loses_its_boundary_when_an_unresolved_spline_hole_leaves_the_outer_ids_intact() {
+    let (mut s, _, _, made) = sheet_editor();
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[20,20],"p1":[100,100]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let choices = run(&mut s, "drawing.fill.profiles", json!({"sketch":made["sketch"]}));
+    let boundary = &choices["fill_profiles"]["boundaries"][0];
+    let result = run(&mut s, "drawing.sketch.fill", json!({"sketch":made["sketch"],"boundary":boundary,"paint":{"kind":"solid"}}));
+    let fill = &result["fills"][0]["fill"];
+    let saved = open_one(&s).fills[0].last_region.clone();
+    run(&mut s, "drawing.sketch.edit", json!({"sketch":made["sketch"]}));
+    for x in [67.0000001, 67.] {
+        run(&mut s, "sketch.spline.control_point", json!({"points":[[60,60],[x,65],[74,60],[80,60]]}));
+    }
+    run(&mut s, "sketch.line", json!({"points":[[80,60],[70,90],[60,60]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let choices = run(&mut s, "drawing.fill.profiles", json!({"sketch":made["sketch"]}));
+    assert_eq!(choices["fill_profiles"]["boundaries"], json!([]));
+    assert_eq!(choices["fill_profiles"]["uncertified"], 1);
+    assert_eq!(run(&mut s, "drawing.fill.inspect", json!({"fill":fill}))["fills"][0]["status"], "lost_boundary");
+    assert_eq!(open_one(&s).fills[0].last_region, saved);
+    let why = refused(&mut s, "drawing.export", json!({"sheet":made["sheet"],"format":"svg"}));
+    assert!(why.contains("lost boundary"), "{why}");
+}
+
+#[test]
 fn sheet_fill_loss_retains_the_last_region_reopens_and_refuses_export_atomically() {
     let (mut s, drawing, _, made, boundary) = sheet_fill_fixture(true);
     let result = run(&mut s, "drawing.sketch.fill", json!({"sketch":made["sketch"],"boundary":boundary,"paint":{"kind":"solid"}}));

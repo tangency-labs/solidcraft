@@ -88,7 +88,8 @@ pub struct Profile {
     // and to the hole it makes in the surrounding profile.
     #[serde(skip)]
     exact_loops: Vec<usize>,
-    /// The search could not resolve a spline on the outer loop or a hole.
+    /// The search could not resolve the outer loop or a hole. A missing
+    /// spline loop can leave a surrounding profile with no hole at all.
     #[serde(skip)]
     pub unresolved_boundary: bool,
 }
@@ -96,7 +97,11 @@ pub struct Profile {
 impl Profile {
     /// Whole source boundaries, certified by complete graph-piece coverage. Crossings that
     /// subdivide the boundary, missing spans and unknown sampled geometry cannot acquire it.
+    /// Return `None` if an unresolved spline can change the boundary.
     pub fn whole_curve_boundaries(&self) -> Option<(Vec<String>, Vec<Vec<String>>)> {
+        if self.unresolved_boundary {
+            return None;
+        }
         Some((self.complete_outer.clone()?, self.complete_holes.clone()?))
     }
 
@@ -109,7 +114,7 @@ impl Profile {
     /// If the search cannot resolve the outer loop or a hole, the result is false for every point.
     /// With the geometry kernel, test the curves of all loops in a connected
     /// component with paired cubic splines. Use cached outlines for other loops.
-    /// After deserialization, `exact_loops` is empty. The test then uses
+    /// After deserialization, `unresolved_boundary` is false and `exact_loops` is empty. The test then uses
     /// cached outlines for all loops until the sketch is evaluated again.
     /// A point clearly outside the outer loop's box ([`hull_box`]) is answered without
     /// sampling anything, so the profiles away from the cursor cost a box test.
@@ -129,6 +134,20 @@ impl Profile {
         } else {
             self.outline.get_or_init(|| RegionOutline::new(&self.region)).loops.get(i).map(|lp| RegionOutline::holds(lp, p))
         }
+    }
+
+    /// Does a hole contain the point? Use the same boundaries as [`Self::contains`].
+    pub fn hole_contains(&self, p: Vec2) -> bool {
+        self.region.holes.iter().enumerate().any(|(i, hole)| self.loop_holds(i + 1, hole, p) == Some(true))
+    }
+
+    /// Find a point for nesting and matching regions. For paired splines
+    /// the point must also pass the test on the original curves.
+    pub fn interior_probe(&self) -> Option<Vec2> {
+        if self.exact_loops.is_empty() {
+            return Some(self.region.interior_point());
+        }
+        cad_geom::profile::interior_point_with(&self.region, |p| self.contains(p))
     }
 
     /// All curve ids bounding the profile.
@@ -1580,9 +1599,10 @@ pub struct ProfileSearch {
     /// [`MAX_PROFILE_EDGES`] pieces), so some of its profiles may be missing or not split where
     /// curves cross. The caller should say so rather than drop profiles silently.
     pub incomplete: bool,
-    /// The search could not resolve a pair of cubic splines.
+    /// IDs of curves that the search could not resolve. If the search for
+    /// spline crossings fails, the set can include all curve IDs in an island.
     /// A missing loop can leave no profile to mark.
-    pub unresolved_splines: bool,
+    pub unresolved_curves: HashSet<String>,
 }
 
 /// Pieces one group of touching curves may be cut into before its profile search stops.
@@ -1667,16 +1687,20 @@ fn search(sk: &Sketch, max_edges: usize, split: bool, cached: bool) -> ProfileSe
     let mut profiles = assemble(sk, &found);
     // Keep the profile order. Reject point picks in a face whose boundary
     // or hole the graph could not trace, including the surrounding square.
-    let unresolved_splines = found.iter().any(|i| !i.unresolved.is_empty());
-    if unresolved_splines {
-        let mut affected = HashSet::new();
+    let mut unresolved_curves = HashSet::new();
+    if found.iter().any(|i| !i.unresolved.is_empty()) {
         let crossed: std::collections::HashMap<_, _> =
             found.iter().flat_map(|i| &i.crossed).filter_map(|(&ci, points)| Some((&sk.curves.get(ci)?.id, points))).collect();
         let mut ends = Vec::new();
-        for c in found.iter().flat_map(|i| &i.unresolved).filter_map(|&ci| sk.curves.get(ci)) {
-            affected.insert(&c.id);
+        for &ci in found.iter().flat_map(|i| &i.unresolved) {
+            let Some(c) = sk.curves.get(ci) else { continue };
+            unresolved_curves.insert(c.id.clone());
             if let Some((a, b)) = c.kind.ends() {
-                ends.extend([sk.point(a), sk.point(b)].into_iter().flatten());
+                let cubic = sk.exact_segs(ci).and_then(|segs| {
+                    let &[Seg2::Cubic { p0, p1, p2, p3 }] = segs.as_slice() else { return None };
+                    Some([p0, p1, p2, p3])
+                });
+                ends.extend([sk.point(a), sk.point(b)].into_iter().flatten().map(|q| (q, cubic)));
             }
         }
         let resolved = |p: &Profile| {
@@ -1685,24 +1709,25 @@ fn search(sk: &Sketch, max_edges: usize, split: bool, cached: bool) -> ProfileSe
             let ids = std::iter::once(&p.outer_curves).chain(&p.hole_curves);
             if p.region.loops().zip(ids).any(|(lp, ids)| {
                 ids.iter().any(|id| {
-                    affected.contains(id)
+                    unresolved_curves.contains(id)
                         || crossed.get(id).is_some_and(|points| points.iter().any(|&q| lp.segs.iter().any(|s| s.distance_to(q) <= MERGE_TOL)))
                 })
             }) {
                 return false;
             }
             let bounds = p.hull.get_or_init(|| hull_box(&p.region.outer));
-            ends.iter().all(|&q| {
+            ends.iter().all(|&(q, cubic)| {
                 bounds.is_some_and(|b| clearly_excludes(&b, q))
                     || solidcraft_kernel::affine::loop_holds(&p.region.outer, q) == Some(false)
                     || p.region.holes.iter().any(|h| solidcraft_kernel::affine::loop_holds(h, q) == Some(true))
+                    || bounds.zip(cubic).is_some_and(|(b, c)| cad_geom::profile::cubic_outside_at_corner(&p.region.outer, b, q, c))
             })
         };
         for profile in &mut profiles {
             profile.unresolved_boundary = !resolved(profile);
         }
     }
-    ProfileSearch { incomplete: found.iter().any(|i| i.incomplete), unresolved_splines, profiles }
+    ProfileSearch { incomplete: found.iter().any(|i| i.incomplete), unresolved_curves, profiles }
 }
 
 /// One island's closed loops, and whether its search was cut short.
@@ -5305,8 +5330,8 @@ mod tests {
     #[test]
     fn a_circle_inside_a_thin_lens_is_a_hole_of_that_lens() {
         let mut sk = thin_spline_lens();
-        // At x = 1 the upper curve reaches 0.0025 * 4/9, but the
-        // sampled outline stops at 0.0025 * 3/8, below the circle.
+        // At x = 1 the upper curve reaches 0.0025 * 4/9. Even the maximum
+        // of the sampled outline at x = 1.5 is only 0.0025 * 3/8.
         let center = Vec2::new(1., 0.00102);
         let radius = 0.00005;
         sk.add_circle(center, radius, None, None).unwrap();
@@ -5352,6 +5377,23 @@ mod tests {
     }
 
     #[test]
+    fn a_shear_that_turns_both_middle_edges_back_keeps_the_same_cut() {
+        let mut sk = crossing_splines(5.);
+        // (x, y) -> (x + 5y, y) preserves area. Enlarge the enclosing square
+        // so that the transformed triangle is still strictly inside it.
+        for p in &mut sk.points {
+            if p.pos.x.abs() == 40. {
+                p.pos.x *= 5.;
+            } else {
+                p.pos.x += 5. * p.pos.y;
+            }
+        }
+        let profiles = find_profiles(&sk);
+        let pick = profile_at_point(&profiles, Vec2::new(85., 15.)).unwrap();
+        assert!((profiles[pick].area - 274.006_429_454_441_4).abs() < 1e-8);
+    }
+
+    #[test]
     fn crossing_splines_do_not_give_a_missing_face_to_the_square() {
         let mut sk = crossing_splines(5.);
         sk.add_circle(Vec2::new(50., 15.), 1., None, None).unwrap();
@@ -5376,7 +5418,7 @@ mod tests {
             }
         }
         let limited = search(&sk, 4, true, false);
-        assert!(limited.incomplete && limited.unresolved_splines);
+        assert!(limited.incomplete && !limited.unresolved_curves.is_empty());
         assert_eq!(profile_at_point(&limited.profiles, Vec2::new(-12.5, 15.)), None);
         let full = find_profiles(&sk);
         // The shear preserves area. Four regions plus the separate circle.

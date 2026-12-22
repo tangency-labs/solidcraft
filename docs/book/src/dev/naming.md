@@ -130,8 +130,9 @@ that point for every face.
 
 ### Profiles picked by their curves
 
-A profile picked by a point or an index is stored by the curve ids of its outer loop
-(`ProfileSel::Curves`), so it follows dimension and parameter edits exactly. Editing the outline
+For `ProfileSel::Curves`, SolidCraft saves the curve IDs of the outer loop.
+After a dimension or parameter change, SolidCraft uses these IDs to find the profile.
+Editing the outline
 itself can leave no profile bounded by exactly those curves; the feature then falls back to the
 best match and warns, instead of failing and taking its body and everything after it along
 (`profile_refs::fallback_loop`):
@@ -144,9 +145,12 @@ best match and warns, instead of failing and taking its body and everything afte
    fewest curves the loop did not have, and a tie left after that is an error, as is a loop
    that matches nothing.
 
-If the search cannot resolve the splines of the saved loop, `fallback_loop` stops before step 2.
-SolidCraft rejects a profile if the search cannot resolve its outer loop or a hole.
-This also applies to each piece of a split profile.
+If the search cannot resolve a spline of the saved loop, `fallback_loop` stops before step 2.
+If you replace one spline, the other spline can still identify the unresolved pair.
+SolidCraft rejects the selection if `unresolved_boundary` is `true` for a selected profile
+or a piece from step 1. For `All` and `DrawnMaterial`, SolidCraft rejects the selection
+if `unresolved_curves` is not empty. If the drawn curves give no profile, the search
+also includes projected curves.
 
 A line, arc or circle listed twice (the pieces a circle was cut into when the pick was saved) is
 one curve to a pick, so a line that ends on a circle and gives it more arcs changes nothing; the

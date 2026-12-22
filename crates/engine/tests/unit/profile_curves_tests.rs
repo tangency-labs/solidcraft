@@ -4,7 +4,7 @@
 use cad_geom::det::DetMath;
 use serde_json::Value;
 use solidcraft_derive::json;
-use solidcraft_geom::MeshGeom;
+use solidcraft_geom::{MeshGeom, Region2Geom};
 
 use crate::Session;
 use solidcraft_doc::{FeatureKind, ProfileSel};
@@ -116,6 +116,12 @@ fn cut_at(point: [f64; 2]) -> Value {
     json!({"sketch": "S", "profiles": [{"point": point}], "distance": 2, "direction": "negative", "operation": "cut"})
 }
 
+const CLOSE_CONTROL: f64 = 7.0000001;
+
+fn bring_splines_together(sk: &mut solidcraft_sketch::Sketch) {
+    sk.points.iter_mut().find(|p| p.pos == cad_values::Vec2::new(8., 5.)).unwrap().pos.x = CLOSE_CONTROL;
+}
+
 /// Only material below the selected region above the splines is cut (#31524).
 #[test]
 fn a_cut_above_crossing_splines_leaves_the_surrounding_square_alone() {
@@ -153,28 +159,328 @@ fn a_cut_above_crossing_splines_leaves_the_surrounding_square_alone() {
     }
 }
 
+fn check_saved_cut_stops(s: &mut Session, reason: &str) {
+    s.refresh();
+    let mut reopened = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
+    for session in [s, &mut reopened] {
+        let err = last_error(session).expect("a missing hole must not enlarge the cut");
+        assert!(err.contains(reason), "{err}");
+        let measured = run(session, "inspect.measure", json!({}));
+        assert!((measured["total"]["volume_mm3"].as_f64().unwrap() - 100_000.).abs() < 1e-6);
+    }
+}
+
 #[test]
 fn a_saved_cut_does_not_fill_a_missing_spline_hole() {
-    for split in [false, true] {
-        let mut s = plate_with_crossing_splines(false, true, 8.);
+    for (sided, split) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut s = plate_with_crossing_splines(false, !sided, 8.);
+        if sided {
+            run(&mut s, "sketch.circle.center", json!({"center":[0,-5],"radius":40}));
+            run(&mut s, "sketch.line", json!({"points":[[-40,-5],[40,-5]]}));
+        }
         run(&mut s, "sketch.finish", json!({}));
-        let id = s.model.state().sketches[0].feature;
-        run(&mut s, "solid.extrude", cut_at([-20., 15.]));
+        let ss = &s.model.state().sketches[0];
+        let id = ss.feature;
+        let mut cut = cut_at([-20., 15.]);
+        if sided {
+            // Both halves have the same curve IDs. The index saves the sides of the upper half.
+            let upper = solidcraft_sketch::profile_at_point(&ss.profiles, cad_values::Vec2::new(-20., 15.)).unwrap();
+            cut["profiles"] = json!([upper]);
+        }
+        run(&mut s, "solid.extrude", cut);
         assert_eq!(last_error(&s), None);
+        assert_eq!(matches!(extrude_kind(&s), ProfileSel::SidedCurves { .. }), sided);
         let sk = s.doc_mut().sketch_mut(id).unwrap();
-        sk.points.iter_mut().find(|p| p.pos == cad_values::Vec2::new(8., 5.)).unwrap().pos.x = 7.0000001;
+        bring_splines_together(sk);
         if split {
             sk.add_line(cad_values::Vec2::new(-30., -40.), cad_values::Vec2::new(-30., 40.), None, None, None).unwrap();
         }
-        s.refresh();
-        let mut reopened = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
-        for session in [&mut s, &mut reopened] {
-            let err = last_error(session).expect("a missing hole must not enlarge the cut");
-            assert!(err.contains("no profile of S is bounded by exactly"), "{err}");
-            let measured = run(session, "inspect.measure", json!({}));
-            assert!((measured["total"]["volume_mm3"].as_f64().unwrap() - 100_000.).abs() < 1e-6);
+        check_saved_cut_stops(&mut s, "no profile of S is bounded by exactly");
+    }
+}
+
+#[test]
+fn saved_material_keeps_a_spline_hole_whether_or_not_another_hole_remains() {
+    for another_hole in [false, true] {
+        let mut s = plate_with_crossing_splines(false, true, 8.);
+        if another_hole {
+            run(&mut s, "sketch.circle.center", json!({"center":[-20,-15],"radius":2}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let id = s.model.state().sketches[0].feature;
+        run(&mut s, "solid.extrude", json!({"sketch":"S","distance":2,"direction":"negative","operation":"cut"}));
+        assert_eq!(last_error(&s), None);
+        assert_eq!(extrude_kind(&s), ProfileSel::DrawnMaterial);
+        bring_splines_together(s.doc_mut().sketch_mut(id).unwrap());
+        check_saved_cut_stops(&mut s, "unresolved spline boundary in S");
+    }
+}
+
+#[test]
+fn an_index_cannot_select_a_profile_with_a_missing_spline_hole() {
+    let mut s = plate_with_crossing_splines(false, true, CLOSE_CONTROL);
+    run(&mut s, "sketch.circle.center", json!({"center":[45,15],"radius":1}));
+    run(&mut s, "sketch.finish", json!({}));
+    let ss = &s.model.state().sketches[0];
+    let square = ss.profiles.iter().position(|p| p.area > 6000.).unwrap();
+    let disc = solidcraft_sketch::profile_at_point(&ss.profiles, cad_values::Vec2::new(45., 15.)).unwrap();
+    let pick = |i| ProfileSel::Indices { indices: vec![i] };
+    assert_eq!(solidcraft_doc::select_profiles(ss, &pick(disc)).unwrap().len(), 1);
+    for sel in [pick(square), ProfileSel::Mixed { picks: vec![pick(disc), pick(square)] }] {
+        assert!(solidcraft_doc::profile_selection_indices(ss, &sel).is_err());
+        assert!(solidcraft_doc::select_profiles(ss, &sel).is_err());
+    }
+}
+
+#[test]
+fn a_whole_sketch_cut_cannot_drop_an_unresolved_spline_island() {
+    let mut s = plate_with_crossing_splines(false, false, CLOSE_CONTROL);
+    run(&mut s, "sketch.circle.center", json!({"center":[30,15],"radius":1}));
+    run(&mut s, "sketch.finish", json!({}));
+    let ss = &s.model.state().sketches[0];
+    assert_eq!(ss.profiles.len(), 1);
+    assert!(!ss.profiles[0].unresolved_boundary);
+    for sel in [ProfileSel::All, ProfileSel::DrawnMaterial] {
+        assert!(solidcraft_doc::profile_selection_indices(ss, &sel).is_err());
+        assert!(solidcraft_doc::select_profiles(ss, &sel).is_err());
+    }
+    let mut cut = json!({"sketch":"S","distance":2,"direction":"negative","operation":"cut"});
+    for explicit in [false, true] {
+        if explicit {
+            cut["profiles"] = json!("all");
+        }
+        let err = s.execute("solid.extrude", &cut).unwrap_err();
+        assert!(err.to_string().contains("unresolved spline boundary in S"), "{err}");
+    }
+    run(&mut s, "solid.extrude", cut_at([30., 15.]));
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    assert!((measured["total"]["volume_mm3"].as_f64().unwrap() - (100_000. - std::f64::consts::TAU)).abs() < 1e-6);
+}
+
+#[test]
+fn an_unresolved_pair_outside_a_shared_corner_keeps_the_rectangle_selectable() {
+    // The rotation (cos = 0.8, sin = 0.6) makes the boxes share a
+    // segment, although the curves still meet only at the corner.
+    for (rotated, corners, pick, area) in [
+        (false, [[-10., -10.], [0., -10.], [0., 0.], [-10., 0.]], [-5., -5.], 100.),
+        (true, [[-2., 986.], [6., 992.], [0., 1000.], [-8., 994.]], [-1., 993.], 100.),
+        // The boxes overlap. Both splines pass above the inclined side.
+        (false, [[0., 0.], [3., 1.], [4., -2.], [1., -3.]], [2., -1.], 10.),
+        (false, [[0., 0.], [6., 2.], [8., -4.], [2., -6.]], [4., -2.], 40.),
+    ] {
+        let mut s = plate_with_crossing_splines(rotated, false, CLOSE_CONTROL);
+        run(&mut s, "sketch.line", json!({"points":corners,"closed":true}));
+        run(&mut s, "sketch.finish", json!({}));
+        let ss = &s.model.state().sketches[0];
+        let index = solidcraft_sketch::profile_at_point(&ss.profiles, cad_values::Vec2::new(pick[0], pick[1])).unwrap();
+        let selected = solidcraft_doc::select_profiles(ss, &ProfileSel::Indices { indices: vec![index] }).unwrap();
+        assert_eq!(selected.len(), 1);
+        assert!((selected[0].area() - area).abs() < 1e-8);
+        for sel in [ProfileSel::All, ProfileSel::DrawnMaterial] {
+            assert!(solidcraft_doc::select_profiles(ss, &sel).is_err());
+        }
+        run(&mut s, "solid.extrude", cut_at(pick));
+        let measured = run(&mut s, "inspect.measure", json!({}));
+        assert!((measured["total"]["volume_mm3"].as_f64().unwrap() - (100_000. - 2. * area)).abs() < 1e-6);
+    }
+
+    // Both ends are on the bottom edge, but the splines enter the rectangle.
+    let mut s = plate_with_crossing_splines(false, false, CLOSE_CONTROL);
+    run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-20,0],"p1":[40,40]}));
+    run(&mut s, "sketch.finish", json!({}));
+    for x in [-10., 10.] {
+        let err = s.execute("solid.extrude", &cut_at([x, 15.])).unwrap_err();
+        assert!(err.to_string().contains("unknown profile"), "{err}");
+    }
+}
+
+#[test]
+fn a_whole_sketch_pick_checks_projected_splines_only_when_it_uses_the_projections() {
+    for (drawn, enclosing) in [(false, false), (true, false), (true, true)] {
+        let mut s = plate_with_crossing_splines(false, false, CLOSE_CONTROL);
+        run(&mut s, "sketch.circle.center", json!({"center":[30,15],"radius":1}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane":"XY","name":"P"}));
+        let refs = ["c1", "s1", "s2", "right", "left"].map(|curve| json!({"sketch":"S","curve":curve}));
+        run(&mut s, "sketch.project", json!({"refs":refs,"construction":false}));
+        if enclosing {
+            run(&mut s, "sketch.rectangle.two_point", json!({"p0":[-40,-40],"p1":[40,40]}));
+        } else if drawn {
+            run(&mut s, "sketch.circle.center", json!({"center":[-30,15],"radius":2}));
+        }
+        run(&mut s, "sketch.finish", json!({}));
+        let ss = &s.model.state().sketches[1];
+        for sel in [ProfileSel::All, ProfileSel::DrawnMaterial] {
+            assert_eq!(solidcraft_doc::profile_selection_indices(ss, &sel).is_ok(), drawn);
+            let result = solidcraft_doc::select_profiles(ss, &sel);
+            if enclosing {
+                let profiles = result.unwrap();
+                assert_eq!(profiles.len(), 1);
+                assert!((profiles[0].area() - 6400.).abs() < 1e-8);
+            } else if drawn {
+                let profiles = result.unwrap();
+                assert_eq!(profiles.len(), 1);
+                let disc = ss.profiles.iter().find(|p| p.contains(cad_values::Vec2::new(-30., 15.))).unwrap();
+                assert_eq!(profiles[0], disc.region);
+            } else {
+                assert!(result.unwrap_err().to_string().contains("unresolved spline boundary in P"));
+            }
+        }
+        if enclosing {
+            let square = ss.profiles.iter().position(|p| p.area > 6000.).unwrap();
+            let direct = ProfileSel::Indices { indices: vec![square] };
+            assert!(solidcraft_doc::select_profiles(ss, &direct).is_err());
+            let cut = json!({"sketch":"P","profiles":{"type":"drawn_material"},"distance":2,"direction":"negative","operation":"cut"});
+            run(&mut s, "solid.extrude", cut);
+            let measured = run(&mut s, "inspect.measure", json!({}));
+            assert!((measured["total"]["volume_mm3"].as_f64().unwrap() - 87_200.).abs() < 1e-6);
         }
     }
+}
+
+#[test]
+fn drawn_material_keeps_a_disc_inside_a_thin_spline_hole() {
+    // At x = 1 the upper cubic reaches 0.0025 * 4/9. Its sampled
+    // outline peaks at x = 1.5 at only 0.0025 * 3/8, below both discs.
+    for (y, inside, shifted) in [(0.00102, true, false), (0.0013, false, false), (0.00102, true, true)] {
+        let mut s = crate::session();
+        run(&mut s, "sketch.create", json!({"plane":"XY","name":"S"}));
+        // The shifted square's centroid is inside the lens but above its chords.
+        let square = if shifted { json!({"p0":[-3,-3.99905],"p1":[5,4.00095]}) } else { json!({"p0":[-4,-4],"p1":[4,4]}) };
+        run(&mut s, "sketch.rectangle.two_point", square);
+        for h in [0.0025, -0.0025] {
+            run(&mut s, "sketch.spline.control_point", json!({"points":[[0,0],[1,h],[2,0],[3,0]]}));
+        }
+        run(&mut s, "sketch.circle.center", json!({"center":[1,y],"radius":0.00005}));
+        run(&mut s, "sketch.finish", json!({}));
+        let ss = &s.model.state().sketches[0];
+        let disc = solidcraft_sketch::profile_at_point(&ss.profiles, cad_values::Vec2::new(1., y)).unwrap();
+        let square = ss.profiles.iter().position(|p| p.area > 63.).unwrap();
+        let indices = solidcraft_doc::profile_selection_indices(ss, &ProfileSel::DrawnMaterial).unwrap();
+        assert_eq!(indices.len(), 1 + usize::from(inside));
+        assert!(indices.contains(&square));
+        assert_eq!(indices.contains(&disc), inside);
+        let material = solidcraft_doc::select_profiles(ss, &ProfileSel::DrawnMaterial).unwrap();
+        assert_eq!(material.len(), 1 + usize::from(inside));
+        assert!(material.contains(&ss.profiles[square].region));
+        assert_eq!(material.contains(&ss.profiles[disc].region), inside);
+    }
+}
+
+fn start_curved_lens(s: &mut Session, heights: [f64; 2]) {
+    run(s, "sketch.create", json!({"plane":"XY","name":"S"}));
+    run(s, "sketch.rectangle.two_point", json!({"p0":[-4,-4],"p1":[4,4]}));
+    for h in heights {
+        run(s, "sketch.spline.control_point", json!({"points":[[0,0],[1,h],[2,0],[3,0]]}));
+    }
+}
+
+#[test]
+fn drawn_material_can_locate_a_curved_lens_when_its_chords_miss_it() {
+    let mut s = crate::session();
+    start_curved_lens(&mut s, [0.023, 0.0231]);
+    run(&mut s, "sketch.finish", json!({}));
+    let ss = &s.model.state().sketches[0];
+    let lens = ss.profiles.iter().find(|p| p.area < 0.001).unwrap();
+    assert!(lens.interior_probe().is_some_and(|p| lens.contains(p)));
+    let selection = ProfileSel::DrawnMaterial;
+    let square = ss.profiles.iter().position(|p| p.area > 63.).unwrap();
+    assert_eq!(solidcraft_doc::profile_selection_indices(ss, &selection).unwrap(), [square]);
+    let material = solidcraft_doc::select_profiles(ss, &selection).unwrap();
+    assert_eq!(material.len(), 1);
+    assert!((material[0].area() - (64. - 0.000075)).abs() < 1e-8);
+
+    // A circle at the midpoint between the two curves is an island.
+    run(&mut s, "sketch.edit", json!({"sketch":"S"}));
+    run(&mut s, "sketch.circle.center", json!({"center":[1.5,0.00864375],"radius":0.000008}));
+    run(&mut s, "sketch.finish", json!({}));
+    let ss = &s.model.state().sketches[0];
+    let lens = ss.profiles.iter().find(|p| p.region.outer.segs.len() == 2).unwrap();
+    assert_eq!(lens.region.holes.len(), 1);
+    assert!(lens.interior_probe().is_some_and(|p| lens.contains(p)));
+    let material = solidcraft_doc::select_profiles(ss, &selection).unwrap();
+    assert_eq!(material.len(), 2);
+    assert!(!material.contains(&lens.region));
+
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"P"}));
+    let refs = ["s1", "s2", "c1"].map(|curve| json!({"sketch":"S","curve":curve}));
+    run(&mut s, "sketch.project", json!({"refs":refs,"construction":false}));
+    run(&mut s, "sketch.circle.center", json!({"center":[-30,15],"radius":2}));
+    run(&mut s, "sketch.finish", json!({}));
+    let ss = &s.model.state().sketches[1];
+    let disc = ss.profiles.iter().position(|p| p.area > 12.).unwrap();
+    assert_eq!(solidcraft_doc::profile_selection_indices(ss, &selection).unwrap(), [disc]);
+    assert_eq!(solidcraft_doc::select_profiles(ss, &selection).unwrap(), [ss.profiles[disc].region.clone()]);
+}
+
+#[test]
+fn holes_on_the_midline_of_a_curved_lens_do_not_block_drawn_material() {
+    let mut s = crate::session();
+    run(&mut s, "solid.box", json!({"length":100,"width":100,"height":10,"corner":[-50,-50,-10]}));
+    start_curved_lens(&mut s, [0.023, 0.0231]);
+    // At x = 3t the two curves have y = 3h t(1-t)². Even at t = 3/4
+    // the half gap is 0.00000703125, greater than the circle radius.
+    for t in [0.25, 0.5, 0.75] {
+        let center = [3. * t, 3. * 0.02305 * t * (1. - t) * (1. - t)];
+        run(&mut s, "sketch.circle.center", json!({"center":center,"radius":0.000004}));
+    }
+    run(&mut s, "sketch.finish", json!({}));
+    let ss = &s.model.state().sketches[0];
+    let lens = ss.profiles.iter().find(|p| p.region.outer.segs.len() == 2).unwrap();
+    assert_eq!(lens.region.holes.len(), 3);
+    assert!(lens.interior_probe().is_some_and(|p| lens.contains(p)));
+    let selection = ProfileSel::DrawnMaterial;
+    let material = solidcraft_doc::select_profiles(ss, &selection).unwrap();
+    assert_eq!(material.len(), 4);
+    assert!(!material.contains(&lens.region));
+
+    run(&mut s, "sketch.create", json!({"plane":"XY","name":"P"}));
+    let refs = ["s1", "s2", "c1", "c2", "c3"].map(|curve| json!({"sketch":"S","curve":curve}));
+    run(&mut s, "sketch.project", json!({"refs":refs,"construction":false}));
+    run(&mut s, "sketch.circle.center", json!({"center":[-30,15],"radius":2}));
+    run(&mut s, "sketch.finish", json!({}));
+    let ss = &s.model.state().sketches[1];
+    let projected = ss.profiles.iter().find(|p| p.region.outer.segs.len() == 2).unwrap();
+    assert_eq!(projected.region.holes.len(), 3);
+    cut_only_the_drawn_disc(&mut s);
+}
+
+#[test]
+fn a_line_across_a_projected_lens_does_not_block_the_drawn_disc() {
+    for heights in [[0.023, 0.0231], [0.0025, 0.002525]] {
+        let mut s = crate::session();
+        run(&mut s, "solid.box", json!({"length":100,"width":100,"height":10,"corner":[-50,-50,-10]}));
+        start_curved_lens(&mut s, heights);
+        run(&mut s, "sketch.line", json!({"points":[[0.84,-1],[0.84,1]]}));
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "sketch.create", json!({"plane":"XY","name":"P"}));
+        let refs = ["s1", "s2", "l5"].map(|curve| json!({"sketch":"S","curve":curve}));
+        run(&mut s, "sketch.project", json!({"refs":refs,"construction":false}));
+        run(&mut s, "sketch.circle.center", json!({"center":[-30,15],"radius":2}));
+        run(&mut s, "sketch.finish", json!({}));
+        let sketches = &s.model.state().sketches;
+        for ss in [&sketches[0], &sketches[1]] {
+            let parts: Vec<_> = ss.profiles.iter().filter(|p| p.region.outer.segs.len() == 3).collect();
+            assert_eq!(parts.len(), 2);
+            assert!(parts.iter().all(|p| p.interior_probe().is_some_and(|q| p.contains(q))));
+            // Integrate the gap 3t(1-t)² times the height difference over x = 3t.
+            let area = 0.75 * (heights[1] - heights[0]);
+            assert!((parts.iter().map(|p| p.area).sum::<f64>() - area).abs() < 1e-8);
+        }
+        cut_only_the_drawn_disc(&mut s);
+    }
+}
+
+fn cut_only_the_drawn_disc(s: &mut Session) {
+    let selection = ProfileSel::DrawnMaterial;
+    let ss = &s.model.state().sketches[1];
+    let disc = ss.profiles.iter().position(|p| p.area > 12.).unwrap();
+    assert_eq!(solidcraft_doc::profile_selection_indices(ss, &selection).unwrap(), [disc]);
+    assert_eq!(solidcraft_doc::select_profiles(ss, &selection).unwrap(), [ss.profiles[disc].region.clone()]);
+    let cut = json!({"sketch":"P","profiles":{"type":"drawn_material"},"distance":2,"direction":"negative","operation":"cut"});
+    run(s, "solid.extrude", cut);
+    let measured = run(s, "inspect.measure", json!({}));
+    assert!((measured["total"]["volume_mm3"].as_f64().unwrap() - (100_000. - 8. * std::f64::consts::PI)).abs() < 1e-6);
 }
 
 #[test]
@@ -187,7 +493,7 @@ fn a_saved_cut_does_not_move_across_a_divider_when_the_splines_cannot_be_resolve
     assert_eq!(last_error(&s), None);
     assert_eq!(saved_loop(&s).len(), 5);
     let sk = s.doc_mut().sketch_mut(id).unwrap();
-    sk.points.iter_mut().find(|p| p.pos == cad_values::Vec2::new(8., 5.)).unwrap().pos.x = 7.0000001;
+    bring_splines_together(sk);
     s.refresh();
     let reopened = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
     for session in [&s, &reopened] {
@@ -198,6 +504,26 @@ fn a_saved_cut_does_not_move_across_a_divider_when_the_splines_cannot_be_resolve
         let body = &st.bodies[0].body;
         assert_eq!(body.classify_point(cad_values::Vec3::new(10., 22., -1.)).unwrap(), solidcraft_kernel::PointClass::Inside);
     }
+}
+
+#[test]
+fn replacing_one_spline_cannot_move_a_saved_cut_across_a_divider() {
+    let mut s = plate_with_crossing_splines(false, true, 8.);
+    run(&mut s, "sketch.line", json!({"points": [[6, 18], [14, 18]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    let id = s.model.state().sketches[0].feature;
+    run(&mut s, "solid.extrude", cut_at([10., 15.]));
+    assert_eq!(saved_loop(&s).len(), 5);
+    run(&mut s, "sketch.edit", json!({"sketch":"S"}));
+    run(&mut s, "sketch.delete", json!({"entities":["s1"]}));
+    run(&mut s, "sketch.spline.control_point", json!({"points":[[0,0],[8,5],[14,0],[20,0]]}));
+    run(&mut s, "sketch.finish", json!({}));
+    assert_eq!(last_error(&s), None);
+    let measured = run(&mut s, "inspect.measure", json!({}));
+    let area = 300. - 25.5 - 0.493_570_545_558_63 - 8. * 12. / 2.;
+    assert!((measured["total"]["volume_mm3"].as_f64().unwrap() - (100_000. - 2. * area)).abs() < 1e-4);
+    bring_splines_together(s.doc_mut().sketch_mut(id).unwrap());
+    check_saved_cut_stops(&mut s, "no profile of S is bounded by exactly");
 }
 
 #[test]
@@ -218,7 +544,7 @@ fn redrawing_a_side_keeps_the_cut_only_while_the_splines_resolve() {
         sk.remove_curves(&[lower]);
         sk.add_line(cad_values::Vec2::new(20., 0.), cad_values::Vec2::new(16., 12.), None, None, None).unwrap();
         if collapse {
-            sk.points.iter_mut().find(|p| p.pos == cad_values::Vec2::new(8., 5.)).unwrap().pos.x = 7.0000001;
+            bring_splines_together(sk);
         }
         s.refresh();
         let mut reopened = crate::session_new(solidcraft_doc::format::read(&s.doc.to_json()).unwrap());
@@ -237,9 +563,12 @@ fn redrawing_a_side_keeps_the_cut_only_while_the_splines_resolve() {
 fn an_unresolved_spline_boundary_does_not_cut_the_square() {
     // At t = 7/8 the first pick lies on the upper cubic. In the other
     // sketches neither the region nor its enclosing square is safe to cut.
-    for (control, square, pick) in
-        [(8., true, [17.74609375, 0.205078125]), (7.0000001, true, [10., 15.]), (7.0000001, true, [-20., 15.]), (7.0000001, false, [10., 15.])]
-    {
+    for (control, square, pick) in [
+        (8., true, [17.74609375, 0.205078125]),
+        (CLOSE_CONTROL, true, [10., 15.]),
+        (CLOSE_CONTROL, true, [-20., 15.]),
+        (CLOSE_CONTROL, false, [10., 15.]),
+    ] {
         let mut s = plate_with_crossing_splines(false, square, control);
         run(&mut s, "sketch.finish", json!({}));
         let sketch = &s.model.state().sketches[0];

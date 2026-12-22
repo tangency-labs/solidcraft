@@ -1,6 +1,7 @@
 //! Exact profile references through analytic offset topology transitions.
 use solidcraft_geom::prelude::*;
-use std::collections::BTreeSet;
+use std::cell::OnceCell;
+use std::collections::{BTreeSet, HashSet};
 
 use crate::{CurveSide, DocError, ProfileSel, Result, SidedCurve, SolvedSketch, WholeProfileBoundary};
 
@@ -215,13 +216,19 @@ const MAX_DEFAULT_PROFILES: usize = 10_000;
 /// [`default_profile_selection`] for a sketch of at most `max_profiles` drawn profiles, with the
 /// gap search's own curve limit (`gap_limit`) or none.
 fn default_profile_selection_within(ss: &SolvedSketch, max_profiles: usize, gap_limit: bool) -> ProfileSel {
-    let (ps, searched) = drawn_geometry(ss);
+    // Keep an incomplete pick as a rule. Resolving it must report the error,
+    // even if the remaining profiles could be named individually.
+    let Ok((ps, searched)) = drawn_geometry(ss) else { return ProfileSel::DrawnMaterial };
     if ps.len() > max_profiles {
         return ProfileSel::All;
     }
     let sketch = searched.as_ref().unwrap_or(&ss.sketch);
     let gaps = if gap_limit { solidcraft_sketch::enclosed_gaps(sketch, &ps) } else { solidcraft_sketch::every_enclosed_gap(sketch, &ps) };
-    let Some(material) = material_of(ss, &ps, &gaps) else { return ProfileSel::All };
+    let material = match material_of(ss, &ps, &gaps) {
+        Ok(Some(material)) => material,
+        Ok(None) => return ProfileSel::All,
+        Err(_) => return ProfileSel::DrawnMaterial,
+    };
     // Profiles of the solved sketch itself are named by index; drawn profiles of a sketch with
     // projected references by curves.
     let same = ps.len() == ss.profiles.len() && ps.iter().zip(&ss.profiles).all(|(a, b)| a.outer_curves == b.outer_curves);
@@ -241,105 +248,103 @@ fn default_profile_selection_within(ss: &SolvedSketch, max_profiles: usize, gap_
 /// `ss.sketch`: what was drawn, found with the projected references left out (so the gaps are
 /// looked for among the drawn loops alone, and a projected edge meeting a drawn corner never
 /// hides one), or the solved profiles, references and all, where nothing drawn makes one.
-fn drawn_geometry(ss: &SolvedSketch) -> (Vec<solidcraft_sketch::Profile>, Option<solidcraft_sketch::Sketch>) {
+fn drawn_geometry(ss: &SolvedSketch) -> Result<(Vec<solidcraft_sketch::Profile>, Option<solidcraft_sketch::Sketch>)> {
     let drawn_only = solidcraft_sketch::drawn_sketch(&ss.sketch);
-    let drawn = solidcraft_sketch::find_profiles(drawn_only.as_ref().unwrap_or(&ss.sketch));
-    if drawn.is_empty() { (ss.profiles.clone(), None) } else { (drawn, drawn_only) }
+    let search = solidcraft_sketch::find_profiles_checked(drawn_only.as_ref().unwrap_or(&ss.sketch));
+    // A whole island can disappear. Checking the surviving profiles alone
+    // would let both "all" and the default pick build only part of the sketch.
+    // If only the projections close a loop, check that search as well.
+    if !search.unresolved_curves.is_empty()
+        || (search.profiles.is_empty() && drawn_only.is_some() && !solidcraft_sketch::find_profiles_checked(&ss.sketch).unresolved_curves.is_empty())
+    {
+        return Err(DocError::Invalid(format!("unresolved spline boundary in {}", ss.name)));
+    }
+    if search.profiles.is_empty() {
+        for profile in &ss.profiles {
+            check_profile_boundary(ss, profile)?;
+        }
+        Ok((ss.profiles.clone(), None))
+    } else {
+        Ok((search.profiles, drawn_only))
+    }
 }
 
 /// The material of `ps` (the drawn profiles, `gaps` theirs): `None` where that is every profile
 /// "every profile" takes (no loop inside another and no gap, or text, whose counters `All` keeps
 /// as holes too).
-fn material_of<'a>(ss: &SolvedSketch, ps: &'a [solidcraft_sketch::Profile], gaps: &[bool]) -> Option<Vec<&'a solidcraft_sketch::Profile>> {
+fn material_of<'a>(ss: &SolvedSketch, ps: &'a [solidcraft_sketch::Profile], gaps: &[bool]) -> Result<Option<Vec<&'a solidcraft_sketch::Profile>>> {
     if ps.iter().all(|p| p.region.holes.is_empty()) && !gaps.iter().any(|g| *g) {
-        return None;
+        return Ok(None);
     }
-    let material = material_profiles(ps, gaps);
+    let material = checked_material_profiles(ps, gaps)?;
     let all = solidcraft_sketch::without_text_counters(&ss.sketch, ps.to_vec());
     if material.iter().map(|p| &p.outer_curves).eq(all.iter().map(|p| &p.outer_curves)) {
-        return None;
+        return Ok(None);
     }
-    Some(material)
+    Ok(Some(material))
 }
 
-/// What a saved [`ProfileSel::DrawnMaterial`] takes on a rebuild: the rule of
-/// [`default_profile_selection`] with no limit, so that a sketch growing past one never changes
-/// which regions are holes, and with no naming, so that the regions are the same whether or not
-/// curve ids find them (#33362).
-pub(crate) enum DrawnPick {
-    /// Every profile, as [`ProfileSel::All`] takes it.
-    Every,
-    /// The drawn material profiles, as they are.
-    Material(Vec<solidcraft_sketch::Profile>),
+pub(crate) struct DrawnPick {
+    pub profiles: Vec<solidcraft_sketch::Profile>,
+    every: bool,
 }
 
-pub(crate) fn drawn_pick(ss: &SolvedSketch) -> DrawnPick {
-    let (ps, searched) = drawn_geometry(ss);
-    let gaps = solidcraft_sketch::every_enclosed_gap(searched.as_ref().unwrap_or(&ss.sketch), &ps);
-    match material_of(ss, &ps, &gaps) {
-        None => DrawnPick::Every,
-        Some(material) => DrawnPick::Material(material.into_iter().cloned().collect()),
+/// Every drawn profile for [`ProfileSel::All`], or the material of the drawing
+/// for [`ProfileSel::DrawnMaterial`]. A rebuild skips the limits on nesting
+/// and gap detection and needs no curve names, so the same regions stay holes (#33362).
+pub(crate) fn drawn_pick(ss: &SolvedSketch, selection: &ProfileSel) -> Result<DrawnPick> {
+    let (ps, searched) = drawn_geometry(ss)?;
+    if matches!(selection, ProfileSel::DrawnMaterial) {
+        let gaps = solidcraft_sketch::every_enclosed_gap(searched.as_ref().unwrap_or(&ss.sketch), &ps);
+        if let Some(material) = material_of(ss, &ps, &gaps)? {
+            return Ok(DrawnPick { profiles: material.into_iter().cloned().collect(), every: false });
+        }
     }
-}
-
-/// The profiles of `ss` that make up what "every profile" builds ([`crate::select_profiles`] with
-/// [`ProfileSel::All`]): what was drawn, projected reference geometry only where the drawn curves
-/// make no profile, letters without their counters. Used for the default pick once the sketch has
-/// no loop inside another (#33362), so its regions in an editor and a preview are the ones the
-/// feature builds.
-fn drawn_profile_indices(ss: &SolvedSketch) -> Vec<usize> {
-    let drawn = solidcraft_sketch::find_drawn_profiles(&ss.sketch);
-    let chosen = solidcraft_sketch::without_text_counters(&ss.sketch, if drawn.is_empty() { ss.profiles.clone() } else { drawn });
-    profiles_inside(ss, &chosen)
+    Ok(DrawnPick { profiles: solidcraft_sketch::without_text_counters(&ss.sketch, ps), every: true })
 }
 
 /// The profiles of `ss` whose inside lies in one of `regions`: drawn profiles are found without
 /// projected references, so they are not entries of `ss.profiles`, and this also takes every
 /// piece of a drawn region that a projected edge cuts in two (#15521).
-pub(crate) fn profiles_inside(ss: &SolvedSketch, regions: &[solidcraft_sketch::Profile]) -> Vec<usize> {
-    ss.profiles
-        .iter()
-        .enumerate()
-        .filter(|(_, p)| {
-            let probe = p.region.interior_point();
-            regions.iter().any(|d| d.contains(probe))
-        })
-        .map(|(i, _)| i)
-        .collect()
+fn profiles_inside(ss: &SolvedSketch, regions: &[solidcraft_sketch::Profile]) -> Result<Vec<usize>> {
+    let mut indices = Vec::new();
+    for (i, p) in ss.profiles.iter().enumerate() {
+        // A projection excluded by the drawn pick can make the solved
+        // piece unresolved. Only the drawn regions decide membership.
+        let probe = if p.unresolved_boundary { p.region.interior_point() } else { interior_probe(p)? };
+        if regions.iter().any(|d| d.contains(probe)) {
+            indices.push(i);
+        }
+    }
+    Ok(indices)
+}
+
+fn interior_probe(profile: &solidcraft_sketch::Profile) -> Result<cad_values::Vec2> {
+    profile.interior_probe().ok_or_else(|| DocError::Invalid("cannot locate a point inside the spline profile".into()))
 }
 
 /// The profiles of `ps` that are material: inside an even number of the others' holes, and not
 /// a gap (`gaps`, by index; none when empty).
+/// Returns an empty list if no interior point can be verified for a non-gap profile.
 pub fn material_profiles<'a>(ps: &'a [solidcraft_sketch::Profile], gaps: &[bool]) -> Vec<&'a solidcraft_sketch::Profile> {
-    // Only a profile with holes has others inside it: each hole's polyline (as `Loop2::contains`
-    // builds it) and box once, by the profile it is a hole of.
-    let holes: Vec<Vec<(solidcraft_geom::Ring<cad_values::Vec2>, solidcraft_geom::Aabb2)>> = ps
-        .iter()
-        .filter(|other| !other.region.holes.is_empty())
-        .map(|other| {
-            other
-                .region
-                .holes
-                .iter()
-                .map(|hole| {
-                    let ring = hole.polyline(1e-3);
-                    let bounds = ring.bounds();
-                    (ring, bounds)
-                })
-                .collect()
-        })
-        .collect();
-    ps.iter()
-        .enumerate()
-        .filter(|(i, p)| {
-            if gaps.get(*i).copied().unwrap_or(false) {
-                return false;
-            }
-            let probe = p.region.interior_point();
-            holes.iter().filter(|of| of.iter().any(|(ring, bounds)| bounds.contains(probe) && ring.contains(probe))).count() % 2 == 0
-        })
-        .map(|(_, p)| p)
-        .collect()
+    checked_material_profiles(ps, gaps).unwrap_or_default()
+}
+
+fn checked_material_profiles<'a>(ps: &'a [solidcraft_sketch::Profile], gaps: &[bool]) -> Result<Vec<&'a solidcraft_sketch::Profile>> {
+    // Count each enclosing profile once. A chord can miss an island
+    // inside a narrow spline hole, so use the sketch's containment test.
+    let enclosing: Vec<_> = ps.iter().filter(|other| !other.region.holes.is_empty()).collect();
+    let mut material = Vec::new();
+    for (i, p) in ps.iter().enumerate() {
+        if gaps.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        let probe = interior_probe(p)?;
+        if enclosing.iter().filter(|other| other.hole_contains(probe)).count() % 2 == 0 {
+            material.push(p);
+        }
+    }
+    Ok(material)
 }
 
 /// What a feature that takes every profile of a sketch says when a closed loop of the sketch
@@ -349,18 +354,12 @@ pub fn material_profiles<'a>(ps: &'a [solidcraft_sketch::Profile], gaps: &[bool]
 /// the feature takes; empty for any other selection. Public so that a command's reply can say it
 /// too, from the same words.
 pub fn crossing_loop_notes(ss: &SolvedSketch, selection: &ProfileSel, feature: &crate::Feature) -> Vec<String> {
-    // The default pick takes every profile too while the sketch has no loop inside another.
-    let every = match selection {
-        ProfileSel::All => true,
-        ProfileSel::DrawnMaterial => matches!(drawn_pick(ss), DrawnPick::Every),
-        _ => false,
-    };
-    if !every {
+    if !matches!(selection, ProfileSel::All | ProfileSel::DrawnMaterial) {
         return Vec::new();
     }
-    // The profiles "every profile" takes (`select_profiles`).
-    let drawn = solidcraft_sketch::find_drawn_profiles(&ss.sketch);
-    let taken = solidcraft_sketch::without_text_counters(&ss.sketch, if drawn.is_empty() { ss.profiles.clone() } else { drawn });
+    let Ok(DrawnPick { profiles: taken, every: true }) = drawn_pick(ss, selection) else {
+        return Vec::new();
+    };
     // A note needs a loop that bounds more than one taken profile, so a single simple outline
     // (one profile) needs no search for crossings.
     if taken.len() < 2 {
@@ -448,7 +447,7 @@ fn quoted(ids: &[String]) -> String {
 /// [`same_curve_runs`]); a loop with no offset output that names its free curves once each
 /// (a pick whose curves alone named its profile, or a curve list given by command) falls back as
 /// an analytic one does.
-fn fallback_loop(ss: &SolvedSketch, curves: &[String]) -> Option<(Vec<usize>, String)> {
+fn fallback_loop(ss: &SolvedSketch, curves: &[String], unresolved: &OnceCell<HashSet<String>>) -> Option<(Vec<usize>, String)> {
     let sketch = &ss.sketch;
     let analytic_loop = is_analytic_loop(sketch, curves);
     let deduped: Vec<String> = if analytic_loop {
@@ -470,21 +469,14 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String]) -> Option<(Vec<usize>, St
         return None;
     }
     let drawn = |id: &str| sketch.curves.iter().any(|curve| curve.id == id && !curve.construction && !curve.centerline);
-    let all_drawn = stored.iter().all(|id| drawn(id));
-    let saved_splines = sketch.curves.iter().filter(|c| {
-        !c.construction && !c.centerline && matches!(c.kind, solidcraft_sketch::CurveKind::Spline { .. }) && stored.contains(c.id.as_str())
-    });
     // 1. The loop alone still closes: take the pieces of the region it bounds.
-    if all_drawn || saved_splines.take(2).count() == 2 {
+    if stored.iter().all(|id| drawn(id)) {
         let search = solidcraft_sketch::find_profiles_checked(&alone_sketch(sketch, |id| stored.contains(id)));
-        // Check the remaining splines even after a side was redrawn.
-        // Only the opposite side of a divider might still match half the IDs.
-        if search.unresolved_splines {
+        if !search.unresolved_curves.is_empty() {
             return None;
         }
         let loops = search.profiles;
-        if all_drawn
-            && let Ok(index) = solidcraft_sketch::profile_by_curves(&loops, curves)
+        if let Ok(index) = solidcraft_sketch::profile_by_curves(&loops, curves)
             && let Some(region) = loops.get(index).map(|profile| &profile.region)
         {
             let pieces = joined_pieces(ss, |profile| region.outer.contains(profile.region.interior_point()), |id| stored.contains(id));
@@ -501,6 +493,15 @@ fn fallback_loop(ss: &SolvedSketch, curves: &[String]) -> Option<(Vec<usize>, St
     }
     if from_offset {
         return None;
+    }
+    // A replacement spline has a new ID. Only the full sketch can tell us
+    // that its surviving partner is unresolved. A partial match could move
+    // the cut to the other side of a divider.
+    if sketch.curves.iter().any(|c| stored.contains(c.id.as_str()) && matches!(c.kind, solidcraft_sketch::CurveKind::Spline { .. })) {
+        let missing = unresolved.get_or_init(|| solidcraft_sketch::find_profiles_checked(sketch).unresolved_curves);
+        if stored.iter().any(|id| missing.contains(*id)) {
+            return None;
+        }
     }
     // 2. The closest loop by the curves it shares.
     let count = |profile: &solidcraft_sketch::Profile, inside: bool| {
@@ -651,6 +652,15 @@ fn selection_indices(ss: &SolvedSketch, selection: &ProfileSel, notes: Option<&m
     Ok(indices)
 }
 
+// The outer curves can still match after a hole disappears. Check every
+// selected piece, including the ones found after a split.
+pub(crate) fn check_profile_boundary(ss: &SolvedSketch, profile: &solidcraft_sketch::Profile) -> Result<()> {
+    if profile.unresolved_boundary {
+        return Err(crate::curve_pick_error(solidcraft_sketch::CurvePick::Missing, &profile.outer_curves, &ss.name));
+    }
+    Ok(())
+}
+
 fn selection_indices_in(
     ss: &SolvedSketch,
     selection: &ProfileSel,
@@ -658,14 +668,18 @@ fn selection_indices_in(
     gone: &mut Option<DocError>,
 ) -> Result<Vec<usize>> {
     let indices = match selection {
-        ProfileSel::All => (0..ss.profiles.len()).collect(),
+        // These rules build the checked drawn geometry. Its indices can
+        // include pieces cut by projections that the rule does not use.
+        // A mixed pick builds the indexed pieces, so check those below.
+        ProfileSel::All => {
+            drawn_geometry(ss)?;
+            return Ok((0..ss.profiles.len()).collect());
+        }
         ProfileSel::Indices { indices } => indices.clone(),
-        ProfileSel::DrawnMaterial => match drawn_pick(ss) {
-            DrawnPick::Every => drawn_profile_indices(ss),
-            DrawnPick::Material(material) => profiles_inside(ss, &material),
-        },
+        ProfileSel::DrawnMaterial => return profiles_inside(ss, &drawn_pick(ss, selection)?.profiles),
         ProfileSel::Curves { loops, sides } => {
             let boundaries = reserved_boundaries(ss)?;
+            let unresolved = OnceCell::new();
             let mut indices = Vec::with_capacity(loops.len());
             for (k, curves) in loops.iter().enumerate() {
                 if let Some(index) = projected_boundary(ss, curves) {
@@ -746,7 +760,7 @@ fn selection_indices_in(
                             };
                             let fallback = match (&error, notes.as_deref_mut()) {
                                 (solidcraft_sketch::CurvePick::Missing, Some(notes)) => {
-                                    fallback_loop(ss, curves).or_else(pieces).map(|found| (found, notes))
+                                    fallback_loop(ss, curves, &unresolved).or_else(pieces).map(|found| (found, notes))
                                 }
                                 (solidcraft_sketch::CurvePick::Ambiguous(_), Some(notes)) => pieces().map(|found| (found, notes)),
                                 _ => None,
@@ -764,11 +778,6 @@ fn selection_indices_in(
                         }
                     }
                 }
-            }
-            // The outer curves can still match after a hole disappears.
-            // Check every piece, including the ones found after a split.
-            if let Some(profile) = indices.iter().filter_map(|&i| ss.profiles.get(i)).find(|p| p.unresolved_boundary) {
-                return Err(crate::curve_pick_error(solidcraft_sketch::CurvePick::Missing, &profile.outer_curves, &ss.name));
             }
             indices
         }
@@ -822,8 +831,11 @@ fn selection_indices_in(
             indices
         }
     };
-    if indices.iter().any(|index| *index >= ss.profiles.len()) {
-        return Err(DocError::Invalid(format!("out-of-range profile selection in {}", ss.name)));
+    for &index in &indices {
+        let Some(profile) = ss.profiles.get(index) else {
+            return Err(DocError::Invalid(format!("out-of-range profile selection in {}", ss.name)));
+        };
+        check_profile_boundary(ss, profile)?;
     }
     Ok(indices)
 }
