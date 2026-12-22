@@ -3515,27 +3515,248 @@ fn a_cut_capsule_that_does_not_hold_the_inner_walls_meeting_is_still_bridged() {
     }
 }
 
-/// The capsule with its dome split in two at z = 12, a band and a cap, shelled 1 inward and
-/// open at both (#13704). The side's offset run on meets the dome's sphere at z = 13,
-/// sqrt 10 from the edge, on the cap: past the band the side borders, whose other edge, the
-/// circle at z = 12, is only 2 from the edge. The band does not hold the strip up to the
-/// crossing, so the case is the bridged one, decided before anything is built: the step from
-/// the edge to its offset is capped and the body is cut flat where the dome begins, as before
-/// the change. V = 250 pi - pi 16 9 = 106 pi: the cylinder less the cavity r 4 from z 1 to 10.
-/// (Mating the side to a dome in several faces, which would give 124 pi, is not built.)
+/// `body` with every face that reaches past z = 10 and lies on no plane split by the plane
+/// through `origin` along `u` and `v`, where that plane meets it.
+fn dome_split(body: Body, plane: ([f64; 3], [f64; 3], [f64; 3])) -> Body {
+    let (origin, u_axis, v_axis) = plane;
+    let mut b = body;
+    let mut i = 0;
+    loop {
+        let o = order(&b);
+        let Some(&f) = past_the_side(&b, &o).get(i) else {
+            return b;
+        };
+        let tool = crate::split::Tool {
+            surface: solidcore_record::brep::Surface::Plane {
+                origin,
+                u_axis,
+                v_axis,
+            },
+            domain: [[-200.0, 200.0], [-200.0, 200.0]],
+        };
+        // a face the plane does not cross comes back as none, and is passed by
+        match crate::split::split_faces(&b, &o, &[f], &[tool]) {
+            Ok(Some((split, _))) if split.counts().unwrap()[0] > b.counts().unwrap()[0] => {
+                b = split;
+                i = 0;
+            }
+            _ => i += 1,
+        }
+    }
+}
+
+/// The record indices (through `o`) of the faces of the capsule `b` on its dome's sphere.
+fn past_the_side(b: &Body, o: &Order) -> Vec<usize> {
+    let k = Kernel::default();
+    (0..o.faces.len())
+        .filter(|&i| {
+            face_bounding_box(&k, &b.lock(), o.faces[i], true)
+                .unwrap()
+                .min()
+                .z
+                > 10.0 - 1e-6
+        })
+        .collect()
+}
+
+/// The capsule shelled inward and open at its whole dome, the dome split into several faces
+/// (#33991). Splitting a face moves no point of the body, so every one is the capsule with its
+/// dome in one face (`a_capsule_shelled_open_at_its_dome_keeps_the_dome_up_to_the_inner_wall`):
+/// the side's offset r 5 - t meets the dome's sphere h = sqrt(25 - (5 - t)^2) above the edge,
+///
+/// V = 1000 pi / 3 - pi (5 - t)^2 (10 - t + h) - pi (5 - h)^2 (15 - (5 - h)) / 3,
+///
+/// 124 pi for t = 1, h = 3. The rim was cut off flat at z = 10, without an error (106 pi for
+/// t = 1), where a split ran nearer the edge than the crossing is, sqrt(h^2 + t^2) in a
+/// straight line: so also at z = 13.1, just past the crossing at z = 13. The halves were refused
+/// ("a gap in its offset's loops").
+///
+/// The result keeps the split: the zone left of the dome is cut where the dome was.
 #[test]
-fn a_capsule_whose_open_dome_is_two_faces_still_shells_with_its_rim_bridged() {
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_capsule_open_at_a_split_dome_keeps_the_dome_up_to_the_inner_wall() {
     all_fixes();
-    let b = split_at_height(&capsule([0.0; 3]), [0.0, 0.0, 15.0], 12.0);
+    let flat = |z: f64| ([0.0, 0.0, z], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]);
+    let lean = |z: f64| ([0.0, 0.0, z], [1.0, 0.0, 0.3], [0.0, 1.0, 0.0]);
+    let upright = |x: f64| ([x, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+    // the splits, and the faces the dome is then, and those left of it, for a wall of 1
+    for (what, splits, pieces, left) in [
+        ("below the crossing", vec![flat(12.0)], 2, 2),
+        ("at the crossing", vec![flat(13.0)], 2, 1),
+        ("just past the crossing", vec![flat(13.1)], 2, 1),
+        ("past the crossing", vec![flat(14.0)], 2, 1),
+        ("twice", vec![flat(11.0), flat(12.5)], 3, 3),
+        (
+            "on both sides of the crossing",
+            vec![flat(14.0), flat(12.0)],
+            3,
+            2,
+        ),
+        ("by a leaning plane", vec![lean(12.5)], 2, 2),
+        ("into halves", vec![upright(0.3)], 2, 2),
+        (
+            "into halves, then across",
+            vec![upright(0.3), flat(12.0)],
+            4,
+            4,
+        ),
+    ] {
+        for (t, h) in [(1.0, 3.0), (2.0, 4.0)] {
+            let mut b = capsule([0.0; 3]);
+            for plane in &splits {
+                b = dome_split(b, *plane);
+            }
+            assert!(b.is_manifold_solid().unwrap(), "{what}");
+            let o = order(&b);
+            let dome = past_the_side(&b, &o);
+            // a sphere's seam can split a half once more
+            assert!(dome.len() >= pieces, "{what}: {} faces", dome.len());
+            let (r, cap): (f64, f64) = (5.0 - t, 5.0 - h);
+            let v = 1000.0 * PI / 3.0
+                - PI * r * r * (10.0 - t + h)
+                - PI * cap * cap * (15.0 - cap) / 3.0;
+            if let Err(e) = shell(&b, &o, &dome, -t) {
+                panic!("{what}, wall {t}: {e:?}");
+            }
+            assert!(b.is_manifold_solid().unwrap(), "{what}, wall {t}");
+            assert_eq!(
+                b.check(crate::CheckLevel::All).unwrap().failures,
+                0,
+                "{what}, wall {t}"
+            );
+            assert!(
+                rel(volume(&b), v) < 1e-9,
+                "{what}, wall {t}: {} {v}",
+                volume(&b)
+            );
+            if t == 1.0 {
+                let kept = past_the_side(&b, &order(&b)).len();
+                assert!(kept >= left, "{what}: {kept} faces left of the dome");
+            }
+        }
+    }
+}
+
+/// A 30 x 16 x 14 block with one long top edge rounded 5, the round split lengthwise into two
+/// faces and only those open (#33991). The two walls' insets meet each other before either
+/// reaches the round, so each wall ends square where the round begins: the cavity is the box
+/// inside the walls and, along it, what of the round's quarter circle lies outside that box,
+///
+/// (30 - 2t) ((16 - 2t)(14 - 2t) + 25 pi / 4 - (5 - t)^2).
+///
+/// The pieces joined into one face are refused, as the whole round is, and the shell is made
+/// with them apart.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_block_open_at_a_split_round_shells_with_its_walls_cut_square() {
+    all_fixes();
+    let quarter = 25.0 * PI / 4.0;
+    let middle = 9.0 + 5.0 * 0.5f64.sqrt();
+    for (split, walls) in [(middle, vec![1.5, 2.0, 3.0, 4.0]), (11.0, vec![3.0, 4.0])] {
+        for t in walls {
+            let b = make_box([-15.0, -8.0, 0.0], [30.0, 16.0, 14.0]).unwrap();
+            let edge = edge_at(&b, [0.0, -8.0, 14.0]);
+            blend(&b, Blend::Round, &[edge], &[5.0], &[], Corners::Filled).unwrap();
+            let round = |b: &Body, o: &Order| -> Vec<usize> {
+                let k = Kernel::default();
+                (0..o.faces.len())
+                    .filter(|&i| {
+                        let at = face_bounding_box(&k, &b.lock(), o.faces[i], true).unwrap();
+                        at.min().z > 9.0 - 1e-6 && at.max().y < -3.0 + 1e-6
+                    })
+                    .collect()
+            };
+            let tool = crate::split::Tool {
+                surface: solidcore_record::brep::Surface::Plane {
+                    origin: [0.0, 0.0, split],
+                    u_axis: [1.0, 0.0, 0.0],
+                    v_axis: [0.0, 1.0, 0.0],
+                },
+                domain: [[-50.0, 50.0], [-50.0, 50.0]],
+            };
+            let o = order(&b);
+            let whole = round(&b, &o);
+            assert_eq!(whole.len(), 1);
+            let (b, _) = crate::split::split_faces(&b, &o, &whole, &[tool])
+                .unwrap()
+                .unwrap();
+            let o = order(&b);
+            let open = round(&b, &o);
+            assert_eq!(open.len(), 2, "split at {split}");
+            if let Err(e) = shell(&b, &o, &open, -t) {
+                panic!("split at {split}, wall {t}: {e:?}");
+            }
+            assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+            let inside = (16.0 - 2.0 * t) * (14.0 - 2.0 * t) + quarter - (5.0 - t) * (5.0 - t);
+            let v = 30.0 * (16.0 * 14.0 - 25.0 + quarter) - (30.0 - 2.0 * t) * inside;
+            assert!(
+                rel(volume(&b), v) < 1e-9,
+                "split at {split}, wall {t}: {} {v}",
+                volume(&b)
+            );
+        }
+    }
+}
+
+/// The capsule with its ball turned 70 degrees first, so that the sphere's pole lies 1.7 from
+/// the edge where the dome begins and its seam runs across the dome, the dome split across and
+/// upright (#33991): the same solid as the capsule, so 124 pi for a wall of 1. The joined
+/// sphere is placed about the side's axis, or the offset's rim passes over the pole.
+#[test]
+#[allow(clippy::disallowed_methods)] // the test's own input, not ops geometry
+fn a_split_dome_with_a_pole_beside_its_rim_shells_like_the_whole_one() {
+    all_fixes();
+    let (s, c) = det::sin_cos(70.0 * PI / 180.0);
+    let ball = make_sphere([0.0; 3], 5.0).unwrap();
+    ball.transform(&[
+        [1.0, 0.0, 0.0, 0.0],
+        [0.0, c, s, 0.0],
+        [0.0, -s, c, 0.0],
+        [0.0, 0.0, 10.0, 1.0],
+    ])
+    .unwrap();
+    let side = make_cylinder([0.0; 3], 5.0, 10.0).unwrap();
+    let pin = crate::boolean::boolean(side, ball, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let b = dome_split(pin, ([0.0, 0.0, 12.0], [1.0, 0.0, 0.0], [0.0, 1.0, 0.0]));
+    let b = dome_split(b, ([0.7, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]));
     let o = order(&b);
-    let band = face(&b, &o, |bx| {
-        (bx.min().z - 10.0).abs() < 1e-6 && (bx.max().z - 12.0).abs() < 1e-6
-    });
-    let cap = face(&b, &o, |bx| (bx.max().z - 15.0).abs() < 1e-6);
-    shell(&b, &o, &[band, cap], -1.0).unwrap();
+    let dome = past_the_side(&b, &o);
+    assert!(dome.len() >= 4, "{} faces", dome.len());
+    shell(&b, &o, &dome, -1.0).unwrap();
     assert!(b.is_manifold_solid().unwrap());
     assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
-    assert!(rel(volume(&b), 106.0 * PI) < 1e-9, "{}", volume(&b));
+    assert!(rel(volume(&b), 124.0 * PI) < 1e-9, "{}", volume(&b));
+}
+
+/// The capsule's dome split at z = 11 and cut off flat at z = 12, shelled 1 inward and open at
+/// both bands and the flat (#33991). The side's offset meets the dome's sphere at z = 13, above
+/// the flat: the bands joined do not reach the crossing either, so they stay two faces and the
+/// rim is bridged at z = 10, as without the split. V = 250 pi - pi 16 9 = 106 pi.
+#[test]
+fn a_split_dome_cut_off_below_the_crossing_is_bridged_as_a_whole_one() {
+    all_fixes();
+    for split in [false, true] {
+        let top = make_box([-6.0, -6.0, 12.0], [12.0, 12.0, 4.0]).unwrap();
+        let mut b = crate::boolean::boolean(capsule([0.0; 3]), top, crate::BooleanOp::Subtract)
+            .unwrap()
+            .unwrap();
+        if split {
+            b = split_at_height(&b, [4.8, 0.0, 11.4], 11.0);
+        }
+        let o = order(&b);
+        let open = past_the_side(&b, &o);
+        assert_eq!(open.len(), if split { 3 } else { 2 });
+        shell(&b, &o, &open, -1.0).unwrap();
+        assert!(b.is_manifold_solid().unwrap(), "split {split}");
+        assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+        assert!(
+            rel(volume(&b), 106.0 * PI) < 1e-9,
+            "split {split}: {}",
+            volume(&b)
+        );
+    }
 }
 
 /// A slot's end: the block x 0..20, y -5..5, z 0..10 with the half cylinder r 5 about the
@@ -3569,6 +3790,40 @@ fn a_slot_shelled_open_at_its_round_end_keeps_the_round_up_to_its_inner_walls() 
         })
         .collect();
     assert_eq!(round.len(), 2);
+    shell(&b, &o, &round, -1.0).unwrap();
+    assert!(b.is_manifold_solid().unwrap());
+    assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
+    let want = solid - 8.0 * (164.0 + 25.0 * 0.8_f64.asin());
+    assert!(rel(volume(&b), want) < 1e-9, "{} {want}", volume(&b));
+}
+
+/// The slot's end of [`a_slot_shelled_open_at_its_round_end_keeps_the_round_up_to_its_inner_walls`]
+/// with each half of its round split by the plane x = 22, short of the inner walls' crossing
+/// at x = 23, and open at all four (#33991): the same solid, so the same volume. It was cut flat
+/// where the round begins.
+#[test]
+#[allow(clippy::disallowed_methods)] // closed-form oracle, not ops geometry
+fn a_slot_shelled_open_at_a_split_round_end_keeps_the_round_up_to_its_inner_walls() {
+    all_fixes();
+    let block = make_box([0.0, -5.0, 0.0], [20.0, 10.0, 10.0]).unwrap();
+    let end = make_cylinder([20.0, 0.0, 0.0], 5.0, 10.0).unwrap();
+    let mut b = crate::boolean::boolean(block, end, crate::BooleanOp::Union)
+        .unwrap()
+        .unwrap();
+    let solid = volume(&b);
+    for y in [-3.0, 3.0] {
+        let across = ([22.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]);
+        b = split_by_plane(&b, [24.0, y, 5.0], across);
+    }
+    let o = order(&b);
+    let k = Kernel::default();
+    let round: Vec<usize> = (0..o.faces.len())
+        .filter(|&i| {
+            let bx = face_bounding_box(&k, &b.lock(), o.faces[i], true).unwrap();
+            bx.min().x > 19.9
+        })
+        .collect();
+    assert_eq!(round.len(), 4);
     shell(&b, &o, &round, -1.0).unwrap();
     assert!(b.is_manifold_solid().unwrap());
     assert_eq!(b.check(crate::CheckLevel::All).unwrap().failures, 0);
