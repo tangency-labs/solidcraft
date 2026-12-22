@@ -8125,12 +8125,11 @@ fn a_plane_along_an_edge_tilted_inside_its_corner_tolerance_splits_the_part() {
 }
 
 /// The prism of `a_plane_along_an_edge_tilted_inside_its_corner_tolerance_splits_the_part`
-/// with V2's point at (3.287, -0.0047, 0) as there, at a tolerance of 0.0097 mm, and its
-/// edges' ends `offset` from it (that test's prism at (0, -0.0047)); with the profile and V2's
-/// point.
+/// with the edges' ends at (3.287, -0.0094) as there, and the points of the top and the bottom
+/// corner `offset` from them, at a tolerance of 0.0097 mm; with the profile and V2's point.
 fn loose_corner_prism(offset: (f64, f64)) -> (Body, Vec<(f64, f64)>, [f64; 3]) {
-    let point = [3.287, -0.0047, 0.0];
-    let end = (point[0] + offset.0, point[1] + offset.1);
+    let end = (3.287, -0.0094);
+    let point = [end.0 + offset.0, end.1 + offset.1, 0.0];
     let poly = vec![(-3.0, -5.0), (6.0, -5.0), (6.0, 3.0), (3.584, 0.336), end, (0.0, 0.0), (-3.0, 3.0)];
     let n = poly.len();
     let mut corners: Vec<[f64; 3]> = poly.iter().map(|&(x, y)| [x, y, 0.0]).collect();
@@ -8141,9 +8140,10 @@ fn loose_corner_prism(offset: (f64, f64)) -> (Body, Vec<(f64, f64)>, [f64; 3]) {
     let mut cycles: Vec<&[usize]> = vec![&top, &bottom];
     cycles.extend(sides.iter().map(|s| &s[..]));
     let mut rec = polyhedron_record(&corners, &cycles, 0.005);
-    let v2 = rec.vertices.iter_mut().find(|v| v.point == [end.0, end.1, 0.0]).unwrap();
-    v2.point = point;
-    v2.tolerance = 0.0097;
+    for v in rec.vertices.iter_mut().filter(|v| v.point[0] == end.0 && v.point[1] == end.1) {
+        v.point = [point[0], point[1], v.point[2]];
+        v.tolerance = 0.0097;
+    }
     (Body::from_record(rec).unwrap(), poly, point)
 }
 
@@ -8172,7 +8172,14 @@ fn a_box_on_a_loose_corner_cuts_intersects_and_joins_as_before() {
         }
         out
     };
-    let cases = [((0.0, -0.0047), BoolOp::Cut), ((0.0, -0.0047), BoolOp::Intersect), ((0.0, -0.0047), BoolOp::Union)];
+    let cases = [
+        ((0.0, -0.0047), BoolOp::Cut),
+        ((0.0, -0.0047), BoolOp::Intersect),
+        ((0.0, -0.0047), BoolOp::Union),
+        ((0.0047, 0.0), BoolOp::Cut),
+        ((0.0047, 0.0), BoolOp::Union),
+        ((0.0, 0.003), BoolOp::Union),
+    ];
     for (offset, op) in cases {
         let (prism, poly, p) = loose_corner_prism(offset);
         let prism_volume = area(&poly);

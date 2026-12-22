@@ -279,6 +279,7 @@ impl DependencyMerge {
             engine: None,
             carry_attributes: self.carry_attributes,
             constrain_mated_regions: self.constrain_mated_regions,
+            diagnose_empty: self.diagnose_empty,
         })
     }
 
