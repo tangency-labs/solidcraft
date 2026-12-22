@@ -36,7 +36,7 @@
 //! chosen for each point), so a result never depends on the calls before it.
 
 use core::cell::{Cell, RefCell};
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::error::SolidError;
@@ -128,6 +128,75 @@ impl Rng {
     }
 }
 
+/// How an intersection reads a contact at which two surfaces stay within the tolerance of each
+/// other around a point and part beyond it on both sides (not upstream,
+/// tangency-labs/solidcraft#36480): `z = x^4` on a plane touches it along a line, and a spline
+/// that lies in the plane for one span and then leaves it coincides with it over a strip. Near
+/// the tolerance the two cannot always be told apart, and a boolean may build from one reading
+/// and not from the other.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum ContactReading {
+    /// By how the gap between the surfaces grows from the point.
+    #[default]
+    Measured,
+    /// Each such contact is a region where the surfaces coincide.
+    Coincident,
+    /// Each such contact is a line along which the surfaces touch.
+    Touching,
+}
+
+/// The [`ContactReading`] an operation's intersections use, and which readings
+/// [`ContactReading::Measured`] gave. A clone notes into the same record, so what an
+/// operation's worker threads read is known to the caller that made it.
+#[derive(Clone, Debug, Default)]
+pub struct ContactReadings {
+    reading: ContactReading,
+    given: Arc<AtomicU8>,
+}
+
+impl ContactReadings {
+    const COINCIDENT: u8 = 1;
+    const TOUCHING: u8 = 2;
+
+    /// Readings by `reading`, with none given yet.
+    #[must_use]
+    pub fn by(reading: ContactReading) -> Self {
+        Self {
+            reading,
+            given: Arc::default(),
+        }
+    }
+
+    /// How contacts are read.
+    #[must_use]
+    pub const fn reading(&self) -> ContactReading {
+        self.reading
+    }
+
+    /// Notes that a contact was measured as a touching line (`touching`) or a coincident region.
+    pub(crate) fn note(&self, touching: bool) {
+        let given = if touching {
+            Self::TOUCHING
+        } else {
+            Self::COINCIDENT
+        };
+        self.given.fetch_or(given, Ordering::Relaxed);
+    }
+
+    /// The readings that would have read some contact otherwise than it was measured: none where
+    /// no contact was in doubt.
+    pub fn others(&self) -> impl Iterator<Item = ContactReading> {
+        let given = self.given.load(Ordering::Relaxed);
+        [
+            (Self::TOUCHING, ContactReading::Coincident),
+            (Self::COINCIDENT, ContactReading::Touching),
+        ]
+        .into_iter()
+        .filter(move |(bit, _)| given & bit != 0)
+        .map(|(_, other)| other)
+    }
+}
+
 /// Memoisation caches owned by a [`Kernel`] (upstream `SmCacheMgr*`).
 ///
 /// Clearing must never change results, only speed.
@@ -215,6 +284,10 @@ pub struct Caches {
     /// second; every other trim keeps the bound it had. A [`Cell`] as
     /// [`Self::refit_raising_trims`]. Crate-private: not a kernel option.
     pub(crate) close_trim_proofs_at_largest_gap: Cell<bool>,
+    /// Not upstream (tangency-labs/solidcraft#36480): how the intersections read a contact that
+    /// could be a touching line or a narrow coincident strip, and what they read
+    /// ([`Kernel::set_contact_readings`]).
+    pub(crate) contacts: ContactReadings,
 }
 
 impl Default for Caches {
@@ -232,6 +305,7 @@ impl Default for Caches {
             cover_across_sweeps: Cell::new(false),
             cover_spline_by_analytic: Cell::new(false),
             close_trim_proofs_at_largest_gap: Cell::new(false),
+            contacts: ContactReadings::default(),
         }
     }
 }
@@ -250,6 +324,7 @@ impl Caches {
             close_trim_proofs_at_largest_gap: Cell::new(
                 self.close_trim_proofs_at_largest_gap.get(),
             ),
+            contacts: self.contacts.clone(),
             ..Self::default()
         };
     }
@@ -2705,6 +2780,8 @@ impl Kernel {
                 close_trim_proofs_at_largest_gap: Cell::new(
                     k.caches.close_trim_proofs_at_largest_gap.get(),
                 ),
+                // (a boolean's workers read contacts as the boolean does, into its record)
+                contacts: k.caches.contacts.clone(),
                 ..Caches::default()
             },
             context: context.metadata_copy(),
@@ -2923,6 +3000,18 @@ impl Kernel {
         let out = f(self);
         self.caches.refit_loose_trims.set(held);
         out
+    }
+
+    /// How this kernel's intersections read a contact that could be a touching line or a
+    /// narrow coincident strip, and where they note what they read ([`ContactReadings`]).
+    #[must_use]
+    pub const fn contact_readings(&self) -> &ContactReadings {
+        &self.caches.contacts
+    }
+
+    /// Reads such contacts by `readings` from now on ([`Kernel::contact_readings`]).
+    pub fn set_contact_readings(&mut self, readings: ContactReadings) {
+        self.caches.contacts = readings;
     }
 
     /// Runs `f` with each new UV trim's distance proof closing its pieces at the largest gap
