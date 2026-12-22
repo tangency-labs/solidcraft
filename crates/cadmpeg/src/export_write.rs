@@ -34,6 +34,8 @@ pub(crate) enum Target {
     Usd,
     Step,
     Iges,
+    /// A format this build reads but never writes (SolidWorks, Fusion).
+    ReadOnly(&'static str),
 }
 
 impl Target {
@@ -43,6 +45,8 @@ impl Target {
             crate::Format::Rhino => Target::Rhino,
             crate::Format::Usd => Target::Usd,
             crate::Format::Iges => Target::Iges,
+            crate::Format::SolidWorks => Target::ReadOnly("SolidWorks"),
+            crate::Format::Fusion => Target::ReadOnly("Autodesk Fusion"),
         }
     }
 }
@@ -168,7 +172,7 @@ pub(crate) fn needs(target: Target, options: &ExportOptions) -> crate::ExportNee
         Target::Rhino => Some(RHINO),
         Target::Step => Some(STEP),
         Target::Iges => Some(IGES),
-        Target::FreeCad => None,
+        Target::FreeCad | Target::ReadOnly(_) => None,
     };
     // A mesh beside every shape, as OpenUSD writes, or only meshes: every mesh is read.
     let every = options.meshes_only || writes.is_some_and(|w| w.brep_meshes);
@@ -192,6 +196,7 @@ pub(crate) fn write(model: &ExportModel, target_format: Target, options: &Export
         Target::Rhino if cfg!(target_arch = "wasm32") => return Err(unwritable(format!("{name}: {RHINO_IN_BROWSER}"))),
         Target::Rhino => (Codec::Rhino, RHINO_TARGET, RHINO),
         Target::FreeCad => return Err(unwritable(format!("{name}: {FREECAD_REFUSED}"))),
+        Target::ReadOnly(format) => return Err(unwritable(format!("{name}: {format} files are read, not written"))),
         Target::Step => (Codec::Step, STEP_TARGET, STEP),
         Target::Iges => (Codec::Iges, IGES_TARGET, IGES),
     };

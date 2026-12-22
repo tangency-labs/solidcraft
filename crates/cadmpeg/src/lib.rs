@@ -117,6 +117,10 @@ pub enum Format {
     Usd,
     /// An IGES file (`.igs`, `.iges`).
     Iges,
+    /// A SolidWorks part (`.sldprt`): read only (local build).
+    SolidWorks,
+    /// An Autodesk Fusion design (`.f3d`) or archive (`.f3z`): read only (local build).
+    Fusion,
 }
 
 /// What [`formats`] says about one format.
@@ -133,7 +137,9 @@ const FREECAD: FormatInfo = FormatInfo { format: Format::FreeCad, name: "FreeCAD
 const RHINO: FormatInfo = FormatInfo { format: Format::Rhino, name: "Rhino", extensions: &["3dm"] };
 const USD: FormatInfo = FormatInfo { format: Format::Usd, name: "OpenUSD", extensions: &["usd", "usda", "usdc", "usdz"] };
 const IGES: FormatInfo = FormatInfo { format: Format::Iges, name: "IGES", extensions: &["igs", "iges"] };
-const FORMATS: &[FormatInfo] = &[FREECAD, RHINO, USD, IGES];
+const SOLIDWORKS: FormatInfo = FormatInfo { format: Format::SolidWorks, name: "SolidWorks", extensions: &["sldprt"] };
+const FUSION: FormatInfo = FormatInfo { format: Format::Fusion, name: "Autodesk Fusion", extensions: &["f3d", "f3z"] };
+const FORMATS: &[FormatInfo] = &[FREECAD, RHINO, USD, IGES, SOLIDWORKS, FUSION];
 
 impl Format {
     /// The format's name and extensions.
@@ -143,6 +149,8 @@ impl Format {
             Format::Rhino => &RHINO,
             Format::Usd => &USD,
             Format::Iges => &IGES,
+            Format::SolidWorks => &SOLIDWORKS,
+            Format::Fusion => &FUSION,
         }
     }
 
@@ -153,12 +161,14 @@ impl Format {
             Format::Rhino => "rhino",
             Format::Usd => "usd",
             Format::Iges => "iges",
+            Format::SolidWorks => "sldprt",
+            Format::Fusion => "f3d",
         }
     }
 
     /// The format a cadmpeg codec id reads: `None` for a codec this crate does not offer.
     fn of_codec(id: &str) -> Option<Format> {
-        [Format::FreeCad, Format::Rhino, Format::Usd, Format::Iges].into_iter().find(|f| f.codec() == id)
+        [Format::FreeCad, Format::Rhino, Format::Usd, Format::Iges, Format::SolidWorks, Format::Fusion].into_iter().find(|f| f.codec() == id)
     }
 }
 
@@ -333,6 +343,8 @@ fn read_bodies(bytes: &[u8], format: Format, options: &ImportOptions, name: &str
             Format::FreeCad => "FreeCAD".into(),
             Format::Rhino => "Rhino".into(),
             Format::Usd => "OpenUSD".into(),
+            Format::SolidWorks => "SolidWorks".into(),
+            Format::Fusion => "Autodesk Fusion".into(),
         },
         colours,
         shown,
