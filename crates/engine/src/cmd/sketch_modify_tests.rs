@@ -3217,6 +3217,33 @@ fn transform_turns_scales_and_moves_a_text_as_a_unit() {
     assert_eq!(s.doc.to_json(), before, "one undo restores the text");
 }
 
+/// Transform's `factor` scales a text's letter spacing with its height, so the scaled text is the
+/// original drawn larger, not one with the old gaps between bigger letters.
+#[test]
+fn transform_scales_a_texts_letter_spacing_with_its_letters() {
+    for spacing in [json!(3), json!("gap")] {
+        let mut s = new_sketch();
+        run(&mut s, "parameters.add", json!({"name": "gap", "expression": "3 mm"}));
+        let r = run(&mut s, "sketch.text", json!({"text": "II", "at": [10, 4], "height": 10, "letter_spacing": spacing}));
+        let link = r["link"].as_str().unwrap().to_string();
+        let curves = ids(&r["curves"]);
+        let (lo, hi) = bounds(&sketch(&s), &curves);
+        // A move that does not scale leaves the spacing, and an expression behind it, alone.
+        run(&mut s, "sketch.transform", json!({"entities": curves, "translate": [1, 0]}));
+        let Some(LinkSource::Text { exprs, .. }) = sketch(&s).link(&link).map(|l| l.source.clone()) else { panic!("the text keeps its link") };
+        assert_eq!(exprs.letter_spacing.as_deref(), spacing.as_str());
+        run(&mut s, "sketch.transform", json!({"entities": curves, "translate": [-1, 0]}));
+        let out = run(&mut s, "sketch.transform", json!({"entities": curves, "factor": 2, "center": [0, 0]}));
+        let scaled = ids(&out["curves"]);
+        assert!(box_is(&sketch(&s), &scaled, [2.0 * lo.x, 2.0 * lo.y], [2.0 * hi.x, 2.0 * hi.y]), "{spacing}: {:?}", bounds(&sketch(&s), &scaled));
+        let Some(LinkSource::Text { height, style, exprs, .. }) = sketch(&s).link(&link).map(|l| l.source.clone()) else {
+            panic!("the text keeps its link");
+        };
+        assert!(close(height, 20.0) && close(style.letter_spacing, 6.0), "{spacing}: {height} {}", style.letter_spacing);
+        assert_eq!(exprs.letter_spacing, None, "a scaled spacing is a number, as the height is");
+    }
+}
+
 /// `scale_x` and `scale_y` stretch width and height apart, along the sketch's axes: a rectangle
 /// keeps its right angles, a circle becomes an ellipse, an arc the exact rational spline on the
 /// stretched circle, and an ellipse turns its major axis when the stretch makes it taller.

@@ -616,8 +616,8 @@ pub(super) fn move_text(sk: &mut Sketch, link: &str, translate: Vec2, rotation: 
 }
 
 /// Place a text source as a unit: its baseline start goes where `place` takes it, its angle
-/// turns by `rotation` and its height scales by `factor`. Generated outlines remain linked and
-/// editable.
+/// turns by `rotation` and its height and letter spacing scale by `factor`. Generated outlines
+/// remain linked and editable.
 pub(super) fn transform_text(
     sk: &mut Sketch,
     cmd: &str,
@@ -627,7 +627,7 @@ pub(super) fn transform_text(
     factor: f64,
     copy: bool,
 ) -> Result<Vec<usize>> {
-    let Some(LinkSource::Text { text, at, height, angle, font, style, mut exprs }) = sk.link(link).map(|l| l.source.clone()) else {
+    let Some(LinkSource::Text { text, at, height, angle, font, mut style, mut exprs }) = sk.link(link).map(|l| l.source.clone()) else {
         return Err(bad(cmd, "the selected source is not text"));
     };
     if style.path.is_some() {
@@ -646,6 +646,11 @@ pub(super) fn transform_text(
     }
     if (factor - 1.0).abs() > 1e-12 {
         exprs.height = None;
+        // Letter spacing is a length, so it scales with the letters (line spacing is a factor of them).
+        if style.letter_spacing != 0.0 {
+            style.letter_spacing *= factor;
+            exprs.letter_spacing = None;
+        }
     }
     let (at, height, angle) = (moved, height * factor, angle + rotation);
     let geom = solidcraft_sketch::text_geometry_styled(font.as_deref(), &text, at, height, angle, &style, None)?;
