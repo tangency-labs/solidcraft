@@ -1018,7 +1018,7 @@ struct Picked {
 }
 
 /// Keep `(wire, index)` as the selected drawn point of the sketch being edited, or none.
-fn pick(app: &SolveApp, point: Option<(String, usize)>) {
+pub(crate) fn pick(app: &SolveApp, point: Option<(String, usize)>) {
     SELECTED.with(|t| *t.borrow_mut() = picked_as(app, point));
 }
 
