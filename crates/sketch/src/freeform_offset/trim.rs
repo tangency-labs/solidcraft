@@ -3004,4 +3004,167 @@ mod tests {
             assert!(measured * 10 < before, "{measured} distances measured, {before} before");
         }
     }
+
+    /// A spline over an 80 x 40 mm outline with a 4 mm slot in its bottom (#31417). Outwards the
+    /// slot closes at 2 mm, so the offset has 14 curves below that and 11 above.
+    fn slot_outline() -> (Sketch, Vec<(usize, bool)>) {
+        let mut sk = Sketch::new();
+        let add = |sk: &mut Sketch, x: f64, y: f64| sk.add_point(Vec2::new(x, y), None).unwrap();
+        let top: Vec<usize> = [(0.0, 40.0), (20.0, 44.0), (40.0, 46.0), (60.0, 44.0), (80.0, 40.0)].iter().map(|p| add(&mut sk, p.0, p.1)).collect();
+        let spline = sk
+            .add_curve(CurveKind::Spline { pts: top.clone(), control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() }, None)
+            .unwrap();
+        let mut order = vec![(spline, true)];
+        let mut at = top[4];
+        for p in [(80.0, 0.0), (42.0, 0.0), (42.0, 10.0), (38.0, 10.0), (38.0, 0.0), (0.0, 0.0)] {
+            let next = add(&mut sk, p.0, p.1);
+            order.push((sk.add_line_pts(at, next, None).unwrap(), true));
+            at = next;
+        }
+        order.push((sk.add_line_pts(at, top[0], None).unwrap(), true));
+        (sk, order)
+    }
+
+    /// The slot outline offset outwards by `d`, driven by its distance dimension on the first curve.
+    fn slot_offset(d: f64) -> Sketch {
+        let (mut sk, order) = slot_outline();
+        let curves = sk.offset_freeform_chain(&order, d).unwrap();
+        sk.record_freeform_chain_offset(&order, &curves, d).unwrap();
+        let output = sk.curves[curves[0]].id.clone();
+        sk.add_constraint(crate::ConstraintKind::OffsetDistance { output, value: d, reverse: false }, None).unwrap();
+        sk
+    }
+
+    fn drive(sk: &mut Sketch, d: f64) -> std::result::Result<(), crate::SketchError> {
+        sk.constraints.iter_mut().find(|c| matches!(c.kind, crate::ConstraintKind::OffsetDistance { .. })).unwrap().kind.set_value(d);
+        sk.refresh_offsets()
+    }
+
+    fn outputs(sk: &Sketch) -> Vec<String> {
+        sk.freeform_chain_offsets[0].outputs.clone()
+    }
+
+    fn pieces_of(sk: &Sketch, id: &str) -> Vec<Seg2> {
+        sk.exact_pieces(sk.curve_index(id).unwrap())
+    }
+
+    /// The offset in `sk` covers what a new offset at `d` does, and nothing else.
+    fn assert_shape_of_a_new_offset(sk: &Sketch, d: f64) {
+        let fresh = slot_offset(d);
+        assert_eq!(outputs(sk).len(), outputs(&fresh).len(), "at {d}");
+        let all = |sk: &Sketch| outputs(sk).iter().flat_map(|id| pieces_of(sk, id)).collect::<Vec<_>>();
+        let (a, b) = (all(sk), all(&fresh));
+        for (from, to) in [(&a, &b), (&b, &a)] {
+            for seg in from {
+                for j in 0..=16 {
+                    let p = seg.point_at(j as f64 / 16.0);
+                    let off = to.iter().map(|s| s.point_at(s.closest_param(p)).dist(p)).fold(f64::INFINITY, f64::min);
+                    assert!(off < 0.002, "{off} mm from a new offset at {d}, at {p:?}");
+                }
+            }
+        }
+        for id in outputs(sk) {
+            for p in sk.curves[sk.curve_index(&id).unwrap()].kind.point_ids() {
+                assert!(sk.points[p].fixed, "{id} has a free point");
+            }
+        }
+    }
+
+    /// The offset's lines inside the slot: its two walls and its floor.
+    fn slot_lines(sk: &Sketch) -> Vec<String> {
+        outputs(sk)
+            .into_iter()
+            .filter(|id| match sk.curves[sk.curve_index(id).unwrap()].kind {
+                CurveKind::Line { a, b } => [a, b].iter().all(|p| (38.5..41.5).contains(&sk.points[*p].pos.x)),
+                _ => false,
+            })
+            .collect()
+    }
+
+    /// #31417: a new distance at which the offset has other curves rebuilds it; the curves that
+    /// are still there keep their ids.
+    #[test]
+    fn a_slot_chain_offset_loses_and_regains_curves_with_its_distance() {
+        let mut sk = slot_offset(1.0);
+        let first = outputs(&sk);
+        let slot = slot_lines(&sk);
+        assert_eq!((first.len(), slot.len()), (14, 3));
+        drive(&mut sk, 3.0).unwrap();
+        assert_shape_of_a_new_offset(&sk, 3.0);
+        let kept: Vec<String> = first.iter().filter(|id| !slot.contains(id)).cloned().collect();
+        let set = |ids: &[String]| ids.iter().cloned().collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(set(&outputs(&sk)), set(&kept), "the spline, the outer lines and the corner arcs stay");
+        assert!(slot.iter().all(|id| sk.curve_index(id).is_none()), "the slot's curves are removed");
+        let settled = sk.clone();
+        sk.refresh_offsets().unwrap();
+        assert_eq!(sk, settled, "a second refresh changes nothing");
+        assert!(sk.points.iter().enumerate().skip(1).all(|(p, _)| sk.curves.iter().any(|c| c.kind.uses(p))), "no point is left over");
+
+        drive(&mut sk, 1.0).unwrap();
+        assert_shape_of_a_new_offset(&sk, 1.0);
+        assert!(kept.iter().all(|id| outputs(&sk).contains(id)), "the curves that stayed keep their ids");
+        assert!(outputs(&sk).iter().all(|id| !slot.contains(id)), "ids of removed curves are not used again");
+        let settled = sk.clone();
+        sk.refresh_offsets().unwrap();
+        assert_eq!(sk, settled);
+    }
+
+    /// #31417: the distance dimension drives the offset after the curve it names is gone.
+    #[test]
+    fn the_offset_dimension_moves_off_a_curve_the_new_distance_removes() {
+        let mut sk = slot_offset(1.0);
+        let wall = slot_lines(&sk)[0].clone();
+        for c in &mut sk.constraints {
+            if let crate::ConstraintKind::OffsetDistance { output, .. } = &mut c.kind {
+                *output = wall.clone();
+            }
+        }
+        drive(&mut sk, 3.0).unwrap();
+        let named = sk.constraints.iter().find_map(|c| match &c.kind {
+            crate::ConstraintKind::OffsetDistance { output, .. } => Some(output.clone()),
+            _ => None,
+        });
+        assert!(named.is_some_and(|id| outputs(&sk).contains(&id)));
+        drive(&mut sk, 1.0).unwrap();
+        assert_shape_of_a_new_offset(&sk, 1.0);
+    }
+
+    /// #31417: a dimension on a curve the new distance removes refuses it, by name.
+    #[test]
+    fn a_dimension_on_a_slot_curve_refuses_the_distance_that_removes_it() {
+        let mut sk = slot_offset(1.0);
+        let wall = slot_lines(&sk)[0].clone();
+        let l = sk.curve_index(&wall).unwrap();
+        let dimension = sk.add_constraint(crate::ConstraintKind::Length { l, value: 9.0 }, None).unwrap();
+        sk.constraints[0].kind.set_value(3.0);
+        let before = sk.clone();
+        let error = sk.refresh_offsets().unwrap_err().to_string();
+        assert!(error.contains("the offset loses") && error.contains(&format!("`{dimension}`")), "{error}");
+        assert_eq!(sk, before);
+    }
+
+    /// #31417: a line drawn from a corner the new distance removes refuses it.
+    #[test]
+    fn a_line_on_a_slot_corner_refuses_the_distance_that_removes_it() {
+        let mut sk = slot_offset(1.0);
+        let corner = sk.points.iter().position(|p| p.pos.dist(Vec2::new(41.0, 9.0)) < 1e-6 || p.pos.dist(Vec2::new(39.0, 9.0)) < 1e-6).unwrap();
+        let far = sk.add_point(Vec2::new(40.0, -30.0), None).unwrap();
+        let n = sk.add_line_pts(corner, far, None).unwrap();
+        let line = sk.curves[n].id.clone();
+        sk.constraints[0].kind.set_value(3.0);
+        let before = sk.clone();
+        let error = sk.refresh_offsets().unwrap_err().to_string();
+        assert!(error.contains("the offset loses") && error.contains(&format!("`{line}`")), "{error}");
+        assert_eq!(sk, before);
+    }
+
+    /// A distance that keeps the slot open keeps every curve.
+    #[test]
+    fn a_slot_chain_offset_keeps_every_id_while_the_slot_stays_open() {
+        let mut sk = slot_offset(1.0);
+        let ids: Vec<String> = sk.curves.iter().map(|c| c.id.clone()).collect();
+        drive(&mut sk, 1.9).unwrap();
+        assert_eq!(sk.curves.iter().map(|c| c.id.clone()).collect::<Vec<_>>(), ids);
+        assert_shape_of_a_new_offset(&sk, 1.9);
+    }
 }

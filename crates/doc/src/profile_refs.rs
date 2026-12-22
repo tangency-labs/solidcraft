@@ -2104,4 +2104,88 @@ mod tests {
         assert!(profile_selection_indices(changed.sketch(feature).unwrap(), &selection).is_err());
         assert!(model.results.last().unwrap().error.is_some());
     }
+
+    /// The 80 x 40 mm slot outline of #31417 offset outwards by 1 mm and driven by its dimension,
+    /// as a solved sketch at `d`.
+    fn slot_offset_at(sketch: &mut Sketch, d: f64) -> SolvedSketch {
+        sketch.constraints[0].kind.set_value(d);
+        sketch.refresh_offsets().unwrap();
+        let mut sketch = sketch.clone();
+        let report = solve(&mut sketch);
+        let profiles = find_profiles(&sketch);
+        SolvedSketch { feature: 1, name: "S".into(), plane: Plane::XY, sketch, report, profiles, profiles_3d: Vec::new(), ends: Default::default() }
+    }
+
+    /// The outline of #31417 with its 4 mm slot ending at height `tip` (below 0: a tab instead),
+    /// and its offset by 1 mm, outwards or inwards.
+    fn slot_offset(tip: f64, inwards: bool) -> Sketch {
+        let mut sk = Sketch::new();
+        let add = |sk: &mut Sketch, x: f64, y: f64| sk.add_point(Vec2::new(x, y), None).unwrap();
+        let top: Vec<usize> = [(0.0, 40.0), (20.0, 44.0), (40.0, 46.0), (60.0, 44.0), (80.0, 40.0)].iter().map(|p| add(&mut sk, p.0, p.1)).collect();
+        let kind =
+            solidcraft_sketch::CurveKind::Spline { pts: top.clone(), control: false, degree: 3, periodic: false, nurbs: None, handles: Vec::new() };
+        let mut order = vec![(sk.add_curve(kind, None).unwrap(), true)];
+        let mut at = top[4];
+        for p in [(80.0, 0.0), (42.0, 0.0), (42.0, tip), (38.0, tip), (38.0, 0.0), (0.0, 0.0)] {
+            let next = add(&mut sk, p.0, p.1);
+            order.push((sk.add_line_pts(at, next, None).unwrap(), true));
+            at = next;
+        }
+        order.push((sk.add_line_pts(at, top[0], None).unwrap(), true));
+        let distance = if inwards { -1.0 } else { 1.0 };
+        let curves = sk.offset_freeform_chain(&order, distance).unwrap();
+        sk.record_freeform_chain_offset(&order, &curves, distance).unwrap();
+        let output = sk.curves[curves[0]].id.clone();
+        sk.add_constraint(solidcraft_sketch::ConstraintKind::OffsetDistance { output, value: 1.0, reverse: inwards }, None).unwrap();
+        sk
+    }
+
+    /// #31417: the ring between an outline and its offset is still picked after the offset is
+    /// rebuilt with other curves, saved as whole boundaries or as the outer loop's curves.
+    #[test]
+    fn a_ring_pick_follows_a_chain_offset_rebuilt_with_other_curves() {
+        let mut sketch = slot_offset(10.0, false);
+        let at_one = slot_offset_at(&mut sketch, 1.0);
+        let ring = at_one.profiles.iter().position(|p| !p.hole_curves.is_empty()).unwrap();
+        let whole = capture_profile_selection(&at_one, &[ring]).unwrap();
+        let outer = solidcraft_sketch::distinct_curves(&at_one.profiles[ring].outer_curves);
+        let curves = ProfileSel::Curves { loops: vec![outer], sides: Vec::new() };
+        for d in [3.0, 1.0] {
+            let now = slot_offset_at(&mut sketch, d);
+            let ring = now.profiles.iter().position(|p| !p.hole_curves.is_empty()).unwrap();
+            for selection in [&whole, &curves] {
+                let (found, _) = profile_selection_indices_lenient(&now, selection).unwrap();
+                assert_eq!(found, vec![ring], "at {d}: {selection:?}");
+            }
+        }
+        // At 3 mm three curves of the pick are gone, and the pick says what it did.
+        let now = slot_offset_at(&mut sketch, 3.0);
+        for selection in [&whole, &curves] {
+            let notes = profile_fallback_notes(&now, selection);
+            assert_eq!(notes.len(), 1, "{selection:?}");
+            assert_eq!(crate::profile_fallback_parts(&notes[0]).map(|note| note.kind), Some(crate::ProfileFallbackKind::SharedCurves));
+            // A command's own check stays exact.
+            assert!(profile_selection_indices(&now, selection).is_err());
+        }
+        // A curve of the pick that is still drawn but off the ring is not this case.
+        let mut wrong = solidcraft_sketch::distinct_curves(&now.profiles.iter().find(|p| !p.hole_curves.is_empty()).unwrap().outer_curves);
+        wrong.push(now.sketch.freeform_chain_offsets[0].sources[0].0.clone());
+        assert!(profile_selection_indices_lenient(&now, &ProfileSel::Curves { loops: vec![wrong], sides: Vec::new() }).is_err());
+    }
+
+    /// #31417: an offset inwards is the hole of the wall it leaves, and the wall stays picked when
+    /// the offset loses the curves of a tab too narrow for the new distance.
+    #[test]
+    fn a_wall_pick_follows_a_hole_whose_chain_offset_is_rebuilt_with_other_curves() {
+        let mut sketch = slot_offset(-10.0, true);
+        let at_one = slot_offset_at(&mut sketch, 1.0);
+        let wall = |ss: &SolvedSketch| ss.profiles.iter().position(|p| !p.hole_curves.is_empty()).unwrap();
+        let whole = capture_profile_selection(&at_one, &[wall(&at_one)]).unwrap();
+        assert!(matches!(whole, ProfileSel::WholeBoundaries { .. }), "{whole:?}");
+        for d in [3.0, 1.0] {
+            let now = slot_offset_at(&mut sketch, d);
+            let (found, notes) = profile_selection_indices_lenient(&now, &whole).unwrap();
+            assert_eq!((found, notes.len()), (vec![wall(&now)], 1), "at {d}: {notes:?}");
+        }
+    }
 }
