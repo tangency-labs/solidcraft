@@ -491,6 +491,63 @@ fn notches_across(outline: &Loop2, origins: RegionOrigins, n: Vec2, s0: f64, ba:
 }
 
 impl SurfaceSheet {
+    /// The free corners of a picked flat panel, for Fillet and Chamfer. A corner runs
+    /// between the panel's two caps and belongs to two of its rim walls. This leaves
+    /// the outline, holes, reliefs and the ends of bends alone, whichever way the
+    /// panel faces. Return the exact interior pick for each edge of the placed body.
+    #[cfg(feature = "solidcore")]
+    pub fn panel_corner_edges(&self, body: &solidcraft_kernel::Body, face: usize) -> Option<Vec<(usize, Vec3)>> {
+        if self.unfolded || self.altered_by.is_some() || self.parts.len() != body.face_count() {
+            return None;
+        }
+        let SheetPart::Cap { panel, surface } = &self.parts.get(face)?.as_ref()?.part else { return None };
+        body.planar_face(face)?;
+        let topology = body.topology();
+        // Converted hole walls can be named Rim too, and a turn in a hole can be
+        // convex on the material side. Only the first loop of each cap is outer.
+        let outer_vertices = |index| {
+            topology
+                .face_edge_loops(index)
+                .and_then(|loops| loops.into_iter().next())
+                .into_iter()
+                .flatten()
+                .filter_map(move |(e, _)| topology.edge_vertices(e as usize))
+                .flatten()
+        };
+        let here: std::collections::HashSet<_> = outer_vertices(face).collect();
+        let there: std::collections::HashSet<_> = self
+            .parts
+            .iter()
+            .enumerate()
+            .filter_map(|(i, part)| {
+                let SheetPart::Cap { panel: other, surface: side } = &part.as_ref()?.part else { return None };
+                (other == panel && side != surface).then_some(i)
+            })
+            .flat_map(outer_vertices)
+            .collect();
+        let rim = |f: u32| {
+            let part = self.parts.get(f as usize).and_then(Option::as_ref);
+            matches!(part.map(|p| &p.part), Some(SheetPart::Rim { panel: owner, .. }) if owner == panel)
+        };
+        // Exclude concave notches and smooth joins. A curved pair of faces can
+        // report several convex spans on the same edge.
+        let query = solidcraft_kernel::query::Query::of(body);
+        let mut corners = Vec::new();
+        for (edge, _) in query.sharp_convex_edges(1e-3, body.tolerance()) {
+            let Some([a, b]) = topology.edge_vertices(edge) else { continue };
+            if (here.contains(&a) && there.contains(&b) || here.contains(&b) && there.contains(&a))
+                && topology.edge_face_pair(edge).is_some_and(|faces| faces.into_iter().all(rim))
+                && query.edge_is_line(edge)
+                && let Ok(Some(point)) = solidcraft_kernel::edge_middle(body, edge)
+            {
+                corners.push((edge, point));
+            }
+        }
+        corners.sort_unstable_by_key(|pick| pick.0);
+        corners.dedup_by_key(|pick| pick.0);
+        Some(corners)
+    }
+
     /// Resolves a central edge name against this body's build provenance.
     pub fn bend_joint_for_edge_name(&self, source: &SheetEdgeName, body: &crate::ModelBody) -> Result<usize> {
         if self.unfolded || self.altered_by.is_some() || self.parts.len() != body.body.face_count() {
@@ -1860,7 +1917,7 @@ impl SurfaceSheet {
         let f = self.fold_setup(a, b, angle, radius, flip)?;
         let n = if stays == FoldSide::Left { f.across } else { -f.across };
         match self.plan_fold(f.i, (&f.place, f.places.as_slice()), (&f.region, &f.cuts), f.line, n, &f.bend, position)? {
-            Ok(plan) => Ok(self.apply_fold(f.i, plan)),
+            Ok(plan) => Ok(self.apply_fold(&f, plan)),
             Err(why) => err(why),
         }
     }
@@ -1892,7 +1949,7 @@ impl SurfaceSheet {
         let stays = if (qn.x - qm.x) * f.across.x + (qn.y - qm.y) * f.across.y > 0.0 { FoldSide::Left } else { FoldSide::Right };
         let n = if stays == FoldSide::Left { f.across } else { -f.across };
         match self.plan_fold(f.i, (&f.place, f.places.as_slice()), (&f.region, &f.cuts), f.line, n, &f.bend, position)? {
-            Ok(plan) => Ok(self.apply_fold(f.i, plan)),
+            Ok(plan) => Ok(self.apply_fold(&f, plan)),
             Err(why) => err(why),
         }
     }
@@ -2046,7 +2103,9 @@ impl SurfaceSheet {
                 _ => None,
             })
             .collect();
-        Ok(FoldSetup { i, place, places: folded.places, region, cuts, line, across: d.perp(), bend, flat_area })
+        let piece =
+            dev.pieces.into_iter().find(|piece| piece.contains(&i)).ok_or_else(|| DocError::Invalid("the panel has no sheet piece".into()))?;
+        Ok(FoldSetup { i, piece, place, places: folded.places, region, cuts, line, across: d.perp(), bend, flat_area })
     }
 
     /// How much of the sheet lies on either side of a fold's line `x · across = from` in its
@@ -2582,6 +2641,23 @@ impl SurfaceSheet {
                 // Where it lies on the sheet's surface.
                 let w = here.point(Vec3::new(c.x, c.y, 0.0));
                 let of = if outline.iter().any(|q| q.dist(c) <= tol) { "the sheet's outline" } else { "a cut-out" };
+                // A chord spanning the opening cannot carry both pieces. Round up
+                // so that moving by the printed distance clears the corner.
+                if cut_outs {
+                    let clearance = (to_stay * 1000.0).ceil() / 1000.0;
+                    let advice = match solidcraft_kernel::affine::region_extent_along(region, n, tol) {
+                        Some((edge, _)) if s0 - clearance > edge + tol => {
+                            format!("To clear the opening, move the fold line at least {clearance:.3} mm toward the side that stays")
+                        }
+                        Some(_) => "There is too little room for the bend between the opening and the fixed edge".to_owned(),
+                        None => "Move the fold line clear of the opening".to_owned(),
+                    };
+                    return format!(
+                        "the bend zone ({ba:.3} mm wide) reaches a corner of {of} at ({:.3}, {:.3}, {:.3}). \
+                         One bend reaches separate pieces on the moving side. {advice}",
+                        w.x, w.y, w.z
+                    );
+                }
                 format!(
                     "the bend zone ({ba:.3} mm wide) reaches a corner of {of} at ({:.3}, {:.3}, {:.3}): \
                      move the fold line at least {to_fold:.3} mm toward the side that folds or {to_stay:.3} mm toward the side that stays",
@@ -3012,7 +3088,8 @@ impl SurfaceSheet {
 
     /// Makes the fold `plan` of panel `i` (see [`SurfaceSheet::add_fold`]). Returns the fold's
     /// first joint.
-    fn apply_fold(&mut self, i: usize, plan: FoldPlan) -> usize {
+    fn apply_fold(&mut self, f: &FoldSetup, plan: FoldPlan) -> usize {
+        let i = f.i;
         let FoldPlan { n, u, s0, ba, stays, stays_origin, moves, cuts, anchors, rips, moved_cuts, recesses, countersinks, loose, beads } = plan;
         let mut rip_origins = self.rip_origin_seeds();
         for (k, on_a, p) in anchors {
@@ -3105,6 +3182,14 @@ impl SurfaceSheet {
             if let Some(place) = self.places.get_mut(p) {
                 *place = None;
             }
+        }
+        // A return fold can carry the base panel with it (#32955). If the piece
+        // has lost its last placement, the stationary part of this panel still
+        // has its original chart. Other pieces have their own placements.
+        if !f.piece.iter().any(|&p| self.places.get(p).is_some_and(Option::is_some))
+            && let Some(place) = self.places.get_mut(i)
+        {
+            *place = Some(f.place);
         }
         j
     }
@@ -4752,6 +4837,7 @@ struct FoldPiece {
 /// panel's flat area.
 struct FoldSetup {
     i: usize,
+    piece: Vec<usize>,
     place: Rigid3,
     places: Vec<Option<Rigid3>>,
     region: Region2,

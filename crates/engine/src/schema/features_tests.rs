@@ -532,7 +532,7 @@ fn strict_keeps_todays_errors() {
         ("solid.thread", json!({"face": [3, 0, 5], "steep_flank": "middle"})),
         ("solid.thread", json!({"face": [3, 0, 5], "steep_flank": "end"})),
         ("solid.thread", json!({"face": [3, 0, 5], "tip": "chamfer"})),
-        ("solid.thread", json!({"face": [3, 0, 5], "tip": "end"})),
+        ("solid.thread", json!({"face": [3, 0, 5], "tip": "middle"})),
         ("solid.thread", json!({"face": [3, 0, 5], "chamfer_angle": 30})),
         ("solid.thread", json!({"face": [3, 0, 5], "ease_in": 1})),
         ("solid.thread", json!({"face": [3, 0, 5], "ease_out": true})),
@@ -2337,6 +2337,17 @@ fn mirror_placements_schema_and_contract_agree() {
         let issues = crate::schema::issues("solid.mirror", &p);
         assert_eq!(issues.is_empty(), takes, "{p}: {issues:?}");
         assert_eq!(conforms(schema, schema, &p), takes, "{p}");
+    }
+}
+
+#[test]
+fn thread_end_chamfer_matches_the_input_schema() {
+    let schema = input_schema_for::<ThreadParams>();
+    let schema = schema.as_value();
+    for (tip, valid) in [("end", true), ("middle", false)] {
+        let p = json!({"face": [3, 0, 5], "designation": "M6", "tip": tip, "offset": 2, "from": [3, 0, 10]});
+        assert_eq!(crate::schema::issues("solid.thread", &p).is_empty(), valid, "{p}");
+        assert_eq!(conforms(schema, schema, &p), valid, "{p}");
     }
 }
 

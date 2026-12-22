@@ -826,6 +826,39 @@ fn an_asme_drawing_saved_by_0_69_0_keeps_its_border_until_asme_is_set_again() {
     near(zones(&mut s, first), wide, 6.0, "the ASME profile set");
 }
 
+/// `asme-tables-0.69.0.sc` was saved by SolidCraft 0.69.0: an ANSI B sheet (431.8 x 279.4 mm) and an
+/// A3 sheet (420 x 297 mm), set to ASME, each with a parts list in the top right corner of its drawing
+/// border and a revision table in the bottom left one. 0.69.0 lays them against a border 10 mm in from
+/// the paper, and its drawing check lists nothing outside a sheet. Opened, the tables stay there. Once
+/// ASME is set again the border moves in by the 5 mm its zone strip gains, and they go with it.
+#[test]
+fn the_tables_of_an_asme_drawing_saved_by_0_69_0_stay_where_they_were() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/asme-tables-0.69.0.sc");
+    let mut s = Session::default();
+    run(&mut s, "doc.open", json!({"path": path}));
+    run(&mut s, "drawing.open", json!({"drawing": "Saved ASME"}));
+    // Each sheet's parts list, by its top right corner, then its revision table, by its bottom left one.
+    let corners = |s: &mut Session| {
+        [("2jhpm46189mzf", false), ("7cn5c88qkage4", true), ("a0014tccqws59", false), ("9xwcygnrayth4", true)].map(|(table, revisions)| {
+            let shown = run(s, "drawing.table.inspect", json!({"table": table}));
+            let [x0, y0, x1, y1]: [f64; 4] = serde_json::from_value(shown["outline_mm"].clone()).unwrap();
+            if revisions { [x0, y0] } else { [x1, y1] }
+        })
+    };
+    let near = |got: [[f64; 2]; 4], want: [[f64; 2]; 4], what: &str| {
+        assert!(got.iter().flatten().zip(want.iter().flatten()).all(|(g, w)| (g - w).abs() < 1e-9), "{what}: {got:?}");
+    };
+    let saved = [[421.8, 269.4], [10.0, 10.0], [410.0, 287.0], [10.0, 10.0]];
+    near(corners(&mut s), saved, "opened");
+    let counts = run(&mut s, "drawing.check", json!({}))["counts"].clone();
+    assert_eq!(counts, json!([{"count": 15, "kind": "empty_field"}, {"count": 2, "kind": "not_ballooned"}]), "as 0.69.0 counts them");
+
+    run(&mut s, "drawing.gdt.standard", json!({"standard": "asme"}));
+    near(corners(&mut s), [[416.8, 264.4], [15.0, 15.0], [405.0, 282.0], [15.0, 15.0]], "ASME set again");
+    run(&mut s, "edit.undo", json!({}));
+    near(corners(&mut s), saved, "undone");
+}
+
 /// A view in `visible_hidden` is drawn as its snapshot is, its hidden lines dashed under its outline,
 /// and a sheet's provider sees the style's change as any other's: the last lines show until the view
 /// is drawn again, and it ends at the built scene. The pocket is 40 x 10 mm into the back face, so
