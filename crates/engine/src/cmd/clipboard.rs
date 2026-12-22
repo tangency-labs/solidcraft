@@ -107,7 +107,8 @@ pub(in crate::cmd) struct Turned {
 /// copied stays, one on a copied face follows it along its normal only. An axis whose profile has
 /// no result is left as it is.
 pub(in crate::cmd) fn keep_axes_with_profiles(s: &mut Session, turned: &[Turned]) {
-    // A profile can lie on what an earlier one of these makes, so what a pass changes can move it.
+    // A profile can lie on what one of these makes, so what a pass changes can move it. It only lies
+    // on what comes before it: each pass settles one more of them at least, and the last changes none.
     for _ in 0..=turned.len() {
         let changed: Vec<(u64, AxisRef)> = {
             let (placed, state) = (s.design_document(), s.model.state());
@@ -1571,6 +1572,53 @@ mod tests {
                 assert_moved(first, feature_bounds(&s, pasted[3]), by, &format!("{command} pasted by {translate:?}"));
             }
         }
+    }
+
+    /// Pasted with its body into a component that stands turned and away, a sketch on a face does
+    /// not stay where it was in the world. Its axis goes with it.
+    #[test]
+    fn a_pasted_axis_goes_with_a_sketch_on_a_copied_face_into_a_turned_component() {
+        for axis in [json!("Y"), json!({"origin": [0, 0, 0], "dir": [0, 1, 0]})] {
+            let mut s = Session::default();
+            run(&mut s, "solid.box", json!({"length": 40, "width": 10, "height": 10, "name": "Base", "body_name": "Plate"}));
+            let params = json!({"sketch": "Profile", "operation": "new", "name": "Turn"});
+            let turn = turned_circle(&mut s, json!({"face": [15, 5, 0]}), "solid.revolve", params, &axis);
+            let first = feature_bounds(&s, turn);
+            let made = run(&mut s, "component.create", json!({"name": "A", "activate": false}));
+            let (a, at) = (made["component"].as_u64().unwrap(), made["occurrence"].as_u64().unwrap());
+            run(&mut s, "occurrence.ground", json!({"occurrence": at, "grounded": false}));
+            run(&mut s, "occurrence.move", json!({"occurrence": at, "translate": [100, 0, 0], "axis": [0, 0, 1], "angle": "90 deg"}));
+            let pasted = copy_paste(&mut s, &["Base", "Profile", "Turn"], json!({"component": a, "component_path": [at]}));
+            assert_moved(first, feature_bounds(&s, pasted[2]), [0.0, -100.0, 0.0], &axis.to_string());
+        }
+    }
+
+    /// A coil with no sketch has only its axis to place it: a fixed one goes with the paste.
+    #[test]
+    fn a_pasted_coil_without_a_sketch_goes_with_the_paste() {
+        let mut s = Session::default();
+        let coil = json!({"axis": {"type": "world", "axis": "Z"}, "diameter": 20, "section_size": 2, "pitch": 5, "revolutions": 2, "name": "Spring"});
+        let spring = run(&mut s, "solid.coil", coil)["feature"].as_u64().unwrap();
+        let first = feature_bounds(&s, spring);
+        let pasted = copy_paste(&mut s, &["Spring"], json!({"translate": [100, 0, 0]}))[0];
+        assert_moved(first, feature_bounds(&s, pasted), [100.0, 0.0, 0.0], "a coil without a sketch");
+    }
+
+    /// A quarter ring's end face lies on its axis, so a sketch on that face is where it belongs only
+    /// once the axis is: the second revolve follows the first.
+    #[test]
+    fn a_pasted_revolve_on_the_end_face_of_another_follows_it() {
+        let mut s = Session::default();
+        let quarter = json!({"sketch": "Profile", "name": "Quarter", "angle": "90 deg"});
+        let quarter = turned_profile(&mut s, "XY", "solid.revolve", quarter, json!("Y"));
+        run(&mut s, "sketch.create", json!({"plane": {"face": [0, 5, 15]}, "name": "Second"}));
+        run(&mut s, "sketch.circle.center", json!({"center": [15, 5], "radius": 1}));
+        run(&mut s, "sketch.finish", json!({}));
+        let turn = run(&mut s, "solid.revolve", json!({"sketch": "Second", "axis": "Y", "operation": "new", "name": "Turn"}));
+        let first = [feature_bounds(&s, quarter), feature_bounds(&s, turn["feature"].as_u64().unwrap())];
+        let pasted = copy_paste(&mut s, &["Profile", "Quarter", "Second", "Turn"], json!({"translate": [100, 0, 0]}));
+        assert_moved(first[0], feature_bounds(&s, pasted[1]), [100.0, 0.0, 0.0], "the quarter ring");
+        assert_moved(first[1], feature_bounds(&s, pasted[3]), [100.0, 0.0, 0.0], "the ring on its end face");
     }
 
     /// Pasted with a move but without its profile, a revolve or coil keeps its shape: the profile
