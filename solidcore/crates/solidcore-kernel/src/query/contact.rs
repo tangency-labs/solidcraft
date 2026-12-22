@@ -36,7 +36,9 @@
 
 use crate::blend::fillet_section::interval::Ivl;
 use crate::math::det;
+use cad_geom::affine::{recenter_pair, translated_point, Matrix};
 use cad_geom::interval::{round_down, round_up, Interval};
+use cad_geom::Aabb3;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BinaryHeap};
 
@@ -50,7 +52,7 @@ use crate::geom::vector2d::Point2;
 use crate::intersect::point_class::{PointClassType, PointClassification};
 use crate::kernel::Kernel;
 use crate::mass::integrator::properties::{no_unsure_region, region_material};
-use crate::math::{Point3, Vec3};
+use crate::math::{Point3, Transform, Vec3};
 use crate::query::api_queries::{
     brep_ray_box, edge_closest_point, face_bounding_box, face_classify_uv, surface_closest_point,
 };
@@ -69,6 +71,7 @@ use crate::topology::{edge, edgeuse::p1 as eu1, loopuse, Brep, EdgeuseId, FaceId
 use crate::{EntityRef, Result, SolidError};
 
 const OP: &str = "query::contact::meets";
+const SOLID_GAP: &str = "query::contact::solid_gap";
 
 /// The most piece pairs made for a distance-reporting answer.
 pub const MAX_PAIRS: usize = 1 << 16;
@@ -94,6 +97,127 @@ pub struct Contact {
     pub upper: f64,
     /// Two points, one on each boundary, `upper` apart.
     pub witness: Option<[Point3; 2]>,
+}
+
+/// A reported gap and its two witness points in the caller's coordinates.
+pub struct PlacedGap {
+    /// Distance at the requested precision and inclusive cutoff.
+    pub distance: f64,
+    /// The two witness points in operand order.
+    pub witness: [[f64; 3]; 2],
+}
+
+/// The common local frame and rounding allowance for a placed gap query.
+pub struct GapPlacement {
+    /// The two body placements, relative to the first translation.
+    pub frames: [Matrix; 2],
+    /// Maximum width of the local solid gap search.
+    pub width: f64,
+    /// Cutoff for the local search, including placement rounding.
+    pub cutoff: f64,
+    origin: [f64; 3],
+    rounding: f64,
+    precision: f64,
+    world_cutoff: f64,
+}
+
+impl GapPlacement {
+    /// Prepare a gap query at the given world precision and cutoff.
+    ///
+    /// # Errors
+    /// Invalid frames or precision too small for the rounding of the relative translation.
+    pub fn new(a: &Matrix, b: &Matrix, precision: f64, cutoff: f64) -> Result<Self> {
+        let (frames, rounding) = recenter_pair(a, b)
+            .map_err(|_| SolidError::invalid_input(SOLID_GAP, "invalid placements"))?;
+        let width = if rounding == 0.0 {
+            precision
+        } else {
+            round_down(precision - 2.0 * rounding)
+        };
+        if !(width.is_finite() && width > 0.0 && cutoff >= 0.0) {
+            return Err(SolidError::invalid_input(
+                SOLID_GAP,
+                "insufficient precision or negative cutoff",
+            ));
+        }
+        let [x, y, z, _] = a[3];
+        Ok(Self {
+            frames,
+            width,
+            cutoff: if rounding > 0.0 && cutoff.is_finite() {
+                round_up(cutoff + rounding)
+            } else {
+                cutoff
+            },
+            origin: [x, y, z],
+            rounding,
+            precision,
+            world_cutoff: cutoff,
+        })
+    }
+
+    /// Whether the placed boxes, each widened for its body's tolerance, prove
+    /// that the gap exceeds the cutoff.
+    ///
+    /// # Errors
+    /// An invalid transformed box.
+    pub fn boxes_apart(&self, a: (Aabb3, f64), b: (Aabb3, f64)) -> Result<bool> {
+        let placed = |(bb, tolerance): (Aabb3, f64), frame: &Matrix| -> Result<Aabb3> {
+            let bb = bb.inflated_outward(2.0 * tolerance);
+            let (lo, hi) = Transform { m: *frame }.transformed_box(
+                Point3::new(bb.min.x, bb.min.y, bb.min.z),
+                Point3::new(bb.max.x, bb.max.y, bb.max.z),
+            );
+            let (min, max) = (lo.to_array().into(), hi.to_array().into());
+            let bb = Aabb3 { min, max };
+            if bb.is_empty() || !(bb.min.is_finite() && bb.max.is_finite()) {
+                return Err(SolidError::invalid_input(SOLID_GAP, "invalid gap box"));
+            }
+            Ok(bb)
+        };
+        Ok(self.world_cutoff.is_finite()
+            && !placed(a, &self.frames[0])?
+                .inflated_outward(self.world_cutoff)
+                .meets(&placed(b, &self.frames[1])?.inflated_outward(self.rounding)))
+    }
+
+    /// Read the local gap at the world cutoff and restore its world witness points.
+    /// A gap straddling the cutoff within the rounding allowance is reported at the cutoff.
+    ///
+    /// # Errors
+    /// Returns the bracket when the gap remains undecided at the requested precision.
+    pub fn answer(&self, gap: Contact) -> std::result::Result<Option<PlacedGap>, [f64; 2]> {
+        if gap.verdict == Verdict::No {
+            return Ok(None);
+        }
+        let mut bound = Interval {
+            lo: gap.lower,
+            hi: gap.upper,
+        };
+        if self.rounding > 0.0 {
+            bound = bound.add(Interval {
+                lo: -self.rounding,
+                hi: self.rounding,
+            });
+        }
+        if bound.lo > self.world_cutoff {
+            return Ok(None);
+        }
+        let Some(at) = gap.witness.filter(|_| {
+            gap.verdict == Verdict::Yes && round_up(bound.hi - bound.lo) <= self.precision
+        }) else {
+            return Err([bound.lo, bound.hi]);
+        };
+        let distance = if bound.lo <= 0.0 && bound.hi <= self.precision {
+            0.0
+        } else {
+            bound.hi.min(self.world_cutoff)
+        };
+        Ok(Some(PlacedGap {
+            distance,
+            witness: at.map(|point| translated_point(point.to_array(), self.origin)),
+        }))
+    }
 }
 
 /// A face's pieces and what decides whether a piece is on it.
@@ -1122,14 +1246,13 @@ pub fn solid_gap(
     width: f64,
     cutoff: f64,
 ) -> Result<Contact> {
-    const CALL: &str = "query::contact::solid_gap";
     if !(width.is_finite() && width > 0.0 && cutoff >= 0.0) {
         return Err(SolidError::invalid_input(
-            CALL,
+            SOLID_GAP,
             "a gap needs a positive width and a non-negative cutoff",
         ));
     }
-    k.check_cancelled(CALL)?;
+    k.check_cancelled(SOLID_GAP)?;
     let _exact = NetScope::exact(k);
     // The face boxes used to choose an origin can miss the interior of a
     // ruled face. Only the enclosing ray boxes can rule out containment.
@@ -1152,8 +1275,8 @@ pub fn solid_gap(
         cutoff
     };
     let origin = box_pair_origin(a_box, b_box);
-    let pa = Prepared::prepare(k, a, origin, false, Some(CALL))?;
-    let pb = Prepared::prepare(k, b, origin, false, Some(CALL))?;
+    let pa = Prepared::prepare(k, a, origin, false, Some(SOLID_GAP))?;
+    let pb = Prepared::prepare(k, b, origin, false, Some(SOLID_GAP))?;
     let stop = |lower: f64, upper: f64| {
         lower > cutoff || (upper.is_finite() && upper <= limit && round_up(upper - lower) <= width)
     };

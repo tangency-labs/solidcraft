@@ -830,7 +830,9 @@ pub fn solid_gap_at(
         let placement = solidcore_ops::contact::GapPlacement::new(frame_a, frame_b, precision, cutoff)
             .map_err(|_| KernelError::Invalid("a gap needs valid placements, sufficient precision and a non-negative cutoff".into()))?;
         if cutoff.is_finite()
-            && placement.boxes_apart((a.exact_bounds()?, a.tolerance()), (b.exact_bounds()?, b.tolerance())).map_err(|e| failed(&e))?
+            && placement
+                .boxes_apart((a.exact_bounds()?, a.tolerance()), (b.exact_bounds()?, b.tolerance()))
+                .map_err(|e| KernelError::Failed(format!("measure: {e}")))?
         {
             return Ok(BodyGap::Apart);
         }
@@ -843,17 +845,11 @@ pub fn solid_gap_at(
         let (Some(a), Some(b)) = (exact_body(&a)?, exact_body(&b)?) else {
             return Err(KernelError::Invalid("a solid gap requires two B-rep bodies".into()));
         };
-        let gap = match a.0.solid_gap(&b.0, placement.width, placement.cutoff, remaining) {
-            Ok(Some(gap)) => gap,
-            Ok(None) => return Ok(BodyGap::Apart),
-            Err(solidcore_ops::Error::ContactUndecided { .. } | solidcore_ops::Error::OutOfFuel { .. }) => return Ok(BodyGap::WorkLimit),
-            Err(solidcore_ops::Error::Cancelled) => return Err(KernelError::Stopped("gap measurement cancelled".into())),
-            Err(e) => return Err(failed(&e)),
-        };
-        match placement.answer(gap) {
-            Ok(Some((distance, at))) => Ok(BodyGap::Within { distance, at: at.map(Vec3::from) }),
+        match a.0.solid_gap(&b.0, &placement, remaining) {
+            Ok(Some(gap)) => Ok(BodyGap::Within { distance: gap.distance, at: gap.witness.map(Vec3::from) }),
             Ok(None) => Ok(BodyGap::Apart),
-            Err(solidcore_ops::Error::ContactUndecided { .. }) => Ok(BodyGap::WorkLimit),
+            Err(solidcore_ops::Error::ContactUndecided { .. } | solidcore_ops::Error::OutOfFuel { .. }) => Ok(BodyGap::WorkLimit),
+            Err(solidcore_ops::Error::Cancelled) => Err(KernelError::Stopped("gap measurement cancelled".into())),
             Err(e) => Err(failed(&e)),
         }
     })
