@@ -38,5 +38,9 @@
   "zh": {
     "ui.send_separate_objects": "每个实体作为单独的对象",
     "ui.send_separate_objects_help": "切片软件将每个实体作为单独的对象接收，可分别摆放。关闭：一个组件的实体保持为一个对象，彼此位置不变。"
+  },
+  "ko": {
+    "ui.send_separate_objects": "각 바디를 개별 객체로",
+    "ui.send_separate_objects_help": "슬라이서가 각 바디를 개별 객체로 받아 따로 배치할 수 있습니다. 끄면: 한 구성 요소의 바디는 서로의 위치를 유지한 채 하나의 객체로 남습니다."
   }
 }
