@@ -1727,3 +1727,51 @@ fn uneven_curvature_rounds_saved_by_0_69_0_are_said_and_rebuild_even() {
     assert!((rebuilt[0] - rebuilt[1]).abs() < 1e-6 * rebuilt[1], "mirror images: {rebuilt:?}");
     assert!((rebuilt[0] - saved[0]).abs() < 1e-3, "the even one was right: {rebuilt:?}");
 }
+
+/// `chamfer-into-a-slanted-rounded-end-0.69.0.sc` was saved by SolidCraft 0.69.0 (#36730): a bar 16
+/// wide, its top one spline that is flat for the first 8.8 and then bends up, its end cut 3 degrees
+/// off square and rounded 2 along the top, and the straight edge beside the flat part chamfered 0.4,
+/// running on round the end. 0.69.0 took the offset the end's upright edge needs all along it and
+/// cut 0.444 deep, 2.285 mm3 in all. Opened now (the blend family's pending result version), B is
+/// said to have come out differently and is kept as saved; Undo shows the rebuilt one.
+///
+/// Its chamfer takes what the same chamfer takes from the same bar with its top drawn as two
+/// curves, a line and the spline's second half (its Bezier points from the knot at 0.5, the middle
+/// of its second and third points): the face beside the edge is flat there, and 0.69.0 sized that
+/// one right, 2.1207.
+#[test]
+fn a_chamfer_into_a_slanted_rounded_end_saved_too_big_by_0_69_0_is_said_and_rebuilds_to_size() {
+    let mut two = Session::default();
+    let lean = 30.0 * 3.0_f64.to_radians().det_tan();
+    for (command, params) in [
+        ("sketch.create", json!({"plane": {"origin": [-20, 0, 0], "x_dir": [0, 1, 0], "y_dir": [0, 0, 1]}, "name": "S0"})),
+        ("sketch.line", json!({"points": [[-8, 8], [0.7925, 8]]})),
+        ("sketch.spline.control_point", json!({"points": [[0.7925, 8], [5.271, 8], [8, 11]], "degree": 2})),
+        ("sketch.line", json!({"points": [[8, 11], [8, 0], [-8, 0], [-8, 8]]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "S0", "distance": 40, "operation": "new", "body_name": "B"})),
+        ("sketch.create", json!({"plane": {"origin": [0, 0, -5], "x_dir": [1, 0, 0], "y_dir": [0, 1, 0]}, "name": "E"})),
+        ("sketch.line", json!({"points": [[-lean, -30], [60, -30], [60, 30], [lean, 30], [-lean, -30]]})),
+        ("sketch.finish", json!({})),
+        ("solid.extrude", json!({"sketch": "E", "distance": 40, "operation": "cut"})),
+        ("solid.fillet", json!({"edges": [[-0.19102, -3.644875, 8.0]], "radius": 2})),
+    ] {
+        run(&mut two, command, params);
+    }
+    let before = volume(&mut two);
+    run(&mut two, "solid.chamfer", json!({"edges": [[-10, -8, 8]], "distance": 0.4}));
+    let want = volume(&mut two);
+    assert!((before - want - 2.1207).abs() < 1e-3, "the two curves' chamfer takes {}", before - want);
+
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/tests/fixtures/chamfer-into-a-slanted-rounded-end-0.69.0.sc");
+    let mut s = Session { open_stale: Some(Box::new(|_| panic!("nothing view-only is shown"))), ..Session::default() };
+    run(&mut s, "doc.open", json!({"path": path}));
+    let saved = 2672.3572841679143;
+    assert!(rel(volume(&mut s), saved) < 1e-9, "shown as 0.69.0 saved it");
+    let said = s.settle_recheck(true).join(" ");
+    assert!(said.contains("B came out differently") && said.contains("Undo shows the rebuilt one"), "{said}");
+    assert!(rel(volume(&mut s), saved) < 1e-9, "kept as 0.69.0 saved it");
+    run(&mut s, "edit.undo", json!({}));
+    let got = volume(&mut s);
+    assert!((got - want).abs() < 1e-5, "{got}, not {want}");
+}

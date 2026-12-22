@@ -4199,7 +4199,20 @@ impl super::p1::LinearCrossSectionFsg {
         else {
             return Ok(None);
         };
-        let rolled = [rolled_on(o1), rolled_on(o2)];
+        // a round's face, for a chamfer held at every station only: its net, where that lies
+        // within the tolerance of the round (the certificate encloses no chord on a round by its
+        // definition). There is no other way to build that chamfer (`NetNotCertified`), and one of
+        // one offset beside a round is built as before
+        let held = ball
+            .chamfer
+            .and_then(ChamferDefinition::station_setbacks)
+            .is_some();
+        let rolled = [rolled_on(o1), rolled_on(o2)].map(|face| match face.kind() {
+            SurfaceKind::ProceduralBlend(round) if held && round.def.bound <= approx_tol_3d => {
+                std::borrow::Cow::Owned(Surface::from(round.net.clone()))
+            }
+            _ => face,
+        });
         let bases = [rolled[0].as_ref(), rolled[1].as_ref()];
         let mut planes = true;
         for b in bases {
