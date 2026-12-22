@@ -50,7 +50,7 @@ use std::rc::Rc;
 use crate::error::{Result, SolidError};
 use crate::geom::certified::next_up;
 use crate::geom::extent2d::Extent2d;
-use crate::kernel::Kernel;
+use crate::kernel::{ContactReading, Kernel};
 use crate::math::{Point2, Vec3, BIG_DOUBLE, PI};
 use crate::nurbs::b_spline_surface_n_lib::p2::EvaluateFlags;
 use crate::nurbs::knots::Side;
@@ -1226,6 +1226,69 @@ impl<'a> TangentTracer<'a> {
             .any(|((&a, &b), &c)| a && b && c))
     }
 
+    /// Not the fork's (#33606): whether the contact around `p`, where every direction reads as
+    /// coincident, is read as a line along which the surfaces touch. Surfaces that do not part
+    /// within `r` ([`Self::parts_within`]) coincide. Where they do, the kernel's
+    /// [`ContactReading`] decides; [`ContactReading::Measured`] by
+    /// [`Self::touches_in_higher_order`], and notes the answer.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::Cancelled`] (and `OutOfFuel`) from the evaluations and the drops.
+    fn reads_as_touching(&self, k: &Kernel, p: &TcPt, e1: Vec3, e2: Vec3, r: f64) -> Result<bool> {
+        if !self.parts_within(k, p, e1, e2, r)? {
+            return Ok(false);
+        }
+        let contacts = k.contact_readings();
+        match contacts.reading() {
+            ContactReading::Coincident => Ok(false),
+            ContactReading::Touching => Ok(true),
+            ContactReading::Measured => {
+                let touching = self.touches_in_higher_order(k, p, e1, e2, r)?;
+                contacts.note(touching);
+                Ok(touching)
+            }
+        }
+    }
+
+    /// Not the fork's (#33606): whether the first surface, stepped from `p` by `r` both ways
+    /// along some direction of the plane of `e1` and `e2` (unit, across the normal), lies
+    /// farther than the tolerance from the second surface on both sides.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::Cancelled`] (and `OutOfFuel`) from the evaluations and the drops.
+    fn parts_within(&self, k: &Kernel, p: &TcPt, e1: Vec3, e2: Vec3, r: f64) -> Result<bool> {
+        for d in probe_lines(e1, e2) {
+            if self.gaps_beside(k, p, d, r, self.tol)?.is_some() {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Not the fork's (#36480): the signed gaps ([`Self::gap_along`]) at `r` from `p` along `d`
+    /// and against it, where both are larger than `least`.
+    ///
+    /// # Errors
+    ///
+    /// [`SolidError::Cancelled`] (and `OutOfFuel`) from the evaluations and the drops.
+    fn gaps_beside(
+        &self,
+        k: &Kernel,
+        p: &TcPt,
+        d: Vec3,
+        r: f64,
+        least: f64,
+    ) -> Result<Option<(f64, f64)>> {
+        let beyond = |g: &f64| g.abs() > least;
+        let Some(ahead) = self.gap_along(k, p, d, r)?.filter(beyond) else {
+            return Ok(None);
+        };
+        let behind = self.gap_along(k, p, d * -1.0, r)?.filter(beyond);
+        Ok(behind.map(|behind| (ahead, behind)))
+    }
+
     /// Not the fork's (#33606): whether the surfaces touch around `p` in a contact of higher
     /// order, from their gaps at `r`, `r / 4` and `r / 16` both ways along some direction of
     /// the plane of `e1` and `e2` (unit, across the normal). At such a contact the gap passes
@@ -1235,7 +1298,9 @@ impl<'a> TangentTracer<'a> {
     /// spline that runs along a plane for some spans and then leaves it, #36480) pass the
     /// tolerance within `r` too, but meet all across the coincident region
     /// ([`Self::meets_twice`]); of a surface fitted to the other within the tolerance the gap
-    /// does not fall. Only steps that stay inside the first surface's domain and drop inside
+    /// does not fall. A surface that goes through the other, on one side of it ahead and on the
+    /// other side behind, crosses it once however flat it runs on the way, so it reads as a
+    /// line too. Only steps that stay inside the first surface's domain and drop inside
     /// the second's count: a step past the end of a coincident region parts from it on one
     /// side, at the edge of a domain.
     ///
@@ -1252,29 +1317,28 @@ impl<'a> TangentTracer<'a> {
     ) -> Result<bool> {
         // the rounding of a gap between two points of the model's size
         let floor = gamma(64) * (len(p.p) + self.size);
-        for jj in 0..PROBE_DIRS / 2 {
-            let th = 2.0 * PI * f64::from(jj) / f64::from(PROBE_DIRS);
-            let d = e1 * det::cos(th) + e2 * det::sin(th);
+        for d in probe_lines(e1, e2) {
             // the products of the two sides' gaps, from the farthest pair to the nearest
-            let mut products = [0.0_f64; 3];
-            let mut counted = true;
-            for (product, s) in products.iter_mut().zip([r, r / 4.0, r / 16.0]) {
-                let least = if s < r { floor } else { self.tol };
-                let (Some(ahead), Some(behind)) = (
-                    self.gap_along(k, p, d, s)?.filter(|&g| g > least),
-                    self.gap_along(k, p, d * -1.0, s)?.filter(|&g| g > least),
-                ) else {
-                    counted = false;
-                    break;
-                };
-                *product = ahead * behind;
+            let Some((ahead, behind)) = self.gaps_beside(k, p, d, r, self.tol)? else {
+                continue;
+            };
+            let far = ahead * behind;
+            if far < 0.0 {
+                return Ok(true);
             }
+            let Some((ahead, behind)) = self.gaps_beside(k, p, d, r / 4.0, floor)? else {
+                continue;
+            };
+            let mid = (ahead * behind).abs();
+            let Some((ahead, behind)) = self.gaps_beside(k, p, d, r / 16.0, floor)? else {
+                continue;
+            };
+            let near = (ahead * behind).abs();
             // the gap's fall from `r` to `r / 4` and on to `r / 16`, the mean of the two sides,
             // so that a point a little off the contact changes it only in the second degree
-            let [far, mid, near] = products;
             let (outer, inner) = ((mid / far).sqrt(), (near / mid).sqrt());
             // (4^-2.5: the third power falls to 1/64)
-            if !counted || inner >= 1.0 / 32.0 {
+            if inner >= 1.0 / 32.0 {
                 continue;
             }
             // Towards the edge of a coincident region the fall steepens without bound; at a
@@ -1315,7 +1379,8 @@ impl<'a> TangentTracer<'a> {
     ) -> Result<bool> {
         let meets = |s: f64| -> Result<usize> {
             Ok(usize::from(
-                self.gap_along(k, p, d, s)?.is_some_and(|g| g <= floor),
+                self.gap_along(k, p, d, s)?
+                    .is_some_and(|g| g.abs() <= floor),
             ))
         };
         let mut met = meets(0.0)?;
@@ -1328,7 +1393,8 @@ impl<'a> TangentTracer<'a> {
     }
 
     /// Not the fork's (#33606): for [`Self::touches_in_higher_order`], how far the first
-    /// surface stepped from `p` by `r` along `d` lies from the second; `None` where the step
+    /// surface stepped from `p` by `r` along `d` lies from the second, negative on the side
+    /// against the normal at `p`; `None` where the step
     /// leaves the first surface's domain, its point or drop cannot be made, or the drop lands
     /// on the second surface's domain edge, or an evaluation or the drop fails (main's probe
     /// read the point as coincident without them, #35153).
@@ -1370,7 +1436,14 @@ impl<'a> TangentTracer<'a> {
         if !drop.success || dom_b.is_point_on_boundary(drop.result_uv, edge).0 {
             return Ok(None);
         }
-        Ok(Some(drop.gap))
+        let Some(foot) = unless_cancelled(other.evaluate_point(k, drop.result_uv))? else {
+            return Ok(None);
+        };
+        Ok(Some(if (q - foot).dot(p.n) < 0.0 {
+            -drop.gap
+        } else {
+            drop.gap
+        }))
     }
 
     /// `Probe`: the tangent-plane directions in which the contact continues from `p`
@@ -1432,7 +1505,7 @@ impl<'a> TangentTracer<'a> {
         // it and the point reads as coincident. A coincident region stays coincident at a
         // larger radius; a high-order contact does not: the radius grows fourfold, up to
         // three times, while the probe reads coincidence, where the surfaces' gap within the
-        // largest radius is a high-order contact's ([`Self::touches_in_higher_order`]).
+        // largest radius is a high-order contact's ([`Self::reads_as_touching`]).
         let mut r = 2e-3 * self.size;
         let mut hits: Vec<Vec3> = Vec::new();
         let was_higher_order = self.higher_order.get();
@@ -1452,9 +1525,7 @@ impl<'a> TangentTracer<'a> {
             }
             // a coincident region, even one narrower than the largest radius, has no gap that
             // grows from `p` in both directions; a contact of higher order has
-            if attempt == 3
-                || (attempt == 0 && !self.touches_in_higher_order(k, p, e1, e2, 64.0 * r)?)
-            {
+            if attempt == 3 || (attempt == 0 && !self.reads_as_touching(k, p, e1, e2, 64.0 * r)?) {
                 return Ok(-1);
             }
             self.higher_order.set(true);
@@ -1641,6 +1712,15 @@ pub(crate) fn tc_tangents(c: &[TcPt], closed: bool) -> Result<(Vec<Vec3>, Vec<f6
     Ok((tan, fd))
 }
 
+/// Unit directions of the plane of `e1` and `e2`, one for each line through a point that
+/// [`TangentTracer::probe`] looks along.
+fn probe_lines(e1: Vec3, e2: Vec3) -> impl Iterator<Item = Vec3> {
+    (0..PROBE_DIRS / 2).map(move |jj| {
+        let th = 2.0 * PI * f64::from(jj) / f64::from(PROBE_DIRS);
+        e1 * det::cos(th) + e2 * det::sin(th)
+    })
+}
+
 /// `r`, with any error but a cancellation (or `OutOfFuel`) as `None`.
 fn unless_cancelled<T>(r: Result<T>) -> Result<Option<T>> {
     match r {
@@ -1654,6 +1734,7 @@ fn unless_cancelled<T>(r: Result<T>) -> Result<Option<T>> {
 mod tests {
     use super::*;
     use crate::geom::axis2_placement::Axis2Placement;
+    use crate::kernel::ContactReadings;
     use crate::nurbs::b_spline_surface::BSplineSurface;
     use crate::nurbs::math::CPoint;
     use crate::nurbs::srf_basic::Surface as NurbSurface;
@@ -1764,9 +1845,10 @@ mod tests {
     }
 
     /// The tangential mode's probe where `strip` meets the plane `z = 0` at the origin, in
-    /// both orders of the pair.
-    fn probes_at_origin(strip: &Surface) -> [(i32, bool); 2] {
-        let k = Kernel::default();
+    /// both orders of the pair, on a kernel reading contacts by `readings`.
+    fn probes_read(strip: &Surface, readings: &ContactReadings) -> [(i32, bool); 2] {
+        let mut k = Kernel::default();
+        k.set_contact_readings(readings.clone());
         let plane = plane_at(0.0, 0.0);
         [
             ([strip, &plane], [0.0, 0.5, 0.0, 0.0]),
@@ -1794,10 +1876,64 @@ mod tests {
         })
     }
 
+    /// [`probes_read`] by the gap's measure.
+    fn probes_at_origin(strip: &Surface) -> [(i32, bool); 2] {
+        probes_read(strip, &ContactReadings::default())
+    }
+
+    /// A cubic strip flat over `|x| <= w / 2`, its two ends at the heights `ends`.
+    fn flat_strip(w: f64, ends: [f64; 2]) -> Surface {
+        let h = w / 2.0;
+        let knots = [-1.0, -1.0, -1.0, -1.0, -0.6, -h, h, 0.6, 1.0, 1.0, 1.0, 1.0];
+        let [a, b] = ends;
+        strip(3, &knots, &[a, a, 0.0, 0.0, 0.0, 0.0, b, b])
+    }
+
+    /// #36480: a contact one reading may get wrong can be read the other way, and the record
+    /// names the readings that differ from what was measured. Where the surfaces do not part
+    /// (a strip flat past the largest radius, 0.256) no contact is in doubt.
+    #[test]
+    fn a_contact_in_doubt_can_be_read_either_way() {
+        use ContactReading::{Coincident, Measured, Touching};
+        // whether the probe looked for a line past its first radius, in both orders of the pair
+        const LINE: [bool; 2] = [true; 2];
+        const REGION: [bool; 2] = [false; 2];
+        let quartic = strip(
+            4,
+            &[-1.0, -1.0, -1.0, -1.0, -1.0, 1.0, 1.0, 1.0, 1.0, 1.0],
+            &[1.0, -1.0, 1.0, -1.0, 1.0],
+        );
+        let read = |s: &Surface, by| {
+            let readings = ContactReadings::by(by);
+            let looked = probes_read(s, &readings).map(|(_, higher_order)| higher_order);
+            (looked, readings.others().collect::<Vec<_>>())
+        };
+        for (what, s, measured, other) in [
+            ("x^4", &quartic, LINE, Coincident),
+            ("a strip", &flat_strip(0.1, [1.0, 1.0]), REGION, Touching),
+            (
+                "a crossing",
+                &flat_strip(0.1, [1.0, -1.0]),
+                LINE,
+                Coincident,
+            ),
+        ] {
+            assert_eq!(read(s, Measured), (measured, vec![other]), "{what}");
+            assert_eq!(read(s, Coincident), (REGION, Vec::new()), "{what}");
+            assert_eq!(read(s, Touching), (LINE, Vec::new()), "{what}");
+        }
+        let wide = flat_strip(0.6, [1.0, 1.0]);
+        for by in [Measured, Coincident, Touching] {
+            assert_eq!(read(&wide, by), (REGION, Vec::new()), "{by:?}");
+        }
+    }
+
     /// #36480: a cubic strip that lies in the plane for `|x| <= w / 2` (the four control
     /// heights of that span are 0) and leaves it on both sides with equal curvature
     /// coincides with it at the origin, also where that span is narrower than the probe's
     /// largest radius (0.256) or its smallest (0.004): it was read as touching along a line.
+    /// One that leaves the plane upwards on one side and downwards on the other crosses it
+    /// once, and is read as a line is.
     /// `z = x^4`, `z = x^6` and the rational `z = x^4 / (1 + 1000 x^2)`, whose growth falls
     /// from the fourth power to the second away from the line, do touch along the line `x = 0`
     /// (#33606): two directions.
@@ -1814,16 +1950,18 @@ mod tests {
             (0.031, 1e-3),
             (0.008, 1e-3),
         ] {
-            let h = w / 2.0;
-            let knots = [-1.0, -1.0, -1.0, -1.0, -0.6, -h, h, 0.6, 1.0, 1.0, 1.0, 1.0];
-            for side in [high, -high] {
-                let flat = strip(3, &knots, &[high, high, 0.0, 0.0, 0.0, 0.0, side, side]);
-                assert_eq!(
-                    probes_at_origin(&flat),
-                    [(-1, false); 2],
-                    "w {w}, {high} and {side}"
-                );
-            }
+            assert_eq!(
+                probes_at_origin(&flat_strip(w, [high, high])),
+                [(-1, false); 2],
+                "w {w}, {high}"
+            );
+            let crossing = flat_strip(w, [high, -high]);
+            let line = ContactReadings::by(ContactReading::Touching);
+            assert_eq!(
+                probes_at_origin(&crossing),
+                probes_read(&crossing, &line),
+                "w {w}, {high}, crossing"
+            );
         }
         for p in [4, 6] {
             let knots = [vec![-1.0; p + 1], vec![1.0; p + 1]].concat();
