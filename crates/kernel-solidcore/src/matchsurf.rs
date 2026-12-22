@@ -104,8 +104,11 @@ pub fn match_surface_with_warning(
     let tol = body.size() * 1e-6 + 1e-9;
     // The kept side's own edges, and the runs of the outer loop the match carries (#34302):
     // read before anything is built, since they say which way the kept side is read. A run main
-    // carried (a notch in a lateral side, #34649) is kept or refused as there; the others are
-    // kept where they can be, and otherwise named in the warning of main's own result.
+    // carried (a notch in a lateral side, #34649) is kept or refused as there, with one
+    // exception: beside a cut that reads the kept side whole, its side is rebuilt from the kept
+    // side's corner, not from the cut's end as main rebuilt it, so a notch main refused for that
+    // is kept. The other runs are kept where they can be, and otherwise named in the warning of
+    // main's own result.
     let far_pool = outer_side_pool(record, face, &original, far, tol)?;
     let runs = side_trims(record, face, &original, near, &far_pool, tol);
     let fresh = runs.carried.iter().any(|r| r.kind != Kind::Lateral);

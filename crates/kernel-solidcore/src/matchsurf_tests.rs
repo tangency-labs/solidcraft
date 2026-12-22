@@ -805,6 +805,35 @@ fn a_corner_cut_reads_the_kept_side_whole() {
     assert!(runs.carried.len() == 1 && runs.carried[0].leaves_kept && !runs.kept_side_rebuilt);
 }
 
+/// A corner cut and a notch in a rebuilt side on one face: the bite at (0, 0) and a 4 × 4 notch
+/// x 8..12 in y = 0. Main refused this: it read the kept side as its edge from (0, 4) and rebuilt
+/// y = 0 straight from there to (25, 0), which passes above the notch's ends (8, 0) and (12, 0)
+/// (at x = 8 it is at y = 4 − 8·4/25 = 2.72), so the notch's side "no longer runs through its
+/// ends". That refusal came from losing the bite, not from the notch: read whole, the kept side
+/// runs from (0, 0), the rebuilt surface is the plane over x ∈ [0, 25], y ∈ [0, 20] as for the
+/// plain plate, and both cuts drop onto it where they were. So the match builds, the one
+/// intended exception to main's refusals: 500 − 16 − 16 = 468 mm² (cut lines 8 + 12 = 20 long,
+/// each within `tol`), 10 edges (x = 0 from (0, 4), y = 20, x = 25, y = 0 in two pieces, the
+/// bite's two and the notch's three), every corner where it was, no warning.
+#[test]
+fn a_match_keeps_a_corner_cut_and_a_notch_main_refused() {
+    let (target, picks, pick) = coplanar_target();
+    let both = polygon_plate(
+        &[(4.0, 0.0), (8.0, 0.0), (8.0, 4.0), (12.0, 4.0), (12.0, 0.0), (20.0, 0.0), (20.0, 20.0), (0.0, 20.0), (0.0, 4.0), (4.0, 4.0)],
+        vec![],
+    );
+    let mut kinds = side_trim_kinds(&both, 20.0);
+    kinds.sort_by_key(|k| *k != Kind::Lateral);
+    assert_eq!(kinds, vec![Kind::Lateral, Kind::CornerCut]);
+    let made = match_surface(&both, &pick, &target, &picks, Continuity::G1).unwrap();
+    let tol = crate::smlib_sweeps::curve_tolerance(&made);
+    let area = the_area(&made);
+    println!("bite and a notch in a rebuilt side: area {area} (want 468)");
+    assert!((area - 468.0).abs() <= 20.0 * tol + 1e-9 * 468.0, "area {area}");
+    assert_eq!(made.edge_count(), 10);
+    has_corners(&made, &[(0.0, 4.0), (4.0, 4.0), (4.0, 0.0), (8.0, 0.0), (8.0, 4.0), (12.0, 4.0), (12.0, 0.0), (25.0, 0.0), (25.0, 20.0)], 2.0 * tol);
+}
+
 /// A hole whose edge lies along the kept side, within the band a side's edges are read in (a
 /// thousandth of the side's 20 mm, 0.02 mm), is a hole still: the bite plate with a square hole
 /// x 0.01..4, y 8..12, whose edge x = 0.01 is in that band. 0.69.0 refused the match (the side's
