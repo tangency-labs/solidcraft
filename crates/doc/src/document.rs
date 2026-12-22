@@ -2836,7 +2836,7 @@ pub enum FeatureKind {
         thickness: Expr,
         /// With two distances, thickness is the first side and thickness2 the other.
         #[serde(default, skip_serializing_if = "Option::is_none")]
-        #[walk(length = "Thickness 2")]
+        #[walk(length = "Thickness 2", after = depth)]
         thickness2: Option<Expr>,
         /// Depth from the curves; `None` = to the next face of the body.
         #[serde(default, skip_serializing_if = "Option::is_none")]

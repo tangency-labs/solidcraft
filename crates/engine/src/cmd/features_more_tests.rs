@@ -779,19 +779,45 @@ fn rib_and_web_set_independent_distances_on_both_sides() {
 }
 
 #[test]
+fn mirrored_rib_reflects_both_side_distances() {
+    let mut s = bracket();
+    run(&mut s, "solid.rib", json!({"sketch":"RibSketch","curves":["l1"],"thickness":1,"thickness2":2,"name":"Wall"}));
+    run(&mut s, "solid.mirror", json!({"features":["Wall"],"plane":{"origin":[0,13,0],"normal":[0,1,0]}}));
+    // The source spans y = 9..12. Its reflection about y = 13 spans y = 14..17.
+    let body = &s.model.state().bodies[0].body;
+    for (y, expected) in [(14.5, solidcraft_kernel::PointClass::Inside), (17.5, solidcraft_kernel::PointClass::Outside)] {
+        assert_eq!(body.classify_point(Vec3::new(10.0, y, 10.0)).unwrap(), expected, "y = {y}");
+    }
+}
+
+#[test]
+fn rib_second_distance_keeps_the_saved_depth_slot() {
+    let mut s = bracket();
+    run(&mut s, "solid.rib", json!({"sketch":"RibSketch","curves":["l1"],"thickness":1,"thickness2":2,"depth":3}));
+    let wall = s.doc.features.last().unwrap();
+    let labels: Vec<_> = wall.kind.inputs().into_iter().map(|(label, _, _)| label).collect();
+    assert_eq!(labels, ["Thickness", "Depth", "Thickness 2"]);
+}
+
+#[test]
 fn rib_second_distance_follows_a_parameter_rename_in_an_older_editor() {
+    fn second_distance(doc: &mut solidcraft_doc::Document) -> &mut Option<solidcraft_doc::Expr> {
+        let solidcraft_doc::FeatureKind::Rib { thickness2, .. } = &mut doc.features.last_mut().unwrap().kind else {
+            panic!("expected the last feature to be a Rib or Web");
+        };
+        thickness2
+    }
+
     for command in ["solid.rib", "solid.web"] {
         let mut s = bracket();
         s.doc_mut().set_param("gap", "1 mm", Some("mm"), None).unwrap();
         run(&mut s, command, json!({"sketch":"RibSketch","curves":["l1"],"thickness":1,"thickness2":"2 * gap"}));
         // The older editor sees the stored parameters but does not walk thickness2.
         let mut doc = (*s.doc).clone();
-        let solidcraft_doc::FeatureKind::Rib { thickness2, .. } = &mut doc.features.last_mut().unwrap().kind else { unreachable!() };
-        let preserved = thickness2.take();
+        let preserved = second_distance(&mut doc).take();
         doc.rename_param("gap", "clearance").unwrap();
         doc.set_param("clearance", "1.5 mm", Some("mm"), None).unwrap();
-        let solidcraft_doc::FeatureKind::Rib { thickness2, .. } = &mut doc.features.last_mut().unwrap().kind else { unreachable!() };
-        *thickness2 = preserved;
+        *second_distance(&mut doc) = preserved;
         let mut reopened = Session::new(solidcraft_doc::Document::from_json(&doc.to_json()).unwrap());
         // Area 200 times (1 + 2 × 1.5), on the 7500 mm³ bracket.
         assert!(rel(volume(&mut reopened), 8300.0) < 1e-8, "{command}");

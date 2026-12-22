@@ -298,11 +298,6 @@ pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Fea
         return Err(DocError::Invalid(format!("{} is not a rib", f.name)));
     };
     let mut ss = st.sketch(sketch.0).ok_or_else(|| DocError::Unknown(format!("sketch {sketch}")))?.clone();
-    if let Some(m) = at {
-        let p = ss.plane;
-        ss.plane = Plane::new(apply_point(m, p.origin), crate::apply_vector(m, p.x), crate::apply_vector(m, p.y))
-            .ok_or_else(|| DocError::Invalid("the rib's sketch plane at the copy".into()))?;
-    }
     let t = val(vals, thickness, Kind::Length)?;
     if !(t > 0.0) {
         return Err(DocError::Invalid("the rib thickness must be positive".into()));
@@ -323,6 +318,13 @@ pub(super) fn rib_tools(vals: &BTreeMap<String, Value>, st: &ModelState, f: &Fea
     } else {
         (t, [t / 2.0; 2])
     };
+    // Reflect the offset origin with the sketch. Rebuilding the normal from
+    // reflected axes first would put the larger distance on the opposite side.
+    if let Some(m) = at {
+        let p = ss.plane;
+        ss.plane = Plane::new(apply_point(m, p.origin), crate::apply_vector(m, p.x), crate::apply_vector(m, p.y))
+            .ok_or_else(|| DocError::Invalid("the rib's sketch plane at the copy".into()))?;
+    }
     let depth = match depth {
         Some(e) => Some(val(vals, e, Kind::Length)?)
             .filter(|d| *d > 0.0)
