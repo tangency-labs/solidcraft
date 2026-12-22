@@ -1,4 +1,5 @@
 use super::*;
+use cad_geom::det;
 use solidcraft_kernel::query::Query;
 use solidcraft_kernel::{BoolOp, boolean, box_solid, cylinder};
 
@@ -1427,4 +1428,77 @@ fn a_mesh_bodys_own_triangles_do_not_count_as_the_reliefs() {
     assert!((top_at(&m, 5.01, 5.02) - 5.2).abs() < 1e-9 && (top_at(&m, 1.01, 1.02) - 5.0).abs() < 1e-9);
     let refused = relief(&body, &flat(10, 10, 1.0), &Relief { max_triangles: 10, ..r });
     assert!(matches!(refused, Err(ReliefError::TooManyTriangles { .. } | ReliefError::TooFine)), "{refused:?}");
+}
+
+/// Spline mode reads the image where the mesh does, without asking the kernel: on a top, on a
+/// cylinder and in a bore, turned and not, its map gives what the face's own gives (to 1e-5 mm: the
+/// image's direction is measured over a short step along the face).
+#[test]
+fn a_spline_reads_the_image_as_the_mesh_does() {
+    let block = box_solid(v(-10.0, -10.0, 0.0), v(10.0, 10.0, 20.0)).unwrap();
+    let bore = cylinder(v(0.0, 0.0, -1.0), v(0.0, 0.0, 1.0), 3.0, 22.0).unwrap();
+    let bored = boolean(&block, &bore, BoolOp::Cut).unwrap().unwrap();
+    let rod = cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 25.0, 50.0).unwrap();
+    let round = |r: f64, t: f64, z: f64| v(r * det::cos(t), r * det::sin(t), z);
+    let cases = [
+        (&bored, v(6.0, 1.0, 20.0), vec![v(7.0, 3.0, 20.0), v(5.0, -2.0, 20.0)]),
+        (&bored, round(3.0, 0.4, 10.0), vec![round(3.0, 1.4, 12.0), round(3.0, -1.0, 7.0)]),
+        (&rod, round(25.0, -0.785, 25.0), vec![round(25.0, -0.4, 30.0), round(25.0, -1.5, 12.0)]),
+        (&rod, round(25.0, 0.0, 25.0), vec![round(25.0, 0.5, 20.0), round(25.0, -0.5, 31.0)]),
+    ];
+    for (body, anchor, points) in cases {
+        for angle in [0.0, 0.7] {
+            let face = face_at(body, anchor);
+            let map = map::FaceMap::new(body, face, anchor, angle, Mapping::Wrap).unwrap();
+            let laid = spline::laid(body, &map).unwrap().2;
+            for &p in &points {
+                let (a, b) = (laid.image_xy(p), map.image_xy(p).unwrap());
+                assert!((a[0] - b[0]).abs() < 1e-5 && (a[1] - b[1]).abs() < 1e-5, "{anchor:?} turned {angle}, at {p:?}: {a:?}, not {b:?}");
+            }
+        }
+    }
+}
+
+/// An image white on its left half, 20 mm wide, raised 2 mm round a cylinder of radius 25: seen from
+/// outside at +X the left is -Y. Spans of 0.5 mm do not follow the step down its middle to 2 % of the
+/// height, so they are 1/3 mm. What is raised is the half, less one and a half spans at each of its
+/// three sides on the image's edge (three spans slope down there, evenly), by 2 mm (1 + 2 / 50): the
+/// layers farther out are longer. Sunk, by 2 mm (1 - 2 / 50).
+#[test]
+fn a_spline_relief_round_a_cylinder_follows_its_image() {
+    let rod = cylinder(v(0.0, 0.0, 0.0), v(0.0, 0.0, 1.0), 25.0, 50.0).unwrap();
+    let whole = std::f64::consts::PI * 625.0 * 50.0;
+    let anchor = v(25.0, 0.0, 25.0);
+    let half = Grey::new(40, 40, (0..1600).map(|i| if i % 40 < 20 { 1.0 } else { 0.0 }).collect()).unwrap();
+    for engrave in [false, true] {
+        let r = Relief { face: face_at(&rod, anchor), anchor, width: 20.0, height: 2.0, engrave, resolution: 0.5, ..top_relief() };
+        let made = solidcraft_kernel::measure(&spline_relief(&rod, &half, &r).unwrap()).unwrap();
+        let sign = if engrave { -1.0 } else { 1.0 };
+        let want = sign * 2.0 * (10.0 - 0.5) * (20.0 - 1.0) * (1.0 + sign * 2.0 / 50.0);
+        let got = made.volume - whole;
+        assert!((got - want).abs() < 0.01 * want.abs(), "{got}, not {want}");
+        // its middle layer, 1 mm up, runs from +X the 9.5 mm (0.38 radians) round to the left
+        let y = made.centroid.y * made.volume / got;
+        let middle = -(25.0 + sign) * (1.0 - det::cos(0.38)) / 0.38;
+        assert!((y - middle).abs() < 0.05, "raised round y = {y}, not {middle}");
+    }
+}
+
+/// A relief stopped while it is made says it was stopped, in both modes, not that the image is wrong.
+#[test]
+fn a_stopped_relief_says_so() {
+    let body = box_solid(v(0.0, 0.0, 0.0), v(60.0, 40.0, 10.0)).unwrap();
+    let anchor = v(30.0, 20.0, 10.0);
+    let r = Relief { face: face_at(&body, anchor), anchor, ..top_relief() };
+    let image = flat(20, 20, 1.0);
+    let stopped = |left: isize, f: &dyn Fn() -> Option<ReliefError>| watch::watching(std::sync::Arc::new(StopsAfter(left.into())), f);
+    assert!(stopped(isize::MAX, &|| spline_relief(&body, &image, &r).err()).is_none(), "watched but not stopped, it is made");
+    for left in [0, 1, 3] {
+        for error in [stopped(left, &|| spline_relief(&body, &image, &r).err()), stopped(left, &|| relief(&body, &image, &r).err())] {
+            assert!(matches!(error, Some(ReliefError::Stopped(_))), "stopped after {left}: {error:?}");
+        }
+    }
+    // the kernel's own limit on its work
+    let (made, stopped) = solidcraft_kernel::within_polls(1, || spline_relief(&body, &image, &r));
+    assert!(stopped && matches!(made, Err(ReliefError::Stopped(_))), "{:?}", made.err());
 }

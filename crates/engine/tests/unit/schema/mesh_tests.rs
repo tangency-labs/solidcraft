@@ -203,6 +203,7 @@ fn image_relief_schema_keys() {
             "invert",
             "line",
             "mapping",
+            "mode",
             "name",
             "participants",
             "path",

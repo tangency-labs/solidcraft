@@ -593,6 +593,73 @@ impl NetEditRefused {
     }
 }
 
+/// Where a relief lies on its face ([`ControlNets::raise_face`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReliefRect {
+    /// Its centre, a point of the face.
+    pub centre: [f64; 3],
+    /// The way its width runs there.
+    pub x: [f64; 3],
+    /// Its width and height (mm), measured along the face.
+    pub size: [f64; 2],
+}
+
+/// How finely a relief is made ([`ControlNets::raise_face`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReliefFineness {
+    /// The longest span of the spline tried first (mm).
+    pub cell: f64,
+    /// How far from the heights asked the spline may be (mm): its spans are made finer until it is
+    /// within.
+    pub tolerance: f64,
+    /// The most spans either way.
+    pub max_spans: usize,
+}
+
+/// A relief made: the spline's spans each way, and the largest difference found between it and
+/// the heights asked (mm).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ReliefRaised {
+    pub spans: [usize; 2],
+    pub deviation: f64,
+}
+
+/// Why a kernel does not raise a face ([`ControlNets::raise_face`]). Nothing is changed.
+#[derive(Clone, Debug, PartialEq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ReliefRefused {
+    /// The face is neither flat nor cylindrical, or the body has no exact faces.
+    #[error("the face is neither flat nor cylindrical")]
+    Surface,
+    /// The rectangle goes all the way round the cylinder.
+    #[error("the rectangle goes all the way round the face")]
+    AllRound,
+    /// The rectangle does not lie wholly inside the face, clear of its holes.
+    #[error("the rectangle does not lie wholly inside the face")]
+    PastFace,
+    /// The heights have more detail than the most spans follow within the tolerance.
+    #[error("the heights have too much detail: the finest spline allowed is still {deviation:.4} mm off")]
+    TooFine { deviation: f64 },
+    /// The raised face would turn over: more than the face's curvature lets through.
+    #[error("the raised face would fold into itself")]
+    Folds,
+    /// The raised face would meet another side of the body.
+    #[error("the raised face would run through another side of the body")]
+    NotSolid,
+    /// The kernel raises no faces.
+    #[error("this kernel does not raise faces")]
+    Unsupported,
+    /// The kernel failed: why.
+    #[error("the relief failed: {0}")]
+    Failed(String),
+    /// The work stopped before it gave an answer (cancelled, or out of fuel).
+    #[error("the relief was stopped: {0}")]
+    Stopped(String),
+}
+
+/// How far a relief rises at a point of its face (mm), below 0 where it sinks.
+pub type ReliefHeight<'a> = &'a dyn Fn([f64; 3]) -> f64;
+
 /// A kernel's control nets ([`crate::OpKind::ControlNets`]).
 pub trait ControlNets: Backend {
     /// The control net of the B-spline surface face `face` of `body` lies on (its index in the
@@ -638,6 +705,30 @@ pub trait ControlNets: Backend {
     fn edit_nets(&self, body: &Self::Form, edits: &[FaceEdit], limits: &EditLimits) -> Result<(Self::Form, NetEdited), NetEditRefused> {
         let _ = (body, edits, limits);
         Err(NetEditRefused::Unsupported)
+    }
+
+    /// `body` with the rectangle `rect` of face `face` (flat or cylindrical) raised along the face's
+    /// outward normal by `height`, as one smooth spline face, and what was made. The rest of the
+    /// face, and every other face, stay on their own surfaces; the raised part leaves them with
+    /// their tangent plane and curvature, sloping down to them over its outer three spans.
+    ///
+    /// `height` is asked while the kernel works: it must not call the kernel itself, whose answers
+    /// would then be refusals. One that is not finite refuses the relief.
+    ///
+    /// A kernel that raises no faces refuses ([`ReliefRefused::Unsupported`]).
+    ///
+    /// # Errors
+    /// [`ReliefRefused`].
+    fn raise_face(
+        &self,
+        body: &Self::Form,
+        face: usize,
+        rect: &ReliefRect,
+        fine: &ReliefFineness,
+        height: ReliefHeight<'_>,
+    ) -> Result<(Self::Form, ReliefRaised), ReliefRefused> {
+        let _ = (body, face, rect, fine, height);
+        Err(ReliefRefused::Unsupported)
     }
 
     /// `body` with face `face` (its index in the body's record) displaced in place by `field`

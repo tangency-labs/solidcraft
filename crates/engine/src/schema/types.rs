@@ -1035,6 +1035,14 @@ keyword_param!(
     "Whether the profiles are raised from the face (emboss, the default) or sunk into it (deboss). Any case."
 );
 keyword_param!(
+    /// `mesh.image_relief`'s `mode`.
+    ReliefModeParam,
+    "mode",
+    &["spline", "mesh"],
+    "spline or mesh",
+    "What the relief is made as: spline, one smooth spline face, the solid changed in place and still exact, so it can be filleted, shelled and cut (flat and cylindrical faces, the image wholly on the face); or mesh, a new mesh body with finer, photo-level detail, on any face. Default: spline, and mesh on a mesh body. Any case."
+);
+keyword_param!(
     /// `mesh.image_relief`'s `mapping`.
     ReliefMappingParam,
     "mapping",

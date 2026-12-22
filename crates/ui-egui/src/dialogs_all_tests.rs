@@ -6891,6 +6891,9 @@ fn image_relief_dialog_chooses_its_image_and_an_edit_keeps_it() {
     let point = Vec3::new(10.0, 10.0, 10.0);
     let index = crate::open_meshing::session_world(&h.app.session).body("Block").unwrap().body.face_at_point(point).unwrap().unwrap();
     h.app.dialog.as_mut().unwrap().inputs[0].items = vec![Sel::Face { body: "Block".into(), index, point }];
+    let Kind::ImageRelief { mesh, .. } = &mut h.app.dialog.as_mut().unwrap().kind else { panic!() };
+    assert!(!*mesh, "a new relief is a spline");
+    *mesh = true;
     let refused = apply_commands(&h.app, h.app.dialog.as_ref().unwrap()).unwrap_err();
     assert!(refused.contains("PNG"), "{refused}");
     h.frames(3);

@@ -1830,7 +1830,8 @@ fn an_image_relief_raises_a_face_follows_its_body_and_reopens() {
     run(&mut s, "parameters.add", json!({"name": "L", "expression": "20 mm"}));
     run(&mut s, "solid.box", json!({"length": "L", "width": "L", "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
     let path = grey_png(40, 40, 255);
-    let reply = run(&mut s, "mesh.image_relief", json!({"face": [10, 10, 10], "path": path, "width": 30, "height": 1, "resolution": 0.5}));
+    let reply =
+        run(&mut s, "mesh.image_relief", json!({"face": [10, 10, 10], "mode": "mesh", "path": path, "width": 30, "height": 1, "resolution": 0.5}));
     let name = reply["created_bodies"][0].as_str().unwrap().to_owned();
     assert_eq!(name, "Block Relief");
     // The white image, 30 mm wide, is its own slope at its edge (dark past it): the top's border,
@@ -1870,12 +1871,121 @@ fn an_image_relief_raises_a_face_follows_its_body_and_reopens() {
     assert_eq!(hash(&s, id), saved);
     let high = mesh_volume(&s, &name) - low;
     assert!((high - 24.0 * 24.0).abs() < wedge(24.0, 1.0), "twice the height adds the top's area again: {high}");
-    let other = run(&mut s, "mesh.image_relief", json!({"face": [10, 0, 5], "body": "Block", "image_from": id, "width": 8, "resolution": 0.5}));
+    let other = run(
+        &mut s,
+        "mesh.image_relief",
+        json!({"face": [10, 0, 5], "body": "Block", "mode": "mesh", "image_from": id, "width": 8, "resolution": 0.5}),
+    );
     assert_eq!(hash(&s, other["feature"].as_u64().unwrap()), saved);
     for _ in 0..4 {
         run(&mut s, "edit.undo", json!({}));
     }
     assert!(s.model.state().body(&name).is_none());
+}
+
+/// Image Relief as a spline, the default: the box itself is raised and stays an exact solid under its
+/// own name. A white image 8 mm wide at 0.5 mm is 16 spans each way, of which the outer three slope
+/// down to the face, so it adds (8 x 13/16)^2 = 42.25 mm^3 for each mm of height (the image's own
+/// smoothed edge takes under 0.5 % of that). The relief is then filleted beside, drilled beside and
+/// shelled: 4 corners of radius 2 take 4 (4 - pi) x 10, a hole of radius 1.5 takes 2.25 pi x 10. The
+/// shell, open below, keeps its walls and a flat top; the raised top is as thick, and only larger. A
+/// saved design reopens as it was, and a new height is followed.
+#[test]
+fn a_spline_relief_stays_a_solid_to_fillet_cut_and_shell() {
+    use std::f64::consts::PI;
+    let mut s = Session::new(Document::default());
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+    let path = grey_png(40, 40, 255);
+    let made =
+        run(&mut s, "mesh.image_relief", json!({"face": [10, 10, 10], "path": path, "width": 8, "height": 1, "resolution": 0.5, "hide_body": true}));
+    assert!(made["created_bodies"].as_array().is_none_or(Vec::is_empty), "{made}");
+    assert!(s.visibility.hidden_bodies.is_empty(), "the body itself is changed: it stays shown");
+    assert_eq!(s.model.state().bodies.len(), 1);
+    assert!(!s.model.state().body("Block").unwrap().body.is_mesh());
+    let near = |s: &mut Session, want: f64| {
+        let v = body_volume(s, "Block");
+        assert!((v - want).abs() < 0.005 * 42.25, "{v}, not {want}");
+    };
+    let raised = 4000.0 + 42.25;
+    near(&mut s, raised);
+    let corners = 4.0 * (4.0 - PI) * 10.0;
+    run(&mut s, "solid.fillet", json!({"edges": [[0, 0, 5], [20, 0, 5], [0, 20, 5], [20, 20, 5]], "radius": 2}));
+    near(&mut s, raised - corners);
+    let hole = 2.25 * PI * 10.0;
+    run(&mut s, "solid.cylinder", json!({"base": [4, 4, 0], "radius": 1.5, "height": 10, "operation": "cut"}));
+    near(&mut s, raised - corners - hole);
+    let bytes = crate::io::write_design_container(&s.doc).unwrap();
+    let mut reopened = Session::new(crate::io::read_design(&bytes).unwrap());
+    near(&mut reopened, raised - corners - hole);
+    let id = made["feature"].as_u64().unwrap();
+    let edit = json!({"feature": id, "command": "mesh.image_relief", "params": {"face": [10, 10, 10], "width": 8, "height": 2, "resolution": 0.5}});
+    run(&mut s, "timeline.redefine", edit);
+    near(&mut s, raised + 42.25 - corners - hole);
+    run(&mut s, "edit.undo", json!({}));
+    run(&mut s, "edit.undo", json!({}));
+    // The slope up to 1 mm bends too sharply for a 1 mm wall, and the shell says which wall fits.
+    let refused = s.execute("solid.shell", &json!({"faces": [[10, 10, 0]], "thickness": 1})).unwrap_err().to_string();
+    assert!(refused.contains("the wall must be thinner than 0.3"), "{refused}");
+    // One of 0.3 open below: the section 20 x 20 with corners of 2, less 19.4 x 19.4 with corners of
+    // 1.7. The raised top is as thick and only larger: by less than its sides, 1 mm up all round.
+    run(&mut s, "solid.shell", json!({"faces": [[10, 10, 0]], "thickness": 0.3}));
+    let inner = 19.4 * 19.4 - (4.0 - PI) * 1.7 * 1.7;
+    let flat = (400.0 - 4.0 * (4.0 - PI) - inner) * 10.0 + inner * 0.3;
+    let v = body_volume(&mut s, "Block");
+    assert!(v > flat && v < flat + 0.3 * 4.0 * 8.0, "{v}, flat {flat}");
+}
+
+/// A relief saved before there was a mode has none, and is a mesh as it was; a new one says it is a
+/// spline. An edit that names no mode keeps it.
+#[test]
+fn an_image_relief_saved_without_a_mode_is_still_a_mesh() {
+    let mut s = Session::new(Document::default());
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
+    let make = |mode: &str| json!({"face": [10, 10, 10], "mode": mode, "path": grey_png(8, 8, 255), "width": 8, "resolution": 0.5});
+    let id = run(&mut s, "mesh.image_relief", make("mesh"))["feature"].as_u64().unwrap();
+    let saved = serde_json::to_value(&s.doc.feature(id).unwrap().kind).unwrap();
+    assert_eq!(saved.get("mode"), None, "a mesh is saved as it always was");
+    let bytes = crate::io::write_design_container(&s.doc).unwrap();
+    let mut old = Session::new(crate::io::read_design(&bytes).unwrap());
+    let edit = json!({"feature": id, "command": "mesh.image_relief", "params": {"face": [10, 10, 10], "width": 9, "resolution": 0.5}});
+    run(&mut old, "timeline.redefine", edit);
+    assert!(old.model.state().body("Block Relief").unwrap().body.is_mesh());
+    assert_eq!(body_volume(&mut old, "Block"), 4000.0);
+    let id = run(&mut s, "mesh.image_relief", make("spline"))["feature"].as_u64().unwrap();
+    assert_eq!(serde_json::to_value(&s.doc.feature(id).unwrap().kind).unwrap()["mode"], json!("spline"));
+}
+
+/// Where a relief cannot be a spline the command says why and names Mesh mode; it never makes a mesh
+/// instead.
+#[test]
+fn a_spline_relief_refuses_what_only_a_mesh_can_be() {
+    let mut s = Session::new(Document::default());
+    run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 2, "corner": [0, 0, 0], "body_name": "Block"}));
+    run(&mut s, "solid.sphere", json!({"center": [50, 0, 0], "radius": 10, "operation": "new_body", "body_name": "Ball"}));
+    let path = grey_png(8, 8, 255);
+    // Stripes one pixel wide, 0.09 mm on the model: the finest spline's spans are 0.075 mm.
+    let stripes = image::GrayImage::from_fn(200, 200, |x, _| image::Luma([if x % 2 == 0 { 0 } else { 255 }]));
+    let mut bytes = Vec::new();
+    stripes.write_to(&mut std::io::Cursor::new(&mut bytes), image::ImageFormat::Png).unwrap();
+    let stripes = crate::tests::image_file(&bytes);
+    for (given, why) in [
+        (json!({"face": [10, 10, 2], "width": 30}), "past the edge"),
+        (json!({"face": [10, 10, 2], "width": 8, "tile": true}), "tiled"),
+        (json!({"face": [50, 0, 10], "width": 4}), "neither flat nor cylindrical"),
+        (json!({"face": [10, 10, 2], "width": 8, "height": 3, "engrave": true}), "another side"),
+        (json!({"face": [10, 10, 2], "width": 18, "resolution": 0.01, "path": stripes}), "too much detail"),
+    ] {
+        let mut params = given.clone();
+        if params.get("path").is_none() {
+            params["path"] = json!(path);
+        }
+        if params.get("resolution").is_none() {
+            params["resolution"] = json!(0.5);
+        }
+        let refused = s.execute("mesh.image_relief", &params).unwrap_err().to_string();
+        assert!(refused.contains(why) && refused.contains("Mesh mode"), "{given}: {refused}");
+    }
+    assert_eq!(s.model.state().bodies.len(), 2);
 }
 
 /// A face given by its name has the image at its middle: the top of a 20 × 30 box has it at
@@ -1887,7 +1997,7 @@ fn an_image_relief_on_a_named_face_is_centred_on_it() {
     let top = solidcraft_doc::naming::face_name_at_body(s.model.state().body("Block").unwrap(), Vec3::new(3.0, 4.0, 10.0)).unwrap();
     let path = grey_png(8, 8, 255);
     for (face, want) in [(json!(top), [10.0, 15.0, 10.0]), (json!([3, 4, 10]), [3.0, 4.0, 10.0])] {
-        let made = run(&mut s, "mesh.image_relief", json!({"face": face, "body": "Block", "path": path, "width": 4}));
+        let made = run(&mut s, "mesh.image_relief", json!({"face": face, "body": "Block", "mode": "mesh", "path": path, "width": 4}));
         let id = made["feature"].as_u64().unwrap();
         let FeatureKind::ImageRelief { face: at, .. } = &s.doc.feature(id).unwrap().kind else { panic!("a relief") };
         assert!(at.0.dist(Vec3::new(want[0], want[1], want[2])) < 1e-6, "{face}: {at:?}");
@@ -1908,8 +2018,9 @@ fn an_image_reliefs_controls_read_the_image_and_lift_it() {
     let grey = image::GrayImage::from_pixel(40, 40, image::Luma([128u8]));
     image::DynamicImage::ImageLuma8(grey).write_to(&mut jpeg, image::ImageFormat::Jpeg).unwrap();
     let path = crate::tests::image_file(jpeg.get_ref());
-    let id =
-        run(&mut s, "mesh.image_relief", json!({"face": [10, 10, 10], "path": path, "width": 8, "resolution": 0.5}))["feature"].as_u64().unwrap();
+    let id = run(&mut s, "mesh.image_relief", json!({"face": [10, 10, 10], "mode": "mesh", "path": path, "width": 8, "resolution": 0.5}))["feature"]
+        .as_u64()
+        .unwrap();
     let top = |s: &Session| {
         let state = s.model.state();
         let (p, _) = state.body("Block Relief").unwrap().body.triangle_mesh().unwrap();
@@ -1952,7 +2063,7 @@ fn an_image_relief_keeps_its_image_through_edits_and_scripts() {
     let mut s = Session::new(Document::default());
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
     let path = grey_png(40, 40, 255);
-    run(&mut s, "mesh.image_relief", json!({"face": [10, 10, 10], "path": path, "width": 8, "resolution": 0.5, "name": "R"}));
+    run(&mut s, "mesh.image_relief", json!({"face": [10, 10, 10], "mode": "mesh", "path": path, "width": 8, "resolution": 0.5, "name": "R"}));
     let top = |s: &Session| {
         let state = s.model.state();
         let (p, _) = state.body("Block Relief").unwrap().body.triangle_mesh().unwrap();
@@ -2005,7 +2116,7 @@ fn an_image_relief_in_a_moved_component_stands_where_it_is_picked() {
     };
     let near = |(lo, hi): (f64, f64), centre: f64, half: f64| ((lo + hi) / 2.0 - centre).abs() < 0.5 && ((hi - lo) / 2.0 - half).abs() < 0.5;
     for named in [true, false] {
-        let mut params = json!({"face": [110, 20, 10], "path": white, "width": 8, "resolution": 0.5, "hide_body": true, "name": "R"});
+        let mut params = json!({"face": [110, 20, 10], "mode": "mesh", "path": white, "width": 8, "resolution": 0.5, "hide_body": true, "name": "R"});
         if named {
             params["body"] = json!("Block");
         }
@@ -2014,7 +2125,7 @@ fn an_image_relief_in_a_moved_component_stands_where_it_is_picked() {
         assert!(near(world, 110.0, 4.0) && near(own, 10.0, 4.0), "named {named}: {world:?} {own:?}");
         run(&mut s, "edit.undo", json!({}));
     }
-    run(&mut s, "mesh.image_relief", json!({"face": [110, 20, 10], "path": white, "width": 8, "resolution": 0.5, "name": "R"}));
+    run(&mut s, "mesh.image_relief", json!({"face": [110, 20, 10], "mode": "mesh", "path": white, "width": 8, "resolution": 0.5, "name": "R"}));
     let kind = s.doc.find_feature("R").unwrap().kind.clone();
     let same = json!({"face": [110, 20, 10], "body": "Block", "width": 8, "resolution": 0.5});
     run(&mut s, "timeline.redefine", json!({"feature": "R", "command": "mesh.image_relief", "params": same}));
@@ -2022,7 +2133,7 @@ fn an_image_relief_in_a_moved_component_stands_where_it_is_picked() {
     run(
         &mut s,
         "mesh.image_relief",
-        json!({"face": [130, 20, 10], "body": "Block Relief", "path": white, "width": 8, "height": 3, "resolution": 0.5}),
+        json!({"face": [130, 20, 10], "body": "Block Relief", "mode": "mesh", "path": white, "width": 8, "height": 3, "resolution": 0.5}),
     );
     let (world, own) = raised(&s, 12.0);
     assert!(near(world, 130.0, 4.0) && near(own, 30.0, 4.0), "on the mesh body: {world:?} {own:?}");
@@ -2037,7 +2148,11 @@ fn an_image_relief_in_a_moved_component_stands_where_it_is_picked() {
         s.world_state().unwrap().bodies.iter().find(|b| b.name != "Block").map(|b| (b.name.clone(), b.body.exact_bounds().unwrap().min)).unwrap();
     let (name, at) = second;
     let face = json!([at.x + 10.0, at.y + 20.0, 10]);
-    run(&mut s, "mesh.image_relief", json!({"face": face, "body": name, "path": white, "width": 8, "resolution": 0.5, "hide_body": true}));
+    run(
+        &mut s,
+        "mesh.image_relief",
+        json!({"face": face, "body": name, "mode": "mesh", "path": white, "width": 8, "resolution": 0.5, "hide_body": true}),
+    );
     assert!(near(raised(&s, 10.5).1, 10.0, 4.0), "{:?}", raised(&s, 10.5));
     let hidden = &s.visibility.hidden_bodies;
     assert!(hidden.contains(&"Block".to_string()) && hidden.contains(&name), "{hidden:?}");
@@ -2076,7 +2191,8 @@ fn an_image_relief_placed_by_a_sketch_line_moves_and_scales_with_it() {
     }
     run(&mut s, "sketch.finish", json!({}));
     let path = grey_png(40, 20, 255);
-    let placed = |angle: f64| json!({"face": [12, 12, 5], "width": 9, "resolution": 0.5, "angle": angle, "sketch": "Place", "line": "across"});
+    let placed =
+        |angle: f64| json!({"face": [12, 12, 5], "mode": "mesh", "width": 9, "resolution": 0.5, "angle": angle, "sketch": "Place", "line": "across"});
     let mut params = placed(0.0);
     params["path"] = json!(path);
     let id = run(&mut s, "mesh.image_relief", params)["feature"].as_u64().unwrap();
@@ -2117,7 +2233,8 @@ fn an_image_relief_finds_its_sketch_line_across_components() {
     run(&mut s, "occurrence.move", json!({"occurrence": "Part:1", "translate": [100, 0, 0]}));
     let white = grey_png(10, 10, 255);
     let place = |s: &mut Session, sketch: &str| {
-        let params = json!({"face": [130, 30, 10], "body": "Block", "path": white, "resolution": 0.5, "sketch": sketch, "line": "across"});
+        let params =
+            json!({"face": [130, 30, 10], "body": "Block", "mode": "mesh", "path": white, "resolution": 0.5, "sketch": sketch, "line": "across"});
         run(s, "mesh.image_relief", params)["created_bodies"][0].as_str().unwrap().to_owned()
     };
     let (inside, outside) = (place(&mut s, "Inside"), place(&mut s, "Outside"));
@@ -2151,34 +2268,37 @@ fn an_image_relief_refuses_what_it_cannot_make() {
     let white = grey_png(10, 10, 255);
     let features = s.doc.features.len();
     for (line, why) in [("away", "not over the face"), (round.as_str(), "not a straight line"), ("none", "no line")] {
-        let bad = json!({"face": [0, 5, 20], "path": white, "sketch": "Place", "line": line});
+        let bad = json!({"face": [0, 5, 20], "mode": "mesh", "path": white, "sketch": "Place", "line": line});
         let refused = s.execute("mesh.image_relief", &bad).unwrap_err().to_string();
         assert!(refused.contains(why), "{line}: {refused}");
     }
     for bad in [
-        json!({"face": [0, 5, 20], "path": white, "sketch": "Place"}),
-        json!({"face": [0, 5, 20], "path": white, "line": "away"}),
-        json!({"face": [0, 5, 20], "path": white, "sketch": "No Such Sketch", "line": "away"}),
-        json!({"face": [0, 0, 20], "path": "/no/such/file.png"}),
-        json!({"face": [0, 0, 20], "path": crate::tests::image_file(b"not a png")}),
-        json!({"face": [50, 50, 50], "path": white}),
-        json!({"face": [0, 5, 20], "path": white, "mapping": "sideways"}),
+        json!({"face": [0, 5, 20], "mode": "mesh", "path": white, "sketch": "Place"}),
+        json!({"face": [0, 5, 20], "mode": "mesh", "path": white, "line": "away"}),
+        json!({"face": [0, 5, 20], "mode": "mesh", "path": white, "sketch": "No Such Sketch", "line": "away"}),
+        json!({"face": [0, 0, 20], "mode": "mesh", "path": "/no/such/file.png"}),
+        json!({"face": [0, 0, 20], "mode": "mesh", "path": crate::tests::image_file(b"not a png")}),
+        json!({"face": [50, 50, 50], "mode": "mesh", "path": white}),
+        json!({"face": [0, 5, 20], "mode": "mesh", "path": white, "mapping": "sideways"}),
         json!({"face": [0, 5, 20]}),
-        json!({"face": [0, 5, 20], "image_from": 1}),
-        json!({"face": [0, 5, 20], "path": white, "image_from": 1}),
-        json!({"face": [0, 5, 20], "image_from": "No Such Feature"}),
-        json!({"face": [0, 5, 20], "path": white, "width": 2, "threshold": 50, "black": 10}),
-        json!({"face": [0, 5, 20], "path": white, "width": 2, "threshold": 0}),
-        json!({"face": [0, 5, 20], "path": white, "width": 2, "threshold": "5 mm"}),
-        json!({"face": [0, 5, 20], "path": white, "width": 2, "black": 50, "white": 50}),
-        json!({"face": [0, 5, 20], "path": white, "width": 2, "black": 60, "white": 40}),
-        json!({"face": [0, 5, 20], "path": white, "width": 2, "white": 101}),
-        json!({"face": [0, 5, 20], "path": white, "width": 2, "blur": -1}),
-        json!({"face": [0, 5, 20], "path": white, "width": 2, "tile": true, "base": 1}),
+        json!({"face": [0, 5, 20], "mode": "mesh", "image_from": 1}),
+        json!({"face": [0, 5, 20], "mode": "mesh", "path": white, "image_from": 1}),
+        json!({"face": [0, 5, 20], "mode": "mesh", "image_from": "No Such Feature"}),
+        json!({"face": [0, 5, 20], "mode": "mesh", "path": white, "width": 2, "threshold": 50, "black": 10}),
+        json!({"face": [0, 5, 20], "mode": "mesh", "path": white, "width": 2, "threshold": 0}),
+        json!({"face": [0, 5, 20], "mode": "mesh", "path": white, "width": 2, "threshold": "5 mm"}),
+        json!({"face": [0, 5, 20], "mode": "mesh", "path": white, "width": 2, "black": 50, "white": 50}),
+        json!({"face": [0, 5, 20], "mode": "mesh", "path": white, "width": 2, "black": 60, "white": 40}),
+        json!({"face": [0, 5, 20], "mode": "mesh", "path": white, "width": 2, "white": 101}),
+        json!({"face": [0, 5, 20], "mode": "mesh", "path": white, "width": 2, "blur": -1}),
+        json!({"face": [0, 5, 20], "mode": "mesh", "path": white, "width": 2, "tile": true, "base": 1}),
     ] {
         assert!(s.execute("mesh.image_relief", &bad).is_err(), "{bad}");
     }
-    let refused = s.execute("mesh.image_relief", &json!({"face": [3, 0, 10], "path": white, "width": 10, "height": 5})).unwrap_err().to_string();
+    let refused = s
+        .execute("mesh.image_relief", &json!({"face": [3, 0, 10], "mode": "mesh", "path": white, "width": 10, "height": 5}))
+        .unwrap_err()
+        .to_string();
     assert!(refused.contains("fold") && refused.contains("at most"), "{refused}");
     assert_eq!(s.doc.features.len(), features, "nothing was added");
 }
@@ -2208,7 +2328,7 @@ fn an_image_relief_stands_on_a_mesh_body_and_on_another_relief() {
     let reply = run(
         &mut m,
         "mesh.image_relief",
-        json!({"face": [5, 10, 32], "path": white, "body": "Mesh", "width": 6, "resolution": 0.5, "hide_body": true}),
+        json!({"face": [5, 10, 32], "mode": "mesh", "path": white, "body": "Mesh", "width": 6, "resolution": 0.5, "hide_body": true}),
     );
     assert_eq!(m.model.state().bodies.len(), bodies, "no body added: {reply}");
     assert!(m.model.state().body("Mesh").unwrap().body.is_closed_mesh());
@@ -2231,12 +2351,16 @@ fn an_image_relief_stands_on_a_mesh_body_and_on_another_relief() {
     let mut s = Session::new(Document::default());
     run(&mut s, "parameters.add", json!({"name": "L", "expression": "20 mm"}));
     run(&mut s, "solid.box", json!({"length": "L", "width": "L", "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
-    run(&mut s, "mesh.image_relief", json!({"face": [10, 10, 10], "path": grey_png(40, 40, 255), "width": 30, "height": 1, "resolution": 0.5}));
+    run(
+        &mut s,
+        "mesh.image_relief",
+        json!({"face": [10, 10, 10], "mode": "mesh", "path": grey_png(40, 40, 255), "width": 30, "height": 1, "resolution": 0.5}),
+    );
     let once = mesh_volume(&s, "Block Relief");
     run(
         &mut s,
         "mesh.image_relief",
-        json!({"face": [10, 10, 11], "body": "Block Relief", "path": white, "width": 6, "height": 1, "resolution": 0.5, "mapping": "project"}),
+        json!({"face": [10, 10, 11], "body": "Block Relief", "mode": "mesh", "path": white, "width": 6, "height": 1, "resolution": 0.5, "mapping": "project"}),
     );
     let names: Vec<String> = s.model.state().bodies.iter().map(|b| b.name.clone()).collect();
     assert_eq!(names, ["Block", "Block Relief"]);
@@ -2265,7 +2389,7 @@ fn an_image_relief_stands_on_a_mesh_body_and_on_another_relief() {
 fn an_image_relief_on_a_mesh_body_takes_no_face_of_a_solid_there() {
     let mut s = imported_box();
     let other = run(&mut s, "solid.box", json!({"length": 10, "width": 20, "height": 10, "corner": [0, 0, 20], "body_name": "Solid"}));
-    let params = json!({"face": [5, 10, 30], "path": grey_png(10, 10, 255), "body": "Mesh", "width": 6, "resolution": 0.5});
+    let params = json!({"face": [5, 10, 30], "mode": "mesh", "path": grey_png(10, 10, 255), "body": "Mesh", "width": 6, "resolution": 0.5});
     let id = run(&mut s, "mesh.image_relief", params)["feature"].as_u64().unwrap();
     assert!(s.doc.feature(id).unwrap().face_names.iter().all(String::is_empty), "{:?}", s.doc.feature(id).unwrap().face_names);
     let raised = mesh_volume(&s, "Mesh");
@@ -2280,7 +2404,7 @@ fn an_image_relief_on_a_mesh_body_takes_no_face_of_a_solid_there() {
 fn an_image_relief_made_again_hides_its_body_when_asked() {
     let mut s = Session::new(Document::default());
     run(&mut s, "solid.box", json!({"length": 20, "width": 20, "height": 10, "corner": [0, 0, 0], "body_name": "Block"}));
-    let params = |width: f64, hide: bool| json!({"face": [10, 10, 10], "width": width, "resolution": 0.5, "hide_body": hide});
+    let params = |width: f64, hide: bool| json!({"face": [10, 10, 10], "mode": "mesh", "width": width, "resolution": 0.5, "hide_body": hide});
     let mut first = params(5.0, false);
     first["path"] = json!(grey_png(10, 10, 255));
     let id = run(&mut s, "mesh.image_relief", first)["feature"].as_u64().unwrap();

@@ -14,6 +14,8 @@
 //! then turned to run along the walls rather than across them (`align`), and the points its
 //! shape does not need (on a level top, an even slope, along a straight wall) are taken out
 //! (`thin`).
+//! That is Mesh mode. In Spline mode (`spline`) the face is raised as one smooth spline face and the
+//! body stays an exact solid.
 //! A relief that would fold into itself (taller than a concave face's curvature allows), or run
 //! through another side of the body (sunk deeper than a plate is thick), is refused with the
 //! height that fits.
@@ -23,10 +25,12 @@ mod grey;
 mod map;
 mod on_mesh;
 mod picture;
+mod spline;
 mod tones;
 
 pub use grey::{Grey, MAX_PIXELS, Smoothed, image_info};
 pub use map::Mapping;
+pub use spline::spline_relief;
 pub use tones::Tones;
 
 use std::cell::RefCell;
@@ -82,6 +86,9 @@ pub enum ReliefError {
     /// The kernel could not mesh or evaluate the body.
     #[error("the kernel: {0}")]
     Kernel(String),
+    /// The work stopped before it was done (cancelled, or out of fuel): no answer about the relief.
+    #[error("the kernel: {0}")]
+    Stopped(String),
     /// The relief would fold into itself on a concave face.
     #[error("the relief would fold into itself on this face: at most {max_height:.3} mm fits{}", with_base(*.base))]
     Folds {
@@ -98,6 +105,9 @@ pub enum ReliefError {
         /// The base offset lowered as much as the height (mm); 0 for a relief with none.
         base: f64,
     },
+    /// Spline mode does not make this relief: why.
+    #[error("{0} (or choose Mesh mode)")]
+    NotSpline(String),
     /// The image asks for more triangles than the relief may be raised with.
     #[error("the resolution is too fine for an image this large: choose a coarser resolution or a narrower image")]
     TooFine,
@@ -275,7 +285,12 @@ fn check(r: &Relief) -> Result<(), ReliefError> {
 
 /// An error once the watch over this thread's work asked it to stop.
 pub(crate) fn go_on() -> Result<(), ReliefError> {
-    if watch::cancelled() { Err(ReliefError::Kernel("the image relief was stopped".into())) } else { Ok(()) }
+    if watch::cancelled() { Err(ReliefError::Stopped("the image relief was stopped".into())) } else { Ok(()) }
+}
+
+/// The kernel's error in the middle of a relief: stopped work once the watch asked it to stop.
+pub(crate) fn kernel_error(e: impl std::fmt::Display) -> ReliefError {
+    if watch::cancelled() { ReliefError::Stopped(e.to_string()) } else { ReliefError::Kernel(e.to_string()) }
 }
 
 /// [`lay_with`] on a solid's face.
@@ -290,8 +305,8 @@ fn lay_on_face(body: &Body, image: &Grey, r: &Relief, finer: f64) -> Result<Laid
     let picture = Picture::new(image, r, iw, ih, finer);
     // A twentieth of the resolution off the surface at most.
     let face_chord = (r.resolution * 0.05).max(body.size() * 1e-6);
-    let lines = body.edge_polylines(face_chord).map_err(|e| ReliefError::Kernel(e.to_string()))?;
-    let record = body.try_record().map_err(|e| ReliefError::Kernel(e.to_string()))?;
+    let lines = body.edge_polylines(face_chord).map_err(kernel_error)?;
+    let record = body.try_record().map_err(kernel_error)?;
     let lines: Vec<[Vec3; 2]> = (record.edges.iter().zip(&lines))
         .filter(|(e, _)| {
             // An edge to another face: a seam of the face's own moves with it.
@@ -318,8 +333,7 @@ fn lay_on_face(body: &Body, image: &Grey, r: &Relief, finer: f64) -> Result<Laid
     let chord = if flat { face_chord.max(body.size() * EXPORT_CHORD).max(MIN_CHORD) } else { face_chord };
     let spec = MeshSpec { chord, size: None, min_angle: MESH_MIN_ANGLE };
     let field: Option<&(dyn Fn(Vec3) -> f64 + Sync)> = if picture.has_detail() || !border.is_level() { Some(&size_at) } else { None };
-    let (WeldedMesh { positions, triangles, tri_face, .. }, stats) =
-        body.welded_mesh(&spec, field).map_err(|e| ReliefError::Kernel(e.to_string()))?;
+    let (WeldedMesh { positions, triangles, tri_face, .. }, stats) = body.welded_mesh(&spec, field).map_err(kernel_error)?;
     go_on()?;
     // The mesher stopped at the most points it gives a face, with triangles longer than asked left:
     // the image would come out coarse there, and nothing would say so.
@@ -343,7 +357,7 @@ fn lay_on_face(body: &Body, image: &Grey, r: &Relief, finer: f64) -> Result<Laid
             })
             .collect::<Vec<Result<Option<Vec3>, usize>>>()
     })
-    .map_err(|e| ReliefError::Kernel(e.to_string()))?;
+    .map_err(kernel_error)?;
     let mut under = vec![None; n];
     for (i, normal) in normals.into_iter().enumerate() {
         let normal = match normal {
@@ -649,7 +663,7 @@ fn over_face(body: &Body, face: usize, middle: Vec3, line: &PlaceLine) -> Result
     let Some(n) = UnitVec3::new(line.normal).map(Vec3::from) else { return Ok(middle) };
     // From outside the body, which lies within its size of the picked point.
     let start = middle - n * (body.size() + middle.dist(line.near));
-    let hits = body.face_hits_by_ray([start.x, start.y, start.z], [n.x, n.y, n.z]).map_err(|e| ReliefError::Kernel(e.to_string()))?;
+    let hits = body.face_hits_by_ray([start.x, start.y, start.z], [n.x, n.y, n.z]).map_err(kernel_error)?;
     let places = hits.iter().filter(|h| h.face == face).map(|h| Vec3::new(h.point[0], h.point[1], h.point[2]));
     Ok(places.min_by(|a, b| a.dist(line.near).total_cmp(&b.dist(line.near))).unwrap_or(middle))
 }
@@ -661,7 +675,7 @@ fn over_face(body: &Body, face: usize, middle: Vec3, line: &PlaceLine) -> Result
 /// [`ReliefError::Kernel`] for a mesh the kernel refuses as a body.
 pub fn as_body(made: &ReliefMesh) -> Result<Body, ReliefError> {
     let ReliefMesh { positions, triangles, normals, .. } = made;
-    solidcraft_kernel::mesh_body_with_normals(positions, triangles, normals).map_err(|e| ReliefError::Kernel(e.to_string()))
+    solidcraft_kernel::mesh_body_with_normals(positions, triangles, normals).map_err(kernel_error)
 }
 
 #[cfg(test)]

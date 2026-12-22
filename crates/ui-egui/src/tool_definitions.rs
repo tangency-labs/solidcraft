@@ -12,6 +12,7 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
         Kind::ImageRelief {
             image,
             choose,
+            mesh,
             width,
             height,
             angle,
@@ -48,15 +49,24 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
             adjust.push(
                 Field::expr("blur", "ui.image_relief.blur", blur, "").with_quantity(Quantity::Length).with_help(tr!("ui.image_relief.blur_help")),
             );
-            let tiled = *tile;
-            vec![
+            let as_mesh = *mesh;
+            let tiled = as_mesh && *tile;
+            let mut fields = vec![
                 Field::value("image", "Image", file),
                 Field::action("image_choose", "ui.image_relief.choose", true, choose),
+                Field::binary("mode", "ui.image_relief.mode", mesh, ["ui.image_relief.spline", "ui.image_relief.mesh"])
+                    .with_help(tr!("ui.image_relief.mode_help")),
                 Field::positive("width", "Width", width, "").with_quantity(Quantity::Length).enabled(!by_line),
                 Field::positive("height", "Height", height, "").with_quantity(Quantity::Length),
                 Field::expr("angle", "ui.angle", angle, "").with_quantity(Quantity::Angle),
-                Field::binary("mapping", "ui.image_relief.mapping", project, ["ui.image_relief.wrap", "ui.image_relief.project"]),
-                Field::toggle("tile", "ui.image_relief.tile", tile),
+            ];
+            // A spline lies along a flat or cylindrical face, once.
+            if as_mesh {
+                fields.push(Field::binary("mapping", "ui.image_relief.mapping", project, ["ui.image_relief.wrap", "ui.image_relief.project"]));
+                fields.push(Field::toggle("tile", "ui.image_relief.tile", tile));
+            }
+            let resolution_help = if as_mesh { tr!("ui.image_relief.resolution_help") } else { tr!("ui.image_relief.spline_resolution_help") };
+            fields.extend([
                 Field::section(
                     "feature_options",
                     "Options",
@@ -70,12 +80,13 @@ pub(super) fn fields(d: &mut Dialog) -> Option<Vec<Field<'_>>> {
                             .enabled(!tiled),
                         Field::positive("resolution", "ui.image_relief.resolution", resolution, "")
                             .with_quantity(Quantity::Length)
-                            .with_help(tr!("ui.image_relief.resolution_help")),
+                            .with_help(resolution_help),
                     ],
                 ),
                 Field::section("image_adjust", "ui.image_relief.adjust", true, adjust),
                 Field::hint("image_relief_note", if by_line { tr!("ui.image_relief.line_note") } else { tr!("ui.image_relief.note") }),
-            ]
+            ]);
+            fields
         }
         Kind::Dome { height, spherical, reverse } => vec![
             Field::positive("height", "Height", height, "").with_quantity(Quantity::Length),

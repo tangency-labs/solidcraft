@@ -2432,7 +2432,8 @@ fn kept_template(cmds: &[(String, Value)]) -> Option<String> {
     })
 }
 
-/// The body an image relief the commands make or redefine is raised from.
+/// The body a mesh image relief the commands make or redefine is raised from. A spline one changes the
+/// body itself.
 fn relief_source(cmds: &[(String, Value)]) -> Option<String> {
     cmds.iter().find_map(|(command, p)| {
         let p = match command.as_str() {
@@ -2440,6 +2441,7 @@ fn relief_source(cmds: &[(String, Value)]) -> Option<String> {
             "timeline.redefine" if p.get("command").and_then(Value::as_str) == Some("mesh.image_relief") => p.get("params")?,
             _ => return None,
         };
+        p.get("mode").and_then(Value::as_str).filter(|mode| *mode == "mesh")?;
         p.get("body").and_then(Value::as_str).map(str::to_string)
     })
 }

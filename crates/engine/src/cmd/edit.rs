@@ -5245,6 +5245,14 @@ fn redefine(s: &mut Session, p: &Value) -> Result<Value> {
         parameters.remove("path");
         parameters.insert("image_from".into(), json!(id));
     }
+    // Nor does one that names no mode change what the relief is made as.
+    if let FeatureKind::ImageRelief { mode, .. } = &old.kind
+        && cid == "mesh.image_relief"
+        && let Some(parameters) = params.as_object_mut()
+        && parameters.get("mode").is_none_or(Value::is_null)
+    {
+        parameters.insert("mode".into(), json!(mode));
+    }
     // The Extend window has no box for growing the target (#31077): an edit that names none keeps
     // it while the extension still goes up to a whole body (a face, a plane or a distance can't
     // take it).

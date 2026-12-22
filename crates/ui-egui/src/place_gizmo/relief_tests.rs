@@ -34,8 +34,9 @@ fn plate() -> Harness {
     let index = crate::open_meshing::session_world(&h.app.session).body("Plate").unwrap().body.face_at_point(point).unwrap().unwrap();
     let d = h.app.dialog.as_mut().unwrap();
     d.inputs[0].items = vec![Sel::Face { body: "Plate".into(), index, point }];
-    let Kind::ImageRelief { image, width, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+    let Kind::ImageRelief { image, width, mesh: as_mesh, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
     *image = path;
+    *as_mesh = true;
     *width = "20 mm".into();
     h.settle();
     h
@@ -137,8 +138,9 @@ fn an_image_changed_under_the_same_name_shows_at_once() {
     // A file of its own: the one `plate` picks is shared with every test that uses that picture.
     let own = solidcraft_engine::io::vfs::temp_dir().join(format!("solidcraft-relief-changed-{}.png", std::process::id()));
     std::fs::write(&own, even(16, 8, 255)).unwrap();
-    if let Kind::ImageRelief { image, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+    if let Kind::ImageRelief { image, mesh: as_mesh, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
         *image = own.to_str().unwrap().into();
+        *as_mesh = true;
     }
     h.frames_after_preview(4);
     let seen = |h: &Harness| {
@@ -170,8 +172,9 @@ fn a_sketch_line_places_the_image_instead_of_the_handles() {
     let path = crate::scenario::image_file(&even(16, 8, 255));
     h.app.start("mesh.image_relief");
     h.frames(3);
-    if let Kind::ImageRelief { image, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
+    if let Kind::ImageRelief { image, mesh: as_mesh, .. } = &mut h.app.dialog.as_mut().unwrap().kind {
         *image = path;
+        *as_mesh = true;
     }
     let click = |h: &mut Harness, at: [f64; 3]| {
         h.step(&json!({"click": {"world": at}})).unwrap();
@@ -223,7 +226,7 @@ fn a_mesh_body_a_black_image_leaves_alone_stays_shown() {
         let body = if mesh {
             // An earlier relief's, beside the place taken below.
             let white = crate::scenario::image_file(&even(16, 8, 255));
-            h.app.run("mesh.image_relief", json!({"face": [60, 35, 10], "body": "Plate", "path": white, "width": 10})).unwrap();
+            h.app.run("mesh.image_relief", json!({"face": [60, 35, 10], "body": "Plate", "mode": "mesh", "path": white, "width": 10})).unwrap();
             h.app.session.model.state().bodies.last().unwrap().name.clone()
         } else {
             "Plate".to_owned()
@@ -234,8 +237,9 @@ fn a_mesh_body_a_black_image_leaves_alone_stays_shown() {
         h.frames(3);
         let d = h.app.dialog.as_mut().unwrap();
         d.inputs[0].items = vec![Sel::Face { body: body.clone(), index: 0, point: Vec3::new(20.0, 15.0, 10.0) }];
-        let Kind::ImageRelief { image, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
+        let Kind::ImageRelief { image, mesh: as_mesh, .. } = &mut d.kind else { panic!("{:?}", d.kind) };
         *image = path;
+        *as_mesh = true;
         h.frames_after_preview(4);
         assert!(h.app.preview.active, "previewed (mesh: {mesh})");
         assert_eq!(h.app.preview.replaced.contains(&body), !mesh, "mesh: {mesh}");

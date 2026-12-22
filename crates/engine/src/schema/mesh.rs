@@ -177,9 +177,10 @@ pub struct MeshReduceResult {
     pub achieved_triangles: usize,
 }
 
-/// Raise a grayscale image from a face of a solid, or sink it in (#26741): a copy of the body as a
-/// mesh body, the face moved along its normal by the image's grey levels, light high. The body
-/// itself is kept. One undo step.
+/// Raise a grayscale image from a face of a solid, or sink it in (#26741): the face moved along its
+/// normal by the image's grey levels, light high. As a spline (the default) the solid itself is
+/// changed and stays exact; as a mesh the relief is a new mesh body and the solid is kept. One undo
+/// step.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct MeshImageReliefParams {
@@ -201,6 +202,8 @@ pub struct MeshImageReliefParams {
     /// The id of the line in `sketch`.
     #[serde(default)]
     pub line: Option<String>,
+    #[serde(default)]
+    pub mode: Option<super::types::ReliefModeParam>,
     /// The image's width on the face; its height follows the picture's shape. Not used with `line`.
     /// Default: 30 mm.
     #[serde(default)]
@@ -212,8 +215,10 @@ pub struct MeshImageReliefParams {
     /// How far white stands from black. Default: 1 mm.
     #[serde(default)]
     pub height: Option<LengthExpr>,
-    /// The longest triangle side where the image has a slope: smaller is finer and slower. Where
-    /// one smaller than the image's pixels would take too many triangles, the pixel size is used.
+    /// How fine the relief is: smaller is finer and slower. As a spline, the smallest detail kept (the
+    /// image is smoothed to it). As a mesh, the longest triangle side where the image has a slope;
+    /// where one smaller than the image's pixels would take too many triangles, the pixel size is
+    /// used.
     /// Default: 0.4 mm.
     #[serde(default)]
     pub resolution: Option<LengthExpr>,
@@ -248,8 +253,8 @@ pub struct MeshImageReliefParams {
     /// scaled a little so a whole number of tiles goes round. Default: false.
     #[serde(default)]
     pub tile: Option<bool>,
-    /// Hide the body once the relief is made: the relief stands where it is, and an engraved one
-    /// inside it. Default: false.
+    /// Hide the body once a mesh relief is made: the relief stands where it is, and an engraved one
+    /// inside it. Not used as a spline, which changes the body itself. Default: false.
     #[serde(default)]
     pub hide_body: Option<bool>,
     /// The body the face is on. Default: found from the face.

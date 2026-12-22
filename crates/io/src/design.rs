@@ -6340,6 +6340,7 @@ mod tests {
             facing: None,
             along: None,
             image,
+            mode: Default::default(),
             width: "10".into(),
             angle: "0".into(),
             height: "1".into(),

@@ -84,7 +84,7 @@ impl<'a> FaceMap<'a> {
     /// The map of `face` of `body` with the image's centre at `anchor` (a point on the face,
     /// taken onto it), turned by `angle` (radians, counter-clockwise seen from outside).
     pub(crate) fn new(body: &'a Body, face: usize, anchor: Vec3, angle: f64, mapping: Mapping) -> Result<FaceMap<'a>, ReliefError> {
-        let record = body.try_record().map_err(|e| ReliefError::Kernel(e.to_string()))?;
+        let record = body.try_record().map_err(crate::kernel_error)?;
         let Some(f) = record.faces.get(face) else {
             return Err(ReliefError::Input(format!("the body has no face {face}")));
         };
@@ -101,7 +101,7 @@ impl<'a> FaceMap<'a> {
             return Err(ReliefError::Input("the image's centre is not on the face".into()));
         }
         let normal = probe::probe(body, "image relief: normal at the centre", |pr| pr.outward_normal(face, [p0.x, p0.y, p0.z]))
-            .map_err(|e| ReliefError::Kernel(e.to_string()))?
+            .map_err(crate::kernel_error)?
             .and_then(|n| UnitVec3::new(v3(n)).map(Vec3::from))
             .ok_or_else(|| ReliefError::Input("the image's centre is not on the face".into()))?;
         let kind = face_surface(body, face);

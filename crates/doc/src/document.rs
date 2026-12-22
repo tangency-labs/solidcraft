@@ -1019,6 +1019,24 @@ impl ReliefMapping {
     }
 }
 
+/// What an image relief makes of its face (#26741). A design saved without it has a mesh, the only
+/// one there was at first.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize, solidcraft_derive::Walk)]
+#[serde(rename_all = "snake_case")]
+pub enum ReliefMode {
+    /// A mesh body: every detail the resolution allows, on any face.
+    #[default]
+    Mesh,
+    /// One smooth spline face, the solid changed in place and still exact.
+    Spline,
+}
+
+impl ReliefMode {
+    pub fn is_mesh(&self) -> bool {
+        *self == ReliefMode::Mesh
+    }
+}
+
 /// The image an image relief raises, kept in the design (#26741). Its bytes are shared by the
 /// document's copies, as a canvas's are, and a design container writes them to a part of their
 /// own; the record keeps the format, the pixel size and a hash of the bytes, so it changes when
@@ -4702,10 +4720,12 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         percentage: Option<f64>,
     },
-    /// Image Relief (#26741): a copy of `body` as a mesh body, its face at `face` raised (or sunk)
-    /// along the face's normal by the grey levels of `image`, light high: the image centred on
-    /// the pick, `width` wide and turned by `angle`, laid on by `mapping`. Triangles are at most
-    /// about `resolution` long where the image has a slope. The body itself is kept.
+    /// Image Relief (#26741): the face of `body` at `face` raised (or sunk) along its normal by the
+    /// grey levels of `image`, light high: the image centred on the pick, `width` wide and turned
+    /// by `angle`, laid on by `mapping`. As a `mode` of mesh, on a copy of the body as a mesh body,
+    /// its triangles at most about `resolution` long where the image has a slope, the body itself
+    /// kept; of spline, on the body itself, which stays an exact solid, the image smoothed to about
+    /// `resolution`.
     ///
     /// The image is read blurred by `blur`, then its greys spread from the `black` level to the
     /// `white` one, or cut in two at `threshold` (all three in percent, from black to white).
@@ -4724,6 +4744,8 @@ pub enum FeatureKind {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         along: Option<ReliefLine>,
         image: ReliefImage,
+        #[serde(default, skip_serializing_if = "ReliefMode::is_mesh")]
+        mode: ReliefMode,
         #[walk(length = "Width")]
         width: Expr,
         #[walk(angle = "Angle")]

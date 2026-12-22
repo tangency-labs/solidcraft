@@ -262,13 +262,14 @@ crate::dialog_descriptor::dialog_descriptors! {
             spherical: bool = false => *shape == DomeShape::Spherical,
             reverse: bool = false => *reverse,
         } => json!({"height": height, "shape": if *spherical { "spherical" } else { "elliptical" }, "reverse": reverse});
-        // A grayscale image raised from a face of a solid as a mesh body (#26741). The image is a
+        // A grayscale image raised from a face of a solid, as a spline face of it or as a mesh body (#26741). The image is a
         // file picked in the dialog; an edit that picks none keeps the one saved in the feature. A
         // sketch line picked as well places the image on the face, and gives its width.
         ImageRelief("mesh.image_relief", "IMAGE RELIEF", [("Face", FACES, false), ("ui.image_relief.line", selection::SKETCH_LINES, false)],
-            FeatureKind::ImageRelief { width, angle, height, resolution, base, blur, black, white, threshold, mapping, engrave, invert, tile, .. }) {
+            FeatureKind::ImageRelief { width, angle, height, resolution, base, blur, black, white, threshold, mapping, engrave, invert, tile, mode, .. }) {
             image: String = String::new() => String::new(),
             choose: bool = false => false,
+            mesh: bool = false => mode.is_mesh(),
             width: String = "30 mm".into() => shown_expr(width, ValueKind::Length),
             height: String = "1 mm".into() => shown_expr(height, ValueKind::Length),
             angle: String = "0 deg".into() => shown_expr(angle, ValueKind::Angle),
@@ -284,7 +285,7 @@ crate::dialog_descriptor::dialog_descriptors! {
             white: String = "100".into() => white.as_deref().unwrap_or("100").into(),
             threshold: String = "50".into() => threshold.as_deref().unwrap_or("50").into(),
         } => json!({"width": width, "height": height, "angle": angle, "resolution": resolution, "blur": blur,
-            "mapping": if *project { "project" } else { "wrap" }, "tile": tile, "engrave": engrave, "invert": invert});
+            "mode": if *mesh { "mesh" } else { "spline" }, "mapping": if *project { "project" } else { "wrap" }, "tile": tile, "engrave": engrave, "invert": invert});
         Draft("solid.draft", "DRAFT", [("Faces", FACES, true), ("Neutral plane", PLANES | PLANAR_FACES, false)],
             FeatureKind::Draft { angle, .. }) {
             angle: String = "5 deg".into() => shown_expr(angle, ValueKind::Angle),
@@ -2373,6 +2374,7 @@ impl Dialog {
             && let Some(face) = d.inputs.first_mut().and_then(|input| input.items.pop())
         {
             let face = relief_centre(s, &d.inputs, face);
+            mesh_on_mesh(s, &mut d.kind, &face);
             if let Some(input) = d.inputs.first_mut() {
                 input.items.push(face);
             }
@@ -3645,6 +3647,9 @@ impl Dialog {
         // Move/Copy moves one kind at a time (`dialogs_move::admit`).
         let Some(sel) = crate::dialogs_move::admit(s, &mut *self, sel) else { return };
         let sel = if self.active == 0 && matches!(self.kind, Kind::ImageRelief { .. }) { relief_centre(s, &self.inputs, sel) } else { sel };
+        if self.active == 0 {
+            mesh_on_mesh(s, &mut self.kind, &sel);
+        }
         // Endplate Connector's Member Ends take only ends that fit the type, and say why not.
         if let Kind::EndPlate(k) = &self.kind
             && self.active == 0
@@ -9086,6 +9091,14 @@ fn relief_centre(s: &Session, inputs: &[SelInput], sel: Sel) -> Sel {
     }
 }
 
+/// Shows Mesh in an Image Relief whose face `sel` is a mesh body's: that is what it is made as there.
+fn mesh_on_mesh(s: &Session, kind: &mut Kind, sel: &Sel) {
+    let (Kind::ImageRelief { mesh, .. }, Sel::Face { body, .. }) = (kind, sel) else { return };
+    if crate::open_meshing::session_world(s).body(body).is_some_and(|on| on.body.is_mesh()) {
+        *mesh = true;
+    }
+}
+
 /// Whether input `index` still asks for a pick. A Construct input with no pick is filled by the
 /// saved reference the dialog submits for it (`feature_commands` reads it from `extra` under the
 /// input's key), so a reference that no selection chip can show does not ask for one (#28024).
@@ -11462,14 +11475,19 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             let Some(point) = face_points(0).into_iter().next() else { return Err("pick one planar face".into()) };
             ("solid.dome", json!({"body": body, "face": point}))
         }
-        Kind::ImageRelief { image, width, tile, base, two_tones, black, white, threshold, .. } => {
+        Kind::ImageRelief { image, mesh, width, tile, base, two_tones, black, white, threshold, .. } => {
             need(0, "the face")?;
             let [Sel::Face { body, .. }] = sels(d, 0) else { return Err("pick one face of a solid or a mesh body".into()) };
             let Some(point) = face_points(0).into_iter().next() else { return Err("pick one face of a solid or a mesh body".into()) };
-            // A new relief hides its body on OK, as the preview did: an engraved one is inside it.
+            // A new mesh relief hides its body on OK, as the preview did: an engraved one is inside it.
             let mut p = json!({"body": body, "face": point});
-            if d.editing.is_none() {
+            if d.editing.is_none() && *mesh {
                 p["hide_body"] = json!(true);
+            }
+            // A spline's window has neither Mapping nor Tile.
+            if !*mesh {
+                p["mapping"] = json!("wrap");
+                p["tile"] = json!(false);
             }
             match sels(d, 1) {
                 [] => {}
@@ -11486,7 +11504,7 @@ fn feature_commands(app: &SolveApp, d: &Dialog, preview: bool) -> Result<Vec<(St
             }
             // The controls shown: a tiled image has no base offset, and the greys are spread
             // between two levels or cut at one.
-            if !*tile {
+            if !*tile || !*mesh {
                 p["base"] = json!(base);
             }
             if *two_tones {

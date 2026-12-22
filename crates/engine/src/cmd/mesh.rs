@@ -3,7 +3,7 @@
 
 use serde_json::{Value, json};
 use solidcraft_doc::expr::Kind;
-use solidcraft_doc::{FacePick, FeatureKind, MeshConvertMethod, ReliefMapping};
+use solidcraft_doc::{FacePick, FeatureKind, MeshConvertMethod, ReliefMapping, ReliefMode};
 use solidcraft_geom::PlaneGeom;
 
 use super::{
@@ -546,8 +546,8 @@ fn reduce(s: &mut Session, p: &Value) -> Result<Value> {
 }
 
 /// `mesh.image_relief` (#26741): a grayscale image raised from (or sunk into) one face of a solid,
-/// as a copy of it as a mesh body in its own component; or from a mesh body's triangles round a
-/// point, changing that body.
+/// as one smooth spline face of the solid itself, or as a copy of it as a mesh body in its own
+/// component; or from a mesh body's triangles round a point, changing that body.
 fn image_relief(s: &mut Session, p: &Value) -> Result<Value> {
     let cmd = "mesh.image_relief";
     let raw = p.get("face").ok_or_else(|| bad(cmd, "`face` must be a point [x, y, z] on the face or a face name"))?;
@@ -624,12 +624,19 @@ fn image_relief(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let hide_body = bool_(p, "hide_body").unwrap_or(false);
     let on_mesh = s.model.state().body(&body).is_some_and(|b| b.body.is_mesh());
+    let mode = match str_(p, "mode").map(str::to_ascii_lowercase).as_deref() {
+        None if on_mesh => ReliefMode::Mesh,
+        None | Some("spline") => ReliefMode::Spline,
+        Some("mesh") => ReliefMode::Mesh,
+        Some(m) => return Err(bad(cmd, format!("unknown mode `{m}` (spline or mesh)"))),
+    };
     let kind = FeatureKind::ImageRelief {
         body: body.clone().into(),
         face: FacePick(face),
         facing,
         along,
         image,
+        mode,
         width,
         angle,
         height,
@@ -652,7 +659,7 @@ fn image_relief(s: &mut Session, p: &Value) -> Result<Value> {
     // The relief stands where the body is, and an engraved one inside it: hidden, the body no
     // longer covers it. A mesh body takes the relief itself, and stays shown.
     // Each placement of the body's component has both, so it is hidden in each.
-    if hide_body && !on_mesh && result.is_ok() {
+    if hide_body && !on_mesh && mode.is_mesh() && result.is_ok() {
         let shown: Vec<String> = s.body_frames().iter().filter(|(_, own, _)| *own == body).map(|(world, ..)| world.clone()).collect();
         let shown: Vec<String> = shown.into_iter().filter(|b| !s.visibility.hidden_bodies.contains(b)).collect();
         if !shown.is_empty() {

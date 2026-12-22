@@ -37055,6 +37055,7 @@ fn eval_feature_kind(
             facing,
             along,
             image,
+            mode,
             width,
             angle,
             height,
@@ -37134,14 +37135,25 @@ fn eval_feature_kind(
                 resolution,
                 max_triangles: solidcraft_feature_image_relief::DEFAULT_MAX_TRIANGLES,
             };
+            if !mode.is_mesh() {
+                use solidcraft_feature_image_relief::{Grey, spline_relief};
+                let raised = KEPT_SPLINE_RELIEF.get(&source.body, (image.data.len(), image.hash.clone(), relief), || {
+                    let grey = Grey::decode(image.data.as_bytes()).map_err(relief_refused)?;
+                    spline_relief(&source.body, &grey, &relief).map_err(relief_refused)
+                })?;
+                // The solid itself is changed, by the kernel's history of it, so it keeps its names.
+                let (name, remade) = (source.name.clone(), source.remade(source.traced().then(raised)));
+                let slot = st.bodies.iter_mut().find(|b| b.name == name).ok_or_else(|| DocError::Unknown(format!("body `{body}`")))?;
+                *slot = remade;
+                return Ok(());
+            }
             let result = KEPT_RELIEF.get(&source.body, (image.data.len(), image.hash.clone(), relief), || {
                 use solidcraft_feature_image_relief::{Grey, as_body, lay, raise};
-                let invalid = |e: solidcraft_feature_image_relief::ReliefError| DocError::Invalid(e.to_string());
                 let laid = KEPT_LAID.get(&source.body, (image.data.len(), image.hash.clone(), relief.laid_for()), || {
-                    let grey = Grey::decode(image.data.as_bytes()).map_err(invalid)?;
-                    lay(&source.body, &grey, &relief).map(std::sync::Arc::new).map_err(invalid)
+                    let grey = Grey::decode(image.data.as_bytes()).map_err(relief_refused)?;
+                    lay(&source.body, &grey, &relief).map(std::sync::Arc::new).map_err(relief_refused)
                 })?;
-                as_body(&raise(&laid, &relief).map_err(invalid)?).map_err(invalid)
+                as_body(&raise(&laid, &relief).map_err(relief_refused)?).map_err(relief_refused)
             })?;
             // On a mesh body (an earlier relief's among them) the relief changes that body, so
             // reliefs on it stand in one body, as it is placed and coloured.
@@ -41962,6 +41974,15 @@ impl<K: PartialEq, V: Clone> MadeLast<K, V> {
     }
 }
 
+/// An image relief's refusal as the design's error: work that was stopped is the kernel's stopped work,
+/// passed on as other features pass it on, never as an answer about the relief.
+fn relief_refused(e: solidcraft_feature_image_relief::ReliefError) -> DocError {
+    match e {
+        solidcraft_feature_image_relief::ReliefError::Stopped(words) => DocError::Kernel(kernel::KernelError::Stopped(words)),
+        e => DocError::Invalid(e.to_string()),
+    }
+}
+
 /// What a relief is made from besides its body: its image (the file's length and hash) and numbers.
 type ReliefKey = (usize, String, solidcraft_feature_image_relief::Relief);
 
@@ -41970,6 +41991,9 @@ type ReliefKey = (usize, String, solidcraft_feature_image_relief::Relief);
 /// find the first): the second time the very same body takes the very same relief, and it is not
 /// made again.
 static KEPT_RELIEF: MadeLast<ReliefKey, kernel::Body> = MadeLast::new();
+
+/// The solid the last few spline reliefs made, as [`KEPT_RELIEF`].
+static KEPT_SPLINE_RELIEF: MadeLast<ReliefKey, kernel::Body> = MadeLast::new();
 
 /// The images laid last, by the image and the relief each was laid for ([`laid_for`](solidcraft_feature_image_relief::Relief::laid_for)): an edit that only turns
 /// a relief from raised to sunk, or changes its height a little,

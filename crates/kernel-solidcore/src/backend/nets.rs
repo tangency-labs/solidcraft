@@ -4,6 +4,7 @@
 //! are the input's, each in its place.
 
 use solidcore_ops::continuity::ContinuityTolerances as OpsTolerances;
+use solidcore_ops::surface_cvs::relief::{Fineness, Rect, ReliefRefused as OpsRelief, raise};
 use solidcore_ops::surface_cvs::{
     CreaseRun as OpsRun, Direction, EdgeKind, EditLimits as OpsLimits, EditRefusal, EditReport, FaceNet as OpsNet, FaceRebuild, FieldLock as OpsLock,
     FieldLocks as OpsLocks, GapTrend as OpsTrend, KnotCheck as OpsKnots, KnotSkip as OpsSkip, NetCheck as OpsCheck, NetRefusal, NetShape as OpsShape,
@@ -12,7 +13,8 @@ use solidcore_ops::surface_cvs::{
 };
 use solidcraft_kernel_api::nets::{
     Continuity, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceEdit, FaceEdited, FaceField, FieldLock, FieldLocks, GapLaw, GapOutlier, GapTrend,
-    KnotCheck, KnotSkip, NearPair, NetCheck, NetDirection, NetEdit, NetEditRefused, NetEdited, NetShape, PointMove, RemovedKnot, RunGap,
+    KnotCheck, KnotSkip, NearPair, NetCheck, NetDirection, NetEdit, NetEditRefused, NetEdited, NetShape, PointMove, ReliefFineness, ReliefHeight,
+    ReliefRaised, ReliefRect, ReliefRefused, RemovedKnot, RunGap,
 };
 use solidcraft_kernel_api::{ControlNets, FaceNet, NetRefused};
 
@@ -284,6 +286,71 @@ fn field_body(body: &Body, face: usize, field: &FaceField) -> Result<Body, NetEd
     result.with_history(history, &[body]).map_err(failed)
 }
 
+/// solidcore's refusal of a relief as the interface's.
+fn relief_refused(e: OpsRelief) -> ReliefRefused {
+    match e {
+        OpsRelief::Surface => ReliefRefused::Surface,
+        OpsRelief::AllRound => ReliefRefused::AllRound,
+        OpsRelief::PastFace => ReliefRefused::PastFace,
+        OpsRelief::TooFine { deviation } => ReliefRefused::TooFine { deviation },
+        OpsRelief::Folds => ReliefRefused::Folds,
+        OpsRelief::NotSolid => ReliefRefused::NotSolid,
+        OpsRelief::Kernel(e) if crate::body::ops_stopped(&e) => ReliefRefused::Stopped(e.to_string()),
+        OpsRelief::Kernel(e) => ReliefRefused::Failed(e.to_string()),
+    }
+}
+
+/// `body` with `rect` of face `face` raised by `height`: the rectangle cut out as a face of its own
+/// (its history over `body`: the pieces split from the face, all else kept), then that face on the
+/// raised surface, every face and edge in its place.
+fn raised_body(
+    body: &Body,
+    face: usize,
+    rect: &ReliefRect,
+    fine: &ReliefFineness,
+    height: ReliefHeight<'_>,
+) -> Result<(Body, ReliefRaised), ReliefRefused> {
+    const NAME: &str = "raise face";
+    if body.is_mesh() {
+        return Err(ReliefRefused::Surface);
+    }
+    let failed = |e: crate::KernelError| match e {
+        crate::KernelError::Stopped(words) => ReliefRefused::Stopped(words),
+        e => ReliefRefused::Failed(e.to_string()),
+    };
+    let rect = Rect { centre: rect.centre, x: rect.x, size: rect.size };
+    let cut = crate::guard(NAME, || {
+        let (sb, ob) = crate::splitface::tagged(NAME, body)?;
+        let at = if ob.faces.is_empty() { Some(face) } else { ob.faces.iter().position(|f| *f == face) };
+        let at = at.ok_or_else(|| crate::KernelError::Failed(format!("{NAME}: no face {face}")))?;
+        let (made, piece) = match sb.cut_rect(at, &rect).map_err(|e| crate::smlib_error(NAME, e))? {
+            Ok(cut) => cut,
+            Err(why) => return Ok(Err(relief_refused(why))),
+        };
+        let (out, history, order) = crate::splitface::brought_back_ordered(NAME, body, &ob, &made)?;
+        let piece =
+            order.faces.get(piece).copied().ok_or_else(|| crate::KernelError::Failed(format!("{NAME}: the cut face is not in the result")))?;
+        Ok(Ok((out, history, piece)))
+    })
+    .map_err(failed)??;
+    let (cut, mut history, piece) = cut;
+    let fine = Fineness { cell: fine.cell, tolerance: fine.tolerance, max_spans: fine.max_spans };
+    let (record, how) =
+        crate::guard(NAME, || Ok(crate::watch::under_stop(|| raise(cut.record(), piece, &fine, height)))).map_err(failed)?.map_err(relief_refused)?;
+    let smlib = solidcraft_smlib::Brep::from_record(&record, true).map_err(|e| failed(crate::smlib_error(NAME, e)))?;
+    let (result, order) = crate::native::body_from_smlib_ordered(&smlib).map_err(failed)?;
+    let same = order.is_some_and(|o| o.faces.iter().enumerate().all(|(i, f)| i == *f) && o.edges.iter().enumerate().all(|(i, e)| i == *e));
+    if !same || result.face_count() != cut.face_count() || result.edge_count() != cut.edge_count() {
+        return Err(ReliefRefused::Failed("the raised body's faces or edges are not the cut body's".into()));
+    }
+    if let Some(f) = history.faces.get_mut(piece) {
+        f.change = crate::history::Change::Modified;
+    }
+    let result = result.with_color(body.color()).with_split_lines(body.split_lines().cloned());
+    let result = result.with_history(history, &[body]).map_err(failed)?;
+    Ok((result, ReliefRaised { spans: how.spans, deviation: how.deviation }))
+}
+
 /// solidcore's refusal of a field edit as the interface's: the face's own kind for a face with no
 /// net to edit, a trimmed face by name, a field carried onto another net as a changed net.
 fn field_refused(body: &Body, face: usize) -> impl Fn(solidcore_ops::Error) -> NetEditRefused + '_ {
@@ -336,6 +403,17 @@ fn moves_field(body: &Body, face: usize, moves: &[PointMove], locks: FieldLocks)
 impl ControlNets for Solidcore {
     fn field_face(&self, body: &Body, face: usize, field: &FaceField) -> Result<Body, NetEditRefused> {
         field_body(body, face, field)
+    }
+
+    fn raise_face(
+        &self,
+        body: &Body,
+        face: usize,
+        rect: &ReliefRect,
+        fine: &ReliefFineness,
+        height: ReliefHeight<'_>,
+    ) -> Result<(Body, ReliefRaised), ReliefRefused> {
+        raised_body(body, face, rect, fine, height)
     }
 
     fn face_field(&self, body: &Body, face: usize, moves: &[PointMove], locks: FieldLocks) -> Result<FaceField, NetEditRefused> {

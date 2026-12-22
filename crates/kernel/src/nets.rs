@@ -11,7 +11,7 @@ use solidcraft_kernel_api::OpKind;
 pub use solidcraft_kernel_api::nets::{
     Continuity, CreaseRun, EdgeEdit, EdgeEdited, EditLimits, FaceEdit, FaceEdited, FaceField, FaceNet, FieldLock, FieldLocks, GapLaw, GapOutlier,
     GapTrend, KnotCheck, KnotSkip, MAX_NET_POINTS, NearPair, NetCheck, NetDirection, NetEdit, NetEditRefused, NetEdited, NetRefused, NetShape,
-    PointMove, RemovedKnot, RunGap,
+    PointMove, ReliefFineness, ReliefHeight, ReliefRaised, ReliefRect, ReliefRefused, RemovedKnot, RunGap,
 };
 
 use crate::{Which, which};
@@ -124,6 +124,33 @@ pub fn face_field(body: &crate::Body, face: usize, moves: &[PointMove], locks: F
         Which::Stub => {
             let _ = (body, moves, locks);
             Err(NetEditRefused::Net { face, why: NetRefused::NoRecord })
+        }
+    }
+}
+
+/// `body` with the rectangle `rect` of face `face` raised by `height` as one smooth spline face, the
+/// body still an exact solid, as [`solidcraft_kernel_api::ControlNets::raise_face`] makes it.
+/// `height` must not call the kernel.
+///
+/// # Errors
+/// As [`solidcraft_kernel_api::ControlNets::raise_face`].
+pub fn raise_face(
+    body: &crate::Body,
+    face: usize,
+    rect: &ReliefRect,
+    fine: &ReliefFineness,
+    height: ReliefHeight<'_>,
+) -> Result<(crate::Body, ReliefRaised), ReliefRefused> {
+    // It splits the face, then moves the piece off its surface.
+    crate::result_versions::mark_family(crate::result_versions::Family::Split);
+    crate::result_versions::mark_family(crate::result_versions::Family::Offset);
+    match which(OpKind::ControlNets) {
+        #[cfg(feature = "solidcore")]
+        Which::Solidcore => Solidcore.raise_face(body, face, rect, fine, height),
+        #[cfg(not(feature = "solidcore"))]
+        Which::Stub => {
+            let _ = (body, face, rect, fine, height);
+            Err(ReliefRefused::Unsupported)
         }
     }
 }

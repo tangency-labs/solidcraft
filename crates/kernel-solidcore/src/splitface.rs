@@ -912,6 +912,17 @@ fn smlib_tools(groups: &[Vec<Patch>], reach: &Aabb3) -> Result<Vec<solidcraft_sm
 
 /// A result checked by SMLib and brought back with its history over `[body]`.
 pub(crate) fn brought_back(name: &str, body: &Body, ob: &solidcraft_smlib::history::Order, r: &solidcraft_smlib::Brep) -> Result<(Body, History)> {
+    brought_back_ordered(name, body, ob, r).map(|(out, h, _)| (out, h))
+}
+
+/// [`brought_back`], with the result's order: for each face of SMLib's body, the face of the result
+/// it is.
+pub(crate) fn brought_back_ordered(
+    name: &str,
+    body: &Body,
+    ob: &solidcraft_smlib::history::Order,
+    r: &solidcraft_smlib::Brep,
+) -> Result<(Body, History, solidcraft_smlib::history::Order)> {
     let check = r.check(solidcraft_smlib::CheckLevel::All).map_err(|e| failed(name, e))?;
     if !check.is_valid() {
         return Err(failed(name, format!("SMLib's check refuses the result: {check}")));
@@ -920,7 +931,7 @@ pub(crate) fn brought_back(name: &str, body: &Body, ob: &solidcraft_smlib::histo
     let or = or.ok_or_else(|| failed(name, "the result's record is numbered unlike SMLib's body"))?;
     let h = r.history().map_err(|e| failed(name, e))?.history(std::slice::from_ref(ob), &or).map_err(|e| failed(name, e))?;
     let out = out.with_color(body.color()).with_split_lines(body.split_lines().cloned());
-    Ok((out, h))
+    Ok((out, h, or))
 }
 
 /// `body` in SMLib, tagged as operand 0, with its record's order.

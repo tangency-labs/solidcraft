@@ -1,6 +1,6 @@
 //! Where a point of a face lies in an image laid on it: the image's directions on the face, a
-//! projection along a fixed direction, a plane's map in a few products, and spheres a face's
-//! surface is known not to enter.
+//! projection along a fixed direction, a plane's and a cylinder's maps in a few products, and spheres
+//! a face's surface is known not to enter.
 
 #![allow(clippy::neg_cmp_op_on_partial_ord)] // `!(x > y)`: a NaN must take the refusing branch
 
@@ -236,6 +236,76 @@ impl PlaneImage {
     }
 }
 
+/// The map into an image laid on a plane or rolled round a cylinder, lengths kept: from the image's
+/// centre on the face, the face's unit normal there and the unit direction the image's x runs. It asks
+/// nothing of the surface, so a kernel may call it in the middle of its own work.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct RolledImage {
+    centre: Vec3,
+    x: Vec3,
+    y: Vec3,
+    round: Option<Round>,
+}
+
+/// The cylinder a [`RolledImage`] is rolled round.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Round {
+    /// The point of the axis level with the centre.
+    middle: Vec3,
+    axis: Vec3,
+    /// The unit direction from it to the centre, and the way round from there about the axis.
+    out: Vec3,
+    way: Vec3,
+    radius: f64,
+}
+
+impl RolledImage {
+    /// The map round `centre`, `cylinder` a point of its axis and its unit axis, or `None` for a
+    /// plane. `None` where the centre is on the axis.
+    #[must_use]
+    pub fn new(
+        centre: Vec3,
+        normal: Vec3,
+        x: Vec3,
+        cylinder: Option<(Vec3, Vec3)>,
+    ) -> Option<RolledImage> {
+        let round = match cylinder {
+            None => None,
+            Some((point, axis)) => {
+                let middle = point + axis * (centre - point).dot(axis);
+                let out = (centre - middle).normalized()?;
+                Some(Round {
+                    middle,
+                    axis,
+                    out,
+                    way: axis.cross(out),
+                    radius: (centre - middle).len(),
+                })
+            }
+        };
+        Some(RolledImage {
+            centre,
+            x,
+            y: normal.cross(x),
+            round,
+        })
+    }
+
+    /// The image point of `p`, a point of the face: x to the right and y up from the image's centre.
+    #[must_use]
+    pub fn image_xy(&self, p: Vec3) -> [f64; 2] {
+        let along = match &self.round {
+            None => p - self.centre,
+            Some(r) => {
+                let d = p - r.middle;
+                let turn = det::atan2(d.dot(r.way), d.dot(r.out));
+                r.way * (r.radius * turn) + r.axis * d.dot(r.axis)
+            }
+        };
+        [along.dot(self.x), along.dot(self.y)]
+    }
+}
+
 /// The most spheres [`ClearSpheres`] keeps.
 const MOST_CLEAR: usize = 1024;
 
@@ -343,6 +413,25 @@ mod tests {
         assert!(clear.holds(v(1.0, 0.0, 10.0), 1.0));
         assert!(!clear.holds(v(0.0, 0.0, 0.5), 1.0));
         assert!(within(v(0.0, 0.0, 1.0), v(0.0, 0.0, 0.0), 1.0));
+    }
+
+    /// Rolled round a cylinder of radius 10 about z, a quarter turn is 5 pi mm along the image; on a
+    /// plane the map is the plane's own directions.
+    #[test]
+    fn an_image_rolls_round_a_cylinder() {
+        let (z, x) = (v(0.0, 0.0, 1.0), v(1.0, 0.0, 0.0));
+        let axis = Some((v(0.0, 0.0, -4.0), z));
+        // at (10, 0, 1) seen from outside, right is +Y and up is +Z
+        let out = RolledImage::new(v(10.0, 0.0, 1.0), x, v(0.0, 1.0, 0.0), axis).unwrap();
+        let [a, b] = out.image_xy(v(0.0, 10.0, 4.0));
+        assert!((a - 5.0 * std::f64::consts::PI).abs() < 1e-12 && (b - 3.0).abs() < 1e-12);
+        // the same place on a bore's wall is seen from the axis: right is -Y
+        let bore = RolledImage::new(v(10.0, 0.0, 1.0), x * -1.0, v(0.0, -1.0, 0.0), axis).unwrap();
+        let [a, b] = bore.image_xy(v(0.0, 10.0, 4.0));
+        assert!((a + 5.0 * std::f64::consts::PI).abs() < 1e-12 && (b - 3.0).abs() < 1e-12);
+        let flat = RolledImage::new(v(1.0, 2.0, 3.0), z, x, None).unwrap();
+        assert_eq!(flat.image_xy(v(4.0, 1.0, 3.0)), [3.0, -1.0]);
+        assert_eq!(RolledImage::new(v(0.0, 0.0, 1.0), x, x, axis), None);
     }
 
     /// A whole number of tiles goes round; aslant, none is fitted.
