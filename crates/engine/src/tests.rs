@@ -2266,6 +2266,7 @@ mod component_frames;
 mod curvature_mitre_saved;
 mod curvature_radius;
 mod curved_seam_round;
+mod delete_face_cone_saved;
 mod drafted_off_xy_saved;
 mod fillet_cone_run_out_saved;
 mod flush_join_loft;
@@ -2286,8 +2287,10 @@ mod nudge_slivers;
 #[cfg(not(target_arch = "wasm32"))]
 mod openusd;
 mod path_scope;
+mod patterned_cut_saved;
 mod pleat_join;
 mod primitive_points;
+mod rim_blend_past_the_side_saved;
 mod rim_cut;
 mod robustness;
 mod rounded_loft_face;

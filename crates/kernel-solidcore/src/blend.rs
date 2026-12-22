@@ -2227,6 +2227,7 @@ mod tests {
     use super::*;
     use cad_geom::det::DetMath;
     use solidcore_record::{Loop2, Plane, Region2, Seg2, Vec2};
+    use std::f64::consts::PI;
 
     /// A blend refused (code kind 6) whose fallback fails a call of its own (kind 7) on the way
     /// to building nothing keeps its own code, not the fallback's (#24567's review: a round of
@@ -3676,6 +3677,125 @@ mod tests {
             }
         }
         assert_eq!(KernelError::Failed("SMLib chamfer: operation: the blend failed (status 1001): x".into()).wrapper_status(), None);
+    }
+
+    /// The integral of `f` over `[0, b]` (Simpson).
+    fn integral(b: f64, f: impl Fn(f64) -> f64) -> f64 {
+        let n = 2000;
+        let step = b / f64::from(n);
+        let weight = |i: i32| if i == 0 || i == n { 1.0 } else { f64::from(2 + 2 * (i % 2)) };
+        (0..=n).map(|i| weight(i) * f(step * f64::from(i))).sum::<f64>() * step / 3.0
+    }
+
+    /// The area of the disc of radius `rho` on the near side of a line `gap` from its centre.
+    fn disc_within(rho: f64, gap: f64) -> f64 {
+        let past = if rho <= gap { 0.0 } else { rho * rho * (gap / rho).det_acos() - gap * (rho * rho - gap * gap).sqrt() };
+        PI * rho * rho - past
+    }
+
+    /// What a round of `f` takes off the rim of a hole of radius `r` whose axis is `gap` from the
+    /// plate's side: over the depth `f (1 - cos a)`, the disc the round leaves less the hole's.
+    fn open_rim_round(r: f64, gap: f64, f: f64) -> f64 {
+        integral(PI / 2.0, |a| (disc_within(r + f - f * a.det_sin(), gap) - disc_within(r, gap)) * f * a.det_sin())
+    }
+
+    /// `plate` less `tool`, as modelled and as a STEP file of it gives it back.
+    fn cut_and_read_back(plate: &Body, tool: &Body) -> [(&'static str, Body); 2] {
+        let built = crate::boolean(plate, tool, crate::BoolOp::Cut).unwrap().unwrap();
+        let read = crate::step_import(&crate::step_export(&[&built], "test").unwrap()).unwrap().bodies.remove(0).body;
+        [("modelled", built), ("after STEP", read)]
+    }
+
+    /// The blend of the rim through `pick` is a sound body, `taken` smaller than `body`.
+    fn assert_rim_blend(case: &str, body: &Body, pick: Vec3, taken: f64, blend: impl Fn(&Body, &[Vec3]) -> Result<Body>) {
+        let rim = tangent_chain(body, &[pick]).unwrap();
+        let blended = blend(body, &rim).unwrap_or_else(|e| panic!("{case}: {e}"));
+        assert!(blended.validity().is_empty(), "{case}: {:?}", blended.validity());
+        let off = crate::measure(body).unwrap().volume - crate::measure(&blended).unwrap().volume;
+        assert!((off - taken).abs() < 1e-4, "{case}: {off} for {taken}");
+    }
+
+    /// Every case of #32012: the rim of a ball's pocket and of a hole open at the plate's side,
+    /// blended past that side, on either side of the plate. After STEP the blend was refused where
+    /// the rim's split lies on the stretch past the side (y > 0); the other side built.
+    #[test]
+    fn a_rim_s_blend_past_the_plate_s_side_builds_after_step_on_either_side() {
+        let r = 5.0_f64;
+        let plate = crate::box_solid(Vec3::new(-20.0, -15.0, 0.0), Vec3::new(20.0, 15.0, 10.0)).unwrap();
+        for side in [1.0, -1.0] {
+            // the pocket: its centre's y, the chamfer or round
+            for (y, size) in [(9.0, 2.0), (9.0, 1.0), (9.0, 1.1), (9.0, 3.0), (8.0, 2.0), (8.1, 2.0), (8.5, 2.0), (9.9, 2.0)] {
+                let gap = 15.0 - y;
+                let ball = crate::sphere(Vec3::new(0.0, side * y, 10.0), r).unwrap();
+                let in_ball = |z: f64| PI * (r * r - z * z);
+                // the chamfer's cone, from `r + size` on the face to `size` along the ball
+                let turn = 2.0 * (size / (2.0 * r)).det_asin();
+                let (deep, foot) = (r * turn.det_sin(), r * turn.det_cos());
+                let cone = integral(deep, |z| disc_within(r + size - (r + size - foot) * z / deep, gap) - in_ball(z));
+                // the round's ring, from `contact` on the face to where it touches the ball
+                let contact = ((r + size) * (r + size) - size * size).sqrt();
+                let ring = integral((size / (r + size)).det_acos(), |a| {
+                    (disc_within(contact - size * a.det_sin(), gap) - in_ball(size * (1.0 - a.det_cos()))) * size * a.det_sin()
+                });
+                for (from, body) in cut_and_read_back(&plate, &ball) {
+                    let pick = Vec3::new(0.0, side * (y - r), 10.0);
+                    let case = format!("pocket at y = {}, {size}, {from}", side * y);
+                    assert_rim_blend(&format!("chamfer, {case}"), &body, pick, cone, |b, e| chamfer(b, e, size));
+                    assert_rim_blend(&format!("round, {case}"), &body, pick, ring, |b, e| fillet(b, e, size));
+                }
+            }
+            let hole = crate::cylinder(Vec3::new(0.0, side * 11.0, -1.0), Vec3::Z, r, 12.0).unwrap();
+            let cone = integral(2.0, |z| disc_within(r + 2.0 - z, 4.0) - disc_within(r, 4.0));
+            for (from, body) in cut_and_read_back(&plate, &hole) {
+                let pick = Vec3::new(0.0, side * (11.0 - r), 10.0);
+                let case = format!("hole at y = {}, {from}", side * 11.0);
+                assert_rim_blend(&format!("chamfer, {case}"), &body, pick, cone, |b, e| chamfer(b, e, 2.0));
+                assert_rim_blend(&format!("round, {case}"), &body, pick, open_rim_round(r, 4.0, 2.0), |b, e| fillet(b, e, 2.0));
+            }
+        }
+    }
+
+    /// Every case of #31895: the rim of a hole open at a plate's side is two arcs, split 35.13
+    /// degrees from the side's direction. After STEP its round was refused where the longer arc
+    /// sweeps 180 to 192 degrees.
+    #[test]
+    fn an_open_hole_s_rim_rounds_after_step_whatever_its_longer_arc_sweeps() {
+        let plate = crate::box_solid(Vec3::new(-30.0, -30.0, 0.0), Vec3::new(30.0, 30.0, 10.0)).unwrap();
+        let split = 0.575_405_612_260_173_8_f64.det_atan2(0.817_868_193_157_977_1);
+        for r in [3.0, 8.0, 20.0] {
+            for sweep in [170.0_f64, 178.0, 179.9, 180.1, 182.0, 185.0, 188.0, 190.0, 192.0, 193.0, 194.0, 196.0, 200.0, 210.0] {
+                let gap = r * (PI + split - sweep.to_radians()).det_cos();
+                let hole = crate::cylinder(Vec3::new(gap - 30.0, 0.0, 6.0), Vec3::Z, r, 5.0).unwrap();
+                for (from, body) in cut_and_read_back(&plate, &hole) {
+                    let case = format!("radius {r}, longer arc {sweep} degrees, {from}");
+                    let pick = Vec3::new(gap - 30.0 + r, 0.0, 10.0);
+                    assert_rim_blend(&case, &body, pick, open_rim_round(r, gap, 0.3), |b, e| fillet(b, e, 0.3));
+                }
+            }
+        }
+        // a hole of radius 8 on an axis 7 from each side, blind and through
+        let (r, gap) = (8.0, 7.0);
+        for out in [-Vec3::X, Vec3::X, -Vec3::Y, Vec3::Y] {
+            for floor in [6.0, -1.0] {
+                let at = out * (30.0 - gap);
+                let hole = crate::cylinder(Vec3::new(at.x, at.y, floor), Vec3::Z, r, 11.0 - floor).unwrap();
+                for (from, body) in cut_and_read_back(&plate, &hole) {
+                    let case = format!("side {out:?}, from {floor} up, {from}");
+                    let on_rim = |z: f64| Vec3::new(at.x - out.x * r, at.y - out.y * r, z);
+                    for f in [0.01, 0.05, 0.1, 0.2, 0.5, 1.0] {
+                        assert_rim_blend(&format!("round {f}, {case}"), &body, on_rim(10.0), open_rim_round(r, gap, f), |b, e| fillet(b, e, f));
+                    }
+                    let cone = integral(0.5, |z| disc_within(r + 0.5 - z, gap) - disc_within(r, gap));
+                    assert_rim_blend(&format!("chamfer, {case}"), &body, on_rim(10.0), cone, |b, e| chamfer(b, e, 0.5));
+                    if floor > 0.0 {
+                        // the round at the floor fills its corner
+                        let filled =
+                            integral(PI / 2.0, |a| (disc_within(r, gap) - disc_within(r - 0.5 + 0.5 * a.det_sin(), gap)) * 0.5 * a.det_sin());
+                        assert_rim_blend(&format!("floor, {case}"), &body, on_rim(floor), -filled, |b, e| fillet(b, e, 0.5));
+                    }
+                }
+            }
+        }
     }
 
     /// A blend carried on past its flat face that fails at a step with a failed call of the
