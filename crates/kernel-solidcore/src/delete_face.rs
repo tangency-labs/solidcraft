@@ -1356,8 +1356,7 @@ impl ConeRunOn {
 }
 
 /// The plug ([`solidcore_ops::cone_plug::plug`]) for deleting `faces`, a hole's wall under its
-/// chamfer, with its floor where the hole is blind (picked, or left with no edge of its own once
-/// the wall goes). `None` where the selection is not that shape.
+/// chamfer, with its floor where the hole is blind. `None` where the selection is not that shape.
 fn cone_run_on(body: &Body, faces: &[usize]) -> Result<Option<ConeRunOn>> {
     use solidcore_ops::cone_plug::{Cone, Cylinder, EndPlane, plug};
     let rec = crate::native::brep_record(body)?;
@@ -1390,11 +1389,8 @@ fn cone_run_on(body: &Body, faces: &[usize]) -> Result<Option<ConeRunOn>> {
                         rims.extend(crate::heal::edge_points(&rec, e).into_iter().map(arr));
                     }
                     Some(Surf::Plane { n, d }) => {
-                        // a floor the wall alone bounds goes with it, picked or not
-                        let own = |e: &u32| edge_faces.get(e).is_some_and(|fs| fs.iter().all(|f| *f == g || del.contains(f)));
-                        let kept = !crate::offset::face_edges(&rec, g).iter().all(own);
                         if end_faces.insert(g) {
-                            ends.push(EndPlane { n: arr(n), d, kept });
+                            ends.push(EndPlane { n: arr(n), d, kept: true });
                         }
                     }
                     _ => return Ok(None),
@@ -3960,8 +3956,8 @@ mod tests {
         }
     }
 
-    /// #36310: a blind hole (r 10, 4 deep) under a 1 mm chamfer, its wall deleted with or without
-    /// its floor. The chamfer's cone is `z = t - 11 + r` for a plate `t` thick, so in 5 mm it
+    /// #36310: a blind hole (r 10, 4 deep) under a 1 mm chamfer, its wall and floor deleted, or its
+    /// wall alone, which grows to take the floor. The chamfer's cone is `z = t - 11 + r` for a plate `t` thick, so in 5 mm it
     /// comes out through the underside with radius 6: `6000 - 5 pi (11² + 11 6 + 6²) / 3`, where
     /// the plain heal gave the whole cone's 6000 - 1331 pi / 3 with its tip 6 below the plate.
     /// In 10.95 mm only the last 0.05 comes out. In 20 mm the tip is inside and the plain heal
@@ -3976,8 +3972,10 @@ mod tests {
             let wall = cylinder_faces(&blind);
             let floor = faces_where(&blind, |p| (p.z - (thick - 4.0)).abs() < 1e-9 && (p.x - 20.0).hypot(p.y - 15.0) < 10.1);
             assert_eq!((wall.len(), floor.len()), (1, 1), "{thick}");
-            for picks in [wall.clone(), vec![wall[0], floor[0]]] {
-                let healed = delete_faces(&blind, &picks).unwrap();
+            let picks = [wall[0], floor[0]];
+            let grown = super::delete_faces_grown(&blind, &wall).unwrap();
+            assert_eq!(grown.added, floor, "{thick}");
+            for healed in [delete_faces(&blind, &picks).unwrap(), grown.body] {
                 let v = healed.volume_at(1e-6).unwrap();
                 assert!((v - expected).abs() < 1e-7 * expected, "{thick} {picks:?}: {v} vs {expected}");
                 assert_eq!(healed.face_count(), 7, "{thick} {picks:?}");
@@ -4019,7 +4017,7 @@ mod tests {
         let expected = 24000.0 - 1331.0 * PI / 3.0 - (40.0 * PI - shared);
         let wall: Vec<usize> = cylinder_faces(&blind).into_iter().filter(|f| faces_where(&blind, |p| p.z > 15.9).contains(f)).collect();
         assert_eq!(wall.len(), 1, "{wall:?}");
-        let healed = delete_faces(&blind, &wall).unwrap();
+        let healed = super::delete_faces_grown(&blind, &wall).unwrap().body;
         let v = healed.volume_at(1e-6).unwrap();
         assert!((v - expected).abs() < 1e-7 * expected, "{v} vs {expected}");
         assert_eq!(crate::validity::crossing(&healed).unwrap(), None);
