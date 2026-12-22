@@ -16,6 +16,7 @@
 //! | [`unify_curves`]  | (none)   |
 //! | [`joined_pieces`] | (none; SolidCraft's `joined`) |
 //! | [`joined_profile_pieces`] | (none; smooth profile join) |
+//! | [`joined_profile_pieces_with_mults`] | (none; smooth profile join with multiplicity floors) |
 //!
 //! **Runs.** A loft's result depends on the curves as they were drawn, not on how a curve is
 //! stored: the pieces of one sketch curve (the spans of a fit point spline, the knot spans of a
@@ -701,15 +702,55 @@ pub fn joined_pieces(pieces: &[(usize, &[[f64; 4]])]) -> Result<WeightedCurve> {
 /// # Errors
 /// Those of [`joined_pieces`].
 pub fn joined_profile_pieces(pieces: &[(usize, &[[f64; 4]])]) -> Result<WeightedCurve> {
+    joined_profile_pieces_with_mults(pieces, &[])
+}
+
+/// Like [`joined_profile_pieces`], keeping at least `min_joint_mults[j]` copies of the interior
+/// knot between `pieces[j]` and `pieces[j + 1]`. An empty `min_joint_mults` imposes no per-joint
+/// floor (identical to [`joined_profile_pieces`]).
+///
+/// # Errors
+/// Those of [`joined_pieces`], or [`SolidError::InvalidInput`] if `min_joint_mults` is non-empty
+/// and its length is not `pieces.len() - 1`.
+pub fn joined_profile_pieces_with_mults(
+    pieces: &[(usize, &[[f64; 4]])],
+    min_joint_mults: &[usize],
+) -> Result<WeightedCurve> {
     let joined = joined_pieces(pieces)?;
+    if !min_joint_mults.is_empty() && min_joint_mults.len().saturating_add(1) != pieces.len() {
+        return Err(invalid(
+            "the profile's joint multiplicities do not match its pieces",
+        ));
+    }
     if pieces.len() <= 1
         || joined.degree > NURBS_MAX_DEGREE
+        || (!min_joint_mults.is_empty() && min_joint_mults.iter().all(|&m| m >= joined.degree))
         || joined
             .points
             .iter()
             .any(|q| !(q.iter().all(|v| v.is_finite()) && q[3] > 0.0))
     {
         return Ok(joined);
+    }
+    let mut required_mults: Vec<(f64, usize)> = Vec::new();
+    for (j, &min_m) in min_joint_mults.iter().enumerate() {
+        if min_m == 0 {
+            continue;
+        }
+        let idx = joined
+            .degree
+            .saturating_add(1)
+            .saturating_add(j.saturating_mul(joined.degree));
+        let Some(&t_j) = joined.knots.get(idx) else {
+            return Ok(joined);
+        };
+        if let Some((t_last, m_last)) = required_mults.last_mut() {
+            if *t_last == t_j {
+                *m_last = (*m_last).max(min_m);
+                continue;
+            }
+        }
+        required_mults.push((t_j, min_m));
     }
     let polynomial = joined.points.iter().all(|q| q[3] == 1.0);
     let cpts: Vec<CPoint> = joined
@@ -749,6 +790,13 @@ pub fn joined_profile_pieces(pieces: &[(usize, &[[f64; 4]])]) -> Result<Weighted
     };
     let orig_folds = polygon_folds(&curve, closed).unwrap_or(false);
     let Ok((reduced, _)) = without_smooth_joints_if(&curve, tol, |cand| {
+        for &(t_req, min_m) in &required_mults {
+            let hi = cand.knots().partition_point(|&k| k <= t_req);
+            let lo = cand.knots().partition_point(|&k| k < t_req);
+            if hi.saturating_sub(lo) < min_m {
+                return Ok(false);
+            }
+        }
         if orig_folds {
             return Ok(true);
         }
@@ -3014,5 +3062,101 @@ mod tests {
         let curve_shifted =
             NCurve::new(cpts_shifted, smooth_shifted.degree, smooth_shifted.knots).unwrap();
         assert!(!polygon_folds(&curve_shifted, false).unwrap());
+    }
+
+    #[test]
+    fn joined_profile_pieces_with_mults_preserves_explicit_knot_multiplicities() {
+        // 7-point quadratic spline with explicitly doubled interior knots at 1 and 2:
+        // knots [0,0,0, 1,1, 2,2, 3,3,3], split into its 3 quadratic Bezier spans.
+        let s0 = [
+            [40.0, 0.0, 0.0, 1.0],
+            [30.0, 12.0, 0.0, 1.0],
+            [25.0, 6.0, 0.0, 1.0],
+        ];
+        let s1 = [
+            [25.0, 6.0, 0.0, 1.0],
+            [20.0, 0.0, 0.0, 1.0],
+            [15.0, 6.0, 0.0, 1.0],
+        ];
+        let s2 = [
+            [15.0, 6.0, 0.0, 1.0],
+            [10.0, 12.0, 0.0, 1.0],
+            [0.0, 0.0, 0.0, 1.0],
+        ];
+        let quad_refs: [(usize, &[[f64; 4]]); 3] = [(2, &s0), (2, &s1), (2, &s2)];
+
+        let kept = joined_profile_pieces_with_mults(&quad_refs, &[2, 2]).unwrap();
+        assert_eq!(kept.points.len(), 7);
+        assert_eq!(
+            interior(2, &kept.knots)
+                .iter()
+                .map(|&(_, m)| m)
+                .collect::<Vec<_>>(),
+            vec![2, 2],
+            "{:?}",
+            kept.knots
+        );
+
+        let reduced = joined_profile_pieces_with_mults(&quad_refs, &[1, 1]).unwrap();
+        assert_eq!(reduced.points.len(), 5);
+        assert_eq!(
+            interior(2, &reduced.knots)
+                .iter()
+                .map(|&(_, m)| m)
+                .collect::<Vec<_>>(),
+            vec![1, 1],
+            "{:?}",
+            reduced.knots
+        );
+
+        // 3-span collinear cubic spline along X: floor [2, 1] keeps 7 points, floor [1, 1] keeps
+        // 6 points instead of collapsing down to a single 4-point Bezier.
+        let c0 = [
+            [0.0, 0.0, 0.0, 1.0],
+            [1.0, 0.0, 0.0, 1.0],
+            [2.0, 0.0, 0.0, 1.0],
+            [3.0, 0.0, 0.0, 1.0],
+        ];
+        let c1 = [
+            [3.0, 0.0, 0.0, 1.0],
+            [4.0, 0.0, 0.0, 1.0],
+            [5.0, 0.0, 0.0, 1.0],
+            [6.0, 0.0, 0.0, 1.0],
+        ];
+        let c2 = [
+            [6.0, 0.0, 0.0, 1.0],
+            [7.0, 0.0, 0.0, 1.0],
+            [8.0, 0.0, 0.0, 1.0],
+            [9.0, 0.0, 0.0, 1.0],
+        ];
+        let cubic_refs: [(usize, &[[f64; 4]]); 3] = [(3, &c0), (3, &c1), (3, &c2)];
+
+        let mixed = joined_profile_pieces_with_mults(&cubic_refs, &[2, 1]).unwrap();
+        assert_eq!(mixed.points.len(), 7);
+        assert_eq!(
+            interior(3, &mixed.knots)
+                .iter()
+                .map(|&(_, m)| m)
+                .collect::<Vec<_>>(),
+            vec![2, 1],
+            "{:?}",
+            mixed.knots
+        );
+
+        let simple = joined_profile_pieces_with_mults(&cubic_refs, &[1, 1]).unwrap();
+        assert_eq!(simple.points.len(), 6);
+        assert_eq!(
+            interior(3, &simple.knots)
+                .iter()
+                .map(|&(_, m)| m)
+                .collect::<Vec<_>>(),
+            vec![1, 1],
+            "{:?}",
+            simple.knots
+        );
+
+        // Mismatched min_joint_mults length is rejected.
+        assert!(joined_profile_pieces_with_mults(&cubic_refs, &[1]).is_err());
+        assert!(joined_profile_pieces_with_mults(&cubic_refs, &[1, 1, 1]).is_err());
     }
 }

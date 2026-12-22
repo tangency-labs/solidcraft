@@ -163,6 +163,10 @@ pub struct Axis2 {
 /// curve, such as an ellipse's quarters or a spline's spans.
 pub type OneCurve<'a> = &'a dyn Fn(&Seg2, &Seg2) -> bool;
 
+/// Whether two neighbouring free-form segments of a profile (conics, Béziers) are pieces of one
+/// curve, and if so the minimum interior knot multiplicity (`>= 1`) to preserve at their joint.
+pub type JointMultiplicity<'a> = &'a dyn Fn(&Seg2, &Seg2) -> Option<usize>;
+
 /// How an extrusion's side faces follow its profile's segments.
 #[derive(Clone, Copy)]
 pub enum ExtrudeSides<'a> {
@@ -172,6 +176,9 @@ pub enum ExtrudeSides<'a> {
     /// and each run of free-form segments the predicate calls one curve swept as that curve into
     /// one wall; the side's history lists every piece under it.
     Whole(OneCurve<'a>),
+    /// Like [`ExtrudeSides::Whole`], carrying the minimum interior knot multiplicity to preserve
+    /// at each joined free-form joint.
+    WholeWithKnots(JointMultiplicity<'a>),
 }
 
 impl std::fmt::Debug for ExtrudeSides<'_> {
@@ -179,6 +186,7 @@ impl std::fmt::Debug for ExtrudeSides<'_> {
         f.write_str(match self {
             ExtrudeSides::AsDrawn => "AsDrawn",
             ExtrudeSides::Whole(_) => "Whole",
+            ExtrudeSides::WholeWithKnots(_) => "WholeWithKnots",
         })
     }
 }
@@ -193,10 +201,16 @@ pub enum RevolveSides<'a> {
     /// Each run of free-form segments the predicate calls one curve turned as that curve into
     /// one face.
     JoinFreeForm(OneCurve<'a>),
+    /// Like [`RevolveSides::JoinFreeForm`], carrying the minimum interior knot multiplicity to
+    /// preserve at each joined free-form joint.
+    JoinFreeFormWithKnots(JointMultiplicity<'a>),
     /// [`RevolveSides::JoinArcs`] and [`RevolveSides::JoinFreeForm`] together: contiguous pieces
     /// of one circle joined, and each run of free-form segments the predicate calls one curve
     /// turned as that curve into one face.
     JoinArcsAndFreeForm(OneCurve<'a>),
+    /// Like [`RevolveSides::JoinArcsAndFreeForm`], carrying the minimum interior knot multiplicity
+    /// to preserve at each joined free-form joint.
+    JoinArcsAndFreeFormWithKnots(JointMultiplicity<'a>),
 }
 
 impl std::fmt::Debug for RevolveSides<'_> {
@@ -205,7 +219,9 @@ impl std::fmt::Debug for RevolveSides<'_> {
             RevolveSides::AsDrawn => "AsDrawn",
             RevolveSides::JoinArcs => "JoinArcs",
             RevolveSides::JoinFreeForm(_) => "JoinFreeForm",
+            RevolveSides::JoinFreeFormWithKnots(_) => "JoinFreeFormWithKnots",
             RevolveSides::JoinArcsAndFreeForm(_) => "JoinArcsAndFreeForm",
+            RevolveSides::JoinArcsAndFreeFormWithKnots(_) => "JoinArcsAndFreeFormWithKnots",
         })
     }
 }

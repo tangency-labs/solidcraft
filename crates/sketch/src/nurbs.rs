@@ -157,6 +157,17 @@ impl Nurbs {
         Some((*self.knots.get(degree)?, *self.knots.get(n)?))
     }
 
+    /// The interior knot multiplicities between consecutive [`Self::segs`] spans, one for each
+    /// distinct knot strictly inside the curve's knot domain.
+    pub fn interior_knot_multiplicities(&self, n_points: usize, degree: u8) -> Option<Vec<usize>> {
+        self.check(n_points, degree).ok()?;
+        let d = usize::from(degree);
+        let (lo, hi) = self.domain(n_points, d)?;
+        let mut breaks: Vec<f64> = self.knots.iter().copied().filter(|&x| x > lo && x < hi).collect();
+        breaks.dedup();
+        Some(breaks.into_iter().map(|b| self.knots.iter().filter(|&&x| x == b).count().clamp(1, d)).collect())
+    }
+
     /// The same curve run the other way: negate and reverse the knots and reverse weights
     /// (the points reverse with them). Reflection about zero preserves every knot exactly,
     /// including intervals too narrow to survive subtraction from a large domain endpoint.

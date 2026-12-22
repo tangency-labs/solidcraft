@@ -12,7 +12,7 @@
 use std::sync::Arc;
 
 use solidcraft_kernel_api::record::{Plane, Seg2, Vec2, Vec3};
-use solidcraft_kernel_api::{Axis2, BackendError, HeldBody, HeldKernel, RailFit};
+use solidcraft_kernel_api::{Axis2, BackendError, HeldBody, HeldKernel, JointMultiplicity, RailFit};
 
 use crate::{Body, PathSeg, PointPath, Result, SweepOptions};
 use solidcraft_kernel_solidcore as adapter;
@@ -68,6 +68,25 @@ pub fn extrude_sheet_whole_curves(plane: &Plane, chains: &[Vec<Seg2>], start: f6
     adapter::extrude_sheet_whole_curves(plane, chains, start, end, one_curve)
 }
 
+/// [`extrude_sheet_whole_curves`] preserving at least the interior knot multiplicity `joint_mult`
+/// returns at each joined free-form joint ([`adapter::extrude_sheet_whole_curves_with_knots`]).
+///
+/// # Errors
+/// As [`extrude_sheet`].
+pub fn extrude_sheet_whole_curves_with_knots(
+    plane: &Plane,
+    chains: &[Vec<Seg2>],
+    start: f64,
+    end: f64,
+    joint_mult: JointMultiplicity<'_>,
+) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Extrude);
+    if let Some(made) = held_extrusion(plane, chains, start, end) {
+        return made;
+    }
+    adapter::extrude_sheet_whole_curves_with_knots(plane, chains, start, end, joint_mult)
+}
+
 /// The sheet revolution a registered kernel makes of `chains` ([`held_sheet`]), its faces facing
 /// the side the curves run when `faced`.
 fn held_revolution(plane: &Plane, chains: &[Vec<Seg2>], axis: Axis2, start: f64, sweep: f64, faced: bool) -> Option<Result<Body>> {
@@ -108,6 +127,28 @@ pub fn revolve_sheet_whole_curves(
         return made;
     }
     adapter::revolve_sheet_whole_curves(plane, chains, axis_origin, axis_dir, start, sweep, one_curve)
+}
+
+/// [`revolve_sheet_whole_curves`] preserving at least the interior knot multiplicity `joint_mult`
+/// returns at each joined free-form joint ([`adapter::revolve_sheet_whole_curves_with_knots`]).
+///
+/// # Errors
+/// As [`revolve_sheet`].
+#[allow(clippy::too_many_arguments)]
+pub fn revolve_sheet_whole_curves_with_knots(
+    plane: &Plane,
+    chains: &[Vec<Seg2>],
+    axis_origin: Vec2,
+    axis_dir: Vec2,
+    start: f64,
+    sweep: f64,
+    joint_mult: JointMultiplicity<'_>,
+) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Revolve);
+    if let Some(made) = held_revolution(plane, chains, Axis2 { origin: axis_origin, dir: axis_dir }, start, sweep, true) {
+        return made;
+    }
+    adapter::revolve_sheet_whole_curves_with_knots(plane, chains, axis_origin, axis_dir, start, sweep, joint_mult)
 }
 
 /// [`revolve_sheet`] as designs saved before it faced its faces built it
@@ -163,6 +204,25 @@ pub fn sweep_sheet_whole_curves(plane: &Plane, chains: &[Vec<Seg2>], path: &[Pat
     adapter::sweep_sheet_whole_curves(plane, chains, path, ctl, one_curve)
 }
 
+/// [`sweep_sheet_whole_curves`] preserving at least the interior knot multiplicity `joint_mult`
+/// returns at each joined free-form joint ([`adapter::sweep_sheet_whole_curves_with_knots`]).
+///
+/// # Errors
+/// As [`sweep_sheet_with`].
+pub fn sweep_sheet_whole_curves_with_knots(
+    plane: &Plane,
+    chains: &[Vec<Seg2>],
+    path: &[PathSeg],
+    ctl: &SweepOptions,
+    joint_mult: JointMultiplicity<'_>,
+) -> Result<Body> {
+    let _ = crate::which(solidcraft_kernel_api::OpKind::Sweep);
+    if let Some(made) = held_sweep(plane, chains, path, ctl) {
+        return made;
+    }
+    adapter::sweep_sheet_whole_curves_with_knots(plane, chains, path, ctl, joint_mult)
+}
+
 /// [`sweep_sheet_whole_curves`] along a path through 3D sketch curves.
 ///
 /// # Errors
@@ -175,6 +235,21 @@ pub fn sweep_sheet_point_path_whole_curves(
     one_curve: OneCurve<'_>,
 ) -> Result<Body> {
     sweep_sheet_whole_curves(plane, chains, &adopt::point_path_segs(path)?, ctl, one_curve)
+}
+
+/// [`sweep_sheet_point_path_whole_curves`] preserving at least the interior knot multiplicity
+/// `joint_mult` returns at each joined free-form joint.
+///
+/// # Errors
+/// As [`sweep_sheet_with`], and a path that is not finite.
+pub fn sweep_sheet_point_path_whole_curves_with_knots(
+    plane: &Plane,
+    chains: &[Vec<Seg2>],
+    path: &PointPath,
+    ctl: &SweepOptions,
+    joint_mult: JointMultiplicity<'_>,
+) -> Result<Body> {
+    sweep_sheet_whole_curves_with_knots(plane, chains, &adopt::point_path_segs(path)?, ctl, joint_mult)
 }
 
 /// A surface swept from chains of sketch segments on `plane` along the lines between the points

@@ -35,13 +35,24 @@ pub(crate) struct Piece {
     /// It carries on the piece before it as one curve (pieces of one ellipse or spline): SMLib
     /// gets the run as one B-spline and sweeps one wall over it.
     pub joins_previous: bool,
+    /// Minimum interior knot multiplicity to preserve at the joint with the previous piece when
+    /// [`Self::joins_previous`] is true (at least `1`).
+    pub joint_multiplicity: usize,
 }
 
 /// The segments of `loops` as pieces, loop after loop.
 pub(crate) fn pieces<'a>(loops: impl IntoIterator<Item = &'a NumberedLoop>) -> Vec<Piece> {
     loops
         .into_iter()
-        .flat_map(|l| l.lp.segs.iter().enumerate().map(|(i, s)| Piece { seg: *s, numbers: l.numbers(i).to_vec(), drawn: *s, joins_previous: false }))
+        .flat_map(|l| {
+            l.lp.segs.iter().enumerate().map(|(i, s)| Piece {
+                seg: *s,
+                numbers: l.numbers(i).to_vec(),
+                drawn: *s,
+                joins_previous: false,
+                joint_multiplicity: 1,
+            })
+        })
         .collect()
 }
 
@@ -198,14 +209,22 @@ mod imp {
     fn curves(plane: &Plane, pieces: &[Piece]) -> Result<Vec<Curve>> {
         let mut out = Vec::new();
         let mut run = Vec::new();
+        let mut min_mults = Vec::new();
         for x in pieces {
             if !x.joins_previous && !run.is_empty() {
-                out.push(joined(std::mem::take(&mut run))?);
+                out.push(joined(std::mem::take(&mut run), &std::mem::take(&mut min_mults))?);
             }
-            run.extend(unfolded(curve(plane, &x.seg)?, UNFOLD_DEPTH));
+            let sub = unfolded(curve(plane, &x.seg)?, UNFOLD_DEPTH);
+            if !sub.is_empty() {
+                if !run.is_empty() {
+                    min_mults.push(x.joint_multiplicity.max(1));
+                }
+                min_mults.extend(std::iter::repeat_n(0, sub.len().saturating_sub(1)));
+                run.extend(sub);
+            }
         }
         if !run.is_empty() {
-            out.push(joined(run)?);
+            out.push(joined(run, &min_mults)?);
         }
         Ok(out)
     }
@@ -323,16 +342,17 @@ mod imp {
     }
 
     /// Bézier curves of one degree, each starting where the one before ends, as the one B-spline
-    /// they are, by solidcore (`solidcore_ops::sweep::join_smooth_profile_pieces`): their control
-    /// points in a row on speed-matched spans with redundant Bézier joint knots removed whenever
-    /// certified within coordinate rounding and free of control-polygon folds, so pieces meeting
-    /// smoothly (a spline's spans) become a clean simple-knot wall while rational conics and
-    /// derivative jumps keep the multiplicity they need.
-    fn joined(run: Vec<Curve>) -> Result<Curve> {
+    /// they are, by solidcore (`solidcore_ops::sweep::join_smooth_profile_pieces_with_mults`):
+    /// their control points in a row on speed-matched spans with redundant Bézier joint knots
+    /// removed down to each joint's floor in `min_mults` whenever certified within coordinate
+    /// rounding and free of control-polygon folds, so pieces meeting smoothly (a spline's spans)
+    /// become a clean wall while explicit repeated knots, rational conics and derivative jumps
+    /// keep the multiplicity they need.
+    fn joined(run: Vec<Curve>, min_mults: &[usize]) -> Result<Curve> {
         if run.len() == 1 {
             return run.into_iter().next().ok_or_else(|| KernelError::Invalid("an empty run of curves".into()));
         }
-        solidcore_ops::sweep::join_smooth_profile_pieces(&run)
+        solidcore_ops::sweep::join_smooth_profile_pieces_with_mults(&run, min_mults)
             .map_err(|_| KernelError::Invalid("the pieces of one curve are not Béziers of one degree".into()))
     }
 
@@ -1141,7 +1161,7 @@ mod imp {
         let walls: Vec<Piece> = pieces
             .iter()
             .filter(|x| [0.0, 0.5, 1.0].iter().any(|t| off_axis(plane.to_world(x.seg.point_at(*t)))))
-            .map(|x| Piece { seg: x.seg, numbers: x.numbers.clone(), drawn: x.drawn, joins_previous: false })
+            .map(|x| Piece { seg: x.seg, numbers: x.numbers.clone(), drawn: x.drawn, joins_previous: false, joint_multiplicity: 1 })
             .collect();
         let about = |q: Vec3, a: f64| origin + turned(q - origin, k, a);
         let full = turn >= std::f64::consts::TAU - 1e-9;
@@ -1174,7 +1194,7 @@ mod imp {
             }
             c => c,
         };
-        joined(pieces.into_iter().map(bezier).collect())
+        joined(pieces.into_iter().map(bezier).collect(), &[])
     }
 
     /// A path segment as SMLib's curve, exactly.
@@ -1653,8 +1673,8 @@ mod imp {
                     .min_by(|a, b| a.1.total_cmp(&b.1))
                     .filter(|(_, d)| *d <= 1e-6 * size);
                 side.push(match from {
-                    Some((x, _)) => Piece { seg, numbers: x.numbers.clone(), drawn: x.drawn, joins_previous: false },
-                    None => Piece { seg, numbers: Vec::new(), drawn: seg, joins_previous: false },
+                    Some((x, _)) => Piece { seg, numbers: x.numbers.clone(), drawn: x.drawn, joins_previous: false, joint_multiplicity: 1 },
+                    None => Piece { seg, numbers: Vec::new(), drawn: seg, joins_previous: false, joint_multiplicity: 1 },
                 });
             }
         }
@@ -3007,7 +3027,7 @@ mod imp {
                         all.extend(q.numbers.iter().copied());
                     }
                 }
-                Piece { seg: x.seg, numbers: all.into_iter().collect(), drawn: x.drawn, joins_previous: false }
+                Piece { seg: x.seg, numbers: all.into_iter().collect(), drawn: x.drawn, joins_previous: false, joint_multiplicity: 1 }
             })
             .collect();
         let roles = roles(&body, start, Some(&last.0), &seeds(start, &columns, |q| q), &[], false)?;

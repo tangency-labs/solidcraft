@@ -2407,6 +2407,22 @@ pub fn join_profile_pieces(pieces: &[Curve]) -> Result<Curve> {
 /// [`Error::Argument`] for no pieces, a piece that is not such a Bézier, pieces of different
 /// degrees, or a joint whose weights do not meet at a positive finite ratio.
 pub fn join_smooth_profile_pieces(pieces: &[Curve]) -> Result<Curve> {
+    join_smooth_profile_pieces_with_mults(pieces, &[])
+}
+
+/// Like [`join_smooth_profile_pieces`], keeping at least `min_joint_mults[j]` copies of the
+/// interior knot between `pieces[j]` and `pieces[j + 1]` (the kernel's
+/// `sweep::loft_sections::runs::joined_profile_pieces_with_mults`). An empty `min_joint_mults`
+/// imposes no per-joint floor.
+///
+/// # Errors
+/// [`Error::Argument`] for no pieces, a piece that is not such a Bézier, pieces of different
+/// degrees, a `min_joint_mults` length that does not match `pieces.len() - 1`, or a joint whose
+/// weights do not meet at a positive finite ratio.
+pub fn join_smooth_profile_pieces_with_mults(
+    pieces: &[Curve],
+    min_joint_mults: &[usize],
+) -> Result<Curve> {
     let given = pieces
         .iter()
         .map(|c| match c {
@@ -2414,8 +2430,11 @@ pub fn join_smooth_profile_pieces(pieces: &[Curve]) -> Result<Curve> {
             _ => Err(Error::Argument),
         })
         .collect::<Result<Vec<_>>>()?;
-    let c = solidcore::sweep::loft_sections::runs::joined_profile_pieces(&given)
-        .map_err(argument_or_status)?;
+    let c = solidcore::sweep::loft_sections::runs::joined_profile_pieces_with_mults(
+        &given,
+        min_joint_mults,
+    )
+    .map_err(argument_or_status)?;
     Ok(Curve::Nurbs {
         degree: c.degree,
         points: c.points,
