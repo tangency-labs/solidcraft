@@ -590,7 +590,7 @@ fn offset_stand_ins(body: &Body) -> Vec<StandIn> {
         for (i, &f) in b.face_list().iter().enumerate() {
             let face = b.face(f)?;
             let (Some(s), Some(&t)) = (face.surface.as_ref(), stated.get(i)) else { continue };
-            let Some((net, bound)) = solidcore_ops::offset::certified_offset_net(k, s, t / 2.0)? else { continue };
+            let Some((net, bound, _)) = solidcore_ops::offset::certified_offset_net(k, s, t / 2.0)? else { continue };
             let d = face.uv_domain;
             let mut grid = Vec::new();
             for a in 0..=60 {
@@ -846,6 +846,65 @@ fn a_cone_far_from_the_origin_record_stabilizes_after_one_import() {
         let v = back.volume(1e-9).unwrap();
         assert!(rel(v, want) < 1e-9, "round {round}: volume {v} vs {want}");
         rec = next;
+    }
+}
+
+/// A chamfered hole's cones come back the same once the body has been read: a plate's hole
+/// chamfered at its top rim (a cone), then the edge between that cone and the hole's wall (a
+/// second cone), each written and read four times after its first import. The reader rebuilt a
+/// chamfer's cone on its written NURBS form, which gives the generator's heights back only to
+/// rounding, so it kept the cone it worked out of the form with a NURB made again from its
+/// numbers: the next write wrote another form and the cone walked (its semi-angle 44.99999999999995,
+/// ...87, ...82 degrees), and a body read back after every feature met its cones as new ones,
+/// so its check tested every one again (a circular pattern of chamfers re-checked every earlier
+/// copy's cones, about a third of the pattern's time). Kept on the written form, the record
+/// after the first import is a fixed point, and the bodies keep their counts and volumes.
+#[test]
+fn a_chamfered_hole_record_stabilizes_after_one_import() {
+    use crate::Brep;
+    let plate = Brep::make_box([0.0, 0.0, 0.0], [40.0, 40.0, 10.0]).unwrap();
+    let hole = Brep::make_cylinder([20.0, 20.0, -1.0], 5.0, 12.0).unwrap();
+    let drilled = plate.boolean(&hole, BooleanOp::Subtract).unwrap().unwrap();
+    // (picks off the rims' seam vertex, which two edges meet at)
+    let c = std::f64::consts::FRAC_1_SQRT_2;
+    let rim = |x0: f64, z: f64| [x0 + 20.0 + 5.0 * c, 20.0 + 5.0 * c, z];
+    let one = drilled.chamfer(&[rim(0.0, 10.0)], 1e-3, 1.0).unwrap();
+    let two = one.chamfer(&[rim(0.0, 9.0)], 1e-3, 0.3).unwrap();
+    // the same 3.6 m from the origin (#24663's countersinks)
+    let far_plate = Brep::make_box([3600.0, 0.0, 0.0], [40.0, 40.0, 10.0]).unwrap();
+    let far_hole = Brep::make_cylinder([3620.0, 20.0, -1.0], 5.0, 12.0).unwrap();
+    let far = far_plate.boolean(&far_hole, BooleanOp::Subtract).unwrap().unwrap();
+    let far = far.chamfer(&[rim(3600.0, 10.0)], 1e-3, 1.0).unwrap().chamfer(&[rim(3600.0, 9.0)], 1e-3, 0.3).unwrap();
+    // a round on the rim (a torus) and a ball cut into the plate (a sphere)
+    let torus = drilled.fillet(&[rim(0.0, 10.0)], 1e-3, 1.0).unwrap();
+    let ball = Brep::make_sphere([8.0, 8.0, 10.0], 4.0).unwrap();
+    let sphere = drilled.boolean(&ball, BooleanOp::Subtract).unwrap().unwrap();
+    for (name, body) in
+        [("rim chamfer", &one), ("cone to wall chamfer", &two), ("both chamfers 3.6 m out", &far), ("rim round", &torus), ("ball cut", &sphere)]
+    {
+        let first = Brep::from_record(&body.to_native().unwrap(), true).unwrap().to_native().unwrap();
+        let first_bytes = serde_json::to_vec(&first).unwrap();
+        let counts = body.counts().unwrap();
+        let want = body.volume(1e-9).unwrap();
+        let mut rec = first;
+        for round in 1..=4 {
+            let back = Brep::from_record(&rec, true).unwrap();
+            let next = back.to_native().unwrap();
+            let moved: Vec<usize> = rec
+                .faces
+                .iter()
+                .zip(&next.faces)
+                .enumerate()
+                .filter(|(_, (a, b))| serde_json::to_vec(&a.surface).unwrap() != serde_json::to_vec(&b.surface).unwrap())
+                .map(|(i, _)| i)
+                .collect();
+            assert!(moved.is_empty(), "{name}, round {round}: the surfaces of faces {moved:?} changed");
+            assert!(serde_json::to_vec(&next).unwrap() == first_bytes, "{name}, round {round}: record changed");
+            assert_eq!(back.counts().unwrap(), counts, "{name}, round {round}");
+            let v = back.volume(1e-9).unwrap();
+            assert!(rel(v, want) < 1e-9, "{name}, round {round}: volume {v} vs {want}");
+            rec = next;
+        }
     }
 }
 

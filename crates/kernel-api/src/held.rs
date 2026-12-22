@@ -20,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use solidcore_record::brep::history::{EdgeOrigin, FaceProv};
 use solidcore_record::brep::{Curve, Surface};
 
+use crate::body_values::Penetration;
 use crate::{BackendError, BackendId, ClassifiedPoint, Exported, FaceHit};
 
 /// A held body's triangles ([`HeldBody::tessellate`]): what a viewport draws and picks. A
@@ -580,6 +581,16 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// One session of queries on the body ([`crate::BodyProbe`]: where rays meet it, a face's
+    /// outward normal, whether a point lies on a face, which side of its material a point is on,
+    /// a mating wall's scan), answered by this kernel on its own form: `f` is called once with
+    /// the session. What `Probes::probe` asks for a body this kernel holds. `None`: this kernel
+    /// gives no probe session, and the probe is refused as not supported by it; the router
+    /// never reads the body back as another kernel's form to probe it.
+    fn probe(&self, _call: &'static str, _f: &mut dyn FnMut(&mut dyn crate::BodyProbe)) -> Option<Result<(), BackendError>> {
+        None
+    }
+
     /// The faces the ray from `origin` along `direction` meets, nearest first. A kernel that
     /// gives its topology ([`HeldBody::topology`]) names each face by its id there, which the
     /// router numbers; one that gives none, by its index in the record it exports. `None`: the
@@ -887,6 +898,13 @@ pub trait HeldBody: Send + Sync + std::fmt::Debug + 'static {
         None
     }
 
+    /// Greatest depth that either body's boundary reaches inside the other body.
+    /// Charge the search against `remaining` and name exhaustion in the answer.
+    /// The outer `None` leaves the budget to the router to read the records.
+    fn penetration(&self, _other: &dyn HeldBody, _tol: f64, _remaining: &mut usize) -> Option<Result<Penetration, BackendError>> {
+        None
+    }
+
     /// The point of the faces `faces`, or else of the edges `edges` (its [`HeldTopology`] ids; one
     /// list is empty), nearest `point`, on the exact trimmed faces or edges, and how far it is:
     /// `Ok(None)` when it finds none. What following a picked place on a face asks. `None`: the
@@ -1032,7 +1050,7 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _body: &dyn HeldBody,
         _edge_at: crate::Vec3,
         _start: crate::Vec3,
-        _law: &RadiusLaw,
+        _law: &crate::op_values::RadiusSpline,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
@@ -1045,7 +1063,7 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _body: &dyn HeldBody,
         _edges: &[crate::Vec3],
         _start: crate::Vec3,
-        _law: &RadiusLaw,
+        _law: &crate::op_values::RadiusSpline,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
@@ -1060,7 +1078,7 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _body: &dyn HeldBody,
         _edges: &[crate::Vec3],
         _radius: f64,
-    ) -> Option<Result<(std::sync::Arc<dyn HeldBody>, Vec<Option<EdgeTaper>>), BackendError>> {
+    ) -> Option<Result<(std::sync::Arc<dyn HeldBody>, Vec<Option<crate::op_values::Taper>>), BackendError>> {
         None
     }
 
@@ -1194,6 +1212,13 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _rails: &[Vec<crate::Vec3>],
         _fit: crate::RailFit,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// `body`'s faces as a surface body (a closed solid a closed surface, no shell bounding a
+    /// region), held by this kernel, with its history over `[body]` (each face and edge the
+    /// body's). `None`: the router runs solidcore's.
+    fn as_surface(&self, _body: &dyn HeldBody) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
 
@@ -1472,6 +1497,20 @@ pub trait HeldKernel: Send + Sync + std::fmt::Debug + 'static {
         _plane: &crate::Plane,
         _section: &crate::Loop2,
         _apex: crate::Vec3,
+    ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
+        None
+    }
+
+    /// A loft through two or more closed planar `sections`, in order, closing at `apex` past the
+    /// last, following guide `rails` if any, held by this kernel, with its history over no
+    /// operands. `None`: the router runs solidcore's (#15860).
+    fn loft_sections_to_point(
+        &self,
+        _sections: &[(crate::Plane, crate::Loop2)],
+        _joins: &[bool],
+        _apex: crate::Vec3,
+        _rails: &[Vec<crate::Vec3>],
+        _fit: crate::RailFit,
     ) -> Option<Result<std::sync::Arc<dyn HeldBody>, BackendError>> {
         None
     }
@@ -1782,4 +1821,28 @@ pub struct Imported {
     pub faces: Vec<u64>,
     /// Per record edge index, the kernel's id of that edge.
     pub edges: Vec<u64>,
+}
+
+/// Where the record of held bodies was read, and how often.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecordReads {
+    /// Records made from held bodies: one for each body whose record was read.
+    pub conversions: u64,
+    /// Reads of a held body's record, a body's first included.
+    pub reads: u64,
+    /// By the line that read, by file and line.
+    pub sites: Vec<RecordReadSite>,
+}
+
+/// One line that read the record of held bodies ([`RecordReads::sites`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RecordReadSite {
+    /// The file of the line.
+    pub file: &'static str,
+    /// The line.
+    pub line: u32,
+    /// The reads it made.
+    pub reads: u64,
+    /// The records its reads made.
+    pub conversions: u64,
 }
