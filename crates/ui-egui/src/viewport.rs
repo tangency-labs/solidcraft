@@ -217,9 +217,13 @@ pub struct ViewportState {
     /// The faces the modelling kernel refuses that the window points at (a failed operation's
     /// message, a "needs repair" row under the pointer): ringed in the error colour. What this
     /// frame asks for ([`crate::refused_part::ring`]) is drawn from the next one on, so the ring
-    /// goes when nothing asks for it any more.
-    pub(crate) refused_ring: Vec<(String, usize)>,
-    pub(crate) refused_ring_next: Vec<(String, usize)>,
+    /// goes when nothing asks for it any more. Each is the body, the face, and whether a
+    /// refused-faces list asks for it ([`crate::refused_part::ring_listed`]): only those are
+    /// tinted through the body.
+    pub(crate) refused_ring: Vec<(String, usize, bool)>,
+    pub(crate) refused_ring_next: Vec<(String, usize, bool)>,
+    /// The window was drawn since the ring was last handed over ([`crate::refused_part::next_frame`]).
+    pub(crate) refused_ring_drawn: bool,
     /// A drag on the handles of the drawing being placed (Insert SVG / DXF).
     pub(crate) insert_drag: Option<crate::insert_handles::Drag>,
     /// A drag on the handles of the Transform window's box.
@@ -11489,15 +11493,19 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     // in the error colour, over the shading (and dimmed where the model hides it), like the
     // selection's outline.
     // The face itself tinted (a face whose edges are two small circles still reads as one),
-    // `fill` the mesh the body is shaded with, `m` the one its edges are drawn from.
+    // `fill` the mesh the body is shaded with, `m` the one its edges are drawn from; `tint`
+    // false where the face is tinted through the body instead (below).
     let ring = |sc: &mut GpuScene,
                 fill: &solidcraft_engine::geom::Mesh,
                 m: &solidcraft_engine::geom::Mesh,
                 face: usize,
                 ink: Color32,
                 k: f32,
-                width: f32| {
-        face_tris(sc, fill, face, c4(ink.gamma_multiply(0.35 * k)), false);
+                width: f32,
+                tint: bool| {
+        if tint {
+            face_tris(sc, fill, face, c4(ink.gamma_multiply(0.35 * k)), false);
+        }
         let hidden = sc.color(c4(ink.gamma_multiply(0.45 * k)));
         let colours = EdgeColours { halo: sc.color(c4(ink.gamma_multiply(0.5 * k))), core: sc.color(c4(ink.gamma_multiply(k))), hidden };
         for (ei, e) in m.edges.iter().enumerate() {
@@ -11506,9 +11514,11 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             }
         }
     };
-    for (body, face) in &app.viewport.refused_ring {
+    // A face a refused-faces list rings is tinted through the body (below), not over it as well.
+    let listed = app.preview.refused.is_some() && app.ui.visual_style != 2;
+    for (body, face, from_list) in &app.viewport.refused_ring {
         let Some(b) = st.body(body).filter(|_| crate::viewport::body_shown(app, body)) else { continue };
-        ring(&mut sc, &shown(b), &drawn_mesh(app, b), *face, t.error, 1.0, 3.0);
+        ring(&mut sc, &shown(b), &drawn_mesh(app, b), *face, t.error, 1.0, 3.0, !(listed && *from_list));
     }
     // The member ends an open Endplate Connector editor would fit: the same ring in the
     // selection's colour, fainter than a pick. Their faces are numbered as the preview built the
@@ -11526,7 +11536,7 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
             Some(face)
         };
         if let Some(face) = face {
-            ring(&mut sc, &shown(b), &drawn_mesh(app, b), face, t.sel_edge, 0.7, 2.0);
+            ring(&mut sc, &shown(b), &drawn_mesh(app, b), face, t.sel_edge, 0.7, 2.0, true);
         }
     }
     // The hovered row or profile face stays visible through the covering body.
@@ -11539,6 +11549,15 @@ fn build_highlight_with_projection(app: &SolveApp, routes: &[(String, Vec<Vec3>)
     {
         let fill = sc.color(c4(t.hover_profile));
         mesh_faces(&shown(body), |index| index as usize == face, |p, n| sc.xray_tri(p, n, fill));
+    }
+    // A face a refused-faces list rings, tinted through the body too: a hole inside the part,
+    // whose only edges are its end circles (seen edge-on from some views), still reads as one.
+    // Only for that list's rings (Repair Part's ring is as it was), and not in wireframe.
+    for (body, face, _) in app.viewport.refused_ring.iter().filter(|(_, _, from_list)| listed && *from_list) {
+        if let Some(b) = st.body(body).filter(|_| crate::viewport::body_shown(app, body)) {
+            let fill = sc.color(c4(t.error.gamma_multiply(0.35)));
+            mesh_faces(&shown(b), |index| index as usize == *face, |p, n| sc.xray_tri(p, n, fill));
+        }
     }
     // Through-body triangles share the same always-visible pass as Select Other.
     // The cached opaque feedback block only carries depth-tested triangles and lines.

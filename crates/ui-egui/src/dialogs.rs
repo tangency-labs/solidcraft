@@ -6960,7 +6960,7 @@ fn missing_edge_label(s: &Session, p: Vec3) -> String {
 }
 
 pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog, ui: &mut egui::Ui) {
-    use crate::tool_form::{Content, Field, render, render_region};
+    use crate::tool_form::{Accessory, Content, Field, render, render_region};
     if matches!(d.kind, Kind::SketchModify(_))
         && d.previews()
         && let Err(error) = apply_commands(app, d)
@@ -7092,8 +7092,34 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                 None => Some(detail.clone()),
             };
             let (mut apply_fit, mut copy, mut repair, mut report) = (false, false, false, false);
+            // A refusal of faces lists them, one group per reason, in a list that scrolls past a
+            // few rows; the face under the pointer is ringed in the view.
+            let mut listed = refused_list(app, &error);
+            let readouts: Vec<Vec<solidcraft_ui_intent::form::Readout>> =
+                listed.iter_mut().flat_map(|l| l.groups.iter_mut()).map(|g| std::mem::take(&mut g.rows)).collect();
+            let mut hovered: Vec<Option<usize>> = vec![None; listed.as_ref().map_or(0, |l| l.groups.len())];
+            let mut chosen: Vec<Option<usize>> = hovered.clone();
             let mut fields = Vec::new();
-            if let Some(message) = &msg {
+            if let Some(list) = &listed {
+                fields.push(Field::content("refused_head", Content::Error(&list.head)).with_help(&detail));
+                let mut rows = Vec::new();
+                for (((group, readout), hover), choice) in list.groups.iter().zip(readouts).zip(hovered.iter_mut()).zip(chosen.iter_mut()) {
+                    rows.push(Field::content(&group.heading_id, Content::Heading(&group.reason)));
+                    rows.push(Field::content(&group.advice_id, Content::Note(&group.advice)));
+                    rows.push(Field::accessory(
+                        &group.rows_id,
+                        Accessory::Readouts {
+                            namespace: "refused",
+                            secondary_label: None,
+                            wrapped: true,
+                            rows: readout,
+                            chosen: choice,
+                            hovered: hover,
+                        },
+                    ));
+                }
+                fields.push(Field::accessory("refused_faces", Accessory::Scroll { visible_rows: REFUSED_ROWS, children: rows }));
+            } else if let Some(message) = &msg {
                 fields.push(Field::content("error", Content::Error(message)).with_help(&detail));
             }
             let fit_label = fit.as_ref().map(|size| tr!("ui.fillet_use_fit_size", size = size));
@@ -7119,6 +7145,15 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
                 fields.push(Field::action("issue", "Create Issue…", true, &mut report).target("dialog:create_issue"));
             }
             let rect = render_region(ui, fields);
+            if let Some(list) = &listed {
+                for (group, hover) in list.groups.iter().zip(&hovered) {
+                    if let Some((face, name)) = hover.and_then(|i| group.faces.get(i))
+                        && let Some(face) = refused_face_now(app, &list.body, *face, name)
+                    {
+                        crate::refused_part::ring_listed(app, &list.body, face);
+                    }
+                }
+            }
             if copy {
                 ui.ctx().copy_text(error.clone());
             }
@@ -7163,6 +7198,141 @@ pub(crate) fn error_rows(app: &mut SolveApp, ctx: &egui::Context, d: &mut Dialog
             }
             ui.data_mut(|m| m.insert_temp(shown_id, error));
         }
+    }
+}
+
+/// How many rows of a refusal's face list show before it scrolls.
+const REFUSED_ROWS: usize = 8;
+
+/// A refusal of faces as the dialog lists it ([`refused_list`]).
+struct RefusedList {
+    body: String,
+    head: String,
+    groups: Vec<RefusedRows>,
+}
+
+/// One reason's faces in a [`RefusedList`].
+struct RefusedRows {
+    heading_id: String,
+    advice_id: String,
+    rows_id: String,
+    reason: String,
+    advice: String,
+    rows: Vec<solidcraft_ui_intent::form::Readout>,
+    /// The face of each row, in the body's face order before the feature, and its name.
+    faces: Vec<(usize, String)>,
+}
+
+/// The ids of what the dialog says about faces refused for `why`: its heading and its advice.
+fn refused_why_ids(why: solidcraft_engine::doc::RefusedWhy) -> (&'static str, &'static str) {
+    use solidcraft_engine::doc::RefusedWhy as W;
+    match why {
+        W::Closes => ("refused_faces.closes", "refused_faces.closes_advice"),
+        W::EdgeVanishes => ("refused_faces.edge_vanishes", "refused_faces.edge_vanishes_advice"),
+        W::LoopsCross => ("refused_faces.loops_cross", "refused_faces.loops_cross_advice"),
+        W::LoopGap => ("refused_faces.loop_gap", "refused_faces.loop_gap_advice"),
+        W::FailsCheck => ("refused_faces.fails_check", "refused_faces.fails_check_advice"),
+        W::NotManifold => ("refused_faces.not_manifold", "refused_faces.not_manifold_advice"),
+        _ => ("refused_faces.other", "refused_faces.other_advice"),
+    }
+}
+
+/// The id of what a refused face of `kind` is called in the list.
+fn refused_kind_id(kind: solidcraft_engine::doc::RefusedKind) -> &'static str {
+    use solidcraft_engine::doc::RefusedKind as K;
+    match kind {
+        K::Wall => "refused_faces.kind_wall",
+        K::TaperedWall => "refused_faces.kind_tapered_wall",
+        K::HoleWall => "refused_faces.kind_hole_wall",
+        K::RoundWall => "refused_faces.kind_round_wall",
+        K::Round => "refused_faces.kind_round",
+        K::CornerRound => "refused_faces.kind_corner_round",
+        _ => "refused_faces.kind_face",
+    }
+}
+
+/// Face `face` (named `name`) of `body`, as the model shows the body now: the same face where it
+/// still has that name, else the face that has the name now (an edit before the feature, or a
+/// feature after it, renumbered the faces), none where no face has it. The view rings it on the
+/// body by that name: a component's first placement, which keeps the body's own name, not a
+/// second one (named after its placement).
+pub(crate) fn refused_face_now(app: &SolveApp, body: &str, face: usize, name: &str) -> Option<usize> {
+    let st = app.session.model.state();
+    let names = solidcraft_engine::doc::naming::face_names(st.body(body)?);
+    if names.get(face).is_some_and(|n| n == name) {
+        return Some(face);
+    }
+    names.iter().position(|n| n == name)
+}
+
+/// The faces behind `error`, when it is the preview's refusal of faces: one row per face, named
+/// by the feature that made it and what kind of face it is, repeats numbered ("TopRound · round 2").
+fn refused_list(app: &SolveApp, error: &str) -> Option<RefusedList> {
+    let refused = app.preview.refused.as_ref()?;
+    let shown = app.preview.error.as_deref()?;
+    if !(error == shown || error.ends_with(shown)) {
+        return None;
+    }
+    let groups = refused
+        .groups
+        .iter()
+        .enumerate()
+        .map(|(g, group)| {
+            let label =
+                |f: &solidcraft_engine::doc::RefusedFace| f.feature.clone().unwrap_or_else(|| tr!("refused_faces.earlier_feature").to_string());
+            let rows = group
+                .faces
+                .iter()
+                .enumerate()
+                .map(|(i, f)| {
+                    let same = |o: &&solidcraft_engine::doc::RefusedFace| label(o) == label(f) && o.kind == f.kind;
+                    let count = group.faces.iter().filter(same).count();
+                    let nth = group.faces.iter().take(i + 1).filter(same).count();
+                    let kind = solidcraft_ui_text::tr_by_id(refused_kind_id(f.kind));
+                    let kind = if count > 1 { format!("{kind} {nth}") } else { kind.to_string() };
+                    solidcraft_ui_intent::form::Readout {
+                        key: format!("{g}:{i}"),
+                        // one label, "HoleA · hole wall": the feature that made it and its kind
+                        name: format!("{} · {kind}", label(f)),
+                        value: String::new(),
+                        secondary: None,
+                        copy_text: String::new(),
+                        selected: None,
+                        copy: false,
+                        flagged: true,
+                    }
+                })
+                .collect();
+            RefusedRows {
+                heading_id: format!("refused_reason_{g}"),
+                advice_id: format!("refused_advice_{g}"),
+                rows_id: format!("refused_rows_{g}"),
+                reason: solidcraft_ui_text::tr_by_id(refused_why_ids(group.why).0).to_string(),
+                advice: solidcraft_ui_text::tr_by_id(refused_why_ids(group.why).1).to_string(),
+                rows,
+                faces: group.faces.iter().map(|f| (f.face, f.name.clone())).collect(),
+            }
+        })
+        .collect();
+    Some(RefusedList { body: refused.body.clone(), head: refused_head(&refused.head, refused.groups.iter().map(|g| g.faces.len()).sum()), groups })
+}
+
+/// The short line above a refusal's list, in the prototype's words: "Can't draft one face at
+/// 20°." The kernel's own words stay in its hover text and in Create Issue.
+pub(crate) fn refused_head(head: &solidcraft_engine::doc::RefusedHead, count: usize) -> String {
+    use solidcraft_engine::doc::RefusedHead as H;
+    match head {
+        H::Draft { degrees } => {
+            let d = format!("{degrees:.3}");
+            let angle = format!("{}°", d.trim_end_matches('0').trim_end_matches('.'));
+            if count == 1 {
+                tr!("refused_faces.head_draft_one", angle = &angle).to_string()
+            } else {
+                let count = count.to_string();
+                tr!("refused_faces.head_draft_many", count = &count, angle = &angle).to_string()
+            }
+        }
+        _ => tr!("refused_faces.head_other").to_string(),
     }
 }
 

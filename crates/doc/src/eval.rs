@@ -3023,6 +3023,7 @@ struct CachedEval<S> {
     import_report: Option<Arc<kernel::ImportReport>>,
     repair: Option<Arc<kernel::RepairReport>>,
     lost_projections: Option<Arc<Vec<crate::LostProjection>>>,
+    refused_faces: Option<Arc<crate::RefusedFaces>>,
     ms: f64,
     state: S,
     /// Built under `Validation::Off` with its steps recorded ([`UncheckedBuild`]).
@@ -3785,9 +3786,9 @@ impl Change {
 }
 
 impl<S> CachedEval<S> {
-    /// Whether its error or warning holds `name`.
+    /// Whether its error or warning holds `name`, or its refused-faces list names a feature by it.
     fn quotes(&self, name: &str) -> bool {
-        self.error.iter().chain(&self.warning).any(|m| m.contains(name))
+        self.error.iter().chain(&self.warning).any(|m| m.contains(name)) || self.refused_faces.as_deref().is_some_and(|l| lists_by(l, name))
     }
 
     /// The same evaluation, with `state` for its result.
@@ -3799,6 +3800,7 @@ impl<S> CachedEval<S> {
             import_report: self.import_report.clone(),
             repair: self.repair.clone(),
             lost_projections: self.lost_projections.clone(),
+            refused_faces: self.refused_faces.clone(),
             ms: self.ms,
             state,
             unchecked: self.unchecked.clone(),
@@ -4377,6 +4379,10 @@ pub struct FeatureResult {
     /// ([`crate::DocError::LostProjections`]; `error` is their message).
     #[serde(skip)]
     pub lost_projections: Option<Arc<Vec<crate::LostProjection>>>,
+    /// A feature that failed refusing some faces of its body: which, grouped by why
+    /// ([`crate::DocError::RefusedFaces`]; `error` is their message), for its dialog to list.
+    #[serde(skip)]
+    pub refused_faces: Option<Arc<crate::RefusedFaces>>,
     pub ms: f64,
     pub skipped: bool,
     /// Not evaluated on the document's current inputs: a feature at or after a sketch shown live
@@ -10976,8 +10982,24 @@ fn proofs_cannot_change(kind: &FeatureKind, error: &DocError) -> bool {
 fn feature_failure_code(error: &DocError) -> Option<kernel::ErrorCode> {
     match error {
         DocError::Kernel(error) => kernel::failure::code_for(error),
+        // the code of the kernel call whose refusal named the faces
+        DocError::RefusedFaces { code, .. } => code.clone(),
         _ => None,
     }
+}
+
+/// Whether a refused-faces list names a face by the feature called `name` that made it.
+fn lists_by(list: &crate::RefusedFaces, name: &str) -> bool {
+    list.groups.iter().flat_map(|g| &g.faces).any(|f| f.feature.as_deref() == Some(name))
+}
+
+/// Whether the fast run's refusal that listed faces is the result in place of the certified run's
+/// outcome `certified`: only for a failure that says less, with no list of its own (`listed`).
+/// A certified success stands, as do a panic the kernel caught, a run the kernel stopped before
+/// it answered (`stopped`: cancelled, or out of fuel) and a cancelled job (`cancelled`): each is
+/// the reason the certified run gave no refusal, not a refusal that says less.
+fn fast_refusal_stands<T>(certified: &std::result::Result<T, kernel::KernelError>, listed: bool, stopped: bool, cancelled: bool) -> bool {
+    !listed && !stopped && !cancelled && matches!(certified, Err(e) if !matches!(e, kernel::KernelError::Internal(_)))
 }
 
 /// How a live preview runs features when "Certify geometry" is off.
@@ -12213,6 +12235,7 @@ impl Model {
                         import_report: None,
                         repair: None,
                         lost_projections: None,
+                        refused_faces: None,
                         ms: 0.0,
                         skipped: true,
                         stale: false,
@@ -12253,6 +12276,7 @@ impl Model {
                         import_report: None,
                         repair: None,
                         lost_projections: None,
+                        refused_faces: None,
                         ms: 0.0,
                         skipped: false,
                         stale: false,
@@ -12319,6 +12343,7 @@ impl Model {
                                 import_report: r.import_report.clone(),
                                 repair: r.repair.clone(),
                                 lost_projections: r.lost_projections.clone(),
+                                refused_faces: r.refused_faces.clone(),
                                 ms: r.ms,
                                 state: r.state.clone(),
                                 unchecked: r.unchecked.clone(),
@@ -12384,6 +12409,7 @@ impl Model {
                         import_report: c.import_report,
                         repair: c.repair,
                         lost_projections: c.lost_projections,
+                        refused_faces: c.refused_faces,
                         ms: c.ms,
                         skipped: false,
                         stale: false,
@@ -12485,6 +12511,7 @@ impl Model {
                                 import_report: r.import_report.clone(),
                                 repair: r.repair.clone(),
                                 lost_projections: None,
+                                refused_faces: None,
                                 ms: r.ms,
                                 state: next.clone(),
                                 unchecked: None,
@@ -12510,6 +12537,7 @@ impl Model {
                             import_report: r.import_report.clone(),
                             repair: r.repair.clone(),
                             lost_projections: None,
+                            refused_faces: None,
                             ms: r.ms,
                             skipped: false,
                             stale: false,
@@ -12622,6 +12650,7 @@ impl Model {
                 let mut import_report = cached.as_ref().and_then(|c| c.import_report.clone());
                 let mut repair = cached.as_ref().and_then(|c| c.repair.clone());
                 let mut lost_projections = cached.as_ref().and_then(|c| c.lost_projections.clone());
+                let mut refused_faces = cached.as_ref().and_then(|c| c.refused_faces.clone());
                 // Face references by name: move each face point onto its named face (on the body the
                 // feature names, when it names one and the face is there).
                 let renamed;
@@ -12690,6 +12719,9 @@ impl Model {
                             (rigor, _) => (None, rigor),
                         };
                         unretried = first == kernel::rigor::Rigor::Fast && self.preview == PreviewRigor::FastOnly;
+                        // The fast run's refusal that listed faces, its error and its code: given
+                        // in place of a certified run that fails without a list of its own.
+                        let mut fast_refusal = None;
                         let mut at = start_at;
                         loop {
                             // A fast run's refusal is dropped for the certified run: it need not be
@@ -12697,6 +12729,9 @@ impl Model {
                             let retried = kernel::rigor::CertifiedRetry::follows(retry.is_some());
                             // The run failed in a way its certified run gives again word for word.
                             let mut settled = false;
+                            // The kernel stopped the run before it answered (`Stopped`: cancelled,
+                            // or out of fuel), which the error below no longer says.
+                            let mut stopped = false;
                             let r = kernel::with_rigor(at, || {
                                 kernel::guard(&f.name, || {
                                     let _val_guard = EvalValidationGuard::new(validation);
@@ -12735,11 +12770,15 @@ impl Model {
                                         // A panic the kernel caught stays one.
                                         crate::DocError::Kernel(kernel::KernelError::Internal(m)) => kernel::KernelError::Internal(m),
                                         e => {
+                                            stopped = matches!(e, crate::DocError::Kernel(kernel::KernelError::Stopped(_)));
                                             kernel_error_code = feature_failure_code(&e);
                                             settled = proofs_cannot_change(&f.kind, &e)
                                                 || kernel_error_code.as_ref().is_some_and(kernel::failure::corner_edges_not_computed);
                                             if let crate::DocError::LostProjections { links, .. } = &e {
                                                 lost_projections = Some(Arc::new(links.clone()));
+                                            }
+                                            if let crate::DocError::RefusedFaces { faces, .. } = &e {
+                                                refused_faces = Some(Arc::new((**faces).clone()));
                                             }
                                             let e = crate::parting_draft::name_body_choices(eval_doc, f, &next, e);
                                             kernel::KernelError::Failed(e.in_feature(&f.name).to_string())
@@ -12772,6 +12811,7 @@ impl Model {
                                         next.named_faces.insert(f.id, points.clone());
                                     }
                                     warning = notes.clone();
+                                    fast_refusal = refused_faces.take().map(|faces| (r.clone(), faces, kernel_error_code.clone()));
                                     (import_report, repair, lost_projections, kernel_error_code, apart) = (None, None, None, None, None);
                                     kernel::failure::clear();
                                     at = kernel::rigor::Rigor::Certified;
@@ -12780,6 +12820,18 @@ impl Model {
                                     // A preview's refusal that the certified run would give again
                                     // is the feature's result: cached as any other.
                                     unretried &= !settled;
+                                    // A certified run that fails without listing faces says less
+                                    // than the fast run's refusal that listed them (a facts query
+                                    // the proofs can't finish, C30): that refusal is the result.
+                                    // A panic the kernel caught, a stop and a cancel stay as they are.
+                                    let cancelled = kernel::stop_token().is_some_and(|t| t.is_cancelled())
+                                        || kernel::watch::cancelled()
+                                        || crate::progress::cancelled();
+                                    let says_less = fast_refusal_stands(&r, refused_faces.is_some(), stopped, cancelled);
+                                    if let Some((fast, faces, code)) = fast_refusal.take().filter(|_| says_less) {
+                                        (refused_faces, kernel_error_code) = (Some(faces), code);
+                                        break fast;
+                                    }
                                     break r;
                                 }
                             }
@@ -13001,6 +13053,7 @@ impl Model {
                     (_, None) => None,
                 };
                 let lost_projections = lost_projections.filter(|_| error.is_some());
+                let refused_faces = refused_faces.filter(|_| error.is_some());
                 // A panic is no result to reuse: the kernel was replaced after it. Work its watcher
                 // stopped may have been cut short (a boolean that gave up): it is not kept either.
                 if !self.no_cache && !watched.cancelled() && !internal && !(unretried && error.is_some()) && (!replayed || self.kept.0.is_some()) {
@@ -13011,6 +13064,7 @@ impl Model {
                         import_report: import_report.clone(),
                         repair: repair.clone(),
                         lost_projections: lost_projections.clone(),
+                        refused_faces: refused_faces.clone(),
                         ms,
                         state: state.clone(),
                         unchecked: unchecked.clone(),
@@ -13049,6 +13103,7 @@ impl Model {
                     import_report,
                     repair,
                     lost_projections,
+                    refused_faces,
                     ms,
                     skipped: false,
                     stale: false,
@@ -13690,11 +13745,14 @@ impl Model {
     /// False, leaving the model as it was, when the rename can't be followed that way and the
     /// design must be evaluated: the model isn't the design's, a body of that name comes and goes
     /// or isn't the same body throughout, a later body's name is worked out from a body later
-    /// features change, a message quotes it, or it is sheet metal or named in a later feature's
-    /// face references. The threads on it, cosmetic and modelled, take its new name.
+    /// features change, a message or a refused-faces list (the body its faces are on) quotes it,
+    /// or it is sheet metal or named in a later feature's face references. The threads on it,
+    /// cosmetic and modelled, take its new name.
     pub fn rename_body(&mut self, doc: &Document, old: &str, new: &str) -> bool {
         let Some(at) = self.body_rename_start(doc, old, new) else { return false };
-        let quoted = self.results.iter().skip(at).any(|r| [&r.error, &r.warning].into_iter().flatten().any(|m| m.contains(old)));
+        let quoted = self.results.iter().skip(at).any(|r| {
+            [&r.error, &r.warning].into_iter().flatten().any(|m| m.contains(old)) || r.refused_faces.as_deref().is_some_and(|l| l.body == old)
+        });
         if quoted || self.results.iter().any(|r| r.state.surface_sheets.iter().any(|x| x.body == old)) {
             return false;
         }
@@ -13783,8 +13841,8 @@ impl Model {
     /// Follow a rename of feature `id` to `doc`'s name for it without evaluating anything: a
     /// feature's name labels it (its result, its sketch, its construction geometry) but builds
     /// nothing. False, leaving the model as it was, when the model isn't the design's, the
-    /// feature failed, or an error, a warning or a sheet metal body's flat pattern quotes its old
-    /// name: evaluate then.
+    /// feature failed, or an error, a warning, a sheet metal body's flat pattern or a refused-faces
+    /// list (the feature that made a face) quotes its old name: evaluate then.
     pub fn rename_feature(&mut self, doc: &Document, id: u64) -> bool {
         // A cached result is found by what its feature reads, not by names. One quoting the old
         // name in its error or warning, or holding a sketch or construction entry under it, must
@@ -13808,6 +13866,11 @@ impl Model {
         // reordered ahead of the sketch it needs.
         let old = self.results.get(at).map(|r| r.name.clone()).unwrap_or_default();
         if self.results.iter().any(|r| r.error.as_deref().is_some_and(|e| r.id == id || e.contains(&old))) {
+            return false;
+        }
+        // So may a refused-faces list, which names the feature that made each face ("Box1 · wall")
+        // where its error doesn't.
+        if self.results.iter().any(|r| r.refused_faces.as_deref().is_some_and(|l| lists_by(l, &old))) {
             return false;
         }
         // So may a warning (a mirror of it while it is suppressed: "`{name}` suppressed and not
@@ -35703,7 +35766,12 @@ fn eval_feature_kind(
             let pl = doc.resolve_plane_in(vals, neutral, 0, f.component, Some(st))?;
             let i = body_at(st, body, &crate::plain(faces))?;
             let Some(mb) = st.bodies.get(i).cloned() else { return Err(DocError::Invalid("body".into())) };
-            let nb = Traced::step(kernel::draft(&mb.body, &crate::plain(faces), &pl, pull.0, a)?, &[&mb.traced()]);
+            // A face the kernel refuses is listed by the dialog and lit in the view.
+            let drafted = kernel::draft(&mb.body, &crate::plain(faces), &pl, pull.0, a).map_err(|e| {
+                let along = kernel::pull_side::Pull { origin: pl.origin, direction: pull.0, on_plane: (mb.body.size() * 1e-9).max(1e-9) };
+                crate::refused_faces::of_kernel(doc, &mb, e, crate::RefusedHead::Draft { degrees: a.to_degrees() }, &along)
+            })?;
+            let nb = Traced::step(drafted, &[&mb.traced()]);
             if let Some(slot) = st.bodies.get_mut(i) {
                 *slot = mb.remade(nb);
             }

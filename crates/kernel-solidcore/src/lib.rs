@@ -965,7 +965,8 @@ pub(crate) fn call_error(error: &solidcraft_smlib::Error) -> solidcraft_kernel_a
         SmError::Refused(refusal) | SmError::RefusedWithDiagnostic { refusal, .. } => offset_cause(refusal),
         _ => None,
     };
-    solidcraft_kernel_api::CallError { words: error.to_string(), status, offset }
+    // The face is the adapter's to name, in the record's numbering ([`crate::offset_backend`]).
+    solidcraft_kernel_api::CallError { words: error.to_string(), status, offset, face: None }
 }
 
 /// The interface's cause of solidcore's refusal to move faces, for those it names.

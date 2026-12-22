@@ -667,6 +667,7 @@ fn eval_component_chain(
             import_report,
             repair,
             lost_projections: None,
+            refused_faces: None,
             ms,
             state: change,
             unchecked: None,
