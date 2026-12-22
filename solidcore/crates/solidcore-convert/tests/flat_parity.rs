@@ -262,7 +262,7 @@ fn one(
     z.as_object_mut().unwrap().remove("version");
     // `PARITY_DUMP=<dir>` and `PARITY_ONLY=<part of a name>`: both records written there
     if let (Ok(dir), Ok(only)) = (std::env::var("PARITY_DUMP"), std::env::var("PARITY_ONLY")) {
-        if name.contains(&only) {
+        if name.contains(&only.replace('\\', "/")) {
             let stem = name.replace(['/', ':'], "_");
             std::fs::write(format!("{dir}/{stem}.in.json"), a.to_string()).unwrap();
             std::fs::write(format!("{dir}/{stem}.out.json"), z.to_string()).unwrap();
@@ -493,6 +493,15 @@ fn pinned() -> BTreeMap<String, BTreeSet<String>> {
             set(&[".edges[*].curve.end[*]"]),
             &["assemblies/cov-contact-check-touching-faces-do-not-overlap.json:b725"],
         ),
+        // six blend faces of a cut wall, each on a part of its net (face 10 on u 629.5 to 764.0 of
+        // 299.2 to 767.6; the other corpus blends span their nets whole). Adopting the
+        // definition (`procedural_blend::convert::adopt_definitions`) sets the face's surface
+        // again, and `SetSurface` gives the face its surface's natural domain, the whole net's.
+        // The trims are kept as they were, so the face is the same; only its box is wider
+        (
+            set(&[".faces[*].domain[*][*]"]),
+            &["fillets/t7073-chamfer-holds-its-setback-along-a-cut-across-an-s-wall.json:b73"],
+        ),
     ];
     let mut out = BTreeMap::new();
     for (classes, bodies) in groups {
@@ -577,7 +586,12 @@ fn parity(stride: usize) {
             .read_to_string(&mut text)
             .unwrap();
         let records: Value = serde_json::from_str(&text).unwrap();
-        let short = f.strip_prefix(corpus()).unwrap_or(&f).display().to_string();
+        // The pinned body names use forward slashes on every platform.
+        let short = f
+            .strip_prefix(corpus())
+            .unwrap_or(&f)
+            .to_string_lossy()
+            .replace('\\', "/");
         for (id, how) in bodies {
             let record: Record = serde_json::from_value(records[&id].clone()).unwrap();
             let unchecked: Vec<usize> = how["unchecked"]

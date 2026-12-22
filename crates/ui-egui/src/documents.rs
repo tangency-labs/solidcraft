@@ -1146,6 +1146,7 @@ struct ViewOptions {
     up_axis: solidcraft_viewport::UpAxis,
     auto_ortho_faces: bool,
     visual_style: u8,
+    last_shaded_style: u8,
     view_angles_lock_yaw: bool,
     view_angles_lock_pitch: bool,
     view_angles_lock_roll: bool,
@@ -1168,6 +1169,7 @@ impl ViewOptions {
             up_axis: ui.up_axis,
             auto_ortho_faces: ui.auto_ortho_faces,
             visual_style: ui.visual_style,
+            last_shaded_style: ui.last_shaded_style,
             view_angles_lock_yaw: ui.view_angles_lock_yaw,
             view_angles_lock_pitch: ui.view_angles_lock_pitch,
             view_angles_lock_roll: ui.view_angles_lock_roll,
@@ -1183,6 +1185,7 @@ impl ViewOptions {
         std::mem::swap(&mut self.up_axis, &mut ui.up_axis);
         std::mem::swap(&mut self.auto_ortho_faces, &mut ui.auto_ortho_faces);
         std::mem::swap(&mut self.visual_style, &mut ui.visual_style);
+        std::mem::swap(&mut self.last_shaded_style, &mut ui.last_shaded_style);
         std::mem::swap(&mut self.view_angles_lock_yaw, &mut ui.view_angles_lock_yaw);
         std::mem::swap(&mut self.view_angles_lock_pitch, &mut ui.view_angles_lock_pitch);
         std::mem::swap(&mut self.view_angles_lock_roll, &mut ui.view_angles_lock_roll);
@@ -2482,7 +2485,6 @@ fn method_requires_foreground_tab(req: &crate::control::ControlRequest) -> bool 
             | "ui.panel_fixture"
             | "ui.icon_audit"
             | "document.import"
-            | "document.saved"
     ) {
         return true;
     }
@@ -2671,12 +2673,14 @@ pub(crate) fn reuse_path(app: &mut SolveApp, path: &str) -> Result<bool, String>
 
 /// [`reuse_path`], setting `read_only` on the reused session before switching to it when
 /// `read_only` is true so `switch` does not trigger unasked background link updates (#30071).
+/// A file read-only on disk sets it too, as `doc.open` does for a file it reads (#35308).
 pub(crate) fn reuse_path_read_only(app: &mut SolveApp, path: &str, read_only: bool) -> Result<bool, String> {
     solidcraft_engine::io::vfs::check(path).map_err(|e| e.to_string())?;
     // Imports create unsaved designs, rather than owning their source file.
     if solidcraft_engine::io::is_step_path(path) || solidcraft_engine::io::is_mesh_path(path) {
         return Ok(false);
     }
+    let read_only = read_only || solidcraft_engine::io::safe_write::is_read_only_on_disk(std::path::Path::new(path));
     let matches = |s: &Session| s.path.as_deref().is_some_and(|p| same_path(p, path));
     let index = if matches(&app.session) {
         Some(app.docs.active)
@@ -2961,8 +2965,9 @@ pub fn adopt_in_new_tab(app: &mut SolveApp, session: Session) -> bool {
 }
 
 /// Both the window command and a queued open answer from the tab they found, which can
-/// be behind the one shown. Keep the path each caller used for its reply.
-pub(crate) fn reused_open_reply(s: &Session, path: &str) -> Result<Value, String> {
+/// be behind the one shown. Keep the path each caller used for its reply. `asked`: the open asked
+/// for read-only itself, so the disk is not given as the reason.
+pub(crate) fn reused_open_reply(s: &Session, path: &str, asked: bool) -> Result<Value, String> {
     use solidcraft_engine::schema::file::ReusedDesign;
     serde_json::to_value(ReusedDesign {
         path: path.to_owned(),
@@ -2973,6 +2978,7 @@ pub(crate) fn reused_open_reply(s: &Session, path: &str) -> Result<Value, String
         reloaded: false,
         dirty: s.is_dirty(),
         read_only: s.read_only,
+        read_only_on_disk: !asked && s.read_only && solidcraft_engine::io::safe_write::is_read_only_on_disk(std::path::Path::new(path)),
     })
     .map_err(|e| format!("doc.open: {e}"))
 }
@@ -2994,7 +3000,7 @@ pub(crate) fn run_in_new_tab(app: &mut SolveApp, id: &str, params: Value) -> Res
         && reuse_path_read_only(app, path, request_read_only)?
     {
         let s = session_at(app, path).unwrap_or(&app.session);
-        return reused_open_reply(s, path);
+        return reused_open_reply(s, path, request_read_only);
     }
     let tool_turn = crate::agent_chat::dispatching_turn(app);
     let from_assistant = tool_turn.is_some() || app.agent_chat.following_document;
@@ -3189,12 +3195,12 @@ pub(crate) fn command(app: &mut SolveApp, id: &str, p: &Value) -> Result<Value, 
 /// itself writes (#8517). `text` is the design's JSON, the same a `.json` design file holds, and
 /// `revision` is the one `document.revision` names this state by, and `document_id` the id it
 /// gives for this design.
-pub fn export(app: &mut SolveApp) -> Result<Value, String> {
-    let revision = app.session.design_revision();
-    let design = app.session.design();
+pub fn export(session: &mut Session) -> Result<Value, String> {
+    let revision = session.design_revision();
+    let design = session.design();
     let text = String::from_utf8(solidcraft_engine::io::write_design(&design).map_err(|e| e.to_string())?).map_err(|e| e.to_string())?;
-    let id = &app.session.document_id;
-    Ok(json!({"document_id": id, "name": design.name, "revision": revision, "dirty": app.session.is_dirty(), "format": "json", "text": text}))
+    let id = &session.document_id;
+    Ok(json!({"document_id": id, "name": design.name, "revision": revision, "dirty": session.is_dirty(), "format": "json", "text": text}))
 }
 
 /// Replace the active design with one a host kept (`document.import {text, name?}`): the text of
@@ -3226,14 +3232,14 @@ pub fn import(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
 
 /// The host saved the design at `revision` (`document.saved`): it counts as saved from there.
 /// Refused when the design has changed since.
-pub fn saved(app: &mut SolveApp, p: &Value) -> Result<Value, String> {
+pub fn saved(session: &mut Session, p: &Value) -> Result<Value, String> {
     let revision = p.get("revision").and_then(Value::as_u64).ok_or("missing `revision`")?;
-    let now = app.session.design_revision();
+    let now = session.design_revision();
     if revision != now {
         return Err(format!("the design changed since revision {revision} (now {now})"));
     }
-    app.session.mark_saved();
-    Ok(json!({"revision": revision, "dirty": app.session.is_dirty()}))
+    session.mark_saved();
+    Ok(json!({"revision": revision, "dirty": session.is_dirty()}))
 }
 
 /// A new, empty design in its own tab. One that is already empty keeps its tab and still
