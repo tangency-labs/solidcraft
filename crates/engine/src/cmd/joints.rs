@@ -2218,10 +2218,15 @@ fn limit_exprs(p: &Value) -> Vec<[Option<String>; 2]> {
     out
 }
 
+/// `values` as given: a `null` says the same as leaving it out.
+fn given_values(p: &Value) -> Option<&Value> {
+    p.get("values").filter(|v| !v.is_null())
+}
+
 fn values_param(s: &Session, p: &Value, kind: JointKind, cmd: &str) -> Result<Vec<f64>> {
     let n = kind.dofs().len();
     // A lone number or text is not a list: it would otherwise be dropped and the joint set to 0.
-    if p.get("values").is_some_and(|v| !v.is_array() && !v.is_null()) {
+    if given_values(p).is_some_and(|v| !v.is_array()) {
         return Err(bad(cmd, "`values` must be a list, such as [45]; a single number goes in `value`"));
     }
     let list: Vec<Value> = match (p.get("values"), p.get("value")) {
@@ -2385,7 +2390,7 @@ fn add_joint(s: &mut Session, mut j: Joint, p: &Value, cmd: &str) -> Result<Valu
     // A joint on a plane or axis side anchors its part to that geometry: it starts where its
     // parts are too, so the part keeps its place on the plane (or along the axis) instead of
     // jumping to the geometry's origin.
-    if p.get("values").is_none()
+    if given_values(p).is_none()
         && p.get("value").is_none()
         && (j.starts_where_it_is() || closes_loop(s, &j) || datum_sided(&j))
         && let Some(q) = joints::relation_values(&s.doc, &s.model.state(), &j)
@@ -2955,7 +2960,7 @@ fn solve_drive(s: &mut Session, p: &Value) -> Result<Value> {
     } else {
         values_param(s, p, kind, cmd)?
     };
-    if p.get("values").is_none() && p.get("value").is_none() {
+    if given_values(p).is_none() && p.get("value").is_none() {
         return Err(bad(cmd, "give `value` or `values`"));
     }
     // Values not given (after `value`'s first, or past the end of `values`) keep theirs.

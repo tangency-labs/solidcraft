@@ -823,6 +823,34 @@ fn values_that_are_not_a_list_are_refused_not_driven_to_zero() {
     assert!(t.doc.assembly.joints.is_empty(), "a refused joint.create left a joint");
 }
 
+/// `"values": null` says what leaving `values` out says: a joint that closes a loop starts where
+/// its parts are, and a drive with neither `value` nor `values` is refused.
+#[test]
+fn null_values_are_the_same_as_left_out() {
+    let start = |extra: Option<Value>| {
+        let mut s = two_cubes();
+        let b = occ(&s, "B");
+        run(&mut s, "solid.box", json!({"length": 10, "width": 10, "height": 10, "corner": [40, 0, 17], "operation": "join"}));
+        run(&mut s, "component.activate", json!({"component": "root"}));
+        run(&mut s, "occurrence.ground", json!({"occurrence": b, "grounded": true}));
+        let mut p =
+            json!({"type": "slider", "name": "Rail", "a": {"occurrence": "A", "face": [5, 5, 10]}, "b": {"occurrence": "B", "face": [45, 5, 17]}});
+        if let Some(v) = extra {
+            p["values"] = v;
+        }
+        run(&mut s, "joint.create", p);
+        let values = s.doc.assembly.joints.last().map(|j| j.values.clone()).unwrap_or_default();
+        (s, values)
+    };
+    let (_, omitted) = start(None);
+    assert!(omitted.first().is_some_and(|v| v.abs() > 1.0), "starts where the parts are: {omitted:?}");
+    let (s, null) = start(Some(Value::Null));
+    assert_eq!(null, omitted);
+    let mut s = s;
+    let e = s.execute("joint.drive", &json!({"joint": "Rail", "values": null})).err().map(|e| e.to_string()).unwrap_or_default();
+    assert!(e.contains("give `value` or `values`"), "{e}");
+}
+
 /// Two 10 mm cubes in components A (grounded) and B.
 fn two_cubes() -> Session {
     let mut s = Session::default();
