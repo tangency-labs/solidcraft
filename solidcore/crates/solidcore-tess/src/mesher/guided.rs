@@ -13,7 +13,7 @@ fn fail(why: &str) -> TessError {
     unsupported(format!("guided rectangular charts: {why}"))
 }
 
-/// Bit key for exact IEEE-754 `==` on a UV pair: `-0.0` matches `+0.0`, and NaN never matches.
+/// Bit key for exact IEEE-754 `==` on a UV pair: `-0.0` matches `+0.0`. Callers skip NaN.
 fn uv_key([u, v]: [f64; 2]) -> [u64; 2] {
     [
         if u == 0.0 { 0 } else { u.to_bits() },
