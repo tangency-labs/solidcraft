@@ -14949,6 +14949,20 @@ fn edge_flange_feature_copies_match_two_independent_flanges() {
     }
 }
 
+/// A copy of a flange can be left out by its member, as a hole's can (#31935): the pattern then
+/// adds nothing, so the panel keeps the volume its one flange gave it.
+#[test]
+fn edge_flange_feature_pattern_can_leave_a_copy_out() {
+    let mut s = Session::default();
+    base(&mut s, 70.0, 45.0);
+    run(&mut s, "sheet.flange", json!({"type":"edge","edges":[{"point":[0,22,0.5]}],"height":30,"name":"EdgeFlange1"}));
+    let one_volume = volume(&mut s);
+    let params = json!({"features":["EdgeFlange1"],"dir1":[1,0,0],"count1":2,"spacing1":70,"skip_members":[[2,"EdgeFlange1",0]]});
+    run(&mut s, "solid.pattern.rectangular", params);
+    assert!(rel(volume(&mut s), one_volume) < 1e-9);
+    assert_eq!(s.model.state().bodies[0].body.open_edge_count().unwrap(), 0);
+}
+
 #[test]
 fn edge_flange_feature_profile_moves_with_each_copy() {
     for (command, params) in [

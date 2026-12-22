@@ -1767,8 +1767,14 @@ pub(super) fn replay_sheet_flange(
     let bends_of = if corners.is_empty() {
         Vec::new()
     } else {
-        let (h, a) = (val(vals, height, Kind::Length)?, val(vals, angle, Kind::Angle)?);
-        edges.iter().enumerate().map(|(k, e)| Ok(segment_runs(k, e, vals, (h, a, *flip), &|_| 0.0)?.len())).collect::<Result<Vec<usize>>>()?
+        // Each edge's own height and angle, else the feature's, as `sheet_eval` builds its runs.
+        let mut bends = Vec::with_capacity(edges.len());
+        for (k, e) in edges.iter().enumerate() {
+            let h = val(vals, e.height.as_ref().unwrap_or(height), Kind::Length)?;
+            let a = val(vals, e.angle.as_ref().unwrap_or(angle), Kind::Angle)?;
+            bends.push(segment_runs(k, e, vals, (h, a, *flip), &|_| 0.0)?.len());
+        }
+        bends
     };
     let copied_corners = copied_corners(st, src, source, corners, &bends_of, &turned, &m)?;
     corners.clear();
