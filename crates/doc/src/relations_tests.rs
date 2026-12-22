@@ -95,6 +95,20 @@ fn planes_name_the_plane_they_are_built_on_and_the_origin() {
     assert_eq!(r.origin_parents(on).count(), 0, "the second plane is on the first, not on the origin");
 }
 
+/// A tangent plane placed at a construction point has that point as a parent, beside the feature
+/// that made the face it touches.
+#[test]
+fn a_tangent_plane_at_a_point_names_the_point() {
+    let mut doc = Document::new("tangent");
+    let base = block(&mut doc, "Base", 0.0);
+    let point = add(&mut doc, json!({"type": "construction_point", "def": {"type": "at", "point": {"type": "point", "p": [5, 5, 10]}}}), "Pt");
+    let face = json!({"type": "face", "at": [5, 5, 10], "name": format!("F{base}:top")});
+    let plane = json!({"type": "tangent", "face": face, "at": [5, 5, 10], "point": {"type": "construct_point", "feature": point}});
+    let tangent = add(&mut doc, json!({"type": "construction_plane", "plane": plane}), "Tangent");
+    let r = Relations::of(&doc);
+    assert_eq!(parents(&r, tangent), vec![(base, kinds(&[RelationKind::Face])), (point, kinds(&[RelationKind::Construction]))]);
+}
+
 /// A body trimmed by planes has each of its planes as a parent, as a split by one plane has its
 /// plane.
 #[test]

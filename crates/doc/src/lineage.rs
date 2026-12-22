@@ -1629,12 +1629,15 @@ fn order_legacy_family(bodies: &mut [crate::ModelBody], members: &[usize], doc: 
         return;
     }
     // The body a name past the first was split off moves with the name (see `order_lumps`).
-    let split_from: Vec<(Option<String>, bool)> =
-        members.iter().map(|i| bodies.get(*i).map(|b| (b.split_from.clone(), b.kept_removed)).unwrap_or_default()).collect();
-    for ((name, (from, kept_removed)), piece) in names.into_iter().zip(split_from).zip(order) {
+    let split_from: Vec<_> = members
+        .iter()
+        .map(|i| bodies.get(*i).map(|b| (b.split_from.clone(), b.separated_from.clone(), b.kept_removed)).unwrap_or_default())
+        .collect();
+    for ((name, (from, separated_from, kept_removed)), piece) in names.into_iter().zip(split_from).zip(order) {
         if let Some(b) = members.get(piece).and_then(|i| bodies.get_mut(*i)) {
             b.name = name;
             b.split_from = from;
+            b.separated_from = separated_from;
             b.kept_removed = kept_removed;
         }
     }
@@ -1741,9 +1744,11 @@ pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::n
         // past the first was split off, which gives that piece its material and look, and whether
         // the name's owner is the body's component rather than its feature's (a root cut's piece
         // of a placed part's body, #21156).
-        let names: Vec<(String, u64, Option<String>, bool, bool)> = members
+        let names: Vec<_> = members
             .iter()
-            .filter_map(|i| bodies.get(*i).map(|b| (b.name.clone(), b.feature, b.split_from.clone(), b.transferred, b.kept_removed)))
+            .filter_map(|i| {
+                bodies.get(*i).map(|b| (b.name.clone(), b.feature, b.split_from.clone(), b.separated_from.clone(), b.transferred, b.kept_removed))
+            })
             .collect();
         // The pieces take the family's places in that order too, so the state lists them as
         // their names run. The session pins a feature's body names in state order, and the next
@@ -1753,10 +1758,11 @@ pub(crate) fn order_lumps(bodies: &mut [crate::ModelBody], origin: &Arc<crate::n
         if moved.len() != members.len() || names.len() != members.len() {
             continue;
         }
-        for ((mut b, (name, feature, split_from, transferred, kept_removed)), place) in moved.into_iter().zip(names).zip(&members) {
+        for ((mut b, (name, feature, split_from, separated_from, transferred, kept_removed)), place) in moved.into_iter().zip(names).zip(&members) {
             b.name = name;
             b.feature = feature;
             b.split_from = split_from;
+            b.separated_from = separated_from;
             b.transferred = transferred;
             b.kept_removed = kept_removed;
             if let Some(slot) = bodies.get_mut(*place) {

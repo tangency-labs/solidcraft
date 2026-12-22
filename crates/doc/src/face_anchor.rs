@@ -178,9 +178,11 @@ fn linked_face_at(old: &ModelBody, new: &ModelBody, name: &str, point: Vec3) -> 
     let surface = old.body.face_exact(old_index)?;
     let region = new.body.exact_bounds().ok()?;
     let tolerance = 1e-6;
-    let analytic = solidcraft_kernel::face_surface(&old.body, old_index);
+    // A lemon (a turned barrel's side, #34092) is compared by its exact surface, as before it was
+    // read as a torus.
+    let analytic = solidcraft_kernel::face_surface(&old.body, old_index).filter(|s| !s.is_lemon());
     let mut candidates = (0..new.body.face_count()).filter(|&index| {
-        let same = match (analytic.as_ref(), solidcraft_kernel::face_surface(&new.body, index)) {
+        let same = match (analytic.as_ref(), solidcraft_kernel::face_surface(&new.body, index).filter(|s| !s.is_lemon())) {
             (Some(a), Some(b)) => solidcraft_kernel::same_surface(a, &b, tolerance, &region),
             _ => new.body.face_exact(index).is_some_and(|b| solidcraft_kernel::same_exact_surface(&surface, &b, tolerance)),
         };
@@ -271,7 +273,7 @@ impl Document {
             }
         }
         // The same walk as the renewal, which renews nothing without a design to read.
-        self.rebind_faces(None, None, 0, &ModelState::default(), &ModelState::default(), &seen, &|_| true);
+        self.rebind_faces(None, None, 0, &ModelState::default(), After::Now(&ModelState::default()), &seen, &|_| true);
         let held = held.into_inner();
         if held.is_empty() {
             return notes;
@@ -287,7 +289,7 @@ impl Document {
                 (target.origin_feature == feature && matches!(target.certificate, Some(crate::config::FaceCertificate::Imported { .. })))
                     .then(|| target.name.clone())
             };
-            *note = self.rebind_faces(Some(&snapshot), None, feature, before, after, &pick, &|_| true);
+            *note = self.rebind_faces(Some(&snapshot), None, feature, before, After::Now(after), &pick, &|_| true);
         }
         notes
     }
@@ -312,7 +314,7 @@ impl Document {
             (target.origin_feature == feature && matches!(target.certificate, Some(crate::config::FaceCertificate::Imported { .. })))
                 .then(|| target.name.clone())
         };
-        let notes = images.rebind_faces(Some(self), None, feature, before, after, &pick, &|_| false);
+        let notes = images.rebind_faces(Some(self), None, feature, before, After::Now(after), &pick, &|_| false);
         self.canvases = images.canvases;
         notes
     }
@@ -330,6 +332,21 @@ impl Document {
         renamed: &std::collections::BTreeMap<String, String>,
         before: &ModelState,
         after: &ModelState,
+    ) -> Vec<String> {
+        self.rebind_frozen_faces_with(before_doc, body, feature, renamed, before, After::Now(after))
+    }
+
+    /// [`Document::rebind_frozen_faces`] with the state after given as `After`: Remove History
+    /// passes how to build it ([`After::Later`]), since most bodies have no attachment on their
+    /// faces and that build is a whole evaluation of the design.
+    pub fn rebind_frozen_faces_with(
+        &mut self,
+        before_doc: &Document,
+        body: &str,
+        feature: u64,
+        renamed: &std::collections::BTreeMap<String, String>,
+        before: &ModelState,
+        after: After<'_>,
     ) -> Vec<String> {
         let pick = |target: &ConfigFaceTarget| {
             if target.body != body {
@@ -359,10 +376,18 @@ impl Document {
         before_doc: Option<&Document>,
         feature: u64,
         before: &ModelState,
-        after: &ModelState,
+        after: After<'_>,
         pick: &dyn Fn(&ConfigFaceTarget) -> Option<String>,
         moves: &dyn Fn(u64) -> bool,
     ) -> Vec<String> {
+        // Built at the first face that needs it, then kept.
+        let later = std::cell::OnceCell::new();
+        let after = || -> &ModelState {
+            match &after {
+                After::Now(state) => state,
+                After::Later(make) => later.get_or_init(make).as_ref(),
+            }
+        };
         use crate::config::FaceCertificate;
         use crate::feature_geometry::Geo;
         use crate::walk::Walk;
@@ -445,7 +470,7 @@ impl Document {
                 };
                 let old = old_bodies.get_or_init(|| by_name(before)).get(target.body.as_str()).copied().ok_or_else(missing)?;
                 old_doc.configuration_face_indices(old, target)?;
-                let new = new_bodies.get_or_init(|| by_name(after)).get(target.body.as_str()).copied().ok_or_else(missing)?;
+                let new = new_bodies.get_or_init(|| by_name(after())).get(target.body.as_str()).copied().ok_or_else(missing)?;
                 // A linked face told from its siblings only by a positional tie number (`#k`)
                 // must be that exact face after the update, never a sibling sharing its stem.
                 let tie_numbered = linked && crate::naming::is_tie_numbered_link_face(&name, feature);
@@ -545,7 +570,7 @@ impl Document {
                     && let Some(old) = old
                 {
                     let today = FaceAnchor { old_kernel_frame: false, ..anchor.clone() };
-                    let Some(new) = doc.and_then(|doc| doc.anchor_canonical_plane(&today, component, after)) else {
+                    let Some(new) = doc.and_then(|doc| doc.anchor_canonical_plane(&today, component, after())) else {
                         flat_lost.push(format!(
                             "{label}: {} `{}` on `{}` no longer exists as a flat face",
                             if linked { "linked face" } else { "face" },
@@ -1612,6 +1637,14 @@ pub fn feature_face_anchor_targets(feature: &crate::Feature) -> Vec<(String, u64
 /// on `feature`.
 pub fn feature_face_anchor_bodies(feature: &crate::Feature) -> Vec<String> {
     feature_face_anchor_targets(feature).into_iter().map(|(body, _)| body).collect()
+}
+
+/// The design state after a face rebinding: at hand, or built only if a face needs it.
+pub enum After<'a> {
+    /// The state, already evaluated.
+    Now(&'a ModelState),
+    /// How to evaluate it; called at most once, and not at all when no attachment is moved.
+    Later(&'a dyn Fn() -> std::sync::Arc<ModelState>),
 }
 
 #[cfg(test)]

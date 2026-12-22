@@ -163,9 +163,9 @@ impl Found<'_> {
                     self.geo(g, d);
                 }
             }
-            PlaneRef::Tangent { face, reference, .. } => {
+            PlaneRef::Tangent { face, reference, point, .. } => {
                 self.geo(face, d);
-                if let Some(g) = reference {
+                for g in [reference, point].into_iter().flatten() {
                     self.geo(g, d);
                 }
             }
