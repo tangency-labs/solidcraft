@@ -2556,7 +2556,6 @@ mod tests {
         assert!((chord - want).abs() < 1e-3, "chord: {chord} vs {want}");
         let (one, two) = (crossed(false, 2.0, "curvature"), crossed(true, 2.0, "curvature"));
         assert!((one - two).abs() < 1e-3, "curvature: {one} on one face, {two} across two");
-        let r2 = 2f64.sqrt();
         let mitred = |kind: &str, radius: f64| {
             let mut s = l_on_a_floor();
             run(
