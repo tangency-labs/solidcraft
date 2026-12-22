@@ -105,7 +105,7 @@ impl DrivenOffset {
             let before = self.pieces.get((i + n - 1) % n).unwrap_or(piece);
             let start = p(piece.start);
             out.push(match piece.join {
-                Join::Open if piece.infinite && !piece.open_end => piece.run(start, p(piece.end), p),
+                Join::Open if piece.infinite && !piece.open_end => piece.run(start, p(piece.end), p, round),
                 Join::Open => piece.normal(start, false, p, round),
                 Join::Corner => before.signed(start, p, round) - d,
                 Join::Smooth => before.normal(start, true, p, round),
@@ -115,7 +115,8 @@ impl DrivenOffset {
             }
             if piece.open_end {
                 let end = p(piece.end);
-                let along = if piece.infinite && piece.join != Join::Open { piece.run(start, end, p) } else { piece.normal(end, true, p, round) };
+                let along =
+                    if piece.infinite && piece.join != Join::Open { piece.run(start, end, p, round) } else { piece.normal(end, true, p, round) };
                 out.extend([along, piece.signed(end, p, round) - d]);
             }
         }
@@ -152,9 +153,8 @@ impl DrivenPiece {
     }
 
     /// How much longer than its source the piece from `start` to `end` runs, along the source.
-    fn run(&self, start: Vec2, end: Vec2, p: At) -> f64 {
-        let along = p(self.to) - p(self.from);
-        (end - start - along).dot(along.normalized().unwrap_or(Vec2::X))
+    fn run(&self, start: Vec2, end: Vec2, p: At, round: Round) -> f64 {
+        self.normal(end, true, p, round) - self.normal(start, false, p, round)
     }
 
     /// The source's direction at its start or at its end, the way the chain runs.
