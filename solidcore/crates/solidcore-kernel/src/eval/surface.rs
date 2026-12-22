@@ -962,11 +962,16 @@ impl SurfaceEval {
     ///
     /// Pairs each non-degenerate side with `target_poly` by arc-length fraction in both
     /// orientations (and across cyclic shifts when the target is closed), comparing positions,
-    /// endpoint-to-corner proximity, exact surface tangents and end-to-end chord direction.
-    /// Sides whose signed alignment (max of mean tangent alignment and chord alignment) stays
-    /// below `0.5` are excluded so a perpendicular side is never twisted onto the target,
-    /// aligned sides are ranked by `paired_distance / signed_alignment`, and ties within `1%`
-    /// of the runner-up's score return [`MatchSideError::Ambiguous`].
+    /// endpoint-to-corner proximity, exact surface tangents, end-to-end chord direction, and
+    /// mean alignment and distance against the nearest target segment.
+    ///
+    /// A side counts as aligned when either its paired alignment (max of mean tangent alignment
+    /// and chord alignment) or its mean `|cos|` against the nearest target segment reaches `0.5`,
+    /// so a perpendicular side is never twisted onto the target while a side running along part
+    /// of a longer open or closed target still qualifies. Aligned sides are ranked by
+    /// `paired_distance / alignment`; if the top scores lie within `1%` of the best, the tied
+    /// sides are compared by mean nearest-point distance and [`MatchSideError::Ambiguous`] is
+    /// returned only when those distances are within `1%` too.
     pub fn match_side(
         &self,
         ranges: [(f64, f64); 2],
@@ -1046,7 +1051,7 @@ impl SurfaceEval {
             (MatchSide::V1, false, v1, (u0, u1)),
         ];
 
-        let mut candidates: Vec<(f64, MatchSide)> = Vec::new();
+        let mut candidates: Vec<(f64, f64, MatchSide)> = Vec::new();
 
         for (side, is_u, fixed, (a0, a1)) in sides {
             let mut side_samples: Vec<(Vec3, Option<Vec3>, f64)> = Vec::new();
@@ -1096,6 +1101,43 @@ impl SurfaceEval {
             } else {
                 None
             };
+
+            let mut sum_nearest_dist = 0.0_f64;
+            let mut sum_nearest_align = 0.0_f64;
+            for &(pt, tan_opt, _) in &side_samples {
+                let mut best_d2 = f64::INFINITY;
+                let mut best_unit = Vec3::ZERO;
+                for &(a, unit, start, end) in &segs {
+                    let seg_len = (end - start).max(0.0);
+                    let proj = (pt - a).dot(unit);
+                    let clamped = proj.max(0.0).min(seg_len);
+                    let closest = a + unit * clamped;
+                    let diff = pt - closest;
+                    let d2 = diff.dot(diff);
+                    if !d2.is_finite() {
+                        return Err(MatchSideError::Eval);
+                    }
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_unit = unit;
+                    }
+                }
+                if !best_d2.is_finite() {
+                    return Err(MatchSideError::Eval);
+                }
+                sum_nearest_dist += det::sqrt(best_d2);
+                if let Some(st) = tan_opt {
+                    let cos_abs = st.dot(best_unit).abs();
+                    if cos_abs.is_finite() {
+                        sum_nearest_align += cos_abs;
+                    }
+                }
+            }
+            let mean_nearest_dist = sum_nearest_dist / (side_samples.len() as f64);
+            let mean_nearest_align = sum_nearest_align / (align_samples as f64);
+            if !(mean_nearest_dist.is_finite() && mean_nearest_align.is_finite()) {
+                return Err(MatchSideError::Eval);
+            }
 
             let shifts = if target_closed { CLOSED_SHIFTS } else { 1 };
             let mut best_side_score = f64::INFINITY;
@@ -1150,10 +1192,11 @@ impl SurfaceEval {
                         )
                     };
 
-                    if !(signed_align.is_finite() && signed_align >= MIN_ALIGNMENT) {
+                    let align = signed_align.max(mean_nearest_align);
+                    if !(align.is_finite() && align >= MIN_ALIGNMENT) {
                         continue;
                     }
-                    let score = paired_dist / signed_align;
+                    let score = paired_dist / align;
                     if score.is_finite() && score < best_side_score {
                         best_side_score = score;
                     }
@@ -1161,7 +1204,7 @@ impl SurfaceEval {
             }
 
             if best_side_score.is_finite() {
-                candidates.push((best_side_score, side));
+                candidates.push((best_side_score, mean_nearest_dist, side));
             }
         }
 
@@ -1169,15 +1212,31 @@ impl SurfaceEval {
             return Err(MatchSideError::NoAlignedSide);
         }
         candidates.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let Some(&(best_score, best_side)) = candidates.first() else {
+        let Some(&(best_score, _, best_side)) = candidates.first() else {
             return Err(MatchSideError::NoAlignedSide);
         };
-        if let Some(&(second_score, _)) = candidates.get(1) {
-            let scale = second_score.max(DEGENERATE_LEN);
-            if second_score - best_score <= AMBIGUITY_REL * scale {
+        let mut tied: Vec<(f64, MatchSide)> = candidates
+            .iter()
+            .copied()
+            .filter(|&(score, _, _)| {
+                let scale = score.max(DEGENERATE_LEN);
+                score - best_score <= AMBIGUITY_REL * scale
+            })
+            .map(|(_, nearest_dist, side)| (nearest_dist, side))
+            .collect();
+        if tied.len() <= 1 {
+            return Ok(best_side);
+        }
+        tied.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let Some(&(best_nd, best_nd_side)) = tied.first() else {
+            return Ok(best_side);
+        };
+        if let Some(&(second_nd, _)) = tied.get(1) {
+            let scale = second_nd.max(DEGENERATE_LEN);
+            if second_nd - best_nd <= AMBIGUITY_REL * scale {
                 return Err(MatchSideError::Ambiguous);
             }
         }
-        Ok(best_side)
+        Ok(best_nd_side)
     }
 }

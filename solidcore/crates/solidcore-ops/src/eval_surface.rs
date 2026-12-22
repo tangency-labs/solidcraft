@@ -436,5 +436,65 @@ mod tests {
             })
             .collect();
         assert_eq!(surf.match_side(ranges, &s_wave), Ok(MatchSide::V0));
+
+        // 5. Long overhanging target beside a narrow 100 x 2 strip: paired scores fall within
+        // 1% because of the 100 mm overhang at each end, so mean nearest-point distance breaks
+        // the tie in favour of the nearer long side while exact midpoint stays ambiguous.
+        let strip_ranges = [(0.0, 100.0), (0.0, 2.0)];
+        assert_eq!(
+            surf.match_side(
+                strip_ranges,
+                &[Vec3::new(-100.0, -1.0, 3.0), Vec3::new(200.0, -1.0, 3.0)]
+            ),
+            Ok(MatchSide::V0)
+        );
+        assert_eq!(
+            surf.match_side(
+                strip_ranges,
+                &[Vec3::new(-100.0, 3.0, 3.0), Vec3::new(200.0, 3.0, 3.0)]
+            ),
+            Ok(MatchSide::V1)
+        );
+        assert_eq!(
+            surf.match_side(
+                strip_ranges,
+                &[Vec3::new(-100.0, 1.0, 3.0), Vec3::new(200.0, 1.0, 3.0)]
+            ),
+            Err(MatchSideError::Ambiguous)
+        );
+
+        // 6. Quarter cylinder sheet (r = 10, z in [0, 20]) matched to a full circular rim
+        // (r = 12 at z = 25): paired alignment over the whole circle is below 0.5, but mean
+        // nearest-segment alignment along the quarter arc is ~1.0, picking the top arc V1.
+        let cyl = Surface::Cylinder {
+            frame: solidcore_record::brep::Frame {
+                origin: [0.0, 0.0, 0.0],
+                x_axis: [1.0, 0.0, 0.0],
+                y_axis: [0.0, 1.0, 0.0],
+            },
+            radius: 10.0,
+        };
+        let cyl_surf = ExactSurface::new(&cyl).unwrap();
+        let mut full_rim: Vec<Vec3> = Vec::new();
+        for half in 0..2 {
+            let sign = if half == 0 { 1.0 } else { -1.0 };
+            for i in 0..32_i32 {
+                let s = 2.0 * f64::from(i) / 32.0 - 1.0;
+                let d = 1.0 + s * s;
+                let x = sign * 12.0 * ((1.0 - s * s) / d);
+                let y = sign * 12.0 * (2.0 * s / d);
+                full_rim.push(Vec3::new(x, y, 25.0));
+            }
+        }
+        if let Some(&first) = full_rim.first() {
+            full_rim.push(first);
+        }
+        assert_eq!(
+            cyl_surf.match_side(
+                [(0.0, core::f64::consts::FRAC_PI_2), (0.0, 20.0)],
+                &full_rim
+            ),
+            Ok(MatchSide::V1)
+        );
     }
 }

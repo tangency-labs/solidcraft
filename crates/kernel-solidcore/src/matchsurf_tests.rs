@@ -326,6 +326,55 @@ fn target_edge_crossing_plate_moves_aligned_side_and_refuses_ambiguous_midpoint(
     }
 }
 
+/// Regression test for #34799 when the target edge is much longer than the face side:
+/// - A 100 x 2 strip matched G1 to a 300-long edge 1 mm beside its long side (y = -1) and 3 mm
+///   up must move side y = 0 and keep side y = 2 fixed (not refuse as ambiguous).
+/// - A quarter cylinder sheet (r = 10, z in [0, 20]) matched G1 to a full circular rim (r = 12
+///   at z = 25) must move the top arc z = 20 and keep the bottom arc z = 0 fixed (not refuse as
+///   unaligned).
+#[test]
+fn long_target_edge_matches_narrow_strip_and_quarter_cylinder_sheet() {
+    // 1. 100 x 2 strip on XY, target edge 300 long at y = -1, z = 3.
+    let strip = plate(rect(0.0, 0.0, 100.0, 2.0), vec![]);
+    let target_plane = Plane { origin: Vec3::new(-100.0, -1.0, 3.0), x: Vec3::new(1.0, 0.0, 0.0), y: Vec3::new(0.0, 0.0, 1.0) };
+    let strip_target = crate::patch_region(&target_plane, &Region2 { outer: rect(0.0, 0.0, 300.0, 10.0), holes: vec![] }).unwrap();
+    let strip_pick = [Vec3::new(50.0, -1.0, 3.0)];
+    let strip_made = match_surface(&strip, &[Vec3::new(50.0, 1.0, 0.0)], &strip_target, &strip_pick, Continuity::G1)
+        .expect("100 x 2 strip with 300-long target edge must build");
+    let strip_kept_drift = far_drift(&strip_made, &strip, Vec3::new(50.0, 2.0, 0.0));
+    assert!(strip_kept_drift < 1e-6, "strip kept side y = 2 drifted {strip_kept_drift:e} mm");
+    let (gap, deg, order) = seam_continuity(&strip_made, &strip_target, &strip_pick).unwrap();
+    assert!(gap < 1e-4 && deg < 0.05 && order.conditions() >= Continuity::G1.conditions(), "strip seam: gap={gap} deg={deg} order={order:?}");
+
+    // 2. Quarter cylinder sheet (r = 10, z in [0, 20]), target full circular rim r = 12 at z = 25.
+    let quarter_arc = vec![Seg2::Arc { center: Vec2::ZERO, radius: 10.0, start: 0.0, sweep: std::f64::consts::FRAC_PI_2 }];
+    let quarter = crate::extrude_sheet(&Plane::XY, &[quarter_arc], 0.0, 20.0).unwrap();
+    let full_circle = vec![Seg2::Arc { center: Vec2::ZERO, radius: 12.0, start: 0.0, sweep: std::f64::consts::TAU }];
+    let rim_cyl = crate::extrude_sheet(&Plane::XY, &[full_circle], 25.0, 35.0).unwrap();
+    let mid_angle = std::f64::consts::FRAC_PI_4;
+    let quarter_pick = [at(mid_angle, 10.0, 10.0)];
+    let rim_pick = [Vec3::new(0.0, 12.0, 25.0)];
+    let cyl_made = match_surface(&quarter, &quarter_pick, &rim_cyl, &rim_pick, Continuity::G1)
+        .expect("quarter cylinder sheet with full circular rim target must build");
+    let cyl_patch = Patch::of(cyl_made.record(), 0).unwrap();
+    let ((u0, u1), (v0, v1)) = (cyl_patch.ranges[0], cyl_patch.ranges[1]);
+    for k in 0..=8 {
+        let u = u0 + (u1 - u0) * k as f64 / 8.0;
+        let kept = cyl_patch.surface.point([u, v1]).unwrap();
+        assert!(
+            kept.z.abs() < 1e-6 && (kept.x.det_hypot(kept.y) - 10.0).abs() < 1e-4 && kept.x >= -1e-6 && kept.y >= -1e-6,
+            "quarter cylinder kept bottom arc drifted at k={k}: {kept:?}"
+        );
+        let moved = cyl_patch.surface.point([u, v0]).unwrap();
+        assert!(
+            (moved.z - 25.0).abs() < 1e-4 && (moved.x.det_hypot(moved.y) - 12.0).abs() < 1e-4,
+            "quarter cylinder matched top arc off rim at k={k}: {moved:?}"
+        );
+    }
+    let (gap, deg, _) = seam_continuity(&cyl_made, &rim_cyl, &rim_pick).unwrap();
+    assert!(gap < 0.05 && deg < 0.2, "quarter cyl seam: gap={gap} deg={deg}");
+}
+
 // ---- Holes (#34058) -------------------------------------------------------------------------
 
 /// A rectangle in XY from `(x0, y0)` to `(x1, y1)`.
