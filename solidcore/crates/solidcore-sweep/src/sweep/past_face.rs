@@ -18,8 +18,12 @@
 //! neighbours and bisected; a source that itself turns sharply between two samples reverses it
 //! too, but its tangent does not pass through zero, which tells the two apart.
 //!
+//! A piece on the face that itself runs round the outline is cut there first, so each part is
+//! continued from its own middle, on its own side ([`parts_between_folds`]).
+//!
 //! A continuation that ends neither at the end of the source (its point on the projecting
-//! line through one of the source's ends) nor at a fold was cut by the extension's own limit
+//! line through one of the source's ends), nor at a fold, nor where another of the curves
+//! goes on from it was cut by the extension's own limit
 //! (a quarter turn round an axis, an apex, a pole, a B-spline refused): it is reported as cut
 //! ([`PastFace::cut`]). So is a piece that could not be continued at all (no extension made,
 //! or its projection failed) and ends short of the source's ends: it is the face's piece, as
@@ -29,12 +33,15 @@
 //! upstream counterpart). No recursion.
 
 use crate::curve::curve::Curve;
+use crate::curve::from_parameters::record_of;
 use crate::error::{Result, SolidError};
+use crate::eval::CurveEval;
 use crate::geom::certified::unit;
 use crate::geom::extent1d::Extent1d;
 use crate::geom::vector3d::{Point3, Vec3};
 use crate::kernel::Kernel;
 use crate::nurbs::b_spline_curve_n_lib::TrimMode;
+use crate::query::curve_folds::folds_along;
 use crate::surface::extend::Continuity;
 use crate::surface::side::BoxSide;
 use crate::surface::surface::{Surface, SurfaceKind};
@@ -66,7 +73,7 @@ const NARROWING: usize = 80;
 #[derive(Debug, Clone)]
 pub struct PastFace {
     /// The projection onto the face (one or more pieces of it, each cut at the face's edges,
-    /// as [`create_parallel_projection_curves`] on the face gives them).
+    /// as [`create_parallel_projection_curves`] on the face gives them, and at its folds).
     pub on_face: Vec<Curve>,
     /// The same projection continued past the face's edges on its extended surface, holding
     /// every piece of [`PastFace::on_face`]; `None` where it could not be continued.
@@ -129,17 +136,31 @@ pub fn project_past_face(
     let continued = continued_projections(k, b, face, curve, dir, tolerance)?;
 
     let mut out: Vec<PastFace> = Vec::new();
+    // each of `out`'s two ends, and whether it is a fold
+    let mut reached: Vec<[(Point3, bool); 2]> = Vec::new();
     // (continuation index, its stretch, the index in `out`) for the stretches already made
     let mut made: Vec<(usize, Extent1d, usize)> = Vec::new();
-    for piece in on {
+    for (piece, folds) in parts_between_folds(k, on, dir)? {
         let ivl = piece.natural_interval();
         let mid = piece.evaluate_point(k, ivl.mid())?;
+        let mut alone = |piece: Curve| -> Result<()> {
+            reached.push([
+                (piece.evaluate_point(k, ivl.min())?, folds[0]),
+                (piece.evaluate_point(k, ivl.max())?, folds[1]),
+            ]);
+            out.push(PastFace {
+                on_face: vec![piece],
+                whole: None,
+                cut: false,
+            });
+            Ok(())
+        };
         let found = match continued.as_deref() {
             Some(all) => nearest_on_any(k, all, mid, near)?,
             None => None,
         };
         let Some((i, t)) = found else {
-            out.push(alone(k, piece, &ending)?);
+            alone(piece)?;
             continue;
         };
         if let Some(&(_, _, o)) = made
@@ -152,25 +173,19 @@ pub fn project_past_face(
             continue;
         }
         let Some(whole) = continued.as_ref().and_then(|all| all.get(i)) else {
-            out.push(alone(k, piece, &ending)?);
+            alone(piece)?;
             continue;
         };
         let wi = whole.natural_interval();
         // a closed continuation has no ends to go on to; the face's piece stands
         if whole.is_closed(k, &wi, near)? {
-            out.push(alone(k, piece, &ending)?);
+            alone(piece)?;
             continue;
         }
         let Some((stretch, folded)) = stretch(k, whole, t, dir)? else {
-            out.push(alone(k, piece, &ending)?);
+            alone(piece)?;
             continue;
         };
-        let mut cut = false;
-        for (at, fold) in [(stretch.min(), folded[0]), (stretch.max(), folded[1])] {
-            if !fold && !ending(whole.evaluate_point(k, at)?) {
-                cut = true;
-            }
-        }
         let mut kept = whole.clone();
         if stretch.min() > wi.min() || stretch.max() < wi.max() {
             let mut trim = stretch;
@@ -178,32 +193,100 @@ pub fn project_past_face(
                 Ok(()) => {}
                 Err(e) if e.is_cancelled() => return Err(e),
                 Err(_) => {
-                    out.push(alone(k, piece, &ending)?);
+                    alone(piece)?;
                     continue;
                 }
             }
         }
         made.push((i, stretch, out.len()));
+        reached.push([
+            (whole.evaluate_point(k, stretch.min())?, folded[0]),
+            (whole.evaluate_point(k, stretch.max())?, folded[1]),
+        ]);
         out.push(PastFace {
             on_face: vec![piece],
             whole: Some(kept),
-            cut,
+            cut: false,
         });
+    }
+    // An end short of the source's own and not at a fold is cut, unless the projection goes on
+    // from it: two curves split where the surface closes on itself (its seam) meet there.
+    let goes_on = |at: (usize, usize), p: Point3| {
+        reached.iter().enumerate().any(|(o, two)| {
+            two.iter()
+                .enumerate()
+                .any(|(e, &(q, _))| (o, e) != at && q.distance(p) <= near)
+        })
+    };
+    for (o, two) in reached.iter().enumerate() {
+        let cut = two
+            .iter()
+            .enumerate()
+            .any(|(e, &(p, fold))| !fold && !ending(p) && !goes_on((o, e), p));
+        if let Some(made) = out.get_mut(o) {
+            made.cut = cut;
+        }
     }
     Ok(out)
 }
 
-/// A piece of the face that is not continued: cut when either end is short of the source's
-/// ends (`ending`).
-fn alone(k: &Kernel, piece: Curve, ending: &dyn Fn(Point3) -> bool) -> Result<PastFace> {
-    let ivl = piece.natural_interval();
-    let cut = !ending(piece.evaluate_point(k, ivl.min())?)
-        || !ending(piece.evaluate_point(k, ivl.max())?);
-    Ok(PastFace {
-        on_face: vec![piece],
-        whole: None,
-        cut,
-    })
+/// Each of `on` cut where it turns back at the surface's outline seen along unit `dir`
+/// ([`folds_along`], the turns a caller that judges which side a piece is on cuts it at), in
+/// order, with whether each end is such a turn: a line across a whole cylinder, one circle on
+/// it, is its near half and its far half, each continued on its own side. A curve whose turns
+/// cannot be found stays whole.
+fn parts_between_folds(k: &Kernel, on: Vec<Curve>, dir: Vec3) -> Result<Vec<(Curve, [bool; 2])>> {
+    let mut parts = Vec::with_capacity(on.len());
+    for piece in on {
+        let ivl = piece.natural_interval();
+        let mut cuts = vec![(ivl.min(), false)];
+        cuts.extend(folds(k, &piece, dir)?.into_iter().map(|t| (t, true)));
+        cuts.push((ivl.max(), false));
+        let mut made = Vec::with_capacity(cuts.len());
+        for w in cuts.windows(2) {
+            let &[(lo, from_fold), (hi, to_fold)] = w else {
+                continue;
+            };
+            let mut part = piece.clone();
+            if from_fold || to_fold {
+                match part.trim(k, &mut Extent1d::from_min_max(lo, hi), TrimMode::Silent) {
+                    Ok(()) => {}
+                    Err(e) if e.is_cancelled() => return Err(e),
+                    Err(_) => {
+                        made.clear();
+                        break;
+                    }
+                }
+            }
+            made.push((part, [from_fold, to_fold]));
+        }
+        if made.is_empty() {
+            made.push((piece, [false, false]));
+        }
+        parts.append(&mut made);
+    }
+    Ok(parts)
+}
+
+/// The parameters strictly inside `c`'s interval where it turns back seen along unit `dir`;
+/// none where they are not known.
+fn folds(k: &Kernel, c: &Curve, dir: Vec3) -> Result<Vec<f64>> {
+    let ivl = c.natural_interval();
+    let record = match record_of(k, c, &ivl) {
+        Ok(r) => r,
+        Err(e) if e.is_cancelled() => return Err(e),
+        Err(_) => return Ok(Vec::new()),
+    };
+    // A line's record has its own parameter, and no turn.
+    let same = |a: f64, b: f64| (a - b).abs() <= 1e-9 * (ivl.max() - ivl.min());
+    if !(same(record.interval[0], ivl.min()) && same(record.interval[1], ivl.max())) {
+        return Ok(Vec::new());
+    }
+    let form = record.nurbs.as_ref().unwrap_or(&record.curve);
+    let Ok(eval) = CurveEval::new(form) else {
+        return Ok(Vec::new());
+    };
+    Ok(folds_along(&eval, record.interval, dir).unwrap_or_default())
 }
 
 /// The two end points of `curve` over its natural interval.

@@ -1093,3 +1093,18 @@ fn text_replies_with_or_without_warnings_match_their_output_schemas() {
     matches(output_schema_for::<EditTextResult>(), &live_missing);
     assert!(live_missing["warnings"].as_array().is_some_and(|w| w.len() == 1), "{live_missing}");
 }
+
+/// A size too large for the handlers is called so in strict too, with the handlers' own words
+/// (it said "must be a number").
+#[test]
+fn strict_names_a_size_that_is_too_large_as_the_handlers_do() {
+    let at = json!([0, 0]);
+    assert_strict_keeps_todays_errors_in_a_sketch(&[
+        ("sketch.circle.center", json!({"center": at, "radius": 1e12})),
+        ("sketch.circle.center", json!({"center": at, "diameter": 1e12})),
+        ("sketch.polygon.inscribed", json!({"center": at, "radius": 1e12, "sides": 6})),
+        ("sketch.polygon.circumscribed", json!({"center": at, "diameter": 1e12, "sides": 6})),
+        ("sketch.slot.overall", json!({"p0": at, "p1": [20, 0], "width": 1e12})),
+        ("sketch.offset", json!({"curves": ["c1"], "distance": 1e12})),
+    ]);
+}

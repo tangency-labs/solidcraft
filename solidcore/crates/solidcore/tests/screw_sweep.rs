@@ -1762,6 +1762,138 @@ fn disjoint_coaxial_cylinder_intersection_uses_zero_ssi_starts() {
     }
 }
 
+/// The disc in #23886 has a regular screw wall, but at its radial extrema
+/// the profile and motion tangents meet at atan(0.5 / (TAU * 11)) < 0.5 degrees.
+/// A free circle seam must not put a surface corner on those iso lines.
+#[test]
+fn issue_23886_square_disc_screw_has_no_flat_seam_corner() {
+    let mut k = Kernel::default();
+    for axis in [Z, -Z] {
+        for reference in [Vec3::X, Vec3::Y] {
+            let frame =
+                Axis2Placement::new(Point3::new(10.0, 0.0, 0.0), reference, Z.cross(reference));
+            let disc = Curve::from(
+                BSplineCurve::create_circle_segment(
+                    3,
+                    &frame,
+                    1.0,
+                    0.0,
+                    360.0,
+                    NurbCircleParam::Quadratic,
+                )
+                .unwrap(),
+            );
+            for layout in [Walls::Pieces, Walls::Joined] {
+                let mut body = screw_sweep_with(
+                    &mut k,
+                    std::slice::from_ref(&disc),
+                    O,
+                    axis,
+                    0.5,
+                    280.0 / 360.0,
+                    None,
+                    1e-4,
+                    layout,
+                )
+                .unwrap();
+                let checked = check_brep(&mut k, &mut body, CheckLevel::Level0).unwrap();
+                assert!(checked.is_valid(), "{:?}", checked.lines());
+                assert!(p2::is_manifold_solid(&body).unwrap());
+                // F(x,y,theta) = R(theta)(x,y,0) + Z*pitch*theta/TAU.
+                // det(F_x,F_y,F_theta) = pitch/TAU: rotation is in-plane.
+                // Integrating over the disc and angle gives area * axial lift,
+                // not area times the centroid helix length (an oblique sweep).
+                let expected = PI * 0.5 * (280.0 / 360.0);
+                let got = union_volume(&k, &mut body).abs();
+                assert!(
+                    (got - expected).abs() <= expected * 1e-9,
+                    "volume {got}, expected {expected}"
+                );
+            }
+        }
+    }
+}
+
+/// A 32-span rational circle with one pole moved between recognition samples.
+#[test]
+fn screw_keeps_an_off_sample_quadratic_section_displacement() {
+    use solidcore::curve::ellipse::Ellipse;
+    use solidcore::nurbs::b_spline_curve::{BSplineCurveForm, CanonicalData, KnotType};
+
+    let mut k = Kernel::default();
+    let half = PI / 32.0;
+    let w = det::cos(half);
+    let mut points = Vec::new();
+    let mut weights = Vec::new();
+    for i in 0..=64 {
+        let angle = f64::from(i) * half;
+        let scale = if i % 2 == 0 { 1.0 } else { 1.0 / w };
+        points.push(Point3::new(
+            10.0 + scale * det::cos(angle),
+            scale * det::sin(angle),
+            0.0,
+        ));
+        weights.push(if i % 2 == 0 { 1.0 } else { w });
+    }
+    points[64] = points[0];
+    let pole = points[3];
+    points[3].x += 0.05;
+    let knots: Vec<_> = (0..=32).map(|i| f64::from(i) / 32.0).collect();
+    let mut multiplicities = vec![2; 33];
+    multiplicities[0] = 3;
+    multiplicities[32] = 3;
+    let section = Curve::from(
+        BSplineCurve::create_canonical(&CanonicalData {
+            dim: 3,
+            degree: 2,
+            control_points: &points,
+            form: BSplineCurveForm::CircularArc,
+            knot_multiplicities: &multiplicities,
+            knots: &knots,
+            knot_type: KnotType::default(),
+            weights: Some(&weights),
+            trim: None,
+        })
+        .unwrap(),
+    );
+    // This is exactly the old acceptance predicate: restoring the old seam
+    // reconstruction loses the displacement despite passing this recognition.
+    assert!(Ellipse::is_nurb_curve_circle(&k, &section, None)
+        .unwrap()
+        .is_some());
+    let t = 1.5 / 32.0;
+    // At the span midpoint Bernstein weights are (1/4, 1/2, 1/4).
+    let base = Point3::new(
+        (points[2].x + 2.0 * w * pole.x + points[4].x) / (2.0 + 2.0 * w),
+        (points[2].y + 2.0 * w * pole.y + points[4].y) / (2.0 + 2.0 * w),
+        0.0,
+    );
+    let expected = base + Vec3::X * (0.05 * w / (1.0 + w));
+    assert!((section.evaluate_point(&k, t).unwrap() - expected).length() < 1e-12);
+    let body = solidcore::sweep::screw::screw_sweep_with_body(
+        &mut k,
+        &[section],
+        O,
+        Z,
+        0.5,
+        0.125,
+        None,
+        1e-4,
+        Walls::Joined,
+    )
+    .unwrap();
+    let surfaces = walls(&body);
+    assert!(!surfaces.is_empty());
+    for wall in surfaces {
+        let sweep = wall.procedural_sweep().unwrap();
+        let got = sweep.definition().profile().evaluate_point(t).unwrap();
+        assert!(
+            (got - expected).length() < 1e-12,
+            "section changed: {got:?}"
+        );
+    }
+}
+
 /// A normal offset of an M20 thread and its lands has shallow cap intersections.
 /// A coarse cap–flank rail can miss the land's corner even when its fit passes
 /// the face tolerance, leaving the exact attempt to fall back to spline faces.
@@ -1933,4 +2065,47 @@ fn issue_30105_a_flank_on_a_tilted_rod_moves_as_on_a_z_rod() {
     }
     // moved into the material by 0.05, the flank takes about 0.05 times its area
     assert!(after < before - 0.5 * 0.05 * area, "{before} -> {after}");
+}
+
+/// An oblique circle keeps main's seam and circular-wall exemption. Half-turn
+/// pieces provide the same cut with the original seam and never reach the long
+/// screw-wall refusal; joining those pieces must preserve the solid and volume.
+#[test]
+fn an_oblique_circle_screw_cut_keeps_the_circular_wall_exemption() {
+    use solidcore::boolean::api_brep::boolean_difference;
+    use solidcore::primitive::api_primitives::create_cylinder;
+
+    let mut k = Kernel::default();
+    let frame = Axis2Placement::new(
+        Point3::new(10.0, 0.0, 0.0),
+        Vec3::X,
+        Vec3::new(0.0, 1.0, 1.0),
+    );
+    let circle = Curve::from(
+        BSplineCurve::create_circle_segment(3, &frame, 0.5, 0.0, 360.0, NurbCircleParam::Quadratic)
+            .unwrap(),
+    );
+    let mut volumes = Vec::new();
+    for layout in [Walls::Pieces, Walls::Joined] {
+        let coil = screw_sweep_with(
+            &mut k,
+            std::slice::from_ref(&circle),
+            O,
+            Z,
+            4.0,
+            0.75,
+            None,
+            1e-4,
+            layout,
+        )
+        .unwrap();
+        let cutter = create_cylinder(&mut k, Point3::new(0.0, 0.0, -3.0), 10.0, 10.0).unwrap();
+        let mut cut = boolean_difference(&mut k, coil, cutter).unwrap();
+        let checked = check_brep(&mut k, &mut cut, CheckLevel::Level0).unwrap();
+        assert!(checked.is_valid(), "{:?}", checked.lines());
+        assert!(p2::is_manifold_solid(&cut).unwrap());
+        volumes.push(union_volume(&k, &mut cut).abs());
+    }
+    assert!(volumes[0] > 0.0);
+    assert!((volumes[1] - volumes[0]).abs() <= 1e-3 * volumes[0]);
 }

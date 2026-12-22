@@ -401,7 +401,8 @@ fn is_coaxial_bevel(b: &ModelBody, face: usize, own: &CylinderFace) -> bool {
     let tol = (b.body.size() * 1e-5).max(1e-3);
     let (pt, axis) = match solidcraft_kernel::face_surface(&b.body, face) {
         Some(solidcraft_kernel::FaceSurface::Cone { apex, axis, .. }) => (apex, axis),
-        Some(solidcraft_kernel::FaceSurface::Torus { center, axis, .. }) => (center, axis),
+        // A lemon (a turned barrel's side, #34092) is no fillet, as before it was read as a torus.
+        Some(s @ solidcraft_kernel::FaceSurface::Torus { center, axis, .. }) if !s.is_lemon() => (center, axis),
         _ => return false,
     };
     if (*axis - *own.axis).len() > 1e-3 && (*axis + *own.axis).len() > 1e-3 {

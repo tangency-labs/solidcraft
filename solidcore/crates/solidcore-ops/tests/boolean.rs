@@ -15495,6 +15495,43 @@ fn issue_32272_torus_cut_near_seam_meridian_at_scale_1000() {
     );
 }
 
+/// tangency-labs/solidcraft#33520: a union with a body of two solid regions. A box of 20 has a
+/// box of 5 merged into it as a region of its own (`boolean_merge`: volume 8000, two solids,
+/// the inner box's faces bounding material on both sides). United with a cylinder of radius 5
+/// about (14, 14) through the box's height and 1 past each end, the result is the box with the
+/// cylinder's two ends, `20³ + 2 · 25π`. The merge leaves the inner box's region untouched, but
+/// the nesting pass that puts each region's outer shell first set every nested region's flag
+/// by alternation, made the inner box's region a void, and the union came back 125 short (the
+/// inner box) as one solid with a clean check. Untouched regions keep the operand's flags.
+#[test]
+fn a_union_with_a_body_of_two_solid_regions_keeps_both() {
+    use solidcore::boolean::api_brep::boolean_merge;
+    use solidcore::math::Point3;
+    use solidcore::primitive::api_primitives::create_box;
+    let regions = common::built(|k| {
+        let outer = create_box(k, Point3::new(0.0, 0.0, 0.0), 20.0, 20.0, 20.0)?;
+        let inner = create_box(k, Point3::new(5.0, 5.0, 5.0), 5.0, 5.0, 5.0)?;
+        boolean_merge(k, outer, inner)
+    });
+    assert_eq!(regions.solid_count().unwrap(), 2);
+    assert!((regions.volume(1e-10).unwrap() - 8000.0).abs() <= 1e-9 * 8000.0);
+    let tool = solidcore_ops::make_cylinder([14.0, 14.0, -1.0], 5.0, 22.0).unwrap();
+    let r = boolean(regions, tool, BooleanOp::Union).unwrap().unwrap();
+    let want = 8000.0 + 50.0 * PI;
+    let got = r.volume(1e-10).unwrap();
+    assert!(
+        (got - want).abs() <= 1e-8 * want,
+        "volume {got}, want {want}"
+    );
+    assert_eq!(
+        r.solid_count().unwrap(),
+        2,
+        "the inner box stays a solid region"
+    );
+    let report = r.check(CheckLevel::All).unwrap();
+    assert!(report.is_valid(), "{}", report.text);
+}
+
 /// #34101: a cone frustum (`make_cone([0,0,0], 4, 1, 6)`, radius 4 at z = 0 to 1 at z = 6)
 /// and a rod of radius 1 and length 3 lying on it along one ruling (axis parallel to the
 /// ruling through (0, 4, 0), one radius off it), united into two solids touching along the

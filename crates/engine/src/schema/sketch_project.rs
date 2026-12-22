@@ -815,8 +815,15 @@ pub struct SketchLinkResult {
 /// What `sketch.project_to_surface` returns.
 #[derive(Debug, Serialize, JsonSchema)]
 pub struct ProjectToSurfaceResult {
-    /// One link for each curve, in order.
+    /// One link for each curve that lands on the face, in order.
     pub links: Vec<LinkMade>,
+    /// The curves that miss the face (beside it, seen along the direction), left out, each with
+    /// the reason.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped: Vec<SkippedCurve>,
+    /// When curves were left out: how many, and which, in words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
     /// With `past_edge`: the links whose curve still stops short of its end, where the face's
     /// surface could not be continued further (past a cone's apex, round more of a turn, or a
     /// spline surface that cannot be continued exactly).
@@ -829,6 +836,17 @@ pub struct ProjectToSurfaceResult {
     /// In the warn parameter-check mode: what the call's parameters got wrong.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub param_warnings: Vec<String>,
+}
+
+/// A curve `sketch.project_to_surface` left out, as it misses the face.
+#[derive(Debug, Serialize, JsonSchema)]
+pub struct SkippedCurve {
+    /// The sketch the curve is drawn in.
+    pub sketch: u64,
+    /// The curve's id.
+    pub curve: String,
+    /// Why it was left out.
+    pub reason: String,
 }
 
 /// What `sketch.fit_curves_to_section` returns.
