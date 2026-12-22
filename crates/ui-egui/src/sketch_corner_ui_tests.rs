@@ -1384,6 +1384,39 @@ fn a_conic_or_spline_corner_is_offered_to_fillet_only() {
     assert_eq!(crate::sketch_tools::corner_curves(sk, pi, true), None, "a fit point spline corner is not offered");
 }
 
+/// The corner of a line and a trimmed ellipse is offered to the Fillet tool as an arc's is, the
+/// ends of the trimmed ellipse are named as ends, and Extend shows the piece it would add: the rest
+/// of the ellipse from (0, 5) round to the line at y = 0, on the left.
+#[test]
+fn a_trimmed_ellipse_offers_its_corner_and_shows_its_extension() {
+    let mut h = crate::scenario::Harness::new();
+    h.app.run("sketch.create", json!({"plane":"XY"})).unwrap();
+    h.app.run("sketch.ellipse", json!({"center":[0,0],"major":[10,0],"minor_radius":5,"axes":false})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[10,0]],"ids":["base"],"connect":false})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[0,0],[0,5]],"ids":["side"],"connect":false})).unwrap();
+    h.app.run("sketch.trim", json!({"curve":"e1","at":[-6,-4]})).unwrap();
+    h.app.run("sketch.line", json!({"points":[[-20,0],[-5,0]],"ids":["stop"],"connect":false})).unwrap();
+    h.settle();
+    let sid = h.app.session.active_sketch.unwrap();
+    let sk = h.app.session.model.state().sketch(sid).unwrap().sketch.clone();
+    let arc = sk.curves.iter().find(|c| matches!(c.kind, CurveKind::EllipticalArc { .. })).unwrap();
+    let CurveKind::EllipticalArc { a, b, .. } = arc.kind else { panic!("an elliptical arc") };
+    assert!(crate::select_other::point_label(&sk, &sk.points[a].id).ends_with("start)"));
+    assert!(crate::select_other::point_label(&sk, &sk.points[b].id).ends_with("end)"));
+    h.step(&json!({"start":"sketch.extend"})).unwrap();
+    h.step(&json!({"move":{"world":[2,4.898979486,0]}})).unwrap();
+    let piece = extend_preview_piece(&h.app, sid, &arc.id).expect("Extend shows the piece it adds");
+    assert!(piece.iter().any(|p| p.dist(Vec2::new(0.0, 5.0)) < 1e-6) && piece.iter().any(|p| p.dist(Vec2::new(-10.0, 0.0)) < 1e-6), "{piece:?}");
+    assert!(piece.iter().all(|p| p.x < 1e-6 && (p.x * p.x / 100.0 + p.y * p.y / 25.0 - 1.0).abs() < 1e-6), "{piece:?}");
+    // A line drawn from the arc's own end point makes a corner of the two.
+    let from = sk.points[a].id.clone();
+    h.app.run("sketch.line", json!({"points":[from, [20,8]],"connect":false,"infer":false})).unwrap();
+    let k = h.app.session.model.state().sketch(sid).unwrap().sketch.clone();
+    let pi = k.resolve_point(&sk.points[a].id).unwrap();
+    assert!(crate::sketch_tools::corner_curves(&k, pi, true).is_some(), "a corner a fillet rounds");
+    assert_eq!(crate::sketch_tools::corner_curves(&k, pi, false), None, "no corner a chamfer cuts, as at an arc");
+}
+
 /// A sketch on XY with a horizontal line `base` (y = 0, x 0 to 60) and a vertical line `side`
 /// (x = 50, y -10 to 40), both fixed, and the drawing tool `tool` clicked at each of `clicks`.
 /// Returns the sketch as the clicks left it.

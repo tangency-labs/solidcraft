@@ -3595,12 +3595,19 @@ fn kind_name(c: &Curve) -> &'static str {
     }
 }
 
-/// Whether curve `c` can be a side of a corner the command rounds or cuts: lines, arcs, conics
-/// and open splines (a fillet's curved ones go to `round_corner` and `round_freeform_corner`, a
+/// Whether curve `c` can be a side of a corner the command rounds or cuts: lines, arcs (circular
+/// or elliptical), conics and open splines (a fillet's curved ones go to `round_corner` and `round_freeform_corner`, a
 /// chamfer's to `chamfer_freeform_corner`).
 fn takes_side(sk: &Sketch, c: usize, _cmd: &str) -> bool {
     sk.curves.get(c).is_some_and(|c| {
-        matches!(c.kind, CurveKind::Line { .. } | CurveKind::Arc { .. } | CurveKind::Conic { .. } | CurveKind::Spline { periodic: false, .. })
+        matches!(
+            c.kind,
+            CurveKind::Line { .. }
+                | CurveKind::Arc { .. }
+                | CurveKind::EllipticalArc { .. }
+                | CurveKind::Conic { .. }
+                | CurveKind::Spline { periodic: false, .. }
+        )
     })
 }
 
@@ -4352,6 +4359,7 @@ fn fillet_corner(
                 };
                 d.normalized()
             }
+            CurveKind::EllipticalArc { .. } => super::sketch_create::leaving_dir(sk, curve, at),
             _ => None,
         }
     }

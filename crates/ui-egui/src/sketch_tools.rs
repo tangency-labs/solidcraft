@@ -1887,8 +1887,8 @@ fn sketch_entity(app: &SolveApp, hits: &[Hit]) -> Option<(String, bool)> {
 /// The two editable curves that meet at sketch point `pi`, in curve order, which is the order
 /// the corner commands resolve them in from a `point` parameter. An ellipse's axis is never a
 /// side (the engine refuses it), and construction curves are ignored when more than two meet.
-/// Each side must be a line, or for a fillet (`curves_ok`) an arc, a conic or an open control
-/// point spline (#9178).
+/// Each side must be a line, or for a fillet (`curves_ok`) an arc, a trimmed ellipse, a conic or an
+/// open control point spline (#9178).
 pub(crate) fn corner_curves(sk: &solidcraft_engine::sketch::Sketch, pi: usize, curves_ok: bool) -> Option<(usize, usize)> {
     use solidcraft_engine::sketch::CurveKind;
     let candidates = sk
@@ -1905,7 +1905,10 @@ pub(crate) fn corner_curves(sk: &solidcraft_engine::sketch::Sketch, pi: usize, c
     }
     let takes = |c: &solidcraft_engine::sketch::Curve| match c.kind {
         CurveKind::Line { .. } => true,
-        CurveKind::Arc { .. } | CurveKind::Conic { .. } | CurveKind::Spline { periodic: false, control: true, .. } => curves_ok,
+        CurveKind::Arc { .. }
+        | CurveKind::EllipticalArc { .. }
+        | CurveKind::Conic { .. }
+        | CurveKind::Spline { periodic: false, control: true, .. } => curves_ok,
         _ => false,
     };
     if curves.iter().any(|(_, c)| !takes(c)) {
@@ -2833,8 +2836,8 @@ fn extend_preview_piece(app: &SolveApp, sketch: u64, id: &str) -> Option<Vec<Vec
 /// [`extend_preview_piece`] worked out afresh.
 fn extend_preview_uncached(sk: &solidcraft_engine::sketch::Sketch, ci: usize, hover_pos: Vec2) -> Option<Vec<Vec2>> {
     let kind = sk.curves.get(ci)?.kind.clone();
-    // Arcs extend along their circle either way round, up to the first geometry in the way.
-    if let solidcraft_engine::sketch::CurveKind::Arc { .. } = kind {
+    // Arcs extend along their circle or ellipse either way round, up to the first geometry in the way.
+    if let solidcraft_engine::sketch::CurveKind::Arc { .. } | solidcraft_engine::sketch::CurveKind::EllipticalArc { .. } = kind {
         return solidcraft_engine::cmd::extend_arc_preview(sk, ci, hover_pos);
     }
     // Open splines carry their end span on, up to the first geometry in the way.

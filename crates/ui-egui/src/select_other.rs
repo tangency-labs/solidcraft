@@ -699,8 +699,12 @@ pub(crate) fn point_label(sk: &solidcraft_engine::sketch::Sketch, id: &str) -> S
         let name = format!("{} {}", curve_kind_name(&c.kind).to_lowercase(), id_number(&c.id).unwrap_or(0));
         let (start, end) = if c.reversed { ("end", "start") } else { ("start", "end") };
         let role = match &c.kind {
-            CurveKind::Line { a, b } | CurveKind::Arc { a, b, .. } | CurveKind::Conic { a, b, .. } if *a == pi => Some(start.to_string()),
-            CurveKind::Line { b, .. } | CurveKind::Arc { b, .. } | CurveKind::Conic { b, .. } if *b == pi => Some(end.to_string()),
+            CurveKind::Line { a, .. } | CurveKind::Arc { a, .. } | CurveKind::EllipticalArc { a, .. } | CurveKind::Conic { a, .. } if *a == pi => {
+                Some(start.to_string())
+            }
+            CurveKind::Line { b, .. } | CurveKind::Arc { b, .. } | CurveKind::EllipticalArc { b, .. } | CurveKind::Conic { b, .. } if *b == pi => {
+                Some(end.to_string())
+            }
             CurveKind::Circle { c, .. } | CurveKind::Arc { c, .. } | CurveKind::Ellipse { c, .. } | CurveKind::EllipticalArc { c, .. }
                 if *c == pi =>
             {

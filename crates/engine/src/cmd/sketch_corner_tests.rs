@@ -1030,6 +1030,129 @@ fn a_chamfer_cuts_a_corner_with_a_curved_side_exactly() {
     }
 }
 
+/// An ellipse 30 by 20, both sizes dimensioned, trimmed by the line `chord` at y = 6. There
+/// x² / 15² = 1 - 0.6², so its corners are at x = -12 and 12. The line `tail` starts on the ellipse.
+/// Returns the sketch and the id of the part of the ellipse below the chord.
+fn ellipse_cut_by_a_line() -> (Session, String) {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [15, 0], "minor": [0, 10]}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "p1", "b": "origin"}));
+    run(&mut s, "sketch.constraint.horizontal", json!({"line": "l1"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l1"], "type": "length", "value": "width = 30"}));
+    run(&mut s, "sketch.dimension", json!({"entities": ["l2"], "type": "length", "value": "height = 20"}));
+    run(&mut s, "sketch.line", json!({"points": [[0, -10], [0, -20]], "ids": ["tail"], "connect": false}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "tail.start", "b": "e1"}));
+    run(&mut s, "sketch.line", json!({"points": [[-12, 6], [12, 6]], "ids": ["chord"], "connect": false}));
+    run(&mut s, "sketch.constraint.horizontal", json!({"line": "chord"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "chord.start", "b": "e1"}));
+    run(&mut s, "sketch.constraint.coincident", json!({"a": "chord.end", "b": "e1"}));
+    // On the ellipse above the chord, left and right of the middle: y = 10 √(1 - 5² / 15²).
+    let top = 10.0 * (8.0f64 / 9.0).sqrt();
+    for x in [5.0, -5.0] {
+        let k = sk(&s);
+        let there = k.curves.iter().enumerate().find(|(i, c)| {
+            matches!(c.kind, solidcraft_sketch::CurveKind::Ellipse { .. } | solidcraft_sketch::CurveKind::EllipticalArc { .. })
+                && dist_to(&k.exact_pieces(*i), Vec2::new(x, top)) < 1e-6
+        });
+        if let Some((_, c)) = there {
+            run(&mut s, "sketch.trim", json!({"curve": c.id, "at": [x, top]}));
+        }
+    }
+    let k = sk(&s);
+    let kept: Vec<_> = k.curves.iter().filter(|c| matches!(c.kind, solidcraft_sketch::CurveKind::EllipticalArc { .. })).collect();
+    assert_eq!(kept.len(), 1, "one part of the ellipse is left: {kept:?}");
+    let id = kept[0].id.clone();
+    (s, id)
+}
+
+/// The elliptical arc `id` still has half-axes `width` / 2 and 10, both its ends lie on that
+/// ellipse, and `tail` still starts on it.
+fn check_ellipse(s: &Session, id: &str, width: f64) {
+    assert!(solved(s), "the sketch solves");
+    let k = sk(s);
+    let i = k.curve_index(id).unwrap_or_else(|| panic!("`{id}` keeps its id"));
+    let solidcraft_sketch::CurveKind::EllipticalArc { c, m, r, a, b } = k.curves[i].kind else { panic!("`{id}` stays an elliptical arc") };
+    let half = width / 2.0;
+    assert!(k.point(c).unwrap().len() < 1e-7, "the centre stays at the origin");
+    assert!((k.point(m).unwrap().dist(k.point(c).unwrap()) - half).abs() < 1e-7 && (r - 10.0).abs() < 1e-7, "the size stays: {r}");
+    for p in [a, b, k.resolve_point("tail.start").unwrap()] {
+        let q = k.point(p).unwrap();
+        let off = q.x * q.x / (half * half) + q.y * q.y / 100.0 - 1.0;
+        assert!(off.abs() < 1e-6, "{q:?} is off the ellipse by {off}");
+    }
+}
+
+/// A corner of a line and a trimmed ellipse is rounded: the arc is tangent to both, the ellipse is
+/// cut back on itself, and what holds the ellipse (its dimensions, a point on it) still does, also
+/// after its width changes. Both corners round, so the ellipse is cut at its start and at its end.
+#[test]
+fn a_fillet_rounds_the_corners_of_a_line_and_a_trimmed_ellipse() {
+    let (mut s, ellipse) = ellipse_cut_by_a_line();
+    check_ellipse(&s, &ellipse, 30.0);
+    for corner in ["chord.end", "chord.start"] {
+        let (before, dof_before) = (sk(&s), dof(&s));
+        let f = run(&mut s, "sketch.fillet", json!({"point": corner, "radius": 1}));
+        check_round(&s, &before, &curves(&f)[0], ["chord", &ellipse], 1.0);
+        check_ellipse(&s, &ellipse, 30.0);
+        assert_eq!(dof(&s), dof_before, "the fillet leaves the degrees of freedom as they were");
+    }
+    run(&mut s, "parameters.change", json!({"name": "width", "value": "32"}));
+    check_ellipse(&s, &ellipse, 32.0);
+}
+
+/// The same corner is chamfered, named by its two sides: each side is cut back to its chamfer
+/// distance from the corner at (12, 6), the ellipse along itself, and the corner goes. The corner
+/// at (-12, 6) is rounded first, so the two sides share one corner and naming them names it.
+#[test]
+fn a_chamfer_cuts_the_corner_of_a_line_and_a_trimmed_ellipse() {
+    let (mut s, ellipse) = ellipse_cut_by_a_line();
+    run(&mut s, "sketch.fillet", json!({"point": "chord.start", "radius": 1}));
+    let before = sk(&s);
+    let corner = before.point(before.resolve_point("chord.end").unwrap()).unwrap();
+    assert!(corner.dist(Vec2::new(12.0, 6.0)) < 1e-7, "{corner:?}");
+    let out = run(&mut s, "sketch.chamfer.two_distance", json!({"a": ellipse, "b": "chord", "distance": 2, "distance2": 3}));
+    let k = sk(&s);
+    let solidcraft_sketch::CurveKind::Line { a, b } = k.curves[k.curve_index(&curves(&out)[0]).unwrap()].kind else { panic!("a line: {out}") };
+    let (on_ellipse, on_line) = (k.point(a).unwrap(), k.point(b).unwrap());
+    assert!((on_ellipse.dist(corner) - 2.0).abs() < 1e-7, "{on_ellipse:?}");
+    assert!((on_line.dist(corner) - 3.0).abs() < 1e-7, "{on_line:?}");
+    let (e, l) = (&k.curves[k.curve_index(&ellipse).unwrap()].kind, &k.curves[k.curve_index("chord").unwrap()].kind);
+    assert!(e.uses(a) && l.uses(b), "both sides end at the chamfer");
+    assert!(k.points.iter().all(|p| p.pos.dist(corner) > 1e-6), "the corner goes");
+    check_ellipse(&s, &ellipse, 30.0);
+    run(&mut s, "parameters.change", json!({"name": "width", "value": "32"}));
+    check_ellipse(&s, &ellipse, 32.0);
+}
+
+/// The first quarter of an ellipse with half-axes 15 and 10, left by trimming it with two lines from
+/// its centre, is rounded and chamfered at (15, 0), and extruded by 5. 0.69.0 builds both.
+///
+/// Whole, the quarter's area is 150π / 4. The chamfer of 1 takes off the triangle (14, 0), (15, 0),
+/// P, with P on the ellipse 1 from the corner, and the sliver between the ellipse and its chord to
+/// P, which is 75 (t - sin t) for P = (15 cos t, 10 sin t). The fillet of radius 1 has its centre at
+/// (c, 1), 1 inside the ellipse, and touches it at P: it takes off (c, 0), (15, 0), P the same way,
+/// less the arc's own sliver. Solving for t and c gives the two volumes below.
+#[test]
+fn the_corner_of_a_quarter_ellipse_is_rounded_and_chamfered() {
+    for (cut, extra, expected) in [
+        ("sketch.fillet", json!({"point": "base.end", "radius": 1}), 587.654535798159),
+        ("sketch.chamfer.equal_distance", json!({"point": "base.end", "distance": 1}), 586.493364337548),
+    ] {
+        let mut s = new_sketch();
+        run(&mut s, "sketch.ellipse", json!({"center": [0, 0], "major": [15, 0], "minor_radius": 10, "axes": false}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [15, 0]], "ids": ["base"], "connect": false}));
+        run(&mut s, "sketch.line", json!({"points": [[0, 0], [0, 10]], "ids": ["side"], "connect": false}));
+        run(&mut s, "sketch.trim", json!({"curve": "e1", "at": [-10.6066, -7.0711]}));
+        assert!(sk(&s).curves.iter().any(|c| matches!(c.kind, solidcraft_sketch::CurveKind::EllipticalArc { .. })));
+        run(&mut s, cut, extra);
+        assert!(solved(&s), "{cut}");
+        run(&mut s, "sketch.finish", json!({}));
+        run(&mut s, "solid.extrude", json!({"distance": 5}));
+        let volume = run(&mut s, "inspect.measure", json!({}))["total"]["volume_mm3"].as_f64().unwrap();
+        assert!((volume - expected).abs() < 1e-6, "{cut}: {volume}, not {expected}");
+    }
+}
+
 /// Two arcs meeting at a corner are chamfered as an arc and a line are: both stay arcs on their
 /// own circles, cut back to the chamfer distance from the corner, and a line joins them. An arc
 /// whose length is dimensioned is refused, with nothing changed: the chamfer would shorten what
