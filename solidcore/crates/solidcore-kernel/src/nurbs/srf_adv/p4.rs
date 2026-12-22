@@ -1680,7 +1680,7 @@ mod tests {
             None,
             None,
             true,
-            crate::nurbs::crv_fit::p1::ParamMethod::ChordLength,
+            ParamMethod::ChordLength,
         )
         .unwrap()
         .nurb
