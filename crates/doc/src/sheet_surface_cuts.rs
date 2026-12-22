@@ -1918,12 +1918,21 @@ pub(crate) fn cut(
     drawn: Option<&Drawn>,
 ) -> std::result::Result<(SurfaceSheet, Body), String> {
     let walls = made(was, now, tolerance(was));
-    let (mut out, read) = onto_panels(sk, was, now, Some(&walls), drawn, tolerance(was))?;
+    let (mut out, mut read) = onto_panels(sk, was, now, Some(&walls), drawn, tolerance(was), true)?;
     // Nothing else may have been cut: a bend's material, or anything the panels' faces don't show.
     if walls.iter().any(|f| !read.claimed.contains(f)) {
         return Err("can't be kept in the sheet yet: it reaches a bend or a seam".into());
     }
-    let built = out.build().map_err(|e| e.to_string())?;
+    let built = match out.build() {
+        // Written onto the panels under a bend, the cut can still fail to build: it is then read
+        // again and kept as a cut of the sheet's, as one the panels can't hold is.
+        Err(_) if read.under_bends && !solidcraft_kernel::watch::cancelled() && !crate::progress::cancelled() => {
+            (out, read) = onto_panels(sk, was, now, Some(&walls), drawn, tolerance(was), false)?;
+            out.build()
+        }
+        built => built,
+    }
+    .map_err(|e| e.to_string())?;
     if weigh {
         weighed(sk, &out, &built, now, read.shadowed)?;
     }
@@ -1967,7 +1976,7 @@ fn weighed(sk: &SurfaceSheet, out: &SurfaceSheet, built: &Body, now: &Body, shad
 /// panel's face, no recess.
 pub(crate) fn engraved(sk: &SurfaceSheet, built: &Body, body: &Body) -> Result<(SurfaceSheet, Body)> {
     let level = (body.size() * 1e-6).max(1e-6) * 10.0;
-    let (mut out, _) = onto_panels(sk, built, body, None, None, level).map_err(DocError::Invalid)?;
+    let (mut out, _) = onto_panels(sk, built, body, None, None, level, true).map_err(DocError::Invalid)?;
     if out.recesses.is_empty() && out.countersinks.is_empty() && out.sheet == sk.sheet {
         return Ok((out, built.clone()));
     }
@@ -2042,11 +2051,13 @@ fn names(sk: &SurfaceSheet, pieces: &[(Piece, Region2)], reach: &BTreeSet<usize>
     }
 }
 
-/// What [`onto_panels`] read besides the sheet: whether it cut a panel's shadow, and the faces
-/// the cut made that lie in the panels it read.
+/// What [`onto_panels`] read besides the sheet: whether it cut a panel's shadow, whether it wrote
+/// a cut onto the panels under a bend (see [`on_panels`]), and the faces the cut made that lie in
+/// the panels it read.
 #[derive(Default)]
 struct Read {
     shadowed: bool,
+    under_bends: bool,
     claimed: BTreeSet<usize>,
 }
 
@@ -2227,7 +2238,10 @@ fn holders(sk: &SurfaceSheet, p: usize) -> Vec<Vec2> {
 /// [`lying`]). Reading a converted body's engravings (no `walls`), a panel's walls must be
 /// square, away from its outline. The
 /// extrude `drawn` that made the cut gives the floors it made their depths. A face of `now` within
-/// `level` of a panel's face is that face (see [`on_panel`]).
+/// `level` of a panel's face is that face (see [`on_panel`]). A cut across bends goes onto the
+/// panels under them where they can hold it (see [`on_panels`]), or, not `under_bends`, stays a
+/// cut of the sheet's.
+#[allow(clippy::too_many_arguments)]
 fn onto_panels(
     sk: &SurfaceSheet,
     was: &Body,
@@ -2235,6 +2249,7 @@ fn onto_panels(
     walls: Option<&[usize]>,
     drawn: Option<&Drawn>,
     level: f64,
+    under_bends: bool,
 ) -> std::result::Result<(SurfaceSheet, Read), String> {
     let strict = walls.is_some();
     let dev = sk.develop().map_err(|e| e.to_string())?;
@@ -2581,8 +2596,10 @@ fn onto_panels(
     // is kept as a cut of the sheet's (see [`on_panels`]).
     if let Some((_, pieces)) = &whole {
         for g in &spanning {
-            match on_panels(&out, &dev, pieces, g, tol)? {
+            // Where working out what the panels hold fails, they can't hold it either.
+            match under_bends.then(|| on_panels(&out, &dev, pieces, g, tol).ok().flatten()).flatten() {
                 Some(panels) => {
+                    taken.under_bends = true;
                     for (p, kept, origins) in panels {
                         out.set_panel_region(p, kept, origins).map_err(|e| e.to_string())?;
                     }
