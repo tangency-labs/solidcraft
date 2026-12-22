@@ -3601,6 +3601,8 @@ fn layout_menu_keeps_glyph_choices_open_and_escape_restores_the_button() {
     assert!(rig.press(button, egui::PointerButton::Primary).is_empty());
     rig.frame(Vec::new());
     let key = |key| egui::Event::Key { key, physical_key: None, pressed: true, repeat: false, modifiers: egui::Modifiers::NONE };
+    assert!(rig.frame(vec![key(egui::Key::Enter)]).is_empty());
+    assert!(rig.frame(vec![key(egui::Key::ArrowDown)]).is_empty());
     assert_eq!(rig.frame(vec![key(egui::Key::Enter)]), vec![TabAction::LayoutMenu { id: "layout.single".into() }]);
     let side_by_side = rig.at("layout.side_by_side");
     assert_eq!(rig.press(side_by_side, egui::PointerButton::Primary), vec![TabAction::LayoutMenu { id: "layout.side_by_side".into() }]);

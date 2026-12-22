@@ -34,36 +34,40 @@ pub static COMMANDS: &[CommandSpec] = &[
         .icon("boss")
         .contract(&BOSS_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(
+        .params(concat!(
             "position: [x,y,z] on a face; direction? (default: out of the face); diameter, height; hole_diameter?, hole_depth? (default: to the face); \
              draft? (angle), fillet? (root radius); ribs? (count), rib_thickness?, rib_length? (out from the wall), rib_offset? (below the top); body?",
-        ),
+            feature_common_doc!(),
+        )),
     CommandSpec::new("plastic.lip", "Lip", crate::checked!("plastic.lip", lip)).begins_edit()
         .at("PLASTIC", "CREATE")
         .icon("lip")
         .contract(&LIP_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(
+        .params(concat!(
             "face: [x,y,z] on the rim face of a shelled body; width, height; type?: lip|groove; gap? (groove clearance); side?: inside|outside (which rim edge); body?",
-        ),
+            feature_common_doc!(),
+        )),
     CommandSpec::new("plastic.snap_fit", "Snap Fit", crate::checked!("plastic.snap_fit", snap_fit)).begins_edit()
         .at("PLASTIC", "CREATE")
         .icon("snap_fit")
         .contract(&SNAP_FIT_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(
+        .params(concat!(
             "position: [x,y,z] on a face; direction? (default: out of the face); hook: [x,y,z] (the catch's direction); length, thickness, width, catch_depth, catch_length; \
              base_height? (extends the base below the face); new_body?: bool (make a separate body instead of joining); body?",
-        ),
+            feature_common_doc!(),
+        )),
     CommandSpec::new("plastic.rest", "Rest", crate::checked!("plastic.rest", rest)).begins_edit()
         .at("PLASTIC", "CREATE")
         .icon("rest")
         .contract(&REST_CONTRACT)
         .output(output_schema_for::<FeatureResult>)
-        .params(
+        .params(concat!(
             "position: [x,y,z] on a face (the rest's centre); direction? (default: out of the face); width (round: the diameter); length? (a rectangle, along `along`); along?: [x,y,z]; \
              height; draft? (angle; default: the body's plastic rule); thickness? (wall of a hollow rest); body?",
-        ),
+            feature_common_doc!(),
+        )),
     CommandSpec::new("plastic.manage_rules", "Manage Plastic Rules", crate::checked!("plastic.manage_rules", manage_rules))
         .at("PLASTIC", "SETUP")
         .icon("plastic_rule")
@@ -526,6 +530,20 @@ mod tests {
         // Outside band along the outer edge (80 x 50): 80·50 − 78·48 = 256, 2 deep.
         assert!(rel(v0 - volume(&mut g), 256.0 * 2.0) < 1e-6, "{}", v0 - volume(&mut g));
         assert!(g.execute("plastic.lip", &json!({"face": [40, 25, 0], "width": 1, "height": 2})).is_err(), "a face without an inner edge");
+    }
+
+    #[test]
+    fn plastic_lip_on_a_shallow_rim_ignores_nearby_bottom_faces() {
+        let mut s = Session::default();
+        run(&mut s, "solid.box", json!({"length": 80, "width": 50, "height": 0.05}));
+        run(&mut s, "solid.shell", json!({"faces": [[40, 25, 0.05]], "thickness": 0.02}));
+        let before = volume(&mut s);
+        run(&mut s, "plastic.lip", json!({"face": [0.01, 25, 0.05], "width": 0.01, "height": 1}));
+        // Inner rectangle: (80 - 2*0.02) by (50 - 2*0.02).
+        // A 0.01 wide band adds (79.98*49.98 - 79.96*49.96)*1 = 2.5988 mm³.
+        // The former slice tolerance exceeds the entire 0.05 mm body height: it
+        // includes the bottom and side triangles, hiding the rim's boundary loops.
+        assert!(rel(volume(&mut s) - before, 2.5988) < 1e-6);
     }
 
     #[test]

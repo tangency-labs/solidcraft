@@ -319,6 +319,7 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
             | "view.zoom_mode"
             | "view.spin"
             | "view.visual_style"
+            | "view.wireframe"
             | "view.grid"
             | "view.ground_shadow"
             | "view.navigation_bar"
@@ -341,8 +342,10 @@ pub(crate) fn execute(app: &mut SolveApp, id: &str, params: Value) -> Result<Val
             | "view.history_layout"
             | "timeline.play"
             | "browser.expand_all"
+            | "browser.expand_visible"
             | "browser.collapse_all"
             | "select.mode"
+            | "select.dimensions_on_click"
     ) && !fit_id.starts_with("settings.");
     // History changes and session swaps can return to the first-body fitting window.
     let history_may_fit = app.session.undo.len() <= 2
@@ -398,7 +401,7 @@ fn step_params(step: &Value) -> Result<Value, String> {
 }
 
 /// Most steps in one `engine.batch` (as in the MCP `batch` tool).
-const MAX_BATCH: usize = 10_000;
+pub(crate) const MAX_BATCH: usize = 10_000;
 
 /// Commands that load a file: through `engine.execute` they go to the app's file loader
 /// (`file_load::control`: off the window thread, with progress and Cancel), which a batch would
@@ -522,13 +525,13 @@ fn batch(app: &mut SolveApp, q: params::Batch) -> Outcome {
 
 /// Whether a batch's runs of `timeline.edit` steps evaluate the design once
 /// (`Session::set_defer_edit_refreshes`); `SOLIDCRAFT_BATCH_DEFER_EDITS=0` turns it off.
-fn defer_edit_runs() -> bool {
+pub(crate) fn defer_edit_runs() -> bool {
     std::env::var("SOLIDCRAFT_BATCH_DEFER_EDITS").map_or(true, |v| v.trim() != "0")
 }
 
 /// Whether step `i` is a `timeline.edit` the next step of which is one too: it leaves the design
 /// for the last edit of its run to evaluate.
-fn defers_to_next_edit(steps: &[Value], i: usize) -> bool {
+pub(crate) fn defers_to_next_edit(steps: &[Value], i: usize) -> bool {
     let edit = |i: usize| steps.get(i).is_some_and(|step| is_command(command(step), "timeline.edit"));
     edit(i) && edit(i + 1)
 }
@@ -810,6 +813,8 @@ pub(crate) fn request_scope_for_request(
     // Plus the app's own recovery folder.
     let roots = roots.into_iter().chain(solidcraft_engine::recovery::default_dir());
     let scope = designs.iter().fold(vfs::PathScope::new(roots), |s, d| s.with_design_folder(d));
+    // The in-app Assistant's user adds folders in Preferences, not with `--allow-path` (#34299).
+    let scope = if in_chat_turn { scope.for_assistant() } else { scope };
     // An in-app assistant turn is attached to its tab, and a bridged MCP server without explicit
     // `--allow-path` flags (`allow_open_design: true`) follows whichever design is open in the app.
     if in_chat_turn || allow_open_design {
@@ -914,13 +919,17 @@ pub(crate) fn window_guides(app: &SolveApp) -> solidcraft_engine::view::Guides {
     solidcraft_engine::view::Guides {
         grid: (app.session.active_sketch.is_some() || app.ui.show_grid) && !crate::viewport::active_view(app).hide_grid,
         axes: app.origin_visible(),
+        viewport_height_px: 0,
+        ladder: crate::prefs::grid_ladder(&app.preferences, &app.session.doc.units),
     }
 }
 
 /// A picture of the view as the window shows it, RGBA, drawn on the GPU with the viewport's
 /// pipelines (the renderer the app installs).
 pub(crate) fn view_rgba(app: &SolveApp, w: u32, h: u32) -> Result<Vec<u8>, String> {
-    solidcraft_engine::capture::rgba(&view_scene(app, window_guides(app))?, &app.cam, w, h).map(|p| p.rgba)
+    let mut guides = window_guides(app);
+    guides.viewport_height_px = h;
+    solidcraft_engine::capture::rgba(&view_scene(app, guides)?, &app.cam, w, h).map(|p| p.rgba)
 }
 
 /// [`view_rgba`] as PNG.
@@ -960,7 +969,12 @@ pub(crate) fn view_png_for(
     w: u32,
     h: u32,
 ) -> Result<Vec<u8>, String> {
-    let guides = solidcraft_engine::view::Guides { grid: session.active_sketch.is_some() || show_grid, axes: origin_shown_for(session, preferences) };
+    let guides = solidcraft_engine::view::Guides {
+        grid: session.active_sketch.is_some() || show_grid,
+        axes: origin_shown_for(session, preferences),
+        viewport_height_px: h,
+        ladder: crate::prefs::grid_ladder(preferences, &session.doc.units),
+    };
     let scene = view_scene_for(session, cam, preferences, dark, guides)?;
     let rgba = solidcraft_engine::capture::rgba(&scene, cam, w, h).map(|p| p.rgba)?;
     solidcraft_viewport::png(w as usize, h as usize, rgba).ok_or_else(|| "PNG encoding failed".to_string())
@@ -1049,10 +1063,13 @@ fn as_agent_request(app: &mut SolveApp, req: &ControlRequest, run: impl FnOnce(&
     // An agent's request reads and answers with every feature checked, as a script's does: the
     // checks the window left running end first, and its own evaluations wait for theirs. A
     // request from the control channel waits for them held, not here (`SolveApp::control_checks_wait`,
-    // #29136): it gets here once a frame has settled them.
+    // #29136): it gets here once a frame has settled them. `document.list` reads no design: in
+    // the desktop it answers beside the checks, as the control channel takes it meanwhile.
     let background = app.session.background_checks();
-    app.session.set_background_checks(false);
-    app.session.settle_feature_checks(true);
+    if !(app.control_checks_wait() && crate::control_job::lists_designs(req)) {
+        app.session.set_background_checks(false);
+        app.session.settle_feature_checks(true);
+    }
     let app_only = std::mem::replace(&mut app.docs.app_only_caller, req.app_only);
     // Links such a model brings into the design are read again later within its folders.
     let brought_in =
@@ -1374,6 +1391,8 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
         "ui.sketchToScreen" => with(p, |q| ui_sketch_to_screen(app, q)),
         "ui.scroll" => with(p, |q| ui_scroll(app, ctx, q)),
         "ui.key" => with(p, |q: params::KeyPress| {
+            // The agent at work: its hidden pointer shows again (`agent_cursor`).
+            app.agent.acted(app.now);
             let (key, modifiers, pressed) = (q.key.0, q.modifiers(), q.pressed);
             app.synthetic.push(egui::Event::ModifiersChanged(modifiers));
             if pressed != Some(false) {
@@ -1388,6 +1407,7 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
             ok(Value::Null)
         }),
         "ui.text" => with(p, |q: params::Text| {
+            app.agent.acted(app.now);
             app.synthetic.push(egui::Event::Text(q.text));
             ok(Value::Null)
         }),
@@ -1434,7 +1454,7 @@ fn dispatch(app: &mut SolveApp, ctx: &egui::Context, method: &str, p: &Value, in
             Ok(()) => ok(json!({"custom_titlebar": app.custom_titlebar, "maximized": ctx.input(|i| i.viewport().maximized)})),
             Err(e) => err(e),
         }),
-        "ui.resize" => wrap(solidcraft_control_egui::window::resize(ctx, p)),
+        "ui.resize" => wrap(solidcraft_control_egui::window::resize(ctx, p, crate::window_chrome::MIN_INNER_SIZE)),
         "ui.screenshot" => with(p, |q: params::Screenshot| match q.path.as_deref().map(vfs::check) {
             Some(Err(e)) => err(e),
             _ => Outcome::Screenshot { path: q.path },
@@ -1669,20 +1689,7 @@ fn ui_workspace(app: &mut SolveApp, q: params::WorkspaceParams) -> Outcome {
     {
         return err(e);
     }
-    ok(json!({"workspace":current_workspace(app)}))
-}
-
-/// The workspace shown, including namespaced plugin workspaces.
-fn current_workspace(app: &SolveApp) -> &str {
-    if let Some(id) = crate::plugin_workspaces::active_id(app) {
-        id
-    } else if crate::drawing_workspace::active(app) {
-        "drawing"
-    } else if crate::render_workspace::active(app) {
-        "render"
-    } else {
-        "design"
-    }
+    ok(json!({"workspace":crate::workspace::current_workspace(app)}))
 }
 
 /// `ui.agent_cursor {show?, speed?, follow_camera?}`: the agent cursor's settings.
@@ -1807,6 +1814,7 @@ fn same_visibility(a: &solidcraft_engine::Visibility, b: &solidcraft_engine::Vis
             && same_items(&a.hidden_sketches, &b.hidden_sketches)
             && same_items(&a.shown_sketches, &b.shown_sketches)
             && same_items(&a.hidden_joints, &b.hidden_joints)
+            && same_items(&a.hidden_joint_origins, &b.hidden_joint_origins)
             && same_items(&a.shown_component_origins, &b.shown_component_origins)
             && same_items(&a.hidden_profiles, &b.hidden_profiles)
             && same_items(&a.shown_dimensions, &b.shown_dimensions)
@@ -1818,12 +1826,13 @@ fn same_visibility(a: &solidcraft_engine::Visibility, b: &solidcraft_engine::Vis
 /// `ui.set {...UiState fields}`: UI state and what is hidden.
 fn ui_set(app: &mut SolveApp, p: &Value) -> Outcome {
     // What is hidden lives in the session (`browser.visibility`); `ui.set` still sets it.
-    const VIS: [(&str, &str); 9] = [
+    const VIS: [(&str, &str); 10] = [
         ("hiddenBodies", "hidden_bodies"),
         ("hiddenOrigin", "hidden_origin"),
         ("hiddenSketches", "hidden_sketches"),
         ("shownSketches", "shown_sketches"),
         ("hiddenJoints", "hidden_joints"),
+        ("hiddenJointOrigins", "hidden_joint_origins"),
         ("hiddenProfiles", "hidden_profiles"),
         ("shownDims", "shown_dimensions"),
         ("lockedBodies", "locked_bodies"),
@@ -1892,7 +1901,7 @@ fn ui_set(app: &mut SolveApp, p: &Value) -> Outcome {
             } else {
                 "design"
             };
-            if destination != current_workspace(app)
+            if destination != crate::workspace::current_workspace(app)
                 && let Err(error) = crate::workspace::enter(app, destination)
             {
                 return err(error);
@@ -2271,6 +2280,13 @@ impl ModelRender {
         if let Some(Err(e)) = self.q.path.as_deref().map(vfs::check) {
             return err(e);
         }
+        // Bodies this picture hides, isolates or fades: drawn from a copy, the design and its
+        // undo history stay as they are.
+        let shown = match solidcraft_engine::view::picture_shown(session, &self.q.shown()) {
+            Ok(shown) => shown,
+            Err(e) => return err(e.to_string()),
+        };
+        let session = shown.as_ref().unwrap_or(session);
         let scene = match self.look.scene(session, &self.cam) {
             Ok(scene) => scene,
             Err(e) => return err(e),
@@ -2283,16 +2299,25 @@ impl ModelRender {
 fn model_render(app: &SolveApp, q: params::Render) -> ModelRender {
     // As the window shows it (`view_scene`). The grid and the axes as the window shows
     // them, unless the request says: `grid` and `axes` leave them out or put them in.
+    // The same clamp `render_model` uses for the picture, so minor lines fade on that height.
     let shown = window_guides(app);
-    let guides = solidcraft_engine::view::Guides { grid: q.grid.unwrap_or(shown.grid), axes: q.axes.unwrap_or(shown.axes) };
+    let guides = solidcraft_engine::view::Guides {
+        grid: q.grid.unwrap_or(shown.grid),
+        axes: q.axes.unwrap_or(shown.axes),
+        viewport_height_px: q.height.clamp(16.0, 8192.0) as u32,
+        ladder: shown.ladder,
+    };
     ModelRender { look: ViewLook::of(app, guides), cam: app.cam, q }
 }
 
 /// A background design tab's [`ModelRender`].
 fn model_render_for(session: &solidcraft_engine::Session, cam: &Camera, bg: &BackgroundContext<'_>, q: params::Render) -> ModelRender {
+    // The same clamp `render_model` uses for the picture, so minor lines fade on that height.
     let guides = solidcraft_engine::view::Guides {
         grid: q.grid.unwrap_or(session.active_sketch.is_some() || bg.show_grid),
         axes: q.axes.unwrap_or_else(|| origin_shown_for(session, bg.preferences)),
+        viewport_height_px: q.height.clamp(16.0, 8192.0) as u32,
+        ladder: crate::prefs::grid_ladder(bg.preferences, &session.doc.units),
     };
     ModelRender { look: ViewLook::of_tab(session, bg.preferences, bg.viewport_dark, guides), cam: *cam, q }
 }
@@ -2355,25 +2380,19 @@ fn render_beside(session: &mut solidcraft_engine::Session, req: &ControlRequest)
     (!session.model.checking_features() && !thickness).then_some((q, scope))
 }
 
-/// A copy of `session` to draw a picture of the view from: [`solidcraft_engine::Session::scratch`],
-/// with what the view shows that a copy leaves out (the poses and the joint drag a preview shows,
-/// the surface analysis and its curves, Surface Types, the components' colours).
+/// A copy of `session` to draw a picture of the view from ([`solidcraft_engine::Session::drawn_copy`]).
 fn drawn_copy(session: &solidcraft_engine::Session) -> solidcraft_engine::Session {
-    let mut copy = session.scratch();
-    copy.pending_poses.clone_from(&session.pending_poses);
-    copy.drag_preview.clone_from(&session.drag_preview);
-    copy.play_preview.clone_from(&session.play_preview);
-    copy.analysis = session.analysis;
-    copy.isocurves.clone_from(&session.isocurves);
-    copy.surface_types = session.surface_types;
-    copy.colored_components = session.colored_components;
-    copy
+    session.drawn_copy()
 }
 
 fn render_model(session: &solidcraft_engine::Session, cam: &Camera, mut scene: solidcraft_viewport::Scene, q: params::Render) -> Outcome {
     use solidcraft_engine::capture;
     let w = q.width.clamp(16.0, 8192.0) as u32;
     let h = q.height.clamp(16.0, 8192.0) as u32;
+    match q.supersample {
+        None | Some(1 | 2) => scene.supersample = q.supersample,
+        Some(f) => return err(format!("`supersample` must be 1 or 2, not {f}")),
+    }
     let captured = match q.labels {
         Some(params::RenderLabels::Bodies) => {
             capture::png_with_body_labels(session, &mut scene, cam, w, h, false).map(|(png, labels)| (png, Some(labels)))
@@ -2544,7 +2563,7 @@ fn occurrence(s: &solidcraft_engine::Session, v: &Value) -> Result<u64, String> 
 /// Save a screenshot PNG; without a `path`, in the temporary folder ([`vfs::temp_dir`], which in
 /// the browser keeps it in memory: std's would panic there).
 pub fn save_screenshot(image: &egui::ColorImage, path: Option<&str>) -> Value {
-    let [w, h] = image.size;
+    let [w, h] = image.resolution();
     let path = path.map(str::to_string).unwrap_or_else(|| vfs::temp_dir().join("solidcraft-shot.png").to_string_lossy().to_string());
     match write_screenshot(image, &path) {
         Ok(()) => json!({"ok": true, "result": {"path": path, "width": w, "height": h}}),
@@ -3020,9 +3039,25 @@ fn batch_background(
             }
         }
     }
+    let answers = bg.read_answers.clone();
+    ok(batch_on(session, &q, answers.as_deref(), |session, id, params| {
+        execute_background(session, cam, big_operation, sketch_last_views, bg, id, params)
+    }))
+}
+
+/// The steps of a batch run on `session`, each by `run`, as the window runs them: a background
+/// tab's batch, and a dry run's batch on a copy of the window's design. `answers`: those of the
+/// readings computed ahead, whose times the timing rows give. The batch's result.
+pub(crate) fn batch_on(
+    session: &mut solidcraft_engine::Session,
+    q: &params::Batch,
+    answers: Option<&crate::control_job::ReadAnswers>,
+    mut run: impl FnMut(&mut solidcraft_engine::Session, &str, Value) -> Result<Value, String>,
+) -> Value {
+    let steps = &q.commands;
     let rollback = q.rollback;
     if let Some(refusal) = solidcraft_engine::batch_preflight::check(steps, session.param_check, &["view.pick"]) {
-        return ok(refusal.reply(steps.len(), rollback));
+        return refusal.reply(steps.len(), rollback);
     }
     let profile = q.profile;
     let timed = profile || q.timings;
@@ -3033,21 +3068,11 @@ fn batch_background(
     let failing_before = solidcraft_engine::batch_failing::Before::read(session);
     let mut results = Vec::with_capacity(steps.len());
     let coalesce = q.coalesce_parameters;
-    for run in batch_params::plan(steps, coalesce) {
-        let singles = match run {
+    for run_of in batch_params::plan(steps, coalesce) {
+        let singles = match run_of {
             batch_params::BatchRun::Step(i) => vec![i],
             batch_params::BatchRun::Params { steps: indices, changes } => {
-                let (r, took) = timing::time(profile, || {
-                    execute_background(
-                        session,
-                        cam,
-                        big_operation,
-                        sketch_last_views,
-                        bg,
-                        "parameters.change",
-                        batch_params::combined_params(&changes),
-                    )
-                });
+                let (r, took) = timing::time(profile, || run(session, "parameters.change", batch_params::combined_params(&changes)));
                 match r {
                     Ok(v) => {
                         if timed {
@@ -3063,10 +3088,10 @@ fn batch_background(
         for i in singles {
             let Some(step) = steps.get(i) else { continue };
             let (r, took) = timing::time(profile, || match command(step) {
-                Some(id) => step_params(step).and_then(|p| execute_background(session, cam, big_operation, sketch_last_views, bg, id, p)),
+                Some(id) => step_params(step).and_then(|p| run(session, id, p)),
                 None => Err("missing `command`".to_string()),
             });
-            let ahead = bg.read_answers.as_ref().and_then(|answers| answers.took_ahead());
+            let ahead = answers.and_then(crate::control_job::ReadAnswers::took_ahead);
             ahead_ms += ahead.map_or(0.0, |ahead| ahead.ms);
             if timed {
                 rows.push(crate::control_job::step_timing(took, ahead, profile, i, command(step).unwrap_or_default()));
@@ -3077,7 +3102,7 @@ fn batch_background(
                     let restored = checkpoint.is_some_and(|id| session.execute("edit.restore_checkpoint", &json!({"checkpoint": id})).is_ok());
                     let failed = json!({"index": i, "command": command(step), "error": e});
                     let reply = json!({"completed": i, "results": results, "failed": failed, "undone": if restored { i } else { 0 }, "rolled_back": restored});
-                    return ok(with_timings(reply, timed, rows, clock.ms() + ahead_ms));
+                    return with_timings(reply, timed, rows, clock.ms() + ahead_ms);
                 }
             }
         }
@@ -3085,12 +3110,12 @@ fn batch_background(
     if let Some(id) = checkpoint {
         let _ = session.execute("edit.restore_checkpoint", &json!({"checkpoint": id, "forget": true}));
     }
-    ok(with_timings(
+    with_timings(
         failing_before.add_to(session, json!({"completed": results.len(), "results": results, "undone": 0})),
         timed,
         rows,
         clock.ms() + ahead_ms,
-    ))
+    )
 }
 
 fn script_background(
@@ -3768,6 +3793,20 @@ pub(crate) mod tests {
         assert_eq!(joint_angle(&mut h, arm), 0.0);
         h.app.run("edit.redo", json!({})).unwrap();
         assert_eq!(joint_angle(&mut h, arm), 15.0);
+    }
+
+    #[test]
+    fn ui_set_tracks_hidden_joint_origins_by_name() {
+        let mut h = crate::scenario::Harness::new();
+        let before = h.app.session.visibility.clone();
+        let reply = h.call("ui.set", json!({"hiddenJointOrigins":["Pin", "Socket"]}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        let hidden = h.app.session.visibility.clone();
+        assert_eq!(hidden.hidden_joint_origins, ["Pin", "Socket"]);
+        assert!(!super::same_visibility(&before, &hidden));
+        let reply = h.call("ui.set", json!({"hiddenJointOrigins":["Socket", "Pin", "Socket"]}));
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(super::same_visibility(&hidden, &h.app.session.visibility));
     }
 
     #[test]

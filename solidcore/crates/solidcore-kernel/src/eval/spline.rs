@@ -24,11 +24,9 @@ use crate::nurbs::srf_nurb::EuclidNet;
 
 /// The highest spline degree the evaluator takes (`solidcore-nurbs`, shared with the applications).
 pub use solidcore_nurbs::MAX_SPLINE_DEGREE;
-/// Most knots in one evaluable knot vector. A record spline of `131_072` controls has at most
-/// degree 16, so at most `131_089` knots; `262_144` covers that.
-pub const MAX_EVAL_KNOTS: usize = 1 << 18;
-/// Most control points in one evaluable surface.
-pub const MAX_EVAL_POINTS: usize = 1 << 18;
+/// Most knots in one evaluable knot vector, and most control points in one evaluable surface
+/// (`solidcore-nurbs`, shared with the applications).
+pub use solidcore_nurbs::{MAX_EVAL_KNOTS, MAX_EVAL_POINTS};
 
 /// The highest total order of [`Partials`].
 pub const MAX_PARTIAL_ORDER: usize = 4;
@@ -656,18 +654,12 @@ impl EvalSurface {
             EvalSurface::Plane { .. } => Some((Vec3::ZERO, Vec3::ZERO, Vec3::ZERO)),
             EvalSurface::Nurbs(n) => {
                 let [u, v] = n.onto_knots(self.wrap([u, v]))?;
-                let d =
-                    n.nl.as_ref()?
-                        .0
-                        .derivs(u, v, Side::Left, Side::Left, true, 2, 2)
-                        .ok()?;
-                let at = |i: usize, j: usize| {
-                    d.get(i)
-                        .and_then(|r| r.get(j))
-                        .copied()
-                        .filter(|x| x.is_finite())
-                };
-                Some((at(2, 0)?, at(1, 1)?, at(0, 2)?))
+                let (nl, euclid) = n.nl.as_ref()?;
+                let mut d = [[Vec3::ZERO; 3]; 3];
+                nl.second_derivs_net_into(Some(euclid), u, v, Side::Left, Side::Left, true, &mut d)
+                    .ok()?;
+                let [[_, _, vv], [_, uv, _], [uu, _, _]] = d;
+                (uu.is_finite() && uv.is_finite() && vv.is_finite()).then_some((uu, uv, vv))
             }
             EvalSurface::Revolved { .. } => {
                 let d = self.partials(u, v)?;
