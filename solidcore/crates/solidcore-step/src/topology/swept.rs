@@ -793,7 +793,10 @@ pub(super) fn spline_circle(b: &crate::geom::BSplineCurve) -> Option<(Curve, f64
     for (k, m) in b.knots.iter().zip(&b.multiplicities) {
         knots.extend(std::iter::repeat_n(*k, *m));
     }
-    let homogeneous: Vec<_> = b.points.iter().zip(weights).map(|(p, w)| [p[0] * w, p[1] * w, p[2] * w, *w]).collect();
+    let homogeneous = b.points.iter().zip(weights).map(|(p, w)| [p[0] * w, p[1] * w, p[2] * w, *w]).collect();
+    // An unclamped spline (a circle written periodically, its end knots single) is the same
+    // spline over its domain clamped there, exactly (tangency-labs/solidcore#3401).
+    let (knots, homogeneous) = crate::assembly::clamped(b.degree, knots, homogeneous).ok()?;
     let (t0, t1) = b.domain()?;
     let (a, centre, axis, swept) = solidcore::eval::circle::spline_circle(&knots, &homogeneous, t0, t1)?;
     let (a, centre, axis): (Vec3, Vec3, Vec3) = (a.into(), centre.into(), axis.into());
