@@ -1846,8 +1846,13 @@ impl<'a> Loft<'a> {
 
     /// The plain loft's control points at `v`: one affine vector cubic blend shared by
     /// every curve of the section
-    /// ([`interpolate_rail_stations`]).
+    /// ([`interpolate_rail_stations`]). Between just two sections that is the straight [`blend`],
+    /// taken directly: through weighted points and back it would differ in the last digits, and
+    /// those decide where the next wire goes.
     fn plain(&self, v: f64) -> Result<Vec<(Plain, NurbCurve)>> {
+        if self.sections.len() == 2 {
+            return blend(&self.sections, &[], v);
+        }
         interpolate_rail_stations(&self.rows, &self.along, v)?
             .iter()
             .zip(self.sections.first().ok_or_else(|| invalid("sections"))?)

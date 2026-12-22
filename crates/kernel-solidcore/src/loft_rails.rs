@@ -363,8 +363,9 @@ fn railed_ending(sections: &[Section], closed: bool, rails: &[Vec<Vec3>], fit: R
         return Err(KernelError::Invalid("two loft sections sit on top of each other".into()));
     }
     along.iter_mut().for_each(|u| *u /= total);
-    // Each control point follows a shape-preserving cubic through the sections: tangent-continuous
-    // through every middle section, and no overshoot, so equal neighbouring sections stay equal.
+    // Each control point follows a cubic through the sections whose tangents the whole section
+    // shares: tangent-continuous through every middle section, and straight between two equal
+    // sections, so those stay equal.
     let rows: Vec<Vec<_>> = sections.iter().map(|s| s.curves.iter().map(loft_curve).collect()).collect();
     let plain = |v: f64| -> Result<Vec<CurveN<4>>> {
         solidcore_ops::sweep::railed::interpolate_rail_stations(&rows, &along, v)

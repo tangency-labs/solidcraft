@@ -254,7 +254,8 @@ pub fn refine_for_rails(
 
 /// The station of a railed loft at the parameter `v`, through `sections` (`sections[s][k]`,
 /// curve `k` of section `s`) at the increasing parameters `along`: each control point on a
-/// shape-preserving cubic through the sections, tangent-continuous at every middle section
+/// cubic through the sections, tangent-continuous at every middle section and straight between
+/// two equal ones
 /// ([`solidcore::sweep::loft_rails::interpolate_rail_stations`]).
 ///
 /// # Errors
