@@ -114,10 +114,149 @@ fn straight_side(curve: &Curve, chord: f64) -> bool {
     }
 }
 
+/// Smooth continuation of `cur_edge` past `far_v` across a seam vertex: an unvisited open
+/// edge incident on `far_v` between the same two faces whose tangent continues `cur_edge`
+/// smoothly. Returns `None` when none or more than one matches.
+fn seam_continuation(
+    k: &Kernel,
+    target: &Brep,
+    cur_edge: EdgeId,
+    far_v: VertexId,
+    visited: &[Option<EdgeId>],
+) -> Result<Option<EdgeId>> {
+    // Cosine threshold for G1 continuation across a seam vertex (~0.8 deg).
+    const SEAM_COS: f64 = 1.0 - 1.0e-4;
+    let cur_faces = edge::faces(target, cur_edge, None)?;
+    if cur_faces.len() != 2 {
+        return Ok(None);
+    }
+    let Some(t_back) = leaving_tangent(k, target, cur_edge, far_v)? else {
+        return Ok(None);
+    };
+    let mut found = None;
+    for cand in vertex::edges(target, far_v, None)? {
+        if cand == cur_edge || visited.contains(&Some(cand)) || edge::is_closed(target, cand)? {
+            continue;
+        }
+        let cand_faces = edge::faces(target, cand, None)?;
+        if cand_faces.len() != 2
+            || !cand_faces.iter().all(|f| cur_faces.contains(f))
+            || !cur_faces.iter().all(|f| cand_faces.contains(f))
+        {
+            continue;
+        }
+        let Some(t_next) = leaving_tangent(k, target, cand, far_v)? else {
+            continue;
+        };
+        if (-t_back).dot(t_next) >= SEAM_COS {
+            if found.is_some() {
+                return Ok(None);
+            }
+            found = Some(cand);
+        }
+    }
+    Ok(found)
+}
+
+/// How far backward along `-t_fil` from `v` a curved side edge (and any smooth seam
+/// continuations of it between the same two faces) reaches before its transverse distance
+/// from the blended edge's tangent line exceeds `d_rail` or turns back after its first peak.
+fn curved_side_back_reach(
+    k: &Kernel,
+    target: &Brep,
+    v: VertexId,
+    t_fil: Vec3,
+    side: EdgeId,
+    d_rail: f64,
+) -> Result<f64> {
+    const SAMPLES: u32 = 64;
+    const MAX_HOPS: usize = 8;
+    let v_pt = vertex::point(target, v)?;
+    let mut cur_edge = side;
+    let mut cur_v = v;
+    let mut visited = [None; MAX_HOPS];
+    let mut best_back = 0.0_f64;
+    let mut prev_perp = 0.0_f64;
+    let mut prev_back = 0.0_f64;
+    let mut peak_perp = 0.0_f64;
+
+    for hop in 0..MAX_HOPS {
+        if let Some(slot) = visited.get_mut(hop) {
+            *slot = Some(cur_edge);
+        }
+        let Some(side_curve) = edge::curve(target, cur_edge)? else {
+            break;
+        };
+        let (Some(a), Some(b)) = edge::start_end_vertices(target, cur_edge)? else {
+            break;
+        };
+        let (from_start, far_v) = if a == cur_v {
+            (true, b)
+        } else if b == cur_v {
+            (false, a)
+        } else {
+            break;
+        };
+        let ivl = edge::interval(target, cur_edge)?;
+        let mut stopped = false;
+        for i in 1..=SAMPLES {
+            k.check_cancelled(OP)?;
+            let u = f64::from(i) / f64::from(SAMPLES);
+            let t = if from_start {
+                ivl.evaluate(u)
+            } else {
+                ivl.evaluate(1.0 - u)
+            };
+            let p = side_curve.evaluate_point(k, t)?;
+            let delta = p - v_pt;
+            let back = delta.dot(-t_fil);
+            let perp = (delta + t_fil * back).length();
+            if !back.is_finite() || !perp.is_finite() {
+                stopped = true;
+                break;
+            }
+            if perp > d_rail {
+                let denom = perp - prev_perp;
+                let cross_back = if denom > 0.0 {
+                    prev_back + (d_rail - prev_perp) / denom * (back - prev_back)
+                } else {
+                    back
+                };
+                if cross_back > 0.0 && cross_back.is_finite() {
+                    best_back = smos_max(best_back, cross_back);
+                }
+                stopped = true;
+                break;
+            }
+            if perp >= peak_perp {
+                peak_perp = perp;
+                if back > 0.0 && back.is_finite() {
+                    best_back = smos_max(best_back, back);
+                }
+            } else if peak_perp > 0.0 {
+                stopped = true;
+                break;
+            }
+            prev_perp = perp;
+            prev_back = back;
+        }
+        if stopped {
+            break;
+        }
+        let Some(next) = seam_continuation(k, target, cur_edge, far_v, &visited)? else {
+            break;
+        };
+        cur_edge = next;
+        cur_v = far_v;
+    }
+    Ok(best_back)
+}
+
 /// How far past an end vertex a rail can project along `edge_id` when a straight
 /// side edge of one of `edge_id`'s faces leaves that vertex obliquely backward
-/// (past the end of `edge_id` at an obtuse interior corner). Returns `0.0` when
-/// neither end has such a side edge, or when the filleted edge is closed.
+/// (past the end of `edge_id` at an obtuse interior corner) or a curved side edge
+/// bends backward past the end within `d_rail` of the blended edge's tangent line.
+/// Returns `0.0` when neither end has such a side edge, or when the filleted edge is closed.
 fn oblique_end_reach(
     k: &Kernel,
     target: &Brep,
@@ -159,25 +298,26 @@ fn oblique_end_reach(
             let Some(t_side) = leaving_tangent(k, target, side, v)? else {
                 continue;
             };
-            let cos_back = t_side.dot(-t_fil);
-            let sin_theta = t_side.cross(t_fil).length();
-            if cos_back > 0.0 && sin_theta > EFF_ZERO_RAD {
-                // The cotangent gives the run along a straight side. Curved sides
-                // can turn away from their tangent, so their trims are intersected
-                // as curves in the rail solve.
-                let Some(side_curve) = edge::curve(target, side)? else {
-                    continue;
-                };
-                let (Some(a), Some(b)) = edge::start_end_vertices(target, side)? else {
-                    continue;
-                };
-                let chord = vertex::point(target, a)?.distance(vertex::point(target, b)?);
-                if !straight_side(side_curve, chord) {
-                    continue;
+            let Some(side_curve) = edge::curve(target, side)? else {
+                continue;
+            };
+            let (Some(a), Some(b)) = edge::start_end_vertices(target, side)? else {
+                continue;
+            };
+            let chord = vertex::point(target, a)?.distance(vertex::point(target, b)?);
+            if straight_side(side_curve, chord) {
+                let cos_back = t_side.dot(-t_fil);
+                let sin_theta = t_side.cross(t_fil).length();
+                if cos_back > 0.0 && sin_theta > EFF_ZERO_RAD {
+                    let proj = d_rail * (cos_back / smos_max(sin_theta, MIN_SLOPE_SIN));
+                    if proj.is_finite() {
+                        max_along = smos_max(max_along, proj);
+                    }
                 }
-                let proj = d_rail * (cos_back / smos_max(sin_theta, MIN_SLOPE_SIN));
-                if proj.is_finite() {
-                    max_along = smos_max(max_along, proj);
+            } else {
+                let back = curved_side_back_reach(k, target, v, t_fil, side, d_rail)?;
+                if back > 0.0 {
+                    max_along = smos_max(max_along, back);
                 }
             }
         }
@@ -696,5 +836,66 @@ mod tests {
         let collinear = sweep_poly(&mut k, &collinear_pts);
         let reach_collinear = eval_along_reach(&mut k, collinear, Point3::new(2.0, 0.0, 50.0), 1.0);
         assert_eq!(reach_collinear, 0.0);
+    }
+
+    #[test]
+    fn curved_side_end_reach_follows_bore_rim_and_seam_splits() {
+        use crate::boolean::api_brep::{boolean_difference, boolean_union};
+        use crate::geom::axis2_placement::Axis2Placement;
+        use crate::primitive::api_primitives::create_cylinder;
+        use crate::topology::brep::p5::transform;
+
+        let mut k = Kernel::default();
+        k.fixes.fillet_trace_reaches_rails = true;
+
+        // Build a hollow barrel (R_in = 20, R_out = 25) with a flat web on x <= 0 and a slot
+        // cut on x >= 0, z in [40, 60]. Test both unrotated (seam at +X) and rotated seams
+        // (seam splits the bore rim inside the first quadrant).
+        for seam_angle in [0.0_f64, 0.45_f64] {
+            let mut barrel = create_cylinder(&mut k, Point3::ZERO, 25.0, 100.0).unwrap();
+            let mut bore =
+                create_cylinder(&mut k, Point3::new(0.0, 0.0, -5.0), 20.0, 110.0).unwrap();
+            if seam_angle != 0.0 {
+                let mut rot = Axis2Placement::default();
+                rot.rotate_about_axis(seam_angle, Vec3::Z);
+                transform(&mut k, &mut barrel, &rot, None, false).unwrap();
+                transform(&mut k, &mut bore, &rot, None, false).unwrap();
+            }
+            let web =
+                create_box(&mut k, Point3::new(-20.0, -25.0, 0.0), 20.0, 50.0, 100.0).unwrap();
+            let body = boolean_union(&mut k, barrel, web).unwrap();
+            let body = boolean_difference(&mut k, body, bore).unwrap();
+            let slot = create_box(&mut k, Point3::new(0.0, -35.0, 40.0), 35.0, 70.0, 20.0).unwrap();
+            let mut body = boolean_difference(&mut k, body, slot).unwrap();
+
+            let picked = body
+                .edges()
+                .ids()
+                .find(|&e| {
+                    let ivl = edge::interval(&body, e).unwrap();
+                    let c = edge::curve(&body, e).unwrap().unwrap();
+                    let mid = c.evaluate_point(&k, ivl.evaluate(0.5)).unwrap();
+                    mid.distance(Point3::new(0.0, 22.5, 40.0)) < 1e-3
+                })
+                .unwrap();
+            let mut session = FilletSession::new(&mut k, &mut body).unwrap();
+            session
+                .prepare_constant_radius_edges(&mut k, &[picked], 16.0, 1, 1, 1.0)
+                .unwrap();
+            let Some(&FilletObject::Solver(sid)) = session.executive().solvers.first() else {
+                panic!("no solver");
+            };
+            let objects = &mut session.objects;
+            let solver = objects.solvers[sid.0 as usize].as_mut().unwrap();
+            extend_trace_to_its_rails(&k, objects.target, solver).unwrap();
+            // At r = 16 on bore R_in = 20: backward excursion is 20 - sqrt(20^2 - 16^2) = 8.0,
+            // so `2 * 8.0 + 16.0 = 32.0`.
+            let want = 2.0 * (20.0 - (400.0_f64 - 256.0).sqrt()) + 16.0;
+            assert!(
+                (solver.base().trace_reach_along - want).abs() < 0.2,
+                "seam_angle={seam_angle}: got {}, want ~{want}",
+                solver.base().trace_reach_along
+            );
+        }
     }
 }
