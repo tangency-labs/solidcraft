@@ -481,6 +481,15 @@ impl Brep {
         r
     }
 
+    /// [`Brep::transformed`] for a body that is only measured (mass properties, box) and then let
+    /// go: a rigid move proves no trim covered again, so its tolerances may fall short by the
+    /// rounding of the moved points, which no measure reads. Not for a body an operation takes.
+    pub fn transformed_to_measure(&self, matrix: &[[f64; 4]; 4]) -> Result<Brep> {
+        let r = core::transform::transform_to_measure(self.core(), matrix).map(Brep::made_core);
+        trace::made("transform", &[self], &r, || serde_json::json!({"matrix": matrix}));
+        r
+    }
+
     /// The enclosed volume (mm³) at `relative_accuracy` (SMLib clamps it to [1e-8, 1e-1]).
     pub fn volume(&self, relative_accuracy: f64) -> Result<f64> {
         core::volume(self.core(), relative_accuracy)

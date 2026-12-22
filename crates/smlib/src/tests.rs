@@ -178,6 +178,7 @@ const ANSWERING: &[&str] = &[
     "write",
     "try_clone",
     "transformed",
+    "transformed_to_measure",
     "volume",
     "counts",
     "boolean",
@@ -357,6 +358,10 @@ fn every_entry_point_answers() {
     says("read", Brep::read(&path, false));
     says("try_clone", a.try_clone());
     says("transformed", a.transformed(&[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]));
+    says(
+        "transformed_to_measure",
+        a.transformed_to_measure(&[[1.0, 0.0, 0.0, 0.0], [0.0, 1.0, 0.0, 0.0], [0.0, 0.0, 1.0, 0.0], [0.0, 0.0, 0.0, 1.0]]),
+    );
     says("volume", a.volume(1e-6));
     says("counts", a.counts());
     says("boolean", a.boolean(&t, BooleanOp::Union));

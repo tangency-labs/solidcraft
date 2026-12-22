@@ -757,3 +757,43 @@ fn a_ray_box_of_a_placed_copy_leaves_its_record_unmoved() {
         assert!((got.y - want.y).abs() < 1e-6 && (got.z - want.z).abs() < 1e-6, "{got:?} against {want:?}");
     }
 }
+
+/// #26513: the first measure of a rigidly moved part reads its source's kernel form moved, not
+/// the copy's own record, which takes seconds to write and read back where a face is an offset.
+/// So the record is still unmoved after it, and no form of the copy is kept. By hand: a box
+/// 10 x 20 x 30 from the origin holds 6000 with the area 2 (200 + 300 + 600) = 2200 and the centre
+/// (5, 10, 15). The rotation takes x to (0.36, 0.48, -0.8), y to (-0.8, 0.6, 0) and z to (0.48,
+/// 0.64, 0.6), so the box reaches from -16 to 3.6 + 14.4 along x, 0 to 4.8 + 12 + 19.2 along y and
+/// -8 to 18 along z, its centre at (1, 18, 5); the move adds (5, -7, 3).
+#[test]
+fn measuring_a_placed_copy_leaves_its_record_unmoved() {
+    let turn = [[0.36, 0.48, -0.8, 0.0], [-0.8, 0.6, 0.0, 0.0], [0.48, 0.64, 0.6, 0.0], [5.0, -7.0, 3.0, 1.0]];
+    let source = crate::box_solid(Vec3::ZERO, Vec3::new(10.0, 20.0, 30.0)).unwrap();
+    // The source's form at hand, then let go (as when the part has left the model).
+    for released in [false, true] {
+        source.smlib().unwrap();
+        if released {
+            source.release_kernel_form();
+        }
+        let placed = transform_matrix(&source, turn).unwrap();
+        let got = crate::measure_mass(&placed).unwrap();
+        assert!(placed.record.pending() && !placed.holds_kernel_form(), "released {released}: measured without the copy's record");
+        assert!((got.volume - 6000.0).abs() < 1e-9 * 6000.0 && (got.area - 2200.0).abs() < 1e-9 * 2200.0, "{got:?}");
+        assert!(got.centroid.dist(Vec3::new(6.0, 11.0, 8.0)) < 1e-9, "{got:?}");
+        assert!(got.bbox.min.dist(Vec3::new(-11.0, -7.0, -5.0)) < 1e-9 && got.bbox.max.dist(Vec3::new(23.0, 29.0, 21.0)) < 1e-9, "{got:?}");
+        // Read back from its own record, the copy measures the same.
+        let own = crate::measure_mass(&Body::from_record(placed.record().clone()).unwrap()).unwrap();
+        assert!((own.volume - got.volume).abs() < 1e-9 * 6000.0 && own.centroid.dist(got.centroid) < 1e-9, "{own:?} against {got:?}");
+    }
+    // Rounded parts, their rounds held by definitions: a move keeps the volume and the area.
+    for (what, body) in rounded_bodies() {
+        let before = crate::measure_mass(&body).unwrap();
+        let placed = transform_matrix(&body, turn).unwrap();
+        let after = crate::measure_mass(&placed).unwrap();
+        assert!(placed.record.pending(), "{what}: measured without moving the record");
+        assert!((after.volume - before.volume).abs() < 1e-7 * before.volume, "{what}: {} against {}", after.volume, before.volume);
+        assert!((after.area - before.area).abs() < 1e-7 * before.area, "{what}: {} against {}", after.area, before.area);
+        let c = [before.centroid.x, before.centroid.y, before.centroid.z];
+        assert!(after.centroid.dist(moved(turn, c)) < 1e-6, "{what}: {after:?}");
+    }
+}

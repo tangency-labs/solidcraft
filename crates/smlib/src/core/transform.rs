@@ -21,6 +21,15 @@ pub(crate) fn copy(body: &Body) -> Result<Body> {
 /// the matrix must be finite (`SMLIB_ERR_ARG`); so is a matrix that flattens the body
 /// (solidcore-ops' regularity check: its smallest scale proved above 1e-9 of its largest).
 pub(crate) fn transform(body: &Body, matrix: &[[f64; 4]; 4]) -> Result<Body> {
+    transform_by("SmBrep::Transform", body, matrix, Body::transform)
+}
+
+/// [`transform`] for a body that is only measured ([`Body::transform_to_measure`]).
+pub(crate) fn transform_to_measure(body: &Body, matrix: &[[f64; 4]; 4]) -> Result<Body> {
+    transform_by("SmBrep::Transform to measure", body, matrix, Body::transform_to_measure)
+}
+
+fn transform_by(call: &'static str, body: &Body, matrix: &[[f64; 4]; 4], by: fn(&Body, &[[f64; 4]; 4]) -> solidcore_ops::Result<()>) -> Result<Body> {
     if !matrix.iter().flatten().all(|x| x.is_finite()) {
         return Err(Error::Argument);
     }
@@ -28,9 +37,9 @@ pub(crate) fn transform(body: &Body, matrix: &[[f64; 4]; 4]) -> Result<Body> {
     for (row, last) in affine.iter_mut().zip([0.0, 0.0, 0.0, 1.0]) {
         row[3] = last;
     }
-    ops_as("SmBrep::Transform", &[("brep", body)], super::blend::refused, || {
+    ops_as(call, &[("brep", body)], super::blend::refused, || {
         let moved = body.copy()?;
-        moved.transform(&affine)?;
+        by(&moved, &affine)?;
         Ok(moved)
     })
 }

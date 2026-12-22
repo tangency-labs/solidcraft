@@ -3605,6 +3605,45 @@ impl Body {
         Some(std::sync::Arc::as_ptr(&self.bounds) as usize)
     }
 
+    /// The SMLib form of `lazy.source()`: the source body's own while it is alive, else one made
+    /// from its record for the caller alone. A failure names `what`.
+    fn lazy_source_form(&self, lazy: &LazyMove, what: &str) -> Result<std::sync::Arc<solidcraft_smlib::Brep>> {
+        if let Some(form) = lazy.source_smlib().upgrade().and_then(|cell| cell.get()) {
+            return Ok(form);
+        }
+        let fast = self.unchecked_faces();
+        solidcraft_smlib::stop::unstoppable(|| solidcraft_smlib::Brep::from_record_unchecked(lazy.source().as_ref(), true, &fast))
+            .map(std::sync::Arc::new)
+            .map_err(|e| crate::smlib_error(what, e))
+    }
+
+    /// The SMLib form a measure of this body reads. For a lazily moved copy, its source's form
+    /// moved by the kernel, for the caller alone: the copy's record is not moved, and no form is
+    /// made from it. Writing that record proves the bound of every offset face again on the
+    /// moved numbers, most of the time of a first measure of a hollowed part, and the kernel's
+    /// move of a body an operation goes on with proves every trim again; a measure reads
+    /// neither (#26513). A copy that keeps a form of its own already
+    /// (an operation made it) or keeps its refusal, any other body, and a copy whose source does
+    /// not move that way (logged): [`Body::smlib`]. A copy whose record has been made but whose
+    /// form was let go is still moved from its source: [`Body::smlib`] would read that record.
+    pub(crate) fn measured_form(&self) -> Result<std::sync::Arc<solidcraft_smlib::Brep>> {
+        if self.own().is_none()
+            && self.smlib.get().is_none()
+            && self.smlib.refusal().is_none()
+            && let Some(lazy) = self.record.lazy()
+        {
+            let moved = self.lazy_source_form(lazy, "SMLib measure").and_then(|source| {
+                solidcraft_smlib::stop::unstoppable(|| source.transformed_to_measure(&lazy.matrix))
+                    .map_err(|e| crate::smlib_error("SMLib transform", e))
+            });
+            match moved {
+                Ok(form) => return Ok(std::sync::Arc::new(form)),
+                Err(e) => log::warn!("a placed copy is measured from its own record ({e})"),
+            }
+        }
+        self.smlib()
+    }
+
     /// Measure (once) and return the exact tight bounds of `lazy.source()`, reusing the source
     /// body's cached SMLib form if still alive and caching the result in `lazy.source_bounds` so
     /// every rigidly placed copy of the same template shares one measurement.
@@ -3613,14 +3652,7 @@ impl Body {
         if let Some(b) = *src_slot {
             return Ok(b);
         }
-        let (lo, hi) = if let Some(brep) = lazy.source_smlib().upgrade().and_then(|cell| cell.get()) {
-            brep.bounds().map_err(|e| crate::smlib_error("SMLib bounds", e))?
-        } else {
-            let fast = self.unchecked_faces();
-            let brep = solidcraft_smlib::stop::unstoppable(|| solidcraft_smlib::Brep::from_record_unchecked(lazy.source().as_ref(), true, &fast))
-                .map_err(|e| crate::smlib_error("SMLib bounds", e))?;
-            brep.bounds().map_err(|e| crate::smlib_error("SMLib bounds", e))?
-        };
+        let (lo, hi) = self.lazy_source_form(lazy, "SMLib bounds")?.bounds().map_err(|e| crate::smlib_error("SMLib bounds", e))?;
         let b = Aabb3 { min: v3(lo), max: v3(hi) };
         *src_slot = Some(b);
         Ok(b)
@@ -3766,6 +3798,12 @@ impl Body {
     /// is its triangles'. Measured once per record: a boolean asks for the box of every body it
     /// meets, and the same bodies come back feature after feature. A failure is not kept.
     pub fn exact_bounds(&self) -> Result<Aabb3> {
+        self.exact_bounds_on(None)
+    }
+
+    /// [`Body::exact_bounds`], read where they are not kept yet from `form`, the form
+    /// [`Body::measured_form`] gave the caller, so one measure moves its source once.
+    pub(crate) fn exact_bounds_on(&self, form: Option<&solidcraft_smlib::Brep>) -> Result<Aabb3> {
         let _span = solidcraft_profile::span("kernel", "exact_bounds");
         // Another kernel's box, when it gives one: a tight box, as this is.
         if let Some(held) = self.held_bounds() {
@@ -3790,7 +3828,11 @@ impl Body {
                 }
             }
         } else {
-            let (lo, hi) = self.smlib()?.bounds().map_err(|e| crate::smlib_error("SMLib bounds", e))?;
+            let made = if form.is_none() { Some(self.measured_form()?) } else { None };
+            let Some(form) = form.or(made.as_deref()) else {
+                return Err(KernelError::Internal("a body's box has no form to read".into()));
+            };
+            let (lo, hi) = form.bounds().map_err(|e| crate::smlib_error("SMLib bounds", e))?;
             Aabb3 { min: v3(lo), max: v3(hi) }
         };
         *slot = Some(b);

@@ -857,6 +857,24 @@ impl Body {
     /// the largest: a flattening, a zero scale; a uniform scale of any size is regular); the
     /// kernel's status, the body put back as it was.
     pub fn transform(&self, matrix: &[[f64; 4]; 4]) -> Result<()> {
+        self.transform_as(matrix, false)
+    }
+
+    /// [`Body::transform`] for a body that is only measured and then let go: under a similarity
+    /// its tolerances stay as they are, times the scale, as a trusted record's do, and no trim
+    /// is proved covered again. That proof can take many times what the move itself does, and
+    /// neither the mass properties nor the box of a body read a tolerance (#26513). Not for a
+    /// body an operation goes on with. Any other map is [`Body::transform`]'s.
+    ///
+    /// # Errors
+    /// Those of [`Body::transform`].
+    pub fn transform_to_measure(&self, matrix: &[[f64; 4]; 4]) -> Result<()> {
+        self.transform_as(matrix, true)
+    }
+
+    /// [`Body::transform`], the tolerances kept as stated under a similarity for a trusted
+    /// record's body and, with `to_measure`, for any body.
+    fn transform_as(&self, matrix: &[[f64; 4]; 4], to_measure: bool) -> Result<()> {
         let map = solidcore::Transform { m: *matrix };
         if map.is_regular(REGULAR_RATIO) != Verdict::Yes {
             return Err(Error::Argument);
@@ -866,7 +884,7 @@ impl Body {
         // are scaled: only the rounding of the moved points is left, and the move proves and
         // raises nothing. Any other map may widen a gap by more than it scales a tolerance, so
         // there a trusted body is covered as every body is (#21780).
-        let keeps_stated = self.lock().trusted_record() && map.is_similarity();
+        let keeps_stated = (to_measure || self.lock().trusted_record()) && map.is_similarity();
         with_body("SmBrep::Transform", self, |k, b| {
             let was = b.validate_only();
             if keeps_stated {
@@ -2964,6 +2982,49 @@ mod tests {
         let covered = moved(false, false);
         assert_ne!(covered, moved(false, true), "the scale raised no edge");
         assert_eq!(moved(true, false), covered);
+    }
+
+    /// #26513: a body moved only to be measured proves no trim covered again. Its edges state
+    /// far less than the rounding of the points moved 8e8 away, so the proof, where it runs,
+    /// raises them ([`Body::transform`]); moved to measure they keep their tolerance.
+    #[test]
+    fn a_body_moved_to_measure_proves_no_trim_again() {
+        let mut k = Kernel::default();
+        let src =
+            Body::from_kernel(primitives::create_cylinder(&mut k, Vec3::ZERO, 4.0, 10.0).unwrap());
+        let (rec, _) = src.to_record().unwrap();
+        let turn = [
+            [0.36, 0.48, -0.8, 0.0],
+            [-0.8, 0.6, 0.0, 0.0],
+            [0.48, 0.64, 0.6, 0.0],
+            [-4.23e8, -6.05e8, 4.46e8, 1.0],
+        ];
+        let moved = |to_measure: bool| -> Vec<f64> {
+            let (body, _) = Body::from_record(&rec, true).unwrap();
+            let mut guard = body.lock();
+            for e in guard.edge_list().to_vec() {
+                guard.edge_mut(e).unwrap().tolerance = 1.0e-9;
+            }
+            guard.0.trusted_record = false;
+            drop(guard);
+            if to_measure {
+                body.transform_to_measure(&turn).unwrap();
+            } else {
+                body.transform(&turn).unwrap();
+            }
+            let guard = body.lock();
+            assert!(!guard.validate_only());
+            guard
+                .edge_list()
+                .iter()
+                .map(|&e| guard.edge(e).unwrap().tolerance)
+                .collect()
+        };
+        assert!(moved(true).iter().all(|&t| t == 1.0e-9));
+        assert!(
+            moved(false).iter().any(|&t| t > 1.0e-9),
+            "the move raised no edge"
+        );
     }
 
     #[test]
