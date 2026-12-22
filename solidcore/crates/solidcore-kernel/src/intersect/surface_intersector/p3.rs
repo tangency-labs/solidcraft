@@ -1784,6 +1784,10 @@ impl SurfaceIntersector<'_> {
     /// on the line as well, a few tolerances from the start point, and the two leave a span too
     /// short for an edge, or a curve of one point. They are one point of the curve: the line's.
     ///
+    /// Beside a corner of the domain (a closed wall's joint, half way round from such a line)
+    /// it is put on the corner's other side in the same way: the trace ends there, and a closed
+    /// curve that starts beside it does not close.
+    ///
     /// A start point the curve leaves the side at stays: moved, the curve would end short of
     /// the side.
     pub(crate) fn put_starts_on_knot_lines(&mut self, k: &Kernel) -> Result<()> {
@@ -1808,41 +1812,66 @@ impl SurfaceIntersector<'_> {
             for (s, lines) in surfaces.into_iter().zip(&lines) {
                 let (from, along) = (start.uv_pos(s), start.uv_deriv(s));
                 let uv_reach = [along.x, along.y].map(|d| d.abs() / speed * reach);
-                for sign in [1.0, -1.0] {
-                    let Some(line) = lines.ahead_within(from, along * sign, uv_reach) else {
-                        continue;
+                let knots = [1.0, -1.0]
+                    .into_iter()
+                    .filter_map(|sign| lines.ahead_within(from, along * sign, uv_reach))
+                    .map(|line| (line, true));
+                let domain = at(&self.uv_domains, s);
+                let side = |direction, knot| (KnotLine { direction, knot }, false);
+                let sides = [
+                    side(SurfParamType::U, domain.u_min()),
+                    side(SurfParamType::U, domain.u_max()),
+                    side(SurfParamType::V, domain.v_min()),
+                    side(SurfParamType::V, domain.v_max()),
+                ];
+                let near_sides = sides.into_iter().filter(|(line, _)| {
+                    let (on, reach) = if line.direction == SurfParamType::U {
+                        (start.u_param_type(s), uv_reach[0])
+                    } else {
+                        (start.v_param_type(s), uv_reach[1])
                     };
+                    on == ExtentPointType::Inside && line.offset(from).abs() <= reach
+                });
+                for (line, knot) in knots.chain(near_sides) {
                     let rate = if line.direction == SurfParamType::U {
                         along.x
                     } else {
                         along.y
                     };
+                    if rate == 0.0 {
+                        continue;
+                    }
+                    // twice as far as the line is from the start point
+                    let step = -2.0 * line.offset(from) / rate;
                     // the crossing is looked for ahead of a point: the start point facing the line
                     let mut facing = start.clone();
-                    *facing.crv_deriv_mut() = start.crv_deriv() * sign;
-                    // as far past the line as the start point is before it
-                    let step = -2.0 * line.offset(from) / rate;
-                    let target = surfaces.map(|s| start.uv_pos(s) + start.uv_deriv(s) * step);
+                    *facing.crv_deriv_mut() = start.crv_deriv() * step.signum();
+                    let target = surfaces.map(|s| {
+                        let uv = start.uv_pos(s) + start.uv_deriv(s) * step;
+                        at(&self.uv_domains, s).clamp_point(uv)
+                    });
                     let Some((uvs, pos)) =
                         self.solve_knot_line_crossing(k, &facing, target, s, line, 0.5)?
                     else {
                         continue;
                     };
-                    if line.jumps_at(k, self.surface(s), *at(&uvs, s))?
+                    if (!knot || line.jumps_at(k, self.surface(s), *at(&uvs, s))?)
                         && self.touches_sides(k, &start, uvs, pos, reach)?
                     {
-                        moved = Some(uvs);
+                        moved = Some((uvs, knot));
                     }
                 }
             }
-            let Some(uvs) = moved else {
+            let Some((uvs, knot)) = moved else {
                 continue;
             };
             let mut on_line = start.clone();
             let placed = self.compute_point_values(k, uvs, &mut on_line, Some(&start), None);
             if ignored(placed)?.is_some() && on_line.point_type == IntersectionPointType::Crossing {
                 *self.point_mut(id)? = on_line;
-                self.knot_line_starts.push(id);
+                if knot {
+                    self.knot_line_starts.push(id);
+                }
             }
         }
         Ok(())

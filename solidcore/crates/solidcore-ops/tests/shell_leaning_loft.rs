@@ -111,3 +111,15 @@ fn a_leaning_loft_is_shelled_with_a_thick_wall() {
 fn a_widening_leaning_loft_is_shelled() {
     builds(30.0, 33.0, 24.0, 9.0, 3.0);
 }
+
+/// The touch is found 2.5e-5 mm beside the wall's joint, where the trace ends.
+#[test]
+fn a_tall_narrowing_loft_is_shelled() {
+    builds(49.24, 16.73, 88.66, 0.93, 1.44);
+}
+
+/// The cut stays within the tolerance of the side for the last 0.7 mm before the joint.
+#[test]
+fn a_far_leaning_low_loft_is_shelled_with_a_thin_wall() {
+    builds(5.0, 10.0, 3.0, 5.0, 0.1);
+}
