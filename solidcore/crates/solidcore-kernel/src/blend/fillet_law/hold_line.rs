@@ -58,6 +58,9 @@ const OFF_END: f64 = 1e-7;
 /// How near a side of a surface's parameter box, as a share of the box, a (u, v) is on it.
 const AT_SIDE: f64 = 1e-9;
 
+/// Bisections that find where the line passes an end of the chain.
+const PASS_STEPS: usize = 40;
+
 /// How far short of the end of its surface, as a share of the chain, the line may stop and be one
 /// the surface ends: a line drawn to the surface's side.
 const TO_END: f64 = 1e-5;
@@ -248,8 +251,7 @@ impl FilletLaw {
             Ok(line) => line,
             Err(why) => return Ok(Err(why)),
         };
-        let mut samples: Vec<HoldPoint> = Vec::new();
-        for p in line {
+        let sample = |p: Vec3| -> Result<std::result::Result<HoldPoint, HoldRefusal>> {
             let (h, n) = on.foot(k, p)?;
             // the side of the hold line's face the other face stands on
             let lean = other_points
@@ -284,14 +286,73 @@ impl FilletLaw {
             let Some((position, foot)) = position(k, &parts, c, scale)? else {
                 return Ok(Err("a ball on the hold line finds no point of the chain"));
             };
-            samples.push(HoldPoint {
+            Ok(Ok(HoldPoint {
                 position,
                 radius: r,
                 reach: h.distance(foot),
-            });
+            }))
+        };
+        let mut samples: Vec<HoldPoint> = Vec::new();
+        let mut before: Option<Vec3> = None;
+        for p in line {
+            let at = match sample(p)? {
+                Ok(at) => at,
+                Err(why) => return Ok(Err(why)),
+            };
+            if let (Some(q), Some(last)) = (before, samples.last().copied()) {
+                let mut ends = [0.0, 1.0];
+                if last.position > at.position {
+                    ends.reverse();
+                }
+                for end in ends {
+                    if (last.position < end) == (at.position < end)
+                        || last.position == end
+                        || at.position == end
+                    {
+                        continue;
+                    }
+                    if let Some(on_end) = passes(&sample, (q, last), p, end)? {
+                        samples.push(on_end);
+                    }
+                }
+            }
+            samples.push(at);
+            before = Some(p);
         }
         Ok(ends(samples, cut))
     }
+}
+
+/// The law's point where the line passes the chain's end `end` (0 or 1) between its points `q`
+/// (whose sample is `from`) and `p`, by bisection. The foot on the chain runs on past the end along
+/// the tangent there, at another rate than along a curved chain, so the law has a corner at the
+/// end: a point straight between the samples to either side is off it. `None` where a point
+/// between gives no ball.
+fn passes(
+    sample: &impl Fn(Vec3) -> Result<std::result::Result<HoldPoint, HoldRefusal>>,
+    (q, from): (Vec3, HoldPoint),
+    p: Vec3,
+    end: f64,
+) -> Result<Option<HoldPoint>> {
+    let below = from.position < end;
+    let (mut a, mut b) = (0.0, 1.0);
+    let mut found = None;
+    for _ in 0..PASS_STEPS {
+        let m = 0.5 * (a + b);
+        let Ok(at) = sample(q + (p - q) * m)? else {
+            return Ok(None);
+        };
+        if (at.position < end) == below {
+            a = m;
+        } else {
+            b = m;
+        }
+        found = Some(HoldPoint {
+            position: end,
+            ..at
+        });
+    }
+    Ok(found)
 }
 
 /// The two faces every edge of `edges` lies between, or `None`.
@@ -596,6 +657,17 @@ fn ends(
             reach: a.reach + (b.reach - a.reach) * t,
         }
     };
+    // a sample next to a point found at an end says nothing the end does not
+    let at_end: Vec<f64> = samples
+        .iter()
+        .map(|p| p.position)
+        .filter(|s| *s == 0.0 || *s == 1.0)
+        .collect();
+    samples.retain(|p| {
+        at_end
+            .iter()
+            .all(|e| p.position == *e || (p.position - e).abs() > OFF_END)
+    });
     let mut out: Vec<HoldPoint> = Vec::new();
     for (i, &p) in samples.iter().enumerate() {
         let next = samples.get(i + 1).copied();
