@@ -84,10 +84,18 @@ pub(super) struct Failure {
 
 type Prepared = std::result::Result<Made, Failure>;
 
+/// The most threads an import reads and orients its solids on. On many-core servers the kernel's
+/// own pool measured its best at or below 32 threads and slower at 64 and more (#34241), and one
+/// thread per core there would start a hundred or more import threads per process.
+pub(super) const MOST_WORKERS: usize = 32;
+
+/// Threads that read and orient an import's solids: one per hardware thread, up to
+/// [`MOST_WORKERS`] (one in the browser). The solids in memory at once stay bounded whatever the
+/// count, by the batch of at most `MAX_WINDOW` jobs and the queue's two-window work-ahead limit.
 pub(super) fn workers() -> usize {
     #[cfg(not(target_arch = "wasm32"))]
     {
-        std::thread::available_parallelism().map_or(1, |n| n.get().min(8))
+        std::thread::available_parallelism().map_or(1, |n| n.get().min(MOST_WORKERS))
     }
     #[cfg(target_arch = "wasm32")]
     {
@@ -1157,7 +1165,7 @@ pub(super) fn bodies(ex: &Exchange, jobs: &[Job], workers: usize) -> Vec<Prepare
         let weights: Vec<u64> = jobs.iter().map(|job| job_weight(ex, job)).collect();
         let mut order: Vec<usize> = (0..jobs.len()).collect();
         order.sort_by(|&a, &b| weights[b].cmp(&weights[a]).then_with(|| a.cmp(&b)));
-        let prepared = crate::par::map_on_threads(&order, workers.min(8).min(to_orient), |&idx| {
+        let prepared = crate::par::map_on_threads(&order, workers.min(to_orient), |&idx| {
             jobs.get(idx).map_or_else(|| Err(Failure { read: false, msg: "missing STEP job".into() }), |job| prepare(ex, job))
         });
         let mut out: Vec<Option<Prepared>> = (0..jobs.len()).map(|_| None).collect();
