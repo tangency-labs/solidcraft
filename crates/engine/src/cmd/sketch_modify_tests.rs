@@ -11860,6 +11860,66 @@ fn only_missing_glyphs_path_text_and_whitespace_font_warn_once_through_roundtrip
     assert_eq!(reopened_warn, warn);
 }
 
+/// A coordinate of 1e12 is the right shape for a point, so the refusal names its size, not its
+/// shape. A scale factor outside 1e-9..1e6 is positive, so the refusal names the limits.
+#[test]
+fn a_point_or_scale_factor_out_of_range_is_named_as_out_of_range() {
+    let mut s = new_sketch();
+    run(&mut s, "sketch.line", json!({"points": [[0, 0], [10, 0]]}));
+    let refusal = |s: &mut Session, id: &str, p: Value| s.execute(id, &p).expect_err("refused").to_string();
+    let size = "of numbers (each below 1e9 in size)";
+    for (id, p, key) in [
+        ("sketch.move", json!({"entities": ["l1"], "translate": [1e12, 0]}), "translate"),
+        ("sketch.circle.two_point", json!({"p0": [1e12, 0], "p1": [5, 5]}), "p0"),
+    ] {
+        let err = refusal(&mut s, id, p);
+        assert!(err.contains(key) && err.contains(size), "{id}: {err}");
+    }
+    let limits = "between 1e-9 and 1e6";
+    for factor in [1e12, 1e-12, 1e6] {
+        let err = refusal(&mut s, "sketch.scale", json!({"entities": ["l1"], "factor": factor}));
+        assert!(err.contains(limits), "sketch.scale {factor}: {err}");
+        let err = refusal(&mut s, "sketch.transform", json!({"entities": ["l1"], "scale_x": factor}));
+        assert!(err.contains(limits), "sketch.transform {factor}: {err}");
+    }
+    // Not a size problem: zero, a negative and a word are still "positive".
+    for factor in [json!(0), json!(-2), json!("big")] {
+        let err = refusal(&mut s, "sketch.scale", json!({"entities": ["l1"], "factor": factor}));
+        assert!(err.contains("must be a positive number"), "{factor}: {err}");
+    }
+}
+
+/// A size the commands cannot take for being too large is refused as too large. A circle's
+/// `radius` of 1e12 said "`radius` must be a number", a slot's `width` the same, and an offset's
+/// `distance` said "must be a length expression"; each one was a number.
+#[test]
+fn a_size_too_large_for_a_sketch_command_is_refused_as_too_large_not_as_no_number() {
+    let mut s = new_sketch();
+    let c = run(&mut s, "sketch.circle.center", json!({"center": [5, 5], "radius": 2}));
+    let c1 = ids(&c["curves"])[0].clone();
+    let n = sketch(&s).curves.len();
+    let range = "must be a number between -1e9 and 1e9";
+    let cases = [
+        ("sketch.circle.center", json!({"center": [0, 0], "radius": 1e12}), format!("`radius` {range}")),
+        ("sketch.circle.center", json!({"center": [0, 0], "diameter": 1e12}), format!("`diameter` {range}")),
+        ("sketch.circle.center", json!({"center": [0, 0], "radius": "1e9"}), "radius must be less than 1e8".to_string()),
+        ("sketch.polygon.inscribed", json!({"center": [0, 0], "radius": 1e12, "sides": 6}), format!("`radius` {range}")),
+        ("sketch.slot.overall", json!({"p0": [0, 0], "p1": [20, 0], "width": 1e12}), format!("`width` {range}")),
+        ("sketch.slot.overall", json!({"p0": [0, 0], "p1": [20, 0], "width": "1e12"}), "`width` must be less than 1e9".to_string()),
+        ("sketch.offset", json!({"curves": [c1], "distance": 1e12}), format!("`distance` {range}")),
+        // What is no number is still said not to be one, and a size that is too small is still not positive.
+        ("sketch.circle.center", json!({"center": [0, 0], "radius": true}), "`radius` must be a number".to_string()),
+        ("sketch.circle.center", json!({"center": [0, 0], "radius": 0}), "radius must be positive".to_string()),
+        ("sketch.slot.overall", json!({"p0": [0, 0], "p1": [20, 0], "width": -1}), "`width` must be positive".to_string()),
+        ("sketch.offset", json!({"curves": [c1], "distance": true}), "`distance` must be a length expression".to_string()),
+    ];
+    for (cmd, p, want) in cases {
+        let e = s.execute(cmd, &p).unwrap_err().to_string();
+        assert!(e.ends_with(&want), "{cmd} {p}: {e}");
+        assert_eq!(sketch(&s).curves.len(), n, "{cmd} {p}");
+    }
+}
+
 #[test]
 fn offset_names_owning_sketch_when_given_curve_ids_from_another_sketch() {
     let mut s = Session::default();

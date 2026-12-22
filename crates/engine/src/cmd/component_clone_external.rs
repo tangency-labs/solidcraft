@@ -74,6 +74,7 @@ fn classify_kind_mode(kind: &FeatureKind) -> Option<KindFrameMode> {
         | FeatureKind::Sweep { operation, .. }
         | FeatureKind::Loft { operation, .. }
         | FeatureKind::Pipe { operation, .. }
+        | FeatureKind::SolidSweep { operation, .. }
         | FeatureKind::Coil { operation, .. }
             if *operation != Operation::NewBody =>
         {
@@ -847,6 +848,7 @@ pub(super) fn prepare_brought_feature(
             | FeatureKind::Loft { .. }
             | FeatureKind::Sweep { .. }
             | FeatureKind::Pipe { .. }
+            | FeatureKind::SolidSweep { .. }
             | FeatureKind::Coil { .. }
     ) && !info.affected_bodies.is_empty()
     {
