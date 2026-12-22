@@ -508,7 +508,8 @@ fn rib_tool(
     let drawn = pts.first().copied().zip(pts.last().copied());
     let meshes: Vec<_> = st.bodies.iter().map(|b| b.mesh()).collect();
     let reach = meshes.iter().map(|m| m.bounds()).fold(0.0f64, |acc, bb| acc.max((bb.max - bb.min).len()));
-    extend_rib_ends(st, ss, &mut pts, t, reach, extend);
+    // How far each end's edge goes on into the wall the end is drawn on.
+    let runs = extend_rib_ends(st, ss, &mut pts, t, reach, extend);
     let (Some(a), Some(b)) = (pts.first().copied(), pts.last().copied()) else { return Err(DocError::Invalid("empty rib curve".into())) };
     let chord = (b - a).normalized().ok_or_else(|| DocError::Invalid("a closed or zero-length rib curve".into()))?;
     let tol = 1e-7 * (1.0 + reach);
@@ -659,18 +660,34 @@ fn rib_tool(
     // the wall (#31260): from the end's edge, `tip` to `tip + n * h`, the points where a run on
     // in `dir` meets the body, so the outline follows the wall down to the floor. Only where the
     // end touches the body; none when the end edge is in the open.
-    let end_fill = |tip: Vec2, h: f64, dir: Vec2| -> Vec<Vec2> {
+    //
+    // With a `run`, the end is drawn on a wall that curves away across the thickness: the edge
+    // goes on by that much wherever that is in the wall at both of the rib's faces, from the
+    // curve's end down into the floor, so no sliver of air is left at its corners (#29931).
+    let end_fill = |tip: Vec2, h: f64, dir: Vec2, run: Option<Vec2>| -> Vec<Vec2> {
         // A curve often ends exactly on the wall's top edge, where a ray can slip past, so ask a
         // hair down the end's edge. The rays meet the body's mesh, whose chords stand a little off a
         // curved wall: reach past that.
         let beside = tip + n * nudge.max(tol);
         let touches = inside(beside, 0.0) || entry(beside - dir * nudge, dir, nudge + 0.25 * overlap, 0.0).is_some();
-        if !touches || h <= tol {
+        if (!touches && run.is_none()) || h <= tol {
             return Vec::new();
         }
         const PARTS: usize = 16;
         let mut out = Vec::new();
-        for i in 0..PARTS {
+        for i in 0..=PARTS {
+            if let Some(run) = run {
+                let p = tip + n * (h * i as f64 / PARTS as f64);
+                // In the wall the edge is on, not in another one past a gap.
+                let same = || entry(p, dir, 2.0 * h, 0.0).is_some_and(|(from, out)| from <= run.len() && run.len() <= out);
+                if i == 0 || (same() && rib_faces_inside(st, ss, t, p + run)) {
+                    out.push(p + run);
+                    continue;
+                }
+            }
+            if i == PARTS {
+                break;
+            }
             let p = if i == 0 { beside } else { tip + n * (h * i as f64 / PARTS as f64) };
             // As in `across`: a wall curving across the thickness stands further off at the rib's
             // faces than at its middle (#18261), so reach the furthest of them, and go on into it.
@@ -692,11 +709,12 @@ fn rib_tool(
     let ends = |wall: &[(Vec2, f64)]| -> (Vec<Vec2>, Vec<Vec2>) {
         let (Some(&(q0, h0)), Some(&(q1, h1))) = (wall.first(), wall.last()) else { return (Vec::new(), Vec::new()) };
         let (dir0, dir1) = cad_geom::vec_geom::end_directions(&along, chord);
-        (end_fill(q0, h0, dir0), end_fill(q1, h1, dir1))
+        (end_fill(q0, h0, dir0, runs.0), end_fill(q1, h1, dir1, runs.1))
     };
     if symmetric {
         // Both sides, each to its own next face: one band about the curves, its ends square. A
-        // side that faces no body stays on the curves, so the wall grows to the other alone.
+        // side that faces no body stays on the curves, so the wall grows to the other alone. An end
+        // drawn on a curved wall goes on into it, where that is in the wall at both its corners.
         let back = run_side(n * -1.0);
         if let (Err(e), Err(_)) = (&wall, &back) {
             return Err(e.clone());
@@ -707,8 +725,18 @@ fn rib_tool(
                 Err(_) => along.clone(),
             }
         };
-        let mut poly = side(wall, n);
-        poly.extend(side(back, n * -1.0).into_iter().rev());
+        let (ahead, behind) = (side(wall, n), side(back, n * -1.0));
+        let run_on = |a: Option<&Vec2>, b: Option<&Vec2>, run: Option<Vec2>| -> Vec<Vec2> {
+            let (Some(a), Some(b), Some(run)) = (a, b, run) else { return Vec::new() };
+            let corners = vec![*a + run, *b + run];
+            if corners.iter().all(|q| rib_faces_inside(st, ss, t, *q)) { corners } else { Vec::new() }
+        };
+        let last = run_on(ahead.last(), behind.last(), runs.1);
+        let first = run_on(behind.first(), ahead.first(), runs.0);
+        let mut poly = ahead;
+        poly.extend(last);
+        poly.extend(behind.into_iter().rev());
+        poly.extend(first);
         let mut lp = Loop2::polygon(&poly);
         if lp.signed_area() < 0.0 {
             lp = lp.reversed();
@@ -857,14 +885,25 @@ fn exact_rib_outline(
     Some((Region2 { outer: lp, holes: Vec::new() }, outline))
 }
 
+/// Whether `q` (in sketch coordinates) is in the bodies' material at both faces of a rib `t` thick
+/// about the sketch plane, decided on their exact faces. A point the kernel cannot place is not.
+fn rib_faces_inside(st: &ModelState, ss: &SolvedSketch, t: f64, q: Vec2) -> bool {
+    let normal = ss.plane.normal();
+    [0.5, -0.5].iter().all(|k| {
+        let w = ss.plane.to_world(q) + normal * (t * k);
+        st.bodies.iter().any(|b| matches!(b.body.classify_point(w), Ok(c) if c != kernel::PointClass::Outside))
+    })
+}
+
 /// Runs the ends of a rib's curves on into the material they meet, until both faces of the wall,
 /// `t` / 2 to each side of the sketch plane, are in it. An end already in the material at the
-/// sketch plane but not at both faces always is: one drawn exactly on a round wall touches it
-/// along one line, and the rib would leave a sliver of air to each side (#29931). It stays where
-/// it is when the wall does not reach both faces within the thickness (an end in a body thinner
-/// than the rib, or along its side). An end short of the material is run on only with `extend`
+/// sketch plane but not at both faces keeps its place in `pts`, and how far it goes on is returned
+/// for the start and the end: one drawn exactly on a round wall touches it along one line, and the
+/// rib would leave a sliver of air to each side (#29931). There is none when the wall does not
+/// reach both faces within the thickness (an end in a body thinner than the rib, or along its
+/// side). An end short of the material is run on only with `extend`
 /// (#13019), and not where it faces none within `reach`. Decided on the bodies' exact faces.
-fn extend_rib_ends(st: &ModelState, ss: &SolvedSketch, pts: &mut Vec<Vec2>, t: f64, reach: f64, extend: bool) {
+fn extend_rib_ends(st: &ModelState, ss: &SolvedSketch, pts: &mut Vec<Vec2>, t: f64, reach: f64, extend: bool) -> (Option<Vec2>, Option<Vec2>) {
     let normal = ss.plane.normal();
     // A point the kernel cannot place counts as outside: the end then stays or runs on no further.
     let inside = |b: &ModelBody, q: Vec2, off: f64| {
@@ -872,7 +911,8 @@ fn extend_rib_ends(st: &ModelState, ss: &SolvedSketch, pts: &mut Vec<Vec2>, t: f
         matches!(b.body.classify_point(w), Ok(c) if c != kernel::PointClass::Outside)
     };
     let solid = |q: Vec2, off: f64| st.bodies.iter().any(|b| inside(b, q, off));
-    let both = |q: Vec2| solid(q, t * 0.5) && solid(q, -t * 0.5);
+    let both = |q: Vec2| rib_faces_inside(st, ss, t, q);
+    let mut runs = (None, None);
     let step = (reach / 200.0).max(1e-3);
     for at_start in [true, false] {
         let n = pts.len();
@@ -902,7 +942,13 @@ fn extend_rib_ends(st: &ModelState, ss: &SolvedSketch, pts: &mut Vec<Vec2>, t: f
             // A little farther for a clear overlap, within the thickness and the same material,
             // unless that comes out on the wall's far side.
             let over = (d + t * 0.05).min(t).min(out);
-            if both(p + dir * over) { over } else { d }
+            let run = dir * if both(p + dir * over) { over } else { d };
+            if at_start {
+                runs.0 = Some(run)
+            } else {
+                runs.1 = Some(run)
+            }
+            continue;
         } else {
             if !extend {
                 continue;

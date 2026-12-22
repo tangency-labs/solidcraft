@@ -1129,6 +1129,24 @@ fn a_rib_ending_on_a_round_post_barely_thicker_than_itself_stays_inside_it() {
     assert!((got - want).abs() < 1e-4, "{got} vs {want}");
 }
 
+/// A symmetric rib's end drawn on a round wall goes on into it too. Nothing is above the line, so the
+/// rib runs down to the plate alone: 40 x 6 x 10 from the post's axis, less the half of the post it
+/// runs into, 10 times 3 sqrt(r^2 - 9) + r^2 asin(3 / r) for r = 10.
+#[test]
+fn a_symmetric_rib_ending_on_a_round_wall_meets_it_across_the_whole_thickness() {
+    let mut s = Session::default();
+    run(&mut s, "solid.box", json!({"length": 60, "width": 30, "height": 4, "corner": [-15, -15, 0], "operation": "new", "body_name": "Body1"}));
+    run(&mut s, "solid.cylinder", json!({"radius": 10, "height": 20, "base": [0, 0, 4], "operation": "join"}));
+    let before = volume(&mut s);
+    run(&mut s, "sketch.create", json!({"plane": "XZ", "flip": "x"}));
+    run(&mut s, "sketch.line", json!({"points": [[10, 14], [40, 14]], "ids": ["top"]}));
+    run(&mut s, "sketch.finish", json!({}));
+    run(&mut s, "solid.rib", json!({"thickness": 6, "curves": ["top"], "extend": false, "symmetric": true}));
+    let want = 10.0 * (240.0 - 3.0 * 91.0_f64.sqrt() - 100.0 * 0.3_f64.det_asin());
+    let got = volume(&mut s) - before;
+    assert!((got - want).abs() < 1e-4, "{got} vs {want}");
+}
+
 /// `rib-ends-on-round-wall-0.69.0.sc` was saved by the 0.69.0 release: the eight ribs of
 /// [`assert_ribs_on_a_boss`], with two slivers at each. It rebuilds without them; where the rebuild
 /// says it came out differently it keeps the saved shape, and Undo shows the new one.
