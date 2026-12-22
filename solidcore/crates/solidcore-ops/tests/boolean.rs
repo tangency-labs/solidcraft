@@ -13,7 +13,7 @@ use std::io::Read as _;
 use serde_json::Value;
 use solidcore::topology::vertex::corner;
 use solidcore_ops::boolean::{
-    boolean, imprint, imprint_edges, intersect_copies, union_all, union_all_with, union_copies,
+    boolean, imprint, imprint_edges, union_all, union_all_with, union_copies,
 };
 use solidcore_ops::prism::extrude_planar_regions;
 use solidcore_ops::sweep::{extrude, join_arcs, revolve, zone_tolerance, Curve, DraftCorner, Join};
@@ -228,6 +228,50 @@ fn apart_boxes_intersect_in_nothing() {
     let a = make_box([0.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
     let b = make_box([5.0, 0.0, 0.0], [1.0, 1.0, 1.0]).unwrap();
     assert!(boolean(a, b, BooleanOp::Intersect).unwrap().is_none());
+}
+
+/// solidcraft#37090: a union or intersection that rightly is one of its operands (equal solids,
+/// one inside the other, flush or not) is built, not taken for a missed intersection; so are
+/// touching and disjoint ones.
+#[test]
+fn unions_and_intersections_that_are_an_operand_are_not_refused() {
+    all_fixes();
+    let cube = |x: f64, y: f64, z: f64, s: f64| make_box([x, y, z], [s; 3]).unwrap();
+    // the first is the 4 mm cube at the origin: (second, union volume, intersection volume)
+    let cases = [
+        // equal
+        (cube(0.0, 0.0, 0.0, 4.0), 64.0, Some(64.0)),
+        // inside, clear of every face
+        (cube(1.0, 1.0, 1.0, 2.0), 64.0, Some(8.0)),
+        // inside, flush with three faces
+        (cube(0.0, 0.0, 0.0, 2.0), 64.0, Some(8.0)),
+        // touching on a whole face: 64 + 64
+        (cube(4.0, 0.0, 0.0, 4.0), 128.0, None),
+        // apart: 64 + 8
+        (cube(10.0, 0.0, 0.0, 2.0), 72.0, None),
+    ];
+    for (n, (second, union, shared)) in cases.into_iter().enumerate() {
+        let first = cube(0.0, 0.0, 0.0, 4.0);
+        for (a, b) in [(&first, &second), (&second, &first)] {
+            let pair = || (a.copy().unwrap(), b.copy().unwrap());
+            let (x, y) = pair();
+            let joined = boolean(x, y, BooleanOp::Union).unwrap().unwrap();
+            assert!(near(volume(&joined), union), "case {n}");
+            let joined = union_copies(a, b).unwrap().unwrap();
+            assert!(near(volume(&joined), union), "case {n}");
+            let (x, y) = pair();
+            let joined = union_all(vec![x, y]).unwrap();
+            assert!(near(volume(&joined), union), "case {n}");
+            let (x, y) = pair();
+            let whole = boolean(x, y, BooleanOp::Intersect).unwrap();
+            let copies = solidcore_ops::boolean::intersect_copies(a, b).unwrap();
+            for got in [whole, copies] {
+                // touching solids intersect in no volume
+                let got = got.map_or(0.0, |g| volume(&g));
+                assert!(near(got, shared.unwrap_or(0.0)), "case {n}: {got}");
+            }
+        }
+    }
 }
 
 #[test]
@@ -17009,49 +17053,5 @@ fn issue_33617_tilted_grazing_cylinder_cut_produces_valid_solid() {
             "t={t:e}: vol={vol:.9} want={want:.9} diff={:.9}",
             vol - want
         );
-    }
-}
-
-/// solidcraft#37090: a union or intersection that rightly is one of its operands (equal solids,
-/// one inside the other, flush or not) is built, not taken for a missed intersection; so are
-/// touching and disjoint ones.
-#[test]
-fn unions_and_intersections_that_are_an_operand_are_not_refused() {
-    all_fixes();
-    let cube = |x: f64, y: f64, z: f64, s: f64| make_box([x, y, z], [s; 3]).unwrap();
-    // the first is the 4 mm cube at the origin: (second, union volume, intersection volume)
-    let cases = [
-        // equal
-        (cube(0.0, 0.0, 0.0, 4.0), 64.0, Some(64.0)),
-        // inside, clear of every face
-        (cube(1.0, 1.0, 1.0, 2.0), 64.0, Some(8.0)),
-        // inside, flush with three faces
-        (cube(0.0, 0.0, 0.0, 2.0), 64.0, Some(8.0)),
-        // touching on a whole face: 64 + 64
-        (cube(4.0, 0.0, 0.0, 4.0), 128.0, None),
-        // apart: 64 + 8
-        (cube(10.0, 0.0, 0.0, 2.0), 72.0, None),
-    ];
-    for (n, (second, union, shared)) in cases.into_iter().enumerate() {
-        let first = cube(0.0, 0.0, 0.0, 4.0);
-        for (a, b) in [(&first, &second), (&second, &first)] {
-            let pair = || (a.copy().unwrap(), b.copy().unwrap());
-            let (x, y) = pair();
-            let joined = boolean(x, y, BooleanOp::Union).unwrap().unwrap();
-            assert!(near(volume(&joined), union), "case {n}");
-            let joined = union_copies(a, b).unwrap().unwrap();
-            assert!(near(volume(&joined), union), "case {n}");
-            let (x, y) = pair();
-            let joined = union_all(vec![x, y]).unwrap();
-            assert!(near(volume(&joined), union), "case {n}");
-            let (x, y) = pair();
-            let whole = boolean(x, y, BooleanOp::Intersect).unwrap();
-            let copies = intersect_copies(a, b).unwrap();
-            for got in [whole, copies] {
-                // touching solids intersect in no volume
-                let got = got.map_or(0.0, |g| volume(&g));
-                assert!(near(got, shared.unwrap_or(0.0)), "case {n}: {got}");
-            }
-        }
     }
 }
