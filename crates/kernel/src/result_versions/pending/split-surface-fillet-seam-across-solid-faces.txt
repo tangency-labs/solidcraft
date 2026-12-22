@@ -1,0 +1,1 @@
+split: a Surface Fillet or Chamfer onto a solid whose seam runs across several of its faces, refused before, builds (#32434)
